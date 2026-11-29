@@ -13,9 +13,9 @@ use domain::SpecRunId;
 use domain::{
     ActivityState, AgentProfile, AgentProfileId, AgentProviderId, AttemptId, ChildWorkspacePolicy,
     CommitPlan, ContextEnvelope, ContextKind, EditorFindCommand, EditorInputEvent, JuvaKind,
-    ProjectAction, ProjectActionId, ProjectGroupId, ProjectId, PtySize, PullRequestDraft, ReviewId,
-    ReviewTarget, RunId, SessionId, SessionKind, SessionRole, ShareCleanup, ShareRule, ShareRuleId,
-    TaskId, TerminalId, Tier, WorkspaceId, WorktreeIgnore,
+    MergeMethod, ProjectAction, ProjectActionId, ProjectGroupId, ProjectId, PtySize,
+    PullRequestDraft, ReviewId, ReviewTarget, RunId, SessionId, SessionKind, SessionRole,
+    ShareCleanup, ShareRule, ShareRuleId, TaskId, TerminalId, Tier, WorkspaceId, WorktreeIgnore,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -121,9 +121,45 @@ pub enum Request {
     /// The `Ack` means the refresh started (or coalesced with one already in
     /// flight), not that the remote operation completed. Without `force` a
     /// read younger than the cache's TTL is re-broadcast instead of re-read.
+    ///
+    /// With `project_id` only that project's repository is asked, and the
+    /// personal searches are narrowed to it: one repository is a small query
+    /// where every project's is the one that times out.
     RefreshPullRequests {
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        project_id: Option<ProjectId>,
+    },
+    /// Read what a merge message is drafted from (title, body, head, commits)
+    /// → `Ack` when the read starts;
+    /// [`crate::event::DaemonEvent::PullRequestMergeContextRead`] when it ends.
+    GetPullRequestMergeContext {
+        host: String,
+        /// `owner/name`.
+        repository: String,
+        number: u32,
+    },
+    /// Merge an open pull request on its host → `Ack` when the merge starts;
+    /// [`crate::event::DaemonEvent::PullRequestMerged`] when it ends.
+    ///
+    /// A person's action: refused for a live agent session. Refused by the
+    /// host when the head is no longer `head_oid`, so a commit pushed after
+    /// the message was read is never merged under it. `subject` and `body` are
+    /// ignored for [`MergeMethod::Rebase`] and refused past
+    /// `domain::pr_merge::MAX_MERGE_*_BYTES`.
+    MergePullRequest {
+        host: String,
+        /// `owner/name`.
+        repository: String,
+        number: u32,
+        method: MergeMethod,
+        subject: String,
+        body: String,
+        head_oid: String,
+        /// Delete the head branch on the host once merged.
+        #[serde(default)]
+        delete_branch: bool,
     },
     /// Read one pull request by its URL's parts → `Ack` when the read starts;
     /// [`crate::event::DaemonEvent::PullRequestFetched`] when it ends.
@@ -901,6 +937,18 @@ pub enum Request {
         /// session and then fails to rename it. Blank is no title.
         #[serde(default)]
         title: Option<String>,
+    },
+    /// Start the provider's ordinary interactive session, with no prompt, in
+    /// Forge's review-pack directory → `Response::SessionCreated`. The person
+    /// answers the provider's own trust question there once per account, which
+    /// covers every pack Forge Review later adds below it; Forge writes nothing
+    /// into the provider's configuration. Refused for a provider that takes no
+    /// pack (`AgentDescriptor::structured_review`).
+    TrustReviewPacks {
+        workspace_id: WorkspaceId,
+        provider_id: AgentProviderId,
+        #[serde(default)]
+        profile_id: Option<AgentProfileId>,
     },
     /// Create an agent CLI session → `Response::SessionCreated`; the
     /// `SessionCreated` event follows.

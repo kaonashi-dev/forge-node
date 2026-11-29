@@ -619,12 +619,7 @@ impl Daemon {
             slot: review_slot(&run.target),
             review_id: run.id,
         };
-        let pack_dir = PackDir(
-            self.forge_paths()
-                .home
-                .join(PACKS_DIR)
-                .join(run.id.to_string()),
-        );
+        let pack_dir = PackDir(packs_root(&self.forge_paths().home).join(run.id.to_string()));
         run.status = ReviewStatus::Running;
         let stages = Stages {
             path: &path,
@@ -1775,8 +1770,14 @@ impl Drop for ReviewGuard {
 /// may sit inside a repository.
 const PACKS_DIR: &str = "review-packs";
 
+/// Where every pack lives. It outlives the packs so a provider's trust in it
+/// carries to the next one.
+pub(crate) fn packs_root(home: &Path) -> PathBuf {
+    home.join(PACKS_DIR)
+}
+
 /// The pack holds diff excerpts and project context: only the user reads it.
-fn create_pack_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_pack_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1785,9 +1786,23 @@ fn create_pack_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Remove every pack a crash left behind; run before any review can start.
 pub(crate) fn sweep_packs(home: &Path) {
-    if let Err(error) = std::fs::remove_dir_all(home.join(PACKS_DIR)) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(%error, "could not remove leftover review packs");
+    let entries = match std::fs::read_dir(packs_root(home)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(%error, "could not list leftover review packs");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            tracing::warn!(%error, path = %path.display(), "could not remove a leftover review pack");
         }
     }
 }
@@ -2016,6 +2031,18 @@ fn read_inside(root: &Path, relative: &Path, cap: u64) -> Result<Option<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sweep_empties_the_pack_root_but_keeps_it_for_the_trust_it_carries() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let root = packs_root(home.path());
+        create_pack_dir(&root.join("old")).expect("pack");
+        std::fs::write(root.join("old").join("pack.md"), "x").expect("write");
+        std::fs::write(root.join("stray"), "x").expect("write");
+        sweep_packs(home.path());
+        assert!(root.is_dir());
+        assert_eq!(std::fs::read_dir(&root).expect("list").count(), 0);
+    }
 
     fn cached(
         repository: &str,

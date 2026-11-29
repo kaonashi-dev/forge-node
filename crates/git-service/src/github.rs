@@ -368,14 +368,18 @@ pub fn list_pull_requests(
         timeout,
         ..GitHubCli::default()
     };
-    list_pull_requests_with_cli(&cli, repos, include_all_repos)
+    list_pull_requests_with_cli(&cli, repos, include_all_repos, false)
 }
 
 /// Configured form of [`list_pull_requests`].
+///
+/// `narrow_searches` adds a `repo:` qualifier per repository to the personal
+/// searches, so their 50 results are not spent on repositories nobody asked about.
 pub fn list_pull_requests_with_cli(
     cli: &GitHubCli,
     repos: &[GitHubRepo],
     include_all_repos: bool,
+    narrow_searches: bool,
 ) -> Result<PullRequestPage, GitError> {
     if repos.is_empty() {
         return Ok(PullRequestPage::default());
@@ -396,7 +400,7 @@ pub fn list_pull_requests_with_cli(
     }
 
     let repos = unique_repositories(repos);
-    let (query, mut fields) = build_query(&repos, include_all_repos);
+    let (query, mut fields) = build_query(&repos, include_all_repos, narrow_searches);
     let mut args = vec![
         "api".to_string(),
         "graphql".to_string(),
@@ -510,12 +514,7 @@ fn parse_single_response(
             message,
         });
     };
-    let lifecycle = match raw.state.as_deref() {
-        Some("OPEN") => PullRequestLifecycle::Open,
-        Some("CLOSED") => PullRequestLifecycle::Closed,
-        Some("MERGED") => PullRequestLifecycle::Merged,
-        _ => PullRequestLifecycle::Unknown,
-    };
+    let lifecycle = lifecycle(raw.state.as_deref());
     Ok(SinglePullRequest {
         viewer,
         found: Some((
@@ -524,6 +523,221 @@ fn parse_single_response(
         )),
         message,
     })
+}
+
+/// Commits a merge context reads; `commits_total` counts the rest.
+const MERGE_CONTEXT_COMMITS: u32 = 100;
+/// Longest commit message body a merge context keeps.
+pub const MAX_COMMIT_BODY_BYTES: usize = 4 * 1024;
+/// Longest commit headline a merge context keeps.
+const MAX_COMMIT_HEADLINE_BYTES: usize = 1024;
+
+/// One pull request's merge context, asked for by number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeContextRead {
+    /// `None` when the repository or the number does not exist, or the viewer cannot see it.
+    pub found: Option<(domain::MergeContext, PullRequestLifecycle)>,
+    /// GitHub's own words when `found` is `None`.
+    pub message: Option<String>,
+}
+
+/// Read what a merge message is drafted from: title, body, head and the first
+/// commits with their authors. Bodies are cut on a UTF-8 boundary.
+///
+/// # Errors
+/// As [`fetch_pull_request_with_cli`].
+pub fn fetch_merge_context_with_cli(
+    cli: &GitHubCli,
+    repo: &GitHubRepo,
+    number: u32,
+) -> Result<MergeContextRead, GitError> {
+    let query = format!(
+        "query($owner: String!, $name: String!, $number: Int!) {{\n  repository(owner: $owner, name: $name) {{\n    pullRequest(number: $number) {{\n      state title body headRefOid author {{ login }}\n      commits(first: {MERGE_CONTEXT_COMMITS}) {{\n        totalCount\n        nodes {{ commit {{ messageHeadline messageBody authors(first: 5) {{ nodes {{ name email user {{ login }} }} }} }} }}\n      }}\n    }}\n  }}\n}}\n"
+    );
+    let args = vec![
+        "api".to_string(),
+        "graphql".to_string(),
+        "--hostname".to_string(),
+        repo.host.clone(),
+        "-f".to_string(),
+        format!("query={query}"),
+        "-f".to_string(),
+        format!("owner={}", repo.owner),
+        "-f".to_string(),
+        format!("name={}", repo.name),
+        "-F".to_string(),
+        format!("number={number}"),
+    ];
+    let output = run_gh(cli, None, &args)?;
+    parse_merge_context_response(&output, cli, &args)
+}
+
+fn parse_merge_context_response(
+    output: &GhOutput,
+    cli: &GitHubCli,
+    args: &[String],
+) -> Result<MergeContextRead, GitError> {
+    let response: RawResponse = serde_json::from_str(&output.stdout).map_err(|error| {
+        let detail = command_detail(output, format!("invalid GraphQL response: {error}"));
+        command_failed(cli, args, output.status, detail)
+    })?;
+    let Some(data) = response.data.as_ref().and_then(Value::as_object) else {
+        return Err(command_failed(
+            cli,
+            args,
+            output.status,
+            command_detail(output, "GraphQL response contained no data"),
+        ));
+    };
+    let message = response
+        .errors
+        .into_iter()
+        .map(|error| error.message)
+        .find(|message| !message.is_empty());
+    let raw = data
+        .get("repository")
+        .and_then(|repository| repository.get("pullRequest"))
+        .filter(|value| !value.is_null())
+        .and_then(|value| serde_json::from_value::<RawMergePullRequest>(value.clone()).ok());
+    let Some(raw) = raw else {
+        return Ok(MergeContextRead {
+            found: None,
+            message,
+        });
+    };
+    let lifecycle = lifecycle(raw.state.as_deref());
+    let (commits_total, nodes) = raw
+        .commits
+        .map_or((None, None), |commits| (commits.total_count, commits.nodes));
+    let commits: Vec<domain::MergeCommit> = nodes
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node.commit)
+        .map(|commit| domain::MergeCommit {
+            headline: clamp_utf8(
+                commit.message_headline.unwrap_or_default(),
+                MAX_COMMIT_HEADLINE_BYTES,
+            ),
+            body: clamp_utf8(
+                commit.message_body.unwrap_or_default(),
+                MAX_COMMIT_BODY_BYTES,
+            ),
+            authors: connection_nodes(commit.authors)
+                .into_iter()
+                .map(|author| domain::MergeAuthor {
+                    name: author.name.unwrap_or_default(),
+                    email: author.email.unwrap_or_default(),
+                    login: author
+                        .user
+                        .and_then(|user| user.login)
+                        .filter(|login| !login.is_empty()),
+                })
+                .collect(),
+        })
+        .collect();
+    let listed = u32::try_from(commits.len()).unwrap_or(u32::MAX);
+    let context = domain::MergeContext {
+        title: raw.title.unwrap_or_default(),
+        body: truncate_body(raw.body.unwrap_or_default()).0,
+        author: raw
+            .author
+            .and_then(|author| author.login)
+            .unwrap_or_default(),
+        head_oid: raw.head_ref_oid.unwrap_or_default(),
+        commits,
+        commits_total: commits_total.map_or(listed, u32_value_from_u64).max(listed),
+    };
+    Ok(MergeContextRead {
+        found: Some((context, lifecycle)),
+        message,
+    })
+}
+
+/// Merge an open pull request on its host with `gh pr merge`, refused by the
+/// host when its head is no longer `head_oid`.
+///
+/// Runs without a working directory and with `--repo`, so `gh` neither reads
+/// nor switches a local checkout, and `delete_branch` only deletes the
+/// host's branch. `subject` and `body` are not sent for a method that takes
+/// no message.
+///
+/// # Errors
+/// [`GitError::CommandFailed`] with `gh`'s stderr when the host refuses (checks,
+/// reviews, conflicts, a moved head); [`GitError::Timeout`] when it hangs.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the wire request's fields, passed through"
+)]
+pub fn merge_pull_request_with_cli(
+    cli: &GitHubCli,
+    repo: &GitHubRepo,
+    number: u32,
+    method: domain::MergeMethod,
+    subject: &str,
+    body: &str,
+    head_oid: &str,
+    delete_branch: bool,
+) -> Result<(), GitError> {
+    let args = merge_args(repo, number, method, subject, body, head_oid, delete_branch)
+        .ok_or_else(|| {
+            command_failed(
+                cli,
+                &["pr".into(), "merge".into()],
+                -1,
+                "unsupported merge method".into(),
+            )
+        })?;
+    let output = run_gh(cli, None, &args)?;
+    if !output.success() {
+        return Err(output.into_error(cli, &args));
+    }
+    tracing::debug!(target: "git", repository = %repo.name_with_owner(), number, "github.pr_merge");
+    Ok(())
+}
+
+/// Every value rides in `--flag=value` form, so one starting with `-` is never a flag.
+fn merge_args(
+    repo: &GitHubRepo,
+    number: u32,
+    method: domain::MergeMethod,
+    subject: &str,
+    body: &str,
+    head_oid: &str,
+    delete_branch: bool,
+) -> Option<Vec<String>> {
+    let method_flag = match method {
+        domain::MergeMethod::Squash => "--squash",
+        domain::MergeMethod::Merge => "--merge",
+        domain::MergeMethod::Rebase => "--rebase",
+        _ => return None,
+    };
+    let mut args = vec![
+        "pr".to_string(),
+        "merge".to_string(),
+        format!("--repo={}/{}", repo.host, repo.name_with_owner()),
+        method_flag.to_string(),
+    ];
+    if method.takes_message() {
+        args.push(format!("--subject={subject}"));
+        args.push(format!("--body={body}"));
+    }
+    args.push(format!("--match-head-commit={head_oid}"));
+    if delete_branch {
+        args.push("--delete-branch".to_string());
+    }
+    args.push("--".to_string());
+    args.push(number.to_string());
+    Some(args)
+}
+
+fn lifecycle(state: Option<&str>) -> PullRequestLifecycle {
+    match state {
+        Some("OPEN") => PullRequestLifecycle::Open,
+        Some("CLOSED") => PullRequestLifecycle::Closed,
+        Some("MERGED") => PullRequestLifecycle::Merged,
+        _ => PullRequestLifecycle::Unknown,
+    }
 }
 
 fn unique_repositories(repos: &[GitHubRepo]) -> Vec<&GitHubRepo> {
@@ -540,7 +754,20 @@ fn unique_repositories(repos: &[GitHubRepo]) -> Vec<&GitHubRepo> {
         .collect()
 }
 
-fn build_query(repos: &[&GitHubRepo], include_all_repos: bool) -> (String, Vec<String>) {
+fn build_query(
+    repos: &[&GitHubRepo],
+    include_all_repos: bool,
+    narrow_searches: bool,
+) -> (String, Vec<String>) {
+    // GitHub ORs several `repo:` qualifiers.
+    let scope: String = if narrow_searches {
+        repos
+            .iter()
+            .map(|repo| format!(" repo:{}", repo.name_with_owner()))
+            .collect()
+    } else {
+        String::new()
+    };
     let mut variables = Vec::new();
     let mut fields = Vec::new();
     for (index, repo) in repos.iter().enumerate() {
@@ -556,7 +783,7 @@ fn build_query(repos: &[&GitHubRepo], include_all_repos: bool) -> (String, Vec<S
     variables.push("$reviewRequestedQuery: String!".to_string());
     fields.extend([
         "-f".to_string(),
-        format!("reviewRequestedQuery={REVIEW_REQUESTED_QUERY}"),
+        format!("reviewRequestedQuery={REVIEW_REQUESTED_QUERY}{scope}"),
     ]);
     if include_all_repos {
         variables.extend([
@@ -565,9 +792,9 @@ fn build_query(repos: &[&GitHubRepo], include_all_repos: bool) -> (String, Vec<S
         ]);
         fields.extend([
             "-f".to_string(),
-            format!("assignedQuery={ASSIGNED_QUERY}"),
+            format!("assignedQuery={ASSIGNED_QUERY}{scope}"),
             "-f".to_string(),
-            format!("authoredQuery={AUTHORED_QUERY}"),
+            format!("authoredQuery={AUTHORED_QUERY}{scope}"),
         ]);
     }
 
@@ -896,14 +1123,19 @@ fn u32_value_from_u64(value: u64) -> u32 {
 }
 
 fn truncate_body(body: String) -> (String, bool) {
-    if body.len() <= MAX_PR_BODY {
-        return (body, false);
+    let truncated = body.len() > MAX_PR_BODY;
+    (clamp_utf8(body, MAX_PR_BODY), truncated)
+}
+
+fn clamp_utf8(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
     }
-    let mut end = MAX_PR_BODY;
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    (body[..end].to_string(), true)
+    text
 }
 
 #[derive(Debug)]
@@ -1130,6 +1362,59 @@ struct RawStatedPullRequest {
     state: Option<String>,
     #[serde(flatten)]
     fields: RawPullRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMergePullRequest {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    head_ref_oid: Option<String>,
+    #[serde(default)]
+    author: Option<RawActor>,
+    #[serde(default)]
+    commits: Option<RawCommitConnection>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommitConnection {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    nodes: Option<Vec<Option<RawCommitNode>>>,
+}
+
+#[derive(Deserialize)]
+struct RawCommitNode {
+    #[serde(default)]
+    commit: Option<RawCommit>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommit {
+    #[serde(default)]
+    message_headline: Option<String>,
+    #[serde(default)]
+    message_body: Option<String>,
+    #[serde(default)]
+    authors: Option<RawConnection<RawCommitAuthor>>,
+}
+
+#[derive(Clone, Deserialize)]
+struct RawCommitAuthor {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    user: Option<RawActor>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1491,13 +1776,179 @@ mod tests {
     }
 
     #[test]
+    fn narrowed_searches_carry_one_repo_qualifier_per_listed_repository() {
+        let repos = [
+            repo("github.com", "acme", "one"),
+            repo("github.com", "acme", "two"),
+        ];
+        let refs = repos.iter().collect::<Vec<_>>();
+        let (_, fields) = build_query(&refs, true, true);
+        let scope = " repo:acme/one repo:acme/two";
+        for expected in [
+            format!("reviewRequestedQuery={REVIEW_REQUESTED_QUERY}{scope}"),
+            format!("assignedQuery={ASSIGNED_QUERY}{scope}"),
+            format!("authoredQuery={AUTHORED_QUERY}{scope}"),
+        ] {
+            assert!(fields.contains(&expected), "{expected} in {fields:?}");
+        }
+
+        let (_, wide) = build_query(&refs, true, false);
+        assert!(!wide.iter().any(|field| field.contains("repo:")));
+    }
+
+    #[test]
+    fn a_merge_context_keeps_its_commits_authors_and_the_total_past_the_page() {
+        let long_body = format!("{}é", "b".repeat(MAX_COMMIT_BODY_BYTES - 1));
+        let fixture = serde_json::json!({
+            "data": { "repository": { "pullRequest": {
+                "state": "OPEN",
+                "title": "Lay out Settings as cards",
+                "body": "## Summary\n- Cards",
+                "headRefOid": "a".repeat(40),
+                "author": { "login": "sam" },
+                "commits": {
+                    "totalCount": 140,
+                    "nodes": [
+                        { "commit": {
+                            "messageHeadline": "One",
+                            "messageBody": long_body,
+                            "authors": { "nodes": [
+                                { "name": "Sam", "email": "sam@example.com", "user": { "login": "sam" } },
+                                { "name": "Bot", "email": "bot@example.com", "user": null }
+                            ] }
+                        } },
+                        null
+                    ]
+                }
+            } } }
+        })
+        .to_string();
+        let read = parse_merge_context_response(
+            &output(0, &fixture, ""),
+            &GitHubCli::default(),
+            &["api".into(), "graphql".into()],
+        )
+        .unwrap();
+        let (context, lifecycle) = read.found.unwrap();
+        assert_eq!(lifecycle, PullRequestLifecycle::Open);
+        assert_eq!(context.title, "Lay out Settings as cards");
+        assert_eq!(context.author, "sam");
+        assert_eq!(context.head_oid, "a".repeat(40));
+        assert_eq!(context.commits_total, 140);
+        assert_eq!(context.commits.len(), 1);
+        let commit = &context.commits[0];
+        assert_eq!(commit.body.len(), MAX_COMMIT_BODY_BYTES - 1);
+        assert_eq!(commit.authors[0].login.as_deref(), Some("sam"));
+        assert_eq!(commit.authors[1].login, None);
+
+        let missing = parse_merge_context_response(
+            &output(
+                1,
+                r#"{"data":{"repository":{"pullRequest":null}},"errors":[{"message":"Could not resolve to a PullRequest with the number of 9."}]}"#,
+                "",
+            ),
+            &GitHubCli::default(),
+            &["api".into(), "graphql".into()],
+        )
+        .unwrap();
+        assert!(missing.found.is_none());
+        assert!(missing.message.unwrap().contains("number of 9"));
+    }
+
+    #[test]
+    fn a_merge_names_the_repository_the_head_and_the_number_after_the_separator() {
+        let bin = TempDir::new().unwrap();
+        let script = write_script(
+            bin.path(),
+            "gh",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n",
+        );
+        let cli = GitHubCli {
+            executable: script.clone(),
+            timeout: Duration::from_secs(2),
+            path_entries: Vec::new(),
+        };
+        let target = repo("github.com", "acme", "widgets");
+        let head = "c".repeat(40);
+        merge_pull_request_with_cli(
+            &cli,
+            &target,
+            7,
+            domain::MergeMethod::Squash,
+            "-Ship it (#7)",
+            "- Cards\n\nCo-authored-by: Ana <ana@example.com>",
+            &head,
+            true,
+        )
+        .unwrap();
+        let args = fs::read_to_string(script.with_extension("args")).unwrap();
+        assert_eq!(
+            args,
+            format!(
+                "pr\nmerge\n--repo=github.com/acme/widgets\n--squash\n--subject=-Ship it (#7)\n\
+                 --body=- Cards\n\nCo-authored-by: Ana <ana@example.com>\n\
+                 --match-head-commit={head}\n--delete-branch\n--\n7\n"
+            )
+        );
+
+        merge_pull_request_with_cli(
+            &cli,
+            &target,
+            7,
+            domain::MergeMethod::Rebase,
+            "ignored",
+            "ignored",
+            &head,
+            false,
+        )
+        .unwrap();
+        let args = fs::read_to_string(script.with_extension("args")).unwrap();
+        assert_eq!(
+            args,
+            format!("pr\nmerge\n--repo=github.com/acme/widgets\n--rebase\n--match-head-commit={head}\n--\n7\n"),
+            "a rebase carries no message"
+        );
+    }
+
+    #[test]
+    fn a_refused_merge_reports_ghs_stderr() {
+        let bin = TempDir::new().unwrap();
+        let script = write_script(
+            bin.path(),
+            "gh",
+            "#!/bin/sh\necho 'Head branch was modified. Review and try the merge again.' >&2\nexit 1\n",
+        );
+        let cli = GitHubCli {
+            executable: script,
+            timeout: Duration::from_secs(2),
+            path_entries: Vec::new(),
+        };
+        let error = merge_pull_request_with_cli(
+            &cli,
+            &repo("github.com", "acme", "widgets"),
+            7,
+            domain::MergeMethod::Merge,
+            "Ship",
+            "",
+            &"d".repeat(40),
+            false,
+        )
+        .unwrap_err();
+        let GitError::CommandFailed { status, stderr, .. } = error else {
+            panic!("expected CommandFailed, got {error:?}");
+        };
+        assert_eq!(status, 1);
+        assert!(stderr.contains("Head branch was modified"));
+    }
+
+    #[test]
     fn query_uses_variables_aliases_and_all_three_optional_searches() {
         let repos = [
             repo("github.com", "acme", "one"),
             repo("github.com", "acme", "two"),
         ];
         let refs = repos.iter().collect::<Vec<_>>();
-        let (query, fields) = build_query(&refs, true);
+        let (query, fields) = build_query(&refs, true, false);
         assert!(query.contains("p0: repository(owner: $p0Owner, name: $p0Name)"));
         assert!(query.contains("p1: repository(owner: $p1Owner, name: $p1Name)"));
         assert!(query.contains("assigned: search"));
@@ -1530,9 +1981,13 @@ mod tests {
             ..GitHubCli::default()
         };
 
-        let page =
-            list_pull_requests_with_cli(&cli, &[repo("github.com", "acme", "widgets")], false)
-                .unwrap();
+        let page = list_pull_requests_with_cli(
+            &cli,
+            &[repo("github.com", "acme", "widgets")],
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(page.pull_requests.len(), 1);
         assert_eq!(page.pull_requests[0].repository, "acme/widgets");
 

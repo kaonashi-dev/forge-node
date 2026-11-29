@@ -292,6 +292,27 @@ impl AppState {
         }
     }
 
+    pub fn trust_review_packs(
+        &mut self,
+        provider: AgentProviderId,
+        profile: Option<domain::AgentProfileId>,
+    ) {
+        let Some(workspace) = self.workbench.workspace else {
+            return;
+        };
+        match &self.connection {
+            Some(connection) => {
+                if let Err(error) = connection.trust_review_packs(workspace, provider, profile) {
+                    self.toasts.danger("The agent did not start", error);
+                }
+            }
+            None => self.toasts.danger(
+                "The agent did not start",
+                "Not connected to the daemon.".to_string(),
+            ),
+        }
+    }
+
     pub fn rescan_agents(&mut self) {
         if let Some(connection) = &self.connection {
             let _ = connection.refresh_agent_detection();
@@ -826,6 +847,64 @@ pub fn section(s: &AppState, k: &Kit) -> El {
         .children(notice(s, k))
         .child(providers(s, k))
         .child(profile_rows(s, k))
+        .children(review_trust(s, k))
+}
+
+/// One row per account a Forge Review reviewer can run as: the provider's
+/// default login and each of its profiles.
+#[must_use]
+pub fn review_accounts(
+    store: &client::Store,
+) -> Vec<(AgentProviderId, Option<domain::AgentProfileId>, String)> {
+    let mut rows = Vec::new();
+    for (provider, name) in crate::code_review::reviewers(&store.providers) {
+        rows.push((provider.clone(), None, format!("{name} · default account")));
+        for profile in store
+            .agent_profiles
+            .iter()
+            .filter(|profile| profile.provider_id == provider)
+        {
+            rows.push((
+                provider.clone(),
+                Some(profile.id),
+                format!("{name} · {}", profile.name),
+            ));
+        }
+    }
+    rows
+}
+
+fn review_trust(s: &AppState, k: &Kit) -> Option<El> {
+    let store = s.store.as_ref()?;
+    let accounts = review_accounts(store);
+    if accounts.is_empty() {
+        return None;
+    }
+    let workspace = s.workbench.workspace;
+    let mut view = group(
+        "agents-review-trust",
+        "Forge Review packs",
+        Some(
+            "A reviewer reads its pack from Forge's review-packs folder, outside the checkout, \
+             and asks to trust it the first time. Trust opens the agent in that folder: accept \
+             its question there once and every later pack is covered. Forge never edits the \
+             agent's own settings.",
+        ),
+    );
+    for (index, (provider, profile, label)) in accounts.into_iter().enumerate() {
+        let button = small("Trust packs…", ButtonVariant::Outline)
+            .disabled(workspace.is_none())
+            .help(if workspace.is_some() {
+                "Opens the agent in the review-packs folder as a session"
+            } else {
+                "Open a checkout first: the session runs beside it"
+            })
+            .on_press(move |s: &mut AppState| s.trust_review_packs(provider.clone(), profile))
+            .build(k)
+            .key(format!("agents-review-trust-{index}"));
+        view = view.child(setting_row(k, &label, None, button));
+    }
+    Some(view.build(k))
 }
 
 #[cfg(test)]

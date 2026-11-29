@@ -124,8 +124,10 @@ pub(crate) struct Inner {
     pub(crate) sandboxes: HashSet<WorkspaceId>,
     /// Workspaces with a fix loop, and whether it was asked to stop.
     pub(crate) fix_loops: HashMap<WorkspaceId, bool>,
-    /// Coalesces `RefreshPullRequests` globally — one refresh covers every host.
-    pr_refreshing: bool,
+    /// The `RefreshPullRequests` in flight; one worker runs at a time.
+    pr_refreshing: Option<crate::pull_requests::RefreshAsk>,
+    /// The refresh that worker runs next, from an ask the running one does not answer.
+    pr_refresh_next: Option<crate::pull_requests::RefreshAsk>,
     /// A `RefreshAgentDetection` worker is running.
     detecting: bool,
     /// A refresh arrived while `detecting`; the worker runs one more full pass
@@ -447,7 +449,8 @@ impl Daemon {
             review_workers: 0,
             sandboxes: HashSet::new(),
             fix_loops: HashMap::new(),
-            pr_refreshing: false,
+            pr_refreshing: None,
+            pr_refresh_next: None,
             detecting: false,
             detect_again: false,
             provisioning: HashSet::new(),
@@ -942,7 +945,36 @@ impl Daemon {
             Request::FactoryReset => self.factory_reset(),
             Request::GetAppState { key } => self.get_app_state(&key),
             Request::SetAppState { key, value } => self.set_app_state(&key, &value),
-            Request::RefreshPullRequests { force } => self.refresh_pull_requests(force),
+            Request::RefreshPullRequests { force, project_id } => {
+                self.refresh_pull_requests(force, project_id)
+            }
+            Request::GetPullRequestMergeContext {
+                host,
+                repository,
+                number,
+            } => crate::pull_requests::read_merge_context(self, &host, &repository, number),
+            Request::MergePullRequest {
+                host,
+                repository,
+                number,
+                method,
+                subject,
+                body,
+                head_oid,
+                delete_branch,
+            } => crate::pull_requests::merge(
+                self,
+                crate::pull_requests::MergeAsk {
+                    host,
+                    repository,
+                    number,
+                    method,
+                    subject,
+                    body,
+                    head_oid,
+                    delete_branch,
+                },
+            ),
             Request::FetchPullRequest {
                 host,
                 repository,
@@ -1252,6 +1284,11 @@ impl Daemon {
                 None,
                 false,
             ),
+            Request::TrustReviewPacks {
+                workspace_id,
+                provider_id,
+                profile_id,
+            } => self.trust_review_packs(workspace_id, provider_id, profile_id),
             Request::SendShellCommand {
                 caller_session_id,
                 session_id,
@@ -1744,7 +1781,8 @@ impl Daemon {
             inner.reviews_running.clear();
             inner.review_cancel.clear();
             inner.provisioning.clear();
-            inner.pr_refreshing = false;
+            inner.pr_refreshing = None;
+            inner.pr_refresh_next = None;
             inner.status_checks.clear();
             inner.usage.clear();
             inner.worktree_ignores.clear();
@@ -2516,69 +2554,85 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Every project's git root, and the login-shell `PATH` `gh` is found on:
-    /// a GUI launched from Finder has neither Homebrew nor a user bin directory.
+    /// Each project's git root (only `scope`'s when one is named), and the
+    /// login-shell `PATH` `gh` is found on.
     pub(crate) fn pull_request_inputs(
         &self,
+        scope: Option<ProjectId>,
     ) -> (Vec<crate::pull_requests::ProjectSource>, Vec<PathBuf>) {
         self.ensure_env();
         let mut inner = self.lock();
         let projects = inner
             .projects
             .values()
+            .filter(|project| scope.is_none_or(|id| project.id == id))
             .map(|project| (project.id, project.git_root.clone()))
             .collect();
         let env = self.resolved_env(&mut inner);
         (projects, env.path_entries)
     }
 
-    /// Ack when the refresh *starts*. Coalesces globally: one refresh covers every host.
-    fn refresh_pull_requests(self: &Arc<Self>, force: bool) -> Result<Response, ProtocolError> {
+    /// The login-shell `PATH` `gh` is found on: a GUI launched from Finder
+    /// has neither Homebrew nor a user bin directory.
+    pub(crate) fn gh_path_entries(&self) -> Vec<PathBuf> {
+        self.ensure_env();
+        let mut inner = self.lock();
+        self.resolved_env(&mut inner).path_entries
+    }
+
+    /// Ack when the refresh *starts*. One worker runs at a time; an ask it
+    /// does not answer runs after it (`pull_requests::next_refresh`).
+    fn refresh_pull_requests(
+        self: &Arc<Self>,
+        force: bool,
+        scope: Option<ProjectId>,
+    ) -> Result<Response, ProtocolError> {
+        let asked = crate::pull_requests::RefreshAsk { scope, force };
         {
             let mut inner = self.lock();
-            if inner.pr_refreshing {
+            if scope.is_some_and(|id| !inner.projects.contains_key(&id)) {
+                return Err(ProtocolError::invalid_request("unknown project"));
+            }
+            if let Some(running) = inner.pr_refreshing {
+                inner.pr_refresh_next =
+                    crate::pull_requests::next_refresh(running, inner.pr_refresh_next, asked);
                 tracing::debug!("pull-request refresh already in flight; coalescing");
                 return Ok(Response::Ack);
             }
-            inner.pr_refreshing = true;
+            inner.pr_refreshing = Some(asked);
         }
 
-        let daemon = Arc::clone(self);
+        let guard = PrRefreshingGuard {
+            daemon: Arc::clone(self),
+            released: false,
+        };
         std::thread::Builder::new()
             .name("forge-pr-refresh".into())
             .spawn(move || {
-                let _guard = PrRefreshingGuard {
-                    daemon: Arc::clone(&daemon),
-                };
-                let (projects, path_entries) = daemon.pull_request_inputs();
-                let query = crate::pull_requests::resolve(projects, &daemon.config.github);
-                let fingerprint = crate::pull_requests::fingerprint(&query, &daemon.config.github);
-                let cached = if force {
-                    None
-                } else {
+                let mut guard = guard;
+                let daemon = Arc::clone(&guard.daemon);
+                let mut ask = asked;
+                loop {
+                    let state = crate::pull_requests::read_listing(&daemon, ask);
                     daemon
-                        .pull_requests
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .fresh(fingerprint)
-                };
-                let state = cached.unwrap_or_else(|| {
-                    let state = crate::pull_requests::refresh(
-                        query,
-                        &daemon.config.github,
-                        path_entries.clone(),
-                    );
-                    let mut cache = daemon.pull_request_cache();
-                    cache.update(fingerprint, state);
-                    cache.snapshot()
-                });
-
-                daemon
-                    .registry
-                    .broadcast_domain(DaemonEvent::PullRequestsUpdated { state });
+                        .registry
+                        .broadcast_domain(DaemonEvent::PullRequestsUpdated { state });
+                    // Taken and cleared under one lock, so an ask landing
+                    // between the broadcast and the exit is never lost.
+                    let next = {
+                        let mut inner = daemon.lock();
+                        let next = inner.pr_refresh_next.take();
+                        inner.pr_refreshing = next;
+                        next
+                    };
+                    let Some(next) = next else {
+                        guard.released = true;
+                        break;
+                    };
+                    ask = next;
+                }
             })
             .map_err(|error| {
-                self.lock().pr_refreshing = false;
                 ProtocolError::new(
                     ErrorCode::IoError,
                     format!("cannot start pull-request refresh: {error}"),
@@ -3566,7 +3620,8 @@ impl Daemon {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .invalidate();
-                if let Err(error) = self.refresh_pull_requests(false) {
+                let scope = self.pull_request_cache().scope();
+                if let Err(error) = self.refresh_pull_requests(false, scope) {
                     tracing::warn!(
                         error = %error.message,
                         "could not refresh pull requests after creation"
@@ -4635,6 +4690,47 @@ impl Daemon {
         )
     }
 
+    fn trust_review_packs(
+        self: &Arc<Self>,
+        workspace_id: WorkspaceId,
+        provider_id: AgentProviderId,
+        profile_id: Option<AgentProfileId>,
+    ) -> Result<Response, ProtocolError> {
+        let takes_pack = self
+            .lock()
+            .agents
+            .descriptor(&provider_id)
+            .is_some_and(|descriptor| descriptor.structured_review.is_some());
+        if !takes_pack {
+            return Err(ProtocolError::invalid_request(format!(
+                "{provider_id} is not given a review pack, so it has nothing to trust"
+            )));
+        }
+        let root = crate::review::packs_root(&self.forge_paths().home);
+        crate::review::create_pack_dir(&root).map_err(|error| {
+            ProtocolError::new(
+                ErrorCode::IoError,
+                format!("cannot create {}: {error}", root.display()),
+            )
+        })?;
+        self.create_session_in(
+            workspace_id,
+            SessionKind::Agent,
+            Some(provider_id),
+            profile_id,
+            None,
+            SessionRole::Generic,
+            None,
+            None,
+            false,
+            domain::AgentLaunchOptions::default(),
+            Some("Trust Forge Review packs".into()),
+            None,
+            false,
+            Some(root),
+        )
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "existing internal callers have no model overrides or title; IPC resolves them explicitly"
@@ -4654,6 +4750,47 @@ impl Daemon {
         title: Option<String>,
         structured_review: Option<domain::StructuredReview>,
         background: bool,
+    ) -> Result<Response, ProtocolError> {
+        self.create_session_in(
+            workspace_id,
+            kind,
+            provider_id,
+            profile_id,
+            parent,
+            role,
+            resume,
+            initial_prompt,
+            read_only,
+            options,
+            title,
+            structured_review,
+            background,
+            None,
+        )
+    }
+
+    /// `cwd` overrides the workspace's own path for this launch only; a restart
+    /// runs in the workspace.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the same launch fields as create_session_with_options, plus the directory"
+    )]
+    fn create_session_in(
+        self: &Arc<Self>,
+        workspace_id: WorkspaceId,
+        kind: SessionKind,
+        provider_id: Option<AgentProviderId>,
+        profile_id: Option<AgentProfileId>,
+        parent: Option<SessionId>,
+        role: SessionRole,
+        resume: Option<String>,
+        initial_prompt: Option<String>,
+        read_only: bool,
+        options: domain::AgentLaunchOptions,
+        title: Option<String>,
+        structured_review: Option<domain::StructuredReview>,
+        background: bool,
+        cwd: Option<PathBuf>,
     ) -> Result<Response, ProtocolError> {
         let title = title
             .map(|title| title.trim().to_owned())
@@ -4711,7 +4848,7 @@ impl Daemon {
             let id = SessionId::new();
             let root_session_id = root_id.unwrap_or(id);
 
-            let cwd = ws.path.clone();
+            let cwd = cwd.unwrap_or_else(|| ws.path.clone());
             let spec = self.build_spawn_spec(
                 &mut inner,
                 kind,
@@ -7584,7 +7721,10 @@ impl Daemon {
             if self.shutdown.sleep(period) {
                 return;
             }
-            if let Err(error) = self.refresh_pull_requests(false) {
+            // Keeps the scope the GUI last asked for, unless that project is gone.
+            let scope = self.pull_request_cache().scope();
+            let scope = scope.filter(|id| self.lock().projects.contains_key(id));
+            if let Err(error) = self.refresh_pull_requests(false, scope) {
                 tracing::warn!(
                     error = %error.message,
                     "could not start automatic pull-request refresh"
@@ -8184,9 +8324,11 @@ impl PrOpeningGuard {
     }
 }
 
-/// Releases the global PR-refresh flag however the worker ends.
+/// Clears the PR-refresh flags if the worker panics or never starts. A worker
+/// that finishes hands them over itself and must not clear a newer worker's.
 struct PrRefreshingGuard {
     daemon: Arc<Daemon>,
+    released: bool,
 }
 
 /// Clears a removal's workspace marks however the request ends.
@@ -8242,7 +8384,12 @@ impl Drop for PrOpeningGuard {
 
 impl Drop for PrRefreshingGuard {
     fn drop(&mut self) {
-        self.daemon.lock().pr_refreshing = false;
+        if self.released {
+            return;
+        }
+        let mut inner = self.daemon.lock();
+        inner.pr_refreshing = None;
+        inner.pr_refresh_next = None;
     }
 }
 
@@ -10301,6 +10448,64 @@ pub(crate) mod tests {
             ]
         );
         assert!(!spec.args.iter().any(|arg| arg == "fresh prompt"));
+    }
+
+    #[test]
+    fn trusting_review_packs_starts_the_provider_in_the_pack_root_with_nothing_to_do() {
+        let (daemon, tmp, backend) = test_daemon_with_pty(FakePtyBackend::empty());
+        let workspace = seeded_workspace(&daemon, tmp.path());
+        let provider = AgentProviderId::new("claude");
+        let executable = test_support::write_fake_agent(tmp.path(), "claude", "1.0.0");
+        daemon.lock().detections.insert(
+            provider.clone(),
+            DetectionResult {
+                provider_id: provider.clone(),
+                status: DetectionStatus::Installed {
+                    executable,
+                    version: None,
+                },
+                checked_at: Timestamp::now(),
+            },
+        );
+        let refused = daemon
+            .handle_request(Request::TrustReviewPacks {
+                workspace_id: workspace,
+                provider_id: AgentProviderId::new("opencode"),
+                profile_id: None,
+            })
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+
+        daemon
+            .handle_request(Request::TrustReviewPacks {
+                workspace_id: workspace,
+                provider_id: provider,
+                profile_id: None,
+            })
+            .unwrap();
+        let root = crate::review::packs_root(&daemon.forge_paths().home);
+        assert!(root.is_dir());
+        let spec = backend.last_spawn().unwrap();
+        assert_eq!(spec.cwd, root);
+        assert!(
+            !spec.args.iter().any(|arg| arg == "--add-dir"
+                || arg == "--session-id"
+                || arg == "--permission-mode"),
+            "no pack, no review mode: {:?}",
+            spec.args
+        );
+        let follows_a_flag = |at: usize| {
+            at.checked_sub(1)
+                .is_some_and(|before| spec.args[before].starts_with("--"))
+        };
+        assert!(
+            spec.args
+                .iter()
+                .enumerate()
+                .all(|(at, arg)| arg.starts_with("--") || follows_a_flag(at)),
+            "every value belongs to a flag, so no prompt: {:?}",
+            spec.args
+        );
     }
 
     /// A `[sessions].term` with no terminfo entry must not reach the child: an

@@ -30,6 +30,14 @@ Three pieces own it, in that order:
    2-second grace, so one stuck on a permission prompt does not hold a slot. A
    run whose reviewer never answers fails at `[review] timeout_secs` (at most
    24 h). However the run ends, its reviewer session is stopped and closed.
+   The pack lives in `<forge home>/review-packs/<run>` and reaches the
+   reviewer as `--add-dir`; a provider that asks to trust a directory it
+   has not seen asks once for that root, and the root itself survives the
+   startup sweep (only its contents go) so that answer keeps covering every
+   later pack. Settings › Agents › Forge Review packs offers
+   `TrustReviewPacks`, which opens the reviewer per account in that root so
+   the person answers the provider's own question there; Forge never writes
+   the provider's configuration.
 4. Parse the last assistant message for the `forge.review/v1` JSON object, then
    validate it. The full diff, the pack and the reviewer's transcript are never
    stored; a finding keeps only its capped evidence and suggestion.

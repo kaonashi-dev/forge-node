@@ -120,13 +120,19 @@ fn refresh_coalesces_reuses_cache_and_snapshot_never_invokes_gh() {
 
     assert_eq!(
         client
-            .request(Request::RefreshPullRequests { force: false })
+            .request(Request::RefreshPullRequests {
+                force: false,
+                project_id: None,
+            })
             .expect("first refresh"),
         Response::Ack
     );
     assert_eq!(
         client
-            .request(Request::RefreshPullRequests { force: false })
+            .request(Request::RefreshPullRequests {
+                force: false,
+                project_id: None,
+            })
             .expect("coalesced refresh"),
         Response::Ack
     );
@@ -153,7 +159,10 @@ fn refresh_coalesces_reuses_cache_and_snapshot_never_invokes_gh() {
     assert!(pull_request.relations.authored);
 
     client
-        .request(Request::RefreshPullRequests { force: false })
+        .request(Request::RefreshPullRequests {
+            force: false,
+            project_id: None,
+        })
         .expect("fresh cached refresh");
     let cached = pull_request_event(&events, common::DEADLINE);
     assert_eq!(cached, state, "fresh refresh rebroadcasts the cached state");
@@ -186,7 +195,10 @@ fn missing_gh_is_readable_and_does_not_kill_the_daemon() {
     common::add_main_workspace(&client, &repo);
 
     client
-        .request(Request::RefreshPullRequests { force: false })
+        .request(Request::RefreshPullRequests {
+            force: false,
+            project_id: None,
+        })
         .expect("refresh ack");
     let state = pull_request_event(&events, common::DEADLINE);
     let error = state.error.expect("global error when every host fails");
@@ -241,7 +253,10 @@ fn exit_one_with_partial_graphql_data_keeps_successful_repositories() {
     write_gh(&gh, &counter, &response, 1, false);
 
     client
-        .request(Request::RefreshPullRequests { force: false })
+        .request(Request::RefreshPullRequests {
+            force: false,
+            project_id: None,
+        })
         .expect("partial refresh ack");
     let state = pull_request_event(&events, common::DEADLINE);
     assert_eq!(state.error, None, "parseable host data is a host success");
@@ -783,7 +798,10 @@ fn a_pull_request_read_by_url_is_pinned_across_refreshes_and_only_open_ones_are_
     // The listing answers without #99; the pin keeps it.
     write_gh(&gh, &counter, &complete_response("Acme/Forge"), 0, false);
     client
-        .request(Request::RefreshPullRequests { force: true })
+        .request(Request::RefreshPullRequests {
+            force: true,
+            project_id: None,
+        })
         .expect("refresh ack");
     let refreshed = pull_request_event(&events, common::DEADLINE);
     let numbers: Vec<u32> = refreshed.pull_requests.iter().map(|pr| pr.number).collect();
@@ -814,4 +832,236 @@ fn a_pull_request_read_by_url_is_pinned_across_refreshes_and_only_open_ones_are_
         .expect("fetch ack");
     let error = fetched_event(&events).expect("a merged pull request is refused");
     assert!(error.contains("merged"), "{error}");
+}
+
+/// Like `write_gh`, but appends each invocation's argv to `args`, one per line,
+/// followed by a `---` line.
+fn write_recording_gh(path: &Path, args: &Path, response: &str, stderr: &str, exit: i32) {
+    assert!(
+        !response.contains('\'') && !stderr.contains('\''),
+        "fixture must be shell-quotable"
+    );
+    let args = args.display();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{args}\"\nprintf '%s\\n' --- >> \"{args}\"\n\
+         /bin/sleep 1\nprintf '%s\\n' '{response}'\nprintf '%s\\n' '{stderr}' >&2\nexit {exit}\n"
+    );
+    fs::write(path, script).expect("write fake gh");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+}
+
+fn recorded_calls(args: &Path) -> Vec<String> {
+    fs::read_to_string(args)
+        .unwrap_or_default()
+        .split("---\n")
+        .filter(|call| !call.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn project_named(client: &client::Client, name: &str) -> domain::ProjectId {
+    let Response::Snapshot { projects, .. } =
+        client.request(Request::GetSnapshot).expect("snapshot")
+    else {
+        panic!("expected snapshot");
+    };
+    projects
+        .iter()
+        .find(|project| project.root_path.file_name().and_then(|n| n.to_str()) == Some(name))
+        .expect("project")
+        .id
+}
+
+fn refused_with(result: Result<Response, client::ClientError>, code: protocol::ErrorCode) {
+    match result {
+        Err(client::ClientError::Protocol(error)) => assert_eq!(error.code, code, "{error:?}"),
+        other => panic!("expected {code:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_scoped_refresh_asks_only_its_project_even_when_it_lands_during_another() {
+    let harness = common::Harness::new();
+    let gh = harness.root().join("scoped-gh");
+    let args = harness.root().join("scoped-args");
+    write_recording_gh(&gh, &args, &complete_response("Acme/One"), "", 0);
+    let one = github_repo(harness.root(), "scoped-one", "git@github.com:Acme/One.git");
+    let two = github_repo(harness.root(), "scoped-two", "git@github.com:Acme/Two.git");
+    let daemon = harness.boot_with(|config| {
+        config.github.executable = gh.to_string_lossy().into_owned();
+    });
+    let client = daemon.connect("scenario-scoped-refresh");
+    let events = client.events();
+    common::add_main_workspace(&client, &one);
+    common::add_main_workspace(&client, &two);
+    let one_id = project_named(&client, "scoped-one");
+
+    refused_with(
+        client.request(Request::RefreshPullRequests {
+            force: false,
+            project_id: Some(domain::ProjectId::new()),
+        }),
+        protocol::ErrorCode::InvalidRequest,
+    );
+
+    // The fake gh sleeps, so the scoped ask lands while the unscoped one runs.
+    for project_id in [None, Some(one_id)] {
+        assert_eq!(
+            client
+                .request(Request::RefreshPullRequests {
+                    force: false,
+                    project_id,
+                })
+                .expect("refresh ack"),
+            Response::Ack
+        );
+    }
+    let everything = pull_request_event(&events, common::DEADLINE);
+    assert_eq!(everything.project_id, None);
+    assert_eq!(everything.sources.len(), 2);
+    let scoped = pull_request_event(&events, common::DEADLINE);
+    assert_eq!(scoped.project_id, Some(one_id));
+    assert_eq!(scoped.sources.len(), 1);
+    assert_eq!(scoped.sources[0].project_id, one_id);
+
+    let calls = recorded_calls(&args);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(!calls[0].contains("repo:"), "{}", calls[0]);
+    assert!(
+        calls[1].contains(
+            "reviewRequestedQuery=is:open is:pr review-requested:@me archived:false repo:Acme/One\n"
+        ),
+        "{}",
+        calls[1]
+    );
+    assert!(!calls[1].contains("Acme/Two"), "{}", calls[1]);
+}
+
+#[test]
+fn a_merge_reads_its_context_sends_the_head_and_drops_the_merged_pull_request() {
+    let harness = common::Harness::new();
+    let gh = harness.root().join("merge-gh");
+    let counter = harness.root().join("merge-count");
+    write_gh(&gh, &counter, &complete_response("Acme/Forge"), 0, false);
+    let repo = github_repo(harness.root(), "forge", "git@github.com:Acme/Forge.git");
+    let daemon = harness.boot_with(|config| {
+        config.github.executable = gh.to_string_lossy().into_owned();
+    });
+    let client = daemon.connect("scenario-pr-merge");
+    let events = client.events();
+    common::add_main_workspace(&client, &repo);
+    client
+        .request(Request::RefreshPullRequests {
+            force: true,
+            project_id: None,
+        })
+        .expect("refresh ack");
+    let listed = pull_request_event(&events, common::DEADLINE);
+    assert!(listed.pull_requests.iter().any(|pr| pr.number == 17));
+
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let context_args = harness.root().join("context-args");
+    write_recording_gh(
+        &gh,
+        &context_args,
+        &format!(
+            r#"{{"data":{{"repository":{{"pullRequest":{{"state":"OPEN","title":"Ship cached PRs","body":"","headRefOid":"{head}","author":{{"login":"forgeuser"}},"commits":{{"totalCount":1,"nodes":[{{"commit":{{"messageHeadline":"Cache","messageBody":"","authors":{{"nodes":[{{"name":"Ana","email":"ana@example.com","user":{{"login":"ana"}}}}]}}}}}}]}}}}}}}}}}"#
+        ),
+        "",
+        0,
+    );
+    let merge_context = || Request::GetPullRequestMergeContext {
+        host: "github.com".into(),
+        repository: "Acme/Forge".into(),
+        number: 17,
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            client.request(merge_context()).expect("context ack"),
+            Response::Ack
+        );
+    }
+    let read = common::wait_for(&events, common::DEADLINE, |event| {
+        matches!(event, DaemonEvent::PullRequestMergeContextRead { .. })
+    })
+    .expect("PullRequestMergeContextRead");
+    let DaemonEvent::PullRequestMergeContextRead { context, error, .. } = read else {
+        unreachable!()
+    };
+    assert_eq!(error, None);
+    let context = context.expect("context");
+    assert_eq!(context.head_oid, head);
+    assert_eq!(context.commits[0].authors[0].email, "ana@example.com");
+    assert_eq!(
+        recorded_calls(&context_args).len(),
+        1,
+        "the second read coalesced"
+    );
+
+    let merge = |head_oid: &str| Request::MergePullRequest {
+        host: "github.com".into(),
+        repository: "Acme/Forge".into(),
+        number: 17,
+        method: domain::MergeMethod::Squash,
+        subject: "Ship cached PRs (#17)".into(),
+        body: "- Cache".into(),
+        head_oid: head_oid.into(),
+        delete_branch: false,
+    };
+    let refused_args = harness.root().join("refused-args");
+    write_recording_gh(
+        &gh,
+        &refused_args,
+        "",
+        "Pull request Acme/Forge#17 is not mergeable",
+        1,
+    );
+    refused_with(
+        client.request(merge("abc123")),
+        protocol::ErrorCode::InvalidRequest,
+    );
+    assert!(
+        recorded_calls(&refused_args).is_empty(),
+        "refused before gh"
+    );
+    assert_eq!(
+        client.request(merge(head)).expect("merge ack"),
+        Response::Ack
+    );
+    refused_with(client.request(merge(head)), protocol::ErrorCode::Conflict);
+    let refused = common::wait_for(&events, common::DEADLINE, |event| {
+        matches!(event, DaemonEvent::PullRequestMerged { .. })
+    })
+    .expect("PullRequestMerged");
+    let DaemonEvent::PullRequestMerged { error, .. } = refused else {
+        unreachable!()
+    };
+    assert!(error.expect("host refusal").contains("not mergeable"));
+
+    let merge_args = harness.root().join("merge-args");
+    write_recording_gh(&gh, &merge_args, "", "", 0);
+    assert_eq!(
+        client.request(merge(head)).expect("merge ack"),
+        Response::Ack
+    );
+    let state = pull_request_event(&events, common::DEADLINE);
+    assert!(
+        !state.pull_requests.iter().any(|pr| pr.number == 17),
+        "the merged pull request left the listing"
+    );
+    let merged = common::wait_for(&events, common::DEADLINE, |event| {
+        matches!(event, DaemonEvent::PullRequestMerged { .. })
+    })
+    .expect("PullRequestMerged");
+    assert!(matches!(
+        merged,
+        DaemonEvent::PullRequestMerged { error: None, .. }
+    ));
+    assert_eq!(
+        recorded_calls(&merge_args),
+        [format!(
+            "pr\nmerge\n--repo=github.com/Acme/Forge\n--squash\n--subject=Ship cached PRs (#17)\n\
+             --body=- Cache\n--match-head-commit={head}\n--\n17\n"
+        )]
+    );
 }

@@ -143,9 +143,10 @@ standing for the remote's default branch, not a branch of its own.
 Acks **immediately** and reports through `DaemonEvent::RemoteRefsUpdated
 { project_id, remote, updated, error }`. The ack means *started*, not *done*.
 
-Like `CreatePullRequest`, `RefreshPullRequests` and `DraftWithJuva`, fetch uses
-the ack-on-start, event-on-completion model. Network work runs on a daemon
-worker so the initiating request does not wait for it.
+Like `CreatePullRequest`, `RefreshPullRequests`, `MergePullRequest` and
+`DraftWithJuva`, fetch uses the ack-on-start, event-on-completion model.
+Network work runs on a daemon worker so the initiating request does not wait
+for it.
 
 A fetch already in flight for the same project is **coalesced, not queued**
 (`Inner::fetching`): the second request acks and rides the first one's result.

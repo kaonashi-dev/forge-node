@@ -24,8 +24,13 @@ pub enum Command {
     RunSpec,
     /// A spec run from an idea or an issue.
     DraftSpec,
-    /// A pasted pull-request link, opened as if its sidebar row were pressed.
+    /// Forge Review for a pasted pull-request link.
     ReviewPullRequestLink,
+    /// The pull request view for a pasted link.
+    OpenPullRequestLink,
+    /// A link typed into the palette itself.
+    OpenPullRequest(crate::pr_url::PullRequestLink),
+    ReviewPullRequest(crate::pr_url::PullRequestLink),
     /// A base, or `"system"`.
     Theme(String),
     NewAgent(domain::AgentProviderId, Option<domain::AgentProfileId>),
@@ -65,7 +70,10 @@ impl Command {
             Command::ToggleSidebar => &glyphs::PANEL_LEFT_OPEN,
             Command::NewWorktree => &glyphs::WORKTREE,
             Command::RunSpec | Command::DraftSpec => &glyphs::SPAWN_CHILD,
-            Command::ReviewPullRequestLink => &glyphs::PULL_REQUEST,
+            Command::ReviewPullRequestLink
+            | Command::OpenPullRequestLink
+            | Command::OpenPullRequest(_)
+            | Command::ReviewPullRequest(_) => &glyphs::PULL_REQUEST,
             Command::Theme(_) => &glyphs::APPEARANCE,
             Command::RunAction(_) => &glyphs::PLAY,
             Command::Settings(section) => section.icon(),
@@ -305,12 +313,31 @@ impl Default for Palette {
     }
 }
 
+/// A pull-request link typed into the palette opens straight from it.
+fn link_entries(link: &crate::pr_url::PullRequestLink) -> [Entry; 2] {
+    let name = format!("{}#{}", link.repository, link.number);
+    [
+        Entry::Command {
+            label: format!("Open Pull Request {name}"),
+            command: Command::OpenPullRequest(link.clone()),
+        },
+        Entry::Command {
+            label: format!("Review Pull Request {name}"),
+            command: Command::ReviewPullRequest(link.clone()),
+        },
+    ]
+}
+
 fn commands() -> Vec<(String, Command)> {
     let out = vec![
         ("New Terminal".to_string(), Command::NewShell),
         ("New Worktree".to_string(), Command::NewWorktree),
         ("Run Spec…".to_string(), Command::RunSpec),
         ("Draft Spec…".to_string(), Command::DraftSpec),
+        (
+            "Open Pull Request…".to_string(),
+            Command::OpenPullRequestLink,
+        ),
         (
             "Review Pull Request…".to_string(),
             Command::ReviewPullRequestLink,
@@ -512,6 +539,16 @@ impl Palette {
     }
 
     fn compute_entries(&self, scope: Scope, text: &str) -> Vec<Entry> {
+        let mut entries = self.ranked_entries(scope, text);
+        if matches!(scope, Scope::Everything | Scope::Commands)
+            && let Ok(link) = crate::pr_url::parse(text)
+        {
+            entries.splice(0..0, link_entries(&link));
+        }
+        entries
+    }
+
+    fn ranked_entries(&self, scope: Scope, text: &str) -> Vec<Entry> {
         match scope {
             Scope::Commands => rank_entries(self.command_entries(false), text),
             Scope::Launch => rank_entries(self.command_entries(true), text),
@@ -803,6 +840,36 @@ mod tests {
             .map(|e| e.label().to_string())
             .collect();
         assert_eq!(labels, vec!["Projects".to_string()]);
+    }
+
+    #[test]
+    fn a_pasted_pull_request_link_leads_with_opening_and_reviewing_it() {
+        let mut palette = Palette::default();
+        palette.show(Scope::Everything);
+        typed(
+            &mut palette,
+            "https://github.com/acme/widgets/pull/12/files",
+        );
+        let entries = palette.entries();
+        let link = crate::pr_url::parse("https://github.com/acme/widgets/pull/12").expect("link");
+        assert_eq!(
+            entries.first(),
+            Some(&Entry::Command {
+                label: "Open Pull Request acme/widgets#12".into(),
+                command: Command::OpenPullRequest(link.clone()),
+            })
+        );
+        assert_eq!(
+            entries.get(1).map(Entry::label),
+            Some("Review Pull Request acme/widgets#12")
+        );
+        typed(&mut palette, "open pull");
+        assert!(
+            palette
+                .entries()
+                .iter()
+                .any(|entry| entry.label() == "Open Pull Request…")
+        );
     }
 
     #[test]

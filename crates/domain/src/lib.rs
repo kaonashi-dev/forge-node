@@ -15,6 +15,7 @@ pub mod external;
 pub mod file;
 pub mod ids;
 pub mod orchestration;
+pub mod pr_merge;
 pub mod pr_review;
 pub mod pr_task;
 pub mod project;
@@ -68,6 +69,10 @@ pub use ids::{
     AgentProfileId, AgentProviderId, AttemptId, ClientId, ContextId, ProjectActionId,
     ProjectGroupId, ProjectId, ReviewId, RunId, SessionId, ShareRuleId, SpecRunId, TaskId,
     TerminalId, Timestamp, WorkspaceId,
+};
+pub use pr_merge::{
+    compose_merge_message, CoAuthors, MergeAuthor, MergeCommit, MergeContext, MergeMessage,
+    MergeMethod,
 };
 pub use pr_review::{
     builtin_recipes, compose_review_prompt, explainer_path, recipe_or_default, ReviewRecipe,

@@ -162,10 +162,11 @@ pub struct AppState {
     /// Spec runs waiting on the person, derived when the store changes.
     pub spec_waiting: Vec<domain::SpecRunId>,
     pub pr_link: Option<crate::pr_link::LinkDialog>,
+    pub pr_merge: Option<crate::pr_merge::MergeDialog>,
     /// A Refresh the person pressed is in flight; cleared by the update.
     pub pr_refreshing: bool,
-    /// The connection generation the Pull Requests view read on its own.
-    pr_auto_read: Option<u64>,
+    /// The connection generation and project the Pull Requests view read on its own.
+    pr_auto_read: Option<(u64, Option<domain::ProjectId>)>,
     /// The pull-request filter field, shared by the panel across switches.
     pub pr_query: rune::TextEdit,
     /// `ui.diff.split` as this window last read or wrote it.
@@ -286,6 +287,7 @@ impl AppState {
             spec_panel: None,
             spec_waiting: Vec::new(),
             pr_link: None,
+            pr_merge: None,
             pr_refreshing: false,
             pr_auto_read: None,
             pr_query: rune::TextEdit::new(""),
@@ -639,6 +641,7 @@ impl AppState {
             || self.spec_dialog.is_some()
             || self.spec_panel.is_some()
             || self.pr_link.is_some()
+            || self.pr_merge.is_some()
             || self.rename.is_some()
             || self.confirm_close.is_some()
             || self.settings.confirm_reset
@@ -1184,6 +1187,15 @@ impl AppState {
                 Command::RunSpec => self.open_run_spec(crate::spec_run::SpecMode::Run),
                 Command::DraftSpec => self.open_run_spec(crate::spec_run::SpecMode::Draft),
                 Command::ReviewPullRequestLink => self.open_pr_link(),
+                Command::OpenPullRequestLink => {
+                    self.open_pr_link_for(crate::pr_link::LinkTarget::Detail);
+                }
+                Command::OpenPullRequest(link) => {
+                    self.open_pr_url(&link, crate::pr_link::LinkTarget::Detail);
+                }
+                Command::ReviewPullRequest(link) => {
+                    self.open_pr_url(&link, crate::pr_link::LinkTarget::Review);
+                }
                 Command::Theme(base) => self.choose_theme(base),
                 Command::FindInFiles => self.find_in_files(),
                 Command::SplitPane => {
@@ -1283,8 +1295,9 @@ impl AppState {
 
     /// The person asked: past the daemon's cache, and shown as in flight.
     pub fn refresh_pull_requests(&mut self) {
+        let project = self.workbench_project().map(|(project, ..)| project);
         if let Some(connection) = &self.connection
-            && connection.refresh_pull_requests(true).is_ok()
+            && connection.refresh_pull_requests(true, project).is_ok()
         {
             self.pr_refreshing = true;
         }
@@ -1737,19 +1750,24 @@ impl AppState {
     /// The Pull Requests view reads once per connection when it is shown and
     /// nothing has been read yet, rather than waiting for a press.
     fn sync_pull_requests(&mut self) {
-        let unread = self
-            .store
-            .as_ref()
-            .is_some_and(|store| store.pull_requests.refreshed_at.is_none());
+        let project = self.workbench_project().map(|(project, ..)| project);
+        let stale = self.store.as_ref().is_some_and(|store| {
+            store.pull_requests.refreshed_at.is_none() || store.pull_requests.project_id != project
+        });
+        let asked = Some((self.generation, project));
         if self.workbench.panel != Panel::PullRequests
             || !self.sidebar.is_open()
-            || !unread
-            || self.pr_auto_read == Some(self.generation)
+            || !stale
+            || self.pr_auto_read == asked
         {
             return;
         }
-        self.pr_auto_read = Some(self.generation);
-        self.refresh_pull_requests();
+        self.pr_auto_read = asked;
+        if let Some(connection) = &self.connection
+            && connection.refresh_pull_requests(false, project).is_ok()
+        {
+            self.pr_refreshing = true;
+        }
     }
 
     fn sync_config(&mut self) {
@@ -1888,6 +1906,7 @@ impl AppState {
                 self.icon_picker_reconnected();
                 crate::code_review::reconnected(self);
                 self.pr_link_reconnected();
+                self.merge_reconnected();
                 self.spec_panel_reconnected();
                 self.session_changes.loading = false;
                 self.usage.pending = None;
@@ -2018,6 +2037,31 @@ impl AppState {
                     } => {
                         self.pr_link_fetched(host, repository, *number, error.clone());
                         self.review_link_fetched(host, repository, *number, error.clone());
+                        return true;
+                    }
+                    client::DaemonEvent::PullRequestMergeContextRead {
+                        host,
+                        repository,
+                        number,
+                        context,
+                        error,
+                    } => {
+                        self.merge_context_read(
+                            host,
+                            repository,
+                            *number,
+                            context.as_ref(),
+                            error.clone(),
+                        );
+                        return true;
+                    }
+                    client::DaemonEvent::PullRequestMerged {
+                        host,
+                        repository,
+                        number,
+                        error,
+                    } => {
+                        self.pull_request_merged(host, repository, *number, error.clone());
                         return true;
                     }
                     client::DaemonEvent::EditorFocusRequested { session_id, .. } => {
@@ -2503,6 +2547,13 @@ impl AppState {
                 if label == "FetchPullRequest" && !ok {
                     self.pr_link_refused(&message);
                     self.review_link_refused(&message);
+                }
+                if label == "TrustReviewPacks" && !ok {
+                    self.toasts
+                        .danger("The agent did not start", message.clone());
+                }
+                if matches!(label, "GetPullRequestMergeContext" | "MergePullRequest") && !ok {
+                    self.merge_refused(&message);
                 }
                 if label == "RefreshPullRequests" && !ok && self.pr_refreshing {
                     self.pr_refreshing = false;
@@ -3961,6 +4012,195 @@ mod tests {
         let dialog = state.pr_link.as_ref().expect("the dialog stays");
         assert!(dialog.pending.is_none());
         assert_eq!(dialog.error.as_deref(), Some("acme/widgets#10 is merged"));
+    }
+
+    #[test]
+    fn a_link_typed_into_the_palette_opens_that_pull_requests_view() {
+        let mut state = state();
+        let (_, project) = first_checkout(&state);
+        state
+            .store
+            .as_mut()
+            .expect("store")
+            .pull_requests
+            .pull_requests = vec![linked_pr(project, "Acme/Widgets", 7)];
+        let link = crate::pr_url::parse("https://github.com/acme/widgets/pull/7").expect("link");
+        state.open_pr_url(&link, crate::pr_link::LinkTarget::Detail);
+        assert!(state.pr_link.is_none());
+        assert_eq!(state.workbench.mode, CenterMode::PrDetail);
+        assert_eq!(
+            state.workbench.pr_detail.as_deref(),
+            Some(crate::pr_filters::key(&linked_pr(project, "Acme/Widgets", 7)).as_str())
+        );
+        assert_eq!(pinned_number(&state), None, "the review is not started");
+    }
+
+    #[test]
+    fn merging_drafts_one_co_author_sends_the_edited_message_and_closes_on_success() {
+        let mut state = state();
+        let (_, project) = first_checkout(&state);
+        let (handle, rx) = ConnectionHandle::test_handle(Arc::new(Metrics::default()));
+        state.connection = Some(handle);
+        let pr = linked_pr(project, "Acme/Widgets", 7);
+        state.open_merge(&pr);
+        let Ok(crate::connection::Command::MergeContext(link)) = rx.try_recv() else {
+            panic!("expected MergeContext");
+        };
+        assert_eq!(link.number, 7);
+        assert!(!state.pr_merge.as_ref().expect("dialog").can_merge());
+
+        let claude = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+        let commit = |headline: &str| domain::MergeCommit {
+            headline: headline.into(),
+            body: claude.into(),
+            authors: Vec::new(),
+        };
+        let context = domain::MergeContext {
+            title: "Ship".into(),
+            body: String::new(),
+            author: "sam".into(),
+            head_oid: "a".repeat(40),
+            commits: vec![commit("One"), commit("Two")],
+            commits_total: 2,
+        };
+        let generation = state.generation;
+        let daemon = |event| UiEvent::Daemon {
+            generation,
+            event: Box::new(event),
+        };
+        let mut tx = Tx::default();
+        state.apply_events(
+            vec![daemon(client::DaemonEvent::PullRequestMergeContextRead {
+                host: "github.com".into(),
+                repository: "acme/widgets".into(),
+                number: 7,
+                context: Some(context),
+                error: None,
+            })],
+            &mut tx,
+        );
+        let dialog = state.pr_merge.as_mut().expect("dialog");
+        assert_eq!(dialog.subject.text, "Ship (#7)");
+        assert_eq!(
+            dialog.body.text,
+            "- One\n- Two\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+        );
+        dialog.subject = rune::TextEdit::new("Ship it (#7)");
+        state.submit_merge();
+        let Ok(crate::connection::Command::MergePullRequest(ask)) = rx.try_recv() else {
+            panic!("expected MergePullRequest");
+        };
+        assert_eq!(ask.method, domain::MergeMethod::Squash);
+        assert_eq!(ask.subject, "Ship it (#7)");
+        assert_eq!(ask.head_oid, "a".repeat(40));
+        assert!(ask.delete_branch);
+
+        let merged = |error: Option<&str>| {
+            daemon(client::DaemonEvent::PullRequestMerged {
+                host: "github.com".into(),
+                repository: "Acme/Widgets".into(),
+                number: 7,
+                error: error.map(str::to_owned),
+            })
+        };
+        state.apply_events(vec![merged(Some("Required checks are failing"))], &mut tx);
+        let dialog = state.pr_merge.as_ref().expect("a refusal keeps the dialog");
+        assert_eq!(dialog.error.as_deref(), Some("Required checks are failing"));
+        assert!(dialog.can_merge(), "the person may try again");
+
+        state.submit_merge();
+        let _ = rx.try_recv();
+        state.apply_events(vec![merged(None)], &mut tx);
+        assert!(state.pr_merge.is_none());
+    }
+
+    #[test]
+    fn each_reviewer_account_can_open_the_agent_in_the_review_packs() {
+        let mut state = state();
+        let (workspace, _) = first_checkout(&state);
+        let (handle, rx) = ConnectionHandle::test_handle(Arc::new(Metrics::default()));
+        state.connection = Some(handle);
+        let mut claude = crate::test_support::provider("claude", true, true, true);
+        claude.descriptor.structured_review = Some(domain::StructuredReviewStyle {
+            session_id_flag: "--session-id".into(),
+            add_dir_flag: "--add-dir".into(),
+        });
+        let opencode = crate::test_support::provider("opencode", true, true, true);
+        let work = domain::AgentProfile {
+            id: domain::AgentProfileId::new(),
+            provider_id: domain::AgentProviderId::new("claude"),
+            name: "Work".into(),
+            executable: None,
+            config_dir: Some(".claude-work".into()),
+            args: Vec::new(),
+            created_at: domain::Timestamp::now(),
+        };
+        let store = state.store.as_mut().expect("store");
+        store.providers = vec![claude, opencode];
+        store.agent_profiles = vec![work.clone()];
+        let accounts = crate::settings::agents::review_accounts(store);
+        let labels: Vec<&str> = accounts.iter().map(|(.., label)| label.as_str()).collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(accounts[1].1, Some(work.id));
+
+        state.workbench.workspace = Some(workspace);
+        state.trust_review_packs(domain::AgentProviderId::new("claude"), Some(work.id));
+        let Ok(crate::connection::Command::TrustReviewPacks {
+            workspace_id,
+            provider_id,
+            profile_id,
+        }) = rx.try_recv()
+        else {
+            panic!("expected TrustReviewPacks");
+        };
+        assert_eq!(workspace_id, workspace);
+        assert_eq!(provider_id.as_str(), "claude");
+        assert_eq!(profile_id, Some(work.id));
+    }
+
+    #[test]
+    fn a_merge_in_flight_when_the_connection_drops_says_so() {
+        let mut state = state();
+        let (handle, _rx) = ConnectionHandle::test_handle(Arc::new(Metrics::default()));
+        state.connection = Some(handle);
+        state.open_merge(&linked_pr(None, "acme/widgets", 7));
+        state.merge_reconnected();
+        let dialog = state.pr_merge.as_ref().expect("dialog");
+        assert!(!dialog.reading);
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some(crate::pr_merge::MERGE_DROPPED)
+        );
+    }
+
+    #[test]
+    fn the_pull_requests_view_reads_only_the_focused_project_and_again_when_it_changes() {
+        let mut state = state();
+        let (workspace, project) = first_checkout(&state);
+        let (handle, rx) = ConnectionHandle::test_handle(Arc::new(Metrics::default()));
+        state.connection = Some(handle);
+        state.workbench.workspace = Some(workspace);
+        state.workbench.panel = Panel::PullRequests;
+        state.sidebar.set_open(true);
+        state.sync_pull_requests();
+        let Ok(crate::connection::Command::RefreshPullRequests { force, project_id }) =
+            rx.try_recv()
+        else {
+            panic!("expected RefreshPullRequests");
+        };
+        assert!(!force);
+        assert_eq!(project_id, project);
+        state.sync_pull_requests();
+        assert!(rx.try_recv().is_err(), "asked once per project");
+
+        state.store.as_mut().expect("store").pull_requests = domain::PullRequestState {
+            refreshed_at: Some(domain::Timestamp::now()),
+            project_id: project,
+            ..domain::PullRequestState::default()
+        };
+        state.pr_auto_read = None;
+        state.sync_pull_requests();
+        assert!(rx.try_recv().is_err(), "the listing already covers it");
     }
 
     #[test]

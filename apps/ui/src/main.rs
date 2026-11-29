@@ -29,6 +29,7 @@ mod palette;
 mod pr_detail;
 mod pr_filters;
 mod pr_link;
+mod pr_merge;
 mod pr_review;
 mod pr_url;
 mod probe;

@@ -256,11 +256,85 @@ pub fn section(s: &AppState, k: &Kit) -> El {
         .gap(crate::ds::SPACE_8)
         .child(overview)
         .child(gestures.build(k))
+        .child(pull_requests(s, k))
         .child(updates(s, k))
         .child(config)
         .child(daemon)
         .children(notice(s, k))
         .child(danger)
+}
+
+fn pull_requests(s: &AppState, k: &Kit) -> El {
+    use crate::pr_merge::{self, CO_AUTHOR_CHOICES, METHODS};
+    let method = pr_merge::method(s.pref(pr_merge::MERGE_METHOD_KEY));
+    let method_labels: Vec<&str> = METHODS.iter().map(|(_, _, label)| *label).collect();
+    let methods = SegmentedControl::new(
+        &method_labels,
+        METHODS.iter().position(|(choice, ..)| *choice == method),
+    )
+    .label("Merge method")
+    .fit()
+    .on_pick(|s: &mut AppState, index: usize, _tx| {
+        if let Some((_, stored, _)) = METHODS.get(index) {
+            s.write_pref(pr_merge::MERGE_METHOD_KEY, stored);
+        }
+    })
+    .build(k)
+    .key("general-merge-method");
+    let co_authors = pr_merge::co_authors(s.pref(pr_merge::CO_AUTHORS_KEY));
+    let co_author_labels: Vec<&str> = CO_AUTHOR_CHOICES
+        .iter()
+        .map(|(_, _, label)| *label)
+        .collect();
+    let credits = SegmentedControl::new(
+        &co_author_labels,
+        CO_AUTHOR_CHOICES
+            .iter()
+            .position(|(choice, ..)| *choice == co_authors),
+    )
+    .label("Co-authors in the message")
+    .fit()
+    .on_pick(|s: &mut AppState, index: usize, _tx| {
+        if let Some((_, stored, _)) = CO_AUTHOR_CHOICES.get(index) {
+            s.write_pref(pr_merge::CO_AUTHORS_KEY, stored);
+        }
+    })
+    .build(k)
+    .key("general-merge-co-authors");
+    let delete = pr_merge::delete_branch(s.pref(pr_merge::DELETE_BRANCH_KEY));
+    let delete_switch = rune_kit::Switch::new(delete)
+        .label("Delete the branch after merging".to_string())
+        .hide_label()
+        .on_toggle(|s: &mut AppState| {
+            let next = !pr_merge::delete_branch(s.pref(pr_merge::DELETE_BRANCH_KEY));
+            s.write_pref(pr_merge::DELETE_BRANCH_KEY, super::prefs::flag_value(next));
+        })
+        .build(k)
+        .key("general-merge-delete-branch");
+    group(
+        "general-pull-requests",
+        "Pull requests",
+        Some("How Merge… on a pull request asks the host. The message stays editable before it goes."),
+    )
+    .child(setting_row(
+        k,
+        "Merge method",
+        Some("Squash lands the pull request as one commit titled “Title (#N)”."),
+        methods,
+    ))
+    .child(setting_row(
+        k,
+        "Co-authors",
+        Some("One keeps the most credited co-author, so repeated trailers collapse into a single line."),
+        credits,
+    ))
+    .child(setting_row(
+        k,
+        "Delete the branch",
+        Some("Removes the head branch on the host once merged."),
+        delete_switch,
+    ))
+    .build(k)
 }
 
 /// Requests that need an answer from the daemon show only while it is

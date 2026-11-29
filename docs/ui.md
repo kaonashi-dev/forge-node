@@ -66,12 +66,18 @@ rename, duplicate, move, delete) go through the daemon (`fs-service`), never
 Changes is a fused workspace diff; the Git panel adds commit (with Juva), fetch,
 stopped rebase/merge/cherry-pick actions and branch compare. A session's own
 changes are read separately (`GetSessionChanges`). Pull requests are a cached
-read of the daemon's last refresh; the list filters by scope and text, and a
-row opens a detail tab. "Review Pull Request…" in the palette takes a pasted
-link (`pr_url`) and opens the same detail; one the last refresh did not list is
-read with `FetchPullRequest` and kept across refreshes (open ones only).
-Opening or composing a pull request is an agent launch or the normal
-`CommitAndOpenPullRequest` request.
+read of the daemon's last refresh, narrowed to the focused checkout's project
+(`RefreshPullRequests { project_id }`) and read again when that project
+changes; the list filters by scope and text, and a row opens a detail tab.
+"Open Pull Request…" in the palette takes a pasted link (`pr_url`) and opens
+that detail, "Review Pull Request…" opens Forge Review for it, and a link typed
+straight into the palette offers both. One the last refresh did not list is read
+with `FetchPullRequest` and kept across refreshes (open ones only). Merge… on
+the detail reads the commits (`GetPullRequestMergeContext`), drafts an editable
+message with `domain::compose_merge_message` (`Title (#N)`, the summary bullets,
+and the co-authors Settings › General keeps: one by default) and sends
+`MergePullRequest` pinned to the head it read. Opening or composing a pull
+request is an agent launch or the normal `CommitAndOpenPullRequest` request.
 
 ## Terminal
 

@@ -153,8 +153,11 @@ pub enum Command {
     /// `force` re-reads past the daemon's cache TTL.
     RefreshPullRequests {
         force: bool,
+        project_id: Option<domain::ProjectId>,
     },
     FetchPullRequest(crate::pr_url::PullRequestLink),
+    MergeContext(crate::pr_url::PullRequestLink),
+    MergePullRequest(Box<MergeAsk>),
     DraftCommit {
         workspace_id: WorkspaceId,
     },
@@ -174,6 +177,11 @@ pub enum Command {
         read_only: bool,
         /// The provider's own id of a conversation to re-enter.
         resume: Option<String>,
+    },
+    TrustReviewPacks {
+        workspace_id: WorkspaceId,
+        provider_id: domain::AgentProviderId,
+        profile_id: Option<domain::AgentProfileId>,
     },
     /// A Forge Review chat: an ordinary writable agent, guarded by its prompt.
     CreateReviewChat {
@@ -432,6 +440,16 @@ pub enum Command {
 /// The largest image the daemon's `ReadImage` sends (`fs_service::MAX_IMAGE_BYTES`),
 /// checked on the base64 text before decoding allocates.
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeAsk {
+    pub link: crate::pr_url::PullRequestLink,
+    pub method: domain::MergeMethod,
+    pub subject: String,
+    pub body: String,
+    pub head_oid: String,
+    pub delete_branch: bool,
+}
 
 /// The daemon's configuration as Settings shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -874,6 +892,19 @@ impl ConnectionHandle {
         })
     }
 
+    pub fn trust_review_packs(
+        &self,
+        workspace_id: WorkspaceId,
+        provider_id: domain::AgentProviderId,
+        profile_id: Option<domain::AgentProfileId>,
+    ) -> Result<(), String> {
+        self.send(Command::TrustReviewPacks {
+            workspace_id,
+            provider_id,
+            profile_id,
+        })
+    }
+
     pub fn create_review_chat(
         &self,
         workspace_id: WorkspaceId,
@@ -1268,8 +1299,20 @@ impl ConnectionHandle {
         })
     }
 
-    pub fn refresh_pull_requests(&self, force: bool) -> Result<(), String> {
-        self.send(Command::RefreshPullRequests { force })
+    pub fn refresh_pull_requests(
+        &self,
+        force: bool,
+        project_id: Option<domain::ProjectId>,
+    ) -> Result<(), String> {
+        self.send(Command::RefreshPullRequests { force, project_id })
+    }
+
+    pub fn merge_context(&self, link: crate::pr_url::PullRequestLink) -> Result<(), String> {
+        self.send(Command::MergeContext(link))
+    }
+
+    pub fn merge_pull_request(&self, ask: MergeAsk) -> Result<(), String> {
+        self.send(Command::MergePullRequest(Box::new(ask)))
     }
 
     pub fn fetch_pull_request(&self, link: crate::pr_url::PullRequestLink) -> Result<(), String> {
@@ -2562,6 +2605,9 @@ fn handle_fixture_command(
         | Command::Fetch { .. }
         | Command::RefreshPullRequests { .. }
         | Command::FetchPullRequest(_)
+        | Command::MergeContext(_)
+        | Command::MergePullRequest(_)
+        | Command::TrustReviewPacks { .. }
         | Command::DraftCommit { .. }
         | Command::Commit { .. }
         | Command::StopDaemon { .. }
@@ -3669,6 +3715,31 @@ fn handle_live_command(
                 started,
             );
         }
+        Command::TrustReviewPacks {
+            workspace_id,
+            provider_id,
+            profile_id,
+        } => {
+            metrics.note_socket_op();
+            let result = client
+                .trust_review_packs(workspace_id, provider_id.clone(), profile_id)
+                .map(|(session_id, _)| {
+                    sink(vec![UiEvent::SessionOpened {
+                        generation,
+                        session_id,
+                    }]);
+                    format!("started {provider_id} in the review packs")
+                })
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "TrustReviewPacks",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
         Command::CreateReviewChat {
             workspace_id,
             provider_id,
@@ -4249,10 +4320,57 @@ fn handle_live_command(
                 started,
             );
         }
-        Command::RefreshPullRequests { force } => {
+        Command::MergeContext(link) => {
             metrics.note_socket_op();
             let result = client
-                .refresh_pull_requests(force)
+                .get_pull_request_merge_context(link.host, link.repository, link.number)
+                .map(|()| "reading".to_string())
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "GetPullRequestMergeContext",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
+        Command::MergePullRequest(ask) => {
+            metrics.note_socket_op();
+            let MergeAsk {
+                link,
+                method,
+                subject,
+                body,
+                head_oid,
+                delete_branch,
+            } = *ask;
+            let result = client
+                .merge_pull_request(
+                    link.host,
+                    link.repository,
+                    link.number,
+                    method,
+                    subject,
+                    body,
+                    head_oid,
+                    delete_branch,
+                )
+                .map(|()| "merging".to_string())
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "MergePullRequest",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
+        Command::RefreshPullRequests { force, project_id } => {
+            metrics.note_socket_op();
+            let result = client
+                .refresh_pull_requests(force, project_id)
                 .map(|()| "refreshing".to_string())
                 .map_err(|error| error.to_string());
             live_result(
@@ -5099,10 +5217,13 @@ fn command_label(command: &Command) -> &'static str {
         Command::SpecGate { .. } => "SpecGate",
         Command::RefreshPullRequests { .. } => "RefreshPullRequests",
         Command::FetchPullRequest(_) => "FetchPullRequest",
+        Command::MergeContext(_) => "GetPullRequestMergeContext",
+        Command::MergePullRequest(_) => "MergePullRequest",
         Command::DraftCommit { .. } => "DraftWithJuva",
         Command::Commit { .. } => "CreateCommit",
         Command::CreateAgent { .. } => "CreateAgentSession",
         Command::CreateReviewChat { .. } => "CreateReviewChat",
+        Command::TrustReviewPacks { .. } => "TrustReviewPacks",
         Command::CreateChild { .. } => "CreateChildSession",
         Command::SessionTranscript { .. } => "GetSessionTranscript",
         Command::SessionConversation { .. } => "GetSessionConversation",
