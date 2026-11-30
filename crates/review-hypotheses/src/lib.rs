@@ -8,27 +8,30 @@ use domain::{DiffFile, Finding, Hypothesis, HypothesisChoice};
 
 pub const MAX_AGENTS: usize = 8;
 
-/// The order hypotheses fill the reviewers the diff's signals left: the default three first.
-pub const ORDER: [Hypothesis; 19] = [
-    Hypothesis::AuthBypass,
+/// The order hypotheses fill the reviewers the diff's signals left, the classes
+/// any change can fall into first. The narrow ones close it, past [`MAX_AGENTS`]
+/// of the others, so only their signals bring them in.
+pub const ORDER: [Hypothesis; 20] = [
+    Hypothesis::IntentGap,
     Hypothesis::BrokenContract,
-    Hypothesis::ErrorSwallow,
-    Hypothesis::RaceCondition,
-    Hypothesis::UntrustedRepoInput,
-    Hypothesis::LifecycleCancelRetry,
-    Hypothesis::MemoryDiskDrift,
-    Hypothesis::TransitionCleanup,
-    Hypothesis::NPlusOneQuery,
-    Hypothesis::MissingValidation,
-    Hypothesis::RetryNesting,
-    Hypothesis::DefaultMismatch,
-    Hypothesis::ResourceLeak,
-    Hypothesis::DeadCode,
-    Hypothesis::InconsistentPattern,
     Hypothesis::CrossLayerMismatch,
     Hypothesis::MissingTest,
-    Hypothesis::MigrationGap,
+    Hypothesis::ErrorSwallow,
+    Hypothesis::MissingValidation,
+    Hypothesis::LifecycleCancelRetry,
+    Hypothesis::TransitionCleanup,
+    Hypothesis::MemoryDiskDrift,
+    Hypothesis::ResourceLeak,
+    Hypothesis::DefaultMismatch,
     Hypothesis::ConfigDrift,
+    Hypothesis::InconsistentPattern,
+    Hypothesis::DeadCode,
+    Hypothesis::NPlusOneQuery,
+    Hypothesis::RaceCondition,
+    Hypothesis::UntrustedRepoInput,
+    Hypothesis::MigrationGap,
+    Hypothesis::RetryNesting,
+    Hypothesis::AuthBypass,
 ];
 
 #[must_use]
@@ -53,6 +56,7 @@ pub fn instruction(hypothesis: Hypothesis) -> &'static str {
         Hypothesis::MemoryDiskDrift => "Look for state that lives only in memory and is lost or wrong after a restart, an incremental result that differs from what a full rebuild would produce, and a cache that is not invalidated when its source changes. Compare what is written with what is read back.",
         Hypothesis::LifecycleCancelRetry => "Look for a cancel that does not reach the children, threads or processes the work started, a retry or restart that drops the original request's settings, a start that can run twice, and a flag or guard that one exit path (an error, an early return, a panic) leaves set.",
         Hypothesis::TransitionCleanup => "Look for what a transition leaves behind: pending requests, reads or queued work not reset on a reconnect, restart or replacement; an old answer accepted because its generation or id is not checked; a limit enforced when reading that writing does not enforce, or the reverse.",
+        Hypothesis::IntentGap => "Take each behaviour the pack's <intent> block states and trace its implementation end to end, through every layer it has to cross: wire type, handler, client and interface, or schema and code. Report a stated behaviour that is missing, partial or behaves differently from what is stated, quote the claim, and name the layer it never reached.",
         _ => "Look for defects the change introduces.",
     }
 }
@@ -283,11 +287,17 @@ pub fn count(size: usize, explicit: &[Hypothesis]) -> usize {
 }
 
 /// `explicit` (deduplicated, at most eight) when given. Otherwise `size`
-/// (clamped to `1..=8`) hypotheses: those whose [`signals`] the changed
-/// paths and the first [`MAX_SCORED_LINES`] added lines name most, then
-/// [`ORDER`] for the rest.
+/// (clamped to `1..=8`) hypotheses: [`Hypothesis::IntentGap`] first when the
+/// change `states_intent`, then those whose [`signals`] the changed paths and
+/// the first [`MAX_SCORED_LINES`] added lines name most, then [`ORDER`] for
+/// the rest. Without a stated intent there is nothing for `IntentGap` to check.
 #[must_use]
-pub fn select(size: usize, explicit: &[Hypothesis], files: &[DiffFile]) -> Vec<HypothesisChoice> {
+pub fn select(
+    size: usize,
+    explicit: &[Hypothesis],
+    files: &[DiffFile],
+    states_intent: bool,
+) -> Vec<HypothesisChoice> {
     let choice = |hypothesis, reason: &str| HypothesisChoice {
         hypothesis,
         reason: reason.to_owned(),
@@ -310,14 +320,26 @@ pub fn select(size: usize, explicit: &[Hypothesis], files: &[DiffFile]) -> Vec<H
             ORDER.iter().position(|h| h == hypothesis),
         )
     });
-    let mut chosen: Vec<HypothesisChoice> = scored
-        .into_iter()
-        .take(size)
-        .map(|(hypothesis, _, reason)| HypothesisChoice { hypothesis, reason })
-        .collect();
+    let mut chosen: Vec<HypothesisChoice> = Vec::new();
+    if states_intent {
+        chosen.push(choice(
+            Hypothesis::IntentGap,
+            HypothesisChoice::STATED_INTENT,
+        ));
+    }
+    let room = size - chosen.len();
+    chosen.extend(
+        scored
+            .into_iter()
+            .take(room)
+            .map(|(hypothesis, _, reason)| HypothesisChoice { hypothesis, reason }),
+    );
     for hypothesis in ORDER {
         if chosen.len() >= size {
             break;
+        }
+        if hypothesis == Hypothesis::IntentGap && !states_intent {
+            continue;
         }
         if !chosen.iter().any(|c| c.hypothesis == hypothesis) {
             chosen.push(choice(hypothesis, HypothesisChoice::DEFAULT_ORDER));
@@ -544,11 +566,23 @@ pub fn prompt(
             ",\"diagram\":null}",
             ",\"patterns\":[],\"coverage_notes\":[]}",
         );
+    let intent = if spec.hypothesis == Hypothesis::IntentGap {
+        format!("Step 3 is your whole hunt: every claim in <intent-{nonce}> is yours to check.")
+    } else {
+        format!(
+            "Read <intent-{nonce}> too and judge your hypothesis by what the change is for: \
+             hunt it along the code paths that carry the stated behaviours, and weigh a defect \
+             by the behaviour it breaks. Use step 3 to find those paths, and report a claimed \
+             behaviour that is missing or partial only when a {name} defect is why.",
+            name = spec.hypothesis.name()
+        )
+    };
     format!(
-        "{base}\n\n## Your hypothesis: {name}\n\n{instruction}\n\nYou are one of several \
-         reviewers, each hunting one hypothesis. Read {slice} first: it names the files to start \
-         from inside <slice-{nonce}>, but follow the code wherever the hypothesis leads. Report \
-         only findings that fit your hypothesis; an empty `findings` list is a valid answer. A \
+        "{base}\n\n## Your hypothesis: {name}\n\n{instruction}\n\n{intent}\n\nYou are one of \
+         several reviewers, each hunting one hypothesis. Read {slice} first: it names the files \
+         to start from inside <slice-{nonce}>, but follow the code wherever the hypothesis \
+         leads. Report only findings that fit your hypothesis; an empty `findings` list is a \
+         valid answer. A \
          finding without `reachability` is dropped. Set each finding's `hypothesis` to \"{name}\". `patterns` may list up to ten short \
          conventions this project follows that you confirmed while reading. Do not emit \
          `diagrams` or `pr_confidence`.",

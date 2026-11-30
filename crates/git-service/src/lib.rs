@@ -25,10 +25,11 @@ pub use command::{
     GIT_NETWORK_TIMEOUT, GIT_TIMEOUT,
 };
 pub use diff::{
-    change_summary, commit_count, commit_range_diff, commits_between, commits_since, snapshot_tree,
-    working_tree_diff, ChangeSummaryLine, CommitEntry, FileChange, FileDiff, SummaryOfChanges,
-    WorkingTreeDiff, DIFF_CONTEXT_LINES, MAX_DIFF_BYTES, MAX_DIFF_FILES, MAX_FILE_PATCH_BYTES,
-    MAX_SUMMARY_COMMITS,
+    change_summary, commit_count, commit_messages, commit_range_diff, commits_between,
+    commits_since, snapshot_tree, working_tree_diff, ChangeSummaryLine, CommitEntry, CommitMessage,
+    CommitMessages, FileChange, FileDiff, SummaryOfChanges, WorkingTreeDiff, DIFF_CONTEXT_LINES,
+    MAX_DIFF_BYTES, MAX_DIFF_FILES, MAX_FILE_PATCH_BYTES, MAX_MESSAGE_BODY_BYTES,
+    MAX_MESSAGE_COMMITS, MAX_SUMMARY_COMMITS,
 };
 pub use github::{
     create_pull_request, create_pull_request_with_cli, fetch_merge_context_with_cli,

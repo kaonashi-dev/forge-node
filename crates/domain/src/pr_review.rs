@@ -144,8 +144,18 @@ pub fn builtin_recipes() -> Vec<ReviewRecipe> {
             body: "Review this pull request the way a careful colleague would \
                    before approving it.\n\
                    \n\
+                   Start from what it says it does: its title, its \
+                   description, the issues it links and its commit messages \
+                   (`--json commits` on the same `gh pr view`). List those \
+                   claims and check each against the diff and the code it \
+                   calls. A claim that is missing, partial or behaves \
+                   differently from what is stated is reported before any \
+                   other finding.\n\
+                   \n\
                    Lead with a verdict — approve, approve with comments, or \
-                   request changes — and one sentence saying why. Then list \
+                   request changes — and one sentence saying whether the \
+                   implementation matches what the pull request claims, and \
+                   why. Then list \
                    what you found, most serious first, each as `path:line` \
                    plus what breaks and when. Say plainly when a change needs \
                    a test it does not have.\n\
@@ -163,13 +173,23 @@ pub fn builtin_recipes() -> Vec<ReviewRecipe> {
                    only against itself. Open the files it touches and their \
                    callers.\n\
                    \n\
-                   Look for: a case the change does not handle, an invariant \
+                   Start from what it says it does: its title, its \
+                   description, the issues it links and its commit messages \
+                   (`--json commits` on the same `gh pr view`). List those \
+                   claims and trace each one through every layer it has to \
+                   cross — wire type, handler, client and interface, or \
+                   schema and code. A claim that is missing, partial or \
+                   behaves differently from what is stated is reported before \
+                   any other finding.\n\
+                   \n\
+                   Then look for: a case the change does not handle, an invariant \
                    it breaks somewhere else, an error path that silently \
                    swallows a failure, work that grows with the input where \
                    the caller assumed it would not, and a public contract that \
                    changed without its callers changing.\n\
                    \n\
-                   Lead with a verdict and one sentence. Then the findings, \
+                   Lead with a verdict and one sentence saying whether the \
+                   implementation matches what was claimed. Then the findings, \
                    most serious first, each as `path:line` with the concrete \
                    input or state that makes it go wrong. A finding you cannot \
                    make concrete is a question, not a finding — say so."
@@ -459,6 +479,35 @@ mod tests {
 
         let review = compose_review_prompt(&recipe_or_default(None), &pr, "");
         assert!(!review.contains("forge-show-me"), "a review writes nothing");
+    }
+
+    #[test]
+    fn the_review_recipes_check_the_claims_first_and_judge_the_implementation_by_them() {
+        for id in ["standard", "deep"] {
+            let body = recipe_or_default(Some(id)).body;
+            for phrase in [
+                "Start from what it says it does: its title, its description, the issues it \
+                 links and its commit messages",
+                "List those claims",
+                "missing, partial or behaves differently from what is stated is reported \
+                 before any other finding",
+                "whether the implementation matches what",
+            ] {
+                assert!(body.contains(phrase), "{id}: {phrase}");
+            }
+            assert!(
+                body.find("List those claims") < body.find("Lead with a verdict"),
+                "{id}: the claims come before the verdict and the other findings"
+            );
+        }
+        for id in ["security", SHOW_ME_RECIPE] {
+            assert!(
+                !recipe_or_default(Some(id))
+                    .body
+                    .contains("List those claims"),
+                "{id}"
+            );
+        }
     }
 
     #[test]

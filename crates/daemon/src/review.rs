@@ -723,7 +723,7 @@ impl Daemon {
             ReviewTarget::PullRequest { number, base, .. } => Some((*number, base.clone())),
             _ => None,
         };
-        let (merge, base_ref, diff, commits, description) = match pull_request.clone() {
+        let (merge, base_ref, diff, commits, described) = match pull_request.clone() {
             Some((number, base)) => self.pull_request_diff(run, path, number, base)?,
             None => {
                 let merge = base_ref.as_ref().and_then(|base| {
@@ -763,6 +763,20 @@ impl Daemon {
                 "nothing to review: there are no changes".into(),
             ));
         }
+        let intent = merge.as_deref().and_then(|merge| {
+            let head = if pull_request.is_some() {
+                run.head_oid.as_str()
+            } else {
+                "HEAD"
+            };
+            stated_intent(
+                path,
+                merge,
+                head,
+                described.as_ref(),
+                &mut run.coverage.notes,
+            )
+        });
         let commits: Vec<domain::CommitLine> =
             commits.into_iter().map(crate::core::commit_line).collect();
         let files: Vec<domain::DiffFile> =
@@ -804,6 +818,7 @@ impl Daemon {
             base_oid: merge,
             base_ref: base_ref.unwrap_or_else(|| "HEAD".into()),
             pull_request: pull_request.as_ref().map(|(number, _)| *number),
+            intent,
         };
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
         let rules = review::in_scope(&resolved.rules, &paths);
@@ -867,9 +882,9 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        let scope = description
-            .as_deref()
-            .and_then(review::acknowledged_scope)
+        let scope = described
+            .as_ref()
+            .and_then(|described| review::acknowledged_scope(&described.body))
             .map(|scope| (scope, "the pull request's description"))
             .or_else(|| {
                 review::acknowledged_scope(&resolved.instructions)
@@ -892,6 +907,7 @@ impl Daemon {
         let (blocks, prompt_blocks) = review::blocks(&extras, resolved.tier, nonce, &mut coverage);
         pack.push_str(&blocks);
         coverage.acknowledged_scope = scope;
+        let states_intent = coverage.intent.is_some();
         coverage
             .notes
             .splice(0..0, std::mem::take(&mut run.coverage.notes));
@@ -907,7 +923,9 @@ impl Daemon {
         run.coverage.hypotheses = launch
             .parallel
             .as_ref()
-            .map(|(size, explicit)| review_hypotheses::select(*size, explicit, &included))
+            .map(|(size, explicit)| {
+                review_hypotheses::select(*size, explicit, &included, states_intent)
+            })
             .unwrap_or_default();
         let hypotheses: Vec<Hypothesis> = run
             .coverage
@@ -1245,7 +1263,8 @@ impl Daemon {
     }
 
     /// Fetch the pull request's head into a private ref and diff it against its
-    /// merge base with the base branch: `(merge, base ref, diff, commits, cached description)`.
+    /// merge base with the base branch: `(merge, base ref, diff, commits,
+    /// cached title and description)`.
     fn pull_request_diff(
         &self,
         run: &mut ReviewRun,
@@ -1253,7 +1272,7 @@ impl Daemon {
         number: u32,
         base: Option<String>,
     ) -> Result<DiffStage, End> {
-        let (remote, known_base, description) =
+        let (remote, known_base, described) =
             self.pull_request_remote(path, run.workspace_id, number)?;
         let base = base.or(known_base);
         let fetched = git_service::fetch_pull_request(
@@ -1281,19 +1300,20 @@ impl Daemon {
         )
         .map_err(|error| End::Failed(format!("git diff failed: {error}")))?;
         let commits = git_service::commits_between(path, &merge, &run.head_oid).0;
-        Ok((Some(merge), Some(base_ref), diff, commits, description))
+        Ok((Some(merge), Some(base_ref), diff, commits, described))
     }
 
     /// The remote whose repository the cached pull request `number` belongs to,
     /// with its base branch, or else the remote the pull-request listing reads
     /// (`origin`, or the only one there is) with no base known; and the cached
-    /// description, read here so the review never asks the network for it.
+    /// title and description, read here so the review never asks the network
+    /// for them.
     fn pull_request_remote(
         &self,
         path: &Path,
         workspace: WorkspaceId,
         number: u32,
-    ) -> Result<(String, Option<String>, Option<String>), End> {
+    ) -> Result<(String, Option<String>, Option<Described>), End> {
         let remotes = git_service::list_remotes(path)
             .map_err(|error| End::Failed(format!("could not list the remotes: {error}")))?;
         let project = self.workspace_project(workspace).ok();
@@ -1303,16 +1323,20 @@ impl Daemon {
             project,
             number,
         );
-        let description = cached.as_ref().map(|(_, pr)| pr.body.clone());
+        let described = cached.as_ref().map(|(_, pr)| Described {
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            body_truncated: pr.body_truncated,
+        });
         if let Some((Some(remote), pr)) = cached {
             let base = (!pr.base_ref.is_empty()).then_some(pr.base_ref);
-            return Ok((remote, base, description));
+            return Ok((remote, base, described));
         }
         remotes
             .iter()
             .find(|(name, _)| name == "origin")
             .or_else(|| remotes.first())
-            .map(|(name, _)| (name.clone(), None, description))
+            .map(|(name, _)| (name.clone(), None, described))
             .ok_or_else(|| {
                 End::Failed(format!(
                     "pull request #{number}: the checkout has no remote"
@@ -1514,13 +1538,58 @@ fn review_slot(target: &ReviewTarget) -> String {
     }
 }
 
+/// The reviewed range's stated intent: the pull request's title and
+/// description, when there is one, and the commit messages of `merge..head`.
+fn stated_intent(
+    path: &Path,
+    merge: &str,
+    head: &str,
+    described: Option<&Described>,
+    notes: &mut Vec<String>,
+) -> Option<review::Intent> {
+    let messages = git_service::commit_messages(path, merge, head).unwrap_or_else(|error| {
+        notes.push(format!("commit messages unavailable: {error}"));
+        git_service::CommitMessages::default()
+    });
+    if messages.more {
+        notes.push(format!(
+            "intent: only the newest {} commit messages were read",
+            git_service::MAX_MESSAGE_COMMITS
+        ));
+    }
+    let commits: Vec<review::CommitMessage> = messages
+        .commits
+        .into_iter()
+        .map(|commit| review::CommitMessage {
+            subject: commit.subject,
+            body: commit.body,
+            body_truncated: commit.body_truncated,
+        })
+        .collect();
+    let mut intent = review::intent::build(
+        described.map(|d| d.title.as_str()),
+        described.map(|d| d.body.as_str()),
+        &commits,
+    )?;
+    intent.truncated |= messages.more || described.is_some_and(|d| d.body_truncated);
+    Some(intent)
+}
+
 type DiffStage = (
     Option<String>,
     Option<String>,
     git_service::WorkingTreeDiff,
     Vec<git_service::CommitEntry>,
-    Option<String>,
+    Option<Described>,
 );
+
+/// What the cached pull request says about itself: the source of the review's
+/// stated intent and of its acknowledged scope.
+struct Described {
+    title: String,
+    body: String,
+    body_truncated: bool,
+}
 
 /// The cached pull request `number` that one of `remotes` hosts, with that
 /// remote's name; else the one listed for `project`, with none.

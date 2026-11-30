@@ -81,9 +81,9 @@ pub fn builtins() -> Vec<Preset> {
             "Correctness, missing tests, and anything that would block a merge.",
             None,
             &[],
-            "Review the change the way a careful colleague would before approving it. Say \
-             plainly when it needs a test it does not have, and report only what the reader \
-             would have missed.",
+            "Review the change the way a careful colleague would before approving it: first \
+             whether it does what its intent claims, then what it breaks. Say plainly when it \
+             needs a test it does not have, and report only what the reader would have missed.",
         ),
         preset(
             "deep",
@@ -92,7 +92,9 @@ pub fn builtins() -> Vec<Preset> {
             Some(Tier::Deep),
             &CATEGORIES.map(|name| (name, true)),
             "Review the change against the code around it, not only against itself: open the \
-             files it touches and their callers. Look for a case the change does not handle, an \
+             files it touches and their callers. Trace every behaviour its intent claims through \
+             each layer it has to cross before anything else. Then look for a case the change \
+             does not handle, an \
              invariant it breaks somewhere else, an error path that silently swallows a failure, \
              work that grows with the input where the caller assumed it would not, and a public \
              contract that changed without its callers changing. A finding you cannot make \

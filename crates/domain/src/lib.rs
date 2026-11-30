@@ -95,8 +95,8 @@ pub use rebase::{ConflictFile, RebaseState, SequencerOp};
 pub use review::{
     Coverage, Diagram, DiagramEdge, DiagramKind, DiagramNode, EdgeKind, Explored, Finding,
     FindingReaction, GraphFormat, GraphNode, GraphQuery, GraphStats, Hypothesis, HypothesisChoice,
-    KbFile, Lineage, NodeKind, Reachability, ReachabilityKind, ReviewPreset, ReviewRequest,
-    ReviewRule, ReviewRun, ReviewSettings, ReviewStage, ReviewStats, ReviewStatus,
+    IntentCoverage, KbFile, Lineage, NodeKind, Reachability, ReachabilityKind, ReviewPreset,
+    ReviewRequest, ReviewRule, ReviewRun, ReviewSettings, ReviewStage, ReviewStats, ReviewStatus,
     ReviewSuppression, ReviewTarget, ReviewerOptions, SandboxRun, SandboxTarget, SchemaVersion,
     Severity, SuppressionKind, Tier, TierLatency, Verdict, CUSTOM_PRESET,
 };

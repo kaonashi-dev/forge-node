@@ -2156,6 +2156,43 @@ fn rebuild_graph(
 }
 
 #[test]
+fn a_branch_review_states_its_commits_as_the_intent_without_their_trailers() {
+    let harness = common::Harness::new();
+    install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
+    let repo = seeded_repo();
+    git(repo.path(), &["checkout", "-qb", "fix-total"]);
+    git(
+        repo.path(),
+        &[
+            "commit",
+            "-qam",
+            "Fix total",
+            "-m",
+            "total multiplies price by qty.\n\nCo-authored-by: Bot <bot@example.com>",
+        ],
+    );
+    let daemon = boot(&harness);
+    let client = daemon.connect("scenario-review");
+    let events = client.events();
+    let workspace = workspace_at(&client, repo.path());
+
+    let review_id = start(&client, workspace, None).expect("StartReview");
+    let done = wait_run(&events, review_id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    let pack =
+        std::fs::read_to_string(harness.root().join("pack.md")).expect("the fake kept the pack");
+    assert!(
+        pack.contains("Commit messages, oldest first:\n- Fix total\n  total multiplies price by qty.\n</intent-"),
+        "{pack}"
+    );
+    assert!(!pack.contains("Co-authored-by"), "{pack}");
+    assert_eq!(
+        done.coverage.intent.map(|intent| intent.sources),
+        Some(vec!["1 commit message(s)".to_owned()])
+    );
+}
+
+#[test]
 fn a_review_indexes_the_project_graph_and_packs_the_real_caller() {
     let harness = common::Harness::new();
     install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
@@ -2500,23 +2537,23 @@ fn several_reviewers_run_side_by_side_and_merges_their_findings() {
         &harness,
         &[
             (
-                "AuthBypass",
+                "BrokenContract",
                 Some(v2_answer(
-                    "AuthBypass",
+                    "BrokenContract",
                     &[finding(2, "P1", "logic", "price + qty")],
                 )),
             ),
             (
-                "BrokenContract",
+                "CrossLayerMismatch",
                 Some(v2_answer(
-                    "BrokenContract",
+                    "CrossLayerMismatch",
                     &[finding(2, "P2", "logic", "price + qty")],
                 )),
             ),
             (
-                "ErrorSwallow",
+                "MissingTest",
                 Some(v2_answer(
-                    "ErrorSwallow",
+                    "MissingTest",
                     &[{
                         let mut unreached = finding(2, "P2", "logic", "price + qty");
                         unreached["reachability"] = serde_json::Value::Null;
@@ -2543,7 +2580,7 @@ fn several_reviewers_run_side_by_side_and_merges_their_findings() {
         common::poll_until(common::DEADLINE, || {
             agents = reviewer_sessions(&client);
             agents.len() == 3
-                && ["AuthBypass", "BrokenContract", "ErrorSwallow"]
+                && ["BrokenContract", "CrossLayerMismatch", "MissingTest"]
                     .iter()
                     .all(|h| harness.root().join(format!("started-{h}")).exists())
         }),
@@ -2566,16 +2603,23 @@ fn several_reviewers_run_side_by_side_and_merges_their_findings() {
         "one fingerprint, the more severe kept: {findings:?}"
     );
     assert_eq!(findings[0].severity, Severity::P1);
-    assert_eq!(findings[0].hypothesis, Some(domain::Hypothesis::AuthBypass));
+    assert_eq!(
+        findings[0].hypothesis,
+        Some(domain::Hypothesis::BrokenContract)
+    );
     assert!(
         done.coverage
             .notes
             .iter()
-            .any(|n| n == "hypothesis discarded: ErrorSwallow"),
+            .any(|n| n == "hypothesis discarded: MissingTest"),
         "{:?}",
         done.coverage.notes
     );
-    assert!(done.summary.contains("**AuthBypass**"), "{}", done.summary);
+    assert!(
+        done.summary.contains("**BrokenContract**"),
+        "{}",
+        done.summary
+    );
     assert_eq!(
         done.coverage
             .hypotheses
@@ -2583,11 +2627,11 @@ fn several_reviewers_run_side_by_side_and_merges_their_findings() {
             .map(|choice| (choice.hypothesis, choice.reason.as_str()))
             .collect::<Vec<_>>(),
         [
-            (domain::Hypothesis::AuthBypass, "default order"),
             (domain::Hypothesis::BrokenContract, "default order"),
-            (domain::Hypothesis::ErrorSwallow, "default order"),
+            (domain::Hypothesis::CrossLayerMismatch, "default order"),
+            (domain::Hypothesis::MissingTest, "default order"),
         ],
-        "`price + qty` names no signal"
+        "`price + qty` names no signal and an uncommitted change states no intent"
     );
     assert_eq!(
         (done.coverage.proposed, done.coverage.without_reachability),
@@ -3724,9 +3768,9 @@ fn every_reviewer_restarts_read_only_after_the_daemon_restarts() {
     install_reviewers(
         &harness,
         &[
-            ("AuthBypass", None),
             ("BrokenContract", None),
-            ("ErrorSwallow", None),
+            ("CrossLayerMismatch", None),
+            ("MissingTest", None),
         ],
     );
     let repo = seeded_repo();
@@ -3742,7 +3786,7 @@ fn every_reviewer_restarts_read_only_after_the_daemon_restarts() {
     start(&client, workspace, None).expect("StartReview");
     assert!(common::poll_until(common::DEADLINE, || {
         reviewer_sessions(&client).len() == 3
-            && ["AuthBypass", "BrokenContract", "ErrorSwallow"]
+            && ["BrokenContract", "CrossLayerMismatch", "MissingTest"]
                 .iter()
                 .all(|h| harness.root().join(format!("started-{h}")).exists())
     }));
@@ -3793,7 +3837,11 @@ fn every_reviewer_restarts_read_only_after_the_daemon_restarts() {
 #[test]
 fn the_diffs_signals_choose_the_reviewers_and_the_instructions_scope_reaches_them() {
     let harness = common::Harness::new();
-    let chosen = ["LifecycleCancelRetry", "AuthBypass", "BrokenContract"];
+    let chosen = [
+        "LifecycleCancelRetry",
+        "BrokenContract",
+        "CrossLayerMismatch",
+    ];
     let answers: Vec<(&str, Option<String>)> = chosen
         .iter()
         .map(|h| (*h, Some(v2_answer(h, &[]))))
@@ -3857,8 +3905,8 @@ fn the_diffs_signals_choose_the_reviewers_and_the_instructions_scope_reaches_the
                 domain::Hypothesis::LifecycleCancelRetry,
                 "diff: cancelled ×2, abort ×1, atomic ×1"
             ),
-            (domain::Hypothesis::AuthBypass, "default order"),
             (domain::Hypothesis::BrokenContract, "default order"),
+            (domain::Hypothesis::CrossLayerMismatch, "default order"),
         ]
     );
     assert_eq!(

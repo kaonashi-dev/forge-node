@@ -199,12 +199,12 @@ The prompt points at a temporary `pack.md`, under `<forge home>/review-packs/<ru
 (directories `0700`, the file `0600`, never beside a configurable worktrees
 root). It is removed when the run ends, and the whole `review-packs` directory
 at daemon startup. The answer is read from the reviewer's transcript. The pack
-carries `<project_context-N>`, the in-scope `<rules-N>`, `<commits-N>` and
-redacted `<diff-N>` blocks, where `N` is a random nonce per run, and the prompt
-names the same tags. Inside data, any opening or closing tag of the four, in
-any case or spacing, has its `<` escaped, and a `path` attribute escapes `&`,
-quotes, angle brackets and control characters. Commit subjects are redacted
-and neutralised like the diff.
+carries `<project_context-N>`, the in-scope `<rules-N>`, `<intent-N>`,
+`<commits-N>` and redacted `<diff-N>` blocks, where `N` is a random nonce per
+run, and the prompt names the same tags. Inside data, any opening or closing tag
+of a block, in any case or spacing, has its `<` escaped, and a `path` attribute
+escapes `&`, quotes, angle brackets and control characters. Commit subjects are
+redacted and neutralised like the diff.
 
 | Tier | Files | Diff bytes | `<graph>` | `<kb>` | `<cross-repo>` | `<runtime>` |
 |------|-------|-----------|-----------|--------|----------------|-------------|
@@ -231,6 +231,30 @@ Token-shaped secrets (AWS, GitHub, Anthropic and OpenAI `sk-`, Slack, GitLab,
 Google API and npm tokens, JWTs, PEM private keys, the password in
 `scheme://user:pass@`, and quoted `secret`/`token`/`password` values) are
 replaced with `«redacted»` before a line reaches the pack.
+
+### Intent
+
+`<intent-N>` is what the change says it is for, built by `review::intent::build`.
+Its sources sit outside the agent that wrote the code: a pull request's title and
+description from the pull-request cache, and the messages of the reviewed
+range's non-merge commits, bodies included (`git_service::commit_messages`, the
+newest `MAX_MESSAGE_COMMITS` with each body cut at `MAX_MESSAGE_BODY_BYTES`, and
+older ones reported rather than read). Never an agent's transcript or the
+prompts it was sent, so the review stays independent of the session it judges.
+Trailers (`Co-authored-by:`, `Signed-off-by:` and the like, any case),
+`fixup!`/`squash!`/`amend!` commits and repeated messages are dropped. The block
+is redacted and escaped like the diff and cut on a line at
+`review::MAX_INTENT_BYTES`; `Coverage::intent` names its sources and whether
+anything was cut. With nothing stated, the block says so and a `no stated
+intent` note records that the reviewer inferred it from the diff.
+
+The prompt validates before it hunts: the reviewer lists the behaviours the
+intent claims, traces each through every layer it crosses, and reports one that
+is missing, partial or different as a `logic` finding, P1 unless minor; only then
+does it hunt defects the change introduces in the code it touches, and its
+summary opens by judging the implementation against the intent. In a parallel
+run, `IntentGap` takes the first reviewer whenever there is a stated intent, and
+every other reviewer judges its hypothesis by what the change is for.
 
 ## Repository files (`.forge/review/`)
 
@@ -382,13 +406,15 @@ never counts as `lock` and `pendingReads` counts as `pending` (`cancel`, `abort`
 `Mutex`, `thread`, `spawn` at `RaceCondition`; `auth`, `token`, `permission` at
 `AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`). Those scoring at
 least 2 take the reviewers, highest first, a tie going to the order below; the
-rest come from that order: `AuthBypass`, `BrokenContract`, `ErrorSwallow`,
-`RaceCondition`, `UntrustedRepoInput`, `LifecycleCancelRetry`, `MemoryDiskDrift`,
-`TransitionCleanup`, `NPlusOneQuery`, `MissingValidation`, then `RetryNesting`,
-`DefaultMismatch`, `ResourceLeak`, `DeadCode`, `InconsistentPattern`,
-`CrossLayerMismatch`, `MissingTest`, `MigrationGap`, `ConfigDrift`. Requested
-hypotheses are taken as given. The run records each choice and its reason
-(`requested`, `default order`, or `diff: cancel ×3, drop ×1`) in
+rest come from that order: `IntentGap` (only with a stated intent, and then
+always first), `BrokenContract`, `CrossLayerMismatch`, `MissingTest`,
+`ErrorSwallow`, `MissingValidation`, `LifecycleCancelRetry`, `TransitionCleanup`,
+`MemoryDiskDrift`, then `ResourceLeak`, `DefaultMismatch`, `ConfigDrift`,
+`InconsistentPattern`, `DeadCode`, `NPlusOneQuery`, and last the narrow classes
+`RaceCondition`, `UntrustedRepoInput`, `MigrationGap`, `RetryNesting`,
+`AuthBypass`, which only their signals bring in. Requested hypotheses are taken
+as given. The run records each choice and its reason (`requested`,
+`stated intent`, `default order`, or `diff: cancel ×3, drop ×1`) in
 `Coverage::hypotheses`, so the report can say what was explored and what found
 nothing. The pack is written once; each agent also reads
 `slice-<Hypothesis>.md` beside it, naming the files whose path or patch matches

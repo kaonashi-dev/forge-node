@@ -19,38 +19,49 @@ fn names(choices: &[HypothesisChoice]) -> Vec<Hypothesis> {
 }
 
 #[test]
-fn the_default_order_starts_with_the_three_default_reviewers() {
+fn the_default_order_leads_with_what_any_change_can_fall_into() {
     use Hypothesis as H;
     let quiet = [file("src/total.rs", "+    price + qty\n")];
-    let order = |size| names(&select(size, &[], &quiet));
-    assert_eq!(order(1), [H::AuthBypass]);
+    let order = |size| names(&select(size, &[], &quiet, false));
+    assert_eq!(order(1), [H::BrokenContract]);
     assert_eq!(
         order(3),
-        [H::AuthBypass, H::BrokenContract, H::ErrorSwallow]
+        [H::BrokenContract, H::CrossLayerMismatch, H::MissingTest]
     );
     assert_eq!(
-        order(5),
+        order(8),
         [
-            H::AuthBypass,
             H::BrokenContract,
+            H::CrossLayerMismatch,
+            H::MissingTest,
             H::ErrorSwallow,
-            H::RaceCondition,
-            H::UntrustedRepoInput
-        ]
-    );
-    assert_eq!(
-        order(8)[5..],
-        [
+            H::MissingValidation,
             H::LifecycleCancelRetry,
-            H::MemoryDiskDrift,
-            H::TransitionCleanup
-        ]
+            H::TransitionCleanup,
+            H::MemoryDiskDrift
+        ],
+        "no stated intent leaves nothing for IntentGap to check"
     );
     assert_eq!(order(0).len(), 1);
     assert_eq!(order(20).len(), 8);
-    assert!(select(3, &[], &quiet)
+    assert!(select(3, &[], &quiet, false)
         .iter()
         .all(|choice| choice.reason == HypothesisChoice::DEFAULT_ORDER));
+    for states_intent in [false, true] {
+        let chosen = names(&select(MAX_AGENTS, &[], &quiet, states_intent));
+        for narrow in [
+            H::AuthBypass,
+            H::RaceCondition,
+            H::UntrustedRepoInput,
+            H::MigrationGap,
+            H::RetryNesting,
+        ] {
+            assert!(
+                !chosen.contains(&narrow),
+                "{narrow:?} comes in by signal only"
+            );
+        }
+    }
     let mut every: Vec<Hypothesis> = ORDER.to_vec();
     every.sort();
     let mut all = Hypothesis::ALL.to_vec();
@@ -59,20 +70,54 @@ fn the_default_order_starts_with_the_three_default_reviewers() {
 }
 
 #[test]
+fn a_stated_intent_puts_intent_gap_first_ahead_of_the_signals() {
+    use Hypothesis as H;
+    let quiet = [file("src/total.rs", "+    price + qty\n")];
+    let chosen = select(3, &[], &quiet, true);
+    assert_eq!(
+        names(&chosen),
+        [H::IntentGap, H::BrokenContract, H::CrossLayerMismatch]
+    );
+    assert_eq!(chosen[0].reason, HypothesisChoice::STATED_INTENT);
+    assert_eq!(names(&select(1, &[], &quiet, true)), [H::IntentGap]);
+
+    let cancel = [file(
+        "src/worker.rs",
+        &added(&["if cancelled { abort(); }", "flag.store(cancelled);"]),
+    )];
+    assert_eq!(
+        names(&select(3, &[], &cancel, true)),
+        [H::IntentGap, H::LifecycleCancelRetry, H::BrokenContract]
+    );
+    assert_eq!(
+        names(&select(3, &[], &cancel, false)),
+        [
+            H::LifecycleCancelRetry,
+            H::BrokenContract,
+            H::CrossLayerMismatch
+        ]
+    );
+}
+
+#[test]
 fn explicit_hypotheses_override_the_size() {
     use Hypothesis as H;
-    assert_eq!(
-        names(&select(
-            3,
-            &[H::MigrationGap, H::MigrationGap, H::DeadCode],
-            &[file("src/lock.rs", "+let guard = state.lock();\n")]
-        )),
-        [H::MigrationGap, H::DeadCode]
-    );
-    assert_eq!(select(1, &ORDER, &[]).len(), MAX_AGENTS);
+    for states_intent in [false, true] {
+        assert_eq!(
+            names(&select(
+                3,
+                &[H::MigrationGap, H::MigrationGap, H::DeadCode],
+                &[file("src/lock.rs", "+let guard = state.lock();\n")],
+                states_intent
+            )),
+            [H::MigrationGap, H::DeadCode],
+            "a request is taken as given, intent or not"
+        );
+    }
+    assert_eq!(select(1, &ORDER, &[], false).len(), MAX_AGENTS);
     assert_eq!(count(1, &ORDER), MAX_AGENTS);
     assert_eq!(count(3, &[H::DeadCode, H::DeadCode]), 1);
-    assert!(select(1, &[H::DeadCode], &[])
+    assert!(select(1, &[H::DeadCode], &[], true)
         .iter()
         .all(|choice| choice.reason == HypothesisChoice::REQUESTED));
 }
@@ -145,6 +190,28 @@ fn a_slice_file_names_its_files_redacted_and_the_prompt_asks_for_v2() {
     assert!(prompt.contains("Do not emit `diagrams` or `pr_confidence`"));
     assert!(prompt.contains("A finding without `reachability` is dropped."));
     assert!(prompt.contains("\"reachability\":{\"kind\""));
+    assert!(
+        prompt.contains(
+            "Read <intent-n0nce> too and judge your hypothesis by what the change is for"
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("only when a ErrorSwallow defect is why"));
+
+    let gap = AgentSpec {
+        hypothesis: Hypothesis::IntentGap,
+        slice_paths: Vec::new(),
+        extra_instructions: instruction(Hypothesis::IntentGap).into(),
+    };
+    let own = super::prompt(
+        &resolved,
+        "/p/pack.md".as_ref(),
+        "/p/slice-IntentGap.md".as_ref(),
+        &gap,
+        "n0nce",
+    );
+    assert!(own.contains("every claim in <intent-n0nce> is yours to check"));
+    assert!(!own.contains("Read <intent-n0nce> too"));
 }
 
 fn finding(fingerprint: &str, severity: Severity, rule: Option<&str>) -> Finding {
@@ -298,25 +365,26 @@ fn the_diffs_signals_choose_before_the_default_order() {
             "let other = shared.lock();",
         ]),
     )];
-    let chosen = select(3, &[], &files);
+    let chosen = select(3, &[], &files, false);
     assert_eq!(
         names(&chosen),
         [
             H::LifecycleCancelRetry,
-            H::RaceCondition,
-            H::TransitionCleanup
+            H::TransitionCleanup,
+            H::RaceCondition
         ],
-        "{chosen:?}"
+        "a tie goes to the default order: {chosen:?}"
     );
     assert_eq!(
         chosen[0].reason, "diff: cancel ×1, cancelled ×1, drop ×1",
         "three lines, each counted once per signal: {chosen:?}"
     );
-    assert_eq!(chosen[1].reason, "diff: lock ×2");
-    let more = select(5, &[], &files);
+    assert_eq!(chosen[1].reason, "diff: pending ×2");
+    assert_eq!(chosen[2].reason, "diff: lock ×2");
+    let more = select(5, &[], &files, false);
     assert_eq!(
         names(&more)[3..],
-        [H::AuthBypass, H::BrokenContract],
+        [H::BrokenContract, H::CrossLayerMismatch],
         "the rest is the default order"
     );
     assert_eq!(more[3].reason, HypothesisChoice::DEFAULT_ORDER);
@@ -330,12 +398,12 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
         &added(&["let block = clock.capture();", "let blocked = 1;"]),
     )];
     assert_eq!(
-        names(&select(1, &[], &words)),
-        [H::AuthBypass],
+        names(&select(1, &[], &words, false)),
+        [H::BrokenContract],
         "`block`, `clock` and `capture` name no signal"
     );
     let path = [file("db/migrations/2.sql", "+-- nothing\n")];
-    let chosen = select(1, &[], &path);
+    let chosen = select(1, &[], &path, false);
     assert_eq!(
         names(&chosen),
         [H::MemoryDiskDrift],
@@ -344,15 +412,18 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
     assert_eq!(chosen[0].reason, "diff: migrations ×1");
     let once = [file("src/a.rs", "+let guard = state.lock();\n")];
     assert_eq!(
-        names(&select(1, &[], &once)),
-        [H::AuthBypass],
+        names(&select(1, &[], &once, false)),
+        [H::BrokenContract],
         "one line is below the threshold"
     );
     let camel = [file(
         "src/a.rs",
         &added(&["fetchPendingReads();", "on_reconnect(pending);"]),
     )];
-    assert_eq!(names(&select(1, &[], &camel)), [H::TransitionCleanup]);
+    assert_eq!(
+        names(&select(1, &[], &camel, false)),
+        [H::TransitionCleanup]
+    );
 }
 
 #[test]
@@ -361,7 +432,7 @@ fn only_the_first_scored_lines_are_read() {
     let mut lines = vec!["let x = 1;"; MAX_SCORED_LINES];
     lines.extend(["mutex.lock();", "thread::spawn(f);"]);
     let late = [file("src/a.rs", &added(&lines))];
-    assert_eq!(names(&select(1, &[], &late)), [H::AuthBypass]);
+    assert_eq!(names(&select(1, &[], &late, false)), [H::BrokenContract]);
 }
 
 #[test]
@@ -369,8 +440,16 @@ fn every_hypothesis_has_its_own_instruction_and_keywords() {
     let fallback = "Look for defects the change introduces.";
     for hypothesis in Hypothesis::ALL {
         assert_ne!(instruction(hypothesis), fallback, "{hypothesis:?}");
-        assert!(!keywords(hypothesis).is_empty(), "{hypothesis:?}");
+        if hypothesis != Hypothesis::IntentGap {
+            assert!(!keywords(hypothesis).is_empty(), "{hypothesis:?}");
+        }
     }
+    let files = [file("src/a.rs", "+x\n"), file("src/b.rs", "+y\n")];
+    assert_eq!(
+        plan(&[Hypothesis::IntentGap], &files).agents[0].slice_paths,
+        ["src/a.rs", "src/b.rs"],
+        "a stated behaviour can live in any file, so IntentGap starts from all of them"
+    );
     let lifecycle = plan(
         &[
             Hypothesis::LifecycleCancelRetry,

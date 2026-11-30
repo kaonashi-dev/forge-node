@@ -150,20 +150,35 @@ pub struct Coverage {
     /// instructions) puts out of scope, as the reviewers were given it; at most 2 KiB.
     #[serde(default)]
     pub acknowledged_scope: Option<String>,
+    /// Where the pack's statement of what the change is for came from;
+    /// `None` when the change states nothing and the reviewers inferred it.
+    #[serde(default)]
+    pub intent: Option<IntentCoverage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentCoverage {
+    /// Such as `pull request title`, `pull request description`, `3 commit message(s)`.
+    pub sources: Vec<String>,
+    pub bytes: u32,
+    /// Something stated was left out: a budget, a cap on commits or a cut body.
+    pub truncated: bool,
 }
 
 /// One reviewer's hypothesis and why the run hunts it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HypothesisChoice {
     pub hypothesis: Hypothesis,
-    /// [`HypothesisChoice::REQUESTED`], [`HypothesisChoice::DEFAULT_ORDER`], or the
-    /// diff signals that chose it, such as `diff: cancel ×3, drop ×1`.
+    /// [`HypothesisChoice::REQUESTED`], [`HypothesisChoice::STATED_INTENT`],
+    /// [`HypothesisChoice::DEFAULT_ORDER`], or the diff signals that chose it,
+    /// such as `diff: cancel ×3, drop ×1`.
     pub reason: String,
 }
 
 impl HypothesisChoice {
     pub const REQUESTED: &'static str = "requested";
     pub const DEFAULT_ORDER: &'static str = "default order";
+    pub const STATED_INTENT: &'static str = "stated intent";
 }
 
 /// How a finding's defect is reached.
@@ -517,10 +532,11 @@ pub enum Hypothesis {
     MemoryDiskDrift,
     LifecycleCancelRetry,
     TransitionCleanup,
+    IntentGap,
 }
 
 impl Hypothesis {
-    pub const ALL: [Hypothesis; 19] = [
+    pub const ALL: [Hypothesis; 20] = [
         Hypothesis::RaceCondition,
         Hypothesis::AuthBypass,
         Hypothesis::RetryNesting,
@@ -540,6 +556,7 @@ impl Hypothesis {
         Hypothesis::MemoryDiskDrift,
         Hypothesis::LifecycleCancelRetry,
         Hypothesis::TransitionCleanup,
+        Hypothesis::IntentGap,
     ];
 
     #[must_use]
@@ -564,6 +581,7 @@ impl Hypothesis {
             Self::MemoryDiskDrift => "MemoryDiskDrift",
             Self::LifecycleCancelRetry => "LifecycleCancelRetry",
             Self::TransitionCleanup => "TransitionCleanup",
+            Self::IntentGap => "IntentGap",
         }
     }
 

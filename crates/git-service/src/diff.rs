@@ -949,6 +949,85 @@ pub fn commits_between(repo: &Path, base: &str, head: &str) -> (Vec<CommitEntry>
     (commits, count)
 }
 
+/// Most commits [`commit_messages`] reads, newest first.
+pub const MAX_MESSAGE_COMMITS: usize = 50;
+/// Bytes of one commit body [`commit_messages`] keeps.
+pub const MAX_MESSAGE_BODY_BYTES: usize = 4 * 1024;
+/// Bytes of `git log` output [`commit_messages`] reads before it stops the command.
+const MAX_MESSAGES_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// One non-merge commit's message, its body cut to [`MAX_MESSAGE_BODY_BYTES`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitMessage {
+    pub short_id: String,
+    pub subject: String,
+    pub body: String,
+    pub body_truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitMessages {
+    /// Oldest first.
+    pub commits: Vec<CommitMessage>,
+    /// Older commits in the range were not read: past [`MAX_MESSAGE_COMMITS`]
+    /// or past the output budget.
+    pub more: bool,
+}
+
+/// The messages of the non-merge commits in `base..head`, subject and body,
+/// the newest [`MAX_MESSAGE_COMMITS`] at most.
+///
+/// # Errors
+/// As [`run_git_prefix`], and [`GitError::CommandFailed`] when `git log` exits non-zero.
+pub fn commit_messages(repo: &Path, base: &str, head: &str) -> Result<CommitMessages, GitError> {
+    let range = format!("{base}..{head}");
+    let limit = format!("-n{}", MAX_MESSAGE_COMMITS + 1);
+    let args = [
+        "log",
+        "--no-color",
+        "--no-merges",
+        "-z",
+        "--format=%h%x00%s%x00%b",
+        &limit,
+        &range,
+        "--",
+    ];
+    let (out, cut) = run_git_prefix(Some(repo), &args, MAX_MESSAGES_OUTPUT_BYTES)?;
+    let out = if cut { out } else { out.ok(&args)? };
+    // `-z` ends every record with a NUL and `%x00` separates its three fields,
+    // so whatever follows the last NUL is a record the prefix cut.
+    let mut fields: Vec<&str> = out.stdout.split('\0').collect();
+    fields.pop();
+    let mut commits: Vec<CommitMessage> = fields
+        .chunks_exact(3)
+        .map(|record| {
+            let body = record[2].trim_end();
+            let kept = clip_utf8(body, MAX_MESSAGE_BODY_BYTES);
+            CommitMessage {
+                short_id: record[0].to_owned(),
+                subject: record[1].to_owned(),
+                body: kept.to_owned(),
+                body_truncated: kept.len() < body.len(),
+            }
+        })
+        .collect();
+    let more = cut || commits.len() > MAX_MESSAGE_COMMITS;
+    commits.truncate(MAX_MESSAGE_COMMITS);
+    commits.reverse();
+    Ok(CommitMessages { commits, more })
+}
+
+fn clip_utf8(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// How many commits `base..HEAD` holds, without listing them.
 ///
 /// One subprocess per call, so a caller with many bases caps how many it
@@ -1302,6 +1381,73 @@ mod tests {
         assert_eq!(
             (summary.files[0].additions, summary.files[0].deletions),
             (1, 1)
+        );
+    }
+
+    #[test]
+    fn commit_messages_read_bodies_oldest_first_without_merges_and_say_what_they_cut() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        repo_with_commit(repo);
+        git(repo, &["branch", "-M", "main"]);
+        let base = crate::repository::head_commit(repo).unwrap();
+        git(
+            repo,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "Add the flag",
+                "-m",
+                "It reads --dry-run.\n\nCo-authored-by: A <a@x>",
+            ],
+        );
+        git(repo, &["checkout", "-qb", "side"]);
+        git(repo, &["commit", "--allow-empty", "-m", "Side work"]);
+        git(repo, &["checkout", "-q", "main"]);
+        git(
+            repo,
+            &["merge", "--no-ff", "-q", "-m", "Merge side", "side"],
+        );
+        let long = format!("{}\u{e9}tail", "b".repeat(MAX_MESSAGE_BODY_BYTES - 1));
+        git(
+            repo,
+            &["commit", "--allow-empty", "-m", "Long", "-m", &long],
+        );
+
+        let read = commit_messages(repo, &base, "HEAD").unwrap();
+        let mut subjects: Vec<&str> = read.commits.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects.last(), Some(&"Long"), "oldest first");
+        subjects.sort_unstable();
+        assert_eq!(
+            subjects,
+            ["Add the flag", "Long", "Side work"],
+            "the merge is left out"
+        );
+        let by = |subject: &str| read.commits.iter().find(|c| c.subject == subject).unwrap();
+        assert_eq!(
+            by("Add the flag").body,
+            "It reads --dry-run.\n\nCo-authored-by: A <a@x>"
+        );
+        assert!(by("Side work").body.is_empty());
+        assert!(by("Long").body_truncated);
+        assert_eq!(
+            by("Long").body.len(),
+            MAX_MESSAGE_BODY_BYTES - 1,
+            "cut before the split char"
+        );
+        assert!(!read.more);
+
+        for n in 0..MAX_MESSAGE_COMMITS {
+            git(repo, &["commit", "--allow-empty", "-qm", &format!("c{n}")]);
+        }
+        let read = commit_messages(repo, &base, "HEAD").unwrap();
+        assert_eq!(read.commits.len(), MAX_MESSAGE_COMMITS);
+        assert!(read.more);
+        assert_eq!(
+            read.commits.last().map(|c| c.subject.as_str()),
+            Some("c49"),
+            "the newest are kept"
         );
     }
 }

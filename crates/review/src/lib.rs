@@ -3,6 +3,7 @@
 
 mod blocks;
 mod config;
+pub mod intent;
 mod lineage;
 mod output;
 mod pack;
@@ -17,6 +18,7 @@ pub use config::{
     AutoApprove, Categories, Config, ContextSettings, GraphSettings, RiskCeiling, Strictness,
     CATEGORIES,
 };
+pub use intent::{CommitMessage, Intent, MAX_INTENT_BYTES};
 pub use lineage::{mark_lineage, resolved, same_lineage};
 pub use output::{parse_output, RawFinding, ReviewOutput, SCHEMA, SCHEMA_V2};
 pub use pack::{build_pack, excluded_path, prompt, redact, PackMeta, TierCaps};
