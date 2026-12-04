@@ -4,7 +4,8 @@
 use std::sync::LazyLock;
 
 use super::principles::{
-    ARTIFACT_RULES, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS, READINESS, RISKS, SPEC_BLOCK,
+    ARTIFACT_RULES, EVIDENCE, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS, READINESS, RISKS,
+    SMALLEST_COMPLETE_CHANGE, SPEC_BLOCK,
 };
 use super::{quote, source_section, SpecRun};
 use crate::orchestration::ToolSurface;
@@ -127,8 +128,9 @@ pub enum ReportTo {
 const CODER_REPORT: &str = "\
 Your report, per criterion: its state (`done`, `done_with_concerns`, `needs_context` or `blocked`), \
 what changed with file:line, and the exact command that proves it with its exit code and an excerpt \
-of its output; then the commands you ran, deviations from the plan, and \"Noticed, not touched\". \
-Write None for an empty list.";
+of its output; then the commands you ran, deviations from the plan, \"Noticed, not touched\", and \
+\"Not checked\": what you did not verify and any limit of what you built (a case it does not \
+handle, a size it does not scale to) with what would need more. Write None for an empty list.";
 
 /// The rules a coder follows, shared by the plan the planner writes and by Forge's own coder
 /// prompt; `report` says how this coder reports.
@@ -141,6 +143,7 @@ pub fn coder_rules(report: &str, commit: bool) -> String {
     };
     format!(
         "{POWER_OF_THE_SIMPLE}
+{SMALLEST_COMPLETE_CHANGE}
 ## Coder rules
 
 - For each step write the test that fails for the expected reason first and keep that output. \
@@ -241,10 +244,13 @@ fn plan_section(gate: &str) -> String {
     format!(
         "## 2. Plan
 
-Research first, then the plan. Research states facts with file:line and proposes nothing. The plan \
-is a series of vertical slices; each step leaves something that works and is tested:
+Research first, then the plan. Research states facts with file:line and proposes nothing. {EVIDENCE} \
+The plan is a series of vertical slices; each step leaves something that works, is tested and keeps \
+the gate green, and the first one runs the happy path end to end. Each step names:
 - the criteria (AC-n) it serves;
 - the files it changes;
+- the public contracts it adds, changes or removes: signatures, wire messages, schemas and \
+migrations, config keys, text a person reads, test cases. A new dependency or migration is its own step;
 - its automatic check: the exact command and the expected result;
 - a manual check only when nothing can be automated.
 
@@ -267,6 +273,9 @@ fn review_section(rounds: u32) -> String {
 The coder's summary is a hint, never evidence. Rerun every check yourself and read the diff \
 against the spec, criterion by criterion.
 - First look for missing criteria and scope drift, then for quality.
+- Hold the diff to the smallest complete change: new code where something the codebase already \
+had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and \
+leaves behind, and the coder's \"Not checked\" items.
 - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
 - Classify each one: patch (a clear fix, it goes to the coder), defer (only when the problem \
 existed before this change; a problem the change caused is never deferred) or decision (it goes to \
@@ -331,6 +340,7 @@ file in the plan and read it when the coder is idle."
 another agent session, the coder, writes the code. Do not write or edit the implementation yourself.
 
 {POWER_OF_THE_SIMPLE}
+{SMALLEST_COMPLETE_CHANGE}
 {PRINCIPLES}
 ## The spec
 
@@ -667,6 +677,34 @@ mod tests {
             publish_artifact: true,
             suggested_risks: &[],
         })
+    }
+
+    #[test]
+    fn the_smallest_complete_change_shapes_the_plan_and_the_code_but_not_the_spec() {
+        let planner = compose_planner_prompt(&run(claude(), None));
+        let coder = coder_rules("Report with `report`.", false);
+        for (who, text) in [("planner", &planner), ("coder", &coder)] {
+            assert!(
+                text.contains(SMALLEST_COMPLETE_CHANGE),
+                "{who} lacks the block"
+            );
+        }
+        assert!(
+            !drafter_prompt_for_test().contains(SMALLEST_COMPLETE_CHANGE),
+            "the drafter scopes a spec, it does not choose an implementation"
+        );
+        assert!(planner.contains(EVIDENCE));
+        assert!(planner.contains("the public contracts it adds, changes or removes"));
+        assert!(planner.contains("the first one runs the happy path end to end"));
+        assert!(coder.contains("\"Not checked\": what you did not verify"));
+        for rung in [
+            "1. Nothing:",
+            "2. What this codebase already has",
+            "4. A dependency already installed. Adding one is a decision for the person",
+            "Never trade away validation",
+        ] {
+            assert!(SMALLEST_COMPLETE_CHANGE.contains(rung), "{rung}");
+        }
     }
 
     #[test]

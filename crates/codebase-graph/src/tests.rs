@@ -293,6 +293,93 @@ fn similar_functions_share_most_callees() {
     assert!(graph.index().similar("c").is_empty());
 }
 
+/// `file` whose calls are the `(name, nth occurrence of "name(")` pairs, for
+/// sources where a call's first occurrence is its own definition.
+fn file_calling(
+    path: &str,
+    source: &str,
+    defs: &[(&str, &str, &str)],
+    calls: &[(&str, usize)],
+) -> FileInput {
+    let mut input = file(path, source, defs, &[]);
+    for (name, nth) in calls {
+        let at = source
+            .match_indices(&format!("{name}("))
+            .nth(*nth)
+            .expect("call")
+            .0;
+        input.calls.push(((*name).into(), (at, at + name.len())));
+    }
+    input
+}
+
+#[test]
+fn a_function_by_id_answers_for_itself_and_not_its_namesakes() {
+    let side = |path: &str, maker: &str| {
+        let source = format!("fn new() {{}}\nfn {maker}() {{ new(); }}\n");
+        file_calling(
+            path,
+            &source,
+            &[
+                ("function", "new", "fn new"),
+                ("function", maker, &format!("fn {maker}")),
+            ],
+            &[("new", 1)],
+        )
+    };
+    let graph = build(vec![side("src/a.rs", "make_a"), side("src/b.rs", "make_b")]);
+    let index = graph.index();
+    assert_eq!(
+        names(&index.callers("new")),
+        ["src/a.rs:make_a", "src/b.rs:make_b"]
+    );
+    let a_new = graph
+        .nodes
+        .iter()
+        .find(|n| n.name == "new" && n.path == "src/a.rs")
+        .expect("a's new");
+    assert_eq!(names(&index.callers_of(&a_new.id)), ["src/a.rs:make_a"]);
+    let make_a = graph
+        .nodes
+        .iter()
+        .find(|n| n.name == "make_a")
+        .expect("make_a");
+    assert_eq!(names(&index.callees_of(&make_a.id)), ["src/a.rs:new"]);
+    assert!(index.callers_of(&NodeId::default()).is_empty());
+}
+
+#[test]
+fn similarity_ignores_the_external_calls_every_function_shares() {
+    let source = "fn a() { x(); p(); q(); }\nfn b() { y(); p(); q(); }\nfn c() { x(); p(); }\nfn x() {}\nfn y() {}\n";
+    let graph = build(vec![file_calling(
+        "src/lib.rs",
+        source,
+        &[
+            ("function", "a", "fn a"),
+            ("function", "b", "fn b"),
+            ("function", "c", "fn c"),
+            ("function", "x", "fn x"),
+            ("function", "y", "fn y"),
+        ],
+        &[
+            ("x", 0),
+            ("p", 0),
+            ("q", 0),
+            ("y", 0),
+            ("p", 1),
+            ("q", 1),
+            ("x", 1),
+            ("p", 2),
+        ],
+    )]);
+    let a = graph.nodes.iter().find(|n| n.name == "a").expect("a");
+    assert_eq!(
+        names(&graph.index().similar_to(&a.id)),
+        ["src/lib.rs:c"],
+        "b shares only `p` and `q`, which the project does not define"
+    );
+}
+
 #[test]
 fn a_path_follows_calls_within_six_hops() {
     let graph = build(project());

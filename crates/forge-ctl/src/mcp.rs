@@ -595,7 +595,7 @@ fn catalog() -> Vec<Tool> {
             json!({ "workspace": string, "pr": { "type": "integer", "minimum": 1 }, "base": string, "tier": { "type": "string", "enum": ["quick", "standard", "deep"] },
                 "provider": string, "preset": string, "instructions": string, "model": string,
                 "effort": string, "wait": boolean, "reviewers": { "type": "integer", "minimum": 1, "maximum": 8 },
-                "hypotheses": { "type": "array", "items": { "type": "string", "enum": domain::Hypothesis::ALL.map(domain::Hypothesis::name) } } })).roles(NOT_A_WORKER),
+                "hypotheses": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]{0,39}$", "description": format!("A built-in hypothesis ({}) or a reviewer the repository defines in .forge/review/reviewers/", domain::Hypothesis::ALL.iter().map(domain::Hypothesis::name).collect::<Vec<_>>().join(", ")) } } })).roles(NOT_A_WORKER),
         Tool::new("review_show", "A review run, its findings and its report: the verdict line, each hypothesis explored and the acknowledged scope.", &["review", "show"], json!({ "review": string }))
             .required(&["review"]).positional(&["review"]).roles(NOT_A_WORKER),
         Tool::new("review_status", "A workspace's review runs, newest first.",
@@ -1041,7 +1041,13 @@ mod tests {
                 Command::Review(crate::review::ReviewCmd::Start { hypotheses, .. }) if hypotheses == [hypothesis]
             ));
         }
-        assert!(tool_argv("review_start", &json!({ "hypotheses": ["Nope"] })).is_err());
+        assert!(matches!(
+            parse("review_start", json!({ "hypotheses": ["Payments"] })),
+            Command::Review(crate::review::ReviewCmd::Start { hypotheses, .. })
+                if hypotheses == [domain::Hypothesis::Repository("Payments".into())]
+        ));
+        let invalid = tool_argv("review_start", &json!({ "hypotheses": ["no pe"] })).unwrap();
+        assert!(Cli::try_parse_from(invalid).is_err());
         assert!(tool_argv("review_start", &json!({ "reviewers": 9 })).is_err());
         assert!(
             tool_argv("review_start", &json!({ "fix_loop": true })).is_err(),

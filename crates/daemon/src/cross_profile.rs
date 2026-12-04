@@ -177,6 +177,7 @@ fn refuse_agent_for_person(
         Request::StartFixLoop { .. } => ("starting a fix loop", None),
         Request::MergePullRequest { .. } => ("merging a pull request", None),
         Request::TrustReviewPacks { .. } => ("trusting the review packs", None),
+        Request::ReloadConfig => ("reloading the configuration", None),
         Request::SpecGate {
             caller_session_id, ..
         } => ("passing a spec gate", *caller_session_id),

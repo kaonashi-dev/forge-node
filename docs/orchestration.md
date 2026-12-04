@@ -309,7 +309,10 @@ default login. A refusal exits 6 with `code: "policy"` and
 is a rail against an agent wandering across accounts, not an authentication
 boundary: any process that can open the socket can omit it, and an agent with
 filesystem access can read the transcripts directly. Session events still reach
-every CLI connection.
+every CLI connection. Run messages (`PostMessage`, `ReadInbox`) are ledger requests and are not
+checked, so `off` leaves two accounts talking only through a run they share. The
+mode is read per request: edit `config.toml` and run `forgectl config reload` (or
+Settings › Configuration › Reload) and the next request sees it, no restart.
 
 #### Input to sessions running outside Forge
 

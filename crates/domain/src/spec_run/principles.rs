@@ -18,6 +18,33 @@ No abstraction, option, layer or file the spec does not need; comments only wher
 the code cannot say why.
 ";
 
+/// The planner's and the coder's, never the drafter's: it shapes a change, not a spec.
+pub const SMALLEST_COMPLETE_CHANGE: &str = "\
+## The smallest complete change
+
+Before writing new code, take the first of these that fully works, and say which one you took:
+1. Nothing: the criterion is already met, or no criterion asks for that part. Name what you leave out.
+2. What this codebase already has (a helper, a type, a component, a pattern), used the way the code \
+around it uses it. Where the code does one job two ways, follow the current way: the one AGENTS.md, \
+a doc, a deprecation or a name marks as current, else the one the newest files use; never the one \
+with more copies.
+3. The standard library or the platform, unless the project wraps it.
+4. A dependency already installed. Adding one is a decision for the person, never a step.
+5. Only then new code: the least that meets the criterion.
+
+The change is small; its reach is not. It covers every caller, test, fixture, config key, doc and \
+export it breaks. A bug is fixed once, at its cause in the shared code, after reading every caller. \
+Code you move or merge keeps its validation and its error handling. Between two options of the same \
+size, take the one that is right on the edge cases; a one-line trick a reader has to decode is not \
+small. Never trade away validation where input crosses a trust boundary, error handling that \
+prevents data loss, security, accessibility, or anything the spec asks for.
+";
+
+/// How the planner weighs what its research finds.
+pub const EVIDENCE: &str = "Rank what you find: a test that asserts a behaviour states its intent, the \
+code says what happens, and a doc counts only where the code or a test confirms it. Code that \
+contradicts its test, or that nothing reaches, is a finding to record, never a thing to plan around.";
+
 pub const PRINCIPLES: &str = "\
 ## Rules for every claim and question
 

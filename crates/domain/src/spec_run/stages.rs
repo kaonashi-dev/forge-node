@@ -2,7 +2,9 @@
 
 use super::brief::{coder_rules, Tools, REPORT_FORMAT};
 use super::model::{CheckRecord, Route, MAX_REASON_BYTES};
-use super::principles::{ARTIFACT_RULES, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS};
+use super::principles::{
+    ARTIFACT_RULES, EVIDENCE, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS, SMALLEST_COMPLETE_CHANGE,
+};
 use super::schema::{PlannedCheck, PLAN_SCHEMA, REPORT_SCHEMA};
 use crate::orchestration::ToolSurface;
 use crate::review::{findings_prompt, Finding, FindingReaction, ReviewStatus};
@@ -113,16 +115,20 @@ coder Forge launches writes the code. Until the person approves your plan you on
 edit files and do not launch agents, Forge refuses it.
 
 {POWER_OF_THE_SIMPLE}
+{SMALLEST_COMPLETE_CHANGE}
 {PRINCIPLES}
 ## 2. Research and plan
 
 The approved spec is {spec}. Read all of it.
-- Research first: facts with file:line, no proposals. Save it with {research}.
+- Research first: facts with file:line, no proposals. {EVIDENCE} Save it with {research}.
 - For each function a criterion touches, ask the project's codebase graph who calls it and what it \
 calls with {graph}, and note every caller with file:line: those are the places the change can break.
 - Then the plan, in vertical slices: each step names the criteria (AC-n) it serves, the files it \
-changes, its automatic check (exact command and expected result) and a manual check only when \
-nothing can be automated.
+changes, the public contracts it adds, changes or removes (signatures, wire messages, schemas and \
+migrations, config keys, text a person reads, test cases), its automatic check (exact command and \
+expected result) and a manual check only when nothing can be automated.
+- Every step leaves something that works and keeps the gate green; the first runs the happy path \
+end to end, and edge cases and validation follow. A new dependency or migration is its own step.
 - Before saving, build the table AC → step → check. Do not save while a criterion has no step or \
 a step serves no criterion; Forge repeats that cross and refuses the plan otherwise.
 - Forge runs each check unattended: `/bin/sh` from the root of the coder's checkout, no terminal \
@@ -282,6 +288,7 @@ more changes, accept it with {} and Forge starts the next one.",
 ran the plan's checks in {workspace}.
 
 {POWER_OF_THE_SIMPLE}
+{SMALLEST_COMPLETE_CHANGE}
 {PRINCIPLES}
 ## 5. Review
 
@@ -293,6 +300,9 @@ Read the spec {spec} and the plan {plan}, and the diff with `git -C {workspace} 
 its untracked files (`git -C {workspace} ls-files --others --exclude-standard`).{dirty}
 - Open the log of every check that did not pass before you judge its criterion.
 - First look for missing criteria and scope drift, then for quality.
+- Hold the diff to the smallest complete change: new code where something the codebase already \
+had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and \
+leaves behind, and the coder's \"Not checked\" items.
 - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
 - Before you classify, read the project's learned rules and false positives with {kb}; do not \
 raise what it marks as a false positive.
@@ -522,6 +532,7 @@ mod tests {
             });
             for text in [&plan, &review, &coder] {
                 assert!(text.contains(POWER_OF_THE_SIMPLE), "{text}");
+                assert!(text.contains(SMALLEST_COMPLETE_CHANGE), "{text}");
                 for section in text.split("\n## ") {
                     assert!(count(section) < MAX_STAGE_INSTRUCTIONS, "{section}");
                 }

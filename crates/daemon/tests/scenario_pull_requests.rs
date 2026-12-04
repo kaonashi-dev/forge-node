@@ -1038,8 +1038,41 @@ fn a_merge_reads_its_context_sends_the_head_and_drops_the_merged_pull_request() 
     };
     assert!(error.expect("host refusal").contains("not mergeable"));
 
+    // A base that requires a merge queue: gh exits 0, the pull request is still open.
+    let queued_args = harness.root().join("queued-args");
+    write_merging_gh(
+        &gh,
+        &queued_args,
+        &single_response("Acme/Forge", 17, "OPEN"),
+    );
+    assert_eq!(
+        client.request(merge(head)).expect("merge ack"),
+        Response::Ack
+    );
+    let (error, queued) = merged_event(&events);
+    assert_eq!(error, None);
+    assert!(
+        queued
+            .as_deref()
+            .is_some_and(|queued| queued.contains("merge queue")),
+        "{queued:?}"
+    );
+    let Response::Snapshot { pull_requests, .. } =
+        client.request(Request::GetSnapshot).expect("snapshot")
+    else {
+        panic!("expected snapshot");
+    };
+    assert!(
+        pull_requests.pull_requests.iter().any(|pr| pr.number == 17),
+        "a queued pull request stays listed"
+    );
+
     let merge_args = harness.root().join("merge-args");
-    write_recording_gh(&gh, &merge_args, "", "", 0);
+    write_merging_gh(
+        &gh,
+        &merge_args,
+        &single_response("Acme/Forge", 17, "MERGED"),
+    );
     assert_eq!(
         client.request(merge(head)).expect("merge ack"),
         Response::Ack
@@ -1049,19 +1082,39 @@ fn a_merge_reads_its_context_sends_the_head_and_drops_the_merged_pull_request() 
         !state.pull_requests.iter().any(|pr| pr.number == 17),
         "the merged pull request left the listing"
     );
-    let merged = common::wait_for(&events, common::DEADLINE, |event| {
+    assert_eq!(merged_event(&events), (None, None));
+    let calls = recorded_calls(&merge_args);
+    assert_eq!(
+        calls[0],
+        format!(
+            "pr\nmerge\n--repo=github.com/Acme/Forge\n--squash\n--subject=Ship cached PRs (#17)\n\
+             --body=- Cache\n--match-head-commit={head}\n--\n17\n"
+        )
+    );
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[1].starts_with("api\ngraphql\n"), "{}", calls[1]);
+}
+
+/// Records each call like `write_recording_gh`; `gh pr merge` exits 0 at
+/// once and any other call prints `read_back`.
+fn write_merging_gh(path: &Path, args: &Path, read_back: &str) {
+    assert!(!read_back.contains('\''), "fixture must be shell-quotable");
+    let args = args.display();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{args}\"\nprintf '%s\\n' --- >> \"{args}\"\n\
+         [ \"$1\" = pr ] && exit 0\nprintf '%s\\n' '{read_back}'\n"
+    );
+    fs::write(path, script).expect("write fake gh");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+}
+
+fn merged_event(events: &flume::Receiver<DaemonEvent>) -> (Option<String>, Option<String>) {
+    let event = common::wait_for(events, common::DEADLINE, |event| {
         matches!(event, DaemonEvent::PullRequestMerged { .. })
     })
     .expect("PullRequestMerged");
-    assert!(matches!(
-        merged,
-        DaemonEvent::PullRequestMerged { error: None, .. }
-    ));
-    assert_eq!(
-        recorded_calls(&merge_args),
-        [format!(
-            "pr\nmerge\n--repo=github.com/Acme/Forge\n--squash\n--subject=Ship cached PRs (#17)\n\
-             --body=- Cache\n--match-head-commit={head}\n--\n17\n"
-        )]
-    );
+    let DaemonEvent::PullRequestMerged { error, queued, .. } = event else {
+        unreachable!()
+    };
+    (error, queued)
 }

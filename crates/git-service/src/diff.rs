@@ -995,9 +995,14 @@ pub fn commit_messages(repo: &Path, base: &str, head: &str) -> Result<CommitMess
     let (out, cut) = run_git_prefix(Some(repo), &args, MAX_MESSAGES_OUTPUT_BYTES)?;
     let out = if cut { out } else { out.ok(&args)? };
     // `-z` ends every record with a NUL and `%x00` separates its three fields,
-    // so whatever follows the last NUL is a record the prefix cut.
+    // so whatever follows the last NUL is a field the prefix cut. A cut body
+    // keeps its record: otherwise one huge newest body would hide every message.
     let mut fields: Vec<&str> = out.stdout.split('\0').collect();
-    fields.pop();
+    let partial = fields.pop();
+    let cut_body = cut && fields.len() % 3 == 2;
+    if cut_body {
+        fields.extend(partial);
+    }
     let mut commits: Vec<CommitMessage> = fields
         .chunks_exact(3)
         .map(|record| {
@@ -1011,6 +1016,9 @@ pub fn commit_messages(repo: &Path, base: &str, head: &str) -> Result<CommitMess
             }
         })
         .collect();
+    if let Some(last) = commits.last_mut().filter(|_| cut_body) {
+        last.body_truncated = true;
+    }
     let more = cut || commits.len() > MAX_MESSAGE_COMMITS;
     commits.truncate(MAX_MESSAGE_COMMITS);
     commits.reverse();
@@ -1449,5 +1457,38 @@ mod tests {
             Some("c49"),
             "the newest are kept"
         );
+    }
+
+    #[test]
+    fn a_newest_body_past_the_output_budget_keeps_its_commit_clipped() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        repo_with_commit(repo);
+        let base = crate::repository::head_commit(repo).unwrap();
+        git(repo, &["commit", "--allow-empty", "-qm", "Older"]);
+        let message = repo.join("message");
+        std::fs::write(
+            &message,
+            format!("Huge\n\n{}", "x".repeat(MAX_MESSAGES_OUTPUT_BYTES + 1024)),
+        )
+        .unwrap();
+        git(
+            repo,
+            &[
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-F",
+                message.to_str().unwrap(),
+            ],
+        );
+
+        let read = commit_messages(repo, &base, "HEAD").unwrap();
+        assert!(read.more, "the older commit was not read");
+        assert_eq!(read.commits.len(), 1, "the huge body keeps its commit");
+        let huge = &read.commits[0];
+        assert_eq!(huge.subject, "Huge");
+        assert!(huge.body_truncated);
+        assert_eq!(huge.body.len(), MAX_MESSAGE_BODY_BYTES);
     }
 }

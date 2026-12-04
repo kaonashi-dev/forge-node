@@ -65,45 +65,81 @@ pub fn parse_rules(files: &[(String, String)]) -> (Vec<Rule>, Vec<String>) {
 
 /// The documented frontmatter subset: `key: value` lines between two `---`
 /// lines, a value being a JSON string array, a boolean or a (quoted) string.
-fn parse_rule(text: &str) -> Result<Rule, String> {
-    let mut lines = text.lines();
-    if lines.next() != Some("---") {
-        return Err("no frontmatter: the first line must be `---`".into());
-    }
-    let mut fields: Vec<(&str, &str)> = Vec::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
-        if line == "---" {
-            closed = true;
-            break;
+pub(crate) struct Frontmatter<'a> {
+    fields: Vec<(&'a str, &'a str)>,
+    pub body: String,
+}
+
+impl<'a> Frontmatter<'a> {
+    pub fn parse(text: &'a str) -> Result<Self, String> {
+        let mut lines = text.lines();
+        if lines.next() != Some("---") {
+            return Err("no frontmatter: the first line must be `---`".into());
         }
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+        let mut fields = Vec::new();
+        let mut closed = false;
+        for line in lines.by_ref() {
+            if line == "---" {
+                closed = true;
+                break;
+            }
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once(':')
+                .ok_or_else(|| format!("frontmatter line `{line}` is not `key: value`"))?;
+            fields.push((key.trim(), value.trim()));
         }
-        let (key, value) = line
-            .split_once(':')
-            .ok_or_else(|| format!("frontmatter line `{line}` is not `key: value`"))?;
-        fields.push((key.trim(), value.trim()));
+        if !closed {
+            return Err("the frontmatter is not closed by a `---` line".into());
+        }
+        let body = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+        Ok(Self { fields, body })
     }
-    if !closed {
-        return Err("the frontmatter is not closed by a `---` line".into());
-    }
-    let get = |key: &str| {
-        fields
+
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        self.fields
             .iter()
             .rev()
             .find(|(k, _)| *k == key)
             .map(|(_, value)| *value)
-    };
-    let string = |key: &str| -> Result<String, String> {
-        let value = unquote(get(key).unwrap_or(""));
+    }
+
+    pub fn string(&self, key: &str) -> Result<String, String> {
+        let value = unquote(self.get(key).unwrap_or(""));
         if value.is_empty() {
             Err(format!("`{key}` is missing or empty"))
         } else {
             Ok(value.to_owned())
         }
-    };
+    }
+
+    /// `None` when the key is absent.
+    pub fn list(&self, key: &str) -> Result<Option<Vec<String>>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(value) if value.starts_with('[') => serde_json::from_str::<Vec<String>>(value)
+                .map(Some)
+                .map_err(|_| format!("`{key}` must be a JSON list of strings")),
+            Some(_) => Err(format!("`{key}` must be a JSON list of strings")),
+        }
+    }
+
+    pub fn flag(&self, key: &str, absent: bool) -> Result<bool, String> {
+        match self.get(key) {
+            None => Ok(absent),
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(other) => Err(format!("`{key}` `{other}` must be true or false")),
+        }
+    }
+}
+
+fn parse_rule(text: &str) -> Result<Rule, String> {
+    let front = Frontmatter::parse(text)?;
+    let string = |key: &str| front.string(key);
 
     let id = string("id")?;
     let kebab = id.split('-').all(|part| {
@@ -123,7 +159,7 @@ fn parse_rule(text: &str) -> Result<Rule, String> {
         other => return Err(format!("`severity` `{other}` must be P0, P1 or P2")),
     };
     let category = string("category")?;
-    let scope = match get("scope") {
+    let scope = match front.get("scope") {
         Some(value) if value.starts_with('[') => serde_json::from_str::<Vec<String>>(value)
             .map_err(|_| "`scope` must be a JSON list of strings".to_owned())?,
         _ => return Err("`scope` must be a list of globs".into()),
@@ -136,11 +172,7 @@ fn parse_rule(text: &str) -> Result<Rule, String> {
             return Err(format!("`scope` entry `{glob}` is not a valid glob"));
         }
     }
-    let enabled = match get("enabled") {
-        None | Some("true") => true,
-        Some("false") => false,
-        Some(other) => return Err(format!("`enabled` `{other}` must be true or false")),
-    };
+    let enabled = front.flag("enabled", true)?;
     Ok(Rule {
         id,
         title,
@@ -148,7 +180,7 @@ fn parse_rule(text: &str) -> Result<Rule, String> {
         category,
         scope,
         enabled,
-        body: lines.collect::<Vec<_>>().join("\n").trim().to_owned(),
+        body: front.body,
     })
 }
 

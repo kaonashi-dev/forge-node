@@ -273,14 +273,21 @@ pub enum DaemonEvent {
         context: Option<MergeContext>,
         error: Option<String>,
     },
-    /// A `MergePullRequest` ended. On success the pull request has already
-    /// left the state a preceding `PullRequestsUpdated` carried.
+    /// A `MergePullRequest` ended. Merged when both `error` and `queued` are
+    /// `None`: the pull request has then already left the state a preceding
+    /// `PullRequestsUpdated` carried.
     PullRequestMerged {
         host: String,
         repository: String,
         number: u32,
-        /// GitHub's refusal: checks, reviews, conflicts, or a head that moved.
+        /// GitHub's refusal: checks, reviews, conflicts, or a head that moved;
+        /// or a timeout, after which the merge may still have happened.
         error: Option<String>,
+        /// GitHub accepted the merge without merging yet (a merge queue, or
+        /// auto-merge waiting on checks), or its state could not be read back;
+        /// a sentence for the person. The pull request stays listed.
+        #[serde(default)]
+        queued: Option<String>,
     },
     /// A watched file changed on disk (ADR-012).
     ///

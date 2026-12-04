@@ -21,6 +21,8 @@ pub struct Preset {
     /// A partial override of the config's categories.
     pub categories: Vec<(String, bool)>,
     pub instructions: String,
+    /// Added to the config's `skills`.
+    pub skills: Vec<String>,
 }
 
 /// What one run is told and checked against, every layer already applied.
@@ -35,6 +37,11 @@ pub struct Resolved {
     /// Enabled and chosen by the preset; the diff's scope is applied later.
     pub rules: Vec<Rule>,
     pub instructions: String,
+    /// Skills the reviewer loads by name before it hunts, at most [`crate::MAX_SKILLS`].
+    pub skills: Vec<String>,
+    /// How the provider's agent loads a skill, as the prompt names it; the
+    /// caller sets it, and clears `skills` for a provider that has none.
+    pub skill_tool: String,
     pub language: String,
     pub strictness: Strictness,
     pub max_findings: usize,
@@ -66,6 +73,7 @@ fn preset(
             .map(|(name, on)| ((*name).to_owned(), *on))
             .collect(),
         instructions: instructions.to_owned(),
+        skills: Vec::new(),
     }
 }
 
@@ -218,6 +226,20 @@ fn parse_preset(id: &str, text: &str) -> Result<Preset, String> {
         }
         Some(_) => return Err("`instructions` must be a string".into()),
     };
+    let skills = match table.get("skills") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .filter(|name| crate::skills::valid_skill_name(name))
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("`skills` entry {item} is not a skill name"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("`skills` must be a list of skill names".into()),
+    };
     Ok(Preset {
         id: id.to_owned(),
         name,
@@ -226,6 +248,7 @@ fn parse_preset(id: &str, text: &str) -> Result<Preset, String> {
         rules,
         categories,
         instructions,
+        skills,
     })
 }
 
@@ -307,6 +330,10 @@ pub fn resolve(
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let skills = crate::skills::merge(
+        [config.skills.as_slice(), chosen.skills.as_slice()],
+        &mut notes,
+    );
     let tier = tier.or(chosen.tier).or(config.default_tier);
     Ok(Resolved {
         preset: id,
@@ -315,6 +342,8 @@ pub fn resolve(
         categories,
         rules,
         instructions,
+        skills,
+        skill_tool: String::new(),
         language: config.language.clone(),
         strictness: config.strictness,
         max_findings: config.max_findings,

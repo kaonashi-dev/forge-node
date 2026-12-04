@@ -64,6 +64,13 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Re-read `config.toml` without restarting the daemon; prints what changed and what
+    /// still waits for a restart. A person's action: refused from an agent session.
+    Reload,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Serve session tools over MCP stdio; does not start a daemon.
     Mcp,
@@ -75,6 +82,9 @@ enum Command {
     Schema,
     /// Installed providers.
     Providers,
+    /// The daemon's `config.toml`.
+    #[command(subcommand)]
+    Config(ConfigCmd),
     #[command(subcommand)]
     Project(ProjectCmd),
     #[command(subcommand)]
@@ -477,6 +487,11 @@ impl App {
             }
             Command::Providers => {
                 let response = self.call(client, Request::ListAgentProviders, false)?;
+                self.print_ok(flatten(&response));
+                Ok(())
+            }
+            Command::Config(ConfigCmd::Reload) => {
+                let response = self.call(client, Request::ReloadConfig, true)?;
                 self.print_ok(flatten(&response));
                 Ok(())
             }

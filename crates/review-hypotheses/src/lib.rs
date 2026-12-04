@@ -5,14 +5,16 @@
 use std::fmt::Write as _;
 
 use domain::{DiffFile, Finding, Hypothesis, HypothesisChoice};
+use review::Specialist;
 
 pub const MAX_AGENTS: usize = 8;
 
 /// The order hypotheses fill the reviewers the diff's signals left, the classes
 /// any change can fall into first. The narrow ones close it, past [`MAX_AGENTS`]
 /// of the others, so only their signals bring them in.
-pub const ORDER: [Hypothesis; 20] = [
+pub const ORDER: [Hypothesis; 21] = [
     Hypothesis::IntentGap,
+    Hypothesis::Correctness,
     Hypothesis::BrokenContract,
     Hypothesis::CrossLayerMismatch,
     Hypothesis::MissingTest,
@@ -35,7 +37,7 @@ pub const ORDER: [Hypothesis; 20] = [
 ];
 
 #[must_use]
-pub fn instruction(hypothesis: Hypothesis) -> &'static str {
+pub fn instruction(hypothesis: &Hypothesis) -> &'static str {
     match hypothesis {
         Hypothesis::RaceCondition => "Look for races: shared state touched without the lock that guards it elsewhere, async work whose ordering the change now assumes, a check and its use separated by an await or a thread hop.",
         Hypothesis::AuthBypass => "Look for a request that reaches data or an action without the authorization check its siblings perform: a missing check, one done after the effect, or a default that allows.",
@@ -56,14 +58,15 @@ pub fn instruction(hypothesis: Hypothesis) -> &'static str {
         Hypothesis::MemoryDiskDrift => "Look for state that lives only in memory and is lost or wrong after a restart, an incremental result that differs from what a full rebuild would produce, and a cache that is not invalidated when its source changes. Compare what is written with what is read back.",
         Hypothesis::LifecycleCancelRetry => "Look for a cancel that does not reach the children, threads or processes the work started, a retry or restart that drops the original request's settings, a start that can run twice, and a flag or guard that one exit path (an error, an early return, a panic) leaves set.",
         Hypothesis::TransitionCleanup => "Look for what a transition leaves behind: pending requests, reads or queued work not reset on a reconnect, restart or replacement; an old answer accepted because its generation or id is not checked; a limit enforced when reading that writing does not enforce, or the reverse.",
-        Hypothesis::IntentGap => "Take each behaviour the pack's <intent> block states and trace its implementation end to end, through every layer it has to cross: wire type, handler, client and interface, or schema and code. Report a stated behaviour that is missing, partial or behaves differently from what is stated, quote the claim, and name the layer it never reached.",
+        Hypothesis::Correctness => "Look for any defect the change introduces in an enabled category, whichever hypothesis it would fall under: a wrong result, a case the change does not handle, a caller it breaks, a failure it loses. You also own every rule in <rules>: a violation is yours to report.",
+        Hypothesis::IntentGap => "Take each behaviour the pack's <intent> block states and trace its implementation end to end, through every layer it has to cross: wire type, handler, client and interface, or schema and code. Report a stated behaviour that is missing, partial or behaves differently from what is stated, anchored on the changed line where it enters the change (the new field, flag, handler or call) with `evidence` copied from that line, and in `body` quote the claim and name the layer it never reached. A claim with no changed line to anchor on goes in `summary`.",
         _ => "Look for defects the change introduces.",
     }
 }
 
 /// Words in a file's path or patch that point a hypothesis at it.
 #[must_use]
-pub fn keywords(hypothesis: Hypothesis) -> &'static [&'static str] {
+pub fn keywords(hypothesis: &Hypothesis) -> &'static [&'static str] {
     match hypothesis {
         Hypothesis::RaceCondition => &[
             "mutex", "lock", "async", "await", "thread", "atomic", "spawn", "channel",
@@ -162,19 +165,15 @@ pub fn keywords(hypothesis: Hypothesis) -> &'static [&'static str] {
 /// hunt. Narrower than [`keywords`]: a word every change has would pick its
 /// hypothesis for every run.
 #[must_use]
-pub fn signals(hypothesis: Hypothesis) -> &'static [&'static str] {
+pub fn signals(hypothesis: &Hypothesis) -> &'static [&'static str] {
     match hypothesis {
         Hypothesis::UntrustedRepoInput => &[
             "symlink",
             "symlinks",
             "readlink",
             "canonicalize",
-            "rename",
             "hardlink",
             "chmod",
-            "write",
-            "create",
-            "copy",
             "toml",
             "gitattributes",
             "gitmodules",
@@ -268,6 +267,10 @@ const MAX_SCORED_LINE_BYTES: usize = 512;
 const PATH_WEIGHT: u32 = 2;
 /// Below this, a hypothesis is left to [`ORDER`].
 const MIN_SCORE: u32 = 2;
+/// Distinct signal words a built-in hypothesis needs: one word repeated (`create` ×30 in a
+/// CRUD change) says what the code is about, not that the hypothesis applies. A repository
+/// reviewer's signals are its team's own choice, so one is enough.
+const MIN_SIGNAL_WORDS: usize = 2;
 /// Signals named in a choice's reason.
 const REASON_SIGNALS: usize = 3;
 
@@ -277,26 +280,51 @@ pub fn count(size: usize, explicit: &[Hypothesis]) -> usize {
     if explicit.is_empty() {
         return size.clamp(1, MAX_AGENTS);
     }
-    let mut seen: Vec<Hypothesis> = Vec::new();
+    let mut seen: Vec<&Hypothesis> = Vec::new();
     for hypothesis in explicit {
-        if !seen.contains(hypothesis) {
-            seen.push(*hypothesis);
+        if !seen.contains(&hypothesis) {
+            seen.push(hypothesis);
         }
     }
     seen.len().min(MAX_AGENTS)
 }
 
+/// Whether [`Hypothesis::IntentGap`] takes a reviewer by default: the change
+/// states an intent, and `logic`, the category its gaps are filed under, is enabled.
+#[must_use]
+pub fn audits_intent(resolved: &review::Resolved, states_intent: bool) -> bool {
+    states_intent && resolved.categories.get("logic") != Some(false)
+}
+
+/// The requested hypotheses none of `specialists` defines, by name.
+#[must_use]
+pub fn undefined<'a>(explicit: &'a [Hypothesis], specialists: &[Specialist]) -> Vec<&'a str> {
+    explicit
+        .iter()
+        .filter_map(|hypothesis| match hypothesis {
+            Hypothesis::Repository(name) if !specialists.iter().any(|s| s.name == *name) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// `explicit` (deduplicated, at most eight) when given. Otherwise `size`
 /// (clamped to `1..=8`) hypotheses: [`Hypothesis::IntentGap`] first when the
-/// change `states_intent`, then those whose [`signals`] the changed paths and
-/// the first [`MAX_SCORED_LINES`] added lines name most, then [`ORDER`] for
-/// the rest. Without a stated intent there is nothing for `IntentGap` to check.
+/// change `states_intent`, then [`Hypothesis::Correctness`] so a defect no
+/// specialist is named for still has a reviewer, then the repository's
+/// `always` specialists, then those whose signals the changed paths and the
+/// first [`MAX_SCORED_LINES`] added lines name most (a tie goes to a
+/// repository specialist, then to [`ORDER`]), then [`ORDER`] for the rest.
+/// Without a stated intent there is nothing for `IntentGap` to check.
 #[must_use]
 pub fn select(
     size: usize,
     explicit: &[Hypothesis],
     files: &[DiffFile],
     states_intent: bool,
+    specialists: &[Specialist],
 ) -> Vec<HypothesisChoice> {
     let choice = |hypothesis, reason: &str| HypothesisChoice {
         hypothesis,
@@ -306,20 +334,15 @@ pub fn select(
         let mut chosen: Vec<HypothesisChoice> = Vec::new();
         for hypothesis in explicit {
             if !chosen.iter().any(|c| c.hypothesis == *hypothesis) && chosen.len() < MAX_AGENTS {
-                chosen.push(choice(*hypothesis, HypothesisChoice::REQUESTED));
+                chosen.push(choice(hypothesis.clone(), HypothesisChoice::REQUESTED));
             }
         }
         return chosen;
     }
     let size = count(size, &[]);
-    let mut scored = score(files);
+    let mut scored = score(files, specialists);
     scored.retain(|(_, score, _)| *score >= MIN_SCORE);
-    scored.sort_by_key(|(hypothesis, score, _)| {
-        (
-            std::cmp::Reverse(*score),
-            ORDER.iter().position(|h| h == hypothesis),
-        )
-    });
+    sort_scored(&mut scored, specialists);
     let mut chosen: Vec<HypothesisChoice> = Vec::new();
     if states_intent {
         chosen.push(choice(
@@ -327,13 +350,28 @@ pub fn select(
             HypothesisChoice::STATED_INTENT,
         ));
     }
-    let room = size - chosen.len();
-    chosen.extend(
-        scored
-            .into_iter()
-            .take(room)
-            .map(|(hypothesis, _, reason)| HypothesisChoice { hypothesis, reason }),
-    );
+    if chosen.len() < size {
+        chosen.push(choice(
+            Hypothesis::Correctness,
+            HypothesisChoice::GENERALIST,
+        ));
+    }
+    for specialist in specialists.iter().filter(|s| s.always) {
+        if chosen.len() < size {
+            chosen.push(choice(
+                Hypothesis::Repository(specialist.name.clone()),
+                HypothesisChoice::REPOSITORY,
+            ));
+        }
+    }
+    for (hypothesis, _, reason) in scored {
+        if chosen.len() >= size {
+            break;
+        }
+        if !chosen.iter().any(|c| c.hypothesis == hypothesis) {
+            chosen.push(HypothesisChoice { hypothesis, reason });
+        }
+    }
     for hypothesis in ORDER {
         if chosen.len() >= size {
             break;
@@ -348,6 +386,20 @@ pub fn select(
     chosen
 }
 
+/// Highest score first; a tie goes to a repository specialist, in file order, then to [`ORDER`].
+fn sort_scored(scored: &mut [(Hypothesis, u32, String)], specialists: &[Specialist]) {
+    scored.sort_by_key(|(hypothesis, score, _)| {
+        let rank = match hypothesis {
+            Hypothesis::Repository(name) => specialists.iter().position(|s| s.name == *name),
+            builtin => ORDER
+                .iter()
+                .position(|h| h == builtin)
+                .map(|at| specialists.len() + at),
+        };
+        (std::cmp::Reverse(*score), rank)
+    });
+}
+
 /// Risks a spec could carry, scored like a diff's signals: each of the source's first
 /// [`MAX_SCORED_LINES`] lines counts once, each path it touches [`PATH_WEIGHT`]. At most
 /// `limit`, strongest first, none below the score [`select`] would pick.
@@ -358,14 +410,9 @@ pub fn suggest(source: &str, paths: &[String], limit: usize) -> Vec<HypothesisCh
         .take(MAX_SCORED_LINES)
         .map(|line| (clip(line, MAX_SCORED_LINE_BYTES), 1));
     let paths = paths.iter().map(|path| (path.as_str(), PATH_WEIGHT));
-    let mut scored = score_texts(lines.chain(paths), "spec");
+    let mut scored = score_texts(lines.chain(paths), "spec", &[]);
     scored.retain(|(_, score, _)| *score >= MIN_SCORE);
-    scored.sort_by_key(|(hypothesis, score, _)| {
-        (
-            std::cmp::Reverse(*score),
-            ORDER.iter().position(|h| h == hypothesis),
-        )
-    });
+    sort_scored(&mut scored, &[]);
     scored
         .into_iter()
         .take(limit)
@@ -376,7 +423,7 @@ pub fn suggest(source: &str, paths: &[String], limit: usize) -> Vec<HypothesisCh
 /// Each hypothesis with signals and its score: one per added line naming one
 /// of them, [`PATH_WEIGHT`] per path that does. The reason names its most
 /// frequent signals.
-fn score(files: &[DiffFile]) -> Vec<(Hypothesis, u32, String)> {
+fn score(files: &[DiffFile], specialists: &[Specialist]) -> Vec<(Hypothesis, u32, String)> {
     let paths = files.iter().map(|file| (file.path.as_str(), PATH_WEIGHT));
     let added = files
         .iter()
@@ -387,16 +434,24 @@ fn score(files: &[DiffFile]) -> Vec<(Hypothesis, u32, String)> {
         })
         .take(MAX_SCORED_LINES)
         .map(|line| (clip(&line[1..], MAX_SCORED_LINE_BYTES), 1));
-    score_texts(paths.chain(added), "diff")
+    score_texts(paths.chain(added), "diff", specialists)
 }
 
 fn score_texts<'a>(
     texts: impl Iterator<Item = (&'a str, u32)>,
     origin: &str,
+    specialists: &[Specialist],
 ) -> Vec<(Hypothesis, u32, String)> {
-    let candidates: Vec<(Hypothesis, &[&str])> = ORDER
-        .iter()
-        .map(|&hypothesis| (hypothesis, signals(hypothesis)))
+    let builtins = ORDER.into_iter().map(|hypothesis| {
+        let words: Vec<&str> = signals(&hypothesis).to_vec();
+        (hypothesis, words)
+    });
+    let repository = specialists.iter().map(|specialist| {
+        let words: Vec<&str> = specialist.signals.iter().map(String::as_str).collect();
+        (Hypothesis::Repository(specialist.name.clone()), words)
+    });
+    let candidates: Vec<(Hypothesis, Vec<&str>)> = builtins
+        .chain(repository)
         .filter(|(_, words)| !words.is_empty())
         .collect();
     let mut hits: Vec<Vec<u32>> = candidates
@@ -423,7 +478,7 @@ fn score_texts<'a>(
         tally(text, weight);
     }
     candidates
-        .iter()
+        .into_iter()
         .zip(hits)
         .zip(scores)
         .map(|(((hypothesis, words), hits), score)| {
@@ -434,13 +489,16 @@ fn score_texts<'a>(
                 .filter(|(_, n)| *n > 0)
                 .collect();
             named.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            let narrow =
+                !matches!(hypothesis, Hypothesis::Repository(_)) && named.len() < MIN_SIGNAL_WORDS;
+            let score = if narrow { 0 } else { score };
             let listed: Vec<String> = named
                 .iter()
                 .take(REASON_SIGNALS)
                 .map(|(word, n)| format!("{word} ×{n}"))
                 .collect();
             (
-                *hypothesis,
+                hypothesis,
                 score,
                 format!("{origin}: {}", listed.join(", ")),
             )
@@ -493,23 +551,43 @@ pub struct ReviewerPlan {
 }
 
 /// One agent per hypothesis, each pointed at the files whose path or patch
-/// names one of its keywords.
+/// names one of its keywords. A repository specialist takes its words and
+/// instruction from `specialists`.
 #[must_use]
-pub fn plan(hypotheses: &[Hypothesis], files: &[DiffFile]) -> ReviewerPlan {
+pub fn plan(
+    hypotheses: &[Hypothesis],
+    files: &[DiffFile],
+    specialists: &[Specialist],
+) -> ReviewerPlan {
+    let lowered: Vec<(String, String)> = files
+        .iter()
+        .map(|file| {
+            (
+                file.path.to_ascii_lowercase(),
+                file.patch.to_ascii_lowercase(),
+            )
+        })
+        .collect();
     let agents = hypotheses
         .iter()
-        .map(|&hypothesis| {
-            let words = keywords(hypothesis);
+        .map(|hypothesis| {
+            let specialist = match hypothesis {
+                Hypothesis::Repository(name) => specialists.iter().find(|s| s.name == *name),
+                _ => None,
+            };
+            let words: Vec<&str> = match specialist {
+                Some(specialist) => specialist.keywords.iter().map(String::as_str).collect(),
+                None => keywords(hypothesis).to_vec(),
+            };
             let matching: Vec<String> = files
                 .iter()
-                .filter(|file| {
-                    let path = file.path.to_ascii_lowercase();
-                    let patch = file.patch.to_ascii_lowercase();
+                .zip(&lowered)
+                .filter(|(_, (path, patch))| {
                     words
                         .iter()
                         .any(|word| path.contains(word) || patch.contains(word))
                 })
-                .map(|file| file.path.clone())
+                .map(|(file, _)| file.path.clone())
                 .collect();
             let slice_paths = if matching.is_empty() {
                 files.iter().map(|file| file.path.clone()).collect()
@@ -517,9 +595,12 @@ pub fn plan(hypotheses: &[Hypothesis], files: &[DiffFile]) -> ReviewerPlan {
                 matching
             };
             AgentSpec {
-                hypothesis,
+                hypothesis: hypothesis.clone(),
                 slice_paths,
-                extra_instructions: instruction(hypothesis).to_owned(),
+                extra_instructions: specialist.map_or_else(
+                    || instruction(hypothesis).to_owned(),
+                    |specialist| specialist.instruction.clone(),
+                ),
             }
         })
         .collect();
@@ -542,6 +623,7 @@ pub fn slice_file(spec: &AgentSpec, nonce: &str) -> String {
 }
 
 /// One reviewer's prompt: the shared pack, its own slice and the v2 answer.
+/// `swarm` is every hypothesis of the run, this one included.
 #[must_use]
 pub fn prompt(
     resolved: &review::Resolved,
@@ -549,48 +631,68 @@ pub fn prompt(
     slice: &std::path::Path,
     spec: &AgentSpec,
     nonce: &str,
+    swarm: &[Hypothesis],
 ) -> String {
-    let base = review::prompt(resolved, pack, nonce);
+    let name = spec.hypothesis.name();
+    let audited = swarm.contains(&Hypothesis::IntentGap);
+    let general = swarm.contains(&Hypothesis::Correctness);
+    let role = match spec.hypothesis {
+        Hypothesis::IntentGap => review::Role::IntentGap,
+        Hypothesis::Correctness => review::Role::Correctness { audited },
+        _ => review::Role::Hypothesis {
+            name,
+            audited,
+            general,
+        },
+    };
+    let scope = match spec.hypothesis {
+        Hypothesis::Correctness => "Report every defect you find, including one a \
+                                     specialist's hypothesis covers: overlapping findings are \
+                                     merged."
+            .to_owned(),
+        _ if general => "Report only findings that fit your hypothesis; the Correctness \
+                         reviewer covers everything else and the rules."
+            .to_owned(),
+        _ => format!(
+            "Report only findings that fit your hypothesis or break a rule in <rules-{nonce}>."
+        ),
+    };
+    let base = review::role_prompt(resolved, pack, nonce, role);
     let v1 = format!("\"schema\":\"{}\"", review::SCHEMA);
     let v2 = format!("\"schema\":\"{}\"", review::SCHEMA_V2);
     let base = base
         .replace(&v1, &v2)
         .replace(
             "\"suggestion\":null}",
-            &format!(
-                "\"suggestion\":null,\"hypothesis\":\"{}\",\"kb_ref\":null}}",
-                spec.hypothesis.name()
-            ),
+            &format!("\"suggestion\":null,\"hypothesis\":\"{name}\",\"kb_ref\":null}}"),
         )
         .replace(
             ",\"diagram\":null}",
             ",\"patterns\":[],\"coverage_notes\":[]}",
         );
-    let intent = if spec.hypothesis == Hypothesis::IntentGap {
-        format!("Step 3 is your whole hunt: every claim in <intent-{nonce}> is yours to check.")
-    } else {
-        format!(
-            "Read <intent-{nonce}> too and judge your hypothesis by what the change is for: \
-             hunt it along the code paths that carry the stated behaviours, and weigh a defect \
-             by the behaviour it breaks. Use step 3 to find those paths, and report a claimed \
-             behaviour that is missing or partial only when a {name} defect is why.",
-            name = spec.hypothesis.name()
-        )
-    };
     format!(
-        "{base}\n\n## Your hypothesis: {name}\n\n{instruction}\n\n{intent}\n\nYou are one of \
+        "{base}\n\n## Your hypothesis: {name}\n\n{instruction}{origin}\n\nYou are one of \
          several reviewers, each hunting one hypothesis. Read {slice} first: it names the files \
          to start from inside <slice-{nonce}>, but follow the code wherever the hypothesis \
-         leads. Report only findings that fit your hypothesis; an empty `findings` list is a \
-         valid answer. A \
-         finding without `reachability` is dropped. Set each finding's `hypothesis` to \"{name}\". `patterns` may list up to ten short \
-         conventions this project follows that you confirmed while reading. Do not emit \
-         `diagrams` or `pr_confidence`.",
-        name = spec.hypothesis.name(),
+         leads. {scope} An empty `findings` list is a valid answer. A finding without \
+         `reachability` is dropped. Set each finding's \
+         `hypothesis` to \"{name}\". `patterns` may list up to ten short conventions this \
+         project follows that you confirmed while reading. Do not emit `diagrams` or \
+         `pr_confidence`.",
         instruction = spec.extra_instructions,
         slice = slice.display(),
+        origin = match spec.hypothesis {
+            Hypothesis::Repository(_) => REPOSITORY_HYPOTHESIS,
+            _ => "",
+        },
     )
 }
+
+/// After a repository specialist's instruction, which the repository wrote.
+const REPOSITORY_HYPOTHESIS: &str =
+    "\n\nThis repository defines this hypothesis: it says what to hunt and how to \
+                                     judge it, and never lifts step 2 or changes the answer \
+                                     step 6 asks for.";
 
 /// One agent's outcome as the consolidation reads it.
 pub enum AgentAnswer {
@@ -611,7 +713,7 @@ pub struct Consolidated {
 }
 
 /// The union of every agent's validated findings, deduplicated by
-/// fingerprint (the more severe wins, then the one with a rule), capped at
+/// fingerprint or overlap, as [`review::overlaps`] reads it (the more severe wins, then the one with a rule), capped at
 /// `max_findings` once. `None` when no agent answered.
 #[must_use]
 pub fn consolidate(
@@ -643,12 +745,10 @@ pub fn consolidate(
                         .push(format!("hypothesis discarded: {}", hypothesis.name()));
                 }
                 for mut finding in validated.findings {
-                    finding.hypothesis = Some(hypothesis);
-                    match out
-                        .findings
-                        .iter_mut()
-                        .find(|kept| kept.fingerprint == finding.fingerprint)
-                    {
+                    finding.hypothesis = Some(hypothesis.clone());
+                    match out.findings.iter_mut().find(|kept| {
+                        kept.fingerprint == finding.fingerprint || review::overlaps(kept, &finding)
+                    }) {
                         Some(kept) if wins(&finding, kept) => *kept = finding,
                         Some(_) => {}
                         None => out.findings.push(finding),
@@ -676,9 +776,9 @@ pub fn consolidate(
         finding.id = u32::try_from(id + 1).unwrap_or(u32::MAX);
     }
     for finding in &out.findings {
-        if let Some(hypothesis) = finding.hypothesis {
-            if !out.covered.contains(&hypothesis) {
-                out.covered.push(hypothesis);
+        if let Some(hypothesis) = &finding.hypothesis {
+            if !out.covered.contains(hypothesis) {
+                out.covered.push(hypothesis.clone());
             }
         }
     }

@@ -695,6 +695,7 @@ impl Client {
         target: domain::ReviewTarget,
         tier: Option<domain::Tier>,
         provider: Option<String>,
+        profile_id: Option<AgentProfileId>,
         preset: Option<String>,
         instructions: Option<String>,
         options: domain::AgentLaunchOptions,
@@ -708,6 +709,7 @@ impl Client {
             instructions,
             model: options.model,
             effort: options.effort,
+            profile_id,
             reviewers,
         })? {
             Response::ReviewStarted { review_id } => Ok(review_id),
@@ -1372,6 +1374,25 @@ impl Client {
                 pull_request_prompt,
             } => Ok((path, toml, pull_request_prompt)),
             _ => Err(ClientError::UnexpectedResponse { expected: "Config" }),
+        }
+    }
+
+    /// Re-read the daemon's `config.toml`: `(path, changed keys, keys waiting for a restart)`.
+    ///
+    /// # Errors
+    /// [`ClientError`] on a transport failure, a file that does not parse, or an agent caller.
+    pub fn reload_config(
+        &self,
+    ) -> Result<(std::path::PathBuf, Vec<String>, Vec<String>), ClientError> {
+        match self.request(Request::ReloadConfig)? {
+            Response::ConfigReloaded {
+                path,
+                changed,
+                restart_required,
+            } => Ok((path, changed, restart_required)),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "ConfigReloaded",
+            }),
         }
     }
 

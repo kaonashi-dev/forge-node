@@ -135,6 +135,22 @@ weighs the review hypothesis families as risks, each covered by a criterion or
 out of scope, and writes "Out of scope" under the heading Forge Review
 recognizes as acknowledged scope.
 
+The planner and the coder (and the planner again when it reviews) also get "The smallest
+complete change" (`principles::SMALLEST_COMPLETE_CHANGE`); the drafter does not, because a spec
+scopes the need and does not choose an implementation. Before new code they take the first rung
+that fully works: nothing, what the codebase already has (the current way when it does one job two
+ways), the standard library, an installed dependency (adding one is the person's decision), and only
+then new code. The change stays small and its reach complete: every caller, test, fixture, config
+key, doc and export it breaks. Validation at a trust boundary, error handling that prevents data
+loss, security and accessibility are never traded away. Each plan step also names the public
+contracts it adds, changes or removes; the first step runs the happy path end to end and a new
+dependency or migration is its own step. Research ranks its evidence (`principles::EVIDENCE`): a
+test that asserts a behaviour states its intent, and a doc counts only where code or a test
+confirms it. The coder's report adds "Not checked": what it did not verify and any limit of what
+it built. These rules adapt ideas from ponytail (MIT, github.com/dietrichgebert/ponytail) and
+Codely's agent-harness (github.com/CodelyTV/agent-harness); they are Forge's own wording and do not
+depend on either being installed.
+
 The planner is told how Forge runs a check (`/bin/sh` from the checkout's
 root, unattended, sandboxed, timed out, exit 127 not verified) so it writes
 checks that can pass there. Each coder round's prompt lists the exact commands

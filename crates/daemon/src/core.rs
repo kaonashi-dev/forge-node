@@ -184,7 +184,8 @@ pub struct Daemon {
     pub(crate) spec_runs: crate::spec_runs::SpecRuns,
     inner: Mutex<Inner>,
     pub(crate) registry: crate::registry::ClientRegistry,
-    pub(crate) config: Config,
+    /// Replaced whole by `ReloadConfig`; a reader clones the `Arc` and never holds the lock.
+    config: std::sync::RwLock<Arc<Config>>,
     pty_backend: Box<dyn PtyBackend>,
     paths: DaemonPaths,
     /// Queued while no client is connected; replayed on the first snapshot.
@@ -226,6 +227,8 @@ pub struct Daemon {
     pub version: String,
     pub started_at: Timestamp,
     shutdown: crate::shutdown::Shutdown,
+    /// Set by whoever starts the idle sweeper, at startup or by a reload that enables it.
+    idle_sweeper: AtomicBool,
     pub(crate) resetting: AtomicBool,
     /// Ids for the control requests the daemon mints, off the core lock: a
     /// reveal must not take the lock just to number itself.
@@ -279,12 +282,11 @@ impl Daemon {
             });
         }
 
-        if daemon.config.idle_policy().is_enabled() || daemon.config.lsp.enabled {
-            let d = daemon.clone();
-            std::thread::spawn(move || d.run_idle_sweeper());
+        if daemon.config().idle_policy().is_enabled() || daemon.config().lsp.enabled {
+            daemon.start_idle_sweeper();
         }
 
-        if daemon.config.github.refresh_secs > 0 {
+        if daemon.config().github.refresh_secs > 0 {
             let d = daemon.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name("forge-pr-auto-refresh".into())
@@ -478,7 +480,7 @@ impl Daemon {
             spec_runs,
             inner: Mutex::new(inner),
             registry: crate::registry::ClientRegistry::new(),
-            config,
+            config: std::sync::RwLock::new(Arc::new(config)),
             pty_backend,
             paths,
             pending_notices: Mutex::new(Vec::new()),
@@ -494,6 +496,7 @@ impl Daemon {
             version,
             started_at: Timestamp::now(),
             shutdown: crate::shutdown::Shutdown::default(),
+            idle_sweeper: AtomicBool::new(false),
             resetting: AtomicBool::new(false),
             // Past the handshake's 1 and the editor's own 1_000 block.
             editor_requests: std::sync::atomic::AtomicU64::new(2_000),
@@ -682,7 +685,7 @@ impl Daemon {
             })
             .collect();
 
-        for entry in &self.config.worktrees.ignore {
+        for entry in &self.config().worktrees.ignore {
             let configured = PathBuf::from(entry);
             let candidate = if configured.is_absolute() {
                 configured
@@ -986,6 +989,7 @@ impl Daemon {
                 worktrees_root: self.paths.worktrees_root.clone(),
             }),
             Request::GetConfig => Ok(self.config_response()),
+            Request::ReloadConfig => self.reload_config(),
 
             Request::AddProject { path } => self.add_project(&path),
             Request::AddProjectToGroup {
@@ -1049,6 +1053,7 @@ impl Daemon {
                 target,
                 tier,
                 provider,
+                profile_id,
                 preset,
                 instructions,
                 model,
@@ -1058,6 +1063,7 @@ impl Daemon {
                 target,
                 tier,
                 provider,
+                profile_id,
                 preset,
                 instructions,
                 domain::AgentLaunchOptions { model, effort },
@@ -1550,8 +1556,46 @@ impl Daemon {
         }
     }
 
+    /// The configuration as of now; [`Self::reload_config`] swaps it whole between two reads.
+    pub(crate) fn config(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Re-read `config.toml` and swap it in. A key read only while the daemon
+    /// starts keeps its running value and is named in `restart_required`.
+    fn reload_config(self: &Arc<Self>) -> Result<Response, ProtocolError> {
+        let path = self.paths.forge.config_file.clone();
+        let next = Config::load(&path).map_err(|error| {
+            ProtocolError::invalid_request(format!(
+                "{}: {error}; the running configuration is unchanged",
+                path.display()
+            ))
+        })?;
+        let reload = crate::config::reload(&self.config(), next)
+            .map_err(|error| ProtocolError::new(ErrorCode::Internal, error))?;
+        let idle = reload.config.idle_policy().is_enabled();
+        *self
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(reload.config);
+        if idle {
+            self.start_idle_sweeper();
+        }
+        tracing::info!(changed = ?reload.changed, restart_required = ?reload.restart_required, "configuration reloaded");
+        Ok(Response::ConfigReloaded {
+            path,
+            changed: reload.changed,
+            restart_required: reload.restart_required,
+        })
+    }
+
     pub(crate) fn orchestration_config(&self) -> crate::config::OrchestrationConfig {
-        self.config.orchestration.clone()
+        self.config().orchestration.clone()
     }
 
     pub(crate) fn worktrees_root_path(&self) -> &std::path::Path {
@@ -1565,11 +1609,11 @@ impl Daemon {
         Response::Config {
             path: self.paths.forge.config_file.clone(),
             toml: self
-                .config
+                .config()
                 .to_display_toml()
                 .unwrap_or_else(|error| format!("# could not show the configuration: {error}\n")),
             pull_request_prompt: domain::effective_system_prompt(
-                &self.config.pull_requests.system_prompt,
+                &self.config().pull_requests.system_prompt,
             )
             .to_owned(),
         }
@@ -1590,7 +1634,7 @@ impl Daemon {
 
     /// `gh` with the login shell's `PATH`, captured off the core lock first.
     pub(crate) fn github_cli(&self) -> git_service::GitHubCli {
-        self.config.github.cli(self.launch_path_entries())
+        self.config().github.cli(self.launch_path_entries())
     }
 
     /// The login shell's `PATH`, the one sessions are launched with; captured off the lock.
@@ -2509,7 +2553,7 @@ impl Daemon {
         }
 
         let daemon = Arc::clone(self);
-        let timeout = self.config.git.fetch_timeout();
+        let timeout = self.config().git.fetch_timeout();
         std::thread::Builder::new()
             .name("forge-fetch".into())
             .spawn(move || {
@@ -2601,7 +2645,51 @@ impl Daemon {
             }
             inner.pr_refreshing = Some(asked);
         }
+        self.spawn_pull_request_refresh(asked)
+    }
 
+    /// A refresh the daemon asks for itself: the sweeper's, or the re-read
+    /// after a mutation (`after_mutation`), which no read already running answers.
+    ///
+    /// It narrows to the scope a client asked for last (queued, running, else
+    /// completed) and never replaces a client's queued ask: the GUI asks once
+    /// per project and would not ask again.
+    fn refresh_pull_requests_in_background(self: &Arc<Self>, after_mutation: bool) {
+        let completed = self.pull_request_cache().scope();
+        let asked = {
+            let mut inner = self.lock();
+            if inner.pr_refresh_next.is_some() {
+                return;
+            }
+            let scope = inner
+                .pr_refreshing
+                .map_or(completed, |running| running.scope)
+                .filter(|id| inner.projects.contains_key(id));
+            let asked = crate::pull_requests::RefreshAsk {
+                scope,
+                force: after_mutation,
+            };
+            if let Some(running) = inner.pr_refreshing {
+                inner.pr_refresh_next = if after_mutation {
+                    Some(asked)
+                } else {
+                    crate::pull_requests::next_refresh(running, None, asked)
+                };
+                return;
+            }
+            inner.pr_refreshing = Some(asked);
+            asked
+        };
+        if let Err(error) = self.spawn_pull_request_refresh(asked) {
+            tracing::warn!(error = %error.message, "could not start a pull-request refresh");
+        }
+    }
+
+    /// Runs `asked`, then whatever was queued behind it; `pr_refreshing` is already set.
+    fn spawn_pull_request_refresh(
+        self: &Arc<Self>,
+        asked: crate::pull_requests::RefreshAsk,
+    ) -> Result<Response, ProtocolError> {
         let guard = PrRefreshingGuard {
             daemon: Arc::clone(self),
             released: false,
@@ -3385,7 +3473,7 @@ impl Daemon {
         // Nothing to coalesce and nothing to spawn when the endpoint is off:
         // the local draft is immediate, so it goes out as the event a caller
         // is already listening for rather than down a second path.
-        if self.config.juva.api_key().is_none() {
+        if self.config().juva.api_key().is_none() {
             let draft = crate::juva::draft(kind, &context);
             self.registry.broadcast_domain(DaemonEvent::JuvaDraftReady {
                 workspace_id,
@@ -3413,7 +3501,7 @@ impl Daemon {
                 let local = crate::juva::draft(kind, &context);
                 let draft = crate::juva::draft_remote(
                     &crate::juva::UreqJuva,
-                    &daemon.config.juva,
+                    &daemon.config().juva,
                     kind,
                     &context,
                 );
@@ -3578,8 +3666,8 @@ impl Daemon {
             let mut inner = self.lock();
             self.resolved_env(&mut inner).path_entries
         };
-        let timeout = self.config.git.fetch_timeout();
-        let github_cli = self.config.github.cli(path_entries);
+        let timeout = self.config().git.fetch_timeout();
+        let github_cli = self.config().github.cli(path_entries);
         let result = (|| -> Result<String, git_service::GitError> {
             if let Some(plan) = commit {
                 commit_for_pull_request(path, plan)?;
@@ -3616,17 +3704,8 @@ impl Daemon {
                         error: None,
                         session_id,
                     });
-                self.pull_requests
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .invalidate();
-                let scope = self.pull_request_cache().scope();
-                if let Err(error) = self.refresh_pull_requests(false, scope) {
-                    tracing::warn!(
-                        error = %error.message,
-                        "could not refresh pull requests after creation"
-                    );
-                }
+                self.pull_request_cache().invalidate();
+                self.refresh_pull_requests_in_background(true);
             }
             Err(error) => {
                 self.registry
@@ -3789,7 +3868,7 @@ impl Daemon {
         }
 
         let mut synthesised = Vec::new();
-        for (position, path) in self.config.worktrees.copy.iter().enumerate() {
+        for (position, path) in self.config().worktrees.copy.iter().enumerate() {
             synthesised.push(ShareRule {
                 id: ShareRuleId::new(),
                 project_id,
@@ -3800,7 +3879,8 @@ impl Daemon {
                 created_at: Timestamp::now(),
             });
         }
-        let script = self.config.worktrees.setup_script.trim();
+        let config = self.config();
+        let script = config.worktrees.setup_script.trim();
         if !script.is_empty() {
             synthesised.push(ShareRule {
                 id: ShareRuleId::new(),
@@ -3811,7 +3891,7 @@ impl Daemon {
                 path: ".forge-setup".to_owned(),
                 strategy: ShareStrategy::Run {
                     command: script.to_owned(),
-                    timeout_secs: self.config.worktrees.setup_timeout().as_secs(),
+                    timeout_secs: self.config().worktrees.setup_timeout().as_secs(),
                 },
                 enabled: true,
                 position: u32::MAX,
@@ -5707,7 +5787,7 @@ impl Daemon {
 
     /// How long a stopped session has between SIGTERM (or SIGHUP) and SIGKILL.
     pub(crate) fn kill_grace(&self) -> Duration {
-        self.config.kill_grace()
+        self.config().kill_grace()
     }
 
     /// Guards the delayed SIGKILL in [`Daemon::kill_session`].
@@ -5812,7 +5892,7 @@ impl Daemon {
             signal_group(*pgid, first_kill_signal(*kind));
         }
 
-        let deadline = Instant::now() + self.config.kill_grace();
+        let deadline = Instant::now() + self.config().kill_grace();
         while Instant::now() < deadline {
             if !targets.iter().any(|(pgid, _)| group_alive(*pgid)) {
                 return;
@@ -6157,7 +6237,8 @@ impl Daemon {
     /// `PATH` does not include `Contents/MacOS` (or `target/debug`), which is
     /// where the package and a cargo build both lay the editor.
     fn editor_program(&self, env: &ResolvedEnvironment) -> Result<PathBuf, ProtocolError> {
-        let configured = self.config.editor.executable.trim();
+        let config = self.config();
+        let configured = config.editor.executable.trim();
         let daemon_exe = std::env::current_exe().ok();
         editor_program_from(configured, env, daemon_exe.as_deref()).ok_or_else(|| {
             ProtocolError::new(
@@ -6196,7 +6277,7 @@ impl Daemon {
                     upsert_var(&mut vars, "TERMINFO", &dir.to_string_lossy());
                 }
                 upsert_var(&mut vars, "COLORTERM", "truecolor");
-                let mut args = if self.config.sessions.login_shell {
+                let mut args = if self.config().sessions.login_shell {
                     vec!["-l".to_owned()]
                 } else {
                     vec![]
@@ -6331,7 +6412,7 @@ impl Daemon {
                 // The DOM surface's editor never paints: no raw mode, no ANSI,
                 // and the PTY it still runs under carries nothing. The PTY
                 // stays because it is how every session is spawned and reaped.
-                if self.config.editor.surface == crate::config::EditorSurface::Dom {
+                if self.config().editor.surface == crate::config::EditorSurface::Dom {
                     args.push("--headless".to_owned());
                 }
                 if read_only {
@@ -6446,7 +6527,7 @@ impl Daemon {
             pixel_height: 0,
         }
         .sanitized();
-        let scrollback = self.config.effective_scrollback() as usize;
+        let scrollback = self.config().effective_scrollback() as usize;
         let mut handle = self
             .pty_backend
             .spawn(&spec, size)
@@ -6849,7 +6930,7 @@ impl Daemon {
                         session.title.terminal = title.clone();
                         session_update = Some(session.clone());
                         // Rows are purged at the next start unless history persists.
-                        if self.config.sessions.persist_history {
+                        if self.config().sessions.persist_history {
                             title_write = Some((session_id, title));
                         }
                     }
@@ -7006,7 +7087,7 @@ impl Daemon {
     /// an editor session exists, and the config is not otherwise public.
     #[must_use]
     pub fn editor_surface(&self) -> crate::config::EditorSurface {
-        self.config.editor.surface
+        self.config().editor.surface
     }
 
     /// The next id for a request the daemon mints on a control channel.
@@ -7120,7 +7201,7 @@ impl Daemon {
         let lsp = self.lsp.enabled().then(|| crate::lsp::LspProvider {
             manager: &self.lsp,
             env: &env,
-            definition_timeout: self.config.lsp.definition_timeout(),
+            definition_timeout: self.config().lsp.definition_timeout(),
         });
         let first = lsp
             .as_ref()
@@ -7169,7 +7250,7 @@ impl Daemon {
         session_id: SessionId,
         relative: &str,
     ) -> Option<Vec<editor_control::WireDiagnostic>> {
-        let command = &self.config.editor.diagnostics_command;
+        let command = &self.config().editor.diagnostics_command;
         if command.is_empty() {
             return None;
         }
@@ -7716,20 +7797,12 @@ impl Daemon {
     }
 
     fn run_pull_request_sweeper(self: &Arc<Self>) {
-        let period = Duration::from_secs(self.config.github.refresh_secs);
+        let period = Duration::from_secs(self.config().github.refresh_secs);
         loop {
             if self.shutdown.sleep(period) {
                 return;
             }
-            // Keeps the scope the GUI last asked for, unless that project is gone.
-            let scope = self.pull_request_cache().scope();
-            let scope = scope.filter(|id| self.lock().projects.contains_key(id));
-            if let Err(error) = self.refresh_pull_requests(false, scope) {
-                tracing::warn!(
-                    error = %error.message,
-                    "could not start automatic pull-request refresh"
-                );
-            }
+            self.refresh_pull_requests_in_background(false);
         }
     }
 
@@ -7737,7 +7810,7 @@ impl Daemon {
 
     /// Evaluate under the core lock; effects (`kill_session`) run without it.
     pub fn sweep_idle_sessions(self: &Arc<Self>) -> usize {
-        let policy = self.config.idle_policy();
+        let policy = self.config().idle_policy();
         if !policy.is_enabled() {
             return 0;
         }
@@ -7830,6 +7903,14 @@ impl Daemon {
         }
     }
 
+    fn start_idle_sweeper(self: &Arc<Self>) {
+        if self.idle_sweeper.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let daemon = Arc::clone(self);
+        std::thread::spawn(move || daemon.run_idle_sweeper());
+    }
+
     fn run_idle_sweeper(self: &Arc<Self>) {
         const PERIOD: Duration = Duration::from_secs(30);
         loop {
@@ -7909,6 +7990,12 @@ impl Daemon {
             ));
         }
         Ok(Some(profile))
+    }
+
+    /// `profile`'s config directory as its launch resolves it; `None` when it
+    /// shares the provider's default account.
+    pub(crate) fn profile_config_dir(&self, profile: &AgentProfile) -> Option<PathBuf> {
+        profile_config_dir(profile, self.lock().env.get())
     }
 
     /// Create a profile's config directory before the core lock is taken.
@@ -8175,8 +8262,11 @@ impl Daemon {
     /// Probes the terminfo database; a fallback raises a notice rather than
     /// silently ignoring `[sessions].term`.
     fn resolve_term(&self, vars: &[(String, String)]) -> TermSelection {
-        let selection =
-            terminfo::resolve(&self.config.sessions.term, self.config.terminfo_dir(), vars);
+        let selection = terminfo::resolve(
+            &self.config().sessions.term,
+            self.config().terminfo_dir(),
+            vars,
+        );
         if let Some(requested) = &selection.fell_back_from {
             self.notice(
                 NoticeLevel::Warning,
@@ -9545,6 +9635,75 @@ pub(crate) mod tests {
             );
             assert!(sessions.iter().any(|s| s.id == shell));
         }
+    }
+
+    #[test]
+    fn a_reload_changes_the_cross_profile_policy_without_a_restart() {
+        let mut config = Config::default();
+        config.sessions.term = terminfo::FALLBACK_TERM.to_owned();
+        let (daemon, _tmp, _pty) = test_daemon_with_config(FakePtyBackend::empty(), config);
+        let project = add_project_row(&daemon, "api", None);
+        let workspace = add_workspace_row(&daemon, project, false);
+        let agent = |profile: Option<AgentProfileId>| {
+            let id = add_session_row(&daemon, workspace, None, SessionState::Running);
+            let mut inner = daemon.lock();
+            let session = inner.sessions.get_mut(&id).expect("session");
+            session.kind = SessionKind::Agent;
+            session.agent_profile_id = profile;
+            id
+        };
+        let caller = agent(Some(AgentProfileId::new()));
+        let other = agent(None);
+        let read_other = || {
+            crate::cross_profile::handle(
+                &daemon,
+                ClientKind::Cli,
+                Some(caller),
+                Request::GetSessionChanges { session_id: other },
+            )
+        };
+        let reload = |caller| {
+            crate::cross_profile::handle(&daemon, ClientKind::Cli, caller, Request::ReloadConfig)
+        };
+        let policy = |result: &Result<Response, ProtocolError>| {
+            result.as_ref().err().is_some_and(|error| {
+                error
+                    .details
+                    .as_deref()
+                    .is_some_and(|d| d.contains("policy:cross_profile"))
+            })
+        };
+        assert!(!policy(&read_other()), "the default `read` lets it read");
+
+        let file = daemon.paths.forge.config_file.clone();
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        // The fixture runs with a fallback `term`; a file without it would change that too.
+        let off = format!(
+            "[sessions]\nterm = \"{}\"\n[orchestration]\ncross_profile = \"off\"\n",
+            terminfo::FALLBACK_TERM
+        );
+        std::fs::write(&file, off).expect("config");
+        let refused = reload(Some(caller)).expect_err("an agent cannot reload");
+        assert_eq!(refused.code, ErrorCode::PreconditionFailed);
+        assert!(!policy(&read_other()), "still the running policy");
+
+        match reload(None).expect("a person reloads") {
+            Response::ConfigReloaded {
+                changed,
+                restart_required,
+                ..
+            } => {
+                assert_eq!(changed, ["orchestration.cross_profile"]);
+                assert!(restart_required.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(policy(&read_other()), "`off` applies at once");
+
+        std::fs::write(&file, "[orchestration\n").expect("config");
+        let broken = reload(None).expect_err("a file that does not parse");
+        assert_eq!(broken.code, ErrorCode::InvalidRequest);
+        assert!(policy(&read_other()), "the running configuration stays");
     }
 
     #[test]

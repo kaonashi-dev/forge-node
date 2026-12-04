@@ -98,7 +98,7 @@ pub use review::{
     IntentCoverage, KbFile, Lineage, NodeKind, Reachability, ReachabilityKind, ReviewPreset,
     ReviewRequest, ReviewRule, ReviewRun, ReviewSettings, ReviewStage, ReviewStats, ReviewStatus,
     ReviewSuppression, ReviewTarget, ReviewerOptions, SandboxRun, SandboxTarget, SchemaVersion,
-    Severity, SuppressionKind, Tier, TierLatency, Verdict, CUSTOM_PRESET,
+    Severity, SuppressionKind, Tier, TierLatency, Verdict, CUSTOM_PRESET, MAX_HYPOTHESIS_NAME,
 };
 pub use session::{
     ActivityEvidence, ActivityState, AgentActivity, ConversationTurn, EditorFind,

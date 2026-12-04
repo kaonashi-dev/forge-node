@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use client::ProviderInfo;
 use domain::{
-    AgentProviderId, Finding, FindingReaction, Lineage, ReviewId, ReviewRun, ReviewSettings,
-    ReviewStage, ReviewStatus, ReviewSuppression, ReviewTarget, Session, SessionId, SessionKind,
-    Severity, Tier, Timestamp, Verdict, WorkspaceId,
+    AgentProfileId, AgentProviderId, Finding, FindingReaction, Lineage, ReviewId, ReviewRun,
+    ReviewSettings, ReviewStage, ReviewStatus, ReviewSuppression, ReviewTarget, Session, SessionId,
+    SessionKind, Severity, Tier, Timestamp, Verdict, WorkspaceId,
 };
 use rune::{El, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::diff::{Annotation, DiffState, DiffView, LineRef, Side};
@@ -56,6 +56,8 @@ const MAX_GRAPH_FILES: usize = 20;
 const MAX_SANDBOX_TAIL: usize = 2048;
 const SANDBOX_READING: &str = "Reading the sandbox run…";
 const FIX_LOOP_ITERATIONS: u32 = 3;
+/// Wide enough for a provider and a profile name, `Claude Code · Personal`.
+const AGENT_PICKER_WIDTH: f32 = 220.0;
 pub const SANDBOX_CHECKS_PATH: &str = ".forge/review/checks.toml";
 
 /// `hash` is the one the run refused; the daemon refuses its approval once the file stops hashing to it.
@@ -250,6 +252,8 @@ pub struct CodeReview {
     pub preset: Option<String>,
     pub tier: Option<Tier>,
     pub provider: Option<String>,
+    /// The account `provider` runs as; `None` is its default one.
+    pub profile: Option<AgentProfileId>,
     pub instructions: TextEdit,
     pub subject: Subject,
     pub pull_request: TextEdit,
@@ -281,8 +285,8 @@ pub struct CodeReview {
     /// Each reviewed workspace's `send_target`, recomputed when the sessions or
     /// the runs change, never per frame.
     pub send_to: HashMap<WorkspaceId, SessionId>,
-    /// `reviewers` of the store's providers, recomputed when they change.
-    pub offered: Vec<(AgentProviderId, String)>,
+    /// `reviewer_choices` of the store, recomputed when its providers or profiles change.
+    pub offered: Vec<ReviewerChoice>,
     /// Each checkout's lanes in order, extended when a run of a new lane lands.
     lanes: HashMap<WorkspaceId, Vec<Lane>>,
     pub graph: Option<ReviewGraph>,
@@ -372,6 +376,7 @@ impl Default for CodeReview {
             preset: None,
             tier: None,
             provider: None,
+            profile: None,
             instructions: TextEdit::new(""),
             subject: Subject::Changes,
             pull_request: TextEdit::new(""),
@@ -419,6 +424,37 @@ impl Default for CodeReview {
 }
 
 impl CodeReview {
+    /// The chosen reviewer, else the first one offered. A choice the list no longer
+    /// offers is still sent, and the daemon says why it cannot run.
+    #[must_use]
+    pub fn reviewer(&self) -> Option<ReviewerChoice> {
+        let Some(provider) = &self.provider else {
+            return self.offered.first().cloned();
+        };
+        let offered = self
+            .offered
+            .iter()
+            .find(|choice| choice.provider.as_str() == provider && choice.profile == self.profile);
+        Some(offered.cloned().unwrap_or_else(|| ReviewerChoice {
+            provider: AgentProviderId::new(provider.as_str()),
+            profile: self.profile,
+            label: provider.clone(),
+        }))
+    }
+
+    fn offers_chosen(&self) -> bool {
+        self.provider.as_deref().is_some_and(|provider| {
+            self.offered.iter().any(|choice| {
+                choice.provider.as_str() == provider && choice.profile == self.profile
+            })
+        })
+    }
+
+    pub fn choose_reviewer(&mut self, choice: Option<&ReviewerChoice>) {
+        self.provider = choice.map(|choice| choice.provider.to_string());
+        self.profile = choice.and_then(|choice| choice.profile);
+    }
+
     #[must_use]
     pub fn shown_lane(&self, workspace: WorkspaceId) -> Lane {
         self.shown
@@ -720,6 +756,38 @@ fn severity_ink(k: &Kit, severity: Severity) -> rune::Color {
         Severity::P1 => k.c.warning.fg,
         Severity::P2 => k.c.text_muted,
     }
+}
+
+/// One way to run a review: a provider, as its default account or as one of its profiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerChoice {
+    pub provider: AgentProviderId,
+    pub profile: Option<AgentProfileId>,
+    pub label: String,
+}
+
+/// Each of [`reviewers`] as its default account, then as each of its profiles.
+#[must_use]
+pub fn reviewer_choices(
+    providers: &[ProviderInfo],
+    profiles: &[domain::AgentProfile],
+) -> Vec<ReviewerChoice> {
+    let mut choices = Vec::new();
+    for (provider, name) in reviewers(providers) {
+        choices.push(ReviewerChoice {
+            provider: provider.clone(),
+            profile: None,
+            label: name.clone(),
+        });
+        for profile in profiles.iter().filter(|p| p.provider_id == provider) {
+            choices.push(ReviewerChoice {
+                provider: provider.clone(),
+                profile: Some(profile.id),
+                label: format!("{name} · {}", profile.name),
+            });
+        }
+    }
+    choices
 }
 
 /// Installed providers that can answer a structured review, in snapshot order.
@@ -1167,7 +1235,7 @@ impl AppState {
             target,
             Some(preset),
             self.code_review.tier,
-            Some(provider),
+            provider,
             instructions,
         );
     }
@@ -1191,7 +1259,7 @@ impl AppState {
             target,
             Some(preset),
             self.code_review.tier,
-            Some(provider),
+            provider,
             instructions,
         );
     }
@@ -1211,19 +1279,14 @@ impl AppState {
     fn review_choices(
         &mut self,
         workspace: WorkspaceId,
-    ) -> Option<(String, String, Option<String>)> {
+    ) -> Option<(ReviewerChoice, String, Option<String>)> {
         let Some(config) = self.code_review.configs.get(&workspace) else {
             self.code_review
                 .errors
                 .insert(workspace, "Review settings have not been read yet.".into());
             return None;
         };
-        let provider = self.code_review.provider.clone().or_else(|| {
-            self.code_review
-                .offered
-                .first()
-                .map(|(id, _)| id.to_string())
-        });
+        let provider = self.code_review.reviewer();
         let preset = self
             .code_review
             .preset
@@ -1375,7 +1438,7 @@ impl AppState {
         target: ReviewTarget,
         preset: Option<String>,
         tier: Option<Tier>,
-        provider: Option<String>,
+        reviewer: ReviewerChoice,
         instructions: Option<String>,
     ) {
         let workspace = target.workspace_id();
@@ -1386,7 +1449,8 @@ impl AppState {
                 target,
                 preset,
                 tier,
-                provider,
+                Some(reviewer.provider.to_string()),
+                reviewer.profile,
                 instructions,
             ),
             None => Err("The client worker is still starting.".to_string()),
@@ -1474,15 +1538,9 @@ impl AppState {
                 if current && remembered.is_none() {
                     self.code_review.preset = Some(config.default_preset.clone());
                 }
-                let offered = &self.code_review.offered;
-                if current
-                    && !self
-                        .code_review
-                        .provider
-                        .as_deref()
-                        .is_some_and(|id| offered.iter().any(|(known, _)| known.as_str() == id))
-                {
-                    self.code_review.provider = offered.first().map(|(id, _)| id.to_string());
+                if current && !self.code_review.offers_chosen() {
+                    let first = self.code_review.offered.first().cloned();
+                    self.code_review.choose_reviewer(first.as_ref());
                 }
                 self.code_review.configs.insert(workspace, config);
                 self.code_review.errors.remove(&workspace);
@@ -1921,7 +1979,7 @@ impl AppState {
         self.code_review.offered = self
             .store
             .as_ref()
-            .map(|store| reviewers(&store.providers))
+            .map(|store| reviewer_choices(&store.providers, &store.agent_profiles))
             .unwrap_or_default();
     }
 
@@ -2448,14 +2506,14 @@ fn full_form(s: &AppState, k: &Kit) -> El {
             .key("review-tier"),
         );
         let mut agents = RadioGroup::new().label("Agent");
-        for (id, name) in offered {
-            let chosen = s.code_review.provider.as_deref() == Some(id.as_str());
-            let id = id.to_string();
-            agents = agents.item(RadioItem::new(name.clone(), chosen).on_select(
-                move |s: &mut AppState| {
-                    s.code_review.provider = Some(id.clone());
-                },
-            ));
+        let current = s.code_review.reviewer();
+        for choice in offered {
+            let chosen = current.as_ref() == Some(choice);
+            let pick = choice.clone();
+            agents = agents.item(
+                RadioItem::new(choice.label.clone(), chosen)
+                    .on_select(move |s: &mut AppState| s.code_review.choose_reviewer(Some(&pick))),
+            );
         }
         body = body.child(agents.build(k).key("review-agents"));
         if !config.errors.is_empty() {
@@ -2750,28 +2808,24 @@ fn sentence(
     let agents: Vec<String> = review
         .offered
         .iter()
-        .map(|(_, name)| name.clone())
+        .map(|choice| choice.label.clone())
         .collect();
-    let current_agent = review
-        .offered
-        .iter()
-        .find(|(id, _)| review.provider.as_deref() == Some(id.as_str()))
-        .or_else(|| review.offered.first())
-        .map(|(_, name)| name.as_str());
+    let current_agent = review.reviewer().map(|choice| choice.label);
     if !agents.is_empty() {
         let offered = review.offered.clone();
         line = line.child(word("with")).child(
             Select::new("review-word-agent", &agents)
                 .label("Agent")
-                .current(current_agent)
-                .width(150.0)
+                .current(current_agent.as_deref())
+                .width(AGENT_PICKER_WIDTH)
                 .open(review.picker == Some(Picker::Agent))
                 .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Agent))
                 .on_close(|s: &mut AppState| s.code_review.picker = None)
                 .on_choose(move |s: &mut AppState, name, _| {
                     s.code_review.picker = None;
-                    if let Some((id, _)) = offered.iter().find(|(_, known)| known == name) {
-                        s.code_review.provider = Some(id.to_string());
+                    let choice = offered.iter().find(|choice| choice.label == name);
+                    if choice.is_some() {
+                        s.code_review.choose_reviewer(choice);
                     }
                 })
                 .build(k, layer),
@@ -3424,7 +3478,7 @@ fn finding_row(
     if lineage {
         head = head.child(lineage_badge(k, finding));
     }
-    if let Some(hypothesis) = finding.hypothesis {
+    if let Some(hypothesis) = &finding.hypothesis {
         head = head.child(
             crate::ds::chip(k, &roles, hypothesis.name(), crate::ds::Tone::Info)
                 .key(format!("review-hypothesis-{}", finding.id)),
@@ -5442,6 +5496,7 @@ mod tests {
         let style = || domain::StructuredReviewStyle {
             session_id_flag: "--session-id".into(),
             add_dir_flag: "--add-dir".into(),
+            skill_tool: None,
         };
         let mut supported = provider("claude", true, true, true);
         supported.descriptor.structured_review = Some(style());
@@ -5454,6 +5509,51 @@ mod tests {
             .map(|(id, _)| id.to_string())
             .collect();
         assert_eq!(offered, ["claude"]);
+    }
+
+    #[test]
+    fn a_review_runs_as_the_profile_chosen_in_the_agent_picker() {
+        let mut claude = provider("claude", true, true, true);
+        claude.descriptor.structured_review = Some(domain::StructuredReviewStyle {
+            session_id_flag: "--session-id".into(),
+            add_dir_flag: "--add-dir".into(),
+            skill_tool: None,
+        });
+        let profile = |provider: &str, name: &str| domain::AgentProfile {
+            id: AgentProfileId::new(),
+            provider_id: AgentProviderId::new(provider),
+            name: name.into(),
+            executable: None,
+            config_dir: Some(format!(".claude-{name}").into()),
+            args: Vec::new(),
+            created_at: Timestamp::now(),
+        };
+        let personal = profile("claude", "Personal");
+        let choices = reviewer_choices(
+            &[claude, provider("cursor", true, true, true)],
+            &[personal.clone(), profile("cursor", "Work")],
+        );
+        let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["claude", "claude · Personal"]);
+
+        let (mut state, workspace) = fixture_state();
+        let rx = connected(&mut state);
+        state.code_review.offered = choices.clone();
+        state.code_review.choose_reviewer(Some(&choices[1]));
+        state.start_code_review();
+        match rx.try_recv() {
+            Ok(crate::connection::Command::StartReview {
+                target,
+                provider,
+                profile,
+                ..
+            }) => {
+                assert_eq!(target.workspace_id(), workspace);
+                assert_eq!(provider.as_deref(), Some("claude"));
+                assert_eq!(profile, Some(personal.id));
+            }
+            other => panic!("expected StartReview, got {other:?}"),
+        }
     }
 
     fn fixture_state() -> (AppState, WorkspaceId) {

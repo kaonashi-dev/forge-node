@@ -404,6 +404,7 @@ fn request_name(request: &Request) -> &'static str {
         Request::GetStats => "GetStats",
         Request::GetPaths => "GetPaths",
         Request::GetConfig => "GetConfig",
+        Request::ReloadConfig => "ReloadConfig",
         Request::AddProject { .. } => "AddProject",
         Request::AddProjectToGroup { .. } => "AddProjectToGroup",
         Request::CreateProjectGroup { .. } => "CreateProjectGroup",

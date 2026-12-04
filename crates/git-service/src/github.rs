@@ -435,6 +435,8 @@ pub struct SinglePullRequest {
     pub found: Option<(GitHubPullRequest, PullRequestLifecycle)>,
     /// GitHub's own words when `found` is `None`.
     pub message: Option<String>,
+    /// Auto-merge is enabled: GitHub merges it, or queues it, once its required checks pass.
+    pub auto_merge: bool,
 }
 
 /// Read one pull request by number, in any state.
@@ -449,7 +451,7 @@ pub fn fetch_pull_request_with_cli(
     number: u32,
 ) -> Result<SinglePullRequest, GitError> {
     let query = format!(
-        "query($owner: String!, $name: String!, $number: Int!) {{\n  viewer {{ login }}\n  repository(owner: $owner, name: $name) {{\n    nameWithOwner\n    pullRequest(number: $number) {{ state ...PrFields }}\n  }}\n}}\n{PR_FIELDS}"
+        "query($owner: String!, $name: String!, $number: Int!) {{\n  viewer {{ login }}\n  repository(owner: $owner, name: $name) {{\n    nameWithOwner\n    pullRequest(number: $number) {{ state autoMergeRequest {{ enabledAt }} ...PrFields }}\n  }}\n}}\n{PR_FIELDS}"
     );
     let args = vec![
         "api".to_string(),
@@ -512,11 +514,14 @@ fn parse_single_response(
             viewer,
             found: None,
             message,
+            auto_merge: false,
         });
     };
     let lifecycle = lifecycle(raw.state.as_deref());
+    let auto_merge = raw.auto_merge_request.is_some();
     Ok(SinglePullRequest {
         viewer,
+        auto_merge,
         found: Some((
             convert_pull_request(&repo.host, &repository, raw.fields),
             lifecycle,
@@ -661,6 +666,10 @@ fn parse_merge_context_response(
 /// nor switches a local checkout, and `delete_branch` only deletes the
 /// host's branch. `subject` and `body` are not sent for a method that takes
 /// no message.
+///
+/// `Ok` does not mean merged: on a base that requires a merge queue `gh`
+/// enables auto-merge or enqueues the pull request, exits 0, and ignores the
+/// message and `delete_branch`. Read the state back to know which happened.
 ///
 /// # Errors
 /// [`GitError::CommandFailed`] with `gh`'s stderr when the host refuses (checks,
@@ -1360,6 +1369,8 @@ struct RawSingleRepository {
 struct RawStatedPullRequest {
     #[serde(default)]
     state: Option<String>,
+    #[serde(default, rename = "autoMergeRequest")]
+    auto_merge_request: Option<Value>,
     #[serde(flatten)]
     fields: RawPullRequest,
 }
@@ -1554,6 +1565,17 @@ mod tests {
         let (pr, lifecycle) = found.found.unwrap();
         assert_eq!(lifecycle, PullRequestLifecycle::Merged);
         assert_eq!((pr.repository.as_str(), pr.number), ("Acme/Widgets", 7));
+        assert!(!found.auto_merge);
+
+        let armed = parse_single(
+            r#"{"data":{"repository":{"pullRequest":{"state":"OPEN","number":7,
+                "autoMergeRequest":{"enabledAt":"2026-01-02T00:00:00Z"},
+                "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}}}}"#,
+            0,
+        )
+        .unwrap();
+        assert!(armed.auto_merge);
+        assert_eq!(armed.found.unwrap().1, PullRequestLifecycle::Open);
 
         // gh exits 1 with usable data: the missing number is an answer, not a failure.
         let missing = parse_single(

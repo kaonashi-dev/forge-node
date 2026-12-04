@@ -85,7 +85,7 @@ pub fn build(
     let mut listed = String::new();
     let mut count = 0usize;
     for commit in commits {
-        let subject = commit.subject.trim();
+        let subject = source(&commit.subject, &mut truncated).trim_start();
         if subject.is_empty() || SQUASHED.iter().any(|prefix| subject.starts_with(prefix)) {
             continue;
         }

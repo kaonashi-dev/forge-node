@@ -184,11 +184,17 @@ pub enum Request {
     ///
     /// Synchronous and local: a clone of an immutable `DaemonPaths`, no I/O.
     GetPaths,
-    /// The configuration this daemon loaded at startup →
+    /// The configuration this daemon is running with →
     /// [`crate::response::Response::Config`].
     ///
     /// Synchronous and local; free-form language-server values are redacted.
     GetConfig,
+    /// Re-read `config.toml` without a restart →
+    /// [`crate::response::Response::ConfigReloaded`]. A file that does not parse is
+    /// `InvalidRequest` and the running configuration stays; a key the daemon reads
+    /// only while it starts keeps its running value and is named. A person's action:
+    /// `PreconditionFailed` from a live agent session.
+    ReloadConfig,
 
     // ----- Projects -----
     /// Add a project directory → `Ack`; `ProjectAdded` broadcast.
@@ -718,6 +724,10 @@ pub enum Request {
         /// `None` takes `[review] provider`.
         #[serde(default)]
         provider: Option<String>,
+        /// The account the reviewer runs as: one of `provider`'s profiles; `None`
+        /// is its default account. A profile of another provider is `InvalidRequest`.
+        #[serde(default)]
+        profile_id: Option<AgentProfileId>,
         /// A preset id; `None` takes the repository's `default_preset`.
         /// An unknown id is `InvalidRequest`.
         #[serde(default)]

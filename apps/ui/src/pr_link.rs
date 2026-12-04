@@ -183,7 +183,7 @@ pub fn dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                    the tier and the agent before it starts."
             .into(),
         (None, None) => {
-            "Opens its pull request view, from any repository GitHub lets you see.".into()
+            "Opens an open pull request's view, from any repository GitHub lets you see.".into()
         }
     };
     let body = col()

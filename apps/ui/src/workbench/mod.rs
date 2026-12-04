@@ -228,6 +228,9 @@ pub struct Workbench {
     pub branches_pending: HashSet<domain::ProjectId>,
     /// The pull request the centre shows, by `pr_filters::key`.
     pub pr_detail: Option<String>,
+    /// The shown pull request as it was opened: a listing narrowed to another
+    /// project no longer carries it.
+    pub pr_detail_held: Option<domain::PullRequest>,
     pub pr_tab: pr_detail::Tab,
     /// The last read's searchable pull-request rows.
     pub pr_index: crate::pr_filters::Index,

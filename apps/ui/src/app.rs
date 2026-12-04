@@ -1554,6 +1554,14 @@ impl AppState {
     }
 
     pub fn open_pr_detail(&mut self, key: String) {
+        self.workbench.pr_detail_held = self.store.as_ref().and_then(|store| {
+            store
+                .pull_requests
+                .pull_requests
+                .iter()
+                .find(|pr| crate::pr_filters::key(pr) == key)
+                .cloned()
+        });
         self.workbench.open_pr_detail(key);
         self.sidebar.set_open(true);
     }
@@ -1561,6 +1569,7 @@ impl AppState {
     pub fn close_center(&mut self) {
         if self.workbench.mode == CenterMode::PrDetail {
             self.workbench.pr_detail = None;
+            self.workbench.pr_detail_held = None;
         }
         self.workbench.show(CenterMode::Session);
     }
@@ -1907,7 +1916,9 @@ impl AppState {
                 crate::code_review::reconnected(self);
                 self.pr_link_reconnected();
                 self.merge_reconnected();
+                self.pr_refreshing = false;
                 self.spec_panel_reconnected();
+                self.settings.config.reloading = false;
                 self.session_changes.loading = false;
                 self.usage.pending = None;
                 if self.workbench.mode == CenterMode::SessionChanges {
@@ -2060,8 +2071,15 @@ impl AppState {
                         repository,
                         number,
                         error,
+                        queued,
                     } => {
-                        self.pull_request_merged(host, repository, *number, error.clone());
+                        self.pull_request_merged(
+                            host,
+                            repository,
+                            *number,
+                            error.clone(),
+                            queued.clone(),
+                        );
                         return true;
                     }
                     client::DaemonEvent::EditorFocusRequested { session_id, .. } => {
@@ -2120,6 +2138,7 @@ impl AppState {
                 if matches!(
                     event.as_ref(),
                     client::DaemonEvent::AgentDetectionChanged { .. }
+                        | client::DaemonEvent::AgentProfilesChanged { .. }
                 ) {
                     self.refresh_reviewers();
                 }
@@ -2332,6 +2351,22 @@ impl AppState {
                         page.view = Some(*view);
                     }
                     Err(error) => page.error = Some(error),
+                }
+                true
+            }
+            UiEvent::ConfigReloaded { generation, result } => {
+                if !self.accept_generation(generation) {
+                    return false;
+                }
+                self.settings.config.reloading = false;
+                match result {
+                    Ok((changed, restart_required)) => {
+                        self.settings.config.asked = None;
+                        let (title, detail) =
+                            crate::settings::config::reload_summary(&changed, &restart_required);
+                        self.toasts.success(title, detail);
+                    }
+                    Err(error) => self.toasts.danger("Configuration not reloaded", error),
                 }
                 true
             }
@@ -4094,15 +4129,22 @@ mod tests {
         assert_eq!(ask.subject, "Ship it (#7)");
         assert_eq!(ask.head_oid, "a".repeat(40));
         assert!(ask.delete_branch);
+        state.close_merge();
+        assert!(
+            state.pr_merge.is_some(),
+            "a merge already sent cannot be closed away"
+        );
 
-        let merged = |error: Option<&str>| {
+        let answer = |error: Option<&str>, queued: Option<&str>| {
             daemon(client::DaemonEvent::PullRequestMerged {
                 host: "github.com".into(),
                 repository: "Acme/Widgets".into(),
                 number: 7,
                 error: error.map(str::to_owned),
+                queued: queued.map(str::to_owned),
             })
         };
+        let merged = |error: Option<&str>| answer(error, None);
         state.apply_events(vec![merged(Some("Required checks are failing"))], &mut tx);
         let dialog = state.pr_merge.as_ref().expect("a refusal keeps the dialog");
         assert_eq!(dialog.error.as_deref(), Some("Required checks are failing"));
@@ -4110,6 +4152,27 @@ mod tests {
 
         state.submit_merge();
         let _ = rx.try_recv();
+        let toasts = state.toasts.visible().len();
+        state.apply_events(
+            vec![answer(None, Some("Added to the merge queue."))],
+            &mut tx,
+        );
+        assert!(
+            state.pr_merge.is_none(),
+            "GitHub accepted it, so the dialog is done"
+        );
+        let toast = state
+            .toasts
+            .visible()
+            .last()
+            .expect("a queued merge says so");
+        assert_eq!(state.toasts.visible().len(), toasts + 1);
+        assert_eq!(toast.detail.as_deref(), Some("Added to the merge queue."));
+
+        state.open_merge(&pr);
+        let dialog = state.pr_merge.as_mut().expect("dialog");
+        dialog.reading = false;
+        dialog.merging = true;
         state.apply_events(vec![merged(None)], &mut tx);
         assert!(state.pr_merge.is_none());
     }
@@ -4124,6 +4187,7 @@ mod tests {
         claude.descriptor.structured_review = Some(domain::StructuredReviewStyle {
             session_id_flag: "--session-id".into(),
             add_dir_flag: "--add-dir".into(),
+            skill_tool: None,
         });
         let opencode = crate::test_support::provider("opencode", true, true, true);
         let work = domain::AgentProfile {
@@ -4156,6 +4220,34 @@ mod tests {
         assert_eq!(workspace_id, workspace);
         assert_eq!(provider_id.as_str(), "claude");
         assert_eq!(profile_id, Some(work.id));
+    }
+
+    #[test]
+    fn a_shown_pull_request_survives_a_listing_narrowed_to_another_project() {
+        let mut state = state();
+        let (_, project) = first_checkout(&state);
+        let pr = linked_pr(project, "Acme/Widgets", 7);
+        state
+            .store
+            .as_mut()
+            .expect("store")
+            .pull_requests
+            .pull_requests = vec![pr.clone()];
+        state.open_pr_detail(crate::pr_filters::key(&pr));
+        state.store.as_mut().expect("store").pull_requests = domain::PullRequestState {
+            refreshed_at: Some(domain::Timestamp::now()),
+            ..domain::PullRequestState::default()
+        };
+        assert_eq!(
+            state
+                .workbench
+                .pr_detail_held
+                .as_ref()
+                .map(|held| held.number),
+            Some(7)
+        );
+        state.close_center();
+        assert!(state.workbench.pr_detail_held.is_none());
     }
 
     #[test]

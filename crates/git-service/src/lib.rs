@@ -50,10 +50,10 @@ pub use remote::{
     FetchedPullRequest,
 };
 pub use repository::{
-    commit_exists, common_dir, compare_base, current_branch, default_branch, discover_root,
-    head_commit, ignored_paths, is_tracked, list_branches, list_refs, list_remotes, list_worktrees,
-    merge_base, object_exists, set_local_excludes, short_commit, status, IgnoredPath, RefEntry,
-    RepoStatus, WorktreeEntry,
+    changed_paths, commit_exists, common_dir, compare_base, current_branch, default_branch,
+    discover_root, head_commit, ignored_paths, is_tracked, list_branches, list_refs, list_remotes,
+    list_worktrees, merge_base, object_exists, set_local_excludes, short_commit, status,
+    tree_entries, IgnoredPath, RefEntry, RepoStatus, WorktreeEntry,
 };
 pub use worktree::{
     create, move_worktree, precheck_remove, prune, remove, sequencer_in_progress, slugify,

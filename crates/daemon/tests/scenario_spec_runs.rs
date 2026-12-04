@@ -128,7 +128,7 @@ fn start(
         workspace_id: workspace,
         name: "cache".into(),
         source: SpecRunSource::Inline {
-            text: "Make the loader fast.".into(),
+            text: "Make the loader fast after a restart.".into(),
         },
         planner: pick(),
         coder: pick(),
@@ -308,7 +308,7 @@ fn a_spec_run_passes_its_gates_and_meets_only_what_a_check_proved() {
 
     let (id, drafter) = start(&client, workspace, options(worktree("spec/cache")));
     let source = fs::read_to_string(run_dir(&harness, id).join("source.md")).expect("fixture");
-    assert_eq!(source, "Make the loader fast.");
+    assert_eq!(source, "Make the loader fast after a restart.");
     let refused = save(
         &client,
         id,
@@ -395,7 +395,10 @@ fn a_spec_run_passes_its_gates_and_meets_only_what_a_check_proved() {
         .map(|risk| (risk.hypothesis.name(), risk.reason.as_str()))
         .collect();
     // Two lines of one file count the file once.
-    assert_eq!(suggested, [("MemoryDiskDrift", "spec: cache ×1")]);
+    assert_eq!(
+        suggested,
+        [("MemoryDiskDrift", "spec: cache ×1, restart ×1")]
+    );
     let changes = run
         .spec_changes
         .expect("a second save is diffed against the first");

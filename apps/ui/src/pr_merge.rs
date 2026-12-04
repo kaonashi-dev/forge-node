@@ -172,13 +172,14 @@ impl AppState {
         }
     }
 
-    /// `PullRequestMerged`. The state without the pull request arrived just before it.
+    /// `PullRequestMerged`. A merged pull request's absence from the listing arrived just before it.
     pub fn pull_request_merged(
         &mut self,
         host: &str,
         repository: &str,
         number: u32,
         error: Option<String>,
+        queued: Option<String>,
     ) {
         let Some(dialog) = self.pr_merge.as_mut() else {
             return;
@@ -192,8 +193,29 @@ impl AppState {
             return;
         }
         self.pr_merge = None;
+        if let Some(queued) = queued {
+            // Accepted but not merged: the pull request stays listed, so its detail stays open.
+            self.toasts.neutral(
+                format!("{repository}#{number} is not merged yet"),
+                Some(queued),
+            );
+            return;
+        }
+        let shown = self.workbench.pr_detail_held.as_ref().is_some_and(|pr| {
+            pr.number == number && pr.repository.eq_ignore_ascii_case(repository)
+        });
+        if shown && self.workbench.mode == crate::workbench::CenterMode::PrDetail {
+            self.close_center();
+        }
         self.toasts
             .success(format!("Merged {repository}#{number}"), None);
+    }
+
+    /// Escape and the scrim too: a merge already sent stays on screen until its answer.
+    pub fn close_merge(&mut self) {
+        if !self.pr_merge.as_ref().is_some_and(|dialog| dialog.merging) {
+            self.pr_merge = None;
+        }
     }
 
     /// The daemon refused before starting: a read or merge it will never answer.
@@ -301,12 +323,18 @@ pub fn dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     );
     crate::modal::Modal::new("pr-merge", "Merge pull request")
         .width(crate::modal::WIDTH_STANDARD)
-        .on_close(|s: &mut AppState| s.pr_merge = None)
+        .on_close(|s: &mut AppState| s.close_merge())
         .child(body)
         .footer([
             Button::new("Cancel")
                 .variant(ButtonVariant::GhostMuted)
-                .on_press(|s: &mut AppState| s.pr_merge = None)
+                .disabled(dialog.merging)
+                .help(if dialog.merging {
+                    "A merge on the host cannot be called back; wait for its answer"
+                } else {
+                    "Close without merging"
+                })
+                .on_press(|s: &mut AppState| s.close_merge())
                 .build(k)
                 .key("pr-merge-cancel"),
             Button::new(if dialog.merging {

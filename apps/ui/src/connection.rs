@@ -113,6 +113,9 @@ pub enum Command {
     Config {
         generation: u64,
     },
+    ReloadConfig {
+        generation: u64,
+    },
     KillSession(SessionId),
     CloseSession(SessionId),
     RebaseStep {
@@ -233,6 +236,7 @@ pub enum Command {
         preset: Option<String>,
         tier: Option<domain::Tier>,
         provider: Option<String>,
+        profile: Option<domain::AgentProfileId>,
         instructions: Option<String>,
     },
     ReviewConfig {
@@ -540,6 +544,11 @@ pub enum UiEvent {
     Config {
         generation: u64,
         result: Result<Box<ConfigView>, String>,
+    },
+    /// `(changed keys, keys waiting for a restart)`.
+    ConfigReloaded {
+        generation: u64,
+        result: Result<(Vec<String>, Vec<String>), String>,
     },
     /// The daemon refused an `OpenPullRequestWithAgent` for this checkout.
     OpenPrRefused {
@@ -1020,6 +1029,10 @@ impl ConnectionHandle {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one per StartReview field the GUI sets, so a caller cannot misplace them"
+    )]
     pub fn start_review(
         &self,
         generation: u64,
@@ -1027,6 +1040,7 @@ impl ConnectionHandle {
         preset: Option<String>,
         tier: Option<domain::Tier>,
         provider: Option<String>,
+        profile: Option<domain::AgentProfileId>,
         instructions: Option<String>,
     ) -> Result<(), String> {
         self.send(Command::StartReview {
@@ -1035,6 +1049,7 @@ impl ConnectionHandle {
             preset,
             tier,
             provider,
+            profile,
             instructions,
         })
     }
@@ -1359,6 +1374,10 @@ impl ConnectionHandle {
 
     pub fn config(&self, generation: u64) -> Result<(), String> {
         self.send(Command::Config { generation })
+    }
+
+    pub fn reload_config(&self, generation: u64) -> Result<(), String> {
+        self.send(Command::ReloadConfig { generation })
     }
 
     pub fn migrate_storage(
@@ -2440,6 +2459,18 @@ fn handle_fixture_command(
                 started,
             );
         }
+        Command::MergeContext(_)
+        | Command::MergePullRequest(_)
+        | Command::TrustReviewPacks { .. } => {
+            fixture_result(
+                generation,
+                command_label(&command),
+                Err("the recorded snapshot has no daemon to ask".into()),
+                sink,
+                metrics,
+                started,
+            );
+        }
         Command::SetFindingFeedback { .. }
         | Command::ClearReviewSuppression { .. }
         | Command::SendSessionPrompt { .. } => {
@@ -2575,6 +2606,16 @@ fn handle_fixture_command(
                 }]);
             }
         }
+        Command::ReloadConfig {
+            generation: command_generation,
+        } => {
+            if command_generation == generation {
+                sink(vec![UiEvent::ConfigReloaded {
+                    generation,
+                    result: Err("the recorded snapshot has no daemon to reload".into()),
+                }]);
+            }
+        }
         Command::Config {
             generation: command_generation,
         } => {
@@ -2605,9 +2646,6 @@ fn handle_fixture_command(
         | Command::Fetch { .. }
         | Command::RefreshPullRequests { .. }
         | Command::FetchPullRequest(_)
-        | Command::MergeContext(_)
-        | Command::MergePullRequest(_)
-        | Command::TrustReviewPacks { .. }
         | Command::DraftCommit { .. }
         | Command::Commit { .. }
         | Command::StopDaemon { .. }
@@ -2975,6 +3013,8 @@ pub(crate) fn fixture_review_config() -> domain::ReviewSettings {
         rules: Vec::new(),
         errors: Vec::new(),
         suppressions: Vec::new(),
+        reviewers: Vec::new(),
+        skills: Vec::new(),
     }
 }
 
@@ -3908,6 +3948,7 @@ fn handle_live_command(
             preset,
             tier,
             provider,
+            profile,
             instructions,
         } => {
             if command_generation != generation {
@@ -3920,6 +3961,7 @@ fn handle_live_command(
                     target,
                     tier,
                     provider,
+                    profile,
                     preset,
                     instructions,
                     domain::AgentLaunchOptions::default(),
@@ -4531,6 +4573,19 @@ fn handle_live_command(
                 .map(Box::new)
                 .map_err(|error| error.to_string());
             sink(vec![UiEvent::Paths { generation, result }]);
+        }
+        Command::ReloadConfig {
+            generation: command_generation,
+        } => {
+            if command_generation != generation {
+                return;
+            }
+            metrics.note_socket_op();
+            let result = client
+                .reload_config()
+                .map(|(_, changed, restart_required)| (changed, restart_required))
+                .map_err(|error| error.to_string());
+            sink(vec![UiEvent::ConfigReloaded { generation, result }]);
         }
         Command::Config {
             generation: command_generation,
@@ -5204,6 +5259,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Usage { .. } => "GetUsageAnalytics",
         Command::Paths { .. } => "GetPaths",
         Command::Config { .. } => "GetConfig",
+        Command::ReloadConfig { .. } => "ReloadConfig",
         Command::KillSession(_) => "KillSession",
         Command::RestartSession(_) => "RestartSession",
         Command::DeleteTranscript { .. } => "DeleteExternalSession",

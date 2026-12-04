@@ -383,13 +383,19 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     let Some(key) = s.workbench.pr_detail.as_deref() else {
         return empty(k, "Pull request not found in the last read.");
     };
-    let Some(pr) = s.store.as_ref().and_then(|store| {
+    let listed = s.store.as_ref().and_then(|store| {
         store
             .pull_requests
             .pull_requests
             .iter()
             .find(|pr| crate::pr_filters::key(pr) == key)
-    }) else {
+    });
+    let held = s
+        .workbench
+        .pr_detail_held
+        .as_ref()
+        .filter(|pr| crate::pr_filters::key(pr) == key);
+    let Some(pr) = listed.or(held) else {
         return empty(k, "Pull request not found in the last read.");
     };
     let (state, state_tone) = state_chip(pr);

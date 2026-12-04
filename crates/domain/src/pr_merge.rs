@@ -1,7 +1,7 @@
 //! Merging a pull request from Forge: what the host is asked to do, and the
 //! squash message drafted from the pull request before a person edits it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -86,14 +86,7 @@ pub fn compose_merge_message(
     context: &MergeContext,
     co_authors: CoAuthors,
 ) -> MergeMessage {
-    let suffix = format!("(#{number})");
-    let title = context.title.trim();
-    let subject = if title.ends_with(&suffix) {
-        title.to_owned()
-    } else {
-        format!("{title} {suffix}")
-    };
-
+    let subject = subject_line(&context.title, number);
     let mut bullets = summary_bullets(&context.body);
     let mut more = bullets.len().saturating_sub(SUMMARY_BULLETS);
     if bullets.is_empty() {
@@ -130,26 +123,57 @@ pub fn compose_merge_message(
     MergeMessage { subject, body }
 }
 
-/// The top-level items of the body's first list, preferring one under a
-/// "Summary" heading; continuation lines join their item.
+/// `Title (#N)`, the title cut on a character boundary with `…` so the
+/// suffix survives [`MAX_MERGE_SUBJECT_BYTES`].
+fn subject_line(title: &str, number: u32) -> String {
+    const ELLIPSIS: &str = "…";
+    let suffix = format!("(#{number})");
+    let title = title.trim();
+    let title = title.strip_suffix(&suffix).map_or(title, str::trim_end);
+    if title.is_empty() {
+        return suffix;
+    }
+    let room = MAX_MERGE_SUBJECT_BYTES - suffix.len() - 1;
+    if title.len() <= room {
+        return format!("{title} {suffix}");
+    }
+    let mut cut = room - ELLIPSIS.len();
+    while !title.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ELLIPSIS} {suffix}", title[..cut].trim_end())
+}
+
+/// A Markdown ATX heading: one to six `#` and then a space or nothing.
+fn heading_text(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let text = line.trim_start_matches('#');
+    let level = line.len() - text.len();
+    ((1..=6).contains(&level) && (text.is_empty() || text.starts_with([' ', '\t'])))
+        .then(|| text.trim())
+}
+
+/// The top-level items of the list under a "Summary" heading, or else of a
+/// list before the first heading; continuation lines join their item, and
+/// blank lines between items do not end the list.
 fn summary_bullets(body: &str) -> Vec<String> {
     let lines: Vec<&str> = body.lines().collect();
     let summary = lines.iter().position(|line| {
-        let line = line.trim_start();
-        line.starts_with('#')
-            && line
-                .trim_start_matches('#')
-                .trim()
-                .eq_ignore_ascii_case("summary")
+        heading_text(line).is_some_and(|text| text.eq_ignore_ascii_case("summary"))
     });
     let start = summary.map_or(0, |at| at + 1);
     let mut items: Vec<String> = Vec::new();
     let mut in_list = false;
     for line in &lines[start..] {
+        if heading_text(line).is_some() {
+            break;
+        }
         if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             in_list = true;
             items.push(item.trim().to_owned());
-        } else if in_list && line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+        } else if line.trim().is_empty() {
+            continue;
+        } else if in_list && line.starts_with([' ', '\t']) {
             let trimmed = line.trim();
             if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
                 continue;
@@ -158,7 +182,7 @@ fn summary_bullets(body: &str) -> Vec<String> {
                 last.push(' ');
                 last.push_str(trimmed);
             }
-        } else if in_list || (summary.is_some() && line.trim_start().starts_with('#')) {
+        } else if in_list {
             break;
         }
     }
@@ -182,35 +206,37 @@ fn commit_bullets(commits: &[MergeCommit]) -> Vec<String> {
         .collect()
 }
 
-/// Everyone a commit credits besides the pull request's author, most credited first.
+/// Everyone a commit credits besides the pull request's author, most credited
+/// first. A person counts once per commit: GitHub's `authors` already lists
+/// the commit's `Co-authored-by` trailers.
 fn credited(context: &MergeContext) -> Vec<MergeAuthor> {
-    let mut order: Vec<MergeAuthor> = Vec::new();
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut credit = |author: MergeAuthor| {
-        let key = author.email.to_ascii_lowercase();
-        if key.is_empty() {
-            return;
-        }
-        let count = counts.entry(key.clone()).or_insert(0);
-        if *count == 0 {
-            order.push(author);
-        }
-        *count += 1;
-    };
-    for commit in &context.commits {
-        for author in &commit.authors {
-            let own = author
+    let own_emails: HashSet<String> = context
+        .commits
+        .iter()
+        .flat_map(|commit| &commit.authors)
+        .filter(|author| {
+            author
                 .login
                 .as_deref()
-                .is_some_and(|login| login.eq_ignore_ascii_case(&context.author));
-            if !own {
-                credit(author.clone());
+                .is_some_and(|login| login.eq_ignore_ascii_case(&context.author))
+        })
+        .map(|author| author.email.to_ascii_lowercase())
+        .collect();
+    let mut order: Vec<MergeAuthor> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for commit in &context.commits {
+        let mut in_commit: HashSet<String> = HashSet::new();
+        let trailers = commit.body.lines().filter_map(co_author_trailer);
+        for author in commit.authors.iter().cloned().chain(trailers) {
+            let key = author.email.to_ascii_lowercase();
+            if key.is_empty() || own_emails.contains(&key) || !in_commit.insert(key.clone()) {
+                continue;
             }
-        }
-        for line in commit.body.lines() {
-            if let Some(author) = co_author_trailer(line) {
-                credit(author);
+            let count = counts.entry(key).or_insert(0);
+            if *count == 0 {
+                order.push(author);
             }
+            *count += 1;
         }
     }
     let rank = |author: &MergeAuthor| counts[&author.email.to_ascii_lowercase()];
@@ -328,6 +354,95 @@ mod tests {
             compose_merge_message(3, &ctx, CoAuthors::All).body,
             "- Start\n- Fix\n\nCo-authored-by: Lee <lee@example.com>"
         );
+    }
+
+    #[test]
+    fn without_a_summary_heading_only_a_list_before_the_first_heading_is_the_summary() {
+        let ctx = context(
+            "Adds X.\n\n## Test plan\n- [x] cargo test",
+            vec![commit("Add X", "")],
+        );
+        assert_eq!(
+            compose_merge_message(5, &ctx, CoAuthors::None).body,
+            "- Add X"
+        );
+        let ctx = context("Adds X:\n- one\n- two\n\n## Test plan\n- [x] gate", vec![]);
+        assert_eq!(
+            compose_merge_message(5, &ctx, CoAuthors::None).body,
+            "- one\n- two"
+        );
+    }
+
+    #[test]
+    fn blank_lines_between_items_do_not_end_the_summary() {
+        let ctx = context("## Summary\n- A\n\n- B\n\nAfter.\n- C", vec![]);
+        assert_eq!(
+            compose_merge_message(5, &ctx, CoAuthors::None).body,
+            "- A\n- B"
+        );
+    }
+
+    #[test]
+    fn the_pull_request_author_is_never_credited_under_any_of_their_emails() {
+        let mut work = commit("Work", "");
+        work.authors[0].email = "sam@work.example".into();
+        let mut lee = commit("Lee's", "Co-authored-by: Sam <SAM@work.example>");
+        lee.authors[0] = MergeAuthor {
+            name: "Lee".into(),
+            email: "lee@example.com".into(),
+            login: Some("lee".into()),
+        };
+        lee.authors.push(MergeAuthor {
+            name: "Sam".into(),
+            email: "sam@work.example".into(),
+            login: None,
+        });
+        let ctx = context("", vec![commit("Start", ""), work, lee]);
+        assert!(compose_merge_message(3, &ctx, CoAuthors::All)
+            .body
+            .ends_with("\n\nCo-authored-by: Lee <lee@example.com>"));
+    }
+
+    #[test]
+    fn a_trailer_github_already_lists_as_an_author_counts_once_per_commit() {
+        let claude = MergeAuthor {
+            name: "Claude Opus 5.5".into(),
+            email: "noreply@anthropic.com".into(),
+            login: None,
+        };
+        let ana = MergeAuthor {
+            name: "Ana".into(),
+            email: "ana@example.com".into(),
+            login: Some("ana".into()),
+        };
+        let mut first = commit("One", CLAUDE);
+        first.authors.push(claude);
+        let mut second = commit("Two", "");
+        second.authors.push(ana.clone());
+        let mut third = commit("Three", "");
+        third.authors.push(ana);
+        let ctx = context("", vec![first, second, third]);
+        assert!(compose_merge_message(3, &ctx, CoAuthors::One)
+            .body
+            .ends_with("\n\nCo-authored-by: Ana <ana@example.com>"));
+    }
+
+    #[test]
+    fn a_long_title_is_cut_on_a_character_boundary_and_keeps_its_number() {
+        let mut ctx = context("", Vec::new());
+        ctx.title = "é".repeat(200);
+        let subject = compose_merge_message(109, &ctx, CoAuthors::None).subject;
+        assert!(
+            subject.len() <= MAX_MERGE_SUBJECT_BYTES,
+            "{}",
+            subject.len()
+        );
+        assert!(subject.ends_with("é… (#109)"), "{subject}");
+
+        ctx.title = format!("{} (#109)", "a".repeat(300));
+        let subject = compose_merge_message(109, &ctx, CoAuthors::None).subject;
+        assert_eq!(subject.len(), MAX_MERGE_SUBJECT_BYTES);
+        assert!(subject.ends_with("a… (#109)"), "{subject}");
     }
 
     #[test]

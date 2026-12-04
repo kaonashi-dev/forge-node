@@ -6,8 +6,12 @@
 #   Linux  $XDG_CONFIG_HOME/forge/config.toml  (default ~/.config/forge/)
 # Moving FORGE_HOME also needs its own FORGE_SOCKET: the singleton lock follows
 # the socket, not the home.
-# A missing file uses these defaults. Changes require a restart in the MVP
-# (no hot reload). `forge-daemon info` prints the resolved socket, lockfile,
+# A missing file uses these defaults. Settings › Configuration › Reload (or
+# `forgectl config reload`) applies an edit without a restart, except what the
+# daemon reads only while it starts: [daemon], [definitions], [lsp],
+# github.refresh_secs, sessions.shell, sessions.persist_history, worktrees.root
+# and the orchestration limits, enabled and mcp. Reload names those and they keep
+# their running value until a restart. `forge-daemon info` prints the resolved socket, lockfile,
 # layout, home, config, database, worktrees, runs, agent-plugins and log paths
 # plus the effective settings.
 
@@ -190,6 +194,10 @@ timeout_secs = 900              # a run with no answer by then fails
 # .forge/review/prompt.md, the preset's and the run's instructions. They never
 # replace the fixed prompt; over 4096 bytes is ignored with a note.
 instructions = ""
+# Skills every reviewer loads by name before it hunts, such as your
+# organisation's review guidance (`acme:review-standards`). A repository's
+# `.forge/review/config.toml` and a preset add to them; at most 8 in all.
+skills = []
 # Agents per review, each hunting one hypothesis (1..=8); 1 is the single
 # reviewer. A run's --reviewers or --hypothesis overrides it.
 reviewers = 3

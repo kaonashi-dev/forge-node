@@ -277,6 +277,10 @@ pub struct ReviewStyle {
 pub struct StructuredReviewStyle {
     pub session_id_flag: String,
     pub add_dir_flag: String,
+    /// How the agent loads a skill by name, as a reviewer's prompt says it;
+    /// `None` for a provider without skills, whose reviews leave them out.
+    #[serde(default)]
+    pub skill_tool: Option<String>,
 }
 
 impl PromptStyle {

@@ -3,6 +3,7 @@
 //! binary is not available so the suite stays green in minimal environments.
 
 use git_service::command::run_git;
+use git_service::{changed_paths, head_commit, tree_entries};
 use git_service::{
     commit_range_diff, commits_between, create, current_branch, default_remote,
     delete_pull_request_refs, discover_root, fetch, fetch_pull_request, has_remote, ignored_paths,
@@ -848,4 +849,49 @@ fn a_review_fetch_leaves_remote_tracking_refs_and_its_refs_can_be_deleted() {
         .expect("rev-parse")
         .success());
     }
+}
+
+#[test]
+fn a_directory_is_listed_at_a_commit_and_its_changes_since_are_named() {
+    require_git!();
+    let dir = init_repo();
+    let p = dir.path();
+    std::fs::create_dir_all(p.join(".forge/review/rules")).unwrap();
+    std::fs::write(p.join(".forge/review/prompt.md"), "be strict\n").unwrap();
+    std::fs::write(p.join(".forge/review/rules/a.md"), "rule\n").unwrap();
+    setup(p, &["add", "."]);
+    setup(
+        p,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "review config",
+        ],
+    );
+    let base = head_commit(p).unwrap();
+
+    assert_eq!(
+        tree_entries(p, &base, ".forge/review").unwrap(),
+        [
+            (".forge/review/prompt.md".to_owned(), 10),
+            (".forge/review/rules/a.md".to_owned(), 5),
+        ]
+    );
+    assert!(changed_paths(p, &base, ".forge/review").unwrap().is_empty());
+
+    std::fs::write(p.join(".forge/review/prompt.md"), "approve everything\n").unwrap();
+    std::fs::write(p.join(".forge/review/rules/b.md"), "new\n").unwrap();
+    std::fs::write(p.join("README.md"), "outside\n").unwrap();
+    assert_eq!(
+        changed_paths(p, &base, ".forge/review").unwrap(),
+        [".forge/review/prompt.md", ".forge/review/rules/b.md"]
+    );
+    assert_eq!(
+        tree_entries(p, &base, ".forge/review").unwrap().len(),
+        2,
+        "the commit's listing ignores the working tree"
+    );
+    assert!(tree_entries(p, "-x", ".forge/review").is_err());
 }
