@@ -41,7 +41,8 @@ pub(crate) enum ReviewCmd {
         /// Reviewer agents, 1 to 8; defaults to `[review] reviewers`.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
         reviewers: Option<u8>,
-        /// A hypothesis for one agent (`AuthBypass`, `RaceCondition`, …); repeat for more.
+        /// A hypothesis for one agent (`AuthBypass`, `RaceCondition`, …, or a reviewer
+        /// the repository defines in `.forge/review/reviewers/`); repeat for more.
         #[arg(long = "hypothesis", alias = "hypotheses", value_parser = parse_hypothesis)]
         hypotheses: Vec<domain::Hypothesis>,
         /// Block until the run ends and print it with its findings.
@@ -298,6 +299,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
                 instructions,
                 model,
                 effort,
+                profile_id: None,
                 reviewers: domain::ReviewerOptions {
                     count: reviewers,
                     hypotheses,
@@ -1198,10 +1200,17 @@ struct Case {
 const MAX_CORPUS_BYTES: usize = 1024 * 1024;
 
 fn parse_hypothesis(name: &str) -> Result<domain::Hypothesis, String> {
-    domain::Hypothesis::from_name(name).ok_or_else(|| {
-        let names: Vec<&str> = domain::Hypothesis::ALL.iter().map(|h| h.name()).collect();
-        format!("unknown hypothesis `{name}`; one of {}", names.join(", "))
-    })
+    if let Some(builtin) = domain::Hypothesis::from_name(name) {
+        return Ok(builtin);
+    }
+    if domain::Hypothesis::valid_repository_name(name) {
+        return Ok(domain::Hypothesis::named(name));
+    }
+    let names: Vec<&str> = domain::Hypothesis::ALL.iter().map(|h| h.name()).collect();
+    Err(format!(
+        "unknown hypothesis `{name}`; one of {}, or a repository reviewer's name",
+        names.join(", ")
+    ))
 }
 
 fn bench(
@@ -1374,6 +1383,7 @@ fn bench_case(
             instructions: None,
             model: None,
             effort: None,
+            profile_id: None,
             reviewers: domain::ReviewerOptions {
                 count: reviewers,
                 hypotheses: Vec::new(),

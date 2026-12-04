@@ -125,19 +125,6 @@ fn is_docs(path: &str) -> bool {
             .any(|ext| lower.ends_with(ext))
 }
 
-fn is_test(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.split('/').any(|part| {
-        part == "tests"
-            || part == "test"
-            || part == "__tests__"
-            || part.contains("_test.")
-            || part.contains(".test.")
-            || part.contains(".spec.")
-            || part.starts_with("test_")
-    })
-}
-
 fn squeezed(line: &str) -> String {
     line.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -214,7 +201,9 @@ impl<'a, 'g> Change<'a, 'g> {
     }
 
     fn tests_only(&self) -> bool {
-        self.files.iter().all(|file| is_test(&file.path))
+        self.files
+            .iter()
+            .all(|file| domain::review::is_test_path(&file.path))
     }
 
     fn diagram(&self, kind: DiagramKind) -> Option<Diagram> {
@@ -260,12 +249,12 @@ impl<'a, 'g> Change<'a, 'g> {
             }
         };
         for function in self.touched(NodeKind::Function) {
-            for callee in self.index.callees(&function.name) {
+            for callee in self.index.callees_of(&function.id) {
                 if callee.kind == NodeKind::Function && callee.path != function.path {
                     add(&function.path, &callee.path, &callee.name);
                 }
             }
-            for caller in self.index.callers(&function.name) {
+            for caller in self.index.callers_of(&function.id) {
                 if caller.kind == NodeKind::Function && caller.path != function.path {
                     add(&caller.path, &function.path, &function.name);
                 }

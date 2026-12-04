@@ -695,6 +695,7 @@ impl Client {
         target: domain::ReviewTarget,
         tier: Option<domain::Tier>,
         provider: Option<String>,
+        profile_id: Option<AgentProfileId>,
         preset: Option<String>,
         instructions: Option<String>,
         options: domain::AgentLaunchOptions,
@@ -708,6 +709,7 @@ impl Client {
             instructions,
             model: options.model,
             effort: options.effort,
+            profile_id,
             reviewers,
         })? {
             Response::ReviewStarted { review_id } => Ok(review_id),
@@ -1375,6 +1377,25 @@ impl Client {
         }
     }
 
+    /// Re-read the daemon's `config.toml`: `(path, changed keys, keys waiting for a restart)`.
+    ///
+    /// # Errors
+    /// [`ClientError`] on a transport failure, a file that does not parse, or an agent caller.
+    pub fn reload_config(
+        &self,
+    ) -> Result<(std::path::PathBuf, Vec<String>, Vec<String>), ClientError> {
+        match self.request(Request::ReloadConfig)? {
+            Response::ConfigReloaded {
+                path,
+                changed,
+                restart_required,
+            } => Ok((path, changed, restart_required)),
+            _ => Err(ClientError::UnexpectedResponse {
+                expected: "ConfigReloaded",
+            }),
+        }
+    }
+
     /// Start a background fetch.
     ///
     /// Returns as soon as the daemon has *started* the fetch, not when it
@@ -1390,13 +1411,63 @@ impl Client {
         self.expect_ack(Request::FetchRemote { project_id, remote })
     }
 
-    /// Start a global pull-request refresh in the background.
+    /// Start a pull-request refresh in the background, of every project or
+    /// only `project_id`'s.
     ///
     /// Returns after the daemon acknowledges that the operation started; the
     /// resulting state arrives as `DaemonEvent::PullRequestsUpdated`.
     /// `force` re-reads even when the last read is younger than the cache's TTL.
-    pub fn refresh_pull_requests(&self, force: bool) -> Result<(), ClientError> {
-        self.expect_ack(Request::RefreshPullRequests { force })
+    pub fn refresh_pull_requests(
+        &self,
+        force: bool,
+        project_id: Option<ProjectId>,
+    ) -> Result<(), ClientError> {
+        self.expect_ack(Request::RefreshPullRequests { force, project_id })
+    }
+
+    /// Start reading what a merge message is drafted from; the answer arrives
+    /// as `DaemonEvent::PullRequestMergeContextRead`.
+    pub fn get_pull_request_merge_context(
+        &self,
+        host: String,
+        repository: String,
+        number: u32,
+    ) -> Result<(), ClientError> {
+        self.expect_ack(Request::GetPullRequestMergeContext {
+            host,
+            repository,
+            number,
+        })
+    }
+
+    /// Start merging a pull request on its host; the outcome arrives as
+    /// `DaemonEvent::PullRequestMerged`. Refused with `Conflict` while a merge
+    /// of the same pull request runs.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the wire request's fields, passed through"
+    )]
+    pub fn merge_pull_request(
+        &self,
+        host: String,
+        repository: String,
+        number: u32,
+        method: domain::MergeMethod,
+        subject: String,
+        body: String,
+        head_oid: String,
+        delete_branch: bool,
+    ) -> Result<(), ClientError> {
+        self.expect_ack(Request::MergePullRequest {
+            host,
+            repository,
+            number,
+            method,
+            subject,
+            body,
+            head_oid,
+            delete_branch,
+        })
     }
 
     /// Start reading one pull request; the answer arrives as
@@ -1578,6 +1649,20 @@ impl Client {
             model: None,
             effort: None,
             title: None,
+        })
+    }
+
+    /// See [`Request::TrustReviewPacks`].
+    pub fn trust_review_packs(
+        &self,
+        workspace_id: WorkspaceId,
+        provider_id: AgentProviderId,
+        profile_id: Option<AgentProfileId>,
+    ) -> Result<(SessionId, TerminalId), ClientError> {
+        self.expect_session_created(Request::TrustReviewPacks {
+            workspace_id,
+            provider_id,
+            profile_id,
         })
     }
 
@@ -2637,8 +2722,11 @@ mod tests {
         );
 
         let client = Client::connect(&sock.path, "0.1.0").unwrap();
-        client.refresh_pull_requests(true).unwrap();
-        match client.refresh_pull_requests(false) {
+        let project_id = ProjectId::new();
+        client
+            .refresh_pull_requests(true, Some(project_id))
+            .unwrap();
+        match client.refresh_pull_requests(false, None) {
             Err(ClientError::UnexpectedResponse { expected }) => assert_eq!(expected, "Ack"),
             other => panic!("expected UnexpectedResponse, got {other:?}"),
         }
@@ -2647,8 +2735,60 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             vec![
-                Request::RefreshPullRequests { force: true },
-                Request::RefreshPullRequests { force: false }
+                Request::RefreshPullRequests {
+                    force: true,
+                    project_id: Some(project_id)
+                },
+                Request::RefreshPullRequests {
+                    force: false,
+                    project_id: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_requests_carry_the_head_they_were_drafted_against() {
+        let sock = socket_path();
+        let listener = UnixListener::bind(&sock.path).unwrap();
+        let server = scripted_server(listener, vec![Ok(Response::Ack), Ok(Response::Ack)]);
+
+        let client = Client::connect(&sock.path, "0.1.0").unwrap();
+        client
+            .get_pull_request_merge_context("github.com".into(), "acme/widgets".into(), 7)
+            .unwrap();
+        client
+            .merge_pull_request(
+                "github.com".into(),
+                "acme/widgets".into(),
+                7,
+                domain::MergeMethod::Squash,
+                "Ship (#7)".into(),
+                String::new(),
+                "a".repeat(40),
+                true,
+            )
+            .unwrap();
+        drop(client);
+
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                Request::GetPullRequestMergeContext {
+                    host: "github.com".into(),
+                    repository: "acme/widgets".into(),
+                    number: 7,
+                },
+                Request::MergePullRequest {
+                    host: "github.com".into(),
+                    repository: "acme/widgets".into(),
+                    number: 7,
+                    method: domain::MergeMethod::Squash,
+                    subject: "Ship (#7)".into(),
+                    body: String::new(),
+                    head_oid: "a".repeat(40),
+                    delete_branch: true,
+                },
             ]
         );
     }

@@ -350,6 +350,14 @@ pub enum Response {
         /// or the built-in one when that is empty.
         pull_request_prompt: String,
     },
+    /// `ReloadConfig` applied the file.
+    ConfigReloaded {
+        path: PathBuf,
+        /// Every dotted key whose value changed, such as `orchestration.cross_profile`.
+        changed: Vec<String>,
+        /// The changed keys still at their running value until the daemon restarts.
+        restart_required: Vec<String>,
+    },
     OrchestrationStatus(OrchestrationLimitsView),
     RunCreated {
         run_id: RunId,

@@ -23,7 +23,7 @@ pub fn schema_value() -> Value {
         ],
         "identity_env": ["FORGE_SESSION_ID", "FORGE_RUN_ID", "FORGE_TASK_ID", "FORGE_ATTEMPT_ID"],
         "commands": [
-            "status", "guide", "schema", "providers",
+            "status", "guide", "schema", "providers", "config reload",
             "run start", "run list", "run show", "run brief", "run wait", "run close", "run resume",
             "task add", "task list", "task show", "task start", "task review", "task accept",
             "task reject", "task cancel", "task integrate", "task cleanup",

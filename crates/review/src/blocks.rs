@@ -11,6 +11,7 @@ use crate::pack::{attr, neutralise, redact, TierCaps};
 const MAX_CALLERS: usize = 5;
 const MAX_CALLEES: usize = 5;
 const MAX_SIMILAR: usize = 3;
+const MAX_TESTS: usize = 3;
 
 /// One changed function and what the graph says around it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -150,16 +151,26 @@ pub fn blocks(
             function.line,
             function.name
         );
+        let (tests, callers): (Vec<&GraphNode>, Vec<&GraphNode>) = function
+            .callers
+            .iter()
+            .partition(|node| domain::review::is_test_path(&node.path));
         for (label, nodes, max) in [
-            ("callers", &function.callers, MAX_CALLERS),
-            ("callees", &function.callees, MAX_CALLEES),
-            ("similar", &function.similar, MAX_SIMILAR),
+            ("callers", callers, MAX_CALLERS),
+            ("tests", tests, MAX_TESTS),
+            ("callees", function.callees.iter().collect(), MAX_CALLEES),
+            ("similar", function.similar.iter().collect(), MAX_SIMILAR),
         ] {
-            if nodes.is_empty() {
-                continue;
+            match nodes.len() {
+                0 => continue,
+                count if count > max => {
+                    let _ = writeln!(section, "{label} ({max} of {count}):");
+                }
+                _ => {
+                    let _ = writeln!(section, "{label}:");
+                }
             }
-            let _ = writeln!(section, "{label}:");
-            for node in nodes.iter().take(max) {
+            for node in nodes.into_iter().take(max) {
                 let _ = writeln!(section, "- {}", line(node));
             }
         }
@@ -168,9 +179,11 @@ pub fn blocks(
     if block("graph", nonce, caps.graph_bytes, graph, coverage, &mut pack) {
         let _ = write!(
             prompt,
-            "\n\n<graph-{nonce}> lists each changed function's callers, callees and similar \
-             functions from the project's codebase graph. Read the callers before judging a \
-             contract change. `forgectl review graph query --callers <function>` (also \
+            "\n\n<graph-{nonce}> lists each changed function's callers, the tests that call it, \
+             its callees and similar functions from the project's codebase graph; `(5 of 37)` \
+             means only the first 5 are listed. Read the callers before judging a contract \
+             change, and compare with the similar functions before calling a change \
+             inconsistent. `forgectl review graph query --callers <function>` (also \
              `--callees`, `--similar`) answers more from the same graph."
         );
     }

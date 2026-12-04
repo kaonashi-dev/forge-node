@@ -294,6 +294,7 @@ mod tests {
             }],
             error: None,
             refreshed_at: Some(sample_timestamp()),
+            project_id: Some(project_id),
         }
     }
 

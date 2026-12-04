@@ -201,6 +201,9 @@ pub struct PullRequestState {
     pub error: Option<String>,
     /// When this state was last refreshed.
     pub refreshed_at: Option<Timestamp>,
+    /// The project the listing was narrowed to; `None` asked about every project.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
 }
 
 #[cfg(test)]

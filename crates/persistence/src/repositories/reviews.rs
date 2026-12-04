@@ -157,7 +157,7 @@ pub fn insert_findings(
                 f.evidence,
                 f.suggestion,
                 lineage_tag(f.lineage),
-                f.hypothesis.map(domain::Hypothesis::name),
+                f.hypothesis.as_ref().map(domain::Hypothesis::name),
                 f.kb_ref,
                 f.reachability.as_ref().map(|reach| reach.kind.name()),
                 f.reachability.as_ref().map(|reach| reach.trigger.as_str()),
@@ -496,9 +496,7 @@ fn finding_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Finding, DbError>>
         suggestion: row.get(12)?,
         lineage: domain::Lineage::New,
         reaction: None,
-        hypothesis: hypothesis
-            .as_deref()
-            .and_then(domain::Hypothesis::from_name),
+        hypothesis: hypothesis.as_deref().map(domain::Hypothesis::named),
         kb_ref: row.get(15)?,
         reachability: None,
     };

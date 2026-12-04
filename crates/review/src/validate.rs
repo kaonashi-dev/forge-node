@@ -373,7 +373,9 @@ fn evidence_lines(nonblank: &[(u32, String)], evidence: &str) -> Vec<u32> {
         .collect()
 }
 
-fn overlaps(a: &Finding, b: &Finding) -> bool {
+/// Same path and category on overlapping lines, or the same general finding.
+#[must_use]
+pub fn overlaps(a: &Finding, b: &Finding) -> bool {
     if a.path != b.path || a.category != b.category {
         return false;
     }

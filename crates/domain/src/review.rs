@@ -150,13 +150,28 @@ pub struct Coverage {
     /// instructions) puts out of scope, as the reviewers were given it; at most 2 KiB.
     #[serde(default)]
     pub acknowledged_scope: Option<String>,
+    /// Where the pack's statement of what the change is for came from;
+    /// `None` when the change states nothing and the reviewers inferred it.
+    #[serde(default)]
+    pub intent: Option<IntentCoverage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntentCoverage {
+    /// Such as `pull request title`, `pull request description`, `3 commit message(s)`.
+    pub sources: Vec<String>,
+    pub bytes: u32,
+    /// Something stated was left out: a budget, a cap on commits or a cut body.
+    pub truncated: bool,
 }
 
 /// One reviewer's hypothesis and why the run hunts it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HypothesisChoice {
     pub hypothesis: Hypothesis,
-    /// [`HypothesisChoice::REQUESTED`], [`HypothesisChoice::DEFAULT_ORDER`], or the
+    /// [`HypothesisChoice::REQUESTED`], [`HypothesisChoice::STATED_INTENT`],
+    /// [`HypothesisChoice::GENERALIST`], [`HypothesisChoice::REPOSITORY`] (a specialist
+    /// the repository runs always), [`HypothesisChoice::DEFAULT_ORDER`], or the
     /// diff signals that chose it, such as `diff: cancel ×3, drop ×1`.
     pub reason: String,
 }
@@ -164,6 +179,9 @@ pub struct HypothesisChoice {
 impl HypothesisChoice {
     pub const REQUESTED: &'static str = "requested";
     pub const DEFAULT_ORDER: &'static str = "default order";
+    pub const STATED_INTENT: &'static str = "stated intent";
+    pub const GENERALIST: &'static str = "generalist";
+    pub const REPOSITORY: &'static str = "repository";
 }
 
 /// How a finding's defect is reached.
@@ -206,6 +224,23 @@ pub struct Reachability {
     pub trigger: String,
 }
 
+/// A test file by its path alone: a `tests`/`test`/`__tests__` directory, or a
+/// `_test.`, `.test.`, `.spec.` or `test_` file name. Inline test modules are not seen.
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.split('/').any(|part| {
+        part == "tests"
+            || part == "test"
+            || part == "__tests__"
+            || part == "tests.rs"
+            || part.contains("_test.")
+            || part.contains(".test.")
+            || part.contains(".spec.")
+            || part.starts_with("test_")
+    })
+}
+
 /// One hypothesis a run explored and how many of its findings stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Explored {
@@ -221,10 +256,10 @@ pub fn explored(coverage: &Coverage, findings: &[Finding]) -> Vec<Explored> {
         .hypotheses
         .iter()
         .map(|choice| Explored {
-            hypothesis: choice.hypothesis,
+            hypothesis: choice.hypothesis.clone(),
             reason: choice.reason.clone(),
             findings: standing(findings)
-                .filter(|finding| finding.hypothesis == Some(choice.hypothesis))
+                .filter(|finding| finding.hypothesis.as_ref() == Some(&choice.hypothesis))
                 .count(),
         })
         .collect()
@@ -492,10 +527,14 @@ pub struct ReviewRequest {
     pub options: crate::AgentLaunchOptions,
     #[serde(default)]
     pub reviewers: ReviewerOptions,
+    #[serde(default)]
+    pub profile_id: Option<crate::AgentProfileId>,
 }
 
-/// What one reviewer hunts for; serialized as its name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// What one reviewer hunts for; serialized as its name, so a name no build knows
+/// reads back as [`Hypothesis::Repository`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 #[non_exhaustive]
 pub enum Hypothesis {
     RaceCondition,
@@ -517,10 +556,15 @@ pub enum Hypothesis {
     MemoryDiskDrift,
     LifecycleCancelRetry,
     TransitionCleanup,
+    IntentGap,
+    /// The swarm's generalist: any defect in an enabled category, and every rule.
+    Correctness,
+    /// A specialist a repository defines in `.forge/review/reviewers/`.
+    Repository(String),
 }
 
 impl Hypothesis {
-    pub const ALL: [Hypothesis; 19] = [
+    pub const ALL: [Hypothesis; 21] = [
         Hypothesis::RaceCondition,
         Hypothesis::AuthBypass,
         Hypothesis::RetryNesting,
@@ -540,10 +584,12 @@ impl Hypothesis {
         Hypothesis::MemoryDiskDrift,
         Hypothesis::LifecycleCancelRetry,
         Hypothesis::TransitionCleanup,
+        Hypothesis::IntentGap,
+        Hypothesis::Correctness,
     ];
 
     #[must_use]
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::RaceCondition => "RaceCondition",
             Self::AuthBypass => "AuthBypass",
@@ -564,12 +610,49 @@ impl Hypothesis {
             Self::MemoryDiskDrift => "MemoryDiskDrift",
             Self::LifecycleCancelRetry => "LifecycleCancelRetry",
             Self::TransitionCleanup => "TransitionCleanup",
+            Self::IntentGap => "IntentGap",
+            Self::Correctness => "Correctness",
+            Self::Repository(name) => name.as_str(),
         }
     }
 
+    /// A built-in hypothesis by its name.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|h| h.name() == name)
+    }
+
+    /// The built-in named `name`, else a repository specialist of that name.
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        Self::from_name(name).unwrap_or_else(|| Self::Repository(name.to_owned()))
+    }
+
+    /// A repository specialist's name: an ASCII letter, then up to
+    /// [`MAX_HYPOTHESIS_NAME`] letters and digits in all, and no built-in's name.
+    #[must_use]
+    pub fn valid_repository_name(name: &str) -> bool {
+        name.len() <= MAX_HYPOTHESIS_NAME
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric())
+            && Self::from_name(name).is_none()
+    }
+}
+
+pub const MAX_HYPOTHESIS_NAME: usize = 40;
+
+impl From<String> for Hypothesis {
+    fn from(name: String) -> Self {
+        Self::from_name(&name).unwrap_or(Self::Repository(name))
+    }
+}
+
+impl From<Hypothesis> for String {
+    fn from(hypothesis: Hypothesis) -> Self {
+        match hypothesis {
+            Hypothesis::Repository(name) => name,
+            builtin => builtin.name().to_owned(),
+        }
     }
 }
 
@@ -664,6 +747,12 @@ pub struct ReviewSettings {
     /// The workspace's project's, derived from its feedback.
     #[serde(default)]
     pub suppressions: Vec<ReviewSuppression>,
+    /// `.forge/review/reviewers/`: the hypotheses this repository adds, by name.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+    /// The skills every review of this workspace names: the daemon's, then the repository's.
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

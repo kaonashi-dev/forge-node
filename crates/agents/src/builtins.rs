@@ -174,6 +174,7 @@ fn descriptor(
         structured_review: (id == "claude").then(|| StructuredReviewStyle {
             session_id_flag: "--session-id".into(),
             add_dir_flag: "--add-dir".into(),
+            skill_tool: Some("the Skill tool".into()),
         }),
         model: match id {
             "claude" | "cursor" => Some(FlagSpec {

@@ -32,7 +32,7 @@ impl Daemon {
     /// The daemon's `architecture.md` drawn again from `graph`; a person's
     /// entry beside it is left alone.
     pub(crate) fn refresh_architecture(&self, project: ProjectId, graph: &Graph) {
-        if !self.config.review.kb_enabled {
+        if !self.config().review.kb_enabled {
             return;
         }
         let files: Vec<(String, String)> = graph
@@ -73,7 +73,7 @@ impl Daemon {
     /// A completed run's patterns, deduplicated against the live ones and kept
     /// 90 days; those over the knowledge base's caps are not stored.
     pub(crate) fn remember_patterns(&self, project: ProjectId, patterns: &[String]) {
-        if patterns.is_empty() || !self.config.review.kb_enabled {
+        if patterns.is_empty() || !self.config().review.kb_enabled {
             return;
         }
         let redacted: Vec<String> = patterns.iter().map(|p| review::redact(p).0).collect();

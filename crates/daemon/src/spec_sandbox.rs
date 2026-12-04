@@ -46,7 +46,7 @@ impl Daemon {
             run_dir: canonical(checkout),
             cache_dir: canonical(checks_dir),
             tmp_dir: canonical(&std::env::temp_dir()),
-            extra_writes: write_paths(&self.config.spec_runs.check_write_paths, home.as_deref()),
+            extra_writes: write_paths(&self.config().spec_runs.check_write_paths, home.as_deref()),
             denied_reads,
             network: !offline,
             socket,

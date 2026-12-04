@@ -2011,6 +2011,7 @@ fn start_forge_review(daemon: &Arc<Daemon>, run: &SpecRunView) {
         None,
         None,
         None,
+        None,
         approved_scope(daemon, run),
         domain::AgentLaunchOptions::default(),
         domain::ReviewerOptions {

@@ -30,6 +30,14 @@ Three pieces own it, in that order:
    2-second grace, so one stuck on a permission prompt does not hold a slot. A
    run whose reviewer never answers fails at `[review] timeout_secs` (at most
    24 h). However the run ends, its reviewer session is stopped and closed.
+   The pack lives in `<forge home>/review-packs/<run>` and reaches the
+   reviewer as `--add-dir`; a provider that asks to trust a directory it
+   has not seen asks once for that root, and the root itself survives the
+   startup sweep (only its contents go) so that answer keeps covering every
+   later pack. Settings › Agents › Forge Review packs offers
+   `TrustReviewPacks`, which opens the reviewer per account in that root so
+   the person answers the provider's own question there; Forge never writes
+   the provider's configuration.
 4. Parse the last assistant message for the `forge.review/v1` JSON object, then
    validate it. The full diff, the pack and the reviewer's transcript are never
    stored; a finding keeps only its capped evidence and suggestion.
@@ -103,7 +111,14 @@ the listing reads (`origin`, or the only one), in one `run_git_network` fetch:
 `refs/pull/<n>/head` into `refs/forge/review/<n>/<run>/head` and `base` (the
 cached pull request's base, else the remote's `HEAD`) into
 `refs/forge/review/<n>/<run>/base`, with an empty `--refmap` so the remote's
-own refspec updates no remote-tracking ref. Each run has its own refs, and they
+own refspec updates no remote-tracking ref. When git fails there and the
+remote's host is `github.com` or a configured enterprise host, the same fetch is
+tried once more from `https://<host>/<owner>/<repo>.git` with `gh auth
+git-credential` as the only credential helper: the daemon's `ssh` runs in batch
+mode and cannot ask for a passphrase, and `gh` is already signed in. The empty
+`credential.helper=` before it keeps a system helper such as `osxkeychain` from
+storing `gh`'s token. A timeout is not retried. The failure names both attempts
+in git's own words, without the refspecs. Each run has its own refs, and they
 are deleted when it ends. It diffs their merge base to that head. The pack says the working directory is not the
 head and that head files read with `git show <head>:<path>`; validation reads
 them from the object store the same way, capped like a working-tree read. The
@@ -191,12 +206,12 @@ The prompt points at a temporary `pack.md`, under `<forge home>/review-packs/<ru
 (directories `0700`, the file `0600`, never beside a configurable worktrees
 root). It is removed when the run ends, and the whole `review-packs` directory
 at daemon startup. The answer is read from the reviewer's transcript. The pack
-carries `<project_context-N>`, the in-scope `<rules-N>`, `<commits-N>` and
-redacted `<diff-N>` blocks, where `N` is a random nonce per run, and the prompt
-names the same tags. Inside data, any opening or closing tag of the four, in
-any case or spacing, has its `<` escaped, and a `path` attribute escapes `&`,
-quotes, angle brackets and control characters. Commit subjects are redacted
-and neutralised like the diff.
+carries `<project_context-N>`, the in-scope `<rules-N>`, `<intent-N>`,
+`<commits-N>` and redacted `<diff-N>` blocks, where `N` is a random nonce per
+run, and the prompt names the same tags. Inside data, any opening or closing tag
+of a block, in any case or spacing, has its `<` escaped, and a `path` attribute
+escapes `&`, quotes, angle brackets and control characters. Commit subjects are
+redacted and neutralised like the diff.
 
 | Tier | Files | Diff bytes | `<graph>` | `<kb>` | `<cross-repo>` | `<runtime>` |
 |------|-------|-----------|-----------|--------|----------------|-------------|
@@ -224,11 +239,74 @@ Google API and npm tokens, JWTs, PEM private keys, the password in
 `scheme://user:pass@`, and quoted `secret`/`token`/`password` values) are
 replaced with `«redacted»` before a line reaches the pack.
 
+### Intent
+
+`<intent-N>` is what the change says it is for, built by `review::intent::build`.
+Its sources sit outside the agent that wrote the code: a pull request's title and
+description from the pull-request cache, and the messages of the reviewed
+range's non-merge commits, bodies included (`git_service::commit_messages`, the
+newest `MAX_MESSAGE_COMMITS` with each body cut at `MAX_MESSAGE_BODY_BYTES`, and
+older ones reported rather than read; a newest body past the output budget keeps
+its commit, clipped). A pull-request review reads the reviewed pull request; a
+working-tree review reads the one open pull request the cached listing shows for
+the checkout's branch in the same project, if exactly one does, without asking
+the network. Never an agent's transcript or the prompts it was sent, so the
+review stays independent of the session it judges. An orchestration task's
+description and an issue chosen at review time are not sources yet. Trailers
+(`Co-authored-by:`, `Signed-off-by:` and the like, any case),
+`fixup!`/`squash!`/`amend!` commits and repeated messages are dropped; every
+source, subjects included, is bounded before it is cleaned. The block is
+redacted and escaped like the diff and cut on a line at
+`review::MAX_INTENT_BYTES`; `Coverage::intent` names its sources and whether
+anything was cut. With nothing stated the block says only that no intent was
+available, and the coverage notes say why: no base branch, commit messages that
+could not be read, or a `no stated intent` note when every source was empty or
+dropped.
+
+The prompt validates before it hunts (`review::role_prompt`, step 3): the
+reviewer lists the behaviours the intent claims, traces each through every layer
+it crosses, and reports one that is missing, partial or different as a `logic`
+finding, P1 unless minor. Later commit messages and the pull request's
+description supersede earlier commits, so a withdrawn or replaced behaviour is
+not a gap; an intent that names no concrete behaviour ("wip", "fix") is treated
+as none. A gap is anchored on a changed line where the claimed behaviour enters
+the change (the new field, flag, handler or call), with `evidence` from that
+line and the untouched layer named in `body`, because validation drops a
+finding off the diff; a claim with no changed line to anchor on goes in the
+summary instead. Verification keeps a claimed behaviour even when its defect
+predates the change: a fix that does not fix is a finding. Only then does the
+reviewer hunt defects the change introduces in the code it touches, and its
+summary opens by judging the implementation against the intent. With `logic`
+disabled, the reviewer lists the claims without tracing or judging them, and
+reports a gap only in an enabled category or against a rule.
+
+In a parallel run, `IntentGap` takes the first reviewer when there is a stated
+intent and `logic` is enabled (`review_hypotheses::audits_intent`); it audits
+the claims, skips the hunt, and is the only reviewer whose summary judges the
+intent. Every other reviewer reads the intent only to find the code paths that
+carry it; a specialist reports a missing behaviour only when its own hypothesis
+is why, and opens its summary with that hypothesis' result. Without an
+`IntentGap` reviewer, the `Correctness` reviewer (below) validates the intent
+the way a single reviewer does.
+
 ## Repository files (`.forge/review/`)
 
 The files are read from the workspace root, each inside the checkout and each
 within its own byte cap. A bad file is a coverage note, never a refusal: the
 review still runs with the layers it could read.
+
+A workspace review whose change edits `.forge/review/` (tracked, staged,
+unstaged or a new untracked file, against the review's base:
+`git_service::changed_paths`) reads these files from that base commit instead,
+from the object store (`git_service::tree_entries` and `read_blobs`), with a
+coverage note naming what changed. A change never configures its own review: an
+agent cannot widen `[ignore] paths`, turn a category off or soften `prompt.md`
+for the run that judges it. A base without the directory gives the defaults, and
+a base that cannot be read falls back to the checkout with a note.
+`GetReviewConfig` still answers from the working tree, which is what a person
+edits; commit a configuration change for a review to use it. The checkout's
+`.claude/skills/` and `CLAUDE.md` are the provider's to load, not Forge's, so a
+change to them is not covered.
 
 | Path | Cap | Purpose |
 |------|-----|---------|
@@ -237,6 +315,7 @@ review still runs with the layers it could read.
 | `context.md` | context budget | project background, like `prompt.md` but data rather than instructions |
 | `rules/*.md` | 100 files | the project's rules |
 | `presets/*.toml` | 50 files | presets that replace or extend the built-ins |
+| `reviewers/*.md` | 16 files | the repository's own reviewers for a parallel run (below) |
 
 `config.toml` (all keys optional):
 
@@ -247,6 +326,7 @@ default_tier = "auto"           # auto | quick | standard | deep
 strictness = "normal"           # relajado | normal | estricto
 max_findings = 40               # 1..=200
 min_confidence = 0.5            # 0.0..=1.0
+skills = ["acme:review-standards"] # loaded by name; see Skills below
 [context]
 project_docs = true             # AGENTS.md and CLAUDE.md, before `include`
 include = ["docs/domain.md"]
@@ -296,6 +376,7 @@ detail = "Correctness, missing tests, and anything that would block a merge."
 tier = "quick"
 rules = ["*"]                   # or the ids it applies
 instructions = "Read the caller before judging the change."
+skills = ["acme:payments-review"] # added to the config's
 [categories]
 style = false
 ```
@@ -303,6 +384,70 @@ style = false
 The built-ins are `standard`, `deep` (the deep tier), `security` (security only) and
 `custom`, which needs instructions from the run or from a repository preset
 that redefines it.
+
+### Instruction layers
+
+`[review] instructions`, `prompt.md`, the preset's `instructions` and the run's
+own reach every reviewer, in that order, under `## Additional instructions`
+(`review::role_prompt`). The section opens by saying what they may change: what
+to look for and how to judge it. They never lift step 2 (read-only) or change
+the answer step 6 asks for, because a layer that asked for a Markdown report or
+a test run would leave Forge with no review to validate. The steps themselves
+are fixed in `crates/review`; what a team adds is always one of these layers, a
+rule, a skill or a repository reviewer.
+
+### Skills
+
+A review can name agent skills, such as an organisation's review standards
+shipped as a Claude Code plugin. `[review] skills` (the daemon's, for every
+repository), `skills` in `config.toml` and a preset's `skills` add to each other
+in that order, each name once, at most `review::MAX_SKILLS` (8); what the cap
+leaves out is a note. A name is ASCII letters, digits, `-`, `_`, `.` and `:`
+(`acme:review-standards`), checked by `review::valid_skill_name`.
+
+Forge never reads a skill: the reviewer loads it by name. Step 1 of every
+reviewer's prompt names them and the way the provider loads one, from its
+descriptor's `StructuredReviewStyle::skill_tool` (`the Skill tool` for Claude
+Code), and says that steps 2 and 6 win over a skill that asks for an edit, a
+command or another answer. A provider that declares no `skill_tool` gets none,
+with a note naming what was left out. The reviewer runs as the user's own
+account in the checkout, so it finds the skills that account and project have
+installed; one it does not have is not an error Forge can see in advance.
+What it can see afterwards is the transcript: once a reviewer answers,
+`agents::history::loaded_skills` reads its `Skill` tool calls, and each named
+skill it did not load is a coverage note (`review skills: the Payments reviewer
+did not load acme:review-standards`); a plugin's skill loaded by its bare name
+counts. The run notes the skills it named (`review skills: …`), and
+`GetReviewConfig` lists the configured ones.
+
+### Repository reviewers
+
+`.forge/review/reviewers/*.md` adds hypotheses to the parallel swarm, hunted like
+the built-in ones (`review::Specialist`, parsed by `review::parse_specialists`):
+
+```markdown
+---
+name: Payments
+signals: ["refund", "charge"]
+keywords: ["billing"]
+always: false
+enabled: true
+---
+Look for a charge that can be applied twice: a retried request, a replayed
+webhook, an idempotency key checked after the write.
+```
+
+`name` is letters and digits, starting with a letter, and not a built-in
+hypothesis' name. `signals` are identifier words of the diff that choose the
+reviewer, scored like a built-in's; `keywords` are words of a path or patch
+that put a file in its slice (none: every file). `always: true` gives it a
+reviewer on every run, right after `Correctness`. The body (at most 4 096 bytes) is the reviewer's instruction, under `## Your
+hypothesis: <name>` and followed by a line saying the repository defines it and
+it never lifts step 2 or changes step 6. At most 32 `signals` and 32 `keywords`.
+A finding's `hypothesis` is the reviewer's name: `domain::Hypothesis::Repository`
+serializes as the name, and a stored name no build knows reads back as one.
+`--hypothesis Payments` asks for it by name; a name no file defines is
+`InvalidRequest` that lists the repository's reviewers.
 
 ## Forge Review v2
 
@@ -350,9 +495,13 @@ file), so its hunks meet the head's functions; neither the checkout nor the
 stored graph changes. The same batched read serves validation and the diagrams.
 
 `<graph-N>` lists, for each function a new-side hunk touches, up to 5 callers,
-5 callees and 3 similar functions (same-kind functions whose callee sets have a
-Jaccard index of at least 0.5), one `path:line kind name` line each. The prompt
-names it and `forgectl review graph query`.
+3 callers in test files (`domain::review::is_test_path`), 5 callees and 3
+similar functions (functions whose sets of project-defined callees have a
+Jaccard index of at least 0.5; an external call such as `clone` is shared by
+too much to count), one `path:line kind name` line each, and `(5 of 37)` when a
+cap hides the rest. Each is asked of that function's node, not of its name, so
+one `new` does not list the callers of every other `new`. The prompt names it
+and `forgectl review graph query`, which does ask by name.
 
 ### Parallel reviewers and `forge.review/v2`
 
@@ -370,26 +519,44 @@ never counts as `lock` and `pendingReads` counts as `pending` (`cancel`, `abort`
 `retry`, `Drop`, `flag`, `AtomicBool` point at `LifecycleCancelRetry`; `cache`,
 `persist`, `restart`, `migration`, `incremental` at `MemoryDiskDrift`;
 `reconnect`, `pending`, `generation`, `limit`, `cap` at `TransitionCleanup`;
-`symlink`, `rename`, `create`, `write`, `toml` at `UntrustedRepoInput`; `lock`,
+`symlink`, `canonicalize`, `toml`, `gitattributes` at `UntrustedRepoInput`; `lock`,
 `Mutex`, `thread`, `spawn` at `RaceCondition`; `auth`, `token`, `permission` at
-`AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`). Those scoring at
-least 2 take the reviewers, highest first, a tie going to the order below; the
-rest come from that order: `AuthBypass`, `BrokenContract`, `ErrorSwallow`,
-`RaceCondition`, `UntrustedRepoInput`, `LifecycleCancelRetry`, `MemoryDiskDrift`,
-`TransitionCleanup`, `NPlusOneQuery`, `MissingValidation`, then `RetryNesting`,
-`DefaultMismatch`, `ResourceLeak`, `DeadCode`, `InconsistentPattern`,
-`CrossLayerMismatch`, `MissingTest`, `MigrationGap`, `ConfigDrift`. Requested
-hypotheses are taken as given. The run records each choice and its reason
-(`requested`, `default order`, or `diff: cancel ×3, drop ×1`) in
+`AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`; a repository
+reviewer's own `signals`). The first reviewers are `IntentGap` (only with a
+stated intent and `logic` enabled), `Correctness` (always), then the repository
+reviewers marked `always`. Those scoring at least 2, with at least two distinct
+signal words for a built-in (one word repeated, `create` ×30 in a CRUD change,
+says what the code is about, not that the hypothesis applies; a repository
+reviewer's own signals need only one), take the next ones, highest first, a tie going to a repository reviewer (in file order) and then to the
+order below; the rest come from that order: `IntentGap`, `Correctness`,
+`BrokenContract`, `CrossLayerMismatch`, `MissingTest`,
+`ErrorSwallow`, `MissingValidation`, `LifecycleCancelRetry`, `TransitionCleanup`,
+`MemoryDiskDrift`, then `ResourceLeak`, `DefaultMismatch`, `ConfigDrift`,
+`InconsistentPattern`, `DeadCode`, `NPlusOneQuery`, and last the narrow classes
+`RaceCondition`, `UntrustedRepoInput`, `MigrationGap`, `RetryNesting`,
+`AuthBypass`, which only their signals bring in. A repository reviewer is never
+in that order: `always`, its signals or a request bring it in. Requested hypotheses are taken
+as given, so a run that names its hypotheses has no generalist unless it names
+`Correctness`. The run records each choice and its reason (`requested`,
+`stated intent`, `generalist`, `repository`, `default order`, or `diff: cancel ×3, drop ×1`) in
 `Coverage::hypotheses`, so the report can say what was explored and what found
 nothing. The pack is written once; each agent also reads
 `slice-<Hypothesis>.md` beside it, naming the files whose path or patch matches
 its keywords (every file when none does) and its instruction.
 
+`Correctness` is the swarm's generalist: the single reviewer's hunt over every
+enabled category, so a defect no specialist is named for still has a reviewer,
+and the owner of the rules. It reports what it finds even when a specialist's
+hypothesis covers it. With it in the swarm, a specialist reports only what fits
+its hypothesis; without it, a specialist also reports a rule it sees broken.
+
 Each agent's answer is validated on its own, with the v1 rejection rule: a
 rejected, silent or timed-out agent is a `hypothesis_uncovered` coverage note,
 and an agent with nothing a `hypothesis discarded` note. The union is
-deduplicated by fingerprint (the more severe wins, then the one with a rule),
+deduplicated by fingerprint, and by overlap the way one answer is (same path and
+category on overlapping lines), so the generalist and a specialist quoting
+different lines of one defect leave one finding (the more severe wins, then the
+one with a rule),
 `max_findings` applies once, and each kept finding carries its `hypothesis`. A
 run fails only when every agent failed. Cancel stops every agent.
 `[review] max_parallel_reviews` (2) bounds the review workers alive daemon-wide, a
@@ -565,6 +732,7 @@ knowledge base's size.
 | `timeout_secs` | `900` | a run with no answer by then fails and its session is stopped; capped at 24 h |
 | `model`, `effort` | unset | the provider's own default; a run may override both |
 | `instructions` | empty | added before every repository's `prompt.md`; over 4 096 bytes is ignored with a note |
+| `skills` | `[]` | skills every reviewer loads by name, before a repository's and a preset's ([Skills](#skills)) |
 | `reviewers` | `3` | agents per review, clamped to 1..=8; `1` is the single v1 reviewer |
 | `max_parallel_reviews` | `2` | review workers alive daemon-wide |
 | `kb_enabled` | `true` | the knowledge base: refreshed, learned and packed |
@@ -576,7 +744,7 @@ knowledge base's size.
 
 A reviewer is a `read_only` launch with the structured-review flag, which runs
 outside the provider's own read-only mode: its prompt forbids writes. Claude gets `--session-id` with a UUID Forge minted (so
-the transcript is findable) and `--add-dir` for the pack. A provider without that
+the transcript is findable) and `--add-dir` for the pack. A run may name one of the provider's profiles (`StartReview::profile_id`; the review sentence's agent picker lists each account): every reviewer runs as it, the answer is read from that account's transcripts, the run notes `reviewer: claude · <profile>`, and the fix loop's next review keeps it. A provider without that
 capability is refused, never downgraded to one that can write —
 [agents.md](./agents.md). Every key with its default:
 [config.example.toml](./config.example.toml).
@@ -589,7 +757,7 @@ capability is refused, never downgraded to one that can write —
   hypothesis explored with its reason and `found` or `explored, no findings`, and
   the `acknowledged_scope`; each finding carries its `reachability`),
   `status`, `cancel` (the MCP `review_start` tool takes `pr`, `reviewers` and
-  `hypotheses`); `rules check` prints the repository's presets and rules (exit 1
+  `hypotheses`); `rules check` prints the repository's presets, rules, reviewers and skills (exit 1
   on an invalid file); `bench [--reviewers N]` replays a corpus of
   reintroduced bugs. `graph rebuild [--full]`, `graph query --callers|--callees|
   --similar <fn>` (`--path <a> <b>`, `--imports <file>`, `--external-calls

@@ -321,6 +321,22 @@ fn forge_review_button(k: &Kit, pr: &PullRequest, key: &'static str) -> El {
         .key(key)
 }
 
+fn merge_button(k: &Kit, pr: &PullRequest) -> El {
+    let shown = pr.clone();
+    Button::new("Merge…")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .disabled(pr.is_draft)
+        .help(if pr.is_draft {
+            "A draft is marked ready on the host before it can be merged"
+        } else {
+            "Merge on the host with a message drafted from this pull request"
+        })
+        .on_press(move |s: &mut AppState| s.open_merge(&shown))
+        .build(k)
+        .key("pr-detail-merge")
+}
+
 fn rail(k: &Kit, pr: &PullRequest) -> El {
     col()
         .key("pr-detail-rail")
@@ -367,13 +383,19 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     let Some(key) = s.workbench.pr_detail.as_deref() else {
         return empty(k, "Pull request not found in the last read.");
     };
-    let Some(pr) = s.store.as_ref().and_then(|store| {
+    let listed = s.store.as_ref().and_then(|store| {
         store
             .pull_requests
             .pull_requests
             .iter()
             .find(|pr| crate::pr_filters::key(pr) == key)
-    }) else {
+    });
+    let held = s
+        .workbench
+        .pr_detail_held
+        .as_ref()
+        .filter(|pr| crate::pr_filters::key(pr) == key);
+    let Some(pr) = listed.or(held) else {
         return empty(k, "Pull request not found in the last read.");
     };
     let (state, state_tone) = state_chip(pr);
@@ -500,6 +522,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 ))
                 .child(show_me_button(k, pr, "pr-detail-show-me-main"))
                 .child(forge_review_button(k, pr, "pr-detail-forge-review-main"))
+                .child(merge_button(k, pr))
                 .child(
                     text(format!(
                         "{} · opened {}",

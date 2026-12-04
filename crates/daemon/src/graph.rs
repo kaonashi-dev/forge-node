@@ -172,7 +172,6 @@ impl Daemon {
         &self,
         workspace_root: &Path,
         repos: &[String],
-        graph: &Graph,
         functions: &[review::GraphFunction],
         notes: &mut Vec<String>,
     ) -> Vec<String> {
@@ -195,11 +194,10 @@ impl Daemon {
                 None => notes.push(format!("cross-repo repo '{repo}' has no graph")),
             }
         }
-        let index = graph.index();
         let mut lines = Vec::new();
         let mut seen = HashSet::new();
         for function in functions {
-            for callee in index.callees(&function.name) {
+            for callee in &function.callees {
                 if callee.kind != domain::NodeKind::ExternalCall
                     || !seen.insert(callee.name.clone())
                 {
@@ -665,9 +663,9 @@ pub(crate) fn changed_functions(
                     path: function.path.clone(),
                     line: function.line,
                     name: function.name.clone(),
-                    callers: wire(index.callers(&function.name)),
-                    callees: wire(index.callees(&function.name)),
-                    similar: wire(index.similar(&function.name)),
+                    callers: wire(index.callers_of(&function.id)),
+                    callees: wire(index.callees_of(&function.id)),
+                    similar: wire(index.similar_to(&function.id)),
                 });
             }
         }

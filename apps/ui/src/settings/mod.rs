@@ -1,7 +1,7 @@
 //! Settings as sections: while it is open the sidebar lists them, and the
 //! centre shows one under a page header.
 
-mod agents;
+pub mod agents;
 pub mod config;
 mod general;
 mod keyboard;

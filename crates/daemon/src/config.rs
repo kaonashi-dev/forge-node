@@ -358,6 +358,8 @@ pub struct ReviewConfig {
     pub effort: Option<String>,
     /// Added to every repository's review, before `.forge/review/prompt.md`.
     pub instructions: String,
+    /// Skills every reviewer loads by name, before a repository's and a preset's.
+    pub skills: Vec<String>,
     /// Agents per review, each hunting one hypothesis; `1` is the single
     /// reviewer. Clamped to `1..=8`; a run may ask for another size.
     pub reviewers: u8,
@@ -394,6 +396,7 @@ impl Default for ReviewConfig {
             model: None,
             effort: None,
             instructions: String::new(),
+            skills: Vec::new(),
             reviewers: 3,
             max_parallel_reviews: 2,
             kb_enabled: true,
@@ -743,6 +746,107 @@ fn opt_secs(secs: u64) -> Option<std::time::Duration> {
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
+/// What the daemon reads once while it starts (a thread, a manager, the ledger's
+/// limits, the startup purge, a resolved path), as dotted keys or whole sections.
+const RESTART_KEYS: [&str; 14] = [
+    "daemon",
+    "definitions",
+    "lsp",
+    "github.refresh_secs",
+    "sessions.shell",
+    "sessions.persist_history",
+    "worktrees.root",
+    "orchestration.enabled",
+    "orchestration.mcp",
+    "orchestration.max_active_attempts_per_run",
+    "orchestration.max_tasks_per_run",
+    "orchestration.max_run_depth",
+    "orchestration.max_attempts_per_task",
+    "orchestration.stall_after_secs",
+];
+
+fn needs_restart(key: &str) -> bool {
+    RESTART_KEYS.iter().any(|restart| {
+        key == *restart
+            || key
+                .strip_prefix(restart)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// A configuration re-read while the daemon runs.
+#[derive(Debug)]
+pub struct Reload {
+    /// `next` with every key in [`RESTART_KEYS`] kept at its running value.
+    pub config: Config,
+    /// Every dotted key whose value differs, sorted.
+    pub changed: Vec<String>,
+    /// The changed keys that take effect only after a restart.
+    pub restart_required: Vec<String>,
+}
+
+/// Compare `next` with the running `current`.
+///
+/// # Errors
+/// Only if a configuration fails to round-trip through JSON, which a valid one does not.
+pub fn reload(current: &Config, next: Config) -> Result<Reload, String> {
+    let running = serde_json::to_value(current).map_err(|error| error.to_string())?;
+    let mut wanted = serde_json::to_value(next).map_err(|error| error.to_string())?;
+    let mut before = std::collections::BTreeMap::new();
+    let mut after = std::collections::BTreeMap::new();
+    flatten("", &running, &mut before);
+    flatten("", &wanted, &mut after);
+    let mut changed: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| before.get(*key) != after.get(*key))
+        .cloned()
+        .collect();
+    changed.sort();
+    changed.dedup();
+    let restart_required: Vec<String> = changed
+        .iter()
+        .filter(|key| needs_restart(key))
+        .cloned()
+        .collect();
+    for key in RESTART_KEYS {
+        let pointer = format!("/{}", key.replace('.', "/"));
+        if let (Some(slot), Some(value)) = (wanted.pointer_mut(&pointer), running.pointer(&pointer))
+        {
+            *slot = value.clone();
+        }
+    }
+    let config = serde_json::from_value(wanted).map_err(|error| error.to_string())?;
+    Ok(Reload {
+        config,
+        changed,
+        restart_required,
+    })
+}
+
+/// Every leaf of `value` by its dotted key; a list is one leaf.
+fn flatten(
+    prefix: &str,
+    value: &serde_json::Value,
+    out: &mut std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    match value.as_object() {
+        Some(fields) => {
+            for (name, field) in fields {
+                let key = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                flatten(&key, field, out);
+            }
+        }
+        None => {
+            out.insert(prefix.to_owned(), value.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,5 +1127,38 @@ mod tests {
             toml::from_str::<Config>(&default).unwrap(),
             Config::default()
         );
+    }
+
+    #[test]
+    fn a_reload_applies_what_is_read_per_use_and_names_what_waits_for_a_restart() {
+        let running = Config::default();
+        let next: Config = toml::from_str(
+            "[orchestration]\ncross_profile = \"off\"\nmcp = false\n[review]\nreviewers = 5\n[lsp]\nenabled = true\n",
+        )
+        .unwrap();
+        let reloaded = reload(&running, next).unwrap();
+        assert_eq!(
+            reloaded.changed,
+            [
+                "lsp.enabled",
+                "orchestration.cross_profile",
+                "orchestration.mcp",
+                "review.reviewers"
+            ]
+        );
+        assert_eq!(
+            reloaded.restart_required,
+            ["lsp.enabled", "orchestration.mcp"]
+        );
+        assert_eq!(reloaded.config.orchestration.cross_profile, "off");
+        assert_eq!(reloaded.config.review.reviewers, 5);
+        assert!(
+            !reloaded.config.lsp.enabled && reloaded.config.orchestration.mcp,
+            "a key read only at startup keeps its running value"
+        );
+
+        let same = reload(&running, Config::default()).unwrap();
+        assert!(same.changed.is_empty() && same.restart_required.is_empty());
+        assert_eq!(same.config, running);
     }
 }
