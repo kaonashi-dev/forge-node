@@ -1669,6 +1669,113 @@ fn a_pull_request_with_an_invalid_base_is_refused() {
     }
 }
 
+/// A [`pull_request_checkout`] whose `origin` is a GitHub SSH URL git refuses
+/// to dial, so every fetch stays on this machine.
+fn pull_request_behind_ssh() -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let (origin, checkout, head) = pull_request_checkout();
+    git(
+        checkout.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:Acme/Forge.git",
+        ],
+    );
+    git(checkout.path(), &["config", "protocol.ssh.allow", "never"]);
+    (origin, checkout, head)
+}
+
+fn boot_with_fake_gh(harness: &common::Harness) -> common::TestDaemon {
+    let gh = common::write_executable(harness.root(), "fake-gh", "#!/bin/sh\nexit 1\n");
+    boot_configured(harness, |config| {
+        config.github.executable = gh.to_string_lossy().into_owned();
+    })
+}
+
+#[test]
+fn a_pull_request_the_remote_cannot_serve_is_fetched_with_ghs_login() {
+    let harness = common::Harness::new();
+    install_reviewer(&harness, &answer(&[]), Reviewer::Answers);
+    let (origin, checkout, pr_head) = pull_request_behind_ssh();
+    // Stands in for github.com: the fallback's URL is rewritten to the bare origin.
+    let bare = format!("file://{}", origin.path().join("origin.git").display());
+    git(
+        checkout.path(),
+        &[
+            "config",
+            &format!("url.{bare}.insteadOf"),
+            "https://github.com/Acme/Forge.git",
+        ],
+    );
+    let daemon = boot_with_fake_gh(&harness);
+    let client = daemon.connect("scenario-review");
+    let events = client.events();
+    let workspace = workspace_at(&client, checkout.path());
+
+    let review_id = review_to_completion(
+        &harness,
+        &client,
+        &events,
+        ReviewTarget::PullRequest {
+            workspace_id: workspace,
+            number: 1,
+            base: Some("main".into()),
+        },
+    );
+    let (run, _) = get(&client, review_id);
+    assert_eq!(run.head_oid, pr_head);
+    assert_eq!(run.coverage.included, ["pr.rs"]);
+}
+
+#[test]
+fn a_pull_request_no_transport_can_fetch_fails_the_review_in_gits_words() {
+    let harness = common::Harness::new();
+    install_reviewer(&harness, "", Reviewer::Silent);
+    let (_origin, checkout, _) = pull_request_behind_ssh();
+    git(
+        checkout.path(),
+        &["config", "protocol.https.allow", "never"],
+    );
+    let daemon = boot_with_fake_gh(&harness);
+    let client = daemon.connect("scenario-review");
+    let events = client.events();
+    let workspace = workspace_at(&client, checkout.path());
+
+    let review_id = match client.request(Request::StartReview {
+        target: ReviewTarget::PullRequest {
+            workspace_id: workspace,
+            number: 1,
+            base: Some("main".into()),
+        },
+        tier: None,
+        provider: None,
+        preset: None,
+        instructions: None,
+        model: None,
+        effort: None,
+        profile_id: None,
+        reviewers: domain::ReviewerOptions::default(),
+    }) {
+        Ok(Response::ReviewStarted { review_id }) => review_id,
+        other => panic!("expected ReviewStarted, got {other:?}"),
+    };
+    let failed = wait_run(&events, review_id, |run| run.status.is_finished());
+    assert_eq!(failed.status, ReviewStatus::Failed);
+    let error = failed.error.unwrap_or_default();
+    assert!(
+        error.starts_with(
+            "could not fetch pull request #1 from origin: fatal: transport 'ssh' not allowed\n"
+        ),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("nor over HTTPS with gh's login: fatal: transport 'https' not allowed"),
+        "{error}"
+    );
+    assert!(!error.contains("refs/forge"), "no argv: {error}");
+}
+
 fn review_diff(client: &client::Client, review_id: ReviewId) -> domain::WorkspaceDiff {
     match client.request(Request::GetReviewDiff { review_id }) {
         Ok(Response::WorkspaceDiff(diff)) => diff,

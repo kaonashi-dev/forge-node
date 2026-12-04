@@ -8,7 +8,7 @@ use git_service::{
     commit_range_diff, commits_between, create, current_branch, default_remote,
     delete_pull_request_refs, discover_root, fetch, fetch_pull_request, has_remote, ignored_paths,
     list_branches, list_refs, list_remotes, list_worktrees, precheck_remove, prune, remove,
-    snapshot_tree, status, working_tree_diff, Force, GitError,
+    snapshot_tree, status, working_tree_diff, Force, GitError, PullRequestSource,
 };
 use std::path::Path;
 use tempfile::{tempdir, TempDir};
@@ -691,8 +691,15 @@ fn a_pull_request_head_is_fetched_into_a_private_ref() {
         .success());
 
     let timeout = std::time::Duration::from_secs(30);
-    let fetched = fetch_pull_request(checkout.path(), "origin", 1, "r1", Some("main"), timeout)
-        .expect("test setup");
+    let fetched = fetch_pull_request(
+        checkout.path(),
+        PullRequestSource::Remote("origin"),
+        1,
+        "r1",
+        Some("main"),
+        timeout,
+    )
+    .expect("test setup");
     assert_eq!(fetched.head, head);
     assert_eq!(rev(checkout.path(), "refs/forge/review/1/r1/head"), head);
     assert_eq!(
@@ -708,8 +715,15 @@ fn a_pull_request_head_is_fetched_into_a_private_ref() {
     assert_eq!(count, 1);
     assert_eq!(commits[0].subject, "pr");
 
-    let defaulted =
-        fetch_pull_request(checkout.path(), "origin", 1, "r2", None, timeout).expect("test setup");
+    let defaulted = fetch_pull_request(
+        checkout.path(),
+        PullRequestSource::Remote("origin"),
+        1,
+        "r2",
+        None,
+        timeout,
+    )
+    .expect("test setup");
     assert_eq!(
         defaulted.base, fetched.base,
         "no base is the remote's HEAD, read from the remote"
@@ -720,10 +734,56 @@ fn a_pull_request_head_is_fetched_into_a_private_ref() {
         ("--upload-pack=x", None),
     ] {
         assert!(matches!(
-            fetch_pull_request(checkout.path(), remote, 1, "r3", base, timeout),
+            fetch_pull_request(
+                checkout.path(),
+                PullRequestSource::Remote(remote),
+                1,
+                "r3",
+                base,
+                timeout
+            ),
             Err(GitError::InvalidBranchName { .. })
         ));
     }
+}
+
+#[test]
+fn a_pull_request_is_fetched_by_url_when_the_remote_cannot_be_reached() {
+    require_git!();
+    let (origin, checkout, head) = origin_with_pull_request();
+    setup(
+        checkout.path(),
+        &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+    );
+    let timeout = std::time::Duration::from_secs(30);
+    assert!(matches!(
+        fetch_pull_request(
+            checkout.path(),
+            PullRequestSource::Remote("origin"),
+            1,
+            "r1",
+            Some("main"),
+            timeout
+        ),
+        Err(GitError::CommandFailed { .. })
+    ));
+
+    // `file://` asks for no credential, so the helper never runs `gh`.
+    let url = format!("file://{}", origin.path().join("origin.git").display());
+    let fetched = fetch_pull_request(
+        checkout.path(),
+        PullRequestSource::GhLogin {
+            url: &url,
+            gh: Path::new("/nonexistent/gh"),
+        },
+        1,
+        "r1",
+        Some("main"),
+        timeout,
+    )
+    .expect("fetch by url");
+    assert_eq!(fetched.head, head);
+    assert_eq!(rev(checkout.path(), "refs/forge/review/1/r1/head"), head);
 }
 
 #[test]
@@ -833,7 +893,15 @@ fn a_review_fetch_leaves_remote_tracking_refs_and_its_refs_can_be_deleted() {
         &["update-ref", "refs/heads/main", &head],
     );
     let timeout = std::time::Duration::from_secs(30);
-    fetch_pull_request(checkout.path(), "origin", 1, "r1", Some("main"), timeout).expect("fetch");
+    fetch_pull_request(
+        checkout.path(),
+        PullRequestSource::Remote("origin"),
+        1,
+        "r1",
+        Some("main"),
+        timeout,
+    )
+    .expect("fetch");
     assert_eq!(
         rev(checkout.path(), "refs/remotes/origin/main"),
         tracking,

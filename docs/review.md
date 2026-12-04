@@ -111,7 +111,14 @@ the listing reads (`origin`, or the only one), in one `run_git_network` fetch:
 `refs/pull/<n>/head` into `refs/forge/review/<n>/<run>/head` and `base` (the
 cached pull request's base, else the remote's `HEAD`) into
 `refs/forge/review/<n>/<run>/base`, with an empty `--refmap` so the remote's
-own refspec updates no remote-tracking ref. Each run has its own refs, and they
+own refspec updates no remote-tracking ref. When git fails there and the
+remote's host is `github.com` or a configured enterprise host, the same fetch is
+tried once more from `https://<host>/<owner>/<repo>.git` with `gh auth
+git-credential` as the only credential helper: the daemon's `ssh` runs in batch
+mode and cannot ask for a passphrase, and `gh` is already signed in. The empty
+`credential.helper=` before it keeps a system helper such as `osxkeychain` from
+storing `gh`'s token. A timeout is not retried. The failure names both attempts
+in git's own words, without the refspecs. Each run has its own refs, and they
 are deleted when it ends. It diffs their merge base to that head. The pack says the working directory is not the
 head and that head files read with `git show <head>:<path>`; validation reads
 them from the object store the same way, capped like a working-tree read. The

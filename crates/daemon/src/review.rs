@@ -1402,20 +1402,19 @@ impl Daemon {
         number: u32,
         base: Option<String>,
     ) -> Result<DiffStage, End> {
-        let (remote, known_base, described) =
-            self.pull_request_remote(path, run.workspace_id, number)?;
-        let base = base.or(known_base);
-        let fetched = git_service::fetch_pull_request(
+        let origin = self.pull_request_remote(path, run.workspace_id, number)?;
+        let base = base.or(origin.base);
+        let fetched = self.fetch_pull_request(
             path,
-            &remote,
+            &origin.remote,
+            &origin.url,
             number,
             &run.id.to_string(),
             base.as_deref(),
-            self.config().git.fetch_timeout(),
-        )
-        .map_err(|error| End::Failed(format!("could not fetch pull request #{number}: {error}")))?;
+        )?;
         run.head_oid = fetched.head;
-        let base_ref = format!("{remote}/{}", base.as_deref().unwrap_or("HEAD"));
+        let base_ref = format!("{}/{}", origin.remote, base.as_deref().unwrap_or("HEAD"));
+        let described = origin.described;
         let merge = git_service::merge_base(path, &[fetched.base, run.head_oid.clone()])
             .ok_or_else(|| {
                 End::Failed(format!(
@@ -1434,7 +1433,7 @@ impl Daemon {
     }
 
     /// The remote whose repository the cached pull request `number` belongs to,
-    /// with its base branch, or else the remote the pull-request listing reads
+    /// with its URL and base branch, or else the remote the pull-request listing reads
     /// (`origin`, or the only one there is) with no base known; and the cached
     /// title and description, read here so the review never asks the network
     /// for them.
@@ -1443,7 +1442,7 @@ impl Daemon {
         path: &Path,
         workspace: WorkspaceId,
         number: u32,
-    ) -> Result<(String, Option<String>, Option<Described>), End> {
+    ) -> Result<PullRequestOrigin, End> {
         let remotes = git_service::list_remotes(path)
             .map_err(|error| End::Failed(format!("could not list the remotes: {error}")))?;
         let project = self.workspace_project(workspace).ok();
@@ -1459,19 +1458,87 @@ impl Daemon {
             body_truncated: pr.body_truncated,
         });
         if let Some((Some(remote), pr)) = cached {
-            let base = (!pr.base_ref.is_empty()).then_some(pr.base_ref);
-            return Ok((remote, base, described));
+            let url = remotes
+                .iter()
+                .find(|(name, _)| *name == remote)
+                .map(|(_, url)| url.clone())
+                .unwrap_or_default();
+            return Ok(PullRequestOrigin {
+                remote,
+                url,
+                base: (!pr.base_ref.is_empty()).then_some(pr.base_ref),
+                described,
+            });
         }
         remotes
             .iter()
             .find(|(name, _)| name == "origin")
             .or_else(|| remotes.first())
-            .map(|(name, _)| (name.clone(), None, described))
+            .map(|(name, url)| PullRequestOrigin {
+                remote: name.clone(),
+                url: url.clone(),
+                base: None,
+                described,
+            })
             .ok_or_else(|| {
                 End::Failed(format!(
                     "pull request #{number}: the checkout has no remote"
                 ))
             })
+    }
+
+    /// Fetch through `remote`, and when git fails there, once more from the
+    /// same GitHub repository over HTTPS with `gh`'s login: the daemon's `ssh`
+    /// cannot ask for a passphrase, and `gh` is already signed in to list the
+    /// pull request.
+    fn fetch_pull_request(
+        &self,
+        path: &Path,
+        remote: &str,
+        url: &str,
+        number: u32,
+        run: &str,
+        base: Option<&str>,
+    ) -> Result<git_service::FetchedPullRequest, End> {
+        let timeout = self.config().git.fetch_timeout();
+        let fetch =
+            |source| git_service::fetch_pull_request(path, source, number, run, base, timeout);
+        let first = match fetch(git_service::PullRequestSource::Remote(remote)) {
+            Ok(fetched) => return Ok(fetched),
+            Err(error) => error,
+        };
+        let from_remote = format!(
+            "could not fetch pull request #{number} from {remote}: {}",
+            git_service::network_failure(&first)
+        );
+        let https = matches!(first, git_service::GitError::CommandFailed { .. })
+            .then(|| gh_login_url(url, number, &self.config().github))
+            .flatten();
+        let Some(https) = https else {
+            return Err(End::Failed(from_remote));
+        };
+        let gh = self.github_cli().program();
+        if !gh.is_absolute() {
+            return Err(End::Failed(from_remote));
+        }
+        match fetch(git_service::PullRequestSource::GhLogin {
+            url: &https,
+            gh: &gh,
+        }) {
+            Ok(fetched) => {
+                tracing::info!(
+                    number,
+                    remote,
+                    %https,
+                    "fetched a pull request with gh's login after the remote failed"
+                );
+                Ok(fetched)
+            }
+            Err(second) => Err(End::Failed(format!(
+                "{from_remote}\nnor over HTTPS with gh's login: {}",
+                git_service::network_failure(&second)
+            ))),
+        }
     }
 
     /// The open pull request the cached listing shows for the checkout's
@@ -1752,6 +1819,28 @@ type DiffStage = (
     Vec<git_service::CommitEntry>,
     Option<Described>,
 );
+
+/// The remote a pull request is fetched from, its URL, the base branch the
+/// cached listing names, and what the pull request says about itself.
+struct PullRequestOrigin {
+    remote: String,
+    url: String,
+    base: Option<String>,
+    described: Option<Described>,
+}
+
+/// The HTTPS URL of the GitHub repository `url` names, when its host is one
+/// Forge may hand `gh`'s login to: `github.com` or a configured enterprise host.
+fn gh_login_url(url: &str, number: u32, github: &crate::config::GithubConfig) -> Option<String> {
+    let repo = git_service::parse_remote_url(url)?;
+    let repo =
+        crate::pull_requests::single_target(&repo.host, &repo.name_with_owner(), number, github)
+            .ok()?;
+    Some(format!(
+        "https://{}/{}/{}.git",
+        repo.host, repo.owner, repo.name
+    ))
+}
 
 /// What the cached pull request says about itself: the source of the review's
 /// stated intent and of its acknowledged scope.
@@ -2531,6 +2620,34 @@ fn read_inside(root: &Path, relative: &Path, cap: u64) -> Result<Option<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_github_remote_is_fetched_again_with_ghs_login() {
+        let mut github = crate::config::GithubConfig {
+            enterprise_hosts: vec!["GHE.Corp.Example".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            gh_login_url("git@github.com:Acme/Forge.git", 25, &github).as_deref(),
+            Some("https://github.com/Acme/Forge.git")
+        );
+        assert_eq!(
+            gh_login_url("ssh://git@ghe.corp.example/acme/forge", 25, &github).as_deref(),
+            Some("https://ghe.corp.example/acme/forge.git")
+        );
+        for elsewhere in [
+            "git@gitlab.com:acme/forge.git",
+            "/srv/git/forge.git",
+            "git@github.com:acme/-x.git",
+        ] {
+            assert_eq!(gh_login_url(elsewhere, 25, &github), None, "{elsewhere}");
+        }
+        github.enterprise_hosts.clear();
+        assert_eq!(
+            gh_login_url("git@ghe.corp.example:acme/forge.git", 25, &github),
+            None
+        );
+    }
 
     #[test]
     fn a_sweep_empties_the_pack_root_but_keeps_it_for_the_trust_it_carries() {
