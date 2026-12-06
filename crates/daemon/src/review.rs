@@ -870,10 +870,23 @@ impl Daemon {
         } else {
             "HEAD"
         };
+        let approved = match &run.target {
+            ReviewTarget::Workspace { workspace_id, .. } => {
+                crate::spec_runs::approved_for(self, *workspace_id)
+            }
+            _ => None,
+        };
+        if let Some(approved) = &approved {
+            run.coverage.notes.push(format!(
+                "intent: the approved spec of spec run \"{}\"",
+                approved.run_name
+            ));
+        }
         let intent = stated_intent(
             path,
             merge.as_deref(),
             head,
+            approved.as_ref().map(|approved| approved.prose.as_str()),
             described.as_ref(),
             &mut run.coverage.notes,
         );
@@ -988,6 +1001,12 @@ impl Daemon {
             .or_else(|| {
                 review::acknowledged_scope(&resolved.instructions)
                     .map(|scope| (scope, "the review's instructions"))
+            })
+            .or_else(|| {
+                approved
+                    .as_ref()
+                    .and_then(|approved| review::acknowledged_scope(&approved.prose))
+                    .map(|scope| (scope, "the approved spec"))
             });
         if let Some((scope, source)) = &scope {
             coverage.notes.push(format!(
@@ -1028,6 +1047,9 @@ impl Daemon {
                     explicit,
                     &included,
                     audits_intent,
+                    approved
+                        .as_ref()
+                        .map_or(&[][..], |approved| &approved.risks),
                     &launch.specialists,
                 )
             })
@@ -1260,10 +1282,18 @@ impl Daemon {
                     review_hypotheses::AgentAnswer::Validated(_) => None,
                 })
                 .collect();
-            let consolidated = review_hypotheses::consolidate(answers, resolved.max_findings)
-                .ok_or_else(|| {
-                    End::Failed(format!("every reviewer failed: {}", reasons.join("; ")))
-                })?;
+            let Some(consolidated) = review_hypotheses::consolidate(answers, resolved.max_findings)
+            else {
+                run.coverage.notes.extend(
+                    reasons
+                        .iter()
+                        .map(|reason| format!("{}{reason}", domain::review::UNCOVERED_NOTE)),
+                );
+                return Err(End::Failed(format!(
+                    "every reviewer failed: {}",
+                    reasons.join("; ")
+                )));
+            };
             run.coverage.notes.extend(consolidated.notes);
             tally.unverified = consolidated.unverified;
             run.coverage.withheld = consolidated.withheld;
@@ -1597,7 +1627,11 @@ impl Daemon {
             };
             let hooked = activity.evidence == Some(ActivityEvidence::Hook);
             let stopped = hooked && activity.state == ActivityState::Idle;
-            let waiting = hooked && activity.state == ActivityState::Waiting;
+            let waiting = activity.state == ActivityState::Waiting
+                && matches!(
+                    activity.evidence,
+                    Some(ActivityEvidence::Hook | ActivityEvidence::Question)
+                );
             if exited || stopped || waiting {
                 match read_answer(&mut found, cwd, answer) {
                     Ok(answered) => return Ok(answered),
@@ -1769,13 +1803,14 @@ fn review_slot(target: &ReviewTarget) -> String {
     }
 }
 
-/// The reviewed range's stated intent: the pull request's title and
-/// description, when there is one, and the commit messages of `merge..head`
+/// The reviewed range's stated intent: the approved spec of the spec run working in it, the
+/// pull request's title and description, when there is one, and the commit messages of `merge..head`
 /// when there is a merge base.
 fn stated_intent(
     path: &Path,
     merge: Option<&str>,
     head: &str,
+    spec: Option<&str>,
     described: Option<&Described>,
     notes: &mut Vec<String>,
 ) -> Option<review::Intent> {
@@ -1803,7 +1838,8 @@ fn stated_intent(
             body_truncated: commit.body_truncated,
         })
         .collect();
-    let mut intent = review::intent::build(
+    let mut intent = review::intent::build_with_spec(
+        spec,
         described.map(|d| d.title.as_str()),
         described.map(|d| d.body.as_str()),
         &commits,

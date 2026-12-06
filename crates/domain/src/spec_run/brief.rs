@@ -4,8 +4,8 @@
 use std::sync::LazyLock;
 
 use super::principles::{
-    ARTIFACT_RULES, EVIDENCE, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS, READINESS, RISKS,
-    SMALLEST_COMPLETE_CHANGE, SPEC_BLOCK,
+    ARTIFACT_RULES, COMPOSITION, EVIDENCE, OWN_CHECK, POWER_OF_THE_SIMPLE, PRINCIPLES, PROVE_IT,
+    QUESTIONS, READINESS, RED_FIRST, RISKS, SMALLEST_COMPLETE_CHANGE, SPEC_BLOCK,
 };
 use super::{quote, source_section, SpecRun};
 use crate::orchestration::ToolSurface;
@@ -147,7 +147,8 @@ pub fn coder_rules(report: &str, commit: bool) -> String {
 ## Coder rules
 
 - For each step write the test that fails for the expected reason first and keep that output. \
-Then make the smallest change that passes it; the test uses the code the way its user does.
+Then make the smallest change that passes it; the test uses the code the way its user does. \
+{RED_FIRST}
 - If no honest test is possible, say so and describe the manual check instead.
 - When the plan and the code disagree, stop and report blocked with Expected / Found / Why it \
 matters / Proposal. Do not work around it.
@@ -200,7 +201,7 @@ Below 70 %, say what is missing. What the code answers is not asked.
 2. Investigate without opinion. Describe what exists, with file:line, proposing nothing yet. Ask \
 the codebase graph who calls each function the change would touch and what it calls ({graph}), \
 and read the project's architecture notes and learned rules ({kb}). Send wide searches to \
-subagents to protect your context.
+subagents to protect your context. {COMPOSITION}
 3. Reproduce, if it is a bug. Find a command or test that shows the failure, then check whether the \
 behaviour is intended (docs, comments, git blame, earlier issues). The verdict is bug, intended or \
 unclear; in doubt it stays unclear. Record how the failure is reached: automatic (a command or \
@@ -223,7 +224,8 @@ The resolved spec has these sections:
 - Unchanged behaviour.
 - Out of scope, under a heading that reads exactly `## Out of scope`. It excuses a feature left \
 out, never a defect: a defect in what the change touches is a criterion.
-- Boundaries (Always / Ask first / Never); Assumptions; Clarifications (Q → A).
+- Boundaries (Always / Ask first / Never); Assumptions, each about what the code does with the \
+command that showed it and its result, or else a criterion; Clarifications (Q → A).
 - Context: where the idea came from. When the source names another product, the spec names each \
 capability by what it does and that product's name appears only here.
 - Code context: facts with file:line. Every path and document you cite must exist; open it first.
@@ -254,6 +256,8 @@ migrations, config keys, text a person reads, test cases. A new dependency or mi
 - its automatic check: the exact command and the expected result;
 - a manual check only when nothing can be automated.
 
+{OWN_CHECK}
+
 Then:
 - Build the table AC → step → check. Do not go on while a criterion has no step or a step serves no \
 criterion.
@@ -276,6 +280,7 @@ against the spec, criterion by criterion.
 - Hold the diff to the smallest complete change: new code where something the codebase already \
 had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and \
 leaves behind, and the coder's \"Not checked\" items.
+{PROVE_IT}
 - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
 - Classify each one: patch (a clear fix, it goes to the coder), defer (only when the problem \
 existed before this change; a problem the change caused is never deferred) or decision (it goes to \
@@ -704,6 +709,25 @@ mod tests {
             "Never trade away validation",
         ] {
             assert!(SMALLEST_COMPLETE_CHANGE.contains(rung), "{rung}");
+        }
+    }
+
+    #[test]
+    fn each_role_is_told_how_its_own_claims_are_proven() {
+        let drafter = drafter_prompt_for_test();
+        let planner = compose_planner_prompt(&run(claude(), None));
+        let coder = coder_rules("Report with `report`.", false);
+        assert!(drafter.contains(COMPOSITION));
+        assert!(drafter.contains("Assumptions, each about what the code does with the command"));
+        assert!(planner.contains(OWN_CHECK) && planner.contains(PROVE_IT));
+        assert!(coder.contains(RED_FIRST));
+        for (rule, who) in [
+            (OWN_CHECK, "coder"),
+            (PROVE_IT, "coder"),
+            (RED_FIRST, "drafter"),
+        ] {
+            let text = if who == "coder" { &coder } else { &drafter };
+            assert!(!text.contains(rule), "{who} is not the one this rule binds");
         }
     }
 

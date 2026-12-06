@@ -3720,10 +3720,14 @@ fn explored(k: &Kit, run: &ReviewRun, report: &Report) -> Option<El> {
         .gap(crate::ds::SPACE_2)
         .child(section(k, "Hypotheses explored"));
     for hunted in explored {
-        let outcome = match hunted.findings {
-            0 => "explored, no findings".to_owned(),
-            1 => "1 finding".to_owned(),
-            n => format!("{n} findings"),
+        let outcome = match (&hunted.uncovered, hunted.findings) {
+            (Some(why), _) => format!("not explored: {why}"),
+            (None, 0) if run.status != domain::ReviewStatus::Completed => {
+                "not explored: the review did not complete".to_owned()
+            }
+            (None, 0) => "explored, no findings".to_owned(),
+            (None, 1) => "1 finding".to_owned(),
+            (None, n) => format!("{n} findings"),
         };
         body = body.child(
             note(

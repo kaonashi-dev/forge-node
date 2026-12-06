@@ -1153,7 +1153,12 @@ fn report(run: &ReviewRun, findings: &[domain::Finding]) -> Value {
                 "hypothesis": explored.hypothesis.name(),
                 "reason": explored.reason,
                 "findings": explored.findings,
-                "outcome": if explored.findings == 0 { "explored, no findings" } else { "found" },
+                "outcome": match (&explored.uncovered, explored.findings) {
+                    (Some(why), _) => format!("not explored: {why}"),
+                    (None, 0) if run.status != ReviewStatus::Completed => "not explored: the review did not complete".to_owned(),
+                    (None, 0) => "explored, no findings".to_owned(),
+                    (None, _) => "found".to_owned(),
+                },
             })
         })
         .collect();

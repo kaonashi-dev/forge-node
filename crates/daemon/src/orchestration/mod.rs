@@ -351,7 +351,8 @@ fn dispatch(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Protocol
             session_id,
             state,
             source: _,
-        } => report_activity(daemon, session_id, state),
+            question,
+        } => report_activity(daemon, session_id, state, question),
         Request::WatchInbox { .. } => Ok(Response::Ack),
         _other if !daemon_enabled(daemon) => Err(policy(RailRefusal {
             rail: "disabled",
@@ -620,6 +621,7 @@ fn report_activity(
     daemon: &Daemon,
     session_id: SessionId,
     state: ActivityState,
+    question: bool,
 ) -> Result<Response, ProtocolError> {
     let writer = {
         let inner = daemon.lock();
@@ -642,11 +644,17 @@ fn report_activity(
     else {
         return Ok(Response::Ack);
     };
-    let next = apply_activity(&current, ActivityTrigger::Hook(state), Timestamp::now());
+    let trigger = if question {
+        ActivityTrigger::Question
+    } else {
+        ActivityTrigger::Hook(state)
+    };
+    let next = apply_activity(&current, trigger, Timestamp::now());
     let became_idle = next.state == ActivityState::Idle && current.state != ActivityState::Idle;
     let became_working =
         next.state == ActivityState::Working && current.state != ActivityState::Working;
     let changed = next.state != current.state;
+    let next_state = next.state;
     if let Some(session) = inner.sessions.get_mut(&session_id) {
         session.activity = next;
     }
@@ -679,6 +687,9 @@ fn report_activity(
             .broadcast_domain(protocol::DaemonEvent::SessionUpdated(snapshot));
     }
     drop(writer_guard);
+    if changed {
+        crate::spec_runs::note_activity(daemon, session_id, next_state);
+    }
     if became_idle {
         crate::prompts::deliver_pending(daemon, session_id);
         if queued {
@@ -688,19 +699,18 @@ fn report_activity(
     Ok(Response::Ack)
 }
 
-pub fn note_user_input(daemon: &Daemon, session_id: SessionId) {
+/// The state a keystroke moved the session to, or `None` when it stayed.
+pub fn note_user_input(daemon: &Daemon, session_id: SessionId) -> Option<ActivityState> {
     let mut inner = daemon.lock();
-    let Some(current) = inner
+    let current = inner
         .sessions
         .get(&session_id)
-        .map(|session| session.activity.clone())
-    else {
-        return;
-    };
+        .map(|session| session.activity.clone())?;
     let next = apply_activity(&current, ActivityTrigger::Input, Timestamp::now());
     if next.state == current.state {
-        return;
+        return None;
     }
+    let next_state = next.state;
     if let Some(session) = inner.sessions.get_mut(&session_id) {
         session.activity = next;
     }
@@ -714,6 +724,7 @@ pub fn note_user_input(daemon: &Daemon, session_id: SessionId) {
             .registry
             .broadcast_domain(protocol::DaemonEvent::SessionUpdated(snapshot));
     }
+    Some(next_state)
 }
 
 pub fn note_session_exit(daemon: &Daemon, session_id: SessionId) {

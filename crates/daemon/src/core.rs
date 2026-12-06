@@ -6675,14 +6675,19 @@ impl Daemon {
             let inner = self.lock();
             inner.terminals.get(&terminal_id).map(|rt| rt.session_id)
         };
-        if let Some(session_id) = session_id {
-            crate::orchestration::note_user_input(self, session_id);
-        }
-        writer
+        let moved = session_id.and_then(|id| {
+            crate::orchestration::note_user_input(self, id).map(|state| (id, state))
+        });
+        let written = writer
             .write_all(bytes)
             .and_then(|_| writer.flush())
-            .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
+            .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()));
         drop(writer);
+        // The run's row is written to SQLite, so never under the PTY writer lock.
+        if let Some((id, state)) = moved {
+            crate::spec_runs::note_activity(self, id, state);
+        }
+        written?;
         self.note_client_activity(terminal_id);
         Ok(Response::Ack)
     }
@@ -10155,6 +10160,7 @@ pub(crate) mod tests {
                 session_id: id,
                 state,
                 source: "test".into(),
+                question: false,
             })
             .unwrap();
     }

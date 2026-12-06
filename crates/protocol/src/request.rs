@@ -1599,11 +1599,15 @@ pub enum Request {
         key: String,
         expected_version: u64,
     },
-    /// Runtime-only. Always safe to call; the handler does not touch SQLite.
+    /// Runtime-only and always safe to call. Only a spec run whose agent starts or stops waiting
+    /// writes its row, on the spec runs' own connection.
     ReportAgentActivity {
         session_id: SessionId,
         state: ActivityState,
         source: String,
+        /// The agent opened a question: it stays `Waiting` while the person types the answer.
+        #[serde(default)]
+        question: bool,
     },
 }
 

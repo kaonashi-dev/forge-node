@@ -241,8 +241,14 @@ replaced with `«redacted»` before a line reaches the pack.
 
 ### Intent
 
-`<intent-N>` is what the change says it is for, built by `review::intent::build`.
-Its sources sit outside the agent that wrote the code: a pull request's title and
+`<intent-N>` is what the change says it is for, built by `review::intent::build_with_spec`.
+Its sources are what a person stated or approved. A working-tree review of the checkout a spec
+run's coder works in (`spec_runs::approved_for`: the newest run past its spec gate, not rejected)
+reads that run's approved spec first: its Acceptance criteria, Boundaries, Unchanged behaviour and
+Assumptions (`review::intent::spec_sections`), so an accepted trade-off is judged against the spec
+rather than reported as a defect; its `## Out of scope` becomes the acknowledged scope when neither
+the pull request nor the instructions give one, and the risk families it covers with criteria are
+reviewed before what the diff's words suggest. The other sources are a pull request's title and
 description from the pull-request cache, and the messages of the reviewed
 range's non-merge commits, bodies included (`git_service::commit_messages`, the
 newest `MAX_MESSAGE_COMMITS` with each body cut at `MAX_MESSAGE_BODY_BYTES`, and
@@ -524,7 +530,8 @@ never counts as `lock` and `pendingReads` counts as `pending` (`cancel`, `abort`
 `AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`; a repository
 reviewer's own `signals`). The first reviewers are `IntentGap` (only with a
 stated intent and `logic` enabled), `Correctness` (always), then the repository
-reviewers marked `always`. Those scoring at least 2, with at least two distinct
+reviewers marked `always`, then the risk families the approved spec covers with criteria
+(`approved spec risk`). Those scoring at least 2, with at least two distinct
 signal words for a built-in (one word repeated, `create` ×30 in a CRUD change,
 says what the code is about, not that the hypothesis applies; a repository
 reviewer's own signals need only one), take the next ones, highest first, a tie going to a repository reviewer (in file order) and then to the
@@ -538,7 +545,7 @@ order below; the rest come from that order: `IntentGap`, `Correctness`,
 in that order: `always`, its signals or a request bring it in. Requested hypotheses are taken
 as given, so a run that names its hypotheses has no generalist unless it names
 `Correctness`. The run records each choice and its reason (`requested`,
-`stated intent`, `generalist`, `repository`, `default order`, or `diff: cancel ×3, drop ×1`) in
+`stated intent`, `generalist`, `repository`, `approved spec risk`, `default order`, or `diff: cancel ×3, drop ×1`) in
 `Coverage::hypotheses`, so the report can say what was explored and what found
 nothing. The pack is written once; each agent also reads
 `slice-<Hypothesis>.md` beside it, naming the files whose path or patch matches

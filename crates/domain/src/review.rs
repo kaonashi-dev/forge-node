@@ -182,6 +182,8 @@ impl HypothesisChoice {
     pub const STATED_INTENT: &'static str = "stated intent";
     pub const GENERALIST: &'static str = "generalist";
     pub const REPOSITORY: &'static str = "repository";
+    /// A risk family the approved spec covers with criteria.
+    pub const SPEC_RISK: &'static str = "approved spec risk";
 }
 
 /// How a finding's defect is reached.
@@ -247,7 +249,12 @@ pub struct Explored {
     pub hypothesis: Hypothesis,
     pub reason: String,
     pub findings: usize,
+    /// Why its reviewer gave no answer (timed out, failed, rejected); `None` when it answered.
+    pub uncovered: Option<String>,
 }
+
+/// Starts the coverage note of a hypothesis whose reviewer gave no answer: `<prefix><name>: <reason>`.
+pub const UNCOVERED_NOTE: &str = "hypothesis_uncovered: ";
 
 /// Every hypothesis of `coverage`, in order, with its findings that are not dismissed.
 #[must_use]
@@ -258,6 +265,12 @@ pub fn explored(coverage: &Coverage, findings: &[Finding]) -> Vec<Explored> {
         .map(|choice| Explored {
             hypothesis: choice.hypothesis.clone(),
             reason: choice.reason.clone(),
+            uncovered: coverage.notes.iter().find_map(|note| {
+                note.strip_prefix(UNCOVERED_NOTE)?
+                    .strip_prefix(choice.hypothesis.name())?
+                    .strip_prefix(": ")
+                    .map(str::to_owned)
+            }),
             findings: standing(findings)
                 .filter(|finding| finding.hypothesis.as_ref() == Some(&choice.hypothesis))
                 .count(),
@@ -1167,6 +1180,15 @@ mod tests {
             found,
             [(Hypothesis::RaceCondition, 1), (Hypothesis::AuthBypass, 0)]
         );
+        let timed_out = Coverage {
+            notes: vec![format!("{UNCOVERED_NOTE}AuthBypass: timed out")],
+            ..coverage.clone()
+        };
+        let why: Vec<Option<String>> = explored(&timed_out, &findings)
+            .into_iter()
+            .map(|e| e.uncovered)
+            .collect();
+        assert_eq!(why, [None, Some("timed out".to_owned())]);
         let old: Coverage = serde_json::from_value(serde_json::json!({
             "included": [], "excluded": [], "truncated": [], "redactions": 0, "notes": []
         }))

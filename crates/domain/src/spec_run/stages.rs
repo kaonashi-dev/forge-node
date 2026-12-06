@@ -3,7 +3,8 @@
 use super::brief::{coder_rules, Tools, REPORT_FORMAT};
 use super::model::{CheckRecord, Route, MAX_REASON_BYTES};
 use super::principles::{
-    ARTIFACT_RULES, EVIDENCE, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS, SMALLEST_COMPLETE_CHANGE,
+    ARTIFACT_RULES, EVIDENCE, OWN_CHECK, POWER_OF_THE_SIMPLE, PRINCIPLES, PROVE_IT, QUESTIONS,
+    SMALLEST_COMPLETE_CHANGE,
 };
 use super::schema::{PlannedCheck, PLAN_SCHEMA, REPORT_SCHEMA};
 use crate::orchestration::ToolSurface;
@@ -84,8 +85,9 @@ the current task",
 const PLAN_BLOCK: &str = "\
 ```json
 {\"schema\": \"forge.spec_plan/v1\",
- \"steps\": [{\"id\": \"S1\", \"criteria\": [\"AC-1\"], \"files\": [\"src/x.rs\"],
-             \"check\": {\"command\": \"cargo test -p x name -- --exact\", \"expect\": \"exit 0\"}},
+ \"steps\": [{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-3\"], \"files\": [\"src/x.rs\"],
+             \"check\": {\"command\": \"cargo test -p x name -- --exact\", \"expect\": \"exit 0\"},
+             \"checks\": {\"AC-3\": {\"command\": \"cargo test -p x other -- --exact\", \"expect\": \"exit 0\"}}},
             {\"id\": \"S2\", \"criteria\": [\"AC-2\"], \"manual\": \"what the person does and sees\"}],
  \"gate\": {\"command\": \"scripts/dev check\"},
  \"tasks\": []}
@@ -137,7 +139,7 @@ the temp directory and the build caches, possibly without network, and with no w
 or its tools. Exit 127 counts as not verified. Write checks that pass or fail on the criterion \
 alone under those conditions.
 - A criterion's check is the narrowest command that proves it, such as one exact test name; the \
-whole suite is the gate's job.
+whole suite is the gate's job. {OWN_CHECK}
 - Write \"What we are not doing\".
 - The repository gate is the last check: {gate}{tasks}
 - {QUESTIONS}
@@ -303,6 +305,7 @@ its untracked files (`git -C {workspace} ls-files --others --exclude-standard`).
 - Hold the diff to the smallest complete change: new code where something the codebase already \
 had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and \
 leaves behind, and the coder's \"Not checked\" items.
+{PROVE_IT}
 - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
 - Before you classify, read the project's learned rules and false positives with {kb}; do not \
 raise what it marks as a false positive.
@@ -530,6 +533,9 @@ mod tests {
                     },
                 ],
             });
+            assert!(plan.contains(OWN_CHECK) && plan.contains("\"checks\": {\"AC-3\""));
+            assert!(review.contains(PROVE_IT));
+            assert!(coder.contains(crate::spec_run::principles::RED_FIRST));
             for text in [&plan, &review, &coder] {
                 assert!(text.contains(POWER_OF_THE_SIMPLE), "{text}");
                 assert!(text.contains(SMALLEST_COMPLETE_CHANGE), "{text}");

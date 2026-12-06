@@ -234,7 +234,8 @@ impl Daemon {
                 return Ok(true);
             };
             let hooked = session.activity.evidence == Some(ActivityEvidence::Hook);
-            if hooked && session.activity.state == ActivityState::Waiting {
+            let asked = session.activity.evidence == Some(ActivityEvidence::Question);
+            if (hooked || asked) && session.activity.state == ActivityState::Waiting {
                 return Err(Stop::FixerWaiting);
             }
             Ok(hooked && session.activity.state == ActivityState::Idle

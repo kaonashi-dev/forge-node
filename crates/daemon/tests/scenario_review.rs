@@ -229,6 +229,7 @@ fn report_idle(client: &client::Client, session_id: domain::SessionId) {
             session_id,
             state: ActivityState::Idle,
             source: "test".into(),
+            question: false,
         })
         .expect("ReportAgentActivity");
 }
@@ -239,6 +240,7 @@ fn report_waiting(client: &client::Client, session_id: domain::SessionId) {
             session_id,
             state: ActivityState::Waiting,
             source: "test".into(),
+            question: false,
         })
         .expect("ReportAgentActivity");
 }
@@ -1799,6 +1801,7 @@ fn a_hook_repeating_the_agents_state_broadcasts_nothing() {
                 session_id: agent,
                 state: ActivityState::Working,
                 source: "test".into(),
+                question: false,
             })
             .expect("ReportAgentActivity");
     };
@@ -1845,6 +1848,7 @@ fn a_finding_prompt_reaches_an_idle_agent_and_queues_for_a_busy_one() {
             session_id: agent,
             state: ActivityState::Working,
             source: "test".into(),
+            question: false,
         })
         .expect("ReportAgentActivity");
     let queued = client
@@ -2922,6 +2926,16 @@ fn a_silent_agent_is_uncovered_and_all_silent_reviewers_fail() {
             .starts_with("every reviewer failed"),
         "{:?}",
         failed.error
+    );
+    let unexplored: Vec<Option<String>> = domain::review::explored(&failed.coverage, &[])
+        .into_iter()
+        .map(|explored| explored.uncovered)
+        .collect();
+    assert!(
+        unexplored.iter().all(|why| why
+            .as_deref()
+            .is_some_and(|why| why.starts_with("timed out"))),
+        "a failed run says why each hypothesis went unexplored: {unexplored:?}"
     );
 }
 

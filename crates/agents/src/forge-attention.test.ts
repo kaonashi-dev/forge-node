@@ -53,11 +53,11 @@ test("only the session this TUI shows is reported, once per change", () => {
   tui.emit("session.execution.started", { sessionID: "child" });
   tui.emit("permission.asked", { sessionID: "child" });
   tui.emit("form.created", { form: { sessionID: "mine" } });
-  expect(seen).toEqual(["working", "waiting"]);
+  expect(seen).toEqual(["working", "waiting", "question"]);
 
   tui.show();
   tui.emit("session.execution.succeeded", { sessionID: "mine" });
-  expect(seen).toEqual(["working", "waiting", "idle"]);
+  expect(seen).toEqual(["working", "waiting", "question", "idle"]);
 
   stop();
   expect(tui.listening()).toBe(0);

@@ -49,14 +49,26 @@ pub struct Intent {
     pub redactions: u32,
 }
 
-/// The change's stated intent from its pull request's `title` and
-/// `description` and the messages of its non-merge `commits`, oldest first.
-///
-/// Trailers, `fixup!`/`squash!`/`amend!` commits and repeated messages are
-/// left out. Only sources outside the implementing agent belong here: never
-/// its transcript or the prompts it was sent. `None` when nothing is stated.
+/// [`build_with_spec`] without a spec.
 #[must_use]
 pub fn build(
+    title: Option<&str>,
+    description: Option<&str>,
+    commits: &[CommitMessage],
+) -> Option<Intent> {
+    build_with_spec(None, title, description, commits)
+}
+
+/// The change's stated intent: the sections of the `spec` a person approved for it (see
+/// [`spec_sections`]), its pull request's `title` and `description`, and the messages of its
+/// non-merge `commits`, oldest first.
+///
+/// Trailers, `fixup!`/`squash!`/`amend!` commits and repeated messages are
+/// left out. Only sources a person stated or approved belong here: never
+/// the implementing agent's transcript or the prompts it was sent. `None` when nothing is stated.
+#[must_use]
+pub fn build_with_spec(
+    spec: Option<&str>,
     title: Option<&str>,
     description: Option<&str>,
     commits: &[CommitMessage],
@@ -64,6 +76,14 @@ pub fn build(
     let mut sources = Vec::new();
     let mut truncated = false;
     let mut raw = String::new();
+    if let Some(spec) = spec.and_then(spec_sections) {
+        let _ = writeln!(
+            raw,
+            "Approved spec, the criteria first:\n{}\n",
+            source(&spec, &mut truncated)
+        );
+        sources.push("approved spec".to_owned());
+    }
     let title = title.map(str::trim).filter(|title| !title.is_empty());
     if let Some(title) = title {
         let _ = writeln!(
@@ -152,4 +172,43 @@ fn on_a_line(text: &str, max: usize) -> &str {
         Some(end) if end > 0 => prefix[..end].trim_end(),
         _ => prefix,
     }
+}
+
+/// The sections of an approved spec a reviewer judges the change against, in this order.
+const SPEC_SECTIONS: [&str; 4] = [
+    "acceptance criteria",
+    "boundaries",
+    "unchanged behaviour",
+    "assumptions",
+];
+
+/// The [`SPEC_SECTIONS`] of `prose` (a spec without its JSON block), each with its heading, the
+/// acceptance criteria first; `None` when it has none of them. `## Out of scope` travels as the
+/// acknowledged scope instead.
+#[must_use]
+pub fn spec_sections(prose: &str) -> Option<String> {
+    let lines: Vec<&str> = prose.lines().collect();
+    let heading = |line: &str| {
+        let hashes = line.bytes().take_while(|b| *b == b'#').count();
+        ((1..=6).contains(&hashes) && line[hashes..].starts_with(' '))
+            .then(|| (hashes, line[hashes..].trim().to_ascii_lowercase()))
+    };
+    let mut out = String::new();
+    for wanted in SPEC_SECTIONS {
+        let Some(start) = lines
+            .iter()
+            .position(|line| heading(line).is_some_and(|(_, title)| title.starts_with(wanted)))
+        else {
+            continue;
+        };
+        let level = heading(lines[start]).map_or(0, |(level, _)| level);
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| heading(line).is_some_and(|(next, _)| next <= level))
+            .map_or(lines.len(), |at| start + 1 + at);
+        let section = lines[start..end].join("\n");
+        let _ = writeln!(out, "{}\n", section.trim_end());
+    }
+    let out = out.trim_end();
+    (!out.is_empty()).then(|| out.to_owned())
 }

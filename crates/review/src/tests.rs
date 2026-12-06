@@ -3031,3 +3031,31 @@ fn a_reviewer_file_defines_a_specialist_or_says_why_it_cannot() {
         assert!(error.starts_with(start), "{error}");
     }
 }
+
+#[test]
+fn an_approved_spec_states_the_intent_criteria_first_without_its_scope_or_design() {
+    let spec = "# Spec: dry runs\n\n## Design\nA flag.\n\n## Assumptions\n- The sync is idempotent.\n\n\
+## Acceptance criteria\n\n**AC-1:** WHEN --dry-run is given THE SYSTEM SHALL write nothing.\n\
+### Notes\nchecked by a test\n\n## Out of scope\n- Windows\n\n## Boundaries\n- Never: touch the remote.\n";
+    assert_eq!(
+        intent::spec_sections(spec).as_deref(),
+        Some(
+            "## Acceptance criteria\n\n**AC-1:** WHEN --dry-run is given THE SYSTEM SHALL write nothing.\n\
+             ### Notes\nchecked by a test\n\n\
+             ## Boundaries\n- Never: touch the remote.\n\n\
+             ## Assumptions\n- The sync is idempotent."
+        )
+    );
+    assert_eq!(
+        intent::spec_sections("# Spec\n\n## Design\nA flag.\n"),
+        None
+    );
+
+    let intent = intent::build_with_spec(Some(spec), None, None, &[message("Dry runs", "")])
+        .expect("stated");
+    assert_eq!(intent.sources, ["approved spec", "1 commit message(s)"]);
+    assert!(intent
+        .text
+        .starts_with("Approved spec, the criteria first:\n## Acceptance criteria"));
+    assert!(!intent.text.contains("Windows"));
+}

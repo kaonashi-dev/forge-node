@@ -1604,10 +1604,11 @@ impl App {
         let Some(session) = env_session() else {
             return Ok(());
         };
-        let state = match state {
-            "working" => domain::ActivityState::Working,
-            "waiting" => domain::ActivityState::Waiting,
-            "idle" => domain::ActivityState::Idle,
+        let (state, question) = match state {
+            "working" => (domain::ActivityState::Working, false),
+            "waiting" => (domain::ActivityState::Waiting, false),
+            "question" => (domain::ActivityState::Waiting, true),
+            "idle" => (domain::ActivityState::Idle, false),
             _ => return Ok(()),
         };
         let Ok(client) = self.connect() else {
@@ -1618,6 +1619,7 @@ impl App {
                 session_id: session,
                 state,
                 source: source.unwrap_or("hook").into(),
+                question,
             },
             Duration::from_secs(1),
         );

@@ -204,6 +204,9 @@ pub struct PlanStep {
     pub files: Vec<String>,
     #[serde(default)]
     pub check: Option<CheckSpec>,
+    /// A criterion's own check, in place of `check` for that criterion.
+    #[serde(default)]
+    pub checks: BTreeMap<String, CheckSpec>,
     #[serde(default)]
     pub manual: Option<String>,
 }
@@ -240,11 +243,13 @@ impl PlanDoc {
     pub fn checks(&self, criteria: Option<&[String]>) -> Vec<PlannedCheck> {
         let mut out: Vec<PlannedCheck> = Vec::new();
         for step in &self.steps {
-            let Some(check) = &step.check else { continue };
             for id in &step.criteria {
                 if criteria.is_some_and(|only| !only.contains(id)) {
                     continue;
                 }
+                let Some(check) = step.checks.get(id).or(step.check.as_ref()) else {
+                    continue;
+                };
                 out.push(PlannedCheck {
                     criterion: id.clone(),
                     command: check.command.clone(),
@@ -336,21 +341,34 @@ pub fn parse_plan(
                 ));
             }
         }
+        for (id, check) in &step.checks {
+            if !step.criteria.contains(id) {
+                errors.push(format!(
+                    "step {} has a check for {id}, which it does not serve",
+                    step.id
+                ));
+            }
+            errors.extend(command_error(&step.id, check));
+        }
         match &step.check {
-            Some(check) if check.command.trim().is_empty() => {
-                errors.push(format!("step {} has an empty check command", step.id));
-            }
-            Some(check) if check.command.len() > MAX_COMMAND_BYTES => {
-                errors.push(format!(
-                    "step {}'s check is over {MAX_COMMAND_BYTES} bytes",
-                    step.id
-                ));
-            }
+            Some(check) => errors.extend(command_error(&step.id, check)),
             None if step.manual.as_deref().is_none_or(|m| m.trim().is_empty()) => {
-                errors.push(format!(
-                    "step {} has neither an automatic nor a manual check",
-                    step.id
-                ));
+                if step.checks.is_empty() {
+                    errors.push(format!(
+                        "step {} has neither an automatic nor a manual check",
+                        step.id
+                    ));
+                }
+                let unchecked = step
+                    .criteria
+                    .iter()
+                    .filter(|id| !step.checks.contains_key(*id));
+                for id in unchecked.filter(|_| !step.checks.is_empty()) {
+                    errors.push(format!(
+                        "step {} has neither an automatic nor a manual check for {id}",
+                        step.id
+                    ));
+                }
             }
             _ => {}
         }
@@ -374,6 +392,42 @@ pub fn parse_plan(
         (true, Some(gate)) => Ok((plan, gate)),
         _ => Err(errors),
     }
+}
+
+fn command_error(step: &str, check: &CheckSpec) -> Option<String> {
+    if check.command.trim().is_empty() {
+        Some(format!("step {step} has an empty check command"))
+    } else if check.command.len() > MAX_COMMAND_BYTES {
+        Some(format!(
+            "step {step}'s check is over {MAX_COMMAND_BYTES} bytes"
+        ))
+    } else {
+        None
+    }
+}
+
+/// One warning per command that proves several criteria: they pass or fail together, so a test
+/// one of them lacks goes unnoticed.
+#[must_use]
+pub fn shared_checks(checks: &[PlannedCheck]) -> Vec<String> {
+    let mut by_command: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for check in checks {
+        let ids = by_command.entry(check.command.as_str()).or_default();
+        if !ids.contains(&check.criterion.as_str()) {
+            ids.push(&check.criterion);
+        }
+    }
+    by_command
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(command, ids)| {
+            format!(
+                "{} share one check (`{command}`): each passes or fails with the others, so a \
+                 missing test for one of them goes unnoticed; give each criterion its own check",
+                ids.join(", ")
+            )
+        })
+        .collect()
 }
 
 fn task_errors(tasks: &[PlanTask], spec: &SpecDoc) -> Vec<String> {
@@ -796,6 +850,47 @@ mod tests {
             "{unchecked:?}"
         );
         assert!(parse_plan("no block", &spec(), &[]).is_err());
+    }
+
+    #[test]
+    fn a_criterion_can_carry_its_own_check_and_a_shared_one_is_warned_about() {
+        let gate = "\"gate\": {\"command\": \"scripts/dev check\"},";
+        let shared = "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"], \"check\": {\"command\": \"bun test -t AC\"}}";
+        let (doc, _) = parse_plan(&plan(gate, shared), &spec(), &[]).unwrap();
+        assert_eq!(
+            shared_checks(&doc.checks(None)),
+            ["AC-1, AC-2 share one check (`bun test -t AC`): each passes or fails with the others, \
+              so a missing test for one of them goes unnoticed; give each criterion its own check"]
+        );
+
+        let own = "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"], \"check\": {\"command\": \"bun test -t AC-1\"}, \
+\"checks\": {\"AC-2\": {\"command\": \"bun test -t AC-2\", \"timeout_secs\": 30}}}";
+        let (doc, _) = parse_plan(&plan(gate, own), &spec(), &[]).unwrap();
+        let checks = doc.checks(None);
+        let commands: Vec<(&str, &str)> = checks
+            .iter()
+            .map(|c| (c.criterion.as_str(), c.command.as_str()))
+            .collect();
+        assert_eq!(
+            commands,
+            [("AC-1", "bun test -t AC-1"), ("AC-2", "bun test -t AC-2")]
+        );
+        assert_eq!(checks[1].timeout_secs, Some(30));
+        assert!(shared_checks(&checks).is_empty());
+
+        let half = "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"], \
+\"checks\": {\"AC-1\": {\"command\": \"x\"}, \"AC-9\": {\"command\": \"y\"}}}";
+        let errors = parse_plan(&plan(gate, half), &spec(), &[]).unwrap_err();
+        assert!(
+            errors.contains(&"step S1 has a check for AC-9, which it does not serve".to_owned()),
+            "{errors:?}"
+        );
+        assert!(
+            errors.contains(
+                &"step S1 has neither an automatic nor a manual check for AC-2".to_owned()
+            ),
+            "{errors:?}"
+        );
     }
 
     #[test]

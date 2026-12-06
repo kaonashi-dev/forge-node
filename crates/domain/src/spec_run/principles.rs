@@ -45,6 +45,36 @@ pub const EVIDENCE: &str = "Rank what you find: a test that asserts a behaviour 
 code says what happens, and a doc counts only where the code or a test confirms it. Code that \
 contradicts its test, or that nothing reaches, is a finding to record, never a thing to plan around.";
 
+/// The planner's: a criterion is proven by a check only it can fail.
+pub const OWN_CHECK: &str = "Each criterion's check fails when that criterion's own test is \
+missing or wrong. A step that serves several criteria gives each one its own command under \
+`checks`; one command, or a test filter, that several criteria share passes or fails for all of \
+them at once and hides a test one of them lacks, and Forge warns about it. A filter that matches \
+no test must exit non-zero.";
+
+/// The coder's: what counts as a test that failed first.
+pub const RED_FIRST: &str = "Red means an assertion fails against code that exists: a stub that \
+exports the API counts, a missing module or a compile error does not. For a SHALL NOT, never or \
+only-when clause the test configures the thing that must stay absent. A test that passed on its \
+first run counts only after you break the code once and watch it fail; report the change and its \
+output.";
+
+/// The planner's review: the tests and the claims are proven, not read.
+pub const PROVE_IT: &str = "\
+- For each criterion with a SHALL NOT, never or only-when clause, name one plausible wrong \
+implementation and check, on a copy outside the checkout, that a test fails for it. A wrong \
+implementation no test catches is a patch.
+- Probe every claim about behaviour in the spec's Assumptions and the coder's \"Not checked\" with \
+a command; one the probe contradicts is a patch or a decision.
+- Read each sentence the change adds to docs against a criterion or a probe; a promise neither \
+backs is a patch.";
+
+/// The drafter's: how what the change registers composes with the pipeline it joins.
+pub const COMPOSITION: &str = "For anything the change registers into a shared pipeline (a hook, \
+a middleware, a plugin, a handler, a listener), state with file:line what happens when it is \
+registered twice, when an earlier stage answers or fails first, and when a later stage overwrites \
+what it wrote. Each answer becomes a criterion, an assumption with its probe, or a question.";
+
 pub const PRINCIPLES: &str = "\
 ## Rules for every claim and question
 

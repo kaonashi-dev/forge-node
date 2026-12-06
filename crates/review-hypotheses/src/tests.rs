@@ -25,7 +25,7 @@ fn names(choices: &[HypothesisChoice]) -> Vec<Hypothesis> {
 fn the_default_order_leads_with_what_any_change_can_fall_into() {
     use Hypothesis as H;
     let quiet = [file("src/total.rs", "+    price + qty\n")];
-    let order = |size| names(&select(size, &[], &quiet, false, &[]));
+    let order = |size| names(&select(size, &[], &quiet, false, &[], &[]));
     assert_eq!(order(1), [H::Correctness]);
     assert_eq!(
         order(3),
@@ -47,13 +47,13 @@ fn the_default_order_leads_with_what_any_change_can_fall_into() {
     );
     assert_eq!(order(0).len(), 1);
     assert_eq!(order(20).len(), 8);
-    let chosen = select(3, &[], &quiet, false, &[]);
+    let chosen = select(3, &[], &quiet, false, &[], &[]);
     assert_eq!(chosen[0].reason, HypothesisChoice::GENERALIST);
     assert!(chosen[1..]
         .iter()
         .all(|choice| choice.reason == HypothesisChoice::DEFAULT_ORDER));
     for states_intent in [false, true] {
-        let chosen = names(&select(MAX_AGENTS, &[], &quiet, states_intent, &[]));
+        let chosen = names(&select(MAX_AGENTS, &[], &quiet, states_intent, &[], &[]));
         for narrow in [
             H::AuthBypass,
             H::RaceCondition,
@@ -78,25 +78,28 @@ fn the_default_order_leads_with_what_any_change_can_fall_into() {
 fn a_stated_intent_puts_intent_gap_first_ahead_of_the_signals() {
     use Hypothesis as H;
     let quiet = [file("src/total.rs", "+    price + qty\n")];
-    let chosen = select(3, &[], &quiet, true, &[]);
+    let chosen = select(3, &[], &quiet, true, &[], &[]);
     assert_eq!(
         names(&chosen),
         [H::IntentGap, H::Correctness, H::BrokenContract]
     );
     assert_eq!(chosen[0].reason, HypothesisChoice::STATED_INTENT);
     assert_eq!(chosen[1].reason, HypothesisChoice::GENERALIST);
-    assert_eq!(names(&select(1, &[], &quiet, true, &[])), [H::IntentGap]);
+    assert_eq!(
+        names(&select(1, &[], &quiet, true, &[], &[])),
+        [H::IntentGap]
+    );
 
     let cancel = [file(
         "src/worker.rs",
         &added(&["if cancelled { abort(); }", "flag.store(cancelled);"]),
     )];
     assert_eq!(
-        names(&select(3, &[], &cancel, true, &[])),
+        names(&select(3, &[], &cancel, true, &[], &[])),
         [H::IntentGap, H::Correctness, H::LifecycleCancelRetry]
     );
     assert_eq!(
-        names(&select(3, &[], &cancel, false, &[])),
+        names(&select(3, &[], &cancel, false, &[], &[])),
         [H::Correctness, H::LifecycleCancelRetry, H::BrokenContract]
     );
 }
@@ -111,16 +114,17 @@ fn explicit_hypotheses_override_the_size() {
                 &[H::MigrationGap, H::MigrationGap, H::DeadCode],
                 &[file("src/lock.rs", "+let guard = state.lock();\n")],
                 states_intent,
+                &[],
                 &[]
             )),
             [H::MigrationGap, H::DeadCode],
             "a request is taken as given, intent or not"
         );
     }
-    assert_eq!(select(1, &ORDER, &[], false, &[]).len(), MAX_AGENTS);
+    assert_eq!(select(1, &ORDER, &[], false, &[], &[]).len(), MAX_AGENTS);
     assert_eq!(count(1, &ORDER), MAX_AGENTS);
     assert_eq!(count(3, &[H::DeadCode, H::DeadCode]), 1);
-    assert!(select(1, &[H::DeadCode], &[], true, &[])
+    assert!(select(1, &[H::DeadCode], &[], true, &[], &[])
         .iter()
         .all(|choice| choice.reason == HypothesisChoice::REQUESTED));
 }
@@ -332,7 +336,14 @@ fn intent_gap_audits_only_a_stated_intent_with_logic_enabled() {
     );
     let quiet = [file("src/total.rs", "+    price + qty\n")];
     assert_eq!(
-        names(&select(2, &[], &quiet, audits_intent(&resolved, true), &[])),
+        names(&select(
+            2,
+            &[],
+            &quiet,
+            audits_intent(&resolved, true),
+            &[],
+            &[]
+        )),
         [H::Correctness, H::BrokenContract]
     );
 }
@@ -528,7 +539,7 @@ fn the_diffs_signals_choose_before_the_default_order() {
             "thread::spawn(worker);",
         ]),
     )];
-    let chosen = select(4, &[], &files, false, &[]);
+    let chosen = select(4, &[], &files, false, &[], &[]);
     assert_eq!(
         names(&chosen),
         [
@@ -545,7 +556,7 @@ fn the_diffs_signals_choose_before_the_default_order() {
     );
     assert_eq!(chosen[2].reason, "diff: pending ×2, reconnect ×1");
     assert_eq!(chosen[3].reason, "diff: lock ×1, thread ×1, spawn ×1");
-    let more = select(6, &[], &files, false, &[]);
+    let more = select(6, &[], &files, false, &[], &[]);
     assert_eq!(
         names(&more)[4..],
         [H::BrokenContract, H::CrossLayerMismatch],
@@ -562,13 +573,13 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
         &added(&["let block = clock.capture();", "let blocked = 1;"]),
     )];
     assert_eq!(
-        names(&select(2, &[], &words, false, &[])),
+        names(&select(2, &[], &words, false, &[], &[])),
         [H::Correctness, H::BrokenContract],
         "`block`, `clock` and `capture` name no signal"
     );
     let path = [file("db/migrations/2.sql", "+-- nothing\n")];
     assert_eq!(
-        names(&select(2, &[], &path, false, &[])),
+        names(&select(2, &[], &path, false, &[], &[])),
         [H::Correctness, H::BrokenContract],
         "one word, even weighed as a path, picks no hypothesis"
     );
@@ -576,7 +587,7 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
         "db/migrations/2.sql",
         "+ALTER TABLE users ADD COLUMN x;\n",
     )];
-    let chosen = select(2, &[], &path, false, &[]);
+    let chosen = select(2, &[], &path, false, &[], &[]);
     assert_eq!(
         names(&chosen),
         [H::Correctness, H::MigrationGap],
@@ -585,7 +596,7 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
     assert_eq!(chosen[1].reason, "diff: migrations ×1, alter ×1, column ×1");
     let once = [file("src/a.rs", "+let guard = state.lock();\n")];
     assert_eq!(
-        names(&select(2, &[], &once, false, &[])),
+        names(&select(2, &[], &once, false, &[], &[])),
         [H::Correctness, H::BrokenContract],
         "one line is below the threshold"
     );
@@ -594,7 +605,7 @@ fn signals_are_whole_identifier_words_and_paths_weigh_like_two_lines() {
         &added(&["fetchPendingReads();", "on_reconnect(pending);"]),
     )];
     assert_eq!(
-        names(&select(2, &[], &camel, false, &[])),
+        names(&select(2, &[], &camel, false, &[], &[])),
         [H::Correctness, H::TransitionCleanup]
     );
 }
@@ -606,7 +617,7 @@ fn only_the_first_scored_lines_are_read() {
     lines.extend(["mutex.lock();", "thread::spawn(f);"]);
     let late = [file("src/a.rs", &added(&lines))];
     assert_eq!(
-        names(&select(2, &[], &late, false, &[])),
+        names(&select(2, &[], &late, false, &[], &[])),
         [H::Correctness, H::BrokenContract]
     );
 }
@@ -668,7 +679,7 @@ fn a_repository_specialist_takes_a_reviewer_always_or_by_its_signals() {
     let repo = |name: &str| H::Repository(name.into());
     let quiet = [file("src/a.rs", "+let x = 1;\n")];
     let ledger = specialist("LedgerInvariant", &[], true);
-    let chosen = select(4, &[], &quiet, true, std::slice::from_ref(&ledger));
+    let chosen = select(4, &[], &quiet, true, &[], std::slice::from_ref(&ledger));
     assert_eq!(
         names(&chosen),
         [
@@ -680,7 +691,7 @@ fn a_repository_specialist_takes_a_reviewer_always_or_by_its_signals() {
     );
     assert_eq!(chosen[2].reason, HypothesisChoice::REPOSITORY);
     assert_eq!(
-        names(&select(2, &[], &quiet, true, &[ledger])),
+        names(&select(2, &[], &quiet, true, &[], &[ledger])),
         [H::IntentGap, H::Correctness],
         "the generalist keeps its place ahead of an always-on specialist"
     );
@@ -690,7 +701,14 @@ fn a_repository_specialist_takes_a_reviewer_always_or_by_its_signals() {
         "src/pay.rs",
         "+let guard = refund.lock();\n+thread::spawn(refund);\n",
     )];
-    let chosen = select(3, &[], &refunds, false, std::slice::from_ref(&payments));
+    let chosen = select(
+        3,
+        &[],
+        &refunds,
+        false,
+        &[],
+        std::slice::from_ref(&payments),
+    );
     assert_eq!(
         names(&chosen),
         [H::Correctness, repo("Payments"), H::RaceCondition],
@@ -700,7 +718,7 @@ fn a_repository_specialist_takes_a_reviewer_always_or_by_its_signals() {
     let ledger = specialist("Ledger", &["ledger"], false);
     let posted = [file("src/l.rs", "+ledger.post();\n+ledger.close();\n")];
     assert_eq!(
-        names(&select(2, &[], &posted, false, &[ledger])),
+        names(&select(2, &[], &posted, false, &[], &[ledger])),
         [H::Correctness, repo("Ledger")],
         "a repository reviewer's one signal word is its team's choice, so it is enough"
     );
@@ -710,13 +728,21 @@ fn a_repository_specialist_takes_a_reviewer_always_or_by_its_signals() {
             &[],
             &quiet,
             false,
+            &[],
             std::slice::from_ref(&payments)
         ))
         .contains(&repo("Payments")),
         "with neither `always` nor a signal, only a request brings it in"
     );
     assert_eq!(
-        names(&select(3, &[repo("Payments")], &quiet, false, &[payments])),
+        names(&select(
+            3,
+            &[repo("Payments")],
+            &quiet,
+            false,
+            &[],
+            &[payments]
+        )),
         [repo("Payments")]
     );
 }
@@ -810,7 +836,7 @@ fn one_word_a_change_repeats_does_not_choose_a_specialist() {
         ]),
     )];
     assert_eq!(
-        names(&select(3, &[], &crud, false, &[])),
+        names(&select(3, &[], &crud, false, &[], &[])),
         [H::Correctness, H::BrokenContract, H::CrossLayerMismatch],
         "`create` and `write` are any CRUD change's words, and `token` alone is not a credential"
     );
@@ -822,7 +848,35 @@ fn one_word_a_change_repeats_does_not_choose_a_specialist() {
         ]),
     )];
     assert_eq!(
-        names(&select(2, &[], &auth, false, &[])),
+        names(&select(2, &[], &auth, false, &[], &[])),
         [H::Correctness, H::AuthBypass]
     );
+}
+
+#[test]
+fn the_approved_specs_risks_are_reviewed_before_what_the_diff_words_suggest() {
+    use Hypothesis as H;
+    let credentials = [file(
+        "docs/cors.md",
+        &added(&["credentials and authorization tokens", "credentials again"]),
+    )];
+    let chosen = select(
+        4,
+        &[],
+        &credentials,
+        true,
+        &[H::MissingValidation, H::Correctness],
+        &[],
+    );
+    assert_eq!(
+        names(&chosen),
+        [
+            H::IntentGap,
+            H::Correctness,
+            H::MissingValidation,
+            H::AuthBypass
+        ],
+        "a risk already chosen is not chosen twice"
+    );
+    assert_eq!(chosen[2].reason, HypothesisChoice::SPEC_RISK);
 }

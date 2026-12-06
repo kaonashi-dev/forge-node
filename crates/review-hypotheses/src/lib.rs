@@ -314,7 +314,7 @@ pub fn undefined<'a>(explicit: &'a [Hypothesis], specialists: &[Specialist]) -> 
 /// (clamped to `1..=8`) hypotheses: [`Hypothesis::IntentGap`] first when the
 /// change `states_intent`, then [`Hypothesis::Correctness`] so a defect no
 /// specialist is named for still has a reviewer, then the repository's
-/// `always` specialists, then those whose signals the changed paths and the
+/// `always` specialists, then the `spec_risks` the approved spec covers with criteria, then those whose signals the changed paths and the
 /// first [`MAX_SCORED_LINES`] added lines name most (a tie goes to a
 /// repository specialist, then to [`ORDER`]), then [`ORDER`] for the rest.
 /// Without a stated intent there is nothing for `IntentGap` to check.
@@ -324,6 +324,7 @@ pub fn select(
     explicit: &[Hypothesis],
     files: &[DiffFile],
     states_intent: bool,
+    spec_risks: &[Hypothesis],
     specialists: &[Specialist],
 ) -> Vec<HypothesisChoice> {
     let choice = |hypothesis, reason: &str| HypothesisChoice {
@@ -362,6 +363,11 @@ pub fn select(
                 Hypothesis::Repository(specialist.name.clone()),
                 HypothesisChoice::REPOSITORY,
             ));
+        }
+    }
+    for hypothesis in spec_risks {
+        if chosen.len() < size && !chosen.iter().any(|c| c.hypothesis == *hypothesis) {
+            chosen.push(choice(hypothesis.clone(), HypothesisChoice::SPEC_RISK));
         }
     }
     for (hypothesis, _, reason) in scored {
@@ -726,7 +732,8 @@ pub fn consolidate(
     for (hypothesis, answer) in answers {
         match answer {
             AgentAnswer::Uncovered(reason) => out.notes.push(format!(
-                "hypothesis_uncovered: {}: {reason}",
+                "{}{}: {reason}",
+                domain::review::UNCOVERED_NOTE,
                 hypothesis.name()
             )),
             AgentAnswer::Validated(validated) => {

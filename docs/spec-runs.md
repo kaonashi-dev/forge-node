@@ -31,6 +31,10 @@ session `forgectl` declares from `FORGE_SESSION_ID`, the ledger's identity model
 it keeps an agent from passing its own gate by accident, not by force. Forge refuses an agent launch by the drafter or the planner before G2:
 the coder is started by Forge, as a ledger attempt, when the plan is approved.
 
+When one of the run's agents waits on a person (a question or a permission), the run's
+`attention` says which one until the agent moves on; a reason the run raised itself is never
+replaced or cleared that way. A gate needs a person without it (`SpecRunView::needs_attention`).
+
 An issue is read with `gh issue view` on a worker thread: `StartSpecRun`
 answers at once and the drafter starts when the issue has been read.
 
@@ -72,7 +76,11 @@ own rounds, and the gate runs after the last task.
   saved; one edited on disk afterwards stops the run instead of changing what
   Forge checks.
 - A plan's `forge.spec_plan/v1` block names, per step, the criteria it serves
-  and a check; every criterion needs a step. The gate is the project action
+  and a check, and under `checks` a criterion's own check in place of the step's;
+  every criterion needs a step. One command that proves several criteria
+  (`schema::shared_checks`) is a warning the planner gets when it saves and G2
+  shows beside the commands (`SpecRunDetail::shared_checks`): those criteria pass
+  or fail together, so a test one of them lacks goes unnoticed. The gate is the project action
   marked `gate`, otherwise the plan's proposal; with neither the plan is
   refused. G2 can save an approved proposal as the gate action.
 - After each coder report Forge runs the current task's checks (and the gate
@@ -147,7 +155,13 @@ contracts it adds, changes or removes; the first step runs the happy path end to
 dependency or migration is its own step. Research ranks its evidence (`principles::EVIDENCE`): a
 test that asserts a behaviour states its intent, and a doc counts only where code or a test
 confirms it. The coder's report adds "Not checked": what it did not verify and any limit of what
-it built. These rules adapt ideas from ponytail (MIT, github.com/dietrichgebert/ponytail) and
+it built. Each role is told how its own claims are proven (`principles`): the drafter states how
+what the change registers composes with its pipeline (registered twice, an earlier stage answering
+first, a later one overwriting it) and backs each assumption about behaviour with a probe; the
+planner gives each criterion a check only it can fail (`OWN_CHECK`); the coder's red is an
+assertion failing against code that exists, never a missing module (`RED_FIRST`); and the review
+tries one wrong implementation per negative clause, probes the assumptions and the coder's "Not
+checked", and holds new docs to what a criterion or probe backs (`PROVE_IT`). These rules adapt ideas from ponytail (MIT, github.com/dietrichgebert/ponytail) and
 Codely's agent-harness (github.com/CodelyTV/agent-harness); they are Forge's own wording and do not
 depend on either being installed.
 

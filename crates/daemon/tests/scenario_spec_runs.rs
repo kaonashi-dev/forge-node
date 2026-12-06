@@ -617,6 +617,18 @@ fn without_a_worktree_the_review_leaves_out_what_was_already_modified() {
         review().coverage.acknowledged_scope.as_deref(),
         Some("## Out of scope\n- Windows support")
     );
+    let coverage = review().coverage;
+    assert!(
+        coverage
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.sources.iter().any(|s| s == "approved spec")),
+        "the reviewer judges the change against the approved spec: {coverage:?}"
+    );
+    assert!(coverage
+        .notes
+        .iter()
+        .any(|note| note == "intent: the approved spec of spec run \"cache\""));
 }
 
 #[test]
@@ -1153,7 +1165,7 @@ fn a_rejected_run_stops_its_coder_and_its_checks_and_stays_rejected() {
     let planner = wait_stage(&client, id, SpecStage::Planning)
         .session(SpecRole::Planner)
         .expect("planner");
-    save(
+    let saved = save(
         &client,
         id,
         planner,
@@ -1161,6 +1173,16 @@ fn a_rejected_run_stops_its_coder_and_its_checks_and_stays_rejected() {
         &plan(&check("true"), &check("true"), Some("true")),
     )
     .expect("plan saved");
+    let Response::SpecArtifactSaved { warnings } = saved else {
+        panic!("{saved:?}");
+    };
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("AC-1, AC-2 share one check (`true`)")),
+        "the planner hears that one command proves both criteria: {warnings:?}"
+    );
+    assert_eq!(detail(&client, id).shared_checks, warnings);
     gate(&client, id, GateKind::Plan, approve()).expect("G2");
     let coder = wait_stage(&client, id, SpecStage::Executing)
         .session(SpecRole::Coder)
@@ -1307,4 +1329,62 @@ fn an_agent_outside_the_run_cannot_pass_a_gate_or_launch_a_coder_before_the_plan
         matches!(&early, client::ClientError::Protocol(e) if e.message.contains("approves the plan")),
         "{early:?}"
     );
+}
+
+fn hook(client: &client::Client, session: SessionId, state: &str) {
+    let (state, question) = match state {
+        "question" => (domain::ActivityState::Waiting, true),
+        "waiting" => (domain::ActivityState::Waiting, false),
+        _ => (domain::ActivityState::Working, false),
+    };
+    let reply = client.request(Request::ReportAgentActivity {
+        session_id: session,
+        state,
+        source: "test".into(),
+        question,
+    });
+    assert_eq!(reply.expect("ReportAgentActivity"), Response::Ack);
+}
+
+#[test]
+fn a_drafter_waiting_on_a_question_holds_the_runs_attention_until_it_has_its_answer() {
+    let harness = common::Harness::new();
+    install_claude(&harness);
+    let repo = test_support::init_repo().expect("git repo");
+    let daemon = harness.boot();
+    let client = connect(&daemon, "spec-run-question");
+    let workspace = common::add_main_workspace(&client, repo.path());
+    let (id, drafter) = start(&client, workspace, options(worktree("spec/question")));
+    let mut terminal = None;
+    assert!(common::poll_until(Duration::from_secs(30), || {
+        terminal = common::session(&client, drafter).and_then(|s| s.terminal_id);
+        terminal.is_some()
+    }));
+    hook(&client, drafter, "working");
+    assert_eq!(detail(&client, id).run.attention, None);
+
+    hook(&client, drafter, "question");
+    let asked = detail(&client, id).run;
+    assert!(asked.needs_attention(), "{asked:?}");
+    assert!(
+        asked
+            .attention
+            .as_deref()
+            .is_some_and(|why| why.contains("drafter")),
+        "{asked:?}"
+    );
+    // The answer to the first of several questions is typed while the dialog stays open.
+    common::write_input(&client, terminal.expect("terminal"), "\r");
+    assert_eq!(detail(&client, id).run.attention, asked.attention);
+    let session = common::session(&client, drafter).expect("drafter");
+    assert_eq!(session.activity.state, domain::ActivityState::Waiting);
+
+    hook(&client, drafter, "working");
+    assert_eq!(detail(&client, id).run.attention, None);
+
+    // A permission prompt has no closing hook: the keystroke that answers it moves the run on.
+    hook(&client, drafter, "waiting");
+    assert!(detail(&client, id).run.attention.is_some());
+    common::write_input(&client, terminal.expect("terminal"), "\r");
+    assert_eq!(detail(&client, id).run.attention, None);
 }
