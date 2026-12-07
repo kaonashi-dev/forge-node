@@ -89,7 +89,8 @@ pub fn install_assets_with_ctl(
     let claude_settings_body = serde_json::json!({
         "hooks": {
             "UserPromptSubmit": [{ "hooks": hook("working") }],
-            "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": hook("waiting") }],
+            "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": hook("question") }],
+            "PostToolUse": [{ "matcher": "AskUserQuestion", "hooks": hook("working") }],
             "Stop": [{ "hooks": hook("idle") }],
             "PermissionRequest": [{
                 "hooks": hook("waiting")
@@ -483,7 +484,8 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&assets.claude_settings).unwrap()).unwrap();
         for (event, state) in [
             ("UserPromptSubmit", "working"),
-            ("PreToolUse", "waiting"),
+            ("PreToolUse", "question"),
+            ("PostToolUse", "working"),
             ("PermissionRequest", "waiting"),
             ("Notification", "waiting"),
             ("Stop", "idle"),
@@ -493,12 +495,10 @@ mod tests {
                 .unwrap()
                 .ends_with(state));
         }
-        assert_eq!(
-            settings["hooks"]["PreToolUse"][0]["matcher"],
-            "AskUserQuestion"
-        );
+        for event in ["PreToolUse", "PostToolUse"] {
+            assert_eq!(settings["hooks"][event][0]["matcher"], "AskUserQuestion");
+        }
         assert!(settings["hooks"]["SubagentStop"].is_null());
-        assert!(settings["hooks"]["PostToolUse"].is_null());
         assert!(std::fs::read_to_string(assets.activity)
             .unwrap()
             .contains("ctl='/a path/forgectl'"));

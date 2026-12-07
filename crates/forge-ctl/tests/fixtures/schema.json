@@ -30,6 +30,7 @@
     "guide",
     "schema",
     "providers",
+    "config reload",
     "run start",
     "run list",
     "run show",

@@ -1395,6 +1395,53 @@ fn exit_plan(value: &Value) -> Option<String> {
         .and_then(non_empty)
 }
 
+/// The skills a Claude run loaded through its `Skill` tool, in order, each
+/// once; empty for every other provider and for a transcript it cannot read.
+#[must_use]
+pub fn loaded_skills(provider: &str, transcript: &Path) -> Vec<String> {
+    let mut loaded: Vec<String> = Vec::new();
+    if provider != CLAUDE_PROVIDER {
+        return loaded;
+    }
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return loaded;
+    };
+    crate::jsonl::for_each(BufReader::new(file), bounded::MAX_RECORD_BYTES, |line| {
+        let Ok(line) = std::str::from_utf8(line) else {
+            return;
+        };
+        if !line.contains(r#""type":"assistant""#) || !line.contains(r#""Skill""#) {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+            return;
+        };
+        let blocks = value
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_array);
+        for block in blocks.into_iter().flatten() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_use")
+                || block.get("name").and_then(Value::as_str) != Some("Skill")
+            {
+                continue;
+            }
+            // Older Claude Code versions name the input `command`.
+            let input = block.get("input");
+            let name = input
+                .and_then(|input| input.get("skill").or_else(|| input.get("command")))
+                .and_then(Value::as_str)
+                .map(|name| name.trim().trim_start_matches('/'));
+            if let Some(name) = name.filter(|name| !name.is_empty()) {
+                if !loaded.iter().any(|known| known == name) {
+                    loaded.push(name.to_owned());
+                }
+            }
+        }
+    });
+    loaded
+}
+
 /// The last `limit` turns of a Claude `.jsonl`, oldest first.
 fn claude_turns(path: &Path, limit: usize) -> bounded::Conversation {
     let Ok(file) = std::fs::File::open(path) else {
@@ -2712,6 +2759,30 @@ mod tests {
             last_of(&lines).as_deref(),
             Some("{\"schema\":\"forge.review/v1\"}")
         );
+    }
+
+    #[test]
+    fn the_loaded_skills_are_the_skill_tool_calls_in_order_each_once() {
+        let lines = [
+            assistant(serde_json::json!([
+                {"type": "text", "text": "Loading the guidance"},
+                {"type": "tool_use", "name": "Skill", "input": {"skill": "acme:review-standards"}}
+            ])),
+            assistant(serde_json::json!([
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "Skill"}},
+                {"type": "tool_use", "name": "Skill", "input": {"command": "/payments"}},
+                {"type": "tool_use", "name": "Skill", "input": {"skill": "acme:review-standards"}}
+            ])),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(
+            loaded_skills(CLAUDE_PROVIDER, &path),
+            ["acme:review-standards", "payments"]
+        );
+        assert!(loaded_skills("cursor", &path).is_empty());
+        assert!(loaded_skills(CLAUDE_PROVIDER, &dir.path().join("missing.jsonl")).is_empty());
     }
 
     #[test]

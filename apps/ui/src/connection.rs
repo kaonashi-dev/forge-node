@@ -113,6 +113,9 @@ pub enum Command {
     Config {
         generation: u64,
     },
+    ReloadConfig {
+        generation: u64,
+    },
     KillSession(SessionId),
     CloseSession(SessionId),
     RebaseStep {
@@ -153,8 +156,11 @@ pub enum Command {
     /// `force` re-reads past the daemon's cache TTL.
     RefreshPullRequests {
         force: bool,
+        project_id: Option<domain::ProjectId>,
     },
     FetchPullRequest(crate::pr_url::PullRequestLink),
+    MergeContext(crate::pr_url::PullRequestLink),
+    MergePullRequest(Box<MergeAsk>),
     DraftCommit {
         workspace_id: WorkspaceId,
     },
@@ -174,6 +180,11 @@ pub enum Command {
         read_only: bool,
         /// The provider's own id of a conversation to re-enter.
         resume: Option<String>,
+    },
+    TrustReviewPacks {
+        workspace_id: WorkspaceId,
+        provider_id: domain::AgentProviderId,
+        profile_id: Option<domain::AgentProfileId>,
     },
     /// A Forge Review chat: an ordinary writable agent, guarded by its prompt.
     CreateReviewChat {
@@ -225,6 +236,7 @@ pub enum Command {
         preset: Option<String>,
         tier: Option<domain::Tier>,
         provider: Option<String>,
+        profile: Option<domain::AgentProfileId>,
         instructions: Option<String>,
     },
     ReviewConfig {
@@ -433,6 +445,16 @@ pub enum Command {
 /// checked on the base64 text before decoding allocates.
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeAsk {
+    pub link: crate::pr_url::PullRequestLink,
+    pub method: domain::MergeMethod,
+    pub subject: String,
+    pub body: String,
+    pub head_oid: String,
+    pub delete_branch: bool,
+}
+
 /// The daemon's configuration as Settings shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigView {
@@ -522,6 +544,11 @@ pub enum UiEvent {
     Config {
         generation: u64,
         result: Result<Box<ConfigView>, String>,
+    },
+    /// `(changed keys, keys waiting for a restart)`.
+    ConfigReloaded {
+        generation: u64,
+        result: Result<(Vec<String>, Vec<String>), String>,
     },
     /// The daemon refused an `OpenPullRequestWithAgent` for this checkout.
     OpenPrRefused {
@@ -874,6 +901,19 @@ impl ConnectionHandle {
         })
     }
 
+    pub fn trust_review_packs(
+        &self,
+        workspace_id: WorkspaceId,
+        provider_id: domain::AgentProviderId,
+        profile_id: Option<domain::AgentProfileId>,
+    ) -> Result<(), String> {
+        self.send(Command::TrustReviewPacks {
+            workspace_id,
+            provider_id,
+            profile_id,
+        })
+    }
+
     pub fn create_review_chat(
         &self,
         workspace_id: WorkspaceId,
@@ -989,6 +1029,10 @@ impl ConnectionHandle {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one per StartReview field the GUI sets, so a caller cannot misplace them"
+    )]
     pub fn start_review(
         &self,
         generation: u64,
@@ -996,6 +1040,7 @@ impl ConnectionHandle {
         preset: Option<String>,
         tier: Option<domain::Tier>,
         provider: Option<String>,
+        profile: Option<domain::AgentProfileId>,
         instructions: Option<String>,
     ) -> Result<(), String> {
         self.send(Command::StartReview {
@@ -1004,6 +1049,7 @@ impl ConnectionHandle {
             preset,
             tier,
             provider,
+            profile,
             instructions,
         })
     }
@@ -1268,8 +1314,20 @@ impl ConnectionHandle {
         })
     }
 
-    pub fn refresh_pull_requests(&self, force: bool) -> Result<(), String> {
-        self.send(Command::RefreshPullRequests { force })
+    pub fn refresh_pull_requests(
+        &self,
+        force: bool,
+        project_id: Option<domain::ProjectId>,
+    ) -> Result<(), String> {
+        self.send(Command::RefreshPullRequests { force, project_id })
+    }
+
+    pub fn merge_context(&self, link: crate::pr_url::PullRequestLink) -> Result<(), String> {
+        self.send(Command::MergeContext(link))
+    }
+
+    pub fn merge_pull_request(&self, ask: MergeAsk) -> Result<(), String> {
+        self.send(Command::MergePullRequest(Box::new(ask)))
     }
 
     pub fn fetch_pull_request(&self, link: crate::pr_url::PullRequestLink) -> Result<(), String> {
@@ -1316,6 +1374,10 @@ impl ConnectionHandle {
 
     pub fn config(&self, generation: u64) -> Result<(), String> {
         self.send(Command::Config { generation })
+    }
+
+    pub fn reload_config(&self, generation: u64) -> Result<(), String> {
+        self.send(Command::ReloadConfig { generation })
     }
 
     pub fn migrate_storage(
@@ -2397,6 +2459,18 @@ fn handle_fixture_command(
                 started,
             );
         }
+        Command::MergeContext(_)
+        | Command::MergePullRequest(_)
+        | Command::TrustReviewPacks { .. } => {
+            fixture_result(
+                generation,
+                command_label(&command),
+                Err("the recorded snapshot has no daemon to ask".into()),
+                sink,
+                metrics,
+                started,
+            );
+        }
         Command::SetFindingFeedback { .. }
         | Command::ClearReviewSuppression { .. }
         | Command::SendSessionPrompt { .. } => {
@@ -2529,6 +2603,16 @@ fn handle_fixture_command(
                     generation,
                     spec_run_id,
                     result: Err("the recorded snapshot has no spec runs".into()),
+                }]);
+            }
+        }
+        Command::ReloadConfig {
+            generation: command_generation,
+        } => {
+            if command_generation == generation {
+                sink(vec![UiEvent::ConfigReloaded {
+                    generation,
+                    result: Err("the recorded snapshot has no daemon to reload".into()),
                 }]);
             }
         }
@@ -2929,6 +3013,8 @@ pub(crate) fn fixture_review_config() -> domain::ReviewSettings {
         rules: Vec::new(),
         errors: Vec::new(),
         suppressions: Vec::new(),
+        reviewers: Vec::new(),
+        skills: Vec::new(),
     }
 }
 
@@ -3669,6 +3755,31 @@ fn handle_live_command(
                 started,
             );
         }
+        Command::TrustReviewPacks {
+            workspace_id,
+            provider_id,
+            profile_id,
+        } => {
+            metrics.note_socket_op();
+            let result = client
+                .trust_review_packs(workspace_id, provider_id.clone(), profile_id)
+                .map(|(session_id, _)| {
+                    sink(vec![UiEvent::SessionOpened {
+                        generation,
+                        session_id,
+                    }]);
+                    format!("started {provider_id} in the review packs")
+                })
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "TrustReviewPacks",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
         Command::CreateReviewChat {
             workspace_id,
             provider_id,
@@ -3837,6 +3948,7 @@ fn handle_live_command(
             preset,
             tier,
             provider,
+            profile,
             instructions,
         } => {
             if command_generation != generation {
@@ -3849,6 +3961,7 @@ fn handle_live_command(
                     target,
                     tier,
                     provider,
+                    profile,
                     preset,
                     instructions,
                     domain::AgentLaunchOptions::default(),
@@ -4249,10 +4362,57 @@ fn handle_live_command(
                 started,
             );
         }
-        Command::RefreshPullRequests { force } => {
+        Command::MergeContext(link) => {
             metrics.note_socket_op();
             let result = client
-                .refresh_pull_requests(force)
+                .get_pull_request_merge_context(link.host, link.repository, link.number)
+                .map(|()| "reading".to_string())
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "GetPullRequestMergeContext",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
+        Command::MergePullRequest(ask) => {
+            metrics.note_socket_op();
+            let MergeAsk {
+                link,
+                method,
+                subject,
+                body,
+                head_oid,
+                delete_branch,
+            } = *ask;
+            let result = client
+                .merge_pull_request(
+                    link.host,
+                    link.repository,
+                    link.number,
+                    method,
+                    subject,
+                    body,
+                    head_oid,
+                    delete_branch,
+                )
+                .map(|()| "merging".to_string())
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "MergePullRequest",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
+        Command::RefreshPullRequests { force, project_id } => {
+            metrics.note_socket_op();
+            let result = client
+                .refresh_pull_requests(force, project_id)
                 .map(|()| "refreshing".to_string())
                 .map_err(|error| error.to_string());
             live_result(
@@ -4413,6 +4573,19 @@ fn handle_live_command(
                 .map(Box::new)
                 .map_err(|error| error.to_string());
             sink(vec![UiEvent::Paths { generation, result }]);
+        }
+        Command::ReloadConfig {
+            generation: command_generation,
+        } => {
+            if command_generation != generation {
+                return;
+            }
+            metrics.note_socket_op();
+            let result = client
+                .reload_config()
+                .map(|(_, changed, restart_required)| (changed, restart_required))
+                .map_err(|error| error.to_string());
+            sink(vec![UiEvent::ConfigReloaded { generation, result }]);
         }
         Command::Config {
             generation: command_generation,
@@ -5086,6 +5259,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Usage { .. } => "GetUsageAnalytics",
         Command::Paths { .. } => "GetPaths",
         Command::Config { .. } => "GetConfig",
+        Command::ReloadConfig { .. } => "ReloadConfig",
         Command::KillSession(_) => "KillSession",
         Command::RestartSession(_) => "RestartSession",
         Command::DeleteTranscript { .. } => "DeleteExternalSession",
@@ -5099,10 +5273,13 @@ fn command_label(command: &Command) -> &'static str {
         Command::SpecGate { .. } => "SpecGate",
         Command::RefreshPullRequests { .. } => "RefreshPullRequests",
         Command::FetchPullRequest(_) => "FetchPullRequest",
+        Command::MergeContext(_) => "GetPullRequestMergeContext",
+        Command::MergePullRequest(_) => "MergePullRequest",
         Command::DraftCommit { .. } => "DraftWithJuva",
         Command::Commit { .. } => "CreateCommit",
         Command::CreateAgent { .. } => "CreateAgentSession",
         Command::CreateReviewChat { .. } => "CreateReviewChat",
+        Command::TrustReviewPacks { .. } => "TrustReviewPacks",
         Command::CreateChild { .. } => "CreateChildSession",
         Command::SessionTranscript { .. } => "GetSessionTranscript",
         Command::SessionConversation { .. } => "GetSessionConversation",

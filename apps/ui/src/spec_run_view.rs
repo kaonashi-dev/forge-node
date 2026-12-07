@@ -400,7 +400,7 @@ fn cells(k: &Kit, key: String, columns: [(String, Option<f32>, bool); 4], ink: r
     line
 }
 
-fn planned_checks(k: &Kit, checks: &[(String, String)]) -> El {
+fn planned_checks(k: &Kit, checks: &[(String, String)], shared: &[String]) -> El {
     let mut table = col()
         .key("spec-planned-checks")
         .role("table")
@@ -432,6 +432,15 @@ fn planned_checks(k: &Kit, checks: &[(String, String)]) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 ),
+        );
+    }
+    for (index, warning) in shared.iter().enumerate() {
+        table = table.child(
+            text(warning.clone())
+                .font(k.ty.small)
+                .color(k.c.warning.fg)
+                .wrap()
+                .key(format!("spec-shared-check-{index}")),
         );
     }
     table
@@ -810,7 +819,11 @@ fn stage_body(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDet
                     detail.plan.as_deref(),
                     "The plan has not been saved yet.",
                 ))
-                .child(planned_checks(k, &detail.planned_checks));
+                .child(planned_checks(
+                    k,
+                    &detail.planned_checks,
+                    &detail.shared_checks,
+                ));
             if let Some(editor) = options_editor(k, panel, run.stage) {
                 body = body.child(editor);
             }
@@ -1017,6 +1030,7 @@ mod tests {
             report: None,
             exit: None,
             planned_checks: vec![("AC-1".into(), "cargo test".into())],
+            shared_checks: Vec::new(),
             manual_checks: Vec::new(),
         };
         assert!(s.apply_spec_run(run.id, Ok(Box::new(detail.clone()))));

@@ -23,6 +23,8 @@ use super::{
 pub enum ActivityTrigger {
     /// Provider hook. Only `Working`, `Waiting`, and `Idle` are applied.
     Hook(ActivityState),
+    /// Provider hook: the agent opened a question. Waiting until a hook says otherwise.
+    Question,
     /// Bytes written to the PTY while the session was idle or waiting.
     Input,
     /// Time passed with no hook and no input.
@@ -42,10 +44,22 @@ pub fn apply_activity(
         ActivityTrigger::Silence => return current.clone(),
         ActivityTrigger::ProcessExit => return current.clone(),
         ActivityTrigger::Input => {
-            if !matches!(current.state, ActivityState::Idle | ActivityState::Waiting) {
+            let answering = current.evidence == Some(ActivityEvidence::Question);
+            if answering || !matches!(current.state, ActivityState::Idle | ActivityState::Waiting) {
                 return current.clone();
             }
             ActivityState::Working
+        }
+        ActivityTrigger::Question => {
+            return AgentActivity {
+                state: ActivityState::Waiting,
+                since: if current.state == ActivityState::Waiting {
+                    current.since
+                } else {
+                    now
+                },
+                evidence: Some(ActivityEvidence::Question),
+            };
         }
         ActivityTrigger::Hook(state) => match state {
             ActivityState::Working | ActivityState::Waiting | ActivityState::Idle => state,
@@ -58,6 +72,7 @@ pub fn apply_activity(
     let evidence = match trigger {
         ActivityTrigger::Input => Some(ActivityEvidence::Input),
         ActivityTrigger::Hook(_) => Some(ActivityEvidence::Hook),
+        ActivityTrigger::Question => Some(ActivityEvidence::Question),
         ActivityTrigger::ProcessExit => Some(ActivityEvidence::Exit),
         ActivityTrigger::Silence => None,
     };
@@ -1059,6 +1074,37 @@ mod tests {
             later,
         );
         assert_eq!(ignored.state, ActivityState::Working);
+    }
+
+    #[test]
+    fn answering_a_question_keeps_it_waiting_until_the_agent_says_it_is_answered() {
+        let working = AgentActivity {
+            state: ActivityState::Working,
+            since: earlier(10),
+            evidence: Some(ActivityEvidence::Hook),
+        };
+        let asked = apply_activity(&working, ActivityTrigger::Question, now());
+        assert_eq!(asked.state, ActivityState::Waiting);
+        let typed = apply_activity(&asked, ActivityTrigger::Input, now());
+        assert_eq!(typed, asked);
+        let notified = apply_activity(&asked, ActivityTrigger::Hook(ActivityState::Waiting), now());
+        assert_eq!(notified, asked);
+        let answered = apply_activity(&typed, ActivityTrigger::Hook(ActivityState::Working), now());
+        assert_eq!(answered.state, ActivityState::Working);
+
+        // A permission prompt has no closing hook, so the keystroke that answers it still counts.
+        let permission = apply_activity(
+            &working,
+            ActivityTrigger::Hook(ActivityState::Waiting),
+            now(),
+        );
+        let upgraded = apply_activity(&permission, ActivityTrigger::Question, now());
+        assert_eq!(upgraded.since, permission.since);
+        assert_eq!(upgraded.evidence, Some(ActivityEvidence::Question));
+        assert_eq!(
+            apply_activity(&permission, ActivityTrigger::Input, now()).state,
+            ActivityState::Working
+        );
     }
 
     #[test]

@@ -480,6 +480,9 @@ pub struct SpecRunDetail {
     /// Commands Forge runs, and the gate, as approved.
     #[serde(default)]
     pub planned_checks: Vec<(String, String)>,
+    /// Commands of `planned_checks` that prove several criteria at once, for G2.
+    #[serde(default)]
+    pub shared_checks: Vec<String>,
     /// Manual validations from the spec, for G3.
     #[serde(default)]
     pub manual_checks: Vec<String>,

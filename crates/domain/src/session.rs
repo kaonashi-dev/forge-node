@@ -319,6 +319,8 @@ pub enum ActivityState {
 #[non_exhaustive]
 pub enum ActivityEvidence {
     Hook,
+    /// A question the agent asked; only its own report closes it, never a keystroke answering it.
+    Question,
     Input,
     Exit,
     #[serde(other)]

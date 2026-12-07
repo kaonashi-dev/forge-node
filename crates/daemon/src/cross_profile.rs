@@ -175,6 +175,9 @@ fn refuse_agent_for_person(
     let (action, declared) = match request {
         Request::ApproveSandboxChecks { .. } => ("approving sandbox checks", None),
         Request::StartFixLoop { .. } => ("starting a fix loop", None),
+        Request::MergePullRequest { .. } => ("merging a pull request", None),
+        Request::TrustReviewPacks { .. } => ("trusting the review packs", None),
+        Request::ReloadConfig => ("reloading the configuration", None),
         Request::SpecGate {
             caller_session_id, ..
         } => ("passing a spec gate", *caller_session_id),
@@ -198,6 +201,7 @@ fn refuse_agent_for_person(
 fn agent_launcher(request: &Request) -> Option<Option<SessionId>> {
     match request {
         Request::CreateAgentSession { parent, .. } => Some(*parent),
+        Request::TrustReviewPacks { .. } => Some(None),
         Request::StartAttempt {
             caller_session_id, ..
         }

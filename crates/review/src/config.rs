@@ -146,6 +146,8 @@ pub struct Config {
     /// Instructions under the preset's, lowest first. Filled by the caller,
     /// never from `config.toml`.
     pub base_instructions: Vec<String>,
+    /// `skills`, under the preset's; the caller puts the daemon's first.
+    pub skills: Vec<String>,
 }
 
 impl Default for Config {
@@ -164,6 +166,7 @@ impl Default for Config {
             kb_enabled: true,
             auto_approve: AutoApprove::default(),
             base_instructions: Vec::new(),
+            skills: Vec::new(),
         }
     }
 }
@@ -314,6 +317,9 @@ impl Config {
                 parse_bool(kb, "kb", "enabled", &mut config.kb_enabled, &mut notes);
             }
             Some(_) => notes.push("review config: `[kb]` must be a table".into()),
+        }
+        if let Some(skills) = table.get("skills") {
+            config.skills = crate::skills::parse_skills(skills, "review config", &mut notes);
         }
         if table.contains_key("security") {
             notes.push(

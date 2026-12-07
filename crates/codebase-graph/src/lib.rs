@@ -809,7 +809,8 @@ struct Adjacency {
     by_path: HashMap<String, Vec<usize>>,
     out: Vec<Vec<(usize, EdgeKind)>>,
     incoming: Vec<Vec<(usize, EdgeKind)>>,
-    /// Distinct `Calls` targets; `calling_functions` is the inverse, from functions only.
+    /// Distinct `Calls` targets the project defines, what similarity compares: every
+    /// function shares `clone` or `push`. `calling_functions` is the inverse, from functions only.
     callees: Vec<Vec<usize>>,
     calling_functions: Vec<Vec<usize>>,
 }
@@ -841,7 +842,7 @@ impl Adjacency {
             if let (Some(&src), Some(&dst)) = (at.get(&edge.src), at.get(&edge.dst)) {
                 out[src].push((dst, edge.kind));
                 incoming[dst].push((src, edge.kind));
-                if edge.kind == EdgeKind::Calls {
+                if edge.kind == EdgeKind::Calls && graph.nodes[dst].kind != NodeKind::ExternalCall {
                     callees[src].push(dst);
                     if graph.nodes[src].kind == NodeKind::Function {
                         calling_functions[dst].push(src);
@@ -945,10 +946,31 @@ impl<'g> Index<'g> {
         self.adjacency.at.get(id).map(|&i| self.node(i))
     }
 
+    /// The function `id` names, by itself; empty for any other node.
+    fn function_at(&self, id: &NodeId) -> Vec<usize> {
+        self.adjacency
+            .at
+            .get(id)
+            .copied()
+            .filter(|&i| self.node(i).kind == NodeKind::Function)
+            .into_iter()
+            .collect()
+    }
+
     /// The functions (or files, for a top-level call) that call a function named `name`.
     #[must_use]
     pub fn callers(&self, name: &str) -> Vec<&'g Node> {
-        self.collect(self.functions(name).into_iter().flat_map(|f| {
+        self.callers_in(&self.functions(name))
+    }
+
+    /// [`Index::callers`] of the one function `id`, not every function sharing its name.
+    #[must_use]
+    pub fn callers_of(&self, id: &NodeId) -> Vec<&'g Node> {
+        self.callers_in(&self.function_at(id))
+    }
+
+    fn callers_in(&self, functions: &[usize]) -> Vec<&'g Node> {
+        self.collect(functions.iter().flat_map(|&f| {
             self.adjacency.incoming[f]
                 .iter()
                 .filter(|(_, k)| *k == EdgeKind::Calls)
@@ -960,7 +982,17 @@ impl<'g> Index<'g> {
     /// What functions named `name` call, project functions before external calls.
     #[must_use]
     pub fn callees(&self, name: &str) -> Vec<&'g Node> {
-        let mut found = self.collect(self.functions(name).into_iter().flat_map(|f| {
+        self.callees_in(&self.functions(name))
+    }
+
+    /// [`Index::callees`] of the one function `id`.
+    #[must_use]
+    pub fn callees_of(&self, id: &NodeId) -> Vec<&'g Node> {
+        self.callees_in(&self.function_at(id))
+    }
+
+    fn callees_in(&self, functions: &[usize]) -> Vec<&'g Node> {
+        let mut found = self.collect(functions.iter().flat_map(|&f| {
             self.adjacency.out[f]
                 .iter()
                 .filter(|(_, k)| *k == EdgeKind::Calls)
@@ -971,12 +1003,22 @@ impl<'g> Index<'g> {
         found
     }
 
-    /// Up to three other functions whose callees overlap `name`'s by a Jaccard index of at least 0.5.
+    /// Up to three other functions whose project callees overlap `name`'s by a
+    /// Jaccard index of at least 0.5.
     #[must_use]
     pub fn similar(&self, name: &str) -> Vec<&'g Node> {
-        let mine = self.functions(name);
+        self.similar_in(&self.functions(name))
+    }
+
+    /// [`Index::similar`] to the one function `id`.
+    #[must_use]
+    pub fn similar_to(&self, id: &NodeId) -> Vec<&'g Node> {
+        self.similar_in(&self.function_at(id))
+    }
+
+    fn similar_in(&self, mine: &[usize]) -> Vec<&'g Node> {
         let mut scored: Vec<(f64, usize)> = Vec::new();
-        for &f in &mine {
+        for &f in mine {
             let calls = &self.adjacency.callees[f];
             let mut shared_with: HashMap<usize, usize> = HashMap::new();
             for &callee in calls {

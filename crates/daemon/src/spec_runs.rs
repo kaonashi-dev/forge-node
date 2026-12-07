@@ -152,6 +152,50 @@ fn attention(daemon: &Daemon, id: SpecRunId, why: String) {
     });
 }
 
+fn waiting_on_person(role: SpecRole) -> &'static str {
+    match role {
+        SpecRole::Drafter => {
+            "the drafter is waiting on you: a question or a permission in its session"
+        }
+        SpecRole::Planner => {
+            "the planner is waiting on you: a question or a permission in its session"
+        }
+        SpecRole::Coder => "the coder is waiting on you: a question or a permission in its session",
+        SpecRole::Check => "a check is waiting on you in its session",
+    }
+}
+
+/// A run's agent waiting on a person raises the run's attention, and moving on clears it; a
+/// reason the run raised itself is never replaced or cleared here.
+pub(crate) fn note_activity(daemon: &Daemon, session: SessionId, state: domain::ActivityState) {
+    let mut runs = daemon.spec_runs.lock();
+    let Some(run) = runs
+        .values_mut()
+        .filter(|run| run.owns_session(session) && !run.stage.is_closed())
+        .max_by_key(|run| run.created_at)
+    else {
+        return;
+    };
+    let Some(role) = run
+        .sessions
+        .iter()
+        .rev()
+        .find(|s| s.session_id == session)
+        .map(|s| s.role)
+    else {
+        return;
+    };
+    let why = waiting_on_person(role);
+    run.attention = match (state, run.attention.as_deref()) {
+        (domain::ActivityState::Waiting, None) => Some(why.to_owned()),
+        (domain::ActivityState::Waiting, _) => return,
+        (_, Some(current)) if current == why => None,
+        _ => return,
+    };
+    run.updated_at = Timestamp::now();
+    publish(daemon, run.clone());
+}
+
 fn dir_of(daemon: &Daemon, id: SpecRunId) -> PathBuf {
     daemon.forge_paths().home.join(DIR).join(id.to_string())
 }
@@ -837,8 +881,9 @@ pub(crate) fn save(
             expect_stage(&run, &[SpecStage::Planning, SpecStage::PlanGate])?;
             let (_, doc) = approved_spec(&dir, run.spec_sha256.as_deref())?;
             let actions = project_actions(daemon, run.project_id);
-            let (_, gate) = schema::parse_plan(&content, &doc, &actions)
+            let (plan, gate) = schema::parse_plan(&content, &doc, &actions)
                 .map_err(|e| invalid("plan refused", e))?;
+            warnings.extend(schema::shared_checks(&plan.checks(None)));
             write_file(&dir, "plan.md", &content)?;
             let sha = sha256(&content);
             update(daemon, run.id, |run| {
@@ -2011,6 +2056,7 @@ fn start_forge_review(daemon: &Arc<Daemon>, run: &SpecRunView) {
         None,
         None,
         None,
+        None,
         approved_scope(daemon, run),
         domain::AgentLaunchOptions::default(),
         domain::ReviewerOptions {
@@ -2036,6 +2082,52 @@ fn start_forge_review(daemon: &Arc<Daemon>, run: &SpecRunView) {
 
 /// The approved spec's "Out of scope" as review instructions, which Forge Review reads back as
 /// acknowledged scope: the run does not pass a pull request description.
+/// What a review of a spec run's checkout reads from the spec a person approved.
+pub(crate) struct ApprovedSpec {
+    pub(crate) run_name: String,
+    /// The spec without its `forge.spec` block.
+    pub(crate) prose: String,
+    /// The risk families the spec covers with criteria, in its order.
+    pub(crate) risks: Vec<domain::Hypothesis>,
+}
+
+fn spec_approved(run: &SpecRunView) -> bool {
+    match run.stage {
+        SpecStage::Drafting | SpecStage::SpecGate | SpecStage::Rejected | SpecStage::Exited => {
+            false
+        }
+        // The short route folds the spec into the plan gate.
+        SpecStage::PlanGate => run.route != Route::Short,
+        _ => true,
+    }
+}
+
+/// The approved spec of the newest run whose coder works in `workspace`, read off every lock.
+pub(crate) fn approved_for(daemon: &Daemon, workspace: WorkspaceId) -> Option<ApprovedSpec> {
+    let run = daemon
+        .spec_runs
+        .lock()
+        .values()
+        .filter(|run| {
+            spec_approved(run) && run.coder_workspace_id.unwrap_or(run.workspace_id) == workspace
+        })
+        .max_by_key(|run| run.created_at)
+        .cloned()?;
+    let (text, _) = approved_spec(&dir_of(daemon, run.id), run.spec_sha256.as_deref()).ok()?;
+    let risks = draft::spec_block(&text)
+        .map(|block| block.risks)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|risk| !risk.criteria.is_empty())
+        .filter_map(|risk| domain::Hypothesis::from_name(&risk.hypothesis))
+        .collect();
+    Some(ApprovedSpec {
+        run_name: run.name,
+        prose: draft::prose(&text),
+        risks,
+    })
+}
+
 fn approved_scope(daemon: &Daemon, run: &SpecRunView) -> Option<String> {
     let (text, _) = approved_spec(&dir_of(daemon, run.id), run.spec_sha256.as_deref()).ok()?;
     let scope = review::acknowledged_scope(&draft::prose(&text))?;
@@ -2128,10 +2220,16 @@ pub(crate) fn detail(daemon: &Daemon, id: SpecRunId) -> Result<Response, Protoco
     let dir = dir_of(daemon, id);
     let spec = read_file(&dir, "spec.md", schema::MAX_SPEC_BYTES);
     let doc = spec.as_deref().and_then(|s| schema::parse_spec(s).ok());
-    let planned_checks = approved_plan(daemon, &run)
-        .map(|(_, plan)| {
-            let mut checks: Vec<(String, String)> = plan
-                .checks(None)
+    let planned = approved_plan(daemon, &run)
+        .ok()
+        .map(|(_, plan)| plan.checks(None));
+    let shared_checks = planned
+        .as_deref()
+        .map(schema::shared_checks)
+        .unwrap_or_default();
+    let planned_checks = planned
+        .map(|planned| {
+            let mut checks: Vec<(String, String)> = planned
                 .into_iter()
                 .map(|c| (c.criterion, c.command))
                 .collect();
@@ -2157,6 +2255,7 @@ pub(crate) fn detail(daemon: &Daemon, id: SpecRunId) -> Result<Response, Protoco
         report: read_file(&dir, "report.md", REPORT_FILE_BYTES),
         exit: read_file(&dir, "exit.md", schema::MAX_SPEC_BYTES),
         planned_checks,
+        shared_checks,
         manual_checks,
         run,
     })))

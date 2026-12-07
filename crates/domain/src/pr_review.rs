@@ -88,6 +88,8 @@ const SHOW_ME_BODY: &str = "Help the person understand this pull request \
 const READ_INSTRUCTIONS: &str = "Read the pull request first, with the GitHub CLI:\n\
      \n\
      - `gh pr view {number} --repo {repo} --comments`\n\
+     - `gh pr view {number} --repo {repo} --json commits`, separately: with \
+     `--json`, `gh` prints only the JSON\n\
      - `gh pr diff {number} --repo {repo}`\n\
      \n\
      This review is read-only; the rules at the end of this prompt hold \
@@ -144,9 +146,19 @@ pub fn builtin_recipes() -> Vec<ReviewRecipe> {
             body: "Review this pull request the way a careful colleague would \
                    before approving it.\n\
                    \n\
+                   Start from what it says it does: its title, its \
+                   description, the issues it links and its commit messages \
+                   (the `--json commits` read below). Later commits and the \
+                   description supersede earlier commits. List those claims \
+                   and check each against the diff and the code it calls; a \
+                   claim that is missing, partial or behaves differently from \
+                   what is stated is a finding.\n\
+                   \n\
                    Lead with a verdict — approve, approve with comments, or \
-                   request changes — and one sentence saying why. Then list \
-                   what you found, most serious first, each as `path:line` \
+                   request changes — and one sentence saying whether the \
+                   implementation matches what the pull request claims, and \
+                   why. Then lead with the claim gaps, then the other \
+                   findings, most serious first, each as `path:line` \
                    plus what breaks and when. Say plainly when a change needs \
                    a test it does not have.\n\
                    \n\
@@ -163,14 +175,25 @@ pub fn builtin_recipes() -> Vec<ReviewRecipe> {
                    only against itself. Open the files it touches and their \
                    callers.\n\
                    \n\
-                   Look for: a case the change does not handle, an invariant \
+                   Start from what it says it does: its title, its \
+                   description, the issues it links and its commit messages \
+                   (the `--json commits` read below). Later commits and the \
+                   description supersede earlier commits. List those claims \
+                   and trace each one through every layer it has to cross — \
+                   wire type, handler, client and interface, or schema and \
+                   code; a claim that is missing, partial or behaves \
+                   differently from what is stated is a finding.\n\
+                   \n\
+                   Then look for: a case the change does not handle, an invariant \
                    it breaks somewhere else, an error path that silently \
                    swallows a failure, work that grows with the input where \
                    the caller assumed it would not, and a public contract that \
                    changed without its callers changing.\n\
                    \n\
-                   Lead with a verdict and one sentence. Then the findings, \
-                   most serious first, each as `path:line` with the concrete \
+                   Lead with a verdict and one sentence saying whether the \
+                   implementation matches what was claimed. Then lead with \
+                   the claim gaps, then the other findings, most serious \
+                   first, each as `path:line` with the concrete \
                    input or state that makes it go wrong. A finding you cannot \
                    make concrete is a question, not a finding — say so."
                 .to_string(),
@@ -379,7 +402,11 @@ mod tests {
     fn the_prompt_names_the_pull_request_for_gh() {
         let prompt = compose_review_prompt(&recipe_or_default(None), &pull_request(), "");
         assert!(prompt.contains("gh pr diff 128 --repo acme/widget"));
-        assert!(prompt.contains("gh pr view 128 --repo acme/widget"));
+        assert!(prompt.contains("gh pr view 128 --repo acme/widget --comments`"));
+        assert!(
+            prompt.contains("`gh pr view 128 --repo acme/widget --json commits`, separately"),
+            "with --json, gh drops the body and the comments"
+        );
         assert!(!prompt.contains('{'), "an unreplaced placeholder survived");
         assert!(prompt.contains("github.com/acme/widget #128"));
         assert!(prompt.contains("diff-view → main"));
@@ -459,6 +486,38 @@ mod tests {
 
         let review = compose_review_prompt(&recipe_or_default(None), &pr, "");
         assert!(!review.contains("forge-show-me"), "a review writes nothing");
+    }
+
+    #[test]
+    fn the_review_recipes_check_the_claims_first_and_judge_the_implementation_by_them() {
+        for id in ["standard", "deep"] {
+            let body = recipe_or_default(Some(id)).body;
+            for phrase in [
+                "Start from what it says it does: its title, its description, the issues it \
+                 links and its commit messages",
+                "List those claims",
+                "the `--json commits` read below",
+                "Later commits and the description supersede earlier commits.",
+                "missing, partial or behaves differently from what is stated is a finding",
+                "whether the implementation matches what",
+                "lead with the claim gaps, then the other findings, most serious first",
+            ] {
+                assert!(body.contains(phrase), "{id}: {phrase}");
+            }
+            assert!(!body.contains("on the same `gh pr view`"), "{id}");
+            assert!(
+                body.find("List those claims") < body.find("Lead with a verdict"),
+                "{id}: the claims come before the verdict and the other findings"
+            );
+        }
+        for id in ["security", SHOW_ME_RECIPE] {
+            assert!(
+                !recipe_or_default(Some(id))
+                    .body
+                    .contains("List those claims"),
+                "{id}"
+            );
+        }
     }
 
     #[test]

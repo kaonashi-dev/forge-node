@@ -100,7 +100,7 @@ impl Daemon {
                 .unwrap_or(DEFAULT_ITERATIONS)
                 .clamp(1, MAX_ITERATIONS),
             provider: AgentProviderId::new(
-                provider.unwrap_or_else(|| self.config.review.provider.clone()),
+                provider.unwrap_or_else(|| self.config().review.provider.clone()),
             ),
             profile_id,
             target: run.target,
@@ -234,7 +234,8 @@ impl Daemon {
                 return Ok(true);
             };
             let hooked = session.activity.evidence == Some(ActivityEvidence::Hook);
-            if hooked && session.activity.state == ActivityState::Waiting {
+            let asked = session.activity.evidence == Some(ActivityEvidence::Question);
+            if (hooked || asked) && session.activity.state == ActivityState::Waiting {
                 return Err(Stop::FixerWaiting);
             }
             Ok(hooked && session.activity.state == ActivityState::Idle
@@ -254,6 +255,7 @@ impl Daemon {
             job.target.clone(),
             request.tier,
             Some(job.review_provider.clone()),
+            request.profile_id,
             request.preset,
             request.instructions,
             request.options,
@@ -296,7 +298,7 @@ impl Daemon {
     ) -> Result<(), Stop> {
         let (wake_tx, wake_rx) = flume::bounded(1);
         self.lock().task_waiters.push(wake_tx);
-        let budget = Duration::from_secs(self.config.review.timeout_secs.clamp(1, 24 * 3600));
+        let budget = Duration::from_secs(self.config().review.timeout_secs.clamp(1, 24 * 3600));
         let deadline = Instant::now() + budget;
         loop {
             let cancelled = self.lock().fix_loops.get(&workspace_id) == Some(&true);

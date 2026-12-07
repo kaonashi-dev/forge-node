@@ -2,10 +2,10 @@
 
 use domain::orchestration::{Attempt, Run, Task};
 use domain::{
-    AgentProfile, DetectionResult, EditorFrame, JuvaDraft, Project, ProjectAction, ProjectGroup,
-    ProjectGroupId, ProjectId, ProviderUsage, PullRequestDraft, PullRequestState, RunId, Session,
-    SessionId, ShareAction, ShareRule, ShareTrigger, TerminalDelta, TerminalId, TerminalSnapshot,
-    Workspace, WorkspaceId, WorktreeIgnore,
+    AgentProfile, DetectionResult, EditorFrame, JuvaDraft, MergeContext, Project, ProjectAction,
+    ProjectGroup, ProjectGroupId, ProjectId, ProviderUsage, PullRequestDraft, PullRequestState,
+    RunId, Session, SessionId, ShareAction, ShareRule, ShareTrigger, TerminalDelta, TerminalId,
+    TerminalSnapshot, Workspace, WorkspaceId, WorktreeIgnore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -264,6 +264,30 @@ pub enum DaemonEvent {
         number: u32,
         /// Why it is not available: not found, not open, no access, no `gh`.
         error: Option<String>,
+    },
+    /// A `GetPullRequestMergeContext` ended: the context, or why it is not available.
+    PullRequestMergeContextRead {
+        host: String,
+        repository: String,
+        number: u32,
+        context: Option<MergeContext>,
+        error: Option<String>,
+    },
+    /// A `MergePullRequest` ended. Merged when both `error` and `queued` are
+    /// `None`: the pull request has then already left the state a preceding
+    /// `PullRequestsUpdated` carried.
+    PullRequestMerged {
+        host: String,
+        repository: String,
+        number: u32,
+        /// GitHub's refusal: checks, reviews, conflicts, or a head that moved;
+        /// or a timeout, after which the merge may still have happened.
+        error: Option<String>,
+        /// GitHub accepted the merge without merging yet (a merge queue, or
+        /// auto-merge waiting on checks), or its state could not be read back;
+        /// a sentence for the person. The pull request stays listed.
+        #[serde(default)]
+        queued: Option<String>,
     },
     /// A watched file changed on disk (ADR-012).
     ///

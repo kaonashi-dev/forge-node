@@ -4,7 +4,7 @@
 //! construct `domain::Workspace` — this crate reports what git says; the
 //! daemon maps that into domain objects.
 
-use crate::command::{run_git, GitError};
+use crate::command::{run_git, run_git_bounded, GitError};
 use std::path::{Path, PathBuf};
 
 /// One ref as reported by `for-each-ref`.
@@ -643,6 +643,72 @@ fn parse_worktrees(text: &str) -> Vec<WorktreeEntry> {
         entries.push(entry);
     }
     entries
+}
+
+/// Output a listing of a review's configuration may take: thousands of paths.
+const LISTING_BYTES: usize = 1024 * 1024;
+
+/// Every blob under `dir` at `rev`, with its size in bytes, sorted by path.
+///
+/// # Errors
+/// A `rev` that does not name a commit or tree, or a listing over 1 MiB.
+pub fn tree_entries(repo: &Path, rev: &str, dir: &str) -> Result<Vec<(String, u64)>, GitError> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(GitError::CommandFailed {
+            args: vec!["ls-tree".into(), rev.into()],
+            stderr: "not a revision".into(),
+            status: -1,
+        });
+    }
+    let args = ["ls-tree", "-r", "-l", "-z", "--full-tree", rev, "--", dir];
+    let out = run_git_bounded(Some(repo), &args, LISTING_BYTES)?.ok(&args)?;
+    let mut entries: Vec<(String, u64)> = out
+        .stdout
+        .split('\0')
+        .filter_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let mut fields = meta.split_whitespace();
+            let (_mode, kind, _oid, size) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            (kind == "blob").then(|| Some((path.to_owned(), size.parse().ok()?)))?
+        })
+        .collect();
+    entries.sort();
+    Ok(entries)
+}
+
+/// The paths under `dir` whose working-tree content differs from `base`:
+/// tracked changes, staged or not, and untracked files that are not ignored.
+///
+/// # Errors
+/// Either listing failing or passing 1 MiB.
+pub fn changed_paths(repo: &Path, base: &str, dir: &str) -> Result<Vec<String>, GitError> {
+    let diff = ["diff", "--name-only", "-z", "--no-renames", base, "--", dir];
+    let untracked = [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        dir,
+    ];
+    let mut paths = Vec::new();
+    for args in [&diff[..], &untracked[..]] {
+        let out = run_git_bounded(Some(repo), args, LISTING_BYTES)?.ok(args)?;
+        paths.extend(
+            out.stdout
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 #[cfg(test)]

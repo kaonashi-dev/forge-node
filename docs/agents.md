@@ -569,23 +569,26 @@ installed on the machine, so workspace tests are not fully hermetic.
 
 ## Activity hooks
 
-A provider hook calls `forgectl hook --state working|waiting|idle`. The command
+A provider hook calls `forgectl hook --state working|waiting|question|idle`. The command
 always exits 0, even when the daemon is unreachable, and activity reports do not
-write SQLite. Silence does not change activity. `forge-activity.sh` drains
+write SQLite, except a spec run's `attention` when its agent starts or stops waiting. Silence does not change activity. `forge-activity.sh` drains
 stdin, exits 0 outside Forge, and uses the absolute sibling `forgectl` installed
 by the daemon, falling back to `command -v` only when that executable is absent.
-`waiting` also attempts BEL, but activity does not depend on `/dev/tty` being
-writable. Input changes both `idle` and `waiting` to `working`.
+`waiting` and `question` also attempt BEL, but activity does not depend on `/dev/tty` being
+writable. Input changes both `idle` and `waiting` to `working`, except a `question`: it is
+`waiting` until a hook reports otherwise, because the person types the answers to a
+multi-question dialog while it stays open.
 
-Claude installs `UserPromptSubmit → working`, `PreToolUse(AskUserQuestion)`,
-`PermissionRequest`, and matching `Notification → waiting`, and `Stop → idle`.
+Claude installs `UserPromptSubmit → working`, `PreToolUse(AskUserQuestion) → question`,
+`PostToolUse(AskUserQuestion) → working`, `PermissionRequest` and matching
+`Notification → waiting`, and `Stop → idle`.
 There is no `SubagentStop` hook: a child's completion must not idle its parent.
 There is no unrestricted `PostToolUse` hook. An explicit profile `--settings`
 or `--settings=…` suppresses Forge's entire settings injection, including
 activity; copy the generated hooks into that settings file if desired.
 
 OpenCode's V2 terminal-local plugin uses typed execution/permission/form
-events, filters other session families, and never applies a child's completion
+events, reports a form as `question`, filters other session families, and never applies a child's completion
 as the root's idle. It keeps one reporting
 child and one coalesced pending state; timeout kills the process group and
 unload removes subscriptions. An explicit `OPENCODE_CLI_CONFIG_CONTENT`

@@ -60,7 +60,7 @@ impl Daemon {
             ));
         }
         let mut prompt = domain::agent_prompt(
-            &self.config.pull_requests.system_prompt,
+            &self.config().pull_requests.system_prompt,
             &domain::WorkspaceDiff {
                 workspace_id,
                 branch: diff.branch,
@@ -129,8 +129,8 @@ impl Daemon {
         criteria: Option<&str>,
     ) {
         let options = domain::AgentLaunchOptions {
-            model: self.config.pull_requests.model.clone(),
-            effort: self.config.pull_requests.effort.clone(),
+            model: self.config().pull_requests.model.clone(),
+            effort: self.config().pull_requests.effort.clone(),
         };
         let session_id = match self.create_session_with_options(
             workspace_id,
@@ -217,7 +217,7 @@ impl Daemon {
     fn await_draft(&self, session_id: SessionId) -> Result<domain::PullRequestDraft, Failure> {
         let (wake_tx, wake_rx) = flume::bounded(1);
         self.lock().task_waiters.push(wake_tx);
-        let budget = self.config.pull_requests.timeout();
+        let budget = self.config().pull_requests.timeout();
         let deadline = Instant::now() + budget;
         loop {
             {

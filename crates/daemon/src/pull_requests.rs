@@ -22,6 +22,9 @@ use crate::config::GithubConfig;
 const CACHE_TTL: Duration = Duration::from_secs(60);
 /// Pull requests opened by URL that a listing refresh keeps; the oldest goes first.
 const MAX_PINNED: usize = 8;
+/// Forgotten pull requests a read that started earlier is filtered against. A
+/// read lasts one `gh` timeout, and nobody merges this many inside one.
+const MAX_FORGOTTEN: usize = 64;
 
 /// `(host, owner/name, number)`, lowercased: GitHub matches both case-insensitively.
 type PullRequestKey = (String, String, u32);
@@ -34,6 +37,14 @@ fn key_of(host: &str, repository: &str, number: u32) -> PullRequestKey {
     )
 }
 
+/// Per-pull-request work that coalesces against itself and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InFlight {
+    Fetch,
+    MergeContext,
+    Merge,
+}
+
 /// A completed pull-request refresh, plus the pull requests read one at a time.
 #[derive(Default)]
 pub struct Cache {
@@ -41,7 +52,11 @@ pub struct Cache {
     fingerprint: u64,
     state: PullRequestState,
     pinned: VecDeque<PullRequest>,
-    fetching: HashSet<PullRequestKey>,
+    in_flight: HashSet<(InFlight, PullRequestKey)>,
+    /// Bumped by every mutation a host read that started earlier cannot have seen.
+    generation: u64,
+    /// Each forgotten key with the generation its forgetting started.
+    forgotten: VecDeque<(u64, PullRequestKey)>,
 }
 
 impl Cache {
@@ -60,15 +75,39 @@ impl Cache {
         self.fresh_at(fingerprint, Instant::now())
     }
 
-    /// Replace the completed refresh associated with `fingerprint`.
-    pub fn update(&mut self, fingerprint: u64, state: PullRequestState) {
-        self.update_at(fingerprint, state, Instant::now());
+    /// Taken before a host read and handed back with its answer to [`Self::update`] or [`Self::pin_read`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Replace the completed refresh associated with `fingerprint`, read from
+    /// `generation`. A read that a mutation overtook is kept for display, minus
+    /// what was forgotten since, but never answers a later ask as fresh.
+    pub fn update(&mut self, fingerprint: u64, state: PullRequestState, generation: u64) {
+        self.update_at(fingerprint, state, generation, Instant::now());
     }
 
     /// Force the next matching lookup to refresh while retaining the last
     /// snapshot until its replacement arrives.
     pub fn invalidate(&mut self) {
         self.fetched_at = None;
+        self.generation += 1;
+    }
+
+    /// [`Self::pin`] a pull request read from `generation`, unless it was forgotten since.
+    #[must_use]
+    pub fn pin_read(&mut self, pull_request: PullRequest, generation: u64) -> bool {
+        let key = key_of(
+            &pull_request.host,
+            &pull_request.repository,
+            pull_request.number,
+        );
+        if self.forgotten_since(generation, &key) {
+            return false;
+        }
+        self.pin(pull_request);
+        true
     }
 
     /// Keep `pull_request` in every snapshot until [`MAX_PINNED`] newer ones push it out.
@@ -86,13 +125,37 @@ impl Cache {
         }
     }
 
-    /// `false` when a read of the same pull request is already in flight.
-    fn begin_fetch(&mut self, key: PullRequestKey) -> bool {
-        self.fetching.insert(key)
+    /// The project the cached listing was narrowed to.
+    #[must_use]
+    pub fn scope(&self) -> Option<ProjectId> {
+        self.state.project_id
     }
 
-    fn end_fetch(&mut self, key: &PullRequestKey) {
-        self.fetching.remove(key);
+    /// Drop a pull request that is no longer open from the listing and the pins.
+    fn forget(&mut self, key: &PullRequestKey) {
+        let other = |pr: &PullRequest| key_of(&pr.host, &pr.repository, pr.number) != *key;
+        self.state.pull_requests.retain(other);
+        self.pinned.retain(other);
+        self.forgotten.push_back((self.generation, key.clone()));
+        while self.forgotten.len() > MAX_FORGOTTEN {
+            self.forgotten.pop_front();
+        }
+        self.generation += 1;
+    }
+
+    fn forgotten_since(&self, generation: u64, key: &PullRequestKey) -> bool {
+        self.forgotten
+            .iter()
+            .any(|(at, forgotten)| *at >= generation && forgotten == key)
+    }
+
+    /// `false` when the same work on the same pull request is already in flight.
+    fn begin(&mut self, kind: InFlight, key: PullRequestKey) -> bool {
+        self.in_flight.insert((kind, key))
+    }
+
+    fn end(&mut self, kind: InFlight, key: PullRequestKey) {
+        self.in_flight.remove(&(kind, key));
     }
 
     fn fresh_at(&self, fingerprint: u64, now: Instant) -> Option<PullRequestState> {
@@ -103,10 +166,22 @@ impl Cache {
         fresh.then(|| self.snapshot())
     }
 
-    fn update_at(&mut self, fingerprint: u64, state: PullRequestState, now: Instant) {
+    fn update_at(
+        &mut self,
+        fingerprint: u64,
+        mut state: PullRequestState,
+        generation: u64,
+        now: Instant,
+    ) {
+        let overtaken = generation != self.generation;
+        if overtaken {
+            state.pull_requests.retain(|pr| {
+                !self.forgotten_since(generation, &key_of(&pr.host, &pr.repository, pr.number))
+            });
+        }
         self.fingerprint = fingerprint;
         self.state = state;
-        self.fetched_at = Some(now);
+        self.fetched_at = (!overtaken).then_some(now);
     }
 }
 
@@ -288,22 +363,25 @@ pub(crate) fn fetch(
     repository: &str,
     number: u32,
 ) -> Result<protocol::Response, protocol::ProtocolError> {
-    let target = single_target(host, repository, number, &daemon.config.github)
+    let target = single_target(host, repository, number, &daemon.config().github)
         .map_err(protocol::ProtocolError::invalid_request)?;
     let key = key_of(&target.host, &target.name_with_owner(), number);
-    if !daemon.pull_request_cache().begin_fetch(key.clone()) {
+    if !daemon
+        .pull_request_cache()
+        .begin(InFlight::Fetch, key.clone())
+    {
         return Ok(protocol::Response::Ack);
     }
     let echo = (host.to_owned(), repository.to_owned());
-    let worker = std::sync::Arc::clone(daemon);
-    let guard_key = key.clone();
+    let guard = InFlightGuard {
+        daemon: std::sync::Arc::clone(daemon),
+        kind: InFlight::Fetch,
+        key,
+    };
     std::thread::Builder::new()
         .name("forge-pr-fetch".into())
         .spawn(move || {
-            let _guard = FetchGuard {
-                daemon: std::sync::Arc::clone(&worker),
-                key: guard_key,
-            };
+            let worker = std::sync::Arc::clone(&guard.daemon);
             let error = fetch_and_pin(&worker, &target, number).err();
             if error.is_none() {
                 let state = worker.pull_request_cache().snapshot();
@@ -319,9 +397,9 @@ pub(crate) fn fetch(
                     number,
                     error,
                 });
+            drop(guard);
         })
         .map_err(|error| {
-            daemon.pull_request_cache().end_fetch(&key);
             protocol::ProtocolError::new(
                 protocol::ErrorCode::IoError,
                 format!("cannot start the pull-request read: {error}"),
@@ -330,47 +408,63 @@ pub(crate) fn fetch(
     Ok(protocol::Response::Ack)
 }
 
-/// Releases the coalescing key even when the worker panics.
-struct FetchGuard {
+/// Releases a coalescing key even when the worker panics, or never starts.
+struct InFlightGuard {
     daemon: std::sync::Arc<crate::Daemon>,
+    kind: InFlight,
     key: PullRequestKey,
 }
 
-impl Drop for FetchGuard {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.daemon.pull_request_cache().end_fetch(&self.key);
+        let key = std::mem::take(&mut self.key);
+        self.daemon.pull_request_cache().end(self.kind, key);
     }
 }
 
-fn fetch_and_pin(daemon: &crate::Daemon, target: &GitHubRepo, number: u32) -> Result<(), String> {
-    let (projects, path_entries) = daemon.pull_request_inputs();
-    let config = &daemon.config.github;
-    let cli = config.cli(path_entries);
-    let single = git_service::fetch_pull_request_with_cli(&cli, target, number)
-        .map_err(|error| classify_host_error(&cli, &target.host, &error).1)?;
-    let Some((row, lifecycle)) = single.found else {
-        let detail = single
-            .message
-            .map(|message| format!(": {message}"))
-            .unwrap_or_default();
-        return Err(format!(
-            "{}#{number} on {} was not found, or this GitHub account cannot see it{detail}",
-            target.name_with_owner(),
-            target.host
-        ));
-    };
+fn not_found(target: &GitHubRepo, number: u32, message: Option<String>) -> String {
+    let detail = message
+        .map(|message| format!(": {message}"))
+        .unwrap_or_default();
+    format!(
+        "{}#{number} on {} was not found, or this GitHub account cannot see it{detail}",
+        target.name_with_owner(),
+        target.host
+    )
+}
+
+/// `Err` naming the state of a pull request that is not open; `verb` is what only an open one can be.
+fn require_open(
+    lifecycle: git_service::PullRequestLifecycle,
+    repository: &str,
+    number: u32,
+    verb: &str,
+) -> Result<(), String> {
     let state = match lifecycle {
-        git_service::PullRequestLifecycle::Open => None,
-        git_service::PullRequestLifecycle::Merged => Some("merged"),
-        git_service::PullRequestLifecycle::Closed => Some("closed"),
-        git_service::PullRequestLifecycle::Unknown => Some("not open"),
+        git_service::PullRequestLifecycle::Open => return Ok(()),
+        git_service::PullRequestLifecycle::Merged => "merged",
+        git_service::PullRequestLifecycle::Closed => "closed",
+        git_service::PullRequestLifecycle::Unknown => "not open",
     };
-    if let Some(state) = state {
-        return Err(format!(
-            "{}#{number} is {state}; only an open pull request can be reviewed",
-            row.repository
-        ));
-    }
+    Err(format!(
+        "{repository}#{number} is {state}; only an open pull request can be {verb}"
+    ))
+}
+
+fn fetch_and_pin(daemon: &crate::Daemon, target: &GitHubRepo, number: u32) -> Result<(), String> {
+    let (projects, path_entries) = daemon.pull_request_inputs(None);
+    let config = &daemon.config().github;
+    let cli = config.cli(path_entries);
+    let generation = daemon.pull_request_cache().generation();
+    let single =
+        git_service::fetch_pull_request_with_cli(&cli, target, number).map_err(|error| {
+            let doing = format!("reading {}#{number}", target.name_with_owner());
+            classify_host_error(&cli, &target.host, &error, &doing).1
+        })?;
+    let Some((row, lifecycle)) = single.found else {
+        return Err(not_found(target, number, single.message));
+    };
+    require_open(lifecycle, &row.repository, number, "reviewed")?;
     let owners: HashMap<(String, String), ProjectId> = resolve(projects, config)
         .repositories
         .into_iter()
@@ -385,8 +479,345 @@ fn fetch_and_pin(daemon: &crate::Daemon, target: &GitHubRepo, number: u32) -> Re
         })
         .collect();
     let pull_request = map_pull_request(row, single.viewer.as_deref(), &owners)?;
-    daemon.pull_request_cache().pin(pull_request);
+    let repository = pull_request.repository.clone();
+    if !daemon
+        .pull_request_cache()
+        .pin_read(pull_request, generation)
+    {
+        return Err(format!(
+            "{repository}#{number} was merged while it was being read"
+        ));
+    }
     Ok(())
+}
+
+/// Read what a merge message is drafted from, off the core lock.
+///
+/// Acks when the read starts; a second request for the same pull request
+/// while one is in flight coalesces into it.
+pub(crate) fn read_merge_context(
+    daemon: &std::sync::Arc<crate::Daemon>,
+    host: &str,
+    repository: &str,
+    number: u32,
+) -> Result<protocol::Response, protocol::ProtocolError> {
+    let target = single_target(host, repository, number, &daemon.config().github)
+        .map_err(protocol::ProtocolError::invalid_request)?;
+    let key = key_of(&target.host, &target.name_with_owner(), number);
+    if !daemon
+        .pull_request_cache()
+        .begin(InFlight::MergeContext, key.clone())
+    {
+        return Ok(protocol::Response::Ack);
+    }
+    let echo = (host.to_owned(), repository.to_owned());
+    let guard = InFlightGuard {
+        daemon: std::sync::Arc::clone(daemon),
+        kind: InFlight::MergeContext,
+        key,
+    };
+    std::thread::Builder::new()
+        .name("forge-pr-merge-context".into())
+        .spawn(move || {
+            let worker = std::sync::Arc::clone(&guard.daemon);
+            let (context, error) = match merge_context(&worker, &target, number) {
+                Ok(context) => (Some(context), None),
+                Err(error) => (None, Some(error)),
+            };
+            // Released first, so a retry the answer prompts is not coalesced into this read.
+            drop(guard);
+            worker
+                .registry
+                .broadcast_domain(protocol::DaemonEvent::PullRequestMergeContextRead {
+                    host: echo.0,
+                    repository: echo.1,
+                    number,
+                    context,
+                    error,
+                });
+        })
+        .map_err(|error| {
+            protocol::ProtocolError::new(
+                protocol::ErrorCode::IoError,
+                format!("cannot start the merge-context read: {error}"),
+            )
+        })?;
+    Ok(protocol::Response::Ack)
+}
+
+fn merge_context(
+    daemon: &crate::Daemon,
+    target: &GitHubRepo,
+    number: u32,
+) -> Result<domain::MergeContext, String> {
+    let cli = daemon.config().github.cli(daemon.gh_path_entries());
+    let read =
+        git_service::fetch_merge_context_with_cli(&cli, target, number).map_err(|error| {
+            let doing = format!("reading {}#{number}", target.name_with_owner());
+            classify_host_error(&cli, &target.host, &error, &doing).1
+        })?;
+    let Some((context, lifecycle)) = read.found else {
+        return Err(not_found(target, number, read.message));
+    };
+    require_open(lifecycle, &target.name_with_owner(), number, "merged")?;
+    Ok(context)
+}
+
+/// A `MergePullRequest`'s fields.
+pub(crate) struct MergeAsk {
+    pub host: String,
+    pub repository: String,
+    pub number: u32,
+    pub method: domain::MergeMethod,
+    pub subject: String,
+    pub body: String,
+    pub head_oid: String,
+    pub delete_branch: bool,
+}
+
+/// Why a merge request cannot be sent to the host as asked.
+fn validate_merge(ask: &MergeAsk) -> Result<(), String> {
+    let oid = &ask.head_oid;
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("head_oid must be a full commit id (40 or 64 hex characters)".into());
+    }
+    if ask.subject.len() > domain::pr_merge::MAX_MERGE_SUBJECT_BYTES {
+        return Err(format!(
+            "the subject is longer than {} bytes",
+            domain::pr_merge::MAX_MERGE_SUBJECT_BYTES
+        ));
+    }
+    if ask.body.len() > domain::pr_merge::MAX_MERGE_BODY_BYTES {
+        return Err(format!(
+            "the message body is longer than {} bytes",
+            domain::pr_merge::MAX_MERGE_BODY_BYTES
+        ));
+    }
+    if ask.subject.contains(['\0', '\n', '\r']) || ask.body.contains('\0') {
+        return Err("the subject is one line, and neither part may hold a NUL byte".into());
+    }
+    if ask.method.takes_message() && ask.subject.trim().is_empty() {
+        return Err("a merge commit needs a subject".into());
+    }
+    Ok(())
+}
+
+const MERGE_QUEUED: &str =
+    "Added to the merge queue; GitHub merges it when its checks pass and applies the queue's own message.";
+const AUTO_MERGE_ON: &str = "Auto-merge is on; it merges when required checks pass.";
+const MERGE_UNCONFIRMED: &str =
+    "GitHub accepted the merge but its state could not be read back; check the pull request";
+
+/// What a `gh pr merge` that ran came to.
+#[derive(Debug, PartialEq, Eq)]
+enum MergeOutcome {
+    Merged,
+    /// Accepted without merging yet, or not confirmed; the sentence for the person.
+    Pending(String),
+    Refused(String),
+    /// No answer in time: the merge may or may not have happened.
+    Unknown(String),
+}
+
+/// Classify the read-back after `gh pr merge` exited 0, which a merge queue
+/// or auto-merge also does. Only `MERGED` counts as merged.
+fn accepted_merge(read: Result<git_service::SinglePullRequest, GitError>) -> MergeOutcome {
+    let Ok(read) = read else {
+        return MergeOutcome::Pending(MERGE_UNCONFIRMED.into());
+    };
+    match read.found {
+        Some((_, git_service::PullRequestLifecycle::Merged)) => MergeOutcome::Merged,
+        Some((_, git_service::PullRequestLifecycle::Open)) if read.auto_merge => {
+            MergeOutcome::Pending(AUTO_MERGE_ON.into())
+        }
+        Some((_, git_service::PullRequestLifecycle::Open)) => {
+            MergeOutcome::Pending(MERGE_QUEUED.into())
+        }
+        _ => MergeOutcome::Pending(MERGE_UNCONFIRMED.into()),
+    }
+}
+
+/// Merge a pull request on its host, off the core lock.
+///
+/// Acks when the merge starts. A second merge of the same pull request while
+/// one runs is refused with `Conflict` rather than coalesced: it may carry a
+/// different method or message, and an `Ack` would promise it was sent.
+/// After `gh` accepts it, the state is read back: only a merged pull request
+/// leaves the listing, and a queued one is reported in `queued`.
+pub(crate) fn merge(
+    daemon: &std::sync::Arc<crate::Daemon>,
+    ask: MergeAsk,
+) -> Result<protocol::Response, protocol::ProtocolError> {
+    let target = single_target(
+        &ask.host,
+        &ask.repository,
+        ask.number,
+        &daemon.config().github,
+    )
+    .map_err(protocol::ProtocolError::invalid_request)?;
+    validate_merge(&ask).map_err(protocol::ProtocolError::invalid_request)?;
+    let key = key_of(&target.host, &target.name_with_owner(), ask.number);
+    if !daemon
+        .pull_request_cache()
+        .begin(InFlight::Merge, key.clone())
+    {
+        return Err(protocol::ProtocolError::conflict(
+            "a merge of this pull request is already running",
+        ));
+    }
+    let guard = InFlightGuard {
+        daemon: std::sync::Arc::clone(daemon),
+        kind: InFlight::Merge,
+        key,
+    };
+    std::thread::Builder::new()
+        .name("forge-pr-merge".into())
+        .spawn(move || {
+            let worker = std::sync::Arc::clone(&guard.daemon);
+            let cli = worker.config().github.cli(worker.gh_path_entries());
+            let sent = git_service::merge_pull_request_with_cli(
+                &cli,
+                &target,
+                ask.number,
+                ask.method,
+                ask.subject.trim(),
+                &ask.body,
+                &ask.head_oid.to_ascii_lowercase(),
+                ask.delete_branch,
+            );
+            let outcome = match sent {
+                Ok(()) => accepted_merge(git_service::fetch_pull_request_with_cli(
+                    &cli, &target, ask.number,
+                )),
+                Err(GitError::Timeout { timeout }) => MergeOutcome::Unknown(format!(
+                    "GitHub did not answer within {} s; the merge may have happened — \
+                     check the pull request before merging again",
+                    timeout.as_secs()
+                )),
+                Err(error) => {
+                    let doing = format!("merging {}#{}", target.name_with_owner(), ask.number);
+                    MergeOutcome::Refused(classify_host_error(&cli, &target.host, &error, &doing).1)
+                }
+            };
+            let merged = matches!(outcome, MergeOutcome::Merged);
+            let without_it = if matches!(outcome, MergeOutcome::Refused(_)) {
+                None
+            } else {
+                let mut cache = worker.pull_request_cache();
+                cache.invalidate();
+                merged.then(|| {
+                    cache.forget(&guard.key);
+                    cache.snapshot()
+                })
+            };
+            if let Some(state) = without_it {
+                worker
+                    .registry
+                    .broadcast_domain(protocol::DaemonEvent::PullRequestsUpdated { state });
+            }
+            let (error, queued) = match outcome {
+                MergeOutcome::Merged => (None, None),
+                MergeOutcome::Pending(queued) => (None, Some(queued)),
+                MergeOutcome::Refused(error) | MergeOutcome::Unknown(error) => (Some(error), None),
+            };
+            // Released first, so a retry after a refusal is not itself refused as a duplicate.
+            drop(guard);
+            worker
+                .registry
+                .broadcast_domain(protocol::DaemonEvent::PullRequestMerged {
+                    host: ask.host,
+                    repository: ask.repository,
+                    number: ask.number,
+                    error,
+                    queued,
+                });
+        })
+        .map_err(|error| {
+            protocol::ProtocolError::new(
+                protocol::ErrorCode::IoError,
+                format!("cannot start the merge: {error}"),
+            )
+        })?;
+    Ok(protocol::Response::Ack)
+}
+
+/// One `RefreshPullRequests`: the project it narrows to, and whether it skips the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefreshAsk {
+    pub scope: Option<ProjectId>,
+    pub force: bool,
+}
+
+/// What runs after the refresh in flight once `asked` arrives during it.
+///
+/// The latest ask wins: one the running refresh already answers empties the
+/// queue rather than re-reading a scope the person has since left. A queued
+/// force for the asked scope survives, since it may follow a mutation the
+/// running read started before.
+#[must_use]
+pub(crate) fn next_refresh(
+    running: RefreshAsk,
+    queued: Option<RefreshAsk>,
+    asked: RefreshAsk,
+) -> Option<RefreshAsk> {
+    let queued_force = queued.is_some_and(|queued| queued.scope == asked.scope && queued.force);
+    if asked.scope == running.scope && (running.force || !asked.force) && !queued_force {
+        return None;
+    }
+    let force = asked.force || queued_force;
+    Some(RefreshAsk {
+        scope: asked.scope,
+        force,
+    })
+}
+
+/// One listing pass for `ask`: the cached answer when it is fresh for the
+/// same question, else a host read that replaces it.
+pub(crate) fn read_listing(daemon: &crate::Daemon, ask: RefreshAsk) -> PullRequestState {
+    let (projects, path_entries) = daemon.pull_request_inputs(ask.scope);
+    let config = &daemon.config().github;
+    let query = resolve(projects, config);
+    let fingerprint = fingerprint(&query, config, ask.scope);
+    let (cached, generation) = {
+        let cache = daemon.pull_request_cache();
+        let cached = if ask.force {
+            None
+        } else {
+            cache.fresh(fingerprint)
+        };
+        (cached, cache.generation())
+    };
+    cached.unwrap_or_else(|| {
+        let state = refresh(query, config, path_entries, ask.scope);
+        let mut cache = daemon.pull_request_cache();
+        cache.update(fingerprint, state, generation);
+        cache.snapshot()
+    })
+}
+
+/// The pull requests the daemon knows for `project`'s own lookups. When the
+/// cached listing is narrowed to another project, `project`'s is read from the
+/// host without replacing it: the cache holds what the person's view asked for.
+pub(crate) fn known_for(daemon: &crate::Daemon, project: Option<ProjectId>) -> Vec<PullRequest> {
+    let snapshot = daemon.pull_request_cache().snapshot();
+    let Some(project) = project else {
+        return snapshot.pull_requests;
+    };
+    if snapshot.project_id.is_none_or(|scope| scope == project) {
+        return snapshot.pull_requests;
+    }
+    let (projects, path_entries) = daemon.pull_request_inputs(Some(project));
+    let config = &daemon.config().github;
+    let mut known = refresh(
+        resolve(projects, config),
+        config,
+        path_entries,
+        Some(project),
+    )
+    .pull_requests;
+    known.extend(snapshot.pull_requests);
+    dedupe_and_sort(&mut known);
+    known
 }
 
 fn source(
@@ -405,8 +836,10 @@ fn source(
 
 /// Fingerprint the resolved question and every setting that changes its answer.
 #[must_use]
-pub(crate) fn fingerprint(query: &Query, config: &GithubConfig) -> u64 {
+pub(crate) fn fingerprint(query: &Query, config: &GithubConfig, scope: Option<ProjectId>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // A narrowed listing asks narrower searches, even of the same repositories.
+    scope.hash(&mut hasher);
 
     // Include all sources as well as eligible repositories. A newly added
     // unsupported/local project still needs its own source status in the next
@@ -478,6 +911,7 @@ pub(crate) fn refresh(
     query: Query,
     config: &GithubConfig,
     path_entries: Vec<PathBuf>,
+    scope: Option<ProjectId>,
 ) -> PullRequestState {
     let Query {
         mut sources,
@@ -508,6 +942,7 @@ pub(crate) fn refresh(
             &cli,
             &repositories,
             config.include_all_repos,
+            scope.is_some(),
         ) {
             Ok(page) => {
                 successful_hosts += 1;
@@ -527,7 +962,8 @@ pub(crate) fn refresh(
                 );
             }
             Err(error) => {
-                let (kind, message) = classify_host_error(&cli, &host, &error);
+                let (kind, message) =
+                    classify_host_error(&cli, &host, &error, &format!("refreshing {host}"));
                 mark_host_failed(&mut sources, &host);
                 failures.push(PullRequestFailure {
                     host: host.clone(),
@@ -564,6 +1000,7 @@ pub(crate) fn refresh(
         failures,
         error,
         refreshed_at: Some(Timestamp::now()),
+        project_id: scope,
     }
 }
 
@@ -744,6 +1181,7 @@ fn classify_host_error(
     cli: &git_service::GitHubCli,
     host: &str,
     error: &GitError,
+    doing: &str,
 ) -> (PullRequestFailureKind, String) {
     match error {
         GitError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => (
@@ -769,7 +1207,7 @@ fn classify_host_error(
         GitError::Timeout { timeout } => (
             PullRequestFailureKind::TimedOut,
             format!(
-                "GitHub CLI timed out after {}s while refreshing {host}",
+                "GitHub CLI timed out after {}s while {doing}",
                 timeout.as_secs()
             ),
         ),
@@ -781,15 +1219,15 @@ fn classify_host_error(
             };
             let stderr = stderr.trim();
             let detail = if stderr.is_empty() {
-                format!("GitHub CLI failed while refreshing {host}")
+                format!("GitHub CLI failed while {doing}")
             } else {
-                format!("GitHub CLI failed while refreshing {host}: {stderr}")
+                format!("GitHub CLI failed while {doing}: {stderr}")
             };
             (kind, detail)
         }
         _ => (
             PullRequestFailureKind::HostRefused,
-            format!("could not refresh pull requests from {host}: {error}"),
+            format!("GitHub CLI failed while {doing}: {error}"),
         ),
     }
 }
@@ -837,7 +1275,8 @@ mod tests {
     fn a_missing_bare_cli_is_reported_against_path_not_against_a_path_that_never_was() {
         let cli = GithubConfig::default().cli(vec![PathBuf::from("/usr/bin")]);
         let not_found = GitError::Io(std::io::Error::from(std::io::ErrorKind::NotFound));
-        let (kind, message) = classify_host_error(&cli, "github.com", &not_found);
+        let (kind, message) =
+            classify_host_error(&cli, "github.com", &not_found, "refreshing github.com");
         assert_eq!(kind, PullRequestFailureKind::CliMissing);
         assert_eq!(message, "GitHub CLI (gh) was not found on PATH");
         assert!(
@@ -850,7 +1289,12 @@ mod tests {
             ..GithubConfig::default()
         }
         .cli(Vec::new());
-        let (kind, message) = classify_host_error(&configured, "github.com", &not_found);
+        let (kind, message) = classify_host_error(
+            &configured,
+            "github.com",
+            &not_found,
+            "refreshing github.com",
+        );
         assert_eq!(kind, PullRequestFailureKind::CliMissing);
         assert_eq!(
             message, "GitHub CLI was not found at /opt/homebrew/bin/gh",
@@ -890,7 +1334,7 @@ mod tests {
     fn cache_requires_matching_fingerprint_and_unexpired_ttl() {
         let now = Instant::now();
         let mut cache = Cache::default();
-        cache.update_at(7, state("cached"), now);
+        cache.update_at(7, state("cached"), 0, now);
 
         assert_eq!(
             cache.fresh_at(7, now).unwrap().error.as_deref(),
@@ -903,7 +1347,7 @@ mod tests {
     #[test]
     fn invalidation_bypasses_reuse_but_keeps_the_snapshot() {
         let mut cache = Cache::default();
-        cache.update(7, state("visible"));
+        cache.update(7, state("visible"), 0);
         cache.invalidate();
 
         assert!(cache.fresh(7).is_none());
@@ -915,22 +1359,22 @@ mod tests {
         let first = ProjectId::new();
         let second = ProjectId::new();
         let config = GithubConfig::default();
-        let base = fingerprint(&query(first, "github.com", "Acme/one"), &config);
+        let base = fingerprint(&query(first, "github.com", "Acme/one"), &config, None);
 
         assert_ne!(
             base,
-            fingerprint(&query(second, "github.com", "Acme/one"), &config)
+            fingerprint(&query(second, "github.com", "Acme/one"), &config, None)
         );
         assert_ne!(
             base,
-            fingerprint(&query(first, "github.com", "Acme/two"), &config)
+            fingerprint(&query(first, "github.com", "Acme/two"), &config, None)
         );
 
         let mut configured = config;
         configured.include_all_repos = true;
         assert_ne!(
             base,
-            fingerprint(&query(first, "github.com", "Acme/one"), &configured)
+            fingerprint(&query(first, "github.com", "Acme/one"), &configured, None)
         );
     }
 
@@ -1011,7 +1455,7 @@ mod tests {
     fn a_pinned_pull_request_survives_a_listing_refresh_up_to_the_bound() {
         let mut cache = Cache::default();
         cache.pin(pinned("acme/widgets", 1));
-        cache.update(1, state("listed"));
+        cache.update(1, state("listed"), 0);
         let numbers = |cache: &Cache| -> Vec<u32> {
             cache
                 .snapshot()
@@ -1029,13 +1473,14 @@ mod tests {
                 pull_requests: vec![pinned("Acme/Widgets", 1)],
                 ..PullRequestState::default()
             },
+            0,
         );
         assert_eq!(numbers(&cache), [1], "listed and pinned is one row");
 
         for number in 2..=(MAX_PINNED as u32 + 1) {
             cache.pin(pinned("acme/widgets", number));
         }
-        cache.update(3, state("empty"));
+        cache.update(3, state("empty"), 0);
         let kept = numbers(&cache);
         assert_eq!(kept.len(), MAX_PINNED);
         assert!(!kept.contains(&1), "the oldest pin goes first");
@@ -1044,11 +1489,280 @@ mod tests {
     #[test]
     fn fetches_coalesce_per_pull_request_case_insensitively() {
         let mut cache = Cache::default();
-        assert!(cache.begin_fetch(key_of("GitHub.com", "Acme/Widgets", 7)));
-        assert!(!cache.begin_fetch(key_of("github.com", "acme/widgets", 7)));
-        assert!(cache.begin_fetch(key_of("github.com", "acme/widgets", 8)));
-        cache.end_fetch(&key_of("github.com", "acme/widgets", 7));
-        assert!(cache.begin_fetch(key_of("github.com", "acme/widgets", 7)));
+        let fetch = InFlight::Fetch;
+        assert!(cache.begin(fetch, key_of("GitHub.com", "Acme/Widgets", 7)));
+        assert!(!cache.begin(fetch, key_of("github.com", "acme/widgets", 7)));
+        assert!(cache.begin(fetch, key_of("github.com", "acme/widgets", 8)));
+        cache.end(fetch, key_of("github.com", "acme/widgets", 7));
+        assert!(cache.begin(fetch, key_of("github.com", "acme/widgets", 7)));
+    }
+
+    #[test]
+    fn a_merge_context_read_or_a_merge_never_waits_on_a_fetch_of_the_same_pull_request() {
+        let mut cache = Cache::default();
+        let key = key_of("github.com", "acme/widgets", 7);
+        assert!(cache.begin(InFlight::Fetch, key.clone()));
+        assert!(cache.begin(InFlight::MergeContext, key.clone()));
+        assert!(cache.begin(InFlight::Merge, key.clone()));
+        assert!(!cache.begin(InFlight::Merge, key));
+    }
+
+    #[test]
+    fn a_merged_pull_request_leaves_the_listing_and_the_pins() {
+        let mut cache = Cache::default();
+        cache.pin(pinned("acme/widgets", 7));
+        cache.update(
+            1,
+            PullRequestState {
+                pull_requests: vec![pinned("Acme/Widgets", 7), pinned("acme/widgets", 8)],
+                ..PullRequestState::default()
+            },
+            0,
+        );
+        cache.forget(&key_of("github.com", "acme/widgets", 7));
+        let numbers: Vec<u32> = cache
+            .snapshot()
+            .pull_requests
+            .iter()
+            .map(|pr| pr.number)
+            .collect();
+        assert_eq!(numbers, [8]);
+    }
+
+    #[test]
+    fn a_scoped_and_an_unscoped_listing_never_answer_for_each_other() {
+        let project = ProjectId::new();
+        let config = GithubConfig::default();
+        let query = || query(project, "github.com", "acme/one");
+        let everything = fingerprint(&query(), &config, None);
+        let narrowed = fingerprint(&query(), &config, Some(project));
+        assert_ne!(everything, narrowed);
+        assert_ne!(
+            narrowed,
+            fingerprint(&query(), &config, Some(ProjectId::new()))
+        );
+    }
+
+    #[test]
+    fn a_refresh_asked_during_another_runs_next_unless_the_running_one_answers_it() {
+        let a = Some(ProjectId::new());
+        let b = Some(ProjectId::new());
+        let ask = |scope, force| RefreshAsk { scope, force };
+
+        assert_eq!(next_refresh(ask(a, false), None, ask(a, false)), None);
+        assert_eq!(next_refresh(ask(a, true), None, ask(a, true)), None);
+        assert_eq!(
+            next_refresh(ask(a, false), None, ask(a, true)),
+            Some(ask(a, true)),
+            "a forced re-read is not answered by a cached one"
+        );
+        assert_eq!(
+            next_refresh(ask(a, false), None, ask(b, false)),
+            Some(ask(b, false))
+        );
+        assert_eq!(
+            next_refresh(ask(a, false), None, ask(None, false)),
+            Some(ask(None, false))
+        );
+        assert_eq!(
+            next_refresh(ask(a, false), Some(ask(b, true)), ask(b, false)),
+            Some(ask(b, true)),
+            "a queued force survives a plain ask for the same scope"
+        );
+        assert_eq!(
+            next_refresh(ask(a, false), Some(ask(b, true)), ask(a, false)),
+            None,
+            "the latest ask wins, and the running refresh answers it"
+        );
+        assert_eq!(
+            next_refresh(ask(a, true), Some(ask(a, true)), ask(a, false)),
+            Some(ask(a, true)),
+            "a re-read queued after a mutation outlives a read that started before it"
+        );
+    }
+
+    fn numbers(state: &PullRequestState) -> Vec<u32> {
+        state.pull_requests.iter().map(|pr| pr.number).collect()
+    }
+
+    fn listing(numbers: &[u32]) -> PullRequestState {
+        PullRequestState {
+            pull_requests: numbers
+                .iter()
+                .map(|&number| pinned("acme/widgets", number))
+                .collect(),
+            ..PullRequestState::default()
+        }
+    }
+
+    #[test]
+    fn a_listing_read_before_a_merge_does_not_bring_the_merged_pull_request_back() {
+        let mut cache = Cache::default();
+        cache.update(1, listing(&[7, 8]), cache.generation());
+        let before_merge = cache.generation();
+        cache.invalidate();
+        cache.forget(&key_of("github.com", "acme/widgets", 7));
+
+        cache.update(1, listing(&[7, 8]), before_merge);
+        assert_eq!(numbers(&cache.snapshot()), [8]);
+        assert!(
+            cache.fresh(1).is_none(),
+            "an overtaken read never answers the next ask"
+        );
+
+        cache.update(1, listing(&[7, 8]), cache.generation());
+        assert_eq!(
+            numbers(&cache.snapshot()),
+            [8, 7],
+            "a read that started after the merge is believed"
+        );
+        assert!(cache.fresh(1).is_some());
+    }
+
+    #[test]
+    fn a_listing_read_before_an_invalidation_is_shown_but_not_fresh() {
+        let mut cache = Cache::default();
+        let before = cache.generation();
+        cache.invalidate();
+        cache.update(1, listing(&[7]), before);
+        assert_eq!(numbers(&cache.snapshot()), [7]);
+        assert!(cache.fresh(1).is_none());
+    }
+
+    #[test]
+    fn a_fetch_read_before_a_merge_does_not_pin_the_merged_pull_request() {
+        let mut cache = Cache::default();
+        let before_merge = cache.generation();
+        cache.forget(&key_of("github.com", "acme/widgets", 7));
+        assert!(!cache.pin_read(pinned("Acme/Widgets", 7), before_merge));
+        assert!(cache.pin_read(pinned("acme/widgets", 8), before_merge));
+        assert!(cache.pin_read(pinned("acme/widgets", 7), cache.generation()));
+        assert_eq!(numbers(&cache.snapshot()), [8, 7]);
+    }
+
+    fn read_back(
+        state: &str,
+        auto_merge: bool,
+    ) -> Result<git_service::SinglePullRequest, GitError> {
+        let lifecycle = match state {
+            "MERGED" => git_service::PullRequestLifecycle::Merged,
+            "OPEN" => git_service::PullRequestLifecycle::Open,
+            _ => git_service::PullRequestLifecycle::Closed,
+        };
+        let row = GitHubPullRequest {
+            host: "github.com".into(),
+            repository: "acme/widgets".into(),
+            number: 7,
+            title: String::new(),
+            body: String::new(),
+            body_truncated: false,
+            url: String::new(),
+            author: String::new(),
+            base_ref: String::new(),
+            head_ref: String::new(),
+            is_draft: false,
+            review_decision: None,
+            labels: vec![],
+            assignees: vec![],
+            review_requests: vec![],
+            viewer_review_requested: false,
+            additions: 0,
+            deletions: 0,
+            changed_files: 0,
+            comment_count: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        Ok(git_service::SinglePullRequest {
+            viewer: None,
+            found: Some((row, lifecycle)),
+            message: None,
+            auto_merge,
+        })
+    }
+
+    #[test]
+    fn only_a_merged_read_back_counts_as_merged() {
+        assert_eq!(
+            accepted_merge(read_back("MERGED", false)),
+            MergeOutcome::Merged
+        );
+        assert_eq!(
+            accepted_merge(read_back("OPEN", false)),
+            MergeOutcome::Pending(MERGE_QUEUED.into())
+        );
+        assert_eq!(
+            accepted_merge(read_back("OPEN", true)),
+            MergeOutcome::Pending(AUTO_MERGE_ON.into())
+        );
+        assert_eq!(
+            accepted_merge(read_back("CLOSED", false)),
+            MergeOutcome::Pending(MERGE_UNCONFIRMED.into())
+        );
+        let timed_out = GitError::Timeout {
+            timeout: Duration::from_secs(60),
+        };
+        assert_eq!(
+            accepted_merge(Err(timed_out)),
+            MergeOutcome::Pending(MERGE_UNCONFIRMED.into())
+        );
+        let unseen = git_service::SinglePullRequest {
+            viewer: None,
+            found: None,
+            message: None,
+            auto_merge: false,
+        };
+        assert_eq!(
+            accepted_merge(Ok(unseen)),
+            MergeOutcome::Pending(MERGE_UNCONFIRMED.into())
+        );
+    }
+
+    fn merge_ask(method: domain::MergeMethod, subject: &str, body: &str, oid: &str) -> MergeAsk {
+        MergeAsk {
+            host: "github.com".into(),
+            repository: "acme/widgets".into(),
+            number: 7,
+            method,
+            subject: subject.into(),
+            body: body.into(),
+            head_oid: oid.into(),
+            delete_branch: false,
+        }
+    }
+
+    #[test]
+    fn a_merge_is_refused_before_it_reaches_the_host_when_it_cannot_be_sent_as_asked() {
+        use domain::pr_merge::{MAX_MERGE_BODY_BYTES, MAX_MERGE_SUBJECT_BYTES};
+        use domain::MergeMethod::{Rebase, Squash};
+        let sha1 = "a".repeat(40);
+        let sha256 = "B".repeat(64);
+        assert!(validate_merge(&merge_ask(Squash, "Ship (#7)", "- one", &sha1)).is_ok());
+        assert!(validate_merge(&merge_ask(Squash, "Ship (#7)", "", &sha256)).is_ok());
+        assert!(
+            validate_merge(&merge_ask(Rebase, "", "", &sha1)).is_ok(),
+            "a rebase takes no message"
+        );
+
+        for refused in [
+            merge_ask(Squash, "Ship", "", "abc123"),
+            merge_ask(Squash, "Ship", "", &"g".repeat(40)),
+            merge_ask(Squash, "Ship", "", &format!("{sha1}0")),
+            merge_ask(Squash, "  ", "", &sha1),
+            merge_ask(Squash, "Ship\nmore", "", &sha1),
+            merge_ask(Squash, "Ship\0", "", &sha1),
+            merge_ask(Squash, "Ship", "body\0", &sha1),
+            merge_ask(Squash, &"s".repeat(MAX_MERGE_SUBJECT_BYTES + 1), "", &sha1),
+            merge_ask(Squash, "Ship", &"b".repeat(MAX_MERGE_BODY_BYTES + 1), &sha1),
+        ] {
+            assert!(
+                validate_merge(&refused).is_err(),
+                "{:?} / {} bytes / {}",
+                refused.subject.get(..16),
+                refused.body.len(),
+                refused.head_oid
+            );
+        }
     }
 
     #[test]

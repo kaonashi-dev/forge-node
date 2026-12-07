@@ -15,6 +15,7 @@ pub mod external;
 pub mod file;
 pub mod ids;
 pub mod orchestration;
+pub mod pr_merge;
 pub mod pr_review;
 pub mod pr_task;
 pub mod project;
@@ -69,6 +70,10 @@ pub use ids::{
     ProjectGroupId, ProjectId, ReviewId, RunId, SessionId, ShareRuleId, SpecRunId, TaskId,
     TerminalId, Timestamp, WorkspaceId,
 };
+pub use pr_merge::{
+    compose_merge_message, CoAuthors, MergeAuthor, MergeCommit, MergeContext, MergeMessage,
+    MergeMethod,
+};
 pub use pr_review::{
     builtin_recipes, compose_review_prompt, explainer_path, recipe_or_default, ReviewRecipe,
     CUSTOM_RECIPE, SHOW_ME_RECIPE,
@@ -90,10 +95,10 @@ pub use rebase::{ConflictFile, RebaseState, SequencerOp};
 pub use review::{
     Coverage, Diagram, DiagramEdge, DiagramKind, DiagramNode, EdgeKind, Explored, Finding,
     FindingReaction, GraphFormat, GraphNode, GraphQuery, GraphStats, Hypothesis, HypothesisChoice,
-    KbFile, Lineage, NodeKind, Reachability, ReachabilityKind, ReviewPreset, ReviewRequest,
-    ReviewRule, ReviewRun, ReviewSettings, ReviewStage, ReviewStats, ReviewStatus,
+    IntentCoverage, KbFile, Lineage, NodeKind, Reachability, ReachabilityKind, ReviewPreset,
+    ReviewRequest, ReviewRule, ReviewRun, ReviewSettings, ReviewStage, ReviewStats, ReviewStatus,
     ReviewSuppression, ReviewTarget, ReviewerOptions, SandboxRun, SandboxTarget, SchemaVersion,
-    Severity, SuppressionKind, Tier, TierLatency, Verdict, CUSTOM_PRESET,
+    Severity, SuppressionKind, Tier, TierLatency, Verdict, CUSTOM_PRESET, MAX_HYPOTHESIS_NAME,
 };
 pub use session::{
     ActivityEvidence, ActivityState, AgentActivity, ConversationTurn, EditorFind,

@@ -4,7 +4,7 @@
 
 use domain::{ProjectId, PullRequest, Workspace, WorkspaceId, WorkspaceKind};
 use rune::{El, ScrollSpec, TextEdit, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, RadioGroup, RadioItem, TextInput};
 
 use crate::agent_ops::Choice;
 use crate::app::AppState;
@@ -355,55 +355,36 @@ pub fn dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     };
     let agents = s.store.as_ref().map(review_agents).unwrap_or_default();
     let explainer = domain::pr_review::recipe_or_default(Some(&review.recipe)).explainer;
-    let mut recipes = col()
-        .key("review-recipes")
-        .gap(crate::ds::SPACE_1)
-        .role("radiogroup")
-        .label("Recipe");
+    let mut recipes = RadioGroup::new().label("What to ask for");
     for recipe in domain::pr_review::builtin_recipes() {
         let id = recipe.id.clone();
-        recipes = recipes.child(
-            Button::new(format!("{} — {}", recipe.name, recipe.detail))
-                .variant(if review.recipe == recipe.id {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    if let Some(review) = s.review.as_mut() {
-                        review.recipe = id.clone();
-                    }
-                })
-                .build(k)
-                .key(format!("recipe-{}", recipe.id)),
-        );
+        let mut item = RadioItem::new(recipe.name.clone(), review.recipe == recipe.id);
+        if !recipe.detail.is_empty() {
+            item = item.description(recipe.detail.clone());
+        }
+        recipes = recipes.item(item.on_select(move |s: &mut AppState| {
+            if let Some(review) = s.review.as_mut() {
+                review.recipe = id.clone();
+            }
+        }));
     }
-    let mut picker = row()
-        .key("review-agents")
-        .gap(crate::ds::SPACE_2)
-        .role("radiogroup")
-        .label("Agent");
+    let mut picker = RadioGroup::new().label("Agent");
     for choice in &agents {
         let chosen = choice.key.clone();
-        picker = picker.child(
-            Button::new(choice.label.clone())
-                .variant(if review.agent.as_deref() == Some(choice.key.as_str()) {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    if let Some(review) = s.review.as_mut() {
-                        review.agent = Some(chosen.clone());
-                    }
-                })
-                .build(k)
-                .key(format!("review-agent-{}", choice.key)),
+        let item = RadioItem::new(
+            choice.label.clone(),
+            review.agent.as_deref() == Some(choice.key.as_str()),
         );
+        picker = picker.item(item.on_select(move |s: &mut AppState| {
+            if let Some(review) = s.review.as_mut() {
+                review.agent = Some(chosen.clone());
+            }
+        }));
     }
-    let mut body = col().gap(10.0).child(recipes);
+    let picker = picker.build(k).key("review-agents");
+    let mut body = col()
+        .gap(crate::ds::SPACE_5)
+        .child(recipes.build(k).key("review-recipes"));
     if review.recipe == domain::pr_review::CUSTOM_RECIPE {
         body = body.child(
             rune_kit::TextArea::new(&review.custom)

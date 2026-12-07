@@ -2,7 +2,10 @@
 
 use super::brief::{coder_rules, Tools, REPORT_FORMAT};
 use super::model::{CheckRecord, Route, MAX_REASON_BYTES};
-use super::principles::{ARTIFACT_RULES, POWER_OF_THE_SIMPLE, PRINCIPLES, QUESTIONS};
+use super::principles::{
+    ARTIFACT_RULES, EVIDENCE, OWN_CHECK, POWER_OF_THE_SIMPLE, PRINCIPLES, PROVE_IT, QUESTIONS,
+    SMALLEST_COMPLETE_CHANGE,
+};
 use super::schema::{PlannedCheck, PLAN_SCHEMA, REPORT_SCHEMA};
 use crate::orchestration::ToolSurface;
 use crate::review::{findings_prompt, Finding, FindingReaction, ReviewStatus};
@@ -82,8 +85,9 @@ the current task",
 const PLAN_BLOCK: &str = "\
 ```json
 {\"schema\": \"forge.spec_plan/v1\",
- \"steps\": [{\"id\": \"S1\", \"criteria\": [\"AC-1\"], \"files\": [\"src/x.rs\"],
-             \"check\": {\"command\": \"cargo test -p x name -- --exact\", \"expect\": \"exit 0\"}},
+ \"steps\": [{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-3\"], \"files\": [\"src/x.rs\"],
+             \"check\": {\"command\": \"cargo test -p x name -- --exact\", \"expect\": \"exit 0\"},
+             \"checks\": {\"AC-3\": {\"command\": \"cargo test -p x other -- --exact\", \"expect\": \"exit 0\"}}},
             {\"id\": \"S2\", \"criteria\": [\"AC-2\"], \"manual\": \"what the person does and sees\"}],
  \"gate\": {\"command\": \"scripts/dev check\"},
  \"tasks\": []}
@@ -113,16 +117,20 @@ coder Forge launches writes the code. Until the person approves your plan you on
 edit files and do not launch agents, Forge refuses it.
 
 {POWER_OF_THE_SIMPLE}
+{SMALLEST_COMPLETE_CHANGE}
 {PRINCIPLES}
 ## 2. Research and plan
 
 The approved spec is {spec}. Read all of it.
-- Research first: facts with file:line, no proposals. Save it with {research}.
+- Research first: facts with file:line, no proposals. {EVIDENCE} Save it with {research}.
 - For each function a criterion touches, ask the project's codebase graph who calls it and what it \
 calls with {graph}, and note every caller with file:line: those are the places the change can break.
 - Then the plan, in vertical slices: each step names the criteria (AC-n) it serves, the files it \
-changes, its automatic check (exact command and expected result) and a manual check only when \
-nothing can be automated.
+changes, the public contracts it adds, changes or removes (signatures, wire messages, schemas and \
+migrations, config keys, text a person reads, test cases), its automatic check (exact command and \
+expected result) and a manual check only when nothing can be automated.
+- Every step leaves something that works and keeps the gate green; the first runs the happy path \
+end to end, and edge cases and validation follow. A new dependency or migration is its own step.
 - Before saving, build the table AC → step → check. Do not save while a criterion has no step or \
 a step serves no criterion; Forge repeats that cross and refuses the plan otherwise.
 - Forge runs each check unattended: `/bin/sh` from the root of the coder's checkout, no terminal \
@@ -131,7 +139,7 @@ the temp directory and the build caches, possibly without network, and with no w
 or its tools. Exit 127 counts as not verified. Write checks that pass or fail on the criterion \
 alone under those conditions.
 - A criterion's check is the narrowest command that proves it, such as one exact test name; the \
-whole suite is the gate's job.
+whole suite is the gate's job. {OWN_CHECK}
 - Write \"What we are not doing\".
 - The repository gate is the last check: {gate}{tasks}
 - {QUESTIONS}
@@ -282,6 +290,7 @@ more changes, accept it with {} and Forge starts the next one.",
 ran the plan's checks in {workspace}.
 
 {POWER_OF_THE_SIMPLE}
+{SMALLEST_COMPLETE_CHANGE}
 {PRINCIPLES}
 ## 5. Review
 
@@ -293,6 +302,10 @@ Read the spec {spec} and the plan {plan}, and the diff with `git -C {workspace} 
 its untracked files (`git -C {workspace} ls-files --others --exclude-standard`).{dirty}
 - Open the log of every check that did not pass before you judge its criterion.
 - First look for missing criteria and scope drift, then for quality.
+- Hold the diff to the smallest complete change: new code where something the codebase already \
+had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and \
+leaves behind, and the coder's \"Not checked\" items.
+{PROVE_IT}
 - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
 - Before you classify, read the project's learned rules and false positives with {kb}; do not \
 raise what it marks as a false positive.
@@ -520,8 +533,12 @@ mod tests {
                     },
                 ],
             });
+            assert!(plan.contains(OWN_CHECK) && plan.contains("\"checks\": {\"AC-3\""));
+            assert!(review.contains(PROVE_IT));
+            assert!(coder.contains(crate::spec_run::principles::RED_FIRST));
             for text in [&plan, &review, &coder] {
                 assert!(text.contains(POWER_OF_THE_SIMPLE), "{text}");
+                assert!(text.contains(SMALLEST_COMPLETE_CHANGE), "{text}");
                 for section in text.split("\n## ") {
                     assert!(count(section) < MAX_STAGE_INSTRUCTIONS, "{section}");
                 }

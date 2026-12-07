@@ -202,15 +202,15 @@ impl Daemon {
             cache_dir: cache,
             tmp_dir: canonical(&std::env::temp_dir()),
             extra_writes: crate::spec_sandbox::write_paths(
-                &self.config.review.sandbox_write_paths,
+                &self.config().review.sandbox_write_paths,
                 home.as_deref(),
             ),
             denied_reads,
-            network: self.config.review.sandbox_network,
+            network: self.config().review.sandbox_network,
             socket,
         };
         let env = runtime_sandbox::environment(
-            &self.config.review.sandbox_env_whitelist,
+            &self.config().review.sandbox_env_whitelist,
             &resolved,
             &config.env,
             &policy.tmp_dir,

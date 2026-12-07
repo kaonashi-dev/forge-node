@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { Plugin, type PluginContext } from "@opencode/plugin/tui";
 
-export type Activity = "working" | "waiting" | "idle";
+export type Activity = "working" | "waiting" | "question" | "idle";
 
 /** The part of OpenCode's TUI plugin context this plugin reads. */
 export type ActivityContext = Pick<PluginContext, "ui" | "data">;
@@ -36,7 +36,7 @@ export function observeActivity(
   const stops = [
     context.data.on("permission.asked", (e) => publish(e.data.sessionID, "waiting")),
     context.data.on("permission.replied", (e) => publish(e.data.sessionID, "working")),
-    context.data.on("form.created", (e) => publish(e.data.form.sessionID, "waiting")),
+    context.data.on("form.created", (e) => publish(e.data.form.sessionID, "question")),
     context.data.on("form.replied", (e) => publish(e.data.sessionID, "working")),
     context.data.on("form.cancelled", (e) => publish(e.data.sessionID, "working")),
     context.data.on("session.execution.started", (e) =>
