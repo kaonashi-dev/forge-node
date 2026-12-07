@@ -748,9 +748,11 @@ fn opt_secs(secs: u64) -> Option<std::time::Duration> {
 
 /// What the daemon reads once while it starts (a thread, a manager, the ledger's
 /// limits, the startup purge, a resolved path), as dotted keys or whole sections.
-const RESTART_KEYS: [&str; 14] = [
+/// `editor.surface` is told to a client once, in `HelloAck`, so it cannot change under a connection.
+const RESTART_KEYS: [&str; 15] = [
     "daemon",
     "definitions",
+    "editor.surface",
     "lsp",
     "github.refresh_secs",
     "sessions.shell",
@@ -1160,5 +1162,18 @@ mod tests {
         let same = reload(&running, Config::default()).unwrap();
         assert!(same.changed.is_empty() && same.restart_required.is_empty());
         assert_eq!(same.config, running);
+    }
+
+    #[test]
+    fn a_reload_keeps_the_editor_surface_every_connection_was_told() {
+        let running = Config::default();
+        let mut next = Config::default();
+        next.editor.surface = match running.editor.surface {
+            EditorSurface::Dom => EditorSurface::Cells,
+            _ => EditorSurface::Dom,
+        };
+        let reloaded = reload(&running, next).unwrap();
+        assert_eq!(reloaded.restart_required, ["editor.surface"]);
+        assert_eq!(reloaded.config.editor.surface, running.editor.surface);
     }
 }
