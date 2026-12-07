@@ -795,6 +795,31 @@ pub(crate) fn read_listing(daemon: &crate::Daemon, ask: RefreshAsk) -> PullReque
     })
 }
 
+/// The pull requests the daemon knows for `project`'s own lookups. When the
+/// cached listing is narrowed to another project, `project`'s is read from the
+/// host without replacing it: the cache holds what the person's view asked for.
+pub(crate) fn known_for(daemon: &crate::Daemon, project: Option<ProjectId>) -> Vec<PullRequest> {
+    let snapshot = daemon.pull_request_cache().snapshot();
+    let Some(project) = project else {
+        return snapshot.pull_requests;
+    };
+    if snapshot.project_id.is_none_or(|scope| scope == project) {
+        return snapshot.pull_requests;
+    }
+    let (projects, path_entries) = daemon.pull_request_inputs(Some(project));
+    let config = &daemon.config().github;
+    let mut known = refresh(
+        resolve(projects, config),
+        config,
+        path_entries,
+        Some(project),
+    )
+    .pull_requests;
+    known.extend(snapshot.pull_requests);
+    dedupe_and_sort(&mut known);
+    known
+}
+
 fn source(
     project_id: ProjectId,
     host: Option<String>,

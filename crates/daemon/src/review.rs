@@ -1477,7 +1477,7 @@ impl Daemon {
             .map_err(|error| End::Failed(format!("could not list the remotes: {error}")))?;
         let project = self.workspace_project(workspace).ok();
         let cached = cached_pull_request(
-            self.pull_request_cache().snapshot().pull_requests,
+            crate::pull_requests::known_for(self, project),
             &remotes,
             project,
             number,
@@ -1578,7 +1578,7 @@ impl Daemon {
         let project = self.workspace_project(workspace).ok()?;
         let branch = git_service::current_branch(path).ok().flatten()?;
         let pr = branch_pull_request(
-            self.pull_request_cache().snapshot().pull_requests,
+            crate::pull_requests::known_for(self, Some(project)),
             project,
             &branch,
         )?;

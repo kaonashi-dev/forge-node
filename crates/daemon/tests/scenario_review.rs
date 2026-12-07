@@ -2324,6 +2324,15 @@ fn a_branch_review_states_its_commits_as_the_intent_without_their_trailers() {
 
 #[test]
 fn a_branch_review_states_the_cached_pull_request_of_its_branch_as_the_intent() {
+    branch_review_states_its_pull_request(false);
+}
+
+#[test]
+fn a_listing_narrowed_to_another_project_still_gives_a_review_its_pull_request() {
+    branch_review_states_its_pull_request(true);
+}
+
+fn branch_review_states_its_pull_request(focus_elsewhere: bool) {
     let harness = common::Harness::new();
     install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
     let gh = harness.root().join("fake-gh");
@@ -2346,16 +2355,37 @@ fn a_branch_review_states_the_cached_pull_request_of_its_branch_as_the_intent() 
     let client = daemon.connect("scenario-review");
     let events = client.events();
     let workspace = workspace_at(&client, repo.path());
-    client
-        .request(Request::RefreshPullRequests {
-            force: true,
-            project_id: None,
+    let other_repo = seeded_repo();
+    if focus_elsewhere {
+        let other = workspace_at(&client, other_repo.path());
+        let other_project = common::workspaces(&client)
+            .into_iter()
+            .find(|w| w.id == other)
+            .expect("the other workspace")
+            .project_id;
+        client
+            .request(Request::RefreshPullRequests {
+                force: true,
+                project_id: Some(other_project),
+            })
+            .expect("RefreshPullRequests");
+        common::wait_for(&events, common::DEADLINE, |event| {
+            matches!(event, DaemonEvent::PullRequestsUpdated { state }
+                if state.project_id == Some(other_project) && state.pull_requests.is_empty())
         })
-        .expect("RefreshPullRequests");
-    common::wait_for(&events, common::DEADLINE, |event| {
-        matches!(event, DaemonEvent::PullRequestsUpdated { state } if !state.pull_requests.is_empty())
-    })
-    .expect("the listing is cached");
+        .expect("the listing is narrowed to the other project");
+    } else {
+        client
+            .request(Request::RefreshPullRequests {
+                force: true,
+                project_id: None,
+            })
+            .expect("RefreshPullRequests");
+        common::wait_for(&events, common::DEADLINE, |event| {
+            matches!(event, DaemonEvent::PullRequestsUpdated { state } if !state.pull_requests.is_empty())
+        })
+        .expect("the listing is cached");
+    }
 
     let review_id = start(&client, workspace, None).expect("StartReview");
     let done = wait_run(&events, review_id, |run| run.status.is_finished());
