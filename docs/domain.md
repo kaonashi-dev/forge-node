@@ -26,11 +26,14 @@ Source: `crates/domain/src/`.
 | **Attempt** | One assignment of a task to a session. Only an explicit report settles it. |
 | **Board** | The run-scoped versioned JSON map (`RunState`). |
 | **Controller** | The session allowed to accept, reject, integrate, and cancel. A human caller has no session. |
+| **Review run** | One Forge Review of a workspace's change or a pull request (`ReviewRun`, `Finding`, in `review.rs`). See [review.md](./review.md). |
+| **Spec run** | A spec, its plan, its coder rounds and its report, gated by a person (`spec_run/`). See [spec-runs.md](./spec-runs.md). |
 
 ## Identifiers (`ids.rs`)
 
 - `ProjectGroupId`, `ProjectId`, `WorkspaceId`, `SessionId`, `TerminalId`, `ClientId`,
-  `ContextId`, `RunId`, `TaskId`, `AttemptId`, `ShareRuleId`, `ProjectActionId` are newtypes over **UUID v7**. v7 is time-ordered, so sorting by
+  `ContextId`, `RunId`, `TaskId`, `AttemptId`, `ShareRuleId`, `ProjectActionId`, `ReviewId`,
+  `SpecRunId` are newtypes over **UUID v7**. v7 is time-ordered, so sorting by
   id gives creation order for free (sidebar ordering, session lists).
 - `AgentProfileId` is a UUID v7 too: a launch profile is a saved row
   the user can rename, so its identity cannot be its name.
@@ -65,6 +68,7 @@ General through `ON DELETE SET NULL`.
 | `git_root` | `None` for non-Git directories — the project is still valid, worktree actions are simply disabled. |
 | `name` | Defaults to the basename; user-editable via `RenameProject`. |
 | `icon` | The glyph the user picked to stand for the project, set via `SetProjectIcon`. `None` — where every project starts — means the UI draws the project's initials. An opaque string, not an enum of known icons: the point is that the mark is the user's to choose. `domain::is_valid_icon` is the shared rule for what can be stored (one drawable mark, no whitespace, at most `MAX_ICON_CHARS`), and both the GUI and the daemon apply it. |
+| `icon_image` | A path relative to `root_path` (the project's favicon or app icon), set via `SetProjectIconImage`. Drawn instead of `icon` while it reads and decodes; `icon` stays the fallback. `domain::is_icon_image_path` is the shared rule for what can be stored. |
 
 ### `Workspace`
 
@@ -112,7 +116,8 @@ upstream by itself.
 | `launch_command` | Foreground command a shell session was running, so a restart re-runs it; `None` is a fresh shell. |
 | `base_commit` | The commit the session started from, resolved once with `git rev-parse HEAD` at creation; `None` when there was no HEAD. Persisted (migration 9), unlike `terminal_id`. |
 | `action` | The project action a `Task` runs: id, copied label, resolved port, readiness. **Runtime-only**, like `terminal_id`; cleared when the action is deleted. |
-| `activity` | `AgentActivity { state, since, evidence }`: the last word from a provider hook or typed input. **Runtime-only**, like `last_activity_at`; `ActivityState` is `Unknown` / `Starting` / `Working` / `Waiting` / `Idle`. Silence does not change it. |
+| `activity` | `AgentActivity { state, since, evidence }`: the last word from a provider hook or typed input. **Runtime-only**, like `last_activity_at`; `ActivityState` is `Unknown` / `Starting` / `Working` / `Waiting` / `Idle`. Silence does not change it. `evidence` (`Hook` / `Question` / `Input` / `Exit`) says why it last changed; a `Question` keeps the session `Waiting` while the person types the answer, and only the agent's own report closes it. |
+| `background` | `true` for a session the daemon launched for its own errand (the pull-request drafter of `OpenPullRequestWithAgent`), which clients keep out of tabs and the session tree. **Runtime-only**, like `terminal_id`: `false` on load. |
 
 #### State machine
 
@@ -219,6 +224,11 @@ can be stale until expiry or invalidation; see
 | `profile_id` | the account whose config directory the transcript was read from; `None` is the provider's default account, and a resume must launch with it |
 | `store` | `File` or `SharedDatabase` (opencode ≥ 1.17): whether `transcript_path` belongs to this run alone, which is what makes deleting one run safe |
 
+`ExternalSessionEntry { session, live }` is what `ListExternalSessions` answers:
+the same run plus whether a process still owns it, `None` when Forge cannot
+tell (the provider keeps no registry of its processes, or the account's was too
+large to read whole).
+
 ### `SessionConversation` (`session.rs`)
 
 A Forge agent session's conversation as chat turns, read off the provider's own
@@ -246,7 +256,7 @@ waits on the network.
 |-------|---------|
 | `project_id` | the Forge project whose remote produced it, or `None` for a personal search hit in a repository Forge does not track |
 | `repository` / `host` | `owner/name` and the forge hostname; together with `number` they are the row's identity |
-| `title` / `body` / `body_truncated` | the description is capped at `MAX_PR_BODY` (4000 bytes, cut on a UTF-8 boundary) — the panel shows it as context, and the browser has the rest |
+| `title` / `body` / `body_truncated` | the description is capped at `git_service::MAX_PR_BODY` (4000 bytes, cut on a UTF-8 boundary) — the panel shows it as context, and the browser has the rest |
 | `url` | where the ↗ action goes |
 | `author` / `base_ref` / `head_ref` / `is_draft` | the header line of a card |
 | `review_decision` | `Approved` / `ChangesRequested` / `ReviewRequired`, `None` when the host reports none |
@@ -258,7 +268,9 @@ waits on the network.
 (one login per queried host, so the panel can say *which* account answered),
 `sources` (why a project contributed nothing — `NoGitRepository`, `NoRemote`,
 `UnsupportedHost`, `InvalidRemote`, `Failed`), `failures` (per-repository errors
-that did not sink the rest) and `error` (set only when every host failed).
+that did not sink the rest), `error` (set only when every host failed) and
+`project_id` (the project a scoped `RefreshPullRequests` was narrowed to, `None`
+for every project).
 A host is eligible when it is `github.com` or is listed in
 `[github] enterprise_hosts`: remote-URL syntax alone cannot tell GitHub
 Enterprise from GitLab, so it is never guessed.
@@ -290,6 +302,25 @@ nothing posted to GitHub; findings stay in the session.
 The "Show me" recipe, adapted from HumanLayer's `show-me` skill, is the one
 explainer: it draws the change (file tree, call flow, types, diagrams) instead
 of judging it, and the pull-request view opens the dialog with it preselected.
+
+### `MergeContext` (`pr_merge.rs`)
+
+What a merge message is drafted from, read from the host by
+`GetPullRequestMergeContext` when the merge dialog opens. Runtime-only like
+`PullRequest`: it travels in `PullRequestMergeContextRead` and is stored nowhere.
+
+| Field | Meaning |
+|-------|---------|
+| `title` / `body` / `author` | the pull request's own; `author` is the login whose commits earn no co-author trailer |
+| `head_oid` | the head the message was drafted against; `MergePullRequest` sends it back and the host refuses the merge if the head moved |
+| `commits` / `commits_total` | the commits read (`MergeCommit { headline, body, authors }`), and how many the pull request has, which is more when the read was capped |
+
+`compose_merge_message` drafts `Title (#N)`, the bullets under the body's
+"Summary" heading (else its commits' headlines, merge and fixup commits left
+out) and the `Co-authored-by` trailers `CoAuthors` keeps. The GUI drafts it and
+the person edits it; the daemon only validates what `MergePullRequest` sends.
+`MergeMethod` is `Squash` (the default), `Merge` or `Rebase`, and a rebase
+carries no message.
 
 ### `WorkspaceDiff` (`diff.rs`)
 
@@ -352,15 +383,18 @@ patch is not a patch, and a viewer that rendered one would show a lie.
 
 | Type | Role |
 |------|------|
-| `AgentDescriptor` | Declarative provider definition: `binary_candidates` (in preference order), `default_args`, `version_probe`, `capabilities`, `config_dir`, `resume`. Owned `String`s so it can travel over IPC and support custom agents later. |
+| `AgentDescriptor` | Declarative provider definition: `binary_candidates` (in preference order), `default_args`, `version_probe`, `capabilities`, `config_dir`, `usage_source`, and how it spells `resume`, `prompt`, `review`, `structured_review`, `model` and `effort`. Owned `String`s so it can travel over IPC and support custom agents later. |
 | `AgentProfile` | A named way to start a provider: `provider_id`, `name`, optional `executable`, optional `config_dir`, `args`. `resolve_config_dir` is what makes a relative directory absolute — against the launching user's `$HOME`, never the daemon's working directory. |
 | `ConfigDirSpec` | How a provider is pointed at a profile's directory, as data: the variables it is written to (two for OpenCode, which splits configuration from credentials) and one line of help. `None` on a descriptor means the provider has no such switch. |
 | `VersionProbe` | `args` (`--version`), optional `expect_substring` to reject look-alike binaries, `timeout_ms`. |
 | `AgentCapabilities` | `interactive_tui`, `supports_initial_prompt` — informational. `supports_resume` restates whether the descriptor carries a `ResumeStyle`; `supports_review` whether it carries a `ReviewStyle`. |
 | `ResumeStyle` | How a provider re-enters an earlier session of its own: `Flag { flag }` (`claude --resume <id>`). `None` on the descriptor means its history is read-only. |
+| `PromptStyle` / `ReviewStyle` | How an initial prompt is passed (`Positional` or `Flag { flag }`), and the flags plus the provider's own name for its read-only mode. |
+| `StructuredReviewStyle` | What a Forge Review reviewer launch needs: the session-id and add-dir flags, and `skill_tool`, how the agent loads a skill by name (`None` for a provider without skills, whose reviews leave them out). |
+| `FlagSpec` / `EffortSpec` | How a model and an effort level are passed; `EffortSpec.allowed` lists the levels. |
 | `DetectionResult` / `DetectionStatus` | `Installed { executable, version }`, `NotFound`, `Rejected { candidate, reason }`, `ProbeTimeout`. |
 | `ResolvedEnvironment` | The login-shell environment resolved once by the daemon (`EnvSource::LoginShell` or `ProcessFallback`). |
-| `LaunchAgentRequest` | `provider_id`, `cwd`, `extra_args`, `executable_override`, `resume_session_id`, `initial_prompt`, `read_only`. |
+| `LaunchAgentRequest` | `provider_id`, `cwd`, `extra_args`, `executable_override`, `resume_session_id`, `initial_prompt`, `read_only`, `options` (`AgentLaunchOptions { model, effort }`), `structured_review`. |
 | `SpawnSpec` | Fully resolved `program`, `args`, `cwd`, and a **complete** `env` (not an overlay — the PTY launch clears the inherited environment first). |
 | `PtySize` | `cols`, `rows` plus pixel dimensions; default 80×24. |
 

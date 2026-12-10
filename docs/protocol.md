@@ -5,9 +5,10 @@ defined in `crates/protocol` and is transport-agnostic; the transport itself is
 a Unix domain socket (ADR-004). The GUI-side implementation is
 `crates/client` (`Client` + `Store`).
 
-`PROTOCOL_VERSION = 48` (`protocol::PROTOCOL_VERSION` is the source). Protocol 48 answers
-`SaveSpecArtifact` with `SpecArtifactSaved { warnings }` instead of `Ack`, and adds
-`SpecRunView::spec_warnings`, `spec_changes` and `suggested_risks`, each defaulted when absent.
+`PROTOCOL_VERSION = 49` (`protocol::PROTOCOL_VERSION` is the source). Protocol 49 adds
+`GetPullRequestMergeContext` / `PullRequestMergeContextRead`, `MergePullRequest` /
+`PullRequestMerged`, `ReloadConfig` / `ConfigReloaded`, `GetSessionConversation` /
+`SessionConversation` and `TrustReviewPacks`.
 
 ## Transport & framing
 
@@ -73,7 +74,7 @@ drops use the correlated workbench `rename_path` operation above.
 ## Handshake
 
 ```
-client → Hello { protocol_version, client_version, client_kind }
+client → Hello { protocol_version, client_version, client_kind, caller_session_id }
 daemon → HelloAck { protocol_version, daemon_version, instance_id, started_at, editor_surface }
        | HelloReject { daemon_protocol_version, reason }
 ```
@@ -82,7 +83,10 @@ The MVP requires `protocol_version` **equality**; N/N-1 compatibility is
 deferred. `instance_id` comes from `daemon.lock` and lets a client notice a
 daemon restart. `ClientKind` is `Gui` (the desktop GUI; the daemon's own session
 CLI also uses it), `Cli` (`forgectl`, which is not sent terminal chatter), or
-`Unknown`.
+`Unknown`. `caller_session_id` (optional) names the Forge session the client
+acts for, its `FORGE_SESSION_ID`; `[orchestration] cross_profile` and the
+person-only requests are checked against it. It is self-declared: a rail for
+agents, not authentication.
 
 ## Message model
 
@@ -106,7 +110,7 @@ DaemonMessage::Event    (DaemonEvent)
 
 | Group | Request | Answer / side effect |
 |-------|---------|----------------------|
-| Global | `GetSnapshot` | `Response::Snapshot { project_groups, projects, workspaces, sessions, providers, agent_profiles, worktree_shares, worktree_ignores, project_actions, app_state, external_agents, pull_requests, runs, usage }` — the full initial state. `pull_requests` is served from the daemon's cache and is **never** a network read: a snapshot is the first thing a reconnecting GUI asks for, and it must not wait on GitHub. `runs` carries only active runs, with their tasks and current attempts. |
+| Global | `GetSnapshot` | `Response::Snapshot { project_groups, projects, workspaces, sessions, providers, agent_profiles, worktree_shares, worktree_ignores, project_actions, app_state, external_agents, pull_requests, runs, spec_runs, usage }` — the full initial state. `pull_requests` is served from the daemon's cache and is **never** a network read: a snapshot is the first thing a reconnecting GUI asks for, and it must not wait on GitHub. `runs` carries only active runs, with their tasks and current attempts; `spec_runs` carries every spec run, metadata only. |
 | | `StopDaemon { kill_sessions }` | Refuses if sessions run and `kill_sessions = false`; else `DaemonShuttingDown` to all. |
 | | `FactoryReset` | Stops every session, transactionally clears the Forge metadata database, force-removes worktrees created by Forge, and broadcasts `FactoryReset` so clients bootstrap again. Repository files, branches, commits, `config.toml` and logs are retained. |
 | | `GetAppState { key }` / `SetAppState { key, value }` | Opaque key/value for GUI layout etc. `GetAppState` answers `Response::AppState { value }`. |
@@ -115,8 +119,9 @@ DaemonMessage::Event    (DaemonEvent)
 | | `GetPullRequestMergeContext { host, repository, number }` | `Ack` **as soon as the read starts**, then `PullRequestMergeContextRead`. One `gh api graphql` for the title, body, head commit and the first commits with their authors, bodies cut on a UTF-8 boundary (`git_service::MAX_PR_BODY`, `MAX_COMMIT_BODY_BYTES`), off the core lock and coalesced per pull request. Validated like `FetchPullRequest`; a merged, closed or missing pull request is reported in the event's `error`. |
 | | `MergePullRequest { host, repository, number, method, subject, body, head_oid, delete_branch }` | `Ack` **as soon as the merge starts**, then `PullRequestsUpdated` (once merged, without that pull request) and `PullRequestMerged`. Runs `gh pr merge --repo=… --squash\|--merge\|--rebase [--subject=… --body=…] --match-head-commit=<head_oid> [--delete-branch] -- <number>` with no working directory, so no local checkout is read or switched and only the host's branch is deleted. `gh` also exits 0 when a base that requires a merge queue only enqueues the pull request or enables auto-merge (ignoring the message and `--delete-branch`), so a successful `gh` is followed by one `FetchPullRequest`-style read: only `MERGED` drops the pull request; anything else is reported in `PullRequestMerged.queued` and the pull request stays listed. A person's action: `PreconditionFailed` for a live agent session. `InvalidRequest` before `gh` runs for the `FetchPullRequest` target rules, a `head_oid` that is not 40 or 64 hex characters, an empty or multi-line subject (when the method takes a message; `rebase` sends none), a subject or body past `domain::pr_merge::MAX_MERGE_SUBJECT_BYTES` / `MAX_MERGE_BODY_BYTES`, or a NUL byte. A second merge of the same pull request while one runs is `Conflict`, not coalesced: it may carry another method or message. |
 | | `GetStats` | `Response::DaemonStats` — session counts, open terminals, connected clients, uptime. Local and **synchronous**, like `GetWorkspaceDiff`. `forge-daemon stats` is this request; `dump --json` is still unwired. |
+| | `GetPaths` | `Response::Paths { paths, worktrees_root }` — the `ForgePaths` this daemon resolved at startup, and the worktrees root with `[worktrees] root` applied. Local and **synchronous**; the only disk read is whether the legacy data directory still holds a database. |
 | | `GetConfig` | `Response::Config { path, toml, pull_request_prompt }` — the configuration in force as TOML with defaults filled in, language-server option tables shown as `<hidden>`, and the pull-request prompt in effect. Local and **synchronous**; Settings › Configuration shows it. |
-| | `ReloadConfig` | `Response::ConfigReloaded { path, changed, restart_required }`: re-reads `config.toml` and swaps the whole configuration in, so the next read of any key sees the new value (`[orchestration] cross_profile`, `[review]`, `[github]` and the rest). A key the daemon reads only while it starts (`config::RESTART_KEYS`: `[daemon]`, `[definitions]`, `[lsp]`, `github.refresh_secs`, `sessions.shell`, `sessions.persist_history`, `worktrees.root`, the orchestration limits, `enabled` and `mcp`) keeps its running value and is listed in `restart_required`; enabling the idle policy starts its sweeper. A file that does not parse is `InvalidRequest` and nothing changes. A person's action: `PreconditionFailed` from a live agent session, because an agent that could write the file and reload it could widen its own `cross_profile`. `forgectl config reload` and Settings › Configuration › Reload send it. |
+| | `ReloadConfig` | `Response::ConfigReloaded { path, changed, restart_required }`: re-reads `config.toml` and swaps the whole configuration in, so the next read of any key sees the new value (`[orchestration] cross_profile`, `[review]`, `[github]` and the rest). A key the daemon reads only while it starts (`config::RESTART_KEYS` is the list) keeps its running value and is listed in `restart_required`; enabling the idle policy starts its sweeper. A file that does not parse is `InvalidRequest` and nothing changes. A person's action: `PreconditionFailed` from a live agent session, because an agent that could write the file and reload it could widen its own `cross_profile`. `forgectl config reload` and Settings › Configuration › Reload send it. |
 | Projects | `AddProject { path }` | `Ack`; `ProjectAdded` (+ `WorkspaceCreated` for the main workspace). Git root detected via `rev-parse`. |
 | | `AddProjectToGroup { path, project_group_id }` | Adds a new project directly to an organizational workspace. |
 | | `CreateProjectGroup { name }` / `RenameProjectGroup { project_group_id, name }` | Creates or renames an organizational workspace; no filesystem or Git operation. |
@@ -232,6 +237,8 @@ DaemonMessage::Event    (DaemonEvent)
 | `GetBranchCompare { workspace_id, base, context_lines }` | Synchronous `Response::BranchCompare(Box<BranchCompare>)`: the working tree (uncommitted and untracked changes included, since opening the pull request commits them) against the ref a pull request would target, diffed from their merge base; `commits` lists only what is already committed. `base: None` resolves `origin`'s default branch, then a local `main` or `master`; an explicit base that names no commit is `InvalidRequest`. |
 | `GetExternalTranscript { session_id, provider, profile_id, max_turns, max_bytes }` | Synchronous `Response::ExternalTranscript`; resolves a discovered run by identity rather than accepting an arbitrary path. |
 | `DeleteExternalSession { session_id, provider, profile_id }` | `Ack` after deleting that run's transcript/artifacts; refuses stores that cannot safely remove one run. |
+| `ListExternalSessions { project_id }` | Synchronous `Response::ExternalSessions(Vec<ExternalSessionEntry>)`: the discovered runs, each with `live` (whether a process still owns it, `None` when Forge cannot tell). Unlike the snapshot's `external_agents`, filtered by `[orchestration] cross_profile` for a caller connected as a session. |
+| `AdoptExternalSession { session_id, provider, profile_id, title, force }` | `SessionCreated`: resumes a discovered run as an ordinary agent session, in the checkout and account it was recorded in. `InvalidRequest` for a provider that cannot resume; `PreconditionFailed` while a process still owns the run, unless `force`. `forgectl session adopt`; [orchestration.md](./orchestration.md). |
 | `DraftWithJuva { workspace_id, kind }` | `Ack` on start, then `JuvaDraftReady`; coalesced per workspace. Remote drafting falls back to deterministic local text. |
 | `SubmitPullRequestDraft { session_id, draft }` | `Ack`; an agent session hands back the pull request it was asked to write (`pr_draft` / `forgectl pr draft`), each field capped at 64 KiB and the title/commit message non-blank. From the background agent of an `OpenPullRequestWithAgent` it goes to that run's worker; from any other session it is broadcast with the session's own workspace as `PullRequestDraftReady`. Stored nowhere. |
 | `OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft }` | `Ack` on start, then `PullRequestOpened { session_id }`. Launches a `background` agent with `[pull_requests] system_prompt` and the change; once it hands its draft over the session is closed and the daemon commits (on a new branch when on the default), pushes and opens the pull request. No draft within `[pull_requests] timeout_secs`, or an exit without one, is a `PullRequestOpened` error. Coalesced per workspace with `CreatePullRequest`; `InvalidRequest` on a clean default branch. |
@@ -345,11 +352,13 @@ reader thread, `flume` channels — no tokio, no GUI toolkit):
 
 - `Client::connect(socket_path, client_version)` performs the handshake and
   exposes `daemon_info()`. The `Hello` is built internally from
-  `PROTOCOL_VERSION` and `ClientKind::Gui`; callers do not supply one.
-  `connect_as(..., ClientKind::Cli)` is what `forgectl` uses. A CLI connection
+  `PROTOCOL_VERSION` and `ClientKind::Gui`; `connect_as(..., kind)` picks
+  another kind. `connect_with(socket_path, hello)` takes a caller-built
+  `Hello`: `forgectl` sends `ClientKind::Cli` with `caller_session_id` from its
+  `FORGE_SESSION_ID`. A CLI connection
   is not sent `TerminalActivity`, `TerminalBell`, `ClipboardStore`,
   `EditorFrame`, `EditorFocusRequested`, or `ProviderUsageChanged`. Orchestration requests
-  (`CreateRun` … `WatchInbox`) and their events (`RunUpdated`, `TaskUpdated`,
+  (`OrchestrationStatus` … `ReportAgentActivity`) and their events (`RunUpdated`, `TaskUpdated`,
   `AttemptUpdated`, `MailboxChanged`, `RunStateChanged`, `RunRemoved`) are
   defined in `crates/protocol/src/{request,event}.rs`; their semantics, through
   the `forgectl` commands that send them, are in

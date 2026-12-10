@@ -4,8 +4,10 @@ How one Forge session cites another, hands work to a different provider, or
 spawns a child — without providers talking to each other.
 
 Source: `crates/daemon/src/context_xfer.rs`, `session_cli.rs`, `core.rs`
-(`SendContext` / `CreateChildSession`); GUI: `SpawnChildDialog`,
-`SendContextDialog`, `HandoffDialog`. Domain: `ChildWorkspacePolicy` and `ContextEnvelope` in [domain.md](./domain.md). Protocol: v18+.
+(`SendContext` / `CreateChildSession`); `crates/forge-ctl/src/sessions.rs`;
+GUI: `apps/ui/src/agent_ops.rs` (the `Handoff`, `SpawnChild` and
+`SendContext` forms) and `apps/ui/src/handoff.rs` (the continuation prompt).
+Domain: `ChildWorkspacePolicy` and `ContextEnvelope` in [domain.md](./domain.md). Protocol: v18+.
 
 ## The rule
 
@@ -27,41 +29,48 @@ an optional `ContextEnvelope` are Forge state.
 
 | Gesture | What it does | Graph | Envelope |
 |---------|--------------|-------|----------|
-| **Continue in a New Session…** | Capture this terminal's transcript; a *summarizer* agent (often a low-effort / flash profile) compresses it into an editable brief, optionally biased by a **Focus** line; after confirmation, a *destination* agent starts with that brief as `initial_prompt`. Raw paste of the capture remains an escape hatch in the dialog. | Parent set when the source is a Forge session | No (prompt only) |
+| **Continue in a New Session…** | Read this terminal's transcript (`GetSessionTranscript`, at most 4 096 lines / 96 000 bytes) and build an editable continuation prompt that quotes it in a fence, optionally steered by a **Focus** line; on confirmation a *destination* agent (any prompt-taking provider or profile) starts with that prompt as `initial_prompt`. | Child of the source | No (prompt only) |
 | **Spawn Child…** | Start a nested agent under this session with an optional typed prompt | Always a child | No (unless you use Send Context → spawn) |
 | **Send Context…** | Persist an auditable envelope; either paste it into a live peer or spawn a child that starts with it | Child when spawning | Always |
 
-Handoff leaves the original session running and selected. The summarizer launches
-in the background; a correlated workbench result supplies its actual session id.
-Only one handoff runs per window, and cancelling a pending launch waits for its
-result before closing that exact session. After the destination's creation is
-confirmed, the summarizer is closed: its process is stopped and its session row
-is removed on exit, so it leaves no finished tab in the rail.
-
-The source action bar and a window-level handoff button reopen progress, including
-for external sources. Captures are polled every 1.5 seconds with at most one read
-pending; failures pause polling until retry. Markers `--- forge handoff ---` /
-`--- end forge handoff ---` populate an editable brief, but never launch an agent:
-terminal captures cannot distinguish a final assistant turn from a prompt echo or
-a draft. The person confirms the brief, or pastes one if the markers are missing.
-Manual edits survive subsequent captures. Spawn/Send Context are the orchestration
-primitives; handoff is “continue this conversation elsewhere” via a reviewed brief.
+Handoff leaves the original session running. The capture is read once when the
+dialog opens; the prompt is built locally and deterministically
+(`handoff::continuation_prompt`), with no summarizer agent, and tells the
+destination that the capture is reference data and the files on disk win.
+Editing the Focus line rebuilds the prompt from the capture until the person
+edits the prompt itself; from then on their text wins. The launch is an
+ordinary `CreateAgentSession` with the source as parent, and the dialog closes
+only once that succeeds. Spawn/Send Context are the orchestration primitives;
+handoff is “continue this conversation elsewhere” via a reviewed prompt.
 
 ## What agents call
 
-Every Forge-launched PTY gets `FORGE_SESSION_ID`, `FORGE_WORKSPACE`, and
-`forge-daemon` prepended on `PATH`. From inside an agent:
+Every Forge-launched PTY gets `FORGE_SESSION_ID`, `FORGE_WORKSPACE`,
+`FORGE_SOCKET` and the daemon binary's directory prepended on `PATH`. Agents
+reach the daemon through the `forge` MCP server first (`list_sessions`,
+`read_session`, `spawn_session`, `send_prompt`, …) or the same commands in
+`forgectl` (`forgectl guide` is the agent-facing reference):
 
 ```bash
 # Who is running
-forge-daemon session list
+forgectl session list
 
 # Cite another session (plain text off its terminal)
-forge-daemon session read <session-id>
+forgectl session read <ref> [--lines N] [--max-bytes N]
 
-# Nested agent, any provider
-forge-daemon session spawn-child --provider opencode --prompt "Review the plan"
+# Nested agent, any provider; --context is appended to the prompt as a handover
+forgectl session spawn --provider opencode --parent self \
+  --prompt "Review the plan" --context-file plan.md
 
+# A bounded prompt to an existing agent (SendSessionPrompt; 8 KiB)
+forgectl session send <ref> --queue --file report.md
+```
+
+These do not write a `ContextEnvelope`. The envelope path (`SendContext`,
+`ListContextEnvelopes`) has no `forgectl` command yet; it remains on the
+deprecated `forge-daemon context` CLI, which prints a hint and still runs:
+
+```bash
 # Hand work to an existing session (PTY paste when live)
 forge-daemon context send --to <session-id> \
   --summary "Plan ready" \
@@ -82,7 +91,9 @@ forge-daemon context list
 ### Framed delivery
 
 `SendContext` always stores a `ContextEnvelope`. When the target has a live
-terminal, the daemon also writes a paste:
+terminal, the daemon also writes a paste, prefixed `Forge context from
+<source>: `, bracketed when the terminal asked for bracketed paste, and with
+nothing appended after it, so it is never submitted for the receiver:
 
 ```
 --- forge context ---
@@ -106,9 +117,10 @@ store; transcript bytes follow the same budgets as `GetSessionTranscript`.
 | Request | Answer |
 |---------|--------|
 | `GetSessionTranscript { session_id, max_lines?, max_bytes? }` | `SessionTranscript` — cite / handoff capture |
-| `CreateChildSession { parent, kind, provider, profile?, role, workspace_policy, initial_prompt? }` | `SessionCreated` |
+| `GetSessionConversation { session_id, max_turns?, max_bytes? }` | `SessionConversation` — an agent's chat turns from its provider's own transcript; `available: false` when Forge cannot read one |
+| `CreateChildSession { parent_session_id, kind, provider_id?, profile_id?, role, workspace_policy, initial_prompt? }` | `SessionCreated` |
 | `CreateContextEnvelope { envelope }` | `Ack` (persist only) |
-| `SendContext { source, target? \| spawn?, summary?, instructions?, include_transcript, … }` | `Ack` (deliver) or `SessionCreated` (spawn) |
+| `SendContext { source_session_id, target_session_id? \| spawn?, summary?, instructions?, include_transcript, max_transcript_bytes? }` | `Ack` (deliver) or `SessionCreated` (spawn) |
 | `ListContextEnvelopes { session_id }` | `ContextEnvelopes` — source or target |
 
 Exactly one of `target_session_id` or `spawn` on `SendContext`. At least one of
@@ -128,8 +140,10 @@ Exactly one of `target_session_id` or `spawn` on `SendContext`. At least one of
   (`SET NULL`) and is deleted with its source; a run envelope survives both
   sessions and goes with its run.
 
-Discovered (external) agent runs are **not** graph nodes: handoff from History
-starts a Forge session with a prompt, but there is no `parent_session_id`.
+Discovered (external) agent runs are **not** graph nodes: "Continue in a New
+Session…" on a History run resumes the provider's own conversation
+(`CreateAgentSession { resume }`) as a root session with no
+`parent_session_id`.
 
 ## What this is not
 

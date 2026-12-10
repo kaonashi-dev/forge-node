@@ -16,8 +16,8 @@ The integrated editor uses the same engine through a private control channel.
 `[editor] surface = "dom"`, the default, paints bounded view frames from a
 headless editor; `"cells"` paints its PTY output as a plain terminal. Neither
 puts a document engine in the window. The Rune client owns the file explorer and the
-editor chrome. Markdown, SVG and raster previews have a separate read-only
-surface; editing text opens a `forge-editor` session.
+editor chrome. Markdown, CSV, SVG and raster previews have a separate read-only
+surface (`workbench::preview_kind`); editing text opens a `forge-editor` session.
 
 ## Run it
 
@@ -33,8 +33,9 @@ dash).
 
 ## The integrated route
 
-Opening text for editing runs `forge-editor` as a daemon session. The default
-cells route below uses a PTY; see the DOM surface section for its headless route.
+Opening text for editing runs `forge-editor` as a daemon session. The `cells`
+route below uses a PTY; the default `dom` surface runs the same binary headless
+(see Two surfaces, one editor).
 
 What happens then:
 
@@ -64,12 +65,13 @@ What happens then:
 
 **The idle status row is the pane's, not the TUI's.** Standalone, `forge-editor`
 paints an inverted status row — path, `[modified]`, `line:column`, `F1 help` —
-along the bottom. Integrated, that row is a second copy of what the pane's HTML
+along the bottom. Integrated, that row is a second copy of what the pane's
 chrome already shows, so the TUI drops it and gives the whole height to the
 buffer. A prompt (replace, go-to-line, confirm) and a transient message still take
-the last row in both modes (find is the pane's own panel under the daemon, below); only the idle bar and successful save messages are silenced. The file tab marks
-unsaved changes with a dot until the daemon confirms the save. Closing one or
-several unsaved tabs asks for confirmation before detaching their buffers.
+the last row in both modes (find is the pane's own panel under the daemon, below); only the idle bar and successful save messages are silenced. The pane's
+header marks unsaved changes until the daemon confirms the save. Closing a live
+editor's tab asks first, because closing stops the process and the draft lives
+only there.
 
 **Colour is the grammar's.** `editor_core::Syntax` caches per-line spans and
 resumes scanning from the changed line until lexer state and text converge;
@@ -125,15 +127,16 @@ write and the bytes that were there instead — behind its own `Mutex`, like
 `pull_requests` and for the same reason. `Session.editor.conflict` is the flag
 that rides `SessionUpdated`; the documents themselves only travel in the answer
 to `GetEditorConflict`, because two buffers on the broadcast channel are exactly
-the payload its bound exists to keep off. The pane then offers the same three
-answers the DOM editor does — *keep mine* (`OverwriteEditorBuffer`), *take disk*
-(`ReloadEditorBuffer`) and *compare*, which reuses `CompareView`.
+the payload its bound exists to keep off. The `dom` pane then offers three
+answers — *keep mine* (`OverwriteEditorBuffer`), *take disk*
+(`ReloadEditorBuffer`) and *compare*, a bounded line diff of disk against the
+draft drawn in the pane (`editor/conflict.rs`).
 
 A second open of a file that already has a live editor session becomes a
 `RevealInEditorSession` on that session — the caret moves in the tab that is
 there. A rival editor would be a second process, a second PTY and a second
-draft of one file. Closing the Code view detaches it: the process survives and
-the session stays in the rail until it is killed.
+draft of one file. Switching to another tab leaves the process running; closing
+the editor's tab stops it.
 
 ### Disk and checkout synchronization
 
@@ -166,20 +169,20 @@ Zed marks deleted buffers rather than necessarily closing them; Forge closes onl
 clean missing buffers. Forge uses a bounded prefix/suffix splice, not Zed's full
 asynchronous text diff or CRDT representation.
 
-**An editor is a file, not a window tab.** One `SessionKind::Editor` session per
-open file lives in the daemon, but the GUI never lists it in the window's
-session strip beside the shells and agents — it belongs to the Code surface,
-shown as a sub-tab under the `Code` pill with the file's basename. Focusing one
-from the rail or history opens Code and reveals the file rather than swapping the
-main terminal. Closing the Code view detaches the pane; the process can go on
-living with no window pill of its own.
+**An editor is a file tab.** One `SessionKind::Editor` session per open file
+lives in the daemon, and the GUI lists it in its checkout's tab strip after the
+shells (`rows_in_strip`), where the editor pane takes the place of the terminal
+pane. ⌥⌘←/→ step between the strip's editors (`step_code_view`), and ⇧⌘T
+reopens the last file closed in that checkout. A definition jump into another
+file shows that file's tab (`EditorFocusRequested`).
 
 
 ## Two surfaces, one editor
 
 `[editor] surface` decides what an integrated session presents. Both surfaces
 use the same document and daemon-owned save path; their presentation routes
-are described below.
+are described below. The daemon reads `editor.surface` only when it starts:
+`ReloadConfig` names it and keeps the running value until a restart.
 
 - `cells` is everything above: the TUI under the daemon's PTY, painted by the
   GUI as a passive cell grid. The Rune client treats it as a terminal like any
@@ -251,7 +254,7 @@ UTF-16 offset, and the editor's own metrics are what turn it into points.
 
 Accessibility is the pane, not a hidden mirror: `role="document"` carries the
 window's text as its value and the caret's line and column in its description.
-Keys go to the pane's own `on_key`; there is no `<textarea>` and no second
+Keys go to the pane's own `on_key`; there is no hidden text field and no second
 input path.
 
 ## Keys
@@ -262,7 +265,7 @@ input path.
 | Ctrl or Alt + arrows | move by word |
 | printable characters, Enter, Tab | insert; Tab advances to the next stop of the buffer's own indent unit |
 | Backspace, Delete | grapheme-aware deletion; Alt-Backspace deletes a word |
-| Alt-/, Ctrl-/ (Ctrl-_ in a legacy terminal), ⌘/ or ⇧⌘/ | toggle line comments for the selection or current line (Rust, C-like and Prisma use `//`; Python, shell, keyed and HCL files use `#`; SQL uses `--`; JSON, Markdown, HTML and CSS have no line comment to toggle) |
+| Alt-/, Ctrl-/ (Ctrl-_ in a legacy terminal), ⌘/ or ⇧⌘/ | toggle line comments for the selection or current line (Rust, C-like and Prisma use `//`; Python, shell, keyed, HCL, Nix, Dockerfile and HTTP files use `#`; SQL uses `--`; JSON, Markdown, HTML and CSS have no line comment to toggle) |
 | Ctrl-S | save (exclusive temp file in the same directory, then rename) |
 | Ctrl-Z / Ctrl-Y | undo / redo |
 | Ctrl-C / Ctrl-X / Ctrl-V | copy / cut / paste through an internal register |
@@ -271,13 +274,13 @@ input path.
 | Alt-L | select every occurrence at once (capped at 64 carets, nearest the caret first) |
 | Alt-Up / Alt-Down | add a caret on the line above / below |
 | Alt-click / Alt-drag | add a caret / a column of them |
-| Ctrl-F, Ctrl-N, Ctrl-B | find, next match, previous match |
+| Ctrl-F, Ctrl-N (or F3), Ctrl-B (or Shift-F3) | find, next match, previous match |
 | Ctrl-T / Ctrl-W / Ctrl-E | toggle match case / whole word / regular expression |
 | Ctrl-P | toggle closing brackets as you type |
 | Ctrl-Space | complete from the buffer's own words; Up/Down choose, Enter accepts |
 | Alt-I / Alt-W | show whitespace / wrap long lines |
 | F12 / Alt-D | go to the definition of the name at the caret (⌘B in the GUI) |
-| Alt-O | go back to where the last definition jump started (⌃- in the GUI on macOS, Ctrl-Alt-- elsewhere) |
+| Alt-O | go back to where the last definition jump started (⌃- in the GUI) |
 | Alt-Enter | what the change on this line replaced |
 | Alt-C | run the configured checker and mark what it found |
 | Ctrl-R | replace (Tab switches field, **Enter** replaces this match, **Ctrl-R** replaces the rest) |
@@ -313,9 +316,9 @@ a short single-line selection underlines its *other* occurrences
 in regex mode: a selected `a.c` means `a.c`.
 
 **Type size is a shell preference, not an editor key.** ⌘=/⌘-/⌘0 (Ctrl on
-Linux) step `ui.editor.font_size` while Code is up; they never reach the TUI
-as keys. The same chords zoom terminals and agents (`ui.terminal.zoom`) only
-while a session is on screen — the two sizes do not move together.
+Linux) step `ui.editor.font_size` while an editor has the keyboard; they never
+reach the editor as keys. The same chords zoom terminals and agents
+(`ui.terminal.zoom`) everywhere else — the two sizes do not move together.
 
 **Option composes, so the pane reads the key under it.** macOS turns ⌥C into
 `ç`; the editor's Alt chords (Alt-C, Alt-D, Alt-F, Alt-I, Alt-L, Alt-N, Alt-O,
@@ -324,11 +327,13 @@ Alt-P, Alt-W) are recognized by the key's unmodified character
 ⌥ character is text: a Spanish layout types `@` with ⌥2 and a German one with
 ⌥L, and an Alt chord the editor does not bind would drop it.
 
-**On a Mac the platform chords reach the editor.** `editor/actions.rs` maps
-⌘S/C/X, ⌘A, ⌘Z, ⇧⌘Z, ⌘F, ⌘G, ⇧⌘G, ⌥⌘F and ⌥⌘L onto the editor's own keys,
-and takes Zed's multi-caret chords: ⌘D is the next occurrence (Ctrl-D) and ⇧⌘L every
-occurrence (Alt-L) while an editor has the keyboard; elsewhere ⌘D still splits the
-pane. ⌘G is
+**On a Mac the platform chords reach the editor.** `editor/mod.rs`
+(`command_chord`) maps ⌘S/C/X, ⌘A, ⌘Z, ⇧⌘Z, ⌘F, ⌘G, ⇧⌘G, ⌥⌘F and ⌥⌘L onto the
+editor's own keys. The editor context of `keymap.rs` adds ⌘B, ⌃-, ⌘/, the zoom
+chords and Zed's multi-caret chords — ⌘D is the next occurrence (Ctrl-D) and
+⇧⌘L every occurrence (Alt-L) while an editor has the keyboard; elsewhere ⌘D
+still splits the pane and ⌘B toggles the sidebar. Those are rebindable in
+Settings › Keyboard (`ui.keymap`). ⌘G is
 find-next and ⇧⌘G is find-previous, not "go to line" — a Mac user pressing them
 after a search wants the next or previous match — so go-to-line is ⌥⌘L. The
 editor recognizes Alt-/ by the `/` character or the physical Slash key, because
@@ -357,10 +362,11 @@ it off screen, and scrolling the DOM surface never moves it. Command-click and C
 identifier under the pointer is declared, the same request as F12. The cell
 surface reports Command as Control, because an SGR mouse report has no Command
 bit. The editor turns on mouse capture on entry
-(`EnableMouseCapture`), so a real terminal reports the events and the Code pane
-forwards them as the same SGR reports the main terminal sends — the editor reads
+(`EnableMouseCapture`), so a real terminal reports the events and the `cells`
+pane forwards them as the same SGR reports the main terminal sends — the editor reads
 the mouse itself either way. Out of scope for now: middle-click paste, and a
-native right-click menu (the Code pane keeps its own HTML context menu).
+native right-click menu (the editor pane draws its own context menu,
+`menus::Target::Editor`).
 
 ## What the core guarantees
 
@@ -375,9 +381,9 @@ native right-click menu (the Code pane keeps its own HTML context menu).
   steps over them and the row under a folded block is the line after it; a caret
   inside what just folded moves to the header, and a fold whose block an edit
   destroyed is dropped rather than left hiding rows.
-- **The overview ruler is a column, not a strip of HTML.** The plan preferred
-  the DOM; the editor is where the marks, the matches and the caret already are,
-  and the GUI has none of them — a DOM ruler would mean broadcasting every
+- **The overview ruler is a column, not a GUI strip.** The editor is
+  where the marks, the matches and the caret already are, and the GUI has none
+  of them — a DOM ruler would mean broadcasting every
   changed line of the file on a channel that exists for a caret position. So it
   is the rightmost cell of the grid, one bucket per row, strongest signal
   winning: caret over match over change. It costs exactly one column, appears
@@ -529,8 +535,9 @@ native right-click menu (the Code pane keeps its own HTML context menu).
 
 ## Language
 
-Twelve grammars, chosen by the file name: its extension, plus a few basenames
-that have none (`.env`, `.env.*`, `Makefile`, `GNUmakefile`). Never by content:
+The grammars `editor_core::Grammar` lists, chosen by the file name: its
+extension, plus a few basenames that have none (`.env`, `.env.*`, `Makefile`,
+`GNUmakefile`, `Dockerfile`, `Dockerfile.*`, `Containerfile`). Never by content:
 sniffing it would have to be undone the moment a person types, and a shebang is
 a guess.
 
@@ -548,17 +555,22 @@ a guess.
 | Markdown | `md` `markdown` `mdx` | headings, quotes, fenced and inline code, links, list bullets |
 | HTML | `html` `htm` `xhtml` `xml` `svg` | comments, doctype and processing instructions, tags, attributes, quoted values, entities; `script`/`style`/`textarea`/`title` bodies stay plain so a `<` there is not a tag |
 | CSS | `css` | `/* */` comments, at-rules, selectors (tags, `.class`, `#id`, pseudo-classes), properties apart from values, numbers with units, hex colours, `!important`, `name(` as a call, an unquoted `url(...)` as one string; a line inside a rule is coloured by the `{` above it, so an edit there rescans from the rule's start |
+| Nix | `nix` | `#` and `/* */` comments, `"…"` and `''…''` strings that may span lines, paths, `name =` bindings |
+| Dockerfile | `dockerfile` `containerfile`, `Dockerfile`, `Dockerfile.*`, `Containerfile` | line-leading instructions, `#` comment lines, variables, instruction flags, `KEY=value`; heredoc bodies stay plain |
+| HTTP | `http` `rest` | request lines, headers and `{{variables}}` |
 
 Everything else is plain, which is the honest answer rather than a wrong colour.
 Against CodeMirror's language packs the gaps are SCSS/Less, Ruby, Lua,
 Haskell and the rest of the long tail; each is a scanner arm here, not a
 dependency.
 
-Ten scopes reach the terminal as the ANSI 16, and that is not a limitation in
-the pane: the canvas resolves those slots through `--forge-ansi-*`, which *is*
-the active Forge theme, so a keyword already lands on the theme's own magenta
-without a truecolour side-channel. Standalone it lands on the person's terminal
-theme, which is the right answer there too.
+Ten scopes. On the `dom` surface a row's spans carry the scope itself
+(`EditorScope`), and the pane paints it with the active theme's `editor.scopes`
+colours from `themes.json` (`editor/theme.rs`). The TUI paints them as the
+ANSI 16 below, and that is not a limitation on the `cells` surface: the GUI
+resolves those slots through the active theme's `ansi` palette, so a keyword
+lands on the theme's own magenta without a truecolour side-channel. Standalone
+it lands on the person's terminal theme, which is the right answer there too.
 
 | Scope | Slot | Scope | Slot |
 | --- | --- | --- | --- |
@@ -760,7 +772,7 @@ The pane draws its own rows, so its accessibility node is the surface rather
 than a mirror beside it — never a second input path, and never anything read
 back off the cells.
 
-- The pane is `role="document"` with its path as the label and `aria-readonly`
+- The pane is `role="document"` with its path as the label and read-only
   from the buffer; the window's text is its value. It is not a text field:
   keys go to the pane's `on_key`, and a reader that took it for an input would
   offer editing keys the surface does not implement.
@@ -774,7 +786,7 @@ back off the cells.
   "blank line": silence is indistinguishable from a failure to announce.
 - A polite live region repeats the editor's transient message — `alpha: 3/41`,
   `no match`, a save refusal — which is exactly the status row a person looking
-  away from the canvas cannot see. A conflict is announced over it, because the
+  away from the pane cannot see. A conflict is announced over it, because the
   daemon is what saw the revision mismatch and the editor was only told a reason.
 - `editor/aria.rs` holds the rules and is tested on its own; the editor pane is
   wired to them and never reads `viewport.rows`.
@@ -827,14 +839,15 @@ only VT that parses it, and the store arrives keyed on the *editor's* terminal
 — which is what lets the host forward this one and refuse one from a background
 agent.
 
-What is left. A rendered Markdown document, an SVG and a raster image open on
-the DOM side — a terminal cannot draw them, so that split is the design rather
-than a gap. `previewKindFor` decides by extension, with the same rule the
-daemon's `ReadImage` uses, because routing a file to a preview the daemon will
-refuse bytes for is worse than opening it as text; text is the default, which is
-every file the grid can show. An SVG is drawn through an `<img>` and never as
-`innerHTML`: it is a file from a checkout an agent may have written, and an
-`<img>` refuses to run the script it may carry. What *is* a gap: find-references, which is the
+What is left. A rendered Markdown document, a CSV table, an SVG and a raster
+image open as a preview in the window — a terminal cannot draw them, so that
+split is the design rather than a gap. `workbench::preview_kind` decides by
+extension, with the same rule the daemon's `ReadImage` uses, because routing a
+file to a preview the daemon will refuse bytes for is worse than opening it as
+text; text is the default, which is every file the grid can show. An SVG is
+read through `ReadImage` and drawn as an image, never as markup: it is a file
+from a checkout an agent may have written, and an image cannot run the script
+it may carry. What *is* a gap: find-references, which is the
 same channel as go-to-definition asking a different question.
 
 The pane draws a scrollbar thumb: `EditorState`
@@ -864,12 +877,13 @@ hardcoding it, so a bumped wire fails loudly instead of as a mute handshake.
 Bracketed paste has an unbounded peak **standalone**, and a bounded one
 integrated. crossterm 0.29 accumulates a whole paste into a `String` before it
 delivers `Event::Paste`, so the document budget refuses an oversize paste only
-once the bytes are already resident. The integrated route is clamped at its
-source — `encode_editor_paste` cuts at the document budget, on a character
-boundary, before the bytes reach the PTY — so a paste that arrives through the
-pane cannot make the peak larger than the budget. A *terminal* paste is
-deliberately not clamped: that text is going to a shell, and truncating what
-somebody pasted into one is a worse failure than the allocation.
+once the bytes are already resident. The integrated routes are bounded before
+the editor sees them. On `dom` a paste is one `EditorInputEvent::Text`, which
+the daemon cuts to `MAX_EDITOR_TEXT_BYTES` on a character boundary
+(`editor_wire::clamp_text`) before it forwards it. On `cells` the pane pastes
+as any terminal does, and a paste over `MAX_PASTE_BYTES` is refused whole
+(`terminal::input::paste_text`) rather than cut: truncating what somebody
+pasted into a shell is a worse failure than refusing it.
 
 Standalone, the debt stands, and closing it means owning the input loop rather
 than writing a line: crossterm exposes no hook between the read and the

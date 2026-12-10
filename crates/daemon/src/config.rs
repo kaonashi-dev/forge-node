@@ -1,6 +1,6 @@
 //! `config.toml` loading. The daemon is the only reader; the GUI shows and
-//! reveals the file's path. Changes need a restart (no hot reload), and a
-//! missing file yields defaults.
+//! reveals the file's path. `ReloadConfig` re-reads it while running except
+//! `RESTART_KEYS`, and a missing file yields defaults.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -749,13 +749,15 @@ fn opt_secs(secs: u64) -> Option<std::time::Duration> {
 /// What the daemon reads once while it starts (a thread, a manager, the ledger's
 /// limits, the startup purge, a resolved path), as dotted keys or whole sections.
 /// `editor.surface` is told to a client once, in `HelloAck`, so it cannot change under a connection.
-const RESTART_KEYS: [&str; 15] = [
+const RESTART_KEYS: [&str; 17] = [
     "daemon",
     "definitions",
     "editor.surface",
     "lsp",
     "github.refresh_secs",
     "sessions.shell",
+    "sessions.term",
+    "sessions.terminfo_dir",
     "sessions.persist_history",
     "worktrees.root",
     "orchestration.enabled",
@@ -1175,5 +1177,19 @@ mod tests {
         let reloaded = reload(&running, next).unwrap();
         assert_eq!(reloaded.restart_required, ["editor.surface"]);
         assert_eq!(reloaded.config.editor.surface, running.editor.surface);
+    }
+
+    #[test]
+    fn a_reload_names_the_terminal_selection_resolved_once() {
+        let running = Config::default();
+        let mut next = Config::default();
+        next.sessions.term = "xterm-256color".to_owned();
+        next.sessions.terminfo_dir = "/opt/terminfo".to_owned();
+        let reloaded = reload(&running, next).unwrap();
+        assert_eq!(
+            reloaded.restart_required,
+            ["sessions.term", "sessions.terminfo_dir"]
+        );
+        assert_eq!(reloaded.config.sessions, running.sessions);
     }
 }

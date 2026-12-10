@@ -9,7 +9,7 @@ must match the code.
 
 | Page | Read it when you need… |
 |------|------------------------|
-| [architecture.md](./architecture.md) | the two-process model, the crate map and dependency direction |
+| [architecture.md](./architecture.md) | the two-process model, the crate map and dependency direction, how slow work stays off the core lock |
 | [decisions.md](./decisions.md) | ADR numbers cited in code (`ADR-002` … `ADR-013`, `ADR-020` … `ADR-025`) |
 | [domain.md](./domain.md) | the glossary, entities, session state machine and graph rules, wire types |
 | [session-context.md](./session-context.md) | cite/handoff/spawn across providers — Forge mediation, GUI, `forgectl` |
@@ -20,7 +20,7 @@ must match the code.
 | [editor.md](./editor.md) | document engine, daemon control wire, cells/DOM surfaces and previews |
 | [agents.md](./agents.md) | built-in providers, detection algorithm, launch spec |
 | [spec-runs.md](./spec-runs.md) | spec runs: stages, the three gates, checks Forge runs, the validated report |
-| [review.md](./review.md) | Forge Review: a workspace's structured review, its pack, repository rules and presets |
+| [review.md](./review.md) | Forge Review: a workspace's structured review, its pack, repository rules and presets, the codebase graph, parallel reviewers, sandbox checks and the review chat |
 | [actions.md](./actions.md) | project actions: one-click tasks, single instance, ports, readiness, dependencies, `.forge/actions.toml` trust |
 | [worktrees.md](./worktrees.md) | project discovery, managed worktree placement/slugs, create/remove safety rules |
 | [persistence.md](./persistence.md) | SQLite schema, migration rules, startup reconciliation |
@@ -29,7 +29,7 @@ must match the code.
 | [performance.md](./performance.md) | the cost model — what runs per cell, per delta, per frame; the memory, CPU, process and lock rules and the defects behind them |
 | [development.md](./development.md) | prerequisites, commands, running the daemon, testing notes |
 | [commits.md](./commits.md) | commit subject/body and pull-request title/description |
-| [config.example.toml](./config.example.toml) | every `config.toml` key with its default |
+| [config.example.toml](./config.example.toml) | every `config.toml` key with its default, and which keys a reload cannot change |
 
 ## Ten-second mental model
 

@@ -16,16 +16,18 @@ because Rune needs edition 2024. `scripts/dev check` runs both gates.
 | Client worker, reconnect, command channel | `apps/ui/src/connection.rs` |
 | Shell, titlebar, sidebar, centre card | `apps/ui/src/ui.rs`, `chrome.rs` |
 | Projects rail, groups, checkouts, sessions | `apps/ui/src/projects.rs`, `rail.rs`, `project_ops.rs`, `project_icon.rs` |
-| Workbench: diff, files, history, PRs, processes | `apps/ui/src/workbench/` |
+| Workbench: diff, files, history, PRs, processes | `apps/ui/src/workbench/`, `history.rs`, `processes.rs`, `session_changes.rs` |
+| Commit box, branch picker, new worktree | `apps/ui/src/commit.rs`, `branch_picker.rs` |
 | Editor surface | `apps/ui/src/editor/` |
 | Terminal replica, renderer, input, splits | `apps/ui/src/terminal/` |
-| Settings sections and preferences | `apps/ui/src/settings/` |
+| Settings sections and preferences | `apps/ui/src/settings/`, `shares.rs`, `actions_editor.rs`, `usage.rs`, `storage.rs` |
+| Design system over rune-kit | `apps/ui/src/ds/` |
 | Theme roles, bases and the picker preview | `apps/ui/src/theme/`, `appearance.rs` |
 | Icons, file marks, file types | `apps/ui/src/glyphs.rs`, `file_icons.rs` |
 | Context and native menus | `apps/ui/src/menus.rs`, `native_menus.rs` |
 | Palette, keymap, tab strip, toasts | `apps/ui/src/palette.rs`, `keymap.rs`, `tabs.rs`, `toasts.rs` |
 | Agent workflow and review | `apps/ui/src/agent_ops.rs`, `handoff.rs`, `code_review.rs`, `code_review/`, `review_subject.rs`, `diagram_svg.rs` |
-| Git/PR depth | `apps/ui/src/workbench/`, `pr_review.rs`, `pr_detail.rs`, `open_pr.rs`, `pr_link.rs` |
+| Git/PR depth | `apps/ui/src/workbench/`, `pr_review.rs`, `pr_detail.rs`, `pr_merge.rs`, `pr_filters.rs`, `open_pr.rs`, `pr_link.rs`, `pr_url.rs` |
 | Spec runs: Run Spec, the run panel and its gates | `apps/ui/src/spec_run.rs`, `spec_run_view.rs`, `spec_gate.rs` |
 | Updater | `apps/ui/src/updates.rs` |
 | App README and commands | `apps/ui/README.md` |

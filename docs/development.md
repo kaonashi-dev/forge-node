@@ -125,6 +125,8 @@ executable = "/path/to/forge-node/target/debug/forge-editor"
 | Client replica and command methods | `crates/client` |
 | Agent providers, detection, launch | `crates/agents` → [agents.md](./agents.md) |
 | Git operations and diffs | `crates/git-service` |
+| Pull requests: listing, merge, review recipes | `crates/daemon/src/{pull_requests,pr_agent}.rs`, `crates/git-service/src/github.rs`, `crates/domain/src/{pr_merge,pr_review}.rs` |
+| `config.toml` keys, defaults and reload | `crates/daemon/src/config.rs` (`RESTART_KEYS`), [config.example.toml](./config.example.toml) |
 | File reads/writes/search, definitions | `crates/fs-service` → [editor.md](./editor.md) |
 | Editor engine and control wire | `crates/editor-*` → [editor.md](./editor.md) |
 | SQLite schema and migrations | `crates/persistence` → [persistence.md](./persistence.md) |

@@ -47,8 +47,16 @@
   `forge-editor`, search the workspace, jump to definitions, and preview
   Markdown, SVG and images.
 - **Git and pull requests.** Inspect highlighted diffs, compare branches,
-  resolve conflicts, draft commits, and open or review GitHub pull requests.
-  Agent PR reviews use the provider's read-only mode.
+  resolve conflicts, draft commits, and open, review or merge GitHub pull
+  requests. An agent reviewing someone else's pull request is held to reading
+  by its prompt; **Show me** has one draw the change as a single HTML page.
+- **Forge Review.** A structured review of a workspace or pull request: a
+  per-project codebase graph, parallel reviewers, diagrams, a knowledge base
+  and, on macOS, the repository's checks in a sandbox. Findings come with a
+  verdict, and a chat beside them answers for the review.
+- **Spec runs.** Turn an idea, an issue or a link into a spec, a plan and
+  coder rounds behind three gates only a person passes. Forge runs each
+  round's checks itself and accepts only what they prove.
 - **Profiles and usage.** Save launch arguments and separate accounts, choose
   a default agent, and view supported providers' allowance meters and token
   analytics.
@@ -114,7 +122,8 @@ The app checks `latest-rune.json` shortly after launch and every six hours. Use
 verified with the release's minisign signature before it is installed.
 Protocol-compatible updates relaunch the GUI while the daemon, sessions and
 scrollback keep running. A protocol-changing release requires a manual install
-and a deliberate daemon restart; restarting the daemon ends its live processes.
+and a deliberate daemon restart (**Settings → Daemon → Restart the daemon** or
+`forge-daemon stop`); restarting the daemon ends its live processes.
 
 Intel macOS and Linux builds are not published. Source packagers are available
 in [Packaging](#packaging), but Linux Wayland/X11 runtime validation remains
@@ -133,8 +142,9 @@ deferred. Windows is not a target.
 4. For an independent task, create a worktree with **Cmd+Shift+N**. Configure
    **Settings → Shared files** if the project needs untracked files or setup
    commands in new worktrees.
-5. Open **Files**, **Git**, **History** or **PR** in the sidebar to move between
-   code, changes, previous agent sessions and pull requests.
+5. Open **Files**, **History**, **Pull Requests**, **Git** or **Processes** in
+   the sidebar to move between code, previous agent sessions, pull requests,
+   changes and running processes.
 
 ### Useful macOS shortcuts
 
@@ -173,9 +183,11 @@ resume support, read-only modes and usage sources: [Agent providers](docs/agents
 ## Configuration and session lifetime
 
 Use Settings for agent profiles, keyboard bindings, shared files and appearance.
-Optional daemon settings live in `config.toml`; a missing file uses defaults,
-and file changes require a daemon restart. See the annotated
-[configuration example](docs/config.example.toml) for paths and options.
+Optional daemon settings live in `config.toml`; a missing file uses defaults.
+**Settings → Configuration → Reload** (or `forgectl config reload`) applies an
+edit to the running daemon and names the few keys that still wait for a
+restart. See the annotated [configuration example](docs/config.example.toml)
+for paths and options.
 
 **Closing the window is not the same as stopping the daemon.** Live sessions
 and bounded in-memory scrollback survive a GUI close or compatible update,
@@ -190,7 +202,7 @@ not as running processes. Projects and workspaces survive either way.
 forge-ui (Rune) ───────────── Unix socket / MessagePack ── forge-daemon
   window, controls, passive cell grid                       PTYs, VT engine,
                                                            sessions, Git, SQLite
-forgectl ──────────────────────────────────────────────────► runs, tasks, context
+forgectl ──────────────────────────────────► runs, tasks, context, reviews, specs
 ```
 
 The daemon owns every session process and the only terminal emulator
@@ -312,12 +324,15 @@ Start with the [documentation index](docs/README.md) or choose a topic:
 | Vocabulary and project map | [CONTEXT.md](CONTEXT.md) |
 | Architecture and crate layout | [Architecture](docs/architecture.md) |
 | Agents, profiles and usage | [Agent providers](docs/agents.md) |
-| Workspace review | [Review](docs/review.md) |
+| Forge Review | [Review](docs/review.md) |
+| Spec runs | [Spec runs](docs/spec-runs.md) |
+| Project actions | [Actions](docs/actions.md) |
 | Worktrees and provisioning | [Worktrees](docs/worktrees.md) |
 | Editing and previews | [Editor](docs/editor.md) |
 | Layout and keyboard behavior | [UI](docs/ui.md) |
 | Session handoffs and child sessions | [Session context](docs/session-context.md) |
 | Runs, tasks and the CLI | [Orchestration](docs/orchestration.md) |
+| Wire protocol | [Protocol](docs/protocol.md) |
 | Runtime configuration | [Configuration example](docs/config.example.toml) |
 | Contributor setup and tests | [Development](docs/development.md) |
 | Design decisions and invariants | [Decisions](docs/decisions.md) · [AGENTS.md](AGENTS.md) |

@@ -25,8 +25,10 @@ ADRs: 005 (PTY owned by the daemon),
 
 `terminal-core` provides:
 
-- `PtyBackend` / `PtyHandle` — spawn, `reader`, `writer`, `resize`,
-  `child_pid`, `process_group`, `try_wait`; implemented over `portable-pty`.
+- `PtyBackend` / `PtyHandle` — spawn, `reader` (a `PtyReader` with a
+  `poll(2)`-backed `read_timeout`), `writer`, `resize`, `child_pid`,
+  `process_group`, `foreground_process_group` (`tcgetpgrp`), `try_wait`;
+  implemented over `portable-pty`.
   There is deliberately **no** signal method: signals go to the process group
   through `nix` in the daemon (see *Kill semantics* below).
   `test-support::FakePtyBackend` is the deterministic test double.
@@ -52,8 +54,9 @@ history and extends the selection, even while the pointer stays still. The
 selection clears on a terminal/tab change; release or loss of focus stops the
 drag. Copy includes selected cached rows outside the viewport, with a 5,000-line
 and 8 MiB limit; unavailable history or oversized copies are refused whole.
-Alt/Option + Left/Right sends the shell's backward/forward-word bindings
-(`Esc b` / `Esc f`). Programs using mouse reporting receive clicks directly;
+Alt/Option + Left/Right is sent as an xterm modified cursor key
+(`CSI 1;3D` / `CSI 1;3C`), not as `Esc b` / `Esc f`; Option with a character
+that is not ASCII types that character. Programs using mouse reporting receive clicks directly;
 non-agent alternate-screen programs retain their ordinary input.
 
 File references and URLs in terminal output open with Cmd + click on macOS,
@@ -88,7 +91,7 @@ Both sides share the cell types so the client never links the engine (ADR-011):
   repeated per cell.
 
 Field-by-field notes are in
-[domain.md](./domain.md#terminal-wire-types-terminalrs-114).
+[domain.md](./domain.md#terminal-wire-types-terminalrs).
 
 ## Spawn
 
@@ -96,8 +99,10 @@ The daemon builds one `SpawnSpec` per session:
 
 - `program`/`args` — `$SHELL` (or `sessions.shell` from config) for shells,
   run with `-l` unless `sessions.login_shell = false`, so the session sources
-  the same login profile the user's own terminal does; the detected/overridden
-  executable plus `default_args` for agents.
+  the same login profile the user's own terminal does; a task, or a shell
+  restored with its `launch_command`, adds `-c <command>`. The
+  detected/overridden executable plus `default_args` for agents, and
+  `forge-editor --control <socket> … -- <path>` for editor sessions.
 - `cwd` — the workspace path.
 - `env` — the **complete** environment: the resolved login-shell environment
   (see below) plus `TERM`, `COLORTERM=truecolor`, `FORGE_SESSION_ID=<uuid>`,
@@ -107,9 +112,10 @@ The daemon builds one `SpawnSpec` per session:
   `FORGE_TASK_ID`, `FORGE_ATTEMPT_ID` and `FORGECTL_JSON=1`. The PTY launch
   clears the inherited environment before applying it, so these are the only
   variables the child sees. Agents
-  always get `TERM=xterm-256color` (`agents/src/descriptor.rs`); shells get
-  `sessions.term` (default `xterm-ghostty`), resolved once per daemon by
-  `daemon/src/terminfo.rs`.
+  always get `TERM=xterm-256color` (`agents/src/descriptor.rs`); shells, tasks
+  and editors get `sessions.term` (default `xterm-ghostty`), resolved once per
+  daemon by `daemon/src/terminfo.rs`, so a `ReloadConfig` names it as waiting for
+  a restart.
 
 ### `TERM` for shell sessions (`daemon/src/terminfo.rs`)
 
@@ -148,34 +154,44 @@ with a 5 s timeout, parses the NUL-separated variables between the sentinels
 daemon's own environment with a widened `PATH` (`/usr/local/bin`,
 `/opt/homebrew/bin`, `/usr/bin`, … plus `~/.local/bin`, `~/.cargo/bin`,
 `~/.bun/bin`, `~/.npm-global/bin`), marks `source: ProcessFallback` and emits a
-`DaemonNotice`. Agent detection and every spawn use this environment.
+`DaemonNotice`. Agent detection and every spawn use this environment. The
+startup capture runs off the core lock (`Daemon::ensure_env`);
+`RefreshAgentDetection` captures again, and a failed refresh keeps the previous
+login-shell result rather than replacing it with the fallback.
 
 ## The PTY loop (`daemon/src/terminal.rs`)
 
 One dedicated OS thread per live PTY:
 
-1. Wait in `poll` for input or the next frame/synchronized-output deadline,
-   then drain up to 64 KiB from the master.
+1. Wait in `poll` for input or the earliest deadline (the next frame, a
+   synchronized-output timeout, or a project action's readiness timeout), then
+   drain what is already available into one batch of at most 64 KiB
+   (`READ_BUF`) or 2 ms (`READ_BATCH_BUDGET`).
 2. `pump_terminal_batch` feeds the engine, optionally emits, routes activity,
    and advances the idle clock in one core-lock acquisition. Release the lock
    before writing device replies back to the PTY.
 3. Emit to attached subscribers at most every `FRAME = 8 ms` (≤125 deltas/s).
    Reads continue independently of that floor, without a post-read sleep;
    unwatched terminals drain output without constructing deltas.
-4. On EOF the child has exited: the session becomes
-   `Exited { code, signal }` and the runtime is dropped. This is the **only**
-   exit path — `KillSession` just makes EOF happen.
+4. On EOF the loop pumps the final batch, `on_terminal_exited` keeps a last
+   snapshot for clients that are behind or still attaching, drops the runtime,
+   and `reap_child` collects the status (`waitpid`, bounded; a child still
+   alive is reaped on a background thread). The session becomes
+   `Exited { code, signal }`. This is the **only** exit path — `KillSession`
+   just makes EOF happen.
 
 Title changes (OSC 0/2) become `SessionUpdated` (the `terminal` title); BEL
-becomes `TerminalBell`. The rail's `needs-you` marker is driven by that bell
-alone (`client::Store::pending_bell`). A bell is a *question*, so the mark is
-recorded for every terminal — attached or not — and only
+becomes `TerminalBell`; an OSC 52 store becomes `ClipboardStore` (a clipboard
+read is never answered). A bell is a *question*, so `client::Store` records
+the mark for every terminal — attached or not — and only
 `Store::answer_attention`, called from the GUI's terminal-input path, spends
 it: an agent that asks while the user is reading it is still waiting once they
-look elsewhere, and attaching alone would have thrown that away. The snapshot
-hides the mark for the terminal currently on screen (`session_wants_you`), not
-the store. Agents that do not emit BEL natively reach the same path through
-Forge-injected adapters; see [agents.md](./agents.md#attention-needs-you).
+look elsewhere, and attaching alone would have thrown that away. The rail's
+`needs-you` marker combines an agent session's unanswered bell
+(`terminal::host::asks`; a shell's bell is a completion beep and never asks)
+with hook-reported `waiting` activity. Agents that do not emit BEL natively
+reach the same path through Forge-injected adapters; see
+[agents.md](./agents.md#attention-needs-you).
 
 An OSC string may be terminated by BEL, and agent TUIs animate their terminal
 title about once a second while they wait — so the engine must keep consuming that
@@ -231,10 +247,16 @@ the lock and the next delta reflects the new grid.
 ## Kill semantics
 
 ```
-KillSession / SendSignal  ──►  signal the PROCESS GROUP, never a single pid
-  shells:  SIGHUP   ┐
-  agents:  SIGTERM  ┘──► after sessions.kill_grace_ms (default 3000) ──► SIGKILL
+KillSession  ──►  signal the PROCESS GROUP, never a single pid
+  shells:          SIGHUP   ┐
+  everything else: SIGTERM  ┘──► after sessions.kill_grace_ms (default 3000),
+                                  if the session still owns that group ──► SIGKILL
 ```
+
+`SendSignal` delivers one signal to the same group with no escalation; with
+`foreground: true` it targets the terminal's foreground process group instead
+(`tcgetpgrp`), as a typed Ctrl-C would, because a job a shell started runs in
+a group of its own.
 
 Signaling the group means a shell's grandchildren (`npm run dev` started from
 `claude`, for instance) never outlive the session. The session transitions to
@@ -253,8 +275,9 @@ history, and `RestartSession` starts a fresh terminal.
 - Exactly one VT engine exists, in the daemon. Never add `terminal-core` or a
   second emulator to `client`/`apps/ui`.
 - `emit_seq` increments per emitted delta only.
-- The core lock is taken once per processed PTY batch and released before any
-  blocking I/O; lock order is `inner → registry`.
+- The core lock is taken once per processed PTY batch (`pump_terminal_batch`)
+  and released before any blocking I/O — device replies, the persisted title
+  and PTY input are written after it; lock order is `inner → registry`.
 - `SpawnSpec.env` is complete; keep the daemon-injected `TERM`, `COLORTERM`,
   `FORGE_SESSION_ID`, `FORGE_WORKSPACE`, `FORGE_SOCKET` and the daemon-bin
   `PATH` entry when changing spawn construction.
