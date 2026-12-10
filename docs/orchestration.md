@@ -90,6 +90,30 @@ session's draft is broadcast as `PullRequestDraftReady` and stored nowhere.
 `forge-daemon session` and `forge-daemon context` still run and print a
 deprecation hint pointing at `forgectl`.
 
+## Ledger requests
+
+The ledger is the `OrchestrationStatus` … `ReportAgentActivity` group of
+`protocol::Request`. Each one is a `forgectl` command, and the same commands
+are MCP tools; `forgectl schema` prints their arguments.
+
+| Request | Sent by |
+|---------|---------|
+| `OrchestrationStatus` | `status` |
+| `CreateRun`, `ListRuns`, `GetRun` | `run start`, `run list`, `run show`; `run wait` and `context` read `GetRun` |
+| `UpdateRunBrief`, `CloseRun`, `ResumeRun` | `run brief`, `run close`, `run resume` |
+| `CreateTask`, `StartAttempt`, `ReviewTask` | `task add`, `task start`, `task review` |
+| `DecideTask` | `task accept`, `task reject`, `task cancel` |
+| `IntegrateTask`, `CleanupTask` | `task integrate`, `task cleanup` |
+| `RunTask` | no client yet: `CreateTask` and `StartAttempt` in one request, sharing one receipt when `request_id` is set |
+| `ReportAttempt` | `report` — from the attempt's own session only |
+| `PostMessage`, `ReadInbox`, `WatchInbox` | `send`, `ask`, `inbox`; `WatchInbox` is connection-scoped, recorded by the server and not by the core |
+| `ListRunState`, `GetRunState`, `SetRunState`, `DeleteRunState` | `state list`, `state get` / `state watch`, `state set`, `state del` |
+| `ReportAgentActivity` | `hook`, from a provider's hook; runtime-only, and `question: true` keeps the session `Waiting` while the person types an answer |
+
+Agent-launching requests in this group (`StartAttempt`, `RunTask`, an
+agent-led `CreateRun`) are gated by `cross_profile::agent_launcher` like every
+other launch.
+
 ## Dispatch between sessions and projects
 
 Session dispatch does not create a run or a task. It launches independent graph

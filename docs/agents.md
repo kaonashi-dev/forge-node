@@ -354,16 +354,20 @@ restart in memory, not across a daemon restart.
 
 ## Attention (needs-you)
 
-The rail's `needs-you` marker combines ASCII BEL with reported `waiting`
-activity. Providers that do not emit BEL on a permission / question prompt get a Forge-owned adapter at launch
+A session row shows attention when an agent's terminal rang and nobody has
+typed into it since (`terminal::host::asks`; a shell's bell is a completion
+beep and never counts), or when a hook reported `waiting` activity
+(`row_status` in `apps/ui/src/app.rs`). Above the tree, the rail's **Needs you**
+block lists live agent sessions in `waiting`, longest-waiting first with how
+long each has waited (`rail::needs_you`), and the spec runs waiting at a gate. Providers that do not emit BEL on a permission / question prompt get a Forge-owned adapter at launch
 (`crates/agents/src/attention.rs`). Assets live under
 `~/.forge-node/agent-plugins/` (or `$FORGE_HOME/agent-plugins/`; idempotent, content-hashed).
 
-The mark is a *question*, not a notification: `client::Store` keeps it for
-every terminal and spends it only when the user types into that terminal
-(`Store::answer_attention`). Leaving a prompt unanswered is what surfaces it —
-the snapshot hides it for the terminal on screen, so it appears the moment the
-user looks somewhere else. See [terminal.md](./terminal.md#the-pty-loop-daemonsrcterminalrs).
+The bell is a *question*, not a notification: `client::Store` keeps it for
+every terminal (`Store::wants_attention`) and spends it only when the user
+types into that terminal (`Store::answer_attention`). Looking at the terminal
+does not answer it, so the mark stays on screen too until the prompt is
+answered. See [terminal.md](./terminal.md#the-pty-loop-daemonsrcterminalrs).
 
 | Provider | Injection | Signal |
 |----------|-----------|--------|
@@ -595,9 +599,9 @@ unload removes subscriptions. An explicit `OPENCODE_CLI_CONFIG_CONTENT`
 overlay suppresses injection. Cursor retains an attention-only adapter.
 
 The GUI's activity markers prefer reported state over the output-age heuristic;
-idle means a turn boundary, not successful work. Needs-you remains hidden for
-the terminal on screen and is recomputed on `SessionUpdated`. BEL remains
-latched until the user responds, while `waiting` clears when activity changes.
+idle means a turn boundary, not successful work. The marker is recomputed on
+`SessionUpdated`. BEL remains latched until the user types into the terminal,
+while `waiting` clears when activity changes.
 Forge injects `FORGE_SOCKET` plus any run, task, and attempt ids into the PTY
 environment. It does not write `AGENTS.md` or `CLAUDE.md`.
 See [orchestration.md](./orchestration.md).
