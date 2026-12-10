@@ -166,11 +166,12 @@ pub fn parse_spec(text: &str) -> Result<SpecDoc, Vec<String>> {
     }
 }
 
-pub const EARLY_EXITS: [&str; 4] = [
+pub const EARLY_EXITS: [&str; 5] = [
     "needs_details",
     "intended_behavior",
     "not_actionable",
     "too_big",
+    "not_a_decision",
 ];
 
 /// # Errors

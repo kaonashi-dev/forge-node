@@ -1666,7 +1666,12 @@ impl Client {
         })
     }
 
-    /// Start a spec run: the daemon saves the source and launches its drafter.
+    /// Start a spec run: the daemon saves the source and launches its drafter. `draft` drafts
+    /// only that document and ends the run at its approval.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the request's fields, passed through once"
+    )]
     pub fn start_spec_run(
         &self,
         workspace_id: WorkspaceId,
@@ -1675,6 +1680,7 @@ impl Client {
         planner: domain::spec_run::model::AgentPick,
         coder: domain::spec_run::model::AgentPick,
         options: domain::spec_run::model::SpecOptions,
+        draft: Option<domain::spec_run::model::DocKind>,
     ) -> Result<(domain::SpecRunId, Option<SessionId>), ClientError> {
         match self.request(Request::StartSpecRun {
             workspace_id,
@@ -1683,6 +1689,7 @@ impl Client {
             planner,
             coder,
             options,
+            draft,
         })? {
             Response::SpecRunStarted {
                 spec_run_id,

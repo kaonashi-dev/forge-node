@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use domain::orchestration::ReportOutcome;
 use domain::spec_run::model::{
-    AgentPick, Delivery, GateDecision, GateKind, NextAction, Placement, SpecArtifactKind,
+    AgentPick, Delivery, DocKind, GateDecision, GateKind, NextAction, Placement, SpecArtifactKind,
     SpecOptions, SpecRole, SpecRunDetail, SpecRunSource, SpecRunView, SpecStage,
 };
 use domain::{AgentProviderId, SessionId, SpecRunId, WorkspaceId};
@@ -133,6 +133,7 @@ fn start(
         planner: pick(),
         coder: pick(),
         options,
+        draft: None,
     }) {
         Ok(Response::SpecRunStarted {
             spec_run_id,
@@ -967,6 +968,7 @@ fn an_issue_becomes_the_drafters_source() {
             planner: pick(),
             coder: pick(),
             options: options(worktree("spec/issue")),
+            draft: None,
         })
         .expect("start")
     else {
@@ -1387,4 +1389,165 @@ fn a_drafter_waiting_on_a_question_holds_the_runs_attention_until_it_has_its_ans
     assert!(detail(&client, id).run.attention.is_some());
     common::write_input(&client, terminal.expect("terminal"), "\r");
     assert_eq!(detail(&client, id).run.attention, None);
+}
+
+const ADR: &str = "# ADR: cache the loader scan\n\n## Context\nThe loader rescans on every start (inferred).\n\n\
+## Options considered\n| Option | Set aside because |\n|---|---|\n| Keep the scan | every start pays it |\n| Cache the scan | chosen |\n\n\
+## Decision\nWe cache the scan, keyed on its inputs.\n\n## Consequences\nStarts get faster; a stale cache costs one rescan.\n\n\
+## Enforcement\n`test -f done.txt` fails without the cache file.\n\n## Assumptions\n- The inputs are the scanned roots (guess).\n\n\
+## Out of scope\n- Watching the roots\n\n```json\n{\"schema\": \"forge.doc/v1\", \"kind\": \"adr\", \"status\": \"proposed\", \
+\"readiness\": {\"context\": \"clear\", \"options\": \"clear\", \"decision\": \"clear\", \"consequences\": \"clear\", \
+\"enforcement\": \"clear\", \"terminology\": \"clear\"}, \"options\": [{\"name\": \"Keep the scan\", \"set_aside\": \
+\"every start pays it\"}, {\"name\": \"Cache the scan\"}], \"chosen\": \"Cache the scan\", \
+\"enforcement\": {\"command\": \"test -f done.txt\"}}\n```\n";
+
+#[test]
+fn a_draft_only_adr_iterates_at_its_gate_and_ends_there() {
+    let harness = common::Harness::new();
+    let args = install_claude(&harness);
+    let repo = test_support::init_repo().expect("git repo");
+    let daemon = harness.boot();
+    let client = connect(&daemon, "spec-run-draft-adr");
+    let workspace = common::add_main_workspace(&client, repo.path());
+    let (id, drafter) = start_draft(&client, workspace, DocKind::Adr);
+    let launched = args.join(drafter.to_string());
+    assert!(common::poll_until(Duration::from_secs(10), || launched.exists()));
+    let prompt = fs::read_to_string(&launched).expect("fixture");
+    assert!(prompt.contains("drafter of ADR run"), "{prompt}");
+    assert!(prompt.contains("The smallest complete change"));
+    assert!(!prompt.contains("forge.spec/v1"), "an ADR has no criteria");
+
+    let as_spec = save(&client, id, drafter, SpecArtifactKind::Spec, SPEC).expect_err("refused");
+    assert!(as_spec.message.contains("forge.doc/v1"), "{as_spec:?}");
+    let saved = save(&client, id, drafter, SpecArtifactKind::Spec, ADR).expect("ADR saved");
+    assert!(
+        matches!(saved, Response::SpecArtifactSaved { ref warnings } if warnings.is_empty()),
+        "{saved:?}"
+    );
+    wait_stage(&client, id, SpecStage::SpecGate);
+
+    gate(
+        &client,
+        id,
+        GateKind::Spec,
+        GateDecision::Changes {
+            reason: "Name what a stale cache costs.".into(),
+        },
+    )
+    .expect("changes");
+    let run = wait_stage(&client, id, SpecStage::Drafting);
+    assert_eq!(
+        run.last_reason.as_deref(),
+        Some("Name what a stale cache costs.")
+    );
+    let revised = ADR.replace("We cache the scan", "We cache the scan for one start");
+    save(&client, id, drafter, SpecArtifactKind::Spec, &revised).expect("revised");
+    let run = wait_stage(&client, id, SpecStage::SpecGate);
+    assert_eq!(
+        run.spec_changes.map(|diff| diff.changed),
+        Some(vec!["Decision".to_owned()])
+    );
+
+    gate(&client, id, GateKind::Spec, approve()).expect("G1 ends the run");
+    let run = wait_stage(&client, id, SpecStage::Done);
+    assert_eq!(
+        run.session(SpecRole::Planner),
+        None,
+        "no planner is launched"
+    );
+    assert_eq!(run.coder_workspace_id, None);
+    assert_eq!(detail(&client, id).spec.as_deref(), Some(revised.as_str()));
+    assert!(
+        !repo.path().join("docs").exists() && common::workspaces(&client).len() == 1,
+        "nothing is written into the repository and no worktree is made"
+    );
+}
+
+fn start_draft(
+    client: &client::Client,
+    workspace: WorkspaceId,
+    kind: DocKind,
+) -> (SpecRunId, SessionId) {
+    match client.request(Request::StartSpecRun {
+        workspace_id: workspace,
+        name: "loader cache".into(),
+        source: SpecRunSource::Inline {
+            text: "Should the loader cache its scan?".into(),
+        },
+        planner: pick(),
+        coder: pick(),
+        options: options(worktree("spec/draft")),
+        draft: Some(kind),
+    }) {
+        Ok(Response::SpecRunStarted {
+            spec_run_id,
+            session_id: Some(session_id),
+        }) => (spec_run_id, session_id),
+        other => panic!("StartSpecRun: {other:?}"),
+    }
+}
+
+/// The coverage notes of a review of `workspace`, read once it is past its intent.
+fn review_notes(client: &client::Client, workspace: WorkspaceId) -> Vec<String> {
+    let review_id = match client.request(Request::StartReview {
+        target: domain::ReviewTarget::Workspace {
+            workspace_id: workspace,
+            base: None,
+        },
+        tier: None,
+        provider: Some("claude".into()),
+        preset: None,
+        instructions: None,
+        model: None,
+        effort: None,
+        profile_id: None,
+        reviewers: domain::ReviewerOptions::default(),
+    }) {
+        Ok(Response::ReviewStarted { review_id }) => review_id,
+        other => panic!("StartReview: {other:?}"),
+    };
+    let review = || match client.request(Request::GetReview { review_id }) {
+        Ok(Response::Review { run, .. }) => *run,
+        other => panic!("GetReview: {other:?}"),
+    };
+    assert!(
+        common::poll_until(Duration::from_secs(30), || {
+            let run = review();
+            run.stage
+                .is_some_and(|stage| stage != domain::ReviewStage::Diff)
+                || run.status != domain::ReviewStatus::Running
+        }),
+        "the review never read its intent: {:?}",
+        review()
+    );
+    review().coverage.notes
+}
+
+#[test]
+fn a_draft_only_spec_owes_no_plan_and_is_no_reviews_intent() {
+    let harness = common::Harness::new();
+    install_claude(&harness);
+    let repo = test_support::init_repo().expect("git repo");
+    let daemon = harness.boot();
+    let client = connect(&daemon, "spec-run-draft-spec");
+    let workspace = common::add_main_workspace(&client, repo.path());
+    let (id, drafter) = start_draft(&client, workspace, DocKind::Spec);
+
+    let short = SPEC.replace("Route: standard", "Route: short");
+    save(&client, id, drafter, SpecArtifactKind::Spec, &short)
+        .expect("a draft-only short spec carries no plan");
+    wait_stage(&client, id, SpecStage::SpecGate);
+    gate(&client, id, GateKind::Spec, approve()).expect("G1 ends the run");
+    let run = wait_stage(&client, id, SpecStage::Done);
+    assert_eq!(run.session(SpecRole::Planner), None);
+    assert!(!run.has_plan && run.gate.is_none());
+
+    // The spec was approved but never built: a review of this checkout must not judge
+    // the change against it.
+    fs::write(repo.path().join("notes.md"), "a change to review\n").expect("fixture");
+    let notes = review_notes(&client, workspace);
+    assert!(
+        !notes.iter().any(|note| note.contains("approved spec")),
+        "{notes:?}"
+    );
 }

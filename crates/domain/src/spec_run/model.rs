@@ -80,6 +80,37 @@ pub enum Route {
     Full,
 }
 
+/// The document a draft-only run writes. Such a run ends when the person approves it at G1:
+/// no planner, no coder, nothing written to the repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DocKind {
+    Spec,
+    Adr,
+    TechDoc,
+}
+
+impl DocKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spec => "spec",
+            Self::Adr => "adr",
+            Self::TechDoc => "tech_doc",
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spec => "Spec",
+            Self::Adr => "ADR",
+            Self::TechDoc => "Technical doc",
+        }
+    }
+}
+
 /// What the coder hands over at the end (D1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,6 +289,9 @@ pub struct SpecRunView {
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub stage: SpecStage,
+    /// `Some` for a draft-only run, which ends at G1.
+    #[serde(default)]
+    pub draft: Option<DocKind>,
     #[serde(default)]
     pub route: Route,
     pub source: SourceRef,

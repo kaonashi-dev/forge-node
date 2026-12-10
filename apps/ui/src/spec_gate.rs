@@ -2,10 +2,11 @@
 //! `spec_run_view` only draws it.
 
 use domain::Timestamp;
+use domain::spec_run::doc::{doc_block, readiness_categories};
 use domain::spec_run::draft::{SpecKind, spec_block};
 use domain::spec_run::model::{
-    CriteriaDiff, Delivery, GateDecision, GateKind, NextAction, Placement, Route, RunOutcome,
-    SpecOptions, SpecRunView, SpecStage,
+    CriteriaDiff, Delivery, DocKind, GateDecision, GateKind, NextAction, Placement, Route,
+    RunOutcome, SpecOptions, SpecRunView, SpecStage,
 };
 use domain::spec_run::schema::{CriterionState, ReportCriterion, report_block};
 
@@ -29,8 +30,23 @@ pub fn stage_label(stage: SpecStage) -> &'static str {
     }
 }
 
+/// A draft-only run has one gate and no rounds, so its stages read as a document's.
+#[must_use]
+pub fn draft_stage_label(stage: SpecStage) -> &'static str {
+    match stage {
+        SpecStage::Drafting => "Drafting",
+        SpecStage::SpecGate => "Waiting for your approval",
+        SpecStage::Done => "Approved",
+        SpecStage::Exited => "Ended without a document",
+        other => stage_label(other),
+    }
+}
+
 #[must_use]
 pub fn progress(run: &SpecRunView) -> String {
+    if let Some(kind) = run.draft {
+        return format!("{} · {}", kind.label(), draft_stage_label(run.stage));
+    }
     let stage = stage_label(run.stage);
     if run.round == 0 {
         format!("{stage} · up to {} rounds", run.options.rounds)
@@ -253,7 +269,9 @@ pub struct RiskRow {
 /// What G1 shows beside the spec: its readiness, its risks and Forge's warnings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftSummary {
-    pub kind: Option<&'static str>,
+    pub kind: Option<String>,
+    /// An ADR's or technical doc's chosen option and the ones it beat.
+    pub decision: Option<String>,
     pub readiness: Vec<(&'static str, &'static str)>,
     pub risks: Vec<RiskRow>,
     pub warnings: Vec<String>,
@@ -264,6 +282,9 @@ pub struct DraftSummary {
 /// Declared risks first, in the spec's order; a suggestion the spec did not weigh follows.
 #[must_use]
 pub fn draft_summary(run: &SpecRunView, spec: Option<&str>) -> DraftSummary {
+    if let Some(kind) = run.draft.filter(|kind| *kind != DocKind::Spec) {
+        return doc_summary(run, kind, spec);
+    }
     let block = spec.and_then(spec_block);
     let mut risks: Vec<RiskRow> = block
         .iter()
@@ -292,11 +313,15 @@ pub fn draft_summary(run: &SpecRunView, spec: Option<&str>) -> DraftSummary {
         }
     }
     DraftSummary {
-        kind: block.as_ref().map(|block| match block.kind {
-            SpecKind::Bug => "bug",
-            SpecKind::Feature => "feature",
-            SpecKind::Change => "change",
+        kind: block.as_ref().map(|block| {
+            match block.kind {
+                SpecKind::Bug => "bug",
+                SpecKind::Feature => "feature",
+                SpecKind::Change => "change",
+            }
+            .to_owned()
         }),
+        decision: None,
         readiness: block.as_ref().map_or_else(Vec::new, |block| {
             block
                 .readiness
@@ -307,7 +332,45 @@ pub fn draft_summary(run: &SpecRunView, spec: Option<&str>) -> DraftSummary {
         }),
         risks,
         warnings: run.spec_warnings.clone(),
-        changes: run.spec_changes.as_ref().map(changes_line),
+        changes: run
+            .spec_changes
+            .as_ref()
+            .map(|diff| changes_line(diff, "criterion")),
+    }
+}
+
+/// G1 of an ADR or a technical doc: readiness in its kind's order, the choice it made, and the
+/// sections the last save rewrote.
+fn doc_summary(run: &SpecRunView, kind: DocKind, doc: Option<&str>) -> DraftSummary {
+    let block = doc.and_then(doc_block);
+    let readiness = block.as_ref().map_or_else(Vec::new, |block| {
+        readiness_categories(kind)
+            .iter()
+            .filter_map(|name| Some((*name, block.readiness.get(*name)?.as_str())))
+            .collect()
+    });
+    let decision = block.as_ref().map(|block| {
+        let beaten: Vec<&str> = block
+            .options
+            .iter()
+            .map(|option| option.name.trim())
+            .filter(|name| *name != block.chosen.trim())
+            .collect();
+        format!("Chosen: {} over {}", block.chosen.trim(), beaten.join(", "))
+    });
+    DraftSummary {
+        kind: Some(match block.as_ref().and_then(|block| block.status) {
+            Some(status) => format!("{} · {}", kind.label(), status.as_str()),
+            None => kind.label().to_owned(),
+        }),
+        decision,
+        readiness,
+        risks: Vec::new(),
+        warnings: run.spec_warnings.clone(),
+        changes: run
+            .spec_changes
+            .as_ref()
+            .map(|diff| changes_line(diff, "section")),
     }
 }
 
@@ -320,9 +383,9 @@ fn risk_handling(criteria: &[String], out_of_scope: Option<&str>) -> String {
 }
 
 #[must_use]
-pub fn changes_line(diff: &CriteriaDiff) -> String {
+pub fn changes_line(diff: &CriteriaDiff, noun: &str) -> String {
     if diff.is_empty() {
-        return "No criterion changed since the last save.".to_owned();
+        return format!("No {noun} changed since the last save.");
     }
     [
         ("Added", &diff.added),
@@ -365,7 +428,7 @@ mod tests {
 \"reproduction\": {\"reachability\": \"automatic\"}, \"risks\": [{\"hypothesis\": \"RaceCondition\", \
 \"criteria\": [\"AC-2\"]}, {\"hypothesis\": \"MigrationGap\", \"out_of_scope\": \"no schema change\"}]}\n```\n";
         let summary = draft_summary(&run, Some(spec));
-        assert_eq!(summary.kind, Some("bug"));
+        assert_eq!(summary.kind.as_deref(), Some("bug"));
         assert_eq!(summary.readiness[1], ("data", "Partial"));
         assert_eq!(summary.readiness.len(), 8);
         assert_eq!(
@@ -403,9 +466,36 @@ mod tests {
         );
         assert_eq!(bare, DraftSummary::default());
         assert_eq!(
-            changes_line(&CriteriaDiff::default()),
+            changes_line(&CriteriaDiff::default(), "criterion"),
             "No criterion changed since the last save."
         );
+    }
+
+    #[test]
+    fn g1_of_an_adr_shows_its_status_choice_and_own_readiness() {
+        let mut run = crate::test_support::spec_run(SpecStage::SpecGate, Timestamp::now());
+        run.draft = Some(DocKind::Adr);
+        run.spec_changes = Some(CriteriaDiff {
+            changed: vec!["Decision".into()],
+            ..CriteriaDiff::default()
+        });
+        let adr = "# x\n\n```json\n{\"schema\": \"forge.doc/v1\", \"kind\": \"adr\", \"status\": \"proposed\", \
+\"readiness\": {\"terminology\": \"clear\", \"context\": \"partial\"}, \
+\"options\": [{\"name\": \"Keep the scan\"}, {\"name\": \"TTL cache\"}], \"chosen\": \"TTL cache\"}\n```\n";
+        let summary = draft_summary(&run, Some(adr));
+        assert_eq!(summary.kind.as_deref(), Some("ADR · proposed"));
+        assert_eq!(
+            summary.decision.as_deref(),
+            Some("Chosen: TTL cache over Keep the scan")
+        );
+        assert_eq!(
+            summary.readiness,
+            [("context", "Partial"), ("terminology", "Clear")],
+            "in the kind's order, not the block's"
+        );
+        assert!(summary.risks.is_empty());
+        assert_eq!(summary.changes.as_deref(), Some("Changed Decision"));
+        assert_eq!(progress(&run), "ADR · Waiting for your approval");
     }
 
     fn options(placement: Placement, delivery: Delivery) -> SpecOptions {

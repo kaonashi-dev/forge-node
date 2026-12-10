@@ -4,7 +4,8 @@
 //! opens and again when the run's `updated_at` moves, never per frame.
 
 use domain::spec_run::model::{
-    Delivery, GateDecision, Placement, Route, SpecOptions, SpecRunDetail, SpecRunView, SpecStage,
+    Delivery, DocKind, GateDecision, Placement, Route, SpecOptions, SpecRunDetail, SpecRunView,
+    SpecStage,
 };
 use domain::{ReviewId, SpecRunId, Timestamp};
 use rune::{El, ScrollSpec, TextEdit, col, row, text};
@@ -129,6 +130,24 @@ impl AppState {
     pub fn open_spec_run(&mut self, id: SpecRunId) {
         self.spec_panel = Some(SpecPanel::new(id));
         self.load_spec_run();
+    }
+
+    /// Run Spec with the approved draft pasted in: the GUI never reads the run's directory
+    /// (ADR-012), and the spec fits the inline cap it was saved under.
+    fn run_drafted_spec(&mut self) {
+        let Some((workspace, spec)) = self.spec_panel.as_ref().and_then(|panel| {
+            let detail = panel.detail.as_ref()?;
+            Some((detail.run.workspace_id, detail.spec.clone()?))
+        }) else {
+            return;
+        };
+        self.spec_panel = None;
+        self.spec_dialog = Some(crate::spec_run::SpecDialog::new(
+            crate::spec_run::SpecMode::Run,
+            workspace,
+            &spec,
+            self.store.as_ref(),
+        ));
     }
 
     fn load_spec_run(&mut self) {
@@ -725,8 +744,11 @@ fn draft_summary(k: &Kit, summary: &spec_gate::DraftSummary) -> El {
         .key("spec-draft-summary")
         .w_full()
         .gap(crate::ds::SPACE_2);
-    if let Some(kind) = summary.kind {
+    if let Some(kind) = &summary.kind {
         section = section.child(faint(k, format!("Kind: {kind}")));
+    }
+    if let Some(decision) = &summary.decision {
+        section = section.child(faint(k, decision.clone()).key("spec-decision"));
     }
     if let Some(changes) = &summary.changes {
         section = section.child(faint(k, changes.clone()).key("spec-criteria-diff"));
@@ -787,15 +809,15 @@ fn stage_body(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDet
     let mut body = col().key("spec-stage").w_full().gap(crate::ds::SPACE_6);
     match run.stage {
         SpecStage::SpecGate => {
-            body = body
-                .child(faint(k, format!("Route: {}", route_label(run.route))))
-                .child(draft_summary(k, &panel.draft))
-                .child(document(
-                    k,
-                    "spec-document",
-                    detail.spec.as_deref(),
-                    "The spec has not been saved yet.",
-                ));
+            if run.draft.is_none() {
+                body = body.child(faint(k, format!("Route: {}", route_label(run.route))));
+            }
+            body = body.child(draft_summary(k, &panel.draft)).child(document(
+                k,
+                "spec-document",
+                detail.spec.as_deref(),
+                "The spec has not been saved yet.",
+            ));
             if let Some(link) = link(
                 k,
                 "spec-artifact-link",
@@ -804,7 +826,8 @@ fn stage_body(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDet
             ) {
                 body = body.child(link);
             }
-            if spec_gate::edits_options(run.stage, run.route)
+            if run.draft.is_none()
+                && spec_gate::edits_options(run.stage, run.route)
                 && let Some(editor) = options_editor(k, panel, run.stage)
             {
                 body = body.child(editor);
@@ -835,7 +858,11 @@ fn stage_body(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDet
                     k,
                     format!(
                         "{} · {} session{}",
-                        spec_gate::stage_label(run.stage),
+                        if run.draft.is_some() {
+                            spec_gate::draft_stage_label(run.stage)
+                        } else {
+                            spec_gate::stage_label(run.stage)
+                        },
                         run.sessions.len(),
                         if run.sessions.len() == 1 { "" } else { "s" }
                     ),
@@ -843,6 +870,10 @@ fn stage_body(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDet
                 .children(
                     (run.stage == SpecStage::Exited)
                         .then(|| document(k, "spec-exit", detail.exit.as_deref(), "")),
+                )
+                .children(
+                    (run.draft.is_some() && run.stage == SpecStage::Done)
+                        .then(|| document(k, "spec-document", detail.spec.as_deref(), "")),
                 )
                 .children(link(
                     k,
@@ -934,6 +965,8 @@ pub fn panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         let blank = panel.reason.text.trim().is_empty() || panel.sending;
         let approve_label = if run.stage == SpecStage::ResultGate {
             panel.next.label()
+        } else if run.draft.is_some() {
+            "Approve and finish"
         } else {
             "Approve"
         };
@@ -982,6 +1015,17 @@ pub fn panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .on_press(|s: &mut AppState| s.refuse_spec_gate(true))
                 .build(k)
                 .key("spec-reject"),
+        );
+    } else if run.draft == Some(DocKind::Spec)
+        && run.stage == SpecStage::Done
+        && panel.detail.as_ref().is_some_and(|d| d.spec.is_some())
+    {
+        footer.push(
+            Button::new("Run this spec")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState| s.run_drafted_spec())
+                .build(k)
+                .key("spec-run-drafted"),
         );
     }
     if let Some(error) = &panel.error {

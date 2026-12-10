@@ -12,13 +12,17 @@ use std::time::{Duration, Instant};
 
 use domain::spec_run::draft;
 use domain::spec_run::model::{
-    AgentPick, CheckRecord, Delivery, GateDecision, GateKind, NextAction, Placement, Route,
-    SourceRef, SpecArtifactKind, SpecOptions, SpecRole, SpecRunDetail, SpecRunSource, SpecRunView,
-    SpecSession, SpecStage, MAX_REASON_BYTES, MAX_ROUNDS, MIN_ROUNDS,
+    AgentPick, CheckRecord, CriteriaDiff, Delivery, DocKind, GateCheck, GateDecision, GateKind,
+    NextAction, Placement, Route, SourceRef, SpecArtifactKind, SpecOptions, SpecRole,
+    SpecRunDetail, SpecRunSource, SpecRunView, SpecSession, SpecStage, MAX_REASON_BYTES,
+    MAX_ROUNDS, MIN_ROUNDS,
 };
 use domain::spec_run::schema::{self, PlanDoc, PlannedCheck, SpecDoc, GATE};
 use domain::spec_run::stages::{self, CoderInput, ReviewInput, StageContext};
-use domain::spec_run::{compose_drafter_prompt, source_section, DrafterInput, SpecSource, Tools};
+use domain::spec_run::{
+    compose_doc_drafter_prompt, compose_drafter_prompt, doc, source_section, DrafterInput,
+    SpecSource, Tools,
+};
 use domain::{
     ActionKind, ActionReady, ActionSource, ProjectAction, ProjectActionId, ProjectId, SessionId,
     SessionKind, SessionRole, SessionState, SpecRunId, Timestamp, WorkspaceId,
@@ -381,6 +385,7 @@ pub(crate) fn start(
     planner: AgentPick,
     coder: AgentPick,
     options: SpecOptions,
+    draft: Option<DocKind>,
 ) -> Result<Response, ProtocolError> {
     let name: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
     let name = if name.is_empty() {
@@ -411,6 +416,7 @@ pub(crate) fn start(
         workspace_id,
         name,
         stage: SpecStage::Drafting,
+        draft,
         route: Route::Standard,
         source,
         planner,
@@ -523,7 +529,7 @@ fn checkout_warnings(
     daemon: &Daemon,
     run: &SpecRunView,
     refs: &[draft::CodeRef],
-    doc: &SpecDoc,
+    programs: &[(String, String)],
 ) -> Vec<String> {
     let Ok(root) = daemon.workspace_path(run.workspace_id) else {
         return vec![
@@ -531,10 +537,9 @@ fn checkout_warnings(
         ];
     };
     let mut warnings = crate::spec_context::check_refs(&root, refs);
-    let programs = draft::validation_programs(doc);
     if !programs.is_empty() {
         let path = daemon.launch_path_entries();
-        warnings.extend(crate::spec_context::check_programs(&root, &programs, &path));
+        warnings.extend(crate::spec_context::check_programs(&root, programs, &path));
     }
     warnings
 }
@@ -546,14 +551,24 @@ fn launch_drafter(
 ) -> Result<SessionId, ProtocolError> {
     let tools = tools(daemon, &run.planner);
     let source = drafter_source(dir, &run.source);
-    let suggested = suggest_risks(dir, &[]);
-    let prompt = compose_drafter_prompt(&DrafterInput {
+    let doc_kind = run.draft.filter(|kind| *kind != DocKind::Spec);
+    // The review hypotheses score a change to code; a decision record has none to weigh.
+    let suggested = if doc_kind.is_some() {
+        Vec::new()
+    } else {
+        suggest_risks(dir, &[])
+    };
+    let input = DrafterInput {
         spec_run_id: &run.id.to_string(),
         source: &source,
         tools: &tools,
         publish_artifact: run.options.publish_spec,
         suggested_risks: &suggested,
-    });
+    };
+    let prompt = match doc_kind {
+        Some(kind) => compose_doc_drafter_prompt(&input, kind),
+        None => compose_drafter_prompt(&input),
+    };
     if !suggested.is_empty() {
         if let Err(error) = update(daemon, run.id, |run| {
             run.suggested_risks.clone_from(&suggested);
@@ -777,6 +792,86 @@ fn approved_plan(daemon: &Daemon, run: &SpecRunView) -> Result<(SpecDoc, PlanDoc
     Ok((doc, plan))
 }
 
+/// What a saved spec or doc changes on its run, checked off every lock.
+struct Saved {
+    route: Route,
+    gate: Option<GateCheck>,
+    warnings: Vec<String>,
+    changes: Option<CriteriaDiff>,
+    suggested: Vec<domain::HypothesisChoice>,
+}
+
+fn checked_spec(daemon: &Daemon, run: &SpecRunView, content: &str) -> Result<Saved, ProtocolError> {
+    let dir = dir_of(daemon, run.id);
+    let checked = draft::check_spec(content).map_err(|e| invalid("spec refused", e))?;
+    let doc = checked.doc;
+    let mut warnings = checked.warnings;
+    let changes = read_file(&dir, "spec.md", schema::MAX_SPEC_BYTES)
+        .and_then(|old| schema::parse_spec(&old).ok())
+        .map(|old| draft::criteria_diff(&old, &doc));
+    // A draft-only run never reaches a plan, so its short-route spec owes none.
+    let gate = if doc.route == Route::Short && run.draft.is_none() {
+        let actions = project_actions(daemon, run.project_id);
+        Some(
+            schema::parse_plan(content, &doc, &actions)
+                .map_err(|e| invalid("a short-route spec carries its plan; refused", e))?
+                .1,
+        )
+    } else {
+        None
+    };
+    let refs = draft::code_context_refs(content);
+    warnings.extend(checkout_warnings(
+        daemon,
+        run,
+        &refs,
+        &draft::validation_programs(&doc),
+    ));
+    let paths: Vec<String> = refs
+        .into_iter()
+        .map(|r| r.path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(Saved {
+        route: doc.route,
+        gate,
+        warnings,
+        changes,
+        suggested: suggest_risks(&dir, &paths),
+    })
+}
+
+fn checked_doc(
+    daemon: &Daemon,
+    run: &SpecRunView,
+    kind: DocKind,
+    content: &str,
+) -> Result<Saved, ProtocolError> {
+    let checked = doc::check_doc(kind, content).map_err(|e| invalid("doc refused", e))?;
+    let mut warnings = checked.warnings;
+    let programs: Vec<(String, String)> = checked
+        .enforcement_program
+        .map(|program| ("enforcement".to_owned(), program))
+        .into_iter()
+        .collect();
+    warnings.extend(checkout_warnings(
+        daemon,
+        run,
+        &draft::code_context_refs(content),
+        &programs,
+    ));
+    let changes = read_file(&dir_of(daemon, run.id), "spec.md", schema::MAX_SPEC_BYTES)
+        .map(|old| doc::sections_diff(&old, content));
+    Ok(Saved {
+        route: Route::Standard,
+        gate: None,
+        warnings,
+        changes,
+        suggested: Vec::new(),
+    })
+}
+
 pub(crate) fn save(
     daemon: &Arc<Daemon>,
     id: Option<SpecRunId>,
@@ -795,31 +890,11 @@ pub(crate) fn save(
         SpecArtifactKind::Spec => {
             author(&run, caller, SpecRole::Drafter)?;
             expect_stage(&run, &[SpecStage::Drafting, SpecStage::SpecGate])?;
-            let checked = draft::check_spec(&content).map_err(|e| invalid("spec refused", e))?;
-            let doc = checked.doc;
-            warnings = checked.warnings;
-            let changes = read_file(&dir, "spec.md", schema::MAX_SPEC_BYTES)
-                .and_then(|old| schema::parse_spec(&old).ok())
-                .map(|old| draft::criteria_diff(&old, &doc));
-            let gate = if doc.route == Route::Short {
-                let actions = project_actions(daemon, run.project_id);
-                Some(
-                    schema::parse_plan(&content, &doc, &actions)
-                        .map_err(|e| invalid("a short-route spec carries its plan; refused", e))?
-                        .1,
-                )
-            } else {
-                None
+            let saved = match run.draft {
+                Some(kind) if kind != DocKind::Spec => checked_doc(daemon, &run, kind, &content)?,
+                _ => checked_spec(daemon, &run, &content)?,
             };
-            let refs = draft::code_context_refs(&content);
-            warnings.extend(checkout_warnings(daemon, &run, &refs, &doc));
-            let paths: Vec<String> = refs
-                .into_iter()
-                .map(|r| r.path)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let suggested = suggest_risks(&dir, &paths);
+            warnings.clone_from(&saved.warnings);
             // The checks above can take a while; a G1 decided meanwhile must not find spec.md
             // replaced under the hash it approved.
             expect_stage(
@@ -830,13 +905,13 @@ pub(crate) fn save(
             let sha = sha256(&content);
             update(daemon, run.id, |run| {
                 expect_stage(run, &[SpecStage::Drafting, SpecStage::SpecGate])?;
-                run.route = doc.route;
+                run.route = saved.route;
                 run.spec_sha256 = Some(sha);
-                run.has_plan = gate.is_some();
-                run.gate = gate;
-                run.spec_warnings.clone_from(&warnings);
-                run.spec_changes = changes;
-                run.suggested_risks = suggested;
+                run.has_plan = saved.gate.is_some();
+                run.gate = saved.gate;
+                run.spec_warnings = saved.warnings;
+                run.spec_changes = saved.changes;
+                run.suggested_risks = saved.suggested;
                 if artifact_url.is_some() {
                     run.spec_artifact_url = artifact_url;
                 }
@@ -985,6 +1060,9 @@ pub(crate) fn gate(
         }
         (GateKind::Result, GateDecision::Changes { reason }) => {
             another_round(daemon, &run, reason)?;
+        }
+        (GateKind::Spec, GateDecision::Approve { .. }) if run.draft.is_some() => {
+            claim(daemon, id, SpecStage::SpecGate, SpecStage::Done, None)?;
         }
         (
             GateKind::Spec,
@@ -2091,7 +2169,11 @@ pub(crate) struct ApprovedSpec {
     pub(crate) risks: Vec<domain::Hypothesis>,
 }
 
+/// A draft-only run's document never became a change, so it is no review's intent.
 fn spec_approved(run: &SpecRunView) -> bool {
+    if run.draft.is_some() {
+        return false;
+    }
     match run.stage {
         SpecStage::Drafting | SpecStage::SpecGate | SpecStage::Rejected | SpecStage::Exited => {
             false

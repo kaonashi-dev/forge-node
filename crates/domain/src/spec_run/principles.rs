@@ -131,3 +131,29 @@ removed, and the criteria table coloured by state;
 - nothing invented: no number, path or box that is not in the file or the diff;
 - one URL: when the content changes, republish at the same URL.
 ";
+
+pub const ADR_BLOCK: &str = "\
+```json
+{\"schema\": \"forge.doc/v1\", \"kind\": \"adr\", \"status\": \"proposed | accepted | superseded\",
+ \"sets_rule\": true,
+ \"readiness\": {\"context\": \"clear\", \"options\": \"clear\", \"decision\": \"clear\",
+               \"consequences\": \"partial\", \"enforcement\": \"clear\", \"terminology\": \"clear\"},
+ \"options\": [{\"name\": \"Keep what exists\", \"set_aside\": \"why it lost\"},
+             {\"name\": \"The chosen option\"}],
+ \"chosen\": \"The chosen option\",
+ \"enforcement\": {\"command\": \"the check that fails when the decision is broken\"},
+ \"supersedes\": []}
+```
+`enforcement` is `{\"not_enforced\": \"why no check can hold it\"}` when nothing can check it. \
+`sets_rule` true needs `## Examples`.";
+
+pub const TECH_DOC_BLOCK: &str = "\
+```json
+{\"schema\": \"forge.doc/v1\", \"kind\": \"tech_doc\",
+ \"readiness\": {\"problem\": \"clear\", \"goals\": \"clear\", \"design\": \"clear\",
+               \"contracts\": \"clear\", \"options\": \"clear\", \"risks\": \"partial\",
+               \"terminology\": \"clear\"},
+ \"options\": [{\"name\": \"Keep what exists\", \"set_aside\": \"why it lost\"},
+             {\"name\": \"The chosen option\"}],
+ \"chosen\": \"The chosen option\"}
+```";

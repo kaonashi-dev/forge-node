@@ -252,15 +252,7 @@ fn hedges(criteria: &[Criterion]) -> Vec<String> {
             .collect();
         let shall = words.iter().position(|w| matches!(*w, "shall" | "deberá"));
         // "WHEN the config could not be parsed" is a condition, not a hedge.
-        let behaviour = &words[shall.map_or(0, |at| at + 1)..];
-        let found: Vec<&str> = HEDGES
-            .iter()
-            .copied()
-            .filter(|hedge| {
-                let parts: Vec<&str> = hedge.split(' ').collect();
-                behaviour.windows(parts.len()).any(|window| window == parts)
-            })
-            .collect();
+        let found = hedges_in(&words[shall.map_or(0, |at| at + 1)..]);
         if !found.is_empty() {
             warnings.push(format!(
                 "{} hedges ({}): state what THE SYSTEM SHALL do",
@@ -276,6 +268,18 @@ fn hedges(criteria: &[Criterion]) -> Vec<String> {
         }
     }
     warnings
+}
+
+/// The [`HEDGES`] that occur in `words`, which are lowercase.
+pub(super) fn hedges_in(words: &[&str]) -> Vec<&'static str> {
+    HEDGES
+        .iter()
+        .copied()
+        .filter(|hedge| {
+            let parts: Vec<&str> = hedge.split(' ').collect();
+            words.windows(parts.len()).any(|window| window == parts)
+        })
+        .collect()
 }
 
 fn risk_warnings(risks: &[Risk], doc: &SpecDoc) -> Vec<String> {
@@ -390,13 +394,18 @@ pub fn validation_programs(doc: &SpecDoc) -> Vec<(String, String)> {
     doc.criteria
         .iter()
         .filter_map(|criterion| {
-            let command = criterion.automatic.as_deref()?;
-            let program = shell_words(command).find(|word| !is_assignment(word))?;
-            let plain = !program.starts_with(['(', '{', '\'', '"', '$', '~']);
-            (plain && !SHELL_BUILTINS.contains(&program))
-                .then(|| (criterion.id.clone(), program.to_owned()))
+            let program = command_program(criterion.automatic.as_deref()?)?;
+            Some((criterion.id.clone(), program.to_owned()))
         })
         .collect()
+}
+
+/// The program a shell command runs, as [`validation_programs`] reads it.
+#[must_use]
+pub fn command_program(command: &str) -> Option<&str> {
+    let program = shell_words(command).find(|word| !is_assignment(word))?;
+    let plain = !program.starts_with(['(', '{', '\'', '"', '$', '~']);
+    (plain && !SHELL_BUILTINS.contains(&program)).then_some(program)
 }
 
 /// Words split on whitespace outside quotes, the quotes kept: `LABEL="a b" cargo` is two words.

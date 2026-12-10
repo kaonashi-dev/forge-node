@@ -6,7 +6,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use domain::spec_run::model::{
-    AgentPick, Delivery, MAX_ROUNDS, MIN_ROUNDS, Placement, SpecOptions, SpecRunSource,
+    AgentPick, Delivery, DocKind, MAX_ROUNDS, MIN_ROUNDS, Placement, SpecOptions, SpecRunSource,
 };
 use domain::spec_run::{
     MAX_INLINE_SPEC_BYTES, Preset, SpecSource, agent_refusal, classify, planner_effort,
@@ -27,6 +27,7 @@ const CODER_PREF: &str = "ui.spec_run.coder";
 const PLANNER_PREF: &str = "ui.spec_run.planner";
 pub const DEFAULT_ROUNDS: u32 = 3;
 pub const ROUNDS: [u32; 5] = [1, 2, 3, 4, 5];
+const DOC_KINDS: [DocKind; 3] = [DocKind::Spec, DocKind::Adr, DocKind::TechDoc];
 const NAME_WORDS: usize = 6;
 const NAME_CHARS: usize = 48;
 const BRANCH_SLUG_CHARS: usize = 40;
@@ -48,6 +49,8 @@ pub struct SpecRequest {
     pub branch: Option<String>,
     pub rounds: u32,
     pub publish_spec: bool,
+    /// Draft Spec's document; `None` runs the whole pipeline.
+    pub draft: Option<DocKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +84,7 @@ pub struct SpecLaunch {
     pub planner: AgentPick,
     pub coder: AgentPick,
     pub options: SpecOptions,
+    pub draft: Option<DocKind>,
 }
 
 /// A `../` path is resolved against `checkout`: the connection worker's cwd
@@ -274,6 +278,7 @@ pub fn spec_launch(
             publish_report: false,
             checks_offline: false,
         },
+        draft: request.draft,
     })
 }
 
@@ -310,6 +315,7 @@ pub struct SpecDialog {
     pub branch: TextEdit,
     pub rounds: u32,
     pub publish_spec: bool,
+    pub doc: DocKind,
     pub starting: bool,
     pub error: Option<String>,
 }
@@ -337,6 +343,7 @@ impl SpecDialog {
             branch: TextEdit::new(""),
             rounds: DEFAULT_ROUNDS,
             publish_spec: false,
+            doc: DocKind::Spec,
             starting: false,
             error: None,
         }
@@ -359,6 +366,7 @@ impl SpecDialog {
             branch: Some(self.branch.text.trim().to_owned()).filter(|b| !b.is_empty()),
             rounds: self.rounds,
             publish_spec: self.publish_spec,
+            draft: (self.mode == SpecMode::Draft).then_some(self.doc),
         })
     }
 }
@@ -396,8 +404,8 @@ pub fn remembered_row(rows: &[Choice], remembered: Option<&str>) -> Option<Strin
 }
 
 impl AppState {
-    /// Opens the dialog for the window's checkout; Run Spec fills in the
-    /// Markdown file on screen.
+    /// Opens the dialog for the window's checkout with the Markdown file on screen filled in,
+    /// to run it or to draft over it.
     pub fn open_run_spec(&mut self, mode: SpecMode) {
         self.sync_workbench_workspace();
         let Some(workspace) = self.workbench.workspace else {
@@ -411,11 +419,10 @@ impl AppState {
             .active_editor_state()
             .map(|state| state.path.clone())
             .filter(|path| {
-                mode == SpecMode::Run
-                    && Path::new(path)
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| matches!(ext, "md" | "markdown" | "mdx"))
+                Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| matches!(ext, "md" | "markdown" | "mdx"))
             })
             .unwrap_or_default();
         self.spec_dialog = Some(SpecDialog::new(
@@ -523,10 +530,28 @@ pub fn dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let planner = picker(
         &planners,
         &dialog.planner,
-        "Planner",
+        if dialog.mode == SpecMode::Draft {
+            "Drafter"
+        } else {
+            "Planner"
+        },
         "The drafter and planner are Claude, and Claude is not installed.",
         |dialog, key| dialog.planner = Some(key),
     );
+    let kinds: Vec<&str> = DOC_KINDS.iter().map(|kind| kind.label()).collect();
+    let doc_kind = SegmentedControl::new(
+        &kinds,
+        DOC_KINDS.iter().position(|kind| *kind == dialog.doc),
+    )
+    .label("Document")
+    .fit()
+    .on_pick(|s: &mut AppState, index: usize, _| {
+        if let (Some(dialog), Some(kind)) = (s.spec_dialog.as_mut(), DOC_KINDS.get(index)) {
+            dialog.doc = *kind;
+        }
+    })
+    .build(k)
+    .key("spec-doc-kind");
     let round_labels = ROUNDS.map(|count| count.to_string());
     let rounds = SegmentedControl::new(
         &round_labels,
@@ -569,9 +594,10 @@ pub fn dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let drafting = dialog.mode == SpecMode::Draft;
     let note = dialog.error.clone().unwrap_or_else(|| {
         if drafting {
-            "A Claude drafter turns the idea, issue or file into a spec with AC-n criteria. \
-             You pass three gates: the spec, the plan with the checks Forge will run, and the \
-             result. Nothing is committed or pushed unless you choose it at the plan gate."
+            "A Claude drafter writes the document from the idea, issue, file or artifact and \
+             revises it each time you request changes. Approving it ends the run: nothing is \
+             planned, coded or written into the repository. It stays in the run, and as a \
+             Claude artifact if you ask for one."
         } else {
             "A Claude drafter checks the spec and writes it with AC-n criteria. You pass three \
              gates: the spec, the plan with the checks Forge will run, and the result. Nothing \
@@ -579,51 +605,61 @@ pub fn dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         }
         .into()
     });
-    let mut body = col()
-        .w_full()
-        .gap(crate::ds::SPACE_6)
-        .child(field(
-            if drafting { "Idea or issue" } else { "Spec" },
-            TextArea::new(&dialog.spec)
-                .label(if drafting { "Idea or issue" } else { "Spec" })
-                .placeholder(if drafting {
-                    "What to build, #123 or an issue link, a file, or a Claude artifact link"
-                } else {
-                    "docs/spec.md, a Claude artifact link, or the spec itself"
-                })
-                .width(None)
-                .on_edit(|s: &mut AppState| match s.spec_dialog.as_mut() {
-                    Some(dialog) => &mut dialog.spec,
-                    None => &mut s.scratch_edit,
-                })
-                .build(k)
-                .key("spec-text")
-                .h(96.0),
-        ))
-        .child(field("Planner", planner))
-        .child(field("Coder", coder))
-        .child(field("Where the coder works", placement));
-    if dialog.worktree {
-        body = body.child(field(
-            "Worktree branch",
-            TextInput::new(&dialog.branch)
-                .label("Worktree branch")
-                .placeholder("Empty: spec/<the run's name>")
-                .width(None)
-                .on_edit(|s: &mut AppState| match s.spec_dialog.as_mut() {
-                    Some(dialog) => &mut dialog.branch,
-                    None => &mut s.scratch_edit,
-                })
-                .build(k)
-                .key("spec-worktree"),
-        ));
+    let mut body = col().w_full().gap(crate::ds::SPACE_6);
+    if drafting {
+        body = body.child(field("Document", doc_kind));
+    }
+    body = body.child(field(
+        if drafting { "Source" } else { "Spec" },
+        TextArea::new(&dialog.spec)
+            .label(if drafting { "Source" } else { "Spec" })
+            .placeholder(if drafting {
+                "An idea, #123 or an issue link, a file, or a Claude artifact link"
+            } else {
+                "docs/spec.md, a Claude artifact link, or the spec itself"
+            })
+            .width(None)
+            .on_edit(|s: &mut AppState| match s.spec_dialog.as_mut() {
+                Some(dialog) => &mut dialog.spec,
+                None => &mut s.scratch_edit,
+            })
+            .build(k)
+            .key("spec-text")
+            .h(96.0),
+    ));
+    if drafting {
+        body = body.child(field("Drafter", planner));
+    } else {
+        body = body
+            .child(field("Planner", planner))
+            .child(field("Coder", coder))
+            .child(field("Where the coder works", placement));
+        if dialog.worktree {
+            body = body.child(field(
+                "Worktree branch",
+                TextInput::new(&dialog.branch)
+                    .label("Worktree branch")
+                    .placeholder("Empty: spec/<the run's name>")
+                    .width(None)
+                    .on_edit(|s: &mut AppState| match s.spec_dialog.as_mut() {
+                        Some(dialog) => &mut dialog.branch,
+                        None => &mut s.scratch_edit,
+                    })
+                    .build(k)
+                    .key("spec-worktree"),
+            ));
+        }
+        body = body.child(field("Review rounds", rounds));
     }
     let publish = dialog.publish_spec;
     let body = body
-        .child(field("Review rounds", rounds))
         .child(
             Checkbox::new(publish)
-                .label("Also publish the spec as a Claude artifact")
+                .label(if drafting {
+                    "Also publish it as a Claude artifact"
+                } else {
+                    "Also publish the spec as a Claude artifact"
+                })
                 .on_toggle(move |s: &mut AppState| {
                     if let Some(dialog) = s.spec_dialog.as_mut() {
                         dialog.publish_spec = !publish;
@@ -700,6 +736,7 @@ mod tests {
             branch: None,
             rounds: DEFAULT_ROUNDS,
             publish_spec: false,
+            draft: None,
         }
     }
 
@@ -986,5 +1023,14 @@ mod tests {
         assert_eq!(request.coder.provider, "claude");
         assert!(request.worktree, "a run gets its own worktree by default");
         assert_eq!(request.branch, None);
+        assert_eq!(request.draft, Some(DocKind::Spec), "Draft Spec drafts only");
+        let mut adr = SpecDialog::new(SpecMode::Draft, WorkspaceId::new(), "x", Some(&store));
+        adr.doc = DocKind::Adr;
+        assert_eq!(
+            adr.request(&store).expect("a request").draft,
+            Some(DocKind::Adr)
+        );
+        let run = SpecDialog::new(SpecMode::Run, WorkspaceId::new(), "x", Some(&store));
+        assert_eq!(run.request(&store).expect("a request").draft, None);
     }
 }

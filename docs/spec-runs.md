@@ -190,6 +190,46 @@ are left out whole and the text says how many. `forgectl spec gate <run>
 --approve --next another-round --from-review` composes the same text from
 `GetReview`. The daemon sees an ordinary `AnotherRound`.
 
+## Draft-only runs
+
+Draft Spec (the palette, `forgectl spec draft --doc spec|adr|tech-doc`, MCP
+`draft_spec` with `doc`) starts a run whose `draft` names a document: a spec,
+an ADR or a technical doc. It is the first half of a spec run and nothing
+after it: the drafter writes the document, G1's changes loop revises it, and
+approving it moves the run straight to `done`. No planner, coder, worktree or
+check starts, and Forge writes nothing into the repository; the document stays
+in the run's directory as `spec.md`, pinned by its SHA-256 like any spec, and
+as a Claude artifact when the run asks for one. Only the drafter iterates: an
+edit on disk stops the run, as it does for a spec.
+
+- A draft-only **spec** is checked as above, except that a short-route spec
+  owes no plan block, since no plan follows. "Run this spec" in the finished
+  run opens Run Spec with it filled in.
+- An **ADR** or a **technical doc** carries a `forge.doc/v1` block
+  (`domain::spec_run::doc`, which is the list of record for sections and
+  readiness categories). Forge refuses one without its required sections,
+  without the block or with a block of another kind, with a readiness
+  category left out, unknown or `missing`, with fewer than two options (what
+  exists counts as one) or a `chosen` that is not among them. An ADR also
+  needs a `status` and an `enforcement`: the command that fails when the
+  decision is broken, or `not_enforced` with why no check can hold it. A
+  decision with `sets_rule` needs `## Examples`. Warnings: an option set aside
+  without why or not discussed under "Options considered", a decision that
+  hedges, a doc over 24 KiB, a `path:line` under "Code context" or an
+  enforcement program the checkout does not have. G1 shows the kind and
+  status, the chosen option, the readiness and the sections the last save
+  added, removed or rewrote.
+- Its drafter (`compose_doc_drafter_prompt`) gets "The smallest complete
+  change", which the spec drafter does not, because an ADR or a design doc
+  chooses an implementation: the decision names its rung. It labels each claim
+  measured, inferred or guess, compares the options side by side, asks the
+  main decision alone before batching the rest, and may end early with
+  `needs_details`, `not_actionable`, `too_big` or, for an ADR,
+  `not_a_decision`.
+- An approved draft is never a change's intent: `approved_for` skips draft-only
+  runs, so a Forge Review of the checkout does not judge its diff against a
+  spec nobody built.
+
 ## Storage and budgets
 
 `spec_runs` (migration 24) keeps one row of metadata per run; `source.md`,

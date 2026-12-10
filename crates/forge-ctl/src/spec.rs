@@ -2,7 +2,7 @@ use super::*;
 use client::Store;
 use domain::orchestration::ToolSurface;
 use domain::spec_run::model::{
-    AgentPick, Delivery, GateDecision, GateKind, NextAction, Placement, SpecArtifactKind,
+    AgentPick, Delivery, DocKind, GateDecision, GateKind, NextAction, Placement, SpecArtifactKind,
     SpecOptions, SpecRunSource, SpecRunView, SpecStage,
 };
 use domain::spec_run::schema;
@@ -18,7 +18,8 @@ pub(crate) enum SpecCmd {
     /// rounds and the report follow, each behind a gate the person passes.
     Run(Box<RunArgs>),
     /// Start a spec run from an idea, a GitHub issue (#123 or its link), a file or an artifact.
-    Draft(Box<RunArgs>),
+    /// With --doc it drafts only that document and ends when the person approves it.
+    Draft(Box<DraftArgs>),
     /// Print the planner brief, for the calling session to act as the planner itself, without gates.
     Brief(Box<SpecArgs>),
     /// Hand over the run's spec, research, plan or early exit.
@@ -119,6 +120,32 @@ pub(crate) struct RunArgs {
     /// Ask the planner to publish the report as a Claude artifact too.
     #[arg(long)]
     publish_report: bool,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct DraftArgs {
+    #[command(flatten)]
+    run: RunArgs,
+    /// Draft only this document: no planner, no coder, and G1 approval ends the run.
+    #[arg(long, value_enum)]
+    doc: Option<DocArg>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum DocArg {
+    Spec,
+    Adr,
+    TechDoc,
+}
+
+impl DocArg {
+    fn domain(self) -> DocKind {
+        match self {
+            Self::Spec => DocKind::Spec,
+            Self::Adr => DocKind::Adr,
+            Self::TechDoc => DocKind::TechDoc,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -249,8 +276,11 @@ pub(crate) struct ShowArgs {
 
 pub(crate) fn dispatch(app: &App, client: &Client, cmd: SpecCmd) -> Result<(), u8> {
     match cmd {
-        SpecCmd::Run(args) => start(app, client, *args, false),
-        SpecCmd::Draft(args) => start(app, client, *args, true),
+        SpecCmd::Run(args) => start(app, client, *args, Launch::Run),
+        SpecCmd::Draft(args) => {
+            let DraftArgs { run, doc } = *args;
+            start(app, client, run, Launch::Draft(doc.map(DocArg::domain)))
+        }
         SpecCmd::Save(args) => save(app, client, args),
         SpecCmd::Report(args) => report(app, client, args),
         SpecCmd::Round(args) => round(app, client, args),
@@ -484,9 +514,16 @@ fn profile_id(raw: Option<&str>) -> Option<domain::AgentProfileId> {
     raw.and_then(|raw| raw.parse().ok())
 }
 
-fn start(app: &App, client: &Client, args: RunArgs, draft: bool) -> Result<(), u8> {
+#[derive(Clone, Copy)]
+enum Launch {
+    Run,
+    /// From an idea or an issue; `Some` drafts only that document.
+    Draft(Option<DocKind>),
+}
+
+fn start(app: &App, client: &Client, args: RunArgs, launch: Launch) -> Result<(), u8> {
     let store = places::load(app, client)?;
-    let issue = if draft {
+    let issue = if matches!(launch, Launch::Draft(_)) {
         issue_ref(&args.spec.spec)
     } else {
         None
@@ -572,6 +609,10 @@ fn start(app: &App, client: &Client, args: RunArgs, draft: bool) -> Result<(), u
         effort: spec.coder.effort.clone(),
         model: spec.coder.model.clone(),
     };
+    let doc = match launch {
+        Launch::Draft(doc) => doc,
+        Launch::Run => None,
+    };
     let response = app.call(
         client,
         Request::StartSpecRun {
@@ -581,6 +622,7 @@ fn start(app: &App, client: &Client, args: RunArgs, draft: bool) -> Result<(), u
             planner,
             coder,
             options: options.clone(),
+            draft: doc,
         },
         true,
     )?;
@@ -593,7 +635,8 @@ fn start(app: &App, client: &Client, args: RunArgs, draft: bool) -> Result<(), u
     };
     app.print_ok(json!({ "spec_run": spec_run_id, "drafter": session_id,
         "coder": coder_json(&spec.coder), "spec": source_json(&spec.source),
-        "rounds": spec.rounds, "placement": options.placement, "delivery": options.delivery }));
+        "rounds": spec.rounds, "placement": options.placement, "delivery": options.delivery,
+        "doc": doc }));
     Ok(())
 }
 

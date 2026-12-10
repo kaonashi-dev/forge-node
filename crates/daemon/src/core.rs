@@ -905,7 +905,17 @@ impl Daemon {
                 planner,
                 coder,
                 options,
-            } => crate::spec_runs::start(self, workspace_id, name, source, planner, coder, options),
+                draft,
+            } => crate::spec_runs::start(
+                self,
+                workspace_id,
+                name,
+                source,
+                planner,
+                coder,
+                options,
+                draft,
+            ),
             Request::SaveSpecArtifact {
                 spec_run_id,
                 caller_session_id,

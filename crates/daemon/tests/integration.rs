@@ -1785,6 +1785,7 @@ fn a_real_issue_drafts_a_spec_or_ends_early() {
                 publish_report: false,
                 checks_offline: false,
             },
+            None,
         )
         .expect("draft started");
     let mut last = None;

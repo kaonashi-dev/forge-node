@@ -7,7 +7,7 @@ use domain::orchestration::{
     AttemptPlacement, ControllerSpec, IntegrationPlacement, ReportOutcome, TaskDecision, WorkMode,
 };
 use domain::spec_run::model::{
-    AgentPick, GateDecision, GateKind, SpecArtifactKind, SpecOptions, SpecRunSource,
+    AgentPick, DocKind, GateDecision, GateKind, SpecArtifactKind, SpecOptions, SpecRunSource,
 };
 use domain::SpecRunId;
 use domain::{
@@ -756,6 +756,10 @@ pub enum Request {
         planner: AgentPick,
         coder: AgentPick,
         options: SpecOptions,
+        /// `Some` drafts only that document: G1 approval ends the run, and `planner` is its
+        /// drafter while `coder` and `options` go unused.
+        #[serde(default)]
+        draft: Option<DocKind>,
     },
     /// A run agent hands over its spec, research, plan or early exit →
     /// `Response::SpecArtifactSaved`. Validated before it is kept; `InvalidRequest` lists every
