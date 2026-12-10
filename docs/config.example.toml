@@ -8,12 +8,13 @@
 # the socket, not the home.
 # A missing file uses these defaults. Settings › Configuration › Reload (or
 # `forgectl config reload`) applies an edit without a restart, except what the
-# daemon reads only while it starts: [daemon], [definitions], [lsp],
-# github.refresh_secs, sessions.shell, sessions.persist_history, worktrees.root
-# and the orchestration limits, enabled and mcp. Reload names those and they keep
-# their running value until a restart. `forge-daemon info` prints the resolved socket, lockfile,
-# layout, home, config, database, worktrees, runs, agent-plugins and log paths
-# plus the effective settings.
+# daemon reads only while it starts (`RESTART_KEYS` in crates/daemon/src/config.rs:
+# [daemon], [definitions], [lsp], editor.surface, github.refresh_secs, sessions.shell,
+# sessions.term, sessions.terminfo_dir, sessions.persist_history, worktrees.root and
+# the orchestration limits, enabled and mcp). Reload names those and they keep
+# their running value until a restart.
+# `forge-daemon info` prints the resolved socket, lockfile, layout, home, config,
+# database, worktrees, runs, agent-plugins and log paths plus the effective settings.
 
 [terminal]
 scrollback_lines = 10000        # per terminal; hard max 100000

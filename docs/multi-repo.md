@@ -46,7 +46,7 @@ agents unless explicitly launched read-only:
 ```sh
 forgectl --json session spawn --project api --provider claude \
   --name auth-impl --worktree auth-impl --base main --prompt-file plan/auth.md
-forgectl session wait api/auth-impl --for idle
+forgectl session wait api/auth-impl --for idle,waiting
 forgectl session read api/auth-impl
 forgectl session send api/auth-impl --queue --text 'Check the API contract with web.'
 ```

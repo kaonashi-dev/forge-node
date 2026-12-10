@@ -24,6 +24,9 @@ cannot start again in the same workspace, and the click focuses the live one.
   so nothing counts as running afterwards. `launch_command` stores the action's
   command *template*, so restarting such an untagged task re-adopts the one
   action with that command, with its `cwd`, port and environment.
+- **`gate`** marks the project's repository gate, the check a spec run runs
+  after its last task. Approving a spec run's proposed gate saves it as a new
+  action marked `gate` and unmarks any other (`docs/spec-runs.md`).
 
 ## Running
 
@@ -34,6 +37,10 @@ cannot start again in the same workspace, and the click focuses the live one.
 | `SessionCreated { session_id, terminal_id }` | spawned |
 | `ActionAlreadyRunning { session_id }` | single-instance and live in that workspace; focus it |
 | `ActionQueued { session_id }` | waiting for its dependencies; no PTY yet |
+
+`forgectl action list --project <p>` and `forgectl action run <action> --project
+<p> [--workspace <w>]` (and the same commands as MCP tools) send the same
+requests.
 
 The single-instance check and the session's creation are **one critical
 section**: two clicks or two windows cannot start it twice. Resolving the

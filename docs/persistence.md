@@ -21,34 +21,36 @@ Crate: `crates/persistence`.
   `open_in_memory`): `journal_mode = WAL`, `synchronous = NORMAL` (deliberate under WAL),
   `busy_timeout = 5000` and `foreign_keys = OFF`; migrations then run; only afterwards is
   `foreign_keys = ON` set. The deliberate FK-off window exists because
-  migration 2 rebuilds tables, which foreign keys would block.
-- One `Db` handle, owned by the daemon core and used under its lock; all
-  access is synchronous `rusqlite`.
+  `REFERENTIAL_ACTIONS`, `ORCHESTRATION` and `RUN_ENVELOPE_HISTORY` rebuild
+  tables, which foreign keys would block.
+- One `Db` handle, owned by the daemon core and used under its lock, plus
+  three side connections to the same file opened by `Db` so their writes never
+  wait on that lock: `context_writer()` (envelope inserts, the terminal-title
+  `UPDATE` after a pump, unread counts), `spec_run_store()` and
+  `review_store()`. All access is synchronous `rusqlite`.
 
 ## Migrations (`migrations.rs`)
 
-Versioned by `rusqlite_migration` through SQLite's `PRAGMA user_version`
-(the plan's conceptual `schema_version` table is not created by hand). Rules:
+Versioned by `rusqlite_migration` through SQLite's `PRAGMA user_version`; no
+`schema_version` table is created by hand. Rules:
 
 - **Append only.** Add a new `M::up(...)` to `migrations()`; never edit or
   reorder an existing one, or already-migrated databases will diverge.
-- `migrations()` is the order of record: `INITIAL_SCHEMA`, `REFERENTIAL_ACTIONS`,
-  `PROJECT_GROUPS`, `AGENT_PROFILES`, `PROJECT_ICONS`,
-  `WORKSPACE_DISPLAY_NAMES`, `SESSION_LAUNCH_COMMAND`, `WORKTREE_SHARES`,
-  `SESSION_BASE_COMMIT`, `PROFILE_CONFIG_DIR`, `WORKTREE_IGNORES`,
-  `ORCHESTRATION` (runs, tasks, attempts, the board, idempotency receipts, and the
-  run/task/kind/reply/ack columns on `context_envelopes`), and
-  `RUN_ENVELOPE_HISTORY` (run messages outlive the sessions that wrote and
-  received them; plain handoffs keep their lifecycle through triggers), and
-  `FOREIGN_KEY_INDEXES` (the child columns a parent delete searches, so the
-  startup session purge does not scan `runs` and `attempts` once per row),
-  and `PROJECT_ACTIONS` (below), and `REVIEWS` + `REVIEW_PRESET` +
-  `REVIEW_PRESET_STANDARD` (below), `PROJECT_ICON_IMAGES`, and
-  `REVIEW_LINEAGE` + `REVIEW_FEEDBACK` (below), `SPEC_RUNS` (v24, rows only; see
-  [spec-runs.md](spec-runs.md)), and the Forge Review v2 tables (v25–v33, below).
+- `migrations()` is the order of record, and a migration's version is its
+  1-based position there; each constant carries a doc comment saying why it
+  exists. The sections below cover the ones whose shape is not obvious from
+  the SQL. Three that are easy to miss: `ORCHESTRATION` (runs, tasks,
+  attempts, the board, idempotency receipts, and the run/task/kind/reply/ack
+  columns on `context_envelopes`), `RUN_ENVELOPE_HISTORY` (run messages
+  outlive the sessions that wrote and received them; plain handoffs keep their
+  lifecycle through triggers), and `FOREIGN_KEY_INDEXES` (the child columns a
+  parent delete searches, so the startup session purge does not scan `runs`
+  and `attempts` once per row). `SPEC_RUNS` stores rows only; see
+  [spec-runs.md](spec-runs.md).
   Session activity is not a column. A restart reconciles live attempts to lost
   and an active run to interrupted before the socket is bound. Factory reset
-  deletes those tables with the rest of the application rows.
+  (`Db::reset`) deletes the application rows in one transaction and keeps the
+  migrated schema.
 - `PROJECT_ICONS` adds a nullable `projects.icon`, and null is what every
   existing project keeps: no icon means the UI draws initials, which is what it
   drew before the column existed. The column carries no `CHECK` — what makes a
@@ -57,6 +59,16 @@ Versioned by `rusqlite_migration` through SQLite's `PRAGMA user_version`
 - `WORKSPACE_DISPLAY_NAMES` adds a nullable `workspaces.display_name` for the
   human label independent of the git branch; null keeps every existing row
   leading with its branch.
+- `PROJECT_GROUPS` (v3) adds `project_groups (id, name, created_at)` and a
+  nullable `projects.project_group_id` (`ON DELETE SET NULL`), so an existing
+  project stays in the General section.
+- `SESSION_LAUNCH_COMMAND` (v7) adds `sessions.launch_command`, the foreground
+  command a shell was running, snapshotted on graceful shutdown so a restart
+  re-runs it; null is a fresh shell.
+- `SESSION_BASE_COMMIT` (v9) adds `sessions.base_commit`, resolved once when
+  the session is created.
+- `PROJECT_ICON_IMAGES` (v19) adds a nullable `projects.icon_image`, a picture
+  from the project's own checkout; null keeps the glyph or initials.
 
 ## Worktree ignore policy (v11 — `WORKTREE_IGNORES`)
 
@@ -237,6 +249,8 @@ codebase_graph_nodes (project_id FK→projects ON DELETE CASCADE, id BLOB, kind,
                       INDEX (project_id, path), (project_id, git_oid), (project_id, name))
 codebase_graph_edges (project_id FK→projects ON DELETE CASCADE, src, dst, kind, weight,
                       PRIMARY KEY (project_id, src, dst, kind), INDEX (project_id, dst))
+codebase_graph_dirty (project_id FK→projects ON DELETE CASCADE, path,
+                      PRIMARY KEY (project_id, path))
 review_runs     + diagrams (JSON, '[]'), auto_approvable, swarm_size (1, read as `reviewers`),
                   schema_version ('v1'), sandbox_run_id, agent_sessions (JSON, '[]'),
                   request (JSON), proposed (0)
@@ -280,8 +294,9 @@ JSON.
 One repository per table, obtained from the handle: `db.projects()`,
 `db.project_groups()`, `db.workspaces()`, `db.sessions()`, `db.context()`,
 `db.orchestration()`, `db.provider_overrides()`, `db.agent_profiles()`,
-`db.shares()`, `db.ignores()`, `db.actions()`, `db.app_state()`, plus two stores
-on their own connections: `db.spec_run_store()` for `spec_runs`, and
+`db.shares()`, `db.ignores()`, `db.actions()`, `db.app_state()`, plus three
+handles on their own connections: `db.context_writer()` for the writes made
+outside the core lock (above), `db.spec_run_store()` for `spec_runs`, and
 `db.review_store()` for the review, codebase-graph, knowledge-base and sandbox
 tables. Each maps every domain field to
 and from its columns; the daemon loads all rows into memory at startup and
@@ -321,7 +336,8 @@ is the only legitimate writer of `Orphaned`.
 | Detection results | in-memory daemon cache (`Inner.detections`); recomputed at startup |
 | Resolved login-shell environment | cached in the daemon for its lifetime |
 | Client subscriptions, "behind" flags | `daemon/src/registry.rs` |
-| Workspace status, editor metadata, session activity, pull-request state, diffs, rebase state, file/search views | computed on demand; `Default`/`None` on load (see [domain.md](./domain.md)) |
+| Workspace status, editor metadata, session activity, pull-request state and merge context, diffs, rebase state, file/search views | computed on demand; `Default`/`None` on load (see [domain.md](./domain.md)) |
+| Session transcript and agent conversation | read on request from the daemon's grid (`GetSessionTranscript`) or the provider's own transcript (`GetSessionConversation`) |
 | GUI layout | opaque `app_state` key/values (the daemon never interprets them) |
 
 ## Tests

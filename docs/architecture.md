@@ -167,7 +167,7 @@ absolute reference.
 
 `apps/ui/src/` groups the shell (`ui.rs`, `chrome.rs`), the feature modules
 (`projects.rs`, `workbench/`, `editor/`, `terminal/`, `settings/`, `history.rs`,
-`processes.rs`), the host modules (`menus.rs`, `native_menus.rs`, `updates.rs`),
+`processes.rs`, `code_review/`, the `spec_run*` and `pr_*` modules), the host modules (`menus.rs`, `native_menus.rs`, `updates.rs`),
 and the shared visual layer (`theme/`, `glyphs.rs`, `file_icons.rs`). The full
 map is [ui.md](./ui.md). `client` stores are read-only replicas; a widget never
 runs a subprocess, reads a workspace file or opens a socket on the UI thread.
@@ -194,7 +194,8 @@ The client keeps a passive `CellGrid` of cells and applies row diffs.
 
 ## Sessions & the graph (ADR-010)
 
-A session is a domain node (`Shell`, `Agent`, or `Editor`) with a state machine
+A session is a domain node (`Shell`, `Agent`, `Editor`, or `Task` — a project
+action's command, see [actions.md](./actions.md)) with a state machine
 (`Starting → Running → Exited/Orphaned/Failed`, restart back to `Starting`) and a
 `parent_session_id` / `root_session_id`. The graph is logical, not the process
 tree: children are re-parented to the grandparent on close, depth is capped at 8,
@@ -246,7 +247,42 @@ worktrees land in `$FORGE_DEV_DIR/worktrees`; one writer owns one set of paths.
 ## Concurrency
 
 The daemon runs tokio (multi-thread). Domain state sits behind one
-`Mutex<Inner>`; spec runs and slow-read caches keep their own locks; request handlers are synchronous and run via `spawn_blocking`
-(git and PTY spawns block), so the lock is never held across `.await`. Each PTY
-has a dedicated OS thread that feeds the engine and routes deltas. Lock order is
-always `spec runs → inner → registry`.
+`Mutex<Inner>`; spec runs and every slow-read cache (pull requests, external
+agent transcripts, usage analytics, session conversations, the file index,
+definitions, language servers) keep their own locks, so a `gh` call or a
+transcript scan never serializes PTY work. Request handlers are synchronous and
+run via `spawn_blocking` (git and PTY spawns block), so the lock is never held
+across `.await`. Each PTY has a dedicated OS thread that feeds the engine and
+routes deltas. Lock order is always `spec runs → inner → registry`.
+
+The configuration is an `RwLock<Arc<Config>>` that `ReloadConfig` replaces
+whole; a reader clones the `Arc` and never holds the lock. What the daemon
+reads only while it starts (`RESTART_KEYS` in `crates/daemon/src/config.rs`)
+keeps its running value, and the reload names it.
+
+## Slow work: reads, workers and events
+
+Three shapes keep a subprocess or a network call off the GUI's command
+channel, which also carries every keystroke:
+
+- **Local reads answer inline.** `GetWorkspaceDiff`, `GetSessionChanges`,
+  `ListDirectory`, `ReadFile`, `SearchFiles`, `GetRebaseState`,
+  `GetUsageAnalytics` and `GetSessionConversation` run `git` or read the disk
+  outside the core lock and return the answer itself. Their results are
+  runtime-only: no column, no `Store` field.
+- **Network work acks, then reports.** `FetchRemote`, `RefreshPullRequests`,
+  `CreatePullRequest`, `GetPullRequestMergeContext`, `MergePullRequest` and
+  `DraftWithJuva` ack when the work starts and answer with an event. Each
+  coalesces on a flag (`fetching`, `pr_refreshing`, `pr_opening`, …) that a
+  `Drop` guard releases, so a panicked worker never latches it.
+- **Long agent work is a session.** Opening a pull request, a Forge Review, a
+  review's chat, a pull-request review or **Show me**, and every spec-run stage
+  run as ordinary agent sessions with a prompt; Forge validates what they hand
+  back rather than trusting a provider flag. A review of someone else's pull
+  request is guarded by `domain::pr_review::READ_ONLY_RULES` at the end of its
+  prompt.
+
+Merging is a person's action: `MergePullRequest` is pinned to the head the
+merge context read (`--match-head-commit`), refuses a concurrent merge of the
+same pull request with `Conflict`, and drops the merged pull request from the
+cache. The invariants behind each shape are in [`AGENTS.md`](../AGENTS.md).

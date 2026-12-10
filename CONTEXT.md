@@ -21,6 +21,10 @@ Orchestration: [`docs/orchestration.md`](docs/orchestration.md).
 | Cost rungs (per cell / delta / frame / request) | [`docs/performance.md`](docs/performance.md) |
 | Workspace review (pack, rules, presets; v2: codebase graph, parallel reviewers, diagrams, knowledge base, cross-repo, sandbox checks, fix loop) | [`docs/review.md`](docs/review.md) |
 | Spec runs (stages, gates G1–G3, checks, report) | [`docs/spec-runs.md`](docs/spec-runs.md) |
+| Slow work: inline reads, ack-then-event workers, agent sessions | [`docs/architecture.md`](docs/architecture.md#slow-work-reads-workers-and-events) |
+| Pull requests: listing, merge, reviews, Show me | [`docs/ui.md`](docs/ui.md), [`docs/worktrees.md`](docs/worktrees.md) |
+| Project actions (`.forge/actions.toml`, readiness, ports) | [`docs/actions.md`](docs/actions.md) |
+| Runtime configuration and `ReloadConfig` | [`docs/config.example.toml`](docs/config.example.toml) |
 | Commands and "where to change X" | [`docs/development.md`](docs/development.md) |
 | GUI layout, module ownership, tokens, keymap | [`docs/ui.md`](docs/ui.md) |
 | Repeatable architecture/quality review | `/forge-clean-code` (`.agents/skills/forge-clean-code`) |

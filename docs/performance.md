@@ -150,7 +150,9 @@ In the original Rust GUI, `RuntimeUpdate::State` carried `store: Store` by value
 and `Store` owns `terminals: HashMap<TerminalId, CellGrid>`.
 Each `CellGrid` holds `visible` plus
 a `scrollback_cache` capped at `MAX_SCROLLBACK_CACHE_ROWS = 5_000`, and
-`push_scrolled_lines` fills that cache within seconds of any scrolling output.
+`push_scrolled_lines` (since removed: the cache now fills only from snapshot
+tails and `merge_scrollback`) filled that cache within seconds of any scrolling
+output.
 A `Cell` is 40 B padded, so a 200-column replica saturates at ~40 MB — copied on
 every daemon event, at up to 125 /s. Row cells now travel as `Arc<Vec<Cell>>`,
 and the client event queue is `flume::bounded(64)` (overflow disconnects).
@@ -200,7 +202,7 @@ the allocation.
 | bounded scan that reports what it skipped | `analytics::recent_transcripts` |
 | event count and path bytes checked in the watch callback | `daemon::file_watch` (`MAX_PATHS`, `MAX_PATH_BYTES`) |
 | bounded stdout/stderr readers with group kill on overflow | `git_service::run_git_bounded`, used by the global file index and the batched diff |
-| a prefix kept, the group killed, the cut reported | `git_service::run_git_prefix` (content search, change context, `grep_word`) |
+| a prefix kept, the group killed, the cut reported | `git_service::run_git_prefix` (content search, change context, the definition greps in `fs-service::heuristic`, `syntax-index` and `external-index::ctags`) |
 | one reused record buffer that skips an oversized record unheld | `agents::jsonl` (history, analytics) |
 | per-stream `.take(cap)` then drain to a sink so the child still exits | `daemon::diagnostics`, `shares::apply::run_in` |
 | bounded grep list, per-file `metadata()` before `.take(cap + 1)`, and parse budgets | `fs-service::heuristic`, `syntax-index`, `external-index::ctags` |
@@ -273,12 +275,12 @@ only in a tooltip.
 
 **Rule.** If the output is a pure function of `(store, a bit of UI state)`,
 memoize it against the thing that changes. Hoist `Timestamp::now()` out of row
-loops — `status_bar` threads `now` in as a parameter so the whole bar renders
-from one instant; that is the pattern.
+loops — `rail::waited` takes `now` as a parameter, so the waiting list in
+`projects.rs` renders every row from one instant; that is the pattern.
 
-Build menus inside the lazy `dropdown_menu` closure, not beside the row: a menu
-that only appears on click must not cost anything on the frames where nobody
-clicked.
+Build a menu's entries only for the menu that is open (`menus::items` runs for
+`s.menus.open` in the overlay), not beside every row: a menu that only appears
+on click must not cost anything on the frames where nobody clicked.
 
 ### An answer that says nothing is not an update
 
@@ -339,10 +341,10 @@ already shown. A repaint the user can see is a promise that something changed.
 
 Both are fixed, and the fixes are the patterns to reuse: push the
 `CompactString`'s `&str` directly and keep the owning helper only for the
-branches that genuinely need a value (cursor, wide characters); and cache the
-palette in a `thread_local` tagged with a generation counter that
-`configure_with_base` bumps, so the steady-state read is an atomic load and a
-`Copy`.
+branches that genuinely need a value (cursor, wide characters); and resolve
+colours from a `Palette` the renderer owns, rebuilt only when the theme base
+changes and passed by reference (`apps/ui/src/terminal/palette.rs`), so the
+steady-state read is an array index.
 
 **Rule.** In per-cell code: no heap allocation, no lock acquisition, no
 `format!`. `SharedString::from(format!("row-{i}"))` as an element id is the same
@@ -513,9 +515,9 @@ budgets for changes to `apps/ui`.
 One cost on this side is deliberate and documented rather than fixed:
 
 - **The colour of a cell is cached, the font already was.** `terminal::palette`
-  (`apps/ui/src/terminal/palette.rs`) caches one colour per indexed slot and a
-  bounded map for truecolour. Before it, a full-screen 256-colour TUI rebuilt a
-  string per run per frame — per-cell work on the frame rung.
+  (`apps/ui/src/terminal/palette.rs`) holds one colour per indexed slot and
+  packs truecolour inline, with no lookup. Before it, a full-screen 256-colour
+  TUI rebuilt a string per run per frame — per-cell work on the frame rung.
 
 ### The Rune client's view
 
@@ -576,7 +578,7 @@ Carry these forward; they are real, verified, and not yet fixed.
 | `resolved_env` lazy fallback | `Daemon::resolved_env` | Only reachable by a caller that skips `ensure_env`; a debug build asserts on it and a release build logs it, but it would still capture under the lock. |
 | Full fold rescanning | `editor-cli::App::rescan_edited` | Edits still rebuild fold regions (now ~1 ms at 20 000 lines); an indent-signature splice would make it incremental. |
 | Eager diff parsing | `apps/ui/src/workbench/view.rs` | Expanded patches are parsed when their text changes; unchanged files keep identity and intra-line marks are lazy. |
-| Git work before PR cache lookup | `Daemon::refresh_pull_requests` | Remote resolution still spawns Git per project before consulting the cache. |
+| Git work before PR cache lookup | `daemon::pull_requests::read_listing` | Remote resolution still spawns Git per project before consulting the cache. |
 | Trailing blank cells on the wire | `domain::Row` | ~70% of a typical full delta is default blanks. Eliding them is a decode-side amplification risk (a 6-byte row can claim 1 000 cells) unless the decoder is budgeted per frame. |
 | Transcript text under the lock | `Daemon` session transcript read | Builds up to 4 096 rows of cells under the core lock to keep a 36–96 KB text tail. |
 | Whole-transcript conversation read | `Daemon::get_session_conversation` | Each read streams the agent's whole JSONL to keep its last turns. The review chat asks at most once per activity bump (≤1/s while busy), but a long chat pays its full length each time; an offset-resumed read would make it incremental. |
@@ -618,7 +620,8 @@ call, and activity reports do not touch SQLite. Claude installs turn/question/
 permission hooks and OpenCode V2 installs a terminal-local event plugin. Its
 reporter keeps at most one child and one pending state, bounds execution, kills
 the process group on timeout, and removes subscriptions on unload. A `ClientKind::Cli` connection skips `TerminalActivity`,
-`TerminalBell`, `ClipboardStore`, `EditorFrame`, and `ProviderUsageChanged`,
+`TerminalBell`, `ClipboardStore`, `EditorFrame`, `EditorFocusRequested` and
+`ProviderUsageChanged`,
 so a controller blocked in `run wait` is not queued behind a terminal burst.
 Ledger message bodies are not written into a PTY. Explicit `SendSessionPrompt`
 is separate: one 8 KiB slot per target, a per-session admission gate, and a PTY
