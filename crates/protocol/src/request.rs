@@ -756,8 +756,9 @@ pub enum Request {
         planner: AgentPick,
         coder: AgentPick,
         options: SpecOptions,
-        /// `Some` drafts only that document: G1 approval ends the run, and `planner` is its
-        /// drafter while `coder` and `options` go unused.
+        /// `Some` drafts only that document: G1 approval ends the run and `planner` is its
+        /// drafter. `coder` goes unused; `options` is still validated, and only `publish_spec`
+        /// takes effect.
         #[serde(default)]
         draft: Option<DocKind>,
     },
