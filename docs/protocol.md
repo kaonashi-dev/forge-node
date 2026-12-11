@@ -5,10 +5,11 @@ defined in `crates/protocol` and is transport-agnostic; the transport itself is
 a Unix domain socket (ADR-004). The GUI-side implementation is
 `crates/client` (`Client` + `Store`).
 
-`PROTOCOL_VERSION = 49` (`protocol::PROTOCOL_VERSION` is the source). Protocol 49 adds
-`GetPullRequestMergeContext` / `PullRequestMergeContextRead`, `MergePullRequest` /
-`PullRequestMerged`, `ReloadConfig` / `ConfigReloaded`, `GetSessionConversation` /
-`SessionConversation` and `TrustReviewPacks`.
+`PROTOCOL_VERSION = 50` (`protocol::PROTOCOL_VERSION` is the source). Protocol 50 adds
+`StartSpecRun.draft` and `SpecRunView.draft`: a run that drafts only a spec, an ADR or a
+technical doc and ends at G1. Protocol 49 added `GetPullRequestMergeContext` /
+`PullRequestMergeContextRead`, `MergePullRequest` / `PullRequestMerged`, `ReloadConfig` /
+`ConfigReloaded`, `GetSessionConversation` / `SessionConversation` and `TrustReviewPacks`.
 
 ## Transport & framing
 

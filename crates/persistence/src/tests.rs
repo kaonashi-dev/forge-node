@@ -2063,6 +2063,7 @@ fn a_spec_run_round_trips_as_metadata() {
         workspace_id: ws,
         name: "cache".into(),
         stage: SpecStage::Drafting,
+        draft: Some(domain::spec_run::model::DocKind::Adr),
         route: domain::spec_run::model::Route::Standard,
         source: SourceRef {
             kind: "inline".into(),

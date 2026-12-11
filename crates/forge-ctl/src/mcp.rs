@@ -480,8 +480,8 @@ fn catalog() -> Vec<Tool> {
             &["spec", "run"], spec_properties(true)).required(&["spec"]).positional(&["spec"]).roles(NOT_A_WORKER),
         Tool::new("spec_brief", "Return the planner brief for a spec, for the calling session to act as the planner itself instead of launching one.",
             &["spec", "brief"], spec_properties(false)).required(&["spec"]).positional(&["spec"]).roles(NOT_A_WORKER),
-        Tool::new("draft_spec", "Start a spec run from an idea, a GitHub issue (#123 or its link, read with gh issue view), a file or a Claude artifact. The drafter writes a spec with AC-n criteria, or ends early with needs_details, intended_behavior, not_actionable or too_big.",
-            &["spec", "draft"], spec_properties(true)).required(&["spec"]).positional(&["spec"]).roles(NOT_A_WORKER),
+        Tool::new("draft_spec", "Start a spec run from an idea, a GitHub issue (#123 or its link, read with gh issue view), a file or a Claude artifact. The drafter writes a spec with AC-n criteria, or ends early with needs_details, intended_behavior, not_actionable or too_big. doc (spec, adr or tech-doc) drafts only that document: no plan, no code, and the person's approval ends the run; it is never written into the repository.",
+            &["spec", "draft"], draft_properties()).required(&["spec"]).positional(&["spec"]).roles(NOT_A_WORKER),
         Tool::new("spec_save", "Hand over this spec run's spec, research, plan or early exit from a file. Forge validates it and refuses it with every reason.",
             &["spec", "save"], json!({ "run": string, "kind": { "type": "string", "enum": ["spec", "research", "plan", "exit"] }, "file": string, "artifact_url": string }))
             .required(&["kind", "file"]).positional(&["run"]).roles(NOT_A_WORKER),
@@ -649,6 +649,17 @@ fn spec_properties(launch: bool) -> Value {
                 json!({ "type": "string", "enum": ["no-commit", "commit", "draft-pr"] }),
             );
         }
+    }
+    properties
+}
+
+fn draft_properties() -> Value {
+    let mut properties = spec_properties(true);
+    if let Some(properties) = properties.as_object_mut() {
+        properties.insert(
+            "doc".into(),
+            json!({ "type": "string", "enum": ["spec", "adr", "tech-doc"] }),
+        );
     }
     properties
 }
@@ -871,6 +882,10 @@ mod tests {
             (
                 "draft_spec",
                 json!({ "spec": "#123", "project": "api", "checkout": true, "delivery": "draft-pr", "no_forge_review": true }),
+            ),
+            (
+                "draft_spec",
+                json!({ "spec": "Cache the transcript scan", "doc": "tech-doc" }),
             ),
             (
                 "spec_save",

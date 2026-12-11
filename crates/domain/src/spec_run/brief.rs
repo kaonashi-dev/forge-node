@@ -3,9 +3,12 @@
 
 use std::sync::LazyLock;
 
+use super::doc::readiness_categories;
+use super::model::DocKind;
 use super::principles::{
-    ARTIFACT_RULES, COMPOSITION, EVIDENCE, OWN_CHECK, POWER_OF_THE_SIMPLE, PRINCIPLES, PROVE_IT,
-    QUESTIONS, READINESS, RED_FIRST, RISKS, SMALLEST_COMPLETE_CHANGE, SPEC_BLOCK,
+    ADR_BLOCK, ARTIFACT_RULES, COMPOSITION, EVIDENCE, OWN_CHECK, POWER_OF_THE_SIMPLE, PRINCIPLES,
+    PROVE_IT, QUESTIONS, READINESS, RED_FIRST, RISKS, SMALLEST_COMPLETE_CHANGE, SPEC_BLOCK,
+    TECH_DOC_BLOCK,
 };
 use super::{quote, source_section, SpecRun};
 use crate::orchestration::ToolSurface;
@@ -540,6 +543,144 @@ Their text reaches you as a prompt: write each answer into the section it affect
     )
 }
 
+const ADR_SECTIONS: &str = "\
+- Context: the goal in one to three sentences, then the forces, each fact with file:line and its label.
+- Options considered: the table, and for each option set aside, why.
+- Decision: what is decided, stated firmly (\"We will …\"), with the rung it takes.
+- Consequences: what gets better, what gets worse, what it costs.
+- Enforcement: the command that fails when the decision is broken (a test, a lint, a check), or \
+`Not enforced:` with why no check can hold it.
+- Examples: when the decision sets a rule, one good case and one bad, a few lines each.
+- Assumptions: each about what the code does, with the command that showed it and its result, or \
+labelled guess.
+- Out of scope, under a heading that reads exactly `## Out of scope`.
+- Optional: Resolved questions; Where it already applies (code that follows it, file:line); \
+Related (other ADRs and docs, and what this one supersedes); Code context (every path you cite \
+must exist: open it first).";
+
+const TECH_DOC_SECTIONS: &str = "\
+- Problem: what is wrong or missing, where it lives (file:line) and why the code behaves so today.
+- Goals: what done looks like, in a few lines.
+- Design: the chosen approach, the rung it takes, and how it composes with what exists.
+- Contracts: the public contracts it adds, changes or removes: signatures, wire messages, schemas \
+and migrations, config keys, text a person reads.
+- Options considered: the table, and for each option set aside, why.
+- Risks: what could go wrong and what covers it.
+- Assumptions: each about what the code does, with the command that showed it and its result, or \
+labelled guess.
+- Out of scope, under a heading that reads exactly `## Out of scope`.
+- Optional: Patterns to follow (existing code to imitate, file:line); Resolved questions; Related; \
+Code context (every path you cite must exist: open it first).";
+
+/// The drafter of a draft-only ADR or technical doc. A draft-only spec keeps
+/// [`compose_drafter_prompt`].
+#[must_use]
+pub fn compose_doc_drafter_prompt(input: &DrafterInput, kind: DocKind) -> String {
+    let id = input.spec_run_id;
+    let tools = input.tools;
+    let label = match kind {
+        DocKind::Adr => "ADR",
+        _ => "technical doc",
+    };
+    let a_label = match kind {
+        DocKind::Adr => "an ADR",
+        _ => "a technical doc",
+    };
+    let (sections, block) = match kind {
+        DocKind::Adr => (ADR_SECTIONS, ADR_BLOCK),
+        _ => (TECH_DOC_SECTIONS, TECH_DOC_BLOCK),
+    };
+    let save = tools.tool(
+        "spec_save",
+        &format!("spec save {id} --kind spec --file <doc file>"),
+    );
+    let exit = tools.tool(
+        "spec_save",
+        &format!("spec save {id} --kind exit --file <exit file>"),
+    );
+    let mcp_args = if matches!(tools.surface, ToolSurface::Mcp) {
+        format!(" (run {id}, kind spec or exit, file: the path you wrote)")
+    } else {
+        String::new()
+    };
+    let publish = if input.publish_artifact {
+        format!(
+            "\nThe person asked for the {label} as a Claude artifact as well; publish it before \
+you save and pass its URL as artifact_url.\n\n{ARTIFACT_RULES}"
+        )
+    } else {
+        String::new()
+    };
+    let not_a_decision = if kind == DocKind::Adr {
+        ", not_a_decision (nothing needs deciding: say what the code already settles)"
+    } else {
+        ""
+    };
+    format!(
+        "You are the drafter of {label} run {id} in Forge. You turn the source below into \
+{a_label} a person approves, or you end without one. You do not write or edit code, you do not \
+commit and you never write into the repository: you read, search, run read-only commands and ask.
+
+{SMALLEST_COMPLETE_CHANGE}
+{PRINCIPLES}
+## The source
+
+{source}
+
+## 1. Resolve the {label}
+
+1. Understand. Restate the goal and the smallest change that meets it in one sentence, with your \
+confidence (for example 70 %). Below 70 %, say what is missing. What the code answers is not asked.
+2. Investigate without opinion. Describe what exists, with file:line, proposing nothing yet. Ask \
+the codebase graph who calls what the decision touches ({graph}) and read the project's \
+architecture notes and learned rules ({kb}). Send wide searches to subagents. {EVIDENCE} Label \
+each claim measured (a command showed it), inferred (read from the code) or guess. {COMPOSITION}
+3. Compare. Name at least two options, keeping what exists among them, and weigh them side by \
+side in a table: what each costs, risks and breaks. Before you choose, try to break the premise \
+the options share.
+4. Choose. Take the first rung of \"The smallest complete change\" that fully works, name it, and \
+say why the rung before it is not enough.
+5. Ask only what no read or probe can settle: a product or preference call. Ask the main decision \
+alone, with its options and your recommendation first, and wait for the answer; then ask the rest \
+with your question tool (AskUserQuestion for Claude) in batches of at most 4, highest impact \
+first. Record each answer under Resolved questions: the question, the option taken and why the \
+others were set aside.
+6. Write the {label} with these sections, each `## ` heading spelled as here:
+{sections}
+7. Rate each readiness category in the block Clear, Partial or Missing: {categories}. One Missing \
+means you ask until none is. The {label} ends with the block below, filled in.
+
+{block}
+
+Ending without {a_label} is a valid result, not a failure: needs_details (only the person has the \
+information), not_actionable, too_big (propose how to split it){not_a_decision}. Each one is \
+reported with its evidence.
+
+## Hand it over
+
+- Write the {label} to a file outside the checkout and save it with {save}{mcp_args}. Forge \
+refuses it without its sections, without the block, with a readiness category Missing, with fewer \
+than two options or a chosen one that is not among them{adr_refusals}; fix what it refuses and save \
+again. It accepts with `warnings` an option set aside without why, one the table does not discuss, \
+a decision that hedges, a path or a command the checkout does not have: fix those too before you \
+stop, or say in Assumptions why one stays.
+- An early exit is saved with {exit}: the first line names the exit and the rest is its evidence.
+- Then stop. The person approves, asks for changes or rejects in Forge, never in this terminal. \
+Their text reaches you as a prompt: rewrite the sections each answer affects and save again. \
+Approval ends the run; Forge writes nothing into the repository.
+{publish}",
+        source = input.source,
+        graph = tools.graph(),
+        kb = tools.kb(),
+        categories = readiness_categories(kind).join(", "),
+        adr_refusals = if kind == DocKind::Adr {
+            ", or without its status and enforcement"
+        } else {
+            ""
+        },
+    )
+}
+
 static GUIDE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "\
@@ -548,6 +689,7 @@ static GUIDE: LazyLock<String> = LazyLock::new(|| {
 A spec run is a daemon object with six stages: draft the spec, plan, execute, verify, review, report. A person passes three gates in Forge; nothing typed into an agent's terminal counts.
 Start from a spec: forgectl --json spec run <spec> [--preset claude|mix] [--coder <provider>] [--coder-profile <name|uuid>] [--planner-profile <name|uuid>] [--worktree <branch> | --checkout] [--delivery no-commit|commit|draft-pr] [--rounds 3]
 Start from an idea or an issue: forgectl --json spec draft <text | #123 | issue link | file | artifact link> [same options]
+Draft only, with no plan and no code: add --doc spec|adr|tech-doc to spec draft. The drafter writes that document and G1 ends the run; it stays in the run's directory and, with --publish-spec, a Claude artifact, never in the repository.
 The spec is a Claude artifact link, a Markdown file, the full text, or - for stdin. Forge never fetches a link; an issue is read with gh issue view.
 - claude: Claude plans at high effort, Claude codes at medium. mix: Cursor codes; --coder opencode picks OpenCode.
 1. A drafter (Claude, its own session, no code edits) writes the spec with AC-n criteria and saves it with spec save --kind spec, or ends early with --kind exit.
@@ -662,6 +804,8 @@ mod tests {
         let texts = [
             compose_planner_prompt(&run(claude(), None)),
             drafter_prompt_for_test(),
+            doc_prompt_for_test(DocKind::Adr),
+            doc_prompt_for_test(DocKind::TechDoc),
         ];
         for text in texts {
             for (title, count) in instructions(&text) {
@@ -670,6 +814,47 @@ mod tests {
                     "{title} has {count} instructions"
                 );
             }
+        }
+    }
+
+    fn doc_prompt_for_test(kind: DocKind) -> String {
+        let tools = Tools::new(ToolSurface::Cli, std::path::Path::new("/bin/forgectl"));
+        compose_doc_drafter_prompt(
+            &DrafterInput {
+                spec_run_id: "0198a1b2-0000-7000-8000-00000000abcd",
+                source: "Should the loader cache its scan?",
+                tools: &tools,
+                publish_artifact: false,
+                suggested_risks: &[],
+            },
+            kind,
+        )
+    }
+
+    #[test]
+    fn a_doc_drafter_chooses_a_rung_and_saves_through_spec_save() {
+        let adr = doc_prompt_for_test(DocKind::Adr);
+        assert!(
+            adr.contains(SMALLEST_COMPLETE_CHANGE),
+            "an ADR chooses an implementation"
+        );
+        assert!(adr.contains("spec save 0198a1b2-0000-7000-8000-00000000abcd --kind spec"));
+        assert!(adr.contains("not_a_decision"));
+        assert!(adr.contains("status and enforcement"));
+        for section in crate::spec_run::doc::required_sections(DocKind::Adr) {
+            assert!(
+                adr.contains(&format!("- {section}")),
+                "ADR prompt lacks {section}"
+            );
+        }
+        let tech = doc_prompt_for_test(DocKind::TechDoc);
+        assert!(!tech.contains("not_a_decision"));
+        assert!(tech.contains("a technical doc a person approves"));
+        for section in crate::spec_run::doc::required_sections(DocKind::TechDoc) {
+            assert!(
+                tech.contains(&format!("- {section}")),
+                "tech doc prompt lacks {section}"
+            );
         }
     }
 

@@ -56,7 +56,8 @@
   verdict, and a chat beside them answers for the review.
 - **Spec runs.** Turn an idea, an issue or a link into a spec, a plan and
   coder rounds behind three gates only a person passes. Forge runs each
-  round's checks itself and accepts only what they prove.
+  round's checks itself and accepts only what they prove. Draft Spec writes
+  only a spec, an ADR or a technical doc, revised until the person approves it.
 - **Profiles and usage.** Save launch arguments and separate accounts, choose
   a default agent, and view supported providers' allowance meters and token
   analytics.

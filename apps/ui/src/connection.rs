@@ -4291,6 +4291,7 @@ fn handle_live_command(
                         launch.planner,
                         launch.coder,
                         launch.options,
+                        launch.draft,
                     )
                     .map(|(_, session_id)| {
                         if let Some(session_id) = session_id {
