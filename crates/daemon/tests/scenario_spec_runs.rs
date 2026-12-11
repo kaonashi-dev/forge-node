@@ -1448,6 +1448,16 @@ fn a_draft_only_adr_iterates_at_its_gate_and_ends_there() {
         Some(vec!["Decision".to_owned()])
     );
 
+    let pinned_doc = run_dir(&harness, id).join("spec.md");
+    fs::write(&pinned_doc, revised.replace("one start", "ever")).expect("tamper");
+    let tampered = gate(&client, id, GateKind::Spec, approve()).expect_err("refused");
+    assert!(
+        tampered.message.contains("spec.md changed on disk"),
+        "{tampered:?}"
+    );
+    wait_stage(&client, id, SpecStage::SpecGate);
+    fs::write(&pinned_doc, &revised).expect("restore");
+
     gate(&client, id, GateKind::Spec, approve()).expect("G1 ends the run");
     let run = wait_stage(&client, id, SpecStage::Done);
     assert_eq!(

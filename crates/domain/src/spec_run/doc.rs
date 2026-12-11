@@ -336,25 +336,43 @@ fn warnings(text: &str, sections: &[(String, String)], block: &DocBlock) -> Vec<
 }
 
 /// `## ` sections outside code fences, as (heading, body); the heading keeps its spelling.
+/// The `forge.doc/v1` fence belongs to no section, so a readiness change rewrites none.
 fn sections(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut fenced = false;
+    let mut fence: Option<String> = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
+        let marker = line.trim_start().starts_with("```");
+        if let Some(mut block) = fence.take() {
+            block.push_str(line);
+            block.push('\n');
+            if !marker {
+                fence = Some(block);
+            } else if !block.contains(DOC_SCHEMA) {
+                if let Some((_, body)) = out.last_mut() {
+                    body.push_str(&block);
+                }
+            }
+            continue;
         }
-        if !fenced {
-            if let Some(heading) = line.strip_prefix("## ") {
-                out.push((heading.trim().to_owned(), String::new()));
-                continue;
-            }
-            if line.starts_with("# ") {
-                continue;
-            }
+        if marker {
+            fence = Some(format!("{line}\n"));
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("## ") {
+            out.push((heading.trim().to_owned(), String::new()));
+            continue;
+        }
+        if line.starts_with("# ") {
+            continue;
         }
         if let Some((_, body)) = out.last_mut() {
             body.push_str(line);
             body.push('\n');
+        }
+    }
+    if let Some(block) = fence.filter(|block| !block.contains(DOC_SCHEMA)) {
+        if let Some((_, body)) = out.last_mut() {
+            body.push_str(&block);
         }
     }
     out
@@ -532,6 +550,22 @@ Watching the transcript directories.
         assert_eq!(diff.removed, vec!["Examples".to_owned()]);
         assert_eq!(diff.changed, vec!["Out of scope".to_owned()]);
         assert!(sections_diff(ADR, ADR).is_empty());
+    }
+
+    #[test]
+    fn a_readiness_change_rewrites_no_section_but_a_fence_in_a_section_still_counts() {
+        let rerated = ADR.replace(r#""consequences": "partial""#, r#""consequences": "clear""#);
+        assert!(sections_diff(ADR, &rerated).is_empty());
+
+        let with_example = ADR.replace(
+            "## Assumptions",
+            "```json\n{\"ttl\": 10}\n```\n\n## Assumptions",
+        );
+        let rewritten = with_example.replace("{\"ttl\": 10}", "{\"ttl\": 30}");
+        assert_eq!(
+            sections_diff(&with_example, &rewritten).changed,
+            vec!["Examples".to_owned()]
+        );
     }
 
     #[test]

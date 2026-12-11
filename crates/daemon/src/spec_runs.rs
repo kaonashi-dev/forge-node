@@ -1062,6 +1062,12 @@ pub(crate) fn gate(
             another_round(daemon, &run, reason)?;
         }
         (GateKind::Spec, GateDecision::Approve { .. }) if run.draft.is_some() => {
+            pinned(
+                &dir_of(daemon, id),
+                "spec.md",
+                schema::MAX_SPEC_BYTES,
+                run.spec_sha256.as_deref(),
+            )?;
             claim(daemon, id, SpecStage::SpecGate, SpecStage::Done, None)?;
         }
         (
