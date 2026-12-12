@@ -1,6 +1,6 @@
 //! Scenario, contract, and launch proofs for `forgectl`.
 //!
-//! Each test boots a real daemon on a file database and a short socket under
+//! Most tests boot a real daemon on a file database and a short socket under
 //! `/tmp`, then drives the `forgectl` binary. The client library is used only
 //! where the CLI has no command: adding a project, opening a shell, and
 //! observing events the CLI does not print.
@@ -1808,6 +1808,30 @@ fn scenario_pointer_broadcast_and_cli_events() {
     assert!(gui_saw, "a GUI client saw no terminal activity");
     assert!(!cli_saw, "a CLI connection observed terminal activity");
     notes.line("cli_connection_saw_no_terminal_activity");
+}
+
+#[tokio::test]
+async fn hook_is_silent_and_bounded_when_the_daemon_stalls_during_hello() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let ctl = Ctl::new(&tmp.path().join("socket"));
+    let listener = tokio::net::UnixListener::bind(&ctl.socket).unwrap();
+    let hook = tokio::task::spawn_blocking(move || {
+        ctl.run(
+            &["hook", "--state", "waiting"],
+            &[("FORGE_SESSION_ID", &domain::SessionId::new().to_string())],
+        )
+    });
+    let (_peer, _) = tokio::time::timeout(DEADLINE, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let ran = tokio::time::timeout(Duration::from_secs(3), hook)
+        .await
+        .expect("hook blocked on the ordinary five-second handshake")
+        .unwrap();
+    assert_eq!(ran.code, 0);
+    assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    assert!(ran.stderr.is_empty(), "{}", ran.stderr);
 }
 
 #[test]
