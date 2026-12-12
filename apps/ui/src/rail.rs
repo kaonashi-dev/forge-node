@@ -395,12 +395,6 @@ pub fn needs_you(sessions: &[Session]) -> Vec<&Session> {
     out
 }
 
-/// How long a session has waited, shortened.
-#[must_use]
-pub fn waited(session: &Session, now: &domain::Timestamp) -> String {
-    waited_since(session.last_activity_at, now)
-}
-
 #[must_use]
 pub fn waited_since(since: domain::Timestamp, now: &domain::Timestamp) -> String {
     let secs = (now.0 - since.0).whole_seconds().max(0);
@@ -635,7 +629,10 @@ mod tests {
         assert_eq!(waiting[0].id, sessions[at].id);
         let mut late = sessions[at].clone();
         late.last_activity_at = domain::Timestamp::now();
-        assert_eq!(waited(&late, &domain::Timestamp::now()), "now");
+        assert_eq!(
+            waited_since(late.last_activity_at, &domain::Timestamp::now()),
+            "now"
+        );
     }
 
     #[test]

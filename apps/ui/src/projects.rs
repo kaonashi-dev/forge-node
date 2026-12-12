@@ -32,9 +32,57 @@ pub struct Projects {
     pub shares: crate::project_ops::ShareReads,
     pub actions: Option<crate::actions_editor::Editor>,
     pub rail: Rail,
+    waiting: Vec<WaitingAgent>,
+    return_diff: Option<DiffOrigin>,
+}
+
+struct WaitingAgent {
+    id: SessionId,
+    title: String,
+    location: String,
+    since: domain::Timestamp,
+}
+
+struct DiffOrigin {
+    workspace: WorkspaceId,
+    path: Option<String>,
+    agent: SessionId,
 }
 
 impl Projects {
+    pub fn sync_attention(
+        &mut self,
+        store: &client::Store,
+        workspaces: &[crate::app::WorkspaceChoice],
+    ) {
+        if self.return_diff.as_ref().is_some_and(|origin| {
+            !workspaces.iter().any(|w| w.id == origin.workspace)
+                || !store
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == origin.agent)
+        }) {
+            self.return_diff = None;
+        }
+        self.waiting.clear();
+        let waiting = crate::rail::needs_you(&store.sessions);
+        if waiting.is_empty() {
+            return;
+        }
+        let places: std::collections::HashMap<_, _> =
+            workspaces.iter().map(|w| (w.id, &w.location)).collect();
+        self.waiting.extend(waiting.into_iter().map(|session| {
+            WaitingAgent {
+                id: session.id,
+                title: crate::session_label::session_title(session),
+                location: places
+                    .get(&session.workspace_id)
+                    .map_or_else(String::new, |name| (*name).clone()),
+                since: session.last_activity_at,
+            }
+        }));
+    }
+
     /// Whether a field in one of these dialogs has the keyboard.
     #[must_use]
     pub fn field_focused(&self) -> bool {
@@ -358,52 +406,125 @@ fn wants_you(s: &AppState, workspace: WorkspaceId) -> bool {
     })
 }
 
-fn needs_you_block(s: &AppState, k: &Kit) -> Option<El> {
+fn visit_agent(s: &mut AppState, agent: SessionId) {
+    if !s.projects.waiting.iter().any(|item| item.id == agent) {
+        return;
+    }
+    if s.workbench.mode == CenterMode::Changes {
+        let changes = &s.workbench.changes;
+        s.projects.return_diff = s.workbench.workspace.map(|workspace| DiffOrigin {
+            workspace,
+            agent,
+            path: changes
+                .selected
+                .and_then(|i| changes.files.get(i))
+                .map(|file| file.path.clone()),
+        });
+    } else if let Some(origin) = &mut s.projects.return_diff {
+        origin.agent = agent;
+    }
+    s.focus_session(agent);
+}
+
+pub fn back_to_diff(s: &AppState, k: &Kit, agent: SessionId) -> Option<El> {
+    let origin = s
+        .projects
+        .return_diff
+        .as_ref()
+        .filter(|origin| origin.agent == agent)?;
+    let label = origin.path.as_deref().map_or_else(
+        || "Back to changes".to_string(),
+        |path| format!("Back to {path}"),
+    );
+    Some(
+        k.interactive(
+            row()
+                .key("agent-back-to-diff")
+                .role("button")
+                .label(label.clone())
+                .px(ds::SPACE_3)
+                .h(s.chrome_metrics().row)
+                .center_y()
+                .gap(ds::SPACE_2)
+                .radius(k.radius.md)
+                .max_w(200.0)
+                .min_w(0.0)
+                .shrink()
+                .child(rune::icon(&crate::glyphs::ARROW_LEFT, ds::ICON_SMALL).color(k.c.icon_muted))
+                .child(
+                    text(label)
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .min_w(0.0),
+                ),
+        )
+        .on_press(|s: &mut AppState| return_to_diff(s)),
+    )
+}
+
+fn return_to_diff(s: &mut AppState) {
+    let Some(origin) = s.projects.return_diff.take() else {
+        return;
+    };
+    s.inspect(origin.workspace, CenterMode::Changes);
+    if let Some(path) = origin.path {
+        let changes = &s.workbench.changes;
+        if !changes
+            .selected
+            .and_then(|i| changes.files.get(i))
+            .is_some_and(|file| file.path == path)
+        {
+            s.workbench.reveal_change(path, 1);
+        }
+    }
+}
+
+pub fn needs_you_block(s: &AppState, k: &Kit) -> Option<El> {
     let store = s.store.as_ref()?;
-    let waiting = crate::rail::needs_you(&store.sessions);
+    let waiting = &s.projects.waiting;
     if waiting.is_empty() && s.spec_waiting.is_empty() {
         return None;
     }
     let now = domain::Timestamp::now();
     let roles = crate::theme::roles(k);
-    let mut block = col()
+    let block = col()
         .key("needs-you")
         .role("region")
         .label("Needs you")
         .w_full()
-        .gap(crate::ds::SPACE_2);
+        .gap(ds::SPACE_2)
+        .child(ds::section_header(
+            k,
+            "Needs you",
+            Some(waiting.len() + s.spec_waiting.len()),
+            None,
+        ));
+    let mut list = col()
+        .key("waiting-list")
+        .w_full()
+        .gap(ds::SPACE_1)
+        .max_h(4.0 * s.chrome_metrics().row)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
     for session in waiting {
         let id = session.id;
-        let place = store
-            .workspaces
-            .iter()
-            .find(|w| w.id == session.workspace_id)
-            .and_then(|w| {
-                store
-                    .projects
-                    .iter()
-                    .find(|p| p.id == w.project_id)
-                    .map(|p| p.name.clone())
-                    .or_else(|| w.branch.clone())
-            })
-            .unwrap_or_default();
-        let title = s.rows.iter().find(|row| row.id == id).map_or_else(
-            || crate::session_label::session_title(session),
-            |row| row.title.clone(),
-        );
-        let waited = crate::rail::waited(session, &now);
-        block = block.child(
+        let place = &session.location;
+        let title = &session.title;
+        let waited = crate::rail::waited_since(session.since, &now);
+        list = list.child(
             col()
                 .key(format!("needs-you-{id}"))
                 .role("button")
-                .label(format!("{title}, waiting on you for {waited}"))
+                .label(format!("{title}, {place}, waiting on you for {waited}"))
                 .w_full()
                 .px(8.0)
-                .py(6.0)
+                .py(ds::SPACE_2)
                 .radius(k.radius.md)
                 .fill(roles.needs_you.soft)
                 .hover(k.c.hover)
-                .on_press(move |s: &mut AppState| s.focus_session(id))
+                .on_press(move |s: &mut AppState| visit_agent(s, id))
                 .child(
                     row()
                         .gap(crate::ds::SPACE_3)
@@ -413,7 +534,7 @@ fn needs_you_block(s: &AppState, k: &Kit) -> Option<El> {
                                 .color(roles.needs_you.solid),
                         )
                         .child(
-                            text(title)
+                            text(title.clone())
                                 .font(k.ty.small_medium)
                                 .color(k.c.text_base)
                                 .truncate()
@@ -423,9 +544,9 @@ fn needs_you_block(s: &AppState, k: &Kit) -> Option<El> {
                         .child(text(waited).font(k.ty.text_xsmall).color(k.c.text_faint)),
                 )
                 .child(
-                    text(format!("{place} · waiting on you"))
+                    text(place.clone())
                         .font(k.ty.text_xsmall)
-                        .color(k.c.text_faint)
+                        .color(k.c.text_muted)
                         .truncate(),
                 ),
         );
@@ -435,9 +556,9 @@ fn needs_you_block(s: &AppState, k: &Kit) -> Option<El> {
         .iter()
         .filter_map(|id| store.spec_runs.iter().find(|run| run.id == *id))
     {
-        block = block.child(spec_run_row(k, &roles, run, &now));
+        list = list.child(spec_run_row(k, &roles, run, &now));
     }
-    Some(block)
+    Some(block.child(list))
 }
 
 fn spec_run_row(
@@ -750,16 +871,12 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .build(k),
         );
     }
-    let mut column = col()
+    col()
         .key("projects")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .gap(ds::SPACE_4);
-    if let Some(block) = needs_you_block(s, k) {
-        column = column.child(block);
-    }
-    column
+        .gap(ds::SPACE_4)
         .child(
             ds::section_header(k, "Projects", Some(store.projects.len()), Some(add))
                 .key("projects-bar"),
