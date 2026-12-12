@@ -12,10 +12,10 @@ pub enum TabShape {
     Titled,
     /// Glyph alone at `width` until chosen, then glyph and title: a view
     /// switcher whose names would not fit side by side.
-    IconUntilChosen { width: f32 },
-    /// Glyph alone, chosen or not, sharing the bar's width equally: a
-    /// switcher too narrow for even the chosen name.
-    Icon,
+    IconUntilChosen {
+        width: f32,
+    },
+    Label(&'static str),
 }
 
 /// A tab: kind glyph, title, and a close button on the chosen one. The same
@@ -96,7 +96,7 @@ impl Tab {
         let titled = match self.shape {
             TabShape::Titled => true,
             TabShape::IconUntilChosen { .. } => self.chosen,
-            TabShape::Icon => false,
+            TabShape::Label(_) => false,
         };
         let glyph = if self.chosen {
             crate::glyphs::chosen(self.glyph)
@@ -117,14 +117,31 @@ impl Tab {
             .h(self.height)
             .gap(SPACE_3)
             .radius(k.radius.md)
-            .center_y()
-            .child(icon(glyph, glyph_size).color(ink));
+            .center_y();
+        if !matches!(self.shape, TabShape::Label(_)) {
+            tab = tab.child(icon(glyph, glyph_size).color(ink));
+        }
         tab = match self.shape {
             TabShape::IconUntilChosen { width } if !self.chosen => tab.w(width).justify_center(),
             TabShape::IconUntilChosen { .. } => {
                 tab.grow(1.0).min_w(0.0).justify_center().px(SPACE_4)
             }
-            TabShape::Icon => tab.grow(1.0).min_w(0.0).justify_center(),
+            TabShape::Label(label) => tab.w(0.0).grow(1.0).min_w(0.0).justify_center().child(
+                text(label)
+                    .font(if self.chosen {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if self.chosen {
+                        k.c.text_strong
+                    } else {
+                        k.c.text_muted
+                    })
+                    .min_w(0.0)
+                    .truncate()
+                    .a11y_hidden(),
+            ),
             TabShape::Titled => {
                 tab.pl(SPACE_4 + SPACE_1)
                     .pr(if self.close.is_some() && self.chosen {

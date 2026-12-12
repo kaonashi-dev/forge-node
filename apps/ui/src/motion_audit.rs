@@ -92,14 +92,39 @@ fn agent_waits(panel: Panel) -> Recording {
         first_agent(store).activity.state = domain::ActivityState::Waiting;
     });
     r.play(1.0);
-    if panel == Panel::Projects {
-        assert!(r.rt.find("needs-you").is_some(), "the agent is pinned");
-    }
+    assert!(r.rt.find("needs-you").is_some(), "the agent is pinned");
     edit_store(&mut r.rt, |store| {
         first_agent(store).activity.state = domain::ActivityState::Working;
     });
     r.play(1.0);
     r.rec
+}
+
+#[test]
+fn visiting_a_waiting_agent_from_git_keeps_the_question_and_a_way_back() {
+    let mut r = app_in(Panel::Git);
+    edit_store(&mut r.rt, |store| {
+        first_agent(store).activity.state = domain::ActivityState::Waiting;
+    });
+    r.rt.update(|s, _| s.show_mode(CenterMode::Changes));
+    r.play(1.0);
+    let workspace = r.rt.state.workbench.workspace;
+    let agent = first_agent(r.rt.state.store.as_mut().expect("store")).id;
+    let key = format!("needs-you-{agent}");
+    Run::tap(&mut r.rt, &key);
+    r.play(1.0);
+    assert_eq!(r.rt.state.workbench.mode, CenterMode::Session);
+    assert_eq!(r.rt.state.active, Some(agent));
+    assert!(r.rt.find(&key).is_some());
+    edit_store(&mut r.rt, |store| {
+        first_agent(store).activity.state = domain::ActivityState::Working;
+    });
+    r.play(1.0);
+    assert!(r.rt.find(&key).is_none());
+    Run::tap(&mut r.rt, "agent-back-to-diff");
+    r.play(1.0);
+    assert_eq!(r.rt.state.workbench.mode, CenterMode::Changes);
+    assert_eq!(r.rt.state.workbench.workspace, workspace);
 }
 
 fn session_added_and_removed() -> Recording {

@@ -111,6 +111,7 @@ pub fn closes_session(mode: CenterMode) -> bool {
 #[derive(Clone, Debug)]
 pub struct WorkspaceChoice {
     pub id: WorkspaceId,
+    pub location: String,
 }
 
 #[derive(Clone, Debug)]
@@ -233,8 +234,6 @@ pub struct AppState {
     pub switch_started: Cell<Option<Instant>>,
     pub switch_ms: Cell<Option<f64>>,
     pub view_ms: Cell<Option<f64>>,
-    /// The sidebar's chosen view name, measured, by view and type.
-    pub view_title_width: Cell<Option<(crate::chrome::TitleKey, f32)>>,
     /// How far a pane header starts from the window's edge while the sidebar
     /// is collapsed and the header shares the title row with the lights.
     pub title_clear: Cell<f32>,
@@ -335,7 +334,6 @@ impl AppState {
             switch_started: Cell::new(None),
             switch_ms: Cell::new(None),
             view_ms: Cell::new(None),
-            view_title_width: Cell::new(None),
             title_clear: Cell::new(0.0),
             page_swipe: None,
             sidebar_swipe: None,
@@ -437,11 +435,30 @@ impl AppState {
                 }
             })
             .collect();
+        let names: HashMap<_, _> = store
+            .projects
+            .iter()
+            .map(|p| (p.id, p.name.as_str()))
+            .collect();
         self.workspaces = store
             .workspaces
             .iter()
-            .map(|workspace| WorkspaceChoice { id: workspace.id })
+            .map(|workspace| {
+                let checkout = workspace
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| workspace.label());
+                let location = match names.get(&workspace.project_id) {
+                    Some(&project) if project != checkout => format!("{project} / {checkout}"),
+                    _ => checkout,
+                };
+                WorkspaceChoice {
+                    id: workspace.id,
+                    location,
+                }
+            })
             .collect();
+        self.projects.sync_attention(&store, &self.workspaces);
         self.spec_waiting = crate::rail::spec_runs_waiting(&store.spec_runs);
         if self.terminal.is_fixture() {
             self.fixture_titles

@@ -574,8 +574,11 @@ installed on the machine, so workspace tests are not fully hermetic.
 ## Activity hooks
 
 A provider hook calls `forgectl hook --state working|waiting|question|idle`. The command
-always exits 0, even when the daemon is unreachable, and activity reports do not
-write SQLite, except a spec run's `attention` when its agent starts or stops waiting. Silence does not change activity. `forge-activity.sh` drains
+exits 0 without output even when the daemon is unreachable. It gives the whole
+IPC exchange one second, including connection and handshake, so a stalled daemon
+leaves time for the script's BEL fallback. A timed-out report is never retried.
+Activity reports do not write SQLite, except a spec run's `attention` when its
+agent starts or stops waiting. Silence does not change activity. `forge-activity.sh` drains
 stdin, exits 0 outside Forge, and uses the absolute sibling `forgectl` installed
 by the daemon, falling back to `command -v` only when that executable is absent.
 `waiting` and `question` also attempt BEL, but activity does not depend on `/dev/tty` being
