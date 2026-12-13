@@ -1965,6 +1965,11 @@ impl AppState {
                 self.set_store(*store);
                 self.reconcile_open_pr(std::time::Instant::now());
                 crate::projects::seed(self);
+                self.code_review.seed_closed(
+                    self.store
+                        .as_ref()
+                        .and_then(|store| store.app_state_value(crate::code_review::CLOSED_KEY)),
+                );
                 self.status = LinkStatus::Connected;
                 true
             }

@@ -289,6 +289,8 @@ pub struct CodeReview {
     pub offered: Vec<ReviewerChoice>,
     /// Each checkout's lanes in order, extended when a run of a new lane lands.
     lanes: HashMap<WorkspaceId, Vec<Lane>>,
+    /// Runs closed from the project tree, as `CLOSED_KEY` stores them.
+    closed: HashSet<ReviewId>,
     pub graph: Option<ReviewGraph>,
     pub kb: Option<KbRead>,
     pub kb_open: bool,
@@ -398,6 +400,7 @@ impl Default for CodeReview {
             send_to: HashMap::new(),
             offered: Vec::new(),
             lanes: HashMap::new(),
+            closed: HashSet::new(),
             graph: None,
             kb: None,
             kb_open: false,
@@ -528,7 +531,10 @@ impl CodeReview {
         self.lanes(workspace)
             .iter()
             .filter_map(|lane| {
-                let run = self.latest.get(&(workspace, *lane))?;
+                let run = self
+                    .latest
+                    .get(&(workspace, *lane))
+                    .filter(|run| !self.closed.contains(&run.id))?;
                 let (status, tone) = tree_status(run);
                 let chat = self
                     .chats
@@ -549,10 +555,30 @@ impl CodeReview {
             .collect()
     }
 
-    /// Whether `session` is some lane's chat, which the tree hangs under its review.
+    /// Whether `session` is some shown lane's chat, which the tree hangs under
+    /// its review. A closed review's chat is listed as a session of its own.
     #[must_use]
     pub fn is_chat(&self, session: SessionId) -> bool {
-        self.chats.values().any(|chat| chat.session == session)
+        self.chats.iter().any(|(slot, chat)| {
+            chat.session == session
+                && self
+                    .latest
+                    .get(slot)
+                    .is_none_or(|run| !self.closed.contains(&run.id))
+        })
+    }
+
+    /// Reads the closed runs a snapshot's `CLOSED_KEY` carries.
+    pub fn seed_closed(&mut self, raw: Option<&str>) {
+        self.closed = parse_closed(raw).into_iter().collect();
+    }
+
+    /// The tree's own lane's latest run, when it has finished and can be closed.
+    #[must_use]
+    pub fn closable(&self, workspace: WorkspaceId, lane: Lane) -> Option<&ReviewRun> {
+        self.latest
+            .get(&(workspace, lane))
+            .filter(|run| !running(run))
     }
 
     /// Whether pressing start again would send a second review of the same
@@ -721,6 +747,48 @@ pub fn parse_lane_key(key: &str) -> Option<Lane> {
         return Some(Lane::Workspace);
     }
     key.strip_prefix("pr")?.parse().ok().map(Lane::PullRequest)
+}
+
+pub const CLOSED_KEY: &str = "ui.sidebar.closed_reviews";
+/// A closed lane's next run shows again, so the ids of old runs only grow the
+/// list; dropping the oldest at worst brings back a review closed long ago.
+const MAX_CLOSED: usize = 256;
+
+/// Oldest first.
+#[must_use]
+pub fn parse_closed(raw: Option<&str>) -> Vec<ReviewId> {
+    raw.and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| id.parse().ok())
+        .collect()
+}
+
+/// Hides a finished lane's review from the project tree until the lane runs
+/// again, and closes its chat. The run stays in the daemon, never deleted: the
+/// lane's next review reads it as its `previous` to tell what was resolved.
+pub fn close_review(s: &mut AppState, workspace: WorkspaceId, lane: Lane) {
+    let Some(run) = s.code_review.closable(workspace, lane).map(|run| run.id) else {
+        return;
+    };
+    let chat = s
+        .code_review
+        .chats
+        .get(&(workspace, lane))
+        .map(|chat| chat.session)
+        .filter(|session| s.rows.iter().any(|row| row.id == *session));
+    let mut closed = parse_closed(s.pref(CLOSED_KEY));
+    if !closed.contains(&run) {
+        closed.push(run);
+    }
+    closed.drain(..closed.len().saturating_sub(MAX_CLOSED));
+    let ids: Vec<String> = closed.iter().map(ToString::to_string).collect();
+    let payload = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    s.write_pref(CLOSED_KEY, &payload);
+    s.code_review.closed = closed.into_iter().collect();
+    if let Some(chat) = chat {
+        s.request_close(chat);
+    }
 }
 
 /// Shows one lane's review from the project tree.
@@ -6560,6 +6628,64 @@ mod tests {
             "{shown:?}"
         );
         assert!(has(&shown, "review-chat-open"));
+    }
+
+    #[test]
+    fn a_closed_review_leaves_the_tree_with_its_chat_until_its_lane_runs_again() {
+        use crate::connection::Command;
+        let (mut state, workspace) = fixture_state();
+        let rx = connected(&mut state);
+        let pull = |number| ReviewTarget::PullRequest {
+            workspace_id: workspace,
+            number,
+            base: None,
+        };
+        let finished = completed(workspace, pull(7));
+        state.apply_review_run(&finished);
+        let reviewing = run(ReviewId::new(), Some(ReviewStage::Model), false);
+        state.apply_review_run(&ReviewRun {
+            workspace_id: workspace,
+            target: pull(8),
+            ..reviewing
+        });
+        let chat = live_row(&mut state, workspace);
+        state.code_review.chats.insert(
+            (workspace, Lane::PullRequest(7)),
+            ReviewChat {
+                session: chat,
+                run: finished.id,
+            },
+        );
+        let lanes = |state: &AppState| -> Vec<Lane> {
+            state
+                .code_review
+                .tree(workspace, &state.rows)
+                .iter()
+                .map(|review| review.lane)
+                .collect()
+        };
+
+        close_review(&mut state, workspace, Lane::PullRequest(8));
+        assert_eq!(lanes(&state), [Lane::PullRequest(7), Lane::PullRequest(8)]);
+        assert!(rx.try_recv().is_err(), "a running review is not closed");
+
+        close_review(&mut state, workspace, Lane::PullRequest(7));
+        assert_eq!(lanes(&state), [Lane::PullRequest(8)]);
+        assert!(!state.code_review.is_chat(chat));
+        assert_eq!(state.confirm_close, Some(chat), "the live chat asks first");
+        let stored = match rx.try_recv() {
+            Ok(Command::SetAppState { key, value }) if key == CLOSED_KEY => value,
+            other => panic!("expected the closed runs, got {other:?}"),
+        };
+        assert_eq!(parse_closed(Some(&stored)), [finished.id]);
+
+        state.code_review.seed_closed(None);
+        assert_eq!(lanes(&state).len(), 2);
+        state.code_review.seed_closed(Some(&stored));
+        assert_eq!(lanes(&state), [Lane::PullRequest(8)]);
+
+        state.apply_review_run(&completed(workspace, pull(7)));
+        assert_eq!(lanes(&state), [Lane::PullRequest(7), Lane::PullRequest(8)]);
     }
 
     #[test]

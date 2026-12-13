@@ -44,6 +44,8 @@ pub enum Target {
     Editor(SessionId),
     /// One recorded agent run in the History panel, by store position.
     HistoryRun(usize),
+    /// A lane's review row in the rail.
+    Review(WorkspaceId, crate::code_review::Lane),
 }
 
 /// A menu that drops from a button rather than opening at a pointer. The
@@ -231,6 +233,7 @@ pub enum Act {
     ReviewWorkspace(WorkspaceId),
     ContinueExternal(usize),
     DeleteExternal(usize),
+    CloseReview(WorkspaceId, crate::code_review::Lane),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +340,7 @@ pub fn items(s: &AppState, target: &Target) -> Vec<Entry> {
         Target::Group(group) => group_items(*group),
         Target::Editor(session) => editor_pane_items(s, *session),
         Target::HistoryRun(at) => history_items(s, *at),
+        Target::Review(workspace, lane) => review_items(s, *workspace, *lane),
     }
 }
 
@@ -916,6 +920,20 @@ fn session_items(s: &AppState, session_id: SessionId) -> Vec<Entry> {
             item("Restart", Glyph::Plus, Act::Restart(session_id))
         },
         item("Close", Glyph::Trash, Act::Close(session_id)).danger(),
+    ]
+}
+
+/// A review row's menu. A running review is cancelled from the Review view.
+fn review_items(
+    s: &AppState,
+    workspace: WorkspaceId,
+    lane: crate::code_review::Lane,
+) -> Vec<Entry> {
+    let closable = s.code_review.closable(workspace, lane).is_some();
+    vec![
+        item("Close", Glyph::Close, Act::CloseReview(workspace, lane))
+            .enabled(closable)
+            .detail((!closable).then(|| "Still reviewing".to_string())),
     ]
 }
 
@@ -1642,6 +1660,7 @@ pub fn run(s: &mut AppState, act: Act, tx: &mut Tx) {
         Act::SendContext(session) => crate::agent_ops::open_send_context(s, session),
         Act::SessionChanges(session) => crate::session_changes::toggle(s, session),
         Act::ReviewWorkspace(workspace) => crate::code_review::open(s, workspace),
+        Act::CloseReview(workspace, lane) => crate::code_review::close_review(s, workspace, lane),
         Act::ContinueExternal(at) => s.resume_run(at),
         Act::DeleteExternal(at) => s.request_delete(at),
     }

@@ -1149,6 +1149,9 @@ fn review_row(
         select_row(s, select.clone());
         crate::code_review::open_lane(s, workspace, lane);
     })
+    .on_secondary_press(move |s: &mut AppState, point, _| {
+        crate::menus::open(s, crate::menus::Target::Review(workspace, lane), point);
+    })
     .focusable(true)
     .no_focus_ring()
     .on_key(rail_key);
