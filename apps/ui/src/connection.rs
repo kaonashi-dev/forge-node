@@ -393,6 +393,10 @@ pub enum Command {
         path: String,
         line: u32,
     },
+    RevealEditor {
+        session_id: SessionId,
+        line: u32,
+    },
     /// A project, share, worktree or action request; see `project_ops`.
     Project(crate::project_ops::Op),
     /// `forge-daemon migrate-home`, on the worker because it stops the daemon.
@@ -824,6 +828,10 @@ impl ConnectionHandle {
             path,
             line,
         })
+    }
+
+    pub fn reveal_editor(&self, session_id: SessionId, line: u32) -> Result<(), String> {
+        self.send(Command::RevealEditor { session_id, line })
     }
 
     pub fn watch_files(
@@ -2666,7 +2674,8 @@ fn handle_fixture_command(
         | Command::CopyPath { .. }
         | Command::DeletePath { .. }
         | Command::WatchFiles { .. }
-        | Command::OpenEditorAt { .. } => {}
+        | Command::OpenEditorAt { .. }
+        | Command::RevealEditor { .. } => {}
         Command::RefreshSnapshot | Command::ForceReconnect | Command::Shutdown => {}
         Command::Project(op) => {
             let result = match &op {
@@ -4927,6 +4936,21 @@ fn handle_live_command(
                 result,
             }]);
         }
+        Command::RevealEditor { session_id, line } => {
+            metrics.note_socket_op();
+            let result = client
+                .reveal_in_editor_session(session_id, line, None)
+                .map(|()| format!("revealed line {line}"))
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "RevealInEditorSession",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
         Command::OpenEditorAt {
             workspace_id,
             path,
@@ -5325,6 +5349,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::Shutdown => "Shutdown",
         Command::WatchFiles { .. } => "WatchFiles",
         Command::OpenEditorAt { .. } => "CreateEditorSession",
+        Command::RevealEditor { .. } => "RevealInEditorSession",
         Command::Project(op) => op.label(),
         Command::SplitShell { .. } => "SplitShell",
         Command::AttachSplit { .. } => "AttachTerminal",

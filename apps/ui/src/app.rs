@@ -400,6 +400,7 @@ impl AppState {
         let mut sessions: Vec<&domain::Session> = store
             .sessions
             .iter()
+            .filter(|session| session.kind != SessionKind::Editor || session.state.is_active())
             .filter(|session| {
                 !session.background || session.activity.state == ActivityState::Waiting
             })

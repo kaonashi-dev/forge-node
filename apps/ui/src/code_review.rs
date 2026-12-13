@@ -3868,10 +3868,7 @@ impl AppState {
             self.code_review.reveal = Some((path, line));
             return;
         }
-        if let Some(connection) = &self.connection {
-            let _ = connection.open_editor_at(workspace, path, line);
-        }
-        self.workbench.show(CenterMode::Session);
+        self.open_source(workspace, &path, Some(line));
     }
 
     pub fn step_finding(&mut self, forward: bool) {

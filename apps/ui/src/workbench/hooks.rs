@@ -35,6 +35,34 @@ impl AppState {
         if rendered == Some(super::PreviewKind::Image) {
             return;
         }
+        self.open_source(workspace, path, line);
+    }
+
+    pub(crate) fn open_source(
+        &mut self,
+        workspace: domain::WorkspaceId,
+        path: &str,
+        line: Option<u32>,
+    ) {
+        if let Some(session) = self.store.as_ref().and_then(|store| {
+            store.sessions.iter().find(|session| {
+                session.kind == domain::SessionKind::Editor
+                    && session.workspace_id == workspace
+                    && session.state.is_active()
+                    && !self.pending_close.contains(&session.id)
+                    && session
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| !editor.read_only && editor.path == path)
+            })
+        }) {
+            let id = session.id;
+            if let (Some(line), Some(connection)) = (line, &self.connection) {
+                let _ = connection.reveal_editor(id, line);
+            }
+            self.focus_session(id);
+            return;
+        }
         let Some(connection) = &self.connection else {
             return;
         };
@@ -152,10 +180,8 @@ impl AppState {
         }) else {
             return;
         };
-        if let (Some(connection), Some(workspace)) = (&self.connection, self.workbench.workspace)
-            && connection.open_editor(workspace, path).is_ok()
-        {
-            self.workbench.show(CenterMode::Session);
+        if let Some(workspace) = self.workbench.workspace {
+            self.open_source(workspace, &path, None);
         }
     }
 
