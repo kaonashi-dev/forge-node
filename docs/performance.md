@@ -275,7 +275,7 @@ only in a tooltip.
 
 **Rule.** If the output is a pure function of `(store, a bit of UI state)`,
 memoize it against the thing that changes. Hoist `Timestamp::now()` out of row
-loops — `rail::waited` takes `now` as a parameter, so the waiting list in
+loops — `rail::waited_since` takes `now` as a parameter, so the waiting list in
 `projects.rs` renders every row from one instant; that is the pattern.
 
 Build a menu's entries only for the menu that is open (`menus::items` runs for

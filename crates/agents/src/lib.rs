@@ -13,6 +13,7 @@ pub mod history;
 mod jsonl;
 pub mod launch_options;
 pub mod mcp;
+pub mod printed_review;
 pub mod registry;
 pub mod usage;
 

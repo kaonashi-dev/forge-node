@@ -183,10 +183,10 @@ timeout_secs = 0                # 0 = the built-in 30 s budget
 
 [review]
 # Forge Review's reviewer: a read-only agent session. Only a provider that
-# declares structured review is accepted (today, claude).
+# declares structured review is accepted (claude, opencode or cursor).
 provider = "claude"             # forgectl review start --provider overrides it
 timeout_secs = 900              # a run with no answer by then fails
-# The reviewer's model and effort; unset uses the provider's own default.
+# These defaults apply only to the provider named above.
 # A run's --model / --effort overrides them; an effort the provider does not
 # list refuses the run.
 # model = "opus"

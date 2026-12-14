@@ -445,7 +445,7 @@ impl App {
                 Ok(())
             }
             Command::Hook { state, source } => {
-                let _ = self.hook(&state, source.as_deref());
+                self.hook(&state, source);
                 Ok(())
             }
             Command::Review(review::ReviewCmd::Graph {
@@ -1600,30 +1600,37 @@ impl App {
         }
     }
 
-    fn hook(&self, state: &str, source: Option<&str>) -> Result<(), u8> {
+    fn hook(&self, state: &str, source: Option<String>) {
         let Some(session) = env_session() else {
-            return Ok(());
+            return;
         };
         let (state, question) = match state {
             "working" => (domain::ActivityState::Working, false),
             "waiting" => (domain::ActivityState::Waiting, false),
             "question" => (domain::ActivityState::Waiting, true),
             "idle" => (domain::ActivityState::Idle, false),
-            _ => return Ok(()),
+            _ => return,
         };
-        let Ok(client) = self.connect() else {
-            return Ok(());
+        let report = Request::ReportAgentActivity {
+            session_id: session,
+            state,
+            source: source.unwrap_or_else(|| "hook".into()),
+            question,
         };
-        let _ = client.request_timeout(
-            Request::ReportAgentActivity {
-                session_id: session,
-                state,
-                source: source.unwrap_or("hook").into(),
-                question,
-            },
-            Duration::from_secs(1),
-        );
-        Ok(())
+        // request_timeout excludes connect, Hello and writes. This CLI-only command
+        // exits at the deadline even if the worker is stuck in one of those calls.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let app = self.clone();
+        let (done, wait) = flume::bounded(1);
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Some(client) = app.try_connect() {
+                if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                    let _ = client.request_timeout(report, left);
+                }
+            }
+            let _ = done.send(());
+        });
+        let _ = wait.recv_deadline(deadline);
     }
 
     fn with_client(&self, body: impl FnOnce(&Client) -> Result<(), u8>) -> Result<(), u8> {

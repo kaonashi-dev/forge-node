@@ -48,13 +48,14 @@ because Rune needs edition 2024. `scripts/dev check` runs both gates.
 The sidebar holds the traffic lights, the view switcher (Projects, Files,
 History, Pull Requests, Git, Processes), the active view and Settings. Its
 open/width/view state lives in `ui.sidebar.open`, `ui.sidebar.width` and
-`ui.sidebar.view`. Projects stays mounted while another view is up. Sessions
-waiting on the user are pinned above the tree; with another view open a
-"N waiting" pill names them.
+`ui.sidebar.view`. The six labels keep the same positions in two rows.
+**Needs you** sits above the selected view only while agents or spec gates
+need attention. The list scrolls independently. Agent rows show their checkout
+and how long they have waited. Opening a row does not answer the agent.
+When opened from Changes, the agent header offers a return to that checkout
+and selected file, if still present in the diff.
 
-The card strip carries the session tabs, the new-session `+` and the session's
-actions. A slim bar under it says where the card is and what the working tree
-looks like. Settings replace the sidebar's content with their sections and show
+Each terminal header names the session and checkout. Settings replace the sidebar's content with their sections and show
 the page in the card; Esc twice returns.
 
 ## Files and workbench

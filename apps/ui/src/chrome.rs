@@ -2,16 +2,13 @@
 //! the right, the window's drag band), the sidebar's view switcher, and its
 //! footer.
 
-use rune::{El, Icon, el, row, text};
+use rune::{El, Icon, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::app::{AppState, LinkStatus};
 use crate::ds::{self, IconButtonSize, Tab, TabShape, Tone};
 use crate::glyphs;
 use crate::workbench::{CenterMode, Panel};
-
-/// A view the switcher is not showing, drawn as its glyph alone.
-const VIEW_TAB_W: f32 = 34.0;
 
 /// The sidebar's views, in order: panel, name, element key, glyph.
 pub const VIEWS: [(Panel, &str, &str, &Icon); 6] = [
@@ -141,73 +138,36 @@ pub fn jump_to(s: &AppState, k: &Kit) -> El {
     field
 }
 
-/// The sidebar's view switcher: the chosen view by glyph and name, the others
-/// by glyph alone so six fit across the sidebar.
 pub fn views(s: &AppState, k: &Kit) -> El {
     let roles = crate::theme::roles(k);
-    let mut bar = row()
+    let height = s.chrome_metrics().row;
+    let mut bar = col()
         .key("sidebar-views")
         .role("tablist")
         .label("Sidebar views")
         .w_full()
         .gap(ds::SPACE_1)
-        .padding(ds::SPACE_1)
-        .radius(k.radius.lg)
-        .fill(roles.surface);
-    let title = chosen_title_width(s, k.ty.ui_medium);
-    let shape = view_tab_shape(s.sidebar.width(), s.chrome_metrics().sidebar_pad[0], title);
-    for (panel, label, key, glyph) in VIEWS {
-        let shown = s.workbench.panel == panel;
-        bar = bar.child(
-            Tab::new(key, label, glyph)
-                .shape(shape)
-                .height(s.chrome_metrics().tab)
-                .chosen(shown)
-                .build(k, &roles)
-                .on_press(move |s: &mut AppState| s.show_panel(panel)),
-        );
+        .padding(ds::SPACE_1);
+    for views in VIEWS.chunks(3) {
+        let mut line = row().w_full().gap(ds::SPACE_1);
+        for &(panel, label, key, glyph) in views {
+            let short = if panel == Panel::PullRequests {
+                "PRs"
+            } else {
+                label
+            };
+            line = line.child(
+                Tab::new(key, label, glyph)
+                    .shape(TabShape::Label(short))
+                    .height(height)
+                    .chosen(s.workbench.panel == panel)
+                    .build(k, &roles)
+                    .on_press(move |s: &mut AppState| s.show_panel(panel)),
+            );
+        }
+        bar = bar.child(line);
     }
     bar
-}
-
-/// The view and the type size and weight its name was measured in.
-pub type TitleKey = (Panel, u32, u32);
-
-/// The chosen view's name in points, measured again only when the view or
-/// the type it is set in changes.
-fn chosen_title_width(s: &AppState, style: rune::TextStyle) -> f32 {
-    let key = (
-        s.workbench.panel,
-        style.size.to_bits(),
-        style.weight.to_bits(),
-    );
-    if let Some((held, width)) = s.view_title_width.get()
-        && held == key
-    {
-        return width;
-    }
-    let width = VIEWS
-        .iter()
-        .find(|(panel, ..)| *panel == key.0)
-        .map_or(0.0, |(_, label, ..)| {
-            rune::text::measure(label, &[], style, None).0
-        });
-    s.view_title_width.set(Some((key, width)));
-    width
-}
-
-/// The chosen view keeps its name only while the name fits whole beside the
-/// other glyphs; under that every view is a glyph, never an ellipsis.
-#[must_use]
-pub fn view_tab_shape(sidebar: f32, pad_x: f32, title: f32) -> TabShape {
-    let others = (VIEWS.len() - 1) as f32;
-    let room = sidebar - 2.0 * pad_x - 2.0 * ds::SPACE_1 - others * (VIEW_TAB_W + ds::SPACE_1);
-    let needed = ds::ICON_ROW + ds::SPACE_3 + 2.0 * ds::SPACE_4 + title;
-    if room >= needed {
-        TabShape::IconUntilChosen { width: VIEW_TAB_W }
-    } else {
-        TabShape::Icon
-    }
 }
 
 /// What the foot says about the daemon, and in which tone; nothing while
@@ -353,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn the_foot_names_only_a_troubled_daemon_and_the_switcher_only_the_chosen_view() {
+    fn the_foot_names_only_a_troubled_daemon_and_views_keep_their_order() {
         let mut rt = runtime();
         rt.state.debug = false;
         rt.invalidate();
@@ -491,13 +451,17 @@ mod tests {
     }
 
     #[test]
-    fn the_chosen_view_drops_its_name_rather_than_cut_it() {
-        let title = 90.0;
-        assert_eq!(view_tab_shape(260.0, 18.0, title), TabShape::Icon);
-        assert_eq!(
-            view_tab_shape(400.0, 18.0, title),
-            TabShape::IconUntilChosen { width: VIEW_TAB_W }
-        );
+    fn sidebar_targets_stay_put_when_the_longest_view_is_selected() {
+        let mut rt = runtime();
+        let positions = |rt: &Runtime<AppState>| {
+            VIEWS.map(|(_, _, key, _)| rt.find(key).expect("visible view"))
+        };
+        let before = positions(&rt);
+        assert!(before[2].1 < before[3].1);
+        rt.state.show_panel(Panel::Processes);
+        rt.invalidate();
+        rt.frame(0.2);
+        assert_eq!(positions(&rt), before);
     }
 
     #[test]

@@ -735,7 +735,7 @@ knowledge base's size.
 
 | Key | Default | Effect |
 |-----|---------|--------|
-| `provider` | `claude` | must declare structured review; only Claude Code does today |
+| `provider` | `claude` | structured reviewer: `claude`, `opencode` or `cursor` |
 | `timeout_secs` | `900` | a run with no answer by then fails and its session is stopped; capped at 24 h |
 | `model`, `effort` | unset | the provider's own default; a run may override both |
 | `instructions` | empty | added before every repository's `prompt.md`; over 4 096 bytes is ignored with a note |
@@ -749,11 +749,18 @@ knowledge base's size.
 | `sandbox_env_whitelist` | `["PATH", "HOME"]` | variables copied into a sandbox check's environment; `FORGE_*` is dropped |
 | `sandbox_write_paths` | the tool caches (`~/.cargo`, `~/.rustup`, `~/.bun`, `~/.npm`, `~/Library/Caches`) | writable to a sandbox check besides the run, its cache and `$TMPDIR`; `~` is the home, a missing path is dropped |
 
-A reviewer is a `read_only` launch with the structured-review flag, which runs
-outside the provider's own read-only mode: its prompt forbids writes. Claude gets `--session-id` with a UUID Forge minted (so
-the transcript is findable) and `--add-dir` for the pack. A run may name one of the provider's profiles (`StartReview::profile_id`; the review sentence's agent picker lists each account): every reviewer runs as it, the answer is read from that account's transcripts, the run notes `reviewer: claude · <profile>`, and the fix loop's next review keeps it. A provider without that
-capability is refused, never downgraded to one that can write —
-[agents.md](./agents.md). Every key with its default:
+The reviewer picker lists installed structured reviewers enabled in Settings → Agents
+and their enabled profiles. All reviewers in a run share the selected account.
+The configured model and effort apply only to the configured provider.
+
+Every structured review is `read_only` in Forge and its prompt forbids writes.
+Claude Code uses `--session-id` and `--add-dir` for a named transcript and the pack.
+OpenCode uses `run --standalone --agent plan` with the pack and any specialist
+slice attached as files. Cursor uses `--print --mode ask` with the pack directory.
+The two one-shot CLIs return JSON to a private file per reviewer (8 MiB cap).
+Forge reads only assistant text after successful exit and validates it with
+the same review schema. Review chat is an independent interactive launch.
+Every key with its default:
 [config.example.toml](./config.example.toml).
 
 ## Clients

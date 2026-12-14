@@ -174,6 +174,7 @@ impl Harness {
 
         let d = daemon.clone();
         let sock = self.socket.clone();
+        let (ready, listening) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -182,18 +183,18 @@ impl Harness {
             rt.block_on(async move {
                 // Bind inside the runtime so tokio's UnixListener has a reactor.
                 let listener = daemon::server::bind(&sock).expect("bind");
-                daemon::server::serve(d, listener, sock.clone()).await;
+                ready.send(()).expect("signal test daemon readiness");
+                daemon::server::serve(d, listener, sock).await;
             });
         });
 
-        let socket = self.socket.clone();
-        assert!(
-            poll_until(Duration::from_secs(10), || socket.exists()),
-            "the daemon should bind its socket"
-        );
+        // The socket path can exist before listen(2) accepts connections.
+        listening
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the test daemon should be listening");
         TestDaemon {
             daemon,
-            socket,
+            socket: self.socket.clone(),
             _thread: thread,
         }
     }

@@ -233,7 +233,7 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
             .gap(10.0)
             .child(
                 col()
-                    .key("sidebar-panel")
+                    .key("settings-sidebar-panel")
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
@@ -259,6 +259,7 @@ fn sidebar(s: &AppState, k: &Kit) -> El {
         .gap(10.0)
         .child(crate::chrome::jump_to(s, k))
         .child(crate::chrome::views(s, k))
+        .children(crate::projects::needs_you_block(s, k))
         .child(
             col()
                 .key("sidebar-panel")
@@ -610,6 +611,23 @@ fn pane_header(s: &AppState, k: &Kit, idx: usize) -> El {
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
+        )
+        .children(session.and_then(|session| {
+            let place = s.workspaces.iter().find(|w| w.id == session.workspace_id)?;
+            Some(
+                text(place.location.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .motion_intent(rune::MotionIntent::CUT)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            )
+        }))
+        .children(
+            session
+                .filter(|_| focused)
+                .and_then(|row| crate::projects::back_to_diff(s, k, row.id)),
         )
         .child(action)
 }

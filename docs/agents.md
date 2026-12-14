@@ -31,7 +31,7 @@ reasons but does not write — the third sibling of `ResumeStyle` and
 name the provider itself uses for the mode, which is what lets a menu say which
 of two different postures the user is picking.
 
-It serves read-only orchestration tasks, Forge Review and `forgectl session
+It serves read-only orchestration tasks, review chat and `forgectl session
 spawn --read-only`. The GUI's pull-request review does not use it: that review
 is kept a read by its prompt (`domain::pr_review::READ_ONLY_RULES`), so every
 agent and profile can run it. `build_launch` appends those flags **after** a profile's own
@@ -42,8 +42,9 @@ that declares none. Refused, never downgraded: a review that can write is not a
 weaker review, it is a different thing.
 
 OpenCode V2's installed interactive command does not expose `--agent plan`.
-Forge therefore refuses read-only OpenCode launches rather than advertising
-flags that do not enforce a read-only posture.
+Forge therefore refuses interactive read-only OpenCode launches. Structured
+[Forge Review](./review.md) uses a separate capability: `opencode run` accepts
+`--agent plan` and prints the answer for Forge to validate.
 
 The daemon remembers which sessions were launched this way (`Inner::read_only`,
 runtime-only like `resumed_from`) and re-applies the flags on a restart. That is
@@ -574,8 +575,11 @@ installed on the machine, so workspace tests are not fully hermetic.
 ## Activity hooks
 
 A provider hook calls `forgectl hook --state working|waiting|question|idle`. The command
-always exits 0, even when the daemon is unreachable, and activity reports do not
-write SQLite, except a spec run's `attention` when its agent starts or stops waiting. Silence does not change activity. `forge-activity.sh` drains
+exits 0 without output even when the daemon is unreachable. It gives the whole
+IPC exchange one second, including connection and handshake, so a stalled daemon
+leaves time for the script's BEL fallback. A timed-out report is never retried.
+Activity reports do not write SQLite, except a spec run's `attention` when its
+agent starts or stops waiting. Silence does not change activity. `forge-activity.sh` drains
 stdin, exits 0 outside Forge, and uses the absolute sibling `forgectl` installed
 by the daemon, falling back to `command -v` only when that executable is absent.
 `waiting` and `question` also attempt BEL, but activity does not depend on `/dev/tty` being

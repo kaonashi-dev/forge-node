@@ -190,24 +190,37 @@ pub fn build_launch_with_config_dir(
     }
     args.extend(req.extra_args.iter().cloned());
     crate::launch_options::append(descriptor, &req.options, &mut args)?;
-    // Read-only flags follow profile/model overrides so a review cannot silently become writable.
-    if req.read_only {
+    if req.read_only && req.structured_review.is_none() {
         let style = descriptor
             .review
             .as_ref()
             .ok_or_else(|| AgentError::ReviewUnsupported(descriptor.id.clone()))?;
-        // A structured review stays read-only inside Forge but runs outside the
-        // provider's read-only mode: its prompt forbids writes instead.
-        if req.structured_review.is_none() {
-            args.extend(style.args.iter().cloned());
-        }
+        args.extend(style.args.iter().cloned());
     }
+    let mut vars = env.vars.clone();
+    upsert(&mut vars, "TERM", "xterm-256color");
+    upsert(&mut vars, "COLORTERM", "truecolor");
+    apply_config_dir(descriptor, &mut vars, config_dir);
     if let Some(review) = &req.structured_review {
         let style = descriptor
             .structured_review
             .as_ref()
             .filter(|_| req.read_only)
             .ok_or_else(|| AgentError::ReviewUnsupported(descriptor.id.clone()))?;
+        if style.prints_answer() {
+            return crate::printed_review::launch(
+                descriptor,
+                req,
+                review,
+                style,
+                SpawnSpec {
+                    program,
+                    args,
+                    cwd: req.cwd.clone(),
+                    env: vars,
+                },
+            );
+        }
         // `--add-dir <directories...>` is variadic: as the last flag it would
         // swallow the positional prompt as a second directory.
         args.extend([
@@ -227,11 +240,6 @@ pub fn build_launch_with_config_dir(
             .ok_or_else(|| AgentError::PromptUnsupported(descriptor.id.clone()))?;
         args.extend(style.args(prompt));
     }
-
-    let mut vars = env.vars.clone();
-    upsert(&mut vars, "TERM", "xterm-256color");
-    upsert(&mut vars, "COLORTERM", "truecolor");
-    apply_config_dir(descriptor, &mut vars, config_dir);
 
     Ok(SpawnSpec {
         program,
@@ -393,6 +401,7 @@ mod tests {
         Some(domain::StructuredReview {
             session_id: "0190a8f2-0000-7000-8000-000000000001".to_owned(),
             add_dir: dir.join("pack"),
+            slice: None,
         })
     }
 
@@ -432,7 +441,9 @@ mod tests {
         req.provider_id = AgentProviderId::new("cursor");
         req.read_only = true;
         req.structured_review = structured(dir.path());
-        let err = build_launch(&builtins::builtin("cursor").unwrap(), &req, &env).unwrap_err();
+        let mut unsupported = builtins::builtin("cursor").unwrap();
+        unsupported.structured_review = None;
+        let err = build_launch(&unsupported, &req, &env).unwrap_err();
         assert!(matches!(err, AgentError::ReviewUnsupported(_)));
 
         let mut req = launch_req(dir.path().to_path_buf());

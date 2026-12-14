@@ -90,12 +90,15 @@ impl Daemon {
             1
         };
         let path = self.workspace_path(workspace_id)?;
-        let provider = provider.unwrap_or_else(|| self.config().review.provider.clone());
-        let options = domain::AgentLaunchOptions {
-            model: options.model.or_else(|| self.config().review.model.clone()),
-            effort: options
-                .effort
-                .or_else(|| self.config().review.effort.clone()),
+        let config = self.config();
+        let provider = provider.unwrap_or_else(|| config.review.provider.clone());
+        let options = if provider == config.review.provider {
+            domain::AgentLaunchOptions {
+                model: options.model.or_else(|| config.review.model.clone()),
+                effort: options.effort.or_else(|| config.review.effort.clone()),
+            }
+        } else {
+            options
         };
         let descriptor = self
             .lock()
@@ -105,11 +108,11 @@ impl Daemon {
             .ok_or_else(|| {
                 ProtocolError::invalid_request(format!("unknown provider `{provider}`"))
             })?;
-        if descriptor.structured_review.is_none() {
-            return Err(ProtocolError::invalid_request(format!(
+        let style = descriptor.structured_review.as_ref().ok_or_else(|| {
+            ProtocolError::invalid_request(format!(
                 "provider `{provider}` cannot run a structured review"
-            )));
-        }
+            ))
+        })?;
         agents::launch_options::validate(&descriptor, &options)
             .map_err(|error| ProtocolError::invalid_request(error.to_string()))?;
         let profile = match profile_id {
@@ -190,11 +193,7 @@ impl Daemon {
         .map_err(ProtocolError::invalid_request)?;
         notes.extend(repo.problems);
         notes.extend(resolved.notes.iter().cloned());
-        match descriptor
-            .structured_review
-            .as_ref()
-            .and_then(|style| style.skill_tool.clone())
-        {
+        match style.skill_tool.clone() {
             Some(tool) => resolved.skill_tool = tool,
             None if !resolved.skills.is_empty() => {
                 notes.push(format!(
@@ -322,6 +321,7 @@ impl Daemon {
         let mut queued = run.clone();
         let launch = Launch {
             provider,
+            printed: style.prints_answer(),
             options,
             parallel: parallel.then(|| (usize::from(size), request.reviewers.hypotheses.clone())),
             specialists: repo.specialists,
@@ -1089,8 +1089,11 @@ impl Daemon {
                 launch,
                 REVIEWER_TITLE.into(),
                 prompt,
-                &transcript,
-                pack_dir,
+                domain::StructuredReview {
+                    session_id: transcript.clone(),
+                    add_dir: pack_dir.to_path_buf(),
+                    slice: None,
+                },
             )?;
             reviewers.sessions.push(session_id);
             run.session_id = Some(session_id);
@@ -1098,6 +1101,7 @@ impl Daemon {
             // Read after the launch: the launch is what resolves the login-shell environment.
             let answer = Answer {
                 transcript: &transcript,
+                printed: launch.printed.then_some(pack_dir),
                 provider: &launch.provider,
                 config_dir: self.reviewer_config_dir(launch),
                 skills: names_skills,
@@ -1134,8 +1138,11 @@ impl Daemon {
                     launch,
                     format!("{REVIEWER_TITLE} · {name}"),
                     prompt,
-                    &transcript,
-                    pack_dir,
+                    domain::StructuredReview {
+                        session_id: transcript.clone(),
+                        add_dir: pack_dir.to_path_buf(),
+                        slice: Some(slice),
+                    },
                 ) {
                     Ok(session) => {
                         reviewers.sessions.push(session);
@@ -1163,6 +1170,7 @@ impl Daemon {
                     .map(|(_, session, transcript)| {
                         let answer = Answer {
                             transcript,
+                            printed: launch.printed.then_some(pack_dir),
                             provider: &launch.provider,
                             config_dir: config_dir.clone(),
                             skills: names_skills,
@@ -1395,8 +1403,7 @@ impl Daemon {
         launch: &Launch,
         title: String,
         prompt: String,
-        transcript: &str,
-        pack_dir: &Path,
+        review: domain::StructuredReview,
     ) -> Result<SessionId, End> {
         match self.create_session_with_options(
             workspace_id,
@@ -1410,10 +1417,7 @@ impl Daemon {
             true,
             launch.options.clone(),
             Some(title),
-            Some(domain::StructuredReview {
-                session_id: transcript.to_owned(),
-                add_dir: pack_dir.to_path_buf(),
-            }),
+            Some(review),
             false,
         ) {
             Ok(Response::SessionCreated { session_id, .. }) => Ok(session_id),
@@ -1632,7 +1636,7 @@ impl Daemon {
                     activity.evidence,
                     Some(ActivityEvidence::Hook | ActivityEvidence::Question)
                 );
-            if exited || stopped || waiting {
+            if exited || (answer.printed.is_none() && (stopped || waiting)) {
                 match read_answer(&mut found, cwd, answer) {
                     Ok(answered) => return Ok(answered),
                     Err(error) if exited => {
@@ -2005,6 +2009,7 @@ fn head_overlay(
 
 struct Launch {
     provider: String,
+    printed: bool,
     options: domain::AgentLaunchOptions,
     /// The reviewer count and the requested hypotheses that [`review_hypotheses::select`]
     /// chooses from once the diff is known; `None` is the single v1 reviewer.
@@ -2105,6 +2110,7 @@ struct Stages<'a> {
 /// its transcript, in the provider's config directory.
 struct Answer<'a> {
     transcript: &'a str,
+    printed: Option<&'a Path>,
     provider: &'a str,
     config_dir: Option<PathBuf>,
     /// The run names skills, so the answer reports which ones the reviewer loaded.
@@ -2125,6 +2131,14 @@ fn read_answer(
     answer: &Answer<'_>,
 ) -> Result<Answered, String> {
     let provider = answer.provider;
+    if let Some(dir) = answer.printed {
+        let path = agents::printed_review::output_path(dir, answer.transcript);
+        let text = agents::printed_review::answer(provider, &path)?;
+        return Ok(Answered {
+            output: review::parse_output(&text)?,
+            loaded_skills: Vec::new(),
+        });
+    }
     if found.is_none() {
         *found = crate::external_agents::minted_transcript(
             provider,
