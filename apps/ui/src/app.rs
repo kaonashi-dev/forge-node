@@ -3499,19 +3499,22 @@ impl AppState {
         }
     }
 
-    /// Closes a session: at once when it is no longer running, after a
-    /// confirmation when it is.
     pub fn request_close(&mut self, session: SessionId) {
-        let live = self.store.as_ref().is_some_and(|store| {
+        let live = self.store.as_ref().and_then(|store| {
             store
                 .sessions
                 .iter()
-                .any(|candidate| candidate.id == session && candidate.state.is_active())
+                .find(|candidate| candidate.id == session && candidate.state.is_active())
         });
-        if live {
-            self.confirm_close = Some(session);
-        } else {
-            self.send_close(session, false);
+        match live {
+            Some(file)
+                if file.kind == SessionKind::Editor
+                    && file.editor.as_ref().is_some_and(|editor| !editor.dirty) =>
+            {
+                self.send_close(session, true);
+            }
+            Some(_) => self.confirm_close = Some(session),
+            None => self.send_close(session, false),
         }
     }
 

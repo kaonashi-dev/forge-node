@@ -728,8 +728,15 @@ mod tests {
     }
 
     #[test]
-    fn exited_files_leave_the_tree_and_tabs_even_if_the_daemon_keeps_the_row() {
-        let (mut s, _, id) = editor_app(file());
+    fn command_w_closes_a_clean_file_without_prompting_and_removes_it_on_exit() {
+        let (mut s, rx, id) = editor_app(file());
+        assert!(s.editor_key(&cmd('w'), &mut Tx::default()));
+        assert_eq!(s.confirm_close, None);
+        assert!(
+            sent(&rx)
+                .iter()
+                .any(|cmd| matches!(cmd, Command::KillSession(target) if *target == id))
+        );
         let mut store = s.store.take().expect("fixture store");
         let exited = domain::SessionState::Exited {
             code: Some(0),
@@ -747,6 +754,35 @@ mod tests {
         assert!(!s.tab_rows().iter().any(|row| row.id == id));
         assert_ne!(s.active, Some(id));
         assert!(s.rows.iter().any(|row| row.id == shell_id));
+    }
+
+    #[test]
+    fn command_w_requires_confirmation_for_unsaved_or_unknown_files_and_live_processes() {
+        for (kind, editor) in [
+            (
+                SessionKind::Editor,
+                Some(EditorState {
+                    dirty: true,
+                    ..file()
+                }),
+            ),
+            (SessionKind::Editor, None),
+            (SessionKind::Shell, None),
+            (SessionKind::Agent, None),
+        ] {
+            let (mut s, rx, id) = editor_app(file());
+            let mut store = s.store.take().expect("fixture store");
+            store.sessions[0].kind = kind;
+            store.sessions[0].editor = editor;
+            s.set_store(store);
+            assert!(s.global_key(&cmd('w')));
+            assert_eq!(s.confirm_close, Some(id));
+            assert!(
+                !sent(&rx)
+                    .iter()
+                    .any(|cmd| matches!(cmd, Command::KillSession(_) | Command::CloseSession(_)))
+            );
+        }
     }
 
     #[test]
