@@ -46,6 +46,9 @@ pub const SCROLL_KEY: &str = "editor-scroll";
 pub const OVERSCAN: u32 = 16;
 /// The editor's own `MAX_VIEW_ROWS`; asking for more is clamped there anyway.
 const MAX_WINDOW: u32 = 512;
+/// Asked for before any window has been drawn: only the scroller that draws
+/// one measures the viewport, so waiting for a measurement would wait forever.
+const UNMEASURED_ROWS: u32 = 40;
 /// Bounds what a stalled worker can make this side hold.
 const MAX_PENDING: usize = 1024;
 /// Longest composition drawn; an input method never needs more on one line.
@@ -292,10 +295,11 @@ impl EditorUi {
 
     fn wanted_window(&self) -> Option<(u32, u32)> {
         let [offset, viewport] = self.scroll.get();
-        if viewport <= 0.0 {
-            return None;
-        }
-        let visible = (viewport / self.row_h).ceil().max(1.0) as u32;
+        let visible = match (viewport > 0.0, &self.frame) {
+            (true, _) => (viewport / self.row_h).ceil().max(1.0) as u32,
+            (false, None) => UNMEASURED_ROWS,
+            (false, Some(_)) => return None,
+        };
         let top = (offset.max(0.0) / self.row_h).floor() as u32;
         let count = (visible + 2 * OVERSCAN).min(MAX_WINDOW);
         let first_visual = top.saturating_sub(OVERSCAN);
@@ -620,6 +624,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_editor_shown_before_any_was_drawn_still_asks_for_its_window() {
+        let (mut ui, session) = surface(0.0);
+        let asked = ui.take_requests().view;
+        assert_eq!(asked, Some((session, 0, UNMEASURED_ROWS + 2 * OVERSCAN)));
+        ui.apply_frame(session, frame(0, &[(0, "fn main() {}")], 1, (0, 0)));
+        assert_eq!(
+            ui.take_requests().view,
+            None,
+            "drawn, waiting to be measured"
+        );
+
+        let other = SessionId::new();
+        ui.set_session(Some(other));
+        ui.set_session(Some(session));
+        assert_eq!(
+            ui.take_requests().view,
+            asked,
+            "coming back asks again for the window it dropped"
+        );
+    }
+
+    #[test]
     fn a_window_that_covers_the_viewport_asks_for_nothing() {
         let (mut ui, session) = surface(10.0 * ROW_H);
         let lines: Vec<(u32, String)> = (0..42).map(|line| (line, format!("{line}"))).collect();
@@ -642,12 +668,6 @@ pub(crate) mod tests {
             ui.take_requests().view,
             Some((session, 0, MAX_WINDOW)),
             "a tall viewport is capped"
-        );
-        let (mut ui, _) = surface(0.0);
-        assert_eq!(
-            ui.take_requests().view,
-            None,
-            "an unmeasured viewport asks nothing"
         );
         let (mut ui, session) = surface(10.0 * ROW_H);
         let lines: Vec<(u32, String)> = (0..42).map(|line| (line, format!("{line}"))).collect();

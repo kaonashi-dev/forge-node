@@ -338,6 +338,22 @@ fn a_headless_editor_publishes_a_window_and_never_the_file() {
 }
 
 #[test]
+fn asking_again_for_the_published_window_is_answered() {
+    let host = start("fn main() {}\n", "src/main.rs");
+    let shown = host.frame();
+    // A GUI that switched tabs away and back dropped its copy and asks for the
+    // very window the editor last published.
+    host.send(DaemonMessage::SetView {
+        request_id: 2,
+        view: ViewRequest {
+            first_line: 0,
+            line_count: WINDOW,
+        },
+    });
+    assert_eq!(host.frame(), shown);
+}
+
+#[test]
 fn scrolling_ten_thousand_lines_moves_the_window_and_not_the_file() {
     let host = start(&numbered(10_000), "src/big.rs");
     host.send(DaemonMessage::SetView {

@@ -116,7 +116,9 @@ fn run_headless(options: cli::Options) -> anyhow::Result<()> {
             },
         };
         match message {
-            Some(Incoming::Message(message)) => handle_control(&mut app, &mut control, message)?,
+            Some(Incoming::Message(message)) => {
+                take_control(&mut app, &mut control, message, &mut last_frame)?;
+            }
             Some(Incoming::Closed { reason }) => {
                 anyhow::bail!("daemon control channel closed: {reason}")
             }
@@ -126,7 +128,9 @@ fn run_headless(options: cli::Options) -> anyhow::Result<()> {
         // one frame on the wire, not one per repeat.
         while let Ok(queued) = incoming.try_recv() {
             match queued {
-                Incoming::Message(message) => handle_control(&mut app, &mut control, message)?,
+                Incoming::Message(message) => {
+                    take_control(&mut app, &mut control, message, &mut last_frame)?;
+                }
                 Incoming::Closed { reason } => {
                     anyhow::bail!("daemon control channel closed: {reason}")
                 }
@@ -333,6 +337,20 @@ fn open(options: cli::Options) -> anyhow::Result<(App, Option<ControlChannel>, u
         app.goto_line(line);
     }
     Ok((app, None, 0))
+}
+
+/// A `SetView` is a surface asking for its window, often after it dropped its
+/// own copy on a tab switch, so it is answered even when nothing changed.
+fn take_control(
+    app: &mut App,
+    control: &mut ControlChannel,
+    message: DaemonMessage,
+    last_frame: &mut Option<editor_control::ViewFrame>,
+) -> anyhow::Result<()> {
+    if matches!(message, DaemonMessage::SetView { .. }) {
+        *last_frame = None;
+    }
+    handle_control(app, control, message)
 }
 
 /// Answer the daemon's request on the serialized event thread.
