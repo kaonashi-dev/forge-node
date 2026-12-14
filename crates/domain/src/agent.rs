@@ -101,13 +101,12 @@ pub struct LaunchAgentRequest {
     pub structured_review: Option<StructuredReview>,
 }
 
-/// A Forge Review launch: the transcript id Forge reads the answer from, and
-/// the directory holding the pack outside the checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredReview {
-    /// A UUID Forge minted, which the provider must accept as its own session id.
     pub session_id: String,
     pub add_dir: PathBuf,
+    #[serde(default)]
+    pub slice: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,12 +274,20 @@ pub struct ReviewStyle {
 /// The flags a structured review needs; `None` on a descriptor refuses one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredReviewStyle {
+    /// Empty for one-shot CLIs that print their answer instead of naming a transcript.
     pub session_id_flag: String,
     pub add_dir_flag: String,
     /// How the agent loads a skill by name, as a reviewer's prompt says it;
     /// `None` for a provider without skills, whose reviews leave them out.
     #[serde(default)]
     pub skill_tool: Option<String>,
+}
+
+impl StructuredReviewStyle {
+    #[must_use]
+    pub fn prints_answer(&self) -> bool {
+        self.session_id_flag.is_empty()
+    }
 }
 
 impl PromptStyle {

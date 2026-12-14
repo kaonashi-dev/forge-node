@@ -4790,10 +4790,11 @@ impl Daemon {
             .lock()
             .agents
             .descriptor(&provider_id)
-            .is_some_and(|descriptor| descriptor.structured_review.is_some());
+            .and_then(|descriptor| descriptor.structured_review.as_ref())
+            .is_some_and(|style| !style.prints_answer());
         if !takes_pack {
             return Err(ProtocolError::invalid_request(format!(
-                "{provider_id} is not given a review pack, so it has nothing to trust"
+                "{provider_id} does not use interactive review pack trust"
             )));
         }
         let root = crate::review::packs_root(&self.forge_paths().home);

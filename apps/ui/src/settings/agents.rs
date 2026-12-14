@@ -275,6 +275,7 @@ impl AppState {
             &launch::visibility_key(key),
             if visible { "true" } else { "false" },
         );
+        self.refresh_reviewers();
     }
 
     /// Pins the typed command for `provider`, or clears the override when
@@ -857,7 +858,18 @@ pub fn review_accounts(
     store: &client::Store,
 ) -> Vec<(AgentProviderId, Option<domain::AgentProfileId>, String)> {
     let mut rows = Vec::new();
-    for (provider, name) in crate::code_review::reviewers(&store.providers) {
+    for info in &store.providers {
+        if !info.detection.status.is_installed()
+            || !info
+                .descriptor
+                .structured_review
+                .as_ref()
+                .is_some_and(|style| !style.prints_answer())
+        {
+            continue;
+        }
+        let provider = info.descriptor.id.clone();
+        let name = &info.descriptor.display_name;
         rows.push((provider.clone(), None, format!("{name} · default account")));
         for profile in store
             .agent_profiles

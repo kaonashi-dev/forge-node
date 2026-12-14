@@ -506,6 +506,54 @@ fn reviews_coalesce_cap_at_two_and_a_newer_head_wins() {
 }
 
 #[test]
+fn printed_reviewers_return_only_their_own_assistant_output() {
+    for (provider, binary, record) in [
+        (
+            "opencode",
+            "opencode",
+            serde_json::json!({"type":"text", "part":{"text":answer(&[])}}),
+        ),
+        (
+            "cursor",
+            "cursor-agent",
+            serde_json::json!({"type":"result", "result":answer(&[]), "is_error":false}),
+        ),
+    ] {
+        let harness = common::Harness::new();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'cursor 2.0'; exit 0; fi
+case "$*" in
+  *'--agent plan --format json --file '*|*'--mode ask --output-format json --add-dir '*) ;;
+  *) exit 3 ;;
+esac
+printf '%s\n' '{{"type":"tool_use","result":"not an assistant answer"}}' '{record}'
+"#
+        );
+        common::write_executable(harness.bin(), binary, &script);
+        let daemon = harness.boot_with(v1);
+        let client = daemon.connect("printed-review");
+        common::wait_for_detection(&client, |providers| {
+            providers
+                .iter()
+                .any(|p| p.descriptor.id.as_str() == provider && p.detection.status.is_installed())
+        });
+        let repo = seeded_repo();
+        let workspace = workspace_at(&client, repo.path());
+        let events = client.events();
+        let review_id = start(&client, workspace, Some(provider)).expect("start printed review");
+        let run = wait_run(&events, review_id, |run| run.status.is_finished());
+        assert_eq!(
+            run.status,
+            ReviewStatus::Completed,
+            "{provider}: {:?}",
+            run.error
+        );
+        assert_eq!(run.provider, provider);
+    }
+}
+
+#[test]
 fn refusals_are_errors_and_failures_are_runs() {
     let harness = common::Harness::new();
     install_reviewer(
@@ -520,7 +568,7 @@ fn refusals_are_errors_and_failures_are_runs() {
     let workspace = workspace_at(&client, repo.path());
 
     assert_eq!(
-        start(&client, workspace, Some("opencode")),
+        start(&client, workspace, Some("unknown-provider")),
         Err(ErrorCode::InvalidRequest)
     );
     assert_eq!(

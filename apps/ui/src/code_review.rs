@@ -427,8 +427,6 @@ impl Default for CodeReview {
 }
 
 impl CodeReview {
-    /// The chosen reviewer, else the first one offered. A choice the list no longer
-    /// offers is still sent, and the daemon says why it cannot run.
     #[must_use]
     pub fn reviewer(&self) -> Option<ReviewerChoice> {
         let Some(provider) = &self.provider else {
@@ -438,11 +436,7 @@ impl CodeReview {
             .offered
             .iter()
             .find(|choice| choice.provider.as_str() == provider && choice.profile == self.profile);
-        Some(offered.cloned().unwrap_or_else(|| ReviewerChoice {
-            provider: AgentProviderId::new(provider.as_str()),
-            profile: self.profile,
-            label: provider.clone(),
-        }))
+        offered.or_else(|| self.offered.first()).cloned()
     }
 
     fn offers_chosen(&self) -> bool {
@@ -867,8 +861,7 @@ pub fn reviewers(providers: &[ProviderInfo]) -> Vec<(AgentProviderId, String)> {
             matches!(
                 info.detection.status,
                 domain::DetectionStatus::Installed { .. }
-            ) && info.descriptor.review.is_some()
-                && info.descriptor.structured_review.is_some()
+            ) && info.descriptor.structured_review.is_some()
         })
         .map(|info| {
             (
@@ -2047,8 +2040,20 @@ impl AppState {
         self.code_review.offered = self
             .store
             .as_ref()
-            .map(|store| reviewer_choices(&store.providers, &store.agent_profiles))
+            .map(|store| {
+                let mut choices = reviewer_choices(&store.providers, &store.agent_profiles);
+                choices.retain(|choice| {
+                    self.agent_visible(choice.provider.as_str())
+                        && choice
+                            .profile
+                            .is_none_or(|id| self.agent_visible(&format!("profile:{id}")))
+                });
+                choices
+            })
             .unwrap_or_default();
+        if !self.code_review.offers_chosen() {
+            self.code_review.choose_reviewer(None);
+        }
     }
 
     pub(crate) fn refresh_send_targets(&mut self) {
@@ -6269,8 +6274,58 @@ mod tests {
             crate::connection::Metrics::default(),
         ));
         state.connection = Some(handle);
-        state.code_review.provider = Some("claude".into());
+        let mut installed = provider("claude", true, true, true);
+        installed.descriptor = agents::builtin("claude").unwrap();
+        state.store.as_mut().unwrap().providers = vec![installed];
+        state.refresh_reviewers();
         rx
+    }
+
+    #[test]
+    fn the_review_picker_follows_active_providers_and_profiles() {
+        let (mut state, _) = fixture_state();
+        let store = state.store.as_mut().unwrap();
+        store.providers = agents::builtins()
+            .into_iter()
+            .map(|descriptor| {
+                let mut info = provider(descriptor.id.as_str(), true, true, true);
+                info.descriptor = descriptor;
+                info
+            })
+            .collect();
+        let id = AgentProfileId::new();
+        store.agent_profiles = vec![domain::AgentProfile {
+            id,
+            provider_id: AgentProviderId::new("opencode"),
+            name: "Work".into(),
+            executable: None,
+            config_dir: None,
+            args: vec![],
+            created_at: Timestamp::now(),
+        }];
+        state.refresh_reviewers();
+        let work = state
+            .code_review
+            .offered
+            .iter()
+            .find(|choice| choice.profile == Some(id))
+            .unwrap()
+            .clone();
+        state.code_review.choose_reviewer(Some(&work));
+        state.set_agent_visible(&format!("profile:{id}"), false);
+        assert!(state.code_review.reviewer().unwrap().profile.is_none());
+        state.set_agent_visible("claude", false);
+        assert_eq!(
+            state.code_review.reviewer().unwrap().provider.as_str(),
+            "opencode"
+        );
+        state.set_agent_visible("opencode", false);
+        assert_eq!(
+            state.code_review.reviewer().unwrap().provider.as_str(),
+            "cursor"
+        );
+        state.set_agent_visible("cursor", false);
+        assert!(state.code_review.reviewer().is_none());
     }
 
     fn list(state: &mut AppState, workspace: WorkspaceId, repository: &str, number: u32) {

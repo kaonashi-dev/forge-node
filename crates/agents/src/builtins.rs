@@ -169,13 +169,24 @@ fn descriptor(
         resume,
         prompt,
         review,
-        // `--session-id` takes a UUID the caller minted, so Forge knows which
-        // transcript holds the answer; `--add-dir` lets the reviewer read the pack.
-        structured_review: (id == "claude").then(|| StructuredReviewStyle {
-            session_id_flag: "--session-id".into(),
-            add_dir_flag: "--add-dir".into(),
-            skill_tool: Some("the Skill tool".into()),
-        }),
+        structured_review: match id {
+            "claude" => Some(StructuredReviewStyle {
+                session_id_flag: "--session-id".into(),
+                add_dir_flag: "--add-dir".into(),
+                skill_tool: Some("the Skill tool".into()),
+            }),
+            "opencode" | "cursor" => Some(StructuredReviewStyle {
+                session_id_flag: String::new(),
+                add_dir_flag: if id == "opencode" {
+                    "--file"
+                } else {
+                    "--add-dir"
+                }
+                .into(),
+                skill_tool: None,
+            }),
+            _ => None,
+        },
         model: match id {
             "claude" | "cursor" => Some(FlagSpec {
                 flag: "--model".into(),
