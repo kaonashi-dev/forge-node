@@ -241,6 +241,8 @@ pub fn validate(
             suggestion: raw.suggestion,
             lineage: domain::Lineage::New,
             reaction: None,
+            decision: None,
+            decision_reason: None,
             hypothesis: None,
             kb_ref: raw.kb_ref,
             reachability: raw.reachability,
@@ -407,8 +409,13 @@ pub fn fingerprint(path: &str, category: &str, rule_id: Option<&str>, evidence: 
 pub fn score(findings: &[Finding]) -> f32 {
     let count = |severity| {
         f64::from(
-            u32::try_from(findings.iter().filter(|f| f.severity == severity).count())
-                .unwrap_or(u32::MAX),
+            u32::try_from(
+                findings
+                    .iter()
+                    .filter(|f| f.is_standing() && f.severity == severity)
+                    .count(),
+            )
+            .unwrap_or(u32::MAX),
         )
     };
     let raw = 5.0
@@ -427,9 +434,16 @@ pub fn score(findings: &[Finding]) -> f32 {
 
 #[must_use]
 pub fn verdict(findings: &[Finding], score: f32) -> Verdict {
-    if findings.iter().any(|f| f.severity == Severity::P0) {
+    if findings
+        .iter()
+        .any(|f| f.is_standing() && f.severity == Severity::P0)
+    {
         Verdict::Block
-    } else if findings.iter().any(|f| f.severity == Severity::P1) || score < 4.0 {
+    } else if findings
+        .iter()
+        .any(|f| f.is_standing() && f.severity == Severity::P1)
+        || score < 4.0
+    {
         Verdict::Review
     } else {
         Verdict::Ok
@@ -447,7 +461,11 @@ pub fn auto_approvable(
     coverage: &domain::Coverage,
 ) -> bool {
     use crate::config::RiskCeiling;
-    let worst = findings.iter().map(|finding| finding.severity).min();
+    let worst = findings
+        .iter()
+        .filter(|f| f.is_standing())
+        .map(|finding| finding.severity)
+        .min();
     let within = match (settings.risk_ceiling, worst) {
         (_, None) => true,
         (_, Some(Severity::P0)) | (RiskCeiling::Low, Some(_)) => false,

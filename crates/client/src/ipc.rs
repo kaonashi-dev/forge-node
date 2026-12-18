@@ -929,6 +929,21 @@ impl Client {
         })
     }
 
+    pub fn set_finding_decision(
+        &self,
+        review_id: domain::ReviewId,
+        finding_id: u32,
+        decision: Option<domain::FindingDecision>,
+        reason: Option<String>,
+    ) -> Result<(), ClientError> {
+        self.expect_ack(Request::SetFindingDecision {
+            review_id,
+            finding_id,
+            decision,
+            reason,
+        })
+    }
+
     /// # Errors
     /// [`ClientError`] on a transport failure or a refusal from the daemon.
     pub fn clear_review_suppression(

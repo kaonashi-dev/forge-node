@@ -831,9 +831,15 @@ pub enum Request {
     GetReviewDiff {
         review_id: ReviewId,
     },
-    /// 👍, 👎 or dismiss one finding, `None` clearing it → `Ack`. Dismissing or
-    /// clearing a dismissal rescores the run without it and broadcasts
-    /// `ReviewUpdated`. `NotFound` for an unknown review or finding.
+    /// → `Ack`. `InvalidRequest` for a reason over 1024 bytes or on anything but
+    /// a false positive. `NotFound` for an unknown review or finding.
+    SetFindingDecision {
+        review_id: ReviewId,
+        finding_id: u32,
+        decision: Option<domain::FindingDecision>,
+        reason: Option<String>,
+    },
+    /// 👍 or 👎, `None` clearing it → `Ack`. `NotFound` for an unknown review or finding.
     SetFindingFeedback {
         review_id: ReviewId,
         finding_id: u32,

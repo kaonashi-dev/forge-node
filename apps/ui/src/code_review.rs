@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use client::ProviderInfo;
 use domain::{
-    AgentProfileId, AgentProviderId, Finding, FindingReaction, Lineage, ReviewId, ReviewRun,
-    ReviewSettings, ReviewStage, ReviewStatus, ReviewSuppression, ReviewTarget, Session, SessionId,
-    SessionKind, Severity, Tier, Timestamp, Verdict, WorkspaceId,
+    AgentProfileId, AgentProviderId, Finding, FindingDecision, FindingReaction, Lineage, ReviewId,
+    ReviewRun, ReviewSettings, ReviewStage, ReviewStatus, ReviewSuppression, ReviewTarget, Session,
+    SessionId, SessionKind, Severity, Tier, Timestamp, Verdict, WorkspaceId,
 };
 use rune::{El, ScrollSpec, TextEdit, TextStyle, col, el, row, text};
 use rune_kit::diff::{Annotation, DiffState, DiffView, LineRef, Side};
@@ -24,6 +24,8 @@ use crate::workbench::CenterMode;
 
 mod chat;
 mod model;
+mod paths;
+mod snippet;
 
 pub use client::CUSTOM_PRESET;
 pub use client::MAX_PROMPT_BYTES as PROMPT_BUDGET;
@@ -172,11 +174,14 @@ pub struct Report {
     grouped_by: Grouping,
     /// A finding's index by its id as an annotation names it.
     by_id: HashMap<String, usize>,
+    places: HashMap<String, String>,
+    verdict_line: Option<String>,
+    notices: Vec<model::CoverageNotice>,
 }
 
 impl Report {
     fn new(
-        run: ReviewId,
+        run: &ReviewRun,
         findings: Vec<Finding>,
         resolved: Vec<Finding>,
         previous: Option<ReviewId>,
@@ -190,7 +195,10 @@ impl Report {
         Self {
             groups: group_findings(&findings, grouping),
             grouped_by: grouping,
-            run,
+            places: paths::short_labels(findings.iter().map(|f| f.path.as_str())),
+            verdict_line: model::verdict_line(run, &findings),
+            notices: model::coverage_notices(&run.coverage),
+            run: run.id,
             findings,
             resolved,
             previous,
@@ -219,6 +227,7 @@ pub struct ReviewedDiff {
     pub error: Option<String>,
     /// The `CodeReview::revision` its annotations were built from.
     annotated: Option<u64>,
+    snippets: HashMap<u32, Vec<snippet::SnippetLine>>,
 }
 
 /// What the Changes view's annotations were last built from.
@@ -308,6 +317,12 @@ pub struct CodeReview {
     pub customizing: bool,
     pub picker: Option<Picker>,
     pub filter: FindingFilter,
+    only_new: bool,
+    focus: bool,
+    run_again_open: bool,
+    chat_open: HashSet<Slot>,
+    explaining: Option<(ReviewId, u32)>,
+    reason: TextEdit,
     /// The finding the detail pane shows, while the list holds it.
     pub chosen: Option<u32>,
     pub chats: HashMap<Slot, ReviewChat>,
@@ -413,6 +428,12 @@ impl Default for CodeReview {
             customizing: false,
             picker: None,
             filter: FindingFilter::Open,
+            only_new: false,
+            focus: false,
+            run_again_open: false,
+            chat_open: HashSet::new(),
+            explaining: None,
+            reason: TextEdit::new(""),
             chosen: None,
             chats: HashMap::new(),
             chat_starting: None,
@@ -1089,7 +1110,7 @@ fn sync(s: &mut AppState) {
         }
     }
     sync_reads(s, workspace, generation);
-    if s.code_review.view == ReviewView::Diff
+    if matches!(s.code_review.view, ReviewView::Findings | ReviewView::Diff)
         && let Some(run) = s.code_review.shown_run(workspace)
         && run.status == ReviewStatus::Completed
         && s.code_review
@@ -1105,6 +1126,7 @@ fn sync(s: &mut AppState) {
             error: None,
             loaded: false,
             annotated: None,
+            snippets: HashMap::new(),
         });
         let result = match &s.connection {
             Some(connection) => connection.get_review_diff(generation, run),
@@ -1212,6 +1234,8 @@ fn sync_annotations(s: &mut AppState) {
         s.code_review
             .diff_state
             .set_annotations(annotations(&report.findings, &paths));
+        diff.snippets =
+            snippet::snippets(&report.findings, s.code_review.diff_state.files(), &paths);
         diff.annotated = Some(revision);
     }
 
@@ -1550,6 +1574,14 @@ impl AppState {
     pub fn apply_review_run(&mut self, run: &ReviewRun) {
         let slot = (run.workspace_id, lane(&run.target));
         if supersedes(self.code_review.latest.get(&slot), run) {
+            if let Some(report) = self
+                .code_review
+                .reports
+                .get_mut(&slot)
+                .filter(|r| r.run == run.id)
+            {
+                report.verdict_line = model::verdict_line(run, &report.findings);
+            }
             self.code_review.latest.insert(slot, run.clone());
             self.code_review.shown.entry(slot.0).or_insert(slot.1);
             let lanes = self.code_review.lanes.entry(slot.0).or_default();
@@ -1657,7 +1689,7 @@ impl AppState {
                 self.code_review.reports.insert(
                     (workspace, lane(&run.target)),
                     Report::new(
-                        run.id,
+                        &run,
                         findings,
                         resolved,
                         previous,
@@ -1707,7 +1739,10 @@ impl AppState {
         if label == "CreateReviewChat" && !ok {
             self.code_review.chat_starting = None;
         }
-        if matches!(label, "SetFindingFeedback" | "ClearReviewSuppression") {
+        if matches!(
+            label,
+            "SetFindingDecision" | "SetFindingFeedback" | "ClearReviewSuppression"
+        ) {
             self.review_feedback_settled(ok);
         }
         if label == "SendSessionPrompt" {
@@ -1769,6 +1804,8 @@ impl AppState {
             return false;
         };
         diff.loaded = true;
+        diff.paths.clear();
+        diff.snippets.clear();
         match result {
             Ok(reviewed) => {
                 diff.error = None;
@@ -1787,6 +1824,7 @@ impl AppState {
                 });
                 self.code_review.diff_state.set_wrap(self.diff_wrap);
                 diff.annotated = None;
+                sync_annotations(self);
             }
             Err(error) => diff.error = Some(error),
         }
@@ -2008,6 +2046,48 @@ impl AppState {
         }
     }
 
+    pub fn decide_finding(
+        &mut self,
+        finding_id: u32,
+        decision: Option<FindingDecision>,
+        reason: Option<String>,
+    ) {
+        let Some(workspace) = self.code_review.workspace else {
+            return;
+        };
+        let Some(run) = self.code_review.shown_run(workspace).map(|run| run.id) else {
+            return;
+        };
+        let lane = self.code_review.shown_lane(workspace);
+        let Some(report) = self
+            .code_review
+            .reports
+            .get_mut(&(workspace, lane))
+            .filter(|report| report.run == run)
+        else {
+            return;
+        };
+        let Some(finding) = report.findings.iter_mut().find(|f| f.id == finding_id) else {
+            return;
+        };
+        let next = decision.filter(|value| Some(*value) != finding.decision);
+        finding.decision = next;
+        finding.decision_reason = reason.clone();
+        if let Some(latest) = self.code_review.latest.get(&(workspace, lane)) {
+            report.verdict_line = model::verdict_line(latest, &report.findings);
+        }
+        self.code_review.explaining = None;
+        let review = report.run;
+        self.code_review.revision += 1;
+        let result = match &self.connection {
+            Some(connection) => connection.set_finding_decision(review, finding_id, next, reason),
+            None => Err("The client worker is still starting.".to_string()),
+        };
+        if let Err(error) = result {
+            self.code_review.errors.insert(workspace, error);
+        }
+    }
+
     pub fn clear_review_suppression(&mut self, suppression: ReviewSuppression) {
         let Some(workspace) = self.code_review.workspace else {
             return;
@@ -2052,7 +2132,16 @@ impl AppState {
             })
             .unwrap_or_default();
         if !self.code_review.offers_chosen() {
-            self.code_review.choose_reviewer(None);
+            let preferred = match self.default_launch() {
+                crate::launch::Launch::Agent { provider, profile } => self
+                    .code_review
+                    .offered
+                    .iter()
+                    .find(|choice| choice.provider == provider && choice.profile == profile)
+                    .cloned(),
+                _ => None,
+            };
+            self.code_review.choose_reviewer(preferred.as_ref());
         }
     }
 
@@ -2463,7 +2552,9 @@ impl AppState {
         else {
             return;
         };
+        let slot = (run.workspace_id, lane(&run.target));
         self.code_review.question_about = Some((run.id, finding));
+        self.code_review.chat_open.insert(slot);
         self.code_review.chosen = Some(finding);
     }
 
@@ -2812,123 +2903,10 @@ fn sentence(
             }
         }
     }
+    let (mut line, customize) = review_choices(review, config, k, layer, line, rerun);
     let preset = chosen_preset(review, config);
-    let names: Vec<String> = config
-        .presets
-        .iter()
-        .map(|preset| preset.name.clone())
-        .collect();
-    let details: Vec<Option<String>> = config
-        .presets
-        .iter()
-        .map(|preset| {
-            let detail = if preset.id == CUSTOM_PRESET && preset.detail.is_empty() {
-                "Your own words, written below."
-            } else {
-                preset.detail.as_str()
-            };
-            (!detail.is_empty()).then(|| detail.to_owned())
-        })
-        .collect();
-    let ids: Vec<(String, String)> = config
-        .presets
-        .iter()
-        .map(|preset| (preset.name.clone(), preset.id.clone()))
-        .collect();
-    line = line.child(word("for")).child(
-        Select::new("review-word-focus", &names)
-            .label("Focus")
-            .current(preset.map(|preset| preset.name.as_str()))
-            .details(&details)
-            .width(180.0)
-            .open(review.picker == Some(Picker::Focus))
-            .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Focus))
-            .on_close(|s: &mut AppState| s.code_review.picker = None)
-            .on_choose(move |s: &mut AppState, name, _| {
-                s.code_review.picker = None;
-                if let Some((_, id)) = ids.iter().find(|(known, _)| known == name) {
-                    s.code_review.preset = Some(id.clone());
-                }
-            })
-            .build(k, layer),
-    );
-    let forced = preset.and_then(|preset| preset.tier);
-    let depth = Select::new("review-word-depth", &DEPTHS)
-        .label("Depth")
-        .current(Some(depth_word(forced.or(review.tier))))
-        .details(&[
-            Some("The repository's default tier, else Forge's."),
-            None,
-            None,
-            None,
-        ])
-        .width(110.0)
-        .disabled(forced.is_some())
-        .open(review.picker == Some(Picker::Depth) && forced.is_none())
-        .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Depth))
-        .on_close(|s: &mut AppState| s.code_review.picker = None)
-        .on_choose(|s: &mut AppState, choice, _| {
-            s.code_review.picker = None;
-            s.code_review.tier = match choice {
-                "quick" => Some(Tier::Quick),
-                "standard" => Some(Tier::Standard),
-                "deep" => Some(Tier::Deep),
-                _ => None,
-            };
-        })
-        .build(k, layer);
-    line = line.child(word("at")).child(depth).child(word("depth"));
-    let agents: Vec<String> = review
-        .offered
-        .iter()
-        .map(|choice| choice.label.clone())
-        .collect();
-    let current_agent = review.reviewer().map(|choice| choice.label);
-    if !agents.is_empty() {
-        let offered = review.offered.clone();
-        line = line.child(word("with")).child(
-            Select::new("review-word-agent", &agents)
-                .label("Agent")
-                .current(current_agent.as_deref())
-                .width(AGENT_PICKER_WIDTH)
-                .open(review.picker == Some(Picker::Agent))
-                .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Agent))
-                .on_close(|s: &mut AppState| s.code_review.picker = None)
-                .on_choose(move |s: &mut AppState, name, _| {
-                    s.code_review.picker = None;
-                    let choice = offered.iter().find(|choice| choice.label == name);
-                    if choice.is_some() {
-                        s.code_review.choose_reviewer(choice);
-                    }
-                })
-                .build(k, layer),
-        );
-    }
-    let customize_target = rerun.map(|run| run.target.clone());
-    let customize = Button::new("Customize…")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut AppState| {
-            if let Some(target) = &customize_target {
-                s.code_review.customize_for(target);
-            }
-            s.code_review.customizing = true;
-            s.code_review.picker = None;
-        })
-        .build(k)
-        .key("review-customize");
     let start = match rerun {
-        Some(_) => Button::new(if review.starting {
-            "Starting…"
-        } else {
-            "Run again"
-        })
-        .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::Small)
-        .disabled(!ready_to_start(s, workspace, true))
-        .on_press(|s: &mut AppState| s.rerun_code_review())
-        .build(k)
-        .key("review-run-again"),
+        Some(_) => run_again(s, k, workspace),
         None => Button::new(start_label(review, workspace))
             .variant(ButtonVariant::Contrast)
             .disabled(!ready_to_start(s, workspace, false))
@@ -2969,7 +2947,7 @@ fn sentence(
     if review.offered.is_empty() {
         body = body.child(note(k, "No installed agent can run a Forge Review."));
     }
-    if let (Some(preset), Some(tier)) = (preset, forced) {
+    if let (Some(preset), Some(tier)) = (preset, preset.and_then(|p| p.tier)) {
         body = body.child(note(
             k,
             format!(
@@ -3355,7 +3333,190 @@ fn run_header(s: &AppState, k: &Kit, run: &ReviewRun, head: Option<&str>) -> El 
 
 /// The verdict once, in words and colour, with what blocks the merge beside it
 /// and the run's own facts at the end: one line, so the findings start high.
+fn review_choices(
+    review: &CodeReview,
+    config: &ReviewSettings,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    mut line: El,
+    rerun: Option<&ReviewRun>,
+) -> (El, El) {
+    let word = |value: &str| {
+        text(value.to_owned())
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+    };
+    let preset = chosen_preset(review, config);
+    let names: Vec<String> = config
+        .presets
+        .iter()
+        .map(|preset| preset.name.clone())
+        .collect();
+    let details: Vec<Option<String>> = config
+        .presets
+        .iter()
+        .map(|preset| {
+            let detail = if preset.id == CUSTOM_PRESET && preset.detail.is_empty() {
+                "Your own words, written below."
+            } else {
+                preset.detail.as_str()
+            };
+            (!detail.is_empty()).then(|| detail.to_owned())
+        })
+        .collect();
+    let ids: Vec<(String, String)> = config
+        .presets
+        .iter()
+        .map(|preset| (preset.name.clone(), preset.id.clone()))
+        .collect();
+    line = line.child(word("for")).child(
+        Select::new("review-word-focus", &names)
+            .label("Focus")
+            .current(preset.map(|preset| preset.name.as_str()))
+            .details(&details)
+            .width(180.0)
+            .open(review.picker == Some(Picker::Focus))
+            .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Focus))
+            .on_close(|s: &mut AppState| s.code_review.picker = None)
+            .on_choose(move |s: &mut AppState, name, _| {
+                s.code_review.picker = None;
+                if let Some((_, id)) = ids.iter().find(|(known, _)| known == name) {
+                    s.code_review.preset = Some(id.clone());
+                }
+            })
+            .build(k, layer),
+    );
+    let forced = preset.and_then(|preset| preset.tier);
+    let depth = Select::new("review-word-depth", &DEPTHS)
+        .label("Depth")
+        .current(Some(depth_word(forced.or(review.tier))))
+        .details(&[
+            Some("The repository's default tier, else Forge's."),
+            None,
+            None,
+            None,
+        ])
+        .width(110.0)
+        .disabled(forced.is_some())
+        .open(review.picker == Some(Picker::Depth) && forced.is_none())
+        .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Depth))
+        .on_close(|s: &mut AppState| s.code_review.picker = None)
+        .on_choose(|s: &mut AppState, choice, _| {
+            s.code_review.picker = None;
+            s.code_review.tier = match choice {
+                "quick" => Some(Tier::Quick),
+                "standard" => Some(Tier::Standard),
+                "deep" => Some(Tier::Deep),
+                _ => None,
+            };
+        })
+        .build(k, layer);
+    line = line.child(word("at")).child(depth).child(word("depth"));
+    let agents: Vec<String> = review
+        .offered
+        .iter()
+        .map(|choice| choice.label.clone())
+        .collect();
+    let current_agent = review.reviewer().map(|choice| choice.label);
+    if !agents.is_empty() {
+        let offered = review.offered.clone();
+        line = line.child(word("with")).child(
+            Select::new("review-word-agent", &agents)
+                .label("Agent")
+                .current(current_agent.as_deref())
+                .width(AGENT_PICKER_WIDTH)
+                .open(review.picker == Some(Picker::Agent))
+                .on_toggle(|s: &mut AppState| toggle_picker(s, Picker::Agent))
+                .on_close(|s: &mut AppState| s.code_review.picker = None)
+                .on_choose(move |s: &mut AppState, name, _| {
+                    s.code_review.picker = None;
+                    let choice = offered.iter().find(|choice| choice.label == name);
+                    if choice.is_some() {
+                        s.code_review.choose_reviewer(choice);
+                    }
+                })
+                .build(k, layer),
+        );
+    }
+    let customize_target = rerun.map(|run| run.target.clone());
+    let customize = Button::new("Customize…")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut AppState| {
+            if let Some(target) = &customize_target {
+                s.code_review.customize_for(target);
+            }
+            s.code_review.customizing = true;
+            s.code_review.run_again_open = false;
+            s.code_review.picker = None;
+        })
+        .build(k)
+        .key("review-customize");
+
+    (line, customize)
+}
+fn run_again(s: &AppState, k: &Kit, workspace: WorkspaceId) -> El {
+    let review = &s.code_review;
+    Button::new(if review.starting {
+        "Starting…"
+    } else {
+        "Run again"
+    })
+    .variant(ButtonVariant::Contrast)
+    .control_size(ControlSize::Small)
+    .disabled(!ready_to_start(s, workspace, true))
+    .on_press(|s: &mut AppState| {
+        s.code_review.run_again_open = false;
+        s.code_review.picker = None;
+        s.rerun_code_review()
+    })
+    .build(k)
+    .key("review-run-again")
+}
+fn rerun_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>, run: &ReviewRun) -> El {
+    let review = &s.code_review;
+    let trigger = Button::new("▾")
+        .help("Review options")
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut AppState| s.code_review.run_again_open = true)
+        .build(k)
+        .key("review-run-again-more");
+    let mut menu = rune_kit::Popover::new("review-run-again-menu")
+        .label("Review options")
+        .trigger(trigger)
+        .open(review.run_again_open)
+        .on_close(|s: &mut AppState| {
+            s.code_review.run_again_open = false;
+            s.code_review.picker = None;
+        });
+    let mut pickers = Vec::new();
+    if review.run_again_open {
+        if let Some(config) = review.configs.get(&run.workspace_id) {
+            let (choices, customize) = review_choices(
+                review,
+                config,
+                k,
+                &mut pickers,
+                row()
+                    .w(280.0)
+                    .flex_wrap()
+                    .items_center()
+                    .gap(crate::ds::SPACE_3),
+                Some(run),
+            );
+            menu = menu.child(choices).child(customize);
+        } else {
+            menu = menu.child(note(k, "Reading review settings…"));
+        }
+    }
+    let trigger = menu.build(k, layer);
+    layer.extend(pickers);
+    trigger
+}
+
 fn verdict_banner(
+    s: &AppState,
+    layer: &mut Vec<El>,
     k: &Kit,
     run: &ReviewRun,
     report: Option<&Report>,
@@ -3364,11 +3525,6 @@ fn verdict_banner(
     if run.verdict.is_none() && report.is_none() {
         return None;
     }
-    let approvable = if run.auto_approvable {
-        "auto-approvable"
-    } else {
-        "needs a person"
-    };
     let tone = run.verdict.map_or(crate::ds::Tone::Neutral, verdict_tone);
     let ink = tone.ink(k, &crate::theme::roles(k));
     let mut banner = row()
@@ -3383,33 +3539,37 @@ fn verdict_banner(
         .radius(k.radius.md)
         .fill(ink.soft);
     if let Some(verdict) = run.verdict {
-        banner = banner
-            .child(
-                text(verdict_label(verdict))
-                    .key("review-verdict")
-                    .font(k.ty.ui_medium)
-                    .color(verdict_ink(k, verdict)),
-            )
-            .child(
-                crate::ds::chip(
-                    k,
-                    &crate::theme::roles(k),
-                    format!("Score {}", score_label(run.score)),
-                    tone,
-                )
-                .key("review-score-badge")
-                .label(format!(
-                    "Score {} · {} · {approvable}",
-                    score_label(run.score),
-                    verdict_label(verdict)
-                )),
-            )
-            .child(note(k, approvable));
+        let line = report
+            .and_then(|r| r.verdict_line.clone())
+            .unwrap_or_else(|| format!("{} · {}", verdict_label(verdict), score_label(run.score)));
+        banner = banner.child(
+            text(line)
+                .key("review-verdict")
+                .font(k.ty.ui_medium)
+                .color(verdict_ink(k, verdict))
+                .min_w(0.0)
+                .grow(1.0)
+                .wrap(),
+        );
+        if run.auto_approvable {
+            banner = banner.child(note(k, "auto-approvable").key("review-auto-approvable"));
+        }
+    } else if let Some(report) = report {
+        banner = banner.child(headline(k, report).min_w(0.0).grow(1.0));
     }
     if let Some(report) = report {
-        banner = banner.child(headline(k, report).min_w(0.0).grow(1.0));
-    } else {
-        banner = banner.child(el().grow(1.0));
+        for notice in &report.notices {
+            banner = banner.child(match notice {
+                model::CoverageNotice::Partial => Button::new(notice.text())
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.code_review.view = ReviewView::Summary)
+                    .build(k)
+                    .key("review-partial-coverage"),
+                model::CoverageNotice::Unchecked(_) => {
+                    note(k, notice.text()).key("review-unchecked")
+                }
+            });
+        }
     }
     let took = duration(
         run.created_at,
@@ -3431,6 +3591,13 @@ fn verdict_banner(
                 .color(k.c.warning.fg),
         );
     }
+    if run.verdict.is_some() && !s.code_review.customizing {
+        banner = banner.children(busy_mark(s, k, run.workspace_id)).child(
+            row()
+                .child(run_again(s, k, run.workspace_id))
+                .child(rerun_menu(s, k, layer, run)),
+        );
+    }
     Some(banner)
 }
 
@@ -3446,7 +3613,6 @@ fn reaction_button(
     let help = match reaction {
         FindingReaction::Up => Some("Helpful"),
         FindingReaction::Down => Some("Not helpful"),
-        FindingReaction::Dismiss => None,
     };
     let mut button = Button::new(label);
     if let Some(help) = help {
@@ -3475,41 +3641,22 @@ fn lineage_badge(k: &Kit, finding: &Finding) -> El {
         .color(ink)
 }
 
-fn dismissed_row(k: &Kit, finding: &Finding) -> El {
-    row()
-        .key(format!("review-finding-detail-{}", finding.id))
-        .w_full()
-        .gap(crate::ds::SPACE_4)
-        .items_center()
-        .padding(6.0)
-        .child(
-            text(format!("Dismissed · {}", finding.title))
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
-                .truncate()
-                .min_w(0.0)
-                .grow(1.0),
-        )
-        .child(reaction_button(
-            k,
-            finding,
-            FindingReaction::Dismiss,
-            "Undo",
-            "review-undo",
-        ))
+fn decision_variant(active: bool) -> ButtonVariant {
+    if active {
+        ButtonVariant::Contrast
+    } else {
+        ButtonVariant::Neutral
+    }
 }
 
 fn finding_row(
     k: &Kit,
+    review: &CodeReview,
     run: &ReviewRun,
     finding: &Finding,
     lineage: bool,
-    send: Option<&'static str>,
     place: Option<(usize, usize)>,
 ) -> El {
-    if finding.reaction == Some(FindingReaction::Dismiss) {
-        return dismissed_row(k, finding);
-    }
     let id = finding.id;
     let pull_request = is_pull_request(run);
     let open = Button::new(format!("{} ↗", place_label(finding)))
@@ -3637,16 +3784,64 @@ fn finding_row(
         );
     }
     if let Some(suggestion) = &finding.suggestion {
-        item = item.child(fact(
-            "Fix",
-            text(suggestion.trim().to_owned())
-                .font(k.ty.ui)
-                .color(k.c.text_base)
-                .wrap(),
-        ));
+        item = item.child(
+            fact(
+                "Suggested fix",
+                text(suggestion.trim().to_owned())
+                    .font(k.ty.ui)
+                    .color(k.c.text_base)
+                    .wrap(),
+            )
+            .key(format!("review-suggestion-{id}")),
+        );
     }
     item = item.child(fact("Where", row().child(open)));
-    if !finding.evidence.trim().is_empty() {
+    let diff = review.diff.as_ref().filter(|d| d.run == run.id);
+    if let Some(error) = diff.and_then(|d| d.error.as_ref()) {
+        item = item.child(
+            text(error.clone())
+                .color(k.c.danger.fg)
+                .font(k.ty.small)
+                .wrap()
+                .key(format!("review-snippet-error-{id}")),
+        );
+    }
+    if let Some(lines) = diff.and_then(|d| d.snippets.get(&id))
+        && let Some(line) = finding.line
+    {
+        let mut block = col()
+            .key(format!("review-snippet-{id}"))
+            .w_full()
+            .padding(10.0)
+            .radius(k.radius.sm)
+            .fill(k.c.bg_deep);
+        for entry in lines {
+            let color = if entry.number == line {
+                roles.warning.fg
+            } else if entry.kind == rune_kit::diff::LineKind::Added {
+                roles.git.added
+            } else {
+                k.c.text_base
+            };
+            block = block.child(
+                text(format!("{}  {}", entry.number, entry.text))
+                    .font(k.ty.mono)
+                    .color(color)
+                    .wrap(),
+            );
+        }
+        let path = finding.path.clone();
+        item = item.child(block).child(
+            Button::new("Expand diff")
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.code_review.view = ReviewView::Diff;
+                    s.code_review.reveal = Some((path.clone(), line));
+                })
+                .build(k)
+                .key(format!("review-expand-diff-{id}")),
+        );
+    } else if !finding.evidence.trim().is_empty() {
         item = item.child(
             col()
                 .key(format!("review-evidence-{}", finding.id))
@@ -3693,35 +3888,129 @@ fn finding_row(
             "review-down",
         ))
         .child(el().grow(1.0));
-    if !pull_request {
-        actions = actions.child(
-            Button::new("Send to agent")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help(send.unwrap_or("Queue this finding for the checkout's agent"))
-                .disabled(send.is_some())
-                .on_press(move |s: &mut AppState| s.send_findings(Some(id)))
-                .build(k)
-                .key(format!("review-send-{id}")),
-        );
+    let run_id = run.id;
+    let active = finding.decision;
+    let fix = active == Some(FindingDecision::Fix);
+    let accepted = active == Some(FindingDecision::Accepted);
+    let false_positive = active == Some(FindingDecision::FalsePositive);
+    if let Some(decision) = active {
+        let label = match decision {
+            FindingDecision::Accepted => "Accepted risk",
+            FindingDecision::FalsePositive => "False positive",
+            FindingDecision::Fix => "Fix",
+            _ => "Decided",
+        };
+        item = item.child(note(k, label).key(format!("review-decision-{id}")));
+        if false_positive && let Some(reason) = &finding.decision_reason {
+            item = item.child(
+                text(reason.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap(),
+            );
+        }
     }
     actions = actions
-        .child(reaction_button(
-            k,
-            finding,
-            FindingReaction::Dismiss,
-            "Dismiss",
-            "review-dismiss",
-        ))
         .child(
-            Button::new("Next ›")
+            Button::new(match (fix, pull_request) {
+                (true, _) => "Undo fix",
+                (false, true) => "Note for author",
+                (false, false) => "Fix",
+            })
+            .variant(decision_variant(fix))
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut AppState, tx| {
+                s.decide_finding(id, Some(FindingDecision::Fix), None);
+                if fix {
+                    return;
+                }
+                if pull_request {
+                    if let Some(f) = s
+                        .code_review
+                        .workspace
+                        .and_then(|w| s.code_review.shown_report(w))
+                        .filter(|r| r.run == run_id)
+                        .and_then(|r| r.findings.iter().find(|f| f.id == id))
+                    {
+                        tx.copy(model::author_note(f));
+                    }
+                } else {
+                    s.send_findings(Some(id));
+                }
+            })
+            .build(k)
+            .key(format!("review-fix-{id}")),
+        )
+        .child(
+            Button::new(if accepted {
+                "Undo accept risk"
+            } else {
+                "Accept risk"
+            })
+            .variant(decision_variant(accepted))
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState| {
+                s.decide_finding(id, Some(FindingDecision::Accepted), None)
+            })
+            .build(k)
+            .key(format!("review-accept-{id}")),
+        )
+        .child(
+            Button::new(if false_positive {
+                "Undo false positive"
+            } else {
+                "False positive…"
+            })
+            .variant(decision_variant(false_positive))
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut AppState| {
+                if false_positive {
+                    s.decide_finding(id, None, None);
+                } else if s.code_review.explaining == Some((run_id, id)) {
+                    s.code_review.explaining = None;
+                } else {
+                    s.code_review.explaining = Some((run_id, id));
+                    s.code_review.reason = TextEdit::new("");
+                }
+            })
+            .build(k)
+            .key(format!("review-false-positive-{id}")),
+        )
+        .child(
+            Button::new("Skip")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .help("The next finding in the list (j)")
                 .on_press(|s: &mut AppState| s.step_finding(true))
                 .build(k)
-                .key("review-next"),
+                .key("review-skip"),
         );
+    if review.explaining == Some((run_id, id)) {
+        let too_long = review.reason.text.len() > domain::MAX_DECISION_REASON_BYTES;
+        item = item.child(
+            TextInput::new(&review.reason)
+                .label("Reason (optional)")
+                .placeholder("Reason (optional)")
+                .on_edit(|s: &mut AppState| &mut s.code_review.reason)
+                .build(k)
+                .key(format!("review-false-positive-reason-{id}")),
+        );
+        if too_long {
+            item = item.child(note(k, "Use at most 1024 bytes for the reason."));
+        }
+        item = item.child(
+            Button::new("Confirm false positive")
+                .disabled(too_long)
+                .on_press(move |s: &mut AppState| {
+                    let reason = &s.code_review.reason.text;
+                    if reason.len() <= domain::MAX_DECISION_REASON_BYTES {
+                        let reason = (!reason.is_empty()).then(|| reason.clone());
+                        s.decide_finding(id, Some(FindingDecision::FalsePositive), reason);
+                    }
+                })
+                .build(k)
+                .key(format!("review-confirm-{id}")),
+        );
+    }
     item.child(actions)
 }
 
@@ -3847,7 +4136,12 @@ fn finding_order(review: &CodeReview, workspace: WorkspaceId) -> Vec<u32> {
     review
         .shown_report(workspace)
         .map_or_else(Vec::new, |report| {
-            listed(&report.findings, &report.groups, review.filter)
+            listed(
+                &report.findings,
+                &report.groups,
+                review.filter,
+                review.only_new,
+            )
         })
 }
 
@@ -3919,7 +4213,7 @@ fn findings_key(s: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bo
         }
         (_, "d") => {
             if let Some(id) = current {
-                s.react_to_finding(id, FindingReaction::Dismiss);
+                s.decide_finding(id, Some(FindingDecision::FalsePositive), None);
             }
         }
         _ => return false,
@@ -3928,7 +4222,7 @@ fn findings_key(s: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bo
 }
 
 /// One line of the findings list: severity, title, where.
-fn finding_item(k: &Kit, finding: &Finding, chosen: bool, lineage: bool) -> El {
+fn finding_item(k: &Kit, finding: &Finding, chosen: bool, lineage: bool, short: &str) -> El {
     let id = finding.id;
     let mut item = row()
         .key(format!("review-finding-row-{id}"))
@@ -3960,17 +4254,27 @@ fn finding_item(k: &Kit, finding: &Finding, chosen: bool, lineage: bool) -> El {
                     text(finding.title.trim().to_owned())
                         .font(k.ty.small)
                         .color(k.c.text_base)
-                        .truncate(),
+                        .wrap()
+                        .max_lines(2),
                 )
                 .child(
-                    text(place_label(finding))
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .truncate(),
+                    text(
+                        finding
+                            .line
+                            .map_or_else(|| short.to_owned(), |line| format!("{short}:{line}")),
+                    )
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .truncate(),
                 ),
         );
-    if lineage {
-        item = item.child(lineage_badge(k, finding));
+    if lineage && finding.lineage == Lineage::New {
+        item = item.child(
+            text("New")
+                .font(k.ty.text_xsmall)
+                .color(k.c.warning.fg)
+                .key(format!("review-row-new-{id}")),
+        );
     }
     if chosen {
         item = item
@@ -3983,8 +4287,7 @@ fn finding_item(k: &Kit, finding: &Finding, chosen: bool, lineage: bool) -> El {
 fn filter_label(filter: FindingFilter, count: usize) -> String {
     let name = match filter {
         FindingFilter::Open => "Open",
-        FindingFilter::New => "New",
-        FindingFilter::Dismissed => "Dismissed",
+        FindingFilter::FalsePositive => "False positive",
     };
     format!("{name} {count}")
 }
@@ -3996,16 +4299,15 @@ fn findings(s: &AppState, k: &Kit, run: &ReviewRun) -> El {
     };
     let review = &s.code_review;
     let lineage = report.previous.is_some();
-    let send = s.send_destination(run).err();
-    let filters = [
-        FindingFilter::Open,
-        FindingFilter::New,
-        FindingFilter::Dismissed,
-    ];
+    let filters = [FindingFilter::Open, FindingFilter::FalsePositive];
     let labels: Vec<String> = filters
         .iter()
         .map(|filter| {
-            let count = report.findings.iter().filter(|f| filter.keeps(f)).count();
+            let count = report
+                .findings
+                .iter()
+                .filter(|f| filter.keeps(f, review.only_new))
+                .count();
             filter_label(*filter, count)
         })
         .collect();
@@ -4037,12 +4339,17 @@ fn findings(s: &AppState, k: &Kit, run: &ReviewRun) -> El {
     })
     .build(k)
     .key("review-grouping");
-    let order = listed(&report.findings, &report.groups, review.filter);
+    let order = listed(
+        &report.findings,
+        &report.groups,
+        review.filter,
+        review.only_new,
+    );
     let shown = shown_finding(&order, review.chosen);
     let mut list = col()
         .key("review-finding-list")
         .role("listbox")
-        .label("Findings: j and k move, o opens, a asks the chat, d dismisses")
+        .label("Findings: j and k move, o opens, a asks the chat, d toggles false positive")
         .w_full()
         .gap(crate::ds::SPACE_1)
         .focusable(true)
@@ -4051,14 +4358,20 @@ fn findings(s: &AppState, k: &Kit, run: &ReviewRun) -> El {
         let kept: Vec<&Finding> = group
             .iter()
             .map(|at| &report.findings[*at])
-            .filter(|finding| review.filter.keeps(finding))
+            .filter(|finding| review.filter.keeps(finding, review.only_new))
             .collect();
         if kept.is_empty() {
             continue;
         }
         list = list.child(group_header(k, review.grouping, key, kept.len()));
         for finding in kept {
-            list = list.child(finding_item(k, finding, shown == Some(finding.id), lineage));
+            list = list.child(finding_item(
+                k,
+                finding,
+                shown == Some(finding.id),
+                lineage,
+                &report.places[&finding.path],
+            ));
         }
     }
     if order.is_empty() {
@@ -4066,16 +4379,16 @@ fn findings(s: &AppState, k: &Kit, run: &ReviewRun) -> El {
             k,
             match review.filter {
                 FindingFilter::Open if report.findings.is_empty() => "The review found nothing.",
-                FindingFilter::Open => "Every finding is dismissed.",
-                FindingFilter::New => "Nothing new since the last run.",
-                FindingFilter::Dismissed => "Nothing dismissed.",
+                _ if review.only_new => "No new findings in this group.",
+                FindingFilter::Open => "Every finding is marked false positive.",
+                FindingFilter::FalsePositive => "No false positives.",
             },
         ));
     }
     if !report.resolved.is_empty() {
         list = list.child(resolved_group(s, k, report));
     }
-    let hints = text("j / k move · o open · a ask · d dismiss")
+    let hints = text("j / k move · o open · a ask · d false positive")
         .key("review-keys")
         .font(k.ty.small)
         .color(k.c.text_faint)
@@ -4085,7 +4398,22 @@ fn findings(s: &AppState, k: &Kit, run: &ReviewRun) -> El {
         .w(FINDINGS_LIST_W)
         .gap(crate::ds::SPACE_4)
         .child(filter)
-        .child(row().w_full().child(el().grow(1.0)).child(grouping))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .children(lineage.then(|| {
+                    rune_kit::Checkbox::new(review.only_new)
+                        .label("Only new")
+                        .on_toggle(|s: &mut AppState| {
+                            s.code_review.only_new = !s.code_review.only_new
+                        })
+                        .build(k)
+                        .key("review-only-new")
+                }))
+                .child(el().grow(1.0))
+                .child(grouping),
+        )
         .child(list)
         .child(hints);
     let position = shown.and_then(|id| order.iter().position(|at| *at == id));
@@ -4096,22 +4424,54 @@ fn findings(s: &AppState, k: &Kit, run: &ReviewRun) -> El {
         .gap(crate::ds::SPACE_6);
     if let Some(finding) = shown.and_then(|id| report.findings.iter().find(|f| f.id == id)) {
         let place = position.map(|at| (at + 1, order.len()));
-        detail = detail.child(finding_row(k, run, finding, lineage, send, place));
+        detail = detail.child(finding_row(k, review, run, finding, lineage, place));
     }
-    let chat = chat_panel(s, k, run, report);
+    if review.focus {
+        detail = detail.focusable(true).on_key(findings_key);
+    }
+    let slot = (run.workspace_id, lane(&run.target));
+    let show_chat = review.chats.contains_key(&slot)
+        || review.chat_starting == Some(run.id)
+        || review.chat_open.contains(&slot);
     let mut columns = row()
         .w_full()
         .gap(crate::ds::SPACE_7)
         .items_start()
-        .child(column);
-    if room_for_chat_column(s) {
+        .children((!review.focus).then_some(column));
+    if !show_chat {
+        columns = columns.child(detail);
+    } else if room_for_chat_column(s) {
         columns = columns
             .child(detail)
-            .child(col().w(CHAT_COLUMN_W).child(chat));
+            .child(col().w(CHAT_COLUMN_W).child(chat_panel(s, k, run, report)));
     } else {
-        columns = columns.child(detail.child(chat));
+        columns = columns.child(detail.child(chat_panel(s, k, run, report)));
     }
-    col().key("review-findings").w_full().child(columns)
+    let focus = Button::new("Focus")
+        .control_size(ControlSize::Small)
+        .variant(if s.code_review.focus {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::GhostMuted
+        })
+        .on_press_tx(|s: &mut AppState, tx| {
+            s.code_review.focus = !s.code_review.focus;
+            tx.focus(
+                if s.code_review.focus {
+                    "review-detail"
+                } else {
+                    "review-finding-list"
+                },
+                true,
+            );
+        })
+        .build(k)
+        .key("review-focus-toggle");
+    col()
+        .key("review-findings")
+        .w_full()
+        .child(row().child(focus))
+        .child(columns)
 }
 
 const FINDINGS_LIST_W: f32 = 300.0;
@@ -4282,7 +4642,7 @@ fn chat_panel(s: &AppState, k: &Kit, run: &ReviewRun, report: &Report) -> El {
         let standing = report
             .findings
             .iter()
-            .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+            .filter(|finding| finding.is_standing())
             .count();
         panel = panel.child(
             col()
@@ -4734,7 +5094,7 @@ fn review_tabs(s: &AppState, k: &Kit, run: &ReviewRun, report: Option<&Report>) 
         report
             .findings
             .iter()
-            .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+            .filter(|finding| finding.is_standing())
             .count()
     });
     let labels: Vec<String> = REVIEW_VIEWS
@@ -4747,6 +5107,7 @@ fn review_tabs(s: &AppState, k: &Kit, run: &ReviewRun, report: Option<&Report>) 
             ReviewView::Graph => "Graph".into(),
         })
         .collect();
+    let slot = (run.workspace_id, lane(&run.target));
     let actions = row()
         .key("review-actions")
         .w_full()
@@ -4769,6 +5130,17 @@ fn review_tabs(s: &AppState, k: &Kit, run: &ReviewRun, report: Option<&Report>) 
             })
             .build(k)
             .key("review-view"),
+        )
+        .child(
+            Button::new("Ask AI")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.code_review.chat_open.insert(slot);
+                    s.code_review.view = ReviewView::Findings;
+                })
+                .build(k)
+                .key("review-ask-ai"),
         )
         .child(el().grow(1.0));
     if is_pull_request(run) {
@@ -5191,7 +5563,7 @@ pub fn fix_loop_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             report
                 .findings
                 .iter()
-                .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+                .filter(|finding| finding.is_standing())
                 .count()
         });
     crate::modal::Modal::new("review-fix-loop-dialog", "Start a fix loop?")
@@ -5324,7 +5696,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         Some(run) => {
             let completed = run.status == ReviewStatus::Completed;
             let report = run_report(s, run);
-            let banner = verdict_banner(k, run, report.filter(|_| completed), head);
+            let banner = verdict_banner(s, layer, k, run, report.filter(|_| completed), head);
             let led = banner.is_some();
             body = body.children(banner);
             if !led {
@@ -5371,7 +5743,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .wrap(),
                 );
             }
-            if !s.code_review.customizing {
+            if run.verdict.is_none() && !s.code_review.customizing {
                 body = body.child(sentence(s, k, layer, workspace, Some(run)));
             }
             if !completed {
@@ -5450,6 +5822,8 @@ mod tests {
             suggestion: None,
             lineage: Lineage::New,
             reaction: None,
+            decision: None,
+            decision_reason: None,
             hypothesis: None,
             kb_ref: None,
             reachability: None,
@@ -5718,7 +6092,7 @@ mod tests {
         );
     }
 
-    fn keys(state: AppState) -> Vec<String> {
+    fn runtime(state: AppState) -> rune::Runtime<AppState> {
         use rune::{Env, Runtime};
         let mut rt = Runtime::new(
             state,
@@ -5731,7 +6105,349 @@ mod tests {
         );
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
-        rt.elements().into_iter().filter_map(|e| e.key).collect()
+        rt
+    }
+    fn keys(state: AppState) -> Vec<String> {
+        runtime(state)
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .collect()
+    }
+
+    fn present(rt: &rune::Runtime<AppState>, key: &str) -> bool {
+        rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+    }
+    fn text_under(rt: &rune::Runtime<AppState>, key: &str) -> Vec<String> {
+        let elements = rt.elements();
+        let Some(root) = elements.iter().find(|e| e.key.as_deref() == Some(key)) else {
+            return vec![];
+        };
+        elements
+            .iter()
+            .filter(|e| e.path.starts_with(&root.path))
+            .filter_map(|e| e.text.clone())
+            .collect()
+    }
+    fn tap(rt: &mut rune::Runtime<AppState>, key: &str) {
+        assert!(present(rt, key), "missing {key}");
+        rune::motion_gate::Run::tap(rt, key);
+        rt.frame(0.2);
+    }
+
+    fn tray(previous: bool) -> (AppState, ReviewRun) {
+        let (mut s, w) = fixture_state();
+        let mut r = completed(w, workspace_target(w));
+        r.verdict = Some(Verdict::Review);
+        r.score = Some(4.0);
+        with_report(
+            &mut s,
+            &r,
+            vec![
+                finding(1, "a.rs", Some(2), Severity::P1),
+                finding(2, "b.rs", None, Severity::P2),
+                finding(3, "c.rs", Some(3), Severity::P2),
+            ],
+            vec![],
+            previous.then(ReviewId::new),
+        );
+        (s, r)
+    }
+
+    #[test]
+    fn the_approval_label_shows_only_when_auto_approvable() {
+        for approved in [false, true] {
+            let (mut s, w) = fixture_state();
+            let mut r = completed(w, workspace_target(w));
+            r.verdict = Some(Verdict::Ok);
+            r.auto_approvable = approved;
+            with_report(&mut s, &r, vec![], vec![], None);
+            let rt = runtime(s);
+            let words = rt
+                .elements()
+                .into_iter()
+                .flat_map(|e| [e.text, e.label])
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!words.contains("needs a person"));
+            assert_eq!(words.contains("auto-approvable"), approved);
+        }
+    }
+    #[test]
+    fn partial_coverage_opens_the_summary() {
+        let (mut s, w) = fixture_state();
+        let mut r = completed(w, workspace_target(w));
+        r.verdict = Some(Verdict::Ok);
+        r.coverage.truncated.push("b".into());
+        r.coverage.unverified = 1;
+        with_report(&mut s, &r, vec![], vec![], None);
+        let mut rt = runtime(s);
+        assert_eq!(
+            text_under(&rt, "review-unchecked"),
+            ["1 finding could not be checked"]
+        );
+        tap(&mut rt, "review-partial-coverage");
+        assert_eq!(rt.state.code_review.view, ReviewView::Summary);
+    }
+    #[test]
+    fn a_completed_run_has_a_two_row_header() {
+        let mut rt = runtime(tray(false).0);
+        assert!(present(&rt, "review-banner") && present(&rt, "review-run-again"));
+        assert!(!present(&rt, "review-sentence"));
+        tap(&mut rt, "review-run-again-more");
+        assert!(present(&rt, "review-word-depth-trigger"));
+        tap(&mut rt, "review-word-depth-trigger");
+        assert_eq!(rt.state.code_review.picker, Some(Picker::Depth));
+        tap(&mut rt, "review-word-depth-trigger");
+        tap(&mut rt, "review-customize");
+        assert!(rt.state.code_review.customizing);
+        let (mut s, w) = fixture_state();
+        let mut r = run(ReviewId::new(), Some(ReviewStage::Pack), false);
+        r.workspace_id = w;
+        r.target = workspace_target(w);
+        s.apply_review_run(&r);
+        assert!(present(&runtime(s), "review-sentence"));
+    }
+    #[test]
+    fn only_new_needs_a_previous_run() {
+        assert!(!present(&runtime(tray(false).0), "review-only-new"));
+        let mut rt = runtime(tray(true).0);
+        assert!(!rt.state.code_review.only_new);
+        tap(&mut rt, "review-only-new");
+        assert!(rt.state.code_review.only_new);
+    }
+    #[test]
+    fn a_row_shows_the_short_place_and_new() {
+        let (mut s, w) = fixture_state();
+        let r = completed(w, workspace_target(w));
+        with_report(
+            &mut s,
+            &r,
+            vec![finding(1, "src/bot/commands.ts", Some(14), Severity::P1)],
+            vec![],
+            Some(ReviewId::new()),
+        );
+        let rt = runtime(s);
+        let key = "review-finding-row-1";
+        let row = text_under(&rt, key);
+        assert!(row.contains(&"commands.ts:14".to_owned()) && row.contains(&"New".to_owned()));
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some(key)
+                && e.label
+                    .as_deref()
+                    .is_some_and(|t| t.contains("src/bot/commands.ts"))
+        }));
+        assert!(!present(&runtime(tray(false).0), "review-row-new-1"));
+    }
+    #[test]
+    fn the_chat_mounts_on_demand() {
+        let mut rt = runtime(tray(false).0);
+        assert!(!present(&rt, "review-chat"));
+        tap(&mut rt, "review-ask-ai");
+        assert!(present(&rt, "review-chat"));
+        let (mut s, _) = tray(false);
+        assert!(findings_key(
+            &mut s,
+            &rune::KeyEvent {
+                key: rune::Key::Text("a".into()),
+                mods: Default::default()
+            },
+            &mut rune::Tx::default()
+        ));
+        assert!(present(&runtime(s), "review-chat"));
+        let (mut s, r) = tray(false);
+        let row = s
+            .rows
+            .iter_mut()
+            .find(|row| row.workspace_id == r.workspace_id)
+            .unwrap();
+        row.running = false;
+        s.code_review.chats.insert(
+            (r.workspace_id, Lane::Workspace),
+            ReviewChat {
+                session: row.id,
+                run: r.id,
+            },
+        );
+        assert!(present(&runtime(s), "review-chat-old"));
+    }
+
+    fn apply_patch(s: &mut AppState, r: &ReviewRun) {
+        let patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,3 @@\n one\n+two\n three\n";
+        assert!(s.apply_review_diff(
+            r.id,
+            Ok(domain::WorkspaceDiff {
+                workspace_id: r.workspace_id,
+                branch: None,
+                files: vec![domain::DiffFile {
+                    path: "a.rs".into(),
+                    status: domain::DiffStatus::Modified,
+                    additions: 1,
+                    deletions: 0,
+                    binary: false,
+                    truncated: false,
+                    patch: patch.into()
+                }],
+                truncated: false
+            })
+        ));
+    }
+    #[test]
+    fn findings_ask_for_the_reviewed_diff_once() {
+        let (mut s, r) = tray(false);
+        let rx = connected(&mut s);
+        s.sync_review();
+        assert_eq!(s.code_review.diff.as_ref().map(|d| d.run), Some(r.id));
+        reconnected(&mut s);
+        assert!(s.code_review.diff.is_none());
+        s.sync_review();
+        apply_patch(&mut s, &r);
+        s.code_review.view = ReviewView::Diff;
+        s.sync_review();
+        assert!(s.code_review.diff.as_ref().unwrap().loaded);
+        assert_eq!(s.code_review.diff_state.files().len(), 1);
+        assert_eq!(
+            rx.try_iter()
+                .filter(|c| matches!(c, crate::connection::Command::GetReviewDiff { .. }))
+                .count(),
+            2
+        );
+    }
+    fn reviewed() -> (AppState, ReviewRun) {
+        let (mut s, r) = tray(false);
+        s.code_review.view = ReviewView::Diff;
+        s.sync_review();
+        s.code_review.view = ReviewView::Findings;
+        (s, r)
+    }
+    #[test]
+    fn snippets_are_built_when_the_diff_arrives() {
+        let (mut s, r) = reviewed();
+        apply_patch(&mut s, &r);
+        assert_eq!(
+            s.code_review
+                .diff
+                .as_ref()
+                .unwrap()
+                .snippets
+                .get(&1)
+                .map(Vec::len),
+            Some(3)
+        );
+    }
+    #[test]
+    fn the_detail_shows_the_reviewed_lines() {
+        let (mut s, r) = reviewed();
+        apply_patch(&mut s, &r);
+        let mut rt = runtime(s);
+        let lines = text_under(&rt, "review-snippet-1").join(" ");
+        for word in ["1", "one", "2", "two", "3", "three"] {
+            assert!(lines.contains(word), "{lines}");
+        }
+        assert!(!present(&rt, "review-evidence-1"));
+        tap(&mut rt, "review-expand-diff-1");
+        assert_eq!(rt.state.code_review.view, ReviewView::Diff);
+        assert_eq!(rt.state.code_review.reveal, Some(("a.rs".into(), 2)));
+        let (mut s, r) = reviewed();
+        apply_patch(&mut s, &r);
+        s.code_review.chosen = Some(2);
+        let rt = runtime(s);
+        assert!(present(&rt, "review-evidence-2") && !present(&rt, "review-snippet-2"));
+    }
+    #[test]
+    fn a_failed_diff_read_shows_why_and_the_evidence() {
+        let (mut s, r) = reviewed();
+        s.apply_review_diff(r.id, Err("tree gone".into()));
+        let rt = runtime(s);
+        assert_eq!(text_under(&rt, "review-snippet-error-1"), ["tree gone"]);
+        assert_eq!(text_under(&rt, "review-evidence-1"), ["evidence"]);
+    }
+    #[test]
+    fn optional_rows_show_only_with_their_data() {
+        let (mut s, r) = tray(false);
+        s.code_review
+            .reports
+            .get_mut(&(r.workspace_id, Lane::Workspace))
+            .unwrap()
+            .findings[0]
+            .suggestion = Some("check the bound".into());
+        let rt = runtime(s);
+        assert_eq!(
+            text_under(&rt, "review-suggestion-1"),
+            ["Suggested fix", "check the bound"]
+        );
+        let rt = runtime(tray(false).0);
+        assert!(!present(&rt, "review-suggestion-1") && !present(&rt, "review-reachability-1"));
+    }
+
+    #[test]
+    fn the_action_bar_records_decisions() {
+        use crate::connection::Command;
+        let (mut s, r) = tray(false);
+        let rx = connected(&mut s);
+        let mut rt = runtime(s);
+        let decision = |rx: &flume::Receiver<Command>, expected, why: Option<&str>| {
+            assert!(
+                matches!(rx.try_recv(),Ok(Command::SetFindingDecision{finding_id:1,decision,reason,..}) if decision==expected&&reason.as_deref()==why)
+            );
+        };
+        tap(&mut rt, "review-accept-1");
+        decision(&rx, Some(FindingDecision::Accepted), None);
+        assert!(present(&rt, "review-decision-1"));
+        assert_eq!(text_under(&rt, "review-accept-1"), ["Undo accept risk"]);
+        tap(&mut rt, "review-accept-1");
+        decision(&rx, None, None);
+        assert_eq!(text_under(&rt, "review-accept-1"), ["Accept risk"]);
+        tap(&mut rt, "review-fix-1");
+        decision(&rx, Some(FindingDecision::Fix), None);
+        assert_eq!(text_under(&rt, "review-fix-1"), ["Undo fix"]);
+        assert!(rt.state.code_review.errors.contains_key(&r.workspace_id));
+        tap(&mut rt, "review-false-positive-1");
+        rt.state.code_review.reason = TextEdit::new("guarded");
+        tap(&mut rt, "review-confirm-1");
+        decision(&rx, Some(FindingDecision::FalsePositive), Some("guarded"));
+        tap(&mut rt, "review-skip");
+        assert_eq!(rt.state.code_review.chosen, Some(3));
+        tap(&mut rt, "review-false-positive-3");
+        rt.state.code_review.reason = TextEdit::new("á".repeat(513));
+        tap(&mut rt, "review-confirm-3");
+        assert!(rx.is_empty());
+        let (mut s, w) = fixture_state();
+        let rx = connected(&mut s);
+        let r = completed(w, pull_request(w, 7));
+        let mut f = finding(1, "a.rs", Some(2), Severity::P1);
+        f.suggestion = Some("repair".into());
+        with_report(&mut s, &r, vec![f], vec![], None);
+        let mut rt = runtime(s);
+        tap(&mut rt, "review-fix-1");
+        decision(&rx, Some(FindingDecision::Fix), None);
+        let note = rt.copy_request.as_ref().unwrap().content().text();
+        for word in ["finding 1", "a.rs:2", "body", "repair"] {
+            assert!(note.contains(word));
+        }
+        assert!(rx.is_empty());
+    }
+    #[test]
+    fn focus_mode_steps_without_deciding() {
+        let (mut s, _) = tray(false);
+        let rx = connected(&mut s);
+        let mut rt = runtime(s);
+        tap(&mut rt, "review-focus-toggle");
+        assert!(rt.state.code_review.focus);
+        rt.frame(0.25);
+        assert!(!present(&rt, "review-finding-list"));
+        assert_eq!(text_under(&rt, "review-finding-place"), ["1 of 3"]);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("j".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.3);
+        assert_eq!(text_under(&rt, "review-finding-place"), ["2 of 3"]);
+        tap(&mut rt, "review-focus-toggle");
+        assert!(present(&rt, "review-finding-list"));
+        assert_eq!(rt.state.code_review.chosen, Some(2));
+        assert!(rx.is_empty());
     }
 
     fn has(keys: &[String], key: &str) -> bool {
@@ -5760,7 +6476,8 @@ mod tests {
         );
         let shown = keys(state);
         assert!(has(&shown, "review-lineage-1"), "{shown:?}");
-        assert!(has(&shown, "review-lineage-2"));
+        assert!(has(&shown, "review-row-new-2"));
+        assert!(!has(&shown, "review-row-new-1"));
         assert!(has(&shown, "review-resolved"));
         assert!(
             !has(&shown, "review-resolved-0"),
@@ -5790,7 +6507,7 @@ mod tests {
         let (mut state, workspace) = fixture_state();
         let run = completed(workspace, workspace_target(workspace));
         let mut dismissed = finding(2, "a.rs", Some(4), Severity::P2);
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(domain::FindingDecision::FalsePositive);
         let mut liked = finding(1, "a.rs", Some(2), Severity::P1);
         liked.reaction = Some(FindingReaction::Up);
         with_report(
@@ -5816,8 +6533,8 @@ mod tests {
         for key in [
             "review-up-1",
             "review-down-1",
-            "review-dismiss-1",
-            "review-send-1",
+            "review-false-positive-1",
+            "review-fix-1",
         ] {
             assert!(has(&shown, key), "{key}: {shown:?}");
         }
@@ -5830,14 +6547,11 @@ mod tests {
         let (mut state, workspace) = fixture_state();
         let run = completed(workspace, workspace_target(workspace));
         with_report(&mut state, &run, vec![liked, dismissed], Vec::new(), None);
-        state.code_review.filter = FindingFilter::Dismissed;
+        state.code_review.filter = FindingFilter::FalsePositive;
         let shown = keys(state);
         assert!(has(&shown, "review-finding-row-2"), "{shown:?}");
-        assert!(has(&shown, "review-undo-2"));
-        assert!(
-            !has(&shown, "review-up-2"),
-            "a dismissed finding is collapsed"
-        );
+        assert!(has(&shown, "review-decision-2"));
+        assert!(has(&shown, "review-up-2"));
     }
 
     #[test]
@@ -5852,13 +6566,13 @@ mod tests {
             None,
         );
         let before = state.code_review.revision;
-        state.react_to_finding(1, FindingReaction::Dismiss);
+        state.decide_finding(1, Some(FindingDecision::FalsePositive), None);
         let reaction = |state: &AppState| {
-            state.code_review.reports[&(workspace, Lane::Workspace)].findings[0].reaction
+            state.code_review.reports[&(workspace, Lane::Workspace)].findings[0].decision
         };
-        assert_eq!(reaction(&state), Some(FindingReaction::Dismiss));
+        assert_eq!(reaction(&state), Some(FindingDecision::FalsePositive));
         assert!(state.code_review.revision > before, "annotations rebuild");
-        state.react_to_finding(1, FindingReaction::Dismiss);
+        state.decide_finding(1, Some(FindingDecision::FalsePositive), None);
         assert_eq!(reaction(&state), None);
     }
 
@@ -6028,7 +6742,7 @@ mod tests {
     #[test]
     fn send_all_and_fix_leave_dismissed_findings_out() {
         let mut dismissed = finding(1, "a.rs", Some(2), Severity::P0);
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(domain::FindingDecision::FalsePositive);
         let kept = finding(2, "b.rs", Some(4), Severity::P1);
         let (prompt, left_out) = standing_prompt(&[dismissed, kept]);
         assert_eq!(left_out, 0);
@@ -6077,7 +6791,7 @@ mod tests {
         };
         assert_eq!(text_under("review-up-1"), ["👍"]);
         assert_eq!(text_under("review-down-1"), ["👎"]);
-        assert_eq!(text_under("review-dismiss-1"), ["Dismiss"]);
+        assert_eq!(text_under("review-false-positive-1"), ["False positive…"]);
     }
 
     #[test]
@@ -6303,7 +7017,15 @@ mod tests {
             args: vec![],
             created_at: Timestamp::now(),
         }];
+        store.app_state.insert(
+            0,
+            (
+                crate::launch::DEFAULT_AGENT_KEY.into(),
+                format!("profile:{id}"),
+            ),
+        );
         state.refresh_reviewers();
+        assert_eq!(state.code_review.reviewer().unwrap().profile, Some(id));
         let work = state
             .code_review
             .offered
@@ -6892,7 +7614,7 @@ mod tests {
         );
         state.step_finding(true);
         assert_eq!(state.code_review.chosen, Some(2));
-        state.react_to_finding(2, FindingReaction::Dismiss);
+        state.decide_finding(2, Some(FindingDecision::FalsePositive), None);
         let order = finding_order(&state.code_review, workspace);
         assert_eq!(shown_finding(&order, state.code_review.chosen), Some(1));
         let shown = keys(state);
@@ -7013,7 +7735,7 @@ mod tests {
             None,
         );
         let shown = keys(state);
-        assert!(has(&shown, "review-score-badge"), "{shown:?}");
+        assert!(has(&shown, "review-verdict"), "{shown:?}");
         assert!(has(&shown, "review-hypothesis-1"));
         assert!(
             !has(&shown, "review-hypothesis-2"),

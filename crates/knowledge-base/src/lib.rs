@@ -123,7 +123,7 @@ pub fn learned_rules(suppressions: &[ReviewSuppression]) -> String {
     clip(&out, MAX_FILE_BYTES).to_owned()
 }
 
-/// One 👎 the project's feedback holds.
+/// One finding the project marked false positive or 👎.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FalsePositive {
     pub fingerprint: String,

@@ -1425,22 +1425,124 @@ fn lineage_marks_new_persisting_and_resolved() {
     assert!(three.resolved.is_empty());
 }
 
-fn react(
+fn decide(
     client: &client::Client,
     review_id: ReviewId,
     finding_id: u32,
-    reaction: Option<domain::FindingReaction>,
+    decision: Option<domain::FindingDecision>,
 ) {
     assert_eq!(
         client
-            .request(Request::SetFindingFeedback {
+            .request(Request::SetFindingDecision {
                 review_id,
                 finding_id,
-                reaction,
+                decision,
+                reason: None,
             })
-            .expect("SetFindingFeedback"),
+            .expect("SetFindingDecision"),
         Response::Ack
     );
+}
+
+#[test]
+fn finding_decisions_validate_their_reason() {
+    use domain::FindingDecision::{Accepted, FalsePositive};
+    let harness = common::Harness::new();
+    install_reviewer(
+        &harness,
+        &answer(&[finding(2, "P1", "logic", "price + qty")]),
+        Reviewer::Answers,
+    );
+    let repo = seeded_repo();
+    let daemon = boot(&harness);
+    let client = daemon.connect("scenario-review");
+    let workspace_id = workspace_at(&client, repo.path());
+    let run = review_to_completion(
+        &harness,
+        &client,
+        &client.events(),
+        ReviewTarget::Workspace {
+            workspace_id,
+            base: None,
+        },
+    );
+    let id = get(&client, run).1[0].id;
+    let set = |review_id, finding_id, decision, reason| {
+        client.request(Request::SetFindingDecision {
+            review_id,
+            finding_id,
+            decision,
+            reason,
+        })
+    };
+    let reason = "á".repeat(512);
+    assert_eq!(
+        set(run, id, Some(FalsePositive), Some(reason.clone())).unwrap(),
+        Response::Ack
+    );
+    for (decision, text) in [
+        (Some(FalsePositive), format!("{reason}!")),
+        (Some(Accepted), String::new()),
+        (None, "clear".into()),
+    ] {
+        assert!(
+            matches!(set(run,id,decision,Some(text)),Err(client::ClientError::Protocol(error)) if error.code==ErrorCode::InvalidRequest)
+        );
+    }
+    assert_eq!(get(&client, run).1[0].decision_reason, Some(reason));
+    for (review, finding) in [(run, 99), (ReviewId::new(), id)] {
+        assert!(
+            matches!(set(review,finding,None,None),Err(client::ClientError::Protocol(error)) if error.code==ErrorCode::NotFound)
+        );
+    }
+}
+
+#[test]
+fn accepted_risk_keeps_the_score_and_false_positive_rescores() {
+    use domain::FindingDecision::{Accepted, FalsePositive, Fix};
+    let harness = common::Harness::new();
+    install_reviewer(
+        &harness,
+        &answer(&[finding(2, "P1", "logic", "price + qty")]),
+        Reviewer::Answers,
+    );
+    let repo = seeded_repo();
+    let daemon = boot(&harness);
+    let client = daemon.connect("scenario-review");
+    let workspace_id = workspace_at(&client, repo.path());
+    let events = client.events();
+    let review_id = review_to_completion(
+        &harness,
+        &client,
+        &events,
+        ReviewTarget::Workspace {
+            workspace_id,
+            base: None,
+        },
+    );
+    let (initial, findings) = get(&client, review_id);
+    assert_eq!(initial.verdict, Some(Verdict::Review));
+    for decision in [Some(Accepted), Some(Fix), Some(FalsePositive), None] {
+        assert_eq!(
+            client
+                .request(Request::SetFindingDecision {
+                    review_id,
+                    finding_id: findings[0].id,
+                    decision,
+                    reason: None
+                })
+                .unwrap(),
+            Response::Ack
+        );
+        let (run, updated) = get(&client, review_id);
+        assert_eq!(updated[0].decision, decision);
+        if decision == Some(FalsePositive) {
+            assert!(run.score > initial.score);
+            assert_eq!(run.verdict, Some(Verdict::Ok));
+        } else {
+            assert_eq!((run.score, run.verdict), (initial.score, initial.verdict));
+        }
+    }
 }
 
 #[test]
@@ -1469,25 +1571,28 @@ fn feedback_dismiss_recomputes_score_and_verdict() {
     assert_eq!(run.verdict, Some(Verdict::Block));
     let id = findings[0].id;
 
-    react(
+    decide(
         &client,
         review_id,
         id,
-        Some(domain::FindingReaction::Dismiss),
+        Some(domain::FindingDecision::FalsePositive),
     );
     let dismissed = wait_run(&events, review_id, |run| run.verdict == Some(Verdict::Ok));
     assert_eq!(dismissed.score, Some(5.0));
     let (run, findings) = get(&client, review_id);
     assert_eq!((run.verdict, run.score), (Some(Verdict::Ok), Some(5.0)));
-    assert_eq!(findings[0].reaction, Some(domain::FindingReaction::Dismiss));
+    assert_eq!(
+        findings[0].decision,
+        Some(domain::FindingDecision::FalsePositive)
+    );
 
-    react(&client, review_id, id, None);
+    decide(&client, review_id, id, None);
     wait_run(&events, review_id, |run| {
         run.verdict == Some(Verdict::Block)
     });
     let (run, findings) = get(&client, review_id);
     assert_eq!((run.verdict, run.score), (Some(Verdict::Block), Some(2.5)));
-    assert_eq!(findings[0].reaction, None);
+    assert_eq!(findings[0].decision, None);
 
     assert!(matches!(
         client.request(Request::SetFindingFeedback {
@@ -1534,11 +1639,11 @@ fn dismissals_suppress_a_rule_until_undone() {
     assert_eq!(findings.len(), 3);
     assert!(config(&client, workspace).suppressions.is_empty());
     for finding in &findings {
-        react(
+        decide(
             &client,
             first,
             finding.id,
-            Some(domain::FindingReaction::Dismiss),
+            Some(domain::FindingDecision::FalsePositive),
         );
     }
     let suppressions = config(&client, workspace).suppressions;
@@ -2114,11 +2219,11 @@ fn lifting_a_dismissal_rescores_its_run() {
     );
     let (run, findings) = get(&client, review_id);
     assert_eq!(run.verdict, Some(Verdict::Review));
-    react(
+    decide(
         &client,
         review_id,
         findings[0].id,
-        Some(domain::FindingReaction::Dismiss),
+        Some(domain::FindingDecision::FalsePositive),
     );
     wait_run(&events, review_id, |run| run.verdict == Some(Verdict::Ok));
     let suppression = config(&client, workspace)

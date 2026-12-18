@@ -458,6 +458,7 @@ fn request_name(request: &Request) -> &'static str {
         Request::ListReviews { .. } => "ListReviews",
         Request::GetReviewDiff { .. } => "GetReviewDiff",
         Request::SetFindingFeedback { .. } => "SetFindingFeedback",
+        Request::SetFindingDecision { .. } => "SetFindingDecision",
         Request::ClearReviewSuppression { .. } => "ClearReviewSuppression",
         Request::GetReviewDiagram { .. } => "GetReviewDiagram",
         Request::GetReviewStats { .. } => "GetReviewStats",

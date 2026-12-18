@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use domain::{
-    Coverage, Finding, FindingReaction, Lineage, ProjectId, ReviewId, ReviewRequest, ReviewRun,
-    ReviewStage, ReviewStatus, ReviewSuppression, ReviewTarget, SessionId, Severity,
-    SuppressionKind, Tier, Timestamp, Verdict, WorkspaceId,
+    Coverage, Finding, FindingDecision, FindingReaction, Lineage, ProjectId, ReviewId,
+    ReviewRequest, ReviewRun, ReviewStage, ReviewStatus, ReviewSuppression, ReviewTarget,
+    SessionId, Severity, SuppressionKind, Tier, Timestamp, Verdict, WorkspaceId,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -191,8 +191,21 @@ pub fn get(conn: &Connection, id: ReviewId) -> Result<Option<(ReviewRun, Vec<Fin
         .map(|row| row?)
         .collect::<Result<Vec<_>, _>>()?;
     let reactions = reactions(conn, id)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT finding_id,decision,reason FROM review_decisions WHERE review_id=?1",
+    )?;
+    let mut rows = stmt.query(params![id.to_string()])?;
+    let mut decisions = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let decision = parse_tag("FindingDecision", &row.get::<_, String>(1)?, DECISIONS)?;
+        decisions.insert(row.get::<_, u32>(0)?, (decision, row.get(2)?));
+    }
     for finding in &mut findings {
         finding.reaction = reactions.get(&finding.id).copied();
+        if let Some((decision, reason)) = decisions.remove(&finding.id) {
+            finding.decision = Some(decision);
+            finding.decision_reason = reason;
+        }
     }
     Ok(Some((run, findings)))
 }
@@ -273,6 +286,27 @@ pub fn prune(
 
 const MAX_FEEDBACK_ROWS: u32 = 10_000;
 
+pub fn set_decision(
+    conn: &Connection,
+    project: ProjectId,
+    review: ReviewId,
+    finding: &Finding,
+    decision: FindingDecision,
+    reason: Option<&str>,
+) -> Result<(), DbError> {
+    conn.prepare_cached("INSERT INTO review_decisions (review_id, finding_id, project_id, fingerprint, rule_id, \
+         category, severity, decision, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT (review_id, finding_id) DO UPDATE SET decision=?8, reason=?9, created_at=?10, counted=1")?
+    .execute(params![review.to_string(),finding.id,project.to_string(),finding.fingerprint,finding.rule_id,finding.category,severity_tag(finding.severity),tag(decision,DECISIONS),reason,ts_to_str(&Timestamp::now())])?;
+    Ok(())
+}
+
+pub fn clear_decision(conn: &Connection, review: ReviewId, finding: u32) -> Result<(), DbError> {
+    conn.prepare_cached("DELETE FROM review_decisions WHERE review_id=?1 AND finding_id=?2")?
+        .execute(params![review.to_string(), finding])?;
+    Ok(())
+}
+
 pub fn set_feedback(
     conn: &Connection,
     project: ProjectId,
@@ -305,11 +339,13 @@ pub fn clear_feedback(conn: &Connection, review: ReviewId, finding: u32) -> Resu
     Ok(())
 }
 
-/// The project's newest [`MAX_FEEDBACK_ROWS`] reactions.
+/// Limit each source independently so reactions cannot displace false positives.
 pub fn feedback(conn: &Connection, project: ProjectId) -> Result<Vec<review::Feedback>, DbError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT fingerprint, rule_id, category, severity, reaction, created_at, counted \
-         FROM review_feedback WHERE project_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        "SELECT * FROM (SELECT fingerprint, rule_id, category, severity, reaction, created_at, counted \
+         FROM review_feedback WHERE project_id = ?1 ORDER BY created_at DESC LIMIT ?2)
+         UNION ALL SELECT * FROM (SELECT fingerprint, rule_id, category, severity, decision, created_at, counted
+         FROM review_decisions WHERE project_id = ?1 AND decision = 'false_positive' ORDER BY created_at DESC LIMIT ?2)",
     )?;
     let rows = stmt.query_map(params![project.to_string(), MAX_FEEDBACK_ROWS], |row| {
         Ok((
@@ -329,7 +365,11 @@ pub fn feedback(conn: &Connection, project: ProjectId) -> Result<Vec<review::Fee
             rule_id,
             category,
             severity: parse_tag("Severity", &severity, SEVERITIES)?,
-            reaction: parse_tag("FindingReaction", &reaction, REACTIONS)?,
+            signal: if reaction == "false_positive" {
+                review::Signal::Decision(FindingDecision::FalsePositive)
+            } else {
+                review::Signal::Reaction(parse_tag("FindingReaction", &reaction, REACTIONS)?)
+            },
             created_at: ts_from_str(&created_at)?.as_offset().unix_timestamp(),
             counted,
         })
@@ -351,21 +391,21 @@ pub fn clear_suppression(
         SuppressionKind::Category => "category",
         SuppressionKind::Fingerprint => "fingerprint",
     };
-    let filter = format!("project_id = ?1 AND reaction = ?2 AND {column} = ?3");
+    let filter = format!("project_id = ?1 AND decision = ?2 AND {column} = ?3");
     let params = params![
         project.to_string(),
-        reaction_tag(FindingReaction::Dismiss),
+        tag(FindingDecision::FalsePositive, DECISIONS),
         suppression.value
     ];
     if suppression.kind != SuppressionKind::Fingerprint {
         conn.execute(
-            &format!("UPDATE review_feedback SET counted = 0 WHERE {filter} AND counted = 1"),
+            &format!("UPDATE review_decisions SET counted = 0 WHERE {filter} AND counted = 1"),
             params,
         )?;
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(&format!(
-        "DELETE FROM review_feedback WHERE {filter} RETURNING review_id"
+        "DELETE FROM review_decisions WHERE {filter} RETURNING review_id"
     ))?;
     let rows = stmt.query_map(params, |row| row.get::<_, String>(0))?;
     let mut ids = Vec::new();
@@ -496,6 +536,8 @@ fn finding_from_row(row: &Row<'_>) -> rusqlite::Result<Result<Finding, DbError>>
         suggestion: row.get(12)?,
         lineage: domain::Lineage::New,
         reaction: None,
+        decision: None,
+        decision_reason: None,
         hypothesis: hypothesis.as_deref().map(domain::Hypothesis::named),
         kb_ref: row.get(15)?,
         reachability: None,
@@ -570,11 +612,13 @@ const SEVERITIES: &[(Severity, &str)] = &[
     (Severity::P2, "P2"),
 ];
 const LINEAGES: &[(Lineage, &str)] = &[(Lineage::New, "new"), (Lineage::Persisting, "persisting")];
-const REACTIONS: &[(FindingReaction, &str)] = &[
-    (FindingReaction::Up, "up"),
-    (FindingReaction::Down, "down"),
-    (FindingReaction::Dismiss, "dismiss"),
+const DECISIONS: &[(FindingDecision, &str)] = &[
+    (FindingDecision::Fix, "fix"),
+    (FindingDecision::Accepted, "accepted"),
+    (FindingDecision::FalsePositive, "false_positive"),
 ];
+const REACTIONS: &[(FindingReaction, &str)] =
+    &[(FindingReaction::Up, "up"), (FindingReaction::Down, "down")];
 
 fn parse_tier(text: &str) -> Result<Tier, DbError> {
     Tier::parse(text).ok_or_else(|| DbError::decode("Tier", text, "unknown tag"))

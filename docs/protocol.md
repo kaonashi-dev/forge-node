@@ -5,7 +5,8 @@ defined in `crates/protocol` and is transport-agnostic; the transport itself is
 a Unix domain socket (ADR-004). The GUI-side implementation is
 `crates/client` (`Client` + `Store`).
 
-`PROTOCOL_VERSION = 50` (`protocol::PROTOCOL_VERSION` is the source). Protocol 50 adds
+`PROTOCOL_VERSION = 51` (`protocol::PROTOCOL_VERSION` is the source). Protocol 51
+separates finding decisions from usefulness reactions. Protocol 50 adds
 `StartSpecRun.draft` and `SpecRunView.draft`: a run that drafts only a spec, an ADR or a
 technical doc and ends at G1. Protocol 49 added `GetPullRequestMergeContext` /
 `PullRequestMergeContextRead`, `MergePullRequest` / `PullRequestMerged`, `ReloadConfig` /
@@ -190,8 +191,9 @@ DaemonMessage::Event    (DaemonEvent)
 | | `CancelReview { review_id }` | `Ack`; ends the run and stops its reviewer session. |
 | | `GetReview { review_id }` | `Response::Review { run, findings, resolved, previous }` — stored metadata and validated findings, each with its `lineage` and `reaction`; `previous` is the newest completed run of the same lineage before this one and `resolved` its findings this run no longer reports. A local read. |
 | | `GetReviewDiff { review_id }` | `Response::WorkspaceDiff` — exactly the range the run reviewed: merge base to head for a pull request, merge base to the working tree it snapshotted (`tree_oid`) for a workspace. Local read, never the network. `NotFound` for an unknown review, `InvalidRequest` for a run with no diff yet, or whose snapshot was not kept or has been pruned. |
-| | `SetFindingFeedback { review_id, finding_id, reaction }` | `Ack`. Stores, replaces or (with `None`) clears 👍, 👎 or a dismissal. Dismissing or clearing a dismissal rescores the run without its dismissed findings and broadcasts `ReviewUpdated`. `NotFound` for an unknown review or finding. |
-| | `ClearReviewSuppression { workspace_id, suppression }` | `Ack`; lifts one of `ReviewSettings::suppressions`: a fingerprint's dismissals are deleted, a rule's or category's stop counting and stay dismissed. |
+| | `SetFindingFeedback { review_id, finding_id, reaction }` | `Ack`. Sets 👍 (`up`), 👎 (`down`) or clears the reaction (`None`) independently of the decision. `NotFound` for an unknown review or finding. |
+| | `SetFindingDecision { review_id, finding_id, decision, reason }` | `Ack`. Sets `fix`, `accepted`, `false_positive` or clears the decision (`None`). `InvalidRequest` for a reason over 1024 bytes or on anything except `false_positive`; `NotFound` for an unknown review or finding. Entering or leaving `false_positive` rescores a scored run and broadcasts `ReviewUpdated`. |
+| | `ClearReviewSuppression { workspace_id, suppression }` | `Ack`; lifts one of `ReviewSettings::suppressions`: a fingerprint's false positives are deleted, a rule's or category's stop counting but remain false positives. |
 | | `ListReviews { workspace_id, limit }` | `Response::Reviews`, newest first, without findings; `limit` is clamped to 100. |
 | | `StartReview { …, reviewers }` | `reviewers: ReviewerOptions { count, hypotheses }` (default: `[review] reviewers` agents); a count of 1 with no hypotheses is the single v1 reviewer. A hypothesis travels as its name; one no built-in has is a repository reviewer, and `InvalidRequest` unless the workspace's `.forge/review/reviewers/` defines it. Without hypotheses, the worker chooses them from the diff once it has it and records each with its reason in `Coverage::hypotheses`. |
 | | `GetReviewDiagram { review_id, kind }` | `Response::ReviewDiagram(Option<Diagram>)` — one kind drawn again for exactly the range the run reviewed, from the current graph (for a pull request, with its changed files indexed from the fetched head over it). Stores nothing. |

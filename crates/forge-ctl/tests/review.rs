@@ -895,6 +895,8 @@ fn seeded_finding(
         suggestion: None,
         lineage: domain::Lineage::New,
         reaction: None,
+        decision: None,
+        decision_reason: None,
         hypothesis,
         kb_ref: kb_ref.map(str::to_owned),
         reachability: None,

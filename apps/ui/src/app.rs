@@ -1490,6 +1490,13 @@ impl AppState {
             .unwrap_or_default();
         if let Some(pr) = self.pull_request(repository, number) {
             let mut dialog = crate::pr_review::ReviewDialog::new(pr, &agents);
+            if let crate::launch::Launch::Agent { provider, profile } = self.default_launch()
+                && let Some(choice) = agents
+                    .iter()
+                    .find(|a| a.provider == provider && a.profile == profile)
+            {
+                dialog.agent = Some(choice.key.clone());
+            }
             if let Some(recipe) = recipe {
                 dialog.recipe = domain::pr_review::recipe_or_default(Some(recipe)).id;
             }
@@ -3645,7 +3652,7 @@ impl AppState {
         )
     }
 
-    fn default_launch(&self) -> crate::launch::Launch {
+    pub(crate) fn default_launch(&self) -> crate::launch::Launch {
         use crate::launch::{Launch, parse, resolve, visibility_key};
         let Some(store) = &self.store else {
             return Launch::Ask;

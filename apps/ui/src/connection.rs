@@ -258,6 +258,12 @@ pub enum Command {
         finding_id: u32,
         reaction: Option<domain::FindingReaction>,
     },
+    SetFindingDecision {
+        review_id: domain::ReviewId,
+        finding_id: u32,
+        decision: Option<domain::FindingDecision>,
+        reason: Option<String>,
+    },
     ClearReviewSuppression {
         workspace_id: WorkspaceId,
         suppression: domain::ReviewSuppression,
@@ -1103,6 +1109,21 @@ impl ConnectionHandle {
             review_id,
             finding_id,
             reaction,
+        })
+    }
+
+    pub fn set_finding_decision(
+        &self,
+        review_id: domain::ReviewId,
+        finding_id: u32,
+        decision: Option<domain::FindingDecision>,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        self.send(Command::SetFindingDecision {
+            review_id,
+            finding_id,
+            decision,
+            reason,
         })
     }
 
@@ -2479,7 +2500,8 @@ fn handle_fixture_command(
                 started,
             );
         }
-        Command::SetFindingFeedback { .. }
+        Command::SetFindingDecision { .. }
+        | Command::SetFindingFeedback { .. }
         | Command::ClearReviewSuppression { .. }
         | Command::SendSessionPrompt { .. } => {
             fixture_result(
@@ -4063,6 +4085,26 @@ fn handle_live_command(
                 started,
             );
         }
+        Command::SetFindingDecision {
+            review_id,
+            finding_id,
+            decision,
+            reason,
+        } => {
+            metrics.note_socket_op();
+            let result = client
+                .set_finding_decision(review_id, finding_id, decision, reason)
+                .map(|()| "saved".to_string())
+                .map_err(|error| error.to_string());
+            live_result(
+                generation,
+                "SetFindingDecision",
+                result,
+                sink,
+                metrics,
+                started,
+            );
+        }
         Command::ClearReviewSuppression {
             workspace_id,
             suppression,
@@ -5315,6 +5357,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::ListReviews { .. } => "ListReviews",
         Command::GetReview { .. } => "GetReview",
         Command::CancelReview(_) => "CancelReview",
+        Command::SetFindingDecision { .. } => "SetFindingDecision",
         Command::SetFindingFeedback { .. } => "SetFindingFeedback",
         Command::ClearReviewSuppression { .. } => "ClearReviewSuppression",
         Command::GetReviewDiff { .. } => "GetReviewDiff",

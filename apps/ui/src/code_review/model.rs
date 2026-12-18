@@ -1,12 +1,67 @@
 //! The Review mode's helpers that have a right and a wrong answer, apart from
 //! the view so a test reaches them without a window.
 
-use domain::{Finding, FindingReaction, Lineage, ReviewRun, ReviewStage, ReviewTarget, Severity};
+use domain::{Finding, Lineage, ReviewRun, ReviewStage, ReviewTarget, Severity};
 use rune_kit::diff::{Annotation, LineRef, Side};
 
 pub use domain::review::findings_prompt;
 
 use super::{Grouping, PROMPT_BUDGET};
+
+pub fn verdict_line(run: &ReviewRun, findings: &[Finding]) -> Option<String> {
+    let verdict = super::verdict_label(run.verdict?);
+    let score = super::score_label(run.score);
+    let headline = domain::review::headline(findings);
+    let count = findings
+        .iter()
+        .filter(|f| {
+            f.severity == Severity::P2
+                && f.is_standing()
+                && f.decision != Some(domain::FindingDecision::Accepted)
+        })
+        .count();
+    let mut line = format!("{verdict} · {score} · {headline}");
+    if count > 0 {
+        line.push_str(&format!(" · {count} worth fixing"));
+    }
+    Some(line)
+}
+pub enum CoverageNotice {
+    Partial,
+    Unchecked(u32),
+}
+impl CoverageNotice {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Partial => "Partial coverage".into(),
+            Self::Unchecked(1) => "1 finding could not be checked".into(),
+            Self::Unchecked(n) => format!("{n} findings could not be checked"),
+        }
+    }
+}
+pub fn coverage_notices(c: &domain::Coverage) -> Vec<CoverageNotice> {
+    let mut notices = Vec::new();
+    if !c.truncated.is_empty() {
+        notices.push(CoverageNotice::Partial);
+    }
+    if c.unverified > 0 {
+        notices.push(CoverageNotice::Unchecked(c.unverified));
+    }
+    notices
+}
+
+pub fn author_note(finding: &Finding) -> String {
+    let mut note = format!(
+        "{}\n{}\n\n{}",
+        finding.title,
+        super::place_label(finding),
+        finding.body
+    );
+    if let Some(fix) = &finding.suggestion {
+        note.push_str(&format!("\n\nSuggested fix: {fix}"));
+    }
+    note
+}
 
 /// Bytes of a run's summary a chat's first prompt carries; the findings come first.
 const CHAT_SUMMARY_BYTES: usize = 2048;
@@ -23,19 +78,17 @@ const UPDATE_TAIL_BYTES: usize = 128;
 pub enum FindingFilter {
     #[default]
     Open,
-    New,
-    Dismissed,
+    FalsePositive,
 }
 
 impl FindingFilter {
     #[must_use]
-    pub fn keeps(self, finding: &Finding) -> bool {
-        let dismissed = finding.reaction == Some(FindingReaction::Dismiss);
-        match self {
-            Self::Open => !dismissed,
-            Self::New => !dismissed && finding.lineage == Lineage::New,
-            Self::Dismissed => dismissed,
-        }
+    pub fn keeps(self, finding: &Finding, only_new: bool) -> bool {
+        let matches = match self {
+            Self::Open => finding.is_standing(),
+            Self::FalsePositive => !finding.is_standing(),
+        };
+        matches && (!only_new || finding.lineage == Lineage::New)
     }
 }
 
@@ -55,12 +108,13 @@ pub fn listed(
     findings: &[Finding],
     groups: &[(String, Vec<usize>)],
     filter: FindingFilter,
+    only_new: bool,
 ) -> Vec<u32> {
     groups
         .iter()
         .flat_map(|(_, group)| group.iter())
         .map(|at| &findings[*at])
-        .filter(|finding| filter.keeps(finding))
+        .filter(|finding| filter.keeps(finding, only_new))
         .map(|finding| finding.id)
         .collect()
 }
@@ -135,10 +189,7 @@ fn finding_block(finding: &Finding) -> String {
 fn finding_list(findings: &[Finding], budget: usize) -> (String, usize) {
     let mut list = String::new();
     let mut left_out = 0;
-    for finding in findings
-        .iter()
-        .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
-    {
+    for finding in findings.iter().filter(|finding| finding.is_standing()) {
         let block = finding_block(finding);
         if list.len() + block.len() <= budget {
             list.push_str(&block);
@@ -325,7 +376,7 @@ pub fn is_stale(run: &ReviewRun, head: Option<&str>) -> bool {
 pub fn annotations(findings: &[Finding], file_paths: &[&str]) -> Vec<Annotation> {
     findings
         .iter()
-        .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+        .filter(|finding| finding.is_standing())
         .filter_map(|finding| {
             let line = finding.line?;
             let file = file_paths.iter().position(|path| *path == finding.path)?;
@@ -343,7 +394,7 @@ pub fn annotations(findings: &[Finding], file_paths: &[&str]) -> Vec<Annotation>
 pub fn standing_prompt(findings: &[Finding]) -> (String, usize) {
     let standing: Vec<&Finding> = findings
         .iter()
-        .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+        .filter(|finding| finding.is_standing())
         .collect();
     findings_prompt(&standing, PROMPT_BUDGET)
 }
@@ -417,6 +468,89 @@ mod tests {
     use super::super::tests::{finding, run};
     use super::*;
 
+    #[test]
+    fn verdict_line() {
+        let mut run = run(ReviewId::new(), None, true);
+        run.score = Some(4.0);
+        run.verdict = Some(domain::Verdict::Ok);
+        let mut fs: Vec<_> = (1..=5)
+            .map(|id| finding(id, "a", Some(id), Severity::P2))
+            .collect();
+        fs[0].decision = Some(domain::FindingDecision::FalsePositive);
+        fs[1].decision = Some(domain::FindingDecision::Accepted);
+        assert_eq!(
+            super::verdict_line(&run, &fs).as_deref(),
+            Some("OK to merge · 4.0 / 5 · No blocking findings · 3 worth fixing")
+        );
+        assert_eq!(
+            super::verdict_line(&run, &fs[..2]).as_deref(),
+            Some("OK to merge · 4.0 / 5 · No blocking findings")
+        );
+        run.verdict = None;
+        assert_eq!(super::verdict_line(&run, &fs), None);
+    }
+
+    #[test]
+    fn coverage_notices() {
+        let labels = |c: &domain::Coverage| {
+            super::coverage_notices(c)
+                .iter()
+                .map(CoverageNotice::text)
+                .collect::<Vec<_>>()
+        };
+        let mut c = domain::Coverage::default();
+        c.truncated.push("a".into());
+        assert_eq!(labels(&c), ["Partial coverage"]);
+        c.truncated.clear();
+        c.unverified = 1;
+        assert_eq!(labels(&c), ["1 finding could not be checked"]);
+        c.unverified = 3;
+        assert_eq!(labels(&c), ["3 findings could not be checked"]);
+        c.unverified = 0;
+        c.excluded.push("b".into());
+        assert!(labels(&c).is_empty());
+        c.truncated.push("a".into());
+        c.unverified = 3;
+        assert_eq!(
+            labels(&c),
+            ["Partial coverage", "3 findings could not be checked"]
+        );
+    }
+
+    #[test]
+    fn state_and_only_new_combine() {
+        let mut fs: Vec<_> = (1..=4)
+            .map(|id| finding(id, "a", Some(id), Severity::P2))
+            .collect();
+        for f in &mut fs[2..] {
+            f.decision = Some(domain::FindingDecision::FalsePositive);
+        }
+        fs[1].lineage = Lineage::Persisting;
+        fs[3].lineage = Lineage::Persisting;
+        let groups = group_findings(&fs, Grouping::Severity);
+        let show = |filter, new| listed(&fs, &groups, filter, new);
+        assert_eq!(show(FindingFilter::Open, false), [1, 2]);
+        assert_eq!(show(FindingFilter::Open, true), [1]);
+        assert_eq!(show(FindingFilter::FalsePositive, false), [3, 4]);
+        assert_eq!(show(FindingFilter::FalsePositive, true), [3]);
+    }
+
+    #[test]
+    fn step_moves_only_through_listed() {
+        let mut fs: Vec<_> = (1..=4)
+            .map(|id| finding(id, "a", Some(id), Severity::P2))
+            .collect();
+        fs[1].lineage = Lineage::Persisting;
+        fs[2].decision = Some(domain::FindingDecision::FalsePositive);
+        let order = listed(
+            &fs,
+            &group_findings(&fs, Grouping::File),
+            FindingFilter::Open,
+            true,
+        );
+        assert_eq!(step(&order, Some(1), true), Some(4));
+        assert_eq!(step(&order, Some(4), false), Some(1));
+    }
     fn ids(findings: &[Finding], group: &[usize]) -> Vec<u32> {
         group.iter().map(|at| findings[*at].id).collect()
     }
@@ -493,7 +627,7 @@ mod tests {
     #[test]
     fn annotations_index_new_side_lines_of_standing_anchored_findings() {
         let mut dismissed = finding(3, "b.rs", Some(7), Severity::P1);
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(domain::FindingDecision::FalsePositive);
         let findings = vec![
             finding(1, "b.rs", Some(4), Severity::P1),
             finding(2, "a.rs", None, Severity::P2),
@@ -536,7 +670,7 @@ mod tests {
     #[test]
     fn the_list_filters_and_keys_move_within_it() {
         let mut dismissed = finding(2, "a.rs", Some(4), Severity::P1);
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(domain::FindingDecision::FalsePositive);
         let mut persisting = finding(3, "b.rs", Some(1), Severity::P2);
         persisting.lineage = Lineage::Persisting;
         let findings = vec![
@@ -545,9 +679,15 @@ mod tests {
             persisting,
         ];
         let groups = group_findings(&findings, Grouping::Severity);
-        assert_eq!(listed(&findings, &groups, FindingFilter::Open), [1, 3]);
-        assert_eq!(listed(&findings, &groups, FindingFilter::New), [1]);
-        assert_eq!(listed(&findings, &groups, FindingFilter::Dismissed), [2]);
+        assert_eq!(
+            listed(&findings, &groups, FindingFilter::Open, false),
+            [1, 3]
+        );
+        assert_eq!(listed(&findings, &groups, FindingFilter::Open, true), [1]);
+        assert_eq!(
+            listed(&findings, &groups, FindingFilter::FalsePositive, false),
+            [2]
+        );
 
         let order = [1, 3];
         assert_eq!(shown_finding(&order, Some(3)), Some(3));
@@ -572,7 +712,7 @@ mod tests {
         let mut review = run(ReviewId::new(), None, true);
         review.summary = "s".repeat(10 * 1024);
         let mut dismissed = finding(2, "gone.rs", Some(1), Severity::P1);
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(domain::FindingDecision::FalsePositive);
         let mut findings = vec![finding(1, "a.rs", Some(2), Severity::P0), dismissed];
         let prompt = chat_prompt("PR #7", &review, &findings, Some("  is 1 real?  "));
         assert!(prompt.len() <= PROMPT_BUDGET, "{}", prompt.len());

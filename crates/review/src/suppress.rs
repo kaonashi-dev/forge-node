@@ -8,12 +8,17 @@ const STYLE_DISMISSALS: usize = 5;
 const STYLE: &str = "style";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Reaction(FindingReaction),
+    Decision(domain::FindingDecision),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Feedback {
     pub fingerprint: String,
     pub rule_id: Option<String>,
     pub category: String,
     pub severity: Severity,
-    pub reaction: FindingReaction,
+    pub signal: Signal,
     /// Unix seconds.
     pub created_at: i64,
     /// Whether a dismissal still counts toward its rule's and `style`'s
@@ -31,8 +36,8 @@ pub fn suppressions(feedback: &[Feedback], now_unix: i64) -> Vec<ReviewSuppressi
     let mut style_dismissals = 0;
     let mut style_liked = false;
     for f in feedback.iter().filter(recent) {
-        match f.reaction {
-            FindingReaction::Dismiss if f.counted => {
+        match f.signal {
+            Signal::Decision(domain::FindingDecision::FalsePositive) if f.counted => {
                 if let Some(rule) = &f.rule_id {
                     *rule_dismissals.entry(rule).or_default() += 1;
                 }
@@ -40,13 +45,13 @@ pub fn suppressions(feedback: &[Feedback], now_unix: i64) -> Vec<ReviewSuppressi
                     style_dismissals += 1;
                 }
             }
-            FindingReaction::Up => {
+            Signal::Reaction(FindingReaction::Up) => {
                 if let Some(rule) = &f.rule_id {
                     liked_rules.insert(rule);
                 }
                 style_liked |= f.category == STYLE;
             }
-            FindingReaction::Dismiss | FindingReaction::Down => {}
+            _ => {}
         }
     }
     let mut list: Vec<ReviewSuppression> = rule_dismissals
@@ -56,7 +61,7 @@ pub fn suppressions(feedback: &[Feedback], now_unix: i64) -> Vec<ReviewSuppressi
             kind: SuppressionKind::Rule,
             value: rule.to_owned(),
             severity: None,
-            reason: format!("{count} dismissals in 30 days"),
+            reason: format!("{count} false positives in 30 days"),
         })
         .collect();
     if style_dismissals >= STYLE_DISMISSALS && !style_liked {
@@ -64,12 +69,17 @@ pub fn suppressions(feedback: &[Feedback], now_unix: i64) -> Vec<ReviewSuppressi
             kind: SuppressionKind::Category,
             value: STYLE.to_owned(),
             severity: None,
-            reason: format!("{style_dismissals} dismissals in 30 days"),
+            reason: format!("{style_dismissals} false positives in 30 days"),
         });
     }
     let dismissed: BTreeSet<(&str, Severity)> = feedback
         .iter()
-        .filter(|f| f.reaction == FindingReaction::Dismiss)
+        .filter(|f| {
+            matches!(
+                f.signal,
+                Signal::Decision(domain::FindingDecision::FalsePositive)
+            )
+        })
         .map(|f| (f.fingerprint.as_str(), f.severity))
         .collect();
     list.extend(
@@ -79,7 +89,7 @@ pub fn suppressions(feedback: &[Feedback], now_unix: i64) -> Vec<ReviewSuppressi
                 kind: SuppressionKind::Fingerprint,
                 value: fingerprint.to_owned(),
                 severity: Some(severity),
-                reason: "dismissed before".into(),
+                reason: "previously marked false positive".into(),
             }),
     );
     list

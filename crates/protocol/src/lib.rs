@@ -40,7 +40,7 @@ pub use response::{DaemonStats, ProviderInfo, Response, SessionsByState};
 /// every new request with an undecodable frame and no `Response` — the caller
 /// waits on a reply that never comes. Equality at connect turns that stall
 /// into `ClientError::VersionMismatch`. N/N-1 compatibility is not supported.
-pub const PROTOCOL_VERSION: u32 = 50;
+pub const PROTOCOL_VERSION: u32 = 51;
 
 /// The most one `SendSessionPrompt` or `SendShellCommand` may carry, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 8_192;
@@ -92,6 +92,17 @@ mod tests {
         WorkspaceStatus,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn set_finding_decision_round_trips() {
+        let request = Request::SetFindingDecision {
+            review_id: domain::ReviewId::new(),
+            finding_id: 1,
+            decision: Some(domain::FindingDecision::FalsePositive),
+            reason: Some("guarded".into()),
+        };
+        assert_eq!(request, frame_round_trip(&request));
+    }
 
     /// Encode a message to a frame, feed it through a fresh [`FrameDecoder`],
     /// and decode the yielded payload back into `T`.

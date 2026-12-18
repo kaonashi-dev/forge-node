@@ -743,6 +743,28 @@ ALTER TABLE review_findings ADD COLUMN reachability_trigger TEXT;
 ALTER TABLE review_runs ADD COLUMN proposed INTEGER NOT NULL DEFAULT 0;
 ";
 
+pub const REVIEW_DECISIONS: &str = "\
+CREATE TABLE review_decisions (
+    review_id TEXT NOT NULL,
+    finding_id INTEGER NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    rule_id TEXT,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT,
+    counted INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (review_id, finding_id)
+);
+CREATE INDEX idx_review_decisions_project ON review_decisions (project_id, created_at);
+INSERT INTO review_decisions
+SELECT review_id, finding_id, project_id, fingerprint, rule_id, category, severity,
+       'false_positive', NULL, counted, created_at FROM review_feedback WHERE reaction = 'dismiss';
+DELETE FROM review_feedback WHERE reaction = 'dismiss';
+";
+
 /// The full, ordered migration set. Appended to over time; never reordered.
 #[must_use]
 pub fn migrations() -> Migrations<'static> {
@@ -780,5 +802,6 @@ pub fn migrations() -> Migrations<'static> {
         M::up(CODEBASE_GRAPH_DIRTY),
         M::up(REVIEW_REQUEST),
         M::up(REVIEW_REACHABILITY),
+        M::up(REVIEW_DECISIONS),
     ])
 }
