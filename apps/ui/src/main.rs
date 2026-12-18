@@ -657,6 +657,74 @@ mod tests {
     }
 
     #[test]
+    fn a_spec_gate_is_a_page_that_keeps_the_reason_across_a_visit_to_the_terminal() {
+        use domain::spec_run::model::{SpecRunDetail, SpecStage};
+        use workbench::CenterMode;
+
+        let mut rt = runtime();
+        let run = crate::test_support::spec_run(SpecStage::SpecGate, domain::Timestamp::now());
+        let id = run.id;
+        let spec = "# Plugins\n\nAC-1: WHEN a plugin loads THE SYSTEM SHALL register it.\n\n```json\n\
+{\"schema\": \"forge.spec/v1\", \"kind\": \"bug\", \"readiness\": {\"scope\": \"clear\", \"data\": \"clear\", \
+\"user_flow\": \"clear\", \"performance_security\": \"clear\", \"integrations\": \"clear\", \
+\"edge_cases\": \"clear\", \"terminology\": \"clear\", \"done_signal\": \"clear\"}, \
+\"reproduction\": {\"reachability\": \"automatic\"}, \"risks\": [{\"hypothesis\": \"RaceCondition\", \
+\"criteria\": [\"AC-1\"]}]}\n```\n";
+        rt.update(|s, _| {
+            if let Some(store) = s.store.as_mut() {
+                store.spec_runs = vec![run.clone()];
+            }
+            s.open_spec_run(id);
+            assert!(s.apply_spec_run(
+                id,
+                Ok(Box::new(SpecRunDetail {
+                    run: run.clone(),
+                    spec: Some(spec.into()),
+                    research: None,
+                    plan: None,
+                    report: None,
+                    exit: None,
+                    planned_checks: Vec::new(),
+                    shared_checks: Vec::new(),
+                    manual_checks: Vec::new(),
+                })),
+            ));
+        });
+        rt.frame(0.1);
+        rt.frame(0.2);
+        assert_eq!(rt.state.workbench.mode, CenterMode::SpecRun);
+        assert!(
+            !rt.state.modal_open(),
+            "a page leaves app chords to the window"
+        );
+        for key in [
+            "spec-document",
+            "spec-readiness-clear",
+            "spec-risk-0",
+            "spec-approve",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is drawn");
+        }
+
+        rt.update(|s, _| {
+            if let Some(panel) = s.spec_panel.as_mut() {
+                panel.reason = rune::TextEdit::new("tighten AC-1");
+            }
+            s.show_mode(CenterMode::Session);
+            s.open_spec_run(id);
+        });
+        assert_eq!(rt.state.workbench.mode, CenterMode::SpecRun);
+        assert_eq!(
+            rt.state.spec_panel.as_ref().map(|p| p.reason.text.as_str()),
+            Some("tighten AC-1")
+        );
+
+        rt.update(|s, _| s.close_center());
+        assert_eq!(rt.state.workbench.mode, CenterMode::Session);
+        assert!(rt.state.spec_panel.is_none());
+    }
+
+    #[test]
     fn one_terminal_pane_is_one_effect_slot() {
         let rt = runtime();
         let slots = rt

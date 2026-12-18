@@ -658,7 +658,6 @@ impl AppState {
             || self.about
             || self.review.is_some()
             || self.spec_dialog.is_some()
-            || self.spec_panel.is_some()
             || self.pr_link.is_some()
             || self.pr_merge.is_some()
             || self.rename.is_some()
@@ -725,7 +724,10 @@ impl AppState {
             Action::CloseSession => {
                 if matches!(
                     self.workbench.mode,
-                    CenterMode::Compare | CenterMode::PrDetail | CenterMode::OpenPr
+                    CenterMode::Compare
+                        | CenterMode::PrDetail
+                        | CenterMode::OpenPr
+                        | CenterMode::SpecRun
                 ) {
                     self.close_center();
                 } else if let Some(active) = self.active
@@ -1602,6 +1604,9 @@ impl AppState {
         if self.workbench.mode == CenterMode::PrDetail {
             self.workbench.pr_detail = None;
             self.workbench.pr_detail_held = None;
+        }
+        if self.workbench.mode == CenterMode::SpecRun {
+            self.spec_panel = None;
         }
         self.workbench.show(CenterMode::Session);
     }
@@ -4939,6 +4944,7 @@ mod tests {
             CenterMode::Compare,
             CenterMode::PrDetail,
             CenterMode::OpenPr,
+            CenterMode::SpecRun,
         ] {
             assert!(!super::closes_session(mode), "{mode:?}");
         }

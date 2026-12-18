@@ -7,7 +7,8 @@ orchestration ledger ([orchestration.md](./orchestration.md)).
 
 Source: `crates/domain/src/spec_run/` (prompts, model, pure validation),
 `crates/daemon/src/spec_runs.rs` (effects), `crates/forge-ctl/src/spec.rs`
-(CLI), `apps/ui/src/spec_run.rs` (the dialog).
+(CLI), `apps/ui/src/spec_run.rs` (the dialog that starts a run) and
+`apps/ui/src/spec_run_view.rs` (a run and its gates, as a centre page).
 
 ## Stages and gates
 

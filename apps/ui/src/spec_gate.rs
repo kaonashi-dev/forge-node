@@ -3,7 +3,7 @@
 
 use domain::Timestamp;
 use domain::spec_run::doc::{doc_block, readiness_categories};
-use domain::spec_run::draft::{SpecKind, spec_block};
+use domain::spec_run::draft::{Rating, SpecKind, spec_block};
 use domain::spec_run::model::{
     CriteriaDiff, Delivery, DocKind, GateDecision, GateKind, NextAction, Placement, Route,
     RunOutcome, SpecOptions, SpecRunView, SpecStage,
@@ -382,6 +382,21 @@ fn risk_handling(criteria: &[String], out_of_scope: Option<&str>) -> String {
     }
 }
 
+/// The readiness areas still to settle, in order, and how many are already clear.
+#[must_use]
+pub fn open_readiness(
+    readiness: &[(&'static str, &'static str)],
+) -> (Vec<(&'static str, &'static str)>, usize) {
+    let clear = Rating::Clear.as_str();
+    let open: Vec<_> = readiness
+        .iter()
+        .copied()
+        .filter(|(_, rating)| *rating != clear)
+        .collect();
+    let settled = readiness.len() - open.len();
+    (open, settled)
+}
+
 #[must_use]
 pub fn changes_line(diff: &CriteriaDiff, noun: &str) -> String {
     if diff.is_empty() {
@@ -431,6 +446,10 @@ mod tests {
         assert_eq!(summary.kind.as_deref(), Some("bug"));
         assert_eq!(summary.readiness[1], ("data", "Partial"));
         assert_eq!(summary.readiness.len(), 8);
+        assert_eq!(
+            open_readiness(&summary.readiness),
+            (vec![("data", "Partial")], 7)
+        );
         assert_eq!(
             summary.risks,
             [

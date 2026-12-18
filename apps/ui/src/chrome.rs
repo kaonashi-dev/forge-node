@@ -84,6 +84,7 @@ pub fn strip(s: &AppState, k: &Kit) -> Option<El> {
         CenterMode::Compare => "Preview PR",
         CenterMode::PrDetail => "Pull request",
         CenterMode::OpenPr => "Open a pull request",
+        CenterMode::SpecRun => "Spec run",
         _ => return None,
     };
     Some(

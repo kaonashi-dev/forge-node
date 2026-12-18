@@ -51,6 +51,8 @@ pub enum CenterMode {
     PrDetail,
     /// The Open PR overview, before a background agent drafts it.
     OpenPr,
+    /// One spec run and its gate.
+    SpecRun,
 }
 
 /// The rendered surface a file opens on instead of the editor.
@@ -591,7 +593,9 @@ impl Workbench {
                 self.search.edit.focused = true;
                 self.mode = CenterMode::Search;
             }
-            CenterMode::SessionChanges | CenterMode::Review => self.mode = mode,
+            CenterMode::SessionChanges | CenterMode::Review | CenterMode::SpecRun => {
+                self.mode = mode;
+            }
             CenterMode::Compare => {
                 self.mode = CenterMode::Compare;
                 if self.compare.data.is_none() && !self.compare.loading() {
