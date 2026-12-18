@@ -537,6 +537,7 @@ impl AppState {
             tx.instant();
             self.sync_terminal();
             self.sync_split();
+            self.sync_pane_focus();
         }
         if let Some(text) = self.pending_copy.take() {
             tx.copy(text);
@@ -1153,7 +1154,13 @@ impl AppState {
     }
 
     fn step_session(&mut self, delta: isize) {
-        let tabs: Vec<SessionId> = self.tab_rows().iter().map(|row| row.id).collect();
+        let beside = self.split_session();
+        let tabs: Vec<SessionId> = self
+            .tab_rows()
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| Some(*id) != beside)
+            .collect();
         let count = tabs.len();
         if count == 0 {
             return;
@@ -2970,6 +2977,7 @@ impl AppState {
         self.metrics.note_ui_thread();
         self.sync_terminal();
         self.sync_split();
+        self.sync_pane_focus();
         self.sync_editor();
         self.sync_workbench();
         self.close_due();

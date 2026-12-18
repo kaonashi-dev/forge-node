@@ -494,6 +494,10 @@ fn pane_inset(s: &AppState, k: &Kit, idx: usize) -> El {
         .child(terminal_pane(s, k, idx))
 }
 
+/// How much of the terminal's own ground veils the split column without the
+/// keys, so the one that takes them reads at a glance.
+const UNFOCUSED_PANE_DIM: f32 = 0.4;
+
 /// Wide enough to grab; it draws a hairline.
 const SPLIT_HANDLE_W: f32 = 5.0;
 
@@ -718,6 +722,20 @@ fn terminal_pane(s: &AppState, k: &Kit, idx: usize) -> El {
         );
     if ui.link.is_some() {
         pane = pane.cursor(rune::Cursor::Pointer);
+    }
+    if s.pane_count() == 2 && s.focused_pane() != idx {
+        pane = pane.child(
+            el().key(if idx == 0 {
+                "terminal-dim"
+            } else {
+                "terminal-dim-split"
+            })
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(terminal_ground(s, k).alpha(UNFOCUSED_PANE_DIM))
+            .a11y_hidden(),
+        );
     }
     if let Some(notice) = ui.attach_notice() {
         pane = pane.child(
