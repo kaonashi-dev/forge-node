@@ -399,7 +399,7 @@ fn center(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     } else if s.workbench.mode == CenterMode::Search {
         crate::workbench::search_view::view(s, k)
     } else if s.workbench.mode == CenterMode::Settings {
-        crate::settings::page(s, k)
+        crate::settings::page(s, k, layer)
     } else if s.workbench.mode == CenterMode::SessionChanges {
         crate::session_changes::view(s, k)
     } else if s.workbench.mode == CenterMode::Review {

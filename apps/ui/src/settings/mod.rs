@@ -89,8 +89,7 @@ impl Section {
                 "Theme, accent, density, layout and type. Changes apply as you pick them."
             }
             Section::Config => {
-                "What the daemon read from config.toml at startup, including the pull request \
-                 prompt."
+                "Save to apply changes. After editing config.toml externally, choose Reload. Some settings require a daemon restart."
             }
         }
     }
@@ -195,6 +194,7 @@ impl Settings {
     pub fn field_focused(&self) -> bool {
         self.commands.values().any(|edit| edit.focused)
             || self.keyboard.filter.focused
+            || (self.section == Section::Config && self.config.focused())
             || self.profile.as_ref().is_some_and(ProfileForm::focused)
     }
 }
@@ -409,7 +409,7 @@ pub(crate) fn notice(s: &AppState, k: &Kit) -> Option<El> {
 }
 
 /// The centre while Settings is open: the chosen section under its header.
-pub fn page(s: &AppState, k: &Kit) -> El {
+pub fn page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let section = s.settings.section;
     let body = match section {
         Section::General => general::section(s, k),
@@ -419,7 +419,7 @@ pub fn page(s: &AppState, k: &Kit) -> El {
         Section::Storage => crate::storage::section(s, k),
         Section::Stats => crate::usage::section(s, k),
         Section::Appearance => look::section(s, k),
-        Section::Config => config::section(s, k),
+        Section::Config => config::section(s, k, layer),
     };
     crate::ds::settings_page(
         k,
@@ -547,6 +547,59 @@ mod tests {
             crate::launch::DefaultAgent::Ask,
             "a hidden default reads as Ask"
         );
+    }
+
+    #[test]
+    fn config_saves_switch_and_select_together_across_sections() {
+        use crate::connection::{Command, ConfigView};
+        use rune::{Env, Runtime};
+        let (mut s, commands) = state();
+        let toml = "[sessions]\nlogin_shell = true\n[daemon]\nlog_level = 'info'\n";
+        s.settings.config.receive(Ok(Box::new(ConfigView {
+            path: "config.toml".into(),
+            file: config::file::Snapshot::from_source("", toml).map_err(|e| e.to_string()),
+            toml: toml.into(),
+            pull_request_prompt: String::new(),
+        })));
+        s.open_settings(Some(Section::Config));
+        let mut rt = Runtime::new(
+            s,
+            crate::ui::view,
+            (1180.0, 760.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+        for (index, key) in [
+            "config-sessions.login_shell",
+            "config-category-trigger",
+            "option1",
+            "config-daemon.log_level-trigger",
+            "option1",
+            "config-save",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(index as f64 + 1.0);
+            rt.frame(index as f64 + 1.5);
+        }
+        let changes = commands
+            .try_iter()
+            .find_map(|command| match command {
+                Command::ReloadConfig { changes, .. } => changes,
+                _ => None,
+            })
+            .expect("save and reload");
+        assert_eq!(changes.edits.len(), 2);
+        assert_eq!(changes.edits[0].1.as_bool(), Some(false));
+        assert_eq!(changes.edits[1].1.as_str(), Some("debug"));
     }
 
     #[test]

@@ -1950,7 +1950,7 @@ impl AppState {
                 self.merge_reconnected();
                 self.pr_refreshing = false;
                 self.spec_panel_reconnected();
-                self.settings.config.reloading = false;
+                self.settings.config = Default::default();
                 self.session_changes.loading = false;
                 self.usage.pending = None;
                 if self.workbench.mode == CenterMode::SessionChanges {
@@ -2381,21 +2381,17 @@ impl AppState {
                 if !self.accept_generation(generation) {
                     return false;
                 }
-                let page = &mut self.settings.config;
-                match result {
-                    Ok(view) => {
-                        page.error = None;
-                        page.view = Some(*view);
-                    }
-                    Err(error) => page.error = Some(error),
-                }
+                self.settings.config.receive(result);
+                true
+            }
+            UiEvent::ConfigOpenFailed(error) => {
+                self.toasts.danger("Could not open config.toml", error);
                 true
             }
             UiEvent::ConfigReloaded { generation, result } => {
                 if !self.accept_generation(generation) {
                     return false;
                 }
-                self.settings.config.reloading = false;
                 match result {
                     Ok((changed, restart_required)) => {
                         self.settings.config.asked = None;
@@ -2403,7 +2399,10 @@ impl AppState {
                             crate::settings::config::reload_summary(&changed, &restart_required);
                         self.toasts.success(title, detail);
                     }
-                    Err(error) => self.toasts.danger("Configuration not reloaded", error),
+                    Err(error) => {
+                        self.settings.config.reloading = false;
+                        self.toasts.danger("Configuration not reloaded", error);
+                    }
                 }
                 true
             }
