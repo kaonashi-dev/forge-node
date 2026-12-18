@@ -29,6 +29,9 @@ pub const PANES: usize = 2;
 const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Underline slots for a ⌘-hovered link: one per row a soft wrap joins.
 const LINK_SLOTS: usize = 17;
+/// A split column without the keys keeps its caret where it is, faint, so the
+/// focused one is the only solid caret on screen.
+const UNFOCUSED_CURSOR_ALPHA: u8 = 0x50;
 /// Geist Mono at a 1.35 line height. 8 × 18 pt is 13.3 pt type rather
 /// than 13: whole device pixels at 1× and 2×, so the drawn cell and the IME
 /// caret rect never round apart.
@@ -417,7 +420,7 @@ struct Overlay<'a> {
     scroll: usize,
     selection: Option<Selection>,
     preedit: &'a str,
-    cursor_on: bool,
+    focused: bool,
     link: Option<&'a Link>,
 }
 
@@ -427,7 +430,7 @@ impl<'a> Overlay<'a> {
             scroll: ui.scroll,
             selection: ui.selection,
             preedit: &ui.preedit,
-            cursor_on: ui.cursor_on,
+            focused: ui.focused,
             link: ui.link.as_ref(),
         }
     }
@@ -451,14 +454,14 @@ fn extras_key(grid: &client::CellGrid, o: Overlay<'_>, scale: f32) -> u64 {
             }
         }
     }
-    let cursor_on = o.cursor_on;
+    let focused = o.focused;
     let cur = grid.cursor;
     for v in [
         cur.col as u64,
         cur.line as u64,
         cur.visible as u64,
         cur.shape as u64,
-        cursor_on as u64,
+        focused as u64,
         scroll as u64,
         viewport.top_abs() as u64,
         scale.to_bits() as u64,
@@ -479,7 +482,7 @@ fn encode_extras(
         scroll,
         selection,
         preedit,
-        cursor_on,
+        focused,
         link,
     } = o;
     let (cw, ch, scale) = (atlas.cell_w, atlas.cell_h, atlas.scale);
@@ -503,14 +506,24 @@ fn encode_extras(
     }
     let cur = grid.cursor;
     let (cc, cl) = (cur.col as usize, cur.line as usize);
-    if scroll == 0 && cur.visible && cur.shape != CursorShape::Hidden && cursor_on {
+    if scroll == 0 && cur.visible && cur.shape != CursorShape::Hidden {
         let wide = grid
             .visible
             .get(cl)
             .and_then(|row| row.cells.get(cc))
             .is_some_and(|cell| cell.flags.contains(domain::CellFlags::WIDE_CHAR));
         let [x, y, w, h] = caret_rect(cc, cl, wide, (cw, ch), cur.shape, scale);
-        out[rows] = solid(x, y, w, h, palette.cursor);
+        out[rows] = solid(
+            x,
+            y,
+            w,
+            h,
+            if focused {
+                palette.cursor
+            } else {
+                crate::terminal::palette::with_alpha(palette.cursor, UNFOCUSED_CURSOR_ALPHA)
+            },
+        );
     }
     if !preedit.is_empty() && scroll == 0 {
         let (bg, rest) = out[rows + 1..].split_at_mut(PREEDIT_MAX_CHARS);

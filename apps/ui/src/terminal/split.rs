@@ -20,6 +20,9 @@ pub const RATIO_FALLBACK: f32 = 0.5;
 const PENDING: Duration = Duration::from_secs(5);
 
 pub struct SplitPane {
+    /// The session shown when the split was asked for: the column is drawn
+    /// beside it and nowhere else.
+    pub origin: SessionId,
     pub session: SessionId,
     pub terminal: TerminalId,
     pub ui: TerminalUi,
@@ -27,6 +30,8 @@ pub struct SplitPane {
     /// missing row or terminal is lag: the worker publishes the split before
     /// the session's row says which terminal it has.
     pub listed: bool,
+    /// Detached while another session is shown, attached again on the way back.
+    parked: bool,
 }
 
 #[derive(Default)]
@@ -34,7 +39,7 @@ pub struct Split {
     pub pane: Option<SplitPane>,
     /// Keys go to the split column rather than the primary one.
     pub focused: bool,
-    pending: Option<Instant>,
+    pending: Option<(Instant, SessionId)>,
     /// The ratio while the divider is dragged, before it is stored.
     pub dragging: Option<f32>,
     /// Where the divider drag started: the pointer's travel and the ratio.
@@ -56,7 +61,23 @@ impl AppState {
     /// 0 is the primary column, 1 the split one.
     #[must_use]
     pub fn focused_pane(&self) -> usize {
-        usize::from(self.split.focused && self.split.pane.is_some())
+        usize::from(self.split.focused && self.split_here())
+    }
+
+    /// Whether the split column belongs to the session shown now.
+    #[must_use]
+    pub fn split_here(&self) -> bool {
+        self.split
+            .pane
+            .as_ref()
+            .is_some_and(|pane| self.active == Some(pane.origin))
+    }
+
+    /// The session the split column shows. Stepping between tabs passes over
+    /// it: it is reached through the session it was split from.
+    #[must_use]
+    pub fn split_session(&self) -> Option<SessionId> {
+        self.split.pane.as_ref().map(|pane| pane.session)
     }
 
     #[must_use]
@@ -103,7 +124,7 @@ impl AppState {
     /// The panes drawn now: the split column only while a session is shown.
     #[must_use]
     pub fn pane_count(&self) -> usize {
-        if self.split.pane.is_some() && self.session_shown() {
+        if self.split_here() && self.session_shown() {
             2
         } else {
             1
@@ -130,20 +151,24 @@ impl AppState {
     }
 
     pub fn focus_pane(&mut self, idx: usize) {
-        self.split.focused = idx == 1 && self.split.pane.is_some();
+        self.split.focused = idx == 1 && self.split_here();
         self.terminal.focus_terminal = true;
     }
 
     /// ⌘D: a new shell beside the active terminal. A second press is a no-op.
     pub fn split_pane(&mut self) {
         if self.split.pane.is_some()
-            || self.split.pending.is_some_and(|at| at.elapsed() < PENDING)
+            || self
+                .split
+                .pending
+                .is_some_and(|(at, _)| at.elapsed() < PENDING)
             || !self.session_shown()
             || self.active_line_editor().is_some()
         {
             return;
         }
-        let Some(workspace) = self.active_row().map(|row| row.workspace_id) else {
+        let Some((origin, workspace)) = self.active_row().map(|row| (row.id, row.workspace_id))
+        else {
             return;
         };
         let size = self.terminal.shared.measured().unwrap_or((80, 24));
@@ -154,7 +179,7 @@ impl AppState {
             .split_shell(self.generation, workspace, size)
             .is_ok()
         {
-            self.split.pending = Some(Instant::now());
+            self.split.pending = Some((Instant::now(), origin));
         }
     }
 
@@ -165,25 +190,65 @@ impl AppState {
         let Some(pane) = self.split.pane.take() else {
             return;
         };
-        if let Some(connection) = &self.connection {
+        if !pane.parked
+            && let Some(connection) = &self.connection
+        {
             let _ = connection.detach_split(self.generation, pane.terminal);
         }
         self.terminal.request_frame();
     }
 
-    /// A tab for the session the split column shows focuses that column
-    /// instead of moving it into the primary one.
+    /// A tab for the session the split column shows goes back to the session
+    /// it was split from and focuses that column, rather than moving it into
+    /// the primary one.
     pub fn select_split(&mut self, id: SessionId) -> bool {
-        if self
+        let Some(origin) = self
             .split
             .pane
             .as_ref()
-            .is_some_and(|pane| pane.session == id)
-        {
-            self.focus_pane(1);
-            return true;
+            .filter(|pane| pane.session == id)
+            .map(|pane| pane.origin)
+        else {
+            return false;
+        };
+        if self.active != Some(origin) {
+            self.select(origin);
         }
-        false
+        self.focus_pane(1);
+        true
+    }
+
+    /// Which replica draws the solid caret, following the keys.
+    pub fn sync_pane_focus(&mut self) {
+        let focused = self.focused_pane();
+        self.terminal.focused = focused == 0;
+        if let Some(pane) = self.split.pane.as_mut() {
+            pane.ui.focused = focused == 1;
+        }
+    }
+
+    /// Another session is shown: the column's terminal stops streaming to a
+    /// replica nobody draws.
+    fn park_split(&mut self, terminal: TerminalId) {
+        let Some(pane) = self.split.pane.as_mut().filter(|pane| !pane.parked) else {
+            return;
+        };
+        pane.parked = true;
+        if let Some(connection) = &self.connection {
+            let _ = connection.detach_split(self.generation, terminal);
+        }
+    }
+
+    /// Back on the origin: attach again, gating input until the new snapshot.
+    fn unpark_split(&mut self, terminal: TerminalId) {
+        let generation = self.generation;
+        let Some(pane) = self.split.pane.as_mut().filter(|pane| pane.parked) else {
+            return;
+        };
+        pane.parked = false;
+        pane.ui.begin_attach(generation, terminal);
+        pane.ui.attach_generation = 0;
+        pane.ui.requested = None;
     }
 
     /// The split column's half of `sync_terminal`: adopt what the worker
@@ -195,7 +260,7 @@ impl AppState {
         };
         let generation = self.generation;
         if self.split.pane.is_none() {
-            let Some(at) = self.split.pending else {
+            let Some((at, origin)) = self.split.pending else {
                 return;
             };
             let meta = beside.meta();
@@ -208,10 +273,12 @@ impl AppState {
                 ui.attach_generation = generation;
                 ui.focus_terminal = true;
                 self.split.pane = Some(SplitPane {
+                    origin,
                     session,
                     terminal,
                     ui,
                     listed: false,
+                    parked: false,
                 });
                 self.split.pending = None;
                 self.split.focused = true;
@@ -223,8 +290,8 @@ impl AppState {
         if self.status == LinkStatus::Reconnecting {
             return;
         }
-        let (session, terminal) = match &self.split.pane {
-            Some(pane) => (pane.session, pane.terminal),
+        let (origin, session, terminal) = match &self.split.pane {
+            Some(pane) => (pane.origin, pane.session, pane.terminal),
             None => return,
         };
         let listed = self
@@ -242,10 +309,20 @@ impl AppState {
             Some(Some(shown)) => shown != terminal,
             _ => seen,
         };
-        if gone || primary == Some(terminal) {
+        let orphaned = !self.rows.iter().any(|row| row.id == origin);
+        if gone || orphaned {
             self.join_panes();
             return;
         }
+        if !self.split_here() {
+            self.park_split(terminal);
+            return;
+        }
+        if primary == Some(terminal) {
+            self.join_panes();
+            return;
+        }
+        self.unpark_split(terminal);
         let agent = self.rows.iter().any(|row| row.id == session && row.agent);
         let measured = beside.measured();
         let meta = beside.meta();
@@ -392,6 +469,61 @@ mod tests {
             Some(terminal),
             "not yet listed is not gone"
         );
+    }
+
+    #[test]
+    fn the_split_stays_beside_the_session_it_was_split_from() {
+        let (mut state, rx, shared) = state();
+        let origin = state.active.expect("an active session");
+        state.split_pane();
+        let (session, terminal) = (SessionId::new(), TerminalId::new());
+        let grid = crate::terminal::fixture::titled_grid(40, 10, "split");
+        let size = grid.size;
+        let beside = shared.beside().unwrap();
+        beside.publish_grid(state.generation, session, terminal, grid, size);
+        state.sync_split();
+        assert_eq!(state.pane_count(), 2);
+
+        let other = state
+            .rows
+            .iter()
+            .find(|row| row.id != origin && row.terminal_id.is_some())
+            .map(|row| row.id)
+            .expect("another terminal session");
+        while rx.try_recv().is_ok() {}
+        state.select(other);
+        state.sync_split();
+        state.sync_split();
+        assert_eq!(state.pane_count(), 1, "another agent is shown alone");
+        assert_eq!(state.focused_pane(), 0, "its keys go to the primary column");
+        let detached = rx
+            .try_iter()
+            .filter(|command| matches!(command, Command::DetachSplit { terminal: t, .. } if *t == terminal))
+            .count();
+        assert_eq!(detached, 1, "a hidden column stops streaming, once");
+
+        beside.clear(state.generation, None);
+        state.select(session);
+        assert_eq!(
+            state.active,
+            Some(origin),
+            "its tab goes back to where it was split"
+        );
+        assert_eq!(state.pane_count(), 2);
+        assert_eq!(state.focused_pane(), 1);
+        state.sync_pane_focus();
+        assert!(
+            state.pane(1).focused && !state.pane(0).focused,
+            "only the column with the keys draws a solid caret"
+        );
+        state.sync_split();
+        assert!(
+            rx.try_iter().any(
+                |command| matches!(command, Command::AttachSplit { terminal: t, .. } if t == terminal)
+            ),
+            "the column attaches again on the way back"
+        );
+        assert!(!state.pane(1).is_live(), "input waits for the new snapshot");
     }
 
     #[test]
