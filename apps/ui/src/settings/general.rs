@@ -161,7 +161,7 @@ pub fn section(s: &AppState, k: &Kit) -> El {
     let config = group(
         "general-config",
         "Configuration & logs",
-        Some("Edit config.toml in your editor, then restart Forge Node to apply changes."),
+        Some("Use Settings › Configuration to edit or reload config.toml."),
     )
     .child(path_line(
         k,

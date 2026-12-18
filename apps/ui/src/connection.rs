@@ -17,6 +17,7 @@ use domain::{
 };
 use flume::{Receiver, Selector, Sender};
 
+use crate::settings::config::file as config_file;
 use crate::terminal::SharedTerminal;
 use crate::terminal::fixture::{self, Feed};
 
@@ -115,6 +116,7 @@ pub enum Command {
     },
     ReloadConfig {
         generation: u64,
+        changes: Option<config_file::Changes>,
     },
     KillSession(SessionId),
     CloseSession(SessionId),
@@ -469,6 +471,7 @@ pub struct MergeAsk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigView {
     pub path: std::path::PathBuf,
+    pub file: Result<config_file::Snapshot, String>,
     pub toml: String,
     pub pull_request_prompt: String,
 }
@@ -560,6 +563,7 @@ pub enum UiEvent {
         generation: u64,
         result: Result<(Vec<String>, Vec<String>), String>,
     },
+    ConfigOpenFailed(String),
     /// The daemon refused an `OpenPullRequestWithAgent` for this checkout.
     OpenPrRefused {
         generation: u64,
@@ -1405,8 +1409,34 @@ impl ConnectionHandle {
         self.send(Command::Config { generation })
     }
 
-    pub fn reload_config(&self, generation: u64) -> Result<(), String> {
-        self.send(Command::ReloadConfig { generation })
+    pub fn reload_config(
+        &self,
+        generation: u64,
+        changes: Option<config_file::Changes>,
+    ) -> Result<(), String> {
+        self.send(Command::ReloadConfig {
+            generation,
+            changes,
+        })
+    }
+
+    pub fn open_config(&self, path: PathBuf, target: config_file::OpenWith) -> Result<(), String> {
+        let live = self
+            .restart
+            .as_ref()
+            .ok_or("This window has no live configuration file.")?;
+        let sink = Arc::clone(&live.sink);
+        let metrics = Arc::clone(&self.metrics);
+        thread::Builder::new()
+            .name("forge-config-open".into())
+            .spawn(move || {
+                metrics.note_subprocess_op();
+                if let Err(error) = config_file::open(&path, target) {
+                    sink(vec![UiEvent::ConfigOpenFailed(error.to_string())]);
+                }
+            })
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     pub fn migrate_storage(
@@ -2638,6 +2668,7 @@ fn handle_fixture_command(
         }
         Command::ReloadConfig {
             generation: command_generation,
+            ..
         } => {
             if command_generation == generation {
                 sink(vec![UiEvent::ConfigReloaded {
@@ -2650,11 +2681,14 @@ fn handle_fixture_command(
             generation: command_generation,
         } => {
             if command_generation == generation {
+                let toml = "[sessions]\nlogin_shell = true\npersist_history = false\nidle_warn_after_secs = 1800\n\n[github]\ninclude_all_repos = false\n\n[pull_requests]\nsystem_prompt = \"\"\ntimeout_secs = 0\n\n[daemon]\nlog_level = \"info\"\n";
                 sink(vec![UiEvent::Config {
                     generation,
                     result: Ok(Box::new(ConfigView {
                         path: "~/.forge-node/config.toml".into(),
-                        toml: "[github]\ninclude_all_repos = false\n\n[pull_requests]\nsystem_prompt = \"\"\ntimeout_secs = 0\n".into(),
+                        file: config_file::Snapshot::from_source("", toml)
+                            .map_err(|e| e.to_string()),
+                        toml: toml.into(),
                         pull_request_prompt: domain::DEFAULT_SYSTEM_PROMPT.into(),
                     })),
                 }]);
@@ -4628,15 +4662,32 @@ fn handle_live_command(
         }
         Command::ReloadConfig {
             generation: command_generation,
+            changes,
         } => {
             if command_generation != generation {
+                return;
+            }
+            let saving = changes.is_some();
+            if let Some(changes) = changes
+                && let Err(error) = changes.save()
+            {
+                sink(vec![UiEvent::ConfigReloaded {
+                    generation,
+                    result: Err(format!("Not saved: {error}")),
+                }]);
                 return;
             }
             metrics.note_socket_op();
             let result = client
                 .reload_config()
                 .map(|(_, changed, restart_required)| (changed, restart_required))
-                .map_err(|error| error.to_string());
+                .map_err(|error| {
+                    if saving {
+                        format!("Saved to disk but not reloaded: {error}")
+                    } else {
+                        error.to_string()
+                    }
+                });
             sink(vec![UiEvent::ConfigReloaded { generation, result }]);
         }
         Command::Config {
@@ -4650,6 +4701,7 @@ fn handle_live_command(
                 .config()
                 .map(|(path, toml, pull_request_prompt)| {
                     Box::new(ConfigView {
+                        file: config_file::Snapshot::load(&path, &toml),
                         path,
                         toml,
                         pull_request_prompt,
