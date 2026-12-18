@@ -61,6 +61,7 @@ impl Command {
                     &glyphs::PULL_REQUEST
                 }
                 CenterMode::Settings => &glyphs::SETTINGS,
+                CenterMode::SpecRun => &glyphs::NEEDS_YOU,
                 CenterMode::Session => &glyphs::TERMINAL,
             },
             Command::Panel(panel) => crate::chrome::VIEWS

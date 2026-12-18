@@ -1,25 +1,31 @@
-//! One spec run's panel: its stage, what the gate shows, and the decision.
+//! One spec run as a centre page: its stage, what the gate shows, and the decision.
 //!
 //! The content is read through the daemon (`GetSpecRun`) when the panel
 //! opens and again when the run's `updated_at` moves, never per frame.
 
+use domain::spec_run::draft::Rating;
 use domain::spec_run::model::{
     Delivery, DocKind, GateDecision, Placement, Route, SpecOptions, SpecRunDetail, SpecRunView,
     SpecStage,
 };
 use domain::{ReviewId, SpecRunId, Timestamp};
-use rune::{El, ScrollSpec, TextEdit, col, row, text};
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl, Switch, TextArea,
-    TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, Markdown, SegmentedControl, Switch,
+    TextArea, TextInput,
 };
 
 use crate::app::AppState;
+use crate::ds::{self, Tone};
 use crate::spec_gate::{self, Choices, CriterionRow, Next};
+use crate::theme::Roles;
+use crate::workbench::CenterMode;
 
-const DOCUMENT_MAX_H: f32 = 320.0;
 const ID_W: f32 = 64.0;
-const LABEL_W: f32 = 176.0;
+const FACT_W: f32 = 72.0;
+const RAIL_W: f32 = 360.0;
+const READING_MAX_W: f32 = 880.0;
+const REASON_ROWS: (usize, usize) = (2, 8);
 const STATE_W: f32 = 96.0;
 const DELIVERIES: [(Delivery, &str); 3] = [
     (Delivery::NoCommit, "No commit"),
@@ -127,9 +133,21 @@ fn live_run(s: &AppState, id: SpecRunId) -> Option<&SpecRunView> {
 }
 
 impl AppState {
+    /// Shows the run in the centre. Coming back to the run already open keeps
+    /// what was typed, so a look at the terminal does not cost the reason.
     pub fn open_spec_run(&mut self, id: SpecRunId) {
-        self.spec_panel = Some(SpecPanel::new(id));
-        self.load_spec_run();
+        if self.spec_panel.as_ref().is_none_or(|panel| panel.run != id) {
+            self.spec_panel = Some(SpecPanel::new(id));
+            self.load_spec_run();
+        }
+        self.show_mode(CenterMode::SpecRun);
+    }
+
+    fn leave_spec_run(&mut self) {
+        self.spec_panel = None;
+        if self.workbench.mode == CenterMode::SpecRun {
+            self.workbench.show(CenterMode::Session);
+        }
     }
 
     /// Run Spec with the approved draft pasted in: the GUI never reads the run's directory
@@ -141,7 +159,7 @@ impl AppState {
         }) else {
             return;
         };
-        self.spec_panel = None;
+        self.leave_spec_run();
         self.spec_dialog = Some(crate::spec_run::SpecDialog::new(
             crate::spec_run::SpecMode::Run,
             workspace,
@@ -259,7 +277,7 @@ impl AppState {
     /// closes, or the panel says why it did not.
     pub fn spec_gate_result(&mut self, ok: bool, message: &str) {
         if ok {
-            self.spec_panel = None;
+            self.leave_spec_run();
         } else if let Some(panel) = self.spec_panel.as_mut() {
             panel.sending = false;
             panel.error = Some(message.to_owned());
@@ -360,28 +378,22 @@ fn faint(k: &Kit, words: impl Into<String>) -> El {
         .wrap()
 }
 
-fn document(k: &Kit, key: &str, body: Option<&str>, missing: &str) -> El {
+/// `read` is the run as the document was read with: its `updated_at` moves only
+/// when a new read lands, so the parse runs once per read rather than per frame.
+fn document(k: &Kit, key: &str, body: Option<&str>, missing: &str, read: &SpecRunView) -> El {
     let Some(body) = body.filter(|body| !body.trim().is_empty()) else {
         return faint(k, missing.to_owned()).key(key.to_owned());
     };
-    col()
-        .key(key.to_owned())
-        .w_full()
-        .max_h(DOCUMENT_MAX_H)
-        .min_h(0.0)
-        .padding(crate::ds::SPACE_4)
-        .radius(k.radius.md)
-        .fill(k.c.surface_weak)
-        .border(1.0, k.c.border_weak)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(
-            text(body.to_owned())
-                .font(k.ty.mono)
-                .color(k.c.text_base)
-                .wrap(),
-        )
+    let version = (
+        read.id,
+        read.updated_at.0,
+        crate::workbench::view::kit_fingerprint(k),
+    );
+    rune::memo(key.to_owned(), version, || {
+        col()
+            .w_full()
+            .child(Markdown::new(body.to_owned()).build(k))
+    })
 }
 
 fn link(k: &Kit, key: &str, label: &'static str, url: Option<&String>) -> Option<El> {
@@ -425,8 +437,7 @@ fn planned_checks(k: &Kit, checks: &[(String, String)], shared: &[String]) -> El
         .role("table")
         .label("The commands Forge will run")
         .w_full()
-        .gap(crate::ds::SPACE_2)
-        .child(heading(k, "The commands Forge will run"));
+        .gap(crate::ds::SPACE_2);
     if checks.is_empty() {
         return table.child(faint(k, "The plan names no command."));
     }
@@ -509,7 +520,6 @@ fn options_editor(k: &Kit, panel: &SpecPanel, stage: SpecStage) -> Option<El> {
         .key("spec-options")
         .w_full()
         .gap(crate::ds::SPACE_4)
-        .child(heading(k, "How the coder works"))
         .child(
             SegmentedControl::new(
                 &["New worktree", "This checkout"],
@@ -639,30 +649,226 @@ fn options_editor(k: &Kit, panel: &SpecPanel, stage: SpecStage) -> Option<El> {
     Some(editor)
 }
 
-fn result_gate(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDetail) -> El {
-    let mut body = col().key("spec-result").w_full().gap(crate::ds::SPACE_6);
-    body = body.child(heading(
-        k,
-        format!(
-            "Outcome: {}",
-            run.outcome.map_or("not reported", spec_gate::outcome_label)
-        ),
-    ));
-    body = body.child(criteria_table(k, &panel.criteria));
-    if let Some(link) = link(
-        k,
-        "spec-report-link",
-        "Open the report artifact",
-        run.report_artifact_url.as_ref(),
-    ) {
-        body = body.child(link);
+fn rail_section(k: &Kit, key: &str, title: &str, count: Option<usize>, body: El) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .gap(ds::SPACE_2)
+        .child(ds::section_header(k, title, count, None))
+        .child(col().w_full().pl(ds::SPACE_2).child(body))
+}
+
+fn fact(k: &Kit, key: &str, label: &str, value: String) -> El {
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .gap(ds::SPACE_4)
+        .items_start()
+        .child(
+            text(label.to_owned())
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .w(FACT_W),
+        )
+        .child(
+            text(value)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn status_line(k: &Kit, roles: &Roles, key: String, tone: Tone, label: String) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .gap(ds::SPACE_4)
+        .items_center()
+        .child(ds::dot(k, roles, tone))
+        .child(
+            text(label)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn overview(k: &Kit, run: &SpecRunView, summary: &spec_gate::DraftSummary) -> Option<El> {
+    let mut facts = col().w_full().gap(ds::SPACE_3);
+    let mut any = false;
+    if run.draft.is_none() {
+        facts = facts.child(fact(
+            k,
+            "spec-route",
+            "Route",
+            route_label(run.route).to_owned(),
+        ));
+        any = true;
     }
-    if !detail.manual_checks.is_empty() {
-        let mut checks = col()
-            .key("spec-manual")
+    for (key, label, value) in [
+        ("spec-kind", "Kind", &summary.kind),
+        ("spec-decision", "Decision", &summary.decision),
+        ("spec-criteria-diff", "Last save", &summary.changes),
+    ] {
+        if let Some(value) = value {
+            facts = facts.child(fact(k, key, label, value.clone()));
+            any = true;
+        }
+    }
+    any.then(|| rail_section(k, "spec-overview", "Overview", None, facts))
+}
+
+fn readiness(k: &Kit, roles: &Roles, rows: &[(&'static str, &'static str)]) -> El {
+    let (open, clear) = spec_gate::open_readiness(rows);
+    let mut list = col().w_full().gap(ds::SPACE_3);
+    if open.is_empty() {
+        return list.child(status_line(
+            k,
+            roles,
+            "spec-readiness-clear".into(),
+            Tone::Success,
+            format!("All {clear} areas clear"),
+        ));
+    }
+    for (name, rating) in open {
+        let tone = if rating == Rating::Missing.as_str() {
+            Tone::Danger
+        } else {
+            Tone::Warning
+        };
+        list = list.child(status_line(
+            k,
+            roles,
+            format!("spec-readiness-{name}"),
+            tone,
+            format!("{name}: {}", rating.to_lowercase()),
+        ));
+    }
+    if clear > 0 {
+        list = list.child(faint(k, format!("{clear} other areas clear")));
+    }
+    list
+}
+
+fn risks(k: &Kit, roles: &Roles, rows: &[spec_gate::RiskRow]) -> El {
+    let indent = ds::DOT + ds::SPACE_4;
+    let mut list = col().w_full().gap(ds::SPACE_5);
+    for (index, risk) in rows.iter().enumerate() {
+        let tone = if risk.weighed {
+            Tone::Success
+        } else {
+            Tone::Warning
+        };
+        let mut item = col()
+            .key(format!("spec-risk-{index}"))
             .w_full()
-            .gap(crate::ds::SPACE_3)
-            .child(heading(k, "Manual checks you ran"));
+            .gap(ds::SPACE_1)
+            .child(
+                row()
+                    .w_full()
+                    .gap(ds::SPACE_4)
+                    .items_center()
+                    .child(ds::dot(k, roles, tone))
+                    .child(
+                        text(risk.name.clone())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            )
+            .child(
+                text(risk.handled.clone())
+                    .font(k.ty.small)
+                    .color(if risk.weighed {
+                        k.c.text_muted
+                    } else {
+                        k.c.warning.fg
+                    })
+                    .wrap()
+                    .pl(indent),
+            );
+        if let Some(reason) = &risk.suggested {
+            item = item.child(
+                text(format!("Suggested by Forge · {reason}"))
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .pl(indent),
+            );
+        }
+        list = list.child(item);
+    }
+    list
+}
+
+fn draft_rail(k: &Kit, roles: &Roles, run: &SpecRunView, summary: &spec_gate::DraftSummary) -> El {
+    let mut rail = col().key("spec-draft-summary").w_full().gap(ds::SPACE_7);
+    if !summary.warnings.is_empty() {
+        let mut list = col().w_full().gap(ds::SPACE_3);
+        for (index, warning) in summary.warnings.iter().enumerate() {
+            list = list.child(
+                text(warning.clone())
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .wrap()
+                    .key(format!("spec-warning-{index}")),
+            );
+        }
+        rail = rail.child(rail_section(
+            k,
+            "spec-warnings",
+            "Warnings",
+            Some(summary.warnings.len()),
+            list,
+        ));
+    }
+    rail = rail.children(overview(k, run, summary));
+    if !summary.readiness.is_empty() {
+        rail = rail.child(rail_section(
+            k,
+            "spec-readiness",
+            "Readiness",
+            None,
+            readiness(k, roles, &summary.readiness),
+        ));
+    }
+    if !summary.risks.is_empty() {
+        rail = rail.child(rail_section(
+            k,
+            "spec-risks",
+            "Risks",
+            Some(summary.risks.len()),
+            risks(k, roles, &summary.risks),
+        ));
+    }
+    rail
+}
+
+fn result_main(k: &Kit, panel: &SpecPanel, run: &SpecRunView) -> El {
+    col()
+        .key("spec-result")
+        .w_full()
+        .gap(ds::SPACE_6)
+        .child(heading(
+            k,
+            format!(
+                "Outcome: {}",
+                run.outcome.map_or("not reported", spec_gate::outcome_label)
+            ),
+        ))
+        .child(criteria_table(k, &panel.criteria))
+}
+
+fn result_rail(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDetail) -> El {
+    let mut rail = col().key("spec-result-rail").w_full().gap(ds::SPACE_7);
+    if !detail.manual_checks.is_empty() {
+        let mut checks = col().key("spec-manual").w_full().gap(ds::SPACE_3);
         for (index, check) in detail.manual_checks.iter().enumerate() {
             let on = panel.manual_checked.contains(check);
             let named = check.clone();
@@ -682,11 +888,17 @@ fn result_gate(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDe
                     .key(format!("spec-manual-{index}")),
             );
         }
-        body = body.child(checks);
+        rail = rail.child(rail_section(
+            k,
+            "spec-manual-section",
+            "Manual checks you ran",
+            None,
+            checks,
+        ));
     }
     if let Some((_, left_out)) = &panel.review_round {
-        body = body.child(
-            Button::new("Send Forge Review's findings to another round")
+        let mut offer = col().w_full().gap(ds::SPACE_3).child(
+            Button::new("Send its findings to another round")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut AppState| with_panel(s, SpecPanel::use_review_round))
@@ -694,16 +906,21 @@ fn result_gate(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDe
                 .key("spec-review-round"),
         );
         if *left_out > 0 {
-            body = body.child(faint(
+            offer = offer.child(faint(
                 k,
                 format!("{left_out} findings do not fit in a round's text and are left out."),
             ));
         }
+        rail = rail.child(rail_section(k, "spec-review", "Forge Review", None, offer));
     }
     let choices = spec_gate::next_choices(&run.options);
     let labels: Vec<&str> = choices.iter().map(|next| next.label()).collect();
     let picks = choices.clone();
-    body.child(heading(k, "What next")).child(
+    rail.child(rail_section(
+        k,
+        "spec-next-section",
+        "What next",
+        None,
         SegmentedControl::new(&labels, choices.iter().position(|next| *next == panel.next))
             .label("What next")
             .fit()
@@ -714,255 +931,163 @@ fn result_gate(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDe
             })
             .build(k)
             .key("spec-next"),
-    )
+    ))
 }
 
-fn label_row(k: &Kit, key: String, label: &str, value: String, ink: rune::Color) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .gap(crate::ds::SPACE_4)
-        .items_start()
-        .child(
-            text(label.to_owned())
-                .font(k.ty.small_medium)
-                .color(k.c.text_base)
-                .w(LABEL_W),
-        )
-        .child(
-            text(value)
-                .font(k.ty.small)
-                .color(ink)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-}
-
-fn draft_summary(k: &Kit, summary: &spec_gate::DraftSummary) -> El {
-    let mut section = col()
-        .key("spec-draft-summary")
-        .w_full()
-        .gap(crate::ds::SPACE_2);
-    if let Some(kind) = &summary.kind {
-        section = section.child(faint(k, format!("Kind: {kind}")));
-    }
-    if let Some(decision) = &summary.decision {
-        section = section.child(faint(k, decision.clone()).key("spec-decision"));
-    }
-    if let Some(changes) = &summary.changes {
-        section = section.child(faint(k, changes.clone()).key("spec-criteria-diff"));
-    }
-    if !summary.readiness.is_empty() {
-        section = section.child(heading(k, "Readiness"));
-        for (name, rating) in &summary.readiness {
-            let ink = if *rating == "Clear" {
-                k.c.text_muted
-            } else {
-                k.c.warning.fg
-            };
-            section = section.child(label_row(
-                k,
-                format!("spec-readiness-{name}"),
-                name,
-                (*rating).to_owned(),
-                ink,
-            ));
-        }
-    }
-    if !summary.risks.is_empty() {
-        section = section.child(heading(k, "Risks"));
-        for (index, risk) in summary.risks.iter().enumerate() {
-            let value = match &risk.suggested {
-                Some(reason) => format!("{} · suggested by Forge ({reason})", risk.handled),
-                None => risk.handled.clone(),
-            };
-            section = section.child(label_row(
-                k,
-                format!("spec-risk-{index}"),
-                &risk.name,
-                value,
-                if risk.weighed {
-                    k.c.text_muted
-                } else {
-                    k.c.warning.fg
-                },
-            ));
-        }
-    }
-    if !summary.warnings.is_empty() {
-        section = section.child(heading(k, "Warnings"));
-        for (index, warning) in summary.warnings.iter().enumerate() {
-            section = section.child(
-                text(warning.clone())
-                    .font(k.ty.small)
-                    .color(k.c.warning.fg)
-                    .wrap()
-                    .key(format!("spec-warning-{index}")),
-            );
-        }
-    }
-    section
-}
-
-fn stage_body(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDetail) -> El {
-    let mut body = col().key("spec-stage").w_full().gap(crate::ds::SPACE_6);
+fn stage_main(k: &Kit, panel: &SpecPanel, run: &SpecRunView, detail: &SpecRunDetail) -> El {
     match run.stage {
-        SpecStage::SpecGate => {
-            if run.draft.is_none() {
-                body = body.child(faint(k, format!("Route: {}", route_label(run.route))));
-            }
-            body = body.child(draft_summary(k, &panel.draft)).child(document(
-                k,
-                "spec-document",
-                detail.spec.as_deref(),
-                "The spec has not been saved yet.",
-            ));
-            if let Some(link) = link(
-                k,
-                "spec-artifact-link",
-                "Open the spec artifact",
-                run.spec_artifact_url.as_ref(),
-            ) {
-                body = body.child(link);
-            }
-            if run.draft.is_none()
-                && spec_gate::edits_options(run.stage, run.route)
-                && let Some(editor) = options_editor(k, panel, run.stage)
-            {
-                body = body.child(editor);
-            }
-        }
-        SpecStage::PlanGate => {
-            body = body
-                .child(heading(k, "Plan"))
-                .child(document(
-                    k,
-                    "spec-plan",
-                    detail.plan.as_deref(),
-                    "The plan has not been saved yet.",
-                ))
-                .child(planned_checks(
-                    k,
-                    &detail.planned_checks,
-                    &detail.shared_checks,
-                ));
-            if let Some(editor) = options_editor(k, panel, run.stage) {
-                body = body.child(editor);
-            }
-        }
-        SpecStage::ResultGate => body = body.child(result_gate(k, panel, run, detail)),
+        SpecStage::SpecGate => document(
+            k,
+            "spec-document",
+            detail.spec.as_deref(),
+            "The spec has not been saved yet.",
+            &detail.run,
+        ),
+        SpecStage::PlanGate => document(
+            k,
+            "spec-plan",
+            detail.plan.as_deref(),
+            "The plan has not been saved yet.",
+            &detail.run,
+        ),
+        SpecStage::ResultGate => result_main(k, panel, run),
         _ => {
-            body = body
+            let sessions = run.sessions.len();
+            col()
+                .key("spec-stage")
+                .w_full()
+                .gap(ds::SPACE_6)
                 .child(faint(
                     k,
-                    format!(
-                        "{} · {} session{}",
-                        if run.draft.is_some() {
-                            spec_gate::draft_stage_label(run.stage)
-                        } else {
-                            spec_gate::stage_label(run.stage)
-                        },
-                        run.sessions.len(),
-                        if run.sessions.len() == 1 { "" } else { "s" }
-                    ),
+                    format!("{sessions} session{}", if sessions == 1 { "" } else { "s" }),
                 ))
                 .children(
                     (run.stage == SpecStage::Exited)
-                        .then(|| document(k, "spec-exit", detail.exit.as_deref(), "")),
+                        .then(|| document(k, "spec-exit", detail.exit.as_deref(), "", &detail.run)),
                 )
                 .children(
-                    (run.draft.is_some() && run.stage == SpecStage::Done)
-                        .then(|| document(k, "spec-document", detail.spec.as_deref(), "")),
+                    (run.draft.is_some() && run.stage == SpecStage::Done).then(|| {
+                        document(k, "spec-document", detail.spec.as_deref(), "", &detail.run)
+                    }),
                 )
-                .children(link(
-                    k,
-                    "spec-artifact-link",
-                    "Open the spec artifact",
-                    run.spec_artifact_url.as_ref(),
-                ))
-                .children(link(
-                    k,
-                    "spec-report-link",
-                    "Open the report artifact",
-                    run.report_artifact_url.as_ref(),
-                ));
         }
     }
-    body
 }
 
-pub fn panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let Some(panel) = &s.spec_panel else {
-        return;
+fn stage_rail(
+    k: &Kit,
+    roles: &Roles,
+    panel: &SpecPanel,
+    run: &SpecRunView,
+    detail: &SpecRunDetail,
+) -> Option<El> {
+    let options = |rail: El| match options_editor(k, panel, run.stage) {
+        Some(editor) => rail.child(rail_section(
+            k,
+            "spec-options-section",
+            "How the coder works",
+            None,
+            editor,
+        )),
+        None => rail,
     };
-    let close = |s: &mut AppState| s.spec_panel = None;
-    let Some(run) = live_run(s, panel.run) else {
-        crate::modal::Modal::new("spec-run", "Spec run")
-            .width(crate::modal::WIDTH_STANDARD)
-            .on_close(close)
-            .child(faint(
-                k,
-                panel
-                    .load_error
-                    .clone()
-                    .unwrap_or_else(|| "This spec run is no longer listed.".into()),
-            ))
-            .build(s, k, layer);
-        return;
-    };
-    let roles = crate::theme::roles(k);
-    let mut body = col().key("spec-run-body").w_full().gap(crate::ds::SPACE_6);
-    if let Some(attention) = &run.attention {
-        body = body.child(
-            text(attention.clone())
-                .key("spec-attention")
-                .role("status")
-                .font(k.ty.small)
-                .color(roles.needs_you.text)
-                .wrap(),
-        );
-    }
-    body = match (&panel.detail, &panel.load_error) {
-        (_, Some(error)) => body.child(
-            text(error.clone())
-                .key("spec-load-error")
-                .role("alert")
-                .font(k.ty.small)
-                .color(k.c.danger.fg)
-                .wrap(),
-        ),
-        (Some(detail), None) => body.child(stage_body(k, panel, run, detail)),
-        (None, None) => body.child(faint(k, "Reading the run…")),
-    };
-    let gate = spec_gate::gate(run.stage).filter(|_| panel.detail.is_some());
-    let mut footer = vec![
-        Button::new("Close")
-            .variant(ButtonVariant::GhostMuted)
-            .on_press(close)
-            .build(k)
-            .key("spec-close"),
-    ];
-    if gate.is_some() {
-        let another = run.stage == SpecStage::ResultGate && panel.next == Next::AnotherRound;
-        body = body.child(
-            TextArea::new(&panel.reason)
-                .label("Reason")
-                .placeholder(if another {
-                    "What the coder should do in the next round"
+    match run.stage {
+        SpecStage::SpecGate => {
+            let rail = draft_rail(k, roles, run, &panel.draft);
+            Some(
+                if run.draft.is_none() && spec_gate::edits_options(run.stage, run.route) {
+                    options(rail)
                 } else {
-                    "Why: what to change, or why to stop (needed to request changes or reject)"
-                })
-                .width(None)
-                .on_edit(|s: &mut AppState| match s.spec_panel.as_mut() {
-                    Some(panel) => &mut panel.reason,
-                    None => &mut s.scratch_edit,
-                })
-                .build(k)
-                .key("spec-reason")
-                .h(72.0),
-        );
-        let blank = panel.reason.text.trim().is_empty() || panel.sending;
+                    rail
+                },
+            )
+        }
+        SpecStage::PlanGate => Some(options(
+            col()
+                .key("spec-plan-rail")
+                .w_full()
+                .gap(ds::SPACE_7)
+                .child(rail_section(
+                    k,
+                    "spec-planned-section",
+                    "Commands Forge will run",
+                    Some(detail.planned_checks.len()),
+                    planned_checks(k, &detail.planned_checks, &detail.shared_checks),
+                )),
+        )),
+        SpecStage::ResultGate => Some(result_rail(k, panel, run, detail)),
+        _ => None,
+    }
+}
+
+fn head(k: &Kit, roles: &Roles, run: &SpecRunView, at_gate: bool) -> El {
+    let tone = if at_gate {
+        Tone::NeedsYou
+    } else if run.stage.is_closed() {
+        Tone::Neutral
+    } else {
+        Tone::Info
+    };
+    row()
+        .key("spec-head")
+        .w_full()
+        .px(ds::SPACE_7)
+        .py(ds::SPACE_5)
+        .gap(ds::SPACE_5)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(ds::SPACE_3)
+                .child(
+                    text(run.name.clone())
+                        .key("spec-title")
+                        .role("heading")
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_strong)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .child(ds::chip(k, roles, spec_gate::progress(run), tone))
+                        .key("spec-progress"),
+                ),
+        )
+        .children(link(
+            k,
+            "spec-artifact-link",
+            "Spec artifact",
+            run.spec_artifact_url.as_ref(),
+        ))
+        .children(link(
+            k,
+            "spec-report-link",
+            "Report artifact",
+            run.report_artifact_url.as_ref(),
+        ))
+}
+
+fn reason_field(panel: &SpecPanel, placeholder: &'static str, k: &Kit) -> El {
+    TextArea::new(&panel.reason)
+        .label("Reason")
+        .placeholder(placeholder)
+        .width(None)
+        .auto_grow(REASON_ROWS.0, REASON_ROWS.1)
+        .on_edit(|s: &mut AppState| match s.spec_panel.as_mut() {
+            Some(panel) => &mut panel.reason,
+            None => &mut s.scratch_edit,
+        })
+        .build(k)
+        .key("spec-reason")
+}
+
+/// The reason field and the buttons that send it, pinned under the document.
+fn decision(k: &Kit, panel: &SpecPanel, run: &SpecRunView) -> Option<El> {
+    let blank = panel.reason.text.trim().is_empty() || panel.sending;
+    let (field, buttons) = if spec_gate::gate(run.stage).is_some() && panel.detail.is_some() {
+        let another = run.stage == SpecStage::ResultGate && panel.next == Next::AnotherRound;
         let approve_label = if run.stage == SpecStage::ResultGate {
             panel.next.label()
         } else if run.draft.is_some() {
@@ -970,81 +1095,224 @@ pub fn panel(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         } else {
             "Approve"
         };
-        footer.extend([
-            Button::new("Reject")
-                .variant(ButtonVariant::Danger)
-                .disabled(blank)
-                .on_press(|s: &mut AppState| s.refuse_spec_gate(true))
-                .build(k)
-                .key("spec-reject"),
-            Button::new("Request changes")
-                .variant(ButtonVariant::Neutral)
-                .disabled(blank)
-                .on_press(|s: &mut AppState| s.refuse_spec_gate(false))
-                .build(k)
-                .key("spec-changes"),
-            Button::new(if panel.sending {
-                "Sending…"
-            } else {
-                approve_label
-            })
-            .variant(ButtonVariant::Contrast)
-            .disabled(panel.sending || approval(panel, run).is_none())
-            .on_press(|s: &mut AppState| s.approve_spec_gate())
-            .build(k)
-            .key("spec-approve"),
-        ]);
-    } else if !run.stage.is_closed() && panel.detail.is_some() {
-        body = body.child(
-            TextArea::new(&panel.reason)
-                .label("Reason")
-                .placeholder("Why to stop this run (needed to reject it)")
-                .width(None)
-                .on_edit(|s: &mut AppState| match s.spec_panel.as_mut() {
-                    Some(panel) => &mut panel.reason,
-                    None => &mut s.scratch_edit,
+        (
+            reason_field(
+                panel,
+                if another {
+                    "What the coder should do in the next round"
+                } else {
+                    "Why: what to change, or why to stop (needed to request changes or reject)"
+                },
+                k,
+            ),
+            vec![
+                Button::new("Reject")
+                    .variant(ButtonVariant::Danger)
+                    .disabled(blank)
+                    .on_press(|s: &mut AppState| s.refuse_spec_gate(true))
+                    .build(k)
+                    .key("spec-reject"),
+                Button::new("Request changes")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(blank)
+                    .on_press(|s: &mut AppState| s.refuse_spec_gate(false))
+                    .build(k)
+                    .key("spec-changes"),
+                Button::new(if panel.sending {
+                    "Sending…"
+                } else {
+                    approve_label
                 })
+                .variant(ButtonVariant::Contrast)
+                .disabled(panel.sending || approval(panel, run).is_none())
+                .on_press(|s: &mut AppState| s.approve_spec_gate())
                 .build(k)
-                .key("spec-reason")
-                .h(72.0),
-        );
-        footer.push(
-            Button::new("Reject run")
-                .variant(ButtonVariant::Danger)
-                .disabled(panel.reason.text.trim().is_empty() || panel.sending)
-                .on_press(|s: &mut AppState| s.refuse_spec_gate(true))
-                .build(k)
-                .key("spec-reject"),
-        );
+                .key("spec-approve"),
+            ],
+        )
+    } else if !run.stage.is_closed() && panel.detail.is_some() {
+        (
+            reason_field(panel, "Why to stop this run (needed to reject it)", k),
+            vec![
+                Button::new("Reject run")
+                    .variant(ButtonVariant::Danger)
+                    .disabled(blank)
+                    .on_press(|s: &mut AppState| s.refuse_spec_gate(true))
+                    .build(k)
+                    .key("spec-reject"),
+            ],
+        )
     } else if run.draft == Some(DocKind::Spec)
         && run.stage == SpecStage::Done
         && panel.detail.as_ref().is_some_and(|d| d.spec.is_some())
     {
-        footer.push(
-            Button::new("Run this spec")
-                .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut AppState| s.run_drafted_spec())
-                .build(k)
-                .key("spec-run-drafted"),
+        (
+            el(),
+            vec![
+                Button::new("Run this spec")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut AppState| s.run_drafted_spec())
+                    .build(k)
+                    .key("spec-run-drafted"),
+            ],
+        )
+    } else {
+        return panel.error.as_ref().map(|error| {
+            col()
+                .key("spec-decision")
+                .w_full()
+                .px(ds::SPACE_7)
+                .py(ds::SPACE_5)
+                .child(error_line(k, error))
+        });
+    };
+    Some(
+        col()
+            .key("spec-decision")
+            .w_full()
+            .px(ds::SPACE_7)
+            .py(ds::SPACE_5)
+            .gap(ds::SPACE_4)
+            .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+            .child(field)
+            .child(
+                row()
+                    .w_full()
+                    .gap(ds::SPACE_4)
+                    .items_center()
+                    .child(match &panel.error {
+                        Some(error) => error_line(k, error).grow(1.0).min_w(0.0),
+                        None => el().grow(1.0),
+                    })
+                    .children(buttons),
+            ),
+    )
+}
+
+fn error_line(k: &Kit, error: &str) -> El {
+    text(error.to_owned())
+        .key("spec-error")
+        .role("alert")
+        .font(k.ty.small)
+        .color(k.c.danger.fg)
+        .wrap()
+}
+
+fn missing(k: &Kit, message: String) -> El {
+    col()
+        .key("spec-run-empty")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .center()
+        .child(
+            crate::ds::Empty::new("spec-run-missing", message)
+                .why("Open it again from the project's Needs you list.")
+                .build(k),
+        )
+}
+
+/// One spec run in the centre: what its gate shows on the left, what to weigh
+/// on the right, and the decision pinned underneath.
+pub fn page(s: &AppState, k: &Kit) -> El {
+    let Some(panel) = &s.spec_panel else {
+        return missing(k, "No spec run is open.".into());
+    };
+    let Some(run) = live_run(s, panel.run) else {
+        return missing(
+            k,
+            panel
+                .load_error
+                .clone()
+                .unwrap_or_else(|| "This spec run is no longer listed.".into()),
         );
-    }
-    if let Some(error) = &panel.error {
-        body = body.child(
+    };
+    let roles = crate::theme::roles(k);
+    let (main, rail) = match (&panel.detail, &panel.load_error) {
+        (_, Some(error)) => (
             text(error.clone())
-                .key("spec-error")
+                .key("spec-load-error")
                 .role("alert")
-                .font(k.ty.text_xsmall)
+                .font(k.ty.small)
                 .color(k.c.danger.fg)
                 .wrap(),
+            None,
+        ),
+        (Some(detail), None) => (
+            stage_main(k, panel, run, detail),
+            stage_rail(k, &roles, panel, run, detail),
+        ),
+        (None, None) => (faint(k, "Reading the run…"), None),
+    };
+    let attention = run.attention.as_ref().map(|attention| {
+        row()
+            .key("spec-attention")
+            .w_full()
+            .px(ds::SPACE_7)
+            .py(ds::SPACE_4)
+            .gap(ds::SPACE_4)
+            .items_center()
+            .fill(roles.needs_you.soft)
+            .child(
+                rune::icon(&crate::glyphs::NEEDS_YOU, ds::ICON_SMALL).color(roles.needs_you.solid),
+            )
+            .child(
+                text(attention.clone())
+                    .role("status")
+                    .font(k.ty.small)
+                    .color(roles.needs_you.text)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+    });
+    let reading = col()
+        .key("spec-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .max_w(READING_MAX_W)
+                .self_center()
+                .padding(ds::SPACE_7)
+                .child(main),
         );
-    }
-    crate::modal::Modal::new("spec-run", run.name.clone())
-        .description(spec_gate::progress(run))
-        .width(crate::modal::WIDTH_WIDE)
-        .on_close(close)
-        .child(body)
-        .footer(footer)
-        .build(s, k, layer);
+    let rail = rail.map(|rail| {
+        col()
+            .key("spec-rail")
+            .w(RAIL_W)
+            .h_full()
+            .min_h(0.0)
+            .padding(ds::SPACE_6)
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rail)
+    });
+    col()
+        .key("spec-run-page")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(head(k, &roles, run, spec_gate::gate(run.stage).is_some()))
+        .children(attention)
+        .child(
+            row()
+                .key("spec-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(reading)
+                .children(rail),
+        )
+        .children(decision(k, panel, run))
 }
 
 #[cfg(test)]

@@ -155,7 +155,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     rename_dialog(s, &k, &mut overlays);
     crate::pr_review::dialog(s, &k, &mut overlays);
     crate::spec_run::dialog(s, &k, &mut overlays);
-    crate::spec_run_view::panel(s, &k, &mut overlays);
     crate::pr_link::dialog(s, &k, &mut overlays);
     crate::pr_merge::dialog(s, &k, &mut overlays);
     crate::code_review::fix_loop_dialog(s, &k, &mut overlays);
@@ -410,6 +409,8 @@ fn center(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         crate::pr_detail::view(s, k)
     } else if s.workbench.mode == CenterMode::OpenPr {
         crate::open_pr::view(s, k)
+    } else if s.workbench.mode == CenterMode::SpecRun {
+        crate::spec_run_view::page(s, k)
     } else if !in_checkout {
         empty_center(s, k)
     } else if s.active_line_editor().is_some() {
