@@ -1087,6 +1087,12 @@ impl Daemon {
                 limit,
             } => self.list_reviews(workspace_id, limit),
             Request::GetReviewDiff { review_id } => self.get_review_diff(review_id),
+            Request::SetFindingDecision {
+                review_id,
+                finding_id,
+                decision,
+                reason,
+            } => self.set_finding_decision(review_id, finding_id, decision, reason.as_deref()),
             Request::SetFindingFeedback {
                 review_id,
                 finding_id,
@@ -14313,6 +14319,8 @@ pub(crate) mod tests {
             suggestion: None,
             lineage: domain::Lineage::New,
             reaction: None,
+            decision: None,
+            decision_reason: None,
             hypothesis: None,
             kb_ref: None,
             reachability: None,

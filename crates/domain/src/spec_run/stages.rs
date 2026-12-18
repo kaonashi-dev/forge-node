@@ -8,7 +8,7 @@ use super::principles::{
 };
 use super::schema::{PlannedCheck, PLAN_SCHEMA, REPORT_SCHEMA};
 use crate::orchestration::ToolSurface;
-use crate::review::{findings_prompt, Finding, FindingReaction, ReviewStatus};
+use crate::review::{findings_prompt, Finding, ReviewStatus};
 
 /// What every stage prompt of one run shares.
 #[derive(Clone, Debug)]
@@ -439,7 +439,7 @@ pub fn review_round_text(status: ReviewStatus, findings: &[Finding]) -> Option<(
     }
     let standing: Vec<&Finding> = findings
         .iter()
-        .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+        .filter(|finding| finding.is_standing())
         .collect();
     if standing.is_empty() {
         return None;
@@ -605,6 +605,8 @@ mod tests {
             suggestion: Some("let x = 2;".into()),
             lineage: crate::review::Lineage::New,
             reaction: None,
+            decision: None,
+            decision_reason: None,
             hypothesis: None,
             kb_ref: None,
             reachability: None,
@@ -614,7 +616,7 @@ mod tests {
     #[test]
     fn a_completed_reviews_standing_findings_become_another_round_within_the_reason_cap() {
         let mut dismissed = finding(2, "Not a problem", "b");
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(crate::FindingDecision::FalsePositive);
         let findings = [
             finding(1, "Off by one", "The loop skips the last entry."),
             dismissed,

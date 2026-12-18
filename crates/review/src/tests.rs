@@ -272,11 +272,23 @@ fn with(severities: &[Severity]) -> Vec<domain::Finding> {
             suggestion: None,
             lineage: domain::Lineage::New,
             reaction: None,
+            decision: None,
+            decision_reason: None,
             hypothesis: None,
             kb_ref: None,
             reachability: None,
         })
         .collect()
+}
+
+#[test]
+fn only_false_positives_leave_the_score_and_verdict() {
+    let mut findings = with(&[Severity::P0, Severity::P1, Severity::P2]);
+    findings[0].decision = Some(domain::FindingDecision::FalsePositive);
+    findings[1].decision = Some(domain::FindingDecision::Accepted);
+    findings[2].decision = Some(domain::FindingDecision::Fix);
+    assert_eq!(score(&findings), 3.5);
+    assert_eq!(verdict(&findings, score(&findings)), Verdict::Review);
 }
 
 #[test]
@@ -1356,7 +1368,7 @@ const DAY: i64 = 86_400;
 const NOW: i64 = 1_800_000_000;
 
 fn feedback(
-    reaction: domain::FindingReaction,
+    signal: crate::Signal,
     rule_id: Option<&str>,
     category: &str,
     age_days: i64,
@@ -1366,7 +1378,7 @@ fn feedback(
         rule_id: rule_id.map(str::to_owned),
         category: category.into(),
         severity: Severity::P1,
-        reaction,
+        signal,
         created_at: NOW - age_days * DAY,
         counted: true,
     }
@@ -1376,48 +1388,71 @@ fn kinds(list: &[domain::ReviewSuppression]) -> Vec<(domain::SuppressionKind, &s
     list.iter().map(|s| (s.kind, s.value.as_str())).collect()
 }
 
-use domain::FindingReaction::{Dismiss, Up};
+const FALSE_POSITIVE: crate::Signal =
+    crate::Signal::Decision(domain::FindingDecision::FalsePositive);
+#[test]
+fn an_accepted_risk_never_suppresses() {
+    for d in [
+        domain::FindingDecision::Accepted,
+        domain::FindingDecision::Fix,
+    ] {
+        let rows: Vec<_> = (0..6)
+            .map(|n| feedback(crate::Signal::Decision(d), Some("money"), "style", n))
+            .collect();
+        assert!(suppressions(&rows, NOW).is_empty());
+    }
+}
 use domain::SuppressionKind;
 
 #[test]
 fn a_rule_is_suppressed_after_three_recent_dismissals_without_an_up() {
     let two = vec![
-        feedback(Dismiss, Some("money"), "logic", 1),
-        feedback(Dismiss, Some("money"), "logic", 2),
+        feedback(FALSE_POSITIVE, Some("money"), "logic", 1),
+        feedback(FALSE_POSITIVE, Some("money"), "logic", 2),
     ];
     assert!(!kinds(&suppressions(&two, NOW)).contains(&(SuppressionKind::Rule, "money")));
 
     let mut three = two.clone();
-    three.push(feedback(Dismiss, Some("money"), "logic", 29));
+    three.push(feedback(FALSE_POSITIVE, Some("money"), "logic", 29));
     assert!(kinds(&suppressions(&three, NOW)).contains(&(SuppressionKind::Rule, "money")));
 
     let mut old = two.clone();
-    old.push(feedback(Dismiss, Some("money"), "logic", 31));
+    old.push(feedback(FALSE_POSITIVE, Some("money"), "logic", 31));
     assert!(
         !kinds(&suppressions(&old, NOW)).contains(&(SuppressionKind::Rule, "money")),
         "a dismissal outside 30 days does not count"
     );
 
     let mut liked = three.clone();
-    liked.push(feedback(Up, Some("money"), "logic", 3));
+    liked.push(feedback(
+        crate::Signal::Reaction(domain::FindingReaction::Up),
+        Some("money"),
+        "logic",
+        3,
+    ));
     assert!(!kinds(&suppressions(&liked, NOW)).contains(&(SuppressionKind::Rule, "money")));
 }
 
 #[test]
 fn style_is_suppressed_after_five_recent_dismissals_without_an_up() {
     let four: Vec<Feedback> = (0..4)
-        .map(|d| feedback(Dismiss, None, "style", d))
+        .map(|d| feedback(FALSE_POSITIVE, None, "style", d))
         .collect();
     assert!(!kinds(&suppressions(&four, NOW)).contains(&(SuppressionKind::Category, "style")));
     let mut five = four.clone();
-    five.push(feedback(Dismiss, None, "style", 10));
+    five.push(feedback(FALSE_POSITIVE, None, "style", 10));
     assert!(kinds(&suppressions(&five, NOW)).contains(&(SuppressionKind::Category, "style")));
     let mut liked = five.clone();
-    liked.push(feedback(Up, None, "style", 1));
+    liked.push(feedback(
+        crate::Signal::Reaction(domain::FindingReaction::Up),
+        None,
+        "style",
+        1,
+    ));
     assert!(!kinds(&suppressions(&liked, NOW)).contains(&(SuppressionKind::Category, "style")));
 
     let logic: Vec<Feedback> = (0..9)
-        .map(|d| feedback(Dismiss, None, "logic", d))
+        .map(|d| feedback(FALSE_POSITIVE, None, "logic", d))
         .collect();
     assert!(!kinds(&suppressions(&logic, NOW))
         .iter()
@@ -1426,14 +1461,23 @@ fn style_is_suppressed_after_five_recent_dismissals_without_an_up() {
 
 #[test]
 fn any_dismissal_suppresses_its_fingerprint_at_its_severity() {
-    let list = suppressions(&[feedback(Dismiss, None, "logic", 400)], NOW);
+    let list = suppressions(&[feedback(FALSE_POSITIVE, None, "logic", 400)], NOW);
     let fingerprint = list
         .iter()
         .find(|s| s.kind == SuppressionKind::Fingerprint)
         .expect("a fingerprint suppression");
     assert_eq!(fingerprint.value, "logic-400");
     assert_eq!(fingerprint.severity, Some(Severity::P1));
-    assert!(suppressions(&[feedback(Up, None, "logic", 1)], NOW).is_empty());
+    assert!(suppressions(
+        &[feedback(
+            crate::Signal::Reaction(domain::FindingReaction::Up),
+            None,
+            "logic",
+            1
+        )],
+        NOW
+    )
+    .is_empty());
 }
 
 #[test]
@@ -1441,7 +1485,7 @@ fn an_uncounted_dismissal_suppresses_its_finding_but_not_its_rule() {
     let uncounted: Vec<Feedback> = (1..=3)
         .map(|d| Feedback {
             counted: false,
-            ..feedback(Dismiss, Some("money"), "style", d)
+            ..feedback(FALSE_POSITIVE, Some("money"), "style", d)
         })
         .collect();
     let suppressed = suppressions(&uncounted, NOW);
@@ -1610,7 +1654,7 @@ fn a_pull_request_pack_says_where_its_head_files_are() {
 #[test]
 fn a_dismissed_finding_that_disappears_is_not_resolved() {
     let mut hidden = printed("a");
-    hidden.reaction = Some(domain::FindingReaction::Dismiss);
+    hidden.decision = Some(domain::FindingDecision::FalsePositive);
     let previous = vec![hidden, printed("b")];
     let gone = crate::lineage::resolved(&previous, &[], &[]);
     let prints: Vec<&str> = gone.iter().map(|f| f.fingerprint.as_str()).collect();

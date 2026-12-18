@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use domain::{Finding, FindingReaction, Lineage, ReviewRun, ReviewTarget};
+use domain::{Finding, Lineage, ReviewRun, ReviewTarget};
 
 /// Same workspace and preset, then the same branch for a workspace run or the
 /// same pull request for a pull-request run.
@@ -42,9 +42,7 @@ pub fn resolved(previous: &[Finding], current: &[Finding], withheld: &[String]) 
         .collect();
     previous
         .iter()
-        .filter(|f| {
-            f.reaction != Some(FindingReaction::Dismiss) && !now.contains(f.fingerprint.as_str())
-        })
+        .filter(|f| f.is_standing() && !now.contains(f.fingerprint.as_str()))
         .cloned()
         .collect()
 }

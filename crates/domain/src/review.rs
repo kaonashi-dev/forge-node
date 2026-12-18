@@ -279,9 +279,7 @@ pub fn explored(coverage: &Coverage, findings: &[Finding]) -> Vec<Explored> {
 }
 
 fn standing(findings: &[Finding]) -> impl Iterator<Item = &Finding> {
-    findings
-        .iter()
-        .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+    findings.iter().filter(|finding| finding.is_standing())
 }
 
 const HEADLINE_TITLES: usize = 3;
@@ -698,6 +696,10 @@ pub struct Finding {
     /// Read from the feedback table, never stored with the finding.
     #[serde(default)]
     pub reaction: Option<FindingReaction>,
+    #[serde(default)]
+    pub decision: Option<FindingDecision>,
+    #[serde(default)]
+    pub decision_reason: Option<String>,
     /// The hypothesis of the reviewer that reported it; `None` for a single reviewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hypothesis: Option<Hypothesis>,
@@ -711,6 +713,12 @@ pub struct Finding {
 
 // `confidence` is clamped to `0..=1`, never NaN, so equality is total.
 impl Eq for Finding {}
+impl Finding {
+    #[must_use]
+    pub fn is_standing(&self) -> bool {
+        self.decision != Some(FindingDecision::FalsePositive)
+    }
+}
 
 /// Against the previous run of the same lineage; a run with none marks every finding `New`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,7 +734,17 @@ pub enum Lineage {
 pub enum FindingReaction {
     Up,
     Down,
-    Dismiss,
+}
+
+pub const MAX_DECISION_REASON_BYTES: usize = 1024;
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingDecision {
+    Fix,
+    Accepted,
+    FalsePositive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1086,7 +1104,9 @@ mod tests {
             evidence: "let x = 1;".into(),
             suggestion: Some("let x = 2;".into()),
             lineage: Lineage::Persisting,
-            reaction: Some(FindingReaction::Dismiss),
+            reaction: Some(FindingReaction::Up),
+            decision: None,
+            decision_reason: None,
             hypothesis: Some(Hypothesis::NPlusOneQuery),
             kb_ref: None,
             reachability: Some(Reachability {
@@ -1117,6 +1137,8 @@ mod tests {
             suggestion: None,
             lineage: Lineage::New,
             reaction: None,
+            decision: None,
+            decision_reason: None,
             hypothesis,
             kb_ref: None,
             reachability: None,
@@ -1132,7 +1154,7 @@ mod tests {
             "No blocking findings"
         );
         let mut dismissed = titled(2, Severity::P0, "Dismissed", None);
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(crate::FindingDecision::FalsePositive);
         let findings = [
             minor,
             dismissed,
@@ -1167,7 +1189,7 @@ mod tests {
             ..Coverage::default()
         };
         let mut dismissed = titled(2, Severity::P1, "d", Some(Hypothesis::AuthBypass));
-        dismissed.reaction = Some(FindingReaction::Dismiss);
+        dismissed.decision = Some(crate::FindingDecision::FalsePositive);
         let findings = [
             titled(1, Severity::P1, "r", Some(Hypothesis::RaceCondition)),
             dismissed,

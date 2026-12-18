@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::{
-    ActivityEvidence, ActivityState, AgentProfileId, AgentProviderId, FindingReaction, ReviewId,
-    ReviewRequest, ReviewStatus, ReviewTarget, SessionKind, SessionRole, WorkspaceId,
+    ActivityEvidence, ActivityState, AgentProfileId, AgentProviderId, ReviewId, ReviewRequest,
+    ReviewStatus, ReviewTarget, SessionKind, SessionRole, WorkspaceId,
 };
 use protocol::{DaemonEvent, ErrorCode, ProtocolError, Response};
 
@@ -200,7 +200,7 @@ impl Daemon {
         }
         Ok(findings
             .into_iter()
-            .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
+            .filter(|finding| finding.is_standing())
             .collect())
     }
 

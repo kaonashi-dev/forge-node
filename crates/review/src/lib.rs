@@ -32,7 +32,7 @@ pub use rules::{in_scope, parse_rules, Rule};
 pub use scope::{acknowledged_scope, MAX_SCOPE_BYTES};
 pub use skills::{valid_skill_name, MAX_SKILLS};
 pub use specialists::{parse_specialists, Specialist, MAX_SPECIALIST_WORDS};
-pub use suppress::{suppressions, Feedback};
+pub use suppress::{suppressions, Feedback, Signal};
 pub use validate::{
     auto_approvable, fingerprint, hunks, overlaps, score, validate, verdict, ChangedFile,
     Validated, MAX_FINDINGS, MAX_SUGGESTION_BYTES, MAX_TEXT_BYTES,

@@ -155,8 +155,8 @@ pub fn prune(conn: &Connection, now: i64, cutoff: i64) -> Result<usize, DbError>
     )?)
 }
 
-/// The project's 👎 findings, newest first, with their path while the run that
-/// reported them is kept.
+/// The project's findings marked false positive or 👎, each once, newest first,
+/// with their path while the run that reported them is kept.
 ///
 /// # Errors
 /// Returns [`DbError`] on a failed statement or an unknown severity.
@@ -165,9 +165,17 @@ pub fn false_positives(
     project: ProjectId,
 ) -> Result<Vec<FalsePositive>, DbError> {
     let mut statement = conn.prepare_cached(
-        "SELECT f.fingerprint, rf.path, f.rule_id, f.severity FROM review_feedback f \
+        "SELECT f.fingerprint, rf.path, f.rule_id, f.severity FROM ( \
+           SELECT review_id, finding_id, fingerprint, rule_id, severity, created_at \
+           FROM review_decisions WHERE project_id = ?1 AND decision = 'false_positive' \
+           UNION ALL \
+           SELECT review_id, finding_id, fingerprint, rule_id, severity, created_at \
+           FROM review_feedback fb WHERE project_id = ?1 AND reaction = 'down' \
+           AND NOT EXISTS (SELECT 1 FROM review_decisions d WHERE d.review_id = fb.review_id \
+             AND d.finding_id = fb.finding_id AND d.decision = 'false_positive') \
+         ) f \
          LEFT JOIN review_findings rf ON rf.review_id = f.review_id AND rf.id = f.finding_id \
-         WHERE f.project_id = ?1 AND f.reaction = 'down' ORDER BY f.created_at DESC LIMIT 1000",
+         ORDER BY f.created_at DESC LIMIT 1000",
     )?;
     let rows = statement.query_map(params![project.to_string()], |row| {
         Ok((

@@ -555,6 +555,45 @@ impl Daemon {
         finding_id: u32,
         reaction: Option<FindingReaction>,
     ) -> Result<Response, ProtocolError> {
+        let (run, findings) = self
+            .review_store
+            .get(review_id)
+            .map_err(db_err)?
+            .ok_or_else(|| ProtocolError::not_found("review"))?;
+        let project = self.workspace_project(run.workspace_id)?;
+        let finding = findings
+            .iter()
+            .find(|finding| finding.id == finding_id)
+            .ok_or_else(|| ProtocolError::not_found("finding"))?;
+        match reaction {
+            Some(reaction) => self
+                .review_store
+                .set_feedback(project, review_id, finding, reaction),
+            None => self.review_store.clear_feedback(review_id, finding_id),
+        }
+        .map_err(db_err)?;
+        Ok(Response::Ack)
+    }
+
+    pub(crate) fn set_finding_decision(
+        &self,
+        review_id: ReviewId,
+        finding_id: u32,
+        decision: Option<domain::FindingDecision>,
+        reason: Option<&str>,
+    ) -> Result<Response, ProtocolError> {
+        if let Some(reason) = reason {
+            if decision != Some(domain::FindingDecision::FalsePositive) {
+                return Err(ProtocolError::invalid_request(
+                    "only a false positive can have a reason",
+                ));
+            }
+            if reason.len() > domain::MAX_DECISION_REASON_BYTES {
+                return Err(ProtocolError::invalid_request(
+                    "a reason can be at most 1024 bytes",
+                ));
+            }
+        }
         let (mut run, mut findings) = self
             .review_store
             .get(review_id)
@@ -565,16 +604,16 @@ impl Daemon {
             .iter_mut()
             .find(|finding| finding.id == finding_id)
             .ok_or_else(|| ProtocolError::not_found("finding"))?;
-        let was_dismissed = finding.reaction == Some(FindingReaction::Dismiss);
-        match reaction {
-            Some(reaction) => self
+        let standing = finding.is_standing();
+        match decision {
+            Some(value) => self
                 .review_store
-                .set_feedback(project, review_id, finding, reaction),
-            None => self.review_store.clear_feedback(review_id, finding_id),
+                .set_decision(project, review_id, finding, value, reason),
+            None => self.review_store.clear_decision(review_id, finding_id),
         }
         .map_err(db_err)?;
-        finding.reaction = reaction;
-        if was_dismissed != (reaction == Some(FindingReaction::Dismiss)) && run.score.is_some() {
+        finding.decision = decision;
+        if standing != finding.is_standing() && run.score.is_some() {
             let settings = self.auto_approve_settings(run.workspace_id);
             rescore(&mut run, &findings, &settings);
             self.publish_review(&run);
@@ -1763,15 +1802,10 @@ impl Daemon {
 
 /// Score, verdict and `auto_approvable` over the findings that are not dismissed.
 fn rescore(run: &mut ReviewRun, findings: &[domain::Finding], settings: &review::AutoApprove) {
-    let standing: Vec<domain::Finding> = findings
-        .iter()
-        .filter(|finding| finding.reaction != Some(FindingReaction::Dismiss))
-        .cloned()
-        .collect();
-    let score = review::score(&standing);
-    run.verdict = Some(review::verdict(&standing, score));
+    let score = review::score(findings);
+    run.verdict = Some(review::verdict(findings, score));
     run.score = Some(score);
-    run.auto_approvable = review::auto_approvable(settings, &standing, score, &run.coverage);
+    run.auto_approvable = review::auto_approvable(settings, findings, score, &run.coverage);
 }
 
 /// `Instant + Duration` panics on overflow, so an absurd `timeout_secs` is capped.

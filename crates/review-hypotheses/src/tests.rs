@@ -365,6 +365,8 @@ fn finding(fingerprint: &str, severity: Severity, rule: Option<&str>) -> Finding
         suggestion: None,
         lineage: domain::Lineage::New,
         reaction: None,
+        decision: None,
+        decision_reason: None,
         hypothesis: None,
         kb_ref: None,
         reachability: None,

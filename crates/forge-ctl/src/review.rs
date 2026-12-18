@@ -606,7 +606,7 @@ fn fix_loop(
     };
     let standing = findings
         .iter()
-        .filter(|finding| finding.reaction != Some(domain::FindingReaction::Dismiss))
+        .filter(|finding| finding.is_standing())
         .count();
     if !yes {
         use std::io::{BufRead as _, IsTerminal as _, Write as _};

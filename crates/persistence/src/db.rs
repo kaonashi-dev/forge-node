@@ -399,6 +399,20 @@ impl ReviewStore {
         reviews::clear_feedback(&self.conn(), review, finding)
     }
 
+    pub fn set_decision(
+        &self,
+        project: domain::ProjectId,
+        review: domain::ReviewId,
+        finding: &domain::Finding,
+        decision: domain::FindingDecision,
+        reason: Option<&str>,
+    ) -> Result<(), DbError> {
+        reviews::set_decision(&self.conn(), project, review, finding, decision, reason)
+    }
+    pub fn clear_decision(&self, review: domain::ReviewId, finding: u32) -> Result<(), DbError> {
+        reviews::clear_decision(&self.conn(), review, finding)
+    }
+
     /// The project's newest reactions, bounded.
     pub fn feedback(&self, project: domain::ProjectId) -> Result<Vec<review::Feedback>, DbError> {
         reviews::feedback(&self.conn(), project)
@@ -601,6 +615,7 @@ impl Db {
              DELETE FROM codebase_graph_nodes;
              DELETE FROM spec_runs;
              DELETE FROM review_feedback;
+             DELETE FROM review_decisions;
              DELETE FROM review_findings;
              DELETE FROM review_runs;
              DELETE FROM orchestration_receipts;

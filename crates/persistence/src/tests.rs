@@ -95,10 +95,7 @@ fn migrations_apply_and_user_version_advances() {
     // Bump this with every appended migration: `user_version` is the
     // count of applied migrations, and the assertion is what catches a migration
     // that was silently reordered or dropped.
-    assert_eq!(
-        version, 33,
-        "thirty-three migrations applied => user_version == 33"
-    );
+    assert_eq!(version, 34, "migrations applied => user_version == 34");
 
     for table in [
         "projects",
@@ -121,6 +118,7 @@ fn migrations_apply_and_user_version_advances() {
         "review_runs",
         "review_findings",
         "review_feedback",
+        "review_decisions",
     ] {
         let count: i64 = db
             .conn()
@@ -193,7 +191,7 @@ fn version_two_database_upgrades_existing_projects_into_general() {
         .conn()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 33);
+    assert_eq!(version, 34);
 }
 
 /// Migration 6 over a database that already has workspaces: the display_name
@@ -1090,7 +1088,7 @@ fn sessions_schema_is_unchanged() {
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 33, "every migration up to the spec runs");
+    assert_eq!(version, 34, "every migration");
 
     let (db, _project, workspace_id) = db_with_workspace();
     let mut session = mk_session(workspace_id, SessionState::Running);
@@ -1231,6 +1229,7 @@ fn reset_clears_every_application_table_and_keeps_the_schema() {
         "review_runs",
         "review_findings",
         "review_feedback",
+        "review_decisions",
     ] {
         let count: i64 = db
             .conn()
@@ -1244,7 +1243,7 @@ fn reset_clears_every_application_table_and_keeps_the_schema() {
         .conn()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 33, "reset retains the migrated schema");
+    assert_eq!(version, 34, "reset retains the migrated schema");
 }
 
 // ---- on-disk open ----------------------------------------------------------
@@ -1699,6 +1698,8 @@ fn mk_finding(id: u32) -> domain::Finding {
         suggestion: Some("s".into()),
         lineage: domain::Lineage::Persisting,
         reaction: None,
+        decision: None,
+        decision_reason: None,
         hypothesis: None,
         kb_ref: None,
         reachability: None,
@@ -1890,6 +1891,80 @@ fn reset_clears_reviews() {
 }
 
 #[test]
+fn dismissals_migrate_to_false_positive_decisions() {
+    use crate::repositories::{projects::ProjectRepo, reviews, workspaces::WorkspaceRepo};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    crate::migrations::migrations()
+        .to_version(&mut conn, 33)
+        .unwrap();
+    let project = mk_project("/tmp/old");
+    ProjectRepo::new(&conn).upsert(&project).unwrap();
+    let ws = mk_workspace(project.id, "/tmp/old");
+    WorkspaceRepo::new(&conn).upsert(&ws).unwrap();
+    let run = mk_run(ws.id, domain::ReviewStatus::Completed);
+    reviews::insert_run(&conn, &run).unwrap();
+    reviews::insert_findings(&conn, run.id, &[mk_finding(1), mk_finding(2)]).unwrap();
+    let created = "2026-01-01T00:00:00Z";
+    for (id, reaction) in [(1, "dismiss"), (2, "up")] {
+        conn.execute("INSERT INTO review_feedback (review_id, finding_id, project_id, fingerprint, category, severity, reaction, created_at, counted) VALUES (?1,?2,?3,'f','logic','P1',?4,?5,0)",rusqlite::params![run.id.to_string(),id,project.id.to_string(),reaction,created]).unwrap();
+    }
+    drop(conn);
+    let db = Db::open(&path).unwrap();
+    assert_eq!(
+        db.conn()
+            .query_row(
+                "SELECT group_concat(reaction) FROM review_feedback",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "up"
+    );
+    assert_eq!(db.conn().query_row("SELECT count(*) FROM review_decisions WHERE decision='false_positive' AND reason IS NULL AND counted=0 AND created_at=?1",[created],|r| r.get::<_,u32>(0)).unwrap(),1);
+    let (_, findings) = db.review_store().unwrap().get(run.id).unwrap().unwrap();
+    assert_eq!(
+        findings[0].decision,
+        Some(domain::FindingDecision::FalsePositive)
+    );
+    assert_eq!(findings[0].reaction, None);
+    assert_eq!(findings[1].reaction, Some(domain::FindingReaction::Up));
+    assert_eq!(findings[1].decision, None);
+}
+
+#[test]
+fn a_reaction_and_a_decision_coexist() {
+    let (db, project, ws) = db_with_workspace();
+    let store = db.review_store().unwrap();
+    let run = mk_run(ws, domain::ReviewStatus::Completed);
+    let f = mk_finding(1);
+    store.insert_run(&run).unwrap();
+    store
+        .insert_findings(run.id, std::slice::from_ref(&f))
+        .unwrap();
+    let read = || store.get(run.id).unwrap().unwrap().1.remove(0);
+    let decision = domain::FindingDecision::FalsePositive;
+    store
+        .set_feedback(project, run.id, &f, domain::FindingReaction::Up)
+        .unwrap();
+    store
+        .set_decision(project, run.id, &f, decision, Some("guarded"))
+        .unwrap();
+    assert_eq!(read().reaction, Some(domain::FindingReaction::Up));
+    store.clear_feedback(run.id, 1).unwrap();
+    assert_eq!(read().decision, Some(decision));
+    assert_eq!(read().decision_reason.as_deref(), Some("guarded"));
+    store
+        .set_feedback(project, run.id, &f, domain::FindingReaction::Down)
+        .unwrap();
+    store.clear_decision(run.id, 1).unwrap();
+    assert_eq!(read().reaction, Some(domain::FindingReaction::Down));
+    assert_eq!(read().decision, None);
+    assert_eq!(read().decision_reason, None);
+}
+
+#[test]
 fn feedback_is_upserted_cleared_read_back_and_outlives_its_run() {
     let (db, project, ws) = db_with_workspace();
     let store = db.review_store().unwrap();
@@ -1909,7 +1984,7 @@ fn feedback_is_upserted_cleared_read_back_and_outlives_its_run() {
             project,
             run.id,
             &mk_finding(1),
-            domain::FindingReaction::Dismiss,
+            domain::FindingReaction::Down,
         )
         .unwrap();
     store
@@ -1920,7 +1995,7 @@ fn feedback_is_upserted_cleared_read_back_and_outlives_its_run() {
     assert_eq!(
         reactions,
         [
-            Some(domain::FindingReaction::Dismiss),
+            Some(domain::FindingReaction::Down),
             Some(domain::FindingReaction::Down)
         ],
         "the second reaction replaces the first"
@@ -1929,7 +2004,10 @@ fn feedback_is_upserted_cleared_read_back_and_outlives_its_run() {
     assert_eq!(feedback.len(), 2);
     let down = feedback
         .iter()
-        .find(|f| f.reaction == domain::FindingReaction::Down)
+        .find(|f| {
+            f.signal == review::Signal::Reaction(domain::FindingReaction::Down)
+                && f.rule_id.is_some()
+        })
         .unwrap();
     assert_eq!(down.rule_id.as_deref(), Some("money"));
     assert_eq!(down.fingerprint, ruled.fingerprint);
@@ -1968,7 +2046,13 @@ fn lifting_a_rule_keeps_its_findings_dismissed_and_lifting_a_finding_deletes_it(
     }
     for finding in &findings {
         store
-            .set_feedback(project, run.id, finding, domain::FindingReaction::Dismiss)
+            .set_decision(
+                project,
+                run.id,
+                finding,
+                domain::FindingDecision::FalsePositive,
+                None,
+            )
             .unwrap();
     }
     let rule = |kind, value: &str, severity| domain::ReviewSuppression {
@@ -2017,11 +2101,12 @@ fn lifting_a_rule_keeps_its_findings_dismissed_and_lifting_a_finding_deletes_it(
     );
     assert_eq!(store.feedback(project).unwrap().len(), 3);
     store
-        .set_feedback(
+        .set_decision(
             project,
             run.id,
             &findings[0],
-            domain::FindingReaction::Dismiss,
+            domain::FindingDecision::FalsePositive,
+            None,
         )
         .unwrap();
     let again = store.feedback(project).unwrap();
@@ -2438,29 +2523,45 @@ fn learned_patterns_stop_at_the_file_cap_and_keep_what_is_stored() {
 }
 
 #[test]
-fn false_positives_are_the_projects_thumbs_down_with_their_path() {
+fn false_positives_are_the_projects_decisions_and_thumbs_down_once_each() {
+    use domain::FindingDecision::{Accepted, FalsePositive};
+    use domain::FindingReaction::{Down, Up};
     let (db, project, ws) = db_with_workspace();
     let store = db.review_store().unwrap();
     let run = mk_run(ws, domain::ReviewStatus::Completed);
     store.insert_run(&run).unwrap();
+    let findings: Vec<_> = (1..=5).map(mk_finding).collect();
+    store.insert_findings(run.id, &findings).unwrap();
     store
-        .insert_findings(run.id, &[mk_finding(1), mk_finding(2)])
+        .set_feedback(project, run.id, &findings[0], Down)
         .unwrap();
     store
-        .set_feedback(
-            project,
-            run.id,
-            &mk_finding(1),
-            domain::FindingReaction::Down,
-        )
+        .set_feedback(project, run.id, &findings[1], Up)
         .unwrap();
     store
-        .set_feedback(project, run.id, &mk_finding(2), domain::FindingReaction::Up)
+        .set_decision(project, run.id, &findings[2], FalsePositive, None)
         .unwrap();
-    let rows = store.false_positives(project).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].fingerprint, mk_finding(1).fingerprint);
-    assert_eq!(rows[0].path.as_deref(), Some(mk_finding(1).path.as_str()));
+    store
+        .set_decision(project, run.id, &findings[3], Accepted, None)
+        .unwrap();
+    store
+        .set_feedback(project, run.id, &findings[4], Down)
+        .unwrap();
+    store
+        .set_decision(project, run.id, &findings[4], FalsePositive, None)
+        .unwrap();
+    let mut rows = store.false_positives(project).unwrap();
+    rows.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    let mut expected: Vec<_> = [&findings[0], &findings[2], &findings[4]]
+        .map(|f| (f.fingerprint.clone(), Some(f.path.clone())))
+        .to_vec();
+    expected.sort();
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| (row.fingerprint, row.path))
+            .collect::<Vec<_>>(),
+        expected
+    );
 }
 
 #[test]
