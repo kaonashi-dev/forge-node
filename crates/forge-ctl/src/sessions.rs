@@ -47,14 +47,27 @@ pub(crate) enum SessionCmd {
         #[arg(value_parser = ["-"])]
         stdin: Option<String>,
     },
+    /// Block on the daemon socket instead of polling the session or inbox.
     Wait {
         session: String,
-        /// One or more of idle, waiting, working, exit; the first to hold wins.
-        #[arg(long, required = true, value_delimiter = ',', value_parser = ["idle", "waiting", "working", "exit"])]
+        /// Target state, next state change, or an unread message in your own inbox.
+        #[arg(long, required = true, value_delimiter = ',', value_parser = ["idle", "waiting", "working", "exit", "change", "message"])]
         r#for: Vec<String>,
         #[arg(long)]
         timeout: Option<String>,
     },
+    /// Receive future state changes in your inbox; returns immediately.
+    Subscribe {
+        session: String,
+        #[arg(long, value_delimiter = ',', default_value = "idle,waiting,exit", value_parser = ["idle", "waiting", "exit"])]
+        r#for: Vec<String>,
+    },
+    /// Stop receiving notifications from this session.
+    Unsubscribe {
+        session: String,
+    },
+    /// List this session's background subscriptions.
+    Subscriptions,
     /// Print one JSON line per state or activity change until the named sessions end.
     Watch {
         /// Sessions to follow; none follows every session (narrowed by --project).
@@ -602,6 +615,48 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: SessionCmd) -> Result<()
                 },
                 true,
             )?;
+            app.print_ok(flatten(&response));
+            Ok(())
+        }
+        SessionCmd::Subscribe { .. }
+        | SessionCmd::Unsubscribe { .. }
+        | SessionCmd::Subscriptions => {
+            let caller_session_id = env_session().ok_or_else(|| {
+                usage_code(
+                    app,
+                    "subscriptions require FORGE_SESSION_ID",
+                    &["forgectl", "session", "--help"],
+                )
+            })?;
+            let target = |raw: &str| resolve(app, &load(app, client)?, raw).map(|s| s.id);
+            let request = match cmd {
+                SessionCmd::Subscribe { session, r#for } => {
+                    use protocol::request::SessionEvent;
+                    let mut events = Vec::new();
+                    for state in r#for {
+                        let event = match state.as_str() {
+                            "idle" => SessionEvent::Idle,
+                            "waiting" => SessionEvent::Waiting,
+                            "exit" => SessionEvent::Exit,
+                            _ => unreachable!("clap validates subscription events"),
+                        };
+                        if !events.contains(&event) {
+                            events.push(event);
+                        }
+                    }
+                    Request::SubscribeSession {
+                        caller_session_id,
+                        session_id: target(&session)?,
+                        events,
+                    }
+                }
+                SessionCmd::Unsubscribe { session } => Request::UnsubscribeSession {
+                    caller_session_id,
+                    session_id: target(&session)?,
+                },
+                _ => Request::ListSessionSubscriptions { caller_session_id },
+            };
+            let response = app.call(client, request, true)?;
             app.print_ok(flatten(&response));
             Ok(())
         }
@@ -1341,12 +1396,21 @@ fn wait(
     let help = ["forgectl", "session", "wait", "--help"];
     let mut wanted = Vec::new();
     let mut exit = false;
+    let mut change = false;
+    let mut inbox = None;
     for state in states {
         match state.as_str() {
             "idle" => wanted.push(ActivityState::Idle),
             "waiting" => wanted.push(ActivityState::Waiting),
             "working" => wanted.push(ActivityState::Working),
             "exit" => exit = true,
+            "change" => change = true,
+            "message" => {
+                inbox =
+                    Some(env_session().ok_or_else(|| {
+                        usage_code(app, "message requires FORGE_SESSION_ID", &help)
+                    })?);
+            }
             _ => return Err(usage_code(app, "unknown activity", &help)),
         }
     }
@@ -1354,7 +1418,7 @@ fn wait(
     let events = client.events();
     let store = load(app, client)?;
     let session = resolve(app, &store, raw)?;
-    if !exit && session.kind != SessionKind::Agent {
+    if !exit && !change && inbox.is_none() && session.kind != SessionKind::Agent {
         return Err(app.fail(
             5,
             "precondition_failed",
@@ -1371,17 +1435,49 @@ fn wait(
         ));
     }
     let id = session.id;
+    if inbox.is_some() {
+        app.call(
+            client,
+            Request::WatchInbox {
+                session_id: inbox,
+                run_id: None,
+            },
+            false,
+        )?;
+    }
+    let mut check_mail = inbox.is_some();
     let mut current = session.clone();
     let mut removed = false;
     for event in events.try_iter() {
         observe(id, &event, &mut current, &mut removed);
     }
     loop {
+        if check_mail {
+            check_mail = false;
+            let response = app.call(
+                client,
+                Request::ReadInbox {
+                    session_id: inbox,
+                    run_id: None,
+                    unread_only: true,
+                    limit: 50,
+                    ack: vec![],
+                },
+                false,
+            )?;
+            if let Response::Inbox { messages, more } = response {
+                if !messages.is_empty() {
+                    app.print_ok(json!({ "session_id": id, "matched": "message",
+                        "inbox_session_id": inbox, "messages": messages, "more": more }));
+                    return Ok(());
+                }
+            }
+        }
         if removed {
             return Err(app.fail(4, "not_found", "session removed", json!({}), vec![]));
         }
         if current.state.is_terminal() {
-            if exit {
+            if exit || change {
                 app.print_ok(json!({ "session_id": id, "matched": "exit",
                     "state": current.state, "activity": current.activity }));
                 return Ok(());
@@ -1399,8 +1495,16 @@ fn wait(
                 "state": current.state, "activity": current.activity }));
             return Ok(());
         }
+        if change
+            && (current.state != session.state || current.activity.state != session.activity.state)
+        {
+            app.print_ok(json!({ "session_id": id, "matched": "change",
+                "state": current.state, "activity": current.activity }));
+            return Ok(());
+        }
         let woke = app.await_event(&events, deadline, |event| {
-            observe(id, event, &mut current, &mut removed)
+            check_mail = matches!(event, DaemonEvent::MailboxChanged { session_id: Some(target), .. } if Some(*target) == inbox);
+            check_mail || observe(id, event, &mut current, &mut removed)
         })?;
         if woke == Woke::Deadline {
             return Err(app.fail(

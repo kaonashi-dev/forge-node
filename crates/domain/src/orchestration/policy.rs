@@ -107,12 +107,11 @@ pub fn pointer_decision(
     }
     match state {
         ActivityState::Idle if !typed_this_idle => PointerDecision::Type,
-        ActivityState::Working => PointerDecision::Queue,
-        ActivityState::Idle
+        ActivityState::Working
         | ActivityState::Waiting
         | ActivityState::Starting
-        | ActivityState::Unknown
-        | ActivityState::Unrecognized => PointerDecision::Suppress,
+        | ActivityState::Unknown => PointerDecision::Queue,
+        ActivityState::Idle | ActivityState::Unrecognized => PointerDecision::Suppress,
     }
 }
 
@@ -1117,18 +1116,15 @@ mod tests {
             pointer_decision(ActivityState::Idle, false, true),
             PointerDecision::Suppress
         );
-        assert_eq!(
-            pointer_decision(ActivityState::Working, false, false),
-            PointerDecision::Queue
-        );
         for state in [
+            ActivityState::Working,
             ActivityState::Waiting,
             ActivityState::Starting,
             ActivityState::Unknown,
         ] {
             assert_eq!(
                 pointer_decision(state, false, false),
-                PointerDecision::Suppress,
+                PointerDecision::Queue,
                 "{state:?}"
             );
         }

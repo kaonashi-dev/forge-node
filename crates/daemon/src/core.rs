@@ -5705,6 +5705,11 @@ impl Daemon {
         if restarting || snapshot.state.is_terminal() {
             inner.pending_prompts.remove(&session_id);
             inner.prompt_gates.remove(&session_id);
+            inner.ledger.pointer.remove(&session_id);
+            inner
+                .ledger
+                .subscriptions
+                .notify(session_id, protocol::request::SessionEvent::Exit);
         }
         let _ = inner
             .db
@@ -6690,7 +6695,14 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session_id = {
             let inner = self.lock();
-            inner.terminals.get(&terminal_id).map(|rt| rt.session_id)
+            inner.terminals.get(&terminal_id).and_then(|rt| {
+                // Switching panes can batch focus reports, but never edits a draft.
+                let focus_only = bytes
+                    .chunks(3)
+                    .all(|chunk| matches!(chunk, b"\x1b[I" | b"\x1b[O"))
+                    && rt.engine.modes().focus_events;
+                (!focus_only).then_some(rt.session_id)
+            })
         };
         let moved = session_id.and_then(|id| {
             crate::orchestration::note_user_input(self, id).map(|state| (id, state))
@@ -10356,10 +10368,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn focus_reports_preserve_hook_idle_but_a_batched_keystroke_invalidates_it() {
+        use domain::ActivityState;
+        let (daemon, tmp, backend) = test_daemon_with_pty(FakePtyBackend::empty());
+        let session = dispatch_agent(&daemon, tmp.path(), false);
+        let terminal = session.terminal_id.unwrap();
+        daemon
+            .lock()
+            .terminals
+            .get_mut(&terminal)
+            .unwrap()
+            .engine
+            .feed(b"\x1b[?1004h");
+        hook_activity(&daemon, session.id, ActivityState::Idle);
+        daemon
+            .write_terminal_input(terminal, b"\x1b[O\x1b[I")
+            .unwrap();
+        assert_eq!(backend.written(), b"\x1b[O\x1b[I");
+        assert_eq!(only_session(&daemon).activity.state, ActivityState::Idle);
+        daemon
+            .write_terminal_input(terminal, b"\x1b[Idraft")
+            .unwrap();
+        assert_eq!(only_session(&daemon).activity.state, ActivityState::Working);
+    }
+
+    #[test]
     fn inbox_pointer_can_resume_after_an_automatically_submitted_turn() {
         use domain::ActivityState;
         let (daemon, tmp, backend) = test_daemon_with_pty(FakePtyBackend::empty());
         let session = dispatch_agent(&daemon, tmp.path(), false);
+        daemon
+            .context_writer
+            .insert(&domain::ContextEnvelope {
+                id: domain::ContextId::new(),
+                source_session_id: None,
+                target_session_id: Some(session.id),
+                summary: None,
+                instructions: Some("private".into()),
+                artifacts: vec![],
+                git_context: None,
+                created_at: Timestamp::now(),
+                run_id: None,
+                task_id: None,
+                kind: Some(domain::ContextKind::Message),
+                in_reply_to: None,
+                acked_at: None,
+            })
+            .unwrap();
+        daemon
+            .lock()
+            .terminals
+            .get_mut(&session.terminal_id.unwrap())
+            .unwrap()
+            .engine
+            .feed(b"\x1b[?2004h");
         daemon.lock().ledger.pointer.insert(
             session.id,
             crate::orchestration::PointerSlot {
@@ -10369,7 +10431,11 @@ pub(crate) mod tests {
         );
         hook_activity(&daemon, session.id, ActivityState::Idle);
         assert_eq!(only_session(&daemon).activity.state, ActivityState::Working);
-        assert_eq!(backend.written().iter().filter(|b| **b == b'\r').count(), 1);
+        let line = domain::orchestration::pointer_line(1);
+        assert_eq!(
+            backend.written(),
+            format!("\x1b[200~{line}\x1b[201~\r").as_bytes()
+        );
         daemon
             .lock()
             .ledger

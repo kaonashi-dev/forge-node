@@ -65,7 +65,7 @@ pub fn allows(
         }
 }
 
-fn refusal(mode: Mode, access: Access) -> ProtocolError {
+pub(crate) fn refusal(mode: Mode, access: Access) -> ProtocolError {
     let verb = match access {
         Access::Read => "read",
         Access::Control => "control",
@@ -261,6 +261,20 @@ pub(crate) fn handle(
         )?;
     }
     refuse_agent_for_person(daemon, connection_caller, &request)?;
+    if let Request::SubscribeSession {
+        caller_session_id, ..
+    }
+    | Request::UnsubscribeSession {
+        caller_session_id, ..
+    }
+    | Request::ListSessionSubscriptions { caller_session_id } = &request
+    {
+        if connection_caller != Some(*caller_session_id) {
+            return Err(ProtocolError::precondition_failed(
+                "subscriptions require the calling session",
+            ));
+        }
+    }
     let Some(caller) = explicit_caller(&request).or(connection_caller) else {
         return daemon.handle_request_from(client_kind, request);
     };

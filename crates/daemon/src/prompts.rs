@@ -243,18 +243,27 @@ fn deliver(
         plain = pending.text.replace(['\n', '\t'], " ");
         &plain
     };
-    let bytes = terminal_input::paste(paste, &modes);
-    writer
-        .write_all(&bytes)
-        .and_then(|_| writer.flush())
+    write_agent_input(&mut *writer, paste, &modes, submitted)
         .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
-    if submitted {
-        writer
-            .write_all(b"\r")
-            .and_then(|_| writer.flush())
-            .map_err(|e| ProtocolError::new(ErrorCode::IoError, e.to_string()))?;
-    }
     Ok(result(pending.context, true, submitted))
+}
+
+pub(crate) fn write_agent_input(
+    writer: &mut dyn Write,
+    text: &str,
+    modes: &domain::TermModes,
+    submit: bool,
+) -> std::io::Result<()> {
+    writer.write_all(&terminal_input::paste(text, modes))?;
+    writer.flush()?;
+    if submit {
+        // A PTY can coalesce even flushed writes. Give the TUI a turn to apply the
+        // paste before Enter, holding only this terminal's input ordering locks.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        writer.write_all(b"\r")?;
+        writer.flush()?;
+    }
+    Ok(())
 }
 
 fn clean_command(command: String) -> Result<String, ProtocolError> {

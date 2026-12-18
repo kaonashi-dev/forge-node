@@ -23,6 +23,7 @@ const CLI_CONTRACT: &str = "\
 - Record a decision or claim others must see:
   forgectl state set <key> '<json>' --if-version <n>
 - If you see \"Forge: N new message(s)\", run: forgectl inbox
+- When awaiting mail, use forgectl inbox --wait. Acknowledge handled IDs with --ack. Never ping peers or poll with sleep.
 - When finished or unable to finish, run exactly once, then stop and wait:
   forgectl report --done|--failed|--blocked --summary \"<what changed; how verified; what is left>\"
 - Full contract: forgectl guide worker
@@ -35,6 +36,7 @@ Your Forge tools are the `forge` MCP server's.
 - Decisions on scope, ownership or architecture go to the controller: `ask` with `wait: true`.
 - Record a decision or claim others must see: `state_set` (key, JSON value, if_version).
 - If you see \"Forge: N new message(s)\", call `inbox`.
+- When awaiting mail, use `inbox` with `wait: true` and `ack` for handled IDs. Never ping peers or poll with sleep.
 - When finished or unable to finish, call `report` exactly once (outcome done, failed or blocked; summary: what changed; how verified; what is left), then stop and wait.
 - Full contract: `guide` with topic worker. Without the forge tools, run: forgectl guide worker
 ";
