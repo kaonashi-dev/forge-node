@@ -94,14 +94,18 @@ impl Daemon {
             daemon: Arc::clone(self),
             workspace_id,
         };
+        let provider = provider.unwrap_or_else(|| self.config().review.provider.clone());
+        let profile_id = profile_id.or_else(|| {
+            (provider == run.provider)
+                .then_some(request.profile_id)
+                .flatten()
+        });
         let job = FixLoop {
             workspace_id,
             max_iterations: max_iterations
                 .unwrap_or(DEFAULT_ITERATIONS)
                 .clamp(1, MAX_ITERATIONS),
-            provider: AgentProviderId::new(
-                provider.unwrap_or_else(|| self.config().review.provider.clone()),
-            ),
+            provider: AgentProviderId::new(provider),
             profile_id,
             target: run.target,
             review_provider: run.provider,

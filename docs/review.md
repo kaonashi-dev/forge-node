@@ -751,21 +751,32 @@ knowledge base's size.
 
 The reviewer picker lists installed structured reviewers enabled in Settings → Agents
 and their enabled profiles. All reviewers in a run share the selected account.
+From a Forge agent, `review start` and MCP `review_start` inherit the caller's
+profile when the reviewer uses the same provider. Override it with `--profile Work` or
+`{"provider":"claude","profile":"Personal"}`. A profile UUID or a unique
+case-insensitive name selects its provider; qualify ambiguous names with
+`--provider`. An unknown or mismatched account fails before launch.
 The configured model and effort apply only to the configured provider.
 
 Every structured review is `read_only` in Forge and its prompt forbids writes.
 Claude Code uses `--session-id` and `--add-dir` for a named transcript and the pack.
-OpenCode uses `run --standalone --agent plan` with the pack and any specialist
-slice attached as files. Cursor uses `--print --mode ask` with the pack directory.
+OpenCode uses `run --standalone --agent plan`. Forge checks that the pack and any
+specialist slice are readable before launch, then attaches them with `--file`.
+The prompt refers to the inline attachments by name so the agent need not request
+`external_directory` access to the private pack directory.
+Cursor uses `--print --mode ask` with the pack directory.
 The two one-shot CLIs return JSON to a private file per reviewer (8 MiB cap).
-Forge reads only assistant text after successful exit and validates it with
-the same review schema. Review chat is an independent interactive launch.
+Forge accepts assistant text only after successful exit and validates it with
+the same review schema. On failure it checks the capped output for known errors
+such as an expired OpenCode API key, without storing provider response bodies.
+Identical failures appear once in the summary and individually in coverage.
+Review chat is an independent interactive launch.
 Every key with its default:
 [config.example.toml](./config.example.toml).
 
 ## Clients
 
-- `forgectl review start [--pr <n>] [--base <branch>] [--reviewers N]
+- `forgectl review start [--provider <id>] [--profile <name-or-uuid>] [--pr <n>] [--base <branch>] [--reviewers N]
   [--hypothesis H]… --wait`, `show [--diagram <kind> [--format forge|mermaid]]` (without
   a diagram, and `start --wait`, add a `report`: the `verdict` line, each
   hypothesis explored with its reason and `found` or `explored, no findings`, and

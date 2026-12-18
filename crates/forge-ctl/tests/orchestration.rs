@@ -3824,6 +3824,99 @@ fn review_rules_check_reports_broken_rules_by_file() {
 }
 
 #[test]
+fn review_inherits_the_callers_account_and_honors_an_explicit_override() {
+    let harness = Harness::new();
+    let repo = init_repo(harness.tmp.path());
+    fs::write(repo.join("file.txt"), "broken\n").unwrap();
+    let running = harness.boot_with(single_reviewer);
+    let client = connect(&running.socket);
+    let workspace = add_project(&client, &repo).to_string();
+    let ctl = Ctl::new(&running.socket);
+    for name in ["Work", "Personal"] {
+        client
+            .request(Request::SaveAgentProfile {
+                profile: domain::AgentProfile {
+                    id: domain::AgentProfileId::new(),
+                    provider_id: domain::AgentProviderId::new("claude"),
+                    name: name.into(),
+                    executable: Some(harness.tmp.path().join("bin/claude")),
+                    config_dir: Some(harness.tmp.path().join(name)),
+                    args: vec![],
+                    created_at: domain::Timestamp::now(),
+                },
+            })
+            .unwrap();
+    }
+    let caller = ok(&ctl.run(
+        &[
+            "session",
+            "spawn",
+            "--project",
+            &repo.to_string_lossy(),
+            "--provider",
+            "claude",
+            "--profile",
+            "Work",
+        ],
+        &[],
+    ));
+    let id = field(&caller, "session_id");
+    wait_text(&ctl, &id, "ready");
+    install_reviewer(&harness, &review_answer("file.txt", 1, "broken"), false);
+    let review = |args: &[&str]| {
+        let mut cmd = vec!["review", "start", "--workspace", &workspace, "--wait"];
+        cmd.extend_from_slice(args);
+        ctl.run(&cmd, &[("FORGE_SESSION_ID", &id)])
+    };
+    let projects = |name: &str| harness.tmp.path().join(name).join("projects").is_dir();
+    assert_eq!(ok(&review(&[]))["run"]["status"], "Completed");
+    assert!(projects("Work") && !projects("Personal"));
+    err(
+        &review(&["--provider", "opencode", "--profile", "Personal"]),
+        4,
+    );
+    assert_eq!(
+        ok(&review(&["--profile", "personal"]))["run"]["status"],
+        "Completed"
+    );
+    assert!(projects("Personal"));
+    let account = harness.tmp.path().join("opencode-work");
+    let record = json!({"type":"text", "part":{"text":review_answer("file.txt", 1, "broken")}});
+    let executable = write_executable(
+        &harness.tmp.path().join("bin"),
+        "opencode",
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'opencode v2.0.20'; exit 0; fi
+[ "$OPENCODE_CONFIG_DIR" = "$XDG_DATA_HOME" ] || exit 3
+printf '%s\n' "$OPENCODE_CONFIG_DIR" > "$OPENCODE_CONFIG_DIR/used"
+printf '%s\n' '{}'
+"#,
+            record
+        ),
+    );
+    let profile_id = domain::AgentProfileId::new();
+    client
+        .request(Request::SaveAgentProfile {
+            profile: domain::AgentProfile {
+                id: profile_id,
+                provider_id: domain::AgentProviderId::new("opencode"),
+                name: "Work".into(),
+                executable: Some(executable),
+                config_dir: Some(account.clone()),
+                args: vec![],
+                created_at: domain::Timestamp::now(),
+            },
+        })
+        .unwrap();
+    err(&review(&["--profile", "Work"]), 2);
+    let other = ok(&review(&["--profile", &profile_id.to_string()]));
+    assert_eq!(other["run"]["provider"], "opencode");
+    assert_eq!(other["run"]["status"], "Completed");
+    assert!(account.join("used").is_file());
+}
+
+#[test]
 fn review_start_takes_a_preset_and_launch_options() {
     let harness = Harness::new();
     review_store();

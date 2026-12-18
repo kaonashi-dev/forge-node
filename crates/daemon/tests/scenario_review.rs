@@ -554,6 +554,55 @@ printf '%s\n' '{{"type":"tool_use","result":"not an assistant answer"}}' '{recor
 }
 
 #[test]
+fn printed_reviewers_report_a_shared_auth_failure_once_without_secrets() {
+    let harness = common::Harness::new();
+    common::write_executable(
+        harness.bin(),
+        "opencode",
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'opencode v2.0.20'; exit 0; fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --file) [ -r "$2" ] || exit 2; shift 2 ;;
+    --) break ;;
+    *) shift ;;
+  esac
+done
+case "$2" in
+  *review-packs/*) exit 3 ;;
+  *pack.md*slice-*.md*) ;;
+  *) exit 4 ;;
+esac
+echo '{"type":"step_start"}'
+echo '{"type":"error","error":{"type":"provider.auth","message":"This API key has expired. Visit private-url","status":401,"response":{"body":"private-body"}}}'
+exit 1
+"#,
+    );
+    let daemon = harness.boot_with(|config| config.review.reviewers = 3);
+    let client = daemon.connect("printed-review-error");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "opencode" && p.detection.status.is_installed())
+    });
+    let repo = seeded_repo();
+    let workspace = workspace_at(&client, repo.path());
+    let events = client.events();
+    let id = start(&client, workspace, Some("opencode")).expect("start review");
+    let run = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(run.status, ReviewStatus::Failed);
+    let error = run.error.expect("failure reason");
+    assert_eq!(error.matches("expired").count(), 1, "{error}");
+    assert!(!error.contains("private-"));
+    let explored = domain::review::explored(&run.coverage, &[]);
+    assert_eq!(explored.len(), 3);
+    for hypothesis in explored {
+        let reason = hypothesis.uncovered.expect("individual failure reason");
+        assert!(reason.contains("expired") && !reason.contains("private-"));
+    }
+}
+
+#[test]
 fn refusals_are_errors_and_failures_are_runs() {
     let harness = common::Harness::new();
     install_reviewer(

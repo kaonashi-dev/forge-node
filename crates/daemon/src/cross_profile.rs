@@ -201,6 +201,7 @@ fn refuse_agent_for_person(
 fn agent_launcher(request: &Request) -> Option<Option<SessionId>> {
     match request {
         Request::CreateAgentSession { parent, .. } => Some(*parent),
+        Request::StartReview { .. } => Some(None),
         Request::TrustReviewPacks { .. } => Some(None),
         Request::StartAttempt {
             caller_session_id, ..
@@ -227,8 +228,32 @@ pub(crate) fn handle(
     daemon: &Arc<Daemon>,
     client_kind: protocol::ClientKind,
     connection_caller: Option<SessionId>,
-    request: Request,
+    mut request: Request,
 ) -> Result<Response, ProtocolError> {
+    if let (
+        Some(caller),
+        Request::StartReview {
+            provider,
+            profile_id,
+            ..
+        },
+    ) = (connection_caller, &mut request)
+    {
+        if profile_id.is_none() {
+            let config = daemon.config();
+            let reviewer = provider.as_deref().unwrap_or(&config.review.provider);
+            *profile_id = daemon
+                .lock()
+                .sessions
+                .get(&caller)
+                .filter(|s| {
+                    s.agent_provider_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == reviewer)
+                })
+                .and_then(|s| s.agent_profile_id);
+        }
+    }
     if let Some(launcher) = agent_launcher(&request) {
         crate::spec_runs::refuse_early_coder(
             daemon,

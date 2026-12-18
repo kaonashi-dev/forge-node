@@ -26,6 +26,9 @@ pub(crate) enum ReviewCmd {
         /// Reviewer provider; defaults to `[review] provider`.
         #[arg(long)]
         provider: Option<String>,
+        /// Reviewer account by name or UUID. Qualify a shared name with --provider.
+        #[arg(long)]
+        profile: Option<String>,
         /// A preset id; defaults to the repository's `default_preset`.
         #[arg(long)]
         preset: Option<String>,
@@ -269,7 +272,8 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
             pr,
             base,
             tier,
-            provider,
+            mut provider,
+            profile,
             preset,
             instructions,
             model,
@@ -280,6 +284,34 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
         } => {
             let store = places::load(app, client)?;
             let workspace = target_workspace(app, &store, workspace.as_deref())?;
+            let profile_id = if let Some(raw) = profile {
+                let mut matches = store.agent_profiles.iter().filter(|p| {
+                    provider
+                        .as_deref()
+                        .is_none_or(|id| id == p.provider_id.as_str())
+                        && (p.id.to_string() == raw || p.name.eq_ignore_ascii_case(&raw))
+                });
+                let pick = matches.next().ok_or_else(|| {
+                    app.fail(
+                        4,
+                        "not_found",
+                        "review profile not found for provider",
+                        json!({"profile":raw,"provider":provider}),
+                        next(&["forgectl", "providers"]),
+                    )
+                })?;
+                if matches.next().is_some() {
+                    return Err(usage_code(
+                        app,
+                        "ambiguous review profile; pass --provider or a profile UUID",
+                        &["forgectl", "review", "start", "--help"],
+                    ));
+                }
+                provider = Some(pick.provider_id.to_string());
+                Some(pick.id)
+            } else {
+                None
+            };
             let target = match pr {
                 Some(number) => ReviewTarget::PullRequest {
                     workspace_id: workspace.id,
@@ -299,7 +331,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
                 instructions,
                 model,
                 effort,
-                profile_id: None,
+                profile_id,
                 reviewers: domain::ReviewerOptions {
                     count: reviewers,
                     hypotheses,

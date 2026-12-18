@@ -1281,26 +1281,33 @@ impl Daemon {
                     Some((hypothesis?, answer))
                 })
                 .collect();
-            let reasons: Vec<String> = answers
+            let reasons: Vec<_> = answers
                 .iter()
                 .filter_map(|(hypothesis, answer)| match answer {
                     review_hypotheses::AgentAnswer::Uncovered(reason) => {
-                        Some(format!("{}: {reason}", hypothesis.name()))
+                        Some((hypothesis.name().to_owned(), reason.clone()))
                     }
                     review_hypotheses::AgentAnswer::Validated(_) => None,
                 })
                 .collect();
             let Some(consolidated) = review_hypotheses::consolidate(answers, resolved.max_findings)
             else {
-                run.coverage.notes.extend(
-                    reasons
+                run.coverage
+                    .notes
+                    .extend(reasons.iter().map(|(name, reason)| {
+                        format!("{}{name}: {reason}", domain::review::UNCOVERED_NOTE)
+                    }));
+                let detail = match reasons.as_slice() {
+                    [(_, first), rest @ ..] if rest.iter().all(|(_, reason)| reason == first) => {
+                        first.clone()
+                    }
+                    _ => reasons
                         .iter()
-                        .map(|reason| format!("{}{reason}", domain::review::UNCOVERED_NOTE)),
-                );
-                return Err(End::Failed(format!(
-                    "every reviewer failed: {}",
-                    reasons.join("; ")
-                )));
+                        .map(|(name, reason)| format!("{name}: {reason}"))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                };
+                return Err(End::Failed(format!("every reviewer failed: {detail}")));
             };
             run.coverage.notes.extend(consolidated.notes);
             tally.unverified = consolidated.unverified;
@@ -1405,6 +1412,8 @@ impl Daemon {
         prompt: String,
         review: domain::StructuredReview,
     ) -> Result<SessionId, End> {
+        let prompt = agents::printed_review::prepare_prompt(&launch.provider, &review, prompt)
+            .map_err(End::Failed)?;
         match self.create_session_with_options(
             workspace_id,
             SessionKind::Agent,
@@ -1639,6 +1648,7 @@ impl Daemon {
             if exited || (answer.printed.is_none() && (stopped || waiting)) {
                 match read_answer(&mut found, cwd, answer) {
                     Ok(answered) => return Ok(answered),
+                    Err(error) if answer.printed.is_some() => return Err(End::Failed(error)),
                     Err(error) if exited => {
                         return Err(End::Failed(format!(
                             "the reviewer ended without a valid review: {error}"
