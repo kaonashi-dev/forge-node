@@ -2,46 +2,37 @@
 //! on its inbox. The body of a message never goes into the PTY.
 
 use domain::orchestration::{pointer_decision, pointer_line, PointerDecision};
-use domain::ActivityState;
-use domain::SessionId;
+use domain::{ActivityEvidence, ActivityState, SessionId, SessionKind};
+use terminal_core::TerminalEngine;
 
 use super::Daemon;
 
 pub fn consider_pointer(daemon: &Daemon, session_id: SessionId) {
-    let decision = {
-        let inner = daemon.lock();
-        let state = inner
-            .sessions
-            .get(&session_id)
-            .map(|session| session.activity.state)
-            .unwrap_or(ActivityState::Unknown);
-        let typed = inner
-            .ledger
-            .pointer
-            .get(&session_id)
-            .is_some_and(|slot| slot.typed_this_idle);
-        let watched = daemon.registry().session_inbox_watched(session_id);
-        pointer_decision(state, watched, typed)
-    };
-    match decision {
-        PointerDecision::Type => deliver_pointer(daemon, session_id),
-        PointerDecision::Queue => {
-            daemon
-                .lock()
-                .ledger
-                .pointer
-                .entry(session_id)
-                .or_default()
-                .queued = true;
+    {
+        let mut inner = daemon.lock();
+        let Some(session) = inner.sessions.get(&session_id) else {
+            return;
+        };
+        if session.kind != SessionKind::Agent || !session.state.is_active() {
+            return;
         }
-        PointerDecision::Suppress => {}
+        let state = session.activity.state;
+        let watched = daemon.registry().session_inbox_watched(session_id);
+        // Arm under the same lock as the state read so an idle hook cannot miss it.
+        let slot = inner.ledger.pointer.entry(session_id).or_default();
+        match pointer_decision(state, watched, slot.typed_this_idle) {
+            PointerDecision::Suppress => return,
+            PointerDecision::Queue => {
+                slot.queued = true;
+                return;
+            }
+            PointerDecision::Type => slot.queued = true,
+        }
     }
+    deliver_pointer(daemon, session_id);
 }
 
 pub fn deliver_pointer(daemon: &Daemon, session_id: SessionId) {
-    if daemon.registry().session_inbox_watched(session_id) {
-        return;
-    }
     let prepared = {
         let inner = daemon.lock();
         inner
@@ -58,86 +49,55 @@ pub fn deliver_pointer(daemon: &Daemon, session_id: SessionId) {
     let Some((terminal, writer)) = prepared else {
         return;
     };
-    let unread = daemon
-        .context_writer
-        .unread_count(session_id)
-        .unwrap_or(0)
-        .max(1);
-    // A pointer's paste and CR share the prompt/input/hook ordering, not two separate writes.
+    let Ok(unread) = daemon.context_writer.unread_count(session_id) else {
+        return;
+    };
     let mut writer = writer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let update = {
+    let (modes, update) = {
         let mut inner = daemon.lock();
-        if daemon.registry().session_inbox_watched(session_id) {
+        let Some(session) = inner.sessions.get(&session_id) else {
             return;
-        }
-        if inner
-            .sessions
-            .get(&session_id)
-            .is_none_or(|s| s.terminal_id != Some(terminal))
+        };
+        if session.terminal_id != Some(terminal)
+            || !session.state.is_active()
+            || session.activity.state != ActivityState::Idle
+            || session.activity.evidence != Some(ActivityEvidence::Hook)
         {
             return;
         }
-        let state = inner
-            .sessions
-            .get(&session_id)
-            .map(|session| session.activity.state);
-        if state != Some(ActivityState::Idle) {
-            if let Some(slot) = inner.ledger.pointer.get_mut(&session_id) {
-                slot.queued = true;
-            } else {
-                inner.ledger.pointer.insert(
-                    session_id,
-                    super::PointerSlot {
-                        queued: true,
-                        typed_this_idle: false,
-                    },
-                );
-            }
+        let Some(runtime) = inner.terminals.get(&terminal) else {
+            return;
+        };
+        let modes = runtime.engine.modes();
+        let Some(slot) = inner.ledger.pointer.get_mut(&session_id) else {
+            return;
+        };
+        if !slot.queued || slot.typed_this_idle {
             return;
         }
-        if inner
-            .ledger
-            .pointer
-            .get(&session_id)
-            .is_some_and(|slot| slot.typed_this_idle)
-        {
+        slot.queued = false;
+        if unread == 0 || daemon.registry().session_inbox_watched(session_id) {
             return;
         }
-        if let Some(slot) = inner.ledger.pointer.get_mut(&session_id) {
-            slot.typed_this_idle = true;
-            slot.queued = false;
-        } else {
-            inner.ledger.pointer.insert(
-                session_id,
-                super::PointerSlot {
-                    queued: false,
-                    typed_this_idle: true,
-                },
-            );
-        }
-        inner.sessions.get_mut(&session_id).map(|session| {
-            session.activity = domain::orchestration::apply_activity(
-                &session.activity,
-                domain::orchestration::ActivityTrigger::Input,
-                domain::Timestamp::now(),
-            );
-            session.clone()
-        })
+        slot.typed_this_idle = true;
+        let Some(session) = inner.sessions.get_mut(&session_id) else {
+            return;
+        };
+        session.activity = domain::orchestration::apply_activity(
+            &session.activity,
+            domain::orchestration::ActivityTrigger::Input,
+            domain::Timestamp::now(),
+        );
+        (modes, session.clone())
     };
-    if let Some(session) = update {
-        daemon
-            .registry()
-            .broadcast_domain(protocol::DaemonEvent::SessionUpdated(session));
-    }
-    let line = pointer_line(unread);
-    use std::io::Write;
-    if writer
-        .write_all(line.as_bytes())
-        .and_then(|_| writer.flush())
-        .is_ok()
+    daemon
+        .registry()
+        .broadcast_domain(protocol::DaemonEvent::SessionUpdated(update));
+    if let Err(error) =
+        crate::prompts::write_agent_input(&mut *writer, &pointer_line(unread), &modes, true)
     {
-        let _ = writer.write_all(b"\r").and_then(|_| writer.flush());
+        tracing::warn!(%session_id, %error, "could not submit inbox pointer");
     }
 }

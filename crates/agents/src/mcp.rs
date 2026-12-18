@@ -70,14 +70,31 @@ fn inject_opencode(spec: &mut SpawnSpec, mcp: &ForgeMcp) -> bool {
         tracing::info!("OPENCODE_CONFIG_CONTENT already set; leaving the Forge MCP server unset");
         return false;
     }
+    // The shared V2 service owns the MCP environment, so a second TUI can inherit
+    // the first one's Forge identity. A profile's explicit server takes precedence.
+    let flags = &spec.args[..spec
+        .args
+        .iter()
+        .position(|arg| arg == "--prompt")
+        .unwrap_or(spec.args.len())];
+    if flags
+        .iter()
+        .any(|arg| arg == "--server" || arg.starts_with("--server="))
+    {
+        tracing::info!("explicit OpenCode server; leaving the Forge MCP server unset");
+        return false;
+    }
+    if !flags.iter().any(|arg| arg == "--standalone") {
+        spec.args.insert(0, "--standalone".into());
+    }
     let config = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
-        "mcp": { SERVER_NAME: {
+        "mcp": { "servers": { SERVER_NAME: {
             "type": "local",
             "command": [mcp.command, "mcp"],
             "environment": env_object(mcp),
-            "enabled": true,
-        } }
+            "protocol": "legacy",
+        } } }
     });
     spec.env
         .push((OPENCODE_CONFIG_CONTENT.to_owned(), config.to_string()));
@@ -124,6 +141,7 @@ mod tests {
         let descriptor = builtin("opencode").unwrap();
         let mut launch = spec(&[]);
         assert!(inject_forge_mcp(&descriptor, &mut launch, &server()));
+        assert_eq!(launch.args, ["--standalone"]);
         let (_, value) = launch
             .env
             .iter()
@@ -131,11 +149,11 @@ mod tests {
             .unwrap();
         let config: serde_json::Value = serde_json::from_str(value).unwrap();
         assert_eq!(
-            config["mcp"]["forge"]["command"],
+            config["mcp"]["servers"]["forge"]["command"],
             serde_json::json!(["/a path/forgectl", "mcp"])
         );
         assert_eq!(
-            config["mcp"]["forge"]["environment"]["FORGE_SESSION_ID"],
+            config["mcp"]["servers"]["forge"]["environment"]["FORGE_SESSION_ID"],
             "s1"
         );
 
@@ -145,6 +163,13 @@ mod tests {
             .push((OPENCODE_CONFIG_CONTENT.into(), "{\"mine\":true}".into()));
         assert!(!inject_forge_mcp(&descriptor, &mut owned, &server()));
         assert_eq!(owned.env.len(), 1);
+        assert!(owned.args.is_empty());
+        let mut remote = spec(&["--server", "http://localhost:1234"]);
+        assert!(!inject_forge_mcp(&descriptor, &mut remote, &server()));
+        assert!(remote.env.is_empty());
+        let mut private = spec(&["--standalone", "--prompt", "--server"]);
+        assert!(inject_forge_mcp(&descriptor, &mut private, &server()));
+        assert_eq!(private.args, ["--standalone", "--prompt", "--server"]);
     }
 
     #[test]

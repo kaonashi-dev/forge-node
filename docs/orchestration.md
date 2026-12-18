@@ -52,9 +52,11 @@ per task. The feature ships enabled.
 There is no free-form memory store. Controllers and workers share four things:
 stored messages (the body is never written into a PTY), reports (summary capped
 at 16 KiB, optional result file capped at 1 MiB), the board, and the integration
-branch. At most one one-line pointer is typed, and only while activity is idle
-and nobody is blocked in `inbox --wait`, which returns on unread mail only. Waiting, starting, and unknown suppress
-the pointer. A separate carriage return follows the line.
+branch. `send` / `send_message` confirms storage, not that the recipient read it.
+A live agent gets one inbox reminder at hook-confirmed idle. While starting,
+working, waiting or unknown, reminders coalesce until that hook arrives. A
+session without idle hooks must read `inbox` itself. No reminder is typed for
+an empty unread inbox or while a watch (`inbox --wait` or `ask --wait`) is active.
 
 `run wait` is level-triggered: if the condition already holds it returns the
 triggering items immediately. It, `ask --wait`, `inbox --wait` and `state watch`
@@ -207,7 +209,7 @@ prints one JSON line per state or activity change (`snapshot`, `updated`,
 `removed`), ending when every named session has ended or at its deadline
 (exit 124); unlike other commands it streams lines rather than one object.
 
-`session wait --for idle|waiting|working|exit` takes a comma-separated list
+`session wait --for idle|waiting|working|exit|message|change` takes a comma-separated list
 and returns when the first condition holds, with `matched` naming it. A
 controller waiting for a worker to finish waits for `idle,waiting,exit`:
 `idle` alone sits out the whole timeout when the worker stops to ask a
@@ -221,13 +223,51 @@ activity it was waited for exits 5. **Idle is a turn boundary, not
 proof of success**: inspect the transcript, diff and verification before acting.
 Silence alone never changes the daemon's activity state.
 
+Instead of a ping loop, use `forgectl session wait worker --for message,change`
+or MCP `wait_session` with `{"session":"worker","for":"message,change"}`.
+`change` waits for the target's next activity or process state transition,
+ignoring title and output updates. An exit matches `exit`. `message` watches
+the **caller's** inbox (`FORGE_SESSION_ID`) on the same Unix socket. It checks
+unread mail at registration and on matching `MailboxChanged` events. The
+result includes `matched: "message"`, `inbox_session_id`, `messages` and `more`.
+Acknowledge handled IDs with `inbox --ack <id>` before waiting again. For mail
+alone use `inbox --wait`. Each call ends on a match or its deadline.
+
+### Background subscriptions
+
+From a live Forge session, subscribe once, then continue working. No run is
+required. The daemon keeps the subscription after the CLI or MCP call ends.
+
+```sh
+forgectl session subscribe worker --for waiting,idle,exit
+forgectl session subscriptions
+forgectl inbox --ack-all
+forgectl session unsubscribe worker
+```
+
+MCP equivalents: `subscribe_session` with `{"session":"worker","for":"waiting,idle,exit"}`,
+`list_subscriptions`, `inbox` and `unsubscribe_session`. The default includes
+all three events. Subscribing again replaces the filter. Only future transitions
+are reported: `waiting` and `idle` come from agent hooks; `exit` applies to
+any session. Use `wait_session` for a condition that might already hold.
+
+Notifications are inbox entries of kind `pointer` with `instructions` containing
+JSON like `{"session_id":"…","event":"waiting"}`. A busy subscriber gets the
+ordinary reminder at hook-confirmed idle. A slow delivery coalesces pending
+changes to the latest matching state per pair. Removing the subscription does
+not erase posted messages. Subscriptions end with either live session or the
+daemon, respect `cross_profile` read access and reject cycles. Limits are 32
+per caller and 256 per daemon.
+
 ### Safe prompt delivery
 
 `session send <ref> --text <text>`, `--file <path|->`, or a positional `-`
 accepts at most 8 KiB and removes control characters except LF/TAB. It always
 uses paste framing, never arbitrary keys. Without bracketed paste, LF and TAB
 become spaces so they cannot approve a permission dialog. `--no-submit` omits
-Enter even when the target is idle.
+Enter even when the target is idle. For both agent prompts and inbox reminders,
+Forge separates the paste and Enter by 100 ms: two consecutive flushed PTY
+writes can reach the TUI as one paste. Focus reports alone do not cancel idle.
 
 | Policy | Behavior |
 |--------|----------|
@@ -391,6 +431,7 @@ command as a tool: places (`list_projects`, `list_providers`,
 (`list_sessions`, `show_session`, `read_session`, `session_changes`,
 `list_external_sessions`, `read_external_session`, `adopt_session`,
 `spawn_session`, `spawn_shell`, `exec_shell`, `send_prompt`, `wait_session`,
+`subscribe_session`, `list_subscriptions`, `unsubscribe_session`,
 `rename_session`, `signal_session`, `kill_session`, `restart_session`,
 `close_session`, `run_spec`, `spec_brief`, `spec_save`, `spec_report`,
 `spec_round`, `spec_show`, `spec_status`), a worker's side of a run
@@ -448,9 +489,11 @@ for orchestration, `FORGE_RUN_ID`, `FORGE_TASK_ID`, `FORGE_ATTEMPT_ID`), since
 a provider need not pass its own environment to an MCP child. Claude gets a
 trailing `--mcp-config <inline JSON>`; it adds to a profile's own
 `--mcp-config`, and goes after the prompt because the option is variadic.
-OpenCode gets `OPENCODE_CONFIG_CONTENT` with
-`{"mcp":{"forge":{"type":"local","command":[…],"environment":{…}}}}`, unless
-the launch already sets that variable. Cursor takes no launch-local MCP
+OpenCode V2 gets `--standalone` and `OPENCODE_CONFIG_CONTENT` with
+`{"mcp":{"servers":{"forge":{"type":"local","command":[…],"environment":{…},"protocol":"legacy"}}}}`.
+Each TUI needs its own server: the shared service can reuse the first launch's
+Forge identity for another session in the same checkout. An explicit `--server`
+or existing `OPENCODE_CONFIG_CONTENT` skips injection. Cursor takes no launch-local MCP
 configuration, so it keeps the CLI. Its only sources are the checkout's
 `.cursor/mcp.json` and the user's `~/.cursor/mcp.json`; it hands an MCP child
 only `PATH` and `HOME`, so the session identity would have to travel through

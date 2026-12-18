@@ -720,10 +720,18 @@ fn session_dispatch_crosses_projects_without_graph_edges_and_waits_by_events() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(responses.len(), 8);
-    assert_eq!(
-        responses[1]["result"]["tools"].as_array().unwrap().len(),
-        65
-    );
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 68);
+    for name in [
+        "subscribe_session",
+        "list_subscriptions",
+        "unsubscribe_session",
+    ] {
+        assert!(
+            tools.iter().any(|tool| tool["name"] == name),
+            "missing {name}"
+        );
+    }
     assert_eq!(responses[2]["result"]["structuredContent"]["ok"], true);
     for response in &responses[2..] {
         assert_eq!(response["result"]["isError"], false, "{response}");
@@ -1568,6 +1576,174 @@ fn scenario_integrate_cleanup_and_pull_request() {
 }
 
 #[test]
+fn inbox_pointer_crosses_config_dirs_and_providers() {
+    let harness = Harness::new();
+    let repo = init_repo(harness.tmp.path());
+    let running = harness.boot();
+    let client = connect(&running.socket);
+    add_project(&client, &repo);
+    let ctl = Ctl::new(&running.socket);
+    let run_id = start_run(&ctl, "ship the messages");
+    let spawn = |name: &str, provider: &str| {
+        let profile = domain::AgentProfile {
+            id: domain::AgentProfileId::new(),
+            provider_id: domain::AgentProviderId::new(provider),
+            name: name.into(),
+            executable: Some(harness.tmp.path().join("bin").join(provider)),
+            config_dir: Some(harness.tmp.path().join(name)),
+            args: vec![],
+            created_at: domain::Timestamp::now(),
+        };
+        client
+            .request(Request::SaveAgentProfile { profile })
+            .unwrap();
+        let spawned = ok(&ctl.run(
+            &[
+                "session",
+                "spawn",
+                "--project",
+                &repo.to_string_lossy(),
+                "--provider",
+                provider,
+                "--profile",
+                name,
+            ],
+            &[],
+        ));
+        field(&spawned, "session_id")
+    };
+    let sender = spawn("sender", "claude");
+    for (recipient, expected) in [
+        (spawn("work", "claude"), "change"),
+        (spawn("other", "opencode"), "message"),
+    ] {
+        hook_state(&ctl, &recipient, "waiting");
+        ok(&ctl.run(
+            &[
+                "send",
+                "--to",
+                &format!("session:{recipient}"),
+                "CROSS_PROFILE_SECRET",
+            ],
+            &[("FORGE_SESSION_ID", &sender), ("FORGE_RUN_ID", &run_id)],
+        ));
+        hook_state(&ctl, &recipient, "idle");
+        let text = wait_text(&ctl, &recipient, &domain::orchestration::pointer_line(1));
+        assert!(!text.contains("CROSS_PROFILE_SECRET"));
+        let inbox = ok(&ctl.run(
+            &[
+                "session",
+                "wait",
+                &sender,
+                "--for",
+                "message,change",
+                "--timeout",
+                "2s",
+            ],
+            &[("FORGE_SESSION_ID", &recipient)],
+        ));
+        assert_eq!(inbox["matched"], "message");
+        assert_eq!(inbox["inbox_session_id"], recipient);
+        assert_eq!(inbox["messages"][0]["source_session_id"], sender);
+        assert_eq!(inbox["messages"][0]["instructions"], "CROSS_PROFILE_SECRET");
+        ok(&ctl.run(&["inbox", "--ack-all"], &[("FORGE_SESSION_ID", &recipient)]));
+        let socket = running.socket.clone();
+        let peer = sender.clone();
+        let me = recipient.clone();
+        let waiter = std::thread::spawn(move || {
+            Ctl::new(&socket).run(
+                &[
+                    "session",
+                    "wait",
+                    &peer,
+                    "--for",
+                    "message,change",
+                    "--timeout",
+                    "10s",
+                ],
+                &[("FORGE_SESSION_ID", &me)],
+            )
+        });
+        poll("combined watch", || {
+            running
+                .daemon
+                .registry()
+                .session_inbox_watched(recipient.parse().unwrap())
+                .then_some(())
+        });
+        if expected == "change" {
+            hook_state(&ctl, &sender, "working");
+        } else {
+            ok(&ctl.run(
+                &["send", "--to", &format!("session:{recipient}"), "new mail"],
+                &[("FORGE_SESSION_ID", &sender), ("FORGE_RUN_ID", &run_id)],
+            ));
+        }
+        let event = ok(&waiter.join().unwrap());
+        assert_eq!(event["matched"], expected);
+        if expected == "message" {
+            assert_eq!(event["messages"][0]["instructions"], "new mail");
+        }
+    }
+}
+
+#[test]
+fn subscriptions_outlive_cli_calls_and_deliver_filtered_events_without_a_run() {
+    let harness = Harness::new();
+    let repo = init_repo(harness.tmp.path());
+    let running = harness.boot();
+    let client = connect(&running.socket);
+    let workspace = add_project(&client, &repo);
+    let ctl = Ctl::new(&running.socket);
+    let (owner, _) = client.create_shell_session(workspace).unwrap();
+    let owner = owner.to_string();
+    let env = [("FORGE_SESSION_ID", owner.as_str())];
+    client
+        .request(Request::SetProviderExecutable {
+            provider_id: domain::AgentProviderId::new("claude"),
+            path: Some(harness.tmp.path().join("bin/claude")),
+        })
+        .unwrap();
+    let spawned = ok(&ctl.run(&["session", "spawn", "--provider", "claude"], &env));
+    let target = field(&spawned, "session_id");
+    let subscribe =
+        |events: &str| ok(&ctl.run(&["session", "subscribe", &target, "--for", events], &env));
+    let list = || ok(&ctl.run(&["session", "subscriptions"], &env));
+    let next = || {
+        let inbox = ok(&ctl.run(&["inbox", "--wait", "--timeout", "5s", "--ack-all"], &env));
+        let messages = inbox["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["kind"], "pointer");
+        serde_json::from_str::<Value>(messages[0]["instructions"].as_str().unwrap()).unwrap()
+    };
+    subscribe("idle,exit");
+    subscribe("waiting,exit");
+    assert_eq!(
+        list()["subscriptions"],
+        json!([{"session_id":target,"events":["waiting","exit"]}])
+    );
+    err(
+        &ctl.run(
+            &["session", "subscribe", &owner],
+            &[("FORGE_SESSION_ID", &target)],
+        ),
+        5,
+    );
+    hook_state(&ctl, &target, "idle");
+    hook_state(&ctl, &target, "waiting");
+    hook_state(&ctl, &target, "waiting");
+    assert_eq!(next(), json!({"session_id":target,"event":"waiting"}));
+    ok(&ctl.run(&["session", "unsubscribe", &target], &env));
+    assert_eq!(list()["subscriptions"], json!([]));
+    hook_state(&ctl, &target, "idle");
+    hook_state(&ctl, &target, "waiting");
+    subscribe("exit");
+    ok(&ctl.run(&["session", "kill", &target], &env));
+    assert_eq!(next(), json!({"session_id":target,"event":"exit"}));
+    assert_eq!(list()["subscriptions"], json!([]));
+}
+
+#[test]
 fn scenario_pointer_broadcast_and_cli_events() {
     let mut notes = Notes::scenario();
     notes.line("== pointer ==");
@@ -1578,6 +1754,13 @@ fn scenario_pointer_broadcast_and_cli_events() {
     let main = add_project(&client, &repo);
     let ctl = Ctl::new(&running.socket);
     let run_id = start_run(&ctl, "ship the messages");
+    // A failed login-shell capture must not route test prompts to an installed CLI.
+    client
+        .request(Request::SetProviderExecutable {
+            provider_id: domain::AgentProviderId::new("claude"),
+            path: Some(harness.tmp.path().join("bin/claude")),
+        })
+        .unwrap();
     let left = add_task(&ctl, "left reader", "left", None, true);
     let right = add_task(&ctl, "right reader", "right", None, true);
     let left_started = start_task(&ctl, &left);
@@ -1614,6 +1797,27 @@ fn scenario_pointer_broadcast_and_cli_events() {
     assert_stays_out(&ctl, &left_session, &pointer);
     assert_stays_out(&ctl, &left_session, "WAITING_SECRET");
     notes.line("pointer_suppressed_while_starting_and_waiting");
+    hook_state(&ctl, &left_session, "idle");
+    let deferred = domain::orchestration::pointer_line(2);
+    let text = wait_text(&ctl, &left_session, &deferred);
+    assert!(!text.contains("STARTING_SECRET") && !text.contains("WAITING_SECRET"));
+    hook_state(&ctl, &left_session, "waiting");
+    ok(&ctl.run(
+        &[
+            "send",
+            "--to",
+            &format!("session:{left_session}"),
+            "ACK_SECRET",
+        ],
+        &[],
+    ));
+    ok(&ctl.run(
+        &["inbox", "--ack-all"],
+        &[("FORGE_SESSION_ID", &left_session)],
+    ));
+    hook_state(&ctl, &left_session, "idle");
+    assert_stays_out(&ctl, &left_session, &pointer);
+    assert_stays_out(&ctl, &left_session, "ACK_SECRET");
 
     let shell = match client
         .request(Request::CreateShellSession {
@@ -1779,12 +1983,11 @@ fn scenario_pointer_broadcast_and_cli_events() {
     let gui_events = gui.events();
     let cli_events = cli.events();
     for _ in 0..20 {
-        client
-            .request(Request::WriteTerminalInput {
-                terminal_id: shell.1,
-                bytes: b"printf 'burst\\n'\n".to_vec(),
-            })
-            .unwrap();
+        gui.request(Request::WriteTerminalInput {
+            terminal_id: shell.1,
+            bytes: b"printf 'burst\\n'\n".to_vec(),
+        })
+        .unwrap();
     }
     let start = Instant::now();
     let mut gui_saw = false;

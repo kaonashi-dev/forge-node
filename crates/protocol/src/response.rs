@@ -395,6 +395,9 @@ pub enum Response {
     MessagesPosted {
         ids: Vec<ContextId>,
     },
+    SessionSubscriptions {
+        subscriptions: Vec<crate::request::SessionSubscription>,
+    },
     Inbox {
         messages: Vec<ContextEnvelope>,
         more: bool,

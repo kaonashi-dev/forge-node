@@ -5,7 +5,10 @@ defined in `crates/protocol` and is transport-agnostic; the transport itself is
 a Unix domain socket (ADR-004). The GUI-side implementation is
 `crates/client` (`Client` + `Store`).
 
-`PROTOCOL_VERSION = 51` (`protocol::PROTOCOL_VERSION` is the source). Protocol 51
+`PROTOCOL_VERSION = 52` (`protocol::PROTOCOL_VERSION` is the source). Protocol 52
+adds `SubscribeSession`, `UnsubscribeSession` and `ListSessionSubscriptions` →
+`SessionSubscriptions`. These follow live sessions across client disconnects;
+notifications use `MailboxChanged` and `ReadInbox`. Protocol 51
 separates finding decisions from usefulness reactions. Protocol 50 adds
 `StartSpecRun.draft` and `SpecRunView.draft`: a run that drafts only a spec, an ADR or a
 technical doc and ends at G1. Protocol 49 added `GetPullRequestMergeContext` /

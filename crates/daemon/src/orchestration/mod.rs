@@ -4,6 +4,7 @@
 //! files, and PTY writes happen outside the core lock.
 
 mod deliver;
+mod subscriptions;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -64,6 +65,7 @@ pub struct Ledger {
     pub attempts: HashMap<AttemptId, Attempt>,
     pub board: HashMap<(RunId, String), BoardEntry>,
     pub pointer: HashMap<SessionId, PointerSlot>,
+    pub(crate) subscriptions: subscriptions::Subscriptions,
     pub conflict: Vec<RunId>,
     pub max_attempts_per_task: u32,
     pub resuming: HashSet<RunId>,
@@ -159,6 +161,10 @@ pub(crate) fn forget_session(inner: &mut Inner, session_id: SessionId) {
         }
     }
     inner.ledger.pointer.remove(&session_id);
+    inner
+        .ledger
+        .subscriptions
+        .notify(session_id, protocol::request::SessionEvent::Exit);
     persist_forgotten(inner, runs, tasks, attempts);
 }
 
@@ -286,6 +292,9 @@ pub fn handles(request: &Request) -> bool {
             | Request::PostMessage { .. }
             | Request::ReadInbox { .. }
             | Request::WatchInbox { .. }
+            | Request::SubscribeSession { .. }
+            | Request::UnsubscribeSession { .. }
+            | Request::ListSessionSubscriptions { .. }
             | Request::ListRunState { .. }
             | Request::GetRunState { .. }
             | Request::SetRunState { .. }
@@ -358,6 +367,18 @@ fn dispatch(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Protocol
             rail: "disabled",
             message: "orchestration is disabled in config".into(),
         })),
+        Request::SubscribeSession {
+            caller_session_id,
+            session_id,
+            events,
+        } => subscriptions::update(daemon, caller_session_id, Some(session_id), Some(events)),
+        Request::UnsubscribeSession {
+            caller_session_id,
+            session_id,
+        } => subscriptions::update(daemon, caller_session_id, Some(session_id), None),
+        Request::ListSessionSubscriptions { caller_session_id } => {
+            subscriptions::update(daemon, caller_session_id, None, None)
+        }
         Request::CreateRun {
             project_id,
             objective,
@@ -661,6 +682,18 @@ fn report_activity(
     if changed {
         // A review worker waits on the reviewer going idle.
         crate::actions::run::wake_waiters(&mut inner);
+        use protocol::request::SessionEvent;
+        match next_state {
+            ActivityState::Waiting => inner
+                .ledger
+                .subscriptions
+                .notify(session_id, SessionEvent::Waiting),
+            ActivityState::Idle => inner
+                .ledger
+                .subscriptions
+                .notify(session_id, SessionEvent::Idle),
+            _ => {}
+        }
     }
     if became_working || became_idle {
         inner
@@ -2506,7 +2539,10 @@ fn post_message(
             .broadcast_domain(protocol::DaemonEvent::AttemptUpdated(attempt));
     }
     for session in sessions {
-        let unread = unread_count(daemon, session);
+        let unread = daemon
+            .context_writer
+            .unread_count(session)
+            .unwrap_or_default() as u32;
         daemon
             .registry
             .broadcast_domain(protocol::DaemonEvent::MailboxChanged {
@@ -3184,18 +3220,6 @@ fn copy_result(
     std::fs::write(&dest, bytes)
         .map_err(|error| ProtocolError::new(ErrorCode::IoError, error.to_string()))?;
     Ok(dest.to_string_lossy().into_owned())
-}
-
-fn unread_count(daemon: &Daemon, session: SessionId) -> u32 {
-    daemon
-        .lock()
-        .db
-        .context()
-        .list_for_target(session)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|message| message.kind.is_some() && message.acked_at.is_none())
-        .count() as u32
 }
 
 fn persist_task(inner: &Inner, task: &Task) -> Result<(), ProtocolError> {

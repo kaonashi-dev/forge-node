@@ -1587,6 +1587,18 @@ pub enum Request {
         session_id: Option<SessionId>,
         run_id: Option<RunId>,
     },
+    SubscribeSession {
+        caller_session_id: SessionId,
+        session_id: SessionId,
+        events: Vec<SessionEvent>,
+    },
+    UnsubscribeSession {
+        caller_session_id: SessionId,
+        session_id: SessionId,
+    },
+    ListSessionSubscriptions {
+        caller_session_id: SessionId,
+    },
     ListRunState {
         run_id: RunId,
         prefix: Option<String>,
@@ -1624,6 +1636,21 @@ pub enum Request {
 
 fn default_submit() -> bool {
     true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SessionEvent {
+    Idle,
+    Waiting,
+    Exit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubscription {
+    pub session_id: SessionId,
+    pub events: Vec<SessionEvent>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

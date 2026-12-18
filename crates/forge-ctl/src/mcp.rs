@@ -7,6 +7,8 @@ const MAX_MCP_LINE: usize = 65_536;
 
 const INSTRUCTIONS: &str = "Forge daemon tools. Identity is this session's own: a worker reports, asks and \
 reads its inbox for its task; a controller runs the task loop (task_add, task_start, run_wait, act). \
+Never ping peers or poll with sleep loops. Use subscribe_session for background monitoring; continue work and read inbox on notification. Use inbox(wait:true) for mail, or wait_session with \
+for=message,idle,waiting,exit for mail or a peer's state. Acknowledge handled IDs with inbox(ack:[...]) before waiting again. \
 Results are {ok, result} or {ok: false, error: {code, message, details, next}}; next is CLI argv for a human. \
 Pass the same request_id when retrying a ledger mutation that timed out, so it is not applied twice. \
 Read guide (topic worker or controller) for the full contract.";
@@ -457,15 +459,22 @@ fn catalog() -> Vec<Tool> {
             &["session", "send"],
             json!({ "session": string, "text": string, "no_submit": boolean, "queue": boolean, "now": boolean }))
             .required(&["session", "text"]).positional(&["session"]),
-        Tool::new("wait_session", "Wait by events until the first of a comma-separated list holds: idle, waiting, working (agents only) or exit (any session). Wait for idle,waiting,exit so a question does not look like a hang. Idle is not evidence of completed work.",
+        Tool::new("wait_session", "Block on Forge events without pings. Use message,idle,waiting,exit for your own unread inbox or the target's state. Use message,change to wait for mail or the next activity/lifecycle transition, even if already idle. Also accepts working. Returns matched and, for message, unread messages (ack via inbox). Idle is not proof of completion.",
             &["session", "wait"],
             json!({ "session": string,
-                "for": { "type": "string", "pattern": "^(idle|waiting|working|exit)(,(idle|waiting|working|exit))*$" },
+                "for": { "type": "string", "pattern": "^(idle|waiting|working|exit|change|message)(,(idle|waiting|working|exit|change|message))*$" },
                 "timeout": wait_secs }))
             .required(&["session", "for"]).positional(&["session"]),
         Tool::new("rename_session", "Set a non-empty human title. Titles need not be unique.",
             &["session", "rename"], json!({ "session": string, "title": string }))
             .required(&["session", "title"]).positional(&["session", "title"]),
+        Tool::new("subscribe_session", "Monitor a live peer in the background. Returns immediately. Forge sends future idle,waiting,exit transitions to your inbox until either session exits or you unsubscribe. Optional for replaces the event list.",
+            &["session", "subscribe"], json!({"session": string, "for": {"type":"string", "pattern":"^(idle|waiting|exit)(,(idle|waiting|exit))*$"}}))
+            .required(&["session"]).positional(&["session"]),
+        Tool::new("unsubscribe_session", "Stop monitoring a peer. Stored messages remain in your inbox.",
+            &["session", "unsubscribe"], json!({"session": string})).required(&["session"]).positional(&["session"]),
+        Tool::new("list_subscriptions", "List this session's active background subscriptions.",
+            &["session", "subscriptions"], json!({})),
         Tool::new("signal_session", "Deliver a signal to a session's process group, or with foreground to the job in front, as a typed Ctrl-C would.",
             &["session", "signal"],
             json!({ "session": string, "signal": { "type": "string", "enum": ["int", "term", "hup", "kill"] }, "foreground": boolean }))
@@ -864,6 +873,12 @@ mod tests {
                 json!({ "session": "s", "for": "idle,waiting,exit", "timeout": 5 }),
             ),
             ("rename_session", json!({ "session": "s", "title": "t" })),
+            (
+                "subscribe_session",
+                json!({ "session": "s", "for": "waiting,exit" }),
+            ),
+            ("unsubscribe_session", json!({ "session": "s" })),
+            ("list_subscriptions", json!({})),
             (
                 "signal_session",
                 json!({ "session": "s", "signal": "int", "foreground": true }),
