@@ -1513,20 +1513,17 @@ impl Client {
         }
     }
 
-    /// Start a commit-message draft. The text arrives as `DaemonEvent::JuvaDraftReady`.
+    /// Start a commit-message draft. The text or the failure arrives as
+    /// `DaemonEvent::CommitMessageDrafted`.
     ///
-    /// Acks rather than answers because the `[juva]` endpoint opens a socket:
+    /// Acks rather than answers because the draft runs an agent CLI for seconds:
     /// the same shape as `fetch_remote` and `create_pull_request`.
     ///
     /// # Errors
-    /// [`ClientError`] on a transport failure or a refusal — a clean tree
-    /// refuses a commit-message draft here rather than through the event.
-    pub fn draft_with_juva(
-        &self,
-        workspace_id: WorkspaceId,
-        kind: domain::JuvaKind,
-    ) -> Result<(), ClientError> {
-        match self.request(Request::DraftWithJuva { workspace_id, kind })? {
+    /// [`ClientError`] on a transport failure or a refusal: a clean tree or a
+    /// provider that cannot draft refuses here rather than through the event.
+    pub fn draft_commit_message(&self, workspace_id: WorkspaceId) -> Result<(), ClientError> {
+        match self.request(Request::DraftCommitMessage { workspace_id })? {
             Response::Ack => Ok(()),
             _ => Err(ClientError::UnexpectedResponse { expected: "Ack" }),
         }

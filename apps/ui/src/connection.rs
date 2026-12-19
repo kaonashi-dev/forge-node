@@ -4311,12 +4311,19 @@ fn handle_live_command(
         }
         Command::DraftCommit { workspace_id } => {
             metrics.note_socket_op();
-            // The draft arrives later as `JuvaDraftReady`; this only starts it.
+            // The draft arrives later as `CommitMessageDrafted`; this only starts it.
             let result = client
-                .draft_with_juva(workspace_id, domain::JuvaKind::CommitMessage)
+                .draft_commit_message(workspace_id)
                 .map(|()| "drafting".to_string())
                 .map_err(|error| error.to_string());
-            live_result(generation, "DraftWithJuva", result, sink, metrics, started);
+            live_result(
+                generation,
+                "DraftCommitMessage",
+                result,
+                sink,
+                metrics,
+                started,
+            );
         }
         Command::Commit {
             workspace_id,
@@ -5394,7 +5401,7 @@ fn command_label(command: &Command) -> &'static str {
         Command::FetchPullRequest(_) => "FetchPullRequest",
         Command::MergeContext(_) => "GetPullRequestMergeContext",
         Command::MergePullRequest(_) => "MergePullRequest",
-        Command::DraftCommit { .. } => "DraftWithJuva",
+        Command::DraftCommit { .. } => "DraftCommitMessage",
         Command::Commit { .. } => "CreateCommit",
         Command::CreateAgent { .. } => "CreateAgentSession",
         Command::CreateReviewChat { .. } => "CreateReviewChat",

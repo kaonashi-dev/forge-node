@@ -1,7 +1,7 @@
 //! Per-file working-tree patches for the GUI's diff view.
 //!
 //! The sibling of [`crate::change`], and deliberately not the same thing:
-//! `change_context` produces *one* bounded blob for Juva to read, while this
+//! `change_context` produces *one* bounded blob for a commit-message draft, while this
 //! module produces one patch per file, with its own stats, for a human to
 //! review. Both are read-only and local, so both stay on [`run_git`].
 //!

@@ -5,6 +5,7 @@
 //! binary (`main.rs`) is a thin CLI over [`run`].
 
 pub mod actions;
+pub mod commit_message;
 pub mod config;
 mod context_xfer;
 mod conversation;
@@ -20,7 +21,6 @@ mod file_watch;
 mod fix_loop;
 mod graph;
 pub mod idle;
-pub mod juva;
 mod kb;
 pub mod lockfile;
 pub mod logging;

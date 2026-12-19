@@ -2,10 +2,10 @@
 
 use domain::orchestration::{Attempt, Run, Task};
 use domain::{
-    AgentProfile, DetectionResult, EditorFrame, JuvaDraft, MergeContext, Project, ProjectAction,
-    ProjectGroup, ProjectGroupId, ProjectId, ProviderUsage, PullRequestDraft, PullRequestState,
-    RunId, Session, SessionId, ShareAction, ShareRule, ShareTrigger, TerminalDelta, TerminalId,
-    TerminalSnapshot, Workspace, WorkspaceId, WorktreeIgnore,
+    AgentProfile, CommitMessageDraft, DetectionResult, EditorFrame, MergeContext, Project,
+    ProjectAction, ProjectGroup, ProjectGroupId, ProjectId, ProviderUsage, PullRequestDraft,
+    PullRequestState, RunId, Session, SessionId, ShareAction, ShareRule, ShareTrigger,
+    TerminalDelta, TerminalId, TerminalSnapshot, Workspace, WorkspaceId, WorktreeIgnore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -203,7 +203,7 @@ pub enum DaemonEvent {
     },
     /// An agent submitted a pull-request draft with `pr_draft` (MCP or `forgectl pr draft`).
     ///
-    /// A read with its own event, like [`Self::JuvaDraftReady`]: nothing is
+    /// A read with its own event, like [`Self::CommitMessageDrafted`]: nothing is
     /// stored, and a client that missed it asks the agent again.
     PullRequestDraftReady {
         workspace_id: WorkspaceId,
@@ -237,18 +237,14 @@ pub enum DaemonEvent {
         #[serde(default)]
         error: Option<String>,
     },
-    /// A `DraftWithJuva` finished.
-    ///
-    /// The draft always arrives: when the `[juva]` endpoint is off, unreachable
-    /// or slow, this carries the deterministic local draft and `fell_back` says
-    /// so. The caller asked for text, and there is always text.
-    JuvaDraftReady {
-        /// Workspace the draft is about.
+    /// A `DraftCommitMessage` finished: `draft` on success, otherwise `error`
+    /// says why (the CLI is missing, failed, timed out or answered nothing).
+    CommitMessageDrafted {
         workspace_id: WorkspaceId,
-        /// The text to put in front of the user.
-        draft: JuvaDraft,
-        /// The endpoint was configured but did not answer usefully.
-        fell_back: bool,
+        #[serde(default)]
+        draft: Option<CommitMessageDraft>,
+        #[serde(default)]
+        error: Option<String>,
     },
     /// A background `RefreshPullRequests` finished. The state is a complete
     /// replacement so clients cannot retain a mixture of refreshes.

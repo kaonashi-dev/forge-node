@@ -18,7 +18,7 @@ to definition and back, the conflict note with Compare, type size, line spacing,
 autosave, reopen closed and the pane menu), a live file tree (watched folders, git
 decorations, filter, following the active editor) with Markdown, CSV, image and code
 previews, project search (⇧⌘F), quick open with recent files, the Git panel (diff,
-commit, Juva draft, fetch, stopped rebase, branch compare, conflict blocks and a split
+commit, agent-drafted message, fetch, stopped rebase, branch compare, conflict blocks and a split
 layout), pull requests (scope filters, detail, review with an agent, agent-composed
 draft), session workflow (handoff, spawn child, send context, session changes,
 structured review), History, Processes, palette scopes (`>` `/` `@` `#`), Ctrl-Tab MRU,

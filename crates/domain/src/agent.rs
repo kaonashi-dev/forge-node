@@ -249,6 +249,9 @@ pub struct AgentCapabilities {
     pub supports_resume: bool,
     #[serde(default)]
     pub supports_review: bool,
+    /// Can draft a commit message in one non-interactive run.
+    #[serde(default)]
+    pub supports_commit_message: bool,
 }
 
 /// Prompts are passed as one argument, never interpolated into a shell command.

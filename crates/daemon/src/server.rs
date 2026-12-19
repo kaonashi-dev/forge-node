@@ -439,7 +439,7 @@ fn request_name(request: &Request) -> &'static str {
         Request::DeletePath { .. } => "DeletePath",
         Request::CopyPath { .. } => "CopyPath",
         Request::SearchFiles { .. } => "SearchFiles",
-        Request::DraftWithJuva { .. } => "DraftWithJuva",
+        Request::DraftCommitMessage { .. } => "DraftCommitMessage",
         Request::CreateCommit { .. } => "CreateCommit",
         Request::CreatePullRequest { .. } => "CreatePullRequest",
         Request::CommitAndOpenPullRequest { .. } => "CommitAndOpenPullRequest",

@@ -12,10 +12,10 @@ use domain::spec_run::model::{
 use domain::SpecRunId;
 use domain::{
     ActivityState, AgentProfile, AgentProfileId, AgentProviderId, AttemptId, ChildWorkspacePolicy,
-    CommitPlan, ContextEnvelope, ContextKind, EditorFindCommand, EditorInputEvent, JuvaKind,
-    MergeMethod, ProjectAction, ProjectActionId, ProjectGroupId, ProjectId, PtySize,
-    PullRequestDraft, ReviewId, ReviewTarget, RunId, SessionId, SessionKind, SessionRole,
-    ShareCleanup, ShareRule, ShareRuleId, TaskId, TerminalId, Tier, WorkspaceId, WorktreeIgnore,
+    CommitPlan, ContextEnvelope, ContextKind, EditorFindCommand, EditorInputEvent, MergeMethod,
+    ProjectAction, ProjectActionId, ProjectGroupId, ProjectId, PtySize, PullRequestDraft, ReviewId,
+    ReviewTarget, RunId, SessionId, SessionKind, SessionRole, ShareCleanup, ShareRule, ShareRuleId,
+    TaskId, TerminalId, Tier, WorkspaceId, WorktreeIgnore,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -341,7 +341,7 @@ pub enum Request {
         remote: Option<String>,
     },
 
-    // ----- Juva: commit / PR drafts and mutations -----
+    // ----- Commits and pull requests -----
     /// Working-tree status + bounded patch for a workspace →
     /// [`crate::response::Response::ChangeContext`].
     GetChangeContext {
@@ -593,14 +593,12 @@ pub enum Request {
         /// Cap on hits. `None` takes the service default.
         limit: Option<u32>,
     },
-    /// Ask Juva to draft a commit message from the current
-    /// changes → `Ack` when the draft starts; the text arrives as
-    /// `DaemonEvent::JuvaDraftReady`.
-    DraftWithJuva {
+    /// Ask the `[commit_message]` agent CLI to draft a commit message from the
+    /// checkout's uncommitted changes → `Ack` when the draft starts; the text
+    /// or the failure arrives as `DaemonEvent::CommitMessageDrafted`.
+    DraftCommitMessage {
         /// Workspace whose checkout feeds the draft.
         workspace_id: WorkspaceId,
-        /// Commit message or pull-request text.
-        kind: JuvaKind,
     },
     /// Read a checkout's stopped rebase/merge/cherry-pick state →
     /// [`crate::response::Response::RebaseState`].
