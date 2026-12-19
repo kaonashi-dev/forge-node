@@ -40,7 +40,7 @@ pub use response::{DaemonStats, ProviderInfo, Response, SessionsByState};
 /// every new request with an undecodable frame and no `Response` — the caller
 /// waits on a reply that never comes. Equality at connect turns that stall
 /// into `ClientError::VersionMismatch`. N/N-1 compatibility is not supported.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// The most one `SendSessionPrompt` or `SendShellCommand` may carry, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 8_192;
@@ -340,6 +340,7 @@ mod tests {
                     supports_initial_prompt: true,
                     supports_resume: true,
                     supports_review: true,
+                    supports_commit_message: true,
                 },
             },
             detection: DetectionResult {

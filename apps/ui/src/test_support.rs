@@ -39,6 +39,7 @@ pub fn provider(id: &str, installed: bool, prompt: bool, review: bool) -> Provid
                 supports_initial_prompt: prompt,
                 supports_resume: false,
                 supports_review: review,
+                supports_commit_message: false,
             },
         },
         detection: DetectionResult {

@@ -5,7 +5,10 @@ defined in `crates/protocol` and is transport-agnostic; the transport itself is
 a Unix domain socket (ADR-004). The GUI-side implementation is
 `crates/client` (`Client` + `Store`).
 
-`PROTOCOL_VERSION = 52` (`protocol::PROTOCOL_VERSION` is the source). Protocol 52
+`PROTOCOL_VERSION = 53` (`protocol::PROTOCOL_VERSION` is the source). Protocol 53
+replaces Juva: `DraftWithJuva` and `JuvaDraftReady` become `DraftCommitMessage` and
+`CommitMessageDrafted { draft, error }`, `Response::JuvaDraft` and `JuvaKind` are gone,
+and `AgentCapabilities` gains `supports_commit_message`. Protocol 52
 adds `SubscribeSession`, `UnsubscribeSession` and `ListSessionSubscriptions` →
 `SessionSubscriptions`. These follow live sessions across client disconnects;
 notifications use `MailboxChanged` and `ReadInbox`. Protocol 51
@@ -245,7 +248,7 @@ DaemonMessage::Event    (DaemonEvent)
 | `DeleteExternalSession { session_id, provider, profile_id }` | `Ack` after deleting that run's transcript/artifacts; refuses stores that cannot safely remove one run. |
 | `ListExternalSessions { project_id }` | Synchronous `Response::ExternalSessions(Vec<ExternalSessionEntry>)`: the discovered runs, each with `live` (whether a process still owns it, `None` when Forge cannot tell). Unlike the snapshot's `external_agents`, filtered by `[orchestration] cross_profile` for a caller connected as a session. |
 | `AdoptExternalSession { session_id, provider, profile_id, title, force }` | `SessionCreated`: resumes a discovered run as an ordinary agent session, in the checkout and account it was recorded in. `InvalidRequest` for a provider that cannot resume; `PreconditionFailed` while a process still owns the run, unless `force`. `forgectl session adopt`; [orchestration.md](./orchestration.md). |
-| `DraftWithJuva { workspace_id, kind }` | `Ack` on start, then `JuvaDraftReady`; coalesced per workspace. Remote drafting falls back to deterministic local text. |
+| `DraftCommitMessage { workspace_id }` | `Ack` on start, then `CommitMessageDrafted`; coalesced per workspace. A clean tree or a `[commit_message] provider` that cannot draft is refused up front. |
 | `SubmitPullRequestDraft { session_id, draft }` | `Ack`; an agent session hands back the pull request it was asked to write (`pr_draft` / `forgectl pr draft`), each field capped at 64 KiB and the title/commit message non-blank. From the background agent of an `OpenPullRequestWithAgent` it goes to that run's worker; from any other session it is broadcast with the session's own workspace as `PullRequestDraftReady`. Stored nowhere. |
 | `OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft }` | `Ack` on start, then `PullRequestOpened { session_id }`. Launches a `background` agent with `[pull_requests] system_prompt` and the change; once it hands its draft over the session is closed and the daemon commits (on a new branch when on the default), pushes and opens the pull request. No draft within `[pull_requests] timeout_secs`, or an exit without one, is a `PullRequestOpened` error. Coalesced per workspace with `CreatePullRequest`; `InvalidRequest` on a clean default branch. |
 | `GetRebaseState { workspace_id }` | Synchronous `Response::RebaseState` read from Git's current sequencer/index state. |
@@ -279,7 +282,7 @@ Removed relative to the v1 plan: `FocusSession` (pure GUI state) and generic
 | `EditorFrame { session_id, frame }` | A bounded line window for the passive DOM editor surface. |
 | `EditorFocusRequested { session_id, workspace_id, path }` | A definition jump landed in this editor session (revealed in place or newly opened); the GUI attaches it and focuses its tab. |
 | `ProviderUsageChanged { usage }` | Replaces all account allowance readings; never merge with the old set. |
-| `JuvaDraftReady { workspace_id, draft, fell_back }` | Completion of `DraftWithJuva`, with editable text and whether a configured remote endpoint fell back. |
+| `CommitMessageDrafted { workspace_id, draft, error }` | Completion of `DraftCommitMessage`: the agent's subject and body, or why there is none. |
 | `PullRequestDraftReady { workspace_id, session_id, draft }` | An agent handed back a pull-request draft through `SubmitPullRequestDraft`; editable text, stored nowhere. |
 | `ProjectAdded` / `ProjectUpdated` / `ProjectRemoved { project_id }` | Full object on add/update. |
 | `ProjectGroupCreated` / `ProjectGroupUpdated` / `ProjectGroupRemoved { project_group_id }` | Organizational metadata only. |

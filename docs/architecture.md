@@ -272,7 +272,8 @@ channel, which also carries every keystroke:
   runtime-only: no column, no `Store` field.
 - **Network work acks, then reports.** `FetchRemote`, `RefreshPullRequests`,
   `CreatePullRequest`, `GetPullRequestMergeContext`, `MergePullRequest` and
-  `DraftWithJuva` ack when the work starts and answer with an event. Each
+  `DraftCommitMessage` (an agent CLI run) ack when the work starts and answer
+  with an event. Each
   coalesces on a flag (`fetching`, `pr_refreshing`, `pr_opening`, …) that a
   `Drop` guard releases, so a panicked worker never latches it.
 - **Long agent work is a session.** Opening a pull request, a Forge Review, a

@@ -1256,9 +1256,8 @@ impl AppState {
         }
     }
 
-    /// Opens the commit dialog for the workspace Changes shows, and asks Juva
-    /// for a draft.
-    /// Asks Juva for a message, only when the person asks.
+    /// Asks the `[commit_message]` agent for a draft of the commit message for
+    /// the workspace Changes shows, only when the person asks.
     pub fn draft_commit(&mut self) {
         let Some(workspace) = self.workbench.workspace else {
             return;
@@ -1271,7 +1270,7 @@ impl AppState {
             Some(connection) => {
                 let _ = connection.draft_commit(workspace);
             }
-            None => self.worker_not_ready("DraftWithJuva"),
+            None => self.worker_not_ready("DraftCommitMessage"),
         }
     }
 
@@ -2130,13 +2129,14 @@ impl AppState {
                     }
                     _ => {}
                 }
-                if let client::DaemonEvent::JuvaDraftReady {
+                if let client::DaemonEvent::CommitMessageDrafted {
                     workspace_id,
                     draft,
-                    fell_back,
+                    error,
                 } = event.as_ref()
                 {
-                    self.commit.apply_draft(*workspace_id, draft, *fell_back);
+                    self.commit
+                        .apply_draft(*workspace_id, draft.as_ref(), error.as_deref());
                     return true;
                 }
                 let reset = matches!(event.as_ref(), client::DaemonEvent::FactoryReset);
@@ -2647,7 +2647,7 @@ impl AppState {
                 crate::menus::command_result(self, label, ok, &message);
                 crate::agent_ops::command_result(self, label, ok, &message);
                 self.review_command_result(label, ok, &message);
-                if label == "DraftWithJuva" && !ok {
+                if label == "DraftCommitMessage" && !ok {
                     self.commit.drafting = false;
                     self.commit.draft_refused = true;
                     self.commit.error = Some(message.clone());

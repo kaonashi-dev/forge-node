@@ -7,6 +7,7 @@ pub mod action;
 pub mod agent;
 pub mod branch;
 pub mod change;
+pub mod commit_message;
 pub mod conflict_prompt;
 pub mod context;
 pub mod diff;
@@ -45,7 +46,8 @@ pub use agent::{
     UsageSource, UsageWindow, VersionProbe, RESERVED_PROFILE_VARS,
 };
 pub use branch::{BranchRef, RefScope, Remote};
-pub use change::{ChangeContext, ChangeFile, JuvaDraft, JuvaKind};
+pub use change::{ChangeContext, ChangeFile};
+pub use commit_message::{commit_message_prompt, CommitMessageDraft, MAX_RECENT_SUBJECTS};
 pub use context::{
     ContextArtifactKind, ContextArtifactRef, ContextEnvelope, ContextKind, GitContextRef,
 };

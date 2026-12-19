@@ -1,8 +1,8 @@
-//! The commit box under the changed files: a
-//! message, a button that stages everything and commits, and Juva only when
-//! asked. Nothing here pushes.
+//! The commit box under the changed files: a message, a button that stages
+//! everything and commits, and an agent's draft only when asked. Nothing here
+//! pushes.
 
-use domain::{JuvaDraft, WorkspaceId};
+use domain::{CommitMessageDraft, WorkspaceId};
 use rune::{El, TextEdit, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
@@ -14,8 +14,6 @@ pub struct CommitBox {
     pub workspace: Option<WorkspaceId>,
     pub message: TextEdit,
     pub drafting: bool,
-    /// Juva's endpoint was configured but did not answer; the draft is local.
-    pub fell_back: bool,
     pub committing: bool,
     pub error: Option<String>,
     /// `error` answered a draft request, not a commit.
@@ -45,25 +43,29 @@ impl CommitBox {
         }
     }
 
-    /// Fills the message from a draft, unless the person already typed one:
-    /// a late draft must not overwrite their words.
-    pub fn apply_draft(&mut self, workspace: WorkspaceId, draft: &JuvaDraft, fell_back: bool) {
+    /// Fills the message from a finished draft, unless the person already
+    /// typed one: a late draft must not overwrite their words. A failure
+    /// leaves the message as it is and says why.
+    pub fn apply_draft(
+        &mut self,
+        workspace: WorkspaceId,
+        draft: Option<&CommitMessageDraft>,
+        error: Option<&str>,
+    ) {
         if self.workspace != Some(workspace) || !self.drafting {
             return;
         }
         self.drafting = false;
-        self.fell_back = fell_back;
+        let Some(draft) = draft else {
+            self.draft_refused = true;
+            self.error = Some(error.unwrap_or("the agent gave no reason").to_string());
+            return;
+        };
         if !self.message.text.trim().is_empty() {
             return;
         }
-        let body = draft.body.trim();
-        let message = if body.is_empty() {
-            draft.title.trim().to_string()
-        } else {
-            format!("{}\n\n{body}", draft.title.trim())
-        };
         let focused = self.message.focused;
-        self.message = TextEdit::new(message);
+        self.message = TextEdit::new(draft.message());
         self.message.focused = focused;
     }
 
@@ -80,15 +82,13 @@ pub fn commit_box(s: &AppState, k: &Kit, files: usize) -> El {
     let note = if commit.committing {
         "Committing…".to_string()
     } else if commit.error.is_some() && commit.draft_refused {
-        "Juva could not draft a message.".to_string()
+        "Could not draft a message.".to_string()
     } else if commit.error.is_some() {
         "The daemon refused the commit.".to_string()
     } else if commit.committed {
         "Committed".to_string()
     } else if commit.drafting {
-        "Juva is drafting a message…".to_string()
-    } else if commit.fell_back {
-        "Drafted locally: the Juva endpoint did not answer.".to_string()
+        "Drafting a message…".to_string()
     } else {
         "Stages every change above, then commits. Nothing is pushed.".to_string()
     };
@@ -108,7 +108,7 @@ pub fn commit_box(s: &AppState, k: &Kit, files: usize) -> El {
         .build(k)
         .key("commit-message")
         .h(96.0);
-    let draft = Button::new("Draft with Juva")
+    let draft = Button::new("Draft message")
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .on_press(|s: &mut AppState| s.draft_commit())
@@ -163,21 +163,10 @@ pub fn commit_box(s: &AppState, k: &Kit, files: usize) -> El {
 mod tests {
     use super::*;
 
-    fn draft(title: &str, body: &str) -> JuvaDraft {
-        JuvaDraft {
-            kind: domain::JuvaKind::CommitMessage,
+    fn draft(title: &str, body: &str) -> CommitMessageDraft {
+        CommitMessageDraft {
             title: title.into(),
             body: body.into(),
-            context: domain::ChangeContext {
-                branch: None,
-                default_branch: None,
-                dirty: true,
-                ahead: None,
-                behind: None,
-                files: Vec::new(),
-                patch: String::new(),
-                truncated: false,
-            },
         }
     }
 
@@ -199,9 +188,9 @@ mod tests {
     fn a_draft_fills_an_empty_message_once() {
         let workspace = WorkspaceId::new();
         let mut commit = open(workspace);
-        commit.apply_draft(workspace, &draft("Fix the thing", "Because."), false);
+        commit.apply_draft(workspace, Some(&draft("Fix the thing", "Because.")), None);
         assert_eq!(commit.message.text, "Fix the thing\n\nBecause.");
-        commit.apply_draft(workspace, &draft("Other", ""), false);
+        commit.apply_draft(workspace, Some(&draft("Other", "")), None);
         assert_eq!(
             commit.message.text, "Fix the thing\n\nBecause.",
             "drafted once"
@@ -213,10 +202,21 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut commit = open(workspace);
         commit.message = TextEdit::new("my words");
-        commit.apply_draft(workspace, &draft("Juva's words", ""), true);
+        commit.apply_draft(workspace, Some(&draft("The agent's words", "")), None);
         assert_eq!(commit.message.text, "my words");
-        assert!(commit.fell_back);
         assert_eq!(commit.ready_message(), Some("my words".into()));
+    }
+
+    #[test]
+    fn a_failed_draft_keeps_the_message_and_says_why() {
+        let workspace = WorkspaceId::new();
+        let mut commit = open(workspace);
+        commit.message = TextEdit::new("half typed");
+        commit.apply_draft(workspace, None, Some("claude: not logged in"));
+        assert!(!commit.drafting);
+        assert!(commit.draft_refused);
+        assert_eq!(commit.error.as_deref(), Some("claude: not logged in"));
+        assert_eq!(commit.message.text, "half typed");
     }
 
     #[test]

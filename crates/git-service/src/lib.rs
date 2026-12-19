@@ -18,7 +18,8 @@ pub mod worktree;
 
 pub use blob::read_blobs;
 pub use change::{
-    change_context, commit, push, switch_new_branch, ChangeSnapshot, MAX_FILES, MAX_PATCH_BYTES,
+    change_context, commit, push, recent_subjects, switch_new_branch, ChangeSnapshot, MAX_FILES,
+    MAX_PATCH_BYTES,
 };
 pub use command::{
     run_git, run_git_bounded, run_git_network, run_git_prefix, GitError, GitOutput,

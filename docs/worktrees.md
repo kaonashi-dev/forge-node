@@ -144,7 +144,7 @@ Acks **immediately** and reports through `DaemonEvent::RemoteRefsUpdated
 { project_id, remote, updated, error }`. The ack means *started*, not *done*.
 
 Like `CreatePullRequest`, `RefreshPullRequests`, `MergePullRequest` and
-`DraftWithJuva`, fetch uses the ack-on-start, event-on-completion model.
+`DraftCommitMessage`, fetch uses the ack-on-start, event-on-completion model.
 Network work runs on a daemon worker so the initiating request does not wait
 for it.
 

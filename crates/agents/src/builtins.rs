@@ -212,6 +212,7 @@ fn descriptor(
             supports_initial_prompt,
             supports_resume,
             supports_review,
+            supports_commit_message: crate::commit_message::supported(id),
         },
     }
 }

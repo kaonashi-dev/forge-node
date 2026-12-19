@@ -1,4 +1,4 @@
-//! Working-tree diffs and local commits for Juva, plus [`push`].
+//! Working-tree diffs and local commits for the commit dialog, plus [`push`].
 //!
 //! Read paths stay local ([`crate::run_git`]). [`push`] opens a socket, so it goes
 //! through [`crate::run_git_network`] like [`crate::fetch`], and it is never
@@ -9,13 +9,13 @@ use crate::repository::{current_branch, default_branch, status};
 use std::path::Path;
 use std::time::Duration;
 
-/// Soft ceiling for patch text sent over IPC / into a Juva prompt.
+/// Soft ceiling for patch text sent over IPC or into a commit-message prompt.
 pub const MAX_PATCH_BYTES: usize = 48 * 1024;
 
 /// Soft ceiling for how many changed paths are listed.
 pub const MAX_FILES: usize = 200;
 
-/// A change snapshot ready for Juva or the GUI.
+/// A change snapshot ready for a commit-message draft or the GUI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangeSnapshot {
     pub branch: Option<String>,
@@ -67,7 +67,7 @@ pub fn commit(repo: &Path, message: &str) -> Result<String, GitError> {
         });
     }
 
-    // Stage the whole tree. Juva's first cut is "commit what is dirty", not a
+    // Stage the whole tree: the commit dialog commits what is dirty and has no
     // staging UI. `-A` includes deletions and untracked files.
     const ADD: [&str; 2] = ["add", "-A"];
     run_git(Some(repo), &ADD)?.ok(&ADD)?;
@@ -117,6 +117,26 @@ pub fn push(repo: &Path, remote: &str, timeout: Option<Duration>) -> Result<(), 
     Ok(())
 }
 
+/// The subjects of the last `limit` non-merge commits on `HEAD`, newest first;
+/// empty in a repository with no commits.
+///
+/// # Errors
+/// [`GitError`] when git cannot run.
+pub fn recent_subjects(repo: &Path, limit: usize) -> Result<Vec<String>, GitError> {
+    let limit = format!("-n{limit}");
+    let out = run_git(Some(repo), &["log", &limit, "--no-merges", "--format=%s"])?;
+    if !out.success() {
+        return Ok(Vec::new());
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|subject| !subject.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 fn tip_sha(repo: &Path) -> Result<String, GitError> {
     const ARGS: [&str; 2] = ["rev-parse", "HEAD"];
     let out = run_git(Some(repo), &ARGS)?.ok(&ARGS)?;
@@ -145,7 +165,7 @@ fn list_changed_files(repo: &Path) -> Result<Vec<(String, String)>, GitError> {
 }
 
 fn collect_patch(repo: &Path) -> Result<(String, bool), GitError> {
-    // Staged first, then unstaged — Juva should see both. Untracked content is
+    // Staged first, then unstaged, so a draft sees both. Untracked content is
     // summarized by path only (diffing every untracked file is unbounded).
     let mut patch = String::new();
     let mut truncated = false;
@@ -215,6 +235,32 @@ mod tests {
         assert!(snap.dirty);
         assert!(snap.files.iter().any(|(p, _)| p == "a.txt"));
         assert!(snap.patch.contains("two") || snap.patch.contains("a.txt"));
+    }
+
+    #[test]
+    fn recent_subjects_are_newest_first_without_merges_and_empty_when_unborn() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@example.com"]);
+        git(repo, &["config", "user.name", "t"]);
+        assert_eq!(recent_subjects(repo, 5).unwrap(), Vec::<String>::new());
+
+        git(repo, &["commit", "--allow-empty", "-m", "First"]);
+        git(repo, &["switch", "-c", "side"]);
+        git(repo, &["commit", "--allow-empty", "-m", "Side work"]);
+        git(repo, &["switch", "main"]);
+        git(
+            repo,
+            &["commit", "--allow-empty", "-m", "Second\n\nBody text"],
+        );
+        git(repo, &["merge", "--no-ff", "-m", "Merge side", "side"]);
+
+        let subjects = recent_subjects(repo, 2).unwrap();
+        assert_eq!(subjects.len(), 2);
+        assert!(!subjects.iter().any(|s| s.starts_with("Merge")));
+        assert!(!subjects.iter().any(|s| s.contains("Body text")));
+        assert_eq!(recent_subjects(repo, 10).unwrap().len(), 3);
     }
 
     #[test]

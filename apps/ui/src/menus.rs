@@ -170,7 +170,7 @@ pub enum Opener {
 pub enum Act {
     NewTerminal(WorkspaceId),
     NewAgent(WorkspaceId, AgentProviderId, Option<domain::AgentProfileId>),
-    CommitWithJuva(WorkspaceId),
+    DraftCommit(WorkspaceId),
     PreviewPr(WorkspaceId),
     OpenPrWithAgent(WorkspaceId),
     NewWorktree(ProjectId),
@@ -641,11 +641,11 @@ fn checkout_items(s: &AppState, workspace_id: WorkspaceId) -> Vec<Entry> {
     let mut out = launch_items(s, workspace_id);
     out.extend([
         Entry::Rule,
-        Entry::Heading("Juva & Git"),
+        Entry::Heading("Git"),
         item(
-            "Commit with Juva…",
+            "Draft commit message…",
             Glyph::Agent(None),
-            Act::CommitWithJuva(workspace_id),
+            Act::DraftCommit(workspace_id),
         ),
         item(
             "Review",
@@ -1481,7 +1481,7 @@ pub fn run(s: &mut AppState, act: Act, tx: &mut Tx) {
                 s.workbench.show(CenterMode::Session);
             }
         }
-        Act::CommitWithJuva(workspace) => {
+        Act::DraftCommit(workspace) => {
             s.focus_checkout(workspace);
             s.show_panel(Panel::Git);
             s.draft_commit();
@@ -2543,8 +2543,8 @@ mod tests {
                 "—",
                 "Claude Code",
                 "—",
-                "# Juva & Git",
-                "Commit with Juva…",
+                "# Git",
+                "Draft commit message…",
                 "Review",
                 "Preview PR",
                 "Open PR with agent…",
@@ -2594,8 +2594,8 @@ mod tests {
                 "claude",
                 "opencode (off)",
                 "—",
-                "# Juva & Git",
-                "Commit with Juva…",
+                "# Git",
+                "Draft commit message…",
                 "Review",
                 "Preview PR",
                 "Open PR with agent…",
