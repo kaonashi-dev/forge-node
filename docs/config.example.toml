@@ -170,16 +170,15 @@ initialize_timeout_secs = 120
 #   [lsp.languages.ruby]
 #   servers = ["ruby-lsp"]
 
-[juva]
-# Where Juva gets its prose. Off by default, and it stays useful off: every
-# draft falls back to the deterministic local one, so a missing key or a hung
-# endpoint costs the wording and never the answer.
-enabled = false
-endpoint = ""                   # an OpenAI-compatible chat-completions URL
-model = ""                      # the model to ask for
-api_key_env = ""                # NAME of the env var holding the key. The key
-                                # itself is never stored here or in the database.
-timeout_secs = 0                # 0 = the built-in 30 s budget
+[commit_message]
+# "Draft message" in the commit dialog: one non-interactive run of an installed
+# agent CLI at low effort, under your own login. A failure shows its reason and
+# drafts nothing.
+provider = "claude"             # claude | opencode
+model = ""                      # empty: Claude Haiku 5.5, or the model OpenCode
+                                # last used; OpenCode may name a variant
+                                # (provider/model#variant)
+timeout_secs = 0                # 0 = the built-in 60 s budget
 
 [review]
 # Forge Review's reviewer: a read-only agent session. Only a provider that

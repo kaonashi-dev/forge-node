@@ -447,7 +447,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "ureq",
  "uuid",
 ]
 

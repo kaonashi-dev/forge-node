@@ -7,7 +7,7 @@
 //! bounds the wait so a hung probe can never block the caller.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -155,52 +155,114 @@ pub fn run_to_completion(
 
 /// Spawn `program` with `args`, capturing stdout+stderr, and wait at most
 /// `timeout_ms`. On timeout the child is killed and reaped.
-///
-/// stdout and stderr are drained on separate threads so a program that fills
-/// one pipe while we block on the other cannot deadlock. The child stays in
-/// this thread throughout so it can be killed on timeout; a notifier thread
-/// reports completion through an mpsc channel and `recv_timeout` bounds the
-/// wait.
 fn run_args(
     program: &Path,
     args: &[String],
     timeout_ms: u64,
     env: &ResolvedEnvironment,
 ) -> ProbeOutcome {
-    let mut cmd = command_for(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    let run = BoundedRun {
+        program,
+        args,
+        env,
+        cwd: None,
+        input: None,
+        timeout: Duration::from_millis(timeout_ms),
+        cap: MAX_PROBE_OUTPUT,
+    };
+    match run_bounded(run) {
+        RunOutcome::Exited {
+            status,
+            stdout,
+            stderr,
+        } if status.success() => ProbeOutcome::Completed { stdout, stderr },
+        RunOutcome::Exited { status, .. } => ProbeOutcome::Failed(std::io::Error::other(format!(
+            "version probe exited with {status}"
+        ))),
+        RunOutcome::TimedOut => ProbeOutcome::TimedOut,
+        RunOutcome::Failed(error) => ProbeOutcome::Failed(error),
+    }
+}
+
+/// One run of a program under the resolved login environment.
+pub(crate) struct BoundedRun<'a> {
+    pub program: &'a Path,
+    pub args: &'a [String],
+    pub env: &'a ResolvedEnvironment,
+    pub cwd: Option<&'a Path>,
+    /// Written to stdin and then closed; `None` gives the child no stdin.
+    pub input: Option<Vec<u8>>,
+    pub timeout: Duration,
+    /// Per-stream byte cap; what passes it is dropped, not buffered.
+    pub cap: usize,
+}
+
+pub(crate) enum RunOutcome {
+    Exited {
+        status: std::process::ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+    Failed(std::io::Error),
+}
+
+/// Run a program to completion or its deadline, then kill its whole group.
+///
+/// stdout and stderr are drained on separate threads so a program that fills
+/// one pipe while we block on the other cannot deadlock, and stdin is written
+/// on its own thread for the same reason. The child stays in this thread
+/// throughout so it can be killed on timeout; a notifier thread reports
+/// completion through an mpsc channel and `recv_timeout` bounds the wait.
+pub(crate) fn run_bounded(run: BoundedRun<'_>) -> RunOutcome {
+    let mut cmd = command_for(run.program);
+    cmd.args(run.args)
+        .stdin(if run.input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(cwd) = run.cwd {
+        cmd.current_dir(cwd);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
 
-    // The probe runs under the resolved login environment, not the
-    // daemon's own environment.
+    // The run uses the resolved login environment, not the daemon's own.
     cmd.env_clear();
-    for (key, value) in &env.vars {
+    for (key, value) in &run.env.vars {
         cmd.env(key, value);
     }
     // Ensure a sane PATH even if the resolved environment lacks one, so the
-    // probed binary can still find any helpers it shells out to.
-    if !env.vars.iter().any(|(k, _)| k == "PATH") {
-        if let Ok(joined) = std::env::join_paths(env.path_entries.iter()) {
+    // program can still find any helpers it shells out to.
+    if !run.env.vars.iter().any(|(k, _)| k == "PATH") {
+        if let Ok(joined) = std::env::join_paths(run.env.path_entries.iter()) {
             cmd.env("PATH", joined);
         }
     }
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) => return ProbeOutcome::Failed(err),
+        Err(err) => return RunOutcome::Failed(err),
     };
 
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), run.input) {
+        // A child that exits without reading closes the pipe; the write then
+        // fails and the thread ends, as it does when a timeout kills the group.
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let cap = run.cap;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_handle = thread::spawn(move || read_all(stdout));
-    let err_handle = thread::spawn(move || read_all(stderr));
+    let out_handle = thread::spawn(move || read_all(stdout, cap));
+    let err_handle = thread::spawn(move || read_all(stderr, cap));
 
     // A notifier thread joins both readers and reports completion; both pipes
     // closing means the process has finished (or is finishing).
@@ -211,33 +273,31 @@ fn run_args(
         let _ = tx.send((out, err));
     });
 
-    let timeout = Duration::from_millis(timeout_ms);
-    let deadline = Instant::now() + timeout;
-    match rx.recv_timeout(timeout) {
+    let deadline = Instant::now() + run.timeout;
+    match rx.recv_timeout(run.timeout) {
         // Closed pipes do not prove an exit: a program can close both and
         // keep running, so the wait is bounded by the same deadline.
         Ok((stdout, stderr)) => match wait_until(&mut child, deadline) {
-            Some(Ok(status)) if status.success() => ProbeOutcome::Completed { stdout, stderr },
-            Some(Ok(status)) => ProbeOutcome::Failed(std::io::Error::other(format!(
-                "version probe exited with {status}"
-            ))),
-            Some(Err(error)) => ProbeOutcome::Failed(error),
+            Some(Ok(status)) => RunOutcome::Exited {
+                status,
+                stdout,
+                stderr,
+            },
+            Some(Err(error)) => RunOutcome::Failed(error),
             None => {
                 kill_grouped_child(child);
-                ProbeOutcome::TimedOut
+                RunOutcome::TimedOut
             }
         },
         Err(RecvTimeoutError::Timeout) => {
-            // A hung probe: killing the group closes the pipes so the reader
+            // A hung program: killing the group closes the pipes so the reader
             // and notifier threads unwind on their own.
             kill_grouped_child(child);
-            ProbeOutcome::TimedOut
+            RunOutcome::TimedOut
         }
         Err(RecvTimeoutError::Disconnected) => {
             kill_grouped_child(child);
-            ProbeOutcome::Failed(std::io::Error::other(
-                "version probe reader thread disconnected",
-            ))
+            RunOutcome::Failed(std::io::Error::other("reader thread disconnected"))
         }
     }
 }
@@ -358,14 +418,13 @@ fn wait_until(
 
 /// Read a captured pipe into a buffer, tolerating read errors.
 ///
-/// Capped at [`MAX_PROBE_OUTPUT`]: the probed program is whatever happens to sit
-/// on `PATH` under a candidate name, and a misidentified binary that streams
-/// would otherwise grow this buffer without bound inside the daemon. Only the
-/// first non-empty line is ever used, so the cap costs nothing.
-fn read_all(stream: Option<impl Read>) -> Vec<u8> {
+/// Capped at `cap`: the program is whatever happens to sit on `PATH` under a
+/// candidate name, and a misidentified binary that streams would otherwise grow
+/// this buffer without bound inside the daemon. Past the cap the pipe is closed.
+fn read_all(stream: Option<impl Read>, cap: usize) -> Vec<u8> {
     let mut buf = Vec::new();
     if let Some(stream) = stream {
-        let _ = stream.take(MAX_PROBE_OUTPUT as u64).read_to_end(&mut buf);
+        let _ = stream.take(cap as u64).read_to_end(&mut buf);
     }
     buf
 }

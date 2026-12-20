@@ -66,7 +66,7 @@ without an editor; code opens in an editor session. Writes (new file/folder,
 rename, duplicate, move, delete) go through the daemon (`fs-service`), never
 `std::fs` in the UI (ADR-012).
 
-Changes is a fused workspace diff; the Git panel adds commit (with Juva), fetch,
+Changes is a fused workspace diff; the Git panel adds commit (with an agent-drafted message), fetch,
 stopped rebase/merge/cherry-pick actions and branch compare. A session's own
 changes are read separately (`GetSessionChanges`). Pull requests are a cached
 read of the daemon's last refresh, narrowed to the focused checkout's project

@@ -105,7 +105,7 @@ pub(crate) struct Inner {
     fetching: HashSet<ProjectId>,
     /// Coalesces `CreatePullRequest` per workspace (push + `gh`).
     pub(crate) pr_opening: HashSet<WorkspaceId>,
-    /// Workspaces with a Juva draft in flight, coalesced like `pr_opening`.
+    /// Workspaces with a commit-message draft in flight, coalesced like `pr_opening`.
     drafting: HashSet<WorkspaceId>,
     /// Background "Open PR" agents and the draft each has handed over, once
     /// it has; `submit_pull_request_draft` fills the slot instead of
@@ -1222,9 +1222,7 @@ impl Daemon {
                 kind,
                 limit,
             } => self.search_files(workspace_id, &query, kind, limit),
-            Request::DraftWithJuva { workspace_id, kind } => {
-                self.draft_with_juva(workspace_id, kind)
-            }
+            Request::DraftCommitMessage { workspace_id } => self.draft_commit_message(workspace_id),
             Request::GetRebaseState { workspace_id } => self.get_rebase_state(workspace_id),
             Request::ContinueRebase { workspace_id } => self.continue_rebase(workspace_id),
             Request::AbortRebase { workspace_id } => self.abort_rebase(workspace_id),
@@ -1658,6 +1656,13 @@ impl Daemon {
         self.ensure_env();
         let mut inner = self.lock();
         self.resolved_env(&mut inner).path_entries
+    }
+
+    /// The login-shell environment a launched process gets, captured off the core lock first.
+    pub(crate) fn launch_environment(&self) -> ResolvedEnvironment {
+        self.ensure_env();
+        let mut inner = self.lock();
+        self.resolved_env(&mut inner)
     }
 
     pub(crate) fn forge_paths(&self) -> &client::ForgePaths {
@@ -2749,7 +2754,7 @@ impl Daemon {
     fn get_change_context(&self, workspace_id: WorkspaceId) -> Result<Response, ProtocolError> {
         let path = self.workspace_path(workspace_id)?;
         let snap = git_service::change_context(&path).map_err(git_err)?;
-        let context = crate::juva::context_from_snapshot(snap);
+        let context = crate::commit_message::context_from_snapshot(snap);
         Ok(Response::ChangeContext(context))
     }
 
@@ -3463,40 +3468,45 @@ impl Daemon {
         }))
     }
 
-    /// Acks when the draft *starts*; the text arrives as `JuvaDraftReady`.
+    /// Acks when the draft *starts*; the text or the failure arrives as
+    /// `CommitMessageDrafted`, coalesced per workspace like `FetchRemote`.
     ///
-    /// The `[juva]` endpoint opens a socket, which puts this on the same path
-    /// as `FetchRemote` and `CreatePullRequest`: ack early, report through an
-    /// event, and coalesce per workspace rather than queue. The change context
-    /// is still read synchronously first, because a clean tree has to refuse
-    /// the commit-message draft with an error the caller can act on rather
-    /// than with an event carrying an empty message.
-    fn draft_with_juva(
+    /// The change context is read synchronously first, because a clean tree
+    /// has to refuse the draft with an error the caller can act on rather than
+    /// with an event; so is a provider that cannot draft at all.
+    fn draft_commit_message(
         self: &Arc<Self>,
         workspace_id: WorkspaceId,
-        kind: domain::JuvaKind,
     ) -> Result<Response, ProtocolError> {
         let path = self.workspace_path(workspace_id)?;
         let snap = git_service::change_context(&path).map_err(git_err)?;
-        let context = crate::juva::context_from_snapshot(snap);
-        if kind == domain::JuvaKind::CommitMessage && !context.dirty {
+        let context = crate::commit_message::context_from_snapshot(snap);
+        if !context.dirty {
             return Err(ProtocolError::new(
                 ErrorCode::InvalidRequest,
                 "nothing to commit: working tree is clean",
             ));
         }
-
-        // Nothing to coalesce and nothing to spawn when the endpoint is off:
-        // the local draft is immediate, so it goes out as the event a caller
-        // is already listening for rather than down a second path.
-        if self.config().juva.api_key().is_none() {
-            let draft = crate::juva::draft(kind, &context);
-            self.registry.broadcast_domain(DaemonEvent::JuvaDraftReady {
-                workspace_id,
-                draft,
-                fell_back: false,
-            });
-            return Ok(Response::Ack);
+        let config = self.config().commit_message.clone();
+        let provider = AgentProviderId::new(config.provider.trim());
+        let can_draft = self
+            .lock()
+            .agents
+            .descriptor(&provider)
+            .map(|descriptor| descriptor.capabilities.supports_commit_message);
+        match can_draft {
+            Some(true) => {}
+            Some(false) => {
+                return Err(ProtocolError::invalid_request(format!(
+                    "`{provider}` cannot draft commit messages; choose another \
+                     [commit_message] provider"
+                )))
+            }
+            None => {
+                return Err(ProtocolError::invalid_request(format!(
+                    "unknown [commit_message] provider `{provider}`"
+                )))
+            }
         }
 
         {
@@ -3505,37 +3515,46 @@ impl Daemon {
                 return Ok(Response::Ack);
             }
         }
-
-        let daemon = Arc::clone(self);
+        let guard = DraftingGuard {
+            daemon: Arc::clone(self),
+            workspace_id,
+        };
         std::thread::Builder::new()
-            .name("forge-juva".into())
+            .name("forge-commit-message".into())
             .spawn(move || {
-                let _guard = DraftingGuard {
-                    daemon: Arc::clone(&daemon),
-                    workspace_id,
+                let daemon = Arc::clone(&guard.daemon);
+                let result = daemon
+                    .verified_agent_executable(&provider)
+                    .map_err(|error| error.message)
+                    .and_then(|program| {
+                        let drafter = crate::commit_message::Drafter {
+                            provider: provider.to_string(),
+                            program,
+                            env: daemon.launch_environment(),
+                            config,
+                        };
+                        drafter.draft(&path, &context)
+                    });
+                // Released before the broadcast, so a client that asks again on
+                // the event is not coalesced into the run that just ended.
+                drop(guard);
+                let (draft, error) = match result {
+                    Ok(draft) => (Some(draft), None),
+                    Err(error) => (None, Some(error)),
                 };
-                let local = crate::juva::draft(kind, &context);
-                let draft = crate::juva::draft_remote(
-                    &crate::juva::UreqJuva,
-                    &daemon.config().juva,
-                    kind,
-                    &context,
-                );
-                let fell_back = draft == local;
                 daemon
                     .registry
-                    .broadcast_domain(DaemonEvent::JuvaDraftReady {
+                    .broadcast_domain(DaemonEvent::CommitMessageDrafted {
                         workspace_id,
                         draft,
-                        fell_back,
+                        error,
                     });
             })
             .map_err(|e| {
-                // A worker that never started must not latch the flag: the
-                // guard only runs inside the thread.
-                let mut inner = self.lock();
-                inner.drafting.remove(&workspace_id);
-                ProtocolError::new(ErrorCode::IoError, format!("cannot start juva: {e}"))
+                ProtocolError::new(
+                    ErrorCode::IoError,
+                    format!("cannot start the commit-message draft: {e}"),
+                )
             })?;
         Ok(Response::Ack)
     }
@@ -8470,7 +8489,7 @@ impl Drop for RemovingGuard {
     }
 }
 
-/// Releases a workspace's Juva flag however the worker ends, for the reason
+/// Releases a workspace's commit-message flag however the worker ends, for the reason
 /// [`ProvisioningGuard`] exists: a panic under a recovered lock would otherwise
 /// leave that workspace unable to draft until the daemon restarted.
 struct DraftingGuard {

@@ -30,7 +30,7 @@ fn category(key: &str) -> &'static str {
         "terminal" | "sessions" => "Terminal & sessions",
         "worktrees" => "Worktrees",
         "git" | "github" => "Git & GitHub",
-        "juva" => "Juva",
+        "commit_message" => "Commit messages",
         "review" => "Review",
         "pull_requests" => "Pull requests",
         "editor" => "Editor",
@@ -323,7 +323,6 @@ fn label(key: &str) -> String {
         "sessions.long_running_warn_after_secs" => "Warn after session age (seconds)",
         "github.include_all_repos" => "Include all repositories",
         "github.refresh_secs" => "Refresh pull requests (seconds)",
-        "juva.api_key_env" => "API key environment variable",
         "review.kb_enabled" => "Use the knowledge base",
         "review.cross_repo_enabled" => "Cross-repository reviews",
         "orchestration.mcp" => "Enable MCP tools",
@@ -363,7 +362,9 @@ fn control(s: &AppState, k: &Kit, layer: &mut Vec<El>, field: &Field) -> El {
             "sessions.idle_warn_after_secs" | "sessions.long_running_warn_after_secs" => {
                 Some("0 turns off this warning.")
             }
-            "juva.api_key_env" => Some("Enter the variable name, never the key itself."),
+            "commit_message.model" => {
+                Some("Empty: Claude Haiku 5.5, or the model OpenCode last used, at low effort.")
+            }
             "github.refresh_secs" => Some("0 turns off automatic refresh."),
             "github.include_all_repos" => {
                 Some("Include your pull requests outside Forge projects.")
@@ -390,6 +391,16 @@ fn control(s: &AppState, k: &Kit, layer: &mut Vec<El>, field: &Field) -> El {
                 .iter()
                 .flat_map(|store| &store.providers)
                 .filter(|p| p.descriptor.structured_review.is_some())
+                .map(|p| p.descriptor.id.as_str())
+                .collect();
+            &providers
+        }
+        "commit_message.provider" => {
+            providers = s
+                .store
+                .iter()
+                .flat_map(|store| &store.providers)
+                .filter(|p| p.descriptor.capabilities.supports_commit_message)
                 .map(|p| p.descriptor.id.as_str())
                 .collect();
             &providers

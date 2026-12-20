@@ -11,9 +11,9 @@ use domain::orchestration::{BoardEntry, RunView};
 use domain::{
     ActionSuggestion, AgentDescriptor, AgentProfile, AttemptId, BranchCompare, BranchRef,
     ChangeContext, ContextEnvelope, ContextId, DetectionResult, DiffFile, ExternalAgentSession,
-    ExternalSessionEntry, ExternalTranscript, FileContents, FileTree, ImageContents, JuvaDraft,
-    Project, ProjectAction, ProjectGroup, ProjectId, ProviderUsage, PullRequestState, RebaseState,
-    Remote, RepoActionsFile, RunId, ScrollbackRows, SearchResults, Session, SessionChanges,
+    ExternalSessionEntry, ExternalTranscript, FileContents, FileTree, ImageContents, Project,
+    ProjectAction, ProjectGroup, ProjectId, ProviderUsage, PullRequestState, RebaseState, Remote,
+    RepoActionsFile, RunId, ScrollbackRows, SearchResults, Session, SessionChanges,
     SessionConversation, SessionId, SessionTranscript, ShareAction, ShareCandidate, ShareRule,
     ShareStatusEntry, TaskId, TerminalId, TerminalSnapshot, UsageAnalytics, Workspace,
     WorkspaceDiff, WorkspaceId, WorktreeIgnore,
@@ -232,9 +232,6 @@ pub enum Response {
     ProviderUsage(Vec<ProviderUsage>),
     /// Working-tree change context, answering `GetChangeContext`.
     ChangeContext(ChangeContext),
-    /// Juva draft text. `DraftWithJuva` answers `Ack` and delivers the draft as
-    /// `DaemonEvent::JuvaDraftReady`; nothing constructs this variant.
-    JuvaDraft(JuvaDraft),
     /// One checkout's uncommitted changes, answering `GetWorkspaceDiff`.
     WorkspaceDiff(WorkspaceDiff),
     /// One session's changes since its baseline, answering

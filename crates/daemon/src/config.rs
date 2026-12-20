@@ -13,7 +13,7 @@ pub struct Config {
     pub worktrees: WorktreesConfig,
     pub git: GitConfig,
     pub github: GithubConfig,
-    pub juva: JuvaConfig,
+    pub commit_message: CommitMessageConfig,
     pub review: ReviewConfig,
     pub pull_requests: PullRequestsConfig,
     pub editor: EditorConfig,
@@ -321,28 +321,29 @@ pub enum EditorSurface {
     Dom,
 }
 
-/// Where Juva gets its prose, when it gets any.
-///
-/// Off by default and it stays useful off: every consumer falls back to the
-/// module's own deterministic draft, so a missing key or a hung endpoint costs
-/// the wording and never the answer.
-///
-/// The key is read from the environment variable named here and is **never**
-/// stored in the config file or the database — the file is world-readable in
-/// every sense that matters, and a key in a backup is a key in a backup.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// How the commit dialog drafts a message: one non-interactive run of an
+/// installed agent CLI, at low effort. A provider must declare
+/// `supports_commit_message`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct JuvaConfig {
-    /// Whether to call the endpoint at all.
-    pub enabled: bool,
-    /// An OpenAI-compatible chat-completions URL.
-    pub endpoint: String,
-    /// The model to ask for.
+pub struct CommitMessageConfig {
+    /// `claude` or `opencode`.
+    pub provider: String,
+    /// Empty: Claude Haiku, or the model OpenCode last switched to. An
+    /// OpenCode model may name its variant (`provider/model#variant`).
     pub model: String,
-    /// Name of the environment variable holding the API key.
-    pub api_key_env: String,
-    /// Wall-clock budget for one call. `0` uses the built-in default.
+    /// Wall-clock budget for one draft. `0` uses the built-in default.
     pub timeout_secs: u64,
+}
+
+impl Default for CommitMessageConfig {
+    fn default() -> Self {
+        Self {
+            provider: "claude".to_owned(),
+            model: String::new(),
+            timeout_secs: 0,
+        }
+    }
 }
 
 /// Forge Review's reviewer. `provider` must declare structured review; a run
@@ -615,26 +616,12 @@ impl GithubConfig {
     }
 }
 
-impl JuvaConfig {
-    /// The key, or `None` when Juva is off, unconfigured, or the variable is
-    /// unset. Callers treat every `None` the same way: draft locally.
-    #[must_use]
-    pub fn api_key(&self) -> Option<String> {
-        if !self.enabled || self.endpoint.trim().is_empty() || self.model.trim().is_empty() {
-            return None;
-        }
-        let var = self.api_key_env.trim();
-        if var.is_empty() {
-            return None;
-        }
-        std::env::var(var).ok().filter(|key| !key.trim().is_empty())
-    }
-
-    /// The per-call budget, never zero: a zero would abort every request.
+impl CommitMessageConfig {
+    /// The per-draft budget, never zero: a zero would abort every run.
     #[must_use]
     pub fn timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(if self.timeout_secs == 0 {
-            30
+            60
         } else {
             self.timeout_secs
         })
