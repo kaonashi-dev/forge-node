@@ -346,11 +346,56 @@ impl Default for CommitMessageConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouterVariant {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouterConfig {
+    pub enabled: bool,
+    pub model: String,
+    pub effort: String,
+    pub timeout_secs: u64,
+    pub variant: Option<String>,
+    pub variants: std::collections::BTreeMap<String, RouterVariant>,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: agents::review_router::DEFAULT_MODEL.into(),
+            effort: "low".into(),
+            timeout_secs: 10,
+            variant: None,
+            variants: Default::default(),
+        }
+    }
+}
+
+impl RouterConfig {
+    pub(crate) fn selection(&self, provider: &str) -> Option<(&str, &str)> {
+        let variant = match self.variant.as_ref() {
+            Some(name) => self.variants.get(name)?,
+            None => match self.variants.get(provider) {
+                Some(variant) => variant,
+                None => return Some((&self.model, &self.effort)),
+            },
+        };
+        (variant.provider == provider).then_some((&variant.model, &variant.effort))
+    }
+}
+
 /// Forge Review's reviewer. `provider` must declare structured review; a run
 /// that has not answered within `timeout_secs` fails and its session is stopped.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewConfig {
+    pub router: RouterConfig,
     pub provider: String,
     pub timeout_secs: u64,
     /// `None` passes no flag, so the provider's own default applies.
@@ -364,6 +409,9 @@ pub struct ReviewConfig {
     /// Agents per review, each hunting one hypothesis; `1` is the single
     /// reviewer. Clamped to `1..=8`; a run may ask for another size.
     pub reviewers: u8,
+    pub adaptive_swarm: bool,
+    pub specialist_model: Option<String>,
+    pub verify_findings: bool,
     /// Review workers alive daemon-wide, a superseded one included.
     pub max_parallel_reviews: usize,
     /// The project knowledge base in `standard` and `deep` packs.
@@ -392,6 +440,7 @@ impl ReviewConfig {
 impl Default for ReviewConfig {
     fn default() -> Self {
         Self {
+            router: RouterConfig::default(),
             provider: "claude".to_owned(),
             timeout_secs: 900,
             model: None,
@@ -399,6 +448,9 @@ impl Default for ReviewConfig {
             instructions: String::new(),
             skills: Vec::new(),
             reviewers: 3,
+            adaptive_swarm: false,
+            specialist_model: None,
+            verify_findings: false,
             max_parallel_reviews: 2,
             kb_enabled: true,
             cross_repo_enabled: false,
@@ -965,6 +1017,34 @@ mod tests {
         // Every value in the example is meant to be a default, so parsing it
         // has to be indistinguishable from parsing nothing at all.
         assert_eq!(parsed, Config::default());
+    }
+
+    #[test]
+    fn router_variants_never_switch_review_providers() {
+        let mut config: Config = toml::from_str(
+            r#"
+            [review.router.variants.opencode]
+            provider = "opencode"
+            model = "openai/gpt-6.3-astra"
+            effort = "low"
+        "#,
+        )
+        .unwrap();
+        let router = &mut config.review.router;
+        assert!(router.enabled);
+        assert_eq!(router.timeout_secs, 10);
+        assert_eq!(
+            router.selection("opencode"),
+            Some(("openai/gpt-6.3-astra", "low"))
+        );
+        assert_eq!(
+            router.selection("claude"),
+            Some(("claude-haiku-5-5", "low"))
+        );
+        router.variant = Some("opencode".into());
+        assert_eq!(router.selection("claude"), None);
+        router.variant = Some("missing".into());
+        assert_eq!(router.selection("opencode"), None);
     }
 
     #[test]

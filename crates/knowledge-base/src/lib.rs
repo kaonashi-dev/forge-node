@@ -13,7 +13,8 @@ pub const PATTERNS: &str = "patterns.json";
 pub const LEARNED_RULES: &str = "learned-rules.md";
 pub const FALSE_POSITIVES: &str = "false-positives.json";
 /// The two files a person or the daemon may write.
-pub const STORED: [&str; 2] = [ARCHITECTURE, PATTERNS];
+pub const CONTEXT: &str = "context.md";
+pub const STORED: [&str; 3] = [ARCHITECTURE, PATTERNS, CONTEXT];
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_PROJECT_BYTES: usize = 1024 * 1024;
 pub const MAX_AGE_DAYS: i64 = 90;
@@ -276,6 +277,9 @@ pub fn export(files: &[domain::KbFile]) -> String {
 /// # Errors
 /// A file that is not stored, or over its cap or the project's.
 pub fn check_write(file: &str, content: &str, others: usize) -> Result<(), String> {
+    if file == CONTEXT && content.len() > 8192 {
+        return Err("context.md is over 8 KiB".into());
+    }
     if !STORED.contains(&file) {
         return Err(format!(
             "{file} is derived from feedback and cannot be written; only {} can",
@@ -294,6 +298,28 @@ pub fn check_write(file: &str, content: &str, others: usize) -> Result<(), Strin
     Ok(())
 }
 
+#[must_use]
+pub fn relevant_patterns(paths: &[String], patterns: &[String], budget: usize) -> String {
+    let terms: BTreeSet<_> = paths
+        .iter()
+        .flat_map(|path| path.split(|c: char| !c.is_alphanumeric()))
+        .filter(|word| word.len() >= 4 && !matches!(*word, "crates" | "tests" | "index" | "main"))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut result = String::new();
+    for pattern in patterns.iter().rev() {
+        if result.len() + pattern.len() < budget
+            && pattern
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| terms.contains(&word.to_ascii_lowercase()))
+        {
+            result.push_str(pattern);
+            result.push('\n');
+        }
+    }
+    result
+}
+
 fn clip(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -303,6 +329,18 @@ fn clip(text: &str, max: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+#[test]
+fn historical_patterns_follow_modules_and_respect_the_budget() {
+    let paths = vec!["src/billing/refund.rs".to_owned()];
+    let patterns = vec![
+        "Other services".into(),
+        "Billing reconciliation".into(),
+        "refund once".into(),
+    ];
+    assert_eq!(relevant_patterns(&paths, &patterns, 12), "refund once\n");
+    assert!(!relevant_patterns(&paths, &patterns, 100).contains("Other"));
 }
 
 #[cfg(test)]

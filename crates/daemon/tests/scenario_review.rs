@@ -1335,11 +1335,13 @@ struct Report {
     findings: Vec<domain::Finding>,
     resolved: Vec<domain::Finding>,
     previous: Option<ReviewId>,
+    late: Option<u32>,
 }
 
 fn report(client: &client::Client, review_id: ReviewId) -> Report {
     match client.request(Request::GetReview { review_id }) {
         Ok(Response::Review {
+            run,
             findings,
             resolved,
             previous,
@@ -1348,6 +1350,7 @@ fn report(client: &client::Client, review_id: ReviewId) -> Report {
             findings,
             resolved,
             previous,
+            late: run.coverage.late,
         },
         other => panic!("expected Review, got {other:?}"),
     }
@@ -1415,6 +1418,12 @@ fn lineage_marks_new_persisting_and_resolved() {
     assert_eq!(lineage_of(&two, "security"), domain::Lineage::New);
     let resolved: Vec<&str> = two.resolved.iter().map(|f| f.category.as_str()).collect();
     assert_eq!(resolved, ["logic"]);
+    assert_eq!(one.late, None, "nothing to compare the first run with");
+    assert_eq!(
+        two.late,
+        Some(1),
+        "the security finding sits on a line the first run reviewed unchanged"
+    );
 
     git(repo.path(), &["checkout", "-qb", "feature"]);
     install_reviewer(&harness, &answer(&[b]), Reviewer::Answers);
@@ -2906,6 +2915,7 @@ fn install_reviewers(harness: &common::Harness, answers: &[(&str, Option<String>
     let script = format!(
         "#!/bin/sh\n\
          if [ \"$1\" = --version ]; then echo '2.1.0 (Claude Code)'; exit 0; fi\n\
+         if [ \"$1\" = -p ]; then /bin/cat > {router_input}; /bin/cat {router_answer}; exit $?; fi\n\
          id=''\n\
          prev=''\n\
          for a in \"$@\"; do [ \"$prev\" = --session-id ] && id=$a; prev=$a; done\n\
@@ -2915,6 +2925,8 @@ fn install_reviewers(harness: &common::Harness, answers: &[(&str, Option<String>
          printf '%s\\n' \"$*\" >> {log}\n\
          case \"$*\" in\n{cases}esac\n\
          exec /bin/cat\n",
+        router_input = common::sh_quote(&harness.root().join("router-input").to_string_lossy()),
+        router_answer = common::sh_quote(&harness.root().join("router-answer").to_string_lossy()),
         log = common::sh_quote(&harness.root().join("invocations").to_string_lossy()),
     );
     common::write_executable(harness.bin(), "claude", &script);
@@ -2955,6 +2967,85 @@ fn reviewer_sessions(client: &client::Client) -> Vec<domain::Session> {
                 .is_some_and(|title| title.starts_with("Forge Review · "))
         })
         .collect()
+}
+
+#[test]
+fn a_project_brief_and_selected_spec_reach_the_review_as_data() {
+    let harness = common::Harness::new();
+    install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
+    let repo = seeded_repo();
+    std::fs::write(
+        repo.path().join("spec.md"),
+        "Multiply the unit price by quantity.",
+    )
+    .unwrap();
+    let daemon = boot(&harness);
+    let client = daemon.connect("scenario-review");
+    let workspace = workspace_at(&client, repo.path());
+    client
+        .request(Request::UpdateKbEntry {
+            workspace_id: workspace,
+            file: "context.md".into(),
+            content: "Service: catalog".into(),
+        })
+        .unwrap();
+    assert_eq!(config(&client, workspace).context, "Service: catalog");
+    let events = client.events();
+    let id = client
+        .start_review(
+            ReviewTarget::Workspace {
+                workspace_id: workspace,
+                base: None,
+            },
+            None,
+            None,
+            None,
+            None,
+            None,
+            domain::AgentLaunchOptions::default(),
+            domain::ReviewerOptions {
+                reference: Some("spec.md".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    let pack = std::fs::read_to_string(harness.root().join("pack.md")).unwrap();
+    assert!(pack.contains("Service: catalog"));
+    assert!(pack.contains("Selected reference (spec.md):\nMultiply the unit price by quantity."));
+}
+
+#[test]
+fn quick_adaptive_review_rechecks_a_blocker_in_a_new_session() {
+    let harness = common::Harness::new();
+    let answer = v2_answer("Correctness", &[finding(2, "P1", "logic", "price + qty")]);
+    install_reviewer(&harness, &answer, Reviewer::AnswersAndExits);
+    let repo = seeded_repo();
+    let daemon = harness.boot_with(|c| {
+        c.review.adaptive_swarm = true;
+        c.review.verify_findings = true;
+    });
+    let client = daemon.connect("scenario-review");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "claude" && p.detection.status.is_installed())
+    });
+    let workspace = workspace_at(&client, repo.path());
+    let events = client.events();
+    let id = start(&client, workspace, None).unwrap();
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    assert_eq!(done.reviewers, 1);
+    assert!(
+        done.coverage
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Independently confirmed:")),
+        "{:?}",
+        done.coverage.notes
+    );
 }
 
 #[test]
@@ -3108,6 +3199,7 @@ fn a_silent_agent_is_uncovered_and_all_silent_reviewers_fail() {
         effort: None,
         profile_id: None,
         reviewers: domain::ReviewerOptions {
+            reference: None,
             count: None,
             hypotheses,
         },
@@ -4083,6 +4175,7 @@ fn a_fix_loop_reviews_again_with_the_first_runs_preset_instructions_and_reviewer
         effort: Some("low".into()),
         profile_id: None,
         reviewers: domain::ReviewerOptions {
+            reference: None,
             count: None,
             hypotheses: vec![
                 domain::Hypothesis::AuthBypass,
@@ -4274,6 +4367,51 @@ fn every_reviewer_restarts_read_only_after_the_daemon_restarts() {
 }
 
 #[test]
+fn router_selects_a_specialist_from_intent_without_a_diff_signal() {
+    let harness = common::Harness::new();
+    let chosen = ["IntentGap", "Correctness", "Idempotency"];
+    let answers: Vec<_> = chosen
+        .iter()
+        .map(|h| (*h, Some(v2_answer(h, &[]))))
+        .collect();
+    install_reviewers(&harness, &answers);
+    let text = serde_json::json!({"hypotheses":[{"name":"Idempotency", "files":[0], "reason":"Check replay after timeout"}]});
+    let response = serde_json::json!({"type":"result", "result":text.to_string()});
+    std::fs::write(harness.root().join("router-answer"), response.to_string()).unwrap();
+    let repo = seeded_repo();
+    git(repo.path(), &["checkout", "-qb", "delivery"]);
+    git(repo.path(), &["add", "."]);
+    git(
+        repo.path(),
+        &["commit", "-qm", "Retry orders after a timeout"],
+    );
+    let daemon = harness.boot();
+    let client = daemon.connect("scenario-review");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "claude" && p.detection.status.is_installed())
+    });
+    let workspace = workspace_at(&client, repo.path());
+    let events = client.events();
+    let id = start(&client, workspace, None).unwrap();
+    assert!(common::poll_until(common::DEADLINE, || chosen
+        .iter()
+        .all(|h| harness.root().join(format!("started-{h}")).exists())));
+    for agent in reviewer_sessions(&client) {
+        report_idle(&client, agent.id);
+    }
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        done.coverage.hypotheses[2].reason,
+        "router: Check replay after timeout"
+    );
+    let input = std::fs::read_to_string(harness.root().join("router-input")).unwrap();
+    assert!(input.contains("Retry orders after a timeout"));
+}
+
+#[test]
 fn the_diffs_signals_choose_the_reviewers_and_the_instructions_scope_reaches_them() {
     let harness = common::Harness::new();
     let chosen = ["Correctness", "LifecycleCancelRetry", "BrokenContract"];
@@ -4455,6 +4593,7 @@ fn a_repository_reviewer_joins_the_swarm_and_each_reviewer_is_checked_for_the_na
         effort: None,
         profile_id: None,
         reviewers: domain::ReviewerOptions {
+            reference: None,
             count: None,
             hypotheses,
         },

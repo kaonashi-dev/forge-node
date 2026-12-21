@@ -610,6 +610,7 @@ const SEVERITIES: &[(Severity, &str)] = &[
     (Severity::P0, "P0"),
     (Severity::P1, "P1"),
     (Severity::P2, "P2"),
+    (Severity::Nit, "Nit"),
 ];
 const LINEAGES: &[(Lineage, &str)] = &[(Lineage::New, "new"), (Lineage::Persisting, "persisting")];
 const DECISIONS: &[(FindingDecision, &str)] = &[
@@ -656,6 +657,10 @@ pub struct StatsRow {
     pub proposed: u32,
     /// Kept findings that say how they are reached.
     pub reachable: u32,
+    /// `Coverage::late`: `None` without a previous run to compare with.
+    pub late: Option<u32>,
+    /// Findings marked `new` against the previous run.
+    pub new_findings: u32,
 }
 
 /// Completed runs, of one workspace or all, newest first.
@@ -671,7 +676,9 @@ pub fn stats_rows(
          (SELECT COUNT(DISTINCT f.hypothesis) FROM review_findings f WHERE f.review_id = r.id AND f.hypothesis IS NOT NULL), \
          EXISTS (SELECT 1 FROM review_findings f WHERE f.review_id = r.id AND f.kb_ref IS NOT NULL), \
          r.proposed, \
-         (SELECT COUNT(*) FROM review_findings f WHERE f.review_id = r.id AND f.reachability IS NOT NULL) \
+         (SELECT COUNT(*) FROM review_findings f WHERE f.review_id = r.id AND f.reachability IS NOT NULL), \
+         json_extract(r.coverage, '$.late'), \
+         (SELECT COUNT(*) FROM review_findings f WHERE f.review_id = r.id AND f.lineage = 'new') \
          FROM review_runs r WHERE r.status = 'Completed' AND r.finished_at IS NOT NULL \
          AND (?1 IS NULL OR r.workspace_id = ?1) ORDER BY r.id DESC LIMIT 10000",
     )?;
@@ -686,6 +693,8 @@ pub fn stats_rows(
             row.get::<_, bool>(6)?,
             row.get::<_, u32>(7)?,
             row.get::<_, u32>(8)?,
+            row.get::<_, Option<u32>>(9)?,
+            row.get::<_, u32>(10)?,
         ))
     })?;
     rows.map(|row| {
@@ -699,6 +708,8 @@ pub fn stats_rows(
             cites_kb,
             proposed,
             reachable,
+            late,
+            new_findings,
         ) = row?;
         let seconds = ts_from_str(&finished)?.as_offset().unix_timestamp()
             - ts_from_str(&created)?.as_offset().unix_timestamp();
@@ -711,6 +722,8 @@ pub fn stats_rows(
             cites_kb,
             proposed,
             reachable,
+            late,
+            new_findings,
         })
     })
     .collect()

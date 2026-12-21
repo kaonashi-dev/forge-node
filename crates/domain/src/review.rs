@@ -74,6 +74,9 @@ pub enum Severity {
     P0,
     P1,
     P2,
+    /// A code smell, a misused language feature or syntax that could be simpler:
+    /// shown, never weighed in the score, the verdict or auto-approval.
+    Nit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +157,10 @@ pub struct Coverage {
     /// `None` when the change states nothing and the reviewers inferred it.
     #[serde(default)]
     pub intent: Option<IntentCoverage>,
+    /// New findings on lines the previous run of the lineage reviewed unchanged;
+    /// `None` without a previous run or when the two trees could not be compared.
+    #[serde(default)]
+    pub late: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +450,10 @@ pub struct ReviewStats {
     /// Kept findings that say how they are reached, over every finding the reviewers proposed.
     #[serde(default)]
     pub reachability_rate: Option<f32>,
+    /// New findings on code the previous run of their lineage already reviewed
+    /// unchanged, over the new findings of runs that had one to compare with.
+    #[serde(default)]
+    pub late_rate: Option<f32>,
     /// Completed runs with a finding that cites the knowledge base.
     pub kb_hit_rate: Option<f32>,
     /// Sandbox-linked runs with a failed target.
@@ -519,6 +530,8 @@ pub struct KbFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerOptions {
     #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
     pub count: Option<u8>,
     #[serde(default)]
     pub hypotheses: Vec<Hypothesis>,
@@ -567,6 +580,20 @@ pub enum Hypothesis {
     MemoryDiskDrift,
     LifecycleCancelRetry,
     TransitionCleanup,
+    /// Money handled as money: amounts, currencies, ledgers, payments.
+    MoneyFlow,
+    PerformanceRegression,
+    TransactionAtomicity,
+    Idempotency,
+    SensitiveDataExposure,
+    BackwardCompatibility,
+    BlockingIO,
+    UnboundedGrowth,
+    StateMachineViolation,
+    TestQuality,
+    DataIsolation,
+    TimeAndDate,
+    ObservabilityGap,
     IntentGap,
     /// The swarm's generalist: any defect in an enabled category, and every rule.
     Correctness,
@@ -575,7 +602,7 @@ pub enum Hypothesis {
 }
 
 impl Hypothesis {
-    pub const ALL: [Hypothesis; 21] = [
+    pub const ALL: [Hypothesis; 34] = [
         Hypothesis::RaceCondition,
         Hypothesis::AuthBypass,
         Hypothesis::RetryNesting,
@@ -595,6 +622,19 @@ impl Hypothesis {
         Hypothesis::MemoryDiskDrift,
         Hypothesis::LifecycleCancelRetry,
         Hypothesis::TransitionCleanup,
+        Hypothesis::MoneyFlow,
+        Hypothesis::PerformanceRegression,
+        Hypothesis::TransactionAtomicity,
+        Hypothesis::Idempotency,
+        Hypothesis::SensitiveDataExposure,
+        Hypothesis::BackwardCompatibility,
+        Hypothesis::BlockingIO,
+        Hypothesis::UnboundedGrowth,
+        Hypothesis::StateMachineViolation,
+        Hypothesis::TestQuality,
+        Hypothesis::DataIsolation,
+        Hypothesis::TimeAndDate,
+        Hypothesis::ObservabilityGap,
         Hypothesis::IntentGap,
         Hypothesis::Correctness,
     ];
@@ -621,6 +661,19 @@ impl Hypothesis {
             Self::MemoryDiskDrift => "MemoryDiskDrift",
             Self::LifecycleCancelRetry => "LifecycleCancelRetry",
             Self::TransitionCleanup => "TransitionCleanup",
+            Self::MoneyFlow => "MoneyFlow",
+            Self::PerformanceRegression => "PerformanceRegression",
+            Self::TransactionAtomicity => "TransactionAtomicity",
+            Self::Idempotency => "Idempotency",
+            Self::SensitiveDataExposure => "SensitiveDataExposure",
+            Self::BackwardCompatibility => "BackwardCompatibility",
+            Self::BlockingIO => "BlockingIO",
+            Self::UnboundedGrowth => "UnboundedGrowth",
+            Self::StateMachineViolation => "StateMachineViolation",
+            Self::TestQuality => "TestQuality",
+            Self::DataIsolation => "DataIsolation",
+            Self::TimeAndDate => "TimeAndDate",
+            Self::ObservabilityGap => "ObservabilityGap",
             Self::IntentGap => "IntentGap",
             Self::Correctness => "Correctness",
             Self::Repository(name) => name.as_str(),
@@ -718,6 +771,12 @@ impl Finding {
     pub fn is_standing(&self) -> bool {
         self.decision != Some(FindingDecision::FalsePositive)
     }
+
+    /// Standing and not a nit: what a fixer is sent unless a person picks the finding.
+    #[must_use]
+    pub fn is_to_fix(&self) -> bool {
+        self.is_standing() && self.severity != Severity::Nit
+    }
 }
 
 /// Against the previous run of the same lineage; a run with none marks every finding `New`.
@@ -769,6 +828,8 @@ pub struct ReviewSuppression {
 /// `.forge/review/` of one workspace's working tree, answering `GetReviewConfig`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSettings {
+    #[serde(default)]
+    pub context: String,
     /// Resolved, so always one of `presets`.
     pub default_preset: String,
     /// The built-ins, then the repository's; one that replaces a built-in is listed once.

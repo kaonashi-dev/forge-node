@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use domain::{Finding, Lineage, ReviewRun, ReviewTarget};
 
@@ -45,4 +45,36 @@ pub fn resolved(previous: &[Finding], current: &[Finding], withheld: &[String]) 
         .filter(|f| f.is_standing() && !now.contains(f.fingerprint.as_str()))
         .cloned()
         .collect()
+}
+
+/// Lines a change may move around a reported line and still count as touching it.
+const LATE_SLACK: u32 = 3;
+
+/// `New` findings on a line the previous run reviewed and nothing changed since:
+/// that run could have reported them and did not. `reviewed_before` is the
+/// previous run's included paths; `changed` is `git_service::changed_lines`' new-side ranges
+/// between the two reviewed trees, per path.
+#[must_use]
+pub fn late(
+    current: &[Finding],
+    reviewed_before: &[String],
+    changed: &HashMap<String, Vec<(u32, u32)>>,
+) -> u32 {
+    let reviewed: HashSet<&str> = reviewed_before.iter().map(String::as_str).collect();
+    let count = current
+        .iter()
+        .filter(|finding| {
+            finding.lineage == Lineage::New && reviewed.contains(finding.path.as_str())
+        })
+        .filter(|finding| {
+            finding.line.is_some_and(|line| {
+                !changed.get(&finding.path).is_some_and(|ranges| {
+                    ranges.iter().any(|(first, last)| {
+                        line + LATE_SLACK >= *first && line <= last + LATE_SLACK
+                    })
+                })
+            })
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }

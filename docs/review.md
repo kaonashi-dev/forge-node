@@ -16,6 +16,24 @@ Three pieces own it, in that order:
 - `apps/ui/src/code_review.rs` is the workbench's Review mode; `forgectl review`
   is the same requests from a shell.
 
+## Before the first review
+
+Choose **Set up context** (also under Customize). A separate interactive
+agent session reads the project and asks about invariants, incidents and
+services. This is a writable session instructed to ask before saving. Refresh
+Review to inspect or edit the brief. `forgectl review kb edit context.md`
+edits the project-wide SQLite brief directly (`--stdin` to replace it). It is
+limited to 8 KiB, separate from `.forge/review/context.md`, and included as
+data on every tier. Use one `Service: billing` line per registered project to
+look up signatures with the graph and `cross_repo_enabled` on standard/deep
+reviews (up to 16 names including repository configuration).
+
+**Spec or ticket**, CLI `review start --reference` and MCP `review_start.reference`
+select one intent source. Use a checkout-relative Markdown file (64 KiB max),
+`#123` or a GitHub issue URL on an allowed host. Unreadable selections fail
+the review. Other HTTPS URLs and ticket keys like `PAY-412` are marked unread.
+The selection comes first within the intent budget and follows fix loops.
+
 ## A run
 
 1. Resolve the base: the request's `base`, else the repository's default
@@ -60,8 +78,8 @@ Validation is what makes a finding a finding:
   is rewritten to `logic` before anything else reads it;
 - a `rule_id` is kept only when it names an in-scope rule whose `scope`
   matches the finding's own path, and then caps the finding's severity;
-  otherwise it is cleared. A finding in a disabled category without a rule is
-  dropped;
+  otherwise it is cleared. A `style` finding without a rule is a `Nit`, and a
+  finding in a disabled category without a rule is dropped;
 - its path must be in the diff, without `..` and not absolute, and its
   `evidence` must occur in the file. The comparison runs over non-blank lines on
   both sides with whitespace collapsed, and reads the first 40 evidence lines.
@@ -260,7 +278,19 @@ working-tree review reads the one open pull request the cached listing shows for
 the checkout's branch in the same project, if exactly one does, without asking
 the network. Never an agent's transcript or the prompts it was sent, so the
 review stays independent of the session it judges. An orchestration task's
-description and an issue chosen at review time are not sources yet. Trailers
+description is not a source.
+
+Issues and tickets the description or commits point at come in through
+`<linked-N>` (every tier, 24 KiB). `review::references` finds `#123` and issue
+URLs (closing keywords such as `Fixes` first, at most 5) and other links and
+ticket keys such as `PAY-412`, a Jira, Linear or Claude artifact URL (at most
+10; images and look-alikes such as `UTF-8` or `ADR-012` are skipped). The worker
+reads each issue with `gh issue view` in the checkout, cut at 4 KiB, but only
+for `#N` or a host Forge may log into (`github.com` and `[github]
+enterprise_hosts`); any other issue URL joins the links. The links are listed
+unread, and the prompt lets a reviewer read one with its own tools (an MCP
+server, say) as data, never writing to it. An issue that cannot be read and the
+references past the caps are coverage notes. Trailers
 (`Co-authored-by:`, `Signed-off-by:` and the like, any case),
 `fixup!`/`squash!`/`amend!` commits and repeated messages are dropped; every
 source, subjects included, is bounded before it is cleaned. The block is
@@ -343,7 +373,7 @@ max_bytes = 65536               # 1..=256 KiB, every context file together
 logic = true
 security = true
 performance = true
-style = false
+style = true                    # nits: smells, unidiomatic code, syntax that could be simpler
 docs = false
 [ignore]
 paths = ["vendor/**", "*.generated.ts"]
@@ -355,7 +385,7 @@ repos = ["billing", "../shared"] # registered Forge projects: a name, or a path 
 enabled = true                  # the knowledge base in standard and deep packs
 [review.auto_approve]
 enabled = false
-risk_ceiling = "low"            # low (no findings) | medium (P2) | high (P1) | critical (anything but P0)
+risk_ceiling = "low"            # low (nits only) | medium (P2) | high (P1) | critical (anything but P0)
 min_score = 5
 require_clean_diff = true       # no file left out by a tier cap
 ```
@@ -513,12 +543,25 @@ and `forgectl review graph query`, which does ask by name.
 
 ### Parallel reviewers and `forge.review/v2`
 
+With `[review] adaptive_swarm = true`, quick packs without truncation keep
+the generalist, intent audit and risk-driven specialists but omit reviewers
+that only fill unused slots. Explicit counts and named hypotheses win. An
+optional `specialist_model` applies to narrow roles on the configured provider
+when no explicit model is requested. Coverage names the overrides.
+
+`verify_findings = true` spends the remaining review budget on a fresh
+read-only session for validated P0/P1 findings. A matching fingerprint, title
+and line with evidence and reachability is independently confirmed in coverage.
+This is model corroboration, not runtime reproduction. Incomplete verification
+or an uncovered hypothesis prevents auto-approval. Failed verification never
+removes a blocker. Both switches default off.
+
 `[review] reviewers` (3, clamped to 1..=8) agents review each run, each an
 ordinary read-only `SessionKind::Agent` titled `Forge Review · <Hypothesis>`
 with its own `--session-id`, all launched together and each given the full
 `timeout_secs`. A run's `reviewers.count` or `reviewers.hypotheses` override it; a count of 1
 with no hypotheses is the single v1 reviewer, prompt and answer unchanged.
-Without `reviewers.hypotheses`, the worker chooses them once the diff is
+Without `reviewers.hypotheses`, the worker builds a local ranking once the diff is
 known (`review_hypotheses::select`): each hypothesis with signals scores one per
 added line, of the first 2 000 of the files in the pack, that names one of its
 signal words, and two per changed path that does. Signals are whole identifier
@@ -529,7 +572,8 @@ never counts as `lock` and `pendingReads` counts as `pending` (`cancel`, `abort`
 `reconnect`, `pending`, `generation`, `limit`, `cap` at `TransitionCleanup`;
 `symlink`, `canonicalize`, `toml`, `gitattributes` at `UntrustedRepoInput`; `lock`,
 `Mutex`, `thread`, `spawn` at `RaceCondition`; `auth`, `token`, `permission` at
-`AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`; a repository
+`AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`; `amount`,
+`balance`, `currency`, `ledger`, `payment`, `refund`, `idempotency` at `MoneyFlow`; a repository
 reviewer's own `signals`). The first reviewers are `IntentGap` (only with a
 stated intent and `logic` enabled), `Correctness` (always), then the repository
 reviewers marked `always`, then the risk families the approved spec covers with criteria
@@ -543,8 +587,16 @@ order below; the rest come from that order: `IntentGap`, `Correctness`,
 `MemoryDiskDrift`, then `ResourceLeak`, `DefaultMismatch`, `ConfigDrift`,
 `InconsistentPattern`, `DeadCode`, `NPlusOneQuery`, and last the narrow classes
 `RaceCondition`, `UntrustedRepoInput`, `MigrationGap`, `RetryNesting`,
-`AuthBypass`, which only their signals bring in. A repository reviewer is never
-in that order: `always`, its signals or a request bring it in. Requested hypotheses are taken
+`AuthBypass`, `MoneyFlow`, `PerformanceRegression`, `TransactionAtomicity`,
+`Idempotency`, `SensitiveDataExposure`, `BackwardCompatibility`, `BlockingIO`,
+`UnboundedGrowth`, `StateMachineViolation`, `TestQuality`, `DataIsolation`,
+`TimeAndDate` and `ObservabilityGap`. `MoneyFlow` hunts
+money handled as something else: floats, rounding, mixed currencies, splits that
+do not sum, a debit and its credit outside one transaction, a payment a retry or
+a duplicated webhook runs twice, refunds past the capture, payment states out of
+order, stale exchange rates, period cut-offs in the wrong time zone, and card or
+account numbers in logs. A repository reviewer is never
+in that order: `always`, its signals, the router or a request bring it in. Requested hypotheses are taken
 as given, so a run that names its hypotheses has no generalist unless it names
 `Correctness`. The run records each choice and its reason (`requested`,
 `stated intent`, `generalist`, `repository`, `approved spec risk`, `default order`, or `diff: cancel ×3, drop ×1`) in
@@ -552,6 +604,31 @@ as given, so a run that names its hypotheses has no generalist unless it names
 nothing. The pack is written once; each agent also reads
 `slice-<Hypothesis>.md` beside it, naming the files whose path or patch matches
 its keywords (every file when none does) and its instruction.
+
+#### Routing the open slots
+
+`[review.router] enabled = true` adds one non-interactive CLI call only when
+an automatic parallel run has included files and seats left after intent,
+correctness, `always` and approved risks. It runs outside the checkout. The
+router receives the candidates, redacted intent (PR title, description, commits
+and spec when available), a changed-function sample and excerpts of both sides
+of the diff (up to 64 included files sharing 20 KiB of patch text). It can
+rank built-ins or repository specialists, even without signal matches. No
+reviewer session is spent on routing. `router:` reasons appear in coverage.
+Validated file IDs go first in the slice, keeping the keyword matches too.
+Unfilled seats retain the local ranking. Unknown or duplicate specialists,
+invalid IDs, bad responses, timeouts and unavailable models fall back to that
+ranking with a coverage note. Adaptive trimming runs after routing.
+
+See [config.example.toml](config.example.toml) for named Opus, DeepSeek and GPT
+variants. Set `variant` to a table name or omit it to use a table named after
+the review provider. Otherwise the default is Haiku on Claude and the recent
+model on OpenCode, low effort, up to 10 seconds (at most half the remaining
+review budget). An OpenCode `provider/model#variant` keeps its suffix; an empty
+effort adds none. A variant never changes provider or account. A mismatched
+variant, profile with custom arguments, existing OpenCode inline config or
+unsupported provider uses local selection. Disable routing to compare the same
+`forgectl review bench` corpus and reviewer count without the extra call.
 
 `Correctness` is the swarm's generalist: the single reviewer's hunt over every
 enabled category, so a defect no specialist is named for still has a reviewer,
@@ -615,9 +692,20 @@ while a finding could not be verified, no file left out by a tier cap when
 `require_clean_diff`, and the most severe finding within `risk_ceiling`.
 Marking or clearing a false positive recomputes it. Forge never acts on it.
 
+### Nits
+
+`Nit` is the severity below P2: a code smell, a language feature used against
+its idiom, or syntax that could be simpler with the same behaviour. The reviewer
+looks for them only after its hunt for defects, only on changed lines, and only
+while `style` is enabled and `strictness` is not `relajado`. A swarm's
+hypothesis and IntentGap reviewers never report them. A nit never counts toward
+the score, the verdict or `risk_ceiling`. **Fix with a new agent** and the fix
+loop leave nits out; sending one finding to an agent still sends a nit. Turn
+`style` off to stop them.
+
 ### Knowledge base
 
-One per project, in SQLite (`kb_entries`), never in the checkout. Four files:
+One per project, in SQLite (`kb_entries`). Besides the optional brief:
 `architecture.md` (modules to depth two with file counts, languages and
 module imports), regenerated by the daemon after each graph build that moved
 `git_oid`; `patterns.json`, a completed run's `patterns` when its score is at
@@ -631,7 +719,9 @@ redacted before it is stored. Daemon entries older than 90 days and expired
 patterns go with each review's prune. `<kb-N>` (standard and deep, `[kb]
 enabled` and `[review] kb_enabled`) carries the architecture sections of the
 diff's modules and the learned rules; a finding cites one as
-`kb_ref: "architecture.md#<section>"`.
+`kb_ref: "architecture.md#<section>"`. The block also prioritizes patterns
+sharing path terms and up to eight local fix, incident and revert subjects
+touching included paths (4 KiB). Historical subjects are clues, not proof.
 
 ### Cross-repo context
 
@@ -687,7 +777,9 @@ says "Sandbox checks are unsupported on this platform". A checkout that still
 has `.forge/review/sandbox.toml` and no `checks.toml` is told to rename it;
 the old name is never read.
 
-A `deep` run with `[review] sandbox_checks` runs every target before its agents
+A `deep` run with `[review] sandbox_checks` runs targets matching changed
+paths or graph callers of changed functions (e.g. `paths = ["crates/**/*.rs"]`
+on a target), plus all targets without `paths`, before its agents
 launch: a workspace run in the checkout, a pull request in a detached worktree
 of its head under `<forge home>/review-sandbox/<run>`, removed with the run and
 swept at startup. Each target's timeout is cut to what is left of the run's
@@ -727,7 +819,10 @@ tier over completed runs, the graph hit rate (queries answered from a stored
 graph against rebuilds, since the daemon started), hypothesis coverage (hypotheses
 explored with a kept finding over the reviewers of multi-reviewer runs), the reachability
 rate (kept findings with a `reachability` over every finding the reviewers proposed,
-`Coverage::proposed`), the knowledge-base hit rate (runs with
+`Coverage::proposed`), the late rate (new findings on lines the previous run of
+their lineage reviewed and nothing changed since, `Coverage::late`, over the new
+findings of runs that had a previous run whose tree could be compared: what an
+earlier run could have said and did not), the knowledge-base hit rate (runs with
 a finding citing it), the sandbox checks failure rate over sandbox-linked runs, and the
 knowledge base's size.
 
@@ -777,6 +872,17 @@ Review chat is an independent interactive launch.
 Every key with its default:
 [config.example.toml](./config.example.toml).
 
+## Evaluations
+
+`forgectl review bench crates/forge-ctl/bench/review-corpus.toml --repeat 3`
+runs real agents (1–10 attempts per case). `report.json` separates errors
+from recall and includes noisy controls, unstable cases and P95 wall time.
+Null ratios mean no eligible samples. Cases reverse a fix including optional
+`related` paths or supply an explicit forward `patch`. A hit requires an
+actionable finding within three lines and all `concepts` in title/body (`|`
+separates alternatives). This is a lexical proxy, not semantic adjudication.
+`clean = true` expects no actionable findings.
+
 ## Clients
 
 - `forgectl review start [--provider <id>] [--profile <name-or-uuid>] [--pr <n>] [--base <branch>] [--reviewers N]
@@ -802,7 +908,7 @@ Every key with its default:
   each finding's reachability (its kind and trigger) under its mechanism, and the
   hypotheses explored after the findings, with what each found.
 - The two-row header starts with the verdict, score, headline, remaining P2
-  count, head, agent, duration and **Run again**. **Partial coverage** opens
+  and nit counts, head, agent, duration and **Run again**. **Partial coverage** opens
   Summary when caps left files out; unchecked findings have a separate count.
   Only eligible runs say **auto-approvable**. The second row holds the tabs:
   **Findings** (the list, one finding at a time, and

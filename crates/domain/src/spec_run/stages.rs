@@ -430,17 +430,14 @@ pub fn reason_prompt(id: &str, what: &str, reason: &str, then: &str) -> String {
 /// Kept free in the reason for the note on what was left out.
 const LEFT_OUT_NOTE_BYTES: usize = 160;
 
-/// A completed Forge Review's standing findings as the text of another round, within a gate
-/// reason's cap, and how many were left out; `None` while there is nothing to send.
+/// A completed Forge Review's standing findings, nits aside, as the text of another round,
+/// within a gate reason's cap, and how many were left out; `None` while there is nothing to send.
 #[must_use]
 pub fn review_round_text(status: ReviewStatus, findings: &[Finding]) -> Option<(String, usize)> {
     if status != ReviewStatus::Completed {
         return None;
     }
-    let standing: Vec<&Finding> = findings
-        .iter()
-        .filter(|finding| finding.is_standing())
-        .collect();
+    let standing: Vec<&Finding> = findings.iter().filter(|f| f.is_to_fix()).collect();
     if standing.is_empty() {
         return None;
     }
@@ -617,9 +614,12 @@ mod tests {
     fn a_completed_reviews_standing_findings_become_another_round_within_the_reason_cap() {
         let mut dismissed = finding(2, "Not a problem", "b");
         dismissed.decision = Some(crate::FindingDecision::FalsePositive);
+        let mut nit = finding(3, "A clone the borrow makes unnecessary", "c");
+        nit.severity = crate::review::Severity::Nit;
         let findings = [
             finding(1, "Off by one", "The loop skips the last entry."),
             dismissed,
+            nit,
         ];
         assert_eq!(review_round_text(ReviewStatus::Running, &findings), None);
         assert_eq!(
@@ -632,6 +632,7 @@ mod tests {
         assert!(text.contains("src/loader.rs:12 — Off by one"), "{text}");
         assert!(text.contains("let x = 2;"), "{text}");
         assert!(!text.contains("Not a problem"), "{text}");
+        assert!(!text.contains("unnecessary"), "{text}");
 
         let many: Vec<Finding> = (0..40)
             .map(|id| finding(id, "Unchecked index", &"x".repeat(200)))

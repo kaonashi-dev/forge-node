@@ -2144,6 +2144,7 @@ fn start_forge_review(daemon: &Arc<Daemon>, run: &SpecRunView) {
         approved_scope(daemon, run),
         domain::AgentLaunchOptions::default(),
         domain::ReviewerOptions {
+            reference: None,
             count: Some(1),
             hypotheses: Vec::new(),
         },

@@ -16,6 +16,7 @@ pub mod launch_options;
 pub mod mcp;
 pub mod printed_review;
 pub mod registry;
+pub mod review_router;
 pub mod usage;
 
 #[cfg(test)]

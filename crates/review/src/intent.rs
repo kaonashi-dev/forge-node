@@ -144,6 +144,19 @@ pub fn build_with_spec(
     })
 }
 
+#[must_use]
+pub fn attach(previous: Option<Intent>, label: &str, document: &str) -> Intent {
+    let mut intent = previous.unwrap_or_default();
+    let (text, redactions) = redact(&format!("Selected reference ({label}):\n{document}"));
+    let combined = format!("{}\n\n{}", neutralise(&text), intent.text);
+    let kept = on_a_line(&combined, MAX_INTENT_BYTES);
+    intent.truncated |= kept.len() < combined.len();
+    intent.text = kept.to_owned();
+    intent.sources.insert(0, redact(label).0);
+    intent.redactions += redactions;
+    intent
+}
+
 fn source<'a>(text: &'a str, truncated: &mut bool) -> &'a str {
     let kept = clip(text, MAX_SOURCE_BYTES);
     *truncated |= kept.len() < text.len();

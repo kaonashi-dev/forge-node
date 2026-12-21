@@ -20,6 +20,7 @@ const CACHE_DIR: &str = ".forge/review/sandbox/cache";
 /// The review a run belongs to, and what ends its targets early: both are
 /// checked before each target starts.
 pub(crate) struct ForReview<'a> {
+    pub(crate) impacted: &'a [&'a str],
     pub(crate) id: ReviewId,
     pub(crate) deadline: Instant,
     pub(crate) cancelled: &'a dyn Fn() -> bool,
@@ -220,7 +221,11 @@ impl Daemon {
             .targets
             .iter()
             .filter(|target| only.is_none_or(|name| target.name == name))
+            .filter(|target| review.is_none_or(|r| target.impacted(r.impacted)))
             .collect();
+        if review.is_some() && targets.is_empty() {
+            return Ok(());
+        }
         if targets.is_empty() {
             return Err(format!(
                 "checks.toml has no target `{}`",

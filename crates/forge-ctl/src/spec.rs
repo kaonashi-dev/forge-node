@@ -899,7 +899,7 @@ fn review_round(app: &App, client: &Client, run: &SpecRunView) -> Result<(String
             5,
             "precondition_failed",
             &format!(
-                "Forge Review {review_id} is {:?} with no standing finding to send",
+                "Forge Review {review_id} is {:?} with no standing finding to send (nits are never sent)",
                 review.status
             ),
             json!({ "review_id": review_id, "status": review.status }),

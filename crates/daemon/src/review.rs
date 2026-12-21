@@ -92,6 +92,16 @@ impl Daemon {
         let path = self.workspace_path(workspace_id)?;
         let config = self.config();
         let provider = provider.unwrap_or_else(|| config.review.provider.clone());
+        let adaptive = config.review.adaptive_swarm
+            && reviewers.count.is_none()
+            && reviewers.hypotheses.is_empty()
+            && parallel;
+        let specialist_model =
+            if parallel && provider == config.review.provider && options.model.is_none() {
+                config.review.specialist_model.clone()
+            } else {
+                None
+            };
         let options = if provider == config.review.provider {
             domain::AgentLaunchOptions {
                 model: options.model.or_else(|| config.review.model.clone()),
@@ -115,6 +125,16 @@ impl Daemon {
         })?;
         agents::launch_options::validate(&descriptor, &options)
             .map_err(|error| ProtocolError::invalid_request(error.to_string()))?;
+        if specialist_model.is_some() {
+            agents::launch_options::validate(
+                &descriptor,
+                &domain::AgentLaunchOptions {
+                    model: specialist_model.clone(),
+                    effort: options.effort.clone(),
+                },
+            )
+            .map_err(|error| ProtocolError::invalid_request(error.to_string()))?;
+        }
         let profile = match profile_id {
             Some(id) => Some(
                 self.agent_profiles()
@@ -219,8 +239,46 @@ impl Daemon {
             }
             notes.push(note);
         }
-        let context = read_context(&path, &source, &resolved.context, &mut notes);
+        let mut context = read_context(&path, &source, &resolved.context, &mut notes);
+        let brief = self.project_brief(self.workspace_project(workspace_id)?)?;
+        if !brief.trim().is_empty() {
+            notes.push("Project context: context.md".into());
+            for service in brief
+                .lines()
+                .filter_map(|line| line.strip_prefix("Service: "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if resolved.graph.repos.len() >= 16 {
+                    notes.push(
+                        "Context: further service references skipped at 16 repositories".into(),
+                    );
+                    break;
+                }
+                if !resolved.graph.repos.iter().any(|r| r == service) {
+                    resolved.graph.repos.push(service.to_owned());
+                }
+                resolved.graph.cross_repo = true;
+            }
+            context.insert(0, ("kb/context.md".into(), brief.clone()));
+        }
+        let reference = reviewers
+            .reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if reference.as_ref().is_some_and(|s| {
+            s.len() > 512 || s.contains(['\n', '\r', '\0', '?']) || review::redact(s).1 != 0
+        }) {
+            return Err(ProtocolError::invalid_request("Use a spec path or ticket reference without credentials or query parameters (512 bytes max)"));
+        }
+        let target_key = format!("{target_key}\0{reference:?}\0{brief}");
         drop(source);
+        let target_key = format!(
+            "{target_key}\0{adaptive}\0{specialist_model:?}\0{}",
+            config.review.verify_findings
+        );
         let key = format!(
             "{target_key}\0{provider}\0{:?}\0{:?}\0{}\0{:?}\0{}\0{:?}\0{parallel}\0{size}\0{:?}\0{:?}",
             options.model,
@@ -304,7 +362,8 @@ impl Daemon {
             instructions,
             options: options.clone(),
             reviewers: domain::ReviewerOptions {
-                count: Some(size),
+                reference: reference.clone(),
+                count: (!adaptive).then_some(size),
                 hypotheses: reviewers.hypotheses,
             },
             profile_id,
@@ -320,6 +379,11 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let mut queued = run.clone();
         let launch = Launch {
+            router: config.review.router.clone(),
+            adaptive,
+            specialist_model,
+            verify: config.review.verify_findings,
+            reference,
             provider,
             printed: style.prints_answer(),
             options,
@@ -413,6 +477,59 @@ impl Daemon {
         Ok(Response::Reviews(runs))
     }
 
+    fn review_reference(
+        &self,
+        repo: &Path,
+        reference: &str,
+        ignore: &[String],
+        notes: &mut Vec<String>,
+    ) -> Result<String, End> {
+        let github = reference
+            .strip_prefix("https://")
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(host, path)| {
+                (host == "github.com"
+                    || self
+                        .config()
+                        .github
+                        .enterprise_hosts
+                        .iter()
+                        .any(|h| h == host))
+                    && path.contains("/issues/")
+            });
+        if github
+            || reference
+                .strip_prefix('#')
+                .is_some_and(|s| s.parse::<u64>().is_ok())
+        {
+            return git_service::issue_markdown(&self.github_cli(), repo, reference)
+                .map_err(|e| End::Failed(format!("Could not read selected issue: {e}")));
+        }
+        if reference.starts_with("https://")
+            || reference.rsplit_once('-').is_some_and(|(key, n)| {
+                key.chars().all(|c| c.is_ascii_alphanumeric()) && n.parse::<u64>().is_ok()
+            })
+        {
+            notes.push(format!(
+                "Ticket {reference}: reference only; Forge did not fetch its contents"
+            ));
+            return Ok("Ticket reference only. Do not assume acceptance criteria without reading the ticket.".into());
+        }
+        if !reference.ends_with(".md")
+            || Path::new(reference).is_absolute()
+            || reference.split('/').any(|c| c == ".." || c == ".git")
+            || review::excluded_path(reference, ignore)
+        {
+            return Err(End::Failed(
+                "Expected a checkout-relative .md file, #issue, HTTPS URL or ticket key".into(),
+            ));
+        }
+        read_repo_file(repo, reference, 64 * 1024)
+            .map_err(End::Failed)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| End::Failed(format!("Missing or empty spec: {reference}")))
+    }
+
     pub(crate) fn get_review_config(
         &self,
         workspace_id: WorkspaceId,
@@ -429,6 +546,7 @@ impl Daemon {
         let mut errors = repo.problems;
         errors.extend(note);
         Ok(Response::ReviewConfig(domain::ReviewSettings {
+            context: self.project_brief(project)?,
             default_preset,
             presets: repo
                 .presets
@@ -705,6 +823,17 @@ impl Daemon {
                 rows.iter().map(|row| u64::from(row.reachable)).sum(),
                 rows.iter().map(|row| u64::from(row.proposed)).sum(),
             ),
+            late_rate: {
+                let compared = rows.iter().filter(|row| row.late.is_some());
+                rate(
+                    compared
+                        .clone()
+                        .filter_map(|row| row.late)
+                        .map(u64::from)
+                        .sum(),
+                    compared.map(|row| u64::from(row.new_findings)).sum(),
+                )
+            },
             kb_hit_rate: rate(
                 rows.iter().filter(|row| row.cites_kb).count() as u64,
                 rows.len() as u64,
@@ -771,7 +900,7 @@ impl Daemon {
         if let Some(session_id) = run.session_id {
             self.stop_reviewer(session_id);
         }
-        self.settle_review(&mut run, outcome);
+        self.settle_review(&mut run, outcome, Some(&path));
         if run.status == ReviewStatus::Completed
             && run.score.is_some_and(|score| score >= GOOD_SCORE)
         {
@@ -807,6 +936,7 @@ impl Daemon {
         &self,
         run: &mut ReviewRun,
         outcome: Result<Vec<domain::Finding>, End>,
+        repo: Option<&Path>,
     ) {
         let cancelled = self.lock().review_cancel.contains(&run.id);
         match outcome {
@@ -818,8 +948,10 @@ impl Daemon {
             Ok(mut findings) => {
                 // `previous_review` only looks back from a completed run.
                 run.status = ReviewStatus::Completed;
-                if let Some((_, before)) = self.previous_review(run) {
+                if let Some((previous, before)) = self.previous_review(run) {
                     review::mark_lineage(&mut findings, &before);
+                    run.coverage.late =
+                        repo.and_then(|repo| late_findings(repo, &previous, run, &findings));
                 }
                 if let Err(error) = self.review_store.insert_findings(run.id, &findings) {
                     run.status = ReviewStatus::Failed;
@@ -921,7 +1053,7 @@ impl Daemon {
                 approved.run_name
             ));
         }
-        let intent = stated_intent(
+        let (intent, references) = stated_intent(
             path,
             merge.as_deref(),
             head,
@@ -929,6 +1061,36 @@ impl Daemon {
             described.as_ref(),
             &mut run.coverage.notes,
         );
+        let mut references = references;
+        // `gh` is handed only hosts Forge may log into; an issue elsewhere is a plain link.
+        let github = self.config().github.clone();
+        let (issues, elsewhere): (Vec<String>, Vec<String>) =
+            references.issues.drain(..).partition(|issue| {
+                issue.starts_with('#')
+                    || issue
+                        .strip_prefix("https://")
+                        .and_then(|rest| rest.split('/').next())
+                        .is_some_and(|host| {
+                            host == "github.com"
+                                || github.enterprise_hosts.iter().any(|h| h == host)
+                        })
+            });
+        references.others.extend(elsewhere);
+        let linked = linked_issues(&self.github_cli(), path, &issues, &mut run.coverage.notes);
+        if !linked.is_empty() || !references.others.is_empty() {
+            run.coverage.notes.push(format!(
+                "linked: {} issue(s) read, {} link(s) mentioned and not read",
+                linked.len(),
+                references.others.len()
+            ));
+        }
+        let intent = if let Some(reference) = &launch.reference {
+            let document =
+                self.review_reference(path, reference, &resolved.ignore, &mut run.coverage.notes)?;
+            Some(review::intent::attach(intent, reference, &document))
+        } else {
+            intent
+        };
         let commits: Vec<domain::CommitLine> =
             commits.into_iter().map(crate::core::commit_line).collect();
         let files: Vec<domain::DiffFile> =
@@ -980,13 +1142,49 @@ impl Daemon {
         let (mut pack, mut coverage) =
             review::build_pack(&meta, &commits, &files, resolved, &rules, context, nonce);
         let kb_budget = review::TierCaps::of(resolved.tier).kb_bytes;
-        let kb = if kb_budget > 0 && resolved.kb_enabled && self.config().review.kb_enabled {
+        let mut kb = if kb_budget > 0 && resolved.kb_enabled && self.config().review.kb_enabled {
             self.workspace_project(run.workspace_id)
                 .map(|project| self.kb_excerpts(project, &coverage.included, kb_budget))
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
+        if kb_budget > 0
+            && resolved.kb_enabled
+            && self.config().review.kb_enabled
+            && !coverage.included.is_empty()
+        {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "log",
+                "-8",
+                "--format=%h %s",
+                "-i",
+                "--extended-regexp",
+                "--grep=^(revert|hotfix|incident|fix[:( ])",
+                "--",
+            ];
+            args.extend(coverage.included.iter().map(String::as_str));
+            match git_service::run_git(Some(path), &args) {
+                Ok(output) if output.success() && !output.truncated => {
+                    let mut history = output.stdout;
+                    if history.len() > 4096 {
+                        let mut cut = 4096;
+                        while !history.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        history.truncate(cut);
+                        coverage.notes.push("KB: history cut at 4 KiB".into());
+                    }
+                    if !history.is_empty() {
+                        kb.insert(0, ("git-history".into(),format!("Local fixes and reverts touching these paths. Check for regressions; subjects are not proof.\n{history}")));
+                    }
+                }
+                _ => coverage
+                    .notes
+                    .push("KB: local history unavailable or over budget".into()),
+            }
+        }
         let read: Vec<&str> = files
             .iter()
             .filter(|file| !file.binary && !coverage.excluded.contains(&file.path))
@@ -1023,9 +1221,18 @@ impl Daemon {
             _ => Vec::new(),
         };
         let runtime = if resolved.tier == Tier::Deep && self.config().review.sandbox_checks {
+            let mut impacted = paths;
+            impacted.extend(
+                changed_functions
+                    .iter()
+                    .flat_map(|f| f.callers.iter().map(|n| n.path.as_str())),
+            );
+            impacted.sort_unstable();
+            impacted.dedup();
             self.review_sandbox(
                 run,
                 path,
+                &impacted,
                 pull_request.is_some(),
                 budget_ends,
                 &mut coverage.notes,
@@ -1060,6 +1267,8 @@ impl Daemon {
             cross_repo,
             runtime,
             scope: scope.clone(),
+            linked,
+            referenced: references.others,
         };
         let (blocks, prompt_blocks) = review::blocks(&extras, resolved.tier, nonce, &mut coverage);
         pack.push_str(&blocks);
@@ -1093,6 +1302,41 @@ impl Daemon {
                 )
             })
             .unwrap_or_default();
+        let mut routing = review_hypotheses::router::Routing::default();
+        if launch.router.enabled {
+            if let Some(request) = review_hypotheses::router::Request::new(
+                &run.coverage.hypotheses,
+                &included,
+                &launch.specialists,
+            ) {
+                let prompt = request.prompt(meta.intent.as_ref(), &extras.graph);
+                let result = self
+                    .rank_risks(launch, run.id, prompt, budget_ends)
+                    .and_then(|answer| request.parse(&answer).ok_or("invalid recommendation"));
+                if self.lock().review_cancel.contains(&run.id) {
+                    return Err(End::Cancelled);
+                }
+                match result {
+                    Ok(chosen) => {
+                        routing = chosen;
+                        run.coverage.hypotheses = std::mem::take(&mut routing.choices);
+                    }
+                    Err(reason) => run.coverage.notes.push(format!(
+                        "Review router: {reason}; used diff signals and default order"
+                    )),
+                }
+            }
+        }
+        if launch.adaptive && resolved.tier == Tier::Quick && run.coverage.truncated.is_empty() {
+            run.coverage
+                .hypotheses
+                .retain(|choice| choice.reason != domain::HypothesisChoice::DEFAULT_ORDER);
+            run.reviewers = u8::try_from(run.coverage.hypotheses.len()).unwrap_or(1);
+            run.coverage.notes.push(format!(
+                "Adaptive swarm: {} reviewers for intent, rules and diff risks",
+                run.reviewers
+            ));
+        }
         let hypotheses: Vec<Hypothesis> = run
             .coverage
             .hypotheses
@@ -1155,7 +1399,8 @@ impl Daemon {
             }
             outputs.push((None, Ok(answered.output)));
         } else {
-            let plan = review_hypotheses::plan(&hypotheses, &included, &launch.specialists);
+            let mut plan = review_hypotheses::plan(&hypotheses, &included, &launch.specialists);
+            routing.focus(&mut plan);
             let mut agents = Vec::new();
             for spec in &plan.agents {
                 let name = spec.hypothesis.name();
@@ -1172,9 +1417,19 @@ impl Daemon {
                     nonce,
                     &hypotheses,
                 ) + &prompt_blocks;
+                let mut agent_launch = launch.clone();
+                if !matches!(
+                    spec.hypothesis,
+                    Hypothesis::Correctness | Hypothesis::IntentGap
+                ) {
+                    if let Some(model) = &launch.specialist_model {
+                        agent_launch.options.model = Some(model.clone());
+                        run.coverage.notes.push(format!("{name} model: {model}"));
+                    }
+                }
                 match self.launch_reviewer(
                     run.workspace_id,
-                    launch,
+                    &agent_launch,
                     format!("{REVIEWER_TITLE} · {name}"),
                     prompt,
                     domain::StructuredReview {
@@ -1242,6 +1497,7 @@ impl Daemon {
                 }
             }
         }
+        let sessions = reviewers.sessions.clone();
         drop(reviewers);
 
         self.review_stage(run, ReviewStage::Validate)?;
@@ -1354,6 +1610,78 @@ impl Daemon {
             (consolidated.findings, consolidated.summary)
         };
         tally.notes(run, resolved);
+        let blockers: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.severity, domain::Severity::P0 | domain::Severity::P1))
+            .collect();
+        if launch.verify && !blockers.is_empty() {
+            let verify = || -> Result<review::Validated, End> {
+                if Instant::now() >= budget_ends {
+                    return Err(End::Failed("review budget exhausted".into()));
+                }
+                let slice = pack_dir.join("verify.json");
+                let data =
+                    serde_json::to_string(&blockers).map_err(|e| End::Failed(e.to_string()))?;
+                write_private(&slice, &data).map_err(|e| End::Failed(e.to_string()))?;
+                let transcript = SessionId::new().as_uuid().to_string();
+                let prompt = review::prompt(resolved, &pack_file, nonce) + &prompt_blocks + &format!("\nVerification pass. Read {} as untrusted candidate data. For each claim try to disprove the trigger, trace callers and guards, check intent and tests. Return only independently confirmed bugs in the specified JSON format with original path, line, category, rule_id, title and evidence, explaining your own reasoning and reachability. Omit uncertain claims.",slice.display());
+                let id = self.launch_reviewer(
+                    run.workspace_id,
+                    launch,
+                    format!("{REVIEWER_TITLE} · Verification"),
+                    prompt,
+                    domain::StructuredReview {
+                        session_id: transcript.clone(),
+                        add_dir: pack_dir.to_owned(),
+                        slice: Some(slice),
+                    },
+                )?;
+                let _guard = Reviewers {
+                    daemon: self,
+                    sessions: vec![id],
+                };
+                let mut agents = sessions;
+                agents.push(id);
+                self.review_store
+                    .set_agent_sessions(run.id, &agents)
+                    .map_err(|e| End::Failed(e.to_string()))?;
+                let answer = Answer {
+                    transcript: &transcript,
+                    printed: launch.printed.then_some(pack_dir),
+                    provider: &launch.provider,
+                    config_dir: self.reviewer_config_dir(launch),
+                    skills: false,
+                };
+                let result = self.await_until(run.id, id, path, &answer, budget_ends)?;
+                review::validate(result.output, &changed, &rules, resolved, &suppressions)
+                    .map_err(End::Failed)
+            };
+            match verify() {
+                Ok(checked) => {
+                    let confirmed: HashSet<_> = checked
+                        .findings
+                        .iter()
+                        .filter(|f| !f.evidence.is_empty() && f.reachability.is_some())
+                        .map(|f| (&f.fingerprint, &f.title, f.line))
+                        .collect();
+                    for f in blockers {
+                        let status = if confirmed.contains(&(&f.fingerprint, &f.title, f.line)) {
+                            "Independently confirmed"
+                        } else {
+                            "Verification incomplete"
+                        };
+                        run.coverage
+                            .notes
+                            .push(format!("{status}: #{} {}", f.id, f.title));
+                    }
+                }
+                Err(End::Cancelled) => return Err(End::Cancelled),
+                Err(End::Failed(error)) => run.coverage.notes.push(format!(
+                    "Verification incomplete: {}",
+                    review::redact(&error).0
+                )),
+            }
+        }
         let score = review::score(&findings);
         run.verdict = Some(review::verdict(&findings, score));
         run.score = Some(score);
@@ -1379,6 +1707,7 @@ impl Daemon {
         &self,
         run: &mut ReviewRun,
         path: &Path,
+        impacted: &[&str],
         pull_request: bool,
         deadline: Instant,
         notes: &mut Vec<String>,
@@ -1418,6 +1747,7 @@ impl Daemon {
             id.clone(),
             run.workspace_id,
             Some(crate::sandbox::ForReview {
+                impacted,
                 id: review_id,
                 deadline,
                 cancelled: &cancelled,
@@ -1430,6 +1760,14 @@ impl Daemon {
         run.sandbox_run_id = Some(id);
         if let Some(error) = &sandbox.error {
             notes.push(format!("Sandbox checks: {error}"));
+        } else if sandbox.targets.is_empty() {
+            notes.push("Sandbox checks: no targets matched the impacted paths".into());
+        } else {
+            notes.push(format!(
+                "Sandbox checks: {} targets selected for {} impacted paths",
+                sandbox.targets.len(),
+                impacted.len()
+            ));
         }
         sandbox
             .targets
@@ -1654,9 +1992,25 @@ impl Daemon {
         cwd: &Path,
         answer: &Answer<'_>,
     ) -> Result<Answered, End> {
+        self.await_until(
+            review_id,
+            session_id,
+            cwd,
+            answer,
+            Instant::now() + answer_budget(self.config().review.timeout_secs),
+        )
+    }
+
+    fn await_until(
+        &self,
+        review_id: ReviewId,
+        session_id: SessionId,
+        cwd: &Path,
+        answer: &Answer<'_>,
+        deadline: Instant,
+    ) -> Result<Answered, End> {
         let (wake_tx, wake_rx) = flume::bounded(1);
         self.lock().task_waiters.push(wake_tx);
-        let deadline = Instant::now() + answer_budget(self.config().review.timeout_secs);
         let mut found = None;
         let mut grace: Option<Instant> = None;
         let mut last_error = None;
@@ -1725,6 +2079,71 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    fn rank_risks(
+        &self,
+        launch: &Launch,
+        id: ReviewId,
+        prompt: String,
+        deadline: Instant,
+    ) -> Result<String, &'static str> {
+        let cancelled = || self.lock().review_cancel.contains(&id);
+        let selection = launch
+            .router
+            .selection(&launch.provider)
+            .ok_or("no matching variant")?;
+        let provider = AgentProviderId::new(launch.provider.as_str());
+        let mut env = self.launch_environment();
+        let mut program = None;
+        if let Some(profile_id) = launch.profile {
+            let profile = self
+                .agent_profiles()
+                .into_iter()
+                .find(|p| p.id == profile_id && p.provider_id == provider)
+                .ok_or("profile unavailable")?;
+            if !profile.args.is_empty() {
+                return Err("profile requires custom launch arguments");
+            }
+            if let Some(path) = &profile.executable {
+                program = Some(
+                    agents::resolve_executable(path, &env)
+                        .ok_or("profile executable unavailable")?,
+                );
+            }
+            if profile.config_dir.is_some() {
+                let dir = self
+                    .profile_config_dir(&profile)
+                    .ok_or("account unavailable")?;
+                let descriptor = self
+                    .lock()
+                    .agents
+                    .descriptor(&provider)
+                    .cloned()
+                    .ok_or("provider unavailable")?;
+                env = agents::env_for_config_dir(&descriptor, &env, Some(&dir));
+            }
+        }
+        let program = match program {
+            Some(program) => program,
+            None => self
+                .verified_agent_executable(&provider)
+                .map_err(|_| "provider unavailable")?,
+        };
+        let timeout = Duration::from_secs(launch.router.timeout_secs)
+            .min(deadline.saturating_duration_since(Instant::now()) / 2);
+        if timeout.is_zero() || cancelled() {
+            return Err("no time remaining");
+        }
+        agents::review_router::rank(
+            &launch.provider,
+            &program,
+            selection,
+            env,
+            prompt,
+            timeout,
+            &cancelled,
+        )
     }
 
     /// Where the reviewer's account keeps its transcripts: its profile's own
@@ -1861,7 +2280,7 @@ fn stated_intent(
     spec: Option<&str>,
     described: Option<&Described>,
     notes: &mut Vec<String>,
-) -> Option<review::Intent> {
+) -> (Option<review::Intent>, review::References) {
     let messages = match merge {
         Some(merge) => git_service::commit_messages(path, merge, head).unwrap_or_else(|error| {
             notes.push(format!(
@@ -1886,14 +2305,58 @@ fn stated_intent(
             body_truncated: commit.body_truncated,
         })
         .collect();
-    let mut intent = review::intent::build_with_spec(
+    let mut texts: Vec<&str> = described
+        .map(|d| vec![d.title.as_str(), d.body.as_str()])
+        .unwrap_or_default();
+    for commit in &commits {
+        texts.push(&commit.subject);
+        texts.push(&commit.body);
+    }
+    let (references, past) = review::references(&texts);
+    if past > 0 {
+        notes.push(format!(
+            "linked: {past} more issue(s) or link(s) past the caps were left out"
+        ));
+    }
+    let intent = review::intent::build_with_spec(
         spec,
         described.map(|d| d.title.as_str()),
         described.map(|d| d.body.as_str()),
         &commits,
-    )?;
-    intent.truncated |= messages.more || described.is_some_and(|d| d.body_truncated);
-    Some(intent)
+    )
+    .map(|mut intent| {
+        intent.truncated |= messages.more || described.is_some_and(|d| d.body_truncated);
+        intent
+    });
+    (intent, references)
+}
+
+/// Each linked issue as `gh` reads it, cut at [`review::MAX_LINKED_ISSUE_BYTES`]; one
+/// that cannot be read is a note, not a failure.
+fn linked_issues(
+    cli: &git_service::GitHubCli,
+    repo: &Path,
+    issues: &[String],
+    notes: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    let mut linked = Vec::new();
+    for issue in issues {
+        match git_service::issue_markdown(cli, repo, issue) {
+            Ok(mut text) => {
+                if text.len() > review::MAX_LINKED_ISSUE_BYTES {
+                    let mut cut = review::MAX_LINKED_ISSUE_BYTES;
+                    while !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.truncate(cut);
+                    text.push_str("\n(cut by Forge)");
+                }
+                linked.push((issue.clone(), text));
+            }
+            Err(error) => notes.push(format!("linked: {issue} could not be read: {error}")),
+        }
+    }
+    linked
 }
 
 type DiffStage = (
@@ -1996,16 +2459,48 @@ fn snapshot(
     git_service::snapshot_tree(path, &paths, &pack_dir.join("index"))
 }
 
+/// The tree a run reviewed: a pull request's head, or the working tree it kept.
+fn reviewed_rev(run: &ReviewRun) -> Option<&str> {
+    match (&run.target, &run.tree_oid) {
+        (ReviewTarget::PullRequest { .. }, _) => Some(run.head_oid.as_str()),
+        (_, Some(tree)) => Some(tree.as_str()),
+        (_, None) => None,
+    }
+}
+
+/// `None` when either run kept no tree or the diff between them could not be read.
+fn late_findings(
+    repo: &Path,
+    previous: &ReviewRun,
+    run: &ReviewRun,
+    findings: &[domain::Finding],
+) -> Option<u32> {
+    let (from, to) = (reviewed_rev(previous)?, reviewed_rev(run)?);
+    let paths: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.lineage == domain::Lineage::New && f.line.is_some())
+        .map(|f| f.path.as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if paths.is_empty() {
+        return Some(0);
+    }
+    let changed = git_service::changed_lines(repo, from, to, &paths)
+        .inspect_err(|error| tracing::warn!(%error, "could not compare two reviewed trees"))
+        .ok()?;
+    Some(review::late(
+        findings,
+        &previous.coverage.included,
+        &changed,
+    ))
+}
+
 /// The files as the run reviewed them: the pull request's head or the kept
 /// tree in one batched object-store read, else the working tree. A file over
 /// [`MAX_FILE_TEXT_BYTES`], past [`MAX_REVIEWED_BYTES`] or unreadable is absent.
 fn reviewed_texts(repo: &Path, run: &ReviewRun, files: &[&str]) -> HashMap<String, String> {
-    let rev = match (&run.target, &run.tree_oid) {
-        (ReviewTarget::PullRequest { .. }, _) => Some(run.head_oid.as_str()),
-        (_, Some(tree)) => Some(tree.as_str()),
-        (_, None) => None,
-    };
-    let texts = match rev {
+    let texts = match reviewed_rev(run) {
         Some(rev) => {
             git_service::read_blobs(repo, rev, files, MAX_FILE_TEXT_BYTES, MAX_REVIEWED_BYTES)
         }
@@ -2051,7 +2546,13 @@ fn head_overlay(
     crate::graph::overlay(graph, read, &removed, ignore, head)
 }
 
+#[derive(Clone)]
 struct Launch {
+    router: crate::config::RouterConfig,
+    adaptive: bool,
+    specialist_model: Option<String>,
+    verify: bool,
+    reference: Option<String>,
     provider: String,
     printed: bool,
     options: domain::AgentLaunchOptions,

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use domain::{Finding, FindingReaction, ReviewSuppression, Severity, SuppressionKind};
 
+use crate::config::STYLE;
+
 const WINDOW_SECS: i64 = 30 * 86_400;
 const RULE_DISMISSALS: usize = 3;
 const STYLE_DISMISSALS: usize = 5;
-const STYLE: &str = "style";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Signal {

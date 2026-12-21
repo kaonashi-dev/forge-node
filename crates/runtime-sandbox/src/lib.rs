@@ -30,6 +30,18 @@ const REAP_GRACE: Duration = Duration::from_secs(5);
 pub struct Target {
     pub name: String,
     pub command: String,
+    pub paths: Vec<glob::Pattern>,
+}
+
+impl Target {
+    #[must_use]
+    pub fn impacted(&self, paths: &[&str]) -> bool {
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|pattern| paths.iter().any(|path| pattern.matches(path)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +112,24 @@ pub fn parse(text: &str) -> Result<SandboxConfig, String> {
         if targets.iter().any(|t| t.name == name) {
             return Err(format!("checks.toml: target `{name}` is listed twice"));
         }
+        let mut paths = Vec::new();
+        if let Some(value) = item.get("paths") {
+            let invalid =
+                || format!("checks.toml: `{name}` paths must be a non-empty list of valid globs");
+            for path in value
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(invalid)?
+            {
+                let path = path
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(invalid)?;
+                paths.push(glob::Pattern::new(path).map_err(|_| invalid())?);
+            }
+        }
         targets.push(Target {
+            paths,
             name: name.to_owned(),
             command: command.to_owned(),
         });

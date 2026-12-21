@@ -74,6 +74,7 @@ impl Daemon {
                 tier: Some(run.tier),
                 preset: Some(run.preset.clone()),
                 reviewers: domain::ReviewerOptions {
+                    reference: None,
                     count: Some(run.reviewers),
                     hypotheses: Vec::new(),
                 },
@@ -200,7 +201,7 @@ impl Daemon {
         }
         Ok(findings
             .into_iter()
-            .filter(|finding| finding.is_standing())
+            .filter(domain::Finding::is_to_fix)
             .collect())
     }
 

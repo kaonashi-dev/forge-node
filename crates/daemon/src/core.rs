@@ -14411,7 +14411,7 @@ pub(crate) mod tests {
             reachability: None,
         };
 
-        daemon.settle_review(&mut run, Ok(vec![finding]));
+        daemon.settle_review(&mut run, Ok(vec![finding]), None);
         assert_eq!(run.status, domain::ReviewStatus::Cancelled);
         let (_, findings) = daemon
             .review_store

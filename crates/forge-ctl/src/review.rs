@@ -35,6 +35,9 @@ pub(crate) enum ReviewCmd {
         /// Added after the preset's instructions; at most 4096 bytes.
         #[arg(long)]
         instructions: Option<String>,
+        /// Markdown spec in this checkout, GitHub issue (#123), or ticket reference.
+        #[arg(long)]
+        reference: Option<String>,
         /// The reviewer's model; defaults to `[review] model`, then the provider's own.
         #[arg(long)]
         model: Option<String>,
@@ -110,6 +113,9 @@ pub(crate) enum ReviewCmd {
     },
     /// Review each corpus case's reintroduced bug and report how many were found.
     Bench {
+        /// Independent replays per case.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=10))]
+        repeat: u8,
         corpus: PathBuf,
         /// Defaults to `./review-bench-<unix seconds>`.
         #[arg(long)]
@@ -160,9 +166,12 @@ pub(crate) enum KbCmd {
         #[arg(long)]
         file: Option<String>,
     },
-    /// Edit `architecture.md` or `patterns.json` in `$VISUAL`, `$EDITOR`, or
+    /// Edit `context.md`, `architecture.md` or `patterns.json` in `$VISUAL`, `$EDITOR`, or
     /// the `forge-editor` beside this binary; saved only when it changed.
     Edit {
+        /// Read the replacement from standard input instead of launching an editor.
+        #[arg(long)]
+        stdin: bool,
         #[arg(long)]
         workspace: Option<String>,
         file: String,
@@ -276,6 +285,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
             profile,
             preset,
             instructions,
+            reference,
             model,
             effort,
             reviewers,
@@ -333,6 +343,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
                 effort,
                 profile_id,
                 reviewers: domain::ReviewerOptions {
+                    reference,
                     count: reviewers,
                     hypotheses,
                 },
@@ -482,10 +493,11 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
             yes,
         ),
         ReviewCmd::Bench {
+            repeat,
             corpus,
             out,
             reviewers,
-        } => bench(app, client, &corpus, out, reviewers),
+        } => bench(app, client, &corpus, out, reviewers, repeat),
     }
 }
 
@@ -864,11 +876,15 @@ fn kb(app: &App, client: &Client, cmd: KbCmd) -> Result<(), u8> {
             }
             Ok(())
         }
-        KbCmd::Edit { workspace, file } => {
-            if !["architecture.md", "patterns.json"].contains(&file.as_str()) {
+        KbCmd::Edit {
+            workspace,
+            file,
+            stdin,
+        } => {
+            if !["context.md", "architecture.md", "patterns.json"].contains(&file.as_str()) {
                 return Err(usage_code(
                     app,
-                    &format!("{file} is derived from feedback; only architecture.md and patterns.json can be edited"),
+                    &format!("{file} is derived from feedback; edit context.md, architecture.md or patterns.json"),
                     &["forgectl", "review", "kb", "show"],
                 ));
             }
@@ -878,7 +894,24 @@ fn kb(app: &App, client: &Client, cmd: KbCmd) -> Result<(), u8> {
                 .find(|f| f.file == file)
                 .map(|f| f.content)
                 .unwrap_or_default();
-            let edited = edit_in_editor(&file, &current).map_err(|error| {
+            let edited = if stdin {
+                use std::io::Read as _;
+                let mut text = String::new();
+                std::io::stdin()
+                    .take(MAX_EDITED_BYTES as u64 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| {
+                        if n > MAX_EDITED_BYTES {
+                            Err("input is over 256 KiB".into())
+                        } else {
+                            Ok(text)
+                        }
+                    })
+            } else {
+                edit_in_editor(&file, &current)
+            }
+            .map_err(|error| {
                 app.fail(1, "editor_failed", &error, json!({ "file": file }), vec![])
             })?;
             if edited == current {
@@ -1226,6 +1259,13 @@ struct Corpus {
 
 #[derive(Deserialize)]
 struct Case {
+    #[serde(default)]
+    clean: bool,
+    #[serde(default)]
+    concepts: Vec<String>,
+    #[serde(default)]
+    related: Vec<String>,
+    patch: Option<String>,
     id: String,
     commit: String,
     path: String,
@@ -1256,6 +1296,7 @@ fn bench(
     corpus: &Path,
     out: Option<PathBuf>,
     reviewers: Option<u8>,
+    repeat: u8,
 ) -> Result<(), u8> {
     let bad = |message: String| {
         app.fail(
@@ -1296,51 +1337,88 @@ fn bench(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let out = out.unwrap_or_else(|| PathBuf::from(format!("review-bench-{stamp}")));
-    let scratch = std::env::temp_dir().join(format!("forge-review-bench-{stamp}"));
+    let scratch = tempfile_dir().map_err(bad)?;
 
     let mut rows = Vec::new();
-    for case in &parsed.cases {
-        let started = Instant::now();
-        let worktree = scratch.join(&case.id);
-        let row = match bench_case(app, client, &repo, &worktree, case, reviewers) {
-            Ok((run, findings)) => {
-                let hit = findings.iter().any(|f| {
-                    f.path == case.path
-                        && f.line.is_some_and(|l| l.abs_diff(case.line) <= HIT_SLACK)
-                });
-                json!({
-                    "id": case.id, "hit": hit, "status": run.status, "findings": findings.len(),
-                    "score": run.score, "error": run.error, "review_id": run.id,
-                })
-            }
-            Err(error) => json!({
-                "id": case.id, "hit": false, "status": "Error", "findings": 0,
-                "score": null, "error": error, "review_id": null,
-            }),
-        };
-        let _ = git(
-            &repo,
-            &["worktree", "remove", "--force", &worktree.to_string_lossy()],
-        );
-        let mut row = row;
-        row["note"] = json!(case.note);
-        row["duration_secs"] = json!(started.elapsed().as_secs_f64());
-        rows.push(row);
+    for (index, case) in parsed.cases.iter().enumerate() {
+        for attempt in 1..=repeat {
+            let started = Instant::now();
+            let worktree = scratch.join(format!("case-{index}-{attempt}"));
+            let row = match bench_case(app, client, &repo, &worktree, case, reviewers) {
+                Ok((run, findings)) => {
+                    let actionable = findings.iter().filter(|f| f.is_to_fix()).count();
+                    let hit = if case.clean {
+                        actionable == 0
+                    } else {
+                        findings.iter().any(|f| {
+                            f.is_to_fix()
+                                && f.path == case.path
+                                && f.line.is_some_and(|l| l.abs_diff(case.line) <= HIT_SLACK)
+                                && matches_concepts(
+                                    &case.concepts,
+                                    &format!("{} {}", f.title, f.body),
+                                )
+                        })
+                    };
+                    json!({
+                        "completed": run.status == ReviewStatus::Completed, "actionable": actionable,
+                        "id": case.id, "hit": hit, "status": run.status, "findings": findings.len(),
+                        "score": run.score, "error": run.error, "review_id": run.id,
+                    })
+                }
+                Err(error) => json!({
+                    "id": case.id, "hit": false, "status": "Error", "findings": 0,
+                    "score": null, "error": error, "review_id": null,
+                }),
+            };
+            let _ = git(
+                &repo,
+                &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+            );
+            let mut row = row;
+            row["attempt"] = json!(attempt);
+            row["clean"] = json!(case.clean);
+            row["note"] = json!(case.note);
+            row["duration_secs"] = json!(started.elapsed().as_secs_f64());
+            rows.push(row);
+        }
     }
     let _ = std::fs::remove_dir_all(&scratch);
 
-    let hits = rows.iter().filter(|row| row["hit"] == true).count();
-    #[allow(clippy::cast_precision_loss, reason = "a corpus has tens of cases")]
-    let recall = if rows.is_empty() {
-        0.0
-    } else {
-        hits as f64 / rows.len() as f64
-    };
-    let report = json!({ "cases": rows, "total": rows.len(), "hits": hits, "recall": recall });
+    let valid: Vec<_> = rows.iter().filter(|r| r["completed"] == true).collect();
+    let errors = rows.len() - valid.len();
+    let bugs = valid.iter().filter(|r| r["clean"] == false).count();
+    let controls = valid.len() - bugs;
+    let hits = valid
+        .iter()
+        .filter(|r| r["clean"] == false && r["hit"] == true)
+        .count();
+    let noisy = valid
+        .iter()
+        .filter(|r| r["clean"] == true && r["hit"] == false)
+        .count();
+    let unstable = rows
+        .chunks(usize::from(repeat))
+        .filter(|group| {
+            group
+                .iter()
+                .filter(|r| r["completed"] == true)
+                .map(|r| &r["hit"])
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair[0] != pair[1])
+        })
+        .count();
+    let recall = ratio(hits, bugs);
+    let mut times: Vec<_> = valid
+        .iter()
+        .filter_map(|r| r["duration_secs"].as_f64())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    let p95 = times.get((times.len() * 95).div_ceil(100).saturating_sub(1));
+    let report = json!({ "cases": rows, "total": rows.len(), "bugs":bugs,"hits": hits, "recall": recall, "errors":errors,"controls":controls,"false_positive_rate":ratio(noisy,controls),"unstable_cases":unstable,"p95_seconds":p95 });
     let mut markdown = format!(
-        "# Forge Review bench\n\nRecall: {hits}/{} ({:.0}%)\n\n| Case | Hit | Status | Findings | Score | Seconds |\n|---|---|---|---|---|---|\n",
-        rows.len(),
-        recall * 100.0
+        "# Forge Review bench\n\nDefects found: {hits}/{bugs} · Noisy controls: {noisy}/{controls} · Errors: {errors} · Unstable cases: {unstable}\n\n| Case | Pass | Status | Findings | Score | Seconds |\n|---|---|---|---|---|---|\n"
     );
     for row in &rows {
         markdown.push_str(&format!(
@@ -1370,8 +1448,25 @@ fn bench(
                 vec![],
             )
         })?;
-    app.print_ok(json!({ "out": out, "total": rows.len(), "hits": hits, "recall": recall }));
+    app.print_ok(json!({ "out": out, "total": rows.len(), "hits": hits, "recall": recall, "errors":errors,"controls":controls,"noisy":noisy,"unstable_cases":unstable }));
     Ok(())
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the corpus is bounded to one MiB"
+)]
+fn ratio(n: usize, total: usize) -> Option<f64> {
+    (total > 0).then(|| n as f64 / total as f64)
+}
+
+fn matches_concepts(concepts: &[String], description: &str) -> bool {
+    let text = description.to_ascii_lowercase();
+    concepts.iter().all(|group| {
+        group
+            .split('|')
+            .any(|term| !term.is_empty() && text.contains(&term.to_ascii_lowercase()))
+    })
 }
 
 /// Check out the fix's commit, reverse-apply the fix as an uncommitted change,
@@ -1387,10 +1482,30 @@ fn bench_case(
     let path = worktree.to_string_lossy();
     git(repo, &["worktree", "add", "--detach", &path, &case.commit])?;
     let parent = format!("{}^", case.commit);
-    let fix = git(worktree, &["diff", &parent, &case.commit, "--", &case.path])?;
+    let fix = if let Some(patch) = &case.patch {
+        patch.clone()
+    } else {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            &parent,
+            &case.commit,
+            "--",
+            &case.path,
+        ];
+        args.extend(case.related.iter().map(String::as_str));
+        git(worktree, &args)?
+    };
     let patch = worktree.join(".forge-bench.patch");
     std::fs::write(&patch, fix).map_err(|e| e.to_string())?;
-    let applied = git(worktree, &["apply", "-R", &patch.to_string_lossy()]);
+    let applied = if case.patch.is_some() {
+        git(
+            worktree,
+            &["apply", "--unidiff-zero", &patch.to_string_lossy()],
+        )
+    } else {
+        git(worktree, &["apply", "-R", &patch.to_string_lossy()])
+    };
     let _ = std::fs::remove_file(&patch);
     applied?;
 
@@ -1422,6 +1537,7 @@ fn bench_case(
             effort: None,
             profile_id: None,
             reviewers: domain::ReviewerOptions {
+                reference: None,
                 count: reviewers,
                 hypotheses: Vec::new(),
             },

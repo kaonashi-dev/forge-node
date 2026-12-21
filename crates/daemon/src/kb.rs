@@ -96,7 +96,17 @@ impl Daemon {
         }
     }
 
-    /// The four files: a person's `architecture.md` before the daemon's.
+    pub(crate) fn project_brief(&self, project: ProjectId) -> Result<String, ProtocolError> {
+        Ok(self
+            .review_store
+            .kb_entries(project, now())
+            .map_err(db_err)?
+            .into_iter()
+            .find(|entry| entry.file == knowledge_base::CONTEXT)
+            .map(|entry| entry.content)
+            .unwrap_or_default())
+    }
+
     pub(crate) fn kb_files(&self, project: ProjectId) -> Result<Vec<KbFile>, ProtocolError> {
         let entries = self
             .review_store
@@ -114,6 +124,17 @@ impl Daemon {
             .filter(|e| e.file == knowledge_base::PATTERNS)
             .collect();
         let mut files = Vec::new();
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.file == knowledge_base::CONTEXT)
+        {
+            files.push(KbFile {
+                file: entry.file.clone(),
+                content: entry.content.clone(),
+                source: entry.source.clone(),
+                updated_at: stamp(entry.created_at),
+            });
+        }
         if let Some(entry) = architecture {
             files.push(KbFile {
                 file: entry.file.clone(),
@@ -174,12 +195,19 @@ impl Daemon {
                 .map(|f| f.content.clone())
                 .unwrap_or_default()
         };
-        knowledge_base::excerpts(
+        let mut excerpts = knowledge_base::excerpts(
             &text(knowledge_base::ARCHITECTURE),
             &text(knowledge_base::LEARNED_RULES),
             paths,
             budget,
-        )
+        );
+        let patterns =
+            knowledge_base::parse_patterns(&text(knowledge_base::PATTERNS)).unwrap_or_default();
+        let relevant = knowledge_base::relevant_patterns(paths, &patterns, budget / 4);
+        if !relevant.is_empty() {
+            excerpts.insert(0, (knowledge_base::PATTERNS.into(), relevant));
+        }
+        excerpts
     }
 
     pub(crate) fn get_kb(&self, workspace_id: WorkspaceId) -> Result<Response, ProtocolError> {

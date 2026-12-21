@@ -603,7 +603,7 @@ fn catalog() -> Vec<Tool> {
             &["review", "start"],
             json!({ "workspace": string, "pr": { "type": "integer", "minimum": 1 }, "base": string, "tier": { "type": "string", "enum": ["quick", "standard", "deep"] },
                 "provider": string, "profile": {"type":"string", "description":"Reviewer account name or UUID. Defaults to your session's profile when the provider matches."}, "preset": string, "instructions": string, "model": string,
-                "effort": string, "wait": boolean, "reviewers": { "type": "integer", "minimum": 1, "maximum": 8 },
+                "reference": string, "effort": string, "wait": boolean, "reviewers": { "type": "integer", "minimum": 1, "maximum": 8 },
                 "hypotheses": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]{0,39}$", "description": format!("A built-in hypothesis ({}) or a reviewer the repository defines in .forge/review/reviewers/", domain::Hypothesis::ALL.iter().map(domain::Hypothesis::name).collect::<Vec<_>>().join(", ")) } } })).roles(NOT_A_WORKER),
         Tool::new("review_show", "A review run, its findings and its report: the verdict line, each hypothesis explored and the acknowledged scope.", &["review", "show"], json!({ "review": string }))
             .required(&["review"]).positional(&["review"]).roles(NOT_A_WORKER),

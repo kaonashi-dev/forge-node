@@ -102,7 +102,10 @@ and cover each with a criterion, or declare it out of scope with why: UntrustedR
 symlink or file the checkout controls), MemoryDiskDrift (state lost or wrong after a restart, a \
 stale cache), LifecycleCancelRetry (a cancel or retry that leaves work or a flag behind), \
 TransitionCleanup (what a reconnect, restart or replacement leaves pending), RaceCondition, \
-MigrationGap, BrokenContract, MissingValidation, AuthBypass.";
+MigrationGap, BrokenContract, MissingValidation, AuthBypass, MoneyFlow (amounts, currencies, \
+ledgers, idempotent payments), PerformanceRegression, TransactionAtomicity, Idempotency, \
+SensitiveDataExposure, BackwardCompatibility, BlockingIO, UnboundedGrowth, StateMachineViolation, \
+TestQuality, DataIsolation, TimeAndDate, ObservabilityGap.";
 
 pub const SPEC_BLOCK: &str = "\
 ```json

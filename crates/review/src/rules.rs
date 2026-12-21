@@ -156,7 +156,8 @@ fn parse_rule(text: &str) -> Result<Rule, String> {
         "P0" => Severity::P0,
         "P1" => Severity::P1,
         "P2" => Severity::P2,
-        other => return Err(format!("`severity` `{other}` must be P0, P1 or P2")),
+        "Nit" => Severity::Nit,
+        other => return Err(format!("`severity` `{other}` must be P0, P1, P2 or Nit")),
     };
     let category = string("category")?;
     let scope = match front.get("scope") {

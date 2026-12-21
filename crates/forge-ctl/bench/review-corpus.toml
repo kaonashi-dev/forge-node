@@ -8,6 +8,7 @@
 
 [[case]]
 id = "idle-resets-typed-flag"
+concepts = ["idle", "typed|dispatch|prompt"]
 commit = "c7eb703fc991873dae109b1cbf8862d721ad8d89"
 path = "crates/daemon/src/orchestration/mod.rs"
 line = 636
@@ -15,6 +16,7 @@ note = "Becoming idle did not reset typed_this_idle, so a prompt typed before th
 
 [[case]]
 id = "waiting-counts-as-idle-for-dispatch"
+concepts = ["waiting", "idle|deliver|dispatch"]
 commit = "c7eb703fc991873dae109b1cbf8862d721ad8d89"
 path = "crates/domain/src/orchestration/policy.rs"
 line = 45
@@ -22,6 +24,7 @@ note = "The dispatch policy treated an agent waiting on a person as busy and nev
 
 [[case]]
 id = "unsaved-changes-refusal"
+concepts = ["unsaved", "refusal|match|exhaustive"]
 commit = "c7eb703fc991873dae109b1cbf8862d721ad8d89"
 path = "crates/editor-core/src/command.rs"
 line = 196
@@ -29,6 +32,7 @@ note = "An edit refused for unsaved changes was not mapped to a refusal."
 
 [[case]]
 id = "pid-cast-wraps"
+concepts = ["pid", "cast|negative|wrap|overflow"]
 commit = "6b64619f83cee0bb5f20ef791d21adac96f78c17"
 path = "crates/daemon/src/diagnostics.rs"
 line = 110
@@ -36,6 +40,7 @@ note = "`pid as i32` wraps a large pid into a negative one, which signals a proc
 
 [[case]]
 id = "status-renames"
+concepts = ["rename", "parse|path|record"]
 commit = "6b64619f83cee0bb5f20ef791d21adac96f78c17"
 path = "crates/git-service/src/repository.rs"
 line = 144
@@ -43,6 +48,7 @@ note = "`git status -z` without --no-renames emits a second path per rename, whi
 
 [[case]]
 id = "poisoned-event-proxy"
+concepts = ["poison", "panic|expect|crash"]
 commit = "ac21a95a50dc0c6af7118fd6c4460c0eabe93c99"
 path = "crates/terminal-core/src/alacritty_engine.rs"
 line = 59
@@ -50,7 +56,30 @@ note = "`expect` on a poisoned lock panics the PTY thread instead of recovering.
 
 [[case]]
 id = "readiness-wrong-terminal"
+concepts = ["readiness", "terminal|stale|restart"]
 commit = "3fc5e84268611f120d9c52bcdf61dc9262090560"
-path = "crates/daemon/src/terminal.rs"
-line = 169
+path = "crates/daemon/src/actions/ready.rs"
+line = 238
+patch = '''
+--- a/crates/daemon/src/actions/ready.rs
++++ b/crates/daemon/src/actions/ready.rs
+@@ -238,2 +238 @@
+-            if session.terminal_id != Some(terminal_id)
+-                || run.readiness != ActionReadiness::Probing
++            if run.readiness != ActionReadiness::Probing
+'''
 note = "Readiness from a finished run's terminal could be applied to the session's new terminal."
+
+[[case]]
+id = "equivalent-terminal-check"
+clean = true
+commit = "3fc5e84268611f120d9c52bcdf61dc9262090560"
+path = "crates/daemon/src/actions/ready.rs"
+line = 238
+patch = '''
+--- a/crates/daemon/src/actions/ready.rs
++++ b/crates/daemon/src/actions/ready.rs
+@@ -238 +238 @@
+-            if session.terminal_id != Some(terminal_id)
++            if Some(terminal_id) != session.terminal_id
+'''
