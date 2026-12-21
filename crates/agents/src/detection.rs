@@ -215,6 +215,13 @@ pub(crate) enum RunOutcome {
 /// throughout so it can be killed on timeout; a notifier thread reports
 /// completion through an mpsc channel and `recv_timeout` bounds the wait.
 pub(crate) fn run_bounded(run: BoundedRun<'_>) -> RunOutcome {
+    run_cancellable(run, None)
+}
+
+pub(crate) fn run_cancellable(
+    run: BoundedRun<'_>,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> RunOutcome {
     let mut cmd = command_for(run.program);
     cmd.args(run.args)
         .stdin(if run.input.is_some() {
@@ -274,7 +281,22 @@ pub(crate) fn run_bounded(run: BoundedRun<'_>) -> RunOutcome {
     });
 
     let deadline = Instant::now() + run.timeout;
-    match rx.recv_timeout(run.timeout) {
+    let received = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = if let Some(cancelled) = cancelled {
+            if cancelled() {
+                break Err(RecvTimeoutError::Timeout);
+            }
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            result => break result,
+        }
+    };
+    match received {
         // Closed pipes do not prove an exit: a program can close both and
         // keep running, so the wait is bounded by the same deadline.
         Ok((stdout, stderr)) => match wait_until(&mut child, deadline) {

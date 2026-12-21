@@ -885,6 +885,61 @@ fn the_approved_specs_risks_are_reviewed_before_what_the_diff_words_suggest() {
 }
 
 #[test]
+fn router_preserves_reserved_reviewers_and_prioritizes_included_files() {
+    let files = [
+        file("job.rs", "-send_once();"),
+        file("webhook.rs", "+retry();"),
+    ];
+    let specialists = [
+        specialist("Invoices", &["invoice"], true),
+        specialist("Delivery", &["delivery"], false),
+    ];
+    let baseline = select(
+        6,
+        &[],
+        &files,
+        true,
+        &[Hypothesis::AuthBypass],
+        &specialists,
+    );
+    let request = router::Request::new(&baseline, &files, &specialists).unwrap();
+    let intent = review::Intent {
+        text: "Retry lost acknowledgements".into(),
+        ..Default::default()
+    };
+    let prompt = request.prompt(Some(&intent), &[]);
+    assert!(prompt.contains("Retry lost acknowledgements") && prompt.contains("-send_once()"));
+    let answer =
+        r#"{"hypotheses":[{"name":"Idempotency","files":[0],"reason":"lost acknowledgement"}]}"#;
+    let routed = request.parse(answer).unwrap();
+    assert_eq!(routed.choices[..4], baseline[..4]);
+    assert_eq!(routed.choices[4].hypothesis, Hypothesis::Idempotency);
+    assert_eq!(routed.choices[5], baseline[4]);
+    let mut plan = plan(&names(&routed.choices), &files, &specialists);
+    routed.focus(&mut plan);
+    assert_eq!(plan.agents[4].slice_paths, ["job.rs", "webhook.rs"]);
+    assert!(request
+        .parse(&answer.replace("Idempotency", "Delivery"))
+        .is_some());
+    for name in [
+        "Unknown",
+        "IntentGap",
+        "Correctness",
+        "AuthBypass",
+        "Invoices",
+    ] {
+        assert!(request
+            .parse(&answer.replace("Idempotency", name))
+            .is_none());
+    }
+    assert!(request.parse(&answer.replace("[0]", "[2]")).is_none());
+    assert!(request.parse("not json").is_none());
+    assert!(router::Request::new(&baseline[..4], &files, &specialists).is_none());
+    let explicit = select(3, &[Hypothesis::DeadCode], &files, false, &[], &[]);
+    assert!(router::Request::new(&explicit, &files, &[]).is_none());
+}
+
+#[test]
 fn specialist_risks_can_win_the_only_open_seat_without_a_model() {
     for (path, patch, expected) in [
         (

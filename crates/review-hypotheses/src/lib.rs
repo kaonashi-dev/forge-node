@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use domain::{DiffFile, Finding, Hypothesis, HypothesisChoice};
 use review::Specialist;
 
+pub mod router;
+
 pub const MAX_AGENTS: usize = 8;
 
 /// Fallback order and tie-breaker, broad hypotheses first.

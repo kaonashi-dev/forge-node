@@ -561,7 +561,7 @@ ordinary read-only `SessionKind::Agent` titled `Forge Review · <Hypothesis>`
 with its own `--session-id`, all launched together and each given the full
 `timeout_secs`. A run's `reviewers.count` or `reviewers.hypotheses` override it; a count of 1
 with no hypotheses is the single v1 reviewer, prompt and answer unchanged.
-Without `reviewers.hypotheses`, the worker chooses them once the diff is
+Without `reviewers.hypotheses`, the worker builds a local ranking once the diff is
 known (`review_hypotheses::select`): each hypothesis with signals scores one per
 added line, of the first 2 000 of the files in the pack, that names one of its
 signal words, and two per changed path that does. Signals are whole identifier
@@ -587,13 +587,16 @@ order below; the rest come from that order: `IntentGap`, `Correctness`,
 `MemoryDiskDrift`, then `ResourceLeak`, `DefaultMismatch`, `ConfigDrift`,
 `InconsistentPattern`, `DeadCode`, `NPlusOneQuery`, and last the narrow classes
 `RaceCondition`, `UntrustedRepoInput`, `MigrationGap`, `RetryNesting`,
-`AuthBypass`, `MoneyFlow`, which only their signals bring in. `MoneyFlow` hunts
+`AuthBypass`, `MoneyFlow`, `PerformanceRegression`, `TransactionAtomicity`,
+`Idempotency`, `SensitiveDataExposure`, `BackwardCompatibility`, `BlockingIO`,
+`UnboundedGrowth`, `StateMachineViolation`, `TestQuality`, `DataIsolation`,
+`TimeAndDate` and `ObservabilityGap`. `MoneyFlow` hunts
 money handled as something else: floats, rounding, mixed currencies, splits that
 do not sum, a debit and its credit outside one transaction, a payment a retry or
 a duplicated webhook runs twice, refunds past the capture, payment states out of
 order, stale exchange rates, period cut-offs in the wrong time zone, and card or
 account numbers in logs. A repository reviewer is never
-in that order: `always`, its signals or a request bring it in. Requested hypotheses are taken
+in that order: `always`, its signals, the router or a request bring it in. Requested hypotheses are taken
 as given, so a run that names its hypotheses has no generalist unless it names
 `Correctness`. The run records each choice and its reason (`requested`,
 `stated intent`, `generalist`, `repository`, `approved spec risk`, `default order`, or `diff: cancel ×3, drop ×1`) in
@@ -601,6 +604,31 @@ as given, so a run that names its hypotheses has no generalist unless it names
 nothing. The pack is written once; each agent also reads
 `slice-<Hypothesis>.md` beside it, naming the files whose path or patch matches
 its keywords (every file when none does) and its instruction.
+
+#### Routing the open slots
+
+`[review.router] enabled = true` adds one non-interactive CLI call only when
+an automatic parallel run has included files and seats left after intent,
+correctness, `always` and approved risks. It runs outside the checkout. The
+router receives the candidates, redacted intent (PR title, description, commits
+and spec when available), a changed-function sample and excerpts of both sides
+of the diff (up to 64 included files sharing 20 KiB of patch text). It can
+rank built-ins or repository specialists, even without signal matches. No
+reviewer session is spent on routing. `router:` reasons appear in coverage.
+Validated file IDs go first in the slice, keeping the keyword matches too.
+Unfilled seats retain the local ranking. Unknown or duplicate specialists,
+invalid IDs, bad responses, timeouts and unavailable models fall back to that
+ranking with a coverage note. Adaptive trimming runs after routing.
+
+See [config.example.toml](config.example.toml) for named Opus, DeepSeek and GPT
+variants. Set `variant` to a table name or omit it to use a table named after
+the review provider. Otherwise the default is Haiku on Claude and the recent
+model on OpenCode, low effort, up to 10 seconds (at most half the remaining
+review budget). An OpenCode `provider/model#variant` keeps its suffix; an empty
+effort adds none. A variant never changes provider or account. A mismatched
+variant, profile with custom arguments, existing OpenCode inline config or
+unsupported provider uses local selection. Disable routing to compare the same
+`forgectl review bench` corpus and reviewer count without the extra call.
 
 `Correctness` is the swarm's generalist: the single reviewer's hunt over every
 enabled category, so a defect no specialist is named for still has a reviewer,

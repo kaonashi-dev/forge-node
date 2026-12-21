@@ -379,6 +379,7 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let mut queued = run.clone();
         let launch = Launch {
+            router: config.review.router.clone(),
             adaptive,
             specialist_model,
             verify: config.review.verify_findings,
@@ -1301,6 +1302,31 @@ impl Daemon {
                 )
             })
             .unwrap_or_default();
+        let mut routing = review_hypotheses::router::Routing::default();
+        if launch.router.enabled {
+            if let Some(request) = review_hypotheses::router::Request::new(
+                &run.coverage.hypotheses,
+                &included,
+                &launch.specialists,
+            ) {
+                let prompt = request.prompt(meta.intent.as_ref(), &extras.graph);
+                let result = self
+                    .rank_risks(launch, run.id, prompt, budget_ends)
+                    .and_then(|answer| request.parse(&answer).ok_or("invalid recommendation"));
+                if self.lock().review_cancel.contains(&run.id) {
+                    return Err(End::Cancelled);
+                }
+                match result {
+                    Ok(chosen) => {
+                        routing = chosen;
+                        run.coverage.hypotheses = std::mem::take(&mut routing.choices);
+                    }
+                    Err(reason) => run.coverage.notes.push(format!(
+                        "Review router: {reason}; used diff signals and default order"
+                    )),
+                }
+            }
+        }
         if launch.adaptive && resolved.tier == Tier::Quick && run.coverage.truncated.is_empty() {
             run.coverage
                 .hypotheses
@@ -1373,7 +1399,8 @@ impl Daemon {
             }
             outputs.push((None, Ok(answered.output)));
         } else {
-            let plan = review_hypotheses::plan(&hypotheses, &included, &launch.specialists);
+            let mut plan = review_hypotheses::plan(&hypotheses, &included, &launch.specialists);
+            routing.focus(&mut plan);
             let mut agents = Vec::new();
             for spec in &plan.agents {
                 let name = spec.hypothesis.name();
@@ -2054,6 +2081,71 @@ impl Daemon {
         }
     }
 
+    fn rank_risks(
+        &self,
+        launch: &Launch,
+        id: ReviewId,
+        prompt: String,
+        deadline: Instant,
+    ) -> Result<String, &'static str> {
+        let cancelled = || self.lock().review_cancel.contains(&id);
+        let selection = launch
+            .router
+            .selection(&launch.provider)
+            .ok_or("no matching variant")?;
+        let provider = AgentProviderId::new(launch.provider.as_str());
+        let mut env = self.launch_environment();
+        let mut program = None;
+        if let Some(profile_id) = launch.profile {
+            let profile = self
+                .agent_profiles()
+                .into_iter()
+                .find(|p| p.id == profile_id && p.provider_id == provider)
+                .ok_or("profile unavailable")?;
+            if !profile.args.is_empty() {
+                return Err("profile requires custom launch arguments");
+            }
+            if let Some(path) = &profile.executable {
+                program = Some(
+                    agents::resolve_executable(path, &env)
+                        .ok_or("profile executable unavailable")?,
+                );
+            }
+            if profile.config_dir.is_some() {
+                let dir = self
+                    .profile_config_dir(&profile)
+                    .ok_or("account unavailable")?;
+                let descriptor = self
+                    .lock()
+                    .agents
+                    .descriptor(&provider)
+                    .cloned()
+                    .ok_or("provider unavailable")?;
+                env = agents::env_for_config_dir(&descriptor, &env, Some(&dir));
+            }
+        }
+        let program = match program {
+            Some(program) => program,
+            None => self
+                .verified_agent_executable(&provider)
+                .map_err(|_| "provider unavailable")?,
+        };
+        let timeout = Duration::from_secs(launch.router.timeout_secs)
+            .min(deadline.saturating_duration_since(Instant::now()) / 2);
+        if timeout.is_zero() || cancelled() {
+            return Err("no time remaining");
+        }
+        agents::review_router::rank(
+            &launch.provider,
+            &program,
+            selection,
+            env,
+            prompt,
+            timeout,
+            &cancelled,
+        )
+    }
+
     /// Where the reviewer's account keeps its transcripts: its profile's own
     /// directory, else the provider's default one.
     fn reviewer_config_dir(&self, launch: &Launch) -> Option<PathBuf> {
@@ -2456,6 +2548,7 @@ fn head_overlay(
 
 #[derive(Clone)]
 struct Launch {
+    router: crate::config::RouterConfig,
     adaptive: bool,
     specialist_model: Option<String>,
     verify: bool,

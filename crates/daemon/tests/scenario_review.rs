@@ -2915,6 +2915,7 @@ fn install_reviewers(harness: &common::Harness, answers: &[(&str, Option<String>
     let script = format!(
         "#!/bin/sh\n\
          if [ \"$1\" = --version ]; then echo '2.1.0 (Claude Code)'; exit 0; fi\n\
+         if [ \"$1\" = -p ]; then /bin/cat > {router_input}; /bin/cat {router_answer}; exit $?; fi\n\
          id=''\n\
          prev=''\n\
          for a in \"$@\"; do [ \"$prev\" = --session-id ] && id=$a; prev=$a; done\n\
@@ -2924,6 +2925,8 @@ fn install_reviewers(harness: &common::Harness, answers: &[(&str, Option<String>
          printf '%s\\n' \"$*\" >> {log}\n\
          case \"$*\" in\n{cases}esac\n\
          exec /bin/cat\n",
+        router_input = common::sh_quote(&harness.root().join("router-input").to_string_lossy()),
+        router_answer = common::sh_quote(&harness.root().join("router-answer").to_string_lossy()),
         log = common::sh_quote(&harness.root().join("invocations").to_string_lossy()),
     );
     common::write_executable(harness.bin(), "claude", &script);
@@ -4361,6 +4364,51 @@ fn every_reviewer_restarts_read_only_after_the_daemon_restarts() {
     }
     first.kill_leftover_sessions();
     second.kill_leftover_sessions();
+}
+
+#[test]
+fn router_selects_a_specialist_from_intent_without_a_diff_signal() {
+    let harness = common::Harness::new();
+    let chosen = ["IntentGap", "Correctness", "Idempotency"];
+    let answers: Vec<_> = chosen
+        .iter()
+        .map(|h| (*h, Some(v2_answer(h, &[]))))
+        .collect();
+    install_reviewers(&harness, &answers);
+    let text = serde_json::json!({"hypotheses":[{"name":"Idempotency", "files":[0], "reason":"Check replay after timeout"}]});
+    let response = serde_json::json!({"type":"result", "result":text.to_string()});
+    std::fs::write(harness.root().join("router-answer"), response.to_string()).unwrap();
+    let repo = seeded_repo();
+    git(repo.path(), &["checkout", "-qb", "delivery"]);
+    git(repo.path(), &["add", "."]);
+    git(
+        repo.path(),
+        &["commit", "-qm", "Retry orders after a timeout"],
+    );
+    let daemon = harness.boot();
+    let client = daemon.connect("scenario-review");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "claude" && p.detection.status.is_installed())
+    });
+    let workspace = workspace_at(&client, repo.path());
+    let events = client.events();
+    let id = start(&client, workspace, None).unwrap();
+    assert!(common::poll_until(common::DEADLINE, || chosen
+        .iter()
+        .all(|h| harness.root().join(format!("started-{h}")).exists())));
+    for agent in reviewer_sessions(&client) {
+        report_idle(&client, agent.id);
+    }
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        done.coverage.hypotheses[2].reason,
+        "router: Check replay after timeout"
+    );
+    let input = std::fs::read_to_string(harness.root().join("router-input")).unwrap();
+    assert!(input.contains("Retry orders after a timeout"));
 }
 
 #[test]

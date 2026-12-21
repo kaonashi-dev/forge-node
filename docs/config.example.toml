@@ -216,6 +216,27 @@ sandbox_env_whitelist = ["PATH", "HOME"]
 # expanded like [spec_runs] check_write_paths.
 sandbox_write_paths = ["~/.cargo", "~/.rustup", "~/.bun", "~/.npm", "~/Library/Caches"]
 
+[review.router]
+# One extra CLI call for open specialist slots, using the review's account.
+enabled = true
+model = "claude-haiku-5-5"     # OpenCode uses its recent model with this default
+effort = "low"
+timeout_secs = 10
+# variant = "opus"            # select a named variant for the matching provider
+# A variant named after a provider applies automatically when variant is unset.
+# [review.router.variants.opus]
+# provider = "claude"
+# model = "claude-opus-5-5"
+# effort = "low"
+# [review.router.variants.opencode]
+# provider = "opencode"
+# model = "opencode/deepseek-v4.1-flash"
+# effort = "low"
+# [review.router.variants.gpt]
+# provider = "opencode"
+# model = "openai/gpt-6.3-astra"
+# effort = "low"
+
 [spec_runs]
 # A spec run's checks run under the macOS sandbox: no view of Forge's home or
 # socket, writes only to the coder's checkout, the run's checks/ directory,

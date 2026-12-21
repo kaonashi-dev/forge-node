@@ -1606,6 +1606,8 @@ version = "0.1.11"
 dependencies = [
  "domain",
  "review",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -96,7 +96,7 @@ fn with_low_variant(model: String) -> String {
 }
 
 /// The model OpenCode last switched to: the first of `recent` in its state file.
-fn opencode_current_model(env: &ResolvedEnvironment) -> Option<String> {
+pub(crate) fn opencode_current_model(env: &ResolvedEnvironment) -> Option<String> {
     let state = env
         .get("XDG_STATE_HOME")
         .filter(|dir| !dir.is_empty())
@@ -169,7 +169,7 @@ pub fn draft(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Answer {
+pub(crate) enum Answer {
     Text(String),
     Error(String),
     Nothing,
@@ -177,7 +177,7 @@ enum Answer {
 
 /// Claude prints one result object; OpenCode prints one event per line, and
 /// both exit 0 with an error in the JSON for some failures.
-fn answer(provider: &str, stdout: &[u8]) -> Answer {
+pub(crate) fn answer(provider: &str, stdout: &[u8]) -> Answer {
     let mut text = String::new();
     for record in serde_json::Deserializer::from_slice(stdout).into_iter::<Value>() {
         let Ok(event) = record else {
