@@ -12,7 +12,7 @@ pub const MAX_AGENTS: usize = 8;
 /// The order hypotheses fill the reviewers the diff's signals left, the classes
 /// any change can fall into first. The narrow ones close it, past [`MAX_AGENTS`]
 /// of the others, so only their signals bring them in.
-pub const ORDER: [Hypothesis; 21] = [
+pub const ORDER: [Hypothesis; 22] = [
     Hypothesis::IntentGap,
     Hypothesis::Correctness,
     Hypothesis::BrokenContract,
@@ -34,6 +34,7 @@ pub const ORDER: [Hypothesis; 21] = [
     Hypothesis::MigrationGap,
     Hypothesis::RetryNesting,
     Hypothesis::AuthBypass,
+    Hypothesis::MoneyFlow,
 ];
 
 #[must_use]
@@ -58,6 +59,7 @@ pub fn instruction(hypothesis: &Hypothesis) -> &'static str {
         Hypothesis::MemoryDiskDrift => "Look for state that lives only in memory and is lost or wrong after a restart, an incremental result that differs from what a full rebuild would produce, and a cache that is not invalidated when its source changes. Compare what is written with what is read back.",
         Hypothesis::LifecycleCancelRetry => "Look for a cancel that does not reach the children, threads or processes the work started, a retry or restart that drops the original request's settings, a start that can run twice, and a flag or guard that one exit path (an error, an early return, a panic) leaves set.",
         Hypothesis::TransitionCleanup => "Look for what a transition leaves behind: pending requests, reads or queued work not reset on a reconnect, restart or replacement; an old answer accepted because its generation or id is not checked; a limit enforced when reading that writing does not enforce, or the reverse.",
+        Hypothesis::MoneyFlow => "Look for money handled as something else: an amount in a binary float, or rounded at the wrong step or with a rounding mode the rest of the code does not use; amounts in different currencies or minor units added or compared without conversion; a split, fee or allocation whose parts do not sum to the total; a debit and its credit, or a balance check and the debit it guards, that are not in one transaction, so a crash or a concurrent request leaves money created, lost or overdrawn; a charge, payout or transfer that a retry, a timeout or a duplicated webhook can execute twice because no idempotency key or unique constraint stops it; a refund, reversal or chargeback that can exceed what was captured; a negative, zero or overflowing amount accepted; a payment state moved backwards or skipped (settled before authorized); an exchange rate used without its timestamp or past its validity; a cut-off, statement or interest period computed in the wrong time zone; and a card number, account number or amount written to a log.",
         Hypothesis::Correctness => "Look for any defect the change introduces in an enabled category, whichever hypothesis it would fall under: a wrong result, a case the change does not handle, a caller it breaks, a failure it loses. You also own every rule in <rules>: a violation is yours to report.",
         Hypothesis::IntentGap => "Take each behaviour the pack's <intent> block states and trace its implementation end to end, through every layer it has to cross: wire type, handler, client and interface, or schema and code. Report a stated behaviour that is missing, partial or behaves differently from what is stated, anchored on the changed line where it enters the change (the new field, flag, handler or call) with `evidence` copied from that line, and in `body` quote the claim and name the layer it never reached. A claim with no changed line to anchor on goes in `summary`.",
         _ => "Look for defects the change introduces.",
@@ -157,6 +159,10 @@ pub fn keywords(hypothesis: &Hypothesis) -> &'static [&'static str] {
             "resync",
             "stale",
         ],
+        Hypothesis::MoneyFlow => &[
+            "amount", "balance", "currency", "ledger", "payment", "refund", "payout", "decimal",
+            "money", "fee",
+        ],
         _ => &[],
     }
 }
@@ -255,6 +261,34 @@ pub fn signals(hypothesis: &Hypothesis) -> &'static [&'static str] {
         ],
         Hypothesis::MigrationGap => &["migration", "migrations", "alter", "schema", "column"],
         Hypothesis::RetryNesting => &["backoff", "retry", "retries"],
+        Hypothesis::MoneyFlow => &[
+            "amount",
+            "amounts",
+            "balance",
+            "balances",
+            "currency",
+            "currencies",
+            "ledger",
+            "payment",
+            "payments",
+            "charge",
+            "refund",
+            "refunds",
+            "payout",
+            "payouts",
+            "invoice",
+            "cents",
+            "decimal",
+            "money",
+            "wallet",
+            "settlement",
+            "fee",
+            "fees",
+            "idempotency",
+            "chargeback",
+            "debit",
+            "credit",
+        ],
         _ => &[],
     }
 }

@@ -60,6 +60,7 @@ fn the_default_order_leads_with_what_any_change_can_fall_into() {
             H::UntrustedRepoInput,
             H::MigrationGap,
             H::RetryNesting,
+            H::MoneyFlow,
         ] {
             assert!(
                 !chosen.contains(&narrow),
@@ -881,4 +882,18 @@ fn the_approved_specs_risks_are_reviewed_before_what_the_diff_words_suggest() {
         "a risk already chosen is not chosen twice"
     );
     assert_eq!(chosen[2].reason, HypothesisChoice::SPEC_RISK);
+}
+
+#[test]
+fn a_change_to_money_brings_in_the_money_flow_reviewer() {
+    let files = [file(
+        "src/billing/refund.rs",
+        &added(&[
+            "let refund_amount = payment.amount - fee;",
+            "ledger.debit(account, refund_amount);",
+            "balance -= refund_amount;",
+        ]),
+    )];
+    let chosen = select(3, &[], &files, false, &[], &[]);
+    assert!(names(&chosen).contains(&Hypothesis::MoneyFlow), "{chosen:?}");
 }

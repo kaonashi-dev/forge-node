@@ -580,6 +580,8 @@ pub enum Hypothesis {
     MemoryDiskDrift,
     LifecycleCancelRetry,
     TransitionCleanup,
+    /// Money handled as money: amounts, currencies, ledgers, payments.
+    MoneyFlow,
     IntentGap,
     /// The swarm's generalist: any defect in an enabled category, and every rule.
     Correctness,
@@ -588,7 +590,7 @@ pub enum Hypothesis {
 }
 
 impl Hypothesis {
-    pub const ALL: [Hypothesis; 21] = [
+    pub const ALL: [Hypothesis; 22] = [
         Hypothesis::RaceCondition,
         Hypothesis::AuthBypass,
         Hypothesis::RetryNesting,
@@ -608,6 +610,7 @@ impl Hypothesis {
         Hypothesis::MemoryDiskDrift,
         Hypothesis::LifecycleCancelRetry,
         Hypothesis::TransitionCleanup,
+        Hypothesis::MoneyFlow,
         Hypothesis::IntentGap,
         Hypothesis::Correctness,
     ];
@@ -634,6 +637,7 @@ impl Hypothesis {
             Self::MemoryDiskDrift => "MemoryDiskDrift",
             Self::LifecycleCancelRetry => "LifecycleCancelRetry",
             Self::TransitionCleanup => "TransitionCleanup",
+            Self::MoneyFlow => "MoneyFlow",
             Self::IntentGap => "IntentGap",
             Self::Correctness => "Correctness",
             Self::Repository(name) => name.as_str(),

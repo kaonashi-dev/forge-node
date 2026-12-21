@@ -1015,7 +1015,7 @@ mod tests {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|w| w.len() > 1 && w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
             .collect();
-        assert_eq!(named.len(), 9, "{named:?}");
+        assert_eq!(named.len(), 10, "{named:?}");
         for name in named {
             assert!(crate::Hypothesis::from_name(name).is_some(), "{name}");
         }

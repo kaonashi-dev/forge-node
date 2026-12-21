@@ -587,8 +587,8 @@ const NIT_SEVERITY: &str = "Nit is below P2 and never blocks a merge or lowers t
      code smell (duplicated logic, a function doing two jobs, a misleading name, dead or \
      needlessly indirect code), a language feature used against its idiom (a hand-written loop \
      for what the standard library already does, a clone, conversion or `unwrap` the types make \
-     unnecessary, a reimplemented built-in), or syntax that can be simpler with the same \
-     behaviour. A nit is the one kind of best practice step 4 allows. A nit has category \
+     unnecessary, a reimplemented built-in, an amount formatted or rounded by hand where the \
+     project has a money type), or syntax that can be simpler with the same behaviour. A nit is the one kind of best practice step 4 allows. A nit has category \
      `style`, sits on a changed line, carries `evidence` like any finding and gives the simpler \
      form in `suggestion`. Report it only when that form is clearly simpler or more idiomatic, \
      not merely another taste, and never what a formatter or linter would flag. Nits come after \

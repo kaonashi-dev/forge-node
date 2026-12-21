@@ -572,7 +572,8 @@ never counts as `lock` and `pendingReads` counts as `pending` (`cancel`, `abort`
 `reconnect`, `pending`, `generation`, `limit`, `cap` at `TransitionCleanup`;
 `symlink`, `canonicalize`, `toml`, `gitattributes` at `UntrustedRepoInput`; `lock`,
 `Mutex`, `thread`, `spawn` at `RaceCondition`; `auth`, `token`, `permission` at
-`AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`; a repository
+`AuthBypass`; `migration`, `schema`, `alter` at `MigrationGap`; `amount`,
+`balance`, `currency`, `ledger`, `payment`, `refund`, `idempotency` at `MoneyFlow`; a repository
 reviewer's own `signals`). The first reviewers are `IntentGap` (only with a
 stated intent and `logic` enabled), `Correctness` (always), then the repository
 reviewers marked `always`, then the risk families the approved spec covers with criteria
@@ -586,7 +587,12 @@ order below; the rest come from that order: `IntentGap`, `Correctness`,
 `MemoryDiskDrift`, then `ResourceLeak`, `DefaultMismatch`, `ConfigDrift`,
 `InconsistentPattern`, `DeadCode`, `NPlusOneQuery`, and last the narrow classes
 `RaceCondition`, `UntrustedRepoInput`, `MigrationGap`, `RetryNesting`,
-`AuthBypass`, which only their signals bring in. A repository reviewer is never
+`AuthBypass`, `MoneyFlow`, which only their signals bring in. `MoneyFlow` hunts
+money handled as something else: floats, rounding, mixed currencies, splits that
+do not sum, a debit and its credit outside one transaction, a payment a retry or
+a duplicated webhook runs twice, refunds past the capture, payment states out of
+order, stale exchange rates, period cut-offs in the wrong time zone, and card or
+account numbers in logs. A repository reviewer is never
 in that order: `always`, its signals or a request bring it in. Requested hypotheses are taken
 as given, so a run that names its hypotheses has no generalist unless it names
 `Correctness`. The run records each choice and its reason (`requested`,
