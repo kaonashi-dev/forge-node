@@ -522,6 +522,8 @@ pub struct KbFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerOptions {
     #[serde(default)]
+    pub reference: Option<String>,
+    #[serde(default)]
     pub count: Option<u8>,
     #[serde(default)]
     pub hypotheses: Vec<Hypothesis>,
@@ -778,6 +780,8 @@ pub struct ReviewSuppression {
 /// `.forge/review/` of one workspace's working tree, answering `GetReviewConfig`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSettings {
+    #[serde(default)]
+    pub context: String,
     /// Resolved, so always one of `presets`.
     pub default_preset: String,
     /// The built-ins, then the repository's; one that replaces a built-in is listed once.

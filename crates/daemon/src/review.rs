@@ -219,7 +219,41 @@ impl Daemon {
             }
             notes.push(note);
         }
-        let context = read_context(&path, &source, &resolved.context, &mut notes);
+        let mut context = read_context(&path, &source, &resolved.context, &mut notes);
+        let brief = self.project_brief(self.workspace_project(workspace_id)?)?;
+        if !brief.trim().is_empty() {
+            notes.push("Project context: context.md".into());
+            for service in brief
+                .lines()
+                .filter_map(|line| line.strip_prefix("Service: "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if resolved.graph.repos.len() >= 16 {
+                    notes.push(
+                        "Context: further service references skipped at 16 repositories".into(),
+                    );
+                    break;
+                }
+                if !resolved.graph.repos.iter().any(|r| r == service) {
+                    resolved.graph.repos.push(service.to_owned());
+                }
+                resolved.graph.cross_repo = true;
+            }
+            context.insert(0, ("kb/context.md".into(), brief.clone()));
+        }
+        let reference = reviewers
+            .reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if reference.as_ref().is_some_and(|s| {
+            s.len() > 512 || s.contains(['\n', '\r', '\0', '?']) || review::redact(s).1 != 0
+        }) {
+            return Err(ProtocolError::invalid_request("Use a spec path or ticket reference without credentials or query parameters (512 bytes max)"));
+        }
+        let target_key = format!("{target_key}\0{reference:?}\0{brief}");
         drop(source);
         let key = format!(
             "{target_key}\0{provider}\0{:?}\0{:?}\0{}\0{:?}\0{}\0{:?}\0{parallel}\0{size}\0{:?}\0{:?}",
@@ -304,6 +338,7 @@ impl Daemon {
             instructions,
             options: options.clone(),
             reviewers: domain::ReviewerOptions {
+                reference: reference.clone(),
                 count: Some(size),
                 hypotheses: reviewers.hypotheses,
             },
@@ -320,6 +355,7 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let mut queued = run.clone();
         let launch = Launch {
+            reference,
             provider,
             printed: style.prints_answer(),
             options,
@@ -413,6 +449,59 @@ impl Daemon {
         Ok(Response::Reviews(runs))
     }
 
+    fn review_reference(
+        &self,
+        repo: &Path,
+        reference: &str,
+        ignore: &[String],
+        notes: &mut Vec<String>,
+    ) -> Result<String, End> {
+        let github = reference
+            .strip_prefix("https://")
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(host, path)| {
+                (host == "github.com"
+                    || self
+                        .config()
+                        .github
+                        .enterprise_hosts
+                        .iter()
+                        .any(|h| h == host))
+                    && path.contains("/issues/")
+            });
+        if github
+            || reference
+                .strip_prefix('#')
+                .is_some_and(|s| s.parse::<u64>().is_ok())
+        {
+            return git_service::issue_markdown(&self.github_cli(), repo, reference)
+                .map_err(|e| End::Failed(format!("Could not read selected issue: {e}")));
+        }
+        if reference.starts_with("https://")
+            || reference.rsplit_once('-').is_some_and(|(key, n)| {
+                key.chars().all(|c| c.is_ascii_alphanumeric()) && n.parse::<u64>().is_ok()
+            })
+        {
+            notes.push(format!(
+                "Ticket {reference}: reference only; Forge did not fetch its contents"
+            ));
+            return Ok("Ticket reference only. Do not assume acceptance criteria without reading the ticket.".into());
+        }
+        if !reference.ends_with(".md")
+            || Path::new(reference).is_absolute()
+            || reference.split('/').any(|c| c == ".." || c == ".git")
+            || review::excluded_path(reference, ignore)
+        {
+            return Err(End::Failed(
+                "Expected a checkout-relative .md file, #issue, HTTPS URL or ticket key".into(),
+            ));
+        }
+        read_repo_file(repo, reference, 64 * 1024)
+            .map_err(End::Failed)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| End::Failed(format!("Missing or empty spec: {reference}")))
+    }
+
     pub(crate) fn get_review_config(
         &self,
         workspace_id: WorkspaceId,
@@ -429,6 +518,7 @@ impl Daemon {
         let mut errors = repo.problems;
         errors.extend(note);
         Ok(Response::ReviewConfig(domain::ReviewSettings {
+            context: self.project_brief(project)?,
             default_preset,
             presets: repo
                 .presets
@@ -929,6 +1019,13 @@ impl Daemon {
             described.as_ref(),
             &mut run.coverage.notes,
         );
+        let intent = if let Some(reference) = &launch.reference {
+            let document =
+                self.review_reference(path, reference, &resolved.ignore, &mut run.coverage.notes)?;
+            Some(review::intent::attach(intent, reference, &document))
+        } else {
+            intent
+        };
         let commits: Vec<domain::CommitLine> =
             commits.into_iter().map(crate::core::commit_line).collect();
         let files: Vec<domain::DiffFile> =
@@ -980,13 +1077,49 @@ impl Daemon {
         let (mut pack, mut coverage) =
             review::build_pack(&meta, &commits, &files, resolved, &rules, context, nonce);
         let kb_budget = review::TierCaps::of(resolved.tier).kb_bytes;
-        let kb = if kb_budget > 0 && resolved.kb_enabled && self.config().review.kb_enabled {
+        let mut kb = if kb_budget > 0 && resolved.kb_enabled && self.config().review.kb_enabled {
             self.workspace_project(run.workspace_id)
                 .map(|project| self.kb_excerpts(project, &coverage.included, kb_budget))
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
+        if kb_budget > 0
+            && resolved.kb_enabled
+            && self.config().review.kb_enabled
+            && !coverage.included.is_empty()
+        {
+            let mut args = vec![
+                "--literal-pathspecs",
+                "log",
+                "-8",
+                "--format=%h %s",
+                "-i",
+                "--extended-regexp",
+                "--grep=^(revert|hotfix|incident|fix[:( ])",
+                "--",
+            ];
+            args.extend(coverage.included.iter().map(String::as_str));
+            match git_service::run_git(Some(path), &args) {
+                Ok(output) if output.success() && !output.truncated => {
+                    let mut history = output.stdout;
+                    if history.len() > 4096 {
+                        let mut cut = 4096;
+                        while !history.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        history.truncate(cut);
+                        coverage.notes.push("KB: history cut at 4 KiB".into());
+                    }
+                    if !history.is_empty() {
+                        kb.insert(0, ("git-history".into(),format!("Local fixes and reverts touching these paths. Check for regressions; subjects are not proof.\n{history}")));
+                    }
+                }
+                _ => coverage
+                    .notes
+                    .push("KB: local history unavailable or over budget".into()),
+            }
+        }
         let read: Vec<&str> = files
             .iter()
             .filter(|file| !file.binary && !coverage.excluded.contains(&file.path))
@@ -2071,6 +2204,7 @@ fn head_overlay(
 }
 
 struct Launch {
+    reference: Option<String>,
     provider: String,
     printed: bool,
     options: domain::AgentLaunchOptions,

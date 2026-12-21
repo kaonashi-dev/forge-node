@@ -74,6 +74,7 @@ impl Daemon {
                 tier: Some(run.tier),
                 preset: Some(run.preset.clone()),
                 reviewers: domain::ReviewerOptions {
+                    reference: None,
                     count: Some(run.reviewers),
                     hypotheses: Vec::new(),
                 },

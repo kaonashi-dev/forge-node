@@ -3108,6 +3108,7 @@ fn a_silent_agent_is_uncovered_and_all_silent_reviewers_fail() {
         effort: None,
         profile_id: None,
         reviewers: domain::ReviewerOptions {
+            reference: None,
             count: None,
             hypotheses,
         },
@@ -4083,6 +4084,7 @@ fn a_fix_loop_reviews_again_with_the_first_runs_preset_instructions_and_reviewer
         effort: Some("low".into()),
         profile_id: None,
         reviewers: domain::ReviewerOptions {
+            reference: None,
             count: None,
             hypotheses: vec![
                 domain::Hypothesis::AuthBypass,
@@ -4455,6 +4457,7 @@ fn a_repository_reviewer_joins_the_swarm_and_each_reviewer_is_checked_for_the_na
         effort: None,
         profile_id: None,
         reviewers: domain::ReviewerOptions {
+            reference: None,
             count: None,
             hypotheses,
         },

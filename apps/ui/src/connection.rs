@@ -233,6 +233,7 @@ pub enum Command {
         max_transcript_bytes: Option<u32>,
     },
     StartReview {
+        reference: Option<String>,
         generation: u64,
         target: domain::ReviewTarget,
         preset: Option<String>,
@@ -1060,8 +1061,10 @@ impl ConnectionHandle {
         provider: Option<String>,
         profile: Option<domain::AgentProfileId>,
         instructions: Option<String>,
+        reference: Option<String>,
     ) -> Result<(), String> {
         self.send(Command::StartReview {
+            reference,
             generation,
             target,
             preset,
@@ -3053,6 +3056,7 @@ fn fixture_session_changes(
 
 pub(crate) fn fixture_review_config() -> domain::ReviewSettings {
     domain::ReviewSettings {
+        context: String::new(),
         default_preset: "standard".into(),
         presets: vec![
             domain::ReviewPreset {
@@ -4011,6 +4015,7 @@ fn handle_live_command(
             generation: command_generation,
             target,
             preset,
+            reference,
             tier,
             provider,
             profile,
@@ -4030,7 +4035,10 @@ fn handle_live_command(
                     preset,
                     instructions,
                     domain::AgentLaunchOptions::default(),
-                    domain::ReviewerOptions::default(),
+                    domain::ReviewerOptions {
+                        reference,
+                        ..Default::default()
+                    },
                 )
                 .map_err(|error| error.to_string());
             sink(vec![UiEvent::ReviewStarted {

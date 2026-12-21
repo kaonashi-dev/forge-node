@@ -35,6 +35,9 @@ pub(crate) enum ReviewCmd {
         /// Added after the preset's instructions; at most 4096 bytes.
         #[arg(long)]
         instructions: Option<String>,
+        /// Markdown spec in this checkout, GitHub issue (#123), or ticket reference.
+        #[arg(long)]
+        reference: Option<String>,
         /// The reviewer's model; defaults to `[review] model`, then the provider's own.
         #[arg(long)]
         model: Option<String>,
@@ -160,9 +163,12 @@ pub(crate) enum KbCmd {
         #[arg(long)]
         file: Option<String>,
     },
-    /// Edit `architecture.md` or `patterns.json` in `$VISUAL`, `$EDITOR`, or
+    /// Edit `context.md`, `architecture.md` or `patterns.json` in `$VISUAL`, `$EDITOR`, or
     /// the `forge-editor` beside this binary; saved only when it changed.
     Edit {
+        /// Read the replacement from standard input instead of launching an editor.
+        #[arg(long)]
+        stdin: bool,
         #[arg(long)]
         workspace: Option<String>,
         file: String,
@@ -276,6 +282,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
             profile,
             preset,
             instructions,
+            reference,
             model,
             effort,
             reviewers,
@@ -333,6 +340,7 @@ pub(crate) fn dispatch(app: &App, client: &Client, cmd: ReviewCmd) -> Result<(),
                 effort,
                 profile_id,
                 reviewers: domain::ReviewerOptions {
+                    reference,
                     count: reviewers,
                     hypotheses,
                 },
@@ -864,11 +872,15 @@ fn kb(app: &App, client: &Client, cmd: KbCmd) -> Result<(), u8> {
             }
             Ok(())
         }
-        KbCmd::Edit { workspace, file } => {
-            if !["architecture.md", "patterns.json"].contains(&file.as_str()) {
+        KbCmd::Edit {
+            workspace,
+            file,
+            stdin,
+        } => {
+            if !["context.md", "architecture.md", "patterns.json"].contains(&file.as_str()) {
                 return Err(usage_code(
                     app,
-                    &format!("{file} is derived from feedback; only architecture.md and patterns.json can be edited"),
+                    &format!("{file} is derived from feedback; edit context.md, architecture.md or patterns.json"),
                     &["forgectl", "review", "kb", "show"],
                 ));
             }
@@ -878,7 +890,24 @@ fn kb(app: &App, client: &Client, cmd: KbCmd) -> Result<(), u8> {
                 .find(|f| f.file == file)
                 .map(|f| f.content)
                 .unwrap_or_default();
-            let edited = edit_in_editor(&file, &current).map_err(|error| {
+            let edited = if stdin {
+                use std::io::Read as _;
+                let mut text = String::new();
+                std::io::stdin()
+                    .take(MAX_EDITED_BYTES as u64 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| {
+                        if n > MAX_EDITED_BYTES {
+                            Err("input is over 256 KiB".into())
+                        } else {
+                            Ok(text)
+                        }
+                    })
+            } else {
+                edit_in_editor(&file, &current)
+            }
+            .map_err(|error| {
                 app.fail(1, "editor_failed", &error, json!({ "file": file }), vec![])
             })?;
             if edited == current {
@@ -1422,6 +1451,7 @@ fn bench_case(
             effort: None,
             profile_id: None,
             reviewers: domain::ReviewerOptions {
+                reference: None,
                 count: reviewers,
                 hypotheses: Vec::new(),
             },
