@@ -191,6 +191,7 @@ pub fn false_positives(
             "P0" => Severity::P0,
             "P1" => Severity::P1,
             "P2" => Severity::P2,
+            "Nit" => Severity::Nit,
             other => return Err(DbError::decode_msg("Severity", other, "unknown severity")),
         };
         Ok(FalsePositive {

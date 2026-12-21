@@ -74,6 +74,9 @@ pub enum Severity {
     P0,
     P1,
     P2,
+    /// A code smell, a misused language feature or syntax that could be simpler:
+    /// shown, never weighed in the score, the verdict or auto-approval.
+    Nit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,6 +720,12 @@ impl Finding {
     #[must_use]
     pub fn is_standing(&self) -> bool {
         self.decision != Some(FindingDecision::FalsePositive)
+    }
+
+    /// Standing and not a nit: what a fixer is sent unless a person picks the finding.
+    #[must_use]
+    pub fn is_to_fix(&self) -> bool {
+        self.is_standing() && self.severity != Severity::Nit
     }
 }
 

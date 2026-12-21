@@ -131,6 +131,7 @@ fn raw_finding(map: &Map<String, Value>) -> Option<RawFinding> {
         "P0" | "p0" => Severity::P0,
         "P1" | "p1" => Severity::P1,
         "P2" | "p2" => Severity::P2,
+        "Nit" | "nit" | "NIT" => Severity::Nit,
         _ => return None,
     };
     let number = |key| {

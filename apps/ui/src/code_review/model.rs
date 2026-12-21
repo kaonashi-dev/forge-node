@@ -12,17 +12,25 @@ pub fn verdict_line(run: &ReviewRun, findings: &[Finding]) -> Option<String> {
     let verdict = super::verdict_label(run.verdict?);
     let score = super::score_label(run.score);
     let headline = domain::review::headline(findings);
-    let count = findings
-        .iter()
-        .filter(|f| {
-            f.severity == Severity::P2
-                && f.is_standing()
-                && f.decision != Some(domain::FindingDecision::Accepted)
-        })
-        .count();
+    let open = |severity| {
+        findings
+            .iter()
+            .filter(|f| {
+                f.severity == severity
+                    && f.is_standing()
+                    && f.decision != Some(domain::FindingDecision::Accepted)
+            })
+            .count()
+    };
     let mut line = format!("{verdict} · {score} · {headline}");
-    if count > 0 {
-        line.push_str(&format!(" · {count} worth fixing"));
+    let worth_fixing = open(Severity::P2);
+    if worth_fixing > 0 {
+        line.push_str(&format!(" · {worth_fixing} worth fixing"));
+    }
+    match open(Severity::Nit) {
+        0 => {}
+        1 => line.push_str(" · 1 nit"),
+        nits => line.push_str(&format!(" · {nits} nits")),
     }
     Some(line)
 }
@@ -98,6 +106,7 @@ pub fn group_title(grouping: Grouping, key: &str) -> String {
     match (grouping, key) {
         (Grouping::Severity, "P0" | "P1") => format!("Blocks merge · {key}"),
         (Grouping::Severity, "P2") => format!("Worth fixing · {key}"),
+        (Grouping::Severity, "Nit") => "Nits".to_owned(),
         _ => key.to_owned(),
     }
 }
@@ -312,7 +321,7 @@ pub fn chat_update(run: &ReviewRun, findings: &[Finding], resolved: &[Finding]) 
     update
 }
 
-const SEVERITIES: [Severity; 3] = [Severity::P0, Severity::P1, Severity::P2];
+const SEVERITIES: [Severity; 4] = [Severity::P0, Severity::P1, Severity::P2, Severity::Nit];
 pub const STAGES: [ReviewStage; 4] = [
     ReviewStage::Diff,
     ReviewStage::Pack,
@@ -389,12 +398,12 @@ pub fn annotations(findings: &[Finding], file_paths: &[&str]) -> Vec<Annotation>
         .collect()
 }
 
-/// Every finding that is not dismissed, as one prompt within [`PROMPT_BUDGET`].
+/// Every finding that is neither dismissed nor a nit, as one prompt within [`PROMPT_BUDGET`].
 #[must_use]
 pub fn standing_prompt(findings: &[Finding]) -> (String, usize) {
     let standing: Vec<&Finding> = findings
         .iter()
-        .filter(|finding| finding.is_standing())
+        .filter(|finding| finding.is_to_fix())
         .collect();
     findings_prompt(&standing, PROMPT_BUDGET)
 }
@@ -486,8 +495,29 @@ mod tests {
             super::verdict_line(&run, &fs[..2]).as_deref(),
             Some("OK to merge · 4.0 / 5 · No blocking findings")
         );
+        fs.push(finding(6, "a", Some(6), Severity::Nit));
+        assert_eq!(
+            super::verdict_line(&run, &fs).as_deref(),
+            Some("OK to merge · 4.0 / 5 · No blocking findings · 3 worth fixing · 1 nit")
+        );
         run.verdict = None;
         assert_eq!(super::verdict_line(&run, &fs), None);
+    }
+
+    #[test]
+    fn nits_group_last_and_stay_out_of_the_fix_prompt() {
+        let findings = vec![
+            finding(1, "b.rs", Some(9), Severity::Nit),
+            finding(2, "a.rs", Some(4), Severity::P2),
+        ];
+        let groups = group_findings(&findings, Grouping::Severity);
+        let keys: Vec<&str> = groups.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["P2", "Nit"]);
+        assert_eq!(group_title(Grouping::Severity, "Nit"), "Nits");
+        let (prompt, left_out) = standing_prompt(&findings);
+        assert_eq!(left_out, 0);
+        assert!(prompt.contains("a.rs:4"));
+        assert!(!prompt.contains("b.rs:9"));
     }
 
     #[test]

@@ -60,8 +60,8 @@ Validation is what makes a finding a finding:
   is rewritten to `logic` before anything else reads it;
 - a `rule_id` is kept only when it names an in-scope rule whose `scope`
   matches the finding's own path, and then caps the finding's severity;
-  otherwise it is cleared. A finding in a disabled category without a rule is
-  dropped;
+  otherwise it is cleared. A `style` finding without a rule is a `Nit`, and a
+  finding in a disabled category without a rule is dropped;
 - its path must be in the diff, without `..` and not absolute, and its
   `evidence` must occur in the file. The comparison runs over non-blank lines on
   both sides with whitespace collapsed, and reads the first 40 evidence lines.
@@ -343,7 +343,7 @@ max_bytes = 65536               # 1..=256 KiB, every context file together
 logic = true
 security = true
 performance = true
-style = false
+style = true                    # nits: smells, unidiomatic code, syntax that could be simpler
 docs = false
 [ignore]
 paths = ["vendor/**", "*.generated.ts"]
@@ -355,7 +355,7 @@ repos = ["billing", "../shared"] # registered Forge projects: a name, or a path 
 enabled = true                  # the knowledge base in standard and deep packs
 [review.auto_approve]
 enabled = false
-risk_ceiling = "low"            # low (no findings) | medium (P2) | high (P1) | critical (anything but P0)
+risk_ceiling = "low"            # low (nits only) | medium (P2) | high (P1) | critical (anything but P0)
 min_score = 5
 require_clean_diff = true       # no file left out by a tier cap
 ```
@@ -615,6 +615,17 @@ while a finding could not be verified, no file left out by a tier cap when
 `require_clean_diff`, and the most severe finding within `risk_ceiling`.
 Marking or clearing a false positive recomputes it. Forge never acts on it.
 
+### Nits
+
+`Nit` is the severity below P2: a code smell, a language feature used against
+its idiom, or syntax that could be simpler with the same behaviour. The reviewer
+looks for them only after its hunt for defects, only on changed lines, and only
+while `style` is enabled and `strictness` is not `relajado`. A swarm's
+hypothesis and IntentGap reviewers never report them. A nit never counts toward
+the score, the verdict or `risk_ceiling`. **Fix with a new agent** and the fix
+loop leave nits out; sending one finding to an agent still sends a nit. Turn
+`style` off to stop them.
+
 ### Knowledge base
 
 One per project, in SQLite (`kb_entries`), never in the checkout. Four files:
@@ -802,7 +813,7 @@ Every key with its default:
   each finding's reachability (its kind and trigger) under its mechanism, and the
   hypotheses explored after the findings, with what each found.
 - The two-row header starts with the verdict, score, headline, remaining P2
-  count, head, agent, duration and **Run again**. **Partial coverage** opens
+  and nit counts, head, agent, duration and **Run again**. **Partial coverage** opens
   Summary when caps left files out; unchecked findings have a separate count.
   Only eligible runs say **auto-approvable**. The second row holds the tabs:
   **Findings** (the list, one finding at a time, and

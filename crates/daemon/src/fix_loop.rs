@@ -200,7 +200,7 @@ impl Daemon {
         }
         Ok(findings
             .into_iter()
-            .filter(|finding| finding.is_standing())
+            .filter(domain::Finding::is_to_fix)
             .collect())
     }
 

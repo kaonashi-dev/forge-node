@@ -1,7 +1,9 @@
 use domain::Tier;
 use toml::Value;
 
-pub const CATEGORIES: [&str; 5] = ["logic", "security", "performance", "style", "docs"];
+pub const CATEGORIES: [&str; 5] = ["logic", "security", "performance", STYLE, "docs"];
+/// The category of nits: a finding in it without a rule is never above [`domain::Severity::Nit`].
+pub const STYLE: &str = "style";
 const MAX_FINDINGS_LIMIT: i64 = 200;
 const MAX_CONTEXT_BYTES: i64 = 256 * 1024;
 
@@ -19,7 +21,7 @@ pub struct Categories(pub [bool; 5]);
 
 impl Default for Categories {
     fn default() -> Self {
-        Self([true, true, true, false, false])
+        Self([true, true, true, true, false])
     }
 }
 
@@ -94,7 +96,7 @@ impl Default for GraphSettings {
 /// How severe a finding an auto-approvable run may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RiskCeiling {
-    /// No findings at all: there is no severity below P2.
+    /// No findings but nits.
     Low,
     Medium,
     High,

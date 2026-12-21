@@ -496,7 +496,7 @@ fn the_prompt_names_the_language_the_pack_and_the_schema() {
         "4. Hunt for defects this change introduces in the code it touches. For each changed \
          hunk, read the code around it"
     ));
-    assert!(text.contains("in these categories: logic|security|performance."));
+    assert!(text.contains("in these categories: logic|security|performance|style."));
     assert!(text.contains("5. Verify. Keep a candidate only if you can name the input"));
     assert!(text.contains(
         "Drop it if it existed before this change, if a compiler, type checker or linter \
@@ -680,7 +680,7 @@ fn config_defaults_for_the_phase_two_keys() {
     assert_eq!(config.max_findings, 40);
     assert_eq!(
         config.categories.enabled().collect::<Vec<_>>(),
-        ["logic", "security", "performance"]
+        ["logic", "security", "performance", "style"]
     );
     assert_eq!(config.context.max_bytes, 65536);
 }
@@ -969,7 +969,7 @@ fn prompt_reflects_the_resolved_configuration() {
     r.instructions.clear();
     let text = prompt(&r, pack, NONCE);
     assert!(
-        text.contains("\"category\":\"logic|security|performance\""),
+        text.contains("\"category\":\"logic|security|performance|style\""),
         "{text}"
     );
     assert!(text.contains("`rule_id`") && text.contains("<rules-n0nce>"));
@@ -1099,11 +1099,13 @@ fn validate_drops_disabled_categories_unless_a_rule_backs_them() {
     backed.line = Some(23);
     let mut unknown = raw(Some(10), "line 10");
     unknown.category = "naming".into();
+    let mut without_style = resolved();
+    without_style.categories.set("style", false);
     let v = validate(
         output(vec![style, backed, unknown]),
         &changed(),
         &rules,
-        &resolved(),
+        &without_style,
         &[],
     )
     .unwrap();
@@ -3102,4 +3104,75 @@ fn an_approved_spec_states_the_intent_criteria_first_without_its_scope_or_design
         .text
         .starts_with("Approved spec, the criteria first:\n## Acceptance criteria"));
     assert!(!intent.text.contains("Windows"));
+}
+
+#[test]
+fn nits_never_move_the_score_the_verdict_or_auto_approval() {
+    let nits = with(&[Severity::Nit; 12]);
+    assert_eq!(score(&nits), 5.0);
+    assert_eq!(verdict(&nits, score(&nits)), Verdict::Ok);
+    let low = AutoApprove {
+        enabled: true,
+        risk_ceiling: RiskCeiling::Low,
+        min_score: 4.0,
+        require_clean_diff: true,
+    };
+    assert!(auto_approvable(&low, &nits, 5.0, &Coverage::default()));
+}
+
+#[test]
+fn a_style_finding_is_a_nit_unless_a_rule_names_it() {
+    let rules = [Rule {
+        category: "style".into(),
+        ..rule("naming", Severity::P1, "src/**")
+    }];
+    let mut style = raw(Some(2), "fn b() {}");
+    style.category = "style".into();
+    style.severity = Severity::P1;
+    let mut backed = ruled("naming", Severity::P0);
+    backed.category = "style".into();
+    backed.evidence = "let total = price * qty;".into();
+    backed.line = Some(23);
+    let v = validate(
+        output(vec![style, backed]),
+        &changed(),
+        &rules,
+        &resolved(),
+        &[],
+    )
+    .unwrap();
+    let severity_of = |evidence: &str| {
+        v.findings
+            .iter()
+            .find(|f| f.evidence == evidence)
+            .map(|f| f.severity)
+    };
+    assert_eq!(severity_of("fn b() {}"), Some(Severity::Nit));
+    assert_eq!(severity_of("let total = price * qty;"), Some(Severity::P1));
+}
+
+#[test]
+fn the_prompt_offers_nits_only_while_style_is_on_and_not_relaxed() {
+    let pack = std::path::Path::new("/p/pack.md");
+    let mut r = resolved();
+    let text = prompt(&r, pack, NONCE);
+    assert!(text.contains("\"severity\":\"P0|P1|P2|Nit\""), "{text}");
+    assert!(text.contains("Nit is below P2 and never blocks a merge"));
+    assert!(text.contains("reread the changed lines for nits"));
+    r.strictness = Strictness::Relajado;
+    assert!(!prompt(&r, pack, NONCE).contains("Nit"));
+    r.strictness = Strictness::Normal;
+    r.categories.set("style", false);
+    let text = prompt(&r, pack, NONCE);
+    assert!(text.contains("\"severity\":\"P0|P1|P2\""));
+    assert!(!text.contains("Nit"));
+}
+
+#[test]
+fn a_nit_parses_from_the_answer() {
+    let answer = ANSWER.replace("\"severity\":\"P2\"", "\"severity\":\"Nit\"");
+    assert_eq!(
+        parse_output(&answer).unwrap().findings[0].severity,
+        Severity::Nit
+    );
 }

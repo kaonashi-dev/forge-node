@@ -838,6 +838,7 @@ fn severity_ink(k: &Kit, severity: Severity) -> rune::Color {
         Severity::P0 => k.c.danger.fg,
         Severity::P1 => k.c.warning.fg,
         Severity::P2 => k.c.text_muted,
+        Severity::Nit => k.c.text_faint,
     }
 }
 

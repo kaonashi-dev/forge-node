@@ -4,7 +4,7 @@ use domain::{Finding, ReviewSuppression, Severity, Verdict};
 use sha2::{Digest, Sha256};
 
 use crate::clip;
-use crate::config::CATEGORIES;
+use crate::config::{CATEGORIES, STYLE};
 use crate::output::{RawFinding, ReviewOutput};
 use crate::pack::redact;
 use crate::presets::Resolved;
@@ -76,8 +76,9 @@ pub fn hunks(patch: &str) -> Vec<(u32, u32)> {
 
 /// Anchor, cap, dedupe and fingerprint the model's findings against the diff.
 /// A `rule_id` survives only when it names one of the in-scope `rules`, whose
-/// severity then caps the finding's; a finding in a disabled known category
-/// without one, or below `min_confidence`, is dropped.
+/// severity then caps the finding's; a `style` finding without one is a nit.
+/// A finding in a disabled known category without a rule, or below
+/// `min_confidence`, is dropped.
 ///
 /// # Errors
 /// More than half of the anchors fell outside the diff.
@@ -104,6 +105,9 @@ pub fn validate(
             match rule {
                 Some(rule) => raw.severity = raw.severity.max(rule.severity),
                 None => raw.rule_id = None,
+            }
+            if raw.rule_id.is_none() && raw.category == STYLE {
+                raw.severity = Severity::Nit;
             }
             capped(raw)
         })
@@ -463,7 +467,7 @@ pub fn auto_approvable(
     use crate::config::RiskCeiling;
     let worst = findings
         .iter()
-        .filter(|f| f.is_standing())
+        .filter(|f| f.is_to_fix())
         .map(|finding| finding.severity)
         .min();
     let within = match (settings.risk_ceiling, worst) {

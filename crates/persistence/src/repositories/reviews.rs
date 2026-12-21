@@ -610,6 +610,7 @@ const SEVERITIES: &[(Severity, &str)] = &[
     (Severity::P0, "P0"),
     (Severity::P1, "P1"),
     (Severity::P2, "P2"),
+    (Severity::Nit, "Nit"),
 ];
 const LINEAGES: &[(Lineage, &str)] = &[(Lineage::New, "new"), (Lineage::Persisting, "persisting")];
 const DECISIONS: &[(FindingDecision, &str)] = &[
