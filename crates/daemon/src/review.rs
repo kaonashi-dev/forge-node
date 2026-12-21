@@ -1023,9 +1023,18 @@ impl Daemon {
             _ => Vec::new(),
         };
         let runtime = if resolved.tier == Tier::Deep && self.config().review.sandbox_checks {
+            let mut impacted = paths;
+            impacted.extend(
+                changed_functions
+                    .iter()
+                    .flat_map(|f| f.callers.iter().map(|n| n.path.as_str())),
+            );
+            impacted.sort_unstable();
+            impacted.dedup();
             self.review_sandbox(
                 run,
                 path,
+                &impacted,
                 pull_request.is_some(),
                 budget_ends,
                 &mut coverage.notes,
@@ -1379,6 +1388,7 @@ impl Daemon {
         &self,
         run: &mut ReviewRun,
         path: &Path,
+        impacted: &[&str],
         pull_request: bool,
         deadline: Instant,
         notes: &mut Vec<String>,
@@ -1418,6 +1428,7 @@ impl Daemon {
             id.clone(),
             run.workspace_id,
             Some(crate::sandbox::ForReview {
+                impacted,
                 id: review_id,
                 deadline,
                 cancelled: &cancelled,
@@ -1430,6 +1441,14 @@ impl Daemon {
         run.sandbox_run_id = Some(id);
         if let Some(error) = &sandbox.error {
             notes.push(format!("Sandbox checks: {error}"));
+        } else if sandbox.targets.is_empty() {
+            notes.push("Sandbox checks: no targets matched the impacted paths".into());
+        } else {
+            notes.push(format!(
+                "Sandbox checks: {} targets selected for {} impacted paths",
+                sandbox.targets.len(),
+                impacted.len()
+            ));
         }
         sandbox
             .targets

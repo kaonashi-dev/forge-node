@@ -32,9 +32,21 @@ fn run() -> Run {
 
 fn target(command: &str) -> Target {
     Target {
+        paths: vec![],
         name: "t".into(),
         command: command.into(),
     }
+}
+
+#[test]
+fn scoped_checks_match_consumers_and_reject_invalid_globs() {
+    let checks = "[[targets]]\nname='e2e'\ncommand='true'\npaths=['ui/**/*.rs']";
+    let config = parse(checks).unwrap();
+    let check = &config.targets[0];
+    assert!(check.impacted(&["api.rs", "ui/src/view.rs"]));
+    assert!(!check.impacted(&["docs/view.md"]));
+    assert!(target("true").impacted(&[]));
+    assert!(parse(&checks.replace("ui/**/*.rs", "[")).is_err());
 }
 
 fn env() -> Vec<(String, String)> {
@@ -62,6 +74,7 @@ fn checks_toml_parses_and_bad_files_are_explained() {
     assert_eq!(
         config.targets,
         [Target {
+            paths: vec![],
             name: "test".into(),
             command: "cargo test".into()
         }]
