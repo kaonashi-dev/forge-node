@@ -1052,7 +1052,7 @@ impl Daemon {
                 approved.run_name
             ));
         }
-        let intent = stated_intent(
+        let (intent, references) = stated_intent(
             path,
             merge.as_deref(),
             head,
@@ -1060,6 +1060,29 @@ impl Daemon {
             described.as_ref(),
             &mut run.coverage.notes,
         );
+        let mut references = references;
+        // `gh` is handed only hosts Forge may log into; an issue elsewhere is a plain link.
+        let github = self.config().github.clone();
+        let (issues, elsewhere): (Vec<String>, Vec<String>) =
+            references.issues.drain(..).partition(|issue| {
+                issue.starts_with('#')
+                    || issue
+                        .strip_prefix("https://")
+                        .and_then(|rest| rest.split('/').next())
+                        .is_some_and(|host| {
+                            host == "github.com"
+                                || github.enterprise_hosts.iter().any(|h| h == host)
+                        })
+            });
+        references.others.extend(elsewhere);
+        let linked = linked_issues(&self.github_cli(), path, &issues, &mut run.coverage.notes);
+        if !linked.is_empty() || !references.others.is_empty() {
+            run.coverage.notes.push(format!(
+                "linked: {} issue(s) read, {} link(s) mentioned and not read",
+                linked.len(),
+                references.others.len()
+            ));
+        }
         let intent = if let Some(reference) = &launch.reference {
             let document =
                 self.review_reference(path, reference, &resolved.ignore, &mut run.coverage.notes)?;
@@ -1243,6 +1266,8 @@ impl Daemon {
             cross_repo,
             runtime,
             scope: scope.clone(),
+            linked,
+            referenced: references.others,
         };
         let (blocks, prompt_blocks) = review::blocks(&extras, resolved.tier, nonce, &mut coverage);
         pack.push_str(&blocks);
@@ -2163,7 +2188,7 @@ fn stated_intent(
     spec: Option<&str>,
     described: Option<&Described>,
     notes: &mut Vec<String>,
-) -> Option<review::Intent> {
+) -> (Option<review::Intent>, review::References) {
     let messages = match merge {
         Some(merge) => git_service::commit_messages(path, merge, head).unwrap_or_else(|error| {
             notes.push(format!(
@@ -2188,14 +2213,58 @@ fn stated_intent(
             body_truncated: commit.body_truncated,
         })
         .collect();
-    let mut intent = review::intent::build_with_spec(
+    let mut texts: Vec<&str> = described
+        .map(|d| vec![d.title.as_str(), d.body.as_str()])
+        .unwrap_or_default();
+    for commit in &commits {
+        texts.push(&commit.subject);
+        texts.push(&commit.body);
+    }
+    let (references, past) = review::references(&texts);
+    if past > 0 {
+        notes.push(format!(
+            "linked: {past} more issue(s) or link(s) past the caps were left out"
+        ));
+    }
+    let intent = review::intent::build_with_spec(
         spec,
         described.map(|d| d.title.as_str()),
         described.map(|d| d.body.as_str()),
         &commits,
-    )?;
-    intent.truncated |= messages.more || described.is_some_and(|d| d.body_truncated);
-    Some(intent)
+    )
+    .map(|mut intent| {
+        intent.truncated |= messages.more || described.is_some_and(|d| d.body_truncated);
+        intent
+    });
+    (intent, references)
+}
+
+/// Each linked issue as `gh` reads it, cut at [`review::MAX_LINKED_ISSUE_BYTES`]; one
+/// that cannot be read is a note, not a failure.
+fn linked_issues(
+    cli: &git_service::GitHubCli,
+    repo: &Path,
+    issues: &[String],
+    notes: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    let mut linked = Vec::new();
+    for issue in issues {
+        match git_service::issue_markdown(cli, repo, issue) {
+            Ok(mut text) => {
+                if text.len() > review::MAX_LINKED_ISSUE_BYTES {
+                    let mut cut = review::MAX_LINKED_ISSUE_BYTES;
+                    while !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.truncate(cut);
+                    text.push_str("\n(cut by Forge)");
+                }
+                linked.push((issue.clone(), text));
+            }
+            Err(error) => notes.push(format!("linked: {issue} could not be read: {error}")),
+        }
+    }
+    linked
 }
 
 type DiffStage = (

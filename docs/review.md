@@ -278,7 +278,19 @@ working-tree review reads the one open pull request the cached listing shows for
 the checkout's branch in the same project, if exactly one does, without asking
 the network. Never an agent's transcript or the prompts it was sent, so the
 review stays independent of the session it judges. An orchestration task's
-description is not a source. Trailers
+description is not a source.
+
+Issues and tickets the description or commits point at come in through
+`<linked-N>` (every tier, 24 KiB). `review::references` finds `#123` and issue
+URLs (closing keywords such as `Fixes` first, at most 5) and other links and
+ticket keys such as `PAY-412`, a Jira, Linear or Claude artifact URL (at most
+10; images and look-alikes such as `UTF-8` or `ADR-012` are skipped). The worker
+reads each issue with `gh issue view` in the checkout, cut at 4 KiB, but only
+for `#N` or a host Forge may log into (`github.com` and `[github]
+enterprise_hosts`); any other issue URL joins the links. The links are listed
+unread, and the prompt lets a reviewer read one with its own tools (an MCP
+server, say) as data, never writing to it. An issue that cannot be read and the
+references past the caps are coverage notes. Trailers
 (`Co-authored-by:`, `Signed-off-by:` and the like, any case),
 `fixup!`/`squash!`/`amend!` commits and repeated messages are dropped; every
 source, subjects included, is bounded before it is cleaned. The block is

@@ -8,6 +8,7 @@ mod lineage;
 mod output;
 mod pack;
 mod presets;
+mod refs;
 mod rules;
 mod scope;
 mod skills;
@@ -28,6 +29,7 @@ pub use presets::{
     auto_tier, builtins, default_preset, parse_presets, resolve, Preset, Resolved, CUSTOM_PRESET,
     DEFAULT_PRESET, MAX_INSTRUCTIONS_BYTES,
 };
+pub use refs::{references, References, MAX_LINKED_ISSUE_BYTES};
 pub use rules::{in_scope, parse_rules, Rule};
 pub use scope::{acknowledged_scope, MAX_SCOPE_BYTES};
 pub use skills::{valid_skill_name, MAX_SKILLS};
