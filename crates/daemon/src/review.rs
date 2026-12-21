@@ -92,6 +92,16 @@ impl Daemon {
         let path = self.workspace_path(workspace_id)?;
         let config = self.config();
         let provider = provider.unwrap_or_else(|| config.review.provider.clone());
+        let adaptive = config.review.adaptive_swarm
+            && reviewers.count.is_none()
+            && reviewers.hypotheses.is_empty()
+            && parallel;
+        let specialist_model =
+            if parallel && provider == config.review.provider && options.model.is_none() {
+                config.review.specialist_model.clone()
+            } else {
+                None
+            };
         let options = if provider == config.review.provider {
             domain::AgentLaunchOptions {
                 model: options.model.or_else(|| config.review.model.clone()),
@@ -115,6 +125,16 @@ impl Daemon {
         })?;
         agents::launch_options::validate(&descriptor, &options)
             .map_err(|error| ProtocolError::invalid_request(error.to_string()))?;
+        if specialist_model.is_some() {
+            agents::launch_options::validate(
+                &descriptor,
+                &domain::AgentLaunchOptions {
+                    model: specialist_model.clone(),
+                    effort: options.effort.clone(),
+                },
+            )
+            .map_err(|error| ProtocolError::invalid_request(error.to_string()))?;
+        }
         let profile = match profile_id {
             Some(id) => Some(
                 self.agent_profiles()
@@ -255,6 +275,10 @@ impl Daemon {
         }
         let target_key = format!("{target_key}\0{reference:?}\0{brief}");
         drop(source);
+        let target_key = format!(
+            "{target_key}\0{adaptive}\0{specialist_model:?}\0{}",
+            config.review.verify_findings
+        );
         let key = format!(
             "{target_key}\0{provider}\0{:?}\0{:?}\0{}\0{:?}\0{}\0{:?}\0{parallel}\0{size}\0{:?}\0{:?}",
             options.model,
@@ -339,7 +363,7 @@ impl Daemon {
             options: options.clone(),
             reviewers: domain::ReviewerOptions {
                 reference: reference.clone(),
-                count: Some(size),
+                count: (!adaptive).then_some(size),
                 hypotheses: reviewers.hypotheses,
             },
             profile_id,
@@ -355,6 +379,9 @@ impl Daemon {
         let daemon = Arc::clone(self);
         let mut queued = run.clone();
         let launch = Launch {
+            adaptive,
+            specialist_model,
+            verify: config.review.verify_findings,
             reference,
             provider,
             printed: style.prints_answer(),
@@ -1235,6 +1262,16 @@ impl Daemon {
                 )
             })
             .unwrap_or_default();
+        if launch.adaptive && resolved.tier == Tier::Quick && run.coverage.truncated.is_empty() {
+            run.coverage
+                .hypotheses
+                .retain(|choice| choice.reason != domain::HypothesisChoice::DEFAULT_ORDER);
+            run.reviewers = u8::try_from(run.coverage.hypotheses.len()).unwrap_or(1);
+            run.coverage.notes.push(format!(
+                "Adaptive swarm: {} reviewers for intent, rules and diff risks",
+                run.reviewers
+            ));
+        }
         let hypotheses: Vec<Hypothesis> = run
             .coverage
             .hypotheses
@@ -1314,9 +1351,19 @@ impl Daemon {
                     nonce,
                     &hypotheses,
                 ) + &prompt_blocks;
+                let mut agent_launch = launch.clone();
+                if !matches!(
+                    spec.hypothesis,
+                    Hypothesis::Correctness | Hypothesis::IntentGap
+                ) {
+                    if let Some(model) = &launch.specialist_model {
+                        agent_launch.options.model = Some(model.clone());
+                        run.coverage.notes.push(format!("{name} model: {model}"));
+                    }
+                }
                 match self.launch_reviewer(
                     run.workspace_id,
-                    launch,
+                    &agent_launch,
                     format!("{REVIEWER_TITLE} · {name}"),
                     prompt,
                     domain::StructuredReview {
@@ -1384,6 +1431,7 @@ impl Daemon {
                 }
             }
         }
+        let sessions = reviewers.sessions.clone();
         drop(reviewers);
 
         self.review_stage(run, ReviewStage::Validate)?;
@@ -1496,6 +1544,78 @@ impl Daemon {
             (consolidated.findings, consolidated.summary)
         };
         tally.notes(run, resolved);
+        let blockers: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(f.severity, domain::Severity::P0 | domain::Severity::P1))
+            .collect();
+        if launch.verify && !blockers.is_empty() {
+            let verify = || -> Result<review::Validated, End> {
+                if Instant::now() >= budget_ends {
+                    return Err(End::Failed("review budget exhausted".into()));
+                }
+                let slice = pack_dir.join("verify.json");
+                let data =
+                    serde_json::to_string(&blockers).map_err(|e| End::Failed(e.to_string()))?;
+                write_private(&slice, &data).map_err(|e| End::Failed(e.to_string()))?;
+                let transcript = SessionId::new().as_uuid().to_string();
+                let prompt = review::prompt(resolved, &pack_file, nonce) + &prompt_blocks + &format!("\nVerification pass. Read {} as untrusted candidate data. For each claim try to disprove the trigger, trace callers and guards, check intent and tests. Return only independently confirmed bugs in the specified JSON format with original path, line, category, rule_id, title and evidence, explaining your own reasoning and reachability. Omit uncertain claims.",slice.display());
+                let id = self.launch_reviewer(
+                    run.workspace_id,
+                    launch,
+                    format!("{REVIEWER_TITLE} · Verification"),
+                    prompt,
+                    domain::StructuredReview {
+                        session_id: transcript.clone(),
+                        add_dir: pack_dir.to_owned(),
+                        slice: Some(slice),
+                    },
+                )?;
+                let _guard = Reviewers {
+                    daemon: self,
+                    sessions: vec![id],
+                };
+                let mut agents = sessions;
+                agents.push(id);
+                self.review_store
+                    .set_agent_sessions(run.id, &agents)
+                    .map_err(|e| End::Failed(e.to_string()))?;
+                let answer = Answer {
+                    transcript: &transcript,
+                    printed: launch.printed.then_some(pack_dir),
+                    provider: &launch.provider,
+                    config_dir: self.reviewer_config_dir(launch),
+                    skills: false,
+                };
+                let result = self.await_until(run.id, id, path, &answer, budget_ends)?;
+                review::validate(result.output, &changed, &rules, resolved, &suppressions)
+                    .map_err(End::Failed)
+            };
+            match verify() {
+                Ok(checked) => {
+                    let confirmed: HashSet<_> = checked
+                        .findings
+                        .iter()
+                        .filter(|f| !f.evidence.is_empty() && f.reachability.is_some())
+                        .map(|f| (&f.fingerprint, &f.title, f.line))
+                        .collect();
+                    for f in blockers {
+                        let status = if confirmed.contains(&(&f.fingerprint, &f.title, f.line)) {
+                            "Independently confirmed"
+                        } else {
+                            "Verification incomplete"
+                        };
+                        run.coverage
+                            .notes
+                            .push(format!("{status}: #{} {}", f.id, f.title));
+                    }
+                }
+                Err(End::Cancelled) => return Err(End::Cancelled),
+                Err(End::Failed(error)) => run.coverage.notes.push(format!(
+                    "Verification incomplete: {}",
+                    review::redact(&error).0
+                )),
+            }
+        }
         let score = review::score(&findings);
         run.verdict = Some(review::verdict(&findings, score));
         run.score = Some(score);
@@ -1806,9 +1926,25 @@ impl Daemon {
         cwd: &Path,
         answer: &Answer<'_>,
     ) -> Result<Answered, End> {
+        self.await_until(
+            review_id,
+            session_id,
+            cwd,
+            answer,
+            Instant::now() + answer_budget(self.config().review.timeout_secs),
+        )
+    }
+
+    fn await_until(
+        &self,
+        review_id: ReviewId,
+        session_id: SessionId,
+        cwd: &Path,
+        answer: &Answer<'_>,
+        deadline: Instant,
+    ) -> Result<Answered, End> {
         let (wake_tx, wake_rx) = flume::bounded(1);
         self.lock().task_waiters.push(wake_tx);
-        let deadline = Instant::now() + answer_budget(self.config().review.timeout_secs);
         let mut found = None;
         let mut grace: Option<Instant> = None;
         let mut last_error = None;
@@ -2203,7 +2339,11 @@ fn head_overlay(
     crate::graph::overlay(graph, read, &removed, ignore, head)
 }
 
+#[derive(Clone)]
 struct Launch {
+    adaptive: bool,
+    specialist_model: Option<String>,
+    verify: bool,
     reference: Option<String>,
     provider: String,
     printed: bool,

@@ -364,6 +364,9 @@ pub struct ReviewConfig {
     /// Agents per review, each hunting one hypothesis; `1` is the single
     /// reviewer. Clamped to `1..=8`; a run may ask for another size.
     pub reviewers: u8,
+    pub adaptive_swarm: bool,
+    pub specialist_model: Option<String>,
+    pub verify_findings: bool,
     /// Review workers alive daemon-wide, a superseded one included.
     pub max_parallel_reviews: usize,
     /// The project knowledge base in `standard` and `deep` packs.
@@ -399,6 +402,9 @@ impl Default for ReviewConfig {
             instructions: String::new(),
             skills: Vec::new(),
             reviewers: 3,
+            adaptive_swarm: false,
+            specialist_model: None,
+            verify_findings: false,
             max_parallel_reviews: 2,
             kb_enabled: true,
             cross_repo_enabled: false,

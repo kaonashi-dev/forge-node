@@ -2958,6 +2958,85 @@ fn reviewer_sessions(client: &client::Client) -> Vec<domain::Session> {
 }
 
 #[test]
+fn a_project_brief_and_selected_spec_reach_the_review_as_data() {
+    let harness = common::Harness::new();
+    install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
+    let repo = seeded_repo();
+    std::fs::write(
+        repo.path().join("spec.md"),
+        "Multiply the unit price by quantity.",
+    )
+    .unwrap();
+    let daemon = boot(&harness);
+    let client = daemon.connect("scenario-review");
+    let workspace = workspace_at(&client, repo.path());
+    client
+        .request(Request::UpdateKbEntry {
+            workspace_id: workspace,
+            file: "context.md".into(),
+            content: "Service: catalog".into(),
+        })
+        .unwrap();
+    assert_eq!(config(&client, workspace).context, "Service: catalog");
+    let events = client.events();
+    let id = client
+        .start_review(
+            ReviewTarget::Workspace {
+                workspace_id: workspace,
+                base: None,
+            },
+            None,
+            None,
+            None,
+            None,
+            None,
+            domain::AgentLaunchOptions::default(),
+            domain::ReviewerOptions {
+                reference: Some("spec.md".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    let pack = std::fs::read_to_string(harness.root().join("pack.md")).unwrap();
+    assert!(pack.contains("Service: catalog"));
+    assert!(pack.contains("Selected reference (spec.md):\nMultiply the unit price by quantity."));
+}
+
+#[test]
+fn quick_adaptive_review_rechecks_a_blocker_in_a_new_session() {
+    let harness = common::Harness::new();
+    let answer = v2_answer("Correctness", &[finding(2, "P1", "logic", "price + qty")]);
+    install_reviewer(&harness, &answer, Reviewer::AnswersAndExits);
+    let repo = seeded_repo();
+    let daemon = harness.boot_with(|c| {
+        c.review.adaptive_swarm = true;
+        c.review.verify_findings = true;
+    });
+    let client = daemon.connect("scenario-review");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "claude" && p.detection.status.is_installed())
+    });
+    let workspace = workspace_at(&client, repo.path());
+    let events = client.events();
+    let id = start(&client, workspace, None).unwrap();
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    assert_eq!(done.reviewers, 1);
+    assert!(
+        done.coverage
+            .notes
+            .iter()
+            .any(|n| n.starts_with("Independently confirmed:")),
+        "{:?}",
+        done.coverage.notes
+    );
+}
+
+#[test]
 fn several_reviewers_run_side_by_side_and_merges_their_findings() {
     let harness = common::Harness::new();
     install_reviewers(

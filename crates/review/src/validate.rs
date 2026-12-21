@@ -478,6 +478,10 @@ pub fn auto_approvable(
     };
     let unchecked_p1 = coverage.unverified > 0 && worst == Some(Severity::P1);
     settings.enabled
+        && !coverage.notes.iter().any(|note| {
+            note.starts_with(domain::review::UNCOVERED_NOTE)
+                || note.starts_with("Verification incomplete:")
+        })
         && score >= settings.min_score
         && within
         && !unchecked_p1

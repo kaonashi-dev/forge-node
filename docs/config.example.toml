@@ -201,6 +201,9 @@ skills = []
 # Agents per review, each hunting one hypothesis (1..=8); 1 is the single
 # reviewer. A run's --reviewers or --hypothesis overrides it.
 reviewers = 3
+adaptive_swarm = false         # use reviewers as a ceiling; explicit counts win
+# specialist_model = "..."     # optional lighter model for narrow hypotheses
+verify_findings = false        # fresh session to cross-check blocking findings
 max_parallel_reviews = 2        # review workers alive daemon-wide
 kb_enabled = true               # the project knowledge base, in standard and deep packs
 cross_repo_enabled = false      # other projects' signatures, when .forge/review lists them
