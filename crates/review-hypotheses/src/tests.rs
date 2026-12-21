@@ -885,6 +885,27 @@ fn the_approved_specs_risks_are_reviewed_before_what_the_diff_words_suggest() {
 }
 
 #[test]
+fn specialist_risks_can_win_the_only_open_seat_without_a_model() {
+    for (path, patch, expected) in [
+        (
+            "events/webhook.rs",
+            "+dedup(delivery)",
+            Hypothesis::Idempotency,
+        ),
+        ("settings.toml", "+[config]", Hypothesis::ConfigDrift),
+        ("queue.rs", "+unbounded()", Hypothesis::UnboundedGrowth),
+        (
+            "db/query.rs",
+            "+select * from posts",
+            Hypothesis::NPlusOneQuery,
+        ),
+    ] {
+        let choices = select(3, &[], &[file(path, patch)], true, &[], &[]);
+        assert_eq!(choices[2].hypothesis, expected);
+    }
+}
+
+#[test]
 fn a_change_to_money_brings_in_the_money_flow_reviewer() {
     let files = [file(
         "src/billing/refund.rs",
@@ -895,5 +916,8 @@ fn a_change_to_money_brings_in_the_money_flow_reviewer() {
         ]),
     )];
     let chosen = select(3, &[], &files, false, &[], &[]);
-    assert!(names(&chosen).contains(&Hypothesis::MoneyFlow), "{chosen:?}");
+    assert!(
+        names(&chosen).contains(&Hypothesis::MoneyFlow),
+        "{chosen:?}"
+    );
 }

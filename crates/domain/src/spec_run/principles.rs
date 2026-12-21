@@ -103,7 +103,9 @@ symlink or file the checkout controls), MemoryDiskDrift (state lost or wrong aft
 stale cache), LifecycleCancelRetry (a cancel or retry that leaves work or a flag behind), \
 TransitionCleanup (what a reconnect, restart or replacement leaves pending), RaceCondition, \
 MigrationGap, BrokenContract, MissingValidation, AuthBypass, MoneyFlow (amounts, currencies, \
-ledgers, idempotent payments).";
+ledgers, idempotent payments), PerformanceRegression, TransactionAtomicity, Idempotency, \
+SensitiveDataExposure, BackwardCompatibility, BlockingIO, UnboundedGrowth, StateMachineViolation, \
+TestQuality, DataIsolation, TimeAndDate, ObservabilityGap.";
 
 pub const SPEC_BLOCK: &str = "\
 ```json

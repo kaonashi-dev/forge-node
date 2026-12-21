@@ -9,10 +9,8 @@ use review::Specialist;
 
 pub const MAX_AGENTS: usize = 8;
 
-/// The order hypotheses fill the reviewers the diff's signals left, the classes
-/// any change can fall into first. The narrow ones close it, past [`MAX_AGENTS`]
-/// of the others, so only their signals bring them in.
-pub const ORDER: [Hypothesis; 22] = [
+/// Fallback order and tie-breaker, broad hypotheses first.
+pub const ORDER: [Hypothesis; Hypothesis::ALL.len()] = [
     Hypothesis::IntentGap,
     Hypothesis::Correctness,
     Hypothesis::BrokenContract,
@@ -35,11 +33,35 @@ pub const ORDER: [Hypothesis; 22] = [
     Hypothesis::RetryNesting,
     Hypothesis::AuthBypass,
     Hypothesis::MoneyFlow,
+    Hypothesis::PerformanceRegression,
+    Hypothesis::TransactionAtomicity,
+    Hypothesis::Idempotency,
+    Hypothesis::SensitiveDataExposure,
+    Hypothesis::BackwardCompatibility,
+    Hypothesis::BlockingIO,
+    Hypothesis::UnboundedGrowth,
+    Hypothesis::StateMachineViolation,
+    Hypothesis::TestQuality,
+    Hypothesis::DataIsolation,
+    Hypothesis::TimeAndDate,
+    Hypothesis::ObservabilityGap,
 ];
 
 #[must_use]
 pub fn instruction(hypothesis: &Hypothesis) -> &'static str {
     match hypothesis {
+        Hypothesis::PerformanceRegression => "Compare work before and after on a frequent path. Show how input size or call frequency multiplies a new scan, sort, allocation or copy; do not report speculative micro-optimizations.",
+        Hypothesis::TransactionAtomicity => "Trace related writes across failure and commit boundaries. Identify the partial state visible if a later step fails and show why rollback or compensation does not restore the invariant.",
+        Hypothesis::Idempotency => "Replay an operation after its effect succeeded but its acknowledgement was lost. Check duplicate delivery, concurrent attempts and whether the deduplication key covers the effect itself.",
+        Hypothesis::SensitiveDataExposure => "Trace secrets and personal data into logs, error responses, analytics and persisted artifacts. Identify the unintended reader and missing redaction; never quote a secret.",
+        Hypothesis::BackwardCompatibility => "Check old clients, saved data, configuration and wire formats against the new reader and writer. Show a supported upgrade or mixed-version sequence that now fails.",
+        Hypothesis::BlockingIO => "Trace synchronous I/O or a blocking wait to a UI thread, async executor or shared lock. Show which other operation stalls and for how long under a slow dependency.",
+        Hypothesis::UnboundedGrowth => "Trace a producer that can outrun its consumer. Check queue bounds, cache eviction, task fan-out and retained buffers when a reader stalls or a drain never runs.",
+        Hypothesis::StateMachineViolation => "Trace a reachable event sequence that skips a prerequisite, leaves an impossible combination of states or changes a terminal state. Name the violated transition rule.",
+        Hypothesis::TestQuality => "Find a changed test that still passes with the behavior it claims to check broken. Show the concrete mutation a weak assertion, fixture or stub hides.",
+        Hypothesis::DataIsolation => "Trace two tenants, users, accounts or workspaces through shared queries, cache keys and event delivery. Show where one scope can read or change another's data.",
+        Hypothesis::TimeAndDate => "Check calendar boundaries, time zones, DST, expiration comparisons, clock jumps and timestamp units. Give a concrete instant or interval that yields a wrong result.",
+        Hypothesis::ObservabilityGap => "Trace an operational failure through diagnostics. Show a changed signal that masks failure as success, attributes it to the wrong operation or loses information needed to recover, not merely a missing log.",
         Hypothesis::RaceCondition => "Look for races: shared state touched without the lock that guards it elsewhere, async work whose ordering the change now assumes, a check and its use separated by an await or a thread hop.",
         Hypothesis::AuthBypass => "Look for a request that reaches data or an action without the authorization check its siblings perform: a missing check, one done after the effect, or a default that allows.",
         Hypothesis::RetryNesting => "Look for retries inside retries and timeouts multiplied by them: a retried call that itself retries, or a loop whose total time is no longer bounded.",
@@ -70,6 +92,57 @@ pub fn instruction(hypothesis: &Hypothesis) -> &'static str {
 #[must_use]
 pub fn keywords(hypothesis: &Hypothesis) -> &'static [&'static str] {
     match hypothesis {
+        Hypothesis::PerformanceRegression => {
+            &["loop", "iter", "sort", "clone", "render", "scan", "map("]
+        }
+        Hypothesis::TransactionAtomicity => &[
+            "transaction",
+            "commit",
+            "rollback",
+            "insert",
+            "update",
+            "delete",
+        ],
+        Hypothesis::Idempotency => &[
+            "idempoten",
+            "retry",
+            "replay",
+            "duplicate",
+            "webhook",
+            "dedup",
+        ],
+        Hypothesis::SensitiveDataExposure => &[
+            "secret",
+            "password",
+            "credential",
+            "token",
+            "log",
+            "tracing",
+            "redact",
+        ],
+        Hypothesis::BackwardCompatibility => &[
+            "version", "schema", "serde", "protocol", "serializ", "compat",
+        ],
+        Hypothesis::BlockingIO => &[
+            "lock", "async", "await", "read", "write", "command", "wait", "sleep",
+        ],
+        Hypothesis::UnboundedGrowth => &[
+            "queue", "cache", "buffer", "channel", "push", "spawn", "capacity",
+        ],
+        Hypothesis::StateMachineViolation => &["state", "status", "transition", "event", "phase"],
+        Hypothesis::TestQuality => &["test", "spec.", "assert", "expect(", "fixture", "mock"],
+        Hypothesis::DataIsolation => &["tenant", "scope", "workspace", "account", "owner", "user"],
+        Hypothesis::TimeAndDate => &[
+            "time", "date", "duration", "expiry", "expires", "clock", "utc",
+        ],
+        Hypothesis::ObservabilityGap => &[
+            "metric",
+            "trace",
+            "tracing",
+            "log",
+            "telemetry",
+            "diagnostic",
+        ],
         Hypothesis::RaceCondition => &[
             "mutex", "lock", "async", "await", "thread", "atomic", "spawn", "channel",
         ],
@@ -173,6 +246,99 @@ pub fn keywords(hypothesis: &Hypothesis) -> &'static [&'static str] {
 #[must_use]
 pub fn signals(hypothesis: &Hypothesis) -> &'static [&'static str] {
     match hypothesis {
+        Hypothesis::PerformanceRegression => &[
+            "render",
+            "frame",
+            "repaint",
+            "benchmark",
+            "latency",
+            "quadratic",
+        ],
+        Hypothesis::TransactionAtomicity => {
+            &["transaction", "rollback", "commit", "savepoint", "upsert"]
+        }
+        Hypothesis::Idempotency => &[
+            "idempotent",
+            "idempotency",
+            "replay",
+            "dedup",
+            "duplicate",
+            "webhook",
+        ],
+        Hypothesis::SensitiveDataExposure => &[
+            "secret",
+            "password",
+            "credential",
+            "redact",
+            "redaction",
+            "sensitive",
+        ],
+        Hypothesis::BackwardCompatibility => &[
+            "version",
+            "legacy",
+            "compat",
+            "backward",
+            "protocol",
+            "deserialize",
+        ],
+        Hypothesis::BlockingIO => &[
+            "blocking",
+            "blockon",
+            "sleep",
+            "fsync",
+            "synchronous",
+            "executor",
+        ],
+        Hypothesis::UnboundedGrowth => &[
+            "unbounded",
+            "bounded",
+            "backpressure",
+            "queue",
+            "eviction",
+            "capacity",
+        ],
+        Hypothesis::StateMachineViolation => {
+            &["transition", "transitions", "phase", "state", "fsm"]
+        }
+        Hypothesis::TestQuality => &["assert", "fixture", "mock", "stub", "spy"],
+        Hypothesis::DataIsolation => &[
+            "tenant",
+            "tenants",
+            "isolation",
+            "scoped",
+            "organization",
+            "owner",
+        ],
+        Hypothesis::TimeAndDate => &[
+            "timezone",
+            "utc",
+            "dst",
+            "timestamp",
+            "epoch",
+            "expires",
+            "monotonic",
+        ],
+        Hypothesis::ObservabilityGap => &[
+            "telemetry",
+            "metrics",
+            "tracing",
+            "span",
+            "diagnostics",
+            "histogram",
+        ],
+        Hypothesis::ResourceLeak => &[
+            "close",
+            "dispose",
+            "unsubscribe",
+            "release",
+            "socket",
+            "descriptor",
+        ],
+        Hypothesis::DefaultMismatch => &["default", "defaults", "fallback"],
+        Hypothesis::ConfigDrift => &["config", "configuration", "settings", "toml", "dotenv"],
+        Hypothesis::InconsistentPattern => &["convention", "idiom", "pattern", "consistency"],
+        Hypothesis::DeadCode => &["unused", "unreachable", "obsolete", "deprecated"],
+        Hypothesis::NPlusOneQuery => &["query", "queries", "select", "fetch", "batch", "preload"],
         Hypothesis::UntrustedRepoInput => &[
             "symlink",
             "symlinks",

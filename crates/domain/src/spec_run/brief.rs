@@ -1013,9 +1013,9 @@ mod tests {
     fn the_risk_families_are_hypotheses_review_knows() {
         let named: Vec<&str> = RISKS
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| w.len() > 1 && w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+            .filter(|w| *w == "Idempotency" || w.chars().skip(1).any(|c| c.is_ascii_uppercase()))
             .collect();
-        assert_eq!(named.len(), 10, "{named:?}");
+        assert_eq!(named.len(), 22, "{named:?}");
         for name in named {
             assert!(crate::Hypothesis::from_name(name).is_some(), "{name}");
         }
