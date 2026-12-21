@@ -1335,11 +1335,13 @@ struct Report {
     findings: Vec<domain::Finding>,
     resolved: Vec<domain::Finding>,
     previous: Option<ReviewId>,
+    late: Option<u32>,
 }
 
 fn report(client: &client::Client, review_id: ReviewId) -> Report {
     match client.request(Request::GetReview { review_id }) {
         Ok(Response::Review {
+            run,
             findings,
             resolved,
             previous,
@@ -1348,6 +1350,7 @@ fn report(client: &client::Client, review_id: ReviewId) -> Report {
             findings,
             resolved,
             previous,
+            late: run.coverage.late,
         },
         other => panic!("expected Review, got {other:?}"),
     }
@@ -1415,6 +1418,12 @@ fn lineage_marks_new_persisting_and_resolved() {
     assert_eq!(lineage_of(&two, "security"), domain::Lineage::New);
     let resolved: Vec<&str> = two.resolved.iter().map(|f| f.category.as_str()).collect();
     assert_eq!(resolved, ["logic"]);
+    assert_eq!(one.late, None, "nothing to compare the first run with");
+    assert_eq!(
+        two.late,
+        Some(1),
+        "the security finding sits on a line the first run reviewed unchanged"
+    );
 
     git(repo.path(), &["checkout", "-qb", "feature"]);
     install_reviewer(&harness, &answer(&[b]), Reviewer::Answers);

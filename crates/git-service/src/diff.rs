@@ -1053,6 +1053,50 @@ pub fn commit_count(repo: &Path, base: &str) -> u32 {
     out.stdout_trimmed().parse().unwrap_or(0)
 }
 
+/// Most `changed_lines` reads of `git diff -U0`; past it the answer is refused, not guessed.
+const MAX_CHANGED_LINES_BYTES: usize = 1024 * 1024;
+
+/// New-side `(first, last)` lines of each path that changed from `from` to `to`, both
+/// commit-ish or tree oids. A pure deletion marks the line it sits after.
+///
+/// # Errors
+/// A failed `git diff`, or output over 1 MiB.
+pub fn changed_lines(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    paths: &[&str],
+) -> Result<HashMap<String, Vec<(u32, u32)>>, GitError> {
+    let mut args = vec!["diff", "-U0", "--no-color", "--no-ext-diff", from, to, "--"];
+    args.extend(paths);
+    let out = run_git_bounded(Some(repo), &args, MAX_CHANGED_LINES_BYTES)?.ok(&args)?;
+    let mut changed: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in out.stdout.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            current = Some(path.to_owned());
+        } else if line.starts_with("+++ ") {
+            current = None;
+        } else if let (Some(path), Some(rest)) = (&current, line.strip_prefix("@@ -")) {
+            let Some(new) = rest.split_whitespace().find(|part| part.starts_with('+')) else {
+                continue;
+            };
+            let mut parts = new[1..].splitn(2, ',');
+            let Some(start) = parts.next().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let count = parts.next().map_or(Some(1), |n| n.parse::<u32>().ok());
+            let range = match count {
+                Some(0) => (start.max(1), start + 1),
+                Some(count) => (start, start + count - 1),
+                None => continue,
+            };
+            changed.entry(path.clone()).or_default().push(range);
+        }
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,6 +1121,22 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
         git(repo, &["add", "a.txt"]);
         git(repo, &["commit", "-m", "init"]);
+    }
+
+    #[test]
+    fn changed_lines_reports_new_side_ranges_per_path() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        repo_with_commit(repo);
+        std::fs::write(repo.join("a.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-m", "change"]);
+        let changed = changed_lines(repo, "HEAD~1", "HEAD", &[]).unwrap();
+        assert_eq!(changed["a.txt"], vec![(2, 2), (4, 4)]);
+        assert_eq!(changed["b.txt"], vec![(1, 1)]);
+        let only_a = changed_lines(repo, "HEAD~1", "HEAD", &["a.txt"]).unwrap();
+        assert!(!only_a.contains_key("b.txt"));
     }
 
     #[test]

@@ -157,6 +157,10 @@ pub struct Coverage {
     /// `None` when the change states nothing and the reviewers inferred it.
     #[serde(default)]
     pub intent: Option<IntentCoverage>,
+    /// New findings on lines the previous run of the lineage reviewed unchanged;
+    /// `None` without a previous run or when the two trees could not be compared.
+    #[serde(default)]
+    pub late: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +450,10 @@ pub struct ReviewStats {
     /// Kept findings that say how they are reached, over every finding the reviewers proposed.
     #[serde(default)]
     pub reachability_rate: Option<f32>,
+    /// New findings on code the previous run of their lineage already reviewed
+    /// unchanged, over the new findings of runs that had one to compare with.
+    #[serde(default)]
+    pub late_rate: Option<f32>,
     /// Completed runs with a finding that cites the knowledge base.
     pub kb_hit_rate: Option<f32>,
     /// Sandbox-linked runs with a failed target.

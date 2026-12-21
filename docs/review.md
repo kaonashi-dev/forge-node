@@ -773,7 +773,10 @@ tier over completed runs, the graph hit rate (queries answered from a stored
 graph against rebuilds, since the daemon started), hypothesis coverage (hypotheses
 explored with a kept finding over the reviewers of multi-reviewer runs), the reachability
 rate (kept findings with a `reachability` over every finding the reviewers proposed,
-`Coverage::proposed`), the knowledge-base hit rate (runs with
+`Coverage::proposed`), the late rate (new findings on lines the previous run of
+their lineage reviewed and nothing changed since, `Coverage::late`, over the new
+findings of runs that had a previous run whose tree could be compared: what an
+earlier run could have said and did not), the knowledge-base hit rate (runs with
 a finding citing it), the sandbox checks failure rate over sandbox-linked runs, and the
 knowledge base's size.
 

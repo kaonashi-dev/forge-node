@@ -822,6 +822,17 @@ impl Daemon {
                 rows.iter().map(|row| u64::from(row.reachable)).sum(),
                 rows.iter().map(|row| u64::from(row.proposed)).sum(),
             ),
+            late_rate: {
+                let compared = rows.iter().filter(|row| row.late.is_some());
+                rate(
+                    compared
+                        .clone()
+                        .filter_map(|row| row.late)
+                        .map(u64::from)
+                        .sum(),
+                    compared.map(|row| u64::from(row.new_findings)).sum(),
+                )
+            },
             kb_hit_rate: rate(
                 rows.iter().filter(|row| row.cites_kb).count() as u64,
                 rows.len() as u64,
@@ -888,7 +899,7 @@ impl Daemon {
         if let Some(session_id) = run.session_id {
             self.stop_reviewer(session_id);
         }
-        self.settle_review(&mut run, outcome);
+        self.settle_review(&mut run, outcome, Some(&path));
         if run.status == ReviewStatus::Completed
             && run.score.is_some_and(|score| score >= GOOD_SCORE)
         {
@@ -924,6 +935,7 @@ impl Daemon {
         &self,
         run: &mut ReviewRun,
         outcome: Result<Vec<domain::Finding>, End>,
+        repo: Option<&Path>,
     ) {
         let cancelled = self.lock().review_cancel.contains(&run.id);
         match outcome {
@@ -935,8 +947,10 @@ impl Daemon {
             Ok(mut findings) => {
                 // `previous_review` only looks back from a completed run.
                 run.status = ReviewStatus::Completed;
-                if let Some((_, before)) = self.previous_review(run) {
+                if let Some((previous, before)) = self.previous_review(run) {
                     review::mark_lineage(&mut findings, &before);
+                    run.coverage.late =
+                        repo.and_then(|repo| late_findings(repo, &previous, run, &findings));
                 }
                 if let Err(error) = self.review_store.insert_findings(run.id, &findings) {
                     run.status = ReviewStatus::Failed;
@@ -2284,16 +2298,48 @@ fn snapshot(
     git_service::snapshot_tree(path, &paths, &pack_dir.join("index"))
 }
 
+/// The tree a run reviewed: a pull request's head, or the working tree it kept.
+fn reviewed_rev(run: &ReviewRun) -> Option<&str> {
+    match (&run.target, &run.tree_oid) {
+        (ReviewTarget::PullRequest { .. }, _) => Some(run.head_oid.as_str()),
+        (_, Some(tree)) => Some(tree.as_str()),
+        (_, None) => None,
+    }
+}
+
+/// `None` when either run kept no tree or the diff between them could not be read.
+fn late_findings(
+    repo: &Path,
+    previous: &ReviewRun,
+    run: &ReviewRun,
+    findings: &[domain::Finding],
+) -> Option<u32> {
+    let (from, to) = (reviewed_rev(previous)?, reviewed_rev(run)?);
+    let paths: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.lineage == domain::Lineage::New && f.line.is_some())
+        .map(|f| f.path.as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if paths.is_empty() {
+        return Some(0);
+    }
+    let changed = git_service::changed_lines(repo, from, to, &paths)
+        .inspect_err(|error| tracing::warn!(%error, "could not compare two reviewed trees"))
+        .ok()?;
+    Some(review::late(
+        findings,
+        &previous.coverage.included,
+        &changed,
+    ))
+}
+
 /// The files as the run reviewed them: the pull request's head or the kept
 /// tree in one batched object-store read, else the working tree. A file over
 /// [`MAX_FILE_TEXT_BYTES`], past [`MAX_REVIEWED_BYTES`] or unreadable is absent.
 fn reviewed_texts(repo: &Path, run: &ReviewRun, files: &[&str]) -> HashMap<String, String> {
-    let rev = match (&run.target, &run.tree_oid) {
-        (ReviewTarget::PullRequest { .. }, _) => Some(run.head_oid.as_str()),
-        (_, Some(tree)) => Some(tree.as_str()),
-        (_, None) => None,
-    };
-    let texts = match rev {
+    let texts = match reviewed_rev(run) {
         Some(rev) => {
             git_service::read_blobs(repo, rev, files, MAX_FILE_TEXT_BYTES, MAX_REVIEWED_BYTES)
         }

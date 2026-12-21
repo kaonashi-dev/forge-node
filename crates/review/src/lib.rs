@@ -21,7 +21,7 @@ pub use config::{
     CATEGORIES,
 };
 pub use intent::{CommitMessage, Intent, MAX_INTENT_BYTES};
-pub use lineage::{mark_lineage, resolved, same_lineage};
+pub use lineage::{late, mark_lineage, resolved, same_lineage};
 pub use output::{parse_output, RawFinding, ReviewOutput, SCHEMA, SCHEMA_V2};
 pub use pack::{build_pack, excluded_path, prompt, redact, role_prompt, PackMeta, Role, TierCaps};
 pub use presets::{
