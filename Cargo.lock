@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agents"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "directories",
  "domain",
@@ -254,7 +254,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "directories",
  "domain",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "codebase-graph"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "rmp-serde",
@@ -404,7 +404,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "daemon"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "agents",
  "anyhow",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "diagram-gen"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "codebase-graph",
  "domain",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "compact_str",
  "rmp-serde",
@@ -562,7 +562,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "editor-cli"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "editor-control"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "rmp-serde",
  "serde",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "editor-core"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "regex",
  "thiserror 2.0.21",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "external-index"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "fs-service",
  "git-service",
@@ -716,7 +716,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forge-ctl"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "clap",
  "client",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "fs-service"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "git-service",
  "languages",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "git-service"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "nix 0.31.4",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "knowledge-base"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "serde_json",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "languages"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -1186,7 +1186,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lsp-client"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "flume",
  "nix 0.31.4",
@@ -1395,7 +1395,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "persistence"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "codebase-graph",
  "domain",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "rmp-serde",
@@ -1589,7 +1589,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "review"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "glob",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "review-hypotheses"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "review",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-sandbox"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "glob",
  "libc",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "syntax-index"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "fs-service",
  "git-service",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "terminal-core"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "alacritty_terminal",
  "base64",
@@ -2091,14 +2091,14 @@ dependencies = [
 
 [[package]]
 name = "terminal-input"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
 ]
 
 [[package]]
 name = "test-support"
-version = "0.1.11"
+version = "0.1.13"
 dependencies = [
  "domain",
  "tempfile",
