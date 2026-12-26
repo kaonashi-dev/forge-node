@@ -1,0 +1,343 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    NewShell, NewWorktree
+    ShowProjects, ShowFiles, ShowHistory, ShowPulls, ShowGit, ShowProcesses
+    SplitPane, ToggleSidebar
+}
+
+/// What choosing a palette row does.
+pub enum Act {
+    Run(Command)
+    Agent(str)
+    Theme(str)
+    Settings(SettingsPage)
+    Session(Id)
+    Checkout(Id)
+    File(str)
+}
+
+pub struct Entry {
+    pub act: Act
+    pub mark: Glyph
+    pub label: str
+    pub note: str = ""
+    /// The shortcut, or what kind of row this is.
+    pub hint: str = ""
+}
+
+/// What the palette lists. A prefix typed first narrows it, and deleting the prefix widens it again.
+@derive(Copy, Eq, Show)
+pub enum Scope { Everything, Commands, Files, Places, Launch }
+
+pub const PALETTE_ROW_H: f32 = 30.0
+const FILE_LIMIT: u64 = 50
+const HINT_W: f32 = 72.0
+
+// Scores of a match: at a word's start, right after the previous match, and the label length that
+// costs a point.
+const WORD_START: i64 = 8
+const RUN: i64 = 4
+const LENGTH_STEP: u64 = 8
+
+/// The query as it is matched: lowercase, without spaces or a leading `./`.
+pub fn needle_of(query: str) -> Vec<std.text.Char> {
+    let low = std.text.lower(query.trim())
+    let from: u64 = if low.starts_with("./") { 2 } else { 0 }
+    let body: view str = low[from..low.len()]
+    let out: Vec<std.text.Char> = []
+    for c: std.text.Char in body.chars() { if !std.text.is_whitespace(c) { out.push(c) } }
+    out
+}
+
+/// The score of `label`, or none when the needle's characters do not all appear in it in order.
+pub fn score(needle: Vec<std.text.Char>, label: str) -> Option<i64> {
+    let total: i64 = 0
+    let at: u64 = 0
+    let n: u64 = 0
+    let matched_last = false
+    let starts = true
+    let was_upper = false
+    for c: std.text.Char in label.chars() {
+        let low = std.text.lower_char(c)
+        let upper = low != c
+        let hit = at < needle.len() && low == needle[at]
+        if hit {
+            total += 1
+            if starts || (upper && !was_upper) { total += WORD_START }
+            if matched_last { total += RUN }
+            at += 1
+        }
+        matched_last = hit
+        starts = c == ' ' || c == '-' || c == '/'
+        was_upper = upper
+        n += 1
+    }
+    if at < needle.len() { return .None }
+    if needle.len() == 0 { return .Some(0) }
+    .Some(total - (n / LENGTH_STEP).to_i64())
+}
+
+@derive(Copy)
+priv struct Placed { ix: u64, score: i64 }
+
+/// Indexes of the labels that match, best first. An empty query keeps them all in order, and so do
+/// ties, so the list does not shuffle under a keystroke.
+pub fn rank(query: str, labels: Vec<str>) -> Vec<u64> {
+    let needle = needle_of(query)
+    let placed: Vec<Placed> = []
+    for i in 0..labels.len() { if score(needle, labels[i]) is .Some(n) { placed.push(Placed { ix: i, score: n }) } }
+    if needle.len() > 0 { placed.sort_by { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.ix.cmp(b.ix) } } }
+    let out: Vec<u64> = []
+    for p in placed { out.push(p.ix) }
+    out
+}
+
+/// The scope a query asks for, and the text after its prefix.
+pub fn parse_query(opened: Scope, raw: str) -> (Scope, str) {
+    let text = raw.trim()
+    if text.len() == 0 { return (opened, "") }
+    let scope: Option<Scope> = match text.byte(0) { '>' => .Some(.Commands), '/' => .Some(.Files), '@' => .Some(.Places), _ => .None }
+    let .Some(found) = scope else { return (opened, move text) }
+    let rest: view str = text[1..text.len()]
+    (found, rest.trim())
+}
+
+pub fn App.palette_scope(s: App) -> Scope { parse_query(if s.dialog == .NewAgent { .Launch } else { .Everything }, s.ask.query).0 }
+
+pub fn App.palette_text(s: App) -> str { parse_query(.Everything, s.ask.query).1 }
+
+priv fn ranked(query: str, move entries: Vec<Entry>) -> Vec<Entry> {
+    let labels: Vec<str> = []
+    for e in entries { labels.push(if e.note.len() > 0 { "${e.label} ${e.note}" } else { e.label.clone() }) }
+    let out: Vec<Entry> = []
+    for ix in rank(query, labels) { out.push(entries[ix].clone()) }
+    out
+}
+
+pub fn App.place_of(s: App, workspace: Id) -> str { s.place(workspace) }
+
+priv fn command(run: Command, mark: Glyph, label: str, hint: str) -> Entry {
+    Entry { act: .Run(run), mark, label: label.clone(), hint: hint.clone() }
+}
+
+/// Only the commands that can run now, in the Rust client's order.
+priv fn App.command_entries(s: App, launch: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let placed = !s.workspace.is_none()
+    if placed {
+        for p in s.store.providers {
+            if p.installed { out.push(Entry { act: .Agent(p.id.clone()), mark: provider_glyph(p.id), label: "New ${p.name}" }) }
+        }
+        out.push(command(.NewShell, .Terminal, "New Terminal", "⌘T"))
+    }
+    if launch { return out }
+    if placed && s.project_is_git() { out.push(command(.NewWorktree, .Worktree, "New Worktree", "⇧⌘N")) }
+    out.push(command(.ShowProjects, .Projects, "Projects", ""))
+    out.push(command(.ShowFiles, .Files, "Files", ""))
+    out.push(command(.ShowHistory, .History, "History", ""))
+    out.push(command(.ShowPulls, .PullRequest, "Pull Requests", ""))
+    out.push(command(.ShowGit, .Git, "Git", ""))
+    out.push(command(.ShowProcesses, .Activity, "Processes", ""))
+    if !s.session.is_none() { out.push(command(.SplitPane, .Split, "Split Pane", "⌘D")) }
+    out.push(command(.ToggleSidebar, .PanelLeftOpen, "Toggle Sidebar", "⌘B"))
+    out.push(Entry { act: .Settings(.General), mark: .Settings, label: "Settings", hint: "⌘," })
+    out.push(Entry { act: .Theme(THEME_SYSTEM), mark: .Appearance, label: "Theme: Match System" })
+    for page in SETTINGS_PAGES { out.push(Entry { act: .Settings(page), mark: page.mark(), label: "Settings: ${page.label()}" }) }
+    for i in 0..THEMES.len { out.push(Entry { act: .Theme(THEMES[i].id.clone()), mark: .Appearance, label: "Theme: ${THEMES[i].label}" }) }
+    out
+}
+
+/// Every session and checkout, by where it is.
+priv fn App.place_entries(s: App) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for x in s.store.sessions {
+        if x.background { continue }
+        let waiting = x.live() && x.activity == .Waiting
+        out.push(Entry {
+            act: .Session(x.id), mark: if waiting { .NeedsYou } else { session_glyph(x, true) }
+            label: x.label(), note: s.place_of(x.workspace), hint: if waiting { "waiting" } else { "" }
+        })
+    }
+    for w in s.store.workspaces {
+        let project = match s.store.project_ix(w.project) { .Some(px) => s.store.projects[px].name.clone(), .None => "" }
+        out.push(Entry { act: .Checkout(w.id), mark: .Worktree, label: w.label(), note: move project, hint: "checkout" })
+    }
+    out
+}
+
+priv fn file_entry(path: str) -> Entry { Entry { act: .File(path.clone()), mark: .File, label: path.clone(), hint: "file" } }
+
+/// The files the daemon found, in its order, or the open ones before anything is typed.
+priv fn App.file_entries(s: App, text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if text.len() > 0 {
+        for path in s.ask.files { out.push(file_entry(path)) }
+    } else {
+        for b in s.files.buffers { if b.workspace == s.workspace { out.push(file_entry(b.path)) } }
+    }
+    out
+}
+
+priv fn act_key(act: Act) -> str {
+    match act {
+        .Run(run) => "c$run"
+        .Agent(id) => "a$id"
+        .Theme(id) => "t$id"
+        .Settings(page) => "g$page"
+        .Session(id) => "s${id.key()}"
+        .Checkout(id) => "w${id.key()}"
+        .File(path) => "f$path"
+    }
+}
+
+/// Lists and ranks again, keeping the highlight on the same row if a person had moved it.
+pub fn App.rebuild_palette(mut s: App) {
+    let held = if s.ask.picked > 0 && s.ask.picked < s.ask.rows.len() { act_key(s.ask.rows[s.ask.picked].act) } else { "" }
+    let text = s.palette_text()
+    let rows = match s.palette_scope() {
+        .Everything => {
+            let all = ranked(text, s.command_entries(false))
+            if text.len() > 0 { all.append_move(s.file_entries(text)) }
+            all
+        }
+        .Commands => ranked(text, s.command_entries(false))
+        .Launch => ranked(text, s.command_entries(true))
+        .Places => ranked(text, s.place_entries())
+        .Files => s.file_entries(text)
+    }
+    s.ask.rows = move rows
+    s.ask.tops = even_tops(s.ask.rows.len(), PALETTE_ROW_H)
+    s.ask.picked = 0
+    if held.len() > 0 {
+        for i in 0..s.ask.rows.len() { if act_key(s.ask.rows[i].act) == held { s.ask.picked = i; break } }
+    }
+    if s.ask.picked == 0 { s.ask.scroll = 0.0 }
+    s.reveal()
+}
+
+/// One request per edit; `ask_reply` drops every answer but the current text's.
+pub fn App.search_files(mut s: App) {
+    let text = s.palette_text()
+    let scope = s.palette_scope()
+    if s.workspace.is_none() || text.len() == 0 || (scope != .Everything && scope != .Files) {
+        s.ask.files.clear()
+        s.ask.files_more = false
+        s.ask.files_load = .Idle
+        return
+    }
+    s.ask.files_load = .Loading
+    s.send(.Search { workspace: s.workspace, query: move text, kind: "Name", limit: FILE_LIMIT })
+}
+
+pub fn App.read_files(mut s: App, d: msgpack.Doc, body: msgpack.Node, query: str) {
+    s.ask.files.clear()
+    if d.get(body, "matches") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(n) { s.ask.files.push(get_str(d, n, "path")) }
+    }
+    s.ask.files_more = get_bool(d, body, "truncated")
+    s.ask.files_for = query.clone()
+    s.ask.files_load = .Ready
+    s.rebuild_palette()
+}
+
+/// Runs the highlighted row. The palette closes first, so a command may open another dialog.
+pub fn App.choose(mut s: App, mut c: ui.Cmds<Msg>) {
+    if s.ask.picked >= s.ask.rows.len() { return }
+    let act = s.ask.rows[s.ask.picked].act.clone()
+    update(mut s, .Dialog(.None), mut c)
+    let workspace = s.workspace
+    match move act {
+        .Session(id) => s.open_session(id)
+        .Checkout(id) => s.open_workspace(id)
+        .File(path) => s.files_update(.Open(path), mut c)
+        .Agent(provider) => s.send(.NewAgent { workspace, provider: move provider, prompt: "" })
+        .Theme(base) => s.choose_theme(base)
+        .Settings(page) => s.settings_update(.Open(page), mut c)
+        .Run(run) => update(mut s, match run {
+            .NewShell => .NewShell(workspace)
+            .NewWorktree => .Dialog(.NewWorktree)
+            .ShowProjects => .Show(.Projects)
+            .ShowFiles => .Show(.Files)
+            .ShowHistory => .Show(.History)
+            .ShowPulls => .Show(.Pulls)
+            .ShowGit => .Show(.Git)
+            .ShowProcesses => .Show(.Processes)
+            .SplitPane => .SplitPane
+            .ToggleSidebar => .ToggleSidebar
+        }, mut c)
+    }
+}
+
+/// A scope's dialog title, field hint, and the chip that names it: its prefix and its word.
+priv fn Scope.words(x: Scope) -> (str, str, str, str) {
+    match x {
+        .Everything => ("Command Palette", "Type a command…", "", "")
+        .Commands => ("Commands", "Run a command…", ">", "Command")
+        .Files => ("Open File", "Open a file in this workspace…", "/", "File")
+        .Places => ("Go to", "Go to a session or a checkout…", "@", "Go to")
+        .Launch => ("New Session", "Start a terminal or an agent…", "▸", "New")
+    }
+}
+
+pub fn App.draw_palette(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let (title, hint, prefix, word) = s.palette_scope().words()
+    s.modal(mut v, title, STANDARD_W, true) { mut v =>
+        list_keys(mut v)
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Dialog(.None))
+        modal_body(mut v, SPACE_4) { mut v =>
+            v.row("first", ui.Box { h: .Fixed(CONTROL), align: .Center, gap: SPACE_4 }) { mut v =>
+                if word.len() > 0 {
+                    let chip = v.style(ui.Style { radius: RADIUS_SM, bg: .Some(t.wash(t.float)) })
+                    v.row("scope", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: SPACE_2, pad: ui.Insets.xy(7.0, 2.0), style: chip }) { mut v =>
+                        v.text("p", prefix, v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.subtle)))
+                        v.text("w", word, v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, t.muted)))
+                    }
+                }
+                entry_lit(mut v, "input", hint, s.ask.query, true, t) { move text => .Ask(.Query(move text)) }
+                field_list_keys(mut v)
+                v.on_key(.Tab, ui.Mods {}, .Ask(.Step(1)))
+                v.on_key(.Tab, ui.Mods { shift: true }, .Ask(.Step(-1)))
+            }
+            let faint = v.style(type_style(TEXT_SMALL, FACE, t.subtle))
+            if s.ask.rows.len() == 0 {
+                v.row("none", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                    let busy = s.ask.files_load == .Loading
+                    if busy { spinner(mut v, "busy", ICON_ROW, t.muted) }
+                    v.text("t", if busy { "Searching files…" } else { "Nothing matches." }, faint)
+                }
+            } else {
+                s.modal_list(mut v, s.list_room()) { mut v, i => s.palette_row(mut v, i) }
+            }
+            if s.ask.files_more && s.ask.rows.len() > 0 { v.text("more", "First ${s.ask.files.len()} files. Type more to narrow them.", faint) }
+            if s.ask.error.len() > 0 { v.text_box("error", s.ask.error, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.danger.text))) }
+        }
+    }
+}
+
+priv fn App.palette_row(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t = s.theme
+    let e = s.ask.rows[ix]
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: if ix == s.ask.picked { .Some(t.wash(t.float)) } else { .None } })
+    v.row_at("r", ix, ui.Box { h: .Fixed(PALETTE_ROW_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        glyph(mut v, "i", e.mark, ICON_ROW, t.text_strong)
+        let label = type_style(TEXT_SMALL, FACE, t.text)
+        let small = type_style(TEXT_XSMALL, FACE, t.subtle)
+        let mono = type_style(TEXT_XSMALL, ui.FACE_MONO, t.subtle)
+        let wide = std.f32.min(STANDARD_W, s.win_w - 32.0) - 32.0 - 20.0 - ICON_ROW - SPACE_4 * 3.0
+        let room = wide - (if e.hint.len() > 0 { HINT_W } else { 0.0 })
+        let note = elide(mut v, e.note, small.font, room * 0.5)
+        let noted = if note.len() > 0 { v.measure_text(note, small.font) } else { 0.0 }
+        let name = if e.act is .File(_) { elide_head(mut v, e.label, label.font, room) } else { elide(mut v, e.label, label.font, room - noted) }
+        v.text("l", name, v.style(label))
+        v.space()
+        if note.len() > 0 { v.text("n", note, v.style(small)) }
+        if e.hint.len() > 0 {
+            v.row("h", ui.Box { w: .Fixed(HINT_W), h: .Hug, justify: .End }) { mut v => v.text("t", e.hint, v.style(mono)) }
+        }
+    }
+    v.on_click(.Ask(.Pick(ix)))
+}

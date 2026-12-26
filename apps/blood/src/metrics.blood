@@ -1,0 +1,47 @@
+namespace forge
+
+pub const SPACE_1: f32 = 2.0
+pub const SPACE_2: f32 = 4.0
+pub const SPACE_3: f32 = 6.0
+pub const SPACE_4: f32 = 8.0
+pub const SPACE_5: f32 = 12.0
+pub const SPACE_6: f32 = 16.0
+
+pub const CONTROL: f32 = 28.0
+pub const CONTROL_FIELD: f32 = 32.0
+pub const ICON_SMALL: f32 = 12.0
+pub const ICON_ROW: f32 = 14.0
+pub const ICON_BUTTON: f32 = 16.0
+pub const CHIP_H: f32 = 18.0
+pub const DOT: f32 = 6.0
+pub const AVATAR: f32 = 18.0
+
+pub const RADIUS_SM: f32 = 4.0
+pub const RADIUS_MD: f32 = 6.0
+pub const RADIUS_LG: f32 = 8.0
+pub const RADIUS_XL: f32 = 10.0
+
+/// Type sizes in points: chrome text, dense captions, and dialog prose.
+pub const TEXT_UI: f32 = 13.0
+pub const TEXT_SMALL: f32 = 11.0
+pub const TEXT_XSMALL: f32 = 12.0
+pub const TEXT_BODY: f32 = 14.0
+
+/// A row, a file-tree row and a tab at the compact density.
+pub const ROW_H: f32 = 26.0
+pub const TREE_ROW_H: f32 = 28.0
+pub const TAB_H: f32 = 30.0
+
+pub const SIDEBAR_W: f32 = 300.0
+pub const SIDEBAR_LEFT: f32 = 18.0
+pub const SIDEBAR_RIGHT: f32 = 10.0
+/// What a sidebar row has between the paddings.
+pub const RAIL_W: f32 = SIDEBAR_W - SIDEBAR_LEFT - SIDEBAR_RIGHT
+/// The title row the traffic lights centre in, and every centre view's header.
+pub const TITLE_H: f32 = CONTROL
+/// Past the traffic lights and the sidebar toggle, where a header starts with the sidebar hidden.
+pub const TITLE_CLEAR: f32 = 116.0
+/// The sidebar's column gap, and where its view tabs and its list start.
+pub const SIDEBAR_GAP: f32 = 10.0
+pub const SIDEBAR_VIEWS_Y: f32 = TITLE_H + CONTROL_FIELD + SIDEBAR_GAP + SPACE_1
+pub const SIDEBAR_LIST_Y: f32 = SIDEBAR_VIEWS_Y + ROW_H * 2.0 + SPACE_1 * 2.0 + SIDEBAR_GAP

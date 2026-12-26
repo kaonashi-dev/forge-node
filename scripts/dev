@@ -10,6 +10,8 @@
 #   scripts/dev dump        # unwired placeholder (forge-daemon dump --json)
 #   scripts/dev ui check    # fmt-check + clippy + test the Rune client (apps/ui, Rust 1.99)
 #   scripts/dev ui run ...  # run the Rune client; arguments go to forge-ui
+#   scripts/dev blood check # type-check + test the experimental Blood client (apps/blood)
+#   scripts/dev blood run ... # build and run it; arguments go to forge-blood
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -81,9 +83,56 @@ case "$cmd" in
         ;;
     esac
     ;;
+  blood)
+    # Experimental and macOS only. It is not part of `check` or CI, because its
+    # toolchain is pre-alpha and is not installed by rustup or Bun.
+    PATH="$HOME/.blood/bin:$PATH"
+    command -v blood >/dev/null || {
+      echo "scripts/dev: install Blood first: https://github.com/anomalyco/blood" >&2
+      exit 1
+    }
+    cd apps/blood
+    blood_build() {
+      mkdir -p target/fonts
+      cp ../ui/assets/GeistMono-*.ttf target/fonts/
+      # Inter is not in this repository: it comes from the Rune checkout cargo already has. Without
+      # one the client falls back to a system face.
+      rune_rev="$(sed -n 's/^rune = .*rev = "\([0-9a-f]\{7\}\).*/\1/p' ../ui/Cargo.toml)"
+      for inter in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/rune-*/"$rune_rev"/crates/rune/assets/Inter-{Regular,Medium,SemiBold}.ttf; do
+        if [[ -f "$inter" ]]; then cp "$inter" target/fonts/; fi
+      done
+      mkdir -p target/icons
+      cp -R ../ui/assets/lang/dark ../ui/assets/lang/light target/icons/
+      bun scripts/generate.ts
+      blood build forge.main -o target/forge-blood
+    }
+    case "${2:-check}" in
+      check)
+        bun scripts/generate.ts --check
+        blood check
+        blood test
+        ;;
+      build)
+        blood_build
+        ;;
+      run)
+        blood_build
+        exec target/forge-blood "${@:3}"
+        ;;
+      fixture)
+        blood_build
+        bun scripts/fixture.ts
+        exec target/forge-blood --fixture target/snapshot.msgpack "${@:3}"
+        ;;
+      *)
+        echo "usage: scripts/dev blood {check|build|run [args]|fixture [args]}" >&2
+        exit 2
+        ;;
+    esac
+    ;;
   *)
     echo "unknown command: $cmd" >&2
-    echo "usage: scripts/dev {daemon|check|dump|ui}" >&2
+    echo "usage: scripts/dev {daemon|check|dump|ui|blood}" >&2
     exit 2
     ;;
 esac

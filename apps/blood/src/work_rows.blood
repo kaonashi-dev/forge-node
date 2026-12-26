@@ -1,0 +1,137 @@
+namespace forge
+
+/// The scroll of a windowed list. `chrome` is the part of the window's height the list does not
+/// have, learned from the last wheel event so a resize keeps the end of the list reachable.
+@derive(Copy, Eq, Show)
+pub struct Strip { pub at: f32 = 0.0, pub chrome: f32 = 0.0 }
+
+priv fn total(tops: Vec<f32>) -> f32 { if tops.len() == 0 { 0.0 } else { tops[tops.len() - 1] } }
+
+priv fn furthest(tops: Vec<f32>, view_h: f32) -> f32 { std.num.max(0.0, total(tops) - view_h) }
+
+pub fn Strip.wheel(mut s: Strip, dy: f32, view_h: f32, win_h: f32, tops: Vec<f32>) {
+    s.chrome = win_h - view_h
+    s.at = std.num.clamp(s.at + dy, 0.0, furthest(tops, view_h))
+}
+
+/// The rows that touch the viewport and where the first of them starts.
+pub fn Strip.window(s: Strip, tops: Vec<f32>, win_h: f32) -> ui.ListAt {
+    let rows = tops.len().saturating_sub(1)
+    if rows == 0 { return ui.ListAt.none() }
+    let view_h = win_h - s.chrome
+    let at = std.num.min(s.at, furthest(tops, view_h))
+    let first = std.num.min(row_at_offset(tops, at), rows - 1)
+    let end = first + 1
+    while end < rows && tops[end] < at + view_h { end += 1 }
+    ui.ListAt { first, end, anchor: first, top: tops[first] - at, sticky: .None, count: rows }
+}
+
+/// The last row whose top is at or above `y`.
+priv fn row_at_offset(tops: Vec<f32>, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = tops.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if tops[mid] <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Offsets of rows with these heights, plus the total at the end.
+pub fn tops_of(heights: Vec<f32>) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(heights.len() + 1)
+    let y: f32 = 0.0
+    out.push(y)
+    for h in heights { y += h; out.push(y) }
+    out
+}
+
+pub struct Turn { pub user: bool = false, pub blocks: Vec<Block> }
+
+const SPEAKERS: [(str, bool); 2] = [("You: ", true), ("Agent: ", false)]
+
+priv fn speaker_at(text: str, at: u64) -> Option<(u64, bool)> {
+    let rest: view str = text[at..text.len()]
+    for i in 0..SPEAKERS.len() {
+        let (name, user) = SPEAKERS[i]
+        if rest.starts_with(name) { return .Some((name.len(), user)) }
+    }
+    .None
+}
+
+/// The daemon folds a conversation to `You: …` and `Agent: …` separated by blank lines.
+pub fn split_turns(text: str) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    let from: u64 = 0
+    let user = false
+    if speaker_at(text, 0) is .Some(s) {
+        from = s.0
+        user = s.1
+    }
+    let seek = from
+    while (try text.find_from("\n\n", seek)).ok() is .Some(gap) {
+        seek = gap + 2
+        if speaker_at(text, seek) is .Some(s) {
+            let body: view str = text[from..gap]
+            out.push(Turn { user, blocks: blocks_of(body.to_owned()) })
+            from = seek + s.0
+            seek = from
+            user = s.1
+        }
+    }
+    let last: view str = text[from..text.len()]
+    if last.len() > 0 { out.push(Turn { user, blocks: blocks_of(last.to_owned()) }) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind { Prose, Heading, Code }
+
+@derive(Eq, Show)
+pub struct Block { pub kind: BlockKind = .Prose, pub text: str = "" }
+
+priv fn flush(mut out: Vec<Block>, mut held: str, kind: BlockKind) {
+    let text = std.mem.replace(mut held, "")
+    let cut = text.trim_end()
+    if cut.len() > 0 { out.push(Block { kind, text: move cut }) }
+}
+
+priv fn heading_mark(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n > 0 && n <= 6 && n < line.len() && line.byte(n) == ' ' { n + 1 } else { 0 }
+}
+
+/// Splits Markdown into paragraphs, headings and fenced code. Inline marks stay as written.
+pub fn blocks_of(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let held = ""
+    let code = false
+    for line in text.replace("\r\n", "\n").split("\n") {
+        if line.trim_start().starts_with("```") {
+            flush(mut out, mut held, if code { .Code } else { .Prose })
+            code = !code
+            continue
+        }
+        if code {
+            held.push(line.replace("\t", "    "))
+            held.push("\n")
+            continue
+        }
+        if line.trim().len() == 0 {
+            flush(mut out, mut held, .Prose)
+            continue
+        }
+        let mark = heading_mark(line)
+        if mark > 0 {
+            flush(mut out, mut held, .Prose)
+            held.push(line[mark..line.len()])
+            flush(mut out, mut held, .Heading)
+            continue
+        }
+        held.push(if line.starts_with("- ") || line.starts_with("* ") { "•  ${line[2..line.len()]}" } else { line.clone() })
+        held.push("\n")
+    }
+    flush(mut out, mut held, if code { .Code } else { .Prose })
+    out
+}

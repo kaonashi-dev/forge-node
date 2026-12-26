@@ -1,0 +1,202 @@
+namespace forge
+
+/// The toggle sits beside the traffic lights in the title row, whether the sidebar is open or not.
+const TOGGLE_X: f32 = 81.0
+
+const RAILS: [(Rail, str); 6] = [
+    (.Projects, "Projects"), (.Files, "Files"), (.History, "History"),
+    (.Pulls, "PRs"), (.Git, "Git"), (.Processes, "Processes"),
+]
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(s.theme.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.sidebar { s.draw_sidebar(mut v) }
+            s.draw_centre(mut v)
+        }
+        v.row("lights", ui.Box { w: .Fixed(TITLE_CLEAR), h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets { left: TOGGLE_X, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            mini_button(mut v, "sidebar", if s.sidebar { .PanelLeftClose } else { .PanelLeftOpen }, s.theme, .ToggleSidebar)
+        }
+        s.draw_work_layers(mut v)
+        s.draw_dialog(mut v)
+        s.draw_menu(mut v)
+        if s.notices.len() > 0 { s.draw_notices(mut v) }
+    }
+    s.shortcuts(mut v)
+}
+
+priv fn App.shortcuts(s: App, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'k' }, cmd, .Dialog(.Palette))
+    v.key(.Char { ch: 'p' }, cmd, .Find("/"))
+    v.key(.Char { ch: 'o' }, cmd, .Find("/"))
+    v.key(.Char { ch: 'p' }, cmd_shift, .Find(">"))
+    v.key(.Char { ch: 'o' }, cmd_shift, .Find("@"))
+    v.key(.Char { ch: 'b' }, cmd, .ToggleSidebar)
+    v.key(.Char { ch: 'd' }, cmd, .SplitPane)
+    v.key(.Char { ch: ',' }, cmd, .Ask(.Settings(.Open(s.settings.page))))
+    v.key(.Char { ch: 'n' }, cmd_shift, .Dialog(.NewWorktree))
+    v.key(.Char { ch: 't' }, cmd, if s.workspace.is_none() { .Nop } else { .NewShell(s.workspace) })
+    v.key(.Char { ch: 'a' }, cmd_shift, .Dialog(.NewAgent))
+    if !s.session.is_none() { v.key(.Char { ch: 'w' }, cmd, .CloseSession(s.session)) }
+    v.key(.Char { ch: ']' }, cmd_shift, .CycleTab(true))
+    v.key(.Char { ch: '[' }, cmd_shift, .CycleTab(false))
+    v.key(.Char { ch: '1' }, cmd, .Show(.Projects))
+    v.key(.Char { ch: '2' }, cmd, .Show(.Files))
+    v.key(.Char { ch: '3' }, cmd, .NextView)
+    v.key(.Char { ch: 'e' }, cmd_shift, .Show(.History))
+    v.key(.Char { ch: 'r' }, cmd_shift, .Show(.Pulls))
+    v.key(.Char { ch: 'g' }, cmd_shift, .Show(.Git))
+    for n in 0..9u64 { v.key(.Char { ch: '1' + n.to_u32() }, ui.Mods { opt: true }, .PickTab(n)) }
+    if s.menu is .Some(_) { v.key(.Escape, ui.Mods {}, .CloseMenu) }
+    else if s.dialog != .None { v.key(.Escape, ui.Mods {}, .Dialog(.None)) }
+}
+
+priv fn App.draw_sidebar(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let ground = v.style(ui.Style { bg: .Some(t.rail) })
+    let pad = ui.Insets { left: SIDEBAR_LEFT, right: SIDEBAR_RIGHT, top: TITLE_H, bottom: SIDEBAR_LEFT + 2.0 }
+    v.col("side", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, gap: SIDEBAR_GAP, pad, style: ground }) { mut v =>
+        if s.center == .Settings { s.draw_settings_nav(mut v); s.draw_footer(mut v); return }
+        s.draw_jump_to(mut v)
+        s.draw_views(mut v)
+        s.draw_needs_you(mut v)
+        v.col("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            match s.rail {
+                .Projects => s.draw_projects(mut v)
+                .Files => s.draw_files_rail(mut v)
+                .Git => s.draw_git_rail(mut v)
+                .History => s.draw_history_rail(mut v)
+                .Pulls => s.draw_pulls_rail(mut v)
+                .Processes => s.draw_processes_rail(mut v)
+            }
+        }
+        s.draw_footer(mut v)
+    }
+}
+
+/// The palette's door: drawn as a search field, pressed as a button, because the typing happens there.
+priv fn App.draw_jump_to(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let faint = v.style(type_style(TEXT_SMALL, FACE, t.subtle))
+    let st = v.style(ui.Style { radius: RADIUS_LG, bg: .Some(t.rail), hover_bg: .Some(t.hover), border_w: 1.0, border: .Some(t.border) })
+    v.row("jump", ui.Box { h: .Fixed(CONTROL_FIELD), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0), style: st }) { mut v =>
+        glyph(mut v, "i", .Search, ICON_ROW, t.muted)
+        v.text("t", "Jump to…", faint)
+        v.space()
+        v.text("k", "⌘K", faint)
+    }
+    v.on_click(.Dialog(.Palette))
+}
+
+priv fn App.draw_views(s: App, mut v: ui.View<Msg>) {
+    v.col("views", ui.Box { h: .Hug, gap: SPACE_1, pad: ui.Insets.all(SPACE_1) }) { mut v =>
+        for line in 0..2u64 {
+            v.row_at("line", line, ui.Box { h: .Hug, gap: SPACE_1 }) { mut v =>
+                for i in line * 3..line * 3 + 3 { s.view_tab(mut v, i) }
+            }
+        }
+    }
+}
+
+priv fn App.view_tab(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t = s.theme
+    let (rail, label) = RAILS[ix]
+    let on = s.rail == rail
+    let st = v.style(ui.Style {
+        radius: RADIUS_MD, bg: if on { .Some(t.surface_hi) } else { .None }
+        hover_bg: .Some(if on { t.surface_hi } else { t.hover })
+    })
+    v.row_at("view", ix, ui.Box { w: .Fill, h: .Fixed(ROW_H), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_SMALL, if on { FACE_MEDIUM } else { FACE }, if on { t.text_strong } else { t.muted })))
+    }
+    v.on_click(.Show(rail))
+}
+
+/// The daemon's state only while it needs saying, and Settings.
+priv fn App.draw_footer(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.row("foot", ui.Box { h: .Fixed(CONTROL_FIELD), align: .Center, gap: SPACE_4, pad: ui.Insets { left: SPACE_2, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        let trouble = match s.link {
+            .Up | .Fixture => ""
+            .Connecting => "Connecting to the daemon…"
+            .Down => "Daemon disconnected"
+        }
+        if trouble.len() > 0 {
+            dot(mut v, "dot", if s.link == .Down { t.danger.solid } else { t.muted })
+            v.text("st", trouble, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        }
+        v.space()
+        let inside = s.center == .Settings
+        glyph_button(mut v, "settings", if inside { .ArrowLeft } else { .Settings }, t, .Ask(.Settings(if inside { .Leave } else { .Open(s.settings.page) })))
+    }
+}
+
+priv fn App.draw_centre(s: App, mut v: ui.View<Msg>) {
+    v.col("centre", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        match s.center {
+            .Session => s.draw_session(mut v)
+            .File => s.draw_file(mut v)
+            .Diff => s.draw_diff(mut v)
+            .Pull => s.draw_pull(mut v)
+            .Transcript => s.draw_transcript(mut v)
+            .Settings => s.draw_settings_page(mut v)
+        }
+    }
+}
+
+/// The title row of a centre view. It starts past the lights when the sidebar is hidden.
+pub fn App.pane_header(s: App, mut v: ui.View<Msg>, ground: ui.Color, body: |mut ui.View<Msg>| -> ()) {
+    s.pane_header_at(mut v, ground, false) { mut v => body(mut v) }
+}
+
+/// `clear` marks a header that is not at the window's left edge.
+pub fn App.pane_header_at(s: App, mut v: ui.View<Msg>, ground: ui.Color, clear: bool, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: if s.sidebar || clear { SPACE_5 } else { TITLE_CLEAR }, right: SPACE_2, top: 0.0, bottom: 0.0 }
+    v.row("header", ui.Box { h: .Fixed(TITLE_H), align: .Center, gap: SPACE_3, pad, style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v => body(mut v) }
+}
+
+/// `project / branch`, as a pane names where it is.
+pub fn App.place(s: App, id: Id) -> str {
+    let .Some(wx) = s.store.workspace_ix(id) else { return "" }
+    let w = s.store.workspaces[wx]
+    match s.store.project_ix(w.project) {
+        .Some(px) => "${s.store.projects[px].name} / ${w.label()}"
+        .None => w.label()
+    }
+}
+
+priv fn App.draw_session(s: App, mut v: ui.View<Msg>) {
+    if s.active_session() is .Some(_) { s.draw_panes(mut v); return }
+    let t = s.theme
+    s.pane_header(mut v, t.bg) { _ => () }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if s.link == .Down { empty_note(mut v, "off", "The daemon is not running", s.link_error, t) }
+        else if s.store.projects.len() == 0 { empty_note(mut v, "none", "No projects", "Add a folder to start.", t) }
+        else { empty_note(mut v, "idle", "No sessions here", "Open a shell with ⌘T or an agent with ⇧⌘A.", t) }
+    }
+}
+
+const NOTICE_W: f32 = 320.0
+
+/// Receipts, bottom right.
+priv fn App.draw_notices(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.col("notices", ui.Box { w: .Fill, h: .Fill, gap: SPACE_5, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 32.0, bottom: 48.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        for i in 0..s.notices.len() {
+            let n = s.notices[i]
+            v.row_at("n", n.id, ui.Box { w: .Fixed(NOTICE_W), h: .Hug, gap: SPACE_5, align: .Start, pad: ui.Insets.all(SPACE_5), style: v.style(floating(t, RADIUS_LG)) }) { mut v =>
+                v.row("i", ui.Box { w: .Hug, h: .Fixed(MINI), align: .Center }) { mut v =>
+                    glyph(mut v, "g", if n.error { .Failed } else { .Done }, ICON_BUTTON, if n.error { t.danger.solid } else { t.muted })
+                }
+                v.col("c", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text_box("t", n.text, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    if n.detail.len() > 0 { v.text_box("d", n.detail, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+                }
+                mini_button(mut v, "x", .Close, t, .DismissNotice(n.id))
+            }
+        }
+    }
+}

@@ -1,0 +1,414 @@
+namespace forge
+
+pub struct Project {
+    pub id: Id
+    pub name: str
+    pub icon: str = ""
+    pub root: str = ""
+    pub is_git: bool = false
+    pub group: Id = Id {}
+}
+
+pub struct ProjectGroup { pub id: Id, pub name: str }
+
+pub struct Workspace {
+    pub id: Id
+    pub project: Id
+    pub main: bool = true
+    pub path: str = ""
+    pub branch: str = ""
+    pub name: str = ""
+    pub dirty: bool = false
+    /// Unmeasured is not clean: a view must not show it as such.
+    pub measured: bool = false
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub head: str = ""
+    /// Created by Forge Node, so removing it may delete it from disk.
+    pub managed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionKind { Shell, Agent, Editor, Task }
+
+@derive(Copy, Eq, Show)
+pub enum RunState { Starting, Running, Exited, Failed, Orphaned }
+
+@derive(Copy, Eq, Show)
+pub enum Activity { Unknown, Starting, Working, Waiting, Idle }
+
+@derive(Copy, Eq, Show)
+pub enum Readiness { Unprobed, Waiting, Probing, Ready, TimedOut, PortInUse(u64) }
+
+/// The project action a `Task` session runs, as it was when the run started.
+pub struct ActionRun {
+    pub action: Id
+    pub label: str = ""
+    pub port: u64 = 0
+    pub ready: Readiness = .Unprobed
+    /// The address a ready run printed.
+    pub url: str = ""
+    pub started: u64 = 0
+}
+
+pub struct ProjectAction {
+    pub id: Id
+    pub project: Id
+    pub label: str
+    pub position: u64 = 0
+}
+
+/// A named account of a provider.
+pub struct Profile { pub id: Id, pub name: str }
+
+pub struct Session {
+    pub id: Id
+    pub workspace: Id
+    pub kind: SessionKind = .Shell
+    pub terminal: Id = Id {}
+    pub provider: str = ""
+    pub user_title: str = ""
+    pub term_title: str = ""
+    pub path: str = ""
+    pub state: RunState = .Running
+    pub activity: Activity = .Unknown
+    pub since: u64 = 0
+    pub created: u64 = 0
+    pub last_activity: u64 = 0
+    pub command: str = ""
+    pub background: bool = false
+    pub run: Option<ActionRun> = .None
+    pub exit_code: Option<i64> = .None
+}
+
+pub struct Provider {
+    pub id: str
+    pub name: str
+    pub installed: bool = false
+    /// Why it cannot be launched; empty when it is installed.
+    pub missing: str = ""
+    pub version: str = ""
+    pub prompts: bool = false
+}
+
+/// `ink` is the host's own colour for the label.
+pub struct PullLabel { pub name: str, pub ink: Option<ui.Color> = .None }
+
+pub struct PullRequest {
+    pub project: Id
+    pub host: str = ""
+    pub repository: str = ""
+    pub number: u64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub body_truncated: bool = false
+    pub url: str = ""
+    pub author: str = ""
+    pub base: str = ""
+    pub head: str = ""
+    pub draft: bool = false
+    pub decision: str = ""
+    pub labels: Vec<PullLabel> = []
+    pub assignees: Vec<str> = []
+    pub reviewers: Vec<str> = []
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub files: u64 = 0
+    pub comments: u64 = 0
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    pub mine: bool = false
+    pub assigned: bool = false
+    pub review_requested: bool = false
+}
+
+pub struct External {
+    pub id: str
+    pub provider: str = ""
+    pub title: str = ""
+    pub branch: str = ""
+    pub preview: str = ""
+    pub model: str = ""
+    pub messages: u64 = 0
+    pub subagents: u64 = 0
+    pub last: u64 = 0
+    pub project: Id = Id {}
+    pub workspace: Id = Id {}
+    pub profile: Id = Id {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffStatus { Added, Modified, Deleted, Conflicted }
+
+pub struct DiffFile {
+    pub path: str
+    pub status: DiffStatus = .Modified
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub patch: str = ""
+    pub binary: bool = false
+    pub truncated: bool = false
+}
+
+pub struct FileEntry {
+    pub path: str
+    pub dir: bool = false
+    pub ignored: bool = false
+}
+
+pub fn Workspace.label(w: Workspace) -> str {
+    // The daemon names a worktree after its directory, which is the branch with its slashes flattened.
+    if w.name.len() > 0 && w.name != w.branch.replace("/", "-") { w.name.clone() } else if w.branch.len() > 0 { w.branch.clone() } else { base_name(w.path) }
+}
+
+pub fn Session.label(s: Session) -> str {
+    if s.user_title.len() > 0 { return s.user_title.clone() }
+    // A dev server retitles its terminal as it likes; the action names the session.
+    if s.run is .Some(run) && run.label.len() > 0 { return run.label.clone() }
+    if s.kind == .Editor && s.path.len() > 0 { return base_name(s.path) }
+    if s.term_title.len() > 0 { return s.term_title.clone() }
+    if s.provider.len() > 0 { return s.provider.clone() }
+    "Shell"
+}
+
+pub fn Session.live(s: Session) -> bool { s.state == .Running || s.state == .Starting }
+
+pub fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    let cut: view str = path[at..end]
+    cut.to_owned()
+}
+
+pub fn decode_project(d: msgpack.Doc, n: msgpack.Node) -> Project {
+    Project {
+        id: get_id(d, n, "id")
+        name: get_str(d, n, "name")
+        icon: get_str(d, n, "icon")
+        root: get_str(d, n, "root_path")
+        is_git: get_str(d, n, "git_root").len() > 0
+        group: get_id(d, n, "project_group_id")
+    }
+}
+
+pub fn decode_workspace(d: msgpack.Doc, n: msgpack.Node) -> Workspace {
+    let w = Workspace {
+        id: get_id(d, n, "id")
+        project: get_id(d, n, "project_id")
+        main: get_str(d, n, "kind") == "Main"
+        path: get_str(d, n, "path")
+        branch: get_str(d, n, "branch")
+        name: get_str(d, n, "display_name")
+        managed: get_bool(d, n, "managed_by_app")
+    }
+    if d.get(n, "status") is .Some(st) {
+        w.dirty = get_bool(d, st, "dirty")
+        w.head = get_str(d, st, "head")
+        w.ahead = get_u64(d, st, "ahead")
+        w.behind = get_u64(d, st, "behind")
+        w.measured = get_str(d, st, "measured_at").len() > 0
+    }
+    w
+}
+
+priv fn session_kind(name: str) -> SessionKind {
+    match name {
+        "Agent" => .Agent
+        "Editor" => .Editor
+        "Task" => .Task
+        _ => .Shell
+    }
+}
+
+priv fn run_state(name: str) -> RunState {
+    match name {
+        "Starting" => .Starting
+        "Running" => .Running
+        "Failed" => .Failed
+        "Orphaned" => .Orphaned
+        _ => .Exited
+    }
+}
+
+priv fn activity_state(name: str) -> Activity {
+    match name {
+        "starting" => .Starting
+        "working" => .Working
+        "waiting" => .Waiting
+        "idle" => .Idle
+        _ => .Unknown
+    }
+}
+
+pub fn decode_session(d: msgpack.Doc, n: msgpack.Node) -> Session {
+    let s = Session {
+        id: get_id(d, n, "id")
+        workspace: get_id(d, n, "workspace_id")
+        kind: session_kind(get_variant(d, n, "kind"))
+        terminal: get_id(d, n, "terminal_id")
+        provider: get_str(d, n, "agent_provider_id")
+        state: run_state(get_variant(d, n, "state"))
+        created: get_time(d, n, "created_at")
+        last_activity: get_time(d, n, "last_activity_at")
+        command: get_str(d, n, "launch_command")
+        background: get_bool(d, n, "background")
+    }
+    if d.get(n, "title") is .Some(t) {
+        s.user_title = get_str(d, t, "user")
+        s.term_title = get_str(d, t, "terminal")
+    }
+    if d.get(n, "activity") is .Some(a) {
+        s.activity = activity_state(get_str(d, a, "state"))
+        s.since = get_time(d, a, "since")
+    }
+    if d.get(n, "editor") is .Some(e) { s.path = get_str(d, e, "path") }
+    if d.get(n, "action") is .Some(a) && d.kind(a) == .Map { s.run = .Some(decode_run_of(d, a)) }
+    if d.get(n, "state") is .Some(st) && d.kind(st) == .Map && d.get(st, "Exited") is .Some(end) {
+        if d.get(end, "code") is .Some(code) { s.exit_code = d.as_int64(code) }
+    }
+    s
+}
+
+priv fn readiness(d: msgpack.Doc, n: msgpack.Node) -> Readiness {
+    match get_str(d, n, "state") {
+        "waiting" => .Waiting
+        "probing" => .Probing
+        "ready" => .Ready
+        "timed_out" => .TimedOut
+        "port_in_use" => .PortInUse(get_u64(d, n, "port"))
+        _ => .Unprobed
+    }
+}
+
+priv fn decode_run_of(d: msgpack.Doc, n: msgpack.Node) -> ActionRun {
+    let run = ActionRun {
+        action: get_id(d, n, "action_id"), label: get_str(d, n, "label")
+        port: get_u64(d, n, "port"), started: get_time(d, n, "started_at")
+    }
+    if d.get(n, "readiness") is .Some(r) {
+        run.ready = readiness(d, r)
+        run.url = get_str(d, r, "url")
+    }
+    run
+}
+
+pub fn decode_action(d: msgpack.Doc, n: msgpack.Node) -> ProjectAction {
+    ProjectAction {
+        id: get_id(d, n, "id"), project: get_id(d, n, "project_id")
+        label: get_str(d, n, "label"), position: get_u64(d, n, "position")
+    }
+}
+
+pub fn decode_provider(d: msgpack.Doc, n: msgpack.Node) -> Provider {
+    let p = Provider { id: "", name: "" }
+    if d.get(n, "descriptor") is .Some(desc) {
+        p.id = get_str(d, desc, "id")
+        p.name = get_str(d, desc, "display_name")
+        if d.get(desc, "capabilities") is .Some(caps) {
+            p.prompts = get_bool(d, caps, "supports_initial_prompt")
+        }
+    }
+    if d.get(n, "detection") is .Some(det) {
+        if d.get(det, "status") is .Some(st) {
+            match variant_name(d, st) {
+                "Installed" => {
+                    p.installed = true
+                    if d.get(st, "Installed") is .Some(body) { p.version = get_str(d, body, "version") }
+                }
+                "Rejected" => if d.get(st, "Rejected") is .Some(body) { p.missing = get_str(d, body, "reason") }
+                "ProbeTimeout" => p.missing = "Did not answer its version check"
+                _ => p.missing = "Not found on PATH"
+            }
+        }
+    }
+    p
+}
+
+/// `RRGGBB` as GitHub writes a label's colour.
+pub fn hex_ink(text: str) -> Option<ui.Color> {
+    if text.len() != 6 { return .None }
+    match (try std.num.parse_u64_radix(text, 16)).ok() {
+        .Some(v) => .Some(rgb(v.to_u32()))
+        .None => .None
+    }
+}
+
+pub fn decode_pull(d: msgpack.Doc, n: msgpack.Node) -> PullRequest {
+    let pr = PullRequest {
+        project: get_id(d, n, "project_id")
+        host: get_str(d, n, "host")
+        repository: get_str(d, n, "repository")
+        number: get_u64(d, n, "number")
+        title: get_str(d, n, "title")
+        body: get_str(d, n, "body")
+        body_truncated: get_bool(d, n, "body_truncated")
+        url: get_str(d, n, "url")
+        author: get_str(d, n, "author")
+        base: get_str(d, n, "base_ref")
+        head: get_str(d, n, "head_ref")
+        draft: get_bool(d, n, "is_draft")
+        decision: get_str(d, n, "review_decision")
+        additions: get_u64(d, n, "additions")
+        deletions: get_u64(d, n, "deletions")
+        files: get_u64(d, n, "changed_files")
+        comments: get_u64(d, n, "comment_count")
+        created: get_time(d, n, "created_at")
+        updated: get_time(d, n, "updated_at")
+        assignees: get_strs(d, n, "assignees")
+        reviewers: get_strs(d, n, "review_requests")
+    }
+    if d.get(n, "labels") is .Some(ls) {
+        let it = d.array_iter(ls)
+        while it.next() is .Some(l) { pr.labels.push(PullLabel { name: get_str(d, l, "name"), ink: hex_ink(get_str(d, l, "color")) }) }
+    }
+    if d.get(n, "relations") is .Some(r) {
+        pr.mine = get_bool(d, r, "authored")
+        pr.assigned = get_bool(d, r, "assigned")
+        pr.review_requested = get_bool(d, r, "review_requested")
+    }
+    pr
+}
+
+pub fn decode_external(d: msgpack.Doc, n: msgpack.Node) -> External {
+    External {
+        id: get_str(d, n, "session_id")
+        provider: get_str(d, n, "provider")
+        title: get_str(d, n, "title")
+        branch: get_str(d, n, "branch")
+        preview: get_str(d, n, "preview")
+        model: get_str(d, n, "model")
+        messages: get_u64(d, n, "message_count")
+        subagents: get_u64(d, n, "subagent_count")
+        last: get_time(d, n, "last_activity")
+        project: get_id(d, n, "project_id")
+        workspace: get_id(d, n, "workspace_id")
+        profile: get_id(d, n, "profile_id")
+    }
+}
+
+pub fn decode_diff_file(d: msgpack.Doc, n: msgpack.Node) -> DiffFile {
+    DiffFile {
+        path: get_str(d, n, "path")
+        status: match get_str(d, n, "status") {
+            "Added" => .Added
+            "Deleted" => .Deleted
+            "Conflicted" => .Conflicted
+            _ => .Modified
+        }
+        additions: get_u64(d, n, "additions")
+        deletions: get_u64(d, n, "deletions")
+        patch: get_str(d, n, "patch")
+        binary: get_bool(d, n, "binary")
+        truncated: get_bool(d, n, "truncated")
+    }
+}
+
+pub fn decode_entry(d: msgpack.Doc, n: msgpack.Node) -> FileEntry {
+    FileEntry {
+        path: get_str(d, n, "path")
+        dir: get_str(d, n, "kind") == "Directory"
+        ignored: get_bool(d, n, "ignored")
+    }
+}

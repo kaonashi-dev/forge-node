@@ -1,0 +1,647 @@
+namespace forge
+
+/// Clean buffers past this are dropped, oldest first. An unsaved one never is.
+const FILES_KEPT: u64 = 12
+
+pub enum FilesMsg {
+    Toggle(str)
+    Open(str)
+    /// A file of another checkout: goes there first.
+    OpenIn(Id, str)
+    Filter(str)
+    OpenFirst
+    RailWheel { dy: f32, height: f32 }
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Focused(bool)
+    Wheel { dx: f32, dy: f32 }
+    Type(str)
+    Edit(ui.EditKey)
+    NewLine
+    Tab
+    Lines(i64, bool)
+    /// Down (true) or up a screen, extending the selection or not.
+    Page(bool, bool)
+    /// To the end (true) or the start of the file.
+    Edge(bool, bool)
+    Save
+    /// Folds or unfolds the block a line heads.
+    Fold(u64)
+    /// Takes the version on disk; one undo step brings the replaced text back.
+    TakeDisk
+    /// Accepts that the next save replaces what is on disk, and saves.
+    KeepMine
+    /// Shows or hides the disk's version against the unsaved one.
+    Compare
+    CompareWheel(f32)
+    /// Opens the find bar on the selection.
+    Find
+    FindFor(str)
+    FindFlip(FindFlag)
+    /// To the next (true) or previous match.
+    FindStep(bool)
+    FindClose
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileLoad { Loading, Ready, Binary, TooLarge, Failed }
+
+pub struct FileOnDisk { pub text: str, pub revision: str }
+
+/// One opened file. Its text outlives being shown, so moving to another file loses nothing.
+pub struct FileBuffer {
+    pub workspace: Id
+    pub path: str
+    pub load: FileLoad = .Loading
+    pub text: TextBuf
+    /// What the daemon checks a write against: the disk as this buffer last knew it.
+    pub revision: str = ""
+    /// The text on its way to disk, kept until a read shows what became of it.
+    pub sent: Option<str> = .None
+    sent_id: u64 = 0
+    /// The next read decides `sent`: the write was acknowledged, or its answer was lost.
+    settle: bool = false
+    save_again: bool = false
+    /// The disk moved under unsaved text; a person picks one.
+    pub theirs: Option<FileOnDisk> = .None
+    /// Why the last read failed, and why the last save was refused.
+    pub error: str = ""
+    pub refused: str = ""
+    reading: bool = false
+    reread: bool = false
+    /// Points scrolled off the top, and whole cells off the left.
+    pub top: f32 = 0.0
+    pub left: u64 = 0
+    pub folds: Folds
+    /// The text `folds` and `marks` were read for.
+    seen: Option<u64> = .None
+    disk_marks: Vec<(u64, LineMark)> = []
+    /// Characters selected, for the header.
+    pub selected: u64 = 0
+    pub compare: Option<Vec<CompareRow>> = .None
+    pub compare_top: f32 = 0.0
+}
+
+pub struct Files {
+    /// The shown file, relative to `workspace`; "" for none.
+    pub path: str = ""
+    pub workspace: Id = Id {}
+    pub buffers: Vec<FileBuffer> = []
+    pub tree: FileTree
+    /// What the rail lists: the tree, or what the filter found.
+    pub rows: Vec<TreeRow> = []
+    pub rail_top: f32 = 0.0
+    /// The list's height as the last wheel event gave it; nothing is scrolled before one.
+    rail_h: f32 = 0.0
+    pub filter: str = ""
+    /// Folders left open in the checkouts that are not shown.
+    open_elsewhere: Map<Id, Set<str>>
+    pub marks: TreeMarks
+    pub icons: FileIcons = FileIcons {}
+    pub find: Find = Find {}
+    watched: Vec<str> = []
+    watched_in: Id = Id {}
+    pub watch_cut: bool = false
+    pub focused: bool = false
+    pub dragging: bool = false
+    /// The clipboard was asked for by this view and not by the terminal.
+    pub pasting: bool = false
+    wheel_x: f32 = 0.0
+}
+
+pub fn Files.new() -> Files { Files { tree: FileTree.new(Id.none()), open_elsewhere: Map.new(), marks: TreeMarks.of([]) } }
+
+pub fn Files.buffer_ix(f: Files, workspace: Id, path: str) -> Option<u64> {
+    for i in 0..f.buffers.len() {
+        if f.buffers[i].workspace == workspace && f.buffers[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Files.shown_ix(f: Files) -> Option<u64> {
+    if f.path.len() == 0 { .None } else { f.buffer_ix(f.workspace, f.path) }
+}
+
+pub fn FileBuffer.unsaved(b: FileBuffer) -> bool { b.load == .Ready && b.text.dirty() }
+
+/// What a read of the disk means for the buffer. `sent` is ours when it is what the disk holds.
+pub fn FileBuffer.disk_read(mut b: FileBuffer, move now: FileOnDisk) {
+    b.error = ""
+    let ours = if b.sent is .Some(text) { text == now.text } else { false }
+    if ours {
+        b.text.saved_id = b.sent_id
+        b.revision = now.revision.clone()
+        b.theirs = .None
+        b.refused = ""
+    }
+    if ours || b.settle {
+        b.sent = .None
+        b.settle = false
+    }
+    if ours { b.compare = .None; return }
+    if now.revision == b.revision { b.theirs = .None; b.compare = .None; return }
+    b.refused = ""
+    if b.unsaved() {
+        if b.compare is .Some(_) { b.compare = .Some(compare_texts(now.text, b.text.to_str())) }
+        b.theirs = .Some(move now)
+        return
+    }
+    b.text.adopt(now.text)
+    b.revision = now.revision.clone()
+    b.theirs = .None
+}
+
+/// Brings the folds, and the git marks of unedited text, up to date with the text.
+pub fn FileBuffer.refresh(mut b: FileBuffer) {
+    if b.seen == .Some(b.text.id()) { return }
+    b.seen = .Some(b.text.id())
+    b.folds = b.text.fold_again()
+    b.show_marks()
+}
+
+/// Git was asked about the text on disk, so only that text takes its marks.
+priv fn FileBuffer.show_marks(mut b: FileBuffer) { if !b.unsaved() { b.text.set_marks(b.disk_marks) } }
+
+/// Opens any fold the caret is in.
+pub fn FileBuffer.show_caret(mut b: FileBuffer) {
+    b.refresh()
+    if b.text.unfold_caret(b.folds) { b.folds = b.text.fold_again() }
+}
+
+pub fn FileBuffer.read_failed(mut b: FileBuffer, message: str) {
+    b.reading = false
+    b.reread = false
+    b.error = message.clone()
+    if b.settle { b.settle = false; b.sent = .None }
+    if b.load != .Ready { b.load = .Failed; return }
+    // Only an empty revision lets the daemon create the file again; its message is all that names the cause.
+    if message.starts_with("not found") { b.revision = "" }
+}
+
+// ---- Requests
+
+priv fn App.list_folder(mut s: App, path: str) {
+    if s.files.tree.ask(path) { s.send(.ListDirectory { workspace: s.files.tree.workspace, path: path.clone() }) }
+}
+
+priv fn App.list_shown_folders(mut s: App) {
+    if s.files.tree.workspace.is_none() { return }
+    for dir in move s.files.tree.shown() { s.list_folder(dir) }
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// Asks for live updates of what is on screen, when that changed.
+priv fn App.watch_shown(mut s: App) {
+    let here = s.files.tree.workspace
+    if here.is_none() { return }
+    let (dirs, cut) = s.files.tree.watch_set(if s.files.workspace == here { s.files.path } else { "" })
+    s.files.watch_cut = cut
+    if s.files.watched_in == here && s.files.watched == dirs { return }
+    s.files.watched_in = here
+    s.files.watched = dirs.clone()
+    s.send(.WatchFiles { workspace: here, directories: move dirs })
+}
+
+priv fn App.read_buffer(mut s: App, ix: u64) {
+    if s.files.buffers[ix].reading { s.files.buffers[ix].reread = true; return }
+    s.files.buffers[ix].reading = true
+    s.send(.ReadFile { workspace: s.files.buffers[ix].workspace, path: s.files.buffers[ix].path.clone() })
+}
+
+priv fn App.save_buffer(mut s: App, ix: u64) {
+    if !s.files.buffers[ix].unsaved() || !(s.files.buffers[ix].theirs is .None) { return }
+    if s.files.buffers[ix].sent is .Some(_) { s.files.buffers[ix].save_again = true; return }
+    s.files.buffers[ix].refused = ""
+    let text = s.files.buffers[ix].text.to_str()
+    s.files.buffers[ix].sent = .Some(text.clone())
+    s.files.buffers[ix].sent_id = s.files.buffers[ix].text.id()
+    s.send(.WriteFile {
+        workspace: s.files.buffers[ix].workspace, path: s.files.buffers[ix].path.clone()
+        text: move text, revision: s.files.buffers[ix].revision.clone()
+    })
+}
+
+// ---- What the shell calls
+
+pub fn App.files_shown(mut s: App) {
+    s.git_wanted()
+    if s.files.tree.workspace != s.workspace { s.files_workspace_changed() } else { s.list_shown_folders() }
+}
+
+pub fn App.files_workspace_changed(mut s: App) {
+    let old = std.mem.replace(mut s.files.tree, FileTree.new(s.workspace))
+    if old.workspace != s.workspace {
+        s.files.open_elsewhere.insert(old.workspace, old.open.clone())
+        s.files.tree.open = s.files.open_elsewhere.take_or(s.workspace, Set.new())
+    }
+    s.files.rail_top = 0.0
+    s.files.marks = TreeMarks.of([])
+    s.files.filter = ""
+    if s.files.workspace != s.workspace { s.files.path = "" }
+    if s.rail == .Files || s.files.path.len() > 0 { s.list_shown_folders() } else { s.list_rows() }
+}
+
+/// A connection starts with nothing asked and nothing watched: every wait on the last one is over.
+pub fn App.files_connected(mut s: App) {
+    s.files.tree.disconnected()
+    s.files.watched_in = Id.none()
+    for b in mut s.files.buffers {
+        b.reading = false
+        b.reread = false
+        b.settle = b.sent is .Some(_)
+    }
+    for i in 0..s.files.buffers.len() { if s.wants_disk(i) { s.read_buffer(i) } }
+    if s.rail == .Files || s.files.path.len() > 0 { s.list_shown_folders() }
+}
+
+/// Whether a buffer follows the disk now; the others are read again when they are opened.
+priv fn App.wants_disk(s: App, ix: u64) -> bool {
+    s.files.shown_ix() == .Some(ix) || s.files.buffers[ix].unsaved()
+}
+
+pub fn App.files_changed(mut s: App, workspace: Id, path: str) {
+    for i in 0..s.files.buffers.len() {
+        if s.files.buffers[i].workspace == workspace && (path.len() == 0 || s.files.buffers[i].path == path) && s.wants_disk(i) {
+            s.read_buffer(i)
+        }
+    }
+    if s.files.tree.workspace != workspace { return }
+    if path.len() == 0 { s.list_shown_folders(); return }
+    let dir = folder_of(path)
+    if s.files.tree.shown().contains(dir) && s.files.tree.folders.contains(dir) { s.list_folder(dir) }
+}
+
+/// The checkout's diff was read again.
+pub fn App.files_git_changed(mut s: App) {
+    if !s.git.loaded { return }
+    s.files.marks = TreeMarks.of(s.git.files)
+    for i in 0..s.files.buffers.len() {
+        if s.files.buffers[i].workspace != s.workspace { continue }
+        let marks = s.git_marks(s.files.buffers[i].path)
+        s.files.buffers[i].disk_marks = move marks
+        s.files.buffers[i].show_marks()
+    }
+}
+
+// ---- Answers
+
+pub fn App.files_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    match req {
+        .ListDirectory { workspace, path } => {
+            if workspace != s.files.tree.workspace { return }
+            let entries: Vec<FileEntry> = []
+            if d.get(body, "entries") is .Some(list) {
+                let it = d.array_iter(list)
+                while it.next() is .Some(n) { entries.push(decode_entry(d, n)) }
+            }
+            if s.files.tree.listed(path, move entries, get_bool(d, body, "truncated")) { s.list_folder(path) }
+            for dir in move s.files.tree.shown() { if !s.files.tree.folders.contains(dir) { s.list_folder(dir) } }
+            s.list_rows()
+            s.watch_shown()
+        }
+        .ReadFile { workspace, path } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].reading = false
+            s.files.buffers[ix].take_contents(d, body)
+            if std.mem.replace(mut s.files.buffers[ix].reread, false) { s.read_buffer(ix) }
+            if s.files.buffers[ix].sent is .None && std.mem.replace(mut s.files.buffers[ix].save_again, false) { s.save_buffer(ix) }
+            if s.files.shown_ix() == .Some(ix) { s.scroll_file(ix, 0.0, 0.0); s.find_again() }
+            s.list_rows()
+        }
+        .WriteFile { workspace, path, .. } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            if s.files.buffers[ix].sent is .None { return }
+            s.files.buffers[ix].text.saved_id = s.files.buffers[ix].sent_id
+            s.files.buffers[ix].settle = true
+            s.read_buffer(ix)
+            s.list_rows()
+        }
+        _ => ()
+    }
+}
+
+priv fn FileBuffer.take_contents(mut b: FileBuffer, d: msgpack.Doc, body: msgpack.Node) {
+    let odd: FileLoad = if get_bool(d, body, "too_large") { .TooLarge } else if get_bool(d, body, "binary") { .Binary } else { .Ready }
+    if odd != .Ready {
+        // Unsaved text stays on screen even when the disk now holds something that is not text.
+        if b.unsaved() { b.error = "The file on disk is no longer text" } else { b.load = odd }
+        b.sent = .None
+        b.settle = false
+        return
+    }
+    let now = FileOnDisk { text: get_str(d, body, "text"), revision: get_str(d, body, "revision") }
+    if b.load == .Ready { b.disk_read(move now); return }
+    b.text = TextBuf.new(now.text, CodeLex.for_file(b.path, get_str(d, body, "language")))
+    b.seen = .None
+    b.revision = now.revision.clone()
+    b.load = .Ready
+    b.error = ""
+}
+
+pub fn App.files_failed(mut s: App, move req: Req, message: str) {
+    match req {
+        .ListDirectory { workspace, path } => {
+            if workspace != s.files.tree.workspace { return }
+            s.files.tree.failed(path, message)
+            s.list_rows()
+        }
+        .ReadFile { workspace, path } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].read_failed(message)
+        }
+        .WriteFile { workspace, path, .. } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].sent = .None
+            s.files.buffers[ix].save_again = false
+            s.files.buffers[ix].refused = message.clone()
+            // The disk says whether it moved under the buffer, which is the usual refusal.
+            s.read_buffer(ix)
+        }
+        _ => ()
+    }
+}
+
+// ---- The rail's rows
+
+/// Lists the rail again after anything it shows changed.
+priv fn App.list_rows(mut s: App) {
+    s.files.rows = if s.files.filter.trim().len() > 0 { s.found_rows() } else { s.tree_rows() }
+    s.scroll_rail(0.0)
+}
+
+priv fn App.scroll_rail(mut s: App, dy: f32) {
+    let most = std.f32.max(0.0, s.files.rows.len().to_f32() * FILE_ROW + TREE_PAD - s.files.rail_h)
+    s.files.rail_top = std.f32.min(std.f32.max(s.files.rail_top + dy, 0.0), most)
+}
+
+pub fn App.unsaved_files(s: App) -> u64 {
+    let n: u64 = 0
+    for b in s.files.buffers { if b.unsaved() { n += 1 } }
+    n
+}
+
+/// The unsaved files that are not on screen, which nothing else lists, then the tree.
+priv fn App.tree_rows(s: App) -> Vec<TreeRow> {
+    let rows: Vec<TreeRow> = []
+    let shown = s.files.shown_ix()
+    for i in 0..s.files.buffers.len() {
+        let b = s.files.buffers[i]
+        if !b.unsaved() || shown == .Some(i) { continue }
+        if rows.len() == 0 { rows.push(TreeRow { kind: .Heading, label: "Unsaved" }) }
+        let label = base_name(b.path)
+        rows.push(TreeRow { kind: .Unsaved, path: b.path.clone(), mark: file_mark(label), label, workspace: b.workspace })
+    }
+    if rows.len() > 0 { rows.push(TreeRow { kind: .Heading, label: "Files" }) }
+    rows.append_move(move s.files.tree.rows())
+    rows
+}
+
+priv fn App.found_rows(s: App) -> Vec<TreeRow> {
+    let rows = s.files.tree.matching(s.files.filter.trim())
+    if rows.len() == 0 { rows.push(TreeRow { kind: .Hint, label: "No open folder holds a match" }) }
+    rows
+}
+
+// ---- Opening
+
+pub fn App.files_open(mut s: App, path: str) {
+    if s.workspace.is_none() { return }
+    if s.files.tree.workspace != s.workspace { s.files_workspace_changed() }
+    s.center = .File
+    s.files.path = path.clone()
+    s.files.workspace = s.workspace
+    let ix = match s.files.buffer_ix(s.workspace, path) {
+        .Some(ix) => ix
+        .None => {
+            s.drop_clean_buffers()
+            s.files.buffers.push(FileBuffer { workspace: s.workspace, path: path.clone(), text: TextBuf.new("", CodeLex.plain()), folds: Folds {}, disk_marks: s.git_marks(path) })
+            s.files.buffers.len() - 1
+        }
+    }
+    s.find_again()
+    if s.files.buffers[ix].load == .Failed { s.files.buffers[ix].load = .Loading }
+    s.read_buffer(ix)
+    s.git_wanted()
+    s.list_rows()
+    s.watch_shown()
+}
+
+priv fn App.drop_clean_buffers(mut s: App) {
+    let extra = (s.files.buffers.len() + 1).saturating_sub(FILES_KEPT)
+    s.files.buffers.retain { b =>
+        let keep = extra == 0 || b.unsaved() || b.sent is .Some(_)
+        if !keep { extra -= 1 }
+        keep
+    }
+}
+
+/// The code area's node, for keyboard focus.
+priv fn code_node() -> ui.Id {
+    ui.key("root").child("body").child("centre").child("file").child("code")
+}
+
+// ---- Update
+
+pub fn App.files_update(mut s: App, move msg: FilesMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Toggle(path) => {
+            if !s.files.tree.open.remove(path) {
+                let _ = s.files.tree.open.insert(path.clone())
+                s.list_folder(path)
+            }
+            s.list_rows()
+            s.watch_shown()
+        }
+        .Open(path) => { s.files_open(path); c.focus(code_node()) }
+        .OpenIn(id, path) => {
+            if s.workspace != id { s.open_workspace(id) }
+            s.files_open(path)
+            c.focus(code_node())
+        }
+        .Filter(text) => {
+            s.files.filter = move text
+            s.files.rail_top = 0.0
+            s.list_rows()
+        }
+        .OpenFirst => {
+            if s.files.rows.find_index({ r => r.kind == .File }) is .Some(i) {
+                let first = s.files.rows[i].path.clone()
+                s.files_open(first)
+                c.focus(code_node())
+            }
+        }
+        .RailWheel { dy, height } => {
+            s.files.rail_h = height
+            s.scroll_rail(dy)
+        }
+        .Focused(on) => s.files.focused = on
+        .FindClose => { s.files.find.open = false; c.focus(code_node()) }
+        .Close => { s.center = .Session; s.files.path = ""; s.list_rows(); s.watch_shown() }
+        other => {
+            let .Some(ix) = s.files.shown_ix() else { return }
+            if s.files.buffers[ix].load != .Ready { return }
+            if other is .Find { c.focus(find_field()) }
+            s.edit(ix, move other)
+            s.files.buffers[ix].refresh()
+            s.find_again()
+            s.files.buffers[ix].selected = s.files.buffers[ix].text.selected_count()
+        }
+    }
+}
+
+priv fn App.edit(mut s: App, ix: u64, move msg: FilesMsg) {
+    match move msg {
+        .Press { x, y, clicks, extend } => {
+            if s.fold_under(ix, x, y) is .Some(line) { s.fold(ix, line); return }
+            let at = s.pos_at(ix, x, y)
+            s.files.dragging = true
+            s.files.buffers[ix].text.place(at, extend)
+            if clicks == 2 { s.files.buffers[ix].text.select_word() } else if clicks > 2 { s.files.buffers[ix].text.select_line() }
+        }
+        .Drag { x, y } => {
+            let at = s.pos_at(ix, x, y)
+            s.files.buffers[ix].text.place(at, true)
+            s.keep_in_view(ix)
+        }
+        .Release => s.files.dragging = false
+        .Wheel { dx, dy } => s.scroll_file(ix, dx, dy)
+        .Type(text) => { s.files.buffers[ix].text.insert(text); s.keep_in_view(ix) }
+        .NewLine => { s.files.buffers[ix].text.new_line(); s.keep_in_view(ix) }
+        .Tab => {
+            let unit = s.files.buffers[ix].text.indent.clone()
+            s.files.buffers[ix].text.insert(unit)
+            s.keep_in_view(ix)
+        }
+        .Edit(key) => { s.edit_key(ix, key); s.keep_in_view(ix) }
+        .Lines(n, extend) => { s.move_rows(ix, n, extend); s.keep_in_view(ix) }
+        .Page(down, extend) => {
+            let page = std.num.max((s.code_size(ix).h / CODE_ROW_H).to_i64() - 1, 1)
+            s.move_rows(ix, if down { page } else { 0 - page }, extend)
+            s.keep_in_view(ix)
+        }
+        .Edge(end, extend) => {
+            let to = if end { s.files.buffers[ix].text.end() } else { CodePos {} }
+            s.files.buffers[ix].text.place(to, extend)
+            s.keep_in_view(ix)
+        }
+        .Save => s.save_buffer(ix)
+        .Fold(line) => s.fold(ix, line)
+        .TakeDisk => {
+            s.files.buffers[ix].compare = .None
+            if std.mem.replace(mut s.files.buffers[ix].theirs, .None) is .Some(now) {
+                s.files.buffers[ix].text.adopt(now.text)
+                s.files.buffers[ix].revision = now.revision.clone()
+                s.keep_in_view(ix)
+            }
+        }
+        .KeepMine => {
+            s.files.buffers[ix].compare = .None
+            if std.mem.replace(mut s.files.buffers[ix].theirs, .None) is .Some(now) {
+                s.files.buffers[ix].revision = now.revision.clone()
+                s.save_buffer(ix)
+            }
+        }
+        .Compare => {
+            if s.files.buffers[ix].compare is .Some(_) { s.files.buffers[ix].compare = .None; return }
+            if s.files.buffers[ix].theirs is .Some(now) {
+                s.files.buffers[ix].compare = .Some(compare_texts(now.text, s.files.buffers[ix].text.to_str()))
+                s.files.buffers[ix].compare_top = 0.0
+            }
+        }
+        .Find => s.find_start(ix)
+        .FindFor(text) => { s.files.find.pattern = move text; s.find_changed(ix) }
+        .FindFlip(flag) => {
+            match flag {
+                .Case => s.files.find.case = !s.files.find.case
+                .Word => s.files.find.word = !s.files.find.word
+                .Regex => s.files.find.regex = !s.files.find.regex
+            }
+            s.find_changed(ix)
+        }
+        .FindStep(down) => s.find_go(ix, down)
+        .CompareWheel(dy) => s.scroll_compare(ix, dy)
+        _ => ()
+    }
+}
+
+/// Moves the caret over the lines on screen, stepping over folded ones.
+priv fn App.move_rows(mut s: App, ix: u64, rows: i64, extend: bool) {
+    s.files.buffers[ix].refresh()
+    let line = s.files.buffers[ix].text.caret.line
+    let last = s.shown_lines(ix) - 1
+    let row = s.files.buffers[ix].folds.row_of(line).to_i64() + rows
+    let past = row < 0 || row.to_u64() > last
+    let to = if past { line.to_i64() + rows } else { s.files.buffers[ix].folds.line_at(row.to_u64()).to_i64() }
+    s.files.buffers[ix].text.move_lines(to - line.to_i64(), extend)
+}
+
+priv fn App.fold(mut s: App, ix: u64, line: u64) {
+    s.files.buffers[ix].refresh()
+    if s.files.buffers[ix].folds.end_of(line) is .None { return }
+    s.files.buffers[ix].text.rows[line].folded = !s.files.buffers[ix].text.rows[line].folded
+    s.files.buffers[ix].folds = s.files.buffers[ix].text.fold_again()
+    let caret = s.files.buffers[ix].text.caret
+    if s.files.buffers[ix].folds.hides(caret.line) { s.files.buffers[ix].text.place(CodePos { line, col: caret.col }, false) }
+    s.scroll_file(ix, 0.0, 0.0)
+}
+
+priv fn App.edit_key(mut s: App, ix: u64, key: ui.EditKey) {
+    match key {
+        .Move { unit, right, extend } => s.files.buffers[ix].text.move_caret(right, unit, extend)
+        .Delete { unit, right } => s.files.buffers[ix].text.erase(right, unit)
+        .SelectAll => {
+            let end = s.files.buffers[ix].text.end()
+            s.files.buffers[ix].text.place(CodePos {}, false)
+            s.files.buffers[ix].text.place(end, true)
+        }
+        .Copy | .Cut => {
+            if !s.files.buffers[ix].text.has_selection() { return }
+            s.term.clip = .Write(s.files.buffers[ix].text.selected())
+            if key == .Cut { s.files.buffers[ix].text.insert("") }
+        }
+        .Paste => { s.files.pasting = true; s.term.clip = .Read }
+        .Undo => s.files.buffers[ix].text.undo_step()
+        .Redo => s.files.buffers[ix].text.redo_step()
+        .Pass => ()
+    }
+}
+
+/// Runs one step for a picture: `open PATH`, `expand DIR`, `filter TEXT`, `type TEXT`, `line N`,
+/// `select N` (lines down), `fold N`, `enter`, `save`, `disk`, `mine`, `compare`, `undo`,
+/// `find TEXT`, `next`, `close`.
+pub fn App.files_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let verb: view str = words[0..cut]
+    let tail: view str = words[std.num.min(cut + 1, words.len())..words.len()]
+    let rest = tail.to_owned()
+    let count = (try rest.parse_u64()).ok() ?? 1
+    let msg: FilesMsg = match verb.to_owned() {
+        "open" => .Open(rest)
+        "expand" => .Toggle(rest)
+        "filter" => .Filter(rest)
+        "type" => .Type(rest)
+        "enter" => .NewLine
+        "save" => .Save
+        "fold" => .Fold(count.saturating_sub(1))
+        "disk" => .TakeDisk
+        "mine" => .KeepMine
+        "compare" => .Compare
+        "find" => {
+            s.files_update(.Find, mut c)
+            .FindFor(rest)
+        }
+        "next" => .FindStep(true)
+        "undo" => .Edit(.Undo)
+        "close" => .Close
+        "line" => {
+            s.files_update(.Edge(false, false), mut c)
+            .Lines(count.to_i64() - 1, false)
+        }
+        "select" => .Lines(count.to_i64(), true)
+        _ => return
+    }
+    s.files_update(move msg, mut c)
+}

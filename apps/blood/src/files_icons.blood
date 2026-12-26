@@ -1,0 +1,78 @@
+namespace forge
+
+const FILE_ICON: f32 = 16.0
+/// The marks are drawn at 16 points and kept at twice that, for a Retina screen.
+const FILE_ICON_PX: u64 = 32
+
+/// The multicolour marks, one set per ground. A mark whose file is missing is `none`.
+pub struct FileIcons {
+    dark: Vec<ui.ImageId> = []
+    light: Vec<ui.ImageId> = []
+}
+
+/// Reads the marks from `dir`, where the build puts them beside the binary.
+pub fn FileIcons.load(mut w: ui.Window, dir: str) -> FileIcons needs { ui.WindowHost, std.sys.Host } {
+    FileIcons {
+        dark: [load_mark(mut w, "$dir/dark/$name.svg") for name in FILE_MARKS]
+        light: [load_mark(mut w, "$dir/light/$name.svg") for name in FILE_MARKS]
+    }
+}
+
+priv fn load_mark(mut w: ui.Window, path: str) -> ui.ImageId needs { ui.WindowHost, std.sys.Host } {
+    try {
+        let source = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        let drawn = svg.render(inline_fills(source), FILE_ICON_PX, FILE_ICON_PX)?
+        w.upload_image(drawn.pixels, drawn.width, drawn.height)
+    } catch { _ => ui.ImageId.none() }
+}
+
+/// The renderer ignores `<style>`, so a mark that takes its fills from classes gets them as
+/// attributes.
+pub fn inline_fills(source: str) -> str {
+    let out = source.clone()
+    for rule in source.split("}") {
+        try {
+            let (class, ink) = class_fill(rule)?
+            out = out.replace("class=\"$class\"", "fill=\"$ink\"")
+        } catch { _ => {} }
+    }
+    out
+}
+
+priv fn class_fill(rule: str) -> (str, str) fails { std.NotFound } {
+    let fill = rule.find("fill: ")? + 6
+    let body: view str = rule[fill..rule.len()]
+    let brace = rule.find("{")?
+    let head: view str = rule[0..brace]
+    let dot = head.rfind(".")?
+    let class: view str = rule[dot + 1..brace]
+    (class.trim(), body[0..body.find(";")?].clone())
+}
+
+pub fn FileIcons.of(i: FileIcons, mark: u64, dark: bool) -> ui.ImageId {
+    let set: view Vec<ui.ImageId> = if dark { i.dark } else { i.light }
+    if mark < set.len() { set[mark] } else { ui.ImageId.none() }
+}
+
+priv fn mark_in(table: [(str, str)], hit: |str| -> bool) -> Option<str> {
+    for i in 0..table.len { if hit(table[i].0) { return .Some(table[i].1.clone()) } }
+    .None
+}
+
+/// The mark's name for a file called `name`: whole names first, then how it starts, then its
+/// compound suffixes, then its extension, because `next.config.js` is Next and not JavaScript.
+pub fn file_mark_name(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if mark_in(MARK_BY_NAME, { key => key == low }) is .Some(mark) { return mark }
+    if mark_in(MARK_BY_PREFIX, { key => low.starts_with(key) }) is .Some(mark) { return mark }
+    if mark_in(MARK_BY_SUFFIX, { key => low.ends_with(key) }) is .Some(mark) { return mark }
+    let ext = file_extension(low)
+    if ext.len() > 0 && mark_in(MARK_BY_EXTENSION, { key => key == ext }) is .Some(mark) { return mark }
+    "default"
+}
+
+pub fn file_mark(name: str) -> u64 {
+    let want = file_mark_name(name)
+    for i in 0..FILE_MARKS.len { if FILE_MARKS[i] == want { return i } }
+    0
+}

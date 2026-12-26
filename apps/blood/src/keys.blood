@@ -1,0 +1,127 @@
+namespace forge
+
+// What a terminal expects for a key press, in xterm's encoding. This encodes input only; the VT
+// engine that reads the answer lives in the daemon.
+
+priv fn mod_code(m: ui.Mods) -> u32 {
+    1 + (if m.shift { 1 } else { 0 }) + (if m.opt { 2 } else { 0 }) + (if m.ctrl { 4 } else { 0 })
+}
+
+priv fn csi(mut out: Vec<u8>, m: ui.Mods, app: bool, last: u8) {
+    out.push(27)
+    let code = mod_code(m)
+    if code > 1 {
+        out.append_copy(b"[1;")
+        push_num(mut out, code.to_u64())
+    } else {
+        out.push(if app { 'O' } else { '[' })
+    }
+    out.push(last)
+}
+
+priv fn tilde(mut out: Vec<u8>, m: ui.Mods, n: u64) {
+    out.push(27)
+    out.push('[')
+    push_num(mut out, n)
+    let code = mod_code(m)
+    if code > 1 {
+        out.push(';')
+        push_num(mut out, code.to_u64())
+    }
+    out.push('~')
+}
+
+pub fn push_num(mut out: Vec<u8>, n: u64) {
+    if n >= 10 { push_num(mut out, n / 10) }
+    out.push('0' + (n % 10).to_u8())
+}
+
+priv fn function_key(mut out: Vec<u8>, m: ui.Mods, n: u8) {
+    if n >= 1 && n <= 4 {
+        let last = 'P' + (n - 1)
+        csi(mut out, m, true, last)
+        return
+    }
+    let code: u64 = match n {
+        5 => 15
+        6 => 17
+        7 => 18
+        8 => 19
+        9 => 20
+        10 => 21
+        11 => 23
+        12 => 24
+        _ => return
+    }
+    tilde(mut out, m, code)
+}
+
+/// The bytes for `key`, empty when it is not a terminal key (a Cmd chord is the app's).
+pub fn encode_key(key: ui.KeyIn, m: ui.Mods, app_cursor: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if m.cmd { return out }
+    match key {
+        .Enter => { if m.opt { out.push(27) }; out.push(13) }
+        .Tab => if m.shift { out.append_copy(b"\x1b[Z") } else { out.push(9) }
+        .Escape => out.push(27)
+        .Backspace => { if m.opt { out.push(27) }; out.push(if m.ctrl { 8 } else { 127 }) }
+        .Space => out.push(if m.ctrl { 0 } else { 32 })
+        .Up => csi(mut out, m, app_cursor, 'A')
+        .Down => csi(mut out, m, app_cursor, 'B')
+        .Right => csi(mut out, m, app_cursor, 'C')
+        .Left => csi(mut out, m, app_cursor, 'D')
+        .Home => csi(mut out, m, app_cursor, 'H')
+        .End => csi(mut out, m, app_cursor, 'F')
+        .Insert => tilde(mut out, m, 2)
+        .Delete => tilde(mut out, m, 3)
+        .PageUp => tilde(mut out, m, 5)
+        .PageDown => tilde(mut out, m, 6)
+        .F { n } => function_key(mut out, m, n)
+        .Char { ch } => {
+            if m.opt { out.push(27) }
+            if m.ctrl && ch >= 64 && ch < 128 {
+                out.push((ch & 31).to_u8())
+            } else if m.ctrl && ch == 47 {
+                out.push(31)
+            } else {
+                push_utf8(mut out, ch)
+            }
+        }
+        .Hotkey { .. } => ()
+    }
+    out
+}
+
+priv fn push_utf8(mut out: Vec<u8>, ch: u32) {
+    let text = std.text.from_scalar(ch)
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+pub fn text_bytes(text: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+/// A paste. Without bracketed paste a newline is what Return sends; with it, the closing marker is
+/// removed from the text so a paste cannot end its own bracket.
+pub fn paste_bytes(text: str, bracketed: bool) -> Vec<u8> {
+    let body = text.replace("\r\n", "\n")
+    if !bracketed { return text_bytes(body.replace("\n", "\r")) }
+    let out = text_bytes("\x1b[200~")
+    out.append_copy(text_bytes(body.replace("\x1b[201~", "")))
+    out.append_copy(text_bytes("\x1b[201~"))
+    out
+}
+
+/// An SGR mouse report; `button` already carries the wheel and motion bits.
+pub fn mouse_bytes(button: u64, col: u64, row: u64, press: bool) -> Vec<u8> {
+    let out = text_bytes("\x1b[<")
+    push_num(mut out, button)
+    out.push(';')
+    push_num(mut out, col + 1)
+    out.push(';')
+    push_num(mut out, row + 1)
+    out.push(if press { 'M' } else { 'm' })
+    out
+}

@@ -1,0 +1,90 @@
+namespace forge
+
+const LEFT: Id = Id { hi: 9, lo: 1 }
+const RIGHT: Id = Id { hi: 9, lo: 2 }
+const THIRD: Id = Id { hi: 9, lo: 3 }
+const PLACE: Id = Id { hi: 9, lo: 50 }
+const HOME: Id = Id { hi: 9, lo: 60 }
+
+priv fn with_sessions() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.projects.push(Project { id: HOME, name: "atlas" })
+    s.store.workspaces.push(Workspace { id: PLACE, project: HOME, branch: "main" })
+    for id in [LEFT, RIGHT, THIRD] { s.store.sessions.push(Session { id, workspace: PLACE, terminal: Id { hi: 8, lo: id.lo } }) }
+    s.open_session(LEFT)
+    s
+}
+
+priv fn split() -> App {
+    let s = with_sessions()
+    s.split_pane()
+    s.split_ready(RIGHT)
+    s
+}
+
+test "ids read back from the text both clients store" {
+    let id = Id { hi: 0x01a2b08a5990742b, lo: 0x9d54af43ce6d6216 }
+    assert id.text() == "01a2b08a-5990-742b-9d54-af43ce6d6216"
+    assert Id.parse(id.text()) == id
+    assert Id.parse("not an id").is_none()
+}
+
+test "a split opens beside, takes the keys and streams both terminals" {
+    let s = split()
+    assert s.split_here() && s.split.right
+    assert s.session == RIGHT && s.left_session() == LEFT
+    assert s.term.id == Id { hi: 8, lo: 2 } && s.split.other.id == Id { hi: 8, lo: 1 }
+    assert s.term.cols + s.split.other.cols < 110
+}
+
+test "another session hides the split and coming back shows it again" {
+    let s = split()
+    s.open_session(THIRD)
+    assert !s.split_here() && s.session == THIRD
+    assert s.split.other.id.is_none()
+    s.open_session(LEFT)
+    assert s.split_here() && s.session == LEFT
+    assert s.split.other.id == Id { hi: 8, lo: 2 }
+}
+
+test "choosing the right pane's session goes back to the pair" {
+    let s = split()
+    s.open_session(THIRD)
+    s.open_session(RIGHT)
+    assert s.split_here() && s.split.right && s.session == RIGHT && s.left_session() == LEFT
+}
+
+test "a split closes with either session" {
+    let s = split()
+    s.store.sessions.retain { x => x.id != RIGHT }
+    s.settle()
+    assert s.split.origin.is_none() && s.session == LEFT && s.term.id == Id { hi: 8, lo: 1 }
+}
+
+test "folds and hues survive the text the daemon keeps" {
+    let s = with_sessions()
+    s.toggle_fold(PLACE)
+    s.toggle_idle(HOME)
+    s.set_hue(HOME, 3)
+    s.read_prefs()
+    assert s.is_collapsed(PLACE) && s.lists_idle(HOME) && s.hue_of(HOME) == 3
+    assert s.hue_of(PLACE) == 8
+}
+
+test "a stored theme paints, and an unknown one falls back" {
+    let s = App.new()
+    s.store.keep_app_value(THEME_KEY, "gruvbox-light")
+    s.read_prefs()
+    assert !s.theme.dark
+    s.store.keep_app_value(THEME_KEY, "{\"base\":1}")
+    s.read_prefs()
+    assert s.theme.dark
+}
+
+test "those who wait longest come first" {
+    let s = with_sessions()
+    for i in 0..3u64 { s.store.sessions[i].activity = .Waiting; s.store.sessions[i].since = 100 - i }
+    assert s.waiting() == [2, 1, 0]
+    assert waited(1000, 990) == "now" && waited(1000, 400) == "10m"
+}

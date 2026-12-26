@@ -1,0 +1,127 @@
+namespace forge
+
+const SHELL: Id = Id { hi: 7, lo: 21 }
+
+/// A window over one project with one attached shell, driven by real input events.
+priv struct Screen { app: App, scene: ui.Scene<Msg> }
+
+priv fn on(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    c
+}
+
+priv fn Screen.new() -> Screen {
+    let s = App.new()
+    s.win_w = WIN_W
+    s.win_h = WIN_H
+    s.link = .Up
+    let project = Id { hi: 7, lo: 1 }
+    let workspace = Id { hi: 7, lo: 11 }
+    s.store.projects.push(Project { id: project, name: "atlas" })
+    s.store.workspaces.push(Workspace { id: workspace, project, branch: "main" })
+    s.store.sessions.push(Session { id: SHELL, workspace, terminal: Id { hi: 7, lo: 31 }, user_title: "tests" })
+    s.fit_terminal()
+    s.open_session(SHELL)
+    s.fixture_attach(.Log)
+    let x = Screen { app: move s, scene: ui.Scene.new<Msg>(WIN_W, WIN_H) }
+    x.paint()
+    x
+}
+
+priv fn Screen.paint(mut x: Screen) {
+    let sh = ui.Window.headless(.Dark)
+    let _ = x.scene.step_with(x.app, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn Screen.input(mut x: Screen, ev: ui.Input) {
+    x.scene.input_with(mut x.app, ev, draw, on)
+    x.paint()
+}
+
+priv fn Screen.sent_text(x: Screen) -> str {
+    let out = ""
+    for i in 0..x.app.outbox.len() {
+        if x.app.outbox[i] is .Input { bytes, .. } { out.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    out
+}
+
+test "a session takes the keyboard without a click" {
+    let x = Screen.new()
+    assert x.app.owes_focus()
+    x.input(.Focus { id: term_node() })
+    assert x.scene.focused() == term_node()
+    x.input(.Commit { text: "ls" })
+    x.input(.Key { key: .Enter })
+    x.input(.Key { key: .Space })
+    assert x.sent_text() == "ls\r "
+}
+
+test "app chords win over the terminal" {
+    let x = Screen.new()
+    x.input(.Focus { id: term_node() })
+    x.input(.Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } })
+    assert !x.app.sidebar
+    assert x.sent_text() == ""
+}
+
+test "a click on another rail shows it" {
+    let x = Screen.new()
+    let at_x = SIDEBAR_LEFT + RAIL_W / 2.0
+    let at_y = SIDEBAR_VIEWS_Y + ROW_H / 2.0
+    x.input(.Down { x: at_x, y: at_y })
+    x.input(.Up { x: at_x, y: at_y })
+    assert x.app.rail == .Files
+}
+
+test "dragging over the terminal selects its text" {
+    let x = Screen.new()
+    let left = SIDEBAR_W + 12.0
+    let top = TITLE_H
+    x.input(.Down { x: left + 1.0, y: top + 4.0 })
+    x.input(.Move { x: left + x.app.term.cell_w * 6.0 + 1.0, y: top + 4.0 })
+    x.input(.Up { x: left + x.app.term.cell_w * 6.0 + 1.0, y: top + 4.0 })
+    assert x.app.selected_text().len() == 6
+}
+
+test "closing a live session ends it before asking to close it" {
+    let x = Screen.new()
+    x.app.store.sessions[0].state = .Running
+    x.app.close_session(SHELL)
+    assert x.app.outbox[x.app.outbox.len() - 1] is .Kill { .. }
+    x.app.store.sessions[0].state = .Exited
+    x.app.close_ended()
+    assert x.app.outbox[x.app.outbox.len() - 1] is .Close { .. }
+}
+
+test "the plus opens a menu whose row opens its dialog" {
+    let x = Screen.new()
+    let at_x = SIDEBAR_W - SIDEBAR_RIGHT - MINI / 2.0
+    let at_y = SIDEBAR_LIST_Y + CONTROL / 2.0
+    x.input(.Down { x: at_x, y: at_y })
+    x.input(.Up { x: at_x, y: at_y })
+    assert x.app.menu is .Some(_)
+    let .Some(m) = x.app.menu else { return }
+    x.input(.Down { x: m.x + 40.0, y: m.y + 16.0 })
+    x.input(.Up { x: m.x + 40.0, y: m.y + 16.0 })
+    assert x.app.menu is .None && x.app.dialog == .AddProject
+}
+
+test "the divider follows the pointer past its own width" {
+    let x = Screen.new()
+    let beside = Id { hi: 7, lo: 22 }
+    x.app.store.sessions.push(Session { id: beside, workspace: x.app.workspace, terminal: Id { hi: 7, lo: 32 } })
+    x.app.split_pane()
+    x.app.split_ready(beside)
+    x.scene.invalidate()
+    x.paint()
+    let at = SIDEBAR_W + x.app.pane_w(false) + 2.0
+    x.input(.Down { x: at, y: 300.0 })
+    assert x.app.split.dragging
+    x.input(.Move { x: at - 100.0, y: 300.0 })
+    x.input(.Up { x: at - 100.0, y: 300.0 })
+    assert x.app.split.ratio < 0.4 && !x.app.split.dragging
+    x.input(.Down { x: SIDEBAR_W + 60.0, y: 300.0 })
+    x.input(.Up { x: SIDEBAR_W + 60.0, y: 300.0 })
+    assert !x.app.split.right && x.app.session == SHELL
+}

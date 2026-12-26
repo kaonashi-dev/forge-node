@@ -1,0 +1,149 @@
+namespace forge
+
+/// Past this many lines nothing folds: the text is scanned again on every edit.
+const FOLD_LINES_MAX: u64 = 100_000
+
+/// What git says about a line, shown as a bar beside its number.
+@derive(Copy, Eq, Show)
+pub enum LineMark { None, Added, Modified, Deleted }
+
+pub fn LineMark.edited(m: LineMark) -> LineMark { if m == .Added { .Added } else { .Modified } }
+
+/// Lines `first..=last`, out of sight under the folded line before them.
+@derive(Copy, Eq, Show)
+pub struct HiddenLines { pub first: u64, pub last: u64 }
+
+pub struct Folds {
+    /// For a line that can fold, the last line that would hide; 0 for any other.
+    ends: Vec<u64> = []
+    hidden: Vec<HiddenLines> = []
+}
+
+/// Blocks by indentation: a line and everything indented under it. A blank line belongs to the
+/// block around it, and a closing brace, at its header's own indent, to none.
+pub fn fold_ends(rows: Vec<CodeLine>) -> Vec<u64> {
+    if rows.len() > FOLD_LINES_MAX { return [] }
+    let ends: Vec<u64> = [0 for _ in 0..rows.len()]
+    let open: Vec<(u64, u64)> = []
+    let last: u64 = 0
+    for line in 0..rows.len() {
+        let blank = code_blank(rows[line].text)
+        if blank == rows[line].text.len() { continue }
+        let indent = code_cells_before(rows[line].text, blank)
+        while open.len() > 0 && open[open.len() - 1].1 >= indent {
+            let header = open[open.len() - 1].0
+            if last > header { ends[header] = last }
+            open.truncate(open.len() - 1)
+        }
+        open.push((line, indent))
+        last = line
+    }
+    for (header, _) in open { if last > header { ends[header] = last } }
+    ends
+}
+
+pub fn Folds.end_of(f: Folds, line: u64) -> Option<u64> {
+    if line < f.ends.len() && f.ends[line] > 0 { .Some(f.ends[line]) } else { .None }
+}
+
+/// How many lines are out of sight.
+pub fn Folds.lines_hidden(f: Folds) -> u64 {
+    let n: u64 = 0
+    for h in f.hidden { n += h.last + 1 - h.first }
+    n
+}
+
+pub fn Folds.hides(f: Folds, line: u64) -> bool {
+    for h in f.hidden { if line >= h.first && line <= h.last { return true } }
+    false
+}
+
+/// The row a line is painted on; a hidden line's is its header's.
+pub fn Folds.row_of(f: Folds, line: u64) -> u64 {
+    let above: u64 = 0
+    for h in f.hidden {
+        if line < h.first { break }
+        if line <= h.last { return h.first - 1 - above }
+        above += h.last + 1 - h.first
+    }
+    line - above
+}
+
+/// The line painted on a row.
+pub fn Folds.line_at(f: Folds, row: u64) -> u64 {
+    let line = row
+    for h in f.hidden {
+        if line < h.first { break }
+        line += h.last + 1 - h.first
+    }
+    line
+}
+
+/// Reads the blocks again. A folded line that heads none any more is unfolded.
+pub fn TextBuf.fold_again(mut b: TextBuf) -> Folds {
+    let ends = fold_ends(b.rows)
+    let hidden: Vec<HiddenLines> = []
+    let past: u64 = 0
+    for line in 0..b.rows.len() {
+        if !b.rows[line].folded { continue }
+        if line >= ends.len() || ends[line] == 0 { b.rows[line].folded = false; continue }
+        if line < past { continue }
+        hidden.push(HiddenLines { first: line + 1, last: ends[line] })
+        past = ends[line] + 1
+    }
+    Folds { ends: move ends, hidden: move hidden }
+}
+
+/// Opens every fold that hides the caret.
+pub fn TextBuf.unfold_caret(mut b: TextBuf, f: Folds) -> bool {
+    let at = b.caret.line
+    let opened = false
+    for line in 0..std.num.min(at, f.ends.len()) {
+        if b.rows[line].folded && f.ends[line] >= at { b.rows[line].folded = false; opened = true }
+    }
+    opened
+}
+
+/// The marks of one file's lines, counted from 0, as its diff against the last commit tells them.
+pub fn DiffDoc.line_marks(d: DiffDoc, path: str) -> Vec<(u64, LineMark)> {
+    let out: Vec<(u64, LineMark)> = []
+    let .Some(ix) = d.part_ix(path) else { return out }
+    let before: u32 = 0
+    let gone: u64 = 0
+    let came: u64 = 0
+    for i in 0..d.lines.len() {
+        let r = d.lines[i]
+        if r.part.to_u64() != ix { continue }
+        match r.kind {
+            .Removed => gone += 1
+            .Added => {
+                out.push(((r.new - 1).to_u64(), if came < gone { .Modified } else { .Added }))
+                came += 1
+                before = r.new
+            }
+            .Context => {
+                if gone > 0 && came == 0 { out.push((before.to_u64().saturating_sub(1), .Deleted)) }
+                gone = 0
+                came = 0
+                before = r.new
+            }
+        }
+    }
+    if gone > 0 && came == 0 { out.push((before.to_u64().saturating_sub(1), .Deleted)) }
+    out
+}
+
+/// `path`'s marks from what git last answered for the checkout on screen.
+pub fn App.git_marks(s: App, path: str) -> Vec<(u64, LineMark)> {
+    for i in 0..s.git.files.len() {
+        if s.git.files[i].path == path { return DiffDoc.read([s.git.files[i].clone()]).line_marks(path) }
+    }
+    []
+}
+
+pub fn TextBuf.set_marks(mut b: TextBuf, marks: Vec<(u64, LineMark)>) {
+    for row in mut b.rows { row.mark = .None }
+    for (line, mark) in marks {
+        if line < b.rows.len() && b.rows[line].mark == .None { b.rows[line].mark = mark }
+    }
+}

@@ -1,0 +1,182 @@
+namespace forge
+
+const FILES_HOME: Id = Id { hi: 1, lo: 1 }
+
+/// An app with `path` open in the centre and its first read answered with `text`.
+priv fn editing(path: str, text: str) -> App {
+    let s = App.new()
+    s.workspace = FILES_HOME
+    s.files.tree = FileTree.new(FILES_HOME)
+    s.files_open(path)
+    let ix = s.files.buffers.len() - 1
+    s.files.buffers[ix].reading = false
+    s.files.buffers[ix].text = TextBuf.new(text, CodeLex.for_file(path, ""))
+    s.files.buffers[ix].revision = "r1"
+    s.files.buffers[ix].load = .Ready
+    s.outbox.clear()
+    s
+}
+
+priv fn does(mut s: App, move msg: FilesMsg) {
+    let cmds = ui.Cmds.new<Msg>()
+    s.files_update(move msg, mut cmds)
+}
+
+priv fn disk(text: str, revision: str) -> FileOnDisk { FileOnDisk { text: text.clone(), revision: revision.clone() } }
+
+priv fn body(s: App) -> str { s.files.buffers[0].text.to_str() }
+
+test "a save sends the last read's revision, and typing meanwhile stays unsaved" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    does(mut s, .Save)
+    assert s.outbox.len() == 1
+    assert if s.outbox[0] is .WriteFile { text, revision, .. } { text == "xone\n" && revision == "r1" } else { false }
+    does(mut s, .Type("y"))
+    s.files.buffers[0].disk_read(disk("xone\n", "r2"))
+    assert s.files.buffers[0].revision == "r2" && s.files.buffers[0].sent is .None
+    assert s.files.buffers[0].unsaved() && body(s) == "xyone\n"
+}
+
+test "a clean buffer follows the disk and an unsaved one asks" {
+    let s = editing("a.rs", "one\n")
+    s.files.buffers[0].disk_read(disk("two\n", "r2"))
+    assert body(s) == "two\n" && !s.files.buffers[0].unsaved()
+    does(mut s, .Type("x"))
+    s.files.buffers[0].disk_read(disk("three\n", "r3"))
+    assert body(s) == "xtwo\n" && s.files.buffers[0].theirs is .Some(_)
+    does(mut s, .Save)
+    assert s.outbox.len() == 0
+}
+
+test "reloading a conflict can be undone and overwriting saves against the new revision" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    s.files.buffers[0].disk_read(disk("two\n", "r2"))
+    let other = s.clone()
+    does(mut s, .TakeDisk)
+    assert body(s) == "two\n" && !s.files.buffers[0].unsaved()
+    does(mut s, .Edit(.Undo))
+    assert body(s) == "xone\n" && s.files.buffers[0].unsaved()
+    does(mut other, .KeepMine)
+    assert if other.outbox[0] is .WriteFile { text, revision, .. } { text == "xone\n" && revision == "r2" } else { false }
+}
+
+test "a conflict ends when the disk returns to the version the buffer knows" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    s.files.buffers[0].disk_read(disk("two\n", "r2"))
+    s.files.buffers[0].disk_read(disk("one\n", "r1"))
+    assert s.files.buffers[0].theirs is .None && body(s) == "xone\n"
+}
+
+test "a refused save keeps the text and says why" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    does(mut s, .Save)
+    s.files_failed(.WriteFile { workspace: FILES_HOME, path: "a.rs", text: "xone\n", revision: "r1" }, "read-only file system")
+    s.files.buffers[0].disk_read(disk("one\n", "r1"))
+    assert s.files.buffers[0].refused == "read-only file system"
+    assert s.files.buffers[0].unsaved() && body(s) == "xone\n"
+}
+
+test "unsaved text survives closing it and opening many other files" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    does(mut s, .Close)
+    assert s.center == .Session && s.files.rows[1].kind == .Unsaved
+    for i in 0..40u64 { s.files_open("f$i.rs") }
+    assert s.files.buffers.len() <= 13
+    assert body(s) == "xone\n"
+}
+
+test "a reply for a file that is no longer held changes nothing" {
+    let s = editing("a.rs", "one\n")
+    s.files_failed(.ReadFile { workspace: Id { hi: 9, lo: 9 }, path: "a.rs" }, "not found")
+    assert s.files.buffers[0].error == ""
+}
+
+test "the rail never stays scrolled past a list that got shorter" {
+    let s = editing("a.rs", "")
+    s.files.rows = [TreeRow { kind: .File, label: "f" } for _ in 0..100u64]
+    does(mut s, .RailWheel { dy: 9000.0, height: 270.0 })
+    assert s.files.rail_top == 100.0 * FILE_ROW + TREE_PAD - 270.0
+    s.files_changed(FILES_HOME, "")
+    assert s.files.rail_top == 0.0
+}
+
+priv fn on_msg(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn press(mut w: ui.Scene<Msg>, mut s: App, key: ui.KeyIn, mods: ui.Mods) {
+    let sh = ui.FakeShell {}
+    w.input_with(mut s, ui.Input.Key { key, mods }, draw, on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn window(s: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(4096, WIN_W, WIN_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+test "a click places the caret, typing edits there, and command W closes the file and not the session" {
+    let s = editing("a.rs", "one\ntwo\n")
+    s.session = Id { hi: 5, lo: 5 }
+    let w = window(s)
+    let x = SIDEBAR_W + CODE_X + CODE_CELL_W * 2.0
+    let y = FILE_HEAD_H + CODE_ROW_H * 1.5
+    let sh = ui.FakeShell {}
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, on_msg)
+    w.input_with(mut s, ui.Input.Up { x, y }, draw, on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.files.buffers[0].text.caret == CodePos { line: 1, col: 2 }
+    assert w.focused() == code_node()
+    w.input_with(mut s, ui.Input.Commit { text: "é" }, draw, on_msg)
+    assert body(s) == "one\ntwéo\n"
+    press(mut w, mut s, .Backspace, ui.Mods {})
+    press(mut w, mut s, .Enter, ui.Mods {})
+    assert body(s) == "one\ntw\no\n"
+    press(mut w, mut s, .Char { ch: 's' }, ui.Mods { cmd: true })
+    assert s.outbox.len() == 1
+    press(mut w, mut s, .Char { ch: 'w' }, ui.Mods { cmd: true })
+    assert s.center == .Session && s.files.path == ""
+    for r in s.outbox { assert !(r is .Close { .. }) }
+}
+
+test "command W closes the file even when the keyboard is elsewhere" {
+    let s = editing("a.rs", "one\n")
+    s.session = Id { hi: 5, lo: 5 }
+    let w = window(s)
+    press(mut w, mut s, .Char { ch: 'w' }, ui.Mods { cmd: true })
+    assert s.center == .Session && s.files.path == ""
+    for r in s.outbox { assert !(r is .Close { .. }) }
+}
+
+test "unsaved text can be saved again after its file was deleted" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    s.files_failed(.ReadFile { workspace: FILES_HOME, path: "a.rs" }, "not found: a.rs")
+    does(mut s, .Save)
+    assert if s.outbox[0] is .WriteFile { text, revision, .. } { text == "xone\n" && revision == "" } else { false }
+}
+
+test "a new connection repeats what the last one was asked and settles a save that lost its answer" {
+    let s = editing("a.rs", "one\n")
+    does(mut s, .Type("x"))
+    does(mut s, .Save)
+    s.outbox.clear()
+    s.files_connected()
+    let reads: u64 = 0
+    let watches: u64 = 0
+    for r in s.outbox {
+        if r is .ReadFile { .. } { reads += 1 }
+        if r is .WatchFiles { .. } { watches += 1 }
+    }
+    assert reads == 1 && watches == 1
+    s.files.buffers[0].disk_read(disk("one\n", "r1"))
+    assert s.files.buffers[0].sent is .None && s.files.buffers[0].unsaved()
+}

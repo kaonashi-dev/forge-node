@@ -1,0 +1,115 @@
+namespace forge
+
+/// How long after the request its agent may take to appear before a snapshot without one means the
+/// run ended while this window was not listening.
+const PR_LAUNCH_GRACE_S: u64 = 20
+
+pub enum PrMsg {
+    Show
+    Close
+    Agent(u64)
+    AsDraft
+    Confirm
+    Cancel
+}
+
+/// An agent writing a pull request up, from Confirm to `PullRequestOpened`.
+pub struct PendingPr { pub workspace: Id, pub agent: str, pub since: u64 }
+
+pub fn PendingPr.duplicate(p: PendingPr) -> PendingPr { PendingPr { workspace: p.workspace, agent: p.agent.clone(), since: p.since } }
+
+pub struct OpenPr {
+    /// The chosen provider's id; empty for the first that can do it.
+    pub agent: str = ""
+    pub as_draft: bool = false
+    pub pending: Vec<PendingPr> = []
+    /// Why the daemon would not start the last run, for the checkout it was for.
+    priv refused: str = ""
+    priv refused_in: Id = Id {}
+}
+
+pub fn OpenPr.pending_ix(p: OpenPr, workspace: Id) -> Option<u64> {
+    for i in 0..p.pending.len() { if p.pending[i].workspace == workspace { return .Some(i) } }
+    .None
+}
+
+pub fn OpenPr.refusal(p: OpenPr, workspace: Id) -> str { if p.refused_in == workspace { p.refused.clone() } else { "" } }
+
+pub fn OpenPr.refuse(mut p: OpenPr, workspace: Id, why: str) {
+    p.pending.retain { x => x.workspace != workspace }
+    p.refused = why.clone()
+    p.refused_in = workspace
+}
+
+/// The installed agents that take a prompt, which writing a pull request needs.
+pub fn App.pr_agents(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.store.providers.len() { if s.store.providers[i].installed && s.store.providers[i].prompts { out.push(i) } }
+    out
+}
+
+pub fn App.pr_agent(s: App) -> Option<u64> {
+    let offered = s.pr_agents()
+    for ix in offered { if s.store.providers[ix].id == s.git.pr.agent { return .Some(ix) } }
+    if offered.len() > 0 { .Some(offered[0]) } else { .None }
+}
+
+/// The background agent writing for `workspace`, while it lives.
+pub fn App.pr_session(s: App, workspace: Id) -> Option<u64> {
+    for i in 0..s.store.sessions.len() {
+        let x = s.store.sessions[i]
+        if x.background && x.workspace == workspace && x.live() { return .Some(i) }
+    }
+    .None
+}
+
+pub fn App.can_open_pr(s: App) -> bool {
+    s.git.loaded && s.pr_agent() is .Some(_) && s.git.pr.pending_ix(s.workspace) is .None
+}
+
+pub fn App.pr_update(mut s: App, move msg: PrMsg) {
+    match move msg {
+        .Show => {
+            s.center = .Diff
+            s.git.page = .OpenPr
+            if !s.git.loaded { s.git_reload() }
+        }
+        .Close => s.center = .Session
+        .Agent(ix) => if ix < s.store.providers.len() { s.git.pr.agent = s.store.providers[ix].id.clone() }
+        .AsDraft => s.git.pr.as_draft = !s.git.pr.as_draft
+        .Confirm => s.confirm_pr()
+        .Cancel => match s.pr_session(s.workspace) {
+            .Some(ix) => { let id = s.store.sessions[ix].id; s.send(.Kill { session: id }) }
+            .None => { let here = s.workspace; s.git.pr.pending.retain { x => x.workspace != here } }
+        }
+    }
+}
+
+priv fn App.confirm_pr(mut s: App) {
+    if !s.can_open_pr() { return }
+    let .Some(ix) = s.pr_agent() else { return }
+    s.git.pr.refused = ""
+    s.git.pr.pending.push(PendingPr { workspace: s.workspace, agent: s.store.providers[ix].name.clone(), since: s.now })
+    s.send(.OpenPr { workspace: s.workspace, provider: s.store.providers[ix].id.clone(), draft: s.git.pr.as_draft })
+    s.center = .Session
+}
+
+/// Silent about a pull request this window did not ask for.
+pub fn App.git_pr_opened(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let workspace = get_id(d, body, "workspace_id")
+    if s.git.pr.pending_ix(workspace) is .None { return }
+    s.git.pr.pending.retain { x => x.workspace != workspace }
+    let url = get_str(d, body, "url")
+    let why = get_str(d, body, "error")
+    if url.len() > 0 { s.notify("Pull request opened: $url", false) } else { s.notify("The pull request was not opened: ${if why.len() > 0 { why } else { "the daemon reported no pull request" }}", true) }
+}
+
+/// After a snapshot: a run whose agent is gone ended unheard, so its outcome never arrives.
+pub fn App.reconcile_pr(mut s: App) {
+    let kept: Vec<PendingPr> = []
+    for x in s.git.pr.pending {
+        if s.now < x.since + PR_LAUNCH_GRACE_S || s.pr_session(x.workspace) is .Some(_) { kept.push(x.duplicate()) }
+    }
+    if kept.len() < s.git.pr.pending.len() { s.notify("A pull request run ended while disconnected. Check PRs for its outcome.", false) }
+    s.git.pr.pending = move kept
+}

@@ -1,0 +1,195 @@
+namespace forge
+
+pub struct Args {
+    pub fixture: str = ""
+    pub light: bool = false
+    pub width: f32 = WIN_W
+    pub height: f32 = WIN_H
+    /// `stream`, `log`, `echo` or `switch`: measure instead of running; use it with a headless render.
+    pub bench: str = ""
+    pub frames: u64 = 300
+    /// Print a line once the first frame is up, for the startup measurement.
+    pub announce: bool = false
+    /// With a headless render: quit after this long, so the picture holds the daemon's answers.
+    pub settle_ms: u64 = 0
+    /// Steps to take once the snapshot is in, one every 250 ms: see `App.act`.
+    pub acts: Vec<str> = []
+}
+
+priv fn points(word: str, otherwise: f32) -> f32 {
+    match (try word.parse_u64()).ok() { .Some(n) => n.to_f32(), .None => otherwise }
+}
+
+priv fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        match words[i] {
+            "--fixture" => { a.fixture = move next; i += 1 }
+            "--act" => { a.acts.push(move next); i += 1 }
+            "--settle" => { a.settle_ms = (try next.parse_u64()).ok() ?? 0; i += 1 }
+            "--light" => a.light = true
+            "--width" => { a.width = points(next, WIN_W); i += 1 }
+            "--height" => { a.height = points(next, WIN_H); i += 1 }
+            "--bench" => { a.bench = move next; i += 1 }
+            "--bench-frames" => { a.frames = (try next.parse_u64()).ok() ?? 300; i += 1 }
+            "--bench-startup" => a.announce = true
+            _ => ()
+        }
+        i += 1
+    }
+    a
+}
+
+pub fn shell(s: App, raw_fd: i32, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Forge", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(s.win_w, s.win_h)
+            min: .Some(ui.app.Size.new(760.0, 480.0))
+            toolbar: .Unified { sidebar_w: SIDEBAR_W }
+        }
+        theme: s.kit()
+        capacity: 2048
+    })
+    sh.on_change { info => .Resized(info) }
+    if s.unsaved_files() > 0 { sh.on_close(.Dialog(.Unsaved)) }
+    if raw_fd >= 0 { sh.fd(raw_fd, .Socket) }
+    sh.every("tick", std.time.seconds(1), .Tick)
+}
+
+const PROMPT_FONTS: [str; 4] = [
+    "JetBrainsMono Nerd Font Mono", "GeistMono Nerd Font Mono", "FiraCode Nerd Font Mono", "Hack Nerd Font Mono",
+]
+
+/// Registers the bundled terminal faces, which `scripts/dev blood build` puts beside the binary,
+/// and an installed Nerd Font for prompt icons. What is missing falls back to the system's face.
+priv fn load_faces(mut w: ui.Window, dir: str) -> Faces needs { ui.WindowHost } {
+    let f = Faces {}
+    if w.font(ui.FACE_USER, "${dir}/GeistMono-Regular.ttf", 0) {
+        f = Faces { regular: ui.FACE_USER, bold: ui.FACE_USER, italic: ui.FACE_USER, icons: ui.FACE_USER }
+        if w.font(ui.FACE_USER + 1, "${dir}/GeistMono-Bold.ttf", 0) { f.bold = ui.FACE_USER + 1 }
+        if w.font(ui.FACE_USER + 2, "${dir}/GeistMono-Italic.ttf", 0) { f.italic = ui.FACE_USER + 2 }
+    }
+    for i in 0..PROMPT_FONTS.len {
+        if w.font(ui.FACE_USER + 3, PROMPT_FONTS[i], 0) { f.icons = ui.FACE_USER + 3; break }
+    }
+    f
+}
+
+/// Inter, the Rust client's typeface; without it the system's face stands in.
+priv fn load_type(mut w: ui.Window, dir: str) needs { ui.WindowHost } {
+    if !w.font(FACE, "${dir}/Inter-Regular.ttf", 0) { let _ = w.font(FACE, "Helvetica Neue", 0) }
+    if !w.font(FACE_MEDIUM, "${dir}/Inter-Medium.ttf", 0) { let _ = w.font(FACE_MEDIUM, "Helvetica Neue", 1) }
+    if !w.font(FACE_SEMIBOLD, "${dir}/Inter-SemiBold.ttf", 0) { let _ = w.font(FACE_SEMIBOLD, "Helvetica Neue", 2) }
+}
+
+/// A file or folder that `scripts/dev blood build` puts next to the binary.
+priv fn beside(name: str) -> str needs { std.sys.Host } {
+    let path = (try std.sys.Process.self_path()).ok() ?? ""
+    let cut = (try path.rfind("/")).ok() ?? 0
+    "${path[0..cut]}/$name"
+}
+
+/// What macOS is set to now. The UI package reports no later change, so "Match system" follows it
+/// from launch to launch.
+priv fn system_is_dark() -> bool needs { std.sys.Process } {
+    let ask = std.sys.command("/usr/bin/defaults")
+    for word in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut ask, word) }
+    match (try std.sys.Process.run_status(ask)).ok() { .Some(said) => said.stdout.contains("Dark"), .None => true }
+}
+
+priv fn measure(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.sys.Host } {
+    let dir = beside("fonts")
+    s.files.icons = FileIcons.load(mut w, beside("icons"))
+    load_type(mut w, dir)
+    s.term.faces = load_faces(mut w, dir)
+}
+
+priv fn clipboard(mut s: App, mut w: ui.Window) needs { ui.WindowHost } {
+    match std.mem.replace(mut s.term.clip, .None) {
+        .None => ()
+        .Write(text) => { let _ = w.clipboard_write(text) }
+        .Read => {
+            let for_message = std.mem.replace(mut s.git.pasting, false)
+            let for_file = std.mem.replace(mut s.files.pasting, false)
+            if w.clipboard_read() is .Some(text) {
+                let none = ui.Cmds.new<Msg>()
+                if for_message { s.git_update(.Typed(text), mut none) } else if for_file { s.files_update(.Type(text), mut none) } else { s.term_update(.Pasted(text), mut none) }
+            }
+        }
+    }
+}
+
+priv fn browse(mut s: App) needs { std.sys.Host } {
+    let url = std.mem.replace(mut s.work.browse, "")
+    if url.len() == 0 { return }
+    let cmd: std.sys.Command = std.sys.command(if std.os.target() is .MacOs { "/usr/bin/open" } else { "xdg-open" })
+    std.sys.arg(mut cmd, url)
+    if (try std.sys.Process.run_status(cmd)) is .Err(_) { s.notify("Could not open $url", true) }
+}
+
+priv fn run(args: Args) -> u8 needs { ui.WindowHost, std.sys.Host, Cpu } {
+    let s = App.new()
+    s.win_w = args.width
+    s.win_h = args.height
+    s.system_dark = !args.light && system_is_dark()
+    if args.light { s.theme = default_theme(false) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    s.socket = socket_path()
+    let wire = Wire.new(s.socket)
+    let measured = false
+    s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let live = args.fixture.len() == 0
+    if live {
+        let _ = wire.pump(mut s)
+    } else {
+        let loaded = try { s.load_fixture(std.sys.Fs.read(args.fixture)?)?; true } catch { _ => false }
+        if !loaded { s.notify("Cannot read ${args.fixture}", true) }
+    }
+    let started = std.sys.Clock.now()
+    let acted: u64 = 0
+    let act_at: u64 = 0
+    while r.next(mut s, { s, mut sh => shell(s, wire.conn.raw, mut sh) }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => update(mut s, move m, mut c) }) {
+        s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        if !measured {
+            let _ = r.with_window(ui.app.MAIN) { mut w => measure(mut s, mut w) }
+            measured = true
+            s.fit_terminal()
+            r.invalidate(ui.app.MAIN)
+            if args.announce { std.sys.Stdio.eprintln("forge-blood-first-frame") }
+            if args.bench.len() > 0 {
+                let kind: BenchKind = match args.bench { "switch" => .Switch, "echo" => .Echo, "log" => .Stream(.Log), _ => .Stream(.Rich) }
+                bench(mut s, mut r, args.frames, kind)
+                break
+            }
+        }
+        if s.owes_focus() {
+            let _ = r.send(mut s, ui.app.MAIN, .Term(.TakeFocus), { mut s, move m, mut c => update(mut s, move m, mut c) })
+        }
+        if !(s.term.clip is .None) { let _ = r.with_window(ui.app.MAIN) { mut w => clipboard(mut s, mut w) } }
+        browse(mut s)
+        if live { if wire.pump(mut s) { r.invalidate(ui.app.MAIN) } } else { s.fixture_attach(.Log) }
+        if acted < args.acts.len() && s.store.rev > 0 && std.sys.Clock.now() > act_at {
+            let step = ui.Cmds.new<Msg>()
+            s.act(args.acts[acted], mut step)
+            acted += 1
+            act_at = std.sys.Clock.now() + 250_000_000
+            r.invalidate(ui.app.MAIN)
+        }
+        if args.settle_ms > 0 {
+            if std.sys.Clock.now() - started > args.settle_ms * 1_000_000 { r.request_quit() }
+            std.sys.Clock.sleep(std.time.millis(4))
+        }
+    }
+    wire.close()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, Cpu } {
+        std.sys.Process.ignore_sigpipe()
+        run(parse_args(std.os.args()))
+    }
+}

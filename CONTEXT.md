@@ -27,6 +27,7 @@ Orchestration: [`docs/orchestration.md`](docs/orchestration.md).
 | Runtime configuration and `ReloadConfig` | [`docs/config.example.toml`](docs/config.example.toml) |
 | Commands and "where to change X" | [`docs/development.md`](docs/development.md) |
 | GUI layout, module ownership, tokens, keymap | [`docs/ui.md`](docs/ui.md) |
+| Experimental client in Blood | [`apps/blood/README.md`](apps/blood/README.md) |
 | Repeatable architecture/quality review | `/forge-clean-code` (`.agents/skills/forge-clean-code`) |
 | Wire protocol | [`docs/protocol.md`](docs/protocol.md) |
 | Providers | [`docs/agents.md`](docs/agents.md) |

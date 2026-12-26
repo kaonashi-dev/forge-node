@@ -1,0 +1,568 @@
+namespace forge
+
+const NOON: u64 = 1_798_200_000 // Friday 2026-12-25 12:00 UTC
+
+const W_ATLAS: Id = Id { hi: 1, lo: 1 }
+const W_BOREALIS: Id = Id { hi: 1, lo: 2 }
+const W_MAIN: Id = Id { hi: 2, lo: 1 }
+const W_PARSER: Id = Id { hi: 2, lo: 2 }
+const W_OTHER: Id = Id { hi: 2, lo: 3 }
+const W_DEV: Id = Id { hi: 3, lo: 1 }
+const W_LINT: Id = Id { hi: 3, lo: 2 }
+
+/// A message written out by hand.
+priv enum Val { Nil, Yes(bool), Num(u64), Text(str), Ident(Id), List(Vec<Val>), Map(Vec<(str, Val)>) }
+
+priv fn Val.write(v: Val, mut w: msgpack.Writer) fails { msgpack.Error } {
+    match v {
+        .Nil => w.write_nil()
+        .Yes(b) => w.write_bool(b)
+        .Num(n) => w.write_uint64(n)
+        .Text(t) => w.write_str(t)?
+        .Ident(id) => w.write_bin(id.bytes())?
+        .List(items) => {
+            w.write_array_len(items.len().to_u32())
+            for x in items { x.write(mut w)? }
+        }
+        .Map(pairs) => {
+            w.write_map_len(pairs.len().to_u32())
+            for i in 0..pairs.len() {
+                w.write_str(pairs[i].0)?
+                pairs[i].1.write(mut w)?
+            }
+        }
+    }
+}
+
+priv fn doc(v: Val) -> msgpack.Doc fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(1024)
+    v.write(mut w)?
+    msgpack.Doc.decode(w.finish())?
+}
+
+priv fn store() -> Store {
+    let st = Store.new()
+    st.projects.push(Project { id: W_BOREALIS, name: "borealis" })
+    st.projects.push(Project { id: W_ATLAS, name: "atlas" })
+    st.workspaces.push(Workspace { id: W_MAIN, project: W_ATLAS, branch: "main", main: true })
+    st.workspaces.push(Workspace { id: W_PARSER, project: W_ATLAS, branch: "parser" })
+    st.workspaces.push(Workspace { id: W_OTHER, project: W_BOREALIS, branch: "main", main: true })
+    st
+}
+
+priv fn task(n: u64, workspace: Id, action: Id, state: RunState, ready: Readiness) -> Session {
+    let run = ActionRun { action, label: if action == W_DEV { "Dev" } else { "Lint" }, ready, started: NOON - 90 }
+    Session { id: Id { hi: 9, lo: n }, workspace, kind: .Task, state, created: NOON - 1000 + n, run: .Some(move run) }
+}
+
+test "a run's row says where it is" {
+    let row = RunRow { session: W_DEV, label: "Dev", place: "main", phase: .Ready, port: 3000, since: NOON - 90 }
+    assert row.status(NOON) == ":3000"
+    assert RunRow { port: 0, ..row.clone() }.status(NOON) == "ready"
+    assert RunRow { phase: .Running, ..row.clone() }.status(NOON) == "1m"
+    assert RunRow { phase: .Probing, ..row.clone() }.status(NOON - 60) == "30s"
+    assert RunRow { phase: .Running, ..row.clone() }.status(NOON + 7200) == "2h"
+    assert RunRow { phase: .PortInUse(8080), ..row.clone() }.status(NOON) == ":8080 taken"
+    assert RunRow { phase: .Exited(.Some(1)), ..row.clone() }.status(NOON) == "exit 1"
+    assert RunRow { phase: .Exited(.None), ..row }.status(NOON) == "stopped"
+}
+
+test "a run that ended is over whatever its readiness still says" {
+    let x = task(1, W_MAIN, W_DEV, .Exited, .Ready)
+    x.exit_code = .Some(2)
+    let .Some(run) = x.run else { assert false; return }
+    assert run_phase(x, run) == .Exited(.Some(2))
+    x.state = .Failed
+    assert run_phase(x, run) == .Failed && !run_phase(x, run).live()
+    x.state = .Running
+    assert run_phase(x, run) == .Ready
+}
+
+test "a run is opened at the address it printed, else at its port once it is up" {
+    let run = ActionRun { action: W_DEV, port: 3000, url: "http://localhost:5173/app" }
+    assert served_at(run, .Ready) == "http://localhost:5173/app"
+    assert served_at(run, .Running) == "http://localhost:3000"
+    assert served_at(run, .Probing) == ""
+    assert served_at(ActionRun { action: W_DEV }, .Running) == ""
+    assert url_badge("http://localhost:5173/app") == ":5173"
+    assert url_badge("https://demo.example/x") == "demo.example"
+}
+
+test "runs are grouped by project with the live ones first" {
+    let st = store()
+    st.sessions = [
+        task(1, W_OTHER, W_DEV, .Exited, .Unprobed), task(2, W_MAIN, W_LINT, .Exited, .Unprobed)
+        task(3, W_PARSER, W_LINT, .Exited, .Unprobed), task(4, W_MAIN, W_DEV, .Running, .Ready)
+        Session { id: Id { hi: 9, lo: 5 }, workspace: W_MAIN }
+        task(6, Id { hi: 7, lo: 7 }, W_DEV, .Running, .Ready)
+    ]
+    let groups = run_groups(st)
+    assert groups.len() == 2 && groups[0].name == "atlas" && groups[1].name == "borealis"
+    assert [r.session.lo for r in groups[0].rows] == [4, 3, 2]
+    assert groups[0].rows[0].place == "main"
+    st.sessions[0].state = .Running
+    st.sessions[3].state = .Exited
+    assert run_groups(st)[0].name == "borealis"
+}
+
+test "a checkout's menu runs idle actions and controls the live one" {
+    let st = store()
+    st.actions = [
+        ProjectAction { id: W_LINT, project: W_ATLAS, label: "Lint", position: 2 }
+        ProjectAction { id: W_DEV, project: W_ATLAS, label: "Dev", position: 1 }
+        ProjectAction { id: Id { hi: 3, lo: 9 }, project: W_BOREALIS, label: "Not here" }
+    ]
+    assert [i.label.clone() for i in run_items(st, W_MAIN)] == ["Dev", "Lint"]
+    let live = task(4, W_MAIN, W_DEV, .Running, .Ready)
+    live.run = .Some(ActionRun { action: W_DEV, label: "Dev", port: 3000, ready: .Ready })
+    st.sessions = [move live, task(5, W_MAIN, W_DEV, .Exited, .Unprobed), task(6, W_MAIN, W_LINT, .Exited, .Unprobed)]
+    let items = run_items(st, W_MAIN)
+    assert [i.label.clone() for i in items] == ["Dev", "Open http://localhost:3000 in the browser", "Restart Dev", "Stop Dev", "Lint"]
+    assert items[0].msg is .Focus(_) && items[0].note == "ready"
+    assert items[3].msg is .Kill(_)
+    assert items[4].msg is .Restart(_)
+    assert [i.label.clone() for i in run_items(st, W_PARSER)] == ["Dev", "Lint"]
+}
+
+test "a task session decodes its action, its readiness and how it ended" {
+    let ready = Val.Map([("state", .Text("ready")), ("url", .Text("http://localhost:5173"))])
+    let action = Val.Map([("action_id", .Ident(W_DEV)), ("label", .Text("Dev")), ("port", .Num(5173)), ("readiness", move ready), ("started_at", .Text("2026-12-25T12:00:00Z"))])
+    let ended = Val.Map([("Exited", .Map([("code", .Num(3))]))])
+    let d = doc(.Map([("id", .Ident(W_MAIN)), ("kind", .Text("Task")), ("state", move ended), ("action", move action)]))?
+    let x = decode_session(d, d.root())
+    assert x.kind == .Task && x.state == .Exited && x.exit_code == .Some(3)
+    let .Some(run) = x.run else { assert false; return }
+    assert run.action == W_DEV && run.port == 5173 && run.ready == .Ready && run.url == "http://localhost:5173" && run.started == NOON
+    let plain = doc(.Map([("id", .Ident(W_MAIN)), ("kind", .Text("Shell")), ("state", .Text("Running")), ("action", .Nil)]))?
+    assert decode_session(plain, plain.root()).run is .None
+}
+
+priv fn run_at(last: u64, title: str, workspace: Id, project: Id) -> External {
+    External { id: "id-$title", provider: "claude", title: title.clone(), last, workspace, project }
+}
+
+priv fn sample_runs() -> Vec<External> {
+    [
+        run_at(NOON - 9000, "Name the binary", W_OTHER, W_BOREALIS)
+        run_at(NOON - 60, "Fix Overflow\nsecond line", W_MAIN, W_ATLAS)
+        run_at(NOON - 3600, "Read amounts", W_PARSER, W_ATLAS)
+        run_at(NOON - 99_000, "Old thing", Id {}, W_ATLAS)
+    ]
+}
+
+test "history is newest first, inside its scope, and every word of the filter must match" {
+    let runs = runs_of(sample_runs(), store())
+    assert [r.base.title.clone() for r in runs] == ["Fix Overflow", "Read amounts", "Name the binary", "Old thing"]
+    assert runs[1].place == "atlas / parser"
+    assert history_rows(runs, .Checkout, W_MAIN, W_ATLAS, "") == [0]
+    assert history_rows(runs, .Project, W_MAIN, W_ATLAS, "") == [0, 1, 3]
+    assert history_rows(runs, .All, W_MAIN, W_ATLAS, "") == [0, 1, 2, 3]
+    assert history_rows(runs, .All, W_MAIN, W_ATLAS, "  THING claude ") == [3]
+    assert history_rows(runs, .Checkout, Id {}, Id {}, "").len() == 0
+}
+
+test "a run's facts name what it has" {
+    let st = store()
+    st.profiles.push(Profile { id: W_LINT, name: "work" })
+    assert run_facts(st, External { id: "", messages: 12 }) == "12 turns"
+    assert run_facts(st, External { id: "", messages: 3, subagents: 2, branch: "parser", profile: W_LINT }) == "parser · work · 3 turns · 2 subagents"
+}
+
+priv fn resumed_in(s: App) -> Id {
+    let at = Id {}
+    for req in s.outbox { if req is .ResumeAgent { workspace, .. } { at = workspace } }
+    at
+}
+
+test "a run resumes in its own checkout, else the active one, else the project's" {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.store.providers.push(Provider { id: "claude", name: "Claude", installed: true })
+    s.work.runs = runs_of(sample_runs(), s.store)
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.ResumeRun(1), mut c)
+    assert resumed_in(s) == W_PARSER
+    s.work_update(.ResumeRun(3), mut c)
+    assert resumed_in(s) == W_MAIN
+    s.workspace = W_OTHER
+    s.work_update(.ResumeRun(3), mut c)
+    assert resumed_in(s) == W_OTHER
+    s.outbox.clear()
+    s.store.providers.clear()
+    s.work_update(.ResumeRun(1), mut c)
+    assert s.outbox.len() == 0
+    assert resume_blocked(s.store, s.work.runs[1].base) == "claude is not installed"
+    assert resume_blocked(s.store, External { id: "", provider: "claude", profile: W_LINT }).starts_with("The profile")
+}
+
+test "a transcript is deleted only once confirmed, and its reader closes with it" {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.work.runs = runs_of(sample_runs(), s.store)
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.Scope(.All), mut c)
+    s.work_update(.OpenRun(0), mut c)
+    s.outbox.clear()
+    s.work_update(.AskDelete(0), mut c)
+    assert s.outbox.len() == 0 && s.work.doomed is .Some(_)
+    s.work_update(.CloseLayer, mut c)
+    s.work_update(.ConfirmDelete, mut c)
+    assert s.outbox.len() == 0
+    s.work_update(.AskDelete(0), mut c)
+    s.work_update(.ConfirmDelete, mut c)
+    assert s.outbox.len() == 1 && s.work.doomed is .None
+    let d = doc(.Nil)?
+    let req = Req.DeleteExternal { session: "id-Fix Overflow\nsecond line", provider: "claude", profile: Id {} }
+    s.work_failed(.DeleteExternal { session: "x", provider: "claude", profile: Id {} }, "disk is read-only")
+    assert s.work.delete_error == "disk is read-only" && s.work.rows.len() == 4
+    s.work_reply(move req, d, "Ack", d.root())
+    assert s.work.rows.len() == 3 && s.center == .Session
+}
+
+test "a transcript that answers after another run was opened is dropped" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    s.work.runs = runs_of(sample_runs(), store())
+    s.work_update(.OpenRun(1), mut c)
+    let first = Req.ExternalTranscript { session: "id-Read amounts", provider: "claude", profile: Id {} }
+    s.work_update(.OpenRun(2), mut c)
+    let d = doc(.Map([("text", .Text("You: hello\n\nAgent: hi")), ("truncated", .Yes(true))]))?
+    s.work_reply(move first, d, "ExternalTranscript", d.root())
+    assert s.work.transcript.turns.len() == 0 && s.work.transcript.fetch.busy
+    s.work_reply(.ExternalTranscript { session: "id-Name the binary", provider: "claude", profile: Id {} }, d, "ExternalTranscript", d.root())
+    assert s.work.transcript.turns.len() == 2 && s.work.transcript.truncated
+}
+
+priv fn sample_pulls() -> Vec<PullRequest> {
+    [
+        PullRequest { project: W_BOREALIS, repository: "demo/borealis", number: 7, title: "Name the binary", author: "ana", mine: true }
+        PullRequest { project: W_ATLAS, repository: "demo/atlas", number: 41, title: "Fix overflow", author: "bo", assigned: true, labels: [PullLabel { name: "Bug" }] }
+        PullRequest { project: W_ATLAS, repository: "demo/atlas", number: 42, title: "Read amounts", author: "ana", head: "parser", base: "main", review_requested: true }
+    ]
+}
+
+test "the active project's pull requests come first, inside the scope and the filter" {
+    let pulls = sample_pulls()
+    let hay = [pull_haystack(p) for p in pulls]
+    assert pull_rows(pulls, hay, .All, W_ATLAS, "") == [.Pull(1), .Pull(2), .Others, .Pull(0)]
+    assert pull_rows(pulls, hay, .All, Id {}, "") == [.Pull(0), .Pull(1), .Pull(2)]
+    assert pull_rows(pulls, hay, .Assigned, W_ATLAS, "") == [.Pull(1)]
+    assert pull_rows(pulls, hay, .ReviewRequested, W_ATLAS, "") == [.Pull(2)]
+    assert pull_rows(pulls, hay, .Authored, W_ATLAS, "") == [.Pull(0)]
+    assert pull_rows(pulls, hay, .All, W_ATLAS, "bug #41") == [.Pull(1)]
+    assert pull_rows(pulls, hay, .All, W_ATLAS, "ana parser") == [.Pull(2)]
+}
+
+test "the scope is kept by the daemon and an unknown one is every pull request" {
+    let s = App.new()
+    s.link = .Up
+    let c = ui.Cmds.new<Msg>()
+    assert s.pull_scope() == .All
+    s.work_update(.PullScope(.ReviewRequested), mut c)
+    assert s.pull_scope() == .ReviewRequested
+    assert s.outbox.len() == 1 && s.outbox[0] is .SetAppState { .. }
+    s.store.keep_app_value(PULL_SCOPE_KEY, "of the moon")
+    assert s.pull_scope() == .All
+}
+
+test "an open pull request outlives the listing and follows it while listed" {
+    let s = App.new()
+    s.store = store()
+    s.store.pulls = sample_pulls()
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.OpenPull(1), mut c)
+    let d = doc(.Map([]))?
+    s.store.pulls[1].title = "Fix the overflow"
+    s.work_pulls_arrived(d, d.root())
+    assert s.work.pull is .Some(open) && open.title == "Fix the overflow"
+    s.store.pulls.clear()
+    s.work_pulls_arrived(d, d.root())
+    assert s.work.pull is .Some(kept) && kept.number == 41 && s.work.pull_rows.len() == 0
+}
+
+test "what a listing could not read is said in words" {
+    let failures = Val.List([
+        .Map([("host", .Text("github.com")), ("repository", .Text("demo/atlas")), ("kind", .Text("RepositoryRefused")), ("message", .Text(""))])
+        .Map([("host", .Text("ghe.demo")), ("repository", .Nil), ("kind", .Text("NotSignedIn")), ("message", .Text(""))])
+        .Map([("host", .Text("")), ("repository", .Nil), ("kind", .Text("TimedOut")), ("message", .Text(""))])
+        .Map([("host", .Text("")), ("repository", .Nil), ("kind", .Text("Unknown")), ("message", .Text("gh said no"))])
+    ])
+    let sources = Val.List([
+        .Map([("project_id", .Ident(W_ATLAS)), ("status", .Text("NoRemote"))])
+        .Map([("project_id", .Ident(W_BOREALIS)), ("status", .Text("Ready"))])
+    ])
+    let d = doc(.Map([("failures", move failures), ("sources", move sources)]))?
+    assert decode_pull_failures(d, d.root()) == [
+        "demo/atlas could not be read.", "Forge is not signed in to ghe.demo.", "The host did not answer in time.", "gh said no"
+    ]
+    assert decode_pull_sources(d, d.root(), store()) == ["atlas: no remote"]
+}
+
+test "a pull request's facts read as sentences" {
+    assert file_summary(0) == "No files changed" && file_summary(1) == "1 file changed"
+    assert comment_summary(3) == "3 comments"
+    assert pull_age(NOON, NOON - 59) == "0m" && pull_age(NOON, NOON - 7200) == "2h" && pull_age(NOON, NOON - 200_000) == "2d"
+    assert iso_date(NOON) == "2026-12-25"
+    assert monogram("ana") == "A" && monogram(" ") == "?"
+    assert hex_ink("d73a4a") == .Some(rgb(0xd73a4a)) && hex_ink("red").is_none()
+}
+
+test "a strip draws only the rows in view and stops at the end" {
+    let tops = tops_of(Vec.filled(100, 10.0))
+    let strip = Strip {}
+    strip.wheel(25.0, 50.0, 200.0, tops)
+    let at = strip.window(tops, 200.0)
+    assert at.first == 2 && at.end == 8 && at.top == -5.0 && at.count == 100
+    strip.wheel(99_999.0, 50.0, 200.0, tops)
+    assert strip.window(tops, 200.0).end == 100
+    assert strip.at == 950.0
+    strip.wheel(-99_999.0, 50.0, 200.0, tops)
+    assert strip.at == 0.0
+}
+
+test "a strip at its end keeps the last row in view when the window grows or the list shrinks" {
+    let tops = tops_of(Vec.filled(100, 10.0))
+    let strip = Strip {}
+    strip.wheel(99_999.0, 50.0, 200.0, tops)
+    let grown = strip.window(tops, 300.0)
+    assert grown.end == 100 && grown.first == 85 && grown.top == 0.0
+    let short = strip.window(tops_of([10.0, 10.0, 10.0]), 200.0)
+    assert short.first == 0 && short.end == 3 && short.top == 0.0
+    assert strip.window([], 200.0).count == 0
+}
+
+test "a transcript splits at speakers and not at blank lines inside a turn" {
+    let turns = split_turns("You: first\n\nstill me\n\nAgent: answer\n\nYou: bye")
+    assert turns.len() == 3
+    assert turns[0].user && turns[0].blocks.len() == 2 && turns[0].blocks[1].text == "still me"
+    assert !turns[1].user && turns[1].blocks[0].text == "answer"
+    assert turns[2].user && turns[2].blocks[0].text == "bye"
+    assert split_turns("").len() == 0
+}
+
+test "blocks keep code as written, blank lines included, and join the lines of a paragraph" {
+    let blocks = blocks_of("## Why\nIt broke\nbadly.\n- one\n\n```rust\nfn a() {\n\n\tb()\n}\n```\n#not a heading")
+    let want: Vec<Block> = [
+        Block { kind: .Heading, text: "Why" }
+        Block { kind: .Prose, text: "It broke\nbadly.\n•  one" }
+        Block { kind: .Code, text: "fn a() {\n\n    b()\n}" }
+        Block { kind: .Prose, text: "#not a heading" }
+    ]
+    assert blocks == want
+}
+
+priv struct Page { text: str, width: f32 }
+
+priv fn draw_page(p: Page, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(12.5, FACE)
+    let cut = elide(mut v, p.text, font, p.width)
+    let style = v.style(ui.Style { font })
+    v.col("root", ui.Box { w: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(p.width) }) { mut v => draw_blocks(mut v, blocks_of(p.text), default_theme(true)) }
+        v.row("cut", ui.Box { w: .Hug }) { mut v => v.text("t", cut, style) }
+    }
+}
+
+priv fn page_rects(text: str, width: f32) -> (ui.Rect, ui.Rect) {
+    let w = ui.Scene.open<Msg>(64, 900.0, 900.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(Page { text: text.clone(), width }, mut sh, ui.OutlineText {}, draw_page)
+    let root = ui.key("root")
+    (w.rect_of(root.child("page")) ?? ui.Rect.zero(), w.rect_of(root.child("cut")) ?? ui.Rect.zero())
+}
+
+test "prose wraps to a narrow column, and an elided line fits its room" {
+    let text = "The ledger keeps a running total in cents and reports an overflow to the caller"
+    let (wide, whole) = page_rects(text, 800.0)
+    let (narrow, cut) = page_rects(text, 200.0)
+    assert wide.h > 0.0 && narrow.h >= 2.0 * wide.h
+    assert whole.w > 200.0
+    assert cut.w > 150.0 && cut.w <= 200.0 && cut.h == whole.h
+}
+
+priv fn draw_pulls(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(400.0) }) { mut v => s.draw_pulls_rail(mut v) }
+}
+
+priv fn draw_runs(s: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(400.0) }) { mut v => s.draw_processes_rail(mut v) }
+        s.draw_work_layers(mut v)
+    }
+}
+
+priv fn on_rail(mut s: App, move msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut c)
+    c
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: App, x: f32, y: f32, draw: |App, mut ui.View<Msg>| -> ()) {
+    w.input_with(mut s, .Move { x, y }, draw, on_rail)
+    w.input_with(mut s, .Down { x, y }, draw, on_rail)
+    w.input_with(mut s, .Up { x, y }, draw, on_rail)
+}
+
+test "the wheel scrolls the pull requests and a click opens the row under it" {
+    let s = App.new()
+    s.now = NOON
+    s.store.pulls_at = NOON
+    for i in 0..60u64 { s.store.pulls.push(PullRequest { project: Id {}, repository: "demo/atlas", number: 100 + i, title: "Change $i", updated: NOON }) }
+    let d = doc(.Map([]))?
+    s.work_pulls_arrived(d, d.root())
+    let w = ui.Scene.open<Msg>(1024, RAIL_W, 400.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pulls)
+    w.input_with(mut s, .Wheel { x: 100.0, y: 300.0, dy: PULL_H * 8.0 }, draw_pulls, on_rail)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_pulls)
+    assert s.work.pulls.at == PULL_H * 8.0
+    let top = (w.rect_of(ui.key("root").child("pulls").child("strip")) ?? ui.Rect.zero()).y
+    click(mut w, mut s, 100.0, top + PULL_H * 2.0 + 20.0, draw_pulls)
+    assert s.center == .Pull
+    assert s.work.pull is .Some(open) && open.number == 110
+}
+
+test "a run's row stops and restarts it, and its name opens its terminal" {
+    let s = App.new()
+    s.link = .Up
+    s.now = NOON
+    s.store = store()
+    s.store.sessions = [task(4, W_MAIN, W_DEV, .Running, .Unprobed)]
+    s.work_store_changed()
+    let w = ui.Scene.open<Msg>(1024, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_runs)
+    let row = w.rect_of(ui.key("root").child("rail").child("processes").child("runs").child("g").index(W_ATLAS.lo).child("r").index(4)) ?? ui.Rect.zero()
+    assert row.h == 28.0 && row.w == RAIL_W
+    let y = row.y + 14.0
+    click(mut w, mut s, row.x + row.w - 16.0, y, draw_runs)
+    assert s.outbox.len() == 1 && s.outbox[0] is .Kill { .. }
+    click(mut w, mut s, row.x + row.w - 40.0, y, draw_runs)
+    assert s.outbox.len() == 2 && s.outbox[1] is .Restart { .. }
+    click(mut w, mut s, row.x + 40.0, y, draw_runs)
+    assert s.session == Id { hi: 9, lo: 4 }
+}
+
+priv fn shown(s: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_runs)
+    w
+}
+
+test "the run menu closes on a press outside and runs what is pressed" {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.win_w = 900.0
+    s.win_h = 600.0
+    s.store.actions = [ProjectAction { id: W_DEV, project: W_ATLAS, label: "Dev" }]
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.OpenRunMenu(RunMenu { workspace: W_MAIN, x: 300.0, y: 200.0 }), mut c)
+    let w = shown(s)
+    click(mut w, mut s, 700.0, 500.0, draw_runs)
+    assert s.work.menu is .None && s.outbox.len() == 0
+    s.work_update(.OpenRunMenu(RunMenu { workspace: W_MAIN, x: 300.0, y: 200.0 }), mut c)
+    w = shown(s)
+    let item = w.rect_of(ui.key("root").child("run-menu").child("items").child("r").index(0)) ?? ui.Rect.zero()
+    assert item.x == 304.0 && item.y == 204.0
+    click(mut w, mut s, 340.0, 218.0, draw_runs)
+    assert s.work.menu is .None
+    assert s.outbox.len() == 1
+    assert s.work.menu is .None && s.outbox.len() == 1 && s.outbox[0] is .RunAction { .. }
+}
+
+test "a delete is asked for in a dialog that a press outside or Cancel leaves" {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.work.runs = runs_of(sample_runs(), s.store)
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.AskDelete(0), mut c)
+    let w = shown(s)
+    let foot = ui.key("root").child("delete-run").child("place").child("panel").child("foot")
+    let no = w.rect_of(foot.child("no")) ?? ui.Rect.zero()
+    let yes = w.rect_of(foot.child("yes")) ?? ui.Rect.zero()
+    assert no.h == 24.0 && yes.x > no.x
+    click(mut w, mut s, 20.0, 20.0, draw_runs)
+    assert s.work.doomed is .None
+    s.work_update(.AskDelete(0), mut c)
+    w = shown(s)
+    click(mut w, mut s, no.x + 5.0, no.y + 5.0, draw_runs)
+    assert s.work.doomed is .None && s.outbox.len() == 0
+    s.work_update(.AskDelete(0), mut c)
+    w = shown(s)
+    click(mut w, mut s, yes.x + 5.0, yes.y + 5.0, draw_runs)
+    assert s.outbox.len() == 1 && s.outbox[0] is .DeleteExternal { .. }
+}
+
+test "only web addresses reach the browser" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.Browse("file:///etc/passwd"), mut c)
+    assert s.work.browse == ""
+    s.work_update(.Browse("http://localhost:3000"), mut c)
+    assert s.work.browse == "http://localhost:3000"
+}
+
+priv fn draw_history(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(RAIL_W), h: .Fixed(500.0) }) { mut v => s.draw_history_rail(mut v) }
+}
+
+priv fn draw_play(s: App, mut v: ui.View<Msg>) {
+    v.row("root", ui.Box { w: .Fixed(200.0), h: .Hug, pad: ui.Insets { left: 100.0, top: 40.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        run_menu_button(mut v, "run", W_PARSER, s.theme)
+    }
+}
+
+test "a card opens its transcript and its buttons do only their own work" {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.work.runs = runs_of(sample_runs(), s.store)
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.Scope(.All), mut c)
+    let w = ui.Scene.open<Msg>(1024, RAIL_W, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_history)
+    let card = ui.key("root").child("history").child("strip").child("rows").child("r").index(0).child("card")
+    let row = w.rect_of(card) ?? ui.Rect.zero()
+    let resume = w.rect_of(card.child("do").child("resume")) ?? ui.Rect.zero()
+    let delete = w.rect_of(card.child("do").child("delete")) ?? ui.Rect.zero()
+    assert row.w == RAIL_W && resume.h == 20.0 && delete.x > resume.x
+    click(mut w, mut s, resume.x + 5.0, resume.y + 5.0, draw_history)
+    assert s.outbox.len() == 0 && s.center == .Session
+    click(mut w, mut s, delete.x + 5.0, delete.y + 5.0, draw_history)
+    assert s.work.doomed is .Some(_) && s.center == .Session
+    click(mut w, mut s, row.x + 30.0, row.y + 15.0, draw_history)
+    assert s.center == .Transcript && s.work.transcript.title == "Fix Overflow"
+}
+
+test "the Play control hangs its checkout's menu under itself" {
+    let s = App.new()
+    let w = ui.Scene.open<Msg>(256, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_play)
+    let at = w.rect_of(ui.key("root").child("run")) ?? ui.Rect.zero()
+    click(mut w, mut s, at.x + 4.0, at.y + 4.0, draw_play)
+    let .Some(m) = s.work.menu else { assert false; return }
+    assert m.workspace == W_PARSER && m.x == at.x && m.y == at.y + at.h + SPACE_2
+}
+
+test "resuming asks the daemon for an agent on the recorded conversation" {
+    let d = msgpack.Doc.decode(encode_request(7, .ResumeAgent { workspace: W_MAIN, provider: "claude", profile: Id {}, session: "abc" }))?
+    let .Some(request) = d.get(d.root(), "Request") else { assert false; return }
+    let .Some(body) = d.get(request, "body") else { assert false; return }
+    let .Some(ask) = d.get(body, "CreateAgentSession") else { assert false; return }
+    assert get_id(d, ask, "workspace_id") == W_MAIN && get_str(d, ask, "provider_id") == "claude"
+    assert get_str(d, ask, "resume") == "abc" && get_str(d, ask, "role") == "Generic"
+    assert d.get(ask, "profile_id") is .Some(profile) && d.is_nil(profile)
+    assert d.get(ask, "initial_prompt") is .Some(prompt) && d.is_nil(prompt)
+}

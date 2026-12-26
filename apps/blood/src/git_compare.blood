@@ -1,0 +1,200 @@
+namespace forge
+
+/// A repository with hundreds of stale remote branches is not a menu.
+const BASES_MAX: u64 = 40
+
+pub enum CompareMsg {
+    Show
+    Reload
+    /// Opens or closes the menu of bases.
+    Menu(bool)
+    Base(u64)
+    /// Scrolls to a file, or to the top for "All files".
+    File(Option<u64>)
+    FilesScrolled(f32)
+    Commits
+}
+
+pub struct CommitLine { pub id: str, pub subject: str }
+
+/// The working tree, uncommitted changes included, against the branch a pull request would target.
+pub struct Compare {
+    /// The base of the request in flight; empty for the daemon's default.
+    pub asked: Option<str> = .None
+    /// The base last chosen; empty for the daemon's default.
+    pub base: str = ""
+    pub loaded: bool = false
+    pub error: str = ""
+    /// The base git resolved; empty when the repository has none.
+    pub base_ref: str = ""
+    pub merge_base: str = ""
+    pub branch: str = ""
+    pub commits: Vec<CommitLine> = []
+    pub commit_count: u64 = 0
+    /// Without their patches, which `pane` holds parsed.
+    pub files: Vec<DiffFile> = []
+    pub truncated: bool = false
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    pub pane: DiffPane = DiffPane {}
+    pub selected: Option<u64> = .None
+    pub files_y: f32 = 0.0
+    pub show_commits: bool = false
+    pub menu: bool = false
+    priv remotes: Vec<str> = []
+    priv locals: Vec<str> = []
+    priv default_branch: str = ""
+    branches_known: bool = false
+}
+
+pub fn App.compare_shown(mut s: App) {
+    s.center = .Diff
+    s.git.page = .Compare
+    if !s.git.compare.loaded { s.read_compare() }
+    if !s.git.compare.branches_known && s.git_project() is .Some(project) { s.send(.Branches { project }) }
+    s.git_fit()
+}
+
+pub fn App.read_compare(mut s: App) {
+    if s.workspace.is_none() { return }
+    let base = s.git.compare.base.clone()
+    if s.git.compare.asked is .Some(on) && on == base { return }
+    s.git.compare.asked = .Some(base.clone())
+    s.git.compare.error = ""
+    s.send(.Compare { workspace: s.workspace, base: move base })
+}
+
+/// An answer to an older base is dropped rather than painted under the newer one.
+priv fn Compare.settles(mut x: Compare, base: str) -> bool {
+    let ours = if x.asked is .Some(on) { on == base } else { false }
+    if ours { x.asked = .None }
+    ours
+}
+
+pub fn Compare.failed(mut x: Compare, base: str, message: str) { if x.settles(base) { x.error = message.clone() } }
+
+pub fn App.compare_arrived(mut s: App, base: str, d: msgpack.Doc, body: msgpack.Node) {
+    if !s.git.compare.settles(base) { return }
+    let files: Vec<DiffFile> = []
+    let commits: Vec<CommitLine> = []
+    if d.get(body, "diff") is .Some(diff) {
+        if d.get(diff, "files") is .Some(list) {
+            let it = d.array_iter(list)
+            while it.next() is .Some(x) { files.push(decode_diff_file(d, x)) }
+        }
+        s.git.compare.branch = get_str(d, diff, "branch")
+        s.git.compare.truncated = get_bool(d, diff, "truncated")
+    }
+    if d.get(body, "commits") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { commits.push(CommitLine { id: get_str(d, x, "short_id"), subject: get_str(d, x, "subject") }) }
+    }
+    s.git.compare.base_ref = get_str(d, body, "base_ref")
+    s.git.compare.merge_base = get_str(d, body, "merge_base")
+    s.git.compare.commit_count = get_u64(d, body, "commit_count")
+    s.git.compare.commits = move commits
+    s.show_compare(move files)
+}
+
+pub fn App.show_compare(mut s: App, move files: Vec<DiffFile>) {
+    let shape = s.shape_of(.Compare)
+    let room = s.size_of(.Compare).h
+    s.git.compare.show(move files, shape, room)
+    s.scroll_compare_files(s.git.compare.files_y)
+}
+
+priv fn Compare.show(mut x: Compare, move files: Vec<DiffFile>, shape: DiffShape, room: f32) {
+    let marked = if x.selected is .Some(ix) && ix < x.files.len() { x.files[ix].path.clone() } else { "" }
+    x.pane.show(DiffDoc.read(files), shape, room)
+    x.added = 0
+    x.deleted = 0
+    for f in mut files {
+        x.added += f.additions
+        x.deleted += f.deletions
+        f.patch = ""
+    }
+    x.selected = if marked.len() > 0 { x.pane.doc.part_ix(marked) } else { .None }
+    x.files = move files
+    x.loaded = true
+    x.error = ""
+}
+
+pub fn Compare.read_branches(mut x: Compare, d: msgpack.Doc, body: msgpack.Node) {
+    x.branches_known = true
+    x.default_branch = get_str(d, body, "default_branch")
+    x.remotes.clear()
+    x.locals.clear()
+    let .Some(list) = d.get(body, "branches") else { return }
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) {
+        let name = get_str(d, n, "name")
+        let .Some(scope) = d.get(n, "scope") else { continue }
+        if d.get(scope, "Remote") is .Some(r) { x.remotes.push("${get_str(d, r, "remote")}/$name") } else { x.locals.push(move name) }
+    }
+}
+
+/// The base the header names: the chosen one while it loads, else what git resolved.
+pub fn Compare.base_label(x: Compare) -> str { if x.base.len() > 0 { x.base.clone() } else { x.base_ref.clone() } }
+
+priv fn add_base(mut out: Vec<str>, name: str, head: str) {
+    if name.len() > 0 && name != head && out.len() < BASES_MAX && !out.contains(name) { out.push(name.clone()) }
+}
+
+/// What a pull request from the checkout could target, the likeliest first: the shown base, the
+/// remote's default branch, the other remote ones, then the local ones. The checkout's own branch
+/// is not one.
+pub fn Compare.bases(x: Compare, head: str) -> Vec<str> {
+    let out: Vec<str> = []
+    add_base(mut out, x.base_label(), head)
+    if x.default_branch.len() > 0 && x.remotes.len() > 0 { add_base(mut out, "origin/${x.default_branch}", head) }
+    for name in x.remotes { add_base(mut out, name, head) }
+    for name in x.locals { add_base(mut out, name, head) }
+    out
+}
+
+/// Whether the menu leaves branches out.
+pub fn Compare.bases_cut(x: Compare) -> bool { x.remotes.len() + x.locals.len() > BASES_MAX }
+
+pub fn App.compare_head(s: App) -> str {
+    if s.git.compare.branch.len() > 0 { return s.git.compare.branch.clone() }
+    match s.active_workspace() { .Some(ix) => s.store.workspaces[ix].branch.clone(), .None => "" }
+}
+
+pub fn App.compare_bases(s: App) -> Vec<str> { s.git.compare.bases(s.compare_head()) }
+
+/// The rail marks the file the diff is scrolled to.
+pub fn Compare.follow(mut x: Compare) { x.selected = if x.pane.y <= 0.0 { x.selected } else { .Some(x.pane.plan.part_at(x.pane.y)) } }
+
+priv fn App.scroll_compare_files(mut s: App, y: f32) {
+    let most = std.f32.max((s.git.compare.files.len() + 1).to_f32() * COMPARE_ROW_H - (s.win_h - GIT_HEAD_H), 0.0)
+    s.git.compare.files_y = std.f32.min(std.f32.max(y, 0.0), most)
+}
+
+pub fn App.compare_update(mut s: App, move msg: CompareMsg) {
+    match move msg {
+        .Show => s.compare_shown()
+        .Reload => s.read_compare()
+        .Menu(on) => s.git.compare.menu = on
+        .Base(ix) => {
+            let bases = s.compare_bases()
+            s.git.compare.menu = false
+            if ix < bases.len() {
+                s.git.compare.base = bases[ix].clone()
+                s.read_compare()
+            }
+        }
+        .File(ix) => {
+            let room = s.size_of(.Compare).h
+            let y = match ix { .Some(at) => s.git.compare.pane.plan.head_y(at), .None => 0.0 }
+            s.git.compare.pane.scroll_to(y, 0.0, room)
+            s.git.compare.selected = ix
+        }
+        .FilesScrolled(dy) => s.scroll_compare_files(s.git.compare.files_y + dy)
+        .Commits => { s.git.compare.show_commits = !s.git.compare.show_commits; s.git_fit() }
+    }
+}
+
+/// The commits listed, and one row for how many are not.
+pub fn Compare.commit_rows(x: Compare) -> u64 { x.commits.len() + (if x.commit_count > x.commits.len() { 1 } else { 0 }) }
+
+pub fn Compare.commits_h(x: Compare) -> f32 { std.f32.min(x.commit_rows().to_f32() * COMMIT_ROW_H, COMMITS_MAX_H) }

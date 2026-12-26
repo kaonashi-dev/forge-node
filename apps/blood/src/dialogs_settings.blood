@@ -1,0 +1,560 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum SettingsPage { General, Appearance, Keyboard, Agents, Storage, Config }
+
+pub enum SettingsMsg {
+    Open(SettingsPage)
+    Leave
+    /// Two of these within `ESC_AGAIN_MS` leave Settings.
+    Escape
+    Disarm(u64)
+    Filter(str)
+    /// One of `THEMES`, or `THEME_SYSTEM`.
+    Theme(str)
+    MatchSystem
+    Reload
+}
+
+pub struct Paths {
+    pub home: str
+    pub config: str
+    pub database: str
+    pub logs: str
+    pub runs: str
+    pub worktrees: str
+    pub default_worktrees: str
+}
+
+/// The Settings page. It outlives the page being left, so it reopens where it was.
+pub struct Settings {
+    pub page: SettingsPage = .General
+    /// What the centre showed before.
+    pub back: Center = .Session
+    /// The first Escape of a pair: which one it was, or 0.
+    pub armed: u64 = 0
+    escapes: u64 = 0
+    pub filter: str = ""
+    pub paths: Option<Paths> = .None
+    pub paths_error: str = ""
+    pub config_path: str = ""
+    pub toml: str = ""
+    pub config_error: str = ""
+    pub reloading: bool = false
+}
+
+pub const SETTINGS_PAGES: [SettingsPage; 6] = [.General, .Appearance, .Keyboard, .Agents, .Storage, .Config]
+/// How many of `SETTINGS_PAGES` each of the sidebar's clusters lists.
+const CLUSTERS: [u64; 3] = [3, 1, 2]
+const ESC_AGAIN_MS: i64 = 1200
+const CLIENT_VERSION: str = "0.1.0"
+const COLUMN_W: f32 = 720.0
+const PAGE_PAD: f32 = 24.0
+const PAGE_BAR_H: f32 = 48.0
+const PAGE_BAR_PAD: f32 = 20.0
+const SECTION_GAP: f32 = 32.0
+const CARD_PAD: f32 = 20.0
+const CARD_ROW_PAD: f32 = 18.0
+const FILTER_ICON_PAD: f32 = 30.0
+
+pub fn SettingsPage.label(p: SettingsPage) -> str {
+    match p { .General => "General", .Appearance => "Appearance", .Keyboard => "Keyboard", .Agents => "Agents", .Storage => "Storage", .Config => "Configuration" }
+}
+
+pub fn SettingsPage.mark(p: SettingsPage) -> Glyph {
+    match p { .General => .Settings, .Appearance => .Appearance, .Keyboard => .Keyboard, .Agents => .Agent, .Storage => .Files, .Config => .Code }
+}
+
+priv fn SettingsPage.summary(p: SettingsPage) -> str {
+    match p {
+        .General => "Application details, configuration files, and the daemon."
+        .Appearance => "Changes apply as you pick them."
+        .Keyboard => "Every action and the key it answers to. Escape twice leaves Settings — a sequence, not a chord."
+        .Agents => "The agents the daemon found, and what it knows of each."
+        .Storage => "Where Forge Node keeps its config, state and managed worktrees."
+        .Config => "The values the daemon runs with. After editing config.toml, choose Reload. Some settings require a daemon restart."
+    }
+}
+
+/// Every chord this client answers, by where it works.
+const SHORTCUTS: [(str, str, str); 29] = [
+    ("Global", "Command palette", "⌘K"),
+    ("Global", "Go to…", "⇧⌘O"),
+    ("Global", "Find command…", "⇧⌘P"),
+    ("Global", "Open file", "⌘P"),
+    ("Global", "New terminal", "⌘T"),
+    ("Global", "New agent", "⇧⌘A"),
+    ("Global", "New worktree", "⇧⌘N"),
+    ("Global", "Settings", "⌘,"),
+    ("Global", "Leave Settings", "esc esc"),
+    ("Global", "Close a dialog", "esc"),
+    ("Sidebar", "Toggle sidebar", "⌘B"),
+    ("Sidebar", "Projects", "⌘1"),
+    ("Sidebar", "Files", "⌘2"),
+    ("Sidebar", "Next sidebar view", "⌘3"),
+    ("Sidebar", "History", "⇧⌘E"),
+    ("Sidebar", "Pull requests", "⇧⌘R"),
+    ("Sidebar", "Git", "⇧⌘G"),
+    ("Sessions", "Close session", "⌘W"),
+    ("Sessions", "Next session", "⇧⌘]"),
+    ("Sessions", "Previous session", "⇧⌘["),
+    ("Sessions", "Session tab 1 to 9", "⌥1 – ⌥9"),
+    ("Sessions", "Split pane", "⌘D"),
+    ("Terminal", "Copy", "⌘C"),
+    ("Terminal", "Paste", "⌘V"),
+    ("Editor", "Save file", "⌘S"),
+    ("Editor", "Close file", "⌘W"),
+    ("Editor", "Find in file", "⌘F"),
+    ("Editor", "Find next", "⌘G"),
+    ("Editor", "Find previous", "⇧⌘G"),
+]
+
+/// Indexes of the shortcuts whose name, place or chord holds `filter`.
+pub fn shortcuts_matching(filter: str) -> Vec<u64> {
+    let want = std.text.lower(filter.trim())
+    let out: Vec<u64> = []
+    for i in 0..SHORTCUTS.len {
+        let (place, name, chord) = SHORTCUTS[i]
+        if std.text.lower("$place\n$name\n$chord").contains(want) { out.push(i) }
+    }
+    out
+}
+
+/// What a reload changed: the keys that apply now, and the ones that wait for a restart.
+pub fn reload_note(changed: Vec<str>, waiting: Vec<str>) -> str {
+    if changed.len() == 0 { return "Configuration reloaded: nothing changed" }
+    let applied: Vec<str> = []
+    for key in changed { if !waiting.contains(key) { applied.push(key.clone()) } }
+    let out = "Configuration reloaded."
+    if applied.len() > 0 { out = "$out Applied: ${named(applied)}." }
+    if waiting.len() > 0 { out = "$out After a restart: ${named(waiting)}." }
+    out
+}
+
+const NAMED_KEYS: u64 = 4
+
+priv fn named(keys: Vec<str>) -> str {
+    let some: Vec<str> = []
+    for key in keys { if some.len() < NAMED_KEYS { some.push(key.clone()) } }
+    let list = std.text.join(some, ", ")
+    if keys.len() > NAMED_KEYS { "$list and ${keys.len() - NAMED_KEYS} more" } else { list }
+}
+
+pub fn App.settings_update(mut s: App, move msg: SettingsMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Open(page) => {
+            if s.center != .Settings { s.settings.back = s.center }
+            s.center = .Settings
+            s.settings.page = page
+            s.settings.armed = 0
+            s.read_settings()
+        }
+        .Leave => s.leave_settings()
+        .Escape => {
+            if s.settings.armed > 0 { s.leave_settings(); return }
+            s.settings.escapes += 1
+            s.settings.armed = s.settings.escapes
+            c.after(std.time.millis(ESC_AGAIN_MS), .Ask(.Settings(.Disarm(s.settings.armed))))
+        }
+        .Disarm(which) => if s.settings.armed == which { s.settings.armed = 0 }
+        .Filter(text) => s.settings.filter = move text
+        .Theme(base) => s.choose_theme(base)
+        .MatchSystem => {
+            let base = if s.theme_base == THEME_SYSTEM { s.painted_theme() } else { THEME_SYSTEM }
+            s.choose_theme(base)
+        }
+        .Reload => {
+            if s.settings.reloading { return }
+            if s.link != .Up { s.notify("Configuration not reloaded: the daemon is offline", true); return }
+            s.settings.reloading = true
+            s.send(.ReloadConfig)
+        }
+    }
+}
+
+/// Puts the centre back as it was, and gives the terminal the keyboard if that is what it was.
+pub fn App.leave_settings(mut s: App) {
+    if s.center != .Settings { return }
+    s.settings.armed = 0
+    s.center = s.settings.back
+    s.term.want_focus = s.center == .Session && !s.term.id.is_none()
+}
+
+/// The id of the theme on screen, which following the system does not name.
+pub fn App.painted_theme(s: App) -> str {
+    if theme_named(s.theme_base) is .Some(_) { return s.theme_base.clone() }
+    if s.theme.dark { "calm-dark" } else { "calm-light" }
+}
+
+priv fn App.read_settings(mut s: App) {
+    if s.settings.paths is .None { s.send(.Paths) }
+    if s.settings.page == .Config { s.send(.Config) }
+}
+
+/// Another daemon may be behind a new connection, so what the last one said is dropped.
+pub fn App.settings_reconnected(mut s: App) {
+    s.settings.paths = .None
+    s.settings.toml = ""
+    s.settings.reloading = false
+    if s.center == .Settings { s.read_settings() }
+}
+
+pub fn App.settings_reply(mut s: App, req: Req, d: msgpack.Doc, body: msgpack.Node) {
+    match req {
+        .Paths => {
+            let .Some(p) = d.get(body, "paths") else { return }
+            s.settings.paths_error = ""
+            s.settings.paths = .Some(Paths {
+                home: get_str(d, p, "home"), config: get_str(d, p, "config_file"), database: get_str(d, p, "db")
+                logs: get_str(d, p, "logs"), runs: get_str(d, p, "runs")
+                worktrees: get_str(d, body, "worktrees_root"), default_worktrees: get_str(d, p, "default_worktrees_root")
+            })
+        }
+        .Config => {
+            s.settings.config_error = ""
+            s.settings.config_path = get_str(d, body, "path")
+            s.settings.toml = get_str(d, body, "toml")
+        }
+        .ReloadConfig => {
+            s.settings.reloading = false
+            s.notify(reload_note(str_list(d, body, "changed"), str_list(d, body, "restart_required")), false)
+            s.settings.paths = .None
+            s.send(.Paths)
+            s.send(.Config)
+        }
+        _ => ()
+    }
+}
+
+priv fn str_list(d: msgpack.Doc, m: msgpack.Node, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.get(m, key) is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(n) { out.push(node_str(d, n)) }
+    }
+    out
+}
+
+/// True when the page shows the failure itself.
+pub fn App.settings_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .Paths => { s.settings.paths_error = message.clone(); s.center == .Settings }
+        .Config => { s.settings.config_error = message.clone(); s.center == .Settings }
+        .ReloadConfig => {
+            s.settings.reloading = false
+            s.notify("Configuration not reloaded: $message", true)
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn App.settings_act(mut s: App, word: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try word.find(" ")).ok() ?? word.len()
+    let verb: view str = word[0..cut]
+    let rest: view str = word[std.num.min(cut + 1, word.len())..word.len()]
+    let text = rest.to_owned()
+    s.settings_update(match verb.to_owned() {
+        "appearance" => .Open(.Appearance)
+        "keyboard" => .Open(.Keyboard)
+        "agents" => .Open(.Agents)
+        "storage" => .Open(.Storage)
+        "config" => .Open(.Config)
+        "escape" => .Escape
+        "leave" => .Leave
+        "system" => .MatchSystem
+        "reload" => .Reload
+        "filter" => .Filter(move text)
+        _ => .Open(.General)
+    }, mut c)
+}
+
+// ---- The sidebar while Settings is open
+
+pub fn App.draw_settings_nav(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.col("settings-nav", ui.Box { w: .Fill, h: .Fill, gap: SPACE_6 }) { mut v =>
+        let back = if s.settings.armed > 0 { "Press Esc again" } else { "Back to work" }
+        nav_row(mut v, "back", .ArrowLeft, back, "esc esc", false, t, .Ask(.Settings(.Leave)))
+        let at: u64 = 0
+        for k in 0..CLUSTERS.len {
+            let end = at + CLUSTERS[k]
+            v.col_at("cluster", k, ui.Box { gap: SPACE_1 }) { mut v =>
+                for i in at..end {
+                    let page = SETTINGS_PAGES[i]
+                    nav_row(mut v, "p$i", page.mark(), page.label(), "", s.settings.page == page, t, .Ask(.Settings(.Open(page))))
+                }
+            }
+            at = end
+        }
+    }
+}
+
+priv fn nav_row(mut v: ui.View<Msg>, key: str, mark: Glyph, label: str, tail: str, on: bool, t: Theme, move msg: Msg) {
+    let ink = if on { t.text } else { t.muted }
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: if on { .Some(t.surface) } else { .None }, hover_bg: .Some(if on { t.surface } else { t.hover }) })
+    v.row(key, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: SPACE_3, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        glyph(mut v, "i", mark, ICON_BUTTON, ink)
+        v.text("t", label, v.style(type_style(TEXT_UI, FACE, ink)))
+        v.space()
+        if tail.len() > 0 { v.text("k", tail, v.style(type_style(TEXT_XSMALL, FACE, t.subtle))) }
+    }
+    v.on_click(move msg)
+}
+
+// ---- The page
+
+/// The width of the page's column, which its rows cut their text to.
+pub fn App.column_w(s: App) -> f32 {
+    let side: f32 = if s.sidebar { SIDEBAR_W } else { 0.0 }
+    std.num.clamp(s.win_w - side - PAGE_PAD * 2.0, 240.0, COLUMN_W)
+}
+
+pub fn App.draw_settings_page(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let page = s.settings.page
+    let wide = s.column_w()
+    let left = if s.sidebar { PAGE_BAR_PAD } else { TITLE_CLEAR }
+    v.row("crumbs", ui.Box { h: .Fixed(PAGE_BAR_H), align: .Center, gap: SPACE_4, pad: ui.Insets { left, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text("a", "Settings", v.style(type_style(TEXT_UI, FACE, t.muted)))
+        v.text("b", "/", v.style(type_style(TEXT_UI, FACE, t.subtle)))
+        v.text("c", page.label(), v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+    }
+    v.col("settings", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Ask(.Settings(.Escape)))
+        v.col("head", ui.Box { w: .Fixed(wide), h: .Hug, gap: SPACE_2, pad: ui.Insets { left: 0.0, right: 0.0, top: SECTION_GAP, bottom: SPACE_2 } }) { mut v =>
+            v.row("t", ui.Box { h: .Fixed(22.0), align: .Center }) { mut v =>
+                v.text("t", page.label(), v.style(type_style(15.0, FACE_SEMIBOLD, t.text_strong)))
+                v.describe_heading()
+            }
+            v.text_box("s", page.summary(), .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted)))
+        }
+        v.scroll("p-$page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("centre", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                v.col("body", ui.Box { w: .Fixed(wide), h: .Hug, gap: SECTION_GAP, pad: ui.Insets { left: 0.0, right: 0.0, top: PAGE_PAD + SPACE_2, bottom: 80.0 } }) { mut v =>
+                    match page {
+                        .General => s.page_general(mut v)
+                        .Appearance => s.page_appearance(mut v)
+                        .Keyboard => s.page_keyboard(mut v)
+                        .Agents => s.page_agents(mut v)
+                        .Storage => s.page_storage(mut v)
+                        .Config => s.page_config(mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A titled section over one card.
+priv fn section(mut v: ui.View<Msg>, key: str, title: str, why: str, t: Theme, action: |mut ui.View<Msg>| -> (), rows: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Hug, gap: SPACE_5 }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, align: .End, gap: SPACE_6 }) { mut v =>
+            v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text("t", title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+                v.describe_heading()
+                if why.len() > 0 { v.text_box("d", why, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+            }
+            action(mut v)
+        }
+        card(mut v, "card", t) { mut v => rows(mut v) }
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>, key: str, t: Theme, rows: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { radius: RADIUS_LG, bg: .Some(t.float), border_w: 0.5, border: .Some(t.border) })
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets.xy(CARD_PAD, 0.0), style: st }) { mut v => rows(mut v) }
+}
+
+/// One of a card's rows; every one but the first has a hairline above it.
+priv fn card_row(mut v: ui.View<Msg>, key: str, first: bool, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    if !first { v.rect("$key-rule", ui.Box { w: .Fill, h: .Fixed(0.5), style: v.style(ui.Style { bg: .Some(t.border_hi) }) }) }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: SPACE_6, pad: ui.Insets.xy(0.0, CARD_ROW_PAD) }) { mut v => body(mut v) }
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, first: bool, name: str, value: str, t: Theme) {
+    card_row(mut v, key, first, t) { mut v =>
+        v.text("n", name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        v.space()
+        v.text("v", value, v.style(type_style(TEXT_UI, FACE, t.muted)))
+    }
+}
+
+priv fn App.page_general(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let live: u64 = 0
+    for x in s.store.sessions { if x.live() { live += 1 } }
+    section(mut v, "overview", "Overview", "", t, { _ => () }, { mut v =>
+        fact(mut v, "version", true, "Version", "forge-blood v$CLIENT_VERSION", t)
+        fact(mut v, "sessions", false, "Sessions", "$live live of ${s.store.sessions.len()}", t)
+        fact(mut v, "projects", false, "Projects", "${s.store.projects.len()} in ${count_of(s.store.workspaces.len(), "checkout")}", t)
+        fact(mut v, "terminal", false, "Terminal", if s.term.cols == 0 { "not measured yet" } else { "${s.term.cols} × ${s.term.rows}" }, t)
+    })
+    section(mut v, "files", "Configuration & logs", "Use Settings › Configuration to read or reload config.toml.", t, { _ => () }, { mut v =>
+        let (config, logs) = match s.settings.paths { .Some(p) => (p.config.clone(), p.logs.clone()), .None => (s.no_paths(), s.no_paths()) }
+        s.path_line(mut v, "config", true, "config.toml", "terminal, sessions, worktrees, daemon", config)
+        s.path_line(mut v, "logs", false, "logs", "daemon.<date>.log, last 5 days", logs)
+    })
+    section(mut v, "daemon", "Daemon", "The daemon owns every PTY, so stopping it takes all running sessions with it.", t, { _ => () }, { mut v =>
+        card_row(mut v, "status", true, t) { mut v =>
+            let (ink, title, detail) = match s.link {
+                .Up => (t.success.solid, "Connected", "Version ${s.daemon_version}, protocol $PROTOCOL_VERSION, ${s.socket}")
+                .Connecting => (t.subtle, "Connecting…", s.socket.clone())
+                .Down => (t.danger.solid, "Disconnected", s.link_error.clone())
+                .Fixture => (t.subtle, "Recorded data", "No daemon is connected")
+            }
+            v.row("l", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.rect("d", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: RADIUS_SM, bg: .Some(ink) }) })
+                v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("t", title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    let small = type_style(TEXT_UI, FACE, t.muted)
+                    v.text("d", elide(mut v, detail, small.font, s.column_w() - CARD_PAD * 2.0 - 16.0), v.style(small))
+                }
+            }
+        }
+    })
+}
+
+/// What stands for a path the daemon has not given.
+priv fn App.no_paths(s: App) -> str {
+    if s.settings.paths_error.len() > 0 { s.settings.paths_error.clone() } else if s.link == .Up { "Reading paths…" } else { "unavailable until the daemon answers" }
+}
+
+/// A name and what it holds, over its path.
+priv fn App.path_line(s: App, mut v: ui.View<Msg>, key: str, first: bool, name: str, note: str, value: str) {
+    let t = s.theme
+    card_row(mut v, key, first, t) { mut v =>
+        v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+            v.row("n", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.text("t", name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                v.text("d", note, v.style(type_style(TEXT_UI, FACE, t.muted)))
+            }
+            let mono = type_style(TEXT_XSMALL, ui.FACE_MONO, t.muted)
+            v.text("v", elide_head(mut v, value, mono.font, s.column_w() - CARD_PAD * 2.0), v.style(mono))
+        }
+    }
+}
+
+/// A path beside its name.
+priv fn App.path_row(s: App, mut v: ui.View<Msg>, key: str, first: bool, name: str, note: str, value: str) {
+    let t = s.theme
+    card_row(mut v, key, first, t) { mut v =>
+        v.col("w", ui.Box { w: .Fixed(180.0), h: .Hug, gap: SPACE_2 }) { mut v =>
+            v.text("t", name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+            if note.len() > 0 { v.text_box("d", note, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+        }
+        let mono = type_style(TEXT_XSMALL, ui.FACE_MONO, t.muted)
+        v.text("v", elide_head(mut v, value, mono.font, s.column_w() - CARD_PAD * 2.0 - 180.0 - SPACE_6), v.style(mono))
+    }
+}
+
+priv fn App.page_storage(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let .Some(p) = s.settings.paths else {
+        v.text("none", s.no_paths(), v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        return
+    }
+    section(mut v, "data", "Forge data", "Hidden. Config, database and logs; not a folder to open in an editor.", t, { _ => () }, { mut v =>
+        s.path_row(mut v, "home", true, "home", "hidden · config, database, logs, runs", p.home)
+        s.path_row(mut v, "config", false, "config.toml", "", p.config)
+        s.path_row(mut v, "db", false, "database", "", p.database)
+        s.path_row(mut v, "logs", false, "logs", "", p.logs)
+        s.path_row(mut v, "runs", false, "runs", "", p.runs)
+    })
+    section(mut v, "trees", "Worktrees", "Visible to you and to your editor.", t, { _ => () }, { mut v =>
+        s.path_row(mut v, "root", true, "worktrees", if p.worktrees != p.default_worktrees { "set by [worktrees] root in config.toml" } else { "" }, p.worktrees)
+    })
+}
+
+priv fn App.page_keyboard(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let typed = s.settings.filter.len() > 0
+    let field = v.style(ui.Style {
+        radius: RADIUS_MD, bg: .Some(t.bg), hover_bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_hi)
+        pressed_border: .Some(t.focus_ring), caret_ink: .Some(t.text), color: .Some(if typed { t.text } else { t.subtle })
+        pad: ui.Insets { left: FILTER_ICON_PAD, right: CONTROL, top: 0.0, bottom: 0.0 }
+    })
+    v.stack("filter", ui.Box { w: .Fill, h: .Fixed(CONTROL) }) { mut v =>
+        v.field("input", "Filter shortcuts…", s.settings.filter, ui.FieldSpec { h: .Fixed(CONTROL), font: .Some(ui.Font.sized(TEXT_UI, FACE)), style: field }) { move text => .Ask(.Settings(.Filter(move text))) }
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+            glyph(mut v, "i", .Search, ICON_BUTTON, t.muted)
+            v.space()
+            mini_button(mut v, "x", .Close, t, .Ask(.Settings(.Filter(""))))
+        }
+    }
+    let found = shortcuts_matching(s.settings.filter)
+    if found.len() == 0 {
+        v.col("none", ui.Box { h: .Hug, align: .Center, gap: SPACE_2, pad: ui.Insets.xy(0.0, SECTION_GAP) }) { mut v =>
+            v.text("t", "No shortcuts match", v.style(type_style(TEXT_UI, FACE, t.muted)))
+            v.text("q", "“${s.settings.filter.trim()}”", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        }
+        return
+    }
+    let from: u64 = 0
+    while from < found.len() {
+        let place = SHORTCUTS[found[from]].0
+        let end = from
+        while end < found.len() && SHORTCUTS[found[end]].0 == place { end += 1 }
+        section(mut v, "k-$place", place, "", t, { _ => () }, { mut v =>
+            for i in from..end {
+                let (_, name, chord) = SHORTCUTS[found[i]]
+                card_row(mut v, "s$i", i == from, t) { mut v =>
+                    v.text("n", name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    v.space()
+                    v.text("k", chord, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+                }
+            }
+        })
+        from = end
+    }
+}
+
+priv fn detection(p: Provider) -> str {
+    if !p.installed { return p.missing.clone() }
+    if p.version.len() == 0 { return "installed" }
+    let first = p.version.byte(0)
+    if first >= '0' && first <= '9' { "v${p.version}" } else { p.version.clone() }
+}
+
+priv fn App.page_agents(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let found: u64 = 0
+    for p in s.store.providers { if p.installed { found += 1 } }
+    v.col("agents", ui.Box { h: .Hug, gap: SPACE_5 }) { mut v =>
+        v.text("t", "Providers", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+        v.describe_heading()
+        v.text("d", if s.store.providers.len() == 0 { "The daemon has not reported any provider." } else { "$found detected." }, v.style(type_style(TEXT_UI, FACE, t.muted)))
+        for i in 0..s.store.providers.len() {
+            let p = s.store.providers[i]
+            card(mut v, "a$i", t) { mut v =>
+                card_row(mut v, "r", true, t) { mut v =>
+                    glyph(mut v, "i", provider_glyph(p.id), ICON_BUTTON, if p.installed { t.text } else { t.subtle })
+                    v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                        v.text("n", p.name, v.style(type_style(TEXT_UI, FACE_MEDIUM, if p.installed { t.text } else { t.muted })))
+                        v.text_box("d", "${p.id} · ${detection(p)}", .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted)))
+                    }
+                    if p.installed { v.text("o", if p.prompts { "Takes a first prompt" } else { "No first prompt" }, v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+                }
+            }
+        }
+    }
+}
+
+priv fn App.page_config(s: App, mut v: ui.View<Msg>) {
+    let t = s.theme
+    if s.settings.toml.len() == 0 {
+        let failed = s.settings.config_error.len() > 0
+        let word = if failed { s.settings.config_error.clone() } else if s.link == .Up { "Reading the configuration…" } else { "unavailable until the daemon answers" }
+        v.text_box("none", word, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, if failed { t.warning.text } else { t.subtle })))
+        return
+    }
+    let mono = type_style(TEXT_XSMALL, ui.FACE_MONO, t.muted)
+    section(mut v, "file", "config.toml", "", t, { mut v =>
+        kit_button(mut v, "reload", if s.settings.reloading { "Reloading…" } else { "Reload" }, .Outline, true, !s.settings.reloading, t, .Ask(.Settings(.Reload)))
+    }, { mut v =>
+        card_row(mut v, "path", true, t) { mut v => v.text("p", elide_head(mut v, s.settings.config_path, mono.font, s.column_w() - CARD_PAD * 2.0), v.style(mono)) }
+    })
+    section(mut v, "effective", "Effective configuration", "Values in use by the daemon, including defaults.", t, { _ => () }, { mut v =>
+        card_row(mut v, "toml", true, t) { mut v => v.text_box("t", s.settings.toml, .Fill, .Hug, v.style(mono)) }
+    })
+}

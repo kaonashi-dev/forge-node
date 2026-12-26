@@ -1,0 +1,283 @@
+namespace forge
+
+/// A request to the daemon. `update` only queues these; the window loop encodes and sends them, and
+/// hands the same value back with the reply.
+pub enum Req {
+    Snapshot
+    Attach { terminal: Id, cols: u64, rows: u64 }
+    Detach { terminal: Id }
+    Input { terminal: Id, bytes: Vec<u8> }
+    Resize { terminal: Id, cols: u64, rows: u64 }
+    Scrollback { terminal: Id, from: u64, count: u64 }
+    NewShell { workspace: Id }
+    NewAgent { workspace: Id, provider: str, prompt: str }
+    Kill { session: Id }
+    Close { session: Id }
+    Restart { session: Id }
+    RenameSession { session: Id, title: str }
+    AddProject { path: str }
+    /// `policy` is a `RemoveProjectPolicy` variant.
+    RemoveProject { project: Id, policy: str }
+    /// An empty `base` starts from HEAD; an empty `name` lets the daemon derive the folder.
+    NewWorktree { project: Id, branch: str, base: str, name: str }
+    RemoveWorktree { workspace: Id, force: bool }
+    ListDirectory { workspace: Id, path: str }
+    ReadFile { workspace: Id, path: str }
+    WriteFile { workspace: Id, path: str, text: str, revision: str }
+    /// `kind` is a `domain::SearchKind` variant: "Name", "Content" or "Definition".
+    Search { workspace: Id, query: str, kind: str, limit: u64 }
+    WatchFiles { workspace: Id, directories: Vec<str> }
+    Diff { workspace: Id }
+    DraftCommit { workspace: Id }
+    Commit { workspace: Id, message: str }
+    RefreshPulls { force: bool }
+    Branches { project: Id }
+    /// Answers when the fetch starts; `RemoteRefsUpdated` says how it ended.
+    FetchRemote { project: Id }
+    /// `base` is a ref, or empty for the repository's own default.
+    Compare { workspace: Id, base: str }
+    OpenPr { workspace: Id, provider: str, draft: bool }
+    ExternalSessions
+    /// `profile` is the account the run was found in, none for the default one.
+    ExternalTranscript { session: str, provider: str, profile: Id }
+    Stats
+    RefreshStatus { workspace: Id }
+    RefreshProject { project: Id }
+    SetAppState { key: str, value: str }
+    RunAction { workspace: Id, action: Id }
+    /// Launches a provider on a conversation it recorded, under the account that recorded it.
+    ResumeAgent { workspace: Id, provider: str, profile: Id, session: str }
+    DeleteExternal { session: str, provider: str, profile: Id }
+    Paths
+    Config
+    ReloadConfig
+}
+
+priv struct Enc { w: msgpack.Writer }
+
+priv fn Enc.text(mut e: Enc, s: view str) { let _: Result<(), msgpack.Error> = try e.w.write_str(s) }
+
+priv fn Enc.open(mut e: Enc, name: view str, fields: u32) {
+    e.w.write_map_len(1)
+    e.text(name)
+    e.w.write_map_len(fields)
+}
+
+priv fn Enc.id(mut e: Enc, key: view str, id: Id) {
+    e.text(key)
+    let raw = id.bytes()
+    let _: Result<(), msgpack.Error> = try e.w.write_bin(raw)
+}
+
+priv fn Enc.opt_id(mut e: Enc, key: view str, id: Id) { if id.is_none() { e.nil(key) } else { e.id(key, id) } }
+
+priv fn Enc.str_field(mut e: Enc, key: view str, s: view str) { e.text(key); e.text(s) }
+
+priv fn Enc.opt_str(mut e: Enc, key: view str, s: view str) {
+    e.text(key)
+    if s.len() == 0 { e.w.write_nil() } else { e.text(s) }
+}
+
+priv fn Enc.uint(mut e: Enc, key: view str, n: u64) { e.text(key); e.w.write_uint64(n) }
+
+priv fn Enc.flag(mut e: Enc, key: view str, on: bool) { e.text(key); e.w.write_bool(on) }
+
+priv fn Enc.nil(mut e: Enc, key: view str) { e.text(key); e.w.write_nil() }
+
+priv fn Enc.size(mut e: Enc, cols: u64, rows: u64) {
+    e.text("size")
+    e.w.write_map_len(4)
+    e.uint("cols", cols)
+    e.uint("rows", rows)
+    e.uint("pixel_width", 0)
+    e.uint("pixel_height", 0)
+}
+
+pub fn encode_hello(version: str) -> Vec<u8> {
+    let e = Enc { w: msgpack.Writer.with_capacity(128) }
+    e.open("Hello", 4)
+    e.uint("protocol_version", PROTOCOL_VERSION)
+    e.str_field("client_version", version)
+    e.str_field("client_kind", "Gui")
+    e.nil("caller_session_id")
+    let Enc { w } = move e
+    w.finish()
+}
+
+pub fn encode_request(id: u64, req: Req) -> Vec<u8> {
+    let e = Enc { w: msgpack.Writer.with_capacity(256) }
+    e.open("Request", 2)
+    e.uint("request_id", id)
+    e.text("body")
+    match req {
+        .Snapshot => e.text("GetSnapshot")
+        .Attach { terminal, cols, rows } => {
+            e.open("AttachTerminal", 2)
+            e.id("terminal_id", terminal)
+            e.size(cols, rows)
+        }
+        .Detach { terminal } => { e.open("DetachTerminal", 1); e.id("terminal_id", terminal) }
+        .Input { terminal, bytes } => {
+            e.open("WriteTerminalInput", 2)
+            e.id("terminal_id", terminal)
+            e.text("bytes")
+            e.w.write_array_len(bytes.len().to_u32())
+            for b in bytes { e.w.write_uint8(b) }
+        }
+        .Resize { terminal, cols, rows } => {
+            e.open("ResizeTerminal", 2)
+            e.id("terminal_id", terminal)
+            e.size(cols, rows)
+        }
+        .Scrollback { terminal, from, count } => {
+            e.open("FetchScrollback", 3)
+            e.id("terminal_id", terminal)
+            e.uint("from_line", from)
+            e.uint("count", count)
+        }
+        .NewShell { workspace } => {
+            e.open("CreateShellSession", 4)
+            e.id("workspace_id", workspace)
+            e.nil("parent")
+            e.str_field("role", "Generic")
+            e.nil("title")
+        }
+        .NewAgent { workspace, provider, prompt } => {
+            e.open("CreateAgentSession", 11)
+            e.id("workspace_id", workspace)
+            e.str_field("provider_id", provider)
+            e.nil("profile_id")
+            e.nil("parent")
+            e.str_field("role", "Generic")
+            e.nil("resume")
+            e.opt_str("initial_prompt", prompt)
+            e.flag("read_only", false)
+            e.nil("model")
+            e.nil("effort")
+            e.nil("title")
+        }
+        .Kill { session } => { e.open("KillSession", 1); e.id("session_id", session) }
+        .Close { session } => { e.open("CloseSession", 1); e.id("session_id", session) }
+        .Restart { session } => { e.open("RestartSession", 1); e.id("session_id", session) }
+        .RenameSession { session, title } => {
+            e.open("RenameSession", 2)
+            e.id("session_id", session)
+            e.opt_str("title", title)
+        }
+        .AddProject { path } => { e.open("AddProject", 1); e.str_field("path", path) }
+        .RemoveProject { project, policy } => {
+            e.open("RemoveProject", 2)
+            e.id("project_id", project)
+            e.str_field("policy", policy)
+        }
+        .NewWorktree { project, branch, base, name } => {
+            e.open("CreateWorktree", 4)
+            e.id("project_id", project)
+            e.str_field("branch", branch)
+            e.opt_str("base", base)
+            e.opt_str("name", name)
+        }
+        .RemoveWorktree { workspace, force } => {
+            e.open("RemoveWorktree", 2)
+            e.id("workspace_id", workspace)
+            e.flag("force", force)
+        }
+        .ListDirectory { workspace, path } => {
+            e.open("ListDirectory", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+        }
+        .ReadFile { workspace, path } => {
+            e.open("ReadFile", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+        }
+        .WriteFile { workspace, path, text, revision } => {
+            e.open("WriteFile", 4)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+            e.str_field("text", text)
+            e.str_field("expected_revision", revision)
+        }
+        .Search { workspace, query, kind, limit } => {
+            e.open("SearchFiles", 4)
+            e.id("workspace_id", workspace)
+            e.str_field("query", query)
+            e.str_field("kind", kind)
+            e.uint("limit", limit)
+        }
+        .WatchFiles { workspace, directories } => {
+            e.open("WatchFiles", 2)
+            e.id("workspace_id", workspace)
+            e.text("directories")
+            e.w.write_array_len(directories.len().to_u32())
+            for dir in directories { e.text(dir) }
+        }
+        .Diff { workspace } => {
+            e.open("GetWorkspaceDiff", 2)
+            e.id("workspace_id", workspace)
+            e.nil("context_lines")
+        }
+        .DraftCommit { workspace } => { e.open("DraftCommitMessage", 1); e.id("workspace_id", workspace) }
+        .Commit { workspace, message } => {
+            e.open("CreateCommit", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("message", message)
+        }
+        .RefreshPulls { force } => { e.open("RefreshPullRequests", 2); e.flag("force", force); e.nil("project_id") }
+        .Branches { project } => { e.open("ListBranches", 1); e.id("project_id", project) }
+        .FetchRemote { project } => { e.open("FetchRemote", 2); e.id("project_id", project); e.nil("remote") }
+        .Compare { workspace, base } => {
+            e.open("GetBranchCompare", 3)
+            e.id("workspace_id", workspace)
+            e.opt_str("base", base)
+            e.nil("context_lines")
+        }
+        .OpenPr { workspace, provider, draft } => {
+            e.open("OpenPullRequestWithAgent", 4)
+            e.id("workspace_id", workspace)
+            e.str_field("provider_id", provider)
+            e.nil("profile_id")
+            e.flag("draft", draft)
+        }
+        .ExternalSessions => { e.open("ListExternalSessions", 1); e.nil("project_id") }
+        .ExternalTranscript { session, provider, profile } => {
+            e.open("GetExternalTranscript", 5)
+            e.str_field("session_id", session)
+            e.str_field("provider", provider)
+            e.opt_id("profile_id", profile)
+            e.nil("max_turns")
+            e.nil("max_bytes")
+        }
+        .Stats => e.text("GetStats")
+        .RefreshStatus { workspace } => { e.open("RefreshWorkspaceStatus", 1); e.id("workspace_id", workspace) }
+        .Paths => e.text("GetPaths")
+        .SetAppState { key, value } => { e.open("SetAppState", 2); e.str_field("key", key); e.str_field("value", value) }
+        .RunAction { workspace, action } => { e.open("RunAction", 2); e.id("workspace_id", workspace); e.id("action_id", action) }
+        .ResumeAgent { workspace, provider, profile, session } => {
+            e.open("CreateAgentSession", 11)
+            e.id("workspace_id", workspace)
+            e.str_field("provider_id", provider)
+            e.opt_id("profile_id", profile)
+            e.nil("parent")
+            e.str_field("role", "Generic")
+            e.str_field("resume", session)
+            e.nil("initial_prompt")
+            e.flag("read_only", false)
+            e.nil("model")
+            e.nil("effort")
+            e.nil("title")
+        }
+        .DeleteExternal { session, provider, profile } => {
+            e.open("DeleteExternalSession", 3)
+            e.str_field("session_id", session)
+            e.str_field("provider", provider)
+            e.opt_id("profile_id", profile)
+        }
+        .Config => e.text("GetConfig")
+        .ReloadConfig => e.text("ReloadConfig")
+        .RefreshProject { project } => { e.open("RefreshProject", 1); e.id("project_id", project) }
+    }
+    let Enc { w } = move e
+    w.finish()
+}

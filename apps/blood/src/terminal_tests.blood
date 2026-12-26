@@ -1,0 +1,60 @@
+namespace forge
+
+priv fn app_with_log() -> App {
+    let s = App.new()
+    s.term.id = Id { hi: 1, lo: 0 }
+    s.term.cols = 120
+    s.term.rows = 10
+    s.fixture_attach(.Log)
+    s
+}
+
+test "a selection reads the same text whichever way it was dragged" {
+    let s = app_with_log()
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 0, col: 6 } })
+    assert s.selected_text() == "100000"
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 6 }, to: Spot { line: 0, col: 0 } })
+    assert s.selected_text() == "100000"
+}
+
+test "a selection over lines drops trailing blanks" {
+    let s = app_with_log()
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 7 }, to: Spot { line: 1, col: 6 } })
+    let text = s.selected_text()
+    assert text.ends_with("]\n100001")
+}
+
+test "typing returns to the live screen and is sent to its terminal" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term.scroll = 4
+    s.term_update(.Bytes(text_bytes("x")), mut c)
+    assert s.term.scroll == 0
+    assert s.outbox.len() == 1
+    assert (match s.outbox[0] { .Input { terminal, bytes } => terminal == s.term.id && bytes.len() == 1, _ => false })
+}
+
+test "scrolling stops at the oldest line and fetches history once" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Scroll(5000.0), mut c)
+    assert s.term.scroll == s.term.grid.history_len
+    s.term_update(.Scroll(-3.0), mut c)
+    assert s.outbox.len() == 1
+}
+
+test "attaching another terminal detaches the first" {
+    let s = app_with_log()
+    s.attach(Id { hi: 2, lo: 2 })
+    let detached = false
+    let attached = false
+    for i in 0..s.outbox.len() {
+        match s.outbox[i] {
+            .Detach { terminal } => detached = terminal == Id { hi: 1, lo: 0 }
+            .Attach { terminal, .. } => attached = terminal == Id { hi: 2, lo: 2 }
+            _ => ()
+        }
+    }
+    assert detached
+    assert attached
+}

@@ -1,0 +1,41 @@
+namespace forge
+
+priv fn sent(key: ui.KeyIn, m: ui.Mods, app: bool = false) -> str { std.text.from_utf8_lossy(encode_key(key, m, app)) }
+
+test "arrows follow application cursor mode and carry modifiers" {
+    assert sent(.Up, ui.Mods {}) == "\x1b[A"
+    assert sent(.Up, ui.Mods {}, true) == "\x1bOA"
+    assert sent(.Left, ui.Mods { ctrl: true }, true) == "\x1b[1;5D"
+    assert sent(.PageUp, ui.Mods { shift: true }) == "\x1b[5;2~"
+}
+
+test "function keys use SS3 up to F4 and tilde codes after" {
+    assert sent(.F { n: 1 }, ui.Mods {}) == "\x1bOP"
+    assert sent(.F { n: 5 }, ui.Mods {}) == "\x1b[15~"
+    assert sent(.F { n: 12 }, ui.Mods {}) == "\x1b[24~"
+}
+
+test "control letters collapse to control bytes and option prefixes escape" {
+    assert sent(.Char { ch: 'c' }, ui.Mods { ctrl: true }) == "\x03"
+    assert sent(.Char { ch: 'b' }, ui.Mods { opt: true }) == "\x1bb"
+    assert sent(.Backspace, ui.Mods {}) == "\x7f"
+    assert sent(.Tab, ui.Mods { shift: true }) == "\x1b[Z"
+}
+
+test "a command chord never reaches the terminal" {
+    assert encode_key(.Char { ch: 'k' }, ui.Mods { cmd: true }, false).len() == 0
+}
+
+test "a bracketed paste cannot close its own bracket" {
+    let out = std.text.from_utf8_lossy(paste_bytes("a\x1b[201~\nrm", true))
+    assert out == "\x1b[200~a\nrm\x1b[201~"
+}
+
+test "an unbracketed paste sends returns" {
+    assert std.text.from_utf8_lossy(paste_bytes("a\r\nb\n", false)) == "a\rb\r"
+}
+
+test "mouse reports are one-based" {
+    assert std.text.from_utf8_lossy(mouse_bytes(0, 0, 9, true)) == "\x1b[<0;1;10M"
+    assert std.text.from_utf8_lossy(mouse_bytes(64, 4, 0, false)) == "\x1b[<64;5;1m"
+}

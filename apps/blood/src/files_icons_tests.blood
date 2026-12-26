@@ -1,0 +1,35 @@
+namespace forge
+
+test "every rule names a vendored mark" {
+    for table in [MARK_BY_NAME[0..], MARK_BY_PREFIX[0..], MARK_BY_SUFFIX[0..], MARK_BY_EXTENSION[0..]] {
+        for i in 0..table.len {
+            let known = false
+            for j in 0..FILE_MARKS.len { if FILE_MARKS[j] == table[i].1 { known = true } }
+            assert known
+        }
+    }
+}
+
+test "a file's mark comes from its name, front, compound suffix, then extension" {
+    let cases = [
+        ("main.rs", "rust"), ("Cargo.toml", "rust"), ("other.toml", "toml"), ("README.MD", "markdown"),
+        (".gitignore", "ignored"), (".env.local", "env"), ("Dockerfile.ci", "docker"), ("openapi.yaml", "open_api"),
+        ("app.test.ts", "ts_test"), ("types.d.ts", "typescript"), ("next.config.ts", "nextjs"), ("name.with.dots.json", "json"),
+        (".hushlogin", "default"), ("LICENSE", "default"), ("data.msgpack", "default"), ("", "default"),
+    ]
+    for (name, mark) in cases {
+        assert file_mark_name(name) == mark
+        assert FILE_MARKS[file_mark(name)] == mark
+    }
+}
+
+test "a mark that was never loaded has no image" {
+    assert (FileIcons {}).of(3, true).is_none()
+}
+
+test "a mark's class fills become attributes, and shared rules without a fill are left alone" {
+    let source = "<svg><style> .a { fill: #98d81d; } .a, .b { stroke-width: 0px; } .b { fill: #5f8916; }</style><path class=\"a\"/><path class=\"b\"/></svg>"
+    let inlined = inline_fills(source)
+    assert inlined.contains("<path fill=\"#98d81d\"/><path fill=\"#5f8916\"/>")
+    assert inline_fills("<svg><path fill=\"red\"/></svg>") == "<svg><path fill=\"red\"/></svg>"
+}

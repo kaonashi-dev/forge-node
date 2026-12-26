@@ -1,0 +1,577 @@
+namespace forge
+
+const HERE: Id = Id { hi: 1, lo: 10 }
+const ATLAS: Id = Id { hi: 1, lo: 1 }
+const DEMO: Id = Id { hi: 1, lo: 100 }
+
+priv fn sample() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.projects.push(Project { id: ATLAS, name: "atlas", root: "/dev/atlas", is_git: true })
+    s.store.workspaces.push(Workspace { id: HERE, project: ATLAS, branch: "main" })
+    s.store.sessions.push(Session { id: DEMO, workspace: HERE, terminal: Id { hi: 1, lo: 200 }, user_title: "demo", last_activity: 5 })
+    s.store.sessions.push(Session { id: Id { hi: 1, lo: 101 }, workspace: HERE, terminal: Id { hi: 1, lo: 201 }, user_title: "api", last_activity: 9 })
+    s.store.providers.push(Provider { id: "ghost", name: "Ghost", missing: "Not found on PATH" })
+    s.store.providers.push(Provider { id: "claude", name: "Claude Code", installed: true, prompts: true })
+    s.store.providers.push(Provider { id: "plain", name: "Plain", installed: true })
+    s.open_session(DEMO)
+    s.outbox.clear()
+    s
+}
+
+priv fn opened(kind: DialogKind) -> App {
+    let s = sample()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(kind), mut c)
+    s
+}
+
+priv fn tell(mut s: App, move msg: AskMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(move msg, mut c)
+}
+
+priv fn doc_of(move w: msgpack.Writer) -> msgpack.Doc fails { msgpack.Error } { msgpack.Doc.decode(w.finish())? }
+
+priv fn ack() -> msgpack.Doc fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(16)
+    w.write_str("Ack")?
+    doc_of(move w)?
+}
+
+/// `main` is held by the checkout that has it out, and has a remote twin.
+priv fn branch_reply() -> msgpack.Doc fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(256)
+    w.write_map_len(3)
+    w.write_str("branches")?
+    w.write_array_len(4)
+    w.write_map_len(2)
+    w.write_str("name")?
+    w.write_str("topic")?
+    w.write_str("scope")?
+    w.write_str("Local")?
+    w.write_map_len(3)
+    w.write_str("name")?
+    w.write_str("main")?
+    w.write_str("scope")?
+    w.write_str("Local")?
+    w.write_str("checked_out_in")?
+    w.write_bin(HERE.bytes())?
+    for name in ["main", "release"] {
+        w.write_map_len(2)
+        w.write_str("name")?
+        w.write_str(name)?
+        w.write_str("scope")?
+        w.write_map_len(1)
+        w.write_str("Remote")?
+        w.write_map_len(1)
+        w.write_str("remote")?
+        w.write_str("origin")?
+    }
+    w.write_str("default_branch")?
+    w.write_str("main")?
+    w.write_str("remotes")?
+    w.write_array_len(1)
+    w.write_str("origin")?
+    doc_of(move w)?
+}
+
+priv fn search_reply(paths: Vec<str>, truncated: bool) -> msgpack.Doc fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(256)
+    w.write_map_len(2)
+    w.write_str("matches")?
+    w.write_array_len(paths.len().to_u32())
+    for p in paths { w.write_map_len(1); w.write_str("path")?; w.write_str(p)? }
+    w.write_str("truncated")?
+    w.write_bool(truncated)
+    doc_of(move w)?
+}
+
+priv fn labels(s: App) -> str {
+    let out: Vec<str> = []
+    for e in s.ask.rows { out.push(e.label.clone()) }
+    std.text.join(out, ",")
+}
+
+test "paths the daemon would refuse or misread are caught" {
+    assert path_error("/dev/atlas") == ""
+    assert path_error("").len() > 0
+    assert path_error("~/dev").contains("~")
+    assert path_error("dev/atlas").contains("absolute")
+}
+
+test "a refusal stays in the dialog with what was typed" {
+    let s = opened(.AddProject)
+    tell(mut s, .Text("/nowhere"))
+    tell(mut s, .Submit)
+    assert s.outbox.len() == 1 && s.outbox[0] is .AddProject { path } && path == "/nowhere"
+    s.on_failure(.AddProject { path: "/nowhere" }, "no such folder")
+    assert s.dialog == .AddProject && s.ask.text == "/nowhere"
+    assert s.ask.error == "no such folder" && s.ask.waiting == ""
+    assert s.notices.len() == 0
+}
+
+test "an answer to an abandoned form neither closes nor marks the one now open" {
+    let s = opened(.AddProject)
+    let c = ui.Cmds.new<Msg>()
+    tell(mut s, .Text("/one"))
+    tell(mut s, .Submit)
+    update(mut s, .Dialog(.None), mut c)
+    update(mut s, .Dialog(.AddProject), mut c)
+    let d = ack()?
+    s.on_reply(.AddProject { path: "/one" }, d, "Ack", d.root())
+    assert s.dialog == .AddProject
+    s.on_failure(.AddProject { path: "/one" }, "no such folder")
+    assert s.ask.error == "" && s.notices.len() == 1
+}
+
+test "adding a project opens it, whichever of the reply and the event comes first" {
+    let there = Id { hi: 2, lo: 20 }
+    for event_first in [true, false] {
+        let s = opened(.AddProject)
+        tell(mut s, .Text("/dev/other"))
+        tell(mut s, .Submit)
+        let d = ack()?
+        if !event_first { s.on_reply(.AddProject { path: "/dev/other" }, d, "Ack", d.root()) }
+        s.store.projects.push(Project { id: Id { hi: 2, lo: 2 }, name: "other" })
+        s.store.workspaces.push(Workspace { id: there, project: Id { hi: 2, lo: 2 } })
+        s.ask_store_changed()
+        if event_first { s.on_reply(.AddProject { path: "/dev/other" }, d, "Ack", d.root()) }
+        assert s.dialog == .None
+        assert s.workspace == there
+    }
+}
+
+test "nothing is submitted while the daemon is offline, and a lost answer is an error" {
+    let s = opened(.Rename)
+    tell(mut s, .Text("api tests"))
+    s.link = .Down
+    tell(mut s, .Submit)
+    assert s.outbox.len() == 0 && s.ask.error.contains("offline")
+    s.link = .Up
+    tell(mut s, .Submit)
+    assert s.outbox[0] is .RenameSession { session, title } && session == DEMO && title == "api tests"
+    let d = ack()?
+    s.ask_reply(.Snapshot, d, "Snapshot", d.root())
+    assert s.ask.waiting == "" && s.ask.error.contains("dropped")
+}
+
+priv fn paint(s: App, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+priv fn heed(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    c
+}
+
+priv struct Desk { app: App, w: ui.Scene<Msg>, sh: ui.FakeShell, now: u64 = 1_000_000 }
+
+priv fn Desk.open() -> Desk {
+    let k = Desk { app: sample(), w: ui.Scene.open<Msg>(2048, WIN_W, WIN_H), sh: ui.FakeShell {} }
+    k.app.term.ready = true
+    k.w.prefer(.Instant)
+    k.turn()
+    k
+}
+
+/// Draws, then lets the deferred focus command come due and draws again. Gives the terminal the
+/// focus it is owed, as `main` does.
+priv fn Desk.turn(mut k: Desk) {
+    for _ in 0..3u64 {
+        let _ = k.w.step_with(k.app, mut k.sh, ui.OutlineText {}, paint)
+        k.now += 20_000_000
+        k.w.input_with(mut k.app, .Tick { now_ns: k.now }, paint, heed)
+        if k.app.owes_focus() {
+            k.app.term.want_focus = false
+            k.w.input_with(mut k.app, .Focus { id: term_node() }, paint, heed)
+        }
+    }
+    let _ = k.w.step_with(k.app, mut k.sh, ui.OutlineText {}, paint)
+}
+
+priv fn Desk.press(mut k: Desk, key: ui.KeyIn, mods: ui.Mods) {
+    k.w.input_with(mut k.app, .Key { key, mods }, paint, heed)
+    k.turn()
+}
+
+priv fn Desk.type(mut k: Desk, text: str) {
+    k.w.input_with(mut k.app, .Commit { text: text.clone() }, paint, heed)
+    k.turn()
+}
+
+priv fn Desk.typed_into_terminal(k: Desk) -> bool {
+    for r in k.app.outbox { if r is .Input { .. } { return true } }
+    false
+}
+
+const EVERY_DIALOG: [DialogKind; 8] = [.Palette, .NewAgent, .NewWorktree, .AddProject, .Rename, .Unsaved, .RemoveProject, .RemoveWorktree]
+const PLAIN: ui.Mods = ui.Mods {}
+const CMD: ui.Mods = ui.Mods { cmd: true }
+
+test "the palette takes the keyboard from the terminal and gives it back" {
+    let k = Desk.open()
+    k.w.input_with(mut k.app, .Focus { id: term_node() }, paint, heed)
+    k.type("x")
+    assert k.typed_into_terminal()
+    k.app.outbox.clear()
+    k.press(.Char { ch: 'k' }, CMD)
+    assert k.app.dialog == .Palette
+    assert k.w.focused() == first_field_id()
+    k.type("@api")
+    assert k.app.ask.query == "@api"
+    k.press(.Down, PLAIN)
+    k.press(.Up, PLAIN)
+    k.press(.Char { ch: 'w' }, CMD)
+    assert !k.typed_into_terminal()
+    for r in k.app.outbox { assert r is .Search { .. } }
+    k.press(.Enter, PLAIN)
+    assert k.app.dialog == .None
+    assert k.app.session == Id { hi: 1, lo: 101 }
+    k.app.term.ready = true
+    k.turn()
+    assert k.w.focused() == term_node()
+}
+
+test "escape closes every dialog" {
+    for kind in EVERY_DIALOG {
+        let k = Desk.open()
+        let c = ui.Cmds.new<Msg>()
+        update(mut k.app, .Dialog(kind), mut c)
+        k.w.invalidate()
+        k.turn()
+        k.press(.Escape, PLAIN)
+        assert k.app.dialog == .None
+    }
+}
+
+test "enter on cancel cancels" {
+    let k = Desk.open()
+    k.click(SIDEBAR_W - SIDEBAR_RIGHT - MINI / 2.0, SIDEBAR_LIST_Y + CONTROL / 2.0)
+    let .Some(m) = k.app.menu else { return }
+    k.click(m.x + 40.0, m.y + 16.0)
+    assert k.app.dialog == .AddProject
+    k.type("/dev/x")
+    k.press(.Tab, PLAIN)
+    k.press(.Enter, PLAIN)
+    assert k.app.dialog == .None && k.app.outbox.len() == 0
+}
+
+test "a reconnection asks again for what the open dialog was reading" {
+    let s = opened(.NewWorktree)
+    s.outbox.clear()
+    let d = ack()?
+    s.ask_reply(.Snapshot, d, "Snapshot", d.root())
+    assert s.outbox.len() == 1 && s.outbox[0] is .Branches { project } && project == ATLAS
+}
+
+test "a query ranks as in the Rust client" {
+    let s = opened(.Palette)
+    tell(mut s, .Query("te"))
+    assert labels(s).starts_with("New Terminal,Toggle Sidebar,Theme: Gruvbox,Theme: Ocean,Theme: Forest,Theme: Match System,Theme: Calm Dark,Theme: Calm Light,Theme: Forge Dark,Theme: Forge Light,Theme: Gruvbox Dark,Theme: Neutral Dark,Theme: Gruvbox Light,Theme: Neutral Light,New Worktree,Split Pane")
+    assert s.ask.rows[0].hint == "⌘T" && s.ask.picked == 0
+}
+
+test "ranking keeps the order of an empty query and drops what does not match" {
+    let names: Vec<str> = ["main", "feature/ledger", "toggle-side", "led"]
+    assert rank("", names) == [0u64, 1, 2, 3]
+    assert rank("./LED", names)[0] == 3
+    assert rank("zzz", names).len() == 0
+}
+
+test "only installed providers and what can run now are offered" {
+    let s = opened(.Palette)
+    assert labels(s).starts_with("New Claude Code,New Plain,New Terminal,New Worktree,Projects")
+    let bare = App.new()
+    let c = ui.Cmds.new<Msg>()
+    update(mut bare, .Dialog(.Palette), mut c)
+    assert !labels(bare).contains("New") && !labels(bare).contains("Split")
+    assert labels(bare).contains("Theme: Match System")
+    let launch = opened(.NewAgent)
+    assert labels(launch) == "New Claude Code,New Plain,New Terminal"
+}
+
+test "a prefix narrows the palette and deleting it widens it again" {
+    let s = opened(.Palette)
+    tell(mut s, .Query("@"))
+    assert s.palette_scope() == .Places && labels(s) == "demo,api,main"
+    tell(mut s, .Query(">split"))
+    assert s.palette_scope() == .Commands && labels(s) == "Split Pane"
+    assert s.outbox.len() == 0
+    tell(mut s, .Query("/lib"))
+    assert s.palette_scope() == .Files
+    assert s.outbox[0] is .Search { query, .. } && query == "lib"
+    tell(mut s, .Query(""))
+    assert s.palette_scope() == .Everything
+}
+
+test "the highlight wraps and stays on screen" {
+    let s = opened(.Palette)
+    tell(mut s, .Step(-1))
+    assert s.ask.picked == s.ask.rows.len() - 1
+    assert s.ask.scroll + s.list_room() == height_of(s.ask.tops)
+    tell(mut s, .Step(1))
+    assert s.ask.picked == 0 && s.ask.scroll == 0.0
+}
+
+test "a late file answer is dropped, and files follow the commands" {
+    let s = opened(.Palette)
+    tell(mut s, .Query("li"))
+    tell(mut s, .Query("lib"))
+    assert s.outbox.len() == 2
+    let old = search_reply(["src/list.rs"], false)?
+    s.ask_reply(.Search { workspace: HERE, query: "li", kind: "Name", limit: 50 }, old, "SearchResults", old.root())
+    assert s.ask.files.len() == 0
+    let now = search_reply(["src/lib.rs"], true)?
+    s.ask_reply(.Search { workspace: HERE, query: "lib", kind: "Name", limit: 50 }, now, "SearchResults", now.root())
+    assert s.ask.files_more && labels(s).ends_with("src/lib.rs")
+    tell(mut s, .Query(">lib"))
+    assert !s.ask.files_more && !labels(s).contains("src/lib.rs")
+}
+
+test "a command closes the palette, or moves to its dialog" {
+    let s = opened(.Palette)
+    tell(mut s, .Query("new terminal"))
+    s.outbox.clear()
+    tell(mut s, .Submit)
+    assert s.dialog == .None
+    assert s.outbox.len() == 1 && s.outbox[0] is .NewShell { workspace } && workspace == HERE
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.Palette), mut c)
+    tell(mut s, .Query("new worktree"))
+    tell(mut s, .Submit)
+    assert s.dialog == .NewWorktree
+    update(mut s, .Dialog(.Palette), mut c)
+    tell(mut s, .Query("theme: ocean"))
+    tell(mut s, .Submit)
+    assert s.dialog == .None && s.theme_base == "ocean" && s.painted_theme() == "ocean"
+}
+
+priv fn worktree_form() -> App fails { msgpack.Error } {
+    let s = opened(.NewWorktree)
+    let d = branch_reply()?
+    s.ask_reply(.Branches { project: ATLAS }, d, "Branches", d.root())
+    s.outbox.clear()
+    s
+}
+
+priv fn branch_labels(s: App) -> str {
+    let out: Vec<str> = []
+    for r in s.ask.picks { out.push(if r.caption { "[${r.label}]" } else { r.label.clone() }) }
+    std.text.join(out, ",")
+}
+
+test "branch names git would refuse cannot be created" {
+    for good in ["main", "feature/ledger", "fix-1.2", "ñandú"] { assert plausible_branch(good) }
+    for bad in ["", "a b", "-x", ".x", "x/", "a..b", "a//b", "x.lock", "a~1", "a^", "a:b", "a\\b", "x@{1}"] { assert !plausible_branch(bad) }
+}
+
+test "a folder name is derived from the branch" {
+    assert slug_of("feature/ledger") == "feature-ledger"
+    assert slug_of("a  /b_c.d") == "a-b_c.d"
+    assert slug_of("..") == "worktree"
+}
+
+test "the branch list offers a new branch, then local ones, then remotes without a local twin" {
+    let s = worktree_form()?
+    assert branch_labels(s) == "[Local branches],topic,main,[Remote branches],release"
+    assert s.ask.picked == 1
+    tell(mut s, .Query("to"))
+    assert branch_labels(s) == "[Create],to,[Local branches],topic"
+    assert s.ask.picks[1].base == "main" && s.ask.picks[1].note == "new branch from main"
+    tell(mut s, .Query("topic"))
+    assert branch_labels(s) == "[Local branches],topic"
+}
+
+test "a branch another checkout holds is listed and cannot be chosen" {
+    let s = worktree_form()?
+    assert !s.ask.picks[2].on && s.ask.picks[2].note.starts_with("already open in")
+    tell(mut s, .Step(1))
+    assert s.ask.picked == 4
+    tell(mut s, .Query("main"))
+    tell(mut s, .Submit)
+    assert s.outbox.len() == 0 && s.ask.error.len() > 0
+}
+
+test "a remote branch is created from its remote, in the folder that was named" {
+    let s = worktree_form()?
+    tell(mut s, .Query("release"))
+    tell(mut s, .Text(" rel "))
+    tell(mut s, .Submit)
+    assert s.outbox[0] is .NewWorktree { project, branch, base, name } && project == ATLAS && branch == "release" && base == "origin/release" && name == "rel"
+}
+
+test "what to open starts once the worktree exists, whichever answer comes first" {
+    let there = Id { hi: 1, lo: 11 }
+    for event_first in [true, false] {
+        let s = worktree_form()?
+        tell(mut s, .Query("topic"))
+        tell(mut s, .Submit)
+        let d = ack()?
+        let req = Req.NewWorktree { project: ATLAS, branch: "topic", base: "", name: "" }
+        if !event_first { s.on_reply(req.clone(), d, "Ack", d.root()) }
+        s.outbox.clear()
+        s.store.workspaces.push(Workspace { id: there, project: ATLAS, branch: "topic" })
+        s.ask_store_changed()
+        if event_first { s.on_reply(req.clone(), d, "Ack", d.root()) }
+        assert s.dialog == .None && s.workspace == there
+        let shells: u64 = 0
+        for r in s.outbox { if r is .NewShell { workspace } && workspace == there { shells += 1 } }
+        assert shells == 1
+    }
+}
+
+test "removing a project never offers to keep what is running" {
+    let s = opened(.None)
+    tell(mut s, .RemoveProject(ATLAS))
+    assert s.ask.policy == .KillSessionsKeepWorktrees
+    tell(mut s, .Policy(.KeepEverything))
+    assert s.ask.policy == .KillSessionsKeepWorktrees
+    tell(mut s, .Policy(.KillSessionsRemoveManagedWorktrees))
+    tell(mut s, .Submit)
+    assert s.outbox[0] is .RemoveProject { project, policy } && project == ATLAS && policy == "KillSessionsRemoveManagedWorktrees"
+}
+
+test "removing a worktree is forced only after the daemon's objection was shown" {
+    let s = opened(.None)
+    tell(mut s, .RemoveWorktree(HERE))
+    tell(mut s, .Submit)
+    assert s.outbox[0] is .RemoveWorktree { force, .. } && !force
+    s.on_failure(.RemoveWorktree { workspace: HERE, force: false }, "disk error")
+    assert s.ask.refusal == "" && s.ask.error == "disk error"
+    tell(mut s, .Submit)
+    s.on_failure(.RemoveWorktree { workspace: HERE, force: false }, "cannot remove: running_sessions=false, dirty=true, merge_or_rebase=false")
+    assert refusal_lines(s.ask.refusal) == ["It has uncommitted changes."]
+    tell(mut s, .Submit)
+    assert s.outbox[2] is .RemoveWorktree { force, .. } && force
+}
+
+priv fn Desk.click(mut k: Desk, x: f32, y: f32) {
+    k.w.input_with(mut k.app, .Down { x, y }, paint, heed)
+    k.w.input_with(mut k.app, .Up { x, y }, paint, heed)
+    k.turn()
+}
+
+test "tab walks the worktree form and enter submits from a field" {
+    let k = Desk.open()
+    k.press(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true })
+    assert k.app.dialog == .NewWorktree && k.w.focused() == first_field_id()
+    let d = branch_reply()?
+    k.app.ask_reply(.Branches { project: ATLAS }, d, "Branches", d.root())
+    k.w.invalidate()
+    k.turn()
+    k.type("topic/x")
+    k.press(.Tab, PLAIN)
+    k.type("here")
+    assert k.app.ask.query == "topic/x" && k.app.ask.text == "here"
+    k.press(.Tab, PLAIN)
+    assert k.w.focused() == submit_id()
+    k.press(.Tab, PLAIN)
+    assert k.w.focused() == first_field_id()
+    k.app.outbox.clear()
+    k.press(.Enter, PLAIN)
+    assert k.app.outbox.len() == 1 && k.app.outbox[0] is .NewWorktree { branch, base, name, .. } && branch == "topic/x" && base == "main" && name == "here"
+    assert !k.typed_into_terminal()
+}
+
+test "a click runs a row and a click outside closes" {
+    let k = Desk.open()
+    k.press(.Char { ch: 'k' }, CMD)
+    k.type("@")
+    let row = panel_id().child("body").child("list").child("rows").child("r").index(1)
+    let .Some(at) = k.w.rect_of(row) else { assert false; return }
+    k.click(at.x + 20.0, at.y + 10.0)
+    assert k.app.dialog == .None && k.app.session == Id { hi: 1, lo: 101 }
+    k.press(.Char { ch: 'k' }, CMD)
+    k.click(30.0, 700.0)
+    assert k.app.dialog == .None
+}
+
+test "a thousand sessions draw no more rows than fit, and the wheel moves them" {
+    let k = Desk.open()
+    k.app.sidebar = false
+    k.press(.Char { ch: 'k' }, CMD)
+    let few = k.w.node_count()
+    for i in 0..1000u64 { k.app.store.sessions.push(Session { id: Id { hi: 9, lo: i }, workspace: Id { hi: 5, lo: 5 }, user_title: "s$i" }) }
+    k.type("@")
+    assert k.app.ask.rows.len() > 1000
+    assert k.w.node_count() < few + 80
+    k.w.input_with(mut k.app, .Wheel { x: 600.0, y: 300.0, dy: 320.0, precise: true }, paint, heed)
+    k.turn()
+    assert k.app.ask.scroll == 320.0
+}
+
+test "settings replaces the centre, and two escapes give it back" {
+    let k = Desk.open()
+    k.press(.Char { ch: ',' }, CMD)
+    assert k.app.center == .Settings
+    k.press(.Escape, PLAIN)
+    assert k.app.center == .Settings && k.app.settings.armed > 0
+    k.press(.Escape, PLAIN)
+    assert k.app.center == .Session
+}
+
+test "a lone escape is forgotten" {
+    let s = sample()
+    tell(mut s, .Settings(.Open(.Keyboard)))
+    tell(mut s, .Settings(.Escape))
+    let first = s.settings.armed
+    tell(mut s, .Settings(.Disarm(first)))
+    tell(mut s, .Settings(.Escape))
+    assert s.center == .Settings
+    tell(mut s, .Settings(.Disarm(first)))
+    assert s.settings.armed > 0
+}
+
+test "matching the system and choosing a theme are one setting" {
+    let s = sample()
+    tell(mut s, .Settings(.Theme("ocean")))
+    assert s.painted_theme() == "ocean"
+    tell(mut s, .Settings(.MatchSystem))
+    assert s.theme_base == THEME_SYSTEM && s.painted_theme() == "calm-dark"
+    tell(mut s, .Settings(.MatchSystem))
+    assert s.theme_base == "calm-dark"
+}
+
+test "a reload says what applies now and what waits" {
+    assert reload_note([], []) == "Configuration reloaded: nothing changed"
+    assert reload_note(["a", "b"], ["b"]) == "Configuration reloaded. Applied: a. After a restart: b."
+    assert reload_note(["a", "b", "c", "d", "e", "f"], []) == "Configuration reloaded. Applied: a, b, c, d and 2 more."
+}
+
+test "shortcuts are found by name, place or chord" {
+    assert shortcuts_matching("split").len() == 1
+    assert shortcuts_matching("⌘S").len() == 1
+    assert shortcuts_matching("nope").len() == 0
+}
+
+test "every dialog fits the smallest window" {
+    for kind in EVERY_DIALOG {
+        let k = Desk { app: sample(), w: ui.Scene.open<Msg>(2048, 760.0, 480.0), sh: ui.FakeShell {} }
+        k.app.win_w = 760.0
+        k.app.win_h = 480.0
+        k.w.prefer(.Instant)
+        let c = ui.Cmds.new<Msg>()
+        match kind {
+            .RemoveProject => k.app.ask_update(.RemoveProject(ATLAS), mut c)
+            .RemoveWorktree => k.app.ask_update(.RemoveWorktree(HERE), mut c)
+            _ => update(mut k.app, .Dialog(kind), mut c)
+        }
+        if kind == .NewWorktree {
+            let d = branch_reply()?
+            k.app.ask_reply(.Branches { project: ATLAS }, d, "Branches", d.root())
+        }
+        k.app.ask.error = "A refusal long enough that it has to wrap onto a second line of the narrow dialog it is shown in"
+        k.turn()
+        let .Some(r) = k.w.rect_of(panel_id()) else { assert false; return }
+        assert r.x >= 0.0 && r.x + r.w <= 760.0
+        assert r.y >= 0.0 && r.y + r.h <= 480.0
+    }
+}
+
+test "the palette's chords open it narrowed, as the Rust client's do" {
+    let chords: [(u32, bool, Scope); 5] = [('k', false, .Everything), ('p', false, .Files), ('o', false, .Files), ('p', true, .Commands), ('o', true, .Places)]
+    for (ch, shift, scope) in chords {
+        let k = Desk.open()
+        k.press(.Char { ch }, ui.Mods { cmd: true, shift })
+        assert k.app.dialog == .Palette && k.app.palette_scope() == scope
+    }
+}

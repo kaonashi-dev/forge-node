@@ -1,0 +1,196 @@
+namespace forge
+
+/// Wide enough to grab; it draws a hairline.
+const HANDLE_W: f32 = 5.0
+const RATIO_MIN: f32 = 0.2
+const RATIO_MAX: f32 = 0.8
+const RATIO_KEY: str = "ui.center_split.ratio"
+/// How much of the terminal's ground covers the pane without the keyboard.
+const UNFOCUSED_DIM: f32 = 0.4
+
+/// One extra column beside the active terminal. `App.term` and `App.session` are always the pane
+/// with the keyboard, so every terminal handler acts on it; this holds the other one, and `trade`
+/// swaps the two when the focus moves.
+pub struct Split {
+    pub other: Term
+    pub other_session: Id = Id {}
+    /// The left session: the column is drawn beside it and nowhere else. None without a split.
+    pub origin: Id = Id {}
+    /// The keyboard is in the right pane.
+    pub right: bool = false
+    pub ratio: f32 = 0.5
+    /// ⌘D was pressed here and its shell has not been created yet.
+    pub asked: Id = Id {}
+    pub dragging: bool = false
+}
+
+pub fn Split.new() -> Split { Split { other: Term.new() } }
+
+/// The session of the left pane, which is the one the sidebar marks and tabs move.
+pub fn App.left_session(s: App) -> Id { if s.split.right { s.split.other_session } else { s.session } }
+
+/// Whether the split's column belongs to the session shown now.
+pub fn App.split_here(s: App) -> bool { !s.split.origin.is_none() && s.left_session() == s.split.origin }
+
+priv fn App.right_session(s: App) -> Id { if s.split.right { s.session } else { s.split.other_session } }
+
+pub fn App.trade(mut s: App) {
+    std.mem.swap(mut s.term, mut s.split.other)
+    std.mem.swap(mut s.session, mut s.split.other_session)
+    s.split.right = !s.split.right
+    s.split.other.focused = false
+}
+
+/// Gives the keyboard to the other pane.
+pub fn App.focus_other(mut s: App) {
+    if !s.split_here() { return }
+    s.trade()
+    s.term.want_focus = true
+}
+
+/// Moves the keys left before another session is shown. True when `id` is the right pane's own,
+/// which is reached through the session it was split from.
+pub fn App.split_takes(mut s: App, id: Id) -> bool {
+    if s.split.origin.is_none() { return false }
+    let right = s.right_session()
+    if s.split.right { s.trade() }
+    if id != right { return false }
+    if !s.split_here() { let home = s.split.origin; s.open_session(home) }
+    s.trade()
+    s.center = .Session
+    s.term.want_focus = true
+    true
+}
+
+/// Streams the other pane only while it is drawn.
+pub fn App.sync_split(mut s: App) {
+    if s.split.origin.is_none() || s.split.right { return }
+    let shown = s.split_here()
+    if shown != s.split.other.id.is_none() { return }
+    let terminal = if shown && s.store.session_ix(s.split.other_session) is .Some(ix) { s.store.sessions[ix].terminal } else { Id.none() }
+    let keys = s.term.want_focus
+    s.trade()
+    s.attach(terminal)
+    s.term.want_focus = false
+    s.trade()
+    s.term.want_focus = keys
+}
+
+/// ⌘D: a new shell beside the active terminal. One column, so a second press does nothing.
+pub fn App.split_pane(mut s: App) {
+    if !s.split.origin.is_none() || !s.split.asked.is_none() || s.center != .Session || s.term.id.is_none() { return }
+    s.split.asked = s.session
+    s.send(.NewShell { workspace: s.workspace })
+}
+
+/// The shell ⌘D asked for exists: show it beside the session it was asked from.
+pub fn App.split_ready(mut s: App, id: Id) {
+    s.split.origin = s.split.asked
+    s.split.asked = Id.none()
+    s.split.other_session = id
+    s.split.other = Term { faces: s.term.faces, ..Term.new() }
+    s.sync_split()
+    s.fit_terminal()
+    if s.split_here() { s.focus_other() }
+}
+
+/// Closes the right column; its session keeps running.
+pub fn App.join_panes(mut s: App) {
+    if s.split.origin.is_none() { return }
+    if s.split.right { s.trade() }
+    if !s.split.other.id.is_none() { s.send(.Detach { terminal: s.split.other.id }) }
+    s.split = Split { ratio: s.split.ratio, ..Split.new() }
+    s.term.want_focus = true
+    s.fit_terminal()
+}
+
+/// Drops the split once either of its sessions is gone or has no terminal.
+pub fn App.settle_split(mut s: App) {
+    if s.split.origin.is_none() { return }
+    for id in [s.split.origin, s.right_session()] {
+        let gone = if s.store.session_ix(id) is .Some(ix) { s.store.sessions[ix].terminal.is_none() } else { true }
+        if gone { s.join_panes(); return }
+    }
+}
+
+pub fn App.centre_w(s: App) -> f32 { std.f32.max(s.win_w - if s.sidebar { SIDEBAR_W } else { 0.0 }, 0.0) }
+
+pub fn App.pane_w(s: App, right: bool) -> f32 {
+    if !s.split_here() { return s.centre_w() }
+    let room = std.f32.max(s.centre_w() - HANDLE_W, 0.0)
+    let left = (room * s.split.ratio).floor()
+    if right { room - left } else { left }
+}
+
+/// Moves the divider under a pointer at window `x`.
+pub fn App.drag_split(mut s: App, x: f32) {
+    let side = s.win_w - s.centre_w()
+    s.split.ratio = std.f32.max(RATIO_MIN, std.f32.min(RATIO_MAX, (x - side) / std.f32.max(s.centre_w(), 1.0)))
+    s.fit_terminal()
+}
+
+pub fn App.drop_split(mut s: App) {
+    s.split.dragging = false
+    let hundredths = (s.split.ratio * 100.0).round().to_u64()
+    s.send(.SetAppState { key: RATIO_KEY, value: "0.${if hundredths < 10 { "0" } else { "" }}$hundredths" })
+}
+
+pub fn App.read_split_ratio(mut s: App) {
+    let kept = s.store.app_value(RATIO_KEY)
+    if kept.len() > 0 && (try std.num.parse_f64(kept)).ok() is .Some(r) {
+        s.split.ratio = std.f32.max(RATIO_MIN, std.f32.min(RATIO_MAX, r.to_f32()))
+    }
+}
+
+pub fn App.draw_panes(s: App, mut v: ui.View<Msg>) {
+    v.row("panes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.draw_session_pane(mut v, false)
+        if !s.split_here() { return }
+        v.row("handle", ui.Box { w: .Fixed(HANDLE_W), h: .Fill, justify: .Center }) { mut v =>
+            v.rect("l", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(s.theme.border_hi) }) })
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => .Send(.SplitGrab)
+                .Move => if s.split.dragging { .Send(.SplitDrag(e.rect.x + e.x)) } else { .Pass }
+                .Up { .. } => if s.split.dragging { .Send(.SplitDrop) } else { .Pass }
+                _ => .Pass
+            }
+        }
+        s.draw_session_pane(mut v, true)
+    }
+}
+
+priv fn App.draw_session_pane(s: App, mut v: ui.View<Msg>, right: bool) {
+    let t = s.theme
+    let keys = right == s.split.right
+    let id = if keys { s.session } else { s.split.other_session }
+    v.col(if right { "right" } else { "left" }, ui.Box { w: .Fixed(s.pane_w(right)), h: .Fill }) { mut v =>
+        let .Some(ix) = s.store.session_ix(id) else { return }
+        let x = s.store.sessions[ix]
+        s.pane_header_at(mut v, t.term_bg, right) { mut v =>
+            glyph(mut v, "i", session_glyph(x, true), ICON_ROW, t.muted)
+            let place = s.place(x.workspace)
+            let small = ui.Font.sized(TEXT_SMALL, FACE)
+            let room = s.pane_w(right) - TITLE_CLEAR - v.measure_text(place, small) - ICON_ROW
+            v.text("t", elide(mut v, x.label(), ui.Font.sized(TEXT_UI, FACE), std.f32.max(room, 40.0)), v.style(type_style(TEXT_UI, FACE, if keys { t.text } else { t.muted })))
+            v.space()
+            v.text("w", place, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+            if right { mini_button(mut v, "join", .Close, t, .JoinPanes) }
+            else if !s.split_here() { mini_button(mut v, "split", .Split, t, .SplitPane) }
+        }
+        if !x.live() && x.terminal.is_none() {
+            v.col("ended", ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+                v.text("t", "This session has ended", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                text_button(mut v, "again", "Restart", t, true, .RestartSession(id))
+            }
+            return
+        }
+        if keys { s.draw_terminal(mut v, s.term, true) } else { s.draw_terminal(mut v, s.split.other, false) }
+    }
+}
+
+/// Covers a pane that does not have the keyboard.
+pub fn App.dim_pane(s: App, mut v: ui.View<Msg>) {
+    v.rect("dim", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(s.theme.term_bg.with_alpha(UNFOCUSED_DIM)) }) })
+}

@@ -1,0 +1,178 @@
+namespace forge
+
+/// The daemon's state as this client last heard it. It holds no truth of its own: a mutation is a
+/// request, and the store changes only when the event for it arrives.
+pub struct Store {
+    pub projects: Vec<Project> = []
+    pub groups: Vec<ProjectGroup> = []
+    pub workspaces: Vec<Workspace> = []
+    pub sessions: Vec<Session> = []
+    pub providers: Vec<Provider> = []
+    pub pulls: Vec<PullRequest> = []
+    pub pulls_at: u64 = 0
+    pub pulls_error: str = ""
+    pub external: Vec<External> = []
+    pub actions: Vec<ProjectAction> = []
+    pub profiles: Vec<Profile> = []
+    /// Interface choices the daemon keeps for every client.
+    pub app_state: Vec<(str, str)> = []
+    /// Bumped by every change, so derived rows rebuild only when something moved.
+    pub rev: u64 = 0
+}
+
+pub fn Store.new() -> Store { Store {} }
+
+pub fn Store.project_ix(s: Store, id: Id) -> Option<u64> {
+    for i in 0..s.projects.len() { if s.projects[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Store.workspace_ix(s: Store, id: Id) -> Option<u64> {
+    for i in 0..s.workspaces.len() { if s.workspaces[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Store.session_ix(s: Store, id: Id) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The kept value of an interface choice, empty when nobody made it.
+pub fn Store.app_value(s: Store, key: str) -> str {
+    for i in 0..s.app_state.len() { if s.app_state[i].0 == key { return s.app_state[i].1.clone() } }
+    ""
+}
+
+pub fn Store.keep_app_value(mut s: Store, key: str, value: str) {
+    s.app_state.retain { x => x.0 != key }
+    s.app_state.push((key.clone(), value.clone()))
+}
+
+priv fn Store.read_pulls(mut s: Store, d: msgpack.Doc, n: msgpack.Node) {
+    s.pulls.clear()
+    s.pulls_at = get_time(d, n, "refreshed_at")
+    s.pulls_error = get_str(d, n, "error")
+    if d.get(n, "pull_requests") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.pulls.push(decode_pull(d, x)) }
+    }
+}
+
+pub fn Store.apply_snapshot(mut s: Store, d: msgpack.Doc, n: msgpack.Node) {
+    s.projects.clear()
+    s.workspaces.clear()
+    s.sessions.clear()
+    s.providers.clear()
+    s.external.clear()
+    s.actions.clear()
+    s.profiles.clear()
+    if d.get(n, "project_actions") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.actions.push(decode_action(d, x)) }
+    }
+    if d.get(n, "agent_profiles") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.profiles.push(Profile { id: get_id(d, x, "id"), name: get_str(d, x, "name") }) }
+    }
+    s.groups.clear()
+    s.app_state.clear()
+    if d.get(n, "project_groups") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.groups.push(ProjectGroup { id: get_id(d, x, "id"), name: get_str(d, x, "name") }) }
+    }
+    if d.get(n, "app_state") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) {
+            let pair = d.array_iter(x)
+            if pair.next() is .Some(key) && pair.next() is .Some(value) { s.app_state.push((node_str(d, key), node_str(d, value))) }
+        }
+    }
+    if d.get(n, "projects") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.projects.push(decode_project(d, x)) }
+    }
+    if d.get(n, "workspaces") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.workspaces.push(decode_workspace(d, x)) }
+    }
+    if d.get(n, "sessions") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.sessions.push(decode_session(d, x)) }
+        // The daemon lists them in no order. Ids are UUIDv7, so they order what one second created.
+        s.sessions.sort_by { a, b => if a.created != b.created { a.created.cmp(b.created) } else if a.id.hi != b.id.hi { a.id.hi.cmp(b.id.hi) } else { a.id.lo.cmp(b.id.lo) } }
+    }
+    if d.get(n, "providers") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.providers.push(decode_provider(d, x)) }
+    }
+    if d.get(n, "external_agents") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { s.external.push(decode_external(d, x)) }
+    }
+    if d.get(n, "pull_requests") is .Some(p) { s.read_pulls(d, p) }
+    s.rev += 1
+}
+
+priv fn Store.put_project(mut s: Store, move p: Project) {
+    match s.project_ix(p.id) {
+        .Some(i) => s.projects[i] = move p
+        .None => s.projects.push(move p)
+    }
+}
+
+priv fn Store.put_workspace(mut s: Store, move w: Workspace) {
+    match s.workspace_ix(w.id) {
+        .Some(i) => s.workspaces[i] = move w
+        .None => s.workspaces.push(move w)
+    }
+}
+
+priv fn Store.put_session(mut s: Store, move x: Session) {
+    match s.session_ix(x.id) {
+        .Some(i) => s.sessions[i] = move x
+        .None => s.sessions.push(move x)
+    }
+}
+
+/// Applies a domain event; false when the event is not about stored state.
+pub fn Store.apply_event(mut s: Store, d: msgpack.Doc, name: str, n: msgpack.Node) -> bool {
+    match name {
+        "ProjectAdded" | "ProjectUpdated" => s.put_project(decode_project(d, n))
+        "ProjectRemoved" => {
+            let id = get_id(d, n, "project_id")
+            s.projects.retain { p => p.id != id }
+            s.workspaces.retain { w => w.project != id }
+        }
+        "ProjectGroupCreated" | "ProjectGroupUpdated" => {
+            let id = get_id(d, n, "id")
+            let name = get_str(d, n, "name")
+            match s.groups.find_index({ g => g.id == id }) { .Some(i) => s.groups[i].name = move name, .None => s.groups.push(ProjectGroup { id, name: move name }) }
+        }
+        "ProjectGroupRemoved" => {
+            let id = get_id(d, n, "project_group_id")
+            s.groups.retain { g => g.id != id }
+        }
+        "WorkspaceCreated" | "WorkspaceUpdated" => s.put_workspace(decode_workspace(d, n))
+        "WorkspaceRemoved" => {
+            let id = get_id(d, n, "workspace_id")
+            s.workspaces.retain { w => w.id != id }
+        }
+        "SessionCreated" | "SessionUpdated" => s.put_session(decode_session(d, n))
+        "SessionRemoved" => {
+            let id = get_id(d, n, "session_id")
+            s.sessions.retain { x => x.id != id }
+        }
+        "ProjectActionsChanged" => {
+            let id = get_id(d, n, "project_id")
+            s.actions.retain { a => a.project != id }
+            if d.get(n, "actions") is .Some(list) {
+                let it = d.array_iter(list)
+                while it.next() is .Some(x) { s.actions.push(decode_action(d, x)) }
+            }
+        }
+        "PullRequestsUpdated" => if d.get(n, "state") is .Some(p) { s.read_pulls(d, p) }
+        _ => return false
+    }
+    s.rev += 1
+    true
+}

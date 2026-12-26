@@ -1,0 +1,64 @@
+namespace forge
+
+priv fn loaded(cols: u64, rows: u64) -> Grid {
+    let g = Grid.new()
+    let done = try { g.load(fixture_snapshot(cols, rows, 0, .Rich))?; true } catch { msgpack.Error { .. } => false }
+    assert done
+    g
+}
+
+priv fn step(mut g: Grid, first: u64, seq: u64) -> Applied {
+    try { g.step(fixture_delta(g.cols, first, g.rows, seq, .Rich))? } catch { msgpack.Error { .. } => .NeedsResync }
+}
+
+test "a snapshot sets size, cursor and history" {
+    let g = loaded(40, 5)
+    assert g.cols == 40
+    assert g.rows == 5
+    assert g.cells.len() == 200
+    assert g.cursor.line == 4
+    assert g.history_len == 1000
+}
+
+test "single scalars stay inline and clusters are interned once" {
+    let g = loaded(40, 5)
+    assert g.cell(0, 0).glyph == 0x6F22
+    assert g.cell(0, 0).flags & WIDE != 0
+    assert g.cell(0, 1).flags & WIDE_SPACER != 0
+    assert g.clusters.len() == 2
+    let text = ""
+    g.push_glyph(g.cell(0, 4), mut text)
+    assert text == "e\u{301}"
+}
+
+test "a delta advances the sequence and marks only the lines it carries" {
+    let g = loaded(40, 5)
+    let before = g.row_rev[0]
+    assert step(mut g, 4, 2) == .Applied
+    assert g.seq == 2
+    assert g.row_rev[0] == before
+    assert g.row_rev[4] > before
+}
+
+test "a repeated delta is stale and a gap asks for a snapshot" {
+    let g = loaded(40, 5)
+    assert step(mut g, 0, 2) == .Applied
+    assert step(mut g, 0, 2) == .Stale
+    assert step(mut g, 0, 5) == .NeedsResync
+    assert g.seq == 2
+}
+
+test "a truncated frame is an error and not a crash" {
+    let g = loaded(40, 5)
+    let bytes = fixture_delta(40, 0, 5, 2, .Log)
+    bytes.truncate(bytes.len() / 2)
+    let ok = try { let _ = g.step(bytes)?; true } catch { msgpack.Error { .. } => false }
+    assert !ok
+}
+
+test "a row wider than the replica is refused" {
+    let g = loaded(40, 5)
+    let bytes = fixture_delta(40, 0, 6, 2, .Log)
+    let done = try { g.step(bytes)? } catch { msgpack.Error { .. } => .Stale }
+    assert done == .NeedsResync
+}

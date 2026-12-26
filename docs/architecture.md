@@ -90,6 +90,9 @@ a library: it owns a window, platform resources and its own Cargo workspace on
 Rust 1.99.1 (Rune needs edition 2024). It sits on the same spine
 (`forge-ui → client → {protocol, terminal-input} → domain`).
 
+`apps/blood` is an experimental second client in Blood. It implements the wire
+protocol itself, so a protocol change can break it without breaking the gate.
+
 Dependency direction is one-way and enforced by `Cargo.toml`:
 `forge-ui → {client, domain, editor-control, terminal-input}`,
 `client → {protocol, terminal-input, domain}`,

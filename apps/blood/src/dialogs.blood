@@ -1,0 +1,429 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum Load { Idle, Loading, Ready, Failed }
+
+pub enum AskMsg {
+    /// The open dialog's first control. Sent a turn after opening: a control can only take focus
+    /// once it has been drawn.
+    FocusFirst
+    FocusLast
+    FocusFolder
+    /// The palette's search, or the branch to create or filter by.
+    Query(str)
+    /// The dialog's own value: a path, a title or a worktree's folder name.
+    Text(str)
+    /// Moves the highlighted row; negative is up.
+    Step(i64)
+    Pick(u64)
+    /// Points to scroll the list by; positive is down.
+    Scroll(f32)
+    Submit
+    Fetch
+    OpenWith(OpenWith)
+    Policy(RemovePolicy)
+    /// Opens the form for one project or checkout rather than for the active one.
+    WorktreeIn(Id)
+    RemoveProject(Id)
+    RemoveWorktree(Id)
+    Settings(SettingsMsg)
+}
+
+/// What starts in a worktree once it exists.
+@derive(Eq)
+pub enum OpenWith { Nothing, Shell, Agent(str) }
+
+/// `RemoveProjectPolicy` as the daemon names it.
+@derive(Copy, Eq, Show)
+pub enum RemovePolicy { KeepEverything, KillSessionsKeepWorktrees, KillSessionsRemoveManagedWorktrees }
+
+pub fn RemovePolicy.wire(p: RemovePolicy) -> str {
+    match p {
+        .KeepEverything => "KeepEverything"
+        .KillSessionsKeepWorktrees => "KillSessionsKeepWorktrees"
+        .KillSessionsRemoveManagedWorktrees => "KillSessionsRemoveManagedWorktrees"
+    }
+}
+
+/// Where to go once the daemon's event for a creation arrives, which may be before or after its
+/// reply.
+priv struct Landing {
+    /// Empty for a new project, which is then recognised by not being in `known`.
+    branch: str = ""
+    project: Id = Id {}
+    known: Vec<Id> = []
+    after: OpenWith = .Nothing
+}
+
+pub struct Ask {
+    pub query: str = ""
+    pub text: str = ""
+    pub error: str = ""
+    /// The submission in flight, as `submit_key` names it; empty when there is none.
+    pub waiting: str = ""
+    pub picked: u64 = 0
+    /// The list's rows: where each starts, then their height together.
+    pub tops: Vec<f32> = []
+    pub scroll: f32 = 0.0
+    pub rows: Vec<Entry> = []
+    pub files: Vec<str> = []
+    /// The text `files` answers.
+    pub files_for: str = ""
+    pub files_more: bool = false
+    pub files_load: Load = .Idle
+    pub workspace: Id = Id {}
+    pub project: Id = Id {}
+    pub session: Id = Id {}
+    pub branches: Vec<Branch> = []
+    pub base: str = ""
+    pub remotes: bool = false
+    pub picks: Vec<BranchRow> = []
+    pub branches_load: Load = .Idle
+    pub fetching: bool = false
+    pub open_with: OpenWith = .Shell
+    pub policy: RemovePolicy = .KeepEverything
+    /// Why the daemon would not remove the worktree; the next submission forces it.
+    pub refusal: str = ""
+    /// Set at submission; becomes `landing` when the daemon accepts.
+    priv target: Option<Landing> = .None
+    priv landing: Option<Landing> = .None
+}
+
+pub fn Ask.new() -> Ask { Ask {} }
+
+const FOCUS_DELAY_MS: i64 = 1
+
+pub fn App.dialog_opened(mut s: App, mut c: ui.Cmds<Msg>) {
+    let project = match s.active_workspace() { .Some(ix) => s.store.workspaces[ix].project, .None => Id.none() }
+    let workspace = s.workspace
+    s.open_ask(project, workspace, mut c)
+}
+
+priv fn App.open_ask(mut s: App, project: Id, workspace: Id, mut c: ui.Cmds<Msg>) {
+    let kept = std.mem.replace(mut s.ask.landing, .None)
+    s.ask = Ask { landing: move kept, workspace, project, session: s.session, ..Ask.new() }
+    match s.dialog {
+        .None => return
+        .Palette | .NewAgent => s.rebuild_palette()
+        .NewWorktree => if s.project_is_git() {
+            s.ask.branches_load = .Loading
+            s.send(.Branches { project })
+        }
+        .Rename => if s.active_session() is .Some(ix) { s.ask.text = s.store.sessions[ix].user_title.clone() }
+        .RemoveProject => s.ask.policy = s.allowed_policy(.KeepEverything)
+        .AddProject | .Unsaved | .RemoveWorktree => ()
+    }
+    c.after(std.time.millis(FOCUS_DELAY_MS), .Ask(.FocusFirst))
+}
+
+pub fn App.project_is_git(s: App) -> bool {
+    match s.store.project_ix(s.ask.project) {
+        .Some(ix) => s.store.projects[ix].is_git
+        .None => false
+    }
+}
+
+pub fn App.ask_update(mut s: App, move msg: AskMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .FocusFirst => c.focus(if s.has_field() { first_field_id() } else { submit_id() })
+        .FocusLast => c.focus(submit_id())
+        .FocusFolder => c.focus(folder_field_id())
+        .Query(text) => {
+            s.ask.query = move text
+            s.ask.error = ""
+            if s.dialog == .NewWorktree { s.rebuild_branches(); return }
+            s.search_files()
+            s.ask.picked = 0
+            s.rebuild_palette()
+        }
+        .Text(text) => { s.ask.text = move text; s.ask.error = "" }
+        .Step(by) => s.step(by)
+        .Pick(ix) => {
+            s.ask.picked = ix
+            s.submit(mut c)
+        }
+        .Scroll(by) => s.ask.scroll = std.num.clamp(s.ask.scroll + by, 0.0, std.f32.max(height_of(s.ask.tops) - s.list_room(), 0.0))
+        .Submit => s.submit(mut c)
+        .Fetch => {
+            if s.link != .Up { s.ask.error = "The daemon is offline"; return }
+            s.ask.error = ""
+            s.ask.fetching = true
+            s.send(.FetchRemote { project: s.ask.project })
+        }
+        .OpenWith(what) => s.ask.open_with = move what
+        .Policy(policy) => s.ask.policy = s.allowed_policy(policy)
+        .WorktreeIn(project) => { s.dialog = .NewWorktree; let at = s.workspace; s.open_ask(project, at, mut c) }
+        .RemoveProject(project) => { s.dialog = .RemoveProject; let at = s.workspace; s.open_ask(project, at, mut c) }
+        .RemoveWorktree(workspace) => { s.dialog = .RemoveWorktree; s.open_ask(Id.none(), workspace, mut c) }
+        .Settings(m) => s.settings_update(move m, mut c)
+    }
+}
+
+/// Whether the open dialog begins with a text field. One that cannot be filled in has only its
+/// button, as `refuse` draws it.
+pub fn App.has_field(s: App) -> bool {
+    match s.dialog {
+        .None | .Unsaved | .RemoveProject | .RemoveWorktree => false
+        .Palette | .NewAgent | .AddProject => true
+        .NewWorktree => s.project_is_git()
+        .Rename => s.store.session_ix(s.ask.session) is .Some(_)
+    }
+}
+
+/// How tall the open dialog's list is drawn.
+pub fn App.list_room(s: App) -> f32 {
+    let room = if s.dialog == .NewWorktree { s.branches_room() } else { std.f32.max(s.body_room() - 72.0, PALETTE_ROW_H) }
+    std.f32.min(room, height_of(s.ask.tops))
+}
+
+priv fn App.selectable(s: App, ix: u64) -> bool { s.dialog != .NewWorktree || s.ask.picks[ix].on }
+
+/// Moves to the next selectable row, wrapping at the ends, and keeps it in view.
+priv fn App.step(mut s: App, by: i64) {
+    let n = s.ask.tops.len().saturating_sub(1)
+    if n == 0 || by == 0 { return }
+    let at = s.ask.picked
+    for _ in 0..n {
+        at = if by > 0 { if at + 1 >= n { 0 } else { at + 1 } } else if at == 0 || at > n { n - 1 } else { at - 1 }
+        if s.selectable(at) { break }
+    }
+    if !s.selectable(at) { return }
+    s.ask.picked = at
+    s.reveal()
+}
+
+pub fn App.reveal(mut s: App) { s.ask.scroll = scroll_to(s.ask.tops, s.ask.scroll, s.list_room(), s.ask.picked) }
+
+/// Why `path` cannot be sent, or "". The daemon opens it as written, so `~` would name a folder.
+pub fn path_error(path: str) -> str {
+    if path.len() == 0 { return "Enter the path of a folder" }
+    if path.starts_with("~") { return "Write the path in full: ~ is not expanded" }
+    if !path.starts_with("/") { return "Enter an absolute path, starting with /" }
+    ""
+}
+
+/// Names a submission, so a late answer to an abandoned one is not taken for the current one's.
+priv fn submit_key(req: Req) -> str {
+    match req {
+        .NewWorktree { project, branch, base, name } => "worktree ${project.key()} $branch $base $name"
+        .AddProject { path } => "project $path"
+        .RenameSession { session, title } => "rename ${session.key()} $title"
+        .RemoveProject { project, policy } => "remove ${project.key()} $policy"
+        .RemoveWorktree { workspace, force } => "forget ${workspace.key()} $force"
+        _ => ""
+    }
+}
+
+/// The request the open form stands for, or why there is none yet.
+pub fn App.form_request(s: App) -> Result<Req, str> {
+    let text = s.ask.text.trim()
+    match s.dialog {
+        .NewWorktree => {
+            if s.ask.branches_load == .Loading { return .Err("Still reading the branches") }
+            if s.ask.picked >= s.ask.picks.len() || !s.ask.picks[s.ask.picked].on { return .Err("Choose a branch, or type a new one") }
+            let row = s.ask.picks[s.ask.picked]
+            .Ok(.NewWorktree { project: s.ask.project, branch: row.branch.clone(), base: row.base.clone(), name: move text })
+        }
+        .AddProject => {
+            let wrong = path_error(text)
+            if wrong.len() > 0 { return .Err(move wrong) }
+            .Ok(.AddProject { path: move text })
+        }
+        .Rename => {
+            if s.ask.session.is_none() { return .Err("Open a session first") }
+            .Ok(.RenameSession { session: s.ask.session, title: move text })
+        }
+        .RemoveProject => .Ok(.RemoveProject { project: s.ask.project, policy: s.ask.policy.wire() })
+        .RemoveWorktree => .Ok(.RemoveWorktree { workspace: s.ask.workspace, force: s.ask.refusal.len() > 0 })
+        _ => .Err("")
+    }
+}
+
+priv fn App.submit(mut s: App, mut c: ui.Cmds<Msg>) {
+    match s.dialog {
+        .None => return
+        .Palette | .NewAgent => { s.choose(mut c); return }
+        .Unsaved => { update(mut s, .Dialog(.None), mut c); return }
+        _ => ()
+    }
+    if s.ask.waiting.len() > 0 { return }
+    let built = s.form_request()
+    match move built {
+        .Err(why) => s.ask.error = move why
+        .Ok(req) => {
+            // A request queued while the socket is down is dropped when it dials again.
+            if s.link != .Up { s.ask.error = "The daemon is offline"; return }
+            s.ask.error = ""
+            s.ask.waiting = submit_key(req)
+            s.ask.target = s.landing_for(req)
+            s.send(move req)
+        }
+    }
+}
+
+priv fn App.landing_for(s: App, req: Req) -> Option<Landing> {
+    match req {
+        .NewWorktree { project, branch, .. } => .Some(Landing { project, branch: branch.clone(), after: s.ask.open_with.clone() })
+        .AddProject { .. } => {
+            let known: Vec<Id> = []
+            for p in s.store.projects { known.push(p.id) }
+            .Some(Landing { known: move known })
+        }
+        _ => .None
+    }
+}
+
+priv fn Landing.is(l: Landing, w: Workspace) -> bool {
+    if l.branch.len() > 0 { return w.project == l.project && w.branch == l.branch }
+    !l.known.contains(w.project)
+}
+
+priv fn App.land(mut s: App) {
+    let found = Id.none()
+    if s.ask.landing is .Some(l) {
+        for w in s.store.workspaces { if l.is(w) { found = w.id; break } }
+    }
+    if found.is_none() { return }
+    let .Some(landing) = move std.mem.replace(mut s.ask.landing, .None) else { return }
+    s.open_workspace(found)
+    match landing.after {
+        .Nothing => ()
+        .Shell => s.send(.NewShell { workspace: found })
+        .Agent(provider) => s.send(.NewAgent { workspace: found, provider: provider.clone(), prompt: "" })
+    }
+}
+
+pub fn App.ask_store_changed(mut s: App) {
+    s.land()
+    if s.dialog == .Palette || s.dialog == .NewAgent { s.rebuild_palette() }
+    if s.dialog == .RemoveProject { s.ask.policy = s.allowed_policy(s.ask.policy) }
+}
+
+/// A new connection drops what the last one was asked. Reads are asked again; a submission may have
+/// been carried out, so it becomes an error instead.
+priv fn App.dialog_reconnected(mut s: App) {
+    if s.ask.waiting.len() > 0 {
+        s.ask.waiting = ""
+        s.ask.error = "The connection dropped before the daemon answered"
+    }
+    s.ask.fetching = false
+    match s.dialog {
+        .Palette => if s.ask.files_load == .Loading { s.search_files() }
+        .NewWorktree => if s.ask.branches_load == .Loading { s.send(.Branches { project: s.ask.project }) }
+        _ => ()
+    }
+    s.settings_reconnected()
+}
+
+/// Hears every reply; the ones that are not about the open dialog pass through.
+pub fn App.ask_reply(mut s: App, req: Req, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    if name == "Snapshot" { s.dialog_reconnected(); return }
+    match req {
+        .Search { workspace, query, .. } => {
+            if s.dialog != .Palette || workspace != s.workspace || query != s.palette_text() { return }
+            s.read_files(d, body, query)
+        }
+        .Branches { project } => if s.dialog == .NewWorktree && project == s.ask.project { s.read_branches(d, body) }
+        .Paths | .Config | .ReloadConfig => s.settings_reply(req, d, body)
+        _ => {
+            let key = submit_key(req)
+            if key.len() == 0 || key != s.ask.waiting { return }
+            s.ask.landing = std.mem.replace(mut s.ask.target, .None)
+            let none = ui.Cmds.new<Msg>()
+            update(mut s, .Dialog(.None), mut none)
+            s.land()
+        }
+    }
+}
+
+/// True when the dialog or the Settings page shows the failure itself.
+pub fn App.ask_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .Search { workspace, query, .. } => {
+            if s.dialog == .Palette && workspace == s.workspace && query == s.palette_text() {
+                s.ask.files_load = .Failed
+                s.ask.error = "File search failed: $message"
+                s.rebuild_palette()
+            }
+            true
+        }
+        .Branches { project } => {
+            if s.dialog != .NewWorktree || project != s.ask.project { return true }
+            s.ask.branches_load = .Failed
+            s.ask.error = "Branches could not be read: $message"
+            true
+        }
+        .FetchRemote { project } => {
+            if s.dialog != .NewWorktree || project != s.ask.project { return false }
+            s.ask.fetching = false
+            s.ask.error = message.clone()
+            true
+        }
+        .Paths | .Config | .ReloadConfig => s.settings_failed(req, message)
+        _ => {
+            let key = submit_key(req)
+            if key.len() == 0 || key != s.ask.waiting { return false }
+            s.ask.waiting = ""
+            if req is .RemoveWorktree { .. } && message.contains("running_sessions=") { s.ask.refusal = message.clone() } else { s.ask.error = message.clone() }
+            true
+        }
+    }
+}
+
+/// `RemoteRefsUpdated`: the fetch the worktree form asked for has ended.
+pub fn App.ask_fetched(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    if s.dialog != .NewWorktree || !s.ask.fetching || get_id(d, body, "project_id") != s.ask.project { return }
+    s.ask.fetching = false
+    let wrong = get_str(d, body, "error")
+    if wrong.len() > 0 { s.ask.error = move wrong; return }
+    s.send(.Branches { project: s.ask.project })
+}
+
+/// The open dialog, over the whole window. Its scrim blocks everything beneath, so neither the
+/// terminal nor the window's shortcuts hear a key: each dialog declares the ones it takes.
+pub fn App.draw_dialog(s: App, mut v: ui.View<Msg>) {
+    match s.dialog {
+        .None => ()
+        .Palette | .NewAgent => s.draw_palette(mut v)
+        .NewWorktree => s.draw_new_worktree(mut v)
+        .AddProject => s.draw_add_project(mut v)
+        .Rename => s.draw_rename(mut v)
+        .Unsaved => s.draw_unsaved(mut v)
+        .RemoveProject => s.draw_remove_project(mut v)
+        .RemoveWorktree => s.draw_remove_worktree(mut v)
+    }
+}
+
+/// Steps for headless pictures: `open palette`, `query lib`, `text /tmp`, `down`, `submit`,
+/// `settings appearance`.
+pub fn App.ask_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let verb: view str = words[0..cut]
+    let rest: view str = words[std.num.min(cut + 1, words.len())..words.len()]
+    let text = rest.to_owned()
+    match verb.to_owned() {
+        "open" => match text {
+            "remove-project" => { let at = s.store.workspaces[s.active_workspace() ?? 0].project; s.ask_update(.RemoveProject(at), mut c) }
+            "remove-worktree" => { let at = s.workspace; s.ask_update(.RemoveWorktree(at), mut c) }
+            _ => update(mut s, .Dialog(match text {
+                "agent" => .NewAgent
+                "worktree" => .NewWorktree
+                "project" => .AddProject
+                "rename" => .Rename
+                "unsaved" => .Unsaved
+                "none" => .None
+                _ => .Palette
+            }), mut c)
+        }
+        "settings" => s.settings_act(text, mut c)
+        "theme" => s.ask_update(.Settings(.Theme(move text)), mut c)
+        "query" => s.ask_update(.Query(move text), mut c)
+        "text" => s.ask_update(.Text(move text), mut c)
+        "down" => s.ask_update(.Step(1), mut c)
+        "up" => s.ask_update(.Step(-1), mut c)
+        "scroll" => s.ask_update(.Scroll(((try text.parse_u64()).ok() ?? 0).to_f32()), mut c)
+        "submit" => s.ask_update(.Submit, mut c)
+        "fetch" => s.ask_update(.Fetch, mut c)
+        _ => ()
+    }
+}

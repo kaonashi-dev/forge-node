@@ -1,0 +1,110 @@
+namespace forge
+
+// Every reader answers a default instead of failing: the daemon may add fields and variants
+// (its enums are non-exhaustive), and a missing one must not drop the whole snapshot.
+
+pub fn node_str(d: msgpack.Doc, n: msgpack.Node) -> str { d.as_str(n) ?? "" }
+
+pub fn get_str(d: msgpack.Doc, m: msgpack.Node, key: view str) -> str {
+    match d.get(m, key) {
+        .Some(n) => node_str(d, n)
+        .None => ""
+    }
+}
+
+pub fn get_u64(d: msgpack.Doc, m: msgpack.Node, key: view str) -> u64 {
+    match d.get(m, key) {
+        .Some(n) => d.as_uint64(n) ?? 0
+        .None => 0
+    }
+}
+
+pub fn get_bool(d: msgpack.Doc, m: msgpack.Node, key: view str) -> bool {
+    match d.get(m, key) {
+        .Some(n) => d.as_bool(n) ?? false
+        .None => false
+    }
+}
+
+pub fn node_id(d: msgpack.Doc, n: msgpack.Node) -> Id {
+    match d.as_bin(n) {
+        .Some(raw) => Id.from_bytes(raw)
+        .None => Id.none()
+    }
+}
+
+pub fn get_id(d: msgpack.Doc, m: msgpack.Node, key: view str) -> Id {
+    match d.get(m, key) {
+        .Some(n) => node_id(d, n)
+        .None => Id.none()
+    }
+}
+
+/// The strings of a list, without the ones that are not text.
+pub fn get_strs(d: msgpack.Doc, m: msgpack.Node, key: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = d.get(m, key) else { return out }
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) { if d.as_str(n) is .Some(text) { out.push(text) } }
+    out
+}
+
+/// The name of an externally tagged enum value: a bare string, or the only key of a map.
+pub fn variant_name(d: msgpack.Doc, n: msgpack.Node) -> str {
+    match d.kind(n) {
+        .Str => node_str(d, n)
+        .Map => {
+            let it = d.map_iter(n)
+            match it.next() {
+                .Some(pair) => node_str(d, pair.0)
+                .None => ""
+            }
+        }
+        _ => ""
+    }
+}
+
+pub fn get_variant(d: msgpack.Doc, m: msgpack.Node, key: view str) -> str {
+    match d.get(m, key) {
+        .Some(n) => variant_name(d, n)
+        .None => ""
+    }
+}
+
+priv fn digits(raw: [u8], from: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..to {
+        let c = raw[i]
+        if c < '0' || c > '9' { return 0 }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+/// Seconds since the epoch of an RFC 3339 UTC timestamp, or 0 when it is absent or malformed.
+pub fn epoch_secs(raw: [u8]) -> u64 {
+    if raw.len < 19 { return 0 }
+    let y = digits(raw, 0, 4)
+    let m = digits(raw, 5, 7)
+    let day = digits(raw, 8, 10)
+    if y < 1970 || m == 0 || m > 12 || day == 0 { return 0 }
+    // Days from civil, with March as the first month so the leap day falls last.
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + digits(raw, 11, 13) * 3600 + digits(raw, 14, 16) * 60 + digits(raw, 17, 19)
+}
+
+pub fn get_time(d: msgpack.Doc, m: msgpack.Node, key: view str) -> u64 {
+    match d.get(m, key) {
+        .Some(n) => match d.as_str_bytes(n) {
+            .Some(raw) => epoch_secs(raw)
+            .None => 0
+        }
+        .None => 0
+    }
+}

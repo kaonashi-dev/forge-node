@@ -1,0 +1,111 @@
+namespace forge
+
+const COMPARE_H: f32 = 260.0
+const COMPARE_ROWS_MAX: u64 = 2000
+const COMPARE_CELLS_MAX: u64 = 4_000_000
+const COMPARE_NUMBER_W: f32 = 44.0
+
+/// One line of the disk's text against the unsaved one. A side the line is not on has number 0.
+pub struct CompareRow { pub disk: u64 = 0, pub mine: u64 = 0, pub text: str }
+
+/// The two texts line by line, by their longest common subsequence. Changed middles too large to
+/// compare that way are shown whole, the disk's first.
+pub fn compare_texts(disk: str, mine: str) -> Vec<CompareRow> {
+    let a = code_lines(disk)
+    let b = code_lines(mine)
+    let least = std.num.min(a.len(), b.len())
+    let top: u64 = 0
+    while top < least && a[top] == b[top] { top += 1 }
+    let low: u64 = 0
+    while top + low < least && a[a.len() - 1 - low] == b[b.len() - 1 - low] { low += 1 }
+    let out = [CompareRow { disk: i + 1, mine: i + 1, text: a[i].clone() } for i in 0..top]
+    compare_middle(a, b, top, a.len() - low, b.len() - low, mut out)
+    for i in a.len() - low..a.len() { out.push(CompareRow { disk: i + 1, mine: i + b.len() - a.len() + 1, text: a[i].clone() }) }
+    out
+}
+
+priv fn compare_middle(a: Vec<str>, b: Vec<str>, from: u64, a_end: u64, b_end: u64, mut out: Vec<CompareRow>) {
+    let n = a_end - from
+    let m = b_end - from
+    let wide = m + 1
+    let known = n * m <= COMPARE_CELLS_MAX
+    // common[i * wide + j]: how many lines the texts still share from line i of one and j of the other.
+    let common: Vec<u32> = if known { [0 for _ in 0..(n + 1) * wide] } else { [] }
+    if known {
+        for up in 0..n {
+            let i = n - 1 - up
+            for left in 0..m {
+                let j = m - 1 - left
+                common[i * wide + j] = if a[from + i] == b[from + j] { common[(i + 1) * wide + j + 1] + 1 } else { std.num.max(common[(i + 1) * wide + j], common[i * wide + j + 1]) }
+            }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if known && i < n && j < m && a[from + i] == b[from + j] {
+            out.push(CompareRow { disk: from + i + 1, mine: from + j + 1, text: a[from + i].clone() })
+            i += 1
+            j += 1
+        } else if i < n && (j == m || !known || common[(i + 1) * wide + j] >= common[i * wide + j + 1]) {
+            out.push(CompareRow { disk: from + i + 1, text: a[from + i].clone() })
+            i += 1
+        } else {
+            out.push(CompareRow { mine: from + j + 1, text: b[from + j].clone() })
+            j += 1
+        }
+    }
+}
+
+priv fn compare_shown(rows: Vec<CompareRow>) -> u64 { std.num.min(rows.len(), COMPARE_ROWS_MAX) }
+
+pub fn App.scroll_compare(mut s: App, ix: u64, dy: f32) {
+    let .Some(rows) = s.files.buffers[ix].compare else { return }
+    let lines = compare_shown(rows) + (if rows.len() > COMPARE_ROWS_MAX { 1u64 } else { 0u64 })
+    let most = std.f32.max(lines.to_f32() * CODE_ROW_H - COMPARE_H, 0.0)
+    s.files.buffers[ix].compare_top = std.f32.min(std.f32.max(s.files.buffers[ix].compare_top + dy, 0.0), most)
+}
+
+/// The disk against mine as one list to read; a side is kept with the bar's buttons.
+pub fn App.draw_compare(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let .Some(rows) = s.files.buffers[ix].compare else { return }
+    let t = s.theme
+    let top = s.files.buffers[ix].compare_top
+    let width = s.file_box().w
+    v.stack("compare", ui.Box { w: .Fill, h: .Fixed(COMPARE_H), style: v.style(ui.Style { bg: .Some(t.ed_line), clip_children: true }) }) { mut v =>
+        let font = ui.Font.sized(CODE_PT, ui.FACE_MONO)
+        let number = ui.Font { align: .Right, ..font }
+        let count = compare_shown(rows)
+        let first = (top / CODE_ROW_H).to_u64()
+        for i in first..std.num.min(first + (COMPARE_H / CODE_ROW_H).to_u64() + 2, count) {
+            let r = rows[i]
+            let y = i.to_f32() * CODE_ROW_H - top
+            let (fill, sign) = if r.mine == 0 { (t.ed_line.over_srgb(t.git_deleted, 0.14), "−") } else if r.disk == 0 { (t.ed_line.over_srgb(t.git_added, 0.14), "+") } else { (ui.Color.clear(), "") }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, width, CODE_ROW_H), fill })
+            let x = SPACE_3
+            for n in [r.disk, r.mine] {
+                if n > 0 { let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, COMPARE_NUMBER_W, CODE_ROW_H), color: t.ed_gutter, font: number }) }
+                x += COMPARE_NUMBER_W + SPACE_4
+            }
+            if sign.len() > 0 { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, 10.0, CODE_ROW_H), color: t.ed_gutter, font }) }
+            x += 10.0 + SPACE_4
+            let _ = v.paint_text(compare_cut(r.text), ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, std.f32.max(width - x, 0.0), CODE_ROW_H), color: t.ed_text, font })
+        }
+        if rows.len() > count {
+            let y = count.to_f32() * CODE_ROW_H - top
+            let _ = v.paint_text("${rows.len() - count} more lines are not drawn here.", ui.PaintText { at: ui.Rect.new(SPACE_4, y + CODE_TEXT_DY, width, CODE_ROW_H), color: t.ed_gutter, font: ui.Font.sized(TEXT_XSMALL, FACE) })
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => .Send(.Files(.CompareWheel(if precise { dy } else { dy * CODE_ROW_H * 3.0 })))
+            _ => .Pass
+        }
+    }
+}
+
+/// Tabs as spaces, and no more of a line than any window shows.
+priv fn compare_cut(line: str) -> str {
+    let text: view str = line[0..line.floor_char_boundary(400)]
+    text.to_owned().replace("\t", "    ")
+}

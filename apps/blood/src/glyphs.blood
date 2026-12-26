@@ -1,0 +1,62 @@
+namespace forge
+
+const GLYPH_GRID: f32 = 16.0
+const GLYPH_STROKE: f32 = 1.5
+
+/// Where a glyph's strokes and filled corners sit in the generated tables.
+@derive(Copy)
+pub struct GlyphAt { pub stroke: u64, pub strokes: u64, pub corner: u64, pub corners: u64 }
+
+/// Forge's own glyph, `size` points square, in one ink.
+pub fn glyph(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
+    glyph_drawn(mut v, key, g, size, ink, .Still)
+}
+
+/// The open ring of work under way, turning.
+pub fn spinner(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let mid = ui.canvas.Pt.new(size / 2.0, size / 2.0)
+        c.arc(mid, size * 5.5 / GLYPH_GRID, 0.0, 4.712, ui.canvas.StrokeStyle {
+            width: GLYPH_STROKE * size / GLYPH_GRID, ink, caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.28 }
+        })
+    }
+}
+
+priv fn glyph_drawn(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color, drift: ui.canvas.Drift) {
+    let at = g.at()
+    let k = size / GLYPH_GRID
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: GLYPH_STROKE * k, ink, caps: ui.CAP_ROUND, drift }
+        for i in at.stroke..at.stroke + at.strokes {
+            let p = i * 6
+            let from = ui.canvas.Pt.new(GLYPH_STROKES[p] * k, GLYPH_STROKES[p + 1] * k)
+            let ctrl = ui.canvas.Pt.new(GLYPH_STROKES[p + 2] * k, GLYPH_STROKES[p + 3] * k)
+            let to = ui.canvas.Pt.new(GLYPH_STROKES[p + 4] * k, GLYPH_STROKES[p + 5] * k)
+            if ui.canvas.Pt.dist(ctrl, ui.canvas.Pt.mid(from, to)) < 0.01 { c.line(from, to, st) } else { c.quad_bezier(from, ctrl, to, st) }
+        }
+        let j: u64 = 0
+        while j < at.corners {
+            let p = (at.corner + j) * 2
+            let a = ui.canvas.Pt.new(GLYPH_CORNERS[p] * k, GLYPH_CORNERS[p + 1] * k)
+            let b = ui.canvas.Pt.new(GLYPH_CORNERS[p + 2] * k, GLYPH_CORNERS[p + 3] * k)
+            let d = ui.canvas.Pt.new(GLYPH_CORNERS[p + 4] * k, GLYPH_CORNERS[p + 5] * k)
+            c.tri_solid(a, b, d, ink, 0)
+            j += 3
+        }
+    }
+}
+
+/// A provider's own mark, or the generic agent for one without.
+pub fn provider_glyph(id: str) -> Glyph {
+    match id { "claude" => .Claude, "cursor" => .Cursor, "opencode" => .Opencode, _ => .Agent }
+}
+
+pub fn session_glyph(x: Session, active: bool) -> Glyph {
+    if !active {
+        if x.live() && x.activity == .Waiting { return .NeedsYou }
+        if x.live() && (x.activity == .Working || x.activity == .Starting) { return .Loader }
+        if x.kind == .Agent && !x.live() { return .Done }
+    }
+    if x.provider.len() > 0 { return provider_glyph(x.provider) }
+    match x.kind { .Agent => .Agent, .Editor => .Code, _ => .Terminal }
+}

@@ -1,0 +1,61 @@
+namespace forge
+
+priv fn found(pattern: str, text: str, case: bool, word: bool, regexp: bool) -> Vec<FindHit> {
+    let f = Find { open: true, pattern: pattern.clone(), case, word, regex: regexp }
+    f.search(TextBuf.new(text, CodeLex.plain()).rows)
+    assert f.error == ""
+    f.hits
+}
+
+priv fn hit(line: u64, from: u64, to: u64) -> FindHit { FindHit { line, from, to } }
+
+test "a literal is a literal, and each toggle narrows or widens it" {
+    let text = "a.b A.B axb\ncat concat Cat\né1 é22"
+    assert found("a.b", text, false, false, false) == [hit(0, 0, 3), hit(0, 4, 7)]
+    assert found("a.b", text, true, false, false) == [hit(0, 0, 3)]
+    assert found("a.b", text, true, false, true) == [hit(0, 0, 3), hit(0, 8, 11)]
+    assert found("cat", text, false, true, false) == [hit(1, 0, 3), hit(1, 11, 14)]
+    assert found("é[0-9]+$", text, false, false, true) == [hit(2, 4, 8)]
+    assert found("é", text, false, false, false).len() == 2
+}
+
+test "an expression that cannot be read says why and finds nothing" {
+    let f = Find { open: true, pattern: "(", regex: true }
+    f.search(TextBuf.new("(", CodeLex.plain()).rows)
+    assert f.error.len() > 0 && f.hits.len() == 0 && f.counter(0) == f.error
+}
+
+priv fn find_says(s: App) -> str { s.files.find.counter(s.files.find.index(s.files.buffers[0].text)) }
+
+test "find walks the matches, wraps, and follows edits" {
+    let s = editing("a.rs", "one two one\none\n")
+    does(mut s, .Find)
+    does(mut s, .FindFor("one"))
+    assert find_says(s) == "1 of 3"
+    does(mut s, .FindStep(true))
+    does(mut s, .FindStep(true))
+    assert find_says(s) == "3 of 3"
+    does(mut s, .FindStep(true))
+    assert find_says(s) == "1 of 3"
+    does(mut s, .FindStep(false))
+    assert find_says(s) == "3 of 3" && s.files.buffers[0].text.caret == CodePos { line: 1, col: 3 }
+    does(mut s, .Type("x"))
+    assert find_says(s) == "2 results"
+    does(mut s, .FindFor("zzz"))
+    assert find_says(s) == "No results"
+}
+
+test "command F takes the keyboard to the field and escape gives it back" {
+    let s = editing("a.rs", "one\n")
+    let w = window(s)
+    let cmd = ui.Mods { cmd: true }
+    press(mut w, mut s, .Char { ch: 'f' }, cmd)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.files.find.open && w.focused() == find_field()
+    w.input_with(mut s, ui.Input.Commit { text: "on" }, draw, on_msg)
+    assert s.files.find.pattern == "on" && body(s) == "one\n"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    press(mut w, mut s, .Escape, ui.Mods {})
+    assert !s.files.find.open && w.focused() == code_node()
+}
