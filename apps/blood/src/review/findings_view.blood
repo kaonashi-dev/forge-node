@@ -1,0 +1,224 @@
+namespace forge
+
+/// Below this the detail's buttons take two lines.
+const DETAIL_WIDE: f32 = 460.0
+/// The margins of a document, so that what is around one lines up with its text.
+const DETAIL_PAD: f32 = DOC_PAD
+
+/// The findings list, which hears the keys.
+pub fn findings_id() -> ui.Id { ui.key("root").child("body").child("centre").child("review").child("findings").child("side").child("strip") }
+
+/// The list gives way in a narrow window, so the finding stays readable.
+pub fn App.findings_w(s: App) -> f32 { std.f32.min(std.f32.max(s.centre_w() * 0.36, 180.0), 300.0) }
+
+pub fn App.draw_findings(s: App, mut v: ui.View<Msg>, at: u64) {
+    let t: view Theme = s.theme
+    let r = s.review.reports[at]
+    s.draw_fix_bar(mut v)
+    v.row("findings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(s.findings_w()), h: .Fill }) { mut v =>
+            s.draw_filters(mut v, r)
+            if s.review.list.order.is_empty() { empty_note(mut v, "none", s.review.list.why_empty(r), if r.findings.is_empty() && s.unchecked() > 0 { "${unchecked_words(s.unchecked())}, so this is not a clean result." } else { "" }, t) }
+            s.draw_finding_list(mut v, r)
+            v.row("hint", ui.Box { w: .Fill, h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+                v.text("t", elide(mut v, "j / k move · o open · d false positive", ui.Font.sized(TEXT_SMALL, FACE), s.findings_w() - SPACE_5 * 2.0), v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            }
+        }
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
+        match s.chosen_finding() {
+            .Some((_, ix)) => s.draw_finding(mut v, r, ix)
+            .None => v.spacer("empty", .Fill, .Fill)
+        }
+    }
+}
+
+priv fn App.unchecked(s: App) -> u64 { match s.review.shown { .Some(ix) => s.review.runs[ix].coverage.unverified, .None => 0 } }
+
+priv fn App.draw_filters(s: App, mut v: ui.View<Msg>, r: Report) {
+    let t: view Theme = s.theme
+    let l: view FindingList = s.review.list
+    v.col("filters", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets.all(SPACE_4) }) { mut v =>
+        review_segments(mut v, "which", [("Open ${l.open}", l.filter == .Open), ("False positive ${l.dismissed}", l.filter == .Dismissed)], t) { ix => .Finding(.Filter(if ix == 0 { .Open } else { .Dismissed })) }
+        v.row("how", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+            kit_button(mut v, "by", if l.by_file { "By file" } else { "By severity" }, .Muted, .Small, true, t, .Review(.Finding(.ByFile)))
+            if r.compared { kit_button(mut v, "new", "Only new", if l.only_fresh { .Outline } else { .Muted }, .Small, true, t, .Review(.Finding(.OnlyFresh))) }
+        }
+    }
+}
+
+priv fn App.draw_finding_list(s: App, mut v: ui.View<Msg>, r: Report) {
+    let l: view FindingList = s.review.list
+    let at = l.strip.window(l.tops, s.win_h)
+    let now = l.current()
+    v.col("strip", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v => for i in at.first..at.end { s.draw_finding_row(mut v, r, i, now) } }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Review(.Finding(.Wheel { dy, tall: e.rect.h })))
+        .Key { key, .. } => if e.mods != (ui.Mods {}) { .Pass } else if key == .Down { finding_key("j") } else if key == .Up { finding_key("k") } else if key == .Enter { finding_key("o") } else { .Pass }
+        .Text { text } => finding_key(text)
+        _ => .Pass
+    } }
+}
+
+priv fn finding_key(text: view str) -> ui.Reply<Msg> {
+    match text {
+        "j" => .Send(.Review(.Finding(.Step(true))))
+        "k" => .Send(.Review(.Finding(.Step(false))))
+        "o" => .Send(.Review(.Finding(.Open)))
+        "d" => .Send(.Review(.Finding(.Dismiss)))
+        _ => .Pass
+    }
+}
+
+priv fn App.draw_finding_row(s: App, mut v: ui.View<Msg>, r: Report, i: u64, now: Option<u64>) {
+    let t: view Theme = s.theme
+    let small = ui.Font.sized(TEXT_SMALL, FACE)
+    match s.review.list.rows[i] {
+        .Head { title, count, severity } => v.row_at("h", i, ui.Box { w: .Fill, h: .Fixed(FINDING_HEAD_H), align: .End, gap: SPACE_3, pad: ui.Insets.xy(SPACE_5, SPACE_2) }) { mut v =>
+            let ink = match severity { .Some(x) => x.ink(t), .None => t.muted }
+            v.text("t", elide(mut v, title, ui.Font.sized(TEXT_SMALL, FACE_MEDIUM), s.findings_w() - 60.0), v.style(type_style(TEXT_SMALL, FACE_MEDIUM, ink)))
+            v.text("n", "($count)", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        }
+        .Finding { ix, place, title: name } => {
+            let f = r.findings[ix]
+            let on = now == .Some(f.id)
+            let st = v.style(ui.Style { radius: RADIUS_MD, bg: if on { .Some(chosen(t, t.bg)) } else { .None }, hover_bg: .Some(if on { chosen(t, t.bg) } else { t.hover }) })
+            v.row_at("f", i, ui.Box { w: .Fill, h: .Fixed(FINDING_ROW_H), pad: ui.Insets.xy(SPACE_3, 0.0) }) { mut v =>
+                v.col("in", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 1.0, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+                    let title = ui.Font.sized(TEXT_UI, if on { FACE_MEDIUM } else { FACE })
+                    let room = s.findings_w() - SPACE_3 * 4.0
+                    v.text("t", elide(mut v, name, title, room), v.style(ui.Style { font: title, color: .Some(if f.stands() { t.text } else { t.muted }) }))
+                    v.row("b", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+                        v.text("s", f.severity.label(), v.style(type_style(TEXT_SMALL, FACE_MEDIUM, f.severity.ink(t))))
+                        let tail = if f.decision is .Some(d) { d.label() } else if f.fresh && r.compared { "New" } else { "" }
+                        v.text("p", elide_head(mut v, place, small, room - 40.0 - v.measure_text(tail, small)), v.style(ui.Style { font: small, color: .Some(t.subtle) }))
+                        v.space()
+                        if !tail.is_empty() { v.text("d", tail, v.style(ui.Style { font: small, color: .Some(if f.decision is .Some(_) { t.muted } else { t.info.text }) })) }
+                    }
+                }
+                v.on_click(.Review(.Finding(.Choose(f.id))))
+            }
+        }
+        .Resolved(n) => {
+            v.row_at("r", i, ui.Box { w: .Fill, h: .Fixed(FINDING_HEAD_H), align: .End, gap: SPACE_3, pad: ui.Insets.xy(SPACE_5, SPACE_2) }) { mut v =>
+                v.text("t", "Resolved ($n)", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.success.text)))
+                glyph(mut v, "g", if s.review.list.show_resolved { .ChevronDown } else { .ChevronRight }, ICON_BUTTON, t.muted)
+            }
+            v.on_click(.Review(.Finding(.ShowResolved)))
+        }
+        .Gone(title) => v.row_at("g", i, ui.Box { w: .Fill, h: .Fixed(GONE_ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+            v.text("t", elide(mut v, title, small, s.findings_w() - SPACE_5 * 2.0), v.style(ui.Style { font: small, color: .Some(t.muted) }))
+        }
+    }
+}
+
+pub fn Decision.label(d: Decision) -> str { match d { .Fix => "Fix", .Accepted => "Accepted risk", .FalsePositive => "False positive" } }
+
+priv fn inset(mut v: ui.View<Msg>, key: str, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap, pad: ui.Insets.xy(DETAIL_PAD, 0.0) }) { mut v => body(mut v) }
+}
+
+priv fn finding_part(mut v: ui.View<Msg>, key: str, title: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+        inset(mut v, "h", 0.0) { mut v => v.text("t", title, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle))) }
+        body(mut v)
+    }
+}
+
+priv fn App.draw_finding(s: App, mut v: ui.View<Msg>, r: Report, ix: u64) {
+    let t: view Theme = s.theme
+    let f = r.findings[ix]
+    let x: view FindingText = s.review.text
+    let order: view Vec<u64> = s.review.list.order
+    let place = order.find_index({ x => x == f.id }) ?? 0
+    v.scroll("detail-${f.id}", ui.Box { w: .Fill, h: .Fill, gap: SPACE_6, pad: ui.Insets.xy(0.0, DETAIL_PAD) }) { mut v =>
+        inset(mut v, "head", SPACE_6) { mut v =>
+            v.row("chips", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+                let tone: ToneKind = match f.severity { .P0 => .Danger, .P1 => .Warning, _ => .Neutral }
+                chip(mut v, "sev", "${f.severity.label()} · ${f.severity.meaning()}", tone, t)
+                if r.compared { chip(mut v, "age", if f.fresh { "New" } else { "Persisting" }, if f.fresh { .Info } else { .Neutral }, t) }
+                if f.decision is .Some(d) { chip(mut v, "said", d.label(), .Accent, t) }
+                v.space()
+                v.text("nth", "${place + 1} of ${order.len()}", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            }
+            v.text_box("title", x.title, .Fill, .Hug, v.style(type_style(17.0, FACE_SEMIBOLD, t.text_strong)))
+            let facts = f.category.clone()
+            if !f.rule.is_empty() { facts.push(" · rule: ${f.rule}") }
+            if !f.hypothesis.is_empty() { facts.push(" · ${f.hypothesis}") }
+            facts.push(" · ${(f.confidence * 100.0).round().to_u64()}% sure")
+            v.text_box("facts", facts, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+        }
+        s.draw_doc_text(mut v, "body", x.body)
+        if !f.reason.is_empty() { finding_part(mut v, "reason", "Why it is a false positive", t) { mut v => inset(mut v, "in", 0.0) { mut v => rail_text(mut v, "t", f.reason, TEXT_UI, t.text) } } }
+        if f.trigger is .Some(how) { finding_part(mut v, "trigger", if how.kind.is_empty() { "Trigger" } else { "Trigger · ${how.kind}" }, t) { mut v => s.draw_doc_text(mut v, "t", x.trigger) } }
+        finding_part(mut v, "where", "Where", t) { mut v =>
+            inset(mut v, "in", SPACE_3) { mut v =>
+                v.row("at", ui.Box { w: .Hug, h: .Hug, gap: SPACE_3, align: .Center, style: v.style(ui.Style { radius: RADIUS_SM, hover_bg: .Some(t.hover) }) }) { mut v =>
+                    v.text("p", f.place(), v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.accent.text)))
+                    glyph(mut v, "g", .ExternalLink, ICON_SMALL, t.muted)
+                }
+                v.on_click(.Review(.Finding(.Open)))
+                s.draw_snippet(mut v, f)
+            }
+        }
+        if !f.suggestion.is_empty() {
+            finding_part(mut v, "fix", "Suggested fix", t) { mut v =>
+                if x.fix is .Some(d) { s.draw_doc_text(mut v, "t", d) } else { inset(mut v, "in", 0.0) { mut v => code_card(mut v, "c", f.suggestion, t) } }
+            }
+        }
+        inset(mut v, "do", SPACE_6) { mut v => s.draw_finding_actions(mut v, f) }
+    }
+}
+
+pub fn code_card(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.editor), radius: RADIUS_MD, border_w: 1.0, border: .Some(t.border), clip_children: true })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(SPACE_4), style: st }) { mut v => v.text_box("t", text.trim_end(), .Fill, .Hug, v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.ed_text))) }
+}
+
+/// The reviewed lines around the finding, or the reviewer's own quote when they are not in the diff.
+priv fn App.draw_snippet(s: App, mut v: ui.View<Msg>, f: Finding) {
+    let t: view Theme = s.theme
+    let lines: view Vec<SnippetLine> = s.review.diff.snippet
+    if lines.is_empty() {
+        if !f.evidence.is_empty() { code_card(mut v, "quote", f.evidence, t) }
+        if !s.review.diff.error.is_empty() { rail_text(mut v, "why", "The reviewed diff could not be read: ${s.review.diff.error}", TEXT_SMALL, t.warning.text) }
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(t.editor), radius: RADIUS_MD, border_w: 1.0, border: .Some(t.border), clip_children: true })
+    let mono = v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.ed_text))
+    let faint = v.style(ui.Style { font: ui.Font { align: .Right, ..ui.Font.sized(TEXT_XSMALL, ui.FACE_MONO) }, color: .Some(t.subtle) })
+    v.col("code", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, SPACE_2), style: st }) { mut v =>
+        for i in 0..lines.len() {
+            let x = lines[i]
+            let mark: Option<ui.Color> = if x.marked { .Some(t.warning.soft) } else if x.added { .Some(ui.Color.mix_srgb(t.editor, t.git_added, 0.12)) } else { .None }
+            v.row_at("l", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4, pad: ui.Insets.xy(SPACE_4, 1.0), style: v.style(ui.Style { bg: mark }) }) { mut v =>
+                v.row("n", ui.Box { w: .Fixed(36.0), h: .Hug, justify: .End }) { mut v => v.text("t", "${x.number}", faint) }
+                v.text_box("c", x.text, .Fill, .Hug, mono)
+            }
+        }
+    }
+    kit_button(mut v, "all", "Show in the diff", .Muted, .Small, true, t, .Review(.Finding(.InDiff)))
+}
+
+priv fn finding_action(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move m: FindingMsg) {
+    kit_button(mut v, key, label, if on { .Contrast } else { .Outline }, .Regular, true, t, .Review(.Finding(move m)))
+}
+
+priv fn App.draw_finding_actions(s: App, mut v: ui.View<Msg>, f: Finding) {
+    let t: view Theme = s.theme
+    let own = s.review.lane == .Changes
+    let wide = s.centre_w() - s.findings_w() >= DETAIL_WIDE
+    v.row("act", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, align: .Center }) { mut v =>
+        if own { finding_action(mut v, "fix", if f.decision == .Some(.Fix) { "Undo fix" } else { "Fix" }, false, t, .Decide(.Fix)) } else { finding_action(mut v, "note", "Copy note for author", false, t, .CopyNote) }
+        finding_action(mut v, "accept", if f.decision == .Some(.Accepted) { "Undo accept risk" } else { "Accept risk" }, false, t, .Decide(.Accepted))
+        finding_action(mut v, "false", if f.stands() { "False positive…" } else { "Undo false positive" }, false, t, .Explain)
+        if wide { v.space(); draw_reaction(mut v, f, t) }
+    }
+    if !wide { v.row("react", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v => draw_reaction(mut v, f, t) } }
+}
+
+priv fn draw_reaction(mut v: ui.View<Msg>, f: Finding, t: Theme) {
+    finding_action(mut v, "up", "Helpful", f.reaction == .Some(.Up), t, .React(.Up))
+    finding_action(mut v, "down", "Not helpful", f.reaction == .Some(.Down), t, .React(.Down))
+}

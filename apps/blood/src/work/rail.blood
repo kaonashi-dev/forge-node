@@ -1,0 +1,159 @@
+namespace forge
+
+const RAIL_TITLE_H: f32 = 12.0
+const WORK_BUTTON_H: f32 = 20.0
+const SEARCH_ICON_PAD: f32 = SPACE_4 + ICON_BUTTON + SPACE_3
+
+pub fn one_line(text: str) -> str {
+    let trimmed = text.trim()
+    let end = (try trimmed.find("\n")).ok() ?? trimmed.len()
+    let cut: view str = trimmed[0..end]
+    cut.to_owned()
+}
+
+/// Lowercase words of a filter; a row must contain every one, in any order.
+pub fn filter_words(filter: str) -> Vec<str> {
+    let words = std.text.lower(filter).split(" ")
+    words.retain { w => w.len() > 0 }
+    words
+}
+
+pub fn has_words(haystack: str, words: Vec<str>) -> bool { !words.any({ w => !haystack.contains(w) }) }
+
+/// A windowed list that owns its scroll: only the rows in view become nodes.
+@inline
+pub fn App.rail_list(s: App, mut v: ui.View<Msg>, rail: Rail, strip: Strip, tops: Vec<f32>, row: |mut ui.View<Msg>, u64| -> ()) {
+    let at = strip.window(tops, s.win_h)
+    v.col("strip", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in at.first..at.end { row(mut v, i) }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => s.sidebar_wheel(e, .Some(.Work(.Scroll(rail, dy, e.rect.h))))
+            _ => .Pass
+        }
+    }
+}
+
+/// A rail's name, in small type's own line box so what follows starts where it does in the Rust client.
+pub fn rail_title(mut v: ui.View<Msg>, name: str, t: Theme) {
+    v.row("title", ui.Box { h: .Fixed(RAIL_TITLE_H), align: .Center }) { mut v => v.text("t", name, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text))) }
+}
+
+/// One tab of a page in the centre.
+pub fn page_tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: if on { .Some(chosen(t, t.bg)) } else { .None }, hover_bg: .Some(if on { chosen(t, t.bg) } else { t.hover }) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(SIDEBAR_GAP, 0.0), style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_SMALL, if on { FACE_MEDIUM } else { FACE }, if on { t.text } else { t.muted })))
+    }
+    v.on_click(move msg)
+}
+
+/// The mark of a choice of which exactly one is on.
+pub fn radio_ring(mut v: ui.View<Msg>, on: bool, t: Theme) {
+    let ring = v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.accent.solid } else { t.bg }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(t.border_strong) })
+    v.row("m", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: ring }) { mut v => if on { dot(mut v, "d", t.accent.fg) } }
+}
+
+/// A sentence that wraps to its column.
+pub fn rail_text(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: ui.Color) {
+    v.text_box(key, text, .Fill, .Hug, v.style(type_style(size, FACE, ink)))
+}
+
+pub fn rail_heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    v.text_box(key, text, .Fill, .Hug, v.style(type_style(TEXT_BODY, FACE_MEDIUM, t.text_strong)))
+}
+
+/// The fill of what is selected over an opaque ground. The window blends in linear light, where the
+/// theme's translucent white would come out far brighter than in the Rust client.
+pub fn chosen(t: Theme, ground: ui.Color) -> ui.Color { ground.over_srgb(t.select, t.select.a) }
+
+@derive(Copy, Eq)
+pub enum WorkButton { Outline, Ghost, GhostMuted, Danger }
+
+pub fn work_button(mut v: ui.View<Msg>, key: str, label: str, kind: WorkButton, enabled: bool, t: Theme, move msg: WorkMsg) {
+    work_button_at(mut v, key, label, kind, enabled, WORK_BUTTON_H, t, move msg)
+}
+
+pub fn work_button_at(mut v: ui.View<Msg>, key: str, label: str, kind: WorkButton, enabled: bool, height: f32, t: Theme, move msg: WorkMsg) {
+    let tall = height > WORK_BUTTON_H
+    let ink = match kind { .Outline | .Ghost => t.text, .GhostMuted => t.muted, .Danger => t.danger.text }
+    let st = v.style(ui.Style {
+        radius: if tall { RADIUS_MD } else { RADIUS_SM }, opacity: if enabled { 1.0 } else { 0.5 }
+        bg: if kind == .Danger { .Some(t.surface) } else { .None }
+        hover_bg: if enabled { .Some(t.hover) } else { .None }, pressed_bg: if enabled { .Some(t.pressed) } else { .None }
+        border_w: if kind == .Outline { 1.0 } else { 0.0 }, border: .Some(t.border)
+    })
+    let pad = ui.Insets.xy(if tall { SPACE_5 } else { SIDEBAR_GAP }, 0.0)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(height), align: .Center, justify: .Center, pad, style: st }) { mut v =>
+        let face = if kind == .GhostMuted { FACE } else { FACE_MEDIUM }
+        v.text("t", label, v.style(type_style(if tall { TEXT_UI } else { TEXT_SMALL }, face, ink)))
+    }
+    // A disabled button still takes the press, or the row under it would.
+    v.on_click(if enabled { .Work(move msg) } else { .Nop })
+}
+
+/// Equal segments on one track; `pick` names the message of each.
+pub fn work_segments(mut v: ui.View<Msg>, key: str, labels: [str], on: u64, t: Theme, pick: |u64| -> WorkMsg) {
+    let font = ui.Font.sized(TEXT_UI, FACE)
+    let track = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.float), border_w: 0.5, border: .Some(t.border_hi) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(CONTROL), style: track }) { mut v =>
+        v.row("under", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let pill = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.bg), border_w: 0.5, border: .Some(t.border_strong), animate: true, transition: .Curve(ui.motion.SNAP.enter) })
+            for i in 0..labels.len { if i == on { v.rect("pill", ui.Box { w: .Fill, h: .Fill, style: pill }) } else { v.spacer("off$i", .Fill, .Fill) } }
+        }
+        v.row("over", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..labels.len {
+            let mine = i == on
+            let st = v.style(ui.Style {
+                radius: RADIUS_MD, hover_bg: if mine { .None } else { .Some(t.hover) }
+            })
+            v.row_at("s", i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+                v.text("t", labels[i], v.style(ui.Style { font, color: .Some(if mine { t.text } else { t.muted }) }))
+            }
+            v.on_click(.Work(pick(i)))
+        }
+        }
+    }
+}
+
+/// A one-line filter. `icon` also gives it a button that clears it.
+pub fn work_search(mut v: ui.View<Msg>, key: str, hint: str, value: str, icon: bool, t: Theme, send: fn(str) -> WorkMsg) {
+    let empty = value.len() == 0
+    let pad = ui.Insets { left: if icon { SEARCH_ICON_PAD } else { SPACE_4 }, right: if icon { CONTROL } else { SPACE_4 }, top: 0.0, bottom: 0.0 }
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(CONTROL) }) { mut v =>
+        let st = v.style(ui.Style {
+            pad, radius: RADIUS_MD, bg: .Some(t.bg), hover_bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_hi)
+            pressed_border: .Some(t.focus_ring), caret_ink: .Some(t.text), color: .Some(if empty { t.subtle } else { t.text })
+        })
+        v.field("q", hint, value, ui.FieldSpec { h: .Fixed(CONTROL), font: .Some(ui.Font.sized(TEXT_UI, FACE)), style: st }) { move text => .Work(send(text)) }
+        if icon {
+            v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: SPACE_4, right: SPACE_2, top: 0.0, bottom: 0.0 } }) { mut v =>
+                glyph(mut v, "i", .Search, ICON_BUTTON, t.muted)
+                v.space()
+                mini_button(mut v, "x", .Close, t, .Work(send("")))
+            }
+        }
+    }
+}
+
+/// Paragraphs, headings and code of a Markdown text.
+pub fn draw_blocks(mut v: ui.View<Msg>, blocks: Vec<Block>, t: Theme) {
+    let prose = v.style(type_style(TEXT_UI, FACE, t.text))
+    let heading = v.style(type_style(TEXT_BODY, FACE_SEMIBOLD, t.text_strong))
+    let code = v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.ed_text))
+    let card = v.style(ui.Style { bg: .Some(t.editor), radius: RADIUS_MD, border_w: 1.0, border: .Some(t.border), clip_children: true })
+    for i in 0..blocks.len() {
+        v.row_at("b", i, ui.Box { w: .Fill }) { mut v =>
+            match blocks[i].kind {
+                .Prose => v.text_box("p", blocks[i].text, .Fill, .Hug, prose)
+                .Heading => v.text_box("h", blocks[i].text, .Fill, .Hug, heading)
+                .Code => v.col("c", ui.Box { w: .Fill, pad: ui.Insets.xy(SPACE_5, SPACE_4), style: card }) { mut v =>
+                    v.text_box("t", blocks[i].text, .Fill, .Hug, code)
+                }
+            }
+        }
+    }
+}

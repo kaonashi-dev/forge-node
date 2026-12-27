@@ -1,0 +1,466 @@
+namespace forge
+
+const SPEC_RAIL_MOST: f32 = 360.0
+const SPEC_RAIL_LEAST: f32 = 240.0
+/// The widest a document is set, as in the Rust client.
+const SPEC_READ_W: f32 = 880.0
+pub const SPEC_TABS_H: f32 = CONTROL + SPACE_4
+pub const SPEC_BAR_PAD: f32 = SPACE_5
+pub const REASON_ROWS: u64 = 3
+pub const REASON_H: f32 = AREA_LINE_H * 3.0 + AREA_PAD * 2.0
+/// The text, a gap, and the buttons under it.
+pub const SPEC_BAR_H: f32 = SPEC_BAR_PAD * 2.0 + REASON_H + SPACE_4 + 24.0
+const SPEC_STEP: f32 = 40.0
+
+/// What the centre of a run shows. `Document` is the spec, or what a draft-only run writes.
+@derive(Copy, Eq, Show)
+pub enum SpecTab { Document, Research, Plan, Result, Report, Exit, Progress }
+
+@derive(Copy, Eq, Show)
+pub enum SpecSwitch { ForgeReview, SessionPerStage, ChecksOffline, SaveGate }
+
+pub enum SpecMsg {
+    /// The list of runs.
+    Runs
+    Open(Id)
+    ScrollRuns(f32)
+    Tab(SpecTab)
+    Scroll(f32)
+    /// A press on the document, from its pane's corner.
+    Press { x: f32, y: f32 }
+    Round(u64)
+    Reason(AreaMsg)
+    Worktree(bool)
+    Branch(str)
+    Delivery(Delivery)
+    Rounds(u64)
+    Switch(SpecSwitch)
+    /// A check only a person can run, by its words.
+    Manual(str)
+    After(AfterRun)
+    /// Puts Forge Review's findings in the next round's text.
+    UseFindings
+    Decide(SpecVerdict)
+    /// The answer to the question that approving with `DiscardWorktree` asks.
+    Discard(Id)
+    CopyDocument
+    /// Starts a run from this finished document.
+    RunDocument
+    Launch(LaunchMsg)
+    /// Opens the form: true for a document only.
+    Ask(bool)
+}
+
+/// What Forge ran in one round of one task.
+@derive(Copy, Eq, Show)
+pub struct CheckRound { pub task: u64, pub round: u64, pub passed: u64 = 0, pub failed: u64 = 0, pub unverified: u64 = 0 }
+
+pub struct SpecPage {
+    /// The list of runs covers the run, which keeps what was typed for it.
+    pub listing: bool = true
+    pub run: Option<Id> = .None
+    pub detail: Option<SpecDetail> = .None
+    pub load: Load = .Idle
+    pub error: str = ""
+    /// The tab a person picked; none follows the stage.
+    pub picked: Option<SpecTab> = .None
+    pub doc: Doc = Doc {}
+    pub top: f32 = 0.0
+    /// The documents have no search, so none of it is ever marked.
+    pub found: Find = Find {}
+    pub summary: DocSummary = DocSummary {}
+    pub criteria: Vec<CriterionRow> = []
+    pub rounds: Vec<CheckRound> = []
+    /// Which of `rounds` is open; none is the newest.
+    pub round: Option<u64> = .None
+    pub form: Option<GateForm> = .None
+    pub reason: TextArea
+    /// The decision in flight. A late answer to another is told apart by not being it.
+    pub deciding: Option<GateAsk> = .None
+    pub wrong: str = ""
+    /// The review whose findings were asked for.
+    pub asked_review: Option<Id> = .None
+    /// How many findings the last text left out.
+    pub left_out: u64 = 0
+    pub launch: Option<SpecLaunch> = .None
+    /// The runs that wait for a person, the longest waiting first.
+    pub waiting: Vec<u64> = []
+    pub lines: Vec<SpecLine> = []
+    pub tops: Vec<f32> = []
+    pub list_top: f32 = 0.0
+}
+
+pub fn SpecPage.new() -> SpecPage { SpecPage { reason: TextArea.new(0.0, REASON_ROWS) } }
+
+// ---- Geometry, shared by the layout of the text and by drawing
+
+pub fn App.spec_rail_w(s: App) -> f32 { std.num.clamp(s.file_box().w * 0.4, SPEC_RAIL_LEAST, SPEC_RAIL_MOST).round() }
+
+pub fn App.spec_doc_size(s: App) -> ui.Size {
+    let room = s.file_box()
+    let bar = if s.spec_run() is .Some(ix) && !s.store.spec_runs[ix].stage.closed() { SPEC_BAR_H } else { 0.0 }
+    ui.Size { w: std.f32.min(std.f32.max(room.w - s.spec_rail_w(), 0.0), SPEC_READ_W), h: std.f32.max(room.h - TITLE_H - SPEC_TABS_H - SPACE_4 - bar, 0.0) }
+}
+
+/// Follows the window, the sidebar and the bar.
+pub fn App.fit_spec(mut s: App) {
+    if s.center != .Spec { return }
+    s.spec.reason.widen(std.f32.max(s.file_box().w - SPEC_BAR_PAD * 2.0 - AREA_PAD * 2.0, 60.0))
+    let size = s.spec_doc_size()
+    if s.spec.doc.width != size.w { s.spec.doc.fit(size.w, s.files.preview.widths) }
+    s.spec_scroll(0.0)
+    s.scroll_runs(0.0)
+}
+
+pub fn App.spec_most(s: App) -> f32 { std.f32.max(height_of(s.spec.doc.tops) + DOC_PAD * 2.0 - s.spec_doc_size().h, 0.0) }
+
+priv fn App.spec_scroll(mut s: App, by: f32) { s.spec.top = std.num.clamp(s.spec.top + by, 0.0, s.spec_most()) }
+
+/// Measures the glyphs of the document, which only the window can, and lays it out with them.
+pub fn App.measure_spec(mut s: App, mut w: ui.Window) needs { ui.WindowHost } {
+    s.files.preview.widths.learn(mut w, s.spec.doc.lines)
+    s.spec.doc.fit(s.spec_doc_size().w, s.files.preview.widths)
+    s.spec_scroll(0.0)
+}
+
+// ---- Which run, and what of it
+
+/// The shown run's place in the store.
+pub fn App.spec_run(s: App) -> Option<u64> { match s.spec.run { .Some(id) => s.store.spec_run_ix(id), .None => .None } }
+
+pub fn SpecDetail.text(x: SpecDetail, tab: SpecTab) -> Option<str> {
+    match tab {
+        .Document => x.spec.clone()
+        .Research => x.research.clone()
+        .Plan => x.plan.clone()
+        .Report => x.report.clone()
+        .Exit => x.exit.clone()
+        .Result | .Progress => .None
+    }
+}
+
+/// The tabs that have something to show, or are about to.
+pub fn SpecDetail.tabs(x: SpecDetail) -> Vec<SpecTab> {
+    let out: Vec<SpecTab> = []
+    if x.exit is .Some(_) { out.push(.Exit) }
+    if x.spec is .Some(_) || x.exit is .None { out.push(.Document) }
+    if x.research is .Some(_) { out.push(.Research) }
+    if x.plan is .Some(_) { out.push(.Plan) }
+    if x.report is .Some(_) { out.push(.Result); out.push(.Report) }
+    out.push(.Progress)
+    out
+}
+
+/// What a person came to read at this stage.
+pub fn SpecDetail.home(x: SpecDetail) -> SpecTab {
+    match x.run.stage {
+        .SpecGate => .Document
+        .PlanGate => if x.plan is .Some(_) { .Plan } else { .Document }
+        .ResultGate => if x.report is .Some(_) { .Result } else { .Progress }
+        .Exited => if x.exit is .Some(_) { .Exit } else { .Progress }
+        .Done => if x.run.draft is .Some(_) { .Document } else if x.report is .Some(_) { .Result } else { .Progress }
+        _ => .Progress
+    }
+}
+
+pub fn App.spec_tab(s: App) -> SpecTab {
+    let .Some(x) = s.spec.detail else { return .Progress }
+    if s.spec.picked is .Some(tab) && x.tabs().contains(tab) { tab } else { x.home() }
+}
+
+pub fn App.open_spec(mut s: App, id: Id) {
+    s.center = .Spec
+    if s.spec.run != .Some(id) {
+        let kept = std.mem.replace(mut s.spec, SpecPage.new())
+        s.spec = SpecPage { listing: false, run: .Some(id), waiting: move kept.waiting, lines: move kept.lines, tops: move kept.tops, list_top: kept.list_top, ..SpecPage.new() }
+    }
+    s.spec.listing = false
+    s.seed_gate()
+    if s.spec_run() is .Some(ix) { s.follow_run(ix) }
+    s.read_spec()
+    s.fit_spec()
+}
+
+priv fn App.show_runs(mut s: App) {
+    s.center = .Spec
+    s.spec.listing = true
+    s.fit_spec()
+}
+
+priv fn App.read_spec(mut s: App) {
+    let .Some(run) = s.spec.run else { return }
+    s.spec.load = .Loading
+    s.spec.error = ""
+    s.send(.GetSpecRun { run })
+}
+
+/// Starts the gate's form over when the run moved to another stage; the typed text stays.
+priv fn App.seed_gate(mut s: App) {
+    let .Some(ix) = s.spec_run() else { return }
+    let stage = s.store.spec_runs[ix].stage
+    let seeded = match s.spec.form { .Some(f) => f.stage == stage, .None => false }
+    if seeded { return }
+    s.spec.form = .Some(GateForm.of(s.store.spec_runs[ix]))
+    s.spec.picked = .None
+    s.spec.left_out = 0
+}
+
+pub fn check_rounds(checks: Vec<SpecCheck>) -> Vec<CheckRound> {
+    let out: Vec<CheckRound> = []
+    for c in checks {
+        let at = match out.find_index({ x => x.task == c.task && x.round == c.round }) { .Some(i) => i, .None => { out.push(CheckRound { task: c.task, round: c.round }); out.len() - 1 } }
+        if c.passed() { out[at].passed += 1 } else if c.exit_code is .None && !c.timed_out { out[at].unverified += 1 } else { out[at].failed += 1 }
+    }
+    out
+}
+
+/// The document of the open tab, laid out again from its top.
+priv fn App.set_spec_doc(mut s: App) {
+    let text: Option<str> = match s.spec.detail { .Some(x) => x.text(s.spec_tab()), .None => .None }
+    s.spec.doc = if text is .Some(t) { Doc.parse(readable_spec(t)) } else { Doc {} }
+    s.spec.doc.fit(s.spec_doc_size().w, s.files.preview.widths)
+    s.ask_for(.MeasureDocs)
+}
+
+/// Gives the page the run as it is now. Its documents follow with the answer to `read_spec`.
+priv fn App.follow_run(mut s: App, ix: u64) {
+    let .Some(x) = std.mem.replace(mut s.spec.detail, .None) else { return }
+    let before = x.run.stage
+    x.run = s.store.spec_runs[ix].clone()
+    let moved = before != x.run.stage
+    s.spec.detail = .Some(move x)
+    if moved { s.spec.top = 0.0; s.set_spec_doc() }
+}
+
+/// After a snapshot or an event about a run.
+pub fn App.spec_store_changed(mut s: App) {
+    s.list_runs()
+    let .Some(ix) = s.spec_run() else { return }
+    s.seed_gate()
+    s.spec.rounds = check_rounds(s.store.spec_runs[ix].checks)
+    let known = match s.spec.detail { .Some(x) => x.run.stamp == s.store.spec_runs[ix].stamp, .None => false }
+    if !known && s.center == .Spec && !s.spec.listing { s.follow_run(ix); s.read_spec() }
+    s.fit_spec()
+}
+
+/// A new connection: reads are asked again, and a decision that was in flight may have been taken.
+pub fn App.spec_reconnected(mut s: App) {
+    if std.mem.replace(mut s.spec.deciding, .None) is .Some(_) { s.spec.wrong = "The connection dropped before the daemon answered" }
+    s.spec.asked_review = .None
+    s.spec.load = .Idle
+    s.spec_store_changed()
+    if s.center == .Spec && s.spec.load != .Loading { s.read_spec() }
+}
+
+// ---- Answers
+
+priv fn SpecPage.decides(p: SpecPage, ask: GateAsk) -> bool { match p.deciding { .Some(x) => x == ask, .None => false } }
+
+/// True when the answer was for this page.
+pub fn App.spec_reply(mut s: App, req: Req, d: msgpack.Doc, body: msgpack.Node) -> bool {
+    match req {
+        .GetSpecRun { run } => {
+            if s.spec.run != .Some(run) { return true }
+            let .Some(x) = decode_spec_detail(d, body) else { s.spec.load = .Failed; s.spec.error = "The daemon's answer had no run in it"; return true }
+            let shown = s.spec_tab()
+            let first = s.spec.detail is .None
+            s.spec.summary = doc_summary(x.run, x.spec ?? "")
+            s.spec.criteria = criteria_of(x.report ?? "")
+            s.spec.rounds = check_rounds(x.run.checks)
+            s.spec.detail = .Some(move x)
+            s.spec.load = .Ready
+            if first || s.spec_tab() != shown { s.spec.top = 0.0 }
+            s.set_spec_doc()
+            s.fit_spec()
+        }
+        .PassSpecGate(ask) => if s.spec.decides(ask) { s.spec.deciding = .None; s.spec.wrong = ""; s.spec.reason.set("") }
+        _ => return false
+    }
+    true
+}
+
+/// True when the page shows the failure itself.
+pub fn App.spec_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .GetSpecRun { run } => if s.spec.run == .Some(run) { s.spec.load = .Failed; s.spec.error = message.clone() }
+        .PassSpecGate(ask) => {
+            if !s.spec.decides(ask) { return false }
+            s.spec.deciding = .None
+            s.spec.wrong = message.clone()
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Puts the findings of the review that was asked for into the round's text, once the review is read.
+pub fn App.findings_read(mut s: App, review: Id) {
+    if s.spec.asked_review != .Some(review) { return }
+    s.spec.asked_review = .None
+    let (.Some(run), .Some(at)) = (s.review.run_ix(review), s.review.report_ix(review)) else { s.spec.wrong = "The daemon's answer had no review in it"; return }
+    if s.review.runs[run].running() { s.spec.wrong = "Forge Review is still running"; return }
+    if s.review.runs[run].state != .Completed { s.spec.wrong = "Forge Review did not finish, so it has no findings to send"; return }
+    if !s.review.reports[at].findings.any({ f => f.to_fix() }) { s.spec.wrong = "Forge Review found nothing to fix"; return }
+    let (text, left) = round_text(s.review.reports[at].findings)
+    s.spec.left_out = left
+    if text.is_empty() { s.spec.wrong = "No finding is short enough for one round's text"; return }
+    let typed = s.spec.reason.text.trim()
+    s.spec.reason.set(if typed.is_empty() { text } else { "$typed\n\n$text" })
+    if s.spec.form is .Some(_) { s.edit_gate { f => f.next = .AnotherRound } }
+}
+
+/// True when the refused read was this page's.
+pub fn App.findings_refused(mut s: App, review: Id, message: str) -> bool {
+    if s.spec.asked_review != .Some(review) { return false }
+    s.spec.asked_review = .None
+    s.spec.wrong = "The review could not be read: $message"
+    true
+}
+
+// ---- What a person does
+
+priv fn App.edit_gate(mut s: App, change: |mut GateForm| -> ()) {
+    let .Some(f) = std.mem.replace(mut s.spec.form, .None) else { return }
+    change(mut f)
+    s.spec.form = .Some(move f)
+    s.spec.wrong = ""
+}
+
+pub fn App.spec_update(mut s: App, move msg: SpecMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Runs => s.show_runs()
+        .Open(id) => s.open_spec(id)
+        .ScrollRuns(by) => s.scroll_runs(by)
+        .Tab(tab) => { s.spec.picked = .Some(tab); s.spec.top = 0.0; s.set_spec_doc() }
+        .Scroll(by) => s.spec_scroll(by)
+        .Press { x, y } => if s.spec.doc.link_at(x, y + s.spec.top) is .Some(link) { s.follow_spec_link(link, mut c) }
+        .Round(ix) => s.spec.round = .Some(ix)
+        .Reason(m) => match move s.spec.reason.update(move m) {
+            .Nothing => ()
+            .Changed => s.spec.wrong = ""
+            .Copy(text) | .Cut(text) => s.ask_for(.Copy(move text))
+            .Paste => s.ask_for(.Paste(.SpecReason))
+            .Submit => if s.spec_run() is .Some(ix) && s.store.spec_runs[ix].stage.at_gate() {
+                let another = match s.spec.form { .Some(f) => f.next == .AnotherRound, .None => false }
+                if s.store.spec_runs[ix].stage != .ResultGate { s.decide_spec(.Changes) } else if another { s.decide_spec(.Approve) }
+            }
+        }
+        .Worktree(on) => s.edit_gate { f => f.worktree = on }
+        .Branch(text) => s.edit_gate { f => f.branch = text.clone() }
+        .Delivery(to) => s.edit_gate { f => f.options.delivery = to }
+        .Rounds(n) => s.edit_gate { f => f.options.rounds = std.num.clamp(n, 1, ROUNDS_MOST) }
+        .Switch(which) => s.edit_gate { f => f.flip(which) }
+        .Manual(check) => s.edit_gate { f => if f.manual.contains(check) { f.manual.retain { m => m != check } } else { f.manual.push(check.clone()) } }
+        .After(next) => s.edit_gate { f => f.next = next }
+        .UseFindings => {
+            let .Some(ix) = s.spec_run() else { return }
+            if s.link != .Up { s.spec.wrong = "The daemon is offline"; return }
+            let review = s.store.spec_runs[ix].review
+            s.spec.asked_review = .Some(review)
+            s.spec.wrong = ""
+            s.send(.Review { run: review })
+        }
+        .Decide(verdict) => if verdict == .Approve && s.spec_discards() is .Some(run) {
+            s.prompt(Prompt {
+                title: "Discard the coder's worktree?"
+                body: "Forge deletes the worktree of ${s.store.spec_runs[run].name}, with every change that is only in it. This cannot be undone."
+                go: "Discard worktree", danger: true, act: .DiscardSpecRun(s.store.spec_runs[run].id)
+            }, mut c)
+        } else { s.decide_spec(verdict) }
+        .Discard(run) => if s.spec.run == .Some(run) && s.spec_discards() is .Some(_) { s.decide_spec(.Approve) } else { s.notify("The run moved on. Nothing was discarded.", true) }
+        .CopyDocument => if s.spec.detail is .Some(x) && x.text(s.spec_tab()) is .Some(text) { s.ask_for(.Copy(text)); s.notify("Copied as Markdown", false) }
+        .RunDocument => s.run_document(mut c)
+        .Launch(m) => s.launch_update(move m)
+        .Ask(draft) => s.ask_spec(draft, mut c)
+    }
+}
+
+pub fn GateForm.flip(mut f: GateForm, which: SpecSwitch) {
+    match which {
+        .ForgeReview => f.options.forge_review = !f.options.forge_review
+        .SessionPerStage => f.options.session_per_stage = !f.options.session_per_stage
+        .ChecksOffline => f.options.checks_offline = !f.options.checks_offline
+        .SaveGate => f.save_gate = !f.save_gate
+    }
+}
+
+/// The run on the page, when approving it now would delete its worktree.
+priv fn App.spec_discards(s: App) -> Option<u64> {
+    let .Some(ix) = s.spec_run() else { return .None }
+    let .Some(f) = s.spec.form else { return .None }
+    if s.store.spec_runs[ix].stage == .ResultGate && f.next == .DiscardWorktree { .Some(ix) } else { .None }
+}
+
+priv fn App.decide_spec(mut s: App, verdict: SpecVerdict) {
+    if s.spec.deciding is .Some(_) { return }
+    let .Some(ix) = s.spec_run() else { return }
+    let .Some(f) = s.spec.form else { return }
+    match move s.store.spec_runs[ix].decide(f, verdict, s.spec.reason.text, s.now) {
+        .Err(why) => s.spec.wrong = move why
+        .Ok(ask) => {
+            if s.link != .Up { s.spec.wrong = "The daemon is offline"; return }
+            s.spec.wrong = ""
+            s.spec.deciding = .Some(ask.clone())
+            s.send(.PassSpecGate(move ask))
+        }
+    }
+}
+
+/// A `#fragment` scrolls; the rest leads out of the page.
+priv fn App.follow_spec_link(mut s: App, link: str, mut c: ui.Cmds<Msg>) {
+    if link.starts_with("#") {
+        if s.spec.doc.heading_at(link[1..link.len()]) is .Some(at) { s.spec.top = s.spec.doc.tops[at]; s.spec_scroll(0.0) }
+        return
+    }
+    if s.spec_run() is .Some(ix) { s.follow_doc_link(s.store.spec_runs[ix].workspace, link, mut c) }
+}
+
+pub fn App.spec_doc_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let page = std.f32.max(s.spec_doc_size().h - SPEC_STEP, SPEC_STEP)
+    let by: Option<f32> = match e.kind {
+        .Key { key, .. } => match key {
+            .Up => .Some(0.0 - SPEC_STEP)
+            .Down => .Some(SPEC_STEP)
+            .PageUp => .Some(0.0 - page)
+            .PageDown => .Some(page)
+            .Space => .Some(if e.mods.shift { 0.0 - page } else { page })
+            .Home => .Some(0.0 - s.spec_most())
+            .End => .Some(s.spec_most())
+            _ => .None
+        }
+        .Wheel { dy, precise, .. } => .Some(if precise { dy } else { dy * SPEC_STEP })
+        .Down { button, .. } => return if button == .Left { .Send(.Spec(.Press { x: e.x, y: e.y })) } else { .Take }
+        _ => .None
+    }
+    match by { .Some(dy) => .Send(.Spec(.Scroll(dy))), .None => .Pass }
+}
+
+/// Steps for headless pictures: `runs`, `open 0`, `tab plan`, `reason …`, `approve`, `launch`, `draft adr`, `source …`, `start`.
+pub fn App.spec_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let verb = words[0..cut].clone()
+    let rest = words[std.num.min(cut + 1, words.len())..words.len()].clone()
+    let n = (try rest.parse_u64()).ok() ?? 0
+    match verb {
+        "runs" => s.show_runs()
+        "open" => {
+            let ix = s.store.spec_runs.len()
+            while ix > 0 { ix -= 1; if s.store.spec_runs[ix].name == rest { let id = s.store.spec_runs[ix].id; s.open_spec(id); return } }
+        }
+        "tab" => s.spec_update(.Tab(match rest { "research" => .Research, "plan" => .Plan, "result" => .Result, "report" => .Report, "exit" => .Exit, "progress" => .Progress, _ => .Document }), mut c)
+        "scroll" => s.spec_scroll(n.to_f32())
+        "round" => s.spec_update(.Round(n), mut c)
+        "reason" => s.spec.reason.set(rest)
+        "delivery" => s.spec_update(.Delivery(match rest { "commit" => .Commit, "pr" => .DraftPr, _ => .NoCommit }), mut c)
+        "next" => s.spec_update(.After(match rest { "pr" => .OpenDraftPr, "round" => .AnotherRound, "discard" => .DiscardWorktree, _ => .Finish }), mut c)
+        "manual" => if s.spec.detail is .Some(x) && n < x.manual.len() { s.spec_update(.Manual(x.manual[n].clone()), mut c) }
+        "approve" => s.spec_update(.Decide(.Approve), mut c)
+        "changes" => s.decide_spec(.Changes)
+        "reject" => s.decide_spec(.Reject)
+        "launch" => s.ask_spec(false, mut c)
+        "draft" => { s.ask_spec(true, mut c); if rest == "adr" { s.launch_update(.Form(.Adr)) } }
+        "source" => s.ask.area.set(rest)
+        "start" => s.submit_spec()
+        _ => ()
+    }
+}

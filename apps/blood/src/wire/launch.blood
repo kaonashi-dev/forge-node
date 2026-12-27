@@ -1,0 +1,33 @@
+namespace forge
+
+const INSTALLED: str = "/Applications/Forge Node.app/Contents/MacOS/forge-daemon"
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.kind == .File, .None => false }
+}
+
+/// The daemon to start: `$FORGE_DAEMON_BIN`, one beside this program, one on `$PATH`, or the
+/// installed app's. A checkout's own build is never guessed: it could migrate the everyday database.
+pub fn daemon_program() -> Option<str> needs { std.sys.Host } {
+    let named = std.sys.Env.var("FORGE_DAEMON_BIN") ?? ""
+    if !named.is_empty() { return if is_file(named) { .Some(move named) } else { .None } }
+    let own = beside("forge-daemon")
+    if is_file(own) { return .Some(move own) }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let found = std.path.join(dir, "forge-daemon")
+        if !dir.is_empty() && is_file(found) { return .Some(move found) }
+    }
+    if is_file(INSTALLED) { .Some(INSTALLED.clone()) } else { .None }
+}
+
+/// Starts `program run` on `socket`. The shell leaves it in a process group of its own and exits, so
+/// the daemon outlives this window, hears none of its signals and is never a zombie of it.
+pub fn launch_daemon(program: str, socket: str) -> bool needs { std.sys.Process } {
+    runs(["/bin/sh", "-c", "set -m; FORGE_SOCKET=\"$$1\" \"$$0\" run </dev/null >/dev/null 2>&1 &", program.clone(), socket.clone()])
+}
+
+/// Stops the daemon on `socket`, whatever protocol it speaks and whether or not it answers, and
+/// starts `program` in its place. The shell does both after this returns: a stop takes up to 15 s.
+pub fn restart_daemon(program: str, socket: str) -> bool needs { std.sys.Process } {
+    runs(["/bin/sh", "-c", "set -m; export FORGE_SOCKET=\"$$1\"; { \"$$0\" stop; exec \"$$0\" run; } </dev/null >/dev/null 2>&1 &", program.clone(), socket.clone()])
+}

@@ -1,0 +1,100 @@
+namespace forge
+
+pub const AREA_LINE_H: f32 = 17.5
+pub const AREA_PAD: f32 = SPACE_4
+
+/// A multi-line field `tall` points high, as wide as its container. Its text wraps at the area's
+/// own width, which the owner keeps in step.
+pub fn draw_area(mut v: ui.View<Msg>, key: str, a: TextArea, hint: str, tall: f32, t: Theme, to: (move AreaMsg) -> Msg) {
+    let font = ui.Font.sized(MESSAGE_PT, FACE)
+    let st = v.style(ui.Style {
+        radius: RADIUS_MD, bg: .Some(t.bg), clip_children: true
+        border_w: 1.0, border: .Some(if a.focused { t.focus_ring } else { t.border_hi })
+    })
+    let wide = a.width + AREA_PAD * 2.0
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed(tall), style: st }) { mut v =>
+        let (start, end) = a.selection()
+        for ix in a.top..std.num.min(a.top + a.rows + 1, a.lines.len()) {
+            let x = a.lines[ix]
+            let y = AREA_PAD + (ix - a.top).to_f32() * AREA_LINE_H
+            if end > start && start <= x.to && end >= x.from {
+                let lo = drawn_w(mut v, a, x.from, std.num.max(start, x.from), font)
+                let hi = drawn_w(mut v, a, x.from, std.num.min(end, x.to), font)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(AREA_PAD + lo, y, std.f32.max(hi - lo, 3.0), AREA_LINE_H), fill: t.term_selection() })
+            }
+            let line: view str = a.text[x.from..x.to]
+            let _ = v.paint_text(line, ui.PaintText { at: ui.Rect.new(AREA_PAD, y, wide, AREA_LINE_H), color: t.text, font })
+        }
+        if a.text.is_empty() && a.marked.is_empty() {
+            let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect.new(AREA_PAD, AREA_PAD, wide, AREA_LINE_H), color: t.subtle, font })
+        }
+        paint_caret(mut v, a, font, t)
+        v.spacer("hit", .Fill, .Fill)
+    }
+    v.on_input { move e => match a.input(move e) { .Say(m) => .Send(to(move m)), .Take => .Take, .Pass => .Pass } }
+}
+
+/// The host's own width of `text[from..to]`: kerning moves the caret off the table's advances.
+priv fn drawn_w(mut v: ui.View<Msg>, a: TextArea, from: u64, to: u64, font: ui.Font) -> f32 {
+    let cut: view str = a.text[from..to]
+    if cut.is_empty() { 0.0 } else { v.measure_text(cut.to_owned(), font) }
+}
+
+priv fn paint_caret(mut v: ui.View<Msg>, a: TextArea, font: ui.Font, t: Theme) {
+    let line = a.line_of(a.caret)
+    if !a.focused || line < a.top || line >= a.top + a.rows { return }
+    let x = AREA_PAD + drawn_w(mut v, a, a.lines[line].from, a.caret, font)
+    let y = AREA_PAD + (line - a.top).to_f32() * AREA_LINE_H
+    if !a.marked.is_empty() {
+        let wide = v.measure_text(a.marked, font)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + AREA_LINE_H - 2.0, wide, 1.0), fill: t.text })
+        let _ = v.paint_text(a.marked, ui.PaintText { at: ui.Rect.new(x, y, a.width, AREA_LINE_H), color: t.text, font })
+        x += wide
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 1.0, 1.0, AREA_LINE_H - 2.0), fill: t.text })
+}
+
+priv enum AreaReply { Say(AreaMsg), Take, Pass }
+
+priv fn TextArea.spot(a: TextArea, e: ui.InputEvent) -> (u64, f32) {
+    let line = ((e.y - AREA_PAD) / AREA_LINE_H).floor().to_i64() + a.top.to_i64()
+    (if line < 0 { 0 } else { line.to_u64() }, std.f32.max(e.x - AREA_PAD, 0.0))
+}
+
+priv fn TextArea.input(a: TextArea, move e: ui.InputEvent) -> AreaReply {
+    match e.kind {
+        .Key { key, .. } => area_key(key, e.mods)
+        .Text { text } => .Say(.Typed(text.clone()))
+        .Composing { text, .. } => .Say(.Composing(text.clone()))
+        .Down { button, clicks } => {
+            if button != .Left { return .Take }
+            let (line, x) = a.spot(e)
+            .Say(.Pressed { line, x, clicks })
+        }
+        .Move => {
+            if !a.dragging { return .Pass }
+            let (line, x) = a.spot(e)
+            .Say(.Dragged { line, x })
+        }
+        .Up { .. } | .Cancel => .Say(.Released)
+        .Wheel { dy, .. } => .Say(.Scrolled(dy))
+        .Focus => .Say(.Focused(true))
+        .Blur => .Say(.Focused(false))
+        _ => .Pass
+    }
+}
+
+/// A bare Return is a new line.
+priv fn area_key(key: ui.KeyIn, mods: ui.Mods) -> AreaReply {
+    match key {
+        .Enter => return .Say(if mods.cmd { .Submit } else { .Typed("\n") })
+        .Space => return .Say(.Typed(" "))
+        .Up => return .Say(.CaretLine { down: false, extend: mods.shift })
+        .Down => return .Say(.CaretLine { down: true, extend: mods.shift })
+        _ => ()
+    }
+    match ui.edit_key(key, mods) {
+        .Pass | .Undo | .Redo => .Pass
+        edit => .Say(.Edited(edit))
+    }
+}

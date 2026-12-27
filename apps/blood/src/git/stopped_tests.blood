@@ -1,0 +1,203 @@
+namespace forge
+
+priv fn regions_in(patch: str) -> Vec<Region> { regions_of(DiffDoc.read([DiffFile { path: "a.txt", patch: patch.clone() }])) }
+
+priv fn words_at(patch: str, lines: Vec<u32>) -> Vec<str> {
+    let d = DiffDoc.read([DiffFile { path: "a.txt", patch: patch.clone() }])
+    [line_text(d, ix.to_u64()) for ix in lines]
+}
+
+const TWO_WAY: str = "@@ -1,2 +1,7 @@\n top\n+<<<<<<< HEAD\n+mine\n+also mine\n+=======\n theirs\n+>>>>>>> 1a2b3c4 (Rename)\n"
+
+test "a conflict without a base names its line and splits its sides" {
+    let r = regions_in(TWO_WAY)
+    assert r.len() == 1 && r[0].line == 2 && r[0].complete
+    assert words_at(TWO_WAY, r[0].ours) == ["mine", "also mine"]
+    assert words_at(TWO_WAY, r[0].theirs) == ["theirs"]
+    assert r[0].base is .None
+}
+
+test "a diff3 conflict carries its base, and a separator inside theirs is text" {
+    let patch = "@@ -1 +1,9 @@\n+<<<<<<< HEAD\n+a\n+||||||| 111\n+base\n+=======\n+b\n+=======\n+>>>>>>> x\n end\n"
+    let r = regions_in(patch)
+    assert r.len() == 1
+    let .Some(base) = r[0].base else { assert false; return }
+    assert words_at(patch, base) == ["base"]
+    assert words_at(patch, r[0].theirs) == ["b", "======="]
+}
+
+test "a conflict the patch cuts through is not whole" {
+    let gap = "@@ -1 +1,3 @@\n+<<<<<<< HEAD\n+a\n one\n@@ -20,2 +22,3 @@\n+=======\n b\n+>>>>>>> x\n"
+    let r = regions_in(gap)
+    assert r.len() == 1 && !r[0].complete
+    let open = regions_in("@@ -1 +1,3 @@\n+<<<<<<< HEAD\n+a\n one\n")
+    assert open.len() == 1 && !open[0].complete
+}
+
+test "the indentation every line shares is left out, and a blank line has no say" {
+    let r = regions_in("@@ -0,0 +1,7 @@\n+<<<<<<< HEAD\n+    a\n+\n+=======\n+      b\n+>>>>>>> x\n")
+    assert r[0].indent == 4
+}
+
+test "marks that only look like markers are text" {
+    assert regions_in("@@ -0,0 +1,3 @@\n+<<<<<<<< HEAD\n+<<<<<<<x\n+=======\n").is_empty()
+}
+
+test "the next conflict is the first below the top, and the last stays put" {
+    let c = ConflictView {}
+    c.show([Region { line: 1, ours: [0, 1, 2] }, Region { line: 9 }, Region { line: 20 }], false, 60.0)
+    c.step(true, 60.0)
+    let second = REGION_HEAD_H + DIFF_LINE_H * 3.0
+    assert c.scroll == second
+    c.step(false, 60.0)
+    assert c.scroll == 0.0
+    c.step(true, 60.0)
+    c.show([Region { line: 1 }], true, 200.0)
+    assert c.scroll == 0.0
+}
+
+priv fn stopped_answer(move op: Val, move paths: Vec<Val>) -> Val {
+    .Map([
+        ("workspace_id", .Ident(Id { hi: 2, lo: 1 })), ("operation", move op), ("head", .Text("9f8e7d6")), ("branch", .Text("feature"))
+        ("onto", .Text("main")), ("step", .Num(9)), ("total", .Num(4)), ("conflicts", .List(move paths)), ("truncated", .Yes(false))
+    ])
+}
+
+priv fn conflict_val(path: str, code: str) -> Val { .Map([("path", .Text(path.clone())), ("code", .Text(code.clone()))]) }
+
+priv fn hears(mut s: App, move req: Req, answer: Val) fails { msgpack.Error } {
+    let d = doc(answer)?
+    s.git_reply(req, d, "RebaseState", d.root())
+}
+
+/// The checkout on screen with one conflicted file in a stopped rebase.
+priv fn in_conflict() -> App fails { msgpack.Error } {
+    let s = ready()
+    s.rail = .Git
+    s.git.loaded = true
+    s.git.files = [DiffFile { path: "a.txt", patch: TWO_WAY, status: .Conflicted }, DiffFile { path: "b.txt", patch: "@@ -1 +1 @@\n-a\n+b\n" }]
+    let ws = s.workspace
+    hears(mut s, .Stopped { workspace: ws }, stopped_answer(.Text("Rebase"), [conflict_val("a.txt", "UU")]))?
+    s.outbox.clear()
+    s
+}
+
+test "the title keeps the step inside the total and says what is left" {
+    let s = in_conflict()?
+    let .Some(x) = s.git.stopped else { assert false; return }
+    assert x.title() == "Rebase stopped, step 4 of 4"
+    assert x.detail() == "onto main · 1 conflict"
+    let done = Stopped { op: .CherryPick }
+    assert done.title() == "Cherry-pick stopped" && done.detail() == "no conflicts left"
+}
+
+test "nothing stopped is no operation, and one this build does not know is still shown" {
+    let d = doc(stopped_answer(.Nil, []))?
+    assert decode_stopped(d, d.root()) is .None
+    let odd = doc(stopped_answer(.Text("Bisect"), []))?
+    let .Some(x) = decode_stopped(odd, odd.root()) else { assert false; return }
+    assert x.op == .Other
+}
+
+test "git goes on only once every path is staged" {
+    let s = in_conflict()?
+    let c = ui.Cmds.new<Msg>()
+    s.stopped_update(.Continue, mut c)
+    assert s.outbox.is_empty() && !s.git.can_continue()
+    let ws = s.workspace
+    hears(mut s, .MarkResolved { workspace: ws, paths: ["a.txt"] }, stopped_answer(.Text("Rebase"), []))?
+    assert s.git.can_continue()
+    s.stopped_update(.Continue, mut c)
+    assert s.outbox[s.outbox.len() - 1] == .ContinueStopped { workspace: ws }
+    let sent = s.outbox.len()
+    s.stopped_update(.Continue, mut c)
+    assert s.outbox.len() == sent
+}
+
+test "staging a file with markers asks first, one without is staged at once" {
+    let s = in_conflict()?
+    let c = ui.Cmds.new<Msg>()
+    s.stopped_update(.Stage("a.txt"), mut c)
+    assert s.dialog == .Prompt && s.outbox.is_empty()
+    s.ask_update(.Submit, mut c)
+    let ws = s.workspace
+    assert s.dialog == .None
+    assert s.outbox[0] == .MarkResolved { workspace: ws, paths: ["a.txt"] }
+    s.git.stepping = .None
+    s.git.files[0].patch = "@@ -1 +1 @@\n-a\n+merged\n"
+    s.stopped_update(.Stage("a.txt"), mut c)
+    assert s.dialog == .None && s.outbox.len() == 2
+}
+
+test "a step's answer replaces the state and reads the changes again" {
+    let s = in_conflict()?
+    let ws = s.workspace
+    s.git.stepping = .Some(.Continue)
+    hears(mut s, .ContinueStopped { workspace: ws }, stopped_answer(.Nil, []))?
+    assert s.git.stopped is .None && s.git.stepping is .None
+    assert diffs_asked(s) == 1
+}
+
+test "a refusal stays in the card, and a late answer for another checkout is dropped" {
+    let s = in_conflict()?
+    let ws = s.workspace
+    s.git.stepping = .Some(.Continue)
+    s.git_failed(.ContinueStopped { workspace: ws }, "you must edit all merge conflicts")
+    assert s.git.stepping is .None && s.git.stopped_error.contains("you must edit")
+    hears(mut s, .Stopped { workspace: Id { hi: 7, lo: 7 } }, stopped_answer(.Nil, []))?
+    assert s.git.stopped is .Some(_)
+}
+
+test "a new connection ends the step it lost and reads git again" {
+    let s = in_conflict()?
+    s.git.stepping = .Some(.Continue)
+    s.git_reconnected()
+    assert s.git.stepping is .None && s.git.stopped_error.contains("dropped")
+    let ws = s.workspace
+    assert s.outbox.any({ x => x == .Stopped { workspace: ws } })
+}
+
+test "aborting asks first and then goes to the daemon" {
+    let s = in_conflict()?
+    s.link = .Up
+    let c = ui.Cmds.new<Msg>()
+    s.stopped_update(.Abort, mut c)
+    assert s.dialog == .Prompt && s.outbox.is_empty()
+    s.ask_update(.Submit, mut c)
+    let ws = s.workspace
+    assert s.outbox[0] == .AbortStopped { workspace: ws }
+}
+
+priv fn agent_named(id: str, prompts: bool) -> Provider { Provider { id: id.clone(), name: id.clone(), installed: true, prompts } }
+
+test "conflicts go to the agent last picked, the default one, or the only one" {
+    let s = in_conflict()?
+    s.link = .Up
+    s.store.providers = [agent_named("claude", true), agent_named("codex", true), agent_named("plain", false)]
+    s.store.profiles = [Profile { id: Id { hi: 5, lo: 5 }, name: "work", provider: "claude" }]
+    let all = s.store.prompt_choices()
+    assert [c.label.clone() for c in all] == ["claude", "claude · work", "codex"]
+    assert s.resolver(all) is .None
+    s.store.keep_app_value(DEFAULT_AGENT_KEY, "provider:codex")
+    assert s.resolver(all) == .Some(2)
+    s.pick_resolver(all[1].agent)
+    assert s.resolver(all) == .Some(1)
+    let last = s.outbox[s.outbox.len() - 1].clone()
+    let .NewAgent { agent, prompt, .. } = last else { assert false; return }
+    assert agent == AgentRef { provider: "claude", profile: Id { hi: 5, lo: 5 } }
+    assert prompt.starts_with("Resolve the conflicts and finish the rebase")
+    s.store.keep_app_value("ui.agent_visible.codex", "false")
+    assert s.store.prompt_choices().len() == 2
+}
+
+test "only a rebase may be finished by the agent" {
+    let rebase = conflict_prompt(Stopped { branch: "feature", onto: "main", step: 1, total: 2, paths: [Unmerged { path: "a.txt", code: "UD" }] })
+    assert rebase.contains("A rebase of `feature` onto `main` at step 1 of 2 stopped with 1 unmerged path.")
+    assert rebase.contains("- `a.txt` — changed by `main`, deleted by the replayed commit")
+    assert rebase.contains("`git rebase --continue`. Inspect")
+    assert rebase.contains("`:3:`, `REBASE_HEAD` — the commit of `feature` being replayed — this is your work.")
+    let merge = conflict_prompt(Stopped { op: .Merge, branch: "main", paths: [Unmerged { path: "a.txt", code: "UU" }] })
+    assert merge.contains("## Do not finish the merge")
+    assert merge.contains("Do not run `git merge --continue`")
+    assert merge.contains("Leave the path unstaged when it is done")
+}

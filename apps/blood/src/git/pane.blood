@@ -1,0 +1,138 @@
+namespace forge
+
+/// Rows picked by their line numbers, from the one pressed to the one dragged to. In split view
+/// `right` says whose side was pressed.
+@derive(Copy, Eq, Show)
+pub struct PickedRows { pub from: u64, pub to: u64, pub right: bool = true }
+
+pub fn PickedRows.holds(p: PickedRows, row: u64) -> bool { row >= std.num.min(p.from, p.to) && row <= std.num.max(p.from, p.to) }
+
+/// A diff on screen: the document, its layout, and where the reader is in it.
+pub struct DiffPane {
+    pub doc: DiffDoc = DiffDoc {}
+    pub plan: DiffPlan = DiffPlan {}
+    pub y: f32 = 0.0
+    pub x: f32 = 0.0
+    /// The row under the pointer.
+    pub over: Option<u64> = .None
+    pub picked: Option<PickedRows> = .None
+    pub picking: bool = false
+}
+
+@derive(Copy)
+pub enum PaneMsg {
+    Scrolled(f32, f32)
+    /// A file's header, by its triangle.
+    Fold(u64)
+    /// Next (true) or previous.
+    Hunk(bool)
+    Part(bool)
+    Over(Option<u64>)
+    Pick { row: u64, right: bool, extend: bool }
+    PickTo(u64)
+    PickDone
+    Unpick
+    CopyPicked
+}
+
+/// Shows `doc`. The reader stays at the same offset into the same file; a file gone from it sends
+/// them to the top.
+pub fn DiffPane.show(mut p: DiffPane, move doc: DiffDoc, shape: DiffShape, room: f32) {
+    let was = p.plan.part_at(p.y)
+    let path = if was < p.doc.parts.len() { p.doc.parts[was].path.clone() } else { "" }
+    let inside = p.y - p.plan.head_y(was)
+    for old in p.doc.parts { if old.folded && doc.part_ix(old.path) is .Some(ix) { doc.parts[ix].folded = true } }
+    p.doc = move doc
+    p.plan = p.doc.plan(shape)
+    p.over = .None
+    p.picked = .None
+    let to = match p.doc.part_ix(path) { .Some(ix) => p.plan.head_y(ix) + inside, .None => 0.0 }
+    p.scroll_to(to, p.x, room)
+}
+
+pub fn DiffPane.scroll_to(mut p: DiffPane, y: f32, x: f32, room: f32) {
+    p.y = std.f32.min(std.f32.max(y, 0.0), p.plan.reach(room))
+    p.x = std.f32.min(std.f32.max(x, 0.0), p.reach_x())
+}
+
+/// The widest gutter of the document, which its sideways scroll allows for.
+priv fn DiffPane.reach_x(p: DiffPane) -> f32 {
+    if p.plan.shape.split || p.plan.shape.wrap { return 0.0 }
+    let gutter: f32 = 0.0
+    for part in p.doc.parts { gutter = std.f32.max(gutter, part.gutter_w(false)) }
+    std.f32.max(gutter + DIFF_CODE_LEFT * 3.0 + p.doc.cols.to_f32() * DIFF_COL_W - p.plan.shape.width, 0.0)
+}
+
+/// Lays the document out again for a new shape, keeping the row at the top where it is.
+pub fn DiffPane.reshape(mut p: DiffPane, shape: DiffShape, room: f32) {
+    if p.plan.shape == shape { p.scroll_to(p.y, p.x, room); return }
+    let part = p.plan.part_at(p.y)
+    let share = (p.y - p.plan.head_y(part)) / std.f32.max(p.plan.tail_y(part) - p.plan.head_y(part), 1.0)
+    p.plan = p.doc.plan(shape)
+    p.over = .None
+    p.picked = .None
+    p.scroll_to(p.plan.head_y(part) + share * (p.plan.tail_y(part) - p.plan.head_y(part)), p.x, room)
+}
+
+/// Where file `part` ends.
+priv fn DiffPlan.tail_y(p: DiffPlan, part: u64) -> f32 { if part + 1 < p.heads.len() { p.head_y(part + 1) } else { p.height } }
+
+pub fn DiffPane.update(mut p: DiffPane, move msg: PaneMsg, room: f32) {
+    match move msg {
+        .Scrolled(dx, dy) => p.scroll_to(p.y + dy, p.x + dx, room)
+        .Fold(ix) => p.fold(ix, room)
+        .Hunk(next) => if p.plan.hunk_from(p.y, next) is .Some(y) { p.scroll_to(y, p.x, room) }
+        .Part(next) => {
+            let ix = p.plan.part_at(p.y)
+            let to = if next { ix + 1 } else { ix.saturating_sub(1) }
+            if to < p.plan.heads.len() { p.scroll_to(p.plan.head_y(to), p.x, room) }
+        }
+        .Over(row) => p.over = row
+        .Pick { row, right, extend } => {
+            p.picking = true
+            if extend && p.picked is .Some(was) { p.picked = .Some(PickedRows { to: row, ..was }) } else { p.picked = .Some(PickedRows { from: row, to: row, right }) }
+        }
+        .PickTo(row) => if p.picking && p.picked is .Some(was) { p.picked = .Some(PickedRows { to: row, ..was }) }
+        .PickDone => p.picking = false
+        .Unpick => p.picked = .None
+        .CopyPicked => ()
+    }
+}
+
+/// Puts a review's findings under their lines, keeping the reader's place.
+pub fn DiffPane.mark(mut p: DiffPane, move marks: Vec<DiffMark>, room: f32) {
+    if p.doc.marks == marks { return }
+    let part = p.plan.part_at(p.y)
+    let inside = p.y - p.plan.head_y(part)
+    p.doc.marks = move marks
+    p.plan = p.doc.plan(p.plan.shape)
+    p.over = .None
+    p.picked = .None
+    p.scroll_to(p.plan.head_y(part) + inside, p.x, room)
+}
+
+priv fn DiffPane.fold(mut p: DiffPane, ix: u64, room: f32) {
+    if ix >= p.doc.parts.len() { return }
+    let pinned = p.plan.part_at(p.y) == ix
+    p.doc.parts[ix].folded = !p.doc.parts[ix].folded
+    p.plan = p.doc.plan(p.plan.shape)
+    p.over = .None
+    p.picked = .None
+    p.scroll_to(if pinned { p.plan.head_y(ix) } else { p.y }, p.x, room)
+}
+
+/// The picked rows' text, a line each, from the side they were picked on.
+pub fn DiffPane.picked_text(p: DiffPane) -> str {
+    let out = ""
+    let .Some(rows) = p.picked else { return out }
+    for ix in std.num.min(rows.from, rows.to)..std.num.max(rows.from, rows.to) + 1 {
+        if ix >= p.plan.rows.len() { break }
+        let row = p.plan.rows[ix]
+        let line = match row.kind { .One => row.left, .Pair => if rows.right { row.right } else { row.left }, _ => NO_LINE }
+        if line == NO_LINE { continue }
+        let at = p.doc.lines[line.to_u64()].at
+        out.push(p.doc.text[at.from..at.to])
+        out.push("\n")
+    }
+    out
+}

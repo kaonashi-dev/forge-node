@@ -4,12 +4,21 @@ pub struct Project {
     pub id: Id
     pub name: str
     pub icon: str = ""
+    /// A picture inside the project, relative to its root. It is shown over `icon`.
+    pub icon_image: Option<str> = .None
     pub root: str = ""
     pub is_git: bool = false
     pub group: Id = Id {}
 }
 
 pub struct ProjectGroup { pub id: Id, pub name: str }
+
+@derive(Copy, Eq, Show)
+pub enum IgnoreScope { Exact, Subtree }
+
+/// Worktrees Forge Node must not adopt: the one at `path`, or every one under it.
+@derive(Eq)
+pub struct IgnoreRule { pub project: Id, pub path: str, pub scope: IgnoreScope }
 
 pub struct Workspace {
     pub id: Id
@@ -51,22 +60,14 @@ pub struct ActionRun {
     pub started: u64 = 0
 }
 
-pub struct ProjectAction {
-    pub id: Id
-    pub project: Id
-    pub label: str
-    pub position: u64 = 0
-}
-
-/// A named account of a provider.
-pub struct Profile { pub id: Id, pub name: str }
-
 pub struct Session {
     pub id: Id
     pub workspace: Id
     pub kind: SessionKind = .Shell
     pub terminal: Id = Id {}
     pub provider: str = ""
+    /// Kept after the profile itself is deleted.
+    pub profile: Id = Id {}
     pub user_title: str = ""
     pub term_title: str = ""
     pub path: str = ""
@@ -89,6 +90,17 @@ pub struct Provider {
     pub missing: str = ""
     pub version: str = ""
     pub prompts: bool = false
+    /// Can answer a review as data, and can draft a commit message in one run.
+    pub reviews: bool = false
+    pub drafts: bool = false
+    /// The program detection settled on, or the one it tried and turned down.
+    pub executable: Option<str> = .None
+    /// The names detection looks for, best first.
+    pub binaries: Vec<str> = []
+    /// What the daemon passes before a profile's own arguments.
+    pub args: Vec<str> = []
+    /// What a profile's own config directory does; none when the provider has no such thing.
+    pub config_help: Option<str> = .None
 }
 
 /// `ink` is the host's own colour for the label.
@@ -187,10 +199,15 @@ pub fn decode_project(d: msgpack.Doc, n: msgpack.Node) -> Project {
         id: get_id(d, n, "id")
         name: get_str(d, n, "name")
         icon: get_str(d, n, "icon")
+        icon_image: get_opt_str(d, n, "icon_image")
         root: get_str(d, n, "root_path")
         is_git: get_str(d, n, "git_root").len() > 0
         group: get_id(d, n, "project_group_id")
     }
+}
+
+pub fn decode_ignore(d: msgpack.Doc, n: msgpack.Node) -> IgnoreRule {
+    IgnoreRule { project: get_id(d, n, "project_id"), path: get_str(d, n, "path"), scope: if get_variant(d, n, "scope") == "subtree" { .Subtree } else { .Exact } }
 }
 
 pub fn decode_workspace(d: msgpack.Doc, n: msgpack.Node) -> Workspace {
@@ -249,6 +266,7 @@ pub fn decode_session(d: msgpack.Doc, n: msgpack.Node) -> Session {
         kind: session_kind(get_variant(d, n, "kind"))
         terminal: get_id(d, n, "terminal_id")
         provider: get_str(d, n, "agent_provider_id")
+        profile: get_id(d, n, "agent_profile_id")
         state: run_state(get_variant(d, n, "state"))
         created: get_time(d, n, "created_at")
         last_activity: get_time(d, n, "last_activity_at")
@@ -292,38 +310,6 @@ priv fn decode_run_of(d: msgpack.Doc, n: msgpack.Node) -> ActionRun {
         run.url = get_str(d, r, "url")
     }
     run
-}
-
-pub fn decode_action(d: msgpack.Doc, n: msgpack.Node) -> ProjectAction {
-    ProjectAction {
-        id: get_id(d, n, "id"), project: get_id(d, n, "project_id")
-        label: get_str(d, n, "label"), position: get_u64(d, n, "position")
-    }
-}
-
-pub fn decode_provider(d: msgpack.Doc, n: msgpack.Node) -> Provider {
-    let p = Provider { id: "", name: "" }
-    if d.get(n, "descriptor") is .Some(desc) {
-        p.id = get_str(d, desc, "id")
-        p.name = get_str(d, desc, "display_name")
-        if d.get(desc, "capabilities") is .Some(caps) {
-            p.prompts = get_bool(d, caps, "supports_initial_prompt")
-        }
-    }
-    if d.get(n, "detection") is .Some(det) {
-        if d.get(det, "status") is .Some(st) {
-            match variant_name(d, st) {
-                "Installed" => {
-                    p.installed = true
-                    if d.get(st, "Installed") is .Some(body) { p.version = get_str(d, body, "version") }
-                }
-                "Rejected" => if d.get(st, "Rejected") is .Some(body) { p.missing = get_str(d, body, "reason") }
-                "ProbeTimeout" => p.missing = "Did not answer its version check"
-                _ => p.missing = "Not found on PATH"
-            }
-        }
-    }
-    p
 }
 
 /// `RRGGBB` as GitHub writes a label's colour.

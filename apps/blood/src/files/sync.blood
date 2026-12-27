@@ -1,0 +1,202 @@
+namespace forge
+
+// ---- Asking
+
+pub fn App.list_folder(mut s: App, path: str) {
+    if s.files.tree.ask(path) { s.send(.ListDirectory { workspace: s.files.tree.workspace, path: path.clone() }) }
+}
+
+pub fn App.list_shown_folders(mut s: App) {
+    if s.files.tree.workspace.is_none() { return }
+    for dir in move s.files.tree.shown() { s.list_folder(dir) }
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// Asks for live updates of what is on screen, when that changed.
+pub fn App.watch_shown(mut s: App) {
+    let here = s.files.tree.workspace
+    if here.is_none() { return }
+    let (dirs, cut) = s.files.tree.watch_set(if s.files.workspace == here { s.files.path } else { "" })
+    s.files.watch_cut = cut
+    if s.files.watched_in == here && s.files.watched == dirs { return }
+    s.files.watched_in = here
+    s.files.watched = dirs.clone()
+    s.send(.WatchFiles { workspace: here, directories: move dirs })
+}
+
+pub fn App.read_buffer(mut s: App, ix: u64) {
+    if s.files.buffers[ix].reading { s.files.buffers[ix].reread = true; return }
+    s.files.buffers[ix].reading = true
+    if preview_kind(s.files.buffers[ix].path) == .Some(.Picture) {
+        s.send(.ReadImage { workspace: s.files.buffers[ix].workspace, path: s.files.buffers[ix].path.clone() })
+        return
+    }
+    s.send(.ReadFile { workspace: s.files.buffers[ix].workspace, path: s.files.buffers[ix].path.clone() })
+}
+
+pub fn App.save_buffer(mut s: App, ix: u64) {
+    if !s.files.buffers[ix].unsaved() || !(s.files.buffers[ix].theirs is .None) { return }
+    if s.files.buffers[ix].sent is .Some(_) { s.files.buffers[ix].save_again = true; return }
+    s.files.buffers[ix].refused = ""
+    let text = s.files.buffers[ix].text.to_str()
+    s.files.buffers[ix].sent = .Some(text.clone())
+    s.files.buffers[ix].sent_id = s.files.buffers[ix].text.id()
+    s.send(.WriteFile {
+        workspace: s.files.buffers[ix].workspace, path: s.files.buffers[ix].path.clone()
+        text: move text, revision: s.files.buffers[ix].revision.clone()
+    })
+}
+
+// ---- What the shell calls
+
+pub fn App.files_shown(mut s: App) {
+    s.git_wanted()
+    if s.files.tree.workspace != s.workspace { s.files_workspace_changed() } else { s.list_shown_folders() }
+}
+
+pub fn App.files_workspace_changed(mut s: App) {
+    let old = std.mem.replace(mut s.files.tree, FileTree.new(s.workspace))
+    if old.workspace != s.workspace {
+        s.files.open_elsewhere.insert(old.workspace, old.open.clone())
+        s.files.tree.open = s.files.open_elsewhere.take_or(s.workspace, Set.new())
+    }
+    s.files.rail_top = 0.0
+    s.files.marks = TreeMarks.of([])
+    s.files.filter = ""
+    if s.files.workspace != s.workspace { s.files.path = "" }
+    if s.rail == .Files || s.files.path.len() > 0 { s.list_shown_folders() } else { s.list_rows() }
+    s.stop_looking()
+    s.search_moved()
+}
+
+/// A connection starts with nothing asked and nothing watched: every wait on the last one is over.
+pub fn App.files_connected(mut s: App) {
+    s.files.tree.disconnected()
+    s.files.watched_in = Id.none()
+    for b in mut s.files.buffers {
+        b.reading = false
+        b.reread = false
+        b.settle = b.sent is .Some(_)
+    }
+    for i in 0..s.files.buffers.len() { if s.wants_disk(i) && !s.files.is_unsure(s.files.buffers[i]) { s.read_buffer(i) } }
+    if s.rail == .Files || s.files.path.len() > 0 { s.list_shown_folders() }
+    s.ask_if_moved()
+    s.stop_looking()
+    s.search_reconnected()
+}
+
+/// Whether a buffer follows the disk now; the others are read again when they are opened.
+pub fn App.wants_disk(s: App, ix: u64) -> bool {
+    s.files.shown_ix() == .Some(ix) || s.files.buffers[ix].unsaved()
+}
+
+pub fn App.files_changed(mut s: App, workspace: Id, path: str) {
+    for i in 0..s.files.buffers.len() {
+        if s.files.buffers[i].workspace == workspace && (path.len() == 0 || s.files.buffers[i].path == path) && s.wants_disk(i) {
+            s.read_buffer(i)
+        }
+    }
+    if s.workspace == workspace && s.files.search.load == .Ready { s.files.search.stale = true }
+    if s.files.tree.workspace != workspace { return }
+    if path.len() == 0 { s.list_shown_folders(); return }
+    let dir = folder_of(path)
+    if s.files.tree.shown().contains(dir) && s.files.tree.folders.contains(dir) { s.list_folder(dir) }
+}
+
+/// The checkout's diff was read again.
+pub fn App.files_git_changed(mut s: App) {
+    if !s.git.loaded { return }
+    s.files.marks = TreeMarks.of(s.git.files)
+    for i in 0..s.files.buffers.len() {
+        if s.files.buffers[i].workspace != s.workspace { continue }
+        let marks = s.git_marks(s.files.buffers[i].path)
+        s.files.buffers[i].disk_marks = move marks
+        s.files.buffers[i].show_marks()
+    }
+}
+
+// ---- Answers
+
+pub fn App.files_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    match req {
+        .ListDirectory { workspace, path } => {
+            if workspace != s.files.tree.workspace { return }
+            let entries: Vec<FileEntry> = []
+            if d.get(body, "entries") is .Some(list) {
+                let it = d.array_iter(list)
+                while it.next() is .Some(n) { entries.push(decode_entry(d, n)) }
+            }
+            if s.files.tree.listed(path, move entries, get_bool(d, body, "truncated")) { s.list_folder(path) }
+            for dir in move s.files.tree.shown() { if !s.files.tree.folders.contains(dir) { s.list_folder(dir) } }
+            s.slide_rows()
+            s.watch_shown()
+            s.settle_move()
+        }
+        .ReadFile { workspace, path } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].reading = false
+            let was = s.files.buffers[ix].held()
+            let saving = s.files.buffers[ix].sent is .Some(_)
+            s.files.buffers[ix].take_contents(d, body)
+            if std.mem.replace(mut s.files.buffers[ix].reread, false) { s.read_buffer(ix) }
+            if s.files.buffers[ix].sent is .None && std.mem.replace(mut s.files.buffers[ix].save_again, false) { s.save_buffer(ix) }
+            if saving && s.files.buffers[ix].save_was_lost() { s.notify("$path was not saved: the connection was lost", true) }
+            if s.files.buffers[ix].held() != was { s.text_replaced(ix, was is .None) }
+            if s.files.shown_ix() == .Some(ix) { s.scroll_file(ix, 0.0, 0.0); s.show_landing(); s.preview_again(); s.find_again() }
+            s.list_rows()
+        }
+        .WriteFile { workspace, path, .. } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            if s.files.buffers[ix].sent is .None { return }
+            s.files.buffers[ix].text.saved_id = s.files.buffers[ix].sent_id
+            s.files.buffers[ix].settle = true
+            s.read_buffer(ix)
+            s.list_rows()
+        }
+        .ReadImage { workspace, path } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].reading = false
+            s.picture_read(ix, get_str(d, body, "data"))
+            if std.mem.replace(mut s.files.buffers[ix].reread, false) { s.read_buffer(ix) }
+        }
+        .CreatePath { .. } | .RenamePath { .. } | .CopyPath { .. } | .DeletePath { .. } => {
+            let c = ui.Cmds.new<Msg>()
+            s.path_changed(req, mut c)
+        }
+        _ => ()
+    }
+}
+
+/// Drops what was about the text a disk read just replaced.
+priv fn App.text_replaced(mut s: App, ix: u64, reopened: bool) {
+    // A text read afresh counts its ids from 0 again, so the last one's could pass for its own.
+    if reopened { s.files.find.seen = .None; s.files.preview.seen = .None }
+    s.files.buffers[ix].refresh()
+    s.files.buffers[ix].look_again()
+    if s.files.shown_ix() == .Some(ix) { s.stop_looking(); s.files.editing.drag = .None }
+}
+
+pub fn App.files_failed(mut s: App, move req: Req, message: str) {
+    match req {
+        .ListDirectory { workspace, path } => {
+            if workspace != s.files.tree.workspace { return }
+            s.files.tree.failed(path, message)
+            s.list_rows()
+            s.settle_move()
+        }
+        .ReadFile { workspace, path } | .ReadImage { workspace, path } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].read_failed(message)
+        }
+        .WriteFile { workspace, path, .. } => {
+            let .Some(ix) = s.files.buffer_ix(workspace, path) else { return }
+            s.files.buffers[ix].sent = .None
+            s.files.buffers[ix].save_again = false
+            s.files.buffers[ix].refused = message.clone()
+            // The disk says whether it moved under the buffer, which is the usual refusal.
+            s.read_buffer(ix)
+        }
+        _ => ()
+    }
+}

@@ -1,0 +1,172 @@
+namespace forge
+
+/// The widest a line of prose gets in the centre.
+const READING_W: f32 = 760.0
+const HISTORY_CARD_PAD: f32 = SPACE_4
+/// Caption type's line box: a card's rows are this tall whatever they hold.
+const CARD_LINE: f32 = 18.0
+const CARD_BUTTONS_H: f32 = 20.0
+
+/// A run's card with the gap under it.
+pub fn run_card_h(x: External) -> f32 {
+    let lines: f32 = if x.preview.len() > 0 { 3.0 } else { 2.0 }
+    HISTORY_CARD_PAD * 2.0 + lines * (CARD_LINE + SPACE_2) + CARD_BUTTONS_H + SPACE_3
+}
+
+/// Indexes into `runs`, which is newest first, of what the scope holds and every word of `filter` is in.
+pub fn history_rows(runs: Vec<Run>, scope: HistoryScope, workspace: Id, project: Id, filter: str) -> Vec<u64> {
+    let words = filter_words(filter)
+    let out: Vec<u64> = []
+    for i in 0..runs.len() {
+        let x = runs[i].base
+        let here = match scope {
+            .Checkout => !workspace.is_none() && x.workspace == workspace
+            .Project => !project.is_none() && x.project == project
+            .All => true
+        }
+        if here && has_words(runs[i].haystack, words) { out.push(i) }
+    }
+    out
+}
+
+const HISTORY_SCOPES: [str; 3] = ["Checkout", "Project", "All"]
+
+priv fn scope_at(ix: u64) -> HistoryScope { match ix { 0 => .Checkout, 1 => .Project, _ => .All } }
+
+priv fn scope_ix(s: HistoryScope) -> u64 { match s { .Checkout => 0, .Project => 1, .All => 2 } }
+
+pub fn App.draw_history_rail(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let f = s.work.runs_fetch
+    v.col("history", ui.Box { w: .Fill, h: .Fill, gap: SPACE_4 }) { mut v =>
+        rail_title(mut v, "History", t)
+        work_segments(mut v, "scope", HISTORY_SCOPES, scope_ix(s.work.scope), t) { i => .Scope(scope_at(i)) }
+        work_search(mut v, "filter", "Filter history…", s.work.filter, false, t, { text => .Filter(text.clone()) })
+        if s.work.delete_error.len() > 0 { rail_text(mut v, "undeleted", "Could not delete the transcript: ${s.work.delete_error}", TEXT_XSMALL, t.warning.text) }
+        if f.error.len() > 0 { rail_text(mut v, "unread", f.error, TEXT_XSMALL, t.warning.text) }
+        if s.work.rows.len() == 0 {
+            let reading = f.busy && s.work.runs.len() == 0
+            rail_text(mut v, "none", if reading { "Reading transcripts…" } else { "No agent runs recorded here." }, TEXT_SMALL, t.subtle)
+        } else {
+            s.rail_list(mut v, .History, s.work.history, s.work.tops) { mut v, i => s.run_card(mut v, i) }
+        }
+    }
+}
+
+/// `branch · profile · 12 turns · 2 subagents`.
+pub fn run_facts(st: Store, x: External) -> str {
+    let parts: Vec<str> = []
+    if x.branch.len() > 0 { parts.push(x.branch.clone()) }
+    if !x.profile.is_none() && st.profiles.find_index({ p => p.id == x.profile }) is .Some(ix) { parts.push(st.profiles[ix].name.clone()) }
+    parts.push("${x.messages} turns")
+    if x.subagents > 0 { parts.push("${x.subagents} subagents") }
+    std.text.join(parts, " · ")
+}
+
+priv fn App.run_card(s: App, mut v: ui.View<Msg>, i: u64) {
+    let t: view Theme = s.theme
+    let ix = s.work.rows[i]
+    let x = s.work.runs[ix].base
+    let room = s.rail_w() - HISTORY_CARD_PAD * 2.0
+    let on = s.center == .Transcript && s.work.transcript.is(x.id, x.provider, x.profile)
+    let small = ui.Font.sized(TEXT_XSMALL, FACE)
+    let faint = v.style(ui.Style { font: small, color: .Some(t.subtle) })
+    let line = ui.Box { w: .Fill, h: .Fixed(CARD_LINE), align: .Center, gap: SPACE_3 }
+    let st = v.style(ui.Style { radius: RADIUS_MD, border_w: 1.0, border: .Some(if on { t.border_strong } else { t.border }), hover_bg: .Some(t.hover) })
+    v.col_at("r", i, ui.Box { w: .Fill, h: .Fixed(run_card_h(x)) }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, h: .Fixed(run_card_h(x) - SPACE_3), gap: SPACE_2, pad: ui.Insets.all(HISTORY_CARD_PAD), style: st }) { mut v =>
+            v.row("head", line) { mut v =>
+                glyph(mut v, "i", provider_glyph(x.provider), 13.0, t.muted)
+                let font = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+                let title = elide(mut v, x.title, font, room - 13.0 - SPACE_3 * 2.0 - v.measure_text(x.provider, small))
+                v.text("t", title, v.style(ui.Style { font, color: .Some(t.text) }))
+                v.space()
+                v.text("p", x.provider, faint)
+            }
+            v.row("facts", line) { mut v => v.text("t", elide(mut v, run_facts(s.store, x), small, room), faint) }
+            if x.preview.len() > 0 {
+                v.row("preview", line) { mut v => v.text("t", elide(mut v, x.preview, small, room), v.style(ui.Style { font: small, color: .Some(t.muted) })) }
+            }
+            v.row("do", ui.Box { h: .Fixed(CARD_BUTTONS_H), gap: SPACE_2 }) { mut v =>
+                work_button(mut v, "resume", "Resume", .Outline, resume_blocked(s.store, x).len() == 0, t, .ResumeRun(ix))
+                work_button(mut v, "delete", "Delete…", .GhostMuted, true, t, .AskDelete(ix))
+            }
+        }
+        v.on_click(.Work(.OpenRun(ix)))
+    }
+}
+
+/// The name of a centre view and the way out of it.
+pub fn App.work_header(s: App, mut v: ui.View<Msg>, name: str) {
+    let t: view Theme = s.theme
+    s.pane_header(mut v, t.bg) { mut v =>
+        v.text("t", name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        mini_button(mut v, "close", .Close, t, .Work(.CloseCenter))
+    }
+}
+
+pub fn App.draw_transcript(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.work.transcript
+    v.col("tr", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.work_header(mut v, "Transcript")
+        s.draw_transcript_head(mut v)
+        if x.fetch.error.len() > 0 {
+            v.col("bad", ui.Box { w: .Fill, h: .Fill, gap: SPACE_4, align: .Center, justify: .Center }) { mut v =>
+                empty_note(mut v, "why", "The transcript could not be read", x.fetch.error, t)
+                work_button(mut v, "again", "Try again", .Outline, true, t, .ReloadTranscript)
+            }
+        } else if !x.fetch.done {
+            v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => empty_note(mut v, "t", "Reading the transcript…", "", t) }
+        } else if x.turns.len() == 0 {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                empty_note(mut v, "t", "Nothing to show", "This run has no readable text, or its file is gone.", t)
+            }
+        } else {
+            s.draw_turns(mut v)
+        }
+    }
+}
+
+/// The centred column text is read in.
+@inline
+priv fn App.reading_col(s: App, mut v: ui.View<Msg>, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row("mid", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(std.num.min(READING_W, s.centre_w() - SPACE_6 * 2.0)), gap }) { mut v => body(mut v) }
+    }
+}
+
+priv fn App.draw_transcript_head(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.work.transcript
+    v.col("head", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, SPACE_6) }) { mut v =>
+        s.reading_col(mut v, SPACE_2) { mut v =>
+            rail_heading(mut v, "t", x.title, t)
+            rail_text(mut v, "d", x.detail, TEXT_XSMALL, t.subtle)
+            if x.truncated { rail_text(mut v, "cut", "Not the whole conversation: these are the last ${x.turns.len()} turns that fit.", TEXT_XSMALL, t.warning.text) }
+        }
+    }
+    v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+}
+
+/// One scroll per run, so opening another starts at its top.
+priv fn App.draw_turns(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.work.transcript
+    v.scroll("turns-${x.id}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: SPACE_6, bottom: 40.0 } }) { mut v =>
+        s.reading_col(mut v, 0.0) { mut v =>
+            v.col_rev("all", x.rev * 2 + if t.dark { 1 } else { 0 }, ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
+                for i in 0..x.turns.len() { draw_turn(mut v, i, x.turns[i], t) }
+            }
+        }
+    }
+}
+
+priv fn draw_turn(mut v: ui.View<Msg>, i: u64, turn: Turn, t: Theme) {
+    let st = v.style(ui.Style { bg: if turn.user { .Some(t.float) } else { .None }, radius: RADIUS_LG })
+    let pad = if turn.user { ui.Insets.xy(SPACE_5, SIDEBAR_GAP) } else { ui.Insets.zero() }
+    v.col_at("t", i, ui.Box { w: .Fill, gap: SPACE_3, pad, style: st }) { mut v =>
+        v.text("who", if turn.user { "You" } else { "Agent" }, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle)))
+        v.col("blocks", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v => draw_blocks(mut v, turn.blocks, t) }
+    }
+}

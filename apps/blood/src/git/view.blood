@@ -1,0 +1,233 @@
+namespace forge
+
+const LIST_OVERSCAN: u64 = 2
+/// The sidebar below its list: the gap, the footer and the bottom padding.
+const LIST_FOOT_H: f32 = SIDEBAR_GAP + CONTROL_FIELD + SIDEBAR_LEFT + SPACE_1
+const BRANCH_LINE_H: f32 = 14.0
+const NOTE_LINE_H: f32 = 16.0
+
+pub const MESSAGE_ROWS: u64 = 4
+const MESSAGE_H: f32 = 96.0
+const COMMIT_BOX_H: f32 = SPACE_3 + MESSAGE_H + SPACE_3 + CONTROL_SMALL + SPACE_3
+const COMMIT_HINT: str = "Stages every change above, then commits. Nothing is pushed."
+
+/// How a small button is filled: not at all, by an outline, or with the inverse of the page.
+@derive(Copy, Eq)
+pub enum SmallLook { Ghost, Outline, Contrast }
+
+/// A 20 point button. Off, it fades and takes no press.
+pub fn small_button(mut v: ui.View<Msg>, key: str, label: str, look: SmallLook, on: bool, t: Theme, move msg: Msg) {
+    let contrast = look == .Contrast
+    let st = v.style(ui.Style {
+        radius: RADIUS_SM, opacity: if on { 1.0 } else if contrast { 0.4 } else { 0.5 }
+        bg: if contrast { .Some(t.accent.solid) } else { .None }
+        hover_bg: if !on { .None } else if contrast { .Some(t.accent_hover) } else { .Some(t.hover) }
+        pressed_bg: if !on { .None } else if contrast { .Some(t.accent_hover) } else { .Some(t.pressed) }
+        border_w: if look == .Outline { 1.0 } else { 0.0 }, border: .Some(t.border_hi)
+    })
+    let ink = match look { .Ghost => t.muted, .Outline => t.text, .Contrast => t.accent.fg }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL_SMALL), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_SMALL, if look == .Ghost { FACE } else { FACE_MEDIUM }, ink)))
+    }
+    if on { v.on_click(move msg) }
+}
+
+/// One line of small type, wrapped when `tall`.
+pub fn git_note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) {
+    v.text_box(key, words, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, ink)))
+}
+
+priv fn App.git_head_h(s: App) -> f32 {
+    let h = BRANCH_LINE_H + SPACE_2 + CONTROL_SMALL
+    if s.git_project() is .Some(project) && s.git.fetch_note(project).len() > 0 { h += SPACE_2 + NOTE_LINE_H }
+    if s.git.pr.pending_ix(s.workspace) is .Some(_) { h += SPACE_2 + CONTROL_SMALL }
+    let stopped = s.stopped_h()
+    if stopped > 0.0 { h += SPACE_4 + stopped }
+    h
+}
+
+/// The room the changed files scroll in.
+pub fn App.git_list_h(s: App) -> f32 {
+    let all = s.win_h - SIDEBAR_LIST_Y - LIST_FOOT_H - s.git_head_h() - SPACE_4
+    let rest = if s.git.loaded { s.commit_box_h() + SPACE_4 } else { 0.0 }
+    let cut = if s.git.truncated { NOTE_LINE_H * 2.0 } else { 0.0 }
+    std.f32.max(all - rest - cut, 0.0)
+}
+
+pub fn status_letter(x: DiffStatus) -> str {
+    match x { .Added => "A", .Modified => "M", .Deleted => "D", .Conflicted => "U" }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let cut = path.len().saturating_sub(base_name(path).len() + 1)
+    let head: view str = path[0..cut]
+    head.to_owned()
+}
+
+/// The daemon's count of an untracked file it did not read whole is a floor.
+pub fn DiffFile.added_label(f: DiffFile) -> str { if f.counted_in_part() { "≥${f.additions}" } else { "+${f.additions}" } }
+
+pub fn App.draw_git_rail(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let .Some(wx) = s.active_workspace() else {
+        v.text("none", "No checkout in this window.", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        return
+    }
+    v.col("git", ui.Box { w: .Fill, h: .Fill, gap: SPACE_4 }) { mut v =>
+        s.draw_git_head(mut v, wx)
+        if s.git.loaded && s.git.files.len() > 0 {
+            s.draw_file_list(mut v)
+        } else {
+            let words = if s.git.loaded { "Nothing uncommitted." } else if s.git.error.len() > 0 { "Could not read the diff: ${s.git.error}" } else { "Reading the working tree…" }
+            v.col("state", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.text_box("t", words, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            }
+        }
+        if s.git.loaded {
+            if s.git.truncated { git_note(mut v, "cut", "Some files were over budget and are not listed.", t.subtle) }
+            s.draw_commit(mut v)
+        }
+    }
+}
+
+priv fn App.draw_git_head(s: App, mut v: ui.View<Msg>, wx: u64) {
+    let t: view Theme = s.theme
+    let w = s.store.workspaces[wx]
+    let branch = if s.git.branch.len() > 0 { s.git.branch } else { w.branch }
+    let note = s.git.fetch_note(w.project)
+    let fetching = s.git.is_fetching(w.project)
+    v.col("head", ui.Box { w: .Fill, h: .Fixed(s.git_head_h()), gap: SPACE_2 }) { mut v =>
+        v.row("branch", ui.Box { h: .Fixed(BRANCH_LINE_H), align: .Center, gap: SPACE_3 }) { mut v =>
+            glyph(mut v, "i", .Git, ICON_ROW, t.muted)
+            let font = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+            let name = elide(mut v, if branch.len() > 0 { branch } else { "detached" }, font, s.rail_w() - ICON_ROW - SPACE_3)
+            v.text("t", name, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+        }
+        if note.len() > 0 {
+            let line = elide(mut v, note, ui.Font.sized(TEXT_XSMALL, FACE), s.rail_w())
+            v.row("fetched", ui.Box { h: .Fixed(NOTE_LINE_H), align: .Center }) { mut v => v.text("t", line, v.style(type_style(TEXT_XSMALL, FACE, t.subtle))) }
+        }
+        v.row("actions", ui.Box { h: .Fixed(CONTROL_SMALL), gap: SPACE_2, align: .Center }) { mut v =>
+            small_button(mut v, "fetch", if fetching { "Fetching…" } else { "Fetch" }, .Ghost, !fetching, t, .Git(.Fetch))
+            if s.git.loaded {
+                small_button(mut v, "preview", "Preview PR", .Outline, true, t, .Git(.Compare(.Show)))
+                small_button(mut v, "open", "Open PR…", .Ghost, s.git.pr.pending_ix(s.workspace) is .None, t, .Git(.Pr(.Show)))
+            }
+        }
+        if s.git.pr.pending_ix(s.workspace) is .Some(ix) { s.draw_pr_progress(mut v, ix) }
+        if s.stopped_h() > 0.0 { v.spacer("apart", .Fill, .Fixed(SPACE_4 - SPACE_2 * 2.0)); s.draw_stopped(mut v) }
+    }
+}
+
+priv fn App.draw_pr_progress(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let agent = s.git.pr.pending[ix].agent
+    let session = s.pr_session(s.workspace)
+    let asking = if session is .Some(at) { s.store.sessions[at].activity == .Waiting } else { false }
+    let stopping = s.git.pr.pending[ix].stop != .No
+    let words = if stopping { "Stopping $agent…" } else if asking { "$agent needs your approval to go on" } else { "$agent is drafting the pull request…" }
+    let room = s.rail_w() - 70.0 - (if asking { 60.0 } else { 0.0 })
+    v.row("pr", ui.Box { h: .Fixed(CONTROL_SMALL), align: .Center, gap: SPACE_4 }) { mut v =>
+        let line = elide(mut v, words, ui.Font.sized(TEXT_XSMALL, FACE), room)
+        v.text("t", line, v.style(type_style(TEXT_XSMALL, FACE, if asking { t.warning.text } else { t.muted })))
+        v.space()
+        if asking && session is .Some(at) { small_button(mut v, "show", "Show", .Outline, true, t, .OpenSession(s.store.sessions[at].id)) }
+        if !stopping { small_button(mut v, "cancel", "Cancel", .Ghost, true, t, .Git(.Pr(.Cancel))) }
+    }
+}
+
+priv fn App.draw_file_list(s: App, mut v: ui.View<Msg>) {
+    let n = s.git.files.len()
+    let top = (s.git.list_scroll / ROW_H).floor()
+    let first = std.num.min(top.to_u64(), n - 1)
+    let shown = (s.git_list_h() / ROW_H).to_u64() + 1 + LIST_OVERSCAN
+    let at = ui.ListAt {
+        first, end: std.num.min(first + shown, n), anchor: first
+        top: top * ROW_H - s.git.list_scroll, sticky: .None, count: n
+    }
+    v.col("files", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for ix in at.first..at.end {
+                let on = s.center == .Diff && s.git.page == .Changes && s.git.current == ix
+                s.file_row(mut v, ix, s.git.files[ix], FileRowLook { width: s.rail_w(), on, dir: true, icon: ICON_ROW })
+                v.on_click(.Git(.OpenFile(ix)))
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => s.sidebar_wheel(e, .Some(.Git(.ListScrolled(dy))))
+        _ => .Pass
+    } }
+}
+
+@derive(Copy)
+pub struct FileRowLook { pub width: f32, pub on: bool, pub dir: bool, pub icon: f32, pub toned: bool = false, pub press: bool = true }
+
+/// A changed file: its status, name and counts, and its directory when there is room.
+pub fn App.file_row(s: App, mut v: ui.View<Msg>, ix: u64, f: DiffFile, look: FileRowLook) {
+    let t: view Theme = s.theme
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: if look.on { .Some(t.hover) } else { .None }, hover_bg: if look.press { .Some(t.hover) } else { .None } })
+    let count_font = ui.Font.sized(TEXT_XSMALL, FACE)
+    let name_font = ui.Font.sized(TEXT_SMALL, FACE)
+    let added = if f.binary { "" } else { f.added_label() }
+    let deleted = if f.binary { "bin" } else { "−${f.deletions}" }
+    let gap = SPACE_3
+    let room = look.width - SPACE_4 * 2.0 - 12.0 - look.icon - v.measure_text(added, count_font) - v.measure_text(deleted, count_font) - gap * 4.0
+    let name = elide(mut v, base_name(f.path), name_font, room)
+    let left = room - v.measure_text(name, name_font) - gap
+    let ink = if look.toned { status_ink(f.status, t) } else if f.status == .Conflicted { t.git_conflict } else { t.muted }
+    v.row_ix(ix, ui.Box { h: .Fixed(ROW_H), align: .Center, gap, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        v.text_box("s", status_letter(f.status), .Fixed(12.0), .Hug, v.style(type_style(TEXT_UI, ui.FACE_MONO, ink)))
+        s.file_icon(mut v, file_mark(base_name(f.path)), look.icon)
+        v.text("n", name, v.style(type_style(TEXT_SMALL, FACE, t.text)))
+        if look.dir && left > 12.0 {
+            let dir = elide(mut v, parent_dir(f.path), count_font, left)
+            v.text("d", dir, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        }
+        v.space()
+        v.text("a", added, v.style(type_style(TEXT_XSMALL, FACE, t.git_added)))
+        v.text("r", deleted, v.style(type_style(TEXT_XSMALL, FACE, if f.binary { t.subtle } else { t.git_deleted })))
+    }
+}
+
+priv fn status_ink(x: DiffStatus, t: Theme) -> ui.Color {
+    match x { .Added => t.git_added, .Modified => t.git_modified, .Deleted => t.git_deleted, .Conflicted => t.git_conflict }
+}
+
+priv fn App.draw_commit(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let n = s.git.files.len()
+    v.col("commit", ui.Box { h: .Fixed(s.commit_box_h()), gap: SPACE_3, pad: ui.Insets { left: 0.0, right: 0.0, top: SPACE_3, bottom: 0.0 } }) { mut v =>
+        draw_area(mut v, "message", s.git.message, "What this change does", MESSAGE_H, t, { move m => .Git(.Message(move m)) })
+        v.row("go", ui.Box { h: .Fixed(CONTROL_SMALL), align: .Center }) { mut v =>
+            small_button(mut v, "draft", if s.git.drafting == .Asked { "Drafting…" } else { "Draft message" }, .Ghost, s.git.can_draft(), t, .Git(.Draft))
+            v.space()
+            let label = if s.git.committing { "Committing…" } else if n == 0 { "Nothing to commit" } else { "Commit ${count_of(n, "file")}" }
+            small_button(mut v, "do", "$label ⌘↩", .Contrast, s.git.committable(), t, .Git(.Commit))
+        }
+        let (note, ink) = s.commit_note()
+        if note == COMMIT_HINT { v.text("hint", elide(mut v, note, ui.Font.sized(TEXT_XSMALL, FACE), s.rail_w()), v.style(type_style(TEXT_XSMALL, FACE, ink))) }
+        else { v.text_box("note", note, .Fill, .Fixed(NOTE_LINE_H * 2.0), v.style(type_style(TEXT_XSMALL, FACE, ink))) }
+    }
+}
+
+/// The hint keeps to one line; what went wrong gets two.
+priv fn App.commit_box_h(s: App) -> f32 { COMMIT_BOX_H + NOTE_LINE_H * (if s.commit_note().0 == COMMIT_HINT { 1.0 } else { 2.0 }) }
+
+priv fn App.commit_note(s: App) -> (str, ui.Color) {
+    let t: view Theme = s.theme
+    let g = s.git
+    if g.committing { return ("Committing…", t.subtle) }
+    if g.drafting == .Asked { return ("Drafting a message…", t.subtle) }
+    if g.commit_error.len() > 0 {
+        let what = if g.drafting == .Refused { "Could not draft a message." } else { "The daemon refused the commit." }
+        return ("$what ${g.commit_error}", t.warning.text)
+    }
+    let stuck = g.conflicts()
+    if stuck > 0 { return ("Resolve ${count_of(stuck, "file")} in conflict before committing.", t.warning.text) }
+    if g.drafting == .Dropped { return ("A draft arrived after you started typing, so your words were kept.", t.warning.text) }
+    if g.wordless { return ("Write what this change does first.", t.warning.text) }
+    if g.committed { return ("Committed", t.subtle) }
+    (COMMIT_HINT, t.subtle)
+}
+

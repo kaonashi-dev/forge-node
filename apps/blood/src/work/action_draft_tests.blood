@@ -1,0 +1,191 @@
+namespace forge
+
+const OLD_HASH: str = "aaaa"
+const NEW_HASH: str = "bbbb"
+const A_LINT: Id = Id { hi: 5, lo: 1 }
+const A_DEV: Id = Id { hi: 5, lo: 2 }
+
+/// A suggestion as the daemon sends one.
+priv fn offer(label: str, command: str, source: Val, from: str, after: Vec<Val>, saved_as: Val) -> Val {
+    .Map([
+        ("label", .Text(label.clone())), ("command", .Text(command.clone())), ("kind", .Text("dev")), ("cwd", .Nil)
+        ("single_instance", .Yes(true)), ("pinned", .Yes(false)), ("ready", .Map([("kind", .Text("none"))])), ("port", .Nil)
+        ("depends_on", .List(after.clone())), ("source", source.clone()), ("detected_from", .Text(from.clone())), ("saved_as", saved_as.clone())
+    ])
+}
+
+/// A saved `lint`, and a saved `dev` imported from an older file.
+priv fn with_actions() -> App {
+    let s = sample()
+    s.store.actions.push(ProjectAction { id: A_DEV, project: ATLAS, label: "dev", command: "old", source: .Repo { hash: OLD_HASH }, position: 1, created_at: "2026-12-01T00:00:00Z" })
+    s.store.actions.push(ProjectAction { id: A_LINT, project: ATLAS, label: "lint", command: "npm run lint", gate: true, position: 0 })
+    s
+}
+
+/// The editor open on them, with the file read again: `dev` changed and `db` is new.
+priv fn actions_open() -> App fails { msgpack.Error } {
+    let s = with_actions()
+    agents(mut s, .EditActions(HERE))
+    s.outbox.clear()
+    let file: Val = .Map([("kind", .Text("repo")), ("file_hash", .Text(NEW_HASH))])
+    let offers: Vec<Val> = [offer("dev", "new", file, ".forge/actions.toml", [.Text("DB")], .Ident(A_DEV)), offer("db", "docker up", file, ".forge/actions.toml", [], .Nil)]
+    let d = doc(.Map([
+        ("suggestions", .List([offer("test", "npm test", .Map([("kind", .Text("detected"))]), "package.json", [], .Nil)]))
+        ("repo_file", .Map([("actions", .List(offers)), ("error", .Nil), ("drift", .List([.Ident(A_DEV)]))])), ("truncated", .Yes(false))
+    ]))?
+    let _ = s.agents_reply(.SuggestActions { workspace: HERE }, d, d.root())
+    s
+}
+
+priv fn edits(mut s: App, move m: ActionsMsg) { agents(mut s, .Actions(move m)) }
+
+priv fn row_named(s: App, origin: Origin, label: str) -> u64 { s.agents.actions.rows.find_index({ r => r.origin == origin && r.action.label == label }) ?? 999 }
+
+priv fn open_on(mut s: App, ix: u64) {
+    let .Some(line) = s.agents.actions.lines.find_index({ x => x == .Row(ix) }) else { assert false; return }
+    edits(mut s, .Open(line))
+}
+
+priv fn to_save(s: App) -> Vec<ProjectAction> {
+    if s.agents_request() is .Ok(.SetActions { project, actions }) { assert project == ATLAS; return actions.clone() }
+    []
+}
+
+test "the repository only offers: nothing of its file is ticked until a person ticks it" {
+    let s = actions_open()?
+    for r in s.agents.actions.rows { assert r.include == (r.origin == .Saved) }
+    assert s.agents.actions.offered && s.agents.actions.rows[1].drift && !s.agents.actions.rows[0].drift
+    let kept = to_save(s)
+    assert [a.command.clone() for a in kept] == ["npm run lint", "old"]
+}
+
+test "an update replaces the saved action under its id and place, with the new hash" {
+    let s = actions_open()?
+    let dev = row_named(s, .Repo, "dev")
+    edits(mut s, .Include(dev))
+    assert draft_summary(s.agents.actions.rows) == "1 to update"
+    let set = to_save(s)
+    assert set.len() == 2 && set[1].id == A_DEV && set[1].command == "new" && set[1].position == 1
+    assert set[1].source == .Repo { hash: NEW_HASH } && set[0].gate
+    assert set[1].depends_on.is_empty()
+    let db = row_named(s, .Repo, "db")
+    edits(mut s, .Include(db))
+    let both = to_save(s)
+    assert both.len() == 3 && both[1].depends_on == [both[2].id]
+    assert draft_summary(s.agents.actions.rows) == "1 to add · 1 to update"
+}
+
+test "an unticked saved action is removed, and nobody waits for it any more" {
+    let s = with_actions()
+    s.store.actions[0].depends_on = [A_LINT]
+    agents(mut s, .EditActions(HERE))
+    s.suggestions_failed(HERE, "no such folder")
+    assert s.ask.error.contains("no such folder") && s.agents.actions.rows.len() == 2
+    edits(mut s, .Include(0))
+    let set = to_save(s)
+    assert set.len() == 1 && set[0].id == A_DEV && set[0].position == 0 && set[0].depends_on.is_empty()
+}
+
+test "a new action is written in the form and saved last" {
+    let s = actions_open()?
+    edits(mut s, .Add)
+    assert s.agents_request() is .Err(unnamed) && unnamed.contains("no label")
+    edits(mut s, .Label(" serve "))
+    assert s.agents_request() is .Err(idle) && idle.contains("no command")
+    edits(mut s, .Command("bun run serve"))
+    edits(mut s, .Kind(.Dev))
+    edits(mut s, .Folder("apps/web"))
+    edits(mut s, .Single)
+    edits(mut s, .After(A_LINT))
+    let set = to_save(s)
+    let last = set[set.len() - 1]
+    assert last.label == "serve" && last.kind == .Dev && last.cwd == "apps/web" && !last.single && last.depends_on == [A_LINT] && !last.id.is_none()
+    edits(mut s, .Drop)
+    assert to_save(s).len() == 2
+}
+
+test "only what this dialog added can be dropped" {
+    let s = actions_open()?
+    open_on(mut s, 0)
+    edits(mut s, .Drop)
+    assert s.agents.actions.rows.len() == 5
+}
+
+test "a port and an output are checked before they are sent" {
+    let s = actions_open()?
+    open_on(mut s, 0)
+    edits(mut s, .Ready(.Port))
+    assert to_save(s)[0].port == .Some(ActionPort { base: 3000 })
+    edits(mut s, .Port("70000"))
+    assert s.agents_request() is .Err(high) && high.contains("65535")
+    edits(mut s, .Port(""))
+    assert s.agents_request() is .Err(none) && none.contains("needs a port")
+    edits(mut s, .Port("5173"))
+    edits(mut s, .PerWorktree)
+    assert to_save(s)[0].port == .Some(ActionPort { base: 5173, per_worktree: false })
+    edits(mut s, .Ready(.Output))
+    edits(mut s, .Pattern("listening"))
+    edits(mut s, .Ready(.Running))
+    edits(mut s, .Ready(.Output))
+    assert to_save(s)[0].ready is .Output { pattern, .. } && pattern == "listening"
+    edits(mut s, .Pattern(" "))
+    assert s.agents_request() is .Err(_)
+}
+
+test "two labels that differ only in case are refused, and so is a set over the cap" {
+    let s = actions_open()?
+    let found = row_named(s, .Suggested, "test")
+    edits(mut s, .Include(found))
+    edits(mut s, .Label("LINT"))
+    open_on(mut s, found)
+    edits(mut s, .Label("LINT"))
+    assert s.agents_request() is .Err(twice) && twice.contains("LINT")
+    let rows: Vec<DraftRow> = []
+    for i in 0..33u64 { rows.push(DraftRow { action: ProjectAction { id: Id { hi: 6, lo: i + 1 }, project: ATLAS, label: "a$i", command: "x" } }) }
+    assert checked_set(rows) is .Err(many) && many.contains("32") && many.contains("33")
+    rows.truncate(32)
+    assert checked_set(rows) is .Ok(set) && set.len() == 32
+}
+
+test "the filter narrows the list, never what is saved, and rows move within what is listed" {
+    let s = actions_open()?
+    edits(mut s, .Filter("package"))
+    assert s.agents.actions.lines.len() == 2 && s.open_row() == .Some(2)
+    assert to_save(s).len() == 2
+    edits(mut s, .Filter(""))
+    open_on(mut s, 0)
+    assert s.row_neighbour(0, false) is .None && s.row_neighbour(1, true) is .None
+    edits(mut s, .Move(true))
+    assert [a.label.clone() for a in to_save(s)] == ["dev", "lint"] && s.open_row() == .Some(1)
+}
+
+test "suggestions for a closed editor or another checkout are dropped, and a new connection asks again" {
+    let s = with_actions()
+    agents(mut s, .EditActions(HERE))
+    assert s.outbox.len() == 1 && s.outbox[0] is .SuggestActions { workspace } && workspace == HERE
+    assert s.agents_request() is .Err(early) && early.contains("reading")
+    let d = doc(.Map([("suggestions", .List([])), ("repo_file", .Nil), ("truncated", .Yes(true))]))?
+    let _ = s.agents_reply(.SuggestActions { workspace: W_OTHER }, d, d.root())
+    assert s.agents.actions.load == .Loading
+    s.agents_reconnected()
+    assert s.outbox.len() == 2
+    let _ = s.agents_reply(.SuggestActions { workspace: HERE }, d, d.root())
+    assert s.agents.actions.load == .Ready && s.agents.actions.cut && s.agents.actions.rows.len() == 2
+    edits(mut s, .Label("mine"))
+    let _ = s.agents_reply(.SuggestActions { workspace: HERE }, d, d.root())
+    assert s.agents.actions.rows[0].action.label == "mine"
+}
+
+test "an action survives the wire whole" {
+    let a = ProjectAction {
+        id: A_DEV, project: ATLAS, label: "dev", command: "bun dev {port}", kind: .Dev, cwd: "apps/web", single: false, pinned: true, gate: true
+        ready: .Output { pattern: "localhost:", timeout_s: 90 }, port: .Some(ActionPort { base: 5173, per_worktree: false })
+        depends_on: [A_LINT], source: .Repo { hash: NEW_HASH }, position: 4, created_at: "2026-12-01T00:00:00Z"
+    }
+    let bare = ProjectAction { id: A_LINT, project: ATLAS, label: "lint", command: "x", ready: .Port { timeout_s: 60 }, source: .Detected }
+    let d = msgpack.Doc.decode(encode_request(1, .SetActions { project: ATLAS, actions: [a.clone(), bare.clone()] }))?
+    let .Some(list) = d.get(wire_body(d, "SetProjectActions"), "actions") else { assert false; return }
+    let it = d.array_iter(list)
+    assert it.next() is .Some(first) && decode_action(d, first) == a
+    assert it.next() is .Some(second) && decode_action(d, second) == bare
+}

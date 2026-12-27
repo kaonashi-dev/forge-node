@@ -1,0 +1,271 @@
+namespace forge
+
+// The editor's keys, and what the ones that are not typing do.
+
+@derive(Copy, Eq, Show)
+pub enum CodeCommand {
+    Comment, Indent, Outdent, MoveUp, MoveDown, CopyUp, CopyDown, DeleteLine
+    SelectLine, SelectNext, SelectEvery, CaretUp, CaretDown
+    Fold, Unfold, UnfoldAll, NextChange, PreviousChange
+    Define, GoBack, GoToLine, Complete, Bigger, Smaller, ActualSize
+    /// Takes away what is open or added: a list, the extra carets, then the find bar.
+    Cancel
+}
+
+priv fn code_chord(ch: u32, mods: ui.Mods) -> Option<CodeCommand> {
+    if mods.ctrl {
+        if mods.cmd || mods.opt { return .None }
+        return match ch { '-' => .Some(.GoBack), 'k' => .Some(.DeleteLine), 'l' => .Some(.SelectLine), '/' => .Some(.Comment), _ => .None }
+    }
+    if !mods.cmd { return .None }
+    if mods.opt {
+        return match ch {
+            'l' => .Some(.GoToLine)
+            '[' => .Some(.Fold)
+            ']' => .Some(if mods.shift { .UnfoldAll } else { .Unfold })
+            _ => .None
+        }
+    }
+    match ch {
+        // Where / is ⇧7 the chord comes with Shift.
+        '/' => .Some(.Comment)
+        '=' | '+' => .Some(.Bigger)
+        'k' => if mods.shift { .Some(.DeleteLine) } else { .None }
+        'l' => if mods.shift { .Some(.SelectEvery) } else { .None }
+        'b' => if mods.shift { .None } else { .Some(.Define) }
+        'd' => if mods.shift { .None } else { .Some(.SelectNext) }
+        '-' => if mods.shift { .None } else { .Some(.Smaller) }
+        '0' => if mods.shift { .None } else { .Some(.ActualSize) }
+        ']' => if mods.shift { .None } else { .Some(.Indent) }
+        '[' => if mods.shift { .None } else { .Some(.Outdent) }
+        _ => .None
+    }
+}
+
+pub fn code_command(key: ui.KeyIn, mods: ui.Mods) -> Option<CodeCommand> {
+    let plain = !mods.cmd && !mods.ctrl
+    match key {
+        .Char { ch } => code_chord(ch, mods)
+        .F { n: 12 } => if plain && !mods.opt { .Some(.Define) } else { .None }
+        .F { n: 5 } => if plain && mods.opt { .Some(if mods.shift { .PreviousChange } else { .NextChange }) } else { .None }
+        .Tab => if plain && !mods.opt && mods.shift { .Some(.Outdent) } else { .None }
+        .Space => if mods.ctrl && !mods.cmd && !mods.opt { .Some(.Complete) } else { .None }
+        .Escape => if plain && !mods.opt && !mods.shift { .Some(.Cancel) } else { .None }
+        .Up | .Down => {
+            let down = key == .Down
+            if mods.cmd && mods.ctrl && !mods.opt { return .Some(if down { .MoveDown } else { .MoveUp }) }
+            if !plain || !mods.opt { return .None }
+            if mods.shift { .Some(if down { .CopyDown } else { .CopyUp }) } else { .Some(if down { .CaretDown } else { .CaretUp }) }
+        }
+        _ => .None
+    }
+}
+
+/// What a key does in the code area; `.None` leaves it to the window's shortcuts.
+pub fn code_key(key: ui.KeyIn, mods: ui.Mods) -> Option<FilesMsg> {
+    if code_command(key, mods) is .Some(command) { return .Some(.Do(command)) }
+    if mods.cmd && mods.opt { return match key { .Char { ch: 'f' } => .Some(.Replace(.Show)), _ => .None } }
+    let edit = ui.edit_key(key, mods)
+    if edit != .Pass { return .Some(.Edit(edit)) }
+    if mods.ctrl { return .None }
+    if mods.cmd {
+        return match key {
+            .Char { ch: 's' } => .Some(.Save)
+            .Char { ch: 'w' } => .Some(.Close)
+            .Char { ch: 'f' } => .Some(.Find)
+            .Char { ch: 'g' } => .Some(.FindStep(!mods.shift))
+            .Up => .Some(.Edge { end: false, extend: mods.shift })
+            .Down => .Some(.Edge { end: true, extend: mods.shift })
+            _ => .None
+        }
+    }
+    match key {
+        .Enter => .Some(.NewLine)
+        .Tab => .Some(.Tab)
+        .Space => .Some(.Type(" "))
+        .Up => .Some(.Lines { by: -1, extend: mods.shift })
+        .Down => .Some(.Lines { by: 1, extend: mods.shift })
+        .PageUp => .Some(.Page { down: false, extend: mods.shift })
+        .PageDown => .Some(.Page { down: true, extend: mods.shift })
+        .F { n: 3 } => .Some(.FindStep(!mods.shift))
+        _ => .None
+    }
+}
+
+/// The line that starts the next (true) or previous run of lines git says changed, wrapping.
+pub fn TextBuf.change_from(b: TextBuf, line: u64, down: bool) -> Option<u64> {
+    let n = b.rows.len()
+    for i in 1..=n {
+        let at = (if down { line + i } else { line + n - i }) % n
+        if b.rows[at].mark != .None && (at == 0 || b.rows[at - 1].mark == .None) { return .Some(at) }
+    }
+    .None
+}
+
+pub fn App.run_command(mut s: App, ix: u64, command: CodeCommand, mut c: ui.Cmds<Msg>) {
+    match command {
+        .Comment => if !s.files.buffers[ix].text.toggle_comment() && s.files.buffers[ix].text.words.comment.is_empty() { s.files.editing.note = "This language has no line comment" }
+        .Indent => s.files.buffers[ix].text.indent_lines(true)
+        .Outdent => s.files.buffers[ix].text.indent_lines(false)
+        .MoveUp => s.files.buffers[ix].text.move_lines(false)
+        .MoveDown => s.files.buffers[ix].text.move_lines(true)
+        .CopyUp => s.files.buffers[ix].text.duplicate_lines(false)
+        .CopyDown => s.files.buffers[ix].text.duplicate_lines(true)
+        .DeleteLine => s.files.buffers[ix].text.delete_lines()
+        .SelectLine => s.files.buffers[ix].text.select_line()
+        .SelectNext => s.files.buffers[ix].text.select_next()
+        .SelectEvery => { s.files.buffers[ix].text.select_every(); return }
+        .CaretUp => s.files.buffers[ix].add_caret_row(false)
+        .CaretDown => s.files.buffers[ix].add_caret_row(true)
+        .Fold => { s.files.buffers[ix].fold_here(true); s.scroll_file(ix, 0.0, 0.0) }
+        .Unfold => { s.files.buffers[ix].fold_here(false); s.scroll_file(ix, 0.0, 0.0) }
+        .UnfoldAll => { s.files.buffers[ix].unfold_all(); s.scroll_file(ix, 0.0, 0.0) }
+        .NextChange => s.go_to_change(ix, true)
+        .PreviousChange => s.go_to_change(ix, false)
+        .Define => { s.look_up(ix); return }
+        .GoBack => { s.jump_back(mut c); return }
+        .GoToLine => { s.ask_line(ix, mut c); return }
+        .Complete => { s.offer_words(ix); return }
+        .Bigger => { s.zoom_editor(.Some(true)); return }
+        .Smaller => { s.zoom_editor(.Some(false)); return }
+        .ActualSize => { s.zoom_editor(.None); return }
+        .Cancel => { s.cancel_editing(ix); return }
+    }
+    s.keep_in_view(ix)
+}
+
+pub fn FileBuffer.add_caret_row(mut b: FileBuffer, down: bool) {
+    b.refresh()
+    b.text.add_caret_row(down, b.folds)
+}
+
+/// Folds (true) or unfolds the innermost block the caret is in.
+pub fn FileBuffer.fold_here(mut b: FileBuffer, shut: bool) {
+    b.refresh()
+    let line = b.text.caret.line
+    loop {
+        let last = fold_end(b.text.rows, line) ?? 0
+        if last >= b.text.caret.line && b.text.rows[line].folded != shut { break }
+        if line == 0 { return }
+        line -= 1
+    }
+    b.fold(line)
+}
+
+pub fn FileBuffer.unfold_all(mut b: FileBuffer) {
+    for row in mut b.text.rows { row.folded = false }
+    b.folds = Folds {}
+}
+
+/// Folds or unfolds the block `line` heads, taking a caret it hides to that line.
+pub fn FileBuffer.fold(mut b: FileBuffer, line: u64) {
+    b.refresh()
+    if !can_fold(b.text.rows, line) { return }
+    b.text.rows[line].folded = !b.text.rows[line].folded
+    b.folds = b.text.fold_again()
+    if b.folds.hides(b.text.caret.line) { b.text.place(CodePos { line, col: b.text.caret.col }, false) }
+}
+
+priv fn App.go_to_change(mut s: App, ix: u64, down: bool) {
+    let line = s.files.buffers[ix].text.caret.line
+    match s.files.buffers[ix].text.change_from(line, down) {
+        .Some(at) => s.files.buffers[ix].text.place(CodePos { line: at, col: 0 }, false)
+        .None => s.files.editing.note = "No changes in this file"
+    }
+}
+
+/// Whether Escape has anything to take away here; otherwise the window hears it.
+pub fn App.can_cancel(s: App, ix: u64) -> bool { s.files.editing.list is .Some(_) || !s.files.buffers[ix].text.others.is_empty() || s.files.find.open }
+
+priv fn App.cancel_editing(mut s: App, ix: u64) {
+    if std.mem.replace(mut s.files.editing.list, .None) is .Some(_) { return }
+    if s.files.buffers[ix].text.keep_one() { return }
+    s.files.find.open = false
+}
+
+priv fn App.ask_line(mut s: App, ix: u64, mut c: ui.Cmds<Msg>) {
+    let b = s.files.buffers[ix]
+    s.prompt(Prompt {
+        title: "Go to line", field: .Some(PromptField { hint: "1 to ${b.text.rows.len()}", text: "" })
+        go: "Go", act: .GoToLine { workspace: b.workspace, path: b.path.clone() }
+    }, mut c)
+}
+
+/// `12` or `12:5`, counted from 1.
+pub fn line_answer(workspace: Id, path: str, text: str) -> PromptAnswer {
+    let parts = text.split(":")
+    let line = (try parts[0].trim().parse_u64()).ok() ?? 0
+    let col: u64 = if parts.len() > 1 { (try parts[1].trim().parse_u64()).ok() ?? 0 } else { 1 }
+    if line == 0 || col == 0 || parts.len() > 2 { return .Wrong("Enter a line number, like 12 or 12:5") }
+    .Do(.Files(.GoTo { workspace, path: path.clone(), line: line - 1, cell: col - 1 }))
+}
+
+// ---- Dragging
+
+/// A press held in the text. `x` and `y` are where the pointer is now.
+@derive(Copy)
+pub struct CodeDrag {
+    line: u64
+    cell: u64
+    /// Held with ⌥: a block of text, the same cells of every line.
+    pub column: bool = false
+    pub x: f32
+    pub y: f32
+    /// A step of scrolling is on its way.
+    pub rolling: bool = false
+}
+
+const DRAG_STEP_MS: i64 = 16
+const DRAG_STEP_MAX: f32 = 48.0
+
+/// What a press does: ⌘ or ⌃ asks where a symbol is declared, ⌥ adds a caret, ⇧ extends.
+pub fn App.press_code(mut s: App, ix: u64, x: f32, y: f32, clicks: u32, mods: ui.Mods) {
+    if s.fold_under(ix, x, y) is .Some(line) { s.files.buffers[ix].fold(line); s.scroll_file(ix, 0.0, 0.0); return }
+    let at = s.pos_at(ix, x, y)
+    s.files.editing.list = .None
+    if (mods.cmd || mods.ctrl) && !mods.opt && !mods.shift {
+        s.files.buffers[ix].text.place(at, false)
+        s.look_up(ix)
+        return
+    }
+    let column = mods.opt && !mods.cmd && !mods.ctrl && !mods.shift
+    if column { s.files.buffers[ix].text.toggle_caret(at) } else { s.files.buffers[ix].text.place(at, mods.shift) }
+    s.files.editing.drag = .Some(CodeDrag { line: at.line, cell: s.cell_at(ix, x), column, x, y })
+    if clicks == 2 { s.files.buffers[ix].text.select_word() } else if clicks > 2 { s.files.buffers[ix].text.select_line() }
+}
+
+pub fn App.drag_code(mut s: App, ix: u64, x: f32, y: f32, mut c: ui.Cmds<Msg>) {
+    let .Some(d) = s.files.editing.drag else { return }
+    let past = s.drag_past(ix, y)
+    s.files.editing.drag = .Some(CodeDrag { x, y, rolling: past != 0.0, ..d })
+    if past != 0.0 && !d.rolling { c.after(std.time.millis(DRAG_STEP_MS), .Files(.DragOn)) }
+    s.drag_to(ix)
+}
+
+/// How far a drag scrolls in one step: faster the further the pointer is past the edge.
+priv fn App.drag_past(s: App, ix: u64, y: f32) -> f32 {
+    let h = s.code_size(ix).h
+    let past = if y < 0.0 { y } else if y > h { y - h } else { 0.0 }
+    std.num.clamp(past * 0.4, 0.0 - DRAG_STEP_MAX, DRAG_STEP_MAX)
+}
+
+priv fn App.drag_to(mut s: App, ix: u64) {
+    let .Some(d) = s.files.editing.drag else { return }
+    let at = s.pos_at(ix, d.x, std.num.clamp(d.y, 0.0, std.f32.max(s.code_size(ix).h - 1.0, 0.0)))
+    if d.column {
+        let cell = s.cell_at(ix, d.x)
+        if at.line != d.line || cell != d.cell { s.files.buffers[ix].text.select_column(d.line, d.cell, at.line, cell) }
+    } else { s.files.buffers[ix].text.place(at, true) }
+    s.keep_in_view(ix)
+}
+
+/// Goes on scrolling while the pointer is held past the top or the bottom.
+pub fn App.drag_on(mut s: App, ix: u64, mut c: ui.Cmds<Msg>) {
+    let .Some(d) = s.files.editing.drag else { return }
+    let by = s.drag_past(ix, d.y)
+    s.files.editing.drag = .Some(CodeDrag { rolling: by != 0.0, ..d })
+    if by == 0.0 { return }
+    s.scroll_file(ix, 0.0, by)
+    s.drag_to(ix)
+    c.after(std.time.millis(DRAG_STEP_MS), .Files(.DragOn))
+}

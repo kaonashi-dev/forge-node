@@ -1,0 +1,217 @@
+namespace forge
+
+pub fn App.ask_executable(mut s: App, provider: str, mut c: ui.Cmds<Msg>) {
+    let .Some(ix) = s.store.provider_ix(provider) else { return }
+    let now = match s.store.providers[ix].executable { .Some(path) => path.clone(), .None => "" }
+    let field = PromptField { hint: "Leave empty to use what detection finds", text: move now }
+    s.prompt(Prompt {
+        title: "Program for ${s.store.providers[ix].name}"
+        body: "The full path of the program to launch. The daemon runs it once with --version before it accepts it."
+        field: .Some(move field), go: "Use this program", busy: "Checking…", act: .SetExecutable(provider.clone())
+    }, mut c)
+}
+
+/// The answer to the program prompt.
+pub fn executable_answer(provider: str, text: str) -> PromptAnswer {
+    if text.is_empty() { return .Ask(.SetExecutable { provider: provider.clone(), path: .None }) }
+    if text.starts_with("~") { return .Wrong("Write the path in full: ~ is not expanded") }
+    if !text.starts_with("/") { return .Wrong("Enter an absolute path, starting with /") }
+    .Ask(.SetExecutable { provider: provider.clone(), path: .Some(text.clone()) })
+}
+
+/// The probe's result came before this answer, so the store already holds it.
+pub fn App.executable_set(mut s: App, provider: str) {
+    let .Some(ix) = s.store.provider_ix(provider) else { return }
+    let p = s.store.providers[ix]
+    let (title, detail) = if p.installed { ("${p.name} runs ${p.executable ?? p.id}", p.detection()) } else { ("${p.name} cannot be launched", p.detection()) }
+    let failed = !p.installed
+    s.notify_about(title, detail, failed)
+}
+
+pub fn App.page_agents(s: App, mut v: ui.View<Msg>) {
+    s.draw_default_agent(mut v)
+    s.draw_providers(mut v)
+    s.draw_profiles(mut v)
+}
+
+/// One way ⇧⌘A can start, as the page lists it.
+priv struct DefaultRow { what: DefaultAgent, label: str, note: str, on: bool }
+
+priv fn App.default_rows(s: App) -> Vec<DefaultRow> {
+    let out: Vec<DefaultRow> = [DefaultRow { what: .Ask, label: "Ask each time", note: "Open the launch palette and pick.", on: true }, DefaultRow { what: .Shell, label: "Blank terminal", note: "A shell, without an agent.", on: true }]
+    let ready = s.store.agent_choices()
+    for p in s.store.providers {
+        let bare = AgentRef { provider: p.id.clone() }
+        out.push(DefaultRow { what: bare.as_default(), label: p.name.clone(), note: p.detection(), on: ready.any({ x => x.agent == bare }) })
+    }
+    for x in s.store.profiles {
+        let own = AgentRef { provider: x.provider.clone(), profile: x.id }
+        out.push(DefaultRow { what: own.as_default(), label: x.name.clone(), note: "profile · ${x.provider}", on: ready.any({ y => y.agent == own }) })
+    }
+    out
+}
+
+const DEFAULT_COLUMNS: u64 = 3
+
+priv fn App.draw_default_agent(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let rows = s.default_rows()
+    let now = s.default_agent()
+    // A default that was deleted or never existed asks, so the page says so.
+    let known = rows.find_index({ r => r.what == now }) ?? 0
+    let wide = (s.column_w() - CARD_PAD * 2.0 - SPACE_6 * 2.0) / DEFAULT_COLUMNS.to_f32()
+    section(mut v, "default", "Default agent", "Starts with ⇧⌘A. Ask opens the launch palette each time.", t, { _ => () }, { mut v =>
+        v.col("grid", ui.Box { h: .Hug, gap: SPACE_6, pad: ui.Insets.xy(0.0, CARD_ROW_PAD) }) { mut v =>
+            let from: u64 = 0
+            while from < rows.len() {
+                let end = std.num.min(from + DEFAULT_COLUMNS, rows.len())
+                v.row_at("line", from, ui.Box { h: .Hug, gap: SPACE_6 }) { mut v =>
+                    for i in from..end { default_row(mut v, i, rows[i], i == known, wide, t) }
+                }
+                from = end
+            }
+        }
+        if !rows[known].on {
+            card_row(mut v, "stale", false, t) { mut v =>
+                v.text_box("w", "${rows[known].label} cannot be launched now, so ⇧⌘A asks.", .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.warning.text)))
+            }
+        }
+    })
+}
+
+priv fn default_row(mut v: ui.View<Msg>, ix: u64, r: DefaultRow, on: bool, wide: f32, t: Theme) {
+    v.row_at("d", ix, ui.Box { w: .Fixed(wide), h: .Hug, gap: SPACE_4, style: v.style(ui.Style { opacity: if r.on { 1.0 } else { 0.5 } }) }) { mut v =>
+        let ring = v.style(ui.Style { corners: .Circle, bg: .Some(if on { t.accent.solid } else { t.bg }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(t.border_strong) })
+        v.row("m", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+            if on { dot(mut v, "d", t.accent.fg) }
+        }
+        v.col("w", ui.Box { h: .Hug, gap: SPACE_1 }) { mut v =>
+            v.text("l", r.label, v.style(type_style(TEXT_UI, FACE, t.text)))
+            v.text_box("n", r.note, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+        }
+    }
+    if r.on { v.on_click(.Agents(.MakeDefault(r.what.clone()))) }
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn App.draw_providers(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let found: u64 = 0
+    for p in s.store.providers { if p.installed { found += 1 } }
+    let busy = s.agents.detecting
+    v.col("providers", ui.Box { h: .Hug, gap: SPACE_5 }) { mut v =>
+        page_head(mut v, "Providers", "$found detected. Off hides a provider from every agent picker.", t) { mut v =>
+            kit_button(mut v, "rescan", if busy { "Looking…" } else { "Rescan" }, .Outline, .Small, !busy, t, .Agents(.Rescan))
+        }
+        if s.store.providers.is_empty() {
+            card(mut v, "none", t) { mut v => card_row(mut v, "r", true, t) { mut v => v.text("t", "The daemon has not reported any provider.", v.style(type_style(TEXT_UI, FACE, t.muted))) } }
+        }
+        for i in 0..s.store.providers.len() { s.provider_card(mut v, i) }
+    }
+}
+
+priv fn page_head(mut v: ui.View<Msg>, title: str, why: str, t: Theme, action: |mut ui.View<Msg>| -> ()) {
+    v.row("head", ui.Box { h: .Hug, align: .End, gap: SPACE_6 }) { mut v =>
+        v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+            v.text("t", title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+            v.describe_heading()
+            v.text_box("d", why, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted)))
+        }
+        action(mut v)
+    }
+}
+
+priv fn App.provider_card(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let p = s.store.providers[ix]
+    let bare = AgentRef { provider: p.id.clone() }
+    let shown = s.store.agent_shown(bare)
+    let is_default = s.default_agent().is(bare)
+    let strong = type_style(TEXT_UI, FACE_MEDIUM, t.text)
+    let quiet = type_style(TEXT_UI, FACE, t.muted)
+    let room = s.column_w() - CARD_PAD * 2.0
+    card(mut v, "a$ix", t) { mut v =>
+        card_row(mut v, "head", true, t) { mut v =>
+            glyph(mut v, "i", provider_glyph(p.id), ICON_BUTTON, if p.installed { t.text } else { t.subtle })
+            v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.row("n", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                    v.text("t", p.name, v.style(if shown { strong } else { quiet }))
+                    if is_default { chip(mut v, "default", "Default", .Accent, t) }
+                }
+                v.text_box("d", "${p.id} · ${p.detection()}", .Fill, .Hug, v.style(quiet))
+            }
+            if !is_default && shown && p.installed { kit_button(mut v, "make", "Make default", .Muted, .Small, true, t, .Agents(.MakeDefault(bare.as_default()))) }
+            switch_with(mut v, "shown", "Show in pickers", shown, t, .Agents(.Show(bare.clone(), !shown)))
+        }
+        card_row(mut v, "program", false, t) { mut v =>
+            v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text("t", "Program", v.style(strong))
+                let named = if p.executable is .Some(path) { path } else if p.binaries.is_empty() { p.id.clone() } else { "Nothing was found. Detection looks for ${std.text.join(p.binaries, ", ")}." }
+                v.text("p", elide_head(mut v, named, quiet.font, room - 190.0), v.style(quiet))
+            }
+            kit_button(mut v, "pick", "Choose…", .Outline, .Small, true, t, .Agents(.PickExecutable(p.id.clone())))
+            kit_button(mut v, "path", "Set path…", .Muted, .Small, true, t, .Agents(.AskExecutable(p.id.clone())))
+        }
+        if !p.args.is_empty() {
+            card_row(mut v, "args", false, t) { mut v =>
+                v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("t", "Default arguments", v.style(strong))
+                    v.text_box("d", "What the daemon passes at launch. Change them per profile, below.", .Fill, .Hug, v.style(quiet))
+                }
+                let words = std.text.join(p.args, " ")
+                v.text("a", elide(mut v, words, quiet.font, room * 0.5), v.style(quiet))
+            }
+        }
+    }
+}
+
+priv fn App.draw_profiles(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    v.col("profiles", ui.Box { h: .Hug, gap: SPACE_5 }) { mut v =>
+        page_head(mut v, "Launch profiles", "A custom executable, account or arguments. Profiles appear wherever an agent is chosen.", t) { mut v =>
+            if !s.store.providers.is_empty() { kit_button(mut v, "new", "New profile", .Outline, .Small, true, t, .Agents(.NewProfile)) }
+        }
+        card(mut v, "list", t) { mut v =>
+            if s.store.profiles.is_empty() { card_row(mut v, "none", true, t) { mut v => v.text("t", "No profiles yet.", v.style(type_style(TEXT_UI, FACE, t.muted))) } }
+            for i in 0..s.store.profiles.len() { s.profile_row(mut v, i) }
+        }
+    }
+}
+
+priv fn App.profile_row(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let p = s.store.profiles[ix]
+    let own = AgentRef { provider: p.provider.clone(), profile: p.id }
+    let shown = s.store.agent_shown(own)
+    let provider = if s.store.provider_ix(p.provider) is .Some(at) { s.store.providers[at].name.clone() } else { p.provider.clone() }
+    let facts: Vec<str> = [move provider]
+    if p.executable is .Some(path) { facts.push(path.clone()) }
+    if p.config_dir is .Some(dir) { facts.push(dir.clone()) }
+    if !p.args.is_empty() { facts.push(std.text.join(p.args, " ")) }
+    let quiet = type_style(TEXT_UI, FACE, t.muted)
+    card_row(mut v, "p$ix", ix == 0, t) { mut v =>
+        glyph(mut v, "i", provider_glyph(p.provider), ICON_BUTTON, t.text)
+        v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+            v.row("n", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.text("t", p.name, v.style(type_style(TEXT_UI, FACE_MEDIUM, if shown { t.text } else { t.muted })))
+                if s.default_agent().is(own) { chip(mut v, "default", "Default", .Accent, t) }
+            }
+            let line = std.text.join(facts, " · ")
+            v.text("d", elide(mut v, line, quiet.font, s.column_w() - CARD_PAD * 2.0 - 320.0), v.style(quiet))
+        }
+        kit_button(mut v, "edit", "Edit", .Muted, .Small, true, t, .Agents(.EditProfile(p.id)))
+        kit_button(mut v, "delete", "Delete…", .Muted, .Small, true, t, .Agents(.AskRemoveProfile(p.id)))
+        switch_with(mut v, "shown", "Show in pickers", shown, t, .Agents(.Show(own.clone(), !shown)))
+    }
+}
+
+/// The file chooser's answer.
+pub fn App.program_picked(mut s: App, what: ProgramFor, path: str) {
+    match what {
+        .Profile => if s.dialog == .EditProfile { s.profile_update(.Executable(path.clone())) }
+        .Provider(provider) => {
+            if s.link != .Up { s.notify("Program not set: the daemon is offline", true); return }
+            s.send(.SetExecutable { provider: provider.clone(), path: .Some(path.clone()) })
+        }
+    }
+}

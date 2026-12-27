@@ -1,0 +1,315 @@
+namespace forge
+
+const TAB_STOP: u64 = 4
+/// In a line's `pair`: nothing stands across from it.
+pub const NO_LINE: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq, Show)
+pub enum LineKind { Context, Added, Removed }
+
+@derive(Copy)
+pub struct InkRun { pub end: u32, pub tone: syntax.Tone }
+
+/// One line of a patch. `at` is its text in `DiffDoc.text`, without the `+`/`-` marker.
+@derive(Copy)
+pub struct DiffLine {
+    pub kind: LineKind
+    pub part: u32
+    /// 1-based line numbers; 0 when the line is not on that side.
+    pub old: u32 = 0
+    pub new: u32 = 0
+    pub at: Bytes
+    pub cols: u32 = 0
+    /// Its syntax runs, as `DiffDoc.inks[inks..inks_end]`; a run's `end` counts from `at.from`.
+    pub inks: u64 = 0
+    pub inks_end: u64 = 0
+    /// The words that differ from its pair, as a range of `DiffDoc.text`.
+    pub words: Bytes = Bytes {}
+    /// The line across from it: the removed line an added one replaces, or the reverse.
+    pub pair: u32 = NO_LINE
+    /// The file ends here without a line break.
+    pub unended: bool = false
+}
+
+pub struct DiffHunk {
+    pub first: u64
+    pub end: u64
+    /// Unchanged lines left out before it.
+    pub skipped: u32
+    pub header: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PartKind { Modified, Added, Deleted, Renamed }
+
+/// One file of a diff.
+pub struct DiffPart {
+    pub path: str
+    pub old_path: str = ""
+    pub kind: PartKind = .Modified
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    pub at_least: bool = false
+    /// Said in place of the lines when there are none.
+    pub note: str = ""
+    /// "100644 → 100755" when the file's mode changed.
+    pub modes: str = ""
+    pub hunks: u64 = 0
+    pub hunks_end: u64 = 0
+    pub last_line: u32 = 0
+    pub folded: bool = false
+}
+
+/// Patches parsed once, when they arrive or are opened; `DiffPlan` lays them out.
+pub struct DiffDoc {
+    pub parts: Vec<DiffPart> = []
+    pub hunks: Vec<DiffHunk> = []
+    pub lines: Vec<DiffLine> = []
+    pub inks: Vec<InkRun> = []
+    pub text: str = ""
+    /// The longest line, in columns.
+    pub cols: u64 = 0
+    /// The last review's findings, each under its line.
+    pub marks: Vec<DiffMark> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hunk { pub old: u32, pub old_n: u32, pub new: u32, pub new_n: u32 }
+
+priv fn read_number(raw: [u8], mut at: u64) -> Option<u32> {
+    let start = at
+    let n: u64 = 0
+    while at < raw.len && raw[at] >= '0' && raw[at] <= '9' && at - start < 9 {
+        n = n * 10 + (raw[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(n.to_u32()) }
+}
+
+/// `12,3` or `12`, which stands for one line.
+priv fn read_range(raw: [u8], mut at: u64, sign: u8) -> Option<(u32, u32)> {
+    if at >= raw.len || raw[at] != sign { return .None }
+    at += 1
+    let .Some(start) = read_number(raw, mut at) else { return .None }
+    if at >= raw.len || raw[at] != ',' { return .Some((start, 1)) }
+    at += 1
+    let .Some(count) = read_number(raw, mut at) else { return .None }
+    .Some((start, count))
+}
+
+pub fn parse_hunk(line: view str) -> Option<Hunk> {
+    if !line.starts_with("@@ ") { return .None }
+    let raw: [u8] = line
+    let at: u64 = 3
+    let .Some((old, old_n)) = read_range(raw, mut at, '-') else { return .None }
+    if at >= raw.len || raw[at] != ' ' { return .None }
+    at += 1
+    let .Some((new, new_n)) = read_range(raw, mut at, '+') else { return .None }
+    let tail: view str = line[at..line.len()]
+    if !tail.starts_with(" @@") { return .None }
+    .Some(Hunk { old, old_n, new, new_n })
+}
+
+/// Appends `line` with tabs expanded and control characters made visible; answers its columns.
+priv fn push_shown(mut out: str, line: view str) -> u64 {
+    let col: u64 = 0
+    for c in line.chars() {
+        if c == '\t' {
+            let n = TAB_STOP - col % TAB_STOP
+            for _ in 0..n { out.push(" ") }
+            col += n
+        } else if c < 32 {
+            // Unicode's control pictures: a lone carriage return shows as ␍.
+            out.push_scalar(0x2400 + c)
+            col += 1
+        } else {
+            out.push_scalar(c)
+            col += if c < 127 { 1 } else { std.text.char_width(std.text.Char(c)) }
+        }
+    }
+    col
+}
+
+priv fn without_cr(line: view str) -> view str {
+    if line.len() > 0 && line.byte(line.len() - 1) == '\r' { line[0..line.len() - 1] } else { line }
+}
+
+priv struct Reader { old: CodeLex, new: CodeLex, spans: Vec<syntax.Span> }
+
+/// The daemon counts an untracked file on the part of its patch it read before the limit.
+pub fn DiffFile.counted_in_part(f: DiffFile) -> bool { f.truncated && f.status == .Added }
+
+/// What to say in place of a patch the daemon did not send, or empty when it did.
+pub fn DiffFile.missing_patch(f: DiffFile) -> str {
+    if f.truncated { return "Patch left out: it is over the daemon's size limit." }
+    if f.binary { return "Binary file not shown" }
+    if f.patch.len() == 0 { return "Git gave no patch for this file." }
+    ""
+}
+
+pub fn DiffDoc.read(files: Vec<DiffFile>) -> DiffDoc {
+    let d = DiffDoc {}
+    for f in files { d.read_file(f) }
+    d
+}
+
+pub fn DiffDoc.read_file(mut d: DiffDoc, f: DiffFile) {
+    let part = DiffPart {
+        path: f.path.clone(), added: f.additions, deleted: f.deletions, at_least: f.counted_in_part(), note: f.missing_patch()
+        kind: match f.status { .Added => .Added, .Deleted => .Deleted, _ => .Modified }, hunks: d.hunks.len()
+    }
+    if part.note.len() == 0 { d.read_patch(mut part, f.patch) }
+    part.hunks_end = d.hunks.len()
+    if part.note.len() == 0 && part.hunks == part.hunks_end { part.note = part.why_empty() }
+    d.parts.push(move part)
+}
+
+priv fn DiffPart.why_empty(p: DiffPart) -> str {
+    if p.kind == .Renamed { return "File moved without changes" }
+    if p.modes.len() > 0 { return "File mode changed" }
+    if p.kind != .Modified { return "Empty file" }
+    "No changes"
+}
+
+priv fn tail_of(line: view str, head: str) -> Option<str> {
+    if !line.starts_with(head) { return .None }
+    let rest: view str = line[head.len()..line.len()]
+    .Some(rest.to_owned())
+}
+
+/// The lines between a patch's `diff --git` and its first hunk, for what the status does not say.
+priv fn DiffPart.read_header(mut p: DiffPart, line: view str) {
+    if tail_of(line, "rename from ") is .Some(path) { p.old_path = path; p.kind = .Renamed }
+    if tail_of(line, "old mode ") is .Some(mode) { p.modes = mode }
+    if tail_of(line, "new mode ") is .Some(mode) { p.modes = "${p.modes} → $mode" }
+    if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") { p.note = "Binary file not shown" }
+}
+
+/// Reads one file's patch. The hunk header's counts say where a hunk ends, so a removed line
+/// that itself reads `-- x` is never taken for a file header.
+priv fn DiffDoc.read_patch(mut d: DiffDoc, mut part: DiffPart, patch: str) {
+    let fresh = CodeLex.for_file(part.path, "")
+    let r = Reader { old: fresh, new: fresh, spans: [] }
+    let old: u32 = 0
+    let new: u32 = 0
+    let old_left: u32 = 0
+    let new_left: u32 = 0
+    let shown_to: u32 = 0
+    let at: u64 = 0
+    while at < patch.len() {
+        let end = (try patch.find_from("\n", at)).ok() ?? patch.len()
+        let line: view str = patch[at..end]
+        at = end + 1
+        let mark: u8 = if line.len() == 0 { ' ' } else { line.byte(0) }
+        if mark == '\\' {
+            let last = d.lines.len()
+            if last > 0 { d.lines[last - 1].unended = true }
+            continue
+        }
+        if old_left == 0 && new_left == 0 {
+            let .Some(h) = parse_hunk(line) else { part.read_header(line); continue }
+            d.close_hunk()
+            old = h.old
+            new = h.new
+            old_left = h.old_n
+            new_left = h.new_n
+            // An empty side names the line it comes after, not the one it starts at.
+            let starts = if h.old_n == 0 { h.old + 1 } else { h.old }
+            d.hunks.push(DiffHunk { first: d.lines.len(), end: d.lines.len(), skipped: starts.saturating_sub(shown_to + 1), header: line.to_owned() })
+            shown_to = (starts + h.old_n).saturating_sub(1)
+            r.old = fresh
+            r.new = fresh
+            continue
+        }
+        let rest: view str = if line.len() == 0 { line } else { line[1..line.len()] }
+        let row = DiffLine { kind: match mark { '+' => .Added, '-' => .Removed, _ => .Context }, part: d.parts.len().to_u32(), at: Bytes {} }
+        if row.kind != .Added { row.old = old; old += 1; old_left = old_left.saturating_sub(1) }
+        if row.kind != .Removed { row.new = new; new += 1; new_left = new_left.saturating_sub(1) }
+        part.last_line = std.num.max(part.last_line, std.num.max(row.old, row.new))
+        d.push_line(row, if row.kind == .Context { without_cr(rest) } else { rest }, mut r)
+    }
+    d.close_hunk()
+}
+
+priv fn DiffDoc.push_line(mut d: DiffDoc, at: DiffLine, raw: view str, mut r: Reader) {
+    let row = at
+    row.at.from = d.text.len()
+    let cols = push_shown(mut d.text, raw)
+    row.at.to = d.text.len()
+    row.cols = cols.to_u32()
+    d.cols = std.num.max(d.cols, cols)
+    let cut: view str = d.text[row.at.from..row.at.to]
+    let code = cut.to_owned()
+    if row.kind == .Removed { r.old.line(code, mut r.spans) } else { r.new.line(code, mut r.spans) }
+    if row.kind == .Context { r.old = r.new }
+    row.inks = d.inks.len()
+    for s in r.spans { d.inks.push(InkRun { end: s.end.to_u32(), tone: s.tone }) }
+    row.inks_end = d.inks.len()
+    d.lines.push(row)
+}
+
+/// Ends the hunk being read and pairs its removed lines with the added ones.
+priv fn DiffDoc.close_hunk(mut d: DiffDoc) {
+    let n = d.hunks.len()
+    if n == 0 || d.hunks[n - 1].end == d.lines.len() { return }
+    let at = d.hunks[n - 1].first
+    let end = d.lines.len()
+    d.hunks[n - 1].end = end
+    while at < end {
+        if d.lines[at].kind == .Context { at += 1; continue }
+        let to = at
+        while to < end && d.lines[to].kind != .Context { to += 1 }
+        d.pair_run(at, to)
+        at = to
+    }
+}
+
+/// Orders a run of changed lines as unpaired ones, pairs (removed first), then the unpaired rest.
+priv fn DiffDoc.pair_run(mut d: DiffDoc, from: u64, to: u64) {
+    let gone: Vec<DiffLine> = []
+    let come: Vec<DiffLine> = []
+    for i in from..to { if d.lines[i].kind == .Removed { gone.push(d.lines[i]) } else { come.push(d.lines[i]) } }
+    let pairs = std.num.min(gone.len(), come.len())
+    if pairs == 0 { return }
+    let shift = pair_shift(d.text, [x.at for x in gone], [x.at for x in come])
+    let gone_at = if gone.len() > come.len() { shift } else { 0 }
+    let come_at = if come.len() > gone.len() { shift } else { 0 }
+    for k in 0..pairs {
+        let (lost, gained) = changed_words(d.text, gone[gone_at + k].at, come[come_at + k].at)
+        gone[gone_at + k].words = lost
+        come[come_at + k].words = gained
+        gone[gone_at + k].pair = (from + gone_at + come_at + pairs + k).to_u32()
+        come[come_at + k].pair = (from + gone_at + come_at + k).to_u32()
+    }
+    let sorted: Vec<DiffLine> = []
+    for i in 0..gone_at { sorted.push(gone[i]) }
+    for i in 0..come_at { sorted.push(come[i]) }
+    for i in 0..pairs { sorted.push(gone[gone_at + i]) }
+    for i in 0..pairs { sorted.push(come[come_at + i]) }
+    for i in gone_at + pairs..gone.len() { sorted.push(gone[i]) }
+    for i in come_at + pairs..come.len() { sorted.push(come[i]) }
+    for i in 0..sorted.len() { d.lines[from + i] = sorted[i] }
+}
+
+pub fn DiffDoc.part_ix(d: DiffDoc, path: str) -> Option<u64> {
+    for i in 0..d.parts.len() { if d.parts[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Columns from the start of `line` to byte `at`.
+pub fn DiffDoc.col(d: DiffDoc, line: DiffLine, at: u64) -> u64 {
+    if line.cols.to_u64() == line.at.to - line.at.from { at - line.at.from } else { std.text.str_width_range(d.text, line.at.from, at) }
+}
+
+/// The first byte of `line` at or past column `col`.
+pub fn DiffDoc.byte_at(d: DiffDoc, line: DiffLine, col: u64) -> u64 {
+    if line.cols.to_u64() == line.at.to - line.at.from { return std.num.min(line.at.from + col, line.at.to) }
+    let at = line.at.from
+    let seen: u64 = 0
+    while at < line.at.to && seen < col {
+        let c = std.text.decode_char(d.text, at)
+        seen += if c.c < 127 { 1 } else { std.text.char_width(std.text.Char(c.c)) }
+        at += c.len
+    }
+    at
+}

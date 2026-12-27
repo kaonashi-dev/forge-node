@@ -1,0 +1,196 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum StoppedOp { Rebase, Merge, CherryPick, Revert, Other }
+
+/// A path git reports as unmerged. `code` is git's two letters, one a side.
+pub struct Unmerged { pub path: str, pub code: str }
+
+/// A rebase, merge, cherry-pick or revert that git stopped, as it last answered. The paths still
+/// to resolve are only ever read from it, never counted here.
+pub struct Stopped {
+    pub op: StoppedOp = .Rebase
+    pub branch: str = ""
+    pub onto: str = ""
+    pub head: str = ""
+    pub step: u64 = 0
+    pub total: u64 = 0
+    pub paths: Vec<Unmerged> = []
+    pub truncated: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopStep { Continue, Abort, Stage }
+
+pub enum StopMsg {
+    Continue
+    /// Asks first: aborting throws the resolutions away.
+    Abort
+    /// Stages a path, which accepts its resolution. One with markers left is asked about first.
+    Stage(str)
+    StageAnyway(str)
+    /// Hands the conflicts to an agent, or asks which one.
+    Resolve
+    ResolveWith(AgentRef)
+    /// Shows a path's conflicts in the centre.
+    Show(str)
+    Scrolled(f32)
+    /// The next (true) or previous conflict of the shown file.
+    Region(bool)
+}
+
+pub fn StoppedOp.label(op: StoppedOp) -> str {
+    match op { .Rebase => "Rebase", .Merge => "Merge", .CherryPick => "Cherry-pick", .Revert => "Revert", .Other => "Operation" }
+}
+
+pub fn StoppedOp.noun(op: StoppedOp) -> str {
+    match op { .Rebase => "rebase", .Merge => "merge", .CherryPick => "cherry-pick", .Revert => "revert", .Other => "operation" }
+}
+
+/// What the two sides did, in git's own words.
+pub fn unmerged_label(code: str) -> str {
+    match code {
+        "UU" => "both modified"
+        "AA" => "both added"
+        "DD" => "both deleted"
+        "AU" => "added by us"
+        "UA" => "added by them"
+        "DU" => "deleted by us"
+        "UD" => "deleted by them"
+        _ => "unmerged"
+    }
+}
+
+/// None when nothing is stopped.
+pub fn decode_stopped(d: msgpack.Doc, n: msgpack.Node) -> Option<Stopped> {
+    let op: StoppedOp = match get_variant(d, n, "operation") {
+        "" => return .None
+        "Rebase" => .Rebase
+        "Merge" => .Merge
+        "CherryPick" => .CherryPick
+        "Revert" => .Revert
+        _ => .Other
+    }
+    let x = Stopped {
+        op, branch: get_str(d, n, "branch"), onto: get_str(d, n, "onto"), head: get_str(d, n, "head")
+        step: get_u64(d, n, "step"), total: get_u64(d, n, "total"), truncated: get_bool(d, n, "truncated")
+    }
+    if d.get(n, "conflicts") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(c) { x.paths.push(Unmerged { path: get_str(d, c, "path"), code: get_str(d, c, "code") }) }
+    }
+    .Some(move x)
+}
+
+/// "Rebase stopped, step 1 of 4".
+pub fn Stopped.title(x: Stopped) -> str {
+    let at = if x.step > 0 && x.total > 0 { ", step ${std.num.min(x.step, x.total)} of ${x.total}" } else { "" }
+    "${x.op.label()} stopped$at"
+}
+
+/// "onto abc1234 · 2 conflicts".
+pub fn Stopped.detail(x: Stopped) -> str {
+    let n = x.paths.len()
+    let left = if n == 0 { "no conflicts left" } else { "${if x.truncated { "over " } else { "" }}${count_of(n, "conflict")}" }
+    if x.onto.is_empty() { left } else { "onto ${x.onto} · $left" }
+}
+
+pub fn Stopped.path_ix(x: Stopped, path: str) -> Option<u64> { x.paths.find_index({ p => p.path == path }) }
+
+/// The unmerged entry of the file on screen, when that file is in conflict.
+pub fn Git.shown_conflict(g: Git) -> Option<u64> {
+    if g.current >= g.files.len() { return .None }
+    match g.stopped { .Some(x) => x.path_ix(g.files[g.current].path), .None => .None }
+}
+
+/// Git finishes the operation only once every path is staged.
+pub fn Git.can_continue(g: Git) -> bool {
+    match g.stopped { .Some(x) => x.paths.is_empty() && g.stepping is .None, .None => false }
+}
+
+pub fn App.stopped_update(mut s: App, move msg: StopMsg, mut c: ui.Cmds<Msg>) {
+    let room = s.size_of(.Changes).h
+    match move msg {
+        .Scrolled(dy) => { let to = s.git.conflict.scroll + dy; s.git.conflict.scroll_to(to, room) }
+        .Region(forward) => s.git.conflict.step(forward, room)
+        .Continue => if s.git.can_continue() { s.step_stopped(.Continue, .ContinueStopped { workspace: s.workspace }) }
+        .Abort => s.ask_abort(mut c)
+        .Stage(path) => if s.git.has_markers(path) { s.ask_stage(path, mut c) } else { s.stage_resolved(move path) }
+        .StageAnyway(path) => s.stage_resolved(move path)
+        .Resolve => s.resolve_with_agent()
+        .ResolveWith(agent) => s.pick_resolver(agent)
+        .Show(path) => match s.git.files.find_index({ f => f.path == path }) {
+            .Some(ix) => s.git_update(.OpenFile(ix), mut c)
+            .None => s.files_update(.Open(move path), mut c)
+        }
+    }
+}
+
+priv fn App.step_stopped(mut s: App, step: StopStep, move req: Req) {
+    if s.git.stepping is .Some(_) { return }
+    s.git.stepping = .Some(step)
+    s.git.stopped_error = ""
+    s.send(move req)
+}
+
+priv fn App.stage_resolved(mut s: App, move path: str) {
+    let listed = match s.git.stopped { .Some(x) => x.path_ix(path) is .Some(_), .None => false }
+    if listed { s.step_stopped(.Stage, .MarkResolved { workspace: s.workspace, paths: [move path] }) }
+}
+
+/// Whether the file's own text still has a conflict's opening marker.
+priv fn Git.has_markers(g: Git, path: str) -> bool {
+    for f in g.files { if f.path == path { return f.patch.contains("\n+<<<<<<< ") } }
+    false
+}
+
+priv fn App.ask_stage(mut s: App, path: str, mut c: ui.Cmds<Msg>) {
+    s.prompt(Prompt {
+        title: "Stage ${base_name(path)}?"
+        body: "It still has conflict markers. Staging it accepts the file as it is, markers included."
+        go: "Stage anyway", danger: true, act: .StageConflict(path.clone())
+    }, mut c)
+}
+
+priv fn App.ask_abort(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some(x) = s.git.stopped else { return }
+    let what = x.op.noun()
+    s.prompt(Prompt {
+        title: "Abort the $what?"
+        body: "The checkout goes back to where it was before the $what. Every conflict resolved so far is lost."
+        go: "Abort $what", busy: "Aborting…", danger: true, act: .AbortStopped(s.workspace)
+    }, mut c)
+}
+
+/// `RebaseState`: what a read or a step left.
+pub fn App.stopped_arrived(mut s: App, req: Req, d: msgpack.Doc, body: msgpack.Node) {
+    let read = req is .Stopped { .. }
+    s.git.stopped = decode_stopped(d, body)
+    s.git.stopped_unread = ""
+    if s.git.stopped is .None { s.git.stopped_error = "" }
+    s.show_conflict(true)
+    if read { return }
+    s.git.stepping = .None
+    s.git_reload()
+}
+
+pub fn App.stopped_failed(mut s: App, req: Req, why: str) {
+    if req is .Stopped { .. } { s.git.stopped_unread = "Could not read whether a rebase or merge is stopped: $why"; return }
+    s.git.stepping = .None
+    s.git.stopped_error = "git refused: $why"
+}
+
+/// The connection was replaced: a step it carried may have been done, so git is read again.
+pub fn Git.stopped_lost(mut g: Git) {
+    if g.stepping is .None { return }
+    g.stepping = .None
+    g.stopped_error = "The connection dropped before git answered. This is what git says now."
+}
+
+/// Lays out the conflicts of the file on screen.
+pub fn App.show_conflict(mut s: App, keep: bool) {
+    let regions: Vec<Region> = if s.git.shown_conflict() is .Some(_) { regions_of(s.git.pane.doc) } else { [] }
+    let room = s.size_of(.Changes).h
+    s.git.conflict.show(move regions, keep, room)
+    s.git_fit()
+}

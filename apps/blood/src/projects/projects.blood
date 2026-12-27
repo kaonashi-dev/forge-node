@@ -1,0 +1,266 @@
+namespace forge
+
+@derive(Copy)
+pub enum ProjectsMsg {
+    /// A click on a row: opens a checkout or a session, folds anything else.
+    Press(TreeSpot)
+    Fold(TreeSpot)
+    /// A key while the list has the keyboard, and how tall the list is.
+    Key { key: TreeKey, tall: f32 }
+    /// `tall` is missing when the pointer is on a row's button, which knows only its own size.
+    Wheel { dy: f32, tall: Option<f32> }
+    /// The wheel over a control inside a row.
+    OverRow { dy: f32, precise: bool }
+    Focus(bool)
+    NewGroup
+    RenameGroup(Id)
+    RemoveGroup(Id)
+    AddTo(Id)
+    MoveTo { project: Id, group: Option<Id> }
+    Rename(Id)
+    SetIcon(Id)
+    SetHue { project: Id, slot: Option<u64> }
+    RenameCheckout(Id)
+    MoveCheckout { workspace: Id, way: Way }
+    /// Leaves every worktree beside this one out of the project.
+    IgnoreFolder(Id)
+    Ignored(Id)
+    /// Drops one of the open dialog's rules.
+    StopIgnoring(u64)
+    PickFolder
+}
+
+pub struct Projects {
+    pub tree: ProjectTree = ProjectTree {}
+    pub pictures: Map<PictureKey, Thumb>
+    pub choices: IconChoices = IconChoices {}
+    /// The applications a checkout can be opened in, as the last menu that opened found them.
+    pub apps: Vec<OpenApp> = []
+}
+
+/// An application that opens a folder. Its variants are those the Rust client offers.
+@derive(Copy, Eq, Show)
+pub enum OpenApp { Zed, Cursor, Finder }
+
+pub fn OpenApp.name(a: OpenApp) -> str { match a { .Zed => "Zed", .Cursor => "Cursor", .Finder => "Finder" } }
+
+pub fn Projects.new() -> Projects { Projects { pictures: Map.new() } }
+
+pub fn App.projects_update(mut s: App, move msg: ProjectsMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Press(spot) => {
+            s.projects.tree.cursor = .Some(spot)
+            s.projects.tree.keyed = false
+            s.press(spot, mut c)
+        }
+        .Fold(spot) => { s.fold_line(spot); c.focus(tree_id()) }
+        .Key { key, tall } => s.tree_key(key, tall, mut c)
+        .OverRow { dy, precise } => s.projects_update(.Wheel { dy: if precise { dy } else { dy * s.tree_pitch() * 3.0 }, tall: .None }, mut c)
+        .Wheel { dy, tall } => s.projects.tree.strip.wheel(dy, tall ?? (s.win_h - s.projects.tree.strip.chrome), s.win_h, s.projects.tree.tops)
+        .Focus(on) => s.projects.tree.focused = on
+        .NewGroup => s.prompt(Prompt { title: "New group", field: .Some(PromptField { hint: "Group name" }), go: "Create", busy: "Creating…", act: .NewGroup }, mut c)
+        .RenameGroup(id) => {
+            let .Some(ix) = s.store.groups.find_index({ g => g.id == id }) else { return }
+            let field = PromptField { hint: "Group name", text: s.store.groups[ix].name.clone() }
+            s.prompt(rename_prompt("Rename group", move field, .RenameGroup(id)), mut c)
+        }
+        .RemoveGroup(group) => s.send(.RemoveGroup { group })
+        .AddTo(group) => { update(mut s, .Dialog(.AddProject), mut c); s.ask.group = .Some(group) }
+        .MoveTo { project, group } => s.send(.MoveProject { project, group })
+        .Rename(id) => {
+            let .Some(ix) = s.store.project_ix(id) else { return }
+            let field = PromptField { hint: "Project name", text: s.store.projects[ix].name.clone() }
+            s.prompt(rename_prompt("Rename project", move field, .RenameProject(id)), mut c)
+        }
+        .SetIcon(id) => {
+            let .Some(ix) = s.store.project_ix(id) else { return }
+            let p = s.store.projects[ix]
+            let now = if p.icon_image is .Some(path) { path.clone() } else { p.icon.clone() }
+            s.prompt(Prompt {
+                title: "Set project icon", body: "Icon: an emoji, or an image in the project"
+                field: .Some(PromptField { hint: "🦀 or public/favicon.svg", text: move now }), go: "Apply", busy: "Applying…", act: .SetIcon(id)
+            }, mut c)
+            s.look_for_icons(id)
+        }
+        .SetHue { project, slot } => s.set_hue(project, slot)
+        .RenameCheckout(id) => {
+            let .Some(ix) = s.store.workspace_ix(id) else { return }
+            let w = s.store.workspaces[ix]
+            let bare = Workspace { name: "", ..w.clone() }
+            let field = PromptField { hint: bare.label(), text: w.name.clone() }
+            s.prompt(rename_prompt("Rename checkout", move field, .RenameCheckout(id)), mut c)
+        }
+        .MoveCheckout { workspace, way } => s.move_checkout(workspace, way)
+        .IgnoreFolder(id) => s.ignore_folder(id)
+        .Ignored(project) => s.open_ignored(project, mut c)
+        .StopIgnoring(ix) => s.stop_ignoring(ix)
+        .PickFolder => s.ask_for(.PickFolder)
+    }
+}
+
+priv fn App.press(mut s: App, spot: TreeSpot, mut c: ui.Cmds<Msg>) {
+    match spot {
+        .Group(_) | .Project(_) | .Idle(_) => { s.fold_line(spot); c.focus(tree_id()) }
+        .Session(id) => s.open_session(id)
+        .Review(run) => s.review_update(.OpenRun(run), mut c)
+        .Checkout(id) => {
+            s.open_workspace(id)
+            if s.session.is_none() { c.focus(tree_id()) }
+        }
+    }
+}
+
+priv fn App.tree_key(mut s: App, key: TreeKey, tall: f32, mut c: ui.Cmds<Msg>) {
+    let x: view ProjectTree = s.projects.tree
+    let at = match x.cursor { .Some(spot) => line_of(x.lines, spot), .None => Option<u64>.None }
+    let step = tree_step(x.lines, at, key)
+    s.projects.tree.keyed = true
+    match step {
+        .Stay => ()
+        .To(ix) => {
+            s.projects.tree.cursor = .Some(s.projects.tree.lines[ix].spot)
+            let strip = s.projects.tree.strip
+            s.projects.tree.strip = Strip { at: scroll_to(s.projects.tree.tops, strip.at, tall, ix), chrome: s.win_h - tall }
+        }
+        .Fold(spot) => s.fold_line(spot)
+        .Press(spot) => s.press(spot, mut c)
+        .Shell(id) => s.send(.NewShell { workspace: id })
+    }
+}
+
+priv fn rename_prompt(title: str, move field: PromptField, move act: PromptAct) -> Prompt {
+    Prompt { title: title.clone(), field: .Some(move field), go: "Rename", busy: "Renaming…", act: move act }
+}
+
+/// What the text of one of this area's prompts asks for.
+pub fn App.name_answer(s: App, act: PromptAct, text: str) -> PromptAnswer {
+    let name = text.clone()
+    if name.is_empty() && !(act is .RenameCheckout(_) | .SetIcon(_)) { return .Wrong("Enter a name.") }
+    match act {
+        .NewGroup => .Ask(.NewGroup { name })
+        .RenameGroup(group) => .Ask(.RenameGroup { group, name })
+        .RenameProject(project) => .Ask(.RenameProject { project, name })
+        .RenameCheckout(workspace) => .Ask(.RenameWorkspace { workspace, name: if name.is_empty() { .None } else { .Some(name) } })
+        .SetIcon(project) => {
+            if is_picture_path(name) { return .Ask(.SetProjectIconImage { project, path: .Some(name) }) }
+            if name.is_empty() { return .Ask(.SetProjectIcon { project, icon: .None }) }
+            if is_icon(name) { return .Ask(.SetProjectIcon { project, icon: .Some(name) }) }
+            .Wrong("Enter an emoji, or the path of an image in the project.")
+        }
+        _ => .Wrong("")
+    }
+}
+
+/// A family can take seven code points.
+const ICON_CHARS_MAX: u64 = 8
+const PICTURE_PATH_MAX: u64 = 1024
+
+/// Whether the daemon takes `text` as a glyph.
+pub fn is_icon(text: str) -> bool {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        // U+FFFC stands for something pasted that is not text.
+        if c.c <= ' ' || c.c == 0x7f || c.c == 0xfffc { return false }
+        at += c.len
+        n += 1
+    }
+    n > 0 && n <= ICON_CHARS_MAX
+}
+
+/// Whether `text` can name an image inside a project.
+pub fn is_picture_path(text: str) -> bool {
+    if text.len() > PICTURE_PATH_MAX || !is_picture_name(text) { return false }
+    let parts = text.split("/")
+    !parts.any({ p => p.is_empty() || p == ".." }) && !parts[parts.len() - 1].starts_with(".")
+}
+
+/// Trades places with the checkout listed above or below, so every press shows.
+priv fn App.move_checkout(mut s: App, workspace: Id, way: Way) {
+    let lines: view Vec<TreeLine> = s.projects.tree.lines
+    let .Some(at) = line_of(lines, .Checkout(workspace)) else { return }
+    let .Some(to) = beside_line(lines, at, way) else { return }
+    let other = lines[to].spot.id()
+    let project = s.store.workspaces[lines[at].ix].project
+    let ids: Vec<Id> = [s.store.workspaces[ix].id for ix in s.checkouts(project)]
+    for i in 0..ids.len() { if ids[i] == workspace { ids[i] = other } else if ids[i] == other { ids[i] = workspace } }
+    s.set_order(project, move ids)
+    s.read_tree()
+}
+
+/// Whether a checkout has another to trade places with above, and below.
+pub fn App.can_move(s: App, workspace: Id) -> (bool, bool) {
+    let lines: view Vec<TreeLine> = s.projects.tree.lines
+    let .Some(at) = line_of(lines, .Checkout(workspace)) else { return (false, false) }
+    (beside_line(lines, at, .Up) is .Some(_), beside_line(lines, at, .Down) is .Some(_))
+}
+
+/// A project's checkouts in the order they are listed.
+pub fn App.checkouts(s: App, project: Id) -> Vec<u64> {
+    let own: Vec<u64> = [ix for ix in 0..s.store.workspaces.len() if s.store.workspaces[ix].project == project]
+    s.sort_checkouts(project, mut own)
+    own
+}
+
+/// The store has changed: what is worked out from it is worked out again.
+pub fn App.projects_store_changed(mut s: App) {
+    s.read_tree()
+    s.want_pictures()
+}
+
+pub fn App.projects_reply(mut s: App, move req: Req, d: msgpack.Doc, body: msgpack.Node) {
+    match move req {
+        .ListFiles { workspace } => s.icons_listed(workspace, d, body)
+        .ReadImage { workspace, path } => s.picture_arrived(PictureKey { workspace, path }, get_str(d, body, "data"))
+        // A picture is shown over a glyph, so choosing a glyph takes the picture away.
+        .SetProjectIcon { project, .. } => if s.store.project_ix(project) is .Some(ix) && s.store.projects[ix].icon_image is .Some(_) {
+            s.send(.SetProjectIconImage { project, path: .None })
+        }
+        // The open dialog shows its own change; from a row's menu, the row just goes away.
+        .SetWorktreeIgnores { .. } => if s.dialog != .IgnoredWorktrees {
+            s.notify_about("Worktrees in this folder are ignored", "Nothing on disk was changed. The project's menu lists what it ignores.", false)
+        }
+        _ => ()
+    }
+}
+
+/// True when the failure shows where it was asked for.
+pub fn App.projects_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .ListFiles { workspace } => { s.icons_failed(workspace, message); true }
+        .ReadImage { workspace, path } => { s.picture_lost(PictureKey { workspace, path: path.clone() }); false }
+        _ => false
+    }
+}
+
+/// Steps for headless pictures: `new-group`, `rename-group`, `add-to`, `move-in`, `move-out`, `rename`, `icon`, `ignored`, `stop-ignoring`,
+/// `rename-checkout`, `ignore`, `up`, `down`, `key down`, `key press`.
+pub fn App.projects_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let project = match s.active_workspace() { .Some(ix) => s.store.workspaces[ix].project, .None => Id.none() }
+    let group = if s.store.groups.is_empty() { Id.none() } else { s.store.groups[0].id }
+    let here = s.workspace
+    let step: ProjectsMsg = match words {
+        "new-group" => .NewGroup
+        "rename-group" => .RenameGroup(group)
+        "add-to" => .AddTo(group)
+        "move-in" => .MoveTo { project, group: .Some(group) }
+        "move-out" => .MoveTo { project, group: .None }
+        "rename" => .Rename(project)
+        "icon" => .SetIcon(project)
+        "remove-group" => .RemoveGroup(group)
+        "stop-ignoring" => .StopIgnoring(0)
+        "ignored" => .Ignored(project)
+        "rename-checkout" => .RenameCheckout(here)
+        "ignore" => .IgnoreFolder(here)
+        "up" => .MoveCheckout { workspace: here, way: .Up }
+        "down" => .MoveCheckout { workspace: here, way: .Down }
+        "fold" => .Press(.Project(project))
+        "focus" => .Focus(true)
+        "key up" => .Key { key: .Up, tall: s.win_h - SIDEBAR_LIST_Y }
+        "key press" => .Key { key: .Press, tall: s.win_h - SIDEBAR_LIST_Y }
+        "key left" => .Key { key: .Out, tall: s.win_h - SIDEBAR_LIST_Y }
+        _ => .Key { key: .Down, tall: s.win_h - SIDEBAR_LIST_Y }
+    }
+    s.projects_update(move step, mut c)
+}

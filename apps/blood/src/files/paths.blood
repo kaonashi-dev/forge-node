@@ -1,0 +1,70 @@
+namespace forge
+
+/// Numbers past this are not tried for a copy's name.
+const COPY_LIMIT: u64 = 1000
+const ROOT_PATH_MAX: u64 = 4096
+
+pub fn path_under(parent: str, name: str) -> str { if parent.is_empty() { name.clone() } else { "$parent/$name" } }
+
+/// A typed path without the segments that say nothing: `./a//b/` is `a/b`.
+pub fn clean_path(text: str) -> str {
+    let out = ""
+    for part in text.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if !out.is_empty() { out.push("/") }
+        out.push(part)
+    }
+    out
+}
+
+/// Whether `path` is `at` or lies under it.
+pub fn path_within(path: str, at: str) -> bool {
+    path == at || (path.len() > at.len() && path.starts_with(at) && path.byte(at.len()) == '/')
+}
+
+/// Where `path` is after `from` became `to`; none when the move did not touch it.
+pub fn moved_path(path: str, from: str, to: str) -> Option<str> {
+    if !path_within(path, from) { return .None }
+    .Some("$to${path[from.len()..path.len()]}")
+}
+
+/// Why a name cannot be given to one file or folder, or "".
+pub fn name_error(name: str) -> str {
+    if name.is_empty() { "Enter a name." } else if name.contains("/") || name.contains("\\") { "Enter a name without separators." } else { "" }
+}
+
+/// The name before " copy" or " copy N", and the first number to try after it.
+priv fn copy_base(stem: str) -> (str, u64) {
+    if stem.ends_with(" copy") && stem.len() > 5 { return (stem[0..stem.len() - 5].clone(), 2) }
+    if (try stem.rfind(" copy ")).ok() is .Some(at) && at > 0 {
+        let tail: view str = stem[at + 6..stem.len()]
+        if (try tail.parse_u64()).ok() is .Some(n) { return (stem[0..at].clone(), n.saturating_add(1)) }
+    }
+    (stem.clone(), 1)
+}
+
+/// `notes.md` becomes `notes copy.md`, then `notes copy 2.md`; a copy's copy counts on.
+pub fn duplicate_name(name: str, taken: Vec<str>) -> Option<str> {
+    let ext = file_extension(name)
+    let cut = if ext.is_empty() { name.len() } else { name.len() - ext.len() - 1 }
+    let stem = name[0..cut].clone()
+    let (base, first) = copy_base(stem)
+    for n in first..=COPY_LIMIT {
+        let next = "$base copy${if n > 1 { " $n" } else { "" }}${name[cut..name.len()]}"
+        if !taken.contains(next) { return .Some(move next) }
+    }
+    .None
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() { let b = text.byte(i); if b < 32 || b == 127 { return true } }
+    false
+}
+
+/// The absolute path in single quotes, for a shell; none for one that no quoting makes safe.
+pub fn shell_reference(root: str, path: str) -> Option<str> {
+    if !root.starts_with("/") || root.len() > ROOT_PATH_MAX || has_control(root) || has_control(path) { return .None }
+    for part in path.split("/") { if part.is_empty() || part == ".." { return .None } }
+    let base = if root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }
+    .Some("'${"$base/$path".replace("'", "'\\''")}'")
+}

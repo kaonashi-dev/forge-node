@@ -1,0 +1,130 @@
+namespace forge
+
+const ELSEWHERE: Id = Id { hi: 1, lo: 2 }
+
+/// A window's worth of code with the caret on `release`.
+priv fn asking() -> App {
+    let s = editing("a.rs", "x.release();\n")
+    s.link = .Up
+    does(mut s, .GoTo { workspace: FILES_HOME, path: "a.rs", line: 0, cell: 4 })
+    s.outbox.clear()
+    does(mut s, .Do(.Define))
+    s
+}
+
+/// The daemon's answer to a declaration search.
+priv fn declared(mut s: App, workspace: Id, symbol: str, places: Vec<CodePlace>, partial: bool) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(256)
+    w.write_map_len(2)
+    w.write_str("matches")?
+    w.write_array_len(places.len().to_u32())
+    for p in places {
+        w.write_map_len(3)
+        w.write_str("path")?; w.write_str(p.path)?
+        w.write_str("line")?; w.write_uint64(p.line)
+        w.write_str("text")?; w.write_str(p.text)?
+    }
+    w.write_str("truncated")?
+    w.write_bool(partial)
+    let d = doc_of(move w)?
+    s.ask_reply(.Search { workspace, query: symbol.clone(), kind: "Definition", limit: 50 }, d, "SearchResults", d.root())
+}
+
+priv fn two_places() -> Vec<CodePlace> { [CodePlace { path: "a.rs", line: 1, text: "x.release();" }, CodePlace { path: "b.rs", line: 7, text: "    fn release() {" }] }
+
+test "a lookup asks for the name under the caret, and offers what comes back even when it is one place" {
+    let s = asking()
+    assert s.outbox.len() == 1 && s.outbox[0] is .Search { query, kind, limit: 50, .. } && query == "release" && kind == "Definition"
+    assert s.files.editing.note == "looking…"
+    declared(mut s, FILES_HOME, "release", [CodePlace { path: "b.rs", line: 7, text: "fn release() {" }], false)?
+    assert s.files.path == "a.rs" && s.files.editing.note == ""
+    assert s.files.editing.list is .Some(l) && l.places.len() == 1 && l.places[0].line == 6
+}
+
+test "the list is walked and followed with the keyboard, and going back returns to the caret" {
+    let s = asking()
+    let w = window(s)
+    let at = s.caret_box(0, CodePos { line: 0, col: 4 })
+    point(mut w, mut s, .Down { x: SIDEBAR_W + at.x, y: FILE_HEAD_H + 2.0 })
+    point(mut w, mut s, .Up { x: SIDEBAR_W + at.x, y: FILE_HEAD_H + 2.0 })
+    declared(mut s, FILES_HOME, "release", two_places(), true)?
+    press(mut w, mut s, .Up, ui.Mods {})
+    assert s.files.editing.list is .Some(l) && l.picked == 1
+    press(mut w, mut s, .Enter, ui.Mods {})
+    assert s.files.path == "b.rs" && s.files.editing.list is .None && body(s) == "x.release();\n"
+    does(mut s, .Do(.GoBack))
+    assert s.files.path == "a.rs" && s.files.buffers[0].text.caret == CodePos { line: 0, col: 4 }
+    does(mut s, .Do(.GoBack))
+    assert s.files.editing.note == "no earlier place to go back to"
+}
+
+test "an answer nobody waits for changes nothing" {
+    let s = asking()
+    does(mut s, .Lines { by: 1, extend: false })
+    assert s.files.editing.lookup is .None && s.files.editing.note == ""
+    declared(mut s, FILES_HOME, "release", two_places(), false)?
+    assert s.files.editing.list is .None
+    let t = asking()
+    declared(mut t, ELSEWHERE, "release", two_places(), false)?
+    declared(mut t, FILES_HOME, "other", two_places(), false)?
+    assert t.files.editing.list is .None && t.files.editing.lookup is .Some(_)
+    t.files_connected()
+    declared(mut t, FILES_HOME, "release", two_places(), false)?
+    assert t.files.editing.list is .None && t.files.editing.note == ""
+    let u = asking()
+    does(mut u, .Type("x"))
+    declared(mut u, FILES_HOME, "release", two_places(), false)?
+    assert u.files.editing.list is .None
+}
+
+test "nothing found, a refusal and no symbol each say so" {
+    let s = asking()
+    declared(mut s, FILES_HOME, "release", [], false)?
+    assert s.files.editing.note == "release: not declared anywhere I can see"
+    does(mut s, .Do(.Define))
+    declared(mut s, FILES_HOME, "release", [], true)?
+    assert s.files.editing.note == "release: no declaration found (search incomplete)"
+    does(mut s, .Do(.Define))
+    assert s.ask_failed(.Search { workspace: FILES_HOME, query: "release", kind: "Definition", limit: 50 }, "gone") && s.files.editing.note == "release: gone"
+    s.outbox.clear()
+    does(mut s, .Edge { end: true, extend: false })
+    does(mut s, .Do(.Define))
+    assert s.files.editing.note == "no symbol under the caret" && s.outbox.is_empty()
+    assert !is_symbol("2a") && !is_symbol("a-b") && !is_symbol("") && is_symbol("$$el") && is_symbol("été")
+}
+
+test "command click asks about what is under the pointer" {
+    let s = editing("a.rs", "alpha beta")
+    s.link = .Up
+    does(mut s, .Press { x: CODE_X + CODE_CELL_W * 7.0, y: 4.0, clicks: 1, mods: ui.Mods { cmd: true } })
+    does(mut s, .Release)
+    assert s.outbox[0] is .Search { query, .. } && query == "beta" && s.files.editing.lookup is .Some(_)
+}
+
+test "a declaration that unsaved lines moved is found where it is now" {
+    let b = TextBuf.new("new\nnew\nfn a() {\n}\nfn a() {", CodeLex.plain())
+    assert b.nearest_line("fn a() {", 1) == 2 && b.nearest_line("fn a() {", 3) == 4 && b.nearest_line("gone", 1) == 1
+}
+
+test "the palette's # lists declarations and opens the one chosen" {
+    let s = opened(.Palette)
+    tell(mut s, .Query("#"))
+    assert s.palette_scope() == .Symbols && s.symbols_say() == "Type a symbol name."
+    tell(mut s, .Query("#a b"))
+    assert s.outbox.is_empty() && s.symbols_say() == "A symbol is letters, digits, _ or $$."
+    tell(mut s, .Query("#rel"))
+    tell(mut s, .Query("#release"))
+    assert s.outbox.len() == 2 && s.symbols_say() == "Searching declarations…"
+    declared(mut s, HERE, "rel", two_places(), false)?
+    assert s.ask.rows.is_empty()
+    declared(mut s, HERE, "release", two_places(), true)?
+    assert s.ask.rows.len() == 2 && s.ask.rows[1].label == "fn release() {" && s.ask.rows[1].note == "b.rs:7" && s.ask.files_more
+    s.ask.picked = 1
+    let c = ui.Cmds.new<Msg>()
+    s.choose(mut c)
+    assert s.files.path == "b.rs" && s.dialog == .None
+    let t = opened(.Palette)
+    tell(mut t, .Query("#x"))
+    let _ = t.ask_failed(.Search { workspace: HERE, query: "x", kind: "Definition", limit: 50 }, "gone")
+    assert t.ask.error == "Declaration search failed: gone" && t.symbols_say() == "The search failed."
+}

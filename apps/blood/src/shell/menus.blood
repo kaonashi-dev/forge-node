@@ -1,0 +1,251 @@
+namespace forge
+
+const MENU_W: f32 = 232.0
+const MENU_ITEM_H: f32 = 28.0
+const MENU_RULE_H: f32 = 5.0
+const MENU_PAD: f32 = 2.0
+const MENU_MARGIN: f32 = 8.0
+
+/// The hue names in slot order, as `apps/ui/src/menus.rs` lists them.
+const HUE_NAMES: [str; 9] = ["Teal", "Blue", "Green", "Orchid", "Rose", "Lime", "Sky", "Gold", "Violet"]
+
+@derive(Copy, Eq)
+pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Resolver, Review(ReviewPick) }
+
+/// The open context menu and the window point it hangs from.
+@derive(Copy)
+pub struct Menu { pub of: MenuOf, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub enum MenuEntry {
+    Rule
+    Item { label: str, glyph: Option<Glyph>, note: str, danger: bool, enabled: bool, msg: Msg }
+}
+
+pub fn item(label: str, g: Glyph, move msg: Msg) -> MenuEntry {
+    .Item { label: label.clone(), glyph: .Some(g), note: "", danger: false, enabled: true, msg: move msg }
+}
+
+priv fn danger(label: str, g: Glyph, move msg: Msg) -> MenuEntry {
+    .Item { label: label.clone(), glyph: .Some(g), note: "", danger: true, enabled: true, msg: move msg }
+}
+
+/// Opens a menu from the control that carries it: at its bottom left, or at the pointer for a right click.
+pub fn menu_trigger(mut v: ui.View<Msg>, of: MenuOf) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } => .Send(.OpenMenu(Menu { of, x: e.rect.x, y: e.rect.y + e.rect.h + SPACE_2 }))
+            _ => .Pass
+        }
+    }
+}
+
+pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
+    let out: Vec<MenuEntry> = []
+    match of {
+        .Add => {
+            out.push(item("Add a project…", .FolderOpen, .Dialog(.AddProject)))
+            out.push(item("New group…", .Files, .Projects(.NewGroup)))
+        }
+        .Group(id) => {
+            out.push(item("Add project…", .FolderOpen, .Projects(.AddTo(id))))
+            out.push(.Rule)
+            out.push(item("Rename group…", .Edit, .Projects(.RenameGroup(id))))
+            out.push(danger("Remove group", .Trash, .Projects(.RemoveGroup(id))))
+        }
+        .Project(id) => s.project_menu(id, mut out)
+        .Hue(id) => {
+            let chosen = s.chose_hue(id)
+            let now = s.hue_of(id)
+            out.push(.Item { label: "Theme default", glyph: .None, note: if chosen { "" } else { "Current" }, danger: false, enabled: true, msg: .Projects(.SetHue { project: id, slot: .None }) })
+            out.push(.Rule)
+            for slot in 0..HUE_NAMES.len {
+                out.push(.Item { label: HUE_NAMES[slot].clone(), glyph: .None, note: if chosen && slot == now { "Current" } else { "" }, danger: false, enabled: true, msg: .Projects(.SetHue { project: id, slot: .Some(slot) }) })
+            }
+        }
+        .Checkout(id) => s.checkout_menu(id, mut out)
+        .Resolver => s.resolver_menu(mut out)
+        .FilePath => s.file_menu(mut out)
+        .Review(pick) => s.review_menu(pick, mut out)
+        .OpenIn(id) => {
+            let .Some(ix) = s.store.workspace_ix(id) else { return out }
+            for app in s.projects.apps { out.push(item(app.name(), app.mark(), .OpenPath { app: app.name(), path: s.store.workspaces[ix].path.clone() })) }
+        }
+        .Session(id) => {
+            let .Some(ix) = s.store.session_ix(id) else { return out }
+            let live = s.store.sessions[ix].live()
+            out.push(item("Session Changes", .Patch, .Git(.Since(.Toggle(id)))))
+            out.push(item("Rename…", .Edit, .AskRename(id)))
+            out.push(item("Continue in a New Session…", .Handoff, .Agents(.Continue(id))))
+            out.push(item("Spawn Child…", .SpawnChild, .Agents(.SpawnChild(id))))
+            out.push(item("Send Context…", .Handoff, .Agents(.SendContext(id))))
+            out.push(.Rule)
+            out.push(if live { danger("Kill", .Close, .KillSession(id)) } else { item("Restart", .Plus, .RestartSession(id)) })
+            out.push(danger("Close", .Trash, .CloseSession(id)))
+            s.session_place_menu(id, mut out)
+        }
+    }
+    out
+}
+
+priv fn OpenApp.mark(a: OpenApp) -> Glyph { match a { .Zed => .Code, .Cursor => .Cursor, .Finder => .FolderOpen } }
+
+/// Another menu in the place of the open one.
+priv fn App.instead(s: App, of: MenuOf) -> Msg {
+    let at = s.menu ?? Menu { of }
+    .OpenMenu(Menu { of, x: at.x, y: at.y })
+}
+
+/// Moving a session among its checkout's, and closing the ones around it.
+priv fn App.session_place_menu(s: App, id: Id, mut out: Vec<MenuEntry>) {
+    let up = s.neighbour(id, false) is .Some(_)
+    let down = s.neighbour(id, true) is .Some(_)
+    if s.sessions_beside(id, false).is_empty() { return }
+    out.push(danger("Close others", .Trash, .Sessions(.CloseOthers(id))))
+    if !s.sessions_beside(id, true).is_empty() { out.push(danger("Close the ones below", .Trash, .Sessions(.CloseBelow(id)))) }
+    if up || down { out.push(.Rule) }
+    if up { out.push(item("Move up", .ChevronUp, .Sessions(.Move(id, false)))) }
+    if down { out.push(item("Move down", .ChevronDown, .Sessions(.Move(id, true)))) }
+}
+
+priv fn App.project_menu(s: App, id: Id, mut out: Vec<MenuEntry>) {
+    let .Some(ix) = s.store.project_ix(id) else { return }
+    let p = s.store.projects[ix]
+    if p.is_git {
+        out.push(item("New worktree…", .Worktree, .Ask(.WorktreeIn(id))))
+        out.push(item("Shared files…", .SharedFiles, .Ask(.Settings(.Shares(.For(id))))))
+        out.push(item("Ignored worktrees…", .Filter, .Projects(.Ignored(id))))
+    }
+    let own = s.checkouts(id)
+    if !own.is_empty() { out.push(item("Actions…", .Play, .Agents(.EditActions(s.store.workspaces[own[0]].id)))) }
+    out.push(item("Refresh project", .Refresh, .RefreshProject(id)))
+    out.push(item("Rename…", .Edit, .Projects(.Rename(id))))
+    out.push(item("Set icon…", .Appearance, .Projects(.SetIcon(id))))
+    out.push(item("Color…", .Appearance, s.instead(.Hue(id))))
+    out.push(.Rule)
+    let grouped = false
+    for g in s.store.groups {
+        if g.id == p.group { grouped = true; continue }
+        out.push(item("Move to ${g.name}", .FolderOpen, .Projects(.MoveTo { project: id, group: .Some(g.id) })))
+    }
+    if grouped { out.push(item("Move out of the group", .FolderOpen, .Projects(.MoveTo { project: id, group: .None }))) }
+    if !s.store.groups.is_empty() { out.push(.Rule) }
+    out.push(item("Copy path", .Copy, .CopyText(p.root.clone())))
+    out.push(.Rule)
+    out.push(danger("Remove project…", .Trash, .Ask(.RemoveProject(id))))
+}
+
+priv fn App.launch_menu(s: App, id: Id, mut out: Vec<MenuEntry>) {
+    out.push(item("New Terminal", .Terminal, .NewShell(id)))
+    let listed = s.store.agents_listed()
+    if !listed.is_empty() { out.push(.Rule) }
+    for (choice, ready) in move listed {
+        out.push(.Item {
+            label: choice.label.clone(), glyph: .Some(provider_glyph(choice.agent.provider)), note: if ready { "" } else { "not installed" }
+            danger: false, enabled: ready, msg: .NewAgentIn(id, choice.agent.clone())
+        })
+    }
+}
+
+priv fn App.checkout_menu(s: App, id: Id, mut out: Vec<MenuEntry>) {
+    let .Some(ix) = s.store.workspace_ix(id) else { return }
+    let w = s.store.workspaces[ix]
+    s.launch_menu(id, mut out)
+    out.push(.Rule)
+    if s.store.project_ix(w.project) is .Some(px) && s.store.projects[px].is_git { out.push(item("New worktree…", .Worktree, .Ask(.WorktreeIn(w.project)))) }
+    out.push(item("Review changes", .Review, .Review(.Open(id))))
+    out.push(item("Refresh status", .Refresh, .RefreshStatus(id)))
+    out.push(item("Copy path", .Copy, .CopyText(w.path.clone())))
+    out.push(item("Open in…", .ExternalLink, s.instead(.OpenIn(id))))
+    out.push(item("Rename…", .Edit, .Projects(.RenameCheckout(id))))
+    let (up, down) = s.can_move(id)
+    if up || down {
+        out.push(.Item { label: "Move up", glyph: .Some(.ChevronUp), note: "", danger: false, enabled: up, msg: .Projects(.MoveCheckout { workspace: id, way: .Up }) })
+        out.push(.Item { label: "Move down", glyph: .Some(.ChevronDown), note: "", danger: false, enabled: down, msg: .Projects(.MoveCheckout { workspace: id, way: .Down }) })
+    }
+    if w.main { return }
+    out.push(.Rule)
+    out.push(item("Ignore worktrees in this folder", .Filter, .Projects(.IgnoreFolder(id))))
+    out.push(danger("Remove worktree", .Trash, .Ask(.RemoveWorktree(id))))
+}
+
+pub fn App.menu_choice(s: App, ix: u64) -> Option<Msg> {
+    let .Some(m) = s.menu else { return .None }
+    let entries = s.menu_entries(m.of)
+    if ix >= entries.len() { return .None }
+    let picked = (try entries.remove(ix)).ok()
+    match move picked { .Some(.Item { msg, enabled, .. }) => if enabled { .Some(move msg) } else { .None }, _ => .None }
+}
+
+/// Opens the first row's menu of a kind, for pictures.
+pub fn App.open_menu_act(mut s: App, words: str) {
+    let of: MenuOf = match words {
+        "project" => .Project(s.store.projects[0].id)
+        "checkout" => .Checkout(s.workspace)
+        "session" => .Session(s.session)
+        "resolver" => .Resolver
+        "file" => .FilePath
+        "review" => .Review(.Focus)
+        "review-agent" => .Review(.Agent)
+        "review-history" => .Review(.History)
+        "group" => .Group(if s.store.groups.is_empty() { Id.none() } else { s.store.groups[0].id })
+        "open-in" => .OpenIn(s.workspace)
+        "hue" => .Hue(s.store.projects[0].id)
+        _ => .Add
+    }
+    s.menu = .Some(Menu { of, x: 150.0, y: 220.0 })
+    s.ask_for(.FindApps)
+}
+
+pub fn App.draw_menu(s: App, mut v: ui.View<Msg>) {
+    let live = s.menu is .Some(_)
+    let shown = presence(mut v, "menu-in", live)
+    if !live && shown <= 0.0 { return }
+    let .Some(m) = (if live { s.menu } else { s.menu_was }) else { return }
+    let entries = s.menu_entries(m.of)
+    if entries.len() == 0 { return }
+    let tall = MENU_PAD * 2.0
+    for e in entries { tall += if e is .Rule { MENU_RULE_H } else { MENU_ITEM_H } }
+    let x = std.f32.max(MENU_MARGIN, std.f32.min(m.x, s.win_w - MENU_W - MENU_MARGIN))
+    let y = std.f32.max(MENU_MARGIN, std.f32.min(m.y, s.win_h - tall - MENU_MARGIN))
+    let t: view Theme = s.theme
+    v.col("menu", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: live, opacity: shown }) }) { mut v =>
+        // Here and not on the window: the menu keeps keys from everything under it.
+        if live { v.key(.Escape, ui.Mods {}, .CloseMenu) }
+        let st = v.style(ui.Style { blocks_input: live, scale: menu_scale(shown), anchor_x: 0.0, anchor_y: 0.0, ..floating(t, RADIUS_MD) })
+        v.col("rows", ui.Box { w: .Fixed(MENU_W), h: .Hug, pad: ui.Insets.all(MENU_PAD), style: st }) { mut v =>
+            let i: u64 = 0
+            for e in move entries { menu_row(mut v, i, move e, t); i += 1 }
+        }
+    }
+    if live { v.on_click(.CloseMenu) }
+}
+
+/// A menu grows the last of its size out of the point it hangs from.
+pub fn menu_scale(shown: f32) -> f32 { 0.96 + 0.04 * shown }
+
+/// A raised surface: menus, toasts and dialogs.
+pub fn floating(t: Theme, radius: f32) -> ui.Style {
+    ui.Style {
+        overlay: true, radius, bg: .Some(t.float), border_w: 1.0, border: .Some(t.border_hi)
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if t.dark { 0.45 } else { 0.18 }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, ix: u64, move e: MenuEntry, t: Theme) {
+    match move e {
+        .Rule => v.col_at("r", ix, ui.Box { w: .Fill, h: .Fixed(MENU_RULE_H), justify: .Center }) { mut v =>
+            v.rect("l", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+        }
+        .Item { label, glyph: mark, note, danger, enabled, .. } => {
+            let ink = if !enabled { t.subtle.with_alpha(0.6) } else if danger { t.danger.text } else { t.text }
+            let st = v.style(ui.Style { radius: RADIUS_SM, hover_bg: if enabled { .Some(t.hover) } else { .None } })
+            v.row_at("r", ix, ui.Box { w: .Fill, h: .Fixed(MENU_ITEM_H), align: .Center, gap: SPACE_4, pad: ui.Insets { left: SPACE_5, right: SPACE_4, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+                if mark is .Some(g) { glyph(mut v, "i", g, ICON_BUTTON, if danger { ink } else { t.muted }) }
+                v.text("t", label, v.style(type_style(TEXT_UI, FACE, ink)))
+                v.space()
+                if note.len() > 0 { v.text("n", note, v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+            }
+            v.on_click(if enabled { .MenuPick(ix) } else { .Nop })
+        }
+    }
+}

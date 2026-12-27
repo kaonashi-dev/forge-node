@@ -1,0 +1,99 @@
+namespace forge
+
+const REVIEW_ROW_H: f32 = 24.0
+/// The review dialog's height around its agents and its own text.
+const REVIEW_REST: f32 = 370.0
+const OWN_WORDS_MOST: f32 = 90.0
+const OWN_WORDS_LEAST: f32 = 48.0
+
+@derive(Copy)
+pub enum PullReviewMsg { Recipe(Recipe), Agent(u64) }
+
+/// A review being asked for. Its own words, for `.Custom`, are the dialog's multi-line field.
+pub struct PullReview {
+    pub pull: PullRequest
+    /// The checkout it runs in, none when no project here has the repository.
+    pub workspace: Option<Id>
+    pub recipe: Recipe
+    pub agents: Vec<AgentChoice> = []
+    pub agent: u64 = 0
+}
+
+/// Where a review runs: the active checkout when it is of the same project, or the project's own.
+pub fn App.review_workspace(s: App, project: Id) -> Option<Id> {
+    if project.is_none() { return .None }
+    if s.active_project() == project { return .Some(s.workspace) }
+    s.store.main_of(project)
+}
+
+pub fn App.ask_review(mut s: App, recipe: Recipe, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = s.work.pull else { return }
+    let agents = s.store.prompt_choices()
+    let agent = s.default_ix(agents) ?? 0
+    let workspace = s.review_workspace(p.project)
+    s.work.review = .Some(PullReview { pull: p.clone(), workspace, recipe, agents: move agents, agent })
+    update(mut s, .Dialog(.ReviewPull), mut c)
+    s.ask.area = TextArea.new(STANDARD_W - MODAL_PAD * 2.0 - AREA_PAD * 2.0, ((s.own_words_h() - AREA_PAD * 2.0) / AREA_LINE_H).to_u64())
+}
+
+priv fn App.own_words_h(s: App) -> f32 { std.num.clamp(s.win_h - REVIEW_REST - REVIEW_ROW_H * 2.0, OWN_WORDS_LEAST, OWN_WORDS_MOST) }
+
+pub fn App.pull_review_update(mut s: App, msg: PullReviewMsg) {
+    let .Some(r) = std.mem.replace(mut s.work.review, .None) else { return }
+    s.ask.error = ""
+    match msg { .Recipe(recipe) => r.recipe = recipe, .Agent(ix) => if ix < r.agents.len() { r.agent = ix } }
+    s.work.review = .Some(move r)
+}
+
+pub fn App.submit_review(mut s: App) {
+    let .Some(r) = s.work.review else { return }
+    let .Some(workspace) = r.workspace else { s.ask.error = "No checkout of ${r.pull.repository} is open here."; return }
+    if r.agents.is_empty() { return }
+    let own = if r.recipe == .Custom { s.ask.area.text.trim() } else { "" }
+    if r.recipe == .Custom && own.is_empty() { s.ask.error = "Write what the review should look for."; return }
+    s.submit_request(.NewAgent { workspace, agent: r.agents[r.agent].agent.clone(), parent: Id.none(), prompt: review_prompt(r.recipe, r.pull, own) })
+}
+
+pub fn App.draw_pull_review(s: App, mut v: ui.View<Msg>) {
+    let .Some(r) = s.work.review else { return }
+    let t: view Theme = s.theme
+    let show_me = r.recipe == .ShowMe
+    let quiet = v.style(type_style(TEXT_SMALL, FACE, t.muted))
+    s.modal(mut v, "${if show_me { "Show me" } else { "Review" }} #${r.pull.number} in ${r.pull.repository}", STANDARD_W, false) { mut v =>
+        modal_body(mut v, SPACE_4) { mut v =>
+            v.text("ask", "What to ask for", quiet)
+            v.col("recipes", ui.Box { w: .Fill }) { mut v =>
+                for i in 0..RECIPES.len { choice_row(mut v, i, RECIPES[i].name(), RECIPES[i].detail(), RECIPES[i] == r.recipe, t, .Review(.Recipe(RECIPES[i]))) }
+            }
+            if r.recipe == .Custom { draw_area(mut v, "area", s.ask.area, "What to look for", s.own_words_h(), t, { move x => .Ask(.Area(move x)) }) }
+            v.text("who", "Agent", quiet)
+            if r.agents.is_empty() { v.text_box("nobody", "No installed agent can be started with a prompt.", .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+            let words = if r.recipe == .Custom { s.own_words_h() + SPACE_4 } else { 0.0 }
+            let room = std.f32.max(s.win_h - REVIEW_REST - words, REVIEW_ROW_H * 2.0)
+            v.scroll("agents", ui.Box { w: .Fill, h: .Fixed(std.f32.min(r.agents.len().to_f32() * REVIEW_ROW_H, room)) }) { mut v =>
+                for i in 0..r.agents.len() { choice_row(mut v, i, r.agents[i].label, "", i == r.agent, t, .Review(.Agent(i))) }
+            }
+            if s.ask.error.is_empty() {
+                let where = match r.workspace { .Some(id) => "It runs in ${s.place_of(id)}.", .None => "No checkout of ${r.pull.repository} is open here, so there is nowhere to run it." }
+                let rules = if show_me { "Told to write one page outside the checkout and nothing else." } else { "Told not to edit, commit or post: you decide what reaches the host." }
+                v.text_box("note", "$where $rules", .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, if show_me { "Show me" } else { "Start review" }, "Starting…", .Contrast, !r.agents.is_empty() && r.workspace is .Some(_))
+        }
+    }
+}
+
+/// One of a group of which exactly one is chosen, with a word on it beside its name.
+priv fn choice_row(mut v: ui.View<Msg>, ix: u64, label: str, detail: str, on: bool, t: Theme, move msg: WorkMsg) {
+    v.row_at("c", ix, ui.Box { w: .Fill, h: .Fixed(REVIEW_ROW_H), align: .Center, gap: SPACE_4, style: v.style(ui.Style { radius: RADIUS_SM, hover_bg: .Some(t.hover) }) }) { mut v =>
+        radio_ring(mut v, on, t)
+        v.text("l", label, v.style(type_style(TEXT_UI, FACE, t.text)))
+        if !detail.is_empty() { v.text("n", detail, v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+    }
+    v.on_click(.Work(move msg))
+}

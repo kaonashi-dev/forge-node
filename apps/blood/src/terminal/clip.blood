@@ -1,0 +1,90 @@
+namespace forge
+
+const PLAIN_MARKS: str = "/._-+,=:@%"
+
+/// `word` as one word of a shell line, or none when it holds a control character, which a bracketed
+/// paste could not carry safely.
+pub fn shell_quote(word: str) -> Option<str> {
+    let plain = !word.is_empty()
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b < 32 || b == 127 { return .None }
+        let letter = b >= 128 || std.text.is_ascii_alnum(b)
+        if !letter && !PLAIN_MARKS.contains(std.text.from_scalar(b.to_u32())) { plain = false }
+    }
+    .Some(if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" })
+}
+
+/// Paths as a terminal takes them: quoted, with a space after each so the next word stays apart.
+pub fn quoted_paths(paths: Vec<str>) -> Option<str> {
+    let out = ""
+    for path in paths {
+        let .Some(word) = shell_quote(path) else { return .None }
+        out.push("$word ")
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// What a terminal takes from the clipboard. Copied files come with their names as text, and a
+/// copied web picture with its address, so the order they are looked for in matters.
+pub enum Clip { Files(Vec<str>), Text(str), Picture(Vec<u8>), Empty }
+
+pub fn read_clip(w: ui.Window) -> Clip needs { ui.WindowHost, ui.desktop.Host } fails { ui.desktop.Error } {
+    let files = ui.desktop.clipboard_read_files()?
+    if !files.is_empty() { return .Files(move files) }
+    if w.clipboard_read() is .Some(text) && !text.is_empty() { return .Text(text) }
+    match ui.desktop.clipboard_read_png()? { .Some(png) => .Picture(move png), .None => .Empty }
+}
+
+const PRIVATE_DIR: u32 = 0o700
+const PRIVATE_FILE: u32 = 0o600
+const OTHERS_WRITE: u16 = 0o022
+
+/// Saves a pasted picture where only its owner can read it, and gives its path. `dir` may be under
+/// a shared `/tmp`: one that is a link, or that others may write to, is refused, and no file is
+/// replaced.
+pub fn save_picture(png: Vec<u8>, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? } catch { std.sys.IoError { kind, .. } => if kind != .Exists { fail std.sys.io(kind, dir) } }
+    let found = std.sys.Fs.stat(dir)?
+    if found.kind != .Dir { fail std.sys.io(.NotDir, dir) }
+    if found.mode & OTHERS_WRITE != 0 { fail std.sys.io(.Denied, dir) }
+    let path = "$dir/paste-${std.sys.Process.pid()}-${std.time.wall_ns() / 1_000_000}.png"
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE_FILE)?
+    let wrote = try std.sys.Fs.write_all(file, png)
+    std.sys.Fs.close(move file)?
+    wrote?
+    path
+}
+
+/// Types paths into the terminal, which is how an agent CLI attaches files.
+priv fn App.paste_paths(mut s: App, paths: Vec<str>, mut c: ui.Cmds<Msg>) {
+    match quoted_paths(paths) {
+        .Some(text) => s.term_update(.Pasted(text), mut c)
+        .None => s.notify("A file name with a control character cannot be typed into a terminal", true)
+    }
+}
+
+/// Pastes the clipboard into the terminal. False when it could not be read.
+pub fn App.paste_clip(mut s: App, w: ui.Window, mut c: ui.Cmds<Msg>) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
+    match try read_clip(w) {
+        .Ok(.Files(paths)) => s.paste_paths(paths, mut c)
+        .Ok(.Text(text)) => s.term_update(.Pasted(text), mut c)
+        .Ok(.Picture(png)) => {
+            match try save_picture(png, "${std.sys.temp_dir()}/forge-paste") {
+                .Ok(path) => s.paste_paths([path], mut c)
+                .Err(_) => s.notify("Could not save the copied picture for the terminal", true)
+            }
+        }
+        .Ok(.Empty) => ()
+        .Err(_) => return false
+    }
+    true
+}
+
+/// Files let go over a terminal go to that one, which takes the keyboard.
+pub fn App.files_dropped(mut s: App, paths: Vec<str>, x: f32, mut c: ui.Cmds<Msg>) {
+    let left = s.win_w - s.centre_w()
+    if !s.shows_terminal() || s.dialog != .None || x < left { return }
+    if s.split_here() && (x >= left + s.pane_w(false)) != s.split.right { s.focus_other() }
+    s.paste_paths(paths, mut c)
+}

@@ -1,0 +1,78 @@
+namespace forge
+
+priv fn daemon(mut s: App, move m: DaemonMsg) { let c = ui.Cmds.new<Msg>(); s.settings_update(.Daemon(move m), mut c) }
+
+priv fn say_yes(mut s: App) { let c = ui.Cmds.new<Msg>(); s.ask_update(.Submit, mut c) }
+
+priv fn daemon_app(live: bool) -> App {
+    let s = App.new()
+    s.link = .Up
+    s.center = .Settings
+    s.store.sessions.push(Session { id: Id { hi: 1, lo: 1 }, workspace: Id { hi: 2, lo: 2 }, state: if live { .Running } else { .Exited } })
+    s
+}
+
+test "stopping asks first only while something runs, and then stays stopped" {
+    let idle = daemon_app(false)
+    daemon(mut idle, .AskStop)
+    assert idle.outbox.any({ r => r == .StopDaemon { kill: false } }) && idle.hold == .Stopped
+    // The daemon knew of a session this window did not.
+    idle.daemon_not_stopped("1 live session(s)")
+    assert idle.hold == .None
+
+    let s = daemon_app(true)
+    daemon(mut s, .AskStop)
+    assert s.outbox.is_empty() && s.hold == .None && s.dialog == .Prompt
+    say_yes(mut s)
+    assert s.outbox.any({ r => r == .StopDaemon { kill: true } }) && s.hold == .Stopped && s.dialog == .None
+    daemon(mut s, .Reconnect)
+    assert s.hold == .Redial
+}
+
+test "a restart ends with the daemon's answer or says it did not" {
+    let s = daemon_app(true)
+    daemon(mut s, .AskRestart)
+    assert s.dialog == .Prompt && s.errands.is_empty()
+    say_yes(mut s)
+    assert s.errands.any({ e => e == .RestartDaemon }) && s.settings.restarting == 1
+    s.daemon_restarting(true)
+    assert s.hold == .Restarting
+    s.daemon_answered()
+    assert s.hold == .None && s.settings.restarting == 0
+    daemon(mut s, .Late(1))
+    assert !s.notices.any({ n => n.error })
+
+    daemon(mut s, .Restart)
+    s.daemon_restarting(true)
+    daemon(mut s, .Late(2))
+    assert s.hold == .None && s.settings.restarting == 0 && s.notices.any({ n => n.error })
+}
+
+test "a factory reset is sent only after a yes, and says what goes" {
+    let s = daemon_app(true)
+    s.store.workspaces.push(Workspace { id: Id { hi: 2, lo: 2 }, project: Id { hi: 3, lo: 3 }, main: false, path: "/t", branch: "b", managed: true })
+    daemon(mut s, .AskReset)
+    assert s.outbox.is_empty() && s.ask.prompt is .Some(p) && p.danger && p.body.starts_with("0 projects, 1 live session, and 1 worktree managed")
+    say_yes(mut s)
+    assert s.outbox.any({ r => r is .FactoryReset }) && s.dialog == .Prompt
+    s.link = .Down
+    let off = daemon_app(false)
+    off.link = .Down
+    daemon(mut off, .AskReset)
+    assert off.dialog == .None
+}
+
+test "reloading takes the new snapshot and gives up nothing that is still in flight" {
+    let s = daemon_app(true)
+    let launch = Req.NewAgent { workspace: Id { hi: 2, lo: 2 }, agent: AgentRef { provider: "claude" }, parent: Id.none(), prompt: "Fix it" }
+    s.work.unanswered.push(launch.clone())
+    daemon(mut s, .Refresh)
+    assert s.outbox.any({ r => r == .Reload }) && s.settings.refreshing
+    let d = doc(.Map([("sessions", .List([]))]))?
+    s.on_reply(.Reload, d, "Snapshot", d.root())
+    assert !s.settings.refreshing && s.store.sessions.is_empty()
+    assert s.work.unanswered.len() == 1 && s.notices.is_empty()
+    daemon(mut s, .Refresh)
+    s.on_failure(.Reload, "busy")
+    assert !s.settings.refreshing && s.notices.len() == 1
+}

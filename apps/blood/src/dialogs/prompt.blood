@@ -1,0 +1,133 @@
+namespace forge
+
+/// The one field of a prompt.
+pub struct PromptField {
+    /// Shown while it is empty.
+    pub hint: str = ""
+    /// What it starts with.
+    pub text: str = ""
+}
+
+/// What answering a prompt does. Each area adds its own.
+@derive(Eq)
+pub enum PromptAct {
+    RenameSession(Id)
+    EndSession(Id)
+    AbortStopped(Id)
+    /// Stages a file that still has conflict markers.
+    StageConflict(str)
+    RemoveProfile(Id)
+    SetExecutable(str)
+    NewGroup
+    RenameGroup(Id)
+    RenameProject(Id)
+    RenameCheckout(Id)
+    /// Takes a glyph, or the path of an image in the project.
+    SetIcon(Id)
+    EndSessions(Vec<Id>)
+    NewPath { workspace: Id, parent: str, directory: bool }
+    CopyPath { workspace: Id, path: str }
+    RenamePath { workspace: Id, path: str }
+    MovePath { workspace: Id, path: str }
+    DeletePath { workspace: Id, path: str }
+    DismissFinding { run: Id, finding: u64 }
+    StartFixLoop(Id)
+    DiscardSpecRun(Id)
+    AskReview(Id)
+    GoToLine { workspace: Id, path: str }
+    StopDaemon
+    RestartDaemon
+    FactoryReset
+}
+
+/// A question with at most one field: the whole dialog for a name, an address or a yes.
+pub struct Prompt {
+    pub title: str
+    pub body: str = ""
+    pub field: Option<PromptField> = .None
+    /// The answering button, and what it says while the daemon works.
+    pub go: str
+    pub busy: str = ""
+    pub danger: bool = false
+    pub act: PromptAct
+}
+
+/// What an answered prompt asks for.
+pub enum PromptAnswer {
+    /// The dialog waits for the daemon and shows a refusal itself.
+    Ask(Req)
+    /// The dialog closes first.
+    Do(Msg)
+    /// Said under the field; the dialog stays.
+    Wrong(str)
+}
+
+pub fn App.answer(s: App, act: PromptAct, text: str) -> PromptAnswer {
+    match act {
+        .RenameSession(session) => .Ask(.RenameSession { session, title: text.clone() })
+        .EndSession(session) => .Do(.EndSession(session))
+        .AbortStopped(workspace) => .Ask(.AbortStopped { workspace })
+        .StageConflict(path) => .Do(.Git(.Stopped(.StageAnyway(path.clone()))))
+        .RemoveProfile(profile) => .Ask(.RemoveProfile { profile })
+        .SetExecutable(provider) => executable_answer(provider, text)
+        .StopDaemon => .Do(.Ask(.Settings(.Daemon(.Stop { kill: true }))))
+        .RestartDaemon => .Do(.Ask(.Settings(.Daemon(.Restart))))
+        .FactoryReset => .Ask(.FactoryReset)
+        .EndSessions(ids) => .Do(.Sessions(.End(ids.clone())))
+        .NewPath { .. } | .CopyPath { .. } | .RenamePath { .. } | .MovePath { .. } | .DeletePath { .. } => path_answer(act, text)
+        .StartFixLoop(run) => .Do(.Review(.Fix(.StartLoop(run))))
+        .DiscardSpecRun(run) => .Do(.Spec(.Discard(run)))
+        .AskReview(run) => .Do(.Review(.More(.AskAgent { run, question: text.clone() })))
+        .DismissFinding { run, finding } => if text.trim().len() > DISMISSAL_MOST { .Wrong("Use at most $DISMISSAL_MOST bytes for the reason.") } else { .Do(.Review(.Finding(.Dismissed { run, finding, reason: text.trim() }))) }
+        .GoToLine { workspace, path } => line_answer(workspace, path, text)
+        _ => s.name_answer(act, text)
+    }
+}
+
+pub fn App.prompt(mut s: App, move p: Prompt, mut c: ui.Cmds<Msg>) {
+    update(mut s, .Dialog(.Prompt), mut c)
+    if p.field is .Some(f) { s.ask.text = f.text.clone() }
+    s.ask.prompt = .Some(move p)
+}
+
+pub fn App.ask_rename_session(mut s: App, session: Id, mut c: ui.Cmds<Msg>) {
+    let .Some(ix) = s.store.session_ix(session) else { return }
+    let x = s.store.sessions[ix]
+    let own = Session { user_title: "", ..x.clone() }
+    let field = PromptField { hint: own.label(), text: x.user_title.clone() }
+    s.prompt(Prompt { title: "Rename session", field: .Some(move field), go: "Rename", busy: "Renaming…", act: .RenameSession(session) }, mut c)
+}
+
+/// Closes a session, asking first while it still runs.
+pub fn App.ask_close_session(mut s: App, session: Id, mut c: ui.Cmds<Msg>) {
+    let .Some(ix) = s.store.session_ix(session) else { return }
+    if !s.store.sessions[ix].live() { s.close_session(session); return }
+    s.prompt(Prompt {
+        title: "${s.store.sessions[ix].label()} is still running."
+        body: "Closing it stops the process. Anything it has not written is lost."
+        go: "Close session", busy: "Closing…", danger: true, act: .EndSession(session)
+    }, mut c)
+}
+
+pub fn App.draw_prompt(s: App, mut v: ui.View<Msg>) {
+    let .Some(p) = s.ask.prompt else { return }
+    let t: view Theme = s.theme
+    s.modal(mut v, p.title, PROMPT_W, false) { mut v =>
+        modal_body(mut v, SPACE_4) { mut v =>
+            if !p.body.is_empty() { v.text_box("why", p.body, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.text))) }
+            if p.field is .Some(f) {
+                v.row("first", ui.Box {}) { mut v =>
+                    entry(mut v, "input", f.hint, s.ask.text, t) { move text => .Ask(.Text(move text)) }
+                    wrap_back(mut v)
+                }
+            }
+            if p.act is .SetIcon(_) { s.draw_icon_choices(mut v) }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, p.go, if p.busy.is_empty() { p.go } else { p.busy }, if p.danger { .Danger } else { .Contrast }, true)
+        }
+    }
+}

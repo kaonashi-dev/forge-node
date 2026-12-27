@@ -1,0 +1,122 @@
+namespace forge
+
+priv fn source(path: str, text: str) -> TextBuf {
+    let b = TextBuf.new(text, CodeLex.for_file(path, ""))
+    b.words = CodeWords.for_file(path)
+    b
+}
+
+priv fn at(line: u64, col: u64) -> CodePos { CodePos { line, col } }
+
+test "a comment goes after the indentation of every line that has text, and comes off when all have one" {
+    let b = source("a.rs", "fn a() {\n    one();\n\n    // two();\n}")
+    b.select(at(1, 2), at(4, 0))
+    assert b.toggle_comment()
+    assert b.to_str() == "fn a() {\n    // one();\n\n    // // two();\n}"
+    assert b.selection() == (at(1, 2), at(4, 0))
+    assert b.toggle_comment()
+    assert b.to_str() == "fn a() {\n    one();\n\n    // two();\n}"
+    b.undo_step()
+    b.undo_step()
+    assert !b.dirty() && b.selection() == (at(1, 2), at(4, 0))
+}
+
+test "each language has its own comment, and one without says so" {
+    for (path, mark) in [("a.ts", "//"), ("a.py", "#"), ("a.sql", "--"), ("a.yaml", "#"), ("Dockerfile", "#"), (".env.local", "#"), ("a.json", ""), ("a.md", ""), ("a.css", "")] {
+        assert CodeWords.for_file(path).comment == mark
+    }
+    let b = source("a.json", "{}")
+    assert !b.toggle_comment() && !b.dirty()
+}
+
+test "a comment taken off a line without the space takes only the mark" {
+    let b = source("a.py", "#a\n# b")
+    b.select(at(0, 0), at(1, 3))
+    assert b.toggle_comment()
+    assert b.to_str() == "a\nb"
+}
+
+test "tab goes to the next stop, or indents every selected line, and shift tab goes back" {
+    let b = source("a.rs", "ab\n    c\n\n  d")
+    b.place(at(0, 1), false)
+    b.tab()
+    assert b.to_str() == "a   b\n    c\n\n  d"
+    b.select(at(0, 0), at(3, 1))
+    b.tab()
+    assert b.to_str() == "    a   b\n        c\n\n      d"
+    b.indent_lines(false)
+    b.indent_lines(false)
+    assert b.to_str() == "a   b\nc\n\nd"
+    let t = source("Makefile", "a:\n\tb")
+    t.place(at(1, 1), false)
+    t.tab()
+    t.indent_lines(false)
+    assert t.to_str() == "a:\n\tb"
+}
+
+test "lines move past their neighbours with their selection and stop at the ends" {
+    let b = source("a.rs", "a\nb\nc\nd")
+    b.select(at(1, 0), at(3, 0))
+    b.move_lines(true)
+    assert b.to_str() == "a\nd\nb\nc" && b.selection() == (at(2, 0), at(3, 1))
+    b.move_lines(true)
+    assert b.to_str() == "a\nd\nb\nc"
+    b.move_lines(false)
+    b.move_lines(false)
+    b.move_lines(false)
+    assert b.to_str() == "b\nc\na\nd" && b.selection().0 == at(0, 0)
+    while b.dirty() { b.undo_step() }
+    assert b.to_str() == "a\nb\nc\nd"
+}
+
+test "lines repeat below or above, and go away whole" {
+    let b = source("a.rs", "a\nb")
+    b.place(at(1, 1), false)
+    b.duplicate_lines(true)
+    assert b.to_str() == "a\nb\nb" && b.caret == at(2, 1)
+    b.duplicate_lines(false)
+    assert b.to_str() == "a\nb\nb\nb" && b.caret == at(2, 1)
+    b.delete_lines()
+    b.delete_lines()
+    b.delete_lines()
+    assert b.to_str() == "a" && b.caret == at(0, 1)
+    b.delete_lines()
+    assert b.to_str() == ""
+}
+
+test "a break goes one level deeper after an opener and puts its closer on a line of its own" {
+    let b = source("a.rs", "    f({})")
+    b.place(at(0, 7), false)
+    b.new_line()
+    assert b.to_str() == "    f({\n        \n    })" && b.caret == at(1, 8)
+    let p = source("a.py", "if x:")
+    p.place(p.end(), false)
+    p.new_line()
+    assert p.to_str() == "if x:\n    "
+    let r = source("a.rs", "x:")
+    r.place(r.end(), false)
+    r.new_line()
+    assert r.to_str() == "x:\n"
+}
+
+test "an opener brings its closer only where nothing follows, and typing the closer steps over it" {
+    let b = source("a.rs", "f x")
+    b.place(at(0, 1), false)
+    b.type_text("(")
+    b.type_text("\"")
+    assert b.to_str() == "f(\"\") x" && b.caret == at(0, 3)
+    b.type_text("a")
+    b.type_text("\"")
+    b.type_text(")")
+    assert b.to_str() == "f(\"a\") x" && b.caret == at(0, 6)
+    b.place(at(0, 7), false)
+    b.type_text("(")
+    assert b.to_str() == "f(\"a\") (x"
+    let q = source("a.rs", "don")
+    q.place(q.end(), false)
+    q.type_text("'")
+    assert q.to_str() == "don'"
+    q.select(at(0, 0), at(0, 3))
+    q.type_text("(")
+    assert q.to_str() == "('"
+}

@@ -1,0 +1,297 @@
+namespace forge
+
+const SWATCH: f32 = 18.0
+const SLIDER_W: f32 = 180.0
+const SLIDER_KNOB: f32 = 16.0
+const CONTRAST_STEP: i64 = 5
+const LINE_CHOICES: [(i64, str); 4] = [(120, "Tight"), (135, "Default"), (150, "Relaxed"), (180, "Loose")]
+
+/// The parts of Appearance that are being edited, and what the last edit came to.
+pub struct Looks {
+    pub customizing: bool = false
+    /// Accent, background and foreground as typed, in `THEME_INKS` order.
+    pub hex: [str; 3] = ["", "", ""]
+    pub said: str = ""
+    pub failed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum LookSwitch { Motion, Glass, Trim, Autosave }
+
+@derive(Copy, Eq)
+pub enum LookDial { Interface, Editor, Terminal }
+
+pub enum LooksMsg {
+    Spacing(Density)
+    Flip(LookSwitch)
+    Step(LookDial, bool)
+    Lines(i64)
+    Customize
+    /// A preset accent.
+    Accent(u32)
+    /// A colour as far as it is typed.
+    Hex(u64, str)
+    /// The contrast, and whether to keep it: a drag only shows it.
+    Contrast(i64, bool)
+    ResetColors
+    Import
+    Export
+    CopyTheme
+    PasteTheme
+}
+
+/// The theme on screen as one that can be edited: a built-in one lends its name.
+pub fn App.editable_theme(s: App) -> CustomTheme {
+    if is_custom(s.theme_base) && s.prefs.own is .Some(x) { return x.clone() }
+    let id = s.painted_theme()
+    let palette = palette_named(id) ?? Palette { named: [0; 26], ansi: [0; 16] }
+    CustomTheme { name: theme_label(id), light: !s.theme.dark, origin: palette.clone(), palette }
+}
+
+priv fn theme_label(id: str) -> str {
+    for x in THEMES { if x.id == id { return x.label.clone() } }
+    "Custom"
+}
+
+/// The built-in theme a custom one was made from, which gives its name.
+priv fn App.origin_theme(s: App) -> Option<str> {
+    if !is_custom(s.theme_base) { return .None }
+    let .Some(own) = s.prefs.own else { return .None }
+    for x in THEMES { if x.label == own.name { return .Some(x.id.clone()) } }
+    .None
+}
+
+pub fn App.fill_hex(mut s: App) {
+    let origin = s.editable_theme().origin
+    for i in 0..THEME_INKS.len { s.settings.looks.hex[i] = hex_text(THEME_INKS[i].of(origin)) }
+}
+
+pub fn App.looks_say(mut s: App, text: str, failed: bool) { s.settings.looks.said = text.clone(); s.settings.looks.failed = failed }
+
+pub fn App.switch_on(s: App, which: LookSwitch) -> bool {
+    match which {
+        .Motion => s.store.app_value(REDUCE_MOTION_KEY) == "true"
+        .Glass => s.prefs.chrome.glass
+        .Trim => s.prefs.chrome.trim
+        .Autosave => s.autosaves()
+    }
+}
+
+priv fn LookSwitch.key(x: LookSwitch) -> str { match x { .Motion => REDUCE_MOTION_KEY, .Glass => GLASS_KEY, .Trim => TRIM_KEY, .Autosave => AUTOSAVE_KEY } }
+
+priv fn App.dial_now(s: App, which: LookDial) -> (Dial, i64) {
+    match which {
+        .Interface => (UI_SIZE, s.prefs.chrome.size)
+        .Editor => (EDITOR_SIZE, s.files.type_size.size)
+        .Terminal => (TERM_ZOOM, s.term.zoom.to_i64() * 10)
+    }
+}
+
+pub fn App.looks_update(mut s: App, move msg: LooksMsg) {
+    match move msg {
+        .Spacing(d) => s.keep_look(DENSITY_KEY, d.id())
+        .Flip(which) => { let on = !s.switch_on(which); s.keep_look(which.key(), if on { "true" } else { "false" }) }
+        .Step(which, up) => {
+            let (dial, now) = s.dial_now(which)
+            let next = dial.stepped(now, up)
+            if next != now { s.keep_look(dial.key, hundredths(next)) }
+        }
+        .Lines(n) => s.keep_look(LINE_HEIGHT.key, hundredths(n))
+        .Customize => { s.settings.looks.customizing = !s.settings.looks.customizing; s.looks_say("", false); s.fill_hex() }
+        .Accent(c) => { s.paint_ink(.Accent, c); s.fill_hex() }
+        .Hex(ix, text) => {
+            let c = read_hex(if text.starts_with("#") { text.clone() } else { "#$text" })
+            s.settings.looks.hex[ix] = move text
+            if c is .Some(x) { s.paint_ink(THEME_INKS[ix], x) } else { s.looks_say(HEX_HINT, true) }
+        }
+        .Contrast(level, keep) => {
+            let x = s.editable_theme()
+            let next = CustomTheme.of(x.name, x.origin, std.num.clamp(level, 0, MOST_CONTRAST.to_i64()).to_u64()).json()
+            if keep { s.choose_theme(next) } else { s.show_theme(next) }
+        }
+        .ResetColors => if s.origin_theme() is .Some(id) { s.choose_theme(id); s.looks_say("", false); s.fill_hex() }
+        .Import => s.ask_for(.PickTheme)
+        .PasteTheme => s.ask_for(.Paste(.Theme))
+        .Export => s.ask_for(.SaveTheme("${s.editable_theme().pretty()}\n"))
+        .CopyTheme => { s.ask_for(.Copy(s.editable_theme().pretty())); s.looks_say("Theme copied.", false) }
+    }
+}
+
+priv fn App.keep_look(mut s: App, key: str, value: str) { s.write_pref(key, value); s.read_look() }
+
+priv fn App.paint_ink(mut s: App, which: ThemeInk, c: u32) {
+    let x = s.editable_theme()
+    s.choose_theme(CustomTheme.of(x.name, x.origin.with(which, c), x.contrast).json())
+    s.looks_say("", false)
+}
+
+/// Takes a theme someone chose from a file or the clipboard.
+pub fn App.take_theme(mut s: App, source: str) {
+    match CustomTheme.read(source) {
+        .Ok(x) => { s.choose_theme(x.json()); s.looks_say("Theme imported: ${x.name}.", false); s.fill_hex() }
+        .Err(why) => s.looks_say(why, true)
+    }
+}
+
+// ---- Controls
+
+/// A setting's name and what it does, with its control at the end.
+pub fn setting(mut v: ui.View<Msg>, key: str, first: bool, name: str, why: str, t: Theme, control: |mut ui.View<Msg>| -> ()) {
+    card_row(mut v, key, first, t) { mut v =>
+        v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+            v.text("n", name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+            if why.len() > 0 { v.text_box("d", why, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+        }
+        control(mut v)
+    }
+}
+
+/// One of a few choices, side by side on a shared ground.
+pub fn segment(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: RADIUS_SM, pad: ui.Insets.xy(10.0, 0.0), text_align: .Some(.Center), bg: .Some(if on { t.surface_hi } else { ui.Color.clear() })
+        hover_bg: .Some(if on { t.surface_hi } else { t.hover }), animate: true
+        ..type_style(TEXT_SMALL, FACE_MEDIUM, if on { t.text_strong } else { t.muted })
+    })
+    v.button_box(key, label, .Hug, .Fixed(20.0), st, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+pub fn segments(mut v: ui.View<Msg>, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.surface) })
+    v.row("choices", ui.Box { w: .Hug, h: .Hug, gap: SPACE_1, pad: ui.Insets.all(SPACE_1), style: st }) { mut v => body(mut v) }
+}
+
+priv fn App.look_switch(s: App, mut v: ui.View<Msg>, which: LookSwitch) {
+    plain_switch(mut v, s.switch_on(which), s.theme, .Ask(.Settings(.Looks(.Flip(which)))))
+}
+
+priv fn App.look_stepper(s: App, mut v: ui.View<Msg>, which: LookDial, noun: str) {
+    let t: view Theme = s.theme
+    let (dial, now) = s.dial_now(which)
+    v.row("step", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        kit_button(mut v, "down", "−", .Outline, .Small, now > dial.least, t, .Ask(.Settings(.Looks(.Step(which, false)))))
+        v.describe(0u8, "Smaller $noun")
+        let shown = if which == .Terminal { "$now%" } else { hundredths(now) }
+        v.text_box("n", shown, .Fixed(48.0), .Hug, v.style(ui.Style { text_align: .Some(.Center), ..type_style(TEXT_UI, FACE_MEDIUM, t.text) }))
+        kit_button(mut v, "up", "+", .Outline, .Small, now < dial.most, t, .Ask(.Settings(.Looks(.Step(which, true)))))
+        v.describe(0u8, "Larger $noun")
+    }
+}
+
+/// The settings under the themes, as the Rust client groups them.
+pub fn App.look_sections(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    section(mut v, "layout", "Layout", "", t, { _ => () }, { mut v =>
+        setting(mut v, "density", true, "Density", s.prefs.chrome.density.note(), t) { mut v =>
+            segments(mut v, t) { mut v =>
+                for d in DENSITIES { segment(mut v, d.id(), d.label(), s.prefs.chrome.density == d, t, .Ask(.Settings(.Looks(.Spacing(d))))) }
+            }
+        }
+        let asked = if s.system.less_motion { "macOS already asks for less motion." } else { "On top of the system setting." }
+        setting(mut v, "motion", false, "Reduce motion", asked, t) { mut v => s.look_switch(mut v, .Motion) }
+        let glass = if t.dark { "The sidebar lets the desktop through." } else { "Glass is drawn for dark themes; pick one to use it." }
+        setting(mut v, "glass", false, "Glass", glass, t) { mut v => if t.dark { s.look_switch(mut v, .Glass) } else { chip(mut v, "off", "Dark themes only", .Neutral, t) } }
+        setting(mut v, "trim", false, "Trim", "Pulls the sidebar's edges in. Row height stays with Density above.", t) { mut v => s.look_switch(mut v, .Trim) }
+    })
+    section(mut v, "type", "Type size", "", t, { _ => () }, { mut v =>
+        setting(mut v, "ui", true, "Interface", "Text, icons and rows grow together.", t) { mut v => s.look_stepper(mut v, .Interface, "interface text") }
+        setting(mut v, "editor", false, "Editor", "", t) { mut v => s.look_stepper(mut v, .Editor, "editor text") }
+        setting(mut v, "terminal", false, "Terminal", "", t) { mut v => s.look_stepper(mut v, .Terminal, "terminal text") }
+    })
+    section(mut v, "editing", "Editor", "", t, { _ => () }, { mut v =>
+        setting(mut v, "autosave", true, "Autosave", "Off by default: agents write these same files, and a save on a pause races them.", t) { mut v => s.look_switch(mut v, .Autosave) }
+        setting(mut v, "lines", false, "Line spacing", "", t) { mut v =>
+            segments(mut v, t) { mut v =>
+                for (n, label) in LINE_CHOICES { segment(mut v, label, label, s.files.type_size.spacing == n, t, .Ask(.Settings(.Looks(.Lines(n))))) }
+            }
+        }
+    })
+}
+
+// ---- A theme of one's own
+
+pub fn App.theme_actions(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let looks = s.settings.looks
+    v.row("actions", ui.Box { h: .Hug, align: .Center, gap: SPACE_2 }) { mut v =>
+        kit_button(mut v, "customize", "Customize colors…", if looks.customizing { .Outline } else { .Ghost }, .Small, true, t, .Ask(.Settings(.Looks(.Customize))))
+        kit_button(mut v, "import", "Import JSON", .Ghost, .Small, true, t, .Ask(.Settings(.Looks(.Import))))
+        kit_button(mut v, "export", "Download JSON", .Ghost, .Small, true, t, .Ask(.Settings(.Looks(.Export))))
+        kit_button(mut v, "copy", "Copy theme", .Ghost, .Small, true, t, .Ask(.Settings(.Looks(.CopyTheme))))
+        kit_button(mut v, "paste", "Paste theme", .Ghost, .Small, true, t, .Ask(.Settings(.Looks(.PasteTheme))))
+        v.space()
+        if s.origin_theme() is .Some(id) { kit_button(mut v, "reset", "Back to ${theme_label(id)}", .Ghost, .Small, true, t, .Ask(.Settings(.Looks(.ResetColors)))) }
+    }
+    if looks.said.len() > 0 {
+        v.text_box("said", looks.said, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, if looks.failed { t.danger.text } else { t.muted })))
+    }
+}
+
+priv fn swatch(mut v: ui.View<Msg>, key: str, c: u32, t: Theme) {
+    v.rect(key, ui.Box { w: .Fixed(SWATCH), h: .Fixed(SWATCH), style: v.style(ui.Style { corners: .Circle, bg: .Some(rgb(c)), border_w: 1.0, border: .Some(t.border_strong) }) })
+}
+
+pub fn App.accent_row(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let own = s.editable_theme()
+    v.row("accents", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        v.text("t", "Accent", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+        for (name, c) in if own.light { ACCENTS_LIGHT } else { ACCENTS_DARK } {
+            let on = own.origin.named[P_ACCENT] == c
+            v.row(name, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(2.0), style: v.style(ui.Style { corners: .Circle, border_w: 2.0, border: .Some(if on { t.text } else { ui.Color.clear() }) }) }) { mut v =>
+                swatch(mut v, "s", c, t)
+            }
+            v.on_click(.Ask(.Settings(.Looks(.Accent(c)))))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$name accent")
+        }
+        v.space()
+        v.text("n", "Ember stays reserved for “needs you”.", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+    }
+}
+
+pub fn App.theme_controls(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let own = s.editable_theme()
+    card(mut v, "colors", t) { mut v =>
+        for i in 0..THEME_INKS.len {
+            setting(mut v, "c$i", i == 0, THEME_INKS[i].label(), "", t) { mut v =>
+                v.row("e", ui.Box { w: .Fixed(150.0), h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                    swatch(mut v, "s", THEME_INKS[i].of(own.origin), t)
+                    entry(mut v, "hex", "#458588", s.settings.looks.hex[i], t, { move text => .Ask(.Settings(.Looks(.Hex(i, move text)))) })
+                }
+            }
+        }
+        setting(mut v, "ansi", false, "Terminal", "", t) { mut v =>
+            v.row("sixteen", ui.Box { w: .Hug, h: .Hug, gap: SPACE_2 }) { mut v => for i in 0..16u64 { swatch(mut v, "a$i", own.palette.ansi[i], t) } }
+        }
+        let now = own.contrast.to_i64()
+        setting(mut v, "contrast", false, "Contrast", "Drag for fine contrast. Arrow keys move one step; the buttons move five.", t) { mut v =>
+            v.row("set", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                contrast_slider(mut v, now, t)
+                kit_button(mut v, "down", "−", .Outline, .Small, now > 0, t, .Ask(.Settings(.Looks(.Contrast(now - CONTRAST_STEP, true)))))
+                v.text_box("n", "$now", .Fixed(28.0), .Hug, v.style(ui.Style { text_align: .Some(.Center), ..type_style(TEXT_UI, FACE_MEDIUM, t.text) }))
+                kit_button(mut v, "up", "+", .Outline, .Small, now < 100, t, .Ask(.Settings(.Looks(.Contrast(now + CONTRAST_STEP, true)))))
+            }
+        }
+    }
+}
+
+priv fn contrast_slider(mut v: ui.View<Msg>, now: i64, t: Theme) {
+    v.stack("slider", ui.Box { w: .Fixed(SLIDER_W), h: .Fixed(24.0) }) { mut v =>
+        let at = (SLIDER_W - SLIDER_KNOB) * now.to_f32() / 100.0
+        v.button_box("grab", "Contrast $now", .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()) }), .Nop)
+        v.on_drag { e =>
+            if e.kind is .Cancel { return .None }
+            let level = ((e.x - e.rect.x - SLIDER_KNOB * 0.5) / (e.rect.w - SLIDER_KNOB) * 100.0).round().to_i64()
+            .Some(.Ask(.Settings(.Looks(.Contrast(level, e.kind is .End)))))
+        }
+        v.on_key(.Left, ui.Mods {}, .Ask(.Settings(.Looks(.Contrast(now - 1, true)))))
+        v.on_key(.Right, ui.Mods {}, .Ask(.Settings(.Looks(.Contrast(now + 1, true)))))
+        v.row("track", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.rect("on", ui.Box { w: .Fixed(at), h: .Fixed(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.accent.solid) }) })
+            v.rect("knob", ui.Box { w: .Fixed(SLIDER_KNOB), h: .Fixed(SLIDER_KNOB), style: v.style(ui.Style { corners: .Circle, bg: .Some(t.text_strong), border_w: 1.0, border: .Some(t.border_strong) }) })
+            v.rect("off", ui.Box { w: .Fill, h: .Fixed(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.surface_hi) }) })
+        }
+    }
+}

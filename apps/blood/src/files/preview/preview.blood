@@ -1,0 +1,270 @@
+namespace forge
+
+const PAGE_STEP: f32 = 40.0
+/// Base64 of the daemon's 8 MB limit for a picture.
+const PICTURE_TEXT_MAX: u64 = 12_000_000
+
+/// What a file is shown as when not as text.
+@derive(Copy, Eq, Show)
+pub enum PreviewKind { Markdown, Table, Svg, Picture }
+
+pub fn preview_kind(path: str) -> Option<PreviewKind> {
+    match std.text.ascii_lower_str(file_extension(base_name(path))) {
+        "md" | "markdown" | "mdx" => .Some(.Markdown)
+        "csv" | "tsv" => .Some(.Table)
+        "svg" => .Some(.Svg)
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "bmp" | "ico" => .Some(.Picture)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+pub enum PageMsg {
+    Scroll { dx: f32, dy: f32 }
+    Press { x: f32, y: f32 }
+    /// Between a file's rendered form and its text.
+    Flip
+}
+
+/// The rendered form of the shown file.
+pub struct Preview {
+    /// The text it was made from: made again only when that changes.
+    seen: Option<(Id, str, u64)> = .None
+    pub doc: Doc = Doc {}
+    pub sheet: Sheet = Sheet {}
+    pub picture: Picture = Picture {}
+    pub widths: TypeWidths
+    /// The match find is on.
+    pub hit: Option<FindHit> = .None
+}
+
+pub fn Preview.new() -> Preview { Preview { widths: TypeWidths.new() } }
+
+/// What a buffer is shown as now, or none for its text.
+pub fn App.previewing(s: App, ix: u64) -> Option<PreviewKind> {
+    let b = s.files.buffers[ix]
+    if b.source { return .None }
+    match b.load { .Ready | .Picture => preview_kind(b.path), _ => .None }
+}
+
+/// Makes the shown file's preview, unless it is made from this text already.
+pub fn App.preview_again(mut s: App) {
+    let .Some(ix) = s.files.shown_ix() else { return }
+    let .Some(kind) = s.previewing(ix) else { return }
+    if kind == .Picture { return }
+    let now = Option<(Id, str, u64)>.Some((s.files.workspace, s.files.path.clone(), s.files.buffers[ix].text.id()))
+    if s.files.preview.seen == now { return }
+    s.files.preview.seen = move now
+    s.files.preview.hit = .None
+    let text = s.files.buffers[ix].text.to_str()
+    match kind {
+        .Markdown => s.files.preview.doc = Doc.parse(text)
+        .Table => s.files.preview.sheet = Sheet.parse(text, std.text.ascii_lower_str(s.files.path).ends_with(".tsv"))
+        .Svg => { s.files.preview.picture.of = .None; s.files.preview.picture.waiting = .Some(.Svg(move text)) }
+        .Picture => ()
+    }
+    s.ask_for(.DrawPreview)
+    s.lay_out_preview(ix, kind)
+}
+
+/// Follows the pane's width.
+pub fn App.fit_preview(mut s: App) {
+    let .Some(ix) = s.files.shown_ix() else { return }
+    let .Some(kind) = s.previewing(ix) else { return }
+    if kind == .Markdown && s.files.preview.doc.width != s.code_size(ix).w { s.lay_out_preview(ix, kind) } else { s.scroll_page(ix, 0.0, 0.0) }
+}
+
+priv fn App.lay_out_preview(mut s: App, ix: u64, kind: PreviewKind) {
+    let width = s.code_size(ix).w
+    match kind {
+        .Markdown => s.files.preview.doc.fit(width, s.files.preview.widths)
+        .Table => s.files.preview.sheet.fit(s.files.preview.widths)
+        _ => ()
+    }
+    s.scroll_page(ix, 0.0, 0.0)
+}
+
+/// The part of a preview that needs the window: measuring its glyphs, and handing over a picture.
+pub fn App.draw_preview(mut s: App, mut w: ui.Window) needs { ui.WindowHost } {
+    s.files.preview.picture.upload(mut w)
+    let .Some(ix) = s.files.shown_ix() else { return }
+    let .Some(kind) = s.previewing(ix) else { return }
+    match kind {
+        .Markdown => s.files.preview.widths.learn(mut w, s.files.preview.doc.lines)
+        .Table => s.files.preview.widths.learn(mut w, s.files.preview.sheet.lines)
+        _ => return
+    }
+    s.lay_out_preview(ix, kind)
+}
+
+/// A picture's bytes arrived.
+pub fn App.picture_read(mut s: App, ix: u64, data: str) {
+    s.files.buffers[ix].error = ""
+    // The one slot belongs to the shown file; another reads its picture again when it is opened.
+    if s.files.shown_ix() != .Some(ix) { s.files.buffers[ix].load = .Loading; return }
+    s.files.buffers[ix].load = .Picture
+    s.files.preview.seen = .None
+    s.files.preview.picture.of = .Some((s.files.workspace, s.files.path.clone()))
+    s.files.preview.picture.error = ""
+    if data.len() > PICTURE_TEXT_MAX { s.files.preview.picture.error = PictureError.TooLarge { w: 0, h: 0 }.says(); return }
+    match try std.enc.base64_decode_vec(data, .Standard) {
+        .Ok(bytes) => { s.files.preview.picture.waiting = .Some(.Encoded(move bytes)); s.ask_for(.DrawPreview) }
+        .Err(_) => s.files.preview.picture.error = PictureError.Broken.says()
+    }
+}
+
+/// Whether the picture slot already holds a file.
+pub fn Picture.holds(p: Picture, workspace: Id, path: str) -> bool {
+    match p.of { .Some((where, name)) => where == workspace && name == path, .None => false }
+}
+
+// ---- Moving around
+
+priv fn App.page_extent(s: App, ix: u64) -> ui.Size {
+    match s.previewing(ix) {
+        .Some(.Markdown) => ui.Size { w: 0.0, h: height_of(s.files.preview.doc.tops) + DOC_PAD * 2.0 }
+        .Some(.Table) => s.files.preview.sheet.size()
+        _ => ui.Size { w: 0.0, h: 0.0 }
+    }
+}
+
+pub fn App.page_most(s: App, ix: u64) -> f32 { std.f32.max(s.page_extent(ix).h - s.code_size(ix).h, 0.0) }
+
+pub fn App.scroll_page(mut s: App, ix: u64, dx: f32, dy: f32) {
+    let most = s.page_most(ix)
+    let wide = std.f32.max(s.page_extent(ix).w - s.code_size(ix).w, 0.0)
+    s.files.buffers[ix].page_top = std.num.clamp(s.files.buffers[ix].page_top + dy, 0.0, most)
+    s.files.buffers[ix].page_left = std.num.clamp(s.files.buffers[ix].page_left + dx, 0.0, wide)
+}
+
+pub fn App.page_update(mut s: App, ix: u64, move msg: PageMsg) {
+    match move msg {
+        .Scroll { dx, dy } => s.scroll_page(ix, dx, dy)
+        .Press { x, y } => {
+            if s.previewing(ix) != .Some(.Markdown) { return }
+            if s.files.preview.doc.link_at(x, y + s.files.buffers[ix].page_top) is .Some(link) { s.follow_link(ix, link) }
+        }
+        .Flip => {
+            s.files.buffers[ix].source = !s.files.buffers[ix].source
+            s.files.find.seen = .None
+            s.preview_again()
+            s.fit_preview()
+        }
+    }
+}
+
+/// The web opens in the browser, a `#fragment` scrolls, and a path opens in the checkout.
+priv fn App.follow_link(mut s: App, ix: u64, link: str) {
+    if link.contains(":") { s.ask_for(.Browse(link.clone())); return }
+    let cut = (try link.find("#")).ok() ?? link.len()
+    if cut == 0 {
+        let fragment: view str = link[1..link.len()]
+        if s.files.preview.doc.heading_at(plain_path(fragment)) is .Some(at) { s.files.buffers[ix].page_top = s.files.preview.doc.tops[at]; s.scroll_page(ix, 0.0, 0.0) }
+        return
+    }
+    let query = (try link.find("?")).ok() ?? cut
+    let path = plain_path(link[0..std.num.min(query, cut)])
+    match linked_path(folder_of(s.files.path), path) {
+        .Some(to) => s.files_open(to)
+        .None => s.notify("$path is outside this checkout", true)
+    }
+}
+
+/// A link's path with its `%20`s read.
+pub fn plain_path(link: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, link)
+    out
+}
+
+/// Where a link written in `folder` leads in the checkout; none when it climbs out of it.
+pub fn linked_path(folder: str, link: str) -> Option<str> {
+    let parts: Vec<str> = if link.starts_with("/") || folder.is_empty() { [] } else { folder.split("/") }
+    for part in link.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part != ".." { parts.push(part.clone()); continue }
+        if parts.is_empty() { return .None }
+        parts.truncate(parts.len() - 1)
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+/// Scrolls to a match and marks it as the one find is on.
+pub fn App.show_page_hit(mut s: App, ix: u64, hit: FindHit) {
+    s.files.preview.hit = .Some(hit)
+    let room = s.code_size(ix)
+    let table = s.previewing(ix) == .Some(.Table)
+    let y = if table { hit.line.to_f32() * SHEET_ROW_H } else { DOC_PAD + s.files.preview.doc.tops[hit.line] + s.files.preview.doc.line_y(hit.line, hit.from) }
+    let top = s.files.buffers[ix].page_top
+    // A table's first row covers the one under the top edge.
+    let above = if table { SHEET_ROW_H } else { DOC_PAD }
+    if y - above < top || y + SHEET_ROW_H > top + room.h { s.files.buffers[ix].page_top = y - room.h / 3.0 }
+    if table {
+        let sheet = s.files.preview.sheet
+        if sheet.cells[hit.line].find_index({ c => hit.from < c.1 }) is .Some(c) {
+            let left = s.files.buffers[ix].page_left
+            if sheet.lefts[c] < left || sheet.lefts[c + 1] > left + room.w { s.files.buffers[ix].page_left = sheet.lefts[c] }
+        }
+    }
+    s.scroll_page(ix, 0.0, 0.0)
+}
+
+/// Where find starts looking: the match it is on, else the top of what is on screen.
+pub fn App.page_place(s: App, ix: u64, after: bool) -> CodePos {
+    if s.files.preview.hit is .Some(h) { return CodePos { line: h.line, col: if after { h.to } else { h.from } } }
+    let top = s.files.buffers[ix].page_top
+    if s.previewing(ix) == .Some(.Table) { return CodePos { line: (top / SHEET_ROW_H).to_u64() } }
+    CodePos { line: list_at(s.files.preview.doc.tops, top, 1.0).first }
+}
+
+pub fn App.page_input(s: App, ix: u64, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let page = s.code_size(ix).h - PAGE_STEP
+    match e.kind {
+        .Key { key, .. } => {
+            let down: Option<f32> = match key {
+                .Up => .Some(if e.mods.cmd { 0.0 - s.page_most(ix) } else { 0.0 - PAGE_STEP })
+                .Down => .Some(if e.mods.cmd { s.page_most(ix) } else { PAGE_STEP })
+                .PageUp => .Some(0.0 - page)
+                .PageDown => .Some(page)
+                .Space => .Some(if e.mods.shift { 0.0 - page } else { page })
+                .Home => .Some(0.0 - s.page_most(ix))
+                .End => .Some(s.page_most(ix))
+                _ => .None
+            }
+            if down is .Some(dy) { return .Send(.Files(.Preview(.Scroll { dx: 0.0, dy }))) }
+            match key {
+                .Left => .Send(.Files(.Preview(.Scroll { dx: 0.0 - PAGE_STEP, dy: 0.0 })))
+                .Right => .Send(.Files(.Preview(.Scroll { dx: PAGE_STEP, dy: 0.0 })))
+                _ => .Pass
+            }
+        }
+        .Down { button, .. } => if button == .Left { .Send(.Files(.Preview(.Press { x: e.x, y: e.y }))) } else { .Take }
+        .Wheel { dx, dy, precise } => {
+            let step: f32 = if precise { 1.0 } else { PAGE_STEP }
+            .Send(.Files(.Preview(.Scroll { dx: dx * step, dy: dy * step })))
+        }
+        _ => .Pass
+    }
+}
+
+// ---- Drawing
+
+pub fn App.draw_rendered(s: App, mut v: ui.View<Msg>, ix: u64, kind: PreviewKind) {
+    let size = s.code_size(ix)
+    let b = s.files.buffers[ix]
+    let t: view Theme = s.theme
+    match kind {
+        .Svg | .Picture => { s.draw_picture(mut v, size); return }
+        .Table => if s.files.preview.sheet.lines.is_empty() {
+            let why: view str = s.files.preview.sheet.error
+            file_note(mut v, if why.is_empty() { "An empty table." } else { "This table could not be read" }, why, t)
+            return
+        } else { s.paint_sheet(mut v, size, b.page_left, b.page_top) }
+        .Markdown => if s.files.preview.doc.blocks.is_empty() { file_note(mut v, "An empty document.", "", t); return } else { s.paint_doc(mut v, s.files.preview.doc, s.files.find, size, b.page_top) }
+    }
+    paint_thumb(mut v, size, b.page_top, s.page_most(ix), t)
+    if kind == .Table { s.draw_sheet_head(mut v, size, b.page_left) }
+}
+
+/// What the status bar says about a preview in place of the caret's line.
+pub fn App.page_says(s: App, kind: PreviewKind) -> str { if kind == .Table { s.files.preview.sheet.says() } else { "" } }

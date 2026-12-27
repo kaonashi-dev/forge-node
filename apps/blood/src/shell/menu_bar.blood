@@ -1,0 +1,67 @@
+namespace forge
+
+pub const CMD: ui.Mods = ui.Mods { cmd: true }
+
+/// The app's items in the macOS menu bar, beside the toolkit's own Hide, Quit, Edit and Window ones.
+pub fn App.bar_items(s: App) -> Vec<BarItem> {
+    let here = !s.workspace.is_none()
+    let session = !s.session.is_none()
+    [
+        BarItem { menu: "App", title: "About Forge Node", tag: "about" }
+        BarItem { menu: "App" }
+        s.bar_item("App", "Settings…", .OpenSettings, true)
+        BarItem { menu: "App" }
+        s.bar_item("File", "New Terminal", .NewTerminal, here)
+        s.bar_item("File", "New Agent", .NewAgent, here)
+        s.bar_item("File", "New Worktree", .NewWorktree, here)
+        BarItem { menu: "File" }
+        s.bar_item("File", "Close Tab", .CloseTab, s.center != .Settings)
+        BarItem { menu: "View" }
+        s.bar_item("View", "Command Palette…", .Palette, true)
+        s.bar_item("View", "Open File…", .OpenFile, true)
+        s.bar_item("View", "Find in Files…", .FindInFiles, here)
+        BarItem { menu: "View" }
+        s.bar_item("View", if s.sidebar { "Hide Sidebar" } else { "Show Sidebar" }, .ToggleSidebar, true)
+        s.bar_item("View", "Projects", .ShowProjects, true)
+        s.bar_item("View", "Files", .ShowFiles, true)
+        s.bar_item("View", "Pull Requests", .ShowPulls, true)
+        BarItem { menu: "View" }
+        s.bar_item("View", "Split Pane", .SplitPane, session && s.center == .Session)
+        BarItem { menu: "View", title: "Join Panes", on: !s.split.origin.is_none(), tag: "join" }
+        BarItem { menu: "View" }
+        s.bar_item("View", "Zoom In", .ZoomIn, true)
+        s.bar_item("View", "Zoom Out", .ZoomOut, true)
+        s.bar_item("View", "Actual Size", .ZoomActual, true)
+        BarItem { menu: "Window" }
+        s.bar_item("Window", "Next Session", .NextSession, session)
+        s.bar_item("Window", "Previous Session", .PreviousSession, session)
+    ]
+}
+
+/// Whether a chord means something of its own in the code being typed in. The zooms mean the same there.
+priv fn App.code_takes(s: App, chord: Chord) -> bool {
+    if s.center != .File || !s.files.focused { return false }
+    match code_command(chord.key, chord.mods) { .None | .Some(.Bigger | .Smaller | .ActualSize) => false, .Some(_) => true }
+}
+
+/// macOS gives a menu's keys to the menu first, so an item has none while the Keyboard page listens
+/// or the code needs them.
+priv fn App.bar_item(s: App, menu: str, title: str, action: Action, on: bool) -> BarItem {
+    let item = BarItem { menu: menu.clone(), title: title.clone(), on: on && s.can(action), tag: action.id() }
+    if s.settings.listening is .None && s.prefs.keys.chord(action) is .Some(chord) && !s.code_takes(chord) {
+        item.key = chord.key_name()
+        item.mods = chord.mods
+    }
+    item
+}
+
+/// What an item of the menu bar does. An open dialog or menu keeps the bar from acting under it, as
+/// it keeps the keyboard.
+pub fn App.bar_msg(s: App, tag: str) -> Msg {
+    if s.dialog != .None || s.menu is .Some(_) { return .Nop }
+    match tag {
+        "about" => .Dialog(.About)
+        "join" => .JoinPanes
+        _ => if action_named(tag) is .Some(action) { s.act_msg(action) } else { .Nop }
+    }
+}

@@ -1,0 +1,116 @@
+namespace forge
+
+/// How a path reaches the other checkouts of its project.
+@derive(Eq, Show)
+pub enum ShareHow { Link, Copy, Clone, Run { command: str, timeout: u64 } }
+
+/// One of a project's sharing rules, kept whole because the daemon takes a project's set back entire.
+@derive(Eq)
+pub struct ShareRule {
+    pub id: Id
+    pub project: Id
+    pub path: str
+    pub how: ShareHow = .Copy
+    pub on: bool = true
+    pub position: u64 = 0
+    pub created_at: str = ""
+}
+
+/// An ignored path the scan proposes to share.
+pub struct ShareFound { pub path: str, pub class: str, pub bytes: Option<u64>, pub how: ShareHow }
+
+@derive(Eq, Show)
+pub enum ShareState { Applied, Missing, Severed, Diverged, Skipped(str), Failed(str) }
+
+/// What happens to the files a removed rule already wrote.
+@derive(Copy, Eq, Show)
+pub enum ShareCleanup { Leave, Injected, Materialize }
+
+pub const SHARE_HOWS: [str; 4] = ["Link", "Copy", "Clone", "Run"]
+const RUN_TIMEOUT_S: u64 = 600
+
+pub fn ShareCleanup.wire(c: ShareCleanup) -> str { match c { .Leave => "leave", .Injected => "remove_injected", .Materialize => "materialize" } }
+
+pub fn ShareHow.ix(h: ShareHow) -> u64 { match h { .Link => 0, .Copy => 1, .Clone => 2, .Run { .. } => 3 } }
+
+/// The strategy at a place of `SHARE_HOWS`. A rule that already runs a command keeps it.
+pub fn how_at(ix: u64, was: ShareHow) -> ShareHow {
+    match ix { 0 => .Link, 1 => .Copy, 2 => .Clone, _ => if was is .Run { .. } { was.clone() } else { .Run { command: "", timeout: RUN_TIMEOUT_S } } }
+}
+
+pub fn ShareHow.running(h: ShareHow, command: str) -> ShareHow {
+    .Run { command: command.trim(), timeout: match h { .Run { timeout, .. } => timeout, _ => RUN_TIMEOUT_S } }
+}
+
+pub fn ShareState.label(x: ShareState) -> str {
+    match x {
+        .Applied => "applied", .Missing => "missing", .Severed => "link replaced by a real file"
+        .Diverged => "changed since it was written", .Skipped(why) => why.clone(), .Failed(why) => why.clone()
+    }
+}
+
+pub fn ShareState.bad(x: ShareState) -> bool { x is .Severed | .Failed(_) }
+
+pub fn class_label(class: str) -> str {
+    match class { "Secret" => "secret", "Dependencies" => "dependencies", "BuildOutput" => "build output", "Cache" => "cache", "EditorState" => "editor state", _ => "other" }
+}
+
+/// Bytes as a person reads them.
+pub fn share_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes.to_f64() / 1024.0
+    let unit: u64 = 0
+    while value >= 1024.0 && unit < 3 { value /= 1024.0; unit += 1 }
+    let word = ["KB", "MB", "GB", "TB"][unit].clone()
+    if value < 10.0 { let tenths = (value * 10.0 + 0.5).to_u64(); "${tenths / 10}.${tenths % 10} $word" } else { "${(value + 0.5).to_u64()} $word" }
+}
+
+/// A path typed or picked for a new rule, or why it cannot be one.
+pub fn clean_share(raw: str, rules: Vec<ShareRule>) -> Result<str, str> {
+    let path = raw.trim().clone()
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() { return .Err("Type a path first.") }
+    for part in path.split("/") { if part == ".." { return .Err("The path must stay inside the repository.") } }
+    for r in rules { if r.path == path { return .Err("That path already has a rule.") } }
+    .Ok(move path)
+}
+
+pub fn renumbered(move rules: Vec<ShareRule>) -> Vec<ShareRule> {
+    for i in 0..rules.len() { rules[i].position = i }
+    rules
+}
+
+// ---- The wire
+
+pub fn decode_how(d: msgpack.Doc, m: msgpack.Node, key: str) -> ShareHow {
+    let .Some(n) = d.get(m, key) else { return .Copy }
+    match get_str(d, n, "kind") {
+        "link" => .Link, "clone" => .Clone, "run" => .Run { command: get_str(d, n, "command"), timeout: get_u64(d, n, "timeout_secs") }, _ => .Copy
+    }
+}
+
+pub fn decode_share(d: msgpack.Doc, n: msgpack.Node) -> ShareRule {
+    ShareRule {
+        id: get_id(d, n, "id"), project: get_id(d, n, "project_id"), path: get_str(d, n, "path"), how: decode_how(d, n, "strategy")
+        on: get_bool(d, n, "enabled"), position: get_u64(d, n, "position"), created_at: get_str(d, n, "created_at")
+    }
+}
+
+pub fn decode_state(d: msgpack.Doc, n: msgpack.Node) -> ShareState {
+    let .Some(x) = d.get(n, "state") else { return .Missing }
+    match get_str(d, x, "state") {
+        "applied" => .Applied, "severed" => .Severed, "diverged" => .Diverged
+        "skipped" => .Skipped(get_str(d, x, "reason")), "failed" => .Failed(get_str(d, x, "message")), _ => .Missing
+    }
+}
+
+/// One line of a plan: “copy .env · 1.2 KB · full copy · note”.
+pub fn plan_line(d: msgpack.Doc, n: msgpack.Node) -> str {
+    let out = "${if get_str(d, n, "verb") == "backup" { "back up" } else { get_str(d, n, "verb") }} ${get_str(d, n, "path")}"
+    let bytes = get_u64(d, n, "bytes")
+    if bytes > 0 { out = "$out · ${share_size(bytes)}" }
+    if get_bool(d, n, "fallback") { out = "$out · full copy" }
+    let note = get_str(d, n, "note")
+    if note.is_empty() { out } else { "$out · $note" }
+}

@@ -1,0 +1,38 @@
+namespace forge
+
+/// Sends a request that does something, and remembers it until it is answered: one still unanswered
+/// when the connection is replaced may or may not have been done.
+pub fn App.send_kept(mut s: App, move req: Req) {
+    if s.link == .Down || s.link == .Connecting { s.notify("Nothing was sent: the daemon is offline", true); return }
+    s.work.unanswered.push(req.clone())
+    s.send(move req)
+}
+
+/// The same for what must not be done twice: a second press while the first waits sends nothing.
+pub fn App.send_once(mut s: App, move req: Req) { if !s.work.unanswered.contains(req) { s.send_kept(move req) } }
+
+/// A reply or a refusal came for `req`.
+pub fn App.answered(mut s: App, req: Req) {
+    if s.work.unanswered.find_index({ x => x == req }) is .Some(ix) { let _ = (try s.work.unanswered.remove(ix)).ok() }
+}
+
+/// The connection was replaced, so nothing sent on the old one is answered any more.
+pub fn App.unanswered_lost(mut s: App) {
+    let lost = std.mem.replace(mut s.work.unanswered, [])
+    if lost.is_empty() { return }
+    s.notify_about("The connection dropped before the daemon answered", "Look whether ${std.text.join([x.doing() for x in lost], ", ")} happened before you ask again.", true)
+}
+
+priv fn Req.doing(req: Req) -> str {
+    match req {
+        .NewAgent { .. } | .ResumeAgent { .. } => "starting the agent"
+        .Prompt { .. } => "sending the findings"
+        .FixLoop { .. } => "starting the fix loop"
+        .Unsuppress { .. } => "undoing the suppression"
+        .ApproveChecks { .. } => "approving checks.toml"
+        .TrustPacks { .. } => "opening the review packs"
+        .Decide { .. } | .React { .. } => "marking the finding"
+        .RunAction { .. } => "running the action"
+        _ => "the last request"
+    }
+}

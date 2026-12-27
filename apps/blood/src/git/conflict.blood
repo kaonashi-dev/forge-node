@@ -1,0 +1,156 @@
+namespace forge
+
+/// One conflict as its markers stand in the working tree. The sides are lines of the document.
+pub struct Region {
+    /// The line of the file the opening marker is on.
+    pub line: u32
+    pub ours: Vec<u32> = []
+    /// None when git wrote the conflict without diff3 markers.
+    pub base: Option<Vec<u32>> = .None
+    pub theirs: Vec<u32> = []
+    /// Leading spaces every line of the conflict has, which the narrow columns leave out.
+    pub indent: u32 = 0
+    /// False when the patch leaves out lines inside the conflict.
+    pub complete: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum Section { Ours, Base, Theirs }
+
+/// Exactly seven marks, and then nothing or a space.
+priv fn is_marker(text: view str, mark: u8) -> bool {
+    if text.len() < 7 || (text.len() > 7 && text.byte(7) != ' ') { return false }
+    for i in 0..7u64 { if text.byte(i) != mark { return false } }
+    true
+}
+
+/// The conflicts among `doc`'s lines, read from the new side: git writes the markers into the
+/// file, so a diff against HEAD carries them as added lines.
+pub fn regions_of(doc: DiffDoc) -> Vec<Region> {
+    let out: Vec<Region> = []
+    let r = Region { line: 0 }
+    let open = false
+    let section = Section.Ours
+    let next: u32 = 0
+    for ix in 0..doc.lines.len() {
+        let l = doc.lines[ix]
+        if l.new == 0 { continue }
+        let text: view str = doc.text[l.at.from..l.at.to]
+        if is_marker(text, '<') {
+            if open {
+                r.complete = false
+                out.push(std.mem.replace(mut r, Region { line: 0 }))
+            }
+            r.line = l.new
+            open = true
+            section = .Ours
+            next = l.new + 1
+            continue
+        }
+        if !open { continue }
+        if l.new != next { r.complete = false }
+        next = l.new + 1
+        if section == .Ours && is_marker(text, '|') { section = .Base; r.base = .Some([]) }
+        else if section != .Theirs && text == "=======" { section = .Theirs }
+        else if section == .Theirs && is_marker(text, '>') {
+            open = false
+            out.push(std.mem.replace(mut r, Region { line: 0 }))
+        } else { r.take(section, ix.to_u32()) }
+    }
+    if open { r.complete = false; out.push(move r) }
+    for x in mut out { x.indent = shared_indent(doc, x) }
+    out
+}
+
+priv fn shared_indent(doc: DiffDoc, r: Region) -> u32 {
+    let least = std.num.min(least_indent(doc, r.ours), least_indent(doc, r.theirs))
+    if r.base is .Some(base) { least = std.num.min(least, least_indent(doc, base)) }
+    if least == NO_LINE { 0 } else { least }
+}
+
+/// The fewest spaces a line that is not blank starts with, or `NO_LINE` when there is none.
+priv fn least_indent(doc: DiffDoc, lines: Vec<u32>) -> u32 {
+    let least = NO_LINE
+    for ix in lines {
+        let l = doc.lines[ix.to_u64()]
+        let at = l.at.from
+        while at < l.at.to && doc.text.byte(at) == ' ' { at += 1 }
+        if at < l.at.to { least = std.num.min(least, (at - l.at.from).to_u32()) }
+    }
+    least
+}
+
+priv fn Region.take(mut r: Region, section: Section, line: u32) {
+    match section {
+        .Ours => r.ours.push(line)
+        .Base => { let base = std.mem.replace(mut r.base, .None) ?? []; base.push(line); r.base = .Some(move base) }
+        .Theirs => r.theirs.push(line)
+    }
+}
+
+/// A row of the three-way view.
+@derive(Copy, Eq, Show)
+pub enum RegionRow {
+    Head(u32)
+    /// The nth line of each side.
+    Lines { conflict: u32, nth: u32 }
+    /// Part of the conflict is outside the patch.
+    Cut(u32)
+}
+
+pub const REGION_HEAD_H: f32 = 32.0
+pub const REGION_CUT_H: f32 = 24.0
+
+/// The shown file's conflicts, laid out.
+pub struct ConflictView {
+    pub regions: Vec<Region> = []
+    pub rows: Vec<RegionRow> = []
+    pub tops: Vec<f32> = [0.0]
+    pub scroll: f32 = 0.0
+}
+
+priv fn Region.tall(r: Region) -> u64 {
+    let base = if r.base is .Some(b) { b.len() } else { 0 }
+    std.num.max(std.num.max(std.num.max(r.ours.len(), r.theirs.len()), base), 1)
+}
+
+/// Shows `regions`; the reader keeps their place when `keep` says it is the same file.
+pub fn ConflictView.show(mut c: ConflictView, move regions: Vec<Region>, keep: bool, room: f32) {
+    c.rows.clear()
+    let y: f32 = 0.0
+    c.tops = [0.0]
+    for i in 0..regions.len() {
+        let at = i.to_u32()
+        c.rows.push(.Head(at))
+        y += REGION_HEAD_H
+        c.tops.push(y)
+        for nth in 0..regions[i].tall() {
+            c.rows.push(.Lines { conflict: at, nth: nth.to_u32() })
+            y += DIFF_LINE_H
+            c.tops.push(y)
+        }
+        if !regions[i].complete {
+            c.rows.push(.Cut(at))
+            y += REGION_CUT_H
+            c.tops.push(y)
+        }
+    }
+    c.regions = move regions
+    c.scroll_to(if keep { c.scroll } else { 0.0 }, room)
+}
+
+pub fn ConflictView.scroll_to(mut c: ConflictView, y: f32, room: f32) {
+    c.scroll = std.num.clamp(y, 0.0, std.f32.max(height_of(c.tops) - room, 0.0))
+}
+
+/// Moves to the next (true) or previous conflict.
+pub fn ConflictView.step(mut c: ConflictView, forward: bool, room: f32) {
+    let to: Option<f32> = .None
+    for i in 0..c.rows.len() {
+        if !(c.rows[i] is .Head(_)) { continue }
+        let y = c.tops[i]
+        if forward && y > c.scroll + 0.5 { to = .Some(y); break }
+        if !forward && y < c.scroll - 0.5 { to = .Some(y) }
+    }
+    if to is .Some(y) { c.scroll_to(y, room) }
+}

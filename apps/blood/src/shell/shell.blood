@@ -1,0 +1,269 @@
+namespace forge
+
+/// The toggle sits beside the traffic lights in the title row, whether the sidebar is open or not.
+const TOGGLE_X: f32 = 81.0
+
+pub const RAILS: [(Rail, str); 6] = [
+    (.Projects, "Projects"), (.Files, "Files"), (.History, "History"),
+    (.Pulls, "PRs"), (.Git, "Git"), (.Processes, "Processes"),
+]
+
+/// How much of the sidebar's colour covers the glass.
+const GLASS_RAIL: f32 = 0.62
+
+/// Glass is drawn for dark themes only: a light sidebar over a dark desktop cannot be read.
+pub fn App.glass(s: App) -> bool { s.prefs.chrome.glass && s.theme.dark }
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: if s.glass() { .None } else { .Some(s.theme.bg) } })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        if s.glass() {
+            // Only the sidebar lets the desktop through; the centre keeps its own ground.
+            v.row("ground", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("side", .Fixed(s.side_shown(mut v)), .Fill)
+                v.rect("centre", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(s.theme.bg) }) })
+            }
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let side = s.side_shown(mut v)
+            if side > 0.0 {
+                let st = v.style(ui.Style { clip_children: side < s.side_w })
+                v.row("slot", ui.Box { w: .Fixed(side), h: .Fill, justify: .End, style: st }) { mut v => s.draw_sidebar(mut v); s.draw_grip(mut v) }
+            }
+            s.draw_centre(mut v)
+        }
+        v.row("lights", ui.Box { w: .Fixed(TITLE_CLEAR), h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets { left: TOGGLE_X, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            mini_button(mut v, "sidebar", if s.sidebar { .PanelLeftClose } else { .PanelLeftOpen }, s.theme, .ToggleSidebar)
+        }
+        s.draw_work_layers(mut v)
+        s.draw_dialog(mut v)
+        s.draw_menu(mut v)
+        s.draw_switcher(mut v)
+        s.draw_notices(mut v)
+    }
+    s.shortcuts(mut v)
+}
+
+priv fn App.shortcuts(s: App, mut v: ui.View<Msg>) {
+    s.window_keys(mut v)
+    if s.dialog != .None { v.key(.Escape, ui.Mods {}, .Dialog(.None)) }
+}
+
+priv fn App.draw_sidebar(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let inside = openness(mut v, "settings", s.center == .Settings)
+    let ground = v.style(ui.Style { bg: .Some(if s.glass() { t.rail.with_alpha(GLASS_RAIL) } else { t.rail }), opacity: if s.center == .Settings { inside } else { 1.0 - inside } })
+    let pad = ui.Insets { left: s.prefs.chrome.side_left, right: s.prefs.chrome.side_right - SIDEBAR_GRIP_W, top: TITLE_H, bottom: SIDEBAR_LEFT + 2.0 }
+    v.col("side", ui.Box { w: .Fixed(s.side_w - SIDEBAR_GRIP_W), h: .Fill, gap: SIDEBAR_GAP, pad, style: ground }) { mut v =>
+        if s.center == .Settings { s.draw_settings_nav(mut v); s.draw_footer(mut v); return }
+        s.draw_jump_to(mut v)
+        s.draw_views(mut v)
+        s.draw_needs_you(mut v)
+        s.draw_pages(mut v)
+        s.draw_footer(mut v)
+    }
+}
+
+/// How much of the sidebar is in view, in points, as it slides in and out.
+pub fn App.side_shown(s: App, mut v: ui.View<Msg>) -> f32 { openness(mut v, "side-open", s.sidebar) * s.side_w }
+
+/// Where a title starts in the centre: past the lights while the sidebar is not under them.
+pub fn App.title_left(s: App, mut v: ui.View<Msg>, pad: f32) -> f32 { std.f32.max(pad, TITLE_CLEAR - s.side_shown(mut v)) }
+
+priv fn App.draw_grip(s: App, mut v: ui.View<Msg>) {
+    v.rect("grip", ui.Box { w: .Fixed(SIDEBAR_GRIP_W), h: .Fill, style: v.style(ui.Style { bg: .Some(s.theme.rail) }) })
+    v.on_input { move e =>
+        let held = s.side_grab is .Some(_)
+        match e.kind {
+            .Down { button, .. } => if button == .Left { .Send(.SideGrab(e.rect.x + e.x)) } else { .Pass }
+            .Move => if held { .Send(.SideDrag(e.rect.x + e.x)) } else if s.side_hover { .Pass } else { .Send(.SideHover(true)) }
+            .Up { .. } | .Cancel => if held { .Send(.SideDrop) } else { .Pass }
+            .Leave => if s.side_hover { .Send(.SideHover(false)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+pub fn rail_ix(rail: Rail) -> u64 {
+    for i in 0..RAILS.len { if RAILS[i].0 == rail { return i } }
+    0
+}
+
+/// The chosen view. A new one pushes the last one out, from the side it sits on in the switcher.
+priv fn App.draw_pages(s: App, mut v: ui.View<Msg>) {
+    let left = turn_left(mut v, "turn", s.turns)
+    let pull = v.spring("pull", s.swipe_pull(), ui.motion.SNAP)
+    let w = s.rail_w()
+    let side: f32 = if rail_ix(s.rail) > rail_ix(s.turned_from) { 1.0 } else { -1.0 }
+    v.stack("list", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: left > 0.0 || pull != 0.0, animate: true, transition: .Curve(ui.motion.SETTLE.enter) }) }) { mut v =>
+        if left > 0.0 { s.draw_page(mut v, s.turned_from, side * (left - 1.0) * w + pull) }
+        s.draw_page(mut v, s.rail, side * left * w + pull)
+    }
+    v.on_input { move e => s.sidebar_wheel(e, .None) }
+}
+
+/// One view of the sidebar, `dx` points off its place.
+priv fn App.draw_page(s: App, mut v: ui.View<Msg>, rail: Rail, dx: f32) {
+    let w = s.rail_w()
+    v.row_at("page", rail_ix(rail), ui.Box { w: .Fixed(w), h: .Fill, justify: if dx < 0.0 { .End } else { .Start } }) { mut v =>
+        if dx > 0.0 { v.spacer("before", .Fixed(dx), .Fill) }
+        v.col("in", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+            match rail {
+                .Projects => s.draw_projects(mut v)
+                .Files => s.draw_files_rail(mut v)
+                .Git => s.draw_git_rail(mut v)
+                .History => s.draw_history_rail(mut v)
+                .Pulls => s.draw_pulls_rail(mut v)
+                .Processes => s.draw_processes_rail(mut v)
+            }
+        }
+        if dx < 0.0 { v.spacer("after", .Fixed(-dx), .Fill) }
+    }
+}
+
+/// The palette's door: drawn as a search field, pressed as a button, because the typing happens there.
+priv fn App.draw_jump_to(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let faint = v.style(type_style(TEXT_SMALL, FACE, t.subtle))
+    let st = v.style(ui.Style { radius: RADIUS_LG, bg: .Some(t.rail), hover_bg: .Some(t.hover), border_w: 1.0, border: .Some(t.border) })
+    v.row("jump", ui.Box { h: .Fixed(CONTROL_FIELD), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0), style: st }) { mut v =>
+        glyph(mut v, "i", .Search, ICON_ROW, t.muted)
+        v.text("t", "Jump to…", faint)
+        v.space()
+        v.text("k", s.prefs.keys.label(.Palette), faint)
+    }
+    v.on_click(.Dialog(.Palette))
+}
+
+priv fn App.draw_views(s: App, mut v: ui.View<Msg>) {
+    v.col("views", ui.Box { h: .Hug, gap: SPACE_1, pad: ui.Insets.all(SPACE_1) }) { mut v =>
+        for line in 0..2u64 {
+            v.row_at("line", line, ui.Box { h: .Hug, gap: SPACE_1 }) { mut v =>
+                for i in line * 3..line * 3 + 3 { s.view_tab(mut v, i) }
+            }
+        }
+    }
+}
+
+priv fn App.view_tab(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let (rail, label) = RAILS[ix]
+    let on = s.rail == rail
+    let st = v.style(ui.Style {
+        radius: RADIUS_MD, bg: .Some(if on { t.surface_hi } else { ui.Color.clear() })
+        // Its place follows the sidebar's edge under the pointer, which must not lag.
+        animate: s.side_grab is .None, hover_bg: .Some(if on { t.surface_hi } else { t.hover })
+    })
+    v.row_at("view", ix, ui.Box { w: .Fill, h: .Fixed(ROW_H), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_SMALL, if on { FACE_MEDIUM } else { FACE }, if on { t.text_strong } else { t.muted })))
+    }
+    v.on_click(.Show(rail))
+}
+
+/// The daemon's state only while it needs saying, and Settings.
+priv fn App.draw_footer(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    v.row("foot", ui.Box { h: .Fixed(CONTROL_FIELD), align: .Center, gap: SPACE_4, pad: ui.Insets { left: SPACE_2, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        let trouble = match s.link {
+            .Up | .Fixture => ""
+            .Connecting => "Connecting to the daemon…"
+            .Down => "Daemon disconnected"
+        }
+        if trouble.len() > 0 {
+            dot(mut v, "dot", if s.link == .Down { t.danger.solid } else { t.muted })
+            v.text("st", trouble, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        }
+        v.space()
+        let inside = s.center == .Settings
+        glyph_button(mut v, "settings", if inside { .ArrowLeft } else { .Settings }, t, .Ask(.Settings(if inside { .Leave } else { .Open(s.settings.page) })))
+    }
+}
+
+/// The centre views that fade in. A terminal is text to read at once, so it does not.
+const FADING: [Center; 8] = [.File, .Diff, .Pull, .Transcript, .Settings, .Search, .Review, .Spec]
+
+priv fn App.draw_centre(s: App, mut v: ui.View<Msg>) {
+    let faded: f32 = 1.0
+    // Every view is asked, not only the one on screen: one that was not would come back at 1.
+    for i in 0..FADING.len {
+        let p = openness(mut v, "view-$i", s.center == FADING[i])
+        if s.center == FADING[i] { faded = p }
+    }
+    v.col("centre", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { opacity: faded }) }) { mut v =>
+        match s.center {
+            .Session => s.draw_session(mut v)
+            .File => s.draw_file(mut v)
+            .Diff => s.draw_diff(mut v)
+            .Pull => s.draw_pull(mut v)
+            .Transcript => s.draw_transcript(mut v)
+            .Settings => s.draw_settings_page(mut v)
+            .Search => s.draw_search(mut v)
+            .Review => s.draw_review(mut v)
+            .Spec => s.draw_spec(mut v)
+        }
+    }
+}
+
+/// The title row of a centre view. It starts past the lights when the sidebar is hidden.
+pub fn App.pane_header(s: App, mut v: ui.View<Msg>, ground: ui.Color, body: |mut ui.View<Msg>| -> ()) {
+    s.pane_header_at(mut v, ground, false) { mut v => body(mut v) }
+}
+
+/// `clear` marks a header that is not at the window's left edge.
+pub fn App.pane_header_at(s: App, mut v: ui.View<Msg>, ground: ui.Color, clear: bool, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: if clear { SPACE_5 } else { s.title_left(mut v, SPACE_5) }, right: SPACE_2, top: 0.0, bottom: 0.0 }
+    v.row("header", ui.Box { h: .Fixed(TITLE_H), align: .Center, gap: SPACE_3, pad, style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v => body(mut v) }
+}
+
+/// `project / branch`, as a pane names where it is.
+pub fn App.place(s: App, id: Id) -> str {
+    let .Some(wx) = s.store.workspace_ix(id) else { return "" }
+    let w = s.store.workspaces[wx]
+    match s.store.project_ix(w.project) {
+        .Some(px) => "${s.store.projects[px].name} / ${w.label()}"
+        .None => w.label()
+    }
+}
+
+priv fn App.how_to_start(s: App) -> str {
+    let shell = s.prefs.keys.label(.NewTerminal)
+    let agent = s.prefs.keys.label(.NewAgent)
+    if shell.is_empty() || agent.is_empty() { return "Open a shell or an agent from the project's row." }
+    "Open a shell with $shell or an agent with $agent."
+}
+
+priv fn App.draw_session(s: App, mut v: ui.View<Msg>) {
+    if s.active_session() is .Some(_) { s.draw_panes(mut v); return }
+    let t: view Theme = s.theme
+    s.pane_header(mut v, t.bg) { _ => () }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if s.link == .Down { empty_note(mut v, "off", "The daemon is not running", s.link_error, t) }
+        else if s.store.projects.len() == 0 { empty_note(mut v, "none", "No projects", "Add a folder to start.", t) }
+        else { empty_note(mut v, "idle", "No sessions here", s.how_to_start(), t) }
+    }
+}
+
+const NOTICE_W: f32 = 320.0
+/// How far under its place a receipt starts.
+const NOTICE_RISE: f32 = 64.0
+
+/// Receipts, bottom right.
+priv fn App.draw_notices(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    v.col("notices", ui.Box { w: .Fill, h: .Fill, gap: SPACE_5, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 32.0, bottom: 48.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(ui.Style { enter_dy: NOTICE_RISE, fade_enter: true, fade_exit: true, animate: true, transition: .Curve(ui.motion.GLIDE.enter), ..floating(t, RADIUS_LG) })
+        for i in 0..s.notices.len() {
+            let n = s.notices[i]
+            v.row_at("n", n.id, ui.Box { w: .Fixed(NOTICE_W), h: .Hug, gap: SPACE_5, align: .Start, pad: ui.Insets.all(SPACE_5), style: st }) { mut v =>
+                v.row("i", ui.Box { w: .Hug, h: .Fixed(MINI), align: .Center }) { mut v =>
+                    glyph(mut v, "g", if n.error { .Failed } else { .Done }, ICON_BUTTON, if n.error { t.danger.solid } else { t.muted })
+                }
+                v.col("c", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text_box("t", n.text, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    if n.detail.len() > 0 { v.text_box("d", n.detail, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+                }
+                mini_button(mut v, "x", .Close, t, .DismissNotice(n.id))
+            }
+        }
+    }
+}

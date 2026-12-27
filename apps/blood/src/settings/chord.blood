@@ -1,0 +1,112 @@
+namespace forge
+
+/// A key with its modifiers, written `mod+shift+k` as both clients store it. `mod` is ⌘.
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    pub key: ui.KeyIn
+    pub mods: ui.Mods = ui.Mods {}
+}
+
+/// Keys with a name: the key, its stored name, and how a Mac shows it.
+const KEY_NAMES: [(ui.KeyIn, str, str); 15] = [
+    (.Enter, "enter", "↩"), (.Tab, "tab", "⇥"), (.Escape, "escape", "⎋"), (.Backspace, "backspace", "⌫"),
+    (.Delete, "delete", "⌦"), (.Insert, "insert", "Insert"), (.Home, "home", "↖"), (.End, "end", "↘"),
+    (.PageUp, "pageup", "⇞"), (.PageDown, "pagedown", "⇟"), (.Left, "left", "←"), (.Right, "right", "→"),
+    (.Up, "up", "↑"), (.Down, "down", "↓"), (.Space, "space", "Space"),
+]
+
+/// Other spellings a stored chord may use for a key.
+const KEY_ALIASES: [(str, str); 21] = [
+    ("return", "enter"), ("esc", "escape"), ("del", "delete"), ("ins", "insert"), ("pgup", "pageup"), ("pgdn", "pagedown"),
+    ("arrowleft", "left"), ("arrowright", "right"), ("arrowup", "up"), ("arrowdown", "down"), ("plus", "+"), ("minus", "-"),
+    ("equal", "="), ("comma", ","), ("period", "."), ("slash", "/"), ("semicolon", ";"), ("quote", "'"),
+    ("bracketleft", "["), ("bracketright", "]"), ("backslash", "\\"),
+]
+
+const F_KEYS: u8 = 12
+
+priv fn add_mod(mut mods: ui.Mods, word: str) -> bool {
+    match word {
+        "mod" | "primary" | "cmd" | "command" | "meta" | "win" | "logo" | "super" => mods.cmd = true
+        "ctrl" | "control" => mods.ctrl = true
+        "alt" | "option" | "opt" => mods.opt = true
+        "shift" => mods.shift = true
+        _ => return false
+    }
+    true
+}
+
+priv fn read_key(name: str) -> Option<ui.KeyIn> {
+    if name.is_empty() { return .None }
+    let word = name.clone()
+    for i in 0..KEY_ALIASES.len { if KEY_ALIASES[i].0 == name { word = KEY_ALIASES[i].1.clone() } }
+    for i in 0..KEY_NAMES.len { if KEY_NAMES[i].1 == word { return .Some(KEY_NAMES[i].0) } }
+    if word.len() > 1 && word.byte(0) == 'f' {
+        let n = (try word[1..word.len()].parse_u64()).ok() ?? 0
+        return if n >= 1 && n <= F_KEYS.to_u64() { .Some(.F { n: n.to_u8() }) } else { .None }
+    }
+    let only: Option<u32> = .None
+    for c: std.text.Char in word.chars() {
+        if only is .Some(_) { return .None }
+        only = .Some(c)
+    }
+    if only is .Some(ch) { .Some(.Char { ch }) } else { .None }
+}
+
+/// Reads a stored chord in any spelling either client has written, such as the old `cmd-shift-t`.
+pub fn Chord.parse(text: str) -> Option<Chord> {
+    let low = std.text.lower(text.replace(" ", ""))
+    let gap = if low.contains("+") { "+" } else { "-" }
+    let mods = ui.Mods {}
+    let from: u64 = 0
+    loop {
+        let cut = (try low[from..low.len()].find(gap)).ok() ?? 0
+        if cut == 0 || !add_mod(mut mods, low[from..from + cut]) { break }
+        from += cut + 1
+    }
+    let name = low[from..low.len()]
+    if name == "{" || name == "}" { mods.shift = true }
+    if name == "{" { name = "[" } else if name == "}" { name = "]" }
+    match read_key(name) { .Some(key) => .Some(Chord { key, mods }), .None => .None }
+}
+
+/// The key's stored name: one character, or a word.
+pub fn Chord.key_name(c: Chord) -> str {
+    for i in 0..KEY_NAMES.len { if KEY_NAMES[i].0 == c.key { return KEY_NAMES[i].1.clone() } }
+    match c.key {
+        .F { n } => "f$n"
+        .Char { ch } => if ch == '+' { "plus" } else if ch == ',' { "comma" } else { char_text(ch) }
+        _ => ""
+    }
+}
+
+priv fn char_text(ch: u32) -> str {
+    let out = ""
+    std.text.push_scalar(mut out, ch)
+    out
+}
+
+/// The one spelling this client stores.
+pub fn Chord.text(c: Chord) -> str {
+    let out = ""
+    if c.mods.cmd { out = "mod+" }
+    if c.mods.ctrl { out = "${out}ctrl+" }
+    if c.mods.opt { out = "${out}alt+" }
+    if c.mods.shift { out = "${out}shift+" }
+    "$out${c.key_name()}"
+}
+
+/// As a Mac menu shows it.
+pub fn Chord.label(c: Chord) -> str {
+    let out = ""
+    if c.mods.ctrl { out = "⌃" }
+    if c.mods.opt { out = "$out⌥" }
+    if c.mods.shift { out = "$out⇧" }
+    if c.mods.cmd { out = "$out⌘" }
+    for i in 0..KEY_NAMES.len { if KEY_NAMES[i].0 == c.key { return "$out${KEY_NAMES[i].2}" } }
+    match c.key {
+        .F { n } => "${out}F$n"
+        .Char { ch } => "$out${std.text.upper(char_text(ch))}"
+        _ => out
+    }
+}

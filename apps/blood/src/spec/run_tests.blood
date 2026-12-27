@@ -1,0 +1,133 @@
+namespace forge
+
+const S_RUN: Id = Id { hi: 8, lo: 1 }
+const S_HERE: Id = Id { hi: 7, lo: 11 }
+const S_CODER: Id = Id { hi: 8, lo: 30 }
+const S_REVIEW: Id = Id { hi: 8, lo: 40 }
+
+priv fn strs(list: Vec<str>) -> Val { .List([.Text(x.clone()) for x in list]) }
+
+priv fn options_val() -> Val {
+    let place: Val = .Map([("kind", .Text("worktree")), ("branch", .Text("spec/cache-1")), ("base", .Text("abc123"))])
+    .Map([
+        ("placement", move place), ("delivery", .Text("draft_pr")), ("rounds", .Num(3)), ("forge_review", .Yes(true)), ("session_per_stage", .Yes(false))
+        ("publish_spec", .Yes(true)), ("publish_report", .Yes(false)), ("checks_offline", .Yes(true))
+    ])
+}
+
+priv fn check_val(round: u64, exit: Val, why: Val) -> Val {
+    .Map([
+        ("task", .Num(0)), ("round", .Num(round)), ("criterion", .Text("AC-1")), ("command", .Text("test -f done.txt")), ("exit_code", exit.clone())
+        ("timed_out", .Yes(false)), ("not_verified", why.clone()), ("duration_ms", .Num(1250))
+    ])
+}
+
+/// A run as the daemon sends it, at `stage`, last saved at second `at` of the hour.
+priv fn run_val(stage: str, draft: Val, at: str) -> Val {
+    let seat: Val = .Map([("role", .Text("coder")), ("session_id", .Ident(S_CODER)), ("stage", .Text("executing")), ("round", .Num(1))])
+    .Map([
+        ("id", .Ident(S_RUN)), ("project_id", .Ident(Id { hi: 7, lo: 1 })), ("workspace_id", .Ident(S_HERE)), ("name", .Text("cache")), ("stage", .Text(stage.clone()))
+        ("draft", draft.clone()), ("route", .Text("standard")), ("options", options_val()), ("sessions", .List([move seat])), ("round", .Num(2)), ("review_id", .Ident(S_REVIEW))
+        ("checks", .List([check_val(1, .Num(1), .Nil), check_val(1, .Nil, .Text("sandbox refused")), check_val(2, .Num(0), .Nil)])), ("outcome", .Text("done_with_concerns"))
+        ("spec_changes", .Map([("added", strs(["AC-4"])), ("removed", strs([])), ("changed", strs(["AC-1", "AC-2"]))]))
+        ("suggested_risks", .List([.Map([("hypothesis", .Text("StaleCache")), ("reason", .Text("it says cache"))])]))
+        ("created_at", .Text("2026-12-27T08:00:00Z")), ("updated_at", .Text("2026-12-27T08:00:${at}Z"))
+    ])
+}
+
+const SPEC_TEXT: str = "# Cache\n\n## Problem\nSlow. See [the web](https://example.com)\n\n```json\n{\"schema\": \"forge.spec/v1\", \"kind\": \"feature\", \"readiness\": {\"scope\": \"clear\", \"edge_cases\": \"partial\"}, \"risks\": [{\"hypothesis\": \"Platform\", \"criteria\": [], \"out_of_scope\": \"macOS only\"}, {\"hypothesis\": \"Cost\", \"criteria\": [\"AC-1\", \"AC-2\"]}, {\"hypothesis\": \"Races\", \"criteria\": []}]}\n```\n\n## After\nMore.\n"
+const REPORT_TEXT: str = "# Done {not json}\n\n```json\n{\"schema\": \"forge.spec_run/v1\", \"criteria\": [{\"id\": \"AC-1\", \"state\": \"met\", \"evidence\": {\"command\": \"test -f done.txt\", \"exit_code\": 0, \"excerpt\": \"ok\"}}, {\"id\": \"AC-2\", \"state\": \"maybe\", \"reason\": \"no device\"}], \"gate\": {\"id\": \"gate\", \"state\": \"not_met\", \"evidence\": {\"command\": \"make\", \"exit_code\": 2}}}\n```\n"
+
+priv fn detail_val(stage: str, draft: Val, at: str) -> Val {
+    let planned: Val = .List([.List([.Text("AC-1"), .Text("test -f done.txt")])])
+    .Map([("run", run_val(stage, draft, at)), ("spec", .Text(SPEC_TEXT)), ("report", .Text(REPORT_TEXT)), ("planned_checks", move planned), ("manual_checks", strs(["AC-3: delete the cache"]))])
+}
+
+test "a run is read as the daemon writes it" {
+    let d = doc(detail_val("result_gate", .Nil, "05"))?
+    let .Some(x) = decode_spec_detail(d, d.root()) else { assert false; return }
+    assert x.run.stage == .ResultGate && x.run.progress() == "Result gate · round 2/3" && x.run.waits()
+    assert x.run.options.place is .Worktree { branch, base } && branch == "spec/cache-1" && base == "abc123"
+    assert x.run.options.delivery == .DraftPr && x.run.options.checks_offline && !x.run.options.session_per_stage
+    assert x.run.seats[0].session == S_CODER && x.run.seats[0].role == .Coder
+    assert x.planned[0].0 == "AC-1" && x.planned[0].1 == "test -f done.txt" && x.manual.len() == 1
+    assert x.run.outcome == .Some(.Concerns)
+}
+
+test "a check that could not run is neither a pass nor a failure" {
+    let d = doc(run_val("reviewing", .Nil, "05"))?
+    let r = decode_spec_run(d, d.root())
+    assert r.checks[0].verdict().0 == "exit 1" && r.checks[1].verdict().0 == "not verified" && r.checks[2].verdict().0 == "passed"
+    let rounds = check_rounds(r.checks)
+    assert rounds == [CheckRound { task: 0, round: 1, failed: 1, unverified: 1 }, CheckRound { task: 0, round: 2, passed: 1 }]
+}
+
+test "a stage from a newer daemon is named as unknown and offers no gate" {
+    let d = doc(run_val("celebrating", .Nil, "05"))?
+    let r = decode_spec_run(d, d.root())
+    assert r.stage == .Unknown && r.stage.gate() is .None && !r.waits()
+}
+
+test "the report's criteria carry their proof, and an unknown state is not verified" {
+    let rows = criteria_of(REPORT_TEXT)
+    assert rows.len() == 3
+    assert rows[0] == CriterionRow { id: "AC-1", state: .Met, proof: "test -f done.txt", result: "exit 0 · ok" }
+    assert rows[1] == CriterionRow { id: "AC-2", state: .NotVerified, proof: "—", result: "no device" }
+    assert rows[2] == CriterionRow { id: "gate", state: .NotMet, proof: "make", result: "exit 2" }
+    assert criteria_of("# No block").is_empty()
+}
+
+test "the spec's block says what is open, and a hint nobody weighed is a risk" {
+    let d = doc(run_val("spec_gate", .Nil, "05"))?
+    let m = doc_summary(decode_spec_run(d, d.root()), SPEC_TEXT)
+    assert m.kind == "feature" && m.clear == 1 && m.open.len() == 1 && m.open[0].0 == "edge cases"
+    assert m.risks[0].handled == "out of scope: macOS only" && m.risks[1].handled == "covered by AC-1, AC-2"
+    assert !m.risks[2].weighed && m.risks[3].handled == "not weighed in the spec" && m.risks[3].hint == .Some("it says cache")
+    assert m.changes == .Some("Added AC-4 · Changed AC-1, AC-2")
+}
+
+test "an ADR says what it chose over what" {
+    let d = doc(run_val("spec_gate", .Text("adr"), "05"))?
+    let text = "# Place\n```json\n{\"schema\": \"forge.doc/v1\", \"kind\": \"adr\", \"status\": \"proposed\", \"readiness\": {\"context\": \"clear\", \"decision\": \"partial\"}, \"options\": [{\"name\": \"A file\"}, {\"name\": \"A table\"}], \"chosen\": \"A file\"}\n```"
+    let r = decode_spec_run(d, d.root())
+    let m = doc_summary(r, text)
+    assert r.progress() == "ADR · Waiting for your approval" && m.kind == "ADR · proposed" && m.decision == .Some("Chosen: A file over A table") && m.open[0].0 == "decision"
+}
+
+test "the page leaves out the block and keeps every other fence" {
+    let shown = readable_spec("${SPEC_TEXT}```sh\nmake\n```\n")
+    assert !shown.contains("forge.spec/v1") && shown.contains("## After\nMore.") && shown.contains("```sh\nmake\n```")
+    assert readable_spec("```json\n{\"schema\": \"forge.spec/v1\"").contains("forge.spec")
+}
+
+// ---- Requests
+
+test "a launch is written with the daemon's names" {
+    let options = SpecOptions { place: .Worktree { branch: "spec/a-1", base: "" }, delivery: .Commit, rounds: 2, publish_spec: true }
+    let ask = SpecAsk { workspace: S_HERE, name: "a", source: .File("/a.md"), planner: SpecPick { agent: AgentRef { provider: "claude" }, effort: .Some("high") }, coder: SpecPick { agent: AgentRef { provider: "codex", profile: S_CODER } }, options: move options, draft: .Some(.TechDoc) }
+    let said = sent_as(.StartSpecRun(move ask), "StartSpecRun", { d, n =>
+        let .Some(source) = d.get(n, "source") else { return "no source" }
+        let .Some(coder) = d.get(n, "coder") else { return "no coder" }
+        let .Some(planner) = d.get(n, "planner") else { return "no planner" }
+        let .Some(o) = d.get(n, "options") else { return "no options" }
+        let .Some(place) = d.get(o, "placement") else { return "no placement" }
+        "${get_str(d, source, "kind")} ${get_str(d, source, "path")} ${get_str(d, planner, "effort")} ${get_str(d, coder, "provider")} ${get_id(d, coder, "profile") == S_CODER} ${get_str(d, place, "kind")} ${get_str(d, place, "branch")} ${get_str(d, o, "delivery")} ${get_u64(d, o, "rounds")} ${get_bool(d, o, "publish_spec")} ${get_str(d, n, "draft")}"
+    })?
+    assert said == "file /a.md high codex true worktree spec/a-1 commit 2 true tech_doc"
+}
+
+priv fn decision_sent(gate: GateKind, move decision: GateDecision) -> str fails { msgpack.Error } {
+    sent_as(.PassSpecGate(GateAsk { run: S_RUN, gate, decision: move decision }), "SpecGate", { d, n =>
+        let .Some(x) = d.get(n, "decision") else { return "no decision" }
+        let next = match d.get(x, "next") { .Some(m) => "${get_str(d, m, "kind")} ${get_str(d, m, "text")}", .None => "" }
+        "${get_str(d, n, "gate")} ${get_str(d, x, "decision")} ${get_str(d, x, "reason")} ${std.text.join(get_strs(d, x, "manual_checked"), "+")} $next ${get_id(d, n, "caller_session_id").is_none()}"
+    })?
+}
+
+test "a decision is written with the daemon's names and never names an agent" {
+    assert decision_sent(.Plan, .Changes("smaller"))? == "plan changes smaller   true"
+    assert decision_sent(.Spec, .Reject("no"))? == "spec reject no   true"
+    assert decision_sent(.Result, .Approve(Approval { manual: ["AC-3"], next: .Some(.AnotherRound("fix it")) }))? == "result approve  AC-3 another_round fix it true"
+    assert decision_sent(.Result, .Approve(Approval { next: .Some(.OpenDraftPr) }))?.contains("open_draft_pr")
+    assert decision_sent(.Result, .Approve(Approval { next: .Some(.DiscardWorktree) }))?.contains("discard_worktree")
+}

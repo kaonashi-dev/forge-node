@@ -1,0 +1,88 @@
+namespace forge
+
+/// Runs one step for a picture: `open PATH`, `expand DIR`, `filter TEXT`, `type TEXT`, `line N`,
+/// `select N` (lines down), `fold N`, `enter`, `save`, `disk`, `mine`, `compare`, `undo`,
+/// `find TEXT`, `next`, `close`, `source`, `scroll POINTS`; `search TEXT`, `settle`,
+/// `step N`, `pick`; and over a path `menu`, `new`, `folder`, `duplicate`, `rename`, `move`, `delete`.
+pub fn App.files_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let verb: view str = words[0..cut]
+    let tail: view str = words[std.num.min(cut + 1, words.len())..words.len()]
+    let rest = tail.to_owned()
+    let count = (try rest.parse_u64()).ok() ?? 1
+    let msg: FilesMsg = match verb.to_owned() {
+        "open" => .Open(rest)
+        "expand" => .Toggle(rest)
+        "filter" => .Filter(rest)
+        "type" => .Type(rest)
+        "enter" => .NewLine
+        "save" => .Save
+        "fold" => .Fold(count.saturating_sub(1))
+        "disk" => .TakeDisk
+        "mine" => .KeepMine
+        "compare" => .Compare
+        "find" => {
+            s.files_update(.Find, mut c)
+            .FindFor(rest)
+        }
+        "search" => {
+            s.files_update(.Search(.Show), mut c)
+            .Search(.Query(rest))
+        }
+        "settle" => .Search(.Again)
+        "step" => .Search(.Step(count.to_i64()))
+        "pick" => .Search(.Enter)
+        "next" => .FindStep(true)
+        "source" => .Preview(.Flip)
+        "scroll" => .Preview(.Scroll { dx: 0.0, dy: count.to_f32() })
+        "menu" => .Menu(s.act_target(rest), 120.0, 240.0)
+        "new" => .AskNew(s.act_target(rest), false)
+        "folder" => .AskNew(s.act_target(rest), true)
+        "duplicate" => .AskDuplicate(s.act_target(rest))
+        "rename" => .AskRename(s.act_target(rest))
+        "move" => .AskMove(s.act_target(rest))
+        "delete" => .AskDelete(s.act_target(rest))
+        "undo" => .Edit(.Undo)
+        "close" => .Close
+        "line" => {
+            s.files_update(.Edge { end: false, extend: false }, mut c)
+            .Lines { by: count.to_i64() - 1, extend: false }
+        }
+        "select" => .Lines { by: count.to_i64(), extend: true }
+        other => { s.editor_act(other, rest, mut c); return }
+    }
+    s.files_update(move msg, mut c)
+}
+
+priv fn App.act_target(s: App, path: str) -> FileTarget { FileTarget { workspace: s.workspace, path: path.clone(), dir: s.files.tree.folders.contains(path) } }
+
+/// The code editor's steps for pictures: `files caret 3 7`, `files do SelectNext`.
+pub fn App.editor_act(mut s: App, verb: str, rest: str, mut c: ui.Cmds<Msg>) {
+    let commands: [(str, CodeCommand); 14] = [
+        ("comment", .Comment), ("indent", .Indent), ("next-match", .SelectNext), ("every", .SelectEvery), ("above", .CaretUp), ("below", .CaretDown)
+        ("define", .Define), ("back", .GoBack), ("goto", .GoToLine), ("complete", .Complete), ("bigger", .Bigger), ("duplicate-line", .CopyDown)
+        ("fold-here", .Fold), ("change", .NextChange)
+    ]
+    for (name, command) in commands { if name == verb { s.files_update(.Do(command), mut c); return } }
+    match verb {
+        "caret" => {
+            let parts = rest.split(" ")
+            if parts.len() != 2 { return }
+            let line = (try parts[0].parse_u64()).ok() ?? 1
+            let cell = (try parts[1].parse_u64()).ok() ?? 1
+            let workspace = s.workspace
+            let path = s.files.path.clone()
+            s.go_to(workspace, path, line.saturating_sub(1), cell.saturating_sub(1), mut c)
+        }
+        "compose" => s.files_update(.Compose(rest.clone()), mut c)
+        "replace" => {
+            s.files_update(.Replace(.Show), mut c)
+            s.files_update(.Replace(.With(rest.clone())), mut c)
+        }
+        "replace-all" => s.files_update(.Replace(.All), mut c)
+        "list" => s.files_update(.List(.Next), mut c)
+        "take" => s.files_update(.List(.Take), mut c)
+        "autosave" => s.write_switch(AUTOSAVE_KEY, true)
+        _ => ()
+    }
+}

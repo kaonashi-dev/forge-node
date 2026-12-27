@@ -1,0 +1,177 @@
+namespace forge
+
+const OTHER_SESSION: Id = Id { hi: 1, lo: 101 }
+
+priv fn transcript(text: str, cut: bool) -> msgpack.Doc fails { msgpack.Error } {
+    doc(.Map([("session_id", .Ident(DEMO)), ("text", .Text(text.clone())), ("lines", .Num(3)), ("truncated", .Yes(cut))]))?
+}
+
+priv fn hand_hears(mut s: App, session: Id, d: msgpack.Doc) { let _ = s.agents_reply(.Transcript { session }, d, d.root()) }
+
+test "a continuation quotes the capture so that it cannot close its own fence" {
+    let from = HandSource { agent: "Claude Code", title: "demo", folder: "/dev/atlas", branch: "main" }
+    let text = continuation_prompt(from, Capture { text: "a\n````\nb", cut: true }, " the parser ")
+    assert text.contains("`````text\na\n````\nb\n`````")
+    assert text.contains("Original agent: Claude Code\nSession: demo\nWorking directory: /dev/atlas\nBranch: main")
+    assert text.contains("Focus for this continuation:\nthe parser") && text.contains("earlier part was omitted")
+    assert continuation_prompt(from, Capture { text: " \n" }, "") == ""
+}
+
+test "continuing waits for the transcript, then starts a linked session with the prompt" {
+    let s = with_profiles()
+    agents(mut s, .Continue(DEMO))
+    assert s.outbox.len() == 1 && s.outbox[0] is .Transcript { session } && session == DEMO
+    assert s.agents_request() is .Err(early) && early.contains("not been read")
+    hand_hears(mut s, DEMO, transcript("it broke here", false)?)
+    agents(mut s, .Hand(.Line("the parser")))
+    agents(mut s, .Hand(.Agent(AgentRef { provider: CLAUDE, profile: WORK })))
+    tell(mut s, .Submit)
+    assert s.outbox.len() == 2 && s.outbox[1] is .NewAgent { workspace, agent, parent, prompt }
+        && workspace == HERE && agent.profile == WORK && parent == DEMO && prompt.contains("it broke here") && prompt.contains("the parser")
+}
+
+test "a focus never overwrites a prompt that was typed in, until asked" {
+    let s = with_profiles()
+    agents(mut s, .Continue(DEMO))
+    hand_hears(mut s, DEMO, transcript("out", false)?)
+    tell(mut s, .Area(.Typed("MINE ")))
+    agents(mut s, .Hand(.Line("the parser")))
+    assert s.ask.area.text.starts_with("MINE ") && !s.ask.area.text.contains("the parser")
+    agents(mut s, .Hand(.Rebuild))
+    assert !s.ask.area.text.contains("MINE") && s.ask.area.text.contains("the parser")
+}
+
+test "a transcript for another session or a closed dialog is dropped" {
+    let s = with_profiles()
+    agents(mut s, .Continue(DEMO))
+    hand_hears(mut s, OTHER_SESSION, transcript("api's", false)?)
+    assert s.agents.hand.capture_load == .Loading && s.ask.area.text.is_empty()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.None), mut c)
+    hand_hears(mut s, DEMO, transcript("late", false)?)
+    assert s.ask.area.text.is_empty()
+}
+
+test "a transcript that cannot be read can be asked for again, or written by hand" {
+    let s = with_profiles()
+    agents(mut s, .Continue(DEMO))
+    s.on_failure(.Transcript { session: DEMO }, "gone")
+    assert s.agents.hand.capture_load == .Failed && s.agents.hand.capture_error == "gone" && s.notices.is_empty()
+    assert s.agents_request() is .Err(_)
+    tell(mut s, .Area(.Typed("Start over")))
+    assert s.agents_request() is .Ok(.NewAgent { prompt, .. }) && prompt == "Start over"
+    agents(mut s, .Hand(.ReadAgain))
+    assert s.agents.hand.capture_load == .Loading && s.outbox.len() == 2
+    s.agents_reconnected()
+    assert s.outbox.len() == 3 && s.outbox[2] is .Transcript { .. }
+}
+
+test "a child takes its role and place, and only an agent that reads prompts takes one" {
+    let s = with_profiles()
+    agents(mut s, .SpawnChild(DEMO))
+    agents(mut s, .Hand(.Role(.Tester)))
+    agents(mut s, .Hand(.Place(.NewWorktree)))
+    agents(mut s, .Hand(.Agent(AgentRef { provider: "plain" })))
+    assert s.agents_request() is .Ok(.NewChild { parent, role, place, prompt, .. }) && parent == DEMO && role == .Tester && place == .NewWorktree && prompt.is_empty()
+    tell(mut s, .Area(.Typed("Test it")))
+    assert s.agents_request() is .Err(why) && why.contains("Plain takes no prompt")
+    agents(mut s, .Hand(.Agent(AgentRef { provider: CLAUDE })))
+    assert s.agents_request() is .Ok(.NewChild { prompt, .. }) && prompt == "Test it"
+}
+
+test "an agent that went away while the dialog was open is not launched" {
+    let s = with_profiles()
+    agents(mut s, .SpawnChild(DEMO))
+    agents(mut s, .Hand(.Agent(AgentRef { provider: CLAUDE, profile: WORK })))
+    s.store.profiles.clear()
+    assert s.agents_request() is .Err(_)
+}
+
+test "context goes only to another live session that reads its terminal" {
+    let s = with_profiles()
+    s.store.sessions.push(Session { id: Id { hi: 1, lo: 102 }, workspace: HERE, state: .Exited })
+    s.store.sessions.push(Session { id: Id { hi: 1, lo: 103 }, workspace: HERE, kind: .Editor })
+    s.store.sessions.push(Session { id: Id { hi: 1, lo: 104 }, workspace: HERE, background: true })
+    agents(mut s, .SendContext(DEMO))
+    assert [s.store.sessions[ix].id for ix in s.context_targets()] == [OTHER_SESSION]
+    assert s.agents.hand.target == OTHER_SESSION && !s.agents.hand.to_child
+    s.store.sessions[1].state = .Exited
+    assert s.agents_request() is .Err(why) && why.contains("Pick the session")
+}
+
+test "context needs something to say and room to say it" {
+    let s = with_profiles()
+    agents(mut s, .SendContext(DEMO))
+    agents(mut s, .Hand(.WithTerminal(false)))
+    assert s.agents_request() is .Err(_)
+    agents(mut s, .Hand(.Line("x".repeat(8193))))
+    assert s.agents_request() is .Err(long) && long.contains("8 KB")
+    agents(mut s, .Hand(.Line("off by one")))
+    assert s.agents_request() is .Ok(.SendContext(x)) && x.source == DEMO && x.target == .Session(OTHER_SESSION) && x.summary == "off by one" && !x.transcript
+}
+
+test "with no other session open, context starts a child" {
+    let s = with_profiles()
+    s.store.sessions.retain { x => x.id == DEMO }
+    agents(mut s, .SendContext(DEMO))
+    assert s.agents.hand.to_child
+    assert s.agents_request() is .Ok(.SendContext(x)) && x.target == .Child(AgentRef { provider: CLAUDE }, .Generic)
+}
+
+test "a child and a delivery go on the wire as the daemon reads them" {
+    let own = AgentRef { provider: CLAUDE, profile: WORK }
+    let d = msgpack.Doc.decode(encode_request(1, .NewChild { parent: DEMO, agent: own.clone(), role: .Tester, place: .NewWorktree, prompt: "go" }))?
+    let n = wire_body(d, "CreateChildSession")
+    assert get_id(d, n, "parent_session_id") == DEMO && get_str(d, n, "kind") == "Agent" && get_id(d, n, "profile_id") == WORK
+    assert get_str(d, n, "role") == "Tester" && get_str(d, n, "initial_prompt") == "go"
+    assert d.get(n, "workspace_policy") is .Some(place) && variant_name(d, place) == "NewManagedWorktree"
+    let sent = ContextDelivery { source: DEMO, target: .Child(own, .Planner), summary: "s", transcript: true }
+    let e = msgpack.Doc.decode(encode_request(1, .SendContext(sent)))?
+    let m = wire_body(e, "SendContext")
+    assert get_id(e, m, "source_session_id") == DEMO && get_id(e, m, "target_session_id").is_none() && get_bool(e, m, "include_transcript")
+    assert e.get(m, "spawn") is .Some(child) && get_str(e, child, "role") == "Planner" && get_str(e, child, "workspace_policy") == "SameWorkspace"
+    assert e.get(m, "instructions") is .Some(x) && e.kind(x) == .Nil
+}
+
+test "a sent context names who got it" {
+    let s = with_profiles()
+    agents(mut s, .SendContext(DEMO))
+    tell(mut s, .Submit)
+    let d = ack()?
+    s.on_reply(s.outbox[0].clone(), d, "Ack", d.root())
+    assert s.dialog == .None && s.notices.len() == 1 && s.notices[0].text.contains("api")
+}
+
+test "a child is started from the keyboard alone: return is a new line, and command return starts it" {
+    let k = Desk.open()
+    k.press(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    k.type("spawn child")
+    k.press(.Enter, PLAIN)
+    assert k.app.dialog == .SpawnChild
+    k.type("first")
+    k.press(.Enter, PLAIN)
+    k.type("second")
+    k.app.outbox.clear()
+    k.press(.Enter, ui.Mods { cmd: true })
+    assert k.app.outbox.len() == 1 && k.app.outbox[0] is .NewChild { parent, prompt, .. } && parent == DEMO && prompt == "first\nsecond"
+}
+
+test "each dialog of this area fits the smallest window when it is full" {
+    let forms: Vec<(AgentsMsg, Option<HandMsg>)> = [(.Continue(DEMO), .None), (.SpawnChild(DEMO), .None), (.SendContext(DEMO), .None), (.SendContext(DEMO), .Some(.ToChild(true))), (.NewProfile, .None)]
+    for (open, then) in move forms {
+        let k = Desk { app: with_profiles(), w: ui.Scene.open<Msg>(2048, 760.0, 480.0), sh: ui.FakeShell {} }
+        k.app.win_w = 760.0
+        k.app.win_h = 480.0
+        k.app.store.providers[1].config_help = .Some("A separate account.")
+        for i in 0..9u64 { k.app.store.sessions.push(Session { id: Id { hi: 8, lo: i + 1 }, workspace: HERE, terminal: Id { hi: 9, lo: i + 1 }, user_title: "more$i" }) }
+        k.w.prefer(.Instant)
+        agents(mut k.app, move open)
+        if move then is .Some(m) { agents(mut k.app, .Hand(move m)) }
+        tell(mut k.app, .Area(.Typed("one\ntwo\nthree\nfour\nfive\nsix\nseven")))
+        k.app.ask.error = "A refusal long enough that it has to wrap onto a second line of the narrow dialog it is shown in"
+        k.turn()
+        let .Some(r) = k.w.rect_of(panel_id()) else { assert false; return }
+        assert r.y >= 0.0
+        assert r.y + r.h <= 480.0
+    }
+}

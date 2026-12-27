@@ -1,0 +1,79 @@
+namespace forge
+
+pub const DENSITY_KEY: str = "ui.density"
+pub const TRIM_KEY: str = "ui.trim"
+pub const GLASS_KEY: str = "ui.glass"
+pub const FONT_SIZE_KEY: str = "ui.font_size"
+
+/// A preference that is a number, counted in hundredths so its steps never drift.
+pub struct Dial { pub key: str, pub least: i64, pub most: i64, pub step: i64, pub plain: i64 }
+
+pub const UI_SIZE: Dial = Dial { key: FONT_SIZE_KEY, least: 1200, most: 1600, step: 50, plain: 1300 }
+
+/// The stored number, held to the range: what an older build wrote must not break a layout.
+pub fn Dial.read(d: Dial, stored: str) -> i64 {
+    let v = (try std.num.parse_f64(stored.trim())).ok() ?? d.plain.to_f64() / 100.0
+    if !std.f64.is_finite(v) { return d.plain }
+    (std.num.clamp(v * 100.0, d.least.to_f64(), d.most.to_f64())).round().to_i64()
+}
+
+/// One press of a stepper, or the same number at the end of the range.
+pub fn Dial.stepped(d: Dial, now: i64, up: bool) -> i64 {
+    let snapped = (now + d.step / 2) / d.step * d.step
+    std.num.clamp(if up { snapped + d.step } else { snapped - d.step }, d.least, d.most)
+}
+
+/// `1300` as `13`, `1250` as `12.5`: how JavaScript writes the number, which is how it is stored.
+pub fn hundredths(n: i64) -> str {
+    let rest = n % 100
+    if rest == 0 { return "${n / 100}" }
+    if rest % 10 == 0 { "${n / 100}.${rest / 10}" } else if rest < 10 { "${n / 100}.0$rest" } else { "${n / 100}.$rest" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Density { Compact, Cozy }
+
+pub const DENSITIES: [Density; 2] = [.Compact, .Cozy]
+
+pub fn Density.read(stored: str) -> Density { if stored == "cozy" || stored == "comfortable" { .Cozy } else { .Compact } }
+
+pub fn Density.id(d: Density) -> str { match d { .Compact => "compact", .Cozy => "cozy" } }
+
+pub fn Density.label(d: Density) -> str { match d { .Compact => "Compact", .Cozy => "Cozy" } }
+
+pub fn Density.note(d: Density) -> str {
+    match d {
+        .Compact => "Rows are 28px — the most sessions visible at once."
+        .Cozy => "Rows are 34px — easier to hit, fewer on screen."
+    }
+}
+
+/// The measures a person can change, worked out when they do.
+@derive(Copy, Eq, Show)
+pub struct Chrome {
+    pub density: Density = .Compact
+    pub trim: bool = false
+    pub glass: bool = false
+    /// The chrome's type size in hundredths of a point.
+    pub size: i64 = 1300
+    /// A session, project or changed file, without the gap under it.
+    pub row_h: f32 = ROW_H
+    pub file_row_h: f32 = FILE_ROW
+    pub side_left: f32 = SIDEBAR_LEFT
+    pub side_right: f32 = SIDEBAR_RIGHT
+}
+
+const COZY_MORE: f32 = 6.0
+const TRIM_LEFT: f32 = 12.0
+const TRIM_RIGHT: f32 = 6.0
+
+pub fn Chrome.of(density: Density, trim: bool, glass: bool, size: i64) -> Chrome {
+    let more = if density == .Cozy { COZY_MORE } else { 0.0 }
+    Chrome {
+        density, trim, glass, size, row_h: ROW_H + more, file_row_h: FILE_ROW + more
+        side_left: if trim { TRIM_LEFT } else { SIDEBAR_LEFT }, side_right: if trim { TRIM_RIGHT } else { SIDEBAR_RIGHT }
+    }
+}
+
+/// The type size scales the whole window, so rows and icons keep their fit around the text.
+pub fn Chrome.zoom(x: Chrome) -> f32 { x.size.to_f32() / UI_SIZE.plain.to_f32() }

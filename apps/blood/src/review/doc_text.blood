@@ -1,0 +1,91 @@
+namespace forge
+
+/// The chosen finding's text, laid out for the pane beside the list.
+pub struct FindingText {
+    /// The run and the finding it is of.
+    of: Option<(Id, u64)> = .None
+    pub title: str = ""
+    pub body: Doc = Doc {}
+    pub trigger: Doc = Doc {}
+    /// None when the suggestion is bare code, which is shown as written.
+    pub fix: Option<Doc> = .None
+}
+
+priv fn has_marks(text: str) -> bool { text.contains("`") || text.contains("**") }
+
+/// One line of Markdown without its marks.
+pub fn plain_words(text: str) -> str {
+    if !has_marks(text) { return text.clone() }
+    let d = Doc.parse(text)
+    if d.lines.is_empty() { text.clone() } else { d.lines[0].text.clone() }
+}
+
+pub fn FindingText.of_finding(f: Finding) -> FindingText {
+    FindingText {
+        title: plain_words(f.title), body: Doc.parse(f.body), trigger: match f.trigger { .Some(x) => Doc.parse(x.words), .None => Doc {} }
+        fix: if has_marks(f.suggestion) { .Some(Doc.parse(f.suggestion)) } else { .None }
+    }
+}
+
+/// Reads what is beside the list: the chosen finding's text and the lines around it.
+pub fn App.review_chosen(mut s: App) {
+    s.review_snippet()
+    let now: Option<(Id, u64)> = match s.chosen_finding() { .Some((at, ix)) => .Some((s.review.reports[at].run, s.review.reports[at].findings[ix].id)), .None => .None }
+    if s.review.text.of == now { return }
+    s.review.text = match s.chosen_finding() { .Some((at, ix)) => FindingText.of_finding(s.review.reports[at].findings[ix]), .None => FindingText {} }
+    s.review.text.of = now
+    s.fit_review_text()
+    s.ask_for(.MeasureDocs)
+}
+
+/// How wide the pane beside the findings lays its documents out, their own margins included.
+pub fn App.finding_text_w(s: App) -> f32 { std.f32.max(s.centre_w() - s.findings_w() - 1.0, DOC_PAD * 2.0) }
+
+/// Lays the text of the review pages out for the window as it is.
+pub fn App.fit_review_text(mut s: App) {
+    let beside = s.finding_text_w()
+    s.review.text.body.fit(beside, s.files.preview.widths)
+    s.review.text.trigger.fit(beside, s.files.preview.widths)
+    if s.review.text.fix is .Some(_) {
+        let d = std.mem.replace(mut s.review.text.fix, .None) ?? Doc {}
+        d.fit(beside, s.files.preview.widths)
+        s.review.text.fix = .Some(move d)
+    }
+    s.review.summary.doc.fit(s.review_page_w(), s.files.preview.widths)
+}
+
+/// Measures the glyphs of the documents on the page, which only the window can, and lays them out.
+pub fn App.measure_docs(mut s: App, mut w: ui.Window) needs { ui.WindowHost } {
+    if s.center == .Spec { s.measure_spec(mut w); return }
+    s.files.preview.widths.learn(mut w, s.review.text.body.lines)
+    s.files.preview.widths.learn(mut w, s.review.text.trigger.lines)
+    if s.review.text.fix is .Some(d) { s.files.preview.widths.learn(mut w, d.lines) }
+    s.files.preview.widths.learn(mut w, s.review.summary.doc.lines)
+    s.fit_review_text()
+}
+
+/// A document inside a page that scrolls as a whole, as tall as its text. It brings its own side
+/// margins, `DOC_PAD` wide, so it goes in a page without any.
+pub fn App.draw_doc_text(s: App, mut v: ui.View<Msg>, key: str, d: Doc) {
+    let size = ui.Size { w: d.width, h: height_of(d.tops) }
+    v.stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        s.paint_doc(mut v, d, s.review.unmarked, size, DOC_PAD)
+        v.spacer("hit", .Fill, .Fill)
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button, .. } => if button == .Left && d.link_at(e.x, e.y + DOC_PAD) is .Some(link) { .Send(.Review(.Link(link))) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+/// Opens a link of a document about `workspace`: the web in the browser, a path in the checkout.
+pub fn App.follow_doc_link(mut s: App, workspace: Id, link: str, mut c: ui.Cmds<Msg>) {
+    if link.contains(":") { s.ask_for(.Browse(link.clone())); return }
+    if s.store.workspace_ix(workspace) is .None { s.notify("The checkout is no longer listed", true); return }
+    let end: u64 = 0
+    while end < link.len() && link.byte(end) != '#' && link.byte(end) != '?' { end += 1 }
+    match linked_path("", plain_path(link[0..end])) {
+        .Some(path) => { s.set_workspace(workspace); s.files_update(.Open(path), mut c) }
+        .None => s.notify("$link is outside the checkout", true)
+    }
+}

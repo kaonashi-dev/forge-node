@@ -1,0 +1,311 @@
+namespace forge
+
+/// The daemon refuses longer instructions.
+const WORDS_MOST: u64 = 4096
+
+/// A pull request a page named, seen from the checkout its review will run in.
+@derive(Eq, Show)
+pub struct PinnedPull { pub workspace: Id, pub number: u64, pub title: str, pub base: str }
+
+/// One review as it is asked for. What is left empty is the repository's or the daemon's to choose.
+@derive(Eq, Show)
+pub struct ReviewStart {
+    pub workspace: Id
+    pub lane: ReviewLane
+    pub base: str = ""
+    pub depth: Option<Depth> = .None
+    pub provider: str = ""
+    pub profile: Id = Id {}
+    pub preset: str = ""
+    pub words: str = ""
+    pub reference: str = ""
+}
+
+/// What the person has chosen for the next review. Nothing starts until they press Start.
+pub struct ReviewSetup {
+    /// Shown in place of the lane's last run.
+    pub open: bool = false
+    /// The request is on its way.
+    pub starting: bool = false
+    pub pull: bool = false
+    pub number: str = ""
+    pub pinned: Option<PinnedPull> = .None
+    pub preset: str = ""
+    pub depth: Option<Depth> = .None
+    /// None for the first agent that can review.
+    pub agent: Option<AgentRef> = .None
+    pub reference: str = ""
+    pub words: str = ""
+}
+
+pub enum SetupMsg {
+    /// Opens the setup; from a run, with what that run was started with.
+    Show
+    Hide
+    Pull(bool)
+    Number(str)
+    Preset(str)
+    Depth(Option<Depth>)
+    Agent(AgentRef)
+    Reference(str)
+    Words(str)
+    Start
+}
+
+/// The subject and the words belong to one checkout; the agent and the depth do not.
+pub fn ReviewSetup.for_checkout(move x: ReviewSetup) -> ReviewSetup {
+    ReviewSetup { depth: x.depth, agent: move x.agent, starting: x.starting }
+}
+
+/// Settles on the repository's preset when the chosen one is not offered here.
+pub fn ReviewSetup.offer(mut x: ReviewSetup, c: ReviewConfig) {
+    if c.presets.any({ p => p.id == x.preset }) { return }
+    x.preset = c.preset.clone()
+}
+
+/// The agents a person can start that also know how to review.
+pub fn App.reviewers(s: App) -> Vec<AgentChoice> {
+    let out = s.store.prompt_choices()
+    out.retain { x => match s.store.provider_ix(x.agent.provider) { .Some(ix) => s.store.providers[ix].reviews, .None => false } }
+    out
+}
+
+/// The chosen reviewer, or the first while none is chosen or it is gone.
+pub fn App.reviewer(s: App) -> Option<AgentChoice> {
+    let all = s.reviewers()
+    if s.review.setup.agent is .Some(picked) && all.find_index({ x => x.agent == picked }) is .Some(ix) { return .Some(all[ix].clone()) }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+pub fn App.chosen_preset(s: App) -> Option<u64> {
+    match s.review.config { .Some(c) => c.presets.find_index({ p => p.id == s.review.setup.preset }), .None => .None }
+}
+
+/// The depth the review will run at, or none for the repository's own.
+pub fn App.setup_depth(s: App) -> Option<Depth> {
+    if s.review.config is .Some(c) && s.chosen_preset() is .Some(ix) && c.presets[ix].depth is .Some(d) { return .Some(d) }
+    s.review.setup.depth
+}
+
+priv fn read_count(text: view str) -> Option<u64> {
+    match (try text.parse_u64()).ok() { .Some(n) => if n > 0 { .Some(n) } else { .None }, .None => .None }
+}
+
+/// The pull request `text` names. A link counts only when it is of a repository this project's
+/// list already shows: another repository's number would review the wrong change.
+pub fn read_pull_number(text: str, pulls: Vec<PullRequest>, project: Id) -> Result<u64, str> {
+    let raw = text.trim()
+    if raw.is_empty() { return .Err("Type a number like 96, or paste the pull request's link.") }
+    if (try raw.find("/pull/")).ok() is .Some(at) {
+        let tail: view str = raw[at + 6..raw.len()]
+        let end: u64 = 0
+        while end < tail.len() && tail.byte(end) >= '0' && tail.byte(end) <= '9' { end += 1 }
+        let digits: view str = tail[0..end]
+        let head: view str = raw[0..at]
+        let known = pulls.any({ p => p.project == project && head.ends_with("${p.host}/${p.repository}") })
+        if !known { return .Err("That link is not of a repository whose pull requests are listed here. Refresh PRs, or type the number.") }
+        return match read_count(digits) { .Some(n) => .Ok(n), .None => .Err("The link has no pull request number.") }
+    }
+    let digits: view str = if raw.starts_with("#") { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    match read_count(digits) { .Some(n) => .Ok(n), .None => .Err("A pull request number is a whole number from 1.") }
+}
+
+/// The lane the setup is about, once it names one.
+pub fn App.setup_lane(s: App) -> Result<ReviewLane, str> {
+    if s.review.setup.pinned is .Some(p) { return .Ok(.Pull(p.number)) }
+    if !s.review.setup.pull { return .Ok(.Changes) }
+    let project = match s.active_workspace() { .Some(ix) => s.store.workspaces[ix].project, .None => Id.none() }
+    match read_pull_number(s.review.setup.number, s.store.pulls, project) { .Ok(n) => .Ok(.Pull(n)), .Err(why) => .Err(why) }
+}
+
+/// The review the setup asks for, or what it still lacks.
+pub fn App.setup_start(s: App) -> Result<ReviewStart, str> {
+    let x: view ReviewSetup = s.review.setup
+    let lane = s.setup_lane()?
+    let .Some(r) = s.reviewer() else { return .Err("No installed agent can run a Forge Review.") }
+    let .Some(c) = s.review.config else { return .Err("Review settings have not been read yet.") }
+    let .Some(preset) = s.chosen_preset() else { return .Err("Pick a review focus.") }
+    let words = x.words.trim()
+    if c.presets[preset].id == "custom" && words.is_empty() { return .Err("Write what the custom review should look for.") }
+    if words.len() > WORDS_MOST { return .Err("Use at most $WORDS_MOST bytes for the instructions.") }
+    .Ok(ReviewStart {
+        workspace: s.workspace, lane, base: match x.pinned { .Some(p) => p.base.clone(), .None => "" }
+        depth: if c.presets[preset].depth is .Some(_) { .None } else { x.depth }
+        provider: r.agent.provider.clone(), profile: r.agent.profile, preset: x.preset.clone(), words, reference: x.reference.trim()
+    })
+}
+
+/// The run that keeps the setup's lane busy.
+priv fn App.setup_blocker(s: App, wanted: Result<ReviewLane, str>) -> Option<u64> {
+    let .Ok(lane) = wanted else { return .None }
+    match s.review.newest(s.workspace, lane) { .Some(ix) => if s.review.runs[ix].running() { .Some(ix) } else { .None }, .None => .None }
+}
+
+pub fn App.setup_update(mut s: App, move msg: SetupMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Show => {
+            s.review.setup.open = true
+            s.review.setup.pinned = .None
+            s.review.error = ""
+            if s.review.shown is .Some(ix) {
+                let r = s.review.runs[ix]
+                s.review.setup.pull = r.lane != .Changes
+                s.review.setup.number = match r.lane { .Pull(n) => "$n", .Changes => "" }
+                s.review.setup.preset = r.preset.clone()
+                s.review.setup.depth = read_depth(r.depth)
+                // A run names its provider and not the account, so an account of it that was picked stays.
+                let same = match s.review.setup.agent { .Some(x) => x.provider == r.provider, .None => false }
+                if !same { s.review.setup.agent = .Some(AgentRef { provider: r.provider.clone() }) }
+            }
+            if s.review.config is .Some(config) { s.review.setup.offer(config) }
+        }
+        .Hide => { s.review.setup.open = false; s.review.setup.pinned = .None; s.review.error = "" }
+        .Pull(on) => { s.review.setup.pull = on; s.review.error = "" }
+        .Number(text) => { s.review.setup.number = move text; s.review.error = "" }
+        .Preset(id) => s.review.setup.preset = move id
+        .Depth(d) => s.review.setup.depth = d
+        .Agent(agent) => s.review.setup.agent = .Some(move agent)
+        .Reference(text) => s.review.setup.reference = move text
+        .Words(text) => { s.review.setup.words = move text; s.review.error = "" }
+        .Start => {
+            if s.review.setup.starting || s.setup_blocker(s.setup_lane()) is .Some(_) { return }
+            match s.setup_start() {
+                .Ok(start) => {
+                    s.review.error = ""
+                    s.review.setup.starting = true
+                    s.send(.StartReview(start))
+                }
+                .Err(why) => s.review.error = why
+            }
+        }
+    }
+    let _ = c
+}
+
+/// The setup for one pull request, in the checkout on screen when it is of the same project and in
+/// the project's main one otherwise.
+pub fn App.open_pull_review(mut s: App, move pin: PinnedPull) {
+    s.set_workspace(pin.workspace)
+    s.review.lane = .Pull(pin.number)
+    s.review.older = .None
+    s.review.setup.open = true
+    s.review.setup.pinned = .Some(move pin)
+    s.review.error = ""
+    s.center = .Review
+    s.review_changed()
+}
+
+const LABEL_W: f32 = 120.0
+const SETUP_W: f32 = 620.0
+
+priv fn setup_row(mut v: ui.View<Msg>, key: str, label: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Start, gap: SPACE_5 }) { mut v =>
+        v.row("l", ui.Box { w: .Fixed(LABEL_W), h: .Fixed(CONTROL), align: .Center }) { mut v => v.text("t", label, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.muted))) }
+        v.col("b", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v => body(mut v) }
+    }
+}
+
+priv fn setup_note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color) { v.text_box(key, words, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, ink))) }
+
+/// A control that opens a menu of choices.
+pub fn review_pick(mut v: ui.View<Msg>, key: str, label: str, on: bool, pick: ReviewPick, t: Theme) {
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border_hi), hover_bg: .Some(if on { t.hover } else { t.bg }), opacity: if on { 1.0 } else { 0.45 } })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, gap: SPACE_3, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_UI, FACE, t.text)))
+        glyph(mut v, "g", .ChevronDown, ICON_BUTTON, t.muted)
+    }
+    if on { menu_trigger(mut v, .Review(pick)) }
+}
+
+pub fn App.draw_setup(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x: view ReviewSetup = s.review.setup
+    let agent = s.reviewer()
+    let lane = s.setup_lane()
+    v.scroll("setup", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("form", ui.Box { w: .Fixed(std.f32.min(SETUP_W, std.f32.max(s.centre_w() - 48.0, 240.0))), h: .Hug, gap: SPACE_5 }) { mut v =>
+            if s.review.shown is .None && !x.open {
+                let what = match s.review.lane { .Changes => "No review of this workspace yet.", .Pull(n) => "No review of PR #$n yet." }
+                if s.review.listed.contains(s.workspace) { setup_note(mut v, "none", what, t.muted) } else { s.draw_unread(mut v, .List(s.workspace), "Looking for earlier reviews…") }
+            }
+            let .Some(config) = s.review.config else {
+                if s.link == .Up || s.review.listed.contains(s.workspace) { s.draw_unread(mut v, .Config(s.workspace), "Reading review settings…") }
+                return
+            }
+            setup_row(mut v, "subject", "Review", t) { mut v =>
+                if x.pinned is .Some(p) {
+                    v.text_box("pin", "PR #${p.number} · ${p.title}", .Fill, .Hug, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                } else {
+                    review_segments(mut v, "which", [("My changes", !x.pull), ("A pull request", x.pull)], t) { ix => .Setup(.Pull(ix == 1)) }
+                    if x.pull { entry(mut v, "number", "96, #96 or a link", x.number, t) { move text => .Review(.Setup(.Number(move text))) } }
+                }
+                setup_note(mut v, "why", if x.pull || x.pinned is .Some(_) { "Its head against its base, fetched without moving this checkout." } else { "The working tree against its base branch, uncommitted changes included." }, t.subtle)
+            }
+            let preset = s.chosen_preset()
+            setup_row(mut v, "focus", "Focus", t) { mut v =>
+                review_pick(mut v, "pick", match preset { .Some(ix) => config.presets[ix].name.clone(), .None => "Pick a focus" }, true, .Focus, t)
+                if preset is .Some(ix) && !config.presets[ix].detail.is_empty() { setup_note(mut v, "why", config.presets[ix].detail, t.subtle) }
+            }
+            setup_row(mut v, "depth", "Depth", t) { mut v =>
+                let locked: Option<Depth> = match preset { .Some(ix) => config.presets[ix].depth, .None => .None }
+                review_pick(mut v, "pick", match s.setup_depth() { .Some(d) => d.name(), .None => "default" }, locked is .None, .Depth, t)
+                setup_note(mut v, "why", match locked {
+                    .Some(d) => "${config.presets[preset ?? 0].name} always runs at ${d.name()} depth."
+                    .None => if x.depth is .None { "The repository's default depth, else Forge's." } else { depth_words(x.depth) }
+                }, t.subtle)
+            }
+            setup_row(mut v, "agent", "Agent", t) { mut v =>
+                match agent {
+                    .Some(r) => review_pick(mut v, "pick", r.label, true, .Agent, t)
+                    .None => setup_note(mut v, "none", "No installed agent can run a Forge Review.", t.warning.text)
+                }
+            }
+            setup_row(mut v, "spec", "Spec or ticket", t) { mut v => entry(mut v, "input", "docs/spec.md, #123, PAY-412 or a ticket URL", x.reference, t) { move text => .Review(.Setup(.Reference(move text))) } }
+            let custom = x.preset == "custom"
+            setup_row(mut v, "words", if custom { "Look for" } else { "Instructions" }, t) { mut v =>
+                entry(mut v, "input", "e.g. the liveness probe and Redis failure modes", x.words, t) { move text => .Review(.Setup(.Words(move text))) }
+                setup_note(mut v, "why", if custom { "Custom needs your words: write what the reviewer should look for, or pick another focus." } else { "Anything to look at in particular? (optional)" }, t.subtle)
+            }
+            if !config.rules.is_empty() {
+                let on: u64 = 0
+                for r in config.rules { if r.enabled { on += 1 } }
+                setup_note(mut v, "rules", "${count_of(config.rules.len(), "repository rule")} · $on enabled", t.subtle)
+            }
+            for i in 0..config.errors.len() { setup_note(mut v, "bad-$i", config.errors[i], t.warning.text) }
+            setup_row(mut v, "context", "Project", t) { mut v => s.draw_context(mut v, config, agent is .Some(_)) }
+            let blocker = s.setup_blocker(lane)
+            if blocker is .Some(ix) { s.draw_blocker(mut v, ix) }
+            v.row("go", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: SPACE_4 }) { mut v =>
+                if s.review.shown is .Some(_) { kit_button(mut v, "back", "Cancel", .Ghost, .Regular, true, t, .Review(.Setup(.Hide))) }
+                kit_button(mut v, "start", s.start_label(lane), .Contrast, .Regular, !x.starting && blocker is .None && s.link == .Up && agent is .Some(_), t, .Review(.Setup(.Start)))
+            }
+        }
+    }
+}
+
+pub fn depth_words(d: Option<Depth>) -> str {
+    match d {
+        .None => "default"
+        .Some(.Quick) => "The change with little context around it."
+        .Some(.Standard) => "More context, with the knowledge base."
+        .Some(.Deep) => "The most context, and the repository's approved sandbox checks."
+    }
+}
+
+priv fn App.start_label(s: App, lane: Result<ReviewLane, str>) -> str {
+    if s.review.setup.starting { return "Starting…" }
+    match lane { .Ok(.Changes) => "Review changes", .Ok(.Pull(n)) => "Review PR #$n", .Err(_) => "Review pull request" }
+}
+
+priv fn App.draw_blocker(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let r = s.review.runs[ix]
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.info.soft) })
+    v.col("busy", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, pad: ui.Insets.all(SPACE_4), style: st }) { mut v =>
+        setup_note(mut v, "t", "A review of ${r.lane.label()} is running · ${stage_words(r.stage)} · ${r.took(s.now)}. Start is off until it ends; cancel it to start one with other settings.", t.info.text)
+        v.row("do", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+            if !r.session.is_none() { kit_button(mut v, "show", "Show the reviewer", .Outline, .Small, true, t, .OpenSession(r.session)) }
+            kit_button(mut v, "stop", "Cancel it", .Outline, .Small, true, t, .Review(.Cancel(r.id)))
+        }
+    }
+}

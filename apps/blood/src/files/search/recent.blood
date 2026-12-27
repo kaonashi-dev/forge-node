@@ -1,0 +1,55 @@
+namespace forge
+
+/// Shared with the Rust client: checkout id to its paths, most recent first.
+const RECENT_KEY: str = "ui.files.recent"
+/// How many are remembered, and how many the palette opens on.
+const RECENT_KEPT: u64 = 50
+const RECENT_SHOWN: u64 = 30
+
+/// Anything unreadable counts as nothing remembered.
+priv fn App.recent_lists(s: App) -> std.Map<str, Vec<str>> { (try std.json.decode<std.Map<str, Vec<str>>>(s.store.app_value(RECENT_KEY))).ok() ?? Map.new() }
+
+/// Changes one checkout's list and keeps it, when that says something new.
+priv fn App.change_recent(mut s: App, workspace: Id, change: |mut Vec<str>| -> ()) {
+    let all = s.recent_lists()
+    let list = all.take_or(workspace.text(), [])
+    let was = list.clone()
+    change(mut list)
+    if list == was { return }
+    if !list.is_empty() { all.insert(workspace.text(), move list) }
+    s.write_pref(RECENT_KEY, std.json.encode(all))
+}
+
+pub fn App.recent_opened(mut s: App, workspace: Id, path: str) {
+    s.change_recent(workspace) { mut list =>
+        if !list.is_empty() && list[0] == path { return }
+        let next: Vec<str> = [path.clone()]
+        for held in list { if held != path && next.len() < RECENT_KEPT { next.push(held.clone()) } }
+        list = move next
+    }
+}
+
+/// Follows a rename or a move; what a deletion took is forgotten.
+pub fn App.recent_moved(mut s: App, workspace: Id, from: str, to: Option<str>) {
+    s.change_recent(workspace) { mut list =>
+        let next: Vec<str> = []
+        for held in list {
+            if !path_within(held, from) { next.push(held.clone()); continue }
+            if to is .Some(place) && moved_path(held, from, place) is .Some(now) { next.push(move now) }
+        }
+        list = move next
+    }
+}
+
+/// What ⌘P lists before anything is typed: files opened here lately, then what has uncommitted
+/// changes, because in a checkout nobody opened yet an agent may have written.
+pub fn App.recent_files(s: App) -> Vec<str> {
+    let all = s.recent_lists()
+    let out = all.take_or(s.workspace.text(), [])
+    out.truncate(RECENT_SHOWN)
+    for f in s.git.files {
+        if out.len() >= RECENT_SHOWN { break }
+        if f.status != .Deleted && !out.contains(f.path) { out.push(f.path.clone()) }
+    }
+    out
+}

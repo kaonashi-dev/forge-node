@@ -1,0 +1,65 @@
+namespace forge
+
+/// In hundredths, as every dial.
+pub const TERM_ZOOM: Dial = Dial { key: "ui.terminal.zoom", least: 50, most: 200, step: 10, plain: 100 }
+/// Zoom counts tenths, so the steps never drift and the kept value reads back as written.
+pub const ZOOM_ONE: u64 = 10
+const ZOOM_MIN: u64 = 5
+const ZOOM_MAX: u64 = 20
+const CELL_W: f32 = 8.0
+const CELL_H: f32 = 18.0
+/// A Geist Mono glyph's advance, in ems.
+const TERM_ADVANCE: f32 = 0.6
+
+@derive(Copy, Eq, Show)
+pub enum Zoom { In, Out, Actual }
+
+/// The window's own zoom is taken back out: the interface's type size is not the terminal's. Cells
+/// are whole points on the screen, so rows and columns meet without seams at every step.
+pub fn Term.set_zoom(mut t: Term, tenths: u64) {
+    t.zoom = std.num.clamp(tenths, ZOOM_MIN, ZOOM_MAX)
+    let scale = t.zoom.to_f32() / ZOOM_ONE.to_f32()
+    t.cell_w = (CELL_W * scale).round() / t.window
+    t.cell_h = (CELL_H * scale).round() / t.window
+}
+
+/// The type size whose advance is the cell's width: a run of text is one mark, so it must not drift.
+pub fn Term.points(t: Term) -> f32 { t.cell_w / TERM_ADVANCE }
+
+/// An empty terminal that draws like this one.
+pub fn Term.beside(t: Term) -> Term {
+    let next = Term { faces: t.faces, window: t.window, ..Term.new() }
+    next.set_zoom(t.zoom)
+    next
+}
+
+/// Whether the centre shows a terminal, which is what the zoom chords act on.
+pub fn App.shows_terminal(s: App) -> bool { s.center == .Session && !s.term.id.is_none() }
+
+pub fn App.zoom_terminal(mut s: App, by: Zoom) {
+    let now = s.term.zoom
+    let next = match by {
+        .In => std.num.min(now + 1, ZOOM_MAX)
+        .Out => std.num.max(now - 1, ZOOM_MIN)
+        .Actual => ZOOM_ONE
+    }
+    if next == now { return }
+    s.show_zoom(next)
+    s.write_pref(TERM_ZOOM.key, "${next / 10}.${next % 10}")
+}
+
+pub fn App.read_zoom(mut s: App) {
+    let tenths = ((TERM_ZOOM.read(s.store.app_value(TERM_ZOOM.key)) + 5) / 10).to_u64()
+    s.show_zoom(tenths)
+}
+
+priv fn App.show_zoom(mut s: App, tenths: u64) {
+    let window = s.prefs.chrome.zoom()
+    if tenths == s.term.zoom && tenths == s.split.other.zoom && window == s.term.window && window == s.split.other.window { return }
+    s.term.window = window
+    s.split.other.window = window
+    s.term.set_zoom(tenths)
+    s.split.other.set_zoom(tenths)
+    s.hover_link()
+    s.fit_terminal()
+}

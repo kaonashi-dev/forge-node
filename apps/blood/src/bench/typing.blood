@@ -1,0 +1,58 @@
+namespace forge
+
+const TYPING_LINES: u64 = 20_000
+const TYPING_PATH: str = "src/bench.rs"
+
+/// Source as long as an editor is asked to hold: functions of ten lines with a nested block each.
+priv fn long_source(lines: u64) -> str {
+    let out = std.text.with_capacity(lines * 32)
+    for i in 0..lines {
+        out.push(match i % 10 {
+            0 => "/// Adds what step ${i} counted.\n"
+            1 => "pub fn step_${i}(total: u64, name: &str) -> u64 {\n"
+            2 => "    let mut sum = total + ${i};\n"
+            3 => "    for part in name.split(' ') {\n"
+            4 => "        if part.len() > 3 {\n"
+            5 => "            sum += part.len() as u64; // longer than \"abc\"\n"
+            6 => "        }\n"
+            7 => "    }\n"
+            8 => "    sum\n"
+            _ => "}\n"
+        })
+    }
+    out
+}
+
+/// Opens a long file as if the daemon had answered, with the caret in the middle of it.
+pub fn App.open_long_file(mut s: App) {
+    s.workspace = Id { hi: 9, lo: 9 }
+    s.files.tree = FileTree.new(s.workspace)
+    s.files_open(TYPING_PATH)
+    let ix = s.files.buffers.len() - 1
+    s.files.buffers[ix].text = TextBuf.new(long_source(TYPING_LINES), CodeLex.for_file(TYPING_PATH, ""))
+    s.files.buffers[ix].load = .Ready
+    s.files.buffers[ix].text.place(CodePos { line: TYPING_LINES / 2 + 2, col: 8 }, false)
+    s.outbox.clear()
+}
+
+/// What a key costs in a long file: `apply` is the edit, `turn` the frame after it. With `breaks`
+/// every key is Enter, which moves every line below.
+pub fn bench_typing(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, frames: u64, breaks: bool) needs { ui.WindowHost, std.sys.Host, Cpu } {
+    s.open_long_file()
+    let apply = Samples {}
+    let turn = Samples {}
+    let total = Samples {}
+    for n in 0..WARMUP + frames {
+        let cmds = ui.Cmds.new<Msg>()
+        let start = cpu_ns()
+        update(mut s, .Files(if breaks { .NewLine } else if n % 8 == 7 { .Type(" ") } else { .Type("a") }), mut cmds)
+        let applied = cpu_ns()
+        r.invalidate(ui.app.MAIN)
+        if !r.next(mut s, { s, mut sh => shell(s, .Shown, -1, mut sh) }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => update(mut s, move m, mut c) }) { return }
+        let end = cpu_ns()
+        if n >= WARMUP { apply.push(applied - start); turn.push(end - applied); total.push(end - start) }
+    }
+    std.sys.Stdio.eprintln(apply.line("apply"))
+    std.sys.Stdio.eprintln(turn.line("turn"))
+    std.sys.Stdio.eprintln(total.line("total"))
+}

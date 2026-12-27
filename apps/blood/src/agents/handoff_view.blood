@@ -1,0 +1,198 @@
+namespace forge
+
+priv fn hand(move m: HandMsg) -> Msg { .Agents(.Hand(move m)) }
+
+/// What the dialogs say of their session, or none once it is gone.
+priv fn App.hand_title(s: App) -> Option<str> {
+    let .Some(ix) = s.store.session_ix(s.ask.session) else { return .None }
+    .Some(s.store.sessions[ix].label())
+}
+
+priv fn App.draw_agent_choice(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let t: view Theme = s.theme
+    let choices = s.hand_choices()
+    if choices.is_empty() {
+        v.text_box("agents", "No installed agent is available to launch.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text)))
+        return
+    }
+    let labels: Vec<str> = [x.label.clone() for x in choices]
+    let picked: Option<u64> = match s.agents.hand.agent { .Some(own) => choices.find_index({ x => x.agent == own }), .None => .None }
+    choice_chips(mut v, "agents", labels, picked, wide, t, { i => hand(.Agent(choices[i].agent.clone())) })
+}
+
+priv fn App.draw_roles(s: App, mut v: ui.View<Msg>, roles: Vec<Role>, wide: f32) {
+    let labels: Vec<str> = [r.label() for r in roles]
+    let now = s.agents.hand.role
+    choice_chips(mut v, "roles", labels, roles.find_index({ r => r == now }), wide, s.theme, { i => hand(.Role(roles[i])) })
+}
+
+priv fn App.draw_intro(s: App, mut v: ui.View<Msg>, words: str) {
+    if s.win_h < NOTES_WIN_H { return }
+    v.text_box("intro", words, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, s.theme.muted)))
+}
+
+pub fn App.draw_continue(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let heading = "Continue in a new session"
+    let .Some(title) = s.hand_title() else { s.refuse(mut v, heading, "This session is gone."); return }
+    let wide = s.dialog_w(CONTINUE_W)
+    let h = s.agents.hand
+    s.modal(mut v, heading, CONTINUE_W, false) { mut v =>
+        modal_body(mut v, SPACE_5) { mut v =>
+            s.draw_intro(mut v, "A fresh agent starts from this session's stopping point, in the same checkout. The prompt below is what it receives.")
+            v.row("from", ui.Box { h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+                let name = type_style(TEXT_SMALL, FACE_MEDIUM, t.text)
+                let quiet = type_style(TEXT_SMALL, FACE, t.subtle)
+                let shown = elide(mut v, title, name.font, wide * 0.5)
+                let used = v.measure_text(shown, name.font) + SPACE_3
+                let folder = match s.store.workspace_ix(s.ask.workspace) { .Some(ix) => s.store.workspaces[ix].path.clone(), .None => "" }
+                v.text("t", shown, v.style(name))
+                v.text("p", elide_head(mut v, folder, quiet.font, wide - used), v.style(quiet))
+            }
+            s.draw_capture(mut v)
+            labelled(mut v, "who", "Agent", t) { mut v => s.draw_agent_choice(mut v, wide) }
+            labelled(mut v, "first", "Focus (optional)", t) { mut v =>
+                entry(mut v, "input", "Continue with the implementation focusing on…", h.line, t) { move text => hand(.Line(move text)) }
+                wrap_back(mut v)
+            }
+            labelled(mut v, "prompt", "Continuation prompt", t) { mut v =>
+                s.draw_dialog_area(mut v, "area", "What the new session should start with")
+                if h.edited && h.capture_load == .Ready {
+                    v.row("edited", ui.Box { h: .Fixed(20.0), align: .Center, gap: SPACE_4 }) { mut v =>
+                        v.text("t", "Edited, so the focus no longer changes it.", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+                        kit_button(mut v, "again", "Write it again", .Muted, .Small, true, t, hand(.Rebuild))
+                    }
+                }
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, "Start new session", "Starting…", .Contrast, h.capture_load != .Loading && s.hand_agent() is .Some(_))
+        }
+    }
+}
+
+/// How the reading of the terminal went, in one line.
+priv fn App.draw_capture(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let h = s.agents.hand
+    let (words, ink) = match h.capture_load {
+        .Idle | .Loading => ("Reading this session's terminal…", t.subtle)
+        .Failed => ("Could not read the transcript: ${h.capture_error}", t.warning.text)
+        .Ready => if h.capture.text.trim_view().is_empty() {
+            ("This session's terminal holds no text, so write the prompt yourself.", t.warning.text)
+        } else if h.capture.cut {
+            ("Captured ${h.capture.lines} lines; older output was dropped to stay inside the budget, and the prompt says so.", t.subtle)
+        } else { ("Captured ${count_of(h.capture.lines, "line")}.", t.subtle) }
+    }
+    v.row("capture", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        v.text_box("t", words, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, ink)))
+        if h.capture_load == .Failed { kit_button(mut v, "again", "Read again", .Outline, .Small, true, t, hand(.ReadAgain)) }
+    }
+}
+
+pub fn App.draw_spawn_child(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let heading = "Spawn child session"
+    let .Some(title) = s.hand_title() else { s.refuse(mut v, heading, "This session is gone."); return }
+    let wide = s.dialog_w(STANDARD_W)
+    let place = s.agents.hand.place
+    s.modal(mut v, heading, STANDARD_W, false) { mut v =>
+        modal_body(mut v, SPACE_5) { mut v =>
+            s.draw_intro(mut v, "Starts a nested agent under $title. Providers talk only through Forge, so this is how one session asks another for help.")
+            labelled(mut v, "who", "Agent", t) { mut v => s.draw_agent_choice(mut v, wide) }
+            labelled(mut v, "role", "Role", t) { mut v => s.draw_roles(mut v, [r for r in CHILD_ROLES], wide) }
+            if s.hand_in_git() {
+                labelled(mut v, "where", "Workspace", t) { mut v => choice_chips(mut v, "places", ["Same checkout", "New managed worktree"], .Some(if place == .SameCheckout { 0 } else { 1 }), wide, t, { i => hand(.Place(if i == 0 { .SameCheckout } else { .NewWorktree })) }) }
+            }
+            labelled(mut v, "first", "Initial prompt (optional)", t) { mut v =>
+                s.draw_dialog_area(mut v, "input", "What should the child do?")
+                wrap_back(mut v)
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, "Spawn child", "Starting…", .Contrast, s.hand_agent() is .Some(_))
+        }
+    }
+}
+
+priv fn App.hand_in_git(s: App) -> bool {
+    let .Some(wx) = s.store.workspace_ix(s.ask.workspace) else { return false }
+    match s.store.project_ix(s.store.workspaces[wx].project) { .Some(ix) => s.store.projects[ix].is_git, .None => false }
+}
+
+pub fn App.draw_send_context(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let heading = "Send context"
+    let .Some(title) = s.hand_title() else { s.refuse(mut v, heading, "This session is gone."); return }
+    let wide = s.dialog_w(STANDARD_W)
+    let h = s.agents.hand
+    s.modal(mut v, heading, STANDARD_W, false) { mut v =>
+        modal_body(mut v, SPACE_5) { mut v =>
+            s.draw_intro(mut v, "From $title. Forge stores an envelope and either pastes it into a live session or starts a child with it as the prompt.")
+            labelled(mut v, "to", "Destination", t) { mut v =>
+                choice_chips(mut v, "ways", ["Existing session", "Spawn new child"], .Some(if h.to_child { 1 } else { 0 }), wide, t, { i => hand(.ToChild(i == 1)) })
+            }
+            if h.to_child {
+                labelled(mut v, "who", "Agent", t) { mut v => s.draw_agent_choice(mut v, wide) }
+                labelled(mut v, "role", "Role", t) { mut v => s.draw_roles(mut v, [r for r in CONTEXT_ROLES], wide) }
+            } else {
+                labelled(mut v, "session", "Session", t) { mut v => s.draw_targets(mut v, wide) }
+            }
+            labelled(mut v, "first", "Summary", t) { mut v =>
+                entry(mut v, "input", "One-line description of what is being handed over", h.line, t) { move text => hand(.Line(move text)) }
+                wrap_back(mut v)
+            }
+            labelled(mut v, "what", "Instructions", t) { mut v => s.draw_dialog_area(mut v, "area", "What should the receiver do with this?") }
+            tick_box(mut v, "terminal", "Include terminal transcript", h.terminal, t, hand(.WithTerminal(!h.terminal)))
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            let ready = if h.to_child { s.hand_agent() is .Some(_) } else { !h.target.is_none() }
+            s.go(mut v, if h.to_child { "Spawn with context" } else { "Send" }, "Sending…", .Contrast, ready)
+        }
+    }
+}
+
+const TARGET_ROW_H: f32 = 26.0
+const TARGETS_IN_VIEW: u64 = 5
+const TARGETS_IN_LOW_VIEW: u64 = 2
+
+/// The running sessions, each with the checkout it runs in.
+priv fn App.draw_targets(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let t: view Theme = s.theme
+    let targets = s.context_targets()
+    if targets.is_empty() {
+        v.text_box("nobody", "No other session is open to send to.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+        return
+    }
+    let most = if s.win_h < NOTES_WIN_H { TARGETS_IN_LOW_VIEW } else { TARGETS_IN_VIEW }
+    let tall = std.num.min(targets.len(), most).to_f32() * TARGET_ROW_H
+    let name = type_style(TEXT_UI, FACE, t.text)
+    let quiet = type_style(TEXT_SMALL, FACE, t.subtle)
+    let (name_st, quiet_st) = (v.style(name), v.style(quiet))
+    v.scroll("targets", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
+        for ix in targets {
+            let x = s.store.sessions[ix]
+            let on = x.id == s.agents.hand.target
+            let st = v.style(ui.Style { radius: RADIUS_SM, bg: if on { .Some(t.wash(t.float)) } else { .None }, hover_bg: .Some(if on { t.wash(t.float) } else { t.hover }) })
+            v.row_at("s", ix, ui.Box { h: .Fixed(TARGET_ROW_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+                glyph(mut v, "i", session_glyph(x, true), ICON_ROW, t.muted)
+                let label = elide(mut v, x.label(), name.font, wide * 0.55)
+                let used = v.measure_text(label, name.font) + ICON_ROW + SPACE_4 * 5.0
+                v.text("t", label, name_st)
+                v.space()
+                v.text("w", elide(mut v, s.place_of(x.workspace), quiet.font, wide - used), quiet_st)
+            }
+            v.on_click(hand(.Target(x.id)))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}

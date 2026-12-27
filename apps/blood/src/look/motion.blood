@@ -1,0 +1,34 @@
+namespace forge
+
+/// How far in an overlay is, 0 to 1: it fades in when it opens and out once it closes. Asked on
+/// every draw, open or not, or it would forget where it was.
+pub fn presence(mut v: ui.View<Msg>, name: str, open: bool) -> f32 {
+    std.num.clamp(v.spring(name, if open { 1.0 } else { 0.0 }, ui.motion.SNAP), 0.0, 1.0)
+}
+
+/// How open a folding row is, 0 to 1.
+pub fn openness(mut v: ui.View<Msg>, name: str, open: bool) -> f32 {
+    std.num.clamp(v.spring(name, if open { 1.0 } else { 0.0 }, ui.motion.SETTLE), 0.0, 1.0)
+}
+
+/// How much of its turn is left after `turns` last went up: 1 as it starts, 0 at rest.
+pub fn turn_left(mut v: ui.View<Msg>, name: str, turns: u64) -> f32 {
+    let at = turns.to_f32()
+    std.num.clamp(at - v.spring(name, at, ui.motion.SETTLE), 0.0, 1.0)
+}
+
+/// A folding row's mark: right when shut, turning to point down as it opens.
+pub fn chevron(mut v: ui.View<Msg>, key: str, open: f32, ink: ui.Color) {
+    glyph_turned(mut v, key, .ChevronDown, ICON_SMALL, ink, (open - 1.0) * QUARTER_TURN)
+}
+
+/// The dialog on screen: the open one, or the last one while it fades out.
+pub fn App.dialog_shown(s: App) -> DialogKind { if s.dialog == .None { s.dialog_was } else { s.dialog } }
+
+/// Keeps what an overlay shows, for the frames it is still fading out after it closes.
+pub fn App.keep_overlays(mut s: App) {
+    if s.dialog != .None { s.dialog_was = s.dialog }
+    if s.menu is .Some(m) { s.menu_was = .Some(m) }
+    if s.work.menu is .Some(m) { s.work.menu_was = .Some(m) }
+    if s.work.doomed is .Some(run) { s.work.doomed_was = .Some(run.clone()) }
+}

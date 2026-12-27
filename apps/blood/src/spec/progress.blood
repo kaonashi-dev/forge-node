@@ -1,0 +1,110 @@
+namespace forge
+
+const CHECK_ID_W: f32 = 56.0
+
+/// Who worked on the run, and what Forge ran to check it.
+pub fn App.draw_progress(s: App, mut v: ui.View<Msg>, r: SpecRun) {
+    let t: view Theme = s.theme
+    v.scroll("progress-${r.id.key()}", ui.Box { w: .Fill, h: .Fill, gap: SPACE_6, pad: ui.Insets { left: SPACE_6, right: SPACE_6, top: SPACE_4, bottom: SPACE_6 } }) { mut v =>
+        v.col("seats", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            // A check that ended says it below, with its command.
+            let shown = [i for i in 0..r.seats.len() if r.seats[i].role != .Check || s.store.session_ix(r.seats[i].session) is .Some(_)]
+            section_header(mut v, "h", "Sessions", .Some(shown.len()), t) { _ => () }
+            if shown.is_empty() { nothing_yet(mut v, if r.stage.closed() { "No agent worked on it." } else { "The drafter starts once Forge has read the source." }, t) }
+            for i in shown { s.seat_row(mut v, i, r.seats[i], r.draft is .Some(_)) }
+        }
+        if r.draft is .Some(_) { return }
+        v.col("checks", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+            section_header(mut v, "h", "Checks Forge ran", .None, t) { _ => () }
+            if s.spec.rounds.is_empty() { nothing_yet(mut v, if r.stage.closed() { "Forge ran no check." } else { "None yet. Forge runs the plan's commands each time the coder reports." }, t) }
+            let open = s.spec.round ?? s.spec.rounds.len().saturating_sub(1)
+            let i = s.spec.rounds.len()
+            while i > 0 { i -= 1; s.draw_round(mut v, r, i, i == open) }
+        }
+    }
+}
+
+/// What an empty section says, in line with the rows it stands for.
+priv fn nothing_yet(mut v: ui.View<Msg>, text: str, t: Theme) {
+    v.row("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v => v.text_box("t", text, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.muted))) }
+}
+
+priv fn App.seat_row(s: App, mut v: ui.View<Msg>, i: u64, x: SpecSeat, draft: bool) {
+    let t: view Theme = s.theme
+    let at = s.store.session_ix(x.session)
+    let here = at is .Some(_)
+    let live = if at is .Some(ix) { s.store.sessions[ix].live() } else { false }
+    let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: if here { .Some(t.hover) } else { .None } })
+    v.row_at("s", i, ui.Box { w: .Fill, h: .Fixed(CONTROL), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        if live { dot(mut v, "d", t.info.solid) } else { dot(mut v, "d", t.border_strong) }
+        v.text("role", if draft || x.round == 0 { x.role.label() } else { "${x.role.label()} · round ${x.round}" }, v.style(type_style(TEXT_UI, FACE, if here { t.text } else { t.muted })))
+        v.text("stage", x.stage.says(), v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        v.space()
+        v.text("state", if !here { "Session closed" } else if live { "Open" } else { "Ended" }, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        if here { glyph(mut v, "go", .ChevronRight, ICON_SMALL, t.muted) }
+    }
+    if here { v.on_click(.OpenSession(x.session)) }
+}
+
+priv fn CheckRound.says(x: CheckRound) -> str {
+    let parts: Vec<str> = ["${x.passed} passed"]
+    if x.failed > 0 { parts.push("${x.failed} failed") }
+    if x.unverified > 0 { parts.push("${x.unverified} not verified") }
+    std.text.join(parts, " · ")
+}
+
+priv fn App.draw_round(s: App, mut v: ui.View<Msg>, r: SpecRun, i: u64, open: bool) {
+    let t: view Theme = s.theme
+    let x = s.spec.rounds[i]
+    v.row_at("round", i, ui.Box { w: .Fill, h: .Fixed(CONTROL), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_4, 0.0), style: v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover) }) }) { mut v =>
+        glyph(mut v, "c", if open { .ChevronDown } else { .ChevronRight }, ICON_SMALL, t.muted)
+        v.text("n", if r.tasks > 1 { "Task ${x.task + 1} · round ${x.round}" } else { "Round ${x.round}" }, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        v.text("s", x.says(), v.style(type_style(TEXT_SMALL, FACE, if x.failed > 0 { t.danger.text } else if x.unverified > 0 { t.warning.text } else { t.muted })))
+    }
+    v.on_click(.Spec(.Round(i)))
+    if !open { return }
+    v.col_at("checks", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4, pad: ui.Insets { left: SPACE_6 + SPACE_4, right: SPACE_4, top: SPACE_2, bottom: SPACE_4 } }) { mut v =>
+        let n: u64 = 0
+        for c in r.checks { if c.task == x.task && c.round == x.round { draw_check(mut v, n, c, t); n += 1 } }
+    }
+}
+
+priv fn draw_check(mut v: ui.View<Msg>, i: u64, c: SpecCheck, t: Theme) {
+    let small = type_style(TEXT_XSMALL, FACE, t.muted)
+    v.row_at("c", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        v.row("id", ui.Box { w: .Fixed(CHECK_ID_W), h: .Hug }) { mut v => v.text("t", c.criterion, v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, t.text))) }
+        v.col("what", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+            v.text_box("cmd", c.command, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MONO), color: .Some(t.text) }))
+            if c.not_verified is .Some(why) { v.text_box("why", why, .Fill, .Hug, v.style(small)) }
+            if c.not_sandboxed is .Some(why) { v.text_box("box", "Ran outside the sandbox: $why", .Fill, .Hug, v.style(small)) }
+        }
+        v.text("ms", lasted(c.ms), v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        let (word, tone) = c.verdict()
+        chip(mut v, "v", word, tone, t)
+    }
+}
+
+pub fn lasted(ms: u64) -> str {
+    if ms < 1000 { "$ms ms" } else if ms < 60_000 { "${ms / 1000}.${ms % 1000 / 100} s" } else { "${ms / 60_000} min ${ms % 60_000 / 1000} s" }
+}
+
+/// The report's criteria, each with what proved it.
+pub fn App.draw_result(s: App, mut v: ui.View<Msg>, r: SpecRun) {
+    let t: view Theme = s.theme
+    v.scroll("result-${r.id.key()}", ui.Box { w: .Fill, h: .Fill, gap: SPACE_5, pad: ui.Insets { left: SPACE_6, right: SPACE_6, top: SPACE_4, bottom: SPACE_6 } }) { mut v =>
+        v.text("outcome", match r.outcome { .Some(how) => "Outcome: ${how.says()}", .None => "Outcome: not reported" }, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+        if s.spec.criteria.is_empty() { v.text_box("none", "The report has no criteria block.", .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+        for i in 0..s.spec.criteria.len() {
+            let x = s.spec.criteria[i]
+            v.row_at("c", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+                v.row("id", ui.Box { w: .Fixed(CHECK_ID_W), h: .Hug }) { mut v => v.text("t", x.id, v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, t.text))) }
+                v.col("how", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+                    v.text_box("proof", x.proof, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MONO), color: .Some(t.text) }))
+                    if !x.result.is_empty() { v.text_box("result", x.result, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.muted))) }
+                }
+                let (word, tone) = x.state.says()
+                chip(mut v, "state", word, tone, t)
+            }
+        }
+    }
+}

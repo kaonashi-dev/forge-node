@@ -1,0 +1,177 @@
+namespace forge
+
+const FILTER_ICON_PAD: f32 = 30.0
+
+/// Keys that keep their job: they belong to one view, or to macOS.
+const FIXED_KEYS: [(str, str); 7] = [
+    ("Leave Settings", "esc esc"), ("Close a dialog", "esc"), ("Copy", "⌘C"), ("Paste", "⌘V")
+    ("Save file", "⌘S"), ("Find in file", "⌘F"), ("Commit", "⌘↩"),
+]
+
+pub enum KeysMsg {
+    Filter(str)
+    /// Waits for a chord for one of `ACTIONS`.
+    Listen(u64)
+    TakeKeys
+    Heard(Chord)
+    /// Stops waiting.
+    Quiet
+    Reset(u64)
+}
+
+priv fn ear_node() -> ui.Id { ui.key("root").child("body").child("centre").child("settings").child("ear") }
+
+/// Indexes of `ACTIONS` whose name, place or chord holds `filter`.
+pub fn Keymap.matching(k: Keymap, filter: str) -> Vec<u64> {
+    let want = std.text.lower(filter.trim())
+    [i for i in 0..ACTIONS.len if std.text.lower("${ACTIONS[i].place.label()}\n${ACTIONS[i].label}\n${k.label_at(i)}").contains(want)]
+}
+
+/// The names of a clash's actions, but one.
+priv fn Clash.others(x: Clash, but: Option<u64>) -> str {
+    std.text.join([ACTIONS[ix].label.clone() for ix in x.rows if but != Option.Some(ix)], ", ")
+}
+
+pub fn App.keys_update(mut s: App, move msg: KeysMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Filter(text) => s.settings.filter = move text
+        .Listen(ix) => {
+            s.settings.listening = .Some(ix)
+            s.settings.refusal = ""
+            c.after(std.time.millis(TAKE_KEYS_MS), .Ask(.Settings(.Keys(.TakeKeys))))
+        }
+        .TakeKeys => if s.settings.listening is .Some(_) { c.focus(ear_node()) }
+        .Heard(chord) => s.heard(chord)
+        .Quiet => { s.settings.listening = .None; s.settings.refusal = "" }
+        .Reset(ix) => {
+            s.prefs.keys.reset(ix)
+            s.keep_keys()
+            let label = s.prefs.keys.label_at(ix)
+            s.notify_about("Shortcut reset", "${ACTIONS[ix].label} · ${if label.is_empty() { "not bound" } else { label }}", false)
+        }
+    }
+}
+
+priv fn App.heard(mut s: App, chord: Chord) {
+    let .Some(ix) = s.settings.listening else { return }
+    let bare = !chord.mods.cmd && !chord.mods.ctrl && !chord.mods.opt
+    if bare && chord.key == .Escape { s.settings.listening = .None; return }
+    let clears = bare && chord.key == .Backspace
+    if bare && !clears { s.settings.refusal = "Add ⌘, ⌃ or ⌥."; return }
+    if chord.key is .Hotkey { .. } { s.settings.refusal = "That key cannot be a chord."; return }
+    s.settings.listening = .None
+    s.settings.refusal = ""
+    let name = ACTIONS[ix].label
+    s.prefs.keys.set(ix, if clears { .None } else { .Some(chord) })
+    s.keep_keys()
+    if clears { s.notify_about("Shortcut removed", name, false); return }
+    for i in 0..s.prefs.keys.clashes.len() {
+        if s.prefs.keys.clashes[i].chord != chord { continue }
+        let others = s.prefs.keys.clashes[i].others(.Some(ix))
+        s.notify_about("${chord.label()} is already in use", others, true)
+        return
+    }
+    s.notify_about("Shortcut saved", "$name · ${chord.label()}", false)
+}
+
+priv fn App.keep_keys(mut s: App) { let json = s.prefs.keys.json(); s.write_pref(KEYMAP_KEY, json) }
+
+priv fn ear_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, .. } => .Send(.Ask(.Settings(.Keys(.Heard(Chord { key, mods: e.mods })))))
+        .Text { .. } => .Send(.Ask(.Settings(.Keys(.Heard(Chord { key: .Space })))))
+        .Blur => .Send(.Ask(.Settings(.Keys(.Quiet))))
+        _ => .Pass
+    }
+}
+
+/// What hears the keys while a row waits for its chord.
+pub fn App.draw_ear(s: App, mut v: ui.View<Msg>) {
+    if s.settings.listening is .None { return }
+    v.rect("ear", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0) })
+    v.on_input { move e => ear_input(e) }
+}
+
+pub fn App.page_keyboard(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let keys: view Keymap = s.prefs.keys
+    if keys.clashes.len() > 0 {
+        section(mut v, "clashes", "Conflicts", "Two actions answer to the same keys. The first one fires; the other is unreachable until one of them moves.", t, { _ => () }, { mut v =>
+            for i in 0..keys.clashes.len() {
+                let x: view Clash = keys.clashes[i]
+                card_row(mut v, "c$i", i == 0, t) { mut v =>
+                    v.row("k", ui.Box { w: .Fixed(CHORD_W), h: .Hug }) { mut v => v.text("t", x.chord.label(), v.style(type_style(TEXT_UI, FACE_MEDIUM, t.warning.text))) }
+                    v.text_box("n", x.others(.None), .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.text)))
+                }
+            }
+        })
+    }
+    s.draw_key_filter(mut v)
+    let found = keys.matching(s.settings.filter)
+    let from: u64 = 0
+    while from < found.len() {
+        let place = ACTIONS[found[from]].place
+        let end = from
+        while end < found.len() && ACTIONS[found[end]].place == place { end += 1 }
+        section(mut v, "k-${place.label()}", place.label(), "", t, { _ => () }, { mut v => for i in from..end { s.key_row(mut v, found[i], i == from) } })
+        from = end
+    }
+    let want = std.text.lower(s.settings.filter.trim())
+    let fixed: Vec<u64> = [i for i in 0..FIXED_KEYS.len if std.text.lower("fixed\n${FIXED_KEYS[i].0}\n${FIXED_KEYS[i].1}").contains(want)]
+    if fixed.len() > 0 {
+        section(mut v, "k-fixed", "Fixed", "These keep their keys.", t, { _ => () }, { mut v =>
+            for i in 0..fixed.len() { fact(mut v, "f$i", i == 0, FIXED_KEYS[fixed[i]].0, FIXED_KEYS[fixed[i]].1, t) }
+        })
+    }
+    if found.len() + fixed.len() > 0 { return }
+    v.col("none", ui.Box { h: .Hug, align: .Center, gap: SPACE_2, pad: ui.Insets.xy(0.0, SECTION_GAP) }) { mut v =>
+        v.text("t", "No shortcuts match", v.style(type_style(TEXT_UI, FACE, t.muted)))
+        v.text("q", "“${s.settings.filter.trim()}”", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+    }
+}
+
+priv fn App.draw_key_filter(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let typed = s.settings.filter.len() > 0
+    let field = v.style(ui.Style {
+        radius: RADIUS_MD, bg: .Some(t.bg), hover_bg: .Some(t.bg), border_w: 1.0, border: .Some(t.border), hover_border: .Some(t.border_hi)
+        pressed_border: .Some(t.focus_ring), caret_ink: .Some(t.text), color: .Some(if typed { t.text } else { t.subtle })
+        pad: ui.Insets { left: FILTER_ICON_PAD, right: CONTROL, top: 0.0, bottom: 0.0 }
+    })
+    v.stack("filter", ui.Box { w: .Fill, h: .Fixed(CONTROL) }) { mut v =>
+        v.field("input", "Filter shortcuts…", s.settings.filter, ui.FieldSpec { h: .Fixed(CONTROL), font: .Some(ui.Font.sized(TEXT_UI, FACE)), style: field }) { move text => .Ask(.Settings(.Keys(.Filter(move text)))) }
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+            glyph(mut v, "i", .Search, ICON_BUTTON, t.muted)
+            v.space()
+            if typed { mini_button(mut v, "x", .Close, t, .Ask(.Settings(.Keys(.Filter(""))))) }
+        }
+    }
+}
+
+const CHORD_W: f32 = 110.0
+
+priv fn App.key_row(s: App, mut v: ui.View<Msg>, ix: u64, first: bool) {
+    let t: view Theme = s.theme
+    let keys: view Keymap = s.prefs.keys
+    let listens = s.settings.listening == .Some(ix)
+    let chord = keys.label_at(ix)
+    card_row(mut v, "s$ix", first, t) { mut v =>
+        v.text("n", ACTIONS[ix].label, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        v.space()
+        let refused = listens && !s.settings.refusal.is_empty()
+        let note = if refused { s.settings.refusal.clone() }
+            else if listens { "Esc cancels, ⌫ removes the shortcut." }
+            else if !keys.is_changed(ix) { "" }
+            else if ACTIONS[ix].chords.is_empty() { "Shipped without one" }
+            else { "Shipped: ${shipped_label(ix)}" }
+        if !note.is_empty() { v.text("d", note, v.style(type_style(TEXT_SMALL, FACE, if refused { t.warning.text } else { t.subtle }))) }
+        if keys.is_changed(ix) && !listens { kit_button(mut v, "reset", "Reset", .Muted, .Small, true, t, .Ask(.Settings(.Keys(.Reset(ix))))) }
+        let word = if listens { "Press a key…" } else if chord.is_empty() { "Not bound" } else { chord }
+        let ink = if listens { t.accent.text } else if keys.label_at(ix).is_empty() { t.subtle } else { t.text }
+        let st = v.style(ui.Style {
+            radius: RADIUS_SM, bg: .Some(t.surface), hover_bg: .Some(t.surface_hi), border_w: 1.0, border: .Some(if listens { t.focus_ring } else { t.border })
+            font: ui.Font.sized(TEXT_SMALL, FACE_MEDIUM), text_align: .Some(.Center), color: .Some(ink), pad: ui.Insets.xy(10.0, 0.0)
+        })
+        v.button_box("chord", word, .Fixed(CHORD_W), .Fixed(24.0), st, .Ask(.Settings(.Keys(if listens { .Quiet } else { .Listen(ix) }))))
+    }
+}

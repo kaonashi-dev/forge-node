@@ -1,0 +1,42 @@
+namespace forge
+
+/// A picture offered as an icon, and the room around it.
+const CHOICE: f32 = 40.0
+const CHOICE_PAD: f32 = SPACE_2
+
+/// The images found in the project, under the field that takes an icon. A press puts one in the
+/// field; Apply sets it.
+pub fn App.draw_icon_choices(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x: view IconChoices = s.projects.choices
+    let faint = v.style(type_style(TEXT_XSMALL, FACE, t.subtle))
+    let said = match x.load {
+        .Idle => "The daemon is offline, so the project's images cannot be listed"
+        .Loading => "Looking for a favicon or app icon…"
+        .Failed => "Could not list the project: ${x.error}"
+        .Ready => if x.found.is_empty() { if x.cut { "No favicon or app icon in the part of the project that was listed; type the path of an image." } else { "No favicon or app icon found; type the path of an image." } } else { "" }
+    }
+    if !said.is_empty() { v.text_box("said", said, .Fill, .Hug, faint); return }
+    let reading = false
+    let shown: Vec<u64> = []
+    for i in 0..x.found.len() {
+        let .Some(p) = s.projects.pictures.get_view(x.found[i]) else { continue }
+        if p.load == .Loading && p.image.is_none() { reading = true } else if !p.image.is_none() { shown.push(i) }
+    }
+    if shown.is_empty() {
+        v.text_box("said", if reading { "Reading the project's icons…" } else { "None of the project's icons could be read; type the path of an image." }, .Fill, .Hug, faint)
+        return
+    }
+    v.text("from", if x.cut { "From the part of the project that was listed" } else { "From the project" }, faint)
+    v.row("choices", ui.Box { h: .Hug, gap: SPACE_4 }) { mut v =>
+        for i in shown {
+            let .Some(p) = s.projects.pictures.get_view(x.found[i]) else { continue }
+            let on = s.ask.text == x.found[i].path
+            let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover), border_w: 1.0, border: .Some(if on { t.focus_ring } else { t.border }) })
+            v.row_at("c", i, ui.Box { w: .Fixed(CHOICE), h: .Fixed(CHOICE), align: .Center, justify: .Center, style: st }) { mut v =>
+                v.image("i", p.fitted(CHOICE - CHOICE_PAD * 2.0), p.image)
+            }
+            v.on_click(.Ask(.Text(x.found[i].path.clone())))
+        }
+    }
+}

@@ -1,0 +1,156 @@
+namespace forge
+
+pub fn type_style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
+}
+
+@derive(Copy, Eq)
+pub enum ToneKind { Neutral, Accent, Success, Warning, Danger, Info, NeedsYou }
+
+pub fn Theme.tone(t: Theme, kind: ToneKind) -> Tone {
+    match kind {
+        .Neutral => Tone { solid: t.muted, text: t.muted, fg: t.bg, soft: t.surface_hi }
+        .Accent => t.accent
+        .Success => t.success
+        .Warning => t.warning
+        .Danger => t.danger
+        .Info => t.info
+        .NeedsYou => t.needs_you
+    }
+}
+
+/// Everything in it shows only while the pointer is over the nearest pressable ancestor.
+pub fn reveal(mut v: ui.View<Msg>, key: str, shown: bool, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { opacity: if shown { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap, style: st }) { mut v => body(mut v) }
+}
+
+/// A bar's action: 28 points with a 16 point glyph.
+pub fn glyph_button(mut v: ui.View<Msg>, key: str, g: Glyph, t: Theme, move msg: Msg) {
+    sized_button(mut v, key, g, CONTROL, RADIUS_MD, t, move msg)
+}
+
+pub const MINI: f32 = 20.0
+
+/// An action inside a row: 20 points with a 16 point glyph.
+pub fn mini_button(mut v: ui.View<Msg>, key: str, g: Glyph, t: Theme, move msg: Msg) {
+    sized_button(mut v, key, g, MINI, RADIUS_SM, t, move msg)
+}
+
+priv fn sized_button(mut v: ui.View<Msg>, key: str, g: Glyph, side: f32, radius: f32, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed) })
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v =>
+        glyph(mut v, "g", g, ICON_BUTTON, t.muted)
+    }
+    v.on_click(move msg)
+}
+
+/// A short status in a tone: caption type on the tone's wash.
+pub fn chip(mut v: ui.View<Msg>, key: str, label: str, kind: ToneKind, t: Theme) {
+    let tone = t.tone(kind)
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: .Some(tone.soft) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CHIP_H), align: .Center, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, tone.text)))
+    }
+}
+
+pub fn chip_width(mut v: ui.View<Msg>, label: str) -> f32 {
+    v.measure_text(label, ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)) + SPACE_3 * 2.0
+}
+
+pub fn dot(mut v: ui.View<Msg>, key: str, ink: ui.Color) {
+    v.rect(key, ui.Box { w: .Fixed(DOT), h: .Fixed(DOT), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink) }) })
+}
+
+/// A project's mark on a wash of its hue.
+pub fn avatar(mut v: ui.View<Msg>, key: str, hue: u64, mark: str, t: Theme) {
+    let ink = t.hues[hue % 9]
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: .Some(ui.Color.mix_srgb(t.rail, ink, t.hue_tint)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(t.rail, ink, 0.35)) })
+    v.row(key, ui.Box { w: .Fixed(AVATAR), h: .Fixed(AVATAR), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("m", mark, v.style(type_style(TEXT_SMALL, FACE_SEMIBOLD, ink)))
+    }
+}
+
+/// A section's title in caption type, its count, and room for one action at the end.
+pub fn section_header(mut v: ui.View<Msg>, key: str, title: str, count: Option<u64>, t: Theme, action: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed(CONTROL), align: .Center, gap: SPACE_3, pad: ui.Insets { left: SPACE_2, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text("t", title, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle)))
+        if count is .Some(n) { v.text("n", "${n}", v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+        v.space()
+        action(mut v)
+    }
+}
+
+/// An empty place: what is missing, why, and what fills it.
+pub fn empty_note(mut v: ui.View<Msg>, key: str, title: str, why: str, t: Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, align: .Center, pad: ui.Insets.all(SPACE_5) }) { mut v =>
+        v.text("t", title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        if why.len() > 0 { v.text_box("w", why, .Fill, .Hug, v.style(ui.Style { text_align: .Some(.Center), ..type_style(TEXT_XSMALL, FACE, t.subtle) })) }
+    }
+}
+
+/// How loudly a row's title reads.
+@derive(Copy, Eq)
+pub enum Emphasis { Strong, Plain, Quiet }
+
+/// One line of a list or tree. `width` is the row's own; `after` is what follows the title, in
+/// points, so the title can be cut to fit: the toolkit wraps text and never cuts it.
+@derive(Copy)
+pub struct RowSpec {
+    pub width: f32
+    pub height: f32 = ROW_H
+    pub emphasis: Emphasis = .Plain
+    pub selected: bool = false
+    pub before: f32 = 0.0
+    pub after: f32 = 0.0
+    /// The keyboard is on it.
+    pub ring: bool = false
+}
+
+const TITLE_MIN_W: f32 = 56.0
+
+pub fn list_row(mut v: ui.View<Msg>, key: str, spec: RowSpec, title: str, t: Theme, before: |mut ui.View<Msg>| -> (), after: |mut ui.View<Msg>| -> ()) {
+    let strong = spec.emphasis == .Strong || spec.selected
+    let ink = if spec.emphasis == .Strong { t.text } else if spec.selected { t.text_strong } else if spec.emphasis == .Plain { t.text } else { t.muted }
+    let face = if strong { FACE_MEDIUM } else { FACE }
+    let st = v.style(ui.Style {
+        radius: RADIUS_MD, bg: if spec.selected { .Some(t.surface) } else { .None }
+        hover_bg: .Some(if spec.selected { t.surface } else { t.hover })
+        border_w: if spec.ring { 1.0 } else { 0.0 }, border: .Some(t.focus_ring)
+    })
+    let gaps = SPACE_2 * 2.0 + (if spec.before > 0.0 { SPACE_4 } else { 0.0 }) + (if spec.after > 0.0 { SPACE_4 } else { 0.0 })
+    let room = std.f32.max(TITLE_MIN_W, spec.width - spec.before - spec.after - gaps)
+    v.row(key, ui.Box { w: .Fixed(spec.width), h: .Fixed(spec.height), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_2, 0.0), style: st }) { mut v =>
+        before(mut v)
+        v.row("title", ui.Box { w: .Fixed(room), h: .Hug, align: .Center }) { mut v =>
+            let cut = elide(mut v, title, ui.Font.sized(TEXT_UI, face), room)
+            v.text("t", cut, v.style(type_style(TEXT_UI, face, ink)))
+        }
+        after(mut v)
+    }
+}
+
+/// `text` cut with an ellipsis to `max` points; the toolkit wraps text and never cuts it.
+pub fn elide(mut v: ui.View<Msg>, text: str, font: ui.Font, max: f32) -> str {
+    let full = v.measure_text(text, font)
+    if full <= max { return text.clone() }
+    let keep = (text.len().to_f32() * max / full).to_u64()
+    while keep > 0 {
+        let cut: view str = text[0..text.floor_char_boundary(keep)]
+        let shorter = "${cut.trim_end()}…"
+        if v.measure_text(shorter, font) <= max { return shorter }
+        keep = keep.saturating_sub(std.num.max(keep / 12, 1))
+    }
+    "…"
+}
+
+pub fn text_button(mut v: ui.View<Msg>, key: str, label: str, t: Theme, primary: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 8.0, corners: .Squircle, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(12.5, FACE_MEDIUM)
+        bg: .Some(if primary { t.accent.solid } else { t.surface })
+        hover_bg: .Some(if primary { t.accent_hover } else { t.hover })
+        color: .Some(if primary { t.accent.fg } else { t.text })
+        border_w: if primary { 0.0 } else { 1.0 }, border: .Some(t.border)
+    })
+    v.button_styled(key, label, st, move msg)
+}

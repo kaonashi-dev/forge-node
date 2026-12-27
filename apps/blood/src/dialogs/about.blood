@@ -1,0 +1,19 @@
+namespace forge
+
+pub fn App.draw_about(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    s.modal(mut v, "About Forge Node", PROMPT_W, false) { mut v =>
+        modal_body(mut v, SPACE_4) { mut v =>
+            let plain = v.style(type_style(TEXT_SMALL, FACE, t.text))
+            let quiet = v.style(type_style(TEXT_SMALL, FACE, t.muted))
+            v.text_box("what", "A terminal workbench for coding agents.", .Fill, .Hug, plain)
+            v.text("client", "Client $CLIENT_VERSION", quiet)
+            v.text("daemon", if s.daemon_version.is_empty() { "No daemon connected" } else { "Daemon ${s.daemon_version}" }, quiet)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            kit_button(mut v, "go", "Close", .Ghost, .Regular, true, t, .Dialog(.None))
+            wrap_tab(mut v)
+        }
+    }
+}

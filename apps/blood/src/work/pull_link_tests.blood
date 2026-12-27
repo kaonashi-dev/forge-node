@@ -1,0 +1,94 @@
+namespace forge
+
+priv fn refused(link: str) -> str { match move parse_pull_link(link) { .Ok(_) => "", .Err(why) => why } }
+
+test "a link names its pull request, whatever tab or query follows" {
+    let want = PullRef { host: "github.com", repository: "Acme/Atlas", number: 42 }
+    for link in ["https://GitHub.com/Acme/Atlas/pull/42", " https://github.com/Acme/Atlas/pull/42/ ", "https://github.com/Acme/Atlas/pull/42/files?w=1", "https://github.com/Acme/Atlas/pull/42#issuecomment-1"] {
+        let .Ok(at) = parse_pull_link(link) else { assert false; return }
+        assert at == want
+    }
+}
+
+test "a link that is something else says what is wrong with it" {
+    assert refused("") == LINK_SHAPE
+    assert refused("github.com/acme/atlas/pull/42").contains("start with https://")
+    assert refused("https://github.com/acme/atlas/pull/").contains("number after /pull/")
+    assert refused("https://github.com/acme/atlas/pull/0").contains("number after /pull/")
+    assert refused("https://github.com/acme/atlas/issues/4") == LINK_SHAPE
+    assert refused("https://me@github.com/acme/atlas/pull/4") == LINK_SHAPE
+    assert refused("https://github.com/acme/atlas/pull/4/files/more") == LINK_SHAPE
+}
+
+/// A window with one pull request listed.
+priv fn with_pull() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.workspace = W_MAIN
+    s.store.pulls_at = NOON
+    s.store.pulls = [PullRequest { project: W_ATLAS, host: "github.com", repository: "acme/atlas", number: 42, title: "Keep the total", author: "kim", base: "main", head: "total" }]
+    s
+}
+
+priv fn link_val(more: Vec<(str, Val)>) -> Val {
+    let pairs: Vec<(str, Val)> = [("host", .Text("github.com")), ("repository", .Text("Acme/Atlas")), ("number", .Num(42))]
+    for (key, val) in more { pairs.push((key.clone(), val.clone())) }
+    .Map(move pairs)
+}
+
+test "a listed pull request opens at once and an unlisted one is read first" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.OpenLink, mut c)
+    s.ask_update(.Text("https://github.com/ACME/atlas/pull/42"), mut c)
+    s.ask_update(.Submit, mut c)
+    assert s.dialog == .None && s.center == .Pull && s.outbox.is_empty()
+
+    let s = with_pull()
+    let listed = s.store.pulls[0].clone()
+    s.store.pulls.clear()
+    s.work_update(.OpenLink, mut c)
+    s.ask_update(.Text("https://github.com/acme/atlas/pull/42"), mut c)
+    s.ask_update(.Submit, mut c)
+    assert s.dialog == .PullLink
+    let .FetchPull { pull } = s.outbox[0] else { assert false; return }
+    let sent = Req.FetchPull { pull: pull.clone() }
+    let ack = doc(.Nil)?
+    s.on_reply(sent, ack, "Ack", ack.root())
+    assert s.dialog == .PullLink && s.ask.waiting is .Some(_)
+    s.store.pulls.push(move listed)
+    let d = doc(link_val([]))?
+    s.pull_fetched(d, d.root())
+    assert s.dialog == .None && s.center == .Pull
+}
+
+test "a pull request GitHub refuses leaves the dialog open with its words" {
+    let s = with_pull()
+    s.store.pulls.clear()
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.OpenLink, mut c)
+    s.ask_update(.Text("https://github.com/acme/atlas/pull/42"), mut c)
+    s.ask_update(.Submit, mut c)
+    let d = doc(link_val([("error", .Text("it is already merged"))]))?
+    s.pull_fetched(d, d.root())
+    assert s.dialog == .PullLink && s.ask.waiting is .None && s.ask.error == "it is already merged"
+}
+
+test "an answer nobody waits for opens nothing" {
+    let s = with_pull()
+    let d = doc(link_val([]))?
+    s.pull_fetched(d, d.root())
+    assert s.center != .Pull
+}
+
+test "the palette offers a pasted link first" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.Palette), mut c)
+    s.ask_update(.Query("https://github.com/acme/atlas/pull/42"), mut c)
+    assert s.ask.rows[0].label == "Open Pull Request acme/atlas#42"
+    assert s.outbox.is_empty()
+    s.ask_update(.Submit, mut c)
+    assert s.center == .Pull && s.dialog == .None
+}

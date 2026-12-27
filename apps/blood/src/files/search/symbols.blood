@@ -1,0 +1,52 @@
+namespace forge
+
+// The palette's `#` scope: declarations by name.
+
+const SYMBOLS_MAX: u64 = 50
+
+pub fn App.search_symbols(mut s: App, move text: str) {
+    s.ask.files_more = false
+    s.ask.files_load = .Idle
+    if s.workspace.is_none() || !is_symbol(text) { return }
+    s.ask.files_load = .Loading
+    s.send(.Search { workspace: s.workspace, query: move text, kind: "Definition", limit: SYMBOLS_MAX })
+}
+
+/// Each row reads as its declaration, with the place beside it.
+pub fn App.symbol_entries(s: App) -> Vec<Entry> {
+    [Entry { act: .Symbol(p.clone()), mark: .Code, label: p.text.trim(), note: "${p.path}:${p.line + 1}" } for p in s.ask.symbols]
+}
+
+/// What the empty list says.
+pub fn App.symbols_say(s: App) -> str {
+    let text = s.palette_text()
+    if text.is_empty() { return "Type a symbol name." }
+    if !is_symbol(text) { return "A symbol is letters, digits, _ or $$." }
+    match s.ask.files_load { .Loading => "Searching declarations…", .Failed => "The search failed.", _ => "No declaration found." }
+}
+
+priv fn App.asks_symbol(s: App, workspace: Id, query: str) -> bool {
+    s.dialog == .Palette && s.palette_scope() == .Symbols && s.ask.files_load == .Loading && workspace == s.workspace && query == s.palette_text()
+}
+
+/// The palette and the editor ask the same question, and each knows its own.
+pub fn App.places_reply(mut s: App, workspace: Id, query: str, d: msgpack.Doc, body: msgpack.Node) {
+    let places = read_places(d, body)
+    let partial = get_bool(d, body, "truncated")
+    if s.asks_symbol(workspace, query) {
+        s.ask.symbols = places.clone()
+        s.ask.files_more = partial
+        s.ask.files_load = .Ready
+        s.rebuild_palette()
+    }
+    s.lookup_answered(workspace, query, move places, partial)
+}
+
+pub fn App.places_failed(mut s: App, workspace: Id, query: str, message: str) {
+    if s.asks_symbol(workspace, query) {
+        s.ask.files_load = .Failed
+        s.ask.error = "Declaration search failed: $message"
+        s.rebuild_palette()
+    }
+    s.lookup_failed(workspace, query, message)
+}

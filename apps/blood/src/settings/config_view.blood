@@ -1,0 +1,163 @@
+namespace forge
+
+const CONFIG_NUMBER_W: f32 = 110.0
+const CONFIG_TEXT_W: f32 = 240.0
+
+/// The settings whose own name says too little.
+const CONFIG_NAMES: [(str, str); 14] = [
+    ("sessions.term", "Terminal type (TERM)")
+    ("sessions.terminfo_dir", "Terminfo directory")
+    ("sessions.persist_history", "Keep session history")
+    ("sessions.idle_stop_attached", "Stop idle sessions even when open")
+    ("sessions.idle_include_shells", "Apply idle rules to shells")
+    ("sessions.idle_warn_after_secs", "Warn after inactivity (seconds)")
+    ("sessions.idle_stop_after_secs", "Stop after inactivity (seconds)")
+    ("sessions.long_running_warn_after_secs", "Warn after session age (seconds)")
+    ("github.include_all_repos", "Include all repositories")
+    ("github.refresh_secs", "Refresh pull requests (seconds)")
+    ("review.kb_enabled", "Use the knowledge base")
+    ("review.cross_repo_enabled", "Cross-repository reviews")
+    ("orchestration.mcp", "Enable MCP tools")
+    ("definitions.scip", "SCIP indexes")
+]
+
+const CONFIG_HINTS: [(str, str); 11] = [
+    ("sessions.shell", "Leave blank to use your default shell.")
+    ("sessions.login_shell", "Load your login profile when starting a shell.")
+    ("sessions.persist_history", "Keep session entries across daemon restarts.")
+    ("sessions.idle_stop_after_secs", "0 keeps idle sessions running.")
+    ("sessions.idle_warn_after_secs", "0 turns off this warning.")
+    ("sessions.long_running_warn_after_secs", "0 turns off this warning.")
+    ("commit_message.model", "Empty: Claude Haiku 5.5, or the model OpenCode last used, at low effort.")
+    ("github.refresh_secs", "0 turns off automatic refresh.")
+    ("github.include_all_repos", "Include your pull requests outside Forge projects.")
+    ("lsp.enabled", "Language servers may run project build scripts.")
+    ("editor.surface", "Use dom for the integrated editor or cells for the terminal interface.")
+]
+
+pub fn config_label(key: str) -> str {
+    for (k, name) in CONFIG_NAMES { if k == key { return name.clone() } }
+    let from = (try key.find(".")).ok() ?? 0
+    let words = key[from + 1..key.len()].clone().replace("_", " ").replace(" secs", " (seconds)").replace(" ms", " (ms)")
+    "${words[0..1].upper()}${words[1..words.len()]}"
+}
+
+priv fn config_hint(key: str) -> str {
+    for (k, why) in CONFIG_HINTS { if k == key { return why.clone() } }
+    ""
+}
+
+/// The few values a setting can have, or none when it takes any.
+pub fn App.config_choices(s: App, key: str) -> Vec<str> {
+    match key {
+        "daemon.log_level" => ["trace", "debug", "info", "warn", "error"]
+        "editor.surface" => ["dom", "cells"]
+        "orchestration.cross_profile" => ["off", "read", "full"]
+        "orchestration.agent_may_integrate" => ["none", "pr", "merge"]
+        "review.reviewers" => ["1", "2", "3", "4", "5", "6", "7", "8"]
+        "review.provider" => [p.id.clone() for p in s.store.providers if p.reviews]
+        "commit_message.provider" => [p.id.clone() for p in s.store.providers if p.drafts]
+        _ => []
+    }
+}
+
+priv fn config_msg(move m: ConfigMsg) -> Msg { .Ask(.Settings(.Form(move m))) }
+
+/// What stays put over the scrolling page: the sections, and the buttons for what was changed.
+pub fn App.config_bar(s: App, mut v: ui.View<Msg>, wide: f32) {
+    let t: view Theme = s.theme
+    let form = s.settings.form
+    if form.path.is_empty() || s.settings.toml.is_empty() { return }
+    let sections = form.sections()
+    let now = form.showing()
+    let labels: Vec<str> = []
+    for name in sections { let n = form.edits_in(name); labels.push(if n > 0 { "$name ($n)" } else { name.clone() }) }
+    v.row("bar", ui.Box { w: .Fixed(wide), h: .Hug, align: .Start, gap: SPACE_6, pad: ui.Insets { left: 0.0, right: 0.0, top: SPACE_5, bottom: 0.0 } }) { mut v =>
+        v.col("sections", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            choice_chips(mut v, "which", labels, sections.find_index({ x => x == now }), wide - 210.0, t, { i => config_msg(.Section(sections[i].clone())) })
+        }
+        let dirty = form.dirty()
+        let busy = form.saving || s.settings.reloading
+        if dirty > 0 { kit_button(mut v, "discard", "Discard", .Ghost, .Small, !busy, t, config_msg(.Discard)) }
+        kit_button(mut v, "save", if form.saving { "Saving…" } else if dirty > 0 { "Save changes ($dirty)" } else { "Save changes" }, .Contrast, .Small, dirty > 0 && !busy && s.link == .Up, t, config_msg(.Save))
+    }
+}
+
+pub fn App.page_config(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let form = s.settings.form
+    if s.settings.toml.is_empty() {
+        let failed = !s.settings.config_error.is_empty()
+        let word = if failed { s.settings.config_error.clone() } else if s.link == .Up { "Reading the configuration…" } else { "unavailable until the daemon answers" }
+        v.text_box("none", word, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, if failed { t.warning.text } else { t.subtle })))
+        return
+    }
+    let mono = type_style(TEXT_XSMALL, ui.FACE_MONO, t.muted)
+    section(mut v, "file", "config.toml", "", t, { mut v =>
+        kit_button(mut v, "reload", if s.settings.reloading { "Reloading…" } else { "Reload" }, .Outline, .Small, !s.settings.reloading && !form.saving && form.dirty() == 0 && s.link == .Up, t, .Ask(.Settings(.Reload)))
+    }, { mut v =>
+        card_row(mut v, "path", true, t) { mut v =>
+            v.row("p", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("p", elide_head(mut v, s.settings.config_path, mono.font, s.column_w() - CARD_PAD * 2.0 - SHOW_W * 2.0), v.style(mono)) }
+            reveal_button(mut v, "show", "Show in Finder", folder_of(s.settings.config_path), t)
+            kit_button(mut v, "open", "Open in editor", .Outline, .Small, true, t, config_msg(.Edit))
+        }
+    })
+    if !form.wrong.is_empty() { v.text_box("wrong", form.wrong, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.warning.text))) }
+    let now = form.showing()
+    if now == RUNNING_SECTION {
+        section(mut v, "effective", RUNNING_SECTION, "Values in use by the daemon, including defaults.", t, { _ => () }, { mut v =>
+            card_row(mut v, "toml", true, t) { mut v => v.text_box("t", s.settings.toml, .Fill, .Hug, v.style(mono)) }
+        })
+        return
+    }
+    section(mut v, "fields-$now", now, "", t, { _ => () }, { mut v =>
+        let first = true
+        for f in form.fields {
+            if config_section(f.key) != now { continue }
+            s.config_row(mut v, f, first)
+            first = false
+        }
+    })
+    if now == "Pull requests" && !s.settings.pull_prompt.is_empty() {
+        section(mut v, "prompt", "Active pull request prompt", "Open PR uses the built-in prompt when the system prompt is empty.", t, { _ => () }, { mut v =>
+            card_row(mut v, "text", true, t) { mut v => v.text_box("t", s.settings.pull_prompt, .Fill, .Hug, v.style(mono)) }
+        })
+    }
+}
+
+priv fn App.config_row(s: App, mut v: ui.View<Msg>, f: ConfigField, first: bool) {
+    let t: view Theme = s.theme
+    let form = s.settings.form
+    let label = config_label(f.key)
+    let hint = if form.edited(f.key) { "Unsaved change" } else if f.pending { "Saved on disk. Reload or restart to apply." } else { config_hint(f.key) }
+    if f.long() {
+        let .Some(ix) = form.areas.find_index({ x => x.key == f.key }) else { return }
+        card_row(mut v, f.key, first, t) { mut v =>
+            v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+                v.text("n", label, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                if !hint.is_empty() { v.text_box("d", hint, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+                let area = form.areas[ix].area
+                let key = f.key.clone()
+                draw_area(mut v, "area", area, "", area.rows.to_f32() * AREA_LINE_H + AREA_PAD * 2.0, t, { move m => config_msg(.Area(key.clone(), move m)) })
+            }
+        }
+        return
+    }
+    let now = form.shown(f)
+    let choices = s.config_choices(f.key)
+    // A value from the file that this list does not know stays on show.
+    if !choices.is_empty() && !choices.contains(now) { choices.push(now.clone()) }
+    setting(mut v, f.key, first, label, hint, t) { mut v =>
+        if !choices.is_empty() {
+            segments(mut v, t) { mut v => for x in choices { segment(mut v, x, if x.is_empty() { "none" } else { x }, x == now, t, config_msg(.Set { key: f.key.clone(), text: x.clone() })) } }
+        } else if f.kind == .Bool {
+            plain_switch(mut v, now == "true", t, config_msg(.Set { key: f.key.clone(), text: if now == "true" { "false" } else { "true" } }))
+        } else {
+            v.row("e", ui.Box { w: .Fixed(if f.kind == .Whole { CONFIG_NUMBER_W } else { CONFIG_TEXT_W }), h: .Hug }) { mut v =>
+                let key = f.key.clone()
+                entry(mut v, "input", "", now, t) { move text => config_msg(.Set { key: key.clone(), text: move text }) }
+                v.on_key(.Enter, ui.Mods {}, config_msg(.Save))
+            }
+        }
+    }
+}

@@ -1,0 +1,122 @@
+namespace forge
+
+priv fn chord(text: str) -> Chord { match Chord.parse(text) { .Some(c) => c, .None => Chord { key: .Hotkey { id: 0 } } } }
+
+priv fn ix_of(action: Action) -> u64 {
+    for i in 0..ACTIONS.len { if ACTIONS[i].action == action { return i } }
+    ACTIONS.len
+}
+
+priv fn keys_step(mut s: App, move msg: KeysMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.keys_update(move msg, mut c)
+}
+
+test "a stored chord reads in every spelling and is written in one" {
+    let cases = [
+        ("cmd-shift-t", "mod+shift+t"), ("Mod + K", "mod+k"), ("mod++", "mod+plus"), ("ctrl+-", "ctrl+-"), ("option+Return", "alt+enter")
+        ("mod+,", "mod+comma"), ("super+f5", "mod+f5"), ("mod+{", "mod+shift+["), ("shift+alt+ctrl+cmd+arrowleft", "mod+ctrl+alt+shift+left"),
+    ]
+    for (from, to) in cases { assert chord(from).text() == to; assert chord(to) == chord(from) }
+    for bad in ["", "mod+", "hyper+k", "mod+kk", "mod+f13"] { assert Chord.parse(bad) is .None }
+}
+
+test "a chord is shown as a Mac menu shows it" {
+    assert chord("mod+shift+a").label() == "⇧⌘A"
+    assert chord("mod+ctrl+alt+shift+left").label() == "⌃⌥⇧⌘←"
+    assert chord("ctrl+tab").label() == "⌃⇥"
+    assert chord("mod+comma").label() == "⌘,"
+}
+
+test "every shipped chord is one the client can read, and none clash" {
+    for i in 0..ACTIONS.len {
+        for word in ACTIONS[i].chords.split(" ") { assert word.is_empty() || Chord.parse(word) is .Some(_) }
+    }
+    assert Keymap.read("").clashes.is_empty()
+}
+
+test "a person's chord wins over a shipped one and the clash is told" {
+    let k = Keymap.read("")
+    k.set(ix_of(.NewTerminal), .Some(chord("mod+k")))
+    assert k.window_action(chord("mod+k")) == .Some(.NewTerminal)
+    assert k.window_action(chord("mod+t")) is .None
+    assert k.label(.NewTerminal) == "⌘K"
+    assert k.clashes.len() == 1 && k.clashes[0].rows == [ix_of(.NewTerminal), ix_of(.Palette)]
+    k.reset(ix_of(.NewTerminal))
+    assert k.clashes.is_empty() && k.label(.NewTerminal) == "⌘T"
+}
+
+test "an editor chord may reuse the window's" {
+    let k = Keymap.read("")
+    k.set(ix_of(.FindNext), .Some(chord("mod+k")))
+    assert k.clashes.is_empty()
+}
+
+test "moving an action takes every chord it shipped with" {
+    let k = Keymap.read("")
+    k.set(ix_of(.OpenFile), .Some(chord("mod+j")))
+    assert k.window_action(chord("mod+p")) is .None && k.window_action(chord("mod+o")) is .None
+}
+
+test "the stored form is the Rust client's, and its other rows survive" {
+    let k = Keymap.read("[{\"action\":\"editor_toggle_comment\",\"context\":\"Editor\",\"chord\":\"mod+j\",\"argument\":null},{\"action\":\"new_terminal\",\"context\":\"Global\",\"chord\":\"not a chord\",\"argument\":null}]")
+    k.set(ix_of(.PickTab(2)), .Some(chord("ctrl+3")))
+    k.set(ix_of(.ToggleSidebar), .None)
+    assert k.json() == "[{\"action\":\"editor_toggle_comment\",\"context\":\"Editor\",\"chord\":\"mod+j\",\"argument\":null},{\"action\":\"focus_session\",\"context\":\"Sessions\",\"chord\":\"ctrl+3\",\"argument\":3},{\"action\":\"toggle_sidebar\",\"context\":\"Sidebar\",\"chord\":null,\"argument\":null}]"
+    let again = Keymap.read(k.json())
+    assert again.label(.PickTab(2)) == "⌃3" && again.label(.ToggleSidebar).is_empty() && again.label(.NewTerminal) == "⌘T"
+}
+
+test "recording saves a chord, refuses a bare key and stops on escape" {
+    let s = App.new()
+    let ix = ix_of(.NewAgent)
+    keys_step(mut s, .Listen(ix))
+    keys_step(mut s, .Heard(chord("j")))
+    assert s.settings.listening == .Some(ix) && s.settings.refusal == "Add ⌘, ⌃ or ⌥."
+    keys_step(mut s, .Heard(chord("escape")))
+    assert s.settings.listening is .None && !s.prefs.keys.is_changed(ix)
+    keys_step(mut s, .Listen(ix))
+    keys_step(mut s, .Heard(chord("mod+j")))
+    assert s.prefs.keys.label(.NewAgent) == "⌘J" && s.store.app_value(KEYMAP_KEY) == s.prefs.keys.json()
+    keys_step(mut s, .Listen(ix))
+    keys_step(mut s, .Heard(chord("backspace")))
+    assert s.prefs.keys.label(.NewAgent).is_empty()
+    keys_step(mut s, .Reset(ix))
+    assert s.prefs.keys.label(.NewAgent) == "⇧⌘A"
+}
+
+priv fn palette_key(s: App) -> str {
+    for x in s.bar_items() { if x.tag == Action.Palette.id() { return "${x.key} ${x.mods.ctrl}" } }
+    ""
+}
+
+test "the menu bar has a rebound chord, and none while one is recorded" {
+    let s = App.new()
+    s.prefs.keys.set(ix_of(.Palette), .Some(chord("ctrl+tab")))
+    assert palette_key(s) == "tab true"
+    s.settings.listening = .Some(0)
+    assert palette_key(s) == " false"
+}
+
+test "a rebound chord works, and the old one does not" {
+    let x = Screen.new()
+    x.tell(.Ask(.Settings(.Keys(.Listen(ix_of(.ToggleSidebar))))))
+    x.tell(.Ask(.Settings(.Keys(.Heard(chord("ctrl+b"))))))
+    let was = x.app.sidebar
+    x.input(.Key { key: .Char { ch: 'b' }, mods: CMD })
+    assert x.app.sidebar == was
+    x.input(.Key { key: .Char { ch: 'b' }, mods: ui.Mods { ctrl: true } })
+    assert x.app.sidebar != was
+}
+
+test "a control chord the window took is not typed into the terminal, and another one is" {
+    let x = Screen.new()
+    x.tell(.Ask(.Settings(.Keys(.Listen(ix_of(.ToggleSidebar))))))
+    x.tell(.Ask(.Settings(.Keys(.Heard(chord("ctrl+b"))))))
+    x.input(.Focus { id: pane_node(false) })
+    x.app.outbox.clear()
+    x.input(.Key { key: .Char { ch: 'b' }, mods: ui.Mods { ctrl: true } })
+    assert x.sent_text() == ""
+    x.input(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { ctrl: true } })
+    assert x.sent_text() == "\x01"
+}

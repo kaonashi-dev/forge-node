@@ -1,0 +1,69 @@
+namespace forge
+
+const IGNORED_ROW_H: f32 = 48.0
+
+/// A change sends all of a project's rules: the daemon keeps only whole sets.
+priv fn App.rules_of(s: App, project: Id) -> Vec<IgnoreRule> { [r.clone() for r in s.store.ignores if r.project == project] }
+
+pub fn App.ignore_folder(mut s: App, workspace: Id) {
+    let .Some(ix) = s.store.workspace_ix(workspace) else { return }
+    let project = s.store.workspaces[ix].project
+    let path = folder_of(s.store.workspaces[ix].path)
+    if path.is_empty() { return }
+    let rules = s.rules_of(project)
+    rules.retain { r => r.path != path }
+    rules.push(IgnoreRule { project, path: move path, scope: .Subtree })
+    s.send(.SetWorktreeIgnores { project, rules: move rules })
+}
+
+pub fn App.open_ignored(mut s: App, project: Id, mut c: ui.Cmds<Msg>) {
+    update(mut s, .Dialog(.IgnoredWorktrees), mut c)
+    s.ask.project = project
+    s.list_ignored()
+}
+
+pub fn App.list_ignored(mut s: App) {
+    s.ask.tops = even_tops(s.rules_of(s.ask.project).len(), IGNORED_ROW_H)
+    s.ask.scroll = std.num.clamp(s.ask.scroll, 0.0, std.f32.max(height_of(s.ask.tops) - s.list_room(), 0.0))
+}
+
+pub fn App.stop_ignoring(mut s: App, ix: u64) {
+    let project = s.ask.project
+    let rules = s.rules_of(project)
+    if ix >= rules.len() { return }
+    let _ = (try rules.remove(ix)).ok()
+    s.submit_request(.SetWorktreeIgnores { project, rules: move rules })
+}
+
+pub fn App.draw_ignored(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let name = match s.store.project_ix(s.ask.project) { .Some(ix) => s.store.projects[ix].name.clone(), .None => "" }
+    let rules = s.rules_of(s.ask.project)
+    s.modal(mut v, "Ignored worktrees · $name", STANDARD_W, false) { mut v =>
+        modal_body(mut v, SPACE_5) { mut v =>
+            let why = if rules.is_empty() { "Forge Node adopts every worktree this repository lists, wherever it lives." }
+                else { "Forge Node never adopts a worktree at these paths. Nothing on disk was changed, so stopping here lets the next scan find them again." }
+            v.text_box("why", why, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+            if !rules.is_empty() { s.modal_list(mut v, s.list_room()) { mut v, i => s.ignored_row(mut v, i, rules[i]) } }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            kit_button(mut v, "go", "Done", .Contrast, .Regular, true, t, .Dialog(.None))
+            wrap_tab(mut v)
+        }
+    }
+}
+
+priv fn App.ignored_row(s: App, mut v: ui.View<Msg>, ix: u64, r: IgnoreRule) {
+    let t: view Theme = s.theme
+    let room = std.f32.min(STANDARD_W, s.win_w - 32.0) - 32.0 - 120.0
+    v.row_at("rule", ix, ui.Box { w: .Fill, h: .Fixed(IGNORED_ROW_H), align: .Center, gap: SPACE_5 }) { mut v =>
+        v.col("what", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+            let mono = ui.Font.sized(TEXT_XSMALL, ui.FACE_MONO)
+            v.text("path", elide_head(mut v, r.path, mono, room), v.style(ui.Style { font: mono, color: .Some(t.text) }))
+            v.text("scope", if r.scope == .Subtree { "This folder and every worktree under it" } else { "This worktree only" }, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        }
+        kit_button(mut v, "stop", "Stop ignoring", .Outline, .Small, s.ask.waiting is .None, t, .Projects(.StopIgnoring(ix)))
+    }
+}

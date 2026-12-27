@@ -1,0 +1,342 @@
+namespace forge
+
+pub const CARETS_MAX: u64 = 64
+
+/// A caret and the fixed end of its selection; the same place when nothing is selected.
+@derive(Copy, Eq, Show)
+pub struct CodeCursor {
+    pub at: CodePos
+    pub anchor: CodePos
+    /// The column Up and Down aim for, in cells.
+    pub goal: Option<u64> = .None
+}
+
+pub fn CodeCursor.caret(at: CodePos) -> CodeCursor { CodeCursor { at, anchor: at } }
+
+pub fn CodeCursor.range(c: CodeCursor) -> (CodePos, CodePos) { if c.at.before(c.anchor) { (c.at, c.anchor) } else { (c.anchor, c.at) } }
+
+pub fn CodeCursor.selects(c: CodeCursor) -> bool { c.at != c.anchor }
+
+/// The caret taken to `to`; `extend` leaves the selection's other end where it is.
+pub fn CodeCursor.moved(c: CodeCursor, to: CodePos, extend: bool) -> CodeCursor { CodeCursor { at: to, anchor: if extend { c.anchor } else { to } } }
+
+/// One cursor over both, facing the way this one does.
+priv fn CodeCursor.over(c: CodeCursor, other: CodeCursor) -> CodeCursor {
+    let (a, b) = c.range()
+    let (x, y) = other.range()
+    let from = if x.before(a) { x } else { a }
+    let to = if b.before(y) { y } else { b }
+    let back = if c.selects() { c.at.before(c.anchor) } else { other.at.before(other.anchor) }
+    if back { CodeCursor { at: from, anchor: to } } else { CodeCursor { at: to, anchor: from } }
+}
+
+/// Every caret in the order of the text, and which one the view follows.
+@derive(Eq, Show)
+pub struct CodeCursors { pub list: Vec<CodeCursor>, pub main: u64 = 0 }
+
+pub fn CodeCursors.one(at: CodePos) -> CodeCursors { CodeCursors { list: [CodeCursor.caret(at)] } }
+
+/// Puts them in order, makes one of those that touch, and keeps the `CARETS_MAX` nearest the main one.
+priv fn CodeCursors.settle(mut x: CodeCursors) {
+    if x.list.len() == 1 { x.main = 0; return }
+    let main = x.list[x.main]
+    x.list.sort_by { a, b => code_order(a.range().0, b.range().0) }
+    let out: Vec<CodeCursor> = Vec.with_capacity(x.list.len())
+    let at: u64 = 0
+    let held = false
+    for c in x.list {
+        let is_main = !held && c == main
+        let n = out.len()
+        if n > 0 && !out[n - 1].range().1.before(c.range().0) {
+            let last = out[n - 1]
+            out[n - 1] = if is_main || !(held && at == n - 1) { c.over(last) } else { last.over(c) }
+        } else { out.push(c) }
+        if is_main { held = true; at = out.len() - 1 }
+    }
+    let end = std.num.min(std.num.max(at + CARETS_MAX / 2, CARETS_MAX), out.len())
+    let first = end.saturating_sub(CARETS_MAX)
+    out.truncate(end)
+    out.drop_front(first)
+    x.list = move out
+    x.main = at - first
+}
+
+priv fn code_order(a: CodePos, b: CodePos) -> std.Ordering { if a.line != b.line { a.line.cmp(b.line) } else { a.col.cmp(b.col) } }
+
+pub fn TextBuf.cursors(b: TextBuf) -> CodeCursors {
+    let own = CodeCursor { at: b.caret, anchor: b.anchor, goal: b.goal }
+    let list: Vec<CodeCursor> = Vec.with_capacity(b.others.len() + 1)
+    let main: u64 = 0
+    for c in b.others { if c.at.before(own.at) { main += 1 } }
+    for i in 0..b.others.len() {
+        if i == main { list.push(own) }
+        list.push(b.others[i])
+    }
+    if main == b.others.len() { list.push(own) }
+    CodeCursors { list: move list, main }
+}
+
+pub fn TextBuf.set_cursors(mut b: TextBuf, move to: CodeCursors) {
+    to.settle()
+    let own = to.list[to.main]
+    b.caret = own.at
+    b.anchor = own.anchor
+    b.goal = own.goal
+    b.others.clear()
+    for i in 0..to.list.len() { if i != to.main { b.others.push(to.list[i]) } }
+}
+
+/// The same for carets a person moved: what is typed next is a new undo step.
+priv fn TextBuf.move_to(mut b: TextBuf, move to: CodeCursors) {
+    b.set_cursors(move to)
+    b.typing = .None
+}
+
+pub fn TextBuf.carets(b: TextBuf) -> u64 { b.others.len() + 1 }
+
+/// Leaves only the main caret, and says whether there were others.
+pub fn TextBuf.keep_one(mut b: TextBuf) -> bool {
+    let many = !b.others.is_empty()
+    b.others.clear()
+    b.typing = .None
+    many
+}
+
+pub fn TextBuf.selection(b: TextBuf) -> (CodePos, CodePos) { if b.caret.before(b.anchor) { (b.caret, b.anchor) } else { (b.anchor, b.caret) } }
+
+pub fn TextBuf.has_selection(b: TextBuf) -> bool { b.caret != b.anchor || b.others.any({ c => c.selects() }) }
+
+/// What is selected, one selection a line when there are several.
+pub fn TextBuf.selected(b: TextBuf) -> str {
+    let out = ""
+    let first = true
+    for c in b.cursors().list {
+        if !c.selects() { continue }
+        if !first { out.push("\n") }
+        first = false
+        let (from, to) = c.range()
+        out.push(b.text_between(from, to))
+    }
+    out
+}
+
+/// Characters selected, a line break counting as one.
+pub fn TextBuf.selected_count(b: TextBuf) -> u64 {
+    if !b.has_selection() { return 0 }
+    let n: u64 = 0
+    for c in b.cursors().list {
+        let (from, to) = c.range()
+        n += to.line - from.line
+        for line in from.line..=to.line {
+            let raw: [u8] = b.rows[line].text
+            for i in (if line == from.line { from.col } else { 0 })..(if line == to.line { to.col } else { raw.len }) { if raw[i] & 0xC0 != 0x80 { n += 1 } }
+        }
+    }
+    n
+}
+
+// ---- Moving
+
+/// Makes `to` the only caret; `extend` leaves the main selection's other end where it is.
+pub fn TextBuf.place(mut b: TextBuf, to: CodePos, extend: bool) {
+    b.caret = b.clamp(to)
+    if !extend { b.anchor = b.caret }
+    b.goal = .None
+    b.others.clear()
+    b.typing = .None
+}
+
+/// Selects `from..to` with one caret, at its end.
+pub fn TextBuf.select(mut b: TextBuf, from: CodePos, to: CodePos) {
+    b.place(from, false)
+    b.place(to, true)
+}
+
+pub fn TextBuf.stepped(b: TextBuf, from: CodePos, right: bool, unit: ui.CaretUnit) -> CodePos {
+    let text: view str = b.rows[from.line].text
+    if unit is .Line {
+        let blank = code_blank(text)
+        if !right { return CodePos { line: from.line, col: if from.col == blank { 0 } else { blank } } }
+        return CodePos { line: from.line, col: text.len() }
+    }
+    if right && from.col == text.len() {
+        return if from.line + 1 < b.rows.len() { CodePos { line: from.line + 1, col: 0 } } else { from }
+    }
+    if !right && from.col == 0 {
+        return if from.line > 0 { CodePos { line: from.line - 1, col: b.rows[from.line - 1].text.len() } } else { from }
+    }
+    CodePos { line: from.line, col: ui.edit_step(text, 0, text.len(), from.col, right, unit) }
+}
+
+pub fn TextBuf.move_caret(mut b: TextBuf, right: bool, unit: ui.CaretUnit, extend: bool) {
+    let x = b.cursors()
+    for c in mut x.list {
+        let (from, to) = c.range()
+        let next = if c.selects() && !extend && unit is .Grapheme { if right { to } else { from } } else { b.stepped(c.at, right, unit) }
+        c = c.moved(next, extend)
+    }
+    b.move_to(move x)
+}
+
+/// Moves a caret `by` rows down (negative is up) over the lines on screen, aiming for the column
+/// the first move started from. Past the last row it goes to the end of the text.
+priv fn TextBuf.lowered(b: TextBuf, c: CodeCursor, by: i64, f: Folds) -> CodeCursor {
+    let goal = c.goal ?? code_cells_before(b.rows[c.at.line].text, c.at.col)
+    let row = f.row_of(c.at.line).to_i64() + by
+    let to = if row < 0 { CodePos {} } else {
+        let line = f.line_at(row.to_u64())
+        if line >= b.rows.len() { b.end() } else { CodePos { line, col: code_byte_at(b.rows[line].text, goal) } }
+    }
+    CodeCursor { goal: .Some(goal), ..c.moved(to, false) }
+}
+
+pub fn TextBuf.move_rows(mut b: TextBuf, by: i64, extend: bool, f: Folds) {
+    let x = b.cursors()
+    for c in mut x.list {
+        let next = b.lowered(c, by, f)
+        c = CodeCursor { anchor: if extend { c.anchor } else { next.at }, ..next }
+    }
+    b.move_to(move x)
+}
+
+/// Every caret to the end (true) or start of the text, which leaves one.
+pub fn TextBuf.move_to_edge(mut b: TextBuf, end: bool, extend: bool) { b.place(if end { b.end() } else { CodePos {} }, extend) }
+
+// ---- Selecting and adding carets
+
+pub fn TextBuf.select_word(mut b: TextBuf) {
+    let line = b.caret.line
+    let text: view str = b.rows[line].text
+    let (from, to) = ui.edit_run(text, 0, text.len(), b.caret.col)
+    b.select(CodePos { line, col: from }, CodePos { line, col: to })
+}
+
+/// The whole of every line a selection is on, with its break.
+pub fn TextBuf.select_line(mut b: TextBuf) {
+    let x = b.cursors()
+    for c in mut x.list {
+        let (from, to) = c.range()
+        let end = if to.line + 1 < b.rows.len() { CodePos { line: to.line + 1, col: 0 } } else { b.end() }
+        c = CodeCursor { at: end, anchor: CodePos { line: from.line, col: 0 } }
+    }
+    b.move_to(move x)
+}
+
+/// Adds a caret, which becomes the main one, or takes away the one already there.
+pub fn TextBuf.toggle_caret(mut b: TextBuf, at: CodePos) {
+    let x = b.cursors()
+    let to = b.clamp(at)
+    if x.list.find_index({ c => let (from, end) = c.range(); !to.before(from) && !end.before(to) }) is .Some(i) {
+        if x.list.len() == 1 { return }
+        let _ = x.list.try_remove(i)
+        x.main = std.num.min(if x.main > i { x.main - 1 } else { x.main }, x.list.len() - 1)
+    } else {
+        x.main = x.list.len()
+        x.list.push(CodeCursor.caret(to))
+    }
+    b.move_to(move x)
+}
+
+/// Adds a caret on the row under the lowest one, or over the highest.
+pub fn TextBuf.add_caret_row(mut b: TextBuf, down: bool, f: Folds) {
+    let x = b.cursors()
+    let edge = x.list[if down { x.list.len() - 1 } else { 0 }]
+    let next = b.lowered(edge, if down { 1 } else { -1 }, f)
+    if next.at.line == edge.at.line { return }
+    x.main = x.list.len()
+    x.list.push(next)
+    b.move_to(move x)
+}
+
+/// A caret on every line between two, each selecting the cells between them; the last is the main one.
+pub fn TextBuf.select_column(mut b: TextBuf, from_line: u64, from_cell: u64, to_line: u64, to_cell: u64) {
+    let list: Vec<CodeCursor> = []
+    let down = to_line >= from_line
+    let far = if down { to_line - from_line } else { from_line - to_line }
+    for i in 0..std.num.min(far + 1, CARETS_MAX) {
+        let line = if down { to_line - i } else { to_line + i }
+        let text: view str = b.rows[line].text
+        list.push(CodeCursor { at: CodePos { line, col: code_byte_at(text, to_cell) }, anchor: CodePos { line, col: code_byte_at(text, from_cell) } })
+    }
+    b.move_to(CodeCursors { list: move list })
+}
+
+/// Whether a byte is part of a word; every byte outside ASCII counts.
+priv fn word_byte(c: u8) -> bool { c == '_' || c >= 128 || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+priv fn code_wordy(text: str, at: u64) -> bool { at < text.len() && word_byte(text.byte(at)) }
+
+/// The word a place is in or just after.
+pub fn TextBuf.word_at(b: TextBuf, at: CodePos) -> Option<CodeSpan> {
+    let text: view str = b.rows[at.line].text
+    let inside = if code_wordy(text, at.col) { at.col } else if at.col > 0 && code_wordy(text, at.col - 1) { at.col - 1 } else { return .None }
+    let (from, to) = ui.edit_run(text, 0, text.len(), inside)
+    .Some(CodeSpan { from: CodePos { line: at.line, col: from }, to: CodePos { line: at.line, col: to } })
+}
+
+/// Whether the lines between the first and the last of `parts` follow `line`.
+priv fn TextBuf.holds(b: TextBuf, parts: Vec<str>, line: u64) -> bool {
+    for i in 1..parts.len() - 1 { if b.rows[line + i].text != parts[i] { return false } }
+    true
+}
+
+/// The next place at or after `from` that holds `parts`, the lines of a text.
+priv fn TextBuf.next_of(b: TextBuf, parts: Vec<str>, from: CodePos) -> Option<CodeSpan> {
+    let n = parts.len()
+    for line in from.line..b.rows.len().saturating_sub(n - 1) {
+        let text: view str = b.rows[line].text
+        let start = if line == from.line { from.col } else { 0 }
+        if n == 1 {
+            if (try text.find_from(parts[0], start)).ok() is .Some(at) { return .Some(CodeSpan { from: CodePos { line, col: at }, to: CodePos { line, col: at + parts[0].len() } }) }
+            continue
+        }
+        if text.len() < start + parts[0].len() || !text.ends_with(parts[0]) || !b.rows[line + n - 1].text.starts_with(parts[n - 1]) { continue }
+        if b.holds(parts, line) {
+            return .Some(CodeSpan { from: CodePos { line, col: text.len() - parts[0].len() }, to: CodePos { line: line + n - 1, col: parts[n - 1].len() } })
+        }
+    }
+    .None
+}
+
+/// Selects the word under the caret, or adds the next place holding what is selected, wrapping.
+pub fn TextBuf.select_next(mut b: TextBuf) {
+    if b.caret == b.anchor {
+        if b.word_at(b.caret) is .Some(w) { b.select(w.from, w.to) }
+        return
+    }
+    let (from, to) = b.selection()
+    let parts = b.text_between(from, to).split("\n")
+    let x = b.cursors()
+    let start = to
+    let next: Option<CodeSpan> = .None
+    // One more look than there are carets passes every place that has one already.
+    for _ in 0..=x.list.len() {
+        let found: Option<CodeSpan> = match b.next_of(parts, start) { .Some(s) => .Some(s), .None => b.next_of(parts, CodePos {}) }
+        let .Some(s) = found else { return }
+        if !x.list.any({ c => s.from.before(c.range().1) && c.range().0.before(s.to) }) { next = .Some(s); break }
+        start = s.to
+    }
+    let .Some(at) = next else { return }
+    x.main = x.list.len()
+    x.list.push(CodeCursor { at: at.to, anchor: at.from })
+    b.move_to(move x)
+}
+
+/// Selects every place holding what is selected, or every whole word like the one under the caret.
+pub fn TextBuf.select_every(mut b: TextBuf) {
+    let whole = b.caret == b.anchor
+    let own: Option<CodeSpan> = if whole { b.word_at(b.caret) } else { let (from, to) = b.selection(); .Some(CodeSpan { from, to }) }
+    let .Some(first) = own else { return }
+    let parts = b.text_between(first.from, first.to).split("\n")
+    let all: Vec<CodeCursor> = []
+    let main: u64 = 0
+    let from = CodePos {}
+    while b.next_of(parts, from) is .Some(at) {
+        from = at.to
+        if whole && b.word_at(at.from) != .Some(at) { continue }
+        if !first.from.before(at.from) { main = all.len() }
+        all.push(CodeCursor { at: at.to, anchor: at.from })
+    }
+    if all.is_empty() { return }
+    b.move_to(CodeCursors { list: move all, main })
+}

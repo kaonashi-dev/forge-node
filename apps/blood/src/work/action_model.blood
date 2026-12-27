@@ -1,0 +1,149 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum ActionKind { Dev, Test, Lint, Build, Custom }
+
+pub const ACTION_KINDS: [ActionKind; 5] = [.Dev, .Test, .Lint, .Build, .Custom]
+
+/// How the daemon learns that a run serves.
+@derive(Eq)
+pub enum ActionReady {
+    Running
+    Port { timeout_s: u64 }
+    /// A piece of plain text its output must hold, whatever its case.
+    Output { pattern: str, timeout_s: u64 }
+}
+
+/// With `per_worktree` a run takes the first free port from `base` up.
+@derive(Copy, Eq, Show)
+pub struct ActionPort { pub base: u64, pub per_worktree: bool = true }
+
+@derive(Eq)
+pub enum ActionSource {
+    Detected
+    Manual
+    /// Copied from `.forge/actions.toml`, whose SHA-256 was `hash` when a person approved it.
+    Repo { hash: str }
+}
+
+/// A command a project runs in its checkouts.
+@derive(Eq)
+pub struct ProjectAction {
+    pub id: Id
+    pub project: Id
+    pub label: str
+    pub command: str = ""
+    pub kind: ActionKind = .Custom
+    /// Relative to the checkout; empty is its root.
+    pub cwd: str = ""
+    /// A second run in a checkout shows the live one instead.
+    pub single: bool = true
+    pub pinned: bool = false
+    /// The check a spec run ends with.
+    pub gate: bool = false
+    pub ready: ActionReady = .Running
+    pub port: Option<ActionPort> = .None
+    pub depends_on: Vec<Id> = []
+    pub source: ActionSource = .Manual
+    pub position: u64 = 0
+    /// As the daemon wrote it, to send back unchanged.
+    pub created_at: str = ""
+}
+
+/// An action the daemon proposes from a checkout's files.
+pub struct Suggestion {
+    /// Without an id, a project or a time: it is not saved.
+    pub action: ProjectAction
+    /// Labels of the suggestions it waits for.
+    pub after: Vec<str> = []
+    pub from: str = ""
+    pub saved_as: Id = Id {}
+}
+
+/// What a checkout's `.forge/actions.toml` offers.
+pub struct RepoActions {
+    pub offers: Vec<Suggestion> = []
+    pub error: str = ""
+    /// Saved actions copied from an earlier version of the file.
+    pub drift: Vec<Id> = []
+}
+
+pub fn ActionKind.label(k: ActionKind) -> str {
+    match k { .Dev => "Dev", .Test => "Test", .Lint => "Lint", .Build => "Build", .Custom => "Custom" }
+}
+
+pub fn ActionKind.wire(k: ActionKind) -> str {
+    match k { .Dev => "dev", .Test => "test", .Lint => "lint", .Build => "build", .Custom => "custom" }
+}
+
+priv fn action_kind(word: str) -> ActionKind {
+    match word { "dev" => .Dev, "test" => .Test, "lint" => .Lint, "build" => .Build, _ => .Custom }
+}
+
+priv fn decode_ready(d: msgpack.Doc, n: msgpack.Node) -> ActionReady {
+    let timeout_s = get_u64(d, n, "timeout_secs")
+    match get_str(d, n, "kind") {
+        "port" => .Port { timeout_s }
+        "output" => .Output { pattern: get_str(d, n, "pattern"), timeout_s }
+        _ => .Running
+    }
+}
+
+priv fn decode_source(d: msgpack.Doc, n: msgpack.Node) -> ActionSource {
+    match get_str(d, n, "kind") {
+        "repo" => .Repo { hash: get_str(d, n, "file_hash") }
+        "detected" => .Detected
+        _ => .Manual
+    }
+}
+
+/// The fields a saved action and a suggestion share; the rest stay empty for a suggestion.
+pub fn decode_action(d: msgpack.Doc, n: msgpack.Node) -> ProjectAction {
+    let a = ProjectAction {
+        id: get_id(d, n, "id"), project: get_id(d, n, "project_id")
+        label: get_str(d, n, "label"), command: get_str(d, n, "command"), kind: action_kind(get_str(d, n, "kind")), cwd: get_str(d, n, "cwd")
+        single: get_bool(d, n, "single_instance"), pinned: get_bool(d, n, "pinned"), gate: get_bool(d, n, "gate")
+        position: get_u64(d, n, "position"), created_at: get_str(d, n, "created_at")
+    }
+    if d.get(n, "ready") is .Some(x) { a.ready = decode_ready(d, x) }
+    if d.get(n, "source") is .Some(x) { a.source = decode_source(d, x) }
+    if d.get(n, "port") is .Some(x) && d.kind(x) == .Map { a.port = .Some(ActionPort { base: get_u64(d, x, "base"), per_worktree: get_bool(d, x, "per_worktree") }) }
+    if d.get(n, "depends_on") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) {
+            let id = node_id(d, x)
+            if !id.is_none() { a.depends_on.push(id) }
+        }
+    }
+    a
+}
+
+priv fn decode_suggestion(d: msgpack.Doc, n: msgpack.Node) -> Suggestion {
+    Suggestion { action: decode_action(d, n), after: get_strs(d, n, "depends_on"), from: get_str(d, n, "detected_from"), saved_as: get_id(d, n, "saved_as") }
+}
+
+pub fn decode_suggestions(d: msgpack.Doc, m: msgpack.Node, key: view str) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    let .Some(list) = d.get(m, key) else { return out }
+    let it = d.array_iter(list)
+    while it.next() is .Some(x) { out.push(decode_suggestion(d, x)) }
+    out
+}
+
+pub fn decode_repo_actions(d: msgpack.Doc, n: msgpack.Node) -> RepoActions {
+    let r = RepoActions { offers: decode_suggestions(d, n, "actions"), error: get_str(d, n, "error") }
+    if d.get(n, "drift") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { r.drift.push(node_id(d, x)) }
+    }
+    r
+}
+
+pub fn Store.project_of(st: Store, workspace: Id) -> Id { match st.workspace_ix(workspace) { .Some(ix) => st.workspaces[ix].project, .None => Id.none() } }
+
+/// A project's actions in the order a person gave them.
+pub fn Store.actions_of(st: Store, project: Id) -> Vec<ProjectAction> {
+    let out: Vec<ProjectAction> = [a.clone() for a in st.actions if a.project == project]
+    out.sort_by { a, b => a.position.cmp(b.position) }
+    out
+}

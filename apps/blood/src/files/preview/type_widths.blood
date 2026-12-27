@@ -1,0 +1,87 @@
+namespace forge
+
+/// Italics: Inter ships none beside the binary, and the system's grotesque is the nearest.
+pub const FACE_SLANTED: u8 = ui.FACE_USER + 7
+const MEASURED_FACES: [u8; 4] = [FACE, FACE_MEDIUM, FACE_SEMIBOLD, FACE_SLANTED]
+const MEASURE_PT: f32 = 64.0
+/// Stands in, in ems, for a glyph nobody measured yet.
+const UNMEASURED: f32 = 0.55
+
+/// The advance of each glyph a preview holds, in ems, so text is laid out in `update`, where its
+/// height is needed to scroll, and not while drawing.
+pub struct TypeWidths {
+    /// 128 for each face; empty until `learn` ran.
+    ascii: Vec<f32> = []
+    other: Map<str, [f32; 4]>
+}
+
+pub fn TypeWidths.new() -> TypeWidths { TypeWidths { other: Map.new() } }
+
+priv fn face_slot(face: u8) -> u64 {
+    for i in 0..MEASURED_FACES.len { if MEASURED_FACES[i] == face { return i } }
+    0
+}
+
+/// Measures the glyphs of `lines` that are not known yet.
+pub fn TypeWidths.learn(mut t: TypeWidths, mut w: ui.Window, lines: Vec<CodeLine>) needs { ui.WindowHost } {
+    if t.ascii.is_empty() {
+        let _ = w.font(FACE_SLANTED, "HelveticaNeue-Italic", 0)
+        for f in 0..MEASURED_FACES.len {
+            for c in 0..128 { t.ascii.push(if c < 32 { 0.0 } else { w.measure_text(std.text.from_scalar(c.to_u32()), MEASURE_PT, MEASURED_FACES[f], "") / MEASURE_PT }) }
+        }
+    }
+    for line in lines {
+        let at: u64 = 0
+        while at < line.text.len() {
+            if line.text.byte(at) < 128 { at += 1; continue }
+            let next = std.text.next_grapheme(line.text, at)
+            let glyph: view str = line.text[at..next]
+            if !t.other.contains(glyph) {
+                let wide: [f32; 4] = [0.0; 4]
+                for f in 0..MEASURED_FACES.len { wide[f] = w.measure_text(glyph, MEASURE_PT, MEASURED_FACES[f], "") / MEASURE_PT }
+                t.other.insert(glyph.to_owned(), wide)
+            }
+            at = next
+        }
+    }
+}
+
+/// The glyph at `at`: where the next one starts, and its advance in points.
+pub fn TypeWidths.glyph(t: TypeWidths, text: str, at: u64, font: ui.Font) -> (u64, f32) {
+    if font.face == ui.FACE_MONO {
+        let (next, cells) = code_glyph(text, at, 0)
+        return (next, cells.to_f32() * CODE_CELL_W / CODE_PT * font.size_pt)
+    }
+    let slot = face_slot(font.face)
+    let c = text.byte(at)
+    if c < 128 { return (at + 1, (if t.ascii.is_empty() { UNMEASURED } else { t.ascii[slot * 128 + c.to_u64()] }) * font.size_pt) }
+    let next = std.text.next_grapheme(text, at)
+    let glyph: view str = text[at..next]
+    let em = match t.other.lookup(glyph) { .Some(wide) => wide[slot], .None => UNMEASURED }
+    (next, em * font.size_pt)
+}
+
+pub fn TypeWidths.span(t: TypeWidths, text: str, from: u64, to: u64, font: ui.Font) -> f32 {
+    let at = from
+    let out: f32 = 0.0
+    while at < to {
+        let (next, wide) = t.glyph(text, at, font)
+        out += wide
+        at = next
+    }
+    out
+}
+
+/// Where `text[from..to]` has to end to fit in `room` with an ellipsis, or `to` when it fits whole.
+pub fn TypeWidths.cut(t: TypeWidths, text: str, from: u64, to: u64, font: ui.Font, room: f32) -> u64 {
+    if t.span(text, from, to, font) <= room { return to }
+    let left = room - font.size_pt
+    let at = from
+    while at < to {
+        let (next, wide) = t.glyph(text, at, font)
+        if wide > left { break }
+        left -= wide
+        at = next
+    }
+    at
+}

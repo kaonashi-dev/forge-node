@@ -1,0 +1,171 @@
+namespace forge
+
+const EDITOR_W: f32 = 760.0
+const ACTION_LIST_W: f32 = 250.0
+/// The room above the list for its filter.
+const ACTION_FILTER_H: f32 = CONTROL + SPACE_4
+
+const REPO_RULE: str = "The repository's .forge/actions.toml only offers actions. Importing copies them into this project: what runs is the copy you approve here, never the file as it changes."
+
+priv fn act(move m: ActionsMsg) -> Msg { .Agents(.Actions(move m)) }
+
+/// How tall the editor's list is at most.
+pub fn App.actions_list_room(s: App) -> f32 { s.actions_room() - ACTION_FILTER_H }
+
+pub fn App.draw_edit_actions(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let .Some(px) = s.store.project_ix(s.ask.project) else { s.refuse(mut v, "Actions", "This project is gone."); return }
+    let a = s.agents.actions
+    let quiet = type_style(TEXT_SMALL, FACE, t.muted)
+    s.modal(mut v, "Actions · ${s.store.projects[px].name}", EDITOR_W, false) { mut v =>
+        modal_body(mut v, SPACE_5) { mut v =>
+            if a.load == .Loading {
+                v.text("reading", "Reading the project's manifests…", v.style(quiet))
+                return
+            }
+            if !a.from.is_empty() { v.text("from", elide(mut v, "Detected from ${std.text.join(a.from, " · ")}", quiet.font, s.dialog_w(EDITOR_W)), v.style(quiet)) }
+            if a.offered { v.text_box("rule", REPO_RULE, .Fill, .Hug, v.style(quiet)) }
+            if a.rows.any({ r => r.drift }) {
+                v.text_box("drift", "The file changed since an import. Saved copies keep running as approved; tick an update to take it.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text)))
+            }
+            if !a.offer_error.is_empty() { v.text_box("bad", ".forge/actions.toml was not read: ${a.offer_error}", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text))) }
+            if a.cut { v.text_box("cut", "The daemon stopped at its limit, so some suggestions are not listed.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text))) }
+            v.row("panes", ui.Box { h: .Fixed(s.actions_room()), gap: SPACE_6 }) { mut v =>
+                v.col("side", ui.Box { w: .Fixed(ACTION_LIST_W), h: .Fill, gap: SPACE_4 }) { mut v => s.draw_action_list(mut v) }
+                v.scroll("form", ui.Box { w: .Fill, h: .Fill }) { mut v => s.draw_action_form(mut v) }
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            if a.load != .Loading {
+                kit_button(mut v, "add", "Add action", .Outline, .Regular, true, t, act(.Add))
+                v.text("sum", draft_summary(a.rows), v.style(quiet))
+            }
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, "Save", "Saving…", .Contrast, a.load != .Loading)
+        }
+    }
+}
+
+priv fn App.draw_action_list(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let a = s.agents.actions
+    v.row("first", ui.Box {}) { mut v =>
+        entry(mut v, "input", "Filter by label, command or file", a.filter, t) { move text => act(.Filter(move text)) }
+        field_list_keys(mut v)
+        wrap_back(mut v)
+    }
+    if a.lines.is_empty() {
+        let words = if !a.filter.trim_view().is_empty() { "No action matches “${a.filter.trim()}”." } else { "Nothing to suggest at this checkout's root. Add an action for any command you run often." }
+        v.text_box("none", words, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+        return
+    }
+    s.modal_list(mut v, s.list_room()) { mut v, ix => s.action_line(mut v, ix) }
+}
+
+priv fn App.action_line(s: App, mut v: ui.View<Msg>, line: u64) {
+    let t: view Theme = s.theme
+    let at = match s.agents.actions.lines[line] {
+        .Caption(words) => {
+            v.row_at("l", line, ui.Box { h: .Fixed(s.ask.tops[line + 1] - s.ask.tops[line]), align: .End, pad: ui.Insets { left: SPACE_3, right: 0.0, top: 0.0, bottom: SPACE_2 } }) { mut v =>
+                v.text("t", words, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle)))
+            }
+            return
+        }
+        .Row(ix) => ix
+    }
+    let r = s.agents.actions.rows[at]
+    let on = line == s.ask.picked
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: if on { .Some(t.wash(t.float)) } else { .None }, hover_bg: .Some(if on { t.wash(t.float) } else { t.hover }) })
+    v.row_at("l", line, ui.Box { h: .Fixed(s.ask.tops[line + 1] - s.ask.tops[line] - 1.0), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+        tick_box(mut v, "tick", "", r.include, t, act(.Include(at)))
+        let name = type_style(TEXT_UI, FACE, if r.include { t.text } else { t.muted })
+        let room = ACTION_LIST_W - 40.0 - if r.drift { 64.0 } else { 0.0 }
+        v.text("t", elide(mut v, r.title(), name.font, room), v.style(name))
+        v.space()
+        if r.drift { chip(mut v, "drift", "changed", .Warning, t) }
+    }
+    v.on_click(act(.Open(line)))
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn DraftRow.title(r: DraftRow) -> str { if r.action.label.trim_view().is_empty() { "New action" } else { r.action.label.clone() } }
+
+/// Where a row came from, and what saving does with it.
+priv fn DraftRow.standing(r: DraftRow) -> str {
+    match r.origin {
+        .Saved => if !r.include { "Saving removes this action. Its past runs stay." } else if r.drift { "The repository file has changed since this import." } else if r.action.source is .Repo { .. } { "Imported from .forge/actions.toml." } else { "" }
+        .Suggested => if r.include { "From ${r.from}. Saving adds it." } else { "From ${r.from}. Tick it to add it." }
+        .Repo => if r.include { "From ${r.from}. Saving copies it as it is here." } else { "From ${r.from}. Read the command, then tick it to import it." }
+    }
+}
+
+priv fn App.draw_action_form(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let .Some(ix) = s.open_row() else { return }
+    let r = s.agents.actions.rows[ix]
+    let wide = s.dialog_w(EDITOR_W) - ACTION_LIST_W - SPACE_6 - SPACE_5
+    // A form of its own for each row, so no field keeps another one's caret.
+    v.col("a$ix-${r.action.id.key()}", ui.Box { h: .Hug, gap: SPACE_5, pad: ui.Insets { left: 0.0, right: SPACE_5, top: 0.0, bottom: SPACE_4 } }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(CONTROL), align: .Center, gap: SPACE_2 }) { mut v =>
+            tick_box(mut v, "keep", match r.origin { .Saved => "Keep", .Suggested => "Add", .Repo => if r.action.source is .Repo { .. } && s.renews(r) { "Update" } else { "Import" } }, r.include, t, act(.Include(ix)))
+            v.space()
+            if s.row_neighbour(ix, false) is .Some(_) { mini_button(mut v, "up", .ChevronUp, t, act(.Move(false))) }
+            if s.row_neighbour(ix, true) is .Some(_) { mini_button(mut v, "down", .ChevronDown, t, act(.Move(true))) }
+            if r.fresh { mini_button(mut v, "drop", .Trash, t, act(.Drop)) }
+        }
+        let standing = r.standing()
+        if !standing.is_empty() { field_note(mut v, "standing", standing, t) }
+        labelled(mut v, "label", "Label", t) { mut v => entry(mut v, "input", "dev", r.action.label, t) { move text => act(.Label(move text)) } }
+        labelled(mut v, "command", "Command", t) { mut v => entry(mut v, "input", "bun run dev", r.action.command, t) { move text => act(.Command(move text)) } }
+        labelled(mut v, "kind", "Kind", t) { mut v => choice_chips(mut v, "kind", [k.label() for k in ACTION_KINDS], ACTION_KINDS.find_index({ k => k == r.action.kind }), wide, t, { i => act(.Kind(ACTION_KINDS[i])) }) }
+        labelled(mut v, "folder", "Directory · relative to the checkout; empty is its root", t) { mut v => entry(mut v, "input", "apps/web", r.action.cwd, t) { move text => act(.Folder(move text)) } }
+        tick_box(mut v, "pinned", "Pinned", r.action.pinned, t, act(.Pinned))
+        v.col("single", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+            tick_box(mut v, "tick", "One at a time", r.action.single, t, act(.Single))
+            field_note(mut v, "why", "A second click shows the running one instead of starting another.", t)
+        }
+        s.draw_ready(mut v, r, wide)
+        s.draw_after(mut v, r)
+    }
+}
+
+priv fn App.renews(s: App, r: DraftRow) -> bool { s.agents.actions.rows.any({ x => x.origin == .Saved && x.action.id == r.action.id }) }
+
+const READY_KINDS: [ReadyKind; 3] = [.Running, .Port, .Output]
+
+priv fn App.draw_ready(s: App, mut v: ui.View<Msg>, r: DraftRow, wide: f32) {
+    let t: view Theme = s.theme
+    let kind = r.ready_kind()
+    labelled(mut v, "ready", "Ready when", t) { mut v => choice_chips(mut v, "ways", ["Running is enough", "Its port answers", "Its output says…"], READY_KINDS.find_index({ k => k == kind }), wide, t, { i => act(.Ready(READY_KINDS[i])) }) }
+    if kind == .Output {
+        labelled(mut v, "pattern", "Output contains · plain text, any case, not a regular expression", t) { mut v => entry(mut v, "input", "localhost:", r.pattern, t) { move text => act(.Pattern(move text)) } }
+    }
+    labelled(mut v, "port", "Port · injected as PORT and substituted for {port} in the command", t) { mut v => entry(mut v, "input", "None", r.port, t) { move text => act(.Port(move text)) } }
+    if r.action.port is .Some(p) {
+        v.col("each", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+            tick_box(mut v, "tick", "A port per worktree", p.per_worktree, t, act(.PerWorktree))
+            field_note(mut v, "why", "Take the next free port above this one, so each checkout can serve at once.", t)
+        }
+    }
+}
+
+/// The other ticked actions, and any unticked one this already waits for.
+priv fn App.draw_after(s: App, mut v: ui.View<Msg>, r: DraftRow) {
+    let t: view Theme = s.theme
+    let rows = s.agents.actions.rows
+    let left: Vec<str> = []
+    let others: Vec<u64> = []
+    for i in 0..rows.len() {
+        let x = rows[i]
+        if x.action.id == r.action.id || (x.origin == .Repo && s.renews(x)) { continue }
+        if x.include { others.push(i) } else if r.action.depends_on.contains(x.action.id) { left.push("“${x.action.label}”") }
+    }
+    if !others.is_empty() {
+        labelled(mut v, "after", "Starts after", t) { mut v =>
+            for i in others { tick_box(mut v, "after$i", rows[i].title(), r.action.depends_on.contains(rows[i].action.id), t, act(.After(rows[i].action.id))) }
+        }
+    }
+    if !left.is_empty() { field_note(mut v, "left", "It starts after ${std.text.join(left, ", ")}, which is not ticked, so saving leaves that out.", t) }
+}

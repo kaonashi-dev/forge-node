@@ -1,0 +1,239 @@
+namespace forge
+
+test "a subject carries the number once and is cut to keep it" {
+    assert merge_subject(" Keep the total ", 42) == "Keep the total (#42)"
+    assert merge_subject("Keep the total (#42)", 42) == "Keep the total (#42)"
+    assert merge_subject("", 42) == "(#42)"
+    let long = merge_subject("é".repeat(300), 42)
+    assert long.len() <= 256 && long.ends_with("… (#42)")
+}
+
+priv fn by(name: str, login: str) -> MergeAuthor { MergeAuthor { name: name.clone(), email: "${std.text.lower(name)}@x.dev", login: login.clone() } }
+
+test "the list under Summary is the message, its nested items left out" {
+    let c = MergeContext { body: "Intro\n\n- not this\n\n## Summary\n\n- One\n  goes on\n  - nested\n* Two\n\n## Tests\n- three\n" }
+    assert c.bullets() == "- One goes on\n- Two"
+    assert MergeContext { body: "* First\n* Second\n# More\n* Third" }.bullets() == "- First\n- Second"
+}
+
+test "without a summary the commits speak, once each, and the rest are counted" {
+    let c = MergeContext { body: "Words only.", commits_total: 9 }
+    for line in ["Add a", "add A", "Merge branch main", "fixup! Add a", "B", "C", "D", "E", "F"] { c.commits.push(MergeCommit { headline: line.clone() }) }
+    assert c.bullets() == "- Add a\n- B\n- C\n- D\n- E\n- and 1 more"
+    assert MergeContext { commits: [MergeCommit { headline: "A" }], commits_total: 120 }.bullets() == "- A\n- and 119 more"
+}
+
+priv fn shared() -> MergeContext {
+    MergeContext {
+        title: "Keep the total", author: "kim", head_oid: "abc123", commits_total: 2
+        commits: [
+            MergeCommit { headline: "One", body: "Co-authored-by: Ana <ANA@x.dev>\nco-authored-by: Bo <bo@x.dev>", authors: [by("Kim", "Kim"), by("Ana", "ana")] }
+            MergeCommit { headline: "Two", body: "Co-authored-by: Bo <bo@x.dev>\nCo-authored-by: Kim <kim@x.dev>" }
+        ]
+    }
+}
+
+test "the most credited comes first, the author never, and nobody twice a commit" {
+    let c = shared()
+    assert [x.name.clone() for x in c.credited()] == ["Bo", "Ana"]
+    assert c.trailers(.One) == "Co-authored-by: Bo <bo@x.dev>"
+    assert c.trailers(.All) == "Co-authored-by: Bo <bo@x.dev>\nCo-authored-by: Ana <ana@x.dev>"
+    assert c.trailers(.None) == ""
+}
+
+test "changing whom to credit leaves the words a person wrote" {
+    let one = with_trailers("- Mine", "", "T: a")
+    assert one == "- Mine\n\nT: a"
+    assert with_trailers("$one\n", "T: a", "T: b\nT: c") == "- Mine\n\nT: b\nT: c"
+    assert with_trailers(one, "T: a", "") == "- Mine"
+    assert with_trailers("", "", "T: a") == "T: a"
+}
+
+priv fn context_val() -> Val {
+    let author: Val = .Map([("name", .Text("Ana")), ("email", .Text("ana@x.dev")), ("login", .Nil)])
+    let commit: Val = .Map([("headline", .Text("Saturate")), ("body", .Text("")), ("authors", .List([move author]))])
+    let context: Val = .Map([
+        ("title", .Text("Keep the total")), ("body", .Text("")), ("author", .Text("kim")), ("head_oid", .Text("abc123")), ("commits", .List([move commit])), ("commits_total", .Num(1))
+    ])
+    link_val([("context", move context), ("error", .Nil)])
+}
+
+/// The merge dialog, open on pull request 42 and with GitHub's answer unless `reading`.
+priv fn merging(reading: bool) -> App fails { msgpack.Error } {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.OpenPull(0), mut c)
+    s.work_update(.AskMerge, mut c)
+    if !reading {
+        let d = doc(context_val())?
+        s.merge_context_read(d, d.root())
+        s.outbox.clear()
+    }
+    s
+}
+
+test "a merge asks for its context, drafts from it and pins the head that was read" {
+    let s = merging(true)?
+    let c = ui.Cmds.new<Msg>()
+    assert s.outbox[0] is .MergeContext { .. }
+    s.ask_update(.Submit, mut c)
+    assert s.outbox.len() == 1
+    let s = merging(false)?
+    assert s.ask.text == "Keep the total (#42)"
+    assert s.ask.area.text == "- Saturate\n\nCo-authored-by: Ana <ana@x.dev>"
+    s.ask_update(.Submit, mut c)
+    let .MergePull(m) = s.outbox[0] else { assert false; return }
+    assert m.head == "abc123" && m.method == .Squash && m.delete_branch && m.subject == "Keep the total (#42)"
+}
+
+test "words written before GitHub answered stay" {
+    let s = merging(true)?
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(.Text("Mine"), mut c)
+    s.ask_update(.Area(.Typed("Because")), mut c)
+    let d = doc(context_val())?
+    s.merge_context_read(d, d.root())
+    assert s.ask.text == "Mine" && s.ask.area.text == "Because"
+}
+
+test "a rebase sends no message, and the choice is kept" {
+    let s = merging(false)?
+    let c = ui.Cmds.new<Msg>()
+    s.work_update(.Merge(.Method(2)), mut c)
+    s.work_update(.Merge(.DeleteBranch), mut c)
+    assert s.store.app_value("ui.pr.merge_method") == "rebase" && s.store.app_value("ui.pr.delete_branch") == "false"
+    s.outbox.clear()
+    s.ask_update(.Submit, mut c)
+    let .MergePull(m) = s.outbox[0] else { assert false; return }
+    assert m.subject == "" && m.body == "" && !m.delete_branch
+}
+
+priv fn hear_merged(mut s: App, more: Vec<(str, Val)>) fails { msgpack.Error } {
+    let d = doc(link_val(more))?
+    s.pull_merged(d, d.root())
+}
+
+test "GitHub's refusal stays in the dialog, and a merge closes it and its page" {
+    let s = merging(false)?
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(.Submit, mut c)
+    hear_merged(mut s, [("error", .Text("not mergeable"))])?
+    assert s.dialog == .MergePull && s.ask.error == "not mergeable" && s.work.merging.is_empty()
+    s.ask_update(.Submit, mut c)
+    hear_merged(mut s, [])?
+    assert s.dialog == .None && s.center == .Session
+    assert s.notices[s.notices.len() - 1].text == "Merged acme/atlas#42"
+}
+
+test "a queued merge keeps the page and says it is not merged" {
+    let s = merging(false)?
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(.Submit, mut c)
+    hear_merged(mut s, [("queued", .Text("In the merge queue"))])?
+    assert s.center == .Pull
+    assert s.notices[0].text.ends_with("is not merged yet") && s.notices[0].detail == "In the merge queue"
+}
+
+test "a merge whose dialog was closed still reports, and one lost with the connection says so" {
+    let s = merging(false)?
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(.Submit, mut c)
+    update(mut s, .Dialog(.None), mut c)
+    hear_merged(mut s, [("error", .Text("not mergeable"))])?
+    assert s.notices[0].error && s.notices[0].detail == "not mergeable"
+    let s = merging(false)?
+    s.ask_update(.Submit, mut c)
+    s.merge_lost()
+    assert s.ask.error.contains("before merging again") && s.work.merging.is_empty()
+}
+
+priv fn second_pull(mut s: App) {
+    let p = s.store.pulls[0].clone()
+    p.number = 43
+    s.store.pulls.push(move p)
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.None), mut c)
+    s.work_update(.OpenPull(1), mut c)
+    s.work_update(.AskMerge, mut c)
+}
+
+test "two merges under way are both answered, and the first leaves the second's dialog alone" {
+    let s = merging(false)?
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(.Submit, mut c)
+    second_pull(mut s)
+    s.work.merge = match std.mem.replace(mut s.work.merge, .None) { .Some(m) => { m.reading = false; m.context = .Some(shared()); .Some(move m) }, .None => .None }
+    s.ask_update(.Submit, mut c)
+    assert s.work.merging.len() == 2
+    hear_merged(mut s, [])?
+    assert s.dialog == .MergePull && s.ask.waiting is .Some(_) && s.work.merging.len() == 1
+    assert s.notices[0].text == "Merged acme/atlas#42"
+}
+
+test "a pull request being merged is not offered for another merge" {
+    let s = merging(false)?
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(.Submit, mut c)
+    update(mut s, .Dialog(.None), mut c)
+    s.outbox.clear()
+    s.work_update(.AskMerge, mut c)
+    assert s.dialog == .None && s.outbox.is_empty() && s.notices[0].text.contains("still being merged")
+}
+
+test "a late refusal to read one pull request leaves the next one's dialog reading" {
+    let s = merging(true)?
+    let late = s.outbox[0].clone()
+    second_pull(mut s)
+    s.on_failure(move late, "gone")
+    assert s.ask.error.is_empty() && s.work.merge is .Some(m) && m.reading
+}
+
+test "a failed read can be asked again from the same button" {
+    let s = merging(true)?
+    let c = ui.Cmds.new<Msg>()
+    let d = doc(link_val([("context", .Nil), ("error", .Text("gh: not found"))]))?
+    s.merge_context_read(d, d.root())
+    assert s.ask.error == "gh: not found"
+    s.outbox.clear()
+    s.ask_update(.Submit, mut c)
+    assert s.outbox[0] is .MergeContext { .. }
+}
+
+test "a draft has no merge" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    s.store.pulls[0].draft = true
+    s.work_update(.OpenPull(0), mut c)
+    s.work_update(.AskMerge, mut c)
+    assert s.dialog == .None
+}
+
+test "a review goes to the default agent in the pull request's own checkout, rules last" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    s.workspace = W_OTHER
+    s.store.providers = [agent_named("claude", true), agent_named("codex", true)]
+    s.store.keep_app_value(DEFAULT_AGENT_KEY, "provider:codex")
+    s.work_update(.OpenPull(0), mut c)
+    s.work_update(.AskReview(.Custom), mut c)
+    s.ask_update(.Submit, mut c)
+    assert s.outbox.is_empty() && !s.ask.error.is_empty()
+    s.ask_update(.Area(.Typed("The lock order")), mut c)
+    s.ask_update(.Submit, mut c)
+    let .NewAgent { workspace, agent, prompt, .. } = s.outbox[0] else { assert false; return }
+    assert workspace == W_MAIN && agent == AgentRef { provider: "codex" }
+    let own = (try prompt.find("The lock order")).ok() ?? 0
+    let rules = (try prompt.find("## Rules for this session")).ok() ?? 0
+    assert own > 0 && rules > own
+}
+
+test "a pull request of no project here has nowhere to be reviewed" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    s.store.providers = [agent_named("claude", true)]
+    s.store.pulls[0].project = Id {}
+    s.work_update(.OpenPull(0), mut c)
+    s.work_update(.AskReview(.Standard), mut c)
+    s.ask_update(.Submit, mut c)
+    assert s.outbox.is_empty() && s.ask.error.contains("No checkout")
+}

@@ -1,0 +1,137 @@
+namespace forge
+
+/// How far the pointer may slip between press and release and still click.
+const CLICK_SLOP: f32 = 4.0
+const MAX_CURSOR_STEPS: u64 = 4096
+
+/// What letting the button go does, unless the pointer moves off first.
+priv enum Then {
+    Nothing
+    Open(LinkTo)
+    /// Walks the shell's cursor to the pressed cell, if nothing was printed since `seq`.
+    Place { seq: u64 }
+}
+
+pub struct Press { x: f32, y: f32, at: Spot, slipped: bool = false, then: Then = .Nothing }
+
+pub fn App.spot(s: App, x: f32, y: f32) -> Spot {
+    let col = std.f32.max(0.0, (x - TERM_PAD) / s.term.cell_w).to_u64()
+    let row = (y / s.term.cell_h).floor().to_i64()
+    Spot { line: row - s.term.scroll.to_i64(), col: std.num.min(col, s.term.grid.cols) }
+}
+
+pub fn App.term_press(mut s: App, x: f32, y: f32, clicks: u32, mods: ui.Mods) {
+    let at = s.spot(x, y)
+    s.term.held = mods
+    s.term.composing = ""
+    if mods.cmd && s.link_under(at) is .Some(link) {
+        s.term.press = .Some(Press { x, y, at, then: .Open(link.to.clone()) })
+        return
+    }
+    let plain = mods == ui.Mods {} && clicks <= 1 && s.term.scroll == 0
+    s.term.press = .Some(Press { x, y, at, then: if plain { .Place { seq: s.term.grid.seq } } else { .Nothing } })
+    s.term.selection = .Some(if clicks >= 2 { s.word_at(at, clicks >= 3) } else { Selection { from: at, to: at } })
+}
+
+pub fn App.term_drag(mut s: App, x: f32, y: f32) {
+    let to = s.spot(x, y)
+    let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
+    p.slipped = p.slipped || std.f32.abs(x - p.x) > CLICK_SLOP || std.f32.abs(y - p.y) > CLICK_SLOP
+    let selects = p.slipped && !(p.then is .Open(_))
+    s.term.press = .Some(move p)
+    if !selects { return }
+    if s.term.selection is .Some(sel) { s.term.selection = .Some(Selection { from: sel.from, to }) }
+}
+
+pub fn App.term_release(mut s: App, x: f32, y: f32, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
+    if s.term.selection is .Some(sel) && sel.from == sel.to { s.term.selection = .None }
+    if p.slipped { return }
+    match p.then {
+        .Nothing => ()
+        .Open(to) => s.open_link(to.clone(), mut c)
+        .Place { seq } => {
+            if s.term.scroll > 0 || s.term.grid.seq != seq || s.spot(x, y) != p.at || p.at.line < 0 { return }
+            let agent = if s.store.session_ix(s.session) is .Some(ix) { s.store.sessions[ix].kind == .Agent } else { false }
+            let bytes = s.term.grid.cursor_walk(p.at.line.to_u64(), p.at.col, agent)
+            s.term_update(.Bytes(bytes), mut c)
+        }
+    }
+}
+
+/// The arrow keys that walk the cursor to a cell; empty when they would not. Only along the
+/// cursor's own line: past a hard break a shell recalls its history instead of moving. An agent's
+/// prompt is on the alternate screen, where any other program gives arrows its own meaning.
+pub fn Grid.cursor_walk(g: Grid, row: u64, col: u64, agent: bool) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if g.modes.mouse > 0 || (g.modes.alt_screen && !agent) || !g.cursor.visible { return none }
+    if row >= g.rows || col >= g.cols || g.cursor.line >= g.rows || g.cursor.col >= g.cols { return none }
+    let target = row * g.cols + col
+    if g.cells[target].flags & WIDE_SPACER != 0 { target -= 1 }
+    let cursor = g.cursor.line * g.cols + g.cursor.col
+    let back = target < cursor
+    let (from, to) = if back { (target, cursor) } else { (cursor, target) }
+    if to - from > MAX_CURSOR_STEPS { return none }
+    for line in from / g.cols..to / g.cols { if !g.wrapped[line] { return none } }
+    let key = encode_key(if back { .Left } else { .Right }, ui.Mods {}, g.modes.app_cursor)
+    let out: Vec<u8> = []
+    for i in from..to { if g.cells[i].flags & WIDE_SPACER == 0 { out.append_copy(key) } }
+    out
+}
+
+// ---- Selecting
+
+priv fn is_word(c: Cell) -> bool {
+    let g = c.glyph
+    (g >= 'a' && g <= 'z') || (g >= 'A' && g <= 'Z') || (g >= '0' && g <= '9')
+        || g == '_' || g == '-' || g == '.' || g == '/' || g == '~' || g == ':' || g > 127
+}
+
+priv fn App.word_at(s: App, spot: Spot, whole: bool) -> Selection {
+    let g = s.term.grid
+    if whole {
+        return Selection { from: Spot { line: spot.line, col: 0 }, to: Spot { line: spot.line, col: g.cols } }
+    }
+    let a = spot.col
+    let b = spot.col
+    if !is_word(g.line_at(spot.line, a)) { return Selection { from: spot, to: Spot { line: spot.line, col: spot.col + 1 } } }
+    while a > 0 && is_word(g.line_at(spot.line, a - 1)) { a -= 1 }
+    while b < g.cols && is_word(g.line_at(spot.line, b)) { b += 1 }
+    Selection { from: Spot { line: spot.line, col: a }, to: Spot { line: spot.line, col: b } }
+}
+
+pub fn Selection.ordered(x: Selection) -> (Spot, Spot) {
+    if x.to.line < x.from.line || (x.to.line == x.from.line && x.to.col < x.from.col) { (x.to, x.from) } else { (x.from, x.to) }
+}
+
+pub fn App.selected_text(s: App) -> str {
+    let out = ""
+    let .Some(sel) = s.term.selection else { return out }
+    let (a, b) = sel.ordered()
+    let g = s.term.grid
+    let line = a.line
+    while line <= b.line {
+        let row = ""
+        let from = if line == a.line { a.col } else { 0 }
+        let to = if line == b.line { std.num.min(b.col, g.cols) } else { g.cols }
+        for col in from..to {
+            let cell = g.line_at(line, col)
+            if cell.flags & WIDE_SPACER == 0 { g.push_glyph(cell, mut row) }
+        }
+        out.push(row.trim_end_view())
+        if line < b.line { out.push("\n") }
+        line += 1
+    }
+    out
+}
+
+// ---- For programs that take the mouse
+
+pub fn button_code(b: ui.Button) -> u64 { match b { .Left => 0, .Middle => 1, .Right => 2 } }
+
+pub fn App.mouse_report(s: App, e: ui.InputEvent, button: u64, press: bool) -> ui.Reply<Msg> {
+    let at = s.spot(e.x, e.y)
+    if at.line < 0 { return .Take }
+    let col = std.num.min(at.col, s.term.grid.cols.saturating_sub(1))
+    .Send(.Term(.Bytes(mouse_bytes(button, col, at.line.to_u64(), press))))
+}

@@ -1,0 +1,108 @@
+namespace forge
+
+const DOC_BULLET: f32 = 5.0
+const DOC_TASK: f32 = 14.0
+const DOC_NUMBER_W: f32 = 28.0
+
+/// Paints the blocks on screen and nothing else, with the matches of `found` marked.
+pub fn App.paint_doc(s: App, mut v: ui.View<Msg>, d: Doc, found: Find, size: ui.Size, top: f32) {
+    let at = list_at(d.tops, top - DOC_PAD, size.h)
+    let buf = std.text.with_capacity(256)
+    for i in at.first..at.end { s.paint_block(mut v, d, found, i, DOC_PAD + d.tops[i] - top, d.tops[i + 1] - d.tops[i], mut buf) }
+}
+
+/// `span` reaches to the next block's text, over the space between them.
+priv fn App.paint_block(s: App, mut v: ui.View<Msg>, d: Doc, found: Find, i: u64, y: f32, span: f32, mut buf: str) {
+    let t: view Theme = s.theme
+    let b = d.blocks[i]
+    let more = i + 1 < d.blocks.len()
+    for k in 0..b.bars.len() {
+        let on = more && k < d.blocks[i + 1].bars.len()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(DOC_PAD + b.bars[k], y, 2.0, if on || !more { span } else { span - d.blocks[i + 1].above }), fill: t.border_strong })
+    }
+    let left = DOC_PAD + b.indent
+    let room = d.width - DOC_PAD - left
+    s.paint_mark(mut v, b.mark, left, y, b.kind.line_h())
+    match b.kind {
+        .Rule => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y, room, 1.0), fill: t.border_hi }) }
+        .Code { first, last } => s.paint_fence_line(mut v, d, found, i, ui.Rect.new(left, y, room, if last { span - (if more { d.blocks[i + 1].above } else { 0.0 }) } else { span }), first, last, mut buf)
+        .Cells { table, head, last } => {
+            let wide: f32 = 0.0
+            for w in d.tables[table].widths { wide += w }
+            let high = if last { span - (if more { d.blocks[i + 1].above } else { 0.0 }) } else { span }
+            if head { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y, wide, high), fill: t.surface, radius: RADIUS_MD }) }
+            if !last { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y + high - 1.0, wide, 1.0), fill: t.border }) }
+            s.paint_words(mut v, d, found, i, left, y + DOC_CELL_PAD_Y)
+        }
+        _ => s.paint_words(mut v, d, found, i, left, y)
+    }
+}
+
+priv fn App.paint_mark(s: App, mut v: ui.View<Msg>, mark: DocMark, left: f32, y: f32, line_h: f32) {
+    let t: view Theme = s.theme
+    match mark {
+        .None => ()
+        .Bullet => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left - 16.0, y + (line_h - DOC_BULLET) / 2.0, DOC_BULLET, DOC_BULLET), fill: t.muted, radius: DOC_BULLET / 2.0 }) }
+        .Number(n) => {
+            let font = ui.Font { align: .Right, ..ui.Font.sized(TEXT_UI, FACE) }
+            let _ = v.paint_text("$n.", ui.PaintText { at: ui.Rect.new(left - DOC_NUMBER_W - 8.0, y, DOC_NUMBER_W, line_h), color: t.muted, font })
+        }
+        .Task(done) => {
+            let at = ui.Rect.new(left - DOC_TASK - 8.0, y + (line_h - DOC_TASK) / 2.0, DOC_TASK, DOC_TASK)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: if done { t.accent.solid } else { t.ed_bg }, radius: RADIUS_SM, border_w: 1.0, border_color: if done { t.accent.solid } else { t.border_strong } })
+            if done { let _ = v.paint_text("✓", ui.PaintText { at, color: t.accent.fg, font: ui.Font { align: .Center, ..ui.Font.sized(TEXT_SMALL, FACE_SEMIBOLD) } }) }
+        }
+    }
+}
+
+priv fn App.paint_words(s: App, mut v: ui.View<Msg>, d: Doc, found: Find, i: u64, left: f32, top: f32) {
+    let t: view Theme = s.theme
+    let b = d.blocks[i]
+    let text: view str = d.lines[i].text
+    let high = b.kind.line_h()
+    let (lo, hi) = found.on_line(i)
+    for k in 0..b.words.len() {
+        let w = b.words[k]
+        let ink = b.runs[w.run].ink
+        let font = b.kind.font(ink)
+        let at = ui.Rect.new(left + w.x, top + w.line.to_f32() * high, w.w + 2.0, high)
+        let reach = b.reach(k) - w.x
+        if ink.code && (k == 0 || b.words[k - 1].run != w.run || b.words[k - 1].line != w.line) {
+            let last = k
+            while last + 1 < b.words.len() && b.words[last + 1].run == w.run && b.words[last + 1].line == w.line { last += 1 }
+            let wide = b.words[last].x + b.words[last].w - w.x + DOC_CHIP_PAD * 2.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x - DOC_CHIP_PAD, at.y + 3.0, wide, high - 6.0), fill: t.ed_bg.over_srgb(t.text, 0.08), radius: RADIUS_SM })
+        }
+        for h in lo..hi {
+            let hit = found.hits[h]
+            let from = std.num.max(hit.from, w.from)
+            let to = std.num.min(hit.to, w.to)
+            if from >= to { continue }
+            let x = at.x + s.files.preview.widths.span(text, w.from, from, font)
+            let wide = if hit.to > w.to { at.x + reach - x } else { s.files.preview.widths.span(text, from, to, font) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, at.y + 2.0, wide, high - 4.0), fill: s.hit_ink(hit) })
+        }
+        let color = if ink.link > 0 { t.accent.text } else if ink.struck { t.muted } else if b.kind is .Heading(level) { if level > 3 { t.muted } else { t.text_strong } } else if ink.strong { t.text_strong } else { t.text }
+        let _ = v.paint_text(text[w.from..w.to], ui.PaintText { at, color, font })
+        if ink.link > 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, at.y + high - 4.0, reach, 1.0), fill: t.accent.text.with_alpha(0.4) }) }
+        if ink.struck { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, at.y + high / 2.0, reach, 1.0), fill: t.muted }) }
+    }
+}
+
+priv fn App.paint_fence_line(s: App, mut v: ui.View<Msg>, d: Doc, found: Find, i: u64, box: ui.Rect, first: bool, last: bool, mut buf: str) {
+    let t: view Theme = s.theme
+    // Only the ends are round: the square half over the inner edge joins the lines into one box.
+    let _ = v.paint_rect(ui.PaintRect { at: box, fill: t.surface, radius: if first || last { RADIUS_MD } else { 0.0 } })
+    if first && !last { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x, box.y + RADIUS_MD, box.w, box.h - RADIUS_MD), fill: t.surface }) }
+    if last && !first { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(box.x, box.y, box.w, box.h - RADIUS_MD), fill: t.surface }) }
+    let line = d.lines[i]
+    let cells = code_cells_in(box.w)
+    let rows = std.num.max((code_cells_before(line.text, line.text.len()) + cells - 1) / cells, 1)
+    let (lo, hi) = found.on_line(i)
+    for r in 0..rows {
+        let y = box.y + (if first { DOC_CODE_PAD } else { 0.0 }) + r.to_f32() * DOC_CODE_LINE_H
+        let p = CodeStrip { x: box.x + DOC_CODE_PAD, y, cw: CODE_CELL_W, h: DOC_CODE_LINE_H, left: r * cells, right: (r + 1) * cells }
+        for h in lo..hi { let hit = found.hits[h]; paint_cells(mut v, line.text, hit.from, hit.to, p, s.hit_ink(hit)) }
+        paint_code_line(mut v, line, p, t, ui.Font.sized(CODE_PT, ui.FACE_MONO), mut buf)
+    }
+}

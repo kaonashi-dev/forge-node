@@ -1,0 +1,76 @@
+namespace forge
+
+// What the text says about the caret: the bracket that matches, and where else a selection occurs.
+
+const BRACKET_SCAN: u64 = 65_536
+const ECHO_MAX: u64 = 128
+
+priv fn bracket_other(c: u8) -> (u8, bool) {
+    match c { '(' => (')', true), '[' => (']', true), '{' => ('}', true), ')' => ('(', false), ']' => ('[', false), '}' => ('{', false), _ => (0, true) }
+}
+
+/// Whether a byte of a line is in a string or a comment, where a bracket is only a character.
+priv fn CodeLine.is_quoted(r: CodeLine, at: u64) -> bool {
+    for s in r.spans { if at < s.end { return s.tone is .StringLit || s.tone is .Comment } }
+    false
+}
+
+/// The pair of brackets the caret is just after the end of, or at the start of.
+pub fn TextBuf.bracket_pair(b: TextBuf) -> Option<(CodePos, CodePos)> {
+    let at = b.caret
+    let row = b.rows[at.line]
+    if at.col > 0 && !bracket_other(row.text.byte(at.col - 1)).1 && !row.is_quoted(at.col - 1) {
+        let here = CodePos { line: at.line, col: at.col - 1 }
+        return match b.bracket_from(here) { .Some(open) => .Some((open, here)), .None => .None }
+    }
+    if at.col >= row.text.len() || bracket_other(row.text.byte(at.col)).0 == 0 || !bracket_other(row.text.byte(at.col)).1 || row.is_quoted(at.col) { return .None }
+    match b.bracket_from(at) { .Some(close) => .Some((at, close)), .None => .None }
+}
+
+/// The bracket that pairs with the one at a place, within a bounded reach.
+priv fn TextBuf.bracket_from(b: TextBuf, from: CodePos) -> Option<CodePos> {
+    let own = b.rows[from.line].text.byte(from.col)
+    let (other, down) = bracket_other(own)
+    let depth: u64 = 0
+    let read: u64 = 0
+    let line = from.line
+    loop {
+        let text: [u8] = b.rows[line].text
+        let n = if line != from.line { text.len } else if down { text.len - from.col } else { from.col + 1 }
+        for i in 0..n {
+            let col = if !down { n - 1 - i } else if line == from.line { from.col + i } else { i }
+            if text[col] != own && text[col] != other { continue }
+            if b.rows[line].is_quoted(col) { continue }
+            if text[col] == own { depth += 1 } else { depth -= 1 }
+            if depth == 0 { return .Some(CodePos { line, col }) }
+        }
+        read += n + 1
+        if read > BRACKET_SCAN || (if down { line + 1 == b.rows.len() } else { line == 0 }) { return .None }
+        line = if down { line + 1 } else { line - 1 }
+    }
+}
+
+/// The text whose other occurrences are lit: one selection within a line, with something in it.
+pub fn TextBuf.echoed(b: TextBuf) -> Option<(CodePos, CodePos)> {
+    if b.caret == b.anchor || !b.others.is_empty() { return .None }
+    let (from, to) = b.selection()
+    if from.line != to.line || to.col - from.col > ECHO_MAX { return .None }
+    let text: view str = b.rows[from.line].text[from.col..to.col]
+    if text.trim().is_empty() { .None } else { .Some((from, to)) }
+}
+
+/// Washes the other places on a line that hold what is selected.
+pub fn paint_echoes(mut v: ui.View<Msg>, b: TextBuf, of: (CodePos, CodePos), line: u64, p: CodeStrip, t: Theme) {
+    let what: view str = b.rows[of.0.line].text[of.0.col..of.1.col]
+    let text: view str = b.rows[line].text
+    let from: u64 = 0
+    while (try text.find_from(what, from)).ok() is .Some(at) {
+        from = at + what.len()
+        if line == of.0.line && at == of.0.col { continue }
+        paint_cells(mut v, text, at, from, p, t.ed_match)
+    }
+}
+
+pub fn paint_brackets(mut v: ui.View<Msg>, b: TextBuf, pair: (CodePos, CodePos), line: u64, p: CodeStrip, t: Theme) {
+    for at in [pair.0, pair.1] { if at.line == line { paint_cells(mut v, b.rows[line].text, at.col, at.col + 1, p, t.ed_bracket) } }
+}

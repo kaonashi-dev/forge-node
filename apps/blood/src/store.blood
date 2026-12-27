@@ -14,7 +14,13 @@ pub struct Store {
     pub external: Vec<External> = []
     pub actions: Vec<ProjectAction> = []
     pub profiles: Vec<Profile> = []
+    /// Worktrees every project's rescan leaves out.
+    pub ignores: Vec<IgnoreRule> = []
+    pub spec_runs: Vec<SpecRun> = []
     /// Interface choices the daemon keeps for every client.
+    pub shares: Vec<ShareRule> = []
+    /// What each provider says is left of a subscription.
+    pub allowances: Vec<Allowance> = []
     pub app_state: Vec<(str, str)> = []
     /// Bumped by every change, so derived rows rebuild only when something moved.
     pub rev: u64 = 0
@@ -25,6 +31,17 @@ pub fn Store.new() -> Store { Store {} }
 pub fn Store.project_ix(s: Store, id: Id) -> Option<u64> {
     for i in 0..s.projects.len() { if s.projects[i].id == id { return .Some(i) } }
     .None
+}
+
+/// A project's own checkout, or the first there is.
+pub fn Store.main_of(st: Store, project: Id) -> Option<Id> {
+    let any: Option<Id> = .None
+    for w in st.workspaces {
+        if w.project != project { continue }
+        if w.main { return .Some(w.id) }
+        if any is .None { any = .Some(w.id) }
+    }
+    any
 }
 
 pub fn Store.workspace_ix(s: Store, id: Id) -> Option<u64> {
@@ -72,10 +89,16 @@ pub fn Store.apply_snapshot(mut s: Store, d: msgpack.Doc, n: msgpack.Node) {
     }
     if d.get(n, "agent_profiles") is .Some(list) {
         let it = d.array_iter(list)
-        while it.next() is .Some(x) { s.profiles.push(Profile { id: get_id(d, x, "id"), name: get_str(d, x, "name") }) }
+        while it.next() is .Some(x) { s.profiles.push(decode_profile(d, x)) }
     }
     s.groups.clear()
     s.app_state.clear()
+    s.ignores.clear()
+    s.read_ignores(d, d.get(n, "worktree_ignores"))
+    s.shares.clear()
+    s.read_shares(d, d.get(n, "worktree_shares"))
+    s.allowances = allowances_of(d, n)
+    s.read_spec_runs(d, n)
     if d.get(n, "project_groups") is .Some(list) {
         let it = d.array_iter(list)
         while it.next() is .Some(x) { s.groups.push(ProjectGroup { id: get_id(d, x, "id"), name: get_str(d, x, "name") }) }
@@ -113,6 +136,18 @@ pub fn Store.apply_snapshot(mut s: Store, d: msgpack.Doc, n: msgpack.Node) {
     s.rev += 1
 }
 
+priv fn Store.read_ignores(mut s: Store, d: msgpack.Doc, list: Option<msgpack.Node>) {
+    let .Some(rules) = list else { return }
+    let it = d.array_iter(rules)
+    while it.next() is .Some(x) { s.ignores.push(decode_ignore(d, x)) }
+}
+
+priv fn Store.read_shares(mut s: Store, d: msgpack.Doc, list: Option<msgpack.Node>) {
+    let .Some(rules) = list else { return }
+    let it = d.array_iter(rules)
+    while it.next() is .Some(x) { s.shares.push(decode_share(d, x)) }
+}
+
 priv fn Store.put_project(mut s: Store, move p: Project) {
     match s.project_ix(p.id) {
         .Some(i) => s.projects[i] = move p
@@ -142,15 +177,17 @@ pub fn Store.apply_event(mut s: Store, d: msgpack.Doc, name: str, n: msgpack.Nod
             let id = get_id(d, n, "project_id")
             s.projects.retain { p => p.id != id }
             s.workspaces.retain { w => w.project != id }
+            s.spec_runs.retain { r => r.project != id }
         }
         "ProjectGroupCreated" | "ProjectGroupUpdated" => {
             let id = get_id(d, n, "id")
-            let name = get_str(d, n, "name")
-            match s.groups.find_index({ g => g.id == id }) { .Some(i) => s.groups[i].name = move name, .None => s.groups.push(ProjectGroup { id, name: move name }) }
+            let label = get_str(d, n, "name")
+            match s.groups.find_index({ g => g.id == id }) { .Some(i) => s.groups[i].name = move label, .None => s.groups.push(ProjectGroup { id, name: move label }) }
         }
         "ProjectGroupRemoved" => {
             let id = get_id(d, n, "project_group_id")
             s.groups.retain { g => g.id != id }
+            for i in 0..s.projects.len() { if s.projects[i].group == id { s.projects[i].group = Id.none() } }
         }
         "WorkspaceCreated" | "WorkspaceUpdated" => s.put_workspace(decode_workspace(d, n))
         "WorkspaceRemoved" => {
@@ -170,6 +207,29 @@ pub fn Store.apply_event(mut s: Store, d: msgpack.Doc, name: str, n: msgpack.Nod
                 while it.next() is .Some(x) { s.actions.push(decode_action(d, x)) }
             }
         }
+        "AgentProfilesChanged" => {
+            s.profiles.clear()
+            if d.get(n, "profiles") is .Some(list) {
+                let it = d.array_iter(list)
+                while it.next() is .Some(x) { s.profiles.push(decode_profile(d, x)) }
+            }
+        }
+        "AgentDetectionChanged" => if d.get(n, "results") is .Some(list) {
+            let it = d.array_iter(list)
+            while it.next() is .Some(x) { if s.provider_ix(get_str(d, x, "provider_id")) is .Some(i) { s.providers[i].detected(d, x) } }
+        }
+        "ProjectWorktreeIgnoresChanged" => {
+            let id = get_id(d, n, "project_id")
+            s.ignores.retain { r => r.project != id }
+            s.read_ignores(d, d.get(n, "rules"))
+        }
+        "ProjectSharesChanged" => {
+            let id = get_id(d, n, "project_id")
+            s.shares.retain { r => r.project != id }
+            s.read_shares(d, d.get(n, "rules"))
+        }
+        "ProviderUsageChanged" => s.allowances = allowances_of(d, n)
+        "SpecRunUpdated" => s.put_spec_run(decode_spec_run(d, n))
         "PullRequestsUpdated" => if d.get(n, "state") is .Some(p) { s.read_pulls(d, p) }
         _ => return false
     }

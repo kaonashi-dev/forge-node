@@ -1,0 +1,7 @@
+namespace forge
+
+/// Runs a short command to its end; false when it could not start or did not succeed.
+pub fn runs(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let ended: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(argv))
+    ended is .Some(_)
+}

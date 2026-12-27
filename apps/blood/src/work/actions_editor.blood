@@ -1,0 +1,202 @@
+namespace forge
+
+const ACTION_ROW_H: f32 = 26.0
+const ACTION_CAPTION_H: f32 = 28.0
+/// The dialog's height around its two columns.
+const EDITOR_REST: f32 = 250.0
+
+pub enum ActionsMsg {
+    Filter(str)
+    /// Shows a line of the list in the form.
+    Open(u64)
+    /// Ticks or unticks a row.
+    Include(u64)
+    Add
+    /// Drops the row this dialog added.
+    Drop
+    /// Moves the open row among its neighbours of the same kind; true is down.
+    Move(bool)
+    Label(str)
+    Command(str)
+    Kind(ActionKind)
+    Folder(str)
+    Pinned
+    Single
+    Ready(ReadyKind)
+    Pattern(str)
+    Port(str)
+    PerWorktree
+    /// Waits, or no longer waits, for another action.
+    After(Id)
+}
+
+@derive(Eq)
+pub enum ActionLine { Caption(str), Row(u64) }
+
+pub struct ActionsDraft {
+    pub load: Load = .Idle
+    pub rows: Vec<DraftRow> = []
+    /// What the list shows of `rows`; `Ask.picked` is one of these.
+    pub lines: Vec<ActionLine> = []
+    pub filter: str = ""
+    /// The files something was read from.
+    pub from: Vec<str> = []
+    /// The checkout has a `.forge/actions.toml`, and why it could not be read.
+    pub offered: bool = false
+    pub offer_error: str = ""
+    pub cut: bool = false
+}
+
+pub fn App.open_actions(mut s: App, workspace: Id, mut c: ui.Cmds<Msg>) {
+    let .Some(wx) = s.store.workspace_ix(workspace) else { return }
+    let project = s.store.workspaces[wx].project
+    s.work.menu = .None
+    s.agents.actions = ActionsDraft { load: .Loading }
+    update(mut s, .Dialog(.EditActions), mut c)
+    s.ask.workspace = workspace
+    s.ask.project = project
+    s.send(.SuggestActions { workspace })
+}
+
+/// Drafts the rows once: a later change of the store never wipes what is being typed.
+priv fn App.draft_actions(mut s: App, move from: Suggested) {
+    let files: Vec<str> = []
+    for x in from.found { if !files.contains(x.from) { files.push(x.from.clone()) } }
+    s.agents.actions.from = move files
+    s.agents.actions.cut = from.cut
+    if from.repo is .Some(file) { s.agents.actions.offered = true; s.agents.actions.offer_error = file.error.clone() }
+    let project = s.ask.project
+    s.agents.actions.rows = s.draft_rows(project, move from)
+    s.list_actions(0)
+}
+
+pub fn App.suggestions_arrived(mut s: App, workspace: Id, d: msgpack.Doc, body: msgpack.Node) {
+    if s.dialog != .EditActions || workspace != s.ask.workspace || s.agents.actions.load != .Loading { return }
+    s.agents.actions.load = .Ready
+    let repo: Option<RepoActions> = match d.get(body, "repo_file") { .Some(n) => if d.kind(n) == .Map { .Some(decode_repo_actions(d, n)) } else { .None }, .None => .None }
+    s.draft_actions(Suggested { found: decode_suggestions(d, body, "suggestions"), repo: move repo, cut: get_bool(d, body, "truncated") })
+}
+
+/// The saved actions can still be edited.
+pub fn App.suggestions_failed(mut s: App, workspace: Id, message: str) {
+    if s.dialog != .EditActions || workspace != s.ask.workspace || s.agents.actions.load != .Loading { return }
+    s.agents.actions.load = .Failed
+    s.draft_actions(Suggested {})
+    s.ask.error = "The project's files could not be read: $message"
+}
+
+/// Rebuilds the list and opens row `want`, or the first one listed when that is filtered out.
+priv fn App.list_actions(mut s: App, want: u64) {
+    let needle = std.text.lower(s.agents.actions.filter.trim())
+    let lines: Vec<ActionLine> = []
+    let tops: Vec<f32> = [0.0]
+    let y: f32 = 0.0
+    let first: Option<u64> = .None
+    let found: Option<u64> = .None
+    for origin in [Origin.Saved, Origin.Suggested, Origin.Repo] {
+        let named = false
+        for i in 0..s.agents.actions.rows.len() {
+            let r = s.agents.actions.rows[i]
+            if r.origin != origin || !r.matches(needle) { continue }
+            if !named {
+                named = true
+                lines.push(.Caption(match origin { .Saved => "Saved", .Suggested => "Suggested", .Repo => "From .forge/actions.toml" }))
+                y += ACTION_CAPTION_H
+                tops.push(y)
+            }
+            if first is .None { first = .Some(lines.len()) }
+            if i == want { found = .Some(lines.len()) }
+            lines.push(.Row(i))
+            y += ACTION_ROW_H
+            tops.push(y)
+        }
+    }
+    s.ask.picked = found ?? (first ?? 0)
+    s.agents.actions.lines = move lines
+    s.ask.tops = move tops
+    s.reveal()
+}
+
+/// The row the form shows.
+pub fn App.open_row(s: App) -> Option<u64> {
+    if s.ask.picked >= s.agents.actions.lines.len() { return .None }
+    if s.agents.actions.lines[s.ask.picked] is .Row(ix) { .Some(ix) } else { .None }
+}
+
+pub fn App.actions_room(s: App) -> f32 { std.num.clamp(s.win_h - EDITOR_REST, 180.0, 420.0) }
+
+pub fn App.actions_update(mut s: App, move msg: ActionsMsg) {
+    s.ask.error = ""
+    let at = s.open_row()
+    match move msg {
+        .Filter(text) => { s.agents.actions.filter = move text; s.list_actions(at ?? 0) }
+        .Open(line) => if line < s.agents.actions.lines.len() && s.agents.actions.lines[line] is .Row(_) { s.ask.picked = line }
+        .Include(ix) => if ix < s.agents.actions.rows.len() {
+            s.agents.actions.rows[ix].include = !s.agents.actions.rows[ix].include
+            s.list_actions(ix)
+        }
+        .Add => s.add_action()
+        edit => if at is .Some(ix) { s.edit_action(ix, move edit) }
+    }
+}
+
+priv fn App.add_action(mut s: App) {
+    if s.agents.actions.load == .Loading { return }
+    let a = ProjectAction { id: s.mint_id(), project: s.ask.project, label: "", created_at: s.stamp() }
+    s.agents.actions.filter = ""
+    s.agents.actions.rows.push(DraftRow { action: move a, fresh: true })
+    let last = s.agents.actions.rows.len() - 1
+    s.list_actions(last)
+}
+
+priv fn App.edit_action(mut s: App, ix: u64, move msg: ActionsMsg) {
+    match move msg {
+        .Drop => {
+            if !s.agents.actions.rows[ix].fresh { return }
+            let _ = (try s.agents.actions.rows.remove(ix)).ok()
+            s.list_actions(0)
+        }
+        .Move(down) => if s.row_neighbour(ix, down) is .Some(to) {
+            s.agents.actions.rows.swap(ix, to)
+            s.list_actions(to)
+        }
+        .Label(text) => s.agents.actions.rows[ix].action.label = move text
+        .Command(text) => s.agents.actions.rows[ix].action.command = move text
+        .Kind(kind) => s.agents.actions.rows[ix].action.kind = kind
+        .Folder(text) => s.agents.actions.rows[ix].action.cwd = move text
+        .Pinned => s.agents.actions.rows[ix].action.pinned = !s.agents.actions.rows[ix].action.pinned
+        .Single => s.agents.actions.rows[ix].action.single = !s.agents.actions.rows[ix].action.single
+        .Ready(kind) => s.agents.actions.rows[ix].set_ready(kind)
+        .Pattern(text) => s.agents.actions.rows[ix].set_pattern(text)
+        .Port(text) => s.agents.actions.rows[ix].set_port(text)
+        .PerWorktree => if s.agents.actions.rows[ix].action.port is .Some(p) {
+            let turned = ActionPort { base: p.base, per_worktree: !p.per_worktree }
+            s.agents.actions.rows[ix].action.port = .Some(turned)
+        }
+        .After(id) => {
+            if s.agents.actions.rows[ix].action.depends_on.contains(id) { s.agents.actions.rows[ix].action.depends_on.retain { x => x != id } } else { s.agents.actions.rows[ix].action.depends_on.push(id) }
+        }
+        .Filter(_) | .Open(_) | .Include(_) | .Add => ()
+    }
+}
+
+/// The nearest listed row of the same kind above or below.
+pub fn App.row_neighbour(s: App, ix: u64, down: bool) -> Option<u64> {
+    let needle = std.text.lower(s.agents.actions.filter.trim())
+    let rows = s.agents.actions.rows.len()
+    let at = ix
+    loop {
+        if if down { at + 1 >= rows } else { at == 0 } { return .None }
+        at = if down { at + 1 } else { at - 1 }
+        let r = s.agents.actions.rows[at]
+        if r.origin == s.agents.actions.rows[ix].origin && r.matches(needle) { return .Some(at) }
+    }
+}
+
+pub fn App.actions_request(s: App) -> Result<Req, str> {
+    if s.agents.actions.load == .Loading { return .Err("Still reading the project's files") }
+    match move checked_set(s.agents.actions.rows) {
+        .Ok(actions) => .Ok(.SetActions { project: s.ask.project, actions: move actions })
+        .Err(why) => .Err(why)
+    }
+}

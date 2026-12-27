@@ -1,0 +1,182 @@
+namespace forge
+
+const SHARE_BADGE_W: f32 = 150.0
+
+const SHARE_HOW_NOTES: [(str, str); 4] = [
+    ("Link", "One file, every worktree: an edit is visible everywhere. The project's own file moves into a shared store, after a backup. Some editors replace a link when they save; Forge Node notices and says so.")
+    ("Copy", "An independent copy per worktree. Nothing a worktree does can reach the others.")
+    ("Clone", "A copy-on-write clone: instant and free for a big directory, and independent afterwards. Falls back to a full copy where the filesystem cannot.")
+    ("Run a command", "Produce it instead of sharing it. Right for dependencies, because two branches can disagree on a lockfile.")
+]
+
+priv fn share_msg(move m: ShareMsg) -> Msg { .Ask(.Settings(.Shares(move m))) }
+
+priv fn ShareState.ink(x: ShareState, t: Theme) -> ui.Color { if x == .Applied { t.success.text } else if x.bad() { t.danger.text } else { t.warning.text } }
+
+pub fn App.page_shared(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let project = s.share_project()
+    let .Some(px) = s.store.project_ix(project) else {
+        v.text("none", "Open a checkout to reach its shared files.", v.style(type_style(TEXT_UI, FACE, t.subtle)))
+        return
+    }
+    let shares = s.settings.shares
+    if s.store.projects.len() > 1 {
+        choice_chips(mut v, "projects", [p.name.clone() for p in s.store.projects], .Some(px), s.column_w(), t, { i => share_msg(.For(s.store.projects[i].id)) })
+    }
+    if !shares.error.is_empty() { v.text_box("error", shares.error, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.warning.text))) }
+    let rules = s.share_rules(project)
+    let name = s.store.projects[px].name
+    let why = if rules.is_empty() { "$name has no rules of its own, so the [worktrees] copy list and setup_script in config.toml are what runs." }
+        else { "They apply to every checkout of $name, the main one included. Each new worktree gets them as it is made." }
+    section(mut v, "rules", "Project rules · $name", why, t, { mut v =>
+        kit_button(mut v, "all", "Apply to all checkouts", .Outline, .Small, !rules.is_empty() && shares.applying.len() == 0, t, share_msg(.Apply(.None)))
+    }, { mut v =>
+        for i in 0..rules.len() { s.share_row(mut v, rules[i], i, rules.len()) }
+        card_row(mut v, "add", rules.is_empty(), t) { mut v =>
+            v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+                v.row("f", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                    v.row("e", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        entry(mut v, "path", "A path in the repository, such as .env.local", shares.path, t) { move text => share_msg(.Path(move text)) }
+                        v.on_key(.Enter, ui.Mods {}, share_msg(.Add))
+                    }
+                    kit_button(mut v, "browse", "Browse…", .Outline, .Small, true, t, share_msg(.Browse))
+                    kit_button(mut v, "go", "Add", .Contrast, .Small, !shares.path.trim().is_empty(), t, share_msg(.Add))
+                }
+                if !shares.path_error.is_empty() { v.text_box("bad", shares.path_error, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.danger.text))) }
+            }
+        }
+    })
+    s.share_checkouts(mut v, project)
+    s.share_found(mut v)
+    section(mut v, "means", "What each strategy means", "", t, { _ => () }, { mut v =>
+        for i in 0..SHARE_HOW_NOTES.len { setting(mut v, "m$i", i == 0, SHARE_HOW_NOTES[i].0, SHARE_HOW_NOTES[i].1, t) { _ => () } }
+    })
+}
+
+priv fn App.share_row(s: App, mut v: ui.View<Msg>, r: ShareRule, ix: u64, count: u64) {
+    let t: view Theme = s.theme
+    let open = s.settings.shares.open == r.id
+    let mono = type_style(TEXT_SMALL, ui.FACE_MONO, if r.on { t.text } else { t.subtle })
+    card_row(mut v, "r$ix", ix == 0, t) { mut v =>
+        v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_6 }) { mut v =>
+            v.row("line", ui.Box { h: .Hug, align: .Center, gap: SPACE_5 }) { mut v =>
+                v.row("open", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: SPACE_3 }) { mut v =>
+                    glyph(mut v, "c", if open { .ChevronDown } else { .ChevronRight }, ICON_BUTTON, t.muted)
+                    v.text("p", elide_head(mut v, r.path, mono.font, s.column_w() - 460.0), v.style(mono))
+                }
+                v.on_click(share_msg(.Unfold(r.id)))
+                v.describe(if open { ui.EXPANDED } else { 0u8 }, "Details of ${r.path}")
+                segments(mut v, t) { mut v => for i in 0..SHARE_HOWS.len { segment(mut v, SHARE_HOWS[i], SHARE_HOWS[i], r.how.ix() == i, t, share_msg(.Strategy(r.id, i))) } }
+                let (applied, total, worst) = s.share_summary(r.id, r.project)
+                let (word, ink) = if !r.on { ("off", t.subtle) } else if worst is .Some(x) { (x.label(), x.ink(t)) } else { ("applied in $applied/$total", if applied == 0 { t.subtle } else { t.success.text }) }
+                let small = type_style(TEXT_SMALL, FACE, ink)
+                v.text_box("s", elide(mut v, word, small.font, SHARE_BADGE_W), .Fixed(SHARE_BADGE_W), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..small }))
+                plain_switch(mut v, r.on, t, share_msg(.Switch(r.id)))
+            }
+            if open { s.share_details(mut v, r, ix, count) }
+        }
+    }
+}
+
+priv fn App.share_details(s: App, mut v: ui.View<Msg>, r: ShareRule, ix: u64, count: u64) {
+    let t: view Theme = s.theme
+    let shares = s.settings.shares
+    v.col("more", ui.Box { h: .Hug, gap: SPACE_4, pad: ui.Insets { left: ICON_BUTTON + SPACE_3, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        if r.how is .Run { command, .. } {
+            v.row("command", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.row("e", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    entry(mut v, "run", "pnpm install", shares.command, t) { move text => share_msg(.Command(move text)) }
+                    v.on_key(.Enter, ui.Mods {}, share_msg(.KeepCommand(r.id)))
+                }
+                kit_button(mut v, "keep", "Save", .Contrast, .Small, shares.command.trim() != command, t, share_msg(.KeepCommand(r.id)))
+            }
+            if command.is_empty() { v.text_box("empty", "Nothing runs until it has a command.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text))) }
+        }
+        for at in s.checkouts(r.project) {
+            let w = s.store.workspaces[at]
+            v.row_at("at", at, ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.text("n", w.label(), v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+                let (word, ink) = match s.share_state(r.id, w.id) { .Some(x) => (x.label(), x.ink(t)), .None => (if r.on { "not checked" } else { "off" }, t.subtle) }
+                v.text("s", word, v.style(type_style(TEXT_SMALL, FACE, ink)))
+                v.space()
+                let busy = shares.applying.contains(w.id)
+                kit_button(mut v, "again", if busy { "Applying…" } else { "Re-apply" }, .Outline, .Small, r.on && !busy, t, share_msg(.Reapply { rule: r.id, workspace: .Some(w.id) }))
+            }
+        }
+        v.text_box("note", "Re-applying backs up and replaces what is there.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        if shares.removing is .Some(what) {
+            v.text_box("ask", "Stop sharing ${r.path}? The rule goes either way. What happens to the files it already put in each checkout is up to you.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.text)))
+            check_row(mut v, "leave", "Leave the files as they are", what == .Leave, t, share_msg(.Removing(.Some(.Leave))))
+            check_row(mut v, "clean", "Delete what Forge Node wrote (never a file you changed)", what == .Injected, t, share_msg(.Removing(.Some(.Injected))))
+            if r.how == .Link { check_row(mut v, "real", "Turn links into real files", what == .Materialize, t, share_msg(.Removing(.Some(.Materialize)))) }
+            v.row("sure", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.space()
+                kit_button(mut v, "no", "Cancel", .Ghost, .Small, true, t, share_msg(.Removing(.None)))
+                kit_button(mut v, "yes", "Remove the rule", .Danger, .Small, true, t, share_msg(.Remove(r.id)))
+            }
+        } else {
+            v.row("acts", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                kit_button(mut v, "up", "Move up", .Ghost, .Small, ix > 0, t, share_msg(.Move(r.id, false)))
+                kit_button(mut v, "down", "Move down", .Ghost, .Small, ix + 1 < count, t, share_msg(.Move(r.id, true)))
+                v.space()
+                kit_button(mut v, "every", "Re-apply everywhere", .Ghost, .Small, r.on && shares.applying.len() == 0, t, share_msg(.Reapply { rule: r.id, workspace: .None }))
+                kit_button(mut v, "remove", "Remove rule…", .Danger, .Small, true, t, share_msg(.Removing(.Some(.Leave))))
+            }
+        }
+    }
+}
+
+priv fn App.share_checkouts(s: App, mut v: ui.View<Msg>, project: Id) {
+    let t: view Theme = s.theme
+    let shares = s.settings.shares
+    section(mut v, "places", "Checkouts", "Applying puts in what is missing and never replaces a file that is already there.", t, { _ => () }, { mut v =>
+        let first = true
+        for at in s.checkouts(project) {
+            let w = s.store.workspaces[at]
+            let busy = shares.applying.contains(w.id)
+            let plan = shares.plans.lookup(w.id)
+            card_row(mut v, "w$at", first, t) { mut v =>
+                v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+                    v.row("l", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                        v.text("n", w.label(), v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                        if w.id == s.workspace { v.text("here", "open now", v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+                        v.space()
+                        kit_button(mut v, "see", if plan is .Some(_) { "Hide" } else { "Preview" }, .Ghost, .Small, true, t, share_msg(.Preview(w.id)))
+                        kit_button(mut v, "go", if busy { "Applying…" } else { "Apply missing files" }, .Outline, .Small, !busy, t, share_msg(.Apply(.Some(w.id))))
+                    }
+                    if plan is .Some(lines) {
+                        if lines.is_empty() { v.text("p", "Nothing to do here.", v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+                        for i in 0..lines.len() { v.row_at("p", i, ui.Box { h: .Hug }) { mut v => v.text_box("t", lines[i], .Fill, .Hug, v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.muted))) } }
+                    }
+                }
+            }
+            first = false
+        }
+    })
+}
+
+priv fn App.share_found(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let shares = s.settings.shares
+    section(mut v, "found", "Detected, not shared yet", "What this repository ignores, with what Forge Node would do about it.", t, { mut v =>
+        kit_button(mut v, "scan", if shares.scanning { "Scanning…" } else { "Scan again" }, .Ghost, .Small, !shares.scanning, t, share_msg(.Scan))
+    }, { mut v =>
+        let rules = s.share_rules(s.share_project())
+        let first = true
+        for i in 0..shares.found.len() {
+            let f = shares.found[i]
+            if rules.any({ r => r.path == f.path }) { continue }
+            card_row(mut v, "f$i", first, t) { mut v =>
+                let mono = type_style(TEXT_SMALL, ui.FACE_MONO, t.text)
+                v.text("p", elide_head(mut v, f.path, mono.font, s.column_w() - 340.0), v.style(mono))
+                v.text("k", if f.bytes is .Some(n) { "${class_label(f.class)} · ${share_size(n)}" } else { class_label(f.class) }, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+                v.space()
+                kit_button(mut v, "take", "Share as ${std.text.lower(SHARE_HOWS[f.how.ix()])}", .Outline, .Small, true, t, share_msg(.Take(i)))
+            }
+            first = false
+        }
+        if first { card_row(mut v, "none", true, t) { mut v => v.text("t", if shares.scanning { "Scanning…" } else { "Nothing left to propose." }, v.style(type_style(TEXT_UI, FACE, t.subtle))) } }
+        if shares.cut { card_row(mut v, "cut", false, t) { mut v => v.text_box("t", "The scan stopped at its budget, so this list is not the whole tree.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text))) } }
+    })
+}

@@ -1,0 +1,134 @@
+namespace forge
+
+priv fn saved(s: App) -> Profile {
+    if s.agents_request() is .Ok(.SaveProfile(p)) { return p.clone() }
+    Profile { id: Id {} }
+}
+
+test "a new profile starts on an installed agent and sends every field" {
+    let s = with_profiles()
+    s.store.providers[1].config_help = .Some("A separate account.")
+    agents(mut s, .NewProfile)
+    assert s.dialog == .EditProfile
+    assert s.agents_request() is .Err(why) && why.contains("name")
+    agents(mut s, .Profile(.Name("  Personal ")))
+    agents(mut s, .Profile(.Executable("/opt/claude")))
+    agents(mut s, .Profile(.ConfigDir(".claude-personal")))
+    tell(mut s, .Area(.Typed("--model opus --say 'be terse'")))
+    let p = saved(s)
+    assert p.provider == CLAUDE && p.name == "Personal" && !p.id.is_none() && !p.created_at.is_empty()
+    assert p.executable == .Some("/opt/claude") && p.config_dir == .Some(".claude-personal")
+    assert p.args == ["--model", "opus", "--say", "be terse"]
+}
+
+test "an edit keeps the profile's id, agent and date" {
+    let s = with_profiles()
+    agents(mut s, .EditProfile(WORK))
+    assert s.ask.area.text == "--model opus"
+    agents(mut s, .Profile(.Provider("plain")))
+    agents(mut s, .Profile(.Name("Day job")))
+    let p = saved(s)
+    assert p.id == WORK && p.provider == CLAUDE && p.created_at == "2026-12-01T00:00:00Z"
+    assert p.name == "Day job" && p.args == ["--model", "opus"] && p.executable is .None
+}
+
+test "a folder typed for an agent that has none is not sent" {
+    let s = with_profiles()
+    agents(mut s, .NewProfile)
+    agents(mut s, .Profile(.Name("Other")))
+    agents(mut s, .Profile(.ConfigDir("somewhere")))
+    assert saved(s).config_dir is .None
+}
+
+test "a name taken by the same agent and an open quote are refused here" {
+    let s = with_profiles()
+    agents(mut s, .NewProfile)
+    agents(mut s, .Profile(.Name("work")))
+    assert s.agents_request() is .Err(taken) && taken.contains("Work")
+    agents(mut s, .Profile(.Name("Home")))
+    tell(mut s, .Area(.Typed("--say \"oops")))
+    assert s.agents_request() is .Err(open) && open.contains("closed")
+}
+
+test "a refused profile stays on screen with the daemon's reason, and an accepted one closes" {
+    let s = with_profiles()
+    agents(mut s, .EditProfile(WORK))
+    tell(mut s, .Submit)
+    assert s.outbox.len() == 1 && s.outbox[0] is .SaveProfile(p) && p.id == WORK
+    s.on_failure(s.outbox[0].clone(), "no such program")
+    assert s.dialog == .EditProfile && s.ask.error == "no such program" && s.ask.waiting is .None
+    tell(mut s, .Submit)
+    let d = ack()?
+    s.on_reply(s.outbox[1].clone(), d, "Ack", d.root())
+    assert s.dialog == .None
+}
+
+test "a save lost with the connection is an error, not a spinner" {
+    let s = with_profiles()
+    agents(mut s, .EditProfile(WORK))
+    tell(mut s, .Submit)
+    let d = ack()?
+    s.ask_reply(.Snapshot, d, "Snapshot", d.root())
+    assert s.ask.waiting is .None && s.ask.error.contains("dropped") && s.dialog == .EditProfile
+}
+
+test "removing a profile asks first" {
+    let s = with_profiles()
+    agents(mut s, .AskRemoveProfile(WORK))
+    assert s.dialog == .Prompt && s.outbox.is_empty()
+    tell(mut s, .Submit)
+    assert s.outbox.len() == 1 && s.outbox[0] is .RemoveProfile { profile } && profile == WORK
+}
+
+test "a chosen program lands in the profile form, or goes to the daemon" {
+    let s = with_profiles()
+    agents(mut s, .NewProfile)
+    s.program_picked(.Profile, "/opt/claude")
+    assert s.agents.profile.executable == "/opt/claude" && s.outbox.is_empty()
+    s.program_picked(.Provider(CLAUDE), "/opt/other")
+    assert s.outbox.len() == 1 && s.outbox[0] is .SetExecutable { provider, path } && provider == CLAUDE && path == .Some("/opt/other")
+}
+
+test "a program is an absolute path, and none goes back to detection" {
+    assert executable_answer(CLAUDE, "~/bin/x") is .Wrong(home) && home.contains("~")
+    assert executable_answer(CLAUDE, "bin/x") is .Wrong(_)
+    assert executable_answer(CLAUDE, "") is .Ask(.SetExecutable { path, .. }) && path is .None
+    let d = msgpack.Doc.decode(encode_request(1, .SetExecutable { provider: CLAUDE, path: .None }))?
+    let body = wire_body(d, "SetProviderExecutable")
+    assert d.get(body, "path") is .Some(x) && d.kind(x) == .Nil
+}
+
+test "a scan runs once, ends with its event, and is forgotten with the connection" {
+    let s = with_profiles()
+    agents(mut s, .Rescan)
+    agents(mut s, .Rescan)
+    assert s.outbox.len() == 1 && s.outbox[0] is .DetectAgents && s.agents.detecting
+    s.agents_reconnected()
+    assert !s.agents.detecting
+    agents(mut s, .Rescan)
+    s.on_failure(.DetectAgents, "busy")
+    assert !s.agents.detecting && s.notices.len() == 1
+    s.link = .Down
+    agents(mut s, .Rescan)
+    assert !s.agents.detecting && s.outbox.len() == 2
+}
+
+test "a probe's result replaces what was known of the agent" {
+    let p = Provider { id: CLAUDE, name: "Claude Code", installed: true, version: "1.0", executable: .Some("/a") }
+    let ok = doc(.Map([("status", .Map([("Installed", .Map([("version", .Text("2.1.0")), ("executable", .Text("/b"))]))]))]))?
+    p.detected(ok, ok.root())
+    assert p.installed && p.detection() == "v2.1.0" && p.executable == .Some("/b")
+    let bad = doc(.Map([("status", .Map([("Rejected", .Map([("candidate", .Text("/c")), ("reason", .Text("not claude"))]))]))]))?
+    p.detected(bad, bad.root())
+    assert !p.installed && p.detection() == "not claude" && p.executable == .Some("/c")
+    let gone = doc(.Map([("status", .Text("NotFound"))]))?
+    p.detected(gone, gone.root())
+    assert !p.installed && p.executable is .None && p.detection() == "Not found on PATH"
+}
+
+test "a profile goes on the wire as the daemon reads it" {
+    let d = msgpack.Doc.decode(encode_request(1, .SaveProfile(Profile { id: WORK, provider: CLAUDE, name: "Work", args: ["-x", "a b"], created_at: "2026-12-01T00:00:00Z" })))?
+    let .Some(n) = d.get(wire_body(d, "SaveAgentProfile"), "profile") else { assert false; return }
+    assert decode_profile(d, n) == Profile { id: WORK, provider: CLAUDE, name: "Work", args: ["-x", "a b"], created_at: "2026-12-01T00:00:00Z" }
+    assert d.get(n, "executable") is .Some(x) && d.kind(x) == .Nil
+}

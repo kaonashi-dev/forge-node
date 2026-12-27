@@ -1,0 +1,143 @@
+namespace forge
+
+pub enum AgentsMsg {
+    MakeDefault(DefaultAgent)
+    /// Lists or hides an agent in every picker.
+    Show(AgentRef, bool)
+    Rescan
+    /// Asks for the path of a provider's program, or opens the file chooser for it.
+    AskExecutable(str)
+    PickExecutable(str)
+    NewProfile
+    EditProfile(Id)
+    AskRemoveProfile(Id)
+    Profile(ProfileMsg)
+    /// The three ways one session starts or feeds another, from a session.
+    Continue(Id)
+    SpawnChild(Id)
+    SendContext(Id)
+    Hand(HandMsg)
+    /// Opens the actions of a checkout's project, with what its files suggest.
+    EditActions(Id)
+    Actions(ActionsMsg)
+}
+
+/// Agent profiles, the hand-over dialogs and the actions editor. Only one of the drafts is ever
+/// open, and it lasts until the next one opens, so a closing dialog fades as it was.
+pub struct Agents {
+    pub profile: ProfileDraft = ProfileDraft {}
+    pub hand: HandDraft = HandDraft {}
+    pub actions: ActionsDraft = ActionsDraft {}
+    /// Probes are running; `AgentDetectionChanged` ends it.
+    pub detecting: bool = false
+    /// Mints ids; `main` seeds it.
+    pub dice: std.rand.Rng
+}
+
+pub fn Agents.new() -> Agents { Agents { dice: std.rand.seeded(0) } }
+
+/// A version 7 UUID, as the daemon mints them.
+pub fn App.mint_id(mut s: App) -> Id {
+    let ms = s.now * 1000
+    let hi = (ms << 16) | 0x7000 | (s.agents.dice.next() & 0x0fff)
+    let lo = (s.agents.dice.next() >> 2) | 0x8000_0000_0000_0000
+    Id { hi, lo }
+}
+
+pub fn App.stamp(s: App) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: s.now.to_i64() * 1_000_000_000 }) }
+
+pub fn App.agents_update(mut s: App, move msg: AgentsMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .MakeDefault(agent) => s.write_pref(DEFAULT_AGENT_KEY, agent.wire())
+        .Show(agent, on) => s.show_agent(agent, on)
+        .Rescan => {
+            if s.agents.detecting { return }
+            if s.link != .Up { s.notify("Agents not looked for: the daemon is offline", true); return }
+            s.agents.detecting = true
+            s.send(.DetectAgents)
+        }
+        .AskExecutable(provider) => s.ask_executable(provider, mut c)
+        .PickExecutable(provider) => s.ask_for(.PickProgram(.Provider(move provider)))
+        .NewProfile => s.open_profile(.None, mut c)
+        .EditProfile(id) => s.open_profile(s.store.profile_ix(id), mut c)
+        .AskRemoveProfile(id) => s.ask_remove_profile(id, mut c)
+        .Profile(m) => if s.dialog == .EditProfile { s.profile_update(move m) }
+        .Continue(session) => s.open_hand(.Continue, session, mut c)
+        .SpawnChild(session) => s.open_hand(.SpawnChild, session, mut c)
+        .SendContext(session) => s.open_hand(.SendContext, session, mut c)
+        .Hand(m) => s.hand_update(move m)
+        .EditActions(workspace) => s.open_actions(workspace, mut c)
+        .Actions(m) => if s.dialog == .EditActions { s.actions_update(move m) }
+    }
+}
+
+/// The request one of this area's open dialogs stands for, or what is missing.
+pub fn App.agents_request(s: App) -> Result<Req, str> {
+    match s.dialog {
+        .EditProfile => s.profile_request()
+        .Continue => s.continue_request()
+        .SpawnChild => s.child_request()
+        .SendContext => s.context_request()
+        .EditActions => s.actions_request()
+        _ => .Err("")
+    }
+}
+
+/// Hears the answers that are this area's own; false for every other request.
+pub fn App.agents_reply(mut s: App, req: Req, d: msgpack.Doc, body: msgpack.Node) -> bool {
+    match req {
+        .Transcript { session } => s.transcript_arrived(session, d, body)
+        .SuggestActions { workspace } => s.suggestions_arrived(workspace, d, body)
+        .DetectAgents => ()
+        _ => return false
+    }
+    true
+}
+
+pub fn App.agents_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .Transcript { session } => s.transcript_failed(session, message)
+        .SuggestActions { workspace } => s.suggestions_failed(workspace, message)
+        .DetectAgents => { s.agents.detecting = false; return false }
+        _ => return false
+    }
+    true
+}
+
+/// A new connection: reads are asked again, and a scan that may never report is forgotten.
+pub fn App.agents_reconnected(mut s: App) {
+    s.agents.detecting = false
+    if s.dialog == .Continue && s.agents.hand.capture_load == .Loading { s.send(.Transcript { session: s.ask.session }) }
+    if s.dialog == .EditActions && s.agents.actions.load == .Loading { s.send(.SuggestActions { workspace: s.ask.workspace }) }
+}
+
+/// Steps for headless pictures: `rescan`, `default shell`, `launch`, `profile Work`, `edit`, `continue`, `spawn`, `send`,
+/// `actions`, `area words`, `executable claude`.
+pub fn App.agents_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let verb: view str = words[0..cut]
+    let rest: view str = words[std.num.min(cut + 1, words.len())..words.len()]
+    let text = rest.to_owned()
+    let here = s.session
+    match verb.to_owned() {
+        "rescan" => s.agents_update(.Rescan, mut c)
+        "default" => s.agents_update(.MakeDefault(DefaultAgent.parse(text)), mut c)
+        "launch" => { let m = s.default_launch(); update(mut s, move m, mut c) }
+        "profile" => { s.agents_update(.NewProfile, mut c); s.agents_update(.Profile(.Name(move text)), mut c) }
+        "edit" => if !s.store.profiles.is_empty() { let id = s.store.profiles[0].id; s.agents_update(.EditProfile(id), mut c) }
+        "remove" => if !s.store.profiles.is_empty() { let id = s.store.profiles[0].id; s.agents_update(.AskRemoveProfile(id), mut c) }
+        "executable" => s.agents_update(.AskExecutable(move text), mut c)
+        "continue" => s.agents_update(.Continue(here), mut c)
+        "spawn" => s.agents_update(.SpawnChild(here), mut c)
+        "send" => s.agents_update(.SendContext(here), mut c)
+        "child" => s.agents_update(.Hand(.ToChild(true)), mut c)
+        "worktree" => s.agents_update(.Hand(.Place(.NewWorktree)), mut c)
+        "summary" => s.agents_update(.Hand(.Line(move text)), mut c)
+        "area" => s.ask_update(.Area(.Typed(move text)), mut c)
+        "actions" => { let at = s.workspace; s.agents_update(.EditActions(at), mut c) }
+        "tick" => s.agents_update(.Actions(.Include((try text.parse_u64()).ok() ?? 0)), mut c)
+        "open" => s.agents_update(.Actions(.Open((try text.parse_u64()).ok() ?? 0)), mut c)
+        "add" => s.agents_update(.Actions(.Add), mut c)
+        _ => ()
+    }
+}

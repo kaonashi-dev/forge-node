@@ -1,0 +1,224 @@
+namespace forge
+
+const PULL_RAIL_W: f32 = 280.0
+const PULL_GAP: f32 = 14.0
+const FACE_SIDE: f32 = 20.0
+const LABEL_DOT: f32 = 7.0
+
+pub fn file_summary(n: u64) -> str { if n == 0 { "No files changed" } else if n == 1 { "1 file changed" } else { "$n files changed" } }
+
+pub fn comment_summary(n: u64) -> str { if n == 0 { "No comments" } else if n == 1 { "1 comment" } else { "$n comments" } }
+
+/// Coarse age: "5m", "3h", "2d".
+pub fn pull_age(now: u64, then: u64) -> str {
+    let mins = now.saturating_sub(then) / 60
+    if mins < 60 { "${mins}m" } else if mins < 1440 { "${mins / 60}h" } else { "${mins / 1440}d" }
+}
+
+pub fn iso_date(secs: u64) -> str {
+    let date = std.time.civil_from_days((secs / 86400).to_i64())
+    "${date.year}-${two_digits(date.month.to_u64())}-${two_digits(date.day.to_u64())}"
+}
+
+/// The one letter that stands in for a face nobody downloaded.
+pub fn monogram(name: str) -> str {
+    let text = name.trim()
+    if text.len() == 0 { return "?" }
+    let first: view str = text[0..std.text.decode_char(text, 0).len]
+    std.text.upper(first)
+}
+
+pub fn App.draw_pull(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    v.col("pull", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.work_header(mut v, "Pull request")
+        let .Some(p) = s.work.pull else {
+            v.col("gone", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                empty_note(mut v, "t", "Pull request not found in the last read.", "Refresh pull requests to read it again.", t)
+            }
+            return
+        }
+        v.row("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                s.draw_pull_head(mut v, p)
+                v.row("tabs", ui.Box { h: .Hug, gap: SPACE_2, pad: ui.Insets.xy(SPACE_6, 0.0) }) { mut v =>
+                    page_tab(mut v, "description", "Description", !s.work.pull_details, t, .Work(.PullDetails(false)))
+                    page_tab(mut v, "details", "Details", s.work.pull_details, t, .Work(.PullDetails(true)))
+                }
+                v.scroll("body-${s.work.pull_details}-${p.repository}-${p.number}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(SPACE_6) }) { mut v =>
+                    if s.work.pull_details { pull_details(mut v, p, t) } else { s.draw_description(mut v, p) }
+                }
+            }
+            v.scroll("rail", ui.Box { w: .Fixed(PULL_RAIL_W), h: .Fill, gap: PULL_GAP, pad: ui.Insets.all(PULL_GAP) }) { mut v =>
+                if s.review_workspace(p.project) is .Some(from) { kit_button(mut v, "review", "Forge Review…", .Outline, .Regular, true, t, .Review(.OpenPull(PinnedPull { workspace: from, number: p.number, title: p.title.clone(), base: p.base.clone() }))) }
+                pull_section(mut v, "verdict", "Verdict", t) { mut v => draw_verdict(mut v, p, t) }
+                pull_section(mut v, "reviewers", "Reviewers", t) { mut v => draw_people(mut v, p.reviewers, "None requested", t) }
+                pull_section(mut v, "labels", "Labels", t) { mut v => draw_labels(mut v, p, t) }
+            }
+        }
+    }
+}
+
+priv fn App.draw_pull_head(s: App, mut v: ui.View<Msg>, p: PullRequest) {
+    let t: view Theme = s.theme
+    let room = s.centre_w() - PULL_RAIL_W - SPACE_6 * 2.0
+    v.col("head", ui.Box { w: .Fill, gap: SIDEBAR_GAP, pad: ui.Insets.all(SPACE_6) }) { mut v =>
+        draw_trail(mut v, p, room, t)
+        rail_heading(mut v, "title", p.title, t)
+        s.draw_facts(mut v, p, room)
+        s.draw_pull_actions(mut v, p, room)
+    }
+}
+
+/// What can be done with the pull request. A draft says why it cannot be merged.
+priv fn App.draw_pull_actions(s: App, mut v: ui.View<Msg>, p: PullRequest, room: f32) {
+    let t: view Theme = s.theme
+    let link = p.link()
+    let merging = s.work.merging.any({ x => x.is(link) })
+    v.row("do", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        kit_button(mut v, "review", "Review with an agent", .Contrast, .Regular, true, t, .Work(.AskReview(.Standard)))
+        kit_button(mut v, "show", "Show me", .Outline, .Regular, true, t, .Work(.AskReview(.ShowMe)))
+        kit_button(mut v, "merge", if merging { "Merging…" } else { "Merge…" }, .Outline, .Regular, !p.draft && !merging, t, .Work(.AskMerge))
+        let faint = type_style(TEXT_XSMALL, FACE, t.subtle)
+        let talk = if p.draft { "A draft cannot be merged." } else { "${comment_summary(p.comments)} · opened ${iso_date(p.created)}" }
+        v.text("talk", elide(mut v, talk, faint.font, std.f32.max(room - 360.0, 40.0)), v.style(faint))
+    }
+}
+
+priv fn relations(p: PullRequest) -> Vec<(str, ToneKind)> {
+    let out: Vec<(str, ToneKind)> = []
+    if p.review_requested { out.push(("Your review requested", .Warning)) }
+    if p.assigned { out.push(("Assigned to you", .Neutral)) }
+    if p.mine { out.push(("You opened this", .Neutral)) }
+    out
+}
+
+/// What the pull request is and its two links, on one line while they fit.
+priv fn draw_trail(mut v: ui.View<Msg>, p: PullRequest, room: f32, t: Theme) {
+    let mono = ui.Font.sized(TEXT_XSMALL, ui.FACE_MONO)
+    let state = if p.draft { "Draft" } else { "Open" }
+    let chips = relations(p)
+    let small = ui.Font.sized(TEXT_SMALL, FACE)
+    let links = v.measure_text("Copy link", small) + v.measure_text("Open on the host", small) + SIDEBAR_GAP * 4.0 + SPACE_4
+    let taken = chip_width(mut v, state) + SPACE_4
+    for (label, _) in chips { taken += chip_width(mut v, label) + SPACE_4 }
+    let name = elide(mut v, "${p.repository} #${p.number}", mono, std.f32.max(room - taken, 60.0))
+    let fits = taken + v.measure_text(name, mono) + SPACE_4 + links <= room
+    let line = ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }
+    v.row("trail", line) { mut v =>
+        chip(mut v, "state", state, if p.draft { .Neutral } else { .Success }, t)
+        v.text("name", name, v.style(ui.Style { font: mono, color: .Some(t.muted) }))
+        for i in 0..chips.len() { chip(mut v, "you-$i", chips[i].0, chips[i].1, t) }
+        if fits { v.space(); draw_links(mut v, p, t) }
+    }
+    if !fits { v.row("links", line) { mut v => v.space(); draw_links(mut v, p, t) } }
+}
+
+priv fn draw_links(mut v: ui.View<Msg>, p: PullRequest, t: Theme) {
+    work_button(mut v, "copy", "Copy link", .GhostMuted, true, t, .CopyLink(p.url.clone()))
+    work_button(mut v, "open", "Open on the host", .GhostMuted, true, t, .Browse(p.url.clone()))
+}
+
+priv fn App.draw_facts(s: App, mut v: ui.View<Msg>, p: PullRequest, room: f32) {
+    let t: view Theme = s.theme
+    let mono = ui.Font.sized(TEXT_XSMALL, ui.FACE_MONO)
+    let small = ui.Font.sized(TEXT_XSMALL, FACE)
+    let files = file_summary(p.files)
+    let added = "+${p.additions}"
+    let gone = "−${p.deletions}"
+    let who = "${p.author} · updated ${pull_age(s.now, p.updated)} ago"
+    let counts = v.measure_text(files, small) + v.measure_text(added, small) + v.measure_text(gone, small) + SPACE_3 + PULL_GAP * 2.0
+    let base_w = v.measure_text(p.base, mono) + v.measure_text("→", small) + SPACE_3 * 2.0
+    let head = elide(mut v, p.head, mono, std.f32.max(room - counts - base_w, 60.0))
+    let taken = v.measure_text(head, mono) + base_w + counts
+    let fits = taken + PULL_GAP + v.measure_text(who, small) <= room
+    let faint = v.style(ui.Style { font: small, color: .Some(t.subtle) })
+    v.row("facts", ui.Box { h: .Hug, align: .Center, gap: PULL_GAP }) { mut v =>
+        v.row("refs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+            v.text("h", head, v.style(ui.Style { font: mono, color: .Some(t.text) }))
+            v.text("to", "→", faint)
+            v.text("b", p.base, v.style(ui.Style { font: mono, color: .Some(t.subtle) }))
+        }
+        v.text("files", files, v.style(ui.Style { font: small, color: .Some(t.muted) }))
+        v.row("lines", ui.Box { w: .Hug, h: .Hug, gap: SPACE_3 }) { mut v =>
+            v.text("a", added, v.style(ui.Style { font: small, color: .Some(t.git_added) }))
+            v.text("d", gone, v.style(ui.Style { font: small, color: .Some(t.git_deleted) }))
+        }
+        if fits { v.text("who", who, faint) }
+    }
+    if !fits { v.text("who", who, faint) }
+}
+
+priv fn App.draw_description(s: App, mut v: ui.View<Msg>, p: PullRequest) {
+    let t: view Theme = s.theme
+    if s.work.pull_blocks.len() == 0 {
+        v.text("none", "No description.", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        return
+    }
+    v.col("description", ui.Box { w: .Fill, gap: SIDEBAR_GAP }) { mut v =>
+        v.col_rev("text", s.work.pull_rev * 2 + if t.dark { 1 } else { 0 }, ui.Box { w: .Fill, gap: SIDEBAR_GAP }) { mut v => draw_blocks(mut v, s.work.pull_blocks, t) }
+        if p.body_truncated {
+            rail_text(mut v, "cut", "The host's description was longer than the read allows, so the end of it is not here. Open it on the host for the rest.", TEXT_XSMALL, t.subtle)
+        }
+    }
+}
+
+priv fn pull_section(mut v: ui.View<Msg>, key: str, title: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, gap: SPACE_1 }) { mut v =>
+        section_header(mut v, "h", title, .None, t) { _ => () }
+        body(mut v)
+    }
+}
+
+priv fn pull_details(mut v: ui.View<Msg>, p: PullRequest, t: Theme) {
+    v.col("sections", ui.Box { w: .Fill, gap: PULL_GAP }) { mut v =>
+        pull_section(mut v, "verdict", "Verdict", t) { mut v => draw_verdict(mut v, p, t) }
+        pull_section(mut v, "reviewers", "Reviewers", t) { mut v => draw_people(mut v, p.reviewers, "No reviewers requested.", t) }
+        pull_section(mut v, "assignees", "Assignees", t) { mut v => draw_people(mut v, p.assignees, "Nobody assigned.", t) }
+        pull_section(mut v, "labels", "Labels", t) { mut v => draw_labels(mut v, p, t) }
+        pull_section(mut v, "activity", "Activity", t) { mut v =>
+            v.text("n", comment_summary(p.comments), v.style(type_style(TEXT_SMALL, FACE, t.text)))
+            v.text("at", "Opened ${iso_date(p.created)}", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        }
+    }
+}
+
+priv fn draw_verdict(mut v: ui.View<Msg>, p: PullRequest, t: Theme) {
+    match verdict(p) {
+        .Some((word, tone)) => chip(mut v, "chip", word, tone, t)
+        .None => v.text("none", "No verdict yet.", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+    }
+}
+
+priv fn draw_people(mut v: ui.View<Msg>, names: Vec<str>, none: str, t: Theme) {
+    if names.len() == 0 {
+        v.text("none", none, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        return
+    }
+    let mark = v.style(ui.Style { corners: .Circle, bg: .Some(chosen(t, t.bg)) })
+    v.col("people", ui.Box { w: .Fill, gap: SPACE_2 }) { mut v =>
+        for i in 0..names.len() {
+            v.row_at("p", i, ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.row("face", ui.Box { w: .Fixed(FACE_SIDE), h: .Fixed(FACE_SIDE), align: .Center, justify: .Center, style: mark }) { mut v =>
+                    v.text("m", monogram(names[i]), v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
+                }
+                v.text("n", names[i], v.style(type_style(TEXT_SMALL, FACE, t.text)))
+            }
+        }
+    }
+}
+
+priv fn draw_labels(mut v: ui.View<Msg>, p: PullRequest, t: Theme) {
+    if p.labels.len() == 0 {
+        v.text("none", "None", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        return
+    }
+    v.col("labels", ui.Box { w: .Fill, gap: SPACE_2 }) { mut v =>
+        for i in 0..p.labels.len() {
+            v.row_at("l", i, ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                if p.labels[i].ink is .Some(ink) { v.rect("dot", ui.Box { w: .Fixed(LABEL_DOT), h: .Fixed(LABEL_DOT), style: v.style(ui.Style { corners: .Circle, bg: .Some(ink) }) }) }
+                v.text("n", p.labels[i].name, v.style(type_style(TEXT_SMALL, FACE, t.text)))
+            }
+        }
+    }
+}

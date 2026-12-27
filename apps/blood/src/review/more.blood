@@ -1,0 +1,230 @@
+namespace forge
+
+const GRAPH_FILES: u64 = 20
+
+pub enum MoreMsg {
+    ShowCited
+    ShowContext
+    /// Reads the file a person must see before they can approve it.
+    ReadChecks
+    ApproveChecks(str)
+    Unsuppress(Suppression)
+    /// Asks what to ask an agent about the report.
+    Chat
+    AskAgent { run: Id, question: str }
+    EditContext
+    TrustPacks
+}
+
+/// What a file of the change imports and calls. None is still being read.
+pub struct GraphFile { pub path: str, pub imports: Option<str> = .None, pub calls: Option<str> = .None }
+
+/// What the pages beside the findings read when they are first opened.
+pub struct ReviewMore {
+    pub kb: Option<Vec<KbFile>> = .None
+    pub kb_error: str = ""
+    pub cited_open: bool = false
+    pub context_open: bool = false
+    pub checks: Option<ChecksRun> = .None
+    pub checks_error: str = ""
+    /// `checks.toml` as it is now, once the person asked to see it.
+    pub checks_file: Option<str> = .None
+    pub approving: bool = false
+    /// The hash a person approved.
+    pub approved: Option<str> = .None
+    pub graph: Vec<GraphFile> = []
+    pub indexing: bool = false
+    pub diagrams: Vec<DrawnDiagram> = []
+}
+
+/// What belonged to the run that left the screen.
+pub fn ReviewMore.leave_run(mut m: ReviewMore) {
+    m.checks = .None
+    m.checks_error = ""
+    m.checks_file = .None
+    m.approving = false
+    m.graph.clear()
+    m.indexing = false
+    m.diagrams.clear()
+}
+
+/// Reads what the open page needs of the run at `ix`.
+pub fn App.review_more_wanted(mut s: App, ix: u64) {
+    let run = s.review.runs[ix].id
+    match s.review.page {
+        .Summary => {
+            let cites = match s.review.report_ix(run) { .Some(at) => s.review.reports[at].findings.any({ f => !f.kb.is_empty() }), .None => false }
+            if cites && s.review.more.kb is .None && s.review.first_ask(.Kb(s.workspace)) { s.send(.Kb { workspace: s.workspace }) }
+            let id = s.review.runs[ix].checks.clone()
+            if !id.is_empty() && s.review.more.checks is .None && s.review.first_ask(.Checks(run)) { s.send(.Checks { id }) }
+        }
+        .Graph => if s.review.more.graph.is_empty() && s.review.first_ask(.Graph(run)) { s.ask_graph(ix) }
+        .Diagrams => if s.review.more.diagrams.is_empty() {
+            let drawn = [drawn_diagram(d, s.theme) for d in s.review.runs[ix].diagrams]
+            s.review.more.diagrams = move drawn
+        }
+        _ => ()
+    }
+}
+
+priv fn App.ask_graph(mut s: App, ix: u64) {
+    let paths: Vec<str> = []
+    for path in s.review.runs[ix].coverage.included { if paths.len() < GRAPH_FILES { paths.push(path.clone()) } }
+    for path in move paths {
+        s.send(.Graph { workspace: s.workspace, query: "imports", path: path.clone() })
+        s.send(.Graph { workspace: s.workspace, query: "external_calls", path: path.clone() })
+        s.review.more.graph.push(GraphFile { path: move path })
+    }
+}
+
+/// The index was built while the page waited for it.
+pub fn App.review_graph_ready(mut s: App) {
+    if !s.review.more.indexing { return }
+    s.review.more.indexing = false
+    s.review.more.graph.clear()
+    if s.review.shown is .Some(ix) { s.ask_graph(ix) }
+}
+
+pub fn GraphNode.words(n: GraphNode) -> str { if n.path.is_empty() { n.name.clone() } else if n.file { n.path.clone() } else { "${n.path}:${n.line} ${n.name}" } }
+
+priv fn ReviewMore.graph_says(mut m: ReviewMore, path: str, query: str, move words: str) {
+    let .Some(ix) = m.graph.find_index({ g => g.path == path }) else { return }
+    if query == "imports" { m.graph[ix].imports = .Some(move words) } else { m.graph[ix].calls = .Some(move words) }
+}
+
+pub fn App.review_checks_done(mut s: App, move run: ChecksRun) {
+    if s.review.shown is .Some(ix) && s.review.runs[ix].checks == run.id { s.review.more.checks = .Some(move run) }
+}
+
+pub fn App.more_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    match req {
+        .Kb { workspace } => if workspace == s.workspace { s.review.more.kb = .Some(decode_kb(d, body)); s.review_summary() }
+        .Checks { .. } => s.review_checks_done(decode_checks(d, body))
+        .ChecksFile { workspace } => if workspace == s.workspace { s.review.more.checks_file = .Some(get_str(d, body, "text")) }
+        .ApproveChecks { workspace, hash } => if workspace == s.workspace { s.review.more.approving = false; s.review.more.approved = .Some(hash.clone()) }
+        .Graph { workspace, query, path } => if workspace == s.workspace {
+            if name == "GraphIndexing" { s.review.more.indexing = true; return }
+            let words = std.text.join([n.words() for n in decode_graph(d, body)], ", ")
+            s.review.more.graph_says(path, query, if words.is_empty() { "none" } else { words })
+        }
+        _ => ()
+    }
+}
+
+/// Answers whether the refusal is shown where it belongs.
+pub fn App.more_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .Kb { workspace } => if workspace == s.workspace { s.review.more.kb_error = message.clone() }
+        .Checks { id } => if s.review.shown is .Some(ix) && s.review.runs[ix].checks == id { s.review.more.checks_error = message.clone() }
+        .Graph { workspace, query, path } => if workspace == s.workspace { s.review.more.graph_says(path, query, message.clone()) }
+        .ChecksFile { workspace } | .ApproveChecks { workspace, .. } => {
+            if workspace != s.workspace { return false }
+            s.review.more.approving = false
+            s.review.error = message.clone()
+            return s.center == .Review
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn App.more_update(mut s: App, move msg: MoreMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .ShowCited => s.review.more.cited_open = !s.review.more.cited_open
+        .ShowContext => s.review.more.context_open = !s.review.more.context_open
+        .ReadChecks => s.send(.ChecksFile { workspace: s.workspace })
+        .ApproveChecks(hash) => { s.review.more.approving = true; s.send_once(.ApproveChecks { workspace: s.workspace, hash }) }
+        .Unsuppress(rule) => s.send_once(.Unsuppress { workspace: s.workspace, rule: move rule })
+        .Chat => if s.review.shown is .Some(ix) {
+            let run = s.review.runs[ix].id
+            s.prompt(Prompt {
+                title: "Ask an agent about this review", body: "It opens as a session of its own, with the findings in its first prompt. It may read the code and is told to change nothing."
+                field: .Some(PromptField { hint: "What do you want to know? (optional)" }), go: "Ask", act: .AskReview(run)
+            }, mut c)
+        }
+        .AskAgent { run, question } => {
+            let (.Some(ix), .Some(at)) = (s.review.run_ix(run), s.review.report_ix(run)) else { s.notify("That review's report is no longer open, so nothing was asked", true); return }
+            s.launch(chat_prompt(s.review.runs[ix], s.review.reports[at].findings, question))
+        }
+        .EditContext => s.launch(context_prompt(s.workspace))
+        .TrustPacks => if s.reviewer() is .Some(r) { s.send_once(.TrustPacks { workspace: s.workspace, provider: r.agent.provider.clone(), profile: r.agent.profile }) }
+    }
+}
+
+/// Starts the chosen agent here with a prompt, in a session the person sees.
+priv fn App.launch(mut s: App, move prompt: str) {
+    let .Some(r) = s.reviewer() else { s.notify("No installed agent can run here.", true); return }
+    s.send_once(.NewAgent { workspace: s.workspace, agent: r.agent.clone(), parent: Id.none(), prompt: move prompt })
+}
+
+/// How a check ended. Only an exit of 0 is a pass.
+pub fn CheckTarget.outcome(x: CheckTarget) -> str {
+    if x.timed_out { return "timed out" }
+    match x.exit { .Some(0) => "passed", .Some(n) => "exit $n", .None => "killed" }
+}
+
+pub fn App.draw_checks(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let m: view ReviewMore = s.review.more
+    review_section(mut v, "checks", "Sandbox checks", t) { mut v =>
+        let .Some(run) = m.checks else {
+            rail_text(mut v, "wait", if m.checks_error.is_empty() { "Reading the sandbox checks…" } else { m.checks_error }, TEXT_SMALL, t.muted)
+            return
+        }
+        if !run.error.is_empty() { rail_text(mut v, "bad", "Not verified: ${run.error}", TEXT_UI, t.warning.text) }
+        if run.unapproved is .Some(hash) {
+            let done = m.approved is .Some(x) && x == hash
+            if m.checks_file is .Some(text) { code_card(mut v, "file", if text.is_empty() { "checks.toml is empty." } else { text }, t); rail_text(mut v, "hash", "SHA-256 $hash", TEXT_SMALL, t.subtle) }
+            v.row("ok", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                if done { v.text("done", "Approved", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.success.text))) }
+                else if m.checks_file is .None { kit_button(mut v, "see", "Show checks.toml", .Outline, .Small, true, t, .Review(.More(.ReadChecks))) }
+                else { kit_button(mut v, "yes", if m.approving { "Approving…" } else { "Approve checks.toml" }, .Outline, .Small, !m.approving, t, .Review(.More(.ApproveChecks(hash.clone())))) }
+                rail_text(mut v, "why", if done { "The next deep review runs it." } else { "Its commands run in the sandbox on every deep review until the file changes." }, TEXT_SMALL, t.subtle)
+            }
+        }
+        for i in 0..run.targets.len() {
+            let x = run.targets[i]
+            v.row_at("t", i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.text("n", x.name, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                chip(mut v, "o", x.outcome(), if x.passed() { .Success } else { .Danger }, t)
+                v.text("ms", "${x.millis} ms", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            }
+            if !x.passed() {
+                if !x.out.is_empty() { code_card(mut v, "out-$i", x.out, t) }
+                if !x.err.is_empty() { code_card(mut v, "err-$i", x.err, t) }
+            }
+        }
+    }
+}
+
+pub fn App.draw_graph(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let m: view ReviewMore = s.review.more
+    v.scroll("graph", review_page_box(s.centre_w())) { mut v =>
+        if m.indexing { rail_text(mut v, "wait", "Indexing the codebase graph…", TEXT_UI, t.muted); return }
+        let all = s.review.runs[ix].coverage.included.len()
+        if all == 0 { rail_text(mut v, "none", "The review included no file.", TEXT_UI, t.muted) }
+        if all > GRAPH_FILES { rail_text(mut v, "cap", "The first $GRAPH_FILES of $all files.", TEXT_SMALL, t.warning.text) }
+        for i in 0..m.graph.len() {
+            let g = m.graph[i]
+            v.col_at("f", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text_box("p", g.path, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.text)))
+                rail_text(mut v, "i", "imports: ${g.imports ?? "reading…"}", TEXT_SMALL, t.muted)
+                rail_text(mut v, "c", "external calls: ${g.calls ?? "reading…"}", TEXT_SMALL, t.muted)
+            }
+        }
+    }
+}
+
+/// What the project says about itself to every review, and the two things a person sets up once.
+pub fn App.draw_context(s: App, mut v: ui.View<Msg>, c: ReviewConfig, able: bool) {
+    let t: view Theme = s.theme
+    let none = c.context.is_empty()
+    v.row("do", ui.Box { w: .Fill, h: .Fixed(CONTROL), align: .Center, gap: SPACE_3 }) { mut v =>
+        kit_button(mut v, "edit", if none { "Set up context" } else { "Edit context" }, .Outline, .Small, able, t, .Review(.More(.EditContext)))
+        if !none { kit_button(mut v, "show", if s.review.more.context_open { "Hide project context" } else { "View project context" }, .Muted, .Small, true, t, .Review(.More(.ShowContext))) }
+        kit_button(mut v, "trust", "Trust packs…", .Outline, .Small, able, t, .Review(.More(.TrustPacks)))
+    }
+    setup_note(mut v, "why", "Context is discussed with an agent in a session of its own. Trust opens the agent in Forge's review-packs folder: accept its question there once, and every later review is covered.", t.subtle)
+    if !none && s.review.more.context_open { code_card(mut v, "text", c.context, t) }
+}

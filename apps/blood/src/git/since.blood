@@ -1,0 +1,224 @@
+namespace forge
+
+const NOTE_H: f32 = 18.0
+
+@derive(Copy)
+pub enum SinceMsg {
+    /// Shows what a session changed, or closes the page that does.
+    Toggle(Id)
+    Reload
+    Close
+    Scrolled(f32)
+    File(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BaseOrigin { Recorded, Missing, Unreachable }
+
+/// What one session changed since the commit it started from: a read a person asks for, which
+/// nothing repeats behind them.
+pub struct Since {
+    pub session: Id = Id {}
+    pub reading: bool = false
+    pub loaded: bool = false
+    pub error: str = ""
+    pub origin: BaseOrigin = .Recorded
+    pub branch: str = ""
+    pub base: str = ""
+    pub files: Vec<DiffFile> = []
+    pub commits: Vec<CommitLine> = []
+    pub commit_count: u64 = 0
+    pub truncated: bool = false
+    /// The other live sessions of the checkout, whose work this cannot tell apart.
+    pub sharing: u64 = 0
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    pub read_at: u64 = 0
+    pub scroll: f32 = 0.0
+}
+
+/// What the numbers cover when it is not the session's own start.
+pub fn Since.base_note(x: Since) -> str {
+    match x.origin {
+        .Recorded => ""
+        .Missing => "No baseline was recorded — showing uncommitted changes."
+        .Unreachable => "The recorded baseline no longer resolves — showing changes against HEAD."
+    }
+}
+
+pub fn Since.sharing_note(x: Since) -> str {
+    if x.sharing == 0 { return "" }
+    "${x.sharing} other session${if x.sharing == 1 { " is" } else { "s are" }} writing this checkout, so some of this may not be theirs."
+}
+
+pub fn App.shows_since(s: App) -> bool { s.center == .Diff && s.git.page == .Session }
+
+pub fn App.since_update(mut s: App, msg: SinceMsg, mut c: ui.Cmds<Msg>) {
+    match msg {
+        .Toggle(id) => if s.shows_since() && s.git.since.session == id { s.center = .Session } else { s.show_since(id) }
+        .Reload => s.read_since()
+        .Close => s.center = .Session
+        .Scrolled(dy) => s.scroll_since(s.git.since.scroll + dy)
+        .File(ix) => if ix < s.git.since.files.len() && s.git.since.files[ix].status != .Deleted {
+            let path = s.git.since.files[ix].path.clone()
+            s.open_in_tree(path, mut c)
+        }
+    }
+}
+
+/// The page belongs to its session, so that session becomes the active one and its checkout the
+/// window's.
+priv fn App.show_since(mut s: App, id: Id) {
+    if s.store.session_ix(id) is .None { return }
+    if s.session != id { s.open_session(id) }
+    if s.git.since.session != id { s.git.since = Since { session: id } }
+    s.center = .Diff
+    s.git.page = .Session
+    s.read_since()
+}
+
+pub fn App.read_since(mut s: App) {
+    let session = s.git.since.session
+    if session.is_none() || s.git.since.reading { return }
+    s.git.since.reading = true
+    s.git.since.error = ""
+    s.send(.Since { session })
+}
+
+pub fn App.since_arrived(mut s: App, session: Id, d: msgpack.Doc, body: msgpack.Node) {
+    if s.git.since.session != session { return }
+    let x = Since { session, loaded: true, read_at: s.now, scroll: s.git.since.scroll, sharing: get_u64(d, body, "sharing_sessions") }
+    x.origin = match get_str(d, body, "origin") { "Recorded" => .Recorded, "Unreachable" => .Unreachable, _ => .Missing }
+    if d.get(body, "summary") is .Some(sum) {
+        x.branch = get_str(d, sum, "branch")
+        x.base = get_str(d, sum, "base")
+        x.commit_count = get_u64(d, sum, "commit_count")
+        x.truncated = get_bool(d, sum, "truncated")
+        x.commits = decode_commits(d, sum)
+        x.files = decode_diff_files(d, sum)
+        for f in x.files { x.added += f.additions; x.deleted += f.deletions }
+    }
+    s.git.since = move x
+    s.scroll_since(s.git.since.scroll)
+}
+
+pub fn Since.failed(mut x: Since, session: Id, message: str) {
+    if x.session != session { return }
+    x.reading = false
+    x.error = message.clone()
+}
+
+/// Shows a file in the Files rail, its folders open, and in the centre.
+priv fn App.open_in_tree(mut s: App, path: str, mut c: ui.Cmds<Msg>) {
+    update(mut s, .Show(.Files), mut c)
+    for (at, _) in path.char_indices() {
+        if path.byte(at) != 47 { continue }
+        let folder = path[0..at].clone()
+        if !s.files.tree.open.contains(folder) { s.files_update(.Toggle(folder), mut c) }
+    }
+    s.files_update(.Open(path.clone()), mut c)
+}
+
+priv fn App.since_notes_h(s: App) -> f32 {
+    let x = s.git.since
+    let h = SPACE_4
+    if x.error.len() > 0 { h += NOTE_H * 2.0 }
+    if x.base_note().len() > 0 { h += NOTE_H }
+    if x.sharing > 0 { h += NOTE_H }
+    if x.truncated { h += NOTE_H }
+    h
+}
+
+/// Everything above the files: the notes, the commits and the files' own heading.
+priv fn App.since_above_h(s: App) -> f32 {
+    let x = s.git.since
+    s.since_notes_h() + (if x.commit_count > 0 { ROW_H + commits_h(x.commits, x.commit_count) } else { 0.0 }) + ROW_H
+}
+
+priv fn App.scroll_since(mut s: App, y: f32) {
+    let room = s.size_of(.Session).h - s.since_above_h()
+    let most = std.f32.max(s.git.since.files.len().to_f32() * ROW_H - room, 0.0)
+    s.git.since.scroll = std.f32.min(std.f32.max(y, 0.0), most)
+}
+
+pub fn App.draw_since(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.git.since
+    let w = s.size_of(.Session).w - SPACE_5 * 2.0
+    v.col("since", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.draw_since_head(mut v)
+        if !x.loaded {
+            git_message_page(mut v, "wait", if x.error.len() > 0 { "Could not read this session's changes: ${x.error}" } else { "Reading this session's changes…" }, t)
+            return
+        }
+        v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+            v.col("notes", ui.Box { w: .Fill, h: .Fixed(s.since_notes_h()) }) { mut v =>
+                if x.error.len() > 0 { v.text_box("bad", "Could not read this session's changes: ${x.error}", .Fill, .Fixed(NOTE_H * 2.0), v.style(type_style(TEXT_SMALL, FACE, t.danger.text))) }
+                since_note(mut v, "base", x.base_note(), t.subtle, w)
+                since_note(mut v, "sharing", x.sharing_note(), t.warning.text, w)
+                if x.truncated { since_note(mut v, "cut", "Some entries were over budget and are not listed.", t.subtle, w) }
+            }
+            if x.commit_count > 0 {
+                since_heading(mut v, "commits-head", "${count_of(x.commit_count, "commit")}", t)
+                v.scroll("commits", ui.Box { w: .Fill, h: .Fixed(commits_h(x.commits, x.commit_count)) }) { mut v => draw_commit_rows(mut v, x.commits, x.commit_count, w, t) }
+            }
+            since_heading(mut v, "files-head", if x.files.is_empty() { "Nothing changed since this session started." } else { count_of(x.files.len(), "file") }, t)
+            if !x.files.is_empty() { s.draw_since_files(mut v, w) }
+        }
+    }
+}
+
+priv fn since_heading(mut v: ui.View<Msg>, key: str, words: str, t: Theme) {
+    v.row(key, ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+        v.text("t", words, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.muted)))
+    }
+}
+
+priv fn since_note(mut v: ui.View<Msg>, key: str, words: str, ink: ui.Color, w: f32) {
+    if words.len() == 0 { return }
+    v.row(key, ui.Box { h: .Fixed(NOTE_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+        v.text("t", elide(mut v, words, ui.Font.sized(TEXT_XSMALL, FACE), w - SPACE_4 * 2.0), v.style(type_style(TEXT_XSMALL, FACE, ink)))
+    }
+}
+
+priv fn App.draw_since_head(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.git.since
+    let faint = type_style(TEXT_XSMALL, FACE, t.subtle)
+    s.git_header(mut v) { mut v =>
+        v.text("title", "Session changes", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+        if x.loaded {
+            let branch = if x.branch.len() > 0 { x.branch.clone() } else { "detached" }
+            v.text("branch", elide(mut v, branch, ui.Font.sized(TEXT_UI, ui.FACE_MONO), 160.0), v.style(type_style(TEXT_UI, ui.FACE_MONO, t.muted)))
+            if x.base.len() > 0 { v.text("base", "base ${x.base}", v.style(faint)) }
+            v.text("a", "+${x.added}", v.style(type_style(TEXT_XSMALL, FACE, t.git_added)))
+            v.text("d", "−${x.deleted}", v.style(type_style(TEXT_XSMALL, FACE, t.git_deleted)))
+        }
+        v.space()
+        if x.loaded && s.centre_w() > 600.0 { v.text("age", if s.now < x.read_at + 60 { "read just now" } else { "read ${pull_age(s.now, x.read_at)} ago" }, v.style(faint)) }
+        small_button(mut v, "again", if x.reading { "Reading…" } else { "Refresh" }, .Ghost, !x.reading, t, .Git(.Since(.Reload)))
+        glyph_button(mut v, "close", .Close, t, .Git(.Since(.Close)))
+    }
+}
+
+priv fn App.draw_since_files(s: App, mut v: ui.View<Msg>, w: f32) {
+    let x = s.git.since
+    let n = x.files.len()
+    let top = (x.scroll / ROW_H).floor()
+    let first = std.num.min(top.to_u64(), n - 1)
+    let shown = (s.size_of(.Session).h / ROW_H).to_u64() + 2
+    let at = ui.ListAt { first, end: std.num.min(first + shown, n), anchor: first, top: top * ROW_H - x.scroll, sticky: .None, count: n }
+    v.col("files", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for ix in at.first..at.end {
+                let gone = x.files[ix].status == .Deleted
+                s.file_row(mut v, ix, x.files[ix], FileRowLook { width: w, on: false, dir: true, icon: ICON_ROW, press: !gone })
+                if !gone { v.on_click(.Git(.Since(.File(ix)))) }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Git(.Since(.Scrolled(dy))))
+        _ => .Pass
+    } }
+}

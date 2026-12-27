@@ -1,0 +1,241 @@
+namespace forge
+
+/// A row and the gap under it, at the chosen density.
+pub fn App.tree_pitch(s: App) -> f32 { s.prefs.chrome.row_h + SPACE_1 }
+
+/// Fewer idle checkouts stay in place: a row to fold them would save no rows.
+const IDLE_FOLD_MIN: u64 = 2
+
+/// What a line of the Projects view stands for. `Idle` folds a project's idle checkouts.
+@derive(Copy, Eq, Show)
+pub enum TreeSpot { Group(Id), Project(Id), Idle(Id), Checkout(Id), Review(Id), Session(Id) }
+
+@derive(Copy, Eq, Show)
+pub enum Fold { None, Open, Shut }
+
+@derive(Copy, Eq, Show)
+pub struct TreeLine {
+    pub spot: TreeSpot
+    /// Its index in the store, or in the runs for a review; for an idle row, how many checkouts it folds.
+    pub ix: u64
+    /// The lines after it with a higher rank are inside it.
+    pub rank: u64 = 0
+    pub fold: Fold = .None
+    /// It is folded over a session that waits on a person.
+    pub waits: bool = false
+    /// The pull request of a checkout's branch.
+    pub pull: Option<u64> = .None
+}
+
+/// The run of lines a fold brought in or took away, for the turn it slides.
+pub struct TreeSlide {
+    /// Counts the folds.
+    pub turns: u64 = 0
+    /// The line after the one that folded.
+    pub at: u64 = 0
+    pub gone: Vec<TreeLine> = []
+    pub came: u64 = 0
+}
+
+/// The Projects view's lines and where the keyboard is in them.
+pub struct ProjectTree {
+    pub lines: Vec<TreeLine> = []
+    pub tops: Vec<f32> = [0.0]
+    pub strip: Strip = Strip {}
+    pub slide: TreeSlide = TreeSlide {}
+    pub cursor: Option<TreeSpot> = .None
+    /// The cursor shows only once a key has moved it.
+    pub keyed: bool = false
+    pub focused: bool = false
+}
+
+pub fn TreeSpot.id(x: TreeSpot) -> Id { match x { .Group(id) | .Project(id) | .Idle(id) | .Checkout(id) | .Review(id) | .Session(id) => id } }
+
+/// What the store holds, by what the tree asks for it.
+priv struct TreeSource {
+    members: Map<Id, Vec<u64>>
+    checkouts: Map<Id, Vec<u64>>
+    sessions: Map<Id, Vec<u64>>
+    /// The newest run of everything reviewed in a checkout.
+    reviews: Map<Id, Vec<u64>>
+    /// Checkouts with any session, and those with one that waits on a person.
+    busy: Set<Id>
+    waiting: Set<Id>
+    /// Pull requests by project and branch.
+    pulls: Map<str, u64>
+}
+
+priv fn pull_key(project: Id, branch: str) -> str { "${project.lo}:$branch" }
+
+/// Projects of a group that is gone are listed as if in none.
+priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>) -> TreeSource {
+    let x = TreeSource { members: Map.new(), checkouts: Map.new(), sessions: Map.new(), reviews: Map.new(), busy: Set.new(), waiting: Set.new(), pulls: Map.new() }
+    let groups = Set.new<Id>()
+    for g in st.groups { let _ = groups.insert(g.id) }
+    for i in 0..st.projects.len() {
+        let group = st.projects[i].group
+        x.members.push_entry(if groups.contains(group) { group } else { Id.none() }, i)
+    }
+    for i in 0..st.workspaces.len() { x.checkouts.push_entry(st.workspaces[i].project, i) }
+    for i in 0..st.sessions.len() {
+        let one = st.sessions[i]
+        let _ = x.busy.insert(one.workspace)
+        if one.background { continue }
+        x.sessions.push_entry(one.workspace, i)
+        if one.live() && one.activity == .Waiting { let _ = x.waiting.insert(one.workspace) }
+    }
+    // The runs come newest first.
+    let seen = Set.new<(Id, ReviewLane)>()
+    for i in 0..runs.len() { if seen.insert((runs[i].workspace, runs[i].lane)) { x.reviews.push_entry(runs[i].workspace, i) } }
+    for p in st.pulls {
+        let key = pull_key(p.project, p.head)
+        if !x.pulls.contains(key) { x.pulls.insert(move key, p.number) }
+    }
+    x
+}
+
+priv fn TreeSource.waits_in(x: TreeSource, st: Store, projects: [u64]) -> bool {
+    for p in projects {
+        let .Some(own) = x.checkouts.get_view(st.projects[p].id) else { continue }
+        for i in 0..own.len() { if x.waiting.contains(st.workspaces[own[i]].id) { return true } }
+    }
+    false
+}
+
+/// A checkout with nothing to look at: measured clean, nothing to push, no session, not the one on
+/// screen.
+priv fn App.is_idle(s: App, x: TreeSource, ix: u64) -> bool {
+    let w = s.store.workspaces[ix]
+    w.measured && !w.dirty && w.ahead == 0 && w.id != s.workspace && !x.busy.contains(w.id)
+}
+
+/// Reads the lines again. Called when the store, the folds, the order or the checkout on screen
+/// change, never while drawing.
+pub fn App.read_tree(mut s: App) {
+    let x = TreeSource.read(s.store, s.review.runs)
+    let out: Vec<TreeLine> = []
+    // Before the groups: after them they would read as part of the last one.
+    for p in x.members.lookup(Id.none()) ?? [] { s.project_lines(x, p, 0, mut out) }
+    for i in 0..s.store.groups.len() {
+        let id = s.store.groups[i].id
+        let own: Vec<u64> = x.members.lookup(id) ?? []
+        let shut = s.is_collapsed(id)
+        out.push(TreeLine { spot: .Group(id), ix: i, fold: if shut { .Shut } else { .Open }, waits: shut && x.waits_in(s.store, own) })
+        if !shut { for p in own { s.project_lines(x, p, 1, mut out) } }
+    }
+    s.projects.tree.tops = even_tops(out.len(), s.tree_pitch())
+    s.projects.tree.lines = move out
+    s.projects.tree.slide.gone.clear()
+    s.projects.tree.slide.came = 0
+}
+
+priv fn App.project_lines(s: App, x: TreeSource, ix: u64, rank: u64, mut out: Vec<TreeLine>) {
+    let id = s.store.projects[ix].id
+    let shut = s.is_collapsed(id)
+    out.push(TreeLine { spot: .Project(id), ix, rank, fold: if shut { .Shut } else { .Open }, waits: shut && x.waits_in(s.store, [ix]) })
+    if shut { return }
+    let own: Vec<u64> = x.checkouts.lookup(id) ?? []
+    s.sort_checkouts(id, mut own)
+    let idle: Vec<u64> = [w for w in own if s.is_idle(x, w)]
+    if idle.len() < IDLE_FOLD_MIN {
+        for w in own { s.checkout_lines(x, w, rank + 1, mut out) }
+        return
+    }
+    for w in own { if !s.is_idle(x, w) { s.checkout_lines(x, w, rank + 1, mut out) } }
+    let listed = s.lists_idle(id)
+    out.push(TreeLine { spot: .Idle(id), ix: idle.len(), rank: rank + 1, fold: if listed { .Open } else { .Shut } })
+    if listed { for w in idle { s.checkout_lines(x, w, rank + 2, mut out) } }
+}
+
+priv fn App.checkout_lines(s: App, x: TreeSource, ix: u64, rank: u64, mut out: Vec<TreeLine>) {
+    let w = s.store.workspaces[ix]
+    let held: Vec<u64> = x.sessions.lookup(w.id) ?? []
+    s.sort_sessions(w.id, mut held)
+    let reviews: Vec<u64> = x.reviews.lookup(w.id) ?? []
+    let shut = s.is_collapsed(w.id)
+    out.push(TreeLine {
+        spot: .Checkout(w.id), ix, rank, fold: if held.is_empty() && reviews.is_empty() { .None } else if shut { .Shut } else { .Open }
+        waits: shut && x.waiting.contains(w.id), pull: if w.branch.is_empty() { .None } else { x.pulls.lookup(pull_key(w.project, w.branch)) }
+    })
+    if shut { return }
+    for at in reviews { out.push(TreeLine { spot: .Review(s.review.runs[at].id), ix: at, rank: rank + 3 }) }
+    for at in held { out.push(TreeLine { spot: .Session(s.store.sessions[at].id), ix: at, rank: rank + 3 }) }
+}
+
+pub fn line_of(lines: Vec<TreeLine>, spot: TreeSpot) -> Option<u64> { lines.find_index({ x => x.spot == spot }) }
+
+/// The line a line is inside of.
+pub fn parent_line(lines: Vec<TreeLine>, at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if lines[i].rank < lines[at].rank { return .Some(i) }
+    }
+    .None
+}
+
+/// The checkout listed next to the one at `at` that it can trade places with.
+pub fn beside_line(lines: Vec<TreeLine>, at: u64, way: Way) -> Option<u64> {
+    let i = at
+    loop {
+        if way == .Up { if i == 0 { return .None }; i -= 1 } else { i += 1; if i == lines.len() { return .None } }
+        if lines[i].rank < lines[at].rank { return .None }
+        if lines[i].rank == lines[at].rank && lines[i].spot is .Checkout(_) { return .Some(i) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Up, Down }
+
+/// What a key asks of the tree.
+@derive(Copy, Eq, Show)
+pub enum TreeKey { Up, Down, First, Last, Out, In, Press, Shell }
+
+@derive(Copy, Eq, Show)
+pub enum TreeStep { Stay, To(u64), Fold(TreeSpot), Press(TreeSpot), Shell(Id) }
+
+/// What `key` does with the cursor on line `at`, or nowhere yet.
+pub fn tree_step(lines: Vec<TreeLine>, at: Option<u64>, key: TreeKey) -> TreeStep {
+    if lines.is_empty() { return .Stay }
+    let last = lines.len() - 1
+    let .Some(here) = at else {
+        return match key { .Last => .To(last), .Press | .Shell => .Stay, _ => .To(0) }
+    }
+    match key {
+        .Up => .To(here.saturating_sub(1))
+        .Down => .To(std.num.min(here + 1, last))
+        .First => .To(0)
+        .Last => .To(last)
+        .Out => if lines[here].fold == .Open { .Fold(lines[here].spot) } else if parent_line(lines, here) is .Some(up) { .To(up) } else { .Stay }
+        .In => match lines[here].fold {
+            .Shut => .Fold(lines[here].spot)
+            .Open => if here < last && lines[here + 1].rank > lines[here].rank { .To(here + 1) } else { .Stay }
+            .None => .Stay
+        }
+        .Press => .Press(lines[here].spot)
+        .Shell => {
+            let i = here
+            while !(lines[i].spot is .Checkout(_)) {
+                let .Some(up) = parent_line(lines, i) else { return .Stay }
+                i = up
+            }
+            .Shell(lines[i].spot.id())
+        }
+    }
+}
+
+/// Folds or unfolds a row and slides what was under it.
+pub fn App.fold_line(mut s: App, spot: TreeSpot) {
+    let old = std.mem.take(mut s.projects.tree.lines)
+    match spot {
+        .Idle(project) => s.toggle_idle(project)
+        .Group(id) | .Project(id) | .Checkout(id) => s.toggle_fold(id)
+        .Session(_) | .Review(_) => ()
+    }
+    s.read_tree()
+    let .Some(row) = line_of(old, spot) else { return }
+    let now = s.projects.tree.lines.len()
+    let x = TreeSlide { turns: s.projects.tree.slide.turns + 1, at: row + 1 }
+    if now >= old.len() { x.came = now - old.len() } else { x.gone = [old[i] for i in row + 1..row + 1 + old.len() - now] }
+    s.projects.tree.slide = move x
+}

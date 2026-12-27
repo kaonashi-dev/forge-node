@@ -1,0 +1,146 @@
+namespace forge
+
+pub const TAB_ORDER_KEY: str = "ui.tab_order"
+
+/// How a person arranges and moves between sessions.
+pub struct Sessions {
+    /// Each checkout's sessions in the order they were put in.
+    order: Map<Id, Vec<Id>>
+    /// The sessions looked at, the last one first.
+    pub recent: Vec<Id> = []
+    /// ⌃Tab, until ⌃ comes up.
+    pub switch: Option<Switch> = .None
+    switches: u64 = 0
+}
+
+pub fn Sessions.new() -> Sessions { Sessions { order: Map.new() } }
+
+pub enum SessionsMsg {
+    /// ⌃Tab forward (true) or back through the sessions used last.
+    Step(bool)
+    TakeKeys
+    /// Shows the list of the switch with this number, if it is still held.
+    Reveal(u64)
+    Pick(u64)
+    Commit
+    Cancel
+    /// Moves a session down (true) or up in its checkout.
+    Move(Id, bool)
+    CloseOthers(Id)
+    CloseBelow(Id)
+    /// Closes these, running or not.
+    End(Vec<Id>)
+}
+
+/// Reads the kept order; anything unreadable counts as none.
+pub fn Sessions.read_order(mut x: Sessions, kept: str) {
+    x.order = Map.new()
+    let .Some(map) = (try std.json.decode<std.Map<str, Vec<str>>>(kept)).ok() else { return }
+    for (place, ids) in move map.into_entries() { x.order.insert(Id.parse(place), [Id.parse(id) for id in ids]) }
+}
+
+priv fn Session.is_shell(x: Session) -> bool { x.kind != .Agent && x.kind != .Editor }
+
+/// A checkout's sessions as store indexes: as a person put them, new ones after those, and shells
+/// before agents. Background agents have no row.
+pub fn App.sessions_of(s: App, place: Id) -> Vec<u64> {
+    let rows: Vec<u64> = [i for i in 0..s.store.sessions.len() if s.store.sessions[i].workspace == place && !s.store.sessions[i].background]
+    s.sort_sessions(place, mut rows)
+    rows
+}
+
+pub fn App.sort_sessions(s: App, place: Id, mut rows: Vec<u64>) {
+    let kept: Map<Id, u64> = Map.new()
+    if s.sessions.order.get_view(place) is .Some(ids) { for i in 0..ids.len() { kept.insert(ids[i], i) } }
+    rows.sort_by_key({ ix => (!s.store.sessions[ix].is_shell(), kept.get(s.store.sessions[ix].id) ?? kept.len() + ix) })
+}
+
+/// The session a move would trade places with; shells and agents do not mix.
+pub fn App.neighbour(s: App, id: Id, down: bool) -> Option<Id> {
+    let .Some(ix) = s.store.session_ix(id) else { return .None }
+    let rows = s.sessions_of(s.store.sessions[ix].workspace)
+    let .Some(at) = rows.find_index({ x => x == ix }) else { return .None }
+    if if down { at + 1 >= rows.len() } else { at == 0 } { return .None }
+    let other = s.store.sessions[rows[if down { at + 1 } else { at - 1 }]]
+    if other.is_shell() == s.store.sessions[ix].is_shell() { .Some(other.id) } else { .None }
+}
+
+pub fn App.move_session(mut s: App, id: Id, down: bool) {
+    let .Some(other) = s.neighbour(id, down) else { return }
+    let .Some(ix) = s.store.session_ix(id) else { return }
+    let place = s.store.sessions[ix].workspace
+    let ids: Vec<Id> = [s.store.sessions[row].id for row in s.sessions_of(place)]
+    for x in mut ids { if x == id { x = other } else if x == other { x = id } }
+    s.sessions.order.insert(place, ids)
+    s.keep_order()
+    s.read_tree()
+}
+
+/// Writes the order down without the checkouts and sessions that are gone.
+priv fn App.keep_order(mut s: App) {
+    let out = std.Map.new<str, Vec<str>>()
+    for w in s.store.workspaces {
+        let ids = s.sessions.order.get(w.id) ?? []
+        if ids.is_empty() { continue }
+        out.insert(w.id.text(), [id.text() for id in ids if s.store.session_ix(id) is .Some(_)])
+    }
+    s.write_pref(TAB_ORDER_KEY, std.json.encode(out))
+}
+
+// ---- Closing several
+
+/// The sessions of the same checkout but `id`: all of them, or those listed after it.
+pub fn App.sessions_beside(s: App, id: Id, below: bool) -> Vec<Id> {
+    let .Some(ix) = s.store.session_ix(id) else { return [] }
+    let past = !below
+    let out: Vec<Id> = []
+    for row in s.sessions_of(s.store.sessions[ix].workspace) {
+        if row == ix { past = true } else if past { out.push(s.store.sessions[row].id) }
+    }
+    out
+}
+
+/// Closes sessions, asking once first when any still runs.
+priv fn App.ask_close_sessions(mut s: App, ids: Vec<Id>, mut c: ui.Cmds<Msg>) {
+    let live: u64 = 0
+    for id in ids { if s.store.session_ix(id) is .Some(ix) && s.store.sessions[ix].live() { live += 1 } }
+    if live == 0 { for id in ids { s.close_session(id) }; return }
+    if ids.len() == 1 { let only = ids[0]; s.ask_close_session(only, mut c); return }
+    s.prompt(Prompt {
+        title: "Close ${ids.len()} sessions?"
+        body: "${if live == 1 { "1 is" } else { "$live are" }} still running. Closing stops the process, and anything it has not written is lost."
+        go: "Close ${ids.len()} sessions", danger: true, act: .EndSessions(ids.clone())
+    }, mut c)
+}
+
+// ---- Update
+
+pub fn App.sessions_update(mut s: App, move msg: SessionsMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Step(forward) => s.step_switch(forward, mut c)
+        .TakeKeys => if s.sessions.switch is .Some(_) { c.focus(switcher_node()) }
+        .Reveal(n) => if n == s.sessions.switches { s.sessions.point_switch({ x => x }) }
+        .Pick(ix) => { s.sessions.point_switch({ _ => ix }); s.commit_switch() }
+        .Commit => s.commit_switch()
+        .Cancel => s.cancel_switch(mut c)
+        .Move(id, down) => s.move_session(id, down)
+        .CloseOthers(id) => { let ids = s.sessions_beside(id, false); s.ask_close_sessions(ids, mut c) }
+        .CloseBelow(id) => { let ids = s.sessions_beside(id, true); s.ask_close_sessions(ids, mut c) }
+        .End(ids) => for id in ids { s.close_session(id) }
+    }
+}
+
+/// Runs one step for a picture: `next`, `back`, `show`, `pick`, `down`, `up`, `others`, `below`.
+pub fn App.sessions_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let here = s.session
+    s.sessions_update(match words {
+        "next" => .Step(true)
+        "back" => .Step(false)
+        "show" => .Reveal(s.sessions.switches)
+        "down" => .Move(here, true)
+        "up" => .Move(here, false)
+        "others" => .CloseOthers(here)
+        "below" => .CloseBelow(here)
+        _ => .Commit
+    }, mut c)
+}

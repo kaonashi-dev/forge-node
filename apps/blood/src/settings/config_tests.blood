@@ -1,0 +1,98 @@
+namespace forge
+
+const RUNNING_TOML: str = "[terminal]\nfont_family = \"Mono\"\nscrollback_lines = 10000\nshell_args = [\"-l\"]\n\n[sessions]\nshell = \"\"\npersist_history = false\n\n[review]\nreviewers = 3\ninstructions = \"\"\n\n[review.router]\nenabled = true\n\n[daemon]\nlog_level = \"info\"\n"
+
+priv fn form(mut s: App, move m: ConfigMsg) { let c = ui.Cmds.new<Msg>(); s.settings_update(.Form(move m), mut c) }
+
+priv fn type_in(mut s: App, key: str, text: str) { form(mut s, .Set { key: key.clone(), text: text.clone() }) }
+
+priv fn config_app(source: str) -> App {
+    let s = App.new()
+    s.link = .Up
+    s.center = .Settings
+    s.settings.page = .Config
+    s.settings.config_path = "/c/config.toml"
+    s.settings.toml = RUNNING_TOML.clone()
+    s.config_read("/c/config.toml", .Ok(source.clone()))
+    s
+}
+
+test "the page lists the daemon's single values as the file has them" {
+    let s = config_app("[terminal]\nscrollback_lines = 500\n")
+    let form = s.settings.form
+    assert [f.key.clone() for f in form.fields] == ["terminal.scrollback_lines", "sessions.shell", "sessions.persist_history", "review.reviewers", "review.instructions", "daemon.log_level"]
+    assert form.fields[0].value == "500" && form.fields[0].pending && !form.fields[1].pending
+    assert form.sections() == ["Terminal & sessions", "Review", "Daemon", "Effective configuration"]
+    assert form.showing() == "Terminal & sessions"
+    assert config_label("sessions.idle_poll_secs") == "Idle poll (seconds)" && config_label("sessions.term") == "Terminal type (TERM)"
+}
+
+test "a file that cannot be edited here says why and offers no field" {
+    for (source, why) in [("[terminal", "Invalid TOML."), ("[terminal]\nscrollback_lines = \"many\"\n", "Invalid type for terminal.scrollback_lines.")] {
+        let s = config_app(source)
+        assert s.settings.form.wrong.starts_with(why) && s.settings.form.fields.is_empty()
+        assert s.settings.form.sections() == ["Effective configuration"]
+    }
+}
+
+test "a save writes only what changed and then has the daemon read it" {
+    let s = config_app("# mine\n[terminal]\nscrollback_lines = 500 # rows\n")
+    type_in(mut s, "terminal.scrollback_lines", "501")
+    type_in(mut s, "daemon.log_level", "debug")
+    type_in(mut s, "sessions.persist_history", "true")
+    type_in(mut s, "sessions.persist_history", "false")
+    assert s.settings.form.dirty() == 2 && s.settings.form.edits_in("Daemon") == 1
+    form(mut s, .Save)
+    let text = "# mine\n[terminal]\nscrollback_lines = 501 # rows\n\n[daemon]\nlog_level = \"debug\"\n"
+    assert s.errands.any({ e => e == .SaveConfig { path: "/c/config.toml", was: "# mine\n[terminal]\nscrollback_lines = 500 # rows\n", text: text.clone() } })
+    assert s.settings.form.saving
+    s.config_saved(text)
+    assert s.settings.form.dirty() == 0 && s.settings.reloading && s.outbox.any({ r => r is .ReloadConfig })
+}
+
+test "a number out of range is refused before anything is written" {
+    let s = config_app("")
+    for bad in ["", "0", "9", "three", "1.5"] {
+        type_in(mut s, "review.reviewers", bad)
+        form(mut s, .Save)
+        assert s.errands.is_empty() && s.notices[s.notices.len() - 1].text.contains("must be a whole number from 1 to 8")
+    }
+}
+
+test "a long field is typed in place and keeps its lines" {
+    let s = config_app("")
+    form(mut s, .Area("review.instructions", .Typed("be\nkind")))
+    assert s.settings.form.dirty() == 1
+    form(mut s, .Save)
+    assert s.errands.any({ e => e is .SaveConfig { text, .. } && text == "[review]\ninstructions = \"\"\"\nbe\nkind\"\"\"\n" })
+    s.settings.form.saving = false
+    form(mut s, .Discard)
+    assert s.settings.form.dirty() == 0 && s.settings.form.areas[0].area.text.is_empty()
+}
+
+test "the file on disk is never written over what someone else saved" {
+    let kept = false
+    provide { std.sys.Host } {
+        kept = try { std.r#test.with_temp_dir("forge-config") { dir => saves_config(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert kept
+}
+
+priv fn saves_config(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let real = "$dir/real.toml"
+    let link = "$dir/config.toml"
+    std.sys.Fs.write(real, std.bytes.of_str("[daemon]\nlog_level = \"warn\"\n"))?
+    std.sys.Fs.symlink(real, link)?
+    let s = config_app("")
+    s.settings.form.path = link.clone()
+    let got = read_config(link)
+    s.config_read(link, got)
+    type_in(mut s, "review.reviewers", "5")
+    std.sys.Fs.write(real, std.bytes.of_str("[daemon]\nlog_level = \"error\"\n"))?
+    s.save_config(link, "[daemon]\nlog_level = \"warn\"\n", "gone")
+    // Theirs stays, and so does the edit.
+    let kept = read_config(real) == .Ok("[daemon]\nlog_level = \"error\"\n") && s.settings.form.dirty() == 1 && s.settings.form.source.contains("error")
+    s.save_config(link, "[daemon]\nlog_level = \"error\"\n", "[review]\nreviewers = 5\n")
+    let linked = std.sys.Fs.stat(link)?.kind == .Symlink && read_config(real) == .Ok("[review]\nreviewers = 5\n")
+    kept && linked && s.settings.form.dirty() == 0 && read_config("$dir/none.toml") == .Ok("") && read_config(dir) is .Err(_)
+}

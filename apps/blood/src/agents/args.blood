@@ -1,0 +1,59 @@
+namespace forge
+
+priv fn is_space(c: std.text.Char) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Splits a command line into words as a shell quotes them, without expanding anything; or says why not.
+pub fn split_args(source: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    let escaped = false
+    let quote = std.text.Char(0)
+    for c in source.chars() {
+        if escaped { word.push_scalar(c); started = true; escaped = false; continue }
+        if c == '\\' && quote != '\'' { escaped = true; continue }
+        if quote != std.text.Char(0) {
+            if c == quote { quote = std.text.Char(0) } else { word.push_scalar(c) }
+            continue
+        }
+        if c == '"' || c == '\'' { quote = c; started = true; continue }
+        if is_space(c) {
+            if started { out.push(std.mem.take(mut word)) }
+            started = false
+            continue
+        }
+        word.push_scalar(c)
+        started = true
+    }
+    if escaped { return .Err("A trailing backslash escapes nothing.") }
+    if quote != std.text.Char(0) { let mark = ""; mark.push_scalar(quote); return .Err("An opening $mark is never closed.") }
+    if started { out.push(move word) }
+    .Ok(out)
+}
+
+priv fn quote_arg(arg: str) -> str {
+    let plain = !arg.is_empty()
+    for c in arg.chars() { if is_space(c) || c == '"' || c == '\'' || c == '\\' { plain = false } }
+    if plain { return arg.clone() }
+    let out = "\""
+    for c in arg.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        out.push_scalar(c)
+    }
+    out.push("\"")
+    out
+}
+
+/// The inverse of `split_args`, one line per flag.
+pub fn join_args(args: Vec<str>) -> str {
+    let out = ""
+    let after_quoted = false
+    for i in 0..args.len() {
+        let word = quote_arg(args[i])
+        let quoted = word != args[i]
+        if i > 0 { out.push(if quoted || after_quoted || args[i].starts_with("-") { "\n" } else { " " }) }
+        out.push(word)
+        after_quoted = quoted
+    }
+    out
+}

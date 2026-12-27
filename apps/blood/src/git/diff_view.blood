@@ -1,0 +1,484 @@
+namespace forge
+
+/// The header of a Git page.
+pub const GIT_HEAD_H: f32 = 36.0
+const LAYOUT_W: f32 = 150.0
+const TOGGLE: f32 = 24.0
+const HEAD_PAD: f32 = 10.0
+/// The advance of the 12 point mono in headers and folded ranges.
+const SMALL_COL_W: f32 = TEXT_XSMALL * MONO_ADVANCE
+
+
+/// The box the lines of `page`'s diff scroll in.
+pub fn App.size_of(s: App, page: GitPage) -> ui.Size {
+    let w = s.centre_w()
+    let h = s.win_h - GIT_HEAD_H
+    match page {
+        .Compare => { w -= COMPARE_RAIL_W; h -= s.compare_above_h() }
+        .Changes => h -= s.conflict_above_h()
+        .OpenPr | .Session => ()
+    }
+    ui.Size { w: std.f32.max(w, 0.0), h: std.f32.max(h, 0.0) }
+}
+
+pub fn App.shape_of(s: App, page: GitPage) -> DiffShape { DiffShape { split: s.git.split, wrap: s.git.wrap, width: s.size_of(page).w } }
+
+pub fn App.diff_size(s: App) -> ui.Size { s.size_of(s.git.page) }
+
+pub fn App.diff_shape(s: App) -> DiffShape { s.shape_of(s.git.page) }
+
+pub fn App.draw_diff(s: App, mut v: ui.View<Msg>) {
+    match s.git.page {
+        .Changes => s.draw_changes(mut v)
+        .Compare => s.draw_branch_compare(mut v)
+        .OpenPr => s.draw_pr_page(mut v)
+        .Session => s.draw_since(mut v)
+    }
+}
+
+/// A Git page's header row, which starts past the lights when the sidebar is hidden.
+pub fn App.git_header(s: App, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let pad = ui.Insets { left: s.title_left(mut v, SPACE_5), right: SPACE_5, top: 0.0, bottom: 0.0 }
+    v.row("header", ui.Box { h: .Fixed(GIT_HEAD_H), align: .Center, gap: 10.0, pad }) { mut v => body(mut v) }
+}
+
+pub fn git_message_page(mut v: ui.View<Msg>, key: str, words: str, t: Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.text_box("t", words, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+    }
+}
+
+priv fn status_word(x: DiffStatus) -> str {
+    match x { .Added => "added", .Modified => "modified", .Deleted => "deleted", .Conflicted => "unresolved conflict" }
+}
+
+priv fn App.draw_changes(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let g = s.git
+    let picked = g.current < g.files.len()
+    v.col("changes", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.git_header(mut v) { mut v =>
+            if picked {
+                let f = g.files[g.current]
+                let words = "${status_word(f.status)} · ${f.added_label()} −${f.deletions}"
+                let font = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+                let room = s.centre_w() - 340.0 - v.measure_text(words, ui.Font.sized(TEXT_XSMALL, FACE)) - (if s.sidebar { 0.0 } else { TITLE_CLEAR })
+                v.text("path", elide_head(mut v, f.path, font, room), v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+                v.text("what", words, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+            } else {
+                v.text("path", "Git", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+            }
+            v.space()
+            glyph_button(mut v, "again", .Refresh, t, .Git(.Reload))
+            if s.git.conflict.regions.is_empty() && !s.git.pane.plan.rows.is_empty() { s.draw_layout_controls(mut v) }
+        }
+        if s.workspace.is_none() {
+            git_message_page(mut v, "nowhere", "No checkout in this window.", t)
+        } else if !g.loaded && g.error.len() > 0 {
+            git_message_page(mut v, "bad", "Could not read the diff: ${g.error}", t)
+        } else if g.shown_conflict() is .Some(at) {
+            s.draw_conflict(mut v, at)
+        } else if picked {
+            s.draw_pane(mut v, g.pane, s.size_of(.Changes))
+        } else if g.loaded {
+            git_message_page(mut v, "none", "Nothing uncommitted.", t)
+        } else {
+            git_message_page(mut v, "wait", "Reading the working tree…", t)
+        }
+    }
+}
+
+/// Wrap, which split view always does, and the two layouts.
+pub fn App.draw_layout_controls(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    if !s.git.split {
+        v.row("wrap", ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, gap: SPACE_4 }) { mut v =>
+            v.text("t", "Wrap", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            git_switch(mut v, s.git.wrap, t)
+        }
+        v.on_click(.Git(.Wrap(!s.git.wrap)))
+    }
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.float), border_w: 1.0, border: .Some(t.border) })
+    v.row("layout", ui.Box { w: .Fixed(LAYOUT_W), h: .Fixed(CONTROL), style: st }) { mut v =>
+        layout_half(mut v, "unified", "Unified", !s.git.split, t, .Git(.Split(false)))
+        layout_half(mut v, "split", "Split", s.git.split, t, .Git(.Split(true)))
+    }
+}
+
+priv fn layout_half(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: RADIUS_MD, bg: if on { .Some(t.bg) } else { .None }, hover_bg: if on { .None } else { .Some(t.hover) }
+        border_w: if on { 1.0 } else { 0.0 }, border: .Some(t.border_strong)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_UI, FACE, if on { t.text } else { t.muted })))
+    }
+    v.on_click(move msg)
+}
+
+priv fn git_switch(mut v: ui.View<Msg>, on: bool, t: Theme) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { t.accent.solid } else { t.step }) })
+    let knob = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { t.accent.fg } else if t.dark { t.text_strong } else { t.bg }) })
+    v.row("switch", ui.Box { w: .Fixed(36.0), h: .Fixed(16.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.all(1.0), style: track }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed(21.0), h: .Fixed(14.0), style: knob })
+    }
+}
+
+// ---- The diff
+
+/// What painting a pane needs besides the row at hand.
+priv struct PanePaint {
+    ink: DiffInk
+    code: ui.Font
+    number: ui.Font
+    small: ui.Font
+    split: bool
+    width: f32
+    /// Whole columns scrolled off to the left, and the columns that fit.
+    left: u64
+    room: u64
+    buf: str
+}
+
+/// `pane` in a box of `size`: only the rows in view are painted.
+pub fn App.draw_pane(s: App, mut v: ui.View<Msg>, pane: DiffPane, size: ui.Size) {
+    let t: view Theme = s.theme
+    let mono = ui.FACE_MONO
+    let p = PanePaint {
+        ink: DiffInk.of(t), code: ui.Font.sized(DIFF_PT, mono), number: ui.Font { align: .Right, ..ui.Font.sized(DIFF_PT, mono) }, small: ui.Font.sized(TEXT_XSMALL, mono)
+        split: pane.plan.shape.split, width: size.w, left: (pane.x / DIFF_COL_W).to_u64(), room: (size.w / DIFF_COL_W).to_u64() + 1, buf: std.text.with_capacity(256)
+    }
+    let (first, end) = pane.plan.visible(pane.y, size.h)
+    v.stack("diff", ui.Box { w: .Fill, h: .Fixed(size.h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.stack("lines", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for ix in first..end { p.fill_row(mut v, pane, ix) }
+            for ix in first..end { p.write_row(mut v, pane, ix) }
+            v.spacer("hit", .Fill, .Fill)
+        }
+        v.on_input { move e => pane.input(move e, size.h) }
+        for ix in first..end {
+            let row = pane.plan.rows[ix]
+            if row.kind == .Head && row.y > pane.y { s.draw_part_head(mut v, pane, row.part.to_u64(), row.y - pane.y, p.ink, size.w) }
+            if row.kind == .Mark { draw_mark(mut v, row.left.to_u64(), pane.doc.marks[row.left.to_u64()], row.y - pane.y, size.w, t) }
+        }
+        if pane.plan.rows.len() > 0 { s.draw_part_head(mut v, pane, pane.plan.part_at(pane.y), 0.0, p.ink, size.w) }
+        draw_thumb(mut v, pane, size, t)
+        s.diff_keys(mut v, pane)
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dx, dy, .. } => .Send(.Git(.Pane(.Scrolled(dx, dy))))
+        _ => .Pass
+    } }
+}
+
+priv fn draw_thumb(mut v: ui.View<Msg>, pane: DiffPane, size: ui.Size, t: Theme) {
+    let reach = pane.plan.reach(size.h)
+    if reach <= 0.0 || size.h < 100.0 { return }
+    let room = size.h - DIFF_HEAD_H
+    let len = std.f32.max(room * size.h / (reach + size.h), 28.0)
+    let top = DIFF_HEAD_H + (room - len) * pane.y / reach
+    v.row("thumb", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { left: 0.0, right: 3.0, top, bottom: 0.0 } }) { mut v =>
+        v.rect("r", ui.Box { w: .Fixed(5.0), h: .Fixed(len), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.subtle.with_alpha(0.32)) }) })
+    }
+}
+
+/// The half-row a line is painted in.
+@derive(Copy)
+priv struct Half { x: f32, w: f32, numbers: f32 }
+
+priv fn PanePaint.halves(p: PanePaint, part: DiffPart) -> (Half, Half) {
+    let half = ((p.width - 1.0) / 2.0).floor()
+    let numbers = part.number_w()
+    (Half { x: 0.0, w: half, numbers }, Half { x: half + 1.0, w: p.width - half - 1.0, numbers })
+}
+
+priv fn paint_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill })
+}
+
+priv fn PanePaint.fill_row(p: PanePaint, mut v: ui.View<Msg>, pane: DiffPane, ix: u64) {
+    let row = pane.plan.rows[ix]
+    let y = row.y - pane.y
+    let part = pane.doc.parts[row.part.to_u64()]
+    let over = if pane.over is .Some(at) { at == ix } else { false }
+    match row.kind {
+        .Head | .Note | .Mark => ()
+        .Gap => paint_box(mut v, 0.0, y, p.width, row.h, p.ink.gap)
+        .One => {
+            let gutter = part.gutter_w(p.split)
+            p.fill_line(mut v, pane, row.left, Half { x: 0.0, w: p.width, numbers: gutter - DIFF_BAR_W }, y, row.h, pane.is_picked(ix, true), over)
+        }
+        .Pair => {
+            let (left, right) = p.halves(part)
+            p.fill_line(mut v, pane, row.left, left, y, row.h, pane.is_picked(ix, false), over)
+            p.fill_line(mut v, pane, row.right, right, y, row.h, pane.is_picked(ix, true), over)
+            paint_box(mut v, right.x - 1.0, y, 1.0, row.h, p.ink.border)
+        }
+    }
+}
+
+priv fn DiffPane.is_picked(pane: DiffPane, row: u64, right: bool) -> bool {
+    match pane.picked { .Some(x) => x.holds(row) && (x.right == right || pane.plan.rows[row].kind == .One), .None => false }
+}
+
+priv fn PanePaint.fill_line(p: PanePaint, mut v: ui.View<Msg>, pane: DiffPane, line: u32, half: Half, y: f32, h: f32, picked: bool, over: bool) {
+    if line == NO_LINE { paint_box(mut v, half.x, y, half.w, h, p.ink.empty); return }
+    let l = pane.doc.lines[line.to_u64()]
+    let side = p.ink.side(l.kind)
+    if picked {
+        paint_box(mut v, half.x, y, half.w, h, p.ink.chosen)
+        paint_box(mut v, half.x, y, DIFF_BAR_W + half.numbers, h, p.ink.chosen_gutter)
+    } else if side is .Some(k) {
+        paint_box(mut v, half.x, y, half.w, h, k.line)
+        paint_box(mut v, half.x, y, DIFF_BAR_W + half.numbers, h, k.gutter)
+    }
+    if side is .Some(k) { paint_box(mut v, half.x, y, DIFF_BAR_W, h, k.bar) }
+    if over { paint_box(mut v, half.x, y, half.w, h, p.ink.hover) }
+    if side is .Some(k) && l.words.to > l.words.from {
+        p.each_piece(pane, l) { from, to, start, nth =>
+            let a = std.num.max(from, l.words.from)
+            let z = std.num.min(to, l.words.to)
+            if z > a {
+                let x = half.x + DIFF_BAR_W + half.numbers + DIFF_CODE_LEFT + (pane.doc.col(l, a) - start).to_f32() * DIFF_COL_W
+                let w = (pane.doc.col(l, z) - pane.doc.col(l, a)).to_f32() * DIFF_COL_W
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + nth.to_f32() * DIFF_LINE_H + 2.5, w, DIFF_LINE_H - 2.5), fill: k.word, radius: RADIUS_SM })
+            }
+        }
+    }
+}
+
+/// Calls `body` with each piece of `line` as drawn: its bytes, the column it starts at and its
+/// place among the pieces. An unwrapped line is one piece, cut to the columns in view.
+priv fn PanePaint.each_piece(p: PanePaint, pane: DiffPane, line: DiffLine, body: |u64, u64, u64, u64| -> ()) {
+    let cols = pane.plan.shape.wrap_cols(pane.doc.parts[line.part.to_u64()])
+    let .Some(most) = cols else {
+        let from = pane.doc.byte_at(line, p.left)
+        body(from, pane.doc.byte_at(line, p.left + p.room), pane.doc.col(line, from), 0)
+        return
+    }
+    let at = line.at.from
+    let nth: u64 = 0
+    while at < line.at.to || nth == 0 {
+        let end = piece_end(pane.doc.text, at, line.at.to, most)
+        body(at, end, pane.doc.col(line, at), nth)
+        if end <= at { return }
+        at = end
+        nth += 1
+    }
+}
+
+priv fn PanePaint.write_row(mut p: PanePaint, mut v: ui.View<Msg>, pane: DiffPane, ix: u64) {
+    let row = pane.plan.rows[ix]
+    let y = row.y - pane.y
+    let part = pane.doc.parts[row.part.to_u64()]
+    let gutter = part.gutter_w(p.split)
+    match row.kind {
+        .Head | .Mark => ()
+        .Note => {
+            let _ = v.paint_text(part.note, ui.PaintText { at: ui.Rect.new(gutter + DIFF_CODE_LEFT, y + 12.0, p.width, 16.0), color: p.ink.muted, font: p.small })
+        }
+        .Gap => {
+            let hunk = pane.doc.hunks[row.left.to_u64()]
+            let label = if hunk.skipped == 1 { "1 unchanged line" } else { "${hunk.skipped} unchanged lines" }
+            let x = gutter + 18.0
+            let _ = v.paint_text(label, ui.PaintText { at: ui.Rect.new(x, y + 8.0, p.width, 16.0), color: p.ink.muted, font: p.small })
+            x += label.len().to_f32() * SMALL_COL_W + 18.0
+            let _ = v.paint_text(hunk.header, ui.PaintText { at: ui.Rect.new(x, y + 8.0, hunk.header.len().to_f32() * SMALL_COL_W + 20.0, 16.0), color: p.ink.faint, font: p.small })
+        }
+        .One => {
+            let l = pane.doc.lines[row.left.to_u64()]
+            let picked = pane.is_picked(ix, true)
+            if p.split {
+                p.number(mut v, if l.kind == .Removed { l.old } else { l.new }, l.kind, 0.0, part.number_w(), y, picked)
+            } else {
+                p.number(mut v, l.old, l.kind, 0.0, part.number_w(), y, picked)
+                p.number(mut v, l.new, l.kind, part.number_w(), part.number_w(), y, picked)
+            }
+            p.write_line(mut v, pane, l, gutter + DIFF_CODE_LEFT, y)
+        }
+        .Pair => {
+            let (left, right) = p.halves(part)
+            if row.left != NO_LINE {
+                let l = pane.doc.lines[row.left.to_u64()]
+                p.number(mut v, l.old, l.kind, left.x, left.numbers, y, pane.is_picked(ix, false))
+                p.write_line(mut v, pane, l, left.x + gutter + DIFF_CODE_LEFT, y)
+            }
+            if row.right != NO_LINE {
+                let l = pane.doc.lines[row.right.to_u64()]
+                p.number(mut v, l.new, l.kind, right.x, right.numbers, y, pane.is_picked(ix, true))
+                p.write_line(mut v, pane, l, right.x + gutter + DIFF_CODE_LEFT, y)
+            }
+        }
+    }
+}
+
+priv fn PanePaint.number(mut p: PanePaint, mut v: ui.View<Msg>, n: u32, kind: LineKind, x: f32, w: f32, y: f32, picked: bool) {
+    if n == 0 { return }
+    p.buf.clear()
+    p.buf.push_u64(n.to_u64())
+    let color = if picked { p.ink.text } else if p.ink.side(kind) is .Some(k) { k.number } else { p.ink.faint }
+    let _ = v.paint_text(p.buf, ui.PaintText { at: ui.Rect.new(x + DIFF_BAR_W, y, w - 8.0, DIFF_LINE_H), color, font: p.number })
+}
+
+priv fn PanePaint.write_line(mut p: PanePaint, mut v: ui.View<Msg>, pane: DiffPane, line: DiffLine, x: f32, y: f32) {
+    let below: u64 = 1
+    let buf = std.mem.replace(mut p.buf, "")
+    p.each_piece(pane, line) { from, to, _, nth =>
+        write_piece(mut v, pane.doc, line, Bytes { from, to }, ui.Rect.new(x, y + nth.to_f32() * DIFF_LINE_H, 0.0, DIFF_LINE_H), p.ink, p.code, mut buf)
+        below = nth + 1
+    }
+    p.buf = move buf
+    if line.unended {
+        let at = ui.Rect.new(x, y + below.to_f32() * DIFF_LINE_H, p.width, 16.0)
+        let _ = v.paint_text("No newline at end of file", ui.PaintText { at, color: p.ink.muted.with_alpha(0.6), font: p.small })
+    }
+}
+
+/// Printable ASCII shares one mark a run; any other glyph is pinned to its column, because a
+/// fallback font's advance is not ours.
+priv fn write_piece(mut v: ui.View<Msg>, doc: DiffDoc, line: DiffLine, cut: Bytes, at: ui.Rect, ink: DiffInk, font: ui.Font, mut buf: str) {
+    let here = cut.from
+    let x = at.x
+    for i in line.inks..line.inks_end {
+        let run = doc.inks[i]
+        let end = std.num.min(line.at.from + run.end.to_u64(), cut.to)
+        if end <= here { continue }
+        let color = ink.token(run.tone)
+        while here < end {
+            if doc.text.byte(here) >= 127 {
+                let c = std.text.decode_char(doc.text, here)
+                let w = std.text.char_width(std.text.Char(c.c)).to_f32() * DIFF_COL_W
+                let _ = v.paint_text(doc.text[here..here + c.len], ui.PaintText { at: ui.Rect.new(x, at.y, w + DIFF_COL_W, at.h), color, font })
+                x += w
+                here += c.len
+                continue
+            }
+            let to = here
+            while to < end && doc.text.byte(to) < 127 { to += 1 }
+            let w = (to - here).to_f32() * DIFF_COL_W
+            if !(run.tone is .Space) {
+                buf.clear()
+                buf.push(doc.text[here..to])
+                let _ = v.paint_text(buf, ui.PaintText { at: ui.Rect.new(x, at.y, w + DIFF_COL_W, at.h), color, font })
+            }
+            x += w
+            here = to
+        }
+        if here >= cut.to { return }
+    }
+}
+
+/// A file's header, `y` points down the view.
+priv fn App.draw_part_head(s: App, mut v: ui.View<Msg>, pane: DiffPane, ix: u64, y: f32, ink: DiffInk, width: f32) {
+    let t: view Theme = s.theme
+    let f = pane.doc.parts[ix]
+    let mono = ui.FACE_MONO
+    let font = ui.Font.sized(TEXT_UI, FACE_MEDIUM)
+    let (word, tone) = match f.kind {
+        .Added => ("Added", ink.added.count)
+        .Deleted => ("Deleted", ink.removed.count)
+        .Renamed => ("Renamed", t.muted)
+        .Modified => ("", t.muted)
+    }
+    let tail = "$word${f.modes}+${f.added}−${f.deleted}".len().to_f32() * SMALL_COL_W + 120.0
+    v.col_at("head", ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: y, bottom: 0.0 } }) { mut v =>
+        v.col("bar", ui.Box { w: .Fill, h: .Fixed(DIFF_HEAD_H), style: v.style(ui.Style { bg: .Some(ink.head) }) }) { mut v =>
+            v.rect("top", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(if y > 0.0 { ink.border } else { ink.head }) }) })
+            v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: SPACE_4, pad: ui.Insets.xy(HEAD_PAD, 0.0) }) { mut v =>
+                fold_button(mut v, f.folded, t, .Git(.Pane(.Fold(ix))))
+                if f.old_path.len() > 0 {
+                    v.text("old", elide_head(mut v, f.old_path, font, (width - tail) / 2.0), v.style(type_style(TEXT_UI, FACE_MEDIUM, t.muted)))
+                    v.text("to", "→", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.subtle)))
+                }
+                let room = if f.old_path.len() > 0 { (width - tail) / 2.0 } else { width - tail }
+                v.text("path", elide_head(mut v, f.path, font, room), v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                if word.len() > 0 { v.text("word", word, v.style(type_style(TEXT_XSMALL, mono, tone))) }
+                if f.modes.len() > 0 { v.text("mode", f.modes, v.style(type_style(TEXT_XSMALL, mono, t.subtle))) }
+                v.space()
+                if f.added > 0 { v.text("a", if f.at_least { "≥${f.added}" } else { "+${f.added}" }, v.style(type_style(TEXT_XSMALL, mono, ink.added.count))) }
+                if f.deleted > 0 { v.text("d", "−${f.deleted}", v.style(type_style(TEXT_XSMALL, mono, ink.removed.count))) }
+            }
+            v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(ink.border) }) })
+        }
+    }
+}
+
+priv fn fold_button(mut v: ui.View<Msg>, folded: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed) })
+    v.row("fold", ui.Box { w: .Fixed(TOGGLE), h: .Fixed(TOGGLE), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.canvas_static("t", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+            let pt: fn(f32, f32) -> ui.canvas.Pt = { x, y => ui.canvas.Pt.new(x, y) }
+            if folded { c.tri_solid(pt(6.0, 4.0), pt(10.5, 8.0), pt(6.0, 12.0), t.muted, 0) } else { c.tri_solid(pt(4.0, 6.0), pt(12.0, 6.0), pt(8.0, 10.5), t.muted, 0) }
+        }
+    }
+    v.on_click(move msg)
+}
+
+// ---- Input
+
+/// The row under `y`, when it is one of lines, and whether `x` is on its right side.
+priv fn DiffPane.line_at(pane: DiffPane, x: f32, y: f32) -> Option<(u64, bool)> {
+    let ix = pane.plan.row_at(y + pane.y)
+    if ix >= pane.plan.rows.len() { return .None }
+    match pane.plan.rows[ix].kind { .One => .Some((ix, true)), .Pair => .Some((ix, x > pane.plan.shape.half())), _ => .None }
+}
+
+priv fn DiffPane.on_numbers(pane: DiffPane, row: u64, right: bool, x: f32) -> bool {
+    let at = pane.plan.rows[row]
+    let gutter = pane.doc.parts[at.part.to_u64()].gutter_w(pane.plan.shape.split)
+    let from = if at.kind == .Pair && right { pane.plan.shape.half() + 1.0 } else { 0.0 }
+    x >= from && x < from + gutter
+}
+
+priv fn DiffPane.input(pane: DiffPane, move e: ui.InputEvent, page: f32) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dx, dy, .. } => .Send(.Git(.Pane(.Scrolled(dx, dy))))
+        .Down { button, .. } => {
+            if button == .Left && pane.line_at(e.x, e.y) is .Some((row, right)) && pane.on_numbers(row, right, e.x) {
+                return .Send(.Git(.Pane(.Pick { row, right, extend: e.mods.shift })))
+            }
+            if pane.picked is .Some(_) { .Send(.Git(.Pane(.Unpick))) } else { .Take }
+        }
+        .Move => {
+            let at = pane.line_at(e.x, e.y)
+            let row: Option<u64> = if at is .Some((ix, _)) { .Some(ix) } else { .None }
+            if pane.picking { return if row is .Some(ix) { .Send(.Git(.Pane(.PickTo(ix)))) } else { .Take } }
+            if row == pane.over { .Pass } else { .Send(.Git(.Pane(.Over(row)))) }
+        }
+        .Up { .. } | .Cancel => if pane.picking { .Send(.Git(.Pane(.PickDone))) } else { .Take }
+        .Leave => if pane.over is .Some(_) { .Send(.Git(.Pane(.Over(.None)))) } else { .Pass }
+        .Key { key, .. } => pane_key(key, e.mods, page)
+        _ => .Pass
+    }
+}
+
+/// Whether the diff's own keys are live: it is on screen and nobody is writing.
+pub fn App.owns_diff_keys(s: App) -> bool { s.center == .Diff && s.dialog == .None && !s.git.message.focused }
+
+/// `j` and `k` step through the hunks, `]` and `[` through the files. Escape and ⌘C are the diff's
+/// only while lines are picked in it.
+priv fn App.diff_keys(s: App, mut v: ui.View<Msg>, pane: DiffPane) {
+    if !s.owns_diff_keys() { return }
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Git(.Pane(.Hunk(true))))
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Git(.Pane(.Hunk(false))))
+    v.key(.Char { ch: ']' }, ui.Mods {}, .Git(.Pane(.Part(true))))
+    v.key(.Char { ch: '[' }, ui.Mods {}, .Git(.Pane(.Part(false))))
+    if pane.picked is .None { return }
+    v.key(.Escape, ui.Mods {}, .Git(.Pane(.Unpick)))
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Git(.Pane(.CopyPicked)))
+}
+
+priv fn pane_key(key: ui.KeyIn, mods: ui.Mods, page: f32) -> ui.Reply<Msg> {
+    if mods.cmd || mods.ctrl { return .Pass }
+    let step = std.f32.max(page - DIFF_HEAD_H - DIFF_LINE_H, DIFF_LINE_H)
+    let dy: f32 = match key {
+        .Down => DIFF_LINE_H * 3.0
+        .Up => DIFF_LINE_H * -3.0
+        .PageDown | .Space => step
+        .PageUp => 0.0 - step
+        .Home => -1.0e9
+        .End => 1.0e9
+        _ => return .Pass
+    }
+    .Send(.Git(.Pane(.Scrolled(0.0, dy))))
+}

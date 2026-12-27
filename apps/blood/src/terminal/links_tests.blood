@@ -1,0 +1,114 @@
+namespace forge
+
+const LINK_HOME: Id = Id { hi: 9, lo: 1 }
+const LINK_FEAT: Id = Id { hi: 9, lo: 2 }
+
+priv fn two_checkouts() -> Vec<LinkRoot> {
+    [LinkRoot { id: LINK_HOME, path: "/Users/x/dev/atlas" }, LinkRoot { id: LINK_FEAT, path: "/Users/x/dev/atlas/.worktrees/feat" }]
+}
+
+/// The links of a line as `text → where`, which reads better than offsets when one is wrong.
+priv fn links_of(text: str) -> Vec<str> {
+    let chars: Vec<u32> = []
+    for c: u32 in text.chars() { chars.push(c) }
+    let out: Vec<str> = []
+    for f in links_in(chars, two_checkouts()) {
+        let word = ""
+        for i in f.from..f.to { word.push_scalar(chars[i]) }
+        out.push(match f.target {
+            .Web(url) => "$word → $url"
+            .File { workspace, path, line } => "$word → ${workspace.lo}:$path:${line ?? 0}"
+        })
+    }
+    out
+}
+
+test "a web address ends where its sentence or bracket does" {
+    assert links_of("see https://example.com/a?b=1. ok") == ["https://example.com/a?b=1 → https://example.com/a?b=1"]
+    assert links_of("(https://x.dev)") == ["https://x.dev → https://x.dev"]
+    assert links_of("HTTP://localhost:5353/") == ["HTTP://localhost:5353/ → http://localhost:5353/"]
+    assert links_of("http:// nothing").is_empty()
+    assert links_of("é https://x.dev/ñ!") == ["https://x.dev/ñ → https://x.dev/ñ"]
+}
+
+test "a path carries its line and drops its column" {
+    assert links_of("error at src/main.rs:12:5, fix it") == ["src/main.rs:12:5 → 1:src/main.rs:12"]
+    assert links_of("src/main.rs:7:") == ["src/main.rs:7 → 1:src/main.rs:7"]
+    assert links_of("README.md#L40") == ["README.md#L40 → 1:README.md:40"]
+    assert links_of("--> ./scripts/dev") == ["./scripts/dev → 1:scripts/dev:0"]
+}
+
+test "words that only look like paths are not links" {
+    assert links_of("cargo check/clippy 1.4.1 e.g").is_empty()
+    assert links_of("--flag.rs ../etc/passwd.txt").is_empty()
+    assert links_of("ftp://host/a.txt").is_empty()
+    assert links_of("/etc/hosts.conf").is_empty()
+    assert links_of("12:30 :80").is_empty()
+}
+
+test "a full path belongs to the deepest checkout that holds it" {
+    assert links_of("/Users/x/dev/atlas/a.rs") == ["/Users/x/dev/atlas/a.rs → 1:a.rs:0"]
+    assert links_of("/Users/x/dev/atlas/.worktrees/feat/src/b.rs:3") == ["/Users/x/dev/atlas/.worktrees/feat/src/b.rs:3 → 2:src/b.rs:3"]
+    assert links_of("~/dev/atlas/a.rs") == ["~/dev/atlas/a.rs → 1:a.rs:0"]
+    assert links_of("file:///Users/x/dev/atlas/a.rs") == ["file:///Users/x/dev/atlas/a.rs → 1:a.rs:0"]
+    assert links_of("/Users/x/dev/atlas-two/a.rs").is_empty()
+}
+
+test "a link that wraps is one link with a span on each row" {
+    let g = Grid.of_text(["$$ cat src/", "main.rs ok"], 10)
+    g.wrapped[0] = true
+    let .Some(link) = g.link_at(Spot { line: 1, col: 2 }, two_checkouts()) else { assert false; return }
+    assert link.to == (LinkTo.File { workspace: LINK_HOME, path: "src/main.rs", line: .None })
+    assert link.spans == [LinkSpan { line: 0, from: 6, to: 10 }, LinkSpan { line: 1, from: 0, to: 7 }]
+    assert g.link_at(Spot { line: 1, col: 8 }, two_checkouts()) is .None
+    g.wrapped[0] = false
+    assert g.link_at(Spot { line: 0, col: 7 }, two_checkouts()) is .None
+}
+
+test "walking the cursor sends one arrow for each letter between" {
+    let g = Grid.of_text(["$$ hello", "more", "end"], 10)
+    g.cursor.line = 0
+    g.cursor.col = 7
+    g.cursor.visible = true
+    assert g.cursor_walk(0, 4, false) == encode_keys(.Left, 3, false)
+    assert g.cursor_walk(0, 9, false) == encode_keys(.Right, 2, false)
+    assert g.cursor_walk(0, 7, false).is_empty()
+    // A shell takes an arrow past a hard break as history.
+    assert g.cursor_walk(1, 2, false).is_empty()
+    g.wrapped[0] = true
+    assert g.cursor_walk(1, 0, false) == encode_keys(.Right, 3, false)
+    g.modes.app_cursor = true
+    assert g.cursor_walk(0, 6, false) == encode_keys(.Left, 1, true)
+    g.modes.alt_screen = true
+    assert g.cursor_walk(0, 6, false).is_empty() && !g.cursor_walk(0, 6, true).is_empty()
+    g.modes.mouse = 1
+    assert g.cursor_walk(0, 6, true).is_empty()
+}
+
+test "a wide character is one step whichever half was clicked" {
+    let g = Grid.of_text(["abcdef"], 10)
+    g.cells[2].flags = WIDE
+    g.cells[3].flags = WIDE_SPACER
+    g.cursor.visible = true
+    assert g.cursor_walk(0, 4, false) == encode_keys(.Right, 3, false)
+    assert g.cursor_walk(0, 3, false) == encode_keys(.Right, 2, false)
+}
+
+priv fn encode_keys(key: ui.KeyIn, times: u64, app: bool) -> Vec<u8> {
+    let one = encode_key(key, ui.Mods {}, app)
+    let out: Vec<u8> = []
+    for _ in 0..times { out.append_copy(one) }
+    out
+}
+
+/// A screen of plain text, one line a row.
+priv fn Grid.of_text(rows: Vec<str>, cols: u64) -> Grid {
+    let g = Grid.new()
+    g.cols = cols
+    g.rows = rows.len()
+    for row in rows {
+        for col in 0..cols { g.cells.push(Cell { glyph: if col < row.len() { row.byte(col).to_u32() } else { ' ' } }) }
+        g.wrapped.push(false)
+    }
+    g
+}

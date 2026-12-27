@@ -1,0 +1,133 @@
+namespace forge
+
+const PROFILE_NAME_MOST: u64 = 64
+const PROFILE_ARGS_ROWS: u64 = 4
+/// A lower window leaves the notes under the fields out, so that the form fits.
+const NOTES_WIN_H: f32 = 640.0
+
+pub enum ProfileMsg {
+    Provider(str)
+    Name(str)
+    Executable(str)
+    ConfigDir(str)
+    PickProgram
+}
+
+/// The profile form; its arguments are in `Ask.area`.
+pub struct ProfileDraft {
+    pub id: Id = Id {}
+    pub created_at: str = ""
+    pub is_new: bool = true
+    pub provider: str = ""
+    pub name: str = ""
+    pub executable: str = ""
+    pub config_dir: str = ""
+}
+
+pub fn App.open_profile(mut s: App, known: Option<u64>, mut c: ui.Cmds<Msg>) {
+    let args = ""
+    if known is .Some(ix) {
+        let p = s.store.profiles[ix].clone()
+        args = join_args(p.args)
+        s.agents.profile = ProfileDraft {
+            id: p.id, created_at: p.created_at.clone(), is_new: false, provider: p.provider.clone(), name: p.name.clone()
+            executable: p.executable ?? "", config_dir: p.config_dir ?? ""
+        }
+    } else {
+        let ready = s.store.providers.find_index({ p => p.installed }) ?? 0
+        if s.store.providers.is_empty() { return }
+        let provider = s.store.providers[ready].id.clone()
+        s.agents.profile = ProfileDraft { id: s.mint_id(), created_at: s.stamp(), provider: move provider }
+    }
+    update(mut s, .Dialog(.EditProfile), mut c)
+    s.ask.area = s.dialog_area(STANDARD_W, if s.win_h >= NOTES_WIN_H { PROFILE_ARGS_ROWS } else { 2 }, args)
+}
+
+pub fn App.profile_update(mut s: App, move msg: ProfileMsg) {
+    s.ask.error = ""
+    match move msg {
+        .Provider(id) => if s.agents.profile.is_new { s.agents.profile.provider = move id }
+        .Name(text) => s.agents.profile.name = move text
+        .Executable(text) => s.agents.profile.executable = move text
+        .ConfigDir(text) => s.agents.profile.config_dir = move text
+        .PickProgram => s.ask_for(.PickProgram(.Profile))
+    }
+}
+
+/// What the provider's own config directory does, when it has one to choose.
+priv fn App.config_help(s: App) -> Option<str> {
+    let .Some(ix) = s.store.provider_ix(s.agents.profile.provider) else { return .None }
+    s.store.providers[ix].config_help.clone()
+}
+
+pub fn App.profile_request(s: App) -> Result<Req, str> {
+    let p = s.agents.profile
+    let name = p.name.trim()
+    if name.is_empty() { return .Err("A profile needs a name.") }
+    if name.char_count() > PROFILE_NAME_MOST { return .Err("A name holds at most $PROFILE_NAME_MOST characters.") }
+    for x in s.store.profiles {
+        if x.id != p.id && x.provider == p.provider && std.text.lower(x.name) == std.text.lower(name) { return .Err("Another profile of this agent is already called “${x.name}”.") }
+    }
+    let args: Vec<str> = match move split_args(s.ask.area.text) { .Ok(list) => list, .Err(why) => return .Err(why) }
+    .Ok(.SaveProfile(Profile {
+        id: p.id, provider: p.provider.clone(), name: move name, args: move args, created_at: p.created_at.clone()
+        executable: filled(p.executable), config_dir: if s.config_help() is .Some(_) { filled(p.config_dir) } else { .None }
+    }))
+}
+
+pub fn filled(text: str) -> Option<str> {
+    let own = text.trim()
+    if own.is_empty() { .None } else { .Some(move own) }
+}
+
+pub fn App.ask_remove_profile(mut s: App, id: Id, mut c: ui.Cmds<Msg>) {
+    let .Some(ix) = s.store.profile_ix(id) else { return }
+    s.prompt(Prompt {
+        title: "Delete the profile “${s.store.profiles[ix].name}”?"
+        body: "Sessions started with it keep running. Their conversations can no longer be resumed under this account from here. Nothing on disk is deleted."
+        go: "Delete profile", busy: "Deleting…", danger: true, act: .RemoveProfile(id)
+    }, mut c)
+}
+
+pub fn App.draw_profile(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let p = s.agents.profile
+    let roomy = s.win_h >= NOTES_WIN_H
+    s.modal(mut v, if p.is_new { "New profile" } else { "Edit profile" }, STANDARD_W, false) { mut v =>
+        modal_body(mut v, SPACE_5) { mut v =>
+            if p.is_new {
+                labelled(mut v, "whose", "Provider", t) { mut v =>
+                    let labels: Vec<str> = [x.name.clone() for x in s.store.providers]
+                    choice_chips(mut v, "provider", labels, s.store.provider_ix(p.provider), s.dialog_w(STANDARD_W), t, { i => .Agents(.Profile(.Provider(s.store.providers[i].id.clone()))) })
+                }
+            }
+            labelled(mut v, "first", "Name", t) { mut v =>
+                entry(mut v, "input", "Personal", p.name, t) { move text => .Agents(.Profile(.Name(move text))) }
+                wrap_back(mut v)
+            }
+            labelled(mut v, "program", "Executable", t) { mut v =>
+                v.row("r", ui.Box { h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+                    entry(mut v, "input", "Inherit the detected binary", p.executable, t) { move text => .Agents(.Profile(.Executable(move text))) }
+                    kit_button(mut v, "pick", "Choose…", .Outline, .Regular, true, t, .Agents(.Profile(.PickProgram)))
+                }
+                if roomy { field_note(mut v, "why", "A path, or the name of a wrapper on your PATH. Empty inherits the detected binary.", t) }
+            }
+            if s.config_help() is .Some(help) {
+                labelled(mut v, "config", "Config directory", t) { mut v =>
+                    entry(mut v, "input", ".claude-personal", p.config_dir, t) { move text => .Agents(.Profile(.ConfigDir(move text))) }
+                    if roomy { field_note(mut v, "why", "$help Relative to your home directory unless it starts with /.", t) }
+                }
+            }
+            labelled(mut v, "args", "Additional arguments", t) { mut v =>
+                s.draw_dialog_area(mut v, "area", "--model opus")
+                if roomy { field_note(mut v, "why", "Written like a command line: spaces separate arguments, and a new line is just another space. Quote one that contains a space; no shell runs them.", t) }
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, "Save", "Saving…", .Contrast, true)
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace forge
+
+pub const SEARCH_BAR_H: f32 = CONTROL + SPACE_4 * 2.0
+pub const SEARCH_NOTE_H: f32 = CONTROL
+const SEARCH_NUMBER_W: f32 = 48.0
+/// How far results are in from the pane's edges, and lines from their file's heading.
+const SEARCH_EDGE: f32 = SPACE_4
+const SEARCH_INDENT: f32 = 18.0
+/// Cells left of a match that would otherwise be past the edge.
+const SEARCH_LEAD: u64 = 12
+
+pub fn App.draw_search(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let f = s.files.search
+    v.col("search", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.pane_header(mut v, t.bg) { mut v => v.text("t", "Find in Files", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text))) }
+        s.draw_search_bar(mut v)
+        if f.load == .Failed { search_note(mut v, "error", "Search failed: ${f.error}", t.danger.text) }
+        if f.stale { search_note(mut v, "stale", "Files changed. Search again to refresh these results.", t.subtle) }
+        if s.workspace.is_none() { search_empty(mut v, "No checkout selected.", t) }
+        else if !f.long_enough() { search_empty(mut v, "Type at least two characters to search the checkout.", t) }
+        else if !f.files.is_empty() { s.draw_results(mut v) }
+        else if f.load == .Ready { search_empty(mut v, "Nothing matches that.", t) }
+        else if f.load != .Failed { search_empty(mut v, "Searching the checkout…", t) }
+    }
+}
+
+priv fn search_note(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) {
+    v.row(key, ui.Box { h: .Fixed(SEARCH_NOTE_H), align: .Center, pad: ui.Insets.xy(SPACE_6, 0.0) }) { mut v => v.text("t", text, v.style(type_style(TEXT_XSMALL, FACE, ink))) }
+}
+
+priv fn search_empty(mut v: ui.View<Msg>, text: str, t: Theme) {
+    v.row("empty", ui.Box { h: .Hug, pad: ui.Insets.all(SPACE_6) }) { mut v => v.text("t", text, v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+}
+
+priv fn App.draw_search_bar(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let f = s.files.search
+    v.row("bar", ui.Box { h: .Fixed(SEARCH_BAR_H), align: .Center, gap: SIDEBAR_GAP, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+        let edge = v.style(ui.Style { bg: .Some(t.bg), radius: RADIUS_MD, border_w: 1.0, border: .Some(t.border) })
+        v.row("box", ui.Box { w: .Fill, h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: SPACE_4, right: SPACE_1, top: 0.0, bottom: 0.0 }, style: edge }) { mut v =>
+            glyph(mut v, "i", .Search, ICON_BUTTON, t.muted)
+            let ink = if f.query.is_empty() { t.subtle } else { t.text }
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ink), caret_ink: .Some(t.text), font: ui.Font.sized(TEXT_UI, FACE), pad: ui.Insets.xy(SPACE_3, 0.0) })
+            v.field("q", "Search in files…", f.query, ui.FieldSpec { h: .Fixed(CONTROL), style: st }, { move text => .Files(.Search(.Query(move text))) })
+            v.on_key(.Enter, ui.Mods {}, .Files(.Search(.Enter)))
+            v.on_key(.Down, ui.Mods {}, .Files(.Search(.Step(1))))
+            v.on_key(.Up, ui.Mods {}, .Files(.Search(.Step(-1))))
+            if f.load == .Loading { spinner(mut v, "busy", ICON_ROW, t.muted); v.spacer("gap", .Fixed(SPACE_2), .Fixed(1.0)) }
+            if !f.query.is_empty() { thin_button(mut v, "x", .Close, CONTROL - SPACE_2, t, .Files(.Search(.Query("")))) }
+        }
+        let says = f.summary()
+        if !says.is_empty() { v.text("summary", says, v.style(type_style(TEXT_XSMALL, FACE, if f.truncated { t.warning.text } else { t.subtle }))) }
+        if !f.files.is_empty() { small_button(mut v, "fold", if f.all_folded() { "Unfold all" } else { "Fold all" }, .Ghost, true, t, .Files(.Search(.FoldAll))) }
+        small_button(mut v, "again", "Search again", .Ghost, f.long_enough() && !s.workspace.is_none(), t, .Files(.Search(.Again)))
+    }
+}
+
+priv fn App.draw_results(s: App, mut v: ui.View<Msg>) {
+    let f = s.files.search
+    let room = s.search_room()
+    let at = list_at(f.tops, f.scroll, room)
+    v.col("results", ui.Box { w: .Fill, h: .Fixed(room), pad: ui.Insets.xy(SEARCH_EDGE, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                match f.rows[i] {
+                    .File(file) => s.search_file(mut v, i, file)
+                    .Line(file, line) => s.search_line(mut v, i, f.files[file].lines[line])
+                    .Gap => v.col_at("r", i, ui.Box { h: .Fixed(f.tops[i + 1] - f.tops[i]) }) { _ => () }
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, precise, .. } => .Send(.Files(.Search(.Wheel(if precise { dy } else { dy * SEARCH_LINE_H * 3.0 }))))
+        _ => .Pass
+    } }
+}
+
+priv fn App.search_file(s: App, mut v: ui.View<Msg>, ix: u64, file: u64) {
+    let t: view Theme = s.theme
+    let x = s.files.search.files[file]
+    let name = base_name(x.path)
+    let strong = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+    let small = ui.Font.sized(TEXT_XSMALL, FACE)
+    let st = v.style(ui.Style { radius: RADIUS_SM, hover_bg: .Some(t.hover) })
+    v.row_at("r", ix, ui.Box { h: .Fixed(SEARCH_FILE_H), align: .Center, gap: SPACE_3, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+        thin_mark(mut v, "c", if x.folded { .Right } else { .Down }, t.muted)
+        s.file_icon(mut v, x.mark, ICON_ROW)
+        let count = "${x.hits}"
+        let room = s.file_box().w - (SEARCH_EDGE + SPACE_3) * 2.0 - ICON_BUTTON - ICON_ROW - SPACE_3 * 4.0 - v.measure_text(count, small)
+        let shown = elide(mut v, name, strong, std.f32.max(room, FILE_PATH_MIN_W))
+        v.text("name", shown, v.style(ui.Style { font: strong, color: .Some(t.text) }))
+        let left = room - v.measure_text(shown, strong)
+        if left > FILE_PATH_MIN_W { v.text("dir", elide(mut v, folder_of(x.path), small, left), v.style(ui.Style { font: small, color: .Some(t.subtle) })) }
+        v.space()
+        v.text("n", count, v.style(ui.Style { font: small, color: .Some(t.muted) }))
+    }
+    v.on_click(.Files(.Search(.Fold(file))))
+}
+
+priv fn App.search_line(s: App, mut v: ui.View<Msg>, ix: u64, x: SearchLine) {
+    let t: view Theme = s.theme
+    let on = s.files.search.picked == .Some(ix)
+    let st = v.style(ui.Style { bg: .Some(if on { chosen(t, t.ed_bg) } else { t.ed_bg }), hover_bg: .Some(if on { chosen(t, t.ed_bg) } else { t.ed_line }), clip_children: true })
+    v.row("r-indent-$ix", ui.Box { h: .Fixed(SEARCH_LINE_H), pad: ui.Insets { left: SEARCH_INDENT, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+            let font = ui.Font.sized(CODE_PT, ui.FACE_MONO)
+            let _ = v.paint_text("${x.line}", ui.PaintText {
+                at: ui.Rect.new(0.0, 0.0, SEARCH_NUMBER_W - SIDEBAR_GAP, SEARCH_LINE_H), color: t.ed_gutter, font: ui.Font { align: .Right, ..font }
+            })
+            let cells = std.num.max((std.f32.max(s.file_box().w - SEARCH_EDGE * 2.0 - SEARCH_INDENT - SEARCH_NUMBER_W, 0.0) / CODE_CELL_W).to_u64(), 1)
+            let left: u64 = if x.spans.is_empty() || code_cells_before(x.code.text, x.spans[0].1) <= cells { 0 } else { code_cells_before(x.code.text, x.spans[0].0).saturating_sub(SEARCH_LEAD) }
+            let p = CodeStrip { x: SEARCH_NUMBER_W, y: 0.0, cw: CODE_CELL_W, h: SEARCH_LINE_H, left, right: left + cells + 1 }
+            for (from, to) in x.spans { paint_cells(mut v, x.code.text, from, to, p, t.git_modified.with_alpha(0.28)) }
+            let buf = std.text.with_capacity(256)
+            paint_code_line(mut v, x.code, p, t, font, mut buf)
+        }
+        v.on_click(.Files(.Search(.Go(ix))))
+    }
+}

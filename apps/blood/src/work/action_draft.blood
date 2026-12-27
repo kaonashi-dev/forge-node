@@ -1,0 +1,204 @@
+namespace forge
+
+const ACTIONS_MOST: u64 = 32
+const PORT_FIRST: u64 = 3000
+const READY_TIMEOUT_S: u64 = 60
+const READY_PATTERN: str = "localhost:"
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Saved, Suggested, Repo }
+
+@derive(Copy, Eq, Show)
+pub enum ReadyKind { Running, Port, Output }
+
+/// An action as the editor holds it.
+pub struct DraftRow {
+    pub action: ProjectAction
+    pub origin: Origin = .Saved
+    /// Saved when the dialog is; ticking what the repository offers is what approves it.
+    pub include: bool = true
+    /// The file it was read from.
+    pub from: str = ""
+    /// Its file changed after it was imported.
+    pub drift: bool = false
+    /// Added in this dialog.
+    pub fresh: bool = false
+    /// The port as typed.
+    pub port: str = ""
+    /// The text to wait for, kept while another way of being ready is chosen.
+    pub pattern: str = ""
+}
+
+priv fn DraftRow.of(move a: ProjectAction, origin: Origin) -> DraftRow {
+    let r = DraftRow { origin, include: origin == .Saved, action: move a }
+    if r.action.port is .Some(p) { r.port = "${p.base}" }
+    if r.action.ready is .Output { pattern, .. } { r.pattern = pattern.clone() }
+    r
+}
+
+pub fn DraftRow.ready_kind(r: DraftRow) -> ReadyKind {
+    match r.action.ready { .Running => .Running, .Port { .. } => .Port, .Output { .. } => .Output }
+}
+
+pub fn DraftRow.set_ready(mut r: DraftRow, kind: ReadyKind) {
+    let timeout_s = match r.action.ready { .Port { timeout_s } => timeout_s, .Output { timeout_s, .. } => timeout_s, .Running => READY_TIMEOUT_S }
+    match kind {
+        .Running => r.action.ready = .Running
+        .Port => {
+            r.action.ready = .Port { timeout_s }
+            if r.port.is_empty() { r.set_port("$PORT_FIRST") }
+        }
+        .Output => {
+            if r.pattern.is_empty() { r.pattern = READY_PATTERN }
+            r.action.ready = .Output { pattern: r.pattern.clone(), timeout_s }
+        }
+    }
+}
+
+pub fn DraftRow.set_pattern(mut r: DraftRow, text: str) {
+    r.pattern = text.clone()
+    r.set_ready_pattern()
+}
+
+priv fn DraftRow.set_ready_pattern(mut r: DraftRow) {
+    if r.action.ready is .Output { timeout_s, .. } { let kept = timeout_s; r.action.ready = .Output { pattern: r.pattern.clone(), timeout_s: kept } }
+}
+
+pub fn port_of(text: str) -> Option<u64> {
+    let n = (try text.trim().parse_u64()).ok() ?? 0
+    if n > 0 && n <= 65535 { .Some(n) } else { .None }
+}
+
+pub fn DraftRow.set_port(mut r: DraftRow, text: str) {
+    r.port = text.clone()
+    let per_worktree = match r.action.port { .Some(p) => p.per_worktree, .None => true }
+    r.action.port = match port_of(text) { .Some(base) => .Some(ActionPort { base, per_worktree }), .None => .None }
+}
+
+/// Why the row cannot be saved, or "".
+priv fn DraftRow.wrong(r: DraftRow) -> str {
+    let label = r.action.label.trim()
+    if label.is_empty() { return if r.action.command.is_empty() { "An action has no label." } else { "The action that runs “${r.action.command}” has no label." } }
+    if r.action.command.trim_view().is_empty() { return "“$label” has no command." }
+    if !r.port.trim_view().is_empty() && r.action.port is .None { return "The port of “$label” is not a number from 1 to 65535." }
+    if r.ready_kind() == .Port && r.action.port is .None { return "“$label” is ready when its port answers, so it needs a port." }
+    if r.ready_kind() == .Output && r.pattern.trim_view().is_empty() { return "“$label” is ready when its output says something, so say what." }
+    ""
+}
+
+/// What the daemon read from a checkout's files.
+pub struct Suggested { pub found: Vec<Suggestion> = [], pub repo: Option<RepoActions> = .None, pub cut: bool = false }
+
+/// Saved actions first, then suggestions not saved yet, then what the repository's file offers. One
+/// saved from an older version of that file is offered as an update under the same id.
+pub fn App.draft_rows(mut s: App, project: Id, move from: Suggested) -> Vec<DraftRow> {
+    let rows: Vec<DraftRow> = []
+    let saved = s.store.actions_of(project)
+    let gates = Set.new<Id>()
+    for a in saved { if a.gate { let _ = gates.insert(a.id) } }
+    let drifted = Set.new<Id>()
+    let Suggested { found, repo, .. } = move from
+    let offers: Vec<Suggestion> = []
+    if move repo is .Some(file) {
+        for id in file.drift { let _ = drifted.insert(id) }
+        offers = file.offers.clone()
+    }
+    for a in move saved {
+        let r = DraftRow.of(move a, .Saved)
+        r.drift = drifted.contains(r.action.id)
+        rows.push(move r)
+    }
+    s.draft_offers(project, move found, .Suggested, drifted, mut rows)
+    s.draft_offers(project, move offers, .Repo, drifted, mut rows)
+    for r in mut rows { if r.origin == .Repo { r.action.gate = gates.contains(r.action.id) } }
+    rows
+}
+
+priv fn App.draft_offers(mut s: App, project: Id, move offers: Vec<Suggestion>, origin: Origin, drifted: Set<Id>, mut rows: Vec<DraftRow>) {
+    let ids: Vec<Id> = []
+    let named = std.Map.new<str, Id>()
+    for x in offers {
+        let id = if x.saved_as.is_none() { s.mint_id() } else { x.saved_as }
+        ids.push(id)
+        let _ = named.insert(std.text.lower(x.action.label), id)
+    }
+    for i in 0..offers.len() {
+        let x = offers[i]
+        if !x.saved_as.is_none() && !(origin == .Repo && drifted.contains(x.saved_as)) { continue }
+        let a = x.action.clone()
+        a.id = ids[i]
+        a.project = project
+        a.created_at = s.stamp()
+        for label in x.after { if named.lookup(std.text.lower(label)) is .Some(id) { a.depends_on.push(id) } }
+        let r = DraftRow.of(move a, origin)
+        r.from = x.from.clone()
+        rows.push(move r)
+    }
+}
+
+/// The set to save: the ticked rows in order, an update in place of the saved action it renews, and
+/// each one's dependencies among them.
+pub fn action_set(rows: Vec<DraftRow>) -> Vec<ProjectAction> {
+    let renewed = Set.new<Id>()
+    let kept = Set.new<Id>()
+    for r in rows {
+        if !r.include { continue }
+        let _ = kept.insert(r.action.id)
+        if r.origin == .Repo { let _ = renewed.insert(r.action.id) }
+    }
+    let out: Vec<ProjectAction> = []
+    let place = std.Map.new<Id, u64>()
+    for r in rows {
+        if !r.include { continue }
+        let id = r.action.id
+        let a = r.action.clone()
+        a.label = a.label.trim()
+        a.cwd = a.cwd.trim()
+        a.depends_on.retain { x => x != id && kept.contains(x) }
+        if place.lookup(id) is .Some(at) { a.position = at; out[at] = move a; continue }
+        a.position = out.len()
+        let _ = place.insert(id, out.len())
+        out.push(move a)
+    }
+    out
+}
+
+/// Why the rows cannot be saved, or the set.
+pub fn checked_set(rows: Vec<DraftRow>) -> Result<Vec<ProjectAction>, str> {
+    let seen = std.Map.new<str, Id>()
+    for r in rows {
+        if !r.include { continue }
+        let wrong = r.wrong()
+        if !wrong.is_empty() { return .Err(move wrong) }
+        let label = std.text.lower(r.action.label.trim())
+        // An update shares its id, and may share its label, with the action it renews.
+        if seen.lookup(label) is .Some(other) && other != r.action.id { return .Err("Two actions are called “${r.action.label.trim()}”. Labels must differ, ignoring case.") }
+        let _ = seen.insert(move label, r.action.id)
+    }
+    let set = action_set(rows)
+    if set.len() > ACTIONS_MOST { return .Err("A project holds at most $ACTIONS_MOST actions, and ${set.len()} are ticked.") }
+    .Ok(move set)
+}
+
+/// What saving would do, or "" when it changes no action's presence.
+pub fn draft_summary(rows: Vec<DraftRow>) -> str {
+    let (added, renewed, dropped): (u64, u64, u64) = (0, 0, 0)
+    let saved = Set.new<Id>()
+    for r in rows { if r.origin == .Saved { let _ = saved.insert(r.action.id) } }
+    for r in rows {
+        match r.origin {
+            .Saved => if !r.include { dropped += 1 } else if r.fresh { added += 1 }
+            .Suggested => if r.include { added += 1 }
+            .Repo => if r.include { if saved.contains(r.action.id) { renewed += 1 } else { added += 1 } }
+        }
+    }
+    let parts: Vec<str> = []
+    if added > 0 { parts.push("$added to add") }
+    if renewed > 0 { parts.push("$renewed to update") }
+    if dropped > 0 { parts.push("$dropped to remove") }
+    std.text.join(parts, " · ")
+}
+
+pub fn DraftRow.matches(r: DraftRow, needle: str) -> bool {
+    needle.is_empty() || std.text.lower(r.action.label).contains(needle) || std.text.lower(r.action.command).contains(needle) || std.text.lower(r.from).contains(needle)
+}

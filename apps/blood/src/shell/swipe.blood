@@ -1,0 +1,89 @@
+namespace forge
+
+/// How far the fingers travel before the sidebar turns to the next view.
+const SWIPE_COMMIT: f32 = 72.0
+/// Under this a gesture may still turn out to be a scroll.
+const SWIPE_SURE: f32 = 8.0
+const SWIPE_AXIS: f32 = 1.5
+const SWIPE_REACH: f32 = 120.0
+/// What is left of the fingers' movement where there is no further view.
+const SWIPE_EDGE: f32 = 0.25
+/// The toolkit does not say when the fingers lift; a pause this long means they did.
+const SWIPE_PAUSE_MS: i64 = 150
+
+@derive(Copy, Eq)
+pub enum SwipeMsg { Moved { dx: f32, dy: f32, at_ns: u64 }, Ended(u64), Across { dx: f32, dy: f32, at_ns: u64 } }
+
+/// A two-finger swipe across the sidebar.
+@derive(Copy, Eq, Show)
+pub struct Swipe {
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub at_ns: u64 = 0
+    /// It turned the view already; the rest of it does nothing.
+    pub spent: bool = false
+}
+
+priv fn Swipe.goes_on(x: Swipe, at_ns: u64) -> bool { x.at_ns > 0 && at_ns.saturating_sub(x.at_ns) < SWIPE_PAUSE_MS.to_u64() * 1_000_000 }
+
+priv fn Swipe.takes(x: Swipe, dx: f32, dy: f32, at_ns: u64) -> bool {
+    let held = if x.goes_on(at_ns) { x } else { Swipe {} }
+    if held.spent || held.dx.abs() >= SWIPE_SURE { return true }
+    (held.dx + dx).abs() > (held.dy + dy).abs() * SWIPE_AXIS
+}
+
+/// Answers a turn of the wheel over the sidebar: a swipe turns the view, anything else is the list's
+/// `scroll`.
+pub fn App.sidebar_wheel(s: App, e: ui.InputEvent, move scroll: Option<Msg>) -> ui.Reply<Msg> {
+    if e.kind is .Wheel { dx, dy, precise } && precise && s.swipe.takes(dx, dy, e.time_ns) { return .Send(.Swipe(.Moved { dx, dy, at_ns: e.time_ns })) }
+    match move scroll { .Some(msg) => .Send(move msg), .None => .Pass }
+}
+
+/// Answers a turn of the wheel over the terminal when it is a sideways swipe, which moves the sidebar.
+pub fn App.centre_wheel(s: App, e: ui.InputEvent) -> Option<Msg> {
+    let .Wheel { dx, dy, precise } = e.kind else { return .None }
+    if !precise || s.prefs.swipe == .Off || (s.prefs.swipe == .Option && !e.mods.opt) || !s.centre_swipe.takes(dx, dy, e.time_ns) { return .None }
+    .Some(.Swipe(.Across { dx, dy, at_ns: e.time_ns }))
+}
+
+/// The view beside the one shown; the first and the last have none on their outer side.
+priv fn App.rail_beside(s: App, dx: f32) -> Option<Rail> {
+    let ix = rail_ix(s.rail)
+    if dx > 0.0 { if ix + 1 < RAILS.len { .Some(RAILS[ix + 1].0) } else { .None } } else if ix > 0 { .Some(RAILS[ix - 1].0) } else { .None }
+}
+
+pub fn App.swipe_update(mut s: App, msg: SwipeMsg, mut c: ui.Cmds<Msg>) {
+    match msg {
+        .Moved { dx, dy, at_ns } => {
+            if !s.swipe.goes_on(at_ns) { s.swipe = Swipe {} }
+            s.swipe.at_ns = at_ns
+            c.after(std.time.millis(SWIPE_PAUSE_MS), .Swipe(.Ended(at_ns)))
+            if s.swipe.spent { return }
+            s.swipe.dx += dx
+            s.swipe.dy += dy
+            if s.swipe.dx.abs() < SWIPE_COMMIT { return }
+            if s.rail_beside(s.swipe.dx) is .Some(next) {
+                s.swipe.spent = true
+                s.swipe.dx = 0.0
+                update(mut s, .Show(next), mut c)
+            }
+        }
+        .Across { dx, dy, at_ns } => {
+            if !s.centre_swipe.goes_on(at_ns) { s.centre_swipe = Swipe {} }
+            s.centre_swipe.at_ns = at_ns
+            s.centre_swipe.dx += dx
+            s.centre_swipe.dy += dy
+            if s.centre_swipe.spent || s.centre_swipe.dx.abs() < SWIPE_COMMIT { return }
+            s.centre_swipe.spent = true
+            if s.sidebar != (s.centre_swipe.dx < 0.0) { update(mut s, .ToggleSidebar, mut c) }
+        }
+        .Ended(at_ns) => if s.swipe.at_ns == at_ns { s.swipe = Swipe {} }
+    }
+}
+
+/// How far the view is pulled off its place, in points.
+pub fn App.swipe_pull(s: App) -> f32 {
+    let dx = s.swipe.dx
+    if dx.abs() < SWIPE_SURE { return 0.0 }
+    std.num.clamp(if s.rail_beside(dx) is .Some(_) { -dx } else { -dx * SWIPE_EDGE }, -SWIPE_REACH, SWIPE_REACH)
+}

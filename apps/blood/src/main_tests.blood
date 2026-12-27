@@ -1,0 +1,8 @@
+namespace forge
+
+test "an option nobody reads is named instead of opening a window" {
+    let a = parse_args(["forge-blood", "--light", "--act", "--odd words", "--frames", "10", "-psn_0_1", "--hepl", "--other"])
+    assert a.light && a.acts == ["--odd words"] && !a.help
+    assert a.unknown == .Some("--hepl")
+    assert parse_args(["forge-blood", "--help"]).help
+}

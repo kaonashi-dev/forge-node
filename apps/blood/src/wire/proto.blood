@@ -1,0 +1,811 @@
+namespace forge
+
+/// A merge as a person confirmed it. The subject and body are empty for a rebase.
+@derive(Eq)
+pub struct MergeAsk {
+    pub pull: PullRef
+    pub method: MergeMethod
+    pub subject: str
+    pub body: str
+    /// The head that was read; GitHub refuses to merge any other.
+    pub head: str
+    pub delete_branch: bool
+}
+
+/// A request to the daemon. `update` only queues these; the window loop encodes and sends them, and
+/// hands the same value back with the reply.
+@derive(Eq)
+pub enum Req {
+    Snapshot
+    /// A snapshot a person asked for again, on a connection that never dropped.
+    Reload
+    Attach { terminal: Id, cols: u64, rows: u64 }
+    Detach { terminal: Id }
+    Input { terminal: Id, bytes: Vec<u8> }
+    Resize { terminal: Id, cols: u64, rows: u64 }
+    Scrollback { terminal: Id, from: u64, count: u64 }
+    NewShell { workspace: Id }
+    /// `parent` is the session it continues, if any.
+    NewAgent { workspace: Id, agent: AgentRef, parent: Id, prompt: str }
+    NewChild { parent: Id, agent: AgentRef, role: Role, place: ChildPlace, prompt: str }
+    SendContext(ContextDelivery)
+    /// What a session's terminal shows and scrolled past, as text.
+    Transcript { session: Id }
+    /// Answers when the probes start; `AgentDetectionChanged` brings what they found.
+    DetectAgents
+    /// No path goes back to what detection finds.
+    SetExecutable { provider: str, path: Option<str> }
+    SaveProfile(Profile)
+    RemoveProfile { profile: Id }
+    SuggestActions { workspace: Id }
+    SetActions { project: Id, actions: Vec<ProjectAction> }
+    Kill { session: Id }
+    Close { session: Id }
+    Restart { session: Id }
+    RenameSession { session: Id, title: str }
+    AddProject { path: str }
+    AddProjectToGroup { path: str, group: Id }
+    RenameProject { project: Id, name: str }
+    /// A glyph; none goes back to the project's first letter.
+    SetProjectIcon { project: Id, icon: Option<str> }
+    /// An image inside the project, shown over the glyph.
+    SetProjectIconImage { project: Id, path: Option<str> }
+    /// No group takes the project out of the one it is in.
+    MoveProject { project: Id, group: Option<Id> }
+    NewGroup { name: str }
+    RenameGroup { group: Id, name: str }
+    RemoveGroup { group: Id }
+    /// No name goes back to the branch.
+    RenameWorkspace { workspace: Id, name: Option<str> }
+    /// Replaces every rule of the project.
+    SetWorktreeIgnores { project: Id, rules: Vec<IgnoreRule> }
+    /// Every file of a checkout.
+    ListFiles { workspace: Id }
+    /// `policy` is a `RemoveProjectPolicy` variant.
+    RemoveProject { project: Id, policy: str }
+    /// An empty `base` starts from HEAD; an empty `name` lets the daemon derive the folder.
+    NewWorktree { project: Id, branch: str, base: str, name: str }
+    RemoveWorktree { workspace: Id, force: bool }
+    ListDirectory { workspace: Id, path: str }
+    ReadFile { workspace: Id, path: str }
+    WriteFile { workspace: Id, path: str, text: str, revision: str }
+    CreatePath { workspace: Id, path: str, directory: bool }
+    RenamePath { workspace: Id, from: str, to: str }
+    CopyPath { workspace: Id, from: str, to: str }
+    DeletePath { workspace: Id, path: str }
+    ReadImage { workspace: Id, path: str }
+    /// `kind` is a `domain::SearchKind` variant: "Name", "Content" or "Definition".
+    Search { workspace: Id, query: str, kind: str, limit: u64 }
+    WatchFiles { workspace: Id, directories: Vec<str> }
+    Diff { workspace: Id }
+    DraftCommit { workspace: Id }
+    Commit { workspace: Id, message: str }
+    RefreshPulls { force: bool }
+    Branches { project: Id }
+    /// Answers when the fetch starts; `RemoteRefsUpdated` says how it ended.
+    FetchRemote { project: Id }
+    /// `base` is a ref, or empty for the repository's own default.
+    Compare { workspace: Id, base: str }
+    /// Whether a rebase, merge, cherry-pick or revert is stopped, read from git.
+    Stopped { workspace: Id }
+    ContinueStopped { workspace: Id }
+    AbortStopped { workspace: Id }
+    /// Stages paths, which is what takes them off git's conflict list.
+    MarkResolved { workspace: Id, paths: Vec<str> }
+    /// What a session changed since the commit it started from.
+    Since { session: Id }
+    /// Reads a pull request no listing has. Like the two after it, it is answered twice: at once that
+    /// the read has started, and by an event with what it found.
+    FetchPull { pull: PullRef }
+    MergeContext { pull: PullRef }
+    MergePull(MergeAsk)
+    OpenPr { workspace: Id, agent: AgentRef, draft: bool }
+    StartSpecRun(SpecAsk)
+    /// A run with its files.
+    GetSpecRun { run: Id }
+    PassSpecGate(GateAsk)
+    /// The findings of the review a run asked for.
+    ExternalSessions
+    /// `profile` is the account the run was found in, none for the default one.
+    ExternalTranscript { session: str, provider: str, profile: Id }
+    Stats
+    RefreshStatus { workspace: Id }
+    RefreshProject { project: Id }
+    SetAppState { key: str, value: str }
+    RunAction { workspace: Id, action: Id }
+    /// Launches a provider on a conversation it recorded, under the account that recorded it.
+    ResumeAgent { workspace: Id, provider: str, profile: Id, session: str }
+    DeleteExternal { session: str, provider: str, profile: Id }
+    Paths
+    Config
+    ReloadConfig
+    Reviews { workspace: Id, limit: u64 }
+    Review { run: Id }
+    ReviewConfig { workspace: Id }
+    ReviewDiff { run: Id }
+    StartReview(ReviewStart)
+    CancelReview { run: Id }
+    /// A `reason` goes only with a false positive.
+    Decide { run: Id, finding: u64, decision: Option<Decision>, reason: str }
+    React { run: Id, finding: u64, reaction: Option<Reaction> }
+    Unsuppress { workspace: Id, rule: Suppression }
+    /// Reviews again after each fix, at most `rounds` times.
+    FixLoop { run: Id, rounds: u64, provider: str, profile: Id }
+    StopFixLoop { workspace: Id }
+    Checks { id: str }
+    /// The checkout's `checks.toml`, for the person who may approve it.
+    ChecksFile { workspace: Id }
+    ApproveChecks { workspace: Id, hash: str }
+    Kb { workspace: Id }
+    /// `query` is a `domain::GraphQuery` kind about one file.
+    Graph { workspace: Id, query: str, path: str }
+    /// Opens the agent in the review-packs folder, where its person answers its trust question.
+    TrustPacks { workspace: Id, provider: str, profile: Id }
+    /// Sends a prompt to an agent when it is next idle.
+    Prompt { session: Id, text: str }
+    StopDaemon { kill: bool }
+    FactoryReset
+    /// Ignored paths a project could share.
+    FindShares { project: Id }
+    /// Replaces every sharing rule of the project.
+    SetShares { project: Id, rules: Vec<ShareRule> }
+    RemoveShare { project: Id, rule: Id, cleanup: ShareCleanup }
+    PreviewShares { workspace: Id }
+    ShareStates { workspace: Id }
+    /// Answers when the work starts; `SharesApplied` says how it ended. `only` replaces what is there.
+    ApplyShares { workspace: Id, only: Option<Vec<Id>> }
+    /// Moves the project's own file into its shared store and links it back.
+    AdoptShare { project: Id, path: str }
+    /// What the transcripts on this disk spent, over some days.
+    Spending { days: u64 }
+}
+
+/// How much of a session's terminal is handed to another agent.
+const TRANSCRIPT_LINES: u64 = 4096
+const TRANSCRIPT_BYTES: u64 = 96_000
+
+priv struct Enc { w: msgpack.Writer }
+
+priv fn Enc.text(mut e: Enc, s: view str) { let _: Result<(), msgpack.Error> = try e.w.write_str(s) }
+
+priv fn Enc.open(mut e: Enc, name: view str, fields: u32) {
+    e.w.write_map_len(1)
+    e.text(name)
+    e.w.write_map_len(fields)
+}
+
+priv fn Enc.id(mut e: Enc, key: view str, id: Id) {
+    e.text(key)
+    e.raw_id(id)
+}
+
+priv fn Enc.raw_id(mut e: Enc, id: Id) {
+    let raw = id.bytes()
+    let _: Result<(), msgpack.Error> = try e.w.write_bin(raw)
+}
+
+priv fn Enc.opt_id(mut e: Enc, key: view str, id: Id) { if id.is_none() { e.nil(key) } else { e.id(key, id) } }
+
+priv fn Enc.pull_ref(mut e: Enc, pull: PullRef) {
+    e.str_field("host", pull.host)
+    e.str_field("repository", pull.repository)
+    e.uint("number", pull.number)
+}
+
+priv fn Enc.str_field(mut e: Enc, key: view str, s: view str) { e.text(key); e.text(s) }
+
+priv fn Enc.opt_str(mut e: Enc, key: view str, s: view str) {
+    e.text(key)
+    if s.len() == 0 { e.w.write_nil() } else { e.text(s) }
+}
+
+priv fn Enc.maybe_str(mut e: Enc, key: view str, s: Option<str>) {
+    if s is .Some(text) { e.str_field(key, text) } else { e.nil(key) }
+}
+
+priv fn Enc.uint(mut e: Enc, key: view str, n: u64) { e.text(key); e.w.write_uint64(n) }
+
+priv fn Enc.flag(mut e: Enc, key: view str, on: bool) { e.text(key); e.w.write_bool(on) }
+
+priv fn Enc.nil(mut e: Enc, key: view str) { e.text(key); e.w.write_nil() }
+
+priv fn Enc.agent(mut e: Enc, a: AgentRef) { e.str_field("provider_id", a.provider); e.opt_id("profile_id", a.profile) }
+
+/// The five fields a child is started with, wherever they are sent.
+priv fn Enc.child(mut e: Enc, agent: AgentRef, role: Role, place: ChildPlace) {
+    e.str_field("kind", "Agent")
+    e.agent(agent)
+    e.str_field("role", role.label())
+    e.text("workspace_policy")
+    match place {
+        .SameCheckout => e.text("SameWorkspace")
+        .NewWorktree => { e.open("NewManagedWorktree", 2); e.nil("branch_hint"); e.nil("base") }
+    }
+}
+
+priv fn Enc.context(mut e: Enc, x: ContextDelivery) {
+    e.open("SendContext", 7)
+    e.id("source_session_id", x.source)
+    match x.target {
+        .Session(id) => { e.id("target_session_id", id); e.nil("spawn") }
+        .Child(agent, role) => {
+            e.nil("target_session_id")
+            e.text("spawn")
+            e.w.write_map_len(5)
+            e.child(agent, role, .SameCheckout)
+        }
+    }
+    e.opt_str("summary", x.summary)
+    e.opt_str("instructions", x.instructions)
+    e.flag("include_transcript", x.transcript)
+    e.uint("max_transcript_bytes", TRANSCRIPT_BYTES)
+}
+
+priv fn Enc.profile(mut e: Enc, p: Profile) {
+    e.open("SaveAgentProfile", 1)
+    e.text("profile")
+    e.w.write_map_len(7)
+    e.id("id", p.id)
+    e.str_field("provider_id", p.provider)
+    e.str_field("name", p.name)
+    e.opt_str("executable", p.executable ?? "")
+    e.opt_str("config_dir", p.config_dir ?? "")
+    e.text("args")
+    e.w.write_array_len(p.args.len().to_u32())
+    for a in p.args { e.text(a) }
+    e.str_field("created_at", p.created_at)
+}
+
+priv fn Enc.action(mut e: Enc, a: ProjectAction) {
+    e.w.write_map_len(15)
+    e.id("id", a.id)
+    e.id("project_id", a.project)
+    e.str_field("label", a.label)
+    e.str_field("command", a.command)
+    e.str_field("kind", a.kind.wire())
+    e.opt_str("cwd", a.cwd)
+    e.flag("single_instance", a.single)
+    e.flag("pinned", a.pinned)
+    e.flag("gate", a.gate)
+    e.text("ready")
+    match a.ready {
+        .Running => { e.w.write_map_len(1); e.str_field("kind", "none") }
+        .Port { timeout_s } => { e.w.write_map_len(2); e.str_field("kind", "port"); e.uint("timeout_secs", timeout_s) }
+        .Output { pattern, timeout_s } => { e.w.write_map_len(3); e.str_field("kind", "output"); e.str_field("pattern", pattern); e.uint("timeout_secs", timeout_s) }
+    }
+    match a.port {
+        .None => e.nil("port")
+        .Some(p) => { e.text("port"); e.w.write_map_len(2); e.uint("base", p.base); e.flag("per_worktree", p.per_worktree) }
+    }
+    e.text("depends_on")
+    e.w.write_array_len(a.depends_on.len().to_u32())
+    for id in a.depends_on { e.raw_id(id) }
+    e.text("source")
+    match a.source {
+        .Detected => { e.w.write_map_len(1); e.str_field("kind", "detected") }
+        .Manual => { e.w.write_map_len(1); e.str_field("kind", "manual") }
+        .Repo { hash } => { e.w.write_map_len(2); e.str_field("kind", "repo"); e.str_field("file_hash", hash) }
+    }
+    e.uint("position", a.position)
+    e.str_field("created_at", a.created_at)
+}
+
+priv fn Enc.size(mut e: Enc, cols: u64, rows: u64) {
+    e.text("size")
+    e.w.write_map_len(4)
+    e.uint("cols", cols)
+    e.uint("rows", rows)
+    e.uint("pixel_width", 0)
+    e.uint("pixel_height", 0)
+}
+
+priv fn Enc.two_paths(mut e: Enc, name: view str, workspace: Id, from: view str, to: view str) {
+    e.open(name, 3)
+    e.id("workspace_id", workspace)
+    e.str_field("from", from)
+    e.str_field("to", to)
+}
+
+priv fn Enc.share_rule(mut e: Enc, r: ShareRule) {
+    e.w.write_map_len(7)
+    e.id("id", r.id)
+    e.id("project_id", r.project)
+    e.str_field("path", r.path)
+    e.text("strategy")
+    match r.how {
+        .Run { command, timeout } => { e.w.write_map_len(3); e.str_field("kind", "run"); e.str_field("command", command); e.uint("timeout_secs", timeout) }
+        _ => { e.w.write_map_len(1); e.str_field("kind", std.text.lower(SHARE_HOWS[r.how.ix()])) }
+    }
+    e.flag("enabled", r.on)
+    e.uint("position", r.position)
+    e.str_field("created_at", r.created_at)
+}
+
+priv fn Enc.ignore_rule(mut e: Enc, r: IgnoreRule) {
+    e.w.write_map_len(4)
+    e.id("project_id", r.project)
+    e.str_field("path", r.path)
+    e.str_field("scope", if r.scope == .Subtree { "subtree" } else { "exact" })
+    // Required, and the daemon puts its own time in its place.
+    e.str_field("created_at", "1970-01-01T00:00:00Z")
+}
+
+priv fn Enc.review_start(mut e: Enc, x: ReviewStart) {
+    e.open("StartReview", 9)
+    e.text("target")
+    if x.lane is .Pull(n) {
+        e.w.write_map_len(4)
+        e.str_field("kind", "pull_request")
+        e.uint("number", n)
+    } else {
+        e.w.write_map_len(3)
+        e.str_field("kind", "workspace")
+    }
+    e.id("workspace_id", x.workspace)
+    e.opt_str("base", x.base)
+    e.opt_str("tier", match x.depth { .Some(d) => d.name(), .None => "" })
+    e.opt_str("provider", x.provider)
+    e.opt_id("profile_id", x.profile)
+    e.opt_str("preset", x.preset)
+    e.opt_str("instructions", x.words)
+    e.nil("model")
+    e.nil("effort")
+    e.text("reviewers")
+    e.w.write_map_len(3)
+    e.opt_str("reference", x.reference)
+    e.nil("count")
+    e.text("hypotheses")
+    e.w.write_array_len(0)
+}
+
+priv fn Enc.kind(mut e: Enc, tag: view str, name: view str, fields: u32) { e.w.write_map_len(fields + 1); e.str_field(tag, name) }
+
+priv fn Enc.strs(mut e: Enc, key: view str, list: Vec<str>) {
+    e.text(key)
+    e.w.write_array_len(list.len().to_u32())
+    for x in list { e.text(x) }
+}
+
+priv fn Enc.spec_source(mut e: Enc, source: SpecSource) {
+    e.text("source")
+    match source {
+        .Inline(text) => { e.kind("kind", "inline", 1); e.str_field("text", text) }
+        .File(path) => { e.kind("kind", "file", 1); e.str_field("path", path) }
+        .Artifact(url) => { e.kind("kind", "claude_artifact", 1); e.str_field("url", url) }
+        .Link(url) => { e.kind("kind", "link", 1); e.str_field("url", url) }
+        .Issue(reference) => { e.kind("kind", "issue", 1); e.str_field("reference", reference) }
+    }
+}
+
+priv fn Enc.spec_pick(mut e: Enc, key: view str, pick: SpecPick) {
+    e.text(key)
+    e.w.write_map_len(4)
+    e.str_field("provider", pick.agent.provider)
+    e.opt_id("profile", pick.agent.profile)
+    e.maybe_str("effort", pick.effort)
+    e.nil("model")
+}
+
+priv fn Enc.spec_options(mut e: Enc, o: SpecOptions) {
+    e.w.write_map_len(8)
+    e.text("placement")
+    match o.place {
+        .Checkout => e.kind("kind", "checkout", 0)
+        .Worktree { branch, base } => { e.kind("kind", "worktree", 2); e.str_field("branch", branch); e.opt_str("base", base) }
+    }
+    e.str_field("delivery", match o.delivery { .NoCommit => "no_commit", .Commit => "commit", .DraftPr => "draft_pr" })
+    e.uint("rounds", o.rounds)
+    e.flag("forge_review", o.forge_review)
+    e.flag("session_per_stage", o.session_per_stage)
+    e.flag("publish_spec", o.publish_spec)
+    e.flag("publish_report", o.publish_report)
+    e.flag("checks_offline", o.checks_offline)
+}
+
+priv fn Enc.gate_decision(mut e: Enc, decision: GateDecision) {
+    match decision {
+        .Changes(reason) => { e.kind("decision", "changes", 1); e.str_field("reason", reason) }
+        .Reject(reason) => { e.kind("decision", "reject", 1); e.str_field("reason", reason) }
+        .Approve(x) => {
+            e.kind("decision", "approve", 4)
+            e.text("options")
+            if x.options is .Some(o) { e.spec_options(o) } else { e.w.write_nil() }
+            e.flag("save_gate_action", x.save_gate)
+            e.strs("manual_checked", x.manual)
+            e.text("next")
+            match x.next {
+                .None => e.w.write_nil()
+                .Some(.Finish) => e.kind("kind", "finish", 0)
+                .Some(.OpenDraftPr) => e.kind("kind", "open_draft_pr", 0)
+                .Some(.DiscardWorktree) => e.kind("kind", "discard_worktree", 0)
+                .Some(.AnotherRound(text)) => { e.kind("kind", "another_round", 1); e.str_field("text", text) }
+            }
+        }
+    }
+}
+
+pub fn encode_hello(version: str) -> Vec<u8> {
+    let e = Enc { w: msgpack.Writer.with_capacity(128) }
+    e.open("Hello", 4)
+    e.uint("protocol_version", PROTOCOL_VERSION)
+    e.str_field("client_version", version)
+    e.str_field("client_kind", "Gui")
+    e.nil("caller_session_id")
+    let Enc { w } = move e
+    w.finish()
+}
+
+pub fn encode_request(id: u64, req: Req) -> Vec<u8> {
+    let e = Enc { w: msgpack.Writer.with_capacity(256) }
+    e.open("Request", 2)
+    e.uint("request_id", id)
+    e.text("body")
+    match req {
+        .Snapshot | .Reload => e.text("GetSnapshot")
+        .Attach { terminal, cols, rows } => {
+            e.open("AttachTerminal", 2)
+            e.id("terminal_id", terminal)
+            e.size(cols, rows)
+        }
+        .Detach { terminal } => { e.open("DetachTerminal", 1); e.id("terminal_id", terminal) }
+        .Input { terminal, bytes } => {
+            e.open("WriteTerminalInput", 2)
+            e.id("terminal_id", terminal)
+            e.text("bytes")
+            e.w.write_array_len(bytes.len().to_u32())
+            for b in bytes { e.w.write_uint8(b) }
+        }
+        .Resize { terminal, cols, rows } => {
+            e.open("ResizeTerminal", 2)
+            e.id("terminal_id", terminal)
+            e.size(cols, rows)
+        }
+        .Scrollback { terminal, from, count } => {
+            e.open("FetchScrollback", 3)
+            e.id("terminal_id", terminal)
+            e.uint("from_line", from)
+            e.uint("count", count)
+        }
+        .NewShell { workspace } => {
+            e.open("CreateShellSession", 4)
+            e.id("workspace_id", workspace)
+            e.nil("parent")
+            e.str_field("role", "Generic")
+            e.nil("title")
+        }
+        .NewAgent { workspace, agent, parent, prompt } => {
+            e.open("CreateAgentSession", 11)
+            e.id("workspace_id", workspace)
+            e.agent(agent)
+            e.opt_id("parent", parent)
+            e.str_field("role", "Generic")
+            e.nil("resume")
+            e.opt_str("initial_prompt", prompt)
+            e.flag("read_only", false)
+            e.nil("model")
+            e.nil("effort")
+            e.nil("title")
+        }
+        .NewChild { parent, agent, role, place, prompt } => {
+            e.open("CreateChildSession", 7)
+            e.id("parent_session_id", parent)
+            e.child(agent, role, place)
+            e.opt_str("initial_prompt", prompt)
+        }
+        .SendContext(x) => e.context(x)
+        .Transcript { session } => {
+            e.open("GetSessionTranscript", 3)
+            e.id("session_id", session)
+            e.uint("max_lines", TRANSCRIPT_LINES)
+            e.uint("max_bytes", TRANSCRIPT_BYTES)
+        }
+        .DetectAgents => { e.open("RefreshAgentDetection", 1); e.nil("provider_id") }
+        .SetExecutable { provider, path } => {
+            e.open("SetProviderExecutable", 2)
+            e.str_field("provider_id", provider)
+            e.opt_str("path", path ?? "")
+        }
+        .SaveProfile(p) => e.profile(p)
+        .RemoveProfile { profile } => { e.open("RemoveAgentProfile", 1); e.id("profile_id", profile) }
+        .SuggestActions { workspace } => { e.open("SuggestActions", 1); e.id("workspace_id", workspace) }
+        .SetActions { project, actions } => {
+            e.open("SetProjectActions", 2)
+            e.id("project_id", project)
+            e.text("actions")
+            e.w.write_array_len(actions.len().to_u32())
+            for a in actions { e.action(a) }
+        }
+        .Kill { session } => { e.open("KillSession", 1); e.id("session_id", session) }
+        .Close { session } => { e.open("CloseSession", 1); e.id("session_id", session) }
+        .Restart { session } => { e.open("RestartSession", 1); e.id("session_id", session) }
+        .RenameSession { session, title } => {
+            e.open("RenameSession", 2)
+            e.id("session_id", session)
+            e.opt_str("title", title)
+        }
+        .AddProject { path } => { e.open("AddProject", 1); e.str_field("path", path) }
+        .AddProjectToGroup { path, group } => { e.open("AddProjectToGroup", 2); e.str_field("path", path); e.id("project_group_id", group) }
+        .RenameProject { project, name } => { e.open("RenameProject", 2); e.id("project_id", project); e.str_field("name", name) }
+        .SetProjectIcon { project, icon } => { e.open("SetProjectIcon", 2); e.id("project_id", project); e.maybe_str("icon", icon) }
+        .SetProjectIconImage { project, path } => { e.open("SetProjectIconImage", 2); e.id("project_id", project); e.maybe_str("path", path) }
+        .MoveProject { project, group } => {
+            e.open("MoveProject", 2)
+            e.id("project_id", project)
+            if group is .Some(own) { e.id("project_group_id", own) } else { e.nil("project_group_id") }
+        }
+        .NewGroup { name } => { e.open("CreateProjectGroup", 1); e.str_field("name", name) }
+        .RenameGroup { group, name } => { e.open("RenameProjectGroup", 2); e.id("project_group_id", group); e.str_field("name", name) }
+        .RemoveGroup { group } => { e.open("RemoveProjectGroup", 1); e.id("project_group_id", group) }
+        .RenameWorkspace { workspace, name } => { e.open("RenameWorkspace", 2); e.id("workspace_id", workspace); e.maybe_str("display_name", name) }
+        .SetWorktreeIgnores { project, rules } => {
+            e.open("SetWorktreeIgnores", 2)
+            e.id("project_id", project)
+            e.text("rules")
+            e.w.write_array_len(rules.len().to_u32())
+            for r in rules { e.ignore_rule(r) }
+        }
+        .ListFiles { workspace } => { e.open("ListFiles", 1); e.id("workspace_id", workspace) }
+        .RemoveProject { project, policy } => {
+            e.open("RemoveProject", 2)
+            e.id("project_id", project)
+            e.str_field("policy", policy)
+        }
+        .NewWorktree { project, branch, base, name } => {
+            e.open("CreateWorktree", 4)
+            e.id("project_id", project)
+            e.str_field("branch", branch)
+            e.opt_str("base", base)
+            e.opt_str("name", name)
+        }
+        .RemoveWorktree { workspace, force } => {
+            e.open("RemoveWorktree", 2)
+            e.id("workspace_id", workspace)
+            e.flag("force", force)
+        }
+        .ListDirectory { workspace, path } => {
+            e.open("ListDirectory", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+        }
+        .ReadFile { workspace, path } => {
+            e.open("ReadFile", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+        }
+        .WriteFile { workspace, path, text, revision } => {
+            e.open("WriteFile", 4)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+            e.str_field("text", text)
+            e.str_field("expected_revision", revision)
+        }
+        .CreatePath { workspace, path, directory } => {
+            e.open("CreatePath", 3)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+            e.flag("directory", directory)
+        }
+        .RenamePath { workspace, from, to } => e.two_paths("RenamePath", workspace, from, to)
+        .CopyPath { workspace, from, to } => e.two_paths("CopyPath", workspace, from, to)
+        .DeletePath { workspace, path } => {
+            e.open("DeletePath", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+        }
+        .ReadImage { workspace, path } => {
+            e.open("ReadImage", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+        }
+        .Search { workspace, query, kind, limit } => {
+            e.open("SearchFiles", 4)
+            e.id("workspace_id", workspace)
+            e.str_field("query", query)
+            e.str_field("kind", kind)
+            e.uint("limit", limit)
+        }
+        .WatchFiles { workspace, directories } => {
+            e.open("WatchFiles", 2)
+            e.id("workspace_id", workspace)
+            e.strs("directories", directories)
+        }
+        .Diff { workspace } => {
+            e.open("GetWorkspaceDiff", 2)
+            e.id("workspace_id", workspace)
+            e.nil("context_lines")
+        }
+        .DraftCommit { workspace } => { e.open("DraftCommitMessage", 1); e.id("workspace_id", workspace) }
+        .Commit { workspace, message } => {
+            e.open("CreateCommit", 2)
+            e.id("workspace_id", workspace)
+            e.str_field("message", message)
+        }
+        .RefreshPulls { force } => { e.open("RefreshPullRequests", 2); e.flag("force", force); e.nil("project_id") }
+        .Branches { project } => { e.open("ListBranches", 1); e.id("project_id", project) }
+        .FetchRemote { project } => { e.open("FetchRemote", 2); e.id("project_id", project); e.nil("remote") }
+        .Compare { workspace, base } => {
+            e.open("GetBranchCompare", 3)
+            e.id("workspace_id", workspace)
+            e.opt_str("base", base)
+            e.nil("context_lines")
+        }
+        .OpenPr { workspace, agent, draft } => {
+            e.open("OpenPullRequestWithAgent", 4)
+            e.id("workspace_id", workspace)
+            e.agent(agent)
+            e.flag("draft", draft)
+        }
+        .Stopped { workspace } => { e.open("GetRebaseState", 1); e.id("workspace_id", workspace) }
+        .ContinueStopped { workspace } => { e.open("ContinueRebase", 1); e.id("workspace_id", workspace) }
+        .AbortStopped { workspace } => { e.open("AbortRebase", 1); e.id("workspace_id", workspace) }
+        .MarkResolved { workspace, paths } => {
+            e.open("MarkConflictResolved", 2)
+            e.id("workspace_id", workspace)
+            e.strs("paths", paths)
+        }
+        .Since { session } => { e.open("GetSessionChanges", 1); e.id("session_id", session) }
+        .FetchPull { pull } => { e.open("FetchPullRequest", 3); e.pull_ref(pull) }
+        .MergeContext { pull } => { e.open("GetPullRequestMergeContext", 3); e.pull_ref(pull) }
+        .MergePull(m) => {
+            e.open("MergePullRequest", 8)
+            e.pull_ref(m.pull)
+            e.str_field("method", m.method.wire())
+            e.str_field("subject", m.subject)
+            e.str_field("body", m.body)
+            e.str_field("head_oid", m.head)
+            e.flag("delete_branch", m.delete_branch)
+        }
+        .StartSpecRun(x) => {
+            e.open("StartSpecRun", 7)
+            e.id("workspace_id", x.workspace)
+            e.str_field("name", x.name)
+            e.spec_source(x.source)
+            e.spec_pick("planner", x.planner)
+            e.spec_pick("coder", x.coder)
+            e.text("options")
+            e.spec_options(x.options)
+            if x.draft is .Some(form) { e.str_field("draft", form.wire()) } else { e.nil("draft") }
+        }
+        .GetSpecRun { run } => { e.open("GetSpecRun", 1); e.id("spec_run_id", run) }
+        .PassSpecGate(x) => {
+            e.open("SpecGate", 4)
+            e.id("spec_run_id", x.run)
+            // A caller names an agent, and only a person passes a gate.
+            e.nil("caller_session_id")
+            e.str_field("gate", match x.gate { .Spec => "spec", .Plan => "plan", .Result => "result" })
+            e.text("decision")
+            e.gate_decision(x.decision)
+        }
+        .ExternalSessions => { e.open("ListExternalSessions", 1); e.nil("project_id") }
+        .ExternalTranscript { session, provider, profile } => {
+            e.open("GetExternalTranscript", 5)
+            e.str_field("session_id", session)
+            e.str_field("provider", provider)
+            e.opt_id("profile_id", profile)
+            e.nil("max_turns")
+            e.nil("max_bytes")
+        }
+        .Stats => e.text("GetStats")
+        .RefreshStatus { workspace } => { e.open("RefreshWorkspaceStatus", 1); e.id("workspace_id", workspace) }
+        .Paths => e.text("GetPaths")
+        .SetAppState { key, value } => { e.open("SetAppState", 2); e.str_field("key", key); e.str_field("value", value) }
+        .RunAction { workspace, action } => { e.open("RunAction", 2); e.id("workspace_id", workspace); e.id("action_id", action) }
+        .ResumeAgent { workspace, provider, profile, session } => {
+            e.open("CreateAgentSession", 11)
+            e.id("workspace_id", workspace)
+            e.str_field("provider_id", provider)
+            e.opt_id("profile_id", profile)
+            e.nil("parent")
+            e.str_field("role", "Generic")
+            e.str_field("resume", session)
+            e.nil("initial_prompt")
+            e.flag("read_only", false)
+            e.nil("model")
+            e.nil("effort")
+            e.nil("title")
+        }
+        .DeleteExternal { session, provider, profile } => {
+            e.open("DeleteExternalSession", 3)
+            e.str_field("session_id", session)
+            e.str_field("provider", provider)
+            e.opt_id("profile_id", profile)
+        }
+        .FindShares { project } => { e.open("DetectShareCandidates", 1); e.id("project_id", project) }
+        .SetShares { project, rules } => {
+            e.open("SetProjectShares", 2)
+            e.id("project_id", project)
+            e.text("rules")
+            e.w.write_array_len(rules.len().to_u32())
+            for r in rules { e.share_rule(r) }
+        }
+        .RemoveShare { project, rule, cleanup } => {
+            e.open("RemoveShareRule", 3)
+            e.id("project_id", project)
+            e.id("rule_id", rule)
+            e.str_field("cleanup", cleanup.wire())
+        }
+        .PreviewShares { workspace } => { e.open("PreviewShares", 1); e.id("workspace_id", workspace) }
+        .ShareStates { workspace } => { e.open("GetShareStatus", 1); e.id("workspace_id", workspace) }
+        .ApplyShares { workspace, only } => {
+            e.open("ApplyShares", 2)
+            e.id("workspace_id", workspace)
+            e.text("only")
+            if only is .Some(ids) {
+                e.w.write_array_len(ids.len().to_u32())
+                for x in ids { e.raw_id(x) }
+            } else { e.w.write_nil() }
+        }
+        .AdoptShare { project, path } => { e.open("AdoptIntoShareStore", 2); e.id("project_id", project); e.str_field("path", path) }
+        .Spending { days } => { e.open("GetUsageAnalytics", 1); e.uint("window_days", days) }
+        .Config => e.text("GetConfig")
+        .ReloadConfig => e.text("ReloadConfig")
+        .StopDaemon { kill } => { e.open("StopDaemon", 1); e.flag("kill_sessions", kill) }
+        .FactoryReset => e.text("FactoryReset")
+        .RefreshProject { project } => { e.open("RefreshProject", 1); e.id("project_id", project) }
+        .Reviews { workspace, limit } => { e.open("ListReviews", 2); e.id("workspace_id", workspace); e.uint("limit", limit) }
+        .Review { run } => { e.open("GetReview", 1); e.id("review_id", run) }
+        .ReviewConfig { workspace } => { e.open("GetReviewConfig", 1); e.id("workspace_id", workspace) }
+        .ReviewDiff { run } => { e.open("GetReviewDiff", 1); e.id("review_id", run) }
+        .StartReview(start) => e.review_start(start)
+        .CancelReview { run } => { e.open("CancelReview", 1); e.id("review_id", run) }
+        .Decide { run, finding, decision, reason } => {
+            e.open("SetFindingDecision", 4)
+            e.id("review_id", run)
+            e.uint("finding_id", finding)
+            e.opt_str("decision", match decision { .Some(.Fix) => "fix", .Some(.Accepted) => "accepted", .Some(.FalsePositive) => "false_positive", .None => "" })
+            e.opt_str("reason", reason)
+        }
+        .React { run, finding, reaction } => {
+            e.open("SetFindingFeedback", 3)
+            e.id("review_id", run)
+            e.uint("finding_id", finding)
+            e.opt_str("reaction", match reaction { .Some(.Up) => "up", .Some(.Down) => "down", .None => "" })
+        }
+        .Unsuppress { workspace, rule } => {
+            e.open("ClearReviewSuppression", 2)
+            e.id("workspace_id", workspace)
+            e.text("suppression")
+            e.w.write_map_len(4)
+            e.str_field("kind", rule.kind)
+            e.str_field("value", rule.value)
+            e.opt_str("severity", rule.severity)
+            e.str_field("reason", rule.reason)
+        }
+        .FixLoop { run, rounds, provider, profile } => {
+            e.open("StartFixLoop", 4)
+            e.id("review_id", run)
+            e.uint("max_iterations", rounds)
+            e.opt_str("provider", provider)
+            e.opt_id("profile_id", profile)
+        }
+        .StopFixLoop { workspace } => { e.open("CancelFixLoop", 1); e.id("workspace_id", workspace) }
+        .ChecksFile { workspace } => { e.open("ReadFile", 2); e.id("workspace_id", workspace); e.str_field("path", ".forge/review/checks.toml") }
+        .Checks { id } => { e.open("GetSandboxChecks", 1); e.str_field("sandbox_run_id", id) }
+        .ApproveChecks { workspace, hash } => { e.open("ApproveSandboxChecks", 2); e.id("workspace_id", workspace); e.str_field("file_hash", hash) }
+        .Kb { workspace } => { e.open("GetKb", 1); e.id("workspace_id", workspace) }
+        .Graph { workspace, query, path } => {
+            e.open("QueryGraph", 2)
+            e.id("workspace_id", workspace)
+            e.text("query")
+            e.w.write_map_len(2)
+            e.str_field("kind", query)
+            e.str_field("arg", path)
+        }
+        .TrustPacks { workspace, provider, profile } => {
+            e.open("TrustReviewPacks", 3)
+            e.id("workspace_id", workspace)
+            e.str_field("provider_id", provider)
+            e.opt_id("profile_id", profile)
+        }
+        .Prompt { session, text } => {
+            e.open("SendSessionPrompt", 5)
+            e.nil("caller_session_id")
+            e.id("session_id", session)
+            e.str_field("text", text)
+            e.flag("submit", true)
+            e.str_field("when", "Queue")
+        }
+    }
+    let Enc { w } = move e
+    w.finish()
+}

@@ -1,0 +1,297 @@
+namespace forge
+
+pub enum FilesMsg {
+    Toggle(str)
+    Open(str)
+    /// A file of another checkout: goes there first.
+    OpenIn(Id, str)
+    /// The same, with the caret on a line counted from 1.
+    OpenAt { workspace: Id, path: str, line: Option<u64> }
+    /// The next (true) or previous open file of the checkout.
+    StepFile(bool)
+    /// Opens the file closed last in this checkout, where its caret was.
+    Reopen
+    Filter(str)
+    /// Opens a file and selects a match in it once its text is there.
+    OpenHit(str, FindHit)
+    OpenFirst
+    RailWheel { dy: f32, height: f32 }
+    Press { x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Drag { x: f32, y: f32 }
+    /// The next step of scrolling for a drag held past the edge.
+    DragOn
+    Release
+    Focused(bool)
+    Wheel { dx: f32, dy: f32 }
+    Type(str)
+    Paste(str)
+    /// What an input method is composing, "" when it is done.
+    Compose(str)
+    Do(CodeCommand)
+    /// A key for the list under the caret, and a click on one of its rows.
+    List(CodeListKey)
+    TakeListed(u64)
+    /// To a line and cell of a file, both from 0.
+    GoTo { workspace: Id, path: str, line: u64, cell: u64 }
+    /// A pause in typing is over; `text` names the text it was for.
+    Autosave { workspace: Id, path: str, text: u64 }
+    Replace(ReplaceMsg)
+    Edit(ui.EditKey)
+    NewLine
+    Tab
+    /// The caret down so many rows; negative is up.
+    Lines { by: i64, extend: bool }
+    Page { down: bool, extend: bool }
+    /// To the end or the start of the file.
+    Edge { end: bool, extend: bool }
+    Save
+    /// Folds or unfolds the block a line heads.
+    Fold(u64)
+    /// Takes the version on disk; one undo step brings the replaced text back.
+    TakeDisk
+    /// Accepts that the next save replaces what is on disk, and saves.
+    KeepMine
+    /// Shows or hides the disk's version against the unsaved one.
+    Compare
+    CompareWheel(f32)
+    /// Opens the find bar on the selection.
+    Find
+    FindFor(str)
+    FindFlip(FindFlag)
+    /// To the next (true) or previous match.
+    FindStep(bool)
+    FindClose
+    Close
+    /// Opens the menu of a path at a window point.
+    Menu(FileTarget, f32, f32)
+    AskNew(FileTarget, bool)
+    AskDuplicate(FileTarget)
+    AskRename(FileTarget)
+    AskMove(FileTarget)
+    AskDelete(FileTarget)
+    /// Types a file's path into the terminal.
+    Reference(FileTarget)
+    Reveal(str)
+    Refresh
+    CollapseAll
+    Search(SearchMsg)
+    /// In a preview.
+    Preview(PageMsg)
+}
+
+pub struct Files {
+    /// The shown file, relative to `workspace`; "" for none.
+    pub path: str = ""
+    pub workspace: Id = Id {}
+    pub buffers: Vec<FileBuffer> = []
+    pub tree: FileTree
+    /// What the rail lists: the tree, or what the filter found.
+    pub rows: Vec<TreeRow> = []
+    pub slide: Slide = Slide {}
+    pub rail_top: f32 = 0.0
+    /// The list's height as the last wheel event gave it; nothing is scrolled before one.
+    rail_h: f32 = 0.0
+    pub filter: str = ""
+    /// Folders left open in the checkouts that are not shown.
+    open_elsewhere: Map<Id, Set<str>>
+    pub marks: TreeMarks
+    pub icons: FileIcons = FileIcons {}
+    pub find: Find = Find {}
+    pub preview: Preview
+    /// What to select in the shown file as soon as its text arrives.
+    landing: Option<FindHit> = .None
+    pub search: FileSearch = FileSearch {}
+    /// What the open menu of the rail is about.
+    pub target: Option<FileTarget> = .None
+    /// A `RenamePath` whose answer was lost with its connection.
+    unsure: Option<Req> = .None
+    watched: Vec<str> = []
+    watched_in: Id = Id {}
+    pub watch_cut: bool = false
+    pub focused: bool = false
+    pub editing: Editing = Editing {}
+    pub type_size: CodeType = CodeType {}
+    wheel_x: f32 = 0.0
+    closed: Vec<ClosedFile> = []
+}
+
+pub fn Files.new() -> Files { Files { tree: FileTree.new(Id.none()), open_elsewhere: Map.new(), marks: TreeMarks.of([]), preview: Preview.new() } }
+
+pub fn Files.buffer_ix(f: Files, workspace: Id, path: str) -> Option<u64> {
+    for i in 0..f.buffers.len() {
+        if f.buffers[i].workspace == workspace && f.buffers[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Files.shown_ix(f: Files) -> Option<u64> {
+    if f.path.len() == 0 { .None } else { f.buffer_ix(f.workspace, f.path) }
+}
+
+pub fn App.unsaved_files(s: App) -> u64 {
+    let n: u64 = 0
+    for b in s.files.buffers { if b.unsaved() { n += 1 } }
+    n
+}
+
+pub fn App.files_update(mut s: App, move msg: FilesMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Toggle(path) => {
+            if !s.files.tree.open.remove(path) {
+                let _ = s.files.tree.open.insert(path.clone())
+                s.list_folder(path)
+            }
+            s.slide_rows()
+            s.watch_shown()
+        }
+        .Open(path) => { s.files_open(path); c.focus(code_node()) }
+        .OpenIn(id, path) => {
+            if s.workspace != id { s.open_workspace(id) }
+            s.files_open(path)
+            c.focus(code_node())
+        }
+        .OpenAt { workspace, path, line } => { s.open_at(workspace, path, line); c.focus(code_node()) }
+        .StepFile(forward) => if s.step_file(forward) { c.focus(code_node()) }
+        .Reopen => if s.reopen_file() { c.focus(code_node()) }
+        .OpenHit(path, hit) => { s.files_open(path); s.land_on(.Some(hit), true); c.focus(code_node()) }
+        .Search(m) => s.search_update(move m, mut c)
+        .Filter(text) => {
+            s.files.filter = move text
+            s.files.rail_top = 0.0
+            s.list_rows()
+        }
+        .OpenFirst => {
+            if s.files.rows.find_index({ r => r.kind == .File }) is .Some(i) {
+                let first = s.files.rows[i].path.clone()
+                s.files_open(first)
+                c.focus(code_node())
+            }
+        }
+        .RailWheel { dy, height } => {
+            s.files.rail_h = height
+            s.scroll_rail(dy)
+        }
+        .Focused(on) => { s.files.focused = on; if !on { s.files.editing.composing = "" } }
+        .FindClose => { s.files.find.open = false; s.files.find.replacing = false; c.focus(code_node()) }
+        .Close => s.close_file()
+        .Menu(target, x, y) => {
+            let of: MenuOf = .FilePath
+            s.files.target = .Some(move target)
+            s.menu = .Some(Menu { of, x, y })
+        }
+        .AskNew(at, directory) => s.ask_new_path(at, directory, mut c)
+        .AskDuplicate(at) => s.ask_duplicate(at, mut c)
+        .AskRename(at) => s.ask_rename_path(at, mut c)
+        .AskMove(at) => s.ask_move_path(at, mut c)
+        .AskDelete(at) => s.ask_delete_path(at, mut c)
+        .Reference(at) => s.insert_reference(at, mut c)
+        .Reveal(path) => s.ask_for(.Reveal(move path))
+        .Refresh => { s.list_shown_folders(); s.git_wanted() }
+        .Compose(text) => s.files.editing.composing = move text
+        .List(does) => s.list_does(does, mut c)
+        .TakeListed(row) => s.take_from_list(row, mut c)
+        .GoTo { workspace, path, line, cell } => s.go_to(workspace, path, line, cell, mut c)
+        .Autosave { workspace, path, text } => s.autosave(workspace, path, text, mut c)
+        // From a picture or a file still being read too.
+        .Do(.GoBack) => { s.files.editing.note = ""; s.jump_back(mut c) }
+        .CollapseAll => { s.files.tree.open.clear(); s.slide_rows(); s.watch_shown() }
+        other => {
+            let .Some(ix) = s.files.shown_ix() else { return }
+            if other is .Preview(m) { s.page_update(ix, m); s.find_again(); return }
+            if s.files.buffers[ix].load != .Ready { return }
+            if other is .Find { c.focus(find_field()) }
+            let was = s.files.buffers[ix].text.id()
+            if !(other is .Release | .DragOn | .Wheel { .. }) && s.files.editing.lookup is .None { s.files.editing.note = "" }
+            s.edit(ix, move other, mut c)
+            s.let_go_of(ix, was)
+            s.files.buffers[ix].refresh()
+            s.files.buffers[ix].look_again()
+            if s.files.buffers[ix].text.id() != was { s.save_soon(ix, mut c) }
+            s.preview_again()
+            s.find_again()
+        }
+    }
+}
+
+priv fn App.edit(mut s: App, ix: u64, move msg: FilesMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Press { x, y, clicks, mods } => s.press_code(ix, x, y, clicks, mods)
+        .Drag { x, y } => s.drag_code(ix, x, y, mut c)
+        .DragOn => s.drag_on(ix, mut c)
+        .Release => s.files.editing.drag = .None
+        .Do(command) => s.run_command(ix, command, mut c)
+        .Wheel { dx, dy } => s.scroll_file(ix, dx, dy)
+        .Type(text) => { s.files.editing.composing = ""; s.files.buffers[ix].text.type_text(text); s.keep_in_view(ix) }
+        .Paste(text) => { s.files.buffers[ix].text.paste(text); s.keep_in_view(ix) }
+        .NewLine => { s.files.buffers[ix].text.new_line(); s.keep_in_view(ix) }
+        .Tab => { s.files.buffers[ix].text.tab(); s.keep_in_view(ix) }
+        .Edit(key) => { s.edit_key(ix, key); s.keep_in_view(ix) }
+        .Lines { by, extend } => { s.files.buffers[ix].move_rows(by, extend); s.keep_in_view(ix) }
+        .Page { down, extend } => {
+            let page = std.num.max((s.code_size(ix).h / s.files.type_size.row_h).to_i64() - 1, 1)
+            s.files.buffers[ix].move_rows(if down { page } else { 0 - page }, extend)
+            s.keep_in_view(ix)
+        }
+        .Edge { end, extend } => {
+            s.files.buffers[ix].text.move_to_edge(end, extend)
+            s.keep_in_view(ix)
+        }
+        .Save => s.save_buffer(ix)
+        .Fold(line) => { s.files.buffers[ix].fold(line); s.scroll_file(ix, 0.0, 0.0) }
+        .Replace(m) => s.replace_update(ix, move m, mut c)
+        .TakeDisk => {
+            s.files.buffers[ix].compare = .None
+            if std.mem.replace(mut s.files.buffers[ix].theirs, .None) is .Some(now) {
+                s.files.buffers[ix].text.adopt(now.text)
+                s.files.buffers[ix].revision = now.revision.clone()
+                s.keep_in_view(ix)
+            }
+        }
+        .KeepMine => {
+            s.files.buffers[ix].compare = .None
+            if std.mem.replace(mut s.files.buffers[ix].theirs, .None) is .Some(now) {
+                s.files.buffers[ix].revision = now.revision.clone()
+                s.save_buffer(ix)
+            }
+        }
+        .Compare => {
+            if s.files.buffers[ix].compare is .Some(_) { s.files.buffers[ix].compare = .None; return }
+            if s.files.buffers[ix].theirs is .Some(now) {
+                s.files.buffers[ix].compare = .Some(compare_texts(now.text, s.files.buffers[ix].text.to_str()))
+                s.files.buffers[ix].compare_top = 0.0
+            }
+        }
+        .Find => s.find_start(ix)
+        .FindFor(text) => { s.files.find.pattern = move text; s.find_changed(ix) }
+        .FindFlip(flag) => {
+            match flag {
+                .Case => s.files.find.case = !s.files.find.case
+                .Word => s.files.find.word = !s.files.find.word
+                .Regex => s.files.find.regex = !s.files.find.regex
+            }
+            s.find_changed(ix)
+        }
+        .FindStep(down) => s.find_go(ix, down)
+        .CompareWheel(dy) => s.scroll_compare(ix, dy)
+        _ => ()
+    }
+}
+
+priv fn App.edit_key(mut s: App, ix: u64, key: ui.EditKey) {
+    match key {
+        .Move { unit, right, extend } => s.files.buffers[ix].text.move_caret(right, unit, extend)
+        .Delete { unit, right } => s.files.buffers[ix].text.erase(right, unit)
+        .SelectAll => {
+            let end = s.files.buffers[ix].text.end()
+            s.files.buffers[ix].text.select(CodePos {}, end)
+        }
+        .Copy | .Cut => {
+            s.ask_for(.Copy(s.files.buffers[ix].text.copied()))
+            if key == .Cut { s.files.buffers[ix].text.cut_out() }
+        }
+        .Paste => s.ask_for(.Paste(.Editor))
+        .Undo => s.files.buffers[ix].text.undo_step()
+        .Redo => s.files.buffers[ix].text.redo_step()
+        .Pass => ()
+    }
+}

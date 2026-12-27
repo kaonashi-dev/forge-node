@@ -1,0 +1,304 @@
+namespace forge
+
+/// A window on the page of a run at `stage`, its detail read.
+priv fn on_page(stage: str, draft: Val) -> Screen fails { msgpack.Error } {
+    let x = Screen.new()
+    x.event(run_val(stage, draft, "05"))?
+    x.app.spec_update_now(.Open(S_RUN))
+    x.answer_detail(stage, draft, "05")?
+    x.app.outbox.clear()
+    x.scene.invalidate()
+    x.paint()
+    x
+}
+
+priv fn Screen.event(mut x: Screen, run: Val) fails { msgpack.Error } {
+    let d = doc(run)?
+    x.app.on_event(d, "SpecRunUpdated", d.root())
+}
+
+priv fn Screen.answer_detail(mut x: Screen, stage: str, draft: Val, at: str) fails { msgpack.Error } {
+    let d = doc(detail_val(stage, draft, at))?
+    x.app.on_reply(.GetSpecRun { run: S_RUN }, d, "SpecRun", d.root())
+}
+
+priv fn App.spec_update_now(mut s: App, move m: SpecMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.spec_update(move m, mut c)
+}
+
+priv fn Screen.press(mut x: Screen, id: ui.Id) {
+    let r = x.scene.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert r.w > 0.0
+    x.input(.Down { x: r.x + 6.0, y: r.y + 6.0 })
+    x.input(.Up { x: r.x + 6.0, y: r.y + 6.0 })
+}
+
+priv fn page_id() -> ui.Id { ui.key("root").child("body").child("centre").child("spec") }
+
+priv fn decisions(s: App) -> u64 {
+    let n: u64 = 0
+    for r in s.outbox { if r is .PassSpecGate(_) { n += 1 } }
+    n
+}
+
+test "the page opens on what the gate is about" {
+    assert on_page("spec_gate", .Nil)?.app.spec_tab() == .Document
+    assert on_page("result_gate", .Nil)?.app.spec_tab() == .Result
+    assert on_page("executing", .Nil)?.app.spec_tab() == .Progress
+    let x = on_page("result_gate", .Nil)?
+    x.app.spec_update_now(.Tab(.Report))
+    x.event(run_val("executing", .Nil, "09"))?
+    assert x.app.spec_tab() == .Progress
+}
+
+test "a press on approve sends one decision, and a second waits for its answer" {
+    let x = on_page("spec_gate", .Nil)?
+    let approve = page_id().child("bar").child("do").child("approve")
+    x.press(approve)
+    assert decisions(x.app) == 1 && x.app.spec.deciding is .Some(_)
+    x.press(approve)
+    assert decisions(x.app) == 1
+    let ask = x.app.outbox[0].clone()
+    let d = ack()?
+    x.app.on_reply(move ask, d, "Ack", d.root())
+    assert x.app.spec.deciding is .None
+}
+
+test "a refused decision says why on the page and keeps the text" {
+    let x = on_page("spec_gate", .Nil)?
+    x.app.spec.reason.set("smaller")
+    x.app.spec_update_now(.Decide(.Changes))
+    let ask = x.app.outbox[0].clone()
+    x.app.on_failure(move ask, "the run moved on")
+    assert x.app.spec.wrong == "the run moved on" && x.app.spec.reason.text == "smaller" && x.app.notices.is_empty()
+    x.app.spec_update_now(.Reason(.Typed("!")))
+    assert x.app.spec.wrong.is_empty()
+}
+
+test "a decision dies with the connection and is not sent again" {
+    let x = on_page("spec_gate", .Nil)?
+    x.app.spec.reason.set("no")
+    x.app.spec_update_now(.Decide(.Reject))
+    x.app.outbox.clear()
+    x.app.spec_reconnected()
+    assert x.app.spec.deciding is .None && x.app.spec.wrong.contains("connection") && x.app.spec.reason.text == "no"
+    assert decisions(x.app) == 0
+}
+
+test "what a person chose survives a save in the same stage and not the next stage" {
+    let x = on_page("plan_gate", .Nil)?
+    x.app.spec_update_now(.Rounds(5))
+    x.event(run_val("plan_gate", .Nil, "07"))?
+    assert x.app.outbox.len() == 1 && x.app.outbox[0] is .GetSpecRun { .. }
+    assert x.app.spec.form is .Some(f) && f.options.rounds == 5
+    x.event(run_val("executing", .Nil, "09"))?
+    assert x.app.spec.form is .Some(f) && f.options.rounds == 3
+}
+
+test "an answer about another run is dropped" {
+    let x = on_page("spec_gate", .Nil)?
+    x.app.spec_update_now(.Open(Id { hi: 8, lo: 2 }))
+    x.answer_detail("spec_gate", .Nil, "05")?
+    assert x.app.spec.detail is .None
+}
+
+test "the text for a run is still there after a look at the list" {
+    let x = on_page("spec_gate", .Nil)?
+    x.app.spec.reason.set("half a thought")
+    x.app.spec_update_now(.Runs)
+    assert x.app.spec.listing
+    x.app.spec_update_now(.Open(S_RUN))
+    assert !x.app.spec.listing && x.app.spec.reason.text == "half a thought"
+}
+
+test "a detail that cannot be read is an error with a way to ask again" {
+    let x = Screen.new()
+    x.event(run_val("spec_gate", .Nil, "05"))?
+    x.app.spec_update_now(.Open(S_RUN))
+    assert x.app.spec.load == .Loading
+    x.app.on_failure(.GetSpecRun { run: S_RUN }, "disk")
+    x.scene.invalidate()
+    x.paint()
+    assert x.app.spec.load == .Failed && x.app.spec.error == "disk" && x.app.notices.is_empty()
+    x.press(page_id().child("again").child("b"))
+    assert x.app.spec.load == .Loading
+}
+
+priv fn review_val(status: str) -> Val {
+    .Map([
+        ("run", .Map([("id", .Ident(S_REVIEW)), ("workspace_id", .Ident(S_HERE)), ("target", .Map([("kind", .Text("workspace")), ("workspace_id", .Ident(S_HERE))])), ("status", .Text(status.clone()))]))
+        ("findings", .List([
+            .Map([("severity", .Text("P1")), ("decision", .Nil), ("path", .Text("src/a.rs")), ("line", .Num(7)), ("title", .Text("Wrong total")), ("body", .Text("It drops a row"))])
+            .Map([("severity", .Text("Nit")), ("path", .Text("src/a.rs")), ("title", .Text("Style"))])
+            .Map([("severity", .Text("P0")), ("decision", .Text("false_positive")), ("path", .Text("src/b.rs")), ("title", .Text("Not real"))])
+        ]))
+    ])
+}
+
+test "the findings of a finished review become the next round's text" {
+    let x = on_page("result_gate", .Nil)?
+    x.app.spec_update_now(.UseFindings)
+    let d = doc(review_val("Running"))?
+    x.app.on_reply(.Review { run: S_REVIEW }, d, "Review", d.root())
+    assert x.app.spec.wrong.contains("still running") && x.app.spec.reason.text.is_empty()
+    x.app.spec_update_now(.UseFindings)
+    let done = doc(review_val("Completed"))?
+    x.app.on_reply(.Review { run: S_REVIEW }, done, "Review", done.root())
+    let text = x.app.spec.reason.text.clone()
+    assert text.contains("[P1] src/a.rs:7 — Wrong total") && !text.contains("Style") && !text.contains("Not real")
+    assert x.app.spec.form is .Some(f) && f.next == .AnotherRound
+}
+
+test "a review that cannot be read says so on the run's page" {
+    let x = on_page("result_gate", .Nil)?
+    x.app.spec_update_now(.UseFindings)
+    x.app.on_failure(.Review { run: S_REVIEW }, "disk")
+    assert x.app.spec.wrong == "The review could not be read: disk" && x.app.spec.asked_review is .None && x.app.notices.is_empty()
+}
+
+test "a run links to its review, once the daemon lists it" {
+    let x = on_page("result_gate", .Nil)?
+    x.app.win_h = 1400.0
+    x.app.fit_spec()
+    let link = page_id().child("body").child("rail-${S_RUN.key()}-${x.app.store.spec_runs[0].stage}").child("about").child("reviewed").child("open")
+    assert x.scene.rect_of(link) is .None
+    let d = doc(review_val("Completed"))?
+    x.app.on_reply(.Review { run: S_REVIEW }, d, "Review", d.root())
+    x.scene.invalidate()
+    x.paint()
+    x.press(link)
+    assert x.app.center == .Review && x.app.review.shown_id() == S_REVIEW
+}
+
+test "discarding the worktree asks first, and not once the run moved on" {
+    let x = on_page("result_gate", .Nil)?
+    x.app.spec_update_now(.After(.DiscardWorktree))
+    x.app.spec_update_now(.Decide(.Approve))
+    assert decisions(x.app) == 0 && x.app.dialog == .Prompt
+    let c = ui.Cmds.new<Msg>()
+    update(mut x.app, .Ask(.Submit), mut c)
+    assert decisions(x.app) == 1
+    let y = on_page("result_gate", .Nil)?
+    y.app.spec_update_now(.After(.DiscardWorktree))
+    y.app.spec_update_now(.Decide(.Approve))
+    y.event(run_val("executing", .Nil, "09"))?
+    update(mut y.app, .Ask(.Submit), mut c)
+    assert decisions(y.app) == 0 && y.app.notices.len() == 1
+}
+
+test "a new connection reads once a run whose first read was lost" {
+    let x = Screen.new()
+    x.event(run_val("spec_gate", .Nil, "05"))?
+    x.app.spec_update_now(.Open(S_RUN))
+    x.app.outbox.clear()
+    x.app.spec_reconnected()
+    let reads: Vec<Req> = [r.clone() for r in x.app.outbox if r is .GetSpecRun { .. }]
+    assert reads.len() == 1
+}
+
+test "a link to a line or a heading of a file opens the file" {
+    let x = on_page("spec_gate", .Nil)?
+    let c = ui.Cmds.new<Msg>()
+    x.app.follow_doc_link(S_HERE, "docs/a%20b.md#why", mut c)
+    x.app.follow_doc_link(S_HERE, "src/lib.rs?plain=1", mut c)
+    let paths: Vec<str> = []
+    for r in x.app.outbox { if r is .ReadFile { path, .. } { paths.push(path.clone()) } }
+    assert paths == ["docs/a b.md", "src/lib.rs"]
+}
+
+test "a run that waits is in the sidebar, and a press opens it" {
+    let x = Screen.new()
+    x.event(run_val("executing", .Nil, "05"))?
+    assert x.app.spec.waiting.is_empty()
+    x.event(run_val("plan_gate", .Nil, "06"))?
+    x.scene.invalidate()
+    x.paint()
+    assert x.app.spec.waiting.len() == 1
+    x.app.spec_update_now(.Runs)
+    x.scene.invalidate()
+    x.paint()
+    assert x.app.spec.lines == [.Head(.Waiting, 1), .Run(0)]
+    let r = x.scene.rect_of(page_id().child("runs")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    x.input(.Down { x: r.x + 60.0, y: r.y + SPEC_HEAD_H + 20.0 })
+    x.input(.Up { x: r.x + 60.0, y: r.y + SPEC_HEAD_H + 20.0 })
+    assert x.app.spec.run == .Some(S_RUN) && x.app.center == .Spec
+}
+
+// ---- The form
+
+priv fn launching(draft: bool) -> App {
+    let s = opened(.None)
+    s.store.workspaces[0].path = "/dev/atlas"
+    let c = ui.Cmds.new<Msg>()
+    s.ask_spec(draft, mut c)
+    s.outbox.clear()
+    s
+}
+
+test "the form starts a run once, and keeps what was typed when it is refused" {
+    let s = launching(false)
+    tell(mut s, .Submit)
+    assert s.outbox.is_empty() && !s.ask.error.is_empty()
+    s.ask.area.set("docs/a.md")
+    s.launch_update(.Rounds(2))
+    tell(mut s, .Submit)
+    tell(mut s, .Submit)
+    let asks: Vec<Req> = [r.clone() for r in s.outbox if r is .StartSpecRun(_)]
+    assert asks.len() == 1
+    assert asks[0] is .StartSpecRun(x) && x.source == SpecSource.File("/dev/atlas/docs/a.md") && x.options.rounds == 2 && x.draft is .None && x.coder.effort == .Some("medium") && x.planner.effort == .Some("high")
+    s.on_failure(asks[0].clone(), "spec file /dev/atlas/docs/a.md")
+    assert s.dialog == .RunSpec && s.ask.error == "There is no file to read at /dev/atlas/docs/a.md" && s.ask.area.text == "docs/a.md"
+}
+
+test "a document has no coder and works in no worktree" {
+    let s = launching(true)
+    s.launch_update(.Form(.Adr))
+    s.ask.area.set("Where the cache lives")
+    let .Ok(ask) = s.launch_request() else { assert false; return }
+    assert ask.draft == .Some(.Adr) && ask.options.place == Placement.Checkout
+}
+
+test "a run from an issue shows its page, since its drafter starts later" {
+    let s = launching(false)
+    s.ask.area.set("#12")
+    tell(mut s, .Submit)
+    let d = doc(run_val("drafting", .Nil, "05"))?
+    s.on_event(d, "SpecRunUpdated", d.root())
+    let ask = s.outbox[0].clone()
+    let answer = doc(.Map([("spec_run_id", .Ident(S_RUN)), ("session_id", .Nil)]))?
+    s.on_reply(move ask, answer, "SpecRunStarted", answer.root())
+    assert s.dialog == .None && s.center == .Spec && s.spec.run == .Some(S_RUN)
+}
+
+test "a checkout is needed first" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    s.ask_spec(false, mut c)
+    assert s.dialog == .None && s.notices.len() == 1
+}
+
+test "a press on a link in the document opens it, wherever the page is scrolled" {
+    let x = on_page("spec_gate", .Nil)?
+    // Low enough that the document scrolls.
+    x.app.win_h = 330.0
+    x.app.fit_spec()
+    x.app.spec_update_now(.Scroll(60.0))
+    x.scene.invalidate()
+    x.paint()
+    assert x.app.spec.top == 60.0
+    let r = x.scene.rect_of(page_id().child("body").child("main").child("reading").child("doc")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let at: Option<(f32, f32)> = .None
+    for row in 0..60u64 {
+        for col in 0..80u64 {
+            let (px, py) = (col.to_f32() * 8.0, row.to_f32() * 6.0)
+            if at is .None && py > 60.0 && x.app.spec.doc.link_at(px, py) is .Some(_) { at = .Some((px, py)) }
+        }
+    }
+    let .Some((px, py)) = at else { assert false; return }
+    x.app.errands.clear()
+    x.input(.Down { x: r.x + px, y: r.y + py - 60.0 })
+    let opened_web = false
+    for e in x.app.errands { if e is .Browse(url) && url == "https://example.com" { opened_web = true } }
+    assert opened_web
+}

@@ -1,0 +1,484 @@
+namespace forge
+
+pub const CODE_TAB_CELLS: u64 = 4
+const CODE_UNDO_STEPS: u64 = 2000
+const CODE_UNDO_BYTES: u64 = 16_777_216
+
+/// A place in a buffer: a line and a byte offset in it, always on a grapheme edge.
+@derive(Copy, Eq, Show)
+pub struct CodePos { pub line: u64 = 0, pub col: u64 = 0 }
+
+pub fn CodePos.before(a: CodePos, b: CodePos) -> bool { a.line < b.line || (a.line == b.line && a.col < b.col) }
+
+pub struct CodeLine {
+    pub text: str
+    pub spans: Vec<syntax.Span> = []
+    after: CodeLex
+    pub folded: bool = false
+    /// Follows the line through edits: git is only asked again once the text is saved.
+    pub mark: LineMark = .None
+}
+
+/// `text`, whose breaks are '\n', in place of `from..to`.
+pub struct CodeCut { pub from: CodePos, pub to: CodePos, pub text: str }
+
+/// Where a cut's text is once every cut of its step is made.
+@derive(Copy, Eq, Show)
+pub struct CodeSpan { pub from: CodePos, pub to: CodePos }
+
+/// One place an undo step touched; `at` counts in the text before the whole step.
+struct CodePiece { at: CodePos, removed: str, inserted: str }
+
+/// One undo step. `id` names the text it produced, so a saved state is recognised after undo.
+struct CodeChange { id: u64, pieces: Vec<CodePiece>, before: CodeCursors, after: CodeCursors }
+
+/// Lines `first..now` stand where `first..was` did.
+@derive(Copy, Eq, Show)
+pub struct CodeTouched { pub first: u64, pub was: u64, pub now: u64 }
+
+/// This change and the `next` one as a single change.
+priv fn CodeTouched.then(a: CodeTouched, next: CodeTouched) -> CodeTouched {
+    let end = std.num.max(a.now, next.was)
+    CodeTouched { first: std.num.min(a.first, next.first), was: end + a.was - a.now, now: end + next.now - next.was }
+}
+
+@derive(Copy, Eq)
+pub enum CodeTyping { None, Insert, Erase }
+
+/// An editable text: its lines without their breaks, coloured, with a caret and undo.
+pub struct TextBuf {
+    pub rows: Vec<CodeLine> = []
+    /// "\r\n" only when every break in the file is one; a stray '\r' stays in its line.
+    pub eol: str = "\n"
+    /// What Tab types.
+    pub indent: str = "    "
+    pub lex: CodeLex
+    pub words: CodeWords = CodeWords {}
+    pub caret: CodePos = CodePos {}
+    /// The selection's fixed end; equal to `caret` when nothing is selected.
+    pub anchor: CodePos = CodePos {}
+    /// The column Up and Down aim for, in cells.
+    pub goal: Option<u64> = .None
+    /// The other carets, in the order of the text; none touches another or the main one.
+    pub others: Vec<CodeCursor> = []
+    /// Moves when a line's indentation or the number of lines does, which is all that folds read.
+    pub shape: u64 = 0
+    /// The lines that changed since find last read them.
+    pub touched: Option<CodeTouched> = .None
+    undo: Vec<CodeChange> = []
+    redo: Vec<CodeChange> = []
+    undo_bytes: u64 = 0
+    pub typing: CodeTyping = .None
+    next_id: u64 = 1
+    base_id: u64 = 0
+    pub saved_id: u64 = 0
+}
+
+pub fn TextBuf.new(text: str, lex: CodeLex) -> TextBuf {
+    let b = TextBuf { lex }
+    b.eol = code_break(text)
+    let parts = code_lines(text)
+    b.rows = Vec.with_capacity(parts.len())
+    for part in move parts { b.rows.push(CodeLine { text: move part, after: lex }) }
+    b.indent = code_indent(b.rows)
+    b.relex(0, b.rows.len())
+    b
+}
+
+priv fn code_break(text: str) -> str {
+    let raw: [u8] = text
+    let feeds: u64 = 0
+    for i in 0..raw.len {
+        if raw[i] != '\n' { continue }
+        if i == 0 || raw[i - 1] != '\r' { return "\n" }
+        feeds += 1
+    }
+    if feeds > 0 { "\r\n" } else { "\n" }
+}
+
+/// Never empty: a text without a break is one line.
+priv fn code_lines(text: str) -> Vec<str> {
+    let crlf = code_break(text) == "\r\n"
+    let raw: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..raw.len {
+        if raw[i] != '\n' { continue }
+        let line: view str = text[from..if crlf { i - 1 } else { i }]
+        out.push(line.to_owned())
+        from = i + 1
+    }
+    let last: view str = text[from..raw.len]
+    out.push(last.to_owned())
+    out
+}
+
+pub fn code_blank(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    n
+}
+
+priv fn code_indent(rows: Vec<CodeLine>) -> str {
+    for i in 0..std.num.min(rows.len(), 400) {
+        let n = code_blank(rows[i].text)
+        if n == 0 || n == rows[i].text.len() { continue }
+        if rows[i].text.byte(0) == '\t' { return "\t" }
+        if n == 2 || n == 4 || n == 8 {
+            let unit: view str = rows[i].text[0..n]
+            return unit.to_owned()
+        }
+    }
+    "    "
+}
+
+/// Colours lines from `from` until `to`, then on for as long as their starting state keeps moving.
+priv fn TextBuf.relex(mut b: TextBuf, from: u64, to: u64) {
+    let lex = if from == 0 { b.lex } else { b.rows[from - 1].after }
+    for i in from..b.rows.len() {
+        let old = b.rows[i].after
+        let text = std.mem.replace(mut b.rows[i].text, "")
+        lex.line(text, mut b.rows[i].spans)
+        b.rows[i].text = move text
+        b.rows[i].after = lex
+        if i + 1 >= to && lex == old { return }
+    }
+}
+
+pub fn TextBuf.to_str(b: TextBuf) -> str {
+    let size: u64 = 0
+    for r in b.rows { size += r.text.len() + 2 }
+    let out = std.text.with_capacity(size)
+    for i in 0..b.rows.len() {
+        if i > 0 { out.push(b.eol) }
+        out.push(b.rows[i].text)
+    }
+    out
+}
+
+pub fn TextBuf.end(b: TextBuf) -> CodePos {
+    let last = b.rows.len() - 1
+    CodePos { line: last, col: b.rows[last].text.len() }
+}
+
+pub fn TextBuf.clamp(b: TextBuf, p: CodePos) -> CodePos {
+    if p.line >= b.rows.len() { return b.end() }
+    let text: view str = b.rows[p.line].text
+    CodePos { line: p.line, col: ui.edit_snap(text, 0, text.len(), p.col) }
+}
+
+pub fn TextBuf.text_between(b: TextBuf, from: CodePos, to: CodePos) -> str {
+    let out = ""
+    for line in from.line..to.line + 1 {
+        let text: view str = b.rows[line].text
+        let a = if line == from.line { from.col } else { 0 }
+        let z = if line == to.line { to.col } else { text.len() }
+        out.push(text[a..z])
+        if line < to.line { out.push("\n") }
+    }
+    out
+}
+
+/// Moves a place that follows a cut: `was` is where the cut ended, `now` where its text ends.
+pub fn CodePos.carried(p: CodePos, was: CodePos, now: CodePos) -> CodePos {
+    if p.line == was.line { CodePos { line: now.line, col: now.col + p.col - was.col } } else { CodePos { line: p.line + now.line - was.line, col: p.col } }
+}
+
+/// Where `text` ends when it starts at `at`.
+pub fn code_end(at: CodePos, text: str) -> CodePos {
+    let lines: u64 = 0
+    let tail = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            lines += 1
+            tail = text.len() - i - 1
+        }
+    }
+    if lines == 0 { CodePos { line: at.line, col: at.col + text.len() } } else { CodePos { line: at.line + lines, col: tail } }
+}
+
+pub fn code_spans(cuts: Vec<CodeCut>) -> Vec<CodeSpan> {
+    let out: Vec<CodeSpan> = Vec.with_capacity(cuts.len())
+    let was = CodePos {}
+    let now = CodePos {}
+    for c in cuts {
+        let from = c.from.carried(was, now)
+        was = c.to
+        now = code_end(from, c.text)
+        out.push(CodeSpan { from, to: now })
+    }
+    out
+}
+
+/// Cuts whose lines meet, made together: rows `first..=last` become `texts`.
+priv struct CodePatch { first: u64, last: u64, texts: Vec<str>, whole: bool }
+
+priv fn TextBuf.patches(b: TextBuf, cuts: Vec<CodeCut>) -> Vec<CodePatch> {
+    let out: Vec<CodePatch> = []
+    let i: u64 = 0
+    while i < cuts.len() {
+        let first = cuts[i].from
+        let at = CodePos { line: first.line, col: 0 }
+        let text = ""
+        loop {
+            text.push(b.rows[at.line].text[at.col..cuts[i].from.col])
+            text.push(cuts[i].text)
+            at = cuts[i].to
+            i += 1
+            if i == cuts.len() || cuts[i].from.line != at.line { break }
+        }
+        let last: view str = b.rows[at.line].text
+        text.push(last[at.col..last.len()])
+        out.push(CodePatch { first: first.line, last: at.line, texts: text.split("\n"), whole: first.col == 0 })
+    }
+    out
+}
+
+/// A line's mark and fold after its patch: they stay with a line whose text did.
+priv fn CodePatch.kept(p: CodePatch, i: u64, first: CodeLine, last: CodeLine) -> (LineMark, bool) {
+    if i == 0 && p.texts[0] == first.text { return (first.mark, first.folded) }
+    if i + 1 == p.texts.len() && p.texts[i] == last.text { return (last.mark, last.folded) }
+    if i == 0 { (first.mark.edited(), first.folded) } else { (.Added, false) }
+}
+
+priv fn code_same_indent(a: str, b: str) -> bool {
+    let n = code_blank(a)
+    n == code_blank(b) && a[0..n] == b[0..n] && (n == a.len()) == (n == b.len())
+}
+
+/// Makes the cuts, which are in order and do not overlap, and answers where each new text is.
+priv fn TextBuf.splice(mut b: TextBuf, cuts: Vec<CodeCut>) -> Vec<CodeSpan> {
+    let patches = b.patches(cuts)
+    let lines = b.rows.len()
+    let end = patches[patches.len() - 1].last + 1
+    if patches.all({ p => p.first == p.last && p.texts.len() == 1 }) {
+        for p in patches {
+            let line = p.first
+            if b.rows[line].text == p.texts[0] { continue }
+            if !code_same_indent(b.rows[line].text, p.texts[0]) { b.shape += 1 }
+            b.rows[line].text = p.texts[0].clone()
+            b.rows[line].mark = b.rows[line].mark.edited()
+            b.relex(line, line + 1)
+        }
+    } else {
+        b.shape += 1
+        b.reline(patches)
+    }
+    let now = CodeTouched { first: patches[0].first, was: end, now: end + b.rows.len() - lines }
+    b.touched = .Some(match b.touched { .Some(before) => before.then(now), .None => now })
+    code_spans(cuts)
+}
+
+/// Rebuilds the list of lines around the patches in one pass.
+priv fn TextBuf.reline(mut b: TextBuf, patches: Vec<CodePatch>) {
+    let old = std.mem.replace(mut b.rows, Vec.with_capacity(b.rows.len() + patches.len()))
+    let starts: Vec<u64> = []
+    let k: u64 = 0
+    let first: Option<CodeLine> = .None
+    let i: u64 = 0
+    for row in move old {
+        if k == patches.len() || i < patches[k].first { b.rows.push(move row); i += 1; continue }
+        let p = patches[k]
+        if i == p.first { first = .Some(row.clone()) }
+        if i == p.last {
+            starts.push(b.rows.len())
+            if first is .Some(head) {
+                for n in 0..p.texts.len() {
+                    let (mark, folded) = p.kept(n, head, row)
+                    b.rows.push(CodeLine { text: p.texts[n].clone(), after: row.after, folded, mark })
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    for n in 0..patches.len() {
+        let p = patches[n]
+        if p.last + 1 > p.first + p.texts.len() {
+            let above = if p.whole { starts[n].saturating_sub(1) } else { starts[n] }
+            if b.rows[above].mark == .None { b.rows[above].mark = .Deleted }
+        }
+        b.relex(starts[n], starts[n] + p.texts.len())
+    }
+}
+
+/// Names the text as it is now: two equal ids are the same text.
+pub fn TextBuf.id(b: TextBuf) -> u64 {
+    let n = b.undo.len()
+    if n == 0 { b.base_id } else { b.undo[n - 1].id }
+}
+
+pub fn TextBuf.dirty(b: TextBuf) -> bool { b.id() != b.saved_id }
+
+priv fn TextBuf.fresh_id(mut b: TextBuf) -> u64 {
+    let id = b.next_id
+    b.next_id += 1
+    id
+}
+
+/// The one way text changes. Cuts are in order and do not overlap; together they are one undo
+/// step. Answers where each new text is, or nothing when the text stays as it was. The caller then
+/// says where the carets go, with `land`.
+pub fn TextBuf.change(mut b: TextBuf, cuts: Vec<CodeCut>) -> Option<Vec<CodeSpan>> {
+    let pieces: Vec<CodePiece> = []
+    for c in cuts {
+        let removed = b.text_between(c.from, c.to)
+        if removed != c.text { pieces.push(CodePiece { at: c.from, removed: move removed, inserted: c.text.clone() }) }
+    }
+    if pieces.is_empty() { return .None }
+    let before = b.cursors()
+    let spans = b.splice(cuts)
+    b.redo.clear()
+    b.record(move pieces, move before)
+    .Some(move spans)
+}
+
+/// Puts the carets where the step just made leaves them.
+pub fn TextBuf.land(mut b: TextBuf, move to: CodeCursors) {
+    b.set_cursors(move to)
+    let n = b.undo.len()
+    if n > 0 { b.undo[n - 1].after = b.cursors() }
+}
+
+/// Replaces one range and leaves one caret after the new text.
+pub fn TextBuf.replace(mut b: TextBuf, from: CodePos, to: CodePos, raw: str) {
+    match b.change([CodeCut { from, to, text: raw.replace("\r\n", "\n") }]) {
+        .Some(spans) => b.land(CodeCursors.one(spans[0].to))
+        .None => b.place(to, false)
+    }
+}
+
+priv fn code_inline(s: str) -> bool { s.len() > 0 && !s.contains("\n") }
+
+priv fn CodeChange.cuts(x: CodeChange) -> Vec<CodeCut> { [CodeCut { from: p.at, to: code_end(p.at, p.removed), text: p.inserted.clone() } for p in x.pieces] }
+
+priv fn CodeChange.size(x: CodeChange) -> u64 {
+    let n: u64 = 0
+    for p in x.pieces { n += p.removed.len() + p.inserted.len() }
+    n
+}
+
+/// Joins a keystroke to the step before it, so undo takes back a word and not a letter.
+priv fn TextBuf.record(mut b: TextBuf, move pieces: Vec<CodePiece>, move before: CodeCursors) {
+    let kind: CodeTyping = if pieces.all({ p => p.removed.is_empty() && code_inline(p.inserted) }) { .Insert }
+        else if pieces.all({ p => p.inserted.is_empty() && code_inline(p.removed) }) { .Erase } else { .None }
+    let n = b.undo.len()
+    let follows = n > 0 && kind == b.typing && kind != .None && b.undo[n - 1].id != b.saved_id
+    b.typing = kind
+    let id = b.fresh_id()
+    let step = CodeChange { id, pieces: move pieces, before, after: CodeCursors.one(CodePos {}) }
+    b.undo_bytes += step.size()
+    if follows && b.undo[n - 1].takes(step, kind) { b.undo[n - 1].id = id; return }
+    b.undo.push(move step)
+    b.trim_undo()
+}
+
+/// Adds the next keystroke to this step when it goes on where each piece of this one stopped.
+priv fn CodeChange.takes(mut x: CodeChange, next: CodeChange, kind: CodeTyping) -> bool {
+    if x.pieces.len() != next.pieces.len() { return false }
+    if kind == .Insert && x.pieces[0].inserted.ends_with(" ") && !next.pieces[0].inserted.starts_with(" ") { return false }
+    let spans = code_spans(x.cuts())
+    for i in 0..spans.len() {
+        let p = next.pieces[i]
+        let stop = if kind == .Insert { p.at } else { code_end(p.at, p.removed) }
+        if stop != spans[i].to { return false }
+    }
+    for i in 0..spans.len() {
+        if kind == .Insert { x.pieces[i].inserted.push(next.pieces[i].inserted); continue }
+        let gone = next.pieces[i].removed.clone()
+        x.pieces[i].at.col -= gone.len()
+        gone.push(x.pieces[i].removed)
+        x.pieces[i].removed = move gone
+    }
+    true
+}
+
+priv fn TextBuf.trim_undo(mut b: TextBuf) {
+    let gone: u64 = 0
+    while b.undo.len() - gone > 1 && (b.undo.len() - gone > CODE_UNDO_STEPS || b.undo_bytes > CODE_UNDO_BYTES) {
+        b.undo_bytes = b.undo_bytes.saturating_sub(b.undo[gone].size())
+        b.base_id = b.undo[gone].id
+        gone += 1
+    }
+    if gone > 0 { b.undo.drop_front(gone) }
+}
+
+pub fn TextBuf.undo_step(mut b: TextBuf) {
+    let .Some(step) = b.undo.try_pop() else { return }
+    let spans = code_spans(step.cuts())
+    let _ = b.splice([CodeCut { from: spans[i].from, to: spans[i].to, text: step.pieces[i].removed.clone() } for i in 0..spans.len()])
+    b.undo_bytes = b.undo_bytes.saturating_sub(step.size())
+    b.typing = .None
+    b.set_cursors(step.before.clone())
+    b.redo.push(step)
+}
+
+pub fn TextBuf.redo_step(mut b: TextBuf) {
+    let .Some(step) = b.redo.try_pop() else { return }
+    let _ = b.splice(step.cuts())
+    b.undo_bytes += step.size()
+    b.typing = .None
+    b.set_cursors(step.after.clone())
+    b.undo.push(step)
+}
+
+/// Takes `text` from disk as one undo step that touches only the lines that differ, so the caret
+/// and the colours elsewhere stay put. Marks the result as saved.
+pub fn TextBuf.adopt(mut b: TextBuf, text: str) {
+    let lines = code_lines(text)
+    b.eol = code_break(text)
+    let n = b.rows.len()
+    let m = lines.len()
+    let least = std.num.min(n, m)
+    let top: u64 = 0
+    while top + 1 < least && b.rows[top].text == lines[top] { top += 1 }
+    let low: u64 = 0
+    while top + low + 1 < least && b.rows[n - 1 - low].text == lines[m - 1 - low] { low += 1 }
+    let caret = b.caret
+    let fresh = ""
+    for i in top..m - low {
+        if i > top { fresh.push("\n") }
+        fresh.push(lines[i])
+    }
+    let last = n - low - 1
+    b.replace(CodePos { line: top, col: 0 }, CodePos { line: last, col: b.rows[last].text.len() }, fresh)
+    let line = if caret.line > last { caret.line + m - n } else { std.num.min(caret.line, m - low - 1) }
+    b.place(CodePos { line, col: caret.col }, false)
+    b.saved_id = b.id()
+}
+
+/// The grapheme at byte `at`: the byte after it and the cells it fills when it starts at `cell`.
+pub fn code_glyph(text: str, at: u64, cell: u64) -> (u64, u64) {
+    let c = text.byte(at)
+    if c == '\t' { return (at + 1, CODE_TAB_CELLS - cell % CODE_TAB_CELLS) }
+    if c < 128 { return (at + 1, 1) }
+    let next = std.text.next_grapheme(text, at)
+    (next, std.num.max(std.text.str_width_range(text, at, next), 1))
+}
+
+pub fn code_cells_before(text: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let cell: u64 = 0
+    while at < std.num.min(col, text.len()) {
+        let (next, wide) = code_glyph(text, at, cell)
+        at = next
+        cell += wide
+    }
+    cell
+}
+
+/// The grapheme edge nearest to a cell, so a click on a letter's right half lands after it.
+pub fn code_byte_near(text: str, x: f32) -> u64 {
+    let at: u64 = 0
+    let cell: u64 = 0
+    while at < text.len() {
+        let (next, wide) = code_glyph(text, at, cell)
+        if x < cell.to_f32() + wide.to_f32() / 2.0 { return at }
+        at = next
+        cell += wide
+    }
+    at
+}
+
+pub fn code_byte_at(text: str, goal: u64) -> u64 { code_byte_near(text, goal.to_f32()) }
+

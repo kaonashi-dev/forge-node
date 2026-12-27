@@ -1,5 +1,6 @@
 namespace forge
 
+pub const REDUCE_MOTION_KEY: str = "ui.reduce_motion"
 const FOLDS_KEY: str = "ui.sidebar.collapsed"
 const ORDER_KEY: str = "ui.sidebar.workspace_order"
 const HUES_KEY: str = "ui.project_hues"
@@ -8,20 +9,27 @@ const IDLE_PREFIX: str = "idle:"
 const DEFAULT_HUE: u64 = 8
 pub const DIFF_SPLIT_KEY: str = "ui.diff.split"
 pub const DIFF_WRAP_KEY: str = "ui.diff.wrap"
+pub const KEYMAP_KEY: str = "ui.keymap"
 
 /// The interface choices both clients keep in the daemon, parsed.
 pub struct Prefs {
     /// Folded rows: the ids of groups, projects and checkouts.
-    pub folded: Vec<Id> = []
+    folded: Set<Id>
     /// Projects whose idle checkouts are listed.
-    pub idle_open: Vec<Id> = []
-    priv hues: Vec<(str, u64)> = []
-    priv order: Vec<(str, Vec<str>)> = []
+    idle_open: Set<Id>
+    hues: Map<Id, u64>
+    /// The checkouts of each project someone put in order.
+    order: Map<Id, Vec<Id>>
+    pub keys: Keymap
+    pub chrome: Chrome = Chrome {}
+    /// The custom theme on offer: the chosen one, else the last one kept.
+    pub own: Option<CustomTheme> = .None
+    pub swipe: CentreSwipe = .Swipe
 }
 
-pub fn Prefs.new() -> Prefs { Prefs {} }
+pub fn Prefs.new() -> Prefs { Prefs { folded: Set.new(), idle_open: Set.new(), hues: Map.new(), order: Map.new(), keys: Keymap.read("") } }
 
-priv fn App.write_pref(mut s: App, key: str, value: str) {
+pub fn App.write_pref(mut s: App, key: str, value: str) {
     s.store.keep_app_value(key, value)
     if s.link == .Up { s.send(.SetAppState { key: key.clone(), value: value.clone() }) }
 }
@@ -30,93 +38,110 @@ pub fn App.write_switch(mut s: App, key: str, on: bool) { s.write_pref(key, if o
 
 /// Reads what the snapshot brought; anything unreadable counts as nothing chosen.
 pub fn App.read_prefs(mut s: App) {
-    s.prefs = Prefs.new()
+    s.prefs = Prefs { keys: Keymap.read(s.store.app_value(KEYMAP_KEY)), ..Prefs.new() }
     let folds: Vec<str> = (try std.json.decode<Vec<str>>(s.store.app_value(FOLDS_KEY))).ok() ?? []
     for word in folds {
-        if word.starts_with(IDLE_PREFIX) { s.prefs.idle_open.push(Id.parse(word[IDLE_PREFIX.len()..word.len()])) } else { s.prefs.folded.push(Id.parse(word)) }
+        let _ = if word.starts_with(IDLE_PREFIX) { s.prefs.idle_open.insert(Id.parse(word[IDLE_PREFIX.len()..word.len()])) } else { s.prefs.folded.insert(Id.parse(word)) }
     }
     if (try std.json.decode<std.Map<str, u64>>(s.store.app_value(HUES_KEY))).ok() is .Some(map) {
-        for (id, slot) in map.entries() { s.prefs.hues.push((id.clone(), slot)) }
+        for (id, slot) in move map.into_entries() { s.prefs.hues.insert(Id.parse(id), slot) }
     }
     if (try std.json.decode<std.Map<str, Vec<str>>>(s.store.app_value(ORDER_KEY))).ok() is .Some(map) {
-        for (id, list) in map.entries() { s.prefs.order.push((id.clone(), list.clone())) }
+        for (id, list) in move map.into_entries() { s.prefs.order.insert(Id.parse(id), [Id.parse(word) for word in list]) }
     }
     s.read_split_ratio()
-    s.lay_out(s.store.app_value(DIFF_SPLIT_KEY) == "true", s.store.app_value(DIFF_WRAP_KEY) == "true")
+    s.prefs.own = CustomTheme.read(s.store.app_value(CUSTOM_KEY)).ok()
+    s.read_look()
+    s.read_general()
+    s.sessions.read_order(s.store.app_value(TAB_ORDER_KEY))
+    s.git.split = s.store.app_value(DIFF_SPLIT_KEY) == "true"
+    s.git.wrap = s.store.app_value(DIFF_WRAP_KEY) == "true"
+    s.git_fit()
     s.show_theme(s.store.app_value(THEME_KEY))
 }
 
-priv fn App.show_theme(mut s: App, base: str) {
+/// Works out the sizes the preferences give. Called when one of them changes, never while drawing.
+pub fn App.read_look(mut s: App) {
+    s.prefs.chrome = Chrome.of(Density.read(s.store.app_value(DENSITY_KEY)), s.store.app_value(TRIM_KEY) == "true", s.store.app_value(GLASS_KEY) == "true", UI_SIZE.read(s.store.app_value(UI_SIZE.key)))
+    s.read_editor_type()
+    s.read_zoom()
+    s.read_tree()
+}
+
+/// Paints with `base` without keeping it.
+pub fn App.show_theme(mut s: App, base: str) {
     s.theme_base = if base.len() == 0 { DEFAULT_DARK } else { base.clone() }
-    s.theme = theme_for(s.theme_base, s.system_dark)
+    s.theme = theme_for(s.theme_base, s.system.dark)
+    if is_custom(base) && CustomTheme.read(base) is .Ok(own) {
+        s.theme = own.theme()
+        s.prefs.own = .Some(move own)
+    } else if is_custom(base) {
+        s.theme_base = if s.theme.dark { DEFAULT_DARK } else { DEFAULT_LIGHT }
+    }
     s.theme_rev += 1
 }
+
+/// macOS changed its appearance: a theme that matches it is repainted.
+pub fn App.follow_system(mut s: App) { let base = s.theme_base.clone(); s.show_theme(base) }
+
+pub fn App.less_motion(s: App) -> bool { s.system.less_motion || s.store.app_value(REDUCE_MOTION_KEY) == "true" }
 
 /// Paints with `base` and keeps the choice, which the Rust client follows too.
 pub fn App.choose_theme(mut s: App, base: str) {
     s.show_theme(base)
     s.write_pref(THEME_KEY, base)
+    if is_custom(base) { s.write_pref(CUSTOM_KEY, base) }
 }
 
-pub fn App.is_collapsed(s: App, id: Id) -> bool { holds(s.prefs.folded, id) }
+pub fn App.is_collapsed(s: App, id: Id) -> bool { s.prefs.folded.contains(id) }
 
-pub fn App.lists_idle(s: App, project: Id) -> bool { holds(s.prefs.idle_open, project) }
+pub fn App.lists_idle(s: App, project: Id) -> bool { s.prefs.idle_open.contains(project) }
 
-priv fn holds(ids: Vec<Id>, id: Id) -> bool {
-    for x in ids { if x == id { return true } }
-    false
-}
-
-priv fn flip(mut ids: Vec<Id>, id: Id) { if holds(ids, id) { ids.retain { x => x != id } } else { ids.push(id) } }
+priv fn flip(mut ids: Set<Id>, id: Id) { if !ids.remove(id) { let _ = ids.insert(id) } }
 
 pub fn App.toggle_fold(mut s: App, id: Id) { flip(mut s.prefs.folded, id); s.write_folds() }
 
 pub fn App.toggle_idle(mut s: App, project: Id) { flip(mut s.prefs.idle_open, project); s.write_folds() }
 
-pub fn App.unfold(mut s: App, id: Id) { if s.is_collapsed(id) { s.toggle_fold(id) } }
-
 priv fn App.write_folds(mut s: App) {
-    let words: Vec<str> = [id.text() for id in s.prefs.folded]
-    for id in s.prefs.idle_open { words.push("$IDLE_PREFIX${id.text()}") }
+    let words: Vec<str> = []
+    s.prefs.folded.for_each { id => words.push(id.text()) }
+    s.prefs.idle_open.for_each { id => words.push("$IDLE_PREFIX${id.text()}") }
     words.sort()
     s.write_pref(FOLDS_KEY, std.json.encode(words))
 }
 
-pub fn App.hue_of(s: App, project: Id) -> u64 {
-    if s.prefs.hues.len() == 0 { return DEFAULT_HUE }
-    let key = project.text()
-    for i in 0..s.prefs.hues.len() { if s.prefs.hues[i].0 == key { return s.prefs.hues[i].1 } }
-    DEFAULT_HUE
-}
+pub fn App.hue_of(s: App, project: Id) -> u64 { s.prefs.hues.lookup(project) ?? DEFAULT_HUE }
 
-pub fn App.set_hue(mut s: App, project: Id, slot: u64) {
-    let key = project.text()
-    s.prefs.hues.retain { x => x.0 != key }
-    s.prefs.hues.push((move key, slot))
-    let map = std.Map.new<str, u64>()
-    for i in 0..s.prefs.hues.len() { let _ = map.insert(s.prefs.hues[i].0.clone(), s.prefs.hues[i].1) }
+/// Whether someone chose the project's hue, rather than leave it to the theme.
+pub fn App.chose_hue(s: App, project: Id) -> bool { s.prefs.hues.contains(project) }
+
+/// No slot goes back to the theme's own hue.
+pub fn App.set_hue(mut s: App, project: Id, slot: Option<u64>) {
+    if slot is .Some(n) { s.prefs.hues.insert(project, n) } else { let _ = s.prefs.hues.remove(project) }
+    let map = Map.new<str, u64>()
+    s.prefs.hues.for_each { id, n => map.insert(id.text(), n) }
     s.write_pref(HUES_KEY, std.json.encode(map))
 }
 
-/// A project's checkouts as store indexes: the kept order first, then its own checkout, then the
-/// worktrees by name.
-pub fn App.checkouts(s: App, project: Id) -> Vec<u64> {
-    let rest: Vec<u64> = []
-    for main in [true, false] {
-        for i in 0..s.store.workspaces.len() {
-            if s.store.workspaces[i].project == project && s.store.workspaces[i].main == main { rest.push(i) }
-        }
+pub fn App.set_order(mut s: App, project: Id, move ids: Vec<Id>) {
+    s.prefs.order.insert(project, move ids)
+    let map = Map.new<str, Vec<str>>()
+    s.prefs.order.for_each { id, list => map.insert(id.text(), [x.text() for x in list]) }
+    s.write_pref(ORDER_KEY, std.json.encode(map))
+}
+
+/// Puts a project's checkouts, given as store indexes, in the order they are listed: the one someone
+/// chose first, then its own checkout, then the worktrees by name.
+pub fn App.sort_checkouts(s: App, project: Id, mut rows: Vec<u64>) {
+    let place = Map.new<Id, u64>()
+    if s.prefs.order.get_view(project) is .Some(ids) { for i in 0..ids.len() { place.insert(ids[i], i) } }
+    let keyed: Vec<(u64, str, u64)> = []
+    for ix in rows {
+        let w = s.store.workspaces[ix]
+        keyed.push((place.lookup(w.id) ?? (place.len() + (if w.main { 0 } else { 1 })), w.label(), ix))
     }
-    if s.prefs.order.len() == 0 { return rest }
-    let key = project.text()
-    let out: Vec<u64> = []
-    for i in 0..s.prefs.order.len() {
-        if s.prefs.order[i].0 != key { continue }
-        for j in 0..s.prefs.order[i].1.len() {
-            let id = Id.parse(s.prefs.order[i].1[j])
-            if rest.find_index({ x => s.store.workspaces[x].id == id }) is .Some(at) { out.push(rest[at]); let _ = (try rest.remove(at)).ok() }
-        }
-    }
-    for x in rest { out.push(x) }
-    out
+    keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { std.text.cmp(a.1, b.1) } }
+    rows.clear()
+    for (_, _, ix) in move keyed { rows.push(ix) }
 }

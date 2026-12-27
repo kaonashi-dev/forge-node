@@ -1,0 +1,179 @@
+namespace forge
+
+const SOUGHT: Id = Id { hi: 3, lo: 1 }
+
+priv fn a_match(path: str, line: u64, text: str, before: Vec<str>, after: Vec<str>) -> SearchMatch {
+    SearchMatch { path: path.clone(), line, text: text.clone(), before: before.clone(), after: after.clone() }
+}
+
+priv fn seeking(query: str) -> App {
+    let s = App.new()
+    s.link = .Up
+    s.workspace = SOUGHT
+    s.files.tree = FileTree.new(SOUGHT)
+    search_does(mut s, .Show)
+    search_does(mut s, .Query(query.clone()))
+    s
+}
+
+priv fn search_does(mut s: App, move msg: SearchMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.files_update(.Search(move msg), mut c)
+}
+
+/// Answers a content search the way the daemon does.
+priv fn found_reply(mut s: App, query: str, matches: Vec<SearchMatch>, truncated: bool) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(256)
+    w.write_map_len(2)
+    w.write_str("matches")?
+    w.write_array_len(matches.len().to_u32())
+    for m in matches {
+        w.write_map_len(3)
+        w.write_str("path")?
+        w.write_str(m.path)?
+        w.write_str("line")?
+        w.write_uint64(m.line)
+        w.write_str("text")?
+        w.write_str(m.text)?
+    }
+    w.write_str("truncated")?
+    w.write_bool(truncated)
+    let d = msgpack.Doc.decode(w.finish())?
+    s.on_reply(content_ask(query), d, "SearchResults", d.root())
+}
+
+/// Answers a read of `path` with `text`, as the daemon does.
+pub fn file_reply(mut s: App, workspace: Id, path: str, text: str) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(64)
+    w.write_map_len(2)
+    w.write_str("text")?
+    w.write_str(text)?
+    w.write_str("revision")?
+    w.write_str("r1")?
+    let d = msgpack.Doc.decode(w.finish())?
+    s.on_reply(.ReadFile { workspace, path: path.clone() }, d, "FileContents", d.root())
+}
+
+priv fn content_ask(query: str) -> Req { .Search { workspace: SOUGHT, query: query.clone(), kind: "Content", limit: SEARCH_LIMIT } }
+
+priv fn asks(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.outbox { if r is .Search { query, kind, .. } { if kind == "Content" { out.push(query.clone()) } } }
+    out
+}
+
+test "matches are marked whatever their ASCII case and never overlap" {
+    assert hit_spans("Abab ABAB", "ab") == [(0, 2), (2, 4), (5, 7), (7, 9)]
+    assert hit_spans("aaaa", "aaa") == [(0, 3)]
+    assert hit_spans("É é", "é") == [(3, 5)]
+    assert hit_spans("x", "") == []
+}
+
+test "context that overlaps is listed once and a gap starts a new run" {
+    let files = search_files_of([
+        a_match("b.rs", 4, "hit four", ["two", "three"], ["five hit"]), a_match("b.rs", 5, "five hit", ["three", "hit four"], ["six"])
+        a_match("a.rs", 1, "hit", [], []), a_match("b.rs", 20, "hit", ["nineteen"], [])
+    ], "hit")
+    assert [f.path.clone() for f in files] == ["b.rs", "a.rs"]
+    assert files[0].hits == 3
+    assert [x.line for x in files[0].lines] == [2, 3, 4, 5, 6, 19, 20]
+    assert [x.hit for x in files[0].lines] == [false, false, true, true, false, false, true]
+    assert files[0].lines[2].spans == [(0, 3)] && files[0].lines[0].spans.is_empty()
+    let f = FileSearch { files: move files }
+    f.list()
+    assert f.rows[6] == .Gap && f.rows[7] == .Line(0, 5)
+    assert f.tops.len() == f.rows.len() + 1
+}
+
+test "typing asks once it settles, and the same question is not asked twice" {
+    let s = seeking("need")
+    assert asks(s).is_empty()
+    search_does(mut s, .Query("needle "))
+    search_does(mut s, .Settled(1))
+    assert asks(s).is_empty()
+    search_does(mut s, .Settled(2))
+    search_does(mut s, .Settled(2))
+    assert asks(s) == ["needle"]
+    search_does(mut s, .Again)
+    assert asks(s).len() == 2
+    search_does(mut s, .Query("n"))
+    search_does(mut s, .Again)
+    assert asks(s).len() == 2 && s.files.search.load == .Idle
+}
+
+test "an answer to a replaced question is dropped, and one cut short says so" {
+    let s = seeking("one")
+    search_does(mut s, .Settled(1))
+    search_does(mut s, .Query("two"))
+    search_does(mut s, .Settled(2))
+    found_reply(mut s, "one", [a_match("a.rs", 1, "one", [], [])], false)?
+    assert s.files.search.load == .Loading && s.files.search.files.is_empty()
+    found_reply(mut s, "two", [a_match("a.rs", 1, "two", [], []), a_match("a.rs", 9, "two", [], [])], true)?
+    assert s.files.search.summary() == "2 matches in 1 file — stopped at the hit budget"
+    s.files_changed(SOUGHT, "a.rs")
+    assert s.files.search.stale
+}
+
+test "a failed search is said in the search and not as a notice" {
+    let s = seeking("one")
+    search_does(mut s, .Settled(1))
+    s.on_failure(content_ask("one"), "git is missing")
+    assert s.files.search.load == .Failed && s.files.search.error == "git is missing" && s.notices.is_empty()
+}
+
+test "a search in flight is asked again on the next connection and in the next checkout" {
+    let s = seeking("one")
+    search_does(mut s, .Settled(1))
+    s.outbox.clear()
+    s.search_reconnected()
+    assert asks(s) == ["one"]
+    s.outbox.clear()
+    s.set_workspace(Id { hi: 3, lo: 2 })
+    assert asks(s) == ["one"]
+    found_reply(mut s, "one", [a_match("a.rs", 1, "one", [], [])], false)?
+    assert s.files.search.files.is_empty()
+}
+
+test "the arrows walk the matches past folded files and Enter opens the line with its match selected" {
+    let s = seeking("two")
+    search_does(mut s, .Settled(1))
+    found_reply(mut s, "two", [a_match("a.rs", 1, "two", [], []), a_match("b.rs", 2, "// two", [], [])], false)?
+    search_does(mut s, .Fold(0))
+    search_does(mut s, .Step(1))
+    search_does(mut s, .Step(1))
+    search_does(mut s, .Enter)
+    assert s.center == .File && s.files.path == "b.rs"
+    file_reply(mut s, SOUGHT, "b.rs", "one\n// two\n")?
+    assert s.files.buffers[0].text.selected() == "two" && s.files.buffers[0].text.caret.line == 1
+}
+
+test "a match opened in a file that changed since lands inside it" {
+    let s = seeking("two")
+    let c = ui.Cmds.new<Msg>()
+    s.files_update(.OpenHit("a.rs", FindHit { line: 90, from: 10, to: 13 }), mut c)
+    file_reply(mut s, SOUGHT, "a.rs", "one\n")?
+    assert s.files.buffers[0].text.caret == s.files.buffers[0].text.end()
+}
+
+test "recent files are kept per checkout, newest first, and follow a rename" {
+    let s = seeking("")
+    for path in ["a.rs", "b.rs", "a.rs", "a.rs"] { s.files_open(path) }
+    assert s.recent_files() == ["a.rs", "b.rs"]
+    let writes: u64 = 0
+    for r in s.outbox { if r is .SetAppState { key, .. } { if key == "ui.files.recent" { writes += 1 } } }
+    assert writes == 3
+    s.recent_moved(SOUGHT, "b.rs", .Some("src/b.rs"))
+    s.recent_moved(SOUGHT, "a.rs", .None)
+    assert s.store.app_value("ui.files.recent") == "{\"${SOUGHT.text()}\":[\"src/b.rs\"]}"
+    s.git.files = [DiffFile { path: "gone.rs", status: .Deleted }, DiffFile { path: "new.rs", status: .Added }, DiffFile { path: "src/b.rs", status: .Modified }]
+    assert s.recent_files() == ["src/b.rs", "new.rs"]
+    s.workspace = Id { hi: 3, lo: 2 }
+    s.git.files.clear()
+    assert s.recent_files().is_empty()
+}
+
+test "a recent list that cannot be read counts as none" {
+    let s = seeking("")
+    s.store.keep_app_value("ui.files.recent", "[1,")
+    assert s.recent_files().is_empty()
+}

@@ -1,0 +1,125 @@
+namespace forge
+
+/// The most reviews a fix loop runs.
+const LOOP_ROUNDS: u64 = 3
+
+/// A fix loop at work in a checkout, as the daemon last reported it.
+@derive(Copy, Eq, Show)
+pub struct FixLoopState { pub workspace: Id, pub round: u64 = 0, pub findings: u64 = 0 }
+
+@derive(Copy)
+pub enum FixMsg {
+    /// Every standing finding but the nits, to the agent already working here.
+    SendAll
+    /// The same, to an agent started for them.
+    NewAgent
+    AskLoop
+    StartLoop(Id)
+    StopLoop
+}
+
+/// The agent findings go to: the live one of this checkout that worked last. A reviewer is not one.
+pub fn App.fixer(s: App) -> Option<Id> {
+    let best: Option<u64> = .None
+    for i in 0..s.store.sessions.len() {
+        let x = s.store.sessions[i]
+        if x.workspace != s.workspace || x.kind != .Agent || !x.live() || x.background { continue }
+        if s.review.runs.any({ r => r.session == x.id }) { continue }
+        if best is .Some(b) && s.store.sessions[b].last_activity >= x.last_activity { continue }
+        best = .Some(i)
+    }
+    match best { .Some(ix) => .Some(s.store.sessions[ix].id), .None => .None }
+}
+
+pub fn Review.loop_begun(mut r: Review, workspace: Id) { if r.loop_ix(workspace) is .None { r.loops.push(FixLoopState { workspace }) } }
+
+pub fn Review.loop_ix(r: Review, workspace: Id) -> Option<u64> { r.loops.find_index({ x => x.workspace == workspace }) }
+
+/// Marks the chosen finding to be fixed and hands it to the agent at work here.
+pub fn App.fix_chosen(mut s: App, at: u64, ix: u64) {
+    let id = s.review.reports[at].findings[ix].id
+    let (text, _) = findings_prompt(s.review.reports[at].findings, { f => f.id == id }, PROMPT_BUDGET)
+    s.decide(at, ix, .Some(.Fix), "")
+    if s.fixer() is .Some(session) { s.send_once(.Prompt { session, text }) } else { s.notify("Marked to fix. No agent is running in this checkout to send it to.", false) }
+}
+
+pub fn App.fix_update(mut s: App, move msg: FixMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .SendAll => {
+            let .Some(at) = s.review.shown_report() else { return }
+            let .Some(session) = s.fixer() else { s.notify("No running agent in this checkout to send to.", true); return }
+            if s.fix_text(at) is .Some(text) { s.send_once(.Prompt { session, text }) }
+        }
+        .NewAgent => {
+            let .Some(at) = s.review.shown_report() else { return }
+            let .Some(r) = s.reviewer() else { return }
+            if s.fix_text(at) is .Some(prompt) { s.send_once(.NewAgent { workspace: s.workspace, agent: r.agent.clone(), parent: Id.none(), prompt }) }
+        }
+        .AskLoop => {
+            let .Some(at) = s.review.shown_report() else { return }
+            let run = s.review.reports[at].run
+            s.prompt(Prompt {
+                title: "Start a fix loop?"
+                body: "Forge sends ${count_of(s.review.list.fixable, "finding")} to a new writable agent, reviews the change again, and repeats until nothing is found or $LOOP_ROUNDS reviews ran. The agent edits this checkout; Forge never commits or pushes."
+                go: "Start fix loop", act: .StartFixLoop(run)
+            }, mut c)
+        }
+        .StartLoop(run) => {
+            let .Some(r) = s.reviewer() else { return }
+            s.send_once(.FixLoop { run, rounds: LOOP_ROUNDS, provider: r.agent.provider.clone(), profile: r.agent.profile })
+        }
+        .StopLoop => s.send(.StopFixLoop { workspace: s.workspace })
+    }
+}
+
+/// The prompt with every finding to fix, saying aloud which did not fit.
+priv fn App.fix_text(mut s: App, at: u64) -> Option<str> {
+    let (text, left) = findings_prompt(s.review.reports[at].findings, { f => f.to_fix() }, PROMPT_BUDGET)
+    if text.is_empty() { s.notify(no_prompt_reason(left), true); return .None }
+    if left > 0 { s.notify(left_out_words(left), false) }
+    .Some(text)
+}
+
+/// `FixLoopUpdated`.
+pub fn App.review_loop_moved(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let x = FixLoopState { workspace: get_id(d, body, "workspace_id"), round: get_u64(d, body, "iteration"), findings: get_u64(d, body, "findings") }
+    let known = s.review.loop_ix(x.workspace)
+    if !get_bool(d, body, "done") {
+        match known { .Some(ix) => s.review.loops[ix] = x, .None => s.review.loops.push(x) }
+        return
+    }
+    s.review.loops.retain { l => l.workspace != x.workspace }
+    let why = get_str(d, body, "error")
+    if why == "cancelled" { s.notify("The fix loop was stopped", false) } else if why.is_empty() { s.notify_about("The fix loop finished", "${count_of(x.findings, "finding")} left after ${count_of(x.round, "review")}", false) } else { s.notify_about("The fix loop stopped", why, true) }
+}
+
+const FIX_BAR_PAD: ui.Insets = ui.Insets { left: DETAIL_PAD, right: DETAIL_PAD, top: SPACE_3, bottom: SPACE_3 }
+
+/// The loop at work in this checkout and its stop. It reviews again and again, so it is also shown
+/// while such a review runs.
+pub fn App.draw_loop_bar(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let l = s.review.loops[ix]
+    v.row("fixes", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_3, pad: FIX_BAR_PAD, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
+        let words = if l.round == 0 { "Fix loop running" } else { "Fix loop running · review ${l.round} of $LOOP_ROUNDS · ${count_of(l.findings, "finding")}" }
+        v.text("t", words, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.info.text)))
+        v.space()
+        kit_button(mut v, "stop", "Stop the loop", .Outline, .Small, true, t, .Review(.Fix(.StopLoop)))
+    }
+}
+
+pub fn App.draw_fix_bar(s: App, mut v: ui.View<Msg>) {
+    if s.review.lane != .Changes { return }
+    if s.review.loop_ix(s.workspace) is .Some(ix) { s.draw_loop_bar(mut v, ix); return }
+    let t: view Theme = s.theme
+    let n = s.review.list.fixable
+    let able = s.reviewer() is .Some(_)
+    v.row("fixes", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_3, pad: FIX_BAR_PAD, style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
+        v.text("t", if n == 0 { "Nothing to hand to an agent" } else { "${count_of(n, "finding")} to fix" }, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.muted)))
+        v.space()
+        kit_button(mut v, "ask", "Ask an agent…", .Muted, .Small, able, t, .Review(.More(.Chat)))
+        kit_button(mut v, "send", "Send all", .Outline, .Small, n > 0 && s.fixer() is .Some(_), t, .Review(.Fix(.SendAll)))
+        kit_button(mut v, "new", "Fix with a new agent", .Outline, .Small, n > 0 && able, t, .Review(.Fix(.NewAgent)))
+        kit_button(mut v, "loop", "Fix loop…", .Outline, .Small, n > 0 && able, t, .Review(.Fix(.AskLoop)))
+    }
+}

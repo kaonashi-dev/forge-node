@@ -1,0 +1,56 @@
+namespace forge
+
+priv fn autosaving() -> App {
+    let s = editing("a.rs", "one\n")
+    s.link = .Up
+    s.store.keep_app_value(AUTOSAVE_KEY, "true")
+    s
+}
+
+priv fn pass(mut s: App, waits: Vec<Msg>) { for m in waits { if m is .Files(.Autosave { workspace, path, text }) { does(mut s, .Autosave { workspace, path: path.clone(), text }) } } }
+
+test "a pause after the last change saves, and an earlier pause does not" {
+    let s = autosaving()
+    let first = later(mut s, .Type("x"))
+    let second = later(mut s, .Type("y"))
+    assert later(mut s, .Lines { by: 1, extend: false }).is_empty()
+    pass(mut s, first)
+    assert s.outbox.is_empty()
+    pass(mut s, second)
+    assert s.outbox.len() == 1 && s.outbox[0] is .WriteFile { text, revision, .. } && text == "xyone\n" && revision == "r1"
+}
+
+test "it is off until it is chosen" {
+    let s = autosaving()
+    s.store.keep_app_value(AUTOSAVE_KEY, "false")
+    assert later(mut s, .Type("x")).is_empty()
+}
+
+test "it never saves over a file the disk changed, and waits for a person after a refusal" {
+    let s = autosaving()
+    let wait = later(mut s, .Type("x"))
+    s.files.buffers[0].disk_read(disk("two\n", "r2"))
+    pass(mut s, wait)
+    assert s.outbox.is_empty()
+    let t = autosaving()
+    let next = later(mut t, .Type("x"))
+    t.files.buffers[0].refused = "changed on disk"
+    pass(mut t, next)
+    assert t.outbox.is_empty()
+    does(mut t, .Save)
+    assert t.outbox.len() == 1
+}
+
+test "a file left behind is saved too, and one with no connection waits" {
+    let s = autosaving()
+    let wait = later(mut s, .Type("x"))
+    s.files_open("b.rs")
+    s.outbox.clear()
+    s.link = .Down
+    let c = ui.Cmds.new<Msg>()
+    if wait[0] is .Files(.Autosave { workspace, path, text }) { s.autosave(workspace, path, text, mut c) }
+    assert s.outbox.is_empty() && c.len() == 1
+    s.link = .Up
+    pass(mut s, wait)
+    assert s.outbox.len() == 1
+}

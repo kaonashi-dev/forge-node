@@ -1,0 +1,279 @@
+namespace forge
+
+pub const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+const SHELL: Id = Id { hi: 7, lo: 21 }
+
+/// A window over one project with one attached shell, driven by real input events.
+pub struct Screen { app: App, scene: ui.Scene<Msg> }
+
+priv fn on(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    c
+}
+
+pub fn Screen.new() -> Screen {
+    let s = App.new()
+    s.win_w = WIN_W
+    s.win_h = WIN_H
+    s.link = .Up
+    let project = Id { hi: 7, lo: 1 }
+    let workspace = Id { hi: 7, lo: 11 }
+    s.store.projects.push(Project { id: project, name: "atlas" })
+    s.store.workspaces.push(Workspace { id: workspace, project, branch: "main" })
+    s.store.sessions.push(Session { id: SHELL, workspace, terminal: Id { hi: 7, lo: 31 }, user_title: "tests" })
+    s.fit_terminal()
+    s.open_session(SHELL)
+    s.fixture_attach(.Log)
+    let x = Screen { app: move s, scene: ui.Scene.new<Msg>(WIN_W, WIN_H) }
+    // Nothing here moves the clock, so an overlay would stay at the start of its fade.
+    x.scene.prefer(.Instant)
+    x.paint()
+    x
+}
+
+pub fn Screen.paint(mut x: Screen) {
+    let sh = ui.Window.headless(.Dark)
+    let _ = x.scene.step_with(x.app, mut sh, ui.OutlineText {}, draw)
+}
+
+pub fn Screen.input(mut x: Screen, ev: ui.Input) {
+    x.scene.input_with(mut x.app, ev, draw, on)
+    x.paint()
+}
+
+pub fn Screen.sent_text(x: Screen) -> str {
+    let out = ""
+    for i in 0..x.app.outbox.len() {
+        if x.app.outbox[i] is .Input { bytes, .. } { out.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    out
+}
+
+test "a session takes the keyboard without a click" {
+    let x = Screen.new()
+    assert x.app.owes_focus()
+    x.input(.Focus { id: pane_node(false) })
+    assert x.scene.focused() == pane_node(false)
+    x.input(.Commit { text: "ls" })
+    x.input(.Key { key: .Enter })
+    x.input(.Key { key: .Space })
+    assert x.sent_text() == "ls\r "
+}
+
+test "app chords win over the terminal" {
+    let x = Screen.new()
+    x.input(.Focus { id: pane_node(false) })
+    x.input(.Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } })
+    assert !x.app.sidebar
+    assert x.sent_text() == ""
+}
+
+test "a click on another rail shows it" {
+    let x = Screen.new()
+    let at_x = SIDEBAR_LEFT + RAIL_W / 2.0
+    let at_y = SIDEBAR_VIEWS_Y + ROW_H / 2.0
+    x.input(.Down { x: at_x, y: at_y })
+    x.input(.Up { x: at_x, y: at_y })
+    assert x.app.rail == .Files
+}
+
+test "dragging over the terminal selects its text" {
+    let x = Screen.new()
+    let left = SIDEBAR_W + 12.0
+    let top = TITLE_H
+    x.input(.Down { x: left + 1.0, y: top + 4.0 })
+    x.input(.Move { x: left + x.app.term.cell_w * 6.0 + 1.0, y: top + 4.0 })
+    x.input(.Up { x: left + x.app.term.cell_w * 6.0 + 1.0, y: top + 4.0 })
+    assert x.app.selected_text().len() == 6
+}
+
+test "closing a live session ends it before asking to close it" {
+    let x = Screen.new()
+    x.app.store.sessions[0].state = .Running
+    x.app.close_session(SHELL)
+    assert x.app.outbox[x.app.outbox.len() - 1] is .Kill { .. }
+    x.app.store.sessions[0].state = .Exited
+    x.app.close_ended()
+    assert x.app.outbox[x.app.outbox.len() - 1] is .Close { .. }
+}
+
+test "the plus opens a menu whose row opens its dialog" {
+    let x = Screen.new()
+    let at_x = SIDEBAR_W - SIDEBAR_RIGHT - MINI / 2.0
+    let at_y = SIDEBAR_LIST_Y + CONTROL / 2.0
+    x.input(.Down { x: at_x, y: at_y })
+    x.input(.Up { x: at_x, y: at_y })
+    assert x.app.menu is .Some(_)
+    let .Some(m) = x.app.menu else { return }
+    x.input(.Down { x: m.x + 40.0, y: m.y + 16.0 })
+    x.input(.Up { x: m.x + 40.0, y: m.y + 16.0 })
+    assert x.app.menu is .None && x.app.dialog == .AddProject
+}
+
+test "escape closes a menu instead of reaching the terminal" {
+    let x = Screen.new()
+    let at_x = SIDEBAR_W - SIDEBAR_RIGHT - MINI / 2.0
+    let at_y = SIDEBAR_LIST_Y + CONTROL / 2.0
+    x.input(.Focus { id: pane_node(false) })
+    x.input(.Down { x: at_x, y: at_y })
+    x.input(.Up { x: at_x, y: at_y })
+    assert x.app.menu is .Some(_)
+    x.input(.Key { key: .Escape })
+    assert x.app.menu is .None && x.sent_text() == ""
+}
+
+test "the divider follows the pointer past its own width" {
+    let x = Screen.new()
+    let beside = Id { hi: 7, lo: 22 }
+    x.app.store.sessions.push(Session { id: beside, workspace: x.app.workspace, terminal: Id { hi: 7, lo: 32 } })
+    x.app.split_pane()
+    x.app.split_ready(beside)
+    x.scene.invalidate()
+    x.paint()
+    let at = SIDEBAR_W + x.app.pane_w(false) + 2.0
+    x.input(.Down { x: at, y: 300.0 })
+    assert x.app.split.dragging
+    x.input(.Move { x: at - 100.0, y: 300.0 })
+    x.input(.Up { x: at - 100.0, y: 300.0 })
+    assert x.app.split.ratio < 0.4 && !x.app.split.dragging
+    x.input(.Down { x: SIDEBAR_W + 60.0, y: 300.0 })
+    x.input(.Up { x: SIDEBAR_W + 60.0, y: 300.0 })
+    assert !x.app.split.right && x.app.session == SHELL
+}
+
+test "dragging the sidebar's edge resizes it between its limits" {
+    let x = Screen.new()
+    let cols = x.app.term.cols
+    let at = SIDEBAR_W - SIDEBAR_GRIP_W / 2.0
+    x.input(.Move { x: at, y: 300.0 })
+    assert x.app.side_hover
+    x.input(.Down { x: at, y: 300.0 })
+    x.input(.Move { x: at + 80.0, y: 300.0 })
+    assert x.app.side_w == SIDEBAR_W + 80.0 && x.app.term.cols < cols
+    x.input(.Move { x: 1000.0, y: 300.0 })
+    assert x.app.side_w == SIDEBAR_MAX_W
+    x.input(.Move { x: 40.0, y: 300.0 })
+    x.input(.Up { x: 40.0, y: 300.0 })
+    assert x.app.side_w == SIDEBAR_MIN_W && x.app.side_grab is .None
+    x.input(.Move { x: 400.0, y: 300.0 })
+    assert x.app.side_w == SIDEBAR_MIN_W && !x.app.side_hover
+}
+
+test "⌘W asks before it ends a running session" {
+    let x = Screen.new()
+    x.app.store.sessions[0].state = .Running
+    let chord = ui.Input.Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }
+    let before = x.app.outbox.len()
+    x.input(chord)
+    assert x.app.dialog == .Prompt && x.app.outbox.len() == before
+    x.app.ask_update(.Submit, mut ui.Cmds.new<Msg>())
+    assert x.app.dialog == .None && x.app.outbox[before] is .Kill { .. }
+}
+
+test "⌘W over a view leaves the session behind it alone" {
+    let x = Screen.new()
+    x.app.center = .Transcript
+    let before = x.app.outbox.len()
+    x.input(.Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } })
+    assert x.app.center == .Session && x.app.dialog == .None && x.app.outbox.len() == before
+}
+
+test "only a change of rail turns the sidebar's page" {
+    let x = Screen.new()
+    let c = ui.Cmds.new<Msg>()
+    update(mut x.app, .Show(.Git), mut c)
+    assert x.app.turns == 1 && x.app.turned_from == .Projects
+    update(mut x.app, .Show(.Git), mut c)
+    assert x.app.turns == 1
+    update(mut x.app, .Show(.Files), mut c)
+    assert x.app.turns == 2 && x.app.turned_from == .Git
+}
+
+const BESIDE: Id = Id { hi: 7, lo: 22 }
+
+/// A split whose right pane has the keyboard.
+priv fn split_screen() -> Screen {
+    let x = Screen.new()
+    x.app.store.sessions[0].state = .Running
+    x.app.store.sessions.push(Session { id: BESIDE, workspace: x.app.workspace, state: .Running, terminal: Id { hi: 7, lo: 32 } })
+    x.app.split_pane()
+    x.app.split_ready(BESIDE)
+    x.app.outbox.clear()
+    x
+}
+
+test "a checkout without sessions keeps the view on screen while others change" {
+    let x = Screen.new()
+    let empty = Id { hi: 7, lo: 12 }
+    x.app.store.workspaces.push(Workspace { id: empty, project: Id { hi: 7, lo: 1 }, branch: "next" })
+    x.app.open_workspace(empty)
+    for view in [Center.Diff, .Pull, .Transcript, .Search, .File] {
+        x.app.center = view
+        x.app.settle()
+        assert x.app.center == view
+    }
+}
+
+test "both panes come back after the connection dropped" {
+    let x = split_screen()
+    assert x.app.split.right && x.app.session == BESIDE
+    x.app.link_lost("gone")
+    assert x.app.outbox.is_empty()
+    x.app.link = .Up
+    x.app.settle()
+    assert x.app.term.id == Id { hi: 7, lo: 32 } && x.app.split.other.id == Id { hi: 7, lo: 31 }
+    assert x.app.split.right && x.app.outbox.count({ r => r is .Attach { .. } }) == 2
+}
+
+test "a session restarted beside the keyboard shows its new terminal" {
+    let x = split_screen()
+    x.app.store.sessions[0].terminal = Id { hi: 7, lo: 41 }
+    x.app.settle()
+    assert x.app.split.other.id == Id { hi: 7, lo: 41 } && x.app.session == BESIDE
+}
+
+test "scrolling the other pane leaves the keyboard's cursor and link alone" {
+    let x = split_screen()
+    x.app.term.focused = true
+    x.app.term.pointer = .Some(Spot { line: 1, col: 1 })
+    x.tell(.OtherTerm(.Scroll(2.0)))
+    assert x.app.term.focused && x.app.term.pointer is .Some(_) && x.app.split.right
+    x.tell(.FocusOther)
+    assert !x.app.split.other.focused
+}
+
+test "what was asked of a lost connection is not waited for" {
+    let x = Screen.new()
+    x.app.store.sessions[0].state = .Running
+    x.app.split_pane()
+    x.app.close_session(SHELL)
+    x.app.link_lost("gone")
+    x.app.store.sessions[0].state = .Exited
+    x.app.close_ended()
+    assert x.app.outbox.is_empty() && x.app.split.asked.is_none()
+}
+
+test "a session whose end was refused is not closed when it ends later" {
+    let x = Screen.new()
+    x.app.store.sessions[0].state = .Running
+    x.app.close_session(SHELL)
+    x.app.on_failure(.Kill { session: SHELL }, "no")
+    x.app.store.sessions[0].state = .Exited
+    x.app.outbox.clear()
+    x.app.close_ended()
+    assert x.app.outbox.is_empty()
+}
+
+test "a menu goes with the session it is about" {
+    let x = Screen.new()
+    x.app.open_menu_act("session")
+    assert x.app.bar_msg("about") is .Nop
+    let w = msgpack.Writer.with_capacity(64)
+    w.write_map_len(1)
+    w.write_str("session_id")?
+    w.write_bin(SHELL.bytes())?
+    let d = msgpack.Doc.new()
+    msgpack.Doc.decode_into(w.finish(), mut d, msgpack.Options.standard())?
+    x.app.on_event(d, "SessionRemoved", d.root())
+    assert x.app.menu is .None && x.app.bar_msg("about") is .Dialog(_)
+}

@@ -1,0 +1,122 @@
+namespace forge
+
+const SHARED_PROJECT: Id = Id { hi: 7, lo: 1 }
+const SHARED_MAIN: Id = Id { hi: 7, lo: 2 }
+const SHARED_TREE: Id = Id { hi: 7, lo: 3 }
+
+priv fn share(mut s: App, move m: ShareMsg) { let c = ui.Cmds.new<Msg>(); s.settings_update(.Shares(move m), mut c) }
+
+priv fn shared_app() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.now = 1_798_000_000
+    s.store.projects.push(Project { id: SHARED_PROJECT, name: "atlas", root: "/w/atlas", is_git: true })
+    s.store.workspaces.push(Workspace { id: SHARED_MAIN, project: SHARED_PROJECT, path: "/w/atlas", branch: "main" })
+    s.store.workspaces.push(Workspace { id: SHARED_TREE, project: SHARED_PROJECT, main: false, path: "/t/one", branch: "one" })
+    s.workspace = SHARED_MAIN
+    s
+}
+
+/// What was asked since the last look, and the rules land as the daemon's event would bring them.
+priv fn asked(mut s: App) -> Vec<Req> {
+    let out = std.mem.replace(mut s.outbox, [])
+    for r in out { if r is .SetShares { rules, .. } { s.store.shares = rules.clone(); s.shares_changed() } }
+    s.outbox.clear()
+    out
+}
+
+test "a path is shared once and only from inside the repository" {
+    let s = shared_app()
+    share(mut s, .For(SHARED_PROJECT))
+    let first = asked(mut s)
+    assert first.any({ r => r == .FindShares { project: SHARED_PROJECT } })
+    assert first.any({ r => r == .ShareStates { workspace: SHARED_TREE } })
+    share(mut s, .Path("/.env/"))
+    share(mut s, .Add)
+    let _ = asked(mut s)
+    assert s.store.shares.len() == 1 && s.store.shares[0].path == ".env" && s.store.shares[0].how == .Copy
+    assert s.store.shares[0].created_at.starts_with("2026-") && s.settings.shares.path.is_empty()
+    for (path, why) in [(".env", "That path already has a rule."), ("../secret", "The path must stay inside the repository."), ("a/../../b", "The path must stay inside the repository."), (" ", "Type a path first.")] {
+        share(mut s, .Path(path.clone()))
+        share(mut s, .Add)
+        assert s.settings.shares.path_error == why
+    }
+    assert !asked(mut s).any({ r => r is .SetShares { .. } })
+    s.share_picked("/w/atlas", "/w/atlas-two/.env")
+    assert s.settings.shares.path_error.starts_with("Pick a file inside")
+    s.share_picked("/w/atlas", "/w/atlas/conf/dev.json")
+    assert s.settings.shares.path == "conf/dev.json" && s.settings.shares.path_error.is_empty()
+}
+
+test "linking moves the project's file into the store, and a run rule keeps its command" {
+    let s = shared_app()
+    s.store.shares = [ShareRule { id: Id { hi: 9, lo: 1 }, project: SHARED_PROJECT, path: ".env" }, ShareRule { id: Id { hi: 9, lo: 2 }, project: SHARED_PROJECT, path: "deps", position: 1 }]
+    share(mut s, .For(SHARED_PROJECT))
+    let _ = asked(mut s)
+    share(mut s, .Strategy(Id { hi: 9, lo: 1 }, 0))
+    assert asked(mut s).any({ r => r == .AdoptShare { project: SHARED_PROJECT, path: ".env" } })
+    share(mut s, .Strategy(Id { hi: 9, lo: 1 }, 0))
+    assert asked(mut s).is_empty()
+    share(mut s, .Unfold(Id { hi: 9, lo: 2 }))
+    share(mut s, .Strategy(Id { hi: 9, lo: 2 }, 3))
+    let _ = asked(mut s)
+    share(mut s, .Command(" bun install "))
+    share(mut s, .KeepCommand(Id { hi: 9, lo: 2 }))
+    let _ = asked(mut s)
+    assert s.store.shares[1].how == .Run { command: "bun install", timeout: 600 } && s.settings.shares.command == "bun install"
+    share(mut s, .Move(Id { hi: 9, lo: 2 }, false))
+    let _ = asked(mut s)
+    assert s.share_rules(SHARED_PROJECT)[0].path == "deps"
+    share(mut s, .Move(Id { hi: 9, lo: 2 }, false))
+    assert asked(mut s).is_empty()
+}
+
+test "a rule's badge counts the checkouts that have it and shows the worst of the rest" {
+    let s = shared_app()
+    let rule = Id { hi: 9, lo: 1 }
+    assert s.share_state(rule, SHARED_MAIN) is .None
+    s.settings.shares.states.insert(SHARED_MAIN, [(rule, .Applied)])
+    s.settings.shares.states.insert(SHARED_TREE, [(rule, .Severed)])
+    let (applied, total, worst) = s.share_summary(rule, SHARED_PROJECT)
+    assert applied == 1 && total == 2 && worst == .Some(.Severed)
+}
+
+test "applying waits for its event, and an outcome nobody watches is only said when it failed" {
+    let s = shared_app()
+    share(mut s, .For(SHARED_PROJECT))
+    share(mut s, .Apply(.None))
+    assert s.settings.shares.applying.len() == 2
+    assert s.shares_failed(.ApplyShares { workspace: SHARED_TREE, only: .None }, "a provisioning run is in progress")
+    assert s.settings.shares.applying.len() == 1 && s.settings.shares.error == "a provisioning run is in progress"
+    assert s.shares_failed(.AdoptShare { project: SHARED_PROJECT, path: ".env" }, "already a link") && s.settings.shares.error == "a provisioning run is in progress"
+}
+
+test "sizes, tokens, money and parts read as the Rust client's" {
+    assert share_size(12) == "12 B" && share_size(1536) == "1.5 KB" && share_size(20 * 1024 * 1024) == "20 MB"
+    assert token_count(999) == "999" && token_count(1200) == "1.2k" && token_count(717_785_647) == "717.8M"
+    assert money(785_653_215) == "$$785.65" && money(1_234_560_000) == "$$1,234.56" && money(4) == "$$0.00"
+    assert part_of(1, 1000) == "<1%" && part_of(0, 5) == "0%" && part_of(2, 3) == "67%"
+    assert worked(479_135) == "5d 13h" && worked(15_600) == "4h 20m" && worked(5) == "1m" && worked(0) == "—"
+}
+
+test "quiet days are bars of nothing, and an allowance is paced against its window" {
+    let c = Counted { days: 7, daily: [("2026-12-25", 40), ("2026-12-27", 10)] }
+    let bars = c.bars(epoch_secs(std.bytes.of_str("2026-12-27T09:00:00Z")))
+    assert bars.len() == 7 && bars[0].0 == "2026-12-21" && bars[4].1 == 40 && bars[5].1 == 0 && bars[6].1 == 10
+    let a = Allowance { provider: "claude", profile: Id.none(), window: "5h", used: 60, resets: 10_000 + 9000 }
+    assert a.elapsed(10_000) == .Some(50) && a.pace(10_000) == .Some(.Ahead)
+    a.used = 52
+    assert a.pace(10_000) == .Some(.On)
+    a.window = "burst"
+    assert a.pace(10_000) is .None
+}
+
+test "what was typed about shared files outlives a dropped connection" {
+    let s = shared_app()
+    share(mut s, .For(SHARED_PROJECT))
+    share(mut s, .Path("config/local.toml"))
+    s.outbox.clear()
+    s.settings_reconnected()
+    assert s.settings.shares.path == "config/local.toml" && s.settings.shares.picked == SHARED_PROJECT
+    assert s.outbox.any({ r => r == .FindShares { project: SHARED_PROJECT } })
+}

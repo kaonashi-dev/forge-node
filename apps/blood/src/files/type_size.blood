@@ -1,0 +1,46 @@
+namespace forge
+
+pub const EDITOR_SIZE: Dial = Dial { key: "ui.editor.font_size", least: 900, most: 2400, step: 100, plain: 1300 }
+pub const LINE_HEIGHT: Dial = Dial { key: "ui.editor.line_height", least: 110, most: 220, step: 5, plain: 135 }
+
+/// The editor's type: its points, a row's height and a character's width.
+@derive(Copy, Eq, Show)
+pub struct CodeType {
+    /// The two preferences, in hundredths.
+    pub size: i64 = 1300
+    pub spacing: i64 = 135
+    pub pt: f32 = CODE_PT
+    pub row_h: f32 = CODE_ROW_H
+    pub cell_w: f32 = CODE_CELL_W
+}
+
+/// `zoom` is the window's own, which the editor's size does not follow; a row stays a whole number of
+/// points on the screen.
+priv fn CodeType.of(size: i64, spacing: i64, zoom: f32) -> CodeType {
+    let pt = size.to_f32() / 100.0
+    CodeType { size, spacing, pt: pt / zoom, row_h: (pt * spacing.to_f32() / 100.0).round() / zoom, cell_w: CODE_CELL_W * pt / CODE_PT / zoom }
+}
+
+/// How much wider the gutter is than at the first size, all of it for the line numbers.
+pub fn CodeType.wider(k: CodeType) -> f32 { (NUMBER_W * k.pt / CODE_PT).round() - NUMBER_W }
+
+/// Reads the two preferences, for the window's zoom as it is now.
+pub fn App.read_editor_type(mut s: App) {
+    let next = CodeType.of(EDITOR_SIZE.read(s.store.app_value(EDITOR_SIZE.key)), LINE_HEIGHT.read(s.store.app_value(LINE_HEIGHT.key)), s.prefs.chrome.zoom())
+    let was = s.files.type_size.row_h
+    if next == s.files.type_size { return }
+    s.files.type_size = next
+    // The same line stays at the top.
+    for b in mut s.files.buffers { b.top = b.top / was * next.row_h }
+}
+
+priv fn CodeType.stepped(k: CodeType, up: Option<bool>) -> i64 { match up { .Some(bigger) => EDITOR_SIZE.stepped(k.size, bigger), .None => EDITOR_SIZE.plain } }
+
+pub fn App.can_zoom_editor(s: App, up: Option<bool>) -> bool { s.files.type_size.stepped(up) != s.files.type_size.size }
+
+/// One point bigger (true) or smaller, or back to the first size.
+pub fn App.zoom_editor(mut s: App, up: Option<bool>) {
+    if !s.can_zoom_editor(up) { return }
+    s.write_pref(EDITOR_SIZE.key, hundredths(s.files.type_size.stepped(up)))
+    s.read_editor_type()
+}

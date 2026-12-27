@@ -21,36 +21,61 @@ scripts/dev blood run                   # connect to the daemon at $FORGE_SOCKET
 scripts/dev blood fixture               # the Rune client's recorded snapshot, no daemon
 ```
 
-It connects to a running daemon and never starts one. For a scratch daemon run
+It connects to the daemon that is running. If there is none, it starts one:
+`$FORGE_DAEMON_BIN`, a `forge-daemon` beside it, one on `$PATH`, or the installed
+app's. It never guesses a checkout's own build, which could migrate the everyday
+database. `--no-daemon` turns starting one off. For a scratch daemon run
 `scripts/dev daemon` and use the `FORGE_SOCKET` it prints.
 
 ## What it lacks
 
-Compared with `apps/ui`: Forge Review, spec runs, project actions, merging and
-reviewing pull requests, the conflict view, rendered previews, go to definition,
-symbol search, agent profiles, custom themes and accents, density and type size,
-rebinding keys, and the Shared files and Stats pages. "Match system" reads the
-system's appearance once, at launch.
+Compared with `apps/ui`:
+
+- **Daemon:** the definition chain and diagnostics reach only `forge-editor`, so go
+  to definition is a text search that always lists what it found.
+- **Editor:** no soft wrap, visible whitespace or fold all.
+- **Previews:** no text selection, no AVIF, and pictures in Markdown show as links.
+- **App:** no updater and no move of data from the old layout.
+- **Platform:** macOS only.
+
+## How it differs
+
+It is written for Blood, not translated from Rust:
+
+- `update` changes state and `draw` reads it. Neither does I/O: a daemon request is
+  queued as a `Req`, anything else outside the window as an `Errand`.
+- A reply is matched against the request that is still wanted, so a late answer
+  never lands on another checkout. A reconnection asks reads again and turns a lost
+  change into an error; nothing is sent twice.
+- Rows are derived when the data changes, and only the visible ones are drawn.
+- A question is a `Prompt` value and a form a `DialogKind`. There is one multi-line
+  field, one list of agents and one keymap, which the menu bar and hints read.
+- `native/forge_mac.m` holds the few things the toolkit does not offer: right click,
+  dropped files, the menu bar, and the system's appearance and motion settings.
 
 ## Layout
 
-| File | Owns |
+Everything under `src/` is one namespace, `forge`.
+
+| Path | Owns |
 |------|------|
-| `main.blood` | arguments, the window loop, fonts, clipboard |
-| `session_loop.blood`, `conn.blood` | the socket, framing, matching replies to requests, reconnect |
-| `proto.blood`, `decode.blood`, `ids.blood` | requests out, MessagePack in |
-| `app.blood` | state, messages, `update`; it never does I/O and queues `Req`s instead |
-| `store.blood`, `model.blood` | projects, checkouts, sessions, providers, pull requests |
-| `grid.blood`, `terminal.blood`, `keys.blood` | the terminal replica, its painting and its input |
-| `shell.blood`, `split.blood`, `sidebar.blood`, `menus.blood` | the frame, split panes, the projects rail, pop-up menus |
-| `widgets.blood`, `metrics.blood`, `glyphs.blood`, `theme.blood` | shared controls, measures, icons, colours |
-| `theme_data.blood`, `glyph_data.blood` | generated from `apps/ui` by `scripts/generate.ts`; do not edit |
-| `prefs.blood` | preferences the daemon stores for every client |
-| `files*.blood` | directory tree, file viewer and editor, find, folding |
-| `git*.blood` | changed files, diff, commit, branch comparison, opening a pull request |
-| `work*.blood` | agent history, pull requests, processes |
-| `dialogs*.blood` | palette, new agent, worktree, project, rename, settings |
-| `fixture.blood`, `bench.blood` | recorded data and measurements |
+| `main`, `app`, `errands` | arguments and the window loop; state and `update`; work outside the window |
+| `store`, `model`, `prefs` | what the daemon said, and the preferences it keeps for every client |
+| `wire/` | the socket, framing, requests out, MessagePack in, starting a daemon |
+| `shell/` | the frame, split panes, sidebar, pop-up menus, menu bar |
+| `look/` | controls, measures, icons, themes, motion, the multi-line field |
+| `terminal/` | the terminal replica, its painting, input, links |
+| `projects/`, `sessions/` | the projects tree; session order and the switcher |
+| `files/` | directory tree, search, editor, previews |
+| `git/` | changes, diff, commit, comparison, conflicts, opening a pull request |
+| `work/` | history, pull requests, processes, project actions |
+| `agents/` | profiles, launching, continuing and handing over sessions |
+| `review/`, `spec/` | Forge Review; spec runs |
+| `settings/`, `dialogs/` | the settings pages and keymap; palette, prompts, forms |
+| `bench/` | recorded data and measurements |
+
+`look/theme_data`, `look/glyph_data` and `files/icon_data` are generated from
+`apps/ui` by `scripts/generate.ts`; do not edit them.
 
 ## Pictures and measurements
 
@@ -64,5 +89,5 @@ target/forge-blood --fixture target/snapshot.msgpack --bench stream \
     --headless-render /dev/null --frames 1000000
 ```
 
-`--bench` takes `stream`, `log`, `echo` or `switch` and reports thread CPU time
+`--bench` takes `stream`, `log`, `echo`, `switch`, `type` or `enter` and reports thread CPU time
 per change, because a headless frame waits for the GPU to read the picture back.

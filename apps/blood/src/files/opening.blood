@@ -1,0 +1,118 @@
+namespace forge
+
+/// Clean buffers past this are dropped, oldest first. An unsaved one never is.
+const FILES_KEPT: u64 = 12
+/// Lines shown above the one a search opens a file at.
+const LAND_ABOVE: u64 = 8
+const CLOSED_KEPT: u64 = 32
+
+/// A closed file, and the line its caret was on, from 1.
+priv struct ClosedFile { workspace: Id, path: str, line: u64 }
+
+/// The code area's node, for keyboard focus.
+pub fn code_node() -> ui.Id {
+    ui.key("root").child("body").child("centre").child("file").child("code")
+}
+
+pub fn App.files_open(mut s: App, path: str) {
+    if s.workspace.is_none() { return }
+    if s.files.tree.workspace != s.workspace { s.files_workspace_changed() }
+    s.center = .File
+    s.stop_looking()
+    s.files.editing.composing = ""
+    s.files.editing.drag = .None
+    s.files.landing = .None
+    s.files.path = path.clone()
+    s.files.workspace = s.workspace
+    s.recent_opened(s.workspace, path)
+    let ix = match s.files.buffer_ix(s.workspace, path) {
+        .Some(ix) => ix
+        .None => {
+            s.drop_clean_buffers()
+            s.files.buffers.push(FileBuffer { workspace: s.workspace, path: path.clone(), text: TextBuf.new("", CodeLex.plain()), folds: Folds {}, disk_marks: s.git_marks(path) })
+            s.files.buffers.len() - 1
+        }
+    }
+    if s.files.buffers[ix].load == .Failed || (s.files.buffers[ix].load == .Picture && !s.files.preview.picture.holds(s.workspace, path)) { s.files.buffers[ix].load = .Loading }
+    s.preview_again()
+    s.fit_preview()
+    s.find_again()
+    s.read_buffer(ix)
+    s.git_wanted()
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// Selects a place in the shown file, at once or when its text arrives. A line number is about the
+/// source, so `source` leaves a rendered preview.
+pub fn App.land_on(mut s: App, to: Option<FindHit>, source: bool) {
+    if to is .None { return }
+    s.files.landing = to
+    if source && s.files.shown_ix() is .Some(ix) && !s.files.buffers[ix].source { s.page_update(ix, .Flip) }
+    s.show_landing()
+}
+
+pub fn App.show_landing(mut s: App) {
+    let .Some(ix) = s.files.shown_ix() else { return }
+    if s.files.buffers[ix].load != .Ready { return }
+    let .Some(to) = std.mem.replace(mut s.files.landing, .None) else { return }
+    let from = s.files.buffers[ix].text.clamp(CodePos { line: to.line, col: to.from })
+    let end = s.files.buffers[ix].text.clamp(CodePos { line: to.line, col: to.to })
+    s.files.buffers[ix].text.select(from, end)
+    s.files.buffers[ix].show_caret()
+    s.files.buffers[ix].top = s.files.buffers[ix].folds.row_of(from.line).saturating_sub(LAND_ABOVE).to_f32() * s.files.type_size.row_h
+    s.keep_in_view(ix)
+}
+
+priv fn App.drop_clean_buffers(mut s: App) {
+    let extra = (s.files.buffers.len() + 1).saturating_sub(FILES_KEPT)
+    s.files.buffers.retain { b =>
+        let keep = extra == 0 || b.unsaved() || b.sent is .Some(_)
+        if !keep { extra -= 1 }
+        keep
+    }
+}
+
+pub fn App.open_at(mut s: App, workspace: Id, path: str, line: Option<u64>) {
+    if s.workspace != workspace { s.open_workspace(workspace) }
+    s.files_open(path)
+    s.land_on(match line { .Some(n) => .Some(FindHit { line: n.saturating_sub(1), from: 0, to: 0 }), .None => .None }, true)
+}
+
+/// Closes the shown file. Unsaved text stays listed, so only a clean file counts as closed.
+pub fn App.close_file(mut s: App) {
+    if s.files.shown_ix() is .Some(ix) && !s.files.buffers[ix].unsaved() && s.files.buffers[ix].sent is .None {
+        let gone = (try s.files.buffers.remove(ix)).ok()
+        if gone is .Some(b) { s.files.closed.push(ClosedFile { workspace: b.workspace, path: b.path.clone(), line: b.text.caret.line + 1 }) }
+        if s.files.closed.len() > CLOSED_KEPT { let _ = (try s.files.closed.remove(0)).ok() }
+    }
+    if s.center == .File {
+        s.center = .Session
+        s.term.want_focus = !s.term.id.is_none()
+    }
+    s.files.path = ""
+    s.list_rows()
+    s.watch_shown()
+}
+
+pub fn App.reopen_file(mut s: App) -> bool {
+    let ix = s.files.closed.len()
+    while ix > 0 && s.files.closed[ix - 1].workspace != s.workspace { ix -= 1 }
+    if ix == 0 { return false }
+    let .Some(x) = (try s.files.closed.remove(ix - 1)).ok() else { return false }
+    s.files_open(x.path)
+    s.land_on(.Some(FindHit { line: x.line.saturating_sub(1), from: 0, to: 0 }), false)
+    true
+}
+
+/// Steps through the checkout's open files; from another view it goes back to one.
+pub fn App.step_file(mut s: App, forward: bool) -> bool {
+    let own: Vec<u64> = [i for i in 0..s.files.buffers.len() if s.files.buffers[i].workspace == s.workspace]
+    let n = own.len()
+    if n == 0 { return false }
+    let shown = if s.center == .File { s.files.shown_ix() } else { Option<u64>.None }
+    let at = if shown is .Some(ix) { own.find_index({ x => x == ix }) ?? 0 } else { if forward { n - 1 } else { 0 } }
+    let next = s.files.buffers[own[if forward { (at + 1) % n } else { (at + n - 1) % n }]].path.clone()
+    s.files_open(next)
+    true
+}

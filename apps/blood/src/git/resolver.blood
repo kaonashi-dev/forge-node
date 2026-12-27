@@ -1,0 +1,32 @@
+namespace forge
+
+/// The agent last picked for conflicts. Both clients keep it.
+const RESOLVE_AGENT_KEY: str = "ui.git.resolve_agent"
+
+/// Who resolves conflicts: the last pick, the default agent, or the only one there is. None when a
+/// person has to say.
+pub fn App.resolver(s: App, choices: Vec<AgentChoice>) -> Option<u64> {
+    if s.kept_agent(choices, RESOLVE_AGENT_KEY) is .Some(ix) { return .Some(ix) }
+    if s.default_ix(choices) is .Some(ix) { return .Some(ix) }
+    if choices.len() == 1 { .Some(0) } else { .None }
+}
+
+pub fn App.resolve_with_agent(mut s: App) {
+    let choices = s.store.prompt_choices()
+    match s.resolver(choices) {
+        .Some(ix) => s.start_resolver(choices[ix].agent)
+        .None => s.git.stopped_error = "No installed agent can be started with a prompt."
+    }
+}
+
+/// Remembers the agent a person picked for conflicts, and starts it on these.
+pub fn App.pick_resolver(mut s: App, agent: AgentRef) {
+    s.write_pref(RESOLVE_AGENT_KEY, agent.key())
+    s.start_resolver(agent)
+}
+
+priv fn App.start_resolver(mut s: App, agent: AgentRef) {
+    let .Some(x) = s.git.stopped else { return }
+    let prompt = conflict_prompt(x)
+    s.send_once(.NewAgent { workspace: s.workspace, agent: agent.clone(), parent: Id.none(), prompt: move prompt })
+}

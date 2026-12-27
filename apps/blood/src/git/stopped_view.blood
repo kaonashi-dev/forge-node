@@ -1,0 +1,248 @@
+namespace forge
+
+const STOP_LINE_H: f32 = 16.0
+/// Conflicted paths the rail's card shows before it scrolls.
+const STOP_ROWS: u64 = 4
+const STOP_ERROR_LINES: f32 = 3.0
+const CONFLICT_BAR_H: f32 = 36.0
+const SIDES_H: f32 = 28.0
+const PROPOSAL_H: f32 = 56.0
+const CELL_PAD: f32 = SPACE_4
+const NOT_LISTED: str = "More unmerged paths than are listed."
+
+// ---- The rail's card
+
+/// How tall the card is, which the list under it needs to know.
+pub fn App.stopped_h(s: App) -> f32 {
+    let g = s.git
+    let .Some(x) = g.stopped else { return if g.stopped_unread.is_empty() { 0.0 } else { STOP_LINE_H * 2.0 } }
+    let h = SPACE_4 * 2.0 + STOP_LINE_H * 2.0 + SPACE_3 + CONTROL_SMALL
+    if !x.paths.is_empty() { h += SPACE_3 + std.num.min(x.paths.len(), STOP_ROWS).to_f32() * ROW_H }
+    if x.truncated { h += SPACE_3 + STOP_LINE_H }
+    if !g.stopped_error.is_empty() { h += SPACE_3 + STOP_LINE_H * STOP_ERROR_LINES }
+    h
+}
+
+/// What git stopped, the paths it left unmerged, and the ways out.
+pub fn App.draw_stopped(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let g = s.git
+    let .Some(x) = g.stopped else {
+        if !g.stopped_unread.is_empty() { v.text_box("unread", g.stopped_unread, .Fill, .Fixed(STOP_LINE_H * 2.0), v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+        return
+    }
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.warning.soft), clip_children: true })
+    v.col("stopped", ui.Box { w: .Fill, h: .Fixed(s.stopped_h()), gap: SPACE_3, pad: ui.Insets.all(SPACE_4), style: st }) { mut v =>
+        let room = s.rail_w() - SPACE_4 * 2.0
+        v.col("what", ui.Box { w: .Fill, h: .Fixed(STOP_LINE_H * 2.0) }) { mut v =>
+            let bold = type_style(TEXT_SMALL, FACE_MEDIUM, t.warning.text)
+            let plain = type_style(TEXT_XSMALL, FACE, t.warning.text)
+            v.text("t", elide(mut v, x.title(), bold.font, room), v.style(bold))
+            v.text("d", elide(mut v, x.detail(), plain.font, room), v.style(plain))
+        }
+        if !x.paths.is_empty() {
+            let tall = std.num.min(x.paths.len(), STOP_ROWS).to_f32() * ROW_H
+            v.scroll("paths", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
+                for i in 0..x.paths.len() { s.unmerged_row(mut v, i, x.paths[i], room) }
+            }
+        }
+        if x.truncated { v.text("more", NOT_LISTED, v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+        s.draw_ways_out(mut v)
+        if !g.stopped_error.is_empty() { v.text_box("error", g.stopped_error, .Fill, .Fixed(STOP_LINE_H * STOP_ERROR_LINES), v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+    }
+}
+
+priv fn App.unmerged_row(s: App, mut v: ui.View<Msg>, ix: u64, x: Unmerged, room: f32) {
+    let t: view Theme = s.theme
+    let on = s.center == .Diff && s.git.page == .Changes && s.git.shown_conflict() == .Some(ix)
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: if on { .Some(t.hover) } else { .None }, hover_bg: .Some(t.hover) })
+    v.row_at("p", ix, ui.Box { w: .Fill, h: .Fixed(ROW_H), align: .Center, gap: SPACE_3, pad: ui.Insets { left: SPACE_2, right: 0.0, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+        let small = type_style(TEXT_XSMALL, FACE, t.muted)
+        let label = unmerged_label(x.code)
+        let taken = v.measure_text(label, small.font) + v.measure_text("Stage", ui.Font.sized(TEXT_SMALL, FACE)) + 20.0 + SPACE_3 * 3.0 + SPACE_2
+        let face = type_style(TEXT_SMALL, FACE, t.text)
+        v.text("n", elide(mut v, base_name(x.path), face.font, room - taken), v.style(face))
+        v.text("l", label, v.style(small))
+        v.space()
+        small_button(mut v, "stage", "Stage", .Ghost, s.git.stepping is .None, t, .Git(.Stopped(.Stage(x.path.clone()))))
+    }
+    v.on_click(.Git(.Stopped(.Show(x.path.clone()))))
+}
+
+priv fn App.draw_ways_out(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let g = s.git
+    let choices = s.store.prompt_choices()
+    let free = g.stepping is .None
+    v.row("ways", ui.Box { w: .Fill, h: .Fixed(CONTROL_SMALL), align: .Center, gap: SPACE_2 }) { mut v =>
+        small_button(mut v, "continue", if g.stepping == .Some(.Continue) { "Continuing…" } else { "Continue" }, .Outline, g.can_continue(), t, .Git(.Stopped(.Continue)))
+        small_button(mut v, "abort", "Abort…", .Ghost, free, t, .Git(.Stopped(.Abort)))
+        if g.stopped is .Some(x) && x.paths.is_empty() { return }
+        v.space()
+        if s.resolver(choices) is .None && !choices.is_empty() {
+            small_button(mut v, "ai", "Resolve with AI…", .Ghost, true, t, .Nop)
+            menu_trigger(mut v, .Resolver)
+            return
+        }
+        small_button(mut v, "ai", "Resolve with AI", .Ghost, !choices.is_empty(), t, .Git(.Stopped(.Resolve)))
+        if choices.len() > 1 {
+            mini_button(mut v, "who", .ChevronDown, t, .Nop)
+            menu_trigger(mut v, .Resolver)
+        }
+    }
+}
+
+/// The agents that can take the conflicts, the one a press of the button would start marked.
+pub fn App.resolver_menu(s: App, mut out: Vec<MenuEntry>) {
+    let choices = s.store.prompt_choices()
+    let now = s.resolver(choices)
+    for i in 0..choices.len() {
+        out.push(.Item {
+            label: choices[i].label.clone(), glyph: .Some(provider_glyph(choices[i].agent.provider)), note: if now == .Some(i) { "Current" } else { "" }
+            danger: false, enabled: true, msg: .Git(.Stopped(.ResolveWith(choices[i].agent.clone())))
+        })
+    }
+}
+
+// ---- The conflict in the centre
+
+/// What the conflict view keeps above its lines or its diff.
+pub fn App.conflict_above_h(s: App) -> f32 {
+    if s.git.shown_conflict() is .None { return 0.0 }
+    CONFLICT_BAR_H + if s.git.conflict.regions.is_empty() { PROPOSAL_H } else { SIDES_H }
+}
+
+/// One conflicted file: its conflicts three ways, or once no marker is left, the resolution that
+/// staging accepts.
+pub fn App.draw_conflict(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let .Some(x) = s.git.stopped else { return }
+    let f = s.git.files[s.git.current]
+    let size = s.size_of(.Changes)
+    let readable = !f.binary && !f.truncated && !f.patch.is_empty()
+    v.col("conflict", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.draw_conflict_bar(mut v, x, ix, readable)
+        if !readable {
+            let same = !f.binary && !f.truncated && x.paths[ix].code != "DD"
+            git_message_page(mut v, "unreadable", if same { "This file is the same as HEAD now. Staging it keeps that side." } else { "There is no patch to read for this path: it is binary, too large, or gone from one side. Resolve it in the editor or a terminal, then stage it." }, t)
+        } else if s.git.conflict.regions.is_empty() {
+            v.col("proposal", ui.Box { w: .Fill, h: .Fixed(PROPOSAL_H), gap: SPACE_1, justify: .Center, pad: ui.Insets.xy(SPACE_5, 0.0), style: v.style(ui.Style { bg: .Some(t.surface) }) }) { mut v =>
+                v.text("t", "Proposed resolution · not staged", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+                let small = type_style(TEXT_XSMALL, FACE, t.muted)
+                v.text("w", elide(mut v, "Read the change below. Staging it is what accepts it, whether you or an agent wrote it.", small.font, size.w - SPACE_5 * 2.0), v.style(small))
+            }
+            s.draw_pane(mut v, s.git.pane, size)
+        } else {
+            s.draw_side_heads(mut v, x)
+            s.draw_regions(mut v, size)
+        }
+    }
+}
+
+priv fn App.draw_conflict_bar(s: App, mut v: ui.View<Msg>, x: Stopped, ix: u64, readable: bool) {
+    let t: view Theme = s.theme
+    let n = s.git.conflict.regions.len()
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(CONFLICT_BAR_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+        if n > 0 { chip(mut v, "state", count_of(n, "conflict"), .Warning, t) } else if readable { chip(mut v, "state", "no markers left", .Neutral, t) }
+        let faint = v.style(type_style(TEXT_XSMALL, FACE, t.subtle))
+        v.text("l", unmerged_label(x.paths[ix].code), faint)
+        if s.centre_w() > 640.0 && x.paths.len() > 1 { v.text("at", "file ${ix + 1} of ${x.paths.len()} in conflict", faint) }
+        v.space()
+        if n > 1 { small_button(mut v, "next", "Next conflict", .Outline, true, t, .Git(.Stopped(.Region(true)))) }
+        small_button(mut v, "open", "Open in editor", .Ghost, true, t, .Files(.Open(x.paths[ix].path.clone())))
+        small_button(mut v, "stage", if s.git.stepping == .Some(.Stage) { "Staging…" } else { "Stage file" }, .Contrast, s.git.stepping is .None, t, .Git(.Stopped(.Stage(x.paths[ix].path.clone()))))
+    }
+}
+
+priv fn side_w(width: f32) -> f32 { ((width - SPACE_5 * 2.0 - SPACE_4 * 2.0) / 3.0).floor() }
+
+priv fn App.draw_side_heads(s: App, mut v: ui.View<Msg>, x: Stopped) {
+    let t: view Theme = s.theme
+    let (ours, theirs) = x.side_names()
+    let names = ["Ours · $ours", "Base", "Theirs · $theirs"]
+    let marks = [t.muted, t.subtle, t.accent.solid]
+    let w = side_w(s.size_of(.Changes).w)
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: .Some(t.surface_hi) })
+    let face = type_style(TEXT_XSMALL, FACE, t.muted)
+    v.row("sides", ui.Box { w: .Fill, h: .Fixed(SIDES_H), align: .Start, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+        for i in 0..3u64 {
+            v.row_at("s", i, ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, gap: SPACE_3, pad: ui.Insets.xy(CELL_PAD, 0.0), style: st }) { mut v =>
+                dot(mut v, "d", marks[i])
+                v.text("t", elide(mut v, names[i], face.font, w - CELL_PAD * 2.0 - DOT - SPACE_3), v.style(face))
+            }
+        }
+    }
+}
+
+priv fn App.draw_regions(s: App, mut v: ui.View<Msg>, size: ui.Size) {
+    let c = s.git.conflict
+    let at = list_at(c.tops, c.scroll, size.h)
+    let ink = DiffInk.of(s.theme)
+    v.col("regions", ui.Box { w: .Fill, h: .Fixed(size.h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in at.first..at.end { s.region_row(mut v, i, side_w(size.w), ink) }
+        }
+        if s.owns_diff_keys() {
+            v.key(.Char { ch: 'j' }, ui.Mods {}, .Git(.Stopped(.Region(true))))
+            v.key(.Char { ch: 'k' }, ui.Mods {}, .Git(.Stopped(.Region(false))))
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Git(.Stopped(.Scrolled(dy))))
+        _ => .Pass
+    } }
+}
+
+priv fn App.region_row(s: App, mut v: ui.View<Msg>, i: u64, w: f32, ink: DiffInk) {
+    let t: view Theme = s.theme
+    let c = s.git.conflict
+    match c.rows[i] {
+        .Head(at) => {
+            let r = c.regions[at.to_u64()]
+            v.row_at("r", i, ui.Box { w: .Fill, h: .Fixed(REGION_HEAD_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+                dot(mut v, "d", t.warning.solid)
+                v.text("t", "Conflict ${at + 1} of ${c.regions.len()}", v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
+                v.text("l", "line ${r.line}", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+            }
+        }
+        .Cut(_) => v.row_at("r", i, ui.Box { w: .Fill, h: .Fixed(REGION_CUT_H), align: .Center, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+            v.text("t", "Part of this conflict is outside the diff. Open it in the editor to read all of it.", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        }
+        .Lines { conflict, nth } => {
+            let r = c.regions[conflict.to_u64()]
+            let ground = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
+            v.row_at("r", i, ui.Box { w: .Fill, h: .Fixed(DIFF_LINE_H), gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+                let cell = ui.Box { w: .Fixed(w), h: .Fill, style: ground }
+                v.stack("ours", cell) { mut v => s.side_line(mut v, r, r.ours, nth, w, ink) }
+                v.stack("base", cell) { mut v =>
+                    if r.base is .Some(base) { s.side_line(mut v, r, base, nth, w, ink) } else if nth == 0 { side_note(mut v, "Git recorded no base.", w, ink) }
+                }
+                v.stack("theirs", cell) { mut v => s.side_line(mut v, r, r.theirs, nth, w, ink) }
+            }
+        }
+    }
+}
+
+priv fn side_note(mut v: ui.View<Msg>, words: str, w: f32, ink: DiffInk) {
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(CELL_PAD, 2.0, w, STOP_LINE_H), color: ink.faint, font: ui.Font.sized(TEXT_XSMALL, FACE) })
+}
+
+/// The nth line of a side, cut to its column with an ellipsis, or what an empty side says.
+priv fn App.side_line(s: App, mut v: ui.View<Msg>, r: Region, lines: Vec<u32>, nth: u32, w: f32, ink: DiffInk) {
+    if lines.is_empty() && nth == 0 { side_note(mut v, "Empty on this side.", w, ink) }
+    if nth.to_u64() >= lines.len() { return }
+    let doc = s.git.pane.doc
+    let line = doc.lines[lines[nth.to_u64()].to_u64()]
+    let room = std.num.max(((w - CELL_PAD * 2.0) / DIFF_COL_W).to_u64(), 2)
+    let from = std.num.min(line.at.from + r.indent.to_u64(), line.at.to)
+    let first = doc.col(line, from)
+    let cut = line.cols.to_u64() - first > room
+    let end = if cut { doc.byte_at(line, first + room - 1) } else { line.at.to }
+    let font = ui.Font.sized(DIFF_PT, ui.FACE_MONO)
+    let buf = std.text.with_capacity(128)
+    write_piece(mut v, doc, line, Bytes { from, to: end }, ui.Rect.new(CELL_PAD, 0.0, 0.0, DIFF_LINE_H), ink, font, mut buf)
+    if cut {
+        let x = CELL_PAD + (doc.col(line, end) - first).to_f32() * DIFF_COL_W
+        let _ = v.paint_text("…", ui.PaintText { at: ui.Rect.new(x, 0.0, DIFF_COL_W * 2.0, DIFF_LINE_H), color: ink.muted, font })
+    }
+}

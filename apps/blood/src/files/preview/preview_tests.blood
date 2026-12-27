@@ -1,0 +1,215 @@
+namespace forge
+
+const SEEN_IN: Id = Id { hi: 4, lo: 1 }
+
+priv fn previewed(path: str, text: str) -> App fails { msgpack.Error } {
+    let s = App.new()
+    s.link = .Up
+    s.workspace = SEEN_IN
+    s.win_w = 900.0
+    s.win_h = 400.0
+    s.files_open(path)
+    file_reply(mut s, SEEN_IN, path, text)?
+    s
+}
+
+priv fn preview_does(mut s: App, move msg: FilesMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.files_update(move msg, mut c)
+}
+
+/// Answers a picture's read as the daemon does.
+priv fn picture_reply(mut s: App, path: str, bytes: [u8]) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(256)
+    w.write_map_len(1)
+    w.write_str("data")?
+    w.write_str(std.enc.base64_str(bytes, .Standard))?
+    let d = msgpack.Doc.decode(w.finish())?
+    s.on_reply(.ReadImage { workspace: SEEN_IN, path: path.clone() }, d, "ImageContents", d.root())
+}
+
+priv fn kinds(d: Doc) -> Vec<str> { [match b.kind { .Heading(n) => "h$n", .Para => "p", .Code { .. } => "code", .Cells { .. } => "row", .Rule => "rule" } for b in d.blocks] }
+
+priv fn texts(d: Doc) -> Vec<str> { [l.text.clone() for l in d.lines] }
+
+test "a preview is chosen by extension, and a dotfile has none" {
+    assert preview_kind("docs/READ.MD") == .Some(.Markdown)
+    assert preview_kind("a.tsv") == .Some(.Table)
+    assert preview_kind("a/b.svg") == .Some(.Svg)
+    assert preview_kind("x.JPEG") == .Some(.Picture)
+    assert preview_kind(".md") == .None && preview_kind("a.rs") == .None
+}
+
+test "markdown becomes one block a row, with its marks, quotes and indents" {
+    let d = Doc.parse("# One\n\ntext *a* `b`\n\n1. x\n2. y\n   - [x] z\n\n> q\n\n```rust\nlet a = 1;\n\n```\n\n---\n")
+    assert kinds(d) == ["h1", "p", "p", "p", "p", "p", "code", "code", "rule"]
+    assert texts(d) == ["One", "text a b", "x", "y", "z", "q", "let a = 1;", "", ""]
+    assert d.blocks[2].mark == .Number(1) && d.blocks[3].mark == .Number(2) && d.blocks[4].mark == .Task(true)
+    assert d.blocks[4].indent > d.blocks[3].indent && d.blocks[5].indent == 14.0 && d.blocks[5].bars == [0.0]
+    assert d.blocks[1].runs[1].ink == (DocInk { em: true }) && d.blocks[1].runs[3].ink == (DocInk { code: true })
+    assert d.blocks[6].kind == .Code { first: true, last: false } && d.blocks[7].kind == .Code { first: false, last: true }
+}
+
+test "an empty item keeps its mark and html is read without its tags" {
+    let d = Doc.parse("- \n- b\n\n<p align=\"center\"><!-- no > --><b>Hi</b>\nthere</p>\n\n<br>\n")
+    assert texts(d) == ["", "b", "Hi there"]
+    assert d.blocks[0].mark == .Bullet
+}
+
+test "a table's rows keep every column, whatever a row leaves out or escapes" {
+    let d = Doc.parse("| a | b |\n|---|--:|\n| 1 \\| 2 | `x` |\n| only |\n")
+    assert texts(d) == ["a\tb", "1 | 2\tx", "only\t"]
+    assert d.tables[0].aligns == [.None, .Right]
+    assert d.blocks[2].kind == .Cells { table: 0, head: false, last: true }
+}
+
+test "only what a click can act on is a link" {
+    let d = Doc.parse("[a](https://a.dev) [b](javascript:alert) [c](../c.md) <me@a.dev> ![d](d.png)")
+    assert d.links == ["https://a.dev", "../c.md", "mailto:me@a.dev", "d.png"]
+}
+
+test "words wrap at the pane's edge and a word too long for a line is broken, losing nothing" {
+    let d = Doc.parse("aa bb cc dd\n\n${"x".repeat(100)}\n")
+    // Unmeasured glyphs are 0.55 em: 7.15 points at 13.
+    d.fit(DOC_PAD * 2.0 + 60.0, TypeWidths.new())
+    assert [w.line for w in d.blocks[0].words] == [0, 0, 0, 1]
+    let at: u64 = 0
+    for w in d.blocks[1].words {
+        assert w.from == at && w.x + w.w <= 60.1
+        at = w.to
+    }
+    assert at == 100
+    assert d.blocks[1].words.len() == 13 && d.tops[1] == 22.4 * 2.0 + 12.0
+}
+
+test "narrow columns keep their width when a table is too wide" {
+    assert share_columns([50.0, 60.0], 200.0) == [50.0, 60.0]
+    assert share_columns([50.0, 400.0, 400.0], 250.0) == [50.0, 100.0, 100.0]
+}
+
+test "a link leads where it says in the checkout and never out of it" {
+    assert linked_path("docs/a", "../b.md") == .Some("docs/b.md")
+    assert linked_path("docs", "/src/./x.rs") == .Some("src/x.rs")
+    assert linked_path("docs", "../../etc/passwd") == .None
+}
+
+test "a fragment finds its heading, whatever its letters" {
+    let d = Doc.parse("# A_b, c!\n\n## Años y más\n")
+    assert d.heading_at("a_b-c") == .Some(0) && d.heading_at("años-y-más") == .Some(1) && d.heading_at("x") == .None
+}
+
+test "a click on a link opens the file, the browser, or scrolls to the heading" {
+    let s = previewed("docs/a.md", "[x](b%20c.md) \n\n${"para\n\n".repeat(60)}## The End!\n\nend\n")?
+    preview_does(mut s, .Preview(.Press { x: DOC_PAD + 2.0, y: DOC_PAD + 10.0 }))
+    assert s.files.path == "docs/b c.md"
+    s = previewed("a.md", "[x](https://a.dev)\n\n[y](#the-end)\n\n${"para\n\n".repeat(60)}## The End!\n\nend\n")?
+    s.errands.clear()
+    preview_does(mut s, .Preview(.Press { x: DOC_PAD + 2.0, y: DOC_PAD + 10.0 }))
+    assert s.errands == [.Browse("https://a.dev")]
+    preview_does(mut s, .Preview(.Press { x: DOC_PAD + 2.0, y: DOC_PAD + 44.0 }))
+    assert s.files.buffers[0].page_top == s.page_most(0) && s.files.buffers[0].page_top > 0.0
+}
+
+test "a table reads quotes, a mark, tabs, and says what it leaves out" {
+    let x = Sheet.parse("\u{FEFF}a,b\n\"1,\n2\",\"say \"\"hi\"\"\"\n", false)
+    assert [l.text.clone() for l in x.lines] == ["a\tb", "1, 2\tsay \"hi\""] && !x.cut && x.error == ""
+    assert Sheet.parse("a\tb,c\n", true).cells[0].len() == 2
+    let long = Sheet.parse("r\n".repeat(1200), false)
+    assert long.lines.len() == 1000 && long.cut && long.says().contains("Only the first rows and columns are shown.")
+    let broken = Sheet.parse("a,b\n1,\"2\n", false)
+    assert broken.lines.len() == 1 && broken.says().contains("Line 2")
+}
+
+test "a file with a preview opens rendered, flips to its text, and shows unsaved text rendered" {
+    let s = previewed("a.md", "# One\n")?
+    assert s.previewing(0) == .Some(.Markdown) && texts(s.files.preview.doc) == ["One"]
+    preview_does(mut s, .Preview(.Flip))
+    assert s.previewing(0) is .None
+    preview_does(mut s, .Edge { end: true, extend: false })
+    preview_does(mut s, .Type("two"))
+    assert texts(s.files.preview.doc) == ["One"]
+    preview_does(mut s, .Preview(.Flip))
+    assert texts(s.files.preview.doc) == ["One", "two"] && s.files.buffers[0].unsaved()
+}
+
+test "find looks through the rendered words, steps, wraps, and scrolls to each" {
+    let s = previewed("a.md", "**fi**nd me\n\n${"para\n\n".repeat(60)}find\n")?
+    preview_does(mut s, .Find)
+    preview_does(mut s, .FindFor("find"))
+    assert s.files.find.counter(s.find_index(0)) == "1 of 2" && s.files.buffers[0].page_top == 0.0
+    preview_does(mut s, .FindStep(true))
+    assert s.files.find.counter(s.find_index(0)) == "2 of 2" && s.files.buffers[0].page_top > 0.0
+    preview_does(mut s, .FindStep(true))
+    assert s.files.find.counter(s.find_index(0)) == "1 of 2" && s.files.buffers[0].page_top == 0.0
+    preview_does(mut s, .Preview(.Flip))
+    assert s.files.find.counter(s.find_index(0)) == "1 result"
+}
+
+test "find in a table brings a far column into view" {
+    let s = previewed("a.csv", "${std.text.join(["column$n" for n in 0..60], ",")}\n1,2\n")?
+    preview_does(mut s, .Find)
+    preview_does(mut s, .FindFor("column55"))
+    assert s.files.preview.hit is .Some(_) && s.files.buffers[0].page_left > 0.0
+}
+
+test "find in a drawing shows its source" {
+    let s = previewed("a.svg", "<svg viewBox=\"0 0 4 2\"/>")?
+    assert s.previewing(0) == .Some(.Svg) && s.files.preview.picture.waiting is .Some(_)
+    preview_does(mut s, .Find)
+    assert s.previewing(0) is .None && s.files.find.open
+}
+
+test "a match of a search opens the text of a file that has a preview" {
+    let s = previewed("a.md", "# One\n\ntwo\n")?
+    preview_does(mut s, .OpenHit("a.md", FindHit { line: 2, from: 0, to: 3 }))
+    assert s.previewing(0) is .None && s.files.buffers[0].text.selected() == "two"
+}
+
+test "a picture is read as one, decoded within its limits, and says why when it cannot be" {
+    let s = App.new()
+    s.link = .Up
+    s.workspace = SEEN_IN
+    s.files_open("a.png")
+    let asked: u64 = 0
+    for r in s.outbox { if r is .ReadImage { path, .. } { if path == "a.png" { asked += 1 } } }
+    assert asked == 1
+    let dot = image.png_encode(image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] })?
+    picture_reply(mut s, "a.png", dot)?
+    let .Some(source) = std.mem.replace(mut s.files.preview.picture.waiting, .None) else { fail std.Malformed { at: 0 } }
+    let drawn = source.draw()?
+    assert drawn.w == 2 && drawn.h == 1 && drawn.pixels[1] == 0 && drawn.pixels[5] == 255
+    let junk = PictureSource.Encoded([1, 2, 3])
+    assert (try junk.draw()) is .Err(_)
+}
+
+test "a picture's answer for a file no longer shown is not put in its place" {
+    let s = App.new()
+    s.link = .Up
+    s.workspace = SEEN_IN
+    s.files_open("a.png")
+    s.files_open("b.png")
+    picture_reply(mut s, "a.png", [1])?
+    assert s.files.preview.picture.waiting is .None && s.files.buffers[0].load == .Loading
+}
+
+test "a drawing is made at twice its own size and never past the limit" {
+    let small = PictureSource.Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"30\" height=\"20\"/>").draw()?
+    assert small.size.w == 30.0 && small.w == 60 && small.h == 40
+    let wide = PictureSource.Svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9000\" height=\"90\"/>").draw()?
+    assert wide.w == 4096 && wide.size.w == 9000.0
+}
+
+test "a picture lost with the connection is read again, and a refused one says why" {
+    let s = App.new()
+    s.link = .Up
+    s.workspace = SEEN_IN
+    s.files_open("a.png")
+    s.outbox.clear()
+    s.files_connected()
+    let again: Req = .ReadImage { workspace: SEEN_IN, path: "a.png" }
+    let asked: u64 = 0
+    for r in s.outbox { if r == again { asked += 1 } }
+    assert asked == 1
+    s.files_failed(again.clone(), "too large")
+    assert s.files.buffers[0].load == .Failed && s.files.buffers[0].error == "too large"
+}
