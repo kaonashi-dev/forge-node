@@ -11,6 +11,7 @@
 #   scripts/dev ui check    # fmt-check + clippy + test the Rune client (apps/ui, Rust 1.99)
 #   scripts/dev ui run ...  # run the Rune client; arguments go to forge-ui
 #   scripts/dev blood check # type-check + test the experimental Blood client (apps/blood)
+#   scripts/dev blood build [--release] # build it into apps/blood/target
 #   scripts/dev blood run ... # build and run it; arguments go to forge-blood
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -104,7 +105,7 @@ case "$cmd" in
       mkdir -p target/icons
       cp -R ../ui/assets/lang/dark ../ui/assets/lang/light target/icons/
       bun scripts/generate.ts
-      blood build forge.main -o target/forge-blood
+      blood build forge.main -o target/forge-blood "$@"
     }
     case "${2:-check}" in
       check)
@@ -113,7 +114,7 @@ case "$cmd" in
         blood test
         ;;
       build)
-        blood_build
+        blood_build "${@:3}"
         ;;
       run)
         blood_build

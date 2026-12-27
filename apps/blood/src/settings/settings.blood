@@ -76,7 +76,7 @@ pub const SETTINGS_PAGES: [SettingsPage; 8] = [.General, .Appearance, .Keyboard,
 /// How many of `SETTINGS_PAGES` each of the sidebar's clusters lists.
 const CLUSTERS: [u64; 3] = [3, 2, 3]
 const ESC_AGAIN_MS: i64 = 1200
-pub const CLIENT_VERSION: str = "0.1.0"
+pub const CLIENT_VERSION: str = "0.1.13"
 const COLUMN_W: f32 = 720.0
 const PAGE_PAD: f32 = 24.0
 const PAGE_BAR_H: f32 = 48.0

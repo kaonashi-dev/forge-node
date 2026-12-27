@@ -27,6 +27,11 @@ app's. It never guesses a checkout's own build, which could migrate the everyday
 database. `--no-daemon` turns starting one off. For a scratch daemon run
 `scripts/dev daemon` and use the `FORGE_SOCKET` it prints.
 
+`scripts/blood-app [--open]` builds `dist/blood/Forge Node Blood.app` and
+`ForgeNodeBlood-<version>.zip`: a release build with this checkout's daemon,
+editor and `forgectl`, the Forge icon and the workspace version. It keeps its
+data in `~/.forge-node-blood`, never the everyday daemon's, and is unsigned.
+
 ## What it lacks
 
 Compared with `apps/ui`:

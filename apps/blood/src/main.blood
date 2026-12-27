@@ -131,9 +131,15 @@ pub fn beside(name: str) -> str needs { std.sys.Host } {
     "${path[0..cut]}/$name"
 }
 
+/// A folder of fonts or icons: an app bundle keeps it in `Contents/Resources`, a build beside the binary.
+priv fn bundled(name: str) -> str needs { std.sys.Host } {
+    let packed = beside("../Resources/$name")
+    if (try std.sys.Fs.stat(packed)) is .Ok(_) { packed } else { beside(name) }
+}
+
 priv fn measure(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.sys.Host } {
-    let dir = beside("fonts")
-    s.files.icons = FileIcons.load(mut w, beside("icons"))
+    let dir = bundled("fonts")
+    s.files.icons = FileIcons.load(mut w, bundled("icons"))
     load_type(mut w, dir)
     s.term.faces = load_faces(mut w, dir)
 }
