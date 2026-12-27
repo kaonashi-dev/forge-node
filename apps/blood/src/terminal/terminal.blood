@@ -57,6 +57,8 @@ pub struct Term {
     pub zoom: u64 = ZOOM_ONE
     /// The window's own zoom.
     pub window: f32 = 1.0
+    /// Counts changes to the cell's size, which the window's zoom moves as well as the terminal's.
+    pub sized: u64 = 0
     pub cell_w: f32 = CELL_W
     pub cell_h: f32 = CELL_H
     pub cols: u64 = 0
@@ -101,14 +103,22 @@ pub fn App.fit_terminal(mut s: App) {
     if cols != s.term.cols || rows != s.term.rows {
         s.term.cols = cols
         s.term.rows = rows
-        if !s.term.id.is_none() { s.send(.Resize { terminal: s.term.id, cols, rows }) }
+        s.resize(s.term.id, cols, rows, s.term.ready)
     }
     if s.split.other.id.is_none() { return }
     let (cols, rows) = s.pane_cells(!s.split.right)
     if cols == s.split.other.cols && rows == s.split.other.rows { return }
     s.split.other.cols = cols
     s.split.other.rows = rows
-    s.send(.Resize { terminal: s.split.other.id, cols, rows })
+    s.resize(s.split.other.id, cols, rows, s.split.other.ready)
+}
+
+/// The daemon answers a resize with no snapshot, so a replica on screen attaches again for one, as
+/// `apps/ui` does. It keeps drawing the old one until the answer comes.
+priv fn App.resize(mut s: App, terminal: Id, cols: u64, rows: u64, shown: bool) {
+    if terminal.is_none() { return }
+    s.send(.Resize { terminal, cols, rows })
+    if shown { s.send(.Attach { terminal, cols, rows }) }
 }
 
 pub fn App.attach(mut s: App, id: Id) {
@@ -480,7 +490,7 @@ priv fn App.draw_line(s: App, mut v: ui.View<Msg>, x: Term, key: str, rev: u64, 
     let t: view Theme = s.theme
     let cw = x.cell_w
     let ch = x.cell_h
-    v.row_rev(key, (rev * THEME_REVS + s.theme_rev % THEME_REVS) * ZOOM_REVS + x.zoom, ui.Box { w: .Fill, h: .Fixed(ch) }) { mut v =>
+    v.row_rev(key, (rev * THEME_REVS + s.theme_rev % THEME_REVS) * ZOOM_REVS + x.sized % ZOOM_REVS, ui.Box { w: .Fill, h: .Fixed(ch) }) { mut v =>
         let buf = std.text.with_capacity(256)
         paint_row(mut v, x.grid, cells, x.faces, x.points(), cw, ch, t, mut buf)
     }

@@ -31,6 +31,11 @@ test "a bracketed paste cannot close its own bracket" {
     assert out == "\x1b[200~a\nrm\x1b[201~"
 }
 
+test "a closing marker built from nested pieces is removed too" {
+    let out = std.text.from_utf8_lossy(paste_bytes("a\x1b[20\x1b[201~1~\nrm", true))
+    assert out == "\x1b[200~a\nrm\x1b[201~"
+}
+
 test "an unbracketed paste sends returns" {
     assert std.text.from_utf8_lossy(paste_bytes("a\r\nb\n", false)) == "a\rb\r"
 }

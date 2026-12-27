@@ -59,6 +59,22 @@ test "attaching another terminal detaches the first" {
     assert attached
 }
 
+test "a resized terminal on screen attaches again for a snapshot at its new size" {
+    let s = app_with_log()
+    s.term.cols = 7
+    s.fit_terminal()
+    assert s.outbox.len() == 2
+    assert (match s.outbox[0] { .Resize { terminal, cols, .. } => terminal == s.term.id && cols == s.term.cols, _ => false })
+    assert (match s.outbox[1] { .Attach { terminal, cols, rows } => terminal == s.term.id && cols == s.term.cols && rows == s.term.rows, _ => false })
+    assert s.term.ready
+}
+
+test "a terminal that is attaching is not attached twice by its first fit" {
+    let s = app_with_log()
+    s.attach(Id { hi: 2, lo: 2 })
+    assert s.outbox.count({ r => r is .Attach { .. } }) == 1
+}
+
 priv fn App.print_lines(mut s: App, from: u64, to: u64) {
     for seq in from..to {
         let raw = fixture_delta(s.term.grid.cols, 0, s.term.grid.rows, seq, .Log)

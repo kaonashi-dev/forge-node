@@ -9,7 +9,7 @@ pub enum Action {
     CloseTab, NextSession, PreviousSession, SwitchNext, SwitchBack
     /// The session tab at this place, from 0.
     PickTab(u64)
-    ReopenFile, PreviousFile, NextFile, MoveTabUp, MoveTabDown
+    ReopenFile, PreviousFile, NextFile, CloseOtherFiles, CloseFilesToRight, MoveTabUp, MoveTabDown
     SplitPane, ZoomIn, ZoomOut, ZoomActual
     FindNext, FindPrevious
 }
@@ -35,7 +35,7 @@ pub struct ActionRow {
 const TAB_ID: str = "focus_session"
 
 /// In the order the Keyboard page lists them.
-pub const ACTIONS: [ActionRow; 42] = [
+pub const ACTIONS: [ActionRow; 44] = [
     ActionRow { action: .Palette, place: .Global, id: "open_command_palette", label: "Command palette", chords: "mod+k" }
     ActionRow { action: .GoTo, place: .Global, id: "go_to", label: "Go to…", chords: "mod+shift+o" }
     ActionRow { action: .FindCommand, place: .Global, id: "find_command", label: "Find command…", chords: "mod+shift+p" }
@@ -61,6 +61,8 @@ pub const ACTIONS: [ActionRow; 42] = [
     ActionRow { action: .ReopenFile, place: .Sessions, id: "reopen_closed_tab", label: "Reopen closed file", chords: "mod+shift+t" }
     ActionRow { action: .PreviousFile, place: .Sessions, id: "previous_code_view", label: "Previous file", chords: "mod+alt+left" }
     ActionRow { action: .NextFile, place: .Sessions, id: "next_code_view", label: "Next file", chords: "mod+alt+right" }
+    ActionRow { action: .CloseOtherFiles, place: .Global, id: "close_other_views", label: "Close other files", chords: "mod+shift+w" }
+    ActionRow { action: .CloseFilesToRight, place: .Global, id: "close_views_to_right", label: "Close files to the right", chords: "mod+alt+w" }
     ActionRow { action: .MoveTabUp, place: .Sessions, id: "move_tab_left", label: "Move session up", chords: "mod+alt+shift+left" }
     ActionRow { action: .MoveTabDown, place: .Sessions, id: "move_tab_right", label: "Move session down", chords: "mod+alt+shift+right" }
     ActionRow { action: .PickTab(0), place: .Sessions, id: TAB_ID, label: "Session tab 1", chords: "alt+1" }
@@ -230,6 +232,7 @@ priv fn App.shows_code(s: App) -> bool { s.center == .File && s.files.shown_ix()
 pub fn App.can(s: App, action: Action) -> bool {
     match action {
         .NewTerminal => !s.workspace.is_none()
+        .CloseOtherFiles | .CloseFilesToRight => s.center == .File
         .ZoomIn => if s.shows_code() { s.can_zoom_editor(.Some(true)) } else { s.shows_terminal() && s.term.zoom < ZOOM_MAX }
         .ZoomOut => if s.shows_code() { s.can_zoom_editor(.Some(false)) } else { s.shows_terminal() && s.term.zoom > ZOOM_MIN }
         .ZoomActual => if s.shows_code() { s.can_zoom_editor(.None) } else { s.shows_terminal() && s.term.zoom != ZOOM_ONE }
@@ -265,6 +268,8 @@ pub fn App.act_msg(s: App, action: Action) -> Msg {
         .ReopenFile => .Files(.Reopen)
         .PreviousFile => .Files(.StepFile(false))
         .NextFile => .Files(.StepFile(true))
+        .CloseOtherFiles => .Files(.CloseBeside(false))
+        .CloseFilesToRight => .Files(.CloseBeside(true))
         .MoveTabUp => .Sessions(.Move(s.session, false))
         .MoveTabDown => .Sessions(.Move(s.session, true))
         .SplitPane => .SplitPane

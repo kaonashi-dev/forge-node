@@ -185,7 +185,10 @@ pub fn App.config_read(mut s: App, path: str, read: Result<str, str>) {
             match move config_fields(s.settings.toml, source) { .Ok(fields) => s.settings.form.fields = move fields, .Err(why) => s.settings.form.wrong = move why }
         }
     }
-    for x in move std.mem.replace(mut s.settings.form.edits, []) { s.settings.form.set(x.key, x.text) }
+    // With no fields to put them in, the edits wait for a file that reads.
+    if !s.settings.form.fields.is_empty() {
+        for x in move std.mem.replace(mut s.settings.form.edits, []) { s.settings.form.set(x.key, x.text) }
+    }
     s.fill_config_areas()
 }
 

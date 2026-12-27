@@ -95,6 +95,23 @@ pub fn App.close_file(mut s: App) {
     s.watch_shown()
 }
 
+/// Closes the checkout's open files other than the shown one, or only those after it. Unsaved ones
+/// stay, as when one file is closed.
+pub fn App.close_files_beside(mut s: App, after: bool) {
+    let .Some(shown) = s.files.shown_ix() else { return }
+    let ix = s.files.buffers.len()
+    while ix > 0 {
+        ix -= 1
+        if ix == shown || (after && ix < shown) || s.files.buffers[ix].workspace != s.workspace { continue }
+        if s.files.buffers[ix].unsaved() || s.files.buffers[ix].sent is .Some(_) { continue }
+        let gone = (try s.files.buffers.remove(ix)).ok()
+        if gone is .Some(b) { s.files.closed.push(ClosedFile { workspace: b.workspace, path: b.path.clone(), line: b.text.caret.line + 1 }) }
+    }
+    while s.files.closed.len() > CLOSED_KEPT { let _ = (try s.files.closed.remove(0)).ok() }
+    s.list_rows()
+    s.watch_shown()
+}
+
 pub fn App.reopen_file(mut s: App) -> bool {
     let ix = s.files.closed.len()
     while ix > 0 && s.files.closed[ix - 1].workspace != s.workspace { ix -= 1 }

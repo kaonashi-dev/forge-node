@@ -106,6 +106,22 @@ test "a run is read with its lane, its coverage and a score that came as a float
     assert r.coverage.unverified == 1 && r.coverage.hypotheses.len() == 2
 }
 
+test "the chat of a pull request's review sends the agent to gh, not to this checkout" {
+    let d = rv_doc(rv_run(4, .Pull(96), "Completed", ""))?
+    let prompt = chat_prompt(decode_run(d, d.root()), [], "")
+    assert prompt.contains("pull request #96, which is not checked out here") && prompt.contains("`gh pr diff 96`")
+    assert !prompt.contains("in this checkout")
+}
+
+test "a graph build that failed is reported on each file and not asked again" {
+    let s = App.new()
+    s.review.more.indexing = true
+    s.review.more.graph.push(GraphFile { path: "src/a.rs", imports: .Some("none") })
+    s.review_graph_ready(.Some("no parser"))
+    assert !s.review.more.indexing && s.outbox.is_empty()
+    assert s.review.more.graph[0].imports == .Some("none") && s.review.more.graph[0].calls == .Some("not indexed: no parser")
+}
+
 test "an event moves a run forward and a late one never takes it back" {
     let x = rv_screen()?
     x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Running", "Pack"))]))?

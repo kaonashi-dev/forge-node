@@ -103,15 +103,30 @@ pub fn text_bytes(text: str) -> Vec<u8> {
     out
 }
 
+const PASTE_END: str = "\x1b[201~"
+
 /// A paste. Without bracketed paste a newline is what Return sends; with it, the closing marker is
-/// removed from the text so a paste cannot end its own bracket.
+/// removed as the output grows, so pieces that join into one cannot end the bracket either.
 pub fn paste_bytes(text: str, bracketed: bool) -> Vec<u8> {
     let body = text.replace("\r\n", "\n")
     if !bracketed { return text_bytes(body.replace("\n", "\r")) }
     let out = text_bytes("\x1b[200~")
-    out.append_copy(text_bytes(body.replace("\x1b[201~", "")))
-    out.append_copy(text_bytes("\x1b[201~"))
+    let end = text_bytes(PASTE_END)
+    for i in 0..body.len() {
+        out.push(body.byte(i))
+        if ends_with(out, end) { out.truncate(out.len() - end.len()) }
+    }
+    out.append_copy(end)
     out
+}
+
+priv fn ends_with(bytes: Vec<u8>, tail: Vec<u8>) -> bool {
+    if bytes.len() < tail.len() { return false }
+    let from = bytes.len() - tail.len()
+    for i in 0..tail.len() {
+        if bytes[from + i] != tail[i] { return false }
+    }
+    true
 }
 
 /// An SGR mouse report; `button` already carries the wheel and motion bits.

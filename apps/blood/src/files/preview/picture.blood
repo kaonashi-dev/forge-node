@@ -75,12 +75,13 @@ priv fn draw_svg(text: str) -> Drawn fails { PictureError } {
         let own = svg.probe_svg_viewport(text, 0, 0)?
         let size = ui.Size { w: own.width.to_f32(), h: own.height.to_f32() }
         let to = fit_within(size.w * 2.0, size.h * 2.0, PICTURE_SIDE_MAX.to_f32(), PICTURE_SIDE_MAX.to_f32())
-        let drawn = svg.render(inline_fills(text), std.num.max(to.w.to_u64(), 1), std.num.max(to.h.to_u64(), 1))?
+        let drawn = svg.render(inline_fills(text)?, std.num.max(to.w.to_u64(), 1), std.num.max(to.h.to_u64(), 1))?
         Drawn { w: drawn.width, h: drawn.height, pixels: std.mem.replace(mut drawn.pixels, []), size }
     } catch {
         svg.Error.CanvasTooLarge { .. } => fail PictureError.TooLarge { w: 0, h: 0 }
         svg.Error.LimitExceeded => fail PictureError.TooLarge { w: 0, h: 0 }
         svg.Error.InvalidDimension => fail PictureError.Broken
+        std.Malformed { .. } => fail PictureError.Broken
     }
 }
 

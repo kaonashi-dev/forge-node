@@ -321,7 +321,9 @@ pub fn Grid.read_history(mut g: Grid, mut r: msgpack.Reader) fails { msgpack.Err
 }
 
 /// Applies a `TerminalDelta`. `NeedsResync` leaves the replica to be replaced by a fresh snapshot,
-/// so a delta that turns out not to fit may already have written some of its rows.
+/// so a delta that turns out not to fit may already have written some of its rows. A resize sends no
+/// snapshot of its own; the daemon sends whole rows at the terminal's width, so the first row at
+/// another width or past the old height asks for one.
 pub fn Grid.read_delta(mut g: Grid, mut r: msgpack.Reader) -> Applied fails { msgpack.Error } {
     let row = Vec.with_capacity<Cell>(g.cols)
     let held_end = g.held_from + g.held_rows
@@ -343,8 +345,7 @@ pub fn Grid.read_delta(mut g: Grid, mut r: msgpack.Reader) -> Applied fails { ms
                     if line >= g.rows { return .NeedsResync }
                     row.clear()
                     let wrap = false
-                    let wide = g.read_row(mut r, mut row, mut wrap)?
-                    pad_row(mut row, wide, g.cols)
+                    if g.read_row(mut r, mut row, mut wrap)? != g.cols { return .NeedsResync }
                     g.put_cells(line, 0, row)
                     g.wrapped[line] = wrap
                 }

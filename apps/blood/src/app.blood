@@ -587,7 +587,7 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
         "ReviewUpdated" => s.review_moved(d, body)
         "FixLoopUpdated" => s.review_loop_moved(d, body)
         "SandboxChecksFinished" => s.review_checks_done(decode_checks(d, body))
-        "GraphIndexed" => s.review_graph_ready()
+        "GraphIndexed" => s.review_graph_ready(get_opt_str(d, body, "error"))
         "SharesApplied" => s.shares_applied(d, body)
         "DaemonNotice" => s.notify(get_str(d, body, "message"), get_str(d, body, "level") == "Error")
         "FactoryReset" => s.daemon_reset()

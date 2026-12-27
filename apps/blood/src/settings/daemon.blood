@@ -111,7 +111,7 @@ pub fn App.daemon_not_stopped(mut s: App, message: str) {
 /// The daemon forgot everything, preferences included.
 pub fn App.daemon_reset(mut s: App) {
     s.notify("Forge Node was reset", false)
-    s.send(.Snapshot)
+    s.send(.Reload)
 }
 
 pub fn App.daemon_section(s: App, mut v: ui.View<Msg>) {

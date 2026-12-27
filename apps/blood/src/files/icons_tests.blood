@@ -29,7 +29,20 @@ test "a mark that was never loaded has no image" {
 
 test "a mark's class fills become attributes, and shared rules without a fill are left alone" {
     let source = "<svg><style> .a { fill: #98d81d; } .a, .b { stroke-width: 0px; } .b { fill: #5f8916; }</style><path class=\"a\"/><path class=\"b\"/></svg>"
-    let inlined = inline_fills(source)
+    let inlined = inline_fills(source)?
     assert inlined.contains("<path fill=\"#98d81d\"/><path fill=\"#5f8916\"/>")
-    assert inline_fills("<svg><path fill=\"red\"/></svg>") == "<svg><path fill=\"red\"/></svg>"
+    assert inline_fills("<svg><path fill=\"red\"/></svg>")? == "<svg><path fill=\"red\"/></svg>"
+}
+
+test "an ink that holds markup is not copied, so one class cannot multiply the next" {
+    let source = "<svg><style>.a { fill: class=\"b\" class=\"b\"; } .b { fill: red; }</style><path class=\"a\"/><path class=\"b\"/></svg>"
+    let inlined = inline_fills(source)?
+    assert inlined.contains("<path class=\"a\"/><path fill=\"red\"/>")
+}
+
+test "a drawing with more classes than a mark needs is refused" {
+    let rules = ""
+    for i in 0..65u64 { rules.push(".c$i { fill: red; } ") }
+    let refused = try { let _ = inline_fills("<svg><style>$rules</style></svg>")?; false } catch { std.Malformed { .. } => true }
+    assert refused
 }

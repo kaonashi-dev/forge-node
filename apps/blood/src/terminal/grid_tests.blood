@@ -63,6 +63,14 @@ test "a row wider than the replica is refused" {
     assert done == .NeedsResync
 }
 
+test "a delta at another width asks for a snapshot" {
+    for cols in [60u64, 30] {
+        let g = loaded(40, 5)
+        let done = try { g.step(fixture_delta(cols, 0, 5, 2, .Log))? } catch { msgpack.Error { .. } => .Stale }
+        assert done == .NeedsResync
+    }
+}
+
 test "a count of rows that could not be held is refused before any is read" {
     let g = loaded(40, 5)
     let w = msgpack.Writer.with_capacity(64)

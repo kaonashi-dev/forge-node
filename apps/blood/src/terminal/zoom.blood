@@ -21,6 +21,7 @@ pub fn Term.set_zoom(mut t: Term, tenths: u64) {
     let scale = t.zoom.to_f32() / ZOOM_ONE.to_f32()
     t.cell_w = (CELL_W * scale).round() / t.window
     t.cell_h = (CELL_H * scale).round() / t.window
+    t.sized += 1
 }
 
 /// The type size whose advance is the cell's width: a run of text is one mark, so it must not drift.

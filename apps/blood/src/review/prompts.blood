@@ -10,8 +10,11 @@ priv fn first_bytes(text: str, most: u64) -> str {
 
 /// The first prompt of an agent that answers questions about a finished review.
 pub fn chat_prompt(r: ReviewRun, findings: Vec<Finding>, question: str) -> str {
-    let subject = match r.lane { .Changes => "the changes", .Pull(n) => "pull request #$n" }
-    let out = "You are the chat for a finished Forge Review of $subject in this checkout (head ${first_bytes(r.head, 7)}). The person reading the report will ask about it. Explain a finding, read the code it points at, and say plainly whether it holds. Never fix anything yourself: a fix goes to another agent.\n\n"
+    let subject = match r.lane {
+        .Changes => "the changes in this checkout"
+        .Pull(n) => "pull request #$n, which is not checked out here (read it with `gh pr view $n` and `gh pr diff $n`)"
+    }
+    let out = "You are the chat for a finished Forge Review of $subject (head ${first_bytes(r.head, 7)}). The person reading the report will ask about it. Explain a finding, read the code it points at, and say plainly whether it holds. Never fix anything yourself: a fix goes to another agent.\n\n"
     if r.verdict is .Some(x) { out.push("Verdict: ${x.label()} · score ${score_words(r.score)}\n\n") }
     if !r.summary.trim().is_empty() { out.push("## Summary\n\n${first_bytes(r.summary.trim(), CHAT_SUMMARY)}\n\n") }
     out.push("## Findings\n\n")

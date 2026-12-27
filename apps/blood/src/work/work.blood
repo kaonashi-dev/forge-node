@@ -194,8 +194,7 @@ pub fn App.work_update(mut s: App, move msg: WorkMsg, mut c: ui.Cmds<Msg>) {
             s.send(.RefreshPulls { force: true })
         }
         .PullScope(scope) => {
-            s.store.keep_app_value(PULL_SCOPE_KEY, scope.value())
-            s.send(.SetAppState { key: PULL_SCOPE_KEY.clone(), value: scope.value() })
+            s.write_pref(PULL_SCOPE_KEY, scope.value())
             s.work.pulls.at = 0.0
             s.rebuild_pull_rows()
         }

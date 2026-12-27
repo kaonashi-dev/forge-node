@@ -137,7 +137,6 @@ priv fn App.add_share(mut s: App, project: Id, path: str, how: ShareHow) {
             s.settings.shares.path_error = ""
             rules.push(ShareRule { id: s.mint_id(), project, path: clean.clone(), how: how.clone(), created_at: s.stamp() })
             s.save_shares(project, move rules)
-            if how == .Link { s.send(.AdoptShare { project, path: move clean }) }
         }
     }
 }

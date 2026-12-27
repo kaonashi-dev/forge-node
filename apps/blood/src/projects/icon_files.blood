@@ -3,6 +3,8 @@ namespace forge
 /// The longest side a picture is kept at: twice the largest it is drawn at, for a Retina screen.
 const PICTURE_PX: u32 = 64
 const PICTURE_CAPS: image.Caps = image.Caps { max_pixels: 4_000_000, max_chunks: 4096 }
+/// Read on the window's thread whenever a project shows its icon, so a larger drawing is refused.
+const PICTURE_SVG_BYTES: u64 = 524_288
 /// An `.ico` entry says its side in one byte, where 0 stands for 256.
 const ICO_MAX: u64 = 256
 
@@ -14,7 +16,8 @@ pub fn is_picture_name(name: str) -> bool {
 pub fn icon_pixels(name: str, bytes: Vec<u8>) -> image.Image fails { image.Error } {
     let full = match file_extension(std.text.ascii_lower_str(name)) {
         "svg" => {
-            let source = inline_fills(std.text.from_utf8_lossy(bytes))
+            if bytes.len() > PICTURE_SVG_BYTES { fail image.Error.Malformed }
+            let source = match try inline_fills(std.text.from_utf8_lossy(bytes)) { .Ok(text) => text, .Err(_) => fail image.Error.Malformed }
             match try svg.render(source, PICTURE_PX.to_u64(), 0) {
                 .Ok(drawn) => image.Image { w: drawn.width.to_u32(), h: drawn.height.to_u32(), pixels: move drawn.pixels }
                 .Err(_) => fail image.Error.Malformed

@@ -35,6 +35,15 @@ test "a file that cannot be edited here says why and offers no field" {
     }
 }
 
+test "edits wait over a file that no longer reads, and come back when it does" {
+    let s = config_app("[terminal]\nscrollback_lines = 500\n")
+    type_in(mut s, "terminal.scrollback_lines", "501")
+    s.config_moved("[terminal")
+    assert s.settings.form.fields.is_empty() && s.settings.form.edits.len() == 1
+    s.config_moved("[terminal]\nscrollback_lines = 400\n")
+    assert s.settings.form.edits.len() == 1 && s.settings.form.edits[0].text == "501"
+}
+
 test "a save writes only what changed and then has the daemon read it" {
     let s = config_app("# mine\n[terminal]\nscrollback_lines = 500 # rows\n")
     type_in(mut s, "terminal.scrollback_lines", "501")

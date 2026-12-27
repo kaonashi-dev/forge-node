@@ -29,6 +29,8 @@ pub struct ReviewMore {
     pub checks_error: str = ""
     /// `checks.toml` as it is now, once the person asked to see it.
     pub checks_file: Option<str> = .None
+    /// The file came back too large or not text, so there is nothing to approve it by.
+    pub checks_unreadable: bool = false
     pub approving: bool = false
     /// The hash a person approved.
     pub approved: Option<str> = .None
@@ -42,6 +44,7 @@ pub fn ReviewMore.leave_run(mut m: ReviewMore) {
     m.checks = .None
     m.checks_error = ""
     m.checks_file = .None
+    m.checks_unreadable = false
     m.approving = false
     m.graph.clear()
     m.indexing = false
@@ -77,10 +80,18 @@ priv fn App.ask_graph(mut s: App, ix: u64) {
     }
 }
 
-/// The index was built while the page waited for it.
-pub fn App.review_graph_ready(mut s: App) {
+/// The index was built while the page waited for it. Only a success is asked again: the daemon
+/// builds anew for every question about a graph it does not have, so a failure would repeat forever.
+pub fn App.review_graph_ready(mut s: App, error: Option<str>) {
     if !s.review.more.indexing { return }
     s.review.more.indexing = false
+    if error is .Some(why) {
+        for g in mut s.review.more.graph {
+            if g.imports is .None { g.imports = .Some("not indexed: $why") }
+            if g.calls is .None { g.calls = .Some("not indexed: $why") }
+        }
+        return
+    }
     s.review.more.graph.clear()
     if s.review.shown is .Some(ix) { s.ask_graph(ix) }
 }
@@ -100,7 +111,10 @@ pub fn App.more_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body
     match req {
         .Kb { workspace } => if workspace == s.workspace { s.review.more.kb = .Some(decode_kb(d, body)); s.review_summary() }
         .Checks { .. } => s.review_checks_done(decode_checks(d, body))
-        .ChecksFile { workspace } => if workspace == s.workspace { s.review.more.checks_file = .Some(get_str(d, body, "text")) }
+        .ChecksFile { workspace } => if workspace == s.workspace {
+            if get_bool(d, body, "binary") || get_bool(d, body, "too_large") { s.review.more.checks_unreadable = true }
+            else { s.review.more.checks_file = .Some(get_str(d, body, "text")) }
+        }
         .ApproveChecks { workspace, hash } => if workspace == s.workspace { s.review.more.approving = false; s.review.more.approved = .Some(hash.clone()) }
         .Graph { workspace, query, path } => if workspace == s.workspace {
             if name == "GraphIndexing" { s.review.more.indexing = true; return }
@@ -177,6 +191,7 @@ pub fn App.draw_checks(s: App, mut v: ui.View<Msg>) {
             if m.checks_file is .Some(text) { code_card(mut v, "file", if text.is_empty() { "checks.toml is empty." } else { text }, t); rail_text(mut v, "hash", "SHA-256 $hash", TEXT_SMALL, t.subtle) }
             v.row("ok", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
                 if done { v.text("done", "Approved", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.success.text))) }
+                else if m.checks_unreadable { rail_text(mut v, "unread", "checks.toml is too large or not text to show, so it cannot be approved here.", TEXT_SMALL, t.warning.text) }
                 else if m.checks_file is .None { kit_button(mut v, "see", "Show checks.toml", .Outline, .Small, true, t, .Review(.More(.ReadChecks))) }
                 else { kit_button(mut v, "yes", if m.approving { "Approving…" } else { "Approve checks.toml" }, .Outline, .Small, !m.approving, t, .Review(.More(.ApproveChecks(hash.clone())))) }
                 rail_text(mut v, "why", if done { "The next deep review runs it." } else { "Its commands run in the sandbox on every deep review until the file changes." }, TEXT_SMALL, t.subtle)

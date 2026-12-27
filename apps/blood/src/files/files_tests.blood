@@ -193,6 +193,20 @@ test "closed files reopen one by one, each at its line" {
     assert s.files.buffers.len() == 1
 }
 
+test "closing the other files keeps the shown one and any with unsaved text" {
+    let s = editing("a.rs", "a")
+    for path in ["b.rs", "c.rs", "d.rs"] { s.files_open(path) }
+    s.files_open("b.rs")
+    s.files.buffers[3].text = TextBuf.new("d", CodeLex.for_file("d.rs", ""))
+    s.files.buffers[3].load = .Ready
+    s.files.buffers[3].text.insert("x")
+    does(mut s, .CloseBeside(true))
+    assert [b.path.clone() for b in s.files.buffers] == ["a.rs", "b.rs", "d.rs"]
+    does(mut s, .CloseBeside(false))
+    assert [b.path.clone() for b in s.files.buffers] == ["b.rs", "d.rs"]
+    assert s.files.path == "b.rs" && s.files.closed.len() == 2
+}
+
 test "closing a file with unsaved text keeps the text" {
     let s = editing("a.rs", "one")
     does(mut s, .Type("x"))

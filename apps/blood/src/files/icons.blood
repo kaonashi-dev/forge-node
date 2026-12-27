@@ -21,20 +21,41 @@ pub fn FileIcons.load(mut w: ui.Window, dir: str) -> FileIcons needs { ui.Window
 priv fn load_mark(mut w: ui.Window, path: str) -> ui.ImageId needs { ui.WindowHost, std.sys.Host } {
     try {
         let source = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
-        let drawn = svg.render(inline_fills(source), FILE_ICON_PX, FILE_ICON_PX)?
+        let drawn = svg.render(inline_fills(source)?, FILE_ICON_PX, FILE_ICON_PX)?
         w.upload_image(drawn.pixels, drawn.width, drawn.height)
-    } catch { std.sys.IoError { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.LimitExceeded | svg.Error.InvalidDimension => ui.ImageId.none() }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | svg.Error.CanvasTooLarge { .. } | svg.Error.LimitExceeded | svg.Error.InvalidDimension => ui.ImageId.none() }
 }
 
+/// More classes than a drawn mark needs; each one is a pass over the whole text.
+const MAX_CLASS_FILLS: u64 = 64
+/// Longer than any colour a fill can name.
+const MAX_INK: u64 = 64
+
 /// The renderer ignores `<style>`, so a mark that takes its fills from classes gets them as
-/// attributes.
-pub fn inline_fills(source: str) -> str {
+/// attributes. A file with more classes than that is refused rather than half coloured.
+pub fn inline_fills(source: str) -> str fails { std.Malformed } {
     let out = source.clone()
+    let classes: u64 = 0
     for rule in source.split("}") {
         let read = (try class_fill(rule)).ok()
-        if read is .Some(mark) { out = out.replace("class=\"${mark.class}\"", "fill=\"${mark.ink}\"") }
+        if read is .Some(mark) {
+            classes += 1
+            if classes > MAX_CLASS_FILLS { fail std.Malformed { at: 0 } }
+            out = out.replace("class=\"${mark.class}\"", "fill=\"${mark.ink}\"")
+        }
     }
     out
+}
+
+/// A colour and nothing else: an ink that could hold markup would add classes for the next rule.
+priv fn is_ink(ink: str) -> bool {
+    if ink.is_empty() || ink.len() > MAX_INK { return false }
+    for i in 0..ink.len() {
+        let c = ink.byte(i)
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !plain && c != '#' && c != '(' && c != ')' && c != ',' && c != '.' && c != '%' && c != ' ' && c != '-' { return false }
+    }
+    true
 }
 
 priv struct ClassFill { class: str, ink: str }
@@ -46,7 +67,9 @@ priv fn class_fill(rule: str) -> ClassFill fails { std.NotFound } {
     let head: view str = rule[0..brace]
     let dot = head.rfind(".")?
     let class: view str = rule[dot + 1..brace]
-    ClassFill { class: class.trim(), ink: body[0..body.find(";")?].clone() }
+    let ink = body[0..body.find(";")?].trim()
+    if !is_ink(ink) { fail std.NotFound {} }
+    ClassFill { class: class.trim(), ink: move ink }
 }
 
 pub fn FileIcons.of(i: FileIcons, mark: u64, dark: bool) -> ui.ImageId {
