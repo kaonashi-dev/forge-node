@@ -1,0 +1,122 @@
+namespace proto
+
+// A frame is a big-endian `u32` payload length, then that many bytes of MessagePack. These
+// helpers work on buffers, never sockets, so the daemon and every client share them.
+
+priv const FRAME_PREFIX: u64 = 4
+
+/// Reclaim the consumed prefix once it is this long.
+priv const COMPACT_THRESHOLD: u64 = 65_536
+
+/// An emptied buffer above this capacity drops to `RETAINED_CAPACITY`: one 16 MiB response must
+/// not stay resident for the life of the connection.
+priv const SHRINK_ABOVE: u64 = 1_048_576
+priv const RETAINED_CAPACITY: u64 = 262_144
+
+/// A local framing failure; it never travels over the wire, where a request fails with a
+/// `ProtocolError` instead.
+@derive(Eq, Show)
+pub enum ProtocolCodecError {
+    Encode { reason: str }
+    Decode { reason: str }
+    /// A declared or produced payload above `MAX_FRAME_SIZE`; the connection must be closed.
+    FrameTooLarge { size: u64, max: u64 }
+    /// `decode_frame` ran out of bytes mid-frame.
+    Incomplete { needed: u64 }
+}
+
+/// `[u32 BE payload length][payload]` for one message.
+pub fn encode_frame<T: Wire>(x: T) -> Vec<u8> fails { ProtocolCodecError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_be(0)
+    let w = msgpack.Writer.from_bytes(move out)
+    T.write(x, mut w) catch { msgpack.Error { at, fault } => fail .Encode { reason: "at byte $at: $fault" } }
+    let frame = w.finish_bytes()
+    let size = frame.len() - FRAME_PREFIX
+    if size > MAX_FRAME_SIZE { fail .FrameTooLarge { size, max: MAX_FRAME_SIZE } }
+    frame.put_u32_be(0, size.to_u32())
+    frame.into_vec()
+}
+
+/// One frame's payload, without its length prefix.
+pub fn decode_payload<T: Wire>(payload: [u8]) -> T fails { ProtocolCodecError } {
+    from_msgpack<T>(payload) catch { WireError { reason } => fail .Decode { reason } }
+}
+
+priv fn frame_len(bytes: [u8]) -> u64 {
+    (bytes[0].to_u64() << 24) | (bytes[1].to_u64() << 16) | (bytes[2].to_u64() << 8) | bytes[3].to_u64()
+}
+
+/// The message at the front of `bytes` and how many bytes its frame took. Nothing is buffered:
+/// a short slice is `Incomplete`.
+pub fn decode_frame<T: Wire>(bytes: [u8]) -> (T, u64) fails { ProtocolCodecError } {
+    if bytes.len() < FRAME_PREFIX { fail .Incomplete { needed: FRAME_PREFIX - bytes.len() } }
+    let size = frame_len(bytes)
+    if size > MAX_FRAME_SIZE { fail .FrameTooLarge { size, max: MAX_FRAME_SIZE } }
+    let total = FRAME_PREFIX + size
+    if bytes.len() < total { fail .Incomplete { needed: total - bytes.len() } }
+    (decode_payload<T>(bytes[FRAME_PREFIX..total])?, total)
+}
+
+/// Reassembles frames from whatever a byte stream delivers. A declared length is checked against
+/// `MAX_FRAME_SIZE` before the frame is waited for, so a peer cannot make it reserve more.
+pub struct FrameDecoder {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Consumed frames advance this instead of shifting the buffer on every frame.
+    priv start: u64 = 0
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder { FrameDecoder {} }
+
+pub fn FrameDecoder.push(mut dec: FrameDecoder, bytes: [u8]) {
+    frame_compact(mut dec)
+    dec.buf.push_bytes(bytes)
+}
+
+/// Bytes held but not yet yielded.
+pub fn FrameDecoder.buffered(dec: FrameDecoder) -> u64 { dec.buf.len() - dec.start }
+
+/// The buffer's capacity, which a drained decoder gives back.
+pub fn FrameDecoder.capacity(dec: FrameDecoder) -> u64 { dec.buf.cap() }
+
+priv fn frame_compact(mut dec: FrameDecoder) {
+    if dec.start == 0 { return }
+    if dec.start == dec.buf.len() {
+        if dec.buf.cap() > SHRINK_ABOVE {
+            dec.buf = std.bytes.Bytes.with_capacity(RETAINED_CAPACITY)
+        } else {
+            dec.buf.clear()
+        }
+        dec.start = 0
+    } else if dec.start >= COMPACT_THRESHOLD {
+        let rest = dec.buf.len() - dec.start
+        dec.buf.copy_within(0, dec.start, rest)
+        dec.buf.truncate(rest)
+        dec.start = 0
+    }
+}
+
+/// The next complete payload, or `None` until more bytes arrive. Call it until it answers `None`.
+/// `FrameTooLarge` is fatal for the connection.
+pub fn FrameDecoder.next_frame(mut dec: FrameDecoder) -> Option<Vec<u8>> fails { ProtocolCodecError } {
+    let pending = dec.buf.len() - dec.start
+    if pending < FRAME_PREFIX { return .None }
+    let head = dec.buf.view_range(dec.start, dec.start + FRAME_PREFIX)
+    let size = frame_len(head)
+    if size > MAX_FRAME_SIZE { fail .FrameTooLarge { size, max: MAX_FRAME_SIZE } }
+    let total = FRAME_PREFIX + size
+    if pending < total { return .None }
+    let payload = std.bytes.Bytes.with_capacity(size)
+    payload.push_bytes(dec.buf.view_range(dec.start + FRAME_PREFIX, dec.start + total))
+    dec.start += total
+    frame_compact(mut dec)
+    .Some(payload.into_vec())
+}
+
+/// `next_frame`, decoded.
+pub fn FrameDecoder.next_message<T: Wire>(mut dec: FrameDecoder) -> Option<T> fails { ProtocolCodecError } {
+    match dec.next_frame()? {
+        .Some(payload) => .Some(decode_payload<T>(payload)?)
+        .None => .None
+    }
+}

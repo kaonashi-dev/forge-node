@@ -1,3 +1,0 @@
-namespace proto
-
-pub const PROTOCOL_VERSION: u32 = 53

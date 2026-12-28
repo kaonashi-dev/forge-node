@@ -1,0 +1,956 @@
+namespace proto
+
+@derive(Eq, Show)
+pub struct ProviderInfo {
+    pub descriptor: AgentDescriptor
+    pub detection: DetectionResult
+}
+
+@derive(Eq, Show)
+pub struct SessionsByState {
+    pub starting: u64
+    pub running: u64
+    pub exited: u64
+    pub failed: u64
+    pub orphaned: u64
+}
+
+@derive(Eq, Show)
+pub struct DaemonStats {
+    pub uptime_secs: u64
+    pub sessions_by_state: SessionsByState
+    pub open_terminals: u64
+    pub connected_clients: u64
+}
+
+@derive(Eq, Show)
+pub enum Response {
+    PromptDelivery {
+        delivered: bool
+        queued: bool
+        submitted: bool
+        context_id: Id
+    }
+    Ack
+    EditorConflict { path: str, disk: str, mine: str }
+    SessionCreated { session_id: Id, terminal_id: Id }
+    Snapshot {
+        project_groups: Vec<ProjectGroup>
+        projects: Vec<Project>
+        workspaces: Vec<Workspace>
+        sessions: Vec<Session>
+        providers: Vec<ProviderInfo>
+        agent_profiles: Vec<AgentProfile>
+        worktree_shares: Vec<ShareRule>
+        worktree_ignores: Vec<WorktreeIgnore>
+        project_actions: Vec<ProjectAction> = []
+        app_state: Vec<(str, str)>
+        external_agents: Vec<ExternalAgentSession>
+        pull_requests: PullRequestState
+        runs: Vec<RunView> = []
+        spec_runs: Vec<SpecRunView> = []
+        usage: Vec<ProviderUsage>
+    }
+    Workspaces(Vec<Workspace>)
+    Branches { branches: Vec<BranchRef>, remotes: Vec<Remote>, default_branch: Option<str> }
+    ActionSuggestions {
+        workspace_id: Id
+        suggestions: Vec<ActionSuggestion>
+        repo_file: Option<RepoActionsFile>
+        truncated: bool
+    }
+    ActionAlreadyRunning { session_id: Id }
+    ActionQueued { session_id: Id }
+    ShareCandidates { project_id: Id, candidates: Vec<ShareCandidate>, truncated: bool }
+    SharePlan { workspace_id: Option<Id>, actions: Vec<ShareAction> }
+    ShareStatus { workspace_id: Id, entries: Vec<ShareStatusEntry> }
+    WorktreeIgnores(Vec<WorktreeIgnore>)
+    Providers(Vec<ProviderInfo>)
+    AppState { value: Option<str> }
+    AttachAck { snapshot: TerminalSnapshot }
+    ScrollbackRows(ScrollbackRows)
+    ProviderUsage(Vec<ProviderUsage>)
+    ChangeContext(ChangeContext)
+    WorkspaceDiff(WorkspaceDiff)
+    SessionChanges(SessionChanges)
+    SpecRunStarted { spec_run_id: Id, session_id: Option<Id> }
+    SpecRun(SpecRunDetail)
+    SpecArtifactSaved { warnings: Vec<str> }
+    ReviewStarted { review_id: Id }
+    Review {
+        run: ReviewRun
+        findings: Vec<Finding>
+        resolved: Vec<Finding> = []
+        previous: Option<Id> = .None
+    }
+    Reviews(Vec<ReviewRun>)
+    ReviewConfig(ReviewSettings)
+    ReviewDiagram(Option<Diagram>)
+    ReviewStats(ReviewStats)
+    FixLoopStarted { workspace_id: Id }
+    SandboxChecksStarted { sandbox_run_id: str }
+    SandboxChecks(SandboxRun)
+    Kb(Vec<KbFile>)
+    KbExport(str)
+    GraphRebuilt(GraphStats)
+    GraphNodes(Vec<GraphNode>)
+    GraphExport(str)
+    GraphIndexing
+    BranchCompare(BranchCompare)
+    SessionTranscript(SessionTranscript)
+    SessionConversation(SessionConversation)
+    ContextEnvelopes(Vec<ContextEnvelope>)
+    ExternalTranscript(ExternalTranscript)
+    ExternalSessions(Vec<ExternalSessionEntry>)
+    RebaseState(RebaseState)
+    FileTree(FileTree)
+    DirectoryListing(DirectoryListing)
+    FileContents(FileContents)
+    ImageContents(ImageContents)
+    SearchResults(SearchResults)
+    UsageAnalytics(UsageAnalytics)
+    DaemonStats(DaemonStats)
+    Paths { paths: ForgePaths, worktrees_root: str }
+    Config { path: str, toml: str, pull_request_prompt: str }
+    ConfigReloaded { path: str, changed: Vec<str>, restart_required: Vec<str> }
+    OrchestrationStatus(OrchestrationLimitsView)
+    RunCreated { run_id: Id, controller_session_id: Option<Id>, integration_workspace_id: Option<Id> }
+    Runs(Vec<RunView>)
+    RunView(RunView)
+    TaskCreated { task_id: Id }
+    AttemptStarted {
+        attempt_id: Id
+        task_id: Id
+        n: u32
+        session_id: Id
+        terminal_id: Id
+        workspace_id: Id
+        branch: Option<str>
+        base_commit: Option<str>
+    }
+    IntegrationResult { state: str, integrated_commit: Option<str>, conflicts: Vec<str> }
+    CleanupResult { residual: Vec<str> }
+    RunClosed { residual: Vec<str> }
+    MessagesPosted { ids: Vec<Id> }
+    SessionSubscriptions { subscriptions: Vec<SessionSubscription> }
+    Inbox { messages: Vec<ContextEnvelope>, more: bool }
+    RunStateList(Vec<BoardEntry>)
+    RunStateValue(BoardEntry)
+    TaskReview {
+        task_id: Id
+        session_id: Option<Id>
+        base_commit: Option<str>
+        head: Option<str>
+        reported_head: Option<str>
+        dirty: bool
+        files: Vec<str>
+        summary: str
+        patches: Vec<DiffFile> = []
+    }
+}
+
+@derive(Eq, Show)
+pub struct OrchestrationLimitsView {
+    pub enabled: bool
+    pub max_active_attempts_per_run: u32
+    pub max_tasks_per_run: u32
+    pub max_run_depth: u32
+    pub max_attempts_per_task: u32
+    pub stall_after_secs: u64
+    pub agent_may_integrate: str
+}
+
+// ---- Wire
+
+impl Wire for ProviderInfo {
+    fn write(x: ProviderInfo, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "descriptor", x.descriptor)?
+        put(mut w, "detection", x.detection)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ProviderInfo fails { WireError } {
+        expect_struct(d, n, "ProviderInfo", 2)?
+        ProviderInfo {
+            descriptor: req(d, n, "descriptor", 0)?
+            detection: req(d, n, "detection", 1)?
+        }
+    }
+}
+
+impl Wire for SessionsByState {
+    fn write(x: SessionsByState, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "starting", x.starting)?
+        put(mut w, "running", x.running)?
+        put(mut w, "exited", x.exited)?
+        put(mut w, "failed", x.failed)?
+        put(mut w, "orphaned", x.orphaned)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionsByState fails { WireError } {
+        expect_struct(d, n, "SessionsByState", 5)?
+        SessionsByState {
+            starting: req(d, n, "starting", 0)?
+            running: req(d, n, "running", 1)?
+            exited: req(d, n, "exited", 2)?
+            failed: req(d, n, "failed", 3)?
+            orphaned: req(d, n, "orphaned", 4)?
+        }
+    }
+}
+
+impl Wire for DaemonStats {
+    fn write(x: DaemonStats, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "uptime_secs", x.uptime_secs)?
+        put(mut w, "sessions_by_state", x.sessions_by_state)?
+        put(mut w, "open_terminals", x.open_terminals)?
+        put(mut w, "connected_clients", x.connected_clients)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DaemonStats fails { WireError } {
+        expect_struct(d, n, "DaemonStats", 4)?
+        DaemonStats {
+            uptime_secs: req(d, n, "uptime_secs", 0)?
+            sessions_by_state: req(d, n, "sessions_by_state", 1)?
+            open_terminals: req(d, n, "open_terminals", 2)?
+            connected_clients: req(d, n, "connected_clients", 3)?
+        }
+    }
+}
+
+impl Wire for Response {
+    fn write(x: Response, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .PromptDelivery { delivered, queued, submitted, context_id } => {
+                put_variant(mut w, "PromptDelivery")?
+                put_struct(mut w, 4)
+                put(mut w, "delivered", delivered)?
+                put(mut w, "queued", queued)?
+                put(mut w, "submitted", submitted)?
+                put(mut w, "context_id", context_id)?
+            }
+            .Ack => put_unit(mut w, "Ack")?
+            .EditorConflict { path, disk, mine } => {
+                put_variant(mut w, "EditorConflict")?
+                put_struct(mut w, 3)
+                put(mut w, "path", path)?
+                put(mut w, "disk", disk)?
+                put(mut w, "mine", mine)?
+            }
+            .SessionCreated { session_id, terminal_id } => {
+                put_variant(mut w, "SessionCreated")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "terminal_id", terminal_id)?
+            }
+            .Snapshot { project_groups, projects, workspaces, sessions, providers, agent_profiles, worktree_shares, worktree_ignores, project_actions, app_state, external_agents, pull_requests, runs, spec_runs, usage } => {
+                put_variant(mut w, "Snapshot")?
+                put_struct(mut w, 15)
+                put(mut w, "project_groups", project_groups)?
+                put(mut w, "projects", projects)?
+                put(mut w, "workspaces", workspaces)?
+                put(mut w, "sessions", sessions)?
+                put(mut w, "providers", providers)?
+                put(mut w, "agent_profiles", agent_profiles)?
+                put(mut w, "worktree_shares", worktree_shares)?
+                put(mut w, "worktree_ignores", worktree_ignores)?
+                put(mut w, "project_actions", project_actions)?
+                put(mut w, "app_state", app_state)?
+                put(mut w, "external_agents", external_agents)?
+                put(mut w, "pull_requests", pull_requests)?
+                put(mut w, "runs", runs)?
+                put(mut w, "spec_runs", spec_runs)?
+                put(mut w, "usage", usage)?
+            }
+            .Workspaces(payload) => {
+                put_variant(mut w, "Workspaces")?
+                emit(payload, mut w)?
+            }
+            .Branches { branches, remotes, default_branch } => {
+                put_variant(mut w, "Branches")?
+                put_struct(mut w, 3)
+                put(mut w, "branches", branches)?
+                put(mut w, "remotes", remotes)?
+                put(mut w, "default_branch", default_branch)?
+            }
+            .ActionSuggestions { workspace_id, suggestions, repo_file, truncated } => {
+                put_variant(mut w, "ActionSuggestions")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "suggestions", suggestions)?
+                put(mut w, "repo_file", repo_file)?
+                put(mut w, "truncated", truncated)?
+            }
+            .ActionAlreadyRunning { session_id } => {
+                put_variant(mut w, "ActionAlreadyRunning")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .ActionQueued { session_id } => {
+                put_variant(mut w, "ActionQueued")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .ShareCandidates { project_id, candidates, truncated } => {
+                put_variant(mut w, "ShareCandidates")?
+                put_struct(mut w, 3)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "candidates", candidates)?
+                put(mut w, "truncated", truncated)?
+            }
+            .SharePlan { workspace_id, actions } => {
+                put_variant(mut w, "SharePlan")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "actions", actions)?
+            }
+            .ShareStatus { workspace_id, entries } => {
+                put_variant(mut w, "ShareStatus")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "entries", entries)?
+            }
+            .WorktreeIgnores(payload) => {
+                put_variant(mut w, "WorktreeIgnores")?
+                emit(payload, mut w)?
+            }
+            .Providers(payload) => {
+                put_variant(mut w, "Providers")?
+                emit(payload, mut w)?
+            }
+            .AppState { value } => {
+                put_variant(mut w, "AppState")?
+                put_struct(mut w, 1)
+                put(mut w, "value", value)?
+            }
+            .AttachAck { snapshot } => {
+                put_variant(mut w, "AttachAck")?
+                put_struct(mut w, 1)
+                put(mut w, "snapshot", snapshot)?
+            }
+            .ScrollbackRows(payload) => {
+                put_variant(mut w, "ScrollbackRows")?
+                emit(payload, mut w)?
+            }
+            .ProviderUsage(payload) => {
+                put_variant(mut w, "ProviderUsage")?
+                emit(payload, mut w)?
+            }
+            .ChangeContext(payload) => {
+                put_variant(mut w, "ChangeContext")?
+                emit(payload, mut w)?
+            }
+            .WorkspaceDiff(payload) => {
+                put_variant(mut w, "WorkspaceDiff")?
+                emit(payload, mut w)?
+            }
+            .SessionChanges(payload) => {
+                put_variant(mut w, "SessionChanges")?
+                emit(payload, mut w)?
+            }
+            .SpecRunStarted { spec_run_id, session_id } => {
+                put_variant(mut w, "SpecRunStarted")?
+                put_struct(mut w, 2)
+                put(mut w, "spec_run_id", spec_run_id)?
+                put(mut w, "session_id", session_id)?
+            }
+            .SpecRun(payload) => {
+                put_variant(mut w, "SpecRun")?
+                emit(payload, mut w)?
+            }
+            .SpecArtifactSaved { warnings } => {
+                put_variant(mut w, "SpecArtifactSaved")?
+                put_struct(mut w, 1)
+                put(mut w, "warnings", warnings)?
+            }
+            .ReviewStarted { review_id } => {
+                put_variant(mut w, "ReviewStarted")?
+                put_struct(mut w, 1)
+                put(mut w, "review_id", review_id)?
+            }
+            .Review { run, findings, resolved, previous } => {
+                put_variant(mut w, "Review")?
+                put_struct(mut w, 4)
+                put(mut w, "run", run)?
+                put(mut w, "findings", findings)?
+                put(mut w, "resolved", resolved)?
+                put(mut w, "previous", previous)?
+            }
+            .Reviews(payload) => {
+                put_variant(mut w, "Reviews")?
+                emit(payload, mut w)?
+            }
+            .ReviewConfig(payload) => {
+                put_variant(mut w, "ReviewConfig")?
+                emit(payload, mut w)?
+            }
+            .ReviewDiagram(payload) => {
+                put_variant(mut w, "ReviewDiagram")?
+                emit(payload, mut w)?
+            }
+            .ReviewStats(payload) => {
+                put_variant(mut w, "ReviewStats")?
+                emit(payload, mut w)?
+            }
+            .FixLoopStarted { workspace_id } => {
+                put_variant(mut w, "FixLoopStarted")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .SandboxChecksStarted { sandbox_run_id } => {
+                put_variant(mut w, "SandboxChecksStarted")?
+                put_struct(mut w, 1)
+                put(mut w, "sandbox_run_id", sandbox_run_id)?
+            }
+            .SandboxChecks(payload) => {
+                put_variant(mut w, "SandboxChecks")?
+                emit(payload, mut w)?
+            }
+            .Kb(payload) => {
+                put_variant(mut w, "Kb")?
+                emit(payload, mut w)?
+            }
+            .KbExport(payload) => {
+                put_variant(mut w, "KbExport")?
+                emit(payload, mut w)?
+            }
+            .GraphRebuilt(payload) => {
+                put_variant(mut w, "GraphRebuilt")?
+                emit(payload, mut w)?
+            }
+            .GraphNodes(payload) => {
+                put_variant(mut w, "GraphNodes")?
+                emit(payload, mut w)?
+            }
+            .GraphExport(payload) => {
+                put_variant(mut w, "GraphExport")?
+                emit(payload, mut w)?
+            }
+            .GraphIndexing => put_unit(mut w, "GraphIndexing")?
+            .BranchCompare(payload) => {
+                put_variant(mut w, "BranchCompare")?
+                emit(payload, mut w)?
+            }
+            .SessionTranscript(payload) => {
+                put_variant(mut w, "SessionTranscript")?
+                emit(payload, mut w)?
+            }
+            .SessionConversation(payload) => {
+                put_variant(mut w, "SessionConversation")?
+                emit(payload, mut w)?
+            }
+            .ContextEnvelopes(payload) => {
+                put_variant(mut w, "ContextEnvelopes")?
+                emit(payload, mut w)?
+            }
+            .ExternalTranscript(payload) => {
+                put_variant(mut w, "ExternalTranscript")?
+                emit(payload, mut w)?
+            }
+            .ExternalSessions(payload) => {
+                put_variant(mut w, "ExternalSessions")?
+                emit(payload, mut w)?
+            }
+            .RebaseState(payload) => {
+                put_variant(mut w, "RebaseState")?
+                emit(payload, mut w)?
+            }
+            .FileTree(payload) => {
+                put_variant(mut w, "FileTree")?
+                emit(payload, mut w)?
+            }
+            .DirectoryListing(payload) => {
+                put_variant(mut w, "DirectoryListing")?
+                emit(payload, mut w)?
+            }
+            .FileContents(payload) => {
+                put_variant(mut w, "FileContents")?
+                emit(payload, mut w)?
+            }
+            .ImageContents(payload) => {
+                put_variant(mut w, "ImageContents")?
+                emit(payload, mut w)?
+            }
+            .SearchResults(payload) => {
+                put_variant(mut w, "SearchResults")?
+                emit(payload, mut w)?
+            }
+            .UsageAnalytics(payload) => {
+                put_variant(mut w, "UsageAnalytics")?
+                emit(payload, mut w)?
+            }
+            .DaemonStats(payload) => {
+                put_variant(mut w, "DaemonStats")?
+                emit(payload, mut w)?
+            }
+            .Paths { paths, worktrees_root } => {
+                put_variant(mut w, "Paths")?
+                put_struct(mut w, 2)
+                put(mut w, "paths", paths)?
+                put(mut w, "worktrees_root", worktrees_root)?
+            }
+            .Config { path, toml, pull_request_prompt } => {
+                put_variant(mut w, "Config")?
+                put_struct(mut w, 3)
+                put(mut w, "path", path)?
+                put(mut w, "toml", toml)?
+                put(mut w, "pull_request_prompt", pull_request_prompt)?
+            }
+            .ConfigReloaded { path, changed, restart_required } => {
+                put_variant(mut w, "ConfigReloaded")?
+                put_struct(mut w, 3)
+                put(mut w, "path", path)?
+                put(mut w, "changed", changed)?
+                put(mut w, "restart_required", restart_required)?
+            }
+            .OrchestrationStatus(payload) => {
+                put_variant(mut w, "OrchestrationStatus")?
+                emit(payload, mut w)?
+            }
+            .RunCreated { run_id, controller_session_id, integration_workspace_id } => {
+                put_variant(mut w, "RunCreated")?
+                put_struct(mut w, 3)
+                put(mut w, "run_id", run_id)?
+                put(mut w, "controller_session_id", controller_session_id)?
+                put(mut w, "integration_workspace_id", integration_workspace_id)?
+            }
+            .Runs(payload) => {
+                put_variant(mut w, "Runs")?
+                emit(payload, mut w)?
+            }
+            .RunView(payload) => {
+                put_variant(mut w, "RunView")?
+                emit(payload, mut w)?
+            }
+            .TaskCreated { task_id } => {
+                put_variant(mut w, "TaskCreated")?
+                put_struct(mut w, 1)
+                put(mut w, "task_id", task_id)?
+            }
+            .AttemptStarted { attempt_id, task_id, n, session_id, terminal_id, workspace_id, branch, base_commit } => {
+                put_variant(mut w, "AttemptStarted")?
+                put_struct(mut w, 8)
+                put(mut w, "attempt_id", attempt_id)?
+                put(mut w, "task_id", task_id)?
+                put(mut w, "n", n)?
+                put(mut w, "session_id", session_id)?
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "branch", branch)?
+                put(mut w, "base_commit", base_commit)?
+            }
+            .IntegrationResult { state, integrated_commit, conflicts } => {
+                put_variant(mut w, "IntegrationResult")?
+                put_struct(mut w, 3)
+                put(mut w, "state", state)?
+                put(mut w, "integrated_commit", integrated_commit)?
+                put(mut w, "conflicts", conflicts)?
+            }
+            .CleanupResult { residual } => {
+                put_variant(mut w, "CleanupResult")?
+                put_struct(mut w, 1)
+                put(mut w, "residual", residual)?
+            }
+            .RunClosed { residual } => {
+                put_variant(mut w, "RunClosed")?
+                put_struct(mut w, 1)
+                put(mut w, "residual", residual)?
+            }
+            .MessagesPosted { ids } => {
+                put_variant(mut w, "MessagesPosted")?
+                put_struct(mut w, 1)
+                put(mut w, "ids", ids)?
+            }
+            .SessionSubscriptions { subscriptions } => {
+                put_variant(mut w, "SessionSubscriptions")?
+                put_struct(mut w, 1)
+                put(mut w, "subscriptions", subscriptions)?
+            }
+            .Inbox { messages, more } => {
+                put_variant(mut w, "Inbox")?
+                put_struct(mut w, 2)
+                put(mut w, "messages", messages)?
+                put(mut w, "more", more)?
+            }
+            .RunStateList(payload) => {
+                put_variant(mut w, "RunStateList")?
+                emit(payload, mut w)?
+            }
+            .RunStateValue(payload) => {
+                put_variant(mut w, "RunStateValue")?
+                emit(payload, mut w)?
+            }
+            .TaskReview { task_id, session_id, base_commit, head, reported_head, dirty, files, summary, patches } => {
+                put_variant(mut w, "TaskReview")?
+                put_struct(mut w, if patches.is_empty() { 8 } else { 9 })
+                put(mut w, "task_id", task_id)?
+                put(mut w, "session_id", session_id)?
+                put(mut w, "base_commit", base_commit)?
+                put(mut w, "head", head)?
+                put(mut w, "reported_head", reported_head)?
+                put(mut w, "dirty", dirty)?
+                put(mut w, "files", files)?
+                put(mut w, "summary", summary)?
+                if !patches.is_empty() { put(mut w, "patches", patches)? }
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Response fails { WireError } {
+        let v = variant(d, n, "Response")?
+        match v.name {
+            "PromptDelivery" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PromptDelivery", 4)?
+                .PromptDelivery {
+                    delivered: req(d, p, "delivered", 0)?
+                    queued: req(d, p, "queued", 1)?
+                    submitted: req(d, p, "submitted", 2)?
+                    context_id: req(d, p, "context_id", 3)?
+                }
+            }
+            "Ack" => {
+                unit_payload(d, v, v.name)?
+                .Ack
+            }
+            "EditorConflict" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "EditorConflict", 3)?
+                .EditorConflict {
+                    path: req(d, p, "path", 0)?
+                    disk: req(d, p, "disk", 1)?
+                    mine: req(d, p, "mine", 2)?
+                }
+            }
+            "SessionCreated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SessionCreated", 2)?
+                .SessionCreated {
+                    session_id: req(d, p, "session_id", 0)?
+                    terminal_id: req(d, p, "terminal_id", 1)?
+                }
+            }
+            "Snapshot" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Snapshot", 15)?
+                .Snapshot {
+                    project_groups: req(d, p, "project_groups", 0)?
+                    projects: req(d, p, "projects", 1)?
+                    workspaces: req(d, p, "workspaces", 2)?
+                    sessions: req(d, p, "sessions", 3)?
+                    providers: req(d, p, "providers", 4)?
+                    agent_profiles: req(d, p, "agent_profiles", 5)?
+                    worktree_shares: req(d, p, "worktree_shares", 6)?
+                    worktree_ignores: req(d, p, "worktree_ignores", 7)?
+                    project_actions: def(d, p, "project_actions", 8, [])?
+                    app_state: req(d, p, "app_state", 9)?
+                    external_agents: req(d, p, "external_agents", 10)?
+                    pull_requests: req(d, p, "pull_requests", 11)?
+                    runs: def(d, p, "runs", 12, [])?
+                    spec_runs: def(d, p, "spec_runs", 13, [])?
+                    usage: req(d, p, "usage", 14)?
+                }
+            }
+            "Workspaces" => .Workspaces(take(d, payload(v, v.name)?)?)
+            "Branches" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Branches", 3)?
+                .Branches {
+                    branches: req(d, p, "branches", 0)?
+                    remotes: req(d, p, "remotes", 1)?
+                    default_branch: opt(d, p, "default_branch", 2)?
+                }
+            }
+            "ActionSuggestions" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ActionSuggestions", 4)?
+                .ActionSuggestions {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    suggestions: req(d, p, "suggestions", 1)?
+                    repo_file: opt(d, p, "repo_file", 2)?
+                    truncated: req(d, p, "truncated", 3)?
+                }
+            }
+            "ActionAlreadyRunning" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ActionAlreadyRunning", 1)?
+                .ActionAlreadyRunning {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "ActionQueued" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ActionQueued", 1)?
+                .ActionQueued {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "ShareCandidates" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ShareCandidates", 3)?
+                .ShareCandidates {
+                    project_id: req(d, p, "project_id", 0)?
+                    candidates: req(d, p, "candidates", 1)?
+                    truncated: req(d, p, "truncated", 2)?
+                }
+            }
+            "SharePlan" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SharePlan", 2)?
+                .SharePlan {
+                    workspace_id: opt(d, p, "workspace_id", 0)?
+                    actions: req(d, p, "actions", 1)?
+                }
+            }
+            "ShareStatus" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ShareStatus", 2)?
+                .ShareStatus {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    entries: req(d, p, "entries", 1)?
+                }
+            }
+            "WorktreeIgnores" => .WorktreeIgnores(take(d, payload(v, v.name)?)?)
+            "Providers" => .Providers(take(d, payload(v, v.name)?)?)
+            "AppState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AppState", 1)?
+                .AppState {
+                    value: opt(d, p, "value", 0)?
+                }
+            }
+            "AttachAck" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AttachAck", 1)?
+                .AttachAck {
+                    snapshot: req(d, p, "snapshot", 0)?
+                }
+            }
+            "ScrollbackRows" => .ScrollbackRows(take(d, payload(v, v.name)?)?)
+            "ProviderUsage" => .ProviderUsage(take(d, payload(v, v.name)?)?)
+            "ChangeContext" => .ChangeContext(take(d, payload(v, v.name)?)?)
+            "WorkspaceDiff" => .WorkspaceDiff(take(d, payload(v, v.name)?)?)
+            "SessionChanges" => .SessionChanges(take(d, payload(v, v.name)?)?)
+            "SpecRunStarted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SpecRunStarted", 2)?
+                .SpecRunStarted {
+                    spec_run_id: req(d, p, "spec_run_id", 0)?
+                    session_id: opt(d, p, "session_id", 1)?
+                }
+            }
+            "SpecRun" => .SpecRun(take(d, payload(v, v.name)?)?)
+            "SpecArtifactSaved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SpecArtifactSaved", 1)?
+                .SpecArtifactSaved {
+                    warnings: req(d, p, "warnings", 0)?
+                }
+            }
+            "ReviewStarted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReviewStarted", 1)?
+                .ReviewStarted {
+                    review_id: req(d, p, "review_id", 0)?
+                }
+            }
+            "Review" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Review", 4)?
+                .Review {
+                    run: req(d, p, "run", 0)?
+                    findings: req(d, p, "findings", 1)?
+                    resolved: def(d, p, "resolved", 2, [])?
+                    previous: def(d, p, "previous", 3, .None)?
+                }
+            }
+            "Reviews" => .Reviews(take(d, payload(v, v.name)?)?)
+            "ReviewConfig" => .ReviewConfig(take(d, payload(v, v.name)?)?)
+            "ReviewDiagram" => .ReviewDiagram(take(d, payload(v, v.name)?)?)
+            "ReviewStats" => .ReviewStats(take(d, payload(v, v.name)?)?)
+            "FixLoopStarted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "FixLoopStarted", 1)?
+                .FixLoopStarted {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "SandboxChecksStarted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SandboxChecksStarted", 1)?
+                .SandboxChecksStarted {
+                    sandbox_run_id: req(d, p, "sandbox_run_id", 0)?
+                }
+            }
+            "SandboxChecks" => .SandboxChecks(take(d, payload(v, v.name)?)?)
+            "Kb" => .Kb(take(d, payload(v, v.name)?)?)
+            "KbExport" => .KbExport(take(d, payload(v, v.name)?)?)
+            "GraphRebuilt" => .GraphRebuilt(take(d, payload(v, v.name)?)?)
+            "GraphNodes" => .GraphNodes(take(d, payload(v, v.name)?)?)
+            "GraphExport" => .GraphExport(take(d, payload(v, v.name)?)?)
+            "GraphIndexing" => {
+                unit_payload(d, v, v.name)?
+                .GraphIndexing
+            }
+            "BranchCompare" => .BranchCompare(take(d, payload(v, v.name)?)?)
+            "SessionTranscript" => .SessionTranscript(take(d, payload(v, v.name)?)?)
+            "SessionConversation" => .SessionConversation(take(d, payload(v, v.name)?)?)
+            "ContextEnvelopes" => .ContextEnvelopes(take(d, payload(v, v.name)?)?)
+            "ExternalTranscript" => .ExternalTranscript(take(d, payload(v, v.name)?)?)
+            "ExternalSessions" => .ExternalSessions(take(d, payload(v, v.name)?)?)
+            "RebaseState" => .RebaseState(take(d, payload(v, v.name)?)?)
+            "FileTree" => .FileTree(take(d, payload(v, v.name)?)?)
+            "DirectoryListing" => .DirectoryListing(take(d, payload(v, v.name)?)?)
+            "FileContents" => .FileContents(take(d, payload(v, v.name)?)?)
+            "ImageContents" => .ImageContents(take(d, payload(v, v.name)?)?)
+            "SearchResults" => .SearchResults(take(d, payload(v, v.name)?)?)
+            "UsageAnalytics" => .UsageAnalytics(take(d, payload(v, v.name)?)?)
+            "DaemonStats" => .DaemonStats(take(d, payload(v, v.name)?)?)
+            "Paths" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Paths", 2)?
+                .Paths {
+                    paths: req(d, p, "paths", 0)?
+                    worktrees_root: req(d, p, "worktrees_root", 1)?
+                }
+            }
+            "Config" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Config", 3)?
+                .Config {
+                    path: req(d, p, "path", 0)?
+                    toml: req(d, p, "toml", 1)?
+                    pull_request_prompt: req(d, p, "pull_request_prompt", 2)?
+                }
+            }
+            "ConfigReloaded" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ConfigReloaded", 3)?
+                .ConfigReloaded {
+                    path: req(d, p, "path", 0)?
+                    changed: req(d, p, "changed", 1)?
+                    restart_required: req(d, p, "restart_required", 2)?
+                }
+            }
+            "OrchestrationStatus" => .OrchestrationStatus(take(d, payload(v, v.name)?)?)
+            "RunCreated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunCreated", 3)?
+                .RunCreated {
+                    run_id: req(d, p, "run_id", 0)?
+                    controller_session_id: opt(d, p, "controller_session_id", 1)?
+                    integration_workspace_id: opt(d, p, "integration_workspace_id", 2)?
+                }
+            }
+            "Runs" => .Runs(take(d, payload(v, v.name)?)?)
+            "RunView" => .RunView(take(d, payload(v, v.name)?)?)
+            "TaskCreated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TaskCreated", 1)?
+                .TaskCreated {
+                    task_id: req(d, p, "task_id", 0)?
+                }
+            }
+            "AttemptStarted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AttemptStarted", 8)?
+                .AttemptStarted {
+                    attempt_id: req(d, p, "attempt_id", 0)?
+                    task_id: req(d, p, "task_id", 1)?
+                    n: req(d, p, "n", 2)?
+                    session_id: req(d, p, "session_id", 3)?
+                    terminal_id: req(d, p, "terminal_id", 4)?
+                    workspace_id: req(d, p, "workspace_id", 5)?
+                    branch: opt(d, p, "branch", 6)?
+                    base_commit: opt(d, p, "base_commit", 7)?
+                }
+            }
+            "IntegrationResult" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "IntegrationResult", 3)?
+                .IntegrationResult {
+                    state: req(d, p, "state", 0)?
+                    integrated_commit: opt(d, p, "integrated_commit", 1)?
+                    conflicts: req(d, p, "conflicts", 2)?
+                }
+            }
+            "CleanupResult" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CleanupResult", 1)?
+                .CleanupResult {
+                    residual: req(d, p, "residual", 0)?
+                }
+            }
+            "RunClosed" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunClosed", 1)?
+                .RunClosed {
+                    residual: req(d, p, "residual", 0)?
+                }
+            }
+            "MessagesPosted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "MessagesPosted", 1)?
+                .MessagesPosted {
+                    ids: req(d, p, "ids", 0)?
+                }
+            }
+            "SessionSubscriptions" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SessionSubscriptions", 1)?
+                .SessionSubscriptions {
+                    subscriptions: req(d, p, "subscriptions", 0)?
+                }
+            }
+            "Inbox" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Inbox", 2)?
+                .Inbox {
+                    messages: req(d, p, "messages", 0)?
+                    more: req(d, p, "more", 1)?
+                }
+            }
+            "RunStateList" => .RunStateList(take(d, payload(v, v.name)?)?)
+            "RunStateValue" => .RunStateValue(take(d, payload(v, v.name)?)?)
+            "TaskReview" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TaskReview", 9)?
+                .TaskReview {
+                    task_id: req(d, p, "task_id", 0)?
+                    session_id: opt(d, p, "session_id", 1)?
+                    base_commit: opt(d, p, "base_commit", 2)?
+                    head: opt(d, p, "head", 3)?
+                    reported_head: opt(d, p, "reported_head", 4)?
+                    dirty: req(d, p, "dirty", 5)?
+                    files: req(d, p, "files", 6)?
+                    summary: req(d, p, "summary", 7)?
+                    patches: def(d, p, "patches", 8, [])?
+                }
+            }
+            _ => fail unknown_variant("Response", v.name)
+        }
+    }
+}
+
+impl Wire for OrchestrationLimitsView {
+    fn write(x: OrchestrationLimitsView, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "enabled", x.enabled)?
+        put(mut w, "max_active_attempts_per_run", x.max_active_attempts_per_run)?
+        put(mut w, "max_tasks_per_run", x.max_tasks_per_run)?
+        put(mut w, "max_run_depth", x.max_run_depth)?
+        put(mut w, "max_attempts_per_task", x.max_attempts_per_task)?
+        put(mut w, "stall_after_secs", x.stall_after_secs)?
+        put(mut w, "agent_may_integrate", x.agent_may_integrate)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> OrchestrationLimitsView fails { WireError } {
+        expect_struct(d, n, "OrchestrationLimitsView", 7)?
+        OrchestrationLimitsView {
+            enabled: req(d, n, "enabled", 0)?
+            max_active_attempts_per_run: req(d, n, "max_active_attempts_per_run", 1)?
+            max_tasks_per_run: req(d, n, "max_tasks_per_run", 2)?
+            max_run_depth: req(d, n, "max_run_depth", 3)?
+            max_attempts_per_task: req(d, n, "max_attempts_per_task", 4)?
+            stall_after_secs: req(d, n, "stall_after_secs", 5)?
+            agent_may_integrate: req(d, n, "agent_may_integrate", 6)?
+        }
+    }
+}

@@ -1,0 +1,79 @@
+namespace proto
+
+// The grid types keep their streaming codec in `terminal.blood`. Inside a message they are read
+// by re-encoding their node for that codec, which only a client decoding a terminal event pays.
+
+priv fn grid_reader_fault(what: view str, e: msgpack.Error) -> WireError {
+    wire_refuse("malformed `$what` at byte ${e.at}: ${e.fault}")
+}
+
+priv fn grid_bytes(d: msgpack.Doc, n: msgpack.Node, what: view str) -> Vec<u8> fails { WireError } {
+    let w = msgpack.Writer.new()
+    w.write_value(d.to_value(n)) catch { msgpack.Error { .. } => fail wire_refuse("`$what` is not valid MessagePack") }
+    w.finish()
+}
+
+impl Wire for TerminalDelta {
+    fn write(x: TerminalDelta, mut w: msgpack.Writer) fails { msgpack.Error } { TerminalDelta.write(x, mut w)? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TerminalDelta fails { WireError } {
+        let raw = grid_bytes(d, n, "TerminalDelta")?
+        let r: Result<TerminalDelta, msgpack.Error> = try {
+            let reader = msgpack.Reader.new(raw)?
+            TerminalDelta.read(mut reader)?
+        }
+        match move r {
+            .Ok(v) => v
+            .Err(e) => fail grid_reader_fault("TerminalDelta", e)
+        }
+    }
+}
+
+impl Wire for TerminalSnapshot {
+    fn write(x: TerminalSnapshot, mut w: msgpack.Writer) fails { msgpack.Error } { TerminalSnapshot.write(x, mut w)? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TerminalSnapshot fails { WireError } {
+        let raw = grid_bytes(d, n, "TerminalSnapshot")?
+        let r: Result<TerminalSnapshot, msgpack.Error> = try {
+            let reader = msgpack.Reader.new(raw)?
+            TerminalSnapshot.read(mut reader)?
+        }
+        match move r {
+            .Ok(v) => v
+            .Err(e) => fail grid_reader_fault("TerminalSnapshot", e)
+        }
+    }
+}
+
+impl Wire for ScrollbackRows {
+    fn write(x: ScrollbackRows, mut w: msgpack.Writer) fails { msgpack.Error } { ScrollbackRows.write(x, mut w)? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ScrollbackRows fails { WireError } {
+        let raw = grid_bytes(d, n, "ScrollbackRows")?
+        let r: Result<ScrollbackRows, msgpack.Error> = try {
+            let reader = msgpack.Reader.new(raw)?
+            ScrollbackRows.read(mut reader)?
+        }
+        match move r {
+            .Ok(v) => v
+            .Err(e) => fail grid_reader_fault("ScrollbackRows", e)
+        }
+    }
+}
+
+/// Read off the document like any struct, so all four fields are required as serde requires them.
+impl Wire for PtySize {
+    fn write(x: PtySize, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "cols", x.cols)?
+        put(mut w, "rows", x.rows)?
+        put(mut w, "pixel_width", x.pixel_width)?
+        put(mut w, "pixel_height", x.pixel_height)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PtySize fails { WireError } {
+        expect_struct(d, n, "PtySize", 4)?
+        PtySize {
+            cols: req(d, n, "cols", 0)?
+            rows: req(d, n, "rows", 1)?
+            pixel_width: req(d, n, "pixel_width", 2)?
+            pixel_height: req(d, n, "pixel_height", 3)?
+        }
+    }
+}
