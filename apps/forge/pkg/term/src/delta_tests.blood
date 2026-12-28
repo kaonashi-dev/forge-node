@@ -1,0 +1,114 @@
+namespace term
+
+priv fn dl_engine(cols: u16, rows: u16) -> Engine { Engine.new(proto.PtySize { cols, rows }) }
+
+priv fn dl_feed(mut e: Engine, bytes: str) {
+    provide { std.sys.Clock.Test } { let _ = e.feed(bytes[..]) }
+}
+
+priv fn dl_text(row: proto.Row) -> str {
+    let line = ""
+    for c in row.cells { line.push(c.text) }
+    line.trim()
+}
+
+test "partial damage emits only the damaged rows with their indices" {
+    let e = dl_engine(10, 5)
+    let b = DeltaBuilder.new()
+    let _ = b.delta(mut e)
+    dl_feed(mut e, "\x1b[2;1Hv1\x1b[4;1Hv3")
+    let d = b.delta(mut e)
+    assert d.rows.len() == 2
+    assert d.rows[0].0 == 1 && dl_text(d.rows[0].1) == "v1"
+    assert d.rows[1].0 == 3 && dl_text(d.rows[1].1) == "v3"
+}
+
+test "no damage emits no rows but still carries cursor and modes" {
+    let e = dl_engine(10, 3)
+    let b = DeltaBuilder.new()
+    dl_feed(mut e, "\x1b[?1049h\x1b[?2004h\x1b[?1003h\x1b[3;10H\x1b[6 q")
+    let _ = b.delta(mut e)
+    let d = b.delta(mut e)
+    assert d.rows.is_empty()
+    assert d.seq == e.seq()
+    assert d.cursor.line == 2 && d.cursor.col == 9
+    assert d.cursor.shape == .Beam
+    assert d.modes.alt_screen && d.modes.bracketed_paste
+    assert d.modes.mouse_mode == .AnyEvent
+}
+
+test "full damage repaints every visible row in order" {
+    let e = dl_engine(10, 4)
+    dl_feed(mut e, "v0\r\nv1\r\nv2\r\nv3")
+    let b = DeltaBuilder.new()
+    let d = b.delta(mut e)
+    assert d.rows.len() == 4
+    for i in 0..4u64 {
+        assert d.rows[i].0 == i.to_u16()
+        assert dl_text(d.rows[i].1) == "v$i"
+    }
+}
+
+test "damage is consumed exactly once per delta" {
+    let e = dl_engine(10, 3)
+    let b = DeltaBuilder.new()
+    let _ = b.delta(mut e)
+    dl_feed(mut e, "x")
+    assert b.delta(mut e).rows.len() == 1
+    assert b.delta(mut e).rows.len() == 0
+}
+
+test "scrolled lines count growth since the previous poll only" {
+    let e = dl_engine(10, 2)
+    let b = DeltaBuilder.new()
+    dl_feed(mut e, "1\r\n2\r\n3\r\n")
+    let first = e.scrollback_len()
+    assert b.delta(mut e).scrolled_lines.to_u64() == first
+    assert b.delta(mut e).scrolled_lines == 0
+    dl_feed(mut e, "4\r\n5\r\n6\r\n")
+    assert b.delta(mut e).scrolled_lines == 3
+    assert b.delta(mut e).scrolled_lines == 0
+}
+
+test "a snapshot resets the delta baseline" {
+    let e = dl_engine(10, 2)
+    dl_feed(mut e, "1\r\n2\r\n3\r\n4\r\n")
+    let b = DeltaBuilder.new()
+    let snap = b.snapshot(e, 0)
+    assert snap.scrollback_len == e.scrollback_len()
+    assert b.delta(mut e).scrolled_lines == 0
+    dl_feed(mut e, "5\r\n6\r\n")
+    assert b.delta(mut e).scrolled_lines == 2
+}
+
+test "a shrinking history reports zero rather than underflowing" {
+    let e = dl_engine(10, 2)
+    let b = DeltaBuilder.new()
+    dl_feed(mut e, "1\r\n2\r\n3\r\n4\r\n5\r\n")
+    let _ = b.delta(mut e)
+    dl_feed(mut e, "\x1b[3J")
+    assert e.scrollback_len() == 0
+    assert b.delta(mut e).scrolled_lines == 0
+    dl_feed(mut e, "6\r\n7\r\n")
+    assert b.delta(mut e).scrolled_lines.to_u64() == e.scrollback_len()
+}
+
+test "a snapshot passes the requested tail length to the engine" {
+    let e = dl_engine(10, 2)
+    dl_feed(mut e, "s0\r\ns1\r\ns2\r\ns3\r\ns4\r\nv0\r\nv1")
+    let b = DeltaBuilder.new()
+    let snap = b.snapshot(e, 2)
+    assert snap.scrollback_tail.len() == 2
+    assert dl_text(snap.scrollback_tail[0]) == "s3"
+    assert dl_text(snap.scrollback_tail[1]) == "s4"
+    assert snap.visible.len() == 2
+}
+
+test "column bounds read only the named cells" {
+    let e = dl_engine(10, 2)
+    dl_feed(mut e, "abcdef")
+    let slice = e.row_slice(0, 2, 4)
+    assert dl_text(slice) == "cde"
+    assert e.row_slice(0, 8, 20).cells.len() == 2
+    assert e.row_slice(0, 30, 40).cells.is_empty()
+}

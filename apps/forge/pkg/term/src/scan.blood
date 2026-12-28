@@ -1,0 +1,181 @@
+/// Watches the bytes handed to the emulator for the few escapes whose effect the emulator does not
+/// report the way the daemon needs it: history clears, cursor style, and OSC 52 clipboard writes.
+namespace term
+
+/// Largest OSC 52 payload accepted onto the clipboard, in decoded bytes.
+///
+/// A copy is a selection, not a document; oversize is dropped whole rather than truncated, because
+/// half of what someone copied is not what they copied.
+pub const MAX_CLIPBOARD_BYTES: u64 = 65536
+
+priv const SCAN_ESC: u8 = 0x1b
+priv const SCAN_BEL: u8 = 0x07
+priv const SCAN_CAN: u8 = 0x18
+priv const SCAN_SUB: u8 = 0x1a
+
+/// Selection, separator and the base64 of `MAX_CLIPBOARD_BYTES`; anything longer decodes past the
+/// cap, so it is refused without being stored.
+priv const SCAN_CLIP_CAP: u64 = 16 + (MAX_CLIPBOARD_BYTES + 2) / 3 * 4
+
+@derive(Copy, Eq, Show)
+priv enum ScanState {
+    Ground
+    Escape
+    Csi
+    OscPrefix
+    OscClip
+    OscOther
+}
+
+/// Carries a partial escape across `feed` calls, because the PTY splits reads wherever it likes.
+///
+/// It over-reports a clear rather than under-reporting one: that only costs a replica a refetch.
+pub struct EscapeScan {
+    priv state: ScanState = .Ground
+    priv csi_first: u16 = 0
+    priv csi_in_first: bool = true
+    priv csi_marked: bool = false
+    priv csi_space: bool = false
+    priv osc_matched: u64 = 0
+    priv clip: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv clip_overflow: bool = false
+    /// Set when a history-clearing escape (`ED 3`, `RIS`) completed; the reader resets it.
+    pub cleared: bool = false
+    /// The last DECSCUSR parameter; `0` is the terminal default.
+    pub cursor_style: u16 = 0
+    /// The last OSC 52 clipboard write that decoded within the cap; the reader takes it.
+    pub clipboard: Option<str> = .None
+}
+
+pub fn EscapeScan.new() -> EscapeScan { EscapeScan {} }
+
+priv fn EscapeScan.enter_csi(mut s: EscapeScan) {
+    s.state = .Csi
+    s.csi_first = 0
+    s.csi_in_first = true
+    s.csi_marked = false
+    s.csi_space = false
+}
+
+priv fn EscapeScan.finish_csi(mut s: EscapeScan, final_byte: u8) {
+    let plain = !s.csi_marked && !s.csi_space
+    if final_byte == 'J' && s.csi_first == 3 && plain {
+        s.cleared = true
+    }
+    // A private marker or another intermediate makes it another sequence (`CSI ? 3 J` is DECSED).
+    if final_byte == 'q' && s.csi_space && !s.csi_marked && s.csi_first <= 6 {
+        s.cursor_style = s.csi_first
+    }
+    s.state = .Ground
+}
+
+priv fn EscapeScan.end_osc(mut s: EscapeScan) {
+    if s.state is .OscClip && !s.clip_overflow {
+        s.clipboard_from_payload()
+    }
+    s.clip.clear()
+    s.clip_overflow = false
+}
+
+/// `Pc ; Pd`: only the clipboard selection (`c`, or none) is honoured; `?` is the read form and is
+/// never answered, since it would let any program in a PTY pull the clipboard into its own stdin.
+priv fn EscapeScan.clipboard_from_payload(mut s: EscapeScan) {
+    let raw = s.clip.view_of()
+    let semi: u64 = 0
+    while semi < raw.len() && raw[semi] != ';' { semi += 1 }
+    if semi >= raw.len() { return }
+    if semi > 0 && raw[0] != 'c' { return }
+    let end = semi + 1
+    while end < raw.len() && raw[end] != ';' { end += 1 }
+    let data = raw[semi + 1..end]
+    if data.len() == 1 && data[0] == '?' { return }
+    let decoded = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => return }
+    if decoded.len() > MAX_CLIPBOARD_BYTES { return }
+    let text = std.text.from_utf8(decoded) catch { std.Malformed { .. } => return }
+    s.clipboard = .Some(text)
+}
+
+pub fn EscapeScan.feed(mut s: EscapeScan, bytes: [u8]) {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        if s.state is .Ground {
+            while i < n && bytes[i] != SCAN_ESC { i += 1 }
+            if i >= n { return }
+        }
+        let b = bytes[i]
+        i += 1
+        if b == SCAN_ESC {
+            if s.state is .OscPrefix | .OscClip | .OscOther { s.end_osc() }
+            s.state = .Escape
+            continue
+        }
+        if b == SCAN_CAN || b == SCAN_SUB {
+            s.clip.clear()
+            s.clip_overflow = false
+            s.state = .Ground
+            continue
+        }
+        match s.state {
+            .Ground => {}
+            .Escape => {
+                if b == '[' {
+                    s.enter_csi()
+                } else if b == ']' {
+                    s.state = .OscPrefix
+                    s.osc_matched = 0
+                } else {
+                    if b == 'c' {
+                        s.cleared = true
+                        s.cursor_style = 0
+                    }
+                    s.state = .Ground
+                }
+            }
+            .Csi => {
+                if b < 0x20 {
+                } else if b >= '0' && b <= '9' {
+                    if s.csi_in_first {
+                        let next = s.csi_first.to_u32() * 10 + (b - '0').to_u32()
+                        s.csi_first = if next > 0xFFFF { 0xFFFF } else { next.to_u16() }
+                    }
+                } else if b == ';' || b == ':' {
+                    s.csi_in_first = false
+                } else if b == ' ' {
+                    s.csi_space = true
+                } else if (b >= 0x21 && b <= 0x2f) || (b >= 0x3c && b <= 0x3f) {
+                    s.csi_marked = true
+                } else {
+                    s.finish_csi(b)
+                }
+            }
+            .OscPrefix => {
+                if b == SCAN_BEL {
+                    s.state = .Ground
+                } else if b >= 0x20 {
+                    let want: u8 = if s.osc_matched == 0 { '5' } else if s.osc_matched == 1 { '2' } else { ';' }
+                    if b != want {
+                        s.state = .OscOther
+                    } else if s.osc_matched == 2 {
+                        s.clip.clear()
+                        s.clip_overflow = false
+                        s.state = .OscClip
+                    } else {
+                        s.osc_matched += 1
+                    }
+                }
+            }
+            .OscClip => {
+                if b == SCAN_BEL {
+                    s.end_osc()
+                    s.state = .Ground
+                } else if b >= 0x20 {
+                    if s.clip.len() < SCAN_CLIP_CAP { s.clip.push_byte(b) } else { s.clip_overflow = true }
+                }
+            }
+            .OscOther => {
+                if b == SCAN_BEL { s.state = .Ground }
+            }
+        }
+    }
+}

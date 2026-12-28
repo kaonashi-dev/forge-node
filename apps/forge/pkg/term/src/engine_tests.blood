@@ -1,0 +1,354 @@
+namespace term
+
+priv fn eng(cols: u16, rows: u16) -> Engine {
+    Engine.new(proto.PtySize { cols, rows })
+}
+
+priv fn eng_feed(mut e: Engine, bytes: str) -> bool {
+    provide { std.sys.Clock.Test } { e.feed(bytes[..]) }
+}
+
+priv fn eng_text(row: proto.Row) -> str {
+    let line = ""
+    for c in row.cells { line.push(c.text) }
+    line
+}
+
+priv fn eng_damaged(d: proto.Damage, line: u16) -> bool {
+    match d {
+        .Full => true
+        .Partial(rows) => rows.contains(line)
+        .Columns(bounds) => {
+            for b in bounds { if b.0 == line { return true } }
+            false
+        }
+    }
+}
+
+test "a fresh engine reports full damage once, then the rows a feed touched" {
+    let e = eng(10, 5)
+    assert e.take_damage() == .Full
+    let _ = eng_feed(mut e, "a\r\nb\r\nc")
+    let d = e.take_damage()
+    assert !(d == .Full)
+    assert eng_damaged(d, 0)
+}
+
+test "damage clears after a poll" {
+    let e = eng(10, 5)
+    let _ = e.take_damage()
+    let _ = eng_feed(mut e, "a\r\nb\r\nc")
+    let _ = e.take_damage()
+    let d = e.take_damage()
+    assert !(d == .Full)
+    assert !eng_damaged(d, 0)
+}
+
+test "a resize yields full damage" {
+    let e = eng(10, 5)
+    let _ = e.take_damage()
+    let _ = eng_feed(mut e, "hi")
+    let _ = e.take_damage()
+    e.resize(proto.PtySize { cols: 12, rows: 6 })
+    assert e.take_damage() == .Full
+}
+
+test "seq increments on every feed" {
+    let e = eng(10, 2)
+    assert e.seq() == 0
+    let _ = eng_feed(mut e, "x")
+    let _ = eng_feed(mut e, "y")
+    assert e.seq() == 2
+}
+
+test "a snapshot has the grid's shape" {
+    let e = eng(8, 3)
+    let _ = eng_feed(mut e, "hello")
+    let snap = e.snapshot(50)
+    assert snap.visible.len() == 3
+    assert snap.visible[0].cells.len() == 8
+    assert snap.size.cols == 8
+    assert snap.seq == 1
+    assert snap.scrollback_len == 0
+    assert snap.scrollback_tail.is_empty()
+}
+
+test "a delta carries the changed rows" {
+    let e = eng(10, 3)
+    let db = DeltaBuilder.new()
+    assert db.snapshot(e, 100).seq == 0
+    let _ = eng_feed(mut e, "hello")
+    let delta = db.delta(mut e)
+    assert delta.seq == 1
+    assert delta.changes_row(0)
+    let found = false
+    for entry in delta.rows {
+        if entry.0 == 0 {
+            assert eng_text(entry.1).starts_with("hello")
+            found = true
+        }
+    }
+    assert found
+}
+
+test "a delta reports lines scrolled into history" {
+    let e = eng(10, 2)
+    let db = DeltaBuilder.new()
+    let _ = db.snapshot(e, 0)
+    let _ = eng_feed(mut e, "1\r\n2\r\n3\r\n4\r\n5\r\n")
+    assert db.delta(mut e).scrolled_lines >= 1
+    assert e.scrollback_len() >= 1
+}
+
+test "negative row indices address history" {
+    let e = eng(10, 2)
+    let _ = eng_feed(mut e, "top\r\nmid\r\nbot")
+    let back = e.rows(-1, 0)
+    assert back.len() == 1
+    let text = eng_text(back[0]).trim()
+    assert text == "mid" || text == "top"
+    assert e.rows(0, 2).len() == 2
+    let blank = e.rows(1000, 1001)
+    assert blank.len() == 1
+    assert blank[0] == proto.Row.blank(10)
+}
+
+test "title and bell" {
+    let e = eng(10, 2)
+    assert e.title().is_none()
+    let _ = eng_feed(mut e, "\x1b]0;My Title\x1b\\")
+    assert e.title() == .Some("My Title")
+    assert !e.take_bell()
+    // Agent TUIs animate their title with BEL-terminated OSC; that BEL is not a bell.
+    let _ = eng_feed(mut e, "\x1b]0;Second\x07")
+    assert e.title() == .Some("Second")
+    assert !e.take_bell()
+    let _ = eng_feed(mut e, "\x07")
+    assert e.take_bell()
+    assert !e.take_bell()
+}
+
+test "the scrollback limits keep their values" {
+    assert DEFAULT_SCROLLBACK_LINES == 10_000
+    assert MAX_SCROLLBACK_LINES == 100_000
+}
+
+test "no scrollback keeps no history" {
+    let e = Engine.with_scrollback(proto.PtySize { cols: 8, rows: 2 }, 0)
+    for i in 0..50 { let _ = eng_feed(mut e, "line$i\r\n") }
+    assert e.scrollback_len() == 0
+}
+
+test "history is bounded rather than unbounded" {
+    let e = Engine.with_scrollback(proto.PtySize { cols: 80, rows: 2 }, 5)
+    let fed: u64 = 20_000
+    for i in 0..fed { let _ = eng_feed(mut e, "$i\r\n") }
+    // The emulator keeps whole pages, so the bound is the configured lines rounded up to pages.
+    assert e.scrollback_len() < fed
+}
+
+test "a snapshot tail is capped at the requested length" {
+    let e = eng(8, 2)
+    for i in 0..500 { let _ = eng_feed(mut e, "l$i\r\n") }
+    assert e.scrollback_len() > proto.DEFAULT_SCROLLBACK_TAIL
+    let snap = e.snapshot(proto.DEFAULT_SCROLLBACK_TAIL)
+    assert snap.scrollback_tail.len() == proto.DEFAULT_SCROLLBACK_TAIL
+    assert eng_text(snap.scrollback_tail[snap.scrollback_tail.len() - 1]).trim() == "l498"
+    assert eng(8, 2).snapshot(proto.DEFAULT_SCROLLBACK_TAIL).scrollback_tail.is_empty()
+}
+
+test "OSC 52 stores the clipboard and never answers a read" {
+    let e = eng(20, 2)
+    assert e.take_clipboard().is_none()
+    let _ = eng_feed(mut e, "\x1b]52;c;aGVsbG8=\x07")
+    assert e.take_clipboard() == .Some("hello")
+    assert e.take_clipboard().is_none()
+    assert e.take_pty_writes().is_empty()
+    let _ = eng_feed(mut e, "\x1b]52;c;?\x07")
+    assert e.take_clipboard().is_none()
+    assert e.take_pty_writes().is_empty()
+    assert eng_text(e.snapshot(0).visible[0]).trim().is_empty()
+}
+
+test "OSC 52 ignores selections other than the clipboard" {
+    let e = eng(80, 24)
+    let _ = eng_feed(mut e, "\x1b]52;p;aGVsbG8=\x07")
+    assert e.take_clipboard().is_none()
+}
+
+priv fn eng_osc52(text_len: u64, fill: str) -> str {
+    let plain = ""
+    for _ in 0..text_len { plain.push(fill) }
+    let out = "\x1b]52;c;"
+    std.enc.push_base64(mut out, std.bytes.of_str(plain), text_len, .Standard)
+    out.push("\x07")
+    out
+}
+
+test "an oversize clipboard payload is refused, not truncated" {
+    let e = eng(80, 24)
+    let _ = eng_feed(mut e, eng_osc52(MAX_CLIPBOARD_BYTES + 1, "a"))
+    assert e.take_clipboard().is_none()
+    let _ = eng_feed(mut e, eng_osc52(MAX_CLIPBOARD_BYTES, "b"))
+    let got = e.take_clipboard()
+    assert got.is_some()
+    if got is .Some(text) { assert text.len() == MAX_CLIPBOARD_BYTES }
+}
+
+test "the last clipboard write wins" {
+    let e = eng(80, 24)
+    let _ = eng_feed(mut e, "\x1b]52;c;Zmlyc3Q=\x07\x1b]52;c;c2Vjb25k\x07")
+    assert e.take_clipboard() == .Some("second")
+}
+
+test "DECSCUSR 0 resets to the beam" {
+    let e = eng(80, 24)
+    assert e.cursor().shape == .Beam
+    let _ = eng_feed(mut e, "\x1b[2 q")
+    assert e.cursor().shape == .Block
+    let _ = eng_feed(mut e, "\x1b[4 q")
+    assert e.cursor().shape == .Underline
+    let _ = eng_feed(mut e, "\x1b[0 q")
+    assert e.cursor().shape == .Beam
+    let _ = eng_feed(mut e, "\x1b[?25l")
+    assert e.cursor().shape == .Hidden
+    assert !e.cursor().visible
+}
+
+test "private modes parse" {
+    let e = eng(10, 2)
+    assert e.modes() == proto.TermModes {}
+    let _ = eng_feed(mut e, "\x1b[?1h")
+    assert e.modes().app_cursor_keys
+    let _ = eng_feed(mut e, "\x1b[?2004h")
+    assert e.modes().bracketed_paste
+    let _ = eng_feed(mut e, "\x1b[?1000h")
+    assert e.modes().mouse_mode == .Normal
+    let _ = eng_feed(mut e, "\x1b[?1002h")
+    assert e.modes().mouse_mode == .ButtonEvent
+    let _ = eng_feed(mut e, "\x1b[?1003h")
+    assert e.modes().mouse_mode == .AnyEvent
+    let _ = eng_feed(mut e, "\x1b[?1006h")
+    assert e.modes().mouse_sgr
+    let _ = eng_feed(mut e, "\x1b[?1004h")
+    assert e.modes().focus_events
+    let _ = eng_feed(mut e, "\x1b=")
+    assert e.modes().app_keypad
+    let _ = eng_feed(mut e, "\x1b[?1049h")
+    assert e.modes().alt_screen
+}
+
+test "a device-attributes query is answered down the PTY" {
+    let e = eng(10, 2)
+    let _ = eng_feed(mut e, "\x1b[6n")
+    assert e.take_pty_writes().view_of().eq(b"\x1b[1;1R"[..])
+    assert e.take_pty_writes().is_empty()
+}
+
+test "unsaturated growth keeps the history generation" {
+    let e = eng(8, 2)
+    let _ = eng_feed(mut e, "a\r\nb\r\nc\r\n")
+    assert e.scrollback_len() >= 1
+    let first = e.scrollback_generation()
+    let _ = eng_feed(mut e, "d\r\n")
+    assert e.scrollback_len() > 1
+    assert e.scrollback_generation() == first
+}
+
+test "a saturated history rewrites its generation" {
+    let e = Engine.with_scrollback(proto.PtySize { cols: 8, rows: 2 }, 2)
+    let before: u64 = 0
+    let len: u64 = 0
+    let saturated = false
+    let i: u64 = 0
+    while i < 100_000 && !saturated {
+        before = e.scrollback_generation()
+        len = e.scrollback_len()
+        let _ = eng_feed(mut e, "$i\r\n")
+        saturated = len > 0 && e.scrollback_len() == len
+        i += 1
+    }
+    assert saturated
+    // A ring-buffer scroll moves every cached history address.
+    assert e.scrollback_generation() != before
+}
+
+test "finish_sync releases a held synchronized frame" {
+    let e = eng(20, 2)
+    let _ = e.take_damage()
+    assert eng_feed(mut e, "\x1b[?2026h")
+    assert !eng_feed(mut e, "hidden")
+    assert !eng_text(e.snapshot(0).visible[0]).contains("hidden")
+    assert e.finish_sync()
+    assert eng_text(e.snapshot(0).visible[0]).contains("hidden")
+    assert !e.finish_sync()
+}
+
+test "an expired sync deadline publishes on the next feed" {
+    let e = eng(20, 2)
+    provide { std.sys.Clock.Test } {
+        let _ = e.feed("\x1b[?2026h"[..])
+        assert !e.feed("held"[..])
+        assert e.sync_deadline().is_some()
+        std.sys.Clock.Test.advance(std.time.millis(200))
+        assert e.feed(""[..])
+    }
+    assert eng_text(e.snapshot(0).visible[0]).contains("held")
+    assert e.sync_deadline().is_none()
+}
+
+test "the closing escape publishes the whole frame at once" {
+    let e = eng(20, 2)
+    let _ = eng_feed(mut e, "\x1b[?2026hone ")
+    assert !eng_feed(mut e, "two\x1b[?202")
+    assert eng_feed(mut e, "6lthree")
+    assert eng_text(e.snapshot(0).visible[0]).trim() == "one twothree"
+    assert e.sync_bytes_count() == 0
+}
+
+test "a new update after the end stays held" {
+    let e = eng(20, 2)
+    let _ = eng_feed(mut e, "\x1b[?2026hA")
+    let _ = eng_feed(mut e, "B\x1b[?2026l\x1b[?2026hC")
+    let shown = eng_text(e.snapshot(0).visible[0]).trim()
+    assert shown == "AB"
+    assert e.sync_bytes_count() > 0
+}
+
+test "a clear refilled within one feed rewrites the generation" {
+    let e = eng(8, 2)
+    let _ = eng_feed(mut e, "a\r\nb\r\nc\r\n")
+    let before = e.scrollback_generation()
+    let len = e.scrollback_len()
+    let _ = eng_feed(mut e, "\x1b[2J\x1b[3J\x1b[Hw\r\nx\r\ny\r\nz\r\n")
+    assert e.scrollback_len() >= len
+    assert e.scrollback_generation() != before
+}
+
+test "a clear held by a synchronized update rewrites the generation on release" {
+    let e = eng(8, 2)
+    let _ = eng_feed(mut e, "a\r\nb\r\nc\r\n")
+    let _ = eng_feed(mut e, "d\x1b[?2026h\x1b[2J\x1b[3J\x1b[Hw\r\nx\r\ny\r\nz\r\n")
+    let held = e.scrollback_generation()
+    let _ = eng_feed(mut e, "\x1b[?2026l")
+    assert e.scrollback_generation() != held
+}
+
+test "plain cells match the general conversion" {
+    let e = eng(20, 1)
+    let _ = eng_feed(mut e, "x~\u{e9}\x1b[31m\u{4e2d}\x1b[1m\u{1f600}\x1b[0me\u{301}")
+    let row = e.snapshot(0).visible[0]
+    assert row.cells[0] == proto.Cell { text: "x" }
+    assert row.cells[2] == proto.Cell { text: "\u{e9}" }
+    assert row.cells[3] == proto.Cell { text: "\u{4e2d}", fg: .Indexed(1), flags: proto.CELL_WIDE_CHAR }
+    assert row.cells[4].text == "" && row.cells[4].flags.contains(proto.CELL_WIDE_SPACER)
+    assert row.cells[5].flags == proto.CELL_BOLD.union(proto.CELL_WIDE_CHAR)
+    assert row.cells[7].text == "e\u{301}"
+    assert row.cells[8] == proto.Cell {}
+}
+
+test "the cursor on a wide character reports its lead cell" {
+    let e = eng(10, 1)
+    let _ = eng_feed(mut e, "a\u{4e16}b\x1b[1;3H")
+    assert e.cursor().col == 1
+}

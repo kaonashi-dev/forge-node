@@ -1,0 +1,66 @@
+/// Emulator cells and rows translated into the `proto` wire shapes.
+namespace term
+
+/// The engine never compresses its history, so every page it reads is resident.
+priv fn engine_cell_raw(s: vt.Screen, abs: u64, col: u64) -> u64 {
+    if abs >= s.pages.total_rows || col >= s.cols { return 0 }
+    let loc = s.pages.locate(abs)
+    std.buf.get<u64>(s.pages.pages[loc.page_id.to_u64()].cells, loc.cell_off + col)
+}
+
+priv fn engine_color(c: vt.Color) -> proto.Color {
+    match c {
+        .Default => .Default
+        .Indexed(i) => .Indexed(i)
+        .Rgb { r, g, b } => .Rgb(r, g, b)
+    }
+}
+
+priv fn engine_flags(st: vt.Style, width_bits: u64) -> proto.CellFlags {
+    let bits: u16 = 0
+    if st.has_attr(vt.ATTR_BOLD) { bits = bits | proto.CELL_BOLD.bits }
+    if st.has_attr(vt.ATTR_ITALIC) { bits = bits | proto.CELL_ITALIC.bits }
+    if !(st.underline is .None) { bits = bits | proto.CELL_UNDERLINE.bits }
+    if st.has_attr(vt.ATTR_REVERSE) { bits = bits | proto.CELL_INVERSE.bits }
+    if st.has_attr(vt.ATTR_DIM) { bits = bits | proto.CELL_DIM.bits }
+    if st.has_attr(vt.ATTR_STRIKE) { bits = bits | proto.CELL_STRIKEOUT.bits }
+    if st.has_attr(vt.ATTR_HIDDEN) { bits = bits | proto.CELL_HIDDEN.bits }
+    if width_bits == vt.WIDE_PRIMARY { bits = bits | proto.CELL_WIDE_CHAR.bits }
+    if width_bits == vt.WIDE_TAIL || width_bits == vt.WIDE_HEAD { bits = bits | proto.CELL_WIDE_SPACER.bits }
+    proto.CellFlags { bits }
+}
+
+/// Runs per cell under the core lock: the text is at most a grapheme, which stays in the inline
+/// `str` and allocates nothing; the blank default cell skips the style lookup entirely.
+priv fn engine_cell(p: vt.Page, raw: u64) -> proto.Cell {
+    if raw == 0 { return proto.Cell {} }
+    let c = vt.Cell.from_raw(raw)
+    let st = vt.resolve_cell_style(c, p.styles.get(c.style_id()))
+    let wb = c.width_bits()
+    let tb = c.tag_bits()
+    let text = ""
+    if wb == vt.WIDE_TAIL || wb == vt.WIDE_HEAD {
+    } else if tb == vt.TAG_GRAPHEME {
+        for cp in p.graphemes.get(c.grapheme_index()) { std.text.push_scalar(mut text, cp) }
+    } else if tb == vt.TAG_CODEPOINT && c.codepoint() != 0 {
+        std.text.push_scalar(mut text, c.codepoint())
+    } else {
+        text.push(" ")
+    }
+    proto.Cell { text, fg: engine_color(st.fg()), bg: engine_color(st.bg()), flags: engine_flags(st, wb) }
+}
+
+/// Columns `first..end` of absolute row `abs`; `wrapped` describes the whole row.
+priv fn engine_row(s: vt.Screen, abs: u64, first: u64, end: u64) -> proto.Row {
+    let cells = Vec.with_capacity<proto.Cell>(end - first)
+    if abs >= s.pages.total_rows {
+        for _ in first..end { cells.push(proto.Cell {}) }
+        return proto.Row { cells, wrapped: false }
+    }
+    let loc = s.pages.locate(abs)
+    let p = s.pages.pages[loc.page_id.to_u64()]
+    for col in first..end {
+        cells.push(engine_cell(p, std.buf.get<u64>(p.cells, loc.cell_off + col)))
+    }
+    proto.Row { cells, wrapped: s.row_meta(abs).is_wrapped() }
+}

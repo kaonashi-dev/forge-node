@@ -1,0 +1,584 @@
+/// Terminal-grid wire types (snapshot, delta, row, cell, cursor) and their MessagePack codec.
+namespace proto
+
+pub const DEFAULT_SCROLLBACK_TAIL: u64 = 200
+
+/// Allocation ceiling for untrusted viewport dimensions.
+pub const PTY_MAX_COLS: u16 = 1000
+pub const PTY_MAX_ROWS: u16 = 500
+
+@derive(Copy, Eq, Show)
+pub struct PtySize {
+    pub cols: u16 = 80
+    pub rows: u16 = 24
+    pub pixel_width: u16 = 0
+    pub pixel_height: u16 = 0
+}
+
+/// Clamp before the emulator allocates `cols * rows` cells; zero would divide by zero.
+pub fn PtySize.sanitized(s: PtySize) -> PtySize {
+    PtySize {
+        cols: std.num.clamp(s.cols, 1, PTY_MAX_COLS),
+        rows: std.num.clamp(s.rows, 1, PTY_MAX_ROWS),
+        ..s
+    }
+}
+
+/// Named 0–15 colors are folded into `Indexed`; `Default` is the terminal's default for the slot.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Default
+    Indexed(u8)
+    Rgb(u8, u8, u8)
+}
+
+const PACKED_RGB: u32 = 0x0100_0000
+
+/// One integer for the binary wire: `0` is `Default`, `1..=256` is `Indexed` shifted by one, and a
+/// high byte of 1 is `Rgb`; other high bytes are left for variants this enum may gain.
+pub fn Color.packed(c: Color) -> u32 {
+    match c {
+        .Default => 0
+        .Indexed(i) => i.to_u32() + 1
+        .Rgb(r, g, b) => PACKED_RGB | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+    }
+}
+
+pub fn Color.unpacked(v: u32) -> Option<Color> {
+    if v == 0 { return .Some(.Default) }
+    if v <= 256 { return .Some(.Indexed((v - 1).to_u8())) }
+    if v & 0xFF00_0000 == PACKED_RGB {
+        return .Some(.Rgb((v >> 16).to_u8(), (v >> 8).to_u8(), v.to_u8()))
+    }
+    .None
+}
+
+/// Per-cell rendering flags; travels as the bare integer so a delta row stays compact.
+@derive(Copy, Eq, Show)
+pub struct CellFlags {
+    pub bits: u16 = 0
+}
+
+pub const CELL_BOLD: CellFlags = CellFlags { bits: 1 }
+pub const CELL_ITALIC: CellFlags = CellFlags { bits: 2 }
+pub const CELL_UNDERLINE: CellFlags = CellFlags { bits: 4 }
+pub const CELL_INVERSE: CellFlags = CellFlags { bits: 8 }
+pub const CELL_DIM: CellFlags = CellFlags { bits: 16 }
+pub const CELL_STRIKEOUT: CellFlags = CellFlags { bits: 32 }
+pub const CELL_HIDDEN: CellFlags = CellFlags { bits: 64 }
+/// Leading cell of a wide (double-width) grapheme.
+pub const CELL_WIDE_CHAR: CellFlags = CellFlags { bits: 128 }
+/// Continuation cell of a wide grapheme; carries no text.
+pub const CELL_WIDE_SPACER: CellFlags = CellFlags { bits: 256 }
+
+pub fn CellFlags.contains(f: CellFlags, other: CellFlags) -> bool { f.bits & other.bits == other.bits }
+
+pub fn CellFlags.insert(mut f: CellFlags, other: CellFlags) { f.bits = f.bits | other.bits }
+
+pub fn CellFlags.remove(mut f: CellFlags, other: CellFlags) { f.bits = f.bits & ~other.bits }
+
+pub fn CellFlags.union(f: CellFlags, other: CellFlags) -> CellFlags { CellFlags { bits: f.bits | other.bits } }
+
+/// `text` holds the whole grapheme cluster; a wide grapheme's continuation cell has empty text and
+/// `CELL_WIDE_SPACER`.
+@derive(Eq, Show)
+pub struct Cell {
+    pub text: str = " "
+    pub fg: Color = .Default
+    pub bg: Color = .Default
+    pub flags: CellFlags = CellFlags {}
+}
+
+/// `wrapped` marks a soft line-wrap into the next row.
+@derive(Eq, Show)
+pub struct Row {
+    pub cells: Vec<Cell> = []
+    pub wrapped: bool = false
+}
+
+pub fn Row.blank(cols: u16) -> Row {
+    let cells = Vec.with_capacity<Cell>(cols.to_u64())
+    for _ in 0..cols.to_u64() { cells.push(Cell {}) }
+    Row { cells, wrapped: false }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorShape {
+    Block
+    Underline
+    Beam
+    Hidden
+}
+
+/// Position within the visible grid, 0-based.
+@derive(Copy, Eq, Show)
+pub struct Cursor {
+    pub line: u16 = 0
+    pub col: u16 = 0
+    pub shape: CursorShape = .Block
+    pub visible: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseMode {
+    Off
+    /// Mode 1000: button press/release only.
+    Normal
+    /// Mode 1002: button events plus motion while pressed.
+    ButtonEvent
+    /// Mode 1003: any motion.
+    AnyEvent
+}
+
+@derive(Copy, Eq, Show)
+pub struct TermModes {
+    pub alt_screen: bool = false
+    pub bracketed_paste: bool = false
+    pub app_cursor_keys: bool = false
+    pub app_keypad: bool = false
+    pub mouse_mode: MouseMode = .Off
+    /// SGR mouse encoding (mode 1006).
+    pub mouse_sgr: bool = false
+    pub focus_events: bool = false
+}
+
+/// Damage reported by the engine since the last poll.
+@derive(Eq, Show)
+pub enum Damage {
+    Full
+    Partial(Vec<u16>)
+    /// Inclusive column bounds for each damaged visible row.
+    Columns(Vec<(u16, u16, u16)>)
+}
+
+/// A row fragment; `first` is a zero-based column and `wrapped` describes the row.
+@derive(Eq, Show)
+pub struct CellPatch {
+    pub line: u16 = 0
+    pub first: u16 = 0
+    pub row: Row = Row {}
+}
+
+/// The whole grid at `seq`, sent on attach and on resync.
+@derive(Eq, Show)
+pub struct TerminalSnapshot {
+    pub seq: u64 = 0
+    pub size: PtySize = PtySize {}
+    pub visible: Vec<Row> = []
+    pub scrollback_tail: Vec<Row> = []
+    pub scrollback_len: u64 = 0
+    pub scrollback_generation: u64 = 0
+    pub cursor: Cursor = Cursor {}
+    pub modes: TermModes = TermModes {}
+    pub title: Option<str> = .None
+}
+
+/// The changed rows between two `seq` values.
+@derive(Eq, Show)
+pub struct TerminalDelta {
+    pub seq: u64 = 0
+    pub rows: Vec<(u16, Row)> = []
+    pub patches: Vec<CellPatch> = []
+    pub scrollback_len: u64 = 0
+    /// A changed generation invalidates cached history, including when its length is saturated.
+    pub scrollback_generation: u64 = 0
+    /// How many lines entered scrollback since the previous delta.
+    pub scrolled_lines: u32 = 0
+    pub cursor: Cursor = Cursor {}
+    pub modes: TermModes = TermModes {}
+}
+
+/// Whether the delta carries visible row `line`, as a whole row or a patch.
+pub fn TerminalDelta.changes_row(d: TerminalDelta, line: u16) -> bool {
+    for entry in d.rows { if entry.0 == line { return true } }
+    for p in d.patches { if p.line == line { return true } }
+    false
+}
+
+/// A block of scrollback rows returned by `FetchScrollback`.
+@derive(Eq, Show)
+pub struct ScrollbackRows {
+    pub generation: u64 = 0
+    /// Aligns a history read with the authoritative viewport when output raced the request.
+    pub snapshot: Option<Box<TerminalSnapshot>> = .None
+    /// Absolute scrollback line of the first row (0 = oldest); signed on the wire.
+    pub from_line: i64 = 0
+    pub rows: Vec<Row> = []
+}
+
+priv fn term_bad(r: msgpack.Reader) -> msgpack.Error {
+    msgpack.Error { at: r.pos(), fault: .InvalidFormat { byte: 0 } }
+}
+
+priv fn term_u16(mut r: msgpack.Reader) -> u16 fails { msgpack.Error } { r.read_uint16()? }
+
+pub fn Color.write(c: Color, mut w: msgpack.Writer) { w.write_uint32(c.packed()) }
+
+pub fn Color.read(mut r: msgpack.Reader) -> Color fails { msgpack.Error } {
+    let v = r.read_uint32()?
+    let .Some(c) = Color.unpacked(v) else { fail term_bad(r) }
+    c
+}
+
+/// Four positional fields: names would otherwise repeat for every cell of every frame.
+pub fn Cell.write(c: Cell, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_array_len(4)
+    w.write_str(c.text)?
+    c.fg.write(mut w)
+    c.bg.write(mut w)
+    w.write_uint16(c.flags.bits)
+}
+
+pub fn Cell.read(mut r: msgpack.Reader) -> Cell fails { msgpack.Error } {
+    if r.read_array_len()? != 4 { fail term_bad(r) }
+    let text = r.read_str()?
+    let fg = Color.read(mut r)?
+    let bg = Color.read(mut r)?
+    let bits = term_u16(mut r)?
+    Cell { text, fg, bg, flags: CellFlags { bits } }
+}
+
+pub fn Row.write(row: Row, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(2)
+    w.write_str("cells")?
+    w.write_array_len(row.cells.len().to_u32())
+    for c in row.cells { c.write(mut w)? }
+    w.write_str("wrapped")?
+    w.write_bool(row.wrapped)
+}
+
+pub fn Row.read(mut r: msgpack.Reader) -> Row fails { msgpack.Error } {
+    let row = Row {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "cells" => {
+                let len = r.read_array_len()?.to_u64()
+                row.cells = Vec.with_capacity<Cell>(len)
+                for _ in 0..len { row.cells.push(Cell.read(mut r)?) }
+            }
+            "wrapped" => row.wrapped = r.read_bool()?
+            _ => r.skip_value()?
+        }
+    }
+    row
+}
+
+priv fn term_write_rows(rows: Vec<Row>, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_array_len(rows.len().to_u32())
+    for row in rows { row.write(mut w)? }
+}
+
+priv fn term_read_rows(mut r: msgpack.Reader) -> Vec<Row> fails { msgpack.Error } {
+    let len = r.read_array_len()?.to_u64()
+    let rows = Vec.with_capacity<Row>(len)
+    for _ in 0..len { rows.push(Row.read(mut r)?) }
+    rows
+}
+
+pub fn PtySize.write(s: PtySize, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(4)
+    w.write_str("cols")?
+    w.write_uint16(s.cols)
+    w.write_str("rows")?
+    w.write_uint16(s.rows)
+    w.write_str("pixel_width")?
+    w.write_uint16(s.pixel_width)
+    w.write_str("pixel_height")?
+    w.write_uint16(s.pixel_height)
+}
+
+pub fn PtySize.read(mut r: msgpack.Reader) -> PtySize fails { msgpack.Error } {
+    let s = PtySize {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "cols" => s.cols = term_u16(mut r)?
+            "rows" => s.rows = term_u16(mut r)?
+            "pixel_width" => s.pixel_width = term_u16(mut r)?
+            "pixel_height" => s.pixel_height = term_u16(mut r)?
+            _ => r.skip_value()?
+        }
+    }
+    s
+}
+
+priv fn term_shape_name(s: CursorShape) -> str {
+    match s {
+        .Block => "Block"
+        .Underline => "Underline"
+        .Beam => "Beam"
+        .Hidden => "Hidden"
+    }
+}
+
+pub fn Cursor.write(c: Cursor, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(4)
+    w.write_str("line")?
+    w.write_uint16(c.line)
+    w.write_str("col")?
+    w.write_uint16(c.col)
+    w.write_str("shape")?
+    w.write_str(term_shape_name(c.shape))?
+    w.write_str("visible")?
+    w.write_bool(c.visible)
+}
+
+pub fn Cursor.read(mut r: msgpack.Reader) -> Cursor fails { msgpack.Error } {
+    let c = Cursor {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "line" => c.line = term_u16(mut r)?
+            "col" => c.col = term_u16(mut r)?
+            "shape" => c.shape = match r.read_str()? {
+                "Block" => .Block
+                "Underline" => .Underline
+                "Beam" => .Beam
+                "Hidden" => .Hidden
+                _ => fail term_bad(r)
+            }
+            "visible" => c.visible = r.read_bool()?
+            _ => r.skip_value()?
+        }
+    }
+    c
+}
+
+priv fn term_mouse_name(m: MouseMode) -> str {
+    match m {
+        .Off => "Off"
+        .Normal => "Normal"
+        .ButtonEvent => "ButtonEvent"
+        .AnyEvent => "AnyEvent"
+    }
+}
+
+pub fn TermModes.write(m: TermModes, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(7)
+    w.write_str("alt_screen")?
+    w.write_bool(m.alt_screen)
+    w.write_str("bracketed_paste")?
+    w.write_bool(m.bracketed_paste)
+    w.write_str("app_cursor_keys")?
+    w.write_bool(m.app_cursor_keys)
+    w.write_str("app_keypad")?
+    w.write_bool(m.app_keypad)
+    w.write_str("mouse_mode")?
+    w.write_str(term_mouse_name(m.mouse_mode))?
+    w.write_str("mouse_sgr")?
+    w.write_bool(m.mouse_sgr)
+    w.write_str("focus_events")?
+    w.write_bool(m.focus_events)
+}
+
+pub fn TermModes.read(mut r: msgpack.Reader) -> TermModes fails { msgpack.Error } {
+    let m = TermModes {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "alt_screen" => m.alt_screen = r.read_bool()?
+            "bracketed_paste" => m.bracketed_paste = r.read_bool()?
+            "app_cursor_keys" => m.app_cursor_keys = r.read_bool()?
+            "app_keypad" => m.app_keypad = r.read_bool()?
+            "mouse_mode" => m.mouse_mode = match r.read_str()? {
+                "Off" => .Off
+                "Normal" => .Normal
+                "ButtonEvent" => .ButtonEvent
+                "AnyEvent" => .AnyEvent
+                _ => fail term_bad(r)
+            }
+            "mouse_sgr" => m.mouse_sgr = r.read_bool()?
+            "focus_events" => m.focus_events = r.read_bool()?
+            _ => r.skip_value()?
+        }
+    }
+    m
+}
+
+pub fn CellPatch.write(p: CellPatch, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(3)
+    w.write_str("line")?
+    w.write_uint16(p.line)
+    w.write_str("first")?
+    w.write_uint16(p.first)
+    w.write_str("row")?
+    p.row.write(mut w)?
+}
+
+pub fn CellPatch.read(mut r: msgpack.Reader) -> CellPatch fails { msgpack.Error } {
+    let p = CellPatch {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "line" => p.line = term_u16(mut r)?
+            "first" => p.first = term_u16(mut r)?
+            "row" => p.row = Row.read(mut r)?
+            _ => r.skip_value()?
+        }
+    }
+    p
+}
+
+pub fn TerminalSnapshot.write(s: TerminalSnapshot, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(9)
+    w.write_str("seq")?
+    w.write_uint64(s.seq)
+    w.write_str("size")?
+    s.size.write(mut w)?
+    w.write_str("visible")?
+    term_write_rows(s.visible, mut w)?
+    w.write_str("scrollback_tail")?
+    term_write_rows(s.scrollback_tail, mut w)?
+    w.write_str("scrollback_len")?
+    w.write_uint64(s.scrollback_len)
+    w.write_str("scrollback_generation")?
+    w.write_uint64(s.scrollback_generation)
+    w.write_str("cursor")?
+    s.cursor.write(mut w)?
+    w.write_str("modes")?
+    s.modes.write(mut w)?
+    w.write_str("title")?
+    match s.title {
+        .Some(t) => w.write_str(t)?
+        .None => w.write_nil()
+    }
+}
+
+pub fn TerminalSnapshot.read(mut r: msgpack.Reader) -> TerminalSnapshot fails { msgpack.Error } {
+    let s = TerminalSnapshot {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "seq" => s.seq = r.read_uint64()?
+            "size" => s.size = PtySize.read(mut r)?
+            "visible" => s.visible = term_read_rows(mut r)?
+            "scrollback_tail" => s.scrollback_tail = term_read_rows(mut r)?
+            "scrollback_len" => s.scrollback_len = r.read_uint64()?
+            "scrollback_generation" => s.scrollback_generation = r.read_uint64()?
+            "cursor" => s.cursor = Cursor.read(mut r)?
+            "modes" => s.modes = TermModes.read(mut r)?
+            "title" => s.title = if r.peek_kind()? is .Nil { r.read_nil()?; .None } else { .Some(r.read_str()?) }
+            _ => r.skip_value()?
+        }
+    }
+    s
+}
+
+pub fn TerminalDelta.write(d: TerminalDelta, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(8)
+    w.write_str("seq")?
+    w.write_uint64(d.seq)
+    w.write_str("rows")?
+    w.write_array_len(d.rows.len().to_u32())
+    for entry in d.rows {
+        w.write_array_len(2)
+        w.write_uint16(entry.0)
+        entry.1.write(mut w)?
+    }
+    w.write_str("patches")?
+    w.write_array_len(d.patches.len().to_u32())
+    for p in d.patches { p.write(mut w)? }
+    w.write_str("scrollback_len")?
+    w.write_uint64(d.scrollback_len)
+    w.write_str("scrollback_generation")?
+    w.write_uint64(d.scrollback_generation)
+    w.write_str("scrolled_lines")?
+    w.write_uint32(d.scrolled_lines)
+    w.write_str("cursor")?
+    d.cursor.write(mut w)?
+    w.write_str("modes")?
+    d.modes.write(mut w)?
+}
+
+pub fn TerminalDelta.read(mut r: msgpack.Reader) -> TerminalDelta fails { msgpack.Error } {
+    let d = TerminalDelta {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "seq" => d.seq = r.read_uint64()?
+            "rows" => {
+                let len = r.read_array_len()?.to_u64()
+                d.rows = Vec.with_capacity<(u16, Row)>(len)
+                for _ in 0..len {
+                    if r.read_array_len()? != 2 { fail term_bad(r) }
+                    let line = term_u16(mut r)?
+                    d.rows.push((line, Row.read(mut r)?))
+                }
+            }
+            "patches" => {
+                let len = r.read_array_len()?.to_u64()
+                d.patches = Vec.with_capacity<CellPatch>(len)
+                for _ in 0..len { d.patches.push(CellPatch.read(mut r)?) }
+            }
+            "scrollback_len" => d.scrollback_len = r.read_uint64()?
+            "scrollback_generation" => d.scrollback_generation = r.read_uint64()?
+            "scrolled_lines" => d.scrolled_lines = r.read_uint32()?
+            "cursor" => d.cursor = Cursor.read(mut r)?
+            "modes" => d.modes = TermModes.read(mut r)?
+            _ => r.skip_value()?
+        }
+    }
+    d
+}
+
+pub fn ScrollbackRows.write(b: ScrollbackRows, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(4)
+    w.write_str("generation")?
+    w.write_uint64(b.generation)
+    w.write_str("snapshot")?
+    match b.snapshot {
+        .Some(s) => s.view().write(mut w)?
+        .None => w.write_nil()
+    }
+    w.write_str("from_line")?
+    w.write_int64(b.from_line)
+    w.write_str("rows")?
+    term_write_rows(b.rows, mut w)?
+}
+
+pub fn ScrollbackRows.read(mut r: msgpack.Reader) -> ScrollbackRows fails { msgpack.Error } {
+    let b = ScrollbackRows {}
+    let n = r.read_map_len()?
+    for _ in 0..n {
+        match r.read_str()? {
+            "generation" => b.generation = r.read_uint64()?
+            "snapshot" => b.snapshot = if r.peek_kind()? is .Nil {
+                r.read_nil()?
+                .None
+            } else {
+                .Some(Box.new(TerminalSnapshot.read(mut r)?))
+            }
+            "from_line" => b.from_line = r.read_int64()?
+            "rows" => b.rows = term_read_rows(mut r)?
+            _ => r.skip_value()?
+        }
+    }
+    b
+}
+
+pub fn TerminalSnapshot.to_msgpack(s: TerminalSnapshot) -> Vec<u8> fails { msgpack.Error } {
+    let w = msgpack.Writer.new()
+    s.write(mut w)?
+    w.finish()
+}
+
+pub fn TerminalSnapshot.from_msgpack(bytes: [u8]) -> TerminalSnapshot fails { msgpack.Error } {
+    let r = msgpack.Reader.new(bytes)?
+    let s = TerminalSnapshot.read(mut r)?
+    r.expect_end()?
+    s
+}
+
+pub fn TerminalDelta.to_msgpack(d: TerminalDelta) -> Vec<u8> fails { msgpack.Error } {
+    let w = msgpack.Writer.new()
+    d.write(mut w)?
+    w.finish()
+}
+
+pub fn TerminalDelta.from_msgpack(bytes: [u8]) -> TerminalDelta fails { msgpack.Error } {
+    let r = msgpack.Reader.new(bytes)?
+    let d = TerminalDelta.read(mut r)?
+    r.expect_end()?
+    d
+}

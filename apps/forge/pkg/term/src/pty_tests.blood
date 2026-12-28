@@ -1,0 +1,104 @@
+namespace term
+
+priv fn pty_spec(move script: str) -> SpawnSpec {
+    SpawnSpec {
+        program: "/bin/sh"
+        args: ["-c", script]
+        cwd: "/"
+        env: [("PATH", "/usr/bin:/bin"), ("FORGE_PROBE", "set")]
+    }
+}
+
+priv const PTY_TEST_WAIT_NS: u64 = 5_000_000_000
+
+/// Reads until EOF (or a stall), keeping what arrived.
+priv fn pty_read_all(child: PtyChild) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    let reader = child.reader()?
+    let out = std.bytes.Bytes.new()
+    let failed: Option<std.sys.IoError> = .None
+    loop {
+        let step = try { reader.read_within(mut out, .Some(PTY_TEST_WAIT_NS))? } catch {
+            e => {
+                failed = .Some(e)
+                ReadOutcome.Eof
+            }
+        }
+        if !(step is .Data(_)) { break }
+    }
+    reader.close()
+    if failed is .Some(e) { fail e }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Waits for `ready`, records who owns the foreground, answers with a line, then reads to EOF.
+priv fn pty_converse(child: PtyChild) -> (Option<i32>, str) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let reader = child.reader()?
+    let writer = child.writer() catch {
+        e => {
+            reader.close()
+            fail e
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let owner: Option<i32> = .None
+    let result: Result<(), std.sys.IoError> = try {
+        while !std.text.from_utf8_lossy(out.view_of()).contains("ready") {
+            if reader.read_within(mut out, .Some(PTY_TEST_WAIT_NS))? is .Eof | .TimedOut { break }
+        }
+        owner = child.foreground_process_group()
+        child.resize(proto.PtySize { cols: 0, rows: 65535 })?
+        writer.write_all(b"abc\n"[..])?
+        while reader.read_within(mut out, .Some(PTY_TEST_WAIT_NS))? is .Data(_) {}
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    reader.close()
+    writer.close()
+    if result is .Err(e) { fail e }
+    (owner, std.text.from_utf8_lossy(out.view_of()))
+}
+
+test "a child gets exactly the environment it was given and its output reaches the reader" {
+    provide { pty.PtySys, std.os.Libc } {
+        let child = PtyChild.spawn(pty_spec("printf '%s|%s|' \"$$FORGE_PROBE\" \"$$HOME\"; printf hi"), proto.PtySize {})?
+        let pid = child.child_pid()
+        // A setsid child leads its own group, and that value does not move.
+        let group = child.process_group()
+        let text = try pty_read_all(child)
+        let status = child.close()
+        assert pid > 0
+        assert group == pid.to_i32()
+        assert text is .Ok(t) && t.contains("set||hi")
+        assert status == ExitStatus { code: .Some(0) }
+    }
+}
+
+test "the child owns the foreground until a writer answers it" {
+    provide { pty.PtySys, std.os.Libc } {
+        let child = PtyChild.spawn(pty_spec("printf ready; read line; printf \"got:%s\" \"$$line\""), proto.PtySize { cols: 40, rows: 10 })?
+        let group = child.process_group()
+        let talk = try pty_converse(child)
+        let status = child.close()
+        assert talk is .Ok((owner, text)) && owner == .Some(group) && text.contains("got:abc")
+        assert status.code == .Some(0)
+    }
+}
+
+test "a timed read with nothing to read times out" {
+    provide { pty.PtySys, std.os.Libc } {
+        let child = PtyChild.spawn(pty_spec("read line"), proto.PtySize {})?
+        let reader = child.reader() catch {
+            e => {
+                let _ = child.kill_and_close()
+                fail e
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        let first = try reader.read_within(mut out, .Some(50_000_000))
+        reader.close()
+        let status = child.kill_and_close()
+        assert first == .Ok(ReadOutcome.TimedOut)
+        assert status.code.is_none()
+    }
+}
