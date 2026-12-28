@@ -144,6 +144,10 @@ pub fn Core.on_spawned(mut core: Core, reply: Option<Reply>, session_id: proto.I
         .Ok(c) => core.install_terminal(session_id, move c)
         .Err(reason) => .Err(reason)
     }
+    if core.editors.contains(session_id) {
+        core.on_editor_spawned(reply, session_id, move installed)
+        return
+    }
     match installed {
         .Ok(terminal_id) => {
             match core.set_session_state(session_id, .Running, .Some(terminal_id)) {

@@ -1,0 +1,64 @@
+namespace daemon
+
+test "a watch cannot leave the checkout, through a symlink or a parent step" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("forge-watch")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let outside = std.r#test.TempDir.with_prefix("forge-watch-out")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        std.sys.Fs.symlink(outside.path(), std.path.join(root.path(), "escape"))?
+        assert resolve_watch(root.path(), ["escape"]).is_err()
+        assert resolve_watch(root.path(), [".."]).is_err()
+        assert resolve_watch(root.path(), ["/etc"]).is_err()
+    }
+}
+
+test "the budget refuses a request whole, and one directory asked twice is watched once" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("forge-watch")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let many: Vec<str> = []
+        for _ in 0..MAX_WATCH_DIRECTORIES + 1 { many.push("") }
+        assert resolve_watch(root.path(), many).is_err()
+        assert resolve_watch(root.path(), ["x".repeat(MAX_WATCH_PATH_BYTES + 1)]).is_err()
+        let plan = match resolve_watch(root.path(), ["", ""]) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        assert plan.dirs.len() == 1
+        let missing = match resolve_watch(root.path(), ["gone"]) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        assert missing.dirs.is_empty()
+    }
+}
+
+test "a change under a symlinked directory is reported under the name the client used" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("forge-watch")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        std.sys.Fs.make_dir_all(std.path.join(root.path(), "real"))?
+        std.sys.Fs.symlink("real", std.path.join(root.path(), "alias"))?
+        let plan = match resolve_watch(root.path(), ["alias"]) { .Ok(p) => p, .Err(_) => { assert false; return } }
+        let changed: Vec<str> = []
+        let event = std.path.join(std.path.join(plan.root, "real"), "new.txt")
+        assert !collect_watch_paths(plan, event, mut changed)
+        assert changed.contains("alias/new.txt")
+        assert changed.contains("real/new.txt")
+    }
+}
+
+test "only a watched directory and its direct children are reported" {
+    let plan = WatchPlan { root: "/w", dirs: [WatchDir { physical: "/w", aliases: ["/w"] }] }
+    let changed: Vec<str> = []
+    assert !collect_watch_paths(plan, "/w/a.txt", mut changed)
+    assert !collect_watch_paths(plan, "/w/deep/b.txt", mut changed)
+    assert !collect_watch_paths(plan, "/w/a.txt", mut changed)
+    assert changed == ["a.txt"]
+}
+
+test "a batch past its path budget becomes a rescan" {
+    let plan = WatchPlan { root: "/w", dirs: [WatchDir { physical: "/w", aliases: ["/w"] }] }
+    let changed: Vec<str> = []
+    let over = false
+    for i in 0..MAX_WATCH_BATCH_PATHS + 1 {
+        if collect_watch_paths(plan, "/w/f$i", mut changed) { over = true }
+    }
+    assert over
+    assert changed.len() == MAX_WATCH_BATCH_PATHS
+}

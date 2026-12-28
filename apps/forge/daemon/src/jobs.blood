@@ -30,6 +30,14 @@ pub linear enum Job {
     /// Signal each group, wait out the grace while any lives, then SIGKILL the survivors.
     KillGroups { reply: Reply, groups: Vec<(i32, i32)>, grace_ns: u64, then: AfterKill }
     Files { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
+    EditorOpen { reply: Option<Reply>, workspace_id: proto.Id, root: str, path: str, line: Option<u32>, read_only: bool, autosave: bool, program: EditorProgram, reveal: Option<EditorReveal> }
+    EditorSave { session_id: proto.Id, request_id: u64, root: str, path: str, text: str, expected: str }
+    EditorRead { session_id: proto.Id, root: str, path: str, purpose: EditorReadFor }
+    EditorMarks { session_id: proto.Id, root: str, path: str, lines: u64 }
+    EditorHunk { session_id: proto.Id, request_id: u64, root: str, path: str, line: u32 }
+    EditorRename { reply: Reply, workspace_id: proto.Id, root: str, from: str, to: str, editors: Vec<(proto.Id, str)> }
+    LaneFiles { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
+    ResolveWatch { reply: Reply, workspace_id: proto.Id, generation: u64, root: str, directories: Vec<str> }
 }
 
 @derive(Eq, Show)
@@ -50,6 +58,17 @@ pub linear enum Done {
     Killed { reply: Reply, then: AfterKill, failed: u64 }
     /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
     Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
+    EditorOpened { reply: Option<Reply>, workspace_id: proto.Id, opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, reveal: Option<EditorReveal> }
+    EditorSaved { session_id: proto.Id, request_id: u64, path: str, text: str, outcome: SaveOutcome }
+    EditorRead { session_id: proto.Id, path: str, purpose: EditorReadFor, read: DiskRead }
+    EditorMarks { session_id: proto.Id, path: str, marks: Option<Vec<editor_wire.WireMark>> }
+    EditorHunk { session_id: proto.Id, request_id: u64, hunk: Option<git.Hunk> }
+    EditorRenamed { reply: Reply, workspace_id: proto.Id, from: str, to: str, result: Result<Vec<(proto.Id, str)>, proto.ProtocolError> }
+    LaneAnswered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
+    WatchResolved { reply: Reply, workspace_id: proto.Id, generation: u64, directories: Vec<str>, plan: Result<WatchPlan, proto.ProtocolError> }
+    /// From a watcher thread, not a worker: workspace-relative paths, or one empty path for a rescan.
+    FilesChanged { client: u64, generation: u64, workspace_id: proto.Id, paths: Vec<str> }
+    WatchStarted { reply: Reply, started: Result<(), proto.ProtocolError> }
 }
 
 pub linear struct Jobs {
@@ -201,6 +220,23 @@ pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Cloc
             let (body, changed) = run_file_op(workspace_id, root, move op)
             .Answered { reply, body, workspace_id, changed }
         }
+        .EditorOpen { reply, workspace_id, root, path, line, read_only, autosave, program, reveal } => .EditorOpened { reply, workspace_id, opened: read_editor_buffer(root, path, program), line, read_only, autosave, reveal }
+        .EditorSave { session_id, request_id, root, path, text, expected } => {
+            let outcome = save_editor_buffer(root, path, text, expected)
+            .EditorSaved { session_id, request_id, path, text, outcome }
+        }
+        .EditorRead { session_id, root, path, purpose } => .EditorRead { session_id, path: path.clone(), purpose, read: read_editor_disk(root, path) }
+        .EditorMarks { session_id, root, path, lines } => .EditorMarks { session_id, path: path.clone(), marks: read_editor_marks(root, path, lines) }
+        .EditorHunk { session_id, request_id, root, path, line } => {
+            let hunk: Option<git.Hunk> = match (try git.file_hunk(root, path, line)) { .Ok(h) => h, .Err(_) => .None }
+            .EditorHunk { session_id, request_id, hunk }
+        }
+        .EditorRename { reply, workspace_id, root, from, to, editors } => .EditorRenamed { reply, workspace_id, result: rename_with_editors(root, from, to, editors), from, to }
+        .LaneFiles { reply, workspace_id, root, op } => {
+            let (body, changed) = run_file_op(workspace_id, root, move op)
+            .LaneAnswered { reply, body, workspace_id, changed }
+        }
+        .ResolveWatch { reply, workspace_id, generation, root, directories } => .WatchResolved { reply, workspace_id, generation, plan: resolve_watch(root, directories), directories }
     }
 }
 
@@ -236,6 +272,8 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         }
         .Discard { child } => { let _ = child.kill_and_close() }
         .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
+        .EditorOpen { .. } | .EditorSave { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRename { .. } | .LaneFiles { .. } => {}
+        .ResolveWatch { .. } => {}
     }
 }
 
@@ -246,6 +284,8 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
             .Err(_) => {}
         }
         .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
+        .EditorOpened { .. } | .EditorSaved { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRenamed { .. } | .LaneAnswered { .. } => {}
+        .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } => {}
     }
 }
 

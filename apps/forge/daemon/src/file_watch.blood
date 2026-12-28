@@ -1,0 +1,299 @@
+/// Directory watches for one connection. `WatchFiles` replaces that connection's non-recursive
+/// interests; every path is canonicalized inside the checkout on a worker before it is watched,
+/// and the watch dies with the connection. A watcher thread hands batches to the reactor through
+/// a queue of at most `WATCH_QUEUE` batches: when it is full, or a batch is too big, the thread
+/// raises one flag that becomes a single empty-path `FileChanged`, never a growing set.
+namespace daemon
+
+pub const MAX_WATCH_DIRECTORIES: u64 = 128
+pub const MAX_WATCH_PATH_BYTES: u64 = 4096
+/// Paths one batch may name before it becomes a rescan.
+pub const MAX_WATCH_BATCH_PATHS: u64 = 32
+pub const WATCH_QUEUE: u64 = 16
+pub const WATCH_COALESCE_MS: u64 = 150
+/// How long the watcher thread waits for events before it looks at its stop flag.
+priv const WATCH_SLICE_MS: u64 = 250
+
+/// One canonical directory and the spellings a client asked for it by: a listing reached through
+/// a symlink is refreshed under the name the client used.
+@derive(Eq, Show)
+pub struct WatchDir {
+    pub physical: str
+    pub aliases: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct WatchPlan {
+    pub root: str
+    pub dirs: Vec<WatchDir>
+}
+
+/// The running watcher of one connection. `retired` ones are stopping and are joined once finished.
+pub linear struct WatchHold {
+    pub client: u64
+    pub generation: u64
+    pub workspace_id: proto.Id
+    pub interests: Vec<str>
+    pub retired: bool = false
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    pub queued: std.sync.Shared<std.sync.Atomic<u64>>
+    pub thread: std.sys.Thread<()>
+}
+
+pub fn watch_over_budget(directories: [str]) -> bool {
+    if directories.len() > MAX_WATCH_DIRECTORIES { return true }
+    for d in directories { if d.len() > MAX_WATCH_PATH_BYTES { return true } }
+    false
+}
+
+/// Every requested directory, canonicalized inside the checkout. One that does not exist or is not
+/// a directory is skipped; one that escapes refuses the whole request.
+pub fn resolve_watch(root: str, directories: [str]) -> Result<WatchPlan, proto.ProtocolError> needs { std.sys.Fs } {
+    if watch_over_budget(directories) { return .Err(proto.ProtocolError.invalid_request("file watch exceeds directory budget")) }
+    let canonical = std.sys.Fs.resolve(root) catch { std.sys.IoError { kind, .. } => return .Err(proto.ProtocolError.invalid_request("file watch unavailable: ${kind.message()}")) }
+    let dirs: Vec<WatchDir> = []
+    for relative in directories {
+        if relative.starts_with("/") { return .Err(proto.ProtocolError.invalid_request("watch path escapes workspace")) }
+        for part in relative.split("/") {
+            if part == ".." { return .Err(proto.ProtocolError.invalid_request("watch path escapes workspace")) }
+        }
+        let spelled = if relative.is_empty() { canonical.clone() } else { std.path.join(canonical, relative) }
+        let .Ok(physical) = try std.sys.Fs.resolve(spelled) else { continue }
+        if watch_relative(canonical, physical).is_none() { return .Err(proto.ProtocolError.invalid_request("watch path escapes workspace")) }
+        if !is_dir(physical) { continue }
+        let placed = false
+        for d in mut dirs {
+            if d.physical == physical {
+                if !d.aliases.contains(spelled) { d.aliases.push(spelled.clone()) }
+                placed = true
+            }
+        }
+        if !placed { dirs.push(WatchDir { physical, aliases: [spelled] }) }
+    }
+    .Ok(WatchPlan { root: canonical, dirs })
+}
+
+/// `path` relative to `root`, or none outside it; the root itself is the empty path.
+pub fn watch_relative(root: str, path: str) -> Option<str> {
+    if path == root { return .Some("") }
+    if path.len() > root.len() && path.starts_with(root) && path.byte(root.len()) == '/' {
+        let rest: view str = path[root.len() + 1..]
+        return .Some(rest.to_owned())
+    }
+    .None
+}
+
+/// The workspace-relative paths one event means to a client: the path itself when it is a watched
+/// directory or a direct child of one, and the same path under every other spelling of that
+/// directory. True when the batch must become a rescan instead.
+pub fn collect_watch_paths(plan: WatchPlan, path: str, mut pending: Vec<str>) -> bool {
+    let parent = std.path.parent(path) ?? ""
+    let matched = false
+    for d in plan.dirs {
+        if path != d.physical && parent != d.physical { continue }
+        matched = true
+        let suffix: view str = path[d.physical.len()..]
+        for alias in d.aliases {
+            if alias == d.physical { continue }
+            if alias.len() + suffix.len() + 1 > MAX_WATCH_PATH_BYTES { return true }
+            let spelled = "$alias$suffix"
+            if watch_relative(plan.root, spelled) is .Some(rel) {
+                if push_watch_path(mut pending, rel) { return true }
+            }
+        }
+    }
+    if !matched { return false }
+    if watch_relative(plan.root, path) is .Some(rel) { return push_watch_path(mut pending, rel) }
+    false
+}
+
+priv fn push_watch_path(mut pending: Vec<str>, rel: str) -> bool {
+    if pending.contains(rel) { return false }
+    if pending.len() >= MAX_WATCH_BATCH_PATHS { return true }
+    pending.push(rel.clone())
+    false
+}
+
+priv fn watcher_main(move plan: WatchPlan, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move stop: std.sync.Shared<std.sync.Atomic<u64>>, move queued: std.sync.Shared<std.sync.Atomic<u64>>, client: u64, generation: u64, workspace_id: proto.Id, reply: Reply) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, pty.PtySys } {
+    let opened: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: [], coalesce_ms: WATCH_COALESCE_MS, gitignore: false })
+    match move opened {
+        .Ok(w) => {
+            for d in plan.dirs { let _ = w.attach(d.physical) }
+            match sink.send(Done.WatchStarted { reply, started: .Ok(()) }) {
+                .Ok(_) => waker.wake()
+                .Err(e) => drop_done(send_error_item(move e))
+            }
+            let batch: Vec<watch.Event> = []
+            let over: Vec<watch.Overflow> = []
+            let rescan = false
+            loop {
+                if stop.with({ a => a.load(.Acquire) }) != 0 { break }
+                batch.clear()
+                let polled = try w.next_batch(mut batch, WATCH_SLICE_MS)
+                if polled is .Err(_) { rescan = true }
+                over.clear()
+                if w.take_overflow(mut over) > 0 { rescan = true }
+                let paths: Vec<str> = []
+                for e in batch {
+                    if e.path.len() > MAX_WATCH_PATH_BYTES || collect_watch_paths(plan, e.path, mut paths) { rescan = true }
+                }
+                if !rescan && paths.is_empty() { continue }
+                if queued.with({ a => a.load(.Acquire) }) >= WATCH_QUEUE {
+                    rescan = true
+                    continue
+                }
+                let sent: Vec<str> = if rescan { [""] } else { paths }
+                queued.with { a => let _ = a.fetch_add(1, .AcqRel) }
+                match sink.send(Done.FilesChanged { client, generation, workspace_id, paths: sent }) {
+                    .Ok(_) => waker.wake()
+                    .Err(e) => {
+                        drop_done(send_error_item(move e))
+                        break
+                    }
+                }
+                rescan = false
+                if polled is .Err(_) { break }
+            }
+            watch.Watch.close(move w)
+        }
+        .Err(_) => {
+            match sink.send(Done.WatchStarted { reply, started: .Err(proto.ProtocolError.invalid_request("file watch unavailable")) }) {
+                .Ok(_) => waker.wake()
+                .Err(e) => drop_done(send_error_item(move e))
+            }
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move queued)
+}
+
+pub fn Core.watch_files(mut core: Core, reply: Reply, workspace_id: proto.Id, move directories: Vec<str>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if watch_over_budget(directories) { return .Now(.Err(proto.ProtocolError.invalid_request("file watch exceeds directory budget"))) }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let root = w.path.clone()
+    let generation = core.next_watch_generation
+    core.next_watch_generation += 1
+    core.watch_generations.insert(reply.client, generation)
+    core.join_finished_watchers()
+    if directories.is_empty() {
+        core.retire_watch(reply.client)
+        return .Now(.Ok(.Ack))
+    }
+    if !core.jobs.submit(Job.ResolveWatch { reply, workspace_id, generation, root, directories }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+/// The new interests replace the old ones; a later `WatchFiles` from the same connection wins even
+/// if its resolution finished first.
+pub fn Core.on_watch_resolved(mut core: Core, reply: Reply, workspace_id: proto.Id, generation: u64, directories: Vec<str>, move resolved: Result<WatchPlan, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.Threads, Posix } {
+    let plan = match move resolved {
+        .Ok(p) => p
+        .Err(e) => {
+            core.respond(reply, .Err(e), true)
+            return
+        }
+    }
+    let current = core.watch_generations.get_cloned(reply.client) ?? 0
+    if current != generation || !core.clients.contains(reply.client) {
+        core.respond(reply, .Ok(.Ack), true)
+        return
+    }
+    let previous: Vec<str> = []
+    for h in core.watchers {
+        if h.client == reply.client && !h.retired && h.workspace_id == workspace_id { for p in h.interests { previous.push(p.clone()) } }
+    }
+    core.retire_watch(reply.client)
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    let queued = std.sync.Shared.new_atomic<u64>(0)
+    let sink = core.jobs.done.sink()
+    let waker = core.jobs.waker.share()
+    let client = reply.client
+    let spawned = std.sys.Thread.spawn((plan, sink, waker, stop.share(), queued.share(), client, generation, workspace_id, reply), { move args => {
+        let (p, sink, waker, s, q, c, g, w, r) = move args
+        watcher_main(move p, move sink, move waker, move s, move q, c, g, w, r)
+    } })
+    match move spawned {
+        .Ok(thread) => core.watchers.push_linear(WatchHold { client, generation, workspace_id, interests: directories.clone(), stop, queued, thread })
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (_, sink, waker, s, q, _, _, _, _) = move arg
+            std.sync.Sink.release(move sink)
+            std.sys.Waker.release(move waker)
+            std.sync.Shared.release_atomic(move s)
+            std.sync.Shared.release_atomic(move q)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_atomic(move queued)
+            core.respond(reply, .Err(proto.ProtocolError.internal("could not start the file watcher")), true)
+            return
+        }
+    }
+    for p in directories {
+        if !previous.contains(p) { core.invalidate_editor_files(workspace_id, p) }
+    }
+}
+
+/// The watcher has attached every directory: only now is `WatchFiles` answered, so a change made
+/// right after the answer is seen.
+pub fn Core.on_watch_started(mut core: Core, reply: Reply, started: Result<(), proto.ProtocolError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    match started {
+        .Ok(_) => core.respond(reply, .Ok(.Ack), true)
+        .Err(e) => core.respond(reply, .Err(e.clone()), true)
+    }
+}
+
+/// A batch from a watcher, to the one connection that asked; one from a replaced watch is dropped.
+pub fn Core.on_files_changed(mut core: Core, client: u64, generation: u64, workspace_id: proto.Id, move paths: Vec<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let live = false
+    for h in core.watchers {
+        if h.client == client && h.generation == generation {
+            h.queued.with { a => let _ = a.fetch_sub(1, .AcqRel) }
+            live = !h.retired
+        }
+    }
+    if !live { return }
+    for path in move paths {
+        core.invalidate_editor_files(workspace_id, path)
+        let .Some(frame) = encode_event(proto.DaemonEvent.FileChanged { workspace_id, path }) else { continue }
+        if !core.send_frame(client, frame) { break }
+    }
+}
+
+/// Stops the connection's watcher without waiting for it: its thread is joined once it has ended.
+pub fn Core.retire_watch(mut core: Core, client: u64) {
+    for i in 0..core.watchers.len() {
+        if core.watchers[i].client == client && !core.watchers[i].retired {
+            core.watchers[i].retired = true
+            core.watchers[i].stop.with { a => a.store(1, .Release) }
+        }
+    }
+}
+
+pub fn Core.join_finished_watchers(mut core: Core) {
+    let i: u64 = 0
+    while i < core.watchers.len() {
+        if core.watchers[i].retired && core.watchers[i].thread.is_finished() {
+            let hold = core.watchers.swap_remove(i) catch { std.NotFound { .. } => return }
+            join_watcher(move hold)
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn join_watcher(move hold: WatchHold) {
+    let WatchHold { stop, queued, thread, .. } = move hold
+    stop.with { a => a.store(1, .Release) }
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move queued)
+}
+
+/// Every watcher, at shutdown: all are told to stop before any is waited for.
+pub fn stop_watchers(move watchers: Vec<WatchHold>) {
+    for h in watchers { h.stop.with { a => a.store(1, .Release) } }
+    watchers.drain_with { move h => join_watcher(move h) }
+}

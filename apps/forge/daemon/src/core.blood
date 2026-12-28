@@ -31,6 +31,8 @@ pub struct Deferred {
 pub enum TimerKind {
     /// SIGKILL a stopped session's group if that session still owns it.
     KillEscalate { session_id: proto.Id, pgid: i32 }
+    /// An editor's connect or handshake deadline, or its held state's flush.
+    EditorDue { session_id: proto.Id }
 }
 
 @derive(Eq, Show)
@@ -118,6 +120,17 @@ pub linear struct Core {
     pub stop_reason: str = ""
     /// The daemon's own executable, whose directory sessions find on `PATH`.
     pub exe_dir: Option<str> = .None
+    pub editors: Map<proto.Id, Editor> = Map.new()
+    pub editor_slots: Map<u64, proto.Id> = Map.new()
+    pub next_editor_slot: u64 = 1
+    pub editor_requests: u64 = FIRST_EDITOR_REQUEST
+    /// Editor saves and path mutations waiting for the one in flight.
+    pub file_lane: Vec<LaneOp> = []
+    pub file_lane_busy: bool = false
+    pub watchers: Vec<WatchHold> = Vec.new_linear()
+    /// The latest `WatchFiles` of each connection; an older one's resolution is acknowledged and dropped.
+    pub watch_generations: Map<u64, u64> = Map.new()
+    pub next_watch_generation: u64 = 1
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

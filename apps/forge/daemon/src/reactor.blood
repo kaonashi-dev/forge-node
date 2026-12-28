@@ -252,6 +252,8 @@ pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher)
                 }
             } else if raw >= CLIENT_TOKEN_BASE {
                 core.on_client(raw - CLIENT_TOKEN_BASE, ev.readable, ev.writable, ev.hangup || ev.error)
+            } else if raw >= EDITOR_TOKEN_BASE {
+                core.on_editor_event(raw - EDITOR_TOKEN_BASE, ev.readable, ev.writable, ev.hangup || ev.error)
             }
         }
         core.drain_inbound()
@@ -291,6 +293,16 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .StatusRead { reply, workspace_id, status } => core.on_status_read(reply, workspace_id, status)
         .Killed { reply, then, failed } => core.on_killed(reply, then, failed)
         .Answered { reply, body, workspace_id, changed } => core.on_answered(reply, move body, workspace_id, move changed)
+        .EditorOpened { reply, workspace_id, opened, line, read_only, autosave, reveal } => core.on_editor_opened(reply, workspace_id, move opened, line, read_only, autosave, move reveal)
+        .EditorSaved { session_id, request_id, path, text, outcome } => core.on_editor_saved(session_id, request_id, path, text, move outcome)
+        .EditorRead { session_id, path, purpose, read } => core.on_editor_read(session_id, path, purpose, move read)
+        .EditorMarks { session_id, path, marks } => core.on_editor_marks(session_id, path, move marks)
+        .EditorHunk { session_id, request_id, hunk } => core.on_editor_hunk(session_id, request_id, move hunk)
+        .EditorRenamed { reply, workspace_id, from, to, result } => core.on_editor_renamed(reply, workspace_id, from, to, move result)
+        .LaneAnswered { reply, body, workspace_id, changed } => core.on_lane_answered(reply, move body, workspace_id, move changed)
+        .WatchResolved { reply, workspace_id, generation, directories, plan } => core.on_watch_resolved(reply, workspace_id, generation, directories, move plan)
+        .FilesChanged { client, generation, workspace_id, paths } => core.on_files_changed(client, generation, workspace_id, move paths)
+        .WatchStarted { reply, started } => core.on_watch_started(reply, started)
     }
 }
 
@@ -316,7 +328,7 @@ pub fn Core.on_env_captured(mut core: Core, move env: proto.ResolvedEnvironment,
     }
 }
 
-pub fn Core.fire_timers(mut core: Core) needs { Posix, std.sys.Clock } {
+pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     if core.timers.is_empty() { return }
     let now = std.sys.Clock.now()
     let due: Vec<Timer> = []
@@ -328,6 +340,7 @@ pub fn Core.fire_timers(mut core: Core) needs { Posix, std.sys.Clock } {
     for t in due {
         match t.kind {
             .KillEscalate { session_id, pgid } => core.escalate_kill(session_id, pgid)
+            .EditorDue { session_id } => core.editor_due(session_id)
         }
     }
 }
@@ -362,7 +375,9 @@ pub fn Core.teardown(move core: Core) needs { std.sys.Net, std.sys.Poll, std.sys
     let ids: Vec<u64> = []
     for c in core.clients.values_view() { ids.push(c.id) }
     for id in ids { core.drop_client(id) }
-    let Core { db, ptys, jobs, poll, .. } = move core
+    core.close_editors()
+    let Core { db, ptys, jobs, poll, watchers, .. } = move core
+    stop_watchers(move watchers)
     std.sync.Channel.close(jobs.pty)
     jobs.stop.with { a => a.store(1, .Release) }
     ptys.drain_with { move hold =>

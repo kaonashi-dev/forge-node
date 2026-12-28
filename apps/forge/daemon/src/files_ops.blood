@@ -27,9 +27,20 @@ pub fn fs_err(e: files.FsError) -> proto.ProtocolError {
 }
 
 /// Queues `op` against the workspace's checkout, or refuses an unknown workspace at once.
-pub fn Core.file_request(mut core: Core, reply: Reply, workspace_id: proto.Id, move op: FileOp) -> Answer needs { pty.PtySys, std.os.Libc } {
+pub fn Core.file_request(mut core: Core, reply: Reply, workspace_id: proto.Id, move op: FileOp) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
     let root = w.path.clone()
+    match op {
+        .RenamePath { from, to } => {
+            core.lane_push(LaneOp.Rename { reply, workspace_id, from: from.clone(), to: to.clone() })
+            return .Later
+        }
+        .DeletePath { path } => {
+            core.lane_push(LaneOp.Delete { reply, workspace_id, path: path.clone() })
+            return .Later
+        }
+        _ => {}
+    }
     if !core.jobs.submit(Job.Files { reply, workspace_id, root, op }) {
         return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
     }

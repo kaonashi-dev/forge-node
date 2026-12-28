@@ -96,6 +96,9 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .DeletePath { workspace_id, path } => core.file_request(reply, workspace_id, .DeletePath { path })
         .CopyPath { workspace_id, from, to } => core.file_request(reply, workspace_id, .CopyPath { from, to })
         .SearchFiles { workspace_id, query, kind: search, limit } => core.file_request(reply, workspace_id, .Search { query, kind: search, limit })
+        .CreateEditorSession { workspace_id, path, line, read_only, autosave } => core.create_editor(reply, kind, proto.Request.CreateEditorSession { workspace_id, path, line, read_only, autosave })
+        .WatchFiles { workspace_id, directories } => core.watch_files(reply, workspace_id, directories)
+        editor if editor is .SetEditorAutosave { .. } | .RevealInEditorSession { .. } | .SendEditorInput { .. } | .SetEditorView { .. } | .EditorFind { .. } | .GetEditorConflict { .. } | .ReloadEditorBuffer { .. } | .OverwriteEditorBuffer { .. } => core.editor_request(reply, move editor)
         other => .Now(.Err(not_available(request_name(other))))
     }
 }
