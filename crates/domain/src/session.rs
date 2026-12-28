@@ -140,8 +140,7 @@ pub struct EditorState {
     pub column: u32,
     pub dirty: bool,
     pub read_only: bool,
-    /// `editor_core::DocumentVersion` as a number: monotonic per mutation.
-    /// Kept opaque here so `domain` does not depend on the editor crate.
+    /// The editor document's version: monotonic per mutation.
     pub document_version: u64,
     /// 1-based first line on screen, and how much of the buffer is on it.
     ///

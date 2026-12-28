@@ -6286,7 +6286,7 @@ impl Daemon {
                 ErrorCode::SpawnError,
                 format!(
                     "forge-editor is not runnable (configured: {configured:?}); build it with \
-                     `cargo build -p editor-cli` or point `[editor] executable` at it"
+                     `scripts/dev editor build` or point `[editor] executable` at it"
                 ),
             )
         })

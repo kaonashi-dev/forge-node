@@ -121,7 +121,7 @@ jobs:
   # extracting; it is fetched from a pinned commit, and package.blood pins the
   # compiler version the client builds with.
   blood:
-    name: blood client
+    name: blood client and editor
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -143,3 +143,20 @@ jobs:
 
       - name: Check and test
         run: scripts/dev blood check
+
+      # The editor's black-box suite is a Rust test crate run against the Blood binary.
+      - name: Install Rust (pinned toolchain)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
+          key: editor-conformance
+
+      - name: Check and test forge-editor
+        run: scripts/dev editor check
+
+      - name: forge-editor conformance
+        run: scripts/dev editor conformance

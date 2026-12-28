@@ -871,7 +871,7 @@ fn install_fake_editor_in_mode(harness: &common::Harness, mode: &str) {
 
 /// The DOM surface, end to end through the daemon.
 ///
-/// The half `crates/editor-cli/tests/headless.rs` cannot reach: that one proves
+/// The half `crates/editor-conformance/tests/headless.rs` cannot reach: that one proves
 /// the host publishes windows, this one proves the daemon spawns it headless,
 /// forwards a client's input to its socket, and turns the window it gets back
 /// into a `DaemonEvent` a surface can mount.

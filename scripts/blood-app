@@ -31,8 +31,11 @@ version="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=
 
 export SDKROOT="${SDKROOT:-$("$root/scripts/macos-sdk")}"
 
-printf '==> forge-daemon, forge-editor and forgectl (release)\n'
-env -u CARGO_TARGET_DIR cargo build --release -p daemon --bin forge-daemon -p editor-cli --bin forge-editor -p forge-ctl --bin forgectl
+printf '==> forge-daemon and forgectl (release)\n'
+env -u CARGO_TARGET_DIR cargo build --release -p daemon --bin forge-daemon -p forge-ctl --bin forgectl
+
+printf '==> forge-editor (release)\n'
+"$root/scripts/dev" editor build
 
 printf '==> forge-blood (release)\n'
 "$root/scripts/dev" blood build --release
@@ -42,7 +45,7 @@ app="$out/Forge Node Blood.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp apps/blood/target/forge-blood "$app/Contents/MacOS/forge-blood"
-cp target/release/forge-daemon target/release/forge-editor target/release/forgectl "$app/Contents/MacOS/"
+cp target/release/forge-daemon target/release/forgectl apps/editor/target/forge-editor "$app/Contents/MacOS/"
 cp -R apps/blood/target/fonts apps/blood/target/icons "$app/Contents/Resources/"
 cp assets/icon/forge.icns "$app/Contents/Resources/forge.icns"
 

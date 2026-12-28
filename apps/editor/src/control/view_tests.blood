@@ -116,3 +116,8 @@ test "the view messages read as the daemon writes them" {
 test "the modifier bits are the ones every browser and terminal reports" {
     assert MODIFIER_SHIFT == 1 && MODIFIER_CONTROL == 2 && MODIFIER_ALT == 4 && MODIFIER_META == 8
 }
+
+test "the wire's caps are the core's own limits" {
+    assert MAX_CARETS == MAX_CURSORS
+    assert MAX_FIND_PATTERN_BYTES == MAX_PATTERN_BYTES
+}

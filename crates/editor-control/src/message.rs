@@ -231,8 +231,8 @@ pub struct WireFind {
     pub error: Option<String>,
 }
 
-/// Longest pattern the find panel may send. Matches `editor_core`'s own limit,
-/// which `editor-cli` asserts.
+/// Longest pattern the find panel may send. Matches the editor's own
+/// `MAX_PATTERN_BYTES`, which a test in `apps/editor` asserts.
 pub const MAX_FIND_PATTERN_BYTES: usize = 1024;
 
 /// Most matches the panel counts before it says "more than".
@@ -365,7 +365,7 @@ pub struct EditorStateWire {
     pub column: u32,
     pub dirty: bool,
     pub read_only: bool,
-    /// Monotonic document version from `editor-core`.
+    /// The editor document's monotonic version.
     pub document_version: u64,
     /// 1-based first line on screen. The TUI owns the viewport; this is what
     /// lets the GUI draw a scrollbar thumb without a second copy of the text.
@@ -495,8 +495,8 @@ pub struct WireMark {
 /// One byte-range replacement on the wire.
 ///
 /// `from`/`to` are UTF-8 byte offsets into the document; an empty range
-/// inserts. Defined here instead of reusing `editor_core::Edit` so the wire
-/// stays independent of the core's internals.
+/// inserts. Its own type, so the wire stays independent of the editor's
+/// document model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireEdit {
     pub from: u64,
