@@ -2,7 +2,7 @@ namespace forge
 
 priv fn look(mut s: App, move m: LooksMsg) { let c = ui.Cmds.new<Msg>(); s.settings_update(.Looks(move m), mut c) }
 
-test "a dial steps on its grid, stops at its ends and is written as the Rust client writes it" {
+test "a dial steps on its grid, stops at its ends and is written in its stored form" {
     let written: Vec<str> = []
     let now = UI_SIZE.read("")
     for _ in 0..9u64 { written.push(hundredths(now)); now = UI_SIZE.stepped(now, true) }

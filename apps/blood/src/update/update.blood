@@ -5,7 +5,7 @@ pub const UPDATE_LAUNCH_DELAY_S: u64 = 30
 priv const CONNECT_TIMEOUT_S: u64 = 30
 priv const MANIFEST_TIMEOUT_S: u64 = 60
 priv const DOWNLOAD_TIMEOUT_S: u64 = 3_600
-/// A download that moves no byte for this long is given up, like the Rust client's read timeout.
+/// A download that moves no byte for this long is given up.
 priv const DOWNLOAD_STALL_S: u64 = 120
 priv const MAX_REDIRECTS: u64 = 5
 /// How much of curl's own error and response headers is read back.

@@ -126,8 +126,8 @@ pub fn App.fit_terminal(mut s: App) {
     s.resize(s.split.other.id, cols, rows, s.split.other.ready)
 }
 
-/// The daemon answers a resize with no snapshot, so a replica on screen attaches again for one, as
-/// `apps/ui` does. It keeps drawing the old one until the answer comes.
+/// The daemon answers a resize with no snapshot, so a replica on screen attaches again for one. It
+/// keeps drawing the old one until the answer comes.
 priv fn App.resize(mut s: App, terminal: Id, cols: u64, rows: u64, shown: bool) {
     if terminal.is_none() { return }
     s.send(.Resize { terminal, cols, rows })
@@ -439,7 +439,7 @@ priv fn cell_ink(c: Cell, t: Theme) -> Ink {
         return Ink { fg: cell_color(c.bg, t, t.term_bg), bg: .Some(cell_color(c.fg, t, t.term_fg)) }
     }
     let bg = cell_color(c.bg, t, t.term_bg)
-    // The GPU blends alpha in linear light, which would leave dim text brighter than the Rust client's.
+    // The GPU blends alpha in linear light, which would leave dim text brighter than the theme means it.
     let ink = if c.flags & DIM != 0 { ui.Color.mix_srgb(bg, fg, DIM_MIX) } else { fg }
     Ink { fg: ink, bg: if c.bg == 0 { .None } else { .Some(bg) } }
 }

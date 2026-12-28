@@ -131,7 +131,7 @@ priv fn command(run: Command, mark: Glyph, label: str, hint: str) -> Entry {
     Entry { act: .Run(run), mark, label: label.clone(), hint: hint.clone() }
 }
 
-/// Only the commands that can run now, in the Rust client's order.
+/// Only the commands that can run now, in menu order.
 priv fn App.command_entries(s: App, launch: bool) -> Vec<Entry> {
     let out: Vec<Entry> = []
     let keys: view Keymap = s.prefs.keys

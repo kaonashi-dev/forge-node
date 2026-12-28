@@ -231,7 +231,7 @@ const START_LABEL_W: f32 = 120.0
 /// A way out of an empty centre.
 pub struct StartEntry { pub key: str, pub label: str, pub note: str, pub msg: Msg }
 
-/// What can be started from an empty centre, as forge-ui offers it.
+/// What can be started from an empty centre.
 pub fn App.start_entries(s: App) -> Vec<StartEntry> {
     let add = StartEntry { key: "add", label: "Add a project", note: "Choose a folder with a git repository", msg: .Dialog(.AddProject) }
     if s.store.projects.is_empty() { return [move add] }

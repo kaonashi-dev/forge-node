@@ -40,7 +40,7 @@ const USAGE: str = "usage: forge-blood [options]
   --daemon-bin PATH       the daemon to start when none answers, instead of $$FORGE_DAEMON_BIN
   --open PATH             open a file once connected
   --spawn-daemon, --daemon, --live, --no-reconnect
-                          accepted as forge-ui takes them; this client already does what they ask
+                          accepted for older launchers; this client already does what they ask
   --fixture FILE          show a saved snapshot, with no daemon
   --bench KIND            measure stream, log, echo, switch, type or enter (with --headless-render)
   --bench-frames N        frames to measure
@@ -75,7 +75,7 @@ pub fn parse_args(words: Vec<str>) -> Args {
             "--no-daemon" => a.no_daemon = true
             "--spawn-daemon" => a.no_daemon = false
             "--daemon" | "--live" => a.fixture = ""
-            // forge-ui's fixture drops its connection on a timer unless told not to; this one never does.
+            // Accepted for older launchers: this fixture never drops its connection.
             "--no-reconnect" => ()
             "--socket" => { a.socket = move next; a.fixture = ""; i += 1 }
             "--daemon-bin" => { a.daemon_bin = move next; i += 1 }
@@ -142,7 +142,7 @@ priv fn load_faces(mut w: ui.Window, dir: str) -> Faces needs { ui.WindowHost } 
     f
 }
 
-/// Inter, the Rust client's typeface; without it the system's face stands in.
+/// Inter, the interface typeface; without it the system's face stands in.
 priv fn load_type(mut w: ui.Window, dir: str) needs { ui.WindowHost } {
     if !w.font(FACE, "${dir}/Inter-Regular.ttf", 0) { let _ = w.font(FACE, "Helvetica Neue", 0) }
     if !w.font(FACE_MEDIUM, "${dir}/Inter-Medium.ttf", 0) { let _ = w.font(FACE_MEDIUM, "Helvetica Neue", 1) }

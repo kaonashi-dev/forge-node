@@ -20,7 +20,7 @@ pub struct Samples { priv ns: Vec<u64> = [] }
 
 pub fn Samples.push(mut x: Samples, ns: u64) { x.ns.push(ns) }
 
-/// The `p`th percentile by rank (the ceiling), as the Rune client's bench takes it.
+/// The `p`th percentile by rank (the ceiling), so numbers compare with docs/performance.md.
 pub fn Samples.at(x: Samples, p: u64) -> u64 {
     if x.ns.len() == 0 { return 0 }
     let rank = (x.ns.len() * p + 99) / 100

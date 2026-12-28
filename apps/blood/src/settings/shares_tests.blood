@@ -91,7 +91,7 @@ test "applying waits for its event, and an outcome nobody watches is only said w
     assert s.shares_failed(.AdoptShare { project: SHARED_PROJECT, path: ".env" }, "already a link") && s.settings.shares.error == "a provisioning run is in progress"
 }
 
-test "sizes, tokens, money and parts read as the Rust client's" {
+test "sizes, tokens, money and parts read in their short forms" {
     assert share_size(12) == "12 B" && share_size(1536) == "1.5 KB" && share_size(20 * 1024 * 1024) == "20 MB"
     assert token_count(999) == "999" && token_count(1200) == "1.2k" && token_count(717_785_647) == "717.8M"
     assert money(785_653_215) == "$$785.65" && money(1_234_560_000) == "$$1,234.56" && money(4) == "$$0.00"

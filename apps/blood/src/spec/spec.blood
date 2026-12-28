@@ -2,7 +2,7 @@ namespace forge
 
 const SPEC_RAIL_MOST: f32 = 360.0
 const SPEC_RAIL_LEAST: f32 = 240.0
-/// The widest a document is set, as in the Rust client.
+/// The widest a document is set.
 const SPEC_READ_W: f32 = 880.0
 pub const SPEC_TABS_H: f32 = CONTROL + SPACE_4
 pub const SPEC_BAR_PAD: f32 = SPACE_5

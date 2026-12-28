@@ -6,7 +6,7 @@ const MENU_RULE_H: f32 = 5.0
 const MENU_PAD: f32 = 2.0
 const MENU_MARGIN: f32 = 8.0
 
-/// The hue names in slot order, as `apps/ui/src/menus.rs` lists them.
+/// The hue names in slot order: a project's stored hue is an index into it.
 const HUE_NAMES: [str; 9] = ["Teal", "Blue", "Green", "Orchid", "Rose", "Lime", "Sky", "Gold", "Violet"]
 
 @derive(Copy, Eq)

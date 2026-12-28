@@ -128,7 +128,7 @@ pub fn CustomTheme.of(name: str, move origin: Palette, contrast: u64) -> CustomT
 
 pub fn CustomTheme.theme(x: CustomTheme) -> Theme { Theme { dark: !x.light, ..x.palette.theme() } }
 
-// ---- The stored form, which the Rust client reads and writes too
+// ---- The stored form: earlier installs wrote it, so its keys and shape stay put
 
 priv fn put(mut out: str, key: str, c: u32) { out.push("\"$key\":\"${hex_text(c)}\",") }
 

@@ -187,7 +187,7 @@ priv fn near(a: ui.Color, hex: u32) -> bool {
 
 test "the diff's tints follow the theme's roles" {
     let ink = DiffInk.of(default_theme(true))
-    // Sampled from the Rust client's own window.
+    // Sampled from a reference window, not derived from the code under test.
     assert near(ink.added.line, 0x1B271F) && near(ink.removed.line, 0x2B1D1D)
     assert near(ink.added.gutter, 0x203426) && near(ink.added.word, 0x284A33)
     assert near(ink.removed.gutter, 0x392323) && near(ink.removed.word, 0x522F2E)

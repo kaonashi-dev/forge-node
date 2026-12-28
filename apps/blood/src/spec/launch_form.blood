@@ -94,7 +94,7 @@ pub fn App.launch_request(s: App) -> Result<SpecAsk, str> {
     })
 }
 
-/// How the Rust client writes a choice of agent for these two keys.
+/// How a choice of agent is written under these two keys; earlier installs left it in this form.
 priv fn remembered(x: AgentChoice) -> str { if x.agent.profile.is_none() { "$PROVIDER_PREFIX${x.agent.provider}" } else { x.agent.key() } }
 
 pub fn App.submit_spec(mut s: App) {

@@ -58,7 +58,7 @@ test "moving an action takes every chord it shipped with" {
     assert k.window_action(chord("mod+p")) is .None && k.window_action(chord("mod+o")) is .None
 }
 
-test "the stored form is the Rust client's, and its other rows survive" {
+test "the stored form keeps the keys earlier installs wrote, and its other rows survive" {
     let k = Keymap.read("[{\"action\":\"editor_toggle_comment\",\"context\":\"Editor\",\"chord\":\"mod+j\",\"argument\":null},{\"action\":\"new_terminal\",\"context\":\"Global\",\"chord\":\"not a chord\",\"argument\":null}]")
     k.set(ix_of(.PickTab(2)), .Some(chord("ctrl+3")))
     k.set(ix_of(.ToggleSidebar), .None)

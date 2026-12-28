@@ -51,7 +51,7 @@ pub struct SideInk {
     pub count: ui.Color
 }
 
-/// Every colour of the diff, mixed from the theme's roles as the Rust client's diff mixes them.
+/// Every colour of the diff, mixed from the theme's roles.
 pub struct DiffInk {
     pub text: ui.Color
     pub muted: ui.Color

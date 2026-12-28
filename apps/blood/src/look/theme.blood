@@ -17,7 +17,7 @@ pub struct ThemeName { pub id: str, pub label: str, pub light: bool }
 @derive(Copy, Eq)
 pub struct Tone { pub solid: ui.Color, pub text: ui.Color, pub fg: ui.Color, pub soft: ui.Color }
 
-/// Every colour the client draws, named by role as `apps/ui/src/theme/roles.rs` names them.
+/// Every colour the client draws, named by role.
 /// A view takes one from here and never writes a literal.
 @derive(Eq)
 pub struct Theme {

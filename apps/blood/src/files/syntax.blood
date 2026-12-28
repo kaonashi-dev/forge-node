@@ -146,7 +146,7 @@ const CODE_CONTROL: [str; 19] = [
     "catch", "finally", "await", "yield", "goto",
 ]
 
-/// A word's colour as the Rust client's editor has it: control flow apart from other keywords, and
+/// A word's colour as the editor session has it: control flow apart from other keywords, and
 /// only a capitalised name as a type.
 pub fn code_word_ink(tone: syntax.Tone, word: str, t: Theme) -> ui.Color {
     if tone is .Keyword { for i in 0..CODE_CONTROL.len { if CODE_CONTROL[i] == word { return t.syn_control } } }

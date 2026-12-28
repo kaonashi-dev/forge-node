@@ -103,7 +103,7 @@ priv fn save_theme(text: str) -> bool needs { ui.desktop.Host, std.sys.Fs } fail
     true
 }
 
-/// The applications of the Rust client's menu that are on this machine. Finder always is.
+/// The applications of the Open in menu that are on this machine. Finder always is.
 priv fn installed_apps() -> Vec<OpenApp> needs { std.sys.Host } {
     let home = std.sys.Env.var("HOME") ?? ""
     let out: Vec<OpenApp> = []

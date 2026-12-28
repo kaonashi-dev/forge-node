@@ -37,7 +37,7 @@ pub fn App.rail_list(s: App, mut v: ui.View<Msg>, rail: Rail, strip: Strip, tops
     }
 }
 
-/// A rail's name, in small type's own line box so what follows starts where it does in the Rust client.
+/// A rail's name, in small type's own line box so what follows starts on the design grid.
 pub fn rail_title(mut v: ui.View<Msg>, name: str, t: Theme) {
     v.row("title", ui.Box { h: .Fixed(RAIL_TITLE_H), align: .Center }) { mut v => v.text("t", name, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text))) }
 }
@@ -67,7 +67,7 @@ pub fn rail_heading(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
 }
 
 /// The fill of what is selected over an opaque ground. The window blends in linear light, where the
-/// theme's translucent white would come out far brighter than in the Rust client.
+/// theme's translucent white would come out far brighter than the theme means it.
 pub fn chosen(t: Theme, ground: ui.Color) -> ui.Color { ground.over_srgb(t.select, t.select.a) }
 
 @derive(Copy, Eq)

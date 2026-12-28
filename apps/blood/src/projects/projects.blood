@@ -47,7 +47,7 @@ pub struct Projects {
     pub return_diff: Option<DiffOrigin> = .None
 }
 
-/// An application that opens a folder. Its variants are those the Rust client offers.
+/// An application that opens a folder.
 @derive(Copy, Eq, Show)
 pub enum OpenApp { Zed, Cursor, Finder }
 

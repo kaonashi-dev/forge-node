@@ -8,7 +8,7 @@ test "the derivation gives every built-in theme its own roles" {
     }
 }
 
-test "an edited theme is the one the Rust client makes, and is written so that it reads back" {
+test "an edited theme matches the variants in themes.json, and is written so that it reads back" {
     for (base, key, value, contrast, expected) in VARIANTS {
         let palette = palette_named(base).get()?
         let which: Option<ThemeInk> = match key { "accent" => .Some(.Accent), "bg" => .Some(.Background), "text" => .Some(.Foreground), _ => .None }

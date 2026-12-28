@@ -95,7 +95,7 @@ pub fn App.follow_system(mut s: App) { let base = s.theme_base.clone(); s.show_t
 
 pub fn App.less_motion(s: App) -> bool { s.system.less_motion || s.store.app_value(REDUCE_MOTION_KEY) == "true" }
 
-/// Paints with `base` and keeps the choice, which the Rust client follows too.
+/// Paints with `base` and keeps the choice.
 pub fn App.choose_theme(mut s: App, base: str) {
     s.show_theme(base)
     s.write_pref(THEME_KEY, base)

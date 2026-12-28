@@ -1,8 +1,7 @@
 namespace forge
 
-// The colours a theme is written in, and the roles they give: `chrome_colors` and `editor_colors` of
-// `apps/ui/src/theme`. The built-in themes come with their roles resolved, and `palette_tests` holds
-// this derivation to them.
+// The colours a theme is written in, and the roles they give. The built-in themes come with their
+// roles resolved, and `palette_tests` holds this derivation to them.
 
 /// The colours a stored theme names, in the order it is written. The first `P_COUNT` are required.
 const PALETTE_KEYS: [str; 30] = [
@@ -59,7 +58,7 @@ const BLACK: u32 = 0
 const WHITE: u32 = 0xFF_FFFF
 const CHANNELS: [u32; 3] = [16, 8, 0]
 
-/// `over` laid on `base` at `percent`, in the whole numbers the Rust client uses.
+/// `over` laid on `base` at `percent`, in whole numbers so a stored theme rounds the same every time.
 pub fn mix(base: u32, over: u32, percent: f64) -> u32 {
     let weight = ((percent * 255.0 + 50.0) / 100.0).to_u32()
     let out: u32 = 0

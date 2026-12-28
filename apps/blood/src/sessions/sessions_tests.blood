@@ -43,7 +43,7 @@ test "shells come before agents, and a move stays among its own kind" {
     assert order_of(s) == [3, 2, 4, 1]
 }
 
-test "the order is kept as Rust keeps it, and a new session goes last of its kind" {
+test "the order is kept, and a new session goes last of its kind" {
     let s = desk_of_sessions()
     sess(mut s, .Move(sid(3), false))
     let kept = s.store.app_value(TAB_ORDER_KEY)

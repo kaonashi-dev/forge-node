@@ -25,7 +25,7 @@ priv fn Row.cell(mut r: Row, text: str, fg: u32, bg: u32, flags: u32) {
 
 priv fn field(mut w: msgpack.Writer, key: str) { let _: Result<(), msgpack.Error> = try w.write_str(key) }
 
-/// The mix the Rune client's bench scrolls: CJK, combining marks, emoji and ASCII in six colours.
+/// The mix the bench scrolls: CJK, combining marks, emoji and ASCII in six colours.
 const CYCLE: [str; 9] = ["漢", "字", "e\u{301}", "😀", "か", "a", "b", " ", "x\u{301}"]
 
 priv fn rich_row(mut r: Row, n: u64) {

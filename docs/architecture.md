@@ -137,11 +137,12 @@ never waits on one.
 
 The macOS menu bar, right click, dropped files and the system's appearance and
 motion settings come from `apps/blood/native/forge_mac.m`; the rest is Blood's UI
-package. Text files open in the client's editor (`apps/blood/src/files`), which
-reads with `ReadFile` and saves with `WriteFile` carrying the revision of its
-last read, so a file an agent changed meanwhile is refused with
-`PreconditionFailed` rather than overwritten ([editor.md](./editor.md) covers
-`forge-editor`, the daemon-supervised editor). External edits arrive through
+package. Text files open in daemon editor sessions: `forge-editor` holds the document
+and its draft, and the client (`apps/blood/src/files/editor`) paints the
+session's frames and sends it input ([editor.md](./editor.md)). Previews read
+with `ReadFile`. Saving is the editor's: a file an agent changed meanwhile
+becomes a conflict the pane offers to settle (Keep mine / Take disk / Compare)
+rather than being overwritten. External edits arrive through
 connection-scoped directory watches (`WatchFiles`): `daemon::file_watch`
 coalesces native events into `FileChanged`, the GUI re-reads only what it
 shows, and every read and write still goes through `fs-service` (ADR-012).

@@ -205,7 +205,7 @@ pub fn App.dim_pane(s: App, mut v: ui.View<Msg>) {
 
 const BACK_LINK_W: f32 = 200.0
 
-/// The way back to the changes a person left for this agent, as forge-ui offers it.
+/// The way back to the changes a person left for this agent.
 priv fn App.back_link(s: App, mut v: ui.View<Msg>, o: DiffOrigin) {
     let t: view Theme = s.theme
     let label = if o.path.is_empty() { "Back to changes" } else { "Back to ${o.path}" }

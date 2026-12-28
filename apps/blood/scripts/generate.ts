@@ -96,7 +96,7 @@ function paletteLiteral({ palette: p }: ThemeEntry): string {
 const accents = (name: string, list: Accent[]) =>
   `pub const ${name}: [(str, u32); ${list.length}] = [${list.map((a) => `("${a.name}", ${raw(a.color)})`).join(", ")}]`;
 
-/// What the Rust client makes of an edited theme, for the test that this one makes the same.
+/// The expected result of editing a theme (`variants` in themes.json), for the test that the client agrees.
 function variants(file: ThemeFile): string {
   const quoted = (text: string) => JSON.stringify(text).replaceAll("$", "$$");
   const rows = file.variants.map((v) => `    (${quoted(v.base)}, ${quoted(v.color?.key ?? "")}, ${quoted(v.color?.value ?? "")}, ${v.contrast}, ${quoted(JSON.stringify(v.expected))}),`);

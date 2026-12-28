@@ -127,7 +127,7 @@ pub struct Work {
 }
 
 const LOST: str = "The connection to the daemon was lost"
-/// Shared with the Rust client, which reads the same app state.
+/// An app-state key earlier installs already wrote; renaming it loses the choice.
 pub const PULL_SCOPE_KEY: str = "ui.pr_scope"
 
 pub fn Work.new() -> Work {

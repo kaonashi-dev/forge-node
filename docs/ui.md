@@ -101,15 +101,20 @@ screen.
 
 ## Editor
 
-A text file opens in the client's editor (`files/`): a buffer with multiple
-cursors, find and replace, folds, syntax colours from Blood's `syntax`
-package, git marks in the gutter and autosave (`ui.editor.autosave`). It reads
-with `ReadFile` and saves with `WriteFile` carrying the revision of its last
-read; when the disk changed meanwhile the save is refused, and the file offers
-Keep mine / Take disk / Compare. Go to definition asks the daemon and always
-offers what it found as a list. `ui.editor.font_size` and
-`ui.editor.line_height` apply live. The daemon-supervised `forge-editor` is
-described in [editor.md](./editor.md).
+A text file opens in a daemon editor session (`CreateEditorSession`): the
+document, its undo and an unsaved draft live in `forge-editor`, so closing or
+crashing the window loses nothing. The pane (`files/editor/`) paints the
+session's `EditorFrame`s — scopes from `editor-core`, git marks, diagnostics,
+folds, selections and find hits — asks for the lines its scroll shows with
+`SetEditorView`, and sends keys and pointer events at UTF-16 columns with
+`SendEditorInput`. Opening a file a session already holds reveals it there.
+Find, the Keep mine / Take disk / Compare conflict, autosave
+(`ui.editor.autosave`), go to definition (the daemon's chain) and
+`EditorFocusRequested` all go through the session; `ui.editor.font_size` and
+`ui.editor.line_height` apply live. Markdown, CSV, SVG and pictures keep a
+read-only client-side preview with an Edit button. A daemon set to
+`[editor] surface = "cells"` shows editors as terminal sessions instead.
+[editor.md](./editor.md) covers the editor and its control protocol.
 
 ## Controls and theme
 

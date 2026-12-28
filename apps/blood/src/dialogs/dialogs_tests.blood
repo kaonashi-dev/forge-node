@@ -289,7 +289,7 @@ test "a reconnection asks again for what the open dialog was reading" {
     assert s.outbox.len() == 1 && s.outbox[0] is .Branches { project } && project == ATLAS
 }
 
-test "a query ranks as in the Rust client" {
+test "a query ranks names by how well they match" {
     let s = opened(.Palette)
     tell(mut s, .Query("te"))
     assert labels(s).starts_with("New Terminal,Toggle Sidebar,Theme: Gruvbox,Theme: Ocean,Theme: Forest,Theme: Match System,Theme: Calm Dark,Theme: Calm Light,Theme: Forge Dark,Theme: Forge Light,Theme: Gruvbox Dark,Theme: Neutral Dark,Theme: Gruvbox Light,Theme: Neutral Light")
@@ -582,7 +582,7 @@ test "every dialog fits the smallest window" {
     }
 }
 
-test "the palette's chords open it narrowed, as the Rust client's do" {
+test "the palette's chords open it narrowed" {
     let chords: [(u32, bool, Scope); 5] = [('k', false, .Everything), ('p', false, .Files), ('o', false, .Files), ('p', true, .Commands), ('o', true, .Places)]
     for (ch, shift, scope) in chords {
         let k = Desk.open()

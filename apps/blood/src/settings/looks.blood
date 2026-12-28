@@ -202,7 +202,7 @@ priv fn App.look_stepper(s: App, mut v: ui.View<Msg>, which: LookDial, noun: str
     }
 }
 
-/// The settings under the themes, as the Rust client groups them.
+/// The settings under the themes.
 pub fn App.look_sections(s: App, mut v: ui.View<Msg>) {
     let t: view Theme = s.theme
     section(mut v, "layout", "Layout", "", t, { _ => () }, { mut v =>

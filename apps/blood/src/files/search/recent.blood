@@ -1,6 +1,6 @@
 namespace forge
 
-/// Shared with the Rust client: checkout id to its paths, most recent first.
+/// Checkout id to its paths, most recent first; earlier installs already wrote this key.
 const RECENT_KEY: str = "ui.files.recent"
 /// How many are remembered, and how many the palette opens on.
 const RECENT_KEPT: u64 = 50
