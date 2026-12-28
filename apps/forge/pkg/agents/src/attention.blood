@@ -1,0 +1,278 @@
+namespace agents
+
+// Provider-shaped activity and attention adapters; a launch's explicit user settings are left
+// alone.
+
+/// OpenCode loads a local CLI plugin only from a directory, through its `tui` entry; a path to a
+/// file is skipped without a word.
+pub const OPENCODE_PLUGIN_DIR: str = "forge-opencode"
+const OPENCODE_PLUGIN_ENTRY: str = "tui.ts"
+/// Left beside `tui.ts`, an earlier build's entry would be a second one.
+const LEGACY_OPENCODE_PLUGIN_ENTRY: str = "tui.js"
+pub const RING_BELL_FILENAME: str = "forge-ring-bell.sh"
+pub const CLAUDE_SETTINGS_FILENAME: str = "forge-claude-attention.json"
+pub const ACTIVITY_FILENAME: str = "forge-activity.sh"
+const OPENCODE_CLI_CONFIG_CONTENT: str = "OPENCODE_CLI_CONFIG_CONTENT"
+const FORGE_HOOK_MARKER: str = "forge-ring-bell.sh"
+const MAX_CURSOR_HOOKS_BYTES: u64 = 1_048_576
+const PRIVATE_MODE: u32 = 448
+
+/// Absolute paths of the installed attention assets.
+@derive(Eq, Show)
+pub struct AttentionAssets {
+    pub opencode_plugin: str
+    pub ring_bell: str
+    pub claude_settings: str
+    pub activity: str
+}
+
+/// Write every attention asset under `dir`, rewriting only what changed.
+pub fn install_assets(dir: str) -> AttentionAssets needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    install_assets_with_ctl(dir, .None)?
+}
+
+pub fn install_assets_with_ctl(dir: str, forgectl: Option<str>) -> AttentionAssets needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    ensure_private_dir(dir)?
+    let opencode_plugin = std.path.join(dir, OPENCODE_PLUGIN_DIR)
+    ensure_private_dir(opencode_plugin)?
+    write_if_changed(std.path.join(opencode_plugin, OPENCODE_PLUGIN_ENTRY), OPENCODE_PLUGIN_SOURCE)?
+    let legacy = std.path.join(opencode_plugin, LEGACY_OPENCODE_PLUGIN_ENTRY)
+    std.sys.Fs.remove(legacy) catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => ()
+        e => fail e
+    }
+    let ring_bell = std.path.join(dir, RING_BELL_FILENAME)
+    write_if_changed(ring_bell, RING_BELL_SOURCE)?
+    let activity = std.path.join(dir, ACTIVITY_FILENAME)
+    write_if_changed(activity, ACTIVITY_SOURCE.replace("__FORGECTL__", shell_quote(forgectl ?? "")))?
+    set_mode(ring_bell, PRIVATE_MODE)?
+    set_mode(activity, PRIVATE_MODE)?
+    let claude_settings = std.path.join(dir, CLAUDE_SETTINGS_FILENAME)
+    write_if_changed(claude_settings, "${claude_settings_body(activity)}\n")?
+    AttentionAssets { opencode_plugin, ring_bell, claude_settings, activity }
+}
+
+priv fn claude_settings_body(activity: str) -> str {
+    let hooks = JsonObject.new()
+    hooks.raw("UserPromptSubmit", json_array([hook_entry(.None, activity, "working")]))
+    hooks.raw("PreToolUse", json_array([hook_entry(.Some("AskUserQuestion"), activity, "question")]))
+    hooks.raw("PostToolUse", json_array([hook_entry(.Some("AskUserQuestion"), activity, "working")]))
+    hooks.raw("Stop", json_array([hook_entry(.None, activity, "idle")]))
+    hooks.raw("PermissionRequest", json_array([hook_entry(.None, activity, "waiting")]))
+    hooks.raw("Notification", json_array([hook_entry(.Some("permission_prompt|elicitation_dialog|agent_needs_input"), activity, "waiting")]))
+    let root = JsonObject.new()
+    root.raw("hooks", hooks.encode())
+    root.encode()
+}
+
+priv fn hook_entry(matcher: Option<str>, activity: str, state: str) -> str {
+    let command = JsonObject.new()
+    command.str("type", "command")
+    command.str("command", "${shell_quote(activity)} $state")
+    command.raw("timeout", "5")
+    let entry = JsonObject.new()
+    if matcher is .Some(m) { entry.str("matcher", m) }
+    entry.raw("hooks", json_array([command.encode()]))
+    entry.encode()
+}
+
+/// Inject the provider's attention adapter into `spec`. Returns whether anything changed; an
+/// OpenCode config overlay or `--settings` the launch already carries is never overwritten.
+pub fn inject_attention(descriptor: proto.AgentDescriptor, mut spec: proto.SpawnSpec, assets: AttentionAssets) -> bool needs { std.sys.Fs } {
+    if descriptor.id == "opencode" { return inject_opencode_attention(mut spec.env, assets) }
+    if descriptor.id == "claude" { return inject_claude_attention(mut spec, assets) }
+    if descriptor.id == "cursor" { return inject_cursor_attention(spec, assets) }
+    false
+}
+
+priv fn inject_opencode_attention(mut env: Vec<(str, str)>, assets: AttentionAssets) -> bool {
+    if env_var(env, OPENCODE_CLI_CONFIG_CONTENT).is_some() { return false }
+    let options = JsonObject.new()
+    options.str("activity", assets.activity)
+    let plugin = JsonObject.new()
+    plugin.str("package", assets.opencode_plugin)
+    plugin.raw("options", options.encode())
+    let config = JsonObject.new()
+    config.str("$$schema", "https://opencode.ai/config.json")
+    config.raw("plugins", json_array([plugin.encode()]))
+    env.push((OPENCODE_CLI_CONFIG_CONTENT, config.encode()))
+    true
+}
+
+priv fn inject_claude_attention(mut spec: proto.SpawnSpec, assets: AttentionAssets) -> bool {
+    for arg in spec.args {
+        if arg == "--settings" || arg.starts_with("--settings=") { return false }
+    }
+    spec.args.push("--settings")
+    spec.args.push(assets.claude_settings.clone())
+    true
+}
+
+priv fn inject_cursor_attention(spec: proto.SpawnSpec, assets: AttentionAssets) -> bool needs { std.sys.Fs } {
+    let .Some(home) = env_var(spec.env, "HOME") else { return false }
+    ensure_cursor_hooks(home, assets.ring_bell, assets.activity) ?? false
+}
+
+// Cursor has no permission-prompt hook; `beforeShellExecution` / `beforeMCPExecution` are the
+// closest signals. It runs a hook as `/bin/sh -c <command>`, so every path is quoted.
+priv fn ensure_cursor_hooks(home: str, ring_bell: str, activity: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cursor_dir = std.path.join(home, ".cursor")
+    let path = std.path.join(cursor_dir, "hooks.json")
+    let existing: str = ""
+    if is_file(path) {
+        let bytes = capped_read(path, MAX_CURSOR_HOOKS_BYTES)?
+        existing = std.text.from_utf8(bytes) catch { _ => fail std.sys.io(.Invalid, path) }
+    }
+    // The file is the user's: one this cannot read is left alone, never rewritten.
+    let root: JsonTree = if existing.trim().is_empty() { .Obj([]) } else {
+        JsonTree.parse(existing) catch { _ => fail std.sys.io(.Invalid, path) }
+    }
+    let .Obj(entries) = root else { fail std.sys.io(.Invalid, path) }
+    if !has_key(entries, "version") { entries.push(("version", .Num("1"))) }
+    if !has_key(entries, "hooks") { entries.push(("hooks", .Obj([]))) }
+    let bell = cursor_command(shell_quote(ring_bell))
+    let hooks: JsonTree = .Null
+    for slot in mut entries {
+        if slot.0 == "hooks" { hooks = std.mem.replace(mut slot.1, .Null) }
+    }
+    let changed = false
+    for event in ["beforeShellExecution", "beforeMCPExecution"] {
+        let (next, pushed) = push_hook_command(move hooks, event, bell, FORGE_HOOK_MARKER)
+        hooks = next
+        if pushed { changed = true }
+    }
+    let (after_submit, submit) = push_hook_command(move hooks, "beforeSubmitPrompt", cursor_command("${shell_quote(activity)} working cursor"), ACTIVITY_FILENAME)
+    let (after_stop, stop) = push_hook_command(move after_submit, "stop", cursor_command("${shell_quote(activity)} idle cursor"), ACTIVITY_FILENAME)
+    hooks = after_stop
+    if submit || stop { changed = true }
+    for slot in mut entries {
+        if slot.0 == "hooks" { slot.1 = hooks.clone() }
+    }
+    if !changed { return false }
+    std.sys.Fs.make_dir_all(cursor_dir)?
+    let body = JsonTree.Obj(entries).pretty()
+    std.sys.Fs.write(path, std.bytes.of_str("$body\n"))?
+    true
+}
+
+priv fn cursor_command(command: str) -> JsonTree {
+    .Obj([("command", .Str(command.clone())), ("timeout", .Num("5"))])
+}
+
+priv fn has_key(entries: Vec<(str, JsonTree)>, key: str) -> bool {
+    for entry in entries {
+        if entry.0 == key { return true }
+    }
+    false
+}
+
+priv fn command_has(item: JsonTree, marker: str) -> bool {
+    if item.get("command") is .Some(c) && c.as_str() is .Some(text) { text.contains(marker) } else { false }
+}
+
+priv fn push_hook_command(move hooks: JsonTree, event: str, entry: JsonTree, marker: str) -> (JsonTree, bool) {
+    let events: Vec<(str, JsonTree)> = match move hooks {
+        .Obj(e) => e
+        other => return (other, false)
+    }
+    let at: u64 = events.len()
+    for i in 0..events.len() {
+        if events[i].0 == event {
+            at = i
+            break
+        }
+    }
+    if at == events.len() { events.push((event.clone(), .Arr([]))) }
+    let items: Vec<JsonTree> = match events[at].1.clone() {
+        .Arr(list) => list
+        _ => return (.Obj(events), false)
+    }
+    // An earlier Forge entry is replaced, not kept: an unquoted path broke under `sh -c`.
+    let found: Option<u64> = .None
+    for i in 0..items.len() {
+        if command_has(items[i], marker) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(i) {
+        if JsonTree.same(items[i], entry) { return (.Obj(events), false) }
+        let _ = std.mem.replace(mut items[i], entry.clone())
+    } else {
+        if nested_has(items, marker) { return (.Obj(events), false) }
+        items.push(entry.clone())
+    }
+    let _ = std.mem.replace(mut events[at].1, .Arr(items))
+    (.Obj(events), true)
+}
+
+priv fn nested_has(items: Vec<JsonTree>, marker: str) -> bool {
+    for item in items {
+        if item.get("hooks") is .Some(.Arr(inner)) {
+            for h in inner {
+                if command_has(h, marker) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `value` in single quotes for `sh`, an embedded quote closed, escaped and reopened.
+pub fn shell_quote(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let st = try std.sys.Fs.lstat(dir)
+    match st {
+        .Ok(meta) => {
+            if !(meta.kind is .Dir) { fail std.sys.io(.Exists, dir) }
+            if (meta.mode & 511) != 448 { set_mode(dir, PRIVATE_MODE)? }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail e }
+            create_private_dirs(dir)?
+        }
+    }
+}
+
+// Every directory created on the way is private, as `DirBuilder::mode(0o700).recursive(true)`.
+priv fn create_private_dirs(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let parent = std.path.parent(dir) ?? ""
+    if !parent.is_empty() { create_private_dirs(parent)? }
+    let made = try std.sys.Fs.create_dir_mode(dir, PRIVATE_MODE)
+    if made is .Err(e) && !is_dir(dir) { fail e }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    let raw = fd.borrow().raw_fd()
+    let changed = try std.os.fchmod(raw, mode)
+    std.sys.Fs.close_quiet(move fd)
+    if changed is .Err(std.os.Errno { code, .. }) { fail std.sys.io_of(code, path) }
+}
+
+priv fn write_if_changed(path: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted = std.bytes.of_str(source)
+    // One byte past the asset is enough to know it differs.
+    let existing = try capped_read(path, wanted.len())
+    if existing is .Ok(bytes) && bytes == wanted { return }
+    std.sys.Fs.write(path, wanted)?
+}
+
+/// Install the assets and return the OpenCode plugin directory.
+pub fn install_plugin(dir: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    install_assets(dir)?.opencode_plugin
+}
+
+/// The OpenCode overlay alone, for a caller holding only the plugin directory.
+pub fn inject_attention_plugin(descriptor: proto.AgentDescriptor, mut vars: Vec<(str, str)>, plugin_path: str) -> bool {
+    if descriptor.id != "opencode" { return false }
+    let parent = std.path.parent(plugin_path) ?? ""
+    let assets = AttentionAssets {
+        opencode_plugin: plugin_path.clone()
+        ring_bell: ""
+        claude_settings: ""
+        activity: std.path.join(parent, ACTIVITY_FILENAME)
+    }
+    inject_opencode_attention(mut vars, assets)
+}

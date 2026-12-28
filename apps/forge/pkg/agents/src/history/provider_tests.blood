@@ -1,0 +1,119 @@
+namespace agents.history
+
+priv fn cursor_fixture(store: str, cwd: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(std.path.join(store, "chats"), "opaque-workspace-hash"), id)
+    let path = std.path.join(dir, "meta.json")
+    put(path, "{\"schemaVersion\":1,\"cwd\":${agents.json_quote(cwd)},\"title\":\"Cursor history\",\"hasConversation\":true,\"createdAtMs\":1789999200000,\"updatedAtMs\":1790002800000}")?
+    put(std.path.join(dir, "prompt_history.json"), "[\"Latest prompt\",\"/clear\",\"First prompt\"]")?
+    path
+}
+
+priv fn claude_fixture(store: str, cwd: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(std.path.join(std.path.join(store, "projects"), claude_slug(cwd)), "$id.jsonl")
+    put(path, "{\"type\":\"user\",\"cwd\":${agents.json_quote(cwd)},\"message\":{\"content\":\"hello\"},\"timestamp\":\"2026-09-21T10:00:00Z\"}\n")?
+    path
+}
+
+priv fn checkout_root(path: str) -> Root needs { std.sys.Random, std.sys.Clock } {
+    Root { project_id: new_id(), workspace_id: .Some(new_id()), path: path.clone() }
+}
+
+test "cursor metadata lists real chats and partial prompts in order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = checkout_root(std.path.join(tmp.path(), "checkout"))
+        let path = cursor_fixture(tmp.path(), root.path, "chat-1")?
+        let _ = cursor_fixture(tmp.path(), std.path.join(tmp.path(), "other"), "other")?
+        let empty = cursor_fixture(tmp.path(), root.path, "empty")?
+        put(empty, "{\"cwd\":${agents.json_quote(root.path)},\"hasConversation\":false}")?
+        let sessions: Vec<proto.ExternalAgentSession> = []
+        discover_cursor(tmp.path(), [root.clone()], mut sessions)
+        assert sessions.len() == 1
+        let session = sessions[0]
+        assert session.session_id == "chat-1"
+        assert session.title == "Cursor history"
+        assert session.message_count == 2
+        let read = read_transcript(session, 80, 36_000)
+        assert read.text == "You: First prompt\n\nYou: Latest prompt"
+        // Encrypted replies are not in the prompt history.
+        assert read.truncated
+        assert read_transcript(session, 1, 36_000).text == "You: Latest prompt"
+        delete_transcript(session)?
+        assert !exists(parent_of(path) ?? path)
+        assert exists(empty)
+    }
+}
+
+test "discovery includes profiles and keeps same ids in distinct accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let checkout = std.path.join(tmp.path(), "checkout")
+        mkdirs(checkout)?
+        let project = sample_project(checkout)
+        let workspace = sample_workspace(project, checkout)
+        let profiles: Vec<proto.AgentProfile> = []
+        for index in 0..2 {
+            let profile = sample_profile(CLAUDE_PROVIDER, std.path.join(tmp.path(), "account-$index"))
+            let _ = claude_fixture(profile.config_dir.clone() ?? "", checkout, "same-id")?
+            profiles.push(profile)
+        }
+        let _ = cursor_fixture(std.path.join(tmp.path(), ".cursor"), checkout, "cursor-id")?
+        let sessions = discover_in(Dirs { home: tmp.path() }, [project], [workspace.clone()], profiles, [])
+        assert sessions.len() == 3
+        for s in sessions { assert s.workspace_id == .Some(workspace.id) }
+        for profile in profiles {
+            let n: u64 = 0
+            for s in sessions {
+                if s.profile_id == .Some(profile.id) { n += 1 }
+            }
+            assert n == 1
+        }
+    }
+}
+
+test "discovery caps each checkout independently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = checkout_root(std.path.join(tmp.path(), "first"))
+        let second = checkout_root(std.path.join(tmp.path(), "second"))
+        for i in 0..SCAN_LIMIT + 1 { let _ = cursor_fixture(tmp.path(), first.path, "chat-$i")? }
+        let _ = cursor_fixture(tmp.path(), second.path, "second-chat")?
+        let sessions: Vec<proto.ExternalAgentSession> = []
+        discover_cursor(tmp.path(), [first, second], mut sessions)
+        assert sessions.len() == SCAN_LIMIT + 1
+        assert session_ids(sessions).contains("second-chat")
+    }
+}
+
+test "transcript byte budget applies even to one large unicode turn" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("prov")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = checkout_root(tmp.path())
+        let path = cursor_fixture(tmp.path(), root.path, "large")?
+        let dir = parent_of(path) ?? path
+        put(std.path.join(dir, "prompt_history.json"), "[\"${"日本語".repeat(100)}\"]")?
+        let sessions: Vec<proto.ExternalAgentSession> = []
+        discover_cursor(tmp.path(), [root], mut sessions)
+        for budget in [0u64, 1, 7, 8, 9, 10, 11, 20] {
+            let read = read_transcript(sessions[0], 80, budget)
+            assert read.text.len() <= budget
+            assert read.truncated
+        }
+    }
+}
+
+test "cache identity includes account provider and workspace identity" {
+    provide { std.sys.Host } {
+        let profile = sample_profile(CLAUDE_PROVIDER, "/tmp/acct")
+        let first = fingerprint(.None, [], [], [profile.clone()])
+        profile.provider_id = OPENCODE_PROVIDER
+        assert first != fingerprint(.None, [], [], [profile.clone()])
+        let second = fingerprint(.None, [], [], [profile.clone()])
+        profile.id = new_id()
+        assert second != fingerprint(.None, [], [], [profile])
+    }
+}

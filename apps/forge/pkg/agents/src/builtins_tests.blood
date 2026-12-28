@@ -1,0 +1,120 @@
+namespace agents
+
+priv fn must(id: str) -> proto.AgentDescriptor {
+    let .Some(d) = builtin(id) else { return builtins()[0].clone() }
+    d
+}
+
+// OpenCode is why the flag form exists: `opencode [project]` takes a directory positionally.
+test "every builtin declares how it takes a prompt" {
+    for id in ["claude", "cursor"] {
+        let d = must(id)
+        assert d.prompt == .Some(.Positional)
+        assert d.capabilities.supports_initial_prompt
+    }
+    let opencode = must("opencode")
+    assert opencode.prompt == .Some(.Flag { flag: "--prompt" })
+    assert opencode.capabilities.supports_initial_prompt
+}
+
+test "read-only capabilities match supported launch flags" {
+    for d in builtins() {
+        if d.id == "opencode" {
+            assert d.review.is_none()
+            assert !d.capabilities.supports_review
+            continue
+        }
+        let .Some(style) = d.review.clone() else {
+            assert false
+            continue
+        }
+        assert !style.args.is_empty()
+        assert !style.label.is_empty()
+        assert d.capabilities.supports_review
+    }
+}
+
+test "there are three builtins in order" {
+    let ids: Vec<str> = []
+    for d in builtins() { ids.push(d.id.clone()) }
+    assert ids == ["claude", "opencode", "cursor"]
+}
+
+test "every builtin probes version with a timeout" {
+    for d in builtins() {
+        assert d.version_probe.args == ["--version"]
+        assert d.version_probe.timeout_ms == 3000
+        assert d.capabilities.interactive_tui
+        assert d.default_args.is_empty()
+    }
+}
+
+test "the resume capability matches the declared spelling" {
+    for d in builtins() { assert d.capabilities.supports_resume == d.resume.is_some() }
+}
+
+test "each provider resumes the way its cli spells it" {
+    for id in ["claude", "cursor"] {
+        let .Some(style) = must(id).resume else {
+            assert false
+            continue
+        }
+        assert style.args("s-1") == ["--resume", "s-1"]
+    }
+    let .Some(style) = must("opencode").resume else {
+        assert false
+        return
+    }
+    assert style.args("s-1") == ["--session", "s-1"]
+}
+
+test "cursor expects a marker and lists both candidates" {
+    let cursor = must("cursor")
+    assert cursor.binary_candidates == ["agent", "cursor-agent"]
+    assert cursor.version_probe.expect_substring == .Some("cursor")
+}
+
+test "opencode has a lower priority secondary candidate" {
+    assert must("opencode").binary_candidates == ["opencode", "opencode2"]
+}
+
+test "providers without a marker do not expect one" {
+    for id in ["claude", "opencode"] { assert must(id).version_probe.expect_substring.is_none() }
+}
+
+test "every provider but cursor can move its config directory" {
+    for id in ["claude", "opencode"] {
+        let .Some(spec) = must(id).config_dir else {
+            assert false
+            continue
+        }
+        assert !spec.vars.is_empty()
+        assert !spec.help.trim().is_empty()
+    }
+    assert must("cursor").config_dir.is_none()
+}
+
+test "opencode points both of its directories at one place" {
+    let .Some(spec) = must("opencode").config_dir else {
+        assert false
+        return
+    }
+    assert spec.vars == ["OPENCODE_CONFIG_DIR", "XDG_DATA_HOME"]
+}
+
+test "no config directory variable is reserved" {
+    for d in builtins() {
+        let .Some(spec) = d.config_dir.clone() else { continue }
+        for var in spec.vars { assert !proto.AgentProfile.is_reserved_var(var) }
+    }
+}
+
+test "unknown builtin is none" {
+    assert builtin("nope").is_none()
+}
+
+test "only claude declares a usage source" {
+    assert must("claude").usage_source == .Some(.ClaudeOauth)
+    assert must("opencode").usage_source.is_none()
+    assert must("cursor").usage_source.is_none()
+}

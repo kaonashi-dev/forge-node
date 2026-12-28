@@ -1,0 +1,63 @@
+namespace agents
+
+/// The providers, the user's executable overrides, and the last detection of each. Detection
+/// runs on the caller's thread, so the daemon keeps it off the snapshot path.
+pub struct AgentRegistry {
+    priv providers: Vec<proto.AgentDescriptor>
+    priv overrides: Map<str, str>
+    priv detections: Map<str, proto.DetectionResult>
+}
+
+/// Seeded with the built-ins, in picker order.
+pub fn AgentRegistry.new() -> AgentRegistry {
+    AgentRegistry { providers: builtins(), overrides: Map.new(), detections: Map.new() }
+}
+
+/// Every registered descriptor, in registration order.
+pub fn AgentRegistry.descriptors(r: AgentRegistry) -> Vec<proto.AgentDescriptor> { r.providers.clone() }
+
+/// Set or clear the user's executable override for a provider.
+pub fn AgentRegistry.set_override(mut r: AgentRegistry, id: str, path: Option<str>) {
+    match path {
+        .Some(p) => r.overrides.insert(id.clone(), p.clone())
+        .None => {
+            let _ = r.overrides.remove(id)
+        }
+    }
+}
+
+/// Detect every provider with its override, cache the results, and return them in order.
+pub fn AgentRegistry.detect_all(mut r: AgentRegistry, env: proto.ResolvedEnvironment) -> Vec<proto.DetectionResult> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let results: Vec<proto.DetectionResult> = []
+    for descriptor in r.providers {
+        results.push(detect(descriptor, env, r.overrides.lookup(descriptor.id)))
+    }
+    for result in results { r.detections.insert(result.provider_id.clone(), result.clone()) }
+    results
+}
+
+pub fn AgentRegistry.descriptor(r: AgentRegistry, id: str) -> Option<proto.AgentDescriptor> {
+    for d in r.providers {
+        if d.id == id { return .Some(d.clone()) }
+    }
+    .None
+}
+
+/// The last cached detection of a provider.
+pub fn AgentRegistry.detection(r: AgentRegistry, id: str) -> Option<proto.DetectionResult> { r.detections.lookup(id) }
+
+/// A launch through the provider's descriptor; a stored override applies when the request
+/// carries none of its own.
+pub fn AgentRegistry.build_launch(r: AgentRegistry, req: proto.LaunchAgentRequest, env: proto.ResolvedEnvironment) -> proto.SpawnSpec needs { std.sys.Fs } fails { AgentError } {
+    r.build_launch_with_config_dir(req, env, .None)?
+}
+
+pub fn AgentRegistry.build_launch_with_config_dir(r: AgentRegistry, req: proto.LaunchAgentRequest, env: proto.ResolvedEnvironment, config_dir: Option<str>) -> proto.SpawnSpec needs { std.sys.Fs } fails { AgentError } {
+    let .Some(descriptor) = r.descriptor(req.provider_id) else { fail .UnknownProvider(req.provider_id.clone()) }
+    if req.executable_override.is_none() && r.overrides.lookup(req.provider_id) is .Some(over) {
+        let effective = req.clone()
+        effective.executable_override = .Some(over)
+        return build_launch_with_config_dir(descriptor, effective, env, config_dir)?
+    }
+    build_launch_with_config_dir(descriptor, req, env, config_dir)?
+}

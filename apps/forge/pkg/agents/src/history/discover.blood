@@ -1,0 +1,115 @@
+namespace agents.history
+
+/// How long a completed scan is reused. Transcripts change on the timescale of a conversation
+/// turn, and every GUI reconnect asks again.
+pub const CACHE_TTL_NS: u64 = 10_000_000_000
+
+/// A completed discovery pass, reusable until it goes stale. Keyed by a fingerprint of the
+/// directories that fed it: new roots are a different question, not a stale answer.
+pub struct Cache {
+    pub scanned_at: Option<u64> = .None
+    pub fingerprint: u64 = 0
+    pub sessions: Vec<proto.ExternalAgentSession> = []
+}
+
+/// Discover external sessions, reusing the last pass while fresh and over the same directories.
+/// Never call it under the daemon's core lock: the scan is filesystem IO. `orphans` runs only
+/// on a rescan, because it walks the worktrees directory.
+pub fn Cache.discover(mut c: Cache, projects: [proto.Project], workspaces: [proto.Workspace], profiles: [proto.AgentProfile], orphans: () -> Vec<(proto.Id, str)>) -> Vec<proto.ExternalAgentSession> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let dirs = Dirs.from_env()
+    c.discover_in(dirs, projects, workspaces, profiles, orphans)
+}
+
+pub fn Cache.discover_in(mut c: Cache, dirs: Option<Dirs>, projects: [proto.Project], workspaces: [proto.Workspace], profiles: [proto.AgentProfile], orphans: () -> Vec<(proto.Id, str)>) -> Vec<proto.ExternalAgentSession> needs { std.sys.Fs, std.sys.Clock } {
+    let print = fingerprint(dirs, projects, workspaces, profiles)
+    let now = std.sys.Clock.now()
+    let fresh = c.fingerprint == print && (if c.scanned_at is .Some(at) { now - at < CACHE_TTL_NS } else { false })
+    if !fresh {
+        let found: Vec<proto.ExternalAgentSession> = match dirs {
+            .Some(d) => discover_in(d, projects, workspaces, profiles, orphans())
+            .None => []
+        }
+        c.sessions = found
+        c.scanned_at = .Some(now)
+        c.fingerprint = print
+    }
+    c.sessions.clone()
+}
+
+/// The discovered run matching an identity, answered from the last pass: a client can only
+/// name a run the daemon itself found, which keeps a path off the wire.
+pub fn Cache.find(c: Cache, session_id: str, provider: str, profile_id: Option<proto.Id>) -> Option<proto.ExternalAgentSession> {
+    for s in c.sessions {
+        if s.session_id == session_id && s.provider == provider && s.profile_id == profile_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Drop the cached pass when the contents are known to have moved, such as a session the
+/// daemon itself just ended.
+pub fn Cache.invalidate(mut c: Cache) { c.scanned_at = .None }
+
+/// Order-independent: projects come out of a map, so they arrive in any order.
+pub fn fingerprint(dirs: Option<Dirs>, projects: [proto.Project], workspaces: [proto.Workspace], profiles: [proto.AgentProfile]) -> u64 {
+    let keys: Vec<str> = []
+    for p in projects { keys.push("p\u{1}${p.id.text()}\u{1}${p.root_path}") }
+    for w in workspaces { keys.push("w\u{1}${w.id.text()}\u{1}${w.project_id.text()}\u{1}${w.path}") }
+    for p in profiles {
+        let dir = if p.config_dir is .Some(d) { "s$d" } else { "n" }
+        keys.push("a\u{1}${p.id.text()}\u{1}${p.provider_id}\u{1}$dir")
+    }
+    keys.sort()
+    let h = std.hash.Xxh64.new(0)
+    for k in keys {
+        h.update(std.bytes.of_str(k))
+        h.update(b"\x00")
+    }
+    if dirs is .Some(d) {
+        h.update(std.bytes.of_str("h${d.home}"))
+        for v in [d.claude_config_dir.clone(), d.xdg_data_home.clone()] {
+            h.update(std.bytes.of_str(if v is .Some(x) { "s$x" } else { "n" }))
+            h.update(b"\x00")
+        }
+    }
+    h.finish()
+}
+
+/// Every external agent session for the given projects, unsorted. `workspaces` supplies the
+/// worktree directories, `orphans` managed worktrees with no workspace row.
+pub fn discover(projects: [proto.Project], workspaces: [proto.Workspace], profiles: [proto.AgentProfile], orphans: [(proto.Id, str)]) -> Vec<proto.ExternalAgentSession> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let .Some(dirs) = Dirs.from_env() else { return [] }
+    discover_in(dirs, projects, workspaces, profiles, orphans)
+}
+
+pub fn discover_in(dirs: Dirs, projects: [proto.Project], workspaces: [proto.Workspace], profiles: [proto.AgentProfile], orphans: [(proto.Id, str)]) -> Vec<proto.ExternalAgentSession> needs { std.sys.Fs, std.sys.Clock } {
+    let scanned = roots(projects, workspaces, orphans)
+    if scanned.is_empty() { return [] }
+    let claude = accounts(dirs.claude_store(), CLAUDE_PROVIDER, profiles, dirs.home, "")
+    let opencode = accounts(dirs.opencode_data(), OPENCODE_PROVIDER, profiles, dirs.home, "opencode")
+    let out: Vec<proto.ExternalAgentSession> = []
+    for root in scanned {
+        let slugs = claude_slugs(root.path)
+        for account in claude {
+            let from = out.len()
+            discover_claude(account.dir, root, slugs, mut out)
+            stamp_account(mut out, from, account)
+        }
+        for account in opencode {
+            let from = out.len()
+            discover_opencode(account.dir, root, mut out)
+            stamp_account(mut out, from, account)
+        }
+    }
+    for account in accounts(std.path.join(dirs.home, ".cursor"), CURSOR_PROVIDER, profiles, dirs.home, "") {
+        let from = out.len()
+        discover_cursor(account.dir, scanned, mut out)
+        stamp_account(mut out, from, account)
+    }
+    let seen: Set<str> = []
+    let kept: Vec<proto.ExternalAgentSession> = []
+    for s in move out {
+        let profile = if s.profile_id is .Some(id) { id.text() } else { "" }
+        if seen.insert("${s.provider}\u{1}$profile\u{1}${s.session_id}") { kept.push(s) }
+    }
+    kept
+}

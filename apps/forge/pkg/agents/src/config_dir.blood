@@ -1,0 +1,37 @@
+namespace agents
+
+/// `env` as a profile's account sees it: the same environment with the provider's
+/// config-directory variables pointed at `config_dir`. A usage probe reads the profile's
+/// credentials through this, so the reading and the launch agree on which login they describe.
+pub fn env_for_config_dir(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, config_dir: Option<str>) -> proto.ResolvedEnvironment {
+    let out = env.clone()
+    apply_config_dir(descriptor, mut out.vars, config_dir)
+    out
+}
+
+/// Set every variable the descriptor's `ConfigDirSpec` names to `dir`. A provider that declares
+/// no such spelling is left alone rather than given an invented variable.
+pub fn apply_config_dir(descriptor: proto.AgentDescriptor, mut vars: Vec<(str, str)>, config_dir: Option<str>) {
+    let .Some(spec) = descriptor.config_dir.clone() else { return }
+    let .Some(dir) = config_dir else { return }
+    for var in spec.vars { upsert_var(mut vars, var, dir) }
+}
+
+/// Insert or replace `key` in a complete environment.
+pub fn upsert_var(mut vars: Vec<(str, str)>, key: str, value: str) {
+    for slot in mut vars {
+        if slot.0 == key {
+            slot.1 = value.clone()
+            return
+        }
+    }
+    vars.push((key.clone(), value.clone()))
+}
+
+/// The first value of `key` in a complete environment.
+pub fn env_var(vars: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in vars {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}

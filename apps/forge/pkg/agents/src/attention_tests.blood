@@ -1,0 +1,311 @@
+namespace agents
+
+priv fn empty_spec() -> proto.SpawnSpec {
+    proto.SpawnSpec { program: "agent", args: [], cwd: "/tmp", env: [("HOME", "/tmp/forge-home")] }
+}
+
+priv fn sha256_hex(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    let out: [u8; 32] = [0; 32]
+    h.finish_into_wipe(mut out)
+    let bytes: Vec<u8> = []
+    for b in out { bytes.push(b) }
+    std.text.to_hex(bytes)
+}
+
+priv fn get_d(id: str) -> proto.AgentDescriptor { builtin(id) ?? builtins()[0].clone() }
+
+priv fn settings_command(settings: JsonTree, event: str) -> str {
+    let .Some(list) = settings.get("hooks") else { return "" }
+    let .Some(.Arr(entries)) = list.get(event) else { return "" }
+    let .Some(.Arr(hooks)) = entries[0].get("hooks") else { return "" }
+    (hooks[0].get("command") ?? .Null).as_str() ?? ""
+}
+
+test "the embedded assets are the rust crate's bytes" {
+    assert sha256_hex(OPENCODE_PLUGIN_SOURCE) == "49308105d423ebbb81a924d51231339b7433e37511be86c7d92cedd8a8ade920"
+    assert sha256_hex(RING_BELL_SOURCE) == "a9d4bc566a90e4948e99201b41fe9e17ac85b90887cac7f59368ba6015c5e609"
+    assert sha256_hex(ACTIVITY_SOURCE) == "04f471d18ecee2c371ac02147c8ca5832e7ba3638e940ab6929b48818e85df48"
+}
+
+test "install is idempotent and rewrites when stale" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let plugins = std.path.join(dir.path(), "agent-plugins")
+        let legacy_dir = std.path.join(plugins, OPENCODE_PLUGIN_DIR)
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        let legacy = std.path.join(legacy_dir, "tui.js")
+        testing.write_text(legacy, "export default {}")?
+
+        let first = install_assets(plugins)?
+        let entry = std.path.join(first.opencode_plugin, "tui.ts")
+        assert !std.sys.Fs.exists(legacy)?
+        assert is_dir(first.opencode_plugin)
+        assert std.sys.Fs.exists(first.ring_bell)?
+        assert testing.read_text(first.claude_settings)?.contains("PermissionRequest")
+        assert (std.sys.Fs.stat(plugins)?.mode & 511) == 448
+        assert (std.sys.Fs.stat(first.activity)?.mode & 511) == 448
+
+        let before = std.sys.Fs.stat(entry)?.modified
+        let second = install_assets(plugins)?
+        assert first == second
+        assert std.sys.Fs.stat(entry)?.modified == before
+
+        testing.write_text(entry, "// stale\n")?
+        install_assets(plugins)?
+        assert testing.read_text(entry)? == OPENCODE_PLUGIN_SOURCE
+    }
+}
+
+test "opencode gets the config content variable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let spec = empty_spec()
+        assert inject_attention(get_d("opencode"), mut spec, assets)
+        let .Some(value) = env_var(spec.env, "OPENCODE_CLI_CONFIG_CONTENT") else {
+            assert false
+            return
+        }
+        let config = JsonTree.parse(value)?
+        let .Some(.Arr(plugins)) = config.get("plugins") else {
+            assert false
+            return
+        }
+        assert (plugins[0].get("package") ?? .Null).as_str() == .Some(assets.opencode_plugin)
+    }
+}
+
+test "claude gets settings flag" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let spec = empty_spec()
+        assert inject_attention(get_d("claude"), mut spec, assets)
+        assert spec.args == ["--settings", assets.claude_settings]
+    }
+}
+
+test "claude keeps a preexisting settings flag" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let spec = empty_spec()
+        spec.args = ["--settings", "/mine.json"]
+        assert !inject_attention(get_d("claude"), mut spec, assets)
+        assert spec.args == ["--settings", "/mine.json"]
+        let joined = empty_spec()
+        joined.args = ["--settings=/mine.json"]
+        assert !inject_attention(get_d("claude"), mut joined, assets)
+    }
+}
+
+test "claude hooks report turns questions and permissions not subagents" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets_with_ctl(dir.path(), .Some("/a path/forgectl"))?
+        let body = testing.read_text(assets.claude_settings)?
+        assert body.ends_with("}\n")
+        let settings = JsonTree.parse(body)?
+        let cases: Vec<(str, str)> = [
+            ("UserPromptSubmit", "working")
+            ("PreToolUse", "question")
+            ("PostToolUse", "working")
+            ("PermissionRequest", "waiting")
+            ("Notification", "waiting")
+            ("Stop", "idle")
+        ]
+        for case in cases { assert settings_command(settings, case.0).ends_with(case.1) }
+        let .Some(hooks) = settings.get("hooks") else {
+            assert false
+            return
+        }
+        for event in ["PreToolUse", "PostToolUse"] {
+            let .Some(.Arr(entries)) = hooks.get(event) else {
+                assert false
+                continue
+            }
+            assert (entries[0].get("matcher") ?? .Null).as_str() == .Some("AskUserQuestion")
+        }
+        assert hooks.get("SubagentStop").is_none()
+        assert testing.read_text(assets.activity)?.contains("ctl='/a path/forgectl'")
+        let expected = "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"'${assets.activity}' working\",\"timeout\":5}]}],"
+        assert body.starts_with(expected)
+    }
+}
+
+test "legacy opencode injection names the installed activity script" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let plugin = install_plugin(dir.path())?
+        let vars: Vec<(str, str)> = []
+        assert inject_attention_plugin(get_d("opencode"), mut vars, plugin)
+        let overlay = JsonTree.parse(vars[0].1)?
+        let .Some(.Arr(plugins)) = overlay.get("plugins") else {
+            assert false
+            return
+        }
+        let options = plugins[0].get("options") ?? .Null
+        assert (options.get("activity") ?? .Null).as_str() == .Some(std.path.join(dir.path(), ACTIVITY_FILENAME))
+    }
+}
+
+test "activity script reports with an absolute ctl and always exits zero" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctl = std.path.join(dir.path(), "ctl with ' quote")
+        let capture = std.path.join(dir.path(), "args")
+        testing.write_mode(ctl, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > ${shell_quote(capture)}\nexit 7\n", 448)?
+        let assets = install_assets_with_ctl(dir.path(), .Some(ctl.clone()))?
+        let run = proc.run_bounded(proc.BoundedRun {
+            program: assets.activity.clone()
+            args: ["idle", "claude"]
+            env: [("FORGE_SESSION_ID", "s")]
+            input: .Some([])
+            timeout_ns: 10_000_000_000
+            cap: 4096
+        })
+        assert run is .Exited { status, .. } && proc.exit_success(status)
+        assert testing.read_text(capture)? == "hook\n--state\nidle\n--source\nclaude\n"
+        std.sys.Fs.remove(capture)?
+        let unset = proc.run_bounded(proc.BoundedRun {
+            program: assets.activity.clone()
+            args: ["idle"]
+            env: []
+            input: .Some([])
+            timeout_ns: 10_000_000_000
+            cap: 4096
+        })
+        assert unset is .Exited { status, .. } && proc.exit_success(status)
+        assert !std.sys.Fs.exists(capture)?
+    }
+}
+
+test "cursor merges best effort hooks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.path.join(dir.path(), "home")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cursor"))?
+        let hooks_path = std.path.join(home, ".cursor/hooks.json")
+        testing.write_text(hooks_path, "{\"version\":1,\"hooks\":{\"stop\":[{\"command\":\"/other\"}]}}")?
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let spec = empty_spec()
+        spec.env = [("HOME", home)]
+        assert inject_attention(get_d("cursor"), mut spec, assets)
+        let body = testing.read_text(hooks_path)?
+        let hooks = (JsonTree.parse(body)?.get("hooks")) ?? .Null
+        let .Some(.Arr(stop)) = hooks.get("stop") else {
+            assert false
+            return
+        }
+        assert (stop[0].get("command") ?? .Null).as_str() == .Some("/other")
+        assert (stop[1].get("command") ?? .Null).as_str() == .Some("${shell_quote(assets.activity)} idle cursor")
+        let .Some(.Arr(submit)) = hooks.get("beforeSubmitPrompt") else {
+            assert false
+            return
+        }
+        assert ((submit[0].get("command") ?? .Null).as_str() ?? "").ends_with("forge-activity.sh' working cursor")
+        let .Some(.Arr(shell)) = hooks.get("beforeShellExecution") else {
+            assert false
+            return
+        }
+        assert (shell[0].get("command") ?? .Null).as_str() == .Some(shell_quote(assets.ring_bell))
+        assert body.starts_with("{\n  \"version\": 1,\n  \"hooks\": {\n    \"stop\": [\n      {\n        \"command\": \"/other\"\n      },")
+        assert !inject_attention(get_d("cursor"), mut spec, assets)
+    }
+}
+
+test "cursor hooks replace an unquoted forge entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.path.join(dir.path(), "home")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cursor"))?
+        let assets = install_assets(std.path.join(dir.path(), "Application Support"))?
+        let bare = assets.ring_bell.clone()
+        let hooks_path = std.path.join(home, ".cursor/hooks.json")
+        testing.write_text(hooks_path, "{\"version\":1,\"hooks\":{\"beforeShellExecution\":[{\"command\":${json_quote(bare)},\"timeout\":5}]}}")?
+        let spec = empty_spec()
+        spec.env = [("HOME", home)]
+        assert inject_attention(get_d("cursor"), mut spec, assets)
+        let hooks = (JsonTree.parse(testing.read_text(hooks_path)?)?.get("hooks")) ?? .Null
+        let .Some(.Arr(shell)) = hooks.get("beforeShellExecution") else {
+            assert false
+            return
+        }
+        assert shell.len() == 1
+        assert (shell[0].get("command") ?? .Null).as_str() == .Some(shell_quote(bare))
+    }
+}
+
+// A hand-edited file with a comment and a trailing comma, and roots that parse but are not
+// objects: none may be replaced.
+test "cursor hooks leave a file they cannot use untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let bodies: Vec<str> = ["{\n  // mine\n  \"version\": 1,\n}\n", "[]", "123", "\"x\"", "null"]
+        for i in 0..bodies.len() {
+            let home = std.path.join(dir.path(), "home$i")
+            std.sys.Fs.make_dir_all(std.path.join(home, ".cursor"))?
+            let hooks_path = std.path.join(home, ".cursor/hooks.json")
+            testing.write_text(hooks_path, bodies[i])?
+            let spec = empty_spec()
+            spec.env = [("HOME", home)]
+            assert !inject_attention(get_d("cursor"), mut spec, assets)
+            assert testing.read_text(hooks_path)? == bodies[i]
+        }
+    }
+}
+
+test "cursor hooks treat an empty file as absent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.path.join(dir.path(), "home")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cursor"))?
+        let hooks_path = std.path.join(home, ".cursor/hooks.json")
+        testing.write_text(hooks_path, "  \n")?
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let spec = empty_spec()
+        spec.env = [("HOME", home)]
+        assert inject_attention(get_d("cursor"), mut spec, assets)
+        let root = JsonTree.parse(testing.read_text(hooks_path)?)?
+        assert root.get("version") == .Some(.Num("1"))
+    }
+}
+
+test "a preexisting opencode config survives" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let spec = empty_spec()
+        spec.env.push(("OPENCODE_CLI_CONFIG_CONTENT", "{\"plugins\":[\"/mine.js\"]}"))
+        assert !inject_attention(get_d("opencode"), mut spec, assets)
+        assert env_var(spec.env, "OPENCODE_CLI_CONFIG_CONTENT") == .Some("{\"plugins\":[\"/mine.js\"]}")
+    }
+}
+
+test "unknown providers are untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("attention")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let assets = install_assets(std.path.join(dir.path(), "p"))?
+        let descriptor = get_d("claude")
+        descriptor.id = "nope"
+        let spec = empty_spec()
+        assert !inject_attention(descriptor, mut spec, assets)
+        assert spec.args.is_empty()
+    }
+}

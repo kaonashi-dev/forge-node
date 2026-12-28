@@ -1,0 +1,216 @@
+namespace agents.history
+
+// opencode's session database (opencode >= 1.17) belongs to another program: it is opened
+// read-only, and every failure (no database, an unknown schema, a locked file, a malformed
+// blob) is "no sessions from here", so the legacy JSON tree is still scanned.
+
+/// opencode records one message row per turn, so a couple of dozen rows back covers a run that
+/// ended in a tail of tool calls.
+const DB_MESSAGE_TAIL: i64 = 24
+
+/// One top-level session as the database records it; instants stay in epoch milliseconds.
+@derive(Eq, Show)
+pub struct DbSession {
+    pub id: str
+    pub title: Option<str>
+    pub created_ms: i64
+    pub updated_ms: i64
+    pub model: Option<str>
+    pub messages: u32 = 0
+    pub subagents: u32 = 0
+    pub last_reply: Option<str> = .None
+}
+
+/// One turn of a recorded conversation; `role` is `user` or `assistant` as opencode writes it.
+@derive(Eq, Show)
+pub struct DbTurn {
+    pub role: str
+    pub text: str
+}
+
+/// Every opencode database in `data_dir`, sorted: `opencode.db` or `opencode-<suffix>.db`.
+pub fn opencode_databases(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let entries = std.sys.Fs.list(data_dir) catch { _ => return found }
+    for e in entries {
+        if !is_database_name(e.name) { continue }
+        let path = std.path.join(data_dir, e.name)
+        if agents.is_file(path) { found.push(path) }
+    }
+    found.sort()
+    found
+}
+
+priv fn is_database_name(name: str) -> bool {
+    if !name.ends_with(".db") { return false }
+    let stem: str = name[..name.len() - 3].clone()
+    stem == "opencode" || (stem.starts_with("opencode-") && stem.len() > 9)
+}
+
+/// The most recent top-level sessions `db` records for any spelling in `directories`, newest
+/// first and at most `limit`. SQL compares text, not paths, hence the several spellings.
+pub fn opencode_db_sessions(db: str, directories: [str], limit: u64) -> Vec<DbSession> needs { std.sys.Fs } {
+    if directories.is_empty() { return [] }
+    let conn = bsqlite.Database.open(db) catch { _ => return [] }
+    defer bsqlite.Database.close(move conn)
+    let columns = table_columns(mut conn, "session")
+    for needed in ["id", "directory", "time_created", "time_updated"] {
+        if !columns.contains(needed) { return [] }
+    }
+    let rows = list_sessions(mut conn, columns, directories, limit) ?? return []
+    if rows.is_empty() { return rows }
+    let ids: Vec<str> = []
+    for row in rows { ids.push(row.id.clone()) }
+    let subagents: Map<str, u32> = if columns.contains("parent_id") { subagent_counts(mut conn, ids) } else { Map.new() }
+    let messages = message_counts(mut conn, ids)
+    for row in mut rows {
+        row.subagents = subagents.lookup(row.id) ?? 0
+        row.messages = messages.lookup(row.id) ?? 0
+        row.last_reply = last_reply(mut conn, row.id)
+        // The `model` column arrived late and is null on most rows; the message is the source.
+        if last_model(mut conn, row.id) is .Some(model) { row.model = .Some(model) }
+    }
+    rows
+}
+
+priv fn table_columns(mut conn: bsqlite.Database, table: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = []
+    let rows = conn.query("PRAGMA table_info($table)") catch { _ => return out }
+    for i in 0..rows.len() {
+        if cell_text(rows, i, 1) is .Some(name) { out.insert(name) }
+    }
+    out
+}
+
+priv fn list_sessions(mut conn: bsqlite.Database, columns: Set<str>, directories: [str], limit: u64) -> Option<Vec<DbSession>> needs { std.sys.Fs } {
+    let title = if columns.contains("title") { "title" } else { "NULL" }
+    let model = if columns.contains("model") { "model" } else { "NULL" }
+    // A session with a parent is a subagent run, counted against its parent; an archived one
+    // the user already put away.
+    let parent = if columns.contains("parent_id") { "AND parent_id IS NULL" } else { "" }
+    let archived = if columns.contains("time_archived") { "AND time_archived IS NULL" } else { "" }
+    let sql = "SELECT id, $title, time_created, time_updated, $model FROM session WHERE directory IN (${placeholders(directories.len())}) $parent $archived ORDER BY CASE WHEN time_updated > 0 THEN time_updated ELSE time_created END DESC LIMIT ?"
+    let params: Vec<bsqlite.OwnedVal> = []
+    for d in directories { params.push(text_val(d)) }
+    params.push(.Int(std.num.min(limit, std.i64.MAX.to_u64()).to_i64()))
+    let rows = conn.query_params(sql, params) catch { _ => return .None }
+    let out: Vec<DbSession> = []
+    for i in 0..rows.len() {
+        let .Some(id) = cell_text(rows, i, 0) else { continue }
+        let .Some(created) = cell_int(rows, i, 2) else { continue }
+        let .Some(updated) = cell_int(rows, i, 3) else { continue }
+        let model_id: Option<str> = if cell_text(rows, i, 4) is .Some(blob) { model_from_blob(blob) } else { .None }
+        out.push(DbSession { id, title: cell_text(rows, i, 1), created_ms: created, updated_ms: updated, model: model_id })
+    }
+    .Some(out)
+}
+
+priv fn subagent_counts(mut conn: bsqlite.Database, ids: [str]) -> Map<str, u32> needs { std.sys.Fs } {
+    let sql = "SELECT parent_id, COUNT(*) FROM session WHERE parent_id IN (${placeholders(ids.len())}) GROUP BY parent_id"
+    counts(mut conn, sql, ids)
+}
+
+/// Roles live inside the JSON blob; a SQLite without JSON support counts rows instead, the same
+/// number for every opencode version seen so far.
+priv fn message_counts(mut conn: bsqlite.Database, ids: [str]) -> Map<str, u32> needs { std.sys.Fs } {
+    let list = placeholders(ids.len())
+    let sql = if reads_json(mut conn) {
+        "SELECT session_id, COUNT(*) FROM message WHERE session_id IN ($list) AND json_extract(data, '$$.role') IN ('user','assistant') GROUP BY session_id"
+    } else {
+        "SELECT session_id, COUNT(*) FROM message WHERE session_id IN ($list) GROUP BY session_id"
+    }
+    counts(mut conn, sql, ids)
+}
+
+priv fn reads_json(mut conn: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let rows = conn.query("SELECT json_extract('{\"a\":1}', '$$.a')") catch { _ => return false }
+    cell_int(rows, 0, 0).is_some()
+}
+
+priv fn counts(mut conn: bsqlite.Database, sql: str, ids: [str]) -> Map<str, u32> needs { std.sys.Fs } {
+    let out: Map<str, u32> = Map.new()
+    let params: Vec<bsqlite.OwnedVal> = []
+    for id in ids { params.push(text_val(id)) }
+    let rows = conn.query_params(sql, params) catch { _ => return out }
+    for i in 0..rows.len() {
+        let .Some(key) = cell_text(rows, i, 0) else { continue }
+        let .Some(n) = cell_int(rows, i, 1) else { continue }
+        let count: u32 = if n < 0 { 0 } else if n > std.u32.MAX.to_i64() { std.u32.MAX } else { n.to_u32() }
+        out.insert(key, count)
+    }
+    out
+}
+
+/// The newest non-synthetic text part of the newest assistant message.
+priv fn last_reply(mut conn: bsqlite.Database, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    let sql = "SELECT p.data FROM (SELECT id, data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created DESC, id DESC LIMIT ?2) m JOIN part p ON p.message_id = m.id WHERE json_extract(m.data, '$$.role') = 'assistant' AND json_extract(p.data, '$$.type') = 'text' AND COALESCE(json_extract(p.data, '$$.synthetic'), 0) <> 1 ORDER BY m.time_created DESC, p.time_created DESC, p.id DESC LIMIT 1"
+    let rows = conn.query_params(sql, [text_val(session_id), .Int(DB_MESSAGE_TAIL)]) catch { _ => return .None }
+    let .Some(blob) = cell_text(rows, 0, 0) else { return .None }
+    part_text(blob)
+}
+
+/// The last `limit` turns of `session_id`, oldest first. The limit applies to the newest rows,
+/// so a long run costs its tail rather than the whole conversation.
+pub fn opencode_db_conversation(db: str, session_id: str, limit: u64) -> Vec<DbTurn> needs { std.sys.Fs } {
+    let conn = bsqlite.Database.open(db) catch { _ => return [] }
+    defer bsqlite.Database.close(move conn)
+    let sql = "SELECT json_extract(m.data, '$$.role'), p.data FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = ?1 AND json_extract(p.data, '$$.type') = 'text' AND COALESCE(json_extract(p.data, '$$.synthetic'), 0) <> 1 ORDER BY m.time_created DESC, m.id DESC, p.time_created DESC, p.id DESC LIMIT ?2"
+    let cap = std.num.min(limit, std.i64.MAX.to_u64()).to_i64()
+    let rows = conn.query_params(sql, [text_val(session_id), .Int(cap)]) catch { _ => return [] }
+    let turns: Vec<DbTurn> = []
+    for i in 0..rows.len() {
+        let .Some(role) = cell_text(rows, i, 0) else { continue }
+        let .Some(blob) = cell_text(rows, i, 1) else { continue }
+        let .Some(text) = part_text(blob) else { continue }
+        turns.push(DbTurn { role, text })
+    }
+    turns.reverse()
+    turns
+}
+
+priv fn last_model(mut conn: bsqlite.Database, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    let sql = "SELECT json_extract(data, '$$.modelID') FROM message WHERE session_id = ?1 AND json_extract(data, '$$.role') = 'assistant' AND json_extract(data, '$$.modelID') IS NOT NULL ORDER BY time_created DESC, id DESC LIMIT 1"
+    let rows = conn.query_params(sql, [text_val(session_id)]) catch { _ => return .None }
+    let .Some(model) = cell_text(rows, 0, 0) else { return .None }
+    if model.trim().is_empty() { .None } else { .Some(model) }
+}
+
+priv fn part_text(blob: str) -> Option<str> {
+    let value = std.json.Value.parse(blob) catch { _ => return .None }
+    let .Some(text) = agents.json_str(value, "text") else { return .None }
+    non_empty(text)
+}
+
+/// The id inside a `session.model` blob: `{"id":…,"providerID":…}`, or `{"modelID":…}` from
+/// older builds.
+priv fn model_from_blob(blob: str) -> Option<str> {
+    let value = std.json.Value.parse(blob) catch { _ => return .None }
+    let field: Option<view std.json.Value> = if value.get_view("id") is .Some(v) { .Some(v) } else { value.get_view("modelID") }
+    let .Some(found) = field else { return .None }
+    let .Some(id) = found.as_str() else { return .None }
+    non_empty(id)
+}
+
+priv fn placeholders(count: u64) -> str {
+    let parts: Vec<str> = []
+    for _ in 0..count { parts.push("?") }
+    std.text.join(parts, ",")
+}
+
+priv fn text_val(text: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(text)) }
+
+priv fn cell_text(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    match v {
+        .Text(bytes) => utf8(bytes)
+        _ => .None
+    }
+}
+
+priv fn cell_int(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(v) = rows.cell(row, col) else { return .None }
+    match v {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}

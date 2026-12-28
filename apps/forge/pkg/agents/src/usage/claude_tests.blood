@@ -1,0 +1,106 @@
+namespace agents.usage
+
+priv struct Collected {
+    head: str
+    usage: Option<proto.ProviderUsage>
+}
+
+priv fn collect_against(reply: str, env: proto.ResolvedEnvironment, account: Account) -> Collected needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let descriptor = agents.builtin("claude") ?? agents.builtins()[0].clone()
+    scope {
+        let server: std.tasks.Task<str, std.tasks.NoError> = fork { serve_once(listener, 200, reply) }
+        let usage = claude_collect(descriptor, env, account, "http://127.0.0.1:$port/api/oauth/usage")
+        let joined = std.tasks.Task.join<str, std.tasks.NoError>(move server)
+        let head: str = match joined {
+            .Ok(text) => text
+            .Err { .. } => ""
+        }
+        Collected { head, usage }
+    }
+}
+
+priv fn home_env(home: str) -> proto.ResolvedEnvironment {
+    let env = agents.testing.env_with_path([])
+    env.vars = [("HOME", home.clone())]
+    env
+}
+
+test "credentials yield the access token" {
+    assert parse_credentials(std.bytes.of_str("{ \"claudeAiOauth\": { \"accessToken\": \"abc\" } }")) == .Some("abc")
+    assert parse_credentials(std.bytes.of_str("{}")).is_none()
+    assert parse_credentials(std.bytes.of_str("not json")).is_none()
+}
+
+// Live Anthropic shape: utilization is already a whole percent.
+test "maps five hour and seven day" {
+    let windows = parse_usage(std.bytes.of_str("{\"five_hour\": { \"utilization\": 10.0, \"resets_at\": \"2026-08-22T18:00:00Z\" }, \"seven_day\": { \"utilization\": 49.0 }}"))
+    assert windows.len() == 2
+    assert windows[0].window == "5h"
+    assert windows[0].used_percent == 10
+    assert windows[0].resets_at.is_some()
+    assert windows[1].window == "week"
+    assert windows[1].used_percent == 49
+}
+
+test "collect reads token from home then calls endpoint" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
+        let home = std.r#test.TempDir.with_prefix("claude-usage")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let dir = std.path.join(home.path(), ".claude")
+        std.sys.Fs.make_dir_all(dir)?
+        agents.testing.write_text(std.path.join(dir, ".credentials.json"), "{ \"claudeAiOauth\": { \"accessToken\": \"secret\" } }")?
+        let got = collect_against("{ \"five_hour\": { \"utilization\": 60.0 } }", home_env(home.path()), Account {})?
+        let .Some(usage) = got.usage else {
+            assert false
+            return
+        }
+        assert usage.windows[0].used_percent == 60
+        assert usage.profile_id.is_none()
+        assert got.head.contains("Authorization: Bearer secret\r\n")
+        assert got.head.contains("anthropic-beta: oauth-2025-04-20\r\n")
+    }
+}
+
+// A profile reads the login inside the directory it moved, and the reading names the profile.
+test "a profile reads the credentials in its own directory" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
+        let home = std.r#test.TempDir.with_prefix("claude-usage")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let work = std.path.join(home.path(), ".claude-work")
+        std.sys.Fs.make_dir_all(work)?
+        agents.testing.write_text(std.path.join(work, ".credentials.json"), "{ \"claudeAiOauth\": { \"accessToken\": \"work-token\" } }")?
+        let profile = proto.Id.new()?
+        let account = Account { profile_id: .Some(profile), config_dir: .Some(work) }
+        let got = collect_against("{ \"five_hour\": { \"utilization\": 12.0 } }", home_env(home.path()), account)?
+        let .Some(usage) = got.usage else {
+            assert false
+            return
+        }
+        assert usage.windows[0].used_percent == 12
+        assert usage.profile_id == .Some(profile)
+        assert got.head.contains("Authorization: Bearer work-token\r\n")
+    }
+}
+
+// The Keychain holds the default account's login only, so a profile with no credentials of its
+// own reports nothing rather than the default account's allowance under its name.
+test "a profile without credentials does not fall back to the keychain" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("claude-usage")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let empty = std.path.join(home.path(), ".claude-personal")
+        std.sys.Fs.make_dir_all(empty)?
+        let account = Account { profile_id: .Some(proto.Id.new()?), config_dir: .Some(empty) }
+        assert read_access_token(home_env(home.path()), account).is_none()
+    }
+}
+
+test "the oauth source is the claude descriptor's and stamps the account" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
+        let descriptor = agents.builtin("cursor") ?? agents.builtins()[0].clone()
+        assert collect(descriptor, .None, agents.testing.env_with_path([]), Account {}).is_none()
+    }
+}

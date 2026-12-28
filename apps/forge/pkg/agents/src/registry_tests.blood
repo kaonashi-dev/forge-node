@@ -1,0 +1,56 @@
+namespace agents
+
+priv fn registry_req(provider: str, cwd: str) -> proto.LaunchAgentRequest {
+    proto.LaunchAgentRequest {
+        provider_id: provider.clone()
+        cwd: cwd.clone()
+        extra_args: []
+        executable_override: .None
+        resume_session_id: .None
+        initial_prompt: .None
+    }
+}
+
+test "seeds the builtins in order" {
+    let reg = AgentRegistry.new()
+    let ids: Vec<str> = []
+    for d in reg.descriptors() { ids.push(d.id.clone()) }
+    assert ids == ["claude", "opencode", "cursor"]
+}
+
+test "detect all caches results per provider" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("registry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let reg = AgentRegistry.new()
+        assert reg.detect_all(env).len() == 3
+        assert reg.detection("claude") is .Some(r) && r.status.is_installed()
+        assert reg.detection("opencode") is .Some(r) && r.status == .NotFound
+    }
+}
+
+test "build launch routes and applies stored override" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("registry")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let over = testing.write_script(dir.path(), "opencode-custom", testing.echo_script("x"))?
+        let env = testing.env_with_path([])
+        let reg = AgentRegistry.new()
+        reg.set_override("opencode", .Some(over.clone()))
+        let req = registry_req("opencode", dir.path())
+        assert reg.build_launch(req, env)?.program == over
+        reg.set_override("opencode", .None)
+        let refused = try reg.build_launch(req, env)
+        assert refused is .Err(.NotInstalled(_))
+    }
+}
+
+test "build launch rejects unknown provider" {
+    provide { std.sys.Host } {
+        let reg = AgentRegistry.new()
+        let refused = try reg.build_launch(registry_req("nope", "/"), testing.env_with_path([]))
+        assert refused is .Err(.UnknownProvider(_))
+    }
+}

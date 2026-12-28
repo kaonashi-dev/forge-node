@@ -1,0 +1,157 @@
+namespace agents
+
+/// A JSON document that can be edited in place and written back the way serde_json writes one
+/// with `preserve_order`: object keys keep their order and numbers keep their text.
+@derive(Eq, Show)
+pub enum JsonTree {
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<JsonTree>)
+    Obj(Vec<(str, JsonTree)>)
+}
+
+pub fn JsonTree.from_value(v: std.json.Value) -> JsonTree from {} {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Num(n.text.clone())
+        .Str(s) => .Str(s.clone())
+        .List(items) => {
+            let out: Vec<JsonTree> = []
+            for i in 0..items.len() { out.push(JsonTree.from_value(std.buf.get(items, i))) }
+            .Arr(out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<(str, JsonTree)> = []
+            for i in 0..keys.len() {
+                let key: str = std.buf.get(keys, i).clone()
+                let value = JsonTree.from_value(std.buf.get(values, i))
+                // A repeated key keeps its first position and takes the last value.
+                let replaced = false
+                for entry in mut out {
+                    if entry.0 == key {
+                        entry.1 = value.clone()
+                        replaced = true
+                    }
+                }
+                if !replaced { out.push((key, value)) }
+            }
+            .Obj(out)
+        }
+    }
+}
+
+pub fn JsonTree.parse(text: str) -> JsonTree fails { std.json.Bad } {
+    JsonTree.from_value(std.json.Value.parse(text)?)
+}
+
+/// `t[key]` for an object, like `Value::get`.
+pub fn JsonTree.get(t: JsonTree, key: str) -> Option<JsonTree> {
+    let .Obj(entries) = t else { return .None }
+    for entry in entries {
+        if entry.0 == key { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+pub fn JsonTree.as_str(t: JsonTree) -> Option<str> {
+    if t is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+/// serde_json's `Value` equality: objects compare as maps, numbers by value within their kind.
+pub fn JsonTree.same(a: JsonTree, b: JsonTree) -> bool {
+    match a {
+        .Num(x) => b is .Num(y) && same_number(x, y)
+        .Arr(xs) => {
+            let .Arr(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !JsonTree.same(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        .Obj(xs) => {
+            let .Obj(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for x in xs {
+                let .Some(y) = b.get(x.0) else { return false }
+                if !JsonTree.same(x.1, y) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+priv fn same_number(x: str, y: str) -> bool {
+    let x_float = x.contains(".") || x.contains("e") || x.contains("E")
+    let y_float = y.contains(".") || y.contains("e") || y.contains("E")
+    if x_float != y_float { return false }
+    if x_float {
+        let a = std.num.parse_f64(x) ?? return false
+        let b = std.num.parse_f64(y) ?? return false
+        return a == b
+    }
+    if x.starts_with("-") || y.starts_with("-") {
+        let a = std.num.parse_i64(x) ?? return false
+        let b = std.num.parse_i64(y) ?? return false
+        return a == b
+    }
+    let a = std.num.parse_u64(x) ?? return false
+    let b = std.num.parse_u64(y) ?? return false
+    a == b
+}
+
+/// `serde_json::to_string_pretty`: two-space indent, `"key": value`, empty containers inline.
+pub fn JsonTree.pretty(t: JsonTree) -> str {
+    let out: str = ""
+    write_pretty(t, 0, mut out)
+    out
+}
+
+priv fn write_pretty(t: JsonTree, depth: u64, mut out: str) {
+    match t {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Num(n) => out.push(n)
+        .Str(s) => out.push(json_quote(s))
+        .Arr(items) => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                out.push(if i == 0 { "\n" } else { ",\n" })
+                indent(depth + 1, mut out)
+                write_pretty(items[i], depth + 1, mut out)
+            }
+            out.push("\n")
+            indent(depth, mut out)
+            out.push("]")
+        }
+        .Obj(entries) => {
+            if entries.is_empty() {
+                out.push("{}")
+                return
+            }
+            out.push("{")
+            for i in 0..entries.len() {
+                out.push(if i == 0 { "\n" } else { ",\n" })
+                indent(depth + 1, mut out)
+                out.push(json_quote(entries[i].0))
+                out.push(": ")
+                write_pretty(entries[i].1, depth + 1, mut out)
+            }
+            out.push("\n")
+            indent(depth, mut out)
+            out.push("}")
+        }
+    }
+}
+
+priv fn indent(depth: u64, mut out: str) {
+    for _ in 0..depth { out.push("  ") }
+}

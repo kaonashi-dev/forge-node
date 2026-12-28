@@ -1,0 +1,364 @@
+namespace agents.history
+
+pub const CLAUDE_SLUG_MAX: u64 = 200
+
+/// Cheap metadata scanned out of one transcript; instants are Unix nanoseconds.
+@derive(Eq, Show)
+pub struct Scan {
+    pub cwd: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub ai_title: Option<str> = .None
+    pub first_user: Option<str> = .None
+    pub last_assistant: Option<str> = .None
+    pub model: Option<str> = .None
+    pub messages: u32 = 0
+    pub first_ts: Option<i64> = .None
+    pub last_ts: Option<i64> = .None
+}
+
+/// What `scan_fields` reads out of one record.
+@derive(Eq, Show)
+pub struct Fields {
+    pub kind: Option<str> = .None
+    pub cwd: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub ai_title: Option<str> = .None
+    pub typed_prompt: bool = false
+    pub model: Option<str> = .None
+    pub user_text: Option<str> = .None
+    pub assistant_text: Option<str> = .None
+}
+
+/// Claude Code's `sanitizePath` before truncation: every non-alphanumeric UTF-16 code unit is
+/// one `-`, so a character outside the BMP becomes two.
+pub fn claude_slug(root: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < root.len() {
+        let d = std.text.decode_char(root, at)
+        let b = root.byte(at)
+        if d.len == 1 && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+            out.push_byte(b)
+        } else if d.len == 4 {
+            out.push_str("--")
+        } else {
+            out.push_byte('-')
+        }
+        at += d.len
+    }
+    out.to_str() ?? ""
+}
+
+/// The slug of every spelling of `root`: Claude writes under whichever one it saw as `cwd`.
+pub fn claude_slugs(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for spelling in path_spellings(root) {
+        let slug = claude_slug(spelling)
+        if !out.contains(slug) { out.push(slug) }
+    }
+    out
+}
+
+/// A truncated slug is matched by its prefix, as Claude resolves it, rather than by reproducing
+/// Claude's hash suffix; another path sharing the prefix is rejected by the `cwd` check.
+pub fn claude_dirs(projects: str, slug: str) -> Vec<str> needs { std.sys.Fs } {
+    if slug.len() <= CLAUDE_SLUG_MAX { return [std.path.join(projects, slug)] }
+    let prefix: str = slug[..CLAUDE_SLUG_MAX].clone()
+    prefix.push("-")
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(projects) catch { _ => return out }
+    for e in entries {
+        if e.name.starts_with(prefix) && e.kind is .Dir { out.push(std.path.join(projects, e.name)) }
+    }
+    out
+}
+
+/// Scan Claude Code transcripts for one directory in one account's store.
+pub fn discover_claude(store: str, root: Root, slugs: [str], mut out: Vec<proto.ExternalAgentSession>) needs { std.sys.Fs, std.sys.Clock } {
+    let projects = std.path.join(store, "projects")
+    let seen: Set<str> = []
+    for slug in slugs {
+        for dir in claude_dirs(projects, slug) {
+            if !seen.insert(dir.clone()) { continue }
+            for path in recent_files(dir, "jsonl") {
+                if parse_transcript(path, root) is .Some(session) { out.push(session) }
+            }
+        }
+    }
+}
+
+/// One `.jsonl` transcript as a card, or none when unreadable or recorded in another `cwd` that
+/// merely slugs to the same folder. A transcript with no recorded `cwd` is kept.
+pub fn parse_transcript(path: str, root: Root) -> Option<proto.ExternalAgentSession> needs { std.sys.Fs, std.sys.Clock } {
+    let scan = scan_file(path) ?? return .None
+    if scan.cwd is .Some(cwd) && !same_path(cwd, root.path) { return .None }
+    let session_id = file_stem(path)
+    let title = if scan.ai_title is .Some(t) && !t.trim().is_empty() {
+        t.clone()
+    } else if scan.first_user is .Some(u) {
+        truncate_title(u)
+    } else {
+        session_id.clone()
+    }
+    let mtime = file_mtime(path)
+    let started = scan.first_ts ?? mtime ?? now_ns()
+    let last = scan.last_ts ?? mtime ?? started
+    let preview: Option<str> = if scan.last_assistant is .Some(a) { .Some(fold_preview(a)) } else { .None }
+    .Some(proto.ExternalAgentSession {
+        session_id: session_id.clone()
+        project_id: root.project_id
+        workspace_id: root.workspace_id
+        provider: CLAUDE_PROVIDER
+        title
+        branch: scan.branch.clone()
+        preview
+        model: scan.model.clone()
+        message_count: scan.messages
+        subagent_count: claude_subagent_count(path, session_id)
+        transcript_path: path.clone()
+        store: .File
+        started_at: ts(started)
+        last_activity: ts(last)
+    })
+}
+
+pub fn scan_file(path: str) -> Option<Scan> needs { std.sys.Fs } {
+    let scan = Scan {}
+    let read = try agents.for_each_record(path, MAX_RECORD_BYTES) { line =>
+        if utf8(line) is .Some(text) { fold_line(text.trim(), mut scan) }
+    }
+    if read.is_err() { return .None }
+    .Some(scan)
+}
+
+/// Fold one raw transcript line into the running scan. Most of a transcript is records the scan
+/// reads nothing from, so a line is parsed only once a substring check says it could matter.
+pub fn fold_line(line: str, mut scan: Scan) {
+    if line.is_empty() { return }
+    if line_timestamp(line) is .Some(at) {
+        if scan.first_ts is .Some(first) {
+            if at < first { scan.first_ts = .Some(at) }
+        } else {
+            scan.first_ts = .Some(at)
+        }
+        if scan.last_ts is .Some(last) {
+            if at > last { scan.last_ts = .Some(at) }
+        } else {
+            scan.last_ts = .Some(at)
+        }
+    }
+    if !is_interesting(line, scan) { return }
+    if fields_of(line) is .Some(fields) { scan_fields(fields, mut scan) }
+}
+
+priv fn is_interesting(line: str, scan: Scan) -> bool {
+    line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") || line.contains("\"aiTitle\"") || (scan.cwd.is_none() && line.contains("\"cwd\"")) || (scan.branch.is_none() && line.contains("\"gitBranch\""))
+}
+
+/// A `timestamp` value is plain ASCII, so the instant is read straight out of the raw line,
+/// including from the records the scan does not otherwise parse.
+pub fn line_timestamp(line: str) -> Option<i64> {
+    let key = "\"timestamp\":\""
+    let start = line.find(key) catch { _ => return .None }
+    let rest: str = line[start + key.len()..].clone()
+    let end = rest.find("\"") catch { _ => return .None }
+    let text: str = rest[..end].clone()
+    let parsed = std.time.parse_rfc3339(text) catch { _ => return .None }
+    .Some(parsed.ns)
+}
+
+/// The fields of one record, or none when the line is not a JSON object.
+pub fn fields_of(line: str) -> Option<Fields> {
+    let value = std.json.Value.parse(line) catch { _ => return .None }
+    if !value.is_object() { return .None }
+    .Some(fields_from_value(value))
+}
+
+pub fn fields_from_value(value: std.json.Value) -> Fields {
+    let model: Option<str> = if json_at(value, "message", "model") is .Some(m) { m.as_str() } else { .None }
+    Fields {
+        kind: agents.json_str(value, "type")
+        cwd: agents.json_str(value, "cwd")
+        branch: agents.json_str(value, "gitBranch")
+        ai_title: agents.json_str(value, "aiTitle")
+        typed_prompt: is_typed_prompt(value)
+        model
+        user_text: user_text(value)
+        assistant_text: assistant_text(value)
+    }
+}
+
+pub fn scan_fields(fields: Fields, mut scan: Scan) {
+    if scan.cwd.is_none() && fields.cwd is .Some(cwd) { scan.cwd = .Some(cwd.clone()) }
+    if scan.branch.is_none() && fields.branch is .Some(branch) && !branch.is_empty() { scan.branch = .Some(branch.clone()) }
+    if fields.ai_title is .Some(title) && !title.trim().is_empty() { scan.ai_title = .Some(title.clone()) }
+    let kind = fields.kind.clone() ?? ""
+    if kind == "user" && fields.typed_prompt {
+        scan.messages += 1
+        if scan.first_user.is_none() && fields.user_text is .Some(text) { scan.first_user = .Some(text.clone()) }
+    } else if kind == "assistant" {
+        scan.messages += 1
+        if fields.assistant_text is .Some(text) { scan.last_assistant = .Some(text.clone()) }
+        if fields.model is .Some(model) { scan.model = .Some(model.clone()) }
+    }
+}
+
+/// Claude writes tool results and injected context back as user records; only what a person
+/// typed counts.
+pub fn is_typed_prompt(value: std.json.Value) -> bool {
+    value.get_view("toolUseResult").is_none() && json_bool(value, "isMeta") != .Some(true)
+}
+
+/// The first plain-text block of a `user` message, skipping command wrappers and tool results.
+pub fn user_text(value: std.json.Value) -> Option<str> {
+    let .Some(content) = json_at(value, "message", "content") else { return .None }
+    let text: str = match content {
+        .Str(s) => s.clone()
+        .List(items) => {
+            let found: Option<str> = .None
+            for i in 0..items.len() {
+                if agents.json_str(items[i], "text") is .Some(t) {
+                    found = .Some(t)
+                    break
+                }
+            }
+            found ?? return .None
+        }
+        _ => return .None
+    }
+    let t = text.trim()
+    if t.is_empty() || t.starts_with("<") { return .None }
+    .Some(t)
+}
+
+/// The prose of an `assistant` record: its last non-empty `text` block, never thinking or tools.
+pub fn assistant_text(value: std.json.Value) -> Option<str> {
+    let .Some(content) = json_at(value, "message", "content") else { return .None }
+    match content {
+        .Str(s) => non_empty(s)
+        .List(items) => {
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                let block = items[i]
+                if !agents.json_is(block, "type", "text") { continue }
+                if agents.json_str(block, "text") is .Some(t) && non_empty(t) is .Some(reply) { return .Some(reply) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Subagent transcripts recorded in `<transcript dir>/<sessionId>/subagents/*.jsonl`.
+pub fn claude_subagent_count(transcript: str, session_id: str) -> u32 needs { std.sys.Fs } {
+    let .Some(parent) = parent_of(transcript) else { return 0 }
+    let dir = std.path.join(std.path.join(parent, session_id), "subagents")
+    let entries = std.sys.Fs.list(dir) catch { _ => return 0 }
+    let count: u32 = 0
+    for e in entries {
+        if has_extension(e.name, "jsonl") { count += 1 }
+    }
+    count
+}
+
+/// The transcript of a run launched in `cwd` with a caller-minted session id, at the one path
+/// the provider writes it to. `config_dir` is the run's own config directory, `~/.claude` when
+/// it set none. None until the file exists, for an id that is not a plain file stem, and for
+/// every provider but Claude.
+pub fn minted_transcript(provider: str, config_dir: Option<str>, cwd: str, session_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if provider != CLAUDE_PROVIDER || session_id.is_empty() { return .None }
+    for i in 0..session_id.len() {
+        let b = session_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return .None }
+    }
+    let store: str = match config_dir {
+        .Some(dir) => dir.clone()
+        .None => {
+            let dirs = Dirs.from_env() ?? return .None
+            std.path.join(dirs.home, ".claude")
+        }
+    }
+    claude_transcript_in(store, cwd, session_id)
+}
+
+pub fn claude_transcript_in(store: str, cwd: str, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    let file = "$session_id.jsonl"
+    let projects = std.path.join(store, "projects")
+    for slug in claude_slugs(cwd) {
+        for dir in claude_dirs(projects, slug) {
+            let path = std.path.join(dir, file)
+            if agents.is_file(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// The final answer of a Claude run: its last assistant text, or the plan of a closing
+/// `ExitPlanMode` call, which is where plan mode puts its answer.
+pub fn last_assistant_message(provider: str, transcript: str) -> Option<str> needs { std.sys.Fs } {
+    if provider != CLAUDE_PROVIDER { return .None }
+    let last: Option<str> = .None
+    let read = try agents.for_each_record(transcript, MAX_RECORD_BYTES) { raw =>
+        if utf8(raw) is .Some(line) {
+            if line.contains("\"type\":\"assistant\"") {
+                if (try std.json.Value.parse(line.trim())) is .Ok(value) {
+                    if exit_plan(value) is .Some(plan) {
+                        last = .Some(plan)
+                    } else if assistant_text(value) is .Some(text) {
+                        last = .Some(text)
+                    }
+                }
+            }
+        }
+    }
+    if read.is_err() { return .None }
+    last
+}
+
+priv fn exit_plan(value: std.json.Value) -> Option<str> {
+    let .Some(content) = json_at(value, "message", "content") else { return .None }
+    let n = content.len()
+    if !content.is_array() || n == 0 { return .None }
+    let .Some(block) = content.at_view(n - 1) else { return .None }
+    if !agents.json_is(block, "type", "tool_use") || !agents.json_is(block, "name", "ExitPlanMode") { return .None }
+    let .Some(plan) = json_at(block, "input", "plan") else { return .None }
+    let .Some(text) = plan.as_str() else { return .None }
+    non_empty(text)
+}
+
+/// The skills a Claude run loaded through its `Skill` tool, in order, each once.
+pub fn loaded_skills(provider: str, transcript: str) -> Vec<str> needs { std.sys.Fs } {
+    let loaded: Vec<str> = []
+    if provider != CLAUDE_PROVIDER { return loaded }
+    let _ = try agents.for_each_record(transcript, MAX_RECORD_BYTES) { raw =>
+        if utf8(raw) is .Some(line) {
+            if line.contains("\"type\":\"assistant\"") && line.contains("\"Skill\"") {
+                if (try std.json.Value.parse(line.trim())) is .Ok(value) { collect_skills(value, mut loaded) }
+            }
+        }
+    }
+    loaded
+}
+
+priv fn collect_skills(value: std.json.Value, mut loaded: Vec<str>) {
+    let .Some(content) = json_at(value, "message", "content") else { return }
+    if !content.is_array() { return }
+    for i in 0..content.len() {
+        let .Some(block) = content.at_view(i) else { continue }
+        if !agents.json_is(block, "type", "tool_use") || !agents.json_is(block, "name", "Skill") { continue }
+        let .Some(input) = block.get_view("input") else { continue }
+        // Older Claude Code versions name the input `command`.
+        let raw: Option<str> = if input.get_view("skill") is .Some(s) { s.as_str() } else if input.get_view("command") is .Some(c) { c.as_str() } else { .None }
+        let .Some(text) = raw else { continue }
+        let name = trim_slashes(text.trim())
+        if !name.is_empty() && !loaded.contains(name) { loaded.push(name) }
+    }
+}
+
+priv fn trim_slashes(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == '/' { at += 1 }
+    text[at..].clone()
+}

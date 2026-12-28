@@ -1,0 +1,103 @@
+namespace agents.history
+
+// Whether a process still owns a discovered conversation, read from the provider's own registry
+// rather than guessed from transcript mtimes.
+
+/// Registry files read per account; Claude writes one per running process.
+pub const REGISTRY_LIMIT: u64 = 256
+/// A registry entry is a few hundred bytes of JSON.
+const REGISTRY_ENTRY_BYTES: u64 = 16_384
+
+/// One read of every account's registry, answered per run without more IO.
+@derive(Eq, Show)
+pub struct Liveness {
+    /// Accounts whose Claude registry was read; a run in any other is unknown, not ended.
+    pub claude_accounts: Vec<Option<proto.Id>> = []
+    pub claude_live: Vec<(Option<proto.Id>, str)> = []
+}
+
+/// Filesystem IO and one `kill(pid, 0)` per entry: never under the core lock.
+pub fn Liveness.scan(profiles: [proto.AgentProfile]) -> Liveness needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(dirs) = Dirs.from_env() else { return Liveness {} }
+    Liveness.scan_claude(accounts(dirs.claude_store(), CLAUDE_PROVIDER, profiles, dirs.home, ""))
+}
+
+pub fn Liveness.scan_claude(accounts: [Account]) -> Liveness needs { std.sys.Fs, std.sys.Process } {
+    let out = Liveness {}
+    for account in accounts {
+        let dir = std.path.join(account.dir, "sessions")
+        let entries = std.sys.Fs.list(dir) catch { _ => continue }
+        let registered: Vec<str> = []
+        for e in entries {
+            if registered.len() > REGISTRY_LIMIT { break }
+            if has_extension(e.name, "json") { registered.push(std.path.join(dir, e.name)) }
+        }
+        // An entry the cap left unread may be the live one: unknown, never ended.
+        if registered.len() > REGISTRY_LIMIT { continue }
+        out.claude_accounts.push(account.profile)
+        for path in registered {
+            if live_claude_entry(path) is .Some(id) { out.claude_live.push((account.profile, id)) }
+        }
+    }
+    out
+}
+
+/// None for a provider or account with no registry to ask.
+pub fn Liveness.of(l: Liveness, session: proto.ExternalAgentSession) -> Option<bool> {
+    if session.provider != CLAUDE_PROVIDER || !l.claude_accounts.contains(session.profile_id) { return .None }
+    for entry in l.claude_live {
+        if entry.0 == session.profile_id && entry.1 == session.session_id { return .Some(true) }
+    }
+    .Some(false)
+}
+
+@derive(Eq, Show)
+priv struct RegistryEntry {
+    pid: i64
+    session_id: str
+}
+
+priv fn registry_entry(path: str) -> Option<RegistryEntry> needs { std.sys.Fs } {
+    let bytes = agents.capped_read(path, REGISTRY_ENTRY_BYTES) catch { _ => return .None }
+    let value = std.json.Value.parse_bytes(bytes) catch { _ => return .None }
+    let .Some(pid) = json_i64(value, "pid") else { return .None }
+    let .Some(id) = agents.json_str(value, "sessionId") else { return .None }
+    .Some(RegistryEntry { pid, session_id: id })
+}
+
+/// The transcript agent process `pid` is writing, found through Claude's registry entry for
+/// that pid rather than a scan. None for every provider but Claude, and until both the entry
+/// and the transcript exist.
+pub fn running_transcript(provider: str, config_dir: Option<str>, cwd: str, pid: u32) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if provider != CLAUDE_PROVIDER || pid == 0 { return .None }
+    let store: str = match config_dir {
+        .Some(dir) => dir.clone()
+        .None => {
+            let dirs = Dirs.from_env() ?? return .None
+            std.path.join(dirs.home, ".claude")
+        }
+    }
+    let path = std.path.join(std.path.join(store, "sessions"), "$pid.json")
+    // The registry is agent-writable: a FIFO in its place would block a plain open.
+    if !agents.is_file(path) { return .None }
+    let .Some(entry) = registry_entry(path) else { return .None }
+    if entry.pid != pid.to_i64() { return .None }
+    minted_transcript(provider, .Some(store), cwd, entry.session_id)
+}
+
+priv fn live_claude_entry(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(entry) = registry_entry(path) else { return .None }
+    if process_alive(entry.pid) { .Some(entry.session_id) } else { .None }
+}
+
+/// A pid we may not signal still exists; `0` and negatives would name a group.
+pub fn process_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 || pid > std.i32.MAX.to_i64() { return false }
+    let probe = try std.sys.Process.kill(pid.to_u64(), 0)
+    match probe {
+        .Ok(_) => true
+        .Err(e) => e.code == EPERM
+    }
+}
+
+const EPERM: i32 = 1
