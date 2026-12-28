@@ -1,0 +1,60 @@
+namespace proto
+
+test "gates, closed stages and the stages past the plan gate" {
+    assert SpecStage.SpecGate.is_gate() && SpecStage.PlanGate.is_gate() && SpecStage.ResultGate.is_gate()
+    assert !SpecStage.Planning.is_gate()
+    assert SpecStage.Exited.is_closed() && SpecStage.Rejected.is_closed() && !SpecStage.ResultGate.is_closed()
+    assert SpecStage.Done.past_plan_gate() && SpecStage.Executing.past_plan_gate() && !SpecStage.PlanGate.past_plan_gate()
+    assert GateKind.Result.stage() == .ResultGate
+    assert SpecArtifactKind.Exit.file() == "exit.md"
+    assert DocKind.TechDoc.label() == "Technical doc" && DocKind.TechDoc.as_str() == "tech_doc"
+    assert RunOutcome.DoneWithConcerns.as_str() == "done_with_concerns"
+    assert Preset.Claude.coder() == ("claude", .Some("medium"))
+    assert Preset.Mix.coder() == ("cursor", .None)
+}
+
+test "a check passes only with exit 0 and no timeout" {
+    let ok = CheckRecord { criterion: "AC-1", round: 1, command: "c", exit_code: .Some(0), duration_ms: 1, log: "l" }
+    assert ok.passed()
+    assert !CheckRecord { timed_out: true, ..ok.clone() }.passed()
+    assert !CheckRecord { exit_code: .None, ..ok.clone() }.passed()
+    assert CriteriaDiff {}.is_empty()
+    assert !CriteriaDiff { changed: ["AC-1"] }.is_empty()
+}
+
+test "a view needs attention at a gate or when it waits outside one" {
+    let view = sm_bare_view()
+    assert !view.needs_attention()
+    assert SpecRunView { stage: .SpecGate, ..view.clone() }.needs_attention()
+    assert SpecRunView { attention: .Some("lost"), ..view.clone() }.needs_attention()
+    assert !SpecRunView { attention: .Some("lost"), stage: .Done, ..view.clone() }.needs_attention()
+    let sessions: Vec<SpecSession> = [
+        SpecSession { role: .Coder, session_id: sm_id(1), stage: .Executing }
+        SpecSession { role: .Planner, session_id: sm_id(2), stage: .Planning }
+        SpecSession { role: .Coder, session_id: sm_id(3), stage: .Executing, round: 2 }
+    ]
+    let with = SpecRunView { sessions, ..view.clone() }
+    assert with.session(.Coder) == .Some(sm_id(3))
+    assert with.session(.Drafter) == .None
+    assert with.owns_session(sm_id(2)) && !with.owns_session(sm_id(4))
+}
+
+test "the planner runs at high effort only where the provider offers it" {
+    let offers = EffortSpec { spelling: .Flag("--effort"), allowed: ["low", "high"] }
+    assert planner_effort(.Some(offers)) == .Some("high")
+    assert planner_effort(.Some(EffortSpec { spelling: .ModelSuffix, allowed: ["low"] })) == .None
+    assert planner_effort(.None) == .None
+}
+
+test "an agent that cannot take the launch says why" {
+    let flag = EffortSpec { spelling: .Flag("--effort"), allowed: ["low", "medium"] }
+    let suffix = EffortSpec { spelling: .ModelSuffix, allowed: ["low"] }
+    assert agent_refusal(false, true, .None, .None, .None) == .Some("cannot take a prompt at launch")
+    assert agent_refusal(true, false, .None, .None, .Some("gpt-5")) == .Some("does not support model selection")
+    assert agent_refusal(true, false, .None, .None, .None) == .None
+    assert agent_refusal(true, true, .None, .Some("high"), .None) == .Some("does not support effort selection")
+    assert agent_refusal(true, true, .Some(flag.clone()), .Some("high"), .None) == .Some("has no effort high; it offers low, medium")
+    assert agent_refusal(true, true, .Some(flag.clone()), .Some("low"), .None) == .None
+    assert agent_refusal(true, true, .Some(suffix.clone()), .Some("low"), .None) == .Some("needs a model to apply an effort")
+    assert agent_refusal(true, true, .Some(suffix.clone()), .Some("low"), .Some("m")) == .None
+}

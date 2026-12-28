@@ -1,0 +1,559 @@
+namespace proto
+
+// MessagePack the way rmp_serde's named encoding writes and its derived decoders read it: a
+// struct is a map keyed by field name in declaration order (a decoder also takes the field's
+// index as key, or an array in declaration order), an absent optional is nil, an externally
+// tagged enum is a one-entry map from the variant's name to its body and a unit variant the bare
+// name, a Uuid is 16 raw bytes and a timestamp RFC 3339 text. Unknown fields are skipped; a
+// duplicate field, a wrong type or a number out of its type's range refuses the value.
+
+priv fn orch_refuse(move reason: str) -> WireError { WireError { reason } }
+
+// ---- Writing
+
+priv fn orch_open_struct(mut w: msgpack.Writer, fields: u32) { w.write_map_len(fields) }
+
+/// The one-entry map of an externally tagged variant with a body; the body follows.
+priv fn orch_open_variant(mut w: msgpack.Writer, name: view str) fails { msgpack.Error } {
+    w.write_map_len(1)
+    w.write_str(name)?
+}
+
+priv fn orch_write_id(mut w: msgpack.Writer, id: Id) fails { msgpack.Error } { w.write_bin(id.bytes())? }
+
+priv fn orch_write_opt_id(mut w: msgpack.Writer, id: Option<Id>) fails { msgpack.Error } {
+    match id {
+        .Some(v) => orch_write_id(mut w, v)?
+        .None => w.write_nil()
+    }
+}
+
+priv fn orch_write_opt_text(mut w: msgpack.Writer, v: Option<str>) fails { msgpack.Error } {
+    match v {
+        .Some(text) => w.write_str(text)?
+        .None => w.write_nil()
+    }
+}
+
+/// Signed values take the smallest format, and a non-negative one an unsigned format, as rmp writes them.
+priv fn orch_write_i64(mut w: msgpack.Writer, v: i64) {
+    if v >= 0 { w.write_uint64(v.to_u64()) } else { w.write_int64(v) }
+}
+
+priv fn orch_write_texts(mut w: msgpack.Writer, list: Vec<str>) fails { msgpack.Error } {
+    w.write_array_len(list.len().to_u32())
+    for text in list { w.write_str(text)? }
+}
+
+priv fn orch_write_ids(mut w: msgpack.Writer, list: Vec<Id>) fails { msgpack.Error } {
+    w.write_array_len(list.len().to_u32())
+    for id in list { orch_write_id(mut w, id)? }
+}
+
+priv fn orch_key(mut w: msgpack.Writer, key: view str) fails { msgpack.Error } { w.write_str(key)? }
+
+priv fn orch_put_text(mut w: msgpack.Writer, key: view str, v: view str) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_str(v)?
+}
+
+priv fn orch_put_opt_text(mut w: msgpack.Writer, key: view str, v: Option<str>) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_opt_text(mut w, v)?
+}
+
+priv fn orch_put_u64(mut w: msgpack.Writer, key: view str, v: u64) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_uint64(v)
+}
+
+priv fn orch_put_opt_u64(mut w: msgpack.Writer, key: view str, v: Option<u64>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match v {
+        .Some(n) => w.write_uint64(n)
+        .None => w.write_nil()
+    }
+}
+
+priv fn orch_put_i64(mut w: msgpack.Writer, key: view str, v: i64) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_i64(mut w, v)
+}
+
+priv fn orch_put_opt_i64(mut w: msgpack.Writer, key: view str, v: Option<i64>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match v {
+        .Some(n) => orch_write_i64(mut w, n)
+        .None => w.write_nil()
+    }
+}
+
+priv fn orch_put_bool(mut w: msgpack.Writer, key: view str, v: bool) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_bool(v)
+}
+
+priv fn orch_put_f32(mut w: msgpack.Writer, key: view str, v: f32) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_f32(v)
+}
+
+priv fn orch_put_opt_f32(mut w: msgpack.Writer, key: view str, v: Option<f32>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match v {
+        .Some(n) => w.write_f32(n)
+        .None => w.write_nil()
+    }
+}
+
+priv fn orch_put_id(mut w: msgpack.Writer, key: view str, id: Id) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_id(mut w, id)?
+}
+
+priv fn orch_put_opt_id(mut w: msgpack.Writer, key: view str, id: Option<Id>) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_opt_id(mut w, id)?
+}
+
+priv fn orch_put_ts(mut w: msgpack.Writer, key: view str, t: Timestamp) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_str(t.text)?
+}
+
+priv fn orch_put_opt_ts(mut w: msgpack.Writer, key: view str, t: Option<Timestamp>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match t {
+        .Some(v) => w.write_str(v.text)?
+        .None => w.write_nil()
+    }
+}
+
+priv fn orch_put_texts(mut w: msgpack.Writer, key: view str, list: Vec<str>) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_texts(mut w, list)?
+}
+
+priv fn orch_put_ids(mut w: msgpack.Writer, key: view str, list: Vec<Id>) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_ids(mut w, list)?
+}
+
+/// A unit variant of an externally tagged enum, or of a `rename_all` one: its name alone.
+priv fn orch_put_name(mut w: msgpack.Writer, key: view str, name: view str) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_str(name)?
+}
+
+priv fn orch_put_opt_name(mut w: msgpack.Writer, key: view str, name: Option<str>) fails { msgpack.Error } {
+    w.write_str(key)?
+    orch_write_opt_text(mut w, name)?
+}
+
+// ---- Reading fields
+
+/// A field by name, or by its index when the key is a number or the struct arrived as an array.
+priv fn orch_field(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { WireError } {
+    match d.kind(n) {
+        .Map => {
+            let found: Option<msgpack.Node> = .None
+            let it = d.map_iter(n)
+            while it.next() is .Some(pair) {
+                let hit = match d.kind(pair.0) {
+                    .Str => match d.as_str_bytes(pair.0) {
+                        .Some(raw) => std.bytes.eq(raw, name)
+                        .None => false
+                    }
+                    .Uint => d.as_uint64(pair.0) == .Some(index)
+                    _ => false
+                }
+                if hit {
+                    if found.is_some() { fail orch_refuse("duplicate field `$name`") }
+                    found = .Some(pair.1)
+                }
+            }
+            found
+        }
+        .Array => d.at(n, index)
+        _ => fail orch_refuse("invalid type: expected struct for `$name`")
+    }
+}
+
+priv fn orch_req(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> msgpack.Node fails { WireError } {
+    match orch_field(d, n, name, index)? {
+        .Some(v) => v
+        .None => fail orch_refuse("missing field `$name`")
+    }
+}
+
+/// An `Option` field without a default: a map may leave it out, an array may not; nil is none.
+priv fn orch_opt(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { WireError } {
+    let found = orch_field(d, n, name, index)?
+    if found.is_none() && d.kind(n) == .Array { fail orch_refuse("missing field `$name`") }
+    match found {
+        .Some(v) => if d.is_nil(v) { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+/// A `#[serde(default)]` field: absent is the default, which the caller supplies. Nil is kept
+/// for an `Option`, so the caller reads it with `orch_def_opt`.
+priv fn orch_def(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { WireError } {
+    orch_field(d, n, name, index)?
+}
+
+/// A defaulted `Option` field: absent or nil is none.
+priv fn orch_def_opt(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { WireError } {
+    match orch_field(d, n, name, index)? {
+        .Some(v) => if d.is_nil(v) { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+// ---- Reading values
+
+priv fn orch_as_u64(d: msgpack.Doc, n: msgpack.Node, name: view str) -> u64 fails { WireError } {
+    match d.kind(n) {
+        .Uint => if d.as_uint64(n) is .Some(v) { return v }
+        .Int => if d.as_int64(n) is .Some(v) {
+            if v >= 0 { return v.to_u64() }
+            fail orch_refuse("invalid value: integer `$v`, expected u64 for `$name`")
+        }
+        _ => {}
+    }
+    fail orch_refuse("invalid type: expected an unsigned integer for `$name`")
+}
+
+priv fn orch_as_bounded(d: msgpack.Doc, n: msgpack.Node, name: view str, max: u64) -> u64 fails { WireError } {
+    let v = orch_as_u64(d, n, name)?
+    if v > max { fail orch_refuse("invalid value: integer `$v` is out of range for `$name`") }
+    v
+}
+
+priv fn orch_as_u32(d: msgpack.Doc, n: msgpack.Node, name: view str) -> u32 fails { WireError } {
+    orch_as_bounded(d, n, name, std.u32.MAX.to_u64())?.to_u32()
+}
+
+priv fn orch_as_u8(d: msgpack.Doc, n: msgpack.Node, name: view str) -> u8 fails { WireError } {
+    orch_as_bounded(d, n, name, 255)?.to_u8()
+}
+
+priv fn orch_as_i64(d: msgpack.Doc, n: msgpack.Node, name: view str) -> i64 fails { WireError } {
+    match d.kind(n) {
+        .Int => if d.as_int64(n) is .Some(v) { return v }
+        .Uint => if d.as_uint64(n) is .Some(v) {
+            if v <= std.i64.MAX.to_u64() { return v.to_i64() }
+            fail orch_refuse("invalid value: integer `$v` is out of range for `$name`")
+        }
+        _ => {}
+    }
+    fail orch_refuse("invalid type: expected an integer for `$name`")
+}
+
+priv fn orch_as_i32(d: msgpack.Doc, n: msgpack.Node, name: view str) -> i32 fails { WireError } {
+    let v = orch_as_i64(d, n, name)?
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { fail orch_refuse("invalid value: integer `$v` is out of range for `$name`") }
+    v.to_i32()
+}
+
+priv fn orch_as_f32(d: msgpack.Doc, n: msgpack.Node, name: view str) -> f32 fails { WireError } {
+    match d.kind(n) {
+        .F32 => if d.as_f32(n) is .Some(v) { return v }
+        .F64 => if d.as_f64(n) is .Some(v) { return v.to_f32() }
+        .Uint => if d.as_uint64(n) is .Some(v) { return v.to_f32() }
+        .Int => if d.as_int64(n) is .Some(v) { return v.to_f32() }
+        _ => {}
+    }
+    fail orch_refuse("invalid type: expected a float for `$name`")
+}
+
+priv fn orch_as_bool(d: msgpack.Doc, n: msgpack.Node, name: view str) -> bool fails { WireError } {
+    match d.as_bool(n) {
+        .Some(v) => v
+        .None => fail orch_refuse("invalid type: expected a boolean for `$name`")
+    }
+}
+
+/// Text, which serde's string visitor also takes from a binary that is valid UTF-8.
+priv fn orch_as_text(d: msgpack.Doc, n: msgpack.Node, name: view str) -> str fails { WireError } {
+    match d.kind(n) {
+        .Str => if d.as_str(n) is .Some(text) { return text }
+        .Bin => if d.as_bin(n) is .Some(raw) {
+            let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+            if text is .Ok(t) { return t }
+        }
+        _ => {}
+    }
+    fail orch_refuse("invalid type: expected a string for `$name`")
+}
+
+/// A Uuid: 16 raw bytes as written, or its text form, which the Uuid visitor also takes.
+priv fn orch_as_id(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Id fails { WireError } {
+    match d.kind(n) {
+        .Bin => if d.as_bin(n) is .Some(raw) {
+            if raw.len() == 16 { return Id.from_bytes(raw) }
+        }
+        .Str => if d.as_str(n) is .Some(text) {
+            let id = Id.parse(text)
+            if !id.is_none() || text == "00000000-0000-0000-0000-000000000000" { return id }
+        }
+        _ => {}
+    }
+    fail orch_refuse("invalid type: expected a UUID for `$name`")
+}
+
+priv fn orch_as_ts(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Timestamp fails { WireError } {
+    let text = orch_as_text(d, n, name)?
+    let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(text)
+    if parsed.is_err() { fail orch_refuse("invalid value: `$text` is not an RFC 3339 timestamp for `$name`") }
+    Timestamp { text }
+}
+
+/// The elements of a list field.
+priv fn orch_items(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Vec<msgpack.Node> fails { WireError } {
+    if d.kind(n) != .Array { fail orch_refuse("invalid type: expected a sequence for `$name`") }
+    let out: Vec<msgpack.Node> = []
+    let it = d.array_iter(n)
+    while it.next() is .Some(x) { out.push(x) }
+    out
+}
+
+priv fn orch_as_texts(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Vec<str> fails { WireError } {
+    let out: Vec<str> = []
+    for x in orch_items(d, n, name)? { out.push(orch_as_text(d, x, name)?) }
+    out
+}
+
+priv fn orch_as_ids(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Vec<Id> fails { WireError } {
+    let out: Vec<Id> = []
+    for x in orch_items(d, n, name)? { out.push(orch_as_id(d, x, name)?) }
+    out
+}
+
+// ---- Fields by kind
+
+priv fn orch_req_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> str fails { WireError } {
+    orch_as_text(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_u64(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u64 fails { WireError } {
+    orch_as_u64(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_u32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u32 fails { WireError } {
+    orch_as_u32(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_bool(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> bool fails { WireError } {
+    orch_as_bool(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_id(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Id fails { WireError } {
+    orch_as_id(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_ts(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Timestamp fails { WireError } {
+    orch_as_ts(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_texts(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<str> fails { WireError } {
+    orch_as_texts(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_req_ids(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<Id> fails { WireError } {
+    orch_as_ids(d, orch_req(d, n, name, index)?, name)?
+}
+
+priv fn orch_opt_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<str> fails { WireError } {
+    match orch_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_text(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_opt_id(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<Id> fails { WireError } {
+    match orch_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_id(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_opt_ts(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<Timestamp> fails { WireError } {
+    match orch_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_ts(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_opt_u64(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<u64> fails { WireError } {
+    match orch_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_u64(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_opt_i32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<i32> fails { WireError } {
+    match orch_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_i32(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_opt_f32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<f32> fails { WireError } {
+    match orch_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_f32(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> str fails { WireError } {
+    match orch_def(d, n, name, index)? {
+        .Some(v) => orch_as_text(d, v, name)?
+        .None => ""
+    }
+}
+
+priv fn orch_def_bool(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> bool fails { WireError } {
+    match orch_def(d, n, name, index)? {
+        .Some(v) => orch_as_bool(d, v, name)?
+        .None => false
+    }
+}
+
+priv fn orch_def_u64(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u64 fails { WireError } {
+    match orch_def(d, n, name, index)? {
+        .Some(v) => orch_as_u64(d, v, name)?
+        .None => 0
+    }
+}
+
+priv fn orch_def_u32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u32 fails { WireError } {
+    match orch_def(d, n, name, index)? {
+        .Some(v) => orch_as_u32(d, v, name)?
+        .None => 0
+    }
+}
+
+priv fn orch_def_texts(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<str> fails { WireError } {
+    match orch_def(d, n, name, index)? {
+        .Some(v) => orch_as_texts(d, v, name)?
+        .None => []
+    }
+}
+
+priv fn orch_def_ids(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<Id> fails { WireError } {
+    match orch_def(d, n, name, index)? {
+        .Some(v) => orch_as_ids(d, v, name)?
+        .None => []
+    }
+}
+
+priv fn orch_def_opt_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<str> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_text(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_opt_id(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<Id> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_id(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_opt_ts(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<Timestamp> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_ts(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_opt_i32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<i32> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_i32(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_opt_u32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<u32> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_u32(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_opt_u8(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<u8> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_u8(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn orch_def_opt_f32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<f32> fails { WireError } {
+    match orch_def_opt(d, n, name, index)? {
+        .Some(v) => .Some(orch_as_f32(d, v, name)?)
+        .None => .None
+    }
+}
+
+// ---- Enums
+
+/// An externally tagged value: its variant's name, and the body a non-unit variant carries.
+priv fn orch_variant(d: msgpack.Doc, n: msgpack.Node, what: view str) -> (str, Option<msgpack.Node>) fails { WireError } {
+    match d.kind(n) {
+        .Str => (orch_as_text(d, n, what)?, .None)
+        .Map => {
+            if d.len(n) != 1 { fail orch_refuse("invalid type: expected one variant for `$what`") }
+            let it = d.map_iter(n)
+            let .Some(pair) = it.next() else { fail orch_refuse("invalid type: expected one variant for `$what`") }
+            if d.kind(pair.0) != .Str { fail orch_refuse("invalid type: expected a variant name for `$what`") }
+            (orch_as_text(d, pair.0, what)?, .Some(pair.1))
+        }
+        _ => fail orch_refuse("invalid type: expected an enum for `$what`")
+    }
+}
+
+priv fn orch_unit(d: msgpack.Doc, body: Option<msgpack.Node>, name: view str) fails { WireError } {
+    if body is .Some(v) && !d.is_nil(v) { fail orch_refuse("invalid type: unit variant `$name` carries a value") }
+}
+
+priv fn orch_body(body: Option<msgpack.Node>, name: view str) -> msgpack.Node fails { WireError } {
+    match body {
+        .Some(v) => v
+        .None => fail orch_refuse("invalid type: unit variant, expected variant `$name` with a value")
+    }
+}
+
+/// The name of a unit variant, written bare or as a one-entry map to nil.
+priv fn orch_unit_name(d: msgpack.Doc, n: msgpack.Node, what: view str) -> str fails { WireError } {
+    let (name, body) = orch_variant(d, n, what)?
+    orch_unit(d, body, name)?
+    name
+}
+
+priv fn orch_unknown_variant(name: view str, expected: view str) -> WireError {
+    orch_refuse("unknown variant `$name`, expected $expected")
+}
+
+/// The tag of an internally tagged enum, read from the map that also carries the variant's fields.
+priv fn orch_tag(d: msgpack.Doc, n: msgpack.Node, tag: view str) -> str fails { WireError } {
+    if d.kind(n) != .Map { fail orch_refuse("invalid type: expected a map with `$tag`") }
+    match orch_field(d, n, tag, std.u64.MAX)? {
+        .Some(v) => orch_as_text(d, v, tag)?
+        .None => fail orch_refuse("missing field `$tag`")
+    }
+}
+
+/// The first value of a payload, after any bytes that follow it are dropped.
+priv fn orch_doc(payload: [u8]) -> msgpack.Doc fails { WireError } {
+    let parsed: Result<msgpack.Doc, msgpack.Error> = try {
+        let r = msgpack.Reader.new(payload)?
+        let first = r.read_raw_value()?
+        msgpack.Doc.decode(first)?
+    }
+    match move parsed {
+        .Ok(d) => move d
+        .Err(e) => fail orch_refuse("malformed MessagePack at byte ${e.at}: ${e.fault}")
+    }
+}

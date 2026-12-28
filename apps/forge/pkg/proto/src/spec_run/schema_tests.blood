@@ -1,0 +1,233 @@
+namespace proto
+
+const SC_SPEC: str = "# Loader cache\nRoute: standard · Source: idea\n\n## Problem\nSlow.\n\n## Acceptance criteria\n- AC-1: WHEN the loader runs twice THE SYSTEM SHALL read the disk once\n  - Automatic validation: `cargo test -p loader cache_hit -- --exact` → exit 0\n- AC-2: WHEN the file changes THE SYSTEM SHALL reload it\n  - Manual validation: edit the file and watch the log\n\n## Out of scope\nNo validation of anything here.\n"
+
+const SC_STEPS: str = "{\"id\": \"S1\", \"criteria\": [\"AC-1\"], \"check\": {\"command\": \"cargo test -p loader cache_hit -- --exact\"}}, {\"id\": \"S2\", \"criteria\": [\"AC-2\"], \"manual\": \"edit the file\"}"
+
+const SC_MET: str = "{\"id\": \"AC-1\", \"state\": \"met\", \"paths\": [\"src/loader.rs:12\"], \"evidence\": {\"command\": \"cargo test -p loader cache_hit -- --exact\", \"exit_code\": 0, \"excerpt\": \"1 passed\"}}"
+
+const SC_GATE: str = "\"gate\": {\"command\": \"scripts/dev check\"},"
+
+priv fn sc_ok_spec(text: str) -> SpecDoc {
+    match parse_spec(text) {
+        .Ok(doc) => doc.clone()
+        .Err(_) => SpecDoc { title: "", route: .Standard, criteria: [] }
+    }
+}
+
+priv fn sc_spec_errors(r: Result<SpecDoc, Vec<str>>) -> Vec<str> {
+    match r {
+        .Ok(_) => []
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn sc_any(list: Vec<str>, part: str) -> bool {
+    for x in list {
+        if x.contains(part) { return true }
+    }
+    false
+}
+
+priv fn sc_plan(gate: str, steps: str) -> str {
+    "# Plan\n\n```json\n{\"schema\": \"forge.spec_plan/v1\", $gate \"steps\": [$steps]}\n```\n"
+}
+
+priv fn sc_plan_errors(r: Result<(PlanDoc, GateCheck), Vec<str>>) -> Vec<str> {
+    match r {
+        .Ok(_) => []
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn sc_plan_ok(r: Result<(PlanDoc, GateCheck), Vec<str>>) -> (PlanDoc, GateCheck) {
+    match r {
+        .Ok(p) => p.clone()
+        .Err(_) => (PlanDoc { steps: [] }, GateCheck { command: "" })
+    }
+}
+
+priv fn sc_action(gate: bool, n: u64) -> ProjectAction {
+    ProjectAction {
+        id: Id { hi: 7, lo: n }, project_id: Id { hi: 9, lo: 1 }, label: "check", command: "scripts/dev check"
+        kind: .Test, single_instance: true, pinned: false, gate, source: .Manual, position: 0
+        created_at: Timestamp { text: "2026-12-28T12:00:00Z" }
+    }
+}
+
+test "a spec needs unique criteria that each carry a validation" {
+    let doc = sc_ok_spec(SC_SPEC)
+    assert doc.title == "Loader cache"
+    assert doc.route == .Standard
+    assert doc.criteria.len() == 2
+    assert doc.criteria[0].automatic == .Some("cargo test -p loader cache_hit -- --exact")
+    assert doc.criteria[1].manual
+    assert sc_ok_spec("# T\nRuta: corta\n- AC-1: x\n  - Validación automática: `true`").route == .Short
+
+    let none = sc_spec_errors(parse_spec("# T\nJust prose."))
+    assert none[0].contains("no acceptance criterion")
+    let bare = sc_spec_errors(parse_spec("# T\n- AC-1: x\n\n## Out of scope\nvalidation: manual"))
+    assert bare[0].contains("AC-1 has no validation")
+    let twice = sc_spec_errors(parse_spec("${SC_SPEC}\n- AC-1: again\n  - Manual validation: look"))
+    assert twice.contains("AC-1 appears twice")
+}
+
+test "an early exit names its kind and carries evidence" {
+    assert parse_exit("intended_behavior\nThe docs say so: docs/x.md:3") == .Ok("intended_behavior")
+    assert parse_exit("intended_behavior").is_err()
+    assert parse_exit("maybe later\nreasons").is_err()
+}
+
+test "a plan crosses every criterion with a step and a check" {
+    let (doc, resolved) = sc_plan_ok(parse_plan(sc_plan(SC_GATE, SC_STEPS), sc_ok_spec(SC_SPEC), []))
+    assert resolved.command == "scripts/dev check"
+    assert resolved.action_id == .None
+    assert doc.checks(.None).len() == 1
+
+    let missing = sc_plan_errors(parse_plan(sc_plan(SC_GATE, "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-9\"], \"check\": {\"command\": \"x\"}}"), sc_ok_spec(SC_SPEC), []))
+    assert sc_any(missing, "AC-9, which the spec does not have")
+    assert missing.contains("AC-2 has no step")
+    let unchecked = sc_plan_errors(parse_plan(sc_plan(SC_GATE, "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"]}"), sc_ok_spec(SC_SPEC), []))
+    assert unchecked[0].contains("neither an automatic nor a manual check")
+    assert parse_plan("no block", sc_ok_spec(SC_SPEC), []).is_err()
+}
+
+test "a criterion can carry its own check and a shared one is warned about" {
+    let shared = "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"], \"check\": {\"command\": \"bun test -t AC\"}}"
+    let (doc, _) = sc_plan_ok(parse_plan(sc_plan(SC_GATE, shared), sc_ok_spec(SC_SPEC), []))
+    assert shared_checks(doc.checks(.None)) == ["AC-1, AC-2 share one check (`bun test -t AC`): each passes or fails with the others, so a missing test for one of them goes unnoticed; give each criterion its own check"]
+
+    let own = "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"], \"check\": {\"command\": \"bun test -t AC-1\"}, \"checks\": {\"AC-2\": {\"command\": \"bun test -t AC-2\", \"timeout_secs\": 30}}}"
+    let (doc, _) = sc_plan_ok(parse_plan(sc_plan(SC_GATE, own), sc_ok_spec(SC_SPEC), []))
+    let checks = doc.checks(.None)
+    assert checks.len() == 2
+    assert checks[0].criterion == "AC-1" && checks[0].command == "bun test -t AC-1"
+    assert checks[1].criterion == "AC-2" && checks[1].command == "bun test -t AC-2"
+    assert checks[1].timeout_secs == .Some(30)
+    assert shared_checks(checks).is_empty()
+
+    let half = "{\"id\": \"S1\", \"criteria\": [\"AC-1\", \"AC-2\"], \"checks\": {\"AC-1\": {\"command\": \"x\"}, \"AC-9\": {\"command\": \"y\"}}}"
+    let errors = sc_plan_errors(parse_plan(sc_plan(SC_GATE, half), sc_ok_spec(SC_SPEC), []))
+    assert errors.contains("step S1 has a check for AC-9, which it does not serve")
+    assert errors.contains("step S1 has neither an automatic nor a manual check for AC-2")
+}
+
+test "the gate is the marked action or else the plan's proposal" {
+    let marked = sc_action(true, 2)
+    let resolved = resolve_gate([sc_action(false, 1), marked.clone()], .None)
+    assert resolved == .Ok(GateCheck { command: "scripts/dev check", action_id: .Some(marked.id) })
+    let proposal = CheckSpec { command: "make test" }
+    assert resolve_gate([marked.clone()], .Some(proposal.clone())) == .Ok(GateCheck { command: "scripts/dev check", action_id: .Some(marked.id) })
+    assert resolve_gate([sc_action(false, 1)], .Some(proposal)) == .Ok(GateCheck { command: "make test" })
+    assert resolve_gate([sc_action(false, 1)], .None).is_err()
+
+    let without = sc_plan_errors(parse_plan(sc_plan("", SC_STEPS), sc_ok_spec(SC_SPEC), []))
+    assert sc_any(without, "no repository gate")
+    assert parse_plan(sc_plan("", SC_STEPS), sc_ok_spec(SC_SPEC), [marked]).is_ok()
+}
+
+test "the full route splits into ordered tasks" {
+    let full = sc_ok_spec(SC_SPEC.replace("Route: standard", "Ruta: completa"))
+    assert full.route == .Full
+    let gate = "\"gate\": {\"command\": \"g\"},"
+    let tasks = "\"tasks\": [{\"id\": \"T1\", \"title\": \"cache\", \"criteria\": [\"AC-1\"]}, {\"id\": \"T2\", \"title\": \"reload\", \"criteria\": [\"AC-2\"], \"after\": [\"T1\"]}],"
+    let (doc, _) = sc_plan_ok(parse_plan(sc_plan("$gate $tasks", SC_STEPS), full, []))
+    assert doc.tasks.len() == 2
+    let backwards = "\"tasks\": [{\"id\": \"T1\", \"title\": \"a\", \"criteria\": [\"AC-1\", \"AC-2\"], \"after\": [\"T2\"]}],"
+    let errors = sc_plan_errors(parse_plan(sc_plan("$gate $backwards", SC_STEPS), full, []))
+    assert errors[0].contains("not an earlier task")
+    assert parse_plan(sc_plan(gate, SC_STEPS), full, []).is_err()
+}
+
+priv fn sc_record(criterion: str, exit: Option<i32>) -> CheckRecord {
+    CheckRecord { criterion: criterion.clone(), task: 0, round: 1, command: "cmd", exit_code: exit, duration_ms: 3, log: "checks/$criterion-r1.log" }
+}
+
+priv fn sc_report(ac1: str) -> str {
+    "# Loader cache · done\n\n## Criteria\n| ID | … |\n\n```json\n{\"schema\": \"forge.spec_run/v1\", \"criteria\": [$ac1, {\"id\": \"AC-2\", \"state\": \"not_verified\", \"reason\": \"manual\"}], \"gate\": {\"id\": \"gate\", \"state\": \"met\", \"evidence\": {\"command\": \"g\", \"exit_code\": 0, \"excerpt\": \"ok\"}}, \"changed\": [\"src/loader.rs:12\"]}\n```\n"
+}
+
+priv fn sc_ctx(checks: Vec<CheckRecord>) -> ReportContext {
+    let diff: Set<str> = []
+    diff.insert("src/loader.rs")
+    ReportContext { spec: sc_ok_spec(SC_SPEC), diff_paths: diff, checks: checks.clone() }
+}
+
+priv fn sc_report_errors(r: Result<ValidReport, Vec<str>>) -> Vec<str> {
+    match r {
+        .Ok(_) => []
+        .Err(e) => e.clone()
+    }
+}
+
+test "a report is refused for bare claims, foreign paths and unknown ids" {
+    let ctx = sc_ctx([sc_record("AC-1", .Some(0)), sc_record(GATE, .Some(0))])
+    let valid = validate_report(sc_report(SC_MET), ctx)
+    let .Ok(v) = valid else {
+        assert false
+        return
+    }
+    assert v.outcome == .DoneWithConcerns
+    assert report_block(sc_report(SC_MET)) == .Some(v.block.clone())
+    assert report_block("no block") == .None
+
+    let bare = sc_report_errors(validate_report(sc_report("{\"id\": \"AC-1\", \"state\": \"met\"}"), ctx))
+    assert bare[0].contains("AC-1 is met without evidence")
+    let foreign = sc_report_errors(validate_report(sc_report(SC_MET.replace("src/loader.rs:12", "src/other.rs:3")), ctx))
+    assert foreign.contains("src/other.rs is not in the reviewed diff")
+    let unknown = sc_report_errors(validate_report(sc_report(SC_MET.replace("AC-1", "AC-7")), ctx))
+    assert unknown.contains("AC-7 is not in the approved spec")
+    assert unknown.contains("AC-1 has no state in the report")
+}
+
+test "met needs every check of this round to pass" {
+    let rounds: Vec<Vec<CheckRecord>> = [
+        [sc_record("AC-1", .Some(1)), sc_record(GATE, .Some(0))]
+        [sc_record(GATE, .Some(0))]
+        [sc_record("AC-1", .Some(0)), sc_record("AC-1", .Some(1)), sc_record(GATE, .Some(0))]
+    ]
+    for checks in rounds {
+        let errors = sc_report_errors(validate_report(sc_report(SC_MET), sc_ctx(checks)))
+        assert errors == ["AC-1 is met, but not every check of this round passed for it"]
+    }
+    let failed_gate = sc_report_errors(validate_report(sc_report(SC_MET), sc_ctx([sc_record("AC-1", .Some(0)), sc_record(GATE, .None)])))
+    assert failed_gate[0].contains("gate is met")
+}
+
+priv fn sc_block(states: Vec<CriterionState>, gate: CriterionState) -> ReportBlock {
+    let criteria: Vec<ReportCriterion> = []
+    for i in 0..states.len() { criteria.push(ReportCriterion { id: "AC-$i", state: states[i] }) }
+    ReportBlock { criteria, gate: .Some(ReportCriterion { id: GATE, state: gate }) }
+}
+
+test "the outcome follows from the criteria" {
+    assert outcome(sc_block([.Met, .Met], .Met)) == .Done
+    assert outcome(sc_block([.Met, .NotVerified], .Met)) == .DoneWithConcerns
+    assert outcome(sc_block([.Met], .NotVerified)) == .DoneWithConcerns
+    assert outcome(sc_block([.NotMet, .Met], .Met)) == .Blocked
+    assert outcome(sc_block([.NotMet, .NeedsDecision], .Met)) == .NeedsDecision
+}
+
+test "a commit that contradicts the delivery is a deviation" {
+    let base = "aaaaaaaaaaaaaaaaaaaa"
+    assert delivery_deviation(.NoCommit, base, .Some(base.clone()), .None, .None) == .None
+    assert delivery_deviation(.NoCommit, base, .Some("bbbbbbbbbbbbbbb"), .None, .None) == .Some("HEAD moved from aaaaaaaaaa to bbbbbbbbbb although the delivery is no commit")
+    assert delivery_deviation(.DraftPr, base, .Some("b"), .None, .None).is_some()
+    assert delivery_deviation(.Commit, base, .Some("b"), .Some("spec/x"), .Some("spec/x")) == .None
+    assert delivery_deviation(.Commit, base, .Some("b"), .Some("spec/x"), .Some("main")) == .Some("the coder committed on main, not on its worktree branch spec/x")
+}
+
+test "an artifact url is https on claude hosts only" {
+    assert validate_artifact_url("https://claude.ai/artifact/Dej5Jp8YBdX1HebY9njiev").is_ok()
+    assert validate_artifact_url("https://abc.claude.site/x").is_ok()
+    assert validate_artifact_url("https://claude.ai.evil.example/x").is_err()
+    assert validate_artifact_url("http://claude.ai/x").is_err()
+    assert validate_artifact_url("https://example.com/x").is_err()
+}
+
+test "the criteria section is cut from the report" {
+    let text = "# x · done\n\n## What was done\n- a\n\n## Criteria\n| ID | State |\n| AC-1 | met |\n\n## Tests added\nNone\n"
+    assert criteria_section(text) == .Some("## Criteria\n| ID | State |\n| AC-1 | met |")
+    assert criteria_section("# x\n\n## Criterios\n| a |") == .Some("## Criterios\n| a |")
+    assert criteria_section("# x") == .None
+}

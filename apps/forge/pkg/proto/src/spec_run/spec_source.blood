@@ -1,0 +1,88 @@
+namespace proto
+
+// The planner brief's source. Forge never fetches the spec: an artifact needs the reader's login.
+
+pub const ARTIFACT_HOSTS: [str; 2] = ["claude.ai", "claude.site"]
+
+/// What `char::is_whitespace` calls whitespace.
+priv fn spec_is_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn spec_has_whitespace(text: view str) -> bool {
+    for c in text.chars() {
+        if spec_is_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn spec_ascii_lower(text: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// The host of an `http(s)` link, lowercased; none for anything else.
+pub fn link_host(raw: view str) -> Option<str> {
+    if spec_has_whitespace(raw) { return .None }
+    let rest: view str = if raw.starts_with("https://") { raw[8..] } else if raw.starts_with("http://") { raw[7..] } else { return .None }
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority: view str = rest[..end]
+    let start: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' { start = i + 1 }
+    }
+    let after: view str = authority[start..]
+    let stop: u64 = after.len()
+    for i in 0..after.len() {
+        if after.byte(i) == ':' {
+            stop = i
+            break
+        }
+    }
+    let host: view str = after[..stop]
+    if host.is_empty() { return .None }
+    .Some(spec_ascii_lower(host))
+}
+
+/// Whether `host` is one of `ARTIFACT_HOSTS` or a subdomain of one.
+priv fn spec_artifact_host(host: view str) -> bool {
+    for known in ARTIFACT_HOSTS {
+        if host == known || host.ends_with(".$known") { return true }
+    }
+    false
+}
+
+/// `text` as one shell word: bare when it is plain, else single-quoted.
+pub fn quote(text: str) -> str {
+    let plain = !text.is_empty()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.'
+            || b == '_' || b == '-' || b == ':' || b == '=' || b == ',' || b == '@' || b == '+'
+        if !ok { plain = false }
+    }
+    if plain { return text.clone() }
+    let escaped: str = text.replace("'", r"'\''")
+    "'$escaped'"
+}
+
+pub fn source_section(source: SpecSource) -> str {
+    match source {
+        .ClaudeArtifact(url) => "The spec is a Claude artifact: $url\n\nRead it with your Claude artifact tool (for example `read_artifact`). A plain web fetch cannot use your claude.ai login. If no such tool is available, stop and ask the person to paste the spec or save it to a file."
+        .Link(url) => "The spec is at $url\n\nRead it with your web tools. If it cannot be read, stop and ask the person."
+        .File(path) => "The spec is the file $path\n\nRead all of it."
+        .Inline(text) => "The spec follows, between the markers.\n\n<<<SPEC\n$text\nSPEC>>>"
+    }
+}

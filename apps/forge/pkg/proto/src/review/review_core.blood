@@ -1,0 +1,111 @@
+namespace proto
+
+pub fn Hypothesis.all() -> Vec<Hypothesis> {
+    [
+        .RaceCondition, .AuthBypass, .RetryNesting, .BrokenContract, .DefaultMismatch, .ResourceLeak
+        .ErrorSwallow, .NPlusOneQuery, .MissingValidation, .DeadCode, .InconsistentPattern
+        .CrossLayerMismatch, .MissingTest, .MigrationGap, .ConfigDrift, .UntrustedRepoInput
+        .MemoryDiskDrift, .LifecycleCancelRetry, .TransitionCleanup, .MoneyFlow, .PerformanceRegression
+        .TransactionAtomicity, .Idempotency, .SensitiveDataExposure, .BackwardCompatibility, .BlockingIO
+        .UnboundedGrowth, .StateMachineViolation, .TestQuality, .DataIsolation, .TimeAndDate
+        .ObservabilityGap, .IntentGap, .Correctness
+    ]
+}
+
+pub fn Hypothesis.name(h: Hypothesis) -> str {
+    match h {
+        .RaceCondition => "RaceCondition"
+        .AuthBypass => "AuthBypass"
+        .RetryNesting => "RetryNesting"
+        .BrokenContract => "BrokenContract"
+        .DefaultMismatch => "DefaultMismatch"
+        .ResourceLeak => "ResourceLeak"
+        .ErrorSwallow => "ErrorSwallow"
+        .NPlusOneQuery => "NPlusOneQuery"
+        .MissingValidation => "MissingValidation"
+        .DeadCode => "DeadCode"
+        .InconsistentPattern => "InconsistentPattern"
+        .CrossLayerMismatch => "CrossLayerMismatch"
+        .MissingTest => "MissingTest"
+        .MigrationGap => "MigrationGap"
+        .ConfigDrift => "ConfigDrift"
+        .UntrustedRepoInput => "UntrustedRepoInput"
+        .MemoryDiskDrift => "MemoryDiskDrift"
+        .LifecycleCancelRetry => "LifecycleCancelRetry"
+        .TransitionCleanup => "TransitionCleanup"
+        .MoneyFlow => "MoneyFlow"
+        .PerformanceRegression => "PerformanceRegression"
+        .TransactionAtomicity => "TransactionAtomicity"
+        .Idempotency => "Idempotency"
+        .SensitiveDataExposure => "SensitiveDataExposure"
+        .BackwardCompatibility => "BackwardCompatibility"
+        .BlockingIO => "BlockingIO"
+        .UnboundedGrowth => "UnboundedGrowth"
+        .StateMachineViolation => "StateMachineViolation"
+        .TestQuality => "TestQuality"
+        .DataIsolation => "DataIsolation"
+        .TimeAndDate => "TimeAndDate"
+        .ObservabilityGap => "ObservabilityGap"
+        .IntentGap => "IntentGap"
+        .Correctness => "Correctness"
+        .Repository(name) => name.clone()
+    }
+}
+
+/// A built-in hypothesis by its name.
+pub fn Hypothesis.from_name(name: view str) -> Option<Hypothesis> {
+    for h in Hypothesis.all() {
+        if h.name() == name { return .Some(h.clone()) }
+    }
+    .None
+}
+
+/// The built-in named `name`, else a repository specialist of that name.
+pub fn Hypothesis.named(name: view str) -> Hypothesis {
+    match Hypothesis.from_name(name) {
+        .Some(h) => h
+        .None => .Repository(name.to_owned())
+    }
+}
+
+/// `{:?}` of a severity, which is how prompts spell it.
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .P0 => "P0"
+        .P1 => "P1"
+        .P2 => "P2"
+        .Nit => "Nit"
+    }
+}
+
+pub fn Finding.is_standing(f: Finding) -> bool { f.decision != .Some(FindingDecision.FalsePositive) }
+
+/// Standing and not a nit: what a fixer is sent unless a person picks the finding.
+pub fn Finding.is_to_fix(f: Finding) -> bool { f.is_standing() && f.severity != .Nit }
+
+const REVIEW_PROMPT_HEAD: str = "Forge Review found these issues in your changes. Fix each one, or say why it is not a problem:\n\n"
+
+/// Whole findings, in order, within `budget` bytes, and how many did not fit. Empty when none
+/// fits or none is given.
+pub fn findings_prompt(findings: [Finding], budget: u64) -> (str, u64) {
+    let prompt: str = REVIEW_PROMPT_HEAD
+    let left_out: u64 = 0
+    for finding in findings {
+        let line = match finding.line {
+            .Some(n) => ":$n"
+            .None => ""
+        }
+        let block = "- [${finding.severity.name()}] ${finding.path}$line — ${finding.title}\n  ${finding.body.replace("\n", "\n  ")}\n"
+        if finding.suggestion is .Some(suggestion) {
+            block.push("  Suggestion:\n  ${suggestion.replace("\n", "\n  ")}\n")
+        }
+        block.push("\n")
+        if prompt.len() + block.len() <= budget {
+            prompt.push(block)
+        } else {
+            left_out += 1
+        }
+    }
+    if left_out == findings.len() { return ("", left_out) }
+    (prompt, left_out)
+}

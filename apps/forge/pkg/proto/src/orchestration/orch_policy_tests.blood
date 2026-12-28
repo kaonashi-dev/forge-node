@@ -1,0 +1,310 @@
+namespace proto
+
+priv const POLICY_NOW: str = "2026-12-28T12:00:00Z"
+
+priv fn pnow() -> Timestamp { gold_ts(POLICY_NOW) }
+
+priv fn pearlier(secs: i64) -> Timestamp {
+    let now = std.time.parse_rfc3339(POLICY_NOW) ?? std.time.Timestamp { ns: 0 }
+    let then = std.time.add(now, std.time.seconds(0 - secs)) ?? now
+    Timestamp { text: std.time.format_rfc3339(then) }
+}
+
+priv fn ptask(id: Id, status: TaskStatus, after: Vec<Id>) -> Task {
+    Task {
+        id, run_id: ou(900), title: "t", spec: "s", acceptance: "a", after: after.clone(), mode: .Write, allow_subruns: false, status
+        attempts_used: 0, revision: 1, created_at: pnow(), updated_at: pnow(), feedback: .None
+    }
+}
+
+priv fn pattempt(id: Id, task_id: Id, phase: AttemptPhase, session: Option<Id>) -> Attempt {
+    Attempt {
+        id, task_id, n: 1, session_id: session, workspace_id: .None, branch: .None, base_commit: .None, provider_id: "claude"
+        profile_id: .None, read_only: false, phase, outcome: .None, lost_reason: .None, report: .None, integrated_commit: .None
+        created_at: pnow(), settled_at: .None
+    }
+}
+
+priv fn pdone(summary: str) -> AttemptReport {
+    AttemptReport {
+        outcome: .Done, summary: summary.clone(), verification: .None, result_path: .None, reported_head: .None
+        dirty_at_report: false, files_changed: []
+    }
+}
+
+priv fn rail_of(r: Result<(), RailRefusal>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.rail.clone()
+    }
+}
+
+test "only an explicit report from the attempt session settles" {
+    let session = ou(1)
+    assert settle_report(.Running, .Some(session), .Some(session), false) == .Ok(())
+    assert settle_report(.Running, .Some(session), .Some(ou(2)), false) == .Err(.Foreign)
+    assert settle_report(.Running, .Some(session), .None, false) == .Err(.Foreign)
+    assert settle_report(.Reported, .Some(session), .Some(session), false) == .Err(.Superseded)
+    assert settle_report(.Running, .Some(session), .Some(session), true) == .Err(.Superseded)
+    assert settle_report(.Lost, .Some(session), .Some(session), false) == .Err(.Superseded)
+    assert task_status_after_report(.Done, 1, 3) == .Review
+    assert task_status_after_report(.Blocked, 1, 3) == .Blocked
+    assert task_status_after_report(.Failed, 3, 3) == .Failed
+    assert task_status_after_report(.Failed, 2, 3) == .Review
+    // Idle, exit and a timeout are not a report: the phase stays Running.
+    assert settle_report(.Running, .Some(session), .Some(session), false).is_ok()
+}
+
+test "caps and the one-writer rule refuse" {
+    let limits = OrchestrationLimits {}
+    assert allow_new_task(31, limits).is_ok()
+    assert rail_of(allow_new_task(32, limits)) == "max_tasks"
+    let refused: Result<(), RailRefusal> = allow_new_task(32, limits)
+    assert refused == .Err(RailRefusal { rail: "max_tasks", message: "run already has 32 tasks (limit 32)" })
+    assert rail_of(allow_start(4, 0, .Write, false, limits)) == "max_active_attempts"
+    assert rail_of(allow_start(0, 3, .Write, false, limits)) == "max_attempts"
+    assert rail_of(allow_start(0, 0, .Write, true, limits)) == "one_writer"
+    assert allow_start(0, 0, .ReadOnly, true, limits).is_ok()
+    assert rail_of(allow_nested_run(2, true, limits)) == "max_run_depth"
+    assert rail_of(allow_nested_run(1, false, limits)) == "subruns"
+    assert allow_nested_run(1, true, limits).is_ok()
+    let controller: Option<Id> = .Some(ou(5))
+    assert allow_controller(.None, controller).is_ok()
+    assert allow_controller(controller, controller).is_ok()
+    assert rail_of(allow_controller(.Some(ou(6)), controller)) == "controller_only"
+}
+
+test "a dependency cycle is refused and ready waits for accept or integrate" {
+    let a = ou(1)
+    let b = ou(2)
+    assert dependency_cycle([(a, b)], b, [a])
+    assert !dependency_cycle([], a, [b])
+    assert dependency_cycle([(a, b), (b, a)], ou(3), [])
+    assert !dependencies_met([a], { _ => .Some(TaskStatus.Ready) })
+    assert !dependencies_met([a], { _ => .Some(TaskStatus.Review) })
+    assert dependencies_met([a], { _ => .Some(TaskStatus.Accepted) })
+    assert dependencies_met([a], { _ => .Some(TaskStatus.Integrated) })
+    assert dependencies_met([], { _ => Option<TaskStatus>.None })
+
+    let dep = ptask(ou(10), .Review, [])
+    let pending = ptask(ou(11), .Pending, [ou(10)])
+    let tasks: Vec<Task> = [dep, pending]
+    promote_ready(mut tasks)
+    assert tasks[1].status == .Pending
+    tasks[0].status = .Accepted
+    promote_ready(mut tasks)
+    assert tasks[1].status == .Ready
+}
+
+test "silence preserves activity and input leaves idle or waiting" {
+    let start = AgentActivity.starting(pnow())
+    let later = pnow()
+    assert apply_activity(start, .Silence, later) == start
+    assert apply_activity(start, .ProcessExit, later).state == .Starting
+
+    let idle = AgentActivity { state: .Idle, since: pearlier(10), evidence: .Some(.Hook) }
+    let typed = apply_activity(idle, .Input, later)
+    assert typed.state == .Working
+    assert typed.evidence == .Some(.Input)
+    let waiting = apply_activity(idle, .Hook(.Waiting), later)
+    assert apply_activity(waiting, .Input, later).state == .Working
+    assert apply_activity(start, .Input, later).state == .Starting
+
+    let working = apply_activity(start, .Hook(.Working), later)
+    assert working.state == .Working
+    assert working.evidence == .Some(.Hook)
+    assert apply_activity(working, .Hook(.Unknown), later).state == .Working
+}
+
+test "answering a question keeps it waiting until the agent says it is answered" {
+    let working = AgentActivity { state: .Working, since: pearlier(10), evidence: .Some(.Hook) }
+    let asked = apply_activity(working, .Question, pnow())
+    assert asked.state == .Waiting
+    let typed = apply_activity(asked, .Input, pnow())
+    assert typed == asked
+    assert apply_activity(asked, .Hook(.Waiting), pnow()) == asked
+    assert apply_activity(typed, .Hook(.Working), pnow()).state == .Working
+
+    // A permission prompt has no closing hook, so the keystroke that answers it still counts.
+    let permission = apply_activity(working, .Hook(.Waiting), pearlier(3))
+    let upgraded = apply_activity(permission, .Question, pnow())
+    assert upgraded.since == permission.since
+    assert upgraded.evidence == .Some(.Question)
+    assert apply_activity(permission, .Input, pnow()).state == .Working
+}
+
+test "pointer eligibility matches the delivery rule" {
+    assert pointer_decision(.Idle, false, false) == .Type
+    assert pointer_decision(.Idle, false, true) == .Suppress
+    for state in [ActivityState.Working, .Waiting, .Starting, .Unknown] {
+        assert pointer_decision(state, false, false) == .Queue
+    }
+    assert pointer_decision(.Idle, true, false) == .Suppress
+    assert pointer_line(2).contains("2 new messages")
+    assert pointer_line(0) == "Forge: 1 new message for this task — read your inbox"
+    assert !pointer_line(1).contains("\n")
+}
+
+test "compare and set returns the current version on a mismatch" {
+    assert compare_and_set(.None, 0) == .Created
+    assert compare_and_set(.Some(4), 3) == .Mismatch { current: 4 }
+    assert compare_and_set(.Some(4), 0) == .Mismatch { current: 4 }
+    assert compare_and_set(.None, 2) == .Mismatch { current: 0 }
+    assert compare_and_set(.Some(4), 4) == .Updated { next: 5 }
+    assert !valid_board_key("")
+    assert !valid_board_key("HasSpace")
+    assert valid_board_key("decision/export-format")
+    let big = "\"${"x".repeat(MAX_BOARD_VALUE_BYTES)}\""
+    assert board_value(big) == .Err(.Oversize { len: MAX_BOARD_VALUE_BYTES + 2 })
+    assert board_value("{not json") == .Err(.NotJson)
+    assert board_value("{\"mode\":\"stream\"} x") == .Err(.NotJson)
+    assert board_value("{\"mode\":\"stream\"}") == .Ok("{\"mode\":\"stream\"}")
+    assert board_is_full(MAX_BOARD_KEYS, .AddsKey)
+    assert !board_is_full(MAX_BOARD_KEYS, .KeepsKeyCount)
+}
+
+test "oversize text is clamped without copying the tail" {
+    let big = "y".repeat(MAX_BOARD_VALUE_BYTES + 8000)
+    let (clamped, truncated) = clamp_text(big, 64)
+    assert truncated
+    assert clamped.len() <= 64
+    assert clamped.contains("[truncated]")
+    assert !clamped.contains("y".repeat(65))
+    let (same, not) = clamp_text("short", 64)
+    assert !not
+    assert same == "short"
+    let (cut, _) = clamp_text("aébcdefghijklmnop", 14)
+    assert cut == "a\n[truncated]"
+    let (tiny, _) = clamp_text("abcdef", 4)
+    assert tiny == ""
+}
+
+test "restart marks live attempts lost and the run interrupted" {
+    let limits = OrchestrationLimits {}
+    let live = pattempt(ou(20), ou(10), .Running, .Some(ou(1)))
+    let work = Task { attempts_used: 1, ..ptask(ou(10), .Active, []) }
+    let run = Run {
+        id: ou(900), project_id: ou(2), objective: "ship", brief: "", brief_version: 0, controller_session_id: .None
+        integration_workspace_id: .Some(ou(4)), base: .Some("main"), parent_attempt_id: .None, status: .Active, revision: 1
+        created_at: pearlier(60), updated_at: pearlier(60), closed_at: .None
+    }
+    let reconciled = reconcile_restart([run.clone()], [work], [live.clone()], limits, pnow())
+    assert reconciled.runs[0].status == .Interrupted
+    assert reconciled.runs[0].revision == 2
+    assert reconciled.runs[0].updated_at == pnow()
+    assert reconciled.attempts[0].phase == .Lost
+    assert reconciled.attempts[0].lost_reason == .Some(.DaemonRestarted)
+    assert reconciled.attempts[0].settled_at == .Some(pnow())
+    assert reconciled.tasks[0].status == .Ready
+
+    let reported = Attempt { phase: .Reported, report: .Some(pdone("done")), ..live }
+    let kept = reconcile_restart([Run { status: .Completed, ..run }], [], [reported], limits, pnow())
+    assert kept.runs[0].status == .Completed
+    assert kept.attempts[0].phase == .Reported
+    assert run_was_interrupted(reconciled.runs)
+    assert !run_was_interrupted(kept.runs)
+}
+
+test "a run broadcast names each live attempt once" {
+    let a = ou(1)
+    let b = ou(2)
+    let attempts: Vec<LiveAttempt> = [
+        LiveAttempt { task_id: ou(10), session_id: .Some(a), n: 1, live: true }
+        LiveAttempt { task_id: ou(11), session_id: .Some(b), n: 1, live: true }
+        LiveAttempt { task_id: ou(12), session_id: .Some(ou(3)), n: 1, live: false }
+    ]
+    assert resolve_address(.Run(ou(900)), .None, attempts) == .Ok([DeliveryTarget.Session(a), .Session(b)])
+    assert resolve_address(.Controller, .None, attempts) == .Ok([DeliveryTarget.HumanController])
+    assert resolve_address(.Controller, .Some(ou(7)), attempts) == .Ok([DeliveryTarget.Session(ou(7))])
+    assert resolve_address(.Task(ou(12)), .None, attempts) == .Ok([DeliveryTarget.Session(ou(3))])
+    assert resolve_address(.Task(ou(13)), .None, attempts) == .Err(.Unknown)
+    let retried: Vec<LiveAttempt> = [
+        LiveAttempt { task_id: ou(10), session_id: .Some(ou(4)), n: 2, live: false }
+        LiveAttempt { task_id: ou(10), session_id: .Some(ou(5)), n: 1, live: true }
+        LiveAttempt { task_id: ou(10), session_id: .Some(ou(6)), n: 1, live: true }
+    ]
+    assert resolve_address(.Task(ou(10)), .None, retried) == .Ok([DeliveryTarget.Session(ou(6))])
+    assert parse_address("controller") == .Ok(.Controller)
+    assert parse_address("  ") == .Err(.Empty)
+    assert parse_address("task:abcd").is_err()
+    assert parse_address("task:01234567") == .Ok(.Task("01234567"))
+    assert parse_address(" run:0198a1b2-0000 ") == .Ok(.Run("0198a1b2-0000"))
+    assert parse_address("lane:01234567") == .Err(.BadPrefix)
+    assert parse_address("01234567") == .Err(.BadPrefix)
+}
+
+test "a unique prefix resolves to its id" {
+    let ids: Vec<str> = ["0198a1b2-0000-7000-8000-000000000001", "0198a1b2-0000-7000-8000-000000000002", "0277ffff-0000-7000-8000-000000000003"]
+    assert resolve_prefix(ids, "0277ffff") == .Ok(2)
+    assert resolve_prefix(ids, "0198a1b2") == .Err(.Ambiguous)
+    assert resolve_prefix(ids, "0198a1b2-0000-7000-8000-000000000002") == .Ok(1)
+    assert resolve_prefix(ids, "0198a1") == .Err(.TooShort)
+    assert resolve_prefix(ids, "ffffffff") == .Err(.None)
+}
+
+test "attention includes the documented categories and not a fresh idle" {
+    let limits = OrchestrationLimits {}
+    let reported = Attempt { report: .Some(pdone("shipped")), ..pattempt(ou(20), ou(10), .Reported, .Some(ou(1))) }
+    let stalled = pattempt(ou(21), ou(11), .Running, .Some(ou(2)))
+    let lost = Attempt { lost_reason: .Some(.ExitedWithoutReport), ..pattempt(ou(22), ou(12), .Lost, .Some(ou(3))) }
+    let question = QuestionFact { id: ou(30), task_id: .Some(ou(10)), text: "stream it?", answered: false }
+    let answered = QuestionFact { id: ou(31), task_id: .Some(ou(10)), text: "done?", answered: true }
+    let items = attention([question, answered], [
+        AttemptFact { attempt: reported, activity: .Idle, activity_since: pearlier(5), session_exited: false }
+        AttemptFact { attempt: stalled, activity: .Idle, activity_since: pearlier(5), session_exited: false }
+        AttemptFact { attempt: lost, activity: .Unknown, activity_since: pearlier(5), session_exited: true }
+    ], true, pnow(), limits)
+    let kinds: Vec<AttentionKind> = []
+    for item in items { kinds.push(item.kind) }
+    assert kinds == [AttentionKind.Question, .Reported, .ExitedWithoutReport, .IntegrationConflict]
+    assert items[0].text == .Some("stream it?")
+    assert items[0].message_id == .Some(ou(30))
+    assert items[1].outcome == .Some(.Done)
+
+    let waited = attention([], [AttemptFact { attempt: pattempt(ou(23), ou(13), .Running, .Some(ou(4))), activity: .Waiting, activity_since: pearlier(61), session_exited: false }], false, pnow(), limits)
+    assert waited[0].kind == .Waiting
+    let slow = attention([], [AttemptFact { attempt: pattempt(ou(24), ou(14), .Starting, .Some(ou(5))), activity: .Starting, activity_since: pearlier(91), session_exited: false }], false, pnow(), limits)
+    assert slow[0].kind == .Starting
+    let stall = attention([], [AttemptFact { attempt: pattempt(ou(25), ou(15), .Running, .Some(ou(6))), activity: .Idle, activity_since: pearlier(901), session_exited: false }], false, pnow(), limits)
+    assert stall[0].kind == .Stalled
+    let future = attention([], [AttemptFact { attempt: pattempt(ou(26), ou(16), .Running, .Some(ou(7))), activity: .Waiting, activity_since: gold_ts("2026-12-28T13:00:00Z"), session_exited: false }], false, pnow(), limits)
+    assert future.is_empty()
+}
+
+test "wait is level-triggered on the items already present" {
+    let kinds = parse_wait_kinds("attention,reported")?
+    assert kinds == [WaitKind.Attention, .Reported]
+    assert parse_wait_kinds(" , ") == .Err(WaitParseError {})
+    assert parse_wait_kinds("attention,later") == .Err(WaitParseError {})
+    let item = AttentionItem { kind: .Reported, task_id: .Some(ou(10)), attempt_id: .Some(ou(20)), message_id: .None, text: .Some("done"), outcome: .Some(.Done) }
+    let hit = matching_wake(kinds, [item.clone()], [], false)
+    assert hit.len() == 1
+    assert hit[0].text == .Some("done")
+    assert matching_wake(kinds, [], [], false).is_empty()
+    assert matching_wake(kinds, [item.clone()], [ou(11)], false).is_empty()
+    assert matching_wake([WaitKind.Question], [item.clone()], [], false).is_empty()
+    let settled = matching_wake([WaitKind.Settled], [], [], true)
+    assert settled.len() == 1 && settled[0].kind == .Unrecognized && settled[0].text == .Some("settled")
+}
+
+test "an agent may open a pr and may not merge it when the rail says pr" {
+    assert allow_agent_integrate(true, .Pr).is_ok()
+    assert allow_agent_integrate(false, .Pr).is_ok()
+    assert allow_agent_integrate(false, .Merge).is_ok()
+    assert allow_agent_integrate(true, .Merge).is_err()
+    assert allow_agent_integrate(true, .None).is_err()
+    assert allow_agent_integrate(false, .None).is_err()
+    assert rail_of(allow_agent_integrate(true, .Unrecognized)) == "agent_may_integrate"
+}
+
+test "board entries inline only small values and limits default" {
+    let entries: Vec<BoardEntry> = [
+        BoardEntry { run_id: ou(1), key: "a", value_json: "1", version: 1, updated_by: .None, updated_at: pnow() }
+        BoardEntry { run_id: ou(1), key: "b", value_json: "\"long value\"", version: 1, updated_by: .None, updated_at: pnow() }
+    ]
+    assert board_inline(entries, 4) == [("a", "1")]
+    assert limits_or_default(.None) == OrchestrationLimits {}
+    assert limits_or_default(.Some(OrchestrationLimits { max_tasks_per_run: 2 })).max_tasks_per_run == 2
+    assert RunStatus.Interrupted.is_open() && !RunStatus.Completed.is_open()
+    assert TaskStatus.Unrecognized.is_final() && !TaskStatus.Review.is_final()
+}

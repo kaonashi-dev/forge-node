@@ -1,0 +1,556 @@
+namespace proto
+
+// The planner brief, the coder rules, the drafter prompt and the guide, composed from stage
+// sections that each stay under `MAX_STAGE_INSTRUCTIONS`.
+
+/// An overloaded prompt silently skips its interactive steps; each stage stays below this many
+/// bullet or numbered lines.
+pub const MAX_STAGE_INSTRUCTIONS: u64 = 40
+
+/// How a spec-run agent reaches Forge, as the `forge` MCP tools or as `forgectl` commands.
+@derive(Eq, Show)
+pub struct Tools {
+    pub surface: ToolSurface
+    /// Absolute: a session's `PATH` need not contain `forgectl`.
+    pub ctl: str
+}
+
+pub fn Tools.new(surface: ToolSurface, forgectl: str) -> Tools { Tools { surface, ctl: quote(forgectl) } }
+
+priv fn sp_mcp(tools: Tools) -> bool { tools.surface == .Mcp }
+
+pub fn Tools.wait(tools: Tools, who: str) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`wait_session` (session ${who}, for idle,waiting,exit, timeout 600)"
+    } else {
+        "`${ctl} --json session wait ${who} --for idle,waiting,exit --timeout 15m`"
+    }
+}
+
+pub fn Tools.read(tools: Tools, who: str) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`read_session` (session ${who}, lines 80)"
+    } else {
+        "`${ctl} --json session read ${who} --lines 80`"
+    }
+}
+
+/// A queued send of a file's contents (CLI) or of its text (MCP).
+pub fn Tools.send_queued(tools: Tools, who: str, what: str) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`send_prompt` (session ${who}, queue true, text: the ${what})"
+    } else {
+        "`${ctl} --json session send ${who} --queue --file <${what} file>`"
+    }
+}
+
+pub fn Tools.changes(tools: Tools, who: str) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`session_changes` (session ${who})"
+    } else {
+        "`${ctl} --json session changes ${who}`"
+    }
+}
+
+pub fn Tools.show(tools: Tools, who: str) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`show_session` (session ${who})"
+    } else {
+        "`${ctl} --json session show ${who}`"
+    }
+}
+
+pub fn Tools.graph(tools: Tools) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`review_graph_query` (query callers, callees, similar or imports; function: its name)"
+    } else {
+        "`${ctl} --json review graph query --callers|--callees|--similar|--imports <function>`"
+    }
+}
+
+pub fn Tools.kb(tools: Tools) -> str { tools.tool("review_kb_get", "review kb show") }
+
+pub fn Tools.tool(tools: Tools, mcp: str, cli: str) -> str {
+    let ctl = tools.ctl.clone()
+    if sp_mcp(tools) {
+        "`${mcp}`"
+    } else {
+        "`${ctl} --json ${cli}`"
+    }
+}
+
+/// Where the coder sends its report when it is not a ledger attempt.
+@derive(Copy, Eq, Show)
+pub enum ReportTo {
+    /// The planner is the Forge session that launched the coder.
+    Parent
+    /// No parent session: the coder writes the report to a file the planner reads on idle.
+    File
+}
+
+/// What the coder must hand back, the same for a parent, a file or a ledger report.
+const CODER_REPORT: str = "Your report, per criterion: its state (`done`, `done_with_concerns`, `needs_context` or `blocked`), what changed with file:line, and the exact command that proves it with its exit code and an excerpt of its output; then the commands you ran, deviations from the plan, \"Noticed, not touched\", and \"Not checked\": what you did not verify and any limit of what you built (a case it does not handle, a size it does not scale to) with what would need more. Write None for an empty list."
+
+/// The rules a coder follows, shared by the plan the planner writes and by Forge's own coder
+/// prompt; `report` says how this coder reports.
+pub fn coder_rules(report: str, commit: bool) -> str {
+    let commit_line = if commit {
+        "- Commit on this branch when a step passes. Do not push or open pull requests."
+    } else {
+        "- Do not commit, push or open pull requests."
+    }
+    """
+        ${POWER_OF_THE_SIMPLE}
+        ${SMALLEST_COMPLETE_CHANGE}
+        ## Coder rules
+
+        - For each step write the test that fails for the expected reason first and keep that output. Then make the smallest change that passes it; the test uses the code the way its user does. ${RED_FIRST}
+        - If no honest test is possible, say so and describe the manual check instead.
+        - When the plan and the code disagree, stop and report blocked with Expected / Found / Why it matters / Proposal. Do not work around it.
+        - Questions go to the planner, never to the person.
+        ${commit_line}
+        - ${report}
+
+        ${CODER_REPORT}
+
+        """
+}
+
+priv fn sp_coder_report_line(to: ReportTo, tools: Tools) -> str {
+    match to {
+        .Parent => {
+            let send = tools.send_queued("parent", "report")
+            "When done, or when you need a decision, send your report to the planner with ${send}."
+        }
+        .File => "When done, or when you need a decision, write your report to <report file> (the path the planner gives in this plan), then stop: the planner reads it when you are idle."
+    }
+}
+
+/// Where the resolved spec goes: only a spec saved through Forge carries the block it checks.
+@derive(Copy, Eq, Show)
+pub enum SpecFor {
+    /// `forgectl spec brief`: the planner keeps the spec in its own session.
+    Brief
+    /// A spec run's drafter, whose spec `spec_save` validates.
+    Forge
+}
+
+/// Stage 1 text, shared by a Run Spec planner and a Draft Spec drafter.
+pub fn resolve_spec_section(questions_with: str, tools: Tools, spec_for: SpecFor) -> str {
+    let readiness_in: str = ""
+    let ending: str = ""
+    match spec_for {
+        .Brief => readiness_in = "a table"
+        .Forge => {
+            readiness_in = "the block's `readiness`"
+            ending = """
+                 It ends with the block below, filled in.
+
+                ${SPEC_BLOCK}
+                """
+        }
+    }
+    let graph = tools.graph()
+    let kb = tools.kb()
+    """
+        ## 1. Resolve the spec
+
+        1. Understand. Write your hypothesis in one sentence with your confidence (for example 70 %). Below 70 %, say what is missing. What the code answers is not asked.
+        2. Investigate without opinion. Describe what exists, with file:line, proposing nothing yet. Ask the codebase graph who calls each function the change would touch and what it calls (${graph}), and read the project's architecture notes and learned rules (${kb}). Send wide searches to subagents to protect your context. ${COMPOSITION}
+        3. Reproduce, if it is a bug. Find a command or test that shows the failure, then check whether the behaviour is intended (docs, comments, git blame, earlier issues). The verdict is bug, intended or unclear; in doubt it stays unclear. Record how the failure is reached: automatic (a command or test alone shows it), sequence (a person's steps in order) or adversarial (only crafted input does), with its trigger and the command.
+        4. Weigh the risks. ${RISKS}
+        5. Ask what is left. ${questions_with}
+        6. Write the resolved spec: every criterion gets a stable id (AC-1, AC-2…) and a validation, preferably a command with its expected result; a manual check only when nothing can be automated.
+
+        Before asking for approval, rate each category Clear, Partial or Missing in ${readiness_in}: ${READINESS}
+
+        The resolved spec has these sections:
+        - Problem. For a bug: actual → expected → the mechanism, with file:line, then the reproduction.
+        - Acceptance criteria, declarative EARS: `AC-n: WHEN <event> THE SYSTEM SHALL <behaviour>`, never "might", "could" or "should consider"; then `Automatic validation: <command> → <expected>` or `Manual validation: <steps>`.
+        - Risks: each family you weighed, with the criteria that cover it or why it is out of scope.
+        - Unchanged behaviour.
+        - Out of scope, under a heading that reads exactly `## Out of scope`. It excuses a feature left out, never a defect: a defect in what the change touches is a criterion.
+        - Boundaries (Always / Ask first / Never); Assumptions, each about what the code does with the command that showed it and its result, or else a criterion; Clarifications (Q → A).
+        - Context: where the idea came from. When the source names another product, the spec names each capability by what it does and that product's name appears only here.
+        - Code context: facts with file:line. Every path and document you cite must exist; open it first.
+
+        Its header names the route: short (at most 3 criteria, no protocol or schema change), standard, or full (several capabilities tested apart).${ending}
+
+        Ending without a spec is a valid result, not a failure: needs_details (only the reporter has the information), intended_behavior (say why it is not a bug), not_actionable, or too_big (propose how to split it). Each one is reported with its evidence.
+
+        """
+}
+
+priv fn sp_plan_section(gate: str) -> str {
+    """
+        ## 2. Plan
+
+        Research first, then the plan. Research states facts with file:line and proposes nothing. ${EVIDENCE} The plan is a series of vertical slices; each step leaves something that works, is tested and keeps the gate green, and the first one runs the happy path end to end. Each step names:
+        - the criteria (AC-n) it serves;
+        - the files it changes;
+        - the public contracts it adds, changes or removes: signatures, wire messages, schemas and migrations, config keys, text a person reads, test cases. A new dependency or migration is its own step;
+        - its automatic check: the exact command and the expected result;
+        - a manual check only when nothing can be automated.
+
+        ${OWN_CHECK}
+
+        Then:
+        - Build the table AC → step → check. Do not go on while a criterion has no step or a step serves no criterion.
+        - Write "What we are not doing".
+        - End with the repository gate as the last, mandatory check: ${gate}
+
+        """
+}
+
+const SP_DEFAULT_GATE: str = "the command AGENTS.md, the Makefile or the CI names as the project's own check (for example `scripts/dev check`), written out exactly."
+
+priv fn sp_review_section(rounds: u32) -> str {
+    """
+        ## 5. Review
+
+        The coder's summary is a hint, never evidence. Rerun every check yourself and read the diff against the spec, criterion by criterion.
+        - First look for missing criteria and scope drift, then for quality.
+        - Hold the diff to the smallest complete change: new code where something the codebase already had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and leaves behind, and the coder's "Not checked" items.
+        ${PROVE_IT}
+        - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
+        - Classify each one: patch (a clear fix, it goes to the coder), defer (only when the problem existed before this change; a problem the change caused is never deferred) or decision (it goes to the person with options).
+        - If the same check fails two rounds in a row, state the premise both rounds share in one sentence and take it to the person. One option is to fix the plan and relaunch instead of patching the diff.
+        - Stop after ${rounds} review round(s) and hand what remains to the person.
+
+        """
+}
+
+/// The persisted spec-run report: people read the top, `forge.spec_run/v1` closes it.
+pub const REPORT_FORMAT: str = """
+    ## Report
+
+    Each criterion ends in exactly one state, and the evidence decides it, not you:
+    - met: the agreed validation ran and gave the expected result (command, exit code and an excerpt; or file:line for a text change);
+    - not_met: it ran and failed, or the diff contradicts the criterion (command and the failing excerpt);
+    - not_verified: it could not run (why, and the manual check you propose);
+    - needs_decision: only the person can decide (the question, its options, your recommendation).
+
+    The report is Markdown: `# <name> · <state>` and one or two sentences; then the sections What was done (three to seven lines with file:line), Criteria (a table: ID, criterion, state, how it was proven, result, with a `gate` row), Tests added (say whether each failed without the change), Deviations from the plan, Noticed, not touched, Assumptions, Review (rounds and findings) and Next action. An empty section says None; it is never left out. What needs the person goes before the detail. The overall state is done when every criterion is met and the gate passed, done_with_concerns with any not_verified or deferred item, otherwise needs_decision or blocked.
+
+    """
+
+pub fn compose_planner_prompt(run: SpecRun) -> str {
+    let tools = Tools.new(run.surface, run.forgectl)
+    let report_to: ReportTo = if run.planner_is_session { .Parent } else { .File }
+    let spawn = sp_spawn_line(run, tools)
+    let place = if run.worktree.is_some() {
+        "The coder works in the new worktree the result reports as `workspace.path`; review it there."
+    } else {
+        "The coder works in your checkout: do not edit files while it runs."
+    }
+    let rules = coder_rules(sp_coder_report_line(report_to, tools), false)
+    let follow = match report_to {
+        .Parent => "The coder's report reaches you as a queued prompt once you are idle."
+        .File => "You are not a Forge session, so the coder has no parent to report to: name a report file in the plan and read it when the coder is idle."
+    }
+    let questions = "${QUESTIONS} Launch nothing until every criterion has an id and a validation."
+    let source = source_section(run.source)
+    let resolve = resolve_spec_section(questions, tools, .Brief)
+    let plan = sp_plan_section(SP_DEFAULT_GATE)
+    let wait = tools.wait("<coder id>")
+    let read = tools.read("<coder id>")
+    let send = tools.send_queued("<coder id>", "review")
+    let changes = tools.changes("<coder id>")
+    let show = tools.show("<coder id>")
+    let review = sp_review_section(run.rounds)
+    let report = REPORT_FORMAT
+    let artifact = ARTIFACT_RULES
+    """
+        You are the planner of a spec run in Forge. You own the spec, the plan and the review; another agent session, the coder, writes the code. Do not write or edit the implementation yourself.
+
+        ${POWER_OF_THE_SIMPLE}
+        ${SMALLEST_COMPLETE_CHANGE}
+        ${PRINCIPLES}
+        ## The spec
+
+        ${source}
+
+        ${resolve}
+        ${plan}
+        Put these rules in the plan, word for word, for the coder:
+
+        <<<CODER RULES
+        ${rules}CODER RULES>>>
+
+        Keep the plan under 60 KiB and save it outside the checkout, for example in your temporary directory.
+
+        ## 3. Launch the coder
+
+        ${spawn}
+
+        Keep the returned `session_id` and use it, never the title. ${place} ${follow}
+
+        ## 4. Wait
+
+        Wait with ${wait}. A timeout is not proof the coder is busy: some agents never report their activity, so read ${read} and treat a coder that awaits input as idle.
+        - waiting: read ${read}. Answer what the spec or the plan answers with ${send}; take anything else to the person. Never approve a permission, a command or a destructive action for it.
+        - exit: the coder ended. Tell the person; relaunch only if they ask.
+        - idle: review.
+
+        Send to the coder only queued: a queued prompt is submitted when the coder is idle. The queue holds one prompt, so a send refused with Conflict means the coder has not consumed the previous one yet: wait for it to go idle again, then send once more. Never switch to typing the prompt in.
+
+        ${review}
+        Read ${changes} and the git diff from its base_commit (${show}). Send numbered findings with ${send}, at most 8 KiB (for more, a short prompt naming a file), then wait again.
+
+        ${report}
+        ${artifact}
+        Finish with the report. Do not commit, push, merge or close the coder's session unless the person asks.
+
+        """
+}
+
+priv fn sp_spawn_line(run: SpecRun, tools: Tools) -> str {
+    let full_name = "${run.name} coder"
+    if sp_mcp(tools) {
+        let args: Vec<str> = ["provider ${run.coder.provider}", "role executor"]
+        if run.coder.profile is .Some(profile) { args.push("profile ${profile}") }
+        if run.coder.effort is .Some(effort) { args.push("effort ${effort}") }
+        if run.coder.model is .Some(model) { args.push("model ${model}") }
+        if run.planner_is_session { args.push("parent self") }
+        let quoted = quote(full_name)
+        args.push("name ${quoted}")
+        if run.worktree is .Some(branch) {
+            args.push("worktree ${branch}")
+            if run.base is .Some(base) { args.push("base ${base}") }
+        }
+        args.push("prompt: the plan")
+        let joined = std.text.join(args, ", ")
+        return "Launch it once with `spawn_session` (${joined})."
+    }
+    let ctl = tools.ctl.clone()
+    let provider = quote(run.coder.provider)
+    let spawn = "${ctl} --json session spawn --provider ${provider}"
+    if run.coder.profile is .Some(profile) {
+        let q = quote(profile)
+        spawn.push(" --profile ${q}")
+    }
+    spawn.push(" --role executor")
+    if run.coder.effort is .Some(effort) {
+        let q = quote(effort)
+        spawn.push(" --effort ${q}")
+    }
+    if run.coder.model is .Some(model) {
+        let q = quote(model)
+        spawn.push(" --model ${q}")
+    }
+    if run.planner_is_session { spawn.push(" --parent self") }
+    let quoted = quote(full_name)
+    spawn.push(" --name ${quoted}")
+    if run.worktree is .Some(branch) {
+        let q = quote(branch)
+        spawn.push(" --worktree ${q}")
+        if run.base is .Some(base) {
+            let qb = quote(base)
+            spawn.push(" --base ${qb}")
+        }
+    }
+    spawn.push(" --prompt-file <plan file>")
+    """
+        Launch it once:
+
+        ${spawn}
+        """
+}
+
+@derive(Eq, Show)
+pub struct DrafterInput {
+    pub spec_run_id: str
+    /// What the drafter starts from, as `source_section` or an issue's text.
+    pub source: str
+    pub tools: Tools
+    pub publish_artifact: bool
+    /// Forge's scoring of the source, strongest first; a hint to weigh, not a verdict.
+    pub suggested_risks: Vec<HypothesisChoice> = []
+}
+
+priv fn sp_suggested_risks_line(risks: Vec<HypothesisChoice>) -> str {
+    if risks.is_empty() { return "" }
+    let named: Vec<str> = []
+    for risk in risks {
+        let hypothesis = risk.hypothesis.name()
+        let reason = risk.reason.clone()
+        named.push("${hypothesis} (${reason})")
+    }
+    let joined = std.text.join(named, "; ")
+    """
+
+        Forge's reading of the source's words points at these risks: ${joined}. Weigh them in step 4 with the others.
+
+        """
+}
+
+pub fn compose_drafter_prompt(input: DrafterInput) -> str {
+    let id = input.spec_run_id.clone()
+    let save = input.tools.tool("spec_save", "spec save ${id} --kind spec --file <spec file>")
+    let exit = input.tools.tool("spec_save", "spec save ${id} --kind exit --file <exit file>")
+    let mcp_args = if sp_mcp(input.tools) {
+        " (run ${id}, kind spec or exit, file: the path you wrote)"
+    } else {
+        ""
+    }
+    let publish = if input.publish_artifact {
+        """
+
+            The person asked for the spec as a Claude artifact as well; publish it before you save and pass its URL as artifact_url.
+
+            ${ARTIFACT_RULES}
+            """
+    } else {
+        ""
+    }
+    let source = input.source.clone()
+    let suggested = sp_suggested_risks_line(input.suggested_risks)
+    let resolve = resolve_spec_section(QUESTIONS, input.tools, .Forge)
+    """
+        You are the drafter of spec run ${id} in Forge. You turn the source below into a spec a planner and a coder can follow without this conversation, or you end without one. You do not write or edit code and you do not commit: you read, search, run read-only commands and ask.
+
+        ${POWER_OF_THE_SIMPLE}
+        ${PRINCIPLES}
+        ## The source
+
+        ${source}
+        ${suggested}
+        ${resolve}
+        ## Hand it over
+
+        - Write the spec to a file outside the checkout and save it with ${save}${mcp_args}. Forge refuses a spec without at least one AC-n carrying a validation, with a repeated id, without the `forge.spec/v1` block, with a readiness category Missing, or a bug whose reproduction names no reachability; fix what it refuses and save again. It accepts with `warnings` a hedged criterion or a risk left uncovered: fix those too before you stop, or say in Assumptions why one stays.
+        - An early exit is saved with ${exit}: the first line names the exit (needs_details, intended_behavior, not_actionable or too_big) and the rest is its evidence.
+        - Then stop. The person approves, asks for changes or rejects in Forge, never in this terminal. Their text reaches you as a prompt: write each answer into the section it affects and save again.
+        ${publish}
+        """
+}
+
+const SP_ADR_SECTIONS: str = """
+    - Context: the goal in one to three sentences, then the forces, each fact with file:line and its label.
+    - Options considered: the table, and for each option set aside, why.
+    - Decision: what is decided, stated firmly ("We will …"), with the rung it takes.
+    - Consequences: what gets better, what gets worse, what it costs.
+    - Enforcement: the command that fails when the decision is broken (a test, a lint, a check), or `Not enforced:` with why no check can hold it.
+    - Examples: when the decision sets a rule, one good case and one bad, a few lines each.
+    - Assumptions: each about what the code does, with the command that showed it and its result, or labelled guess.
+    - Out of scope, under a heading that reads exactly `## Out of scope`.
+    - Optional: Resolved questions; Where it already applies (code that follows it, file:line); Related (other ADRs and docs, and what this one supersedes); Code context (every path you cite must exist: open it first).
+    """
+
+const SP_TECH_DOC_SECTIONS: str = """
+    - Problem: what is wrong or missing, where it lives (file:line) and why the code behaves so today.
+    - Goals: what done looks like, in a few lines.
+    - Design: the chosen approach, the rung it takes, and how it composes with what exists.
+    - Contracts: the public contracts it adds, changes or removes: signatures, wire messages, schemas and migrations, config keys, text a person reads.
+    - Options considered: the table, and for each option set aside, why.
+    - Risks: what could go wrong and what covers it.
+    - Assumptions: each about what the code does, with the command that showed it and its result, or labelled guess.
+    - Out of scope, under a heading that reads exactly `## Out of scope`.
+    - Optional: Patterns to follow (existing code to imitate, file:line); Resolved questions; Related; Code context (every path you cite must exist: open it first).
+    """
+
+/// The drafter of a draft-only ADR or technical doc. A draft-only spec keeps
+/// `compose_drafter_prompt`.
+pub fn compose_doc_drafter_prompt(input: DrafterInput, kind: DocKind) -> str {
+    let id = input.spec_run_id.clone()
+    let tools = input.tools
+    let adr = kind == .Adr
+    let label = if adr { "ADR" } else { "technical doc" }
+    let a_label = if adr { "an ADR" } else { "a technical doc" }
+    let sections = if adr { SP_ADR_SECTIONS } else { SP_TECH_DOC_SECTIONS }
+    let doc_block = if adr { ADR_BLOCK } else { TECH_DOC_BLOCK }
+    let save = tools.tool("spec_save", "spec save ${id} --kind spec --file <doc file>")
+    let exit = tools.tool("spec_save", "spec save ${id} --kind exit --file <exit file>")
+    let mcp_args = if sp_mcp(tools) {
+        " (run ${id}, kind spec or exit, file: the path you wrote)"
+    } else {
+        ""
+    }
+    let publish = if input.publish_artifact {
+        """
+
+            The person asked for the ${label} as a Claude artifact as well; publish it before you save and pass its URL as artifact_url.
+
+            ${ARTIFACT_RULES}
+            """
+    } else {
+        ""
+    }
+    let not_a_decision = if adr {
+        ", not_a_decision (nothing needs deciding: say what the code already settles)"
+    } else {
+        ""
+    }
+    let source = input.source.clone()
+    let graph = tools.graph()
+    let kb = tools.kb()
+    let categories = std.text.join(readiness_categories(kind), ", ")
+    let adr_refusals = if adr {
+        ", or without its status and enforcement"
+    } else {
+        ""
+    }
+    """
+        You are the drafter of ${label} run ${id} in Forge. You turn the source below into ${a_label} a person approves, or you end without one. You do not write or edit code, you do not commit and you never write into the repository: you read, search, run read-only commands and ask.
+
+        ${SMALLEST_COMPLETE_CHANGE}
+        ${PRINCIPLES}
+        ## The source
+
+        ${source}
+
+        ## 1. Resolve the ${label}
+
+        1. Understand. Restate the goal and the smallest change that meets it in one sentence, with your confidence (for example 70 %). Below 70 %, say what is missing. What the code answers is not asked.
+        2. Investigate without opinion. Describe what exists, with file:line, proposing nothing yet. Ask the codebase graph who calls what the decision touches (${graph}) and read the project's architecture notes and learned rules (${kb}). Send wide searches to subagents. ${EVIDENCE} Label each claim measured (a command showed it), inferred (read from the code) or guess. ${COMPOSITION}
+        3. Compare. Name at least two options, keeping what exists among them, and weigh them side by side in a table: what each costs, risks and breaks. Before you choose, try to break the premise the options share.
+        4. Choose. Take the first rung of "The smallest complete change" that fully works, name it, and say why the rung before it is not enough.
+        5. Ask only what no read or probe can settle: a product or preference call. Ask the main decision alone, with its options and your recommendation first, and wait for the answer; then ask the rest with your question tool (AskUserQuestion for Claude) in batches of at most 4, highest impact first. Record each answer under Resolved questions: the question, the option taken and why the others were set aside.
+        6. Write the ${label} with these sections, each `## ` heading spelled as here:
+        ${sections}
+        7. Rate each readiness category in the block Clear, Partial or Missing: ${categories}. One Missing means you ask until none is. The ${label} ends with the block below, filled in.
+
+        ${doc_block}
+
+        Ending without ${a_label} is a valid result, not a failure: needs_details (only the person has the information), not_actionable, too_big (propose how to split it)${not_a_decision}. Each one is reported with its evidence.
+
+        ## Hand it over
+
+        - Write the ${label} to a file outside the checkout and save it with ${save}${mcp_args}. Forge refuses it without its sections, without the block, with a readiness category Missing, with fewer than two options or a chosen one that is not among them${adr_refusals}; fix what it refuses and save again. It accepts with `warnings` an option set aside without why, one the table does not discuss, a decision that hedges, a path or a command the checkout does not have: fix those too before you stop, or say in Assumptions why one stays.
+        - An early exit is saved with ${exit}: the first line names the exit and the rest is its evidence.
+        - Then stop. The person approves, asks for changes or rejects in Forge, never in this terminal. Their text reaches you as a prompt: rewrite the sections each answer affects and save again. Approval ends the run; Forge writes nothing into the repository.
+        ${publish}
+        """
+}
+
+/// `forgectl guide spec`.
+pub fn guide() -> str {
+    """
+        # forgectl guide spec
+
+        A spec run is a daemon object with six stages: draft the spec, plan, execute, verify, review, report. A person passes three gates in Forge; nothing typed into an agent's terminal counts.
+        Start from a spec: forgectl --json spec run <spec> [--preset claude|mix] [--coder <provider>] [--coder-profile <name|uuid>] [--planner-profile <name|uuid>] [--worktree <branch> | --checkout] [--delivery no-commit|commit|draft-pr] [--rounds 3]
+        Start from an idea or an issue: forgectl --json spec draft <text | #123 | issue link | file | artifact link> [same options]
+        Draft only, with no plan and no code: add --doc spec|adr|tech-doc to spec draft. The drafter writes that document and G1 ends the run; it stays in the run's directory and, with --publish-spec, a Claude artifact, never in the repository.
+        The spec is a Claude artifact link, a Markdown file, the full text, or - for stdin. Forge never fetches a link; an issue is read with gh issue view.
+        - claude: Claude plans at high effort, Claude codes at medium. mix: Cursor codes; --coder opencode picks OpenCode.
+        1. A drafter (Claude, its own session, no code edits) writes the spec with AC-n criteria and saves it with spec save --kind spec, or ends early with --kind exit.
+        2. G1: forgectl spec gate <run> --approve | --changes <reason> | --reject <reason>. A change or a rejection always carries its reason, which reaches the agent verbatim.
+        3. A planner researches and saves research and a plan with a forge.spec_plan/v1 block: steps with checks, the gate. G2 approves it with --checkout|--worktree, --delivery, --rounds 1-5, --forge-review, --session-per-stage, --save-gate-action.
+        4. Forge starts the coder as a ledger attempt; one report settles each round. Forge then runs the plan's checks as Task sessions (10 min timeout, killed by process group) into checks/<AC>-t<task>-r<round>-<n>.log.
+        5. The planner reviews and sends findings with spec round --file, or accepts a task with spec round --accept.
+        6. The planner saves the report with spec report; a met needs a check of this round that passed. G3: --approve [--manual <AC>] [--next finish|draft-pr|another-round|discard] [--text].
+        See where runs wait: forgectl spec status [--attention]; read one: forgectl spec show <run>. Files live in /spec-runs/<id>/.
+        The short route (at most 3 criteria) folds G1 and G2 into one gate and keeps its plan block in the spec. The full route splits the plan into ledger tasks, one round loop each.
+        Be the planner yourself, without gates: forgectl spec brief <spec> [options] prints the brief to follow in this session.
+        Providers, effort levels and models are checked before anything launches; a path that does not exist exits 4.
+
+        ${POWER_OF_THE_SIMPLE}
+        """
+}
