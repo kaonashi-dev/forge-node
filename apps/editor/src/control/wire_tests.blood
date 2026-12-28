@@ -103,3 +103,18 @@ test "a frame at the cap is still read" {
     reader.feed(header.view_of())
     assert reader.next_payload()? is .None
 }
+
+test "a frame reader is ready only once a whole frame or an oversize header is in" {
+    let frame = control_encode_daemon(DaemonMessage.GetState { request_id: 7 }) catch { _ => std.bytes.Bytes.new() }
+    let r = ControlFrameReader.new()
+    assert !r.ready()
+    r.feed(frame.view_of()[0..3])
+    assert !r.ready()
+    r.feed(frame.view_of()[3..frame.len() - 1])
+    assert !r.ready()
+    r.feed(frame.view_of()[frame.len() - 1..frame.len()])
+    assert r.ready()
+    let over = ControlFrameReader.new()
+    over.feed([0xFFu8, 0xFF, 0xFF, 0xFF])
+    assert over.ready()
+}

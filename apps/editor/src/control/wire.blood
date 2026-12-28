@@ -88,6 +88,16 @@ pub fn ControlFrameReader.new() -> ControlFrameReader { ControlFrameReader {} }
 /// Bytes waiting for the rest of their frame.
 pub fn ControlFrameReader.pending(r: ControlFrameReader) -> u64 { r.rx.len() - r.at }
 
+/// Whether `next_payload` or `next_daemon` would hand out a frame, or fail on one, without more bytes.
+pub fn ControlFrameReader.ready(r: ControlFrameReader) -> bool {
+    if r.oversized is .Some(_) { return true }
+    let have = r.rx.len() - r.at
+    if have < 4 { return false }
+    let len: u64 = 0
+    for i in 0..4u64 { len = (len << 8) | r.rx.byte(r.at + i).to_u64() }
+    len > MAX_CONTROL_FRAME || have >= 4 + len
+}
+
 pub fn ControlFrameReader.feed(mut r: ControlFrameReader, bytes: [u8]) { r.rx.push_bytes(bytes) }
 
 /// The next whole payload, or none until more bytes arrive.

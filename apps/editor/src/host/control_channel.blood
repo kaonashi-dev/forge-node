@@ -214,6 +214,13 @@ pub fn ControlChannel.next(mut c: ControlChannel) -> Option<DaemonMessage> fails
 
 priv fn host_channel_closed(reason: str) -> ControlChannelError { ControlChannelError { reason: reason.clone() } }
 
+/// A whole frame already read and not yet handed out by `next`, or an end not yet reported: waiting
+/// on the socket would sleep on them, because they have left it.
+pub fn ControlChannel.holds(c: ControlChannel) -> bool { c.reader.ready() || c.ended }
+
+/// A channel to nobody, for the standalone editor: no descriptor to wait on and nothing to send.
+pub fn ControlChannel.detached() -> ControlChannel { ControlChannel {} }
+
 pub fn ControlChannel.close(move c: ControlChannel) needs { std.sys.Net } {
     let ControlChannel { fd, .. } = move c
     if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }

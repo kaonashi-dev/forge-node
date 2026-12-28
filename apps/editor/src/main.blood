@@ -1,5 +1,271 @@
 namespace editor
 
+/// Floor between two paints, or two published frames, while input keeps arriving: the 8 ms an
+/// attached terminal is held to, so a paste or a key repeat is one frame and not ten.
+const FRAME_NS: u64 = 8000000
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+        std.sys.Process.ignore_sigpipe()
+        let parsed: Result<CliCommand, str> = cli_parse(std.os.args())
+        match move parsed {
+            .Ok(.Help) => { let _ = try std.sys.Stdio.write_out(CLI_USAGE); 0 }
+            .Ok(.Version) => { let _ = try std.sys.Stdio.write_out("forge-editor $EDITOR_VERSION\n"); 0 }
+            .Ok(.Edit(options)) => {
+                let ran: Result<(), str> = editor_run(options)
+                match move ran {
+                    .Ok(_) => 0
+                    .Err(reason) => { std.sys.Stdio.eprintln("forge-editor: $reason"); 1 }
+                }
+            }
+            .Err(reason) => { std.sys.Stdio.eprintln("forge-editor: $reason\n\n$CLI_USAGE"); 2 }
+        }
+    }
+}
+
+priv fn editor_run(options: CliOptions) -> Result<(), str> needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    match options.control {
+        .None => editor_standalone(options)
+        .Some(socket) => {
+            let session = std.sys.Env.var("FORGE_SESSION_ID") ?? ""
+            try {
+                let (c, opened) = ControlChannel.connect(socket, session)?
+                let ran = if options.headless { editor_headless(mut c, opened, options) } else { editor_cells(mut c, opened, options) }
+                c.close()
+                ran
+            } catch {
+                ControlChannelError { reason } => .Err(reason)
+            }
+        }
+    }
+}
+
+priv fn editor_open_message(o: ControlOpened) -> DaemonMessage {
+    DaemonMessage.Open { request_id: o.request_id, buffer_id: o.buffer_id, path: o.path.clone(), text: o.text.clone(), revision: o.revision.clone(), line: o.line, read_only: o.read_only, autosave: o.autosave }
+}
+
+priv fn editor_send(mut c: ControlChannel, m: EditorMessage) -> Result<(), str> needs { std.sys.Net, std.os.Libc } {
+    let sent: Result<(), ControlChannelError> = try c.send(m)
+    match move sent { .Ok(_) => .Ok(()), .Err(e) => .Err(e.reason.clone()) }
+}
+
+priv fn editor_send_all(mut c: ControlChannel, messages: Vec<EditorMessage>) -> Result<(), str> needs { std.sys.Net, std.os.Libc } {
+    for m in messages {
+        let sent = editor_send(mut c, m)
+        if sent is .Err(reason) { return .Err(reason.clone()) }
+    }
+    .Ok(())
+}
+
+/// Write everything queued for the daemon before waiting again: a reply the daemon is blocked on
+/// must not sit in our buffer while we sleep.
+priv fn editor_settle(mut c: ControlChannel) -> Result<(), str> needs { std.sys.Net, std.os.Libc } {
+    if !c.owes() { return .Ok(()) }
+    let settled: Result<(), ControlChannelError> = try c.settle(std.perf.now_ns() + CONTROL_SETTLE_NS)
+    match move settled { .Ok(_) => .Ok(()), .Err(e) => .Err(e.reason.clone()) }
+}
+
+/// Read what the daemon sent and apply every whole message. `Err` ends the session: the channel
+/// closed, a frame was refused, or the daemon broke the protocol.
+priv fn editor_take_control(mut c: ControlChannel, mut p: Publisher, mut a: App) -> Result<bool, str> needs { std.sys.Net, std.os.Libc } {
+    let received: Result<(), ControlChannelError> = try c.receive()
+    if received is .Err(e) { return .Err("daemon control channel closed: ${e.reason}") }
+    let any = false
+    loop {
+        let next: Result<Option<DaemonMessage>, ControlChannelError> = try c.next()
+        let message = match move next {
+            .Ok(.Some(m)) => m
+            .Ok(.None) => return .Ok(any)
+            .Err(e) => return .Err("daemon control channel closed: ${e.reason}")
+        }
+        let answered: Result<Vec<EditorMessage>, str> = p.take_control(mut a, message, std.perf.now_ns())
+        let replies = match move answered {
+            .Ok(r) => r
+            .Err(reason) => return .Err(reason)
+        }
+        let sent = editor_send_all(mut c, replies)
+        if sent is .Err(reason) { return .Err(reason.clone()) }
+        any = true
+    }
+}
+
+/// The next instant the loop must wake on its own: the autosave pause, or the end of the paint floor
+/// when a paint is owed. Zero waits for input only.
+priv fn editor_deadline(a: App, owed: bool, painted: u64) -> u64 {
+    let floor = if owed { painted + FRAME_NS } else { 0 }
+    match a.autosave_deadline() {
+        .Some(at) => if floor == 0 || at < floor { at } else { floor }
+        .None => floor
+    }
+}
+
+priv fn editor_wait_error(e: HostError) -> Result<(), str> { .Err(e.reason.clone()) }
+
+priv fn editor_standalone(options: CliOptions) -> Result<(), str> needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let opened: Result<App, str> = app_open_file(options)
+    let a = match move opened {
+        .Ok(app) => app
+        .Err(reason) => return .Err(reason)
+    }
+    let c = ControlChannel.detached()
+    let p = Publisher.new(0)
+    let ran = editor_terminal(mut a, mut c, mut p, false)
+    c.close()
+    ran
+}
+
+priv fn editor_cells(mut c: ControlChannel, o: ControlOpened, options: CliOptions) -> Result<(), str> needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let built: Result<OpenedBuffer, str> = app_open_integrated(editor_open_message(o), false, options.line)
+    let ob = match move built {
+        .Ok(b) => b
+        .Err(reason) => return .Err(reason)
+    }
+    let OpenedBuffer { app, buffer_id, reply } = move ob
+    let a = move app
+    let sent = editor_send(mut c, reply)
+    if sent is .Err(reason) { return .Err(reason.clone()) }
+    let p = Publisher.new(buffer_id)
+    editor_terminal(mut a, mut c, mut p, true)
+}
+
+/// The painting loop: standalone when `integrated` is false (the app saves to disk itself), the
+/// cells surface when it is.
+priv fn editor_terminal(mut a: App, mut c: ControlChannel, mut p: Publisher, integrated: bool) -> Result<(), str> needs { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let screen_opened: Result<HostScreen, HostError> = try HostScreen.open()
+    let screen = match move screen_opened {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e.reason.clone())
+    }
+    defer { let _ = screen.close() }
+    let wait_opened: Result<HostWait, HostError> = try HostWait.open()
+    let w = match move wait_opened {
+        .Ok(x) => move x
+        .Err(e) => return .Err(e.reason.clone())
+    }
+    defer { w.close() }
+    let (columns, rows) = screen.size()
+    a.resize(columns, rows)
+    if integrated {
+        let first = p.state(mut a)
+        if first is .Some(m) {
+            let sent = editor_send(mut c, m.clone())
+            if sent is .Err(reason) { return .Err(reason.clone()) }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(65536)
+    render_draw(mut a, mut out)
+    if !screen.write(out.view_of()) { return .Ok(()) }
+    let painted: u64 = std.perf.now_ns()
+    let owed = false
+    loop {
+        // Bytes a settle read while writing have left the socket, so a wait would sleep on them.
+        let deadline = if integrated && c.holds() { std.perf.now_ns() } else { editor_deadline(a, owed, painted) }
+        let woke: Result<HostWake, HostError> = try screen.wait(w, c.raw_fd(), deadline)
+        if woke is .Err(e) { return .Err(e.reason.clone()) }
+        if integrated {
+            let taken = editor_take_control(mut c, mut p, mut a)
+            if taken is .Err(reason) { return .Err(reason.clone()) }
+        }
+        loop {
+            let .Some(event) = screen.next_input() else { break }
+            a.handle_event(event, std.perf.now_ns())
+        }
+        if screen.is_closed() { return .Ok(()) }
+        a.autosave_if_due(std.perf.now_ns())
+        if !integrated { a.save_to_disk() }
+        if a.should_quit() {
+            if integrated {
+                let _ = editor_send(mut c, control_closed())
+                let _ = editor_settle(mut c)
+            }
+            return .Ok(())
+        }
+        if integrated {
+            // The save goes out before the state, so the daemon's write and the `dirty` the GUI
+            // paints cannot arrive in the wrong order.
+            let sent = editor_send_all(mut c, a.take_requests())
+            if sent is .Err(reason) { return .Err(reason.clone()) }
+            let state = p.state(mut a)
+            if state is .Some(m) {
+                let sent_state = editor_send(mut c, m.clone())
+                if sent_state is .Err(reason) { return .Err(reason.clone()) }
+            }
+            let settled = editor_settle(mut c)
+            if settled is .Err(reason) { return .Err(reason.clone()) }
+        }
+        let now = std.perf.now_ns()
+        if now >= painted + FRAME_NS {
+            out.clear()
+            render_draw(mut a, mut out)
+            if !screen.write(out.view_of()) { return .Ok(()) }
+            painted = now
+            owed = false
+        } else {
+            owed = true
+        }
+    }
+}
+
+/// The headless surface: no terminal, no paint. The buffer travels as `ViewFrame`s and the one wait
+/// is the control socket and the autosave pause, so a session nobody types in costs nothing.
+priv fn editor_headless(mut c: ControlChannel, o: ControlOpened, options: CliOptions) -> Result<(), str> needs { std.sys.Host, terminal.TermWakeCtlSys, std.os.Libc } {
+    let built: Result<OpenedBuffer, str> = app_open_integrated(editor_open_message(o), true, options.line)
+    let ob = match move built {
+        .Ok(b) => b
+        .Err(reason) => return .Err(reason)
+    }
+    let OpenedBuffer { app, buffer_id, reply } = move ob
+    let a = move app
+    let sent = editor_send(mut c, reply)
+    if sent is .Err(reason) { return .Err(reason.clone()) }
+    let p = Publisher.new(buffer_id)
+    let wait_opened: Result<HostWait, HostError> = try HostWait.open()
+    let w = match move wait_opened {
+        .Ok(x) => move x
+        .Err(e) => return .Err(e.reason.clone())
+    }
+    defer { w.close() }
+    let published: u64 = 0
+    let owed = true
+    loop {
+        if a.should_quit() {
+            let _ = editor_send(mut c, control_closed())
+            let _ = editor_settle(mut c)
+            return .Ok(())
+        }
+        let requests = editor_send_all(mut c, a.take_requests())
+        if requests is .Err(reason) { return .Err(reason.clone()) }
+        if a.take_clipboard_escape() is .Some(escape) {
+            let _ = try host_write_stdout(std.bytes.of_str(escape).view_of())
+        }
+        let state = p.state(mut a)
+        if state is .Some(m) {
+            let sent_state = editor_send(mut c, m.clone())
+            if sent_state is .Err(reason) { return .Err(reason.clone()) }
+        }
+        let now = std.perf.now_ns()
+        if owed && now >= published + FRAME_NS {
+            let frame = p.frame(mut a)
+            if frame is .Some(m) {
+                let sent_frame = editor_send(mut c, m.clone())
+                if sent_frame is .Err(reason) { return .Err(reason.clone()) }
+            }
+            published = now
+            owed = false
+        }
+        let settled = editor_settle(mut c)
+        if settled is .Err(reason) { return .Err(reason.clone()) }
+        let deadline = if c.holds() { std.perf.now_ns() } else { editor_deadline(a, owed, published) }
+        let woke: Result<HostWake, HostError> = try w.control(c.raw_fd(), deadline)
+        if woke is .Err(e) { return .Err(e.reason.clone()) }
+        let taken = editor_take_control(mut c, mut p, mut a)
+        match move taken {
+            .Ok(any) => if any { owed = true }
+            .Err(reason) => return .Err(reason)
+        }
+        if a.autosave_deadline() is .Some(at) && std.perf.now_ns() >= at {
+            a.autosave_if_due(std.perf.now_ns())
+            owed = true
+        }
+    }
 }
