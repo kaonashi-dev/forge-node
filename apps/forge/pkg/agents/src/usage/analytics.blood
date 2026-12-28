@@ -1,0 +1,548 @@
+namespace agents.usage
+
+// Token analytics read from the transcripts the agent CLIs already write: Claude's
+// `message.usage`, deduped on `message.id`. Never merged with a provider's own usage reading.
+
+/// The horizon when the caller names none: what the page draws as a calendar.
+pub const DEFAULT_WINDOW_DAYS: u16 = 30
+/// The longest horizon accepted, so a stray request cannot become a scan of years of history.
+pub const MAX_WINDOW_DAYS: u16 = 365
+/// Transcripts read over every account together, most recently modified first.
+pub const ANALYTICS_SCAN_LIMIT: u64 = 500
+/// Larger than discovery's cap: a record whose tool call carries a whole file is still billed.
+pub const ANALYTICS_MAX_RECORD_BYTES: u64 = 8_388_608
+/// Directory entries one store's walk may visit.
+pub const ANALYTICS_MAX_ENTRIES: u64 = 20_000
+// Claude nests two levels (`<slug>/<session>/subagents`); deeper is not a store we know.
+const ANALYTICS_MAX_DEPTH: u64 = 4
+const NANOS_PER_DAY: i64 = 86_400_000_000_000
+const NANOS_PER_SEC: i64 = 1_000_000_000
+const RECORD_KEY_CHARS: u64 = 120
+
+/// Every supported provider's transcripts, aggregated over `window_days` (clamped into
+/// `1..=MAX_WINDOW_DAYS`, `0` meaning the default) and ordered by tokens descending. Each launch
+/// profile that moved a provider's config directory is read as its own account and summed in,
+/// with the per-account split in `ProviderAnalytics.accounts`.
+pub fn collect_analytics(window_days: u16, env: proto.ResolvedEnvironment, profiles: Vec<proto.AgentProfile>) -> proto.UsageAnalytics needs { std.sys.Fs, std.sys.Clock } {
+    let window = if window_days == 0 { DEFAULT_WINDOW_DAYS } else { std.num.min(window_days, MAX_WINDOW_DAYS) }
+    let now = std.time.wall_ns()
+    let cutoff = now - window.to_i64() * NANOS_PER_DAY
+
+    let files = claude_transcripts(env, profiles, cutoff)
+    let skipped = files.skipped
+    let scanned: u32 = 0
+    let totals = Totals.new(files.stores)
+    for item in files.paths {
+        totals.account = item.store
+        let scanned_file = scan_claude(item.path, cutoff, mut totals)
+        scanned += 1
+        if scanned_file.unread.any() { skipped += 1 }
+        if scanned_file.counted {
+            totals.sessions += 1
+            totals.accounts[item.store].sessions += 1
+        }
+    }
+    let daily = totals.daily.clone()
+    let providers: Vec<proto.ProviderAnalytics> = []
+    if totals.finish("claude") is .Some(analytics) { providers.push(analytics) }
+    providers.sort_by { a, b => b.tokens.total().cmp(a.tokens.total()) }
+
+    proto.UsageAnalytics {
+        providers
+        daily: daily_series(daily)
+        window_days: window
+        scanned
+        skipped
+        collected_at: proto.Timestamp.from_unix_nanos(now)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct DayTotals {
+    tokens: u64 = 0
+    cost_micros: u64 = 0
+}
+
+priv fn add_day(mut daily: Map<str, DayTotals>, date: str, tokens: u64, cost_micros: u64) {
+    let day = daily.lookup(date) ?? DayTotals {}
+    day.tokens += tokens
+    day.cost_micros += cost_micros
+    daily.insert(date.clone(), day)
+}
+
+priv fn daily_series(daily: Map<str, DayTotals>) -> Vec<proto.DailyUsage> {
+    let dates: Vec<str> = daily.keys()
+    dates.sort()
+    let out: Vec<proto.DailyUsage> = []
+    for date in dates {
+        let day = daily.lookup(date) ?? DayTotals {}
+        out.push(proto.DailyUsage { date: date.clone(), tokens: day.tokens, cost_micros: day.cost_micros })
+    }
+    out
+}
+
+priv struct AccountTotals {
+    profile_id: Option<proto.Id>
+    tokens: proto.TokenTotals = proto.TokenTotals {}
+    sessions: u32 = 0
+    turns: u32 = 0
+    cost_micros: u64 = 0
+    unpriced_turns: u32 = 0
+    worked_secs: u64 = 0
+    daily: Map<str, DayTotals> = Map.new()
+}
+
+priv fn AccountTotals.finish(a: AccountTotals) -> proto.AccountAnalytics {
+    proto.AccountAnalytics {
+        profile_id: a.profile_id
+        tokens: a.tokens
+        sessions: a.sessions
+        turns: a.turns
+        cost_micros: a.cost_micros
+        unpriced_turns: a.unpriced_turns
+        worked_secs: a.worked_secs
+        daily: daily_series(a.daily)
+    }
+}
+
+/// An instant read from a record: its text as written and its nanoseconds for ordering.
+priv struct Instant {
+    at: proto.Timestamp
+    ns: i64
+}
+
+priv struct Totals {
+    tokens: proto.TokenTotals = proto.TokenTotals {}
+    sessions: u32 = 0
+    turns: u32 = 0
+    cost_micros: u64 = 0
+    unpriced_turns: u32 = 0
+    /// Tokens per model, so the card can name the one that did the work.
+    per_model: Map<str, u64> = Map.new()
+    worked_secs: u64 = 0
+    first: Option<Instant> = .None
+    last: Option<Instant> = .None
+    /// `message.id`s already counted: a resumed session copies earlier records into its new
+    /// transcript, and without this every resumed conversation would be billed twice.
+    seen: Set<str> = Set.new()
+    daily: Map<str, DayTotals> = Map.new()
+    /// One per store, indexed like `Transcripts.stores`.
+    accounts: Vec<AccountTotals> = []
+    /// The account the transcript being read belongs to.
+    account: u64 = 0
+}
+
+priv fn Totals.new(stores: Vec<Store>) -> Totals {
+    let totals = Totals {}
+    for store in stores { totals.accounts.push(AccountTotals { profile_id: store.profile_id }) }
+    totals
+}
+
+priv fn Totals.turn(mut t: Totals, turn: Turn, at: Option<Instant>) {
+    let index = t.account
+    t.tokens.add(turn.tokens)
+    t.accounts[index].tokens.add(turn.tokens)
+    t.turns += 1
+    t.accounts[index].turns += 1
+    let price: Option<ModelPrice> = match turn.model {
+        .Some(model) => price_for(model)
+        .None => .None
+    }
+    let cost: u64 = match price {
+        .Some(p) => turn.cost_micros(p)
+        .None => 0
+    }
+    if price.is_some() {
+        t.cost_micros += cost
+        t.accounts[index].cost_micros += cost
+    } else {
+        t.unpriced_turns += 1
+        t.accounts[index].unpriced_turns += 1
+    }
+    if turn.model is .Some(model) {
+        let sum = t.per_model.lookup(model) ?? 0
+        t.per_model.insert(model.clone(), sum + turn.tokens.total())
+    }
+    let .Some(instant) = at else { return }
+    let replace_first = match t.first {
+        .Some(first) => instant.ns < first.ns
+        .None => true
+    }
+    if replace_first { t.first = .Some(Instant { at: instant.at.clone(), ns: instant.ns }) }
+    let replace_last = match t.last {
+        .Some(last) => instant.ns >= last.ns
+        .None => true
+    }
+    if replace_last { t.last = .Some(Instant { at: instant.at.clone(), ns: instant.ns }) }
+    let date = date_key(instant.ns)
+    let tokens = turn.tokens.total()
+    add_day(mut t.daily, date, tokens, cost)
+    add_day(mut t.accounts[index].daily, date, tokens, cost)
+}
+
+/// Add one transcript's first-to-last span to the worked clock.
+priv fn Totals.worked(mut t: Totals, span: Option<(i64, i64)>) {
+    let .Some(pair) = span else { return }
+    let secs = (pair.1 - pair.0) / NANOS_PER_SEC
+    let whole: u64 = if secs > 0 { secs.to_u64() } else { 0 }
+    t.worked_secs += whole
+    t.accounts[t.account].worked_secs += whole
+}
+
+priv fn Totals.is_new(mut t: Totals, key: str) -> bool { t.seen.insert(key.clone()) }
+
+priv fn Totals.finish(t: Totals, provider_id: str) -> Option<proto.ProviderAnalytics> {
+    if t.turns == 0 { return .None }
+    let top_model: Option<str> = .None
+    let top_tokens: u64 = 0
+    for model in t.per_model.keys_view() {
+        let tokens = t.per_model.lookup(model) ?? 0
+        let better = match top_model {
+            .Some(best) => tokens > top_tokens || (tokens == top_tokens && model < best)
+            .None => true
+        }
+        if better {
+            top_model = .Some(model.clone())
+            top_tokens = tokens
+        }
+    }
+    let accounts: Vec<proto.AccountAnalytics> = []
+    for account in t.accounts {
+        if account.turns > 0 { accounts.push(account.finish()) }
+    }
+    accounts.sort_by { a, b => b.tokens.total().cmp(a.tokens.total()) }
+    .Some(proto.ProviderAnalytics {
+        provider_id: provider_id.clone()
+        tokens: t.tokens
+        sessions: t.sessions
+        turns: t.turns
+        cost_micros: t.cost_micros
+        unpriced_turns: t.unpriced_turns
+        top_model
+        worked_secs: t.worked_secs
+        first_activity: instant_text(t.first)
+        last_activity: instant_text(t.last)
+        accounts
+        daily: daily_series(t.daily)
+    })
+}
+
+priv fn instant_text(i: Option<Instant>) -> Option<proto.Timestamp> {
+    match i {
+        .Some(instant) => .Some(instant.at.clone())
+        .None => .None
+    }
+}
+
+/// One billed turn, normalized across providers.
+priv struct Turn {
+    tokens: proto.TokenTotals = proto.TokenTotals {}
+    /// Cache writes at the five-minute TTL (1.25x) and the one-hour one (2x).
+    cache_write_5m: u64 = 0
+    cache_write_1h: u64 = 0
+    model: Option<str> = .None
+}
+
+priv fn Turn.cost_micros(t: Turn, price: ModelPrice) -> u64 {
+    // A cache write with no TTL named is priced at the cheaper one: over-charging an estimate is
+    // the worse error, and five minutes is the default.
+    let five_minute = if t.cache_write_5m + t.cache_write_1h == 0 { t.tokens.cache_write } else { t.cache_write_5m }
+    price.cost_micros(t.tokens.input, t.tokens.output, five_minute, t.cache_write_1h, t.tokens.cache_read)
+}
+
+/// What one transcript contributed.
+@derive(Copy)
+priv struct Scanned {
+    counted: bool
+    /// Records the scan could not read, so the transcript is reported skipped as well as scanned.
+    unread: agents.Unread
+}
+
+/// The fields a billed Claude turn is read from, read the way `Value::as_str` and `Value::get`
+/// read them: a mistyped field is absent, a repeated key keeps its last value, and a `message`
+/// that is not an object has no fields.
+pub struct ClaudeRecord {
+    pub kind: Option<str>
+    pub timestamp: Option<str>
+    pub message: Option<ClaudeMessage>
+}
+
+pub struct ClaudeMessage {
+    pub id: Option<str>
+    pub model: Option<str>
+    /// Present, `null` included, whenever the key is there.
+    pub usage: Option<std.json.Value>
+}
+
+/// One transcript line as a Claude record, or none for a line that is not a JSON object.
+pub fn read_claude_record(line: str) -> Option<ClaudeRecord> {
+    let value = std.json.Value.parse(line) ?? return .None
+    if !value.is_object() { return .None }
+    let message: Option<ClaudeMessage> = .None
+    if value.get_view("message") is .Some(m) && m.is_object() {
+        let usage: Option<std.json.Value> = match m.get_view("usage") {
+            .Some(u) => .Some(u.to_owned())
+            .None => .None
+        }
+        message = .Some(ClaudeMessage { id: agents.json_str(m, "id"), model: agents.json_str(m, "model"), usage })
+    }
+    .Some(ClaudeRecord { kind: agents.json_str(value, "type"), timestamp: agents.json_str(value, "timestamp"), message })
+}
+
+/// Read one Claude transcript into `totals`.
+priv fn scan_claude(path: str, cutoff: i64, mut totals: Totals) -> Scanned needs { std.sys.Fs } {
+    let counted = false
+    let span: Option<(i64, i64)> = .None
+    let read = try agents.for_each_record(path, ANALYTICS_MAX_RECORD_BYTES) { bytes =>
+        record_turn(path, bytes, cutoff, mut totals, mut counted, mut span)
+    }
+    let unread: agents.Unread = match read {
+        .Ok(u) => u
+        .Err(_) => return Scanned { counted: false, unread: agents.Unread {} }
+    }
+    totals.worked(span)
+    Scanned { counted, unread }
+}
+
+priv fn record_turn(path: str, bytes: [u8], cutoff: i64, mut totals: Totals, mut counted: bool, mut span: Option<(i64, i64)>) {
+    let line = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return }
+    // The cheap gate first: most lines are user turns and tool traffic.
+    if !line.contains("\"usage\"") { return }
+    let .Some(record) = read_claude_record(line) else { return }
+    if !(record.kind is .Some(kind) && kind == "assistant") { return }
+    let .Some(message) = record.message else { return }
+    let .Some(usage) = message.usage else { return }
+    let at: Option<Instant> = match record.timestamp {
+        .Some(raw) => parse_instant(raw)
+        .None => .None
+    }
+    // A resumed transcript carries records older than the window; only those inside it count.
+    if at is .Some(instant) && instant.ns < cutoff { return }
+    let id: str = match message.id {
+        .Some(id) => id.clone()
+        .None => "$path:${first_chars(line, RECORD_KEY_CHARS)}"
+    }
+    if !totals.is_new(id) { return }
+
+    let turn = Turn {
+        model: message.model.clone()
+        tokens: proto.TokenTotals {
+            input: number(usage, "input_tokens")
+            output: number(usage, "output_tokens")
+            cache_write: number(usage, "cache_creation_input_tokens")
+            cache_read: number(usage, "cache_read_input_tokens")
+            reasoning: match usage.get_view("output_tokens_details") {
+                .Some(details) => number(details, "thinking_tokens")
+                .None => 0
+            }
+        }
+    }
+    if usage.get_view("cache_creation") is .Some(creation) {
+        turn.cache_write_5m = number(creation, "ephemeral_5m_input_tokens")
+        turn.cache_write_1h = number(creation, "ephemeral_1h_input_tokens")
+    }
+    if turn.tokens.total() == 0 { return }
+    if at is .Some(instant) {
+        span = match span {
+            .Some(pair) => .Some((std.num.min(pair.0, instant.ns), std.num.max(pair.1, instant.ns)))
+            .None => .Some((instant.ns, instant.ns))
+        }
+    }
+    totals.turn(turn, at)
+    counted = true
+}
+
+priv fn parse_instant(raw: str) -> Option<Instant> {
+    let parsed = try std.time.parse_rfc3339(raw)
+    match parsed {
+        .Ok(ts) => .Some(Instant { at: proto.Timestamp { text: raw.clone() }, ns: ts.ns })
+        .Err(_) => .None
+    }
+}
+
+/// The first `n` characters of `text`, as `{:.n}` formats a string.
+priv fn first_chars(text: str, n: u64) -> str {
+    let count: u64 = 0
+    let end: u64 = 0
+    while count < n && end < text.len() {
+        end += std.text.decode_char(text, end).len
+        count += 1
+    }
+    let head: str = text[..end]
+    head
+}
+
+/// One directory a provider's transcripts live in, and whose account it is.
+pub struct Store {
+    pub root: str
+    pub profile_id: Option<proto.Id>
+}
+
+priv struct TranscriptPath {
+    path: str
+    store: u64
+}
+
+/// The transcripts one provider offers, each with the index of its store, and how many the
+/// caps left out.
+priv struct Transcripts {
+    stores: Vec<Store>
+    paths: Vec<TranscriptPath>
+    skipped: u32
+}
+
+@derive(Eq, Show)
+pub struct Candidate {
+    pub modified_ns: i64
+    pub path: str
+    pub store: u64
+}
+
+/// The newest `ANALYTICS_SCAN_LIMIT` transcripts seen so far, and how many were left out.
+pub struct TranscriptCandidates {
+    newest: Vec<Candidate> = []
+    pub skipped: u32 = 0
+    seen: u64 = 0
+}
+
+pub fn TranscriptCandidates.insert(mut c: TranscriptCandidates, modified_ns: i64, path: str, store: u64) {
+    c.seen += 1
+    if c.seen > ANALYTICS_SCAN_LIMIT { c.skipped += 1 }
+    c.newest.push(Candidate { modified_ns, path: path.clone(), store })
+    // Pruned in batches, so memory stays bounded by twice the limit.
+    if c.newest.len() >= 2 * ANALYTICS_SCAN_LIMIT { c.prune() }
+}
+
+priv fn TranscriptCandidates.prune(mut c: TranscriptCandidates) {
+    c.newest.sort_by { a, b => newest_first(a, b) }
+    c.newest.truncate(ANALYTICS_SCAN_LIMIT)
+}
+
+pub fn TranscriptCandidates.len(c: TranscriptCandidates) -> u64 { std.num.min(c.newest.len(), ANALYTICS_SCAN_LIMIT) }
+
+/// The kept candidates, newest first.
+pub fn TranscriptCandidates.finish(move c: TranscriptCandidates) -> Vec<Candidate> {
+    c.prune()
+    c.newest
+}
+
+priv fn newest_first(a: Candidate, b: Candidate) -> Ordering {
+    if a.modified_ns != b.modified_ns { return b.modified_ns.cmp(a.modified_ns) }
+    if a.path != b.path { return b.path.cmp(a.path) }
+    b.store.cmp(a.store)
+}
+
+/// `$CLAUDE_CONFIG_DIR/projects` and every profile's, falling back to `$HOME/.claude/projects`.
+priv fn claude_transcripts(env: proto.ResolvedEnvironment, profiles: Vec<proto.AgentProfile>, cutoff: i64) -> Transcripts needs { std.sys.Fs } {
+    let default: Option<str> = match env.get("CLAUDE_CONFIG_DIR") {
+        .Some(dir) => .Some(dir)
+        .None => match env.get("HOME") {
+            .Some(home) => .Some(std.path.join(home, ".claude"))
+            .None => .None
+        }
+    }
+    recent_transcripts(stores_for(default, "claude", profiles, env, "projects"), cutoff)
+}
+
+/// Every directory `provider`'s transcripts may live in, `leaf` appended: one per launch profile
+/// that moved it, then the account the environment points at. A directory named twice is read
+/// once, under the profile's name, so a profile pointing at the default account is not billed
+/// twice.
+pub fn stores_for(default: Option<str>, provider: str, profiles: Vec<proto.AgentProfile>, env: proto.ResolvedEnvironment, leaf: str) -> Vec<Store> needs { std.sys.Fs } {
+    let home = env.get("HOME")
+    let dirs: Vec<(str, Option<proto.Id>)> = []
+    for p in profiles {
+        let .Some(dir) = p.config_dir.clone() else { continue }
+        if p.provider_id != provider { continue }
+        let resolved: str = match home {
+            .Some(h) => proto.AgentProfile.resolve_config_dir(dir, h)
+            .None => dir
+        }
+        dirs.push((resolved, .Some(p.id)))
+    }
+    if default is .Some(dir) { dirs.push((dir.clone(), .None)) }
+    let seen: Set<str> = Set.new()
+    let stores: Vec<Store> = []
+    for pair in dirs {
+        let root = std.path.join(pair.0, leaf)
+        if seen.insert(canonical_key(root)) { stores.push(Store { root, profile_id: pair.1 }) }
+    }
+    stores
+}
+
+/// The canonical path when it exists, the path as given otherwise.
+priv fn canonical_key(path: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return path.clone() }
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+/// Every `.jsonl` under the stores touched since `cutoff`, newest first, capped over all of them
+/// together. A transcript last written before the window opened cannot hold a turn inside it.
+priv fn recent_transcripts(move stores: Vec<Store>, cutoff: i64) -> Transcripts needs { std.sys.Fs } {
+    let found = TranscriptCandidates {}
+    for i in 0..stores.len() {
+        let budget = WalkBudget { remaining: ANALYTICS_MAX_ENTRIES }
+        collect_jsonl(stores[i].root, i, 0, cutoff, mut budget, mut found)
+        if budget.exhausted { found.skipped += 1 }
+    }
+    let skipped = found.skipped
+    let paths: Vec<TranscriptPath> = []
+    for candidate in found.finish() { paths.push(TranscriptPath { path: candidate.path.clone(), store: candidate.store }) }
+    Transcripts { stores, paths, skipped }
+}
+
+/// The newest transcripts under `roots`, as a scan of those stores would read them.
+pub fn recent_transcript_paths(roots: Vec<str>, cutoff_ns: i64) -> (Vec<str>, u32) needs { std.sys.Fs } {
+    let stores: Vec<Store> = []
+    for root in roots { stores.push(Store { root: root.clone(), profile_id: .None }) }
+    let found = recent_transcripts(stores, cutoff_ns)
+    let paths: Vec<str> = []
+    for item in found.paths { paths.push(item.path.clone()) }
+    (paths, found.skipped)
+}
+
+/// Directory entries left to visit in one store.
+@derive(Copy)
+pub struct WalkBudget {
+    pub remaining: u64
+    pub exhausted: bool = false
+}
+
+/// Depth-bounded walk collecting `.jsonl` files modified at or after `cutoff`.
+pub fn collect_jsonl(dir: str, store: u64, depth: u64, cutoff: i64, mut budget: WalkBudget, mut found: TranscriptCandidates) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if budget.remaining == 0 {
+            budget.exhausted = true
+            return
+        }
+        budget.remaining -= 1
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            if depth < ANALYTICS_MAX_DEPTH { collect_jsonl(path, store, depth + 1, cutoff, mut budget, mut found) }
+            continue
+        }
+        if !has_jsonl_extension(entry.name) { continue }
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if st.modified.ns < cutoff { continue }
+        found.insert(st.modified.ns, path, store)
+    }
+}
+
+/// `Path::extension` is `jsonl`: a name that is only `.jsonl` is a dotfile with none.
+priv fn has_jsonl_extension(name: str) -> bool { name.ends_with(".jsonl") && name.len() > 6 }
+
+/// A non-negative integer field, zero when absent; a float is read rather than dropped.
+pub fn number(value: std.json.Value, key: str) -> u64 {
+    let .Some(field) = value.get_view(key) else { return 0 }
+    if field.as_u64() is .Some(n) { return n }
+    if field.as_f64() is .Some(f) { return std.f64.max(f, 0.0).to_u64() }
+    0
+}
+
+/// The UTC calendar day an instant falls in, as `YYYY-MM-DD`.
+pub fn date_key(ns: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns })
+    let day: str = text[..10].clone()
+    day
+}

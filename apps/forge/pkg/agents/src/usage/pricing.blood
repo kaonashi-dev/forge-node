@@ -1,0 +1,42 @@
+namespace agents.usage
+
+// Anthropic first-party list prices in micro-dollars per million tokens, as of 2026-06-24. A
+// cache read costs 0.1x the input rate, a five-minute write 1.25x and a one-hour write 2x.
+// Partner platforms bill differently and are not modelled: a transcript does not say which
+// platform served the turn. A model with no price here reports none, so the turn is counted as
+// unpriced rather than given an invented rate.
+
+@derive(Copy, Eq, Show)
+pub struct ModelPrice {
+    pub input: u64
+    pub output: u64
+}
+
+pub fn ModelPrice.from_usd(input_usd: u64, output_usd: u64) -> ModelPrice {
+    ModelPrice { input: input_usd * proto.MICROS_PER_USD, output: output_usd * proto.MICROS_PER_USD }
+}
+
+/// One turn's cost in micro-dollars; the one-hour cache write is split out because it is billed
+/// at 2x rather than 1.25x.
+pub fn ModelPrice.cost_micros(p: ModelPrice, input: u64, output: u64, cache_write_5m: u64, cache_write_1h: u64, cache_read: u64) -> u64 {
+    // Hundredths keep the 1.25x and 0.1x multipliers integral.
+    let hundredths = input * 100 + cache_write_5m * 125 + cache_write_1h * 200 + cache_read * 10
+    (hundredths * p.input) / (proto.MICROS_PER_USD * 100) + (output * p.output) / proto.MICROS_PER_USD
+}
+
+// First match wins, so more specific families come first.
+const PRICE_FAMILIES: [str; 6] = ["fable", "mythos", "opus", "sonnet-4-6", "sonnet", "haiku"]
+const PRICE_INPUT_USD: [u64; 6] = [10, 10, 5, 3, 2, 1]
+const PRICE_OUTPUT_USD: [u64; 6] = [50, 50, 25, 15, 10, 5]
+
+/// The price of a model id as the provider writes it, matched by family fragment: providers
+/// add and drop suffixes far more often than they change a family's tier. Only Anthropic models
+/// are priced; any other counts as unpriced rather than free.
+pub fn price_for(model: str) -> Option<ModelPrice> {
+    let lower = std.text.ascii_lower_str(model)
+    if !lower.starts_with("claude") { return .None }
+    for i in 0..PRICE_FAMILIES.len() {
+        if lower.contains(PRICE_FAMILIES[i]) { return .Some(ModelPrice.from_usd(PRICE_INPUT_USD[i], PRICE_OUTPUT_USD[i])) }
+    }
+    .None
+}

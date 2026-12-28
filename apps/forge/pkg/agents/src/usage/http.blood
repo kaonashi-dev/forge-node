@@ -1,0 +1,24 @@
+namespace agents.usage
+
+/// Usage JSON is a handful of numbers; a lying endpoint must not grow the daemon without bound.
+pub const MAX_USAGE_BODY: u64 = 1_048_576
+
+const CONNECT_MS: u64 = 3_000
+const READ_MS: u64 = 5_000
+
+/// The body of a GET on a 2xx, none on anything else: a non-2xx, a timeout, a transport error or
+/// a body past `cap`. Callers treat every none the same way, as no reading. Nothing here logs a
+/// header or a token.
+pub fn http_get(url: str, headers: Vec<(str, str)>, cap: u64) -> Option<Vec<u8>> needs { http.Client } {
+    let request = http.ClientRequest.get(url)
+    for header in headers {
+        request = (try request.with_header(header.0, header.1)).ok() ?? return .None
+    }
+    request = request
+        .with_timeout(http.ClientTimeout { connect_ms: CONNECT_MS, headers_ms: READ_MS, idle_ms: READ_MS, total_ms: CONNECT_MS + 2 * READ_MS })
+        .with_max_response_bytes(cap)
+    let response = (try http.Client.execute(request)).ok() ?? return .None
+    if response.status < 200 || response.status > 299 { return .None }
+    if response.body.len() > cap { return .None }
+    .Some(response.body.clone())
+}
