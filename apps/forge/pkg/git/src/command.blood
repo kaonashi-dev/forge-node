@@ -191,7 +191,7 @@ priv fn raw(c: Call) -> proc.Output needs { std.sys.Process, std.sys.Env } fails
     let spec = proc.Spec {
         program: "git"
         args
-        env: .Overlay(env)
+        env: proc.overlay(env)
         stdin: c.input.clone()
         timeout_ms: c.timeout_ms
         stdout_cap: c.limit

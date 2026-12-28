@@ -54,7 +54,7 @@ test "the working directory and an overlay environment reach the child" {
             program: "/bin/sh"
             args: ["-c", r#"printf '%s|%s|%s' "$FORGE_PROC_TEST" "$(pwd -P)" "${HOME:+home}""#]
             cwd: dir.path()
-            env: .Overlay([("FORGE_PROC_TEST", "over")])
+            env: overlay([("FORGE_PROC_TEST", "over")])
             timeout_ms: 5_000
         }
         let out = run(spec)?
@@ -148,4 +148,125 @@ test "a silent hang is killed at the budget" {
         assert out.timed_out && out.stdout.is_empty()
         assert std.perf.now_ns() - started < 5_000_000_000
     }
+}
+
+test "a cancel kills the group and says so" {
+    provide { std.sys.Host } {
+        let started = std.perf.now_ns()
+        let out = run_cancellable(sh("printf early; exec sleep 60", 20_000)) { => std.perf.now_ns() - started > 300_000_000 }?
+        assert out.cancelled && !out.timed_out
+        assert out.status == .Unknown
+        assert out.stdout_text() == "early"
+        assert std.perf.now_ns() - started < 5_000_000_000
+    }
+}
+
+test "a tail capture keeps the last bytes of each stream and runs to the exit" {
+    provide { std.sys.Host } {
+        let script = r"i=0; while [ $i -lt 3000 ]; do echo line-$i; echo err-$i >&2; i=$((i+1)); done; exit 4"
+        let spec = Spec { program: "/bin/sh", args: ["-c", script], timeout_ms: 20_000, stdout_cap: 64, stderr_cap: 32, overflow: .Tail }
+        let out = run(spec)?
+        assert out.truncated
+        assert out.code() == .Some(4)
+        assert out.stdout.len() == 64 && out.stdout_text().ends_with("line-2999\n")
+        assert out.stderr.len() == 32 && out.stderr_text().ends_with("err-2999\n")
+    }
+}
+
+test "a tail capture under its cap is whole" {
+    provide { std.sys.Host } {
+        let out = run(Spec { program: "/bin/sh", args: ["-c", "printf abc"], timeout_ms: 5_000, stdout_cap: 8, overflow: .Tail })?
+        assert !out.truncated && out.stdout_text() == "abc"
+    }
+}
+
+// Under `PipesClosed` the background sleep would hold stdout open until the budget.
+test "waiting for the leader ignores a descendant holding the pipes, then kills it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(dir.path(), "pid")
+        let started = std.perf.now_ns()
+        let spec = Spec {
+            program: "/bin/sh"
+            args: ["-c", "sleep 60 & printf '%s' $! > '$pidfile'; echo done; exit 2"]
+            timeout_ms: 20_000
+            until: .LeaderExits
+        }
+        let out = run(spec)?
+        assert out.code() == .Some(2)
+        assert out.stdout_text() == "done\n"
+        assert !out.timed_out
+        assert std.perf.now_ns() - started < 5_000_000_000
+        assert !still_running(std.sys.Fs.read_text(pidfile)?)
+    }
+}
+
+test "waiting for the leader still enforces the budget" {
+    provide { std.sys.Host } {
+        let started = std.perf.now_ns()
+        let out = run(Spec { program: "/bin/sh", args: ["-c", "exec sleep 60"], timeout_ms: 300, until: .LeaderExits })?
+        assert out.timed_out && out.status == .Unknown
+        assert std.perf.now_ns() - started < 5_000_000_000
+    }
+}
+
+test "a leader that ignores SIGTERM is killed at the budget without a wait past the grace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(dir.path(), "pid")
+        let started = std.perf.now_ns()
+        let out = run(sh("trap '' TERM; printf '%s' $$$$ > '$pidfile'; while :; do sleep 1; done", 300))?
+        assert out.timed_out
+        assert std.perf.now_ns() - started < 5_000_000_000
+        assert !still_running(std.sys.Fs.read_text(pidfile)?)
+    }
+}
+
+// SIGKILL is only deferred by an uninterruptible kernel wait, which an unprivileged test cannot
+// arrange, so the hand-off is driven on a live leader directly. The disowned leader stays a
+// zombie of the test process: the reap it is spared is the point.
+test "a leader abandoned after the grace has its group killed and the call does not wait" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(dir.path(), "pid")
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 60 & printf '%s' $! > '$pidfile'; exec sleep 60")
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(cmd, options)?
+        let leader = "${child.pid()}"
+        let spawned = std.perf.now_ns()
+        while !(std.sys.Fs.exists(pidfile) ?? false) && std.perf.now_ns() - spawned < 5_000_000_000 {
+            let _ = try child.wait_within(10_000_000)
+        }
+        let started = std.perf.now_ns()
+        abandon(move child)
+        assert std.perf.now_ns() - started < 3_000_000_000
+        assert !still_running(std.sys.Fs.read_text(pidfile)?)
+        assert !still_running(leader)
+    }
+}
+
+test "a script is run through the interpreter its first line names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = std.path.join(dir.path(), "s")
+        std.sys.write_text(program, "#!/bin/sh -e\necho x\n")?
+        let spec = via_interpreter(Spec { program: program.clone(), args: ["one"], timeout_ms: 5_000 })
+        assert spec.program == "/bin/sh"
+        assert spec.args == ["-e", program, "one"]
+        assert run(spec)?.stdout_text() == "x\n"
+        let missing = std.path.join(dir.path(), "absent")
+        let untouched = via_interpreter(Spec { program: missing.clone(), args: ["one"], timeout_ms: 5_000 })
+        assert untouched.program == missing && untouched.args == ["one"]
+    }
+}
+
+test "status text reads like an exit status" {
+    assert Output { status: .Code(3), stdout: [], stderr: [] }.status_text() == "exit status: 3"
+    assert Output { status: .Signal(9), stdout: [], stderr: [] }.status_text() == "signal: 9"
 }

@@ -127,7 +127,7 @@ test "branches, refs newest first, and the merge base" {
         let dated = proc.run(proc.Spec {
             program: "git"
             args: ["-C", p.clone(), "commit", "-qm", "later"]
-            env: .Overlay([("GIT_COMMITTER_DATE", "@4000000000 +0000")])
+            env: proc.overlay([("GIT_COMMITTER_DATE", "@4000000000 +0000")])
             timeout_ms: 10_000
         })?
         assert dated.success()
