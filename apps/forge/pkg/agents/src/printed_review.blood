@@ -1,0 +1,126 @@
+namespace agents
+
+// A structured review by a CLI that prints its answer instead of naming a transcript: the run
+// is wrapped so only a successful pipeline publishes `<id>.answer`, capped at its budget.
+
+const MAX_REVIEW_OUTPUT: u64 = 8_388_608
+
+pub fn review_output_path(dir: str, id: str) -> str { std.path.join(dir, "$id.answer") }
+
+priv fn review_attachments(review: proto.StructuredReview) -> Vec<str> {
+    let files: Vec<str> = [std.path.join(review.add_dir, "pack.md")]
+    if review.slice is .Some(slice) { files.push(slice.clone()) }
+    files
+}
+
+/// The prompt as the provider receives it. OpenCode gets the review files embedded with
+/// `--file`, so a path in the prompt would only invite a second, external read.
+pub fn prepare_review_prompt(provider: str, review: proto.StructuredReview, move prompt: str) -> Result<str, str> needs { std.sys.Fs } {
+    if provider != "opencode" { return .Ok(prompt) }
+    let out = prompt
+    for file in review_attachments(review) {
+        let name = file_name(file)
+        if name.is_empty() { return .Err("invalid OpenCode review attachment name") }
+        if !is_file(file) || !is_readable(file) { return .Err("OpenCode cannot read the review attachment $name") }
+        out = out.replace(file, "`$name` (attached)")
+    }
+    out.push("\n\nUse the review attachments included in this message. Do not open them on disk or search for them with tools.")
+    .Ok(out)
+}
+
+priv fn is_readable(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+const REVIEW_SCRIPT: str = "out=$$1\nlimit=$$2\nshift 2\numask 077\n\"$$@\" </dev/null | /usr/bin/head -c \"$$limit\" > \"$$out.partial\" && /bin/mv \"$$out.partial\" \"$$out\""
+
+pub fn printed_review_launch(descriptor: proto.AgentDescriptor, req: proto.LaunchAgentRequest, review: proto.StructuredReview, style: proto.StructuredReviewStyle, move spec: proto.SpawnSpec) -> proto.SpawnSpec fails { AgentError } {
+    let .Some(prompt) = req.initial_prompt.clone() else { fail .InvalidLaunchOptions("a review needs a prompt") }
+    let args: Vec<str> = []
+    if descriptor.id == "opencode" {
+        args.push("run")
+        for arg in spec.args { args.push(arg.clone()) }
+        for arg in ["--standalone", "--agent", "plan", "--format", "json"] { args.push(arg.clone()) }
+        for file in review_attachments(review) {
+            args.push(style.add_dir_flag.clone())
+            args.push(file.clone())
+        }
+    } else if descriptor.id == "cursor" {
+        for arg in spec.args { args.push(arg.clone()) }
+        for arg in ["--print", "--mode", "ask", "--output-format", "json"] { args.push(arg.clone()) }
+        args.push(style.add_dir_flag.clone())
+        args.push(review.add_dir.clone())
+    } else {
+        fail .ReviewUnsupported(descriptor.id.clone())
+    }
+    args.push("--")
+    args.push(prompt)
+    // The PTY keeps its process group and stderr; only a successful pipeline publishes.
+    let wrapped: Vec<str> = [
+        "-o"
+        "pipefail"
+        "-c"
+        REVIEW_SCRIPT
+        "forge-review"
+        review_output_path(review.add_dir, review.session_id)
+        "${MAX_REVIEW_OUTPUT + 1}"
+        spec.program.clone()
+    ]
+    for arg in args { wrapped.push(arg.clone()) }
+    proto.SpawnSpec { program: "/bin/bash", args: wrapped, cwd: spec.cwd, env: spec.env }
+}
+
+/// The assistant text a printed review left at `path`.
+pub fn printed_review_answer(provider: str, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_file(path) {
+        return .Err(review_partial_error(provider, path) ?? "$provider did not finish successfully; check its login and review options")
+    }
+    let bytes = capped_read(path, MAX_REVIEW_OUTPUT) catch { e => return .Err("cannot read $provider review: ${read_error_text(e)}") }
+    let stream = json_stream(bytes)
+    let text: str = ""
+    for event in stream.values {
+        if review_error(provider, event) is .Some(error) { return .Err(error) }
+        if provider == "opencode" && json_is(event, "type", "text") {
+            if json_str2(event, "part", "text") is .Some(message) { text.push(message) }
+        } else if provider == "cursor" && json_is(event, "type", "result") {
+            if json_str(event, "result") is .Some(message) { text.push(message) }
+        }
+    }
+    if stream.error is .Some(error) { return .Err("invalid $provider review output: $error") }
+    if text.is_empty() { return .Err("$provider returned no assistant text") }
+    .Ok(text)
+}
+
+pub fn read_error_text(e: std.sys.IoError) -> str {
+    if e.kind is .Invalid { "file over its budget" } else { e.kind.message() }
+}
+
+// OpenCode writes a JSON error before exiting nonzero; a partial is never an answer.
+priv fn review_partial_error(provider: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let partial = "$path.partial"
+    if !is_file(partial) { return .None }
+    let bytes = capped_read(partial, MAX_REVIEW_OUTPUT) catch { _ => return .None }
+    for event in json_stream(bytes).values {
+        if review_error(provider, event) is .Some(error) { return .Some(error) }
+    }
+    .None
+}
+
+// Provider messages and response bodies can carry secrets, so only known diagnoses persist.
+priv fn review_error(provider: str, event: std.json.Value) -> Option<str> {
+    if !json_is(event, "type", "error") && !json_true(event, "is_error") { return .None }
+    if provider == "opencode" {
+        if event.get_view("error") is .Some(error) {
+            if json_str(error, "message") is .Some(message) && message.contains("API key has expired") {
+                return .Some("The API key used by OpenCode has expired. Replace it or choose another reviewer.")
+            }
+            let status = if error.get_view("status") is .Some(s) { s.as_i64() ?? 0 } else { 0 }
+            if json_is(error, "type", "provider.auth") || status == 401 {
+                return .Some("OpenCode authentication failed. Check your credentials.")
+            }
+        }
+    }
+    .Some("$provider reported an error during review")
+}

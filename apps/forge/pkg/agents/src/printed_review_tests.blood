@@ -1,0 +1,70 @@
+namespace agents
+
+test "opencode checks the pack and specialist attachment before launch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let review = proto.StructuredReview { session_id: "review", add_dir: dir.path() }
+        let pack = std.path.join(dir.path(), "pack.md")
+        let slice = std.path.join(dir.path(), "slice-BrokenContract.md")
+        let missing = prepare_review_prompt("opencode", review, "Read $pack")
+        assert missing is .Err(e) && e.contains("pack.md")
+        testing.write_text(pack, "diff")?
+        match prepare_review_prompt("opencode", review, "Read $pack") {
+            .Ok(prompt) => assert prompt.contains("pack.md") && !prompt.contains(dir.path())
+            .Err(_) => assert false
+        }
+        review.slice = .Some(slice)
+        let without_slice = prepare_review_prompt("opencode", review, "Read $pack")
+        assert without_slice is .Err(e) && e.contains("slice-BrokenContract.md")
+    }
+}
+
+test "a failed process cannot publish assistant text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = review_output_path(dir.path(), "review")
+        testing.write_text(std.path.join(dir.path(), "review.answer.partial"), "{\"type\":\"text\",\"part\":{\"text\":\"not a successful answer\"}}")?
+        assert printed_review_answer("opencode", path).is_err()
+    }
+}
+
+test "a published answer joins the provider's own text events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = review_output_path(dir.path(), "r")
+        testing.write_text(path, "{\"type\":\"step\"}\n{\"type\":\"text\",\"part\":{\"text\":\"one \"}}\n{\"type\":\"text\",\"part\":{\"text\":\"two\"}}\n")?
+        assert printed_review_answer("opencode", path) == .Ok("one two")
+        testing.write_text(path, "{\"type\":\"result\",\"is_error\":true,\"result\":\"secret body\"}")?
+        assert printed_review_answer("cursor", path) == .Err("cursor reported an error during review")
+    }
+}
+
+test "a printed review runs under bash so only a whole answer is published" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "agent", testing.echo_script("cursor 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = proto.LaunchAgentRequest {
+            provider_id: "cursor"
+            cwd: dir.path()
+            extra_args: []
+            executable_override: .None
+            resume_session_id: .None
+            initial_prompt: .Some("look")
+            read_only: true
+            structured_review: .Some(proto.StructuredReview { session_id: "s1", add_dir: dir.path() })
+        }
+        let spec = build_launch(builtin("cursor") ?? builtins()[0].clone(), req, env)?
+        assert spec.program == "/bin/bash"
+        assert spec.args[4] == "forge-review"
+        assert spec.args[5] == review_output_path(dir.path(), "s1")
+        assert spec.args[6] == "8388609"
+        let tail: Vec<str> = []
+        for i in 8..spec.args.len() { tail.push(spec.args[i].clone()) }
+        assert tail == ["--print", "--mode", "ask", "--output-format", "json", "--add-dir", dir.path(), "--", "look"]
+    }
+}
