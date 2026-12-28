@@ -1,0 +1,256 @@
+namespace daemon
+
+pub fn ledger_launches(r: proto.Request) -> bool {
+    r is .StartAttempt { .. } | .RunTask { .. } | .ResumeRun { .. } | .CreateRun { controller: .Agent { .. }, .. }
+        | .DecideTask { decision: .Reject { retry: true, .. }, .. }
+}
+
+pub struct LedgerTree {
+    pub project: proto.Id
+    pub root: str
+    pub dir: str
+    pub branch: str
+    pub name: str
+    pub taken: Set<str>
+}
+
+pub struct NewTree {
+    pub project: proto.Id
+    pub branch: str
+    pub name: str
+    pub path: str
+    pub canonical: str
+}
+
+pub fn Core.ledger_tree(core: Core, project: proto.Id, branch: str, name: str) -> LedgerTree fails { proto.ProtocolError } {
+    let .Some(p) = core.projects.get_view(project) else { fail proto.ProtocolError.not_found("project") }
+    let .Some(root) = p.git_root else { fail proto.ProtocolError.new(.GitError, "project is not a git repo") }
+    let taken: Set<str> = Set.new()
+    for w in core.workspaces.values_view() {
+        if w.project_id == project && w.managed_by_app && last_segment(w.path) is .Some(slug) { let _ = taken.insert(slug) }
+    }
+    let dir = std.path.join(core.worktrees_root, project_dir_name(p.root_path, project))
+    LedgerTree { project, root: root.clone(), dir, branch: branch.clone(), name: name.clone(), taken }
+}
+
+pub fn LedgerTree.create(move t: LedgerTree, base: Option<str>) -> NewTree needs { std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } fails { proto.ProtocolError } {
+    let (path, canonical) = match create_worktree_on_disk(t.root, t.branch, base, .Some(t.name.clone()), t.dir, move t.taken) {
+        .Ok(pair) => pair
+        .Err(e) => fail e
+    }
+    NewTree { project: t.project, name: t.name, branch: t.branch, path, canonical }
+}
+
+pub fn Core.adopt_tree(mut core: Core, move tree: NewTree) -> proto.Id needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let id = match core.adopt_new_worktree(tree.project, tree.branch, .Some(tree.name), tree.path, tree.canonical) {
+        .Ok(i) => i
+        .Err(e) => fail e
+    }
+    core.start_provisioning(id, .Created, .None)
+    id
+}
+
+pub struct LedgerSpawn {
+    pub reply: Reply
+    pub key: Option<ReceiptKey>
+    pub action: SpawnAction
+}
+
+pub enum SpawnAction {
+    Create(proto.Run)
+    Resume(proto.Id)
+    Start(proto.Attempt)
+}
+
+pub fn Core.place_controller(mut core: Core, move run: proto.Run, controller: proto.ControllerSpec) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    if controller is .Agent { provider_id, profile_id } { return core.start_controller(run, provider_id, profile_id, false)? }
+    .Answer(core.insert_run(move run)?)
+}
+
+pub fn Core.start_controller(mut core: Core, run: proto.Run, provider: str, profile: Option<proto.Id>, resume: bool) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let .Some(workspace_id) = run.integration_workspace_id else { fail proto.ProtocolError.precondition_failed("an agent controller needs an integration workspace") }
+    let parent: Option<proto.Id> = .None
+    if !resume && run.parent_attempt_id is .Some(p) && core.ledger.attempts.get_view(p) is .Some(a) { parent = a.session_id }
+    let input = proto.ControllerPromptInput {
+        run_id: run.id, objective: run.objective.clone(), brief: run.brief.clone(), brief_version: run.brief_version
+        base: run.base.clone() ?? "HEAD", tasks: [], reports: [], questions: [], board_keys: [], resume, surface: core.tool_surface(provider, false)
+    }
+    if resume {
+        for t in core.ledger.run_tasks(run.id) {
+            input.tasks.push(.{ task_id: t.id, title: t.title.clone(), status: std.text.ascii_lower_str(task_status_name(t.status)), spec: t.spec.clone(), acceptance: t.acceptance.clone() })
+            if core.ledger.latest(t.id) is .Some(a) && a.report is .Some(r) {
+                input.reports.push(.{ task_id: t.id, title: t.title.clone(), outcome: "reported", summary: r.summary.clone() })
+            }
+        }
+        for m in move (core.db.questions_for_run(run.id) catch { e => fail db_err(e) }) {
+            if m.kind is .Some(.Question) {
+                let task = match m.task_id { .Some(id) => id.text(), .None => "run" }
+                input.questions.push((task, m.instructions ?? ""))
+            }
+        }
+        for entry in move core.board_entries(run.id)? { input.board_keys.push(entry.key) }
+        input.board_keys.sort()
+    }
+    let launch = AgentLaunch {
+        workspace_id, provider_id: provider.clone(), profile_id: profile, parent, role: .Orchestrator
+        initial_prompt: .Some(proto.compose_controller_prompt(input)), extra_env: [("FORGE_RUN_ID", run.id.text()), ("FORGECTL_JSON", "1")]
+    }
+    let session = match core.launch_agent(.None, move launch) { .Ok(s) => s, .Err(e) => fail e }
+    .Spawning { session, action: if resume { .Resume(run.id) } else { .Create(run.clone()) } }
+}
+
+pub struct Placement {
+    pub caller: Option<proto.Id>
+    pub task: proto.Id
+    pub provider: str
+    pub profile: Option<proto.Id>
+    pub hint: proto.Id
+    pub path: str
+    pub branch: Option<str>
+    pub tree: Option<LedgerTree>
+}
+
+pub struct Placed {
+    pub placement: Placement
+    pub base: Option<str>
+    pub created: Option<NewTree>
+}
+
+pub fn Core.check_start(core: Core, run: proto.Run, task: proto.Task, workspace: proto.Id) fails { proto.ProtocolError } {
+    if !run.status.is_open() { fail proto.ProtocolError.precondition_failed("run is not open") }
+    if !(task.status is .Ready | .Pending) { fail proto.ProtocolError.precondition_failed("task is ${task_status_name(task.status)}, not ready") }
+    for dep in task.after {
+        if core.ledger.tasks.get_view(dep) is .Some(t) && t.status.satisfies_dependency() { continue }
+        fail proto.ProtocolError.precondition_failed("dependencies are not accepted or integrated")
+    }
+    let active: u64 = 0
+    let writer = false
+    for a in core.ledger.attempts.values_view() {
+        if !a.is_live() { continue }
+        if core.ledger.in_run(a.task_id, run.id) { active += 1 }
+        if !a.read_only && a.workspace_id == .Some(workspace) { writer = true }
+    }
+    for pending in core.ledger.spawning.values_view() {
+        let .Start(a) = pending.action else { continue }
+        if a.task_id == task.id { fail proto.ProtocolError.conflict("task is already starting") }
+        if core.ledger.in_run(a.task_id, run.id) { active += 1 }
+        if !a.read_only && a.workspace_id == .Some(workspace) { writer = true }
+    }
+    enforce(proto.allow_start(active, task.attempts_used, task.mode, writer, core.config.ledger_limits()))?
+}
+
+pub fn Core.start_attempt(core: Core, caller: Option<proto.Id>, task: proto.Id, provider: str, profile: Option<proto.Id>, placement: proto.AttemptPlacement, branch: Option<str>) -> LedgerStep fails { proto.ProtocolError } {
+    let t = core.ledger.task(task)?
+    let run = core.ledger.control(caller, t.run_id)?
+    let checkout = run.integration_workspace_id
+    if placement is .Workspace(id) { checkout = .Some(id) }
+    if placement is .Same && caller is .Some(id) && core.sessions.get_view(id) is .Some(s) { checkout = .Some(s.workspace_id) }
+    let .Some(hint) = checkout else { fail proto.ProtocolError.precondition_failed(if placement is .Same { "no workspace for this attempt" } else { "run has no integration workspace" }) }
+    core.check_start(run, t, hint)?
+    let .Some(w) = core.workspaces.get_view(hint) else { fail proto.ProtocolError.not_found("workspace") }
+    let tree: Option<LedgerTree> = .None
+    if placement is .Worktree && !(t.mode is .ReadOnly) {
+        let slug = git.slugify(t.title)
+        if slug.is_empty() { slug = "task" }
+        let name = branch.clone() ?? "forge/task-$slug-${t.attempts_used + 1}"
+        tree = .Some(core.ledger_tree(run.project_id, name, git.slugify(name))?)
+    }
+    .Work(.Place(.{ caller, task, provider: provider.clone(), profile, hint, path: w.path.clone(), branch: branch.clone(), tree }))
+}
+
+pub fn place_attempt(move p: Placement) -> Placed needs { std.sys.Process, std.sys.Env, std.sys.Fs, Posix, std.os.Libc } fails { proto.ProtocolError } {
+    let base = git.head_commit(p.path)
+    let created: Option<NewTree> = .None
+    if move p.tree is .Some(tree) {
+        let added = tree.create(base)?
+        p.branch = .Some(added.branch.clone())
+        if base.is_none() { base = git.head_commit(added.path) }
+        created = .Some(added)
+    } else if (try git.current_branch(p.path)) is .Ok(.Some(b)) { p.branch = .Some(b) }
+    p.tree = .None
+    Placed { placement: p, base, created }
+}
+
+pub fn Core.spawn_worker(mut core: Core, move placed: Placed) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let p = move placed.placement
+    let workspace = match move placed.created { .Some(tree) => core.adopt_tree(move tree)?, .None => p.hint }
+    let t = core.ledger.task(p.task)?
+    let run = core.ledger.control(p.caller, t.run_id)?
+    core.check_start(run, t, workspace)?
+    let .Some(w) = core.workspaces.get_view(workspace) else { fail proto.ProtocolError.not_found("workspace") }
+    let read_only = t.mode is .ReadOnly
+    let n = t.attempts_used + 1
+    let id = new_id()
+    let attempts: Vec<proto.Attempt> = []
+    for a in core.ledger.attempts.values_view() { if t.after.contains(a.task_id) { attempts.push(a.clone()) } }
+    let previous: Option<str> = .None
+    if core.ledger.latest(t.id) is .Some(a) && a.report is .Some(r) { previous = .Some(r.summary.clone()) }
+    let prompt = proto.compose_worker_prompt(.{
+        run_id: run.id, task_id: t.id, attempt_n: n, title: t.title.clone(), objective: run.objective.clone()
+        spec: t.spec.clone(), acceptance: t.acceptance.clone(), brief: run.brief.clone(), brief_version: run.brief_version
+        workspace_path: w.path.clone(), branch: p.branch.clone() ?? "", base_short: placed.base.clone() ?? ""
+        dependencies: proto.accepted_dependency_summaries(t.after, core.ledger.run_tasks(run.id), attempts)
+        feedback: t.feedback.clone(), previous_report: previous, surface: core.tool_surface(p.provider, read_only)
+    })
+    let launch = AgentLaunch {
+        workspace_id: workspace, provider_id: p.provider.clone(), profile_id: p.profile, parent: run.controller_session_id
+        role: if read_only { .Reviewer } else { .Executor }, read_only, initial_prompt: .Some(prompt), extra_env: worker_env(run.id, t.id, id)
+    }
+    let session = match core.launch_agent(.None, move launch) { .Ok(s) => s, .Err(e) => fail e }
+    .Spawning { session, action: .Start(.{
+        id, task_id: t.id, n, session_id: .Some(session), workspace_id: .Some(workspace), branch: p.branch, base_commit: placed.base
+        provider_id: p.provider, profile_id: p.profile, read_only, phase: .Running, outcome: .None, lost_reason: .None
+        report: .None, integrated_commit: .None, created_at: proto.Timestamp.now(), settled_at: .None
+    }) }
+}
+
+pub fn worker_env(run: proto.Id, task: proto.Id, attempt: proto.Id) -> Vec<(str, str)> {
+    [("FORGE_RUN_ID", run.text()), ("FORGE_TASK_ID", task.text()), ("FORGE_ATTEMPT_ID", attempt.text()), ("FORGECTL_JSON", "1")]
+}
+
+pub fn Core.on_ledger_spawn(mut core: Core, session: proto.Id) needs { std.sys.Host, std.os.Libc, Posix } {
+    let .Some(p) = core.ledger.spawning.remove(session) else { return }
+    if p.key is .Some(k) { let _ = core.ledger.in_flight.remove(k) }
+    let result = try core.commit_launch(session, move p.action)
+    match result {
+        .Ok(response) => core.record_receipt(p.key, response)
+        .Err(_) => { let _ = core.kill_session(session) }
+    }
+    core.respond(p.reply, move result, true)
+}
+
+priv fn Core.commit_launch(mut core: Core, session_id: proto.Id, move action: SpawnAction) -> proto.Response needs { std.sys.Host } fails { proto.ProtocolError } {
+    let .Some(s) = core.sessions.get_view(session_id) else { fail proto.ProtocolError.not_found("session") }
+    if s.state is .Failed { reason } { fail proto.ProtocolError.new(.SpawnError, reason.clone()) }
+    let .Some(terminal_id) = s.terminal_id else { fail proto.ProtocolError.new(.SpawnError, "session left Starting during spawn") }
+    let workspace_id = s.workspace_id
+    match move action {
+        .Create(r) => {
+            r.controller_session_id = .Some(session_id)
+            core.insert_run(move r)?
+        }
+        .Resume(run_id) => {
+            let r = core.ledger.run(run_id)?
+            if !r.status.is_open() || core.controller_live(r.controller_session_id) { fail proto.ProtocolError.conflict("run is no longer resumable") }
+            r.status = .Active
+            r.controller_session_id = .Some(session_id)
+            r.updated_at = proto.Timestamp.now()
+            r.revision += 1
+            core.save_run(move r)?
+            .RunCreated { run_id, controller_session_id: .Some(session_id), integration_workspace_id: .Some(workspace_id) }
+        }
+        .Start(a) => {
+            let task = core.ledger.task(a.task_id)?
+            let run = core.ledger.run(task.run_id)?
+            core.check_start(run, task, workspace_id)?
+            task.attempts_used = a.n
+            revise(mut task, .Active)
+            core.db.insert_attempt(a) catch { e => fail db_err(e) }
+            let response = proto.Response.AttemptStarted { attempt_id: a.id, task_id: task.id, n: a.n, session_id, terminal_id, workspace_id, branch: a.branch.clone(), base_commit: a.base_commit.clone() }
+            core.ledger.attempts.insert(a.id, a.clone())
+            core.broadcast(.AttemptUpdated(a))
+            core.save_task(move task)?
+            response
+        }
+    }
+}

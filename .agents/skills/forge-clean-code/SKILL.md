@@ -49,7 +49,7 @@ Read `CONTEXT.md` and `docs/architecture.md`. Split work by **owned paths** (no 
 |-------|------|
 | Docs / AGENTS / agent-nav | `AGENTS.md`, `CONTEXT.md`, `README.md`, `docs/**`, `.agents/**`, crate `lib.rs` headers, `scripts/dev`, `Makefile`, `init.sh`, `.github/workflows/**` |
 | Daemon runtime | `crates/daemon/src/**`, `crates/terminal-core/**` |
-| Crate seams | `domain`, `protocol`, `client`, `git-service`, `fs-service`, `persistence`, `terminal-input` |
+| Crate seams | `domain`, `protocol`, `client`, `git-service`, `fs-service`, `persistence` |
 | Review, spec runs and definitions | `review`, `codebase-graph`, `diagram-gen`, `review-hypotheses`, `knowledge-base`, `runtime-sandbox`, `syntax-index`, `external-index`, `lsp-client`, `languages`, `agents`, `forge-ctl`, `editor-control`, `editor-conformance` |
 | Blood client and editor | `apps/blood/src/**`, `apps/blood/native/**`, `apps/blood/scripts/**`, `apps/editor/**` (no I/O in `update`/`draw`, the wire codec and `PROTOCOL_VERSION`, request identity, rows derived on change) |
 | Comments | module `//!` / file headers only — no repo-wide comment sweep |

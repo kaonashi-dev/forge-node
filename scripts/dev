@@ -8,8 +8,9 @@
 #                           # run the daemon's tests against a daemon binary (default: this
 #                           # tree's forge-daemon); --no-syntax expects syntax features refused
 #   scripts/dev check       # fmt-check + clippy + test the workspace, the
-#                           # OpenCode attention plugin (Bun), the Blood client and forge-editor
-#   scripts/dev check --root-only  # skip the Blood client and forge-editor
+#                           # OpenCode attention plugin (Bun), the Blood client, forge-editor
+#                           # and apps/forge
+#   scripts/dev check --root-only  # skip the Blood client, forge-editor and apps/forge
 #   scripts/dev dump        # unwired placeholder (forge-daemon dump --json)
 #   scripts/dev blood check # generated-table check + type-check + test the Blood client (apps/blood)
 #   scripts/dev blood build [--release] # build it into apps/blood/target
@@ -17,6 +18,9 @@
 #   scripts/dev editor check # generated-table check + type-check + test forge-editor (apps/editor)
 #   scripts/dev editor build [--target T] # build it into apps/editor/target/forge-editor ($EDITOR_OUT)
 #   scripts/dev editor conformance # build it, then run the black-box suite against that binary
+#   scripts/dev forge check  # generated-data checks + type-check + test the Blood daemon, forgectl
+#                            # and their packages (apps/forge)
+#   scripts/dev forge build  # build forge-daemon and forgectl into apps/forge/target
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -88,6 +92,7 @@ case "$cmd" in
       "$0" blood check
       "$0" editor check
       "$0" editor conformance
+      "$0" forge check
     fi
     ;;
   blood)
@@ -176,9 +181,36 @@ case "$cmd" in
       FORGE_EDITOR_BIN="$editor_out" cargo test -p editor-conformance --features binary
     fi
     ;;
+  forge)
+    # The Blood daemon, forgectl and their packages: one Blood workspace, pinned like the client.
+    PATH="$HOME/.blood/bin:$PATH"
+    command -v blood >/dev/null || {
+      echo "scripts/dev: install Blood first: https://github.com/anomalyco/blood" >&2
+      exit 1
+    }
+    (
+      cd apps/forge
+      case "${2:-check}" in
+        check)
+          bun scripts/generate.ts --check
+          bun pkg/files/scripts/generate.ts --check
+          blood check
+          blood test --all-reaching
+          ;;
+        build)
+          blood build daemon.main -o target/forge-daemon
+          blood build forgectl.main -o target/forgectl
+          ;;
+        *)
+          echo "usage: scripts/dev forge {check|build}" >&2
+          exit 2
+          ;;
+      esac
+    )
+    ;;
   *)
     echo "unknown command: $cmd" >&2
-    echo "usage: scripts/dev {daemon|check|dump|blood|editor}" >&2
+    echo "usage: scripts/dev {daemon|check|dump|blood|editor|forge}" >&2
     exit 2
     ;;
 esac

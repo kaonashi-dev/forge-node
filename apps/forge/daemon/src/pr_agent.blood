@@ -12,6 +12,7 @@ pub struct PrAgentAsk {
     pub provider_id: str
     pub profile_id: Option<proto.Id>
     pub draft: bool
+    pub report: Option<str> = .None
 }
 
 /// What the draft was written against: the branch, its commit, and every uncommitted change down
@@ -42,6 +43,7 @@ pub struct PrAgent {
     /// Set once the agent is being stopped: the draft it handed over, or why there is none.
     pub outcome: Option<Result<proto.PullRequestDraft, str>> = .None
     pub stopping: bool = false
+    pub criteria: Option<str> = .None
 }
 
 pub fn checkout_print(status: git.RepoStatus, diff: proto.WorkspaceDiff) -> CheckoutPrint {
@@ -103,7 +105,7 @@ pub fn publish_pr_draft(path: str, drafted: CheckoutPrint, pr: proto.PullRequest
 
 pub fn Core.open_pull_request_with_agent(mut core: Core, reply: Reply, kind: proto.ClientKind, move ask: PrAgentAsk) -> Answer needs { pty.PtySys, std.os.Libc } {
     if !core.agents_ready() {
-        let PrAgentAsk { workspace_id, provider_id, profile_id, draft } = move ask
+        let PrAgentAsk { workspace_id, provider_id, profile_id, draft, .. } = move ask
         core.defer_until_agents_ready(Deferred { reply, kind, request: .OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft } })
         return .Later
     }
@@ -123,6 +125,11 @@ pub fn Core.on_pr_agent_read(mut core: Core, reply: Reply, move ask: PrAgentAsk,
         }
     }
     let workspace_id = ask.workspace_id
+    let criteria: Option<str> = .None
+    if ask.report is .Some(report) {
+        prompt = "$prompt\n\nBase the pull request body on the following report; keep its criteria table as it is.\n\n$report"
+        criteria = proto.criteria_section(report)
+    }
     if !core.gitops.opening.insert(workspace_id) {
         core.respond(reply, .Ok(.Ack), true)
         return
@@ -140,7 +147,7 @@ pub fn Core.on_pr_agent_read(mut core: Core, reply: Reply, move ask: PrAgentAsk,
     let configured = core.config.int_at("pull_requests.timeout_secs")
     let timeout_secs = if configured == 0 { DEFAULT_AGENT_TIMEOUT_SECS } else { configured }
     let deadline = std.sys.Clock.now() + timeout_secs * 1_000_000_000
-    core.gitops.pr_agents.insert(session_id, PrAgent { workspace_id, path: path.clone(), draft: ask.draft, drafted: print, deadline, timeout_secs })
+    core.gitops.pr_agents.insert(session_id, PrAgent { workspace_id, path: path.clone(), draft: ask.draft, drafted: print, deadline, timeout_secs, criteria })
     core.timers.push(Timer { at: deadline, kind: .PrAgentDue })
 }
 
@@ -149,7 +156,11 @@ pub fn Core.on_pr_agent_read(mut core: Core, reply: Reply, move ask: PrAgentAsk,
 pub fn Core.hand_pr_draft_over(mut core: Core, session_id: proto.Id, draft: proto.PullRequestDraft) -> bool {
     let .Some(agent) = core.gitops.pr_agents.get_view(session_id) else { return false }
     let waiting = agent.outcome.is_none()
-    if waiting { let _ = core.gitops.pr_agents.modify(session_id) { a => a.outcome = .Some(.Ok(draft.clone())) } }
+    if waiting {
+        let pr = draft.clone()
+        if agent.criteria is .Some(table) && !pr.body.contains(table) { pr.body = "${pr.body.trim_end()}\n\n$table\n" }
+        let _ = core.gitops.pr_agents.modify(session_id) { a => a.outcome = .Some(.Ok(pr.clone())) }
+    }
     true
 }
 

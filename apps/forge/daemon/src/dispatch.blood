@@ -164,7 +164,7 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .SpecRound { spec_run_id, caller_session_id, findings } => core.spec_round(reply, kind, proto.Request.SpecRound { spec_run_id, caller_session_id, findings })
         .SpecGate { spec_run_id, caller_session_id, gate, decision } => core.spec_gate(reply, kind, proto.Request.SpecGate { spec_run_id, caller_session_id, gate, decision })
         .GetSpecRun { spec_run_id } => .Now(core.spec_run_detail(spec_run_id))
-        .ReportAttempt { caller_session_id, attempt_id, outcome, summary, verification, result_file, .. } => core.report_spec_attempt(reply, caller_session_id, attempt_id, outcome, summary, verification, result_file)
+        other if ledger_request(other) => core.orchestrate(reply, move other)
         .GetReviewConfig { workspace_id } => core.get_review_config(reply, workspace_id)
         .ListReviews { workspace_id, limit } => .Now(try core.list_reviews(workspace_id, limit))
         .GetReview { review_id } => .Now(try core.get_review(review_id))
@@ -185,10 +185,6 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .CancelReview { review_id } => .Now(try core.cancel_review(review_id))
         .StartFixLoop { review_id, max_iterations, provider, profile_id } => core.start_fix_loop(reply, kind, review_id, max_iterations, provider, profile_id)
         .CancelFixLoop { workspace_id } => .Now(core.cancel_fix_loop(workspace_id))
-        .ReportAgentActivity { session_id, state, question, .. } => {
-            core.agent_hook(session_id, if question { .Question } else { .Hook(state) })
-            .Now(.Ok(.Ack))
-        }
         other => .Now(.Err(not_available(request_name(other))))
     }
 }
@@ -210,7 +206,7 @@ pub fn Core.stats(core: Core) -> proto.DaemonStats needs { std.sys.Clock } {
 
 /// The full initial state. Subsystems this build does not carry contribute empty lists; nothing on
 /// this path runs a process or reads the network.
-pub fn Core.snapshot(mut core: Core) -> proto.Response needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+pub fn Core.snapshot(mut core: Core) -> proto.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let groups: Vec<proto.ProjectGroup> = []
     for g in core.project_groups.values_view() { groups.push(g.clone()) }
     let projects: Vec<proto.Project> = []
@@ -237,7 +233,7 @@ pub fn Core.snapshot(mut core: Core) -> proto.Response needs { std.sys.Fs, std.s
         app_state
         external_agents: []
         pull_requests: core.gitops.cache.snapshot()
-        runs: core.spec_ledger_views()
+        runs: core.run_views(.None, true) ?? []
         spec_runs: core.spec_run_list()
         usage: []
     }

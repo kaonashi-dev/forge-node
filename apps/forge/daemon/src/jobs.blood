@@ -46,6 +46,7 @@ pub linear enum Job {
     ProbePort { session_id: proto.Id, terminal_id: proto.Id, port: u16 }
     Agents { reply: Option<Reply>, op: AgentOp }
     Spec(SpecJob)
+    LedgerWork { reply: Reply, key: Option<ReceiptKey>, op: LedgerOp }
     ReviewConfig { reply: Reply, workspace: proto.Id, root: str, instructions: str, skills: Vec<str> }
     ReviewDiff { reply: Reply, workspace: proto.Id, root: str, base: str, head: str }
     ReviewChange { reply: Reply, workspace: proto.Id, root: str, change: ReviewChange }
@@ -92,6 +93,7 @@ pub linear enum Done {
     PortProbed { session_id: proto.Id, terminal_id: proto.Id, port: u16, answered: bool }
     Agents { reply: Option<Reply>, out: AgentOut }
     Spec(SpecDone)
+    LedgerResult { reply: Reply, key: Option<ReceiptKey>, result: LedgerResult }
     ReviewSettings { reply: Reply, workspace: proto.Id, settings: proto.ReviewSettings }
     ReviewChange { reply: Reply, workspace: proto.Id, change: ReviewChange, settings: review.AutoApprove }
     SandboxApproved { reply: Reply, workspace: proto.Id, hash: Result<str, proto.ProtocolError> }
@@ -286,6 +288,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
         .ProbePort { session_id, terminal_id, port } => .PortProbed { session_id, terminal_id, port, answered: port_answers(port) }
         .Agents { reply, op } => .Agents { reply, out: run_agent_op(move op, reaped) }
         .Spec(j) => .Spec(run_spec_job(move j))
+        .LedgerWork { reply, key, op } => .LedgerResult { reply, key, result: ledger_work(move op, log) }
         .ReviewConfig { reply, workspace, root, instructions, skills } => .ReviewSettings { reply, workspace, settings: review_settings(root, instructions, skills) }
         .ReviewDiff { reply, workspace, root, base, head } => .Answered { reply, body: read_review_diff(workspace, root, base, head), workspace_id: workspace, changed: [] }
         .ReviewChange { reply, workspace, root, change } => .ReviewChange { reply, workspace, change, settings: auto_settings(root) }
@@ -339,6 +342,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .ResolveWatch { .. } | .EditorDiagnostics { .. } => {}
         .SuggestActions { .. } | .PrepareTask { .. } | .ProbePort { .. } => {}
         .Spec(_) => {}
+        .LedgerWork { .. } => {}
         .ReviewConfig { .. } | .ReviewDiff { .. } | .ReviewChange { .. } | .ApproveSandbox { .. } | .Sandbox(_) | .TrustPacks { .. } => {}
         .Review(_) => {}
         .BuildReview { stop, .. } => std.sync.Shared.release_atomic(move stop)
@@ -358,6 +362,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } | .EditorDiagnostics { .. } => {}
         .TaskPrepared { .. } | .PortProbed { .. } => {}
         .Spec(_) => {}
+        .LedgerResult { .. } => {}
         .ReviewSettings { .. } | .ReviewChange { .. } | .SandboxApproved { .. } | .SandboxFinished(_) | .TrustReady { .. } => {}
         .Review(_) => {}
     }

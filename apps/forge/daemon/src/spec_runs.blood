@@ -22,7 +22,6 @@ pub struct SpecRunsState {
     pub coders: Map<proto.Id, proto.Id> = Map.new()
     /// Sessions to stop whose spawn had not answered when they were stopped.
     pub kill_pending: Set<proto.Id> = Set.new()
-    pub ledger: SpecLedger = SpecLedger {}
 }
 
 /// What a saved spec or doc changes on its run, held while a worker reads the checkout.
@@ -65,7 +64,6 @@ pub enum SpecJob {
     Place { reply: Reply, run_id: proto.Id, reopen_to: proto.SpecStage, create: Option<SpecPlacement>, workspace_id: Option<proto.Id>, path: str, checkout: bool }
     VerifyFacts { run_id: proto.Id, path: str }
     ReviewedPaths { reply: Reply, run_id: proto.Id, content: str, artifact_url: Option<str>, path: str, base: Option<str>, dirty: Vec<str> }
-    AttemptFacts { reply: Reply, attempt_id: proto.Id, caller: Option<proto.Id>, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, path: Option<str>, base: Option<str> }
 }
 
 pub enum SpecDone {
@@ -74,7 +72,6 @@ pub enum SpecDone {
     Placed { reply: Reply, run_id: proto.Id, reopen_to: proto.SpecStage, placed: Result<SpecPlaced, proto.ProtocolError> }
     VerifyFacts { run_id: proto.Id, branch: Option<str>, head: Option<str> }
     ReviewedPaths { reply: Reply, run_id: proto.Id, content: str, artifact_url: Option<str>, paths: Result<Vec<str>, proto.ProtocolError> }
-    AttemptFacts { reply: Reply, attempt_id: proto.Id, caller: Option<proto.Id>, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, head: Option<str>, dirty: bool, files: Vec<str> }
 }
 
 /// What a review of a spec run's checkout reads from the spec a person approved.
@@ -122,10 +119,6 @@ pub fn run_spec_job(move job: SpecJob) -> SpecDone needs { std.sys.Fs, std.sys.P
             }
             .ReviewedPaths { reply, run_id, content, artifact_url, paths }
         }
-        .AttemptFacts { reply, attempt_id, caller, outcome, summary, verification, path, base } => {
-            let (head, dirty, files) = attempt_git_facts(path, base)
-            .AttemptFacts { reply, attempt_id, caller, outcome, summary, verification, head, dirty, files }
-        }
     }
 }
 
@@ -154,7 +147,6 @@ pub fn Core.finish_spec(mut core: Core, move done: SpecDone) needs { std.sys.Hos
         .Placed { reply, run_id, reopen_to, placed } => core.on_spec_placed(reply, run_id, reopen_to, move placed)
         .VerifyFacts { run_id, branch, head } => core.on_verify_facts(run_id, branch, head)
         .ReviewedPaths { reply, run_id, content, artifact_url, paths } => core.on_reviewed_paths(reply, run_id, content, artifact_url, move paths)
-        .AttemptFacts { reply, attempt_id, caller, outcome, summary, verification, head, dirty, files } => core.on_attempt_facts(reply, attempt_id, caller, outcome, summary, verification, head, dirty, files)
     }
 }
 
@@ -273,7 +265,6 @@ pub fn Core.spec_forget_all(mut core: Core) needs { std.os.Libc } {
     core.spec.verifying.clear()
     core.spec.coders.clear()
     core.spec.kill_pending.clear()
-    core.spec.ledger = SpecLedger {}
     let _ = try std.os.remove_all(std.path.join(core.paths.home, SPEC_DIR))
 }
 
@@ -343,7 +334,7 @@ priv fn Core.spec_reopen(mut core: Core, id: proto.Id, stage: proto.SpecStage, e
     core.spec_put(run)
 }
 
-priv fn Core.spec_rounds_cap(core: Core) -> u32 { std.num.min(proto.MAX_ROUNDS, core.ledger_limits().max_attempts_per_task) }
+priv fn Core.spec_rounds_cap(core: Core) -> u32 { std.num.min(proto.MAX_ROUNDS, core.config.ledger_limits().max_attempts_per_task) }
 
 priv fn Core.spec_check_options(core: Core, options: proto.SpecOptions) -> Result<(), proto.ProtocolError> {
     let cap = core.spec_rounds_cap()
@@ -1068,6 +1059,7 @@ pub fn Core.spec_refuses_launch(core: Core, client: u64, request: proto.Request)
     let launcher: Option<proto.Id> = match request {
         .CreateAgentSession { parent, .. } => parent
         .StartAttempt { caller_session_id, .. } | .RunTask { caller_session_id, .. } => caller_session_id
+        .ResumeRun { caller_session_id, .. } | .DecideTask { caller_session_id, decision: .Reject { retry: true, .. }, .. } => caller_session_id
         .CreateRun { caller_session_id, controller: .Agent { .. }, .. } => caller_session_id
         .CreateChildSession { parent_session_id, kind: .Agent, .. } => .Some(parent_session_id)
         .StartReview { .. } | .TrustReviewPacks { .. } => .None
@@ -1281,7 +1273,12 @@ priv fn Core.spec_finish(mut core: Core, reply: Reply, run: proto.SpecRunView, m
         .OpenDraftPr => {
             if run.coder_workspace_id.is_none() { return .Now(.Err(proto.ProtocolError.precondition_failed("the coder has no workspace"))) }
             let .Some(report) = spec_read(core.spec_dir(run.id), "report.md", SPEC_REPORT_FILE_BYTES) else { return .Now(.Err(proto.ProtocolError.precondition_failed("the run has no report"))) }
-            if core.spec_open_draft_pull_request(run, report) is .Err(e) { return .Now(.Err(e)) }
+            let .Some(workspace_id) = run.coder_workspace_id else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+            let ask = PrAgentAsk { workspace_id, provider_id: run.planner.provider.clone(), profile_id: run.planner.profile, draft: true, report: .Some(report) }
+            let opening = core.open_pull_request_with_agent(reply, .Unknown, move ask)
+            if opening is .Now(.Err(_)) { return opening }
+            let _ = core.spec_mark_done(run.id, manual_checked)
+            return opening
         }
         .DiscardWorktree => {
             if run.options.placement is .Worktree { .. } && run.coder_workspace_id is .Some(ws) {
@@ -1295,12 +1292,6 @@ priv fn Core.spec_finish(mut core: Core, reply: Reply, run: proto.SpecRunView, m
         .Finish => {}
     }
     .Now(match core.spec_mark_done(run.id, manual_checked) { .Ok(_) => .Ok(.Ack), .Err(e) => .Err(e) })
-}
-
-/// G3's draft pull request: the background pull-request agent with the report as the base of its
-/// body, and the report's criteria table appended when the agent left it out.
-pub fn Core.spec_open_draft_pull_request(core: Core, run: proto.SpecRunView, report: str) -> Result<(), proto.ProtocolError> {
-    .Err(not_available("OpenPullRequestWithAgent"))
 }
 
 priv fn Core.spec_mark_done(mut core: Core, id: proto.Id, manual_checked: Vec<str>) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {

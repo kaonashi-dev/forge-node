@@ -1,7 +1,7 @@
 # Terminals, PTYs and the authoritative grid
 
 How a session's process becomes cells on screen. Crates involved:
-`terminal-core` (engine and PTY), `terminal-input` (pure input mapping),
+`terminal-core` (engine, PTY and paste encoding),
 `daemon` (`terminal.rs`, `registry.rs`, parts of `core.rs`), `client`
 (`CellGrid`), `domain::terminal` (wire types), and the
 GUI's own replica and key encoding in `apps/blood/src/terminal`.
@@ -38,10 +38,9 @@ ADRs: 005 (PTY owned by the daemon),
   that must be written back to the PTY (e.g. cursor-position reports).
 - `DeltaBuilder` — turns damage into `TerminalDelta { rows, patches,
   scrollback_len, scrollback_generation, scrolled_lines, cursor, modes }`.
-- `terminal-input` compiles the **pure** key/mouse/paste → byte mapping that
-  honors `TermModes` (application cursor keys, bracketed paste, SGR mouse…).
-  The daemon uses its paste encoding for the prompts it types into a session;
-  the GUI encodes keys itself, in xterm's form, in
+- `input::paste` wraps text for bracketed paste when `TermModes` asks for it;
+  the daemon uses it for the prompts it types into a session. The GUI encodes
+  keys and mouse itself, in xterm's form, in
   `apps/blood/src/terminal/keys.blood`.
 
 ### Cursor navigation in the desktop terminal
@@ -184,11 +183,7 @@ One dedicated OS thread per live PTY:
 
 Title changes (OSC 0/2) become `SessionUpdated` (the `terminal` title); BEL
 becomes `TerminalBell`; an OSC 52 store becomes `ClipboardStore` (a clipboard
-read is never answered). A bell is a *question*, so `client::Store` records
-the mark for every terminal — attached or not — and only
-`Store::answer_attention` spends it: an agent that asks while the user is
-reading it is still waiting once they look elsewhere, and attaching alone would
-have thrown that away. The GUI's **Needs you** list is built from
+read is never answered). The GUI's **Needs you** list is built from
 hook-reported `waiting` activity (`App.waiting` in
 `apps/blood/src/shell/sidebar.blood`), which Forge-injected adapters report for
 agents that do not; see [agents.md](./agents.md#attention-needs-you).

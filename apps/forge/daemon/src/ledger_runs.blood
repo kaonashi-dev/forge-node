@@ -1,0 +1,247 @@
+namespace daemon
+
+pub fn Ledger.run(l: Ledger, id: proto.Id) -> proto.Run fails { proto.ProtocolError } {
+    l.runs.get(id) catch { _ => fail proto.ProtocolError.not_found("run") }
+}
+
+pub fn Ledger.control(l: Ledger, caller: Option<proto.Id>, id: proto.Id) -> proto.Run fails { proto.ProtocolError } {
+    let r = l.run(id)?
+    enforce(proto.allow_controller(caller, r.controller_session_id))?
+    r
+}
+
+pub fn Ledger.run_tasks(l: Ledger, id: proto.Id) -> Vec<proto.Task> {
+    let tasks: Vec<proto.Task> = []
+    for t in l.tasks.values_view() { if t.run_id == id { tasks.push(t.clone()) } }
+    tasks.sort_by { a, b => a.created_at.text.cmp(b.created_at.text) }
+    tasks
+}
+
+pub fn Ledger.in_run(l: Ledger, task: proto.Id, run: proto.Id) -> bool {
+    if l.tasks.get_view(task) is .Some(t) { t.run_id == run } else { false }
+}
+
+pub fn Ledger.forget_project(mut l: Ledger, project: proto.Id) {
+    for id in l.runs.keys() {
+        if l.runs.get_view(id) is .Some(r) && r.project_id == project {
+            let _ = l.runs.remove(id)
+            let _ = l.conflicts.remove(id)
+        }
+    }
+    for id in l.tasks.keys() {
+        if l.tasks.get_view(id) is .Some(t) && !l.runs.contains(t.run_id) { let _ = l.tasks.remove(id) }
+    }
+    for id in l.attempts.keys() {
+        if l.attempts.get_view(id) is .Some(a) && !l.tasks.contains(a.task_id) { let _ = l.attempts.remove(id) }
+    }
+}
+
+pub fn Core.forget_run_workspace(mut core: Core, id: proto.Id) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<proto.DaemonEvent> = []
+    core.ledger.runs.for_each_mut { _, r =>
+        if r.integration_workspace_id == .Some(id) {
+            r.integration_workspace_id = .None
+            events.push(.RunUpdated(r.clone()))
+        }
+    }
+    core.ledger.attempts.for_each_mut { _, a =>
+        if a.workspace_id == .Some(id) {
+            a.workspace_id = .None
+            events.push(.AttemptUpdated(a.clone()))
+        }
+    }
+    for e in move events { core.broadcast(e) }
+}
+
+priv fn Ledger.check_parent(l: Ledger, id: proto.Id, limits: proto.OrchestrationLimits) fails { proto.ProtocolError } {
+    let .Some(a) = l.attempts.get_view(id) else { fail proto.ProtocolError.not_found("parent attempt") }
+    let .Some(t) = l.tasks.get_view(a.task_id) else { fail proto.ProtocolError.not_found("parent task") }
+    let .Some(r) = l.runs.get_view(t.run_id) else { fail proto.ProtocolError.not_found("parent run") }
+    let depth: u32 = 1
+    let parent = r.parent_attempt_id
+    while parent is .Some(p) {
+        depth += 1
+        if depth > 8 { break }
+        let .Some(attempt) = l.attempts.get_view(p) else { break }
+        let .Some(task) = l.tasks.get_view(attempt.task_id) else { break }
+        let .Some(run) = l.runs.get_view(task.run_id) else { break }
+        parent = run.parent_attempt_id
+    }
+    enforce(proto.allow_nested_run(depth, t.allow_subruns, limits))?
+}
+
+pub fn Core.create_run(mut core: Core, caller: Option<proto.Id>, project_id: proto.Id, objective: str, controller: proto.ControllerSpec, integration: proto.IntegrationPlacement, move base: Option<str>, parent_attempt_id: Option<proto.Id>) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let text = proto.clamp_text(objective, proto.MAX_OBJECTIVE_BYTES).0
+    if text.trim().is_empty() { fail proto.ProtocolError.invalid_request("objective is empty") }
+    let .Some(project) = core.projects.get_view(project_id) else { fail proto.ProtocolError.not_found("project") }
+    if parent_attempt_id is .Some(id) { core.ledger.check_parent(id, core.config.ledger_limits())? }
+    let now = proto.Timestamp.now()
+    let run = proto.Run {
+        id: new_id(), project_id, objective: text, brief: "", brief_version: 0
+        controller_session_id: match controller { .None => .None, .SelfSession => caller, .Agent { .. } => .None }
+        integration_workspace_id: .None, base, parent_attempt_id, status: .Active, revision: 1
+        created_at: now.clone(), updated_at: now, closed_at: .None
+    }
+    match integration {
+        .New => {
+            let slug = git.slugify(run.objective)
+            if slug.is_empty() { slug = "run" }
+            let tree = core.ledger_tree(project_id, "forge/run-$slug", slug)?
+            return .Work(.Checkout { run, controller: controller.clone(), tree })
+        }
+        .Current => {
+            if caller is .Some(id) && core.sessions.get_view(id) is .Some(s) { run.integration_workspace_id = .Some(s.workspace_id) }
+            if run.integration_workspace_id.is_none() {
+                for w in core.workspaces.values_view() {
+                    if w.project_id == project_id && !w.managed_by_app { run.integration_workspace_id = .Some(w.id); break }
+                }
+            }
+        }
+        .Workspace(id) => {
+            if !core.workspaces.contains(id) { fail proto.ProtocolError.not_found("workspace") }
+            run.integration_workspace_id = .Some(id)
+        }
+    }
+    core.place_controller(move run, controller)?
+}
+
+pub fn Core.insert_run(mut core: Core, move run: proto.Run) -> proto.Response needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
+    core.db.insert_run(run) catch { e => fail db_err(e) }
+    let response = proto.Response.RunCreated { run_id: run.id, controller_session_id: run.controller_session_id, integration_workspace_id: run.integration_workspace_id }
+    core.ledger.runs.insert(run.id, run.clone())
+    core.broadcast(.RunUpdated(run))
+    response
+}
+
+pub fn Core.save_run(mut core: Core, move r: proto.Run) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
+    core.db.update_run(r) catch { e => fail db_err(e) }
+    core.ledger.runs.insert(r.id, r.clone())
+    core.broadcast(.RunUpdated(r))
+}
+
+pub fn Core.update_brief(mut core: Core, caller: Option<proto.Id>, id: proto.Id, brief: str, version: u64) -> proto.Response needs { std.sys.Host } fails { proto.ProtocolError } {
+    let r = core.ledger.control(caller, id)?
+    if r.brief_version != version { fail version_conflict(r.brief_version) }
+    r.brief = proto.clamp_text(brief, proto.MAX_BRIEF_BYTES).0
+    r.brief_version += 1
+    r.revision += 1
+    r.updated_at = proto.Timestamp.now()
+    core.save_run(move r)?
+    .Ack
+}
+
+pub fn Core.resume_run(mut core: Core, caller: Option<proto.Id>, id: proto.Id, provider: str, profile: Option<proto.Id>) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let r = core.ledger.control(caller, id)?
+    if !r.status.is_open() || core.controller_live(r.controller_session_id) {
+        fail proto.ProtocolError.precondition_failed("only an interrupted run, or one whose controller has ended, can be resumed")
+    }
+    if r.integration_workspace_id.is_none() { fail proto.ProtocolError.precondition_failed("resume needs the integration workspace") }
+    for pending in core.ledger.spawning.values_view() {
+        if pending.action is .Resume(run) && run == id { fail proto.ProtocolError.conflict("run is already being resumed") }
+    }
+    core.start_controller(r, provider, profile, true)?
+}
+
+pub fn Core.controller_live(core: Core, id: Option<proto.Id>) -> bool {
+    if id is .Some(i) && core.sessions.get_view(i) is .Some(s) { !s.state.is_terminal() } else { false }
+}
+
+pub fn Core.run_views(mut core: Core, project: Option<proto.Id>, active: bool) -> Vec<proto.RunView> needs { std.sys.Fs, std.sys.Clock } fails { proto.ProtocolError } {
+    let ids: Vec<proto.Id> = []
+    for r in core.ledger.runs.values_view() {
+        if project is .Some(p) && p != r.project_id { continue }
+        if !active || r.status.is_open() { ids.push(r.id) }
+    }
+    let out: Vec<proto.RunView> = []
+    for id in ids { out.push(core.run_view(id)?) }
+    out
+}
+
+priv fn answered_ids(messages: [proto.ContextEnvelope]) -> Set<proto.Id> {
+    let ids: Set<proto.Id> = Set.new()
+    for m in messages { if m.kind is .Some(.Answer) && m.in_reply_to is .Some(id) { let _ = ids.insert(id) } }
+    ids
+}
+
+pub fn Core.run_view(mut core: Core, id: proto.Id) -> proto.RunView needs { std.sys.Fs, std.sys.Clock } fails { proto.ProtocolError } {
+    let run = core.ledger.run(id)?
+    let tasks = core.ledger.run_tasks(id)
+    let attempts: Vec<proto.Attempt> = []
+    let facts: Vec<proto.AttemptFact> = []
+    for a in core.ledger.attempts.values_view() {
+        if !core.ledger.in_run(a.task_id, id) { continue }
+        attempts.push(a.clone())
+        let fact = proto.AttemptFact { attempt: a.clone(), activity: .Unknown, activity_since: a.created_at.clone(), session_exited: true }
+        if a.session_id is .Some(sid) && core.sessions.get_view(sid) is .Some(s) {
+            fact.activity = s.activity.state
+            fact.activity_since = s.activity.since.clone()
+            fact.session_exited = s.state.is_terminal()
+        }
+        facts.push(fact)
+    }
+    let messages = core.db.questions_for_run(id) catch { e => fail db_err(e) }
+    let answered = answered_ids(messages)
+    let questions: Vec<proto.QuestionFact> = []
+    for m in messages {
+        if m.kind is .Some(.Question) {
+            questions.push(.{ id: m.id, task_id: m.task_id, text: m.instructions.clone() ?? "", answered: answered.contains(m.id) || m.acked_at.is_some() })
+        }
+    }
+    let attention = proto.attention(questions, facts, core.ledger.conflicts.contains(id), proto.Timestamp.now(), core.config.ledger_limits())
+    let board_keys: Vec<str> = []
+    for entry in move core.board_entries(id)? { board_keys.push(entry.key) }
+    board_keys.sort()
+    proto.RunView { run, tasks, attempts, attention, board_keys }
+}
+
+pub fn Core.board_entries(mut core: Core, id: proto.Id) -> Vec<proto.BoardEntry> needs { std.sys.Fs } fails { proto.ProtocolError } {
+    core.db.board_entries(id) catch { e => fail db_err(e) }
+}
+
+pub fn Core.list_board(mut core: Core, id: proto.Id, prefix: Option<str>) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    if !core.ledger.runs.contains(id) { fail proto.ProtocolError.not_found("run") }
+    let entries = core.board_entries(id)?
+    if prefix is .Some(p) { entries.retain { e => e.key.starts_with(p) } }
+    entries.sort_by { a, b => a.key.cmp(b.key) }
+    .RunStateList(entries)
+}
+
+pub fn Core.board_value(mut core: Core, id: proto.Id, key: str) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    for e in move core.board_entries(id)? { if e.key == key { return .RunStateValue(e) } }
+    fail proto.ProtocolError.not_found("board key")
+}
+
+pub fn Core.write_board(mut core: Core, caller: Option<proto.Id>, run_id: proto.Id, key: str, move value: Option<str>, expected: u64) -> proto.Response needs { std.sys.Host } fails { proto.ProtocolError } {
+    if !proto.valid_board_key(key) { fail proto.ProtocolError.invalid_request("board key must match [a-z0-9._/-]{1,128}") }
+    if value is .Some(raw) {
+        match proto.board_value(raw) {
+            .Err(.Oversize { len }) => fail proto.ProtocolError.invalid_request("board value is $len bytes")
+            .Err(.NotJson) => fail proto.ProtocolError.invalid_request("board value is not json")
+            .Ok(_) => {}
+        }
+    }
+    if !core.ledger.runs.contains(run_id) { fail proto.ProtocolError.not_found("run") }
+    let entries = core.board_entries(run_id)?
+    let current: Option<u64> = .None
+    for e in entries { if e.key == key { current = .Some(e.version); break } }
+    if current.is_none() && value.is_some() && proto.board_is_full(entries.len(), .AddsKey) { fail rail_error("max_board_keys", "run board is full") }
+    let next: u64 = match proto.compare_and_set(current, expected) {
+        .Mismatch { current: actual } => fail version_conflict(actual)
+        .Created => if value.is_none() { fail version_conflict(0) } else { 1 }
+        .Updated { next: n } => n
+    }
+    let version: u64 = if value.is_none() { 0 } else { next }
+    let response: proto.Response = match move value {
+        .None => {
+            core.db.delete_board(run_id.text(), key) catch { e => fail db_err(e) }
+            .Ack
+        }
+        .Some(value_json) => {
+            let entry = proto.BoardEntry { run_id, key: key.clone(), value_json, version, updated_by: caller, updated_at: proto.Timestamp.now() }
+            core.db.upsert_board_entry(entry) catch { e => fail db_err(e) }
+            .RunStateValue(entry)
+        }
+    }
+    core.broadcast(.RunStateChanged { run_id, key: key.clone(), version })
+    response
+}
