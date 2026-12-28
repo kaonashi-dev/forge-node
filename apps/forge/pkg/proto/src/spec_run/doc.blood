@@ -87,14 +87,6 @@ pub struct CheckedDoc {
 
 const DOC_EXAMPLES: str = "Examples"
 
-priv fn sc_doc_kind_str(kind: DocKind) -> str {
-    match kind {
-        .Spec => "spec"
-        .Adr => "adr"
-        .TechDoc => "tech_doc"
-    }
-}
-
 priv fn sc_doc_kind(v: std.json.Value) -> DocKind fails { SpecJsonError } {
     let name = sc_variant(v)?
     match name {
@@ -215,7 +207,7 @@ pub fn check_doc(kind: DocKind, text: str) -> Result<CheckedDoc, Vec<str>> {
         }
     }
     if block.kind != kind {
-        errors.push("the block's kind is ${sc_doc_kind_str(block.kind)}, but this run drafts ${sc_doc_kind_str(kind)}")
+        errors.push("the block's kind is ${block.kind.as_str()}, but this run drafts ${kind.as_str()}")
     }
     for e in move sc_readiness_errors(kind, block.readiness) { errors.push(e) }
     for e in move sc_option_errors(block) { errors.push(e) }

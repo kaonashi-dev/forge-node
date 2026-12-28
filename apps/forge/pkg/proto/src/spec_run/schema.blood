@@ -641,7 +641,6 @@ priv fn sc_evidence_complete(criterion: ReportCriterion) -> bool {
     false
 }
 
-priv fn sc_check_passed(c: CheckRecord) -> bool { c.exit_code == .Some(0) && !c.timed_out }
 
 /// Whether every check of `criterion` passed; false when it has none.
 priv fn sc_all_passed(checks: Vec<CheckRecord>, criterion: str) -> bool {
@@ -649,7 +648,7 @@ priv fn sc_all_passed(checks: Vec<CheckRecord>, criterion: str) -> bool {
     for c in checks {
         if c.criterion == criterion {
             any = true
-            if !sc_check_passed(c) { return false }
+            if !c.passed() { return false }
         }
     }
     any

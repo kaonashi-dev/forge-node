@@ -256,3 +256,13 @@ test "an artifact is read with the artifact tool not fetched" {
     assert !brief.contains("--effort")
     assert !brief.contains("--profile")
 }
+
+test "the block template is a valid block once filled in" {
+    let filled = SPEC_BLOCK.replace("bug | feature | change", "bug").replace("automatic | sequence | adversarial", "sequence")
+    let .Some(block) = spec_block(filled) else {
+        assert false
+        return
+    }
+    assert block.kind == .Bug
+    assert block.risks.len() == 2
+}

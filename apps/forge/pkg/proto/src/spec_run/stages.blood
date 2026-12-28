@@ -2,9 +2,6 @@ namespace proto
 
 // The prompts Forge hands each spec-run agent once the gate before it has passed.
 
-const SP_PLAN_SCHEMA: str = "forge.spec_plan/v1"
-const SP_REPORT_SCHEMA: str = "forge.spec_run/v1"
-
 /// What every stage prompt of one run shares.
 @derive(Eq, Show)
 pub struct StageContext {
@@ -113,7 +110,7 @@ pub fn plan_stage_prompt(ctx: StageContext, gate_action: Option<str>, route: Rou
 
         ${PLAN_BLOCK}
 
-        Save the plan with ${plan} (schema `${SP_PLAN_SCHEMA}`), then stop. The person approves the plan, asks for changes or rejects it in Forge; their text reaches you as a prompt.
+        Save the plan with ${plan} (schema `${PLAN_SCHEMA}`), then stop. The person approves the plan, asks for changes or rejects it in Forge; their text reaches you as a prompt.
 
         """
 }
@@ -286,7 +283,7 @@ pub fn review_stage_prompt(input: ReviewInput) -> str {
         It ends with this block, which Forge checks against the approved spec, the diff and this round's checks: a met needs a check of this round that passed.
 
         ```json
-        {"schema": "${SP_REPORT_SCHEMA}",
+        {"schema": "${REPORT_SCHEMA}",
          "criteria": [{"id": "AC-1", "state": "met", "paths": ["src/x.rs:12"],
                         "evidence": {"command": "cargo test -p x name -- --exact", "exit_code": 0, "excerpt": "1 passed"}},
                        {"id": "AC-2", "state": "not_verified", "reason": "why, and the manual check"}],
@@ -295,14 +292,6 @@ pub fn review_stage_prompt(input: ReviewInput) -> str {
         ```
         ${publish}
         """
-}
-
-/// One command Forge runs after a coder report.
-@derive(Eq, Show)
-pub struct PlannedCheck {
-    pub criterion: str
-    pub command: str
-    pub timeout_secs: Option<u64>
 }
 
 @derive(Eq, Show)
