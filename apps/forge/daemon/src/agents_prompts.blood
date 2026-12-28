@@ -52,6 +52,17 @@ pub fn clean_command(command: str) -> Result<str, proto.ProtocolError> {
 
 pub fn hook_idle(s: proto.Session) -> bool { s.activity.state is .Idle && s.activity.evidence == .Some(proto.ActivityEvidence.Hook) }
 
+pub fn Core.agent_hook(mut core: Core, id: proto.Id, trigger: proto.ActivityTrigger) needs { std.sys.Host, std.os.Libc } {
+    let .Some(s) = core.sessions.get_view(id) else { return }
+    let before = s.activity.state
+    let next = proto.apply_activity(s.activity, trigger, proto.Timestamp.now())
+    let state = next.state
+    let _ = core.sessions.modify(id) { session => session.activity = next.clone() }
+    if before == state { return }
+    if core.sessions.get_cloned(id) is .Some(updated) { core.broadcast(.SessionUpdated(updated)) }
+    if state is .Idle { core.deliver_pending_prompt(id) }
+}
+
 priv fn delivery(context: proto.Id, delivered: bool, submitted: bool) -> proto.Response {
     .PromptDelivery { context_id: context, delivered, queued: !delivered, submitted }
 }
