@@ -18,6 +18,14 @@ pub struct Args {
     pub acts: Vec<str> = []
     /// Never start a daemon, only connect to one.
     pub no_daemon: bool = false
+    /// Instead of `$FORGE_SOCKET` and the default.
+    pub socket: str = ""
+    /// The daemon to start, before `$FORGE_DAEMON_BIN`.
+    pub daemon_bin: str = ""
+    /// A file to open once connected: inside a checkout here, or relative to the one on screen.
+    pub open: str = ""
+    /// The option whose value is missing.
+    pub bare: Option<str> = .None
     pub help: bool = false
     /// The first option nobody reads.
     pub unknown: Option<str> = .None
@@ -28,6 +36,11 @@ const USAGE: str = "usage: forge-blood [options]
   --light                 use the light theme
   --width N, --height N   open at this size instead of the whole screen
   --no-daemon             connect to a running daemon, never start one
+  --socket PATH           the daemon's socket, instead of $$FORGE_SOCKET or the default
+  --daemon-bin PATH       the daemon to start when none answers, instead of $$FORGE_DAEMON_BIN
+  --open PATH             open a file once connected
+  --spawn-daemon, --daemon, --live, --no-reconnect
+                          accepted as forge-ui takes them; this client already does what they ask
   --fixture FILE          show a saved snapshot, with no daemon
   --bench KIND            measure stream, log, echo, switch, type or enter (with --headless-render)
   --bench-frames N        frames to measure
@@ -48,12 +61,25 @@ pub fn parse_args(words: Vec<str>) -> Args {
     let i: u64 = 0
     while i < words.len() {
         let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        let wants = words[i] == "--socket" || words[i] == "--daemon-bin" || words[i] == "--open"
+        if wants && (next.is_empty() || next.starts_with("--")) {
+            if a.bare is .None { a.bare = .Some(words[i].clone()) }
+            i += 1
+            continue
+        }
         match words[i] {
             "--fixture" => { a.fixture = move next; i += 1 }
             "--act" => { a.acts.push(move next); i += 1 }
             "--settle" => { a.settle_ms = (try next.parse_u64()).ok() ?? 0; i += 1 }
             "--light" => a.light = true
             "--no-daemon" => a.no_daemon = true
+            "--spawn-daemon" => a.no_daemon = false
+            "--daemon" | "--live" => a.fixture = ""
+            // forge-ui's fixture drops its connection on a timer unless told not to; this one never does.
+            "--no-reconnect" => ()
+            "--socket" => { a.socket = move next; a.fixture = ""; i += 1 }
+            "--daemon-bin" => { a.daemon_bin = move next; i += 1 }
+            "--open" => { a.open = move next; a.fixture = ""; i += 1 }
             "--width" => { a.width = points(next, WIN_W); a.sized = true; i += 1 }
             "--height" => { a.height = points(next, WIN_H); a.sized = true; i += 1 }
             "--bench" => { a.bench = move next; i += 1 }
@@ -203,10 +229,12 @@ priv fn run(args: Args) -> u8 needs { ui.WindowHost, std.sys.Host, ui.desktop.Ho
     if args.light { s.theme = default_theme(false) }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    s.socket = socket_path()
+    s.socket = if args.socket.is_empty() { socket_path() } else { args.socket.clone() }
+    s.daemon_bin = args.daemon_bin.clone()
+    s.opening = args.open.clone()
     let wire = Wire.new(s.socket)
     // A render or a measurement must not leave a daemon behind.
-    if !args.no_daemon && args.settle_ms == 0 && args.bench.is_empty() { wire.may_start(daemon_program()) }
+    if !args.no_daemon && args.settle_ms == 0 && args.bench.is_empty() { wire.may_start(daemon_program(s.daemon_bin)) }
     let measured = false
     let bar = ""
     let composes = false
@@ -282,6 +310,7 @@ pub fn main() -> u8 {
         let args = parse_args(std.os.args())
         if args.help { let _ = try std.sys.Stdio.write_out(USAGE); return 0 }
         if args.unknown is .Some(word) { std.sys.Stdio.eprintln("forge-blood: unknown option $word\n\n$USAGE"); return 2 }
+        if args.bare is .Some(word) { std.sys.Stdio.eprintln("forge-blood: $word needs a path\n\n$USAGE"); return 2 }
         provide { ui.desktop.Host.Live } { run(args) }
     }
 }

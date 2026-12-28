@@ -115,6 +115,10 @@ pub struct App {
     pub hold: Hold = .None
     pub daemon_version: str = ""
     pub socket: str = ""
+    /// `--daemon-bin`, which starts and restarts the daemon before `$FORGE_DAEMON_BIN`.
+    pub daemon_bin: str = ""
+    /// `--open`, until the first snapshot says which checkout holds it.
+    pub opening: str = ""
     pub outbox: Vec<Req> = []
     pub errands: Vec<Errand> = []
     /// Sessions to close as soon as they have ended.
@@ -196,7 +200,7 @@ pub fn App.send(mut s: App, move req: Req) { s.outbox.push(move req) }
 pub fn App.link_lost(mut s: App, why: str) {
     s.link = .Down
     s.link_error = why.clone()
-    s.outbox.clear()
+    s.reject_unsent()
     s.closing.clear()
     s.split.asked = Id.none()
     s.term.id = Id.none()
@@ -477,6 +481,7 @@ pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: 
             s.spec_reconnected()
             if d.get(body, "pull_requests") is .Some(state) { s.work_pulls_arrived(d, state) }
             s.settle()
+            s.open_launch_file()
             let _ = s.show_wanted()
             s.wanted = Id.none()
             s.close_stale_menu()
@@ -531,7 +536,11 @@ priv fn App.close_stale_menu(mut s: App) {
     if s.menu is .Some(m) && s.menu_entries(m.of).is_empty() { s.menu = .None }
 }
 
-pub fn App.on_failure(mut s: App, move req: Req, message: str) {
+pub fn App.on_failure(mut s: App, move req: Req, message: str) { s.fail(move req, message, true) }
+
+/// Runs `req`'s failure path. `loud` adds the toast a refusal gets; a request that never reached
+/// the daemon, or whose answer was lost with the connection, is said once for all of them instead.
+pub fn App.fail(mut s: App, move req: Req, message: str, loud: bool) {
     s.answered(req)
     if req is .MergeContext { .. } | .MergePull(_) { s.merge_failed(req, message) }
     if req is .MergeContext { .. } || s.ask_failed(req, message) || s.projects_failed(req, message) || s.review_failed(req, message) || s.spec_failed(req, message) { return }
@@ -544,7 +553,7 @@ pub fn App.on_failure(mut s: App, move req: Req, message: str) {
         _ => ()
     }
     if req is .Stopped { .. } | .ContinueStopped { .. } | .MarkResolved { .. } | .Since { .. } { s.git_failed(move req, message); return }
-    s.notify(message, true)
+    if loud { s.notify(message, true) }
     match req {
         .ListDirectory { .. } | .ReadFile { .. } | .WriteFile { .. } => s.files_failed(move req, message)
         .Diff { .. } | .Commit { .. } | .DraftCommit { .. } | .Compare { .. } | .FetchRemote { .. } | .OpenPr { .. } => s.git_failed(move req, message)

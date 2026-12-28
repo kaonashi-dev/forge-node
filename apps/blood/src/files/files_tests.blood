@@ -227,3 +227,22 @@ test "stepping through open files wraps and stays in the checkout" {
     does(mut s, .StepFile(true))
     assert s.files.path == "c.rs" && s.workspace == (Id { hi: 3, lo: 3 })
 }
+
+test "--open finds the deepest checkout holding the file, or reads a relative path in the one on screen" {
+    let s = App.new()
+    let nested = Id { hi: 1, lo: 2 }
+    s.store.workspaces.push(Workspace { id: FILES_HOME, project: FILES_HOME, path: "/w/app" })
+    s.store.workspaces.push(Workspace { id: nested, project: FILES_HOME, path: "/w/app/.trees/fix" })
+    assert s.store.holder_of("/w/app/.trees/fix/src/a.rs") == .Some((nested, "src/a.rs"))
+    assert s.store.holder_of("/w/app/README.md") == .Some((FILES_HOME, "README.md"))
+    assert s.store.holder_of("/w/application/x") is .None
+    s.opening = "/w/app/.trees/fix/src/a.rs"
+    s.open_launch_file()
+    assert s.workspace == nested && s.center == .File && s.files.path == "src/a.rs" && s.opening.is_empty()
+    s.opening = "./docs/b.md"
+    s.open_launch_file()
+    assert s.workspace == nested && s.files.path == "docs/b.md"
+    s.opening = "/elsewhere/c.txt"
+    s.open_launch_file()
+    assert s.files.path == "docs/b.md" && s.notices.len() == 1
+}

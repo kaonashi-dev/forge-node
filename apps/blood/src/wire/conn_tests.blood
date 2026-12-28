@@ -22,3 +22,18 @@ test "a frame larger than the socket takes is owed until the daemon has read all
         assert !c.owes() && got.len() == 100_004
     }
 }
+
+test "the socket is FORGE_SOCKET, else under TMPDIR, else under /tmp for the user" {
+    assert resolve_socket(SocketQuery { forge_socket: "/x/d.sock", tmpdir: "/var/t", uid: 501 }) == "/x/d.sock"
+    assert resolve_socket(SocketQuery { tmpdir: "/var/folders/ab/T/", uid: 501 }) == "/var/folders/ab/T/forge/daemon.sock"
+    assert resolve_socket(SocketQuery { uid: 501 }) == "/tmp/forge-501/daemon.sock"
+}
+
+test "a TMPDIR too long for a socket address falls back to /tmp" {
+    let long = "/var/${"t".repeat(80)}"
+    assert resolve_socket(SocketQuery { tmpdir: long, uid: 7 }) == "/tmp/forge-7/daemon.sock"
+    let edge = "/${"t".repeat(80)}"
+    let joined = std.path.join(edge, "forge/daemon.sock")
+    assert joined.len() == 99
+    assert resolve_socket(SocketQuery { tmpdir: move edge, uid: 7 }) == joined
+}

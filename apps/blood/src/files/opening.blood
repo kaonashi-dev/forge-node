@@ -133,3 +133,32 @@ pub fn App.step_file(mut s: App, forward: bool) -> bool {
     s.files_open(next)
     true
 }
+
+/// The checkout holding an absolute path, the deepest when worktrees nest, and the path inside it.
+pub fn Store.holder_of(st: Store, path: str) -> Option<(Id, str)> {
+    let best: Option<(Id, str)> = .None
+    let depth: u64 = 0
+    for w in st.workspaces {
+        let root = w.path
+        if root.is_empty() || root.len() <= depth || !path.starts_with("$root/") { continue }
+        depth = root.len()
+        let inside: view str = path[root.len() + 1..path.len()]
+        best = .Some((w.id, inside.to_owned()))
+    }
+    best
+}
+
+/// Opens the file `--open` named: in the checkout that holds it, or relative to the one on screen.
+pub fn App.open_launch_file(mut s: App) {
+    let path = std.mem.replace(mut s.opening, "")
+    if path.is_empty() { return }
+    if !path.starts_with("/") {
+        let here = if s.workspace.is_none() && s.store.workspaces.len() > 0 { s.store.workspaces[0].id } else { s.workspace }
+        if !here.is_none() { s.open_at(here, (try std.text.strip_prefix(path, "./")).ok() ?? path, .None) }
+        return
+    }
+    match s.store.holder_of(path) {
+        .Some((workspace, inside)) => s.open_at(workspace, inside, .None)
+        .None => s.notify_about("Nothing was opened", "No checkout here holds $path.", true)
+    }
+}

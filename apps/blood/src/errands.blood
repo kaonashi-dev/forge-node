@@ -153,7 +153,7 @@ pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.
             .ReadConfig(path) => { let got = read_config(path); s.config_read(path, got); true }
             .SaveConfig { path, was, text } => { s.save_config(path, was, text); true }
             .EditConfig(path) => edit_config(path)
-            .RestartDaemon => { let begun = match daemon_program() { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
+            .RestartDaemon => { let begun = match daemon_program(s.daemon_bin) { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
             .PickProgram(what) => match try pick_path(false) {
                 .Ok(.Some(path)) => { s.program_picked(what, path); true }
                 .Ok(.None) => true

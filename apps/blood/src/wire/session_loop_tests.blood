@@ -1,0 +1,80 @@
+namespace forge
+
+const WIRE_HERE: Id = Id { hi: 9, lo: 1 }
+
+test "a daemon that never answers Hello is given up on after five seconds, then dialled again" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root = std.os.temp_dir("/tmp", "forge_hello")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "s")
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let s = App.new()
+        let w = Wire.new(path)
+        defer { w.close() }
+        let _ = w.pump(mut s)
+        assert w.conn.is_open() && s.link == .Connecting
+        std.sys.Clock.Test.advance(std.time.seconds(4))
+        let _ = w.pump(mut s)
+        assert w.conn.is_open() && s.link == .Connecting
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let _ = w.pump(mut s)
+        assert !w.conn.is_open() && s.link == .Down && s.link_error.contains("did not answer")
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let _ = w.pump(mut s)
+        assert w.conn.is_open() && s.link == .Connecting
+    }
+}
+
+test "a change in flight fails when the daemon hangs up, without a toast for each" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root = std.os.temp_dir("/tmp", "forge_lost")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "s")
+        let listener = std.sys.Unix.listen(path, 4)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let s = App.new()
+        s.workspace = WIRE_HERE
+        let w = Wire.new(path)
+        defer { w.close() }
+        let _ = w.pump(mut s)
+        let far = std.sys.Unix.accept(listener)?
+        s.git.committing = true
+        s.send(.Commit { workspace: WIRE_HERE, message: "Fix it" })
+        let _ = w.pump(mut s)
+        assert s.outbox.is_empty() && s.git.committing
+        std.sys.Net.close(move far)?
+        let _ = w.pump(mut s)
+        assert s.link == .Down && !s.git.committing && s.git.commit_error == LOST_NOTE
+        assert s.outbox.is_empty() && s.notices.is_empty()
+    }
+}
+
+test "what is asked while offline is refused at once, and said only when a person asked it" {
+    let s = App.new()
+    s.link = .Down
+    s.workspace = WIRE_HERE
+    s.send(.Resize { terminal: WIRE_HERE, cols: 80, rows: 24 })
+    assert s.reject_unsent() && s.outbox.is_empty() && s.notices.is_empty()
+    s.git.committing = true
+    s.send(.Commit { workspace: WIRE_HERE, message: "Fix it" })
+    assert s.reject_unsent()
+    assert !s.git.committing && s.git.commit_error == OFFLINE_NOTE
+    assert s.notices.len() == 1 && s.notices[0].text == OFFLINE_NOTE && s.notices[0].error
+    assert !s.reject_unsent()
+}
+
+test "nothing listening refuses what was queued on the next turn" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Test, std.sys.Process.Test } {
+        let root = std.os.temp_dir("/tmp", "forge_none")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let s = App.new()
+        let w = Wire.new(std.path.join(root, "absent"))
+        defer { w.close() }
+        let _ = w.pump(mut s)
+        assert s.link == .Down
+        s.send(.RefreshProject { project: WIRE_HERE })
+        assert w.pump(mut s)
+        assert s.outbox.is_empty() && s.notices.any({ n => n.text == OFFLINE_NOTE })
+    }
+}
