@@ -1,0 +1,289 @@
+/// Disk directory reads and the separate Git-backed navigation index.
+namespace files
+
+/// Every tracked and untracked-but-not-ignored file under `root`, from `git ls-files`, or a
+/// recursive walk outside a repository. Wholly ignored directories arrive as one directory row;
+/// dependency directories are omitted.
+pub fn list_files(root: str) -> FileTree needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    let root = canonicalize_root(root)?
+    if is_git_repo(root) { list_via_git(root, true)? } else { list_via_walk(root)? }
+}
+
+/// The immediate children of one directory; empty means the root. A link's alias stays in the
+/// returned paths, but expansion and reads resolve inside the checkout. Permission errors propagate.
+pub fn list_directory(root: str, relative: str) -> proto.DirectoryListing needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    if relative.len() > MAX_DIRECTORY_PATH_BYTES {
+        fail FsError.TooLarge { size: relative.len(), limit: MAX_DIRECTORY_PATH_BYTES }
+    }
+    let root = canonicalize_root(root)?
+    let dir = resolve_inside(root, relative)?
+    let rel = std.text.join(path_parts(relative), "/")
+    if path_under_dependency_dir(rel) || rel.split("/").contains(".git") {
+        return proto.DirectoryListing { path: rel }
+    }
+    let st = stat_follow(dir) catch { e => fail not_found_or_io(move e, rel) }
+    if !(st.kind is .Dir) { fail FsError.NotFound(rel) }
+    let listed = std.sys.Fs.list_lossless(dir) catch { e => fail FsError.Io(e) }
+    let entries: Vec<proto.FileEntry> = []
+    let bytes = rel.len() * 6 + 128
+    let truncated = !listed.invalid.is_empty()
+    for item in listed.entries {
+        let name = item.name.clone()
+        if name == ".git" || is_dependency_dir_name(name) { continue }
+        if entries.len() >= MAX_DIRECTORY_ENTRIES {
+            truncated = true
+            break
+        }
+        let path_bytes = rel.len() + (if rel.is_empty() { 0 } else { 1 }) + name.len()
+        let entry_bytes = path_bytes * 6 + 128
+        if path_bytes > MAX_DIRECTORY_PATH_BYTES || bytes + entry_bytes > MAX_DIRECTORY_BYTES {
+            truncated = true
+            break
+        }
+        let symlink: Option<proto.SymlinkTarget> = if item.kind is .Symlink { .Some(symlink_target(root, path_join(dir, name))) } else { .None }
+        let kind: proto.FileKind = if item.kind is .Dir || symlink == .Some(.Directory) { .Directory } else { .File }
+        bytes += entry_bytes
+        entries.push(proto.FileEntry { path: path_join(rel, name), kind, ignored: false, symlink })
+    }
+    entries.sort_by { a, b => a.path.cmp(b.path) }
+    if is_git_repo(root) {
+        let names: Vec<str> = [last_component(e.path) for e in entries]
+        let ignored = ignored_paths_among(dir, names)?
+        for e in mut entries { e.ignored = ignored.contains(last_component(e.path)) }
+    }
+    proto.DirectoryListing { path: rel, entries, truncated }
+}
+
+priv fn fs_git(repo: str, args: [str]) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    run_git(repo, args) catch { e => fail FsError.Git(e) }
+}
+
+priv fn fs_git_prefix(repo: str, args: [str], limit: u64) -> (GitOutput, bool) needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    run_git_prefix(repo, args, limit) catch { e => fail FsError.Git(e) }
+}
+
+/// The names `git check-ignore` reports as ignored among `candidates`, all children of `dir`.
+priv fn ignored_paths_among(dir: str, candidates: Vec<str>) -> Set<str> needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    let ignored: Set<str> = []
+    let at: u64 = 0
+    // Each answer only echoes these bounded candidates, so Git cannot accumulate ignored
+    // descendants past the capture cap.
+    while at < candidates.len() {
+        let end = std.num.min(at + 128, candidates.len())
+        let literal: Vec<str> = []
+        for i in at..end { literal.push("./${candidates[i]}") }
+        let args: Vec<str> = ["-c", "core.quotePath=true", "check-ignore", "--"]
+        for l in literal { args.push(l.clone()) }
+        let out = fs_git(dir, args)?
+        // A directory inside a git dir (a `Link` share's store, `.git/modules`) has no work tree.
+        if out.status == 128 && out.stderr.contains("must be run in a work tree") { return [] }
+        if out.status != 0 && out.status != 1 {
+            fail FsError.Git(GitError.CommandFailed { args, stderr: out.stderr.trim(), status: out.status })
+        }
+        let lines = out.stdout.lines()
+        for i in at..end {
+            let quoted = git_quoted_path(literal[i - at])
+            if lines.contains(quoted) { ignored.insert(candidates[i].clone()) }
+        }
+        at = end
+    }
+    ignored
+}
+
+/// How `core.quotePath=true` prints a path.
+pub fn git_quoted_path(path: str) -> str {
+    let plain = true
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b >= 127 || b == '"' || b == '\\' { plain = false }
+    }
+    if plain { return path.clone() }
+    let q = std.bytes.Bytes.with_capacity(path.len() * 4 + 2)
+    q.push_byte('"')
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        match b {
+            '\n' => q.push_str("\\n")
+            '\r' => q.push_str("\\r")
+            '\t' => q.push_str("\\t")
+            7 => q.push_str("\\a")
+            8 => q.push_str("\\b")
+            11 => q.push_str("\\v")
+            12 => q.push_str("\\f")
+            '"' => q.push_str("\\\"")
+            '\\' => q.push_str("\\\\")
+            _ => {
+                if b >= 32 && b <= 126 {
+                    q.push_byte(b)
+                } else {
+                    q.push_byte('\\')
+                    q.push_byte('0' + (b >> 6))
+                    q.push_byte('0' + ((b >> 3) & 7))
+                    q.push_byte('0' + (b & 7))
+                }
+            }
+        }
+    }
+    q.push_byte('"')
+    q.to_str() ?? path.clone()
+}
+
+/// A prefix can end inside a NUL record; the partial tail is not a path.
+priv fn complete_records(text: str, cut: bool) -> str {
+    if !cut { return text.clone() }
+    let i = text.len()
+    while i > 0 {
+        if text.byte(i - 1) == 0 { return text[..i].clone() }
+        i -= 1
+    }
+    ""
+}
+
+priv fn nul_records(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 0 {
+            if i > start { out.push(text[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if start < text.len() { out.push(text[start..].clone()) }
+    out
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[..end].clone()
+}
+
+priv fn list_via_git(root: str, include_ignored: bool) -> FileTree needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    // `--cached` answers from the index, which a deleted file stays in until the deletion is
+    // staged; subtracting `--deleted` makes the listing describe the disk.
+    let gone = fs_git_prefix(root, ["ls-files", "--deleted", "-z"], MAX_TREE_BYTES)?
+    let deleted: Set<str> = []
+    for p in nul_records(complete_records(gone.0.stdout, gone.1)) { deleted.insert(p.clone()) }
+    let listed = fs_git_prefix(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], MAX_TREE_BYTES)?
+    let entries: Vec<proto.FileEntry> = []
+    let truncated = gone.1 || listed.1
+    let bytes: u64 = 0
+    // An unmerged path is in the index once per stage.
+    let seen: Set<str> = []
+    for path in nul_records(complete_records(listed.0.stdout, listed.1)) {
+        if entries.len() >= MAX_TREE_ENTRIES {
+            truncated = true
+            break
+        }
+        if path.ends_with("/") || deleted.contains(path) { continue }
+        let entry_bytes = path.len() * 6 + 128
+        if bytes + entry_bytes > MAX_TREE_BYTES {
+            truncated = true
+            break
+        }
+        if path_under_dependency_dir(path) { continue }
+        if !seen.insert(path.clone()) { continue }
+        if git_index_entry(root, path, false)? is .Some(entry) {
+            bytes += entry_bytes
+            entries.push(entry)
+        }
+    }
+    entries.sort_by { a, b => a.path.cmp(b.path) }
+    // `--others -i` is the only spelling that reports excluded untracked files, and
+    // `--directory` collapses a wholly ignored directory into one row; without it a repository
+    // with build output answers with hundreds of thousands of paths. Appended after the tracked
+    // rows so the budget is spent on the work first.
+    if include_ignored && !truncated {
+        let ignored = fs_git_prefix(root, ["ls-files", "--others", "-i", "--exclude-standard", "--directory", "--no-empty-directory", "-z"], MAX_TREE_BYTES)?
+        let extra: Vec<proto.FileEntry> = []
+        for path in nul_records(complete_records(ignored.0.stdout, ignored.1)) {
+            if entries.len() + extra.len() >= MAX_TREE_ENTRIES {
+                truncated = true
+                break
+            }
+            let entry_bytes = path.len() * 6 + 128
+            if bytes + entry_bytes > MAX_TREE_BYTES {
+                truncated = true
+                break
+            }
+            let bare = trim_trailing_slashes(path)
+            if path_under_dependency_dir(bare) || !seen.insert(bare) { continue }
+            if git_index_entry(root, path, true)? is .Some(entry) {
+                bytes += entry_bytes
+                extra.push(entry)
+            }
+        }
+        if ignored.1 { truncated = true }
+        extra.sort_by { a, b => a.path.cmp(b.path) }
+        for e in move extra { entries.push(e) }
+    }
+    FileTree { entries, truncated }
+}
+
+/// `ls-files` already says file versus `--directory` folder; a dotted basename skips the `lstat`.
+priv fn git_index_entry(root: str, raw: str, ignored: bool) -> Option<proto.FileEntry> needs { std.sys.Fs } fails { FsError } {
+    let path = trim_trailing_slashes(raw)
+    if path.is_empty() { return .None }
+    if raw.ends_with("/") { return .Some(proto.FileEntry { path, kind: .Directory, ignored }) }
+    if last_component(raw).contains(".") { return .Some(proto.FileEntry { path, kind: .File, ignored }) }
+    index_entry(root, path, ignored)?
+}
+
+priv fn index_entry(root: str, path: str, ignored: bool) -> Option<proto.FileEntry> needs { std.sys.Fs } fails { FsError } {
+    let absolute = path_join(root, path)
+    let st = std.sys.Fs.lstat(absolute) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail FsError.Io(e)
+        }
+    }
+    let symlink: Option<proto.SymlinkTarget> = if st.kind is .Symlink { .Some(symlink_target(root, absolute)) } else { .None }
+    let kind: proto.FileKind = if st.kind is .Dir || symlink == .Some(.Directory) { .Directory } else { .File }
+    .Some(proto.FileEntry { path: path.clone(), kind, ignored, symlink })
+}
+
+priv fn list_via_walk(root: str) -> FileTree needs { std.sys.Fs } fails { FsError } {
+    let entries: Vec<proto.FileEntry> = []
+    let state = WalkState {}
+    walk_dir(root, root, mut entries, mut state)?
+    entries.sort_by { a, b => a.path.cmp(b.path) }
+    FileTree { entries, truncated: state.truncated }
+}
+
+priv struct WalkState {
+    truncated: bool = false
+    bytes: u64 = 0
+}
+
+priv fn walk_dir(root: str, dir: str, mut entries: Vec<proto.FileEntry>, mut state: WalkState) needs { std.sys.Fs } fails { FsError } {
+    if state.truncated { return }
+    let listed = std.sys.Fs.list(dir) catch {
+        e => {
+            if e.kind is .Denied { return }
+            fail FsError.Io(e)
+        }
+    }
+    for item in listed {
+        if item.name == ".git" || is_dependency_dir_name(item.name) { continue }
+        let path = path_join(dir, item.name)
+        if item.kind is .Dir {
+            walk_dir(root, path, mut entries, mut state)?
+            if state.truncated { return }
+        } else if item.kind is .File | .Symlink {
+            if entries.len() >= MAX_TREE_ENTRIES {
+                state.truncated = true
+                return
+            }
+            let rel = strip_root(path, root) ?? path.clone()
+            let entry_bytes = rel.len() * 6 + 128
+            if state.bytes + entry_bytes > MAX_TREE_BYTES {
+                state.truncated = true
+                return
+            }
+            state.bytes += entry_bytes
+            let symlink: Option<proto.SymlinkTarget> = if item.kind is .Symlink { .Some(symlink_target(root, path)) } else { .None }
+            let kind: proto.FileKind = if symlink == .Some(.Directory) { .Directory } else { .File }
+            entries.push(proto.FileEntry { path: rel, kind, ignored: false, symlink })
+        }
+    }
+}

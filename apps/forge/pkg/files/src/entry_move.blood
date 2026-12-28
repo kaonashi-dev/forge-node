@@ -1,0 +1,197 @@
+/// Descriptor-relative moves and copies of validated entries that never replace a destination.
+/// Parents are reopened from the checkout one component at a time without following a raced-in
+/// link, and the final rename is exclusive.
+namespace files
+
+pub shareable extern service RenameSys {
+    @target(os: "macos")
+    priv fn renameatx_np(from_fd: i32, from: std.ffi.CStr, to_fd: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+    @target(os: "linux")
+    priv fn renameat2(from_fd: i32, from: std.ffi.CStr, to_fd: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+priv fn errno_io(e: std.os.Errno, path: str) -> std.sys.IoError { std.sys.io_of(e.code, path) }
+
+priv fn rename_exclusive(from_dir: std.os.DirFd, from: str, to_dir: std.os.DirFd, to: str) needs { RenameSys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let from_c = std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        let to_c = std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        if std.os.target() is .Linux {
+            let _ = RenameSys.renameat2(from_dir.raw_fd(), from_c, to_dir.raw_fd(), to_c, std.os.RENAME_NOREPLACE)?
+        } else {
+            let _ = RenameSys.renameatx_np(from_dir.raw_fd(), from_c, to_dir.raw_fd(), to_c, std.os.RENAME_EXCL)?
+        }
+    }
+}
+
+/// The parent directory of `parts`, opened from `root` without following any link; `create`
+/// makes the missing ones.
+priv fn open_parent(root: str, parts: [str], create: bool) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.os.DirFd.open_dir_nofollow(root) catch { e => fail errno_io(e, root) }
+    for name in parts {
+        if name == ".." {
+            dir.close_quiet()
+            fail std.sys.io(.Invalid, "invalid directory component")
+        }
+        let opened = try dir.open_dir_at_nofollow(name)
+        let next = match move opened {
+            .Ok(d) => move d
+            .Err(e) => {
+                if !(create && e.code == std.os.ENOENT) {
+                    dir.close_quiet()
+                    fail errno_io(e, name)
+                }
+                let made = try dir.mkdir_at_bytes(std.bytes.of_str(name), 0o777)
+                if made is .Err(m) && m.code != std.os.EEXIST {
+                    dir.close_quiet()
+                    fail errno_io(m, name)
+                }
+                let again = try dir.open_dir_at_nofollow(name)
+                match move again {
+                    .Ok(d) => move d
+                    .Err(e2) => {
+                        dir.close_quiet()
+                        fail errno_io(e2, name)
+                    }
+                }
+            }
+        }
+        dir.close_quiet()
+        dir = move next
+    }
+    dir
+}
+
+/// `path` split under `root` into its parent components and its final name.
+priv fn entry_split(root: str, path: str, what: str) -> (Vec<str>, str) fails { std.sys.IoError } {
+    let .Some(rel) = strip_root(path, root) else { fail std.sys.io(.Invalid, "$what escapes workspace") }
+    let parts = path_parts(rel)
+    let n = parts.len()
+    if n == 0 { fail std.sys.io(.Invalid, "$what names root") }
+    let name = parts[n - 1].clone()
+    (parts.slice(0, n - 1), name)
+}
+
+/// Moves `source` to `target`, both inside `root`, refusing an occupied destination atomically,
+/// a dangling link included.
+priv fn entry_rename(root: str, source: str, target: str) needs { std.os.Libc, RenameSys } fails { std.sys.IoError } {
+    let (from_parts, from_name) = entry_split(root, source, "move")?
+    let (to_parts, to_name) = entry_split(root, target, "move")?
+    let from_dir = open_parent(root, from_parts, false)?
+    let to_dir = open_parent(root, to_parts, true) catch {
+        e => {
+            from_dir.close_quiet()
+            fail e
+        }
+    }
+    let moved = try rename_exclusive(from_dir, from_name, to_dir, to_name)
+    from_dir.close_quiet()
+    to_dir.close_quiet()
+    if moved is .Err(e) { fail errno_io(e, target) }
+}
+
+@derive(Show)
+priv enum CopyFail {
+    Io(std.sys.IoError)
+    TooLarge(u64)
+    NotAFile
+}
+
+priv const COPY_CHUNK: u64 = 64 * 1024
+
+/// Copies one entry: a link as a link, a regular file by its bytes; a directory is refused.
+priv fn entry_copy(root: str, source: str, target: str, limit: u64) needs { std.sys.Fs, std.os.Libc } fails { CopyFail } {
+    let (from_parts, from_name) = entry_split(root, source, "copy") catch { e => fail CopyFail.Io(e) }
+    let (to_parts, to_name) = entry_split(root, target, "copy") catch { e => fail CopyFail.Io(e) }
+    let from_dir = open_parent(root, from_parts, false) catch { e => fail CopyFail.Io(e) }
+    // NONBLOCK so a FIFO cannot stall the open; NOFOLLOW so the final entry is the one named.
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let opened = try from_dir.open_at_bytes(std.bytes.of_str(from_name), flags, 0)
+    let result: Result<(), CopyFail> = match move opened {
+        .Ok(fd) => try copy_regular(move fd, root, to_parts, to_name, target, limit)
+        .Err(e) => {
+            if e.code == std.os.ELOOP {
+                try copy_symlink(from_dir, from_name, root, to_parts, to_name, target)
+            } else {
+                .Err(CopyFail.Io(errno_io(e, source)))
+            }
+        }
+    }
+    from_dir.close_quiet()
+    result?
+}
+
+priv fn copy_regular(move source: std.os.Fd, root: str, to_parts: [str], to_name: str, target: str, limit: u64) needs { std.sys.Fs, std.os.Libc } fails { CopyFail } {
+    let st = match (try std.sys.Fs.stat_fd(source)) {
+        .Ok(st) => st
+        .Err(e) => {
+            std.os.close_quiet(move source)
+            fail CopyFail.Io(e)
+        }
+    }
+    if !(st.kind is .File) {
+        std.os.close_quiet(move source)
+        fail CopyFail.NotAFile
+    }
+    if st.len > limit {
+        std.os.close_quiet(move source)
+        fail CopyFail.TooLarge(st.len)
+    }
+    let to_dir = match (try open_parent(root, to_parts, true)) {
+        .Ok(d) => move d
+        .Err(e) => {
+            std.os.close_quiet(move source)
+            fail CopyFail.Io(e)
+        }
+    }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let dest = match move (try to_dir.open_at_bytes(std.bytes.of_str(to_name), flags, 0o600)) {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            std.os.close_quiet(move source)
+            to_dir.close_quiet()
+            fail CopyFail.Io(errno_io(e, target))
+        }
+    }
+    let copied: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let streamed = try {
+        loop {
+            if copied > limit { break }
+            buf.clear()
+            let want = std.num.min(COPY_CHUNK, limit + 1 - copied)
+            let got = std.sys.Fs.read_some_max(source, mut buf, want)?
+            if got == 0 { break }
+            copied += got
+            std.sys.Fs.write_all(dest, buf.view_of())?
+        }
+        if copied <= limit {
+            std.os.fchmod(dest.borrow().raw_fd(), st.mode.to_u32() & 0o777) catch { e => fail errno_io(e, target) }
+            std.sys.Fs.sync(dest, .Stable)?
+        }
+    }
+    std.os.close_quiet(move source)
+    std.os.close_quiet(move dest)
+    let failure: Option<CopyFail> = match move streamed {
+        .Err(e) => .Some(CopyFail.Io(e))
+        .Ok(_) => if copied > limit { .Some(CopyFail.TooLarge(copied)) } else { .None }
+    }
+    if move failure is .Some(f) {
+        let _ = try to_dir.unlink_at(to_name, 0)
+        to_dir.close_quiet()
+        fail f
+    }
+    to_dir.close_quiet()
+}
+
+priv fn copy_symlink(from_dir: std.os.DirFd, from_name: str, root: str, to_parts: [str], to_name: str, target: str) needs { std.os.Libc } fails { CopyFail } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = std.os.readlinkat(from_dir, from_name, mut buf.items.slice_mut(0, 4096)) catch { e => fail CopyFail.Io(errno_io(e, from_name)) }
+    // A full buffer is a truncated target, not one that happened to fit.
+    if n == 4096 { fail CopyFail.Io(std.sys.io(.Invalid, "symlink target is too long")) }
+    let link = std.text.from_utf8_slice(buf.view_of()[..n]) catch { std.Malformed { .. } => fail CopyFail.Io(std.sys.io(.Invalid, "symlink target is not UTF-8")) }
+    let to_dir = open_parent(root, to_parts, true) catch { e => fail CopyFail.Io(e) }
+    let made = try std.os.symlinkat(link, to_dir, to_name)
+    to_dir.close_quiet()
+    if made is .Err(e) { fail CopyFail.Io(errno_io(e, target)) }
+}

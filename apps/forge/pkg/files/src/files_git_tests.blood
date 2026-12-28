@@ -1,0 +1,30 @@
+namespace files
+
+test "git runs in the named checkout with a pinned locale" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert !is_git_repo(root)
+        assert run_git(root, ["init", "-q"])?.status == 0
+        assert is_git_repo(root)
+        let failed = run_git(root, ["rev-parse", "--verify", "no-such-ref"])?
+        assert failed.status == 128
+        assert failed.stderr.contains("fatal")
+    }
+}
+
+test "a prefix capture cuts and reports it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        run_git(root, ["init", "-q"])?
+        let whole = run_git_prefix(root, ["help", "-a"], 1 << 20)?
+        assert !whole.1
+        assert whole.0.status == 0
+        let cut = run_git_prefix(root, ["help", "-a"], 16)?
+        assert cut.1
+        assert cut.0.stdout.len() == 16
+    }
+}

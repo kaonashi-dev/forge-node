@@ -1,0 +1,75 @@
+namespace files
+
+/// Soft ceiling for one file's contents on the wire.
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024
+
+/// One `copy_path` runs on the request path, so a multi-gigabyte file is refused, not held.
+pub const MAX_COPY_BYTES: u64 = 32 * 1024 * 1024
+
+/// The daemon ships an image as base64 inside a 16 MiB frame, so this leaves room for both.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024
+
+pub const MAX_TREE_ENTRIES: u64 = 10_000
+priv const MAX_TREE_BYTES: u64 = 1024 * 1024
+
+pub const MAX_DIRECTORY_ENTRIES: u64 = 2_000
+pub const MAX_DIRECTORY_PATH_BYTES: u64 = 4096
+/// Wire-size budget including worst-case string escaping.
+pub const MAX_DIRECTORY_BYTES: u64 = 1024 * 1024
+
+pub const MAX_SEARCH_RESULTS: u64 = 200
+pub const SEARCH_CONTEXT_LINES: u64 = 3
+
+/// Files from `git ls-files`; directories are inferred by the GUI, except a wholly ignored one,
+/// which arrives as one row so it can be peeled with `list_directory`.
+@derive(Eq, Show)
+pub struct FileTree {
+    pub entries: Vec<proto.FileEntry> = []
+    pub truncated: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FileContents {
+    pub path: str
+    /// Empty when `binary` or `too_large`.
+    pub text: str = ""
+    /// Required by `write_file`.
+    pub revision: str = ""
+    pub language: str = ""
+    /// A NUL in the probe window or bytes that are not UTF-8: either way there is no text that can
+    /// be written back without changing the file.
+    pub binary: bool = false
+    pub too_large: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ImageBytes {
+    pub path: str
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct SearchResults {
+    pub matches: Vec<proto.SearchMatch> = []
+    pub truncated: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathKind {
+    /// An empty file, and any directories above it that do not exist yet.
+    File
+    Directory
+}
+
+pub fn FileContents.to_proto(c: FileContents, workspace_id: proto.Id) -> proto.FileContents {
+    proto.FileContents {
+        workspace_id
+        path: c.path.clone()
+        text: c.text.clone()
+        revision: c.revision.clone()
+        language: c.language.clone()
+        binary: c.binary
+        too_large: c.too_large
+    }
+}
