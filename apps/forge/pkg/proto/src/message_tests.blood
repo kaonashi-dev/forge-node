@@ -1,0 +1,9 @@
+namespace proto
+
+/// Encodes `x` to exactly the bytes `want` spells in hex, and decodes those bytes back to `x`.
+priv fn check_gold<T: Wire + Eq + Show>(x: T, want: view str) fails { WireError, msgpack.Error } {
+    let bytes = unhex(want)?
+    assert hex(to_msgpack(x)?) == hex(bytes)
+    let back: T = from_msgpack(bytes)?
+    assert back == x
+}

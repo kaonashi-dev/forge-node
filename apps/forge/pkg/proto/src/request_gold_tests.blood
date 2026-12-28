@@ -1,0 +1,1117 @@
+namespace proto
+
+// Generated from crates/protocol with bytes from `crates/wire-gold`; one test per variant.
+
+test "Request.GetSnapshot has the daemon's bytes" {
+    check_gold(Request.GetSnapshot, "ab476574536e617073686f74")?
+}
+
+test "Request.StopDaemon has the daemon's bytes" {
+    check_gold(Request.StopDaemon { kill_sessions: true }, "81aa53746f704461656d6f6e81ad6b696c6c5f73657373696f6e73c3")?
+}
+
+test "Request.FactoryReset has the daemon's bytes" {
+    check_gold(Request.FactoryReset, "ac466163746f72795265736574")?
+}
+
+test "Request.GetAppState has the daemon's bytes" {
+    check_gold(Request.GetAppState { key: "key" }, "81ab476574417070537461746581a36b6579a36b6579")?
+}
+
+test "Request.SetAppState has the daemon's bytes" {
+    check_gold(Request.SetAppState { key: "key", value: "value" }, "81ab536574417070537461746582a36b6579a36b6579a576616c7565a576616c7565")?
+}
+
+test "Request.RefreshPullRequests has the daemon's bytes" {
+    check_gold(Request.RefreshPullRequests { force: true, project_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }, """
+        81b35265667265736850756c6c526571756573747382a5666f726365c3aa70726f6a6563745f6964c4100190a1b2c3d4
+        7e5f8a9b0c1d2e3f4a5b
+        """)?
+}
+
+test "Request.GetPullRequestMergeContext has the daemon's bytes" {
+    check_gold(Request.GetPullRequestMergeContext { host: "host", repository: "repository", number: 1 }, """
+        81ba47657450756c6c526571756573744d65726765436f6e7465787483a4686f7374a4686f7374aa7265706f7369746f
+        7279aa7265706f7369746f7279a66e756d62657201
+        """)?
+}
+
+test "Request.MergePullRequest has the daemon's bytes" {
+    check_gold(Request.MergePullRequest { host: "host", repository: "repository", number: 2, method: MergeMethod.Squash, subject: "subject", body: "body", head_oid: "head_oid", delete_branch: true }, """
+        81b04d6572676550756c6c5265717565737488a4686f7374a4686f7374aa7265706f7369746f7279aa7265706f736974
+        6f7279a66e756d62657202a66d6574686f64a6737175617368a77375626a656374a77375626a656374a4626f6479a462
+        6f6479a8686561645f6f6964a8686561645f6f6964ad64656c6574655f6272616e6368c3
+        """)?
+}
+
+test "Request.FetchPullRequest has the daemon's bytes" {
+    check_gold(Request.FetchPullRequest { host: "host", repository: "repository", number: 3 }, """
+        81b0466574636850756c6c5265717565737483a4686f7374a4686f7374aa7265706f7369746f7279aa7265706f736974
+        6f7279a66e756d62657203
+        """)?
+}
+
+test "Request.GetStats has the daemon's bytes" {
+    check_gold(Request.GetStats, "a84765745374617473")?
+}
+
+test "Request.GetPaths has the daemon's bytes" {
+    check_gold(Request.GetPaths, "a84765745061746873")?
+}
+
+test "Request.GetConfig has the daemon's bytes" {
+    check_gold(Request.GetConfig, "a9476574436f6e666967")?
+}
+
+test "Request.ReloadConfig has the daemon's bytes" {
+    check_gold(Request.ReloadConfig, "ac52656c6f6164436f6e666967")?
+}
+
+test "Request.AddProject has the daemon's bytes" {
+    check_gold(Request.AddProject { path: "path" }, "81aa41646450726f6a65637481a470617468a470617468")?
+}
+
+test "Request.AddProjectToGroup has the daemon's bytes" {
+    check_gold(Request.AddProjectToGroup { path: "path", project_group_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, """
+        81b141646450726f6a656374546f47726f757082a470617468a470617468b070726f6a6563745f67726f75705f6964c4
+        100190a1b2c3d47e5f8a9b0c1d2e3f4a5c
+        """)?
+}
+
+test "Request.CreateProjectGroup has the daemon's bytes" {
+    check_gold(Request.CreateProjectGroup { name: "name" }, "81b243726561746550726f6a65637447726f757081a46e616d65a46e616d65")?
+}
+
+test "Request.RenameProjectGroup has the daemon's bytes" {
+    check_gold(Request.RenameProjectGroup { project_group_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), name: "name" }, """
+        81b252656e616d6550726f6a65637447726f757082b070726f6a6563745f67726f75705f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5da46e616d65a46e616d65
+        """)?
+}
+
+test "Request.RemoveProjectGroup has the daemon's bytes" {
+    check_gold(Request.RemoveProjectGroup { project_group_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, """
+        81b252656d6f766550726f6a65637447726f757081b070726f6a6563745f67726f75705f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5e
+        """)?
+}
+
+test "Request.MoveProject has the daemon's bytes" {
+    check_gold(Request.MoveProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), project_group_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, """
+        81ab4d6f766550726f6a65637482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bb070726f6a
+        6563745f67726f75705f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c
+        """)?
+}
+
+test "Request.RemoveProject has the daemon's bytes" {
+    check_gold(Request.RemoveProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), policy: RemoveProjectPolicy.KeepEverything }, """
+        81ad52656d6f766550726f6a65637482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da6706f
+        6c696379ae4b65657045766572797468696e67
+        """)?
+}
+
+test "Request.RefreshProject has the daemon's bytes" {
+    check_gold(Request.RefreshProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81ae5265667265736850726f6a65637481aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "Request.RenameProject has the daemon's bytes" {
+    check_gold(Request.RenameProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), name: "name" }, """
+        81ad52656e616d6550726f6a65637482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba46e61
+        6d65a46e616d65
+        """)?
+}
+
+test "Request.SetProjectIcon has the daemon's bytes" {
+    check_gold(Request.SetProjectIcon { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), icon: .Some("icon") }, """
+        81ae53657450726f6a65637449636f6e82aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca469
+        636f6ea469636f6e
+        """)?
+}
+
+test "Request.SetProjectIconImage has the daemon's bytes" {
+    check_gold(Request.SetProjectIconImage { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), path: .Some("path") }, """
+        81b353657450726f6a65637449636f6e496d61676582aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5da470617468a470617468
+        """)?
+}
+
+test "Request.ListWorkspaces has the daemon's bytes" {
+    check_gold(Request.ListWorkspaces { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81ae4c697374576f726b73706163657381aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "Request.CreateWorktree has the daemon's bytes" {
+    check_gold(Request.CreateWorktree { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), branch: "branch", base: .Some("base"), name: .Some("name") }, """
+        81ae437265617465576f726b7472656584aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba662
+        72616e6368a66272616e6368a462617365a462617365a46e616d65a46e616d65
+        """)?
+}
+
+test "Request.RemoveWorktree has the daemon's bytes" {
+    check_gold(Request.RemoveWorktree { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), force: true }, """
+        81ae52656d6f7665576f726b7472656582ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c
+        a5666f726365c3
+        """)?
+}
+
+test "Request.RenameWorkspace has the daemon's bytes" {
+    check_gold(Request.RenameWorkspace { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), display_name: .Some("display_name") }, """
+        81af52656e616d65576f726b737061636582ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5dac646973706c61795f6e616d65ac646973706c61795f6e616d65
+        """)?
+}
+
+test "Request.RefreshWorkspaceStatus has the daemon's bytes" {
+    check_gold(Request.RefreshWorkspaceStatus { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, """
+        81b652656672657368576f726b737061636553746174757381ac776f726b73706163655f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5e
+        """)?
+}
+
+test "Request.ListBranches has the daemon's bytes" {
+    check_gold(Request.ListBranches { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ac4c6973744272616e6368657381aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.FetchRemote has the daemon's bytes" {
+    check_gold(Request.FetchRemote { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), remote: .Some("remote") }, """
+        81ab466574636852656d6f746582aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca672656d6f
+        7465a672656d6f7465
+        """)?
+}
+
+test "Request.GetChangeContext has the daemon's bytes" {
+    check_gold(Request.GetChangeContext { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, """
+        81b04765744368616e6765436f6e7465787481ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5d
+        """)?
+}
+
+test "Request.GetWorkspaceDiff has the daemon's bytes" {
+    check_gold(Request.GetWorkspaceDiff { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), context_lines: .Some(4) }, """
+        81b0476574576f726b73706163654469666682ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5ead636f6e746578745f6c696e657304
+        """)?
+}
+
+test "Request.GetSessionChanges has the daemon's bytes" {
+    check_gold(Request.GetSessionChanges { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, """
+        81b147657453657373696f6e4368616e67657381aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5b
+        """)?
+}
+
+test "Request.GetBranchCompare has the daemon's bytes" {
+    check_gold(Request.GetBranchCompare { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), base: .Some("base"), context_lines: .Some(5) }, """
+        81b04765744272616e6368436f6d7061726583ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5ca462617365a462617365ad636f6e746578745f6c696e657305
+        """)?
+}
+
+test "Request.GetSessionTranscript has the daemon's bytes" {
+    check_gold(Request.GetSessionTranscript { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), max_lines: .Some(6), max_bytes: .Some(7) }, """
+        81b447657453657373696f6e5472616e73637269707483aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5da96d61785f6c696e657306a96d61785f627974657307
+        """)?
+}
+
+test "Request.GetSessionConversation has the daemon's bytes" {
+    check_gold(Request.GetSessionConversation { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), max_turns: .Some(8), max_bytes: .Some(9) }, """
+        81b647657453657373696f6e436f6e766572736174696f6e83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5ea96d61785f7475726e7308a96d61785f627974657309
+        """)?
+}
+
+test "Request.GetExternalTranscript has the daemon's bytes" {
+    check_gold(Request.GetExternalTranscript { session_id: "session_id", provider: "provider", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), max_turns: .Some(10), max_bytes: .Some(11) }, """
+        81b547657445787465726e616c5472616e73637269707485aa73657373696f6e5f6964aa73657373696f6e5f6964a870
+        726f7669646572a870726f7669646572aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba96d61
+        785f7475726e730aa96d61785f62797465730b
+        """)?
+}
+
+test "Request.ListExternalSessions has the daemon's bytes" {
+    check_gold(Request.ListExternalSessions { project_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, """
+        81b44c69737445787465726e616c53657373696f6e7381aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5c
+        """)?
+}
+
+test "Request.AdoptExternalSession has the daemon's bytes" {
+    check_gold(Request.AdoptExternalSession { session_id: "session_id", provider: "provider", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), title: .Some("title"), force: true }, """
+        81b441646f707445787465726e616c53657373696f6e85aa73657373696f6e5f6964aa73657373696f6e5f6964a87072
+        6f7669646572a870726f7669646572aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da5746974
+        6c65a57469746c65a5666f726365c3
+        """)?
+}
+
+test "Request.DeleteExternalSession has the daemon's bytes" {
+    check_gold(Request.DeleteExternalSession { session_id: "session_id", provider: "provider", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")) }, """
+        81b544656c65746545787465726e616c53657373696f6e83aa73657373696f6e5f6964aa73657373696f6e5f6964a870
+        726f7669646572a870726f7669646572aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e
+        """)?
+}
+
+test "Request.WatchFiles has the daemon's bytes" {
+    check_gold(Request.WatchFiles { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), directories: ["directories"] }, """
+        81aa576174636846696c657382ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab646972
+        6563746f7269657391ab6469726563746f72696573
+        """)?
+}
+
+test "Request.ListFiles has the daemon's bytes" {
+    check_gold(Request.ListFiles { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81a94c69737446696c657381ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "Request.ListDirectory has the daemon's bytes" {
+    check_gold(Request.ListDirectory { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), path: "path" }, """
+        81ad4c6973744469726563746f727982ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da4
+        70617468a470617468
+        """)?
+}
+
+test "Request.ReadFile has the daemon's bytes" {
+    check_gold(Request.ReadFile { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), path: "path" }, """
+        81a85265616446696c6582ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea470617468a4
+        70617468
+        """)?
+}
+
+test "Request.ReadImage has the daemon's bytes" {
+    check_gold(Request.ReadImage { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), path: "path" }, """
+        81a952656164496d61676582ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468
+        a470617468
+        """)?
+}
+
+test "Request.WriteFile has the daemon's bytes" {
+    check_gold(Request.WriteFile { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), path: "path", text: "text", expected_revision: "expected_revision" }, """
+        81a9577269746546696c6584ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468
+        a470617468a474657874a474657874b165787065637465645f7265766973696f6eb165787065637465645f7265766973
+        696f6e
+        """)?
+}
+
+test "Request.CreatePath has the daemon's bytes" {
+    check_gold(Request.CreatePath { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), path: "path", directory: true }, """
+        81aa4372656174655061746883ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da4706174
+        68a470617468a96469726563746f7279c3
+        """)?
+}
+
+test "Request.RenamePath has the daemon's bytes" {
+    check_gold(Request.RenamePath { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), from: "from", to: "to" }, """
+        81aa52656e616d655061746883ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea466726f
+        6da466726f6da2746fa2746f
+        """)?
+}
+
+test "Request.DeletePath has the daemon's bytes" {
+    check_gold(Request.DeletePath { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), path: "path" }, """
+        81aa44656c6574655061746882ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba4706174
+        68a470617468
+        """)?
+}
+
+test "Request.CopyPath has the daemon's bytes" {
+    check_gold(Request.CopyPath { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), from: "from", to: "to" }, """
+        81a8436f70795061746883ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca466726f6da4
+        66726f6da2746fa2746f
+        """)?
+}
+
+test "Request.SearchFiles has the daemon's bytes" {
+    check_gold(Request.SearchFiles { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), query: "query", kind: SearchKind.Name, limit: .Some(12) }, """
+        81ab53656172636846696c657384ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da57175
+        657279a57175657279a46b696e64a44e616d65a56c696d69740c
+        """)?
+}
+
+test "Request.DraftCommitMessage has the daemon's bytes" {
+    check_gold(Request.DraftCommitMessage { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, """
+        81b24472616674436f6d6d69744d65737361676581ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5e
+        """)?
+}
+
+test "Request.GetRebaseState has the daemon's bytes" {
+    check_gold(Request.GetRebaseState { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ae476574526562617365537461746581ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.ContinueRebase has the daemon's bytes" {
+    check_gold(Request.ContinueRebase { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81ae436f6e74696e756552656261736581ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "Request.AbortRebase has the daemon's bytes" {
+    check_gold(Request.AbortRebase { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, "81ab41626f727452656261736581ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d")?
+}
+
+test "Request.MarkConflictResolved has the daemon's bytes" {
+    check_gold(Request.MarkConflictResolved { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), paths: ["paths"] }, """
+        81b44d61726b436f6e666c6963745265736f6c76656482ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5ea5706174687391a57061746873
+        """)?
+}
+
+test "Request.CreateCommit has the daemon's bytes" {
+    check_gold(Request.CreateCommit { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), message: "message" }, """
+        81ac437265617465436f6d6d697482ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba76d
+        657373616765a76d657373616765
+        """)?
+}
+
+test "Request.CreatePullRequest has the daemon's bytes" {
+    check_gold(Request.CreatePullRequest { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), title: "title", body: "body", base: .Some("base") }, """
+        81b143726561746550756c6c5265717565737484ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ca57469746c65a57469746c65a4626f6479a4626f6479a462617365a462617365
+        """)?
+}
+
+test "Request.CommitAndOpenPullRequest has the daemon's bytes" {
+    check_gold(Request.CommitAndOpenPullRequest { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), commit: CommitPlan { branch: .Some("branch"), message: "message" }, title: "title", body: "body", base: .Some("base") }, """
+        81b8436f6d6d6974416e644f70656e50756c6c5265717565737485ac776f726b73706163655f6964c4100190a1b2c3d4
+        7e5f8a9b0c1d2e3f4a5da6636f6d6d697482a66272616e6368a66272616e6368a76d657373616765a76d657373616765
+        a57469746c65a57469746c65a4626f6479a4626f6479a462617365a462617365
+        """)?
+}
+
+test "Request.SubmitPullRequestDraft has the daemon's bytes" {
+    check_gold(Request.SubmitPullRequestDraft { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), draft: PullRequestDraft { title: "title", body: "body", branch: "branch", commit_message: "commit_message" } }, """
+        81b65375626d697450756c6c52657175657374447261667482aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5ea5647261667484a57469746c65a57469746c65a4626f6479a4626f6479a66272616e6368a66272616e63
+        68ae636f6d6d69745f6d657373616765ae636f6d6d69745f6d657373616765
+        """)?
+}
+
+test "Request.OpenPullRequestWithAgent has the daemon's bytes" {
+    check_gold(Request.OpenPullRequestWithAgent { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), draft: true }, """
+        81b84f70656e50756c6c52657175657374576974684167656e7484ac776f726b73706163655f6964c4100190a1b2c3d4
+        7e5f8a9b0c1d2e3f4a5bab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d4
+        7e5f8a9b0c1d2e3f4a5ca56472616674c3
+        """)?
+}
+
+test "Request.StartReview has the daemon's bytes" {
+    check_gold(Request.StartReview { target: ReviewTarget.Workspace { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), base: .Some("base") }, tier: .None, provider: .Some("provider"), profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), preset: .Some("preset"), instructions: .Some("instructions"), model: .Some("model"), effort: .Some("effort"), reviewers: ReviewerOptions { reference: .Some("reference"), count: .Some(13), hypotheses: [] } }, """
+        81ab537461727452657669657789a674617267657483a46b696e64a9776f726b7370616365ac776f726b73706163655f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da462617365a462617365a474696572c0a870726f7669646572a87072
+        6f7669646572aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea6707265736574a67072657365
+        74ac696e737472756374696f6e73ac696e737472756374696f6e73a56d6f64656ca56d6f64656ca66566666f7274a665
+        66666f7274a972657669657765727383a97265666572656e6365a97265666572656e6365a5636f756e740daa6879706f
+        74686573657390
+        """)?
+}
+
+test "Request.StartSpecRun has the daemon's bytes" {
+    check_gold(Request.StartSpecRun { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), name: "name", source: SpecRunSource.Inline { text: "text" }, planner: AgentPick { provider: "claude", profile: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), effort: .Some("effort"), model: .Some("model") }, coder: AgentPick { provider: "claude", profile: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), effort: .Some("effort"), model: .Some("model") }, options: SpecOptions { placement: Placement.Checkout, delivery: Delivery.NoCommit, rounds: 14, forge_review: true, session_per_stage: true, publish_spec: true, publish_report: true, checks_offline: true }, draft: .None }, """
+        81ac53746172745370656352756e87ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba46e
+        616d65a46e616d65a6736f7572636582a46b696e64a6696e6c696e65a474657874a474657874a7706c616e6e657284a8
+        70726f7669646572a6636c61756465a770726f66696c65c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca66566666f7274
+        a66566666f7274a56d6f64656ca56d6f64656ca5636f64657284a870726f7669646572a6636c61756465a770726f6669
+        6c65c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da66566666f7274a66566666f7274a56d6f64656ca56d6f64656ca76f
+        7074696f6e7388a9706c6163656d656e7481a46b696e64a8636865636b6f7574a864656c6976657279a96e6f5f636f6d
+        6d6974a6726f756e64730eac666f7267655f726576696577c3b173657373696f6e5f7065725f7374616765c3ac707562
+        6c6973685f73706563c3ae7075626c6973685f7265706f7274c3ae636865636b735f6f66666c696e65c3a56472616674
+        c0
+        """)?
+}
+
+test "Request.SaveSpecArtifact has the daemon's bytes" {
+    check_gold(Request.SaveSpecArtifact { spec_run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), kind: SpecArtifactKind.Spec, content: "content", artifact_url: .Some("artifact_url") }, """
+        81b05361766553706563417274696661637485ab737065635f72756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5eb163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba46b696e64a473706563a7
+        636f6e74656e74a7636f6e74656e74ac61727469666163745f75726cac61727469666163745f75726c
+        """)?
+}
+
+test "Request.SubmitSpecReport has the daemon's bytes" {
+    check_gold(Request.SubmitSpecReport { spec_run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), content: "content", artifact_url: .Some("artifact_url") }, """
+        81b05375626d6974537065635265706f727484ab737065635f72756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5cb163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da7636f6e74656e74a7636f
+        6e74656e74ac61727469666163745f75726cac61727469666163745f75726c
+        """)?
+}
+
+test "Request.SpecRound has the daemon's bytes" {
+    check_gold(Request.SpecRound { spec_run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), findings: .Some("findings") }, """
+        81a953706563526f756e6483ab737065635f72756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eb163616c6c65
+        725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba866696e64696e6773a866696e64696e6773
+        """)?
+}
+
+test "Request.SpecGate has the daemon's bytes" {
+    check_gold(Request.SpecGate { spec_run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), gate: GateKind.Spec, decision: GateDecision.Approve { options: .None, save_gate_action: true, manual_checked: ["manual_checked"], next: .None } }, """
+        81a8537065634761746584ab737065635f72756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cb163616c6c6572
+        5f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da467617465a473706563a86465636973696f6e
+        85a86465636973696f6ea7617070726f7665a76f7074696f6e73c0b0736176655f676174655f616374696f6ec3ae6d61
+        6e75616c5f636865636b656491ae6d616e75616c5f636865636b6564a46e657874c0
+        """)?
+}
+
+test "Request.GetSpecRun has the daemon's bytes" {
+    check_gold(Request.GetSpecRun { spec_run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81aa4765745370656352756e81ab737065635f72756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "Request.GetReviewConfig has the daemon's bytes" {
+    check_gold(Request.GetReviewConfig { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, """
+        81af476574526576696577436f6e66696781ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5b
+        """)?
+}
+
+test "Request.CancelReview has the daemon's bytes" {
+    check_gold(Request.CancelReview { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81ac43616e63656c52657669657781a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "Request.GetReview has the daemon's bytes" {
+    check_gold(Request.GetReview { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, "81a947657452657669657781a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d")?
+}
+
+test "Request.ListReviews has the daemon's bytes" {
+    check_gold(Request.ListReviews { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), limit: 15 }, """
+        81ab4c6973745265766965777382ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea56c69
+        6d69740f
+        """)?
+}
+
+test "Request.GetReviewDiff has the daemon's bytes" {
+    check_gold(Request.GetReviewDiff { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ad4765745265766965774469666681a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.SetFindingDecision has the daemon's bytes" {
+    check_gold(Request.SetFindingDecision { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), finding_id: 16, decision: .None, reason: .Some("reason") }, """
+        81b253657446696e64696e674465636973696f6e84a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5caa66696e64696e675f696410a86465636973696f6ec0a6726561736f6ea6726561736f6e
+        """)?
+}
+
+test "Request.SetFindingFeedback has the daemon's bytes" {
+    check_gold(Request.SetFindingFeedback { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), finding_id: 17, reaction: .None }, """
+        81b253657446696e64696e67466565646261636b83a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5daa66696e64696e675f696411a87265616374696f6ec0
+        """)?
+}
+
+test "Request.ClearReviewSuppression has the daemon's bytes" {
+    check_gold(Request.ClearReviewSuppression { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), suppression: ReviewSuppression { kind: SuppressionKind.Rule, value: "value", severity: .None, reason: "reason" } }, """
+        81b6436c6561725265766965775375707072657373696f6e82ac776f726b73706163655f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5eab7375707072657373696f6e84a46b696e64a472756c65a576616c7565a576616c7565a873657665
+        72697479c0a6726561736f6ea6726561736f6e
+        """)?
+}
+
+test "Request.GetReviewDiagram has the daemon's bytes" {
+    check_gold(Request.GetReviewDiagram { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), kind: DiagramKind.Sequence }, """
+        81b04765745265766965774469616772616d82a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba4
+        6b696e64a873657175656e6365
+        """)?
+}
+
+test "Request.GetKb has the daemon's bytes" {
+    check_gold(Request.GetKb { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81a54765744b6281ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "Request.UpdateKbEntry has the daemon's bytes" {
+    check_gold(Request.UpdateKbEntry { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), file: "file", content: "content" }, """
+        81ad5570646174654b62456e74727983ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da4
+        66696c65a466696c65a7636f6e74656e74a7636f6e74656e74
+        """)?
+}
+
+test "Request.ClearKbEntry has the daemon's bytes" {
+    check_gold(Request.ClearKbEntry { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), file: "file" }, """
+        81ac436c6561724b62456e74727982ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea466
+        696c65a466696c65
+        """)?
+}
+
+test "Request.ExportKb has the daemon's bytes" {
+    check_gold(Request.ExportKb { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81a84578706f72744b6281ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.GetReviewStats has the daemon's bytes" {
+    check_gold(Request.GetReviewStats { workspace_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, "81ae476574526576696577537461747381ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "Request.StartFixLoop has the daemon's bytes" {
+    check_gold(Request.StartFixLoop { review_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), max_iterations: .Some(18), provider: .Some("provider"), profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")) }, """
+        81ac53746172744669784c6f6f7084a97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5dae6d61785f
+        697465726174696f6e7312a870726f7669646572a870726f7669646572aa70726f66696c655f6964c4100190a1b2c3d4
+        7e5f8a9b0c1d2e3f4a5e
+        """)?
+}
+
+test "Request.CancelFixLoop has the daemon's bytes" {
+    check_gold(Request.CancelFixLoop { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ad43616e63656c4669784c6f6f7081ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.RunSandboxChecks has the daemon's bytes" {
+    check_gold(Request.RunSandboxChecks { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), target: .Some("target") }, """
+        81b052756e53616e64626f78436865636b7382ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5ca6746172676574a6746172676574
+        """)?
+}
+
+test "Request.GetSandboxChecks has the daemon's bytes" {
+    check_gold(Request.GetSandboxChecks { sandbox_run_id: "sandbox_run_id" }, """
+        81b047657453616e64626f78436865636b7381ae73616e64626f785f72756e5f6964ae73616e64626f785f72756e5f69
+        64
+        """)?
+}
+
+test "Request.ApproveSandboxChecks has the daemon's bytes" {
+    check_gold(Request.ApproveSandboxChecks { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), file_hash: "file_hash" }, """
+        81b4417070726f766553616e64626f78436865636b7382ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5da966696c655f68617368a966696c655f68617368
+        """)?
+}
+
+test "Request.RebuildGraph has the daemon's bytes" {
+    check_gold(Request.RebuildGraph { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), full: true }, """
+        81ac52656275696c64477261706882ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea466
+        756c6cc3
+        """)?
+}
+
+test "Request.QueryGraph has the daemon's bytes" {
+    check_gold(Request.QueryGraph { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), query: GraphQuery.Callers("Callers") }, """
+        81aa5175657279477261706882ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba5717565
+        727982a46b696e64a763616c6c657273a3617267a743616c6c657273
+        """)?
+}
+
+test "Request.ExportGraph has the daemon's bytes" {
+    check_gold(Request.ExportGraph { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), format: GraphFormat.Dot }, """
+        81ab4578706f7274477261706882ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca6666f
+        726d6174a3646f74
+        """)?
+}
+
+test "Request.CreateShellSession has the daemon's bytes" {
+    check_gold(Request.CreateShellSession { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), parent: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), role: SessionRole.Generic, title: .Some("title") }, """
+        81b24372656174655368656c6c53657373696f6e84ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5da6706172656e74c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea4726f6c65a747656e65726963a57469746c65
+        a57469746c65
+        """)?
+}
+
+test "Request.TrustReviewPacks has the daemon's bytes" {
+    check_gold(Request.TrustReviewPacks { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, """
+        81b054727573745265766965775061636b7383ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5bab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5c
+        """)?
+}
+
+test "Request.CreateAgentSession has the daemon's bytes" {
+    check_gold(Request.CreateAgentSession { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), parent: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), role: SessionRole.Generic, resume: .Some("resume"), initial_prompt: .Some("initial_prompt"), read_only: true, model: .Some("model"), effort: .Some("effort"), title: .Some("title") }, """
+        81b24372656174654167656e7453657373696f6e8bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5dab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5ea6706172656e74c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba4726f6c65a747656e65726963a6726573756d
+        65a6726573756d65ae696e697469616c5f70726f6d7074ae696e697469616c5f70726f6d7074a9726561645f6f6e6c79
+        c3a56d6f64656ca56d6f64656ca66566666f7274a66566666f7274a57469746c65a57469746c65
+        """)?
+}
+
+test "Request.SendSessionPrompt has the daemon's bytes" {
+    check_gold(Request.SendSessionPrompt { caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), text: "text", submit: true, when: PromptDelivery.Now }, """
+        81b153656e6453657373696f6e50726f6d707485b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5caa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da474657874a474657874a6
+        7375626d6974c3a47768656ea34e6f77
+        """)?
+}
+
+test "Request.SendShellCommand has the daemon's bytes" {
+    check_gold(Request.SendShellCommand { caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), command: "command" }, """
+        81b053656e645368656c6c436f6d6d616e6483b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5eaa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba7636f6d6d616e64a7636f6d
+        6d616e64
+        """)?
+}
+
+test "Request.CreateEditorSession has the daemon's bytes" {
+    check_gold(Request.CreateEditorSession { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), path: "path", line: .Some(19), read_only: true, autosave: true }, """
+        81b3437265617465456469746f7253657373696f6e85ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c
+        1d2e3f4a5ca470617468a470617468a46c696e6513a9726561645f6f6e6c79c3a86175746f73617665c3
+        """)?
+}
+
+test "Request.SetEditorAutosave has the daemon's bytes" {
+    check_gold(Request.SetEditorAutosave { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), autosave: true }, """
+        81b1536574456469746f724175746f7361766582aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5da86175746f73617665c3
+        """)?
+}
+
+test "Request.RevealInEditorSession has the daemon's bytes" {
+    check_gold(Request.RevealInEditorSession { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), line: 20, column: .Some(21) }, """
+        81b552657665616c496e456469746f7253657373696f6e83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c
+        1d2e3f4a5ea46c696e6514a6636f6c756d6e15
+        """)?
+}
+
+test "Request.SendEditorInput has the daemon's bytes" {
+    check_gold(Request.SendEditorInput { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), events: [] }, """
+        81af53656e64456469746f72496e70757482aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba6
+        6576656e747390
+        """)?
+}
+
+test "Request.SetEditorView has the daemon's bytes" {
+    check_gold(Request.SetEditorView { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), first_line: 22, line_count: 23 }, """
+        81ad536574456469746f725669657783aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa6669
+        7273745f6c696e6516aa6c696e655f636f756e7417
+        """)?
+}
+
+test "Request.EditorFind has the daemon's bytes" {
+    check_gold(Request.EditorFind { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), command: EditorFindCommand.Next }, """
+        81aa456469746f7246696e6482aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da7636f6d6d61
+        6e64a44e657874
+        """)?
+}
+
+test "Request.GetEditorConflict has the daemon's bytes" {
+    check_gold(Request.GetEditorConflict { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, """
+        81b1476574456469746f72436f6e666c69637481aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5e
+        """)?
+}
+
+test "Request.ReloadEditorBuffer has the daemon's bytes" {
+    check_gold(Request.ReloadEditorBuffer { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, """
+        81b252656c6f6164456469746f7242756666657281aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5b
+        """)?
+}
+
+test "Request.OverwriteEditorBuffer has the daemon's bytes" {
+    check_gold(Request.OverwriteEditorBuffer { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, """
+        81b54f7665727772697465456469746f7242756666657281aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c
+        1d2e3f4a5c
+        """)?
+}
+
+test "Request.CreateChildSession has the daemon's bytes" {
+    check_gold(Request.CreateChildSession { parent_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), kind: SessionKind.Shell, provider_id: .Some("claude"), profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), role: SessionRole.Generic, workspace_policy: ChildWorkspacePolicy.SameWorkspace, initial_prompt: .Some("initial_prompt") }, """
+        81b24372656174654368696c6453657373696f6e87b1706172656e745f73657373696f6e5f6964c4100190a1b2c3d47e
+        5f8a9b0c1d2e3f4a5da46b696e64a55368656c6cab70726f76696465725f6964a6636c61756465aa70726f66696c655f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea4726f6c65a747656e65726963b0776f726b73706163655f706f6c69
+        6379ad53616d65576f726b7370616365ae696e697469616c5f70726f6d7074ae696e697469616c5f70726f6d7074
+        """)?
+}
+
+test "Request.KillSession has the daemon's bytes" {
+    check_gold(Request.KillSession { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ab4b696c6c53657373696f6e81aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.CloseSession has the daemon's bytes" {
+    check_gold(Request.CloseSession { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81ac436c6f736553657373696f6e81aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "Request.RestartSession has the daemon's bytes" {
+    check_gold(Request.RestartSession { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, "81ae5265737461727453657373696f6e81aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d")?
+}
+
+test "Request.RenameSession has the daemon's bytes" {
+    check_gold(Request.RenameSession { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), title: .Some("title") }, """
+        81ad52656e616d6553657373696f6e82aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea57469
+        746c65a57469746c65
+        """)?
+}
+
+test "Request.SetSessionRole has the daemon's bytes" {
+    check_gold(Request.SetSessionRole { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), role: SessionRole.Generic }, """
+        81ae53657453657373696f6e526f6c6582aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba472
+        6f6c65a747656e65726963
+        """)?
+}
+
+test "Request.CreateContextEnvelope has the daemon's bytes" {
+    check_gold(Request.CreateContextEnvelope { envelope: ContextEnvelope { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), source_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), target_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), summary: .Some("summary"), instructions: .Some("instructions"), artifacts: [], git_context: .None, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), task_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), kind: .None, in_reply_to: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), acked_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }) } }, """
+        81b5437265617465436f6e74657874456e76656c6f706581a8656e76656c6f70658da26964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5cb1736f757263655f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5db174617267
+        65745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea773756d6d617279a773756d6d617279ac
+        696e737472756374696f6e73ac696e737472756374696f6e73a961727469666163747390ab6769745f636f6e74657874
+        c0aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa672756e5f6964c4100190a1b2c3d4
+        7e5f8a9b0c1d2e3f4a5ba77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64c0ab696e5f7265
+        706c795f746fc4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da861636b65645f6174b4323032362d31322d32385431303a
+        30303a30305a
+        """)?
+}
+
+test "Request.SendContext has the daemon's bytes" {
+    check_gold(Request.SendContext { source_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), target_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), spawn: .Some(SendContextSpawn { kind: SessionKind.Shell, provider_id: .Some("claude"), profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), role: SessionRole.Generic, workspace_policy: ChildWorkspacePolicy.SameWorkspace }), summary: .Some("summary"), instructions: .Some("instructions"), include_transcript: true, max_transcript_bytes: .Some(24) }, """
+        81ab53656e64436f6e7465787487b1736f757263655f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5eb17461726765745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba5737061776e85a46b69
+        6e64a55368656c6cab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5ca4726f6c65a747656e65726963b0776f726b73706163655f706f6c696379ad53616d65576f726b73
+        70616365a773756d6d617279a773756d6d617279ac696e737472756374696f6e73ac696e737472756374696f6e73b269
+        6e636c7564655f7472616e736372697074c3b46d61785f7472616e7363726970745f627974657318
+        """)?
+}
+
+test "Request.ListContextEnvelopes has the daemon's bytes" {
+    check_gold(Request.ListContextEnvelopes { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, """
+        81b44c697374436f6e74657874456e76656c6f70657381aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5d
+        """)?
+}
+
+test "Request.AttachTerminal has the daemon's bytes" {
+    check_gold(Request.AttachTerminal { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), size: PtySize { cols: 25, rows: 26, pixel_width: 27, pixel_height: 28 } }, """
+        81ae4174746163685465726d696e616c82ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea4
+        73697a6584a4636f6c7319a4726f77731aab706978656c5f77696474681bac706978656c5f6865696768741c
+        """)?
+}
+
+test "Request.DetachTerminal has the daemon's bytes" {
+    check_gold(Request.DetachTerminal { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ae4465746163685465726d696e616c81ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.WriteTerminalInput has the daemon's bytes" {
+    check_gold(Request.WriteTerminalInput { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), bytes: [1, 2] }, """
+        81b257726974655465726d696e616c496e70757482ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ca56279746573920102
+        """)?
+}
+
+test "Request.ResizeTerminal has the daemon's bytes" {
+    check_gold(Request.ResizeTerminal { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), size: PtySize { cols: 29, rows: 30, pixel_width: 31, pixel_height: 32 } }, """
+        81ae526573697a655465726d696e616c82ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da4
+        73697a6584a4636f6c731da4726f77731eab706978656c5f77696474681fac706978656c5f68656967687420
+        """)?
+}
+
+test "Request.FetchScrollback has the daemon's bytes" {
+    check_gold(Request.FetchScrollback { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), from_line: -33, count: 34 }, """
+        81af46657463685363726f6c6c6261636b83ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e
+        a966726f6d5f6c696e65d0dfa5636f756e7422
+        """)?
+}
+
+test "Request.SendSignal has the daemon's bytes" {
+    check_gold(Request.SendSignal { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), signal: Signal.SigInt, foreground: true }, """
+        81aa53656e645369676e616c83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca6536967496e74aa666f726567726f756e64c3
+        """)?
+}
+
+test "Request.ListAgentProviders has the daemon's bytes" {
+    check_gold(Request.ListAgentProviders, "b24c6973744167656e7450726f766964657273")?
+}
+
+test "Request.ListProviderUsage has the daemon's bytes" {
+    check_gold(Request.ListProviderUsage, "b14c69737450726f76696465725573616765")?
+}
+
+test "Request.GetUsageAnalytics has the daemon's bytes" {
+    check_gold(Request.GetUsageAnalytics { window_days: .Some(35) }, "81b14765745573616765416e616c797469637381ab77696e646f775f6461797323")?
+}
+
+test "Request.RefreshAgentDetection has the daemon's bytes" {
+    check_gold(Request.RefreshAgentDetection { provider_id: .Some("claude") }, "81b5526566726573684167656e74446574656374696f6e81ab70726f76696465725f6964a6636c61756465")?
+}
+
+test "Request.SetProviderExecutable has the daemon's bytes" {
+    check_gold(Request.SetProviderExecutable { provider_id: "claude", path: .Some("path") }, """
+        81b553657450726f766964657245786563757461626c6582ab70726f76696465725f6964a6636c61756465a470617468
+        a470617468
+        """)?
+}
+
+test "Request.SaveAgentProfile has the daemon's bytes" {
+    check_gold(Request.SaveAgentProfile { profile: AgentProfile { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), provider_id: "claude", name: "name", executable: .Some("executable"), config_dir: .Some("config_dir"), args: ["args"], created_at: Timestamp { text: "2026-12-28T10:00:00Z" } } }, """
+        81b0536176654167656e7450726f66696c6581a770726f66696c6587a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5cab70726f76696465725f6964a6636c61756465a46e616d65a46e616d65aa65786563757461626c65aa657865637574
+        61626c65aa636f6e6669675f646972aa636f6e6669675f646972a46172677391a461726773aa637265617465645f6174
+        b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "Request.RemoveAgentProfile has the daemon's bytes" {
+    check_gold(Request.RemoveAgentProfile { profile_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, """
+        81b252656d6f76654167656e7450726f66696c6581aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5d
+        """)?
+}
+
+test "Request.SuggestActions has the daemon's bytes" {
+    check_gold(Request.SuggestActions { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81ae53756767657374416374696f6e7381ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "Request.SetProjectActions has the daemon's bytes" {
+    check_gold(Request.SetProjectActions { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), actions: [] }, """
+        81b153657450726f6a656374416374696f6e7382aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5ba7616374696f6e7390
+        """)?
+}
+
+test "Request.RunAction has the daemon's bytes" {
+    check_gold(Request.RunAction { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), action_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, """
+        81a952756e416374696f6e82ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca961637469
+        6f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d
+        """)?
+}
+
+test "Request.DetectShareCandidates has the daemon's bytes" {
+    check_gold(Request.DetectShareCandidates { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, """
+        81b5446574656374536861726543616e6469646174657381aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c
+        1d2e3f4a5e
+        """)?
+}
+
+test "Request.SetProjectShares has the daemon's bytes" {
+    check_gold(Request.SetProjectShares { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), rules: [] }, """
+        81b053657450726f6a65637453686172657382aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b
+        a572756c657390
+        """)?
+}
+
+test "Request.RemoveShareRule has the daemon's bytes" {
+    check_gold(Request.RemoveShareRule { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), rule_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), cleanup: ShareCleanup.Leave }, """
+        81af52656d6f7665536861726552756c6583aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca7
+        72756c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da7636c65616e7570a56c65617665
+        """)?
+}
+
+test "Request.PreviewShares has the daemon's bytes" {
+    check_gold(Request.PreviewShares { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81ad5072657669657753686172657381ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "Request.GetShareStatus has the daemon's bytes" {
+    check_gold(Request.GetShareStatus { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81ae476574536861726553746174757381ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "Request.ApplyShares has the daemon's bytes" {
+    check_gold(Request.ApplyShares { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), only: .None }, """
+        81ab4170706c7953686172657382ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46f6e
+        6c79c0
+        """)?
+}
+
+test "Request.AdoptIntoShareStore has the daemon's bytes" {
+    check_gold(Request.AdoptIntoShareStore { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), path: "path" }, """
+        81b341646f7074496e746f536861726553746f726582aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5da470617468a470617468
+        """)?
+}
+
+test "Request.MaterializeFromShareStore has the daemon's bytes" {
+    check_gold(Request.MaterializeFromShareStore { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), path: "path", workspace_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }, """
+        81b94d6174657269616c697a6546726f6d536861726553746f726583aa70726f6a6563745f6964c4100190a1b2c3d47e
+        5f8a9b0c1d2e3f4a5ea470617468a470617468ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5b
+        """)?
+}
+
+test "Request.ListWorktreeIgnores has the daemon's bytes" {
+    check_gold(Request.ListWorktreeIgnores { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, """
+        81b34c697374576f726b7472656549676e6f72657381aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5c
+        """)?
+}
+
+test "Request.SetWorktreeIgnores has the daemon's bytes" {
+    check_gold(Request.SetWorktreeIgnores { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), rules: [] }, """
+        81b2536574576f726b7472656549676e6f72657382aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5da572756c657390
+        """)?
+}
+
+test "Request.OrchestrationStatus has the daemon's bytes" {
+    check_gold(Request.OrchestrationStatus, "b34f726368657374726174696f6e537461747573")?
+}
+
+test "Request.CreateRun has the daemon's bytes" {
+    check_gold(Request.CreateRun { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), objective: "objective", controller: ControllerSpec.None, integration: IntegrationPlacement.New, base: .Some("base"), parent_attempt_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, """
+        81a943726561746552756e88aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373696f
+        6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eaa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ba96f626a656374697665a96f626a656374697665aa636f6e74726f6c6c6572a46e6f6e65ab696e746567726174
+        696f6ea36e6577a462617365a462617365b1706172656e745f617474656d70745f6964c4100190a1b2c3d47e5f8a9b0c
+        1d2e3f4a5c
+        """)?
+}
+
+test "Request.ListRuns has the daemon's bytes" {
+    check_gold(Request.ListRuns { project_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), active_only: true }, """
+        81a84c69737452756e7382aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5dab6163746976655f
+        6f6e6c79c3
+        """)?
+}
+
+test "Request.GetRun has the daemon's bytes" {
+    check_gold(Request.GetRun { run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81a647657452756e81a672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "Request.UpdateRunBrief has the daemon's bytes" {
+    check_gold(Request.UpdateRunBrief { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), brief: "brief", expected_version: 36 }, """
+        81ae55706461746552756e427269656685aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73
+        657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5ca56272696566a56272696566b065787065637465645f76657273696f6e24
+        """)?
+}
+
+test "Request.CloseRun has the daemon's bytes" {
+    check_gold(Request.CloseRun { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), cancel: true, cleanup: true, pull_request: .Some(CloseRunPullRequest { title: "title", body: "body", draft: true, base: .Some("base") }) }, """
+        81a8436c6f736552756e86aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373696f6e
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea663
+        616e63656cc3a7636c65616e7570c3ac70756c6c5f7265717565737484a57469746c65a57469746c65a4626f6479a462
+        6f6479a56472616674c3a462617365a462617365
+        """)?
+}
+
+test "Request.ResumeRun has the daemon's bytes" {
+    check_gold(Request.ResumeRun { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")) }, """
+        81a9526573756d6552756e85aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373696f
+        6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cab
+        70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d
+        """)?
+}
+
+test "Request.CreateTask has the daemon's bytes" {
+    check_gold(Request.CreateTask { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), title: "title", spec: "spec", acceptance: "acceptance", after: [Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")], mode: WorkMode.Write, allow_subruns: true }, """
+        81aa4372656174655461736b89aa726571756573745f6964aa726571756573745f6964b163616c6c65725f7365737369
+        6f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b
+        a57469746c65a57469746c65a473706563a473706563aa616363657074616e6365aa616363657074616e6365a5616674
+        657291c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46d6f6465a57772697465ad616c6c6f775f73756272756e73c3
+        """)?
+}
+
+test "Request.StartAttempt has the daemon's bytes" {
+    check_gold(Request.StartAttempt { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), placement: AttemptPlacement.Worktree, branch: .Some("branch") }, """
+        81ac5374617274417474656d707487aa726571756573745f6964aa726571756573745f6964b163616c6c65725f736573
+        73696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5eab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ba9706c6163656d656e74a8776f726b74726565a66272616e6368a66272616e6368
+        """)?
+}
+
+test "Request.RunTask has the daemon's bytes" {
+    check_gold(Request.RunTask { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), title: "title", spec: "spec", acceptance: "acceptance", after: [Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")], mode: WorkMode.Write, allow_subruns: true, provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), placement: AttemptPlacement.Worktree, branch: .Some("branch") }, """
+        81a752756e5461736b8daa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373696f6e5f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da57469
+        746c65a57469746c65a473706563a473706563aa616363657074616e6365aa616363657074616e6365a5616674657291
+        c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea46d6f6465a57772697465ad616c6c6f775f73756272756e73c3ab70726f
+        76696465725f6964a6636c61756465aa70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba9706c61
+        63656d656e74a8776f726b74726565a66272616e6368a66272616e6368
+        """)?
+}
+
+test "Request.ReportAttempt has the daemon's bytes" {
+    check_gold(Request.ReportAttempt { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), attempt_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), outcome: ReportOutcome.Done, summary: "summary", verification: .Some("verification"), result_file: .Some("result_file") }, """
+        81ad5265706f7274417474656d707487aa726571756573745f6964aa726571756573745f6964b163616c6c65725f7365
+        7373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa617474656d70745f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5da76f7574636f6d65a4646f6e65a773756d6d617279a773756d6d617279ac766572696669636174696f
+        6eac766572696669636174696f6eab726573756c745f66696c65ab726573756c745f66696c65
+        """)?
+}
+
+test "Request.DecideTask has the daemon's bytes" {
+    check_gold(Request.DecideTask { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), expected_revision: 37, decision: TaskDecision.Accept { note: .Some("note") }, retry_provider_id: .Some("claude"), retry_profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, """
+        81aa4465636964655461736b87aa726571756573745f6964aa726571756573745f6964b163616c6c65725f7365737369
+        6f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5bb165787065637465645f7265766973696f6e25a86465636973696f6e81a661636365707481a46e6f7465a46e6f7465
+        b172657472795f70726f76696465725f6964a6636c61756465b072657472795f70726f66696c655f6964c4100190a1b2
+        c3d47e5f8a9b0c1d2e3f4a5c
+        """)?
+}
+
+test "Request.IntegrateTask has the daemon's bytes" {
+    check_gold(Request.IntegrateTask { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), how: IntegrateHow.Continue }, """
+        81ad496e746567726174655461736b84aa726571756573745f6964aa726571756573745f6964b163616c6c65725f7365
+        7373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5ea3686f77a8636f6e74696e7565
+        """)?
+}
+
+test "Request.CleanupTask has the daemon's bytes" {
+    check_gold(Request.CleanupTask { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), keep_worktree: true }, """
+        81ab436c65616e75705461736b84aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373
+        696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5cad6b6565705f776f726b74726565c3
+        """)?
+}
+
+test "Request.ReviewTask has the daemon's bytes" {
+    check_gold(Request.ReviewTask { task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), patch: true }, "81aa5265766965775461736b82a77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da57061746368c3")?
+}
+
+test "Request.PostMessage has the daemon's bytes" {
+    check_gold(Request.PostMessage { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), address: "address", kind: ContextKind.Message, body: "body", in_reply_to: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) }, """
+        81ab506f73744d65737361676587aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373
+        696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5ba761646472657373a761646472657373a46b696e64a76d657373616765a4626f6479a4626f6479ab696e5f7265706c
+        795f746fc4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c
+        """)?
+}
+
+test "Request.ReadInbox has the daemon's bytes" {
+    check_gold(Request.ReadInbox { session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), unread_only: true, limit: 38, ack: [Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")] }, """
+        81a952656164496e626f7885aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da672756e5f6964
+        c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eab756e726561645f6f6e6c79c3a56c696d697426a361636b91c4100190a1
+        b2c3d47e5f8a9b0c1d2e3f4a5b
+        """)?
+}
+
+test "Request.WatchInbox has the daemon's bytes" {
+    check_gold(Request.WatchInbox { session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")) }, """
+        81aa5761746368496e626f7882aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca672756e5f69
+        64c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d
+        """)?
+}
+
+test "Request.SubscribeSession has the daemon's bytes" {
+    check_gold(Request.SubscribeSession { caller_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), events: [SessionEvent.Idle] }, """
+        81b053756273637269626553657373696f6e83b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5eaa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba66576656e747391a469646c
+        65
+        """)?
+}
+
+test "Request.UnsubscribeSession has the daemon's bytes" {
+    check_gold(Request.UnsubscribeSession { caller_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, """
+        81b2556e73756273637269626553657373696f6e82b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e
+        5f8a9b0c1d2e3f4a5caa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5d
+        """)?
+}
+
+test "Request.ListSessionSubscriptions has the daemon's bytes" {
+    check_gold(Request.ListSessionSubscriptions { caller_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, """
+        81b84c69737453657373696f6e537562736372697074696f6e7381b163616c6c65725f73657373696f6e5f6964c41001
+        90a1b2c3d47e5f8a9b0c1d2e3f4a5e
+        """)?
+}
+
+test "Request.ListRunState has the daemon's bytes" {
+    check_gold(Request.ListRunState { run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), prefix: .Some("prefix") }, """
+        81ac4c69737452756e537461746582a672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba6707265666978a6
+        707265666978
+        """)?
+}
+
+test "Request.GetRunState has the daemon's bytes" {
+    check_gold(Request.GetRunState { run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), key: "key" }, "81ab47657452756e537461746582a672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca36b6579a36b6579")?
+}
+
+test "Request.SetRunState has the daemon's bytes" {
+    check_gold(Request.SetRunState { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), key: "key", value_json: "value_json", expected_version: 39 }, """
+        81ab53657452756e537461746586aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73657373
+        696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5ea36b6579a36b6579aa76616c75655f6a736f6eaa76616c75655f6a736f6eb065787065637465645f76657273696f6e
+        27
+        """)?
+}
+
+test "Request.DeleteRunState has the daemon's bytes" {
+    check_gold(Request.DeleteRunState { request_id: .Some("request_id"), caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), key: "key", expected_version: 40 }, """
+        81ae44656c65746552756e537461746585aa726571756573745f6964aa726571756573745f6964b163616c6c65725f73
+        657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5ca36b6579a36b6579b065787065637465645f76657273696f6e28
+        """)?
+}
+
+test "Request.ReportAgentActivity has the daemon's bytes" {
+    check_gold(Request.ReportAgentActivity { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), state: ActivityState.Unknown, source: "source", question: true }, """
+        81b35265706f72744167656e74416374697669747984aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5da57374617465a7756e6b6e6f776ea6736f75726365a6736f75726365a87175657374696f6ec3
+        """)?
+}

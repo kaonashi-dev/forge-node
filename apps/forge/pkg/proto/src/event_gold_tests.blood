@@ -1,0 +1,421 @@
+namespace proto
+
+// Generated from crates/protocol with bytes from `crates/wire-gold`; one test per variant.
+
+test "DaemonEvent.FactoryReset has the daemon's bytes" {
+    check_gold(DaemonEvent.FactoryReset, "ac466163746f72795265736574")?
+}
+
+test "DaemonEvent.ProjectGroupCreated has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectGroupCreated(ProjectGroup { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), name: "name", created_at: Timestamp { text: "2026-12-28T10:00:00Z" } }), """
+        81b350726f6a65637447726f75704372656174656483a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba46e616d65
+        a46e616d65aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.ProjectGroupUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectGroupUpdated(ProjectGroup { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), name: "name", created_at: Timestamp { text: "2026-12-28T10:00:00Z" } }), """
+        81b350726f6a65637447726f75705570646174656483a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46e616d65
+        a46e616d65aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.ProjectGroupRemoved has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectGroupRemoved { project_group_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d") }, """
+        81b350726f6a65637447726f757052656d6f76656481b070726f6a6563745f67726f75705f6964c4100190a1b2c3d47e
+        5f8a9b0c1d2e3f4a5d
+        """)?
+}
+
+test "DaemonEvent.ProjectAdded has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectAdded(Project { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), project_group_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), name: "name", icon: .Some("icon"), icon_image: .Some("icon_image"), root_path: "root_path", git_root: .Some("git_root"), created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, last_opened_at: Timestamp { text: "2026-12-28T10:00:00Z" } }), """
+        81ac50726f6a656374416464656489a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eb070726f6a6563745f67726f
+        75705f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba46e616d65a46e616d65a469636f6ea469636f6eaa69636f6e
+        5f696d616765aa69636f6e5f696d616765a9726f6f745f70617468a9726f6f745f70617468a86769745f726f6f74a867
+        69745f726f6f74aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c6173745f6f7065
+        6e65645f6174b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.ProjectUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectUpdated(Project { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), project_group_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), name: "name", icon: .Some("icon"), icon_image: .Some("icon_image"), root_path: "root_path", git_root: .Some("git_root"), created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, last_opened_at: Timestamp { text: "2026-12-28T10:00:00Z" } }), """
+        81ae50726f6a6563745570646174656489a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cb070726f6a6563745f67
+        726f75705f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da46e616d65a46e616d65a469636f6ea469636f6eaa6963
+        6f6e5f696d616765aa69636f6e5f696d616765a9726f6f745f70617468a9726f6f745f70617468a86769745f726f6f74
+        a86769745f726f6f74aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c6173745f6f
+        70656e65645f6174b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.ProjectRemoved has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectRemoved { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e") }, "81ae50726f6a65637452656d6f76656481aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e")?
+}
+
+test "DaemonEvent.WorkspaceCreated has the daemon's bytes" {
+    check_gold(DaemonEvent.WorkspaceCreated(Workspace { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), kind: WorkspaceKind.Main, path: "path", branch: .Some("branch"), display_name: .Some("display_name"), managed_by_app: true, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, status: WorkspaceStatus { dirty: true, head: .Some("head"), ahead: .Some(1), behind: .Some(2), measured_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }) } }), """
+        81b0576f726b73706163654372656174656489a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5baa70726f6a656374
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a44d61696ea470617468a470617468a66272616e6368
+        a66272616e6368ac646973706c61795f6e616d65ac646973706c61795f6e616d65ae6d616e616765645f62795f617070
+        c3aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa673746174757385a56469727479c3
+        a468656164a468656164a5616865616401a6626568696e6402ab6d656173757265645f6174b4323032362d31322d3238
+        5431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.WorkspaceUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.WorkspaceUpdated(Workspace { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), kind: WorkspaceKind.Main, path: "path", branch: .Some("branch"), display_name: .Some("display_name"), managed_by_app: true, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, status: WorkspaceStatus { dirty: true, head: .Some("head"), ahead: .Some(3), behind: .Some(4), measured_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }) } }), """
+        81b0576f726b73706163655570646174656489a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5daa70726f6a656374
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea46b696e64a44d61696ea470617468a470617468a66272616e6368
+        a66272616e6368ac646973706c61795f6e616d65ac646973706c61795f6e616d65ae6d616e616765645f62795f617070
+        c3aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa673746174757385a56469727479c3
+        a468656164a468656164a5616865616403a6626568696e6404ab6d656173757265645f6174b4323032362d31322d3238
+        5431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.WorkspaceRemoved has the daemon's bytes" {
+    check_gold(DaemonEvent.WorkspaceRemoved { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, """
+        81b0576f726b737061636552656d6f76656481ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5b
+        """)?
+}
+
+test "DaemonEvent.SessionCreated has the daemon's bytes" {
+    check_gold(DaemonEvent.SessionCreated(Session { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), kind: SessionKind.Shell, role: SessionRole.Generic, parent_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), root_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), terminal_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), editor: .None, agent_provider_id: .Some("claude"), agent_profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), title: SessionTitle { user: .Some("user"), terminal: .Some("terminal") }, state: SessionState.Starting, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, launch_command: .Some("launch_command"), last_activity_at: Timestamp { text: "2026-12-28T10:00:00Z" }, ended_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }), base_commit: .Some("base_commit"), activity: AgentActivity { state: ActivityState.Unknown, since: Timestamp { text: "2026-12-28T10:00:00Z" }, evidence: .None }, action: .None, background: true }), """
+        81ae53657373696f6e43726561746564de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cac776f726b737061
+        63655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da46b696e64a55368656c6ca4726f6c65a747656e65726963b1
+        706172656e745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eaf726f6f745f73657373696f6e
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ca6656469746f72c0b16167656e745f70726f76696465725f6964a6636c61756465b06167656e745f70726f6669
+        6c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da57469746c6582a475736572a475736572a87465726d696e61
+        6ca87465726d696e616ca57374617465a85374617274696e67aa637265617465645f6174b4323032362d31322d323854
+        31303a30303a30305aae6c61756e63685f636f6d6d616e64ae6c61756e63685f636f6d6d616e64b06c6173745f616374
+        69766974795f6174b4323032362d31322d32385431303a30303a30305aa8656e6465645f6174b4323032362d31322d32
+        385431303a30303a30305aab626173655f636f6d6d6974ab626173655f636f6d6d6974a8616374697669747983a57374
+        617465a7756e6b6e6f776ea573696e6365b4323032362d31322d32385431303a30303a30305aa865766964656e6365c0
+        a6616374696f6ec0aa6261636b67726f756e64c3
+        """)?
+}
+
+test "DaemonEvent.SessionUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.SessionUpdated(Session { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), kind: SessionKind.Shell, role: SessionRole.Generic, parent_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), root_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), terminal_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), editor: .None, agent_provider_id: .Some("claude"), agent_profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), title: SessionTitle { user: .Some("user"), terminal: .Some("terminal") }, state: SessionState.Starting, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, launch_command: .Some("launch_command"), last_activity_at: Timestamp { text: "2026-12-28T10:00:00Z" }, ended_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }), base_commit: .Some("base_commit"), activity: AgentActivity { state: ActivityState.Unknown, since: Timestamp { text: "2026-12-28T10:00:00Z" }, evidence: .None }, action: .None, background: true }), """
+        81ae53657373696f6e55706461746564de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eac776f726b737061
+        63655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba46b696e64a55368656c6ca4726f6c65a747656e65726963b1
+        706172656e745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caf726f6f745f73657373696f6e
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5dab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ea6656469746f72c0b16167656e745f70726f76696465725f6964a6636c61756465b06167656e745f70726f6669
+        6c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba57469746c6582a475736572a475736572a87465726d696e61
+        6ca87465726d696e616ca57374617465a85374617274696e67aa637265617465645f6174b4323032362d31322d323854
+        31303a30303a30305aae6c61756e63685f636f6d6d616e64ae6c61756e63685f636f6d6d616e64b06c6173745f616374
+        69766974795f6174b4323032362d31322d32385431303a30303a30305aa8656e6465645f6174b4323032362d31322d32
+        385431303a30303a30305aab626173655f636f6d6d6974ab626173655f636f6d6d6974a8616374697669747983a57374
+        617465a7756e6b6e6f776ea573696e6365b4323032362d31322d32385431303a30303a30305aa865766964656e6365c0
+        a6616374696f6ec0aa6261636b67726f756e64c3
+        """)?
+}
+
+test "DaemonEvent.SessionRemoved has the daemon's bytes" {
+    check_gold(DaemonEvent.SessionRemoved { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81ae53657373696f6e52656d6f76656481aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "DaemonEvent.ClipboardStore has the daemon's bytes" {
+    check_gold(DaemonEvent.ClipboardStore { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), text: "text" }, """
+        81ae436c6970626f61726453746f726582ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da4
+        74657874a474657874
+        """)?
+}
+
+test "DaemonEvent.EditorFrame has the daemon's bytes" {
+    check_gold(DaemonEvent.EditorFrame { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), frame: EditorFrame { buffer_id: 5, doc_version: 6, first_line: 7, total_lines: 8, hidden_lines: 9, hidden_above: 10, rows: [], clipped: true, folded: [], caret: EditorPlace { line: 11, column: 12 }, selection: [], extra_carets: [], decorations: [] } }, """
+        81ab456469746f724672616d6582aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea56672616d
+        658da96275666665725f696405ab646f635f76657273696f6e06aa66697273745f6c696e6507ab746f74616c5f6c696e
+        657308ac68696464656e5f6c696e657309ac68696464656e5f61626f76650aa4726f777390a7636c6970706564c3a666
+        6f6c64656490a5636172657482a46c696e650ba6636f6c756d6e0ca973656c656374696f6e90ac65787472615f636172
+        65747390ab6465636f726174696f6e7390
+        """)?
+}
+
+test "DaemonEvent.EditorFocusRequested has the daemon's bytes" {
+    check_gold(DaemonEvent.EditorFocusRequested { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), path: "path" }, """
+        81b4456469746f72466f63757352657175657374656483aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468a470617468
+        """)?
+}
+
+test "DaemonEvent.TerminalDelta has the daemon's bytes" {
+    check_gold(DaemonEvent.TerminalDelta { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), delta: TerminalDelta { seq: 13, rows: [], patches: [], scrollback_len: 14, scrollback_generation: 15, scrolled_lines: 16, cursor: Cursor { line: 17, col: 18, shape: CursorShape.Block, visible: true }, modes: TermModes { alt_screen: true, bracketed_paste: true, app_cursor_keys: true, app_keypad: true, mouse_mode: MouseMode.Off, mouse_sgr: true, focus_events: true } } }, """
+        81ad5465726d696e616c44656c746182ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da564
+        656c746188a37365710da4726f777390a77061746368657390ae7363726f6c6c6261636b5f6c656e0eb57363726f6c6c
+        6261636b5f67656e65726174696f6e0fae7363726f6c6c65645f6c696e657310a6637572736f7284a46c696e6511a363
+        6f6c12a57368617065a5426c6f636ba776697369626c65c3a56d6f64657387aa616c745f73637265656ec3af62726163
+        6b657465645f7061737465c3af6170705f637572736f725f6b657973c3aa6170705f6b6579706164c3aa6d6f7573655f
+        6d6f6465a34f6666a96d6f7573655f736772c3ac666f6375735f6576656e7473c3
+        """)?
+}
+
+test "DaemonEvent.TerminalResync has the daemon's bytes" {
+    check_gold(DaemonEvent.TerminalResync { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), snapshot: TerminalSnapshot { seq: 19, size: PtySize { cols: 20, rows: 21, pixel_width: 22, pixel_height: 23 }, visible: [], scrollback_tail: [], scrollback_len: 24, scrollback_generation: 25, cursor: Cursor { line: 26, col: 27, shape: CursorShape.Block, visible: true }, modes: TermModes { alt_screen: true, bracketed_paste: true, app_cursor_keys: true, app_keypad: true, mouse_mode: MouseMode.Off, mouse_sgr: true, focus_events: true }, title: .Some("title") } }, """
+        81ae5465726d696e616c526573796e6382ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea8
+        736e617073686f7489a373657113a473697a6584a4636f6c7314a4726f777315ab706978656c5f776964746816ac7069
+        78656c5f68656967687417a776697369626c6590af7363726f6c6c6261636b5f7461696c90ae7363726f6c6c6261636b
+        5f6c656e18b57363726f6c6c6261636b5f67656e65726174696f6e19a6637572736f7284a46c696e651aa3636f6c1ba5
+        7368617065a5426c6f636ba776697369626c65c3a56d6f64657387aa616c745f73637265656ec3af627261636b657465
+        645f7061737465c3af6170705f637572736f725f6b657973c3aa6170705f6b6579706164c3aa6d6f7573655f6d6f6465
+        a34f6666a96d6f7573655f736772c3ac666f6375735f6576656e7473c3a57469746c65a57469746c65
+        """)?
+}
+
+test "DaemonEvent.TerminalActivity has the daemon's bytes" {
+    check_gold(DaemonEvent.TerminalActivity { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, """
+        81b05465726d696e616c416374697669747981ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5b
+        """)?
+}
+
+test "DaemonEvent.TerminalBell has the daemon's bytes" {
+    check_gold(DaemonEvent.TerminalBell { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }, "81ac5465726d696e616c42656c6c81ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+test "DaemonEvent.ProviderUsageChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.ProviderUsageChanged { usage: [] }, "81b450726f766964657255736167654368616e67656481a5757361676590")?
+}
+
+test "DaemonEvent.AgentProfilesChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.AgentProfilesChanged { profiles: [] }, "81b44167656e7450726f66696c65734368616e67656481a870726f66696c657390")?
+}
+
+test "DaemonEvent.ProjectSharesChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectSharesChanged { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), rules: [] }, """
+        81b450726f6a6563745368617265734368616e67656482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5da572756c657390
+        """)?
+}
+
+test "DaemonEvent.ProjectActionsChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectActionsChanged { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), actions: [] }, """
+        81b550726f6a656374416374696f6e734368616e67656482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c
+        1d2e3f4a5ea7616374696f6e7390
+        """)?
+}
+
+test "DaemonEvent.ProjectWorktreeIgnoresChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.ProjectWorktreeIgnoresChanged { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), rules: [] }, """
+        81bd50726f6a656374576f726b7472656549676e6f7265734368616e67656482aa70726f6a6563745f6964c4100190a1
+        b2c3d47e5f8a9b0c1d2e3f4a5ba572756c657390
+        """)?
+}
+
+test "DaemonEvent.SharesApplied has the daemon's bytes" {
+    check_gold(DaemonEvent.SharesApplied { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), trigger: ShareTrigger.Created, actions: [], error: .Some("error") }, """
+        81ad5368617265734170706c69656484ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca7
+        74726967676572a743726561746564a7616374696f6e7390a56572726f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.AgentDetectionChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.AgentDetectionChanged { results: [] }, "81b54167656e74446574656374696f6e4368616e67656481a7726573756c747390")?
+}
+
+test "DaemonEvent.RemoteRefsUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.RemoteRefsUpdated { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), remote: "remote", updated: 28, error: .Some("error") }, """
+        81b152656d6f7465526566735570646174656484aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5da672656d6f7465a672656d6f7465a7757064617465641ca56572726f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.PullRequestOpened has the daemon's bytes" {
+    check_gold(DaemonEvent.PullRequestOpened { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), url: .Some("url"), error: .Some("error"), session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }, """
+        81b150756c6c526571756573744f70656e656484ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ea375726ca375726ca56572726f72a56572726f72aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5b
+        """)?
+}
+
+test "DaemonEvent.PullRequestDraftReady has the daemon's bytes" {
+    check_gold(DaemonEvent.PullRequestDraftReady { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), draft: PullRequestDraft { title: "title", body: "body", branch: "branch", commit_message: "commit_message" } }, """
+        81b550756c6c526571756573744472616674526561647983ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5caa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da5647261667484a57469746c
+        65a57469746c65a4626f6479a4626f6479a66272616e6368a66272616e6368ae636f6d6d69745f6d657373616765ae63
+        6f6d6d69745f6d657373616765
+        """)?
+}
+
+test "DaemonEvent.SpecRunUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.SpecRunUpdated(SpecRunView { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), name: "name", stage: SpecStage.Drafting, draft: .None, route: Route.Short, source: SourceRef { kind: "kind", reference: "reference", sha256: .Some("sha256") }, planner: AgentPick { provider: "claude", profile: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), effort: .Some("effort"), model: .Some("model") }, coder: AgentPick { provider: "claude", profile: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), effort: .Some("effort"), model: .Some("model") }, options: SpecOptions { placement: Placement.Checkout, delivery: Delivery.NoCommit, rounds: 29, forge_review: true, session_per_stage: true, publish_spec: true, publish_report: true, checks_offline: true }, sessions: [], coder_workspace_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")), base_commit: .Some("base_commit"), dirty_at_launch: ["dirty_at_launch"], ledger_run: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), tasks: [Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")], current_task: 30, round: 31, gate: .None, checks: [], deviations: ["deviations"], review_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), spec_sha256: .Some("spec_sha256"), plan_sha256: .Some("plan_sha256"), has_research: true, has_plan: true, has_report: true, spec_artifact_url: .Some("spec_artifact_url"), report_artifact_url: .Some("report_artifact_url"), outcome: .None, manual_checked: ["manual_checked"], attention: .Some("attention"), last_reason: .Some("last_reason"), spec_warnings: ["spec_warnings"], spec_changes: .None, suggested_risks: [], created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, updated_at: Timestamp { text: "2026-12-28T10:00:00Z" } }), """
+        81ae5370656352756e55706461746564de0027a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eaa70726f6a656374
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5ca46e616d65a46e616d65a57374616765a86472616674696e67a56472616674c0a5726f757465a573686f7274
+        a6736f7572636583a46b696e64a46b696e64a97265666572656e6365a97265666572656e6365a6736861323536a67368
+        61323536a7706c616e6e657284a870726f7669646572a6636c61756465a770726f66696c65c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5da66566666f7274a66566666f7274a56d6f64656ca56d6f64656ca5636f64657284a870726f76696465
+        72a6636c61756465a770726f66696c65c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea66566666f7274a66566666f7274
+        a56d6f64656ca56d6f64656ca76f7074696f6e7388a9706c6163656d656e7481a46b696e64a8636865636b6f7574a864
+        656c6976657279a96e6f5f636f6d6d6974a6726f756e64731dac666f7267655f726576696577c3b173657373696f6e5f
+        7065725f7374616765c3ac7075626c6973685f73706563c3ae7075626c6973685f7265706f7274c3ae636865636b735f
+        6f66666c696e65c3a873657373696f6e7390b2636f6465725f776f726b73706163655f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5bab626173655f636f6d6d6974ab626173655f636f6d6d6974af64697274795f61745f6c61756e636891
+        af64697274795f61745f6c61756e6368aa6c65646765725f72756ec4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca57461
+        736b7391c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5dac63757272656e745f7461736b1ea5726f756e641fa467617465
+        c0a6636865636b7390aa646576696174696f6e7391aa646576696174696f6e73a97265766965775f6964c4100190a1b2
+        c3d47e5f8a9b0c1d2e3f4a5eab737065635f736861323536ab737065635f736861323536ab706c616e5f736861323536
+        ab706c616e5f736861323536ac6861735f7265736561726368c3a86861735f706c616ec3aa6861735f7265706f7274c3
+        b1737065635f61727469666163745f75726cb1737065635f61727469666163745f75726cb37265706f72745f61727469
+        666163745f75726cb37265706f72745f61727469666163745f75726ca76f7574636f6d65c0ae6d616e75616c5f636865
+        636b656491ae6d616e75616c5f636865636b6564a9617474656e74696f6ea9617474656e74696f6eab6c6173745f7265
+        61736f6eab6c6173745f726561736f6ead737065635f7761726e696e677391ad737065635f7761726e696e6773ac7370
+        65635f6368616e676573c0af7375676765737465645f7269736b7390aa637265617465645f6174b4323032362d31322d
+        32385431303a30303a30305aaa757064617465645f6174b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.ReviewUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.ReviewUpdated { run: ReviewRun { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), target: ReviewTarget.Workspace { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), base: .Some("base") }, head_oid: "head_oid", base_oid: .Some("base_oid"), tier: Tier.Quick, preset: "preset", provider: "provider", status: ReviewStatus.Queued, stage: .None, summary: "summary", score: .Some(0.5), verdict: .None, error: .Some("error"), session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), coverage: Coverage { included: ["included"], excluded: ["excluded"], truncated: ["truncated"], redactions: 32, notes: ["notes"], rules: ["rules"], withheld: ["withheld"], unverified: 33, proposed: 34, without_reachability: 35, hypotheses: [], acknowledged_scope: .Some("acknowledged_scope"), intent: .None, late: .Some(36) }, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, finished_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }), branch: .Some("branch"), tree_oid: .Some("tree_oid"), diagrams: [], auto_approvable: true, reviewers: 37, schema_version: SchemaVersion.V1, sandbox_run_id: .Some("sandbox_run_id") } }, """
+        81ad5265766965775570646174656481a372756ede0019a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f72
+        6b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca674617267657483a46b696e64a9776f726b737061
+        6365ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da462617365a462617365a868656164
+        5f6f6964a8686561645f6f6964a8626173655f6f6964a8626173655f6f6964a474696572a5717569636ba67072657365
+        74a6707265736574a870726f7669646572a870726f7669646572a6737461747573a6517565756564a57374616765c0a7
+        73756d6d617279a773756d6d617279a573636f7265ca3f000000a776657264696374c0a56572726f72a56572726f72aa
+        73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea8636f7665726167658ea8696e636c7564656491
+        a8696e636c75646564a86578636c7564656491a86578636c75646564a97472756e636174656491a97472756e63617465
+        64aa726564616374696f6e7320a56e6f74657391a56e6f746573a572756c657391a572756c6573a87769746868656c64
+        91a87769746868656c64aa756e766572696669656421a870726f706f73656422b4776974686f75745f72656163686162
+        696c69747923aa6879706f74686573657390b261636b6e6f776c65646765645f73636f7065b261636b6e6f776c656467
+        65645f73636f7065a6696e74656e74c0a46c61746524aa637265617465645f6174b4323032362d31322d32385431303a
+        30303a30305aab66696e69736865645f6174b4323032362d31322d32385431303a30303a30305aa66272616e6368a662
+        72616e6368a8747265655f6f6964a8747265655f6f6964a86469616772616d7390af6175746f5f617070726f7661626c
+        65c3a972657669657765727325ae736368656d615f76657273696f6ea27631ae73616e64626f785f72756e5f6964ae73
+        616e64626f785f72756e5f6964
+        """)?
+}
+
+test "DaemonEvent.SandboxChecksFinished has the daemon's bytes" {
+    check_gold(DaemonEvent.SandboxChecksFinished(SandboxRun { id: "id", workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), review_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), targets: [], error: .Some("error"), unapproved_hash: .Some("unapproved_hash"), started_at: Timestamp { text: "2026-12-28T10:00:00Z" }, finished_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }) }), """
+        81b553616e64626f78436865636b7346696e697368656488a26964a26964ac776f726b73706163655f6964c4100190a1
+        b2c3d47e5f8a9b0c1d2e3f4a5ba97265766965775f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca7746172676574
+        7390a56572726f72a56572726f72af756e617070726f7665645f68617368af756e617070726f7665645f68617368aa73
+        7461727465645f6174b4323032362d31322d32385431303a30303a30305aab66696e69736865645f6174b4323032362d
+        31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.GraphIndexed has the daemon's bytes" {
+    check_gold(DaemonEvent.GraphIndexed { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), error: .Some("error") }, """
+        81ac4772617068496e646578656482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da5657272
+        6f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.FixLoopUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.FixLoopUpdated { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), iteration: 38, findings: 39, done: true, error: .Some("error") }, """
+        81ae4669784c6f6f705570646174656485ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5e
+        a9697465726174696f6e26a866696e64696e677327a4646f6e65c3a56572726f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.CommitMessageDrafted has the daemon's bytes" {
+    check_gold(DaemonEvent.CommitMessageDrafted { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), draft: .None, error: .Some("error") }, """
+        81b4436f6d6d69744d6573736167654472616674656483ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5ba56472616674c0a56572726f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.PullRequestsUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.PullRequestsUpdated { state: PullRequestState { pull_requests: [], viewers: [], sources: [], failures: [], error: .Some("error"), refreshed_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }), project_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")) } }, """
+        81b350756c6c52657175657374735570646174656481a5737461746587ad70756c6c5f726571756573747390a7766965
+        7765727390a7736f757263657390a86661696c7572657390a56572726f72a56572726f72ac7265667265736865645f61
+        74b4323032362d31322d32385431303a30303a30305aaa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5c
+        """)?
+}
+
+test "DaemonEvent.PullRequestFetched has the daemon's bytes" {
+    check_gold(DaemonEvent.PullRequestFetched { host: "host", repository: "repository", number: 40, error: .Some("error") }, """
+        81b250756c6c526571756573744665746368656484a4686f7374a4686f7374aa7265706f7369746f7279aa7265706f73
+        69746f7279a66e756d62657228a56572726f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.PullRequestMergeContextRead has the daemon's bytes" {
+    check_gold(DaemonEvent.PullRequestMergeContextRead { host: "host", repository: "repository", number: 41, context: .None, error: .Some("error") }, """
+        81bb50756c6c526571756573744d65726765436f6e746578745265616485a4686f7374a4686f7374aa7265706f736974
+        6f7279aa7265706f7369746f7279a66e756d62657229a7636f6e74657874c0a56572726f72a56572726f72
+        """)?
+}
+
+test "DaemonEvent.PullRequestMerged has the daemon's bytes" {
+    check_gold(DaemonEvent.PullRequestMerged { host: "host", repository: "repository", number: 42, error: .Some("error"), queued: .Some("queued") }, """
+        81b150756c6c526571756573744d657267656485a4686f7374a4686f7374aa7265706f7369746f7279aa7265706f7369
+        746f7279a66e756d6265722aa56572726f72a56572726f72a6717565756564a6717565756564
+        """)?
+}
+
+test "DaemonEvent.FileChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.FileChanged { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"), path: "path" }, """
+        81ab46696c654368616e67656482ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da47061
+        7468a470617468
+        """)?
+}
+
+test "DaemonEvent.DaemonNotice has the daemon's bytes" {
+    check_gold(DaemonEvent.DaemonNotice { level: NoticeLevel.Warning, message: "message" }, "81ac4461656d6f6e4e6f7469636582a56c6576656ca75761726e696e67a76d657373616765a76d657373616765")?
+}
+
+test "DaemonEvent.DaemonShuttingDown has the daemon's bytes" {
+    check_gold(DaemonEvent.DaemonShuttingDown { reason: "reason" }, "81b24461656d6f6e5368757474696e67446f776e81a6726561736f6ea6726561736f6e")?
+}
+
+test "DaemonEvent.RunUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.RunUpdated(Run { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), objective: "objective", brief: "brief", brief_version: 43, controller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), integration_workspace_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), base: .Some("base"), parent_attempt_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), status: RunStatus.Active, revision: 44, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, updated_at: Timestamp { text: "2026-12-28T10:00:00Z" }, closed_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }) }), """
+        81aa52756e557064617465648ea26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5eaa70726f6a6563745f6964c41001
+        90a1b2c3d47e5f8a9b0c1d2e3f4a5ba96f626a656374697665a96f626a656374697665a56272696566a56272696566ad
+        62726965665f76657273696f6e2bb5636f6e74726f6c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5cb8696e746567726174696f6e5f776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5da462617365a462617365b1706172656e745f617474656d70745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea6
+        737461747573a6616374697665a87265766973696f6e2caa637265617465645f6174b4323032362d31322d3238543130
+        3a30303a30305aaa757064617465645f6174b4323032362d31322d32385431303a30303a30305aa9636c6f7365645f61
+        74b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.TaskUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.TaskUpdated(Task { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), title: "title", spec: "spec", acceptance: "acceptance", after: [Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")], mode: WorkMode.Write, allow_subruns: true, status: TaskStatus.Pending, attempts_used: 45, revision: 46, created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, updated_at: Timestamp { text: "2026-12-28T10:00:00Z" }, feedback: .Some("feedback") }), """
+        81ab5461736b557064617465648ea26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba672756e5f6964c4100190a1b2
+        c3d47e5f8a9b0c1d2e3f4a5ca57469746c65a57469746c65a473706563a473706563aa616363657074616e6365aa6163
+        63657074616e6365a5616674657291c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da46d6f6465a57772697465ad616c6c
+        6f775f73756272756e73c3a6737461747573a770656e64696e67ad617474656d7074735f757365642da8726576697369
+        6f6e2eaa637265617465645f6174b4323032362d31322d32385431303a30303a30305aaa757064617465645f6174b432
+        3032362d31322d32385431303a30303a30305aa8666565646261636ba8666565646261636b
+        """)?
+}
+
+test "DaemonEvent.AttemptUpdated has the daemon's bytes" {
+    check_gold(DaemonEvent.AttemptUpdated(Attempt { id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), n: 47, session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), workspace_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), branch: .Some("branch"), base_commit: .Some("base_commit"), provider_id: "claude", profile_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")), read_only: true, phase: AttemptPhase.Starting, outcome: .None, lost_reason: .None, report: .None, integrated_commit: .Some("integrated_commit"), created_at: Timestamp { text: "2026-12-28T10:00:00Z" }, settled_at: .Some(Timestamp { text: "2026-12-28T10:00:00Z" }) }), """
+        81ae417474656d707455706461746564de0011a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea77461736b5f6964
+        c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba16e2faa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f
+        4a5cac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da66272616e6368a66272616e6368ab
+        626173655f636f6d6d6974ab626173655f636f6d6d6974ab70726f76696465725f6964a6636c61756465aa70726f6669
+        6c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea9726561645f6f6e6c79c3a57068617365a87374617274696e
+        67a76f7574636f6d65c0ab6c6f73745f726561736f6ec0a67265706f7274c0b1696e74656772617465645f636f6d6d69
+        74b1696e74656772617465645f636f6d6d6974aa637265617465645f6174b4323032362d31322d32385431303a30303a
+        30305aaa736574746c65645f6174b4323032362d31322d32385431303a30303a30305a
+        """)?
+}
+
+test "DaemonEvent.RunRemoved has the daemon's bytes" {
+    check_gold(DaemonEvent.RunRemoved { run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }, "81aa52756e52656d6f76656481a672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b")?
+}
+
+test "DaemonEvent.MailboxChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.MailboxChanged { session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")), run_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")), unread: 48 }, """
+        81ae4d61696c626f784368616e67656483aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca672
+        756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da6756e7265616430
+        """)?
+}
+
+test "DaemonEvent.RunStateChanged has the daemon's bytes" {
+    check_gold(DaemonEvent.RunStateChanged { run_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e"), key: "key", version: 49 }, """
+        81af52756e53746174654368616e67656483a672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea36b6579a3
+        6b6579a776657273696f6e31
+        """)?
+}
