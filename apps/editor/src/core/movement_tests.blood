@@ -67,3 +67,10 @@ test "a line span includes the terminator when one exists" {
     assert line_span(body, Selection.new(0, 3)) == (0, 4)
     assert line_span(body, Selection.caret(4)) == (4, 5)
 }
+
+test "leading space counts ASCII and Unicode blanks but not other control bytes" {
+    assert leading_space_bytes(" \t\r\x0B\x0Cx") == 5
+    assert leading_space_bytes("\u{00A0}\u{3000} y") == 6
+    assert leading_space_bytes("\x1Cz") == 0
+    assert leading_space_bytes("   ") == 3
+}
