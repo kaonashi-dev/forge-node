@@ -1,0 +1,7 @@
+Package {
+    name: "forge_proto"
+    caps: []
+    deps: [
+        Dep { name: "msgpack", source: .Blood }
+    ]
+}

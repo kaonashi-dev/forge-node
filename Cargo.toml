@@ -22,6 +22,7 @@ members = [
     "crates/test-support",
     "crates/editor-control",
     "crates/editor-conformance",
+    "crates/wire-gold",
     "crates/client",
     "crates/daemon",
     "crates/forge-ctl",

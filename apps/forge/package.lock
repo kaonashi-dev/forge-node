@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "msgpack"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:f4b31160136af72db40d8c3410090f26b71fe0b654116c4ecac21ab473113d76"
+      path: "pkg/msgpack"
+    }
+  ]
+}
