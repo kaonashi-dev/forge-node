@@ -40,7 +40,7 @@ Compared with `apps/ui`:
   to definition is a text search that always lists what it found.
 - **Editor:** no soft wrap, visible whitespace or fold all.
 - **Previews:** no text selection, no AVIF, and pictures in Markdown show as links.
-- **App:** no updater and no move of data from the old layout.
+- **App:** no move of data from the old layout.
 - **Platform:** macOS only.
 
 ## How it differs
@@ -77,6 +77,7 @@ Everything under `src/` is one namespace, `forge`.
 | `agents/` | profiles, launching, continuing and handing over sessions |
 | `review/`, `spec/` | Forge Review; spec runs |
 | `settings/`, `dialogs/` | the settings pages and keymap; palette, prompts, forms |
+| `update/` | the release check, its minisign signature, unpacking and swapping the app |
 | `bench/` | recorded data and measurements |
 
 `look/theme_data`, `look/glyph_data` and `files/icon_data` are generated from

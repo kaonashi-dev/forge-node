@@ -1,0 +1,156 @@
+namespace forge
+
+priv const APP: str = "Forge Node Blood.app"
+
+priv fn bundle_members() -> Vec<(tar.Header, str)> {
+    [
+        (tar.Header.dir(APP), "")
+        (tar.Header { path: "$APP/Contents/MacOS/forge-blood", size: 6, mode: 0o755 }, "binary")
+        (tar.Header.file("$APP/Contents/Info.plist", 5), "plist")
+    ]
+}
+
+/// A gzipped tar as written by a tool that does not check its names, so unsafe ones can be made.
+priv fn gz_tar(members: Vec<(tar.Header, str)>) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar.Options { validate_paths: false })
+    for m in members { w.write_entry(m.0, std.bytes.of_str(m.1), mut out)? }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+/// What staging `bytes` beside a live bundle refuses with, or "" with the staged app's path.
+priv fn staged_from(dir: str, bytes: Vec<u8>) -> (str, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let archive = "$dir/update.tar.gz"
+    std.sys.Fs.write(archive, bytes)?
+    discard_tree("$dir/apps")
+    std.sys.Fs.make_dir_all("$dir/apps")?
+    match try stage_update(archive, "$dir/apps", 7) {
+        .Ok((app, staging)) => ("", app.replace(staging, ""))
+        .Err(e) => (e.message, "")
+    }
+}
+
+priv fn refusal(dir: str, members: Vec<(tar.Header, str)>) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Ok(bytes) = try gz_tar(members) else { return "the test could not write its archive" }
+    staged_from(dir, bytes)?.0
+}
+
+priv fn with_member(extra: (tar.Header, str)) -> Vec<(tar.Header, str)> {
+    let m = bundle_members()
+    m.push(extra.clone())
+    m
+}
+
+test "only names that stay inside the staging folder are unpacked" {
+    assert safe_member("Forge Node.app/Contents/Info.plist") && safe_member("./Forge Node.app")
+    assert !safe_member("../evil") && !safe_member("a/../../evil") && !safe_member("/Applications/Forge Node.app")
+    assert !safe_member("") && !safe_member("a\\b")
+}
+
+test "an archive with one app unpacks with its files and their executable bits" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-unpack") { dir => unpacks_an_app(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}
+
+priv const LARGE: u64 = 2_621_441
+
+priv fn unpacks_an_app(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    // Larger than a write step, so the member lands in several pieces.
+    let .Ok(bytes) = try gz_tar(with_member((tar.Header.file("$APP/Contents/Resources/large", LARGE), "x".repeat(LARGE)))) else { return false }
+    let (why, app) = staged_from(dir, bytes)?
+    let staged = "$dir/apps/.forge-node-update-7$app"
+    let program = std.sys.Fs.stat("$staged/Contents/MacOS/forge-blood")?
+    let plist = std.sys.Fs.stat("$staged/Contents/Info.plist")?
+    let large = std.sys.Fs.read("$staged/Contents/Resources/large")?
+    let whole = large.len() == LARGE && large.all({ b => b == 'x' })
+    why.is_empty() && app == "/$APP" && program.mode & 0o111 != 0 && plist.mode & 0o111 == 0 && (std.sys.Fs.read_text("$staged/Contents/Info.plist") ?? "") == "plist" && whole
+}
+
+test "an archive written by the system's tar, as the release is, unpacks" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-unpack") { dir => unpacks_system_tar(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}
+
+priv fn unpacks_system_tar(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/src/$APP/Contents/MacOS")?
+    std.sys.Fs.write("$dir/src/$APP/Contents/MacOS/ForgeNodeBlood", std.bytes.of_str("#!/bin/bash\n"))?
+    let made = runs(["/bin/chmod", "755", "$dir/src/$APP/Contents/MacOS/ForgeNodeBlood"]) && runs(["/usr/bin/env", "COPYFILE_DISABLE=1", "/usr/bin/tar", "-czf", "$dir/made.tar.gz", "-C", "$dir/src", APP])
+    let (why, app) = staged_from(dir, std.sys.Fs.read("$dir/made.tar.gz")?)?
+    let launcher = std.sys.Fs.stat("$dir/apps/.forge-node-update-7$app/Contents/MacOS/ForgeNodeBlood")?
+    made && why.is_empty() && app == "/$APP" && launcher.mode & 0o111 != 0
+}
+
+test "links, paths that leave the folder and archives without one app are refused" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-unpack") { dir => refuses_what_it_must(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}
+
+priv fn refuses_what_it_must(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let link = refusal(dir, with_member((tar.Header.symlink("$APP/Contents/escape", "../../.."), "")))?
+    let inner_link = refusal(dir, with_member((tar.Header.symlink("$APP/Contents/same", "Info.plist"), "")))?
+    let hard = refusal(dir, with_member((tar.Header.hardlink("$APP/Contents/again", "$APP/Contents/Info.plist"), "")))?
+    let up = refusal(dir, with_member((tar.Header.file("../escaped", 1), "x")))?
+    let absolute = refusal(dir, with_member((tar.Header.file("/tmp/escaped", 1), "x")))?
+    let none = refusal(dir, [(tar.Header.file("README", 1), "x")])?
+    let two = refusal(dir, with_member((tar.Header.dir("Other.app"), "")))?
+    let (damaged, _) = staged_from(dir, std.bytes.of_str("not an archive"))?
+    let nothing_left = !std.sys.Fs.exists("$dir/apps/.forge-node-update-7")? && !std.sys.Fs.exists("$dir/escaped")?
+    link == "The download contains an unsafe path."
+        && inner_link == "The download contains a link."
+        && hard.contains("link")
+        && up == "The download contains an unsafe path."
+        && absolute == "The download contains an unsafe path."
+        && none == "The download does not contain an app."
+        && two == "The download contains more than one app."
+        && damaged == "The download is not a gzipped tar archive."
+        && nothing_left
+}
+
+test "the swap puts the new bundle in place and the old one back when it cannot" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-swap") { dir => swaps(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}
+
+priv fn swaps(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let live = "$dir/$APP"
+    std.sys.Fs.make_dir_all("$live/Contents")?
+    std.sys.Fs.write("$live/Contents/version", std.bytes.of_str("old"))?
+    std.sys.Fs.make_dir_all("$dir/staged/$APP/Contents")?
+    std.sys.Fs.write("$dir/staged/$APP/Contents/version", std.bytes.of_str("new"))?
+    let swapped = (try install_bundle("$dir/staged/$APP", live, 7)) is .Ok(_)
+    let now_new = (std.sys.Fs.read_text("$live/Contents/version") ?? "") == "new"
+    let backups = std.sys.Fs.list(dir)?.filter { e => e.name.contains("previous") }
+    let failed = try install_bundle("$dir/staged/$APP", live, 7)
+    let kept = (std.sys.Fs.read_text("$live/Contents/version") ?? "") == "new"
+    swapped && now_new && backups.is_empty() && failed is .Err(e) && e.message == "Could not install the new app." && kept
+}
+
+test "an unsigned download is never unpacked" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-unsigned") { dir => refuses_unsigned(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}
+
+priv fn refuses_unsigned(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Ok(bytes) = try gz_tar(bundle_members()) else { return false }
+    std.sys.Fs.write("$dir/update.tar.gz", bytes)?
+    std.sys.Fs.make_dir_all("$dir/$APP")?
+    let refused = try install_release("$dir/update.tar.gz", FIXTURE_SIG, "$dir/$APP", 7)
+    let untouched = std.sys.Fs.list(dir)?.len() == 2
+    refused is .Err(e) && e.message.contains("another key") && untouched
+}

@@ -8,6 +8,7 @@ pub fn App.bar_items(s: App) -> Vec<BarItem> {
     let session = !s.session.is_none()
     [
         BarItem { menu: "App", title: "About Forge Node", tag: "about" }
+        BarItem { menu: "App", title: "Check for Updates…", tag: "updates" }
         BarItem { menu: "App" }
         s.bar_item("App", "Settings…", .OpenSettings, true)
         BarItem { menu: "App" }
@@ -61,6 +62,7 @@ pub fn App.bar_msg(s: App, tag: str) -> Msg {
     if s.dialog != .None || s.menu is .Some(_) { return .Nop }
     match tag {
         "about" => .Dialog(.About)
+        "updates" => .Ask(.Settings(.Updates(.FromMenu)))
         "join" => .JoinPanes
         _ => if action_named(tag) is .Some(action) { s.act_msg(action) } else { .Nop }
     }

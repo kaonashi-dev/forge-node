@@ -167,6 +167,7 @@ pub struct App {
     pub sessions: Sessions
     pub review: Review = Review {}
     pub spec: SpecPage
+    pub updates: Updates = Updates {}
 }
 
 pub const WIN_W: f32 = 1180.0
@@ -332,6 +333,7 @@ pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
             s.notices.retain { n => now < n.at + (if n.error { NOTICE_ERROR_S } else { NOTICE_S }) }
             s.work_ticked()
             s.git_tick()
+            s.updates_ticked()
         }
         .Resized(info) => {
             s.win_w = info.w

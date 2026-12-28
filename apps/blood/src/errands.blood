@@ -47,6 +47,11 @@ pub enum Errand {
     LoadPicture { key: PictureKey, bytes: Vec<u8> }
     /// Gives an image back to the renderer.
     DropPicture(ui.ImageId)
+    CheckUpdates
+    DownloadUpdate
+    /// Reads how the update's transfer is going, or installs what it fetched.
+    PollUpdate
+    RelaunchUpdate
 }
 
 pub fn App.ask_for(mut s: App, move e: Errand) { s.errands.push(move e) }
@@ -67,6 +72,7 @@ priv fn Errand.failure(e: Errand) -> str {
         .DrawPreview | .MeasureDocs => "Could not draw the preview"
         // These answer the view that asked instead.
         .ReadConfig(_) | .SaveConfig { .. } | .RestartDaemon | .FindApps | .LoadPicture { .. } | .DropPicture(_) => ""
+        .CheckUpdates | .DownloadUpdate | .PollUpdate | .RelaunchUpdate => ""
     }
 }
 
@@ -164,6 +170,10 @@ pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.
             .FindApps => { s.projects.apps = installed_apps(); true }
             .LoadPicture { key, bytes } => { let p = load_picture(mut w, key.path, bytes); s.picture_ready(key, p); true }
             .DropPicture(id) => { w.release_image(id); true }
+            .CheckUpdates => { s.begin_update_check(); true }
+            .DownloadUpdate => { s.begin_update_download(); true }
+            .PollUpdate => { s.poll_update(); true }
+            .RelaunchUpdate => { s.relaunch_update(); true }
         }
         if !done { s.notify(errand.failure(), true) }
     }

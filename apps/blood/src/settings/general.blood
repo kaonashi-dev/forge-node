@@ -35,6 +35,7 @@ pub fn App.page_general(s: App, mut v: ui.View<Msg>) {
         }
     })
     s.merge_section(mut v)
+    s.updates_section(mut v)
     section(mut v, "files", "Configuration & logs", "Use Settings › Configuration to edit or reload config.toml.", t, { _ => () }, { mut v =>
         let (config, logs) = match s.settings.paths { .Some(p) => (p.config.clone(), p.logs.clone()), .None => (s.no_paths(), s.no_paths()) }
         s.path_line(mut v, "config", true, "config.toml", "terminal, sessions, worktrees, daemon", config, if s.settings.paths is .Some(p) { folder_of(p.config) } else { "" })
