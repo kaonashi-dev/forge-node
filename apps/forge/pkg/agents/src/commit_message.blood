@@ -77,37 +77,26 @@ pub fn opencode_current_model(env: proto.ResolvedEnvironment) -> Option<str> nee
 
 /// Run `program` once with `prompt` on stdin from `cwd` and return its answer, or what went
 /// wrong in words for the person.
-pub fn draft_commit_message(provider: str, program: str, model: str, env: proto.ResolvedEnvironment, cwd: str, prompt: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub fn draft_commit_message(provider: str, program: str, model: str, env: proto.ResolvedEnvironment, cwd: str, prompt: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
     let args = match commit_message_args(provider, model, env) {
         .Ok(a) => a
         .Err(e) => return .Err(e)
     }
-    let outcome = proc.run_bounded(proc.BoundedRun {
-        program: program.clone()
-        args
-        env: env.vars.clone()
-        path_entries: env.path_entries.clone()
-        cwd: cwd.clone()
-        input: .Some(std.bytes.of_str(prompt))
-        timeout_ns: timeout_ms * 1_000_000
-        cap: MAX_COMMIT_OUTPUT
-    })
-    match move outcome {
-        .TimedOut => .Err("$provider did not answer within ${timeout_ms / 1000} s")
-        .Failed(error) => .Err("cannot run $provider: $error")
-        .Exited { status, stdout, stderr } => {
-            let ok = proc.exit_success(status)
-            match move agent_answer(provider, stdout) {
-                .Error(error) => .Err("$provider: $error")
-                .Text(text) if ok => .Ok(text)
-                _ if !ok => {
-                    let detail = clip_line(std.text.from_utf8_lossy(stderr))
-                    let exit = proc.exit_text(status)
-                    if detail.is_empty() { .Err("$provider exited with $exit") } else { .Err("$provider exited with $exit: $detail") }
-                }
-                _ => .Err("$provider answered with no text")
-            }
+    let spec = login_spec(program, args, env.vars, env.path_entries, timeout_ms, MAX_COMMIT_OUTPUT)
+    spec.cwd = cwd.clone()
+    spec.stdin = .Some(std.bytes.of_str(prompt))
+    let out = proc.run(spec) catch { e => return .Err("cannot run $provider: ${spawn_failure(e)}") }
+    if out.timed_out { return .Err("$provider did not answer within ${timeout_ms / 1000} s") }
+    let ok = out.success()
+    match move agent_answer(provider, out.stdout) {
+        .Error(error) => .Err("$provider: $error")
+        .Text(text) if ok => .Ok(text)
+        _ if !ok => {
+            let detail = clip_line(out.stderr_text())
+            let exit = out.status_text()
+            if detail.is_empty() { .Err("$provider exited with $exit") } else { .Err("$provider exited with $exit: $detail") }
         }
+        _ => .Err("$provider answered with no text")
     }
 }
 

@@ -51,7 +51,7 @@ priv fn canon(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// An executable script at `dir/name`.
-priv fn script(dir: str, name: str, body: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+priv fn script(dir: str, name: str, body: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(dir, name)
     write(path, body)?
     let made = proc.run(proc.Spec { program: "/bin/chmod", args: ["755", path.clone()], timeout_ms: 5_000 })?

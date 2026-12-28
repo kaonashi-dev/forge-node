@@ -174,7 +174,7 @@ pub fn run_gh(cli: GhCli, cwd: str, args: [str]) -> GhOutput needs { std.sys.Pro
         program: cli.program()
         args: owned
         cwd: cwd.clone()
-        env: .Overlay(env)
+        env: proc.overlay(env)
         timeout_ms: cli.timeout_ms
         stdout_cap: MAX_CAPTURE_BYTES
         stderr_cap: MAX_CAPTURE_BYTES

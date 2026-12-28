@@ -1,0 +1,84 @@
+namespace agents
+
+priv fn run_script(dir: str, body: str, timeout_ms: u64, move input: Option<Vec<u8>>) -> proc.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let program = agents.testing.write_script(dir, "prog", body)?
+    let spec = login_spec(program, ["one", "two words"], [("FORGE_X", "x")], ["/usr/bin", "/bin"], timeout_ms, 16)
+    spec.stdin = input
+    proc.run(spec)?
+}
+
+test "a run captures both streams, its status and its arguments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out = run_script(dir.path(), "#!/bin/sh\necho \"$1|$2|$$FORGE_X\"\necho oops >&2\nexit 3\n", 5_000, .None)?
+        assert out.status == std.sys.Exit.Code(3)
+        assert out.stdout_text() == "one|two words|x\n"
+        assert out.stderr_text() == "oops\n"
+    }
+}
+
+test "output past the cap is dropped, not buffered" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out = run_script(dir.path(), "#!/bin/sh\nyes | head -c 100000\n", 5_000, .None)?
+        assert !out.timed_out
+        assert out.stdout.len() == 16
+    }
+}
+
+test "stdin is written and closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out = run_script(dir.path(), "#!/bin/sh\nread -r line\necho \"got $$line\"\n", 5_000, .Some(std.bytes.of_str("hello\n")))?
+        assert out.stdout_text() == "got hello\n"
+    }
+}
+
+test "the resolved PATH is used only when the variables set none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let joined = login_spec("/bin/sh", [], [("A", "1")], ["/usr/bin", "/bin"], 5_000, 16)
+        assert joined.env == .Complete([("A", "1"), ("PATH", "/usr/bin:/bin")])
+        let kept = login_spec("/bin/sh", [], [("PATH", "/opt/bin")], ["/usr/bin"], 5_000, 16)
+        assert kept.env == .Complete([("PATH", "/opt/bin")])
+    }
+}
+
+test "a probe that closes its pipes and lingers times out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let started = std.sys.Clock.now()
+        let out = run_script(dir.path(), "#!/bin/sh\nexec >&- 2>&-\n/bin/sleep 30\n", 300, .None)?
+        assert out.timed_out
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "a hung grandchild is killed with its group" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let started = std.sys.Clock.now()
+        let out = run_script(dir.path(), "#!/bin/sh\n/bin/sleep 30\n", 300, .None)?
+        assert out.timed_out
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "a script runs through its interpreter" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = agents.testing.write_script(dir.path(), "s", "#!/bin/sh -e\necho x\n")?
+        let spec = login_spec(program, [], [], [], 5_000, 16)
+        assert spec.program == "/bin/sh"
+        assert spec.args == ["-e", program]
+        let missing = std.path.join(dir.path(), "absent")
+        assert login_spec(missing, [], [], [], 5_000, 16).args.is_empty()
+    }
+}

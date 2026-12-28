@@ -165,26 +165,14 @@ test "activity script reports with an absolute ctl and always exits zero" {
         let capture = std.path.join(dir.path(), "args")
         testing.write_mode(ctl, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > ${shell_quote(capture)}\nexit 7\n", 448)?
         let assets = install_assets_with_ctl(dir.path(), .Some(ctl.clone()))?
-        let run = proc.run_bounded(proc.BoundedRun {
-            program: assets.activity.clone()
-            args: ["idle", "claude"]
-            env: [("FORGE_SESSION_ID", "s")]
-            input: .Some([])
-            timeout_ns: 10_000_000_000
-            cap: 4096
-        })
-        assert run is .Exited { status, .. } && proc.exit_success(status)
+        let run = login_spec(assets.activity, ["idle", "claude"], [("FORGE_SESSION_ID", "s")], [], 10_000, 4096)
+        run.stdin = .Some([])
+        assert proc.run(run)?.success()
         assert testing.read_text(capture)? == "hook\n--state\nidle\n--source\nclaude\n"
         std.sys.Fs.remove(capture)?
-        let unset = proc.run_bounded(proc.BoundedRun {
-            program: assets.activity.clone()
-            args: ["idle"]
-            env: []
-            input: .Some([])
-            timeout_ns: 10_000_000_000
-            cap: 4096
-        })
-        assert unset is .Exited { status, .. } && proc.exit_success(status)
+        let unset = login_spec(assets.activity, ["idle"], [], [], 10_000, 4096)
+        unset.stdin = .Some([])
+        assert proc.run(unset)?.success()
         assert !std.sys.Fs.exists(capture)?
     }
 }

@@ -179,11 +179,30 @@ pub fn TargetResult.passed(r: TargetResult) -> bool { r.exit_code == .Some(0) }
 pub fn run_target(target: Target, timeout_secs: u64, policy: Policy, env: [(str, str)]) -> TargetResult needs { std.sys.Process, std.sys.Clock } fails { Problem } {
     if !std.os.macos() { fail problem(UNSUPPORTED) }
     let args = ["-p", policy.profile(), "/bin/sh", "-c", target.command.clone()]
-    let outcome = rp_run(SANDBOX_EXEC, args, policy.run_dir, env, timeout_secs * 1000000000, TAIL_BYTES) catch {
+    let started = std.sys.Clock.now()
+    let out = proc.run(sandbox_spec(SANDBOX_EXEC, args, policy.run_dir, env, timeout_secs * 1000, TAIL_BYTES)) catch {
         std.sys.IoError { kind, .. } => { fail problem("could not start $SANDBOX_EXEC: ${kind.message()}") }
     }
     TargetResult {
-        name: target.name.clone(), exit_code: outcome.exit_code, duration_ms: outcome.elapsed_ns / 1000000
-        timed_out: outcome.timed_out, stdout: outcome.stdout, stderr: outcome.stderr
+        name: target.name.clone(), exit_code: if out.status is .Code(code) { .Some(code.to_i32()) } else { .None }
+        duration_ms: (std.sys.Clock.now() - started) / 1000000
+        timed_out: out.timed_out, stdout: out.stdout_text(), stderr: out.stderr_text()
+    }
+}
+
+/// `program` with exactly `env` and stdin closed, done when it exits: a backgrounded descendant
+/// holding the pipes neither keeps the run waiting nor survives it. Each stream keeps its last
+/// `tail` bytes.
+priv fn sandbox_spec(program: str, args: [str], cwd: str, env: [(str, str)], timeout_ms: u64, tail: u64) -> proc.Spec {
+    proc.Spec {
+        program: program.clone()
+        args: [a.clone() for a in args]
+        cwd: cwd.clone()
+        env: .Complete([(p.0.clone(), p.1.clone()) for p in env])
+        timeout_ms
+        stdout_cap: tail
+        stderr_cap: tail
+        overflow: .Tail
+        until: .LeaderExits
     }
 }

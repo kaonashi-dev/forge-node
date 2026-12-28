@@ -149,3 +149,18 @@ test "git_path resolves a marker only when it exists" {
         assert found.ends_with(".git/MERGE_HEAD")
     }
 }
+
+test "a prefix capture cuts and reports it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        run_git(root, ["init", "-q"])?
+        let whole = run_git_prefix(root, ["help", "-a"], 1 << 20)?
+        assert !whole.1
+        assert whole.0.status == 0
+        let cut = run_git_prefix(root, ["help", "-a"], 16)?
+        assert cut.1
+        assert cut.0.stdout.len() == 16
+    }
+}

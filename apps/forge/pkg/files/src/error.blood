@@ -12,7 +12,7 @@ pub enum FsError {
     NotAnImage(str)
     /// The on-disk content no longer matches the expected revision; carries what is on disk now.
     RevisionMismatch(FileContents)
-    Git(GitError)
+    Git(git.Error)
     Io(std.sys.IoError)
     /// A request this build cannot answer, never answered with an empty result instead.
     Unavailable(str)
