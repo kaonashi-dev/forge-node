@@ -17,7 +17,7 @@ pub fn Core.close_run(mut core: Core, caller: Option<proto.Id>, id: proto.Id, ca
     if caller.is_some() && pr.is_some() { enforce(proto.allow_agent_integrate(true, core.config.ledger_limits().agent_may_integrate))? }
     let plan = Cleanup { closing: .Some(id), cancel, pr }
     for t in core.ledger.run_tasks(id) {
-        if cancel && !t.status.is_final() { let _ = core.decide(caller, t.id, .Cancel { kill: true }, t.revision)? }
+        if cancel && !t.status.is_final() { let _ = core.decide(caller, t.id, .Cancel { kill: true }, t.revision, .None, .None)? }
         if cleanup { core.plan_cleanup(mut plan, run, core.ledger.task(t.id)?, false) }
     }
     core.start_cleanup(move plan)?

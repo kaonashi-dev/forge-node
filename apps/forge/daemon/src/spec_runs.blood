@@ -1059,6 +1059,7 @@ pub fn Core.spec_refuses_launch(core: Core, client: u64, request: proto.Request)
     let launcher: Option<proto.Id> = match request {
         .CreateAgentSession { parent, .. } => parent
         .StartAttempt { caller_session_id, .. } | .RunTask { caller_session_id, .. } => caller_session_id
+        .ResumeRun { caller_session_id, .. } | .DecideTask { caller_session_id, decision: .Reject { retry: true, .. }, .. } => caller_session_id
         .CreateRun { caller_session_id, controller: .Agent { .. }, .. } => caller_session_id
         .CreateChildSession { parent_session_id, kind: .Agent, .. } => .Some(parent_session_id)
         .StartReview { .. } | .TrustReviewPacks { .. } => .None

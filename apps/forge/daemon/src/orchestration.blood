@@ -13,6 +13,7 @@ pub struct Ledger {
     pub conflicts: Set<proto.Id> = Set.new()
     pub in_flight: Set<ReceiptKey> = Set.new()
     pub unsaved: Set<proto.Id> = Set.new()
+    pub spawning: Map<proto.Id, LedgerSpawn> = Map.new()
     pub reporting: Set<proto.Id> = Set.new()
     pub mail: Mail = Mail {}
 }
@@ -20,6 +21,7 @@ pub struct Ledger {
 pub enum LedgerStep {
     Answer(proto.Response)
     Work(LedgerOp)
+    Spawning { session: proto.Id, action: SpawnAction }
 }
 
 pub fn Config.ledger_status(c: Config) -> proto.OrchestrationLimitsView {
@@ -68,6 +70,7 @@ pub fn Core.load_ledger(mut core: Core) needs { std.sys.Clock, std.sys.Fs } fail
 pub fn ledger_request(r: proto.Request) -> bool {
     r is .OrchestrationStatus | .CreateRun { .. } | .ListRuns { .. } | .GetRun { .. } | .UpdateRunBrief { .. }
         | .CloseRun { .. } | .ResumeRun { .. } | .CreateTask { .. } | .ReportAttempt { .. } | .DecideTask { .. }
+        | .StartAttempt { .. } | .RunTask { .. }
         | .IntegrateTask { .. } | .CleanupTask { .. } | .ReviewTask { .. } | .PostMessage { .. } | .ReadInbox { .. }
         | .WatchInbox { .. } | .SubscribeSession { .. } | .UnsubscribeSession { .. } | .ListSessionSubscriptions { .. }
         | .ListRunState { .. } | .GetRunState { .. } | .SetRunState { .. } | .DeleteRunState { .. } | .ReportAgentActivity { .. }
@@ -78,6 +81,7 @@ priv fn receipt_key(r: proto.Request) -> Option<ReceiptKey> {
         .CreateRun { request_id, caller_session_id, .. } | .UpdateRunBrief { request_id, caller_session_id, .. }
         | .CloseRun { request_id, caller_session_id, .. } | .ResumeRun { request_id, caller_session_id, .. }
         | .CreateTask { request_id, caller_session_id, .. } | .ReportAttempt { request_id, caller_session_id, .. }
+        | .StartAttempt { request_id, caller_session_id, .. } | .RunTask { request_id, caller_session_id, .. }
         | .DecideTask { request_id, caller_session_id, .. } | .IntegrateTask { request_id, caller_session_id, .. }
         | .CleanupTask { request_id, caller_session_id, .. } | .PostMessage { request_id, caller_session_id, .. }
         | .SetRunState { request_id, caller_session_id, .. } | .DeleteRunState { request_id, caller_session_id, .. } => {
@@ -97,7 +101,7 @@ priv fn Core.receipt(mut core: Core, key: ReceiptKey) -> Option<proto.Response> 
     .Some(proto.from_msgpack<proto.Response>(pair.0) catch { e => fail proto.ProtocolError.internal(e.reason.clone()) })
 }
 
-priv fn Core.record_receipt(mut core: Core, key: Option<ReceiptKey>, response: proto.Response) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+pub fn Core.record_receipt(mut core: Core, key: Option<ReceiptKey>, response: proto.Response) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let .Some(k) = key else { return }
     let bytes = proto.to_msgpack(response) catch { _ => { core.log.warn("cannot encode ledger receipt"); return } }
     if (try core.db.put_receipt(k.id, k.caller, bytes, proto.Timestamp.now().text)) is .Err(e) {
@@ -106,7 +110,11 @@ priv fn Core.record_receipt(mut core: Core, key: Option<ReceiptKey>, response: p
 }
 
 pub fn Core.orchestrate(mut core: Core, reply: Reply, move r: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } {
-    if r is .CreateRun { controller: .Agent { .. }, .. } { return .Now(.Err(not_available("CreateRun"))) }
+    if !core.agents_ready() && ledger_launches(r) {
+        let kind: proto.ClientKind = match core.clients.get_view(reply.client) { .Some(c) => c.kind, .None => .Unknown }
+        core.defer_until_agents_ready(Deferred { reply, kind, request: r })
+        return .Later
+    }
     let key = receipt_key(r)
     if key is .Some(k) {
         if core.ledger.in_flight.contains(k) {
@@ -127,7 +135,12 @@ priv fn Core.ledger_step(mut core: Core, reply: Reply, move key: Option<ReceiptK
         }
         .Work(op) => {
             if !core.jobs.submit(.LedgerWork { reply, key: key.clone(), op }) { return .Now(.Err(proto.ProtocolError.internal("worker pool stopped"))) }
-            if key is .Some(k) { let _ = core.ledger.in_flight.insert(k) }
+            if key is .Some(k) { let _ = core.ledger.in_flight.insert(k.clone()) }
+            .Later
+        }
+        .Spawning { session, action } => {
+            if key is .Some(k) { let _ = core.ledger.in_flight.insert(k.clone()) }
+            core.ledger.spawning.insert(session, LedgerSpawn { reply, key, action })
             .Later
         }
     }
@@ -155,10 +168,15 @@ priv fn Core.ledger_dispatch(mut core: Core, client: u64, move r: proto.Request)
         .GetRun { run_id } => .Answer(.RunView(core.run_view(run_id)?))
         .CreateRun { project_id, objective, controller, integration, base, parent_attempt_id, caller_session_id, .. } => core.create_run(caller_session_id, project_id, objective, controller, integration, move base, parent_attempt_id)?
         .UpdateRunBrief { caller_session_id, run_id, brief, expected_version, .. } => .Answer(core.update_brief(caller_session_id, run_id, brief, expected_version)?)
-        .ResumeRun { caller_session_id, run_id, .. } => core.resume_run(caller_session_id, run_id)?
+        .ResumeRun { caller_session_id, run_id, provider_id, profile_id, .. } => core.resume_run(caller_session_id, run_id, provider_id, profile_id)?
         .CloseRun { caller_session_id, run_id, cancel, cleanup, pull_request, .. } => core.close_run(caller_session_id, run_id, cancel, cleanup, move pull_request)?
         .CreateTask { caller_session_id, run_id, title, spec, acceptance, after, mode, allow_subruns, .. } => .Answer(core.add_task(caller_session_id, run_id, title, spec, acceptance, move after, mode, allow_subruns)?)
-        .DecideTask { caller_session_id, task_id, decision, expected_revision, .. } => .Answer(core.decide(caller_session_id, task_id, decision, expected_revision)?)
+        .RunTask { caller_session_id, run_id, title, spec, acceptance, after, mode, allow_subruns, provider_id, profile_id, placement, branch, .. } => {
+            let .TaskCreated { task_id } = core.add_task(caller_session_id, run_id, title, spec, acceptance, move after, mode, allow_subruns)? else { fail proto.ProtocolError.internal("create task did not return an id") }
+            core.start_attempt(caller_session_id, task_id, provider_id, profile_id, placement, branch)?
+        }
+        .StartAttempt { caller_session_id, task_id, provider_id, profile_id, placement, branch, .. } => core.start_attempt(caller_session_id, task_id, provider_id, profile_id, placement, branch)?
+        .DecideTask { caller_session_id, task_id, decision, expected_revision, retry_provider_id, retry_profile_id, .. } => core.decide(caller_session_id, task_id, decision, expected_revision, retry_provider_id, retry_profile_id)?
         .ReportAttempt { caller_session_id, attempt_id, outcome, summary, verification, result_file, .. } => core.report_attempt(caller_session_id, attempt_id, outcome, summary, verification, move result_file)?
         .IntegrateTask { caller_session_id, task_id, how, .. } => core.integrate(caller_session_id, task_id, how)?
         .ReviewTask { task_id, patch } => core.review_task(task_id, patch)?

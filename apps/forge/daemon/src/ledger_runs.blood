@@ -70,7 +70,7 @@ priv fn Ledger.check_parent(l: Ledger, id: proto.Id, limits: proto.Orchestration
     enforce(proto.allow_nested_run(depth, t.allow_subruns, limits))?
 }
 
-pub fn Core.create_run(mut core: Core, caller: Option<proto.Id>, project_id: proto.Id, objective: str, controller: proto.ControllerSpec, integration: proto.IntegrationPlacement, move base: Option<str>, parent_attempt_id: Option<proto.Id>) -> LedgerStep needs { std.sys.Host } fails { proto.ProtocolError } {
+pub fn Core.create_run(mut core: Core, caller: Option<proto.Id>, project_id: proto.Id, objective: str, controller: proto.ControllerSpec, integration: proto.IntegrationPlacement, move base: Option<str>, parent_attempt_id: Option<proto.Id>) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
     let text = proto.clamp_text(objective, proto.MAX_OBJECTIVE_BYTES).0
     if text.trim().is_empty() { fail proto.ProtocolError.invalid_request("objective is empty") }
     let .Some(project) = core.projects.get_view(project_id) else { fail proto.ProtocolError.not_found("project") }
@@ -78,18 +78,16 @@ pub fn Core.create_run(mut core: Core, caller: Option<proto.Id>, project_id: pro
     let now = proto.Timestamp.now()
     let run = proto.Run {
         id: new_id(), project_id, objective: text, brief: "", brief_version: 0
-        controller_session_id: match controller { .None => .None, .SelfSession => caller, .Agent { .. } => fail not_available("CreateRun") }
+        controller_session_id: match controller { .None => .None, .SelfSession => caller, .Agent { .. } => .None }
         integration_workspace_id: .None, base, parent_attempt_id, status: .Active, revision: 1
         created_at: now.clone(), updated_at: now, closed_at: .None
     }
     match integration {
         .New => {
-            let .Some(root) = project.git_root else { fail proto.ProtocolError.new(.GitError, "project is not a git repo") }
-            let taken: Set<str> = Set.new()
-            for w in core.workspaces.values_view() {
-                if w.project_id == project_id && w.managed_by_app { let _ = taken.insert(last_segment(w.path) ?? "") }
-            }
-            return .Work(.Checkout { run, root: root.clone(), project_path: project.root_path.clone(), worktrees: core.worktrees_root.clone(), taken })
+            let slug = git.slugify(run.objective)
+            if slug.is_empty() { slug = "run" }
+            let tree = core.ledger_tree(project_id, "forge/run-$slug", slug)?
+            return .Work(.Checkout { run, controller: controller.clone(), tree })
         }
         .Current => {
             if caller is .Some(id) && core.sessions.get_view(id) is .Some(s) { run.integration_workspace_id = .Some(s.workspace_id) }
@@ -104,7 +102,7 @@ pub fn Core.create_run(mut core: Core, caller: Option<proto.Id>, project_id: pro
             run.integration_workspace_id = .Some(id)
         }
     }
-    .Answer(core.insert_run(move run)?)
+    core.place_controller(move run, controller)?
 }
 
 pub fn Core.insert_run(mut core: Core, move run: proto.Run) -> proto.Response needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
@@ -132,13 +130,16 @@ pub fn Core.update_brief(mut core: Core, caller: Option<proto.Id>, id: proto.Id,
     .Ack
 }
 
-pub fn Core.resume_run(core: Core, caller: Option<proto.Id>, id: proto.Id) -> LedgerStep fails { proto.ProtocolError } {
+pub fn Core.resume_run(mut core: Core, caller: Option<proto.Id>, id: proto.Id, provider: str, profile: Option<proto.Id>) -> LedgerStep needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
     let r = core.ledger.control(caller, id)?
     if !r.status.is_open() || core.controller_live(r.controller_session_id) {
         fail proto.ProtocolError.precondition_failed("only an interrupted run, or one whose controller has ended, can be resumed")
     }
     if r.integration_workspace_id.is_none() { fail proto.ProtocolError.precondition_failed("resume needs the integration workspace") }
-    fail not_available("ResumeRun")
+    for pending in core.ledger.spawning.values_view() {
+        if pending.action is .Resume(run) && run == id { fail proto.ProtocolError.conflict("run is already being resumed") }
+    }
+    core.start_controller(r, provider, profile, true)?
 }
 
 pub fn Core.controller_live(core: Core, id: Option<proto.Id>) -> bool {
@@ -193,7 +194,7 @@ pub fn Core.run_view(mut core: Core, id: proto.Id) -> proto.RunView needs { std.
     proto.RunView { run, tasks, attempts, attention, board_keys }
 }
 
-priv fn Core.board_entries(mut core: Core, id: proto.Id) -> Vec<proto.BoardEntry> needs { std.sys.Fs } fails { proto.ProtocolError } {
+pub fn Core.board_entries(mut core: Core, id: proto.Id) -> Vec<proto.BoardEntry> needs { std.sys.Fs } fails { proto.ProtocolError } {
     core.db.board_entries(id) catch { e => fail db_err(e) }
 }
 

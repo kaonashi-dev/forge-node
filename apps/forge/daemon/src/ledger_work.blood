@@ -1,7 +1,8 @@
 namespace daemon
 
 pub enum LedgerOp {
-    Checkout { run: proto.Run, root: str, project_path: str, worktrees: str, taken: Set<str> }
+    Checkout { run: proto.Run, controller: proto.ControllerSpec, tree: LedgerTree }
+    Place(Placement)
     Report { id: proto.Id, caller: Option<proto.Id>, report: proto.AttemptReport, file: Option<str>, path: Option<str>, dir: str, base: Option<str> }
     Review { attempt: proto.Attempt, path: str, base: Option<str>, patch: bool }
     Integrate { task: proto.Task, path: str, how: proto.IntegrateHow, branch: Option<str> }
@@ -9,7 +10,8 @@ pub enum LedgerOp {
 }
 
 pub enum LedgerResult {
-    Checkout { run: proto.Run, workspace: Result<proto.Workspace, proto.ProtocolError> }
+    Checkout { run: proto.Run, controller: proto.ControllerSpec, result: Result<NewTree, proto.ProtocolError> }
+    Placed(Result<Placed, proto.ProtocolError>)
     Report { id: proto.Id, caller: Option<proto.Id>, result: Result<proto.AttemptReport, proto.ProtocolError> }
     Review(Result<proto.Response, proto.ProtocolError>)
     Integrated { task: proto.Task, result: Result<proto.Response, proto.ProtocolError> }
@@ -18,10 +20,11 @@ pub enum LedgerResult {
 
 pub fn ledger_work(move op: LedgerOp, log: Log) -> LedgerResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, Posix } {
     match move op {
-        .Checkout { run, root, project_path, worktrees, taken } => {
-            let workspace = try checkout_run(run, root, project_path, worktrees, move taken)
-            .Checkout { run, workspace }
+        .Checkout { run, controller, tree } => {
+            let result = try tree.create(run.base)
+            .Checkout { run, controller, result }
         }
+        .Place(p) => .Placed(try place_attempt(move p))
         .Report { id, caller, report, file, path, dir, base } => .Report { id, caller, result: try report_facts(id, move report, file, path, dir, base, log) }
         .Review { attempt, path, base, patch } => .Review(try task_review(attempt, path, base, patch))
         .Integrate { task, path, how, branch } => .Integrated { task, result: try integrate_branch(path, how, branch) }
@@ -31,17 +34,13 @@ pub fn ledger_work(move op: LedgerOp, log: Log) -> LedgerResult needs { std.sys.
 
 pub fn Core.apply_ledger_result(mut core: Core, move result: LedgerResult) -> LedgerStep needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } fails { proto.ProtocolError } {
     match move result {
-        .Checkout { run, workspace } => {
-            let ws = match move workspace { .Ok(w) => w, .Err(e) => fail e }
-            if !core.projects.contains(run.project_id) { fail proto.ProtocolError.not_found("project") }
-            core.db.upsert_workspace(ws) catch { e => fail db_err(e) }
-            let _ = try core.db.delete_ignore(run.project_id.text(), ws.path)
-            core.workspaces.insert(ws.id, ws.clone())
-            run.integration_workspace_id = .Some(ws.id)
-            if run.base.is_none() { run.base = ws.branch.clone() }
-            core.broadcast(.WorkspaceCreated(ws))
-            .Answer(core.insert_run(move run)?)
+        .Checkout { run, controller, result } => {
+            let tree = match move result { .Ok(t) => t, .Err(e) => fail e }
+            if run.base.is_none() { run.base = .Some(tree.branch.clone()) }
+            run.integration_workspace_id = .Some(core.adopt_tree(move tree)?)
+            core.place_controller(move run, controller)?
         }
+        .Placed(result) => match move result { .Ok(p) => core.spawn_worker(move p)?, .Err(e) => fail e }
         .Report { id, caller, result: outcome } => {
             let _ = core.ledger.reporting.remove(id)
             let report = match move outcome { .Ok(r) => r, .Err(e) => fail e }
@@ -73,29 +72,6 @@ pub fn Core.apply_ledger_result(mut core: Core, move result: LedgerResult) -> Le
 }
 
 priv fn ledger_git_error(e: git.Error) -> proto.ProtocolError { proto.ProtocolError.new(.GitError, e.text()) }
-
-priv fn checkout_run(run: proto.Run, root: str, project_path: str, worktrees: str, move taken: Set<str>) -> proto.Workspace needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, Posix, std.os.Libc } fails { proto.ProtocolError } {
-    let slug = git.slugify(run.objective)
-    if slug.is_empty() { slug = "run" }
-    let branch = "forge/run-$slug"
-    git.validate_branch_name(branch) catch { e => fail ledger_git_error(e) }
-    let project = git.slugify(last_segment(project_path) ?? "")
-    let keep = std.num.min(project.len(), 32)
-    while keep > 0 && project.byte(keep - 1) == '-' { keep -= 1 }
-    let stem: str = project[..keep].clone()
-    if stem.is_empty() { stem = git.slugify("") }
-    let id = run.project_id.text()
-    let dir = std.path.join(worktrees, "$stem-${id[id.len() - 6..]}")
-    if ensure_private_dir(dir) is .Some(error) { fail proto.ProtocolError.new(.IoError, error) }
-    let path = loop {
-        let name = git.unique_slug(taken, slug)
-        let candidate = std.path.join(dir, name)
-        if (try std.sys.Fs.lstat(candidate)).is_err() { break candidate }
-        let _ = taken.insert(name)
-    }
-    git.create(root, path, branch, run.base) catch { e => fail ledger_git_error(e) }
-    proto.Workspace { id: new_id(), project_id: run.project_id, kind: .GitWorktree, path, branch: .Some(branch), display_name: .Some(slug), managed_by_app: true, created_at: proto.Timestamp.now() }
-}
 
 priv fn copy_result_file(source: str, dir: str, id: proto.Id) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let meta = std.sys.Fs.stat(source)?

@@ -303,6 +303,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .Spawned { reply, session_id, child, base_commit } => {
             core.on_spawned(reply, session_id, move child, base_commit)
             core.arm_readiness(session_id)
+            core.on_ledger_spawn(session_id)
         }
         .Reaped { session_id, status, .. } => core.on_reaped(session_id, status)
         .Nothing => {}

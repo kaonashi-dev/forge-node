@@ -68,7 +68,7 @@ priv fn revise(mut t: proto.Task, status: proto.TaskStatus) needs { std.sys.Cloc
     t.revision += 1
 }
 
-pub fn Core.decide(mut core: Core, caller: Option<proto.Id>, id: proto.Id, decision: proto.TaskDecision, revision: u64) -> proto.Response needs { std.sys.Host, Posix } fails { proto.ProtocolError } {
+pub fn Core.decide(mut core: Core, caller: Option<proto.Id>, id: proto.Id, decision: proto.TaskDecision, revision: u64, provider: Option<str>, profile: Option<proto.Id>) -> LedgerStep needs { std.sys.Host, Posix } fails { proto.ProtocolError } {
     let t = core.ledger.task(id)?
     let run = core.ledger.control(caller, t.run_id)?
     if t.revision != revision { fail version_conflict(t.revision) }
@@ -102,7 +102,16 @@ pub fn Core.decide(mut core: Core, caller: Option<proto.Id>, id: proto.Id, decis
                     core.save_task(move t)?
                     fail rail_error("max_attempts", "attempt budget is spent")
                 }
-                fail not_available("StartAttempt")
+                let .Some(a) = core.ledger.latest(id) else { fail proto.ProtocolError.invalid_request("retry needs a provider") }
+                let next = provider.clone() ?? a.provider_id.clone()
+                let account = if profile.is_some() { profile } else { a.profile_id }
+                t.feedback = .Some(proto.clamp_text(feedback, proto.MAX_MESSAGE_BYTES).0)
+                revise(mut t, .Ready)
+                a.phase = .Rejected
+                a.settled_at = .Some(proto.Timestamp.now())
+                core.save_task(move t)?
+                core.save_attempt(move a)?
+                return core.start_attempt(caller, id, next, account, .Worktree, .None)?
             }
             let .Some(a) = core.ledger.latest(id) else { fail proto.ProtocolError.not_found("attempt") }
             if !core.controller_live(a.session_id) { fail proto.ProtocolError.precondition_failed("the attempt's session has ended; reject with a retry instead") }
@@ -115,7 +124,7 @@ pub fn Core.decide(mut core: Core, caller: Option<proto.Id>, id: proto.Id, decis
         }
         .Unrecognized => fail proto.ProtocolError.invalid_request("decision")
     }
-    .Ack
+    .Answer(.Ack)
 }
 
 pub fn Core.reopen(mut core: Core, move t: proto.Task, move a: proto.Attempt) needs { std.sys.Host } fails { proto.ProtocolError } {
