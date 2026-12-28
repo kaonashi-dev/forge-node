@@ -8,60 +8,60 @@ priv fn rv_review_id() -> Id { gold_id("0198a1b2-0000-7000-8000-000000000002") }
 
 priv fn rv_session() -> Id { gold_id("0198a1b2-0000-7000-8000-000000000003") }
 
-priv fn rv_run_gold(hex: str, value: ReviewRun) fails { msgpack.Error, DecodeError } {
+priv fn rv_run_gold(hex: str, value: ReviewRun) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert ReviewRun.decode(d, d.root())? == value
+    assert ReviewRun.read(d, d.root())? == value
 }
 
-priv fn rv_finding_gold(hex: str, value: Finding) fails { msgpack.Error, DecodeError } {
+priv fn rv_finding_gold(hex: str, value: Finding) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert Finding.decode(d, d.root())? == value
+    assert Finding.read(d, d.root())? == value
 }
 
-priv fn rv_target_gold(hex: str, value: ReviewTarget) fails { msgpack.Error, DecodeError } {
+priv fn rv_target_gold(hex: str, value: ReviewTarget) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert ReviewTarget.decode(d, d.root())? == value
+    assert ReviewTarget.read(d, d.root())? == value
 }
 
-priv fn rv_query_gold(hex: str, value: GraphQuery) fails { msgpack.Error, DecodeError } {
+priv fn rv_query_gold(hex: str, value: GraphQuery) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert GraphQuery.decode(d, d.root())? == value
+    assert GraphQuery.read(d, d.root())? == value
 }
 
-priv fn rv_diagram_gold(hex: str, value: Diagram) fails { msgpack.Error, DecodeError } {
+priv fn rv_diagram_gold(hex: str, value: Diagram) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert Diagram.decode(d, d.root())? == value
+    assert Diagram.read(d, d.root())? == value
 }
 
-priv fn rv_sandbox_gold(hex: str, value: SandboxRun) fails { msgpack.Error, DecodeError } {
+priv fn rv_sandbox_gold(hex: str, value: SandboxRun) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert SandboxRun.decode(d, d.root())? == value
+    assert SandboxRun.read(d, d.root())? == value
 }
 
-priv fn rv_reviewers_gold(hex: str, value: ReviewerOptions) fails { msgpack.Error, DecodeError } {
+priv fn rv_reviewers_gold(hex: str, value: ReviewerOptions) fails { msgpack.Error, WireError } {
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert ReviewerOptions.decode(d, d.root())? == value
+    assert ReviewerOptions.read(d, d.root())? == value
 }
 
 priv fn rv_full_coverage() -> Coverage {
@@ -121,10 +121,10 @@ test "a review run without its defaulted fields reads their defaults, and a targ
     orch_put_text(mut w, "status", "Queued")?
     orch_put_text(mut w, "summary", "")?
     orch_key(mut w, "coverage")?
-    Coverage {}.encode(mut w)?
+    Coverage {}.write(mut w)?
     orch_put_ts(mut w, "created_at", gold_ts("2026-12-28T12:00:00Z"))?
     let d = orch_doc(w.view_of())?
-    let refused: Result<ReviewRun, DecodeError> = try ReviewRun.decode(d, d.root())
+    let refused: Result<ReviewRun, WireError> = try ReviewRun.read(d, d.root())
     assert refused.is_err()
 
     let full = rv_w()
@@ -151,7 +151,7 @@ test "a review run without its defaulted fields reads their defaults, and a targ
     orch_put_texts(mut full, "notes", [])?
     orch_put_ts(mut full, "created_at", gold_ts("2026-12-28T12:00:00Z"))?
     let d3 = orch_doc(full.view_of())?
-    assert ReviewRun.decode(d3, d3.root())? == rv_min_run()
+    assert ReviewRun.read(d3, d3.root())? == rv_min_run()
 }
 
 test "a finding writes its optional hunt fields only when set" {
@@ -175,10 +175,10 @@ test "review stats match the daemon's bytes" {
         sandbox_checks_failure_rate: .None, kb_bytes: 1024
     }
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == "89a472756e7307a76c6174656e63799184a474696572a5717569636ba472756e7302a87035305f736563731ea87039355f736563735aae67726170685f6869745f72617465ca424a0000b36879706f7468657369735f636f766572616765c0b172656163686162696c6974795f72617465ca41480000a96c6174655f72617465c0ab6b625f6869745f72617465ca00000000bb73616e64626f785f636865636b735f6661696c7572655f72617465c0a86b625f6279746573cd0400"
     let d = gold_doc("89a472756e7307a76c6174656e63799184a474696572a5717569636ba472756e7302a87035305f736563731ea87039355f736563735aae67726170685f6869745f72617465ca424a0000b36879706f7468657369735f636f766572616765c0b172656163686162696c6974795f72617465ca41480000a96c6174655f72617465c0ab6b625f6869745f72617465ca00000000bb73616e64626f785f636865636b735f6661696c7572655f72617465c0a86b625f6279746573cd0400")?
-    assert ReviewStats.decode(d, d.root())? == value
+    assert ReviewStats.read(d, d.root())? == value
 }
 
 test "review settings match the daemon's bytes" {
@@ -198,12 +198,12 @@ test "review settings match the daemon's bytes" {
         reviewers: ["payments"], skills: ["s"]
     }
     let w = rv_w()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == "88a7636f6e74657874a3637478ae64656661756c745f707265736574a767656e6572616ca7707265736574739284a26964a767656e6572616ca46e616d65a747656e6572616ca664657461696ca164a474696572c084a26964a3736563a46e616d65a85365637572697479a664657461696ca0a474696572a464656570a572756c65739186a26964a172a57469746c65a152a87365766572697479a25030a863617465676f7279a87365637572697479a573636f706591a67372632f2a2aa7656e61626c6564c3a66572726f727391a3626164ac7375707072657373696f6e739384a46b696e64ab66696e6765727072696e74a576616c7565a166a87365766572697479a25032a6726561736f6ea56e6f69736584a46b696e64a472756c65a576616c7565a172a87365766572697479c0a6726561736f6ea17884a46b696e64a863617465676f7279a576616c7565a163a87365766572697479c0a6726561736f6ea179a972657669657765727391a87061796d656e7473a6736b696c6c7391a173"
     let d = gold_doc("88a7636f6e74657874a3637478ae64656661756c745f707265736574a767656e6572616ca7707265736574739284a26964a767656e6572616ca46e616d65a747656e6572616ca664657461696ca164a474696572c084a26964a3736563a46e616d65a85365637572697479a664657461696ca0a474696572a464656570a572756c65739186a26964a172a57469746c65a152a87365766572697479a25030a863617465676f7279a87365637572697479a573636f706591a67372632f2a2aa7656e61626c6564c3a66572726f727391a3626164ac7375707072657373696f6e739384a46b696e64ab66696e6765727072696e74a576616c7565a166a87365766572697479a25032a6726561736f6ea56e6f69736584a46b696e64a472756c65a576616c7565a172a87365766572697479c0a6726561736f6ea17884a46b696e64a863617465676f7279a576616c7565a163a87365766572697479c0a6726561736f6ea179a972657669657765727391a87061796d656e7473a6736b696c6c7391a173")?
-    assert ReviewSettings.decode(d, d.root())? == value
+    assert ReviewSettings.read(d, d.root())? == value
     let one = rv_w()
-    value.suppressions[1].encode(mut one)?
+    value.suppressions[1].write(mut one)?
     assert gold_hex(one.view_of()) == "84a46b696e64a472756c65a576616c7565a172a87365766572697479c0a6726561736f6ea178"
 }
 
@@ -218,10 +218,10 @@ test "every diagram kind matches the daemon's bytes" {
     rv_diagram_gold("84a46b696e64a4666c6f77a57469746c65a174a56e6f6465739182a26964a161a56c6162656ca141a565646765739183a466726f6da161a2746fa162a56c6162656ca0", rv_diagram(.Flow))?
     for pair in [(DiagramKind.Sequence, "a873657175656e6365"), (DiagramKind.Er, "a26572"), (DiagramKind.Class, "a5636c617373"), (DiagramKind.Flow, "a4666c6f77")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert DiagramKind.decode(d, d.root())? == pair.0
+        assert DiagramKind.read(d, d.root())? == pair.0
     }
 }
 
@@ -232,21 +232,21 @@ test "knowledge-base files match the daemon's bytes" {
     ]
     let w = rv_w()
     w.write_array_len(2)
-    for f in files { f.encode(mut w)? }
+    for f in files { f.write(mut w)? }
     assert gold_hex(w.view_of()) == "9284a466696c65af6172636869746563747572652e6d64a7636f6e74656e74a163a6736f75726365a475736572aa757064617465645f6174b4323032362d31322d32385431323a30303a30305a84a466696c65ad7061747465726e732e6a736f6ea7636f6e74656e74a25b5da6736f75726365a66461656d6f6eaa757064617465645f6174c0"
     let d = gold_doc("9284a466696c65af6172636869746563747572652e6d64a7636f6e74656e74a163a6736f75726365a475736572aa757064617465645f6174b4323032362d31322d32385431323a30303a30305a84a466696c65ad7061747465726e732e6a736f6ea7636f6e74656e74a25b5da6736f75726365a66461656d6f6eaa757064617465645f6174c0")?
     let back: Vec<KbFile> = []
-    for x in orch_items(d, d.root(), "Kb")? { back.push(KbFile.decode(d, x)?) }
+    for x in orch_items(d, d.root(), "Kb")? { back.push(KbFile.read(d, x)?) }
     assert back == files
 }
 
 test "graph stats and nodes match the daemon's bytes" {
     let stats = GraphStats { nodes: 10, edges: 20, parsed: 3, skipped: ["big.rs"], git_oid: "abc", notes: ["cache"] }
     let w = rv_w()
-    stats.encode(mut w)?
+    stats.write(mut w)?
     assert gold_hex(w.view_of()) == "86a56e6f6465730aa5656467657314a670617273656403a7736b697070656491a66269672e7273a76769745f6f6964a3616263a56e6f74657391a56361636865"
     let d = gold_doc("86a56e6f6465730aa5656467657314a670617273656403a7736b697070656491a66269672e7273a76769745f6f6964a3616263a56e6f74657391a56361636865")?
-    assert GraphStats.decode(d, d.root())? == stats
+    assert GraphStats.read(d, d.root())? == stats
 
     let nodes = [
         GraphNode { kind: .File, path: "a.rs", name: "a.rs", line: 0 }
@@ -257,11 +257,11 @@ test "graph stats and nodes match the daemon's bytes" {
     ]
     let nw = rv_w()
     nw.write_array_len(5)
-    for x in nodes { x.encode(mut nw)? }
+    for x in nodes { x.write(mut nw)? }
     assert gold_hex(nw.view_of()) == "9585a46b696e64a446696c65a470617468a4612e7273a46e616d65a4612e7273a46c696e6500a97369676e6174757265a085a46b696e64a846756e6374696f6ea470617468a4612e7273a46e616d65a166a46c696e6503a97369676e6174757265a6666e2066282985a46b696e64a5436c617373a470617468a4612e7273a46e616d65a143a46c696e6509a97369676e6174757265a085a46b696e64a85661726961626c65a470617468a4612e7273a46e616d65a176a46c696e650ca97369676e6174757265a085a46b696e64ac45787465726e616c43616c6ca470617468a0a46e616d65a77072696e746c6ea46c696e6500a97369676e6174757265a0"
     let nd = gold_doc("9585a46b696e64a446696c65a470617468a4612e7273a46e616d65a4612e7273a46c696e6500a97369676e6174757265a085a46b696e64a846756e6374696f6ea470617468a4612e7273a46e616d65a166a46c696e6503a97369676e6174757265a6666e2066282985a46b696e64a5436c617373a470617468a4612e7273a46e616d65a143a46c696e6509a97369676e6174757265a085a46b696e64a85661726961626c65a470617468a4612e7273a46e616d65a176a46c696e650ca97369676e6174757265a085a46b696e64ac45787465726e616c43616c6ca470617468a0a46e616d65a77072696e746c6ea46c696e6500a97369676e6174757265a0")?
     let back: Vec<GraphNode> = []
-    for x in orch_items(nd, nd.root(), "GraphNodes")? { back.push(GraphNode.decode(nd, x)?) }
+    for x in orch_items(nd, nd.root(), "GraphNodes")? { back.push(GraphNode.read(nd, x)?) }
     assert back == nodes
 }
 
@@ -288,10 +288,10 @@ test "every graph query and format matches the daemon's bytes" {
     rv_query_gold("82a46b696e64ae65787465726e616c5f63616c6c73a3617267a4612e7273", .ExternalCalls("a.rs"))?
     for pair in [(GraphFormat.Dot, "a3646f74"), (GraphFormat.Mermaid, "a76d65726d616964")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert GraphFormat.decode(d, d.root())? == pair.0
+        assert GraphFormat.read(d, d.root())? == pair.0
     }
 }
 
@@ -304,7 +304,7 @@ test "a graph query reads its tag and body in either order" {
     w.write_str("y")?
     orch_put_text(mut w, "kind", "path")?
     let d = orch_doc(w.view_of())?
-    assert GraphQuery.decode(d, d.root())? == .Path("x", "y")
+    assert GraphQuery.read(d, d.root())? == .Path("x", "y")
 }
 
 test "both review targets match the daemon's bytes and a missing base is none" {
@@ -315,12 +315,12 @@ test "both review targets match the daemon's bytes and a missing base is none" {
     orch_put_id(mut w, "workspace_id", rv_ws())?
     orch_put_text(mut w, "kind", "workspace")?
     let d = orch_doc(w.view_of())?
-    assert ReviewTarget.decode(d, d.root())? == .Workspace { workspace_id: rv_ws(), base: .None }
+    assert ReviewTarget.read(d, d.root())? == .Workspace { workspace_id: rv_ws(), base: .None }
     let bad = rv_w()
     bad.write_map_len(1)
     orch_put_text(mut bad, "kind", "branch")?
     let bd = orch_doc(bad.view_of())?
-    let refused: Result<ReviewTarget, DecodeError> = try ReviewTarget.decode(bd, bd.root())
+    let refused: Result<ReviewTarget, WireError> = try ReviewTarget.read(bd, bd.root())
     assert refused.is_err()
 }
 
@@ -332,7 +332,7 @@ test "reviewer options match the daemon's bytes, unknown names reading as reposi
     let empty = rv_w()
     empty.write_map_len(0)
     let d = orch_doc(empty.view_of())?
-    assert ReviewerOptions.decode(d, d.root())? == ReviewerOptions {}
+    assert ReviewerOptions.read(d, d.root())? == ReviewerOptions {}
 }
 
 test "every unit variant matches the daemon's name" {
@@ -343,52 +343,52 @@ test "every unit variant matches the daemon's name" {
     ]
     for pair in statuses {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert ReviewStatus.decode(d, d.root())? == pair.0
+        assert ReviewStatus.read(d, d.root())? == pair.0
     }
     for pair in [(ReviewStage.Diff, "a444696666"), (ReviewStage.Pack, "a45061636b"), (ReviewStage.Model, "a54d6f64656c"), (ReviewStage.Validate, "a856616c6964617465")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert ReviewStage.decode(d, d.root())? == pair.0
+        assert ReviewStage.read(d, d.root())? == pair.0
     }
     for pair in [(Verdict.Block, "a5426c6f636b"), (Verdict.Review, "a6526576696577"), (Verdict.Ok, "a24f6b")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert Verdict.decode(d, d.root())? == pair.0
+        assert Verdict.read(d, d.root())? == pair.0
     }
     for pair in [(Severity.P0, "a25030"), (Severity.P1, "a25031"), (Severity.P2, "a25032"), (Severity.Nit, "a34e6974")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert Severity.decode(d, d.root())? == pair.0
+        assert Severity.read(d, d.root())? == pair.0
     }
     for pair in [(Tier.Quick, "a5717569636b"), (Tier.Standard, "a87374616e64617264"), (Tier.Deep, "a464656570")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert Tier.decode(d, d.root())? == pair.0
+        assert Tier.read(d, d.root())? == pair.0
     }
     for pair in [(FindingDecision.Fix, "a3666978"), (FindingDecision.Accepted, "a86163636570746564"), (FindingDecision.FalsePositive, "ae66616c73655f706f736974697665")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert FindingDecision.decode(d, d.root())? == pair.0
+        assert FindingDecision.read(d, d.root())? == pair.0
     }
     for pair in [(FindingReaction.Up, "a27570"), (FindingReaction.Down, "a4646f776e")] {
         let w = rv_w()
-        pair.0.encode(mut w)?
+        pair.0.write(mut w)?
         assert gold_hex(w.view_of()) == pair.1
         let d = gold_doc(pair.1)?
-        assert FindingReaction.decode(d, d.root())? == pair.0
+        assert FindingReaction.read(d, d.root())? == pair.0
     }
     for kind in ReachabilityKind.all() { assert ReachabilityKind.from_wire(kind.wire_name()) == .Some(kind) }
     for kind in [NodeKind.File, NodeKind.Function, NodeKind.Class, NodeKind.Variable, NodeKind.ExternalCall] {
@@ -406,12 +406,12 @@ test "every unit variant matches the daemon's name" {
 test "the tiers' shipped names read as the new ones" {
     for pair in [("a462617365", Tier.Quick), ("a4706c7573", Tier.Standard), ("a461706578", Tier.Deep)] {
         let d = gold_doc(pair.0)?
-        assert Tier.decode(d, d.root())? == pair.1
+        assert Tier.read(d, d.root())? == pair.1
     }
     let w = rv_w()
     w.write_str("apex")?
     let d = orch_doc(w.view_of())?
-    assert Tier.decode(d, d.root())? == .Deep
+    assert Tier.read(d, d.root())? == .Deep
 }
 
 test "a review request survives a round trip and an empty map reads as the default" {
@@ -421,11 +421,11 @@ test "a review request survives a round trip and an empty map reads as the defau
         reviewers: ReviewerOptions { count: .Some(2), hypotheses: [.AuthBypass] }, profile_id: .Some(rv_session())
     }
     let w = rv_w()
-    request.encode(mut w)?
+    request.write(mut w)?
     let d = orch_doc(w.view_of())?
-    assert ReviewRequest.decode(d, d.root())? == request
+    assert ReviewRequest.read(d, d.root())? == request
     let empty = rv_w()
     empty.write_map_len(0)
     let ed = orch_doc(empty.view_of())?
-    assert ReviewRequest.decode(ed, ed.root())? == ReviewRequest {}
+    assert ReviewRequest.read(ed, ed.root())? == ReviewRequest {}
 }

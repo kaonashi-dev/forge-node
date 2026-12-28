@@ -3,10 +3,16 @@ namespace proto
 // Copies of types another file of this package defines, so this folder checks on its own. This
 // file is deleted when the two are merged.
 
-/// Why a value read off the wire was refused.
+/// Why a value could not be read off the wire.
 @derive(Eq, Show)
-pub struct DecodeError {
+pub struct WireError {
     pub reason: str
+}
+
+/// A value with the daemon's MessagePack shape in both directions.
+pub trait Wire {
+    fn write(x: Self, mut w: msgpack.Writer) fails { msgpack.Error }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Self from {} fails { WireError }
 }
 
 /// What a provider hook or a typed keystroke last said about a session.
@@ -42,10 +48,11 @@ pub fn ActivityState.from_wire(name: view str) -> ActivityState {
     }
 }
 
-pub fn ActivityState.encode(s: ActivityState, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
-
-pub fn ActivityState.decode(d: msgpack.Doc, n: msgpack.Node) -> ActivityState fails { DecodeError } {
-    ActivityState.from_wire(orch_unit_name(d, n, "ActivityState")?)
+impl Wire for ActivityState {
+    fn write(s: ActivityState, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActivityState fails { WireError } {
+        ActivityState.from_wire(orch_unit_name(d, n, "ActivityState")?)
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -78,10 +85,11 @@ pub fn ActivityEvidence.from_wire(name: view str) -> ActivityEvidence {
     }
 }
 
-pub fn ActivityEvidence.encode(e: ActivityEvidence, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(e.wire_name())? }
-
-pub fn ActivityEvidence.decode(d: msgpack.Doc, n: msgpack.Node) -> ActivityEvidence fails { DecodeError } {
-    ActivityEvidence.from_wire(orch_unit_name(d, n, "ActivityEvidence")?)
+impl Wire for ActivityEvidence {
+    fn write(e: ActivityEvidence, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(e.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActivityEvidence fails { WireError } {
+        ActivityEvidence.from_wire(orch_unit_name(d, n, "ActivityEvidence")?)
+    }
 }
 
 /// Runtime activity of one session. `since` is when `state` last changed.
@@ -103,26 +111,27 @@ pub fn AgentActivity.starting(now: Timestamp) -> AgentActivity {
     AgentActivity { state: .Starting, since: now.clone() }
 }
 
-pub fn AgentActivity.encode(a: AgentActivity, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(3)
-    orch_put_name(mut w, "state", a.state.wire_name())?
-    orch_put_ts(mut w, "since", a.since)?
-    orch_key(mut w, "evidence")?
-    match a.evidence {
-        .Some(e) => e.encode(mut w)?
-        .None => w.write_nil()
+impl Wire for AgentActivity {
+    fn write(a: AgentActivity, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(3)
+        orch_put_name(mut w, "state", a.state.wire_name())?
+        orch_put_ts(mut w, "since", a.since)?
+        orch_key(mut w, "evidence")?
+        match a.evidence {
+            .Some(e) => e.write(mut w)?
+            .None => w.write_nil()
+        }
     }
-}
-
-pub fn AgentActivity.decode(d: msgpack.Doc, n: msgpack.Node) -> AgentActivity fails { DecodeError } {
-    let evidence: Option<ActivityEvidence> = match orch_def_opt(d, n, "evidence", 2)? {
-        .Some(v) => .Some(ActivityEvidence.decode(d, v)?)
-        .None => .None
-    }
-    AgentActivity {
-        state: ActivityState.decode(d, orch_req(d, n, "state", 0)?)?
-        since: orch_req_ts(d, n, "since", 1)?
-        evidence
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentActivity fails { WireError } {
+        let evidence: Option<ActivityEvidence> = match orch_def_opt(d, n, "evidence", 2)? {
+            .Some(v) => .Some(ActivityEvidence.read(d, v)?)
+            .None => .None
+        }
+        AgentActivity {
+            state: ActivityState.read(d, orch_req(d, n, "state", 0)?)?
+            since: orch_req_ts(d, n, "since", 1)?
+            evidence
+        }
     }
 }
 
@@ -156,10 +165,11 @@ pub fn ActionKind.from_wire(name: view str) -> ActionKind {
     }
 }
 
-pub fn ActionKind.encode(k: ActionKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
-
-pub fn ActionKind.decode(d: msgpack.Doc, n: msgpack.Node) -> ActionKind fails { DecodeError } {
-    ActionKind.from_wire(orch_unit_name(d, n, "ActionKind")?)
+impl Wire for ActionKind {
+    fn write(k: ActionKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionKind fails { WireError } {
+        ActionKind.from_wire(orch_unit_name(d, n, "ActionKind")?)
+    }
 }
 
 /// How the daemon learns that a long-running action is serving.
@@ -180,32 +190,33 @@ pub fn ActionReady.timeout_secs(r: ActionReady) -> Option<u64> {
     }
 }
 
-pub fn ActionReady.encode(r: ActionReady, mut w: msgpack.Writer) fails { msgpack.Error } {
-    match r {
-        .Port { timeout_secs } => {
-            w.write_map_len(2)
-            orch_put_text(mut w, "kind", "port")?
-            orch_put_u64(mut w, "timeout_secs", timeout_secs)?
-        }
-        .Output { pattern, timeout_secs } => {
-            w.write_map_len(3)
-            orch_put_text(mut w, "kind", "output")?
-            orch_put_text(mut w, "pattern", pattern)?
-            orch_put_u64(mut w, "timeout_secs", timeout_secs)?
-        }
-        .None => {
-            w.write_map_len(1)
-            orch_put_text(mut w, "kind", "none")?
+impl Wire for ActionReady {
+    fn write(r: ActionReady, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match r {
+            .Port { timeout_secs } => {
+                w.write_map_len(2)
+                orch_put_text(mut w, "kind", "port")?
+                orch_put_u64(mut w, "timeout_secs", timeout_secs)?
+            }
+            .Output { pattern, timeout_secs } => {
+                w.write_map_len(3)
+                orch_put_text(mut w, "kind", "output")?
+                orch_put_text(mut w, "pattern", pattern)?
+                orch_put_u64(mut w, "timeout_secs", timeout_secs)?
+            }
+            .None => {
+                w.write_map_len(1)
+                orch_put_text(mut w, "kind", "none")?
+            }
         }
     }
-}
-
-pub fn ActionReady.decode(d: msgpack.Doc, n: msgpack.Node) -> ActionReady fails { DecodeError } {
-    let kind = orch_tag(d, n, "kind")?
-    match kind {
-        "port" => .Port { timeout_secs: orch_req_u64(d, n, "timeout_secs", 0)? }
-        "output" => .Output { pattern: orch_req_text(d, n, "pattern", 0)?, timeout_secs: orch_req_u64(d, n, "timeout_secs", 1)? }
-        _ => .None
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionReady fails { WireError } {
+        let kind = orch_tag(d, n, "kind")?
+        match kind {
+            "port" => .Port { timeout_secs: orch_req_u64(d, n, "timeout_secs", 0)? }
+            "output" => .Output { pattern: orch_req_text(d, n, "pattern", 0)?, timeout_secs: orch_req_u64(d, n, "timeout_secs", 1)? }
+            _ => .None
+        }
     }
 }
 
@@ -217,31 +228,32 @@ pub enum ActionSource {
     Repo { file_hash: str }
 }
 
-pub fn ActionSource.encode(s: ActionSource, mut w: msgpack.Writer) fails { msgpack.Error } {
-    match s {
-        .Detected => {
-            w.write_map_len(1)
-            orch_put_text(mut w, "kind", "detected")?
-        }
-        .Manual => {
-            w.write_map_len(1)
-            orch_put_text(mut w, "kind", "manual")?
-        }
-        .Repo { file_hash } => {
-            w.write_map_len(2)
-            orch_put_text(mut w, "kind", "repo")?
-            orch_put_text(mut w, "file_hash", file_hash)?
+impl Wire for ActionSource {
+    fn write(s: ActionSource, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match s {
+            .Detected => {
+                w.write_map_len(1)
+                orch_put_text(mut w, "kind", "detected")?
+            }
+            .Manual => {
+                w.write_map_len(1)
+                orch_put_text(mut w, "kind", "manual")?
+            }
+            .Repo { file_hash } => {
+                w.write_map_len(2)
+                orch_put_text(mut w, "kind", "repo")?
+                orch_put_text(mut w, "file_hash", file_hash)?
+            }
         }
     }
-}
-
-pub fn ActionSource.decode(d: msgpack.Doc, n: msgpack.Node) -> ActionSource fails { DecodeError } {
-    let kind = orch_tag(d, n, "kind")?
-    match kind {
-        "detected" => .Detected
-        "manual" => .Manual
-        "repo" => .Repo { file_hash: orch_req_text(d, n, "file_hash", 0)? }
-        _ => fail orch_unknown_variant(kind, "one of `detected`, `manual`, `repo`")
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionSource fails { WireError } {
+        let kind = orch_tag(d, n, "kind")?
+        match kind {
+            "detected" => .Detected
+            "manual" => .Manual
+            "repo" => .Repo { file_hash: orch_req_text(d, n, "file_hash", 0)? }
+            _ => fail orch_unknown_variant(kind, "one of `detected`, `manual`, `repo`")
+        }
     }
 }
 
@@ -277,14 +289,15 @@ pub struct AgentLaunchOptions {
     pub effort: Option<str> = .None
 }
 
-pub fn AgentLaunchOptions.encode(o: AgentLaunchOptions, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(2)
-    orch_put_opt_text(mut w, "model", o.model)?
-    orch_put_opt_text(mut w, "effort", o.effort)?
-}
-
-pub fn AgentLaunchOptions.decode(d: msgpack.Doc, n: msgpack.Node) -> AgentLaunchOptions fails { DecodeError } {
-    AgentLaunchOptions { model: orch_opt_text(d, n, "model", 0)?, effort: orch_opt_text(d, n, "effort", 1)? }
+impl Wire for AgentLaunchOptions {
+    fn write(o: AgentLaunchOptions, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(2)
+        orch_put_opt_text(mut w, "model", o.model)?
+        orch_put_opt_text(mut w, "effort", o.effort)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentLaunchOptions fails { WireError } {
+        AgentLaunchOptions { model: orch_opt_text(d, n, "model", 0)?, effort: orch_opt_text(d, n, "effort", 1)? }
+    }
 }
 
 @derive(Eq, Show)

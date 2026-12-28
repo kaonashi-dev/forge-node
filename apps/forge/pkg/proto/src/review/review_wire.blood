@@ -25,13 +25,14 @@ pub fn ReviewStatus.from_wire(name: str) -> Option<ReviewStatus> {
     }
 }
 
-pub fn ReviewStatus.encode(s: ReviewStatus, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
-
-pub fn ReviewStatus.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewStatus fails { DecodeError } {
-    let name = orch_unit_name(d, n, "ReviewStatus")?
-    match ReviewStatus.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `Queued`, `Running`, `Completed`, `Failed`, `Cancelled`, `Interrupted`")
+impl Wire for ReviewStatus {
+    fn write(s: ReviewStatus, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewStatus fails { WireError } {
+        let name = orch_unit_name(d, n, "ReviewStatus")?
+        match ReviewStatus.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `Queued`, `Running`, `Completed`, `Failed`, `Cancelled`, `Interrupted`")
+        }
     }
 }
 
@@ -54,13 +55,14 @@ pub fn ReviewStage.from_wire(name: str) -> Option<ReviewStage> {
     }
 }
 
-pub fn ReviewStage.encode(s: ReviewStage, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
-
-pub fn ReviewStage.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewStage fails { DecodeError } {
-    let name = orch_unit_name(d, n, "ReviewStage")?
-    match ReviewStage.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `Diff`, `Pack`, `Model`, `Validate`")
+impl Wire for ReviewStage {
+    fn write(s: ReviewStage, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewStage fails { WireError } {
+        let name = orch_unit_name(d, n, "ReviewStage")?
+        match ReviewStage.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `Diff`, `Pack`, `Model`, `Validate`")
+        }
     }
 }
 
@@ -76,13 +78,14 @@ pub fn Severity.from_wire(name: str) -> Option<Severity> {
     }
 }
 
-pub fn Severity.encode(s: Severity, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
-
-pub fn Severity.decode(d: msgpack.Doc, n: msgpack.Node) -> Severity fails { DecodeError } {
-    let name = orch_unit_name(d, n, "Severity")?
-    match Severity.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `P0`, `P1`, `P2`, `Nit`")
+impl Wire for Severity {
+    fn write(s: Severity, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Severity fails { WireError } {
+        let name = orch_unit_name(d, n, "Severity")?
+        match Severity.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `P0`, `P1`, `P2`, `Nit`")
+        }
     }
 }
 
@@ -103,13 +106,14 @@ pub fn Verdict.from_wire(name: str) -> Option<Verdict> {
     }
 }
 
-pub fn Verdict.encode(v: Verdict, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(v.wire_name())? }
-
-pub fn Verdict.decode(d: msgpack.Doc, n: msgpack.Node) -> Verdict fails { DecodeError } {
-    let name = orch_unit_name(d, n, "Verdict")?
-    match Verdict.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `Block`, `Review`, `Ok`")
+impl Wire for Verdict {
+    fn write(v: Verdict, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(v.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Verdict fails { WireError } {
+        let name = orch_unit_name(d, n, "Verdict")?
+        match Verdict.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `Block`, `Review`, `Ok`")
+        }
     }
 }
 
@@ -118,13 +122,14 @@ pub fn Tier.wire_name(t: Tier) -> str { t.name() }
 /// Also the names the tiers shipped with, which serde reads as aliases.
 pub fn Tier.from_wire(name: str) -> Option<Tier> { Tier.parse(name) }
 
-pub fn Tier.encode(t: Tier, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(t.wire_name())? }
-
-pub fn Tier.decode(d: msgpack.Doc, n: msgpack.Node) -> Tier fails { DecodeError } {
-    let name = orch_unit_name(d, n, "Tier")?
-    match Tier.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `quick`, `base`, `standard`, `plus`, `deep`, `apex`")
+impl Wire for Tier {
+    fn write(t: Tier, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(t.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Tier fails { WireError } {
+        let name = orch_unit_name(d, n, "Tier")?
+        match Tier.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `quick`, `base`, `standard`, `plus`, `deep`, `apex`")
+        }
     }
 }
 
@@ -139,13 +144,14 @@ pub fn ReachabilityKind.from_wire(name: str) -> Option<ReachabilityKind> {
     }
 }
 
-pub fn ReachabilityKind.encode(k: ReachabilityKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
-
-pub fn ReachabilityKind.decode(d: msgpack.Doc, n: msgpack.Node) -> ReachabilityKind fails { DecodeError } {
-    let name = orch_unit_name(d, n, "ReachabilityKind")?
-    match ReachabilityKind.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `automatic`, `sequence`, `adversarial`")
+impl Wire for ReachabilityKind {
+    fn write(k: ReachabilityKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReachabilityKind fails { WireError } {
+        let name = orch_unit_name(d, n, "ReachabilityKind")?
+        match ReachabilityKind.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `automatic`, `sequence`, `adversarial`")
+        }
     }
 }
 
@@ -164,13 +170,14 @@ pub fn SchemaVersion.from_wire(name: str) -> Option<SchemaVersion> {
     }
 }
 
-pub fn SchemaVersion.encode(v: SchemaVersion, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(v.wire_name())? }
-
-pub fn SchemaVersion.decode(d: msgpack.Doc, n: msgpack.Node) -> SchemaVersion fails { DecodeError } {
-    let name = orch_unit_name(d, n, "SchemaVersion")?
-    match SchemaVersion.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `v1`, `v2`")
+impl Wire for SchemaVersion {
+    fn write(v: SchemaVersion, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(v.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SchemaVersion fails { WireError } {
+        let name = orch_unit_name(d, n, "SchemaVersion")?
+        match SchemaVersion.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `v1`, `v2`")
+        }
     }
 }
 
@@ -189,13 +196,14 @@ pub fn Lineage.from_wire(name: str) -> Option<Lineage> {
     }
 }
 
-pub fn Lineage.encode(l: Lineage, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(l.wire_name())? }
-
-pub fn Lineage.decode(d: msgpack.Doc, n: msgpack.Node) -> Lineage fails { DecodeError } {
-    let name = orch_unit_name(d, n, "Lineage")?
-    match Lineage.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `new`, `persisting`")
+impl Wire for Lineage {
+    fn write(l: Lineage, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(l.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Lineage fails { WireError } {
+        let name = orch_unit_name(d, n, "Lineage")?
+        match Lineage.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `new`, `persisting`")
+        }
     }
 }
 
@@ -214,13 +222,14 @@ pub fn FindingReaction.from_wire(name: str) -> Option<FindingReaction> {
     }
 }
 
-pub fn FindingReaction.encode(r: FindingReaction, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(r.wire_name())? }
-
-pub fn FindingReaction.decode(d: msgpack.Doc, n: msgpack.Node) -> FindingReaction fails { DecodeError } {
-    let name = orch_unit_name(d, n, "FindingReaction")?
-    match FindingReaction.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `up`, `down`")
+impl Wire for FindingReaction {
+    fn write(r: FindingReaction, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(r.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FindingReaction fails { WireError } {
+        let name = orch_unit_name(d, n, "FindingReaction")?
+        match FindingReaction.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `up`, `down`")
+        }
     }
 }
 
@@ -241,13 +250,14 @@ pub fn FindingDecision.from_wire(name: str) -> Option<FindingDecision> {
     }
 }
 
-pub fn FindingDecision.encode(x: FindingDecision, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(x.wire_name())? }
-
-pub fn FindingDecision.decode(d: msgpack.Doc, n: msgpack.Node) -> FindingDecision fails { DecodeError } {
-    let name = orch_unit_name(d, n, "FindingDecision")?
-    match FindingDecision.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `fix`, `accepted`, `false_positive`")
+impl Wire for FindingDecision {
+    fn write(x: FindingDecision, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(x.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FindingDecision fails { WireError } {
+        let name = orch_unit_name(d, n, "FindingDecision")?
+        match FindingDecision.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `fix`, `accepted`, `false_positive`")
+        }
     }
 }
 
@@ -268,13 +278,14 @@ pub fn SuppressionKind.from_wire(name: str) -> Option<SuppressionKind> {
     }
 }
 
-pub fn SuppressionKind.encode(k: SuppressionKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
-
-pub fn SuppressionKind.decode(d: msgpack.Doc, n: msgpack.Node) -> SuppressionKind fails { DecodeError } {
-    let name = orch_unit_name(d, n, "SuppressionKind")?
-    match SuppressionKind.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `rule`, `category`, `fingerprint`")
+impl Wire for SuppressionKind {
+    fn write(k: SuppressionKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SuppressionKind fails { WireError } {
+        let name = orch_unit_name(d, n, "SuppressionKind")?
+        match SuppressionKind.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `rule`, `category`, `fingerprint`")
+        }
     }
 }
 
@@ -299,13 +310,14 @@ pub fn NodeKind.from_wire(name: str) -> Option<NodeKind> {
     }
 }
 
-pub fn NodeKind.encode(k: NodeKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
-
-pub fn NodeKind.decode(d: msgpack.Doc, n: msgpack.Node) -> NodeKind fails { DecodeError } {
-    let name = orch_unit_name(d, n, "NodeKind")?
-    match NodeKind.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `File`, `Function`, `Class`, `Variable`, `ExternalCall`")
+impl Wire for NodeKind {
+    fn write(k: NodeKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> NodeKind fails { WireError } {
+        let name = orch_unit_name(d, n, "NodeKind")?
+        match NodeKind.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `File`, `Function`, `Class`, `Variable`, `ExternalCall`")
+        }
     }
 }
 
@@ -332,13 +344,14 @@ pub fn EdgeKind.from_wire(name: str) -> Option<EdgeKind> {
     }
 }
 
-pub fn EdgeKind.encode(k: EdgeKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
-
-pub fn EdgeKind.decode(d: msgpack.Doc, n: msgpack.Node) -> EdgeKind fails { DecodeError } {
-    let name = orch_unit_name(d, n, "EdgeKind")?
-    match EdgeKind.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `Calls`, `Imports`, `Uses`, `Declares`, `Inherits`, `Defines`")
+impl Wire for EdgeKind {
+    fn write(k: EdgeKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EdgeKind fails { WireError } {
+        let name = orch_unit_name(d, n, "EdgeKind")?
+        match EdgeKind.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `Calls`, `Imports`, `Uses`, `Declares`, `Inherits`, `Defines`")
+        }
     }
 }
 
@@ -357,13 +370,14 @@ pub fn GraphFormat.from_wire(name: str) -> Option<GraphFormat> {
     }
 }
 
-pub fn GraphFormat.encode(f: GraphFormat, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(f.wire_name())? }
-
-pub fn GraphFormat.decode(d: msgpack.Doc, n: msgpack.Node) -> GraphFormat fails { DecodeError } {
-    let name = orch_unit_name(d, n, "GraphFormat")?
-    match GraphFormat.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `dot`, `mermaid`")
+impl Wire for GraphFormat {
+    fn write(f: GraphFormat, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(f.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> GraphFormat fails { WireError } {
+        let name = orch_unit_name(d, n, "GraphFormat")?
+        match GraphFormat.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `dot`, `mermaid`")
+        }
     }
 }
 
@@ -386,32 +400,34 @@ pub fn DiagramKind.from_wire(name: str) -> Option<DiagramKind> {
     }
 }
 
-pub fn DiagramKind.encode(k: DiagramKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
-
-pub fn DiagramKind.decode(d: msgpack.Doc, n: msgpack.Node) -> DiagramKind fails { DecodeError } {
-    let name = orch_unit_name(d, n, "DiagramKind")?
-    match DiagramKind.from_wire(name) {
-        .Some(v) => v
-        .None => fail orch_unknown_variant(name, "one of `sequence`, `er`, `class`, `flow`")
+impl Wire for DiagramKind {
+    fn write(k: DiagramKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DiagramKind fails { WireError } {
+        let name = orch_unit_name(d, n, "DiagramKind")?
+        match DiagramKind.from_wire(name) {
+            .Some(v) => v
+            .None => fail orch_unknown_variant(name, "one of `sequence`, `er`, `class`, `flow`")
+        }
     }
 }
 
 // ---- Hypothesis: its name, any string
 
-pub fn Hypothesis.encode(h: Hypothesis, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(h.name())? }
-
-pub fn Hypothesis.decode(d: msgpack.Doc, n: msgpack.Node) -> Hypothesis fails { DecodeError } {
-    Hypothesis.named(orch_as_text(d, n, "Hypothesis")?)
+impl Wire for Hypothesis {
+    fn write(h: Hypothesis, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(h.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Hypothesis fails { WireError } {
+        Hypothesis.named(orch_as_text(d, n, "Hypothesis")?)
+    }
 }
 
 priv fn rv_write_hypotheses(mut w: msgpack.Writer, list: Vec<Hypothesis>) fails { msgpack.Error } {
     w.write_array_len(list.len().to_u32())
-    for h in list { h.encode(mut w)? }
+    for h in list { h.write(mut w)? }
 }
 
-priv fn rv_hypotheses(d: msgpack.Doc, n: msgpack.Node, name: str) -> Vec<Hypothesis> fails { DecodeError } {
+priv fn rv_hypotheses(d: msgpack.Doc, n: msgpack.Node, name: str) -> Vec<Hypothesis> fails { WireError } {
     let out: Vec<Hypothesis> = []
-    for x in orch_items(d, n, name)? { out.push(Hypothesis.decode(d, x)?) }
+    for x in orch_items(d, n, name)? { out.push(Hypothesis.read(d, x)?) }
     out
 }
 
@@ -420,7 +436,7 @@ priv fn rv_hypotheses(d: msgpack.Doc, n: msgpack.Node, name: str) -> Vec<Hypothe
 priv fn rv_put_opt_tier(mut w: msgpack.Writer, key: str, t: Option<Tier>) fails { msgpack.Error } {
     orch_key(mut w, key)?
     match t {
-        .Some(v) => v.encode(mut w)?
+        .Some(v) => v.write(mut w)?
         .None => w.write_nil()
     }
 }
@@ -428,7 +444,7 @@ priv fn rv_put_opt_tier(mut w: msgpack.Writer, key: str, t: Option<Tier>) fails 
 priv fn rv_put_opt_severity(mut w: msgpack.Writer, key: str, s: Option<Severity>) fails { msgpack.Error } {
     orch_key(mut w, key)?
     match s {
-        .Some(v) => v.encode(mut w)?
+        .Some(v) => v.write(mut w)?
         .None => w.write_nil()
     }
 }
@@ -447,544 +463,563 @@ priv fn rv_put_opt_i32(mut w: msgpack.Writer, key: str, v: Option<i32>) fails { 
     })?
 }
 
-priv fn rv_opt_u32(d: msgpack.Doc, n: msgpack.Node, name: str, index: u64) -> Option<u32> fails { DecodeError } {
+priv fn rv_opt_u32(d: msgpack.Doc, n: msgpack.Node, name: str, index: u64) -> Option<u32> fails { WireError } {
     match orch_opt(d, n, name, index)? {
         .Some(v) => .Some(orch_as_u32(d, v, name)?)
         .None => .None
     }
 }
 
-priv fn rv_opt_tier(v: Option<msgpack.Node>, d: msgpack.Doc) -> Option<Tier> fails { DecodeError } {
+priv fn rv_opt_tier(v: Option<msgpack.Node>, d: msgpack.Doc) -> Option<Tier> fails { WireError } {
     match v {
-        .Some(x) => .Some(Tier.decode(d, x)?)
+        .Some(x) => .Some(Tier.read(d, x)?)
         .None => .None
     }
 }
 
-priv fn rv_opt_severity(v: Option<msgpack.Node>, d: msgpack.Doc) -> Option<Severity> fails { DecodeError } {
+priv fn rv_opt_severity(v: Option<msgpack.Node>, d: msgpack.Doc) -> Option<Severity> fails { WireError } {
     match v {
-        .Some(x) => .Some(Severity.decode(d, x)?)
+        .Some(x) => .Some(Severity.read(d, x)?)
         .None => .None
     }
 }
 
 // ---- Structs and tagged enums
 
-pub fn ReviewTarget.encode(t: ReviewTarget, mut w: msgpack.Writer) fails { msgpack.Error } {
-    match t {
-        .Workspace { workspace_id, base } => {
-            w.write_map_len(3)
-            orch_put_text(mut w, "kind", "workspace")?
-            orch_put_id(mut w, "workspace_id", workspace_id)?
-            orch_put_opt_text(mut w, "base", base)?
+impl Wire for ReviewTarget {
+    fn write(t: ReviewTarget, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match t {
+            .Workspace { workspace_id, base } => {
+                w.write_map_len(3)
+                orch_put_text(mut w, "kind", "workspace")?
+                orch_put_id(mut w, "workspace_id", workspace_id)?
+                orch_put_opt_text(mut w, "base", base)?
+            }
+            .PullRequest { workspace_id, number, base } => {
+                w.write_map_len(4)
+                orch_put_text(mut w, "kind", "pull_request")?
+                orch_put_id(mut w, "workspace_id", workspace_id)?
+                orch_put_u64(mut w, "number", number.to_u64())?
+                orch_put_opt_text(mut w, "base", base)?
+            }
         }
-        .PullRequest { workspace_id, number, base } => {
-            w.write_map_len(4)
-            orch_put_text(mut w, "kind", "pull_request")?
-            orch_put_id(mut w, "workspace_id", workspace_id)?
-            orch_put_u64(mut w, "number", number.to_u64())?
-            orch_put_opt_text(mut w, "base", base)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewTarget fails { WireError } {
+        let kind = orch_tag(d, n, "kind")?
+        match kind {
+            "workspace" => .Workspace { workspace_id: orch_req_id(d, n, "workspace_id", 0)?, base: orch_def_opt_text(d, n, "base", 1)? }
+            "pull_request" => .PullRequest {
+                workspace_id: orch_req_id(d, n, "workspace_id", 0)?, number: orch_req_u32(d, n, "number", 1)?
+                base: orch_def_opt_text(d, n, "base", 2)?
+            }
+            _ => fail orch_unknown_variant(kind, "one of `workspace`, `pull_request`")
         }
     }
 }
 
-pub fn ReviewTarget.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewTarget fails { DecodeError } {
-    let kind = orch_tag(d, n, "kind")?
-    match kind {
-        "workspace" => .Workspace { workspace_id: orch_req_id(d, n, "workspace_id", 0)?, base: orch_def_opt_text(d, n, "base", 1)? }
-        "pull_request" => .PullRequest {
-            workspace_id: orch_req_id(d, n, "workspace_id", 0)?, number: orch_req_u32(d, n, "number", 1)?
-            base: orch_def_opt_text(d, n, "base", 2)?
+impl Wire for IntentCoverage {
+    fn write(c: IntentCoverage, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(3)
+        orch_put_texts(mut w, "sources", c.sources)?
+        orch_put_u64(mut w, "bytes", c.bytes.to_u64())?
+        orch_put_bool(mut w, "truncated", c.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> IntentCoverage fails { WireError } {
+        IntentCoverage {
+            sources: orch_req_texts(d, n, "sources", 0)?, bytes: orch_req_u32(d, n, "bytes", 1)?
+            truncated: orch_req_bool(d, n, "truncated", 2)?
         }
-        _ => fail orch_unknown_variant(kind, "one of `workspace`, `pull_request`")
     }
 }
 
-pub fn IntentCoverage.encode(c: IntentCoverage, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(3)
-    orch_put_texts(mut w, "sources", c.sources)?
-    orch_put_u64(mut w, "bytes", c.bytes.to_u64())?
-    orch_put_bool(mut w, "truncated", c.truncated)?
-}
-
-pub fn IntentCoverage.decode(d: msgpack.Doc, n: msgpack.Node) -> IntentCoverage fails { DecodeError } {
-    IntentCoverage {
-        sources: orch_req_texts(d, n, "sources", 0)?, bytes: orch_req_u32(d, n, "bytes", 1)?
-        truncated: orch_req_bool(d, n, "truncated", 2)?
-    }
-}
-
-pub fn HypothesisChoice.encode(c: HypothesisChoice, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(2)
-    orch_key(mut w, "hypothesis")?
-    c.hypothesis.encode(mut w)?
-    orch_put_text(mut w, "reason", c.reason)?
-}
-
-pub fn HypothesisChoice.decode(d: msgpack.Doc, n: msgpack.Node) -> HypothesisChoice fails { DecodeError } {
-    HypothesisChoice {
-        hypothesis: Hypothesis.decode(d, orch_req(d, n, "hypothesis", 0)?)?, reason: orch_req_text(d, n, "reason", 1)?
-    }
-}
-
-pub fn Coverage.encode(c: Coverage, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(14)
-    orch_put_texts(mut w, "included", c.included)?
-    orch_put_texts(mut w, "excluded", c.excluded)?
-    orch_put_texts(mut w, "truncated", c.truncated)?
-    orch_put_u64(mut w, "redactions", c.redactions.to_u64())?
-    orch_put_texts(mut w, "notes", c.notes)?
-    orch_put_texts(mut w, "rules", c.rules)?
-    orch_put_texts(mut w, "withheld", c.withheld)?
-    orch_put_u64(mut w, "unverified", c.unverified.to_u64())?
-    orch_put_u64(mut w, "proposed", c.proposed.to_u64())?
-    orch_put_u64(mut w, "without_reachability", c.without_reachability.to_u64())?
-    orch_key(mut w, "hypotheses")?
-    w.write_array_len(c.hypotheses.len().to_u32())
-    for h in c.hypotheses { h.encode(mut w)? }
-    orch_put_opt_text(mut w, "acknowledged_scope", c.acknowledged_scope)?
-    orch_key(mut w, "intent")?
-    match c.intent {
-        .Some(i) => i.encode(mut w)?
-        .None => w.write_nil()
-    }
-    rv_put_opt_u32(mut w, "late", c.late)?
-}
-
-pub fn Coverage.decode(d: msgpack.Doc, n: msgpack.Node) -> Coverage fails { DecodeError } {
-    let hypotheses: Vec<HypothesisChoice> = []
-    if orch_def(d, n, "hypotheses", 10)? is .Some(list) {
-        for x in orch_items(d, list, "hypotheses")? { hypotheses.push(HypothesisChoice.decode(d, x)?) }
-    }
-    let intent: Option<IntentCoverage> = match orch_def_opt(d, n, "intent", 12)? {
-        .Some(v) => .Some(IntentCoverage.decode(d, v)?)
-        .None => .None
-    }
-    Coverage {
-        included: orch_req_texts(d, n, "included", 0)?, excluded: orch_req_texts(d, n, "excluded", 1)?
-        truncated: orch_req_texts(d, n, "truncated", 2)?, redactions: orch_req_u32(d, n, "redactions", 3)?
-        notes: orch_req_texts(d, n, "notes", 4)?, rules: orch_def_texts(d, n, "rules", 5)?
-        withheld: orch_def_texts(d, n, "withheld", 6)?, unverified: orch_def_u32(d, n, "unverified", 7)?
-        proposed: orch_def_u32(d, n, "proposed", 8)?, without_reachability: orch_def_u32(d, n, "without_reachability", 9)?
-        hypotheses, acknowledged_scope: orch_def_opt_text(d, n, "acknowledged_scope", 11)?, intent
-        late: orch_def_opt_u32(d, n, "late", 13)?
-    }
-}
-
-pub fn Reachability.encode(r: Reachability, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(2)
-    orch_key(mut w, "kind")?
-    r.kind.encode(mut w)?
-    orch_put_text(mut w, "trigger", r.trigger)?
-}
-
-pub fn Reachability.decode(d: msgpack.Doc, n: msgpack.Node) -> Reachability fails { DecodeError } {
-    Reachability { kind: ReachabilityKind.decode(d, orch_req(d, n, "kind", 0)?)?, trigger: orch_req_text(d, n, "trigger", 1)? }
-}
-
-pub fn ReviewRun.encode(r: ReviewRun, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(25)
-    orch_put_id(mut w, "id", r.id)?
-    orch_put_id(mut w, "workspace_id", r.workspace_id)?
-    orch_key(mut w, "target")?
-    r.target.encode(mut w)?
-    orch_put_text(mut w, "head_oid", r.head_oid)?
-    orch_put_opt_text(mut w, "base_oid", r.base_oid)?
-    orch_key(mut w, "tier")?
-    r.tier.encode(mut w)?
-    orch_put_text(mut w, "preset", r.preset)?
-    orch_put_text(mut w, "provider", r.provider)?
-    orch_key(mut w, "status")?
-    r.status.encode(mut w)?
-    orch_key(mut w, "stage")?
-    match r.stage {
-        .Some(s) => s.encode(mut w)?
-        .None => w.write_nil()
-    }
-    orch_put_text(mut w, "summary", r.summary)?
-    orch_put_opt_f32(mut w, "score", r.score)?
-    orch_key(mut w, "verdict")?
-    match r.verdict {
-        .Some(v) => v.encode(mut w)?
-        .None => w.write_nil()
-    }
-    orch_put_opt_text(mut w, "error", r.error)?
-    orch_put_opt_id(mut w, "session_id", r.session_id)?
-    orch_key(mut w, "coverage")?
-    r.coverage.encode(mut w)?
-    orch_put_ts(mut w, "created_at", r.created_at)?
-    orch_put_opt_ts(mut w, "finished_at", r.finished_at)?
-    orch_put_opt_text(mut w, "branch", r.branch)?
-    orch_put_opt_text(mut w, "tree_oid", r.tree_oid)?
-    orch_key(mut w, "diagrams")?
-    w.write_array_len(r.diagrams.len().to_u32())
-    for g in r.diagrams { g.encode(mut w)? }
-    orch_put_bool(mut w, "auto_approvable", r.auto_approvable)?
-    orch_put_u64(mut w, "reviewers", r.reviewers.to_u64())?
-    orch_key(mut w, "schema_version")?
-    r.schema_version.encode(mut w)?
-    orch_put_opt_text(mut w, "sandbox_run_id", r.sandbox_run_id)?
-}
-
-pub fn ReviewRun.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewRun fails { DecodeError } {
-    let stage: Option<ReviewStage> = match orch_opt(d, n, "stage", 9)? {
-        .Some(v) => .Some(ReviewStage.decode(d, v)?)
-        .None => .None
-    }
-    let verdict: Option<Verdict> = match orch_opt(d, n, "verdict", 12)? {
-        .Some(v) => .Some(Verdict.decode(d, v)?)
-        .None => .None
-    }
-    let diagrams: Vec<Diagram> = []
-    if orch_def(d, n, "diagrams", 20)? is .Some(list) {
-        for x in orch_items(d, list, "diagrams")? { diagrams.push(Diagram.decode(d, x)?) }
-    }
-    let reviewers: u8 = match orch_def(d, n, "reviewers", 22)? {
-        .Some(v) => orch_as_u8(d, v, "reviewers")?
-        .None => 1
-    }
-    let schema_version: SchemaVersion = match orch_def(d, n, "schema_version", 23)? {
-        .Some(v) => SchemaVersion.decode(d, v)?
-        .None => .V1
-    }
-    ReviewRun {
-        id: orch_req_id(d, n, "id", 0)?, workspace_id: orch_req_id(d, n, "workspace_id", 1)?
-        target: ReviewTarget.decode(d, orch_req(d, n, "target", 2)?)?, head_oid: orch_req_text(d, n, "head_oid", 3)?
-        base_oid: orch_opt_text(d, n, "base_oid", 4)?, tier: Tier.decode(d, orch_req(d, n, "tier", 5)?)?
-        preset: orch_req_text(d, n, "preset", 6)?, provider: orch_req_text(d, n, "provider", 7)?
-        status: ReviewStatus.decode(d, orch_req(d, n, "status", 8)?)?, stage, summary: orch_req_text(d, n, "summary", 10)?
-        score: orch_opt_f32(d, n, "score", 11)?, verdict, error: orch_opt_text(d, n, "error", 13)?
-        session_id: orch_opt_id(d, n, "session_id", 14)?, coverage: Coverage.decode(d, orch_req(d, n, "coverage", 15)?)?
-        created_at: orch_req_ts(d, n, "created_at", 16)?, finished_at: orch_opt_ts(d, n, "finished_at", 17)?
-        branch: orch_def_opt_text(d, n, "branch", 18)?, tree_oid: orch_def_opt_text(d, n, "tree_oid", 19)?, diagrams
-        auto_approvable: orch_def_bool(d, n, "auto_approvable", 21)?, reviewers, schema_version
-        sandbox_run_id: orch_def_opt_text(d, n, "sandbox_run_id", 24)?
-    }
-}
-
-pub fn TierLatency.encode(t: TierLatency, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(4)
-    orch_key(mut w, "tier")?
-    t.tier.encode(mut w)?
-    orch_put_u64(mut w, "runs", t.runs.to_u64())?
-    orch_put_u64(mut w, "p50_secs", t.p50_secs)?
-    orch_put_u64(mut w, "p95_secs", t.p95_secs)?
-}
-
-pub fn TierLatency.decode(d: msgpack.Doc, n: msgpack.Node) -> TierLatency fails { DecodeError } {
-    TierLatency {
-        tier: Tier.decode(d, orch_req(d, n, "tier", 0)?)?, runs: orch_req_u32(d, n, "runs", 1)?
-        p50_secs: orch_req_u64(d, n, "p50_secs", 2)?, p95_secs: orch_req_u64(d, n, "p95_secs", 3)?
-    }
-}
-
-pub fn ReviewStats.encode(s: ReviewStats, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(9)
-    orch_put_u64(mut w, "runs", s.runs.to_u64())?
-    orch_key(mut w, "latency")?
-    w.write_array_len(s.latency.len().to_u32())
-    for t in s.latency { t.encode(mut w)? }
-    orch_put_opt_f32(mut w, "graph_hit_rate", s.graph_hit_rate)?
-    orch_put_opt_f32(mut w, "hypothesis_coverage", s.hypothesis_coverage)?
-    orch_put_opt_f32(mut w, "reachability_rate", s.reachability_rate)?
-    orch_put_opt_f32(mut w, "late_rate", s.late_rate)?
-    orch_put_opt_f32(mut w, "kb_hit_rate", s.kb_hit_rate)?
-    orch_put_opt_f32(mut w, "sandbox_checks_failure_rate", s.sandbox_checks_failure_rate)?
-    orch_put_u64(mut w, "kb_bytes", s.kb_bytes)?
-}
-
-pub fn ReviewStats.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewStats fails { DecodeError } {
-    let latency: Vec<TierLatency> = []
-    for x in orch_items(d, orch_req(d, n, "latency", 1)?, "latency")? { latency.push(TierLatency.decode(d, x)?) }
-    ReviewStats {
-        runs: orch_req_u32(d, n, "runs", 0)?, latency, graph_hit_rate: orch_opt_f32(d, n, "graph_hit_rate", 2)?
-        hypothesis_coverage: orch_opt_f32(d, n, "hypothesis_coverage", 3)?
-        reachability_rate: orch_def_opt_f32(d, n, "reachability_rate", 4)?, late_rate: orch_def_opt_f32(d, n, "late_rate", 5)?
-        kb_hit_rate: orch_opt_f32(d, n, "kb_hit_rate", 6)?
-        sandbox_checks_failure_rate: orch_opt_f32(d, n, "sandbox_checks_failure_rate", 7)?, kb_bytes: orch_req_u64(d, n, "kb_bytes", 8)?
-    }
-}
-
-pub fn SandboxTarget.encode(t: SandboxTarget, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(6)
-    orch_put_text(mut w, "name", t.name)?
-    rv_put_opt_i32(mut w, "exit_code", t.exit_code)?
-    orch_put_u64(mut w, "duration_ms", t.duration_ms)?
-    orch_put_bool(mut w, "timed_out", t.timed_out)?
-    orch_put_text(mut w, "stdout", t.stdout)?
-    orch_put_text(mut w, "stderr", t.stderr)?
-}
-
-pub fn SandboxTarget.decode(d: msgpack.Doc, n: msgpack.Node) -> SandboxTarget fails { DecodeError } {
-    SandboxTarget {
-        name: orch_req_text(d, n, "name", 0)?, exit_code: orch_opt_i32(d, n, "exit_code", 1)?
-        duration_ms: orch_req_u64(d, n, "duration_ms", 2)?, timed_out: orch_def_bool(d, n, "timed_out", 3)?
-        stdout: orch_req_text(d, n, "stdout", 4)?, stderr: orch_req_text(d, n, "stderr", 5)?
-    }
-}
-
-pub fn SandboxRun.encode(r: SandboxRun, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(8)
-    orch_put_text(mut w, "id", r.id)?
-    orch_put_id(mut w, "workspace_id", r.workspace_id)?
-    orch_put_opt_id(mut w, "review_id", r.review_id)?
-    orch_key(mut w, "targets")?
-    w.write_array_len(r.targets.len().to_u32())
-    for t in r.targets { t.encode(mut w)? }
-    orch_put_opt_text(mut w, "error", r.error)?
-    orch_put_opt_text(mut w, "unapproved_hash", r.unapproved_hash)?
-    orch_put_ts(mut w, "started_at", r.started_at)?
-    orch_put_opt_ts(mut w, "finished_at", r.finished_at)?
-}
-
-pub fn SandboxRun.decode(d: msgpack.Doc, n: msgpack.Node) -> SandboxRun fails { DecodeError } {
-    let targets: Vec<SandboxTarget> = []
-    for x in orch_items(d, orch_req(d, n, "targets", 3)?, "targets")? { targets.push(SandboxTarget.decode(d, x)?) }
-    SandboxRun {
-        id: orch_req_text(d, n, "id", 0)?, workspace_id: orch_req_id(d, n, "workspace_id", 1)?
-        review_id: orch_def_opt_id(d, n, "review_id", 2)?, targets, error: orch_def_opt_text(d, n, "error", 4)?
-        unapproved_hash: orch_def_opt_text(d, n, "unapproved_hash", 5)?, started_at: orch_req_ts(d, n, "started_at", 6)?
-        finished_at: orch_def_opt_ts(d, n, "finished_at", 7)?
-    }
-}
-
-pub fn KbFile.encode(f: KbFile, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(4)
-    orch_put_text(mut w, "file", f.file)?
-    orch_put_text(mut w, "content", f.content)?
-    orch_put_text(mut w, "source", f.source)?
-    orch_put_opt_ts(mut w, "updated_at", f.updated_at)?
-}
-
-pub fn KbFile.decode(d: msgpack.Doc, n: msgpack.Node) -> KbFile fails { DecodeError } {
-    KbFile {
-        file: orch_req_text(d, n, "file", 0)?, content: orch_req_text(d, n, "content", 1)?
-        source: orch_req_text(d, n, "source", 2)?, updated_at: orch_def_opt_ts(d, n, "updated_at", 3)?
-    }
-}
-
-pub fn ReviewerOptions.encode(o: ReviewerOptions, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(3)
-    orch_put_opt_text(mut w, "reference", o.reference)?
-    orch_put_opt_u64(mut w, "count", match o.count {
-        .Some(c) => .Some(c.to_u64())
-        .None => .None
-    })?
-    orch_key(mut w, "hypotheses")?
-    rv_write_hypotheses(mut w, o.hypotheses)?
-}
-
-pub fn ReviewerOptions.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewerOptions fails { DecodeError } {
-    let hypotheses: Vec<Hypothesis> = match orch_def(d, n, "hypotheses", 2)? {
-        .Some(v) => rv_hypotheses(d, v, "hypotheses")?
-        .None => []
-    }
-    ReviewerOptions { reference: orch_def_opt_text(d, n, "reference", 0)?, count: orch_def_opt_u8(d, n, "count", 1)?, hypotheses }
-}
-
-pub fn ReviewRequest.encode(r: ReviewRequest, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(6)
-    rv_put_opt_tier(mut w, "tier", r.tier)?
-    orch_put_opt_text(mut w, "preset", r.preset)?
-    orch_put_opt_text(mut w, "instructions", r.instructions)?
-    orch_key(mut w, "options")?
-    r.options.encode(mut w)?
-    orch_key(mut w, "reviewers")?
-    r.reviewers.encode(mut w)?
-    orch_put_opt_id(mut w, "profile_id", r.profile_id)?
-}
-
-pub fn ReviewRequest.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewRequest fails { DecodeError } {
-    let options: AgentLaunchOptions = match orch_def(d, n, "options", 3)? {
-        .Some(v) => AgentLaunchOptions.decode(d, v)?
-        .None => AgentLaunchOptions {}
-    }
-    let reviewers: ReviewerOptions = match orch_def(d, n, "reviewers", 4)? {
-        .Some(v) => ReviewerOptions.decode(d, v)?
-        .None => ReviewerOptions {}
-    }
-    ReviewRequest {
-        tier: rv_opt_tier(orch_def_opt(d, n, "tier", 0)?, d)?, preset: orch_def_opt_text(d, n, "preset", 1)?
-        instructions: orch_def_opt_text(d, n, "instructions", 2)?, options, reviewers
-        profile_id: orch_def_opt_id(d, n, "profile_id", 5)?
-    }
-}
-
-pub fn Finding.encode(f: Finding, mut w: msgpack.Writer) fails { msgpack.Error } {
-    let fields: u32 = 17
-    if f.hypothesis.is_some() { fields += 1 }
-    if f.kb_ref.is_some() { fields += 1 }
-    if f.reachability.is_some() { fields += 1 }
-    w.write_map_len(fields)
-    orch_put_u64(mut w, "id", f.id.to_u64())?
-    orch_put_text(mut w, "fingerprint", f.fingerprint)?
-    orch_put_text(mut w, "path", f.path)?
-    rv_put_opt_u32(mut w, "line", f.line)?
-    rv_put_opt_u32(mut w, "end_line", f.end_line)?
-    orch_key(mut w, "severity")?
-    f.severity.encode(mut w)?
-    orch_put_text(mut w, "category", f.category)?
-    orch_put_opt_text(mut w, "rule_id", f.rule_id)?
-    orch_put_f32(mut w, "confidence", f.confidence)?
-    orch_put_text(mut w, "title", f.title)?
-    orch_put_text(mut w, "body", f.body)?
-    orch_put_text(mut w, "evidence", f.evidence)?
-    orch_put_opt_text(mut w, "suggestion", f.suggestion)?
-    orch_key(mut w, "lineage")?
-    f.lineage.encode(mut w)?
-    orch_key(mut w, "reaction")?
-    match f.reaction {
-        .Some(r) => r.encode(mut w)?
-        .None => w.write_nil()
-    }
-    orch_key(mut w, "decision")?
-    match f.decision {
-        .Some(x) => x.encode(mut w)?
-        .None => w.write_nil()
-    }
-    orch_put_opt_text(mut w, "decision_reason", f.decision_reason)?
-    if f.hypothesis is .Some(h) {
+impl Wire for HypothesisChoice {
+    fn write(c: HypothesisChoice, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(2)
         orch_key(mut w, "hypothesis")?
-        h.encode(mut w)?
+        c.hypothesis.write(mut w)?
+        orch_put_text(mut w, "reason", c.reason)?
     }
-    if f.kb_ref is .Some(k) { orch_put_text(mut w, "kb_ref", k)? }
-    if f.reachability is .Some(r) {
-        orch_key(mut w, "reachability")?
-        r.encode(mut w)?
-    }
-}
-
-pub fn Finding.decode(d: msgpack.Doc, n: msgpack.Node) -> Finding fails { DecodeError } {
-    let lineage: Lineage = match orch_def(d, n, "lineage", 13)? {
-        .Some(v) => Lineage.decode(d, v)?
-        .None => .New
-    }
-    let reaction: Option<FindingReaction> = match orch_def_opt(d, n, "reaction", 14)? {
-        .Some(v) => .Some(FindingReaction.decode(d, v)?)
-        .None => .None
-    }
-    let decision: Option<FindingDecision> = match orch_def_opt(d, n, "decision", 15)? {
-        .Some(v) => .Some(FindingDecision.decode(d, v)?)
-        .None => .None
-    }
-    let hypothesis: Option<Hypothesis> = match orch_def_opt(d, n, "hypothesis", 17)? {
-        .Some(v) => .Some(Hypothesis.decode(d, v)?)
-        .None => .None
-    }
-    let reachability: Option<Reachability> = match orch_def_opt(d, n, "reachability", 19)? {
-        .Some(v) => .Some(Reachability.decode(d, v)?)
-        .None => .None
-    }
-    Finding {
-        id: orch_req_u32(d, n, "id", 0)?, fingerprint: orch_req_text(d, n, "fingerprint", 1)?
-        path: orch_req_text(d, n, "path", 2)?, line: rv_opt_u32(d, n, "line", 3)?, end_line: rv_opt_u32(d, n, "end_line", 4)?
-        severity: Severity.decode(d, orch_req(d, n, "severity", 5)?)?, category: orch_req_text(d, n, "category", 6)?
-        rule_id: orch_opt_text(d, n, "rule_id", 7)?, confidence: orch_as_f32(d, orch_req(d, n, "confidence", 8)?, "confidence")?
-        title: orch_req_text(d, n, "title", 9)?, body: orch_req_text(d, n, "body", 10)?
-        evidence: orch_req_text(d, n, "evidence", 11)?, suggestion: orch_opt_text(d, n, "suggestion", 12)?
-        lineage, reaction, decision, decision_reason: orch_def_opt_text(d, n, "decision_reason", 16)?, hypothesis
-        kb_ref: orch_def_opt_text(d, n, "kb_ref", 18)?, reachability
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> HypothesisChoice fails { WireError } {
+        HypothesisChoice {
+            hypothesis: Hypothesis.read(d, orch_req(d, n, "hypothesis", 0)?)?, reason: orch_req_text(d, n, "reason", 1)?
+        }
     }
 }
 
-pub fn ReviewSuppression.encode(s: ReviewSuppression, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(4)
-    orch_key(mut w, "kind")?
-    s.kind.encode(mut w)?
-    orch_put_text(mut w, "value", s.value)?
-    rv_put_opt_severity(mut w, "severity", s.severity)?
-    orch_put_text(mut w, "reason", s.reason)?
-}
-
-pub fn ReviewSuppression.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewSuppression fails { DecodeError } {
-    ReviewSuppression {
-        kind: SuppressionKind.decode(d, orch_req(d, n, "kind", 0)?)?, value: orch_req_text(d, n, "value", 1)?
-        severity: rv_opt_severity(orch_opt(d, n, "severity", 2)?, d)?, reason: orch_req_text(d, n, "reason", 3)?
+impl Wire for Coverage {
+    fn write(c: Coverage, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(14)
+        orch_put_texts(mut w, "included", c.included)?
+        orch_put_texts(mut w, "excluded", c.excluded)?
+        orch_put_texts(mut w, "truncated", c.truncated)?
+        orch_put_u64(mut w, "redactions", c.redactions.to_u64())?
+        orch_put_texts(mut w, "notes", c.notes)?
+        orch_put_texts(mut w, "rules", c.rules)?
+        orch_put_texts(mut w, "withheld", c.withheld)?
+        orch_put_u64(mut w, "unverified", c.unverified.to_u64())?
+        orch_put_u64(mut w, "proposed", c.proposed.to_u64())?
+        orch_put_u64(mut w, "without_reachability", c.without_reachability.to_u64())?
+        orch_key(mut w, "hypotheses")?
+        w.write_array_len(c.hypotheses.len().to_u32())
+        for h in c.hypotheses { h.write(mut w)? }
+        orch_put_opt_text(mut w, "acknowledged_scope", c.acknowledged_scope)?
+        orch_key(mut w, "intent")?
+        match c.intent {
+            .Some(i) => i.write(mut w)?
+            .None => w.write_nil()
+        }
+        rv_put_opt_u32(mut w, "late", c.late)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Coverage fails { WireError } {
+        let hypotheses: Vec<HypothesisChoice> = []
+        if orch_def(d, n, "hypotheses", 10)? is .Some(list) {
+            for x in orch_items(d, list, "hypotheses")? { hypotheses.push(HypothesisChoice.read(d, x)?) }
+        }
+        let intent: Option<IntentCoverage> = match orch_def_opt(d, n, "intent", 12)? {
+            .Some(v) => .Some(IntentCoverage.read(d, v)?)
+            .None => .None
+        }
+        Coverage {
+            included: orch_req_texts(d, n, "included", 0)?, excluded: orch_req_texts(d, n, "excluded", 1)?
+            truncated: orch_req_texts(d, n, "truncated", 2)?, redactions: orch_req_u32(d, n, "redactions", 3)?
+            notes: orch_req_texts(d, n, "notes", 4)?, rules: orch_def_texts(d, n, "rules", 5)?
+            withheld: orch_def_texts(d, n, "withheld", 6)?, unverified: orch_def_u32(d, n, "unverified", 7)?
+            proposed: orch_def_u32(d, n, "proposed", 8)?, without_reachability: orch_def_u32(d, n, "without_reachability", 9)?
+            hypotheses, acknowledged_scope: orch_def_opt_text(d, n, "acknowledged_scope", 11)?, intent
+            late: orch_def_opt_u32(d, n, "late", 13)?
+        }
     }
 }
 
-pub fn ReviewPreset.encode(p: ReviewPreset, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(4)
-    orch_put_text(mut w, "id", p.id)?
-    orch_put_text(mut w, "name", p.name)?
-    orch_put_text(mut w, "detail", p.detail)?
-    rv_put_opt_tier(mut w, "tier", p.tier)?
-}
-
-pub fn ReviewPreset.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewPreset fails { DecodeError } {
-    ReviewPreset {
-        id: orch_req_text(d, n, "id", 0)?, name: orch_req_text(d, n, "name", 1)?
-        detail: orch_def_text(d, n, "detail", 2)?, tier: rv_opt_tier(orch_opt(d, n, "tier", 3)?, d)?
+impl Wire for Reachability {
+    fn write(r: Reachability, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(2)
+        orch_key(mut w, "kind")?
+        r.kind.write(mut w)?
+        orch_put_text(mut w, "trigger", r.trigger)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Reachability fails { WireError } {
+        Reachability { kind: ReachabilityKind.read(d, orch_req(d, n, "kind", 0)?)?, trigger: orch_req_text(d, n, "trigger", 1)? }
     }
 }
 
-pub fn ReviewRule.encode(r: ReviewRule, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(6)
-    orch_put_text(mut w, "id", r.id)?
-    orch_put_text(mut w, "title", r.title)?
-    orch_key(mut w, "severity")?
-    r.severity.encode(mut w)?
-    orch_put_text(mut w, "category", r.category)?
-    orch_put_texts(mut w, "scope", r.scope)?
-    orch_put_bool(mut w, "enabled", r.enabled)?
-}
-
-pub fn ReviewRule.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewRule fails { DecodeError } {
-    ReviewRule {
-        id: orch_req_text(d, n, "id", 0)?, title: orch_req_text(d, n, "title", 1)?
-        severity: Severity.decode(d, orch_req(d, n, "severity", 2)?)?, category: orch_req_text(d, n, "category", 3)?
-        scope: orch_req_texts(d, n, "scope", 4)?, enabled: orch_req_bool(d, n, "enabled", 5)?
+impl Wire for ReviewRun {
+    fn write(r: ReviewRun, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(25)
+        orch_put_id(mut w, "id", r.id)?
+        orch_put_id(mut w, "workspace_id", r.workspace_id)?
+        orch_key(mut w, "target")?
+        r.target.write(mut w)?
+        orch_put_text(mut w, "head_oid", r.head_oid)?
+        orch_put_opt_text(mut w, "base_oid", r.base_oid)?
+        orch_key(mut w, "tier")?
+        r.tier.write(mut w)?
+        orch_put_text(mut w, "preset", r.preset)?
+        orch_put_text(mut w, "provider", r.provider)?
+        orch_key(mut w, "status")?
+        r.status.write(mut w)?
+        orch_key(mut w, "stage")?
+        match r.stage {
+            .Some(s) => s.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_put_text(mut w, "summary", r.summary)?
+        orch_put_opt_f32(mut w, "score", r.score)?
+        orch_key(mut w, "verdict")?
+        match r.verdict {
+            .Some(v) => v.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_put_opt_text(mut w, "error", r.error)?
+        orch_put_opt_id(mut w, "session_id", r.session_id)?
+        orch_key(mut w, "coverage")?
+        r.coverage.write(mut w)?
+        orch_put_ts(mut w, "created_at", r.created_at)?
+        orch_put_opt_ts(mut w, "finished_at", r.finished_at)?
+        orch_put_opt_text(mut w, "branch", r.branch)?
+        orch_put_opt_text(mut w, "tree_oid", r.tree_oid)?
+        orch_key(mut w, "diagrams")?
+        w.write_array_len(r.diagrams.len().to_u32())
+        for g in r.diagrams { g.write(mut w)? }
+        orch_put_bool(mut w, "auto_approvable", r.auto_approvable)?
+        orch_put_u64(mut w, "reviewers", r.reviewers.to_u64())?
+        orch_key(mut w, "schema_version")?
+        r.schema_version.write(mut w)?
+        orch_put_opt_text(mut w, "sandbox_run_id", r.sandbox_run_id)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewRun fails { WireError } {
+        let stage: Option<ReviewStage> = match orch_opt(d, n, "stage", 9)? {
+            .Some(v) => .Some(ReviewStage.read(d, v)?)
+            .None => .None
+        }
+        let verdict: Option<Verdict> = match orch_opt(d, n, "verdict", 12)? {
+            .Some(v) => .Some(Verdict.read(d, v)?)
+            .None => .None
+        }
+        let diagrams: Vec<Diagram> = []
+        if orch_def(d, n, "diagrams", 20)? is .Some(list) {
+            for x in orch_items(d, list, "diagrams")? { diagrams.push(Diagram.read(d, x)?) }
+        }
+        let reviewers: u8 = match orch_def(d, n, "reviewers", 22)? {
+            .Some(v) => orch_as_u8(d, v, "reviewers")?
+            .None => 1
+        }
+        let schema_version: SchemaVersion = match orch_def(d, n, "schema_version", 23)? {
+            .Some(v) => SchemaVersion.read(d, v)?
+            .None => .V1
+        }
+        ReviewRun {
+            id: orch_req_id(d, n, "id", 0)?, workspace_id: orch_req_id(d, n, "workspace_id", 1)?
+            target: ReviewTarget.read(d, orch_req(d, n, "target", 2)?)?, head_oid: orch_req_text(d, n, "head_oid", 3)?
+            base_oid: orch_opt_text(d, n, "base_oid", 4)?, tier: Tier.read(d, orch_req(d, n, "tier", 5)?)?
+            preset: orch_req_text(d, n, "preset", 6)?, provider: orch_req_text(d, n, "provider", 7)?
+            status: ReviewStatus.read(d, orch_req(d, n, "status", 8)?)?, stage, summary: orch_req_text(d, n, "summary", 10)?
+            score: orch_opt_f32(d, n, "score", 11)?, verdict, error: orch_opt_text(d, n, "error", 13)?
+            session_id: orch_opt_id(d, n, "session_id", 14)?, coverage: Coverage.read(d, orch_req(d, n, "coverage", 15)?)?
+            created_at: orch_req_ts(d, n, "created_at", 16)?, finished_at: orch_opt_ts(d, n, "finished_at", 17)?
+            branch: orch_def_opt_text(d, n, "branch", 18)?, tree_oid: orch_def_opt_text(d, n, "tree_oid", 19)?, diagrams
+            auto_approvable: orch_def_bool(d, n, "auto_approvable", 21)?, reviewers, schema_version
+            sandbox_run_id: orch_def_opt_text(d, n, "sandbox_run_id", 24)?
+        }
     }
 }
 
-pub fn ReviewSettings.encode(s: ReviewSettings, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(8)
-    orch_put_text(mut w, "context", s.context)?
-    orch_put_text(mut w, "default_preset", s.default_preset)?
-    orch_key(mut w, "presets")?
-    w.write_array_len(s.presets.len().to_u32())
-    for p in s.presets { p.encode(mut w)? }
-    orch_key(mut w, "rules")?
-    w.write_array_len(s.rules.len().to_u32())
-    for r in s.rules { r.encode(mut w)? }
-    orch_put_texts(mut w, "errors", s.errors)?
-    orch_key(mut w, "suppressions")?
-    w.write_array_len(s.suppressions.len().to_u32())
-    for x in s.suppressions { x.encode(mut w)? }
-    orch_put_texts(mut w, "reviewers", s.reviewers)?
-    orch_put_texts(mut w, "skills", s.skills)?
-}
-
-pub fn ReviewSettings.decode(d: msgpack.Doc, n: msgpack.Node) -> ReviewSettings fails { DecodeError } {
-    let presets: Vec<ReviewPreset> = []
-    for x in orch_items(d, orch_req(d, n, "presets", 2)?, "presets")? { presets.push(ReviewPreset.decode(d, x)?) }
-    let rules: Vec<ReviewRule> = []
-    for x in orch_items(d, orch_req(d, n, "rules", 3)?, "rules")? { rules.push(ReviewRule.decode(d, x)?) }
-    let suppressions: Vec<ReviewSuppression> = []
-    if orch_def(d, n, "suppressions", 5)? is .Some(list) {
-        for x in orch_items(d, list, "suppressions")? { suppressions.push(ReviewSuppression.decode(d, x)?) }
+impl Wire for TierLatency {
+    fn write(t: TierLatency, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(4)
+        orch_key(mut w, "tier")?
+        t.tier.write(mut w)?
+        orch_put_u64(mut w, "runs", t.runs.to_u64())?
+        orch_put_u64(mut w, "p50_secs", t.p50_secs)?
+        orch_put_u64(mut w, "p95_secs", t.p95_secs)?
     }
-    ReviewSettings {
-        context: orch_def_text(d, n, "context", 0)?, default_preset: orch_req_text(d, n, "default_preset", 1)?, presets, rules
-        errors: orch_req_texts(d, n, "errors", 4)?, suppressions, reviewers: orch_def_texts(d, n, "reviewers", 6)?
-        skills: orch_def_texts(d, n, "skills", 7)?
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TierLatency fails { WireError } {
+        TierLatency {
+            tier: Tier.read(d, orch_req(d, n, "tier", 0)?)?, runs: orch_req_u32(d, n, "runs", 1)?
+            p50_secs: orch_req_u64(d, n, "p50_secs", 2)?, p95_secs: orch_req_u64(d, n, "p95_secs", 3)?
+        }
     }
 }
 
-pub fn GraphNode.encode(g: GraphNode, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(5)
-    orch_key(mut w, "kind")?
-    g.kind.encode(mut w)?
-    orch_put_text(mut w, "path", g.path)?
-    orch_put_text(mut w, "name", g.name)?
-    orch_put_u64(mut w, "line", g.line.to_u64())?
-    orch_put_text(mut w, "signature", g.signature)?
+impl Wire for ReviewStats {
+    fn write(s: ReviewStats, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(9)
+        orch_put_u64(mut w, "runs", s.runs.to_u64())?
+        orch_key(mut w, "latency")?
+        w.write_array_len(s.latency.len().to_u32())
+        for t in s.latency { t.write(mut w)? }
+        orch_put_opt_f32(mut w, "graph_hit_rate", s.graph_hit_rate)?
+        orch_put_opt_f32(mut w, "hypothesis_coverage", s.hypothesis_coverage)?
+        orch_put_opt_f32(mut w, "reachability_rate", s.reachability_rate)?
+        orch_put_opt_f32(mut w, "late_rate", s.late_rate)?
+        orch_put_opt_f32(mut w, "kb_hit_rate", s.kb_hit_rate)?
+        orch_put_opt_f32(mut w, "sandbox_checks_failure_rate", s.sandbox_checks_failure_rate)?
+        orch_put_u64(mut w, "kb_bytes", s.kb_bytes)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewStats fails { WireError } {
+        let latency: Vec<TierLatency> = []
+        for x in orch_items(d, orch_req(d, n, "latency", 1)?, "latency")? { latency.push(TierLatency.read(d, x)?) }
+        ReviewStats {
+            runs: orch_req_u32(d, n, "runs", 0)?, latency, graph_hit_rate: orch_opt_f32(d, n, "graph_hit_rate", 2)?
+            hypothesis_coverage: orch_opt_f32(d, n, "hypothesis_coverage", 3)?
+            reachability_rate: orch_def_opt_f32(d, n, "reachability_rate", 4)?, late_rate: orch_def_opt_f32(d, n, "late_rate", 5)?
+            kb_hit_rate: orch_opt_f32(d, n, "kb_hit_rate", 6)?
+            sandbox_checks_failure_rate: orch_opt_f32(d, n, "sandbox_checks_failure_rate", 7)?, kb_bytes: orch_req_u64(d, n, "kb_bytes", 8)?
+        }
+    }
 }
 
-pub fn GraphNode.decode(d: msgpack.Doc, n: msgpack.Node) -> GraphNode fails { DecodeError } {
-    GraphNode {
-        kind: NodeKind.decode(d, orch_req(d, n, "kind", 0)?)?, path: orch_req_text(d, n, "path", 1)?
-        name: orch_req_text(d, n, "name", 2)?, line: orch_req_u32(d, n, "line", 3)?, signature: orch_def_text(d, n, "signature", 4)?
+impl Wire for SandboxTarget {
+    fn write(t: SandboxTarget, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(6)
+        orch_put_text(mut w, "name", t.name)?
+        rv_put_opt_i32(mut w, "exit_code", t.exit_code)?
+        orch_put_u64(mut w, "duration_ms", t.duration_ms)?
+        orch_put_bool(mut w, "timed_out", t.timed_out)?
+        orch_put_text(mut w, "stdout", t.stdout)?
+        orch_put_text(mut w, "stderr", t.stderr)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SandboxTarget fails { WireError } {
+        SandboxTarget {
+            name: orch_req_text(d, n, "name", 0)?, exit_code: orch_opt_i32(d, n, "exit_code", 1)?
+            duration_ms: orch_req_u64(d, n, "duration_ms", 2)?, timed_out: orch_def_bool(d, n, "timed_out", 3)?
+            stdout: orch_req_text(d, n, "stdout", 4)?, stderr: orch_req_text(d, n, "stderr", 5)?
+        }
+    }
+}
+
+impl Wire for SandboxRun {
+    fn write(r: SandboxRun, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(8)
+        orch_put_text(mut w, "id", r.id)?
+        orch_put_id(mut w, "workspace_id", r.workspace_id)?
+        orch_put_opt_id(mut w, "review_id", r.review_id)?
+        orch_key(mut w, "targets")?
+        w.write_array_len(r.targets.len().to_u32())
+        for t in r.targets { t.write(mut w)? }
+        orch_put_opt_text(mut w, "error", r.error)?
+        orch_put_opt_text(mut w, "unapproved_hash", r.unapproved_hash)?
+        orch_put_ts(mut w, "started_at", r.started_at)?
+        orch_put_opt_ts(mut w, "finished_at", r.finished_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SandboxRun fails { WireError } {
+        let targets: Vec<SandboxTarget> = []
+        for x in orch_items(d, orch_req(d, n, "targets", 3)?, "targets")? { targets.push(SandboxTarget.read(d, x)?) }
+        SandboxRun {
+            id: orch_req_text(d, n, "id", 0)?, workspace_id: orch_req_id(d, n, "workspace_id", 1)?
+            review_id: orch_def_opt_id(d, n, "review_id", 2)?, targets, error: orch_def_opt_text(d, n, "error", 4)?
+            unapproved_hash: orch_def_opt_text(d, n, "unapproved_hash", 5)?, started_at: orch_req_ts(d, n, "started_at", 6)?
+            finished_at: orch_def_opt_ts(d, n, "finished_at", 7)?
+        }
+    }
+}
+
+impl Wire for KbFile {
+    fn write(f: KbFile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(4)
+        orch_put_text(mut w, "file", f.file)?
+        orch_put_text(mut w, "content", f.content)?
+        orch_put_text(mut w, "source", f.source)?
+        orch_put_opt_ts(mut w, "updated_at", f.updated_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> KbFile fails { WireError } {
+        KbFile {
+            file: orch_req_text(d, n, "file", 0)?, content: orch_req_text(d, n, "content", 1)?
+            source: orch_req_text(d, n, "source", 2)?, updated_at: orch_def_opt_ts(d, n, "updated_at", 3)?
+        }
+    }
+}
+
+impl Wire for ReviewerOptions {
+    fn write(o: ReviewerOptions, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(3)
+        orch_put_opt_text(mut w, "reference", o.reference)?
+        orch_put_opt_u64(mut w, "count", match o.count {
+            .Some(c) => .Some(c.to_u64())
+            .None => .None
+        })?
+        orch_key(mut w, "hypotheses")?
+        rv_write_hypotheses(mut w, o.hypotheses)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewerOptions fails { WireError } {
+        let hypotheses: Vec<Hypothesis> = match orch_def(d, n, "hypotheses", 2)? {
+            .Some(v) => rv_hypotheses(d, v, "hypotheses")?
+            .None => []
+        }
+        ReviewerOptions { reference: orch_def_opt_text(d, n, "reference", 0)?, count: orch_def_opt_u8(d, n, "count", 1)?, hypotheses }
+    }
+}
+
+impl Wire for ReviewRequest {
+    fn write(r: ReviewRequest, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(6)
+        rv_put_opt_tier(mut w, "tier", r.tier)?
+        orch_put_opt_text(mut w, "preset", r.preset)?
+        orch_put_opt_text(mut w, "instructions", r.instructions)?
+        orch_key(mut w, "options")?
+        r.options.write(mut w)?
+        orch_key(mut w, "reviewers")?
+        r.reviewers.write(mut w)?
+        orch_put_opt_id(mut w, "profile_id", r.profile_id)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewRequest fails { WireError } {
+        let options: AgentLaunchOptions = match orch_def(d, n, "options", 3)? {
+            .Some(v) => AgentLaunchOptions.read(d, v)?
+            .None => AgentLaunchOptions {}
+        }
+        let reviewers: ReviewerOptions = match orch_def(d, n, "reviewers", 4)? {
+            .Some(v) => ReviewerOptions.read(d, v)?
+            .None => ReviewerOptions {}
+        }
+        ReviewRequest {
+            tier: rv_opt_tier(orch_def_opt(d, n, "tier", 0)?, d)?, preset: orch_def_opt_text(d, n, "preset", 1)?
+            instructions: orch_def_opt_text(d, n, "instructions", 2)?, options, reviewers
+            profile_id: orch_def_opt_id(d, n, "profile_id", 5)?
+        }
+    }
+}
+
+impl Wire for Finding {
+    fn write(f: Finding, mut w: msgpack.Writer) fails { msgpack.Error } {
+        let fields: u32 = 17
+        if f.hypothesis.is_some() { fields += 1 }
+        if f.kb_ref.is_some() { fields += 1 }
+        if f.reachability.is_some() { fields += 1 }
+        w.write_map_len(fields)
+        orch_put_u64(mut w, "id", f.id.to_u64())?
+        orch_put_text(mut w, "fingerprint", f.fingerprint)?
+        orch_put_text(mut w, "path", f.path)?
+        rv_put_opt_u32(mut w, "line", f.line)?
+        rv_put_opt_u32(mut w, "end_line", f.end_line)?
+        orch_key(mut w, "severity")?
+        f.severity.write(mut w)?
+        orch_put_text(mut w, "category", f.category)?
+        orch_put_opt_text(mut w, "rule_id", f.rule_id)?
+        orch_put_f32(mut w, "confidence", f.confidence)?
+        orch_put_text(mut w, "title", f.title)?
+        orch_put_text(mut w, "body", f.body)?
+        orch_put_text(mut w, "evidence", f.evidence)?
+        orch_put_opt_text(mut w, "suggestion", f.suggestion)?
+        orch_key(mut w, "lineage")?
+        f.lineage.write(mut w)?
+        orch_key(mut w, "reaction")?
+        match f.reaction {
+            .Some(r) => r.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_key(mut w, "decision")?
+        match f.decision {
+            .Some(x) => x.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_put_opt_text(mut w, "decision_reason", f.decision_reason)?
+        if f.hypothesis is .Some(h) {
+            orch_key(mut w, "hypothesis")?
+            h.write(mut w)?
+        }
+        if f.kb_ref is .Some(k) { orch_put_text(mut w, "kb_ref", k)? }
+        if f.reachability is .Some(r) {
+            orch_key(mut w, "reachability")?
+            r.write(mut w)?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Finding fails { WireError } {
+        let lineage: Lineage = match orch_def(d, n, "lineage", 13)? {
+            .Some(v) => Lineage.read(d, v)?
+            .None => .New
+        }
+        let reaction: Option<FindingReaction> = match orch_def_opt(d, n, "reaction", 14)? {
+            .Some(v) => .Some(FindingReaction.read(d, v)?)
+            .None => .None
+        }
+        let decision: Option<FindingDecision> = match orch_def_opt(d, n, "decision", 15)? {
+            .Some(v) => .Some(FindingDecision.read(d, v)?)
+            .None => .None
+        }
+        let hypothesis: Option<Hypothesis> = match orch_def_opt(d, n, "hypothesis", 17)? {
+            .Some(v) => .Some(Hypothesis.read(d, v)?)
+            .None => .None
+        }
+        let reachability: Option<Reachability> = match orch_def_opt(d, n, "reachability", 19)? {
+            .Some(v) => .Some(Reachability.read(d, v)?)
+            .None => .None
+        }
+        Finding {
+            id: orch_req_u32(d, n, "id", 0)?, fingerprint: orch_req_text(d, n, "fingerprint", 1)?
+            path: orch_req_text(d, n, "path", 2)?, line: rv_opt_u32(d, n, "line", 3)?, end_line: rv_opt_u32(d, n, "end_line", 4)?
+            severity: Severity.read(d, orch_req(d, n, "severity", 5)?)?, category: orch_req_text(d, n, "category", 6)?
+            rule_id: orch_opt_text(d, n, "rule_id", 7)?, confidence: orch_as_f32(d, orch_req(d, n, "confidence", 8)?, "confidence")?
+            title: orch_req_text(d, n, "title", 9)?, body: orch_req_text(d, n, "body", 10)?
+            evidence: orch_req_text(d, n, "evidence", 11)?, suggestion: orch_opt_text(d, n, "suggestion", 12)?
+            lineage, reaction, decision, decision_reason: orch_def_opt_text(d, n, "decision_reason", 16)?, hypothesis
+            kb_ref: orch_def_opt_text(d, n, "kb_ref", 18)?, reachability
+        }
+    }
+}
+
+impl Wire for ReviewSuppression {
+    fn write(s: ReviewSuppression, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(4)
+        orch_key(mut w, "kind")?
+        s.kind.write(mut w)?
+        orch_put_text(mut w, "value", s.value)?
+        rv_put_opt_severity(mut w, "severity", s.severity)?
+        orch_put_text(mut w, "reason", s.reason)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewSuppression fails { WireError } {
+        ReviewSuppression {
+            kind: SuppressionKind.read(d, orch_req(d, n, "kind", 0)?)?, value: orch_req_text(d, n, "value", 1)?
+            severity: rv_opt_severity(orch_opt(d, n, "severity", 2)?, d)?, reason: orch_req_text(d, n, "reason", 3)?
+        }
+    }
+}
+
+impl Wire for ReviewPreset {
+    fn write(p: ReviewPreset, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(4)
+        orch_put_text(mut w, "id", p.id)?
+        orch_put_text(mut w, "name", p.name)?
+        orch_put_text(mut w, "detail", p.detail)?
+        rv_put_opt_tier(mut w, "tier", p.tier)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewPreset fails { WireError } {
+        ReviewPreset {
+            id: orch_req_text(d, n, "id", 0)?, name: orch_req_text(d, n, "name", 1)?
+            detail: orch_def_text(d, n, "detail", 2)?, tier: rv_opt_tier(orch_opt(d, n, "tier", 3)?, d)?
+        }
+    }
+}
+
+impl Wire for ReviewRule {
+    fn write(r: ReviewRule, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(6)
+        orch_put_text(mut w, "id", r.id)?
+        orch_put_text(mut w, "title", r.title)?
+        orch_key(mut w, "severity")?
+        r.severity.write(mut w)?
+        orch_put_text(mut w, "category", r.category)?
+        orch_put_texts(mut w, "scope", r.scope)?
+        orch_put_bool(mut w, "enabled", r.enabled)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewRule fails { WireError } {
+        ReviewRule {
+            id: orch_req_text(d, n, "id", 0)?, title: orch_req_text(d, n, "title", 1)?
+            severity: Severity.read(d, orch_req(d, n, "severity", 2)?)?, category: orch_req_text(d, n, "category", 3)?
+            scope: orch_req_texts(d, n, "scope", 4)?, enabled: orch_req_bool(d, n, "enabled", 5)?
+        }
+    }
+}
+
+impl Wire for ReviewSettings {
+    fn write(s: ReviewSettings, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(8)
+        orch_put_text(mut w, "context", s.context)?
+        orch_put_text(mut w, "default_preset", s.default_preset)?
+        orch_key(mut w, "presets")?
+        w.write_array_len(s.presets.len().to_u32())
+        for p in s.presets { p.write(mut w)? }
+        orch_key(mut w, "rules")?
+        w.write_array_len(s.rules.len().to_u32())
+        for r in s.rules { r.write(mut w)? }
+        orch_put_texts(mut w, "errors", s.errors)?
+        orch_key(mut w, "suppressions")?
+        w.write_array_len(s.suppressions.len().to_u32())
+        for x in s.suppressions { x.write(mut w)? }
+        orch_put_texts(mut w, "reviewers", s.reviewers)?
+        orch_put_texts(mut w, "skills", s.skills)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewSettings fails { WireError } {
+        let presets: Vec<ReviewPreset> = []
+        for x in orch_items(d, orch_req(d, n, "presets", 2)?, "presets")? { presets.push(ReviewPreset.read(d, x)?) }
+        let rules: Vec<ReviewRule> = []
+        for x in orch_items(d, orch_req(d, n, "rules", 3)?, "rules")? { rules.push(ReviewRule.read(d, x)?) }
+        let suppressions: Vec<ReviewSuppression> = []
+        if orch_def(d, n, "suppressions", 5)? is .Some(list) {
+            for x in orch_items(d, list, "suppressions")? { suppressions.push(ReviewSuppression.read(d, x)?) }
+        }
+        ReviewSettings {
+            context: orch_def_text(d, n, "context", 0)?, default_preset: orch_req_text(d, n, "default_preset", 1)?, presets, rules
+            errors: orch_req_texts(d, n, "errors", 4)?, suppressions, reviewers: orch_def_texts(d, n, "reviewers", 6)?
+            skills: orch_def_texts(d, n, "skills", 7)?
+        }
+    }
+}
+
+impl Wire for GraphNode {
+    fn write(g: GraphNode, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(5)
+        orch_key(mut w, "kind")?
+        g.kind.write(mut w)?
+        orch_put_text(mut w, "path", g.path)?
+        orch_put_text(mut w, "name", g.name)?
+        orch_put_u64(mut w, "line", g.line.to_u64())?
+        orch_put_text(mut w, "signature", g.signature)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> GraphNode fails { WireError } {
+        GraphNode {
+            kind: NodeKind.read(d, orch_req(d, n, "kind", 0)?)?, path: orch_req_text(d, n, "path", 1)?
+            name: orch_req_text(d, n, "name", 2)?, line: orch_req_u32(d, n, "line", 3)?, signature: orch_def_text(d, n, "signature", 4)?
+        }
     }
 }
 
@@ -999,99 +1034,105 @@ priv fn rv_query_name(q: GraphQuery) -> str {
     }
 }
 
-pub fn GraphQuery.encode(q: GraphQuery, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(2)
-    orch_put_text(mut w, "kind", rv_query_name(q))?
-    orch_key(mut w, "arg")?
-    match q {
-        .Callers(x) => w.write_str(x)?
-        .Callees(x) => w.write_str(x)?
-        .Similar(x) => w.write_str(x)?
-        .Path(from, to) => {
-            w.write_array_len(2)
-            w.write_str(from)?
-            w.write_str(to)?
+impl Wire for GraphQuery {
+    fn write(q: GraphQuery, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(2)
+        orch_put_text(mut w, "kind", rv_query_name(q))?
+        orch_key(mut w, "arg")?
+        match q {
+            .Callers(x) => w.write_str(x)?
+            .Callees(x) => w.write_str(x)?
+            .Similar(x) => w.write_str(x)?
+            .Path(from, to) => {
+                w.write_array_len(2)
+                w.write_str(from)?
+                w.write_str(to)?
+            }
+            .Imports(x) => w.write_str(x)?
+            .ExternalCalls(x) => w.write_str(x)?
         }
-        .Imports(x) => w.write_str(x)?
-        .ExternalCalls(x) => w.write_str(x)?
     }
-}
-
-/// Adjacently tagged: `kind` names the variant and `arg` carries its body, in either order.
-pub fn GraphQuery.decode(d: msgpack.Doc, n: msgpack.Node) -> GraphQuery fails { DecodeError } {
-    let kind = orch_req_text(d, n, "kind", 0)?
-    let arg = orch_req(d, n, "arg", 1)?
-    match kind {
-        "callers" => .Callers(orch_as_text(d, arg, "arg")?)
-        "callees" => .Callees(orch_as_text(d, arg, "arg")?)
-        "similar" => .Similar(orch_as_text(d, arg, "arg")?)
-        "path" => {
-            let items = orch_items(d, arg, "arg")?
-            if items.len() != 2 { fail orch_refuse("invalid length ${items.len()}, expected a tuple of size 2") }
-            .Path(orch_as_text(d, items[0], "arg")?, orch_as_text(d, items[1], "arg")?)
+    /// Adjacently tagged: `kind` names the variant and `arg` carries its body, in either order.
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> GraphQuery fails { WireError } {
+        let kind = orch_req_text(d, n, "kind", 0)?
+        let arg = orch_req(d, n, "arg", 1)?
+        match kind {
+            "callers" => .Callers(orch_as_text(d, arg, "arg")?)
+            "callees" => .Callees(orch_as_text(d, arg, "arg")?)
+            "similar" => .Similar(orch_as_text(d, arg, "arg")?)
+            "path" => {
+                let items = orch_items(d, arg, "arg")?
+                if items.len() != 2 { fail orch_refuse("invalid length ${items.len()}, expected a tuple of size 2") }
+                .Path(orch_as_text(d, items[0], "arg")?, orch_as_text(d, items[1], "arg")?)
+            }
+            "imports" => .Imports(orch_as_text(d, arg, "arg")?)
+            "external_calls" => .ExternalCalls(orch_as_text(d, arg, "arg")?)
+            _ => fail orch_unknown_variant(kind, "one of `callers`, `callees`, `similar`, `path`, `imports`, `external_calls`")
         }
-        "imports" => .Imports(orch_as_text(d, arg, "arg")?)
-        "external_calls" => .ExternalCalls(orch_as_text(d, arg, "arg")?)
-        _ => fail orch_unknown_variant(kind, "one of `callers`, `callees`, `similar`, `path`, `imports`, `external_calls`")
     }
 }
 
-pub fn GraphStats.encode(s: GraphStats, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(6)
-    orch_put_u64(mut w, "nodes", s.nodes.to_u64())?
-    orch_put_u64(mut w, "edges", s.edges.to_u64())?
-    orch_put_u64(mut w, "parsed", s.parsed.to_u64())?
-    orch_put_texts(mut w, "skipped", s.skipped)?
-    orch_put_text(mut w, "git_oid", s.git_oid)?
-    orch_put_texts(mut w, "notes", s.notes)?
-}
-
-pub fn GraphStats.decode(d: msgpack.Doc, n: msgpack.Node) -> GraphStats fails { DecodeError } {
-    GraphStats {
-        nodes: orch_req_u32(d, n, "nodes", 0)?, edges: orch_req_u32(d, n, "edges", 1)?, parsed: orch_req_u32(d, n, "parsed", 2)?
-        skipped: orch_req_texts(d, n, "skipped", 3)?, git_oid: orch_req_text(d, n, "git_oid", 4)?
-        notes: orch_def_texts(d, n, "notes", 5)?
+impl Wire for GraphStats {
+    fn write(s: GraphStats, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(6)
+        orch_put_u64(mut w, "nodes", s.nodes.to_u64())?
+        orch_put_u64(mut w, "edges", s.edges.to_u64())?
+        orch_put_u64(mut w, "parsed", s.parsed.to_u64())?
+        orch_put_texts(mut w, "skipped", s.skipped)?
+        orch_put_text(mut w, "git_oid", s.git_oid)?
+        orch_put_texts(mut w, "notes", s.notes)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> GraphStats fails { WireError } {
+        GraphStats {
+            nodes: orch_req_u32(d, n, "nodes", 0)?, edges: orch_req_u32(d, n, "edges", 1)?, parsed: orch_req_u32(d, n, "parsed", 2)?
+            skipped: orch_req_texts(d, n, "skipped", 3)?, git_oid: orch_req_text(d, n, "git_oid", 4)?
+            notes: orch_def_texts(d, n, "notes", 5)?
+        }
     }
 }
 
-pub fn DiagramNode.encode(x: DiagramNode, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(2)
-    orch_put_text(mut w, "id", x.id)?
-    orch_put_text(mut w, "label", x.label)?
+impl Wire for DiagramNode {
+    fn write(x: DiagramNode, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(2)
+        orch_put_text(mut w, "id", x.id)?
+        orch_put_text(mut w, "label", x.label)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DiagramNode fails { WireError } {
+        DiagramNode { id: orch_req_text(d, n, "id", 0)?, label: orch_req_text(d, n, "label", 1)? }
+    }
 }
 
-pub fn DiagramNode.decode(d: msgpack.Doc, n: msgpack.Node) -> DiagramNode fails { DecodeError } {
-    DiagramNode { id: orch_req_text(d, n, "id", 0)?, label: orch_req_text(d, n, "label", 1)? }
+impl Wire for DiagramEdge {
+    fn write(x: DiagramEdge, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(3)
+        orch_put_text(mut w, "from", x.from)?
+        orch_put_text(mut w, "to", x.to)?
+        orch_put_text(mut w, "label", x.label)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DiagramEdge fails { WireError } {
+        DiagramEdge { from: orch_req_text(d, n, "from", 0)?, to: orch_req_text(d, n, "to", 1)?, label: orch_def_text(d, n, "label", 2)? }
+    }
 }
 
-pub fn DiagramEdge.encode(x: DiagramEdge, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(3)
-    orch_put_text(mut w, "from", x.from)?
-    orch_put_text(mut w, "to", x.to)?
-    orch_put_text(mut w, "label", x.label)?
+impl Wire for Diagram {
+    fn write(g: Diagram, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(4)
+        orch_key(mut w, "kind")?
+        g.kind.write(mut w)?
+        orch_put_text(mut w, "title", g.title)?
+        orch_key(mut w, "nodes")?
+        w.write_array_len(g.nodes.len().to_u32())
+        for x in g.nodes { x.write(mut w)? }
+        orch_key(mut w, "edges")?
+        w.write_array_len(g.edges.len().to_u32())
+        for x in g.edges { x.write(mut w)? }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Diagram fails { WireError } {
+        let nodes: Vec<DiagramNode> = []
+        for x in orch_items(d, orch_req(d, n, "nodes", 2)?, "nodes")? { nodes.push(DiagramNode.read(d, x)?) }
+        let edges: Vec<DiagramEdge> = []
+        for x in orch_items(d, orch_req(d, n, "edges", 3)?, "edges")? { edges.push(DiagramEdge.read(d, x)?) }
+        Diagram { kind: DiagramKind.read(d, orch_req(d, n, "kind", 0)?)?, title: orch_req_text(d, n, "title", 1)?, nodes, edges }
+    }
 }
 
-pub fn DiagramEdge.decode(d: msgpack.Doc, n: msgpack.Node) -> DiagramEdge fails { DecodeError } {
-    DiagramEdge { from: orch_req_text(d, n, "from", 0)?, to: orch_req_text(d, n, "to", 1)?, label: orch_def_text(d, n, "label", 2)? }
-}
-
-pub fn Diagram.encode(g: Diagram, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(4)
-    orch_key(mut w, "kind")?
-    g.kind.encode(mut w)?
-    orch_put_text(mut w, "title", g.title)?
-    orch_key(mut w, "nodes")?
-    w.write_array_len(g.nodes.len().to_u32())
-    for x in g.nodes { x.encode(mut w)? }
-    orch_key(mut w, "edges")?
-    w.write_array_len(g.edges.len().to_u32())
-    for x in g.edges { x.encode(mut w)? }
-}
-
-pub fn Diagram.decode(d: msgpack.Doc, n: msgpack.Node) -> Diagram fails { DecodeError } {
-    let nodes: Vec<DiagramNode> = []
-    for x in orch_items(d, orch_req(d, n, "nodes", 2)?, "nodes")? { nodes.push(DiagramNode.decode(d, x)?) }
-    let edges: Vec<DiagramEdge> = []
-    for x in orch_items(d, orch_req(d, n, "edges", 3)?, "edges")? { edges.push(DiagramEdge.decode(d, x)?) }
-    Diagram { kind: DiagramKind.decode(d, orch_req(d, n, "kind", 0)?)?, title: orch_req_text(d, n, "title", 1)?, nodes, edges }
-}

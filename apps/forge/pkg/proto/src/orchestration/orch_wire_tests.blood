@@ -49,68 +49,68 @@ priv fn oattention() -> Vec<AttentionItem> {
     out
 }
 
-priv fn run_gold(hex: str, value: Run) fails { msgpack.Error, DecodeError } {
+priv fn run_gold(hex: str, value: Run) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert Run.decode(d, d.root())? == value
+    assert Run.read(d, d.root())? == value
 }
 
-priv fn task_gold(hex: str, value: Task) fails { msgpack.Error, DecodeError } {
+priv fn task_gold(hex: str, value: Task) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert Task.decode(d, d.root())? == value
+    assert Task.read(d, d.root())? == value
 }
 
-priv fn attempt_gold(hex: str, value: Attempt) fails { msgpack.Error, DecodeError } {
+priv fn attempt_gold(hex: str, value: Attempt) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert Attempt.decode(d, d.root())? == value
+    assert Attempt.read(d, d.root())? == value
 }
 
-priv fn view_gold(hex: str, value: RunView) fails { msgpack.Error, DecodeError } {
+priv fn view_gold(hex: str, value: RunView) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert RunView.decode(d, d.root())? == value
+    assert RunView.read(d, d.root())? == value
 }
 
-priv fn controller_gold(hex: str, value: ControllerSpec) fails { msgpack.Error, DecodeError } {
+priv fn controller_gold(hex: str, value: ControllerSpec) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert ControllerSpec.decode(d, d.root())? == value
+    assert ControllerSpec.read(d, d.root())? == value
 }
 
-priv fn integration_gold(hex: str, value: IntegrationPlacement) fails { msgpack.Error, DecodeError } {
+priv fn integration_gold(hex: str, value: IntegrationPlacement) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert IntegrationPlacement.decode(d, d.root())? == value
+    assert IntegrationPlacement.read(d, d.root())? == value
 }
 
-priv fn decision_gold(hex: str, value: TaskDecision) fails { msgpack.Error, DecodeError } {
+priv fn decision_gold(hex: str, value: TaskDecision) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert TaskDecision.decode(d, d.root())? == value
+    assert TaskDecision.read(d, d.root())? == value
 }
 
-priv fn placement_gold(hex: str, value: AttemptPlacement) fails { msgpack.Error, DecodeError } {
+priv fn placement_gold(hex: str, value: AttemptPlacement) fails { msgpack.Error, WireError } {
     let w = msgpack.Writer.new()
-    value.encode(mut w)?
+    value.write(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert AttemptPlacement.decode(d, d.root())? == value
+    assert AttemptPlacement.read(d, d.root())? == value
 }
 
 /// A unit enum's wire name as the daemon writes it.
@@ -144,10 +144,10 @@ test "an attempt matches the daemon's bytes, its report included" {
         verification: .None, result_path: .None, reported_head: .None, dirty_at_report: false, files_changed: [], ..oreport()
     }
     let w = msgpack.Writer.new()
-    bare.encode(mut w)?
+    bare.write(mut w)?
     assert gold_hex(w.view_of()) == GOLD_REPORT_BARE
     let d = gold_doc(GOLD_REPORT_BARE)?
-    assert AttemptReport.decode(d, d.root())? == bare
+    assert AttemptReport.read(d, d.root())? == bare
 }
 
 test "a run view matches the daemon's bytes, every attention kind included" {
@@ -216,13 +216,13 @@ test "each controller, integration, decision and placement variant matches the d
     placement_gold(GOLD_PLACEMENT_WORKSPACE, .Workspace(ou(22)))?
 }
 
-priv fn decode_task(hex: str) -> Task fails { DecodeError } {
+priv fn decode_task(hex: str) -> Task fails { WireError } {
     let d = gold_doc(hex)?
-    Task.decode(d, d.root())?
+    Task.read(d, d.root())?
 }
 
 priv fn decode_refusal(hex: str) -> str {
-    let r: Result<Task, DecodeError> = try decode_task(hex)
+    let r: Result<Task, WireError> = try decode_task(hex)
     match r {
         .Ok(_) => ""
         .Err(e) => e.reason
@@ -263,6 +263,6 @@ test "a struct sent as an array reads its fields in declaration order" {
     w.write_nil()
     w.write_str("2026-12-28T12:00:00Z")?
     let d = gold_doc(gold_hex(w.view_of()))?
-    let entry = BoardEntry.decode(d, d.root())?
+    let entry = BoardEntry.read(d, d.root())?
     assert entry == BoardEntry { run_id: ou(1), key: "k", value_json: "1", version: 2, updated_by: .None, updated_at: gold_ts("2026-12-28T12:00:00Z") }
 }

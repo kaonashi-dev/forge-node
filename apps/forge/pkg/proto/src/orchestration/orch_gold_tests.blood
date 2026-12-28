@@ -28,7 +28,7 @@ priv fn gold_bytes(hex: str) -> Vec<u8> {
 }
 
 /// A document over the golden bytes, for a decoder to read from its root.
-priv fn gold_doc(hex: str) -> msgpack.Doc fails { DecodeError } { orch_doc(gold_bytes(hex))? }
+priv fn gold_doc(hex: str) -> msgpack.Doc fails { WireError } { orch_doc(gold_bytes(hex))? }
 
 priv fn gold_id(text: str) -> Id { Id.parse(text) }
 
