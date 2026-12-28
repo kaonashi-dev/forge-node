@@ -4,6 +4,9 @@
 # Usage:
 #   scripts/dev daemon      # build + run the daemon in the foreground (verbose logs)
 #                           # isolated socket/db/config per run; the daily daemon is untouched
+#   scripts/dev daemon conformance [--bin PATH] [--no-syntax] [cargo test args, default --tests]
+#                           # run the daemon's tests against a daemon binary (default: this
+#                           # tree's forge-daemon); --no-syntax expects syntax features refused
 #   scripts/dev check       # fmt-check + clippy + test the workspace, the
 #                           # OpenCode attention plugin (Bun), the Blood client and forge-editor
 #   scripts/dev check --root-only  # skip the Blood client and forge-editor
@@ -28,6 +31,28 @@ fi
 cmd="${1:-check}"
 case "$cmd" in
   daemon)
+    if [ "${2:-}" = conformance ]; then
+      # The daemon's own tests against a daemon binary, as `editor conformance` does for
+      # forge-editor. Without --bin it is this tree's Rust forge-daemon, built first.
+      bin=""
+      shift 2
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --bin) bin="${2:?--bin needs a path}"; shift 2 ;;
+          --no-syntax) export FORGE_DAEMON_NO_SYNTAX=1; shift ;;
+          --) shift; break ;;
+          *) break ;;
+        esac
+      done
+      if [ -z "$bin" ]; then
+        cargo build -p daemon --features conformance --bin forge-daemon
+        bin="$PWD/target/debug/forge-daemon"
+      fi
+      case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac
+      [ -x "$bin" ] || { echo "scripts/dev: $bin is not an executable" >&2; exit 1; }
+      [ $# -gt 0 ] || set -- --tests
+      FORGE_DAEMON_BIN="$bin" exec cargo test -p daemon --features conformance "$@"
+    fi
     # Isolated by default: a dev daemon gets a scratch socket and a scratch
     # Forge home under $FORGE_DEV_DIR (fresh mktemp per run unless already set),
     # so it never contends with the daily daemon's lock or wipes its tabs, and

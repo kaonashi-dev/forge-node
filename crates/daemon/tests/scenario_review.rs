@@ -2485,6 +2485,23 @@ fn cross_file_repo() -> test_support::TempRepo {
     repo
 }
 
+fn assert_graph_refused(client: &client::Client, workspace_id: WorkspaceId) {
+    common::note_syntax_refusal();
+    for full in [false, true] {
+        common::assert_syntax_refused(
+            client.request(Request::RebuildGraph { workspace_id, full }),
+            "RebuildGraph",
+        );
+    }
+    common::assert_syntax_refused(
+        client.request(Request::QueryGraph {
+            workspace_id,
+            query: domain::GraphQuery::Callers("total".into()),
+        }),
+        "QueryGraph",
+    );
+}
+
 fn rebuild_graph(
     client: &client::Client,
     workspace_id: WorkspaceId,
@@ -2629,6 +2646,9 @@ fn branch_review_states_its_pull_request(focus_elsewhere: bool) {
 
 #[test]
 fn a_review_indexes_the_project_graph_and_packs_the_real_caller() {
+    if common::skip_without_syntax("asserts graph callers in the review pack and the graph cache; the review itself has no refusal to observe") {
+        return;
+    }
     let harness = common::Harness::new();
     install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
     let repo = cross_file_repo();
@@ -2757,6 +2777,10 @@ fn a_graph_query_on_an_unindexed_project_answers_at_once_and_builds_behind_it() 
     let client = daemon.connect("scenario-review");
     let events = client.events();
     let workspace = workspace_at(&client, repo.path());
+    if common::no_syntax() {
+        assert_graph_refused(&client, workspace);
+        return;
+    }
 
     let first = client.request(Request::QueryGraph {
         workspace_id: workspace,
@@ -2779,6 +2803,10 @@ fn a_graph_rereads_a_dirty_edit_after_a_failed_cache_write_or_a_restart() {
     let workspace = workspace_at(&client, repo.path());
     std::fs::create_dir_all(repo.path().join(".forge/review/graph/cache.bin/in-the-way"))
         .expect("a directory where cache.bin goes");
+    if common::no_syntax() {
+        assert_graph_refused(&client, workspace);
+        return;
+    }
 
     std::fs::write(repo.path().join("main.rs"), MAIN_CALLING_EXTRA).expect("edit");
     let stats = rebuild_graph(&client, workspace, false);
@@ -2824,6 +2852,11 @@ fn the_graph_cache_never_writes_through_a_symlink_in_the_checkout() {
     )
     .expect("symlink");
     let workspace = workspace_at(&client, repo.path());
+    if common::no_syntax() {
+        assert_graph_refused(&client, workspace);
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+        return;
+    }
     let stats = rebuild_graph(&client, workspace, false);
     assert!(stats.notes.is_empty(), "{stats:?}");
     assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
@@ -2845,6 +2878,11 @@ fn the_graph_cache_never_writes_through_a_symlink_in_the_checkout() {
 
 #[test]
 fn a_pull_requests_graph_maps_its_hunks_onto_the_heads_functions() {
+    if common::skip_without_syntax(
+        "asserts graph callers of the pull request's head in the review pack",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     install_reviewer(&harness, &answer(&[]), Reviewer::Answers);
     let source = cross_file_repo();
@@ -3341,6 +3379,9 @@ fn start_tier(client: &client::Client, workspace_id: WorkspaceId, tier: domain::
 
 #[test]
 fn a_review_refreshes_the_architecture_and_a_good_run_teaches_its_patterns() {
+    if common::skip_without_syntax("architecture.md is drawn from the codebase graph") {
+        return;
+    }
     let harness = common::Harness::new();
     let answer = serde_json::json!({
         "schema": "forge.review/v2", "summary": "fine", "findings": [],
@@ -3410,6 +3451,11 @@ fn a_run_below_four_teaches_nothing() {
 
 #[test]
 fn a_standard_run_packs_the_knowledge_base_and_a_quick_run_does_not() {
+    if common::skip_without_syntax(
+        "the packed architecture.md section is drawn from the codebase graph",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
     let repo = module_repo();
@@ -3438,6 +3484,11 @@ fn a_standard_run_packs_the_knowledge_base_and_a_quick_run_does_not() {
 
 #[test]
 fn cross_repo_signatures_reach_a_standard_pack_from_another_registered_project() {
+    if common::skip_without_syntax(
+        "cross-repo signatures come from the other project's codebase graph",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     install_reviewer(&harness, &answer(&[]), Reviewer::AnswersAndExits);
     let billing = test_support::init_repo().expect("billing");

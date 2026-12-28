@@ -123,6 +123,16 @@ executable = "/path/to/forge-node/apps/editor/target/forge-editor"
   `scripts/dev editor conformance` does); `cargo test --workspace` compiles it
   and runs none of it. `crates/daemon/tests/scenario_editor.rs` covers the
   daemon's half against a Bun stand-in, `crates/daemon/tests/fake_editor.ts`.
+- The daemon's own tests double as its conformance suite. With
+  `--features conformance` and `FORGE_DAEMON_BIN` set (`scripts/dev daemon
+  conformance [--bin PATH]`), `crates/daemon/tests` spawn that binary with
+  `FORGE_SOCKET`, `FORGE_HOME`, `HOME` and a `config.toml` written from the
+  test's `Config` instead of starting a daemon in process. A test that reaches
+  into the daemon core prints `conformance-skip[internal]` and returns;
+  `--no-syntax` (`FORGE_DAEMON_NO_SYNTAX=1`) makes the syntax tests expect a
+  refusal (`conformance-refusal[syntax]`) or skip (`conformance-skip[syntax]`).
+  The feature, not the variable, switches the mode, because the GUI exports
+  `FORGE_DAEMON_BIN` into the sessions it starts.
 
 ## Bundles
 
