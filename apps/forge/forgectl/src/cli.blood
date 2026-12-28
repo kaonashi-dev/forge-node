@@ -1,0 +1,977 @@
+namespace forgectl
+
+// The command line as clap 4 parses and renders it for this tool's declarations: the same help
+// layout (100 columns, no wrapping), the same usage lines and the same error text, so a script or
+// an agent reading either binary sees the same bytes.
+
+@derive(Copy, Eq)
+pub enum ArgKind {
+    Flag
+    Opt
+    /// Repeatable option, collected in order.
+    Multi
+    /// `Option<bool>` with `ArgAction::Set`: takes `true` or `false`.
+    BoolSet
+    Pos
+    /// A trailing positional taking several values, at most `max_values` when non-zero.
+    PosMulti
+}
+
+@derive(Copy, Eq)
+pub enum ValueType {
+    Text
+    /// `value_parser!(u64)`.
+    U64
+    /// Parsed as `i64` and checked against `min..=max`, as clap's ranged integer parsers do.
+    Ranged
+    /// `review start --hypothesis`.
+    Hypothesis
+}
+
+pub struct PossibleValue {
+    pub name: str
+    pub help: str = ""
+    pub aliases: Vec<str> = []
+}
+
+pub fn pv(name: str, help: str) -> PossibleValue { PossibleValue { name: name.clone(), help: help.clone() } }
+
+pub fn pva(name: str, alias: str) -> PossibleValue { PossibleValue { name: name.clone(), aliases: [alias.clone()] } }
+
+pub struct ArgSpec {
+    pub kind: ArgKind
+    /// Defaults to `long` with dashes as underscores.
+    pub id: str = ""
+    pub long: str = ""
+    /// The value name; a positional's display name.
+    pub value: str = ""
+    pub help: str = ""
+    pub required: bool = false
+    pub default: str = ""
+    pub values: Vec<PossibleValue> = []
+    /// `value_delimiter = ','`.
+    pub delimiter: bool = false
+    pub ty: ValueType = .Text
+    pub min: i64 = 0
+    pub max: i64 = 0
+    /// `range(min..)`: clap prints the bound as `min..i64::MAX`.
+    pub open: bool = false
+    pub conflicts: Vec<str> = []
+    pub needs_args: Vec<str> = []
+    pub required_unless: str = ""
+    pub aliases: Vec<str> = []
+    pub max_values: u64 = 0
+    pub global: bool = false
+}
+
+pub struct GroupSpec {
+    pub id: str
+    pub args: Vec<str>
+    pub required: bool = false
+}
+
+pub struct CmdSpec {
+    pub name: str
+    pub about: str = ""
+    pub args: Vec<ArgSpec> = []
+    pub groups: Vec<GroupSpec> = []
+    pub subs: Vec<CmdSpec> = []
+    /// `Option<Subcommand>`: `[COMMAND]`, and no help when it is left out.
+    pub sub_optional: bool = false
+}
+
+pub fn ArgSpec.key(a: ArgSpec) -> str {
+    if !a.id.is_empty() { return a.id.clone() }
+    a.long.replace("-", "_")
+}
+
+pub fn ArgSpec.is_pos(a: ArgSpec) -> bool { a.kind == .Pos || a.kind == .PosMulti }
+
+pub fn ArgSpec.takes_value(a: ArgSpec) -> bool { a.kind == .Opt || a.kind == .Multi || a.kind == .BoolSet }
+
+/// The argument as clap names it in errors: `--role <ROLE>`, `--json`, `<TASK>`, `[STDIN]`, `<NAMES>...`.
+pub fn ArgSpec.display(a: ArgSpec) -> str {
+    match a.kind {
+        .Flag => "--${a.long}"
+        .Opt | .Multi | .BoolSet => "--${a.long} <${a.value}>"
+        .Pos => if a.required { "<${a.value}>" } else { "[${a.value}]" }
+        .PosMulti => if a.required { "<${a.value}>..." } else { "[${a.value}]..." }
+    }
+}
+
+/// The help column's spec, without the short-flag column.
+priv fn ArgSpec.spec_text(a: ArgSpec) -> str { a.display() }
+
+// ---- Parsed matches
+
+pub struct Matches {
+    pub path: Vec<str> = []
+    priv ids: Vec<str> = []
+    priv vals: Vec<Vec<str>> = []
+    priv explicit: Vec<bool> = []
+}
+
+priv fn Matches.slot(m: Matches, id: str) -> Option<u64> {
+    for i in 0..m.ids.len() {
+        if m.ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Matches.get(m: Matches, id: str) -> Option<str> {
+    let .Some(i) = m.slot(id) else { return .None }
+    m.vals[i].get_cloned(0)
+}
+
+pub fn Matches.all(m: Matches, id: str) -> Vec<str> {
+    let .Some(i) = m.slot(id) else { return [] }
+    m.vals[i].clone()
+}
+
+pub fn Matches.flag(m: Matches, id: str) -> bool { m.get(id) == .Some("true") }
+
+/// Whether the command line named it, not a default.
+pub fn Matches.has(m: Matches, id: str) -> bool {
+    let .Some(i) = m.slot(id) else { return false }
+    m.explicit[i]
+}
+
+pub fn Matches.u64_of(m: Matches, id: str) -> Option<u64> {
+    let .Some(text) = m.get(id) else { return .None }
+    opt_u64(text)
+}
+
+pub fn Matches.cmd(m: Matches) -> str { std.text.join(m.path, " ") }
+
+priv fn Matches.put(mut m: Matches, id: str, move value: str, explicit: bool) {
+    match m.slot(id) {
+        .Some(i) => {
+            m.vals[i].push(value)
+            if explicit { m.explicit[i] = true }
+        }
+        .None => {
+            m.ids.push(id.clone())
+            m.vals.push([value])
+            m.explicit.push(explicit)
+        }
+    }
+}
+
+pub fn Matches.set(mut m: Matches, id: str, move value: str) {
+    match m.slot(id) {
+        .Some(i) => m.vals[i] = [value]
+        .None => {
+            m.ids.push(id.clone())
+            m.vals.push([value])
+            m.explicit.push(true)
+        }
+    }
+}
+
+// ---- Outcome
+
+pub enum Parsed {
+    Run(Matches)
+    /// Printed on stdout; exit 0.
+    Help(str)
+    /// Printed on stderr; exit 2. Also a missing subcommand's help.
+    Usage(str)
+}
+
+priv struct Level {
+    cmd: CmdSpec
+    path: Vec<str>
+    args: Vec<ArgSpec>
+}
+
+/// A subcommand's own argument named like a global one replaces it there.
+priv fn shadowed(cmd: CmdSpec, g: ArgSpec) -> bool {
+    for a in cmd.args {
+        if !a.global && a.key() == g.key() { return true }
+    }
+    false
+}
+
+priv fn level_args(cmd: CmdSpec, globals: Vec<ArgSpec>) -> Vec<ArgSpec> {
+    let out: Vec<ArgSpec> = []
+    for g in globals { if !shadowed(cmd, g) { out.push(g.clone()) } }
+    for a in cmd.args { if !a.global { out.push(a.clone()) } }
+    out
+}
+
+priv fn find_long(args: Vec<ArgSpec>, name: str) -> Option<ArgSpec> {
+    for a in args {
+        if a.is_pos() { continue }
+        if a.long == name { return .Some(a.clone()) }
+        for alias in a.aliases {
+            if alias == name { return .Some(a.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn find_id(args: Vec<ArgSpec>, id: str) -> Option<ArgSpec> {
+    for a in args {
+        if a.key() == id { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn find_sub(cmd: CmdSpec, name: str) -> Option<CmdSpec> {
+    for s in cmd.subs {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn positionals(args: Vec<ArgSpec>) -> Vec<ArgSpec> {
+    let out: Vec<ArgSpec> = []
+    for a in args { if a.is_pos() { out.push(a.clone()) } }
+    out
+}
+
+/// Parse `argv` (without the program name) against `root`.
+pub fn parse_cli(root: CmdSpec, argv: Vec<str>) -> Parsed {
+    let globals: Vec<ArgSpec> = []
+    for a in root.args { if a.global { globals.push(a.clone()) } }
+    let cmd: CmdSpec = root.clone()
+    let path: Vec<str> = []
+    let m = Matches {}
+    let order: Vec<str> = []
+    let i: u64 = 0
+    let trailing = false
+    let pos_at: u64 = 0
+    let level_tokens: u64 = 0
+    while i < argv.len() {
+        let args = level_args(cmd, globals)
+        let token: str = argv[i].clone()
+        i += 1
+        level_tokens += 1
+        if !trailing && token == "--" {
+            trailing = true
+            continue
+        }
+        if !trailing && token.starts_with("--") {
+            let body: str = token[2..].clone()
+            let name: str = body.clone()
+            let attached: Option<str> = .None
+            if index_of(body, "=") is .Some(eq) {
+                name = body[0..eq].clone()
+                attached = .Some(body[eq + 1..].clone())
+            }
+            if name == "help" { return .Help(render_help(cmd, path, globals, true)) }
+            let .Some(arg) = find_long(args, name) else {
+                return .Usage(unknown_long(cmd, path, args, m, order, token, name))
+            }
+            let id = arg.key()
+            if arg.kind == .Flag {
+                if attached is .Some(v) {
+                    return .Usage(error_text("unexpected value '$v' for '${arg.display()}' found; no more were expected", .Some(usage_for(cmd, path, args, m, order, [])), []))
+                }
+                if m.has(id) {
+                    return .Usage(error_text("the argument '${arg.display()}' cannot be used multiple times", .Some(help_usage(cmd, path, args)), []))
+                }
+                m.put(id, "true", true)
+                order.push(id.clone())
+                continue
+            }
+            let value: str = ""
+            match attached {
+                .Some(v) => value = v.clone()
+                .None => {
+                    let next: Option<str> = argv.get_cloned(i)
+                    let missing = match next {
+                        .None => true
+                        .Some(n) => n.starts_with("-") && n.len() > 1 && !trailing && starts_known_flag(args, n)
+                    }
+                    if missing {
+                        return .Usage(error_text("a value is required for '${arg.display()}' but none was supplied${values_list(arg)}", .None, []))
+                    }
+                    let .Some(n) = next else { return .Usage("") }
+                    if n.starts_with("--") && n.len() > 2 {
+                        let rest: str = n[2..].clone()
+                        let flag: str = if index_of(rest, "=") is .Some(eq) { rest[0..eq].clone() } else { rest.clone() }
+                        return .Usage(unknown_long(cmd, path, args, m, order, n, flag))
+                    }
+                    if n.starts_with("-") && n.len() > 1 {
+                        return .Usage(unknown_short(cmd, path, args, n))
+                    }
+                    value = n.clone()
+                    i += 1
+                }
+            }
+            if arg.kind != .Multi && m.has(id) {
+                return .Usage(error_text("the argument '${arg.display()}' cannot be used multiple times", .Some(help_usage(cmd, path, args)), []))
+            }
+            let checked = check_values(arg, value)
+            match checked {
+                .Ok(parts) => {
+                    for p in parts { m.put(id, p.clone(), true) }
+                }
+                .Err(text) => return .Usage(text.clone())
+            }
+            order.push(id.clone())
+            continue
+        }
+        if !trailing && token.starts_with("-") && token.len() > 1 {
+            if token == "-h" { return .Help(render_help(cmd, path, globals, false)) }
+            return .Usage(unknown_short(cmd, path, args, token))
+        }
+        let pos = positionals(args)
+        if !cmd.subs.is_empty() && pos.is_empty() {
+            if token == "help" { return help_subcommand(cmd, path, globals, argv, i) }
+            let .Some(sub) = find_sub(cmd, token) else {
+                return .Usage(unrecognized_sub(cmd, path, args, token))
+            }
+            path.push(token.clone())
+            m.path.push(token.clone())
+            cmd = sub
+            pos_at = 0
+            level_tokens = 0
+            continue
+        }
+        if pos_at >= pos.len() {
+            return .Usage(error_text("unexpected argument '$token' found", .Some(help_usage(cmd, path, args)), []))
+        }
+        let arg = pos[pos_at].clone()
+        let id = arg.key()
+        let checked = check_values(arg, token)
+        match checked {
+            .Ok(parts) => {
+                for p in parts { m.put(id, p.clone(), true) }
+            }
+            .Err(text) => return .Usage(text.clone())
+        }
+        order.push(id.clone())
+        if arg.kind == .PosMulti {
+            if arg.max_values > 0 && m.all(id).len() >= arg.max_values {
+                pos_at += 1
+                if i < argv.len() && pos_at >= pos.len() && !(argv[i].starts_with("-") && !trailing) {
+                    let extra: str = argv[i].clone()
+                    return .Usage(error_text("unexpected value '$extra' for '${arg.display()}' found; no more were expected", .Some(help_usage(cmd, path, args)), []))
+                }
+            }
+        } else {
+            pos_at += 1
+        }
+    }
+    let args = level_args(cmd, globals)
+    if !cmd.subs.is_empty() && !cmd.sub_optional {
+        if level_tokens == 0 { return .Usage(render_help(cmd, path, globals, false)) }
+        let names: Vec<str> = []
+        for s in cmd.subs { names.push(s.name.clone()) }
+        names.push("help")
+        let name = usage_name(path)
+        return .Usage(error_text("'$name' requires a subcommand but one was not provided\n  [subcommands: ${std.text.join(names, ", ")}]", .Some(help_usage(cmd, path, args)), []))
+    }
+    if conflict_error(cmd, path, args, m, order) is .Some(text) { return .Usage(text.clone()) }
+    if missing_error(cmd, path, args, m, order) is .Some(text) { return .Usage(text.clone()) }
+    for a in args {
+        let id = a.key()
+        if !a.default.is_empty() && m.slot(id).is_none() {
+            if a.delimiter {
+                for part in a.default.split(",") { m.put(id, part.clone(), false) }
+            } else {
+                m.put(id, a.default.clone(), false)
+            }
+        }
+    }
+    .Run(m)
+}
+
+priv fn starts_known_flag(args: Vec<ArgSpec>, token: str) -> bool {
+    if !token.starts_with("--") { return false }
+    let body: str = token[2..].clone()
+    let name: str = if index_of(body, "=") is .Some(eq) { body[0..eq].clone() } else { body.clone() }
+    name == "help" || find_long(args, name).is_some()
+}
+
+priv fn help_subcommand(cmd: CmdSpec, path: Vec<str>, globals: Vec<ArgSpec>, argv: Vec<str>, from: u64) -> Parsed {
+    let target = cmd.clone()
+    let at: Vec<str> = path.clone()
+    for j in from..argv.len() {
+        let name: str = argv[j].clone()
+        if name == "help" && !target.subs.is_empty() {
+            let shown = "${usage_name(at)} help [COMMAND]..."
+            if j + 1 < argv.len() { return .Usage("error: unrecognized subcommand 'help'\n\nUsage: $shown\n") }
+            return .Help("Print this message or the help of the given subcommand(s)\n\nUsage: $shown\n\nArguments:\n  [COMMAND]...  Print help for the subcommand(s)\n")
+        }
+        let .Some(sub) = find_sub(target, name) else {
+            let args = level_args(target, globals)
+            return .Usage(error_text("unrecognized subcommand '$name'", .Some(help_usage(target, at, args)), []))
+        }
+        at.push(name)
+        target = sub
+    }
+    .Help(render_help(target, at, globals, true))
+}
+
+// ---- Values
+
+priv fn values_list(a: ArgSpec) -> str {
+    if a.kind == .BoolSet { return "\n  [possible values: true, false]" }
+    if a.values.is_empty() { return "" }
+    let names: Vec<str> = []
+    for v in a.values { names.push(quoted_name(v.name)) }
+    "\n  [possible values: ${std.text.join(names, ", ")}]"
+}
+
+priv fn quoted_name(name: str) -> str {
+    if index_of(name, " ").is_some() { "\"$name\"" } else { name.clone() }
+}
+
+/// The values one occurrence contributes, or clap's error text.
+priv fn check_values(a: ArgSpec, raw: str) -> Result<Vec<str>, str> {
+    let parts: Vec<str> = if a.delimiter { raw.split(",") } else { [raw.clone()] }
+    let out: Vec<str> = []
+    for p in parts {
+        match check_value(a, p) {
+            .Ok(v) => out.push(v.clone())
+            .Err(text) => return .Err(text.clone())
+        }
+    }
+    .Ok(out)
+}
+
+priv fn check_value(a: ArgSpec, raw: str) -> Result<str, str> {
+    let shown = a.display()
+    if a.kind == .BoolSet {
+        if raw == "true" || raw == "false" { return .Ok(raw.clone()) }
+        if raw.is_empty() {
+            return .Err(error_text("a value is required for '$shown' but none was supplied\n  [possible values: true, false]", .None, []))
+        }
+        return .Err(error_text("invalid value '$raw' for '$shown'\n  [possible values: true, false]", .None, []))
+    }
+    if !a.values.is_empty() {
+        for v in a.values {
+            if v.name == raw { return .Ok(v.name.clone()) }
+            for alias in v.aliases {
+                if alias == raw { return .Ok(v.name.clone()) }
+            }
+        }
+        if raw.is_empty() {
+            return .Err(error_text("a value is required for '$shown' but none was supplied${values_list(a)}", .None, []))
+        }
+        let names: Vec<str> = []
+        for v in a.values { names.push(v.name.clone()) }
+        let tips: Vec<str> = []
+        let best = similar(raw, names)
+        if (try best.pop()).ok() is .Some(name) { tips.push("a similar value exists: '$name'") }
+        return .Err(error_text("invalid value '$raw' for '$shown'${values_list(a)}", .None, tips))
+    }
+    match a.ty {
+        .Text => .Ok(raw.clone())
+        .U64 => {
+            match parse_int_error(raw, false) {
+                .Some(reason) => .Err(error_text("invalid value '$raw' for '$shown': $reason", .None, []))
+                .None => .Ok(raw.clone())
+            }
+        }
+        .Ranged => {
+            if parse_int_error(raw, true) is .Some(reason) {
+                return .Err(error_text("invalid value '$raw' for '$shown': $reason", .None, []))
+            }
+            let n = opt_i64(raw) ?? 0
+            if n < a.min || n > a.max {
+                let bounds = if a.open { "${a.min}..${a.max}" } else { "${a.min}..=${a.max}" }
+                return .Err(error_text("invalid value '$raw' for '$shown': $n is not in $bounds", .None, []))
+            }
+            let out = ""
+            std.text.push_i64(mut out, n)
+            .Ok(out)
+        }
+        .Hypothesis => {
+            if proto.Hypothesis.from_name(raw).is_some() || proto.Hypothesis.valid_repository_name(raw.clone()) {
+                return .Ok(raw.clone())
+            }
+            let names: Vec<str> = []
+            for h in proto.Hypothesis.all() { names.push(h.name()) }
+            .Err(error_text("invalid value '$raw' for '$shown': unknown hypothesis `$raw`; one of ${std.text.join(names, ", ")}, or a repository reviewer's name", .None, []))
+        }
+    }
+}
+
+/// `ParseIntError`'s text for `raw`, or none when it parses.
+priv fn parse_int_error(raw: str, signed: bool) -> Option<str> {
+    if raw.is_empty() { return .Some("cannot parse integer from empty string") }
+    let start: u64 = 0
+    if raw.byte(0) == '+' || (signed && raw.byte(0) == '-') { start = 1 }
+    if start == raw.len() { return .Some("invalid digit found in string") }
+    for k in start..raw.len() {
+        let b = raw.byte(k)
+        if b < '0' || b > '9' { return .Some("invalid digit found in string") }
+    }
+    if signed {
+        if opt_i64(raw).is_none() {
+            return .Some(if raw.byte(0) == '-' { "number too small to fit in target type" } else { "number too large to fit in target type" })
+        }
+    } else if opt_u64(raw[start..]).is_none() {
+        return .Some("number too large to fit in target type")
+    }
+    .None
+}
+
+// ---- Similarity, as `strsim::jaro` and clap's `did_you_mean`
+
+pub fn jaro(a: str, b: str) -> f64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0 && lb == 0 { return 1.0 }
+    if la == 0 || lb == 0 { return 0.0 }
+    let range: u64 = (if la > lb { la } else { lb }) / 2
+    range = if range > 0 { range - 1 } else { 0 }
+    let fa: Vec<bool> = Vec.filled(la, false)
+    let fb: Vec<bool> = Vec.filled(lb, false)
+    let matches: u64 = 0
+    for i in 0..la {
+        let lo: u64 = if i > range { i - range } else { 0 }
+        let hi: u64 = if i + range + 1 < lb { i + range + 1 } else { lb }
+        for j in lo..hi {
+            if a.byte(i) == b.byte(j) && !fb[j] {
+                fa[i] = true
+                fb[j] = true
+                matches += 1
+                break
+            }
+        }
+    }
+    if matches == 0 { return 0.0 }
+    let trans: u64 = 0
+    let k: u64 = 0
+    for i in 0..la {
+        if fa[i] {
+            while !fb[k] { k += 1 }
+            if a.byte(i) != b.byte(k) { trans += 1 }
+            k += 1
+        }
+    }
+    trans = trans / 2
+    let m = matches.to_f64()
+    (m / la.to_f64() + m / lb.to_f64() + (matches - trans).to_f64() / m) / 3.0
+}
+
+/// Candidates above 0.7, least similar first; clap takes the last as the best.
+pub fn similar(input: str, candidates: Vec<str>) -> Vec<str> {
+    let scored: Vec<(f64, str)> = []
+    for c in candidates {
+        let score = jaro(input, c)
+        if score > 0.7 {
+            let at = scored.len()
+            for k in 0..scored.len() {
+                if scored[k].0 > score {
+                    at = k
+                    break
+                }
+            }
+            let _ = try scored.insert(at, (score, c.clone()))
+        }
+    }
+    let out: Vec<str> = []
+    for (_, c) in scored { out.push(c.clone()) }
+    out
+}
+
+// ---- Errors
+
+priv fn error_text(message: str, usage: Option<str>, tips: Vec<str>) -> str {
+    let out = "error: $message"
+    for k in 0..tips.len() {
+        out.push(if k == 0 { "\n\n" } else { "\n" })
+        out.push("  tip: ${tips[k]}")
+    }
+    if usage is .Some(u) { out.push("\n\nUsage: $u") }
+    out.push("\n\nFor more information, try '--help'.\n")
+    out
+}
+
+priv fn usage_name(path: Vec<str>) -> str {
+    if path.is_empty() { return "forgectl" }
+    "forgectl ${std.text.join(path, " ")}"
+}
+
+priv fn unknown_long(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>, m: Matches, order: Vec<str>, token: str, name: str) -> str {
+    let longs: Vec<str> = []
+    for a in args {
+        if a.is_pos() { continue }
+        longs.push(a.long.clone())
+        for alias in a.aliases { longs.push(alias.clone()) }
+    }
+    longs.push("help")
+    let tips: Vec<str> = []
+    let used: Vec<str> = order.clone()
+    let best = similar(name, longs)
+    if (try best.pop()).ok() is .Some(found) {
+        tips.push("a similar argument exists: '--$found'")
+        if find_long(args, found) is .Some(a) { used.push(a.key()) }
+    }
+    if !positionals(args).is_empty() {
+        tips.push("to pass '$token' as a value, use '-- $token'")
+    }
+    let usage = usage_for(cmd, path, args, m, used, [])
+    error_text("unexpected argument '$token' found", .Some(usage), tips)
+}
+
+priv fn unknown_short(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>, token: str) -> str {
+    let tips: Vec<str> = []
+    if !positionals(args).is_empty() {
+        tips.push("to pass '$token' as a value, use '-- $token'")
+    }
+    error_text("unexpected argument '$token' found", .Some(help_usage(cmd, path, args)), tips)
+}
+
+priv fn unrecognized_sub(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>, token: str) -> str {
+    let names: Vec<str> = []
+    for s in cmd.subs { names.push(s.name.clone()) }
+    names.push("help")
+    let found = similar(token, names)
+    let tips: Vec<str> = []
+    if found.len() == 1 {
+        tips.push("a similar subcommand exists: '${found[0]}'")
+    } else if found.len() > 1 {
+        let quoted: Vec<str> = []
+        for f in found { quoted.push("'$f'") }
+        tips.push("some similar subcommands exist: ${std.text.join(quoted, ", ")}")
+    }
+    error_text("unrecognized subcommand '$token'", .Some(help_usage(cmd, path, args)), tips)
+}
+
+priv fn group_of(cmd: CmdSpec, id: str) -> Option<GroupSpec> {
+    for g in cmd.groups {
+        for member in g.args {
+            if member == id { return .Some(g.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn group_display(cmd: CmdSpec, args: Vec<ArgSpec>, g: GroupSpec) -> str {
+    let parts: Vec<str> = []
+    for member in g.args {
+        if find_id(args, member) is .Some(a) {
+            parts.push(if a.is_pos() { a.value.clone() } else { a.display() })
+        }
+    }
+    "<${std.text.join(parts, "|")}>"
+}
+
+priv fn conflicts_of(cmd: CmdSpec, args: Vec<ArgSpec>, a: ArgSpec) -> Vec<str> {
+    let out: Vec<str> = a.conflicts.clone()
+    let id = a.key()
+    for other in args {
+        for c in other.conflicts {
+            if c == id { out.push(other.key()) }
+        }
+    }
+    if group_of(cmd, id) is .Some(g) {
+        for member in g.args {
+            if member != id { out.push(member.clone()) }
+        }
+    }
+    out
+}
+
+priv fn conflict_error(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>, m: Matches, order: Vec<str>) -> Option<str> {
+    let seen: Vec<str> = []
+    for id in order {
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        let .Some(a) = find_id(args, id) else { continue }
+        for other in conflicts_of(cmd, args, a) {
+            if m.has(other) {
+                let .Some(b) = find_id(args, other) else { continue }
+                let usage = usage_for(cmd, path, args, m, order, [other.clone()])
+                return .Some(error_text("the argument '${a.display()}' cannot be used with '${b.display()}'", .Some(usage), []))
+            }
+        }
+    }
+    .None
+}
+
+/// The required ids this invocation still owes, in the order clap lists them.
+priv fn required_ids(cmd: CmdSpec, args: Vec<ArgSpec>, m: Matches) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        let id = a.key()
+        if a.required && group_of(cmd, id).is_none() { out.push(id.clone()) }
+        if !a.required_unless.is_empty() && !m.has(a.required_unless) { out.push(id.clone()) }
+    }
+    for g in cmd.groups {
+        if g.required { out.push(g.id.clone()) }
+    }
+    for a in args {
+        if m.has(a.key()) {
+            for r in a.needs_args {
+                if !out.contains(r) { out.push(r.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn missing_error(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>, m: Matches, order: Vec<str>) -> Option<str> {
+    let missing: Vec<str> = []
+    for id in required_ids(cmd, args, m) {
+        let satisfied = if group_named(cmd, id) is .Some(g) {
+            let any = false
+            for member in g.args { if m.has(member) { any = true } }
+            any
+        } else {
+            m.has(id)
+        }
+        if !satisfied { missing.push(id.clone()) }
+    }
+    if missing.is_empty() { return .None }
+    let lines = ""
+    for item in required_usage(cmd, args, missing, false) {
+        lines.push("\n  $item")
+    }
+    let used: Vec<str> = order.clone()
+    for id in missing { used.push(id.clone()) }
+    let usage = usage_for(cmd, path, args, m, used, [])
+    .Some(error_text("the following required arguments were not provided:$lines", .Some(usage), []))
+}
+
+priv fn group_named(cmd: CmdSpec, id: str) -> Option<GroupSpec> {
+    for g in cmd.groups {
+        if g.id == id { return .Some(g.clone()) }
+    }
+    .None
+}
+
+/// clap's `get_required_usage_from`: options, then groups, then positionals in index order.
+priv fn required_usage(cmd: CmdSpec, args: Vec<ArgSpec>, ids: Vec<str>, all_positionals: bool) -> Vec<str> {
+    let opts: Vec<str> = []
+    let groups: Vec<str> = []
+    let members: Vec<str> = []
+    for id in ids {
+        if group_named(cmd, id) is .Some(g) {
+            let shown = group_display(cmd, args, g)
+            if !groups.contains(shown) { groups.push(shown) }
+            for member in g.args { members.push(member.clone()) }
+        }
+    }
+    let pos_shown: Vec<str> = []
+    for id in ids {
+        if members.contains(id) { continue }
+        let .Some(a) = find_id(args, id) else { continue }
+        if a.is_pos() { continue }
+        let shown = a.display()
+        if !opts.contains(shown) { opts.push(shown) }
+    }
+    for a in args {
+        if !a.is_pos() || members.contains(a.key()) { continue }
+        if ids.contains(a.key()) || all_positionals {
+            let required = ArgSpec { required: ids.contains(a.key()), ..a.clone() }
+            pos_shown.push(required.display())
+        }
+    }
+    let out: Vec<str> = []
+    for o in opts { out.push(o.clone()) }
+    for g in groups { out.push(g.clone()) }
+    for p in pos_shown { out.push(p.clone()) }
+    out
+}
+
+/// The usage an error prints: the help usage when nothing was used, otherwise what clap calls the
+/// smart usage, of the required arguments and those used, minus `leave_out`.
+priv fn usage_for(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>, m: Matches, used: Vec<str>, leave_out: Vec<str>) -> str {
+    let kept: Vec<str> = []
+    for id in used {
+        if !leave_out.contains(id) && !kept.contains(id) { kept.push(id.clone()) }
+    }
+    if kept.is_empty() { return help_usage(cmd, path, args) }
+    let ids: Vec<str> = []
+    for id in required_ids(cmd, args, m) {
+        if !leave_out.contains(id) { ids.push(id.clone()) }
+    }
+    for id in kept {
+        if !ids.contains(id) { ids.push(id.clone()) }
+    }
+    let out = usage_name(path)
+    for part in required_usage(cmd, args, ids, true) { out.push(" $part") }
+    out
+}
+
+pub fn help_usage(cmd: CmdSpec, path: Vec<str>, args: Vec<ArgSpec>) -> str {
+    let out = usage_name(path)
+    out.push(" [OPTIONS]")
+    let ids: Vec<str> = []
+    for a in args {
+        if a.required && group_of(cmd, a.key()).is_none() { ids.push(a.key()) }
+    }
+    for g in cmd.groups { if g.required { ids.push(g.id.clone()) } }
+    for part in required_usage(cmd, args, ids, true) { out.push(" $part") }
+    if !cmd.subs.is_empty() {
+        out.push(if cmd.sub_optional { " [COMMAND]" } else { " <COMMAND>" })
+    }
+    out
+}
+
+// ---- Help
+
+const NEXT_LINE_INDENT: str = "          "
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for k in 0..s.len() {
+        if (s.byte(k) & 0xC0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+priv fn uses_value_help(a: ArgSpec) -> bool {
+    for v in a.values {
+        if !v.help.is_empty() { return true }
+    }
+    false
+}
+
+priv fn long_help_exists(args: Vec<ArgSpec>) -> bool {
+    for a in args {
+        if uses_value_help(a) { return true }
+    }
+    false
+}
+
+priv fn spec_vals(a: ArgSpec, use_long: bool) -> str {
+    let parts: Vec<str> = []
+    if !a.default.is_empty() { parts.push("[default: ${a.default}]") }
+    if a.kind == .BoolSet { parts.push("[possible values: true, false]") }
+    if !a.values.is_empty() && !(use_long && uses_value_help(a)) {
+        let names: Vec<str> = []
+        for v in a.values { names.push(quoted_name(v.name)) }
+        parts.push("[possible values: ${std.text.join(names, ", ")}]")
+    }
+    std.text.join(parts, if use_long { "\n" } else { " " })
+}
+
+priv fn value_block(a: ArgSpec) -> str {
+    let longest: u64 = 0
+    for v in a.values {
+        if width(v.name) > longest { longest = width(v.name) }
+    }
+    let out = "Possible values:"
+    for v in a.values {
+        out.push("\n- ${v.name}")
+        if !v.help.is_empty() {
+            out.push(": ${spaces(longest - width(v.name))}${v.help}")
+        }
+    }
+    out
+}
+
+priv fn indent_rest(text: str, pad: str) -> str {
+    text.replace("\n", "\n$pad").clone()
+}
+
+priv fn arg_body(a: ArgSpec, use_long: bool) -> str {
+    let parts: Vec<str> = []
+    if !a.help.is_empty() { parts.push(a.help.clone()) }
+    if use_long && uses_value_help(a) { parts.push(value_block(a)) }
+    let vals = spec_vals(a, use_long)
+    if !vals.is_empty() { parts.push(vals) }
+    std.text.join(parts, if use_long { "\n\n" } else { " " })
+}
+
+priv struct Line {
+    spec: str
+    body: str
+}
+
+priv fn write_section(lines: Vec<Line>, positional: bool, use_long: bool) -> str {
+    let longest: u64 = 2
+    for l in lines {
+        if width(l.spec) > longest { longest = width(l.spec) }
+    }
+    let lead: u64 = if positional { 2 } else { 6 }
+    let taken = longest + 4 + (if positional { 0 } else { 4 })
+    let next_line = use_long
+    if !next_line && taken * 100 > 4000 {
+        for l in lines {
+            let hw = width(l.body)
+            if taken <= 100 && hw > 100 - taken { next_line = true }
+        }
+    }
+    let out = ""
+    for k in 0..lines.len() {
+        let l = lines[k].clone()
+        if k > 0 {
+            out.push("\n")
+            if next_line && use_long { out.push("\n") }
+        }
+        let prefix = if positional { "  " } else if l.spec == "--help" { "  -h, " } else { "      " }
+        out.push("$prefix${l.spec}")
+        if next_line {
+            out.push("\n$NEXT_LINE_INDENT")
+            out.push(indent_rest(l.body, NEXT_LINE_INDENT))
+        } else {
+            out.push(spaces(longest + 2 - width(l.spec)))
+            out.push(indent_rest(l.body, spaces(lead + longest + 2)))
+        }
+    }
+    out
+}
+
+priv fn sorted_options(cmd: CmdSpec, globals: Vec<ArgSpec>) -> Vec<ArgSpec> {
+    let keyed: Vec<(u64, str, ArgSpec)> = []
+    let g: u64 = 0
+    for a in globals {
+        if !shadowed(cmd, a) { keyed.push((g, a.long.clone(), a.clone())) }
+        g += 1
+    }
+    let own: u64 = 0
+    for a in cmd.args {
+        if a.is_pos() || a.global { continue }
+        keyed.push((own, a.long.clone(), a.clone()))
+        own += 1
+    }
+    keyed.sort_by { x, y =>
+        if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) }
+    }
+    let out: Vec<ArgSpec> = []
+    for (_, _, a) in keyed { out.push(a.clone()) }
+    out
+}
+
+pub fn render_help(cmd: CmdSpec, path: Vec<str>, globals: Vec<ArgSpec>, long_flag: bool) -> str {
+    let args = level_args(cmd, globals)
+    let use_long = long_flag && long_help_exists(args)
+    let has_long = long_help_exists(args)
+    let out = ""
+    if !cmd.about.is_empty() { out.push("${cmd.about}\n\n") }
+    out.push("Usage: ${help_usage(cmd, path, args)}")
+    let sections: Vec<str> = []
+    if !cmd.subs.is_empty() {
+        let longest: u64 = 4
+        for s in cmd.subs {
+            if width(s.name) > longest { longest = width(s.name) }
+        }
+        let text = "Commands:"
+        for s in cmd.subs {
+            text.push("\n  ${s.name}${spaces(longest + 2 - width(s.name))}${s.about}")
+        }
+        text.push("\n  help${spaces(longest - 2)}Print this message or the help of the given subcommand(s)")
+        sections.push(text)
+    }
+    let pos_lines: Vec<Line> = []
+    for a in cmd.args {
+        if a.is_pos() { pos_lines.push(Line { spec: a.display(), body: arg_body(a, use_long) }) }
+    }
+    if !pos_lines.is_empty() { sections.push("Arguments:\n${write_section(pos_lines, true, use_long)}") }
+    let opt_lines: Vec<Line> = []
+    for a in sorted_options(cmd, globals) {
+        opt_lines.push(Line { spec: a.display(), body: arg_body(a, use_long) })
+    }
+    let help_text = if !has_long { "Print help" } else if use_long { "Print help (see a summary with '-h')" } else { "Print help (see more with '--help')" }
+    opt_lines.push(Line { spec: "--help", body: help_text })
+    sections.push("Options:\n${write_section(opt_lines, false, use_long)}")
+    for s in sections { out.push("\n\n$s") }
+    out.push("\n")
+    out
+}

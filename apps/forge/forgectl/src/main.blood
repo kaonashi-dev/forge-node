@@ -1,0 +1,21 @@
+namespace forgectl
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        match parse_cli(command_spec(), argv) {
+            .Help(text) => {
+                let _ = try std.sys.Stdio.write_out(text)
+                0
+            }
+            .Usage(text) => {
+                let _ = try std.sys.Stdio.write_err_bytes(text)
+                2
+            }
+            .Run(m) => {
+                let _ = try std.sys.Stdio.write_out("${m.cmd()}\n")
+                0
+            }
+        }
+    }
+}
