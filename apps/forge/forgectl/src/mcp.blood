@@ -187,7 +187,7 @@ pub fn rpc_error(id: J, code: i64, message: str) -> J {
 }
 
 /// The answer to one request, or none for a notification.
-pub fn mcp_handle(app: App, role: u8, request: J) -> Option<J> needs { std.sys.Host } {
+pub fn mcp_handle(app: App, role: u8, request: J) -> Option<J> needs { CommandHost } {
     let method_ok = request.at("method") is .Str(_)
     if !request.is_obj() || request.str_at("jsonrpc") != .Some("2.0") || !method_ok {
         return .Some(rpc_error(request.at("id"), -32600, "expected a JSON-RPC 2.0 request"))
@@ -267,18 +267,161 @@ pub fn LineReader.next_line(mut r: LineReader) -> Option<Vec<u8>> needs { std.sy
     .None
 }
 
-priv fn write_reply(reply: J) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out("${reply.compact()}\n")
+priv const MAX_IN_FLIGHT: u64 = 8
+priv const PROGRESS_NS: u64 = 10 * SECOND
+
+priv struct McpCall {
+    serial: u64
+    request: J
 }
 
-pub fn mcp_serve(mut app: App) needs { std.sys.Host } fails { Exit } {
-    let role = role_from_env()
-    let reader = LineReader {}
-    while reader.next_line() is .Some(line) {
-        let parsed: Result<J, JsonParseError> = try J.parse(line)
-        match parsed {
-            .Ok(request) => if mcp_handle(app, role, request) is .Some(reply) { write_reply(reply) }
-            .Err(_) => write_reply(rpc_error(.Null, -32700, "invalid JSON or request exceeds 64 KiB"))
+priv struct Progress {
+    token: J
+    started: u64
+    next: u64
+}
+
+priv enum McpOutput {
+    Watch(u64, Progress)
+    Finished(u64, Option<str>)
+    Reply(str)
+}
+
+priv fn progress_token(request: J) -> Option<J> {
+    let token = request.at("params").at("_meta").at("progressToken")
+    if token is .Str(_) || token.as_i64().is_some() { return .Some(token) }
+    .None
+}
+
+priv fn progress_message(token: J, secs: u64) -> J {
+    let params = jobj([jf("progressToken", token.clone()), jf("progress", ju64(secs)), jf("message", jstr("still running after $secs s"))])
+    jobj([jf("jsonrpc", jstr("2.0")), jf("method", jstr("notifications/progress")), jf("params", params)])
+}
+
+priv fn mcp_output(rx: std.sync.Receiver<McpOutput>, slots: std.sync.Sink<()>, every: u64) needs { std.sys.Stdio } {
+    let watches: Map<u64, Progress> = Map.new()
+    loop {
+        let now = now_ns()
+        let next = std.u64.MAX
+        watches.for_each_mut { _, mut watch =>
+            if now >= watch.next {
+                out_line(progress_message(watch.token, (now - watch.started) / SECOND).compact())
+                watch.next = now + every
+            }
+            next = std.num.min(next, watch.next)
+        }
+        let received: Result<McpOutput, std.sync.RecvTimeoutError> = if watches.is_empty() {
+            .Ok(rx.recv() catch { std.sync.ChannelClosed { .. } => break })
+        } else {
+            rx.recv_timeout(next - now)
+        }
+        match move received {
+            .Err(.Timeout) => continue
+            .Err(.Closed) => break
+            .Ok(.Watch(serial, watch)) => watches.insert(serial, watch.clone())
+            .Ok(.Finished(serial, reply)) => {
+                let _ = watches.remove(serial)
+                if reply is .Some(text) { out_line(text) }
+                let _ = slots.send(())
+            }
+            .Ok(.Reply(text)) => out_line(text)
         }
     }
+}
+
+priv fn mcp_worker(app: App, role: u8, move env: std.sys.EnvMap, calls: std.sync.Receiver<McpCall>, output: std.sync.Sink<McpOutput>) needs { CommandIo } {
+    provide { std.sys.Env.Fixed(move env) } {
+        while (try calls.recv()).ok() is .Some(call) {
+            let reply = mcp_handle(app, role, call.request).map { move j => j.compact() }
+            let _ = output.send(.Finished(call.serial, reply))
+        }
+    }
+}
+
+priv fn mcp_input(app: App, role: u8, calls: std.sync.Channel<McpCall>, output: std.sync.Channel<McpOutput>, slots: std.sync.Channel<()>, every: u64) needs { CommandHost } {
+    let reader = LineReader {}
+    let serial: u64 = 0
+    while reader.next_line() is .Some(line) {
+        let request = J.parse(line) catch {
+            JsonParseError { .. } => {
+                let _ = output.send(.Reply(rpc_error(.Null, -32700, "invalid JSON or request exceeds 64 KiB").compact()))
+                continue
+            }
+        }
+        if request.str_at("method") != .Some("tools/call") {
+            if mcp_handle(app, role, request) is .Some(reply) { let _ = output.send(.Reply(reply.compact())) }
+            continue
+        }
+        serial += 1
+        if progress_token(request) is .Some(token) {
+            let started = now_ns()
+            let _ = output.send(.Watch(serial, Progress { token, started, next: started + every }))
+        }
+        slots.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let _ = calls.send(McpCall { serial, request })
+    }
+}
+
+pub fn mcp_serve(app: App) -> u8 needs { CommandHost, std.sys.Threads } {
+    let role = role_from_env()
+    let calls = std.sync.Channel.new<McpCall>(MAX_IN_FLIGHT)
+    let output = std.sync.Channel.new<McpOutput>(MAX_IN_FLIGHT)
+    let slots = std.sync.Channel.new<()>(MAX_IN_FLIGHT)
+    defer std.sync.Channel.release(move calls)
+    defer std.sync.Channel.release(move output)
+    defer std.sync.Channel.release(move slots)
+    let events = output.with_receiver { r => r.share() }
+    let writer = match std.sys.Thread.spawn((events, slots.sink()), { move args => {
+        let (rx, tx) = move args
+        mcp_output(rx, tx, PROGRESS_NS)
+        std.sync.Receiver.release(move rx)
+        std.sync.Sink.release(move tx)
+    } }) {
+        .Ok(t) => move t
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let (rx, tx) = move arg
+            std.sync.Receiver.release(move rx)
+            std.sync.Sink.release(move tx)
+            err_line("MCP writer: ${error.kind.message()}")
+            return 3
+        }
+    }
+    let workers = start_workers(app, role, calls, output, slots)
+    let ready = workers.len() == MAX_IN_FLIGHT
+    if ready { mcp_input(app, role, calls, output, slots, PROGRESS_NS) }
+    calls.close()
+    workers.drain_with { move t => std.sys.Thread.join(move t) }
+    output.close()
+    std.sys.Thread.join(move writer)
+    if ready { 0 } else { 3 }
+}
+
+priv fn start_workers(app: App, role: u8, calls: std.sync.Channel<McpCall>, output: std.sync.Channel<McpOutput>, slots: std.sync.Channel<()>) -> Vec<std.sys.Thread<()>> needs { CommandHost, std.sys.Threads } {
+    let workers: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
+    for _ in 0..MAX_IN_FLIGHT {
+        let jobs = calls.with_receiver { r => r.share() }
+        let spawned = std.sys.Thread.spawn((jobs, output.sink(), app.clone(), role, env.clone()), { move args => {
+            let (rx, tx, app, role, env) = move args
+            mcp_worker(app, role, move env, rx, tx)
+            std.sync.Receiver.release(move rx)
+            std.sync.Sink.release(move tx)
+        } })
+        match move spawned {
+            .Ok(t) => {
+                workers.push_linear(move t)
+                let _ = slots.send(())
+            }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let (rx, tx, _, _, _) = move arg
+                std.sync.Receiver.release(move rx)
+                std.sync.Sink.release(move tx)
+                err_line("MCP worker: ${error.kind.message()}")
+                break
+            }
+        }
+    }
+    workers
 }

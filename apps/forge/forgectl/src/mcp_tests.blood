@@ -155,7 +155,7 @@ test "the catalog follows the caller's role, and every tool is someone's" {
 }
 
 test "the handshake, the catalog and notifications need no daemon" {
-    provide { std.sys.Host } {
+    provide { CommandHost } {
         let app = App { json: true }
         let init = mcp_handle(app, ROLE_SESSION, parsed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")) ?? .Null
         assert init.at("result").str_at("protocolVersion") == .Some("2024-11-05")
@@ -177,4 +177,64 @@ test "bounded lines resynchronize after oversize input" {
         assert r.next_line() == .Some(std.bytes.of_str("{}\n"))
         assert r.next_line().is_none()
     }
+}
+
+test "a blocked call reports progress while a later tool finishes" {
+    provide { CommandHost, std.sys.Unix.Live, std.sys.Threads.Live } {
+        let path = std.path.join(std.os.env("TMPDIR")?, "mcp-${now_ns()}")
+        let socket = if path.len() < 100 { path.clone() } else { std.path.relative(std.path.resolve(".")?, path) }
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer { let _ = try std.sys.Fs.remove(socket) }
+        defer { let _ = try std.sys.Fs.close(move listener) }
+        let app = App { json: true, socket: .Some(socket.clone()) }
+        let calls = std.sync.Channel.new<McpCall>(MAX_IN_FLIGHT)
+        let output = std.sync.Channel.new<McpOutput>(MAX_IN_FLIGHT)
+        let slots = std.sync.Channel.new<()>(MAX_IN_FLIGHT)
+        defer std.sync.Channel.release(move calls)
+        defer std.sync.Channel.release(move output)
+        defer std.sync.Channel.release(move slots)
+        let workers = start_workers(app, ROLE_SESSION, calls, output, slots)
+        defer { workers.drain_with { move t => std.sys.Thread.join(move t) } }
+        defer calls.close()
+        assert workers.len() == MAX_IN_FLIGHT
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("""
+                {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","_meta":{"progressToken":-7}}}
+                {"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"guide","arguments":{"topic":"worker"}}}
+                """)
+            mcp_input(app, ROLE_SESSION, calls, output, slots, SECOND)
+            calls.close()
+            let tx = slots.sink()
+            output.with_receiver { rx => mcp_output(rx, tx, SECOND) }
+            std.sync.Sink.release(move tx)
+            let ids: Vec<u64> = []
+            let progress: u64 = 0
+            for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+                let message = J.parse(line)?
+                if message.str_at("method") == .Some("notifications/progress") {
+                    let params = message.at("params")
+                    assert params.at("progressToken").as_i64() == .Some(-7)
+                    let seconds = params.at("progress").as_u64() ?? 0
+                    assert seconds > progress
+                    assert params.str_at("message") == .Some("still running after $seconds s")
+                    assert !ids.contains(1)
+                    progress = seconds
+                } else {
+                    let id = message.at("id").as_u64() ?? 0
+                    assert message.at("result").at("isError").as_bool() == .Some(id == 1)
+                    ids.push(id)
+                }
+            }
+            assert ids == [2, 1]
+            assert progress >= 2
+        }
+    }
+}
+
+test "only strings and signed integers are progress tokens" {
+    for token in ["true", "null", "1.5", "9223372036854775808", "{}", "[]"] {
+        assert progress_token(parsed("{\"params\":{\"_meta\":{\"progressToken\":$token}}}")).is_none()
+    }
+    assert (progress_token(parsed(r#"{"params":{"_meta":{"progressToken":"wait"}}}"#)) ?? .Null).as_str() == .Some("wait")
 }

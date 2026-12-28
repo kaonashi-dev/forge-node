@@ -1,5 +1,8 @@
 namespace forgectl
 
+pub bundle CommandIo = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.os.Libc }
+pub bundle CommandHost = { CommandIo, std.sys.SystemEnv }
+
 pub const VERSION: str = "0.3.0"
 
 const SECOND: u64 = 1_000_000_000
@@ -214,7 +217,7 @@ pub fn hello() -> proto.Hello needs { std.sys.Env } {
 }
 
 /// A connection, or none without saying why.
-pub fn try_connect(app: App) -> Option<Client> needs { std.sys.Host } {
+pub fn try_connect(app: App) -> Option<Client> needs { CommandHost } {
     let path = match socket_choice(app) {
         .Some(p) => p.clone()
         .None => match resolved_socket() {
@@ -229,7 +232,7 @@ pub fn try_connect(app: App) -> Option<Client> needs { std.sys.Host } {
     }
 }
 
-pub fn connect(mut app: App) -> Client needs { std.sys.Host } fails { Exit } {
+pub fn connect(mut app: App) -> Client needs { CommandHost } fails { Exit } {
     let path = match socket_choice(app) {
         .Some(p) => p.clone()
         .None => match resolved_socket() {
@@ -255,12 +258,12 @@ pub fn connect(mut app: App) -> Client needs { std.sys.Host } fails { Exit } {
 
 // ---- Requests
 
-pub fn call(mut app: App, mut client: Client, req: proto.Request, mutation: bool) -> Answer needs { std.sys.Host } fails { Exit } {
+pub fn call(mut app: App, mut client: Client, req: proto.Request, mutation: bool) -> Answer needs { CommandHost } fails { Exit } {
     call_with(mut app, mut client, req, mutation, .Null, [])?
 }
 
 /// As `call`, merging `extra` into a failure's details and putting `hint` first in `next`.
-pub fn call_with(mut app: App, mut client: Client, req: proto.Request, mutation: bool, extra: J, hint: Vec<Vec<str>>) -> Answer needs { std.sys.Host } fails { Exit } {
+pub fn call_with(mut app: App, mut client: Client, req: proto.Request, mutation: bool, extra: J, hint: Vec<Vec<str>>) -> Answer needs { CommandHost } fails { Exit } {
     let got: Result<Answer, ClientError> = try client.request(req, app.timeout_ns)
     let e = match move got {
         .Ok(a) => return a
@@ -337,7 +340,7 @@ pub fn client_failure(mut app: App, e: ClientError, mutation: bool) -> Exit need
 
 /// Blocks until `relevant` accepts an event or `until` passes; `None` at the deadline. Only a
 /// disconnect is an error: the stream then ends and would otherwise spin.
-pub fn await_event(mut app: App, mut client: Client, until: u64, relevant: J -> bool) -> Option<J> needs { std.sys.Host } fails { Exit } {
+pub fn await_event(mut app: App, mut client: Client, until: u64, relevant: J -> bool) -> Option<J> needs { CommandHost } fails { Exit } {
     loop {
         match client.next_event(until) {
             .Event(e) => if relevant(e) { return .Some(e.clone()) }

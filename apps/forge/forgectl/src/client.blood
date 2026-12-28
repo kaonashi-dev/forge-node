@@ -79,15 +79,15 @@ priv fn deadline_in(ns: u64) -> u64 {
 }
 
 /// Connect, say hello as a CLI client and read the answer within the handshake budget.
-pub fn Client.connect(path: str, hello: proto.Hello) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { ClientError } {
+pub fn Client.connect(path: str, hello: proto.Hello) -> Client needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { ClientError } {
     Client.connect_by(path, hello, deadline_in(HANDSHAKE_NS))?
 }
 
-pub fn Client.connect_by(path: str, hello: proto.Hello, deadline: u64) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { ClientError } {
-    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+pub fn Client.connect_by(path: str, hello: proto.Hello, deadline: u64) -> Client needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { ClientError } {
+    let opened = try std.os.unix_connect(path)
     let fd = match move opened {
         .Ok(fd) => move fd
-        .Err(e) => fail .Io(e)
+        .Err(e) => fail .Io(std.sys.io_of(e.code, path))
     }
     let raw = std.os.Fd.borrow(fd).raw_fd()
     let c = Client { fd: .Some(move fd), raw_fd: raw }

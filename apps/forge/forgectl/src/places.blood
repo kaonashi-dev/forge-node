@@ -3,7 +3,7 @@ namespace forgectl
 // Projects, checkouts and project actions: where a session runs, resolved one way for every
 // command. The store is the daemon's snapshot as JSON.
 
-pub fn load_store(mut app: App, mut client: Client) -> J needs { std.sys.Host } fails { Exit } {
+pub fn load_store(mut app: App, mut client: Client) -> J needs { CommandHost } fails { Exit } {
     let got: Result<Answer, ClientError> = try client.request(.GetSnapshot, app.timeout_ns)
     match move got {
         .Ok(a) => flatten(a.body)
@@ -12,7 +12,7 @@ pub fn load_store(mut app: App, mut client: Client) -> J needs { std.sys.Host } 
 }
 
 /// Exact id, case-insensitive name, root path, or a path that resolves to the root.
-pub fn matching_projects(store: J, raw: str) -> Vec<J> needs { std.sys.Host } {
+pub fn matching_projects(store: J, raw: str) -> Vec<J> needs { CommandHost } {
     let resolved = canonical(raw)
     let out: Vec<J> = []
     for p in store.list("projects") {
@@ -43,7 +43,7 @@ pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
     ascii_lower(a) == ascii_lower(b)
 }
 
-pub fn place_project_json(mut app: App, store: J, raw: str) -> J needs { std.sys.Host } fails { Exit } {
+pub fn place_project_json(mut app: App, store: J, raw: str) -> J needs { CommandHost } fails { Exit } {
     let found = matching_projects(store, raw)
     if found.len() == 1 { return found[0].clone() }
     if found.is_empty() {
@@ -54,13 +54,13 @@ pub fn place_project_json(mut app: App, store: J, raw: str) -> J needs { std.sys
     fail app.fail(5, "ambiguous", "project is ambiguous; use its id or path", jobj([jf("projects", .Arr(found))]), next1(["forgectl", "project", "list"]))
 }
 
-pub fn place_project(mut app: App, store: J, raw: str) -> proto.Id needs { std.sys.Host } fails { Exit } {
+pub fn place_project(mut app: App, store: J, raw: str) -> proto.Id needs { CommandHost } fails { Exit } {
     let p = place_project_json(mut app, store, raw)?
     j_id(p.at("id")) ?? proto.Id.none()
 }
 
 /// `raw` names a checkout by UUID or prefix; none is the project's main checkout.
-pub fn place_workspace(mut app: App, store: J, project: Option<proto.Id>, raw: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+pub fn place_workspace(mut app: App, store: J, project: Option<proto.Id>, raw: Option<str>) -> J needs { CommandHost } fails { Exit } {
     let in_project: Vec<J> = []
     for w in store.list("workspaces") {
         let keep = match project {
@@ -114,7 +114,7 @@ pub fn workspace_json(store: J, workspace: J) -> J {
     value
 }
 
-priv fn pick_action(mut app: App, actions: Vec<J>, raw: str) -> J needs { std.sys.Host } fails { Exit } {
+priv fn pick_action(mut app: App, actions: Vec<J>, raw: str) -> J needs { CommandHost } fails { Exit } {
     let by_label: Vec<u64> = []
     for i in 0..actions.len() {
         if ascii_eq_ignore_case(actions[i].str_at("label") ?? "", raw) { by_label.push(i) }
@@ -139,7 +139,7 @@ priv fn pick_action(mut app: App, actions: Vec<J>, raw: str) -> J needs { std.sy
     }
 }
 
-pub fn places_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+pub fn places_dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let cmd = m.cmd()
     match cmd {
         "project list" => {

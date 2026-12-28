@@ -9,7 +9,7 @@ pub struct Snapshot {
     pub spec_runs: Vec<proto.SpecRunView>
 }
 
-pub fn load_snapshot(mut app: App, mut client: Client) -> Snapshot needs { std.sys.Host } fails { Exit } {
+pub fn load_snapshot(mut app: App, mut client: Client) -> Snapshot needs { CommandHost } fails { Exit } {
     let got: Result<Answer, ClientError> = try client.request(.GetSnapshot, app.timeout_ns)
     let a = match move got {
         .Ok(a) => a
@@ -25,7 +25,7 @@ pub fn load_snapshot(mut app: App, mut client: Client) -> Snapshot needs { std.s
 }
 
 /// `std::env::current_exe`, canonical; `forgectl` when it cannot be found.
-pub fn current_exe() -> str needs { std.sys.Host } {
+pub fn current_exe() -> str needs { CommandHost } {
     let raw: str = match std.os.argv0_bytes() {
         .Some(b) => b.to_str() ?? ""
         .None => ""
@@ -70,7 +70,7 @@ pub struct SpecArgs {
 
 priv fn spec_error_text(e: proto.SpecError) -> str { e.message() }
 
-priv fn prepare(mut app: App, snap: Snapshot, args: SpecArgs, planner_is_session: bool, surface: proto.ToolSurface) -> proto.SpecRun needs { std.sys.Host } fails { Exit } {
+priv fn prepare(mut app: App, snap: Snapshot, args: SpecArgs, planner_is_session: bool, surface: proto.ToolSurface) -> proto.SpecRun needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "spec", "--help"]
     let source: proto.SpecSource = if args.spec == "-" {
         match read_capped_stdin(proto.MAX_INLINE_SPEC_BYTES) {
@@ -129,7 +129,7 @@ priv fn prepare(mut app: App, snap: Snapshot, args: SpecArgs, planner_is_session
     }
 }
 
-priv fn descriptor_of(mut app: App, snap: Snapshot, id: str, role: str) -> proto.AgentDescriptor needs { std.sys.Host } fails { Exit } {
+priv fn descriptor_of(mut app: App, snap: Snapshot, id: str, role: str) -> proto.AgentDescriptor needs { CommandHost } fails { Exit } {
     for p in snap.providers {
         if p.descriptor.id == id { return p.descriptor.clone() }
     }
@@ -137,7 +137,7 @@ priv fn descriptor_of(mut app: App, snap: Snapshot, id: str, role: str) -> proto
 }
 
 /// The UUID of `raw`, a profile of `provider` named by UUID or case-insensitive name.
-priv fn profile_of(mut app: App, snap: Snapshot, provider: str, raw: str, role: str) -> str needs { std.sys.Host } fails { Exit } {
+priv fn profile_of(mut app: App, snap: Snapshot, provider: str, raw: str, role: str) -> str needs { CommandHost } fails { Exit } {
     for p in snap.json.list("agent_profiles") {
         if p.str_at("provider_id") == .Some(provider.clone()) && (p.str_at("id") == .Some(raw.clone()) || ascii_eq_ignore_case(p.str_at("name") ?? "", raw)) {
             return p.str_at("id") ?? ""
@@ -146,7 +146,7 @@ priv fn profile_of(mut app: App, snap: Snapshot, provider: str, raw: str, role: 
     fail app.fail(4, "not_found", "$role profile $raw is not a profile of $provider", jobj([jf("role", jstr(role)), jf("provider", jstr(provider)), jf("profile", jstr(raw))]), next1(["forgectl", "providers"]))
 }
 
-priv fn check_agent(mut app: App, snap: Snapshot, id: str, effort: Option<str>, model: Option<str>, role: str) needs { std.sys.Host } fails { Exit } {
+priv fn check_agent(mut app: App, snap: Snapshot, id: str, effort: Option<str>, model: Option<str>, role: str) needs { CommandHost } fails { Exit } {
     let d = descriptor_of(mut app, snap, id, role)?
     if proto.agent_refusal(d.capabilities.supports_initial_prompt, d.model.is_some(), d.effort.clone(), effort, model) is .Some(reason) {
         fail app.fail(1, "invalid_request", "$role provider $id $reason", jobj([jf("role", jstr(role)), jf("provider", jstr(id))]), next1(["forgectl", "providers"]))
@@ -178,7 +178,7 @@ priv fn caller_workspace(store: J) -> Option<proto.Id> needs { std.sys.Env } {
 }
 
 /// `--project`/`--workspace`, else the caller's checkout.
-priv fn place_for_spec(mut app: App, store: J, project: Option<str>, workspace: Option<str>) -> proto.Id needs { std.sys.Host } fails { Exit } {
+priv fn place_for_spec(mut app: App, store: J, project: Option<str>, workspace: Option<str>) -> proto.Id needs { CommandHost } fails { Exit } {
     if project is .Some(raw) {
         let id = place_project(mut app, store, raw)?
         let w = place_workspace(mut app, store, .Some(id), workspace)?
@@ -230,7 +230,7 @@ priv fn source_json(s: proto.SpecSource) -> J {
     jobj([jf("kind", jstr(s.kind())), jf("ref", reference)])
 }
 
-pub fn spec_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+pub fn spec_dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let sub: str = m.path.get_cloned(1) ?? ""
     match sub {
         "run" => spec_start(mut app, mut client, m, false)?
@@ -310,7 +310,7 @@ priv fn unexpected(mut app: App) -> Exit needs { std.sys.Stdio } {
     app.fail(1, "protocol", "unexpected response", jobj([]), [])
 }
 
-priv fn spec_start(mut app: App, mut client: Client, m: Matches, draft: bool) needs { std.sys.Host } fails { Exit } {
+priv fn spec_start(mut app: App, mut client: Client, m: Matches, draft: bool) needs { CommandHost } fails { Exit } {
     let snap = load_snapshot(mut app, mut client)?
     let args = spec_args_of(m)
     let issue: Option<str> = if draft { issue_ref(args.spec) } else { .None }
@@ -407,7 +407,7 @@ priv fn profile_id(raw: Option<str>) -> Option<proto.Id> {
 }
 
 /// A run named by UUID or a prefix of at least 8 characters; none leaves it to the caller's session.
-priv fn run_ref(mut app: App, snap: Snapshot, raw: Option<str>) -> Option<proto.Id> needs { std.sys.Host } fails { Exit } {
+priv fn run_ref(mut app: App, snap: Snapshot, raw: Option<str>) -> Option<proto.Id> needs { CommandHost } fails { Exit } {
     let .Some(text) = raw else { return .None }
     let found: Vec<proto.Id> = []
     for run in snap.spec_runs {
@@ -423,7 +423,7 @@ priv fn run_ref(mut app: App, snap: Snapshot, raw: Option<str>) -> Option<proto.
     fail app.fail(5, "ambiguous", "spec run $text is ambiguous", jobj([jf("candidates", .Arr(ids))]), next1(["forgectl", "spec", "status"]))
 }
 
-priv fn spec_read_text(mut app: App, path: str, cap: u64) -> str needs { std.sys.Host } fails { Exit } {
+priv fn spec_read_text(mut app: App, path: str, cap: u64) -> str needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "spec", "--help"]
     let got: Result<Capped, std.sys.IoError> = try read_capped(path, cap)
     match got {
@@ -441,7 +441,7 @@ priv fn spec_read_text(mut app: App, path: str, cap: u64) -> str needs { std.sys
 /// `{:?}` of a review status, which is its wire name.
 priv fn review_status_debug(s: proto.ReviewStatus) -> str { s.wire_name() }
 
-priv fn spec_gate(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn spec_gate(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "spec", "gate", "--help"]
     let snap = load_snapshot(mut app, mut client)?
     let .Some(id) = run_ref(mut app, snap, m.get("run"))? else { fail app.usage("name the spec run", help) }
@@ -527,7 +527,7 @@ priv fn spec_gate(mut app: App, mut client: Client, m: Matches) needs { std.sys.
 }
 
 /// The run's completed Forge Review as another round's text, and how many findings it left out.
-priv fn review_round(mut app: App, mut client: Client, run: proto.SpecRunView) -> (str, u64) needs { std.sys.Host } fails { Exit } {
+priv fn review_round(mut app: App, mut client: Client, run: proto.SpecRunView) -> (str, u64) needs { CommandHost } fails { Exit } {
     let .Some(review_id) = run.review_id else {
         fail app.fail(5, "precondition_failed", "spec run ${run.id.text()} has no Forge Review", jobj([]), next1(["forgectl", "spec", "status", run.id.text()]))
     }

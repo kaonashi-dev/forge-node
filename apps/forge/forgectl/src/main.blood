@@ -4,7 +4,7 @@ namespace forgectl
 // use the same commands; the daemon keeps the ledger and enforces the rails, this process does not.
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { CommandHost, std.sys.Threads.Live } {
         std.sys.Process.ignore_sigpipe()
         let argv = std.os.args()
         match parse_cli(command_spec(), argv) {
@@ -21,7 +21,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run_matches(m: Matches) -> u8 needs { std.sys.Host } {
+priv fn run_matches(m: Matches) -> u8 needs { CommandHost, std.sys.Threads } {
     let json = m.flag("json") || std.sys.Env.var("FORGECTL_JSON") == .Some("1")
     let app = App { json, socket: m.get("socket"), request_id: m.get("request_id") }
     if m.get("timeout") is .Some(raw) {
@@ -34,6 +34,7 @@ priv fn run_matches(m: Matches) -> u8 needs { std.sys.Host } {
             .Err(message) => return app.usage(message, ["forgectl", "--help"]).code
         }
     }
+    if m.cmd() == "mcp" { return mcp_serve(app) }
     let ran: Result<(), Exit> = try execute(mut app, m)
     match ran {
         .Ok(_) => 0
@@ -42,10 +43,9 @@ priv fn run_matches(m: Matches) -> u8 needs { std.sys.Host } {
 }
 
 /// One parsed command line, against a daemon unless the command needs none.
-pub fn execute(mut app: App, m: Matches) needs { std.sys.Host } fails { Exit } {
+pub fn execute(mut app: App, m: Matches) needs { CommandHost } fails { Exit } {
     let top: str = m.path.get_cloned(0) ?? ""
     match top {
-        "mcp" => mcp_serve(mut app)?
         "guide" => {
             let topic = m.get("topic") ?? "controller"
             let .Some(text) = guide_text(topic) else { fail app.usage("unknown guide $topic", ["forgectl", "guide"]) }
@@ -77,7 +77,7 @@ pub fn execute(mut app: App, m: Matches) needs { std.sys.Host } fails { Exit } {
     }
 }
 
-priv fn dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let top: str = m.path.get_cloned(0) ?? ""
     match top {
         "status" => status(mut app, mut client)?
@@ -117,7 +117,7 @@ priv fn dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.H
     }
 }
 
-priv fn status(mut app: App, mut client: Client) needs { std.sys.Host } fails { Exit } {
+priv fn status(mut app: App, mut client: Client) needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, .OrchestrationStatus, false)?
     let (kind, limits) = event_kind(a.body)
     if kind != "OrchestrationStatus" {
@@ -133,7 +133,7 @@ priv fn status(mut app: App, mut client: Client) needs { std.sys.Host } fails { 
 
 // ---- Runs
 
-priv fn run_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn run_cmd(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let sub: str = m.path.get_cloned(1) ?? ""
     match sub {
         "start" => {
@@ -211,7 +211,7 @@ priv fn run_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Ho
     }
 }
 
-priv fn run_close(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn run_close(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let run_id = resolve_run(mut app, mut client, m.get("run"))?
     let pr = m.flag("pr")
     let integration: Option<proto.Id> = .None
@@ -273,7 +273,7 @@ priv fn run_close(mut app: App, mut client: Client, m: Matches) needs { std.sys.
     app.print_ok(value)
 }
 
-priv fn run_wait(mut app: App, mut client: Client, run: Option<str>, kinds_raw: str, tasks: Vec<str>, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+priv fn run_wait(mut app: App, mut client: Client, run: Option<str>, kinds_raw: str, tasks: Vec<str>, timeout: Option<str>) needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "run", "wait", "--help"]
     let parsed: Result<Vec<proto.WaitKind>, proto.WaitParseError> = proto.parse_wait_kinds(kinds_raw)
     let kinds = match parsed {
@@ -348,7 +348,7 @@ pub fn wake_items(view: J, kinds: Vec<proto.WaitKind>, tasks: Vec<proto.Id>) -> 
 
 // ---- Tasks
 
-priv fn task_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn task_cmd(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let sub: str = m.path.get_cloned(1) ?? ""
     match sub {
         "add" => {
@@ -438,7 +438,7 @@ priv fn task_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.H
     }
 }
 
-priv fn decide(mut app: App, mut client: Client, task: str, decision: proto.TaskDecision, provider: Option<str>, profile: Option<str>) needs { std.sys.Host } fails { Exit } {
+priv fn decide(mut app: App, mut client: Client, task: str, decision: proto.TaskDecision, provider: Option<str>, profile: Option<str>) needs { CommandHost } fails { Exit } {
     let (run_id, task_id) = find_task(mut app, mut client, task)?
     let view = call(mut app, mut client, .GetRun { run_id }, false)?
     let revision: u64 = 1
@@ -495,7 +495,7 @@ pub fn task_slice(view: J, task_id: proto.Id) -> J {
 
 // ---- A worker's side
 
-priv fn context_cmd(mut app: App, mut client: Client) needs { std.sys.Host } fails { Exit } {
+priv fn context_cmd(mut app: App, mut client: Client) needs { CommandHost } fails { Exit } {
     let run_id = resolve_run(mut app, mut client, env_run().map({ move id => id.text() }))?
     let view_answer = call(mut app, mut client, .GetRun { run_id }, false)?
     let view = flatten(view_answer.body)
@@ -555,7 +555,7 @@ priv fn context_cmd(mut app: App, mut client: Client) needs { std.sys.Host } fai
     app.print_ok(jobj([jf("digest", jstr(digest)), jf("run", view.at("run")), jf("task", task)]))
 }
 
-priv fn report_submit(mut app: App, mut client: Client, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, result_file: Option<str>) needs { std.sys.Host } fails { Exit } {
+priv fn report_submit(mut app: App, mut client: Client, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, result_file: Option<str>) needs { CommandHost } fails { Exit } {
     let .Some(attempt_id) = env_attempt() else { fail app.usage("FORGE_ATTEMPT_ID is not set", ["forgectl", "report", "--help"]) }
     let absolute: Option<str> = match result_file {
         .Some(path) => .Some(absolute_path(path))
@@ -573,7 +573,7 @@ priv fn report_submit(mut app: App, mut client: Client, outcome: proto.ReportOut
     app.print_ok(flatten(a.body))
 }
 
-priv fn pr_draft(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn pr_draft(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "pr", "draft", "--help"]
     let .Some(session_id) = env_session() else { fail app.usage("FORGE_SESSION_ID is not set", help) }
     let cap = proto.MAX_DRAFT_FIELD_BYTES
@@ -613,14 +613,14 @@ priv fn pr_draft(mut app: App, mut client: Client, m: Matches) needs { std.sys.H
     app.print_ok(flatten(a.body))
 }
 
-priv fn report_show(mut app: App, mut client: Client, task: str, attempt_n: Option<u64>) needs { std.sys.Host } fails { Exit } {
+priv fn report_show(mut app: App, mut client: Client, task: str, attempt_n: Option<u64>) needs { CommandHost } fails { Exit } {
     let (run_id, task_id) = find_task(mut app, mut client, task)?
     let a = call(mut app, mut client, .GetRun { run_id }, false)?
     let view = flatten(a.body)
     app.print_ok(jobj([jf("task_id", jid(task_id)), jf("attempt", latest_attempt(view, task_id, attempt_n))]))
 }
 
-priv fn ask(mut app: App, mut client: Client, text: str, wait: bool, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+priv fn ask(mut app: App, mut client: Client, text: str, wait: bool, timeout: Option<str>) needs { CommandHost } fails { Exit } {
     let run_id = resolve_run(mut app, mut client, .None)?
     let help = ["forgectl", "ask", "--help"]
     let deadline = after_ns(wait_budget(mut app, timeout, help)?)
@@ -665,7 +665,7 @@ priv fn ask(mut app: App, mut client: Client, text: str, wait: bool, timeout: Op
     }
 }
 
-priv fn inbox(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn inbox(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let run_id: Option<proto.Id> = match m.get("run") {
         .Some(raw) => .Some(resolve_run(mut app, mut client, .Some(raw))?)
         .None => .None
@@ -711,7 +711,7 @@ priv fn inbox(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host
     }
 }
 
-priv fn ack_shown(mut app: App, mut client: Client, value: J, ack_all: bool, session: Option<proto.Id>, run_id: Option<proto.Id>, unread_only: bool) needs { std.sys.Host } fails { Exit } {
+priv fn ack_shown(mut app: App, mut client: Client, value: J, ack_all: bool, session: Option<proto.Id>, run_id: Option<proto.Id>, unread_only: bool) needs { CommandHost } fails { Exit } {
     if !ack_all { return }
     let shown: Vec<proto.Id> = []
     for message in value.list("messages") {
@@ -722,7 +722,7 @@ priv fn ack_shown(mut app: App, mut client: Client, value: J, ack_all: bool, ses
     }
 }
 
-priv fn send(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn send(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let run_id = resolve_run(mut app, mut client, .None)?
     let body = match read_text(m.get("text"), m.get("file")) {
         .Ok(text) => text.clone()
@@ -746,7 +746,7 @@ priv fn send(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host 
     app.print_ok(flatten(a.body))
 }
 
-priv fn state_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn state_cmd(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let run_id = resolve_run(mut app, mut client, .None)?
     let sub: str = m.path.get_cloned(1) ?? ""
     let key = m.get("key") ?? ""
@@ -811,7 +811,7 @@ priv fn state_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.
 }
 
 /// A provider hook. Always exits 0, and gives up after a second however far the report got.
-priv fn hook(app: App, state: str, source: Option<str>) needs { std.sys.Host } {
+priv fn hook(app: App, state: str, source: Option<str>) needs { CommandHost } {
     let .Some(session) = env_session() else { return }
     let (activity, question): (proto.ActivityState, bool) = match state {
         "working" => (.Working, false)
@@ -843,7 +843,7 @@ priv fn hook(app: App, state: str, source: Option<str>) needs { std.sys.Host } {
 
 // ---- Resolution
 
-pub fn resolve_project(mut app: App, mut client: Client, raw: Option<str>) -> proto.Id needs { std.sys.Host } fails { Exit } {
+pub fn resolve_project(mut app: App, mut client: Client, raw: Option<str>) -> proto.Id needs { CommandHost } fails { Exit } {
     let store = load_store(mut app, mut client)?
     if raw is .Some(text) {
         return place_project(mut app, store, text)?
@@ -855,7 +855,7 @@ pub fn resolve_project(mut app: App, mut client: Client, raw: Option<str>) -> pr
     fail app.usage("more than one project; pass --project", help)
 }
 
-priv fn run_ids(mut app: App, mut client: Client) -> Vec<proto.Id> needs { std.sys.Host } fails { Exit } {
+priv fn run_ids(mut app: App, mut client: Client) -> Vec<proto.Id> needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, .ListRuns { project_id: .None, active_only: false }, false)?
     let ids: Vec<proto.Id> = []
     let (kind, views) = event_kind(a.body)
@@ -867,7 +867,7 @@ priv fn run_ids(mut app: App, mut client: Client) -> Vec<proto.Id> needs { std.s
     ids
 }
 
-pub fn resolve_run(mut app: App, mut client: Client, raw: Option<str>) -> proto.Id needs { std.sys.Host } fails { Exit } {
+pub fn resolve_run(mut app: App, mut client: Client, raw: Option<str>) -> proto.Id needs { CommandHost } fails { Exit } {
     let wanted: Option<str> = match raw {
         .Some(text) => .Some(text.clone())
         .None => env_run().map({ move id => id.text() })
@@ -887,7 +887,7 @@ pub fn resolve_run(mut app: App, mut client: Client, raw: Option<str>) -> proto.
     }
 }
 
-pub fn find_task(mut app: App, mut client: Client, raw: str) -> (proto.Id, proto.Id) needs { std.sys.Host } fails { Exit } {
+pub fn find_task(mut app: App, mut client: Client, raw: str) -> (proto.Id, proto.Id) needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, .ListRuns { project_id: .None, active_only: false }, false)?
     let (kind, views) = event_kind(a.body)
     if kind != "Runs" { fail app.fail(1, "internal", "run list", jobj([]), []) }
@@ -908,7 +908,7 @@ pub fn find_task(mut app: App, mut client: Client, raw: str) -> (proto.Id, proto
     }
 }
 
-pub fn resolve_tasks(mut app: App, mut client: Client, run_id: proto.Id, raws: Vec<str>) -> Vec<proto.Id> needs { std.sys.Host } fails { Exit } {
+pub fn resolve_tasks(mut app: App, mut client: Client, run_id: proto.Id, raws: Vec<str>) -> Vec<proto.Id> needs { CommandHost } fails { Exit } {
     if raws.is_empty() { return [] }
     let a = call(mut app, mut client, .GetRun { run_id }, false)?
     let ids: Vec<proto.Id> = []

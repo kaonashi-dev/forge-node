@@ -205,7 +205,7 @@ priv fn sole(move matches: Vec<J>) -> Result<J, Vec<J>> {
 }
 
 /// The session `FORGE_SESSION_ID` names; one this daemon does not know is an error, not "no caller".
-priv fn caller(mut app: App, store: J, help: [str]) -> Option<J> needs { std.sys.Host } fails { Exit } {
+priv fn caller(mut app: App, store: J, help: [str]) -> Option<J> needs { CommandHost } fails { Exit } {
     let .Some(id) = env_session() else { return .None }
     match find_by_id(store.list("sessions"), jid(id)) {
         .Some(s) => .Some(s.clone())
@@ -214,7 +214,7 @@ priv fn caller(mut app: App, store: J, help: [str]) -> Option<J> needs { std.sys
 }
 
 /// `self` and `parent` are relative to `FORGE_SESSION_ID` and win over a title of the same name.
-pub fn resolve_session_json(mut app: App, store: J, raw: str) -> J needs { std.sys.Host } fails { Exit } {
+pub fn resolve_session_json(mut app: App, store: J, raw: str) -> J needs { CommandHost } fails { Exit } {
     if raw == "self" || raw == "parent" {
         let help = ["forgectl", "session", "--help"]
         let .Some(me) = caller(mut app, store, help)? else { fail app.usage("`$raw` needs FORGE_SESSION_ID", help) }
@@ -235,14 +235,14 @@ pub fn resolve_session_json(mut app: App, store: J, raw: str) -> J needs { std.s
     }
 }
 
-pub fn resolve_session(mut app: App, mut client: Client, raw: str) -> proto.Id needs { std.sys.Host } fails { Exit } {
+pub fn resolve_session(mut app: App, mut client: Client, raw: str) -> proto.Id needs { CommandHost } fails { Exit } {
     let store = load_store(mut app, mut client)?
     let s = resolve_session_json(mut app, store, raw)?
     j_id(s.at("id")) ?? proto.Id.none()
 }
 
 /// Accounts a `--profile` names: `default`, or every profile matching a UUID or name.
-priv fn accounts(mut app: App, store: J, raw: str) -> Vec<str> needs { std.sys.Host } fails { Exit } {
+priv fn accounts(mut app: App, store: J, raw: str) -> Vec<str> needs { CommandHost } fails { Exit } {
     if ascii_eq_ignore_case(raw, "default") { return ["null"] }
     let matched: Vec<str> = []
     for p in store.list("agent_profiles") {
@@ -254,7 +254,7 @@ priv fn accounts(mut app: App, store: J, raw: str) -> Vec<str> needs { std.sys.H
     matched
 }
 
-priv fn external_runs(mut app: App, mut client: Client, project_id: Option<proto.Id>) -> Vec<J> needs { std.sys.Host } fails { Exit } {
+priv fn external_runs(mut app: App, mut client: Client, project_id: Option<proto.Id>) -> Vec<J> needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, .ListExternalSessions { project_id }, false)?
     let (kind, runs) = event_kind(a.body)
     if kind != "ExternalSessions" {
@@ -292,7 +292,7 @@ priv fn external_json(store: J, run: J) -> J {
 }
 
 /// An exact id wins; otherwise a prefix of at least `MIN_ID_PREFIX` characters.
-priv fn resolve_external(mut app: App, mut client: Client, store: J, raw: str, provider: Option<str>, profile: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+priv fn resolve_external(mut app: App, mut client: Client, store: J, raw: str, provider: Option<str>, profile: Option<str>) -> J needs { CommandHost } fails { Exit } {
     let wanted: Option<Vec<str>> = match profile {
         .Some(p) => .Some(accounts(mut app, store, p)?)
         .None => .None
@@ -346,7 +346,7 @@ pub fn utf8_error_text(bytes: Vec<u8>) -> str {
     ""
 }
 
-priv fn input(mut app: App, text: Option<str>, file: Option<str>, cap: u64) -> str needs { std.sys.Host } fails { Exit } {
+priv fn input(mut app: App, text: Option<str>, file: Option<str>, cap: u64) -> str needs { CommandHost } fails { Exit } {
     let result: Result<str, str> = match text {
         .Some(t) => if t.len() <= cap { .Ok(t.clone()) } else { .Err("text exceeds $cap bytes") }
         .None => match file {
@@ -375,7 +375,7 @@ priv fn input(mut app: App, text: Option<str>, file: Option<str>, cap: u64) -> s
     }
 }
 
-priv fn acked(mut app: App, mut client: Client, req: proto.Request) needs { std.sys.Host } fails { Exit } {
+priv fn acked(mut app: App, mut client: Client, req: proto.Request) needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, req, true)?
     app.print_ok(flatten(a.body))
 }
@@ -392,7 +392,7 @@ priv fn role_of(name: str) -> proto.SessionRole {
     }
 }
 
-pub fn session_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+pub fn session_dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let sub: str = m.path.get_cloned(1) ?? ""
     match sub {
         "spawn" => {
@@ -643,7 +643,7 @@ priv struct Target {
 }
 
 /// Every check that needs no daemon round trip, so a refusal never leaves a worktree behind.
-priv fn target(mut app: App, store: J, placement: Placement, help: [str]) -> Target needs { std.sys.Host } fails { Exit } {
+priv fn target(mut app: App, store: J, placement: Placement, help: [str]) -> Target needs { CommandHost } fails { Exit } {
     let title: Option<str> = match placement.name {
         .Some(n) => .Some(n.trim())
         .None => .None
@@ -682,7 +682,7 @@ priv fn target(mut app: App, store: J, placement: Placement, help: [str]) -> Tar
     Target { project, default_workspace, caller: me, title, role: role_of(placement.role), parent }
 }
 
-priv fn checkout(mut app: App, mut client: Client, store: J, t: Target, placement: Placement) -> (J, bool) needs { std.sys.Host } fails { Exit } {
+priv fn checkout(mut app: App, mut client: Client, store: J, t: Target, placement: Placement) -> (J, bool) needs { CommandHost } fails { Exit } {
     let project_id = j_id(t.project.at("id")) ?? proto.Id.none()
     match placement.worktree {
         .Some(branch) => (create_worktree(mut app, mut client, project_id, branch, placement.base)?, true)
@@ -697,7 +697,7 @@ priv fn checkout(mut app: App, mut client: Client, store: J, t: Target, placemen
 }
 
 /// A launch that fails after creating a worktree names it, so the caller can remove it.
-priv fn created(mut app: App, mut client: Client, req: proto.Request, workspace: J, worktree: bool) -> (J, J) needs { std.sys.Host } fails { Exit } {
+priv fn created(mut app: App, mut client: Client, req: proto.Request, workspace: J, worktree: bool) -> (J, J) needs { CommandHost } fails { Exit } {
     let extra: J = .Null
     let hint: Vec<Vec<str>> = []
     if worktree {
@@ -710,7 +710,7 @@ priv fn created(mut app: App, mut client: Client, req: proto.Request, workspace:
     (body.at("session_id"), body.at("terminal_id"))
 }
 
-pub fn spawn(mut app: App, mut client: Client, args: SpawnArgs) -> J needs { std.sys.Host } fails { Exit } {
+pub fn spawn(mut app: App, mut client: Client, args: SpawnArgs) -> J needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "session", "spawn", "--help"]
     if args.prompt_file == .Some("-") && args.context_file == .Some("-") {
         fail app.usage("only one of --prompt-file and --context-file can read stdin", help)
@@ -831,7 +831,7 @@ pub fn launch_prompt(prompt: Option<str>, context: Option<str>, from: Option<J>)
     }
 }
 
-priv fn shell(mut app: App, mut client: Client, placement: Placement) needs { std.sys.Host } fails { Exit } {
+priv fn shell(mut app: App, mut client: Client, placement: Placement) needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "session", "shell", "--help"]
     let store = load_store(mut app, mut client)?
     let t = target(mut app, store, placement, help)?
@@ -855,7 +855,7 @@ priv fn shell(mut app: App, mut client: Client, placement: Placement) needs { st
     ]))
 }
 
-priv fn create_worktree(mut app: App, mut client: Client, project: proto.Id, branch: str, base: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+priv fn create_worktree(mut app: App, mut client: Client, project: proto.Id, branch: str, base: Option<str>) -> J needs { CommandHost } fails { Exit } {
     let _ = call(mut app, mut client, .CreateWorktree { project_id: project, branch: branch.clone(), base: base.clone(), name: .None }, true)?
     let woke = await_event(mut app, mut client, after_ns(app.timeout_ns), { e =>
         let (kind, body) = event_kind(e)
@@ -914,7 +914,7 @@ priv fn observe(id: str, e: J, mut current: J, mut removed: bool) -> bool {
     false
 }
 
-priv fn session_wait(mut app: App, mut client: Client, raw: str, states: Vec<str>, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+priv fn session_wait(mut app: App, mut client: Client, raw: str, states: Vec<str>, timeout: Option<str>) needs { CommandHost } fails { Exit } {
     let help = ["forgectl", "session", "wait", "--help"]
     let wanted: Vec<str> = []
     let exit = false
@@ -989,7 +989,7 @@ priv fn session_wait(mut app: App, mut client: Client, raw: str, states: Vec<str
     }
 }
 
-priv fn session_watch(mut app: App, mut client: Client, refs: Vec<str>, project: Option<str>, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+priv fn session_watch(mut app: App, mut client: Client, refs: Vec<str>, project: Option<str>, timeout: Option<str>) needs { CommandHost } fails { Exit } {
     let deadline = after_ns(wait_budget(mut app, timeout, ["forgectl", "session", "watch", "--help"])?)
     let store = load_store(mut app, mut client)?
     let project_id: Option<proto.Id> = match project {
