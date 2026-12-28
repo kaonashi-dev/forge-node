@@ -1,0 +1,786 @@
+namespace proto
+
+@derive(Copy, Eq, Show)
+pub enum NoticeLevel {
+    /// A warning worth surfacing but not fatal.
+    Warning
+    /// An error the user should see.
+    Error
+    /// Informational only.
+    Info
+    /// A level this build does not recognize (forward compatibility).
+    Unknown
+}
+
+@derive(Eq, Show)
+pub enum DaemonEvent {
+    /// Every Forge-owned metadata row was cleared by `FactoryReset`.
+    FactoryReset
+    /// An organizational project group was created.
+    ProjectGroupCreated(ProjectGroup)
+    /// An organizational project group changed.
+    ProjectGroupUpdated(ProjectGroup)
+    /// An organizational project group was removed.
+    ProjectGroupRemoved { project_group_id: Id }
+    /// A project was added; carries its full state.
+    ProjectAdded(Project)
+    /// A project changed (name, git root, ...); carries its full state.
+    ProjectUpdated(Project)
+    /// A project was removed.
+    ProjectRemoved { project_id: Id }
+    /// A workspace was created; carries its full state.
+    WorkspaceCreated(Workspace)
+    /// A workspace changed (branch, status, ...); carries its full state.
+    WorkspaceUpdated(Workspace)
+    /// A workspace was removed.
+    WorkspaceRemoved { workspace_id: Id }
+    /// A session was created; carries its full state.
+    SessionCreated(Session)
+    SessionUpdated(Session)
+    /// Clients must drop the session without waiting for another snapshot.
+    SessionRemoved { session_id: Id }
+    /// A program in a terminal asked to put text on the clipboard (OSC 52).
+    ClipboardStore { terminal_id: Id, text: str }
+    /// The window a DOM editor surface should mount.
+    EditorFrame { session_id: Id, frame: EditorFrame }
+    /// Show this editor session: a definition jump landed in it.
+    EditorFocusRequested { session_id: Id, workspace_id: Id, path: str }
+    /// Sent only to attached subscribers.
+    TerminalDelta { terminal_id: Id, delta: TerminalDelta }
+    /// Replaces the replica after a subscriber falls behind.
+    TerminalResync { terminal_id: Id, snapshot: TerminalSnapshot }
+    /// Coalesced activity for non-subscribers' unread badges.
+    TerminalActivity { terminal_id: Id }
+    /// The terminal rang the bell.
+    TerminalBell { terminal_id: Id }
+    /// Replaces the whole usage set; clients must not merge readings.
+    ProviderUsageChanged { usage: Vec<ProviderUsage> }
+    /// Replaces the whole profile set.
+    AgentProfilesChanged { profiles: Vec<AgentProfile> }
+    /// Replaces this project's whole sharing-rule set.
+    ProjectSharesChanged { project_id: Id, rules: Vec<ShareRule> }
+    /// Replaces this project's whole action set.
+    ProjectActionsChanged { project_id: Id, actions: Vec<ProjectAction> }
+    /// Replaces this project's whole ignore-rule set, including collected tombstones.
+    ProjectWorktreeIgnoresChanged { project_id: Id, rules: Vec<WorktreeIgnore> }
+    /// Completion after `ApplyShares`/`CreateWorktree` ack; per-rule failures are `Skip` actions,
+    /// while `error` means provisioning itself could not proceed.
+    SharesApplied {
+        workspace_id: Id
+        trigger: ShareTrigger
+        actions: Vec<ShareAction>
+        error: Option<str>
+    }
+    AgentDetectionChanged { results: Vec<DetectionResult> }
+    /// A background `FetchRemote` finished.
+    RemoteRefsUpdated {
+        project_id: Id
+        remote: str
+        updated: u32
+        error: Option<str>
+    }
+    /// A background `CreatePullRequest`, `CommitAndOpenPullRequest` or `OpenPullRequestWithAgent`
+    /// finished.
+    PullRequestOpened {
+        workspace_id: Id
+        url: Option<str>
+        error: Option<str>
+        session_id: Option<Id> = .None
+    }
+    /// An agent submitted a pull-request draft with `pr_draft` (MCP or `forgectl pr draft`).
+    PullRequestDraftReady { workspace_id: Id, session_id: Id, draft: PullRequestDraft }
+    /// A spec run changed stage, round, sessions or attention.
+    SpecRunUpdated(SpecRunView)
+    /// A review changed status or stage. Compact: the findings are read with `GetReview` once the
+    /// run is `Completed`.
+    ReviewUpdated { run: ReviewRun }
+    /// A `RunSandboxChecks` finished; the same run `GetSandboxChecks` reads.
+    SandboxChecksFinished(SandboxRun)
+    /// A project's first graph build, started by a `QueryGraph` or `ExportGraph`, finished; `error`
+    /// when it failed, so a client asks again only on success.
+    GraphIndexed {
+        project_id: Id
+        error: Option<str> = .None
+    }
+    /// A fix loop moved: `iteration` reviews have run, the last with `findings` standing. `done`
+    /// once it stopped, with `error` when it failed.
+    FixLoopUpdated {
+        workspace_id: Id
+        iteration: u32
+        findings: u32
+        done: bool
+        error: Option<str> = .None
+    }
+    /// A `DraftCommitMessage` finished: `draft` on success, otherwise `error` says why (the CLI is
+    /// missing, failed, timed out or answered nothing).
+    CommitMessageDrafted {
+        workspace_id: Id
+        draft: Option<CommitMessageDraft> = .None
+        error: Option<str> = .None
+    }
+    /// A background `RefreshPullRequests` finished. The state is a complete replacement so clients
+    /// cannot retain a mixture of refreshes.
+    PullRequestsUpdated { state: PullRequestState }
+    /// A `FetchPullRequest` ended. On success the pull request is already in the state a preceding
+    /// `PullRequestsUpdated` carried.
+    PullRequestFetched {
+        host: str
+        repository: str
+        number: u32
+        error: Option<str>
+    }
+    /// A `GetPullRequestMergeContext` ended: the context, or why it is not available.
+    PullRequestMergeContextRead {
+        host: str
+        repository: str
+        number: u32
+        context: Option<MergeContext>
+        error: Option<str>
+    }
+    /// A `MergePullRequest` ended. Merged when both `error` and `queued` are `None`: the pull
+    /// request has then already left the state a preceding `PullRequestsUpdated` carried.
+    PullRequestMerged {
+        host: str
+        repository: str
+        number: u32
+        error: Option<str>
+        queued: Option<str> = .None
+    }
+    /// A watched file changed on disk (ADR-012).
+    FileChanged { workspace_id: Id, path: str }
+    DaemonNotice { level: NoticeLevel, message: str }
+    DaemonShuttingDown { reason: str }
+    RunUpdated(Run)
+    TaskUpdated(Task)
+    AttemptUpdated(Attempt)
+    RunRemoved { run_id: Id }
+    /// No body. Clients re-read the inbox.
+    MailboxChanged { session_id: Option<Id>, run_id: Option<Id>, unread: u32 }
+    /// No value. Clients re-read the key.
+    RunStateChanged { run_id: Id, key: str, version: u64 }
+}
+
+// ---- Wire
+
+impl Wire for NoticeLevel {
+    fn write(x: NoticeLevel, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Warning => put_unit(mut w, "Warning")?
+            .Error => put_unit(mut w, "Error")?
+            .Info => put_unit(mut w, "Info")?
+            .Unknown => put_unit(mut w, "Unknown")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> NoticeLevel fails { WireError } {
+        let v = variant(d, n, "NoticeLevel")?
+        match v.name {
+            "Warning" => {
+                unit_payload(d, v, v.name)?
+                .Warning
+            }
+            "Error" => {
+                unit_payload(d, v, v.name)?
+                .Error
+            }
+            "Info" => {
+                unit_payload(d, v, v.name)?
+                .Info
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unknown
+            }
+        }
+    }
+}
+
+impl Wire for DaemonEvent {
+    fn write(x: DaemonEvent, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .FactoryReset => put_unit(mut w, "FactoryReset")?
+            .ProjectGroupCreated(payload) => {
+                put_variant(mut w, "ProjectGroupCreated")?
+                emit(payload, mut w)?
+            }
+            .ProjectGroupUpdated(payload) => {
+                put_variant(mut w, "ProjectGroupUpdated")?
+                emit(payload, mut w)?
+            }
+            .ProjectGroupRemoved { project_group_id } => {
+                put_variant(mut w, "ProjectGroupRemoved")?
+                put_struct(mut w, 1)
+                put(mut w, "project_group_id", project_group_id)?
+            }
+            .ProjectAdded(payload) => {
+                put_variant(mut w, "ProjectAdded")?
+                emit(payload, mut w)?
+            }
+            .ProjectUpdated(payload) => {
+                put_variant(mut w, "ProjectUpdated")?
+                emit(payload, mut w)?
+            }
+            .ProjectRemoved { project_id } => {
+                put_variant(mut w, "ProjectRemoved")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .WorkspaceCreated(payload) => {
+                put_variant(mut w, "WorkspaceCreated")?
+                emit(payload, mut w)?
+            }
+            .WorkspaceUpdated(payload) => {
+                put_variant(mut w, "WorkspaceUpdated")?
+                emit(payload, mut w)?
+            }
+            .WorkspaceRemoved { workspace_id } => {
+                put_variant(mut w, "WorkspaceRemoved")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .SessionCreated(payload) => {
+                put_variant(mut w, "SessionCreated")?
+                emit(payload, mut w)?
+            }
+            .SessionUpdated(payload) => {
+                put_variant(mut w, "SessionUpdated")?
+                emit(payload, mut w)?
+            }
+            .SessionRemoved { session_id } => {
+                put_variant(mut w, "SessionRemoved")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .ClipboardStore { terminal_id, text } => {
+                put_variant(mut w, "ClipboardStore")?
+                put_struct(mut w, 2)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "text", text)?
+            }
+            .EditorFrame { session_id, frame } => {
+                put_variant(mut w, "EditorFrame")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "frame", frame)?
+            }
+            .EditorFocusRequested { session_id, workspace_id, path } => {
+                put_variant(mut w, "EditorFocusRequested")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+            }
+            .TerminalDelta { terminal_id, delta } => {
+                put_variant(mut w, "TerminalDelta")?
+                put_struct(mut w, 2)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "delta", delta)?
+            }
+            .TerminalResync { terminal_id, snapshot } => {
+                put_variant(mut w, "TerminalResync")?
+                put_struct(mut w, 2)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "snapshot", snapshot)?
+            }
+            .TerminalActivity { terminal_id } => {
+                put_variant(mut w, "TerminalActivity")?
+                put_struct(mut w, 1)
+                put(mut w, "terminal_id", terminal_id)?
+            }
+            .TerminalBell { terminal_id } => {
+                put_variant(mut w, "TerminalBell")?
+                put_struct(mut w, 1)
+                put(mut w, "terminal_id", terminal_id)?
+            }
+            .ProviderUsageChanged { usage } => {
+                put_variant(mut w, "ProviderUsageChanged")?
+                put_struct(mut w, 1)
+                put(mut w, "usage", usage)?
+            }
+            .AgentProfilesChanged { profiles } => {
+                put_variant(mut w, "AgentProfilesChanged")?
+                put_struct(mut w, 1)
+                put(mut w, "profiles", profiles)?
+            }
+            .ProjectSharesChanged { project_id, rules } => {
+                put_variant(mut w, "ProjectSharesChanged")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "rules", rules)?
+            }
+            .ProjectActionsChanged { project_id, actions } => {
+                put_variant(mut w, "ProjectActionsChanged")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "actions", actions)?
+            }
+            .ProjectWorktreeIgnoresChanged { project_id, rules } => {
+                put_variant(mut w, "ProjectWorktreeIgnoresChanged")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "rules", rules)?
+            }
+            .SharesApplied { workspace_id, trigger, actions, error } => {
+                put_variant(mut w, "SharesApplied")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "trigger", trigger)?
+                put(mut w, "actions", actions)?
+                put(mut w, "error", error)?
+            }
+            .AgentDetectionChanged { results } => {
+                put_variant(mut w, "AgentDetectionChanged")?
+                put_struct(mut w, 1)
+                put(mut w, "results", results)?
+            }
+            .RemoteRefsUpdated { project_id, remote, updated, error } => {
+                put_variant(mut w, "RemoteRefsUpdated")?
+                put_struct(mut w, 4)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "remote", remote)?
+                put(mut w, "updated", updated)?
+                put(mut w, "error", error)?
+            }
+            .PullRequestOpened { workspace_id, url, error, session_id } => {
+                put_variant(mut w, "PullRequestOpened")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "url", url)?
+                put(mut w, "error", error)?
+                put(mut w, "session_id", session_id)?
+            }
+            .PullRequestDraftReady { workspace_id, session_id, draft } => {
+                put_variant(mut w, "PullRequestDraftReady")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "session_id", session_id)?
+                put(mut w, "draft", draft)?
+            }
+            .SpecRunUpdated(payload) => {
+                put_variant(mut w, "SpecRunUpdated")?
+                emit(payload, mut w)?
+            }
+            .ReviewUpdated { run } => {
+                put_variant(mut w, "ReviewUpdated")?
+                put_struct(mut w, 1)
+                put(mut w, "run", run)?
+            }
+            .SandboxChecksFinished(payload) => {
+                put_variant(mut w, "SandboxChecksFinished")?
+                emit(payload, mut w)?
+            }
+            .GraphIndexed { project_id, error } => {
+                put_variant(mut w, "GraphIndexed")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "error", error)?
+            }
+            .FixLoopUpdated { workspace_id, iteration, findings, done, error } => {
+                put_variant(mut w, "FixLoopUpdated")?
+                put_struct(mut w, 5)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "iteration", iteration)?
+                put(mut w, "findings", findings)?
+                put(mut w, "done", done)?
+                put(mut w, "error", error)?
+            }
+            .CommitMessageDrafted { workspace_id, draft, error } => {
+                put_variant(mut w, "CommitMessageDrafted")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "draft", draft)?
+                put(mut w, "error", error)?
+            }
+            .PullRequestsUpdated { state } => {
+                put_variant(mut w, "PullRequestsUpdated")?
+                put_struct(mut w, 1)
+                put(mut w, "state", state)?
+            }
+            .PullRequestFetched { host, repository, number, error } => {
+                put_variant(mut w, "PullRequestFetched")?
+                put_struct(mut w, 4)
+                put(mut w, "host", host)?
+                put(mut w, "repository", repository)?
+                put(mut w, "number", number)?
+                put(mut w, "error", error)?
+            }
+            .PullRequestMergeContextRead { host, repository, number, context, error } => {
+                put_variant(mut w, "PullRequestMergeContextRead")?
+                put_struct(mut w, 5)
+                put(mut w, "host", host)?
+                put(mut w, "repository", repository)?
+                put(mut w, "number", number)?
+                put(mut w, "context", context)?
+                put(mut w, "error", error)?
+            }
+            .PullRequestMerged { host, repository, number, error, queued } => {
+                put_variant(mut w, "PullRequestMerged")?
+                put_struct(mut w, 5)
+                put(mut w, "host", host)?
+                put(mut w, "repository", repository)?
+                put(mut w, "number", number)?
+                put(mut w, "error", error)?
+                put(mut w, "queued", queued)?
+            }
+            .FileChanged { workspace_id, path } => {
+                put_variant(mut w, "FileChanged")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+            }
+            .DaemonNotice { level, message } => {
+                put_variant(mut w, "DaemonNotice")?
+                put_struct(mut w, 2)
+                put(mut w, "level", level)?
+                put(mut w, "message", message)?
+            }
+            .DaemonShuttingDown { reason } => {
+                put_variant(mut w, "DaemonShuttingDown")?
+                put_struct(mut w, 1)
+                put(mut w, "reason", reason)?
+            }
+            .RunUpdated(payload) => {
+                put_variant(mut w, "RunUpdated")?
+                emit(payload, mut w)?
+            }
+            .TaskUpdated(payload) => {
+                put_variant(mut w, "TaskUpdated")?
+                emit(payload, mut w)?
+            }
+            .AttemptUpdated(payload) => {
+                put_variant(mut w, "AttemptUpdated")?
+                emit(payload, mut w)?
+            }
+            .RunRemoved { run_id } => {
+                put_variant(mut w, "RunRemoved")?
+                put_struct(mut w, 1)
+                put(mut w, "run_id", run_id)?
+            }
+            .MailboxChanged { session_id, run_id, unread } => {
+                put_variant(mut w, "MailboxChanged")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "unread", unread)?
+            }
+            .RunStateChanged { run_id, key, version } => {
+                put_variant(mut w, "RunStateChanged")?
+                put_struct(mut w, 3)
+                put(mut w, "run_id", run_id)?
+                put(mut w, "key", key)?
+                put(mut w, "version", version)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DaemonEvent fails { WireError } {
+        let v = variant(d, n, "DaemonEvent")?
+        match v.name {
+            "FactoryReset" => {
+                unit_payload(d, v, v.name)?
+                .FactoryReset
+            }
+            "ProjectGroupCreated" => .ProjectGroupCreated(take(d, payload(v, v.name)?)?)
+            "ProjectGroupUpdated" => .ProjectGroupUpdated(take(d, payload(v, v.name)?)?)
+            "ProjectGroupRemoved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ProjectGroupRemoved", 1)?
+                .ProjectGroupRemoved {
+                    project_group_id: req(d, p, "project_group_id", 0)?
+                }
+            }
+            "ProjectAdded" => .ProjectAdded(take(d, payload(v, v.name)?)?)
+            "ProjectUpdated" => .ProjectUpdated(take(d, payload(v, v.name)?)?)
+            "ProjectRemoved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ProjectRemoved", 1)?
+                .ProjectRemoved {
+                    project_id: req(d, p, "project_id", 0)?
+                }
+            }
+            "WorkspaceCreated" => .WorkspaceCreated(take(d, payload(v, v.name)?)?)
+            "WorkspaceUpdated" => .WorkspaceUpdated(take(d, payload(v, v.name)?)?)
+            "WorkspaceRemoved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "WorkspaceRemoved", 1)?
+                .WorkspaceRemoved {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "SessionCreated" => .SessionCreated(take(d, payload(v, v.name)?)?)
+            "SessionUpdated" => .SessionUpdated(take(d, payload(v, v.name)?)?)
+            "SessionRemoved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SessionRemoved", 1)?
+                .SessionRemoved {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "ClipboardStore" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ClipboardStore", 2)?
+                .ClipboardStore {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    text: req(d, p, "text", 1)?
+                }
+            }
+            "EditorFrame" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "EditorFrame", 2)?
+                .EditorFrame {
+                    session_id: req(d, p, "session_id", 0)?
+                    frame: req(d, p, "frame", 1)?
+                }
+            }
+            "EditorFocusRequested" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "EditorFocusRequested", 3)?
+                .EditorFocusRequested {
+                    session_id: req(d, p, "session_id", 0)?
+                    workspace_id: req(d, p, "workspace_id", 1)?
+                    path: req(d, p, "path", 2)?
+                }
+            }
+            "TerminalDelta" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TerminalDelta", 2)?
+                .TerminalDelta {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    delta: req(d, p, "delta", 1)?
+                }
+            }
+            "TerminalResync" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TerminalResync", 2)?
+                .TerminalResync {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    snapshot: req(d, p, "snapshot", 1)?
+                }
+            }
+            "TerminalActivity" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TerminalActivity", 1)?
+                .TerminalActivity {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                }
+            }
+            "TerminalBell" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TerminalBell", 1)?
+                .TerminalBell {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                }
+            }
+            "ProviderUsageChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ProviderUsageChanged", 1)?
+                .ProviderUsageChanged {
+                    usage: req(d, p, "usage", 0)?
+                }
+            }
+            "AgentProfilesChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AgentProfilesChanged", 1)?
+                .AgentProfilesChanged {
+                    profiles: req(d, p, "profiles", 0)?
+                }
+            }
+            "ProjectSharesChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ProjectSharesChanged", 2)?
+                .ProjectSharesChanged {
+                    project_id: req(d, p, "project_id", 0)?
+                    rules: req(d, p, "rules", 1)?
+                }
+            }
+            "ProjectActionsChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ProjectActionsChanged", 2)?
+                .ProjectActionsChanged {
+                    project_id: req(d, p, "project_id", 0)?
+                    actions: req(d, p, "actions", 1)?
+                }
+            }
+            "ProjectWorktreeIgnoresChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ProjectWorktreeIgnoresChanged", 2)?
+                .ProjectWorktreeIgnoresChanged {
+                    project_id: req(d, p, "project_id", 0)?
+                    rules: req(d, p, "rules", 1)?
+                }
+            }
+            "SharesApplied" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SharesApplied", 4)?
+                .SharesApplied {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    trigger: req(d, p, "trigger", 1)?
+                    actions: req(d, p, "actions", 2)?
+                    error: opt(d, p, "error", 3)?
+                }
+            }
+            "AgentDetectionChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AgentDetectionChanged", 1)?
+                .AgentDetectionChanged {
+                    results: req(d, p, "results", 0)?
+                }
+            }
+            "RemoteRefsUpdated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RemoteRefsUpdated", 4)?
+                .RemoteRefsUpdated {
+                    project_id: req(d, p, "project_id", 0)?
+                    remote: req(d, p, "remote", 1)?
+                    updated: req(d, p, "updated", 2)?
+                    error: opt(d, p, "error", 3)?
+                }
+            }
+            "PullRequestOpened" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PullRequestOpened", 4)?
+                .PullRequestOpened {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    url: opt(d, p, "url", 1)?
+                    error: opt(d, p, "error", 2)?
+                    session_id: def(d, p, "session_id", 3, .None)?
+                }
+            }
+            "PullRequestDraftReady" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PullRequestDraftReady", 3)?
+                .PullRequestDraftReady {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    session_id: req(d, p, "session_id", 1)?
+                    draft: req(d, p, "draft", 2)?
+                }
+            }
+            "SpecRunUpdated" => .SpecRunUpdated(take(d, payload(v, v.name)?)?)
+            "ReviewUpdated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReviewUpdated", 1)?
+                .ReviewUpdated {
+                    run: req(d, p, "run", 0)?
+                }
+            }
+            "SandboxChecksFinished" => .SandboxChecksFinished(take(d, payload(v, v.name)?)?)
+            "GraphIndexed" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GraphIndexed", 2)?
+                .GraphIndexed {
+                    project_id: req(d, p, "project_id", 0)?
+                    error: def(d, p, "error", 1, .None)?
+                }
+            }
+            "FixLoopUpdated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "FixLoopUpdated", 5)?
+                .FixLoopUpdated {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    iteration: req(d, p, "iteration", 1)?
+                    findings: req(d, p, "findings", 2)?
+                    done: req(d, p, "done", 3)?
+                    error: def(d, p, "error", 4, .None)?
+                }
+            }
+            "CommitMessageDrafted" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CommitMessageDrafted", 3)?
+                .CommitMessageDrafted {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    draft: def(d, p, "draft", 1, .None)?
+                    error: def(d, p, "error", 2, .None)?
+                }
+            }
+            "PullRequestsUpdated" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PullRequestsUpdated", 1)?
+                .PullRequestsUpdated {
+                    state: req(d, p, "state", 0)?
+                }
+            }
+            "PullRequestFetched" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PullRequestFetched", 4)?
+                .PullRequestFetched {
+                    host: req(d, p, "host", 0)?
+                    repository: req(d, p, "repository", 1)?
+                    number: req(d, p, "number", 2)?
+                    error: opt(d, p, "error", 3)?
+                }
+            }
+            "PullRequestMergeContextRead" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PullRequestMergeContextRead", 5)?
+                .PullRequestMergeContextRead {
+                    host: req(d, p, "host", 0)?
+                    repository: req(d, p, "repository", 1)?
+                    number: req(d, p, "number", 2)?
+                    context: opt(d, p, "context", 3)?
+                    error: opt(d, p, "error", 4)?
+                }
+            }
+            "PullRequestMerged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PullRequestMerged", 5)?
+                .PullRequestMerged {
+                    host: req(d, p, "host", 0)?
+                    repository: req(d, p, "repository", 1)?
+                    number: req(d, p, "number", 2)?
+                    error: opt(d, p, "error", 3)?
+                    queued: def(d, p, "queued", 4, .None)?
+                }
+            }
+            "FileChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "FileChanged", 2)?
+                .FileChanged {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                }
+            }
+            "DaemonNotice" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DaemonNotice", 2)?
+                .DaemonNotice {
+                    level: req(d, p, "level", 0)?
+                    message: req(d, p, "message", 1)?
+                }
+            }
+            "DaemonShuttingDown" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DaemonShuttingDown", 1)?
+                .DaemonShuttingDown {
+                    reason: req(d, p, "reason", 0)?
+                }
+            }
+            "RunUpdated" => .RunUpdated(take(d, payload(v, v.name)?)?)
+            "TaskUpdated" => .TaskUpdated(take(d, payload(v, v.name)?)?)
+            "AttemptUpdated" => .AttemptUpdated(take(d, payload(v, v.name)?)?)
+            "RunRemoved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunRemoved", 1)?
+                .RunRemoved {
+                    run_id: req(d, p, "run_id", 0)?
+                }
+            }
+            "MailboxChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "MailboxChanged", 3)?
+                .MailboxChanged {
+                    session_id: opt(d, p, "session_id", 0)?
+                    run_id: opt(d, p, "run_id", 1)?
+                    unread: req(d, p, "unread", 2)?
+                }
+            }
+            "RunStateChanged" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunStateChanged", 3)?
+                .RunStateChanged {
+                    run_id: req(d, p, "run_id", 0)?
+                    key: req(d, p, "key", 1)?
+                    version: req(d, p, "version", 2)?
+                }
+            }
+            _ => fail unknown_variant("DaemonEvent", v.name)
+        }
+    }
+}

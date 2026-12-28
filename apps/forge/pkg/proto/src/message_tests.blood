@@ -1,0 +1,21 @@
+namespace proto
+
+/// Encodes `x` to exactly the bytes `want` spells in hex, and decodes those bytes back to `x`.
+priv fn check_gold<T: Wire + Eq + Show>(x: T, want: view str) fails { WireError, msgpack.Error } {
+    let bytes = unhex(want)?
+    assert hex(to_msgpack(x)?) == hex(bytes)
+    let back: T = from_msgpack(bytes)?
+    assert back == x
+}
+
+/// Decodes `input` and expects the value to encode as `want`: what the daemon writes back after
+/// decoding the same bytes.
+priv fn check_reencode<T: Wire>(input: view str, want: view str) fails { WireError, msgpack.Error } {
+    let back: T = from_msgpack(unhex(input)?)?
+    assert hex(to_msgpack(back)?) == hex(unhex(want)?)
+}
+
+priv fn refused<T: Wire>(input: view str) -> bool {
+    let r: Result<T, WireError> = try { from_msgpack<T>(unhex(input)?)? }
+    r.is_err()
+}

@@ -1,0 +1,18 @@
+namespace proto
+
+test "the constructors set code, message and details" {
+    let e = ProtocolError.with_details(.GitError, "boom", "stderr")
+    assert e.code == .GitError
+    assert e.message == "boom"
+    assert e.details == .Some("stderr")
+    assert ProtocolError.not_found("x").code == .NotFound
+    assert ProtocolError.invalid_request("x").code == .InvalidRequest
+    assert ProtocolError.conflict("x").code == .Conflict
+    assert ProtocolError.precondition_failed("x").code == .PreconditionFailed
+    assert ProtocolError.internal("x") == ProtocolError { code: .Internal, message: "x", details: .None }
+}
+
+test "an error reads as its code, message and details" {
+    assert ProtocolError.not_found("no session").text() == "NotFound: no session"
+    assert ProtocolError.with_details(.GitError, "push failed", "rejected").text() == "GitError: push failed (rejected)"
+}

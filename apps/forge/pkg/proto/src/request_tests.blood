@@ -1,0 +1,14 @@
+namespace proto
+
+test "signal numbers match POSIX" {
+    assert Signal.SigInt.number() == .Some(2)
+    assert Signal.SigTerm.number() == .Some(15)
+    assert Signal.SigHup.number() == .Some(1)
+    assert Signal.SigKill.number() == .Some(9)
+    assert Signal.Unknown.number() == .None
+}
+
+test "a prompt request defaults to submitting when idle" {
+    let r = Request.SendSessionPrompt { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), text: "go" }
+    assert r is .SendSessionPrompt { submit: true, when: .IfIdle, caller_session_id: .None, .. }
+}
