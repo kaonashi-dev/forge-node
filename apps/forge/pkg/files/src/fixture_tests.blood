@@ -6,7 +6,7 @@ priv fn fx_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { st
 
 priv fn fx_write_bytes(root: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = path_join(root, rel)
-    if std.path.parent(path) is .Ok(parent) { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
     std.sys.Fs.write(path, bytes)?
 }
 
