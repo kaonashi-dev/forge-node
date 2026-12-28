@@ -48,24 +48,29 @@ pub fn Core.get_sandbox(mut core: Core, id: str) -> proto.Response needs { std.s
 }
 
 pub fn Core.start_sandbox(mut core: Core, reply: Reply, kind: proto.ClientKind, workspace: proto.Id, move target: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys } {
-    let .Some(env) = core.env else {
+    if core.env.is_none() {
         core.env_waiters.push(Deferred { reply, kind, request: .RunSandboxChecks { workspace_id: workspace, target } })
         return .Later
     }
-    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
     if core.sandboxes.contains(workspace) { return .Now(.Err(proto.ProtocolError.conflict("a sandbox run is already in flight for this workspace"))) }
-    let approved = core.reviews.approved_sandbox(ws.project_id.text()) catch { e => return .Now(.Err(db_err(e))) }
-    let id = new_id().text()
-    let job = SandboxJob {
-        workspace, id: id.clone(), root: ws.path.clone(), approved, target
+    let job = core.sandbox_job(workspace, target) catch { e => return .Now(.Err(e)) }
+    let id = job.id.clone()
+    if !core.jobs.submit(Job.Sandbox(job)) { return .Now(.Err(proto.ProtocolError.new(.IoError, "cannot start the sandbox: shutting down"))) }
+    let _ = core.sandboxes.insert(workspace)
+    .Now(.Ok(.SandboxChecksStarted { sandbox_run_id: id }))
+}
+
+pub fn Core.sandbox_job(mut core: Core, workspace: proto.Id, target: Option<str>) -> SandboxJob needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { proto.ProtocolError } {
+    let .Some(env) = core.env else { fail proto.ProtocolError.internal("missing environment") }
+    let .Some(ws) = core.workspaces.get_view(workspace) else { fail proto.ProtocolError.not_found("workspace") }
+    let approved = core.reviews.approved_sandbox(ws.project_id.text()) catch { e => fail db_err(e) }
+    SandboxJob {
+        workspace, id: new_id().text(), root: ws.path.clone(), approved, target: target.clone()
         home: core.paths.home.clone(), socket: core.socket_path.clone(), vars: env.vars.clone()
         whitelist: core.config.strs_at("review.sandbox_env_whitelist")
         writes: core.config.strs_at("review.sandbox_write_paths")
         network: core.config.bool_at("review.sandbox_network")
     }
-    if !core.jobs.submit(Job.Sandbox(job)) { return .Now(.Err(proto.ProtocolError.new(.IoError, "cannot start the sandbox: shutting down"))) }
-    let _ = core.sandboxes.insert(workspace)
-    .Now(.Ok(.SandboxChecksStarted { sandbox_run_id: id }))
 }
 
 pub fn Core.finish_sandbox(mut core: Core, move run: proto.SandboxRun) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock } {
@@ -123,12 +128,12 @@ priv fn sandbox_canonical(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.re
 
 pub fn run_sandbox(job: SandboxJob) -> proto.SandboxRun needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let run = proto.SandboxRun { id: job.id.clone(), workspace_id: job.workspace, targets: [], started_at: proto.Timestamp.now() }
-    if (try sandbox_targets(job, mut run)) is .Err(e) { run.error = .Some(e.text) }
+    if (try sandbox_targets(job, mut run, job.root, [], 0, { => false })) is .Err(e) { run.error = .Some(e.text) }
     run.finished_at = .Some(proto.Timestamp.now())
     run
 }
 
-priv fn sandbox_targets(job: SandboxJob, mut run: proto.SandboxRun) needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { review.Problem } {
+priv fn sandbox_targets(job: SandboxJob, mut run: proto.SandboxRun, cwd: str, impacted: [str], deadline: u64, cancelled: () -> bool) needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { review.Problem } {
     if !std.os.macos() { fail review.problem(review.UNSUPPORTED) }
     let .Some(text) = repo_text(job.root, review.CONFIG_PATH, review.MAX_CONFIG_BYTES)? else { fail review.problem(review.missing_checks(job.root)) }
     let hash = checks_hash(text)
@@ -147,18 +152,57 @@ priv fn sandbox_targets(job: SandboxJob, mut run: proto.SandboxRun) needs { std.
     let denied: Vec<str> = [sandbox_canonical(job.home)]
     if (try std.path.parent(job.socket)) is .Ok(dir) { denied.push(sandbox_canonical(dir)) }
     let policy = review.Policy {
-        run_dir: root, tmp_dir: tmp, cache_dir: cache, network: job.network
+        run_dir: sandbox_canonical(cwd), tmp_dir: tmp, cache_dir: cache, network: job.network
         denied_reads: denied, socket: .Some(sandbox_canonical(job.socket))
         extra_writes: sandbox_writes(job.writes, if home.is_empty() { .None } else { .Some(home) })
     }
     let env = review.environment(job.whitelist, { key => match vars.lookup(key) { .Some(v) => .Some(v), .None => std.sys.Env.var(key) } }, config.env, policy.tmp_dir, policy.cache_dir)
     for target in config.targets {
         if job.target is .Some(name) && name != target.name { continue }
-        let result = review.run_target(target, config.timeout_secs, policy, env)?
+        let timeout = config.timeout_secs
+        if run.review_id.is_some() {
+            if !target.impacted(impacted) { continue }
+            if cancelled() { fail review.problem("the review was cancelled") }
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail review.problem("the review's time budget ran out") }
+            timeout = std.num.min(timeout, (deadline - now + 999_999_999) / 1_000_000_000)
+        }
+        let result = review.run_target(target, timeout, policy, env)?
         run.targets.push(proto.SandboxTarget {
             name: result.name, exit_code: result.exit_code, duration_ms: result.duration_ms
             timed_out: result.timed_out, stdout: result.stdout, stderr: result.stderr
         })
     }
-    if run.targets.is_empty() { fail review.problem("checks.toml has no target `${job.target ?? ""}`") }
+    if run.targets.is_empty() && run.review_id.is_none() { fail review.problem("checks.toml has no target `${job.target ?? ""}`") }
+}
+
+pub fn deep_checks(job: SandboxJob, run: proto.ReviewRun, files: [proto.DiffFile], deadline: u64, cancelled: () -> bool, r: review.Redactor) -> proto.SandboxRun needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let results = proto.SandboxRun { id: job.id.clone(), workspace_id: job.workspace, review_id: .Some(run.id), targets: [], started_at: proto.Timestamp.now() }
+    let paths: Vec<str> = []
+    for f in files { paths.push(f.path.clone()) }
+    let cwd = job.root.clone()
+    let detached = run.target is .PullRequest { .. }
+    if detached {
+        cwd = std.path.join(std.path.join(job.home, "review-sandbox"), run.id.text())
+        match (try git.run_git(job.root, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--", cwd.clone(), run.head_oid.clone()])) {
+            .Ok(o) if o.success() => {}
+            .Ok(o) => results.error = .Some("could not check out the head: ${o.stderr}")
+            .Err(e) => results.error = .Some(e.text())
+        }
+    }
+    if results.error.is_none() {
+        if (try sandbox_targets(job, mut results, cwd, paths, deadline, cancelled)) is .Err(e) { results.error = .Some(e.text) }
+        if detached {
+            match (try git.run_git(job.root, ["worktree", "remove", "--force", "--", cwd.clone()])) {
+                .Ok(o) if o.success() => {}
+                _ => results.error = .Some("could not remove the sandbox worktree")
+            }
+        }
+    }
+    for t in mut results.targets {
+        t.stdout = r.redact(t.stdout).0
+        t.stderr = r.redact(t.stderr).0
+    }
+    results.finished_at = .Some(proto.Timestamp.now())
+    results
 }

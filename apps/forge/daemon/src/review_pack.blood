@@ -154,9 +154,13 @@ priv fn pack_scope(redactor: review.Redactor, description: str, instructions: st
     .None
 }
 
-pub fn prepare_review_pack(redactor: review.Redactor, input: PackInput) -> PreparedPack needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { review.Problem } {
-    if input.files.is_empty() { fail review.problem("nothing to review: there are no changes") }
-    let notes = input.notes.clone()
+pub struct PackSettings {
+    pub resolved: review.Resolved
+    pub specialists: Vec<review.Specialist>
+    pub context: Vec<(str, str)>
+}
+
+pub fn resolve_pack(input: PackInput, mut notes: Vec<str>) -> PackSettings needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { review.Problem } {
     let source = pack_source(input, mut notes)?
     let repo = source.load(input.instructions, input.skills)
     let req = input.request
@@ -171,13 +175,26 @@ pub fn prepare_review_pack(redactor: review.Redactor, input: PackInput) -> Prepa
         resolved.skills.clear()
     }
     if !resolved.skills.is_empty() { notes.push("review skills: ${std.text.join(resolved.skills, ", ")}") }
+    let brief = ""
+    for file in input.kb { if file.file == review.CONTEXT { brief = file.content.clone() } }
+    let context = pack_context(source, resolved.context, brief, mut notes)
+    PackSettings { resolved, specialists: repo.specialists, context }
+}
+
+pub fn prepare_review_pack(redactor: review.Redactor, input: PackInput) -> PreparedPack needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { review.Problem } {
+    let notes = input.notes.clone()
+    let settings = resolve_pack(input, mut notes)?
+    render_pack(redactor, input, move settings, move notes)?
+}
+
+pub fn render_pack(redactor: review.Redactor, input: PackInput, move settings: PackSettings, move notes: Vec<str>) -> PreparedPack needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { review.Problem } {
+    if input.files.is_empty() { fail review.problem("nothing to review: there are no changes") }
+    let PackSettings { resolved, specialists, context } = move settings
+    let req = input.request
     if resolved.auto_tier {
         resolved.tier = review.auto_tier(input.files)
         notes.push("tier auto: ${resolved.tier.name()}")
     }
-    let brief = ""
-    for file in input.kb { if file.file == review.CONTEXT { brief = file.content.clone() } }
-    let context = pack_context(source, resolved.context, brief, mut notes)
     let paths: Vec<str> = []
     for file in input.files { paths.push(file.path.clone()) }
     let rules = review.in_scope(resolved.rules, paths)
@@ -206,7 +223,7 @@ pub fn prepare_review_pack(redactor: review.Redactor, input: PackInput) -> Prepa
         let included: Vec<proto.DiffFile> = []
         for file in input.files { if paths_in_pack.contains(file.path) { included.push(file.clone()) } }
         let audit = review.audits_intent(resolved, coverage.intent.is_some())
-        coverage.hypotheses = review.select(size, req.reviewers.hypotheses, included, audit, input.spec_risks, repo.specialists)
+        coverage.hypotheses = review.select(size, req.reviewers.hypotheses, included, audit, input.spec_risks, specialists)
     }
-    PreparedPack { text, prompt_blocks, nonce, coverage, resolved, rules, specialists: repo.specialists }
+    PreparedPack { text, prompt_blocks, nonce, coverage, resolved, rules, specialists }
 }
