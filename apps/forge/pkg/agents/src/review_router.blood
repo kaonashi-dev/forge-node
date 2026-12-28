@@ -58,24 +58,14 @@ pub fn router_args(provider: str, model: str, effort: str, mut env: proto.Resolv
 pub fn rank_review(provider: str, program: str, model: str, effort: str, move env: proto.ResolvedEnvironment, prompt: str, timeout_ms: u64, cancelled: () -> bool) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let run_env = env
     let .Some(args) = router_args(provider, model, effort, mut run_env) else { return .Err("unsupported provider or model settings") }
-    let outcome = proc.run_cancellable(proc.BoundedRun {
-        program: program.clone()
-        args
-        env: run_env.vars.clone()
-        path_entries: run_env.path_entries.clone()
-        cwd: std.sys.Env.var("TMPDIR") ?? "/tmp"
-        input: .Some(std.bytes.of_str(prompt))
-        timeout_ns: timeout_ms * 1_000_000
-        cap: MAX_ROUTER_OUTPUT
-    }, cancelled)
-    match move outcome {
-        .TimedOut => .Err("timed out")
-        .Exited { status, stdout, .. } if proc.exit_success(status) && stdout.len() < MAX_ROUTER_OUTPUT => {
-            match move agent_answer(provider, stdout) {
-                .Text(text) => .Ok(text)
-                _ => .Err("no usable answer")
-            }
-        }
-        _ => .Err("agent failed or exceeded its output budget")
+    let spec = login_spec(program, args, run_env.vars, run_env.path_entries, timeout_ms, MAX_ROUTER_OUTPUT)
+    spec.cwd = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    spec.stdin = .Some(std.bytes.of_str(prompt))
+    let out = proc.run_cancellable(spec, cancelled) catch { std.sys.IoError { .. } => return .Err("agent failed or exceeded its output budget") }
+    if out.timed_out || out.cancelled { return .Err("timed out") }
+    if !out.success() || out.stdout.len() >= MAX_ROUTER_OUTPUT { return .Err("agent failed or exceeded its output budget") }
+    match move agent_answer(provider, out.stdout) {
+        .Text(text) => .Ok(text)
+        _ => .Err("no usable answer")
     }
 }

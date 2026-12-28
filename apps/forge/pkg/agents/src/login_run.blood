@@ -1,0 +1,31 @@
+namespace agents
+
+/// `program` under a resolved login environment: exactly `vars`, `path_entries` as `PATH` when
+/// `vars` sets none, a `#!` script run through its interpreter, and each stream drained past
+/// `cap`.
+pub fn login_spec(program: str, args: Vec<str>, vars: Vec<(str, str)>, path_entries: Vec<str>, timeout_ms: u64, cap: u64) -> proc.Spec needs { std.sys.Fs } {
+    let env: Vec<(str, str)> = []
+    let has_path = false
+    for pair in vars {
+        if pair.0 == "PATH" { has_path = true }
+        env.push((pair.0.clone(), pair.1.clone()))
+    }
+    if !has_path && !path_entries.is_empty() {
+        env.push(("PATH", std.text.join(path_entries.clone(), ":")))
+    }
+    proc.via_interpreter(proc.Spec {
+        program: program.clone()
+        args: args.clone()
+        env: .Complete(env)
+        timeout_ms
+        stdout_cap: cap
+        stderr_cap: cap
+        overflow: .Drain
+    })
+}
+
+/// Why a run could not start, as `IoKind` words and the path it names.
+pub fn spawn_failure(e: std.sys.IoError) -> str {
+    let kind = e.kind.message()
+    if e.path.is_empty() { kind } else { "$kind: ${e.path}" }
+}
