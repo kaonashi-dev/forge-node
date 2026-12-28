@@ -1,0 +1,21 @@
+namespace proto
+
+test "a block is the first value at a brace whose schema matches, trailing text allowed" {
+    let text = "intro {not json} then {\"schema\": \"other\"} and {\"schema\": \"forge.spec/v1\", \"kind\": \"bug\", \"kind\": \"change\"} tail }"
+    let .Some(block) = find_block(text, "forge.spec/v1") else {
+        assert false
+        return
+    }
+    // A repeated key keeps its last value, as serde_json's map does.
+    assert sc_variant(block.get_view("kind") ?? std.json.Value.Null)? == "change"
+    assert find_block("{\"schema\": \"forge.spec/v1\",}", "forge.spec/v1") == .None
+}
+
+test "type refusals carry serde's wording" {
+    let refused: Result<u64, SpecJsonError> = try sc_u64(std.json.Value.parse("-3")?)
+    assert refused == .Err(SpecJsonError { message: "invalid value: integer `-3`, expected u64" })
+    let refused: Result<str, SpecJsonError> = try sc_str(std.json.Value.parse("5")?)
+    assert refused == .Err(SpecJsonError { message: "invalid type: integer `5`, expected a string" })
+    let refused: Result<i32, SpecJsonError> = try sc_i32(std.json.Value.parse("1.5")?)
+    assert refused == .Err(SpecJsonError { message: "invalid type: floating point `1.5`, expected i32" })
+}

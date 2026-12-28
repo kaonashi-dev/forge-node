@@ -1,0 +1,577 @@
+namespace proto
+
+// What a drafted spec must declare in its `forge.spec/v1` block, and the warnings G1 shows beside
+// it. `check_spec` is for a spec being saved; an approved one is re-read with `parse_spec` alone,
+// so a run approved before the block existed still reads.
+
+pub const SPEC_SCHEMA: str = "forge.spec/v1"
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SpecKind {
+    Bug
+    Feature
+    Change
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Rating {
+    Clear
+    Partial
+    Missing
+}
+
+pub fn Rating.as_str(r: Rating) -> str {
+    match r {
+        .Clear => "Clear"
+        .Partial => "Partial"
+        .Missing => "Missing"
+    }
+}
+
+/// Every field is required: a category left out is refused like one rated Missing.
+@derive(Copy, Eq, Show)
+pub struct Readiness {
+    pub scope: Rating
+    pub data: Rating
+    pub user_flow: Rating
+    pub performance_security: Rating
+    pub integrations: Rating
+    pub edge_cases: Rating
+    pub terminology: Rating
+    pub done_signal: Rating
+}
+
+pub fn Readiness.categories(r: Readiness) -> Vec<(str, Rating)> {
+    [
+        ("scope", r.scope), ("data", r.data), ("user flow", r.user_flow)
+        ("performance and security", r.performance_security), ("integrations", r.integrations)
+        ("edge cases", r.edge_cases), ("terminology", r.terminology), ("done signal", r.done_signal)
+    ]
+}
+
+/// How a bug is reached: by a command or test alone, by a sequence of user steps, or only with
+/// crafted input. `domain::spec_run::draft::Reachability`; the review's has the bare name.
+@derive(Copy, Eq, Show, Hash)
+pub enum SpecReachability {
+    Automatic
+    Sequence
+    Adversarial
+}
+
+@derive(Eq, Show)
+pub struct Reproduction {
+    pub reachability: Option<SpecReachability> = .None
+    pub trigger: str = ""
+    pub command: str = ""
+}
+
+/// A review hypothesis family the drafter weighed: covered by criteria, or out of scope.
+@derive(Eq, Show)
+pub struct Risk {
+    pub hypothesis: str
+    pub criteria: Vec<str> = []
+    pub out_of_scope: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SpecBlock {
+    pub kind: SpecKind
+    pub readiness: Readiness
+    pub reproduction: Option<Reproduction> = .None
+    pub risks: Vec<Risk> = []
+}
+
+@derive(Eq, Show)
+pub struct CheckedSpec {
+    pub doc: SpecDoc
+    pub block: SpecBlock
+    pub warnings: Vec<str>
+}
+
+priv fn sc_push_line(mut out: str, line: str) {
+    out.push(line)
+    out.push("\n")
+}
+
+/// The spec without its fenced `forge.spec*` JSON blocks: the block follows the last section, so
+/// a section cut from the text would otherwise carry it.
+pub fn prose(text: str) -> str {
+    let out = ""
+    let fence: Vec<str> = []
+    let open = false
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fence.push(line.clone())
+            if open {
+                let forge = false
+                for l in fence {
+                    if l.contains("\"forge.spec") { forge = true }
+                }
+                if !forge {
+                    for l in fence { sc_push_line(mut out, l) }
+                }
+                fence.clear()
+            }
+            open = !open
+            continue
+        }
+        if open { fence.push(line.clone()) } else { sc_push_line(mut out, line) }
+    }
+    for l in fence { sc_push_line(mut out, l) }
+    out
+}
+
+priv fn sc_spec_kind(v: std.json.Value) -> SpecKind fails { SpecJsonError } {
+    let name = sc_variant(v)?
+    match name {
+        "bug" => .Bug
+        "feature" => .Feature
+        "change" => .Change
+        _ => fail sc_unknown_variant(name, ["bug", "feature", "change"])
+    }
+}
+
+priv fn sc_rating(v: std.json.Value) -> Rating fails { SpecJsonError } {
+    let name = sc_variant(v)?
+    match name {
+        "clear" => .Clear
+        "partial" => .Partial
+        "missing" => .Missing
+        _ => fail sc_unknown_variant(name, ["clear", "partial", "missing"])
+    }
+}
+
+priv fn sc_spec_reachability(v: std.json.Value) -> SpecReachability fails { SpecJsonError } {
+    let name = sc_variant(v)?
+    match name {
+        "automatic" => .Automatic
+        "sequence" => .Sequence
+        "adversarial" => .Adversarial
+        _ => fail sc_unknown_variant(name, ["automatic", "sequence", "adversarial"])
+    }
+}
+
+priv fn sc_readiness(v: std.json.Value) -> Readiness fails { SpecJsonError } {
+    let names: Vec<str> = ["scope", "data", "user_flow", "performance_security", "integrations", "edge_cases", "terminology", "done_signal"]
+    let found: Vec<Option<Rating>> = [.None, .None, .None, .None, .None, .None, .None, .None]
+    for e in sc_entries(v, "struct Readiness")? {
+        let at: Option<u64> = .None
+        for i in 0..names.len() {
+            if names[i] == e.0 { at = .Some(i) }
+        }
+        let .Some(i) = at else { fail sc_unknown_field(e.0, names) }
+        found[i] = .Some(sc_rating(e.1)?)
+    }
+    let ratings: Vec<Rating> = []
+    for i in 0..names.len() {
+        let .Some(r) = found[i] else { fail sc_missing(names[i]) }
+        ratings.push(r)
+    }
+    Readiness {
+        scope: ratings[0], data: ratings[1], user_flow: ratings[2], performance_security: ratings[3]
+        integrations: ratings[4], edge_cases: ratings[5], terminology: ratings[6], done_signal: ratings[7]
+    }
+}
+
+priv fn sc_reproduction(v: std.json.Value) -> Reproduction fails { SpecJsonError } {
+    let out = Reproduction {}
+    for e in sc_entries(v, "struct Reproduction")? {
+        match e.0 {
+            "reachability" => out.reachability = if e.1.is_null() { .None } else { .Some(sc_spec_reachability(e.1)?) }
+            "trigger" => out.trigger = sc_str(e.1)?
+            "command" => out.command = sc_str(e.1)?
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn sc_risk(v: std.json.Value) -> Risk fails { SpecJsonError } {
+    let hypothesis: Option<str> = .None
+    let criteria: Vec<str> = []
+    let out_of_scope: Option<str> = .None
+    for e in sc_entries(v, "struct Risk")? {
+        match e.0 {
+            "hypothesis" => hypothesis = .Some(sc_str(e.1)?)
+            "criteria" => criteria = sc_texts(e.1)?
+            "out_of_scope" => out_of_scope = sc_opt_str(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(hypothesis) = hypothesis else { fail sc_missing("hypothesis") }
+    Risk { hypothesis, criteria, out_of_scope }
+}
+
+priv fn sc_spec_block(v: std.json.Value) -> SpecBlock fails { SpecJsonError } {
+    let kind: Option<SpecKind> = .None
+    let readiness: Option<Readiness> = .None
+    let reproduction: Option<Reproduction> = .None
+    let risks: Vec<Risk> = []
+    for e in sc_entries(v, "struct SpecBlock")? {
+        match e.0 {
+            "kind" => kind = .Some(sc_spec_kind(e.1)?)
+            "readiness" => readiness = .Some(sc_readiness(e.1)?)
+            "reproduction" => reproduction = if e.1.is_null() { .None } else { .Some(sc_reproduction(e.1)?) }
+            "risks" => {
+                risks = []
+                for x in sc_items(e.1)? { risks.push(sc_risk(x)?) }
+            }
+            _ => {}
+        }
+    }
+    let .Some(kind) = kind else { fail sc_missing("kind") }
+    let .Some(readiness) = readiness else { fail sc_missing("readiness") }
+    SpecBlock { kind, readiness, reproduction, risks }
+}
+
+/// The `forge.spec/v1` block of a spec, for display; it was checked when the spec was saved.
+pub fn spec_block(text: str) -> Option<SpecBlock> {
+    let .Some(value) = find_block(text, SPEC_SCHEMA) else { return .None }
+    let decoded: Result<SpecBlock, SpecJsonError> = try sc_spec_block(value)
+    decoded.ok()
+}
+
+/// Every reason `parse_spec` refuses, plus: no `forge.spec/v1` block, a readiness category left
+/// out or rated Missing, a bug without a reproduction that names its reachability.
+pub fn check_spec(text: str) -> Result<CheckedSpec, Vec<str>> {
+    let parsed = parse_spec(text)
+    let block = sc_spec_block_of(text)
+    if parsed is .Ok(doc) && block is .Ok(b) {
+        let warnings = sc_hedges(doc.criteria)
+        if b.reproduction is .Some(r) {
+            if r.trigger.trim().is_empty() { warnings.push("the reproduction names no trigger") }
+            if r.command.trim().is_empty() { warnings.push("the reproduction names no command") }
+        }
+        for w in move sc_risk_warnings(b.risks, doc) { warnings.push(w) }
+        return .Ok(CheckedSpec { doc: doc.clone(), block: b.clone(), warnings })
+    }
+    let errors: Vec<str> = []
+    if parsed is .Err(e) {
+        for x in e { errors.push(x.clone()) }
+    }
+    if block is .Err(e) {
+        for x in e { errors.push(x.clone()) }
+    }
+    .Err(errors)
+}
+
+priv fn sc_spec_block_of(text: str) -> Result<SpecBlock, Vec<str>> {
+    let .Some(value) = find_block(text, SPEC_SCHEMA) else {
+        return .Err(["the spec has no JSON block with \"schema\": \"$SPEC_SCHEMA\" (kind and readiness)"])
+    }
+    let decoded: Result<SpecBlock, SpecJsonError> = try sc_spec_block(value)
+    let block = match move decoded {
+        .Ok(b) => move b
+        .Err(e) => return .Err(["$SPEC_SCHEMA: ${e.message}"])
+    }
+    let errors: Vec<str> = []
+    for c in block.readiness.categories() {
+        if c.1 == .Missing { errors.push("readiness: ${c.0} is Missing; resolve it before saving") }
+    }
+    let reachable = match block.reproduction {
+        .Some(r) => r.reachability.is_some()
+        .None => false
+    }
+    if block.kind == .Bug && !reachable {
+        errors.push("a bug needs a reproduction with its reachability: automatic, sequence or adversarial")
+    }
+    if errors.is_empty() { .Ok(block) } else { .Err(errors) }
+}
+
+pub const HEDGES: [str; 16] = [
+    "might", "could", "should", "may", "maybe", "perhaps", "possibly", "ideally", "if possible"
+    "where appropriate", "as needed", "podría", "debería", "quizás", "tal vez", "si es posible"
+]
+
+/// The words of `text`: its runs of alphanumeric characters.
+priv fn sc_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) {
+            word.push_char(c)
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// A criterion that hedges cannot fail a check; one without SHALL is not in the EARS form.
+priv fn sc_hedges(criteria: Vec<Criterion>) -> Vec<str> {
+    let warnings: Vec<str> = []
+    for criterion in criteria {
+        let words = sc_words(std.text.lower(criterion.text))
+        let shall: Option<u64> = .None
+        for i in 0..words.len() {
+            if shall.is_none() && (words[i] == "shall" || words[i] == "deberá") { shall = .Some(i) }
+        }
+        let from: u64 = match shall {
+            .Some(at) => at + 1
+            .None => 0
+        }
+        let tail: Vec<str> = []
+        for i in from..words.len() { tail.push(words[i].clone()) }
+        let found = hedges_in(tail)
+        if !found.is_empty() {
+            warnings.push("${criterion.id} hedges (${std.text.join(found, ", ")}): state what THE SYSTEM SHALL do")
+        }
+        if shall.is_none() {
+            warnings.push("${criterion.id} has no SHALL: write it as WHEN <event> THE SYSTEM SHALL <behaviour>")
+        }
+    }
+    warnings
+}
+
+/// The `HEDGES` that occur in `words`, which are lowercase.
+pub fn hedges_in(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for hedge in HEDGES {
+        let parts = hedge.split(" ")
+        let hit = false
+        if words.len() >= parts.len() {
+            for start in 0..words.len() - parts.len() + 1 {
+                let all = true
+                for k in 0..parts.len() {
+                    if words[start + k] != parts[k] { all = false }
+                }
+                if all { hit = true }
+            }
+        }
+        if hit { out.push(hedge.clone()) }
+    }
+    out
+}
+
+priv fn sc_risk_warnings(risks: Vec<Risk>, doc: SpecDoc) -> Vec<str> {
+    let warnings: Vec<str> = []
+    for risk in risks {
+        let name = risk.hypothesis.clone()
+        if Hypothesis.from_name(name).is_none() { warnings.push("risk $name is not a review hypothesis") }
+        for id in risk.criteria {
+            if !doc.has(id) { warnings.push("risk $name names $id, which the spec does not have") }
+        }
+        let excused = match risk.out_of_scope {
+            .Some(why) => !why.trim().is_empty()
+            .None => false
+        }
+        if risk.criteria.is_empty() && !excused {
+            warnings.push("risk $name is neither covered by a criterion nor declared out of scope")
+        }
+    }
+    warnings
+}
+
+/// References past this many in "Code context" are not checked.
+pub const MAX_CODE_REFS: u64 = 64
+
+/// `path:line` or `path:start-end` as the spec cites it; `line` is the last line it needs.
+@derive(Eq, Show)
+pub struct CodeRef {
+    pub path: str
+    pub line: u32
+}
+
+priv fn sc_is_token_break(c: std.text.Char) -> bool {
+    std.text.is_whitespace(c) || c == '`' || c == '(' || c == ')' || c == '[' || c == ']' || c == ',' || c == ';' || c == '"' || c == '\''
+}
+
+/// The `path:line` references of the "Code context" section, deduplicated, at most `MAX_CODE_REFS`.
+pub fn code_context_refs(text: str) -> Vec<CodeRef> {
+    let refs: Vec<CodeRef> = []
+    let inside = false
+    for line in text.lines() {
+        if line.starts_with("## ") {
+            let heading = std.text.lower(line[3..].trim())
+            inside = heading.starts_with("code context") || heading.starts_with("contexto de código")
+            continue
+        }
+        if line.starts_with("# ") { inside = false }
+        if !inside { continue }
+        let tokens: Vec<str> = []
+        let token = ""
+        for c in line.chars() {
+            if sc_is_token_break(c) {
+                tokens.push(token.clone())
+                token = ""
+            } else {
+                token.push_char(c)
+            }
+        }
+        tokens.push(token)
+        for raw in tokens {
+            let end = raw.len()
+            while end > 0 && (raw.byte(end - 1) == '.' || raw.byte(end - 1) == ':') { end -= 1 }
+            let .Some(found) = sc_code_ref(raw[..end].clone()) else { continue }
+            if !refs.contains(found) { refs.push(found) }
+            if refs.len() == MAX_CODE_REFS { return refs }
+        }
+    }
+    refs
+}
+
+/// What `str::parse::<u32>` takes: an optional `+`, then decimal digits that fit.
+priv fn sc_parse_u32(s: str) -> Option<u32> {
+    let digits: str = if s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    if digits.is_empty() || !sc_all_digits(digits) { return .None }
+    let .Some(n) = sc_parse_u64(digits) else { return .None }
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn sc_code_ref(token: str) -> Option<CodeRef> {
+    let .Some(outer) = sc_rsplit_once(token, ":") else { return .None }
+    let path = outer.0.clone()
+    let lines = outer.1.clone()
+    if sc_rsplit_once(outer.0, ":") is .Some(inner) && sc_parse_u32(inner.1).is_some() {
+        path = inner.0.clone()
+        lines = inner.1.clone()
+    }
+    let parts = lines.split("-")
+    let .Some(line) = sc_parse_u32(parts[parts.len() - 1]) else { return .None }
+    let looks_like_path = path.contains("/") || path.contains(".") || sc_is_root_file_name(path)
+    if looks_like_path && line > 0 && sc_parse_u32(parts[0]).is_some() && !path.contains("://") {
+        return .Some(CodeRef { path, line })
+    }
+    .None
+}
+
+/// `Makefile`, `README`, `Dockerfile`: capitalized so that prose such as `ratio 3:2` or `step:1`
+/// is not taken for a file.
+priv fn sc_is_root_file_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let first = name.byte(0)
+    if first < 'A' || first > 'Z' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || sc_is_digit(b) || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Words `/bin/sh` runs itself, which no `PATH` lookup finds.
+pub const SHELL_BUILTINS: [str; 24] = [
+    "test", "[", "[[", "true", "false", "cd", "echo", "printf", "exit", "export", "set", "command"
+    "!", ":", ".", "if", "for", "while", "until", "case", "exec", "eval", "source", "time"
+]
+
+/// Each automatic validation's program: the first word after any `NAME=value`, none for a shell
+/// builtin. A command that opens with a subshell or a quote is left unchecked.
+pub fn validation_programs(doc: SpecDoc) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for criterion in doc.criteria {
+        let .Some(command) = criterion.automatic else { continue }
+        if command_program(command) is .Some(program) { out.push((criterion.id.clone(), program)) }
+    }
+    out
+}
+
+/// The program a shell command runs, as `validation_programs` reads it.
+pub fn command_program(command: str) -> Option<str> {
+    let program: Option<str> = .None
+    for word in shell_words(command) {
+        if !sc_is_assignment(word) {
+            program = .Some(word.clone())
+            break
+        }
+    }
+    let .Some(p) = program else { return .None }
+    let plain = !(p.starts_with("(") || p.starts_with("{") || p.starts_with("'") || p.starts_with("\"") || p.starts_with("$") || p.starts_with("~"))
+    if !plain { return .None }
+    for builtin in SHELL_BUILTINS {
+        if p == builtin { return .None }
+    }
+    .Some(p)
+}
+
+/// Words split on whitespace outside quotes, the quotes kept: `LABEL="a b" cargo` is two words.
+pub fn shell_words(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest: str = command.trim_start()
+    while !rest.is_empty() {
+        let single = false
+        let double = false
+        let escaped = false
+        let end = rest.len()
+        let at: u64 = 0
+        while at < rest.len() {
+            let d = std.text.decode_char(rest, at)
+            let c = d.c
+            if escaped {
+                escaped = false
+            } else if !single && c == '\\' {
+                escaped = true
+            } else if single {
+                if c == '\'' { single = false }
+            } else if double {
+                if c == '"' { double = false }
+            } else if c == '\'' {
+                single = true
+            } else if c == '"' {
+                double = true
+            } else if std.text.is_whitespace(c) {
+                end = at
+                break
+            }
+            at += d.len
+        }
+        out.push(rest[..end].clone())
+        rest = rest[end..].trim_start()
+    }
+    out
+}
+
+priv fn sc_is_assignment(word: str) -> bool {
+    let .Some(parts) = sc_split_once(word, "=") else { return false }
+    let name = parts.0
+    if name.is_empty() || sc_is_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || sc_is_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+/// Criteria by id, sorted, the last of a repeated id winning, as a `BTreeMap` collects them.
+priv fn sc_by_id(doc: SpecDoc) -> Vec<Criterion> {
+    let out: Vec<Criterion> = []
+    for c in doc.criteria {
+        let replaced = false
+        for i in 0..out.len() {
+            if out[i].id == c.id {
+                out[i] = c.clone()
+                replaced = true
+            }
+        }
+        if !replaced { out.push(c.clone()) }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn sc_find_criterion(list: Vec<Criterion>, id: str) -> Option<Criterion> {
+    for c in list {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// The criteria `new` adds, removes or rewords against `old`, by id.
+pub fn criteria_diff(old: SpecDoc, new: SpecDoc) -> CriteriaDiff {
+    let before = sc_by_id(old)
+    let after = sc_by_id(new)
+    let diff = CriteriaDiff {}
+    for c in after {
+        match sc_find_criterion(before, c.id) {
+            .None => diff.added.push(c.id.clone())
+            .Some(o) => if o != c { diff.changed.push(c.id.clone()) }
+        }
+    }
+    for c in before {
+        if sc_find_criterion(after, c.id).is_none() { diff.removed.push(c.id.clone()) }
+    }
+    diff
+}
