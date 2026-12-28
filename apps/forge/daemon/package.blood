@@ -4,7 +4,7 @@ Package {
     ffi: Ffi { symbols: ["kill", "getpid", "getuid", "chmod", "ftruncate"] }
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../pkg/proto" } }
-        Dep { name: "forge_term", source: .Path { path: "../pkg/term" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "forge_term", source: .Path { path: "../pkg/term" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler], allow_ffi: true }
         Dep { name: "forge_store", source: .Path { path: "../pkg/store" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "forge_proc", source: .Path { path: "../pkg/proc" }, caps: [.Process, .Env, .Clock, .Fs] }
         Dep { name: "forge_git", source: .Path { path: "../pkg/git" }, caps: [.Process, .Env, .Clock, .Fs] }
