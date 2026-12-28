@@ -1,0 +1,400 @@
+/// What sessions said: a terminal's tail as text, an agent's conversation off its provider's own
+/// transcript, the runs other launches left on disk, and the context envelopes sessions hand
+/// each other. Every transcript read runs on a worker; the reactor clones rows and paths.
+namespace daemon
+
+pub const DEFAULT_TRANSCRIPT_LINES: u32 = 800
+pub const MAX_TRANSCRIPT_LINES: u32 = 4096
+pub const DEFAULT_TRANSCRIPT_BYTES: u32 = 36_000
+pub const MAX_TRANSCRIPT_BYTES: u32 = 96_000
+pub const MAX_CONTEXT_FIELD_BYTES: u64 = 8192
+priv const MAX_REMEMBERED_TRANSCRIPTS: u64 = 256
+
+/// The last discovery pass, reused for `agents.history.CACHE_TTL_NS` over the same directories.
+pub struct ExternalCache {
+    pub scanned_at: Option<u64> = .None
+    pub fingerprint: u64 = 0
+    pub sessions: Vec<proto.ExternalAgentSession> = []
+}
+
+/// What waits for a fresh discovery pass.
+pub enum ExternalNext {
+    Snapshot { reply: Reply, policy: Option<CrossPolicy> }
+    List { reply: Reply, project_id: Option<proto.Id>, policy: Option<CrossPolicy> }
+    Transcript { reply: Reply, session_id: str, provider: str, profile_id: Option<proto.Id>, turns: u32, budget: u64 }
+    Delete { reply: Reply, session_id: str, provider: str, profile_id: Option<proto.Id> }
+    Adopt { reply: Reply, kind: proto.ClientKind, session_id: str, provider: str, profile_id: Option<proto.Id>, title: Option<str>, force: bool }
+}
+
+priv fn ExternalNext.reply(n: ExternalNext) -> Reply {
+    match n {
+        .Snapshot { reply, .. } | .List { reply, .. } | .Transcript { reply, .. } | .Delete { reply, .. } | .Adopt { reply, .. } => reply
+    }
+}
+
+// ---- The terminal's tail
+
+priv fn row_text(row: proto.Row) -> str {
+    let out = std.bytes.Bytes.new()
+    for cell in row.cells { out.push_str(cell.text) }
+    let n = out.len()
+    while n > 0 && out.view_of()[n - 1] == ' ' { n -= 1 }
+    out.truncate(n)
+    out.to_str() ?? ""
+}
+
+/// Decoded cells, so a fold and not a parse: the engine consumed every escape sequence. Both
+/// budgets are clamped before rows are cloned, and the walk back from the newest line bounds
+/// what is built.
+pub fn Core.session_transcript(core: Core, session_id: proto.Id, max_lines: Option<u32>, max_bytes: Option<u32>) -> Result<proto.Response, proto.ProtocolError> {
+    let lines = std.num.min(max_lines ?? DEFAULT_TRANSCRIPT_LINES, MAX_TRANSCRIPT_LINES)
+    let budget = std.num.min(max_bytes ?? DEFAULT_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_BYTES).to_u64()
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    let .Some(tid) = s.terminal_id else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let .Some(t) = core.terminals.get_view(tid) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let snapshot = t.engine.snapshot(lines.to_u64())
+    let rows: Vec<str> = []
+    for r in snapshot.scrollback_tail { rows.push(row_text(r)) }
+    for r in snapshot.visible { rows.push(row_text(r)) }
+    while rows.len() > 0 && rows[rows.len() - 1].is_empty() { rows.truncate(rows.len() - 1) }
+    let kept: u64 = 0
+    let size: u64 = 0
+    let i = rows.len()
+    while i > 0 {
+        let next = size + rows[i - 1].len() + 1
+        if kept > 0 && next > budget { break }
+        size = next
+        kept += 1
+        i -= 1
+    }
+    let start = rows.len() - kept
+    let kept_rows: Vec<str> = []
+    for j in start..rows.len() { kept_rows.push(rows[j].clone()) }
+    let text = std.text.join(kept_rows, "\n")
+    .Ok(.SessionTranscript(proto.SessionTranscript { session_id, text, lines: kept.to_u32(), truncated: kept < rows.len() }))
+}
+
+// ---- An agent's own conversation
+
+/// The provider's config directory as the session's launch got it: its profile's, else the
+/// descriptor's variable in the login-shell environment.
+priv fn Core.session_config_dir(mut core: Core, provider: str, profile_id: Option<proto.Id>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(env) = core.env.clone() else { return .None }
+    if profile_id is .Some(id) {
+        for p in core.agent_profiles() {
+            if p.id == id {
+                if profile_config_dir(p, env) is .Some(dir) { return .Some(dir) }
+            }
+        }
+    }
+    let .Some(d) = core.agents.registry.descriptor(provider) else { return .None }
+    let .Some(spec) = d.config_dir else { return .None }
+    let .Some(var) = spec.vars.get_view(0) else { return .None }
+    non_empty(env.get(var))
+}
+
+pub fn Core.session_conversation(mut core: Core, reply: Reply, session_id: proto.Id, max_turns: Option<u32>, max_bytes: Option<u32>) -> Answer needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    let turns = std.num.min(max_turns ?? agents.history.DEFAULT_CONVERSATION_TURNS, agents.history.MAX_CONVERSATION_TURNS)
+    let budget = std.num.min(max_bytes ?? agents.history.DEFAULT_CONVERSATION_BYTES, agents.history.MAX_CONVERSATION_BYTES)
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Now(.Err(proto.ProtocolError.not_found("session"))) }
+    let unavailable = proto.Response.SessionConversation(proto.SessionConversation.unavailable(session_id))
+    if !(s.kind is .Agent) { return .Now(.Ok(unavailable)) }
+    let .Some(provider) = s.agent_provider_id.clone() else { return .Now(.Ok(unavailable)) }
+    let .Some(ws) = core.workspaces.get_view(s.workspace_id) else { return .Now(.Ok(unavailable)) }
+    let cwd = ws.path.clone()
+    let pid: Option<u32> = match s.terminal_id {
+        .Some(tid) => match core.terminals.get_view(tid) { .Some(t) => .Some(t.child_pid), .None => .None }
+        .None => .None
+    }
+    let config_dir = core.session_config_dir(provider, s.agent_profile_id)
+    let known = core.agents.conversations.lookup(session_id)
+    let op = AgentOp.Conversation { session_id, provider, config_dir, cwd, pid, known, turns, budget }
+    if !core.jobs.submit(Job.Agents { reply: .Some(reply), op }) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+/// A path once resolved outlives its process; a new pid looks again, and until its own
+/// registry entry appears the old transcript still answers.
+pub fn resolve_conversation(provider: str, config_dir: Option<str>, cwd: str, pid: Option<u32>, known: Option<(u32, str)>) -> (Option<(u32, str)>, Option<str>) needs { std.sys.Fs, std.sys.Env } {
+    let known_pid: Option<u32> = match known { .Some(k) => .Some(k.0), .None => .None }
+    if pid is .Some(p) && known_pid != .Some(p) {
+        if agents.history.running_transcript(provider, config_dir, cwd, p) is .Some(path) {
+            return (.Some((p, path.clone())), .Some(path))
+        }
+    }
+    match known { .Some(k) => (.None, .Some(k.1.clone())), .None => (.None, .None) }
+}
+
+pub fn Core.remember_conversation(mut core: Core, session_id: proto.Id, move found: (u32, str)) {
+    if core.agents.conversations.len() >= MAX_REMEMBERED_TRANSCRIPTS && !core.agents.conversations.contains(session_id) {
+        core.agents.conversations = Map.new()
+    }
+    core.agents.conversations.insert(session_id, found)
+}
+
+// ---- Runs other launches left on disk
+
+priv fn Core.external_inputs(mut core: Core) -> (Option<agents.history.Dirs>, Vec<proto.Project>, Vec<proto.Workspace>, Vec<proto.AgentProfile>, u64) needs { std.sys.Fs, std.sys.Env } {
+    let dirs = agents.history.Dirs.from_env()
+    let projects: Vec<proto.Project> = []
+    for p in core.projects.values_view() { projects.push(p.clone()) }
+    let workspaces: Vec<proto.Workspace> = []
+    for w in core.workspaces.values_view() { workspaces.push(w.clone()) }
+    let profiles = core.agent_profiles()
+    let print = agents.history.fingerprint(dirs, projects, workspaces, profiles)
+    (dirs, projects, workspaces, profiles, print)
+}
+
+/// Runs `next` against a discovery pass no older than the TTL over today's directories,
+/// starting one on a worker when there is none.
+pub fn Core.with_external(mut core: Core, move next: ExternalNext) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let (dirs, projects, workspaces, profiles, print) = core.external_inputs()
+    let now = std.sys.Clock.now()
+    let fresh = core.agents.external.fingerprint == print && (if core.agents.external.scanned_at is .Some(at) { now - at < agents.history.CACHE_TTL_NS } else { false })
+    if fresh {
+        return match core.run_external(move next) { .Some(body) => .Now(body), .None => .Later }
+    }
+    core.agents.external_waiters.push(next)
+    if !core.agents.external_scanning {
+        core.agents.external_scanning = true
+        if !core.jobs.submit(Job.Agents { reply: .None, op: .Discover { dirs, projects, workspaces, profiles, fingerprint: print } }) {
+            core.agents.external_scanning = false
+            let waiting = std.mem.take(mut core.agents.external_waiters)
+            let mine = waiting.len() - 1
+            for i in 0..mine { core.respond(waiting[i].reply(), .Err(proto.ProtocolError.internal("the daemon is shutting down")), true) }
+            return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+        }
+    }
+    .Later
+}
+
+pub fn Core.on_discovered(mut core: Core, move sessions: Vec<proto.ExternalAgentSession>, print: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    core.agents.external_scanning = false
+    core.agents.external = ExternalCache { scanned_at: .Some(std.sys.Clock.now()), fingerprint: print, sessions }
+    for n in move std.mem.take(mut core.agents.external_waiters) {
+        let reply = n.reply()
+        if core.run_external(move n) is .Some(body) { core.respond(reply, body, true) }
+    }
+}
+
+/// Drop the cached pass when its contents are known to have moved.
+pub fn Core.invalidate_external(mut core: Core) { core.agents.external.scanned_at = .None }
+
+pub fn Core.find_external(core: Core, session_id: str, provider: str, profile_id: Option<proto.Id>) -> Option<proto.ExternalAgentSession> {
+    for s in core.agents.external.sessions {
+        if s.session_id == session_id && s.provider == provider && s.profile_id == profile_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// An answer now, or none when a worker was handed the reply.
+priv fn Core.run_external(mut core: Core, move next: ExternalNext) -> Option<Result<proto.Response, proto.ProtocolError>> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    match move next {
+        .Snapshot { policy, .. } => .Some(.Ok(core.agents_snapshot(true, policy)))
+        .List { reply, project_id, policy } => {
+            let runs: Vec<proto.ExternalAgentSession> = []
+            for s in core.agents.external.sessions {
+                if project_id is .Some(p) && s.project_id != p { continue }
+                if policy is .Some(cp) && !cross_allows(cp.mode, .Some(cp.account), .Some(s.profile_id), .Read) { continue }
+                runs.push(s.clone())
+            }
+            let profiles = core.agent_profiles()
+            if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .Liveness { runs, profiles } }) {
+                return .Some(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+            }
+            .None
+        }
+        .Transcript { reply, session_id, provider, profile_id, turns, budget } => {
+            let .Some(session) = core.find_external(session_id, provider, profile_id) else { return .Some(.Err(proto.ProtocolError.not_found("session"))) }
+            if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .ExternalTranscript { session, turns, budget } }) {
+                return .Some(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+            }
+            .None
+        }
+        .Delete { reply, session_id, provider, profile_id } => {
+            let .Some(session) = core.find_external(session_id, provider, profile_id) else { return .Some(.Err(proto.ProtocolError.not_found("session"))) }
+            if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .DeleteExternal { session } }) {
+                return .Some(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+            }
+            .None
+        }
+        .Adopt { reply, kind, session_id, provider, profile_id, title, force } => {
+            let .Some(run) = core.find_external(session_id, provider, profile_id) else { return .Some(.Err(proto.ProtocolError.not_found("session"))) }
+            let supports: Option<bool> = match core.agents.registry.descriptor(provider) { .Some(d) => .Some(d.capabilities.supports_resume), .None => .None }
+            match supports {
+                .None => return .Some(.Err(proto.ProtocolError.invalid_request("unknown provider")))
+                .Some(false) => return .Some(.Err(proto.ProtocolError.invalid_request("provider cannot resume a conversation")))
+                .Some(true) => {}
+            }
+            let workspace: Option<proto.Id> = match run.workspace_id {
+                .Some(id) => if core.workspaces.contains(id) { .Some(id) } else { .None }
+                .None => .None
+            }
+            if workspace.is_none() {
+                for w in core.workspaces.values_view() {
+                    if workspace.is_none() && w.project_id == run.project_id && w.kind is .Main { workspace = .Some(w.id) }
+                }
+            }
+            let .Some(workspace_id) = workspace else { return .Some(.Err(proto.ProtocolError.not_found("no checkout for this run's project"))) }
+            let launch = AgentLaunch { workspace_id, provider_id: provider.clone(), profile_id, resume: .Some(run.session_id.clone()), title: .Some(title ?? run.title.clone()) }
+            if force { return core.adopt_now(reply, move launch) }
+            let profiles = core.agent_profiles()
+            if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .AdoptCheck { run, profiles, launch, kind } }) {
+                return .Some(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+            }
+            .None
+        }
+    }
+}
+
+/// Resume a discovered run as an ordinary agent session, in its checkout and account; the
+/// spawn answers `reply`.
+priv fn Core.adopt_now(mut core: Core, reply: Reply, move launch: AgentLaunch) -> Option<Result<proto.Response, proto.ProtocolError>> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    match core.launch_agent(.Some(reply), launch) {
+        .Ok(_) => {
+            core.invalidate_external()
+            .None
+        }
+        .Err(e) => .Some(.Err(e))
+    }
+}
+
+pub fn live_refusal(run: proto.ExternalAgentSession) -> proto.ProtocolError {
+    let details = agents.JsonObject.new()
+    details.str("reason", "live")
+    details.str("session_id", run.session_id)
+    details.str("provider", run.provider)
+    if run.profile_id is .Some(p) { details.str("profile_id", p.text()) } else { details.raw("profile_id", "null") }
+    details.str("transcript", run.transcript_path)
+    proto.ProtocolError.with_details(.PreconditionFailed, "a process still owns this conversation; end it first or pass force", details.encode())
+}
+
+pub fn delete_error(e: agents.history.DeleteError) -> proto.ProtocolError {
+    match e {
+        .Shared => proto.ProtocolError.invalid_request("this run is recorded in a database shared with every other opencode session")
+        other => proto.ProtocolError.internal("could not remove the transcript: ${other.text()}")
+    }
+}
+
+// ---- Context envelopes
+
+/// Trimmed, blank dropped, and cut at a character boundary with an ellipsis past the budget.
+pub fn clamp_field(value: Option<str>) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    let raw = v.trim()
+    if raw.is_empty() { return .None }
+    if raw.len() <= MAX_CONTEXT_FIELD_BYTES { return .Some(raw) }
+    let end = raw.floor_char_boundary(MAX_CONTEXT_FIELD_BYTES)
+    let out: str = raw[..end].clone()
+    out.push("…")
+    .Some(out)
+}
+
+pub fn format_delivery(envelope: proto.ContextEnvelope, source_label: str, transcript: Option<str>) -> str {
+    let out: str = "--- forge context ---\n"
+    let from = match envelope.source_session_id { .Some(id) => id.text(), .None => "human" }
+    out.push("From session $from ($source_label)\n")
+    if envelope.summary is .Some(s) { out.push("Summary: $s\n") }
+    if envelope.instructions is .Some(i) { out.push("Instructions:\n$i\n") }
+    if transcript is .Some(text) && !text.trim().is_empty() {
+        out.push("\nCited transcript:\n```\n")
+        out.push(text)
+        if !text.ends_with("\n") { out.push("\n") }
+        out.push("```\n")
+    }
+    out.push("--- end forge context ---\n")
+    out
+}
+
+pub fn encode_context_paste(body: str, source_label: str, modes: proto.TermModes) -> Vec<u8> {
+    let bytes = std.bytes.of_str("Forge context from $source_label: ")
+    for b in term.paste(body, modes) { bytes.push(b) }
+    bytes
+}
+
+pub fn Core.create_context_envelope(mut core: Core, envelope: proto.ContextEnvelope) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs } {
+    let .Some(source) = envelope.source_session_id else { return .Err(proto.ProtocolError.invalid_request("a stored handoff needs a source session")) }
+    if !core.sessions.contains(source) { return .Err(proto.ProtocolError.not_found("source session")) }
+    if envelope.target_session_id is .Some(target) {
+        if !core.sessions.contains(target) { return .Err(proto.ProtocolError.not_found("target session")) }
+    }
+    if (try core.db.insert_envelope(envelope)) is .Err(e) { return .Err(db_err(e)) }
+    .Ok(.Ack)
+}
+
+pub fn Core.list_context_envelopes(mut core: Core, session_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs } {
+    if !core.sessions.contains(session_id) { return .Err(proto.ProtocolError.not_found("session")) }
+    match (try core.db.envelopes_for_session(session_id)) {
+        .Ok(list) => .Ok(.ContextEnvelopes(list))
+        .Err(e) => .Err(db_err(e))
+    }
+}
+
+/// Persist an envelope and paste it into a live target, or spawn a child that starts with it.
+pub fn Core.send_context(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes } = move request else {
+        return .Now(.Err(proto.ProtocolError.internal("not a context request")))
+    }
+    if target_session_id.is_none() && spawn.is_none() { return .Now(.Err(proto.ProtocolError.invalid_request("SendContext needs target_session_id or spawn"))) }
+    if target_session_id.is_some() && spawn.is_some() { return .Now(.Err(proto.ProtocolError.invalid_request("SendContext takes target_session_id or spawn, not both"))) }
+    let summary = clamp_field(summary)
+    let instructions = clamp_field(instructions)
+    if summary.is_none() && instructions.is_none() && !include_transcript {
+        return .Now(.Err(proto.ProtocolError.invalid_request("SendContext needs summary, instructions, or include_transcript")))
+    }
+    let .Some(source) = core.sessions.get_view(source_session_id) else { return .Now(.Err(proto.ProtocolError.not_found("source session"))) }
+    let label = source.title.resolve("session")
+    let transcript: Option<str> = .None
+    if include_transcript {
+        match core.session_transcript(source_session_id, .None, max_transcript_bytes) {
+            .Ok(.SessionTranscript(t)) => if !t.text.trim().is_empty() { transcript = .Some(t.text.clone()) }
+            .Ok(_) => {}
+            .Err(e) => return .Now(.Err(e))
+        }
+    }
+    let artifacts: Vec<proto.ContextArtifactRef> = []
+    if transcript is .Some(text) { artifacts.push(proto.ContextArtifactRef { kind: .TerminalExcerpt, value: text.clone() }) }
+    let envelope = proto.ContextEnvelope { id: new_id(), source_session_id: .Some(source_session_id), target_session_id, summary, instructions, artifacts, git_context: .None, created_at: proto.Timestamp.now() }
+    let paste = format_delivery(envelope, label, transcript)
+    if move spawn is .Some(sp) {
+        let child: Result<proto.Id, proto.ProtocolError> = match sp.kind {
+            .Agent => {
+                if !core.agents_ready() {
+                    let deferred = proto.Request.SendContext { source_session_id, target_session_id: .None, spawn: .Some(sp), summary: envelope.summary.clone(), instructions: envelope.instructions.clone(), include_transcript, max_transcript_bytes }
+                    core.defer_until_agents_ready(Deferred { reply, kind, request: deferred })
+                    return .Later
+                }
+                core.agent_child(.Some(reply), source_session_id, sp.provider_id, sp.profile_id, sp.role, sp.workspace_policy, .Some(paste))
+            }
+            other => return .Now(.Err(proto.ProtocolError.invalid_request("SendContext can spawn an agent child, not a ${other.name()} session")))
+        }
+        let child_id = match child { .Ok(id) => id, .Err(e) => return .Now(.Err(e)) }
+        envelope.target_session_id = .Some(child_id)
+        if (try core.db.insert_envelope(envelope)) is .Err(e) { core.log.warn("could not record a context handoff: ${e.text()}") }
+        return .Later
+    }
+    let .Some(target_id) = target_session_id else { return .Now(.Err(proto.ProtocolError.invalid_request("SendContext needs target_session_id or spawn"))) }
+    if target_id == source_session_id { return .Now(.Err(proto.ProtocolError.invalid_request("cannot send context to the same session"))) }
+    let .Some(target) = core.sessions.get_view(target_id) else { return .Now(.Err(proto.ProtocolError.not_found("target session"))) }
+    let terminal = target.terminal_id
+    if (try core.db.insert_envelope(envelope)) is .Err(e) { return .Now(.Err(db_err(e))) }
+    if terminal is .Some(tid) {
+        let modes = match core.terminals.get_view(tid) { .Some(t) => t.engine.modes(), .None => proto.TermModes {} }
+        let _ = core.write_pty(tid, encode_context_paste(paste, label, modes))
+    }
+    .Now(.Ok(.Ack))
+}
+
+pub fn Core.external_transcript(mut core: Core, reply: Reply, session_id: str, provider: str, profile_id: Option<proto.Id>, max_turns: Option<u32>, max_bytes: Option<u32>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let turns = std.num.min(max_turns ?? agents.history.DEFAULT_EXTERNAL_TURNS, agents.history.MAX_EXTERNAL_TURNS)
+    let budget = std.num.min(max_bytes ?? DEFAULT_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_BYTES).to_u64()
+    core.with_external(.Transcript { reply, session_id: session_id.clone(), provider: provider.clone(), profile_id, turns, budget })
+}
+
+pub fn Core.adopt_external(mut core: Core, reply: Reply, kind: proto.ClientKind, session_id: str, provider: str, profile_id: Option<proto.Id>, title: Option<str>, force: bool) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request: proto.Request.AdoptExternalSession { session_id: session_id.clone(), provider: provider.clone(), profile_id, title: title.clone(), force } })
+        return .Later
+    }
+    core.with_external(.Adopt { reply, kind, session_id: session_id.clone(), provider: provider.clone(), profile_id, title: title.clone(), force })
+}

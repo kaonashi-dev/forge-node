@@ -125,6 +125,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
         core.teardown()
         return 1
     }
+    core.agents_startup()
     if root_notice is .Some(n) { core.notice(.Warning, n) }
     core.start_pull_request_sweeper()
     core.schedule_log_rotation()
@@ -319,6 +320,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .EditorDiagnostics { session_id, request_id, items } => core.on_editor_diagnostics(session_id, request_id, move items)
         .TaskPrepared { token, launch } => core.on_task_prepared(token, move launch)
         .PortProbed { session_id, terminal_id, port, answered } => core.on_port_probed(session_id, terminal_id, port, answered)
+        .Agents { reply, out } => core.finish_agents(reply, move out)
     }
 }
 
@@ -342,6 +344,7 @@ pub fn Core.on_env_captured(mut core: Core, move env: proto.ResolvedEnvironment,
             .Later => {}
         }
     }
+    core.agents_on_env()
 }
 
 pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
@@ -360,6 +363,8 @@ pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.P
             .RotateLog => core.rotate_log()
             .EditorDue { session_id } => core.editor_due(session_id)
             .ActionWake => {}
+            .PromptSubmit { terminal_id } => core.submit_prompt(terminal_id)
+            .UsageSweep => core.on_usage_timer()
         }
     }
 }

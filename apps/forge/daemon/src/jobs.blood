@@ -44,6 +44,7 @@ pub linear enum Job {
     SuggestActions { reply: Reply, workspace_id: proto.Id, root: str, saved: Vec<proto.ProjectAction> }
     PrepareTask { token: u64, action: proto.ProjectAction, root: str, reserved: Vec<u16>, prior: Option<u16> }
     ProbePort { session_id: proto.Id, terminal_id: proto.Id, port: u16 }
+    Agents { reply: Option<Reply>, op: AgentOp }
 }
 
 @derive(Eq, Show)
@@ -80,6 +81,7 @@ pub linear enum Done {
     EditorDiagnostics { session_id: proto.Id, request_id: u64, items: Option<Vec<editor_wire.WireDiagnostic>> }
     TaskPrepared { token: u64, launch: Result<TaskLaunch, proto.ProtocolError> }
     PortProbed { session_id: proto.Id, terminal_id: proto.Id, port: u16, answered: bool }
+    Agents { reply: Option<Reply>, out: AgentOut }
 }
 
 pub linear struct Jobs {
@@ -98,7 +100,7 @@ pub linear struct Jobs {
 
 /// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
 /// startup, through `std.sys.Env.Fixed`: the live service is not shareable across threads.
-pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } fails { std.sys.IoError } {
+pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
     let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
     let pty: std.sync.Channel<PtyEvent> = std.sync.Channel.new(PTY_QUEUE)
     let pty_hold = pty.sink()
@@ -138,7 +140,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
     jobs
 }
 
-priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log, move reaped: std.sync.Sink<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net } {
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log, move reaped: std.sync.Sink<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
@@ -171,7 +173,7 @@ pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, st
 }
 
 /// `reaped` takes the pids of children a capture disowned.
-pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net } {
+pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     match move job {
         .CaptureEnv { shell, term, terminfo_dir } => {
             let env = capture_environment(shell, reaped)
@@ -266,6 +268,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
         .SuggestActions { reply, workspace_id, root, saved } => .Answered { reply, body: .Ok(suggest_actions_in(workspace_id, root, saved)), workspace_id, changed: [] }
         .PrepareTask { token, action, root, reserved, prior } => .TaskPrepared { token, launch: prepare_launch(action, root, reserved, prior) }
         .ProbePort { session_id, terminal_id, port } => .PortProbed { session_id, terminal_id, port, answered: port_answers(port) }
+        .Agents { reply, op } => .Agents { reply, out: run_agent_op(move op, reaped) }
     }
 }
 
@@ -300,7 +303,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
             let _ = child.close()
         }
         .Discard { child } => { let _ = child.kill_and_close() }
-        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
+        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } | .Agents { .. } => {}
         .Git(_) => {}
         .Worktree(_) => {}
         .EditorOpen { .. } | .EditorSave { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRename { .. } | .LaneFiles { .. } => {}
@@ -315,7 +318,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
             .Ok(c) => { let _ = c.kill_and_close() }
             .Err(_) => {}
         }
-        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
+        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } | .Agents { .. } => {}
         .Git(_) => {}
         .Worktree(_) => {}
         .EditorOpened { .. } | .EditorSaved { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRenamed { .. } | .LaneAnswered { .. } => {}

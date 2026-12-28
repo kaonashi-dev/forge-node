@@ -208,15 +208,6 @@ pub fn draft_commit_message(path: str, context: proto.ChangeContext, drafter: Dr
     }
 }
 
-pub fn describe_detection(status: proto.DetectionStatus) -> str {
-    match status {
-        .NotFound => "no candidate binary was found on PATH"
-        .Rejected { candidate, reason } => "candidate `$candidate` failed its version probe: $reason"
-        .ProbeTimeout => "the version probe timed out"
-        .Installed { .. } => "detection did not confirm an executable"
-    }
-}
-
 // ---- Reactor side
 
 pub fn Core.finish_git(mut core: Core, move done: GitDone) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
