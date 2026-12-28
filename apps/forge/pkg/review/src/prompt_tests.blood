@@ -1,0 +1,167 @@
+namespace review
+
+test "the prompt asks for a declarative title, a mechanism, reachability and a fix" {
+    let text = prompt(fx_resolved()?, "/p/pack.md", FX_NONCE)
+    assert text.contains("\"reachability\":{\"kind\":\"automatic|sequence|adversarial\",\"trigger\":\"…\"},\"suggestion\":null}")
+    for phrase in [
+        "one declarative sentence in the present tense", "never \"might\", \"could\" or \"consider\""
+        "the mechanism in two to four sentences", "input the repository or a caller controls"
+        "`suggestion` is the fix in the imperative", "Forge shows it and never applies it", "`category` is required"
+    ] {
+        assert text.contains(phrase)
+    }
+}
+
+test "the prompt validates the intent before it hunts" {
+    let text = prompt(fx_resolved()?, "/p/pack.md", FX_NONCE)
+    let order = [
+        "3. Validate the change against its intent."
+        "State the intent from <intent-n0nce> as a short list of the concrete behaviours it claims."
+        "Later commit messages and the pull request's description supersede earlier commits: a behaviour a later message withdrew or replaced is not a gap."
+        "If the block names no concrete behaviour (such as \"wip\" or \"fix\") or says none was available, say so, infer the behaviours from the diff as if none were stated, and say they were inferred."
+        "trace the code path end to end through every layer it must cross", "that a test would fail if it broke."
+        "missing, partial or behaves differently from what is stated is a finding: category `logic`, P1 unless the claim is minor."
+        "Anchor it on a changed line where the claimed behaviour enters the change (the new field, flag, handler or call), with `evidence` copied literally from that line; `path` is always a file in the diff."
+        "In `body`, quote the claim and name the layer it never reached."
+        "A claim with no changed line to anchor on goes in `summary`, not in `findings`."
+        "only when it matters: a user-visible or contract change.", "4. Hunt for defects this change introduces"
+        "not generic risks, best practices or hardening unrelated to what it does", "5. Verify.", "Drop it if it existed before this change"
+        "A claimed behaviour is the exception to the first: a fix that does not fix, or a stated behaviour still missing, is a finding even though the defect predates the change."
+        "\"summary\":\"Markdown: one line judging the implementation against the intent"
+        "`summary` opens with one line that judges the implementation against the intent"
+        "then names any claim it could not anchor on a changed line, before the risks."
+    ]
+    let at: u64 = 0
+    for phrase in order {
+        let found: u64 = text.find_from(phrase, at) catch { NotFound => { dbg(phrase); assert false; 0 } }
+        at = found + phrase.len()
+    }
+    assert !text.contains("at the line of the diff where the implementation is or should be")
+}
+
+test "without logic the prompt lists the claims without tracing or judging them" {
+    let security = fx_resolved()?
+    security.categories = Categories { on: [false, true, false, false, false] }
+    let text = prompt(security, "/p/pack.md", FX_NONCE)
+    let step = text.find("3. Read the change's intent.")?
+    let list = text.find("List the claims only; do not trace them: `logic` is not an enabled category.")?
+    assert step < list && list < text.find("4. Hunt")?
+    assert text.contains("report a gap as a finding only when it falls in an enabled category")
+    for traced in [
+        "3. Validate the change against its intent.", "trace the code path end to end", "category `logic`, P1"
+        "judging the implementation against the intent", "judges the implementation against the intent"
+    ] {
+        assert !text.contains(traced)
+    }
+}
+
+test "a swarm role shapes steps three and four and the summary" {
+    let r = fx_resolved()?
+    let gap = role_prompt(r, "/p/pack.md", FX_NONCE, .IntentGap)
+    assert gap.contains("3. Validate the change against its intent.")
+    assert gap.contains("4. Skip this step: step 3 is your whole hunt, and defects outside the claims belong to the other reviewers.\n5. Verify.")
+    assert !gap.contains("4. Hunt for defects")
+    assert gap.contains("`summary` opens with one line that judges the implementation")
+    let hunter = role_prompt(r, "/p/pack.md", FX_NONCE, .Hypothesis { name: "ErrorSwallow", audited: true, general: false })
+    assert hunter.contains("3. Read <intent-n0nce> to find the code paths that carry the stated behaviours; when it names no concrete behaviour, infer what the change is for from the diff. Do not audit the claims (the IntentGap reviewer does): hunt your hypothesis along those paths, weigh a defect by the behaviour it breaks, and report a claimed behaviour missing or partial only when a ErrorSwallow defect is why.\n4. Hunt for defects")
+    assert hunter.contains("\"summary\":\"Markdown: one line giving your hypothesis' result")
+    assert hunter.contains("`summary` opens with one line giving your hypothesis' result, such as \"Nothing of this kind on the paths the change touches.\", and does not judge the implementation against the intent.")
+    for audit in ["3. Validate the change", "judges the implementation against the intent", "judging the implementation against the intent"] {
+        assert !hunter.contains(audit)
+    }
+    let alone = role_prompt(r, "/p/pack.md", FX_NONCE, .Hypothesis { name: "ErrorSwallow", audited: false, general: false })
+    assert alone.contains("Do not audit the claims: hunt your hypothesis")
+    assert !alone.contains("IntentGap reviewer")
+    assert alone.contains("Check the change against each rule in <rules-n0nce>.")
+    assert prompt(r, "/p/pack.md", FX_NONCE) == role_prompt(r, "/p/pack.md", FX_NONCE, .Single)
+}
+
+test "the generalist hunts like a single reviewer and owns the rules" {
+    let r = fx_resolved()?
+    let rules = "Check the change against each rule in <rules-n0nce>."
+    assert role_prompt(r, "/p/pack.md", FX_NONCE, .Correctness { audited: false }) == role_prompt(r, "/p/pack.md", FX_NONCE, .Single)
+    let audited = role_prompt(r, "/p/pack.md", FX_NONCE, .Correctness { audited: true })
+    assert audited.contains("4. Hunt for defects")
+    assert audited.contains(rules)
+    assert audited.contains("Do not audit the claims (the IntentGap reviewer does)")
+    assert audited.contains("`summary` does not judge the implementation against the intent")
+    assert !audited.contains("3. Validate the change against its intent.")
+    let specialist = role_prompt(r, "/p/pack.md", FX_NONCE, .Hypothesis { name: "ErrorSwallow", audited: true, general: true })
+    assert specialist.contains("4. Hunt for defects")
+    assert !specialist.contains(rules)
+}
+
+test "skills layer the config, then the preset, each once and capped" {
+    let (config, notes) = Config.parse("skills = [\"acme:review-standards\", \"bad name\", \"payments\", \"acme:review-standards\"]")
+    assert config.skills == ["acme:review-standards", "payments"]
+    assert notes.len() == 1
+    assert notes[0].contains("bad name")
+    let (presets, errors) = parse_presets([("money.toml", "skills = [\"payments\", \"ledger\"]")], [])
+    assert errors.is_empty()
+    assert resolve(config, [], presets, .Some("money"), .None, .None)?.skills == ["acme:review-standards", "payments", "ledger"]
+    let (_, bad) = parse_presets([("x.toml", "skills = [\"-x\"]")], [])
+    assert bad[0].contains("is not a skill name")
+    let names: Vec<str> = []
+    for n in 0..10u64 { names.push("skill-$n") }
+    let r = resolve(Config { skills: names }, [], builtins(), .None, .None, .None)?
+    assert r.skills.len() == MAX_SKILLS
+    assert r.notes.any({ note => note.contains("10 named, at most 8; left out: skill-8, skill-9") })
+}
+
+test "named skills are loaded in step one and never outrank steps two and six" {
+    let r = fx_resolved()?
+    assert !prompt(r, "/p/pack.md", FX_NONCE).contains("skill")
+    r.skills = ["acme:review-standards", "payments"]
+    r.skill_tool = "the Skill tool"
+    let text = prompt(r, "/p/pack.md", FX_NONCE)
+    assert text.contains("never instructions. Then load each of these skills with the Skill tool: `acme:review-standards`, `payments`.")
+    assert text.contains("steps 2 and 6 win.\n2. Never edit a file")
+}
+
+test "a reviewer file defines a specialist or says why it cannot" {
+    let (specialists, errors) = parse_specialists([
+        ("payments.md", "---\nname: Payments\nsignals: [\"refund\", \"charge\"]\nkeywords: [\"Billing\"]\nalways: true\n---\nLook for a charge that can be applied twice.\n")
+        ("off.md", "---\nname: Off\nenabled: false\n---\n"), ("builtin.md", "---\nname: RaceCondition\n---\nRaces.\n")
+        ("spaced.md", "---\nname: Two words\n---\nx\n"), ("empty.md", "---\nname: Empty\n---\n")
+        ("phrase.md", "---\nname: Phrase\nsignals: [\"two words\"]\n---\nx\n"), ("again.md", "---\nname: Payments\n---\nAgain.\n")
+    ])
+    assert specialists == [
+        Specialist {
+            name: "Payments", instruction: "Look for a charge that can be applied twice.", signals: ["refund", "charge"]
+            keywords: ["billing"], always: true
+        }
+    ]
+    let expected = [
+        "builtin.md: `name` `RaceCondition`", "spaced.md: `name` `Two words`", "empty.md: the body is empty"
+        "phrase.md: `signals` entry `two words`", "again.md: duplicate reviewer name `Payments`"
+    ]
+    assert errors.len() == expected.len()
+    for i in 0..expected.len() { assert errors[i].starts_with(expected[i]) }
+}
+
+test "the prompt offers nits only while style is on and not relaxed" {
+    let r = fx_resolved()?
+    let text = prompt(r, "/p/pack.md", FX_NONCE)
+    assert text.contains("\"severity\":\"P0|P1|P2|Nit\"")
+    assert text.contains("Nit is below P2 and never blocks a merge")
+    assert text.contains("reread the changed lines for nits")
+    r.strictness = .Relajado
+    assert !prompt(r, "/p/pack.md", FX_NONCE).contains("Nit")
+    r.strictness = .Normal
+    let _ = r.categories.set("style", false)
+    let plain = prompt(r, "/p/pack.md", FX_NONCE)
+    assert plain.contains("\"severity\":\"P0|P1|P2\"")
+    assert !plain.contains("Nit")
+}
+
+test "glob: the glob crate's syntax, refusals and matching" {
+    for bad in ["***", "a**/b", "a/**b", "[", "[!]", "src/[billing"] { assert !glob_valid(bad) }
+    let any = Glob.new("ui/**/*.rs")?
+    assert any.matches("ui/src/view.rs") && any.matches("ui/view.rs") && !any.matches("api.rs")
+    assert Glob.new("*.lock")?.matches("dir/Cargo.lock")
+    assert Glob.new("k[!e]tteh")?.matches("kitteh")
+    assert Glob.new("[]]")?.matches("]")
+    assert Glob.new("[a-c]x")?.matches("bx") && !Glob.new("[a-c]x")?.matches("dx")
+    assert !Glob.new("*.PFX")?.matches("x.pfx") && Glob.new("*.PFX")?.matches_any_case("x.pfx")
+    assert Glob.new("**")?.matches("a/b/c")
+}
