@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/domain",
     "crates/protocol",
-    "crates/terminal-input",
     "crates/terminal-core",
     "crates/agents",
     "crates/review",
@@ -40,7 +39,6 @@ repository = "https://github.com/kaonashi-dev/forge-node"
 # Internal crates
 domain = { path = "crates/domain" }
 protocol = { path = "crates/protocol" }
-terminal-input = { path = "crates/terminal-input" }
 terminal-core = { path = "crates/terminal-core" }
 agents = { path = "crates/agents" }
 review = { path = "crates/review" }

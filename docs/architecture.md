@@ -50,8 +50,7 @@ domain           shared model: ids, project, workspace, session (+state machine)
 protocol         ClientMessage/DaemonMessage, framing, handshake, requests,
                  responses, events, errors — transport-agnostic
 terminal-core    PtyBackend/PtyHandle (portable-pty), TerminalEngine trait,
-                 AlacrittyEngine, DeltaBuilder
-terminal-input   pure key/mouse/paste mapping shared without PTY/VT dependencies
+                 AlacrittyEngine, DeltaBuilder, bracketed-paste encoding
 editor-control   independent daemon–editor control framing and messages
 editor-conformance
                  black-box tests of a built forge-editor (feature `binary`)
@@ -105,7 +104,7 @@ Dependency direction is one-way and enforced by `Cargo.toml`:
 `daemon → {agents, client, editor-control, fs-service, git-service, languages,
 review, review-hypotheses, codebase-graph, diagram-gen, knowledge-base, runtime-sandbox,
 syntax-index, external-index, lsp-client, persistence, protocol,
-terminal-core, terminal-input, domain}`, `fs-service → {git-service, languages}`,
+terminal-core, domain}`, `fs-service → {git-service, languages}`,
 `codebase-graph → domain`, `diagram-gen → {codebase-graph, domain}`,
 `review-hypotheses → {review, domain}`, `knowledge-base → domain` (and `serde_json`),
 `runtime-sandbox` → none of ours (`nix`, `toml`),

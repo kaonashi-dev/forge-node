@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -641,31 +641,6 @@ impl Client {
         }
     }
 
-    /// Read uncommitted changes, a patch per file.
-    ///
-    /// Local and synchronous: git runs on the daemon, so this blocks like
-    /// every other `request` and belongs on the runtime thread, never on the
-    /// render one.
-    ///
-    /// # Errors
-    /// [`ClientError`] when the daemon refuses the read or answers with
-    /// something else.
-    pub fn workspace_diff(
-        &self,
-        workspace_id: domain::WorkspaceId,
-        context_lines: Option<u32>,
-    ) -> Result<domain::WorkspaceDiff, ClientError> {
-        match self.request(Request::GetWorkspaceDiff {
-            workspace_id,
-            context_lines,
-        })? {
-            Response::WorkspaceDiff(diff) => Ok(diff),
-            _ => Err(ClientError::UnexpectedResponse {
-                expected: "WorkspaceDiff",
-            }),
-        }
-    }
-
     /// Changes since the session's baseline.
     ///
     /// # Errors
@@ -957,28 +932,6 @@ impl Client {
         })
     }
 
-    /// The checkout's branch against the branch a pull request would target.
-    ///
-    /// # Errors
-    /// [`ClientError`] on a transport failure or a refusal from the daemon.
-    pub fn branch_compare(
-        &self,
-        workspace_id: domain::WorkspaceId,
-        base: Option<String>,
-        context_lines: Option<u32>,
-    ) -> Result<domain::BranchCompare, ClientError> {
-        match self.request(Request::GetBranchCompare {
-            workspace_id,
-            base,
-            context_lines,
-        })? {
-            Response::BranchCompare(compare) => Ok(*compare),
-            _ => Err(ClientError::UnexpectedResponse {
-                expected: "BranchCompare",
-            }),
-        }
-    }
-
     /// The tail of a session's terminal as plain text, for a handoff.
     ///
     /// # Errors
@@ -1023,36 +976,6 @@ impl Client {
         }
     }
 
-    /// A discovered agent run's conversation as plain text, for a handoff.
-    ///
-    /// The on-disk counterpart of [`Client::session_transcript`]: the run has
-    /// no PTY, so the daemon reads its transcript file instead of the VT
-    /// engine. Named by identity, never by path.
-    ///
-    /// # Errors
-    /// [`ClientError`] on a transport failure or a refusal from the daemon.
-    pub fn external_transcript(
-        &self,
-        session_id: String,
-        provider: String,
-        profile_id: Option<domain::AgentProfileId>,
-        max_turns: Option<u32>,
-        max_bytes: Option<u32>,
-    ) -> Result<domain::ExternalTranscript, ClientError> {
-        match self.request(Request::GetExternalTranscript {
-            session_id,
-            provider,
-            profile_id,
-            max_turns,
-            max_bytes,
-        })? {
-            Response::ExternalTranscript(transcript) => Ok(transcript),
-            _ => Err(ClientError::UnexpectedResponse {
-                expected: "ExternalTranscript",
-            }),
-        }
-    }
-
     /// Remove a discovered agent run's transcript from disk.
     ///
     /// History reaches a client only through the snapshot, so a caller
@@ -1078,9 +1001,6 @@ impl Client {
     }
 
     /// Read stopped rebase/merge/cherry-pick state.
-    ///
-    /// Local and synchronous like [`Client::workspace_diff`]: belongs on the
-    /// runtime thread, never the render one.
     ///
     /// # Errors
     /// [`ClientError`] when the daemon refuses the read or answers with
@@ -1329,11 +1249,8 @@ impl Client {
         }
     }
 
-    ///
-    /// Local and synchronous like [`Client::workspace_diff`]: the daemon reads
-    /// the transcript stores on disk, so this blocks like every other `request`
-    /// and belongs on the runtime thread, never on the render one. `window_days`
-    /// of `None` takes the daemon's default horizon.
+    /// Read token usage over the last `window_days` (`None`: the daemon's
+    /// default horizon); the daemon scans transcript stores on disk to answer.
     ///
     /// # Errors
     /// [`ClientError`] when the daemon refuses the read or answers with
@@ -1440,21 +1357,6 @@ impl Client {
         self.expect_ack(Request::RefreshPullRequests { force, project_id })
     }
 
-    /// Start reading what a merge message is drafted from; the answer arrives
-    /// as `DaemonEvent::PullRequestMergeContextRead`.
-    pub fn get_pull_request_merge_context(
-        &self,
-        host: String,
-        repository: String,
-        number: u32,
-    ) -> Result<(), ClientError> {
-        self.expect_ack(Request::GetPullRequestMergeContext {
-            host,
-            repository,
-            number,
-        })
-    }
-
     /// Start merging a pull request on its host; the outcome arrives as
     /// `DaemonEvent::PullRequestMerged`. Refused with `Conflict` while a merge
     /// of the same pull request runs.
@@ -1462,29 +1364,6 @@ impl Client {
         clippy::too_many_arguments,
         reason = "the wire request's fields, passed through"
     )]
-    pub fn merge_pull_request(
-        &self,
-        host: String,
-        repository: String,
-        number: u32,
-        method: domain::MergeMethod,
-        subject: String,
-        body: String,
-        head_oid: String,
-        delete_branch: bool,
-    ) -> Result<(), ClientError> {
-        self.expect_ack(Request::MergePullRequest {
-            host,
-            repository,
-            number,
-            method,
-            subject,
-            body,
-            head_oid,
-            delete_branch,
-        })
-    }
-
     /// Start reading one pull request; the answer arrives as
     /// `DaemonEvent::PullRequestFetched`.
     pub fn fetch_pull_request(
@@ -1554,23 +1433,6 @@ impl Client {
             title: title.to_owned(),
             body: body.to_owned(),
             base,
-        })
-    }
-
-    /// Start commit + push + open PR; outcome arrives as `PullRequestOpened`.
-    pub fn commit_and_open_pull_request(
-        &self,
-        workspace_id: WorkspaceId,
-        commit: domain::CommitPlan,
-        title: &str,
-        body: &str,
-    ) -> Result<(), ClientError> {
-        self.expect_ack(Request::CommitAndOpenPullRequest {
-            workspace_id,
-            commit,
-            title: title.to_owned(),
-            body: body.to_owned(),
-            base: None,
         })
     }
 
@@ -1763,18 +1625,6 @@ impl Client {
             path: path.to_owned(),
             line,
             read_only,
-            autosave,
-        })
-    }
-
-    /// Turn saving-on-a-pause on or off for a live editor session.
-    pub fn set_editor_autosave(
-        &self,
-        session_id: SessionId,
-        autosave: bool,
-    ) -> Result<(), ClientError> {
-        self.expect_ack(Request::SetEditorAutosave {
-            session_id,
             autosave,
         })
     }
@@ -2228,42 +2078,6 @@ impl Client {
         self.expect_ack(Request::RenameSession { session_id, title })
     }
 
-    ///
-    /// The daemon re-probes rather than serving a cache, so this is a request
-    /// the UI makes deliberately — on connect and on demand — not per frame.
-    pub fn list_provider_usage(&self) -> Result<Vec<domain::ProviderUsage>, ClientError> {
-        match self.request(Request::ListProviderUsage)? {
-            Response::ProviderUsage(usage) => Ok(usage),
-            _ => Err(ClientError::UnexpectedResponse {
-                expected: "ProviderUsage",
-            }),
-        }
-    }
-
-    /// `None` refreshes every provider.
-    pub fn refresh_detection(
-        &self,
-        provider_id: Option<AgentProviderId>,
-    ) -> Result<(), ClientError> {
-        // The daemon acks and broadcasts `AgentDetectionChanged`, so the
-        // caller learns the results from the event stream like any other
-        // change rather than from this return value.
-        self.expect_ack(Request::RefreshAgentDetection { provider_id })
-    }
-
-    /// Pin the executable used for a provider, or clear the override with
-    /// `None` (`Request::SetProviderExecutable`).
-    pub fn set_provider_executable(
-        &self,
-        provider_id: &AgentProviderId,
-        path: Option<PathBuf>,
-    ) -> Result<(), ClientError> {
-        self.expect_ack(Request::SetProviderExecutable {
-            provider_id: provider_id.clone(),
-            path,
-        })
-    }
-
     pub fn set_app_state(&self, key: &str, value: &str) -> Result<(), ClientError> {
         self.expect_ack(Request::SetAppState {
             key: key.to_string(),
@@ -2495,6 +2309,7 @@ mod tests {
     use domain::{ProjectGroupId, ProjectId, TerminalId, Timestamp};
     use protocol::{ErrorCode, HelloAck, HelloReject};
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -2767,52 +2582,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_requests_carry_the_head_they_were_drafted_against() {
-        let sock = socket_path();
-        let listener = UnixListener::bind(&sock.path).unwrap();
-        let server = scripted_server(listener, vec![Ok(Response::Ack), Ok(Response::Ack)]);
-
-        let client = Client::connect(&sock.path, "0.1.0").unwrap();
-        client
-            .get_pull_request_merge_context("github.com".into(), "acme/widgets".into(), 7)
-            .unwrap();
-        client
-            .merge_pull_request(
-                "github.com".into(),
-                "acme/widgets".into(),
-                7,
-                domain::MergeMethod::Squash,
-                "Ship (#7)".into(),
-                String::new(),
-                "a".repeat(40),
-                true,
-            )
-            .unwrap();
-        drop(client);
-
-        assert_eq!(
-            server.join().unwrap(),
-            vec![
-                Request::GetPullRequestMergeContext {
-                    host: "github.com".into(),
-                    repository: "acme/widgets".into(),
-                    number: 7,
-                },
-                Request::MergePullRequest {
-                    host: "github.com".into(),
-                    repository: "acme/widgets".into(),
-                    number: 7,
-                    method: domain::MergeMethod::Squash,
-                    subject: "Ship (#7)".into(),
-                    body: String::new(),
-                    head_oid: "a".repeat(40),
-                    delete_branch: true,
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn project_group_creation_requests_round_trip() {
         let sock = socket_path();
         let listener = UnixListener::bind(&sock.path).unwrap();
@@ -2968,50 +2737,6 @@ mod tests {
                 autosave: false,
             }]
         );
-    }
-
-    #[test]
-    fn set_provider_executable_pins_and_clears_the_override() {
-        let sock = socket_path();
-        let listener = UnixListener::bind(&sock.path).unwrap();
-        let server = scripted_server(listener, vec![Ok(Response::Ack), Ok(Response::Ack)]);
-
-        let provider_id = AgentProviderId::new("claude");
-        let client = Client::connect(&sock.path, "0.1.0").unwrap();
-        client
-            .set_provider_executable(&provider_id, Some(PathBuf::from("/opt/bin/claude")))
-            .unwrap();
-        client.set_provider_executable(&provider_id, None).unwrap();
-        drop(client);
-
-        assert_eq!(
-            server.join().unwrap(),
-            vec![
-                Request::SetProviderExecutable {
-                    provider_id: provider_id.clone(),
-                    path: Some(PathBuf::from("/opt/bin/claude")),
-                },
-                Request::SetProviderExecutable {
-                    provider_id,
-                    path: None,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn set_provider_executable_rejects_a_non_ack_response() {
-        let sock = socket_path();
-        let listener = UnixListener::bind(&sock.path).unwrap();
-        let server = scripted_server(listener, vec![Ok(Response::AppState { value: None })]);
-
-        let client = Client::connect(&sock.path, "0.1.0").unwrap();
-        match client.set_provider_executable(&AgentProviderId::new("claude"), None) {
-            Err(ClientError::UnexpectedResponse { expected }) => assert_eq!(expected, "Ack"),
-            other => panic!("expected UnexpectedResponse, got {other:?}"),
-        }
-        drop(client);
-        server.join().unwrap();
     }
 
     #[test]
