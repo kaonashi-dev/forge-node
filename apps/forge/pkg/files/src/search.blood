@@ -64,7 +64,7 @@ priv fn search_content_walk(root: str, query: str, limit: u64) -> SearchResults 
             truncated = true
             break
         }
-        let contents = read_file(root, entry.path) catch { _ => continue }
+        let .Ok(contents) = try read_file(root, entry.path) else { continue }
         if contents.binary || contents.too_large { continue }
         let lines = text_lines(contents.text)
         for idx in 0..lines.len() {

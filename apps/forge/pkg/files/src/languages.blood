@@ -1,0 +1,417 @@
+/// Which language a file is, and which language server answers for it: the embedded table merged
+/// with the user's `[lsp]` overrides. Every other package asks here instead of matching on an
+/// extension or a server id.
+namespace files
+
+@derive(Eq, Show)
+pub struct LanguagesError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct Language {
+    pub id: str
+    pub extensions: Vec<str> = []
+    /// Whole file names, for files with no extension (`Rakefile`).
+    pub filenames: Vec<str> = []
+    /// Languages that resolve each other's names share a family.
+    priv family_id: Option<str> = .None
+    /// The LSP `languageId`, when it differs from `id`.
+    priv lsp: Option<str> = .None
+    pub grammar: Option<str> = .None
+    pub line_comments: Vec<str> = []
+    pub block_comments: Vec<(str, str)> = []
+    pub quotes: Vec<str> = ["\"", "'", "`"]
+    /// Declarations may start with a type (`static int helper(`), not a keyword.
+    pub typed_declarations: bool = false
+    /// False for prose and data, whose lines are never declarations.
+    pub declarations: bool = true
+    /// Server ids, best first.
+    pub servers: Vec<str> = []
+}
+
+pub fn Language.family(l: Language) -> str { l.family_id.clone() ?? l.id.clone() }
+
+pub fn Language.lsp_id(l: Language) -> str { l.lsp.clone() ?? l.id.clone() }
+
+/// Whether `line` starts a line comment once leading blanks are skipped.
+pub fn Language.is_comment_line(l: Language, line: str) -> bool {
+    let t = line.trim_start()
+    for marker in l.line_comments {
+        if t.starts_with(marker) { return true }
+    }
+    false
+}
+
+/// Which marker directory wins when several ancestors have one.
+@derive(Copy, Eq, Show)
+pub enum RootStrategy {
+    /// The closest ancestor with a marker: a package in a monorepo.
+    Nearest
+    /// The top-most ancestor with a marker: a Cargo or Go workspace.
+    Outermost
+}
+
+/// How a server's binary is checked before it is ever launched.
+@derive(Eq, Show)
+pub struct Probe {
+    /// A sibling binary to ask instead of the server, when it has no version flag of its own.
+    pub command: Option<str> = .None
+    pub args: Vec<str> = []
+    /// Substring the probe's output must contain; empty accepts any success.
+    pub expect: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ServerSpec {
+    pub id: str
+    pub command: str
+    pub args: Vec<str> = []
+    /// Upward search, best level first; an inner list is one level.
+    pub root_markers: Vec<Vec<str>> = []
+    pub root_strategy: RootStrategy = .Nearest
+    pub probe: Probe = Probe {}
+    /// JSON text.
+    pub initialization_options: str = "{}"
+    /// JSON text answering `workspace/configuration`.
+    pub settings: str = "{}"
+    pub enabled: bool = true
+}
+
+/// What the user's config may change about one server; each field names only what it changes.
+@derive(Eq, Show)
+pub struct ServerOverride {
+    pub command: Option<str> = .None
+    pub args: Option<Vec<str>> = .None
+    pub root_markers: Option<Vec<Vec<str>>> = .None
+    pub root_strategy: Option<RootStrategy> = .None
+    pub probe: Option<Probe> = .None
+    pub initialization_options: Option<str> = .None
+    pub settings: Option<str> = .None
+    pub enabled: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub struct LanguageOverride {
+    pub extensions: Option<Vec<str>> = .None
+    pub servers: Option<Vec<str>> = .None
+}
+
+/// The `[lsp.languages]` / `[lsp.servers]` tables of the user's config, each sorted by id.
+@derive(Eq, Show)
+pub struct Overrides {
+    pub languages: Vec<(str, LanguageOverride)> = []
+    /// A server id not in the built-ins must name a `command`.
+    pub servers: Vec<(str, ServerOverride)> = []
+}
+
+/// Languages and servers after overrides; `warnings` names the override entries that were skipped.
+@derive(Eq, Show)
+pub struct Registry {
+    priv languages: Vec<Language> = []
+    priv servers: Vec<ServerSpec> = []
+    pub warnings: Vec<str> = []
+}
+
+/// The embedded table. Its parse is pinned by a test, so an empty registry here means a build that
+/// skipped it, and every caller already reads "unknown language" as "no index, no server".
+pub fn Registry.builtin() -> Registry {
+    Registry.parse(BUILTIN_LANGUAGES) ?? Registry {}
+}
+
+pub fn Registry.parse(text: str) -> Registry fails { LanguagesError } {
+    let doc = toml.parse(text) catch { e => fail LanguagesError { message: "languages table: ${e.msg} at ${e.line}:${e.col}" } }
+    let languages: Vec<Language> = []
+    let servers: Vec<ServerSpec> = []
+    let has_languages = false
+    for entry in lt_table(doc, "languages table")? {
+        match entry.key {
+            "language" => {
+                has_languages = true
+                let .Array { items } = entry.value else { fail lt_error("`language` is not an array") }
+                for item in items { languages.push(lt_language(item)?) }
+            }
+            "server" => {
+                for s in lt_table(entry.value, "server")? { servers.push(lt_server(s.key, s.value)?) }
+            }
+            _ => fail lt_error("unknown field `${entry.key}`")
+        }
+    }
+    if !has_languages { fail lt_error("missing field `language`") }
+    servers.sort_by { a, b => a.id.cmp(b.id) }
+    Registry { languages, servers }
+}
+
+/// The built-ins with the user's overrides applied. A new server without a `command`, or an
+/// override naming an unknown language, is skipped and reported rather than refusing the config.
+pub fn Registry.with_overrides(overrides: Overrides) -> Registry {
+    let r = Registry.builtin()
+    for pair in overrides.servers {
+        let id = pair.0.clone()
+        let change = pair.1.clone()
+        let found = false
+        for spec in mut r.servers {
+            if spec.id == id {
+                lt_apply_server(mut spec, change)
+                found = true
+            }
+        }
+        if found { continue }
+        let .Some(command) = change.command.clone() else {
+            r.warnings.push("[lsp.servers.$id] has no command; ignored")
+            continue
+        }
+        let spec = ServerSpec { id: id.clone(), command }
+        lt_apply_server(mut spec, change)
+        r.servers.push(spec)
+    }
+    r.servers.sort_by { a, b => a.id.cmp(b.id) }
+    for pair in overrides.languages {
+        let found = false
+        for l in mut r.languages {
+            if l.id == pair.0 {
+                found = true
+                if pair.1.extensions is .Some(e) { l.extensions = e.clone() }
+                if pair.1.servers is .Some(s) { l.servers = s.clone() }
+            }
+        }
+        if !found { r.warnings.push("[lsp.languages.${pair.0}] names an unknown language; ignored") }
+    }
+    r
+}
+
+pub fn Registry.language(r: Registry, id: str) -> Option<Language> {
+    for l in r.languages {
+        if l.id == id { return .Some(l.clone()) }
+    }
+    .None
+}
+
+/// The language a path's whole file name, else its extension, names.
+pub fn Registry.language_for_path(r: Registry, path: str) -> Option<Language> {
+    let name = last_component(trim_trailing_slashes(path))
+    for l in r.languages {
+        if l.filenames.contains(name) { return .Some(l.clone()) }
+    }
+    let ext = ascii_lower(path_extension(path) ?? "")
+    if ext.is_empty() { return .None }
+    for l in r.languages {
+        if l.extensions.contains(ext) { return .Some(l.clone()) }
+    }
+    .None
+}
+
+pub fn Registry.languages(r: Registry) -> [Language] from { r } { r.languages.view_of() }
+
+pub fn Registry.server(r: Registry, id: str) -> Option<ServerSpec> {
+    for s in r.servers {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn Registry.servers(r: Registry) -> [ServerSpec] from { r } { r.servers.view_of() }
+
+/// The enabled servers for a path's language, best first.
+pub fn Registry.servers_for_path(r: Registry, path: str) -> Vec<ServerSpec> {
+    let out: Vec<ServerSpec> = []
+    let .Some(l) = r.language_for_path(path) else { return out }
+    for id in l.servers {
+        if r.server(id) is .Some(spec) && spec.enabled { out.push(spec) }
+    }
+    out
+}
+
+/// Whether two paths belong to languages that resolve each other's names.
+pub fn same_family(registry: Registry, a: str, b: str) -> bool {
+    let .Some(la) = registry.language_for_path(a) else { return false }
+    let .Some(lb) = registry.language_for_path(b) else { return false }
+    la.family() == lb.family()
+}
+
+/// The directory a server treats as its workspace for `file`: searched upward from the file's
+/// directory, never above `checkout`, which is the answer when no level matches. `exists` is the
+/// only filesystem access, so the policy is testable without a disk.
+pub fn find_root(spec: ServerSpec, checkout: str, file: str, exists: str -> bool) -> str {
+    let start = std.path.parent(file) ?? checkout.clone()
+    if !path_within(start, checkout) { return checkout.clone() }
+    let ancestors: Vec<str> = []
+    let dir = start
+    loop {
+        if !path_within(dir, checkout) { break }
+        ancestors.push(dir.clone())
+        let .Ok(up) = try std.path.parent(dir) else { break }
+        if up == dir { break }
+        dir = up
+    }
+    for level in spec.root_markers {
+        let found: Option<str> = .None
+        for d in ancestors {
+            let has = false
+            for marker in level {
+                if exists(path_join(d, marker)) { has = true }
+            }
+            if has {
+                found = .Some(d.clone())
+                if spec.root_strategy is .Nearest { break }
+            }
+        }
+        if found is .Some(d) { return d }
+    }
+    checkout.clone()
+}
+
+/// The `[lsp]` table of the user's config: `languages` and `servers`, each a table of tables.
+pub fn Overrides.parse(value: toml.Value) -> Overrides fails { LanguagesError } {
+    let languages: Vec<(str, LanguageOverride)> = []
+    let servers: Vec<(str, ServerOverride)> = []
+    for entry in lt_table(value, "lsp")? {
+        match entry.key {
+            "languages" => {
+                for l in lt_table(entry.value, "languages")? { languages.push((l.key.clone(), lt_language_override(l.value)?)) }
+            }
+            "servers" => {
+                for s in lt_table(entry.value, "servers")? { servers.push((s.key.clone(), lt_server_override(s.value)?)) }
+            }
+            _ => fail lt_error("unknown field `${entry.key}`")
+        }
+    }
+    languages.sort_by { a, b => a.0.cmp(b.0) }
+    servers.sort_by { a, b => a.0.cmp(b.0) }
+    Overrides { languages, servers }
+}
+
+priv fn lt_error(message: str) -> LanguagesError { LanguagesError { message: message.clone() } }
+
+priv fn lt_table(v: toml.Value, what: str) -> Vec<toml.Entry> fails { LanguagesError } {
+    let .Table { entries } = v else { fail lt_error("`$what` is not a table") }
+    entries.clone()
+}
+
+priv fn lt_str(v: toml.Value, what: str) -> str fails { LanguagesError } {
+    let .Str { v: s } = v else { fail lt_error("`$what` is not a string") }
+    s.clone()
+}
+
+priv fn lt_bool(v: toml.Value, what: str) -> bool fails { LanguagesError } {
+    let .Bool { v: b } = v else { fail lt_error("`$what` is not a boolean") }
+    b
+}
+
+priv fn lt_strs(v: toml.Value, what: str) -> Vec<str> fails { LanguagesError } {
+    let .Array { items } = v else { fail lt_error("`$what` is not an array") }
+    let out: Vec<str> = []
+    for item in items { out.push(lt_str(item, what)?) }
+    out
+}
+
+priv fn lt_markers(v: toml.Value) -> Vec<Vec<str>> fails { LanguagesError } {
+    let .Array { items } = v else { fail lt_error("`root_markers` is not an array") }
+    let out: Vec<Vec<str>> = []
+    for item in items { out.push(lt_strs(item, "root_markers")?) }
+    out
+}
+
+priv fn lt_strategy(v: toml.Value) -> RootStrategy fails { LanguagesError } {
+    match lt_str(v, "root_strategy")? {
+        "nearest" => .Nearest
+        "outermost" => .Outermost
+        other => fail lt_error("unknown root_strategy `$other`")
+    }
+}
+
+priv fn lt_probe(v: toml.Value) -> Probe fails { LanguagesError } {
+    let p = Probe {}
+    for e in lt_table(v, "probe")? {
+        match e.key {
+            "command" => p.command = .Some(lt_str(e.value, "probe.command")?)
+            "args" => p.args = lt_strs(e.value, "probe.args")?
+            "expect" => p.expect = lt_str(e.value, "probe.expect")?
+            _ => fail lt_error("unknown field `${e.key}` in probe")
+        }
+    }
+    p
+}
+
+priv fn lt_language(v: toml.Value) -> Language fails { LanguagesError } {
+    let l = Language { id: "" }
+    let has_id = false
+    for e in lt_table(v, "language")? {
+        match e.key {
+            "id" => {
+                l.id = lt_str(e.value, "id")?
+                has_id = true
+            }
+            "extensions" => l.extensions = lt_strs(e.value, "extensions")?
+            "filenames" => l.filenames = lt_strs(e.value, "filenames")?
+            "family" => l.family_id = .Some(lt_str(e.value, "family")?)
+            "lsp_id" => l.lsp = .Some(lt_str(e.value, "lsp_id")?)
+            "grammar" => l.grammar = .Some(lt_str(e.value, "grammar")?)
+            "line_comments" => l.line_comments = lt_strs(e.value, "line_comments")?
+            "block_comments" => {
+                let .Array { items } = e.value else { fail lt_error("`block_comments` is not an array") }
+                for item in items {
+                    let pair = lt_strs(item, "block_comments")?
+                    if pair.len() != 2 { fail lt_error("a block comment is an [open, close] pair") }
+                    l.block_comments.push((pair[0].clone(), pair[1].clone()))
+                }
+            }
+            "quotes" => l.quotes = lt_strs(e.value, "quotes")?
+            "typed_declarations" => l.typed_declarations = lt_bool(e.value, "typed_declarations")?
+            "declarations" => l.declarations = lt_bool(e.value, "declarations")?
+            "servers" => l.servers = lt_strs(e.value, "servers")?
+            _ => fail lt_error("unknown field `${e.key}` in language")
+        }
+    }
+    if !has_id { fail lt_error("a language has no `id`") }
+    l
+}
+
+priv fn lt_server(id: str, v: toml.Value) -> ServerSpec fails { LanguagesError } {
+    let change = lt_server_override(v)?
+    let .Some(command) = change.command.clone() else { fail lt_error("server `$id` has no `command`") }
+    let spec = ServerSpec { id: id.clone(), command }
+    lt_apply_server(mut spec, change)
+    spec
+}
+
+priv fn lt_server_override(v: toml.Value) -> ServerOverride fails { LanguagesError } {
+    let o = ServerOverride {}
+    for e in lt_table(v, "server")? {
+        match e.key {
+            "command" => o.command = .Some(lt_str(e.value, "command")?)
+            "args" => o.args = .Some(lt_strs(e.value, "args")?)
+            "root_markers" => o.root_markers = .Some(lt_markers(e.value)?)
+            "root_strategy" => o.root_strategy = .Some(lt_strategy(e.value)?)
+            "probe" => o.probe = .Some(lt_probe(e.value)?)
+            "initialization_options" => o.initialization_options = .Some(toml.encode_json(e.value, false))
+            "settings" => o.settings = .Some(toml.encode_json(e.value, false))
+            "enabled" => o.enabled = .Some(lt_bool(e.value, "enabled")?)
+            _ => fail lt_error("unknown field `${e.key}` in server")
+        }
+    }
+    o
+}
+
+priv fn lt_language_override(v: toml.Value) -> LanguageOverride fails { LanguagesError } {
+    let o = LanguageOverride {}
+    for e in lt_table(v, "language override")? {
+        match e.key {
+            "extensions" => o.extensions = .Some(lt_strs(e.value, "extensions")?)
+            "servers" => o.servers = .Some(lt_strs(e.value, "servers")?)
+            _ => fail lt_error("unknown field `${e.key}` in language override")
+        }
+    }
+    o
+}
+
+priv fn lt_apply_server(mut spec: ServerSpec, change: ServerOverride) {
+    if change.command is .Some(c) { spec.command = c.clone() }
+    if change.args is .Some(a) { spec.args = a.clone() }
+    if change.root_markers is .Some(m) { spec.root_markers = m.clone() }
+    if change.root_strategy is .Some(s) { spec.root_strategy = s }
+    if change.probe is .Some(p) { spec.probe = p.clone() }
+    if change.initialization_options is .Some(o) { spec.initialization_options = o.clone() }
+    if change.settings is .Some(s) { spec.settings = s.clone() }
+    if change.enabled is .Some(e) { spec.enabled = e }
+}

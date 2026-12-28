@@ -61,7 +61,7 @@ pub fn Rename.retarget(r: Rename, relative: str) -> Option<str> needs { std.sys.
         return .Some(std.text.join(out, "/"))
     }
     // A broken alias in an unrelated editor cannot veto this validated move.
-    let entry = resolve_entry_inside(r.root, relative) catch { _ => return .None }
+    let .Ok(entry) = try resolve_entry_inside(r.root, relative) else { return .None }
     let base = r.source_directory ?? r.source.clone()
     if !path_within(entry, base) { return .None }
     let target_rel = strip_root(r.target, r.root) ?? r.target.clone()

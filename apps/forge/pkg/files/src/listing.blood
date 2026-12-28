@@ -250,6 +250,7 @@ priv fn list_via_walk(root: str) -> FileTree needs { std.sys.Fs } fails { FsErro
     FileTree { entries, truncated: state.truncated }
 }
 
+@derive(Copy)
 priv struct WalkState {
     truncated: bool = false
     bytes: u64 = 0

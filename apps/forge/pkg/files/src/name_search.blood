@@ -258,7 +258,6 @@ priv fn fz_shift_bool(v: [bool; 16], prev: [bool; 16], s: u64, lanes: u64) -> [b
     out
 }
 
-@derive(Copy)
 priv struct FzChunk {
     bytes: [u8; 16]
     bonus: [u64; 16]
@@ -368,7 +367,6 @@ priv fn fz_sw_ascii(nb: [u8], hb: [u8], include_prefix: bool, lanes: u64, mx: u6
     top
 }
 
-@derive(Copy)
 priv struct FzPending {
     row: [u64; 16]
     pending: [u64; 16]

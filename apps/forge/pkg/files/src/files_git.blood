@@ -53,7 +53,7 @@ pub fn run_git_prefix(repo: str, args: [str], limit: u64) -> (GitOutput, bool) n
 }
 
 pub fn is_git_repo(root: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    let out = run_git(root, ["rev-parse", "--show-toplevel"]) catch { _ => return false }
+    let .Ok(out) = try run_git(root, ["rev-parse", "--show-toplevel"]) else { return false }
     out.status == 0
 }
 

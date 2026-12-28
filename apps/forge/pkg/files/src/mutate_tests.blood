@@ -76,7 +76,7 @@ test "a copy duplicates bytes and mode without touching the source" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         let bytes: Vec<u8> = ['k', 'e', 'e', 'p', 0, 0xff]
-        fx_write_bytes(root, "keep.rs", bytes.clone())?
+        fx_write_bytes(root, "keep.rs", bytes)?
         let fd = std.os.open(path_join(root, "keep.rs"), std.os.O_RDONLY, 0)?
         let chmod = try std.os.fchmod(fd.borrow().raw_fd(), 0o600)
         std.os.close(move fd)?
