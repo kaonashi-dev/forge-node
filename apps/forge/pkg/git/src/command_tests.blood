@@ -1,0 +1,151 @@
+namespace git
+
+priv fn output(status: i32, stdout: str, stderr: str) -> GitOutput {
+    GitOutput { stdout: stdout.clone(), stderr: stderr.clone(), status }
+}
+
+test "the local budget is ADR-008's thirty seconds" {
+    assert GIT_TIMEOUT_MS == 30_000
+    assert GIT_NETWORK_TIMEOUT_MS == 120_000
+}
+
+test "only status zero is success" {
+    assert output(0, "", "").success()
+    assert !output(1, "", "").success()
+    assert !output(128, "", "").success()
+    assert !output(-1, "", "").success()
+}
+
+test "stdout_trimmed drops the newline of a single-value query" {
+    assert output(0, "main\n", "").stdout_trimmed() == "main"
+    assert output(0, "  /repo/root \n\n", "").stdout_trimmed() == "/repo/root"
+    assert output(0, " a b \n", "").stdout_trimmed() == "a b"
+}
+
+test "ok passes a success through and turns a failure into CommandFailed" {
+    let passed = output(0, "hello\n", "").ok(["status"])?
+    assert passed.stdout == "hello\n"
+    let failed: Result<GitOutput, Error> = try output(128, "", "fatal: not a git repository\n").ok(["rev-parse", "--show-toplevel"])
+    match failed {
+        .Err(.CommandFailed { args, stderr, status }) => {
+            assert args == ["rev-parse", "--show-toplevel"]
+            assert stderr == "fatal: not a git repository"
+            assert status == 128
+        }
+        _ => assert false
+    }
+}
+
+test "errors say what went wrong" {
+    let failed: Result<GitOutput, Error> = try output(1, "", "bad ref").ok(["checkout", "nope"])
+    let text = if failed is .Err(e) { e.text() } else { "" }
+    assert text.contains("checkout") && text.contains("bad ref") && text.contains("1")
+    assert Error.Timeout { timeout_ms: GIT_TIMEOUT_MS }.text() == "git command timed out after 30s"
+    assert Error.Timeout { timeout_ms: GIT_NETWORK_TIMEOUT_MS }.text() == "git command timed out after 120s"
+    assert Error.NotAGitRepo("/tmp/x").text().contains("/tmp/x")
+    assert Error.InvalidBranchName { branch: "--force", reason: "looks like an option" }.text().contains("--force")
+    assert Error.Conflict { branch: "feat", path: "/wt/feat" }.text().contains("/wt/feat")
+}
+
+test "an overflowing bounded command is its own error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let got: Result<GitOutput, Error> = try run_git_bounded(dir.path(), ["--version"], 4)
+        assert got is .Err(.OutputLimit { limit: 4 })
+    }
+}
+
+// A `!` alias is the only way to observe the environment git's own child sees.
+test "the child runs with a stable locale, no prompt and no editor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let out = run_git(dir.path(), ["-c", r#"alias.forgeenv=!printf '%s|%s|%s|%s\n' "$LC_ALL" "$GIT_TERMINAL_PROMPT" "$GIT_EDITOR" "$GIT_SEQUENCE_EDITOR""#, "forgeenv"])?
+        assert out.success()
+        assert out.stdout_trimmed() == "C|0|true|true"
+    }
+}
+
+test "a network command runs ssh in batch mode with every askpass disabled" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let alias = r#"alias.forgenet=!printf '%s|%s|%s|%s\n' "$GIT_SSH_COMMAND" "$GIT_ASKPASS" "$SSH_ASKPASS" "$SSH_ASKPASS_REQUIRE""#
+        let out = run_git_network(dir.path(), ["-c", alias.clone(), "forgenet"], 10_000)?
+        assert out.stdout_trimmed() == "$SSH_BATCH_COMMAND|/usr/bin/false|/usr/bin/false|never"
+        let local = run_git(dir.path(), ["-c", alias, "forgenet"])?
+        assert local.stdout_trimmed().starts_with("|")
+    }
+}
+
+test "a failed command is returned as output, not an error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let args = ["rev-parse", "--verify", "refs/heads/no-such-branch"]
+        let out = run_git(dir.path(), args)?
+        assert !out.success()
+        assert out.stdout_trimmed().is_empty()
+        assert !out.stderr.trim().is_empty()
+        let failed: Result<GitOutput, Error> = try out.ok(args)
+        assert failed is .Err(.CommandFailed { status, .. }) && status != 0
+    }
+}
+
+test "stdout and stderr are captured separately" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let out = run_git(dir.path(), ["-c", "alias.forgeboth=!printf to-stdout; printf to-stderr >&2", "forgeboth"])?
+        assert out.stdout_trimmed() == "to-stdout"
+        assert out.stderr.trim() == "to-stderr"
+        assert out.success()
+    }
+}
+
+test "the repo argument routes the command into that working tree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let elsewhere = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move elsewhere)
+        init_repo(dir.path())?
+        let inside = run_git(dir.path(), ["rev-parse", "--is-inside-work-tree"])?
+        assert inside.success() && inside.stdout_trimmed() == "true"
+        let outside = run_git(elsewhere.path(), ["rev-parse", "--is-inside-work-tree"])?
+        assert !outside.success()
+    }
+}
+
+test "a drained capture keeps a prefix of a talkative command and lets it finish" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let big = std.text.repeat("x", MAX_CAPTURE_BYTES + 10)
+        write(std.path.join(dir.path(), "big"), big)?
+        let out = run_git(dir.path(), ["-c", "alias.forgecat=!cat big; exit 3", "forgecat"])?
+        assert out.truncated
+        assert out.stdout.len() == MAX_CAPTURE_BYTES
+        assert out.status == 3
+        let complete: Result<GitOutput, Error> = try out.complete()
+        assert complete is .Err(.OutputLimit { .. })
+    }
+}
+
+test "git_path resolves a marker only when it exists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        assert git_path(dir.path(), "MERGE_HEAD").is_none()
+        write(std.path.join(dir.path(), ".git/MERGE_HEAD"), "deadbeef\n")?
+        let found = git_path(dir.path(), "MERGE_HEAD") ?? ""
+        assert found.ends_with(".git/MERGE_HEAD")
+    }
+}
