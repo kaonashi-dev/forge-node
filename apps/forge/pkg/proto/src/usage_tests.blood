@@ -1,0 +1,92 @@
+namespace proto
+
+const ANALYTICS: str = "86a970726f766964657273918cab70726f76696465725f6964a6636c61756465a6746f6b656e7385a5696e70757401a66f757470757402ab63616368655f777269746503aa63616368655f7265616404a9726561736f6e696e6705a873657373696f6e7302a57475726e7309ab636f73745f6d6963726f73ce0016e360ae756e7072696365645f7475726e7300a9746f705f6d6f64656cad636c617564652d6f7075732d35ab776f726b65645f736563733cae66697273745f6163746976697479b4323032362d31322d32385431303a30303a30305aad6c6173745f6163746976697479b6323032362d31322d32385431303a30303a30302e355aa86163636f756e74739188aa70726f66696c655f6964c0a6746f6b656e7385a5696e70757401a66f757470757402ab63616368655f777269746503aa63616368655f7265616404a9726561736f6e696e6705a873657373696f6e7301a57475726e7302ab636f73745f6d6963726f7303ae756e7072696365645f7475726e7304ab776f726b65645f7365637305a56461696c799183a464617465aa323032362d30382d3235a6746f6b656e730aab636f73745f6d6963726f73cd01f4a56461696c7990a56461696c799183a464617465aa323032362d30382d3236a6746f6b656e7304ab636f73745f6d6963726f73ccc8ab77696e646f775f64617973cdffffa77363616e6e656403a7736b697070656401ac636f6c6c65637465645f6174b4323032362d31322d32385431303a30303a30305a"
+
+priv fn fx_totals(input: u64, output: u64, cache_write: u64, cache_read: u64) -> TokenTotals {
+    TokenTotals { input, output, cache_write, cache_read }
+}
+
+priv fn fx_provider(move provider_id: str, tokens: TokenTotals, sessions: u32, turns: u32, cost_micros: u64, unpriced_turns: u32, worked_secs: u64, first: i64, last: i64) -> ProviderAnalytics {
+    ProviderAnalytics {
+        provider_id
+        tokens
+        sessions
+        turns
+        cost_micros
+        unpriced_turns
+        top_model: .None
+        worked_secs
+        first_activity: Timestamp.from_unix_secs(first)
+        last_activity: Timestamp.from_unix_secs(last)
+    }
+}
+
+test "total excludes reasoning because it is already output" {
+    assert TokenTotals { input: 10, output: 100, cache_write: 5, cache_read: 85, reasoning: 60 }.total() == 200
+}
+
+test "cache percent is a whole percent and zero when empty" {
+    assert fx_totals(10, 10, 0, 80).cache_percent() == 80
+    assert TokenTotals {}.cache_percent() == 0
+}
+
+test "analytics sums across providers" {
+    let analytics = UsageAnalytics {
+        providers: [
+            fx_provider("claude", fx_totals(1, 2, 3, 4), 2, 9, 1_500_000, 0, 60, 1_000, 2_000)
+            fx_provider("opencode", fx_totals(1, 1, 1, 1), 1, 3, 0, 3, 30, 500, 900)
+        ]
+        daily: [DailyUsage { date: "2026-08-25", tokens: 10, cost_micros: 500 }, DailyUsage { date: "2026-08-26", tokens: 4, cost_micros: 200 }]
+        window_days: 30
+        scanned: 3
+        skipped: 0
+        collected_at: fx_t0()
+    }
+    assert analytics.tokens().total() == 14
+    assert analytics.cost_micros() == 1_500_000
+    assert analytics.has_unpriced()
+    assert analytics.active_days() == 2
+    assert (analytics.busiest_day() ?? DailyUsage { date: "", tokens: 0 }).tokens == 10
+    assert analytics.sessions() == 3
+    assert analytics.turns() == 12
+    assert analytics.worked_secs() == 90
+    assert analytics.tracking_since() == Timestamp.from_unix_secs(500)
+}
+
+test "empty analytics reports nothing rather than zeros with meaning" {
+    provide { std.sys.Clock.Live } {
+        let analytics = UsageAnalytics.empty(30)
+        assert analytics.tokens().total() == 0
+        assert analytics.active_days() == 0
+        assert analytics.busiest_day().is_none()
+        assert analytics.tracking_since().is_none()
+        assert !analytics.has_unpriced()
+    }
+}
+
+test "usage analytics match the daemon's bytes" {
+    let tok = TokenTotals { input: 1, output: 2, cache_write: 3, cache_read: 4, reasoning: 5 }
+    let account = AccountAnalytics { profile_id: .None, tokens: tok, sessions: 1, turns: 2, cost_micros: 3, unpriced_turns: 4, worked_secs: 5, daily: [DailyUsage { date: "2026-08-25", tokens: 10, cost_micros: 500 }] }
+    let provider = ProviderAnalytics {
+        provider_id: "claude"
+        tokens: tok
+        sessions: 2
+        turns: 9
+        cost_micros: 1_500_000
+        unpriced_turns: 0
+        top_model: .Some("claude-opus-5")
+        worked_secs: 60
+        first_activity: .Some(fx_t0())
+        last_activity: .Some(fx_t1())
+        accounts: [account]
+    }
+    let analytics = UsageAnalytics {
+        providers: [provider]
+        daily: [DailyUsage { date: "2026-08-26", tokens: 4, cost_micros: 200 }]
+        window_days: std.u16.MAX
+        scanned: 3
+        skipped: 1
+        collected_at: fx_t0()
+    }
+    check_wire(analytics, ANALYTICS)?
+}

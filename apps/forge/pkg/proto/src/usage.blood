@@ -1,0 +1,309 @@
+namespace proto
+
+// What the agents on this machine actually did, counted in tokens, turns and days from the
+// transcripts the CLIs write. Never merged with `ProviderUsage`, the provider's own meter. Every
+// number is an integer: money is counted in micro-dollars.
+
+/// One dollar, in the micro-dollar unit costs are counted in.
+pub const MICROS_PER_USD: u64 = 1_000_000
+
+/// Token counts as the providers report them. `reasoning` is a subset of `output`, so it is never
+/// added into `total`; the other four are disjoint.
+@derive(Copy, Eq, Show)
+pub struct TokenTotals {
+    /// Fresh input: sent and not served from cache.
+    pub input: u64 = 0
+    /// Generated, thinking included.
+    pub output: u64 = 0
+    /// Written into the prompt cache, billed at a premium.
+    pub cache_write: u64 = 0
+    /// Served from the prompt cache, billed at a discount.
+    pub cache_read: u64 = 0
+    /// The thinking part of `output`, when the provider breaks it out.
+    pub reasoning: u64 = 0
+}
+
+/// Every billed token; `reasoning` is already inside `output`.
+pub fn TokenTotals.total(t: TokenTotals) -> u64 { t.input + t.output + t.cache_write + t.cache_read }
+
+/// The cached share of the total as a whole percent; `0` when nothing was counted.
+pub fn TokenTotals.cache_percent(t: TokenTotals) -> u8 {
+    let total = t.total()
+    if total == 0 { return 0 }
+    let percent = ((t.cache_read + t.cache_write) * 100) / total
+    std.num.min(percent, 100).to_u8()
+}
+
+pub fn TokenTotals.add(mut t: TokenTotals, other: TokenTotals) {
+    t.input += other.input
+    t.output += other.output
+    t.cache_write += other.cache_write
+    t.cache_read += other.cache_read
+    t.reasoning += other.reasoning
+}
+
+@derive(Eq, Show)
+pub struct ProviderAnalytics {
+    pub provider_id: str
+    pub tokens: TokenTotals
+    /// Transcripts that carried at least one billed turn.
+    pub sessions: u32
+    /// One per assistant reply.
+    pub turns: u32
+    /// Estimated spend over the turns whose model has a published price.
+    pub cost_micros: u64
+    /// Turns on a model with no price in this build; non-zero makes `cost_micros` a floor.
+    pub unpriced_turns: u32
+    /// The model that produced the most tokens here.
+    pub top_model: Option<str>
+    /// The sum of each transcript's first-to-last span; parallel agents count twice, on purpose.
+    pub worked_secs: u64
+    pub first_activity: Option<Timestamp>
+    pub last_activity: Option<Timestamp>
+    /// The same totals split by config directory, in descending token order.
+    pub accounts: Vec<AccountAnalytics> = []
+    /// This provider's share of `UsageAnalytics.daily`.
+    pub daily: Vec<DailyUsage> = []
+}
+
+/// One account's part of a `ProviderAnalytics`.
+@derive(Eq, Show)
+pub struct AccountAnalytics {
+    /// None is the account the daemon's own environment points at.
+    pub profile_id: Option<Id>
+    pub tokens: TokenTotals
+    pub sessions: u32
+    pub turns: u32
+    pub cost_micros: u64
+    pub unpriced_turns: u32
+    pub worked_secs: u64 = 0
+    pub daily: Vec<DailyUsage> = []
+}
+
+/// One day's totals by UTC date (`YYYY-MM-DD`). A day with no activity is absent, not zero.
+@derive(Eq, Show)
+pub struct DailyUsage {
+    pub date: str
+    pub tokens: u64
+    pub cost_micros: u64 = 0
+}
+
+/// An empty `providers` means no transcript in the window carried a usage record, never that the
+/// agents did nothing, which is why `scanned` and `skipped` travel with the numbers.
+@derive(Eq, Show)
+pub struct UsageAnalytics {
+    /// In descending token order.
+    pub providers: Vec<ProviderAnalytics>
+    /// Oldest first, activity-only.
+    pub daily: Vec<DailyUsage>
+    /// How far back the scan reached, in days.
+    pub window_days: u16
+    /// Transcripts actually read.
+    pub scanned: u32
+    /// Transcripts inside the window the scan could not read whole.
+    pub skipped: u32
+    pub collected_at: Timestamp
+}
+
+/// An answer that reports nothing, taken now.
+pub fn UsageAnalytics.empty(window_days: u16) -> UsageAnalytics needs { std.sys.Clock } {
+    UsageAnalytics { providers: [], daily: [], window_days, scanned: 0, skipped: 0, collected_at: Timestamp.now() }
+}
+
+pub fn UsageAnalytics.tokens(u: UsageAnalytics) -> TokenTotals {
+    let totals = TokenTotals {}
+    for p in u.providers { totals.add(p.tokens) }
+    totals
+}
+
+pub fn UsageAnalytics.cost_micros(u: UsageAnalytics) -> u64 {
+    let sum: u64 = 0
+    for p in u.providers { sum += p.cost_micros }
+    sum
+}
+
+/// Whether any counted turn ran on an unpriced model, so the cost is shown as partial.
+pub fn UsageAnalytics.has_unpriced(u: UsageAnalytics) -> bool {
+    for p in u.providers {
+        if p.unpriced_turns > 0 { return true }
+    }
+    false
+}
+
+pub fn UsageAnalytics.active_days(u: UsageAnalytics) -> u32 {
+    std.num.min(u.daily.len(), std.u32.MAX.to_u64()).to_u32()
+}
+
+/// The busiest day in the window; the last of several equally busy ones, as `max_by_key` picks.
+pub fn UsageAnalytics.busiest_day(u: UsageAnalytics) -> Option<DailyUsage> {
+    let best: Option<u64> = .None
+    for i in 0..u.daily.len() {
+        let better = match best {
+            .Some(b) => u.daily[i].tokens >= u.daily[b].tokens
+            .None => true
+        }
+        if better { best = .Some(i) }
+    }
+    match best {
+        .Some(b) => .Some(u.daily[b].clone())
+        .None => .None
+    }
+}
+
+pub fn UsageAnalytics.sessions(u: UsageAnalytics) -> u32 {
+    let sum: u32 = 0
+    for p in u.providers { sum += p.sessions }
+    sum
+}
+
+pub fn UsageAnalytics.turns(u: UsageAnalytics) -> u32 {
+    let sum: u32 = 0
+    for p in u.providers { sum += p.turns }
+    sum
+}
+
+pub fn UsageAnalytics.worked_secs(u: UsageAnalytics) -> u64 {
+    let sum: u64 = 0
+    for p in u.providers { sum += p.worked_secs }
+    sum
+}
+
+/// The earliest activity any provider recorded: the window is a bound the data may not fill.
+pub fn UsageAnalytics.tracking_since(u: UsageAnalytics) -> Option<Timestamp> {
+    let best: Option<Timestamp> = .None
+    for p in u.providers {
+        if p.first_activity is .Some(t) {
+            let earlier = match best {
+                .Some(b) => t.before(b)
+                .None => true
+            }
+            if earlier { best = .Some(t.clone()) }
+        }
+    }
+    best
+}
+
+// ---- Wire
+
+impl Wire for TokenTotals {
+    fn write(x: TokenTotals, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "input", x.input)?
+        put(mut w, "output", x.output)?
+        put(mut w, "cache_write", x.cache_write)?
+        put(mut w, "cache_read", x.cache_read)?
+        put(mut w, "reasoning", x.reasoning)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TokenTotals fails { WireError } {
+        expect_struct(d, n, "TokenTotals", 5)?
+        TokenTotals {
+            input: req(d, n, "input", 0)?
+            output: req(d, n, "output", 1)?
+            cache_write: req(d, n, "cache_write", 2)?
+            cache_read: req(d, n, "cache_read", 3)?
+            reasoning: req(d, n, "reasoning", 4)?
+        }
+    }
+}
+
+impl Wire for ProviderAnalytics {
+    fn write(x: ProviderAnalytics, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 12)
+        put(mut w, "provider_id", x.provider_id)?
+        put(mut w, "tokens", x.tokens)?
+        put(mut w, "sessions", x.sessions)?
+        put(mut w, "turns", x.turns)?
+        put(mut w, "cost_micros", x.cost_micros)?
+        put(mut w, "unpriced_turns", x.unpriced_turns)?
+        put(mut w, "top_model", x.top_model)?
+        put(mut w, "worked_secs", x.worked_secs)?
+        put(mut w, "first_activity", x.first_activity)?
+        put(mut w, "last_activity", x.last_activity)?
+        put(mut w, "accounts", x.accounts)?
+        put(mut w, "daily", x.daily)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ProviderAnalytics fails { WireError } {
+        expect_struct(d, n, "ProviderAnalytics", 12)?
+        ProviderAnalytics {
+            provider_id: req(d, n, "provider_id", 0)?
+            tokens: req(d, n, "tokens", 1)?
+            sessions: req(d, n, "sessions", 2)?
+            turns: req(d, n, "turns", 3)?
+            cost_micros: req(d, n, "cost_micros", 4)?
+            unpriced_turns: req(d, n, "unpriced_turns", 5)?
+            top_model: opt(d, n, "top_model", 6)?
+            worked_secs: req(d, n, "worked_secs", 7)?
+            first_activity: opt(d, n, "first_activity", 8)?
+            last_activity: opt(d, n, "last_activity", 9)?
+            accounts: def(d, n, "accounts", 10, [])?
+            daily: def(d, n, "daily", 11, [])?
+        }
+    }
+}
+
+impl Wire for AccountAnalytics {
+    fn write(x: AccountAnalytics, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 8)
+        put(mut w, "profile_id", x.profile_id)?
+        put(mut w, "tokens", x.tokens)?
+        put(mut w, "sessions", x.sessions)?
+        put(mut w, "turns", x.turns)?
+        put(mut w, "cost_micros", x.cost_micros)?
+        put(mut w, "unpriced_turns", x.unpriced_turns)?
+        put(mut w, "worked_secs", x.worked_secs)?
+        put(mut w, "daily", x.daily)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AccountAnalytics fails { WireError } {
+        expect_struct(d, n, "AccountAnalytics", 8)?
+        AccountAnalytics {
+            profile_id: opt(d, n, "profile_id", 0)?
+            tokens: req(d, n, "tokens", 1)?
+            sessions: req(d, n, "sessions", 2)?
+            turns: req(d, n, "turns", 3)?
+            cost_micros: req(d, n, "cost_micros", 4)?
+            unpriced_turns: req(d, n, "unpriced_turns", 5)?
+            worked_secs: def(d, n, "worked_secs", 6, 0)?
+            daily: def(d, n, "daily", 7, [])?
+        }
+    }
+}
+
+impl Wire for DailyUsage {
+    fn write(x: DailyUsage, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "date", x.date)?
+        put(mut w, "tokens", x.tokens)?
+        put(mut w, "cost_micros", x.cost_micros)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DailyUsage fails { WireError } {
+        expect_struct(d, n, "DailyUsage", 3)?
+        DailyUsage {
+            date: req(d, n, "date", 0)?
+            tokens: req(d, n, "tokens", 1)?
+            cost_micros: def(d, n, "cost_micros", 2, 0)?
+        }
+    }
+}
+
+impl Wire for UsageAnalytics {
+    fn write(x: UsageAnalytics, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "providers", x.providers)?
+        put(mut w, "daily", x.daily)?
+        put(mut w, "window_days", x.window_days)?
+        put(mut w, "scanned", x.scanned)?
+        put(mut w, "skipped", x.skipped)?
+        put(mut w, "collected_at", x.collected_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> UsageAnalytics fails { WireError } {
+        expect_struct(d, n, "UsageAnalytics", 6)?
+        UsageAnalytics {
+            providers: req(d, n, "providers", 0)?
+            daily: req(d, n, "daily", 1)?
+            window_days: req(d, n, "window_days", 2)?
+            scanned: req(d, n, "scanned", 3)?
+            skipped: req(d, n, "skipped", 4)?
+            collected_at: req(d, n, "collected_at", 5)?
+        }
+    }
+}
