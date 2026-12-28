@@ -1,0 +1,127 @@
+namespace daemon
+
+pub enum ReviewJob {
+    Prepare { owner: ReviewOwner, plan: ReviewPlan }
+    Read { id: proto.Id, index: u64, read: ReviewRead, state: str }
+    Validate { waiting: ReviewWait, redactor: review.Redactor, suppressions: Vec<proto.ReviewSuppression>, previous: Option<(proto.ReviewRun, Vec<proto.Finding>)> }
+    Clean { plan: ReviewPlan, findings: Vec<proto.Finding>, patterns: Vec<str> }
+}
+
+pub enum ReviewDone {
+    Prepared { owner: ReviewOwner, plan: ReviewPlan, settings: Result<PackSettings, proto.ProtocolError> }
+    Built { plan: ReviewPlan, batch: Result<ReviewBatch, review.Problem>, sandbox: Option<proto.SandboxRun> }
+    Read { id: proto.Id, index: u64, state: str, result: Result<(review.ReviewOutput, Vec<str>), review.Problem> }
+    Verified(ReviewWait)
+    Cleaned { plan: ReviewPlan, findings: Vec<proto.Finding>, patterns: Vec<str> }
+}
+
+pub fn build_review(move plan: ReviewPlan, move settings: PackSettings, redactor: review.Redactor, stop: std.sync.Shared<std.sync.Atomic<u64>>) -> ReviewDone needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } {
+    let sandbox: Option<proto.SandboxRun> = .None
+    let batch = try make_review_batch(mut plan, move settings, redactor, { => stop.with { a => a.load(.Acquire) != 0 } }, mut sandbox)
+    .Built { plan, batch, sandbox }
+}
+
+pub fn run_review_job(move job: ReviewJob, log: Log) -> ReviewDone needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } {
+    match move job {
+        .Prepare { owner, plan } => {
+            let settings = try prepare_start(mut plan)
+            .Prepared { owner, plan, settings }
+        }
+        .Read { id, index, read, state } => .Read { id, index, state, result: try read_reviewer(read) }
+        .Validate { waiting, redactor, suppressions, previous } => {
+            match (try validate_review(mut waiting, redactor, suppressions, previous)) {
+                .Ok(true) => return .Verified(waiting)
+                .Ok(false) => {}
+                .Err(e) => waiting.plan.run.error = .Some(e.text)
+            }
+            clean_review(move waiting.plan, move waiting.batch.findings, move waiting.batch.patterns, log)
+        }
+        .Clean { plan, findings, patterns } => clean_review(move plan, move findings, move patterns, log)
+    }
+}
+
+priv fn clean_review(move plan: ReviewPlan, move findings: Vec<proto.Finding>, move patterns: Vec<str>, log: Log) -> ReviewDone needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    if plan.input.meta.pull_request is .Some(number) {
+        if (try git.delete_pull_request_refs(plan.input.root, number, plan.run.id.text())) is .Err(e) { log.warn("delete review refs: ${e.text()}") }
+    }
+    sweep_review_path(plan.dir, log)
+    .Cleaned { plan, findings, patterns }
+}
+
+pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move done {
+        .Prepared { owner, plan, settings } => {
+            let result: Result<proto.Id, proto.ProtocolError> = match move settings { .Ok(s) => try core.admit_review(move plan, move s), .Err(e) => .Err(e) }
+            match move owner {
+                .Client(reply) => match move result {
+                    .Ok(review_id) => core.respond(reply, .Ok(.ReviewStarted { review_id }), true)
+                    .Err(e) => core.respond(reply, .Err(e), true)
+                }
+            }
+        }
+        .Built { plan, batch, sandbox } => {
+            if move sandbox is .Some(s) {
+                if (try core.reviews.save_sandbox_run(s)) is .Err(e) { plan.run.coverage.notes.push("could not store sandbox run: ${e.text()}") }
+            }
+            if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
+            match move batch {
+                .Ok(b) => {
+                    core.publish_review(plan.run)
+                    let deadline = std.sys.Clock.now() + plan.budget
+                    core.launch_reviewers(ReviewWait { plan, batch: b, deadline })
+                }
+                .Err(e) => {
+                    plan.run.error = .Some(e.text)
+                    core.discard_review(move plan)
+                }
+            }
+        }
+        .Verified(waiting) => {
+            if core.review_cancelled(waiting.plan.run.id) { return core.discard_review(move waiting.plan) }
+            waiting.deadline = waiting.plan.deadline
+            core.launch_reviewers(move waiting)
+        }
+        .Read { id, index, state, result } => core.reviewer_answer(id, index, state, move result)
+        .Cleaned { plan, findings, patterns } => core.finish_review(move plan, findings, patterns)
+    }
+}
+
+pub fn Core.discard_review(mut core: Core, move plan: ReviewPlan) needs { std.os.Libc, pty.PtySys } {
+    let _ = core.jobs.submit(Job.Review(.Clean { plan, findings: [], patterns: [] }))
+}
+
+pub fn Core.publish_review(mut core: Core, run: proto.ReviewRun) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if (try core.reviews.update_review_run(run)) is .Err(e) { core.log.error("save review: ${e.text()}") }
+    core.broadcast(.ReviewUpdated { run: run.clone() })
+}
+
+priv fn Core.finish_review(mut core: Core, move plan: ReviewPlan, findings: [proto.Finding], patterns: [str]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let run = move plan.run
+    let cancelled = core.review_cancelled(run.id)
+    core.release_review(run.id)
+    let now = review_time()
+    if cancelled {
+        run.status = .Cancelled
+        run.error = .None
+    } else if run.error.is_some() { run.status = .Failed }
+    else if (try core.reviews.insert_findings(run.id, findings)) is .Err(e) {
+        run.error = .Some("could not save the findings: ${e.text()}")
+        run.status = .Failed
+    } else {
+        run.status = .Completed
+        if plan.input.kb_enabled && (run.score ?? 0.0) >= 4.0 && !patterns.is_empty() {
+            if (try core.reviews.add_kb_patterns(plan.project, patterns, now, now + 7776000, review.admit_patterns)) is .Err(e) { run.coverage.notes.push("could not store patterns: ${e.text()}") }
+        }
+    }
+    if !(run.status is .Completed) {
+        run.score = .None
+        run.verdict = .None
+        run.auto_approvable = false
+    }
+    run.finished_at = .Some(proto.Timestamp.now())
+    core.publish_review(run)
+    if proto.Timestamp.from_unix_secs(now - 7776000) is .Some(cutoff) {
+        if (try core.reviews.prune_reviews(run.workspace_id.text(), 20, cutoff.text)) is .Err(e) { core.log.warn("prune reviews: ${e.text()}") }
+    }
+    if (try core.reviews.prune_kb(now, now - 7776000)) is .Err(e) { core.log.warn("prune knowledge base: ${e.text()}") }
+}

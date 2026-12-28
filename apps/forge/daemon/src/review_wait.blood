@@ -1,0 +1,127 @@
+namespace daemon
+
+pub fn Core.launch_reviewers(mut core: Core, move w: ReviewWait) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let id = w.plan.run.id
+    w.plan.run.stage = .Some(.Model)
+    for seat in mut w.batch.seats {
+        let .Some(launch) = std.mem.take(mut seat.launch) else { continue }
+        match core.launch_agent(.None, move launch) {
+            .Err(e) => seat.error = .Some("the reviewer did not start: ${e.message}")
+            .Ok(session) => {
+                seat.session = .Some(session)
+                if w.plan.run.session_id.is_none() { w.plan.run.session_id = .Some(session) }
+                w.batch.sessions.push(session.text())
+            }
+        }
+    }
+    if (try core.reviews.set_review_agent_sessions(id.text(), w.batch.sessions)) is .Err(e) {
+        w.plan.run.error = .Some("could not record the reviewers' sessions: ${e.text()}")
+    }
+    core.publish_review(w.plan.run)
+    core.waiting_reviews.insert(id, w)
+}
+
+pub fn Core.review_deadline(core: Core, mut best: Option<u64>) {
+    for w in core.waiting_reviews.values_view() {
+        best = .Some(std.num.min(best ?? w.deadline, w.deadline))
+        for seat in w.batch.seats {
+            if !seat.reading && seat.grace is .Some(at) { best = .Some(std.num.min(best ?? at, at)) }
+        }
+    }
+}
+
+pub fn Core.reviewer_answer(mut core: Core, id: proto.Id, index: u64, state: str, move result: Result<(review.ReviewOutput, Vec<str>), review.Problem>) needs { std.sys.Clock } {
+    let .Some(w) = core.waiting_reviews.remove(id) else { return }
+    let now = std.sys.Clock.now()
+    w.batch.seats[index].reading = false
+    let seat = w.batch.seats[index]
+    match move result {
+        .Ok(pair) => {
+            let reviewer = match seat.hypothesis { .Some(h) => "the ${h.name()} reviewer", .None => "the reviewer" }
+            for name in pair.1 { w.plan.run.coverage.notes.push("review skills: $reviewer did not load $name") }
+            w.batch.seats[index].output = .Some(pair.0)
+            w.batch.seats[index].grace = .None
+        }
+        .Err(e) => {
+            if w.plan.printed { w.batch.seats[index].error = .Some(e.text) }
+            else if state == "ended" || seat.grace.is_some() {
+                w.batch.seats[index].error = .Some("the reviewer $state without a valid review: ${e.text}")
+                w.batch.seats[index].grace = .None
+            } else { w.batch.seats[index].grace = .Some(now + 2_000_000_000) }
+        }
+    }
+    core.waiting_reviews.insert(id, w)
+}
+
+pub fn review_agent_state(s: proto.Session) -> Option<str> {
+    if s.state.is_terminal() { return .Some("ended") }
+    let hooked = s.activity.evidence == .Some(proto.ActivityEvidence.Hook)
+    if hooked && s.activity.state is .Idle { return .Some("stopped") }
+    if (hooked || s.activity.evidence == .Some(proto.ActivityEvidence.Question)) && s.activity.state is .Waiting { return .Some("is waiting for input") }
+    .None
+}
+
+priv fn Core.check_reviewers(mut core: Core, mut w: ReviewWait, now: u64) -> bool needs { std.os.Libc, pty.PtySys } {
+    let ready = true
+    for i in 0..w.batch.seats.len() {
+        let seat = w.batch.seats[i]
+        if seat.output.is_some() || seat.error.is_some() { continue }
+        if now >= w.deadline { w.batch.seats[i].error = .Some("timed out"); continue }
+        ready = false
+        if seat.reading { continue }
+        let .Some(session) = seat.session else { w.batch.seats[i].error = .Some("reviewer did not start"); continue }
+        let .Some(s) = core.sessions.get_view(session) else {
+            if !core.launches.contains(session) { w.batch.seats[i].error = .Some("the reviewer session was closed") }
+            continue
+        }
+        let .Some(state) = review_agent_state(s) else { w.batch.seats[i].grace = .None; continue }
+        if state != "ended" && (w.plan.printed || (seat.grace ?? 0) > now) { continue }
+        let read = ReviewRead {
+            provider: w.plan.run.provider.clone(), account: w.plan.account.clone(), root: w.plan.input.root.clone()
+            printed: if w.plan.printed { .Some(w.plan.dir.clone()) } else { .None }, transcript: seat.transcript.clone()
+            skills: w.batch.resolved.skills.clone()
+        }
+        w.batch.seats[i].reading = core.jobs.submit(Job.Review(.Read { id: w.plan.run.id, index: i, read, state }))
+    }
+    if !ready {
+        for seat in w.batch.seats { if seat.output.is_none() && seat.error.is_none() { return false } }
+    }
+    true
+}
+
+pub fn Core.settle_reviews(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if core.waiting_reviews.is_empty() { return }
+    let ids: Vec<proto.Id> = []
+    for id in core.waiting_reviews.keys_view() { ids.push(id) }
+    let now = std.sys.Clock.now()
+    for id in ids {
+        let .Some(w) = core.waiting_reviews.remove(id) else { continue }
+        let discard = core.review_cancelled(id) || w.plan.run.error.is_some()
+        if !discard && !core.check_reviewers(mut w, now) {
+            core.waiting_reviews.insert(id, w)
+            continue
+        }
+        for seat in w.batch.seats {
+            if seat.session is .Some(session) { core.spec_kill(session) }
+        }
+        if discard { core.discard_review(move w.plan); continue }
+        w.plan.run.stage = .Some(.Validate)
+        core.publish_review(w.plan.run)
+        let suppressions = active_suppressions(mut core.reviews, w.plan.project, review_time()) catch { e => {
+            w.plan.run.coverage.notes.push("could not read feedback: ${e.text()}")
+            []
+        } }
+        let previous = core.previous_review(w.plan.run)
+        let _ = core.jobs.submit(Job.Review(.Validate { waiting: w, redactor: core.redactor.clone(), suppressions, previous }))
+    }
+}
+
+priv fn Core.previous_review(mut core: Core, run: proto.ReviewRun) -> Option<(proto.ReviewRun, Vec<proto.Finding>)> needs { std.sys.Fs } {
+    let runs = core.reviews.review_runs(run.workspace_id, 100) catch { _ => return .None }
+    for other in runs {
+        if other.status is .Completed && other.created_at.before(run.created_at) && review.same_lineage(run, other) {
+            return (try core.read_review(other.id)).ok()
+        }
+    }
+    .None
+}

@@ -52,6 +52,8 @@ pub linear enum Job {
     ApproveSandbox { reply: Reply, workspace: proto.Id, root: str, hash: str }
     Sandbox(SandboxJob)
     TrustPacks { reply: Reply, dir: str, launch: AgentLaunch }
+    Review(ReviewJob)
+    BuildReview { plan: ReviewPlan, settings: PackSettings, redactor: review.Redactor, stop: std.sync.Shared<std.sync.Atomic<u64>> }
 }
 
 @derive(Eq, Show)
@@ -95,6 +97,7 @@ pub linear enum Done {
     SandboxApproved { reply: Reply, workspace: proto.Id, hash: Result<str, proto.ProtocolError> }
     SandboxFinished(proto.SandboxRun)
     TrustReady { reply: Reply, launch: AgentLaunch, error: Option<str> }
+    Review(ReviewDone)
 }
 
 pub linear struct Jobs {
@@ -289,6 +292,12 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
         .ApproveSandbox { reply, workspace, root, hash } => .SandboxApproved { reply, workspace, hash: check_approval(root, move hash) }
         .Sandbox(job) => .SandboxFinished(run_sandbox(job))
         .TrustPacks { reply, dir, launch } => .TrustReady { reply, launch, error: ensure_private_dir(dir) }
+        .Review(j) => .Review(run_review_job(move j, log))
+        .BuildReview { plan, settings, redactor, stop } => {
+            let finished = build_review(move plan, move settings, redactor, stop)
+            std.sync.Shared.release_atomic(move stop)
+            .Review(finished)
+        }
     }
 }
 
@@ -331,6 +340,8 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .SuggestActions { .. } | .PrepareTask { .. } | .ProbePort { .. } => {}
         .Spec(_) => {}
         .ReviewConfig { .. } | .ReviewDiff { .. } | .ReviewChange { .. } | .ApproveSandbox { .. } | .Sandbox(_) | .TrustPacks { .. } => {}
+        .Review(_) => {}
+        .BuildReview { stop, .. } => std.sync.Shared.release_atomic(move stop)
     }
 }
 
@@ -348,6 +359,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         .TaskPrepared { .. } | .PortProbed { .. } => {}
         .Spec(_) => {}
         .ReviewSettings { .. } | .ReviewChange { .. } | .SandboxApproved { .. } | .SandboxFinished(_) | .TrustReady { .. } => {}
+        .Review(_) => {}
     }
 }
 

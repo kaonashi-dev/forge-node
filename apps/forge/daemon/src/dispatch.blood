@@ -181,6 +181,8 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .GetSandboxChecks { sandbox_run_id } => .Now(try core.get_sandbox(sandbox_run_id))
         .ApproveSandboxChecks { workspace_id, file_hash } => core.approve_sandbox(reply, workspace_id, move file_hash)
         .TrustReviewPacks { workspace_id, provider_id, profile_id } => core.trust_packs(reply, kind, workspace_id, move provider_id, profile_id)
+        .StartReview { target, tier, provider, profile_id, preset, instructions, model, effort, reviewers } => core.start_review(reply, kind, .StartReview { target, tier, provider, profile_id, preset, instructions, model, effort, reviewers })
+        .CancelReview { review_id } => .Now(try core.cancel_review(review_id))
         other => .Now(.Err(not_available(request_name(other))))
     }
 }

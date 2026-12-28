@@ -19,7 +19,7 @@ pub fn open_reviews(db: store.Db, home: str, log: Log) -> store.Conn needs { std
     move c
 }
 
-priv fn sweep_review_path(path: str, log: Log) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+pub fn sweep_review_path(path: str, log: Log) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let st = std.sys.Fs.lstat(path) catch { e => {
         if !(e.kind is .NotFound) { log.warn("inspect $path: ${e.kind.message()}") }
         return
