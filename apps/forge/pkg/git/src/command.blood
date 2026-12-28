@@ -1,0 +1,221 @@
+/// `git` as a captured subprocess on `proc` (ADR-008): a stable locale, no prompts, no editor,
+/// its own process group, and a budget. Network commands get their own longer budget and an
+/// `ssh` that fails instead of asking, because `GIT_TERMINAL_PROMPT=0` does not reach `ssh`.
+namespace git
+
+/// Per-command budget for local commands (ADR-008).
+pub const GIT_TIMEOUT_MS: u64 = 30_000
+
+/// Budget for a command that talks to a remote: a first fetch of a large repository
+/// legitimately takes minutes. A documented deviation from ADR-008's single budget.
+pub const GIT_NETWORK_TIMEOUT_MS: u64 = 120_000
+
+/// Most a bounded capture keeps of either stream.
+pub const MAX_CAPTURE_BYTES: u64 = 8 * 1024 * 1024
+
+/// Stderr kept by `run_git_prefix`, whatever its stdout limit.
+const PREFIX_STDERR_BYTES: u64 = 64 * 1024
+
+// `accept-new` pins a host on first contact and still detects a changed key later.
+const SSH_BATCH_COMMAND: str = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
+
+pub enum Error {
+    /// `rev-parse --show-toplevel` failed: the path is not inside a repository.
+    NotAGitRepo(str)
+    CommandFailed { args: Vec<str>, stderr: str, status: i32 }
+    /// The command outlived its budget and its process group was killed.
+    Timeout { timeout_ms: u64 }
+    InvalidBranchName { branch: str, reason: str }
+    /// The branch is already checked out in the worktree at `path`.
+    Conflict { branch: str, path: str }
+    /// A stream passed `limit` and the command was killed.
+    OutputLimit { limit: u64 }
+    Io(std.sys.IoError)
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NotAGitRepo(path) => "not a git repository: $path"
+        .CommandFailed { args, stderr, status } => "git ${quoted_list(args)} failed (status $status): $stderr"
+        .Timeout { timeout_ms } => "git command timed out after ${timeout_ms / 1000}s"
+        .InvalidBranchName { branch, reason } => "invalid branch name ${std.text.fmt_quoted(branch)}: $reason"
+        .Conflict { branch, path } => "branch ${std.text.fmt_quoted(branch)} is already checked out at $path"
+        .OutputLimit { limit } => "git output exceeds $limit-byte capture budget"
+        .Io(io) => "$io"
+    }
+}
+
+priv fn quoted_list(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(std.text.fmt_quoted(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// A completed `git`, whatever its exit: a non-zero status is an answer the caller reads.
+@derive(Eq, Show)
+pub struct Output {
+    pub stdout: str
+    pub stderr: str
+    /// The exit code, or `-1` when the process was signalled or killed.
+    pub status: i32
+    /// A stream passed its cap: what is held is its prefix.
+    pub truncated: bool = false
+}
+
+pub fn Output.success(o: Output) -> bool { o.status == 0 }
+
+pub fn Output.stdout_trimmed(o: Output) -> str { o.stdout.trim() }
+
+/// `o` unless a stream was cut, for a reader whose answer would look exhaustive while missing
+/// its tail.
+pub fn Output.complete(move o: Output) -> Output fails { Error } {
+    if o.truncated { fail Error.OutputLimit { limit: MAX_CAPTURE_BYTES } }
+    o
+}
+
+/// `o` when it succeeded, otherwise `CommandFailed` with `args` and the trimmed stderr.
+pub fn Output.ok(move o: Output, args: [str]) -> Output fails { Error } {
+    if o.success() { return o }
+    fail Error.CommandFailed { args: owned(args), stderr: o.stderr.trim(), status: o.status }
+}
+
+priv fn owned(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        out.push(a.clone())
+    }
+    out
+}
+
+priv fn failed(args: [str], stderr: str) -> Error {
+    Error.CommandFailed { args: owned(args), stderr: stderr.clone(), status: -1 }
+}
+
+@derive(Copy, Eq)
+priv enum Capture {
+    /// Keep a prefix and discard the rest without killing: a commit whose hook talks too
+    /// much still has to finish.
+    Drain
+    /// Kill and fail `OutputLimit`.
+    Refuse
+    /// Kill and keep what fit of stdout, reporting the cut.
+    Prefix
+}
+
+priv struct Call {
+    repo: str = ""
+    args: Vec<str>
+    timeout_ms: u64 = GIT_TIMEOUT_MS
+    network: bool = false
+    index: str = ""
+    capture: Capture = .Drain
+    limit: u64 = MAX_CAPTURE_BYTES
+    input: Option<Vec<u8>> = .None
+}
+
+/// `git` with `args`, inside `repo` (via `-C`) unless it is empty.
+pub fn run_git(repo: str, args: [str]) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (out, _) = call(Call { repo: repo.clone(), args: owned(args) })?
+    out
+}
+
+/// Kill and refuse a command whose stdout or stderr passes `limit` (itself capped at 8 MiB).
+pub fn run_git_bounded(repo: str, args: [str], limit: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (out, _) = call(Call { repo: repo.clone(), args: owned(args), capture: .Refuse, limit: std.num.min(limit, MAX_CAPTURE_BYTES) })?
+    out
+}
+
+/// Keep the first `limit` bytes of stdout and kill the group once it passes them; true when
+/// anything was cut. A cut command was killed, so its status says nothing about the prefix.
+/// Stderr has its own cap, and passing that also cuts.
+pub fn run_git_prefix(repo: str, args: [str], limit: u64) -> (Output, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    call(Call { repo: repo.clone(), args: owned(args), capture: .Prefix, limit: std.num.min(limit, MAX_CAPTURE_BYTES) })?
+}
+
+/// A command that opens a socket: its own budget, `ssh` in batch mode, every askpass disabled.
+pub fn run_git_network(repo: str, args: [str], timeout_ms: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (out, _) = call(Call { repo: repo.clone(), args: owned(args), timeout_ms, network: true, capture: .Refuse })?
+    out
+}
+
+/// `run_git` against the index file at `index` instead of the checkout's own.
+pub fn run_git_with_index(repo: str, index: str, args: [str]) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (out, _) = call(Call { repo: repo.clone(), args: owned(args), index: index.clone() })?
+    out
+}
+
+/// `run_git_bounded` with `input` written to stdin; stdout is kept as bytes.
+pub fn run_git_input(repo: str, args: [str], move input: Vec<u8>, limit: u64) -> proc.Output needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let c = Call { repo: repo.clone(), args: owned(args), capture: .Refuse, limit: std.num.min(limit, MAX_CAPTURE_BYTES), input: .Some(move input) }
+    raw(c)?
+}
+
+priv fn call(c: Call) -> (Output, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = raw(c)?
+    let cut = out.truncated
+    let status: i32 = if out.status is .Code(code) { code.to_i32() } else { -1 }
+    (Output { stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr), status, truncated: cut }, cut)
+}
+
+priv fn raw(c: Call) -> proc.Output needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args: Vec<str> = []
+    if !c.repo.is_empty() {
+        args.push("-C")
+        args.push(c.repo.clone())
+    }
+    for a in c.args {
+        args.push(a.clone())
+    }
+    let env: Vec<(str, str)> = [
+        ("LC_ALL", "C")
+        ("GIT_TERMINAL_PROMPT", "0")
+        // A sequencer `--continue` opens an editor for the message it already has; with no
+        // terminal it would sit there until the budget killed it.
+        ("GIT_EDITOR", "true")
+        ("GIT_SEQUENCE_EDITOR", "true")
+    ]
+    if !c.index.is_empty() {
+        env.push(("GIT_INDEX_FILE", c.index.clone()))
+    }
+    if c.network {
+        env.push(("GIT_SSH_COMMAND", SSH_BATCH_COMMAND))
+        env.push(("GIT_ASKPASS", "/usr/bin/false"))
+        env.push(("SSH_ASKPASS", "/usr/bin/false"))
+        env.push(("SSH_ASKPASS_REQUIRE", "never"))
+        env.push(("GIT_CONFIG_PARAMETERS", "'credential.interactive=never'"))
+    }
+    let spec = proc.Spec {
+        program: "git"
+        args
+        env: .Overlay(env)
+        stdin: c.input.clone()
+        timeout_ms: c.timeout_ms
+        stdout_cap: c.limit
+        stderr_cap: if c.capture == .Prefix { PREFIX_STDERR_BYTES } else { c.limit }
+        overflow: if c.capture == .Drain { .Drain } else { .Kill }
+    }
+    let out = match (try proc.run(spec)) {
+        .Ok(o) => o
+        .Err(e) => fail Error.Io(e)
+    }
+    if out.timed_out { fail Error.Timeout { timeout_ms: c.timeout_ms } }
+    if out.truncated && c.capture == .Refuse { fail Error.OutputLimit { limit: c.limit } }
+    out
+}
+
+/// The git-managed file or directory `name` for the worktree at `dir`, through
+/// `rev-parse --git-path`: a linked worktree keeps its `MERGE_HEAD` and `rebase-merge/` under
+/// `.git/worktrees/<name>/`, and only git knows which. None when git cannot answer or the path
+/// does not exist.
+pub fn git_path(dir: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = run_git(dir, ["rev-parse", "--git-path", name.clone()]) ?? return .None
+    if !out.success() { return .None }
+    let reported = out.stdout_trimmed()
+    if reported.is_empty() { return .None }
+    let full = if reported.starts_with("/") { reported } else { std.path.join(dir, reported) }
+    if std.sys.Fs.exists(full) ?? false { .Some(full) } else { .None }
+}

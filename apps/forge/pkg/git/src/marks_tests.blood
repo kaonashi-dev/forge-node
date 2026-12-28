@@ -1,0 +1,97 @@
+namespace git
+
+priv fn lines_of(marks: Vec<Mark>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in marks {
+        out.push(m.line)
+    }
+    out
+}
+
+test "hunk content can resemble file headers" {
+    let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- old\n+++ new\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -2 +2 @@\n-before\n+after\n"
+    let first = hunk_at(patch, 1) ?? Hunk { line: 0 }
+    assert first.before == ["-- old"] && first.after == ["++ new"]
+    let second = hunk_at(patch, 2) ?? Hunk { line: 0 }
+    assert second.before == ["before"] && second.after == ["after"]
+}
+
+test "an added run marks every line it covers" {
+    assert marks_from_hunks("@@ -0,0 +3,2 @@\n", 10) == [Mark { line: 3, kind: .Added }, Mark { line: 4, kind: .Added }]
+}
+
+test "a one-line hunk has an implicit count of one" {
+    assert marks_from_hunks("@@ -5 +5 @@\n", 10) == [Mark { line: 5, kind: .Modified }]
+}
+
+test "a removal anchors at the line that took its place" {
+    assert marks_from_hunks("@@ -4,3 +3,0 @@\n", 10) == [Mark { line: 3, kind: .Deleted }]
+}
+
+test "a grown replacement is modified, then added" {
+    assert marks_from_hunks("@@ -2,1 +2,3 @@\n", 10) == [Mark { line: 2, kind: .Modified }, Mark { line: 3, kind: .Added }, Mark { line: 4, kind: .Added }]
+}
+
+// The gutter is drawn against the buffer, so a mark past its end would point at no row.
+test "marks are clamped to the document" {
+    assert marks_from_hunks("@@ -0,0 +9,4 @@\n", 10) == [Mark { line: 9, kind: .Added }, Mark { line: 10, kind: .Added }]
+    assert marks_from_hunks("@@ -4,3 +99,0 @@\n", 10) == [Mark { line: 10, kind: .Deleted }]
+}
+
+test "one line carries one mark, in order" {
+    assert lines_of(marks_from_hunks("@@ -0,0 +5,1 @@\n@@ -1,1 +5,1 @@\n@@ -0,0 +2,1 @@\n", 10)) == [2, 5]
+}
+
+test "noise and malformed headers are skipped" {
+    for patch in ["", "diff --git a/x b/x\n", "@@ broken @@\n", "@@ -x,y +z,w @@\n", "@@\n", "@@ -1,1 @@\n"] {
+        assert marks_from_hunks(patch, 10).is_empty()
+    }
+}
+
+test "a hunk carries what it replaced" {
+    let patch = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n-let x = 1;\n+let x = 2;\n+let y = 3;\n@@ -9,2 +10 @@\n-gone();\n-also_gone();\n+kept();\n"
+    let first = hunk_at(patch, 1) ?? Hunk { line: 0 }
+    assert first.before == ["let x = 1;"]
+    assert first.after == ["let x = 2;", "let y = 3;"]
+    assert first.line == 1 && !first.truncated
+    assert (hunk_at(patch, 2) ?? Hunk { line: 0 }).line == 1
+    let second = hunk_at(patch, 10) ?? Hunk { line: 0 }
+    assert second.before == ["gone();", "also_gone();"]
+    assert second.after == ["kept();"]
+}
+
+test "a deletion is found at the line it is anchored to" {
+    let hunk = hunk_at("@@ -4,2 +3,0 @@\n-one();\n-two();\n", 3) ?? Hunk { line: 0 }
+    assert hunk.before == ["one();", "two();"] && hunk.after.is_empty()
+}
+
+test "a line outside every hunk has no details" {
+    assert hunk_at("@@ -1 +1 @@\n-a\n+b\n", 5).is_none()
+    assert hunk_at("", 1).is_none()
+}
+
+test "an enormous hunk is truncated rather than cut silently" {
+    let patch = "@@ -1,0 +1,400 @@\n"
+    for n in 0..400 {
+        patch.push("+line $n\n")
+    }
+    let hunk = hunk_at(patch, 1) ?? Hunk { line: 0 }
+    assert hunk.after.len() == MAX_DETAIL_LINES && hunk.truncated
+}
+
+test "marks and the hunk under one of them from a real working tree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        write(std.path.join(p, "a.txt"), "one\ntwo\nthree\n")?
+        commit_all(p, "a")?
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\nfour\n")?
+        assert file_marks(p, "a.txt", 4)? == [Mark { line: 2, kind: .Modified }, Mark { line: 4, kind: .Added }]
+        let hunk = file_hunk(p, "a.txt", 2)? ?? Hunk { line: 0 }
+        assert hunk.before == ["two"] && hunk.after == ["TWO"]
+        write(std.path.join(p, "new.txt"), "x\ny\n")?
+        assert lines_of(file_marks(p, "new.txt", 2)?) == [1, 2]
+    }
+}

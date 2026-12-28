@@ -1,0 +1,437 @@
+/// Read-only repository queries. They report what git says; the daemon maps it into domain
+/// objects.
+namespace git
+
+/// One ref as `for-each-ref` reports it.
+@derive(Eq, Show)
+pub struct RefEntry {
+    /// Without `refs/heads/` or the remote prefix.
+    pub name: str
+    /// None for a local branch.
+    pub remote: Option<str> = .None
+    /// The tracked upstream, `origin/main` form.
+    pub upstream: Option<str> = .None
+    /// Committer date of the tip, Unix seconds.
+    pub committed_at: Option<i64> = .None
+    pub subject: Option<str> = .None
+}
+
+/// `git status --porcelain=v2 --branch`, summarized.
+@derive(Eq, Show)
+pub struct RepoStatus {
+    /// None when detached.
+    pub branch: Option<str> = .None
+    /// Any tracked change or untracked file.
+    pub dirty: bool = false
+    /// None when unborn.
+    pub head: Option<str> = .None
+    pub ahead: Option<u32> = .None
+    pub behind: Option<u32> = .None
+}
+
+/// One entry of `git worktree list --porcelain`.
+@derive(Eq, Show)
+pub struct WorktreeEntry {
+    pub path: str
+    /// Without `refs/heads/`; none when detached or bare.
+    pub branch: Option<str> = .None
+    pub head: Option<str> = .None
+    pub bare: bool = false
+    pub detached: bool = false
+    pub locked: bool = false
+    /// Its `gitdir` points nowhere: what a directory deleted by hand leaves behind, still listed
+    /// until a `worktree prune`.
+    pub prunable: bool = false
+}
+
+/// Whether this entry names no live checkout. A locked entry is not stale: locked says the
+/// user does not want it pruned, not that it is missing.
+pub fn WorktreeEntry.is_stale(e: WorktreeEntry) -> bool needs { std.sys.Fs } {
+    e.prunable || !(std.sys.Fs.exists(e.path) ?? false)
+}
+
+@derive(Eq, Show)
+pub struct IgnoredPath {
+    /// Relative to the repository root, with no trailing slash.
+    pub path: str
+    /// An ignore rule matches it; false for merely untracked.
+    pub ignored: bool
+}
+
+const MAX_EXCLUDE_BYTES: u64 = 1024 * 1024
+const EXCLUDE_BEGIN: str = "# >>> forge: shared files (managed, do not edit)"
+const EXCLUDE_END: str = "# <<< forge"
+const SHORT_COMMIT_LEN: u64 = 7
+/// A listing of a review's configuration may name thousands of paths.
+const LISTING_BYTES: u64 = 1024 * 1024
+
+/// The top-level working directory containing `path`.
+pub fn discover_root(path: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(path, ["rev-parse", "--show-toplevel"])?
+    if !out.success() { fail Error.NotAGitRepo(path.clone()) }
+    out.stdout_trimmed()
+}
+
+/// The repository's common git directory, absolute: the one location every worktree of a
+/// project agrees on.
+pub fn common_dir(repo: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let dir = out.stdout_trimmed()
+    if !out.success() || dir.is_empty() { fail Error.NotAGitRepo(repo.clone()) }
+    dir
+}
+
+/// A tracked file needs no sharing rule: git already puts it in every worktree.
+pub fn is_tracked(repo: str, relative: str) -> bool needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["ls-files", "--error-unmatch", "--", relative.clone()])?
+    out.success()
+}
+
+/// Paths git ignores, and untracked ones, as `status --ignored=matching` names them: an ignored
+/// directory is one entry, not every file under it.
+pub fn ignored_paths(repo: str) -> Vec<IgnoredPath> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let ran = run_git(repo, ["status", "--porcelain", "--ignored=matching", "--no-renames", "-z"])?
+    let out = ran.complete()?
+    if !out.success() {
+        fail Error.CommandFailed { args: ["status", "--porcelain", "--ignored=matching"], status: out.status, stderr: out.stderr.clone() }
+    }
+    let found: Vec<IgnoredPath> = []
+    for record in out.stdout.split("\u{0}") {
+        let (rest, ignored) = if record.starts_with("!! ") {
+            (record[3..].clone(), true)
+        } else if record.starts_with("?? ") {
+            (record[3..].clone(), false)
+        } else {
+            continue
+        }
+        let path = trim_end_all(rest, "/")
+        if path.is_empty() || path == ".git" { continue }
+        found.push(IgnoredPath { path, ignored })
+    }
+    found
+}
+
+/// Rewrite the block of ignore rules Forge manages in the common `info/exclude`, keeping every
+/// line outside its delimiters; empty `patterns` removes the block.
+pub fn set_local_excludes(repo: str, patterns: [str]) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let info = std.path.join(common_dir(repo)?, "info")
+    let file = std.path.join(info, "exclude")
+    let existing = match (try read_capped(file, MAX_EXCLUDE_BYTES)) {
+        .Ok(text) => text
+        .Err(e) => if e.kind is .NotFound { "" } else { fail Error.Io(e.clone()) }
+    }
+    let kept = ""
+    let inside = false
+    for line in existing.lines() {
+        let t = line.trim()
+        if t == EXCLUDE_BEGIN {
+            inside = true
+            continue
+        }
+        if t == EXCLUDE_END {
+            inside = false
+            continue
+        }
+        if !inside {
+            kept.push(line)
+            kept.push("\n")
+        }
+    }
+    while kept.ends_with("\n\n") {
+        kept = kept[..kept.len() - 1].clone()
+    }
+    if !patterns.is_empty() {
+        if !kept.is_empty() && !kept.ends_with("\n") { kept.push("\n") }
+        kept.push(EXCLUDE_BEGIN)
+        kept.push("\n")
+        for p in patterns {
+            kept.push(p)
+            kept.push("\n")
+        }
+        kept.push(EXCLUDE_END)
+        kept.push("\n")
+    }
+    match (try std.sys.Fs.make_dir_all(info)) {
+        .Ok(_) => ()
+        .Err(e) => fail Error.Io(e.clone())
+    }
+    match (try std.sys.Fs.write(file, std.bytes.of_str(kept))) {
+        .Ok(_) => ()
+        .Err(e) => fail Error.Io(e.clone())
+    }
+}
+
+/// The file's text, refused unread when its size passes `cap`.
+priv fn read_capped(path: str, cap: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if !(st.kind is .File) { fail std.sys.io(.Invalid, path) }
+    if st.len > cap { fail std.sys.io(.Invalid, path) }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > cap { fail std.sys.io(.Invalid, path) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// None when HEAD is detached or unborn.
+pub fn current_branch(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    if !out.success() { return .None }
+    let branch = out.stdout_trimmed()
+    if branch.is_empty() || branch == "HEAD" { .None } else { .Some(branch) }
+}
+
+/// The full hash HEAD points at; none before the first commit or when git cannot answer. A
+/// session's baseline, so a failure here never stops a session from starting.
+pub fn head_commit(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(repo, ["rev-parse", "--verify", "HEAD"]) ?? return .None
+    if !out.success() { return .None }
+    non_empty(out.stdout_trimmed())
+}
+
+/// Whether `commit` still resolves to a commit; a rebase or an amend can unmoor a baseline.
+pub fn commit_exists(repo: str, commit: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(repo, ["rev-parse", "--verify", "--quiet", "$commit^{commit}"]) ?? return false
+    out.success()
+}
+
+/// Whether `oid` names any object, a tree as much as a commit.
+pub fn object_exists(repo: str, oid: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if oid.starts_with("-") { return false }
+    let out = run_git(repo, ["cat-file", "-e", oid.clone()]) ?? return false
+    out.success()
+}
+
+/// The common ancestor of every commit in `commits`, in one `merge-base --octopus`; a single
+/// input is itself.
+pub fn merge_base(repo: str, commits: [str]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    if commits.is_empty() { return .None }
+    if commits.len() == 1 { return .Some(commits[0].clone()) }
+    let args: Vec<str> = ["merge-base", "--octopus"]
+    for c in commits {
+        args.push(c.clone())
+    }
+    let out = run_git(repo, args) ?? return .None
+    if !out.success() { return .None }
+    non_empty(out.stdout_trimmed())
+}
+
+/// `commit` abbreviated the way git prints it.
+pub fn short_commit(commit: str) -> str {
+    commit[..commit.floor_char_boundary(std.num.min(SHORT_COMMIT_LEN, commit.len()))].clone()
+}
+
+/// The target of `origin/HEAD`, without `refs/remotes/origin/`.
+pub fn default_branch(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD"])?
+    if !out.success() { return .None }
+    let full = out.stdout_trimmed()
+    non_empty(after(full, "refs/remotes/origin/") ?? full)
+}
+
+/// The branch a pull request from this checkout would target: `requested`, else `origin`'s
+/// default, else a local `main` or `master`; none when none of those names a commit. A
+/// requested ref starting with `-` is refused rather than handed to git as an option.
+pub fn compare_base(repo: str, requested: Option<str>) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    if requested is .Some(r) {
+        if r.is_empty() || r.starts_with("-") || !commit_exists(repo, r) { return .None }
+        return .Some(r.clone())
+    }
+    let candidates: Vec<str> = []
+    if (default_branch(repo) ?? .None) is .Some(branch) {
+        candidates.push("origin/$branch")
+    }
+    candidates.push("main")
+    candidates.push("master")
+    for c in candidates {
+        if commit_exists(repo, c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// The parsed `status --porcelain=v2 --branch`. A prefix is still the whole answer: the
+/// headers come first and one entry is enough to say dirty.
+pub fn status(repo: str) -> RepoStatus needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["status", "--porcelain=v2", "--branch"]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?
+    parse_porcelain_status(out.stdout)
+}
+
+/// Local branch names.
+pub fn list_branches(repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["branch", "--list", "--format=%(refname:short)"]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?.complete()?
+    let names: Vec<str> = []
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() { names.push(t) }
+    }
+    names
+}
+
+/// Every local and remote-tracking branch, newest commit first, in one `for-each-ref`. The
+/// remote's `HEAD` symref is dropped: it stands for a branch, it is not one.
+pub fn list_refs(repo: str) -> Vec<RefEntry> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    // Tab-separated with the subject last, so a tab inside it cannot shift a field.
+    let args = ["for-each-ref", "--sort=-committerdate", "--format=%(refname)\t%(upstream:short)\t%(committerdate:unix)\t%(contents:subject)", "refs/heads", "refs/remotes"]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?.complete()?
+    parse_refs(out.stdout)
+}
+
+/// Each remote once, with its fetch URL.
+pub fn list_remotes(repo: str) -> Vec<proto.Remote> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["remote", "-v"]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?.complete()?
+    let seen: Vec<proto.Remote> = []
+    for line in out.stdout.lines() {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 3 || parts[2] != "(fetch)" { continue }
+        let known = false
+        for r in seen {
+            if r.name == parts[0] { known = true }
+        }
+        if !known {
+            seen.push(proto.Remote { name: parts[0].clone(), url: parts[1].clone() })
+        }
+    }
+    seen
+}
+
+pub fn list_worktrees(repo: str) -> Vec<WorktreeEntry> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["worktree", "list", "--porcelain"]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?.complete()?
+    parse_worktrees(out.stdout)
+}
+
+pub fn parse_porcelain_status(text: str) -> RepoStatus {
+    let st = RepoStatus {}
+    for line in text.lines() {
+        if after(line, "# branch.head ") is .Some(rest) {
+            let head = rest.trim()
+            st.branch = if head == "(detached)" { .None } else { .Some(head) }
+        } else if after(line, "# branch.ab ") is .Some(rest) {
+            for token in std.text.split_whitespace(rest) {
+                if after(token, "+") is .Some(a) {
+                    st.ahead = parse_u32(a)
+                } else if after(token, "-") is .Some(b) {
+                    st.behind = parse_u32(b)
+                }
+            }
+        } else if after(line, "# branch.oid ") is .Some(rest) {
+            // `(initial)` is git's word for an unborn HEAD, not an object id.
+            let oid = rest.trim()
+            st.head = if oid == "(initial)" { .None } else { .Some(oid) }
+        } else if line.starts_with("#") {
+        } else if !line.trim().is_empty() {
+            st.dirty = true
+        }
+    }
+    st
+}
+
+pub fn parse_refs(text: str) -> Vec<RefEntry> {
+    let out: Vec<RefEntry> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let fields = std.text.splitn(line, "\t", 4)
+        let refname = fields[0].clone()
+        let upstream: str = fields.get_cloned(1) ?? ""
+        let date: str = fields.get_cloned(2) ?? ""
+        let subject: str = fields.get_cloned(3) ?? ""
+        let (name, remote) = if after(refname, "refs/heads/") is .Some(rest) {
+            (rest, Option<str>.None)
+        } else if after(refname, "refs/remotes/") is .Some(rest) {
+            let at = rest.find("/") ?? continue
+            let branch = rest[at + 1..].clone()
+            if branch == "HEAD" { continue }
+            (branch, Option<str>.Some(rest[..at].clone()))
+        } else {
+            continue
+        }
+        if name.is_empty() { continue }
+        out.push(RefEntry {
+            name
+            remote
+            upstream: non_empty(upstream)
+            committed_at: parse_i64(date)
+            subject: non_empty(subject.trim())
+        })
+    }
+    out
+}
+
+/// Records separated by blank lines, each a `worktree <path>` line and attribute lines.
+pub fn parse_worktrees(text: str) -> Vec<WorktreeEntry> {
+    let entries: Vec<WorktreeEntry> = []
+    let current: Option<WorktreeEntry> = .None
+    for line in text.lines() {
+        if line.is_empty() {
+            if std.mem.take(mut current) is .Some(e) { entries.push(e) }
+            continue
+        }
+        if after(line, "worktree ") is .Some(path) {
+            if std.mem.take(mut current) is .Some(e) { entries.push(e) }
+            current = .Some(WorktreeEntry { path })
+        } else if current is .Some(e) {
+            let entry = e.clone()
+            if after(line, "HEAD ") is .Some(head) {
+                entry.head = .Some(head)
+            } else if after(line, "branch ") is .Some(branch) {
+                entry.branch = .Some(after(branch, "refs/heads/") ?? branch)
+            } else if line == "bare" {
+                entry.bare = true
+            } else if line == "detached" {
+                entry.detached = true
+            } else if line == "locked" || line.starts_with("locked ") {
+                entry.locked = true
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                entry.prunable = true
+            }
+            current = .Some(entry)
+        }
+    }
+    if std.mem.take(mut current) is .Some(e) { entries.push(e) }
+    entries
+}
+
+/// Every blob under `dir` at `rev` with its size in bytes, sorted by path.
+pub fn tree_entries(repo: str, rev: str, dir: str) -> Vec<(str, u64)> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if rev.is_empty() || rev.starts_with("-") {
+        fail Error.CommandFailed { args: ["ls-tree", rev.clone()], stderr: "not a revision", status: -1 }
+    }
+    let args = ["ls-tree", "-r", "-l", "-z", "--full-tree", rev.clone(), "--", dir.clone()]
+    let ran = run_git_bounded(repo, args, LISTING_BYTES)?
+    let out = ran.ok(args)?
+    let entries: Vec<(str, u64)> = []
+    for record in out.stdout.split("\u{0}") {
+        let tab = record.find("\t") ?? continue
+        let meta = std.text.split_whitespace(record[..tab])
+        if meta.len() < 4 || meta[1] != "blob" { continue }
+        let size = parse_u64(meta[3]) ?? continue
+        entries.push((record[tab + 1..].clone(), size))
+    }
+    entries.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    entries
+}
+
+/// Paths under `dir` whose working-tree content differs from `base`: tracked changes, staged
+/// or not, and untracked files that are not ignored.
+pub fn changed_paths(repo: str, base: str, dir: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let listings: Vec<Vec<str>> = [
+        ["diff", "--name-only", "-z", "--no-renames", base.clone(), "--", dir.clone()]
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", dir.clone()]
+    ]
+    let paths: Vec<str> = []
+    for args in listings {
+        let ran = run_git_bounded(repo, args, LISTING_BYTES)?
+        let out = ran.ok(args)?
+        for p in out.stdout.split("\u{0}") {
+            if !p.is_empty() { paths.push(p.clone()) }
+        }
+    }
+    sort_dedup(mut paths)
+    paths
+}

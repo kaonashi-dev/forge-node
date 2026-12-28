@@ -1,0 +1,432 @@
+namespace git
+
+const FULL_RESPONSE: str = r#"{
+  "data": {
+    "viewer": { "login": "octocat" },
+    "p0": {
+      "nameWithOwner": "acme/widgets",
+      "pullRequests": {
+        "totalCount": 1,
+        "nodes": [{
+          "number": 42,
+          "title": "Make widgets faster",
+          "url": "https://github.com/acme/widgets/pull/42",
+          "body": "Details",
+          "isDraft": false,
+          "createdAt": "2026-08-20T10:00:00Z",
+          "updatedAt": "2026-08-25T10:00:00Z",
+          "author": { "login": "alice" },
+          "repository": { "nameWithOwner": "acme/widgets" },
+          "baseRefName": "main",
+          "headRefName": "faster",
+          "reviewDecision": "APPROVED",
+          "additions": 12,
+          "deletions": 3,
+          "changedFiles": 2,
+          "comments": { "totalCount": 4 },
+          "labels": { "nodes": [{ "name": "performance", "color": "ff0000" }] },
+          "assignees": { "nodes": [{ "login": "octocat" }] },
+          "reviewRequests": { "nodes": [
+            { "requestedReviewer": { "login": "bob" } },
+            { "requestedReviewer": { "slug": "core-team" } }
+          ] }
+        }]
+      }
+    },
+    "rateLimit": { "cost": 1, "remaining": 4999 }
+  }
+}"#
+
+priv fn repo_ref(host: str, owner: str, name: str) -> GhRepo {
+    GhRepo { host: host.clone(), owner: owner.clone(), name: name.clone() }
+}
+
+priv fn gh_output(status: i32, stdout: str, stderr: str) -> GhOutput {
+    GhOutput { stdout: stdout.clone(), stderr: stderr.clone(), status }
+}
+
+priv fn parse_fixture(fixture: str, status: i32, repos: [GhRepo], include_all_repos: bool) -> PullRequestPage fails { Error } {
+    parse_graphql_response(gh_output(status, fixture, "gh: GraphQL error"), GhCli {}, ["api", "graphql"], repos[0].host, repos, include_all_repos)?
+}
+
+priv fn parse_single(fixture: str, status: i32) -> SinglePullRequest fails { Error } {
+    parse_single_response(gh_output(status, fixture, "gh: GraphQL error"), GhCli {}, ["api", "graphql"], repo_ref("github.com", "acme", "widgets"))?
+}
+
+test "one pull request reports its lifecycle, or GitHub's refusal" {
+    let found = parse_single(r#"{"data":{"viewer":{"login":"octocat"},"repository":{"nameWithOwner":"Acme/Widgets",
+        "pullRequest":{"state":"MERGED","number":7,"title":"Ship","url":"https://github.com/Acme/Widgets/pull/7",
+        "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","author":{"login":"alice"}}}}}"#, 0)?
+    assert found.viewer == .Some("octocat")
+    let (pr, state) = found.found ?? (GhPullRequest { host: "", repository: "", number: 0 }, PullRequestLifecycle.Unknown)
+    assert state == .Merged
+    assert pr.repository == "Acme/Widgets" && pr.number == 7
+    assert !found.auto_merge
+
+    let armed = parse_single(r#"{"data":{"repository":{"pullRequest":{"state":"OPEN","number":7,
+        "autoMergeRequest":{"enabledAt":"2026-01-02T00:00:00Z"},
+        "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}}}}"#, 0)?
+    assert armed.auto_merge
+    assert armed.found is .Some((_, .Open))
+
+    // gh exits 1 with usable data: the missing number is an answer, not a failure.
+    let missing = parse_single(r#"{"data":{"viewer":{"login":"octocat"},"repository":{"nameWithOwner":"acme/widgets","pullRequest":null}},
+        "errors":[{"type":"NOT_FOUND","path":["repository","pullRequest"],"message":"Could not resolve to a PullRequest with the number of 9."}]}"#, 1)?
+    assert missing.found.is_none()
+    assert (missing.message ?? "").contains("number of 9")
+
+    let refused: Result<SinglePullRequest, Error> = try parse_single(r#"{"errors":[{"message":"bad credentials"}]}"#, 1)
+    assert refused.is_err()
+}
+
+test "remote URL forms parse without classifying the host" {
+    let expected = repo_ref("github.com", "owner", "widgets")
+    for url in ["git@github.com:owner/widgets.git", "git@github.com:owner/widgets", "https://github.com/owner/widgets.git", "ssh://git@github.com/owner/widgets"] {
+        assert parse_remote_url(url) == .Some(expected.clone())
+    }
+    assert parse_remote_url("https://ghe.example.test/team/service.git") == .Some(repo_ref("ghe.example.test", "team", "service"))
+    assert parse_remote_url("git@gitlab.example.test:team/service.git") == .Some(repo_ref("gitlab.example.test", "team", "service"))
+    for invalid in ["", "/local/repository", "file:///owner/repo", "https://github.com/owner", "https://github.com/owner/repo/extra", "git@github.com:owner/.git", "git@github.com:owner/a b"] {
+        assert parse_remote_url(invalid).is_none()
+    }
+}
+
+test "a complete GraphQL fixture parses" {
+    let page = parse_fixture(FULL_RESPONSE, 0, [repo_ref("github.com", "acme", "widgets")], false)?
+    assert page.viewer == .Some("octocat")
+    assert page.failures.is_empty()
+    assert page.pull_requests.len() == 1
+    let pr = page.pull_requests[0].clone()
+    assert pr.repository == "acme/widgets" && pr.number == 42
+    assert pr.title == "Make widgets faster" && pr.body == "Details" && !pr.body_truncated
+    assert pr.author == "alice" && pr.base_ref == "main" && pr.head_ref == "faster"
+    assert pr.review_decision == .Some(.Approved)
+    assert pr.labels == [proto.PullRequestLabel { name: "performance", color: "ff0000" }]
+    assert pr.assignees == ["octocat"]
+    assert pr.review_requests == ["bob", "core-team"]
+    assert pr.additions == 12 && pr.deletions == 3 && pr.changed_files == 2
+    assert pr.comment_count == 4
+    assert pr.created_at == "2026-08-20T10:00:00Z"
+}
+
+test "good repositories survive an exit-one partial response" {
+    let fixture = r#"{
+      "data": {
+        "viewer": { "login": "octocat" },
+        "p0": { "nameWithOwner": "acme/good", "pullRequests": {
+          "totalCount": 1,
+          "nodes": [{ "number": 7, "title": "Good", "body": null,
+            "author": null, "labels": null, "assignees": { "nodes": null },
+            "reviewRequests": null, "comments": null }]
+        } },
+        "p1": null
+      },
+      "errors": [{ "type": "NOT_FOUND", "path": ["p1"], "message": "Could not resolve repository" }]
+    }"#
+    let page = parse_fixture(fixture, 1, [repo_ref("github.com", "acme", "good"), repo_ref("github.com", "acme", "private")], false)?
+    assert page.pull_requests.len() == 1
+    assert page.pull_requests[0].repository == "acme/good"
+    assert page.pull_requests[0].body == "" && page.pull_requests[0].author == ""
+    assert page.failures == [("acme/private", "Could not resolve repository")]
+}
+
+test "a repository with no pull requests is not an error" {
+    let fixture = r#"{"data":{"viewer":{"login":"octocat"},"p0":{"nameWithOwner":"acme/quiet","pullRequests":{"totalCount":0,"nodes":[]}}}}"#
+    let page = parse_fixture(fixture, 0, [repo_ref("github.com", "acme", "quiet")], false)?
+    assert page.pull_requests.is_empty() && page.failures.is_empty()
+}
+
+test "all-repository searches keep repository identity and deduplicate" {
+    let fixture = r#"{
+      "data": {
+        "viewer": { "login": "octocat" },
+        "p0": { "nameWithOwner": "acme/widgets", "pullRequests": { "nodes": [{ "number": 1, "title": "Explicit" }] } },
+        "assigned": { "nodes": [
+          { "number": 1, "title": "Duplicate", "repository": { "nameWithOwner": "acme/widgets" } },
+          { "number": 2, "title": "Assigned", "repository": { "nameWithOwner": "other/thing" } }
+        ] },
+        "reviewRequested": { "nodes": [ { "number": 3, "title": "Review", "repository": { "nameWithOwner": "third/repo" } } ] },
+        "authored": { "nodes": [ { "number": 4, "title": "Authored", "repository": { "nameWithOwner": "fourth/repo" } } ] }
+      }
+    }"#
+    let page = parse_fixture(fixture, 0, [repo_ref("github.com", "acme", "widgets")], true)?
+    assert page.pull_requests.len() == 4
+    assert page.pull_requests[0].title == "Explicit"
+    assert page.pull_requests[1].repository == "other/thing"
+    assert page.pull_requests[2].repository == "third/repo"
+    assert page.pull_requests[2].viewer_review_requested
+    assert page.pull_requests[3].repository == "fourth/repo"
+}
+
+test "the review-requested search marks team requests in registered repositories" {
+    let fixture = r#"{
+      "data": {
+        "viewer": { "login": "octocat" },
+        "p0": { "nameWithOwner": "acme/widgets", "pullRequests": {
+          "nodes": [{ "number": 1, "title": "For the team",
+            "reviewRequests": { "nodes": [{ "requestedReviewer": { "slug": "core" } }] } }]
+        } },
+        "reviewRequested": { "nodes": [
+          { "number": 1, "title": "For the team", "repository": { "nameWithOwner": "acme/widgets" } },
+          { "number": 9, "title": "Elsewhere", "repository": { "nameWithOwner": "other/thing" } }
+        ] }
+      }
+    }"#
+    let page = parse_fixture(fixture, 0, [repo_ref("github.com", "acme", "widgets")], false)?
+    assert page.pull_requests.len() == 1
+    assert page.pull_requests[0].review_requests == ["core"]
+    assert page.pull_requests[0].viewer_review_requested
+    assert page.failures.is_empty()
+}
+
+test "pull request bodies are cut on a UTF-8 boundary" {
+    let body = "${std.text.repeat("a", MAX_PR_BODY - 1)}éafter"
+    let fixture = "{\"data\":{\"viewer\":{\"login\":\"octocat\"},\"p0\":{\"nameWithOwner\":\"acme/widgets\",\"pullRequests\":{\"nodes\":[{\"number\":1,\"body\":\"$body\"}]}}}}"
+    let page = parse_fixture(fixture, 0, [repo_ref("github.com", "acme", "widgets")], false)?
+    let pr = page.pull_requests[0].clone()
+    assert pr.body_truncated
+    assert pr.body.len() == MAX_PR_BODY - 1
+}
+
+test "malformed or absent GraphQL data is a global error" {
+    let repos = [repo_ref("github.com", "acme", "widgets")]
+    for fixture in ["not json", r#"{"data":null}"#, r#"{"data":{}}"#, r#"{"data":[]}"#] {
+        let got: Result<PullRequestPage, Error> = try parse_fixture(fixture, 1, repos, false)
+        assert got is .Err(.CommandFailed { .. })
+    }
+}
+
+test "narrowed searches carry one repo qualifier per listed repository" {
+    let repos = [repo_ref("github.com", "acme", "one"), repo_ref("github.com", "acme", "two")]
+    let (_, fields) = build_query(repos, Listing { include_all_repos: true, narrow_searches: true })
+    let scope = " repo:acme/one repo:acme/two"
+    assert fields.contains("reviewRequestedQuery=$REVIEW_REQUESTED_QUERY$scope")
+    assert fields.contains("assignedQuery=$ASSIGNED_QUERY$scope")
+    assert fields.contains("authoredQuery=$AUTHORED_QUERY$scope")
+    let (_, wide) = build_query(repos, Listing { include_all_repos: true })
+    for f in wide {
+        assert !f.contains("repo:")
+    }
+}
+
+test "the query uses variables, aliases and all three optional searches" {
+    let (query, fields) = build_query([repo_ref("github.com", "acme", "one"), repo_ref("github.com", "acme", "two")], Listing { include_all_repos: true })
+    assert query.contains(r"p0: repository(owner: $p0Owner, name: $p0Name)")
+    assert query.contains(r"p1: repository(owner: $p1Owner, name: $p1Name)")
+    assert query.contains(r"query($p0Owner: String!, $p0Name: String!")
+    assert query.contains("assigned: search") && query.contains("reviewRequested: search") && query.contains("authored: search")
+    assert query.contains("repository { nameWithOwner }")
+    assert fields.contains("p0Owner=acme")
+    assert fields.contains("reviewRequestedQuery=is:open is:pr review-requested:@me archived:false")
+}
+
+test "a merge context keeps its commits, authors and the total past the page" {
+    let long_body = "${std.text.repeat("b", MAX_COMMIT_BODY_BYTES - 1)}é"
+    let head = std.text.repeat("a", 40)
+    let fixture = "{\"data\":{\"repository\":{\"pullRequest\":{\"state\":\"OPEN\",\"title\":\"Lay out Settings as cards\",\"body\":\"## Summary\\n- Cards\",\"headRefOid\":\"$head\",\"author\":{\"login\":\"sam\"},\"commits\":{\"totalCount\":140,\"nodes\":[{\"commit\":{\"messageHeadline\":\"One\",\"messageBody\":\"$long_body\",\"authors\":{\"nodes\":[{\"name\":\"Sam\",\"email\":\"sam@example.com\",\"user\":{\"login\":\"sam\"}},{\"name\":\"Bot\",\"email\":\"bot@example.com\",\"user\":null}]}}},null]}}}}}"
+    let read = parse_merge_context_response(gh_output(0, fixture, ""), GhCli {}, ["api", "graphql"])?
+    let (context, state) = read.found ?? fail Error.NotAGitRepo("no context")
+    assert state == .Open
+    assert context.title == "Lay out Settings as cards"
+    assert context.body == "## Summary\n- Cards"
+    assert context.author == "sam" && context.head_oid == head
+    assert context.commits_total == 140
+    assert context.commits.len() == 1
+    let commit = context.commits[0].clone()
+    assert commit.headline == "One"
+    assert commit.body.len() == MAX_COMMIT_BODY_BYTES - 1
+    assert commit.authors[0].login == .Some("sam")
+    assert commit.authors[1].login.is_none()
+
+    let missing = parse_merge_context_response(gh_output(1, r#"{"data":{"repository":{"pullRequest":null}},"errors":[{"message":"Could not resolve to a PullRequest with the number of 9."}]}"#, ""), GhCli {}, ["api", "graphql"])?
+    assert missing.found.is_none()
+    assert (missing.message ?? "").contains("number of 9")
+}
+
+test "a merge names the repository, the head, and the number after the separator" {
+    provide { std.sys.Host } {
+        let bin = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move bin)
+        let gh = script(bin.path(), "gh", r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+"#)?
+        let cli = GhCli { executable: gh.clone(), timeout_ms: 5_000 }
+        let target = repo_ref("github.com", "acme", "widgets")
+        let head = std.text.repeat("c", 40)
+        merge_pull_request_with_cli(cli, target, 7, .Squash, "-Ship it (#7)", "- Cards\n\nCo-authored-by: Ana <ana@example.com>", head, true)?
+        assert read("$gh.args")? == "pr\nmerge\n--repo=github.com/acme/widgets\n--squash\n--subject=-Ship it (#7)\n--body=- Cards\n\nCo-authored-by: Ana <ana@example.com>\n--match-head-commit=$head\n--delete-branch\n--\n7\n"
+        merge_pull_request_with_cli(cli, target, 7, .Rebase, "ignored", "ignored", head, false)?
+        // A rebase carries no message.
+        assert read("$gh.args")? == "pr\nmerge\n--repo=github.com/acme/widgets\n--rebase\n--match-head-commit=$head\n--\n7\n"
+    }
+}
+
+test "a refused merge reports gh's stderr" {
+    provide { std.sys.Host } {
+        let bin = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move bin)
+        let gh = script(bin.path(), "gh", "#!/bin/sh\necho 'Head branch was modified. Review and try the merge again.' >&2\nexit 1\n")?
+        let cli = GhCli { executable: gh, timeout_ms: 5_000 }
+        let got: Result<(), Error> = try merge_pull_request_with_cli(cli, repo_ref("github.com", "acme", "widgets"), 7, .Merge, "Ship", "", std.text.repeat("d", 40), false)
+        match got {
+            .Err(.CommandFailed { status, stderr, .. }) => {
+                assert status == 1
+                assert stderr.contains("Head branch was modified")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "the configured listing parses stdout from an exit-one run without the network" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let fixture = std.path.join(temp.path(), "response.json")
+        let args_path = std.path.join(temp.path(), "args")
+        write(fixture, FULL_RESPONSE)?
+        let gh = script(temp.path(), "fake-gh", "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$args_path'\n/bin/cat '$fixture'\nexit 1\n")?
+        let cli = GhCli { executable: gh, timeout_ms: 5_000 }
+        let page = list_pull_requests_with_cli(cli, [repo_ref("github.com", "acme", "widgets")], Listing {})?
+        assert page.pull_requests.len() == 1
+        assert page.pull_requests[0].repository == "acme/widgets"
+        let args = read(args_path)?
+        assert args.contains("graphql") && args.contains("--hostname\ngithub.com")
+        assert args.contains("p0Owner=acme") && args.contains("p0Name=widgets")
+    }
+}
+
+test "repositories on two hosts are refused before gh runs" {
+    provide { std.sys.Host } {
+        let cli = GhCli { executable: "/nonexistent/gh" }
+        let got: Result<PullRequestPage, Error> = try list_pull_requests_with_cli(cli, [repo_ref("github.com", "a", "b"), repo_ref("ghe.example.test", "a", "c")], Listing {})
+        assert got is .Err(.CommandFailed { .. })
+        let none = list_pull_requests_with_cli(cli, [], Listing { include_all_repos: true })?
+        assert none.pull_requests.is_empty()
+    }
+}
+
+test "gh runs the configured executable in its directory with the pinned environment" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let gh = script(temp.path(), "fake-gh", r#"#!/bin/sh
+printf '%s\n' "$(pwd -P)"
+printf '%s|%s|%s|%s|%s\n' "$GH_PROMPT_DISABLED" "$GIT_TERMINAL_PROMPT" "$GH_NO_UPDATE_NOTIFIER" "$NO_COLOR" "$GH_PAGER"
+printf '%s\n' 'partial stdout'
+printf '%s\n' 'partial stderr' >&2
+exit 1
+"#)?
+        let out = run_gh(GhCli { executable: gh, timeout_ms: 5_000 }, temp.path(), ["api"])?
+        assert out.status == 1
+        assert out.stdout.contains(canon(temp.path()))
+        assert out.stdout.contains("1|0|1|1|cat")
+        assert out.stdout.contains("partial stdout")
+        assert out.stderr.contains("partial stderr")
+    }
+}
+
+test "a timed-out gh is killed and reaped" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let pid_path = std.path.join(temp.path(), "pid")
+        let gh = script(temp.path(), "hanging-gh", r#"#!/bin/sh
+printf '%s' "$$" > "$1"
+while :; do sleep 1; done
+"#)?
+        let started = std.perf.now_ns()
+        let got: Result<GhOutput, Error> = try run_gh(GhCli { executable: gh, timeout_ms: 500 }, "", [pid_path.clone()])
+        assert got is .Err(.Timeout { .. })
+        assert std.perf.now_ns() - started < 2_000_000_000
+        // Under load the child can be killed before its first instruction; if it did record a
+        // pid, nothing of it may remain.
+        if (try read(pid_path)).ok() is .Some(pid) {
+            let probe = proc.run(proc.Spec { program: "/bin/kill", args: ["-0", pid.clone()], timeout_ms: 5_000 })?
+            assert !probe.success()
+        }
+    }
+}
+
+// A GUI launched from Finder inherits /usr/bin:/bin:/usr/sbin:/sbin, so a bare `gh` installed by
+// Homebrew is not found even though every terminal runs it.
+test "a bare executable is resolved along the configured path entries" {
+    provide { std.sys.Host } {
+        let empty = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move empty)
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let gh = script(temp.path(), "gh", "#!/bin/sh\nexit 0\n")?
+        assert GhCli { path_entries: [empty.path(), temp.path()] }.program() == gh
+        assert GhCli { path_entries: [empty.path()] }.program() == "gh"
+    }
+}
+
+test "a configured path is never searched for" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let decoy = script(temp.path(), "gh", "#!/bin/sh\nexit 0\n")?
+        let cli = GhCli { executable: "/opt/homebrew/bin/gh", path_entries: [temp.path()] }
+        assert cli.program() != decoy
+        assert cli.program() == "/opt/homebrew/bin/gh"
+    }
+}
+
+test "a non-executable file of the right name is not taken for the CLI" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write(std.path.join(temp.path(), "gh"), "not a program")?
+        assert GhCli { path_entries: [temp.path()] }.program() == "gh"
+    }
+}
+
+// `gh` shells out to `git`; a child left with the GUI's PATH would fail the way the lookup did.
+test "the child receives the configured path" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bin = std.r#test.TempDir.with_prefix("bin")?
+        defer std.r#test.TempDir.close_quiet(move bin)
+        let gh = script(temp.path(), "echo-path", "#!/bin/sh\nprintf '%s' \"$$PATH\"\n")?
+        let out = run_gh(GhCli { executable: gh, timeout_ms: 5_000, path_entries: [bin.path()] }, "", [])?
+        assert out.stdout == bin.path()
+    }
+}
+
+test "a created pull request is assigned to the authenticated user" {
+    provide { std.sys.Host } {
+        let bin = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move bin)
+        let gh = script(bin.path(), "gh", r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+echo 'Creating pull request for topic into main'
+echo https://github.com/acme/widgets/pull/7
+"#)?
+        let cli = GhCli { executable: gh.clone(), timeout_ms: 5_000 }
+        let pr = create_pull_request_with_cli(cli, bin.path(), "Ship it", "", .Some("main"), true)?
+        assert pr.url == "https://github.com/acme/widgets/pull/7"
+        let args = read("$gh.args")?
+        assert args.contains("--assignee\n@me\n")
+        assert args.contains("--base\nmain\n")
+        assert args.ends_with("--draft\n")
+        let untitled: Result<CreatedPullRequest, Error> = try create_pull_request_with_cli(cli, bin.path(), "  ", "", .None, false)
+        assert untitled is .Err(.CommandFailed { .. })
+    }
+}
+
+test "an issue reads as Markdown, its reference after the separator" {
+    provide { std.sys.Host } {
+        let bin = std.r#test.TempDir.with_prefix("gh")?
+        defer std.r#test.TempDir.close_quiet(move bin)
+        let gh = script(bin.path(), "gh", r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+printf '%s' '{"title":" Crash on start ","body":"It crashes.","url":"https://github.com/acme/widgets/issues/12"}'
+"#)?
+        let cli = GhCli { executable: gh.clone(), timeout_ms: 5_000 }
+        let text = issue_markdown(cli, bin.path(), " #12 ")?
+        assert text == "# Crash on start\n\nIssue: https://github.com/acme/widgets/issues/12\n\nIt crashes.\n"
+        assert read("$gh.args")? == "issue\nview\n--json\ntitle,body,url\n--\n12\n"
+    }
+}

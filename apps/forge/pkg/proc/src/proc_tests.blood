@@ -1,0 +1,151 @@
+namespace proc
+
+priv fn sh(script: str, timeout_ms: u64) -> Spec {
+    Spec { program: "/bin/sh", args: ["-c", script.clone()], timeout_ms }
+}
+
+// A process the group kill reached is gone or a zombie awaiting its new parent's reap.
+priv fn still_running(pid: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let probe = run(Spec { program: "/bin/ps", args: ["-o", "stat=", "-p", pid.clone()], timeout_ms: 5_000 }) ?? return false
+    let stat = probe.stdout_text().trim()
+    probe.success() && !stat.is_empty() && !stat.starts_with("Z")
+}
+
+test "stdout, stderr and the exit code come back separately" {
+    provide { std.sys.Host } {
+        let out = run(sh("printf to-stdout; printf to-stderr >&2; exit 3", 5_000))?
+        assert out.stdout_text() == "to-stdout"
+        assert out.stderr_text() == "to-stderr"
+        assert out.code() == .Some(3)
+        assert !out.success()
+        assert !out.truncated && !out.timed_out
+    }
+}
+
+test "a missing program fails to start rather than answering" {
+    provide { std.sys.Host } {
+        let started: Result<Output, std.sys.IoError> = try run(Spec { program: "/nonexistent/forge-proc-test", timeout_ms: 5_000 })
+        assert started.is_err()
+    }
+}
+
+test "stdin is written while the output is read, so a large echo cannot deadlock" {
+    provide { std.sys.Host } {
+        let input: Vec<u8> = std.bytes.of_str(std.text.repeat("0123456789abcdef", 65_536))
+        let out = run(Spec { program: "/bin/cat", stdin: .Some(input.clone()), timeout_ms: 20_000 })?
+        assert out.success()
+        assert out.stdout.len() == input.len()
+        assert out.stdout == input
+    }
+}
+
+test "empty stdin is an immediate end of file" {
+    provide { std.sys.Host } {
+        let out = run(Spec { program: "/bin/cat", stdin: .Some([]), timeout_ms: 5_000 })?
+        assert out.success() && out.stdout.is_empty()
+    }
+}
+
+test "the working directory and an overlay environment reach the child" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let spec = Spec {
+            program: "/bin/sh"
+            args: ["-c", r#"printf '%s|%s|%s' "$FORGE_PROC_TEST" "$(pwd -P)" "${HOME:+home}""#]
+            cwd: dir.path()
+            env: .Overlay([("FORGE_PROC_TEST", "over")])
+            timeout_ms: 5_000
+        }
+        let out = run(spec)?
+        let real = std.path.resolve(dir.path())?
+        assert out.stdout_text() == "over|$real|home"
+    }
+}
+
+test "a complete environment inherits nothing" {
+    provide { std.sys.Host } {
+        let spec = Spec {
+            program: "/bin/sh"
+            args: ["-c", r#"printf '%s|%s' "$ONLY" "$HOME""#]
+            env: .Complete([("ONLY", "this"), ("PATH", "/usr/bin:/bin")])
+            timeout_ms: 5_000
+        }
+        let out = run(spec)?
+        assert out.stdout_text() == "this|"
+    }
+}
+
+test "a stream past its cap kills the group and keeps exactly the cap" {
+    provide { std.sys.Host } {
+        for redirect in ["", " >&2"] {
+            let started = std.perf.now_ns()
+            let spec = Spec {
+                program: "/bin/sh"
+                args: ["-c", "while :; do printf '0123456789abcdef'$redirect; done"]
+                timeout_ms: 20_000
+                stdout_cap: 128
+                stderr_cap: 128
+            }
+            let out = run(spec)?
+            assert out.truncated
+            assert !out.timed_out
+            assert out.status == .Unknown
+            let held = if redirect.is_empty() { out.stdout.len() } else { out.stderr.len() }
+            assert held == 128
+            assert std.perf.now_ns() - started < 10_000_000_000
+        }
+    }
+}
+
+test "a drained stream keeps a prefix and lets the command reach its own exit" {
+    provide { std.sys.Host } {
+        let spec = Spec {
+            program: "/bin/sh"
+            args: ["-c", r"i=0; while [ $i -lt 2000 ]; do printf 'a line\n'; i=$((i+1)); done; exit 3"]
+            timeout_ms: 20_000
+            stdout_cap: 64
+            overflow: .Drain
+        }
+        let out = run(spec)?
+        assert out.truncated
+        assert out.stdout.len() == 64
+        assert out.code() == .Some(3)
+    }
+}
+
+test "output exactly at the cap is not truncated" {
+    provide { std.sys.Host } {
+        let spec = Spec { program: "/bin/sh", args: ["-c", "printf 12345678"], timeout_ms: 5_000, stdout_cap: 8 }
+        let out = run(spec)?
+        assert !out.truncated && out.stdout_text() == "12345678" && out.success()
+    }
+}
+
+// The grandchild keeps the pipe open after the shell exits: without a group kill the read
+// would wait for an end of file that never comes, and the grandchild would outlive the call.
+test "a timeout kills a grandchild that still holds the pipe, and returns promptly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("proc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pidfile = std.path.join(dir.path(), "pid")
+        let started = std.perf.now_ns()
+        let out = run(sh("sleep 60 & printf '%s' $! > '$pidfile'; printf started", 500))?
+        let elapsed = std.perf.now_ns() - started
+        assert out.timed_out
+        assert out.status == .Unknown
+        assert out.stdout_text() == "started"
+        assert elapsed < 5_000_000_000
+        let pid = std.sys.Fs.read_text(pidfile)?
+        assert !still_running(pid)
+    }
+}
+
+test "a silent hang is killed at the budget" {
+    provide { std.sys.Host } {
+        let started = std.perf.now_ns()
+        let out = run(sh("exec sleep 60", 300))?
+        assert out.timed_out && out.stdout.is_empty()
+        assert std.perf.now_ns() - started < 5_000_000_000
+    }
+}

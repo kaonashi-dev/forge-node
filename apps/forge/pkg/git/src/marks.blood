@@ -1,0 +1,164 @@
+/// Gutter marks for one file: which lines the working tree changed, from zero-context hunk
+/// headers; the lines a hunk replaced are read on demand.
+namespace git
+
+@derive(Copy, Eq, Show)
+pub enum MarkKind {
+    Added
+    Modified
+    /// Something was removed at this line; the line itself is still there.
+    Deleted
+}
+
+/// One line, 1-based like git counts.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub line: u32
+    pub kind: MarkKind
+}
+
+/// Lines either side of one change that travel as its details; past it the hunk is truncated
+/// and says so.
+pub const MAX_DETAIL_LINES: u64 = 200
+
+/// What one changed block replaced, and with what.
+@derive(Eq, Show)
+pub struct Hunk {
+    /// Where the block starts in the working tree, 1-based.
+    pub line: u32
+    pub before: Vec<str> = []
+    pub after: Vec<str> = []
+    pub truncated: bool = false
+}
+
+/// The marks for `relative`. An untracked file is added whole; a gutter is decoration, so a
+/// path git cannot place yields marks for nothing rather than an error.
+pub fn file_marks(repo: str, relative: str, line_count: u32) -> Vec<Mark> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let tracked = match (try run_git(repo, ["ls-files", "--error-unmatch", "--", relative.clone()])) {
+        .Ok(out) => out.status == 0
+        .Err(_) => false
+    }
+    if !tracked {
+        let marks: Vec<Mark> = []
+        for line in 1..=line_count {
+            marks.push(Mark { line, kind: .Added })
+        }
+        return marks
+    }
+    let ran = run_git(repo, ["diff", "--no-color", "--no-ext-diff", "--unified=0", "HEAD", "--", relative.clone()])?
+    let out = ran.complete()?
+    marks_from_hunks(out.stdout, line_count)
+}
+
+/// `@@ -a,b +c,d @@` headers as per-line marks: a removal with nothing added anchors at the line
+/// now standing where it was, the overlap of a replacement reads as modified and its surplus
+/// as added.
+pub fn marks_from_hunks(patch: str, line_count: u32) -> Vec<Mark> {
+    let marks: Vec<Mark> = []
+    for line in patch.lines() {
+        let (removed, added) = hunk_ranges(line) ?? continue
+        if added.1 == 0 {
+            let at = std.num.min(std.num.max(added.0, 1), std.num.max(line_count, 1))
+            marks.push(Mark { line: at, kind: .Deleted })
+        } else if removed.1 == 0 {
+            push_run(mut marks, added.0, added.1, .Added, line_count)
+        } else {
+            let shared = std.num.min(removed.1, added.1)
+            push_run(mut marks, added.0, shared, .Modified, line_count)
+            push_run(mut marks, added.0 + shared, added.1 - shared, .Added, line_count)
+        }
+    }
+    marks.sort_by { a, b => a.line.cmp(b.line) }
+    let unique: Vec<Mark> = []
+    for m in marks {
+        if unique.is_empty() || unique[unique.len() - 1].line != m.line { unique.push(m) }
+    }
+    unique
+}
+
+/// The removed and added `(start, count)` of one hunk header line.
+priv fn hunk_ranges(line: str) -> Option<((u32, u32), (u32, u32))> {
+    let header = after(line, "@@ ") ?? return .None
+    let space = header.find(" ") ?? return .None
+    let left = header[..space].clone()
+    let removed = parse_range(after(left, "-") ?? return .None) ?? return .None
+    let rest = header[space + 1..].clone()
+    let added_spec = std.text.split(rest, " ")[0].clone()
+    let added = parse_range(after(added_spec, "+") ?? return .None) ?? return .None
+    .Some((removed, added))
+}
+
+/// The changed block containing `line`, with the lines it replaced: the question a person asks
+/// about one mark, answered on demand.
+pub fn file_hunk(repo: str, relative: str, line: u32) -> Option<Hunk> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let ran = run_git(repo, ["diff", "--no-color", "--no-ext-diff", "--unified=0", "HEAD", "--", relative.clone()])?
+    let out = ran.complete()?
+    hunk_at(out.stdout, line)
+}
+
+/// The hunk of a `--unified=0` patch covering `line`. A pure deletion is found at the line it
+/// is anchored to, the gutter's rule.
+pub fn hunk_at(patch: str, line: u32) -> Option<Hunk> {
+    let current: Option<Hunk> = .None
+    let span: (u32, u32) = (0, 0)
+    for row in patch.lines() {
+        if row.starts_with("diff --git ") {
+            if covering(current, span, line) is .Some(h) { return .Some(h) }
+            current = .None
+            continue
+        }
+        if row.starts_with("@@ ") {
+            if covering(current, span, line) is .Some(h) { return .Some(h) }
+            current = .None
+            let added = added_range(row) ?? continue
+            span = added
+            current = .Some(Hunk { line: std.num.max(added.0, 1) })
+            continue
+        }
+        if current is .Some(h) {
+            let hunk = h.clone()
+            if after(row, "-") is .Some(text) {
+                if hunk.before.len() < MAX_DETAIL_LINES { hunk.before.push(text) } else { hunk.truncated = true }
+            } else if after(row, "+") is .Some(text) {
+                if hunk.after.len() < MAX_DETAIL_LINES { hunk.after.push(text) } else { hunk.truncated = true }
+            }
+            current = .Some(hunk)
+        }
+    }
+    covering(current, span, line)
+}
+
+priv fn covering(current: Option<Hunk>, span: (u32, u32), line: u32) -> Option<Hunk> {
+    let hunk = current.clone() ?? return .None
+    let covers = if span.1 == 0 { line == std.num.max(span.0, 1) } else { line >= span.0 && line < span.0 + span.1 }
+    if covers { .Some(hunk) } else { .None }
+}
+
+priv fn push_run(mut marks: Vec<Mark>, start: u32, count: u32, kind: MarkKind, line_count: u32) {
+    for offset in 0..count {
+        let line = start + offset
+        if line == 0 || (line_count > 0 && line > line_count) { continue }
+        marks.push(Mark { line, kind })
+    }
+}
+
+/// `12` is one line at 12, `12,3` three from 12, `12,0` none.
+priv fn parse_range(spec: str) -> Option<(u32, u32)> {
+    let comma = spec.find(",") ?? std.u64.MAX
+    if comma != std.u64.MAX {
+        let start = parse_u32(spec[..comma]) ?? return .None
+        let count = parse_u32(spec[comma + 1..]) ?? return .None
+        return .Some((start, count))
+    }
+    let start = parse_u32(spec) ?? return .None
+    .Some((start, 1))
+}
+
+/// The added side alone: a details read does not need the removed side to parse.
+priv fn added_range(line: str) -> Option<(u32, u32)> {
+    let header = after(line, "@@ ") ?? return .None
+    let space = header.find(" ") ?? return .None
+    let rest = header[space + 1..].clone()
+    let added_spec = std.text.split(rest, " ")[0].clone()
+    parse_range(after(added_spec, "+") ?? return .None)
+}
