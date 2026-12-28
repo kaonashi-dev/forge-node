@@ -63,7 +63,7 @@ pub fn Core.fix_review_started(mut core: Core, workspace: proto.Id, move result:
     }
 }
 
-priv fn Core.close_fixer(mut core: Core, id: proto.Id) needs { std.sys.Host, std.os.Libc, Posix } {
+pub fn Core.close_review_agent(mut core: Core, id: proto.Id) needs { std.sys.Host, std.os.Libc, Posix } {
     if core.sessions.get_view(id) is .Some(s) && s.state.is_terminal() { let _ = core.close_session(id) }
     else {
         let _ = core.close_on_exit.insert(id)
@@ -74,7 +74,7 @@ priv fn Core.close_fixer(mut core: Core, id: proto.Id) needs { std.sys.Host, std
 priv fn Core.advance_fix(mut core: Core, mut f: FixLoop, now: u64) -> Result<bool, str> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     if f.cancelled || now >= f.deadline {
         match f.step {
-            .Fixer(id) => core.close_fixer(id)
+            .Fixer(id) => core.close_review_agent(id)
             .Review(id) => if f.iteration > 0 { core.stop_review(id) }
             .Starting => {}
         }
@@ -104,7 +104,7 @@ priv fn Core.advance_fix(mut core: Core, mut f: FixLoop, now: u64) -> Result<boo
             let .Some(s) = core.sessions.get_view(id) else { return .Err("the fixer session was closed") }
             let .Some(state) = review_agent_state(s) else { return .Ok(false) }
             if state == "is waiting for input" { return .Err("the fixer is waiting for an answer in its terminal") }
-            core.close_fixer(id)
+            core.close_review_agent(id)
             if (try core.begin_review(.Fix(f.workspace), f.ask.clone())) is .Err(e) { return .Err("the review did not start: ${e.message}") }
             f.step = .Starting
         }

@@ -9,7 +9,6 @@ pub fn Core.launch_reviewers(mut core: Core, move w: ReviewWait) needs { std.sys
             .Err(e) => seat.error = .Some("the reviewer did not start: ${e.message}")
             .Ok(session) => {
                 seat.session = .Some(session)
-                if w.plan.run.session_id.is_none() { w.plan.run.session_id = .Some(session) }
                 w.batch.sessions.push(session.text())
             }
         }
@@ -17,7 +16,6 @@ pub fn Core.launch_reviewers(mut core: Core, move w: ReviewWait) needs { std.sys
     if (try core.reviews.set_review_agent_sessions(id.text(), w.batch.sessions)) is .Err(e) {
         w.plan.run.error = .Some("could not record the reviewers' sessions: ${e.text()}")
     }
-    core.publish_review(w.plan.run)
     core.waiting_reviews.insert(id, w)
 }
 
@@ -39,7 +37,7 @@ pub fn Core.reviewer_answer(mut core: Core, id: proto.Id, index: u64, state: str
     match move result {
         .Ok(pair) => {
             let reviewer = match seat.hypothesis { .Some(h) => "the ${h.name()} reviewer", .None => "the reviewer" }
-            for name in pair.1 { w.plan.run.coverage.notes.push("review skills: $reviewer did not load $name") }
+            for name in pair.1 { w.plan.run.coverage.notes.push("review skills: $reviewer did not load `$name`") }
             w.batch.seats[index].output = .Some(pair.0)
             w.batch.seats[index].grace = .None
         }
@@ -97,13 +95,24 @@ pub fn Core.settle_reviews(mut core: Core) needs { std.sys.Host, std.os.Libc, pt
     let now = std.sys.Clock.now()
     for id in ids {
         let .Some(w) = core.waiting_reviews.remove(id) else { continue }
+        if w.plan.run.session_id.is_none() {
+            for seat in w.batch.seats {
+                let .Some(session) = seat.session else { continue }
+                if core.launches.contains(session) { break }
+                if core.sessions.contains(session) {
+                    w.plan.run.session_id = .Some(session)
+                    core.publish_review(w.plan.run)
+                    break
+                }
+            }
+        }
         let discard = core.review_cancelled(id) || w.plan.run.error.is_some()
         if !discard && !core.check_reviewers(mut w, now) {
             core.waiting_reviews.insert(id, w)
             continue
         }
         for seat in w.batch.seats {
-            if seat.session is .Some(session) { core.spec_kill(session) }
+            if seat.session is .Some(session) { core.close_review_agent(session) }
         }
         if discard { core.discard_review(move w.plan); continue }
         w.plan.run.stage = .Some(.Validate)
