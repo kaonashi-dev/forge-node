@@ -99,21 +99,38 @@ pub fn path_inputs(e: EnvPaths) -> proto.PathInputs needs { std.sys.Env, std.sys
     }
 }
 
-/// Creates `dir` private, or tightens an existing one back to `0700`; anything that is not a
-/// directory there is refused, since a link would redirect the socket somewhere unchecked.
-pub fn ensure_private_dir(dir: str) -> Option<str> needs { std.sys.Fs, Posix } {
+/// Creates `dir` private, or tightens an existing one back to `0700`. An existing directory is not
+/// trusted: the `/tmp` fallback is world-writable, so one another user created first is refused,
+/// as is anything that is not a directory, since a link would redirect the socket unchecked.
+pub fn ensure_private_dir(dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, Posix } {
     let st = try { std.sys.Fs.lstat(dir)? } catch { std.sys.IoError { .. } => {
         std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => return .Some("create $dir: ${kind.message()}") }
         let _ = chmod_path(dir, 448)
         return .None
     } }
     if !(st.kind is .Dir) { return .Some("refusing to use $dir: exists but is not a directory") }
+    let uid = Posix.getuid()
+    match dir_owner(dir) {
+        .Ok(owner) => if owner != uid { return .Some("refusing to use $dir: owned by uid $owner, expected $uid") }
+        .Err(why) => return .Some("refusing to use $dir: $why")
+    }
     if (st.mode.to_u32() & 63) != 0 { let _ = chmod_path(dir, 448) }
     .None
 }
 
+/// The owner of the directory itself, opened without following a link put there since `lstat`.
+pub fn dir_owner(dir: str) -> Result<u32, str> needs { std.os.Libc } {
+    let fd = std.os.DirFd.open_dir_nofollow(dir) catch { std.os.Errno { code } => return .Err(std.sys.IoKind.message(std.sys.io_of(code, dir).kind)) }
+    let st = try fd.fstatat(".", 0)
+    std.os.DirFd.close_quiet(move fd)
+    match st {
+        .Ok(cst) => .Ok(std.sys.stat_uid(cst))
+        .Err(e) => .Err(std.sys.IoKind.message(std.sys.io_of(e.code, dir).kind))
+    }
+}
+
 /// The home stays private; a symlinked home is checked where it points.
-pub fn ensure_private_home(home: str) -> Option<str> needs { std.sys.Fs, Posix } {
+pub fn ensure_private_home(home: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, Posix } {
     let st = try { std.sys.Fs.lstat(home)? } catch { std.sys.IoError { .. } => return ensure_private_dir(home) }
     if st.kind is .Symlink {
         let target = std.sys.Fs.resolve(home) catch { std.sys.IoError { kind, .. } => return .Some("resolve $home: ${kind.message()}") }

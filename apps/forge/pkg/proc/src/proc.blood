@@ -1,7 +1,7 @@
 /// The one way the daemon runs a captured subprocess: its own process group, a wall-clock
 /// budget enforced by killing that group, every stream capped before it is held, and the child
 /// reaped before the call returns, except a leader still there half a second after `SIGKILL`,
-/// which is disowned rather than waited for.
+/// which is disowned rather than waited for and named in `Output.disowned`.
 namespace proc
 
 /// Most of one stream a spec keeps when it names no cap.
@@ -102,6 +102,9 @@ pub struct Output {
     pub timed_out: bool = false
     /// The caller gave up and the group was killed.
     pub cancelled: bool = false
+    /// A leader that outlived `SIGKILL`'s grace: not reaped, so a long-lived caller hands this pid
+    /// to a reaper or it stays a zombie until the caller exits.
+    pub disowned: Option<u32> = .None
 }
 
 /// The exit code, when the process exited rather than being signalled or killed.
@@ -343,10 +346,11 @@ priv fn finish(move cap: Capture, status: std.sys.Exit, spec: Spec) -> Output {
 }
 
 priv fn killed(move child: std.sys.IoChild, move cap: Capture, spec: Spec, timed_out: bool, cancelled: bool) -> Output needs { std.sys.Process } {
-    stop(move child, KILL_GRACE_NS)
+    let disowned = stop(move child, KILL_GRACE_NS)
     let out = finish(move cap, .Unknown, spec)
     out.timed_out = timed_out
     out.cancelled = cancelled
+    out.disowned = disowned
     out
 }
 
@@ -374,7 +378,7 @@ priv fn drive(move child: std.sys.IoChild, spec: Spec, cancelled: () -> bool) ->
                 .Ok(.Some(status)) => return leader_exited(move child, move cap, spec, status, deadline)
                 .Ok(.None) => ()
                 .Err(e) => {
-                    stop(move child, KILL_GRACE_NS)
+                    let _ = stop(move child, KILL_GRACE_NS)
                     fail e.clone()
                 }
             }
@@ -386,7 +390,7 @@ priv fn drive(move child: std.sys.IoChild, spec: Spec, cancelled: () -> bool) ->
                 .Err(e) => if e.kind is .BrokenPipe {
                     written = input.len()
                 } else if !(e.kind is .WouldBlock) {
-                    stop(move child, KILL_GRACE_NS)
+                    let _ = stop(move child, KILL_GRACE_NS)
                     fail e.clone()
                 }
             }
@@ -399,7 +403,7 @@ priv fn drive(move child: std.sys.IoChild, spec: Spec, cancelled: () -> bool) ->
         match read_round(mut child, mut cap, spec, if slice < left { slice } else { left }) {
             .Over => return killed(move child, move cap, spec, false, false)
             .Failed(e) => {
-                stop(move child, KILL_GRACE_NS)
+                let _ = stop(move child, KILL_GRACE_NS)
                 fail e.clone()
             }
             .Quiet | .Got => ()
@@ -418,7 +422,7 @@ priv fn drive(move child: std.sys.IoChild, spec: Spec, cancelled: () -> bool) ->
             .Ok(.Some(s)) => break s
             .Ok(.None) => ()
             .Err(e) => {
-                stop(move child, KILL_GRACE_NS)
+                let _ = stop(move child, KILL_GRACE_NS)
                 fail e.clone()
             }
         }
@@ -444,18 +448,19 @@ priv fn leader_exited(move child: std.sys.IoChild, move cap: Capture, spec: Spec
     finish(move cap, status, spec)
 }
 
-/// Kill `child`'s group and reap it, waiting at most `grace_ns` for the leader to go.
-priv fn stop(move child: std.sys.IoChild, grace_ns: u64) needs { std.sys.Process } {
+/// Kill `child`'s group and reap it, waiting at most `grace_ns` for the leader to go; the pid of a
+/// leader that did not go, disowned unreaped.
+priv fn stop(move child: std.sys.IoChild, grace_ns: u64) -> Option<u32> needs { std.sys.Process } {
     if exited_within(mut child, 0) {
         child.abort()
-        return
+        return .None
     }
     let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
     if exited_within(mut child, grace_ns) {
         child.abort()
-    } else {
-        abandon(move child)
+        return .None
     }
+    abandon(move child)
 }
 
 priv fn exited_within(mut child: std.sys.IoChild, wait_ns: u64) -> bool {
@@ -464,16 +469,16 @@ priv fn exited_within(mut child: std.sys.IoChild, wait_ns: u64) -> bool {
 }
 
 /// A leader that outlived `SIGKILL` sits in an uninterruptible kernel wait, and reaping it would
-/// block the caller for as long as the kernel holds it. Blood cannot hand it to a thread that
-/// outlives this call (a `Thread` must be joined), so its group is killed and it is disowned:
-/// pipes closed, never reaped, a zombie of the daemon if it ever leaves that wait.
-priv fn abandon(move child: std.sys.IoChild) needs { std.sys.Process } {
+/// block the caller for as long as the kernel holds it, so its group is killed and it is disowned
+/// with its pipes closed; reaping it is left to whoever the caller hands the pid to.
+priv fn abandon(move child: std.sys.IoChild) -> Option<u32> needs { std.sys.Process } {
     kill_group(child.pid())
     match child.detach() {
-        .Ok(_) => ()
+        .Ok(pid) => if pid > 0 { .Some(pid) } else { .None }
         .Err(failed) => {
             let std.sys.IoDetachError { child: kept, .. } = move failed
             kept.abort()
+            .None
         }
     }
 }

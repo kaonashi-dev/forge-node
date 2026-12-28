@@ -36,16 +36,61 @@ priv fn level_name(level: u8) -> str {
     }
 }
 
+/// Daily files kept, today's included, as the Rust daemon's appender keeps them.
+pub const LOG_FILES_KEPT: u64 = 5
+pub const DAY_NS: u64 = 86_400_000_000_000
+
+/// `daemon.<date>.log` for the UTC day of `wall`.
+pub fn log_file_name(wall: std.time.Timestamp) -> str {
+    let stamp = std.time.format_rfc3339(wall)
+    let date: view str = stamp[..10]
+    "daemon.$date.log"
+}
+
+/// Nanoseconds from `wall` to the next UTC midnight, when the file rotates.
+pub fn until_next_day_ns(wall: std.time.Timestamp) -> u64 {
+    if wall.ns < 0 { return DAY_NS }
+    DAY_NS - wall.ns.to_u64() % DAY_NS
+}
+
+priv fn is_log_name(name: str) -> bool {
+    name.len() == 21 && name.starts_with("daemon.") && name.ends_with(".log") && name.byte(11) == '-' && name.byte(14) == '-'
+}
+
+/// Deletes the oldest daily files past `keep`; the date in the name orders them.
+pub fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .File && is_log_name(e.name) { names.push(e.name.clone()) } }
+    if names.len() <= keep { return }
+    names.sort()
+    for i in 0..names.len() - keep { let _ = try std.sys.Fs.remove(std.path.join(dir, names[i])) }
+}
+
+priv fn open_log_file(dir: str) -> Option<i32> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let path = std.path.join(dir, log_file_name(std.sys.Clock.wall()))
+    let fd = std.os.open(path, std.sys.open_flags(.Append), 384) catch { std.os.Errno { .. } => return .None }
+    .Some(std.os.into_raw(move fd))
+}
+
 /// Opens today's file under `dir`; a log that cannot be opened leaves stderr only.
 pub fn Log.open(dir: str, level_text: str) -> Log needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env } {
     let override = non_empty(std.sys.Env.var("RUST_LOG"))
     let level = level_of(override ?? level_text)
-    std.sys.Fs.make_dir_all(dir) ?? ()
-    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
-    let date: view str = stamp[..10]
-    let path = std.path.join(dir, "daemon.$date.log")
-    let fd = std.os.open(path, std.sys.open_flags(.Append), 384) catch { std.os.Errno { .. } => return Log { level } }
-    Log { fd: std.os.into_raw(move fd), level }
+    let .Some(fd) = open_log_file(dir) else { return Log { level } }
+    prune_logs(dir, LOG_FILES_KEPT)
+    Log { fd, level }
+}
+
+/// Points the log's descriptor at today's file. Every copy of `Log` holds the same descriptor
+/// number, so `dup2` moves workers and the reactor over together.
+pub fn Log.rotate(l: Log, dir: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Posix } {
+    if l.fd < 0 { return }
+    let .Some(fresh) = open_log_file(dir) else { return }
+    let _ = Posix.dup2(fresh, l.fd)
+    std.os.close_quiet(std.os.from_raw(fresh))
+    prune_logs(dir, LOG_FILES_KEPT)
 }
 
 pub fn Log.enabled(l: Log, level: u8) -> bool { level <= l.level }
@@ -62,3 +107,12 @@ pub fn Log.error(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc }
 pub fn Log.warn(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_WARN, message) }
 pub fn Log.info(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_INFO, message) }
 pub fn Log.debug(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_DEBUG, message) }
+
+pub fn Core.schedule_log_rotation(mut core: Core) needs { std.sys.Clock } {
+    core.timers.push(Timer { at: std.sys.Clock.now() + until_next_day_ns(std.sys.Clock.wall()), kind: .RotateLog })
+}
+
+pub fn Core.rotate_log(mut core: Core) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Posix } {
+    core.log.rotate(core.paths.logs)
+    core.schedule_log_rotation()
+}

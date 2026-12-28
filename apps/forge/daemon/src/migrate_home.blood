@@ -408,7 +408,7 @@ priv fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
     a == b || (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone())
 }
 
-priv fn copy_config(source: str, target: str) -> Option<str> needs { std.sys.Fs, Posix } {
+priv fn copy_config(source: str, target: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, Posix } {
     if (try std.path.parent(target)) is .Ok(parent) {
         if ensure_private_dir(parent) is .Some(why) { return .Some(why) }
     }

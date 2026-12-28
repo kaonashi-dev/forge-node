@@ -202,9 +202,7 @@ pub fn Core.pump(mut core: Core, terminal_id: proto.Id, bytes: [u8], force: bool
     if title_changed is .Some(title) {
         let _ = core.sessions.modify(session_id) { s => s.title.terminal = title.clone() }
         update = core.sessions.get_cloned(session_id)
-        if core.config.persist_history {
-            if update is .Some(s) { let _ = try core.db.upsert_session(s) }
-        }
+        core.persist_title(session_id, title)
     }
     if note {
         if core.touch_activity(terminal_id, update.is_some()) is .Some(s) { update = .Some(s) }
