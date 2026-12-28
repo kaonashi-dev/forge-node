@@ -167,6 +167,9 @@ pub linear struct Core {
     /// `SendContext` envelopes waiting for their child's row, which the target column references.
     pub handoffs: Map<proto.Id, proto.ContextEnvelope> = Map.new()
     pub spec: SpecRunsState = SpecRunsState {}
+    pub reviews: store.Conn
+    pub redactor: review.Redactor = review.Redactor.new()
+    pub sandboxes: Set<proto.Id> = Set.new()
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

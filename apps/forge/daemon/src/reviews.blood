@@ -1,0 +1,243 @@
+namespace daemon
+
+priv const MAX_LISTED_REVIEWS: u32 = 100
+
+pub fn open_reviews(db: store.Db, home: str, log: Log) -> store.Conn needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { store.Error } {
+    let c = db.connect()?
+    errdefer c.close()
+    let count = c.interrupt_unfinished_reviews(proto.Timestamp.now().text)?
+    if count > 0 { log.info("interrupted $count unfinished reviews") }
+    let packs = std.path.join(home, "review-packs")
+    if (try std.sys.Fs.lstat(packs)) is .Ok(st) && st.kind is .Dir {
+        let entries = std.sys.Fs.list(packs) catch { e => {
+            log.warn("list review packs: ${e.kind.message()}")
+            []
+        } }
+        for entry in entries { sweep_review_path(std.path.join(packs, entry.name), log) }
+    }
+    sweep_review_path(std.path.join(home, "review-sandbox"), log)
+    move c
+}
+
+priv fn sweep_review_path(path: str, log: Log) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let st = std.sys.Fs.lstat(path) catch { e => {
+        if !(e.kind is .NotFound) { log.warn("inspect $path: ${e.kind.message()}") }
+        return
+    } }
+    let removed = if st.kind is .Dir { try std.sys.Fs.remove_tree(path) } else { try std.sys.Fs.remove(path) }
+    if removed is .Err(e) { log.warn("remove $path: ${e.kind.message()}") }
+}
+
+pub fn Core.review_project(core: Core, workspace: proto.Id) -> proto.Id fails { proto.ProtocolError } {
+    let .Some(ws) = core.workspaces.get_view(workspace) else { fail proto.ProtocolError.not_found("workspace") }
+    ws.project_id
+}
+
+pub fn Core.restore_reviewers(mut core: Core) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let ids = core.reviews.reviewer_sessions() catch { e => {
+        core.log.error("restore reviewer sessions: ${e.text()}")
+        return false
+    } }
+    let prior: Set<str> = Set.new()
+    for name in move ids { let _ = prior.insert(name) }
+    for id in core.sessions.keys_view() {
+        if prior.contains(id.text()) { let _ = core.agents.read_only.insert(id) }
+    }
+    true
+}
+
+pub fn Core.queue_review(mut core: Core, move job: Job) -> Answer needs { std.os.Libc, pty.PtySys } {
+    if !core.jobs.submit(move job) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+pub fn Core.list_reviews(mut core: Core, workspace: proto.Id, limit: u32) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let runs = core.reviews.review_runs(workspace, std.num.min(limit, MAX_LISTED_REVIEWS)) catch { e => fail db_err(e) }
+    .Reviews(runs)
+}
+
+pub fn Core.read_review(mut core: Core, id: proto.Id) -> (proto.ReviewRun, Vec<proto.Finding>) needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let found = core.reviews.review(id) catch { e => fail db_err(e) }
+    let .Some(pair) = move found else { fail proto.ProtocolError.not_found("review") }
+    pair
+}
+
+pub fn Core.get_review(mut core: Core, id: proto.Id) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let (run, findings) = core.read_review(id)?
+    let previous: Option<proto.Id> = .None
+    let resolved: Vec<proto.Finding> = []
+    if run.status is .Completed {
+        let runs = core.reviews.review_runs(run.workspace_id, MAX_LISTED_REVIEWS) catch { e => fail db_err(e) }
+        for other in runs {
+            if other.status is .Completed && other.created_at.before(run.created_at) && review.same_lineage(run, other) {
+                let (_, before) = core.read_review(other.id)?
+                previous = .Some(other.id)
+                resolved = review.resolved(before, findings, run.coverage.withheld)
+                break
+            }
+        }
+    }
+    .Review { run, findings, resolved, previous }
+}
+
+pub fn Core.get_review_diff(mut core: Core, reply: Reply, id: proto.Id) -> Answer needs { std.sys.Fs, std.os.Libc, pty.PtySys } {
+    let (run, _) = core.read_review(id) catch { e => return .Now(.Err(e)) }
+    let workspace = run.workspace_id
+    let pr = run.target is .PullRequest { .. }
+    if run.head_oid.is_empty() || (pr && run.base_oid.is_none()) { return .Now(.Err(proto.ProtocolError.invalid_request("the review has no diff yet"))) }
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let base = run.base_oid ?? run.head_oid.clone()
+    let head = if pr { run.head_oid.clone() } else { run.tree_oid ?? return .Now(.Err(proto.ProtocolError.invalid_request("the reviewed working tree was not kept"))) }
+    core.queue_review(Job.ReviewDiff { reply, workspace, root: ws.path.clone(), base, head })
+}
+
+pub fn read_review_diff(workspace: proto.Id, root: str, base: str, head: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !git.object_exists(root, head) { return .Err(proto.ProtocolError.invalid_request("the reviewed tree is no longer in the repository")) }
+    let diff = git.commit_range_diff(root, base, head, git.DIFF_CONTEXT_LINES) catch { e => return .Err(proto.ProtocolError.new(.GitError, e.text())) }
+    diff.workspace_id = workspace
+    .Ok(.WorkspaceDiff(diff))
+}
+
+pub fn Core.finding_feedback(mut core: Core, id: proto.Id, finding: u32, reaction: Option<proto.FindingReaction>) -> proto.Response needs { std.sys.Fs, std.sys.Clock } fails { proto.ProtocolError } {
+    let (run, findings) = core.read_review(id)?
+    let project = core.review_project(run.workspace_id)?
+    for f in findings {
+        if f.id != finding { continue }
+        match reaction {
+            .Some(r) => core.reviews.set_review_feedback(project, id, f, r, proto.Timestamp.now()) catch { e => fail db_err(e) }
+            .None => core.reviews.clear_review_feedback(id.text(), finding) catch { e => fail db_err(e) }
+        }
+        return .Ack
+    }
+    fail proto.ProtocolError.not_found("finding")
+}
+
+pub enum ReviewChange {
+    Decide { id: proto.Id, finding: u32, decision: Option<proto.FindingDecision>, reason: Option<str> }
+    Clear(proto.ReviewSuppression)
+}
+
+pub fn Core.decide_finding(mut core: Core, reply: Reply, id: proto.Id, finding: u32, decision: Option<proto.FindingDecision>, move reason: Option<str>) -> Answer needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    if reason is .Some(text) {
+        if decision != .Some(proto.FindingDecision.FalsePositive) { return .Now(.Err(proto.ProtocolError.invalid_request("only a false positive can have a reason"))) }
+        if text.len() > proto.MAX_DECISION_REASON_BYTES { return .Now(.Err(proto.ProtocolError.invalid_request("a reason can be at most 1024 bytes"))) }
+    }
+    let (run, _) = core.read_review(id) catch { e => return .Now(.Err(e)) }
+    core.review_change(reply, run.workspace_id, .Decide { id, finding, decision, reason })
+}
+
+pub fn Core.review_change(mut core: Core, reply: Reply, workspace: proto.Id, move change: ReviewChange) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    core.queue_review(Job.ReviewChange { reply, workspace, root: ws.path.clone(), change })
+}
+
+pub fn Core.finish_change(mut core: Core, reply: Reply, workspace: proto.Id, move change: ReviewChange, settings: review.AutoApprove) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let result = try core.apply_change(workspace, move change, settings)
+    core.respond(reply, result, true)
+}
+
+priv fn Core.apply_change(mut core: Core, workspace: proto.Id, move change: ReviewChange, settings: review.AutoApprove) -> proto.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
+    let project = core.review_project(workspace)?
+    match move change {
+        .Clear(s) => {
+            let ids = core.reviews.clear_suppression(project, s) catch { e => fail db_err(e) }
+            for id in ids {
+                let (run, findings) = core.read_review(id)?
+                core.rescore(move run, findings, settings)?
+            }
+        }
+        .Decide { id, finding, decision, reason } => {
+            let (run, findings) = core.read_review(id)?
+            let changed = false
+            let found = false
+            for f in mut findings {
+                if f.id != finding { continue }
+                found = true
+                match decision {
+                    .Some(d) => core.reviews.set_review_decision(project, id, f, d, reason, proto.Timestamp.now()) catch { e => fail db_err(e) }
+                    .None => core.reviews.clear_review_decision(id.text(), finding) catch { e => fail db_err(e) }
+                }
+                let before = f.is_standing()
+                f.decision = decision
+                changed = before != f.is_standing()
+                break
+            }
+            if !found { fail proto.ProtocolError.not_found("finding") }
+            if changed { core.rescore(move run, findings, settings)? }
+        }
+    }
+    .Ack
+}
+
+priv fn Core.rescore(mut core: Core, move run: proto.ReviewRun, findings: [proto.Finding], settings: review.AutoApprove) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
+    if run.score.is_none() { return }
+    let score = review.score(findings)
+    run.score = .Some(score)
+    run.verdict = .Some(review.verdict(findings, score))
+    run.auto_approvable = review.auto_approvable(settings, findings, score, run.coverage)
+    core.reviews.update_review_run(run) catch { e => fail db_err(e) }
+    core.broadcast(.ReviewUpdated { run })
+}
+
+priv fn percentage(part: u64, whole: u64) -> Option<f32> {
+    if whole == 0 { return .None }
+    .Some(((part * 1000 + whole / 2) / whole).to_f32() / 10.0)
+}
+
+pub fn Core.review_stats(mut core: Core, workspace: Option<proto.Id>) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let project: Option<str> = match workspace { .Some(id) => .Some(core.review_project(id)?.text()), .None => .None }
+    let rows = core.reviews.review_stats_rows(workspace) catch { e => fail db_err(e) }
+    let linked = core.reviews.linked_sandbox_runs() catch { e => fail db_err(e) }
+    let bytes = core.reviews.kb_bytes(project) catch { e => fail db_err(e) }
+    .ReviewStats(review_metrics(rows, linked, bytes))
+}
+
+pub fn review_metrics(rows: [store.StatsRow], linked: [(str, bool)], bytes: u64) -> proto.ReviewStats {
+    let latency: Vec<proto.TierLatency> = []
+    for tier in [proto.Tier.Quick, proto.Tier.Standard, proto.Tier.Deep] {
+        let secs: Vec<u64> = []
+        for row in rows { if row.tier == tier { secs.push(std.num.max(row.seconds, 0).to_u64()) } }
+        if secs.is_empty() { continue }
+        secs.sort()
+        let n = secs.len()
+        latency.push(proto.TierLatency { tier, runs: review.sat_u32(n), p50_secs: secs[(n - 1) / 2], p95_secs: secs[(n * 95 - 1) / 100] })
+    }
+    let ids: Set<str> = Set.new()
+    let reviewers: u64 = 0
+    let hypotheses: u64 = 0
+    let reachable: u64 = 0
+    let proposed: u64 = 0
+    let late: u64 = 0
+    let compared: u64 = 0
+    let kb: u64 = 0
+    for row in rows {
+        let _ = ids.insert(row.id.clone())
+        if row.reviewers > 1 {
+            reviewers += row.reviewers.to_u64()
+            hypotheses += row.hypotheses_found.to_u64()
+        }
+        reachable += row.reachable.to_u64()
+        proposed += row.proposed.to_u64()
+        if row.late is .Some(n) {
+            late += n.to_u64()
+            compared += row.new_findings.to_u64()
+        }
+        if row.cites_kb { kb += 1 }
+    }
+    let checks: u64 = 0
+    let failed: u64 = 0
+    for pair in linked {
+        if !ids.contains(pair.0) { continue }
+        checks += 1
+        if pair.1 { failed += 1 }
+    }
+    proto.ReviewStats {
+        runs: review.sat_u32(rows.len()), latency, graph_hit_rate: .None
+        hypothesis_coverage: percentage(hypotheses, reviewers)
+        reachability_rate: percentage(reachable, proposed)
+        late_rate: percentage(late, compared)
+        kb_hit_rate: percentage(kb, rows.len())
+        sandbox_checks_failure_rate: percentage(failed, checks)
+        kb_bytes: bytes
+    }
+}

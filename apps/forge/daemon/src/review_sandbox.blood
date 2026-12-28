@@ -1,0 +1,164 @@
+namespace daemon
+
+pub struct SandboxJob {
+    pub workspace: proto.Id
+    pub id: str
+    pub root: str
+    pub approved: Option<str>
+    pub target: Option<str>
+    pub home: str
+    pub socket: str
+    pub network: bool
+    pub whitelist: Vec<str>
+    pub writes: Vec<str>
+    pub vars: Vec<(str, str)>
+}
+
+pub fn checks_hash(text: str) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(text)
+    review.hex(hash.finish())
+}
+
+pub fn Core.approve_sandbox(mut core: Core, reply: Reply, workspace: proto.Id, move hash: str) -> Answer needs { std.os.Libc, pty.PtySys } {
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let job = Job.ApproveSandbox { reply, workspace, root: ws.path.clone(), hash }
+    core.queue_review(move job)
+}
+
+pub fn check_approval(root: str, move hash: str) -> Result<str, proto.ProtocolError> needs { std.sys.Fs } {
+    let file = repo_text(root, review.CONFIG_PATH, review.MAX_CONFIG_BYTES) catch { e => return .Err(proto.ProtocolError.invalid_request("${review.CONFIG_PATH}: ${e.text}")) }
+    let .Some(text) = file else { return .Err(proto.ProtocolError.not_found(review.CONFIG_PATH.clone())) }
+    if checks_hash(text) != hash { return .Err(proto.ProtocolError.precondition_failed("${review.CONFIG_PATH} changed; read it again before approving it")) }
+    let _ = review.SandboxConfig.parse(text) catch { e => return .Err(proto.ProtocolError.invalid_request(e.text)) }
+    .Ok(hash)
+}
+
+pub fn Core.save_approval(mut core: Core, workspace: proto.Id, move hash: Result<str, proto.ProtocolError>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock } {
+    let project = core.review_project(workspace) catch { e => return .Err(e) }
+    let value = match move hash { .Ok(v) => v, .Err(e) => return .Err(e) }
+    core.reviews.approve_sandbox(project.text(), value, proto.Timestamp.now().text) catch { e => return .Err(db_err(e)) }
+    .Ok(.Ack)
+}
+
+pub fn Core.get_sandbox(mut core: Core, id: str) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let result = core.reviews.sandbox_run(id) catch { e => fail db_err(e) }
+    let .Some(run) = move result else { fail proto.ProtocolError.not_found("sandbox run") }
+    .SandboxChecks(run)
+}
+
+pub fn Core.start_sandbox(mut core: Core, reply: Reply, kind: proto.ClientKind, workspace: proto.Id, move target: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let .Some(env) = core.env else {
+        core.env_waiters.push(Deferred { reply, kind, request: .RunSandboxChecks { workspace_id: workspace, target } })
+        return .Later
+    }
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if core.sandboxes.contains(workspace) { return .Now(.Err(proto.ProtocolError.conflict("a sandbox run is already in flight for this workspace"))) }
+    let approved = core.reviews.approved_sandbox(ws.project_id.text()) catch { e => return .Now(.Err(db_err(e))) }
+    let id = new_id().text()
+    let job = SandboxJob {
+        workspace, id: id.clone(), root: ws.path.clone(), approved, target
+        home: core.paths.home.clone(), socket: core.socket_path.clone(), vars: env.vars.clone()
+        whitelist: core.config.strs_at("review.sandbox_env_whitelist")
+        writes: core.config.strs_at("review.sandbox_write_paths")
+        network: core.config.bool_at("review.sandbox_network")
+    }
+    if !core.jobs.submit(Job.Sandbox(job)) { return .Now(.Err(proto.ProtocolError.new(.IoError, "cannot start the sandbox: shutting down"))) }
+    let _ = core.sandboxes.insert(workspace)
+    .Now(.Ok(.SandboxChecksStarted { sandbox_run_id: id }))
+}
+
+pub fn Core.finish_sandbox(mut core: Core, move run: proto.SandboxRun) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock } {
+    let _ = core.sandboxes.remove(run.workspace_id)
+    if !core.workspaces.contains(run.workspace_id) { return }
+    for result in mut run.targets {
+        result.stdout = core.redactor.redact(result.stdout).0
+        result.stderr = core.redactor.redact(result.stderr).0
+    }
+    if (try core.reviews.save_sandbox_run(run)) is .Err(e) { core.log.warn("could not store a sandbox run: ${e.text()}") }
+    core.broadcast(.SandboxChecksFinished(run))
+}
+
+pub fn sandbox_writes(paths: [str], home: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for raw in paths {
+        let path = if raw == "~" || raw.starts_with("~/") {
+            let .Some(base) = home else { continue }
+            "$base${raw[1..]}"
+        } else { raw.clone() }
+        if path.starts_with("/") && (try std.sys.Fs.resolve(path)) is .Ok(full) { out.push(full) }
+    }
+    out
+}
+
+priv fn sandbox_cache(root: str) -> str needs { std.sys.Fs } fails { review.Problem } {
+    let path = root.clone()
+    for part in [".forge", "review", "sandbox", "cache"] {
+        path = std.path.join(path, part)
+        match (try std.sys.Fs.lstat(path)) {
+            .Ok(st) => {
+                if st.kind is .Symlink { fail review.problem("$path is a symlink; sandbox checks will not write through it") }
+                if !(st.kind is .Dir) { fail review.problem("$path is not a directory") }
+            }
+            .Err(e) => {
+                if !(e.kind is .NotFound) { fail review.problem(e.kind.message()) }
+                std.sys.Fs.make_dir_all(path) catch { err => fail review.problem("could not create $path: ${err.kind.message()}") }
+            }
+        }
+    }
+    let cache = std.sys.Fs.resolve(path) catch { e => fail review.problem(e.kind.message()) }
+    if !cache.starts_with("$root/") { fail review.problem("$path resolves outside the checkout") }
+    match (try std.sys.Fs.open("$root/.forge/review/sandbox/.gitignore", .CreateNew)) {
+        .Ok(fd) => {
+            let result = try std.sys.Fs.write_all(fd, std.bytes.of_str("*\n"))
+            std.sys.Fs.close(move fd) catch { e => fail review.problem(e.kind.message()) }
+            if result is .Err(e) { fail review.problem(e.kind.message()) }
+        }
+        .Err(e) => if !(e.kind is .Exists) { fail review.problem(e.kind.message()) }
+    }
+    cache
+}
+
+priv fn sandbox_canonical(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+pub fn run_sandbox(job: SandboxJob) -> proto.SandboxRun needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let run = proto.SandboxRun { id: job.id.clone(), workspace_id: job.workspace, targets: [], started_at: proto.Timestamp.now() }
+    if (try sandbox_targets(job, mut run)) is .Err(e) { run.error = .Some(e.text) }
+    run.finished_at = .Some(proto.Timestamp.now())
+    run
+}
+
+priv fn sandbox_targets(job: SandboxJob, mut run: proto.SandboxRun) needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { review.Problem } {
+    if !std.os.macos() { fail review.problem(review.UNSUPPORTED) }
+    let .Some(text) = repo_text(job.root, review.CONFIG_PATH, review.MAX_CONFIG_BYTES)? else { fail review.problem(review.missing_checks(job.root)) }
+    let hash = checks_hash(text)
+    if job.approved != .Some(hash.clone()) {
+        run.unapproved_hash = .Some(hash)
+        let why = if job.approved.is_some() { "changed since it was approved" } else { "is not approved for this project" }
+        fail review.problem("${review.CONFIG_PATH} $why; nothing ran")
+    }
+    let config = review.SandboxConfig.parse(text)?
+    let root = std.sys.Fs.resolve(job.root) catch { e => fail review.problem(e.kind.message()) }
+    let cache = sandbox_cache(root)?
+    let tmp = sandbox_canonical(std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let vars: Map<str, str> = Map.new()
+    for pair in job.vars { vars.insert(pair.0.clone(), pair.1.clone()) }
+    let home = vars.lookup("HOME") ?? (std.sys.Env.var("HOME") ?? "")
+    let denied: Vec<str> = [sandbox_canonical(job.home)]
+    if (try std.path.parent(job.socket)) is .Ok(dir) { denied.push(sandbox_canonical(dir)) }
+    let policy = review.Policy {
+        run_dir: root, tmp_dir: tmp, cache_dir: cache, network: job.network
+        denied_reads: denied, socket: .Some(sandbox_canonical(job.socket))
+        extra_writes: sandbox_writes(job.writes, if home.is_empty() { .None } else { .Some(home) })
+    }
+    let env = review.environment(job.whitelist, { key => match vars.lookup(key) { .Some(v) => .Some(v), .None => std.sys.Env.var(key) } }, config.env, policy.tmp_dir, policy.cache_dir)
+    for target in config.targets {
+        if job.target is .Some(name) && name != target.name { continue }
+        let result = review.run_target(target, config.timeout_secs, policy, env)?
+        run.targets.push(proto.SandboxTarget {
+            name: result.name, exit_code: result.exit_code, duration_ms: result.duration_ms
+            timed_out: result.timed_out, stdout: result.stdout, stderr: result.stderr
+        })
+    }
+    if run.targets.is_empty() { fail review.problem("checks.toml has no target `${job.target ?? ""}`") }
+}
