@@ -1,0 +1,128 @@
+namespace editor
+
+// The standalone adapter: bytes in, bytes out. Both halves are bounded before they allocate, and a
+// save writes an exclusively created temp file and renames it, so a crash cannot leave half a file.
+
+pub struct DiskLoaded {
+    pub bytes: Vec<u8>
+    pub revision: str
+}
+
+@derive(Eq, Show)
+pub enum DiskError {
+    TooLarge { limit: u64 }
+    Io { message: str }
+}
+
+pub fn DiskError.message(e: DiskError) -> str {
+    match e {
+        .TooLarge { limit } => "file is larger than $limit bytes"
+        .Io { message } => message.clone()
+    }
+}
+
+priv fn disk_io(e: std.sys.IoError) -> DiskError { DiskError.Io { message: "${e.kind}: ${e.path}" } }
+
+/// Read `path`, refusing anything over the document budget without reading it. The size is not the
+/// whole cap: the file can grow between the check and the read, so the read is capped too and a
+/// result past the limit is refused.
+pub fn disk_load(path: str) -> DiskLoaded needs { std.sys.Fs } fails { DiskError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail disk_io(e) }
+    let read: Result<std.bytes.Bytes, DiskError> = try disk_read_capped(fd)
+    std.sys.Fs.close(move fd) catch { _ => {} }
+    let bytes = read?
+    let revision = disk_revision_of(bytes)
+    DiskLoaded { bytes: std.bytes.Bytes.into_vec(move bytes), revision }
+}
+
+priv fn disk_read_capped(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { DiskError } {
+    let size = std.sys.Fs.size(fd) catch { e => fail disk_io(e) }
+    if size > MAX_DOCUMENT_BYTES { fail DiskError.TooLarge { limit: MAX_DOCUMENT_BYTES } }
+    let into = std.bytes.Bytes.with_capacity(size + 1)
+    loop {
+        let room = MAX_DOCUMENT_BYTES + 1 - into.len()
+        let got = std.sys.Fs.read_some_max(fd, mut into, room) catch { e => fail disk_io(e) }
+        if got == 0 || into.len() > MAX_DOCUMENT_BYTES { break }
+    }
+    if into.len() > MAX_DOCUMENT_BYTES { fail DiskError.TooLarge { limit: MAX_DOCUMENT_BYTES } }
+    into
+}
+
+/// The revision of what is on disk now, or `None` when the file is gone.
+pub fn disk_revision(path: str) -> Option<str> needs { std.sys.Fs } {
+    let loaded = disk_load(path) catch { _ => return .None }
+    .Some(loaded.revision.clone())
+}
+
+/// Write `text` atomically, returning the revision now on disk.
+pub fn disk_save(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { DiskError } {
+    // A rename over a symlink replaces the link, not the file it points at.
+    let resolved = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    let temp = disk_temp_path(resolved)?
+    let mode: u32 = 0o666
+    let st = try std.sys.Fs.stat(resolved)
+    if st is .Ok(found) && found.mode != 0 { mode = found.mode.to_u32() & 0o7777 }
+    let wrote: Result<(), DiskError> = try disk_write_new(temp, text, mode)
+    if wrote is .Err(e) {
+        std.sys.Fs.remove(temp) catch { _ => {} }
+        fail e.clone()
+    }
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(temp, resolved)
+    if renamed is .Err(e) {
+        std.sys.Fs.remove(temp) catch { _ => {} }
+        fail disk_io(e)
+    }
+    disk_revision_of(text)
+}
+
+priv fn disk_write_new(temp: str, text: str, mode: u32) needs { std.sys.Fs } fails { DiskError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode) catch { e => fail disk_io(e) }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd) catch { _ => {} }
+    if wrote is .Err(e) { fail disk_io(e) }
+}
+
+/// A name no concurrent save can pick. Replacing the extension is not enough: it maps `a.rs` and
+/// `a.md` to the same temp path, so two saves in one directory would race for one file.
+pub fn disk_temp_path(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { DiskError } {
+    let slash = (try path.rfind("/")).ok()
+    let directory = "."
+    let name = ""
+    match slash {
+        .Some(at) => {
+            directory = if at == 0 { "/" } else { "" }
+            if at > 0 { directory.push(path[..at]) }
+            name.push(path[at + 1..])
+        }
+        .None => name.push(path)
+    }
+    if name.is_empty() { name = "forge-editor" }
+    let pid = std.sys.Process.pid()
+    for attempt in 0..64 {
+        let candidate = std.path.join(directory, ".$name.forge-editor.$pid.$attempt")
+        let taken = std.sys.Fs.exists(candidate) catch { _ => false }
+        if !taken { return candidate }
+    }
+    fail DiskError.Io { message: "no free temporary name next to the target" }
+}
+
+/// The same shape as the daemon's `fs-service` revision, so the two adapters agree on what "the disk
+/// has changed" means: SipHash-1-3 under a zero key over the length, little-endian, then the bytes.
+pub fn disk_revision_of(bytes: [u8]) -> str {
+    let framed = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    framed.push_u64_le(bytes.len())
+    framed.push_bytes(bytes)
+    let digest = std.crypto.siphash13(0, 0, framed)
+    let out = ""
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let nibble = ((digest >> shift) & 0xf).to_u8()
+        let c: u8 = if nibble < 10 { '0' + nibble } else { 'a' + nibble - 10 }
+        out.push_char(std.text.Char(c.to_u32()))
+    }
+    out
+}
