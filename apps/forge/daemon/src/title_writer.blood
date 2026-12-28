@@ -29,8 +29,8 @@ pub fn TitleWriter.start(db: store.Db, log: Log, mut started: Vec<TitleWriter>) 
     let queue: std.sync.Channel<TitleWrite> = std.sync.Channel.new(TITLE_QUEUE)
     let rx = queue.with_receiver { r => r.share() }
     match move std.sys.Thread.spawn((conn, rx, log), { move args => {
-        let (conn, rx, log) = move args
-        title_writer_main(move conn, move rx, log)
+        let (conn, rx, writer_log) = move args
+        title_writer_main(move conn, move rx, writer_log)
     } }) {
         .Ok(t) => started.push_linear(TitleWriter { queue, thread: t })
         .Err(e) => {

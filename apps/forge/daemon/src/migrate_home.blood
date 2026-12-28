@@ -7,7 +7,7 @@ priv const MIGRATE_USAGE: str = "usage: forge-daemon migrate-home [--dry-run] [-
 priv const LOCK_RETRY_NS: u64 = 50_000_000
 priv const MAX_PROJECT_SLUG_LEN: u64 = 32
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct MigrateOptions {
     pub dry_run: bool = false
     pub move_worktrees: bool = false
@@ -187,12 +187,12 @@ pub fn migrate_home(o: MigrateOptions) -> Result<(), str> needs { std.sys.Host, 
     if inputs.data_dir.is_some() || inputs.config_dir.is_some() {
         return .Err("refusing to migrate while FORGE_DATA_DIR or FORGE_CONFIG_DIR is set; unset both so the target is $$FORGE_HOME or ~/.forge-node")
     }
-    let .Some(legacy) = inputs.legacy.clone() else { return .Err("no legacy install at ${platform_data_dir(env.home.clone())}") }
+    let .Some(legacy) = inputs.legacy.clone() else { return .Err("no legacy install at ${platform_data_dir(env.home)}") }
     let target = proto.resolve_paths(proto.PathInputs { legacy: .None, home_db_exists: false, ..inputs.clone() }) catch { e => return .Err(e.text()) }
     let legacy_config = std.path.join(legacy.config, "config.toml")
     let target_config = if exists(target.config_file) { target.config_file.clone() } else { legacy_config.clone() }
     let cfg = load_config(target_config) catch { ConfigError { message } => return .Err(message) }
-    let target_root = proto.worktrees_root(cfg.worktrees_root, inputs.home.clone(), target.default_worktrees_root) ?? target.default_worktrees_root.clone()
+    let target_root = proto.worktrees_root(cfg.worktrees_root, inputs.home, target.default_worktrees_root) ?? target.default_worktrees_root.clone()
 
     let first_migration = !exists(target.db)
     let locks: Vec<i32> = []
