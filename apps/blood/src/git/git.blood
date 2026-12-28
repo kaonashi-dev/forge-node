@@ -21,6 +21,12 @@ pub enum GitMsg {
     Pr(PrMsg)
     Stopped(StopMsg)
     Since(SinceMsg)
+    /// From a checkout's menu: its changes, with a message drafted for them.
+    DraftIn(Id)
+    /// From a checkout's menu: what its pull request would hold, against the base.
+    PreviewPr(Id)
+    /// From a checkout's menu: the page that has an agent open its pull request.
+    OpenPrIn(Id)
 }
 
 @derive(Copy, Eq, Show)
@@ -306,6 +312,12 @@ pub fn Git.can_draft(g: Git) -> bool {
     g.loaded && g.files.len() > 0 && !g.committing && g.drafting != .Asked && g.message.is_blank()
 }
 
+/// From a menu the changes may not be read yet; the daemon then says when there is nothing to draft.
+priv fn Git.may_draft_unread(g: Git) -> bool {
+    if g.loaded { return g.can_draft() }
+    !g.committing && g.drafting != .Asked && g.message.is_blank()
+}
+
 pub fn App.scroll_list_to(mut s: App, y: f32) {
     let most = std.f32.max(s.git.files.len().to_f32() * ROW_H - s.git_list_h(), 0.0)
     s.git.list_scroll = std.f32.min(std.f32.max(y, 0.0), most)
@@ -390,6 +402,16 @@ pub fn App.git_update(mut s: App, move msg: GitMsg, mut c: ui.Cmds<Msg>) {
             s.git.drafting = .Asked
             s.send(.DraftCommit { workspace: s.workspace })
         }
+        .DraftIn(id) => {
+            update(mut s, .Inspect(id, .Git), mut c)
+            if s.git.may_draft_unread() {
+                s.git.touched()
+                s.git.drafting = .Asked
+                s.send(.DraftCommit { workspace: s.workspace })
+            }
+        }
+        .PreviewPr(id) => { s.set_workspace(id); s.compare_shown() }
+        .OpenPrIn(id) => { update(mut s, .Inspect(id, .Git), mut c); s.pr_update(.Show) }
         .Commit => if s.git.can_commit() {
             s.git.touched()
             s.git.committing = true

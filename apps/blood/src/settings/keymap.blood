@@ -45,7 +45,8 @@ pub const ACTIONS: [ActionRow; 44] = [
     ActionRow { action: .NewWorktree, place: .Global, id: "new_worktree", label: "New worktree", chords: "mod+shift+n" }
     ActionRow { action: .FindInFiles, place: .Global, id: "find_in_project", label: "Find in files", chords: "mod+shift+f" }
     ActionRow { action: .OpenSettings, place: .Global, id: "open_settings", label: "Settings", chords: "mod+comma" }
-    ActionRow { action: .ToggleSidebar, place: .Sidebar, id: "toggle_sidebar", label: "Toggle sidebar", chords: "mod+b" }
+    // The code takes ⌘/ to comment a line while it has the keyboard, as forge-ui's editor does.
+    ActionRow { action: .ToggleSidebar, place: .Sidebar, id: "toggle_sidebar", label: "Toggle sidebar", chords: "mod+b mod+/" }
     ActionRow { action: .ShowProjects, place: .Sidebar, id: "toggle_projects", label: "Projects", chords: "mod+1" }
     ActionRow { action: .ShowFiles, place: .Sidebar, id: "toggle_files", label: "Files", chords: "mod+2" }
     ActionRow { action: .NextView, place: .Sidebar, id: "cycle_sidebar_views", label: "Next sidebar view", chords: "mod+3" }

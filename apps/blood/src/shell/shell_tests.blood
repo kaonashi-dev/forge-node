@@ -68,6 +68,13 @@ test "app chords win over the terminal" {
     assert x.sent_text() == ""
 }
 
+test "command slash toggles the sidebar from the terminal" {
+    let x = Screen.new()
+    x.input(.Focus { id: pane_node(false) })
+    x.input(.Key { key: .Char { ch: '/' }, mods: ui.Mods { cmd: true } })
+    assert !x.app.sidebar && x.sent_text() == ""
+}
+
 test "a click on another rail shows it" {
     let x = Screen.new()
     let at_x = SIDEBAR_LEFT + RAIL_W / 2.0

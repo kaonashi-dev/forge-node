@@ -63,6 +63,13 @@ test "command D adds matches, typing changes them all, and Escape drops the care
     assert !s.files.find.open && !s.can_cancel(0)
 }
 
+test "command slash comments in the code, where the sidebar does not take it" {
+    let (w, s) = coding("one")
+    press(mut w, mut s, .Char { ch: '/' }, CMD)
+    assert body(s) == "// one" && s.sidebar
+    assert s.prefs.keys.window_action(Chord { key: .Char { ch: '/' }, mods: CMD }) == .Some(.ToggleSidebar)
+}
+
 test "the menu bar gives up the keys the code uses" {
     let (_, s) = coding("one")
     assert s.bar_items().all({ x => x.key != "b" && x.key != "d" })
