@@ -249,7 +249,7 @@ pub fn review_stage_prompt(input: ReviewInput) -> str {
     let round = input.round
     let rounds = input.rounds
     let workspace = input.workspace.clone()
-    let summary = sp_trim(input.report_summary)
+    let summary = orch_trim(input.report_summary)
     let spec = sp_path(ctx, "spec.md")
     let plan = sp_path(ctx, "plan.md")
     let base = input.base_commit.clone()
@@ -404,28 +404,5 @@ pub fn review_round_text(status: ReviewStatus, findings: Vec<Finding>) -> Option
 
             """)
     }
-    .Some((sp_trim_end(text), left_out))
-}
-
-/// `s` without the trailing whitespace `str::trim_end` drops, Unicode spaces included.
-priv fn sp_trim_end(s: str) -> str {
-    let end: u64 = 0
-    let at: u64 = 0
-    while at < s.len() {
-        let d = std.text.decode_char(s, at)
-        at += d.len
-        if !spec_is_whitespace(d.c) { end = at }
-    }
-    s[..end].clone()
-}
-
-/// `s` without the leading and trailing whitespace `str::trim` drops, Unicode spaces included.
-priv fn sp_trim(s: str) -> str {
-    let start: u64 = 0
-    while start < s.len() {
-        let d = std.text.decode_char(s, start)
-        if !spec_is_whitespace(d.c) { break }
-        start += d.len
-    }
-    sp_trim_end(s[start..].clone())
+    .Some((orch_trim_end(text), left_out))
 }

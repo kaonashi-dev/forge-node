@@ -384,20 +384,6 @@ pub fn CriteriaDiff.decode(d: msgpack.Doc, n: msgpack.Node) -> CriteriaDiff fail
     }
 }
 
-// `HypothesisChoice` is the review's; its codec lives with the review types once both are merged.
-priv fn sm_hypothesis_choice_encode(c: HypothesisChoice, mut w: msgpack.Writer) fails { msgpack.Error } {
-    w.write_map_len(2)
-    orch_put_text(mut w, "hypothesis", c.hypothesis.name())?
-    orch_put_text(mut w, "reason", c.reason)?
-}
-
-priv fn sm_hypothesis_choice_decode(d: msgpack.Doc, n: msgpack.Node) -> HypothesisChoice fails { DecodeError } {
-    HypothesisChoice {
-        hypothesis: Hypothesis.named(orch_req_text(d, n, "hypothesis", 0)?)
-        reason: orch_req_text(d, n, "reason", 1)?
-    }
-}
-
 pub fn SpecRunView.encode(v: SpecRunView, mut w: msgpack.Writer) fails { msgpack.Error } {
     w.write_map_len(39)
     orch_put_id(mut w, "id", v.id)?
@@ -462,7 +448,7 @@ pub fn SpecRunView.encode(v: SpecRunView, mut w: msgpack.Writer) fails { msgpack
     }
     orch_key(mut w, "suggested_risks")?
     w.write_array_len(v.suggested_risks.len().to_u32())
-    for r in v.suggested_risks { sm_hypothesis_choice_encode(r, mut w)? }
+    for r in v.suggested_risks { r.encode(mut w)? }
     orch_put_ts(mut w, "created_at", v.created_at)?
     orch_put_ts(mut w, "updated_at", v.updated_at)?
 }
@@ -498,7 +484,7 @@ pub fn SpecRunView.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecRunView fails 
     }
     let suggested_risks: Vec<HypothesisChoice> = []
     if orch_def(d, n, "suggested_risks", 36)? is .Some(list) {
-        for x in orch_items(d, list, "suggested_risks")? { suggested_risks.push(sm_hypothesis_choice_decode(d, x)?) }
+        for x in orch_items(d, list, "suggested_risks")? { suggested_risks.push(HypothesisChoice.decode(d, x)?) }
     }
     SpecRunView {
         id: orch_req_id(d, n, "id", 0)?
