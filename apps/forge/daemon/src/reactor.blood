@@ -127,6 +127,8 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
     }
     if root_notice is .Some(n) { core.notice(.Warning, n) }
     core.start_pull_request_sweeper()
+    core.schedule_log_rotation()
+    if core.config.persist_history { core.start_title_writer() }
     if startup.env.home is .Some(h) {
         if risky_location(core.paths.home, h) is .Some(folder) {
             core.notice(.Warning, "the data directory ${core.paths.home} is inside $folder, which macOS may block or a file-sync service may corrupt; consider moving it")
@@ -318,7 +320,7 @@ pub fn Core.on_env_captured(mut core: Core, move env: proto.ResolvedEnvironment,
     }
 }
 
-pub fn Core.fire_timers(mut core: Core) needs { Posix, std.sys.Clock, pty.PtySys, std.os.Libc } {
+pub fn Core.fire_timers(mut core: Core) needs { Posix, std.sys.Clock, std.sys.Fs, pty.PtySys, std.os.Libc } {
     if core.timers.is_empty() { return }
     let now = std.sys.Clock.now()
     let due: Vec<Timer> = []
@@ -331,6 +333,7 @@ pub fn Core.fire_timers(mut core: Core) needs { Posix, std.sys.Clock, pty.PtySys
         match t.kind {
             .KillEscalate { session_id, pgid } => core.escalate_kill(session_id, pgid)
             .PullRequestSweep => core.sweep_pull_requests()
+            .RotateLog => core.rotate_log()
         }
     }
 }
@@ -365,7 +368,8 @@ pub fn Core.teardown(move core: Core) needs { std.sys.Net, std.sys.Poll, std.sys
     let ids: Vec<u64> = []
     for c in core.clients.values_view() { ids.push(c.id) }
     for id in ids { core.drop_client(id) }
-    let Core { db, ptys, jobs, poll, .. } = move core
+    let Core { db, ptys, jobs, poll, title_writer, .. } = move core
+    title_writer.drain_with { move w => w.stop() }
     std.sync.Channel.close(jobs.pty)
     jobs.stop.with { a => a.store(1, .Release) }
     ptys.drain_with { move hold =>

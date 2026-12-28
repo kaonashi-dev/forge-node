@@ -7,7 +7,18 @@ pub shareable extern service Posix {
     fn getuid() -> u32 = "getuid";
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod";
     fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn waitpid(pid: i32, mut status: WaitStatus, options: i32) -> i32 = "waitpid";
 }
+
+/// The `int` `waitpid` writes a wait status into.
+@derive(Copy)
+@repr(C)
+pub struct WaitStatus {
+    pub value: i32 = 0
+}
+
+pub const WNOHANG: i32 = 1
 
 pub const SIGHUP: i32 = 1
 pub const SIGINT: i32 = 2

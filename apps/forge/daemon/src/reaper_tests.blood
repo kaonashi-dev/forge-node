@@ -1,0 +1,33 @@
+namespace daemon
+
+test "a disowned child is reaped instead of staying a zombie" {
+    provide { std.sys.Host, Posix } {
+        let child = std.sys.spawn_io(std.sys.command("/usr/bin/true"), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let pid = match child.detach() {
+            .Ok(p) => p.to_i32()
+            .Err(e) => {
+                let std.sys.IoDetachError { child: kept, .. } = move e
+                kept.abort()
+                0
+            }
+        }
+        assert pid > 0
+        let pending: Vec<i32> = [pid]
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while !pending.is_empty() && std.sys.Clock.now() < deadline {
+            reap_ready(mut pending)
+            if !pending.is_empty() { nap(10_000_000) }
+        }
+        assert pending.is_empty()
+        // A zombie still answers `kill(pid, 0)`; only a reaped pid stops answering.
+        assert !pid_alive(pid)
+    }
+}
+
+test "a pid that is not a child is dropped" {
+    provide { Posix } {
+        let pending: Vec<i32> = [1]
+        reap_ready(mut pending)
+        assert pending.is_empty()
+    }
+}

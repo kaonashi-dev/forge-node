@@ -1,0 +1,353 @@
+/// `forge-daemon session` and `forge-daemon context`: list, read and spawn sessions and send or list
+/// context envelopes against a running daemon. `FORGE_SESSION_ID` stands in for `--from` so a
+/// Forge-launched agent can mediate without a provider's own peer API. Both are deprecated for
+/// `forgectl` and say so.
+namespace daemon
+
+priv const SESSION_USAGE: str = "usage: forge-daemon session <list | read <SESSION_ID> [--max-bytes N] | spawn-child --provider ID [--from ID] [--profile ID] [--prompt TEXT] [--role ROLE] [--workspace same|worktree] [--branch-hint NAME]>"
+priv const CONTEXT_USAGE: str = "usage: forge-daemon context <list [--session ID] | send [--from ID] (--to ID | --spawn-provider ID) [--profile ID] [--summary TEXT] [--instructions TEXT] [--include-transcript] [--role ROLE] [--workspace same|worktree] [--branch-hint NAME]>"
+
+/// What one subcommand's arguments parsed into: valued flags, switches and positionals.
+pub struct CliArgs {
+    pub values: Map<str, str> = Map.new()
+    pub switches: Set<str> = Set.new()
+    pub positional: Vec<str> = []
+}
+
+pub fn CliArgs.value(a: CliArgs, name: str) -> Option<str> { a.values.get_cloned(name) }
+
+/// Reads `args` from `start`, accepting `--name VALUE`, `--name=VALUE` for `valued` flags and bare
+/// `switches`; anything else that starts with `-` is refused, as clap would.
+pub fn parse_cli_args(args: [str], start: u64, valued: Vec<str>, switches: Vec<str>) -> Result<CliArgs, str> {
+    let out = CliArgs {}
+    let i = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("--") && a.len() > 2 {
+            let eq = a.find("=") ?? a.len()
+            let head: view str = a[..eq]
+            let name = "$head"
+            let inline: Option<str> = .None
+            if eq < a.len() {
+                let rest: view str = a[eq + 1..]
+                inline = .Some("$rest")
+            }
+            let tail: view str = a[2..eq]
+            let bare = "$tail"
+            if valued.contains(bare) {
+                let value: str = match inline {
+                    .Some(v) => v
+                    .None => {
+                        if i + 1 >= args.len() { return .Err("a value is required for '$name' but none was supplied") }
+                        i += 1
+                        args[i].clone()
+                    }
+                }
+                out.values.insert(bare, value)
+            } else if switches.contains(bare) && inline.is_none() {
+                let _ = out.switches.insert(bare)
+            } else {
+                return .Err("unexpected argument '$a' found")
+            }
+        } else if a.starts_with("-") && a.len() > 1 {
+            return .Err("unexpected argument '$a' found")
+        } else {
+            out.positional.push(a)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+pub fn parse_role(text: str) -> Result<proto.SessionRole, str> {
+    match text {
+        "generic" => .Ok(.Generic)
+        "orchestrator" => .Ok(.Orchestrator)
+        "planner" => .Ok(.Planner)
+        "researcher" => .Ok(.Researcher)
+        "executor" => .Ok(.Executor)
+        "reviewer" => .Ok(.Reviewer)
+        "tester" => .Ok(.Tester)
+        _ => .Err("invalid value '$text' for '--role <ROLE>'\n  [possible values: generic, orchestrator, planner, researcher, executor, reviewer, tester]")
+    }
+}
+
+pub fn parse_workspace_policy(text: str, branch_hint: Option<str>) -> Result<proto.ChildWorkspacePolicy, str> {
+    match text {
+        "same" => .Ok(.SameWorkspace)
+        "worktree" => .Ok(.NewManagedWorktree { branch_hint: branch_hint.clone(), base: .None })
+        _ => .Err("invalid value '$text' for '--workspace <WORKSPACE>'\n  [possible values: same, worktree]")
+    }
+}
+
+pub fn parse_session_id(raw: str) -> Result<proto.Id, str> {
+    match proto.Id.parse_strict(raw) {
+        .Some(id) => .Ok(id)
+        .None => .Err("bad session id: invalid UUID ${std.text.fmt_quoted(raw)}")
+    }
+}
+
+priv fn parse_profile_id(raw: Option<str>) -> Result<Option<proto.Id>, str> {
+    let .Some(text) = raw else { return .Ok(.None) }
+    match proto.Id.parse_strict(text) {
+        .Some(id) => .Ok(.Some(id))
+        .None => .Err("bad profile id: invalid UUID ${std.text.fmt_quoted(text)}")
+    }
+}
+
+priv fn session_from_env_or(flag: Option<str>) -> Result<proto.Id, str> needs { std.sys.Env } {
+    if flag is .Some(raw) { return parse_session_id(raw) }
+    let .Some(raw) = std.sys.Env.var("FORGE_SESSION_ID") else { return .Err("pass --from <session-id> or set FORGE_SESSION_ID (Forge injects it)") }
+    parse_session_id(raw)
+}
+
+/// `SessionState`'s Rust `Debug`, the form the session list prints.
+pub fn state_debug(s: proto.SessionState) -> str {
+    match s {
+        .Starting => "Starting"
+        .Running => "Running"
+        .Exited { code, signal } => "Exited { code: ${opt_i32_debug(code)}, signal: ${opt_i32_debug(signal)} }"
+        .Failed { reason } => "Failed { reason: ${std.text.fmt_quoted(reason)} }"
+        .Orphaned => "Orphaned"
+    }
+}
+
+priv fn opt_i32_debug(v: Option<i32>) -> str {
+    match v {
+        .Some(n) => "Some($n)"
+        .None => "None"
+    }
+}
+
+pub fn kind_debug(k: proto.SessionKind) -> str {
+    match k {
+        .Shell => "Shell"
+        .Agent => "Agent"
+        .Editor => "Editor"
+        .Task => "Task"
+    }
+}
+
+priv fn cli_fail(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $why")
+    1
+}
+
+priv fn usage_fail(why: str, usage: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $why\n\n$usage")
+    2
+}
+
+priv fn open_conn() -> Result<DaemonConn, str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, Posix } {
+    let socket = EnvPaths.read().socket() catch { proto.SocketPathTooLong { path } => return .Err("socket path too long: $path") }
+    DaemonConn.open(socket)
+}
+
+pub fn session_cli(args: [str]) -> u8 needs { std.sys.Host, Posix } {
+    if args.len() < 2 { return usage_fail("a subcommand is required", SESSION_USAGE) }
+    let sub = args[1].clone()
+    let parsed = match sub {
+        "list" => parse_cli_args(args, 2, [], [])
+        "read" => parse_cli_args(args, 2, ["max-bytes"], [])
+        "spawn-child" => parse_cli_args(args, 2, ["from", "provider", "profile", "prompt", "role", "workspace", "branch-hint"], [])
+        _ => return usage_fail("unrecognized subcommand '$sub'", SESSION_USAGE)
+    }
+    let a = match parsed {
+        .Ok(a) => a
+        .Err(why) => return usage_fail(why, SESSION_USAGE)
+    }
+    if sub == "list" && !a.positional.is_empty() { return usage_fail("unexpected argument '${a.positional[0]}' found", SESSION_USAGE) }
+    if sub == "read" {
+        if a.positional.is_empty() { return usage_fail("the following required arguments were not provided:\n  <SESSION_ID>", SESSION_USAGE) }
+        if a.positional.len() > 1 { return usage_fail("unexpected argument '${a.positional[1]}' found", SESSION_USAGE) }
+    }
+    if sub == "spawn-child" {
+        if a.positional.len() > 0 { return usage_fail("unexpected argument '${a.positional[0]}' found", SESSION_USAGE) }
+        if a.value("provider").is_none() { return usage_fail("the following required arguments were not provided:\n  --provider <PROVIDER>", SESSION_USAGE) }
+        if parse_role(a.value("role") ?? "generic") is .Err(why) { return usage_fail(why, SESSION_USAGE) }
+        if parse_workspace_policy(a.value("workspace") ?? "same", .None) is .Err(why) { return usage_fail(why, SESSION_USAGE) }
+    }
+    if sub == "read" && a.value("max-bytes") is .Some(text) {
+        if parse_max_bytes(text) is .Err(why) { return usage_fail(why, SESSION_USAGE) }
+    }
+    std.sys.Stdio.eprintln("note: `forge-daemon session` is deprecated; use `forgectl session`")
+    let conn = match open_conn() {
+        .Ok(c) => c
+        .Err(why) => return cli_fail(why)
+    }
+    let built: Result<proto.Request, str> = match sub {
+        "list" => .Ok(.GetSnapshot)
+        "read" => read_request(a)
+        _ => spawn_child_request(a)
+    }
+    let request = match built {
+        .Ok(r) => r
+        .Err(why) => {
+            conn.close()
+            return cli_fail(why)
+        }
+    }
+    let answered = conn.request(request)
+    conn.close()
+    let response = match answered {
+        .Ok(r) => r
+        .Err(why) => return cli_fail(why)
+    }
+    match response {
+        .Snapshot { sessions, .. } => {
+            for s in sessions {
+                let provider = s.agent_provider_id.clone() ?? "-"
+                out_line("${s.id.text()}\t${state_debug(s.state)}\t${kind_debug(s.kind)}\t$provider\t${s.title.resolve("session")}")
+            }
+            0
+        }
+        .SessionTranscript(t) => {
+            let text = if t.text.ends_with("\n") { t.text.clone() } else { "${t.text}\n" }
+            std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+            if t.truncated { std.sys.Stdio.eprintln("# truncated: ${t.lines} lines kept within budget") }
+            0
+        }
+        .SessionCreated { session_id, terminal_id } => {
+            out_line("session_id=${session_id.text()}")
+            out_line("terminal_id=${terminal_id.text()}")
+            0
+        }
+        _ => cli_fail("daemon returned an unexpected response; expected ${expected_for(sub)}")
+    }
+}
+
+priv fn expected_for(sub: str) -> str {
+    match sub {
+        "list" => "Snapshot"
+        "read" => "SessionTranscript"
+        _ => "SessionCreated"
+    }
+}
+
+priv fn parse_max_bytes(text: str) -> Result<u32, str> {
+    let n = std.num.parse_u64(text) catch { _ => return .Err("invalid value '$text' for '--max-bytes <MAX_BYTES>': invalid digit found in string") }
+    if n > std.u32.MAX.to_u64() { return .Err("invalid value '$text' for '--max-bytes <MAX_BYTES>': number too large to fit in target type") }
+    .Ok(n.to_u32())
+}
+
+priv fn read_request(a: CliArgs) -> Result<proto.Request, str> {
+    let session_id = parse_session_id(a.positional[0])?
+    let max_bytes: Option<u32> = match a.value("max-bytes") {
+        .Some(text) => .Some(parse_max_bytes(text)?)
+        .None => .None
+    }
+    .Ok(.GetSessionTranscript { session_id, max_lines: .None, max_bytes })
+}
+
+priv fn spawn_child_request(a: CliArgs) -> Result<proto.Request, str> needs { std.sys.Env } {
+    let parent = session_from_env_or(a.value("from"))?
+    .Ok(.CreateChildSession {
+        parent_session_id: parent
+        kind: .Agent
+        provider_id: a.value("provider")
+        profile_id: parse_profile_id(a.value("profile"))?
+        role: parse_role(a.value("role") ?? "generic")?
+        workspace_policy: parse_workspace_policy(a.value("workspace") ?? "same", a.value("branch-hint"))?
+        initial_prompt: a.value("prompt")
+    })
+}
+
+pub fn context_cli(args: [str]) -> u8 needs { std.sys.Host, Posix } {
+    if args.len() < 2 { return usage_fail("a subcommand is required", CONTEXT_USAGE) }
+    let sub = args[1].clone()
+    let parsed = match sub {
+        "list" => parse_cli_args(args, 2, ["session"], [])
+        "send" => parse_cli_args(args, 2, ["from", "to", "spawn-provider", "profile", "summary", "instructions", "role", "workspace", "branch-hint"], ["include-transcript"])
+        _ => return usage_fail("unrecognized subcommand '$sub'", CONTEXT_USAGE)
+    }
+    let a = match parsed {
+        .Ok(a) => a
+        .Err(why) => return usage_fail(why, CONTEXT_USAGE)
+    }
+    if a.positional.len() > 0 { return usage_fail("unexpected argument '${a.positional[0]}' found", CONTEXT_USAGE) }
+    if sub == "send" && a.value("to").is_some() && a.value("spawn-provider").is_some() {
+        return usage_fail("the argument '--to <TO>' cannot be used with '--spawn-provider <SPAWN_PROVIDER>'", CONTEXT_USAGE)
+    }
+    let role = match parse_role(a.value("role") ?? "generic") {
+        .Ok(r) => r
+        .Err(why) => return usage_fail(why, CONTEXT_USAGE)
+    }
+    let policy = match parse_workspace_policy(a.value("workspace") ?? "same", a.value("branch-hint")) {
+        .Ok(p) => p
+        .Err(why) => return usage_fail(why, CONTEXT_USAGE)
+    }
+    std.sys.Stdio.eprintln("note: `forge-daemon context` is deprecated; use `forgectl`")
+    let conn = match open_conn() {
+        .Ok(c) => c
+        .Err(why) => return cli_fail(why)
+    }
+    let built: Result<proto.Request, str> = if sub == "list" {
+        match session_from_env_or(a.value("session")) {
+            .Ok(id) => .Ok(.ListContextEnvelopes { session_id: id })
+            .Err(why) => .Err(why)
+        }
+    } else {
+        send_request(a, role, policy)
+    }
+    let request = match built {
+        .Ok(r) => r
+        .Err(why) => {
+            conn.close()
+            return cli_fail(why)
+        }
+    }
+    let answered = conn.request(request)
+    conn.close()
+    let response = match answered {
+        .Ok(r) => r
+        .Err(why) => return cli_fail(why)
+    }
+    match response {
+        .ContextEnvelopes(list) => {
+            for e in list {
+                let source = if e.source_session_id is .Some(id) { id.text() } else { "-" }
+                let target = if e.target_session_id is .Some(id) { id.text() } else { "-" }
+                out_line("${e.id.text()}\t$source\t$target\t${e.summary.clone() ?? ""}")
+            }
+            0
+        }
+        .Ack if sub == "send" => {
+            out_line("ok=delivered")
+            0
+        }
+        .SessionCreated { session_id, terminal_id } if sub == "send" => {
+            out_line("session_id=${session_id.text()}")
+            out_line("terminal_id=${terminal_id.text()}")
+            0
+        }
+        _ => cli_fail("daemon returned an unexpected response; expected ${if sub == "list" { "ContextEnvelopes" } else { "Ack or SessionCreated" }}")
+    }
+}
+
+priv fn send_request(a: CliArgs, role: proto.SessionRole, policy: proto.ChildWorkspacePolicy) -> Result<proto.Request, str> needs { std.sys.Env } {
+    let source = session_from_env_or(a.value("from"))?
+    let target: Option<proto.Id> = match a.value("to") {
+        .Some(raw) => .Some(parse_session_id(raw)?)
+        .None => .None
+    }
+    let spawn: Option<proto.SendContextSpawn> = match a.value("spawn-provider") {
+        .Some(provider) => .Some(proto.SendContextSpawn {
+            kind: .Agent
+            provider_id: .Some(provider)
+            profile_id: parse_profile_id(a.value("profile"))?
+            role: role.clone()
+            workspace_policy: policy.clone()
+        })
+        .None => .None
+    }
+    if target.is_none() && spawn.is_none() { return .Err("pass --to <session-id> or --spawn-provider <id>") }
+    .Ok(.SendContext {
+        source_session_id: source
+        target_session_id: target
+        spawn
+        summary: a.value("summary")
+        instructions: a.value("instructions")
+        include_transcript: a.switches.contains("include-transcript")
+        max_transcript_bytes: .None
+    })
+}

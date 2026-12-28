@@ -1,0 +1,75 @@
+/// Reaps the children `proc` disowned because they outlived `SIGKILL`'s grace (`Output.disowned`),
+/// so the daemon does not carry them as zombies until it exits.
+namespace daemon
+
+priv const REAPER_QUEUE: u64 = 256
+/// A disowned child sits in an uninterruptible kernel wait for as long as the kernel holds it;
+/// a blocking `waitpid` on one would stop the others from being reaped, so each is polled.
+priv const REAP_POLL_NS: u64 = 1_000_000_000
+
+pub linear struct Reaper {
+    priv queue: std.sync.Channel<u32>
+    priv thread: Vec<std.sys.Thread<()>>
+}
+
+/// Starts the reaper thread; without one, handed pids are dropped as `proc` would have left them.
+pub fn Reaper.start(log: Log) -> Reaper needs { std.sys.Threads, std.sys.Clock, std.os.Libc, Posix } {
+    let r = Reaper { queue: std.sync.Channel.new(REAPER_QUEUE), thread: Vec.new_linear() }
+    let rx = r.queue.with_receiver { x => x.share() }
+    match move std.sys.Thread.spawn(rx, { move rx => reaper_main(move rx) }) {
+        .Ok(t) => r.thread.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            std.sync.Receiver.release(move arg)
+            log.warn("could not start the reaper thread; children that outlive SIGKILL stay zombies")
+        }
+    }
+    r
+}
+
+pub fn Reaper.sink(r: Reaper) -> std.sync.Sink<u32> { r.queue.sink() }
+
+/// Stops taking pids and joins the thread; what it still holds is reaped by init once the daemon
+/// exits.
+pub fn Reaper.stop(move r: Reaper) {
+    let Reaper { queue, thread } = move r
+    std.sync.Channel.close(queue)
+    thread.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Channel.release(move queue)
+}
+
+/// Hands a pid to the reaper without waiting; false when its queue is full or closed.
+pub fn hand_to_reaper(sink: std.sync.Sink<u32>, pid: u32) -> bool {
+    sink.try_send(pid).is_ok()
+}
+
+priv fn reaper_main(move rx: std.sync.Receiver<u32>) needs { Posix } {
+    let pending: Vec<i32> = []
+    loop {
+        if pending.is_empty() {
+            let next: Option<u32> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            let .Some(pid) = next else { break }
+            pending.push(pid.to_i32())
+        } else {
+            match rx.recv_timeout(REAP_POLL_NS) {
+                .Ok(pid) => pending.push(pid.to_i32())
+                .Err(.Timeout) => {}
+                .Err(.Closed) => break
+            }
+        }
+        reap_ready(mut pending)
+    }
+    std.sync.Receiver.release(move rx)
+}
+
+/// Reaps every pid in `pending` that has exited, keeping the rest; a pid that is not this
+/// process's child any more (`ECHILD`) is dropped.
+pub fn reap_ready(mut pending: Vec<i32>) needs { Posix } {
+    let still: Vec<i32> = []
+    for pid in pending {
+        if pid <= 0 { continue }
+        let status = WaitStatus {}
+        if Posix.waitpid(pid, mut status, WNOHANG) == 0 { still.push(pid) }
+    }
+    pending = still
+}

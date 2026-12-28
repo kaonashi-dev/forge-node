@@ -62,6 +62,7 @@ pub linear struct Jobs {
     pub workers: Vec<std.sys.Thread<()>>
     /// Raised at shutdown, for PTY readers whose terminal never reaches EOF.
     pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    pub reaper: Reaper
 }
 
 /// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
@@ -75,21 +76,24 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
         waker
         workers: Vec.new_linear()
         stop: std.sync.Shared.new_atomic<u64>(0)
+        reaper: Reaper.start(log)
     }
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
     for _ in 0..WORKERS {
         let rx = jobs.queue.with_receiver { r => r.share() }
         let sink = jobs.done.sink()
         let w = jobs.waker.share()
-        let spawned = std.sys.Thread.spawn((rx, sink, w, env.clone(), log), { move args => {
-            let (rx, sink, w, env, log) = move args
-            worker_main(move rx, move sink, move w, move env, log)
+        let reaped = jobs.reaper.sink()
+        let spawned = std.sys.Thread.spawn((rx, sink, w, env.clone(), log, reaped), { move args => {
+            let (rx, sink, w, env, log, reaped) = move args
+            worker_main(move rx, move sink, move w, move env, log, move reaped)
         } })
         match move spawned {
             .Ok(t) => jobs.workers.push_linear(move t)
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, error } = move e
-                let (rx, sink, w, _, _) = move arg
+                let (rx, sink, w, _, _, reaped) = move arg
+                std.sync.Sink.release(move reaped)
                 std.sync.Receiver.release(move rx)
                 std.sync.Sink.release(move sink)
                 std.sys.Waker.release(move w)
@@ -100,12 +104,12 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
     jobs
 }
 
-priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log, move reaped: std.sync.Sink<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
             let .Some(job) = move next else { break }
-            let done = run_job(move job, log)
+            let done = run_job(move job, log, reaped)
             match sink.send(move done) {
                 .Ok(_) => waker.wake()
                 .Err(e) => {
@@ -118,6 +122,7 @@ priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Do
     std.sync.Receiver.release(move rx)
     std.sync.Sink.release(move sink)
     std.sys.Waker.release(move waker)
+    std.sync.Sink.release(move reaped)
 }
 
 /// Queues `job`; false (and the job's resources released) once the pool has shut down.
@@ -131,10 +136,11 @@ pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, st
     }
 }
 
-pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+/// `reaped` takes the pids of children a capture disowned.
+pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
     match move job {
         .CaptureEnv { shell, term, terminfo_dir } => {
-            let env = capture_environment(shell)
+            let env = capture_environment(shell, reaped)
             let selection = resolve_term(term, terminfo_dir, env.vars)
             .EnvCaptured { env, term: selection }
         }
@@ -256,10 +262,11 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
 
 /// Closes the queue, lets each worker finish its job, and joins them.
 pub fn Jobs.shutdown(move jobs: Jobs) needs { pty.PtySys, std.os.Libc } {
-    let Jobs { queue, done, pty, waker, workers, stop } = move jobs
+    let Jobs { queue, done, pty, waker, workers, stop, reaper } = move jobs
     std.sync.Shared.release_atomic(move stop)
     std.sync.Channel.close(queue)
     workers.drain_with { move t => std.sys.Thread.join(move t) }
+    reaper.stop()
     std.sync.Channel.close_drain(move queue) { move j => drop_job(move j) }
     std.sync.Channel.close_drain(move done) { move d => drop_done(move d) }
     std.sync.Channel.release(move pty)

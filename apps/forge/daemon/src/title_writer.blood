@@ -1,0 +1,80 @@
+/// Terminal titles persisted off the reactor, on the database's second connection, only under
+/// `sessions.persist_history`: without it the rows are purged at the next start anyway. One
+/// thread applies the writes in order, so a session's last title is the one that lands.
+namespace daemon
+
+/// Titles queued for the writer; one emitted delta queues at most one, and past this many the
+/// newest is dropped and logged rather than the queue growing.
+pub const TITLE_QUEUE: u64 = 256
+
+pub struct TitleWrite {
+    pub session_id: proto.Id
+    pub title: Option<str>
+}
+
+pub linear struct TitleWriter {
+    priv queue: std.sync.Channel<TitleWrite>
+    priv thread: std.sys.Thread<()>
+}
+
+/// Opens the second connection and starts its thread; none (and a warning) when either fails.
+pub fn TitleWriter.start(db: store.Db, log: Log, mut started: Vec<TitleWriter>) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let conn = match (try db.connect()) {
+        .Ok(c) => c
+        .Err(e) => {
+            log.warn("terminal titles will not be persisted: ${e.text()}")
+            return
+        }
+    }
+    let queue: std.sync.Channel<TitleWrite> = std.sync.Channel.new(TITLE_QUEUE)
+    let rx = queue.with_receiver { r => r.share() }
+    match move std.sys.Thread.spawn((conn, rx, log), { move args => {
+        let (conn, rx, writer_log) = move args
+        title_writer_main(move conn, move rx, writer_log)
+    } }) {
+        .Ok(t) => started.push_linear(TitleWriter { queue, thread: t })
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (conn, rx, _) = move arg
+            store.Conn.close(move conn)
+            std.sync.Receiver.release(move rx)
+            std.sync.Channel.release(move queue)
+            log.warn("terminal titles will not be persisted: could not start their writer thread")
+        }
+    }
+}
+
+priv fn title_writer_main(move conn: store.Conn, move rx: std.sync.Receiver<TitleWrite>, log: Log) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    loop {
+        let next: Option<TitleWrite> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(w) = next else { break }
+        if (try conn.set_terminal_title(w.session_id.text(), w.title)) is .Err(e) {
+            log.debug("terminal title not persisted: ${e.text()}")
+        }
+    }
+    store.Conn.close(move conn)
+    std.sync.Receiver.release(move rx)
+}
+
+/// Queues a write without waiting on SQLite.
+pub fn TitleWriter.send(w: TitleWriter, session_id: proto.Id, title: Option<str>, log: Log) needs { std.sys.Clock, std.os.Libc } {
+    if w.queue.try_send(TitleWrite { session_id, title: title.clone() }) is .Err(_) {
+        log.warn("terminal title not persisted: the title writer is ${TITLE_QUEUE} writes behind")
+    }
+}
+
+/// Applies what is queued, then joins the thread.
+pub fn TitleWriter.stop(move w: TitleWriter) {
+    let TitleWriter { queue, thread } = move w
+    std.sync.Channel.close(queue)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move queue)
+}
+
+pub fn Core.persist_title(core: Core, session_id: proto.Id, title: Option<str>) needs { std.sys.Clock, std.os.Libc } {
+    if core.title_writer.len() > 0 { core.title_writer[0].send(session_id, title, core.log) }
+}
+
+pub fn Core.start_title_writer(mut core: Core) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    TitleWriter.start(core.db, core.log, mut core.title_writer)
+}

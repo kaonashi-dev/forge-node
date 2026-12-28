@@ -20,10 +20,9 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.sys.Threads } {
                 std.sys.Stdio.write_out(std.bytes.of_str("forge-daemon $VERSION\n")) ?? ()
                 0
             }
-            "migrate-home" | "session" | "context" => {
-                std.sys.Stdio.eprintln("forge-daemon $command is not available in this build yet")
-                2
-            }
+            "migrate-home" => migrate_home_cli(args)
+            "session" => session_cli(args)
+            "context" => context_cli(args)
             _ => {
                 std.sys.Stdio.eprintln(USAGE)
                 2

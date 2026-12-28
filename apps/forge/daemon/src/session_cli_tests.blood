@@ -1,0 +1,27 @@
+namespace daemon
+
+test "session flags take a value inline or after them and refuse what they do not know" {
+    let a = parse_cli_args(["session", "read", "abc", "--max-bytes=10"], 2, ["max-bytes"], []).ok() ?? CliArgs {}
+    assert a.positional == ["abc"]
+    assert a.value("max-bytes") == .Some("10")
+    let b = parse_cli_args(["context", "send", "--to", "x", "--include-transcript"], 2, ["to"], ["include-transcript"]).ok() ?? CliArgs {}
+    assert b.value("to") == .Some("x")
+    assert b.switches.contains("include-transcript")
+    assert parse_cli_args(["session", "list", "--nope"], 2, [], []).is_err()
+    assert parse_cli_args(["session", "read", "--max-bytes"], 2, ["max-bytes"], []).is_err()
+}
+
+test "roles and workspace policies parse from their clap names" {
+    assert parse_role("reviewer") == .Ok(.Reviewer)
+    assert parse_role("boss").is_err()
+    assert parse_workspace_policy("worktree", .Some("b")) == .Ok(.NewManagedWorktree { branch_hint: .Some("b"), base: .None })
+    assert parse_workspace_policy("same", .None) == .Ok(.SameWorkspace)
+    assert parse_workspace_policy("elsewhere", .None).is_err()
+}
+
+test "the session list prints state and kind as the Rust CLI did" {
+    assert state_debug(.Exited { code: .Some(0), signal: .None }) == "Exited { code: Some(0), signal: None }"
+    assert state_debug(.Failed { reason: "no shell" }) == "Failed { reason: \"no shell\" }"
+    assert kind_debug(.Agent) == "Agent"
+    assert parse_session_id("not-a-uuid").is_err()
+}

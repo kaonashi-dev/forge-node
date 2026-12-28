@@ -14,6 +14,8 @@ are refused for good (`syntax_refused` in `dispatch.blood`). Build with
 | worker pool (`jobs.blood`, 8 threads) | nothing between jobs; each `Job` carries copies of what it needs | touch `Core` |
 | PTY reader, one per terminal | its `PtyReader` | feed the engine: it sends raw batches |
 | PTY writer, one per terminal | its `PtyWriter` | anything but write the bytes it is handed |
+| title writer (`title_writer.blood`, only under `persist_history`) | the database's second connection | anything but `UPDATE` a session's terminal title |
+| reaper (`reaper.blood`) | the pids `proc` disowned after `SIGKILL`'s grace | block on one of them: each is polled with `WNOHANG` |
 
 There is no core lock: one thread owns the state, so "one critical section per PTY batch" is
 one `Core.pump` call, and "never hold the core lock across anything that blocks" becomes "never
@@ -67,5 +69,4 @@ returns an `Answer`:
 
 Every `Request` without an arm answers `Internal: "<Variant> is not available in this build
 yet"`. Startup does not run worktree reconciliation, agent detection or the idle sweeper; the
-snapshot's providers, external agents, runs, spec runs and usage are empty. `migrate-home`
-and the `session` / `context` CLIs are refused.
+snapshot's providers, external agents, runs, spec runs and usage are empty.

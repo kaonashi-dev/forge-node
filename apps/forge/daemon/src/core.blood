@@ -32,6 +32,8 @@ pub enum TimerKind {
     /// SIGKILL a stopped session's group if that session still owns it.
     KillEscalate { session_id: proto.Id, pgid: i32 }
     PullRequestSweep
+    /// Move the log to the new day's file.
+    RotateLog
 }
 
 @derive(Eq, Show)
@@ -120,6 +122,8 @@ pub linear struct Core {
     /// The daemon's own executable, whose directory sessions find on `PATH`.
     pub exe_dir: Option<str> = .None
     pub gitops: GitOps = GitOps {}
+    /// The second-connection writer for terminal titles; empty unless `persist_history` is set.
+    pub title_writer: Vec<TitleWriter> = Vec.new_linear()
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
