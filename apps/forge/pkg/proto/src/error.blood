@@ -44,21 +44,33 @@ pub fn ProtocolError.text(e: ProtocolError) -> str {
     out
 }
 
+/// Machine-readable error category.
 @derive(Copy, Eq, Show)
 pub enum ErrorCode {
+    /// The request was malformed or referenced impossible arguments.
     InvalidRequest
+    /// A referenced entity (project/workspace/session/terminal) does not exist.
     NotFound
+    /// The request conflicts with existing state (e.g. duplicate project path).
     Conflict
+    /// A precondition was not met, e.g. `CloseSession` on a `Running` session.
     PreconditionFailed
+    /// A `git` CLI invocation failed.
     GitError
+    /// Spawning a PTY/process failed (binary missing, cwd invalid, ...).
     SpawnError
+    /// An underlying I/O operation failed.
     IoError
     ProviderNotInstalled
+    /// The peer violated the protocol (bad sequence, unexpected message).
     ProtocolViolation
+    /// An unclassified internal error.
     Internal
+    /// A code this build does not recognize (forward compatibility).
     Unknown
 }
 
+/// A structured error returned when a `Request` fails.
 @derive(Eq, Show)
 pub struct ProtocolError {
     pub code: ErrorCode

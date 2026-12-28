@@ -1,11 +1,14 @@
 namespace proto
 
+/// An agent provider and its current detection result. Bundled in `Response.Snapshot` and
+/// `Response.Providers`.
 @derive(Eq, Show)
 pub struct ProviderInfo {
     pub descriptor: AgentDescriptor
     pub detection: DetectionResult
 }
 
+/// Session counts grouped by `SessionState`.
 @derive(Copy, Eq, Show)
 pub struct SessionsByState {
     pub starting: u64
@@ -15,6 +18,7 @@ pub struct SessionsByState {
     pub orphaned: u64
 }
 
+/// Runtime statistics answering `Request.GetStats`.
 @derive(Copy, Eq, Show)
 pub struct DaemonStats {
     pub uptime_secs: u64
@@ -31,9 +35,17 @@ pub enum Response {
         submitted: bool
         context_id: Id
     }
+    /// Generic success for a request that returns no data.
     Ack
+    /// The two sides of a refused editor save, for `GetEditorConflict`.
     EditorConflict { path: str, disk: str, mine: str }
+    /// A session was created and its PTY spawned, answering `CreateShellSession` /
+    /// `CreateAgentSession` / `CreateChildSession`. Carries the ids the daemon just minted so the
+    /// caller can `AttachTerminal` immediately instead of reloading the whole snapshot to guess
+    /// which session is new. The matching `SessionCreated`/`SessionUpdated` broadcasts still keep
+    /// every other client in sync.
     SessionCreated { session_id: Id, terminal_id: Id }
+    /// Full initial state, answering `GetSnapshot`.
     Snapshot {
         project_groups: Vec<ProjectGroup>
         projects: Vec<Project>
@@ -51,67 +63,129 @@ pub enum Response {
         spec_runs: Vec<SpecRunView> = []
         usage: Vec<ProviderUsage>
     }
+    /// A project's workspaces, answering `ListWorkspaces`.
     Workspaces(Vec<Workspace>)
+    /// Answers `ListBranches`.
     Branches { branches: Vec<BranchRef>, remotes: Vec<Remote>, default_branch: Option<str> }
+    /// Answers `SuggestActions`.
     ActionSuggestions {
         workspace_id: Id
         suggestions: Vec<ActionSuggestion>
         repo_file: Option<RepoActionsFile>
         truncated: bool
     }
+    /// A single-instance action is already live in that workspace, answering `RunAction`; the
+    /// caller focuses this session.
     ActionAlreadyRunning { session_id: Id }
+    /// The action's session exists but waits for its dependencies, answering `RunAction`. It
+    /// spawns, or fails with a reason, through `SessionUpdated`.
     ActionQueued { session_id: Id }
+    /// Ignored paths a project could share, answering `DetectShareCandidates`.
     ShareCandidates { project_id: Id, candidates: Vec<ShareCandidate>, truncated: bool }
+    /// What a share run did, or would do, answering `PreviewShares` and `RemoveShareRule`.
     SharePlan { workspace_id: Option<Id>, actions: Vec<ShareAction> }
+    /// Per-rule state of one workspace, answering `GetShareStatus`.
     ShareStatus { workspace_id: Id, entries: Vec<ShareStatusEntry> }
+    /// A project's worktree-ignore rules, answering `ListWorktreeIgnores`
     WorktreeIgnores(Vec<WorktreeIgnore>)
+    /// Agent providers with detection state, answering `ListAgentProviders`.
     Providers(Vec<ProviderInfo>)
+    /// The value of an app-state key, answering `GetAppState`; `None` if unset.
     AppState { value: Option<str> }
+    /// Terminal snapshot at the attach sequence, answering `AttachTerminal`
     AttachAck { snapshot: TerminalSnapshot }
+    /// Answers `FetchScrollback`.
     ScrollbackRows(ScrollbackRows)
+    /// Answers `ListProviderUsage`.
     ProviderUsage(Vec<ProviderUsage>)
+    /// Working-tree change context, answering `GetChangeContext`.
     ChangeContext(ChangeContext)
+    /// One checkout's uncommitted changes, answering `GetWorkspaceDiff`.
     WorkspaceDiff(WorkspaceDiff)
+    /// One session's changes since its baseline, answering `GetSessionChanges`.
     SessionChanges(SessionChanges)
+    /// Answers `StartSpecRun`: the run and its drafter. A drafter that starts from an issue starts
+    /// once `gh` has read it, so it arrives later, in `SpecRunUpdated`.
     SpecRunStarted { spec_run_id: Id, session_id: Option<Id> }
+    /// Answers `GetSpecRun`.
     SpecRun(SpecRunDetail)
+    /// Answers `SaveSpecArtifact`: what Forge kept and warns about without refusing, in the order
+    /// it found it. Every kind but a spec answers with none.
     SpecArtifactSaved { warnings: Vec<str> }
+    /// Answers `StartReview`; may name a run already in flight.
     ReviewStarted { review_id: Id }
+    /// Answers `GetReview`. `previous` is the newest completed run of the same lineage before this
+    /// one; `resolved` are its findings this run no longer reports.
     Review {
         run: ReviewRun
         findings: Vec<Finding>
         resolved: Vec<Finding> = []
         previous: Option<Id> = .None
     }
+    /// Answers `ListReviews`, newest first.
     Reviews(Vec<ReviewRun>)
+    /// Answers `GetReviewConfig`.
     ReviewConfig(ReviewSettings)
+    /// Answers `GetReviewDiagram`; `None` when the change gives no such diagram.
     ReviewDiagram(Option<Diagram>)
+    /// Answers `GetReviewStats`.
     ReviewStats(ReviewStats)
+    /// Answers `StartFixLoop`.
     FixLoopStarted { workspace_id: Id }
+    /// Answers `RunSandboxChecks`.
     SandboxChecksStarted { sandbox_run_id: str }
+    /// Answers `GetSandboxChecks`.
     SandboxChecks(SandboxRun)
+    /// Answers `GetKb`.
     Kb(Vec<KbFile>)
+    /// Answers `ExportKb`.
     KbExport(str)
+    /// Answers `RebuildGraph`.
     GraphRebuilt(GraphStats)
+    /// Answers `QueryGraph`.
     GraphNodes(Vec<GraphNode>)
+    /// Answers `ExportGraph`.
     GraphExport(str)
+    /// Answers `QueryGraph` or `ExportGraph` for a project with no graph yet: its first build has
+    /// started off the request, and `DaemonEvent.GraphIndexed` follows.
     GraphIndexing
+    /// A branch against its pull request's base, answering `GetBranchCompare`. Boxed like
+    /// `UsageAnalytics`: it carries a whole diff.
     BranchCompare(BranchCompare)
+    /// Plain text off a session's terminal, answering `GetSessionTranscript`.
     SessionTranscript(SessionTranscript)
+    /// An agent session's conversation as chat turns, answering `GetSessionConversation`.
     SessionConversation(SessionConversation)
+    /// Context envelopes for one session, answering `ListContextEnvelopes`.
     ContextEnvelopes(Vec<ContextEnvelope>)
+    /// A discovered run's conversation, answering `GetExternalTranscript`.
     ExternalTranscript(ExternalTranscript)
+    /// Answers `ListExternalSessions`.
     ExternalSessions(Vec<ExternalSessionEntry>)
+    /// One checkout's stopped rebase/merge state, answering `GetRebaseState`, `ContinueRebase` and
+    /// `MarkConflictResolved`.
     RebaseState(RebaseState)
+    /// Files under a workspace, answering `ListFiles` (ADR-012).
     FileTree(FileTree)
     DirectoryListing(DirectoryListing)
+    /// One file's contents, answering `ReadFile` (ADR-012).
     FileContents(FileContents)
+    /// One image's bytes, answering `ReadImage` (ADR-012).
     ImageContents(ImageContents)
+    /// Search hits, answering `SearchFiles` (ADR-012).
     SearchResults(SearchResults)
+    /// Aggregated transcript analytics, answering `GetUsageAnalytics` Boxed: it is by far the
+    /// largest variant here, and an unboxed one would grow every `Response` on the wire path.
     UsageAnalytics(UsageAnalytics)
+    /// Answers `GetStats`.
     DaemonStats(DaemonStats)
+    /// Every resolved path, answering `GetPaths`. The worktrees root is the effective one after
+    /// ``worktrees` root`; it never appears in `ForgePaths` because that struct is the immutable
+    /// resolution.
     Paths { paths: ForgePaths, worktrees_root: str }
+    /// The loaded configuration, answering `GetConfig`.
     Config { path: str, toml: str, pull_request_prompt: str }
+    /// `ReloadConfig` applied the file.
     ConfigReloaded { path: str, changed: Vec<str>, restart_required: Vec<str> }
     OrchestrationStatus(OrchestrationLimitsView)
     RunCreated { run_id: Id, controller_session_id: Option<Id>, integration_workspace_id: Option<Id> }
@@ -130,6 +204,8 @@ pub enum Response {
     }
     IntegrationResult { state: str, integrated_commit: Option<str>, conflicts: Vec<str> }
     CleanupResult { residual: Vec<str> }
+    /// `CloseRun`. `residual` is everything cleanup could not remove. An empty list is the only
+    /// "cleanup finished" answer.
     RunClosed { residual: Vec<str> }
     MessagesPosted { ids: Vec<Id> }
     SessionSubscriptions { subscriptions: Vec<SessionSubscription> }
@@ -149,6 +225,7 @@ pub enum Response {
     }
 }
 
+/// The ``orchestration`` rails a `forgectl status` prints. Durations are seconds.
 @derive(Eq, Show)
 pub struct OrchestrationLimitsView {
     pub enabled: bool
@@ -242,7 +319,23 @@ impl Wire for Response {
                 put(mut w, "session_id", session_id)?
                 put(mut w, "terminal_id", terminal_id)?
             }
-            .Snapshot { project_groups, projects, workspaces, sessions, providers, agent_profiles, worktree_shares, worktree_ignores, project_actions, app_state, external_agents, pull_requests, runs, spec_runs, usage } => {
+            .Snapshot {
+                project_groups
+                projects
+                workspaces
+                sessions
+                providers
+                agent_profiles
+                worktree_shares
+                worktree_ignores
+                project_actions
+                app_state
+                external_agents
+                pull_requests
+                runs
+                spec_runs
+                usage
+            } => {
                 put_variant(mut w, "Snapshot")?
                 put_struct(mut w, 15)
                 put(mut w, "project_groups", project_groups)?
@@ -526,7 +619,16 @@ impl Wire for Response {
                 put_struct(mut w, 1)
                 put(mut w, "task_id", task_id)?
             }
-            .AttemptStarted { attempt_id, task_id, n, session_id, terminal_id, workspace_id, branch, base_commit } => {
+            .AttemptStarted {
+                attempt_id
+                task_id
+                n
+                session_id
+                terminal_id
+                workspace_id
+                branch
+                base_commit
+            } => {
                 put_variant(mut w, "AttemptStarted")?
                 put_struct(mut w, 8)
                 put(mut w, "attempt_id", attempt_id)?
@@ -579,7 +681,17 @@ impl Wire for Response {
                 put_variant(mut w, "RunStateValue")?
                 emit(payload, mut w)?
             }
-            .TaskReview { task_id, session_id, base_commit, head, reported_head, dirty, files, summary, patches } => {
+            .TaskReview {
+                task_id
+                session_id
+                base_commit
+                head
+                reported_head
+                dirty
+                files
+                summary
+                patches
+            } => {
                 put_variant(mut w, "TaskReview")?
                 put_struct(mut w, if patches.is_empty() { 8 } else { 9 })
                 put(mut w, "task_id", task_id)?

@@ -186,13 +186,18 @@ pub fn worktrees_root(configured: view str, home: Option<str>, fallback: view st
     value
 }
 
+/// Which layout the daemon resolved at startup.
 @derive(Copy, Eq, Show)
 pub enum Layout {
+    /// `~/.forge-node` for config and state.
     Home
+    /// Today's platform directories, kept until the user migrates.
     Legacy
+    /// A layout this build does not recognize (forward compatibility).
     Unknown
 }
 
+/// Every path Forge resolves, from one pure function.
 @derive(Eq, Show)
 pub struct ForgePaths {
     pub layout: Layout

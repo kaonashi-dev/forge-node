@@ -12,7 +12,8 @@ pub fn Signal.number(s: Signal) -> Option<i32> {
 }
 
 /// A `Vec<u8>` field: serde writes a list of integers and also reads MessagePack binary.
-priv fn byte_list(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<u8> fails { WireError } {
+priv fn byte_list(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<u8>
+    fails { WireError } {
     let .Some(v) = field(d, n, name, index)? else { fail wire_refuse("missing field `$name`") }
     if d.kind(v) == .Bin && d.as_bin(v) is .Some(raw) {
         let out: Vec<u8> = Vec.with_capacity(raw.len())
@@ -22,13 +23,21 @@ priv fn byte_list(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -
     take(d, v) catch { WireError { reason } => fail wire_refuse("`$name`: $reason") }
 }
 
+/// What to do with worktrees and running sessions when a project is removed. Branches are never
+/// deleted by any policy.
 @derive(Copy, Eq, Show)
 pub enum RemoveProjectPolicy {
+    /// Drop the project from the list; worktrees and branches stay on disk. Rejected if the project
+    /// has `Running` sessions.
     KeepEverything
+    /// Kill the project's sessions but leave its worktrees on disk.
     KillSessionsKeepWorktrees
+    /// Kill the project's sessions and remove only worktrees created by Forge (`managed_by_app`);
+    /// never removes branches.
     KillSessionsRemoveManagedWorktrees
 }
 
+/// How `Request.SendContext` should spawn the receiving child.
 @derive(Eq, Show)
 pub struct SendContextSpawn {
     pub kind: SessionKind
@@ -38,27 +47,44 @@ pub struct SendContextSpawn {
     pub workspace_policy: ChildWorkspacePolicy
 }
 
+/// A POSIX signal a client can ask the daemon to deliver to a session.
 @derive(Copy, Eq, Show)
 pub enum Signal {
+    /// Interrupt (Ctrl-C), signal 2.
     SigInt
+    /// Terminate, signal 15.
     SigTerm
+    /// Hangup, signal 1.
     SigHup
+    /// Kill (uncatchable), signal 9.
     SigKill
+    /// A signal this build does not recognize (forward compatibility).
     Unknown
 }
 
 @derive(Eq, Show)
 pub enum Request {
+    /// Full initial state → `Response.Snapshot`.
     GetSnapshot
+    /// Ask the daemon to shut down; optionally killing live sessions first.
     StopDaemon { kill_sessions: bool }
+    /// Restore Forge-owned state to its defaults → `Ack`; `DaemonEvent.FactoryReset` when complete.
     FactoryReset
+    /// Read an opaque app-state key → `Response.AppState`.
     GetAppState { key: str }
+    /// Write an opaque app-state key → `Ack`.
     SetAppState { key: str, value: str }
+    /// Refresh all pull requests in the background → `Ack` **immediately**;
+    /// `DaemonEvent.PullRequestsUpdated` when it finishes.
     RefreshPullRequests {
         force: bool = false
         project_id: Option<Id> = .None
     }
+    /// Read what a merge message is drafted from (title, body, head, commits) → `Ack` when the read
+    /// starts; `DaemonEvent.PullRequestMergeContextRead` when it ends.
     GetPullRequestMergeContext { host: str, repository: str, number: u32 }
+    /// Merge an open pull request on its host → `Ack` when the merge starts;
+    /// `DaemonEvent.PullRequestMerged` when it ends.
     MergePullRequest {
         host: str
         repository: str
@@ -69,40 +95,76 @@ pub enum Request {
         head_oid: str
         delete_branch: bool = false
     }
+    /// Read one pull request by its URL's parts → `Ack` when the read starts;
+    /// `DaemonEvent.PullRequestFetched` when it ends.
     FetchPullRequest { host: str, repository: str, number: u32 }
+    /// Runtime statistics from a live daemon → `Response.DaemonStats`.
     GetStats
+    /// The paths this daemon resolved at startup → `Response.Paths`.
     GetPaths
+    /// The configuration this daemon is running with → `Response.Config`.
     GetConfig
+    /// Re-read `config.toml` without a restart → `Response.ConfigReloaded`. A file that does not
+    /// parse is `InvalidRequest` and the running configuration stays; a key the daemon reads only
+    /// while it starts keeps its running value and is named. A person's action:
+    /// `PreconditionFailed` from a live agent session.
     ReloadConfig
+    /// Add a project directory → `Ack`; `ProjectAdded` broadcast.
     AddProject { path: str }
+    /// Add a project directory to an organizational group → `Ack`.
     AddProjectToGroup { path: str, project_group_id: Id }
+    /// Create a named organizational group → `Ack`; `ProjectGroupCreated` broadcast.
     CreateProjectGroup { name: str }
+    /// Rename an organizational group → `Ack`; `ProjectGroupUpdated` broadcast.
     RenameProjectGroup { project_group_id: Id, name: str }
+    /// Remove an organizational group → `Ack`; its projects move to General.
     RemoveProjectGroup { project_group_id: Id }
+    /// Move a project between organizational groups, or to General → `Ack`.
     MoveProject { project_id: Id, project_group_id: Option<Id> }
+    /// Remove a project subject to `policy` → `Ack`.
     RemoveProject { project_id: Id, policy: RemoveProjectPolicy }
+    /// Re-detect git root, branch and worktrees for a project → `Ack`.
     RefreshProject { project_id: Id }
+    /// Rename a project → `Ack`; `ProjectUpdated` broadcast.
     RenameProject { project_id: Id, name: str }
+    /// Set or clear a project's icon → `Ack`; `ProjectUpdated` broadcast.
     SetProjectIcon { project_id: Id, icon: Option<str> }
+    /// Set or clear the picture that stands for a project → `Ack`; `ProjectUpdated` broadcast.
     SetProjectIconImage { project_id: Id, path: Option<str> }
+    /// List a project's workspaces → `Response.Workspaces`.
     ListWorkspaces { project_id: Id }
+    /// Create a managed git worktree → `Ack`; `WorkspaceCreated`.
     CreateWorktree {
         project_id: Id
         branch: str
         base: Option<str>
         name: Option<str>
     }
+    /// Remove a worktree → `Ack`; `WorkspaceRemoved`.
     RemoveWorktree { workspace_id: Id, force: bool }
+    /// Set or clear a workspace's human label → `Ack`; `WorkspaceUpdated`.
     RenameWorkspace { workspace_id: Id, display_name: Option<str> }
+    /// Recompute git status for a workspace on demand → `Ack`; `WorkspaceUpdated`.
     RefreshWorkspaceStatus { workspace_id: Id }
+    /// Every local and remote-tracking branch of a project → `Response.Branches`.
     ListBranches { project_id: Id }
+    /// Fetch a remote in the background → `Ack` **immediately**; `RemoteRefsUpdated` when it
+    /// finishes.
     FetchRemote { project_id: Id, remote: Option<str> }
+    /// Working-tree status + bounded patch for a workspace → `Response.ChangeContext`.
     GetChangeContext { workspace_id: Id }
+    /// Read one checkout's uncommitted changes as a patch per file → `Response.WorkspaceDiff`.
     GetWorkspaceDiff { workspace_id: Id, context_lines: Option<u32> }
+    /// What one session changed since it started → `Response.SessionChanges`.
     GetSessionChanges { session_id: Id }
+    /// One checkout's branch against the branch a pull request would target →
+    /// `Response.BranchCompare`.
     GetBranchCompare { workspace_id: Id, base: Option<str>, context_lines: Option<u32> }
+    /// Plain text off a session's terminal → `Response.SessionTranscript`.
     GetSessionTranscript { session_id: Id, max_lines: Option<u32>, max_bytes: Option<u32> }
+    /// An agent session's conversation as chat turns → `Response.SessionConversation`.
     GetSessionConversation { session_id: Id, max_turns: Option<u32>, max_bytes: Option<u32> }
+    /// A discovered agent run's conversation as plain text → `Response.ExternalTranscript`.
     GetExternalTranscript {
         session_id: str
         provider: str
@@ -110,9 +172,11 @@ pub enum Request {
         max_turns: Option<u32>
         max_bytes: Option<u32>
     }
+    /// Discovered runs, each with whether a process still owns it → `Response.ExternalSessions`.
     ListExternalSessions {
         project_id: Option<Id> = .None
     }
+    /// Resume a discovered run inside Forge as an agent session → `Response.SessionCreated`.
     AdoptExternalSession {
         session_id: str
         provider: str
@@ -120,40 +184,70 @@ pub enum Request {
         title: Option<str> = .None
         force: bool = false
     }
+    /// Remove a discovered agent run's transcript from disk → `Response.Ack`.
     DeleteExternalSession { session_id: str, provider: str, profile_id: Option<Id> }
+    /// Replace this connection's non-recursive directory watches; empty directories stop them.
     WatchFiles { workspace_id: Id, directories: Vec<str> }
+    /// List files under a workspace → `Response.FileTree`.
     ListFiles { workspace_id: Id }
+    /// Immediate children on disk → `Response.DirectoryListing`. Local and synchronous; dependency
+    /// directories and `.git` are omitted.
     ListDirectory { workspace_id: Id, path: str }
+    /// Read one file → `Response.FileContents`.
     ReadFile { workspace_id: Id, path: str }
+    /// Read one image → `Response.ImageContents`.
     ReadImage { workspace_id: Id, path: str }
+    /// Write one file → `Ack`, conditioned on `expected_revision`.
     WriteFile {
         workspace_id: Id
         path: str
         text: str
         expected_revision: str
     }
+    /// Create an empty file or a directory → `Ack` (ADR-012).
     CreatePath { workspace_id: Id, path: str, directory: bool }
+    /// Move one path to another inside the same checkout → `Ack` (ADR-012).
     RenamePath { workspace_id: Id, from: str, to: str }
+    /// Delete one path, recursively for a directory → `Ack` (ADR-012).
     DeletePath { workspace_id: Id, path: str }
+    /// Copy one file to a new path inside the same checkout → `Ack` (ADR-012).
     CopyPath { workspace_id: Id, from: str, to: str }
+    /// Search files by name or content → `Response.SearchResults`.
     SearchFiles {
         workspace_id: Id
         query: str
         kind: SearchKind
         limit: Option<u32>
     }
+    /// Ask the ``commit_message`` agent CLI to draft a commit message from the checkout's
+    /// uncommitted changes → `Ack` when the draft starts; the text or the failure arrives as
+    /// `DaemonEvent.CommitMessageDrafted`.
     DraftCommitMessage { workspace_id: Id }
+    /// Read a checkout's stopped rebase/merge/cherry-pick state → `Response.RebaseState`.
     GetRebaseState { workspace_id: Id }
+    /// Continue the stopped operation (`rebase --continue` and its siblings) →
+    /// `Response.RebaseState` with what git left behind.
     ContinueRebase { workspace_id: Id }
+    /// Abort the stopped operation, restoring the branch git started from → `Ack`;
+    /// `WorkspaceUpdated`.
     AbortRebase { workspace_id: Id }
+    /// Stage resolved paths (`git add --`) so a continue can move → `Response.RebaseState` read
+    /// back after the write.
     MarkConflictResolved { workspace_id: Id, paths: Vec<str> }
+    /// Stage all changes in the workspace and create a local commit → `Ack`; `WorkspaceUpdated`.
+    /// Does **not** push.
     CreateCommit { workspace_id: Id, message: str }
+    /// Push the current branch and open a GitHub pull request → `Ack` immediately;
+    /// `DaemonEvent.PullRequestOpened` when done.
     CreatePullRequest {
         workspace_id: Id
         title: str
         body: str
         base: Option<str>
     }
+    /// Commit every uncommitted change once, on a new branch when the checkout is on its default,
+    /// then push and open the pull request → `Ack` immediately; `DaemonEvent.PullRequestOpened`
+    /// when done.
     CommitAndOpenPullRequest {
         workspace_id: Id
         commit: CommitPlan
@@ -161,13 +255,19 @@ pub enum Request {
         body: str
         base: Option<str>
     }
+    /// An agent session hands back the pull request it was asked to write → `Ack`;
+    /// `DaemonEvent.PullRequestDraftReady` follows.
     SubmitPullRequestDraft { session_id: Id, draft: PullRequestDraft }
+    /// Have an agent draft the pull request in the background, then commit, push and open it →
+    /// `Ack` immediately; `DaemonEvent.PullRequestOpened` when it is open or has failed.
     OpenPullRequestWithAgent {
         workspace_id: Id
         provider_id: str
         profile_id: Option<Id> = .None
         draft: bool = false
     }
+    /// Start a structured review → `Response.ReviewStarted`; progress and the outcome arrive as
+    /// `DaemonEvent.ReviewUpdated`.
     StartReview {
         target: ReviewTarget
         tier: Option<Tier> = .None
@@ -179,6 +279,8 @@ pub enum Request {
         effort: Option<str> = .None
         reviewers: ReviewerOptions = ReviewerOptions {}
     }
+    /// Save the source under the run's directory and launch its drafter →
+    /// `Response.SpecRunStarted`, then `SpecRunUpdated` broadcasts.
     StartSpecRun {
         workspace_id: Id
         name: str
@@ -188,6 +290,9 @@ pub enum Request {
         options: SpecOptions
         draft: Option<DocKind> = .None
     }
+    /// A run agent hands over its spec, research, plan or early exit →
+    /// `Response.SpecArtifactSaved`. Validated before it is kept; `InvalidRequest` lists every
+    /// reason. `spec_run_id: None` is the caller's run.
     SaveSpecArtifact {
         spec_run_id: Option<Id> = .None
         caller_session_id: Option<Id>
@@ -195,75 +300,134 @@ pub enum Request {
         content: str
         artifact_url: Option<str> = .None
     }
+    /// The planner's report, written once per G3 → `Ack`; validated against the approved spec, the
+    /// reviewed diff and this round's checks.
     SubmitSpecReport {
         spec_run_id: Option<Id> = .None
         caller_session_id: Option<Id>
         content: str
         artifact_url: Option<str> = .None
     }
+    /// The planner's verdict on a reviewed round → `Ack`: findings start another coder attempt
+    /// (`PreconditionFailed` past the run's rounds); none accepts the current task and starts the
+    /// next one.
     SpecRound {
         spec_run_id: Option<Id> = .None
         caller_session_id: Option<Id>
         findings: Option<str> = .None
     }
+    /// A person passes, sends back or rejects a gate → `Ack`. Refused for any live agent session;
+    /// `Conflict` when the run is not at `gate`.
     SpecGate {
         spec_run_id: Id
         caller_session_id: Option<Id>
         gate: GateKind
         decision: GateDecision
     }
+    /// One run with its spec, plan and report → `Response.SpecRun`. Local read.
     GetSpecRun { spec_run_id: Id }
+    /// The workspace's `.forge/review/` rules and presets → `Response.ReviewConfig`. Local read of
+    /// the working tree; `NotFound` for an unknown workspace.
     GetReviewConfig { workspace_id: Id }
+    /// Stop a queued or running review and its reviewer session → `Ack`.
     CancelReview { review_id: Id }
+    /// One run and its findings → `Response.Review`. Local read.
     GetReview { review_id: Id }
+    /// A workspace's runs, newest first, without findings → `Response.Reviews`.
     ListReviews { workspace_id: Id, limit: u32 }
+    /// Exactly the range a run reviewed → `Response.WorkspaceDiff`: a pull request's merge base to
+    /// its head, or a workspace's merge base to its `tree_oid`. Local read, never the network.
+    /// `NotFound` for an unknown review, `InvalidRequest` for a run with no diff yet or no kept
+    /// tree.
     GetReviewDiff { review_id: Id }
+    /// → `Ack`. `InvalidRequest` for a reason over 1024 bytes or on anything but a false positive.
+    /// `NotFound` for an unknown review or finding.
     SetFindingDecision {
         review_id: Id
         finding_id: u32
         decision: Option<FindingDecision>
         reason: Option<str>
     }
+    /// 👍 or 👎, `None` clearing it → `Ack`. `NotFound` for an unknown review or finding.
     SetFindingFeedback { review_id: Id, finding_id: u32, reaction: Option<FindingReaction> }
+    /// Lift one of `ReviewSettings.suppressions` → `Ack`: a fingerprint's dismissals are deleted; a
+    /// rule's or category's stop counting toward it and leave each finding dismissed.
     ClearReviewSuppression { workspace_id: Id, suppression: ReviewSuppression }
+    /// One kind of diagram for exactly the range `review_id` reviewed, drawn from the current graph
+    /// and not stored → `Response.ReviewDiagram`.
     GetReviewDiagram { review_id: Id, kind: DiagramKind }
+    /// The workspace's project's knowledge base, the two derived files included → `Response.Kb`.
+    /// Local read.
     GetKb { workspace_id: Id }
+    /// A person's `architecture.md` or `patterns.json` (a JSON list of strings) → `Ack`. A derived
+    /// file, or one over its cap, is `InvalidRequest`.
     UpdateKbEntry { workspace_id: Id, file: str, content: str }
+    /// Every stored entry of `file` → `Ack`.
     ClearKbEntry { workspace_id: Id, file: str }
+    /// The four files as one Markdown document → `Response.KbExport`.
     ExportKb { workspace_id: Id }
+    /// Forge Review's latency, graph, hypothesis-coverage, knowledge-base and sandbox-checks
+    /// numbers, for one workspace or every one → `Response.ReviewStats`. Local read.
     GetReviewStats {
         workspace_id: Option<Id> = .None
     }
+    /// Send a workspace review's standing findings to a new writable agent, review again, and
+    /// repeat until a review finds nothing or `max_iterations` (default 3, at most 10) reviews ran
+    /// → `FixLoopStarted`, then `FixLoopUpdated` events. Never commits. A person's request only:
+    /// `PreconditionFailed` from a live agent session, `InvalidRequest` for a pull-request review,
+    /// `Conflict` while one runs.
     StartFixLoop {
         review_id: Id
         max_iterations: Option<u32> = .None
         provider: Option<str> = .None
         profile_id: Option<Id> = .None
     }
+    /// Stop a workspace's fix loop → `Ack`; `NotFound` when none runs.
     CancelFixLoop { workspace_id: Id }
+    /// Run `.forge/review/checks.toml`'s sandbox checks (or one) in the checkout →
+    /// `Response.SandboxChecksStarted`, then `DaemonEvent.SandboxChecksFinished`. `Conflict` while
+    /// one runs for the workspace.
     RunSandboxChecks {
         workspace_id: Id
         target: Option<str> = .None
     }
+    /// One sandbox run → `Response.SandboxChecks`. Local read.
     GetSandboxChecks { sandbox_run_id: str }
+    /// Let sandbox checks run the workspace's `checks.toml` for its project while the file hashes
+    /// to `file_hash` → `Ack`. `PreconditionFailed` when it no longer does or a live agent session
+    /// asks, `NotFound` without a file, `InvalidRequest` for a bad one.
     ApproveSandboxChecks { workspace_id: Id, file_hash: str }
+    /// Bring the workspace's project graph up to date from its checkout → `Response.GraphRebuilt`.
+    /// `full` re-parses every file. Local, synchronous.
     RebuildGraph {
         workspace_id: Id
         full: bool = false
     }
+    /// One query over the project's stored graph → `Response.GraphNodes`, or
+    /// `Response.GraphIndexing` while a project with none builds its first.
     QueryGraph { workspace_id: Id, query: GraphQuery }
+    /// The project's graph as text → `Response.GraphExport`, at most 2 000 nodes;
+    /// `Response.GraphIndexing` like `QueryGraph`.
     ExportGraph { workspace_id: Id, format: GraphFormat }
+    /// Create a plain shell session → `Response.SessionCreated`; the `SessionCreated` event
+    /// follows.
     CreateShellSession {
         workspace_id: Id
         parent: Option<Id>
         role: SessionRole
         title: Option<str> = .None
     }
+    /// Start the provider's ordinary interactive session, with no prompt, in Forge's review-pack
+    /// directory → `Response.SessionCreated`. The person answers the provider's own trust question
+    /// there once per account, which covers every pack Forge Review later adds below it; Forge
+    /// writes nothing into the provider's configuration. Refused for a provider that takes no pack
+    /// (`AgentDescriptor.structured_review`).
     TrustReviewPacks {
         workspace_id: Id
         provider_id: str
         profile_id: Option<Id> = .None
     }
+    /// Create an agent CLI session → `Response.SessionCreated`; the `SessionCreated` event follows.
     CreateAgentSession {
         workspace_id: Id
         provider_id: str
@@ -277,6 +441,7 @@ pub enum Request {
         effort: Option<str> = .None
         title: Option<str> = .None
     }
+    /// Paste bounded text into an agent; automatic submission requires hook-confirmed idle.
     SendSessionPrompt {
         caller_session_id: Option<Id> = .None
         session_id: Id
@@ -284,11 +449,14 @@ pub enum Request {
         submit: bool = true
         when: PromptDelivery = PromptDelivery.IfIdle
     }
+    /// Type one command line into a live shell session and submit it → `Response.PromptDelivery`.
     SendShellCommand {
         caller_session_id: Option<Id> = .None
         session_id: Id
         command: str
     }
+    /// Open a file in a daemon-supervised `forge-editor` process → `SessionCreated`; buffer state
+    /// arrives as `SessionUpdated`.
     CreateEditorSession {
         workspace_id: Id
         path: str
@@ -296,14 +464,24 @@ pub enum Request {
         read_only: bool = false
         autosave: bool = false
     }
+    /// Turn saving-on-a-pause on or off for a live editor session → `Ack`.
     SetEditorAutosave { session_id: Id, autosave: bool }
+    /// Move the caret in a live editor session → `Ack`.
     RevealInEditorSession { session_id: Id, line: u32, column: Option<u32> }
+    /// What the person did in a DOM editor surface → `Ack`.
     SendEditorInput { session_id: Id, events: Vec<EditorInputEvent> }
+    /// Which lines a DOM editor surface is showing → `Ack`.
     SetEditorView { session_id: Id, first_line: u32, line_count: u32 }
+    /// Drive an editor session's find panel → `Ack`.
     EditorFind { session_id: Id, command: EditorFindCommand }
+    /// The two sides of a refused editor save → `EditorConflict`.
     GetEditorConflict { session_id: Id }
+    /// Reload an editor's buffer from disk, discarding the draft → `Ack`.
     ReloadEditorBuffer { session_id: Id }
+    /// Write the editor's draft over whatever is on disk now → `Ack`.
     OverwriteEditorBuffer { session_id: Id }
+    /// Create a child session under a parent, choosing its workspace via `workspace_policy` →
+    /// `Response.SessionCreated`; the `SessionCreated` event follows.
     CreateChildSession {
         parent_session_id: Id
         kind: SessionKind
@@ -313,12 +491,23 @@ pub enum Request {
         workspace_policy: ChildWorkspacePolicy
         initial_prompt: Option<str>
     }
+    /// Kill a session's process (SIGKILL semantics) → `Ack`; `SessionUpdated`. A live `Task` is
+    /// then closed once it exits (`SessionRemoved`): its exited row would rerun the action when
+    /// opened.
     KillSession { session_id: Id }
+    /// Close (remove) a session; rejected while active without a kill → `Ack`.
     CloseSession { session_id: Id }
+    /// Restart a terminal/exited session → `Ack`; `SessionUpdated`.
     RestartSession { session_id: Id }
+    /// Set or clear the user title; `None` clears it, falling back to the terminal title → `Ack`;
+    /// `SessionUpdated`.
     RenameSession { session_id: Id, title: Option<str> }
+    /// Change a session's role tag → `Ack`; `SessionUpdated`.
     SetSessionRole { session_id: Id, role: SessionRole }
+    /// Persist a context envelope → `Ack`.
     CreateContextEnvelope { envelope: ContextEnvelope }
+    /// Deliver context to an existing session, or spawn a child that starts with it → `Ack` when
+    /// targeting an existing session; `Response.SessionCreated` when spawning.
     SendContext {
         source_session_id: Id
         target_session_id: Option<Id>
@@ -328,37 +517,76 @@ pub enum Request {
         include_transcript: bool = false
         max_transcript_bytes: Option<u32>
     }
+    /// Envelopes where `session_id` is the source or the target → `Response.ContextEnvelopes`.
     ListContextEnvelopes { session_id: Id }
+    /// Subscribe to a terminal and fetch its snapshot → `Response.AttachAck`.
     AttachTerminal { terminal_id: Id, size: PtySize }
+    /// Unsubscribe from a terminal → `Ack`.
     DetachTerminal { terminal_id: Id }
+    /// Write raw input bytes to a terminal's PTY → `Ack`.
     WriteTerminalInput { terminal_id: Id, bytes: Vec<u8> }
+    /// Resize a terminal's PTY; last writer wins → `Ack`.
     ResizeTerminal { terminal_id: Id, size: PtySize }
+    /// Fetch a block of scrollback → `Response.ScrollbackRows`.
     FetchScrollback { terminal_id: Id, from_line: i64, count: u32 }
+    /// Deliver a signal to a session's process group → `Ack`.
     SendSignal {
         session_id: Id
         signal: Signal
         foreground: bool = false
     }
+    /// List agent providers with detection state → `Response.Providers`.
     ListAgentProviders
+    /// Read the account usage every installed provider reports → `Response.ProviderUsage`.
+    /// Providers that declare no usage probe are simply absent from the answer.
     ListProviderUsage
+    /// Aggregate what the agents on this machine have actually spent, read from their own
+    /// transcripts → `Response.UsageAnalytics`.
     GetUsageAnalytics { window_days: Option<u16> }
+    /// Re-capture the shell environment and re-run detection for one provider, or all when `None` →
+    /// `Ack` when the work starts; the results arrive as `AgentDetectionChanged`. Requests during a
+    /// refresh coalesce into one more full pass.
     RefreshAgentDetection { provider_id: Option<str> }
+    /// Override (or clear, with `None`) a provider's executable path → `Ack`.
     SetProviderExecutable { provider_id: str, path: Option<str> }
+    /// Create a launch profile, or replace one with the same id → `Ack`; `AgentProfilesChanged`.
     SaveAgentProfile { profile: AgentProfile }
+    /// Delete a launch profile → `Ack`; `AgentProfilesChanged`.
     RemoveAgentProfile { profile_id: Id }
+    /// Actions the workspace's own files suggest, and what its `.forge/actions.toml` offers for
+    /// import → `ActionSuggestions`.
     SuggestActions { workspace_id: Id }
+    /// Replace a project's whole action set → `Ack`; `ProjectActionsChanged`.
     SetProjectActions { project_id: Id, actions: Vec<ProjectAction> }
+    /// Run an action in a workspace of its project → `SessionCreated`, or `ActionQueued` while its
+    /// dependencies come up, or `ActionAlreadyRunning` when a single-instance action is already
+    /// live there.
     RunAction { workspace_id: Id, action_id: Id }
+    /// Ignored paths a project could share → `ShareCandidates`.
     DetectShareCandidates { project_id: Id }
+    /// Replace a project's whole rule set → `Ack`; `ProjectSharesChanged`.
     SetProjectShares { project_id: Id, rules: Vec<ShareRule> }
+    /// Drop one rule and say what happens to what it already wrote → `SharePlan` (what the cleanup
+    /// did); `ProjectSharesChanged`.
     RemoveShareRule { project_id: Id, rule_id: Id, cleanup: ShareCleanup }
+    /// What applying the project's rules to this workspace would do → `SharePlan`. Writes nothing.
     PreviewShares { workspace_id: Id }
+    /// Per-rule state of one workspace → `ShareStatus`.
     GetShareStatus { workspace_id: Id }
+    /// Apply the project's rules to a workspace → `Ack` when the work *starts*; the outcome arrives
+    /// as `SharesApplied`.
     ApplyShares { workspace_id: Id, only: Option<Vec<Id>> }
+    /// Move a real file into the project's shared store and leave a symlink in its place → `Ack`;
+    /// `ProjectSharesChanged`.
     AdoptIntoShareStore { project_id: Id, path: str }
+    /// Copy a store file back into a workspace as a real file → `Ack`.
     MaterializeFromShareStore { project_id: Id, path: str, workspace_id: Option<Id> }
+    /// A project's worktree-ignore rules → `WorktreeIgnores`.
     ListWorktreeIgnores { project_id: Id }
+    /// Replace a project's whole ignore set → `Ack`; `ProjectWorktreeIgnoresChanged`, then a rescan
+    /// that drops the rows the new rules cover.
     SetWorktreeIgnores { project_id: Id, rules: Vec<WorktreeIgnore> }
+    /// Reachability is the handshake. This is the ledger's limits and whether it is on.
     OrchestrationStatus
     CreateRun {
         request_id: Option<str>
@@ -414,6 +642,7 @@ pub enum Request {
         placement: AttemptPlacement
         branch: Option<str>
     }
+    /// Add and start share one receipt when `request_id` is set.
     RunTask {
         request_id: Option<str>
         caller_session_id: Option<Id>
@@ -476,6 +705,7 @@ pub enum Request {
         limit: u32
         ack: Vec<Id>
     }
+    /// Connection-scoped. The server records it; the core does not.
     WatchInbox { session_id: Option<Id>, run_id: Option<Id> }
     SubscribeSession { caller_session_id: Id, session_id: Id, events: Vec<SessionEvent> }
     UnsubscribeSession { caller_session_id: Id, session_id: Id }
@@ -497,6 +727,8 @@ pub enum Request {
         key: str
         expected_version: u64
     }
+    /// Runtime-only and always safe to call. Only a spec run whose agent starts or stops waiting
+    /// writes its row, on the spec runs' own connection.
     ReportAgentActivity {
         session_id: Id
         state: ActivityState
@@ -526,6 +758,7 @@ pub enum PromptDelivery {
     Unknown
 }
 
+/// Pull request opened from `run close`, after cleanup is decided.
 @derive(Eq, Show)
 pub struct CloseRunPullRequest {
     pub title: str
@@ -534,6 +767,7 @@ pub struct CloseRunPullRequest {
     pub base: Option<str>
 }
 
+/// How an accepted task branch meets the integration worktree.
 @derive(Copy, Eq, Show)
 pub enum IntegrateHow {
     Merge { squash: bool }
@@ -664,7 +898,16 @@ impl Wire for Request {
                 put(mut w, "repository", repository)?
                 put(mut w, "number", number)?
             }
-            .MergePullRequest { host, repository, number, method, subject, body, head_oid, delete_branch } => {
+            .MergePullRequest {
+                host
+                repository
+                number
+                method
+                subject
+                body
+                head_oid
+                delete_branch
+            } => {
                 put_variant(mut w, "MergePullRequest")?
                 put_struct(mut w, 8)
                 put(mut w, "host", host)?
@@ -992,7 +1235,17 @@ impl Wire for Request {
                 put(mut w, "profile_id", profile_id)?
                 put(mut w, "draft", draft)?
             }
-            .StartReview { target, tier, provider, profile_id, preset, instructions, model, effort, reviewers } => {
+            .StartReview {
+                target
+                tier
+                provider
+                profile_id
+                preset
+                instructions
+                model
+                effort
+                reviewers
+            } => {
                 put_variant(mut w, "StartReview")?
                 put_struct(mut w, 9)
                 put(mut w, "target", target)?
@@ -1197,7 +1450,19 @@ impl Wire for Request {
                 put(mut w, "provider_id", provider_id)?
                 put(mut w, "profile_id", profile_id)?
             }
-            .CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title } => {
+            .CreateAgentSession {
+                workspace_id
+                provider_id
+                profile_id
+                parent
+                role
+                resume
+                initial_prompt
+                read_only
+                model
+                effort
+                title
+            } => {
                 put_variant(mut w, "CreateAgentSession")?
                 put_struct(mut w, 11)
                 put(mut w, "workspace_id", workspace_id)?
@@ -1284,7 +1549,15 @@ impl Wire for Request {
                 put_struct(mut w, 1)
                 put(mut w, "session_id", session_id)?
             }
-            .CreateChildSession { parent_session_id, kind, provider_id, profile_id, role, workspace_policy, initial_prompt } => {
+            .CreateChildSession {
+                parent_session_id
+                kind
+                provider_id
+                profile_id
+                role
+                workspace_policy
+                initial_prompt
+            } => {
                 put_variant(mut w, "CreateChildSession")?
                 put_struct(mut w, 7)
                 put(mut w, "parent_session_id", parent_session_id)?
@@ -1327,7 +1600,15 @@ impl Wire for Request {
                 put_struct(mut w, 1)
                 put(mut w, "envelope", envelope)?
             }
-            .SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes } => {
+            .SendContext {
+                source_session_id
+                target_session_id
+                spawn
+                summary
+                instructions
+                include_transcript
+                max_transcript_bytes
+            } => {
                 put_variant(mut w, "SendContext")?
                 put_struct(mut w, 7)
                 put(mut w, "source_session_id", source_session_id)?
@@ -1484,7 +1765,16 @@ impl Wire for Request {
                 put(mut w, "rules", rules)?
             }
             .OrchestrationStatus => put_unit(mut w, "OrchestrationStatus")?
-            .CreateRun { request_id, caller_session_id, project_id, objective, controller, integration, base, parent_attempt_id } => {
+            .CreateRun {
+                request_id
+                caller_session_id
+                project_id
+                objective
+                controller
+                integration
+                base
+                parent_attempt_id
+            } => {
                 put_variant(mut w, "CreateRun")?
                 put_struct(mut w, 8)
                 put(mut w, "request_id", request_id)?
@@ -1535,7 +1825,17 @@ impl Wire for Request {
                 put(mut w, "provider_id", provider_id)?
                 put(mut w, "profile_id", profile_id)?
             }
-            .CreateTask { request_id, caller_session_id, run_id, title, spec, acceptance, after, mode, allow_subruns } => {
+            .CreateTask {
+                request_id
+                caller_session_id
+                run_id
+                title
+                spec
+                acceptance
+                after
+                mode
+                allow_subruns
+            } => {
                 put_variant(mut w, "CreateTask")?
                 put_struct(mut w, 9)
                 put(mut w, "request_id", request_id)?
@@ -1548,7 +1848,15 @@ impl Wire for Request {
                 put(mut w, "mode", mode)?
                 put(mut w, "allow_subruns", allow_subruns)?
             }
-            .StartAttempt { request_id, caller_session_id, task_id, provider_id, profile_id, placement, branch } => {
+            .StartAttempt {
+                request_id
+                caller_session_id
+                task_id
+                provider_id
+                profile_id
+                placement
+                branch
+            } => {
                 put_variant(mut w, "StartAttempt")?
                 put_struct(mut w, 7)
                 put(mut w, "request_id", request_id)?
@@ -1559,7 +1867,21 @@ impl Wire for Request {
                 put(mut w, "placement", placement)?
                 put(mut w, "branch", branch)?
             }
-            .RunTask { request_id, caller_session_id, run_id, title, spec, acceptance, after, mode, allow_subruns, provider_id, profile_id, placement, branch } => {
+            .RunTask {
+                request_id
+                caller_session_id
+                run_id
+                title
+                spec
+                acceptance
+                after
+                mode
+                allow_subruns
+                provider_id
+                profile_id
+                placement
+                branch
+            } => {
                 put_variant(mut w, "RunTask")?
                 put_struct(mut w, 13)
                 put(mut w, "request_id", request_id)?
@@ -1576,7 +1898,15 @@ impl Wire for Request {
                 put(mut w, "placement", placement)?
                 put(mut w, "branch", branch)?
             }
-            .ReportAttempt { request_id, caller_session_id, attempt_id, outcome, summary, verification, result_file } => {
+            .ReportAttempt {
+                request_id
+                caller_session_id
+                attempt_id
+                outcome
+                summary
+                verification
+                result_file
+            } => {
                 put_variant(mut w, "ReportAttempt")?
                 put_struct(mut w, 7)
                 put(mut w, "request_id", request_id)?
@@ -1587,7 +1917,15 @@ impl Wire for Request {
                 put(mut w, "verification", verification)?
                 put(mut w, "result_file", result_file)?
             }
-            .DecideTask { request_id, caller_session_id, task_id, expected_revision, decision, retry_provider_id, retry_profile_id } => {
+            .DecideTask {
+                request_id
+                caller_session_id
+                task_id
+                expected_revision
+                decision
+                retry_provider_id
+                retry_profile_id
+            } => {
                 put_variant(mut w, "DecideTask")?
                 put_struct(mut w, 7)
                 put(mut w, "request_id", request_id)?
@@ -1620,7 +1958,15 @@ impl Wire for Request {
                 put(mut w, "task_id", task_id)?
                 put(mut w, "patch", patch)?
             }
-            .PostMessage { request_id, caller_session_id, run_id, address, kind, body, in_reply_to } => {
+            .PostMessage {
+                request_id
+                caller_session_id
+                run_id
+                address
+                kind
+                body
+                in_reply_to
+            } => {
                 put_variant(mut w, "PostMessage")?
                 put_struct(mut w, 7)
                 put(mut w, "request_id", request_id)?
@@ -1676,7 +2022,14 @@ impl Wire for Request {
                 put(mut w, "run_id", run_id)?
                 put(mut w, "key", key)?
             }
-            .SetRunState { request_id, caller_session_id, run_id, key, value_json, expected_version } => {
+            .SetRunState {
+                request_id
+                caller_session_id
+                run_id
+                key
+                value_json
+                expected_version
+            } => {
                 put_variant(mut w, "SetRunState")?
                 put_struct(mut w, 6)
                 put(mut w, "request_id", request_id)?

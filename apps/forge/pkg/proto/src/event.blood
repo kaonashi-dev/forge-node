@@ -2,39 +2,69 @@ namespace proto
 
 @derive(Copy, Eq, Show)
 pub enum NoticeLevel {
+    /// A warning worth surfacing but not fatal.
     Warning
+    /// An error the user should see.
     Error
+    /// Informational only.
     Info
+    /// A level this build does not recognize (forward compatibility).
     Unknown
 }
 
 @derive(Eq, Show)
 pub enum DaemonEvent {
+    /// Every Forge-owned metadata row was cleared by `FactoryReset`.
     FactoryReset
+    /// An organizational project group was created.
     ProjectGroupCreated(ProjectGroup)
+    /// An organizational project group changed.
     ProjectGroupUpdated(ProjectGroup)
+    /// An organizational project group was removed.
     ProjectGroupRemoved { project_group_id: Id }
+    /// A project was added; carries its full state.
     ProjectAdded(Project)
+    /// A project changed (name, git root, ...); carries its full state.
     ProjectUpdated(Project)
+    /// A project was removed.
     ProjectRemoved { project_id: Id }
+    /// A workspace was created; carries its full state.
     WorkspaceCreated(Workspace)
+    /// A workspace changed (branch, status, ...); carries its full state.
     WorkspaceUpdated(Workspace)
+    /// A workspace was removed.
     WorkspaceRemoved { workspace_id: Id }
+    /// A session was created; carries its full state.
     SessionCreated(Session)
     SessionUpdated(Session)
+    /// Clients must drop the session without waiting for another snapshot.
     SessionRemoved { session_id: Id }
+    /// A program in a terminal asked to put text on the clipboard (OSC 52).
     ClipboardStore { terminal_id: Id, text: str }
+    /// The window a DOM editor surface should mount.
     EditorFrame { session_id: Id, frame: EditorFrame }
+    /// Show this editor session: a definition jump landed in it.
     EditorFocusRequested { session_id: Id, workspace_id: Id, path: str }
+    /// Sent only to attached subscribers.
     TerminalDelta { terminal_id: Id, delta: TerminalDelta }
+    /// Replaces the replica after a subscriber falls behind.
     TerminalResync { terminal_id: Id, snapshot: TerminalSnapshot }
+    /// Coalesced activity for non-subscribers' unread badges.
     TerminalActivity { terminal_id: Id }
+    /// The terminal rang the bell.
     TerminalBell { terminal_id: Id }
+    /// Replaces the whole usage set; clients must not merge readings.
     ProviderUsageChanged { usage: Vec<ProviderUsage> }
+    /// Replaces the whole profile set.
     AgentProfilesChanged { profiles: Vec<AgentProfile> }
+    /// Replaces this project's whole sharing-rule set.
     ProjectSharesChanged { project_id: Id, rules: Vec<ShareRule> }
+    /// Replaces this project's whole action set.
     ProjectActionsChanged { project_id: Id, actions: Vec<ProjectAction> }
+    /// Replaces this project's whole ignore-rule set, including collected tombstones.
     ProjectWorktreeIgnoresChanged { project_id: Id, rules: Vec<WorktreeIgnore> }
+    /// Completion after `ApplyShares`/`CreateWorktree` ack; per-rule failures are `Skip` actions,
+    /// while `error` means provisioning itself could not proceed.
     SharesApplied {
         workspace_id: Id
         trigger: ShareTrigger
@@ -42,26 +72,38 @@ pub enum DaemonEvent {
         error: Option<str>
     }
     AgentDetectionChanged { results: Vec<DetectionResult> }
+    /// A background `FetchRemote` finished.
     RemoteRefsUpdated {
         project_id: Id
         remote: str
         updated: u32
         error: Option<str>
     }
+    /// A background `CreatePullRequest`, `CommitAndOpenPullRequest` or `OpenPullRequestWithAgent`
+    /// finished.
     PullRequestOpened {
         workspace_id: Id
         url: Option<str>
         error: Option<str>
         session_id: Option<Id> = .None
     }
+    /// An agent submitted a pull-request draft with `pr_draft` (MCP or `forgectl pr draft`).
     PullRequestDraftReady { workspace_id: Id, session_id: Id, draft: PullRequestDraft }
+    /// A spec run changed stage, round, sessions or attention.
     SpecRunUpdated(SpecRunView)
+    /// A review changed status or stage. Compact: the findings are read with `GetReview` once the
+    /// run is `Completed`.
     ReviewUpdated { run: ReviewRun }
+    /// A `RunSandboxChecks` finished; the same run `GetSandboxChecks` reads.
     SandboxChecksFinished(SandboxRun)
+    /// A project's first graph build, started by a `QueryGraph` or `ExportGraph`, finished; `error`
+    /// when it failed, so a client asks again only on success.
     GraphIndexed {
         project_id: Id
         error: Option<str> = .None
     }
+    /// A fix loop moved: `iteration` reviews have run, the last with `findings` standing. `done`
+    /// once it stopped, with `error` when it failed.
     FixLoopUpdated {
         workspace_id: Id
         iteration: u32
@@ -69,18 +111,25 @@ pub enum DaemonEvent {
         done: bool
         error: Option<str> = .None
     }
+    /// A `DraftCommitMessage` finished: `draft` on success, otherwise `error` says why (the CLI is
+    /// missing, failed, timed out or answered nothing).
     CommitMessageDrafted {
         workspace_id: Id
         draft: Option<CommitMessageDraft> = .None
         error: Option<str> = .None
     }
+    /// A background `RefreshPullRequests` finished. The state is a complete replacement so clients
+    /// cannot retain a mixture of refreshes.
     PullRequestsUpdated { state: PullRequestState }
+    /// A `FetchPullRequest` ended. On success the pull request is already in the state a preceding
+    /// `PullRequestsUpdated` carried.
     PullRequestFetched {
         host: str
         repository: str
         number: u32
         error: Option<str>
     }
+    /// A `GetPullRequestMergeContext` ended: the context, or why it is not available.
     PullRequestMergeContextRead {
         host: str
         repository: str
@@ -88,6 +137,8 @@ pub enum DaemonEvent {
         context: Option<MergeContext>
         error: Option<str>
     }
+    /// A `MergePullRequest` ended. Merged when both `error` and `queued` are `None`: the pull
+    /// request has then already left the state a preceding `PullRequestsUpdated` carried.
     PullRequestMerged {
         host: str
         repository: str
@@ -95,6 +146,7 @@ pub enum DaemonEvent {
         error: Option<str>
         queued: Option<str> = .None
     }
+    /// A watched file changed on disk (ADR-012).
     FileChanged { workspace_id: Id, path: str }
     DaemonNotice { level: NoticeLevel, message: str }
     DaemonShuttingDown { reason: str }
@@ -102,7 +154,9 @@ pub enum DaemonEvent {
     TaskUpdated(Task)
     AttemptUpdated(Attempt)
     RunRemoved { run_id: Id }
+    /// No body. Clients re-read the inbox.
     MailboxChanged { session_id: Option<Id>, run_id: Option<Id>, unread: u32 }
+    /// No value. Clients re-read the key.
     RunStateChanged { run_id: Id, key: str, version: u64 }
 }
 

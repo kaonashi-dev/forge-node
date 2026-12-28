@@ -9,11 +9,15 @@ pub fn Hello.new(move client_version: str, client_kind: ClientKind) -> Hello {
 
 @derive(Copy, Eq, Show)
 pub enum ClientKind {
+    /// The desktop GUI.
     Gui
+    /// `forgectl` and other socket clients that must not receive terminal chatter.
     Cli
+    /// A client kind this build does not recognize (forward compatibility).
     Unknown
 }
 
+/// Must be the first message after connecting.
 @derive(Eq, Show)
 pub struct Hello {
     pub protocol_version: u32
@@ -31,9 +35,12 @@ pub struct HelloAck {
     pub editor_surface: EditorSurface = EditorSurface.Cells
 }
 
+/// What an integrated editor session draws with (``editor` surface`).
 @derive(Copy, Eq, Show)
 pub enum EditorSurface {
+    /// A TUI under a PTY, painted by the GUI as a cell grid.
     Cells
+    /// A headless host publishing windows into a DOM surface.
     Dom
 }
 
