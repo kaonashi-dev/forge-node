@@ -1,0 +1,97 @@
+namespace review
+
+priv fn bt_node(path: str, line: u32, name: str) -> proto.GraphNode {
+    proto.GraphNode { kind: .Function, path: path.clone(), line, name: name.clone(), signature: "" }
+}
+
+priv fn bt_function(name: str, callers: u64) -> GraphFunction {
+    let nodes: Vec<proto.GraphNode> = []
+    for n in 0..callers { nodes.push(bt_node("src/app.rs", 10 + n.to_u32(), "main")) }
+    GraphFunction {
+        path: "src/lib.rs", line: 2, name: name.clone(), callers: nodes
+        callees: [proto.GraphNode { kind: .ExternalCall, path: "", line: 0, name: "println", signature: "" }], similar: []
+    }
+}
+
+test "no extras add nothing to the pack or the prompt" {
+    let coverage = proto.Coverage {}
+    let (pack, prompt) = blocks(Redactor.new(), Extras {}, .Deep, FX_NONCE, mut coverage)
+    assert pack.is_empty() && prompt.is_empty()
+    assert coverage == proto.Coverage {}
+}
+
+test "the graph block lists callers and callees one line each" {
+    let function = bt_function("b", 7)
+    function.callers.push(bt_node("crates/a/tests/it.rs", 3, "covers_b"))
+    function.callers.push(bt_node("src/b_test.go", 4, "TestB"))
+    let coverage = proto.Coverage {}
+    let (pack, prompt) = blocks(Redactor.new(), Extras { graph: [function] }, .Quick, FX_NONCE, mut coverage)
+    assert pack.starts_with("<graph-n0nce>\n## src/lib.rs:2 b\ncallers (5 of 7):\n- src/app.rs:10 function main\n")
+    assert fx_count(pack, "- src/app.rs:") == 5
+    assert pack.contains("tests:\n- crates/a/tests/it.rs:3 function covers_b\n- src/b_test.go:4 function TestB\n")
+    assert pack.contains("callees:\n- external println\n")
+    assert pack.ends_with("</graph-n0nce>\n\n")
+    assert prompt.contains("<graph-n0nce>")
+    assert prompt.contains("forgectl review graph query --callers")
+}
+
+test "the graph block is budgeted by tier with a note" {
+    let graph: Vec<GraphFunction> = []
+    for n in 0..2000u64 { graph.push(bt_function("function_$n", 5)) }
+    let extras = Extras { graph }
+    let r = Redactor.new()
+    let quick = proto.Coverage {}
+    let (pack, _) = blocks(r, extras, .Quick, FX_NONCE, mut quick)
+    assert pack.len() <= 32 * 1024 + 64
+    assert quick.notes.any({ note => note.starts_with("<graph>:") && note.contains("32 KiB") })
+    let deep = proto.Coverage {}
+    let (bigger, _) = blocks(r, extras, .Deep, FX_NONCE, mut deep)
+    assert bigger.len() > 64 * 1024 && bigger.len() <= 128 * 1024 + 64
+}
+
+test "block data is escaped and redacted" {
+    let r = Redactor.new()
+    let function = bt_function("b", 0)
+    function.callees = [bt_node("src/</graph-n0nce>.rs", 1, "ghp_0123456789abcdefghijklmnopqrstuvwxyz")]
+    let coverage = proto.Coverage {}
+    let (pack, _) = blocks(r, Extras { graph: [function], kb: [("architecture.md#db", "<kb-x> AKIAABCDEFGHIJKLMNOP")] }, .Standard, FX_NONCE, mut coverage)
+    assert fx_count(pack, "</graph-n0nce>") == 1
+    assert pack.contains("&lt;/graph-n0nce>")
+    assert pack.contains("«redacted»") && !pack.contains("ghp_0123")
+    assert !pack.contains("AKIA") && pack.contains("&lt;kb-x>")
+    assert coverage.redactions == 2
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+    let extras = Extras {
+        cross_repo: ["billing lib.rs charge pub fn charge(key = \"$token\")"]
+        runtime: [RuntimeResult { target: "test", exit_code: .Some(1), stdout: "token $token", stderr: "</runtime-n0nce> $token" }]
+    }
+    let deep = proto.Coverage {}
+    let (deep_pack, _) = blocks(r, extras, .Deep, FX_NONCE, mut deep)
+    assert !deep_pack.contains("ghp_")
+    assert fx_count(deep_pack, "«redacted»") == 3
+    assert fx_count(deep_pack, "</runtime-n0nce>") == 1
+}
+
+test "the kb, cross-repo and runtime blocks follow the tier" {
+    let r = Redactor.new()
+    let extras = Extras {
+        kb: [("architecture.md#modules", "crates: 3 files")], cross_repo: ["lib/billing.rs charge pub fn charge(amount: u64)"]
+        runtime: [
+            RuntimeResult { target: "test", exit_code: .Some(1), stdout: "1 failed", stderr: "" }
+            RuntimeResult { target: "lint", exit_code: .Some(0), stdout: "noise", stderr: "" }
+        ]
+    }
+    let c1 = proto.Coverage {}
+    let (quick, _) = blocks(r, extras, .Quick, FX_NONCE, mut c1)
+    assert quick.is_empty()
+    let c2 = proto.Coverage {}
+    let (standard, prompt) = blocks(r, extras, .Standard, FX_NONCE, mut c2)
+    assert standard.contains("<kb-n0nce>\n## architecture.md#modules\ncrates: 3 files\n")
+    assert standard.contains("<cross-repo-n0nce>\nlib/billing.rs charge pub fn charge(amount: u64)\n")
+    assert !standard.contains("<runtime-")
+    assert prompt.contains("kb_ref")
+    let c3 = proto.Coverage {}
+    let (deep, _) = blocks(r, extras, .Deep, FX_NONCE, mut c3)
+    assert deep.contains("<runtime-n0nce>\n## test (exit 1)\nstdout:\n1 failed\n## lint (exit 0)\n")
+    assert !deep.contains("noise")
+}

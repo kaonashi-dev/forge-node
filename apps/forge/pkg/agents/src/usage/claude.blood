@@ -33,7 +33,7 @@ priv fn credentials_path(env: proto.ResolvedEnvironment, account: Account) -> Op
     .Some(std.path.join(std.path.join(home, ".claude"), ".credentials.json"))
 }
 
-pub fn read_access_token(env: proto.ResolvedEnvironment, account: Account) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn read_access_token(env: proto.ResolvedEnvironment, account: Account) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if credentials_path(env, account) is .Some(path) {
         let raw = try agents.capped_read(path, MAX_CREDENTIALS_BYTES)
         if raw is .Ok(bytes) && parse_credentials(bytes) is .Some(token) { return .Some(token) }
@@ -42,7 +42,7 @@ pub fn read_access_token(env: proto.ResolvedEnvironment, account: Account) -> Op
     keychain_token(env)
 }
 
-priv fn keychain_token(env: proto.ResolvedEnvironment) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn keychain_token(env: proto.ResolvedEnvironment) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     if !(std.os.target() is .MacOs) { return .None }
     let args: Vec<str> = ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]
     let .Some(out) = run_to_completion("/usr/bin/security", args, 3000, env) else { return .None }

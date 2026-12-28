@@ -1,0 +1,62 @@
+namespace review
+
+/// Same workspace and preset, then the same branch for a workspace run or the same pull
+/// request for a pull-request run.
+pub fn same_lineage(a: proto.ReviewRun, b: proto.ReviewRun) -> bool {
+    if a.workspace_id != b.workspace_id || a.preset != b.preset { return false }
+    match a.target {
+        .Workspace { .. } => if b.target is .Workspace { .. } { a.branch == b.branch } else { false }
+        .PullRequest { number, .. } => {
+            let mine = number
+            match b.target {
+                .PullRequest { number, .. } => mine == number
+                _ => false
+            }
+        }
+    }
+}
+
+pub fn mark_lineage(mut current: Vec<proto.Finding>, previous: [proto.Finding]) {
+    let before: Set<str> = Set.new()
+    for f in previous { let _ = before.insert(f.fingerprint.clone()) }
+    for finding in mut current {
+        finding.lineage = if before.contains(finding.fingerprint) { .Persisting } else { .New }
+    }
+}
+
+/// The previous run's findings that the current run no longer reports. A dismissed one is
+/// left out, and so is one in `withheld`: the reviewer still reported it and validation hid
+/// it, which is not a fix either.
+pub fn resolved(previous: [proto.Finding], current: [proto.Finding], withheld: [str]) -> Vec<proto.Finding> {
+    let now: Set<str> = Set.new()
+    for f in current { let _ = now.insert(f.fingerprint.clone()) }
+    for w in withheld { let _ = now.insert(w.clone()) }
+    let out: Vec<proto.Finding> = []
+    for f in previous {
+        if f.is_standing() && !now.contains(f.fingerprint) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// Lines a change may move around a reported line and still count as touching it.
+const LN_LATE_SLACK: u64 = 3
+
+/// `New` findings on a line the previous run reviewed and nothing changed since: that run
+/// could have reported them and did not. `reviewed_before` is the previous run's included
+/// paths; `changed` is the new-side `(first, last)` ranges between the two reviewed trees, per
+/// path.
+pub fn late(current: [proto.Finding], reviewed_before: [str], changed: Map<str, Vec<(u32, u32)>>) -> u32 {
+    let reviewed: Set<str> = Set.new()
+    for p in reviewed_before { let _ = reviewed.insert(p.clone()) }
+    let count: u64 = 0
+    for finding in current {
+        if finding.lineage != .New || !reviewed.contains(finding.path) { continue }
+        let .Some(line) = finding.line else { continue }
+        let touched = match changed.get_view(finding.path) {
+            .Some(ranges) => ranges.any({ r => line.to_u64() + LN_LATE_SLACK >= r.0.to_u64() && line.to_u64() <= r.1.to_u64() + LN_LATE_SLACK })
+            .None => false
+        }
+        if !touched { count += 1 }
+    }
+    sat_u32(count)
+}

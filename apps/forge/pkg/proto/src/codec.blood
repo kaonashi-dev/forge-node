@@ -132,15 +132,13 @@ impl Wire for str {
     fn read(d: msgpack.Doc, n: msgpack.Node) -> str fails { WireError } { read_text(d, n)? }
 }
 
-/// 16 raw bytes; a peer may also send the text form or an array of 16 bytes, as `uuid` accepts.
+/// 16 raw bytes, or an array of 16 bytes as `uuid` also accepts; the text form is refused on this
+/// wire, as the daemon refuses it.
 impl Wire for Id {
     fn write(x: Id, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_bin(x.bytes())? }
     fn read(d: msgpack.Doc, n: msgpack.Node) -> Id fails { WireError } {
         match d.kind(n) {
             .Bin => if d.as_bin(n) is .Some(raw) && raw.len() == 16 { return Id.from_bytes(raw) }
-            .Str => if d.as_str(n) is .Some(text) {
-                if Id.parse_strict(text) is .Some(id) { return id }
-            }
             .Array => if d.len(n) == 16 {
                 let raw: [u8; 16] = [0u8; 16]
                 for i in 0..16u64 {

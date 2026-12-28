@@ -6,7 +6,7 @@ namespace files
 /// dependency directories are omitted.
 pub fn list_files(root: str) -> FileTree needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
     let root = canonicalize_root(root)?
-    if is_git_repo(root) { list_via_git(root, true)? } else { list_via_walk(root)? }
+    if git.is_git_repo(root) { list_via_git(root, true)? } else { list_via_walk(root)? }
 }
 
 /// The immediate children of one directory; empty means the root. A link's alias stays in the
@@ -46,7 +46,7 @@ pub fn list_directory(root: str, relative: str) -> proto.DirectoryListing needs 
         entries.push(proto.FileEntry { path: path_join(rel, name), kind, ignored: false, symlink })
     }
     entries.sort_by { a, b => a.path.cmp(b.path) }
-    if is_git_repo(root) {
+    if git.is_git_repo(root) {
         let names: Vec<str> = [last_component(e.path) for e in entries]
         let ignored = ignored_paths_among(dir, names)?
         for e in mut entries { e.ignored = ignored.contains(last_component(e.path)) }
@@ -54,12 +54,12 @@ pub fn list_directory(root: str, relative: str) -> proto.DirectoryListing needs 
     proto.DirectoryListing { path: rel, entries, truncated }
 }
 
-priv fn fs_git(repo: str, args: [str]) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { FsError } {
-    run_git(repo, args) catch { e => fail FsError.Git(e) }
+priv fn fs_git(repo: str, args: [str]) -> git.Output needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    git.run_git(repo, args) catch { e => fail FsError.Git(e) }
 }
 
-priv fn fs_git_prefix(repo: str, args: [str], limit: u64) -> (GitOutput, bool) needs { std.sys.Process, std.sys.Env } fails { FsError } {
-    run_git_prefix(repo, args, limit) catch { e => fail FsError.Git(e) }
+priv fn fs_git_prefix(repo: str, args: [str], limit: u64) -> (git.Output, bool) needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    git.run_git_prefix(repo, args, limit) catch { e => fail FsError.Git(e) }
 }
 
 /// The names `git check-ignore` reports as ignored among `candidates`, all children of `dir`.
@@ -78,7 +78,7 @@ priv fn ignored_paths_among(dir: str, candidates: Vec<str>) -> Set<str> needs { 
         // A directory inside a git dir (a `Link` share's store, `.git/modules`) has no work tree.
         if out.status == 128 && out.stderr.contains("must be run in a work tree") { return [] }
         if out.status != 0 && out.status != 1 {
-            fail FsError.Git(GitError.CommandFailed { args, stderr: out.stderr.trim(), status: out.status })
+            fail FsError.Git(git.Error.CommandFailed { args, stderr: out.stderr.trim(), status: out.status })
         }
         let lines = out.stdout.lines()
         for i in at..end {

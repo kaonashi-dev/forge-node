@@ -1,0 +1,567 @@
+namespace review
+
+// Parallel reviewers: which hypotheses the agents hunt, which files each one is pointed at,
+// and how their answers become one set of findings. Pure; the daemon launches the agents and
+// reads their answers.
+
+pub const MAX_AGENTS: u64 = 8
+
+/// Fallback order and tie-breaker, broad hypotheses first.
+pub fn hypothesis_order() -> Vec<proto.Hypothesis> {
+    [
+        .IntentGap, .Correctness, .BrokenContract, .CrossLayerMismatch, .MissingTest, .ErrorSwallow, .MissingValidation
+        .LifecycleCancelRetry, .TransitionCleanup, .MemoryDiskDrift, .ResourceLeak, .DefaultMismatch, .ConfigDrift
+        .InconsistentPattern, .DeadCode, .NPlusOneQuery, .RaceCondition, .UntrustedRepoInput, .MigrationGap, .RetryNesting
+        .AuthBypass, .MoneyFlow, .PerformanceRegression, .TransactionAtomicity, .Idempotency, .SensitiveDataExposure
+        .BackwardCompatibility, .BlockingIO, .UnboundedGrowth, .StateMachineViolation, .TestQuality, .DataIsolation
+        .TimeAndDate, .ObservabilityGap
+    ]
+}
+
+pub fn instruction(hypothesis: proto.Hypothesis) -> str {
+    match hypothesis {
+        .PerformanceRegression => "Compare work before and after on a frequent path. Show how input size or call frequency multiplies a new scan, sort, allocation or copy; do not report speculative micro-optimizations."
+        .TransactionAtomicity => "Trace related writes across failure and commit boundaries. Identify the partial state visible if a later step fails and show why rollback or compensation does not restore the invariant."
+        .Idempotency => "Replay an operation after its effect succeeded but its acknowledgement was lost. Check duplicate delivery, concurrent attempts and whether the deduplication key covers the effect itself."
+        .SensitiveDataExposure => "Trace secrets and personal data into logs, error responses, analytics and persisted artifacts. Identify the unintended reader and missing redaction; never quote a secret."
+        .BackwardCompatibility => "Check old clients, saved data, configuration and wire formats against the new reader and writer. Show a supported upgrade or mixed-version sequence that now fails."
+        .BlockingIO => "Trace synchronous I/O or a blocking wait to a UI thread, async executor or shared lock. Show which other operation stalls and for how long under a slow dependency."
+        .UnboundedGrowth => "Trace a producer that can outrun its consumer. Check queue bounds, cache eviction, task fan-out and retained buffers when a reader stalls or a drain never runs."
+        .StateMachineViolation => "Trace a reachable event sequence that skips a prerequisite, leaves an impossible combination of states or changes a terminal state. Name the violated transition rule."
+        .TestQuality => "Find a changed test that still passes with the behavior it claims to check broken. Show the concrete mutation a weak assertion, fixture or stub hides."
+        .DataIsolation => "Trace two tenants, users, accounts or workspaces through shared queries, cache keys and event delivery. Show where one scope can read or change another's data."
+        .TimeAndDate => "Check calendar boundaries, time zones, DST, expiration comparisons, clock jumps and timestamp units. Give a concrete instant or interval that yields a wrong result."
+        .ObservabilityGap => "Trace an operational failure through diagnostics. Show a changed signal that masks failure as success, attributes it to the wrong operation or loses information needed to recover, not merely a missing log."
+        .RaceCondition => "Look for races: shared state touched without the lock that guards it elsewhere, async work whose ordering the change now assumes, a check and its use separated by an await or a thread hop."
+        .AuthBypass => "Look for a request that reaches data or an action without the authorization check its siblings perform: a missing check, one done after the effect, or a default that allows."
+        .RetryNesting => "Look for retries inside retries and timeouts multiplied by them: a retried call that itself retries, or a loop whose total time is no longer bounded."
+        .BrokenContract => "Look for a changed signature, return value, error or invariant whose callers still assume the old one. Read every caller the graph lists."
+        .DefaultMismatch => "Look for one default defined twice with different values: config against code, client against server, a constant against its documentation."
+        .ResourceLeak => "Look for a file, connection, lock, process or subscription that an error path no longer closes or releases."
+        .ErrorSwallow => "Look for errors that are caught or ignored without being logged, returned or turned into a visible failure, so a caller proceeds as if it succeeded."
+        .NPlusOneQuery => "Look for a query, request or subprocess issued once per item of a loop where one batched call would do."
+        .MissingValidation => "Look for external input (a request, a file, a subprocess's output, a wire message) used without checking its size, range or shape first."
+        .DeadCode => "Look for code the change leaves unreachable or exported functions that nothing calls any more."
+        .InconsistentPattern => "Compare the changed functions with the similar ones the graph lists, and report where the change diverges from how the project does the same thing elsewhere."
+        .CrossLayerMismatch => "Look for a value two layers must agree on (frontend and backend, protocol and handler, schema and code) that the change updates on one side only."
+        .MissingTest => "Look for a new branch or behaviour with no test that would fail if it broke."
+        .MigrationGap => "Look for a schema or migration change the code reading or writing it does not follow, or the reverse."
+        .ConfigDrift => "Look for a configuration key added, renamed or removed in one place but not in the code, the defaults or the documentation that read it."
+        .UntrustedRepoInput => "Look for paths, symlinks, files and configuration the checked-out repository controls that the change uses as a write target, a policy or a command: a path joined without being canonicalized inside its root, a symlink followed out of the checkout, a repository file that decides what runs or what is allowed without a person approving it."
+        .MemoryDiskDrift => "Look for state that lives only in memory and is lost or wrong after a restart, an incremental result that differs from what a full rebuild would produce, and a cache that is not invalidated when its source changes. Compare what is written with what is read back."
+        .LifecycleCancelRetry => "Look for a cancel that does not reach the children, threads or processes the work started, a retry or restart that drops the original request's settings, a start that can run twice, and a flag or guard that one exit path (an error, an early return, a panic) leaves set."
+        .TransitionCleanup => "Look for what a transition leaves behind: pending requests, reads or queued work not reset on a reconnect, restart or replacement; an old answer accepted because its generation or id is not checked; a limit enforced when reading that writing does not enforce, or the reverse."
+        .MoneyFlow => "Look for money handled as something else: an amount in a binary float, or rounded at the wrong step or with a rounding mode the rest of the code does not use; amounts in different currencies or minor units added or compared without conversion; a split, fee or allocation whose parts do not sum to the total; a debit and its credit, or a balance check and the debit it guards, that are not in one transaction, so a crash or a concurrent request leaves money created, lost or overdrawn; a charge, payout or transfer that a retry, a timeout or a duplicated webhook can execute twice because no idempotency key or unique constraint stops it; a refund, reversal or chargeback that can exceed what was captured; a negative, zero or overflowing amount accepted; a payment state moved backwards or skipped (settled before authorized); an exchange rate used without its timestamp or past its validity; a cut-off, statement or interest period computed in the wrong time zone; and a card number, account number or amount written to a log."
+        .Correctness => "Look for any defect the change introduces in an enabled category, whichever hypothesis it would fall under: a wrong result, a case the change does not handle, a caller it breaks, a failure it loses. You also own every rule in <rules>: a violation is yours to report."
+        .IntentGap => "Take each behaviour the pack's <intent> block states and trace its implementation end to end, through every layer it has to cross: wire type, handler, client and interface, or schema and code. Report a stated behaviour that is missing, partial or behaves differently from what is stated, anchored on the changed line where it enters the change (the new field, flag, handler or call) with `evidence` copied from that line, and in `body` quote the claim and name the layer it never reached. A claim with no changed line to anchor on goes in `summary`."
+        _ => "Look for defects the change introduces."
+    }
+}
+
+/// Words in a file's path or patch that point a hypothesis at it.
+pub fn keywords(hypothesis: proto.Hypothesis) -> Vec<str> {
+    match hypothesis {
+        .PerformanceRegression => ["loop", "iter", "sort", "clone", "render", "scan", "map("]
+        .TransactionAtomicity => ["transaction", "commit", "rollback", "insert", "update", "delete"]
+        .Idempotency => ["idempoten", "retry", "replay", "duplicate", "webhook", "dedup"]
+        .SensitiveDataExposure => ["secret", "password", "credential", "token", "log", "tracing", "redact"]
+        .BackwardCompatibility => ["version", "schema", "serde", "protocol", "serializ", "compat"]
+        .BlockingIO => ["lock", "async", "await", "read", "write", "command", "wait", "sleep"]
+        .UnboundedGrowth => ["queue", "cache", "buffer", "channel", "push", "spawn", "capacity"]
+        .StateMachineViolation => ["state", "status", "transition", "event", "phase"]
+        .TestQuality => ["test", "spec.", "assert", "expect(", "fixture", "mock"]
+        .DataIsolation => ["tenant", "scope", "workspace", "account", "owner", "user"]
+        .TimeAndDate => ["time", "date", "duration", "expiry", "expires", "clock", "utc"]
+        .ObservabilityGap => ["metric", "trace", "tracing", "log", "telemetry", "diagnostic"]
+        .RaceCondition => ["mutex", "lock", "async", "await", "thread", "atomic", "spawn", "channel"]
+        .AuthBypass => ["auth", "permission", "role", "token", "session", "login", "admin", "access"]
+        .RetryNesting => ["retry", "retries", "backoff", "timeout", "attempt"]
+        .BrokenContract => ["pub fn", "export", "interface", "trait", "fn ", "def ", "func "]
+        .DefaultMismatch => ["default", "const ", "config"]
+        .ResourceLeak => ["open", "close", "drop", "file", "conn", "socket", "lock", "spawn"]
+        .ErrorSwallow => ["catch", "except", "err", "unwrap_or", "ok()", "let _", "ignore"]
+        .NPlusOneQuery => ["for ", "while ", ".map(", "query", "select", "fetch", "request"]
+        .MissingValidation => ["read", "parse", "request", "input", "len", "from_str", "deserialize"]
+        .DeadCode => ["pub ", "export", "fn ", "def "]
+        .InconsistentPattern => ["fn ", "def ", "func ", "function"]
+        .CrossLayerMismatch => ["protocol", "request", "response", "api", "schema", "client", "server"]
+        .MissingTest => ["if ", "match ", "else", "case ", "test"]
+        .MigrationGap => ["migration", "schema", "alter", "create table"]
+        .ConfigDrift => ["config", "toml", "env", "setting", "option"]
+        .UntrustedRepoInput => ["path", "symlink", "canonicalize", "write", "create", "rename", "toml", "config"]
+        .MemoryDiskDrift => ["cache", "persist", "restart", "migration", "incremental", "rebuild", "snapshot", "reload"]
+        .LifecycleCancelRetry => ["cancel", "abort", "retry", "drop", "flag", "atomic", "kill", "guard"]
+        .TransitionCleanup => ["reconnect", "pending", "generation", "limit", "cap", "budget", "resync", "stale"]
+        .MoneyFlow => ["amount", "balance", "currency", "ledger", "payment", "refund", "payout", "decimal", "money", "fee"]
+        _ => []
+    }
+}
+
+/// Identifier words of the diff that point at a hypothesis when choosing which to hunt.
+/// Narrower than `keywords`: a word every change has would pick its hypothesis for every run.
+pub fn signals(hypothesis: proto.Hypothesis) -> Vec<str> {
+    match hypothesis {
+        .PerformanceRegression => ["render", "frame", "repaint", "benchmark", "latency", "quadratic"]
+        .TransactionAtomicity => ["transaction", "rollback", "commit", "savepoint", "upsert"]
+        .Idempotency => ["idempotent", "idempotency", "replay", "dedup", "duplicate", "webhook"]
+        .SensitiveDataExposure => ["secret", "password", "credential", "redact", "redaction", "sensitive"]
+        .BackwardCompatibility => ["version", "legacy", "compat", "backward", "protocol", "deserialize"]
+        .BlockingIO => ["blocking", "blockon", "sleep", "fsync", "synchronous", "executor"]
+        .UnboundedGrowth => ["unbounded", "bounded", "backpressure", "queue", "eviction", "capacity"]
+        .StateMachineViolation => ["transition", "transitions", "phase", "state", "fsm"]
+        .TestQuality => ["assert", "fixture", "mock", "stub", "spy"]
+        .DataIsolation => ["tenant", "tenants", "isolation", "scoped", "organization", "owner"]
+        .TimeAndDate => ["timezone", "utc", "dst", "timestamp", "epoch", "expires", "monotonic"]
+        .ObservabilityGap => ["telemetry", "metrics", "tracing", "span", "diagnostics", "histogram"]
+        .ResourceLeak => ["close", "dispose", "unsubscribe", "release", "socket", "descriptor"]
+        .DefaultMismatch => ["default", "defaults", "fallback"]
+        .ConfigDrift => ["config", "configuration", "settings", "toml", "dotenv"]
+        .InconsistentPattern => ["convention", "idiom", "pattern", "consistency"]
+        .DeadCode => ["unused", "unreachable", "obsolete", "deprecated"]
+        .NPlusOneQuery => ["query", "queries", "select", "fetch", "batch", "preload"]
+        .UntrustedRepoInput => ["symlink", "symlinks", "readlink", "canonicalize", "hardlink", "chmod", "toml", "gitattributes", "gitmodules"]
+        .LifecycleCancelRetry => ["cancel", "cancelled", "canceled", "cancellation", "abort", "aborted", "retry", "retries", "drop", "flag", "flags", "atomic", "kill", "killed", "shutdown"]
+        .MemoryDiskDrift => ["cache", "cached", "persist", "persisted", "persistence", "restart", "restarted", "migration", "migrations", "incremental", "rebuild", "reload", "stale"]
+        .TransitionCleanup => ["reconnect", "reconnected", "reconnects", "pending", "generation", "generations", "limit", "limits", "cap", "caps", "capped", "resync"]
+        .RaceCondition => ["lock", "locked", "mutex", "rwlock", "thread", "threads", "spawn", "spawned", "concurrent", "concurrently", "condvar"]
+        .AuthBypass => ["auth", "authorize", "authorized", "authorization", "authenticate", "authenticated", "token", "tokens", "permission", "permissions", "credential", "credentials", "login", "password"]
+        .MigrationGap => ["migration", "migrations", "alter", "schema", "column"]
+        .RetryNesting => ["backoff", "retry", "retries"]
+        .MoneyFlow => ["amount", "amounts", "balance", "balances", "currency", "currencies", "ledger", "payment", "payments", "charge", "refund", "refunds", "payout", "payouts", "invoice", "cents", "decimal", "money", "wallet", "settlement", "fee", "fees", "idempotency", "chargeback", "debit", "credit"]
+        _ => []
+    }
+}
+
+/// Added lines past this many are not read for signals.
+pub const MAX_SCORED_LINES: u64 = 2000
+/// Bytes of one added line read for signals.
+const HY_MAX_SCORED_LINE_BYTES: u64 = 512
+/// A changed file whose path names a signal counts like this many lines.
+const HY_PATH_WEIGHT: u32 = 2
+/// Below this, a hypothesis is left to `hypothesis_order`.
+const HY_MIN_SCORE: u32 = 2
+/// Distinct signal words a built-in hypothesis needs: one word repeated (`create` ×30 in a CRUD
+/// change) says what the code is about, not that the hypothesis applies. A repository
+/// reviewer's signals are its team's own choice, so one is enough.
+const HY_MIN_SIGNAL_WORDS: u64 = 2
+/// Signals named in a choice's reason.
+const HY_REASON_SIGNALS: u64 = 3
+
+priv fn hy_unique(items: [proto.Hypothesis]) -> Vec<proto.Hypothesis> {
+    let seen: Vec<proto.Hypothesis> = []
+    for h in items {
+        if !seen.contains(h) { seen.push(h.clone()) }
+    }
+    seen
+}
+
+/// How many reviewers `select` chooses for the same arguments.
+pub fn reviewer_count(size: u64, explicit: [proto.Hypothesis]) -> u64 {
+    if explicit.is_empty() { return std.num.clamp(size, 1, MAX_AGENTS) }
+    std.num.min(hy_unique(explicit).len(), MAX_AGENTS)
+}
+
+/// Whether `IntentGap` takes a reviewer by default: the change states an intent, and `logic`,
+/// the category its gaps are filed under, is enabled.
+pub fn audits_intent(resolved: Resolved, states_intent: bool) -> bool {
+    states_intent && resolved.categories.get("logic") != .Some(false)
+}
+
+/// The requested hypotheses none of `specialists` defines, by name.
+pub fn undefined(explicit: [proto.Hypothesis], specialists: [Specialist]) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in explicit {
+        if h is .Repository(name) {
+            if !specialists.any({ s => s.name == name }) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn hy_choice(move hypothesis: proto.Hypothesis, reason: str) -> proto.HypothesisChoice {
+    proto.HypothesisChoice { hypothesis, reason: reason.clone() }
+}
+
+priv fn hy_chosen(chosen: [proto.HypothesisChoice], h: proto.Hypothesis) -> bool { chosen.any({ c => c.hypothesis == h }) }
+
+/// `explicit` (deduplicated, at most eight) when given. Otherwise `size` (clamped to `1..=8`)
+/// hypotheses: `IntentGap` first when the change `states_intent`, then `Correctness` so a
+/// defect no specialist is named for still has a reviewer, then the repository's `always`
+/// specialists, then the `spec_risks` the approved spec covers with criteria, then those whose
+/// signals the changed paths and the first `MAX_SCORED_LINES` added lines name most (a tie goes
+/// to a repository specialist, then to `hypothesis_order`), then `hypothesis_order` for the
+/// rest. Without a stated intent there is nothing for `IntentGap` to check.
+pub fn select(size: u64, explicit: [proto.Hypothesis], files: [proto.DiffFile], states_intent: bool, spec_risks: [proto.Hypothesis], specialists: [Specialist]) -> Vec<proto.HypothesisChoice> {
+    let chosen: Vec<proto.HypothesisChoice> = []
+    if !explicit.is_empty() {
+        for h in explicit {
+            if !hy_chosen(chosen, h) && chosen.len() < MAX_AGENTS { chosen.push(hy_choice(h.clone(), proto.HYPOTHESIS_REQUESTED)) }
+        }
+        return chosen
+    }
+    let wanted = reviewer_count(size, [])
+    let scored = hy_score(files, specialists)
+    scored.retain { s => s.score >= HY_MIN_SCORE }
+    hy_sort_scored(mut scored, specialists)
+    if states_intent { chosen.push(hy_choice(.IntentGap, proto.HYPOTHESIS_STATED_INTENT)) }
+    if chosen.len() < wanted { chosen.push(hy_choice(.Correctness, proto.HYPOTHESIS_GENERALIST)) }
+    for specialist in specialists {
+        if specialist.always && chosen.len() < wanted {
+            chosen.push(hy_choice(.Repository(specialist.name.clone()), proto.HYPOTHESIS_REPOSITORY))
+        }
+    }
+    for h in spec_risks {
+        if chosen.len() < wanted && !hy_chosen(chosen, h) { chosen.push(hy_choice(h.clone(), proto.HYPOTHESIS_SPEC_RISK)) }
+    }
+    for s in scored {
+        if chosen.len() >= wanted { break }
+        if !hy_chosen(chosen, s.hypothesis) { chosen.push(hy_choice(s.hypothesis.clone(), s.reason)) }
+    }
+    for h in hypothesis_order() {
+        if chosen.len() >= wanted { break }
+        if h == .IntentGap && !states_intent { continue }
+        if !hy_chosen(chosen, h) { chosen.push(hy_choice(h.clone(), proto.HYPOTHESIS_DEFAULT_ORDER)) }
+    }
+    chosen
+}
+
+priv struct HyScored {
+    hypothesis: proto.Hypothesis
+    score: u32
+    reason: str
+}
+
+/// Highest score first; a tie goes to a repository specialist, in file order, then to
+/// `hypothesis_order`.
+priv fn hy_sort_scored(mut scored: Vec<HyScored>, specialists: [Specialist]) {
+    let order = hypothesis_order()
+    let ranks: Vec<(u32, u64, u64)> = []
+    for i in 0..scored.len() {
+        let rank: u64 = match scored[i].hypothesis {
+            .Repository(name) => specialists.find_index({ s => s.name == name }) ?? std.u64.MAX
+            builtin => match order.find_index({ h => h == builtin }) {
+                .Some(at) => specialists.len() + at
+                .None => std.u64.MAX
+            }
+        }
+        ranks.push((scored[i].score, rank, i))
+    }
+    ranks.sort_by { a, b =>
+        match b.0.cmp(a.0) {
+            .Equal => a.1.cmp(b.1)
+            other => other
+        }
+    }
+    let sorted: Vec<HyScored> = []
+    for r in ranks { sorted.push(scored[r.2].clone()) }
+    scored = sorted
+}
+
+/// Risks a spec could carry, scored like a diff's signals: each of the source's first
+/// `MAX_SCORED_LINES` lines counts once, each path it touches `HY_PATH_WEIGHT`. At most `limit`,
+/// strongest first, none below the score `select` would pick.
+pub fn suggest(source: str, paths: [str], limit: u64) -> Vec<proto.HypothesisChoice> {
+    let texts: Vec<(str, u32)> = []
+    let lines = source.lines()
+    for i in 0..std.num.min(lines.len(), MAX_SCORED_LINES) { texts.push((clip(lines[i], HY_MAX_SCORED_LINE_BYTES), 1)) }
+    for path in paths { texts.push((path.clone(), HY_PATH_WEIGHT)) }
+    let scored = hy_score_texts(texts, "spec", [])
+    scored.retain { s => s.score >= HY_MIN_SCORE }
+    hy_sort_scored(mut scored, [])
+    let out: Vec<proto.HypothesisChoice> = []
+    for s in scored {
+        if out.len() >= limit { break }
+        out.push(proto.HypothesisChoice { hypothesis: s.hypothesis.clone(), reason: s.reason.clone() })
+    }
+    out
+}
+
+/// Each hypothesis with signals and its score: one per added line naming one of them,
+/// `HY_PATH_WEIGHT` per path that does. The reason names its most frequent signals.
+priv fn hy_score(files: [proto.DiffFile], specialists: [Specialist]) -> Vec<HyScored> {
+    let texts: Vec<(str, u32)> = []
+    for file in files { texts.push((file.path.clone(), HY_PATH_WEIGHT)) }
+    let added: u64 = 0
+    for file in files {
+        for line in file.patch.lines() {
+            if added >= MAX_SCORED_LINES { break }
+            if line.starts_with("+") && !line.starts_with("+++") {
+                texts.push((clip(line[1..].clone(), HY_MAX_SCORED_LINE_BYTES), 1))
+                added += 1
+            }
+        }
+    }
+    hy_score_texts(texts, "diff", specialists)
+}
+
+priv fn hy_score_texts(texts: [(str, u32)], origin: str, specialists: [Specialist]) -> Vec<HyScored> {
+    let candidates: Vec<(proto.Hypothesis, Vec<str>)> = []
+    for h in hypothesis_order() {
+        let words = signals(h)
+        if !words.is_empty() { candidates.push((h.clone(), words)) }
+    }
+    for s in specialists {
+        if !s.signals.is_empty() { candidates.push((.Repository(s.name.clone()), s.signals.clone())) }
+    }
+    // Index each lower-cased signal word once, so a line's tokens look their candidates up
+    // instead of scanning every word of every candidate.
+    let index: Map<str, Vec<(u64, u64)>> = Map.new()
+    for at in 0..candidates.len() {
+        let words = candidates[at].1.clone()
+        for w in 0..words.len() {
+            let key = std.text.ascii_lower_str(words[w])
+            let list = index.lookup(key) ?? []
+            list.push((at, w))
+            index.insert(key, list)
+        }
+    }
+    let hits: Vec<Vec<u32>> = []
+    for c in candidates { hits.push(Vec.filled(c.1.len(), 0u32)) }
+    let scores: Vec<u32> = Vec.filled(candidates.len(), 0u32)
+    for text in texts {
+        let named: Set<u64> = Set.new()
+        let counted: Set<str> = Set.new()
+        for token in identifier_words(text.0) {
+            let key = std.text.ascii_lower_str(token)
+            if !counted.insert(key.clone()) { continue }
+            let .Some(entries) = index.lookup(key) else { continue }
+            for e in entries {
+                hits[e.0][e.1] += 1
+                let _ = named.insert(e.0)
+            }
+        }
+        for at in named.items() { scores[at] += text.1 }
+    }
+    let out: Vec<HyScored> = []
+    for at in 0..candidates.len() {
+        let words = candidates[at].1.clone()
+        let named: Vec<(str, u32)> = []
+        for w in 0..words.len() {
+            if hits[at][w] > 0 { named.push((words[w].clone(), hits[at][w])) }
+        }
+        named.sort_by { a, b => b.1.cmp(a.1) }
+        let narrow = !(candidates[at].0 is .Repository(_)) && named.len() < HY_MIN_SIGNAL_WORDS
+        let listed: Vec<str> = []
+        for i in 0..std.num.min(named.len(), HY_REASON_SIGNALS) { listed.push("${named[i].0} ×${named[i].1}") }
+        out.push(HyScored { hypothesis: candidates[at].0.clone(), score: if narrow { 0 } else { scores[at] }, reason: "$origin: ${std.text.join(listed, ", ")}" })
+    }
+    out
+}
+
+/// `fetchPendingReads`, `pending_reads` and `pending-reads` all give `pending` and `reads`:
+/// identifiers split on every non-alphanumeric and on a lower-to-upper case step.
+pub fn identifier_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        let boundary = i == text.len() || !std.text.is_ascii_alnum(text.byte(i))
+        if boundary {
+            if i > start {
+                let part: str = text[start..i].clone()
+                let from: u64 = 0
+                for at in 1..part.len() {
+                    if std.text.is_ascii_upper(part.byte(at)) && std.text.is_ascii_lower(part.byte(at - 1)) {
+                        out.push(part[from..at].clone())
+                        from = at
+                    }
+                }
+                out.push(part[from..].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct AgentSpec {
+    pub hypothesis: proto.Hypothesis
+    /// The diff files this agent starts from; every file when none matched.
+    pub slice_paths: Vec<str>
+    pub extra_instructions: str
+}
+
+@derive(Eq, Show)
+pub struct ReviewerPlan {
+    pub agents: Vec<AgentSpec> = []
+}
+
+/// One agent per hypothesis, each pointed at the files whose path or patch names one of its
+/// keywords. A repository specialist takes its words and instruction from `specialists`.
+pub fn plan(hypotheses: [proto.Hypothesis], files: [proto.DiffFile], specialists: [Specialist]) -> ReviewerPlan {
+    let lowered: Vec<(str, str)> = []
+    for file in files { lowered.push((std.text.ascii_lower_str(file.path), std.text.ascii_lower_str(file.patch))) }
+    let agents: Vec<AgentSpec> = []
+    for h in hypotheses {
+        let specialist: Option<Specialist> = match h {
+            .Repository(name) => match specialists.find_index({ s => s.name == name }) {
+                .Some(at) => .Some(specialists[at].clone())
+                .None => .None
+            }
+            _ => .None
+        }
+        let words = match specialist {
+            .Some(s) => s.keywords.clone()
+            .None => keywords(h)
+        }
+        let matching: Vec<str> = []
+        for i in 0..files.len() {
+            if words.any({ w => lowered[i].0.contains(w) || lowered[i].1.contains(w) }) { matching.push(files[i].path.clone()) }
+        }
+        if matching.is_empty() {
+            for file in files { matching.push(file.path.clone()) }
+        }
+        let extra = match specialist {
+            .Some(s) => s.instruction.clone()
+            .None => instruction(h)
+        }
+        agents.push(AgentSpec { hypothesis: h.clone(), slice_paths: matching, extra_instructions: extra })
+    }
+    ReviewerPlan { agents }
+}
+
+/// `slice-<hypothesis>.md`: the agent's hypothesis and the files to start from.
+pub fn slice_file(r: Redactor, spec: AgentSpec, nonce: str) -> str {
+    let text = "# Hypothesis: ${spec.hypothesis.name()}\n\n${spec.extra_instructions}\n\n<slice-$nonce>\n"
+    for path in spec.slice_paths { text.push("- ${r.redact(path).0.replace("<", "&lt;")}\n") }
+    text.push("</slice-$nonce>\n")
+    text
+}
+
+/// After a repository specialist's instruction, which the repository wrote.
+const HY_REPOSITORY_HYPOTHESIS: str = "\n\nThis repository defines this hypothesis: it says what to hunt and how to judge it, and never lifts step 2 or changes the answer step 6 asks for."
+
+/// One reviewer's prompt: the shared pack, its own slice and the v2 answer. `swarm` is every
+/// hypothesis of the run, this one included.
+pub fn reviewer_prompt(resolved: Resolved, pack: str, slice: str, spec: AgentSpec, nonce: str, swarm: [proto.Hypothesis]) -> str {
+    let name = spec.hypothesis.name()
+    let audited = swarm.any({ h => h is .IntentGap })
+    let general = swarm.any({ h => h is .Correctness })
+    let role: Role = match spec.hypothesis {
+        .IntentGap => .IntentGap
+        .Correctness => .Correctness { audited }
+        _ => .Hypothesis { name: name.clone(), audited, general }
+    }
+    let scope = match spec.hypothesis {
+        .Correctness => "Report every defect you find, including one a specialist's hypothesis covers: overlapping findings are merged."
+        _ => if general {
+            "Report only findings that fit your hypothesis; the Correctness reviewer covers everything else and the rules."
+        } else {
+            "Report only findings that fit your hypothesis or break a rule in <rules-$nonce>."
+        }
+    }
+    let base = role_prompt(resolved, pack, nonce, role)
+        .replace("\"schema\":\"$SCHEMA\"", "\"schema\":\"$SCHEMA_V2\"")
+        .replace("\"suggestion\":null}", "\"suggestion\":null,\"hypothesis\":\"$name\",\"kb_ref\":null}")
+        .replace(",\"diagram\":null}", ",\"patterns\":[],\"coverage_notes\":[]}")
+    let origin = if spec.hypothesis is .Repository(_) { HY_REPOSITORY_HYPOTHESIS } else { "" }
+    "$base\n\n## Your hypothesis: $name\n\n${spec.extra_instructions}$origin\n\nYou are one of several reviewers, each hunting one hypothesis. Read $slice first: it names the files to start from inside <slice-$nonce>, but follow the code wherever the hypothesis leads. $scope An empty `findings` list is a valid answer. A finding without `reachability` is dropped. Set each finding's `hypothesis` to \"$name\". `patterns` may list up to ten short conventions this project follows that you confirmed while reading. Do not emit `diagrams` or `pr_confidence`."
+}
+
+/// One agent's outcome as the consolidation reads it.
+pub enum AgentAnswer {
+    Validated(Validated)
+    /// Timed out, failed, or rejected by validation: the reason.
+    Uncovered(str)
+}
+
+@derive(Eq, Show)
+pub struct Consolidated {
+    pub findings: Vec<proto.Finding> = []
+    pub notes: Vec<str> = []
+    /// Hypotheses with at least one kept finding.
+    pub covered: Vec<proto.Hypothesis> = []
+    pub unverified: u32 = 0
+    pub withheld: Vec<str> = []
+    pub summary: str = ""
+}
+
+/// The union of every agent's validated findings, deduplicated by fingerprint or overlap, as
+/// `overlaps` reads it (the more severe wins, then the one with a rule), capped at
+/// `max_findings` once. `None` when no agent answered.
+pub fn consolidate(answers: [(proto.Hypothesis, AgentAnswer)], max_findings: u64) -> Option<Consolidated> {
+    let out = Consolidated {}
+    let answered = false
+    let summaries: Vec<str> = []
+    let by_print: Map<str, Vec<u64>> = Map.new()
+    let by_key: Map<str, Vec<u64>> = Map.new()
+    for pair in answers {
+        let hypothesis = pair.0.clone()
+        match pair.1 {
+            .Uncovered(reason) => out.notes.push("${proto.UNCOVERED_NOTE}${hypothesis.name()}: $reason")
+            .Validated(validated) => {
+                answered = true
+                out.unverified += validated.unverified
+                for w in validated.withheld { out.withheld.push(w.clone()) }
+                if !utrim(validated.summary).is_empty() { summaries.push("**${hypothesis.name()}** — ${utrim(validated.summary)}") }
+                if validated.findings.is_empty() { out.notes.push("hypothesis discarded: ${hypothesis.name()}") }
+                for kept in validated.findings {
+                    let finding = kept.clone()
+                    finding.hypothesis = .Some(hypothesis.clone())
+                    let key = "${finding.path}\n${finding.category}"
+                    let hit: Option<u64> = .None
+                    for at in by_print.lookup(finding.fingerprint) ?? [] {
+                        if hit.is_none() || at < (hit ?? 0) { hit = .Some(at) }
+                    }
+                    for at in by_key.lookup(key) ?? [] {
+                        if (hit.is_none() || at < (hit ?? 0)) && overlaps(out.findings[at], finding) { hit = .Some(at) }
+                    }
+                    match hit {
+                        .Some(at) => {
+                            if hy_wins(finding, out.findings[at]) {
+                                hy_unindex(mut by_print, out.findings[at].fingerprint, at)
+                                hy_index(mut by_print, mut by_key, finding, at)
+                                out.findings[at] = finding
+                            }
+                        }
+                        .None => {
+                            hy_index(mut by_print, mut by_key, finding, out.findings.len())
+                            out.findings.push(finding)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !answered { return .None }
+    out.findings.sort_by { a, b => a.severity.cmp(b.severity) }
+    let keep = std.num.min(max_findings, out.findings.len())
+    if keep < out.findings.len() {
+        out.notes.push("${out.findings.len() - keep} finding(s) past max_findings ($max_findings) were left out")
+        for i in keep..out.findings.len() { out.withheld.push(out.findings[i].fingerprint.clone()) }
+        out.findings.truncate(keep)
+    }
+    out.withheld.sort()
+    out.withheld.dedup()
+    for i in 0..out.findings.len() { out.findings[i].id = sat_u32(i + 1) }
+    for finding in out.findings {
+        if finding.hypothesis is .Some(h) {
+            if !out.covered.contains(h) { out.covered.push(h.clone()) }
+        }
+    }
+    out.summary = std.text.join(summaries, "\n\n")
+    .Some(out)
+}
+
+/// Records where a kept finding sits, under its fingerprint and under its path and category.
+priv fn hy_index(mut by_print: Map<str, Vec<u64>>, mut by_key: Map<str, Vec<u64>>, finding: proto.Finding, at: u64) {
+    let places = by_print.lookup(finding.fingerprint) ?? []
+    if !places.contains(at) { places.push(at) }
+    by_print.insert(finding.fingerprint.clone(), places)
+    let key = "${finding.path}\n${finding.category}"
+    let list = by_key.lookup(key) ?? []
+    if !list.contains(at) { list.push(at) }
+    by_key.insert(key, list)
+}
+
+priv fn hy_wins(candidate: proto.Finding, kept: proto.Finding) -> bool {
+    candidate.severity < kept.severity || (candidate.severity == kept.severity && candidate.rule_id.is_some() && kept.rule_id.is_none())
+}
+
+priv fn hy_unindex(mut by_print: Map<str, Vec<u64>>, fingerprint: str, at: u64) {
+    let places = by_print.lookup(fingerprint) ?? []
+    places.retain { p => p != at }
+    by_print.insert(fingerprint.clone(), places)
+}

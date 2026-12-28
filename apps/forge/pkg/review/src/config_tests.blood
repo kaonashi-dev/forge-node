@@ -1,0 +1,148 @@
+namespace review
+
+const CT_SPEC_CONFIG: str = """
+    version = 1
+    language = "es"
+    default_preset = "standard"
+    default_tier = "standard"
+    strictness = "normal"
+    max_findings = 40
+
+    [categories]
+    logic = true
+
+    [context]
+    include = ["CONTEXT.md"]
+
+    [ignore]
+    paths = ["**/*.lock", "**/generated/**", "dist/**", "**/*.snap"]
+
+    [auto]
+    on_agent_finish = false
+    """
+
+test "the spec example config parses and ignores unknown keys" {
+    let (config, notes) = Config.parse(CT_SPEC_CONFIG)
+    assert notes.is_empty()
+    assert config.language == "es"
+    assert config.default_tier == .Some(.Standard)
+    assert config.ignore.len() == 4
+}
+
+test "a bad config value falls back with a note" {
+    let (config, notes) = Config.parse("default_tier = \"ultra\"\nlanguage = \"es\"\n")
+    assert config.default_tier == .None
+    assert config.language == "es"
+    assert notes.len() == 1
+    let (bad, bad_notes) = Config.parse("this is = = not toml")
+    assert bad == Config {}
+    assert bad_notes.len() == 1
+}
+
+const CT_PHASE2_CONFIG: str = """
+    language = "es"
+    default_preset = "security"
+    default_tier = "quick"
+    strictness = "estricto"
+    max_findings = 25
+
+    [categories]
+    logic = true
+    security = true
+    performance = false
+    style = true
+    docs = false
+
+    [context]
+    include = ["CONTEXT.md", "AGENTS.md"]
+    max_bytes = 1000
+
+    [ignore]
+    paths = ["**/*.lock"]
+    """
+
+test "config: the phase two keys parse" {
+    let (config, notes) = Config.parse(CT_PHASE2_CONFIG)
+    assert notes.is_empty()
+    assert config.default_preset == "security"
+    assert config.strictness == .Estricto
+    assert config.max_findings == 25
+    assert config.categories.enabled() == ["logic", "security", "style"]
+    assert config.context.include == ["CONTEXT.md", "AGENTS.md"]
+    assert config.context.max_bytes == 1000
+}
+
+test "config: defaults for the phase two keys" {
+    let config = Config {}
+    assert config.default_preset == "standard"
+    assert config.strictness == .Normal
+    assert config.max_findings == 40
+    assert config.categories.enabled() == ["logic", "security", "performance", "style"]
+    assert config.context.max_bytes == 65536
+}
+
+test "config: each bad new value keeps its default with a note" {
+    let cases = [
+        "default_preset = 3", "strictness = \"brutal\"", "max_findings = \"many\"", "[categories]\nstyle = \"yes\""
+        "[categories]\nnaming = true", "[context]\ninclude = \"CONTEXT.md\"", "[context]\nmax_bytes = \"big\""
+    ]
+    for case in cases {
+        let (config, notes) = Config.parse(case)
+        assert config == Config {}
+        assert notes.len() == 1
+    }
+    let (clamped, notes) = Config.parse("max_findings = 500\n[context]\nmax_bytes = 0")
+    assert clamped.max_findings == 200
+    assert clamped.context.max_bytes == 1
+    assert notes.len() == 2
+    let (one, one_notes) = Config.parse("max_findings = 0")
+    assert one.max_findings == 1
+    assert one_notes.len() == 1
+}
+
+priv fn ct_close(a: f32, b: f32) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "config: min_confidence parses, clamps and falls back" {
+    assert ct_close(Config {}.min_confidence, 0.5)
+    let (config, notes) = Config.parse("min_confidence = 0.7")
+    assert notes.is_empty()
+    assert ct_close(config.min_confidence, 0.7)
+    let (whole, whole_notes) = Config.parse("min_confidence = 1")
+    assert whole_notes.is_empty()
+    assert ct_close(whole.min_confidence, 1.0)
+    let (high, high_notes) = Config.parse("min_confidence = 1.5")
+    assert ct_close(high.min_confidence, 1.0)
+    assert high_notes.len() == 1
+    assert high_notes[0] == "review config: `min_confidence` 1.5 is outside 0..=1; 1 used"
+    let (low, low_notes) = Config.parse("min_confidence = -2")
+    assert ct_close(low.min_confidence, 0.0)
+    assert low_notes.len() == 1
+    for case in ["min_confidence = \"high\"", "min_confidence = nan"] {
+        let (bad, bad_notes) = Config.parse(case)
+        assert bad == Config {}
+        assert bad_notes.len() == 1
+    }
+    let r = resolve(Config.parse("min_confidence = 0.9").0, [], builtins(), .None, .None, .None)?
+    assert ct_close(r.min_confidence, 0.9)
+}
+
+test "config: project docs default on and can be turned off" {
+    assert Config {}.context.project_docs
+    let (config, notes) = Config.parse("[context]\nproject_docs = false")
+    assert notes.is_empty()
+    assert !config.context.project_docs
+    let (bad, bad_notes) = Config.parse("[context]\nproject_docs = \"no\"")
+    assert bad == Config {}
+    assert bad_notes.len() == 1
+}
+
+test "english is the default language and a repository can change it" {
+    assert Config {}.language == "en"
+    let (config, notes) = Config.parse("language = \"es\"\n")
+    assert notes.is_empty()
+    let r = resolve(config, [], builtins(), .None, .None, .None)?
+    let text = prompt(r, "/p", FX_NONCE)
+    assert text.contains("in the language `es`.")
+    // `ou_raw_finding` drops a translated severity; validation files an unknown category as logic.
+    assert text.contains("the values of `severity`, `category`, `side` and `reachability.kind`, and `evidence` stay exactly as specified")
+}

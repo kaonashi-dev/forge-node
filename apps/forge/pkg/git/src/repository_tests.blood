@@ -127,7 +127,7 @@ test "branches, refs newest first, and the merge base" {
         let dated = proc.run(proc.Spec {
             program: "git"
             args: ["-C", p.clone(), "commit", "-qm", "later"]
-            env: .Overlay([("GIT_COMMITTER_DATE", "@4000000000 +0000")])
+            env: proc.overlay([("GIT_COMMITTER_DATE", "@4000000000 +0000")])
             timeout_ms: 10_000
         })?
         assert dated.success()
@@ -228,5 +228,19 @@ test "a directory is listed at a commit and its changes since are named" {
         assert tree_entries(p, base, ".forge/review")?.len() == 2
         let refused: Result<Vec<(str, u64)>, Error> = try tree_entries(p, "-x", ".forge/review")
         assert refused.is_err()
+    }
+}
+
+test "is_git_repo answers for a working tree and not for a plain directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert !is_git_repo(root)
+        assert run_git(root, ["init", "-q"])?.status == 0
+        assert is_git_repo(root)
+        let failed = run_git(root, ["rev-parse", "--verify", "no-such-ref"])?
+        assert failed.status == 128
+        assert failed.stderr.contains("fatal")
     }
 }

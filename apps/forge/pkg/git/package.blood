@@ -4,6 +4,6 @@ Package {
     test_caps: [.Process, .Env, .Clock, .Fs]
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../proto" } }
-        Dep { name: "forge_proc", source: .Path { path: "../proc" }, caps: [.Process, .Env, .Clock] }
+        Dep { name: "forge_proc", source: .Path { path: "../proc" }, caps: [.Process, .Env, .Clock, .Fs] }
     ]
 }

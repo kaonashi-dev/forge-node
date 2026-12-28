@@ -1,5 +1,5 @@
 Package {
     name: "forge_proc"
-    caps: [.Process, .Env, .Clock]
+    caps: [.Process, .Env, .Clock, .Fs]
     test_caps: [.Process, .Env, .Clock, .Fs]
 }

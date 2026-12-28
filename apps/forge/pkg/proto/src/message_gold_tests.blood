@@ -427,6 +427,21 @@ test "an unknown integration decodes as Unrecognized" {
         """)?
 }
 
+// The daemon refuses it too: msgpack: invalid type: string "0190a1b2-…", expected a 16 byte array
+test "an id sent as text is refused" {
+    assert refused<Request>("""
+        81ac436c6f736553657373696f6e81aa73657373696f6e5f6964d92430313930613162322d633364342d376535662d38
+        6139622d306331643265336634613563
+        """)
+}
+
+test "an id sent as an array of 16 bytes reads as the id" {
+    check_reencode<Request>("""
+        81ac436c6f736553657373696f6e81aa73657373696f6e5f6964dc001001cc90cca1ccb2ccc3ccd47e5fcc8acc9b0c1d
+        2e3f4a5c
+        """, "81ac436c6f736553657373696f6e81aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
 // The daemon refuses it too: msgpack: wrong msgpack marker FixMap(1)
 test "an unknown integration with fields is refused" {
     assert refused<Request>("""

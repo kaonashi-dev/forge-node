@@ -287,19 +287,8 @@ priv fn orch_as_text(d: msgpack.Doc, n: msgpack.Node, name: view str) -> str fai
     fail orch_refuse("invalid type: expected a string for `$name`")
 }
 
-/// A Uuid: 16 raw bytes as written, or its text form, which the Uuid visitor also takes.
 priv fn orch_as_id(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Id fails { WireError } {
-    match d.kind(n) {
-        .Bin => if d.as_bin(n) is .Some(raw) {
-            if raw.len() == 16 { return Id.from_bytes(raw) }
-        }
-        .Str => if d.as_str(n) is .Some(text) {
-            let id = Id.parse(text)
-            if !id.is_none() || text == "00000000-0000-0000-0000-000000000000" { return id }
-        }
-        _ => {}
-    }
-    fail orch_refuse("invalid type: expected a UUID for `$name`")
+    take<Id>(d, n) catch { WireError { .. } => fail orch_refuse("invalid type: expected a UUID for `$name`") }
 }
 
 priv fn orch_as_ts(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Timestamp fails { WireError } {

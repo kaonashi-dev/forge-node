@@ -1,0 +1,185 @@
+namespace review
+
+/// One `.forge/review/rules/*.md` file.
+@derive(Eq, Show)
+pub struct Rule {
+    pub id: str
+    pub title: str
+    /// The most severe level a finding under this rule may carry.
+    pub severity: proto.Severity
+    pub category: str
+    pub scope: Vec<str>
+    pub enabled: bool
+    pub body: str
+}
+
+/// Whether a repository-relative path falls under the rule's scope.
+pub fn Rule.matches(r: Rule, path: str) -> bool {
+    for g in compile_globs(r.scope) {
+        if g.matches(path) { return true }
+    }
+    false
+}
+
+/// The rules among `rules` whose scope matches at least one of `paths`.
+pub fn in_scope(rules: [Rule], paths: [str]) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for rule in rules {
+        let patterns = compile_globs(rule.scope)
+        let hit = false
+        for path in paths {
+            for pattern in patterns {
+                if pattern.matches(path) { hit = true }
+            }
+            if hit { break }
+        }
+        if hit { out.push(rule.clone()) }
+    }
+    out
+}
+
+/// `(file name, text)` pairs, sorted by name, to the valid rules and one
+/// `"<file name>: <problem>"` error per skipped file. A duplicate id keeps the first file.
+pub fn parse_rules(files: [(str, str)]) -> (Vec<Rule>, Vec<str>) {
+    let rules: Vec<Rule> = []
+    let errors: Vec<str> = []
+    for file in files {
+        let rule = rl_parse_rule(file.1) catch {
+            Problem { text } => {
+                errors.push("${file.0}: $text")
+                continue
+            }
+        }
+        let duplicate = false
+        for other in rules {
+            if other.id == rule.id { duplicate = true }
+        }
+        if duplicate {
+            errors.push("${file.0}: duplicate rule id `${rule.id}`")
+        } else {
+            rules.push(rule)
+        }
+    }
+    (rules, errors)
+}
+
+/// Why a file or a value was refused, in the words its error carries.
+pub struct Problem {
+    pub text: str
+}
+
+pub fn problem(text: str) -> Problem { Problem { text: text.clone() } }
+
+/// The documented frontmatter subset: `key: value` lines between two `---` lines, a value
+/// being a JSON string array, a boolean or a (quoted) string.
+pub struct Frontmatter {
+    priv fields: Vec<(str, str)>
+    pub body: str
+}
+
+pub fn Frontmatter.parse(text: str) -> Frontmatter fails { Problem } {
+    let lines = text.lines()
+    if lines.is_empty() || lines[0] != "---" { fail problem("no frontmatter: the first line must be `---`") }
+    let fields: Vec<(str, str)> = []
+    let closed = false
+    let at: u64 = 1
+    while at < lines.len() {
+        let raw = lines[at].clone()
+        at += 1
+        if raw == "---" {
+            closed = true
+            break
+        }
+        let line = utrim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some((key, value)) = split_once(line, ":") else {
+            fail problem("frontmatter line `$line` is not `key: value`")
+        }
+        fields.push((utrim(key), utrim(value)))
+    }
+    if !closed { fail problem("the frontmatter is not closed by a `---` line") }
+    let rest: Vec<str> = []
+    for i in at..lines.len() { rest.push(lines[i].clone()) }
+    Frontmatter { fields, body: utrim(std.text.join(rest, "\n")) }
+}
+
+pub fn Frontmatter.get(f: Frontmatter, key: str) -> Option<str> {
+    let i = f.fields.len()
+    while i > 0 {
+        i -= 1
+        if f.fields[i].0 == key { return .Some(f.fields[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn Frontmatter.string(f: Frontmatter, key: str) -> str fails { Problem } {
+    let value = rl_unquote(f.get(key) ?? "")
+    if value.is_empty() { fail problem("`$key` is missing or empty") }
+    value
+}
+
+/// `None` when the key is absent.
+pub fn Frontmatter.list(f: Frontmatter, key: str) -> Option<Vec<str>> fails { Problem } {
+    let .Some(value) = f.get(key) else { return .None }
+    if value.starts_with("[") {
+        if json_strings(value) is .Some(items) { return .Some(items) }
+    }
+    fail problem("`$key` must be a JSON list of strings")
+}
+
+pub fn Frontmatter.flag(f: Frontmatter, key: str, absent: bool) -> bool fails { Problem } {
+    match f.get(key) {
+        .None => absent
+        .Some(v) if v == "true" => true
+        .Some(v) if v == "false" => false
+        .Some(other) => fail problem("`$key` `$other` must be true or false")
+    }
+}
+
+priv fn rl_kebab(id: str) -> bool {
+    for part in id.split("-") {
+        if part.is_empty() { return false }
+        if !all_bytes(part, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) }) { return false }
+    }
+    true
+}
+
+priv fn rl_parse_rule(text: str) -> Rule fails { Problem } {
+    let front = Frontmatter.parse(text)?
+    let id = front.string("id")?
+    if !rl_kebab(id) { fail problem("`id` `$id` is not kebab-case") }
+    let title = front.string("title")?
+    let severity_name = front.string("severity")?
+    let severity: proto.Severity = match severity_name {
+        "P0" => .P0
+        "P1" => .P1
+        "P2" => .P2
+        "Nit" => .Nit
+        other => fail problem("`severity` `$other` must be P0, P1, P2 or Nit")
+    }
+    let category = front.string("category")?
+    let scope = match front.get("scope") {
+        .Some(value) if value.starts_with("[") => {
+            match json_strings(value) {
+                .Some(items) => items
+                .None => fail problem("`scope` must be a JSON list of strings")
+            }
+        }
+        _ => fail problem("`scope` must be a list of globs")
+    }
+    if scope.is_empty() { fail problem("`scope` is empty") }
+    for g in scope {
+        if g.is_empty() || !glob_valid(g) { fail problem("`scope` entry `$g` is not a valid glob") }
+    }
+    let enabled = front.flag("enabled", true)?
+    Rule { id, title, severity, category, scope, enabled, body: front.body.clone() }
+}
+
+priv fn rl_unquote(value: str) -> str {
+    for quote in ["\"", "'"] {
+        if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+            return value[1..value.len() - 1].clone()
+        }
+    }
+    value.clone()
+}
