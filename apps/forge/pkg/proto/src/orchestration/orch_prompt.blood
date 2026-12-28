@@ -1,0 +1,269 @@
+namespace proto
+
+// Launch prompts and the `context` digest. The fixed contract stays short; everything else is
+// truncated and marked, and the worker is pointed at `context` for the rest.
+
+const PROMPT_CLI_CONTRACT: str = """
+    ## Contract — Forge reads these commands, not your terminal
+    - Commit your work on this branch. Do not push, open pull requests, or create worktrees.
+    - Decisions on scope, ownership or architecture go to the controller:
+      forgectl ask --wait "<question>"
+    - Record a decision or claim others must see:
+      forgectl state set <key> '<json>' --if-version <n>
+    - If you see "Forge: N new message(s)", run: forgectl inbox
+    - When awaiting mail, use forgectl inbox --wait. Acknowledge handled IDs with --ack. Never ping peers or poll with sleep.
+    - When finished or unable to finish, run exactly once, then stop and wait:
+      forgectl report --done|--failed|--blocked --summary "<what changed; how verified; what is left>"
+    - Full contract: forgectl guide worker
+
+    """
+
+const PROMPT_MCP_CONTRACT: str = """
+    ## Contract — Forge reads its MCP tools, not your terminal
+    Your Forge tools are the `forge` MCP server's.
+    - Commit your work on this branch. Do not push, open pull requests, or create worktrees.
+    - Decisions on scope, ownership or architecture go to the controller: `ask` with `wait: true`.
+    - Record a decision or claim others must see: `state_set` (key, JSON value, if_version).
+    - If you see "Forge: N new message(s)", call `inbox`.
+    - When awaiting mail, use `inbox` with `wait: true` and `ack` for handled IDs. Never ping peers or poll with sleep.
+    - When finished or unable to finish, call `report` exactly once (outcome done, failed or blocked; summary: what changed; how verified; what is left), then stop and wait.
+    - Full contract: `guide` with topic worker. Without the forge tools, run: forgectl guide worker
+
+    """
+
+const PROMPT_MCP_LOOP: str = "\nLoop with the forge MCP tools: task_add → task_start → run_wait for attention,reported,question → act. Never poll with sleep.\nFull contract: `guide` with topic controller. Without the forge tools, run: forgectl guide controller\n"
+
+const PROMPT_CLI_LOOP: str = "\nLoop: task add → task start → run wait --for attention,reported,question → act. Never poll with sleep.\nFull contract: forgectl guide controller\n"
+
+priv fn ToolSurface.worker_contract(s: ToolSurface) -> str {
+    match s { .Mcp => PROMPT_MCP_CONTRACT, .Cli => PROMPT_CLI_CONTRACT }
+}
+
+priv fn ToolSurface.report_show(s: ToolSurface, task_id: Id) -> str {
+    match s {
+        .Mcp => "report_show task ${task_id.text()}"
+        .Cli => "forgectl report show ${task_id.text()}"
+    }
+}
+
+priv fn ToolSurface.controller_loop(s: ToolSurface) -> str {
+    match s { .Mcp => PROMPT_MCP_LOOP, .Cli => PROMPT_CLI_LOOP }
+}
+
+/// Inputs already clamped by the caller, except the whole prompt, which `compose_worker_prompt`
+/// fits to `ORCHESTRATION_MAX_PROMPT_BYTES`.
+@derive(Eq, Show)
+pub struct WorkerPromptInput {
+    pub run_id: Id
+    pub task_id: Id
+    pub attempt_n: u32
+    pub title: str
+    pub objective: str
+    pub spec: str
+    pub acceptance: str
+    pub brief: str
+    pub brief_version: u64
+    pub workspace_path: str
+    pub branch: str
+    pub base_short: str
+    pub dependencies: Vec<DependencySummary>
+    pub feedback: Option<str>
+    pub previous_report: Option<str>
+    pub surface: ToolSurface
+}
+
+@derive(Eq, Show)
+pub struct DependencySummary {
+    pub task_id: Id
+    pub title: str
+    pub summary: str
+}
+
+@derive(Eq, Show)
+pub struct ControllerPromptInput {
+    pub run_id: Id
+    pub objective: str
+    pub brief: str
+    pub brief_version: u64
+    pub base: str
+    pub tasks: Vec<TaskLine>
+    pub reports: Vec<ReportLine>
+    pub questions: Vec<(str, str)>
+    pub board_keys: Vec<str>
+    pub resume: bool
+    pub surface: ToolSurface
+}
+
+@derive(Eq, Show)
+pub struct TaskLine {
+    pub task_id: Id
+    pub title: str
+    pub status: str
+    pub spec: str
+    pub acceptance: str
+}
+
+@derive(Eq, Show)
+pub struct ReportLine {
+    pub task_id: Id
+    pub title: str
+    pub outcome: str
+    pub summary: str
+}
+
+@derive(Eq, Show)
+pub struct ContextDigestInput {
+    pub objective: str
+    pub brief: str
+    pub brief_version: u64
+    pub spec: str
+    pub acceptance: str
+    pub dependencies: Vec<DependencySummary>
+    pub board: Vec<(str, Option<str>)>
+    pub unread: u64
+}
+
+priv fn prompt_brief(brief: str) -> str { if brief.is_empty() { "(none)" } else { brief.clone() } }
+
+/// Worker launch prompt. Sections that do not fit are marked `[truncated]`.
+pub fn compose_worker_prompt(input: WorkerPromptInput) -> str {
+    let body: str = "Forge task from your controller. Carry it out in this checkout.\n\n"
+    prompt_section(mut body, "Identity", "Task: ${input.title} (run ${input.run_id.text()}, task ${input.task_id.text()}, attempt ${input.attempt_n})\nObjective of the run: ${input.objective}\nWorkspace: ${input.workspace_path} on branch ${input.branch}, branched from ${input.base_short}.")
+    prompt_section(mut body, "Task", input.spec)
+    prompt_section(mut body, "Acceptance", input.acceptance)
+    let deps: str = ""
+    if input.dependencies.is_empty() {
+        deps.push("(none)")
+    } else {
+        for dep in input.dependencies {
+            deps.push("- ${dep.title}: ${dep.summary} (full: ${input.surface.report_show(dep.task_id)})\n")
+        }
+    }
+    prompt_section(mut body, "Inputs from finished tasks", orch_trim_end(deps))
+    prompt_section(mut body, "Run brief (v${input.brief_version})", prompt_brief(input.brief))
+    if input.previous_report is .Some(previous) { prompt_section(mut body, "Previous report", previous) }
+    if input.feedback is .Some(feedback) { prompt_section(mut body, "Feedback on the previous attempt", feedback) }
+    body.push(input.surface.worker_contract())
+    prompt_fit(body, ORCHESTRATION_MAX_PROMPT_BYTES)
+}
+
+/// Controller launch prompt, also used when `run resume` seeds a new session.
+pub fn compose_controller_prompt(input: ControllerPromptInput) -> str {
+    let body: str = if input.resume {
+        "You are resuming an interrupted Forge run. The ledger is the memory. Workers were not revived.\n\n"
+    } else {
+        "You are the controller of a Forge run. You decide; the daemon only keeps the ledger and the rails.\n\n"
+    }
+    prompt_section(mut body, "Objective", "Run ${input.run_id.text()}\nBase: ${input.base}\n\n${input.objective}")
+    let tasks: str = ""
+    if input.tasks.is_empty() { tasks.push("(none yet — add the first task)") }
+    for task in input.tasks {
+        tasks.push("- ${task.task_id.text()} [${task.status}] ${task.title}\n  spec: ${task.spec}\n  acceptance: ${task.acceptance}\n")
+    }
+    prompt_section(mut body, "Tasks", orch_trim_end(tasks))
+    let reports: str = ""
+    if input.reports.is_empty() { reports.push("(none)") }
+    for report in input.reports {
+        reports.push("- ${report.title} (${report.outcome}) ${report.task_id.text()}: ${report.summary}\n")
+    }
+    prompt_section(mut body, "Accepted dependency summaries", orch_trim_end(reports))
+    prompt_section(mut body, "Run brief (v${input.brief_version})", prompt_brief(input.brief))
+    let questions: str = ""
+    if input.questions.is_empty() { questions.push("(none)") }
+    for question in input.questions { questions.push("- ${question.0}: ${question.1}\n") }
+    prompt_section(mut body, "Unanswered questions", orch_trim_end(questions))
+    let keys: str = if input.board_keys.is_empty() { "(none)" } else { std.text.join(input.board_keys, "\n") }
+    prompt_section(mut body, "Board keys", keys)
+    body.push(input.surface.controller_loop())
+    prompt_fit(body, ORCHESTRATION_MAX_PROMPT_BYTES)
+}
+
+/// What `context` returns: the current brief and newly accepted dependencies.
+pub fn compose_context_digest(input: ContextDigestInput) -> str {
+    let body: str = ""
+    prompt_section(mut body, "Objective", input.objective)
+    prompt_section(mut body, "Run brief (v${input.brief_version})", prompt_brief(input.brief))
+    prompt_section(mut body, "Task", input.spec)
+    prompt_section(mut body, "Acceptance", input.acceptance)
+    let deps: str = ""
+    if input.dependencies.is_empty() { deps.push("(none)") }
+    for dep in input.dependencies { deps.push("- ${dep.title}: ${dep.summary}\n") }
+    prompt_section(mut body, "Accepted dependency summaries", orch_trim_end(deps))
+    let board: str = ""
+    if input.board.is_empty() { board.push("(none)") }
+    for entry in input.board {
+        match entry.1 {
+            .Some(value) => board.push("${entry.0}=$value\n")
+            .None => board.push("${entry.0}\n")
+        }
+    }
+    prompt_section(mut body, "Board", orch_trim_end(board))
+    body.push("\nUnread messages: ${input.unread}\n")
+    prompt_fit(body, MAX_CONTEXT_DIGEST_BYTES)
+}
+
+/// Accepted reports of `after`, in dependency order. Missing reports are skipped.
+pub fn accepted_dependency_summaries(after: Vec<Id>, tasks: Vec<Task>, attempts: Vec<Attempt>) -> Vec<DependencySummary> {
+    let out: Vec<DependencySummary> = []
+    for id in after {
+        let found: Option<u64> = .None
+        for i in 0..tasks.len() {
+            if tasks[i].id == id {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = found else { continue }
+        let task = tasks[at]
+        if !(task.status == .Accepted || task.status == .Integrated) { continue }
+        let summary: Option<str> = .None
+        let i: u64 = attempts.len()
+        while i > 0 {
+            i -= 1
+            let attempt = attempts[i]
+            if attempt.task_id != id { continue }
+            if attempt.report is .Some(report) {
+                summary = .Some(report.summary.clone())
+                break
+            }
+        }
+        let .Some(text) = summary else { continue }
+        out.push(DependencySummary { task_id: task.id, title: task.title.clone(), summary: text })
+    }
+    out
+}
+
+/// The task's attempt with the highest `n`; the last of equals, as `max_by_key` keeps it.
+pub fn attempt_id_of(attempts: Vec<Attempt>, task: Id) -> Option<Id> {
+    let best: Option<(u32, Id)> = .None
+    for attempt in attempts {
+        if attempt.task_id != task { continue }
+        let better = match best {
+            .None => true
+            .Some(b) => attempt.n >= b.0
+        }
+        if better { best = .Some((attempt.n, attempt.id)) }
+    }
+    match best {
+        .Some(b) => .Some(b.1)
+        .None => .None
+    }
+}
+
+priv fn prompt_section(mut out: str, title: str, body: str) {
+    out.push("## ")
+    out.push(title)
+    out.push("\n")
+    out.push(body)
+    if !body.ends_with("\n") { out.push("\n") }
+    out.push("\n")
+}
+
+priv fn prompt_fit(body: str, max_bytes: u64) -> str {
+    let (text, truncated) = clamp_text(body, max_bytes)
+    if truncated && !text.contains("forgectl context") && max_bytes > 80 {
+        let (again, _) = clamp_text("$text\n[truncated] Full text: forgectl context\n", max_bytes)
+        return again
+    }
+    text
+}

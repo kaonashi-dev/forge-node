@@ -411,7 +411,7 @@ pub enum ParsedAddress {
 /// Parse `controller`, `task:<id>`, `session:<id>` or `run:<id>`. Ids may be a unique prefix of
 /// at least `MIN_ID_PREFIX` characters; `resolve_prefix` finishes that against the ledger.
 pub fn parse_address(raw: str) -> Result<ParsedAddress, AddressError> {
-    let text: str = raw.trim()
+    let text: str = orch_trim(raw)
     if text.is_empty() { return .Err(.Empty) }
     if text == "controller" { return .Ok(.Controller) }
     let colon: Result<u64, NotFound> = try text.find(":")
@@ -445,7 +445,7 @@ pub fn PrefixError.message(e: PrefixError) -> str {
 /// Git-style unique prefix, minimum `MIN_ID_PREFIX` characters, over the candidates' text forms;
 /// the answer is the index of the one it names.
 pub fn resolve_prefix(candidates: Vec<str>, raw: str) -> Result<u64, PrefixError> {
-    let raw = raw.trim()
+    let raw = orch_trim(raw)
     if raw.len() < MIN_ID_PREFIX { return .Err(.TooShort) }
     let found: Option<u64> = .None
     for i in 0..candidates.len() {
@@ -557,7 +557,7 @@ pub struct WaitParseError {}
 pub fn parse_wait_kinds(raw: str) -> Result<Vec<WaitKind>, WaitParseError> {
     let kinds: Vec<WaitKind> = []
     for part in raw.split(",") {
-        let part = part.trim()
+        let part = orch_trim(part)
         if part.is_empty() { continue }
         kinds.push(match part {
             "attention" => .Attention
@@ -628,3 +628,34 @@ pub fn limits_or_default(move limits: Option<OrchestrationLimits>) -> Orchestrat
         .None => OrchestrationLimits {}
     }
 }
+
+/// Where `str::trim_start` would begin: past the leading Unicode whitespace.
+priv fn orch_trim_from(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !spec_is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// Where `str::trim_end` would stop: before the trailing Unicode whitespace.
+priv fn orch_trim_to(s: str, from: u64) -> u64 {
+    let end = s.len()
+    while end > from {
+        let p = end - 1
+        while p > from && !s.is_char_boundary(p) { p -= 1 }
+        if !spec_is_whitespace(std.text.decode_char(s, p).c) { break }
+        end = p
+    }
+    end
+}
+
+/// `str::trim`, which drops Unicode whitespace where `std.text.trim` drops ASCII only.
+priv fn orch_trim(s: str) -> str {
+    let from = orch_trim_from(s)
+    s[from..orch_trim_to(s, from)].clone()
+}
+
+priv fn orch_trim_end(s: str) -> str { s[..orch_trim_to(s, 0)].clone() }
