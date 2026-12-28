@@ -362,3 +362,22 @@ pub fn Core.kill_targets(core: Core, only: Option<Vec<proto.Id>>) -> Vec<(i32, i
     }
     out
 }
+
+/// A shell child under `parent`, in the parent's workspace or a named one. Agent children and a
+/// new managed worktree need subsystems this build does not carry.
+pub fn Core.create_child(mut core: Core, reply: Reply, kind: proto.ClientKind, parent: proto.Id, child: proto.SessionKind, role: proto.SessionRole, policy: proto.ChildWorkspacePolicy) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(p) = core.sessions.get_view(parent) else { return .Now(.Err(proto.ProtocolError.not_found("parent session"))) }
+    let parent_workspace = p.workspace_id
+    let workspace_id = match policy {
+        .SameWorkspace => parent_workspace
+        .ExistingWorkspace(ws) => {
+            if !core.workspaces.contains(ws) { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+            ws
+        }
+        .NewManagedWorktree { .. } => return .Now(.Err(not_available("CreateChildSession in a new managed worktree")))
+    }
+    match child {
+        .Shell => core.create_shell(reply, kind, proto.Request.CreateShellSession { workspace_id, parent: .Some(parent), role: role.clone() })
+        _ => .Now(.Err(not_available("CreateChildSession of a ${child.name()} session")))
+    }
+}

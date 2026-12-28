@@ -65,6 +65,7 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .ListWorkspaces { project_id } => .Now(core.list_workspaces(project_id))
         .RefreshWorkspaceStatus { workspace_id } => core.refresh_workspace_status(reply, workspace_id)
         .CreateShellSession { workspace_id, parent, role, title } => core.create_shell(reply, kind, proto.Request.CreateShellSession { workspace_id, parent, role, title })
+        .CreateChildSession { parent_session_id, kind: child_kind, role, workspace_policy, .. } => core.create_child(reply, kind, parent_session_id, child_kind, role, workspace_policy)
         .KillSession { session_id } => .Now(core.kill_session(session_id))
         .CloseSession { session_id } => .Now(core.close_session(session_id))
         .RestartSession { session_id } => core.restart_session(reply, kind, proto.Request.RestartSession { session_id })
