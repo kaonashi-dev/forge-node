@@ -16,7 +16,6 @@ domain.workspace = true
 protocol.workspace = true
 editor-control.workspace = true
 terminal-core.workspace = true
-terminal-input.workspace = true
 agents.workspace = true
 review.workspace = true
 codebase-graph.workspace = true

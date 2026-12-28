@@ -63,7 +63,7 @@ pub fn format_delivery(
 #[must_use]
 pub fn encode_context_paste(body: &str, source_label: &str, modes: &TermModes) -> Vec<u8> {
     let mut bytes = format!("Forge context from {source_label}: ").into_bytes();
-    bytes.extend(terminal_input::paste(body, modes));
+    bytes.extend(terminal_core::input::paste(body, modes));
     bytes
 }
 

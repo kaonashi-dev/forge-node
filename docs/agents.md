@@ -363,10 +363,7 @@ long each has waited (`App.waiting` and `App.draw_needs_you` in
 (`crates/agents/src/attention.rs`). Assets live under
 `~/.forge-node/agent-plugins/` (or `$FORGE_HOME/agent-plugins/`; idempotent, content-hashed).
 
-The bell is a *question*, not a notification: `client::Store` keeps it for
-every terminal (`Store::wants_attention`) and spends it only when the user
-types into that terminal (`Store::answer_attention`). The GUI does not read
-bells; its attention mark is the `waiting` activity above. See [terminal.md](./terminal.md#the-pty-loop-daemonsrcterminalrs).
+The GUI does not read bells (`TerminalBell`); its attention mark is the `waiting` activity above. See [terminal.md](./terminal.md#the-pty-loop-daemonsrcterminalrs).
 
 | Provider | Injection | Signal |
 |----------|-----------|--------|
