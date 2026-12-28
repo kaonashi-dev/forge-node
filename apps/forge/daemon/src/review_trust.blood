@@ -1,0 +1,19 @@
+namespace daemon
+
+pub fn Core.trust_packs(mut core: Core, reply: Reply, kind: proto.ClientKind, workspace: proto.Id, move provider: str, profile_id: Option<proto.Id>) -> Answer needs { std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request: .TrustReviewPacks { workspace_id: workspace, provider_id: provider, profile_id } })
+        return .Later
+    }
+    let descriptor = core.agents.registry.descriptor(provider)
+    let interactive = match descriptor { .Some(d) => match d.structured_review { .Some(style) => !style.prints_answer(), .None => false }, .None => false }
+    if !interactive { return .Now(.Err(proto.ProtocolError.invalid_request("$provider does not use interactive review pack trust"))) }
+    let dir = std.path.join(core.paths.home, "review-packs")
+    let launch = AgentLaunch { workspace_id: workspace, provider_id: provider, profile_id, cwd: .Some(dir.clone()), title: .Some("Trust Forge Review packs") }
+    core.queue_review(Job.TrustPacks { reply, dir, launch })
+}
+
+pub fn Core.launch_trust(mut core: Core, reply: Reply, move launch: AgentLaunch, move error: Option<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if move error is .Some(why) { return core.respond(reply, .Err(proto.ProtocolError.new(.IoError, why)), true) }
+    if core.launch_agent(.Some(reply), move launch) is .Err(e) { core.respond(reply, .Err(e), true) }
+}

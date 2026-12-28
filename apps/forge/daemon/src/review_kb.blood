@@ -1,0 +1,87 @@
+namespace daemon
+
+pub fn review_time() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+pub fn active_suppressions(mut db: store.Conn, project: proto.Id, now: i64) -> Vec<proto.ReviewSuppression> needs { std.sys.Fs } fails { store.Error } {
+    let feedback: Vec<review.Feedback> = []
+    for row in move db.review_feedback(project)? {
+        let signal: review.Signal = match row.signal {
+            .Reaction(r) => .Reaction(r)
+            .Decision(d) => .Decision(d)
+        }
+        feedback.push(review.Feedback {
+            fingerprint: row.fingerprint, rule_id: row.rule_id, category: row.category, severity: row.severity
+            signal, created_at: row.created_at, counted: row.counted
+        })
+    }
+    review.suppressions(feedback, now)
+}
+
+pub fn kb_files(mut db: store.Conn, project: proto.Id, now: i64) -> Vec<proto.KbFile> needs { std.sys.Fs } fails { store.Error } {
+    let brief: Option<proto.KbFile> = .None
+    let architecture: Option<proto.KbFile> = .None
+    let patterns: Vec<str> = []
+    let source = "daemon"
+    let latest: Option<i64> = .None
+    for row in move db.kb_entries(project.text(), now)? {
+        if row.file == review.PATTERNS {
+            patterns.push(row.content)
+            if row.source == store.KB_USER { source = store.KB_USER }
+            latest = .Some(std.num.max(latest ?? row.created_at, row.created_at))
+            continue
+        }
+        let file = proto.KbFile { file: row.file, content: row.content, source: row.source, updated_at: proto.Timestamp.from_unix_secs(row.created_at) }
+        if file.file == review.CONTEXT { brief = .Some(file) }
+        else if file.file == review.ARCHITECTURE && (architecture.is_none() || file.source == store.KB_USER) { architecture = .Some(file) }
+    }
+    let files: Vec<proto.KbFile> = []
+    if move brief is .Some(f) { files.push(f) }
+    if move architecture is .Some(f) { files.push(f) }
+    let updated_at: Option<proto.Timestamp> = match latest { .Some(at) => proto.Timestamp.from_unix_secs(at), .None => .None }
+    files.push(proto.KbFile { file: review.PATTERNS, content: review.patterns_json(patterns), source, updated_at })
+    let rules = review.learned_rules(active_suppressions(mut db, project, now)?)
+    files.push(proto.KbFile { file: review.LEARNED_RULES, content: rules, source: "derived" })
+    let dismissed: Vec<review.FalsePositive> = []
+    for row in move db.false_positives(project)? {
+        dismissed.push(review.FalsePositive { fingerprint: row.fingerprint, path: row.path, rule_id: row.rule_id, severity: row.severity })
+    }
+    files.push(proto.KbFile { file: review.FALSE_POSITIVES, content: review.false_positives(dismissed), source: "derived" })
+    files
+}
+
+pub fn Core.get_kb(mut core: Core, workspace: proto.Id, export: bool) -> proto.Response needs { std.sys.Clock, std.sys.Fs } fails { proto.ProtocolError } {
+    let project = core.review_project(workspace)?
+    let files = kb_files(mut core.reviews, project, review_time()) catch { e => fail db_err(e) }
+    if export { .KbExport(review.export(files)) } else { .Kb(files) }
+}
+
+pub fn Core.update_kb(mut core: Core, workspace: proto.Id, file: str, content: str) -> proto.Response needs { std.sys.Clock, std.sys.Fs } fails { proto.ProtocolError } {
+    let project = core.review_project(workspace)?
+    write_kb(mut core.reviews, project, core.redactor, file, content, review_time())?
+    .Ack
+}
+
+pub fn write_kb(mut db: store.Conn, project: proto.Id, redactor: review.Redactor, file: str, content: str, now: i64) needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let key = project.text()
+    let entries = db.kb_entries(key, now) catch { e => fail db_err(e) }
+    let others: u64 = 0
+    for entry in entries { if entry.file != file || (entry.source != store.KB_USER && file != review.PATTERNS) { others += entry.content.len() } }
+    review.check_write(file, content, others) catch { e => fail proto.ProtocolError.invalid_request(e.text) }
+    if file == review.PATTERNS {
+        let patterns = review.parse_patterns(content) catch { e => fail proto.ProtocolError.invalid_request(e.text) }
+        for item in mut patterns { item = redactor.redact(item).0 }
+        review.check_write(file, review.patterns_json(patterns), others) catch { e => fail proto.ProtocolError.invalid_request(e.text) }
+        db.replace_kb_items(key, file, patterns, store.KB_USER, now) catch { e => fail db_err(e) }
+    } else {
+        let text = redactor.redact(content).0
+        review.check_write(file, text, others) catch { e => fail proto.ProtocolError.invalid_request(e.text) }
+        db.set_kb_entry(key, file, text, store.KB_USER, now) catch { e => fail db_err(e) }
+    }
+}
+
+pub fn Core.clear_kb(mut core: Core, workspace: proto.Id, file: str) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let project = core.review_project(workspace)?
+    if !review.contains_str(review.STORED, file) { fail proto.ProtocolError.invalid_request("$file is not a stored knowledge-base file") }
+    let _ = core.reviews.clear_kb_entry(project.text(), file) catch { e => fail db_err(e) }
+    .Ack
+}

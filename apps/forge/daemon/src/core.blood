@@ -170,6 +170,12 @@ pub linear struct Core {
     pub handoffs: Map<proto.Id, proto.ContextEnvelope> = Map.new()
     pub spec: SpecRunsState = SpecRunsState {}
     pub ledger: Ledger = Ledger {}
+    pub reviews: store.Conn
+    pub redactor: review.Redactor = review.Redactor.new()
+    pub sandboxes: Set<proto.Id> = Set.new()
+    pub running_reviews: Vec<RunningReview> = Vec.new_linear()
+    pub waiting_reviews: Map<proto.Id, ReviewWait> = Map.new()
+    pub fix_loops: Map<proto.Id, FixLoop> = Map.new()
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

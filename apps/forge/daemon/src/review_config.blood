@@ -1,0 +1,151 @@
+namespace daemon
+
+pub const REVIEW_DIR: str = ".forge/review"
+priv const REVIEW_FILE_CAP: u64 = 65536
+
+pub fn repo_path(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { review.Problem } {
+    let base = std.sys.Fs.resolve(root) catch { e => fail review.problem(e.kind.message()) }
+    let joined = std.path.join(base, path)
+    if !(std.sys.Fs.exists(joined) catch { e => fail review.problem(e.kind.message()) }) { return .None }
+    let full = std.sys.Fs.resolve(joined) catch { e => {
+        if e.kind is .NotFound { return .None }
+        fail review.problem(e.kind.message())
+    } }
+    if base != "/" && !full.starts_with("$base/") { fail review.problem("outside the checkout") }
+    .Some(full)
+}
+
+pub fn repo_text(root: str, path: str, cap: u64) -> Option<str> needs { std.sys.Fs } fails { review.Problem } {
+    let .Some(full) = repo_path(root, path)? else { return .None }
+    let st = std.sys.Fs.stat(full) catch { e => fail review.problem(e.kind.message()) }
+    if !(st.kind is .File) { fail review.problem("not a file") }
+    if st.len > cap { fail review.problem("over the $cap-byte budget") }
+    let bytes = std.sys.Fs.read_regular_bounded(full, cap) catch { e => fail review.problem(e.kind.message()) }
+    .Some(bytes.to_str() catch { _ => fail review.problem("not UTF-8") })
+}
+
+pub struct ReviewDir {
+    pub config: review.Config
+    pub rules: Vec<review.Rule>
+    pub presets: Vec<review.Preset>
+    pub specialists: Vec<review.Specialist>
+    pub problems: Vec<str>
+}
+
+pub struct ReviewSource {
+    pub root: str
+    pub committed: Option<Map<str, Result<str, review.Problem>>> = .None
+}
+
+pub fn ReviewSource.read(s: ReviewSource, path: str, cap: u64) -> Option<str> needs { std.sys.Fs } fails { review.Problem } {
+    if s.committed is .Some(files) {
+        let .Some(result) = files.get_view(path) else { return .None }
+        match result {
+            .Err(e) => fail e.clone()
+            .Ok(text) => {
+                if text.len() > cap { fail review.problem("over the $cap-byte budget") }
+                return .Some(text.clone())
+            }
+        }
+    }
+    repo_text(s.root, path, cap)?
+}
+
+priv fn ReviewSource.files(s: ReviewSource, dir: str, suffix: str, cap: u64, mut problems: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let relative = "$REVIEW_DIR/$dir"
+    let names: Vec<str> = []
+    if s.committed is .Some(files) {
+        for path in files.keys_view() {
+            if review.strip_prefix(path, "$relative/") is .Some(name) && !name.contains("/") && name.ends_with(suffix) { names.push(name) }
+        }
+    } else {
+        let full = repo_path(s.root, relative) catch { e => {
+            problems.push("$relative: ${e.text}; ignored")
+            return []
+        } }
+        let .Some(path) = full else { return [] }
+        let entries = std.sys.Fs.list(path) catch { e => {
+            problems.push("$relative: ${e.kind.message()}; ignored")
+            return []
+        } }
+        for entry in move entries { if entry.name.ends_with(suffix) && entry.name != suffix { names.push(entry.name) } }
+    }
+    names.sort()
+    if names.len() > cap { problems.push("$relative: only the first $cap of ${names.len()} files were read") }
+    let out: Vec<(str, str)> = []
+    for i in 0..std.num.min(cap, names.len()) {
+        let name = names[i]
+        match (try s.read("$relative/$name", REVIEW_FILE_CAP)) {
+            .Ok(.Some(text)) => out.push((name.clone(), text))
+            .Ok(.None) => {}
+            .Err(e) => problems.push("$name: ${e.text}")
+        }
+    }
+    out
+}
+
+priv fn ReviewSource.config(s: ReviewSource) -> (review.Config, Vec<str>) needs { std.sys.Fs } {
+    match (try s.read("$REVIEW_DIR/config.toml", REVIEW_FILE_CAP)) {
+        .Ok(.Some(text)) => review.Config.parse(text)
+        .Ok(.None) => (review.Config {}, [])
+        .Err(e) => (review.Config {}, ["$REVIEW_DIR/config.toml: ${e.text}; defaults used"])
+    }
+}
+
+pub fn auto_settings(root: str) -> review.AutoApprove needs { std.sys.Fs } {
+    let source = ReviewSource { root: root.clone() }
+    source.config().0.auto_approve
+}
+
+pub fn ReviewSource.load(s: ReviewSource, instructions: str, skills: [str]) -> ReviewDir needs { std.sys.Fs } {
+    let (config, problems) = s.config()
+    let global = review.utrim(instructions)
+    if global.len() > review.MAX_INSTRUCTIONS_BYTES { problems.push("[review] instructions is over ${review.MAX_INSTRUCTIONS_BYTES} bytes; ignored") }
+    else { config.base_instructions.push(global) }
+    match (try s.read("$REVIEW_DIR/prompt.md", 16384)) {
+        .Ok(.Some(text)) => config.base_instructions.push(text)
+        .Ok(.None) => {}
+        .Err(e) => problems.push("$REVIEW_DIR/prompt.md: ${e.text}; ignored")
+    }
+    let local = std.mem.take(mut config.skills)
+    for raw in skills {
+        let name = review.utrim(raw)
+        if review.valid_skill_name(name) { config.skills.push(name) }
+        else { problems.push("[review] skills: ignored an invalid skill name `$name`") }
+    }
+    for name in move local { config.skills.push(name) }
+    let (rules, errors) = review.parse_rules(s.files("rules", ".md", 100, mut problems))
+    for e in move errors { problems.push(e) }
+    let (presets, preset_errors) = review.parse_presets(s.files("presets", ".toml", 50, mut problems), rules)
+    for e in move preset_errors { problems.push(e) }
+    let (specialists, specialist_errors) = review.parse_specialists(s.files("reviewers", ".md", 16, mut problems))
+    for e in move specialist_errors { problems.push(e) }
+    ReviewDir { config, rules, presets, specialists, problems }
+}
+
+pub fn review_settings(root: str, instructions: str, skills: [str]) -> proto.ReviewSettings needs { std.sys.Fs } {
+    let source = ReviewSource { root: root.clone() }
+    let ReviewDir { config, rules, presets, specialists, problems } = source.load(instructions, skills)
+    let (default_preset, note) = review.default_preset(config, presets)
+    if note is .Some(text) { problems.push(text) }
+    let out = proto.ReviewSettings { default_preset, errors: problems, skills: config.skills, presets: [], rules: [] }
+    for p in move presets { out.presets.push(proto.ReviewPreset { id: p.id, name: p.name, detail: p.detail, tier: p.tier }) }
+    for r in move rules { out.rules.push(proto.ReviewRule { id: r.id, title: r.title, category: r.category, severity: r.severity, scope: r.scope, enabled: r.enabled }) }
+    for spec in move specialists { out.reviewers.push(spec.name) }
+    out
+}
+
+pub fn Core.get_review_config(mut core: Core, reply: Reply, workspace: proto.Id) -> Answer needs { std.os.Libc, pty.PtySys } {
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let job = Job.ReviewConfig { reply, workspace, root: ws.path.clone(), instructions: core.config.str_at("review.instructions"), skills: core.config.strs_at("review.skills") }
+    core.queue_review(move job)
+}
+
+pub fn Core.review_config(mut core: Core, workspace: proto.Id, move settings: proto.ReviewSettings) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock } {
+    let project = core.review_project(workspace) catch { e => return .Err(e) }
+    let now = review_time()
+    settings.suppressions = active_suppressions(mut core.reviews, project, now) catch { e => return .Err(db_err(e)) }
+    let entries = core.reviews.kb_entries(project.text(), now) catch { e => return .Err(db_err(e)) }
+    for entry in move entries { if entry.file == review.CONTEXT { settings.context = entry.content } }
+    .Ok(.ReviewConfig(settings))
+}

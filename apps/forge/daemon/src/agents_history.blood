@@ -78,7 +78,7 @@ pub fn Core.session_transcript(core: Core, session_id: proto.Id, max_lines: Opti
 
 /// The provider's config directory as the session's launch got it: its profile's, else the
 /// descriptor's variable in the login-shell environment.
-priv fn Core.session_config_dir(mut core: Core, provider: str, profile_id: Option<proto.Id>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn Core.session_config_dir(mut core: Core, provider: str, profile_id: Option<proto.Id>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(env) = core.env.clone() else { return .None }
     if profile_id is .Some(id) {
         for p in core.agent_profiles() {

@@ -1,0 +1,133 @@
+namespace daemon
+
+pub struct ReviewSeat {
+    pub hypothesis: Option<proto.Hypothesis>
+    pub transcript: str
+    pub launch: Option<AgentLaunch>
+    pub session: Option<proto.Id> = .None
+    pub error: Option<str> = .None
+    pub grace: Option<u64> = .None
+    pub reading: bool = false
+    pub output: Option<review.ReviewOutput> = .None
+}
+
+pub struct ReviewBatch {
+    pub resolved: review.Resolved
+    pub rules: Vec<review.Rule>
+    pub seats: Vec<ReviewSeat>
+    pub sessions: Vec<str> = []
+    pub verify_prompt: str
+    pub verification: bool = false
+    pub findings: Vec<proto.Finding> = []
+    pub patterns: Vec<str> = []
+}
+
+pub fn review_write(path: str, text: str) needs { std.sys.Fs, Posix } fails { review.Problem } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail review.problem("could not create $path: ${e.kind.message()}") }
+    defer std.sys.Fs.close(move fd) ?? ()
+    if !chmod_path(path, 0o600) { fail review.problem("could not make $path private") }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch { e => fail review.problem("could not write $path: ${e.kind.message()}") }
+}
+
+pub fn review_seat(plan: ReviewPlan, move hypothesis: Option<proto.Hypothesis>, title: str, move prompt: str, move slice: Option<str>, move options: proto.AgentLaunchOptions) -> ReviewSeat needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { review.Problem } {
+    let transcript = new_id().text()
+    let structured = proto.StructuredReview { session_id: transcript.clone(), add_dir: plan.dir.clone(), slice }
+    let text = match agents.prepare_review_prompt(plan.run.provider, structured, move prompt) { .Ok(s) => s, .Err(e) => fail review.problem(e) }
+    let launch = AgentLaunch {
+        workspace_id: plan.run.workspace_id, provider_id: plan.run.provider.clone(), profile_id: plan.input.request.profile_id
+        initial_prompt: .Some(text), title: .Some(title.clone()), read_only: true, options, structured_review: .Some(structured)
+    }
+    ReviewSeat { hypothesis, transcript, launch: .Some(launch) }
+}
+
+priv fn route_review(plan: ReviewPlan, request: review.RouterRequest, router: ReviewRouter, r: review.Redactor, cancelled: () -> bool) -> review.Routing needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { review.Problem } {
+    if router.unavailable is .Some(why) { fail review.problem(why) }
+    let now = std.sys.Clock.now()
+    let timeout = if now < plan.deadline { std.num.min(router.timeout_ms, (plan.deadline - now) / 2_000_000) } else { 0 }
+    if timeout == 0 || cancelled() { fail review.problem("no time remaining") }
+    let prompt = request.prompt(r, plan.input.meta.intent, [])
+    let result = match agents.rank_review(plan.run.provider, router.program, router.model, router.effort, router.env.clone(), prompt, timeout, cancelled) { .Ok(s) => s, .Err(e) => fail review.problem(e) }
+    request.parse(r, result) ?? fail review.problem("invalid recommendation")
+}
+
+pub fn prepare_range(mut plan: ReviewPlan, settings: PackSettings, r: review.Redactor) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } fails { review.Problem } {
+    let parent = std.path.parent(plan.dir) catch { _ => fail review.problem("invalid pack directory") }
+    if ensure_private_dir(parent) is .Some(why) { fail review.problem(why) }
+    if ensure_private_dir(plan.dir) is .Some(why) { fail review.problem(why) }
+    review_diff(mut plan, r, settings.resolved.ignore)?
+    let tier = if settings.resolved.auto_tier { review.auto_tier(plan.input.files) } else { settings.resolved.tier }
+    plan.run.tier = tier
+    plan.run.stage = .Some(.Pack)
+}
+
+pub fn make_review_batch(mut plan: ReviewPlan, move settings: PackSettings, r: review.Redactor, cancelled: () -> bool, mut sandbox: Option<proto.SandboxRun>) -> ReviewBatch needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } fails { review.Problem } {
+    let tier = plan.run.tier
+    if tier is .Deep && plan.sandbox is .Some(job) {
+        if std.sys.Fs.exists(std.path.join(job.root, review.CONFIG_PATH)) ?? false {
+            let run = deep_checks(job, plan.run, plan.input.files, plan.deadline, cancelled, r)
+            plan.run.sandbox_run_id = .Some(run.id.clone())
+            let note = run.error.clone() ?? "${run.targets.len()} targets selected for ${plan.input.files.len()} impacted paths"
+            plan.run.coverage.notes.push("Sandbox checks: $note")
+            for t in run.targets {
+                plan.input.runtime.push(review.RuntimeResult { target: t.name.clone(), exit_code: t.exit_code, stdout: t.stdout.clone(), stderr: t.stderr.clone() })
+            }
+            sandbox = .Some(run)
+        } else { plan.run.coverage.notes.push("Sandbox checks: ${review.missing_checks(job.root)}; nothing ran") }
+    }
+    if cancelled() { fail review.problem("cancelled") }
+    let notes = std.mem.take(mut plan.run.coverage.notes)
+    let pack = render_pack(r, plan.input, move settings, move notes)?
+    plan.run.coverage = pack.coverage
+    let included: Vec<proto.DiffFile> = []
+    let paths: Set<str> = Set.new()
+    for path in plan.run.coverage.included { let _ = paths.insert(path.clone()) }
+    for file in plan.input.files { if paths.contains(file.path) { included.push(file.clone()) } }
+    let routing = review.Routing.none()
+    if plan.router is .Some(router) && review.RouterRequest.new(plan.run.coverage.hypotheses, included, pack.specialists) is .Some(q) {
+        match (try route_review(plan, q, router, r, cancelled)) {
+            .Ok(chosen) => {
+                routing = chosen
+                plan.run.coverage.hypotheses = std.mem.take(mut routing.choices)
+            }
+            .Err(e) => plan.run.coverage.notes.push("Review router: ${e.text}; used diff signals and default order")
+        }
+    }
+    if plan.adaptive && tier is .Quick && plan.run.coverage.truncated.is_empty() {
+        let selected: Vec<proto.HypothesisChoice> = []
+        for h in move std.mem.take(mut plan.run.coverage.hypotheses) { if h.reason != proto.HYPOTHESIS_DEFAULT_ORDER { selected.push(h) } }
+        plan.run.reviewers = selected.len().to_u8()
+        plan.run.coverage.hypotheses = selected
+        plan.run.coverage.notes.push("Adaptive swarm: ${plan.run.reviewers} reviewers for intent, rules and diff risks")
+    }
+    let hypotheses: Vec<proto.Hypothesis> = []
+    for choice in plan.run.coverage.hypotheses { hypotheses.push(choice.hypothesis.clone()) }
+    let file = std.path.join(plan.dir, "pack.md")
+    review_write(file, pack.text)?
+    let prompt = review.prompt(pack.resolved, file, pack.nonce)
+    prompt.push(pack.prompt_blocks)
+    let seats: Vec<ReviewSeat> = []
+    if hypotheses.is_empty() {
+        seats.push(review_seat(plan, .None, "Forge Review", prompt.clone(), .None, plan.input.request.options.clone())?)
+    } else {
+        let swarm = review.plan(hypotheses, included, pack.specialists)
+        routing.focus(mut swarm)
+        for spec in swarm.agents {
+            let name = spec.hypothesis.name()
+            let slice = std.path.join(plan.dir, "slice-$name.md")
+            review_write(slice, review.slice_file(r, spec, pack.nonce))?
+            let text = review.reviewer_prompt(pack.resolved, file, slice, spec, pack.nonce, hypotheses)
+            text.push(pack.prompt_blocks)
+            let options = plan.input.request.options.clone()
+            if !(spec.hypothesis is .Correctness) && !(spec.hypothesis is .IntentGap) && plan.specialist_model is .Some(m) {
+                options.model = .Some(m.clone())
+                plan.run.coverage.notes.push("$name model: $m")
+            }
+            seats.push(review_seat(plan, .Some(spec.hypothesis.clone()), "Forge Review · $name", move text, .Some(slice), move options)?)
+        }
+    }
+    plan.cached.clear()
+    plan.input.kb.clear()
+    plan.sandbox = .None
+    plan.router = .None
+    ReviewBatch { resolved: pack.resolved, rules: pack.rules, seats, verify_prompt: prompt }
+}

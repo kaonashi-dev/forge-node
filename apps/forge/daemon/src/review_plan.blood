@@ -1,0 +1,82 @@
+namespace daemon
+
+pub struct ReviewRouter {
+    pub program: str
+    pub env: proto.ResolvedEnvironment
+    pub model: str
+    pub effort: str
+    pub timeout_ms: u64
+    pub unavailable: Option<str> = .None
+}
+
+pub fn Core.review_router(core: Core, provider: str, profile: Option<proto.AgentProfile>, account: Option<str>) -> Option<ReviewRouter> {
+    if !core.config.bool_at("review.router.enabled") { return .None }
+    let .Some(env) = core.env.clone() else { return .None }
+    let variant = core.config.opt_str_at("review.router.variant")
+    let prefix = "review.router.variants.${variant ?? provider.clone()}"
+    let configured = core.config.str_at("$prefix.provider")
+    let router = ReviewRouter {
+        program: core.verified_agent_executable(provider).ok() ?? "", env
+        model: core.config.str_at("review.router.model"), effort: core.config.str_at("review.router.effort")
+        timeout_ms: std.num.min(core.config.int_at("review.router.timeout_secs"), 86400) * 1000
+    }
+    if !configured.is_empty() && configured == provider {
+        router.model = core.config.str_at("$prefix.model")
+        router.effort = core.config.str_at("$prefix.effort")
+    } else if variant.is_some() || !configured.is_empty() { router.unavailable = .Some("no matching variant") }
+    else if provider == "opencode" { router.model = "" }
+    if profile is .Some(p) {
+        if !p.args.is_empty() { router.unavailable = .Some("profile requires custom launch arguments") }
+        if p.executable is .Some(exe) { router.program = exe.clone() }
+        if p.config_dir.is_some() && core.agents.registry.descriptor(provider) is .Some(d) {
+            router.env = agents.env_for_config_dir(d, router.env, account)
+        }
+    }
+    if router.program.is_empty() { router.unavailable = .Some("provider unavailable") }
+    .Some(router)
+}
+
+pub struct ReviewPlan {
+    pub run: proto.ReviewRun
+    pub input: PackInput
+    pub dir: str
+    pub project: proto.Id
+    pub printed: bool
+    pub account: Option<str>
+    pub specialist_model: Option<str>
+    pub adaptive: bool
+    pub verify: bool
+    pub budget: u64
+    pub deadline: u64 = 0
+    pub base: Option<str> = .None
+    pub sandbox: Option<SandboxJob> = .None
+    pub cli: git.GhCli
+    pub hosts: Vec<str>
+    pub fetch_ms: u64
+    pub cached: Vec<proto.PullRequest> = []
+    pub refresh: Option<(Vec<(proto.Id, Option<str>)>, GithubSettings)> = .None
+    pub router: Option<ReviewRouter>
+}
+
+pub fn prepare_start(mut plan: ReviewPlan) -> PackSettings needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { proto.ProtocolError } {
+    let path = plan.input.root.clone()
+    match plan.run.target {
+        .Workspace { base, .. } => {
+            let .Some(head) = git.head_commit(path) else { fail proto.ProtocolError.invalid_request("the workspace has no commit to review") }
+            plan.run.head_oid = head.clone()
+            plan.run.branch = git.current_branch(path) ?? .None
+            plan.base = git.compare_base(path, base)
+            if base is .Some(name) && plan.base.is_none() { fail proto.ProtocolError.invalid_request("base `$name` does not name a commit") }
+            plan.input.meta.head_oid = head
+            if plan.base is .Some(b) { plan.input.meta.base_oid = git.merge_base(path, [b.clone(), plan.run.head_oid.clone()]) }
+        }
+        .PullRequest { base, .. } => {
+            if base is .Some(b) { git.validate_branch_name(b) catch { e => fail proto.ProtocolError.invalid_request("base `$b`: ${e.text()}") } }
+            plan.base = base.clone()
+        }
+    }
+    let settings = resolve_pack(plan.input, mut plan.run.coverage.notes) catch { e => fail proto.ProtocolError.invalid_request(e.text) }
+    plan.run.preset = settings.resolved.preset.clone()
+    plan.run.tier = settings.resolved.tier
+    settings
+}

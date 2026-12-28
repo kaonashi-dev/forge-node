@@ -1,0 +1,142 @@
+namespace daemon
+
+priv fn review_fetch(plan: ReviewPlan, remote: proto.Remote, number: u32, base: Option<str>) -> git.FetchedPullRequest needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { review.Problem } {
+    let root = plan.input.root.clone()
+    let id = plan.run.id.text()
+    let first = match (try git.fetch_pull_request(root, .Remote(remote.name.clone()), number, id, base, plan.fetch_ms)) {
+        .Ok(f) => return f
+        .Err(e) => e
+    }
+    let why = "could not fetch pull request #$number from ${remote.name}: ${git.network_failure(first)}"
+    if !(first is .CommandFailed { .. }) { fail review.problem(why) }
+    let .Some(repo) = git.parse_remote_url(remote.url) else { fail review.problem(why) }
+    if repo.host != "github.com" && !review.contains_str(plan.hosts, repo.host) { fail review.problem(why) }
+    let gh = plan.cli.program()
+    if !gh.starts_with("/") { fail review.problem(why) }
+    let url = "https://${repo.host}/${repo.name_with_owner()}.git"
+    git.fetch_pull_request(root, .GhLogin { url, gh }, number, id, base, plan.fetch_ms) catch { e => fail review.problem("$why\nnor over HTTPS with gh's login: ${git.network_failure(e)}") }
+}
+
+priv fn review_origin(plan: ReviewPlan, number: u32) -> (proto.Remote, Option<proto.PullRequest>) needs { std.sys.Process, std.sys.Env } fails { review.Problem } {
+    let remotes = git.list_remotes(plan.input.root) catch { e => fail review.problem(e.text()) }
+    let by_repo: Map<str, proto.Remote> = Map.new()
+    let fallback: Option<proto.Remote> = .None
+    for remote in remotes {
+        if remote.name == "origin" || remotes.len() == 1 { fallback = .Some(remote.clone()) }
+        if git.parse_remote_url(remote.url) is .Some(repo) { by_repo.insert("${repo.host}/${repo.name_with_owner()}", remote.clone()) }
+    }
+    let described: Option<proto.PullRequest> = .None
+    for p in plan.cached {
+        if p.number != number { continue }
+        if by_repo.get_cloned("${p.host}/${p.repository}") is .Some(remote) { return (remote, .Some(p.clone())) }
+        if p.project_id == .Some(plan.project) { described = .Some(p.clone()) }
+    }
+    let .Some(remote) = move fallback else { fail review.problem("no remote found for pull request #$number") }
+    (remote, described)
+}
+
+pub fn review_diff(mut plan: ReviewPlan, redactor: review.Redactor, ignore: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { review.Problem } {
+    if std.mem.take(mut plan.refresh) is .Some(inputs) {
+        let q = resolve_sources(inputs.0, inputs.1)
+        let listing = refresh_listing(move q, inputs.1, plan.cli.path_entries, .Some(plan.project))
+        for p in move listing.pull_requests { plan.cached.push(p) }
+        dedupe_and_sort(mut plan.cached)
+    }
+    let root = plan.input.root.clone()
+    let described: Option<proto.PullRequest> = .None
+    if plan.input.meta.pull_request is .Some(number) {
+        let (remote, cached) = review_origin(plan, number)?
+        let base = plan.base.clone()
+        if cached is .Some(p) && base.is_none() && !p.base_ref.is_empty() { base = .Some(p.base_ref.clone()) }
+        let fetched = review_fetch(plan, remote, number, base)?
+        let label = "${remote.name}/${base ?? "HEAD"}"
+        let .Some(merge) = git.merge_base(root, [fetched.base, fetched.head.clone()]) else { fail review.problem("pull request #$number shares no history with $label") }
+        plan.run.head_oid = fetched.head.clone()
+        plan.input.meta.head_oid = fetched.head.clone()
+        plan.input.meta.base_ref = label
+        plan.input.meta.base_oid = .Some(merge.clone())
+        let diff = git.commit_range_diff(root, merge, fetched.head, git.DIFF_CONTEXT_LINES) catch { e => fail review.problem(e.text()) }
+        plan.input.files = diff.files
+        described = cached
+    } else {
+        plan.input.meta.base_ref = plan.base.clone() ?? ""
+        if plan.input.meta.base_oid.is_none() { plan.run.coverage.notes.push("no base branch found; reviewed the uncommitted changes only") }
+        let diff = git.working_tree_diff(root, plan.input.meta.base_oid, git.DIFF_CONTEXT_LINES) catch { e => fail review.problem("git diff failed: ${e.text()}") }
+        let paths: Vec<str> = []
+        for f in diff.files { if !f.binary && !f.truncated { paths.push(f.path.clone()) } }
+        plan.run.tree_oid = (try git.snapshot_tree(root, paths, std.path.join(plan.dir, "index"))).ok()
+        if plan.run.tree_oid.is_none() { plan.run.coverage.notes.push("the reviewed working tree was not kept for a later diff") }
+        plan.input.files = diff.files
+        if plan.run.branch is .Some(branch) {
+            for p in plan.cached {
+                if p.project_id != .Some(plan.project) || p.head_ref != branch { continue }
+                if described.is_some() { described = .None; break }
+                described = .Some(p.clone())
+            }
+        }
+        if described is .Some(p) { plan.run.coverage.notes.push("intent: the checkout's branch is open as pull request #${p.number}") }
+    }
+    if plan.input.files.is_empty() { fail review.problem("nothing to review: there are no changes") }
+    plan.run.base_oid = plan.input.meta.base_oid.clone()
+    let title: Option<str> = .None
+    let description: Option<str> = .None
+    let texts: Vec<str> = []
+    if described is .Some(p) {
+        title = .Some(p.title.clone())
+        description = .Some(p.body.clone())
+        plan.input.description = p.body.clone()
+        texts.push(p.body.clone())
+        if p.body_truncated { plan.run.coverage.notes.push("intent: pull request description truncated") }
+    }
+    let messages: Vec<review.CommitMessage> = []
+    if plan.run.base_oid is .Some(base) {
+        plan.input.commits = git.commits_between(root, base, plan.run.head_oid).0
+        match (try git.commit_messages(root, base, plan.run.head_oid)) {
+            .Err(e) => plan.run.coverage.notes.push("intent: could not read commit messages: ${e.text()}")
+            .Ok(result) => {
+                if result.more { plan.run.coverage.notes.push("intent: older commits left out") }
+                for m in move result.commits {
+                    texts.push(m.subject.clone())
+                    texts.push(m.body.clone())
+                    messages.push(review.CommitMessage { subject: m.subject, body: m.body, body_truncated: m.body_truncated })
+                }
+            }
+        }
+    }
+    let spec: Option<str> = if plan.input.approved_spec.is_empty() { .None } else { .Some(plan.input.approved_spec.clone()) }
+    plan.input.meta.intent = review.intent_with_spec(redactor, spec, title, description, messages)
+    let (refs, skipped) = review.references(texts)
+    if skipped > 0 { plan.run.coverage.notes.push("linked: $skipped references left out") }
+    plan.input.referenced = refs.others
+    for issue in move refs.issues {
+        if !review_issue(issue, plan.hosts) { plan.input.referenced.push(issue); continue }
+        match (try git.issue_markdown(plan.cli, root, issue)) {
+            .Ok(body) => {
+                if body.len() > 4096 { plan.run.coverage.notes.push("linked: $issue cut at 4 KiB") }
+                plan.input.linked.push((issue, review.clip(body, 4096)))
+            }
+            .Err(_) => plan.run.coverage.notes.push("linked: could not read $issue")
+        }
+    }
+    if plan.input.request.reviewers.reference is .Some(label) {
+        if review_issue(label, plan.hosts) {
+            let document = git.issue_markdown(plan.cli, root, label) catch { e => fail review.problem("Could not read selected issue: ${e.text()}") }
+            plan.input.reference_text = .Some(document)
+        } else if label.starts_with("https://") || (review.split_once(label, "-") is .Some(pair) && review.ascii_digits(pair.1)) {
+            plan.run.coverage.notes.push("Ticket $label: reference only; Forge did not fetch its contents")
+            plan.input.reference_text = .Some("Ticket reference only. Do not assume acceptance criteria without reading the ticket.")
+        } else {
+            if !label.ends_with(".md") || label.starts_with("/") || review.contains_str(label.split("/"), "..") || review.contains_str(label.split("/"), ".git") || redactor.excluded_path(label, ignore) {
+                fail review.problem("Expected a checkout-relative .md file, #issue, HTTPS URL or ticket key")
+            }
+            plan.input.reference_text = repo_text(root, label, 65536)?
+        }
+    } else if plan.input.meta.intent.is_none() { plan.run.coverage.notes.push("no stated intent") }
+}
+
+priv fn review_issue(label: str, hosts: [str]) -> bool {
+    if review.strip_prefix(label, "#") is .Some(number) { return !number.is_empty() && review.ascii_digits(number) }
+    let .Some(rest) = review.strip_prefix(label, "https://") else { return false }
+    let .Some(pair) = review.split_once(rest, "/") else { return false }
+    pair.1.contains("/issues/") && (pair.0 == "github.com" || review.contains_str(hosts, pair.0))
+}

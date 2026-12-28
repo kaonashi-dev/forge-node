@@ -1,0 +1,198 @@
+namespace daemon
+
+pub enum ReviewOwner {
+    Client(Reply)
+    Spec { reply: Reply, id: proto.Id }
+    Fix(proto.Id)
+}
+
+pub struct ReviewStart {
+    pub target: proto.ReviewTarget
+    pub provider: Option<str>
+    pub request: proto.ReviewRequest
+}
+
+
+@derive(Eq)
+pub struct ReviewKey {
+    pub head: str
+    pub base: Option<str>
+    pub provider: str
+    pub request: proto.ReviewRequest
+    pub brief: str
+    pub skills: Vec<str>
+    pub specialist: Option<str>
+    pub verify: bool
+    pub count: u8
+}
+
+pub linear struct RunningReview {
+    pub id: proto.Id
+    pub workspace: proto.Id
+    pub pr: Option<u32>
+    pub key: ReviewKey
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn RunningReview.cancelled(active: RunningReview) -> bool { active.stop.with { a => a.load(.Acquire) != 0 } }
+
+pub fn Core.review_budget(core: Core) -> u64 {
+    std.num.max(1, std.num.min(86400, core.config.int_at("review.timeout_secs"))) * 1_000_000_000
+}
+
+pub fn Core.start_review(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .StartReview { target, tier, provider, profile_id, preset, instructions, model, effort, reviewers } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a review"))) }
+    let ask = ReviewStart { target, provider, request: proto.ReviewRequest { tier, profile_id, preset, instructions, options: proto.AgentLaunchOptions { model, effort }, reviewers } }
+    match (try core.begin_review(.Client(reply), move ask)) { .Ok(_) => .Later, .Err(e) => .Now(.Err(e)) }
+}
+
+pub fn Core.begin_review(mut core: Core, move owner: ReviewOwner, move ask: ReviewStart) needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let ReviewStart { target, provider: selected, request } = move ask
+    let workspace = match target { .Workspace { workspace_id, .. } | .PullRequest { workspace_id, .. } => workspace_id }
+    let pr: Option<u32> = match target { .PullRequest { number, .. } => .Some(number), _ => .None }
+    let project = core.review_project(workspace)?
+    let .Some(ws) = core.workspaces.get_view(workspace) else { fail proto.ProtocolError.not_found("workspace") }
+    let root = ws.path.clone()
+    let default_provider = core.config.str_at("review.provider")
+    let provider = selected ?? default_provider.clone()
+    let size = std.num.min(8, std.num.max(1, match request.reviewers.count { .Some(n) => n.to_u64(), .None => core.config.int_at("review.reviewers") }))
+    let parallel = size > 1 || !request.reviewers.hypotheses.is_empty()
+    let adaptive = parallel && core.config.bool_at("review.adaptive_swarm") && request.reviewers.count.is_none() && request.reviewers.hypotheses.is_empty()
+    if !adaptive { request.reviewers.count = .Some(size.to_u8()) }
+    let specialist_model: Option<str> = .None
+    if provider == default_provider {
+        if request.options.model.is_none() {
+            if parallel { specialist_model = core.config.opt_str_at("review.specialist_model") }
+            request.options.model = core.config.opt_str_at("review.model")
+        }
+        if request.options.effort.is_none() { request.options.effort = core.config.opt_str_at("review.effort") }
+    }
+    let .Some(descriptor) = core.agents.registry.descriptor(provider) else { fail proto.ProtocolError.invalid_request("unknown provider `$provider`") }
+    let .Some(style) = descriptor.structured_review.clone() else { fail proto.ProtocolError.invalid_request("provider `$provider` cannot run a structured review") }
+    agents.validate_launch_options(descriptor, request.options) catch { e => fail proto.ProtocolError.invalid_request(e.text()) }
+    if specialist_model.is_some() {
+        agents.validate_launch_options(descriptor, proto.AgentLaunchOptions { model: specialist_model.clone(), effort: request.options.effort.clone() }) catch { e => fail proto.ProtocolError.invalid_request(e.text()) }
+    }
+    let profile = core.launch_profile(provider, request.profile_id) catch { e => fail e }
+    let account = core.session_config_dir(provider, request.profile_id)
+    let router = core.review_router(provider, profile, account)
+    let id = new_id()
+    let notes: Vec<str> = []
+    if profile.is_some() || request.options.model.is_some() || request.options.effort.is_some() {
+        let note = "reviewer: $provider"
+        if profile is .Some(p) { note.push(" · ${p.name}") }
+        if request.options.model is .Some(m) { note.push(", model $m") }
+        if request.options.effort is .Some(e) { note.push(", effort $e") }
+        notes.push(note)
+    }
+    if request.reviewers.reference is .Some(raw) {
+        let label = raw.trim()
+        if label.len() > 512 || review.has_control(label) || label.contains("?") || core.redactor.redact(label).1 != 0 {
+            fail proto.ProtocolError.invalid_request("Use a spec path or ticket reference without credentials or query parameters (512 bytes max)")
+        }
+        request.reviewers.reference = if label.is_empty() { .None } else { .Some(label) }
+    }
+    let run = proto.ReviewRun {
+        id, workspace_id: workspace, target, head_oid: "", base_oid: .None, tier: .Quick, preset: "", provider
+        status: .Queued, stage: .None, summary: "", score: .None, verdict: .None, error: .None, session_id: .None
+        coverage: proto.Coverage { notes }, created_at: proto.Timestamp.now(), finished_at: .None
+        reviewers: review.reviewer_count(size, request.reviewers.hypotheses).to_u8(), schema_version: if parallel { .V2 } else { .V1 }
+    }
+    let kb = kb_files(mut core.reviews, project, review_time()) catch { e => fail db_err(e) }
+    let input = PackInput {
+        root, meta: review.PackMeta { head_oid: "", base_oid: .None, base_ref: "", pull_request: pr, intent: .None }
+        request, files: [], parallel: if parallel { .Some(size) } else { .None }, kb, kb_enabled: core.config.bool_at("review.kb_enabled")
+        instructions: core.config.str_at("review.instructions"), skills: core.config.strs_at("review.skills"), skill_tool: style.skill_tool.clone()
+    }
+    if pr.is_none() && core.spec_approved_for(workspace) is .Some(spec) {
+        input.approved_spec = spec.prose.clone()
+        input.spec_risks = spec.risks.clone()
+        run.coverage.notes.push("intent: the approved spec of spec run \"${spec.run_name}\"")
+    }
+    let dir = std.path.join(std.path.join(core.paths.home, "review-packs"), id.text())
+    let timeout = core.config.int_at("git.fetch_timeout_secs")
+    let plan = ReviewPlan {
+        run, input, project, dir, adaptive, specialist_model, verify: core.config.bool_at("review.verify_findings"), budget: core.review_budget()
+        printed: style.prints_answer(), account, router, cli: core.gh_cli(), hosts: core.config.strs_at("github.enterprise_hosts")
+        fetch_ms: if timeout == 0 { git.GIT_NETWORK_TIMEOUT_MS } else { std.num.min(timeout, std.u64.MAX / 1000) * 1000 }
+    }
+    if !core.jobs.submit(Job.Review(.Prepare { owner, plan })) { fail proto.ProtocolError.internal("the daemon is shutting down") }
+}
+
+
+pub fn Core.admit_review(mut core: Core, move plan: ReviewPlan, move settings: PackSettings) -> proto.Id needs { std.sys.Host, std.os.Libc, pty.PtySys } fails { proto.ProtocolError } {
+    let workspace = plan.run.workspace_id
+    if core.review_project(workspace)? != plan.project { fail proto.ProtocolError.not_found("workspace") }
+    let pr = plan.input.meta.pull_request
+    let request = plan.input.request.clone()
+    request.tier = if settings.resolved.auto_tier { .None } else { .Some(plan.run.tier) }
+    request.instructions = .Some(settings.resolved.instructions.clone())
+    request.preset = .Some(plan.run.preset.clone())
+    let brief = ""
+    for file in plan.input.kb { if file.file == review.CONTEXT { brief = file.content.clone() } }
+    let key = ReviewKey {
+        head: plan.run.head_oid.clone(), base: plan.base.clone(), provider: plan.run.provider.clone(), request, brief
+        skills: settings.resolved.skills.clone(), specialist: plan.specialist_model.clone(), verify: plan.verify, count: plan.run.reviewers
+    }
+    let prior: Option<proto.Id> = .None
+    for a in core.running_reviews {
+        if a.workspace == workspace && a.pr == pr && !a.cancelled() {
+            if a.key == key { return a.id }
+            prior = .Some(a.id)
+        }
+    }
+    let cap = std.num.max(1, core.config.int_at("review.max_parallel_reviews"))
+    if core.running_reviews.len() >= cap { fail proto.ProtocolError.conflict("$cap reviews are already running") }
+    if core.config.bool_at("review.sandbox_checks") { plan.sandbox = .Some(core.sandbox_job(workspace, .None)?) }
+    let snapshot = core.gitops.cache.snapshot()
+    if snapshot.project_id is .Some(scope) && scope != plan.project {
+        plan.refresh = .Some((core.pull_request_projects(.Some(plan.project)), github_settings(core.config)))
+    }
+    plan.cached = snapshot.pull_requests
+    let id = plan.run.id
+    plan.run.created_at = proto.Timestamp.now()
+    core.reviews.insert_requested_review_run(plan.run, plan.input.request) catch { e => fail db_err(e) }
+    if prior is .Some(old) { core.stop_review(old) }
+    core.broadcast(.ReviewUpdated { run: plan.run.clone() })
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    plan.deadline = std.sys.Clock.now() + plan.budget
+    plan.run.status = .Running
+    plan.run.stage = .Some(.Diff)
+    core.publish_review(plan.run)
+    let job = Job.Review(.Range { plan, settings, redactor: core.redactor.clone() })
+    core.running_reviews.push(RunningReview { id, workspace, pr, key, stop })
+    if !core.jobs.submit(move job) {
+        core.release_review(id)
+        fail proto.ProtocolError.internal("the daemon is shutting down")
+    }
+    id
+}
+
+pub fn Core.stop_review(core: Core, id: proto.Id) {
+    for a in core.running_reviews { if a.id == id { a.stop.with { flag => flag.store(1, .Release) } } }
+}
+
+pub fn Core.review_cancelled(core: Core, id: proto.Id) -> bool {
+    for a in core.running_reviews { if a.id == id { return a.cancelled() } }
+    true
+}
+
+pub fn Core.cancel_review(mut core: Core, id: proto.Id) -> proto.Response needs { std.sys.Fs } fails { proto.ProtocolError } {
+    let _ = core.read_review(id)?
+    core.stop_review(id)
+    .Ack
+}
+
+pub fn Core.release_review(mut core: Core, id: proto.Id) {
+    for i in 0..core.running_reviews.len() {
+        if core.running_reviews[i].id != id { continue }
+        let active = core.running_reviews.swap_remove(i) catch { std.NotFound { .. } => return }
+        let RunningReview { stop, .. } = move active
+        std.sync.Shared.release_atomic(move stop)
+        return
+    }
+}

@@ -103,6 +103,13 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
         db.close()
         return 1
     } }
+    let reviews = open_reviews(db, startup.paths.home, log) catch { e => {
+        log.error("open reviews: ${e.text()}")
+        jobs.shutdown()
+        std.sys.Poll.close(mut poll) ?? ()
+        db.close()
+        return 1
+    } }
     let core = Core {
         db
         log
@@ -119,6 +126,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
         ptys: Vec.new_linear()
         jobs
         exe_dir: exe_dir(startup.env.home.clone())
+        reviews
     }
     if core.load_state() is .Some(why) {
         core.log.error("load state: $why")
@@ -127,6 +135,10 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
     }
     core.agents_startup()
     core.spec_runs_startup()
+    if !core.restore_reviewers() {
+        core.teardown()
+        return 1
+    }
     if root_notice is .Some(n) { core.notice(.Warning, n) }
     core.start_pull_request_sweeper()
     core.schedule_log_rotation()
@@ -229,6 +241,7 @@ priv fn Core.next_deadline(core: Core) -> Option<u64> {
     for t in core.timers {
         best = .Some(match best { .Some(b) => std.num.min(b, t.at), .None => t.at })
     }
+    core.review_deadline(mut best)
     best
 }
 
@@ -273,6 +286,8 @@ pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher)
         core.settle_pr_agents()
         core.settle_handoffs()
         core.settle_spec_runs()
+        core.settle_reviews()
+        core.settle_fix_loops()
     }
 }
 
@@ -331,6 +346,18 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .Agents { reply, out } => core.finish_agents(reply, move out)
         .Spec(d) => core.finish_spec(move d)
         .LedgerResult { reply, key, result } => core.finish_ledger(reply, move key, move result)
+        .ReviewSettings { reply, workspace, settings } => {
+            let result = core.review_config(workspace, move settings)
+            core.respond(reply, result, true)
+        }
+        .ReviewChange { reply, workspace, change, settings } => core.finish_change(reply, workspace, move change, settings)
+        .SandboxApproved { reply, workspace, hash } => {
+            let result = core.save_approval(workspace, move hash)
+            core.respond(reply, result, true)
+        }
+        .SandboxFinished(run) => core.finish_sandbox(move run)
+        .TrustReady { reply, launch, error } => core.launch_trust(reply, move launch, move error)
+        .Review(d) => core.finish_review_job(move d)
     }
 }
 
@@ -413,7 +440,13 @@ pub fn Core.teardown(move core: Core) needs { std.sys.Net, std.sys.Poll, std.sys
     for c in core.clients.values_view() { ids.push(c.id) }
     for id in ids { core.drop_client(id) }
     core.close_editors()
-    let Core { db, ptys, jobs, poll, title_writer, watchers, .. } = move core
+    let Core { db, ptys, jobs, poll, title_writer, watchers, reviews, running_reviews, .. } = move core
+    running_reviews.drain_with { move active =>
+        let RunningReview { stop, .. } = move active
+        stop.with { a => a.store(1, .Release) }
+        std.sync.Shared.release_atomic(move stop)
+    }
+    reviews.close()
     title_writer.drain_with { move w => w.stop() }
     stop_watchers(move watchers)
     std.sync.Channel.close(jobs.pty)
