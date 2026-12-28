@@ -45,6 +45,10 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
     if core.resetting && !(request is .FactoryReset) {
         return .Now(.Err(proto.ProtocolError.conflict("factory reset is in progress")))
     }
+    let request = match core.agents_intercept(reply, kind, move request) {
+        .Answered(answer) => return answer
+        .Pass(r) => r
+    }
     match move request {
         .FactoryReset => core.factory_reset(reply)
         .GetSnapshot => .Now(.Ok(core.snapshot()))
@@ -96,6 +100,24 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .DeletePath { workspace_id, path } => core.file_request(reply, workspace_id, .DeletePath { path })
         .CopyPath { workspace_id, from, to } => core.file_request(reply, workspace_id, .CopyPath { from, to })
         .SearchFiles { workspace_id, query, kind: search, limit } => core.file_request(reply, workspace_id, .Search { query, kind: search, limit })
+        .ListAgentProviders => .Now(.Ok(.Providers(core.provider_infos())))
+        .RefreshAgentDetection { provider_id } => .Now(core.refresh_agent_detection(provider_id))
+        .SetProviderExecutable { provider_id, path } => core.set_provider_executable(reply, kind, provider_id, path)
+        .SaveAgentProfile { profile } => core.save_agent_profile(reply, kind, profile)
+        .RemoveAgentProfile { profile_id } => .Now(core.remove_agent_profile(profile_id))
+        .ListProviderUsage => core.list_provider_usage(reply)
+        .GetUsageAnalytics { window_days } => core.usage_analytics(reply, kind, window_days)
+        .CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title } => core.create_agent_session(reply, kind, proto.Request.CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title })
+        .SendSessionPrompt { caller_session_id, session_id, text, submit, when } => .Now(core.send_prompt(caller_session_id, session_id, text, submit, when))
+        .SendShellCommand { caller_session_id, session_id, command } => .Now(core.send_shell_command(caller_session_id, session_id, command))
+        .GetSessionTranscript { session_id, max_lines, max_bytes } => .Now(core.session_transcript(session_id, max_lines, max_bytes))
+        .GetSessionConversation { session_id, max_turns, max_bytes } => core.session_conversation(reply, session_id, max_turns, max_bytes)
+        .GetExternalTranscript { session_id, provider, profile_id, max_turns, max_bytes } => core.external_transcript(reply, session_id, provider, profile_id, max_turns, max_bytes)
+        .AdoptExternalSession { session_id, provider, profile_id, title, force } => core.adopt_external(reply, kind, session_id, provider, profile_id, title, force)
+        .DeleteExternalSession { session_id, provider, profile_id } => core.with_external(.Delete { reply, session_id, provider, profile_id })
+        .CreateContextEnvelope { envelope } => .Now(core.create_context_envelope(envelope))
+        .SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes } => core.send_context(reply, kind, proto.Request.SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes })
+        .ListContextEnvelopes { session_id } => .Now(core.list_context_envelopes(session_id))
         other => .Now(.Err(not_available(request_name(other))))
     }
 }

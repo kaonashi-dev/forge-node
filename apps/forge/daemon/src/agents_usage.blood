@@ -1,0 +1,161 @@
+/// The two usage readings, which never merge: `ProviderUsage` is each provider's word on an
+/// allowance (a CLI probe or an HTTPS call, swept every five minutes), `UsageAnalytics` is
+/// Forge's count of what the transcripts on disk spent, behind a 60 s cache of its own.
+namespace daemon
+
+pub const USAGE_SWEEP_NS: u64 = 300_000_000_000
+priv const USAGE_JITTER_NS: u64 = 30_000_000_000
+pub const USAGE_STATS_TTL_NS: u64 = 60_000_000_000
+
+/// One provider whose allowance is read, for each account it has: the default one plus every
+/// profile that moved the config directory.
+@derive(Eq, Show)
+pub struct UsageSource {
+    pub descriptor: proto.AgentDescriptor
+    pub executable: Option<str>
+    pub accounts: Vec<agents.usage.Account>
+}
+
+/// The last analytics scan and who waits for the next one. A different window is a different
+/// question, never a stale answer.
+pub struct UsageStatsCache {
+    pub scanned_at: Option<u64> = .None
+    pub window_days: u16 = 0
+    pub analytics: Option<proto.UsageAnalytics> = .None
+    pub scanning: Option<u16> = .None
+    pub waiters: Vec<(Reply, u16)> = []
+}
+
+pub fn UsageStatsCache.fresh(c: UsageStatsCache, window_days: u16, now: u64) -> Option<proto.UsageAnalytics> {
+    if c.window_days != window_days { return .None }
+    let .Some(at) = c.scanned_at else { return .None }
+    if now - at >= USAGE_STATS_TTL_NS { return .None }
+    c.analytics.clone()
+}
+
+priv fn Core.usage_sources(mut core: Core) -> Vec<UsageSource> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<UsageSource> = []
+    let .Some(env) = core.env.clone() else { return out }
+    let profiles = core.agent_profiles()
+    for d in core.agents.registry.descriptors() {
+        if d.usage_source.is_none() { continue }
+        let executable: Option<str> = match core.agents.detections.get_view(d.id) {
+            .Some(r) => match r.status { .Installed { executable, .. } => .Some(executable.clone()), _ => .None }
+            .None => .None
+        }
+        let accounts: Vec<agents.usage.Account> = [agents.usage.Account {}]
+        for p in profiles {
+            if p.provider_id != d.id { continue }
+            if profile_config_dir(p, env) is .Some(dir) { accounts.push(agents.usage.Account { profile_id: .Some(p.id), config_dir: .Some(dir) }) }
+        }
+        out.push(UsageSource { descriptor: d.clone(), executable, accounts })
+    }
+    out
+}
+
+/// One collection on a worker; a sweep already running answers a second ask too.
+pub fn Core.sweep_usage(mut core: Core) needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if core.agents.usage_collecting { return }
+    let .Some(env) = core.env.clone() else { return }
+    let sources = core.usage_sources()
+    core.agents.usage_collecting = true
+    if !core.jobs.submit(Job.Agents { reply: .None, op: .CollectUsage { sources, env } }) { core.agents.usage_collecting = false }
+}
+
+pub fn Core.list_provider_usage(mut core: Core, reply: Reply) -> Answer needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if core.env.is_none() { return .Now(.Ok(.ProviderUsage(core.agents.usage.clone()))) }
+    core.agents.usage_waiters.push(reply)
+    core.sweep_usage()
+    if !core.agents.usage_collecting {
+        let _ = try core.agents.usage_waiters.pop()
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+/// Broadcast when a reading changed (`collected_at` advancing is not a change) or someone asked.
+pub fn Core.on_usage_collected(mut core: Core, move usage: Vec<proto.ProviderUsage>) needs { std.sys.Host, std.os.Libc } {
+    core.agents.usage_collecting = false
+    let changed = !same_usage(core.agents.usage, usage)
+    let waiters = std.mem.take(mut core.agents.usage_waiters)
+    core.agents.usage = usage.clone()
+    if changed || !waiters.is_empty() { core.broadcast(proto.DaemonEvent.ProviderUsageChanged { usage: usage.clone() }) }
+    for r in waiters { core.respond(r, .Ok(.ProviderUsage(usage.clone())), true) }
+    if !core.agents.usage_sweep_armed {
+        core.agents.usage_sweep_armed = true
+        let now = std.sys.Clock.now()
+        core.timers.push(Timer { at: now + USAGE_SWEEP_NS + now % USAGE_JITTER_NS, kind: .UsageSweep })
+    }
+}
+
+pub fn Core.on_usage_timer(mut core: Core) needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    core.agents.usage_sweep_armed = false
+    core.sweep_usage()
+}
+
+pub fn same_usage(a: [proto.ProviderUsage], b: [proto.ProviderUsage]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same_reading(b[i]) { return false } }
+    true
+}
+
+/// Each account the readings came from, on a worker. Every failure is no reading.
+pub fn collect_usage(sources: [UsageSource], env: proto.ResolvedEnvironment) -> Vec<proto.ProviderUsage> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let out: Vec<proto.ProviderUsage> = []
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        for s in sources {
+            for account in s.accounts {
+                if agents.usage.collect(s.descriptor, s.executable, env, account) is .Some(u) { out.push(u) }
+            }
+        }
+    }
+    out
+}
+
+/// Answered at once from a fresh scan of the same window, else after one on a worker.
+pub fn Core.usage_analytics(mut core: Core, reply: Reply, kind: proto.ClientKind, window_days: Option<u16>) -> Answer needs { std.sys.Fs, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: proto.Request.GetUsageAnalytics { window_days } })
+        return .Later
+    }
+    let asked = window_days ?? 0
+    let days: u16 = if asked == 0 { agents.usage.DEFAULT_WINDOW_DAYS } else { std.num.min(asked, agents.usage.MAX_WINDOW_DAYS) }
+    if core.agents.analytics.fresh(days, std.sys.Clock.now()) is .Some(a) { return .Now(.Ok(.UsageAnalytics(a))) }
+    core.agents.analytics.waiters.push((reply, days))
+    if core.agents.analytics.scanning.is_none() {
+        if !core.start_analytics(days) {
+            let _ = try core.agents.analytics.waiters.pop()
+            return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+        }
+    }
+    .Later
+}
+
+priv fn Core.start_analytics(mut core: Core, days: u16) -> bool needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let .Some(env) = core.env.clone() else { return false }
+    let profiles = core.agent_profiles()
+    core.agents.analytics.scanning = .Some(days)
+    if !core.jobs.submit(Job.Agents { reply: .None, op: .Analytics { window_days: days, env, profiles } }) {
+        core.agents.analytics.scanning = .None
+        return false
+    }
+    true
+}
+
+pub fn Core.on_analytics(mut core: Core, days: u16, move analytics: proto.UsageAnalytics) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    core.agents.analytics.scanning = .None
+    core.agents.analytics.window_days = days
+    core.agents.analytics.scanned_at = .Some(std.sys.Clock.now())
+    core.agents.analytics.analytics = .Some(analytics.clone())
+    let rest: Vec<(Reply, u16)> = []
+    for w in std.mem.take(mut core.agents.analytics.waiters) {
+        if w.1 == days { core.respond(w.0, .Ok(.UsageAnalytics(analytics.clone())), true) } else { rest.push(w) }
+    }
+    let next: Option<u16> = match rest.get_view(0) { .Some(w) => .Some(w.1), .None => .None }
+    core.agents.analytics.waiters = rest
+    if next is .Some(d) {
+        if !core.start_analytics(d) {
+            for w in std.mem.take(mut core.agents.analytics.waiters) { core.respond(w.0, .Err(proto.ProtocolError.internal("the daemon is shutting down")), true) }
+        }
+    }
+}

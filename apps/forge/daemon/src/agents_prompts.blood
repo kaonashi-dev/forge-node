@@ -1,0 +1,194 @@
+/// Cross-session text: bounded prompts into an agent, one checked line into a shell. Both are
+/// audited as context envelopes before a byte is written, and a write whose outcome is unknown
+/// is consumed, never replayed. The reactor is the only writer of a terminal's input queue, so a
+/// paste and its Enter cannot interleave with another request's bytes; typed input that arrives
+/// in the turn between them is held and written after the Enter.
+namespace daemon
+
+priv const PROMPT_SUBMIT_DELAY_NS: u64 = 100_000_000
+
+/// A prompt waiting for its agent to be hook-confirmed idle, bound to the terminal it was
+/// accepted for.
+@derive(Eq, Show)
+pub struct PendingPrompt {
+    pub text: str
+    pub submit: bool
+    pub terminal: proto.Id
+    pub context: proto.Id
+}
+
+/// Controls are removed (LF and TAB kept for a bracketed paste); size is refused, not cut.
+pub fn clean_prompt(text: str) -> Result<str, proto.ProtocolError> {
+    if text.len() > proto.MAX_PROMPT_BYTES { return .Err(proto.ProtocolError.invalid_request("prompt exceeds 8 KiB")) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0xc2 && i + 1 < text.len() && text.byte(i + 1) >= 0x80 && text.byte(i + 1) <= 0x9f {
+            i += 2
+            continue
+        }
+        let control = (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f
+        if !control { out.push_byte(b) }
+        i += 1
+    }
+    let cleaned = out.to_str() ?? ""
+    if cleaned.trim().is_empty() { return .Err(proto.ProtocolError.invalid_request("prompt is empty")) }
+    .Ok(cleaned)
+}
+
+/// Refused rather than stripped: a dropped LF would join two commands, a dropped TAB would
+/// change which file a completion picks.
+pub fn clean_command(command: str) -> Result<str, proto.ProtocolError> {
+    if command.len() > proto.MAX_PROMPT_BYTES { return .Err(proto.ProtocolError.invalid_request("command exceeds 8 KiB")) }
+    for i in 0..command.len() {
+        let b = command.byte(i)
+        let c1 = b == 0xc2 && i + 1 < command.len() && command.byte(i + 1) >= 0x80 && command.byte(i + 1) <= 0x9f
+        if b < 0x20 || b == 0x7f || c1 { return .Err(proto.ProtocolError.invalid_request("command must be one line without control characters")) }
+    }
+    if command.trim().is_empty() { return .Err(proto.ProtocolError.invalid_request("command is empty")) }
+    .Ok(command.clone())
+}
+
+pub fn hook_idle(s: proto.Session) -> bool { s.activity.state is .Idle && s.activity.evidence == .Some(proto.ActivityEvidence.Hook) }
+
+priv fn delivery(context: proto.Id, delivered: bool, submitted: bool) -> proto.Response {
+    .PromptDelivery { context_id: context, delivered, queued: !delivered, submitted }
+}
+
+priv fn Core.check_prompt_target(core: Core, session_id: proto.Id, when: proto.PromptDelivery, pending: PendingPrompt, new: bool) -> Result<proto.Id, proto.ProtocolError> {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if !(s.kind is .Agent) || !s.state.is_active() { return .Err(proto.ProtocolError.precondition_failed("target must be a live agent")) }
+    let .Some(terminal) = s.terminal_id else { return .Err(proto.ProtocolError.precondition_failed("agent has no terminal")) }
+    if terminal != pending.terminal { return .Err(proto.ProtocolError.precondition_failed("prompt belongs to an ended terminal")) }
+    if !hook_idle(s) && when is .IfIdle { return .Err(proto.ProtocolError.precondition_failed("target is not hook-confirmed idle")) }
+    match core.agents.pending_prompts.get_view(session_id) {
+        .Some(slot) => if new || slot.context != pending.context { return .Err(proto.ProtocolError.conflict("target already has a queued prompt")) }
+        .None => if !new { return .Err(proto.ProtocolError.precondition_failed("queued prompt was already consumed")) }
+    }
+    .Ok(terminal)
+}
+
+priv fn Core.audit(mut core: Core, context: proto.Id, caller: Option<proto.Id>, target: proto.Id, summary: str, text: str) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock } {
+    let envelope = proto.ContextEnvelope { id: context, source_session_id: caller, target_session_id: .Some(target), summary: .Some(summary.clone()), instructions: .Some(text.clone()), artifacts: [], git_context: .None, created_at: proto.Timestamp.now() }
+    match (try core.db.insert_envelope(envelope)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(proto.ProtocolError.internal(e.text()))
+    }
+}
+
+/// `SendSessionPrompt`: CR only while the agent is hook-confirmed idle, even for `Now`; one
+/// queued prompt per session, bound to the terminal generation it was accepted for.
+pub fn Core.send_prompt(mut core: Core, caller: Option<proto.Id>, session_id: proto.Id, text: str, submit: bool, when: proto.PromptDelivery) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let text = clean_prompt(text)?
+    if when is .Unknown { return .Err(proto.ProtocolError.invalid_request("unknown prompt delivery policy")) }
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    let .Some(terminal) = s.terminal_id else { return .Err(proto.ProtocolError.precondition_failed("target has no live terminal")) }
+    let live = s.state.is_active()
+    let stale = match core.agents.pending_prompts.get_view(session_id) { .Some(slot) => slot.terminal != terminal || !live, .None => false }
+    if stale { let _ = core.agents.pending_prompts.remove(session_id) }
+    let pending = PendingPrompt { text, submit, terminal, context: new_id() }
+    let _ = core.check_prompt_target(session_id, when, pending, true)?
+    if caller is .Some(id) && !core.sessions.contains(id) { return .Err(proto.ProtocolError.not_found("caller session")) }
+    core.audit(pending.context, caller, session_id, "Session prompt (accepted, not proof of delivery)", pending.text)?
+    core.deliver_prompt(session_id, pending, when)
+}
+
+/// The queued prompt for `session_id`, once a hook says it went idle. A failure is logged and the
+/// prompt dropped: the write may have happened.
+pub fn Core.deliver_pending_prompt(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc } {
+    let .Some(s) = core.sessions.get_view(session_id) else { return }
+    if !hook_idle(s) { return }
+    let .Some(pending) = core.agents.pending_prompts.get_cloned(session_id) else { return }
+    if core.check_prompt_target(session_id, .Queue, pending, false) is .Err(e) {
+        let _ = core.agents.pending_prompts.remove(session_id)
+        core.log.warn("queued prompt delivery failed; not replaying an uncertain write: ${e.text()}")
+        return
+    }
+    if core.deliver_prompt(session_id, pending, .Queue) is .Err(e) {
+        core.log.warn("queued prompt delivery failed; not replaying an uncertain write: ${e.text()}")
+    }
+}
+
+priv fn Core.deliver_prompt(mut core: Core, session_id: proto.Id, move pending: PendingPrompt, when: proto.PromptDelivery) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let idle = match core.sessions.get_view(session_id) { .Some(s) => hook_idle(s), .None => false }
+    let context = pending.context
+    if !idle && when is .Queue {
+        core.agents.pending_prompts.insert(session_id, pending)
+        return .Ok(delivery(context, false, false))
+    }
+    let terminal = pending.terminal
+    let modes = match core.terminals.get_view(terminal) { .Some(t) => t.engine.modes(), .None => return .Err(proto.ProtocolError.not_found("terminal")) }
+    let _ = core.agents.pending_prompts.remove(session_id)
+    if idle {
+        let now = proto.Timestamp.now()
+        let _ = core.sessions.modify(session_id) { s =>
+            s.activity = proto.apply_activity(s.activity, .Input, now)
+            s.last_activity_at = now.clone()
+        }
+        if core.sessions.get_cloned(session_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+    }
+    let text: str = if modes.bracketed_paste { pending.text.clone() } else { pending.text.replace("\n", " ").replace("\t", " ") }
+    let submitted = pending.submit && idle
+    if core.write_pty(terminal, term.paste(text, modes)) is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, e.message.clone())) }
+    if submitted {
+        core.agents.held_input.insert(terminal, [])
+        core.timers.push(Timer { at: std.sys.Clock.now() + PROMPT_SUBMIT_DELAY_NS, kind: .PromptSubmit { terminal_id: terminal } })
+    }
+    .Ok(delivery(context, true, submitted))
+}
+
+/// A PTY can coalesce even flushed writes, so the TUI gets a turn to apply the paste before
+/// Enter; input typed meanwhile follows the Enter.
+pub fn Core.submit_prompt(mut core: Core, terminal_id: proto.Id) {
+    let held = core.agents.held_input.remove(terminal_id) ?? []
+    let _ = core.write_pty(terminal_id, std.bytes.of_str("\r"))
+    for bytes in move held { let _ = core.write_pty(terminal_id, move bytes) }
+}
+
+/// Whether `bytes` were held behind a pending Enter.
+pub fn Core.hold_input(mut core: Core, terminal_id: proto.Id, bytes: [u8]) -> bool {
+    if !core.agents.held_input.contains(terminal_id) { return false }
+    let copy: Vec<u8> = []
+    for b in bytes { copy.push(b) }
+    let _ = core.agents.held_input.modify(terminal_id) { q => q.push(copy.clone()) }
+    true
+}
+
+/// `SendShellCommand`: one line, pasted with its CR only while the shell's own process group
+/// owns the terminal's foreground; a running job is never typed into.
+pub fn Core.send_shell_command(mut core: Core, caller: Option<proto.Id>, session_id: proto.Id, command: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let command = clean_command(command)?
+    if caller is .Some(id) && !core.sessions.contains(id) { return .Err(proto.ProtocolError.not_found("caller session")) }
+    let terminal = core.shell_terminal(session_id)?
+    core.check_shell_prompt(terminal)?
+    let context = new_id()
+    core.audit(context, caller, session_id, "Shell command (accepted, not proof of execution)", command)?
+    if core.shell_terminal(session_id)? != terminal { return .Err(proto.ProtocolError.precondition_failed("target terminal changed")) }
+    core.check_shell_prompt(terminal)?
+    let modes = match core.terminals.get_view(terminal) { .Some(t) => t.engine.modes(), .None => return .Err(proto.ProtocolError.not_found("terminal")) }
+    let bytes = term.paste(command, modes)
+    bytes.push('\r')
+    if core.write_pty(terminal, bytes) is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, e.message.clone())) }
+    .Ok(delivery(context, true, true))
+}
+
+priv fn Core.shell_terminal(core: Core, session_id: proto.Id) -> Result<proto.Id, proto.ProtocolError> {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if !(s.kind is .Shell) || !s.state.is_active() { return .Err(proto.ProtocolError.precondition_failed("target must be a live shell")) }
+    let .Some(t) = s.terminal_id else { return .Err(proto.ProtocolError.precondition_failed("shell has no terminal")) }
+    .Ok(t)
+}
+
+/// `tcgetpgrp` on the master is one non-blocking ioctl.
+priv fn Core.check_shell_prompt(core: Core, terminal_id: proto.Id) -> Result<(), proto.ProtocolError> needs { std.os.Libc } {
+    let .Some(t) = core.terminals.get_view(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let group = t.process_group
+    for i in 0..core.ptys.len() {
+        if core.ptys[i].terminal_id == terminal_id {
+            if core.ptys[i].child.foreground_process_group() == .Some(group) { return .Ok(()) }
+            return .Err(proto.ProtocolError.precondition_failed("shell is running a foreground job"))
+        }
+    }
+    .Err(proto.ProtocolError.not_found("terminal"))
+}

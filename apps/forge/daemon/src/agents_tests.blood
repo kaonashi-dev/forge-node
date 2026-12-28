@@ -1,0 +1,151 @@
+namespace daemon
+
+priv fn claude() -> proto.AgentDescriptor { agents.builtin("claude") ?? agents.builtins()[0].clone() }
+
+priv fn cursor() -> proto.AgentDescriptor { agents.builtin("cursor") ?? agents.builtins()[0].clone() }
+
+priv fn named(name: str, config_dir: Option<str>, executable: Option<str>) -> proto.AgentProfile {
+    proto.AgentProfile { id: proto.Id { hi: 1, lo: 2 }, provider_id: "claude", name: name.clone(), executable: executable.clone(), config_dir: config_dir.clone(), args: [], created_at: proto.Timestamp.unix_epoch() }
+}
+
+test "a profile is trimmed and refused where a launch could not honour it" {
+    let saved = validate_profile(named("  Personal ", .Some("  .claude-personal "), .Some("   ")), claude())
+    let .Ok(p) = saved else { assert false; return }
+    assert p.name == "Personal"
+    assert p.config_dir == .Some(".claude-personal")
+    assert p.executable.is_none()
+    let blank = validate_profile(named("   ", .None, .None), claude())
+    assert blank is .Err(e) && e.code is .InvalidRequest
+    let long = validate_profile(named("x".repeat(65), .None, .None), claude())
+    assert long is .Err(e) && e.code is .InvalidRequest
+    let unmovable = validate_profile(named("Cursor", .Some(".cursor-personal"), .None), cursor())
+    assert unmovable is .Err(e) && e.code is .InvalidRequest
+}
+
+test "a relative or tilde config directory lands under the launching user's home" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        let env = agents.testing.env_with_path([])
+        env.vars.push(("HOME", "/Users/someone"))
+        assert profile_config_dir(named("P", .Some(".claude-personal"), .None), env) == .Some("/Users/someone/.claude-personal")
+        assert profile_config_dir(named("P", .Some("~/.claude-tilde"), .None), env) == .Some("/Users/someone/.claude-tilde")
+        assert profile_config_dir(named("P", .Some("/Volumes/x/claude"), .None), env) == .Some("/Volumes/x/claude")
+        assert profile_config_dir(named("P", .None, .None), env).is_none()
+    }
+}
+
+test "only an executable regular file is a profile's binary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-agents")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = agents.testing.write_script(dir.path(), "claude-personal", "exit 0")?
+        assert executable_file(script)
+        let plain = std.path.join(dir.path(), "notes")
+        agents.testing.write_text(plain, "x")?
+        assert !executable_file(plain)
+        assert !executable_file(dir.path())
+        assert !executable_file(std.path.join(dir.path(), "missing"))
+    }
+}
+
+test "a prompt keeps line breaks for a bracketed paste and loses every other control" {
+    assert clean_prompt("hello\u{1b}[Z\r\u{7}\n\tworld") == .Ok("hello[Z\n\tworld")
+    assert clean_prompt("a\u{85}b") == .Ok("ab")
+    assert clean_prompt("\u{7}\r") is .Err(e) && e.message == "prompt is empty"
+    assert clean_prompt("x".repeat(proto.MAX_PROMPT_BYTES + 1)) is .Err(e) && e.code is .InvalidRequest
+    assert clean_prompt("x".repeat(proto.MAX_PROMPT_BYTES)).is_ok()
+}
+
+test "a shell command refuses controls instead of joining lines" {
+    assert clean_command("ls -la") == .Ok("ls -la")
+    assert clean_command("ls\nrm -rf x").is_err()
+    assert clean_command("ls\tx").is_err()
+    assert clean_command("a\u{9b}b").is_err()
+    assert clean_command("  ").is_err()
+    assert clean_command("x".repeat(proto.MAX_PROMPT_BYTES + 1)).is_err()
+}
+
+test "each cross-profile mode bounds reads and control of another account" {
+    let work: Option<proto.Id> = .Some(proto.Id { hi: 7, lo: 7 })
+    let personal: Option<proto.Id> = .None
+    let cases: Vec<(CrossMode, CrossAccess, bool)> = [(.Off, .Read, false), (.Off, .Control, false), (.Read, .Read, true), (.Read, .Control, false), (.Full, .Read, true), (.Full, .Control, true)]
+    for c in cases {
+        assert cross_allows(c.0, .Some(work), .Some(personal), c.1) == c.2
+        assert cross_allows(c.0, .Some(work), .Some(work), c.1)
+        assert cross_allows(c.0, .None, .Some(work), c.1)
+        assert cross_allows(c.0, .Some(work), .None, c.1)
+    }
+}
+
+test "an unknown cross-profile mode fails closed" {
+    assert CrossMode.parse(" read ") == .Read
+    assert CrossMode.parse("full") == .Full
+    assert CrossMode.parse("off") == .Off
+    assert CrossMode.parse("everything") == .Off
+    let refusal = cross_refusal(.Read, .Control)
+    assert refusal.code is .PreconditionFailed
+    assert (refusal.details ?? "").contains("policy:cross_profile")
+}
+
+test "a context field is trimmed, blank dropped and cut at a character boundary" {
+    assert clamp_field(.Some("  ")).is_none()
+    assert clamp_field(.Some(" ok ")) == .Some("ok")
+    let long = "é".repeat(MAX_CONTEXT_FIELD_BYTES)
+    let clamped = clamp_field(.Some(long)) ?? ""
+    assert clamped.len() <= MAX_CONTEXT_FIELD_BYTES + 3
+    assert clamped.ends_with("…")
+}
+
+test "a handoff names its source and sections and cites the transcript" {
+    let envelope = proto.ContextEnvelope { id: proto.Id { hi: 1, lo: 1 }, source_session_id: .Some(proto.Id { hi: 2, lo: 2 }), target_session_id: .None, summary: .Some("done planner"), instructions: .Some("implement the plan"), artifacts: [], git_context: .None, created_at: proto.Timestamp.unix_epoch() }
+    let text = format_delivery(envelope, "Planner", .Some("line one\nline two"))
+    assert text.contains("From session")
+    assert text.contains("(Planner)")
+    assert text.contains("Summary: done planner")
+    assert text.contains("Instructions:\nimplement the plan")
+    assert text.contains("Cited transcript:\n```\nline one\nline two\n```")
+    assert text.ends_with("--- end forge context ---\n")
+}
+
+test "a context paste follows the terminal's bracketed-paste mode and adds no newline" {
+    let plain = encode_context_paste("review this\n", "Planner", proto.TermModes {})
+    let text = std.text.from_utf8(plain.clone())?
+    assert text == "Forge context from Planner: review this\n"
+    let bracketed = encode_context_paste("review this\n", "Planner", proto.TermModes { bracketed_paste: true })
+    let n = bracketed.len()
+    assert bracketed.view_of()[n - 6..].eq(b"\x1b[201~")
+}
+
+test "usage readings that differ only in when they were taken are the same" {
+    let a = proto.ProviderUsage { provider_id: "claude", windows: [proto.UsageWindow { used_percent: 40, window: "5h", resets_at: .None }], collected_at: proto.Timestamp.unix_epoch() }
+    let later = a.clone()
+    later.collected_at = proto.Timestamp.from_unix_secs(60) ?? proto.Timestamp.unix_epoch()
+    assert same_usage([a.clone()], [later])
+    let moved = a.clone()
+    moved.windows = [proto.UsageWindow { used_percent: 41, window: "5h", resets_at: .None }]
+    assert !same_usage([a.clone()], [moved])
+    assert !same_usage([a], [])
+}
+
+test "an analytics scan answers only its own window until the TTL passes" {
+    provide { std.sys.Clock.Fixed } {
+        let c = UsageStatsCache { scanned_at: .Some(1_000), window_days: 30, analytics: .Some(proto.UsageAnalytics.empty(30)) }
+        assert c.fresh(30, 1_000 + USAGE_STATS_TTL_NS - 1).is_some()
+        assert c.fresh(7, 1_000).is_none()
+        assert c.fresh(30, 1_000 + USAGE_STATS_TTL_NS).is_none()
+        assert UsageStatsCache {}.fresh(30, 0).is_none()
+    }
+}
+
+test "a resolved transcript outlives its process and a new pid looks again" {
+    provide { std.sys.Host } {
+        let known: Option<(u32, str)> = .Some((7, "/a"))
+        let (found, path) = resolve_conversation("claude", .None, "/nowhere", .Some(7), known)
+        assert found.is_none()
+        assert path == .Some("/a")
+        let (found, path) = resolve_conversation("claude", .None, "/nowhere", .Some(8), known)
+        assert found.is_none()
+        assert path == .Some("/a")
+        let (_, none) = resolve_conversation("claude", .None, "/nowhere", .None, .None)
+        assert none.is_none()
+    }
+}

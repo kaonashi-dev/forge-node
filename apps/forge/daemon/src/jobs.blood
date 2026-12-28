@@ -30,6 +30,7 @@ pub linear enum Job {
     /// Signal each group, wait out the grace while any lives, then SIGKILL the survivors.
     KillGroups { reply: Reply, groups: Vec<(i32, i32)>, grace_ns: u64, then: AfterKill }
     Files { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
+    Agents { reply: Option<Reply>, op: AgentOp }
 }
 
 @derive(Eq, Show)
@@ -50,6 +51,7 @@ pub linear enum Done {
     Killed { reply: Reply, then: AfterKill, failed: u64 }
     /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
     Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
+    Agents { reply: Option<Reply>, out: AgentOut }
 }
 
 pub linear struct Jobs {
@@ -60,19 +62,25 @@ pub linear struct Jobs {
     pub workers: Vec<std.sys.Thread<()>>
     /// Raised at shutdown, for PTY readers whose terminal never reaches EOF.
     pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Held until shutdown: the last reader's `Sink` going away would close `pty` for every
+    /// terminal started after it.
+    pub pty_hold: std.sync.Sink<PtyEvent>
 }
 
 /// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
 /// startup, through `std.sys.Env.Fixed`: the live service is not shareable across threads.
-pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } fails { std.sys.IoError } {
+pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
     let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
+    let pty: std.sync.Channel<PtyEvent> = std.sync.Channel.new(PTY_QUEUE)
+    let pty_hold = pty.sink()
     let jobs = Jobs {
         queue: std.sync.Channel.unbounded()
         done: std.sync.Channel.unbounded()
-        pty: std.sync.Channel.new(PTY_QUEUE)
+        pty
         waker
         workers: Vec.new_linear()
         stop: std.sync.Shared.new_atomic<u64>(0)
+        pty_hold
     }
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
     for _ in 0..WORKERS {
@@ -98,7 +106,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
     jobs
 }
 
-priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
@@ -129,7 +137,7 @@ pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, st
     }
 }
 
-pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
     match move job {
         .CaptureEnv { shell, term, terminfo_dir } => {
             let env = capture_environment(shell)
@@ -201,6 +209,7 @@ pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Cloc
             let (body, changed) = run_file_op(workspace_id, root, move op)
             .Answered { reply, body, workspace_id, changed }
         }
+        .Agents { reply, op } => .Agents { reply, out: run_agent_op(move op) }
     }
 }
 
@@ -235,7 +244,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
             let _ = child.close()
         }
         .Discard { child } => { let _ = child.kill_and_close() }
-        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
+        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } | .Agents { .. } => {}
     }
 }
 
@@ -245,13 +254,14 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
             .Ok(c) => { let _ = c.kill_and_close() }
             .Err(_) => {}
         }
-        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
+        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } | .Agents { .. } => {}
     }
 }
 
 /// Closes the queue, lets each worker finish its job, and joins them.
 pub fn Jobs.shutdown(move jobs: Jobs) needs { pty.PtySys, std.os.Libc } {
-    let Jobs { queue, done, pty, waker, workers, stop } = move jobs
+    let Jobs { queue, done, pty, waker, workers, stop, pty_hold } = move jobs
+    std.sync.Sink.release(move pty_hold)
     std.sync.Shared.release_atomic(move stop)
     std.sync.Channel.close(queue)
     workers.drain_with { move t => std.sys.Thread.join(move t) }
