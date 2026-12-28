@@ -1,0 +1,344 @@
+namespace review
+
+/// The category of nits: a finding in it without a rule is never above `Severity.Nit`.
+pub const STYLE: str = "style"
+pub const CATEGORIES: [str; 5] = ["logic", "security", "performance", "style", "docs"]
+const CF_MAX_FINDINGS_LIMIT: i64 = 200
+const CF_MAX_CONTEXT_BYTES: i64 = 262144
+
+@derive(Copy, Eq, Show)
+pub enum Strictness {
+    Relajado
+    Normal
+    Estricto
+}
+
+/// On/off per entry of `CATEGORIES`, in that order.
+@derive(Copy, Eq, Show)
+pub struct Categories {
+    pub on: [bool; 5] = [true, true, true, true, false]
+}
+
+priv fn cf_category_at(name: str) -> Option<u64> {
+    for i in 0..CATEGORIES.len() {
+        if CATEGORIES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// `None` for a category outside `CATEGORIES`.
+pub fn Categories.get(c: Categories, name: str) -> Option<bool> {
+    match cf_category_at(name) {
+        .Some(at) => .Some(c.on[at])
+        .None => .None
+    }
+}
+
+/// `false` for a category outside `CATEGORIES`, which is left alone.
+pub fn Categories.set(mut c: Categories, name: str, on: bool) -> bool {
+    match cf_category_at(name) {
+        .Some(at) => {
+            c.on[at] = on
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn Categories.enabled(c: Categories) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..CATEGORIES.len() {
+        if c.on[i] { out.push(CATEGORIES[i].clone()) }
+    }
+    out
+}
+
+/// `[context]`: repository-relative files read after `.forge/review/context.md`.
+@derive(Eq, Show)
+pub struct ContextSettings {
+    /// `AGENTS.md` and `CLAUDE.md` at the checkout root, before `include`.
+    pub project_docs: bool = true
+    pub include: Vec<str> = []
+    /// The budget for every context file together.
+    pub max_bytes: u64 = 65536
+}
+
+/// `[graph]`: the codebase graph and the other projects it may read.
+@derive(Eq, Show)
+pub struct GraphSettings {
+    pub enabled: bool = true
+    pub cross_repo: bool = false
+    /// Registered Forge projects, by name or by a path relative to the workspace.
+    pub repos: Vec<str> = []
+}
+
+/// How severe a finding an auto-approvable run may hold.
+@derive(Copy, Eq, Show)
+pub enum RiskCeiling {
+    /// No findings but nits.
+    Low
+    Medium
+    High
+    /// Anything but P0.
+    Critical
+}
+
+/// `[review.auto_approve]`: when a run would pass without a person. Forge computes the answer
+/// and never acts on it.
+@derive(Copy, Eq, Show)
+pub struct AutoApprove {
+    pub enabled: bool = false
+    pub risk_ceiling: RiskCeiling = .Low
+    pub min_score: f32 = 5.0
+    pub require_clean_diff: bool = true
+}
+
+/// `.forge/review/config.toml`; every key it does not know is ignored.
+@derive(Eq, Show)
+pub struct Config {
+    pub language: str = "en"
+    /// Checked against the presets by `resolve`, not here.
+    pub default_preset: str = "standard"
+    /// `None` is `auto`: the tier is chosen from the diff, see `auto_tier`.
+    pub default_tier: Option<proto.Tier> = .None
+    pub strictness: Strictness = .Normal
+    pub max_findings: u64 = 40
+    /// A finding the model rates below this is dropped; `0.0..=1.0`.
+    pub min_confidence: f32 = 0.5
+    pub categories: Categories = Categories {}
+    pub context: ContextSettings = ContextSettings {}
+    /// Globs over repository-relative paths, `[ignore] paths`.
+    pub ignore: Vec<str> = []
+    pub graph: GraphSettings = GraphSettings {}
+    /// `[kb] enabled`: the knowledge base in `standard` and `deep` packs.
+    pub kb_enabled: bool = true
+    pub auto_approve: AutoApprove = AutoApprove {}
+    /// Instructions under the preset's, lowest first. Filled by the caller, never from
+    /// `config.toml`.
+    pub base_instructions: Vec<str> = []
+    /// `skills`, under the preset's; the caller puts the daemon's first.
+    pub skills: Vec<str> = []
+}
+
+priv fn cf_number(v: toml.Value) -> Option<f64> {
+    match v {
+        .Float(n) => if n.is_nan() { .None } else { .Some(n) }
+        .Int(n) => .Some(n.to_f64())
+        _ => .None
+    }
+}
+
+priv fn cf_clamp_i64(n: i64, lo: i64, hi: i64) -> i64 { if n < lo { lo } else if n > hi { hi } else { n } }
+
+priv fn cf_clamp_f64(n: f64, lo: f64, hi: f64) -> f64 { if n < lo { lo } else if n > hi { hi } else { n } }
+
+/// Never fails: a bad file or value keeps the default and explains why in a note.
+pub fn Config.parse(text: str) -> (Config, Vec<str>) {
+    let config = Config {}
+    let notes: Vec<str> = []
+    let table = toml_table(text) catch {
+        TomlError { message } => {
+            notes.push(".forge/review/config.toml is not valid TOML, defaults used: $message")
+            return (config, notes)
+        }
+    }
+    match table.get("language") {
+        .None => {}
+        .Some(.Str(language)) if !utrim(language).is_empty() => config.language = utrim(language)
+        .Some(_) => notes.push("review config: `language` must be a non-empty string")
+    }
+    match table.get("default_preset") {
+        .None => {}
+        .Some(.Str(id)) if !utrim(id).is_empty() => config.default_preset = utrim(id)
+        .Some(_) => notes.push("review config: `default_preset` must be a non-empty string; $DEFAULT_PRESET used")
+    }
+    match table.get("default_tier") {
+        .None => {}
+        .Some(.Str(name)) if name == "auto" => config.default_tier = .None
+        .Some(v) => {
+            let parsed: Option<proto.Tier> = match v {
+                .Str(name) => proto.Tier.parse(name)
+                _ => .None
+            }
+            match parsed {
+                .Some(tier) => config.default_tier = .Some(tier)
+                .None => notes.push("review config: `default_tier` must be auto, quick, standard or deep; auto used")
+            }
+        }
+    }
+    match table.get("strictness") {
+        .None => {}
+        .Some(.Str(name)) if name == "relajado" => config.strictness = .Relajado
+        .Some(.Str(name)) if name == "normal" => config.strictness = .Normal
+        .Some(.Str(name)) if name == "estricto" => config.strictness = .Estricto
+        .Some(_) => notes.push("review config: `strictness` must be relajado, normal or estricto; normal used")
+    }
+    match table.get("max_findings") {
+        .None => {}
+        .Some(.Int(n)) => {
+            let clamped = cf_clamp_i64(n, 1, CF_MAX_FINDINGS_LIMIT)
+            if clamped != n {
+                notes.push("review config: `max_findings` $n is outside 1..=$CF_MAX_FINDINGS_LIMIT; $clamped used")
+            }
+            config.max_findings = clamped.to_u64()
+        }
+        .Some(_) => notes.push("review config: `max_findings` must be an integer; 40 used")
+    }
+    if table.get("min_confidence") is .Some(value) {
+        match cf_number(value) {
+            .Some(n) => {
+                let clamped = cf_clamp_f64(n, 0.0, 1.0)
+                if clamped != n {
+                    notes.push("review config: `min_confidence` ${rust_f64(n)} is outside 0..=1; ${rust_f64(clamped)} used")
+                }
+                config.min_confidence = clamped.to_f32()
+            }
+            .None => notes.push("review config: `min_confidence` must be a number; 0.5 used")
+        }
+    }
+    match table.get("categories") {
+        .None => {}
+        .Some(.Table(_)) => {
+            for entry in toml_entries(table.get("categories") ?? toml.Value.Table { entries: [] }) {
+                let set = match toml_bool(entry.value) {
+                    .Some(on) => config.categories.set(entry.key, on)
+                    .None => false
+                }
+                if !set {
+                    notes.push("review config: ignored `[categories] ${entry.key}`, not a known category set to true or false")
+                }
+            }
+        }
+        .Some(_) => notes.push("review config: `[categories]` must be a table")
+    }
+    if table.get("context") is .Some(context) { cf_parse_context(context, mut config.context, mut notes) }
+    if table.get("ignore") is .Some(ignore) {
+        if ignore.get("paths") is .Some(paths) {
+            match toml_array(paths) {
+                .Some(items) => {
+                    for path in items {
+                        match path {
+                            .Str(glob) if glob_valid(glob) => config.ignore.push(glob.clone())
+                            _ => notes.push("review config: ignored an invalid `[ignore] paths` entry ${toml_show(path)}")
+                        }
+                    }
+                }
+                .None => notes.push("review config: `[ignore] paths` must be a list")
+            }
+        }
+    }
+    match table.get("graph") {
+        .None => {}
+        .Some(.Table(_)) => cf_parse_graph(table.get("graph") ?? table.clone(), mut config.graph, mut notes)
+        .Some(_) => notes.push("review config: `[graph]` must be a table")
+    }
+    let auto: Option<toml.Value> = match table.get("review") {
+        .Some(review) => review.get("auto_approve")
+        .None => .None
+    }
+    match auto {
+        .None => {}
+        .Some(.Table(_)) => cf_parse_auto_approve(auto ?? table.clone(), mut config.auto_approve, mut notes)
+        .Some(_) => notes.push("review config: `[review.auto_approve]` must be a table")
+    }
+    match table.get("kb") {
+        .None => {}
+        .Some(.Table(_)) => cf_parse_bool(table.get("kb") ?? table.clone(), "kb", "enabled", mut config.kb_enabled, mut notes)
+        .Some(_) => notes.push("review config: `[kb]` must be a table")
+    }
+    if table.get("skills") is .Some(skills) { config.skills = parse_skills(skills, "review config", mut notes) }
+    if table.get("security").is_some() {
+        notes.push("review config: `[security]` is ignored; the sandbox checks policy is the daemon's `[review]` sandbox_network and sandbox_env_whitelist")
+    }
+    (config, notes)
+}
+
+/// A float as Rust's `{}` prints it: an integral value keeps no fraction (`2`, not `2.0`).
+pub fn rust_f64(n: f64) -> str {
+    let text = "$n"
+    match strip_suffix(text, ".0") {
+        .Some(whole) => whole
+        .None => text
+    }
+}
+
+priv fn cf_parse_auto_approve(table: toml.Value, mut settings: AutoApprove, mut notes: Vec<str>) {
+    let section = "review.auto_approve"
+    cf_parse_bool(table, section, "enabled", mut settings.enabled, mut notes)
+    cf_parse_bool(table, section, "require_clean_diff", mut settings.require_clean_diff, mut notes)
+    match table.get("risk_ceiling") {
+        .None => {}
+        .Some(.Str(name)) if name == "low" => settings.risk_ceiling = .Low
+        .Some(.Str(name)) if name == "medium" => settings.risk_ceiling = .Medium
+        .Some(.Str(name)) if name == "high" => settings.risk_ceiling = .High
+        .Some(.Str(name)) if name == "critical" => settings.risk_ceiling = .Critical
+        .Some(_) => notes.push("review config: `[$section] risk_ceiling` must be low, medium, high or critical; low used")
+    }
+    let .Some(value) = table.get("min_score") else { return }
+    match cf_number(value) {
+        .Some(score) if score >= 0.0 && score <= 5.0 => settings.min_score = score.to_f32()
+        _ => notes.push("review config: `[$section] min_score` must be a number in 0..=5; 5 used")
+    }
+}
+
+priv fn cf_parse_bool(table: toml.Value, section: str, key: str, mut out: bool, mut notes: Vec<str>) {
+    match table.get(key) {
+        .None => {}
+        .Some(.Bool(on)) => out = on
+        .Some(_) => notes.push("review config: `[$section] $key` must be true or false; ${if out { "true" } else { "false" }} used")
+    }
+}
+
+priv fn cf_parse_graph(graph: toml.Value, mut settings: GraphSettings, mut notes: Vec<str>) {
+    cf_parse_bool(graph, "graph", "enabled", mut settings.enabled, mut notes)
+    cf_parse_bool(graph, "graph", "cross_repo", mut settings.cross_repo, mut notes)
+    let .Some(repos) = graph.get("repos") else { return }
+    match toml_array(repos) {
+        .Some(items) => {
+            for repo in items {
+                let name = match repo {
+                    .Str(s) => utrim(s)
+                    _ => ""
+                }
+                if name.is_empty() {
+                    notes.push("review config: ignored an invalid `[graph] repos` entry ${toml_show(repo)}")
+                } else {
+                    settings.repos.push(name)
+                }
+            }
+        }
+        .None => notes.push("review config: `[graph] repos` must be a list")
+    }
+}
+
+priv fn cf_parse_context(context: toml.Value, mut settings: ContextSettings, mut notes: Vec<str>) {
+    match context.get("project_docs") {
+        .None => {}
+        .Some(.Bool(on)) => settings.project_docs = on
+        .Some(_) => notes.push("review config: `[context] project_docs` must be true or false")
+    }
+    if context.get("include") is .Some(include) {
+        match toml_array(include) {
+            .Some(paths) => {
+                for path in paths {
+                    match path {
+                        .Str(s) if !utrim(s).is_empty() => settings.include.push(s.clone())
+                        _ => notes.push("review config: ignored an invalid `[context] include` entry ${toml_show(path)}")
+                    }
+                }
+            }
+            .None => notes.push("review config: `[context] include` must be a list")
+        }
+    }
+    match context.get("max_bytes") {
+        .None => {}
+        .Some(.Int(n)) => {
+            let clamped = cf_clamp_i64(n, 1, CF_MAX_CONTEXT_BYTES)
+            if clamped != n {
+                notes.push("review config: `[context] max_bytes` $n is outside 1..=$CF_MAX_CONTEXT_BYTES; $clamped used")
+            }
+            settings.max_bytes = clamped.to_u64()
+        }
+        .Some(_) => notes.push("review config: `[context] max_bytes` must be an integer")
+    }
+}

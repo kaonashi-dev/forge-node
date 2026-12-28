@@ -1,0 +1,125 @@
+namespace review
+
+// The review package's only subprocess launcher, kept small so the daemon's shared process
+// package can replace it. The child leads its own process group, and `IoChild.abort` signals
+// that group by its negative id and reaps the leader; each pipe keeps only its last `tail`
+// bytes.
+
+/// How long a wait in poll may last before the leader is checked again: a descendant that keeps
+/// the pipes open would otherwise hide the leader's exit until the timeout.
+const RP_SLICE_NS: u64 = 50000000
+/// How long the pipes are drained once the leader has exited.
+const RP_REAP_GRACE_NS: u64 = 5000000000
+const RP_CHUNK: u64 = 65536
+
+priv struct RpOutcome {
+    /// `None` when the leader died of a signal, or was killed by the timeout.
+    exit_code: Option<i32>
+    timed_out: bool
+    stdout: str
+    stderr: str
+    elapsed_ns: u64
+}
+
+priv struct RpTail {
+    bytes: std.bytes.Bytes
+    eof: bool = false
+}
+
+priv fn rp_keep_tail(mut tail: RpTail, chunk: std.bytes.Bytes, cap: u64) {
+    tail.bytes.push_bytes(chunk.view_of())
+    let len = tail.bytes.len()
+    if len > cap {
+        let kept = std.bytes.Bytes.with_capacity(cap)
+        kept.push_bytes(tail.bytes.view_of()[len - cap..])
+        tail.bytes = kept
+    }
+}
+
+/// Reads what one pipe has within `wait_ns`, answering how many bytes came; a quiet pipe is not
+/// an error.
+priv fn rp_read(mut child: std.sys.IoChild, stdout: bool, mut tail: RpTail, wait_ns: u64, cap: u64) -> u64 fails { std.sys.IoError } {
+    if tail.eof { return 0 }
+    let chunk = std.bytes.Bytes.with_capacity(RP_CHUNK)
+    let n = try { if stdout { child.read_stdout_within(mut chunk, wait_ns)? } else { child.read_stderr_within(mut chunk, wait_ns)? } } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut || kind is .WouldBlock { return 0 }
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    if n == 0 {
+        tail.eof = true
+        return 0
+    }
+    rp_keep_tail(mut tail, chunk, cap)
+    n
+}
+
+priv fn rp_exit_code(exit: std.sys.Exit) -> Option<i32> {
+    match exit {
+        .Code { code } => .Some(code.to_i32())
+        _ => .None
+    }
+}
+
+/// Runs `program` with exactly `env`, in `cwd`, stdin closed, until it exits or `timeout_ns`
+/// passes; the whole group is killed either way, since a backgrounded descendant would keep
+/// running.
+priv fn rp_run(program: str, args: [str], cwd: str, env: [(str, str)], timeout_ns: u64, tail_cap: u64) -> RpOutcome needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let entries: Vec<str> = []
+    for pair in env { entries.push("${pair.0}=${pair.1}") }
+    cmd.env = .Some(entries)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let out = RpTail { bytes: std.bytes.Bytes.new() }
+    let err = RpTail { bytes: std.bytes.Bytes.new() }
+    let pumped = try rp_pump(mut child, mut out, mut err, started + timeout_ns, tail_cap)
+    child.abort()
+    let exit: Option<std.sys.Exit> = match pumped {
+        .Ok(e) => e
+        .Err(e) => fail e
+    }
+    let timed_out = exit.is_none()
+    RpOutcome {
+        exit_code: rp_exit_code(exit ?? .Unknown), timed_out
+        stdout: std.text.from_utf8_lossy(out.bytes.view_of()), stderr: std.text.from_utf8_lossy(err.bytes.view_of())
+        elapsed_ns: std.sys.Clock.now() - started
+    }
+}
+
+/// Reads both pipes until the leader exits, answering its exit, or until `deadline`, answering
+/// `None`; the caller kills the group whatever happens here.
+priv fn rp_pump(mut child: std.sys.IoChild, mut out: RpTail, mut err: RpTail, deadline: u64, tail_cap: u64) -> Option<std.sys.Exit> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let exit: Option<std.sys.Exit> = .None
+    loop {
+        if child.try_wait()? is .Some(e) {
+            exit = .Some(e)
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let slice = std.num.min(deadline - now, RP_SLICE_NS)
+        if !out.eof {
+            let _ = rp_read(mut child, true, mut out, slice, tail_cap)?
+            let _ = rp_read(mut child, false, mut err, 0, tail_cap)?
+        } else if !err.eof {
+            let _ = rp_read(mut child, false, mut err, slice, tail_cap)?
+        } else {
+            if child.wait_within(slice)? is .Some(e) {
+                exit = .Some(e)
+                break
+            }
+        }
+    }
+    // What the leader wrote before it exited is already in the pipes; read it without waiting,
+    // and leave whatever it left running to the caller's kill.
+    let drain_until = std.sys.Clock.now() + RP_REAP_GRACE_NS
+    loop {
+        let got = rp_read(mut child, true, mut out, 0, tail_cap)? + rp_read(mut child, false, mut err, 0, tail_cap)?
+        if got == 0 || std.sys.Clock.now() >= drain_until { break }
+    }
+    exit
+}
