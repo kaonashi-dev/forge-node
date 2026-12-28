@@ -45,6 +45,7 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
     if core.resetting && !(request is .FactoryReset) {
         return .Now(.Err(proto.ProtocolError.conflict("factory reset is in progress")))
     }
+    if core.spec_refuses_launch(reply.client, request) is .Some(e) { return .Now(.Err(e)) }
     let request = match core.agents_intercept(reply, kind, move request) {
         .Answered(answer) => return answer
         .Pass(r) => r
@@ -157,6 +158,13 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes } => core.send_context(reply, kind, proto.Request.SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes })
         .ListContextEnvelopes { session_id } => .Now(core.list_context_envelopes(session_id))
         .OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft } => core.open_pull_request_with_agent(reply, kind, PrAgentAsk { workspace_id, provider_id, profile_id, draft })
+        .StartSpecRun { workspace_id, name, source, planner, coder, options, draft } => core.start_spec_run(reply, kind, proto.Request.StartSpecRun { workspace_id, name, source, planner, coder, options, draft })
+        .SaveSpecArtifact { spec_run_id, caller_session_id, kind: artifact, content, artifact_url } => core.save_spec_artifact(reply, spec_run_id, caller_session_id, artifact, content, artifact_url)
+        .SubmitSpecReport { spec_run_id, caller_session_id, content, artifact_url } => core.submit_spec_report(reply, spec_run_id, caller_session_id, content, artifact_url)
+        .SpecRound { spec_run_id, caller_session_id, findings } => core.spec_round(reply, kind, proto.Request.SpecRound { spec_run_id, caller_session_id, findings })
+        .SpecGate { spec_run_id, caller_session_id, gate, decision } => core.spec_gate(reply, kind, proto.Request.SpecGate { spec_run_id, caller_session_id, gate, decision })
+        .GetSpecRun { spec_run_id } => .Now(core.spec_run_detail(spec_run_id))
+        .ReportAttempt { caller_session_id, attempt_id, outcome, summary, verification, result_file, .. } => core.report_spec_attempt(reply, caller_session_id, attempt_id, outcome, summary, verification, result_file)
         other => .Now(.Err(not_available(request_name(other))))
     }
 }
@@ -205,8 +213,8 @@ pub fn Core.snapshot(mut core: Core) -> proto.Response needs { std.sys.Fs, std.s
         app_state
         external_agents: []
         pull_requests: core.gitops.cache.snapshot()
-        runs: []
-        spec_runs: []
+        runs: core.spec_ledger_views()
+        spec_runs: core.spec_run_list()
         usage: []
     }
     let notices = std.mem.take(mut core.pending_notices)

@@ -16,5 +16,6 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "forge_review", source: .Path { path: "../pkg/review" }, caps: [.Process, .Env, .Clock, .Fs] }
     ]
 }

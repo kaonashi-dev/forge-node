@@ -45,6 +45,7 @@ pub linear enum Job {
     PrepareTask { token: u64, action: proto.ProjectAction, root: str, reserved: Vec<u16>, prior: Option<u16> }
     ProbePort { session_id: proto.Id, terminal_id: proto.Id, port: u16 }
     Agents { reply: Option<Reply>, op: AgentOp }
+    Spec(SpecJob)
 }
 
 @derive(Eq, Show)
@@ -82,6 +83,7 @@ pub linear enum Done {
     TaskPrepared { token: u64, launch: Result<TaskLaunch, proto.ProtocolError> }
     PortProbed { session_id: proto.Id, terminal_id: proto.Id, port: u16, answered: bool }
     Agents { reply: Option<Reply>, out: AgentOut }
+    Spec(SpecDone)
 }
 
 pub linear struct Jobs {
@@ -269,6 +271,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
         .PrepareTask { token, action, root, reserved, prior } => .TaskPrepared { token, launch: prepare_launch(action, root, reserved, prior) }
         .ProbePort { session_id, terminal_id, port } => .PortProbed { session_id, terminal_id, port, answered: port_answers(port) }
         .Agents { reply, op } => .Agents { reply, out: run_agent_op(move op, reaped) }
+        .Spec(j) => .Spec(run_spec_job(move j))
     }
 }
 
@@ -309,6 +312,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .EditorOpen { .. } | .EditorSave { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRename { .. } | .LaneFiles { .. } => {}
         .ResolveWatch { .. } | .EditorDiagnostics { .. } => {}
         .SuggestActions { .. } | .PrepareTask { .. } | .ProbePort { .. } => {}
+        .Spec(_) => {}
     }
 }
 
@@ -324,6 +328,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         .EditorOpened { .. } | .EditorSaved { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRenamed { .. } | .LaneAnswered { .. } => {}
         .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } | .EditorDiagnostics { .. } => {}
         .TaskPrepared { .. } | .PortProbed { .. } => {}
+        .Spec(_) => {}
     }
 }
 

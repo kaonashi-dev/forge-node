@@ -47,10 +47,24 @@ pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.
             return
         }
     }
-    if !core.projects.contains(project_id) {
-        core.respond(reply, .Err(proto.ProtocolError.not_found("project")), true)
-        return
+    match core.adopt_new_worktree(project_id, branch, name, path, canonical) {
+        .Ok(id) => {
+            if move child is .Some(plan) {
+                core.start_provisioning(id, .Created, .None)
+                if core.launch_child(reply, id, move plan) is .Err(e) { core.respond(reply, .Err(e), true) }
+                return
+            }
+            core.respond(reply, .Ok(.Ack), true)
+            core.start_provisioning(id, .Created, .None)
+        }
+        .Err(e) => core.respond(reply, .Err(e), true)
     }
+}
+
+/// The row of a worktree just created on disk, persisted and broadcast; provisioning is the
+/// caller's to start.
+pub fn Core.adopt_new_worktree(mut core: Core, project_id: proto.Id, branch: str, name: Option<str>, path: str, canonical: str) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    if !core.projects.contains(project_id) { return .Err(proto.ProtocolError.not_found("project")) }
     let label: Option<str> = match name { .Some(n) => if n.trim().is_empty() { .None } else { .Some(n.trim()) }, .None => .None }
     let ws = proto.Workspace {
         id: new_id()
@@ -62,10 +76,7 @@ pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.
         managed_by_app: true
         created_at: proto.Timestamp.now()
     }
-    if (try core.db.upsert_workspace(ws)) is .Err(e) {
-        core.respond(reply, .Err(db_err(e)), true)
-        return
-    }
+    if (try core.db.upsert_workspace(ws)) is .Err(e) { return .Err(db_err(e)) }
     core.workspaces.insert(ws.id, ws.clone())
     // A tombstone on this path, from a worktree forgotten earlier, would hide the new checkout.
     let cleared = (try core.db.delete_ignore(project_id.text(), canonical)).ok() ?? false
@@ -77,13 +88,7 @@ pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.
     }
     let id = ws.id
     core.broadcast(proto.DaemonEvent.WorkspaceCreated(ws))
-    if move child is .Some(plan) {
-        core.start_provisioning(id, .Created, .None)
-        if core.launch_child(reply, id, move plan) is .Err(e) { core.respond(reply, .Err(e), true) }
-        return
-    }
-    core.respond(reply, .Ok(.Ack), true)
-    core.start_provisioning(id, .Created, .None)
+    .Ok(id)
 }
 
 /// Removal is marked in `Core.removing` before anything blocks, so no session can start in the

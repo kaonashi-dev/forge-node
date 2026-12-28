@@ -77,8 +77,18 @@ that arrives earlier parks itself with `defer_until_agents_ready`. `agents_inter
 `dispatch` matches: the `[orchestration] cross_profile` and person-only refusals, the snapshot's
 agent fields, and the agent arms of `RestartSession` and `CreateChildSession`.
 
+## Spec runs
+
+`spec_runs.blood` owns the runs (`Core.spec`), their files under `<home>/spec-runs/<id>/` and the
+row, written on a connection of its own per change. Gh, git and checkout reads run as `Job.Spec`;
+a run's own bounded files are read on the reactor. The checks are `Task` sessions that
+`settle_spec_runs` moves along each turn (`spec_checks.blood`). The coder's ledger is the narrow
+one in `spec_ledger.blood`: a run, its tasks and one attempt per round, written through `store`'s
+orchestration repos; an attempt row is written once its session row exists.
+
 ## Not in this build yet
 
 Every `Request` without an arm answers `Internal: "<Variant> is not available in this build
-yet"`. The snapshot's runs and spec runs are empty, and external-agent discovery sees no
-orphaned managed worktrees.
+yet"`. The snapshot's runs hold only spec-run ledgers, and external-agent discovery sees no
+orphaned managed worktrees. A spec run's Forge Review and G3's draft pull request are refused by
+name until review and the pull-request agent exist.

@@ -1,0 +1,1354 @@
+/// Spec runs: the stages, gates and rounds of one spec. The agents are ordinary sessions and the
+/// coder is a ledger attempt (`spec_ledger.blood`); the checks Forge runs are in
+/// `spec_checks.blood`. Files live under `<forge home>/spec-runs/<id>/`; the row keeps metadata
+/// only and is written on its own connection. Git, gh and checkout reads run on a worker; a run's
+/// own small files are read and written on the reactor, each bounded.
+namespace daemon
+
+priv const SPEC_DIR: str = "spec-runs"
+priv const SPEC_MAX_NAME_CHARS: u64 = 80
+priv const SPEC_MAX_FINDINGS_BYTES: u64 = 32 * 1024
+priv const SPEC_MAX_DIRTY_PATHS: u64 = 500
+priv const SPEC_SUGGESTED_RISKS: u64 = 4
+/// The report as saved, with room for the deviations Forge appends to the validated text.
+pub const SPEC_REPORT_FILE_BYTES: u64 = proto.MAX_REPORT_BYTES + 16 * 1024
+priv const SPEC_RESTARTED: str = "the daemon restarted while this run's agents were working; their sessions ended"
+priv const SPEC_CODER_LOST: str = "the coder's session ended without a report"
+
+pub struct SpecRunsState {
+    pub runs: Map<proto.Id, proto.SpecRunView> = Map.new()
+    pub verifying: Map<proto.Id, SpecVerify> = Map.new()
+    /// Live coder sessions and their run, so a coder that exits without a report is noticed.
+    pub coders: Map<proto.Id, proto.Id> = Map.new()
+    /// Sessions to stop whose spawn had not answered when they were stopped.
+    pub kill_pending: Set<proto.Id> = Set.new()
+    pub ledger: SpecLedger = SpecLedger {}
+}
+
+/// What a saved spec or doc changes on its run, held while a worker reads the checkout.
+@derive(Eq, Show)
+pub struct SpecSave {
+    pub run_id: proto.Id
+    pub content: str
+    pub artifact_url: Option<str>
+    pub route: proto.Route
+    pub gate: Option<proto.GateCheck>
+    pub warnings: Vec<str>
+    pub changes: Option<proto.CriteriaDiff>
+    /// The code context's paths, scored for the suggested risks; none for a decision record.
+    pub risk_paths: Option<Vec<str>>
+}
+
+@derive(Eq, Show)
+pub struct SpecPlacement {
+    pub project_id: proto.Id
+    pub git_root: str
+    pub branch: str
+    pub base: Option<str>
+    pub project_dir: str
+    pub taken: Set<str>
+}
+
+@derive(Eq, Show)
+pub struct SpecPlaced {
+    /// The project, branch, path and canonical path of a worktree this placement created.
+    pub created: Option<(proto.Id, str, str, str)>
+    pub workspace_id: Option<proto.Id>
+    pub path: str
+    pub dirty: Vec<str>
+    pub base: Option<str>
+}
+
+pub enum SpecJob {
+    ReadIssue { run_id: proto.Id, cli: git.GhCli, root: str, reference: str }
+    CheckSpec { reply: Reply, save: SpecSave, root: Option<str>, refs: Vec<proto.CodeRef>, programs: Vec<(str, str)>, path_entries: Vec<str> }
+    Place { reply: Reply, run_id: proto.Id, reopen_to: proto.SpecStage, create: Option<SpecPlacement>, workspace_id: Option<proto.Id>, path: str, checkout: bool }
+    VerifyFacts { run_id: proto.Id, path: str }
+    ReviewedPaths { reply: Reply, run_id: proto.Id, content: str, artifact_url: Option<str>, path: str, base: Option<str>, dirty: Vec<str> }
+    AttemptFacts { reply: Reply, attempt_id: proto.Id, caller: Option<proto.Id>, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, path: Option<str>, base: Option<str> }
+}
+
+pub enum SpecDone {
+    IssueRead { run_id: proto.Id, text: Result<str, str> }
+    SpecChecked { reply: Reply, save: SpecSave, warnings: Vec<str> }
+    Placed { reply: Reply, run_id: proto.Id, reopen_to: proto.SpecStage, placed: Result<SpecPlaced, proto.ProtocolError> }
+    VerifyFacts { run_id: proto.Id, branch: Option<str>, head: Option<str> }
+    ReviewedPaths { reply: Reply, run_id: proto.Id, content: str, artifact_url: Option<str>, paths: Result<Vec<str>, proto.ProtocolError> }
+    AttemptFacts { reply: Reply, attempt_id: proto.Id, caller: Option<proto.Id>, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, head: Option<str>, dirty: bool, files: Vec<str> }
+}
+
+/// What a review of a spec run's checkout reads from the spec a person approved.
+@derive(Eq, Show)
+pub struct ApprovedSpec {
+    pub run_name: str
+    /// The spec without its `forge.spec` block.
+    pub prose: str
+    /// The risk families the spec covers with criteria, in its order.
+    pub risks: Vec<proto.Hypothesis>
+}
+
+// ---- Worker
+
+pub fn run_spec_job(move job: SpecJob) -> SpecDone needs { std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } {
+    match move job {
+        .ReadIssue { run_id, cli, root, reference } => {
+            let text: Result<str, str> = match (try git.issue_markdown(cli, root, reference)) { .Ok(t) => .Ok(t), .Err(e) => .Err(e.text()) }
+            .IssueRead { run_id, text }
+        }
+        .CheckSpec { reply, save, root, refs, programs, path_entries } => {
+            let warnings: Vec<str> = match root {
+                .None => ["the run's checkout is gone; code context and validations were not checked"]
+                .Some(r) => {
+                    let found = check_refs(r, refs)
+                    if !programs.is_empty() { for w in move check_programs(r, programs, path_entries) { found.push(w) } }
+                    found
+                }
+            }
+            .SpecChecked { reply, save, warnings }
+        }
+        .Place { reply, run_id, reopen_to, create, workspace_id, path, checkout } => .Placed { reply, run_id, reopen_to, placed: spec_place(move create, workspace_id, path, checkout) }
+        .VerifyFacts { run_id, path } => {
+            let branch: Option<str> = match (try git.current_branch(path)) { .Ok(b) => b, .Err(_) => .None }
+            .VerifyFacts { run_id, branch, head: git.head_commit(path) }
+        }
+        .ReviewedPaths { reply, run_id, content, artifact_url, path, base, dirty } => {
+            let paths: Result<Vec<str>, proto.ProtocolError> = match (try git.change_summary(path, base)) {
+                .Ok(summary) => {
+                    let kept: Vec<str> = []
+                    for f in summary.files { if !dirty.contains(f.path) { kept.push(f.path.clone()) } }
+                    .Ok(kept)
+                }
+                .Err(e) => .Err(proto.ProtocolError.new(.GitError, e.text()))
+            }
+            .ReviewedPaths { reply, run_id, content, artifact_url, paths }
+        }
+        .AttemptFacts { reply, attempt_id, caller, outcome, summary, verification, path, base } => {
+            let (head, dirty, files) = attempt_git_facts(path, base)
+            .AttemptFacts { reply, attempt_id, caller, outcome, summary, verification, head, dirty, files }
+        }
+    }
+}
+
+priv fn spec_place(move create: Option<SpecPlacement>, workspace_id: Option<proto.Id>, path: str, checkout: bool) -> Result<SpecPlaced, proto.ProtocolError> needs { std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } {
+    let at = path.clone()
+    let created: Option<(proto.Id, str, str, str)> = .None
+    if move create is .Some(c) {
+        let SpecPlacement { project_id, git_root, branch, base, project_dir, taken } = move c
+        let (made, canonical) = create_worktree_on_disk(git_root, branch, base, .None, project_dir, move taken)?
+        at = made.clone()
+        created = .Some((project_id, branch, made, canonical))
+    }
+    let dirty: Vec<str> = []
+    if checkout {
+        if (try git.change_summary(at, .None)) is .Ok(summary) {
+            for f in summary.files { if dirty.len() < SPEC_MAX_DIRTY_PATHS { dirty.push(f.path.clone()) } }
+        }
+    }
+    .Ok(SpecPlaced { created, workspace_id, path: at.clone(), dirty, base: git.head_commit(at) })
+}
+
+pub fn Core.finish_spec(mut core: Core, move done: SpecDone) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move done {
+        .IssueRead { run_id, text } => core.on_issue_read(run_id, move text)
+        .SpecChecked { reply, save, warnings } => core.on_spec_checked(reply, move save, move warnings)
+        .Placed { reply, run_id, reopen_to, placed } => core.on_spec_placed(reply, run_id, reopen_to, move placed)
+        .VerifyFacts { run_id, branch, head } => core.on_verify_facts(run_id, branch, head)
+        .ReviewedPaths { reply, run_id, content, artifact_url, paths } => core.on_reviewed_paths(reply, run_id, content, artifact_url, move paths)
+        .AttemptFacts { reply, attempt_id, caller, outcome, summary, verification, head, dirty, files } => core.on_attempt_facts(reply, attempt_id, caller, outcome, summary, verification, head, dirty, files)
+    }
+}
+
+// ---- State, files and the row
+
+pub fn Core.spec_dir(core: Core, id: proto.Id) -> str { std.path.join(std.path.join(core.paths.home, SPEC_DIR), id.text()) }
+
+priv fn spec_io_err(what: str, kind: std.sys.IoKind) -> proto.ProtocolError { proto.ProtocolError.new(.IoError, "$what: ${kind.message()}") }
+
+pub fn spec_ensure_dir(path: str) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, Posix } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => return .Err(spec_io_err("spec run directory", kind)) }
+    let _ = chmod_path(path, 448)
+    .Ok(())
+}
+
+pub fn spec_write(dir: str, name: str, content: str) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, Posix } {
+    let path = std.path.join(dir, name)
+    if (try std.path.parent(path)) is .Ok(parent) { spec_ensure_dir(parent)? }
+    std.sys.write_text(path, content) catch { std.sys.IoError { kind, .. } => return .Err(spec_io_err(name, kind)) }
+    .Ok(())
+}
+
+/// A run file, capped before it is read; a FIFO or a link an agent left in place is not opened.
+pub fn spec_read(dir: str, name: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    match read_capped_text(std.path.join(dir, name), cap) {
+        .Text(t) => .Some(t)
+        _ => .None
+    }
+}
+
+priv fn spec_remove(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+pub fn spec_invalid(what: str, errors: Vec<str>) -> proto.ProtocolError {
+    let details = agents.JsonObject.new()
+    details.raw("errors", store.json_strings(errors))
+    proto.ProtocolError.with_details(.InvalidRequest, "$what: ${std.text.join(errors, "; ")}", details.encode())
+}
+
+priv fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn first_chars(text: str, max: u64) -> str {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.is_char_boundary(i) {
+            if count == max {
+                let head: view str = text[0..i]
+                return head.to_owned()
+            }
+            count += 1
+        }
+    }
+    text.clone()
+}
+
+/// The rows load at startup; a run past its plan gate lost its sessions with the daemon, and says so.
+pub fn Core.spec_runs_startup(mut core: Core) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let conn = core.db.connect() catch { e => {
+        core.log.warn("could not open the spec runs connection: ${e.text()}")
+        return
+    } }
+    let loaded = try conn.spec_runs()
+    store.Conn.close(move conn)
+    let runs = match loaded {
+        .Ok(r) => r
+        .Err(e) => {
+            core.log.warn("could not load spec runs: ${e.text()}")
+            return
+        }
+    }
+    for run in move runs {
+        let r = run
+        if !r.stage.is_closed() && !r.stage.is_gate() { r.attention = .Some(SPEC_RESTARTED) }
+        core.spec.runs.insert(r.id, r)
+    }
+}
+
+priv fn Core.spec_persist(mut core: Core, run: proto.SpecRunView) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let conn = core.db.connect() catch { e => {
+        core.log.warn("could not persist spec run ${run.id.text()}: ${e.text()}")
+        return
+    } }
+    let saved = try conn.upsert_spec_run(run)
+    store.Conn.close(move conn)
+    if saved is .Err(e) { core.log.warn("could not persist spec run ${run.id.text()}: ${e.text()}") }
+}
+
+/// Stamped, persisted and broadcast in the order the changes were made.
+pub fn Core.spec_put(mut core: Core, move run: proto.SpecRunView) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let r = run
+    r.updated_at = proto.Timestamp.now()
+    core.spec.runs.insert(r.id, r.clone())
+    core.spec_persist(r)
+    core.broadcast(proto.DaemonEvent.SpecRunUpdated(r))
+}
+
+pub fn Core.spec_get(core: Core, id: proto.Id) -> Result<proto.SpecRunView, proto.ProtocolError> {
+    match core.spec.runs.get_cloned(id) { .Some(r) => .Ok(r), .None => .Err(proto.ProtocolError.not_found("spec run")) }
+}
+
+pub fn Core.spec_run_list(core: Core) -> Vec<proto.SpecRunView> {
+    let out: Vec<proto.SpecRunView> = []
+    for r in core.spec.runs.values_view() { out.push(r.clone()) }
+    out
+}
+
+/// The newest run that owns `session`; the map keeps creation order.
+pub fn Core.spec_of_session(core: Core, session: proto.Id) -> Option<proto.SpecRunView> {
+    let found: Option<proto.SpecRunView> = .None
+    for r in core.spec.runs.values_view() { if r.owns_session(session) { found = .Some(r.clone()) } }
+    found
+}
+
+/// The rows went with `Db.reset`; the files go with them.
+pub fn Core.spec_forget_all(mut core: Core) needs { std.os.Libc } {
+    core.spec.runs.clear()
+    core.spec.verifying.clear()
+    core.spec.coders.clear()
+    core.spec.kill_pending.clear()
+    core.spec.ledger = SpecLedger {}
+    let _ = try std.os.remove_all(std.path.join(core.paths.home, SPEC_DIR))
+}
+
+/// The rows cascade with the project in SQLite; the map and the files are this subsystem's.
+pub fn Core.spec_forget_project(mut core: Core, project_id: proto.Id) needs { std.os.Libc } {
+    let gone: Vec<proto.Id> = []
+    for r in core.spec.runs.values_view() { if r.project_id == project_id { gone.push(r.id) } }
+    for id in gone {
+        let _ = core.spec.runs.remove(id)
+        let _ = core.spec.verifying.remove(id)
+        let _ = try std.os.remove_all(core.spec_dir(id))
+    }
+}
+
+priv fn spec_expect(run: proto.SpecRunView, stages: [proto.SpecStage]) -> Result<(), proto.ProtocolError> {
+    for s in stages { if run.stage == s { return .Ok(()) } }
+    .Err(proto.ProtocolError.conflict("spec run ${run.id.text()} is at ${run.stage.as_str()}"))
+}
+
+priv fn spec_author(run: proto.SpecRunView, caller: Option<proto.Id>, role: proto.SpecRole) -> Result<(), proto.ProtocolError> {
+    let .Some(c) = caller else { return .Ok(()) }
+    for s in run.sessions { if s.session_id == c && s.role == role { return .Ok(()) } }
+    let who = if role is .Drafter { "drafter" } else { "planner" }
+    .Err(proto.ProtocolError.precondition_failed("only the run's $who hands this over"))
+}
+
+priv fn Core.spec_resolve(core: Core, id: Option<proto.Id>, caller: Option<proto.Id>) -> Result<proto.SpecRunView, proto.ProtocolError> {
+    match id {
+        .Some(i) => core.spec_get(i)
+        .None => match caller {
+            .Some(c) => match core.spec_of_session(c) { .Some(r) => .Ok(r), .None => .Err(proto.ProtocolError.not_found("no spec run owns this session")) }
+            .None => .Err(proto.ProtocolError.invalid_request("name the spec run"))
+        }
+    }
+}
+
+priv fn Core.spec_attention(mut core: Core, id: proto.Id, why: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Ok(run) = core.spec_get(id) else { return }
+    run.attention = .Some(why.clone())
+    core.spec_put(run)
+}
+
+priv fn Core.spec_fail_start(mut core: Core, id: proto.Id, why: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Ok(run) = core.spec_get(id) else { return }
+    run.stage = .Rejected
+    run.attention = .Some(why.clone())
+    core.spec_put(run)
+}
+
+/// `from` → `to`, so two gate clicks cannot both pass.
+pub fn Core.spec_claim(mut core: Core, id: proto.Id, from: proto.SpecStage, to: proto.SpecStage, reason: Option<str>) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let run = core.spec_get(id)?
+    spec_expect(run, [from])?
+    run.stage = to
+    run.attention = .None
+    if reason is .Some(r) { run.last_reason = .Some(r.clone()) }
+    core.spec_put(run)
+    .Ok(())
+}
+
+/// A run rejected while its gate was proceeding stays rejected.
+priv fn Core.spec_reopen(mut core: Core, id: proto.Id, stage: proto.SpecStage, error: proto.ProtocolError) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Ok(run) = core.spec_get(id) else { return }
+    if run.stage.is_closed() { return }
+    run.stage = stage
+    run.attention = .Some("the gate could not proceed: ${error.message}")
+    core.spec_put(run)
+}
+
+priv fn Core.spec_rounds_cap(core: Core) -> u32 { std.num.min(proto.MAX_ROUNDS, core.ledger_limits().max_attempts_per_task) }
+
+priv fn Core.spec_check_options(core: Core, options: proto.SpecOptions) -> Result<(), proto.ProtocolError> {
+    let cap = core.spec_rounds_cap()
+    if options.rounds < proto.MIN_ROUNDS || options.rounds > cap {
+        return .Err(proto.ProtocolError.invalid_request("rounds must be ${proto.MIN_ROUNDS}–$cap: each round is a ledger attempt, and the ledger allows $cap per task"))
+    }
+    .Ok(())
+}
+
+pub fn Core.spec_tools(core: Core, pick: proto.AgentPick) -> proto.Tools needs { std.sys.Fs } {
+    let ctl: str = match core.exe_dir {
+        .Some(dir) => {
+            let path = std.path.join(dir, "forgectl")
+            if executable_file(path) { path } else { "forgectl" }
+        }
+        .None => "forgectl"
+    }
+    proto.Tools.new(core.tool_surface(pick.provider, false), ctl)
+}
+
+pub fn Core.spec_context(core: Core, run: proto.SpecRunView, tools: proto.Tools) -> proto.StageContext {
+    proto.StageContext { id: run.id.text(), name: run.name.clone(), dir: core.spec_dir(run.id), tools: tools.clone() }
+}
+
+priv fn Core.spec_actions(mut core: Core, project_id: proto.Id) -> Vec<proto.ProjectAction> needs { std.sys.Fs } {
+    (try core.db.actions_of(project_id)).ok() ?? []
+}
+
+// ---- Start
+
+/// What Forge can read of the source; a link or an artifact stays a reference.
+priv fn read_spec_source(source: proto.SpecRunSource) -> Result<(proto.SourceRef, Option<str>), proto.ProtocolError> needs { std.sys.Fs } {
+    let cap = proto.SPEC_RUN_MAX_SPEC_BYTES
+    let (kind, reference, text): (str, str, Option<str>) = match source {
+        .Inline { text } => {
+            if text.trim().is_empty() { return .Err(proto.ProtocolError.invalid_request("the spec is empty")) }
+            ("inline", "", .Some(text.clone()))
+        }
+        .File { path } => {
+            let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Err(proto.ProtocolError.not_found("spec file $path")) }
+            if !(st.kind is .File) { return .Err(proto.ProtocolError.invalid_request("a spec file is a regular file")) }
+            if st.len > cap { return .Err(proto.ProtocolError.invalid_request("a spec file is capped at $cap bytes")) }
+            if !path.starts_with("/") { return .Err(proto.ProtocolError.invalid_request("a spec file path is absolute")) }
+            let bytes = std.sys.Fs.read_regular_bounded(path, cap) catch { std.sys.IoError { .. } => return .Err(proto.ProtocolError.invalid_request("the spec file is not UTF-8 text")) }
+            let read = bytes.to_str() catch { std.Malformed { .. } => return .Err(proto.ProtocolError.invalid_request("the spec file is not UTF-8 text")) }
+            ("file", path.clone(), .Some(read))
+        }
+        .ClaudeArtifact { url } => ("claude_artifact", url.clone(), .None)
+        .Link { url } => ("link", url.clone(), .None)
+        .Issue { reference } => ("issue", reference.clone(), .None)
+    }
+    if text is .Some(t) && t.len() > cap { return .Err(proto.ProtocolError.invalid_request("a spec is capped at $cap bytes")) }
+    let sha: Option<str> = match text { .Some(t) => .Some(sha256_hex(std.bytes.of_str(t))), .None => .None }
+    .Ok((proto.SourceRef { kind, reference, sha256: sha }, text))
+}
+
+priv fn drafter_source(dir: str, source: proto.SourceRef) -> str {
+    match source.kind {
+        "claude_artifact" => proto.source_section(.ClaudeArtifact(source.reference.clone()))
+        "link" => proto.source_section(.Link(source.reference.clone()))
+        kind => {
+            let what: str = match kind {
+                "issue" => "GitHub issue ${source.reference}, as `gh issue view` printed it"
+                "file" => "a copy of ${source.reference}"
+                _ => "the text the person gave"
+            }
+            "The source is $what: the file ${std.path.join(dir, "source.md")}. Read all of it."
+        }
+    }
+}
+
+/// Scored on `source.md`, which a link or an artifact never has, and the spec's context paths.
+priv fn suggest_spec_risks(dir: str, paths: [str]) -> Vec<proto.HypothesisChoice> needs { std.sys.Fs } {
+    let source = spec_read(dir, "source.md", proto.SPEC_RUN_MAX_SPEC_BYTES) ?? ""
+    review.suggest(source, paths, SPEC_SUGGESTED_RISKS)
+}
+
+pub fn Core.start_spec_run(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .StartSpecRun { workspace_id, name, source, planner, coder, options, draft } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a spec run request"))) }
+    let trimmed = first_chars(name.trim(), SPEC_MAX_NAME_CHARS)
+    let name = if trimmed.is_empty() { "spec" } else { trimmed }
+    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if core.spec_check_options(options) is .Err(e) { return .Now(.Err(e)) }
+    let (source_ref, text) = match read_spec_source(source) { .Ok(pair) => pair, .Err(e) => return .Now(.Err(e)) }
+    let id = new_id()
+    let dir = core.spec_dir(id)
+    if spec_ensure_dir(dir) is .Err(e) { return .Now(.Err(e)) }
+    if text is .Some(t) { if spec_write(dir, "source.md", t) is .Err(e) { return .Now(.Err(e)) } }
+    let now = proto.Timestamp.now()
+    let run = proto.SpecRunView {
+        id
+        project_id: ws.project_id
+        workspace_id
+        name
+        stage: .Drafting
+        draft
+        source: source_ref
+        planner
+        coder
+        options
+        created_at: now.clone()
+        updated_at: now
+    }
+    core.spec_put(run.clone())
+    if run.source.kind != "issue" {
+        return match core.spec_launch_drafter(run) {
+            .Ok(session) => .Now(.Ok(.SpecRunStarted { spec_run_id: id, session_id: .Some(session) }))
+            .Err(e) => .Now(.Err(e))
+        }
+    }
+    let job = SpecJob.ReadIssue { run_id: id, cli: core.gh_cli(), root: ws.path.clone(), reference: run.source.reference.clone() }
+    if !core.jobs.submit(Job.Spec(job)) { core.spec_fail_start(id, "the issue reader did not start: the daemon is shutting down") }
+    .Now(.Ok(.SpecRunStarted { spec_run_id: id, session_id: .None }))
+}
+
+pub fn Core.on_issue_read(mut core: Core, id: proto.Id, move text: Result<str, str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let read = match move text {
+        .Ok(t) => t
+        .Err(why) => {
+            core.spec_fail_start(id, "the issue could not be read: gh issue view: $why")
+            return
+        }
+    }
+    if spec_write(core.spec_dir(id), "source.md", read) is .Err(e) {
+        core.spec_fail_start(id, "the issue could not be read: ${e.message}")
+        return
+    }
+    let .Ok(run) = core.spec_get(id) else { return }
+    if run.stage.is_closed() { return }
+    run.source.sha256 = .Some(sha256_hex(std.bytes.of_str(read)))
+    core.spec_put(run.clone())
+    let _ = core.spec_launch_drafter(run)
+}
+
+priv fn Core.spec_launch_drafter(mut core: Core, run: proto.SpecRunView) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let dir = core.spec_dir(run.id)
+    let tools = core.spec_tools(run.planner)
+    let source = drafter_source(dir, run.source)
+    let doc_kind: Option<proto.DocKind> = match run.draft { .Some(k) => if k is .Spec { .None } else { .Some(k) }, .None => .None }
+    // The review hypotheses score a change to code; a decision record has none to weigh.
+    let suggested: Vec<proto.HypothesisChoice> = if doc_kind.is_some() { [] } else { suggest_spec_risks(dir, []) }
+    let input = proto.DrafterInput { spec_run_id: run.id.text(), source, tools, publish_artifact: run.options.publish_spec, suggested_risks: suggested.clone() }
+    let prompt = match doc_kind {
+        .Some(k) => proto.compose_doc_drafter_prompt(input, k)
+        .None => proto.compose_drafter_prompt(input)
+    }
+    if !suggested.is_empty() {
+        if core.spec_get(run.id) is .Ok(r) {
+            r.suggested_risks = suggested
+            core.spec_put(r)
+        }
+    }
+    match core.spec_launch_agent(run, .Drafter, prompt) {
+        .Ok(id) => .Ok(id)
+        .Err(e) => {
+            core.spec_fail_start(run.id, "the drafter did not start: ${e.message}")
+            .Err(e)
+        }
+    }
+}
+
+priv fn Core.spec_launch_agent(mut core: Core, run: proto.SpecRunView, role: proto.SpecRole, prompt: str) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let pick = run.planner.clone()
+    let (label, session_role): (str, proto.SessionRole) = if role is .Drafter { ("drafter", .Researcher) } else { ("planner", .Planner) }
+    let session_id = core.launch_agent(.None, AgentLaunch {
+        workspace_id: run.workspace_id
+        provider_id: pick.provider.clone()
+        profile_id: pick.profile
+        role: session_role
+        initial_prompt: .Some(prompt.clone())
+        options: proto.AgentLaunchOptions { model: pick.model.clone(), effort: pick.effort.clone() }
+        title: .Some("${run.name} $label")
+    })?
+    let current = core.spec_get(run.id)?
+    current.sessions.push(proto.SpecSession { role, session_id, stage: run.stage, round: run.round })
+    core.spec_put(current)
+    .Ok(session_id)
+}
+
+// ---- Delivery
+
+/// A stage prompt queued into the planner's session by default, or as the first prompt of a new
+/// session per stage. The prompt is also kept under `prompts/`.
+pub fn Core.spec_deliver_to_planner(mut core: Core, id: proto.Id, label: str, prompt: str) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Ok(run) = core.spec_get(id) else { return }
+    let dir = core.spec_dir(id)
+    let file = "prompts/${pad2(run.sessions.len())}-$label.md"
+    let _ = spec_write(dir, file, prompt)
+    let path = std.path.join(dir, file)
+    let existing = run.session(.Planner)
+    let result: Result<(), proto.ProtocolError> = match existing {
+        .Some(session) if !run.options.session_per_stage => core.spec_queue(session, "Forge, spec run ${id.text()}: $label. Read $path and follow it.")
+        _ => match core.spec_launch_agent(run, .Planner, prompt) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+    }
+    if result is .Err(e) {
+        core.spec_attention(id, "could not hand the $label prompt to the planner (${e.message}); it is in $path")
+    }
+}
+
+priv fn Core.spec_queue(mut core: Core, session: proto.Id, text: str) -> Result<(), proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let _ = core.send_prompt(.None, session, text, true, .Queue)?
+    .Ok(())
+}
+
+/// A gate decision's text, verbatim, to the agent that has to act on it.
+priv fn Core.spec_send_reason(mut core: Core, run: proto.SpecRunView, role: proto.SpecRole, what: str, reason: str, then: str) needs { std.sys.Host, std.os.Libc, Posix } {
+    let text = proto.reason_prompt(run.id.text(), what, reason, then)
+    let file = "prompts/${pad2(run.sessions.len())}-$what.md".replace(" ", "-")
+    let _ = spec_write(core.spec_dir(run.id), file, text)
+    let .Some(session) = run.session(role) else { return }
+    if core.spec_queue(session, text) is .Err(e) {
+        core.spec_attention(run.id, "could not hand the gate's reason to the agent: ${e.message}")
+    }
+}
+
+// ---- Artifacts
+
+/// A run file as it was saved: the hash kept at save time must still match, so an agent that
+/// edits the approved spec or plan in place stops the run instead of changing what it checks.
+priv fn spec_pinned(dir: str, name: str, cap: u64, sha: Option<str>) -> Result<str, proto.ProtocolError> needs { std.sys.Fs } {
+    let .Some(text) = spec_read(dir, name, cap) else { return .Err(proto.ProtocolError.precondition_failed("the run has no saved $name")) }
+    if sha is .Some(s) && sha256_hex(std.bytes.of_str(text)) != s {
+        return .Err(proto.ProtocolError.precondition_failed("$name changed on disk after it was saved; save it again through Forge"))
+    }
+    .Ok(text)
+}
+
+priv fn spec_approved(dir: str, sha: Option<str>) -> Result<(str, proto.SpecDoc), proto.ProtocolError> needs { std.sys.Fs } {
+    let text = spec_pinned(dir, "spec.md", proto.SPEC_RUN_MAX_SPEC_BYTES, sha)?
+    match proto.parse_spec(text) {
+        .Ok(doc) => .Ok((text, doc))
+        .Err(errors) => .Err(spec_invalid("the saved spec", errors))
+    }
+}
+
+pub fn Core.spec_approved_plan(mut core: Core, run: proto.SpecRunView) -> Result<(proto.SpecDoc, proto.PlanDoc), proto.ProtocolError> needs { std.sys.Fs } {
+    let dir = core.spec_dir(run.id)
+    let (spec_text, doc) = spec_approved(dir, run.spec_sha256)?
+    let plan_text = if run.route is .Short { spec_text } else { spec_pinned(dir, "plan.md", proto.MAX_PLAN_BYTES, run.plan_sha256)? }
+    let actions = core.spec_actions(run.project_id)
+    match proto.parse_plan(plan_text, doc, actions) {
+        .Ok(pair) => .Ok((doc, pair.0))
+        .Err(errors) => .Err(spec_invalid("the saved plan", errors))
+    }
+}
+
+pub fn Core.save_spec_artifact(mut core: Core, reply: Reply, id: Option<proto.Id>, caller: Option<proto.Id>, kind: proto.SpecArtifactKind, content: str, artifact_url: Option<str>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let run = match core.spec_resolve(id, caller) { .Ok(r) => r, .Err(e) => return .Now(.Err(e)) }
+    if artifact_url is .Some(url) {
+        if proto.validate_artifact_url(url) is .Err(why) { return .Now(.Err(proto.ProtocolError.invalid_request(why))) }
+    }
+    let dir = core.spec_dir(run.id)
+    let answer: Result<proto.Response, proto.ProtocolError> = match kind {
+        .Spec => return core.spec_save_spec(reply, run, caller, content, artifact_url)
+        .Exit => core.spec_save_exit(run, caller, dir, content)
+        .Research => {
+            if spec_author(run, caller, .Planner) is .Err(e) { return .Now(.Err(e)) }
+            if spec_expect(run, [.Planning, .PlanGate]) is .Err(e) { return .Now(.Err(e)) }
+            if content.len() > proto.MAX_RESEARCH_BYTES { return .Now(.Err(proto.ProtocolError.invalid_request("research is capped at ${proto.MAX_RESEARCH_BYTES} bytes"))) }
+            if spec_write(dir, "research.md", content) is .Err(e) { return .Now(.Err(e)) }
+            run.has_research = true
+            core.spec_put(run)
+            .Ok(.SpecArtifactSaved { warnings: [] })
+        }
+        .Plan => core.spec_save_plan(run, caller, dir, content)
+    }
+    .Now(answer)
+}
+
+priv fn Core.spec_save_exit(mut core: Core, given: proto.SpecRunView, caller: Option<proto.Id>, dir: str, content: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, Posix } {
+    let run = given.clone()
+    spec_author(run, caller, .Drafter)?
+    spec_expect(run, [.Drafting, .SpecGate])?
+    if proto.parse_exit(content) is .Err(e) { return .Err(spec_invalid("early exit refused", [e])) }
+    if content.len() > proto.SPEC_RUN_MAX_SPEC_BYTES { return .Err(proto.ProtocolError.invalid_request("an early exit is capped like a spec")) }
+    spec_write(dir, "exit.md", content)?
+    run.stage = .Exited
+    run.attention = .None
+    core.spec_put(run)
+    .Ok(.SpecArtifactSaved { warnings: [] })
+}
+
+priv fn Core.spec_save_plan(mut core: Core, given: proto.SpecRunView, caller: Option<proto.Id>, dir: str, content: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, Posix } {
+    let run = given.clone()
+    spec_author(run, caller, .Planner)?
+    spec_expect(run, [.Planning, .PlanGate])?
+    let (_, doc) = spec_approved(dir, run.spec_sha256)?
+    let actions = core.spec_actions(run.project_id)
+    let (plan, gate) = match proto.parse_plan(content, doc, actions) {
+        .Ok(pair) => pair
+        .Err(errors) => return .Err(spec_invalid("plan refused", errors))
+    }
+    let warnings = proto.shared_checks(plan.checks(.None))
+    spec_write(dir, "plan.md", content)?
+    run.plan_sha256 = .Some(sha256_hex(std.bytes.of_str(content)))
+    run.gate = .Some(gate)
+    run.has_plan = true
+    run.stage = .PlanGate
+    run.attention = .None
+    core.spec_put(run)
+    .Ok(.SpecArtifactSaved { warnings })
+}
+
+/// The pure checks answer at once; the checkout's word on the code context and the validation
+/// programs comes from a worker before anything is kept.
+priv fn Core.spec_save_spec(mut core: Core, reply: Reply, run: proto.SpecRunView, caller: Option<proto.Id>, content: str, artifact_url: Option<str>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if spec_author(run, caller, .Drafter) is .Err(e) { return .Now(.Err(e)) }
+    if spec_expect(run, [.Drafting, .SpecGate]) is .Err(e) { return .Now(.Err(e)) }
+    let dir = core.spec_dir(run.id)
+    let old = spec_read(dir, "spec.md", proto.SPEC_RUN_MAX_SPEC_BYTES)
+    let refs = proto.code_context_refs(content)
+    let doc_kind: Option<proto.DocKind> = match run.draft { .Some(k) => if k is .Spec { .None } else { .Some(k) }, .None => .None }
+    let save = match doc_kind {
+        .Some(k) => {
+            let checked = match proto.check_doc(k, content) { .Ok(c) => c, .Err(errors) => return .Now(.Err(spec_invalid("doc refused", errors))) }
+            let programs: Vec<(str, str)> = match checked.enforcement_program { .Some(p) => [("enforcement", p.clone())], .None => [] }
+            let changes: Option<proto.CriteriaDiff> = match old { .Some(o) => .Some(proto.sections_diff(o, content)), .None => .None }
+            (SpecSave { run_id: run.id, content: content.clone(), artifact_url: artifact_url.clone(), route: .Standard, gate: .None, warnings: checked.warnings.clone(), changes, risk_paths: .None }, programs)
+        }
+        .None => {
+            let checked = match proto.check_spec(content) { .Ok(c) => c, .Err(errors) => return .Now(.Err(spec_invalid("spec refused", errors))) }
+            let doc = checked.doc.clone()
+            let changes: Option<proto.CriteriaDiff> = match old {
+                .Some(o) => match proto.parse_spec(o) { .Ok(prev) => .Some(proto.criteria_diff(prev, doc)), .Err(_) => .None }
+                .None => .None
+            }
+            // A draft-only run never reaches a plan, so its short-route spec owes none.
+            let gate: Option<proto.GateCheck> = if doc.route is .Short && run.draft.is_none() {
+                match proto.parse_plan(content, doc, core.spec_actions(run.project_id)) {
+                    .Ok(pair) => .Some(pair.1)
+                    .Err(errors) => return .Now(.Err(spec_invalid("a short-route spec carries its plan; refused", errors)))
+                }
+            } else { .None }
+            let paths: Vec<str> = []
+            for r in refs { if !paths.contains(r.path) { paths.push(r.path.clone()) } }
+            paths.sort()
+            (SpecSave { run_id: run.id, content: content.clone(), artifact_url: artifact_url.clone(), route: doc.route, gate, warnings: checked.warnings.clone(), changes, risk_paths: .Some(paths) }, proto.validation_programs(doc))
+        }
+    }
+    let (pending, programs) = move save
+    let root: Option<str> = match core.workspaces.get_view(run.workspace_id) { .Some(w) => .Some(w.path.clone()), .None => .None }
+    let job = SpecJob.CheckSpec { reply, save: pending, root, refs, programs, path_entries: core.gh_path_entries() }
+    if !core.jobs.submit(Job.Spec(job)) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+pub fn Core.on_spec_checked(mut core: Core, reply: Reply, move save: SpecSave, move found: Vec<str>) needs { std.sys.Host, std.os.Libc, Posix } {
+    let s = save
+    for w in move found { s.warnings.push(w) }
+    // A G1 decided while the checkout was read must not find spec.md replaced under its hash.
+    let run = match core.spec_get(s.run_id) { .Ok(r) => r, .Err(e) => {
+        core.respond(reply, .Err(e), true)
+        return
+    } }
+    if spec_expect(run, [.Drafting, .SpecGate]) is .Err(e) {
+        core.respond(reply, .Err(e), true)
+        return
+    }
+    let dir = core.spec_dir(run.id)
+    if spec_write(dir, "spec.md", s.content) is .Err(e) {
+        core.respond(reply, .Err(e), true)
+        return
+    }
+    run.route = s.route
+    run.spec_sha256 = .Some(sha256_hex(std.bytes.of_str(s.content)))
+    run.has_plan = s.gate.is_some()
+    run.gate = s.gate.clone()
+    run.spec_warnings = s.warnings.clone()
+    run.spec_changes = s.changes.clone()
+    run.suggested_risks = match s.risk_paths { .Some(paths) => suggest_spec_risks(dir, paths), .None => [] }
+    if s.artifact_url.is_some() { run.spec_artifact_url = s.artifact_url.clone() }
+    run.stage = .SpecGate
+    run.attention = .None
+    core.spec_put(run)
+    core.respond(reply, .Ok(.SpecArtifactSaved { warnings: s.warnings.clone() }), true)
+}
+
+// ---- Gates
+
+priv fn spec_check_reason(reason: str, empty: str) -> Result<(), proto.ProtocolError> {
+    if reason.trim().is_empty() { return .Err(proto.ProtocolError.invalid_request(empty.clone())) }
+    if reason.len() > proto.MAX_REASON_BYTES { return .Err(proto.ProtocolError.invalid_request("a reason is capped at ${proto.MAX_REASON_BYTES} bytes")) }
+    .Ok(())
+}
+
+pub fn Core.spec_gate(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .SpecGate { spec_run_id: id, caller_session_id: caller, gate, decision } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a gate request"))) }
+    let run = match core.spec_get(id) { .Ok(r) => r, .Err(e) => return .Now(.Err(e)) }
+    if caller is .Some(c) && run.owns_session(c) {
+        return .Now(.Err(proto.ProtocolError.precondition_failed("a gate is passed by a person in Forge, never by the run's own agents")))
+    }
+    // A rejection also ends a run stuck outside a gate (a lost coder, a restart), so it only needs
+    // an open run.
+    if decision is .Reject { .. } {
+        if run.stage.is_closed() { return .Now(.Err(proto.ProtocolError.conflict("spec run ${id.text()} is already ${run.stage.as_str()}"))) }
+    } else {
+        if spec_expect(run, [gate.stage()]) is .Err(e) { return .Now(.Err(e)) }
+    }
+    let given: Option<str> = match decision {
+        .Changes { reason } => .Some(reason.clone())
+        .Reject { reason } => .Some(reason.clone())
+        _ => .None
+    }
+    if given is .Some(reason) {
+        if spec_check_reason(reason, "asking for changes or rejecting carries its reason") is .Err(e) { return .Now(.Err(e)) }
+    }
+    match move decision {
+        .Reject { reason } => {
+            let role: proto.SpecRole = if run.stage is .Drafting | .SpecGate { .Drafter } else { .Planner }
+            if core.spec_claim(id, run.stage, .Rejected, .Some(reason.clone())) is .Err(e) { return .Now(.Err(e)) }
+            core.spec_stop_execution(id)
+            core.spec_send_reason(run, role, "the person rejected the run", reason, "Stop here.")
+            .Now(.Ok(.Ack))
+        }
+        .Changes { reason } => match gate {
+            .Spec => {
+                if core.spec_claim(id, .SpecGate, .Drafting, .Some(reason.clone())) is .Err(e) { return .Now(.Err(e)) }
+                core.spec_send_reason(run, .Drafter, "the person asked for changes to the spec", reason, "Write each answer into the section it affects and save the spec again.")
+                .Now(.Ok(.Ack))
+            }
+            .Plan => {
+                if core.spec_claim(id, .PlanGate, .Planning, .Some(reason.clone())) is .Err(e) { return .Now(.Err(e)) }
+                core.spec_send_reason(run, .Planner, "the person asked for changes to the plan", reason, "Revise the plan and save it again.")
+                .Now(.Ok(.Ack))
+            }
+            .Result => .Now(core.spec_another_round(run, reason))
+        }
+        .Approve { options, save_gate_action, manual_checked, next } => match gate {
+            .Spec => {
+                if run.draft.is_some() {
+                    if spec_pinned(core.spec_dir(id), "spec.md", proto.SPEC_RUN_MAX_SPEC_BYTES, run.spec_sha256) is .Err(e) { return .Now(.Err(e)) }
+                    return .Now(match core.spec_claim(id, .SpecGate, .Done, .None) { .Ok(_) => .Ok(.Ack), .Err(e) => .Err(e) })
+                }
+                if core.spec_set_options(id, options) is .Err(e) { return .Now(.Err(e)) }
+                if core.spec_claim(id, .SpecGate, .Planning, .None) is .Err(e) { return .Now(.Err(e)) }
+                let approved = match core.spec_get(id) { .Ok(r) => r, .Err(e) => return .Now(.Err(e)) }
+                if approved.route is .Short {
+                    if save_gate_action {
+                        if core.spec_save_gate(approved) is .Err(e) {
+                            core.spec_reopen(id, .SpecGate, e)
+                            return .Now(.Err(e))
+                        }
+                    }
+                    return core.spec_execute(reply, id, .SpecGate)
+                }
+                let tools = core.spec_tools(approved.planner)
+                let gate_action = core.spec_gate_action(approved.project_id)
+                let prompt = proto.plan_stage_prompt(core.spec_context(approved, tools), gate_action, approved.route)
+                core.spec_deliver_to_planner(id, "plan", prompt)
+                .Now(.Ok(.Ack))
+            }
+            .Plan => {
+                if core.spec_set_options(id, options) is .Err(e) { return .Now(.Err(e)) }
+                if core.spec_claim(id, .PlanGate, .Executing, .None) is .Err(e) { return .Now(.Err(e)) }
+                let approved = match core.spec_get(id) { .Ok(r) => r, .Err(e) => return .Now(.Err(e)) }
+                if save_gate_action {
+                    if core.spec_save_gate(approved) is .Err(e) {
+                        core.spec_reopen(id, .PlanGate, e)
+                        return .Now(.Err(e))
+                    }
+                }
+                core.spec_execute(reply, id, .PlanGate)
+            }
+            .Result => core.spec_finish(reply, run, manual_checked, next ?? .Finish)
+        }
+    }
+}
+
+priv fn Core.spec_set_options(mut core: Core, id: proto.Id, options: Option<proto.SpecOptions>) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Some(o) = options else { return .Ok(()) }
+    core.spec_check_options(o)?
+    let run = core.spec_get(id)?
+    run.options = o.clone()
+    core.spec_put(run)
+    .Ok(())
+}
+
+priv fn Core.spec_gate_action(mut core: Core, project_id: proto.Id) -> Option<str> needs { std.sys.Fs } {
+    for a in core.spec_actions(project_id) { if a.gate { return .Some(a.command.clone()) } }
+    .None
+}
+
+/// Keeps the approved gate as the project's gate action, the only one marked.
+priv fn Core.spec_save_gate(mut core: Core, run: proto.SpecRunView) -> Result<(), proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let .Some(gate) = run.gate.clone() else { return .Ok(()) }
+    if gate.action_id.is_some() { return .Ok(()) }
+    let actions = core.spec_actions(run.project_id)
+    for a in mut actions { a.gate = false }
+    let taken: Set<str> = Set.new()
+    for a in actions { let _ = taken.insert(std.text.ascii_lower_str(a.label)) }
+    let label: str = "spec run gate"
+    for candidate in ["repository gate", "spec gate"] { if !taken.contains(candidate) && label == "spec run gate" { label = candidate.clone() } }
+    if !taken.contains("gate") { label = "gate" }
+    let action_id = new_id()
+    actions.push(proto.ProjectAction {
+        id: action_id
+        project_id: run.project_id
+        label
+        command: gate.command.clone()
+        kind: .Test
+        single_instance: true
+        pinned: false
+        gate: true
+        source: .Manual
+        position: actions.len().to_u32()
+        created_at: proto.Timestamp.now()
+    })
+    let _ = core.set_project_actions(run.project_id, actions)?
+    let current = core.spec_get(run.id)?
+    if current.gate is .Some(g) {
+        let updated = g.clone()
+        updated.action_id = .Some(action_id)
+        current.gate = .Some(updated)
+    }
+    core.spec_put(current)
+    .Ok(())
+}
+
+/// What a rejected run still has working: the coder's ledger attempt and any check.
+priv fn Core.spec_stop_execution(mut core: Core, id: proto.Id) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, Posix, std.os.Libc } {
+    let .Ok(run) = core.spec_get(id) else { return }
+    if run.ledger_run is .Some(ledger) {
+        if core.cancel_spec_ledger(ledger) is .Err(e) { core.log.warn("spec run ${id.text()}: could not cancel the coder: ${e.message}") }
+    }
+    for s in run.sessions { if s.role is .Check { core.spec_kill(s.session_id) } }
+}
+
+// ---- Execution
+
+/// The stages a gate approval leaves the run in while the coder is placed: the short route
+/// approves the spec and its plan together.
+priv const SPEC_LAUNCHING: [proto.SpecStage; 2] = [.Planning, .Executing]
+
+/// Places the coder, opens its ledger and starts round 1. After a launch that failed, the
+/// worktree and the ledger already exist and only the round is started again.
+priv fn Core.spec_execute(mut core: Core, reply: Reply, id: proto.Id, reopen_to: proto.SpecStage) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let run = match core.spec_get(id) { .Ok(r) => r, .Err(e) => return .Now(.Err(e)) }
+    if core.spec_approved_plan(run) is .Err(e) {
+        core.spec_reopen(id, reopen_to, e)
+        return .Now(.Err(e))
+    }
+    if run.ledger_run.is_some() {
+        if spec_expect(run, SPEC_LAUNCHING) is .Err(e) { return .Now(.Err(e)) }
+        run.stage = .Executing
+        core.spec_put(run.clone())
+        return match core.spec_start_round(run, .None) {
+            .Ok(_) => .Now(.Ok(.Ack))
+            .Err(e) => {
+                core.spec_reopen(id, reopen_to, e)
+                .Now(.Err(e))
+            }
+        }
+    }
+    // A worktree from an approval that failed later is the one to retry in: creating it again
+    // would find its branch checked out.
+    let placed: Option<(proto.Id, str)> = match run.coder_workspace_id {
+        .Some(ws) => match core.workspaces.get_view(ws) { .Some(w) => .Some((ws, w.path.clone())), .None => .None }
+        .None => .None
+    }
+    let job = match run.options.placement {
+        .Checkout => {
+            let .Some(w) = core.workspaces.get_view(run.workspace_id) else { return core.spec_refuse_gate(id, reopen_to, proto.ProtocolError.not_found("workspace")) }
+            SpecJob.Place { reply, run_id: id, reopen_to, create: .None, workspace_id: .Some(run.workspace_id), path: w.path.clone(), checkout: true }
+        }
+        .Worktree { branch, base } => match placed {
+            .Some(p) => SpecJob.Place { reply, run_id: id, reopen_to, create: .None, workspace_id: .Some(p.0), path: p.1.clone(), checkout: false }
+            .None => {
+                let .Some(p) = core.projects.get_view(run.project_id) else { return core.spec_refuse_gate(id, reopen_to, proto.ProtocolError.not_found("project")) }
+                let .Some(git_root) = p.git_root.clone() else { return core.spec_refuse_gate(id, reopen_to, proto.ProtocolError.new(.GitError, "project is not a git repo")) }
+                let project_dir = std.path.join(core.worktrees_root, project_dir_name(p.root_path, run.project_id))
+                let taken: Set<str> = Set.new()
+                for w in core.workspaces.values_view() {
+                    if w.project_id == run.project_id && w.managed_by_app {
+                        if last_segment(w.path) is .Some(slug) { let _ = taken.insert(slug) }
+                    }
+                }
+                let create = SpecPlacement { project_id: run.project_id, git_root, branch: branch.clone(), base: base.clone(), project_dir, taken }
+                SpecJob.Place { reply, run_id: id, reopen_to, create: .Some(create), workspace_id: .None, path: "", checkout: false }
+            }
+        }
+    }
+    if !core.jobs.submit(Job.Spec(job)) { return core.spec_refuse_gate(id, reopen_to, proto.ProtocolError.internal("the daemon is shutting down")) }
+    .Later
+}
+
+priv fn Core.spec_refuse_gate(mut core: Core, id: proto.Id, reopen_to: proto.SpecStage, e: proto.ProtocolError) -> Answer needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    core.spec_reopen(id, reopen_to, e)
+    .Now(.Err(e.clone()))
+}
+
+pub fn Core.on_spec_placed(mut core: Core, reply: Reply, id: proto.Id, reopen_to: proto.SpecStage, move placed: Result<SpecPlaced, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let body = core.spec_open(id, move placed)
+    if body is .Err(e) { core.spec_reopen(id, reopen_to, e) }
+    core.respond(reply, body, true)
+}
+
+priv fn Core.spec_open(mut core: Core, id: proto.Id, move placed: Result<SpecPlaced, proto.ProtocolError>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let p = placed?
+    let workspace: proto.Id = match p.created {
+        .Some(made) => {
+            let ws = core.adopt_new_worktree(made.0, made.1, .None, made.2, made.3)?
+            core.start_provisioning(ws, .Created, .None)
+            let run = core.spec_get(id)?
+            run.coder_workspace_id = .Some(ws)
+            core.spec_put(run)
+            ws
+        }
+        .None => p.workspace_id ?? return .Err(proto.ProtocolError.not_found("workspace"))
+    }
+    let run = core.spec_get(id)?
+    spec_expect(run, SPEC_LAUNCHING)?
+    let (spec, plan) = core.spec_approved_plan(run)?
+    let dir = core.spec_dir(id)
+    let plan_file: str = if run.route is .Short { "spec.md" } else { "plan.md" }
+    let all: Vec<str> = []
+    for c in spec.criteria { all.push(c.id.clone()) }
+    let tasks: Vec<LedgerTask> = []
+    if plan.tasks.is_empty() {
+        tasks.push(LedgerTask { title: run.name.clone(), spec: spec_pointer(dir, plan_file, all), acceptance: std.text.join(all, ", "), after: [] })
+    } else {
+        for t in plan.tasks {
+            let after: Vec<u64> = []
+            for a in t.after {
+                for i in 0..plan.tasks.len() { if plan.tasks[i].id == a { after.push(i) } }
+            }
+            tasks.push(LedgerTask { title: t.title.clone(), spec: spec_pointer(dir, plan_file, t.criteria), acceptance: std.text.join(t.criteria, ", "), after })
+        }
+    }
+    let objective = if spec.title.is_empty() { run.name.clone() } else { spec.title.clone() }
+    let (ledger, task_ids) = core.open_spec_ledger(run.session(.Planner), run.project_id, objective, workspace, tasks)?
+    if spec_expect(run, SPEC_LAUNCHING) is .Err(e) {
+        let _ = core.cancel_spec_ledger(ledger)
+        return .Err(e)
+    }
+    run.stage = .Executing
+    run.coder_workspace_id = .Some(workspace)
+    run.base_commit = p.base.clone()
+    run.dirty_at_launch = p.dirty.clone()
+    run.ledger_run = .Some(ledger)
+    run.tasks = task_ids
+    run.current_task = 0
+    run.round = 0
+    core.spec_put(run.clone())
+    core.spec_start_round(run, .None)?
+    let started = core.spec_get(id)?
+    let tools = core.spec_tools(started.planner)
+    let coder: str = match started.session(.Coder) { .Some(s) => s.text(), .None => "" }
+    let prompt = proto.watch_stage_prompt(core.spec_context(started, tools), coder, p.path)
+    core.spec_deliver_to_planner(id, "watch", prompt)
+    .Ok(.Ack)
+}
+
+priv fn spec_pointer(dir: str, plan_file: str, criteria: Vec<str>) -> str {
+    "Spec: ${std.path.join(dir, "spec.md")}\nPlan: ${std.path.join(dir, plan_file)}\nCriteria: ${std.text.join(criteria, ", ")}"
+}
+
+pub fn Core.spec_task_criteria(mut core: Core, run: proto.SpecRunView) -> Result<(str, Vec<str>), proto.ProtocolError> needs { std.sys.Fs } {
+    let (spec, plan) = core.spec_approved_plan(run)?
+    if plan.tasks.get_view(run.current_task) is .Some(t) { return .Ok((t.title.clone(), t.criteria.clone())) }
+    let all: Vec<str> = []
+    for c in spec.criteria { all.push(c.id.clone()) }
+    .Ok((run.name.clone(), all))
+}
+
+/// This round's checks: the current task's criteria, and the gate after the last task.
+pub fn Core.spec_planned_checks(mut core: Core, run: proto.SpecRunView) -> Result<Vec<proto.PlannedCheck>, proto.ProtocolError> needs { std.sys.Fs } {
+    let (_, plan) = core.spec_approved_plan(run)?
+    let (_, criteria) = core.spec_task_criteria(run)?
+    let checks = plan.checks(.Some(criteria))
+    let last = run.current_task + 1 >= run.tasks.len()
+    if last && run.gate is .Some(g) { checks.push(proto.PlannedCheck { criterion: proto.GATE, command: g.command.clone(), timeout_secs: .None }) }
+    .Ok(checks)
+}
+
+priv fn Core.spec_start_round(mut core: Core, run: proto.SpecRunView, findings: Option<str>) -> Result<(), proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let task_index = run.current_task
+    let .Some(workspace) = run.coder_workspace_id else { return .Err(proto.ProtocolError.precondition_failed("the coder has no workspace yet")) }
+    let .Some(task) = run.tasks.get_cloned(run.current_task) else { return .Err(proto.ProtocolError.precondition_failed("the run has no task left")) }
+    let (title, criteria) = core.spec_task_criteria(run)?
+    let checks = core.spec_planned_checks(run)?
+    let round = run.round + 1
+    let tools = core.spec_tools(run.coder)
+    let prompt = proto.coder_prompt(proto.CoderInput {
+        ctx: core.spec_context(run, tools)
+        round
+        task: title
+        criteria
+        commit: run.options.delivery is .Commit
+        findings: findings.clone()
+        checks
+    })
+    let launch = CoderLaunch { prompt, options: proto.AgentLaunchOptions { model: run.coder.model.clone(), effort: run.coder.effort.clone() }, title: .Some("${run.name} coder r$round") }
+    let (_, session_id) = core.start_spec_attempt(task, run.coder, workspace, run.base_commit, findings, launch)?
+    let current = match core.spec_get(run.id) { .Ok(r) => r, .Err(e) => {
+        core.spec_kill(session_id)
+        return .Err(e)
+    } }
+    if spec_expect(current, [.Executing]) is .Err(e) {
+        core.spec_kill(session_id)
+        return .Err(e)
+    }
+    current.current_task = task_index
+    current.round = round
+    current.attention = .None
+    current.sessions.push(proto.SpecSession { role: .Coder, session_id, stage: .Executing, round })
+    core.spec_put(current)
+    core.spec.coders.insert(session_id, run.id)
+    .Ok(())
+}
+
+/// Refuses an agent launch by a run's drafter or planner before its plan gate: the coder starts
+/// when the person approves the plan, never earlier.
+pub fn Core.spec_refuses_launch(core: Core, client: u64, request: proto.Request) -> Option<proto.ProtocolError> {
+    let launcher: Option<proto.Id> = match request {
+        .CreateAgentSession { parent, .. } => parent
+        .StartAttempt { caller_session_id, .. } | .RunTask { caller_session_id, .. } => caller_session_id
+        .CreateRun { caller_session_id, controller: .Agent { .. }, .. } => caller_session_id
+        .CreateChildSession { parent_session_id, kind: .Agent, .. } => .Some(parent_session_id)
+        .StartReview { .. } | .TrustReviewPacks { .. } => .None
+        _ => return .None
+    }
+    let connection: Option<proto.Id> = match core.clients.get_view(client) { .Some(c) => c.caller_session_id, .None => .None }
+    for candidate in [launcher, connection] {
+        let .Some(id) = candidate else { continue }
+        let .Some(run) = core.spec_of_session(id) else { continue }
+        let planning = false
+        for s in run.sessions { if s.session_id == id && s.role is .Drafter | .Planner { planning = true } }
+        if planning && !run.stage.past_plan_gate() && !run.stage.is_closed() {
+            return .Some(proto.ProtocolError.precondition_failed("spec run ${run.id.text()} is at ${run.stage.as_str()}: Forge launches the coder once the person approves the plan"))
+        }
+    }
+    .None
+}
+
+// ---- Rounds, report and finish
+
+pub fn Core.spec_round(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .SpecRound { spec_run_id, caller_session_id: caller, findings } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a round request"))) }
+    .Now(core.spec_round_now(spec_run_id, caller, findings))
+}
+
+priv fn Core.spec_round_now(mut core: Core, id: Option<proto.Id>, caller: Option<proto.Id>, findings: Option<str>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let run = core.spec_resolve(id, caller)?
+    spec_author(run, caller, .Planner)?
+    spec_expect(run, [.Reviewing])?
+    match findings {
+        .Some(f) => {
+            if f.trim().is_empty() || f.len() > SPEC_MAX_FINDINGS_BYTES { return .Err(proto.ProtocolError.invalid_request("findings are 1–$SPEC_MAX_FINDINGS_BYTES bytes")) }
+            if run.round >= run.options.rounds { return .Err(proto.ProtocolError.precondition_failed("round ${run.round} of ${run.options.rounds} is spent: write the report")) }
+            spec_write(core.spec_dir(run.id), "findings-r${run.round}.md", f)?
+            core.spec_claim(run.id, .Reviewing, .Executing, .None)?
+            if core.spec_start_round(run, .Some(f.clone())) is .Err(e) {
+                core.spec_reopen(run.id, .Reviewing, e)
+                return .Err(e)
+            }
+        }
+        .None => {
+            if run.current_task + 1 >= run.tasks.len() { return .Err(proto.ProtocolError.precondition_failed("there is no further task: write the report")) }
+            core.accept_spec_task(run.tasks[run.current_task])?
+            core.spec_claim(run.id, .Reviewing, .Executing, .None)?
+            let next = run.clone()
+            next.current_task += 1
+            next.round = 0
+            if core.spec_start_round(next, .None) is .Err(e) {
+                core.spec_reopen(run.id, .Reviewing, e)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(.Ack)
+}
+
+/// Each task's checks from its last round: rounds restart with every task, so this round's
+/// number alone would mix one task's first round with another's.
+pub fn final_checks(checks: [proto.CheckRecord]) -> Vec<proto.CheckRecord> {
+    let last: Map<u64, u32> = Map.new()
+    for c in checks {
+        let best = last.lookup(c.task) ?? 0
+        if c.round >= best { last.insert(c.task, c.round) }
+    }
+    let out: Vec<proto.CheckRecord> = []
+    for c in checks { if last.lookup(c.task) == .Some(c.round) { out.push(c.clone()) } }
+    out
+}
+
+/// The report closes the last task: before it, the remaining tasks and the gate have not run.
+priv fn spec_tasks_done(run: proto.SpecRunView) -> Result<(), proto.ProtocolError> {
+    if run.current_task + 1 < run.tasks.len() {
+        return .Err(proto.ProtocolError.precondition_failed("task ${run.current_task + 1} of ${run.tasks.len()} is under review: start the next task before the report"))
+    }
+    .Ok(())
+}
+
+pub fn Core.submit_spec_report(mut core: Core, reply: Reply, id: Option<proto.Id>, caller: Option<proto.Id>, content: str, artifact_url: Option<str>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let run = match core.spec_resolve(id, caller) { .Ok(r) => r, .Err(e) => return .Now(.Err(e)) }
+    if spec_author(run, caller, .Planner) is .Err(e) { return .Now(.Err(e)) }
+    if spec_expect(run, [.Reviewing]) is .Err(e) { return .Now(.Err(e)) }
+    if spec_tasks_done(run) is .Err(e) { return .Now(.Err(e)) }
+    if artifact_url is .Some(url) {
+        if proto.validate_artifact_url(url) is .Err(why) { return .Now(.Err(proto.ProtocolError.invalid_request(why))) }
+    }
+    if spec_approved(core.spec_dir(run.id), run.spec_sha256) is .Err(e) { return .Now(.Err(e)) }
+    let .Some(workspace) = run.coder_workspace_id else { return .Now(.Err(proto.ProtocolError.precondition_failed("the coder has no workspace"))) }
+    let .Some(w) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let job = SpecJob.ReviewedPaths { reply, run_id: run.id, content: content.clone(), artifact_url: artifact_url.clone(), path: w.path.clone(), base: run.base_commit.clone(), dirty: run.dirty_at_launch.clone() }
+    if !core.jobs.submit(Job.Spec(job)) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+pub fn Core.on_reviewed_paths(mut core: Core, reply: Reply, id: proto.Id, content: str, artifact_url: Option<str>, move paths: Result<Vec<str>, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, Posix } {
+    let body = core.spec_accept_report(id, content, artifact_url, move paths)
+    core.respond(reply, body, true)
+}
+
+priv fn Core.spec_accept_report(mut core: Core, id: proto.Id, content: str, artifact_url: Option<str>, move paths: Result<Vec<str>, proto.ProtocolError>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, Posix } {
+    let diff = paths?
+    let run = core.spec_get(id)?
+    spec_expect(run, [.Reviewing])?
+    spec_tasks_done(run)?
+    let dir = core.spec_dir(id)
+    let (_, spec) = spec_approved(dir, run.spec_sha256)?
+    let diff_paths: Set<str> = Set.new()
+    for p in diff { let _ = diff_paths.insert(p.clone()) }
+    let valid = match proto.validate_report(content, proto.ReportContext { spec, diff_paths, checks: final_checks(run.checks) }) {
+        .Ok(v) => v
+        .Err(errors) => return .Err(spec_invalid("report refused", errors))
+    }
+    let text = content.clone()
+    if !run.deviations.is_empty() {
+        text.push("\n\n## Deviations Forge found\n")
+        for d in run.deviations {
+            if text.len() + d.len() + 3 > SPEC_REPORT_FILE_BYTES {
+                text.push("- (more deviations left out)\n")
+                break
+            }
+            text.push("- $d\n")
+        }
+    }
+    spec_write(dir, "report.md", text)?
+    run.has_report = true
+    run.outcome = .Some(valid.outcome)
+    if artifact_url.is_some() { run.report_artifact_url = artifact_url.clone() }
+    run.stage = .ResultGate
+    run.attention = .None
+    core.spec_put(run.clone())
+    if run.options.forge_review { core.spec_start_forge_review(run) }
+    .Ok(.Ack)
+}
+
+/// One reviewer, given the approved spec's "Out of scope" as its instructions, against the
+/// coder's checkout from the run's base.
+priv fn Core.spec_start_forge_review(mut core: Core, run: proto.SpecRunView) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if run.coder_workspace_id.is_none() { return }
+    let _ = core.spec_approved_scope(run)
+    core.spec_attention(run.id, "Forge Review did not start: ${not_available("StartReview").message}")
+}
+
+/// The review instructions for a spec run's Forge Review: the approved spec's declared scope.
+pub fn Core.spec_approved_scope(core: Core, run: proto.SpecRunView) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(pair) = spec_approved(core.spec_dir(run.id), run.spec_sha256) else { return .None }
+    let scope = review.acknowledged_scope(proto.prose(pair.0)) ?? return .None
+    .Some("The approved spec of this change declares what it leaves out:\n\n$scope")
+}
+
+/// A draft-only run's document never became a change, so it is no review's intent.
+priv fn spec_was_approved(run: proto.SpecRunView) -> bool {
+    if run.draft.is_some() { return false }
+    match run.stage {
+        .Drafting | .SpecGate | .Rejected | .Exited => false
+        // The short route folds the spec into the plan gate.
+        .PlanGate => !(run.route is .Short)
+        _ => true
+    }
+}
+
+/// The approved spec of the newest run whose coder works in `workspace`, for a review's intent.
+pub fn Core.spec_approved_for(core: Core, workspace: proto.Id) -> Option<ApprovedSpec> needs { std.sys.Fs } {
+    let found: Option<proto.SpecRunView> = .None
+    for r in core.spec.runs.values_view() {
+        let ws = r.coder_workspace_id ?? r.workspace_id
+        if spec_was_approved(r) && ws == workspace { found = .Some(r.clone()) }
+    }
+    let .Some(run) = found else { return .None }
+    let .Ok(pair) = spec_approved(core.spec_dir(run.id), run.spec_sha256) else { return .None }
+    let risks: Vec<proto.Hypothesis> = []
+    if proto.spec_block(pair.0) is .Some(block) {
+        for risk in block.risks {
+            if risk.criteria.is_empty() { continue }
+            if proto.Hypothesis.from_name(risk.hypothesis) is .Some(h) { risks.push(h) }
+        }
+    }
+    .Some(ApprovedSpec { run_name: run.name.clone(), prose: proto.prose(pair.0), risks })
+}
+
+priv fn Core.spec_another_round(mut core: Core, run: proto.SpecRunView, text: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    spec_check_reason(text, "another round carries what to change")?
+    if run.round >= run.options.rounds { return .Err(proto.ProtocolError.precondition_failed("round ${run.round} of ${run.options.rounds} is spent")) }
+    core.spec_claim(run.id, .ResultGate, .Executing, .Some(text.clone()))?
+    if core.spec_start_round(run, .Some(text.clone())) is .Err(e) {
+        core.spec_reopen(run.id, .ResultGate, e)
+        return .Err(e)
+    }
+    .Ok(.Ack)
+}
+
+priv fn Core.spec_finish(mut core: Core, reply: Reply, run: proto.SpecRunView, manual_checked: Vec<str>, move next: proto.NextAction) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move next {
+        .AnotherRound { text } => return .Now(core.spec_another_round(run, text))
+        .OpenDraftPr => {
+            if run.coder_workspace_id.is_none() { return .Now(.Err(proto.ProtocolError.precondition_failed("the coder has no workspace"))) }
+            let .Some(report) = spec_read(core.spec_dir(run.id), "report.md", SPEC_REPORT_FILE_BYTES) else { return .Now(.Err(proto.ProtocolError.precondition_failed("the run has no report"))) }
+            if core.spec_open_draft_pull_request(run, report) is .Err(e) { return .Now(.Err(e)) }
+        }
+        .DiscardWorktree => {
+            if run.options.placement is .Worktree { .. } && run.coder_workspace_id is .Some(ws) {
+                // The removal answers the gate; the run is done once it is under way.
+                let removing = core.remove_worktree(reply, ws, true)
+                if removing is .Now(_) { return removing }
+                let _ = core.spec_mark_done(run.id, manual_checked)
+                return .Later
+            }
+        }
+        .Finish => {}
+    }
+    .Now(match core.spec_mark_done(run.id, manual_checked) { .Ok(_) => .Ok(.Ack), .Err(e) => .Err(e) })
+}
+
+/// G3's draft pull request: the background pull-request agent with the report as the base of its
+/// body, and the report's criteria table appended when the agent left it out.
+pub fn Core.spec_open_draft_pull_request(core: Core, run: proto.SpecRunView, report: str) -> Result<(), proto.ProtocolError> {
+    .Err(not_available("OpenPullRequestWithAgent"))
+}
+
+priv fn Core.spec_mark_done(mut core: Core, id: proto.Id, manual_checked: Vec<str>) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let run = core.spec_get(id)?
+    spec_expect(run, [.ResultGate])?
+    run.stage = .Done
+    run.attention = .None
+    run.manual_checked = manual_checked.clone()
+    core.spec_put(run)
+    .Ok(())
+}
+
+/// A run's agent waiting on a person raises the run's attention, and moving on clears it; a
+/// reason the run raised itself is never replaced or cleared here.
+pub fn Core.spec_note_activity(mut core: Core, session: proto.Id, state: proto.ActivityState) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Some(run) = core.spec_of_session(session) else { return }
+    if run.stage.is_closed() { return }
+    let role: Option<proto.SpecRole> = .None
+    for s in run.sessions { if s.session_id == session { role = .Some(s.role) } }
+    let .Some(r) = role else { return }
+    let why: str = match r {
+        .Drafter => "the drafter is waiting on you: a question or a permission in its session"
+        .Planner => "the planner is waiting on you: a question or a permission in its session"
+        .Coder => "the coder is waiting on you: a question or a permission in its session"
+        .Check => "a check is waiting on you in its session"
+    }
+    if state is .Waiting {
+        if run.attention.is_some() { return }
+        run.attention = .Some(why)
+    } else {
+        if run.attention != .Some(why) { return }
+        run.attention = .None
+    }
+    core.spec_put(run)
+}
+
+pub fn Core.spec_run_detail(mut core: Core, id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs } {
+    let run = core.spec_get(id)?
+    let dir = core.spec_dir(id)
+    let spec = spec_read(dir, "spec.md", proto.SPEC_RUN_MAX_SPEC_BYTES)
+    let planned: Option<Vec<proto.PlannedCheck>> = match core.spec_approved_plan(run) { .Ok(pair) => .Some(pair.1.checks(.None)), .Err(_) => .None }
+    let shared: Vec<str> = match planned { .Some(p) => proto.shared_checks(p), .None => [] }
+    let planned_checks: Vec<(str, str)> = []
+    if planned is .Some(p) {
+        for c in p { planned_checks.push((c.criterion.clone(), c.command.clone())) }
+        if run.gate is .Some(g) { planned_checks.push((proto.GATE, g.command.clone())) }
+    }
+    let manual: Vec<str> = []
+    if spec is .Some(text) {
+        if proto.parse_spec(text) is .Ok(doc) {
+            for c in doc.criteria { if c.manual { manual.push("${c.id}: ${c.text}") } }
+        }
+    }
+    .Ok(.SpecRun(proto.SpecRunDetail {
+        spec
+        research: spec_read(dir, "research.md", proto.MAX_RESEARCH_BYTES)
+        plan: spec_read(dir, "plan.md", proto.MAX_PLAN_BYTES)
+        report: spec_read(dir, "report.md", SPEC_REPORT_FILE_BYTES)
+        exit: spec_read(dir, "exit.md", proto.SPEC_RUN_MAX_SPEC_BYTES)
+        planned_checks
+        shared_checks: shared
+        manual_checks: manual
+        run
+    }))
+}

@@ -1,0 +1,138 @@
+/// What a saved spec claims about the checkout, checked against it: the `path:line` facts of its
+/// code context and the programs its automatic validations start. Every miss is a warning for
+/// G1, never a refusal. Disk only, so it runs on a worker.
+namespace daemon
+
+/// Bytes of one cited file read to count its lines; a line past them is not checked.
+pub const SPEC_MAX_SCANNED_BYTES: u64 = 8 * 1024 * 1024
+priv const SPEC_SCAN_CHUNK: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub enum CitedLines {
+    Reached
+    /// The whole file was read and has this many lines.
+    Short(u64)
+    /// The cap ended the read before the line.
+    Unread
+}
+
+@derive(Copy, Eq, Show)
+priv enum CitedMiss {
+    Missing
+    Outside
+}
+
+pub fn check_refs(root: str, refs: [proto.CodeRef]) -> Vec<str> needs { std.sys.Fs } {
+    let canonical = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => return ["the checkout could not be read; code context was not checked"] }
+    let out: Vec<str> = []
+    for cited in refs {
+        if check_ref(canonical, cited) is .Some(miss) { out.push(miss) }
+    }
+    out
+}
+
+priv fn check_ref(root: str, cited: proto.CodeRef) -> Option<str> needs { std.sys.Fs } {
+    let at = "${cited.path}:${cited.line}"
+    let path = match cited_inside(root, cited.path) {
+        .Ok(p) => p
+        .Err(miss) => {
+            let why = if miss is .Missing { "does not exist in the checkout" } else { "is outside the checkout" }
+            return .Some("code context $at: ${cited.path} $why")
+        }
+    }
+    if !is_file(path) { return .Some("code context $at: ${cited.path} is not a file") }
+    match cited_has_line(path, cited.line.to_u64(), SPEC_MAX_SCANNED_BYTES) {
+        .Err(why) => .Some("code context $at: $why")
+        .Ok(.Reached) => .None
+        .Ok(.Short(lines)) => .Some("code context $at: ${cited.path} has $lines lines")
+        .Ok(.Unread) => .Some("code context $at: the line is past the first ${SPEC_MAX_SCANNED_BYTES / (1024 * 1024)} MiB of ${cited.path}, which Forge does not read")
+    }
+}
+
+/// `cited` resolved under `root` (canonical) after symlinks. An absolute path counts when it
+/// resolves inside; a relative one may not climb out with `..`.
+priv fn cited_inside(root: str, cited: str) -> Result<str, CitedMiss> needs { std.sys.Fs } {
+    let joined = if cited.starts_with("/") {
+        cited.clone()
+    } else {
+        for part in cited.split("/") {
+            if part == ".." { return .Err(.Outside) }
+        }
+        std.path.join(root, cited)
+    }
+    let resolved = std.sys.Fs.resolve(joined) catch { std.sys.IoError { .. } => return .Err(.Missing) }
+    // `resolve` also answers for a path that does not exist.
+    if (try std.sys.Fs.stat(resolved)).is_err() { return .Err(.Missing) }
+    if path_within(resolved, root) { .Ok(resolved) } else { .Err(.Outside) }
+}
+
+/// Reads until line `needed` exists, the file ends, or more than `cap` bytes are read.
+pub fn cited_has_line(path: str, needed: u64, cap: u64) -> Result<CitedLines, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+    let buf = std.bytes.Bytes.with_capacity(SPEC_SCAN_CHUNK)
+    let newlines: u64 = 0
+    let partial = false
+    let read: u64 = 0
+    let outcome: Result<CitedLines, str> = .Ok(.Unread)
+    loop {
+        buf.clear()
+        let want = std.num.min(SPEC_SCAN_CHUNK, cap + 1 - read)
+        let got = std.sys.Fs.read_some_max(fd, mut buf, want) catch { std.sys.IoError { kind, .. } => {
+            outcome = .Err(kind.message())
+            break
+        } }
+        if got == 0 {
+            outcome = .Ok(.Short(newlines + (if partial { 1 } else { 0 })))
+            break
+        }
+        let counted = std.num.min(got, cap - read)
+        if counted == 0 {
+            outcome = .Ok(.Unread)
+            break
+        }
+        let bytes = buf.view_of()
+        for i in 0..counted {
+            if bytes[i] == '\n' { newlines += 1 }
+        }
+        partial = bytes[counted - 1] != '\n'
+        read += counted
+        if newlines + (if partial { 1 } else { 0 }) >= needed {
+            outcome = .Ok(.Reached)
+            break
+        }
+        if counted < got {
+            outcome = .Ok(.Unread)
+            break
+        }
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    outcome
+}
+
+/// A program with a slash is a file of the checkout; a bare one is looked up along the launch
+/// environment's `PATH`, the one check sessions get.
+pub fn check_programs(root: str, programs: [(str, str)], path_entries: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let canonical: Option<str> = (try std.sys.Fs.resolve(root)).ok()
+    let out: Vec<str> = []
+    for entry in programs {
+        let id = entry.0.clone()
+        let program = entry.1.clone()
+        let (found, where_): (bool, str) = if program.starts_with("/") {
+            (executable_file(program), "an executable file")
+        } else if program.contains("/") {
+            let hit = match canonical {
+                .Some(r) => match cited_inside(r, program) { .Ok(p) => executable_file(p), .Err(_) => false }
+                .None => false
+            }
+            (hit, "an executable file in the checkout yet")
+        } else {
+            let hit = false
+            for dir in path_entries {
+                if executable_file(std.path.join(dir, program)) { hit = true }
+            }
+            (hit, "on the launch PATH")
+        }
+        if !found { out.push("$id's validation runs $program, which is not $where_") }
+    }
+    out
+}
