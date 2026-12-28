@@ -1,0 +1,271 @@
+/// The one way the daemon runs a captured subprocess: its own process group, a wall-clock
+/// budget enforced by killing that group, every stream capped before it is held, and the child
+/// always reaped before the call returns.
+namespace proc
+
+/// Most of one stream a spec keeps when it names no cap.
+pub const DEFAULT_CAP: u64 = 8 * 1024 * 1024
+
+/// How long one wait on a pipe may block; also bounds how much of the other stream std's
+/// reader can buffer before it is handed over and counted against its cap.
+const READ_SLICE_NS: u64 = 20_000_000
+
+/// While stdin still has bytes to write, the pipe is revisited this often.
+const WRITE_SLICE_NS: u64 = 2_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Overflow {
+    /// Past a cap the whole group is killed; what fit is kept and `truncated` is set.
+    Kill
+    /// Past a cap the rest is read and discarded, so the command still runs to its own exit.
+    Drain
+}
+
+@derive(Eq, Show)
+pub enum Env {
+    /// The daemon's own environment.
+    Inherit
+    /// The daemon's environment with these variables set over it.
+    Overlay(Vec<(str, str)>)
+    /// Exactly these variables; nothing is inherited.
+    Complete(Vec<(str, str)>)
+}
+
+@derive(Eq, Show)
+pub struct Spec {
+    /// A bare name is looked up on the `PATH` of the daemon, not of the child.
+    pub program: str
+    pub args: Vec<str> = []
+    /// Empty runs in the daemon's working directory.
+    pub cwd: str = ""
+    pub env: Env = .Inherit
+    /// Written to the child's stdin while its output is read; none gives it `/dev/null`.
+    pub stdin: Option<Vec<u8>> = .None
+    pub timeout_ms: u64
+    pub stdout_cap: u64 = DEFAULT_CAP
+    pub stderr_cap: u64 = DEFAULT_CAP
+    pub overflow: Overflow = .Kill
+}
+
+@derive(Eq, Show)
+pub struct Output {
+    /// `Unknown` when the group was killed (a timeout, or a cap under `Overflow.Kill`).
+    pub status: std.sys.Exit
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    /// A stream passed its cap: what is held is its prefix.
+    pub truncated: bool = false
+    /// The budget ran out and the group was killed.
+    pub timed_out: bool = false
+}
+
+/// The exit code, when the process exited rather than being signalled or killed.
+pub fn Output.code(o: Output) -> Option<u8> {
+    if o.status is .Code(c) { .Some(c) } else { .None }
+}
+
+pub fn Output.success(o: Output) -> bool { o.code() == .Some(0) }
+
+pub fn Output.stdout_text(o: Output) -> str { std.text.from_utf8_lossy(o.stdout) }
+
+pub fn Output.stderr_text(o: Output) -> str { std.text.from_utf8_lossy(o.stderr) }
+
+/// Run `spec` to completion. A non-zero exit, a timeout and an overflowing stream are all an
+/// `Output`; only a child that could not be started fails.
+pub fn run(spec: Spec) -> Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !spec.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, spec.cwd)
+    }
+    cmd.env = environment(spec.env)
+    let options = std.sys.SpawnOptions {
+        stdin: if spec.stdin.is_some() { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    drive(move child, spec)?
+}
+
+priv fn environment(env: Env) -> Option<Vec<str>> needs { std.sys.Env } {
+    match env {
+        .Inherit => .None
+        .Complete(vars) => {
+            let out: Vec<str> = []
+            for (k, v) in vars {
+                out.push("$k=$v")
+            }
+            .Some(out)
+        }
+        .Overlay(vars) => {
+            let out: Vec<str> = []
+            for (k, v) in std.sys.Env.vars() {
+                if !overlay_names(vars, k) {
+                    out.push("$k=$v")
+                }
+            }
+            for (k, v) in vars {
+                out.push("$k=$v")
+            }
+            .Some(out)
+        }
+    }
+}
+
+priv fn overlay_names(vars: Vec<(str, str)>, name: str) -> bool {
+    for (k, _) in vars {
+        if k == name { return true }
+    }
+    false
+}
+
+priv fn deadline_after(ms: u64) -> u64 {
+    let ns: u64 = if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
+    let now = std.perf.now_ns()
+    if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns }
+}
+
+/// Keep what fits of `chunk` under `cap`; true when some of it did not.
+priv fn absorb(mut into: std.bytes.Bytes, chunk: std.bytes.Bytes, cap: u64) -> bool {
+    let room: u64 = if into.len() >= cap { 0 } else { cap - into.len() }
+    if chunk.len() <= room {
+        into.push_bytes(chunk.view_of())
+        return false
+    }
+    into.push_bytes(chunk.view_range(0, room))
+    true
+}
+
+priv enum Step {
+    Data
+    Eof
+    Idle
+    Failed(std.sys.IoError)
+}
+
+priv fn read_out(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, wait_ns: u64) -> Step {
+    let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, wait_ns)
+    classify(got)
+}
+
+priv fn read_err(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, wait_ns: u64) -> Step {
+    let got: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut chunk, wait_ns)
+    classify(got)
+}
+
+priv fn classify(got: Result<u64, std.sys.IoError>) -> Step {
+    match got {
+        .Ok(n) => if n == 0 { .Eof } else { .Data }
+        .Err(e) => if e.kind is .TimedOut | .WouldBlock { .Idle } else { .Failed(e.clone()) }
+    }
+}
+
+priv fn killed(move child: std.sys.IoChild, move out: std.bytes.Bytes, move err: std.bytes.Bytes, truncated: bool, timed_out: bool) -> Output needs { std.sys.Process } {
+    child.abort()
+    Output {
+        status: .Unknown
+        stdout: std.bytes.Bytes.into_vec(move out)
+        stderr: std.bytes.Bytes.into_vec(move err)
+        truncated
+        timed_out
+    }
+}
+
+priv fn drive(move child: std.sys.IoChild, spec: Spec) -> Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let deadline = deadline_after(spec.timeout_ms)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let truncated = false
+    let input: Vec<u8> = spec.stdin.clone() ?? []
+    let written: u64 = 0
+    let writing = spec.stdin.is_some()
+    if writing && input.is_empty() {
+        child.close_stdin()
+        writing = false
+    }
+    while out_open || err_open {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return killed(move child, move out, move err, truncated, true)
+        }
+        let left = deadline - now
+        if writing {
+            let sent: Result<u64, std.sys.IoError> = try child.write_some(input.view_of()[written..])
+            match sent {
+                .Ok(n) => written += n
+                .Err(e) => if e.kind is .BrokenPipe {
+                    written = input.len()
+                } else if !(e.kind is .WouldBlock) {
+                    child.abort()
+                    fail e.clone()
+                }
+            }
+            if written >= input.len() {
+                child.close_stdin()
+                writing = false
+            }
+        }
+        let slice: u64 = if writing { WRITE_SLICE_NS } else { READ_SLICE_NS }
+        let wait: u64 = if slice < left { slice } else { left }
+        if out_open {
+            let chunk = std.bytes.Bytes.new()
+            match read_out(mut child, mut chunk, if err_open { wait } else { if writing { wait } else { left } }) {
+                .Data => if absorb(mut out, chunk, spec.stdout_cap) {
+                    truncated = true
+                    if spec.overflow == .Kill {
+                        return killed(move child, move out, move err, true, false)
+                    }
+                }
+                .Eof => out_open = false
+                .Idle => ()
+                .Failed(e) => {
+                    child.abort()
+                    fail e.clone()
+                }
+            }
+        }
+        if err_open {
+            let chunk = std.bytes.Bytes.new()
+            let wait_err: u64 = if out_open { 0 } else { if writing { wait } else { left } }
+            match read_err(mut child, mut chunk, wait_err) {
+                .Data => if absorb(mut err, chunk, spec.stderr_cap) {
+                    truncated = true
+                    if spec.overflow == .Kill {
+                        return killed(move child, move out, move err, true, false)
+                    }
+                }
+                .Eof => err_open = false
+                .Idle => ()
+                .Failed(e) => {
+                    child.abort()
+                    fail e.clone()
+                }
+            }
+        }
+    }
+    let now = std.perf.now_ns()
+    let left: u64 = if now >= deadline { 0 } else { deadline - now }
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(left)
+    match waited {
+        .Ok(.Some(_)) => ()
+        .Ok(.None) => return killed(move child, move out, move err, truncated, true)
+        .Err(e) => {
+            child.abort()
+            fail e.clone()
+        }
+    }
+    let status = child.close_exit()?
+    Output {
+        status
+        stdout: std.bytes.Bytes.into_vec(move out)
+        stderr: std.bytes.Bytes.into_vec(move err)
+        truncated
+    }
+}
