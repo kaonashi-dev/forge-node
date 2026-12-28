@@ -193,7 +193,7 @@ pub enum SchemaVersion {
 }
 
 /// How long completed runs of one tier took, wall clock.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct TierLatency {
     pub tier: Tier
     pub runs: u32

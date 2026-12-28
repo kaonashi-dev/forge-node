@@ -1,0 +1,196 @@
+namespace proto
+
+pub fn ReviewTarget.workspace_id(t: ReviewTarget) -> Id {
+    match t {
+        .Workspace { workspace_id, .. } => workspace_id
+        .PullRequest { workspace_id, .. } => workspace_id
+    }
+}
+
+pub fn ReviewStatus.is_finished(s: ReviewStatus) -> bool { !(s == .Queued || s == .Running) }
+
+pub fn Tier.name(t: Tier) -> str {
+    match t {
+        .Quick => "quick"
+        .Standard => "standard"
+        .Deep => "deep"
+    }
+}
+
+/// Also accepts `base`, `plus` and `apex`, the names the tiers shipped with.
+pub fn Tier.parse(name: str) -> Option<Tier> {
+    match name {
+        "quick" | "base" => .Some(.Quick)
+        "standard" | "plus" => .Some(.Standard)
+        "deep" | "apex" => .Some(.Deep)
+        _ => .None
+    }
+}
+
+pub fn ReachabilityKind.all() -> [ReachabilityKind; 3] { [.Automatic, .Sequence, .Adversarial] }
+
+pub fn ReachabilityKind.name(k: ReachabilityKind) -> str {
+    match k {
+        .Automatic => "automatic"
+        .Sequence => "sequence"
+        .Adversarial => "adversarial"
+    }
+}
+
+pub fn ReachabilityKind.from_name(name: str) -> Option<ReachabilityKind> {
+    for kind in ReachabilityKind.all() {
+        if std.text.eq_ignore_ascii_case(kind.name(), name) { return .Some(kind) }
+    }
+    .None
+}
+
+/// A test file by its path alone: a `tests`/`test`/`__tests__` directory, or a `_test.`,
+/// `.test.`, `.spec.` or `test_` file name. Inline test modules are not seen.
+pub fn is_test_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for part in lower.split("/") {
+        if part == "tests" || part == "test" || part == "__tests__" || part == "tests.rs" || part.contains("_test.")
+            || part.contains(".test.") || part.contains(".spec.") || part.starts_with("test_") {
+            return true
+        }
+    }
+    false
+}
+
+/// What follows `<UNCOVERED_NOTE><name>: ` in a coverage note, when the note is about `name`.
+priv fn rv_uncovered(notes: Vec<str>, name: str) -> Option<str> {
+    let prefix = "$UNCOVERED_NOTE$name: "
+    for note in notes {
+        if note.starts_with(prefix) { return .Some(note[prefix.len()..].clone()) }
+    }
+    .None
+}
+
+/// Every hypothesis of `coverage`, in order, with its findings that are not dismissed.
+pub fn explored(coverage: Coverage, findings: [Finding]) -> Vec<Explored> {
+    let out: Vec<Explored> = []
+    for choice in coverage.hypotheses {
+        let count: u64 = 0
+        for finding in findings {
+            if finding.is_standing() && finding.hypothesis == .Some(choice.hypothesis.clone()) { count += 1 }
+        }
+        out.push(Explored {
+            hypothesis: choice.hypothesis.clone(), reason: choice.reason.clone(), findings: count
+            uncovered: rv_uncovered(coverage.notes, choice.hypothesis.name())
+        })
+    }
+    out
+}
+
+const RV_HEADLINE_TITLES: u64 = 3
+const RV_HEADLINE_TITLE_CHARS: u64 = 80
+
+/// The P0 and P1 findings not dismissed, the most severe first; equal severities keep their order.
+pub fn blocking(findings: [Finding]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for severity in [Severity.P0, Severity.P1] {
+        for finding in findings {
+            if finding.is_standing() && finding.severity == severity { out.push(finding.clone()) }
+        }
+    }
+    out
+}
+
+priv fn rv_headline_title(title: str) -> str {
+    let line = title.trim().replace("\n", " ").replace("\r", " ")
+    let count: u64 = 0
+    for _ in line.chars() { count += 1 }
+    if count <= RV_HEADLINE_TITLE_CHARS { return line }
+    let cut = ""
+    let taken: u64 = 0
+    for c in line.chars() {
+        if taken == RV_HEADLINE_TITLE_CHARS - 1 { break }
+        cut.push_scalar(c)
+        taken += 1
+    }
+    "${cut.trim_end()}…"
+}
+
+/// One line for the top of a completed run's report: its `blocking` findings' titles, or that
+/// there are none.
+pub fn headline(findings: [Finding]) -> str {
+    let blockers = blocking(findings)
+    if blockers.is_empty() { return "No blocking findings" }
+    let titles: Vec<str> = []
+    for i in 0..std.num.min(blockers.len(), RV_HEADLINE_TITLES) { titles.push(rv_headline_title(blockers[i].title)) }
+    if blockers.len() > RV_HEADLINE_TITLES { titles.push("+${blockers.len() - RV_HEADLINE_TITLES} more") }
+    "Do not merge until: ${std.text.join(titles, "; ")}"
+}
+
+pub fn SandboxTarget.passed(t: SandboxTarget) -> bool { t.exit_code == .Some(0) }
+
+pub fn SandboxRun.failed(r: SandboxRun) -> bool {
+    if r.error.is_some() { return true }
+    for target in r.targets {
+        if !target.passed() { return true }
+    }
+    false
+}
+
+/// A repository specialist's name: an ASCII letter, then up to `MAX_HYPOTHESIS_NAME` letters
+/// and digits in all, and no built-in's name.
+pub fn Hypothesis.valid_repository_name(name: str) -> bool {
+    if name.len() > MAX_HYPOTHESIS_NAME || name.is_empty() || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    Hypothesis.from_name(name).is_none()
+}
+
+priv fn rv_mermaid_text(text: str) -> str { text.replace("\"", "#quot;").replace("\n", " ").replace("\r", " ") }
+
+priv fn rv_mermaid_id(id: str) -> str {
+    let out = ""
+    for c in id.chars() {
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if keep { out.push_scalar(c) } else { out.push("_") }
+    }
+    out
+}
+
+pub fn Diagram.to_mermaid(g: Diagram) -> str {
+    let out = ""
+    match g.kind {
+        .Sequence => {
+            out.push("sequenceDiagram\n")
+            for node in g.nodes { out.push("    participant ${rv_mermaid_id(node.id)} as ${rv_mermaid_text(node.label)}\n") }
+            for edge in g.edges {
+                out.push("    ${rv_mermaid_id(edge.from)}->>${rv_mermaid_id(edge.to)}: ${rv_mermaid_text(edge.label)}\n")
+            }
+        }
+        .Er => {
+            out.push("erDiagram\n")
+            for node in g.nodes {
+                out.push("    ${rv_mermaid_id(node.id)} {\n")
+                let lines = node.label.lines()
+                for i in 1..lines.len() { out.push("        field ${rv_mermaid_id(lines[i].trim())}\n") }
+                out.push("    }\n")
+            }
+            for edge in g.edges {
+                out.push("    ${rv_mermaid_id(edge.from)} }o--|| ${rv_mermaid_id(edge.to)} : \"${rv_mermaid_text(edge.label)}\"\n")
+            }
+        }
+        .Class => {
+            out.push("classDiagram\n")
+            for node in g.nodes { out.push("    class ${rv_mermaid_id(node.id)}[\"${rv_mermaid_text(node.label)}\"]\n") }
+            for edge in g.edges { out.push("    ${rv_mermaid_id(edge.to)} <|-- ${rv_mermaid_id(edge.from)}\n") }
+        }
+        .Flow => {
+            out.push("flowchart TD\n")
+            for node in g.nodes { out.push("    ${rv_mermaid_id(node.id)}[\"${rv_mermaid_text(node.label)}\"]\n") }
+            for edge in g.edges {
+                if edge.label.is_empty() {
+                    out.push("    ${rv_mermaid_id(edge.from)} --> ${rv_mermaid_id(edge.to)}\n")
+                } else {
+                    out.push("    ${rv_mermaid_id(edge.from)} -->|${rv_mermaid_text(edge.label)}| ${rv_mermaid_id(edge.to)}\n")
+                }
+            }
+        }
+    }
+    out
+}

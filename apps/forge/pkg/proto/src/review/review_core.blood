@@ -87,7 +87,7 @@ const REVIEW_PROMPT_HEAD: str = "Forge Review found these issues in your changes
 
 /// Whole findings, in order, within `budget` bytes, and how many did not fit. Empty when none
 /// fits or none is given.
-pub fn findings_prompt(findings: Vec<Finding>, budget: u64) -> (str, u64) {
+pub fn findings_prompt(findings: [Finding], budget: u64) -> (str, u64) {
     let prompt: str = REVIEW_PROMPT_HEAD
     let left_out: u64 = 0
     for finding in findings {

@@ -1,0 +1,431 @@
+namespace proto
+
+priv fn rv_w() -> msgpack.Writer { msgpack.Writer.new() }
+
+priv fn rv_ws() -> Id { gold_id("0198a1b2-0000-7000-8000-000000000001") }
+
+priv fn rv_review_id() -> Id { gold_id("0198a1b2-0000-7000-8000-000000000002") }
+
+priv fn rv_session() -> Id { gold_id("0198a1b2-0000-7000-8000-000000000003") }
+
+priv fn rv_run_gold(hex: str, value: ReviewRun) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert ReviewRun.decode(d, d.root())? == value
+}
+
+priv fn rv_finding_gold(hex: str, value: Finding) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert Finding.decode(d, d.root())? == value
+}
+
+priv fn rv_target_gold(hex: str, value: ReviewTarget) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert ReviewTarget.decode(d, d.root())? == value
+}
+
+priv fn rv_query_gold(hex: str, value: GraphQuery) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert GraphQuery.decode(d, d.root())? == value
+}
+
+priv fn rv_diagram_gold(hex: str, value: Diagram) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert Diagram.decode(d, d.root())? == value
+}
+
+priv fn rv_sandbox_gold(hex: str, value: SandboxRun) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert SandboxRun.decode(d, d.root())? == value
+}
+
+priv fn rv_reviewers_gold(hex: str, value: ReviewerOptions) fails { msgpack.Error, DecodeError } {
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert ReviewerOptions.decode(d, d.root())? == value
+}
+
+priv fn rv_full_coverage() -> Coverage {
+    Coverage {
+        included: ["a.rs"], excluded: ["b.lock"], truncated: ["c.rs"], redactions: 2
+        notes: ["hypothesis_uncovered: AuthBypass: timed out"], rules: ["no-unwrap"], withheld: ["f1"], unverified: 1
+        proposed: 5, without_reachability: 1
+        hypotheses: [
+            HypothesisChoice { hypothesis: .RaceCondition, reason: "diff: lock ×2" }
+            HypothesisChoice { hypothesis: .Repository("payments"), reason: "repository" }
+        ]
+        acknowledged_scope: .Some("docs"), intent: .Some(IntentCoverage { sources: ["pull request title"], bytes: 42, truncated: true })
+        late: .Some(3)
+    }
+}
+
+priv fn rv_min_run() -> ReviewRun {
+    ReviewRun {
+        id: rv_review_id(), workspace_id: rv_ws(), target: .PullRequest { workspace_id: rv_ws(), number: 42, base: .None }
+        head_oid: "abc", base_oid: .None, tier: .Deep, preset: "p", provider: "opencode", status: .Queued, stage: .None
+        summary: "", score: .None, verdict: .None, error: .None, session_id: .None, coverage: Coverage {}
+        created_at: gold_ts("2026-12-28T12:00:00Z"), finished_at: .None
+    }
+}
+
+test "a review run with every field set matches the daemon's bytes" {
+    rv_run_gold("de0019a26964c4100198a1b2000070008000000000000002ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a674617267657483a46b696e64a9776f726b7370616365ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a462617365a46d61696ea8686561645f6f6964a3616263a8626173655f6f6964a3646566a474696572a87374616e64617264a6707265736574a87365637572697479a870726f7669646572a6636c61756465a6737461747573a752756e6e696e67a57374616765a54d6f64656ca773756d6d617279a173a573636f7265ca40600000a776657264696374a6526576696577a56572726f72a165aa73657373696f6e5f6964c4100198a1b2000070008000000000000003a8636f7665726167658ea8696e636c7564656491a4612e7273a86578636c7564656491a6622e6c6f636ba97472756e636174656491a4632e7273aa726564616374696f6e7302a56e6f74657391d92b6879706f7468657369735f756e636f76657265643a20417574684279706173733a2074696d6564206f7574a572756c657391a96e6f2d756e77726170a87769746868656c6491a26631aa756e766572696669656401a870726f706f73656405b4776974686f75745f72656163686162696c69747901aa6879706f7468657365739282aa6879706f746865736973ad52616365436f6e646974696f6ea6726561736f6eae646966663a206c6f636b20c3973282aa6879706f746865736973a87061796d656e7473a6726561736f6eaa7265706f7369746f7279b261636b6e6f776c65646765645f73636f7065a4646f6373a6696e74656e7483a7736f757263657391b270756c6c2072657175657374207469746c65a562797465732aa97472756e6361746564c3a46c61746503aa637265617465645f6174b4323032362d31322d32385431323a30303a30305aab66696e69736865645f6174b4323032362d31322d32385431323a30353a30305aa66272616e6368a46d61696ea8747265655f6f6964a27431a86469616772616d739184a46b696e64a4666c6f77a57469746c65a174a56e6f6465739182a26964a161a56c6162656ca141a565646765739183a466726f6da161a2746fa161a56c6162656ca178af6175746f5f617070726f7661626c65c3a972657669657765727303ae736368656d615f76657273696f6ea27632ae73616e64626f785f72756e5f6964a3736231", ReviewRun {
+        id: rv_review_id(), workspace_id: rv_ws(), target: .Workspace { workspace_id: rv_ws(), base: .Some("main") }
+        head_oid: "abc", base_oid: .Some("def"), tier: .Standard, preset: "security", provider: "claude", status: .Running
+        stage: .Some(.Model), summary: "s", score: .Some(3.5), verdict: .Some(.Review), error: .Some("e")
+        session_id: .Some(rv_session()), coverage: rv_full_coverage(), created_at: gold_ts("2026-12-28T12:00:00Z")
+        finished_at: .Some(gold_ts("2026-12-28T12:05:00Z")), branch: .Some("main"), tree_oid: .Some("t1")
+        diagrams: [Diagram {
+            kind: .Flow, title: "t", nodes: [DiagramNode { id: "a", label: "A" }], edges: [DiagramEdge { from: "a", to: "a", label: "x" }]
+        }]
+        auto_approvable: true, reviewers: 3, schema_version: .V2, sandbox_run_id: .Some("sb1")
+    })?
+}
+
+test "a pull request review with nothing optional matches the daemon's bytes" {
+    rv_run_gold("de0019a26964c4100198a1b2000070008000000000000002ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a674617267657484a46b696e64ac70756c6c5f72657175657374ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a66e756d6265722aa462617365c0a8686561645f6f6964a3616263a8626173655f6f6964c0a474696572a464656570a6707265736574a170a870726f7669646572a86f70656e636f6465a6737461747573a6517565756564a57374616765c0a773756d6d617279a0a573636f7265c0a776657264696374c0a56572726f72c0aa73657373696f6e5f6964c0a8636f7665726167658ea8696e636c7564656490a86578636c7564656490a97472756e636174656490aa726564616374696f6e7300a56e6f74657390a572756c657390a87769746868656c6490aa756e766572696669656400a870726f706f73656400b4776974686f75745f72656163686162696c69747900aa6879706f74686573657390b261636b6e6f776c65646765645f73636f7065c0a6696e74656e74c0a46c617465c0aa637265617465645f6174b4323032362d31322d32385431323a30303a30305aab66696e69736865645f6174c0a66272616e6368c0a8747265655f6f6964c0a86469616772616d7390af6175746f5f617070726f7661626c65c2a972657669657765727301ae736368656d615f76657273696f6ea27631ae73616e64626f785f72756e5f6964c0", rv_min_run())?
+}
+
+test "a review run without its defaulted fields reads their defaults, and a target without its workspace is refused" {
+    let w = rv_w()
+    w.write_map_len(11)
+    orch_put_id(mut w, "id", rv_review_id())?
+    orch_put_id(mut w, "workspace_id", rv_ws())?
+    orch_key(mut w, "target")?
+    w.write_map_len(2)
+    orch_put_text(mut w, "kind", "pull_request")?
+    orch_put_u64(mut w, "number", 42)?
+    orch_put_text(mut w, "head_oid", "abc")?
+    orch_put_text(mut w, "tier", "apex")?
+    orch_put_text(mut w, "preset", "p")?
+    orch_put_text(mut w, "provider", "opencode")?
+    orch_put_text(mut w, "status", "Queued")?
+    orch_put_text(mut w, "summary", "")?
+    orch_key(mut w, "coverage")?
+    Coverage {}.encode(mut w)?
+    orch_put_ts(mut w, "created_at", gold_ts("2026-12-28T12:00:00Z"))?
+    let d = orch_doc(w.view_of())?
+    let refused: Result<ReviewRun, DecodeError> = try ReviewRun.decode(d, d.root())
+    assert refused.is_err()
+
+    let full = rv_w()
+    full.write_map_len(11)
+    orch_put_id(mut full, "id", rv_review_id())?
+    orch_put_id(mut full, "workspace_id", rv_ws())?
+    orch_key(mut full, "target")?
+    full.write_map_len(3)
+    orch_put_text(mut full, "kind", "pull_request")?
+    orch_put_id(mut full, "workspace_id", rv_ws())?
+    orch_put_u64(mut full, "number", 42)?
+    orch_put_text(mut full, "head_oid", "abc")?
+    orch_put_text(mut full, "tier", "apex")?
+    orch_put_text(mut full, "preset", "p")?
+    orch_put_text(mut full, "provider", "opencode")?
+    orch_put_text(mut full, "status", "Queued")?
+    orch_put_text(mut full, "summary", "")?
+    orch_key(mut full, "coverage")?
+    full.write_map_len(5)
+    orch_put_texts(mut full, "included", [])?
+    orch_put_texts(mut full, "excluded", [])?
+    orch_put_texts(mut full, "truncated", [])?
+    orch_put_u64(mut full, "redactions", 0)?
+    orch_put_texts(mut full, "notes", [])?
+    orch_put_ts(mut full, "created_at", gold_ts("2026-12-28T12:00:00Z"))?
+    let d3 = orch_doc(full.view_of())?
+    assert ReviewRun.decode(d3, d3.root())? == rv_min_run()
+}
+
+test "a finding writes its optional hunt fields only when set" {
+    rv_finding_gold("de0014a2696401ab66696e6765727072696e74b030313233343536373839616263646566a470617468aa7372632f6c69622e7273a46c696e6504a8656e645f6c696e6509a87365766572697479a25031a863617465676f7279a3627567a772756c655f6964a27231aa636f6e666964656e6365ca3f400000a57469746c65a174a4626f6479a162a865766964656e6365aa6c65742078203d20313baa73756767657374696f6eaa6c65742078203d20323ba76c696e65616765aa70657273697374696e67a87265616374696f6ea27570a86465636973696f6eae66616c73655f706f736974697665af6465636973696f6e5f726561736f6ea3776879aa6879706f746865736973ad4e506c75734f6e655175657279a66b625f726566b26172636869746563747572652e6d64236462ac72656163686162696c69747982a46b696e64ab616476657273617269616ca774726967676572bb61207265706f7369746f7279206e616d6573207468652070617468", Finding {
+        id: 1, fingerprint: "0123456789abcdef", path: "src/lib.rs", line: .Some(4), end_line: .Some(9), severity: .P1
+        category: "bug", rule_id: .Some("r1"), confidence: 0.75, title: "t", body: "b", evidence: "let x = 1;"
+        suggestion: .Some("let x = 2;"), lineage: .Persisting, reaction: .Some(.Up), decision: .Some(.FalsePositive)
+        decision_reason: .Some("why"), hypothesis: .Some(.NPlusOneQuery), kb_ref: .Some("architecture.md#db")
+        reachability: .Some(Reachability { kind: .Adversarial, trigger: "a repository names the path" })
+    })?
+    rv_finding_gold("de0011a2696402ab66696e6765727072696e74a166a470617468a4612e7273a46c696e65c0a8656e645f6c696e65c0a87365766572697479a34e6974a863617465676f7279a57374796c65a772756c655f6964c0aa636f6e666964656e6365ca3f800000a57469746c65a174a4626f6479a0a865766964656e6365a0aa73756767657374696f6ec0a76c696e65616765a36e6577a87265616374696f6ec0a86465636973696f6ec0af6465636973696f6e5f726561736f6ec0", Finding {
+        id: 2, fingerprint: "f", path: "a.rs", line: .None, end_line: .None, severity: .Nit, category: "style", rule_id: .None
+        confidence: 1.0, title: "t", body: "", evidence: "", suggestion: .None
+    })?
+}
+
+test "review stats match the daemon's bytes" {
+    let value = ReviewStats {
+        runs: 7, latency: [TierLatency { tier: .Quick, runs: 2, p50_secs: 30, p95_secs: 90 }], graph_hit_rate: .Some(50.5)
+        hypothesis_coverage: .None, reachability_rate: .Some(12.5), late_rate: .None, kb_hit_rate: .Some(0.0)
+        sandbox_checks_failure_rate: .None, kb_bytes: 1024
+    }
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == "89a472756e7307a76c6174656e63799184a474696572a5717569636ba472756e7302a87035305f736563731ea87039355f736563735aae67726170685f6869745f72617465ca424a0000b36879706f7468657369735f636f766572616765c0b172656163686162696c6974795f72617465ca41480000a96c6174655f72617465c0ab6b625f6869745f72617465ca00000000bb73616e64626f785f636865636b735f6661696c7572655f72617465c0a86b625f6279746573cd0400"
+    let d = gold_doc("89a472756e7307a76c6174656e63799184a474696572a5717569636ba472756e7302a87035305f736563731ea87039355f736563735aae67726170685f6869745f72617465ca424a0000b36879706f7468657369735f636f766572616765c0b172656163686162696c6974795f72617465ca41480000a96c6174655f72617465c0ab6b625f6869745f72617465ca00000000bb73616e64626f785f636865636b735f6661696c7572655f72617465c0a86b625f6279746573cd0400")?
+    assert ReviewStats.decode(d, d.root())? == value
+}
+
+test "review settings match the daemon's bytes" {
+    let value = ReviewSettings {
+        context: "ctx", default_preset: "general"
+        presets: [
+            ReviewPreset { id: "general", name: "General", detail: "d", tier: .None }
+            ReviewPreset { id: "sec", name: "Security", tier: .Some(.Deep) }
+        ]
+        rules: [ReviewRule { id: "r", title: "R", severity: .P0, category: "security", scope: ["src/**"], enabled: true }]
+        errors: ["bad"]
+        suppressions: [
+            ReviewSuppression { kind: .Fingerprint, value: "f", severity: .Some(.P2), reason: "noise" }
+            ReviewSuppression { kind: .Rule, value: "r", severity: .None, reason: "x" }
+            ReviewSuppression { kind: .Category, value: "c", severity: .None, reason: "y" }
+        ]
+        reviewers: ["payments"], skills: ["s"]
+    }
+    let w = rv_w()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == "88a7636f6e74657874a3637478ae64656661756c745f707265736574a767656e6572616ca7707265736574739284a26964a767656e6572616ca46e616d65a747656e6572616ca664657461696ca164a474696572c084a26964a3736563a46e616d65a85365637572697479a664657461696ca0a474696572a464656570a572756c65739186a26964a172a57469746c65a152a87365766572697479a25030a863617465676f7279a87365637572697479a573636f706591a67372632f2a2aa7656e61626c6564c3a66572726f727391a3626164ac7375707072657373696f6e739384a46b696e64ab66696e6765727072696e74a576616c7565a166a87365766572697479a25032a6726561736f6ea56e6f69736584a46b696e64a472756c65a576616c7565a172a87365766572697479c0a6726561736f6ea17884a46b696e64a863617465676f7279a576616c7565a163a87365766572697479c0a6726561736f6ea179a972657669657765727391a87061796d656e7473a6736b696c6c7391a173"
+    let d = gold_doc("88a7636f6e74657874a3637478ae64656661756c745f707265736574a767656e6572616ca7707265736574739284a26964a767656e6572616ca46e616d65a747656e6572616ca664657461696ca164a474696572c084a26964a3736563a46e616d65a85365637572697479a664657461696ca0a474696572a464656570a572756c65739186a26964a172a57469746c65a152a87365766572697479a25030a863617465676f7279a87365637572697479a573636f706591a67372632f2a2aa7656e61626c6564c3a66572726f727391a3626164ac7375707072657373696f6e739384a46b696e64ab66696e6765727072696e74a576616c7565a166a87365766572697479a25032a6726561736f6ea56e6f69736584a46b696e64a472756c65a576616c7565a172a87365766572697479c0a6726561736f6ea17884a46b696e64a863617465676f7279a576616c7565a163a87365766572697479c0a6726561736f6ea179a972657669657765727391a87061796d656e7473a6736b696c6c7391a173")?
+    assert ReviewSettings.decode(d, d.root())? == value
+    let one = rv_w()
+    value.suppressions[1].encode(mut one)?
+    assert gold_hex(one.view_of()) == "84a46b696e64a472756c65a576616c7565a172a87365766572697479c0a6726561736f6ea178"
+}
+
+priv fn rv_diagram(kind: DiagramKind) -> Diagram {
+    Diagram { kind, title: "t", nodes: [DiagramNode { id: "a", label: "A" }], edges: [DiagramEdge { from: "a", to: "b", label: "" }] }
+}
+
+test "every diagram kind matches the daemon's bytes" {
+    rv_diagram_gold("84a46b696e64a873657175656e6365a57469746c65a174a56e6f6465739182a26964a161a56c6162656ca141a565646765739183a466726f6da161a2746fa162a56c6162656ca0", rv_diagram(.Sequence))?
+    rv_diagram_gold("84a46b696e64a26572a57469746c65a174a56e6f6465739182a26964a161a56c6162656ca141a565646765739183a466726f6da161a2746fa162a56c6162656ca0", rv_diagram(.Er))?
+    rv_diagram_gold("84a46b696e64a5636c617373a57469746c65a174a56e6f6465739182a26964a161a56c6162656ca141a565646765739183a466726f6da161a2746fa162a56c6162656ca0", rv_diagram(.Class))?
+    rv_diagram_gold("84a46b696e64a4666c6f77a57469746c65a174a56e6f6465739182a26964a161a56c6162656ca141a565646765739183a466726f6da161a2746fa162a56c6162656ca0", rv_diagram(.Flow))?
+    for pair in [(DiagramKind.Sequence, "a873657175656e6365"), (DiagramKind.Er, "a26572"), (DiagramKind.Class, "a5636c617373"), (DiagramKind.Flow, "a4666c6f77")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert DiagramKind.decode(d, d.root())? == pair.0
+    }
+}
+
+test "knowledge-base files match the daemon's bytes" {
+    let files = [
+        KbFile { file: "architecture.md", content: "c", source: "user", updated_at: .Some(gold_ts("2026-12-28T12:00:00Z")) }
+        KbFile { file: "patterns.json", content: "[]", source: "daemon" }
+    ]
+    let w = rv_w()
+    w.write_array_len(2)
+    for f in files { f.encode(mut w)? }
+    assert gold_hex(w.view_of()) == "9284a466696c65af6172636869746563747572652e6d64a7636f6e74656e74a163a6736f75726365a475736572aa757064617465645f6174b4323032362d31322d32385431323a30303a30305a84a466696c65ad7061747465726e732e6a736f6ea7636f6e74656e74a25b5da6736f75726365a66461656d6f6eaa757064617465645f6174c0"
+    let d = gold_doc("9284a466696c65af6172636869746563747572652e6d64a7636f6e74656e74a163a6736f75726365a475736572aa757064617465645f6174b4323032362d31322d32385431323a30303a30305a84a466696c65ad7061747465726e732e6a736f6ea7636f6e74656e74a25b5da6736f75726365a66461656d6f6eaa757064617465645f6174c0")?
+    let back: Vec<KbFile> = []
+    for x in orch_items(d, d.root(), "Kb")? { back.push(KbFile.decode(d, x)?) }
+    assert back == files
+}
+
+test "graph stats and nodes match the daemon's bytes" {
+    let stats = GraphStats { nodes: 10, edges: 20, parsed: 3, skipped: ["big.rs"], git_oid: "abc", notes: ["cache"] }
+    let w = rv_w()
+    stats.encode(mut w)?
+    assert gold_hex(w.view_of()) == "86a56e6f6465730aa5656467657314a670617273656403a7736b697070656491a66269672e7273a76769745f6f6964a3616263a56e6f74657391a56361636865"
+    let d = gold_doc("86a56e6f6465730aa5656467657314a670617273656403a7736b697070656491a66269672e7273a76769745f6f6964a3616263a56e6f74657391a56361636865")?
+    assert GraphStats.decode(d, d.root())? == stats
+
+    let nodes = [
+        GraphNode { kind: .File, path: "a.rs", name: "a.rs", line: 0 }
+        GraphNode { kind: .Function, path: "a.rs", name: "f", line: 3, signature: "fn f()" }
+        GraphNode { kind: .Class, path: "a.rs", name: "C", line: 9 }
+        GraphNode { kind: .Variable, path: "a.rs", name: "v", line: 12 }
+        GraphNode { kind: .ExternalCall, path: "", name: "println", line: 0 }
+    ]
+    let nw = rv_w()
+    nw.write_array_len(5)
+    for x in nodes { x.encode(mut nw)? }
+    assert gold_hex(nw.view_of()) == "9585a46b696e64a446696c65a470617468a4612e7273a46e616d65a4612e7273a46c696e6500a97369676e6174757265a085a46b696e64a846756e6374696f6ea470617468a4612e7273a46e616d65a166a46c696e6503a97369676e6174757265a6666e2066282985a46b696e64a5436c617373a470617468a4612e7273a46e616d65a143a46c696e6509a97369676e6174757265a085a46b696e64a85661726961626c65a470617468a4612e7273a46e616d65a176a46c696e650ca97369676e6174757265a085a46b696e64ac45787465726e616c43616c6ca470617468a0a46e616d65a77072696e746c6ea46c696e6500a97369676e6174757265a0"
+    let nd = gold_doc("9585a46b696e64a446696c65a470617468a4612e7273a46e616d65a4612e7273a46c696e6500a97369676e6174757265a085a46b696e64a846756e6374696f6ea470617468a4612e7273a46e616d65a166a46c696e6503a97369676e6174757265a6666e2066282985a46b696e64a5436c617373a470617468a4612e7273a46e616d65a143a46c696e6509a97369676e6174757265a085a46b696e64a85661726961626c65a470617468a4612e7273a46e616d65a176a46c696e650ca97369676e6174757265a085a46b696e64ac45787465726e616c43616c6ca470617468a0a46e616d65a77072696e746c6ea46c696e6500a97369676e6174757265a0")?
+    let back: Vec<GraphNode> = []
+    for x in orch_items(nd, nd.root(), "GraphNodes")? { back.push(GraphNode.decode(nd, x)?) }
+    assert back == nodes
+}
+
+test "sandbox runs match the daemon's bytes" {
+    rv_sandbox_gold("88a26964a3736231ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a97265766965775f6964c4100198a1b2000070008000000000000002a7746172676574739386a46e616d65a474657374a9657869745f636f646500ab6475726174696f6e5f6d7378a974696d65645f6f7574c2a67374646f7574a26f6ba6737464657272a086a46e616d65a46c696e74a9657869745f636f6465ffab6475726174696f6e5f6d7305a974696d65645f6f7574c3a67374646f7574a0a6737464657272a66b696c6c656486a46e616d65a178a9657869745f636f6465c0ab6475726174696f6e5f6d7300a974696d65645f6f7574c2a67374646f7574a0a6737464657272a0a56572726f72a773746f70706564af756e617070726f7665645f68617368a168aa737461727465645f6174b4323032362d31322d32385431323a30303a30305aab66696e69736865645f6174b4323032362d31322d32385431323a30313a30305a", SandboxRun {
+        id: "sb1", workspace_id: rv_ws(), review_id: .Some(rv_review_id())
+        targets: [
+            SandboxTarget { name: "test", exit_code: .Some(0), duration_ms: 120, stdout: "ok", stderr: "" }
+            SandboxTarget { name: "lint", exit_code: .Some(-1), duration_ms: 5, timed_out: true, stdout: "", stderr: "killed" }
+            SandboxTarget { name: "x", exit_code: .None, duration_ms: 0, stdout: "", stderr: "" }
+        ]
+        error: .Some("stopped"), unapproved_hash: .Some("h"), started_at: gold_ts("2026-12-28T12:00:00Z")
+        finished_at: .Some(gold_ts("2026-12-28T12:01:00Z"))
+    })?
+    rv_sandbox_gold("88a26964a3736232ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a97265766965775f6964c0a77461726765747390a56572726f72c0af756e617070726f7665645f68617368c0aa737461727465645f6174b4323032362d31322d32385431323a30303a30305aab66696e69736865645f6174c0", SandboxRun { id: "sb2", workspace_id: rv_ws(), targets: [], started_at: gold_ts("2026-12-28T12:00:00Z") })?
+}
+
+test "every graph query and format matches the daemon's bytes" {
+    rv_query_gold("82a46b696e64a763616c6c657273a3617267a166", .Callers("f"))?
+    rv_query_gold("82a46b696e64a763616c6c656573a3617267a166", .Callees("f"))?
+    rv_query_gold("82a46b696e64a773696d696c6172a3617267a166", .Similar("f"))?
+    rv_query_gold("82a46b696e64a470617468a361726792a161a162", .Path("a", "b"))?
+    rv_query_gold("82a46b696e64a7696d706f727473a3617267a4612e7273", .Imports("a.rs"))?
+    rv_query_gold("82a46b696e64ae65787465726e616c5f63616c6c73a3617267a4612e7273", .ExternalCalls("a.rs"))?
+    for pair in [(GraphFormat.Dot, "a3646f74"), (GraphFormat.Mermaid, "a76d65726d616964")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert GraphFormat.decode(d, d.root())? == pair.0
+    }
+}
+
+test "a graph query reads its tag and body in either order" {
+    let w = rv_w()
+    w.write_map_len(2)
+    orch_key(mut w, "arg")?
+    w.write_array_len(2)
+    w.write_str("x")?
+    w.write_str("y")?
+    orch_put_text(mut w, "kind", "path")?
+    let d = orch_doc(w.view_of())?
+    assert GraphQuery.decode(d, d.root())? == .Path("x", "y")
+}
+
+test "both review targets match the daemon's bytes and a missing base is none" {
+    rv_target_gold("83a46b696e64a9776f726b7370616365ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a462617365c0", .Workspace { workspace_id: rv_ws(), base: .None })?
+    rv_target_gold("84a46b696e64ac70756c6c5f72657175657374ac776f726b73706163655f6964c4100198a1b2000070008000000000000001a66e756d62657207a462617365a46d61696e", .PullRequest { workspace_id: rv_ws(), number: 7, base: .Some("main") })?
+    let w = rv_w()
+    w.write_map_len(2)
+    orch_put_id(mut w, "workspace_id", rv_ws())?
+    orch_put_text(mut w, "kind", "workspace")?
+    let d = orch_doc(w.view_of())?
+    assert ReviewTarget.decode(d, d.root())? == .Workspace { workspace_id: rv_ws(), base: .None }
+    let bad = rv_w()
+    bad.write_map_len(1)
+    orch_put_text(mut bad, "kind", "branch")?
+    let bd = orch_doc(bad.view_of())?
+    let refused: Result<ReviewTarget, DecodeError> = try ReviewTarget.decode(bd, bd.root())
+    assert refused.is_err()
+}
+
+test "reviewer options match the daemon's bytes, unknown names reading as repository specialists" {
+    rv_reviewers_gold("83a97265666572656e6365c0a5636f756e74c0aa6879706f74686573657390", ReviewerOptions {})?
+    rv_reviewers_gold("83a97265666572656e6365a3726566a5636f756e7404aa6879706f74686573657392ad52616365436f6e646974696f6ea87061796d656e7473", ReviewerOptions {
+        reference: .Some("ref"), count: .Some(4), hypotheses: [.RaceCondition, .Repository("payments")]
+    })?
+    let empty = rv_w()
+    empty.write_map_len(0)
+    let d = orch_doc(empty.view_of())?
+    assert ReviewerOptions.decode(d, d.root())? == ReviewerOptions {}
+}
+
+test "every unit variant matches the daemon's name" {
+    let statuses = [
+        (ReviewStatus.Queued, "a6517565756564"), (ReviewStatus.Running, "a752756e6e696e67")
+        (ReviewStatus.Completed, "a9436f6d706c65746564"), (ReviewStatus.Failed, "a64661696c6564")
+        (ReviewStatus.Cancelled, "a943616e63656c6c6564"), (ReviewStatus.Interrupted, "ab496e746572727570746564")
+    ]
+    for pair in statuses {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert ReviewStatus.decode(d, d.root())? == pair.0
+    }
+    for pair in [(ReviewStage.Diff, "a444696666"), (ReviewStage.Pack, "a45061636b"), (ReviewStage.Model, "a54d6f64656c"), (ReviewStage.Validate, "a856616c6964617465")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert ReviewStage.decode(d, d.root())? == pair.0
+    }
+    for pair in [(Verdict.Block, "a5426c6f636b"), (Verdict.Review, "a6526576696577"), (Verdict.Ok, "a24f6b")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert Verdict.decode(d, d.root())? == pair.0
+    }
+    for pair in [(Severity.P0, "a25030"), (Severity.P1, "a25031"), (Severity.P2, "a25032"), (Severity.Nit, "a34e6974")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert Severity.decode(d, d.root())? == pair.0
+    }
+    for pair in [(Tier.Quick, "a5717569636b"), (Tier.Standard, "a87374616e64617264"), (Tier.Deep, "a464656570")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert Tier.decode(d, d.root())? == pair.0
+    }
+    for pair in [(FindingDecision.Fix, "a3666978"), (FindingDecision.Accepted, "a86163636570746564"), (FindingDecision.FalsePositive, "ae66616c73655f706f736974697665")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert FindingDecision.decode(d, d.root())? == pair.0
+    }
+    for pair in [(FindingReaction.Up, "a27570"), (FindingReaction.Down, "a4646f776e")] {
+        let w = rv_w()
+        pair.0.encode(mut w)?
+        assert gold_hex(w.view_of()) == pair.1
+        let d = gold_doc(pair.1)?
+        assert FindingReaction.decode(d, d.root())? == pair.0
+    }
+    for kind in ReachabilityKind.all() { assert ReachabilityKind.from_wire(kind.wire_name()) == .Some(kind) }
+    for kind in [NodeKind.File, NodeKind.Function, NodeKind.Class, NodeKind.Variable, NodeKind.ExternalCall] {
+        assert NodeKind.from_wire(kind.wire_name()) == .Some(kind)
+    }
+    for kind in [EdgeKind.Calls, EdgeKind.Imports, EdgeKind.Uses, EdgeKind.Declares, EdgeKind.Inherits, EdgeKind.Defines] {
+        assert EdgeKind.from_wire(kind.wire_name()) == .Some(kind)
+    }
+    for kind in [SuppressionKind.Rule, SuppressionKind.Category, SuppressionKind.Fingerprint] {
+        assert SuppressionKind.from_wire(kind.wire_name()) == .Some(kind)
+    }
+    assert Verdict.from_wire("block") == .None
+}
+
+test "the tiers' shipped names read as the new ones" {
+    for pair in [("a462617365", Tier.Quick), ("a4706c7573", Tier.Standard), ("a461706578", Tier.Deep)] {
+        let d = gold_doc(pair.0)?
+        assert Tier.decode(d, d.root())? == pair.1
+    }
+    let w = rv_w()
+    w.write_str("apex")?
+    let d = orch_doc(w.view_of())?
+    assert Tier.decode(d, d.root())? == .Deep
+}
+
+test "a review request survives a round trip and an empty map reads as the default" {
+    let request = ReviewRequest {
+        tier: .Some(.Standard), preset: .Some("security"), instructions: .Some("look at auth")
+        options: AgentLaunchOptions { model: .Some("opus"), effort: .Some("high") }
+        reviewers: ReviewerOptions { count: .Some(2), hypotheses: [.AuthBypass] }, profile_id: .Some(rv_session())
+    }
+    let w = rv_w()
+    request.encode(mut w)?
+    let d = orch_doc(w.view_of())?
+    assert ReviewRequest.decode(d, d.root())? == request
+    let empty = rv_w()
+    empty.write_map_len(0)
+    let ed = orch_doc(empty.view_of())?
+    assert ReviewRequest.decode(ed, ed.root())? == ReviewRequest {}
+}
