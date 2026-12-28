@@ -6,7 +6,7 @@ pub struct ProviderInfo {
     pub detection: DetectionResult
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct SessionsByState {
     pub starting: u64
     pub running: u64
@@ -15,7 +15,7 @@ pub struct SessionsByState {
     pub orphaned: u64
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct DaemonStats {
     pub uptime_secs: u64
     pub sessions_by_state: SessionsByState

@@ -11,6 +11,17 @@ pub fn Signal.number(s: Signal) -> Option<i32> {
     }
 }
 
+/// A `Vec<u8>` field: serde writes a list of integers and also reads MessagePack binary.
+priv fn byte_list(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<u8> fails { WireError } {
+    let .Some(v) = field(d, n, name, index)? else { fail wire_refuse("missing field `$name`") }
+    if d.kind(v) == .Bin && d.as_bin(v) is .Some(raw) {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        for b in raw { out.push(b) }
+        return out
+    }
+    take(d, v) catch { WireError { reason } => fail wire_refuse("`$name`: $reason") }
+}
+
 @derive(Copy, Eq, Show)
 pub enum RemoveProjectPolicy {
     KeepEverything
@@ -2661,7 +2672,7 @@ impl Wire for Request {
                 expect_struct(d, p, "WriteTerminalInput", 2)?
                 .WriteTerminalInput {
                     terminal_id: req(d, p, "terminal_id", 0)?
-                    bytes: req(d, p, "bytes", 1)?
+                    bytes: byte_list(d, p, "bytes", 1)?
                 }
             }
             "ResizeTerminal" => {

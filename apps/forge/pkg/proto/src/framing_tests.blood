@@ -1,0 +1,137 @@
+namespace proto
+
+priv fn frame_of(text: view str) -> Vec<u8> fails { ProtocolCodecError } { encode_frame(text.to_owned())? }
+
+priv fn codec_fault<T>(move r: Result<T, ProtocolCodecError>) -> Option<ProtocolCodecError> {
+    match move r {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "a frame is a big-endian length and the payload" {
+    let frame = frame_of("hi")?
+    assert hex(frame) == "00000003a26869"
+}
+
+test "a frame round-trips through the decoder" {
+    let msg = ClientMessage.Request { request_id: 42, body: .CreateEditorSession { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), path: "src/main.rs", line: .Some(12), read_only: true } }
+    let dec = FrameDecoder.new()
+    dec.push(encode_frame(msg)?)
+    let back: Option<ClientMessage> = dec.next_message()?
+    assert back == .Some(msg)
+    assert dec.next_frame()? == .None
+}
+
+test "the decoder reassembles split and batched frames" {
+    let a = frame_of("first")?
+    let b = frame_of("second")?
+    let dec = FrameDecoder.new()
+    dec.push(a[..2])
+    assert dec.next_frame()? == .None
+    dec.push(a[2..])
+    dec.push(b)
+    let m1: Option<str> = dec.next_message()?
+    let m2: Option<str> = dec.next_message()?
+    assert m1 == .Some("first")
+    assert m2 == .Some("second")
+    let m3: Option<str> = dec.next_message()?
+    assert m3 == .None
+    assert dec.buffered() == 0
+}
+
+test "a declared length above the cap is refused before its payload arrives" {
+    let dec = FrameDecoder.new()
+    dec.push([0xff, 0xff, 0xff, 0xff])
+    let r: Result<Option<Vec<u8>>, ProtocolCodecError> = try { dec.next_frame()? }
+    assert codec_fault(move r) == .Some(.FrameTooLarge { size: std.u32.MAX.to_u64(), max: MAX_FRAME_SIZE })
+}
+
+test "a length exactly at the cap is accepted and waited for" {
+    assert MAX_FRAME_SIZE == 16 * 1024 * 1024
+    let dec = FrameDecoder.new()
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_u32_be(MAX_FRAME_SIZE.to_u32())
+    dec.push(prefix)
+    assert dec.next_frame()? == .None
+    prefix.clear()
+    prefix.push_u32_be(MAX_FRAME_SIZE.to_u32() + 1)
+    let over = FrameDecoder.new()
+    over.push(prefix)
+    let r: Result<Option<Vec<u8>>, ProtocolCodecError> = try { over.next_frame()? }
+    assert codec_fault(move r) == .Some(.FrameTooLarge { size: MAX_FRAME_SIZE + 1, max: MAX_FRAME_SIZE })
+}
+
+test "encoding refuses a payload over the cap" {
+    let big = "x".repeat(MAX_FRAME_SIZE)
+    let r: Result<Vec<u8>, ProtocolCodecError> = try { encode_frame(big)? }
+    assert codec_fault(move r) == .Some(.FrameTooLarge { size: MAX_FRAME_SIZE + 5, max: MAX_FRAME_SIZE })
+}
+
+test "the largest payload round-trips" {
+    // A str32 header is five bytes, so this text fills the frame to the byte.
+    let text = "x".repeat(MAX_FRAME_SIZE - 5)
+    let frame = encode_frame(text)?
+    assert frame.len() == MAX_FRAME_SIZE + 4
+    let (back, used): (str, u64) = decode_frame(frame)?
+    assert back == text
+    assert used == frame.len()
+}
+
+test "a frame split across a compaction still reassembles" {
+    let dec = FrameDecoder.new()
+    let filler = frame_of("x".repeat(4096))?
+    let consumed: u64 = 0
+    while consumed < 2 * 65_536 {
+        dec.push(filler)
+        assert dec.next_frame()?.is_some()
+        consumed += filler.len()
+    }
+    assert dec.buffered() == 0
+    let split = frame_of("tail")?
+    dec.push(split[..3])
+    assert dec.next_frame()? == .None
+    dec.push(split[3..])
+    let back: Option<str> = dec.next_message()?
+    assert back == .Some("tail")
+}
+
+test "a decoder holding unconsumed bytes past the threshold keeps them" {
+    let dec = FrameDecoder.new()
+    let filler = frame_of("y".repeat(70_000))?
+    let next = frame_of("next")?
+    dec.push(filler)
+    dec.push(next[..5])
+    assert dec.next_frame()?.is_some()
+    dec.push(next[5..])
+    let back: Option<str> = dec.next_message()?
+    assert back == .Some("next")
+}
+
+test "a drained decoder gives back a large buffer" {
+    let dec = FrameDecoder.new()
+    dec.push(frame_of("x".repeat(4 * 1_048_576))?)
+    assert dec.next_frame()?.is_some()
+    assert dec.capacity() <= 262_144
+}
+
+test "decode_frame reports how many bytes it still needs" {
+    let frame = frame_of("payload")?
+    let r: Result<(str, u64), ProtocolCodecError> = try { decode_frame<str>(frame[..2])? }
+    assert codec_fault(move r) == .Some(.Incomplete { needed: 2 })
+    let short: Result<(str, u64), ProtocolCodecError> = try { decode_frame<str>(frame[..6])? }
+    assert codec_fault(move short) == .Some(.Incomplete { needed: frame.len() - 6 })
+    let (msg, used): (str, u64) = decode_frame(frame)?
+    assert msg == "payload"
+    assert used == frame.len()
+}
+
+test "decode_frame refuses a declared length over the cap" {
+    let r: Result<(str, u64), ProtocolCodecError> = try { decode_frame<str>([0x01, 0x00, 0x00, 0x01])? }
+    assert codec_fault(move r) == .Some(.FrameTooLarge { size: MAX_FRAME_SIZE + 1, max: MAX_FRAME_SIZE })
+}
+
+test "a payload that is not the expected message is a decode error" {
+    let r: Result<Request, ProtocolCodecError> = try { decode_payload<Request>([0xc0])? }
+    assert codec_fault(move r) is .Some(.Decode { .. })
+}

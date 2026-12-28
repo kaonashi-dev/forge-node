@@ -1,0 +1,141 @@
+namespace proto
+
+priv fn paths_home() -> PathInputs { PathInputs { home: .Some("/Users/dev") } }
+
+priv fn paths_legacy(data: view str) -> LegacyDirs { LegacyDirs { data: data.to_owned(), config: data.to_owned() } }
+
+priv fn path_fault(move inputs: PathInputs) -> Option<PathError> {
+    let r: Result<ForgePaths, PathError> = try { resolve_paths(inputs)? }
+    r.err()
+}
+
+priv fn root_fault(configured: view str, home: Option<str>) -> Option<RelativeRoot> {
+    let r: Result<str, RelativeRoot> = try { worktrees_root(configured, home, "/d")? }
+    r.err()
+}
+
+test "resolution defaults to the mixed home" {
+    let p = resolve_paths(paths_home())?
+    assert p.layout == .Home
+    assert p.home == "/Users/dev/.forge-node"
+    assert p.default_worktrees_root == "/Users/dev/forge-node/worktrees"
+    assert p.config_file == "/Users/dev/.forge-node/config.toml"
+    assert p.db == "/Users/dev/.forge-node/app.db"
+    assert p.logs == "/Users/dev/.forge-node/logs"
+    assert p.runs == "/Users/dev/.forge-node/runs"
+    assert p.agent_plugins == "/Users/dev/.forge-node/agent-plugins"
+    assert p.legacy == .None
+}
+
+test "a legacy data directory with a database keeps the legacy layout" {
+    let data = "/Users/dev/Library/Application Support/Forge"
+    let p = resolve_paths(PathInputs { legacy: .Some(paths_legacy(data)), ..paths_home() })?
+    assert p.layout == .Legacy
+    assert p.home == data
+    assert p.config_file == "$data/config.toml"
+    assert p.db == "$data/app.db"
+    assert p.logs == "$data/logs"
+    assert p.runs == "$data/runs"
+    assert p.agent_plugins == "$data/agent-plugins"
+    assert p.default_worktrees_root == "$data/worktrees"
+    assert p.legacy == .Some(data)
+}
+
+test "a home database ends legacy detection and keeps the old path visible" {
+    let data = "/Users/dev/Library/Application Support/Forge"
+    let p = resolve_paths(PathInputs { legacy: .Some(paths_legacy(data)), home_db_exists: true, ..paths_home() })?
+    assert p.layout == .Home
+    assert p.home == "/Users/dev/.forge-node"
+    assert p.legacy == .Some(data)
+}
+
+test "FORGE_HOME moves everything" {
+    let p = resolve_paths(PathInputs { forge_home: .Some("/tmp/x"), legacy: .Some(paths_legacy("/legacy")), ..paths_home() })?
+    assert p.layout == .Home
+    assert p.home == "/tmp/x"
+    assert p.config_file == "/tmp/x/config.toml"
+    assert p.db == "/tmp/x/app.db"
+    assert p.logs == "/tmp/x/logs"
+    assert p.runs == "/tmp/x/runs"
+    assert p.agent_plugins == "/tmp/x/agent-plugins"
+    assert p.default_worktrees_root == "/tmp/x/worktrees"
+    assert p.legacy == .None
+}
+
+test "FORGE_HOME expands a leading tilde" {
+    let p = resolve_paths(PathInputs { forge_home: .Some("~/state"), ..paths_home() })?
+    assert p.home == "/Users/dev/state"
+    assert p.default_worktrees_root == "/Users/dev/state/worktrees"
+}
+
+test "a relative FORGE_HOME is refused" {
+    let e = path_fault(PathInputs { forge_home: .Some("relative/path"), ..paths_home() })
+    assert e == .Some(.RelativeForgeHome { path: "relative/path" })
+    assert e is .Some(fault) && fault.text().contains("FORGE_HOME")
+    assert path_fault(PathInputs { forge_home: .Some("~"), ..paths_home() }) == .Some(.RelativeForgeHome { path: "~" })
+}
+
+test "a tilde FORGE_HOME without a home directory is refused" {
+    assert path_fault(PathInputs { forge_home: .Some("~/state") }) == .Some(.NoHome)
+    assert path_fault(PathInputs {}) == .Some(.NoHome)
+}
+
+test "FORGE_DATA_DIR replaces the data paths" {
+    let p = resolve_paths(PathInputs { data_dir: .Some("/tmp/forge-data"), ..paths_home() })?
+    assert p.layout == .Home
+    assert p.home == "/tmp/forge-data"
+    assert p.db == "/tmp/forge-data/app.db"
+    assert p.logs == "/tmp/forge-data/logs"
+    assert p.runs == "/tmp/forge-data/runs"
+    assert p.agent_plugins == "/tmp/forge-data/agent-plugins"
+    assert p.default_worktrees_root == "/tmp/forge-data/worktrees"
+    assert p.config_file == "/Users/dev/.forge-node/config.toml"
+    assert p.legacy == .None
+}
+
+test "FORGE_CONFIG_DIR replaces only the config file" {
+    let p = resolve_paths(PathInputs { config_dir: .Some("/tmp/forge-config"), ..paths_home() })?
+    assert p.layout == .Home
+    assert p.home == "/Users/dev/.forge-node"
+    assert p.config_file == "/tmp/forge-config/config.toml"
+    assert p.db == "/Users/dev/.forge-node/app.db"
+}
+
+test "the compatibility overrides apply together" {
+    let p = resolve_paths(PathInputs { data_dir: .Some("/tmp/forge-data"), config_dir: .Some("/tmp/forge-config"), ..paths_home() })?
+    assert p.home == "/tmp/forge-data"
+    assert p.default_worktrees_root == "/tmp/forge-data/worktrees"
+    assert p.config_file == "/tmp/forge-config/config.toml"
+}
+
+test "empty overrides count as unset" {
+    let p = resolve_paths(PathInputs { forge_home: .Some(""), data_dir: .Some(""), config_dir: .Some(""), ..paths_home() })?
+    assert p.home == "/Users/dev/.forge-node"
+}
+
+test "the worktrees root defaults and expands" {
+    let home: Option<str> = .Some("/Users/dev")
+    assert worktrees_root("  ", home, "/Users/dev/forge-node/worktrees")? == "/Users/dev/forge-node/worktrees"
+    assert worktrees_root("~/wt", home, "/d")? == "/Users/dev/wt"
+    assert worktrees_root("/abs/wt", home, "/d")? == "/abs/wt"
+    assert worktrees_root("~", home, "/d")? == "/Users/dev"
+    assert root_fault("relative", home) == .Some(RelativeRoot { root: "relative" })
+    assert root_fault("~/wt", .None) == .Some(RelativeRoot { root: "~/wt" })
+}
+
+test "FORGE_SOCKET wins the socket outright" {
+    let q = SocketQuery { forge_socket: .Some("/s/forge.sock"), tmpdir: .Some("/t"), uid: 501 }
+    assert resolve_socket(q, .MacOs)? == "/s/forge.sock"
+}
+
+test "the socket lives in the platform runtime directory when it fits" {
+    let q = SocketQuery { tmpdir: .Some("/var/folders/ab/T/"), xdg_runtime_dir: .Some("/run/user/501"), uid: 501 }
+    assert resolve_socket(q, .MacOs)? == "/var/folders/ab/T/forge/daemon.sock"
+    assert resolve_socket(q, .Linux)? == "/run/user/501/forge/daemon.sock"
+}
+
+test "a runtime directory too long for sun_path falls back to /tmp" {
+    let q = SocketQuery { tmpdir: .Some("/${"d".repeat(100)}"), uid: 501 }
+    assert resolve_socket(q, .MacOs)? == "/tmp/forge-501/daemon.sock"
+    assert resolve_socket(SocketQuery { uid: 7 }, .MacOs)? == "/tmp/forge-7/daemon.sock"
+}
