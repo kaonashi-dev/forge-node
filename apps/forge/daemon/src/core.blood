@@ -41,6 +41,8 @@ pub enum TimerKind {
     /// The Enter that follows a delivered prompt's paste.
     PromptSubmit { terminal_id: proto.Id }
     UsageSweep
+    /// A pull-request agent's deadline, seen by `Core.settle_pr_agents`.
+    PrAgentDue
 }
 
 @derive(Eq, Show)
@@ -162,6 +164,8 @@ pub linear struct Core {
     pub idle_warned: Set<proto.Id> = Set.new()
     pub idle_next: u64 = 0
     pub agents: AgentsState = AgentsState.new()
+    /// `SendContext` envelopes waiting for their child's row, which the target column references.
+    pub handoffs: Map<proto.Id, proto.ContextEnvelope> = Map.new()
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

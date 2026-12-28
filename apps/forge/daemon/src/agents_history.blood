@@ -344,6 +344,7 @@ pub fn Core.send_context(mut core: Core, reply: Reply, kind: proto.ClientKind, m
     }
     let .Some(source) = core.sessions.get_view(source_session_id) else { return .Now(.Err(proto.ProtocolError.not_found("source session"))) }
     let label = source.title.resolve("session")
+    let source_workspace = source.workspace_id
     let transcript: Option<str> = .None
     if include_transcript {
         match core.session_transcript(source_session_id, .None, max_transcript_bytes) {
@@ -357,21 +358,30 @@ pub fn Core.send_context(mut core: Core, reply: Reply, kind: proto.ClientKind, m
     let envelope = proto.ContextEnvelope { id: new_id(), source_session_id: .Some(source_session_id), target_session_id, summary, instructions, artifacts, git_context: .None, created_at: proto.Timestamp.now() }
     let paste = format_delivery(envelope, label, transcript)
     if move spawn is .Some(sp) {
-        let child: Result<proto.Id, proto.ProtocolError> = match sp.kind {
-            .Agent => {
-                if !core.agents_ready() {
-                    let deferred = proto.Request.SendContext { source_session_id, target_session_id: .None, spawn: .Some(sp), summary: envelope.summary.clone(), instructions: envelope.instructions.clone(), include_transcript, max_transcript_bytes }
-                    core.defer_until_agents_ready(Deferred { reply, kind, request: deferred })
-                    return .Later
-                }
-                core.agent_child(.Some(reply), source_session_id, sp.provider_id, sp.profile_id, sp.role, sp.workspace_policy, .Some(paste))
-            }
-            other => return .Now(.Err(proto.ProtocolError.invalid_request("SendContext can spawn an agent child, not a ${other.name()} session")))
+        let agent = match sp.kind {
+            .Agent => true
+            .Shell => false
+            other => return .Now(.Err(proto.ProtocolError.invalid_request("SendContext can spawn an agent or a shell child, not a ${other.name()} session")))
         }
-        let child_id = match child { .Ok(id) => id, .Err(e) => return .Now(.Err(e)) }
-        envelope.target_session_id = .Some(child_id)
-        if (try core.db.insert_envelope(envelope)) is .Err(e) { core.log.warn("could not record a context handoff: ${e.text()}") }
-        return .Later
+        let ready = if agent { core.agents_ready() } else { core.env.is_some() }
+        if !ready {
+            let deferred = proto.Request.SendContext { source_session_id, target_session_id: .None, spawn: .Some(sp), summary: envelope.summary.clone(), instructions: envelope.instructions.clone(), include_transcript, max_transcript_bytes }
+            core.defer_until_agents_ready(Deferred { reply, kind, request: deferred })
+            return .Later
+        }
+        let plan = ChildPlan { parent: source_session_id, kind: sp.kind, provider_id: sp.provider_id.clone(), profile_id: sp.profile_id, role: sp.role.clone(), initial_prompt: if agent { .Some(paste) } else { .None }, envelope: .Some(envelope) }
+        let workspace_id = match sp.workspace_policy {
+            .SameWorkspace => source_workspace
+            .ExistingWorkspace(ws) => {
+                if !core.workspaces.contains(ws) { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+                ws
+            }
+            .NewManagedWorktree { branch_hint, base } => return core.child_in_new_worktree(reply, plan, branch_hint, base)
+        }
+        return match core.launch_child(reply, workspace_id, plan) {
+            .Ok(_) => .Later
+            .Err(e) => .Now(.Err(e))
+        }
     }
     let .Some(target_id) = target_session_id else { return .Now(.Err(proto.ProtocolError.invalid_request("SendContext needs target_session_id or spawn"))) }
     if target_id == source_session_id { return .Now(.Err(proto.ProtocolError.invalid_request("cannot send context to the same session"))) }

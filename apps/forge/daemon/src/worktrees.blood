@@ -4,6 +4,11 @@
 namespace daemon
 
 pub fn Core.create_worktree(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, base: Option<str>, name: Option<str>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    core.create_worktree_then(reply, project_id, branch, base, name, .None)
+}
+
+/// With a `child`, the request is answered by that child's launch in the new worktree, not `Ack`.
+pub fn Core.create_worktree_then(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, base: Option<str>, name: Option<str>, move child: Option<ChildPlan>) -> Answer needs { pty.PtySys, std.os.Libc } {
     let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
     let .Some(git_root) = p.git_root.clone() else { return .Now(.Err(proto.ProtocolError.new(.GitError, "project is not a git repo"))) }
     let project_dir = std.path.join(core.worktrees_root, project_dir_name(p.root_path, project_id))
@@ -13,7 +18,7 @@ pub fn Core.create_worktree(mut core: Core, reply: Reply, project_id: proto.Id, 
             if last_segment(w.path) is .Some(slug) { let _ = taken.insert(slug) }
         }
     }
-    core.submit_worktree(.Create { reply, project_id, git_root, branch: branch.clone(), base: base.clone(), name: name.clone(), project_dir, taken })
+    core.submit_worktree(.Create { reply, project_id, git_root, branch: branch.clone(), base: base.clone(), name: name.clone(), project_dir, taken, child })
 }
 
 /// On a worker. A directory already on disk wins the slug: a leftover from an earlier session
@@ -34,7 +39,7 @@ pub fn create_worktree_on_disk(git_root: str, branch: str, base: Option<str>, na
 
 /// The row exists and `WorkspaceCreated` is out before provisioning starts, so the worktree is
 /// visible at once instead of waiting for a setup script.
-pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, name: Option<str>, move created: Result<(str, str), proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, name: Option<str>, move created: Result<(str, str), proto.ProtocolError>, move child: Option<ChildPlan>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     let (path, canonical) = match move created {
         .Ok(pair) => pair
         .Err(e) => {
@@ -72,6 +77,11 @@ pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.
     }
     let id = ws.id
     core.broadcast(proto.DaemonEvent.WorkspaceCreated(ws))
+    if move child is .Some(plan) {
+        core.start_provisioning(id, .Created, .None)
+        if core.launch_child(reply, id, move plan) is .Err(e) { core.respond(reply, .Err(e), true) }
+        return
+    }
     core.respond(reply, .Ok(.Ack), true)
     core.start_provisioning(id, .Created, .None)
 }

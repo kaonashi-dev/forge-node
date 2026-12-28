@@ -14,6 +14,8 @@ pub struct GitOps {
     pub opening: Set<proto.Id> = Set.new()
     /// Workspaces with a commit-message draft in flight.
     pub drafting: Set<proto.Id> = Set.new()
+    /// Background agents drafting a pull request, by session.
+    pub pr_agents: Map<proto.Id, PrAgent> = Map.new()
 }
 
 pub enum GitRead {
@@ -37,6 +39,8 @@ pub enum GitJob {
     MergeContext { key: PrKey, target: git.GhRepo, number: u32, host: str, repository: str, cli: git.GhCli }
     Merge { key: PrKey, ask: MergeAsk, target: git.GhRepo, cli: git.GhCli }
     OpenPr { workspace_id: proto.Id, path: str, title: str, body: str, base: Option<str>, draft: bool, commit: Option<proto.CommitPlan>, cli: git.GhCli, push_timeout_ms: u64 }
+    PrAgentRead { reply: Reply, ask: PrAgentAsk, path: str, system_prompt: str }
+    PrAgentPublish { workspace_id: proto.Id, session_id: proto.Id, path: str, drafted: CheckoutPrint, pr: proto.PullRequestDraft, draft: bool, cli: git.GhCli, push_timeout_ms: u64 }
 }
 
 pub enum GitDone {
@@ -48,6 +52,8 @@ pub enum GitDone {
     MergeContextRead { key: PrKey, host: str, repository: str, number: u32, read: Result<proto.MergeContext, str> }
     Merged { key: PrKey, ask: MergeAsk, outcome: MergeOutcome }
     Opened { workspace_id: proto.Id, url: Result<str, str>, status: Option<git.RepoStatus> }
+    PrAgentRead { reply: Reply, ask: PrAgentAsk, path: str, read: Result<PrAgentRead, proto.ProtocolError> }
+    PrAgentOpened { workspace_id: proto.Id, session_id: proto.Id, url: Result<str, str>, status: Option<git.RepoStatus> }
 }
 
 /// Everything one `[commit_message]` run needs, copied off the reactor.
@@ -98,6 +104,12 @@ pub fn run_git_job(move job: GitJob) -> GitDone needs { std.sys.Fs, std.sys.Cloc
             // showing them as dirty.
             let status = (try git.status(path)).ok()
             .Opened { workspace_id, url, status }
+        }
+        .PrAgentRead { reply, ask, path, system_prompt } => .PrAgentRead { reply, read: read_for_pr_agent(ask.workspace_id, path, system_prompt), ask, path }
+        .PrAgentPublish { workspace_id, session_id, path, drafted, pr, draft, cli, push_timeout_ms } => {
+            let url = publish_pr_draft(path, drafted, pr, draft, cli, push_timeout_ms)
+            let status = (try git.status(path)).ok()
+            .PrAgentOpened { workspace_id, session_id, url, status }
         }
     }
 }
@@ -231,6 +243,8 @@ pub fn Core.finish_git(mut core: Core, move done: GitDone) needs { std.sys.Host,
         .MergeContextRead { key, host, repository, number, read } => core.on_merge_context(key, move host, move repository, number, move read)
         .Merged { key, ask, outcome } => core.on_merged(key, move ask, move outcome)
         .Opened { workspace_id, url, status } => core.on_pull_request_opened(workspace_id, move url, status)
+        .PrAgentRead { reply, ask, path, read } => core.on_pr_agent_read(reply, move ask, path, move read)
+        .PrAgentOpened { workspace_id, session_id, url, status } => core.on_pr_agent_opened(workspace_id, session_id, move url, status)
     }
 }
 

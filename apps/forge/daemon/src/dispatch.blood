@@ -156,6 +156,7 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .CreateContextEnvelope { envelope } => .Now(core.create_context_envelope(envelope))
         .SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes } => core.send_context(reply, kind, proto.Request.SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes })
         .ListContextEnvelopes { session_id } => .Now(core.list_context_envelopes(session_id))
+        .OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft } => core.open_pull_request_with_agent(reply, kind, PrAgentAsk { workspace_id, provider_id, profile_id, draft })
         other => .Now(.Err(not_available(request_name(other))))
     }
 }
