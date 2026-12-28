@@ -96,7 +96,7 @@ priv fn TreeSpot.menu(x: TreeSpot) -> Option<MenuOf> {
     match x {
         .Group(id) => .Some(.Group(id))
         .Project(id) => .Some(.Project(id))
-        .Idle(_) | .Review(_) => .None
+        .Idle(_) | .Review(_) | .Actions(_) => .None
         .Checkout(id) => .Some(.Checkout(id))
         .Session(id) => .Some(.Session(id))
     }
@@ -117,7 +117,7 @@ priv fn row_menu(mut v: ui.View<Msg>, of: MenuOf) {
 
 /// One line with its guides, and the gap under it, so the guides meet.
 priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
-    let (kind, depth): (str, u64) = match x.spot { .Group(_) => ("g", 0), .Project(_) => ("p", 0), .Idle(_) => ("idle", 1), .Checkout(_) => ("w", 1), .Review(_) => ("r", 2), .Session(_) => ("s", 2) }
+    let (kind, depth): (str, u64) = match x.spot { .Group(_) => ("g", 0), .Project(_) => ("p", 0), .Idle(_) => ("idle", 1), .Checkout(_) => ("w", 1), .Review(_) => ("r", 2), .Session(_) => ("s", 2), .Actions(_) => ("a", 2) }
     v.row_at(kind, x.spot.id().lo, ui.Box { w: .Fill, h: .Fixed(s.tree_pitch()) }) { mut v =>
         for i in 0..depth {
             v.row_at("lane", i, ui.Box { w: .Fixed(TREE_STEP), h: .Fill, pad: ui.Insets { left: GUIDE_X, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
@@ -132,6 +132,7 @@ priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
             .Checkout(id) => s.checkout_row(mut v, x, id, spec)
             .Review(id) => s.review_row(mut v, x, id, spec)
             .Session(id) => s.session_row(mut v, x, id, spec)
+            .Actions(id) => s.pinned_row(mut v, id, spec)
         }
         v.on_click(.Projects(.Press(x.spot)))
     }
@@ -275,4 +276,26 @@ priv fn App.session_row(s: App, mut v: ui.View<Msg>, line: TreeLine, id: Id, spe
     }, { mut v =>
         if meta.len() > 0 { v.text("m", meta, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, if waiting { t.needs_you.text } else { t.subtle }))) }
     })
+}
+
+/// The project's pinned actions, as a row of buttons: Run, or Stop while a run of it is live here.
+priv fn App.pinned_row(s: App, mut v: ui.View<Msg>, workspace: Id, spec: RowSpec) {
+    let t: view Theme = s.theme
+    v.row("row", ui.Box { w: .Fixed(spec.width), h: .Fixed(spec.height), align: .Center, gap: SPACE_2, pad: ui.Insets.xy(SPACE_2, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let pinned = s.pinned_actions(workspace)
+        for i in 0..pinned.len() {
+            let a = pinned[i]
+            let running = s.running_action(workspace, a.id)
+            let st = v.style(ui.Style {
+                radius: RADIUS_SM, bg: .Some(if running is .Some(_) { t.surface } else { ui.Color.clear() }), hover_bg: .Some(t.hover)
+                border_w: if running is .Some(_) { 0.0 } else { 1.0 }, border: .Some(t.border)
+            })
+            v.row_at("p", i, ui.Box { w: .Hug, h: .Fixed(CONTROL_SMALL), align: .Center, gap: SPACE_2, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+                glyph(mut v, "i", if running is .Some(_) { .Stop } else { .Play }, ICON_SMALL, t.muted)
+                v.text("t", a.label, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+            }
+            v.on_click(s.pinned_press(workspace, a.id))
+            v.describe(0u8, if running is .Some(_) { "Stop ${a.label}, running" } else { "Run ${a.label}" })
+        }
+    }
 }

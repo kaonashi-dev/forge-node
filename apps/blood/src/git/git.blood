@@ -51,6 +51,8 @@ pub struct Git {
     pub list_scroll: f32 = 0.0
     pub current: u64 = 0
     pub message: TextArea
+    /// A file to select once the changes arrive.
+    pub reveal: str = ""
     pub drafting: Drafting = .No
     pub committing: bool = false
     pub committed: bool = false
@@ -248,7 +250,7 @@ priv fn App.changes_arrived(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
 }
 
 pub fn App.show_changes(mut s: App, move files: Vec<DiffFile>) {
-    let marked = if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
+    let marked = if !s.git.reveal.is_empty() { std.mem.replace(mut s.git.reveal, "") } else if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
     s.git.files = move files
     s.git.loaded = true
     s.git.error = ""
@@ -321,6 +323,12 @@ priv fn Git.may_draft_unread(g: Git) -> bool {
 pub fn App.scroll_list_to(mut s: App, y: f32) {
     let most = std.f32.max(s.git.files.len().to_f32() * ROW_H - s.git_list_h(), 0.0)
     s.git.list_scroll = std.f32.min(std.f32.max(y, 0.0), most)
+}
+
+/// Selects a changed file by its path, now or once the changes arrive.
+pub fn App.reveal_change(mut s: App, path: str) {
+    if s.git.loaded && s.git.files.find_index({ f => f.path == path }) is .Some(ix) { s.open_change(ix); return }
+    s.git.reveal = path.clone()
 }
 
 priv fn App.open_change(mut s: App, ix: u64) {

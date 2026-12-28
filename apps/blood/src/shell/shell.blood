@@ -225,21 +225,49 @@ pub fn App.place(s: App, id: Id) -> str {
     }
 }
 
-priv fn App.how_to_start(s: App) -> str {
-    let shell = s.prefs.keys.label(.NewTerminal)
-    let agent = s.prefs.keys.label(.NewAgent)
-    if shell.is_empty() || agent.is_empty() { return "Open a shell or an agent from the project's row." }
-    "Open a shell with $shell or an agent with $agent."
+const START_W: f32 = 360.0
+const START_LABEL_W: f32 = 120.0
+
+/// A way out of an empty centre.
+pub struct StartEntry { pub key: str, pub label: str, pub note: str, pub msg: Msg }
+
+/// What can be started from an empty centre, as forge-ui offers it.
+pub fn App.start_entries(s: App) -> Vec<StartEntry> {
+    let add = StartEntry { key: "add", label: "Add a project", note: "Choose a folder with a git repository", msg: .Dialog(.AddProject) }
+    if s.store.projects.is_empty() { return [move add] }
+    let out: Vec<StartEntry> = []
+    if !s.workspace.is_none() {
+        out.push(StartEntry { key: "terminal", label: "New terminal", note: "A shell in the current checkout", msg: .NewShell(s.workspace) })
+        out.push(StartEntry { key: "agent", label: "New agent", note: "Start a coding agent in a session", msg: .Dialog(.NewAgent) })
+        let project = s.store.project_of(s.workspace)
+        if s.store.project_ix(project) is .Some(px) && s.store.projects[px].is_git {
+            out.push(StartEntry { key: "worktree", label: "New worktree", note: "Check out a branch in a new folder", msg: .Ask(.WorktreeIn(project)) })
+        }
+    }
+    out.push(StartEntry { note: "Work in another repository", ..add })
+    out
+}
+
+priv fn start_entry(mut v: ui.View<Msg>, ix: u64, e: StartEntry, t: Theme) {
+    let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover) })
+    v.row_at(e.key, ix, ui.Box { w: .Fixed(START_W), h: .Fixed(CONTROL_FIELD), align: .Center, gap: SPACE_5, pad: ui.Insets.xy(SPACE_5, 0.0), style: st }) { mut v =>
+        v.text_box("l", e.label, .Fixed(START_LABEL_W), .Hug, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        v.text("n", e.note, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+    }
+    v.on_click(e.msg.clone())
+    v.describe(0u8, e.label)
 }
 
 priv fn App.draw_session(s: App, mut v: ui.View<Msg>) {
     if s.active_session() is .Some(_) { s.draw_panes(mut v); return }
     let t: view Theme = s.theme
     s.pane_header(mut v, t.bg) { _ => () }
-    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        if s.link == .Down { empty_note(mut v, "off", "The daemon is not running", s.link_error, t) }
-        else if s.store.projects.len() == 0 { empty_note(mut v, "none", "No projects", "Add a folder to start.", t) }
-        else { empty_note(mut v, "idle", "No sessions here", s.how_to_start(), t) }
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: SPACE_2 }) { mut v =>
+        if s.link == .Down { empty_note(mut v, "off", "The daemon is not running", s.link_error, t); return }
+        if s.store.projects.is_empty() { empty_note(mut v, "none", "No projects yet", "Point Forge Node at a repository to work in.", t) }
+        else { empty_note(mut v, "idle", "No sessions open", "Everything here is closed. Start one to get back to work.", t) }
+        let entries = s.start_entries()
+        for i in 0..entries.len() { start_entry(mut v, i, entries[i], t) }
     }
 }
 
