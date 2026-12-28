@@ -1,0 +1,9 @@
+Package {
+    name: "forge_review"
+    test_caps: [.Fs, .Env, .Process, .Clock]
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

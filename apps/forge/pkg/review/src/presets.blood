@@ -1,0 +1,278 @@
+namespace review
+
+pub const DEFAULT_PRESET: str = "standard"
+pub const MAX_INSTRUCTIONS_BYTES: u64 = 4096
+
+/// A built-in or a `.forge/review/presets/<id>.toml`.
+@derive(Eq, Show)
+pub struct Preset {
+    pub id: str
+    pub name: str
+    /// One line for the picker; empty when the file gives none.
+    pub detail: str
+    pub tier: Option<proto.Tier>
+    /// Rule ids, or `["*"]` for every enabled rule.
+    pub rules: Vec<str>
+    /// A partial override of the config's categories.
+    pub categories: Vec<(str, bool)>
+    pub instructions: str
+    /// Added to the config's `skills`.
+    pub skills: Vec<str>
+}
+
+/// What one run is told and checked against, every layer already applied.
+@derive(Eq, Show)
+pub struct Resolved {
+    pub preset: str
+    /// `Quick` until `auto_tier` is replaced from the diff.
+    pub tier: proto.Tier
+    /// No run, preset or config chose a tier.
+    pub auto_tier: bool
+    pub categories: Categories
+    /// Enabled and chosen by the preset; the diff's scope is applied later.
+    pub rules: Vec<Rule>
+    pub instructions: str
+    /// Skills the reviewer loads by name before it hunts, at most `MAX_SKILLS`.
+    pub skills: Vec<str>
+    /// How the provider's agent loads a skill, as the prompt names it; the caller sets it, and
+    /// clears `skills` for a provider that has none.
+    pub skill_tool: str
+    pub language: str
+    pub strictness: Strictness
+    pub max_findings: u64
+    pub min_confidence: f32
+    pub ignore: Vec<str>
+    pub context: ContextSettings
+    pub graph: GraphSettings
+    pub auto_approve: AutoApprove
+    pub kb_enabled: bool
+    pub notes: Vec<str>
+}
+
+priv fn ps_preset(id: str, name: str, detail: str, tier: Option<proto.Tier>, categories: Vec<(str, bool)>, instructions: str) -> Preset {
+    Preset {
+        id: id.clone(), name: name.clone(), detail: detail.clone(), tier, rules: ["*"], categories: categories.clone()
+        instructions: instructions.clone(), skills: []
+    }
+}
+
+/// The same four choices, names and details as the pull-request review recipes
+/// (`apps/blood/src/work/review_prompt.blood`); the wording differs because the answer here is
+/// the structured JSON the prompt already specifies.
+pub fn builtins() -> Vec<Preset> {
+    let every: Vec<(str, bool)> = []
+    for name in CATEGORIES { every.push((name.clone(), true)) }
+    [
+        ps_preset(
+            DEFAULT_PRESET, "Review the change", "Correctness, missing tests, and anything that would block a merge.", .None, []
+            "Review the change the way a careful colleague would before approving it: first whether it does what its intent claims, then what it breaks. Say plainly when it needs a test it does not have, and report only what the reader would have missed."
+        )
+        ps_preset(
+            "deep", "Deep review", "Reads the surrounding code too — design, edge cases, cost.", .Some(.Deep), every
+            "Review the change against the code around it, not only against itself: open the files it touches and their callers. Trace every behaviour its intent claims through each layer it has to cross before anything else. Then look for a case the change does not handle, an invariant it breaks somewhere else, an error path that silently swallows a failure, work that grows with the input where the caller assumed it would not, and a public contract that changed without its callers changing. A finding you cannot make concrete with an input or a state is not a finding."
+        )
+        ps_preset(
+            "security", "Security review", "Input handling, secrets, authorization, injection, resource limits.", .None
+            [("security", true), ("logic", false), ("performance", false), ("style", false), ("docs", false)]
+            "Review the change for security defects only: input that reaches a shell, a query or a path without being bounded or escaped; a secret, token or key in the diff or in a log line; an authorization check that is missing or applied after the effect; an allocation sized by something the caller controls; and a dependency added or bumped without a reason. In each finding's body say what an attacker controls and what they get, and rank by what they get."
+        )
+        ps_preset(proto.CUSTOM_PRESET, "Custom", "Your own wording, remembered for next time.", .None, [], "")
+    ]
+}
+
+/// The built-ins followed by `(file name, text)` presets, sorted by name; a repository preset
+/// replaces the built-in of the same id in its place. Errors name the file; an invalid file is
+/// skipped, an unknown rule id ignored.
+pub fn parse_presets(files: [(str, str)], rules: [Rule]) -> (Vec<Preset>, Vec<str>) {
+    let presets = builtins()
+    let errors: Vec<str> = []
+    for file in files {
+        let name = file.0.clone()
+        let id = strip_suffix(name, ".toml") ?? name.clone()
+        let preset = ps_parse(id, file.1) catch {
+            Problem { text } => {
+                errors.push("$name: $text")
+                continue
+            }
+        }
+        let kept: Vec<str> = []
+        for rule in preset.rules {
+            let known = rule == "*" || (rules.any { r => r.id == rule })
+            if known { kept.push(rule.clone()) } else { errors.push("$name: unknown rule id `$rule`") }
+        }
+        preset.rules = kept
+        let replaced = false
+        for i in 0..presets.len() {
+            if !replaced && presets[i].id == preset.id {
+                presets[i] = preset.clone()
+                replaced = true
+            }
+        }
+        if !replaced { presets.push(preset) }
+    }
+    (presets, errors)
+}
+
+priv fn ps_parse(id: str, text: str) -> Preset fails { Problem } {
+    let table = toml_table(text) catch { TomlError { message } => { fail problem("not valid TOML: $message") } }
+    let name = match table.get("name") {
+        .None => id.clone()
+        .Some(.Str(n)) if !utrim(n).is_empty() => utrim(n)
+        .Some(_) => fail problem("`name` must be a non-empty string")
+    }
+    let detail = match table.get("detail") {
+        .None => ""
+        .Some(.Str(d)) => utrim(d)
+        .Some(_) => fail problem("`detail` must be a string")
+    }
+    let tier: Option<proto.Tier> = match table.get("tier") {
+        .None => .None
+        .Some(v) => {
+            let parsed: Option<proto.Tier> = match v {
+                .Str(n) => proto.Tier.parse(n)
+                _ => .None
+            }
+            if parsed.is_none() { fail problem("`tier` must be quick, standard or deep") }
+            parsed
+        }
+    }
+    let rule_ids: Vec<str> = match table.get("rules") {
+        .None => ["*"]
+        .Some(.Array(items)) => {
+            let ids: Vec<str> = []
+            for item in items {
+                let .Str(s) = item else { fail problem("`rules` must be a list of rule ids") }
+                ids.push(s.clone())
+            }
+            ids
+        }
+        .Some(_) => fail problem("`rules` must be a list of rule ids")
+    }
+    let categories: Vec<(str, bool)> = []
+    match table.get("categories") {
+        .None => {}
+        .Some(.Table(_)) => {
+            for entry in toml_entries(table.get("categories") ?? table.clone()) {
+                match entry.value {
+                    .Bool(on) if cf_known_category(entry.key) => categories.push((entry.key.clone(), on))
+                    _ => fail problem("`categories.${entry.key}` must be a known category set to true or false")
+                }
+            }
+        }
+        .Some(_) => fail problem("`categories` must be a table")
+    }
+    let instructions = match table.get("instructions") {
+        .None => ""
+        .Some(.Str(t)) if t.len() <= MAX_INSTRUCTIONS_BYTES => utrim(t)
+        .Some(.Str(_)) => fail problem("`instructions` is over $MAX_INSTRUCTIONS_BYTES bytes")
+        .Some(_) => fail problem("`instructions` must be a string")
+    }
+    let skills: Vec<str> = match table.get("skills") {
+        .None => []
+        .Some(.Array(items)) => {
+            let names: Vec<str> = []
+            for item in items {
+                let name = match item {
+                    .Str(s) => utrim(s)
+                    _ => ""
+                }
+                if !valid_skill_name(name) { fail problem("`skills` entry ${toml_show(item)} is not a skill name") }
+                names.push(name)
+            }
+            names
+        }
+        .Some(_) => fail problem("`skills` must be a list of skill names")
+    }
+    Preset { id: id.clone(), name, detail, tier, rules: rule_ids, categories, instructions, skills }
+}
+
+priv fn cf_known_category(name: str) -> bool { contains_str(CATEGORIES, name) }
+
+/// The config's `default_preset` when it names one of `presets`, else `DEFAULT_PRESET` and a
+/// note saying so.
+pub fn default_preset(config: Config, presets: [Preset]) -> (str, Option<str>) {
+    if presets.any({ p => p.id == config.default_preset }) { return (config.default_preset.clone(), .None) }
+    let note = "review config: `default_preset` `${config.default_preset}` is not a known preset; $DEFAULT_PRESET used"
+    (DEFAULT_PRESET, .Some(note))
+}
+
+/// Apply, from lowest to highest: the config, the preset, then the run's own tier and
+/// instructions. The instructions are the config's `base_instructions`, the preset's, then the
+/// run's, empty ones skipped. Fails with an explicit preset that is not in `presets`,
+/// instructions over `MAX_INSTRUCTIONS_BYTES`, or `CUSTOM_PRESET` with no wording from either
+/// the preset or the run.
+pub fn resolve(config: Config, rules: [Rule], presets: [Preset], preset: Option<str>, tier: Option<proto.Tier>, instructions: Option<str>) -> Resolved fails { Problem } {
+    let own = utrim(instructions ?? "")
+    if own.len() > MAX_INSTRUCTIONS_BYTES { fail problem("instructions are over $MAX_INSTRUCTIONS_BYTES bytes") }
+    let notes: Vec<str> = []
+    let id = match preset {
+        .Some(id) => id.clone()
+        .None => {
+            let (id, note) = default_preset(config, presets)
+            if note is .Some(n) { notes.push(n) }
+            id
+        }
+    }
+    let chosen_at = presets.find_index { p => p.id == id }
+    let .Some(at) = chosen_at else {
+        let known: Vec<str> = []
+        for p in presets { known.push(p.id.clone()) }
+        fail problem("unknown preset `$id`; known presets: ${std.text.join(known, ", ")}")
+    }
+    let chosen = presets[at].clone()
+    if chosen.id == proto.CUSTOM_PRESET && chosen.instructions.is_empty() && own.is_empty() {
+        fail problem("the `${proto.CUSTOM_PRESET}` preset needs instructions saying what to review")
+    }
+    let categories = config.categories
+    for pair in chosen.categories { let _ = categories.set(pair.0, pair.1) }
+    let every = contains_str(chosen.rules, "*")
+    let picked: Vec<Rule> = []
+    for rule in rules {
+        if rule.enabled && (every || contains_str(chosen.rules, rule.id)) { picked.push(rule.clone()) }
+    }
+    let layers: Vec<str> = []
+    for text in config.base_instructions {
+        let t = utrim(text)
+        if !t.is_empty() { layers.push(t) }
+    }
+    if !chosen.instructions.is_empty() { layers.push(chosen.instructions.clone()) }
+    if !own.is_empty() { layers.push(own) }
+    let skills = merge_skills([config.skills.clone(), chosen.skills.clone()], mut notes)
+    let picked_tier: Option<proto.Tier> = match tier {
+        .Some(t) => .Some(t)
+        .None => match chosen.tier {
+            .Some(t) => .Some(t)
+            .None => config.default_tier
+        }
+    }
+    Resolved {
+        preset: id, tier: picked_tier ?? .Quick, auto_tier: picked_tier.is_none(), categories, rules: picked
+        instructions: std.text.join(layers, "\n\n"), skills, skill_tool: "", language: config.language.clone()
+        strictness: config.strictness, max_findings: config.max_findings, min_confidence: config.min_confidence
+        ignore: config.ignore.clone(), context: config.context.clone(), graph: config.graph.clone()
+        auto_approve: config.auto_approve, kb_enabled: config.kb_enabled, notes
+    }
+}
+
+const PS_AUTO_DEEP_BYTES: u64 = 1048576
+const PS_AUTO_DEEP_FILES: u64 = 50
+const PS_AUTO_STANDARD_BYTES: u64 = 262144
+const PS_AUTO_STANDARD_PATHS: [str; 10] = [
+    "auth", "security", "crypto", "secret", "token", "password", "permission", "perf", "bench", "cache"
+]
+
+/// `auto`: deep past 1 MiB of patch or 50 files, standard past 256 KiB or for a path that
+/// names a sensitive area, else quick.
+pub fn auto_tier(files: [proto.DiffFile]) -> proto.Tier {
+    let bytes: u64 = 0
+    for file in files { bytes += file.patch.len() }
+    if bytes > PS_AUTO_DEEP_BYTES || files.len() > PS_AUTO_DEEP_FILES { return .Deep }
+    let sensitive = false
+    for file in files {
+        let path = std.text.ascii_lower_str(file.path)
+        for word in PS_AUTO_STANDARD_PATHS {
+            if path.contains(word) { sensitive = true }
+        }
+    }
+    if bytes > PS_AUTO_STANDARD_BYTES || sensitive { .Standard } else { .Quick }
+}

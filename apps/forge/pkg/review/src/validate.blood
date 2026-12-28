@@ -1,0 +1,399 @@
+namespace review
+
+pub const MAX_FINDINGS: u64 = 200
+pub const MAX_TEXT_BYTES: u64 = 4096
+pub const MAX_SUGGESTION_BYTES: u64 = 8192
+
+/// How far the model's line may sit from where its evidence actually is.
+const VD_ANCHOR_SLACK: u32 = 3
+/// Bounds the comparison of an evidence pasted at length.
+const VD_MAX_EVIDENCE_LINES: u64 = 40
+
+/// A path in the reviewed diff. `text` is the new side, `None` when it could not be read,
+/// which leaves its findings unverifiable and so dropped. A finding on an `excluded` file is
+/// kept general and without evidence: the file was left out of the pack because it may hold
+/// secrets.
+@derive(Eq, Show)
+pub struct ChangedFile {
+    pub path: str
+    pub patch: str
+    pub text: Option<str>
+    pub excluded: bool
+}
+
+@derive(Eq, Show)
+pub struct Validated {
+    /// With the diagram appended, when the model drew one.
+    pub summary: str
+    pub findings: Vec<proto.Finding>
+    /// Claims whose line is not near their evidence, or outside every new-side hunk, demoted to
+    /// general.
+    pub invalid_anchors: u32
+    /// Dropped: a path outside the diff or escaping it, or evidence not in the file.
+    pub unverified: u32
+    /// Dropped from a v2 answer: no `reachability`, or one with no trigger.
+    pub without_reachability: u32
+    /// Findings considered, after the caps, the category and the confidence filters, before
+    /// dedupe.
+    pub total: u32
+    /// Dropped below `min_confidence`.
+    pub low_confidence: u32
+    /// Cut by `max_findings` after dedupe.
+    pub trimmed: u32
+    /// Dropped by the project's feedback suppressions, before `max_findings`.
+    pub suppressed: u32
+    /// Fingerprints of findings the reviewer reported that were hidden: suppressed, below
+    /// `min_confidence`, past `max_findings` or without reachability.
+    pub withheld: Vec<str>
+}
+
+/// New-side `(first, last)` line ranges of a unified patch; pure deletions have none.
+pub fn hunks(patch: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for line in patch.lines() {
+        let .Some(rest) = strip_prefix(line, "@@ -") else { continue }
+        let new_part: Option<str> = .None
+        for part in usplit_whitespace(rest) {
+            if new_part.is_none() && part.starts_with("+") { new_part = .Some(part.clone()) }
+        }
+        let .Some(new) = new_part else { continue }
+        let body = new[1..].clone()
+        let (start_text, count_text): (str, Option<str>) = match split_once(body, ",") {
+            .Some((a, b)) => (a, .Some(b))
+            .None => (body.clone(), .None)
+        }
+        let start = vd_parse_u32(start_text) ?? { continue }
+        let count: u32 = match count_text {
+            .Some(c) => vd_parse_u32(c) ?? { continue }
+            .None => 1
+        }
+        if count > 0 {
+            let last = start.to_u64() + count.to_u64() - 1
+            if last > std.u32.MAX.to_u64() { continue }
+            out.push((start, last.to_u32()))
+        }
+    }
+    out
+}
+
+/// `str::parse::<u32>`: decimal digits, an optional leading `+`.
+priv fn vd_parse_u32(text: str) -> Option<u32> {
+    let digits = strip_prefix(text, "+") ?? text.clone()
+    if digits.is_empty() || !ascii_digits(digits) { return .None }
+    let n = std.num.parse_u64(digits) catch { _ => { return .None } }
+    if n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+/// What validation needs from one changed file, computed once for all findings.
+priv struct VdPrepared {
+    path: str
+    excluded: bool
+    hunks: Vec<(u32, u32)>
+    line_count: u64
+    /// `(1-based line, whitespace-collapsed text)` of every non-blank line.
+    nonblank: Vec<(u32, str)>
+}
+
+priv fn vd_prepare(file: ChangedFile) -> VdPrepared {
+    let text = file.text ?? ""
+    let lines = text.lines()
+    let nonblank: Vec<(u32, str)> = []
+    for i in 0..lines.len() {
+        if !utrim(lines[i]).is_empty() { nonblank.push((sat_u32(i + 1), collapsed(lines[i]))) }
+    }
+    VdPrepared { path: file.path.clone(), excluded: file.excluded, hunks: hunks(file.patch), line_count: lines.len(), nonblank }
+}
+
+/// 1-based lines where `evidence` starts, compared over non-blank lines with whitespace
+/// collapsed: the model rarely keeps indentation or blank lines.
+priv fn vd_evidence_lines(nonblank: [(u32, str)], evidence: str) -> Vec<u32> {
+    let wanted: Vec<str> = []
+    for line in evidence.lines() {
+        if wanted.len() >= VD_MAX_EVIDENCE_LINES { break }
+        let c = collapsed(line)
+        if !c.is_empty() { wanted.push(c) }
+    }
+    let out: Vec<u32> = []
+    if wanted.is_empty() || wanted.len() > nonblank.len() { return out }
+    for start in 0..nonblank.len() - wanted.len() + 1 {
+        let all = true
+        for k in 0..wanted.len() {
+            if !nonblank[start + k].1.contains(wanted[k]) {
+                all = false
+                break
+            }
+        }
+        if all { out.push(nonblank[start].0) }
+    }
+    out
+}
+
+priv fn vd_abs_diff(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+priv fn vd_capped(raw: RawFinding) -> RawFinding {
+    let out = raw.clone()
+    out.title = clip(raw.title, MAX_TEXT_BYTES)
+    out.body = clip(raw.body, MAX_TEXT_BYTES)
+    out.evidence = clip(raw.evidence, MAX_TEXT_BYTES)
+    if raw.suggestion is .Some(s) { out.suggestion = .Some(clip(s, MAX_SUGGESTION_BYTES)) }
+    out
+}
+
+priv fn vd_redacted(r: Redactor, raw: RawFinding) -> RawFinding {
+    let out = raw.clone()
+    out.title = r.redact(raw.title).0
+    out.body = r.redact(raw.body).0
+    out.evidence = r.redact(raw.evidence).0
+    if raw.suggestion is .Some(s) { out.suggestion = .Some(r.redact(s).0) }
+    if raw.kb_ref is .Some(k) { out.kb_ref = .Some(r.redact(k).0) }
+    if raw.reachability is .Some(reach) {
+        out.reachability = .Some(proto.Reachability { kind: reach.kind, trigger: r.redact(reach.trigger).0 })
+    }
+    out
+}
+
+priv fn vd_rule_for(raw: RawFinding, rules: [Rule]) -> Option<Rule> {
+    let .Some(id) = raw.rule_id else { return .None }
+    for rule in rules {
+        if rule.id == id { return if rule.matches(raw.path) { .Some(rule.clone()) } else { .None } }
+    }
+    .None
+}
+
+priv fn vd_worse(a: proto.Severity, b: proto.Severity) -> proto.Severity { if a > b { a } else { b } }
+
+/// Anchor, cap, dedupe and fingerprint the model's findings against the diff. A `rule_id`
+/// survives only when it names one of the in-scope `rules`, whose severity then caps the
+/// finding's; a `style` finding without one is a nit. A finding in a disabled known category
+/// without a rule, or below `min_confidence`, is dropped. Fails when more than half of the
+/// anchors fell outside the diff.
+pub fn validate(r: Redactor, output: ReviewOutput, files: [ChangedFile], rules: [Rule], resolved: Resolved, suppressions: [proto.ReviewSuppression]) -> Validated fails { Problem } {
+    let considered: Vec<RawFinding> = []
+    let low: Vec<RawFinding> = []
+    let unreachable: Vec<RawFinding> = []
+    for i in 0..std.num.min(output.findings.len(), MAX_FINDINGS) {
+        let raw = output.findings[i].clone()
+        if !contains_str(CATEGORIES, raw.category) { raw.category = "logic" }
+        match vd_rule_for(raw, rules) {
+            .Some(rule) => raw.severity = vd_worse(raw.severity, rule.severity)
+            .None => raw.rule_id = .None
+        }
+        if raw.rule_id.is_none() && raw.category == STYLE { raw.severity = .Nit }
+        let capped = vd_capped(raw)
+        if capped.rule_id.is_none() && resolved.categories.get(capped.category) == .Some(false) { continue }
+        if capped.confidence < resolved.min_confidence {
+            low.push(capped)
+            continue
+        }
+        if output.schema == .V2 {
+            let reachable = match capped.reachability {
+                .Some(reach) => !utrim(reach.trigger).is_empty()
+                .None => false
+            }
+            if !reachable {
+                unreachable.push(capped)
+                continue
+            }
+        }
+        considered.push(capped)
+    }
+    let low_confidence = sat_u32(low.len())
+    let without_reachability = sat_u32(unreachable.len())
+    let withheld: Set<str> = Set.new()
+    for raw in low { let _ = withheld.insert(fingerprint(raw.path, raw.category, raw.rule_id, r.redact(raw.evidence).0)) }
+    for raw in unreachable { let _ = withheld.insert(fingerprint(raw.path, raw.category, raw.rule_id, r.redact(raw.evidence).0)) }
+    let total = sat_u32(considered.len())
+    let invalid_anchors: u32 = 0
+    let anchor_attempts: u32 = 0
+    let unverified: u32 = 0
+    let verified: u32 = 0
+    let kept: Vec<proto.Finding> = []
+    let by_overlap_key: Map<str, Vec<u64>> = Map.new()
+    let prepared: Vec<VdPrepared> = []
+    let by_path: Map<str, u64> = Map.new()
+    for file in files {
+        if !by_path.contains(file.path) { by_path.insert(file.path.clone(), prepared.len()) }
+        prepared.push(vd_prepare(file))
+    }
+    for raw in considered {
+        let index: Option<u64> = if raw.path.contains("..") || raw.path.starts_with("/") { .None } else { by_path.lookup(raw.path) }
+        let .Some(at) = index else {
+            unverified += 1
+            continue
+        }
+        let file = prepared[at].clone()
+        let excluded = file.excluded
+        let occurrences: Vec<u32> = if excluded { [] } else { vd_evidence_lines(file.nonblank, raw.evidence) }
+        if !excluded && occurrences.is_empty() {
+            unverified += 1
+            continue
+        }
+        verified += 1
+        let line: Option<u32> = .None
+        let end_line: Option<u32> = .None
+        if !excluded {
+            if raw.line is .Some(asked) {
+                anchor_attempts += 1
+                let anchored: Option<u32> = .None
+                for found in occurrences {
+                    if vd_abs_diff(found, asked) > VD_ANCHOR_SLACK { continue }
+                    let better = match anchored {
+                        .None => true
+                        .Some(best) => vd_abs_diff(found, asked) < vd_abs_diff(best, asked)
+                    }
+                    if better { anchored = .Some(found) }
+                }
+                let in_hunk = match anchored {
+                    .Some(a) => file.hunks.any({ h => a >= h.0 && a <= h.1 })
+                    .None => false
+                }
+                if in_hunk {
+                    let a = anchored ?? 0
+                    line = .Some(a)
+                    if raw.end_line is .Some(end) {
+                        let shifted = end.to_i64() + a.to_i64() - asked.to_i64()
+                        if shifted >= a.to_i64() && shifted >= 0 && shifted <= std.u32.MAX.to_i64() && shifted.to_u64() <= file.line_count {
+                            end_line = .Some(shifted.to_u32())
+                        }
+                    }
+                } else {
+                    invalid_anchors += 1
+                }
+            }
+        }
+        let clean = vd_redacted(r, raw)
+        let finding = proto.Finding {
+            id: 0, fingerprint: fingerprint(clean.path, clean.category, clean.rule_id, clean.evidence), path: clean.path.clone()
+            line, end_line, severity: clean.severity, category: clean.category.clone(), rule_id: clean.rule_id.clone()
+            confidence: clean.confidence, title: clean.title.clone(), body: clean.body.clone()
+            evidence: if excluded { "" } else { clean.evidence.clone() }, suggestion: clean.suggestion.clone(), lineage: .New
+            reaction: .None, decision: .None, decision_reason: .None, hypothesis: .None, kb_ref: clean.kb_ref.clone()
+            reachability: clean.reachability.clone()
+        }
+        let key = "${finding.path}\n${finding.category}"
+        let hit: Option<u64> = .None
+        let candidates = by_overlap_key.lookup(key) ?? []
+        for c in candidates {
+            if hit.is_none() && overlaps(kept[c], finding) { hit = .Some(c) }
+        }
+        match hit {
+            .Some(c) => {
+                if finding.severity < kept[c].severity { kept[c] = finding }
+            }
+            .None => {
+                let list = by_overlap_key.lookup(key) ?? []
+                list.push(kept.len())
+                by_overlap_key.insert(key, list)
+                kept.push(finding)
+            }
+        }
+    }
+    // Each kind against its own population: a general finding has no anchor to misplace, but
+    // its verified evidence does count against findings whose evidence is nowhere.
+    if invalid_anchors.to_u64() * 2 > anchor_attempts.to_u64() || unverified.to_u64() * 2 > verified.to_u64() + unverified.to_u64() {
+        fail problem("$invalid_anchors of $anchor_attempts anchors were outside the diff or away from their evidence and $unverified could not be verified: the answer reviewed something other than this change")
+    }
+    let shown: Vec<proto.Finding> = []
+    let hidden: Vec<proto.Finding> = []
+    for finding in kept {
+        if is_suppressed(finding, suppressions) { hidden.push(finding.clone()) } else { shown.push(finding.clone()) }
+    }
+    let suppressed = sat_u32(hidden.len())
+    shown.sort_by { a, b => a.severity.cmp(b.severity) }
+    let keep = std.num.min(resolved.max_findings, shown.len())
+    let trimmed = sat_u32(shown.len() - keep)
+    for f in hidden { let _ = withheld.insert(f.fingerprint.clone()) }
+    for i in keep..shown.len() { let _ = withheld.insert(shown[i].fingerprint.clone()) }
+    shown.truncate(keep)
+    for i in 0..shown.len() { shown[i].id = sat_u32(i + 1) }
+    let summary = match output.diagram {
+        .Some(diagram) => {
+            if utrim_start(diagram).starts_with("```") {
+                "${output.summary}\n\n$diagram"
+            } else {
+                "${output.summary}\n\n```mermaid\n$diagram\n```"
+            }
+        }
+        .None => output.summary.clone()
+    }
+    let withheld_list: Vec<str> = withheld.items()
+    withheld_list.sort()
+    Validated {
+        summary: r.redact(summary).0, findings: shown, invalid_anchors, unverified, without_reachability, total, low_confidence
+        trimmed, suppressed, withheld: withheld_list
+    }
+}
+
+/// Same path and category on overlapping lines, or the same general finding.
+pub fn overlaps(a: proto.Finding, b: proto.Finding) -> bool {
+    if a.path != b.path || a.category != b.category { return false }
+    let .Some(a_start) = a.line else { return b.line.is_none() && a.fingerprint == b.fingerprint }
+    let .Some(b_start) = b.line else { return b.line.is_none() && a.fingerprint == b.fingerprint }
+    let a_end = a.end_line ?? a_start
+    let b_end = b.end_line ?? b_start
+    a_start <= b_end && b_start <= a_end
+}
+
+/// First 16 hex chars of SHA-256 over path, category, rule and whitespace-collapsed evidence.
+pub fn fingerprint(path: str, category: str, rule_id: Option<str>, evidence: str) -> str {
+    let h = std.crypto.Sha256.new()
+    let parts: Vec<str> = [path.clone(), category.clone(), (rule_id ?? "").clone(), collapsed(evidence)]
+    let zero: [u8; 1] = [0]
+    for part in parts {
+        h.update(std.bytes.of_str(part))
+        h.update(zero)
+    }
+    let digest = h.finish()
+    hex(digest[0..8])
+}
+
+priv fn vd_count(findings: [proto.Finding], severity: proto.Severity) -> f64 {
+    let n: u64 = 0
+    for f in findings {
+        if f.is_standing() && f.severity == severity { n += 1 }
+    }
+    sat_u32(n).to_f64()
+}
+
+/// `5 − 2.5·P0 − P1 − min(1, 0.25·P2)`, clamped to `0..=5`, to the nearest 0.5.
+pub fn score(findings: [proto.Finding]) -> f32 {
+    let p2 = 0.25 * vd_count(findings, .P2)
+    let raw = 5.0 - 2.5 * vd_count(findings, .P0) - vd_count(findings, .P1) - (if p2 < 1.0 { p2 } else { 1.0 })
+    let clamped = if raw < 0.0 { 0.0 } else if raw > 5.0 { 5.0 } else { raw }
+    // A tie rounds down: the score never rounds itself past a finding.
+    let rounded = std.f64.ceil(clamped * 2.0 - 0.5) / 2.0
+    (if rounded < 0.0 { 0.0 } else { rounded }).to_f32()
+}
+
+pub fn verdict(findings: [proto.Finding], score: f32) -> proto.Verdict {
+    if findings.any({ f => f.is_standing() && f.severity == .P0 }) { return .Block }
+    if findings.any({ f => f.is_standing() && f.severity == .P1 }) || score < 4.0 { return .Review }
+    .Ok
+}
+
+/// Whether `[review.auto_approve]` would let a run with these standing findings through. P0
+/// always blocks, and so does a P1 the run could not fully check.
+pub fn auto_approvable(settings: AutoApprove, findings: [proto.Finding], score: f32, coverage: proto.Coverage) -> bool {
+    let worst: Option<proto.Severity> = .None
+    for f in findings {
+        if !f.is_to_fix() { continue }
+        worst = match worst {
+            .None => .Some(f.severity)
+            .Some(w) => .Some(if f.severity < w { f.severity } else { w })
+        }
+    }
+    let within = match worst {
+        .None => true
+        .Some(.P0) => false
+        .Some(severity) => match settings.risk_ceiling {
+            .Low => false
+            .Medium => severity >= .P2
+            .High | .Critical => true
+        }
+    }
+    let unchecked_p1 = coverage.unverified > 0 && worst == .Some(.P1)
+    let incomplete = coverage.notes.any({ note => note.starts_with(proto.UNCOVERED_NOTE) || note.starts_with("Verification incomplete:") })
+    settings.enabled && !incomplete && score >= settings.min_score && within && !unchecked_p1
+        && (!settings.require_clean_diff || coverage.truncated.is_empty())
+}

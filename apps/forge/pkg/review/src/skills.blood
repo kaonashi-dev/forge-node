@@ -1,0 +1,53 @@
+namespace review
+
+// Agent skills a review names. The reviewer loads them by name; Forge never reads them, so
+// their text is the provider's to find.
+
+pub const MAX_SKILLS: u64 = 8
+const SK_MAX_NAME: u64 = 100
+
+/// A skill name, plain (`review-standards`) or plugin-qualified (`acme:review-standards`):
+/// ASCII letters, digits, `-`, `_`, `.` and `:`, starting with a letter or a digit.
+pub fn valid_skill_name(name: str) -> bool {
+    if name.len() > SK_MAX_NAME || name.is_empty() || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    all_bytes(name) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == ':' }
+}
+
+/// The valid names of a TOML list; anything else is a note naming `origin`.
+pub fn parse_skills(value: toml.Value, origin: str, mut notes: Vec<str>) -> Vec<str> {
+    let .Some(items) = toml_array(value) else {
+        notes.push("$origin: `skills` must be a list of skill names")
+        return []
+    }
+    let skills: Vec<str> = []
+    for item in items {
+        let name: Option<str> = match item {
+            .Str(s) => .Some(utrim(s))
+            _ => .None
+        }
+        match name {
+            .Some(n) if valid_skill_name(n) => {
+                if !contains_str(skills, n) { skills.push(n) }
+            }
+            _ => notes.push("$origin: ignored an invalid skill name ${toml_show(item)}")
+        }
+    }
+    skills
+}
+
+/// `layers` in order, each name once, at most `MAX_SKILLS`; what the cap leaves out is a note.
+pub fn merge_skills(layers: [Vec<str>], mut notes: Vec<str>) -> Vec<str> {
+    let skills: Vec<str> = []
+    for layer in layers {
+        for name in layer {
+            if !contains_str(skills, name) { skills.push(name.clone()) }
+        }
+    }
+    if skills.len() > MAX_SKILLS {
+        let left: Vec<str> = []
+        for i in MAX_SKILLS..skills.len() { left.push(skills[i].clone()) }
+        skills.truncate(MAX_SKILLS)
+        notes.push("review skills: ${MAX_SKILLS + left.len()} named, at most $MAX_SKILLS; left out: ${std.text.join(left, ", ")}")
+    }
+    skills
+}

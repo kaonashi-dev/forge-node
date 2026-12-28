@@ -1,0 +1,433 @@
+namespace review
+
+// A JSON reader and writer with serde_json's semantics where review output depends on them:
+// the first value of a prefix (its `StreamDeserializer`), a later duplicate key replacing the
+// earlier value in place (`preserve_order`), integers kept apart from floats, and its escaping.
+
+pub enum Json {
+    Null
+    Bool(bool)
+    /// Non-negative integer that fits `u64`.
+    UInt(u64)
+    /// Negative integer that fits `i64`.
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Array(Vec<Json>)
+    Object(Vec<JsonMember>)
+}
+
+pub struct JsonMember {
+    pub key: str
+    pub value: Json
+}
+
+pub struct JsonError {
+    pub at: u64
+    pub why: str
+}
+
+const JS_MAX_DEPTH: u64 = 128
+
+pub fn Json.get(v: Json, key: str) -> Option<Json> {
+    if v is .Object(members) {
+        for m in members {
+            if m.key == key { return .Some(m.value.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Json.has(v: Json, key: str) -> bool {
+    if v is .Object(members) {
+        for m in members {
+            if m.key == key { return true }
+        }
+    }
+    false
+}
+
+pub fn Json.as_str(v: Json) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn Json.as_u64(v: Json) -> Option<u64> {
+    match v {
+        .UInt(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn Json.as_f64(v: Json) -> Option<f64> {
+    match v {
+        .UInt(n) => .Some(n.to_f64())
+        .Int(n) => .Some(n.to_f64())
+        .Float(f) => .Some(f)
+        _ => .None
+    }
+}
+
+pub fn Json.as_array(v: Json) -> Option<Vec<Json>> {
+    match v {
+        .Array(items) => .Some(items.clone())
+        _ => .None
+    }
+}
+
+priv struct JsReader {
+    at: u64
+}
+
+priv fn js_fail(r: JsReader, why: str) -> JsonError { JsonError { at: r.at, why: why.clone() } }
+
+priv fn js_skip_space(t: str, mut r: JsReader) {
+    while r.at < t.len() {
+        let b = t.byte(r.at)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { r.at += 1 } else { break }
+    }
+}
+
+priv fn js_expect(t: str, mut r: JsReader, word: str) fails { JsonError } {
+    if t.len() - r.at < word.len() || t[r.at..r.at + word.len()] != word { fail js_fail(r, "expected $word") }
+    r.at += word.len()
+}
+
+priv fn js_hex4(t: str, mut r: JsReader) -> u32 fails { JsonError } {
+    if r.at + 4 > t.len() { fail js_fail(r, "EOF while parsing a string") }
+    let n: u32 = 0
+    for i in 0..4u64 {
+        let b = t.byte(r.at + i)
+        let d: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u32() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u32() + 10
+        } else {
+            fail js_fail(r, "invalid escape")
+        }
+        n = n * 16 + d
+    }
+    r.at += 4
+    n
+}
+
+priv fn js_string(t: str, mut r: JsReader) -> str fails { JsonError } {
+    r.at += 1
+    let out = ""
+    let run = r.at
+    loop {
+        if r.at >= t.len() { fail js_fail(r, "EOF while parsing a string") }
+        let b = t.byte(r.at)
+        if b == '"' {
+            out.push(t[run..r.at])
+            r.at += 1
+            break
+        }
+        if b < 0x20 { fail js_fail(r, "control character (\\u0000-\\u001F) found while parsing a string") }
+        if b != '\\' {
+            r.at += 1
+            continue
+        }
+        out.push(t[run..r.at])
+        r.at += 1
+        if r.at >= t.len() { fail js_fail(r, "EOF while parsing a string") }
+        let e = t.byte(r.at)
+        r.at += 1
+        match e {
+            '"' => out.push("\"")
+            '\\' => out.push("\\")
+            '/' => out.push("/")
+            'b' => out.push_scalar(8)
+            'f' => out.push_scalar(12)
+            'n' => out.push("\n")
+            'r' => out.push("\r")
+            't' => out.push("\t")
+            'u' => {
+                let first = js_hex4(t, mut r)?
+                let scalar = if first >= 0xD800 && first < 0xDC00 {
+                    if r.at + 2 > t.len() || t.byte(r.at) != '\\' || t.byte(r.at + 1) != 'u' {
+                        fail js_fail(r, "unexpected end of hex escape")
+                    }
+                    r.at += 2
+                    let second = js_hex4(t, mut r)?
+                    if second < 0xDC00 || second >= 0xE000 { fail js_fail(r, "lone leading surrogate in hex escape") }
+                    0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+                } else if first >= 0xDC00 && first < 0xE000 {
+                    fail js_fail(r, "lone leading surrogate in hex escape")
+                } else {
+                    first
+                }
+                out.push_scalar(scalar)
+            }
+            _ => fail js_fail(r, "invalid escape")
+        }
+        run = r.at
+    }
+    out
+}
+
+priv fn js_number(t: str, mut r: JsReader) -> Json fails { JsonError } {
+    let start = r.at
+    let negative = t.byte(r.at) == '-'
+    if negative { r.at += 1 }
+    if r.at >= t.len() || !std.text.is_ascii_digit(t.byte(r.at)) { fail js_fail(r, "invalid number") }
+    if t.byte(r.at) == '0' {
+        r.at += 1
+    } else {
+        while r.at < t.len() && std.text.is_ascii_digit(t.byte(r.at)) { r.at += 1 }
+    }
+    let integral = true
+    if r.at < t.len() && t.byte(r.at) == '.' {
+        integral = false
+        r.at += 1
+        if r.at >= t.len() || !std.text.is_ascii_digit(t.byte(r.at)) { fail js_fail(r, "invalid number") }
+        while r.at < t.len() && std.text.is_ascii_digit(t.byte(r.at)) { r.at += 1 }
+    }
+    if r.at < t.len() && (t.byte(r.at) == 'e' || t.byte(r.at) == 'E') {
+        integral = false
+        r.at += 1
+        if r.at < t.len() && (t.byte(r.at) == '+' || t.byte(r.at) == '-') { r.at += 1 }
+        if r.at >= t.len() || !std.text.is_ascii_digit(t.byte(r.at)) { fail js_fail(r, "invalid number") }
+        while r.at < t.len() && std.text.is_ascii_digit(t.byte(r.at)) { r.at += 1 }
+    }
+    let raw: str = t[start..r.at]
+    if integral {
+        if negative {
+            let n = std.num.parse_i64(raw) catch { _ => { return .Float(std.num.parse_f64(raw) ?? 0.0) } }
+            return .Int(n)
+        }
+        let n = std.num.parse_u64(raw) catch { _ => { return .Float(std.num.parse_f64(raw) ?? 0.0) } }
+        return .UInt(n)
+    }
+    .Float(std.num.parse_f64(raw) catch { _ => { fail js_fail(r, "invalid number") } })
+}
+
+priv fn js_value(t: str, mut r: JsReader, depth: u64) -> Json fails { JsonError } {
+    js_skip_space(t, mut r)
+    if r.at >= t.len() { fail js_fail(r, "EOF while parsing a value") }
+    let b = t.byte(r.at)
+    if b == '{' || b == '[' {
+        if depth >= JS_MAX_DEPTH { fail js_fail(r, "recursion limit exceeded") }
+    }
+    match b {
+        'n' => {
+            js_expect(t, mut r, "null")?
+            .Null
+        }
+        't' => {
+            js_expect(t, mut r, "true")?
+            .Bool(true)
+        }
+        'f' => {
+            js_expect(t, mut r, "false")?
+            .Bool(false)
+        }
+        '"' => .Str(js_string(t, mut r)?)
+        '[' => {
+            r.at += 1
+            let items: Vec<Json> = []
+            js_skip_space(t, mut r)
+            if r.at < t.len() && t.byte(r.at) == ']' {
+                r.at += 1
+                return .Array(items)
+            }
+            loop {
+                items.push(js_value(t, mut r, depth + 1)?)
+                js_skip_space(t, mut r)
+                if r.at >= t.len() { fail js_fail(r, "EOF while parsing a list") }
+                let c = t.byte(r.at)
+                r.at += 1
+                if c == ']' { break }
+                if c != ',' { fail js_fail(r, "expected `,` or `]`") }
+            }
+            .Array(items)
+        }
+        '{' => {
+            r.at += 1
+            let members: Vec<JsonMember> = []
+            js_skip_space(t, mut r)
+            if r.at < t.len() && t.byte(r.at) == '}' {
+                r.at += 1
+                return .Object(members)
+            }
+            loop {
+                js_skip_space(t, mut r)
+                if r.at >= t.len() { fail js_fail(r, "EOF while parsing an object") }
+                if t.byte(r.at) != '"' { fail js_fail(r, "key must be a string") }
+                let key = js_string(t, mut r)?
+                js_skip_space(t, mut r)
+                if r.at >= t.len() || t.byte(r.at) != ':' { fail js_fail(r, "expected `:`") }
+                r.at += 1
+                let value = js_value(t, mut r, depth + 1)?
+                let replaced = false
+                for m in mut members {
+                    if m.key == key {
+                        m.value = value.clone()
+                        replaced = true
+                    }
+                }
+                if !replaced { members.push(JsonMember { key: key.clone(), value: value.clone() }) }
+                js_skip_space(t, mut r)
+                if r.at >= t.len() { fail js_fail(r, "EOF while parsing an object") }
+                let c = t.byte(r.at)
+                r.at += 1
+                if c == '}' { break }
+                if c != ',' { fail js_fail(r, "expected `,` or `}`") }
+            }
+            .Object(members)
+        }
+        _ => {
+            if b == '-' || std.text.is_ascii_digit(b) { return js_number(t, mut r)? }
+            fail js_fail(r, "expected value")
+        }
+    }
+}
+
+/// The value that starts `text` after any whitespace, and where it ends; what follows is not
+/// read.
+pub fn json_prefix(text: str) -> (Json, u64) fails { JsonError } { json_prefix_at(text, 0)? }
+
+/// `json_prefix` of `text[from..]`, its end counted from the start of `text`.
+pub fn json_prefix_at(text: str, from: u64) -> (Json, u64) fails { JsonError } {
+    let r = JsReader { at: from }
+    let v = js_value(text, mut r, 0)?
+    (v, r.at)
+}
+
+/// `text` as one JSON document: a value and nothing but whitespace after it.
+pub fn json_parse(text: str) -> Json fails { JsonError } {
+    let r = JsReader { at: 0 }
+    let v = js_value(text, mut r, 0)?
+    js_skip_space(text, mut r)
+    if r.at < text.len() { fail js_fail(r, "trailing characters") }
+    v
+}
+
+/// A JSON list of strings, as `serde_json::from_str::<Vec<String>>` reads one.
+pub fn json_strings(text: str) -> Option<Vec<str>> {
+    let v = json_parse(text) catch { JsonError { .. } => { return .None } }
+    let .Array(items) = v else { return .None }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str(s) = item else { return .None }
+        out.push(s.clone())
+    }
+    .Some(out)
+}
+
+/// `s` as a JSON string literal, escaped as serde_json escapes it.
+pub fn json_quote(s: str) -> str {
+    let out = "\""
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        out.push(s[run..i])
+        match b {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            8 => out.push("\\b")
+            12 => out.push("\\f")
+            _ => {
+                out.push("\\u00")
+                out.push(hex([b]))
+            }
+        }
+        run = i + 1
+    }
+    out.push(s[run..])
+    out.push("\"")
+    out
+}
+
+priv fn js_number_text(v: Json) -> str {
+    match v {
+        .UInt(n) => "$n"
+        .Int(n) => "$n"
+        .Float(f) => "$f"
+        _ => ""
+    }
+}
+
+/// Compact JSON, as serde_json's `to_string` writes it.
+pub fn Json.compact(v: Json) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .UInt(_) | .Int(_) | .Float(_) => js_number_text(v)
+        .Str(s) => json_quote(s)
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(item.compact()) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Object(members) => {
+            let parts: Vec<str> = []
+            for m in members { parts.push("${json_quote(m.key)}:${m.value.compact()}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+    }
+}
+
+priv fn js_pretty_into(v: Json, indent: u64, mut out: str) {
+    let pad = std.text.repeat("  ", indent + 1)
+    let close = std.text.repeat("  ", indent)
+    match v {
+        .Array(items) => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            out.push("[\n")
+            for i in 0..items.len() {
+                out.push(pad)
+                js_pretty_into(items[i], indent + 1, mut out)
+                if i + 1 < items.len() { out.push(",") }
+                out.push("\n")
+            }
+            out.push(close)
+            out.push("]")
+        }
+        .Object(members) => {
+            if members.is_empty() {
+                out.push("{}")
+                return
+            }
+            out.push("{\n")
+            for i in 0..members.len() {
+                out.push(pad)
+                out.push(json_quote(members[i].key))
+                out.push(": ")
+                js_pretty_into(members[i].value, indent + 1, mut out)
+                if i + 1 < members.len() { out.push(",") }
+                out.push("\n")
+            }
+            out.push(close)
+            out.push("}")
+        }
+        _ => out.push(v.compact())
+    }
+}
+
+/// Two-space indented JSON, as serde_json's `to_string_pretty` writes it.
+pub fn Json.pretty(v: Json) -> str {
+    let out = ""
+    js_pretty_into(v, 0, mut out)
+    out
+}
+
+pub fn json_member(key: str, value: Json) -> JsonMember { JsonMember { key: key.clone(), value: value.clone() } }
+
+pub fn json_opt_str(value: Option<str>) -> Json {
+    match value {
+        .Some(s) => .Str(s.clone())
+        .None => .Null
+    }
+}
