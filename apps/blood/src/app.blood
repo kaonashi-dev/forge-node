@@ -581,7 +581,7 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
         "RemoteRefsUpdated" => { s.ask_fetched(d, body); s.git_fetched(d, body) }
         "CommitMessageDrafted" => s.git_drafted(d, body)
         "PullRequestOpened" => s.git_pr_opened(d, body)
-        "PullRequestFetched" => s.pull_fetched(d, body)
+        "PullRequestFetched" => { s.pull_fetched(d, body); s.review_link_fetched(d, body) }
         "PullRequestMergeContextRead" => s.merge_context_read(d, body)
         "PullRequestMerged" => s.pull_merged(d, body)
         "ClipboardStore" => s.terminal_copied(get_id(d, body, "terminal_id"), get_str(d, body, "text"))

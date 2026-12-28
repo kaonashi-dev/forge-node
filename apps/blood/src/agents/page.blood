@@ -32,6 +32,39 @@ pub fn App.page_agents(s: App, mut v: ui.View<Msg>) {
     s.draw_default_agent(mut v)
     s.draw_providers(mut v)
     s.draw_profiles(mut v)
+    s.draw_review_trust(mut v)
+}
+
+/// One row per account a Forge Review reviewer can run as: a provider's default login and each of
+/// its profiles.
+pub fn App.review_accounts(s: App) -> Vec<(AgentRef, str)> {
+    let out: Vec<(AgentRef, str)> = []
+    for p in s.store.providers {
+        if !p.installed || !p.reads_packs { continue }
+        out.push((AgentRef { provider: p.id.clone() }, "${p.name} · default account"))
+        for x in s.store.profiles { if x.provider == p.id { out.push((AgentRef { provider: p.id.clone(), profile: x.id }, "${p.name} · ${x.name}")) } }
+    }
+    out
+}
+
+priv fn App.draw_review_trust(s: App, mut v: ui.View<Msg>) {
+    let accounts = s.review_accounts()
+    if accounts.is_empty() { return }
+    let t: view Theme = s.theme
+    let here = !s.workspace.is_none()
+    let why = "A reviewer reads its pack from Forge's review-packs folder, outside the checkout, and asks to trust it the first time. Trust opens the agent in that folder: accept its question there once and every later pack is covered. Forge never edits the agent's own settings."
+    section(mut v, "trust", "Forge Review packs", why, t, { _ => () }, { mut v =>
+        for i in 0..accounts.len() {
+            let (agent, label) = accounts[i]
+            card_row(mut v, "a$i", i == 0, t) { mut v =>
+                v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("t", label, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    if !here { v.text("d", "Open a checkout first: the session runs beside it.", v.style(type_style(TEXT_UI, FACE, t.muted))) }
+                }
+                kit_button(mut v, "trust", "Trust packs…", .Outline, .Small, here, t, .Review(.More(.TrustPacksAs(agent.clone()))))
+            }
+        }
+    })
 }
 
 /// One way ⇧⌘A can start, as the page lists it.

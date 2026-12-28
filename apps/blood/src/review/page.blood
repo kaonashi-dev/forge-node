@@ -135,6 +135,7 @@ priv fn App.draw_run(s: App, mut v: ui.View<Msg>, ix: u64) {
             let (page, name) = REVIEW_PAGES[i]
             page_tab(mut v, "tab-$i", if page == .Findings && s.review.shown_report() is .Some(_) { "$name ${s.review.list.open}" } else { name }, s.review.page == page, t, .Review(.Page(page)))
         }
+        if s.review.page == .Diff && s.review.diff.run == r.id && !s.review.diff.pane.plan.rows.is_empty() { v.space(); s.draw_layout_controls(mut v) }
     }
     v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
     let .Some(at) = s.review.shown_report() else {

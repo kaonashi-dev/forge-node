@@ -64,6 +64,7 @@ pub fn decode_provider(d: msgpack.Doc, n: msgpack.Node) -> Provider {
         p.args = get_strs(d, desc, "default_args")
         if d.get(desc, "capabilities") is .Some(caps) { p.prompts = get_bool(d, caps, "supports_initial_prompt"); p.drafts = get_bool(d, caps, "supports_commit_message") }
         p.reviews = d.get(desc, "structured_review") is .Some(way) && d.kind(way) != .Nil
+        p.reads_packs = p.reviews && d.get(desc, "structured_review") is .Some(way) && !get_str(d, way, "session_id_flag").is_empty()
         if d.get(desc, "config_dir") is .Some(dir) && d.kind(dir) == .Map { p.config_help = .Some(get_str(d, dir, "help")) }
     }
     if d.get(n, "detection") is .Some(found) { p.detected(d, found) }

@@ -68,7 +68,7 @@ priv struct TreeSource {
 priv fn pull_key(project: Id, branch: str) -> str { "${project.lo}:$branch" }
 
 /// Projects of a group that is gone are listed as if in none.
-priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>) -> TreeSource {
+priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>, closed: Vec<Id>) -> TreeSource {
     let x = TreeSource { members: Map.new(), checkouts: Map.new(), sessions: Map.new(), reviews: Map.new(), busy: Set.new(), waiting: Set.new(), pulls: Map.new() }
     let groups = Set.new<Id>()
     for g in st.groups { let _ = groups.insert(g.id) }
@@ -86,7 +86,7 @@ priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>) -> TreeSource {
     }
     // The runs come newest first.
     let seen = Set.new<(Id, ReviewLane)>()
-    for i in 0..runs.len() { if seen.insert((runs[i].workspace, runs[i].lane)) { x.reviews.push_entry(runs[i].workspace, i) } }
+    for i in 0..runs.len() { if seen.insert((runs[i].workspace, runs[i].lane)) && !closed.contains(runs[i].id) { x.reviews.push_entry(runs[i].workspace, i) } }
     for p in st.pulls {
         let key = pull_key(p.project, p.head)
         if !x.pulls.contains(key) { x.pulls.insert(move key, p.number) }
@@ -112,7 +112,7 @@ priv fn App.is_idle(s: App, x: TreeSource, ix: u64) -> bool {
 /// Reads the lines again. Called when the store, the folds, the order or the checkout on screen
 /// change, never while drawing.
 pub fn App.read_tree(mut s: App) {
-    let x = TreeSource.read(s.store, s.review.runs)
+    let x = TreeSource.read(s.store, s.review.runs, s.prefs.closed)
     let out: Vec<TreeLine> = []
     // Before the groups: after them they would read as part of the last one.
     for p in x.members.lookup(Id.none()) ?? [] { s.project_lines(x, p, 0, mut out) }

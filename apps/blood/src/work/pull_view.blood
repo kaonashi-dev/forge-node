@@ -50,7 +50,7 @@ pub fn App.draw_pull(s: App, mut v: ui.View<Msg>) {
                 }
             }
             v.scroll("rail", ui.Box { w: .Fixed(PULL_RAIL_W), h: .Fill, gap: PULL_GAP, pad: ui.Insets.all(PULL_GAP) }) { mut v =>
-                if s.review_workspace(p.project) is .Some(from) { kit_button(mut v, "review", "Forge Review…", .Outline, .Regular, true, t, .Review(.OpenPull(PinnedPull { workspace: from, number: p.number, title: p.title.clone(), base: p.base.clone() }))) }
+                kit_button(mut v, "review", "Forge Review…", .Outline, .Regular, true, t, .Review(.ForgePull))
                 pull_section(mut v, "verdict", "Verdict", t) { mut v => draw_verdict(mut v, p, t) }
                 pull_section(mut v, "reviewers", "Reviewers", t) { mut v => draw_people(mut v, p.reviewers, "None requested", t) }
                 pull_section(mut v, "labels", "Labels", t) { mut v => draw_labels(mut v, p, t) }
@@ -78,10 +78,11 @@ priv fn App.draw_pull_actions(s: App, mut v: ui.View<Msg>, p: PullRequest, room:
     v.row("do", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
         kit_button(mut v, "review", "Review with an agent", .Contrast, .Regular, true, t, .Work(.AskReview(.Standard)))
         kit_button(mut v, "show", "Show me", .Outline, .Regular, true, t, .Work(.AskReview(.ShowMe)))
+        kit_button(mut v, "forge", "Forge Review", .Outline, .Regular, true, t, .Review(.ForgePull))
         kit_button(mut v, "merge", if merging { "Merging…" } else { "Merge…" }, .Outline, .Regular, !p.draft && !merging, t, .Work(.AskMerge))
         let faint = type_style(TEXT_XSMALL, FACE, t.subtle)
         let talk = if p.draft { "A draft cannot be merged." } else { "${comment_summary(p.comments)} · opened ${iso_date(p.created)}" }
-        v.text("talk", elide(mut v, talk, faint.font, std.f32.max(room - 360.0, 40.0)), v.style(faint))
+        v.text("talk", elide(mut v, talk, faint.font, std.f32.max(room - 470.0, 40.0)), v.style(faint))
     }
 }
 

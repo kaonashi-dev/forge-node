@@ -96,7 +96,8 @@ priv fn TreeSpot.menu(x: TreeSpot) -> Option<MenuOf> {
     match x {
         .Group(id) => .Some(.Group(id))
         .Project(id) => .Some(.Project(id))
-        .Idle(_) | .Review(_) => .None
+        .Idle(_) => .None
+        .Review(id) => .Some(.TreeReview(id))
         .Checkout(id) => .Some(.Checkout(id))
         .Session(id) => .Some(.Session(id))
     }

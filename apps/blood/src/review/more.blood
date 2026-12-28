@@ -14,6 +14,8 @@ pub enum MoreMsg {
     AskAgent { run: Id, question: str }
     EditContext
     TrustPacks
+    /// Trust as one account: a provider's default login or one of its profiles.
+    TrustPacksAs(AgentRef)
 }
 
 /// What a file of the change imports and calls. None is still being read.
@@ -162,6 +164,7 @@ pub fn App.more_update(mut s: App, move msg: MoreMsg, mut c: ui.Cmds<Msg>) {
         }
         .EditContext => s.launch(context_prompt(s.workspace))
         .TrustPacks => if s.reviewer() is .Some(r) { s.send_once(.TrustPacks { workspace: s.workspace, provider: r.agent.provider.clone(), profile: r.agent.profile }) }
+        .TrustPacksAs(agent) => if !s.workspace.is_none() { s.send_once(.TrustPacks { workspace: s.workspace, provider: agent.provider.clone(), profile: agent.profile }) }
     }
 }
 
