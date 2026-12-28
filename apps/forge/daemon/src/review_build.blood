@@ -50,16 +50,19 @@ priv fn route_review(plan: ReviewPlan, request: review.RouterRequest, router: Re
     request.parse(r, result) ?? fail review.problem("invalid recommendation")
 }
 
-pub fn make_review_batch(mut plan: ReviewPlan, move settings: PackSettings, r: review.Redactor, cancelled: () -> bool, mut sandbox: Option<proto.SandboxRun>) -> ReviewBatch needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } fails { review.Problem } {
+pub fn prepare_range(mut plan: ReviewPlan, settings: PackSettings, r: review.Redactor) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } fails { review.Problem } {
     let parent = std.path.parent(plan.dir) catch { _ => fail review.problem("invalid pack directory") }
     if ensure_private_dir(parent) is .Some(why) { fail review.problem(why) }
     if ensure_private_dir(plan.dir) is .Some(why) { fail review.problem(why) }
-    if cancelled() { fail review.problem("cancelled") }
     review_diff(mut plan, r, settings.resolved.ignore)?
     let tier = if settings.resolved.auto_tier { review.auto_tier(plan.input.files) } else { settings.resolved.tier }
     plan.run.tier = tier
     plan.run.stage = .Some(.Pack)
-    if tier is .Deep && plan.sandbox is .Some(job) && !cancelled() {
+}
+
+pub fn make_review_batch(mut plan: ReviewPlan, move settings: PackSettings, r: review.Redactor, cancelled: () -> bool, mut sandbox: Option<proto.SandboxRun>) -> ReviewBatch needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } fails { review.Problem } {
+    let tier = plan.run.tier
+    if tier is .Deep && plan.sandbox is .Some(job) {
         if std.sys.Fs.exists(std.path.join(job.root, review.CONFIG_PATH)) ?? false {
             let run = deep_checks(job, plan.run, plan.input.files, plan.deadline, cancelled, r)
             plan.run.sandbox_run_id = .Some(run.id.clone())

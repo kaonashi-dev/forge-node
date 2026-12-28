@@ -2,6 +2,7 @@ namespace daemon
 
 pub enum ReviewJob {
     Prepare { owner: ReviewOwner, plan: ReviewPlan }
+    Range { plan: ReviewPlan, settings: PackSettings, redactor: review.Redactor }
     Read { id: proto.Id, index: u64, read: ReviewRead, state: str }
     Validate { waiting: ReviewWait, redactor: review.Redactor, suppressions: Vec<proto.ReviewSuppression>, previous: Option<(proto.ReviewRun, Vec<proto.Finding>)> }
     Clean { plan: ReviewPlan, findings: Vec<proto.Finding>, patterns: Vec<str> }
@@ -9,6 +10,7 @@ pub enum ReviewJob {
 
 pub enum ReviewDone {
     Prepared { owner: ReviewOwner, plan: ReviewPlan, settings: Result<PackSettings, proto.ProtocolError> }
+    Ranged { plan: ReviewPlan, settings: PackSettings, redactor: review.Redactor }
     Built { plan: ReviewPlan, batch: Result<ReviewBatch, review.Problem>, sandbox: Option<proto.SandboxRun> }
     Read { id: proto.Id, index: u64, state: str, result: Result<(review.ReviewOutput, Vec<str>), review.Problem> }
     Verified(ReviewWait)
@@ -28,6 +30,10 @@ pub fn run_review_job(move job: ReviewJob, log: Log) -> ReviewDone needs { std.s
             .Prepared { owner, plan, settings }
         }
         .Read { id, index, read, state } => .Read { id, index, state, result: try read_reviewer(read) }
+        .Range { plan, settings, redactor } => {
+            if (try prepare_range(mut plan, settings, redactor)) is .Err(e) { plan.run.error = .Some(e.text) }
+            .Ranged { plan, settings, redactor }
+        }
         .Validate { waiting, redactor, suppressions, previous } => {
             match (try validate_review(mut waiting, redactor, suppressions, previous)) {
                 .Ok(true) => return .Verified(waiting)
@@ -65,6 +71,15 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
                 }
             }
         }
+        .Ranged { plan, settings, redactor } => {
+            if core.review_cancelled(plan.run.id) || plan.run.error.is_some() { return core.discard_review(move plan) }
+            core.publish_review(plan.run)
+            for a in core.running_reviews {
+                if a.id != plan.run.id { continue }
+                let _ = core.jobs.submit(Job.BuildReview { plan, settings, redactor, stop: a.stop.share() })
+                return
+            }
+        }
         .Built { plan, batch, sandbox } => {
             if move sandbox is .Some(s) {
                 if (try core.reviews.save_sandbox_run(s)) is .Err(e) { plan.run.coverage.notes.push("could not store sandbox run: ${e.text()}") }
@@ -72,7 +87,6 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
             if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
             match move batch {
                 .Ok(b) => {
-                    core.publish_review(plan.run)
                     let deadline = std.sys.Clock.now() + plan.budget
                     core.launch_reviewers(ReviewWait { plan, batch: b, deadline })
                 }

@@ -162,9 +162,9 @@ priv fn sandbox_targets(job: SandboxJob, mut run: proto.SandboxRun, cwd: str, im
         let timeout = config.timeout_secs
         if run.review_id.is_some() {
             if !target.impacted(impacted) { continue }
-            if cancelled() { fail review.problem("the review was cancelled") }
+            if cancelled() { fail review.problem("stopped before `${target.name}`: the review was cancelled") }
             let now = std.sys.Clock.now()
-            if now >= deadline { fail review.problem("the review's time budget ran out") }
+            if now >= deadline { fail review.problem("stopped before `${target.name}`: the review's time budget ran out") }
             timeout = std.num.min(timeout, (deadline - now + 999_999_999) / 1_000_000_000)
         }
         let result = review.run_target(target, timeout, policy, env)?

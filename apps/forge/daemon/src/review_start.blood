@@ -163,7 +163,7 @@ pub fn Core.admit_review(mut core: Core, move plan: ReviewPlan, move settings: P
     plan.run.status = .Running
     plan.run.stage = .Some(.Diff)
     core.publish_review(plan.run)
-    let job = Job.BuildReview { plan, settings, redactor: core.redactor.clone(), stop: stop.share() }
+    let job = Job.Review(.Range { plan, settings, redactor: core.redactor.clone() })
     core.running_reviews.push(RunningReview { id, workspace, pr, key, stop })
     if !core.jobs.submit(move job) {
         core.release_review(id)
