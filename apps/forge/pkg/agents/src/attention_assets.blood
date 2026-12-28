@@ -1,7 +1,7 @@
 namespace agents
 
-// Byte-for-byte copies of the attention assets the Rust crate embedded; `attention_tests` pins
-// their SHA-256 so an edit to one side cannot drift silently.
+// Byte-for-byte copies of `crates/agents/src/forge-attention.ts`, `forge-ring-bell.sh` and
+// `forge-activity.sh`; `attention_tests` pins their SHA-256 so neither side drifts silently.
 
 pub const OPENCODE_PLUGIN_SOURCE: str = r#"import { spawn, type ChildProcess } from "node:child_process";
 import { Plugin, type PluginContext } from "@opencode/plugin/tui";
