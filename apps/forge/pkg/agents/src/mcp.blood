@@ -1,0 +1,76 @@
+namespace agents
+
+/// The server name a provider shows tools under (Claude: `mcp__forge__report`).
+pub const MCP_SERVER_NAME: str = "forge"
+
+const OPENCODE_CONFIG_CONTENT: str = "OPENCODE_CONFIG_CONTENT"
+
+/// `command mcp`, started by the agent with `env` as its identity, so a provider need not hand
+/// its own environment to an MCP child.
+@derive(Eq, Show)
+pub struct ForgeMcp {
+    pub command: str
+    pub env: Vec<(str, str)>
+}
+
+/// Whether `inject_forge_mcp` can register the server for this provider.
+pub fn accepts_forge_mcp(descriptor: proto.AgentDescriptor) -> bool { descriptor.id == "claude" || descriptor.id == "opencode" }
+
+/// Register `MCP_SERVER_NAME` in `spec`. Returns whether anything changed; a configuration the
+/// user already supplies through the same channel is left alone.
+pub fn inject_forge_mcp(descriptor: proto.AgentDescriptor, mut spec: proto.SpawnSpec, mcp: ForgeMcp) -> bool {
+    if descriptor.id == "claude" { return inject_claude_mcp(mut spec, mcp) }
+    if descriptor.id == "opencode" { return inject_opencode_mcp(mut spec, mcp) }
+    false
+}
+
+// `--mcp-config` is variadic, so it goes last: after the prompt, where no positional follows.
+// A second `--mcp-config` adds to a profile's own.
+priv fn inject_claude_mcp(mut spec: proto.SpawnSpec, mcp: ForgeMcp) -> bool {
+    let server = JsonObject.new()
+    server.str("type", "stdio")
+    server.str("command", mcp.command)
+    server.raw("args", json_str_array(["mcp"]))
+    server.raw("env", json_str_object(mcp.env))
+    let servers = JsonObject.new()
+    servers.raw(MCP_SERVER_NAME, server.encode())
+    let config = JsonObject.new()
+    config.raw("mcpServers", servers.encode())
+    spec.args.push("--mcp-config")
+    spec.args.push(config.encode())
+    true
+}
+
+priv fn inject_opencode_mcp(mut spec: proto.SpawnSpec, mcp: ForgeMcp) -> bool {
+    if env_var(spec.env, OPENCODE_CONFIG_CONTENT).is_some() { return false }
+    // The shared V2 service owns the MCP environment, so a second TUI could inherit the first
+    // one's Forge identity; a profile's explicit server takes precedence.
+    let flags_end = spec.args.len()
+    for i in 0..spec.args.len() {
+        if spec.args[i] == "--prompt" {
+            flags_end = i
+            break
+        }
+    }
+    let standalone = false
+    for i in 0..flags_end {
+        let arg = spec.args[i].clone()
+        if arg == "--server" || arg.starts_with("--server=") { return false }
+        if arg == "--standalone" { standalone = true }
+    }
+    if !standalone { spec.args.insert(0, "--standalone") ?? () }
+    let server = JsonObject.new()
+    server.str("type", "local")
+    server.raw("command", json_str_array([mcp.command.clone(), "mcp"]))
+    server.raw("environment", json_str_object(mcp.env))
+    server.str("protocol", "legacy")
+    let servers = JsonObject.new()
+    servers.raw(MCP_SERVER_NAME, server.encode())
+    let section = JsonObject.new()
+    section.raw("servers", servers.encode())
+    let config = JsonObject.new()
+    config.str("$$schema", "https://opencode.ai/config.json")
+    config.raw("mcp", section.encode())
+    spec.env.push((OPENCODE_CONFIG_CONTENT, config.encode()))
+    true
+}

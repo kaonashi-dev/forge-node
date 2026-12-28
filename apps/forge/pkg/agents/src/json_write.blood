@@ -1,0 +1,53 @@
+namespace agents
+
+/// A JSON object written in insertion order, as serde_json writes one with `preserve_order`: a
+/// repeated key keeps its first position and takes the last value.
+pub struct JsonObject {
+    priv entries: Vec<(str, str)> = []
+}
+
+pub fn JsonObject.new() -> JsonObject { JsonObject {} }
+
+/// Set `key` to an already-encoded JSON value.
+pub fn JsonObject.raw(mut o: JsonObject, key: str, encoded: str) {
+    for entry in mut o.entries {
+        if entry.0 == key {
+            entry.1 = encoded.clone()
+            return
+        }
+    }
+    o.entries.push((key.clone(), encoded.clone()))
+}
+
+pub fn JsonObject.str(mut o: JsonObject, key: str, value: str) { o.raw(key, json_quote(value)) }
+
+pub fn JsonObject.encode(o: JsonObject) -> str {
+    let out: str = "{"
+    for i in 0..o.entries.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_quote(o.entries[i].0))
+        out.push(":")
+        out.push(o.entries[i].1)
+    }
+    out.push("}")
+    out
+}
+
+/// A JSON array of already-encoded values.
+pub fn json_array(encoded: Vec<str>) -> str {
+    "[${std.text.join(encoded.clone(), ",")}]"
+}
+
+/// A JSON array of strings.
+pub fn json_str_array(items: Vec<str>) -> str {
+    let encoded: Vec<str> = []
+    for item in items { encoded.push(json_quote(item)) }
+    json_array(encoded)
+}
+
+/// An object of string values, in order.
+pub fn json_str_object(pairs: Vec<(str, str)>) -> str {
+    let o = JsonObject.new()
+    for pair in pairs { o.str(pair.0, pair.1) }
+    o.encode()
+}
