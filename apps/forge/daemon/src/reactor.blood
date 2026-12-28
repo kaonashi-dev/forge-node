@@ -303,6 +303,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .WatchResolved { reply, workspace_id, generation, directories, plan } => core.on_watch_resolved(reply, workspace_id, generation, directories, move plan)
         .FilesChanged { client, generation, workspace_id, paths } => core.on_files_changed(client, generation, workspace_id, move paths)
         .WatchStarted { reply, started } => core.on_watch_started(reply, started)
+        .EditorDiagnostics { session_id, request_id, items } => core.on_editor_diagnostics(session_id, request_id, move items)
     }
 }
 

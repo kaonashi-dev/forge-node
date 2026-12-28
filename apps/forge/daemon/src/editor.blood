@@ -621,9 +621,7 @@ priv fn Core.on_open_editor_message(mut core: Core, session_id: proto.Id, move m
         .FindDefinition { request_id, symbol, .. } => {
             let _ = core.editor_send(session_id, .Definitions { request_id, symbol, places: [], note: .Some(DEFINITIONS_UNAVAILABLE) })
         }
-        .RunDiagnostics { request_id } => {
-            let _ = core.editor_send(session_id, .Diagnostics { request_id, command: false, items: [] })
-        }
+        .RunDiagnostics { request_id } => core.request_diagnostics(session_id, request_id)
         .ChangeDetails { request_id, line } => core.request_change_details(session_id, request_id, line)
         .OpenPath { request_id, path, line, column, external, from } => {
             let target = EditorReveal { line, column, from }
@@ -1197,4 +1195,19 @@ pub fn Core.on_editor_hunk(mut core: Core, session_id: proto.Id, request_id: u64
         .None => .ChangeDetails { request_id, line: 0, before: [], after: [], truncated: false }
     }
     let _ = core.editor_send(session_id, answer)
+}
+
+priv fn Core.request_diagnostics(mut core: Core, session_id: proto.Id, request_id: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let command = core.config.strs_at("editor.diagnostics_command")
+    let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(_) => return }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return }
+    if command.is_empty() || !core.jobs.submit(Job.EditorDiagnostics { session_id, request_id, root: w.path.clone(), path, command }) {
+        let _ = core.editor_send(session_id, .Diagnostics { request_id, command: false, items: [] })
+    }
+}
+
+pub fn Core.on_editor_diagnostics(mut core: Core, session_id: proto.Id, request_id: u64, move items: Option<Vec<editor_wire.WireDiagnostic>>) needs { std.sys.Host, std.os.Libc, Posix } {
+    if !core.editors.contains(session_id) { return }
+    let command = items.is_some()
+    let _ = core.editor_send(session_id, .Diagnostics { request_id, command, items: items ?? [] })
 }

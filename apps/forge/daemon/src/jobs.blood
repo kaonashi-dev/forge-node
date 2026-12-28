@@ -38,6 +38,7 @@ pub linear enum Job {
     EditorRename { reply: Reply, workspace_id: proto.Id, root: str, from: str, to: str, editors: Vec<(proto.Id, str)> }
     LaneFiles { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
     ResolveWatch { reply: Reply, workspace_id: proto.Id, generation: u64, root: str, directories: Vec<str> }
+    EditorDiagnostics { session_id: proto.Id, request_id: u64, root: str, path: str, command: Vec<str> }
 }
 
 @derive(Eq, Show)
@@ -69,6 +70,7 @@ pub linear enum Done {
     /// From a watcher thread, not a worker: workspace-relative paths, or one empty path for a rescan.
     FilesChanged { client: u64, generation: u64, workspace_id: proto.Id, paths: Vec<str> }
     WatchStarted { reply: Reply, started: Result<(), proto.ProtocolError> }
+    EditorDiagnostics { session_id: proto.Id, request_id: u64, items: Option<Vec<editor_wire.WireDiagnostic>> }
 }
 
 pub linear struct Jobs {
@@ -237,6 +239,7 @@ pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Cloc
             .LaneAnswered { reply, body, workspace_id, changed }
         }
         .ResolveWatch { reply, workspace_id, generation, root, directories } => .WatchResolved { reply, workspace_id, generation, plan: resolve_watch(root, directories), directories }
+        .EditorDiagnostics { session_id, request_id, root, path, command } => .EditorDiagnostics { session_id, request_id, items: run_diagnostics(root, command, path) }
     }
 }
 
@@ -273,7 +276,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .Discard { child } => { let _ = child.kill_and_close() }
         .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
         .EditorOpen { .. } | .EditorSave { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRename { .. } | .LaneFiles { .. } => {}
-        .ResolveWatch { .. } => {}
+        .ResolveWatch { .. } | .EditorDiagnostics { .. } => {}
     }
 }
 
@@ -285,7 +288,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         }
         .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
         .EditorOpened { .. } | .EditorSaved { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRenamed { .. } | .LaneAnswered { .. } => {}
-        .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } => {}
+        .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } | .EditorDiagnostics { .. } => {}
     }
 }
 
