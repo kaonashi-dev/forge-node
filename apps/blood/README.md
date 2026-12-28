@@ -40,7 +40,7 @@ Compared with `apps/ui`:
   to definition is a text search that always lists what it found.
 - **Editor:** no soft wrap, visible whitespace or fold all.
 - **Previews:** no text selection, no AVIF, and pictures in Markdown show as links.
-- **App:** no updater and no move of data from the old layout.
+- **App:** no updater.
 - **Platform:** macOS only.
 
 ## How it differs

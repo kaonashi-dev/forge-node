@@ -332,6 +332,7 @@ pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
             s.notices.retain { n => now < n.at + (if n.error { NOTICE_ERROR_S } else { NOTICE_S }) }
             s.work_ticked()
             s.git_tick()
+            s.storage_tick()
         }
         .Resized(info) => {
             s.win_w = info.w
