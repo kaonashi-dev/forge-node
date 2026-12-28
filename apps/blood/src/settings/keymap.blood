@@ -1,0 +1,320 @@
+namespace forge
+
+/// Everything a key can be set to do. The window's shortcuts, the hints in the views and the macOS
+/// menu bar all read the chord from here.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Palette, GoTo, FindCommand, OpenFile, NewTerminal, NewAgent, NewWorktree, FindInFiles, OpenSettings
+    ToggleSidebar, ShowProjects, ShowFiles, NextView, ShowHistory, ShowPulls, ShowGit, ShowProcesses
+    CloseTab, NextSession, PreviousSession, SwitchNext, SwitchBack
+    /// The session tab at this place, from 0.
+    PickTab(u64)
+    ReopenFile, PreviousFile, NextFile, CloseOtherFiles, CloseFilesToRight, MoveTabUp, MoveTabDown
+    SplitPane, ZoomIn, ZoomOut, ZoomActual
+    GoToDefinition, GoBack, FindNext, FindPrevious, AddNextOccurrence, SelectAllOccurrences, ToggleComment
+    EditorZoomIn, EditorZoomOut, EditorZoomReset
+}
+
+/// Where a chord answers: `Editor` ones only while a file has the centre, and there they come first.
+@derive(Copy, Eq, Show)
+pub enum Place { Global, Sidebar, Sessions, Terminal, Editor }
+
+pub fn Place.label(p: Place) -> str {
+    match p { .Global => "Global", .Sidebar => "Sidebar", .Sessions => "Sessions", .Terminal => "Terminal", .Editor => "Editor" }
+}
+
+pub struct ActionRow {
+    pub action: Action
+    pub place: Place
+    /// The name stored overrides are keyed on in app state; renaming one drops a person's binding.
+    pub id: str
+    pub label: str
+    /// The chords it ships with, apart by a space. Views show the first.
+    pub chords: str
+}
+
+const TAB_ID: str = "focus_session"
+
+/// In the order the Keyboard page lists them.
+pub const ACTIONS: [ActionRow; 52] = [
+    ActionRow { action: .Palette, place: .Global, id: "open_command_palette", label: "Command palette", chords: "mod+k" }
+    ActionRow { action: .GoTo, place: .Global, id: "go_to", label: "Go to…", chords: "mod+shift+o" }
+    ActionRow { action: .FindCommand, place: .Global, id: "find_command", label: "Find command…", chords: "mod+shift+p" }
+    ActionRow { action: .OpenFile, place: .Global, id: "open_file_palette", label: "Open file", chords: "mod+p mod+o" }
+    ActionRow { action: .NewTerminal, place: .Global, id: "new_terminal", label: "New terminal", chords: "mod+t" }
+    ActionRow { action: .NewAgent, place: .Global, id: "new_agent", label: "New agent", chords: "mod+shift+a" }
+    ActionRow { action: .NewWorktree, place: .Global, id: "new_worktree", label: "New worktree", chords: "mod+shift+n" }
+    ActionRow { action: .FindInFiles, place: .Global, id: "find_in_project", label: "Find in files", chords: "mod+shift+f" }
+    ActionRow { action: .OpenSettings, place: .Global, id: "open_settings", label: "Settings", chords: "mod+comma" }
+    // The editor takes ⌘/ to comment a line while it has the keyboard.
+    ActionRow { action: .ToggleSidebar, place: .Sidebar, id: "toggle_sidebar", label: "Toggle sidebar", chords: "mod+b mod+/" }
+    ActionRow { action: .ShowProjects, place: .Sidebar, id: "toggle_projects", label: "Projects", chords: "mod+1" }
+    ActionRow { action: .ShowFiles, place: .Sidebar, id: "toggle_files", label: "Files", chords: "mod+2" }
+    ActionRow { action: .NextView, place: .Sidebar, id: "cycle_sidebar_views", label: "Next sidebar view", chords: "mod+3" }
+    ActionRow { action: .ShowHistory, place: .Sidebar, id: "toggle_history", label: "History", chords: "mod+shift+e" }
+    ActionRow { action: .ShowPulls, place: .Sidebar, id: "toggle_pull_requests", label: "Pull requests", chords: "mod+shift+r" }
+    ActionRow { action: .ShowGit, place: .Sidebar, id: "toggle_git", label: "Git", chords: "mod+shift+g" }
+    ActionRow { action: .ShowProcesses, place: .Sidebar, id: "toggle_processes", label: "Processes", chords: "" }
+    ActionRow { action: .CloseTab, place: .Sessions, id: "close_session", label: "Close session", chords: "mod+w" }
+    ActionRow { action: .NextSession, place: .Sessions, id: "next_session", label: "Next session", chords: "mod+shift+]" }
+    ActionRow { action: .PreviousSession, place: .Sessions, id: "previous_session", label: "Previous session", chords: "mod+shift+[" }
+    ActionRow { action: .SwitchNext, place: .Sessions, id: "switch_tab_next", label: "Switch tab, by last use", chords: "ctrl+tab" }
+    ActionRow { action: .SwitchBack, place: .Sessions, id: "switch_tab_previous", label: "Switch tab back, by last use", chords: "ctrl+shift+tab" }
+    ActionRow { action: .ReopenFile, place: .Sessions, id: "reopen_closed_tab", label: "Reopen closed file", chords: "mod+shift+t" }
+    ActionRow { action: .PreviousFile, place: .Sessions, id: "previous_code_view", label: "Previous file", chords: "mod+alt+left" }
+    ActionRow { action: .NextFile, place: .Sessions, id: "next_code_view", label: "Next file", chords: "mod+alt+right" }
+    ActionRow { action: .CloseOtherFiles, place: .Global, id: "close_other_views", label: "Close other files", chords: "mod+shift+w" }
+    ActionRow { action: .CloseFilesToRight, place: .Global, id: "close_views_to_right", label: "Close files to the right", chords: "mod+alt+w" }
+    ActionRow { action: .MoveTabUp, place: .Sessions, id: "move_tab_left", label: "Move session up", chords: "mod+alt+shift+left" }
+    ActionRow { action: .MoveTabDown, place: .Sessions, id: "move_tab_right", label: "Move session down", chords: "mod+alt+shift+right" }
+    ActionRow { action: .PickTab(0), place: .Sessions, id: TAB_ID, label: "Session tab 1", chords: "alt+1" }
+    ActionRow { action: .PickTab(1), place: .Sessions, id: TAB_ID, label: "Session tab 2", chords: "alt+2" }
+    ActionRow { action: .PickTab(2), place: .Sessions, id: TAB_ID, label: "Session tab 3", chords: "alt+3" }
+    ActionRow { action: .PickTab(3), place: .Sessions, id: TAB_ID, label: "Session tab 4", chords: "alt+4" }
+    ActionRow { action: .PickTab(4), place: .Sessions, id: TAB_ID, label: "Session tab 5", chords: "alt+5" }
+    ActionRow { action: .PickTab(5), place: .Sessions, id: TAB_ID, label: "Session tab 6", chords: "alt+6" }
+    ActionRow { action: .PickTab(6), place: .Sessions, id: TAB_ID, label: "Session tab 7", chords: "alt+7" }
+    ActionRow { action: .PickTab(7), place: .Sessions, id: TAB_ID, label: "Session tab 8", chords: "alt+8" }
+    ActionRow { action: .PickTab(8), place: .Sessions, id: TAB_ID, label: "Session tab 9", chords: "alt+9" }
+    ActionRow { action: .SplitPane, place: .Terminal, id: "split_pane", label: "Split pane", chords: "mod+d" }
+    // On a US keyboard + is ⇧=, which macOS names by its unshifted key.
+    ActionRow { action: .ZoomIn, place: .Terminal, id: "terminal_zoom_in", label: "Zoom in", chords: "mod+= mod+shift+= mod+plus" }
+    ActionRow { action: .ZoomOut, place: .Terminal, id: "terminal_zoom_out", label: "Zoom out", chords: "mod+-" }
+    ActionRow { action: .ZoomActual, place: .Terminal, id: "terminal_zoom_reset", label: "Actual size", chords: "mod+0" }
+    ActionRow { action: .GoToDefinition, place: .Editor, id: "go_to_definition", label: "Go to definition", chords: "mod+b" }
+    ActionRow { action: .GoBack, place: .Editor, id: "go_back", label: "Go back", chords: "ctrl+-" }
+    ActionRow { action: .FindNext, place: .Editor, id: "editor_find_next", label: "Find next", chords: "mod+g" }
+    ActionRow { action: .FindPrevious, place: .Editor, id: "editor_find_previous", label: "Find previous", chords: "mod+shift+g" }
+    ActionRow { action: .AddNextOccurrence, place: .Editor, id: "editor_add_next_occurrence", label: "Add next occurrence", chords: "mod+d" }
+    ActionRow { action: .SelectAllOccurrences, place: .Editor, id: "editor_select_all_occurrences", label: "Select all occurrences", chords: "mod+shift+l" }
+    ActionRow { action: .ToggleComment, place: .Editor, id: "editor_toggle_comment", label: "Toggle comment", chords: "mod+/" }
+    ActionRow { action: .EditorZoomIn, place: .Editor, id: "editor_zoom_in", label: "Editor: bigger text", chords: "mod+= mod+shift+= mod+plus" }
+    ActionRow { action: .EditorZoomOut, place: .Editor, id: "editor_zoom_out", label: "Editor: smaller text", chords: "mod+-" }
+    ActionRow { action: .EditorZoomReset, place: .Editor, id: "editor_zoom_reset", label: "Editor: default text size", chords: "mod+0" }
+]
+
+/// One row of `ui.keymap`. No chord means the action answers to nothing.
+@derive(std.Json)
+pub struct StoredKey {
+    pub action: str
+    pub context: str = ""
+    pub chord: Option<str> = .None
+    pub argument: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct Bind {
+    /// Of `ACTIONS`.
+    pub ix: u64
+    pub chord: Chord
+}
+
+/// Actions that answer to one chord; only the first can.
+pub struct Clash {
+    pub chord: Chord
+    pub rows: Vec<u64>
+}
+
+/// The chords in force: the shipped ones under a person's own.
+pub struct Keymap {
+    /// The person's own come first, so they win over a shipped one with the same keys.
+    pub binds: Vec<Bind> = []
+    pub clashes: Vec<Clash> = []
+    /// What each of `ACTIONS` shows, or "".
+    priv labels: Vec<str> = []
+    /// Everything stored, with the rows only the other client understands.
+    priv stored: Vec<StoredKey> = []
+}
+
+priv fn row_of(action: Action) -> u64 {
+    for i in 0..ACTIONS.len { if ACTIONS[i].action == action { return i } }
+    0
+}
+
+pub fn Action.id(a: Action) -> str { ACTIONS[row_of(a)].id.clone() }
+
+/// The action with a stored name; the numbered session tabs share theirs, so they have none here.
+pub fn action_named(id: str) -> Option<Action> {
+    for i in 0..ACTIONS.len { if ACTIONS[i].id == id && id != TAB_ID { return .Some(ACTIONS[i].action) } }
+    .None
+}
+
+priv fn StoredKey.row(k: StoredKey) -> Option<u64> {
+    for i in 0..ACTIONS.len {
+        if ACTIONS[i].id != k.action { continue }
+        if ACTIONS[i].action is .PickTab(n) { if k.argument == .Some(n + 1) { return .Some(i) } } else { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether both can be meant by one press: `Editor` chords outrank the window's instead.
+priv fn share_a_place(a: u64, b: u64) -> bool { (ACTIONS[a].place == .Editor) == (ACTIONS[b].place == .Editor) }
+
+/// Reads `ui.keymap`; a row neither client could have written is dropped.
+pub fn Keymap.read(json: str) -> Keymap {
+    let k = Keymap { stored: (try std.json.decode<Vec<StoredKey>>(json)).ok() ?? [] }
+    k.stored.retain { x => if x.chord is .Some(c) { Chord.parse(c) is .Some(_) } else { true } }
+    k.resolve()
+    k
+}
+
+pub fn Keymap.json(k: Keymap) -> str { std.json.encode(k.stored) }
+
+priv fn Keymap.resolve(mut k: Keymap) {
+    k.binds.clear()
+    k.clashes.clear()
+    k.labels.clear()
+    for x in k.stored {
+        let .Some(ix) = x.row() else { continue }
+        if x.chord is .Some(text) && Chord.parse(text) is .Some(chord) { k.binds.push(Bind { ix, chord }) }
+    }
+    for ix in 0..ACTIONS.len {
+        if k.is_changed(ix) { continue }
+        for word in ACTIONS[ix].chords.split(" ") { if Chord.parse(word) is .Some(chord) { k.binds.push(Bind { ix, chord }) } }
+    }
+    for ix in 0..ACTIONS.len {
+        k.labels.push(match k.chord_at(ix) { .Some(c) => c.label(), .None => "" })
+    }
+    for i in 0..k.binds.len() {
+        let b = k.binds[i]
+        let rows: Vec<u64> = [b.ix]
+        for j in 0..k.binds.len() {
+            if k.binds[j].chord != b.chord || !share_a_place(k.binds[j].ix, b.ix) || rows.contains(k.binds[j].ix) { continue }
+            if j < i { rows.clear(); break }
+            rows.push(k.binds[j].ix)
+        }
+        if rows.len() > 1 { k.clashes.push(Clash { chord: b.chord, rows: move rows }) }
+    }
+}
+
+/// Whether a person changed the action's chord.
+pub fn Keymap.is_changed(k: Keymap, ix: u64) -> bool {
+    for x in k.stored { if x.row() == .Some(ix) { return true } }
+    false
+}
+
+priv fn Keymap.chord_at(k: Keymap, ix: u64) -> Option<Chord> {
+    for b in k.binds { if b.ix == ix { return .Some(b.chord) } }
+    .None
+}
+
+pub fn Keymap.chord(k: Keymap, action: Action) -> Option<Chord> { k.chord_at(row_of(action)) }
+
+pub fn Keymap.label_at(k: Keymap, ix: u64) -> str { k.labels[ix].clone() }
+
+/// The chord as a view shows it, or "" when the action has none.
+pub fn Keymap.label(k: Keymap, action: Action) -> str { k.label_at(row_of(action)) }
+
+/// The action the window does for a chord, wherever the keyboard is.
+pub fn Keymap.window_action(k: Keymap, chord: Chord) -> Option<Action> {
+    for b in k.binds { if b.chord == chord && ACTIONS[b.ix].place != .Editor { return .Some(ACTIONS[b.ix].action) } }
+    .None
+}
+
+/// The action an editor does for a chord while it has the keyboard.
+pub fn Keymap.editor_action(k: Keymap, chord: Chord) -> Option<Action> {
+    for b in k.binds { if b.chord == chord && ACTIONS[b.ix].place == .Editor { return .Some(ACTIONS[b.ix].action) } }
+    .None
+}
+
+/// Gives the action a chord, or none at all.
+pub fn Keymap.set(mut k: Keymap, ix: u64, chord: Option<Chord>) {
+    k.stored.retain { x => x.row() != .Some(ix) }
+    k.stored.push(StoredKey {
+        action: ACTIONS[ix].id.clone(), context: ACTIONS[ix].place.label()
+        chord: match chord { .Some(c) => .Some(c.text()), .None => .None }
+        argument: if ACTIONS[ix].action is .PickTab(n) { .Some(n + 1) } else { .None }
+    })
+    k.resolve()
+}
+
+pub fn Keymap.reset(mut k: Keymap, ix: u64) {
+    k.stored.retain { x => x.row() != .Some(ix) }
+    k.resolve()
+}
+
+/// The shipped chord as a view shows it.
+pub fn shipped_label(ix: u64) -> str {
+    let words = ACTIONS[ix].chords.split(" ")
+    match Chord.parse(words[0]) { .Some(c) => c.label(), .None => "" }
+}
+
+// ---- What an action does
+
+/// Whether the action has something to act on now.
+pub fn App.can(s: App, action: Action) -> bool {
+    match action {
+        .NewTerminal => !s.workspace.is_none()
+        .CloseOtherFiles | .CloseFilesToRight => s.shown_editor() is .Some(_)
+        .ZoomIn => s.shows_terminal() && s.term.zoom < ZOOM_MAX
+        .ZoomOut => s.shows_terminal() && s.term.zoom > ZOOM_MIN
+        .ZoomActual => s.shows_terminal() && s.term.zoom != ZOOM_ONE
+        .EditorZoomIn => s.center == .File && s.can_zoom_editor(.Some(true))
+        .EditorZoomOut => s.center == .File && s.can_zoom_editor(.Some(false))
+        .EditorZoomReset => s.center == .File && s.can_zoom_editor(.None)
+        .GoToDefinition | .GoBack | .AddNextOccurrence | .SelectAllOccurrences | .ToggleComment => s.shown_editor() is .Some(_)
+        _ => true
+    }
+}
+
+pub fn App.act_msg(s: App, action: Action) -> Msg {
+    match action {
+        .Palette => .Dialog(.Palette)
+        .GoTo => .Find("@")
+        .FindCommand => .Find(">")
+        .OpenFile => .Find("/")
+        .NewTerminal => .NewShell(s.workspace)
+        .NewAgent => s.default_launch()
+        .NewWorktree => .Dialog(.NewWorktree)
+        .FindInFiles => .Files(.Search(.Show))
+        .OpenSettings => .Ask(.Settings(.Open(s.settings.page)))
+        .ToggleSidebar => .ToggleSidebar
+        .ShowProjects => .Show(.Projects)
+        .ShowFiles => .Show(.Files)
+        .NextView => .NextView
+        .ShowHistory => .Show(.History)
+        .ShowPulls => .Show(.Pulls)
+        .ShowGit => .Show(.Git)
+        .ShowProcesses => .Show(.Processes)
+        .CloseTab => .CloseTab
+        .NextSession => .CycleTab(true)
+        .PreviousSession => .CycleTab(false)
+        .SwitchNext => .Sessions(.Step(true))
+        .SwitchBack => .Sessions(.Step(false))
+        .PickTab(n) => .PickTab(n)
+        .ReopenFile => .Files(.Reopen)
+        .PreviousFile => .Files(.StepFile(false))
+        .NextFile => .Files(.StepFile(true))
+        .CloseOtherFiles => .Files(.CloseBeside(false))
+        .CloseFilesToRight => .Files(.CloseBeside(true))
+        .MoveTabUp => .Sessions(.Move(s.session, false))
+        .MoveTabDown => .Sessions(.Move(s.session, true))
+        .SplitPane => .SplitPane
+        .ZoomIn => .Term(.Zoom(.In))
+        .ZoomOut => .Term(.Zoom(.Out))
+        .ZoomActual => .Term(.Zoom(.Actual))
+        .GoToDefinition => .Files(.Chord(.Definition))
+        .GoBack => .Files(.Chord(.Back))
+        .FindNext => .Files(.FindStep(true))
+        .FindPrevious => .Files(.FindStep(false))
+        .AddNextOccurrence => .Files(.Chord(.NextOccurrence))
+        .SelectAllOccurrences => .Files(.Chord(.AllOccurrences))
+        .ToggleComment => .Files(.Chord(.Comment))
+        .EditorZoomIn => .Files(.Zoom(.Some(true)))
+        .EditorZoomOut => .Files(.Zoom(.Some(false)))
+        .EditorZoomReset => .Files(.Zoom(.None))
+    }
+}
+
+/// Declares the chords that answer here. None do while the Keyboard page listens for one.
+priv fn App.keys_of(s: App, mut v: ui.View<Msg>, wants: (Place) -> bool) {
+    if s.settings.listening is .Some(_) { return }
+    for b in s.prefs.keys.binds {
+        let action = ACTIONS[b.ix].action
+        if wants(ACTIONS[b.ix].place) && s.can(action) { v.key(b.chord.key, b.chord.mods, s.act_msg(action)) }
+    }
+}
+
+pub fn App.window_keys(s: App, mut v: ui.View<Msg>) { s.keys_of(mut v, { place => place != .Editor }) }
+
+pub fn App.editor_keys(s: App, mut v: ui.View<Msg>) { s.keys_of(mut v, { place => place == .Editor }) }

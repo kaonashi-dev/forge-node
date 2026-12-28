@@ -1,0 +1,84 @@
+namespace forge
+
+priv fn spec_at(stage: SpecStage) -> SpecRun {
+    SpecRun { id: S_RUN, workspace: S_HERE, name: "Loader cache", stage, round: 2, options: SpecOptions { place: .Worktree { branch: "spec/cache-1", base: "abc" }, delivery: .DraftPr } }
+}
+
+test "only the gate that settles the options sends them" {
+    let r = spec_at(.PlanGate)
+    let f = GateForm.of(r)
+    f.options.rounds = 5
+    f.save_gate = true
+    f.branch = "  "
+    let .Ok(ask) = r.decide(f, .Approve, "", 9) else { assert false; return }
+    assert ask.gate == .Plan && ask.decision is .Approve(yes) && yes.save_gate && yes.next is .None
+    assert ask.decision is .Approve(yes) && yes.options is .Some(o) && o.rounds == 5 && o.place == Placement.Worktree { branch: "spec/cache-1", base: "abc" }
+    let first = spec_at(.SpecGate)
+    let .Ok(plain) = first.decide(GateForm.of(first), .Approve, "", 9) else { assert false; return }
+    assert plain.decision is .Approve(yes) && yes.options is .None && !yes.save_gate
+    first.route = .Short
+    assert first.sets_options()
+    first.draft = .Some(.Spec)
+    assert !first.sets_options()
+}
+
+test "a decision that needs words waits for them" {
+    let r = spec_at(.ResultGate)
+    let f = GateForm.of(r)
+    assert r.decide(f, .Reject, "  ", 9) is .Err(_)
+    assert spec_at(.SpecGate).decide(f, .Changes, "", 9) is .Err(_)
+    f.next = .AnotherRound
+    assert r.decide(f, .Approve, "", 9) is .Err(_)
+    f.manual = ["AC-3"]
+    let .Ok(ask) = r.decide(f, .Approve, " fix AC-2 ", 9) else { assert false; return }
+    assert ask.decision is .Approve(yes) && yes.manual == ["AC-3"] && yes.next is .Some(.AnotherRound(text)) && text == "fix AC-2"
+    assert r.decide(f, .Approve, "x".repeat(REASON_MOST + 1), 9) is .Err(why) && why.contains("4097")
+}
+
+test "a run is stopped outside a gate by the result gate's name, and never after its end" {
+    let r = spec_at(.Executing)
+    let f = GateForm.of(r)
+    let .Ok(ask) = r.decide(f, .Reject, "wrong idea", 9) else { assert false; return }
+    assert ask.gate == .Result && ask.decision is .Reject(why) && why == "wrong idea"
+    assert r.decide(f, .Approve, "", 9) is .Err(_)
+    assert spec_at(.Done).decide(f, .Reject, "late", 9) is .Err(_)
+}
+
+test "what can follow the result is only what the run allows" {
+    let r = spec_at(.ResultGate)
+    assert r.next_choices() == [.Finish, .OpenDraftPr, .AnotherRound, .DiscardWorktree]
+    r.options.delivery = .Commit
+    r.options.place = .Checkout
+    r.round = r.options.rounds
+    assert r.next_choices() == [.Finish]
+}
+
+test "a round's text holds whole findings and says how many it left out" {
+    let long = a_finding(.P0, "x".repeat(5000))
+    let (text, left) = round_text([move long, a_finding(.P1, "two\nlines")])
+    assert left == 1 && text.contains("- [P1] src/a.rs:7 — Title\n  two\n  lines") && text.contains("1 more of Forge Review's findings") && text.len() <= REASON_MOST
+    assert round_text([a_finding(.P0, "x".repeat(5000))]) == ("", 1)
+}
+
+priv fn a_finding(severity: Severity, body: str) -> Finding { Finding { id: 1, severity, path: "src/a.rs", line: .Some(7), title: "Title", body: body.clone() } }
+
+test "a source is told apart by its shape" {
+    assert source_of(" #12 ", "/r") is .Ok(.Issue(x)) && x == "#12"
+    assert source_of("https://github.com/a/b/issues/7#c", "/r") is .Ok(.Issue(_))
+    assert source_of("https://claude.ai/x", "/r") is .Ok(.Artifact(_)) && source_of("https://me@www.claude.site:443/x", "/r") is .Ok(.Artifact(_))
+    assert source_of("https://notclaude.ai/x", "/r") is .Ok(.Link(_)) && source_of("https://claude.ai.evil.dev/x", "/r") is .Ok(.Link(_))
+    assert source_of("docs/a.md", "/r") is .Ok(.File(path)) && path == "/r/docs/a.md"
+    assert source_of("./a.txt", "/r") is .Ok(.File(path)) && path == "/r/a.txt"
+    assert source_of("~/a.md", "/r") is .Err(why) && why.contains("~")
+    assert source_of("Make it fast", "/r") is .Ok(.Inline(_)) && source_of("  ", "/r") is .Err(_)
+    assert source_of("x ".repeat(30_000), "/r") is .Err(why) && why.contains("56 KiB")
+}
+
+test "a run is named after what it starts from" {
+    assert SpecSource.File("/r/docs/loader.cache.md").name() == "loader.cache" && SpecSource.Issue("https://github.com/a/b/issues/7#c").name() == "issue 7" && SpecSource.Issue("#12").name() == "issue 12"
+    assert SpecSource.Inline("Make the\nledger loader fast after a restart").name() == "Make the ledger loader fast after"
+    assert SpecSource.Link("https://a.dev/specs/cache/?q=1").name() == "cache" && SpecSource.Link("https://a.dev").name() == "spec"
+    let branch = default_branch("Caché & ledger  loader!", 0x12abcdef)
+    assert branch == "spec/cach-ledger-loader-abcdef"
+    assert default_branch("???", 0x12abcdef) == "spec/run-abcdef"
+}

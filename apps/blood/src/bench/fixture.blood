@@ -1,0 +1,144 @@
+namespace forge
+
+const HISTORY_LINES: u64 = 1000
+
+/// Loads a recorded snapshot in place of a daemon; `scripts/fixture.ts` writes the file.
+pub fn App.load_fixture(mut s: App, bytes: Vec<u8>) fails { msgpack.Error } {
+    let d = msgpack.Doc.new()
+    msgpack.Doc.decode_into(bytes, mut d, msgpack.Options.standard())?
+    s.link = .Fixture
+    if d.get(d.root(), "Snapshot") is .Some(body) { s.on_reply(.Snapshot, d, "Snapshot", body) }
+    s.outbox.clear()
+}
+
+priv struct Row { w: msgpack.Writer, cols: u64, at: u64 = 0 }
+
+priv fn Row.cell(mut r: Row, text: str, fg: u32, bg: u32, flags: u32) {
+    if r.at >= r.cols { return }
+    r.w.write_array_len(4)
+    let _: Result<(), msgpack.Error> = try r.w.write_str(text)
+    r.w.write_uint32(fg)
+    r.w.write_uint32(bg)
+    r.w.write_uint32(flags)
+    r.at += 1
+}
+
+priv fn field(mut w: msgpack.Writer, key: str) { let _: Result<(), msgpack.Error> = try w.write_str(key) }
+
+/// The mix the bench scrolls: CJK, combining marks, emoji and ASCII in six colours.
+const CYCLE: [str; 9] = ["漢", "字", "e\u{301}", "😀", "か", "a", "b", " ", "x\u{301}"]
+
+priv fn rich_row(mut r: Row, n: u64) {
+    let k = n
+    while r.at + 2 < r.cols {
+        let ix = k % 9
+        let fg = 2 + (k % 6).to_u32()
+        let wide = ix == 0 || ix == 1 || ix == 3 || ix == 4
+        r.cell(CYCLE[ix].clone(), fg, 0, if wide { WIDE } else { 0 })
+        if wide { r.cell("", fg, 0, WIDE_SPACER) }
+        k += 1
+    }
+}
+
+priv fn log_row(mut r: Row, n: u64) {
+    let head = "${n + 100000} "
+    for i in 0..head.len() { r.cell(std.text.from_scalar(head.byte(i).to_u32()), 9, 0, 0) }
+    let level = "INFO  "
+    for i in 0..level.len() { r.cell(std.text.from_scalar(level.byte(i).to_u32()), 2 + (n % 6).to_u32(), 0, 0) }
+    let rest = "forge::daemon::registry  session=${n * 7919 % 65535} delta seq=${n * 3} rows=${n % 50} bytes=${n * 131 % 9000}  ["
+    for i in 0..rest.len() { r.cell(std.text.from_scalar(rest.byte(i).to_u32()), 0, 0, 0) }
+    for _ in 0..n % 40 { r.cell("#", 0, 0, 0) }
+    r.cell("]", 0, 0, 0)
+}
+
+@derive(Copy, Eq)
+pub enum FeedKind { Rich, Log }
+
+priv fn write_row(move w: msgpack.Writer, cols: u64, n: u64, kind: FeedKind) -> msgpack.Writer {
+    w.write_map_len(2)
+    field(mut w, "cells")
+    w.write_array_len(cols.to_u32())
+    let r = Row { w: move w, cols }
+    match kind { .Rich => rich_row(mut r, n), .Log => log_row(mut r, n) }
+    while r.at < cols { r.cell(" ", 0, 0, 0) }
+    let Row { w: out, .. } = move r
+    field(mut out, "wrapped")
+    out.write_bool(false)
+    out
+}
+
+priv fn write_cursor(mut w: msgpack.Writer, line: u64, col: u64) {
+    field(mut w, "cursor")
+    w.write_map_len(4)
+    field(mut w, "line")
+    w.write_uint64(line)
+    field(mut w, "col")
+    w.write_uint64(col)
+    field(mut w, "shape")
+    field(mut w, "Block")
+    field(mut w, "visible")
+    w.write_bool(true)
+}
+
+/// A `TerminalSnapshot` as the daemon would send it.
+pub fn fixture_snapshot(cols: u64, rows: u64, seed: u64, kind: FeedKind) -> Vec<u8> {
+    let w = msgpack.Writer.with_capacity(cols * rows * 8)
+    w.write_map_len(6)
+    field(mut w, "seq")
+    w.write_uint64(1)
+    field(mut w, "size")
+    w.write_map_len(2)
+    field(mut w, "cols")
+    w.write_uint64(cols)
+    field(mut w, "rows")
+    w.write_uint64(rows)
+    field(mut w, "visible")
+    w.write_array_len(rows.to_u32())
+    for n in 0..rows { w = write_row(move w, cols, seed + n, kind) }
+    field(mut w, "scrollback_len")
+    w.write_uint64(HISTORY_LINES)
+    field(mut w, "scrollback_generation")
+    w.write_uint64(1)
+    write_cursor(mut w, rows - 1, 7)
+    w.finish()
+}
+
+/// The next `TerminalDelta`, with new text on every line from `first` down to `rows`.
+pub fn fixture_delta(cols: u64, first: u64, rows: u64, seq: u64, kind: FeedKind) -> Vec<u8> {
+    let w = msgpack.Writer.with_capacity(cols * rows * 8)
+    w.write_map_len(5)
+    field(mut w, "seq")
+    w.write_uint64(seq)
+    field(mut w, "rows")
+    w.write_array_len((rows - first).to_u32())
+    for line in first..rows {
+        w.write_array_len(2)
+        w.write_uint64(line)
+        w = write_row(move w, cols, 1000 + seq * rows + line, kind)
+    }
+    field(mut w, "scrollback_len")
+    w.write_uint64(HISTORY_LINES + seq)
+    field(mut w, "scrollback_generation")
+    w.write_uint64(1)
+    write_cursor(mut w, rows - 1, 7)
+    w.finish()
+}
+
+/// Answers the attach a fixture has no daemon for.
+pub fn App.fixture_attach(mut s: App, kind: FeedKind) {
+    if s.term.id.is_none() || s.term.ready { return }
+    let bytes = fixture_snapshot(s.term.cols, s.term.rows, s.term.id.lo % 512 * 40, kind)
+    let read: Result<(), msgpack.Error> = try s.term.grid.load(bytes)
+    s.term.ready = read is .Ok(_)
+    s.outbox.clear()
+}
+
+pub fn Grid.load(mut g: Grid, raw: [u8]) fails { msgpack.Error } {
+    let r = msgpack.Reader.with_options(raw, msgpack.Options.standard())?
+    g.read_snapshot(mut r)?
+}
+
+pub fn Grid.step(mut g: Grid, raw: [u8]) -> Applied fails { msgpack.Error } {
+    let r = msgpack.Reader.with_options(raw, msgpack.Options.standard())?
+    g.read_delta(mut r)?
+}

@@ -1,0 +1,146 @@
+namespace forge
+
+/// A half-open byte range; empty when `from == to`.
+@derive(Copy, Eq, Show)
+pub struct Bytes { pub from: u64 = 0, pub to: u64 = 0 }
+
+/// A longer line gets no word marks.
+const WORDS_MAX_LINE: u64 = 1000
+/// Past this many cells of the alignment table everything between the common ends is one change.
+const WORDS_MAX_CELLS: u64 = 40000
+
+@derive(Copy, Eq)
+priv enum WordKind { Word, Space, Other }
+
+priv fn word_kind(c: u32) -> WordKind {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { return .Word }
+    if c == ' ' || c == 0xA0 || c == 0x3000 { return .Space }
+    if c >= 0xC0 && c <= 0x2FF && c != 0xD7 && c != 0xF7 { return .Word }
+    if c >= 0x1E00 && c <= 0x1EFF { return .Word }
+    .Other
+}
+
+/// A run of word characters, a run of spaces, or any other single character.
+priv fn word_tokens(text: str, line: Bytes) -> Vec<Bytes> {
+    let out: Vec<Bytes> = []
+    let last: WordKind = .Other
+    let at = line.from
+    while at < line.to {
+        let c = std.text.decode_char(text, at)
+        let kind = word_kind(c.c)
+        let end = at + c.len
+        if kind != .Other && kind == last && out.len() > 0 {
+            let n = out.len() - 1
+            out[n].to = end
+        } else {
+            out.push(Bytes { from: at, to: end })
+        }
+        last = kind
+        at = end
+    }
+    out
+}
+
+priv fn same_bytes(text: str, a: Bytes, b: Bytes) -> bool {
+    if a.to - a.from != b.to - b.from { return false }
+    for i in 0..a.to - a.from { if text.byte(a.from + i) != text.byte(b.from + i) { return false } }
+    true
+}
+
+/// What differs between two lines of `text`: on each side one range, from its first changed word to
+/// its last, and empty on a side that lost or gained nothing.
+pub fn changed_words(text: str, old: Bytes, new: Bytes) -> (Bytes, Bytes) {
+    if old.to - old.from > WORDS_MAX_LINE || new.to - new.from > WORDS_MAX_LINE { return (Bytes {}, Bytes {}) }
+    let a = word_tokens(text, old)
+    let b = word_tokens(text, new)
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && same_bytes(text, a[head], b[head]) { head += 1 }
+    let a_end = a.len()
+    let b_end = b.len()
+    while a_end > head && b_end > head && same_bytes(text, a[a_end - 1], b[b_end - 1]) { a_end -= 1; b_end -= 1 }
+    let n = a_end - head
+    let m = b_end - head
+    if n * m > WORDS_MAX_CELLS || n == 0 || m == 0 {
+        return (span_of(a, head, a_end), span_of(b, head, b_end))
+    }
+    // `kept[i * w + j]` is the most words the tails from `i` and `j` can keep in common.
+    let w = m + 1
+    let kept: Vec<u16> = Vec.filled((n + 1) * w, 0)
+    for i in 0..n {
+        let i = n - 1 - i
+        for j in 0..m {
+            let j = m - 1 - j
+            kept[i * w + j] = if same_bytes(text, a[head + i], b[head + j]) { kept[(i + 1) * w + j + 1] + 1 } else { std.num.max(kept[(i + 1) * w + j], kept[i * w + j + 1]) }
+        }
+    }
+    let lost = Bytes {}
+    let gained = Bytes {}
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < n || j < m {
+        if i < n && j < m && same_bytes(text, a[head + i], b[head + j]) { i += 1; j += 1; continue }
+        if j == m || (i < n && kept[(i + 1) * w + j] >= kept[i * w + j + 1]) {
+            lost.cover(a[head + i])
+            i += 1
+        } else {
+            gained.cover(b[head + j])
+            j += 1
+        }
+    }
+    (lost, gained)
+}
+
+priv fn Bytes.cover(mut r: Bytes, x: Bytes) {
+    if r.from == r.to { r.from = x.from }
+    r.to = x.to
+}
+
+priv fn span_of(tokens: Vec<Bytes>, from: u64, to: u64) -> Bytes {
+    if from == to { return Bytes {} }
+    Bytes { from: tokens[from].from, to: tokens[to - 1].to }
+}
+
+/// How alike two lines are, 0 to 1, without their spaces: the share of the longer one that their
+/// common start and end cover.
+priv fn likeness(a: Vec<u8>, b: Vec<u8>) -> f32 {
+    let most = std.num.max(a.len(), b.len())
+    let least = std.num.min(a.len(), b.len())
+    if most == 0 { return 1.0 }
+    let head: u64 = 0
+    while head < least && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < least - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    (head + tail).to_f32() / most.to_f32()
+}
+
+priv fn without_spaces(text: str, line: Bytes) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for at in line.from..std.num.min(line.to, line.from + WORDS_MAX_LINE) {
+        if text.byte(at) != ' ' { out.push(text.byte(at)) }
+    }
+    out
+}
+
+/// More line comparisons than this and lines pair in order.
+const PAIR_MAX_CHECKS: u64 = 4096
+/// How much more alike, a pair, a shifted pairing must be to win over pairing in order.
+const PAIR_MIN_GAIN: f32 = 0.5
+
+/// How many lines of the longer side come before the ones that pair with the shorter side's.
+pub fn pair_shift(text: str, removed: Vec<Bytes>, added: Vec<Bytes>) -> u64 {
+    let pairs = std.num.min(removed.len(), added.len())
+    let surplus = std.num.max(removed.len(), added.len()) - pairs
+    if pairs == 0 || surplus == 0 || pairs * (surplus + 1) > PAIR_MAX_CHECKS { return 0 }
+    let gone = [without_spaces(text, x) for x in removed]
+    let come = [without_spaces(text, x) for x in added]
+    let best: u64 = 0
+    let best_score: f32 = 0.0
+    for shift in 0..surplus + 1 {
+        let score: f32 = 0.0
+        for k in 0..pairs {
+            score += if added.len() > removed.len() { likeness(gone[k], come[k + shift]) } else { likeness(gone[k + shift], come[k]) }
+        }
+        if shift == 0 { best_score = score + pairs.to_f32() * PAIR_MIN_GAIN } else if score > best_score { best = shift; best_score = score }
+    }
+    best
+}

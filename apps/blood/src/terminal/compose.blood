@@ -1,0 +1,31 @@
+namespace forge
+
+// Text an input method is still composing: dead keys, Pinyin, Kana.
+
+/// Where the text goes in a pane: at the cursor, or as far left of it as keeps all of it in view.
+priv fn Term.composing_x(x: Term, wide: f32) -> f32 {
+    let left = TERM_PAD + x.grid.cursor.col.to_f32() * x.cell_w
+    let end = TERM_PAD + x.grid.cols.to_f32() * x.cell_w
+    std.f32.max(TERM_PAD, std.f32.min(left, end - wide))
+}
+
+pub fn App.paint_composing(s: App, mut v: ui.View<Msg>, x: Term) {
+    if x.composing.is_empty() || x.scroll > 0 { return }
+    let t: view Theme = s.theme
+    let font = ui.Font.sized(x.points(), x.faces.regular)
+    let wide = v.measure_text(x.composing, font)
+    let at = ui.Rect.new(x.composing_x(wide), x.grid.cursor.line.to_f32() * x.cell_h, wide, x.cell_h)
+    let _ = v.paint_rect(ui.PaintRect { at, fill: t.surface_hi })
+    let _ = v.paint_text(x.composing, ui.PaintText { at: ui.Rect.new(at.x, at.y, wide + x.cell_w, at.h), color: t.term_fg, font })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, at.y + at.h - 2.0, wide, 1.0), fill: t.term_fg })
+}
+
+/// The cursor's cell in the window, where an input method hangs its candidates; none while the
+/// keyboard is elsewhere. The toolkit turns input methods on for its own text fields only.
+pub fn App.input_method_at(s: App) -> Option<ui.Rect> {
+    if s.center == .File { return s.composing_in_file() }
+    if !s.term.focused || !s.shows_terminal() || s.dialog != .None { return .None }
+    let left = s.win_w - s.centre_w() + if s.split.right { s.pane_w(false) + HANDLE_W } else { 0.0 }
+    let g = s.term.grid
+    .Some(ui.Rect.new(left + TERM_PAD + g.cursor.col.to_f32() * s.term.cell_w, TITLE_H + g.cursor.line.to_f32() * s.term.cell_h, s.term.cell_w, s.term.cell_h))
+}

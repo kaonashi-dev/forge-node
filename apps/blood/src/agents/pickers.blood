@@ -1,0 +1,66 @@
+namespace forge
+
+const TICK: f32 = 14.0
+
+/// Short choices on as many lines as they need, the picked one outlined.
+pub fn choice_chips(mut v: ui.View<Msg>, key: str, labels: Vec<str>, picked: Option<u64>, wide: f32, t: Theme, pick: |u64| -> Msg) {
+    let font = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+    v.col(key, ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+        let from: u64 = 0
+        while from < labels.len() {
+            let end = from
+            let used: f32 = 0.0
+            while end < labels.len() {
+                used += v.measure_text(labels[end], font) + 20.0 + SPACE_2
+                if used > wide && end > from { break }
+                end += 1
+            }
+            v.row_at("line", from, ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                for i in from..end {
+                    let on = picked == .Some(i)
+                    kit_button(mut v, "w$i", labels[i], if on { .Outline } else { .Muted }, .Small, true, t, pick(i))
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                }
+            }
+            from = end
+        }
+    }
+}
+
+/// A control under its name.
+pub fn labelled(mut v: ui.View<Msg>, key: str, label: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+        v.text("n", label, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.muted)))
+        body(mut v)
+    }
+}
+
+pub fn field_note(mut v: ui.View<Msg>, key: str, note: str, t: Theme) { v.text_box(key, note, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+
+/// A labelled box to tick.
+pub fn tick_box(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: .Some(if on { t.accent.solid } else { t.bg }), border_w: if on { 0.0 } else { 1.0 }, border: .Some(t.border_strong) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        v.row("b", ui.Box { w: .Fixed(TICK), h: .Fixed(TICK), align: .Center, justify: .Center, style: st }) { mut v =>
+            if on { glyph(mut v, "g", .Done, 10.0, t.accent.fg) }
+        }
+        if !label.is_empty() { v.text("t", label, v.style(type_style(TEXT_UI, FACE, t.text))) }
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}
+
+/// The open dialog's multi-line field, wrapping at that dialog's width, with the caret at its start.
+pub fn App.dialog_area(s: App, width: f32, rows: u64, text: str) -> TextArea {
+    let a = TextArea.new(s.dialog_w(width) - AREA_PAD * 2.0, rows)
+    a.set(text)
+    a.move_to(0, false)
+    a
+}
+
+pub fn App.draw_dialog_area(s: App, mut v: ui.View<Msg>, key: str, hint: str) {
+    draw_area(mut v, key, s.ask.area, hint, s.ask.area.rows.to_f32() * AREA_LINE_H + AREA_PAD * 2.0, s.theme, { move m => .Ask(.Area(move m)) })
+}
+
+/// What a dialog's content has across.
+pub fn App.dialog_w(s: App, width: f32) -> f32 { std.f32.min(width, s.win_w - 32.0) - 32.0 }

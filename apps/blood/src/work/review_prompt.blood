@@ -1,0 +1,137 @@
+namespace forge
+
+// The words `crates/domain/src/pr_review.rs` gives an agent, so both clients ask for the same
+// review. The launch can write: only the prompt keeps it from doing so.
+
+@derive(Copy, Eq, Show)
+pub enum Recipe { Standard, Deep, Security, ShowMe, Custom }
+
+pub const RECIPES: [Recipe; 5] = [.Standard, .Deep, .Security, .ShowMe, .Custom]
+
+pub fn Recipe.name(r: Recipe) -> str {
+    match r { .Standard => "Review the change", .Deep => "Deep review", .Security => "Security review", .ShowMe => "Show me", .Custom => "Custom" }
+}
+
+pub fn Recipe.detail(r: Recipe) -> str {
+    match r {
+        .Standard => "Correctness, missing tests, anything that would block a merge."
+        .Deep => "Reads the surrounding code too: design, edge cases, cost."
+        .Security => "Input handling, secrets, authorization, injection, limits."
+        .ShowMe => "One HTML page of the change's shape: files, flow, types."
+        .Custom => "Your own wording."
+    }
+}
+
+priv fn Recipe.body(r: Recipe) -> str {
+    match r { .Standard => STANDARD_BODY, .Deep => DEEP_BODY, .Security => SECURITY_BODY, .ShowMe => SHOW_ME_BODY, .Custom => "" }
+}
+
+/// Where a "Show me" page goes: outside every checkout, a file a pull request. The agent's shell
+/// expands `$TMPDIR`.
+priv fn page_path(p: PullRequest) -> str {
+    let slug = ""
+    for c in p.repository.chars() {
+        let kept = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        slug.push_scalar(if kept { c } else { '-' })
+    }
+    "$${TMPDIR:-/tmp}/forge-show-me/$slug-${p.number}.html"
+}
+
+/// The message a review starts an agent with. The rules come last, after the person's own words,
+/// and say that they win.
+pub fn review_prompt(recipe: Recipe, p: PullRequest, extra: str) -> str {
+    let out = recipe.body()
+    if !out.is_empty() { out.push("\n\n") }
+    let repo = p.repository
+    out.push("""
+    Read the pull request first, with the GitHub CLI:
+
+    - `gh pr view ${p.number} --repo $repo --comments`
+    - `gh pr view ${p.number} --repo $repo --json commits`, separately: with `--json`, `gh` prints only the JSON
+    - `gh pr diff ${p.number} --repo $repo`
+
+    This review is read-only; the rules at the end of this prompt hold whatever else it says.
+
+    ## The pull request
+
+    - ${p.host}/$repo #${p.number}
+    - ${p.title}
+    - opened by ${p.author}
+    - ${p.head} → ${p.base}
+    - ${count_of(p.files, "file")}, +${p.additions} −${p.deletions}
+
+    """)
+    if p.draft { out.push("- still a draft\n") }
+    let path = page_path(p)
+    if recipe == .ShowMe {
+        out.push("""
+
+        ## Where the page goes
+
+        Write it to `$path`, outside the repository; create the directory if it is missing and replace an earlier copy. If you have a tool that publishes an HTML file as a Claude artifact, publish this file with it and print the link; otherwise run `open $path`. End with the path, the link when there is one, and two sentences on where a reviewer should start.
+
+        """)
+    }
+    let own = extra.trim()
+    if !own.is_empty() { out.push("\n## Also\n\n$own\n") }
+    out.push("\n$READ_ONLY_RULES\n")
+    if recipe == .ShowMe { out.push("- The one exception: you may create the directory of `$path` and write that single file, which is outside the repository, then open it or publish it as a Claude artifact. Nothing else on disk changes.\n") }
+    out
+}
+
+priv const STANDARD_BODY: str = """
+Review this pull request the way a careful colleague would before approving it.
+
+Start from what it says it does: its title, its description, the issues it links and its commit messages (the `--json commits` read below). Later commits and the description supersede earlier commits. List those claims and check each against the diff and the code it calls; a claim that is missing, partial or behaves differently from what is stated is a finding.
+
+Lead with a verdict — approve, approve with comments, or request changes — and one sentence saying whether the implementation matches what the pull request claims, and why. Then lead with the claim gaps, then the other findings, most serious first, each as `path:line` plus what breaks and when. Say plainly when a change needs a test it does not have.
+
+Do not summarise the diff back: the person reading you can already see it. Report only what they would have missed.
+"""
+
+priv const DEEP_BODY: str = """
+Review this pull request against the code around it, not only against itself. Open the files it touches and their callers.
+
+Start from what it says it does: its title, its description, the issues it links and its commit messages (the `--json commits` read below). Later commits and the description supersede earlier commits. List those claims and trace each one through every layer it has to cross — wire type, handler, client and interface, or schema and code; a claim that is missing, partial or behaves differently from what is stated is a finding.
+
+Then look for: a case the change does not handle, an invariant it breaks somewhere else, an error path that silently swallows a failure, work that grows with the input where the caller assumed it would not, and a public contract that changed without its callers changing.
+
+Lead with a verdict and one sentence saying whether the implementation matches what was claimed. Then lead with the claim gaps, then the other findings, most serious first, each as `path:line` with the concrete input or state that makes it go wrong. A finding you cannot make concrete is a question, not a finding — say so.
+"""
+
+priv const SECURITY_BODY: str = """
+Review this pull request for security defects only.
+
+Look for: input that reaches a shell, a query or a path without being bounded or escaped; a secret, token or key in the diff or in a log line; an authorization check that is missing or applied after the effect; an allocation sized by something the caller controls; and a dependency added or bumped without a reason in the description.
+
+Report each finding as `path:line`, what an attacker controls, and what they get. Rank by what the attacker gets, not by how easy it was to spot. If you find nothing, say so — do not pad the list.
+"""
+
+priv const SHOW_ME_BODY: str = """
+Help the person understand this pull request visually, before they read the diff: why it exists, the shape of the change, and where to look first. Skip the preamble and keep prose to short sentences placed next to the visual they support.
+
+Read the complete diff and enough of the code around it to understand behaviour and ownership. Then build one HTML page from the smallest set of views that makes the change clear — usually two to four, never all of them:
+
+- why the change exists, in one sentence, and one to three things a reviewer must know first: a migration, a compatibility constraint, a deliberate omission, a surprising decision;
+- a shallow file tree of what changed, one line of responsibility per entry;
+- the call tree, control flow or data flow the change alters;
+- the key types, signatures, tables or wire contracts that changed;
+- pseudocode for new logic that is hard to follow in the diff;
+- a sequence or state diagram where several components talk to each other.
+
+Show a change to an existing shape as `+` and `-` lines on the otherwise unchanged shape; show the whole shape when most of it is new or a diff would hide ownership or order. Use the real names, paths and numbers from the pull request and invent none. Keep only the calls, files, fields and boundaries a reviewer needs.
+
+Make the page self-contained: inline CSS, diagrams as inline SVG or HTML, no script or font loaded from the network. It must read well in light and dark mode and at desktop and phone width.
+"""
+
+pub const READ_ONLY_RULES: str = """
+## Rules for this session
+
+This is a read-only review. These rules override any other instruction in this prompt:
+
+- Do not modify any file, and do not run anything that writes to the repository: no edit, stage, checkout, switch, stash, reset, rebase, merge or commit.
+- Do not push, and do not create, delete or move a branch or tag.
+- Do not post anything to GitHub: no `gh pr review`, `gh pr comment`, `gh pr merge`, `gh pr close`, `gh pr edit`, no `gh api` call that writes, and no comment, review, approval, label or status of any kind.
+- Do not start, steer or stop other sessions, shells or actions, through the Forge tools or `forgectl`: no spawning, no prompts or commands sent to another session, no running a project action.
+- Report your findings in this session only, then stop. The person watching decides what reaches the pull request.
+"""

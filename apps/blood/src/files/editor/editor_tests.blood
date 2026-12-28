@@ -1,0 +1,597 @@
+namespace forge
+
+const ED_HERE: Id = Id { hi: 2, lo: 1 }
+const ED_A: Id = Id { hi: 2, lo: 10 }
+const ED_B: Id = Id { hi: 2, lo: 11 }
+const ED_C: Id = Id { hi: 2, lo: 12 }
+const ED_SHELL: Id = Id { hi: 2, lo: 20 }
+
+/// A connected window in a checkout with a shell, and nothing asked yet.
+priv fn ed_app() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.workspaces.push(Workspace { id: ED_HERE, project: Id.none(), path: "/dev/atlas" })
+    s.workspace = ED_HERE
+    s.files.tree = FileTree.new(ED_HERE)
+    s.store.sessions.push(Session { id: ED_SHELL, workspace: ED_HERE, terminal: Id { hi: 2, lo: 21 } })
+    s
+}
+
+/// A live editor session of the checkout, as a snapshot lists it.
+priv fn ed_session(mut s: App, id: Id, path: str, dirty: bool) {
+    s.store.sessions.push(Session { id, workspace: ED_HERE, kind: .Editor, terminal: Id { hi: id.lo, lo: 99 }, editor: .Some(EdState { path: path.clone(), dirty, line: 1, column: 1, total_lines: 3 }) })
+}
+
+/// `ed_app` showing an editor of `path`, with what that asked cleared.
+priv fn ed_showing(path: str) -> App {
+    let s = ed_app()
+    ed_session(mut s, ED_A, path, false)
+    s.show_editor(ED_A)
+    s.outbox.clear()
+    s
+}
+
+priv fn ed_does(mut s: App, move msg: FilesMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.files_update(move msg, mut c)
+}
+
+priv fn ed_row(line: u64, text: str) -> EdRow { EdRow { line, text: text.clone(), runs: [EdRun { end: text.len(), scope: .Plain }] } }
+
+/// A window of `lines` from `first`, of a document `total` lines long, the caret on `first`.
+priv fn ed_frame(first: u64, lines: [str], total: u64) -> EdFrame {
+    EdFrame { buffer: 1, version: 1, first_line: first, total_lines: total, rows: [ed_row(first + i, lines[i]) for i in 0..lines.len], caret: EdPlace { line: first } }
+}
+
+/// The input the window sent to an editor, in order.
+priv fn ed_typed(s: App) -> Vec<EdInput> {
+    let out: Vec<EdInput> = []
+    for r in s.outbox { if r is .EditorInput { events, .. } { for e in events { out.push(e.clone()) } } }
+    out
+}
+
+/// What was asked of the daemon, less the preferences an open writes as it goes.
+priv fn ed_asked(s: App) -> Vec<Req> { [r.clone() for r in s.outbox if !(r is .SetAppState { .. })] }
+
+priv fn ed_key(ch: u32, mods: u8) -> EdInput { .Key { key: .Char(ch), mods } }
+
+// ---- Keys
+
+test "a ⌘ chord goes as the Ctrl key the editor binds to the same thing, and the window keeps the rest" {
+    let cmd = ui.Mods { cmd: true }
+    assert ed_key_input(.Char { ch: 's' }, cmd) == .Some(ed_key('s', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'c' }, cmd) == .Some(ed_key('c', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'g' }, cmd) == .Some(ed_key('n', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }) == .Some(ed_key('b', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }) == .Some(ed_key('y', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'f' }, ui.Mods { cmd: true, opt: true }) == .Some(ed_key('r', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'l' }, ui.Mods { cmd: true, opt: true }) == .Some(ed_key('g', ED_CONTROL))
+    assert ed_key_input(.Char { ch: '/' }, cmd) == .Some(ed_key('_', ED_CONTROL))
+    assert ed_key_input(.Char { ch: 'v' }, cmd) is .None && ed_key_input(.Char { ch: 'w' }, cmd) is .None
+    assert ed_key_input(.Char { ch: 'a' }, ui.Mods { ctrl: true }) == .Some(ed_key('a', ED_CONTROL))
+}
+
+test "named keys keep their modifiers, and F12 asks for a definition" {
+    assert ed_key_input(.Enter, ui.Mods { shift: true }) == .Some(.Key { key: .Enter, mods: ED_SHIFT })
+    assert ed_key_input(.Left, ui.Mods { opt: true }) == .Some(.Key { key: .Left, mods: ED_ALT })
+    assert ed_key_input(.F { n: 12 }, ui.Mods {}) == .Some(EdChord.Definition.input())
+    assert ed_key_input(.Space, ui.Mods { ctrl: true }) == .Some(ed_key(' ', ED_CONTROL))
+}
+
+test "an Alt letter macOS composed is the Alt chord, and any other ⌥ character is text" {
+    assert ed_text_input("ç", true) == .Some(ed_key('c', ED_ALT))
+    assert ed_text_input("∂", true) == .Some(ed_key('d', ED_ALT))
+    assert ed_text_input("÷", true) == .Some(EdChord.Comment.input())
+    assert ed_text_input("@", true) == .Some(ed_key('@', 0))
+    assert ed_text_input("ç", false) == .Some(ed_key(0xE7, 0))
+    assert ed_text_input("日本", false) == .Some(.Text("日本"))
+    assert ed_text_input("\u{7}", false) is .None
+}
+
+// ---- The window of lines
+
+test "the first window covers the screen and its overscan, and a covering one asks for nothing" {
+    let p = EdPane.new()
+    assert p.wanted(0, 30) == .Some((0, 30 + 2 * ED_OVERSCAN))
+    let _ = p.take_frame(ed_frame(0, ["a", "b"], 2))
+    assert p.wanted(0, 30) is .None
+    let _ = p.take_frame(EdFrame { rows: [ed_row(i, "x") for i in 0..62u64], total_lines: 500, buffer: 1, version: 2 })
+    assert p.wanted(0, 30) is .None
+    assert p.wanted(40, 30) == .Some((24, 30 + 2 * ED_OVERSCAN))
+}
+
+test "folds above the window move it up among the document's rows" {
+    let f = EdFrame { first_line: 50, hidden_above: 10, hidden_lines: 12, total_lines: 100, rows: [ed_row(50, "a"), ed_row(51, "b"), ed_row(60, "c")] }
+    assert f.visual_base() == 40 && f.content_rows() == 88
+    assert f.document_line(42) == 60 && f.document_line(43) == 61 && f.document_line(38) == 48
+}
+
+test "an older frame of the same buffer is dropped, and a frame for another session waits to be shown" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, EdFrame { buffer: 1, version: 5, total_lines: 1, rows: [ed_row(0, "new")] })
+    s.editor_frame(ED_A, EdFrame { buffer: 1, version: 4, total_lines: 1, rows: [ed_row(0, "old")] })
+    assert s.files.ed.frame is .Some(f) && f.rows[0].text == "new"
+    ed_session(mut s, ED_B, "b.rs", false)
+    s.editor_frame(ED_B, ed_frame(0, ["first"], 1))
+    assert s.files.ed.frame is .Some(f) && f.rows[0].text == "new"
+    s.show_editor(ED_B)
+    assert s.files.ed.frame is .Some(f) && f.rows[0].text == "first"
+}
+
+test "a caret that moves off screen scrolls it back, and a scroll asks for the window it shows" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, ed_frame(0, ["a"], 400))
+    s.outbox.clear()
+    let lines: Vec<str> = ["x" for _ in 0..40u64]
+    s.editor_frame(ED_A, EdFrame { first_line: 200, total_lines: 400, buffer: 1, version: 2, rows: [ed_row(200 + i, lines[i]) for i in 0..40u64], caret: EdPlace { line: 210 } })
+    let row = s.files.type_size.row_h
+    assert s.files.ed.top > 0.0 && s.files.ed.top <= 210.0 * row && s.files.ed.top + s.ed_code_size().h >= 211.0 * row
+    s.outbox.clear()
+    s.scroll_editor(0.0, 0.0 - s.files.ed.top)
+    assert s.outbox.len() == 1 && s.outbox[0] is .EditorView { session, first: 0, .. } && session == ED_A
+}
+
+// ---- Opening
+
+test "a text file opens in an editor session, with the autosave preference, and shows once it exists" {
+    let s = ed_app()
+    s.write_switch(AUTOSAVE_KEY, true)
+    s.outbox.clear()
+    ed_does(mut s, .OpenAt { workspace: ED_HERE, path: "src/a.rs", line: .Some(12) })
+    assert ed_asked(s) == [.OpenEditor { workspace: ED_HERE, path: "src/a.rs", line: .Some(12), autosave: true }]
+    ed_session(mut s, ED_A, "src/a.rs", false)
+    let w = msgpack.Writer.with_capacity(64)
+    w.write_map_len(2)
+    w.write_str("session_id")?
+    w.write_bin(ED_A.bytes())?
+    w.write_str("terminal_id")?
+    w.write_bin(Id { hi: 9, lo: 9 }.bytes())?
+    let d = msgpack.Doc.decode(w.finish())?
+    s.outbox.clear()
+    s.on_reply(.OpenEditor { workspace: ED_HERE, path: "src/a.rs", line: .Some(12), autosave: true }, d, "SessionCreated", d.root())
+    assert s.center == .File && s.shown_editor() is .Some(_) && s.files.path == "src/a.rs" && s.files.owes == .Code
+    assert s.outbox.any({ r => r is .EditorView { .. } })
+}
+
+test "a second open of a file an editor holds moves its caret and starts no rival" {
+    let s = ed_showing("a.rs")
+    ed_session(mut s, ED_B, "b.rs", false)
+    ed_does(mut s, .OpenAt { workspace: ED_HERE, path: "b.rs", line: .Some(7) })
+    let asked = ed_asked(s)
+    assert asked[0] == .RevealEditor { session: ED_B, line: 7 } && s.files.ed.session == ED_B
+    assert !asked.any({ r => r is .OpenEditor { .. } })
+}
+
+test "a daemon that paints its editors as terminals shows them as sessions" {
+    let s = ed_app()
+    s.editor_cells = true
+    ed_session(mut s, ED_A, "a.rs", false)
+    s.open_session(ED_A)
+    assert s.center == .Session && s.session == ED_A && s.shown_editor() is .None
+}
+
+/// The daemon's word that an editor session exists.
+priv fn ed_listed(mut s: App, id: Id, path: str) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(128)
+    w.write_map_len(5)
+    w.write_str("id")?
+    w.write_bin(id.bytes())?
+    w.write_str("workspace_id")?
+    w.write_bin(ED_HERE.bytes())?
+    w.write_str("kind")?
+    w.write_str("Editor")?
+    w.write_str("state")?
+    w.write_str("Running")?
+    w.write_str("editor")?
+    w.write_map_len(1)
+    w.write_str("path")?
+    w.write_str(path)?
+    let d = msgpack.Doc.decode(w.finish())?
+    s.on_event(d, "SessionCreated", d.root())
+}
+
+test "a definition that landed in another file shows its editor, now or once it is listed" {
+    let s = ed_showing("a.rs")
+    s.editor_focus_requested(ED_B)
+    assert s.files.ed.session == ED_A
+    ed_listed(mut s, ED_B, "b.rs")?
+    assert s.files.ed.session == ED_B && s.center == .File && s.files.path == "b.rs"
+    s.editor_focus_requested(ED_A)
+    assert s.files.ed.session == ED_A
+}
+
+// ---- What the person does
+
+test "typing, pasting and the editor chords reach the shown editor and nothing else" {
+    let s = ed_showing("a.rs")
+    ed_does(mut s, .Input(ed_key('x', 0)))
+    ed_does(mut s, .Paste("two\nlines"))
+    ed_does(mut s, .Chord(.Definition))
+    ed_does(mut s, .Chord(.Comment))
+    assert ed_typed(s) == [ed_key('x', 0), .Text("two\nlines"), .Key { key: .Function(12), mods: 0 }, ed_key('_', ED_CONTROL)]
+    assert s.outbox.all({ r => if r is .EditorInput { session, .. } { session == ED_A } else { true } })
+    s.center = .Session
+    s.outbox.clear()
+    ed_does(mut s, .Input(ed_key('y', 0)))
+    assert s.outbox.is_empty()
+}
+
+test "a press in the text is a pointer at its line and UTF-16 column, a drag follows and a let-go ends it" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, ed_frame(0, ["a😀bc", "second"], 2))
+    s.outbox.clear()
+    let k = s.files.type_size
+    let x = CODE_X + k.wider() + k.cell_w * 3.2
+    ed_does(mut s, .Point { kind: .Down, x, y: k.row_h * 0.5, mods: ui.Mods { cmd: true } })
+    ed_does(mut s, .Point { kind: .Drag, x, y: k.row_h * 1.5, mods: ui.Mods {} })
+    ed_does(mut s, .Point { kind: .Up, x, y: k.row_h * 1.5, mods: ui.Mods {} })
+    ed_does(mut s, .Point { kind: .Drag, x, y: 0.0, mods: ui.Mods {} })
+    assert ed_typed(s) == [
+        .Pointer { kind: .Down, line: 0, column: 3, mods: ED_META }
+        .Pointer { kind: .Drag, line: 1, column: 3, mods: 0 }
+        .Pointer { kind: .Up, line: 1, column: 3, mods: 0 }
+    ]
+}
+
+test "a press on a fold chevron folds, and one on a git mark opens the line's diff in Changes" {
+    let s = ed_showing("src/a.rs")
+    let f = ed_frame(0, ["fn a() {", "}"], 2)
+    f.rows[0].fold = .Some(0)
+    f.rows[1].mark = .Modified
+    s.editor_frame(ED_A, f)
+    s.outbox.clear()
+    let k = s.files.type_size
+    ed_does(mut s, .Point { kind: .Down, x: FOLD_X + k.wider() + 4.0, y: k.row_h * 0.5, mods: ui.Mods {} })
+    assert ed_typed(s) == [.ToggleFold(0)]
+    s.git.files = [DiffFile { path: "src/a.rs" }]
+    s.git.loaded = true
+    ed_does(mut s, .Point { kind: .Down, x: BAR_X + k.wider() + 1.0, y: k.row_h * 1.5, mods: ui.Mods {} })
+    assert s.rail == .Git && s.center == .Diff && s.git.current == 0 && s.git.reveal_at is .None
+}
+
+test "the editor's menu copies through the editor, pastes here, and shows the file in Files or Changes" {
+    let s = ed_showing("src/a.rs")
+    ed_does(mut s, .EditorMenu(10.0, 10.0))
+    let rows: Vec<MenuEntry> = s.menu_entries(.Editor)
+    assert std.text.join([if e is .Item { label, .. } { label.clone() } else { "-" } for e in rows], "|") == "Copy|Paste|-|Reveal in Files|Open Diff"
+    let .Some(copy) = s.menu_choice(0) else { assert false; return }
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, move copy, mut c)
+    assert ed_typed(s) == [ed_key('c', ED_CONTROL)]
+    s.terminal_copied(Id { hi: ED_A.lo, lo: 99 }, "copied")
+    assert s.errands.len() == 1 && s.errands[0] is .Copy(text) && text == "copied"
+    s.terminal_copied(Id { hi: 3, lo: 3 }, "not shown")
+    assert s.errands.len() == 1
+}
+
+test "Reveal in Files opens the tree folder by folder as each listing arrives" {
+    let s = ed_showing("src/deep/a.rs")
+    s.rail = .Projects
+    ed_does(mut s, .RevealInFiles("src/deep/a.rs"))
+    assert s.rail == .Files && s.files.ed.reveal == "src/deep/a.rs"
+    let _ = s.files.tree.ask("")
+    let _ = s.files.tree.listed("", [FileEntry { path: "src", dir: true }], false)
+    s.advance_reveal()
+    assert s.files.tree.open.contains("src") && s.files.ed.reveal == "src/deep/a.rs"
+    let _ = s.files.tree.listed("src", [FileEntry { path: "src/deep", dir: true }], false)
+    s.advance_reveal()
+    assert s.files.tree.open.contains("src/deep")
+    let _ = s.files.tree.listed("src/deep", [FileEntry { path: "src/deep/a.rs" }], false)
+    s.list_rows()
+    s.advance_reveal()
+    assert s.files.ed.reveal == "" && s.files.rows.any({ r => r.path == "src/deep/a.rs" })
+}
+
+test "the tree follows the shown editor's file once, and leaves it alone after" {
+    let s = ed_app()
+    s.rail = .Files
+    let _ = s.files.tree.ask("")
+    let _ = s.files.tree.listed("", [FileEntry { path: "lib", dir: true }], false)
+    ed_session(mut s, ED_A, "lib/a.rs", false)
+    s.show_editor(ED_A)
+    assert s.files.tree.open.contains("lib") && !s.files.ed.followed
+    let _ = s.files.tree.listed("lib", [FileEntry { path: "lib/a.rs" }], false)
+    s.list_rows()
+    s.reveal_followed()
+    assert s.files.ed.followed
+    let _ = s.files.tree.open.remove("lib")
+    s.reveal_followed()
+    assert !s.files.tree.open.contains("lib")
+}
+
+// ---- Find
+
+priv fn ed_find_state(s: App, focus: u64, total: u64, index: u64) -> App {
+    let next = s.clone()
+    let .Some(ix) = next.store.session_ix(ED_A) else { return next }
+    next.store.sessions[ix].editor = .Some(EdState { path: "a.rs", find: .Some(EdFindState { focus, pattern: "one", word: true, total, index }) })
+    next
+}
+
+test "each open gesture puts the pattern in the field and the keyboard there, and the field drives the editor" {
+    let s = ed_find_state(ed_showing("a.rs"), 1, 3, 1)
+    assert s.editor_store_changed() && s.files.ed.find_text == "one" && s.files.owes == .Find
+    assert !s.editor_store_changed()
+    ed_does(mut s, .FindFor("on"))
+    ed_does(mut s, .FindFlip(.Case))
+    ed_does(mut s, .FindStep(true))
+    ed_does(mut s, .FindStep(false))
+    ed_does(mut s, .FindClose)
+    let asked: Vec<EdFind> = []
+    for r in s.outbox { if r is .EditorFind { command, .. } { asked.push(command.clone()) } }
+    assert asked == [.Set { pattern: "on", case: false, word: true, regex: false }, .Set { pattern: "on", case: true, word: true, regex: false }, .Next, .Previous, .Close]
+}
+
+test "the counter says where the caret is among the matches, or why there are none" {
+    assert ed_find_counter(EdFindState { total: 12, index: 3 }, "x") == "3 of 12"
+    assert ed_find_counter(EdFindState { total: 5000, capped: true }, "x") == "5000+ results"
+    assert ed_find_counter(EdFindState { total: 1 }, "x") == "1 result"
+    assert ed_find_counter(EdFindState {}, "x") == "No results"
+    assert ed_find_counter(EdFindState { error: .Some("bad group") }, "x") == "bad group"
+    assert ed_find_counter(EdFindState {}, "") == ""
+    assert ed_find_counter(EdFindState { total: 2 }, "x".repeat(FIND_PATTERN_MAX + 1)) == "Pattern is too long"
+}
+
+test "without the panel, find next is the editor's own key" {
+    let s = ed_showing("a.rs")
+    ed_does(mut s, .FindStep(true))
+    assert ed_typed(s) == [EdChord.FindNext.input()]
+}
+
+// ---- A refused save
+
+test "a refused save offers keep mine, take disk and a comparison of both sides" {
+    let s = ed_showing("a.rs")
+    let .Some(ix) = s.store.session_ix(ED_A) else { assert false; return }
+    s.store.sessions[ix].editor = .Some(EdState { path: "a.rs", dirty: true, conflict: true })
+    ed_does(mut s, .KeepMine)
+    ed_does(mut s, .TakeDisk)
+    ed_does(mut s, .Compare)
+    assert s.outbox == [.KeepMine { session: ED_A }, .TakeDisk { session: ED_A }, .EditorConflict { session: ED_A }]
+    assert s.files.ed.conflicts.get_view(ED_A) is .Some(c) && c.loading
+    s.editor_conflict_read(ED_A, "one\ntwo\n", "one\n2\n")
+    assert s.files.ed.conflicts.get_view(ED_A) is .Some(c) && c.rows is .Some(rows) && rows.len() == 4 && !c.loading
+    s.store.sessions[ix].editor = .Some(EdState { path: "a.rs" })
+    let _ = s.editor_store_changed()
+    assert s.files.ed.conflicts.get_view(ED_A) is .None
+}
+
+test "a comparison lost with the connection says so instead of waiting" {
+    let s = ed_showing("a.rs")
+    ed_does(mut s, .Compare)
+    s.editor_connected()
+    assert s.files.ed.conflicts.get_view(ED_A) is .Some(c) && !c.loading && c.error == "The connection was lost"
+}
+
+// ---- Autosave
+
+test "each live editor is told the autosave preference once per change, and again after a reconnect" {
+    let s = ed_showing("a.rs")
+    ed_session(mut s, ED_B, "b.rs", false)
+    s.tell_autosave()
+    s.tell_autosave()
+    assert s.outbox == [.EditorAutosave { session: ED_A, on: false }, .EditorAutosave { session: ED_B, on: false }]
+    s.outbox.clear()
+    s.write_switch(AUTOSAVE_KEY, true)
+    s.outbox.clear()
+    s.tell_autosave()
+    assert s.outbox == [.EditorAutosave { session: ED_A, on: true }, .EditorAutosave { session: ED_B, on: true }]
+    s.outbox.clear()
+    s.editor_connected()
+    s.outbox.retain { r => r is .EditorAutosave { .. } }
+    s.tell_autosave()
+    assert s.outbox.len() == 2
+}
+
+// ---- The checkout's editors
+
+test "stepping through the editors wraps, and from elsewhere enters at an end" {
+    assert ed_step([ED_A, ED_B, ED_C], ED_C, true) == .Some(ED_A)
+    assert ed_step([ED_A, ED_B, ED_C], ED_A, false) == .Some(ED_C)
+    assert ed_step([ED_A, ED_B, ED_C], Id.none(), true) == .Some(ED_A)
+    assert ed_step([ED_A, ED_B, ED_C], Id.none(), false) == .Some(ED_C)
+    assert ed_step([], ED_A, true) is .None
+    let s = ed_showing("a.rs")
+    ed_session(mut s, ED_B, "b.rs", false)
+    ed_does(mut s, .StepFile(true))
+    assert s.files.ed.session == ED_B
+}
+
+test "closing a file with unsaved changes asks once, and closing without saving ends it" {
+    let s = ed_showing("a.rs")
+    ed_session(mut s, ED_B, "b.rs", true)
+    s.show_editor(ED_B)
+    s.outbox.clear()
+    ed_does(mut s, .Close)
+    assert s.ask.prompt is .Some(p) && p.title == "Close files with unsaved changes?" && p.go == "Close without saving" && p.act == .CloseEditors([ED_B])
+    assert s.outbox.is_empty()
+    ed_does(mut s, .CloseEditors([ED_B]))
+    s.outbox.retain { r => !(r is .EditorView { .. }) }
+    assert s.outbox == [.Kill { session: ED_B }] && s.files.ed.session == ED_A && s.center == .File
+}
+
+test "a clean file closes at once and reopens where it was closed" {
+    let s = ed_showing("a.rs")
+    ed_does(mut s, .Close)
+    assert s.ask.prompt is .None
+    assert s.outbox == [.Kill { session: ED_A }]
+    assert s.center == .Session
+    let .Some(ix) = s.store.session_ix(ED_A) else { assert false; return }
+    s.store.sessions[ix].state = .Exited
+    s.outbox.clear()
+    ed_does(mut s, .Reopen)
+    assert ed_asked(s) == [.OpenEditor { workspace: ED_HERE, path: "a.rs", line: .None, autosave: false }]
+}
+
+test "closing the others keeps the shown editor, and closing to the right keeps the ones before it" {
+    let s = ed_app()
+    ed_session(mut s, ED_A, "a.rs", false)
+    ed_session(mut s, ED_B, "b.rs", false)
+    ed_session(mut s, ED_C, "c.rs", false)
+    s.show_editor(ED_B)
+    s.outbox.clear()
+    ed_does(mut s, .CloseBeside(true))
+    assert s.outbox == [.Kill { session: ED_C }]
+    s.outbox.clear()
+    ed_does(mut s, .CloseBeside(false))
+    assert s.outbox == [.Kill { session: ED_A }, .Kill { session: ED_C }]
+}
+
+test "the rail lists editors with unsaved changes that are not shown" {
+    let s = ed_showing("a.rs")
+    ed_session(mut s, ED_B, "src/b.rs", true)
+    s.list_rows()
+    assert s.files.rows.len() >= 2 && s.files.rows[0].label == "Unsaved" && s.files.rows[1].path == "src/b.rs" && s.files.rows[1].kind == .Unsaved
+    assert s.unsaved_files() == 1 && s.unsaved_under(ED_HERE, "src") == 1
+}
+
+// ---- Keys a person chose
+
+test "an editor chord a person rebound answers to its new keys and not its old ones" {
+    let k = Keymap.read("[{\"action\":\"go_to_definition\",\"context\":\"Editor\",\"chord\":\"mod+k\"}]")
+    assert k.editor_action(Chord { key: .Char { ch: 'k' }, mods: CMD }) == .Some(.GoToDefinition)
+    assert k.editor_action(Chord { key: .Char { ch: 'b' }, mods: CMD }) is .None
+    assert k.editor_action(Chord { key: .Char { ch: '-' }, mods: ui.Mods { ctrl: true } }) == .Some(.GoBack)
+    assert k.editor_action(Chord { key: .Char { ch: '/' }, mods: CMD }) == .Some(.ToggleComment)
+    assert k.window_action(Chord { key: .Char { ch: 'b' }, mods: CMD }) == .Some(.ToggleSidebar)
+    let s = ed_showing("a.rs")
+    assert s.act_msg(.GoToDefinition) is .Files(.Chord(.Definition)) && s.act_msg(.EditorZoomIn) is .Files(.Zoom(.Some(true)))
+}
+
+test "a conflict's Resolve in editor opens the file at the conflict's line" {
+    let s = ed_app()
+    ed_does(mut s, .OpenAt { workspace: ED_HERE, path: "src/x.rs", line: .Some(14) })
+    assert ed_asked(s) == [.OpenEditor { workspace: ED_HERE, path: "src/x.rs", line: .Some(14), autosave: false }]
+}
+
+test "closing an editor from its session's menu asks only when its draft is unsaved" {
+    let s = ed_showing("a.rs")
+    ed_session(mut s, ED_B, "b.rs", true)
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .CloseSession(ED_A), mut c)
+    assert s.ask.prompt is .None && s.outbox.contains(.Kill { session: ED_A })
+    update(mut s, .CloseSession(ED_B), mut c)
+    assert s.ask.prompt is .Some(p) && p.act == .CloseEditors([ED_B])
+}
+
+// ---- Through the window
+
+priv fn ed_on_msg(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn ed_window(s: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(4096, WIN_W, WIN_H)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn ed_press(mut w: ui.Scene<Msg>, mut s: App, key: ui.KeyIn, mods: ui.Mods) {
+    let sh = ui.FakeShell {}
+    w.input_with(mut s, ui.Input.Key { key, mods }, draw, ed_on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "a click in the pane is a pointer, and keys, text and chords go to the editor while ⌘W stays the window's" {
+    let s = ed_showing("a.rs")
+    let .Some(ix) = s.store.session_ix(ED_A) else { assert false; return }
+    s.store.sessions[ix].editor = .Some(EdState { path: "a.rs", dirty: true, line: 1, column: 1 })
+    s.editor_frame(ED_A, ed_frame(0, ["one", "two"], 2))
+    s.outbox.clear()
+    let w = ed_window(s)
+    let k = s.files.type_size
+    let x = SIDEBAR_W + CODE_X + k.wider() + k.cell_w * 1.2
+    let y = FILE_HEAD_H + k.row_h * 1.5
+    let sh = ui.FakeShell {}
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, ed_on_msg)
+    w.input_with(mut s, ui.Input.Up { x, y }, draw, ed_on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.focused() == code_node()
+    w.input_with(mut s, ui.Input.Commit { text: "é" }, draw, ed_on_msg)
+    ed_press(mut w, mut s, .Backspace, ui.Mods {})
+    ed_press(mut w, mut s, .Char { ch: 's' }, CMD)
+    ed_press(mut w, mut s, .Char { ch: 'b' }, CMD)
+    assert ed_typed(s) == [
+        .Pointer { kind: .Down, line: 1, column: 1, mods: 0 }, .Pointer { kind: .Up, line: 1, column: 1, mods: 0 }
+        ed_key(0xE9, 0), .Key { key: .Backspace, mods: 0 }, ed_key('s', ED_CONTROL), EdChord.Definition.input()
+    ]
+    ed_press(mut w, mut s, .Char { ch: 'w' }, CMD)
+    assert s.ask.prompt is .Some(p) && p.act == .CloseEditors([ED_A])
+}
+
+test "a refused save, its comparison and the find panel are drawn above the code, which shrinks for them" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, ed_frame(0, ["one"], 1))
+    let open = s.ed_code_size().h
+    let .Some(ix) = s.store.session_ix(ED_A) else { assert false; return }
+    s.store.sessions[ix].editor = .Some(EdState { path: "a.rs", dirty: true, conflict: true, find: .Some(EdFindState { focus: 1, pattern: "on", total: 1 }) })
+    let _ = s.editor_store_changed()
+    ed_does(mut s, .Compare)
+    s.editor_conflict_read(ED_A, "one\n", "two\n")
+    assert s.ed_code_size().h == open - FILE_NOTE_H - COMPARE_H - FIND_H
+    let w = ed_window(s)
+    let file = ui.key("root").child("body").child("centre").child("file")
+    assert w.rect_of(find_field()) is .Some(_) && w.rect_of(file.child("moved")) is .Some(_) && w.rect_of(file.child("compare")) is .Some(_)
+}
+
+test "command slash comments in the editor, where the sidebar does not take it" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, ed_frame(0, ["one"], 1))
+    s.outbox.clear()
+    let w = ed_window(s)
+    let k = s.files.type_size
+    let sh = ui.FakeShell {}
+    w.input_with(mut s, ui.Input.Down { x: SIDEBAR_W + CODE_X + k.wider() + 4.0, y: FILE_HEAD_H + 4.0 }, draw, ed_on_msg)
+    w.input_with(mut s, ui.Input.Up { x: SIDEBAR_W + CODE_X + k.wider() + 4.0, y: FILE_HEAD_H + 4.0 }, draw, ed_on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    s.outbox.clear()
+    ed_press(mut w, mut s, .Char { ch: '/' }, CMD)
+    assert ed_typed(s) == [EdChord.Comment.input()] && s.sidebar
+    assert s.prefs.keys.window_action(Chord { key: .Char { ch: '/' }, mods: CMD }) == .Some(.ToggleSidebar)
+}
+
+test "--open finds the deepest checkout holding the file, or reads a relative path in the one on screen" {
+    let s = ed_app()
+    let nested = Id { hi: 2, lo: 3 }
+    s.store.workspaces.clear()
+    s.store.workspaces.push(Workspace { id: ED_HERE, project: ED_HERE, path: "/w/app" })
+    s.store.workspaces.push(Workspace { id: nested, project: ED_HERE, path: "/w/app/.trees/fix" })
+    assert s.store.holder_of("/w/app/.trees/fix/src/a.rs") == .Some((nested, "src/a.rs"))
+    assert s.store.holder_of("/w/app/README.md") == .Some((ED_HERE, "README.md"))
+    assert s.store.holder_of("/w/application/x") is .None
+    s.opening = "/w/app/.trees/fix/src/a.rs"
+    s.open_launch_file()
+    assert s.workspace == nested && s.opening.is_empty() && ed_asked(s).contains(.OpenEditor { workspace: nested, path: "src/a.rs", line: .None, autosave: false })
+    s.opening = "./docs/b.md"
+    s.open_launch_file()
+    assert s.workspace == nested && s.center == .File && s.files.path == "docs/b.md"
+    s.opening = "/elsewhere/c.txt"
+    s.open_launch_file()
+    assert s.files.path == "docs/b.md" && s.notices.len() == 1
+}
+
+test "shift F10 in the files filter opens a menu without the pointer" {
+    let s = ed_showing("src/a.rs")
+    s.rail = .Files
+    let w = ed_window(s)
+    let field = ui.key("root").child("body").child("slot").child("side").child("list").child("page").index(rail_ix(.Files)).child("in").child("find").child("q")
+    w.input_with(mut s, ui.Input.Focus { id: field }, draw, ed_on_msg)
+    ed_press(mut w, mut s, .F { n: 10 }, ui.Mods { shift: true })
+    let .Some(m) = s.menu else { fail std.NotFound {} }
+    assert m.of == .FilePath && m.y > 0.0
+    assert if s.files.target is .Some(x) { x.path == "src/a.rs" && !x.dir } else { false }
+}
+
+test "the keyboard's file menu is for the first match, else the shown file, else the root" {
+    let s = ed_showing("src/a.rs")
+    s.files.rows = [TreeRow { kind: .Folder, path: "lib", label: "lib" }, TreeRow { kind: .File, path: "lib/b.rs", label: "b.rs" }]
+    assert s.keyed_file_target().path == "src/a.rs"
+    s.files.filter = "b"
+    assert s.keyed_file_target().path == "lib/b.rs"
+    s.files.filter = ""
+    s.center = .Session
+    let root = s.keyed_file_target()
+    assert root.path.is_empty() && root.dir
+}

@@ -3,7 +3,8 @@
 How a session's process becomes cells on screen. Crates involved:
 `terminal-core` (engine and PTY), `terminal-input` (pure input mapping),
 `daemon` (`terminal.rs`, `registry.rs`, parts of `core.rs`), `client`
-(`CellGrid` and input re-exports), `domain::terminal` (wire types).
+(`CellGrid` and input re-exports), `domain::terminal` (wire types), and the
+GUI's own replica and key encoding in `apps/blood/src/terminal`.
 
 ADRs: 005 (PTY owned by the daemon),
 011 (daemon is the single source of truth for the grid).
@@ -20,7 +21,7 @@ ADRs: 005 (PTY owned by the daemon),
                         subscribers                                 non-subscribers
                   TerminalDelta / TerminalResync                 TerminalActivity (≤1/s)
                                │
-                        client::CellGrid  ──►  GUI terminal view (renders cells, never emulates)
+              client::CellGrid / GUI Grid  ──►  terminal view (renders cells, never emulates)
 ```
 
 `terminal-core` provides:
@@ -39,8 +40,9 @@ ADRs: 005 (PTY owned by the daemon),
   scrollback_len, scrollback_generation, scrolled_lines, cursor, modes }`.
 - `terminal-input` compiles the **pure** key/mouse/paste → byte mapping that
   honors `TermModes` (application cursor keys, bracketed paste, SGR mouse…).
-  `client` re-exports it so the GUI uses the same mapping without pulling the
-  engine or PTY dependencies.
+  `client` re-exports it for Rust clients without pulling the engine or PTY
+  dependencies. The GUI encodes keys itself, in xterm's form, in
+  `apps/blood/src/terminal/keys.blood`.
 
 ### Cursor navigation in the desktop terminal
 
@@ -184,14 +186,12 @@ Title changes (OSC 0/2) become `SessionUpdated` (the `terminal` title); BEL
 becomes `TerminalBell`; an OSC 52 store becomes `ClipboardStore` (a clipboard
 read is never answered). A bell is a *question*, so `client::Store` records
 the mark for every terminal — attached or not — and only
-`Store::answer_attention`, called from the GUI's terminal-input path, spends
-it: an agent that asks while the user is reading it is still waiting once they
-look elsewhere, and attaching alone would have thrown that away. The rail's
-`needs-you` marker combines an agent session's unanswered bell
-(`terminal::host::asks`; a shell's bell is a completion beep and never asks)
-with hook-reported `waiting` activity. Agents that do not emit BEL natively
-reach the same path through Forge-injected adapters; see
-[agents.md](./agents.md#attention-needs-you).
+`Store::answer_attention` spends it: an agent that asks while the user is
+reading it is still waiting once they look elsewhere, and attaching alone would
+have thrown that away. The GUI's **Needs you** list is built from
+hook-reported `waiting` activity (`App.waiting` in
+`apps/blood/src/shell/sidebar.blood`), which Forge-injected adapters report for
+agents that do not; see [agents.md](./agents.md#attention-needs-you).
 
 An OSC string may be terminated by BEL, and agent TUIs animate their terminal
 title about once a second while they wait — so the engine must keep consuming that
@@ -203,7 +203,8 @@ permanently.
 
 Every emitted delta/snapshot carries `seq`; `emit_seq` advances **once per
 emitted delta**, not once per engine feed — otherwise clients would see false
-gaps. The client rule (`CellGrid::apply_delta` → `DeltaOutcome`):
+gaps. The client rule (`CellGrid::apply_delta` → `DeltaOutcome`; in the GUI,
+`Grid.read_delta` → `Applied`):
 
 | Incoming `seq` | Action |
 |----------------|--------|
@@ -273,7 +274,7 @@ history, and `RestartSession` starts a fresh terminal.
 ## Invariants to preserve
 
 - Exactly one VT engine exists, in the daemon. Never add `terminal-core` or a
-  second emulator to `client`/`apps/ui`.
+  second emulator to `client`/`apps/blood`.
 - `emit_seq` increments per emitted delta only.
 - The core lock is taken once per processed PTY batch (`pump_terminal_batch`)
   and released before any blocking I/O — device replies, the persisted title

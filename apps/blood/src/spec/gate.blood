@@ -1,0 +1,123 @@
+namespace forge
+
+/// The daemon refuses a longer text: it reaches the agent whole, inside one prompt.
+pub const REASON_MOST: u64 = 4096
+pub const ROUNDS_MOST: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum GateKind { Spec, Plan, Result }
+
+/// What follows the result gate.
+@derive(Copy, Eq, Show)
+pub enum AfterRun { Finish, OpenDraftPr, AnotherRound, DiscardWorktree }
+
+@derive(Eq)
+pub enum AfterRunAsk { Finish, OpenDraftPr, AnotherRound(str), DiscardWorktree }
+
+@derive(Eq)
+pub struct Approval { pub options: Option<SpecOptions> = .None, pub save_gate: bool = false, pub manual: Vec<str> = [], pub next: Option<AfterRunAsk> = .None }
+
+@derive(Eq)
+pub enum GateDecision { Approve(Approval), Changes(str), Reject(str) }
+
+@derive(Eq)
+pub struct GateAsk { pub run: Id, pub gate: GateKind, pub decision: GateDecision }
+
+/// Which of the bar's buttons was pressed.
+@derive(Copy, Eq, Show)
+pub enum SpecVerdict { Approve, Changes, Reject }
+
+/// What a person is choosing at a gate, on its way to a decision.
+pub struct GateForm {
+    /// The stage it was filled in for: another stage starts it over.
+    pub stage: SpecStage
+    pub options: SpecOptions
+    pub worktree: bool
+    pub branch: str
+    pub save_gate: bool = false
+    pub manual: Vec<str> = []
+    pub next: AfterRun = .Finish
+}
+
+pub fn GateForm.of(r: SpecRun) -> GateForm {
+    let branch = match r.options.place { .Worktree { branch, .. } => branch.clone(), .Checkout => "" }
+    GateForm { stage: r.stage, options: r.options.clone(), worktree: r.options.place is .Worktree { .. }, branch: move branch, manual: r.manual_checked.clone() }
+}
+
+pub fn SpecStage.gate(x: SpecStage) -> Option<GateKind> {
+    match x { .SpecGate => .Some(.Spec), .PlanGate => .Some(.Plan), .ResultGate => .Some(.Result), _ => .None }
+}
+
+/// Whether this gate settles what the coder may do. On the short route the first gate is both.
+pub fn SpecRun.sets_options(r: SpecRun) -> bool { r.stage == .PlanGate || (r.stage == .SpecGate && r.route == .Short && r.draft is .None) }
+
+pub fn AfterRun.label(x: AfterRun) -> str {
+    match x { .Finish => "Finish", .OpenDraftPr => "Open draft PR", .AnotherRound => "Another round", .DiscardWorktree => "Discard worktree" }
+}
+
+pub fn AfterRun.note(x: AfterRun) -> str {
+    match x {
+        .Finish => "The changes stay as they are"
+        .OpenDraftPr => "Commits, pushes and opens it, with the report as its text"
+        .AnotherRound => "The coder goes again with the text below"
+        .DiscardWorktree => "Deletes the coder's worktree and what is only in it"
+    }
+}
+
+pub fn SpecRun.next_choices(r: SpecRun) -> Vec<AfterRun> {
+    let out: Vec<AfterRun> = [.Finish]
+    if r.options.delivery == .DraftPr { out.push(.OpenDraftPr) }
+    if r.round < r.options.rounds { out.push(.AnotherRound) }
+    if r.options.place is .Worktree { .. } { out.push(.DiscardWorktree) }
+    out
+}
+
+/// The options as they are sent. A worktree always has a branch.
+pub fn GateForm.settled(f: GateForm, r: SpecRun, now: u64) -> SpecOptions {
+    let typed = f.branch.trim()
+    let kept: (str, str) = match r.options.place { .Worktree { branch, base } => (branch.clone(), base.clone()), .Checkout => (default_branch(r.name, now), "") }
+    SpecOptions { place: if f.worktree { .Worktree { branch: if typed.is_empty() { kept.0 } else { move typed }, base: kept.1 } } else { .Checkout }, ..f.options.clone() }
+}
+
+/// The request a button stands for, or what it still needs.
+pub fn SpecRun.decide(r: SpecRun, f: GateForm, verdict: SpecVerdict, reason: str, now: u64) -> Result<GateAsk, str> {
+    let text = reason.trim()
+    if text.len() > REASON_MOST { return .Err("The text is ${text.len()} bytes long, and at most $REASON_MOST reach the agent") }
+    match verdict {
+        .Approve => {
+            let .Some(gate) = r.stage.gate() else { return .Err("This run is not at a gate") }
+            if gate == .Result && f.next == .AnotherRound && text.is_empty() { return .Err("Write what the coder should do in the next round") }
+            if r.sets_options() && f.worktree && !f.branch.trim().is_empty() && !plausible_branch(f.branch.trim()) { return .Err("${f.branch.trim()} is not a branch name") }
+            let yes = Approval {}
+            if r.sets_options() { yes.options = .Some(f.settled(r, now)); yes.save_gate = f.save_gate }
+            if gate == .Result {
+                yes.manual = f.manual.clone()
+                yes.next = .Some(match f.next { .Finish => .Finish, .OpenDraftPr => .OpenDraftPr, .AnotherRound => .AnotherRound(move text), .DiscardWorktree => .DiscardWorktree })
+            }
+            .Ok(GateAsk { run: r.id, gate, decision: .Approve(move yes) })
+        }
+        .Changes => {
+            let .Some(gate) = r.stage.gate() else { return .Err("This run is not at a gate") }
+            if text.is_empty() { return .Err("Write what to change first") }
+            .Ok(GateAsk { run: r.id, gate, decision: .Changes(move text) })
+        }
+        .Reject => {
+            if r.stage.closed() { return .Err("This run has ended") }
+            if text.is_empty() { return .Err("Write why to stop it first") }
+            // Outside a gate the daemon ends a run by any gate's name.
+            .Ok(GateAsk { run: r.id, gate: r.stage.gate() ?? .Result, decision: .Reject(move text) })
+        }
+    }
+}
+
+// ---- A review's findings as the next round's text
+
+/// Kept free for the line that says how many findings did not fit.
+const LEFT_OUT_ROOM: u64 = 160
+
+/// The round's text, holding whole findings only, and how many did not fit.
+pub fn round_text(findings: Vec<Finding>) -> (str, u64) {
+    let (out, left) = findings_prompt(findings, { f => f.to_fix() }, REASON_MOST - LEFT_OUT_ROOM)
+    if left > 0 && !out.is_empty() { out.push("$left more of Forge Review's findings did not fit here and were left out.") }
+    (out, left)
+}

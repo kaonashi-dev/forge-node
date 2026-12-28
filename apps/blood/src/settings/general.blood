@@ -1,0 +1,61 @@
+namespace forge
+
+const CENTRE_SWIPE_KEY: str = "ui.sidebar_swipe"
+
+/// What a two-finger swipe over the terminal needs to move the sidebar.
+@derive(Copy, Eq, Show)
+pub enum CentreSwipe { Swipe, Option, Off }
+
+const CENTRE_SWIPES: [CentreSwipe; 3] = [.Swipe, .Option, .Off]
+
+priv fn CentreSwipe.id(x: CentreSwipe) -> str { match x { .Swipe => "swipe", .Option => "option", .Off => "off" } }
+
+priv fn CentreSwipe.label(x: CentreSwipe) -> str { match x { .Swipe => "Swipe", .Option => "Option-swipe", .Off => "Off" } }
+
+/// Anything unknown is the default.
+pub fn App.read_general(mut s: App) {
+    let swipe = s.store.app_value(CENTRE_SWIPE_KEY)
+    s.prefs.swipe = .Swipe
+    for x in CENTRE_SWIPES { if x.id() == swipe { s.prefs.swipe = x } }
+}
+
+pub fn App.keep_swipe(mut s: App, x: CentreSwipe) { s.write_pref(CENTRE_SWIPE_KEY, x.id()); s.prefs.swipe = x }
+
+pub fn App.page_general(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    section(mut v, "overview", "Overview", "", t, { _ => () }, { mut v =>
+        fact(mut v, "version", true, "Version", "forge-blood v$CLIENT_VERSION", t)
+        fact(mut v, "sessions", false, "Sessions", "${s.live_sessions()} live of ${s.store.sessions.len()}", t)
+        fact(mut v, "projects", false, "Projects", "${s.store.projects.len()} in ${count_of(s.store.workspaces.len(), "checkout")}", t)
+        fact(mut v, "terminal", false, "Terminal", if s.term.cols == 0 { "not measured yet" } else { "${s.term.cols} × ${s.term.rows}" }, t)
+    })
+    section(mut v, "gestures", "Trackpad", "", t, { _ => () }, { mut v =>
+        setting(mut v, "swipe", true, "Sidebar swipe", "Two fingers sideways over a terminal show or hide the sidebar.", t) { mut v =>
+            segments(mut v, t) { mut v => for x in CENTRE_SWIPES { segment(mut v, x.id(), x.label(), s.prefs.swipe == x, t, .Ask(.Settings(.Swipes(x)))) } }
+        }
+    })
+    s.merge_section(mut v)
+    s.updates_section(mut v)
+    section(mut v, "files", "Configuration & logs", "Use Settings › Configuration to edit or reload config.toml.", t, { _ => () }, { mut v =>
+        let (config, logs) = match s.settings.paths { .Some(p) => (p.config.clone(), p.logs.clone()), .None => (s.no_paths(), s.no_paths()) }
+        s.path_line(mut v, "config", true, "config.toml", "terminal, sessions, worktrees, daemon", config, if s.settings.paths is .Some(p) { folder_of(p.config) } else { "" })
+        s.path_line(mut v, "logs", false, "logs", "daemon.<date>.log, last 5 days", logs, if s.settings.paths is .Some(p) { p.logs.clone() } else { "" })
+    })
+    s.daemon_section(mut v)
+}
+
+priv fn App.merge_section(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let (method, credit, forget) = (s.merge_method(), s.merge_credit(), s.merge_deletes_branch())
+    section(mut v, "pulls", "Pull requests", "How a pull request is merged on the host. The message stays editable before it goes.", t, { _ => () }, { mut v =>
+        setting(mut v, "method", true, "Merge method", "Squash lands the pull request as one commit titled “Title (#N)”.", t) { mut v =>
+            segments(mut v, t) { mut v => for i in 0..METHODS.len { segment(mut v, METHODS[i].wire(), METHOD_NAMES[i], method == METHODS[i], t, .Ask(.Settings(.MergeMethod(METHODS[i])))) } }
+        }
+        setting(mut v, "authors", false, "Co-authors", "One keeps the most credited co-author, so repeated trailers collapse into a single line.", t) { mut v =>
+            segments(mut v, t) { mut v => for x in CREDITS { segment(mut v, x.wire(), match x { .One => "One", .All => "All", .None => "None" }, credit == x, t, .Ask(.Settings(.MergeCredit(x)))) } }
+        }
+        setting(mut v, "branch", false, "Delete the branch", "Removes the head branch on the host once merged.", t) { mut v =>
+            plain_switch(mut v, forget, t, .Ask(.Settings(.MergeBranch)))
+        }
+    })
+}

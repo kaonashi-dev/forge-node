@@ -1,0 +1,208 @@
+namespace forge
+
+// The colours a theme is written in, and the roles they give. The built-in themes come with their
+// roles resolved, and `palette_tests` holds this derivation to them.
+
+/// The colours a stored theme names, in the order it is written. The first `P_COUNT` are required.
+const PALETTE_KEYS: [str; 30] = [
+    "bg", "rail", "sidebar", "strip", "surface", "surfaceHi", "editor", "step", "text", "muted", "faint", "accent"
+    "needsYou", "needsYouDeep", "green", "red", "amber", "blue", "termBg", "termFg"
+    "gitAdded", "gitModified", "gitDeleted", "gitUntracked", "gitConflict", "gitIgnored"
+    "fgDefault", "fgSubtle", "border", "needsYouText",
+]
+pub const P_COUNT: u64 = 26
+pub const P_BG: u64 = 0
+pub const P_RAIL: u64 = 1
+const P_SIDEBAR: u64 = 2
+const P_STRIP: u64 = 3
+const P_SURFACE: u64 = 4
+pub const P_SURFACE_HI: u64 = 5
+const P_EDITOR: u64 = 6
+const P_STEP: u64 = 7
+pub const P_TEXT: u64 = 8
+const P_MUTED: u64 = 9
+const P_FAINT: u64 = 10
+pub const P_ACCENT: u64 = 11
+const P_NEEDS_YOU: u64 = 12
+const P_GREEN: u64 = 14
+const P_RED: u64 = 15
+const P_AMBER: u64 = 16
+const P_BLUE: u64 = 17
+const P_TERM_BG: u64 = 18
+const P_TERM_FG: u64 = 19
+const P_GIT: u64 = 20
+/// Of the four that may be missing.
+const P_FG_DEFAULT: u64 = 0
+const P_FG_SUBTLE: u64 = 1
+pub const P_BORDER: u64 = 2
+const P_NEEDS_YOU_TEXT: u64 = 3
+
+/// The tab strip's own colours in the calm themes.
+@derive(Copy, Eq, Show)
+pub struct Finish { pub tab: u32, pub rule: u32, pub hover: Option<u32> = .None }
+
+@derive(Eq, Show)
+pub struct Palette {
+    pub named: [u32; 26]
+    pub extra: [Option<u32>; 4] = [.None, .None, .None, .None]
+    pub finish: Option<Finish> = .None
+    pub ansi: [u32; 16]
+}
+
+const TEXT_FLOOR: f64 = 4.5
+const FOCUS_FLOOR: f64 = 3.0
+/// What the syntax colours keep against the editor's ground.
+const SCOPE_FLOOR: f64 = 4.0
+const GUTTER_FLOOR: f64 = 3.0
+const BLACK: u32 = 0
+const WHITE: u32 = 0xFF_FFFF
+const CHANNELS: [u32; 3] = [16, 8, 0]
+
+/// `over` laid on `base` at `percent`, in whole numbers so a stored theme rounds the same every time.
+pub fn mix(base: u32, over: u32, percent: f64) -> u32 {
+    let weight = ((percent * 255.0 + 50.0) / 100.0).to_u32()
+    let out: u32 = 0
+    for shift in CHANNELS { out |= ((((base >> shift) & 255) * (255 - weight) + ((over >> shift) & 255) * weight + 127) / 255) << shift }
+    out
+}
+
+priv fn linear(byte: u32) -> f64 {
+    let v = byte.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+pub fn luminance(c: u32) -> f64 { 0.2126 * linear((c >> 16) & 255) + 0.7152 * linear((c >> 8) & 255) + 0.0722 * linear(c & 255) }
+
+pub fn contrast_of(a: u32, b: u32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+/// The least contrast a colour has with any of the grounds, as their luminances.
+priv fn worst(c: u32, grounds: Vec<f64>) -> f64 {
+    let own = luminance(c)
+    let least = 21.0f64
+    for g in grounds { least = std.f64.min(least, (std.f64.max(own, g) + 0.05) / (std.f64.min(own, g) + 0.05)) }
+    least
+}
+
+/// Keeps the hue while it clears `floor` on every ground, else steps it toward `toward`, or toward
+/// whichever of black and white reads better.
+priv fn readable(c: u32, grounds: Vec<f64>, toward: u32, floor: f64) -> u32 {
+    let own = worst(c, grounds)
+    if own >= floor { return c }
+    let target = toward
+    let best = worst(target, grounds)
+    if best < floor {
+        for pole in [BLACK, WHITE] { let score = worst(pole, grounds); if score > best { target = pole; best = score } }
+    }
+    for step in 1..=25u64 {
+        let tried = mix(c, target, step.to_f64() * 4.0)
+        if worst(tried, grounds) >= floor { return tried }
+    }
+    if best > own { target } else { c }
+}
+
+/// The type that reads on a fill.
+priv fn type_on(fill: u32, bg: u32, text: u32) -> u32 {
+    let best = if contrast_of(text, fill) >= contrast_of(bg, fill) { text } else { bg }
+    if contrast_of(best, fill) >= TEXT_FLOOR { return best }
+    if contrast_of(WHITE, fill) > contrast_of(BLACK, fill) { WHITE } else { BLACK }
+}
+
+const HUES_DARK: [u32; 9] = [0x5cc8c0, 0x7aa2f7, 0x7ed69a, 0xd98ae0, 0xf28fad, 0xb5d86a, 0x6cc4f0, 0xe0c36a, 0xa78bfa]
+const HUES_LIGHT: [u32; 9] = [0x0c6e68, 0x2f5fc9, 0x1f7343, 0x94379f, 0xb0355f, 0x536d0f, 0x146892, 0x86640b, 0x6d28d9]
+
+priv fn is_light_ground(bg: u32) -> bool { contrast_of(bg, BLACK) > contrast_of(bg, WHITE) }
+
+/// A project's hue, readable on its own wash: the wash is made of the hue, so this repeats until the
+/// hue stops moving.
+priv fn settle_hue(p: Palette, hue: u32, tint: f64) -> u32 {
+    let c = hue
+    for _ in 0..4u64 {
+        let grounds: Vec<f64> = []
+        for ix in [P_SIDEBAR, P_BG, P_STRIP, P_SURFACE] {
+            grounds.push(luminance(p.named[ix]))
+            grounds.push(luminance(mix(p.named[ix], c, tint)))
+        }
+        let next = readable(c, grounds, p.named[P_TEXT], TEXT_FLOOR)
+        if next == c { break }
+        c = next
+    }
+    c
+}
+
+/// Type that must read on some grounds.
+priv struct Legible { grounds: Vec<f64>, toward: u32, floor: f64 }
+
+priv fn Legible.on(x: Legible, c: u32) -> ui.Color { rgb(readable(c, x.grounds, x.toward, x.floor)) }
+
+priv fn Legible.tone(x: Legible, bg: u32, solid: u32, text: u32) -> Tone {
+    Tone { solid: rgb(solid), text: x.on(text), fg: rgb(type_on(solid, bg, x.toward)), soft: rgb(mix(bg, solid, 14.0)) }
+}
+
+/// Every role of the theme a palette gives.
+pub fn Palette.theme(p: Palette) -> Theme {
+    let bg = p.named[P_BG]
+    let text = p.named[P_TEXT]
+    let sidebar = p.named[P_SIDEBAR]
+    let surface = p.named[P_SURFACE]
+    let surface_hi = p.named[P_SURFACE_HI]
+    let editor = p.named[P_EDITOR]
+    let accent = p.named[P_ACCENT]
+    let needs = p.named[P_NEEDS_YOU]
+    let amber = p.named[P_AMBER]
+    let washes = [accent, p.named[P_RED], p.named[P_GREEN], amber, needs, p.named[P_BLUE]]
+    let border = p.extra[P_BORDER] ?? mix(bg, text, 7.0)
+    let hover = if p.finish is .Some(f) { f.hover ?? mix(bg, text, 6.0) } else { mix(bg, text, 6.0) }
+    let selected = mix(bg, text, 14.0)
+    let pressed = mix(bg, text, 20.0)
+    let sidebar_hover = mix(sidebar, text, 6.0)
+    let added = mix(editor, p.named[P_GIT], 14.0)
+    let removed = mix(editor, p.named[P_GIT + 2], 14.0)
+    let grounds: Vec<f64> = [luminance(c) for c in [
+        bg, p.named[P_RAIL], sidebar, surface, surface_hi, editor, hover, selected, pressed, sidebar_hover, mix(sidebar, text, 14.0)
+        added, removed, mix(bg, amber, 12.0),
+    ]]
+    for c in washes { grounds.push(luminance(mix(bg, c, 14.0))) }
+    for g in [bg, sidebar, surface, surface_hi] { for tint in [accent, needs] { grounds.push(luminance(mix(g, tint, 13.0))) } }
+    let plain: Vec<f64> = [luminance(p.named[ix]) for ix in [P_RAIL, P_SIDEBAR, P_BG, P_STRIP, P_SURFACE, P_EDITOR]]
+    let read = Legible { grounds: move grounds, toward: text, floor: TEXT_FLOOR }
+    let quiet = Legible { grounds: move plain, toward: text, floor: TEXT_FLOOR }
+    let syntax = Legible { grounds: [luminance(editor)], toward: text, floor: SCOPE_FLOOR }
+    let light = is_light_ground(bg)
+    let tint: f64 = if light { 12.0 } else { 15.0 }
+    let hues: [ui.Color; 9] = [rgb(0); 9]
+    for i in 0..9u64 { hues[i] = rgb(settle_hue(p, if light { HUES_LIGHT[i] } else { HUES_DARK[i] }, tint)) }
+    let ansi: [ui.Color; 16] = [rgb(0); 16]
+    for i in 0..16u64 { ansi[i] = rgb(p.ansi[i]) }
+    Theme {
+        dark: luminance(bg) <= 0.5
+        rail: rgb(p.named[P_RAIL]), sidebar: rgb(sidebar), strip: rgb(p.named[P_STRIP]), bg: rgb(bg), surface: rgb(surface), surface_hi: rgb(surface_hi)
+        float: rgb(mix(bg, surface, 40.0)), editor: rgb(editor), step: rgb(p.named[P_STEP])
+        border: rgb(border), border_hi: rgb(mix(bg, text, 15.0)), border_strong: rgb(mix(bg, text, 25.0))
+        hover: rgb(hover), selected: rgb(selected), pressed: rgb(pressed), sidebar_hover: rgb(sidebar_hover)
+        text_strong: read.on(text), text: read.on(p.extra[P_FG_DEFAULT] ?? text)
+        muted: quiet.on(p.named[P_MUTED]), subtle: quiet.on(p.extra[P_FG_SUBTLE] ?? p.named[P_FAINT])
+        focus_ring: rgb(readable(accent, read.grounds, text, FOCUS_FLOOR))
+        accent: read.tone(bg, accent, accent), accent_hover: rgb(mix(accent, text, 12.0))
+        danger: read.tone(bg, p.named[P_RED], p.named[P_RED]), success: read.tone(bg, p.named[P_GREEN], p.named[P_GREEN])
+        warning: read.tone(bg, amber, amber), info: read.tone(bg, p.named[P_BLUE], p.named[P_BLUE])
+        needs_you: read.tone(bg, needs, p.extra[P_NEEDS_YOU_TEXT] ?? needs)
+        select: rgb(accent).with_alpha(if p.finish is .Some(_) { 0.08 } else { 0.14 })
+        tab: rgb(if p.finish is .Some(f) { f.tab } else { border }), strip_rule: rgb(if p.finish is .Some(f) { f.rule } else { surface })
+        diff_added_bg: rgb(added), diff_removed_bg: rgb(removed)
+        git_added: read.on(p.named[P_GIT]), git_modified: read.on(p.named[P_GIT + 1]), git_deleted: read.on(p.named[P_GIT + 2])
+        git_untracked: read.on(p.named[P_GIT + 3]), git_conflict: read.on(p.named[P_GIT + 4]), git_ignored: read.on(p.named[P_GIT + 5])
+        hues, hue_tint: (tint / 100.0).to_f32()
+        term_bg: rgb(p.named[P_TERM_BG]), term_fg: rgb(p.named[P_TERM_FG]), ansi
+        ed_bg: rgb(editor), ed_text: rgb(text), ed_caret: rgb(text)
+        ed_selection: rgb(mix(editor, accent, 26.0)), ed_line: rgb(mix(editor, text, 5.0))
+        ed_gutter: rgb(readable(p.named[P_FAINT], syntax.grounds, text, GUTTER_FLOOR)), ed_gutter_on: rgb(text), ed_bracket: rgb(mix(editor, accent, 30.0))
+        ed_match: rgb(mix(editor, amber, 28.0)), ed_match_on: rgb(mix(editor, needs, 40.0))
+        ed_added: rgb(p.named[P_GIT]), ed_modified: rgb(p.named[P_GIT + 1]), ed_deleted: rgb(p.named[P_GIT + 2])
+        syn_comment: syntax.on(p.named[P_FAINT]), syn_keyword: syntax.on(p.ansi[9]), syn_control: syntax.on(p.ansi[13]), syn_string: syntax.on(p.ansi[10])
+        syn_number: syntax.on(p.ansi[13]), syn_type: syntax.on(p.ansi[14]), syn_function: syntax.on(p.ansi[11]), syn_property: syntax.on(p.ansi[12])
+        syn_constant: syntax.on(p.ansi[13]), syn_meta: syntax.on(p.named[P_MUTED])
+    }
+}

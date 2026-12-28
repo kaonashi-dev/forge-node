@@ -1,0 +1,273 @@
+namespace forge
+
+// What a ⌘-click on terminal output opens. The daemon sends rendered cells, which carry no OSC 8
+// address, so links are read from the text of the one line under the pointer.
+
+/// Rows a soft wrap is followed either way: a screen of wrapped prose is not joined on every move.
+const WRAP_LIMIT: i64 = 8
+
+@derive(Eq)
+pub enum LinkTo {
+    Web(str)
+    /// `path` is relative to the checkout.
+    File { workspace: Id, path: str, line: Option<u64> }
+}
+
+/// Cells `from..to` of one line.
+@derive(Copy, Eq)
+pub struct LinkSpan { pub line: i64, pub from: u64, pub to: u64 }
+
+@derive(Eq)
+pub struct TermLink { pub to: LinkTo, pub spans: Vec<LinkSpan> }
+
+/// A checkout a path may be under.
+pub struct LinkRoot { pub id: Id, pub path: str }
+
+/// One logical line: its characters, and the cells each was drawn in.
+priv struct LineText { chars: Vec<u32> = [], cells: Vec<LinkSpan> = [] }
+
+/// Characters `from..to` of a line, and what they open.
+pub struct Found { pub from: u64, pub to: u64, pub target: LinkTo }
+
+priv fn Grid.line_text(g: Grid, line: i64) -> LineText {
+    let first = line
+    while line - first < WRAP_LIMIT && g.wraps(first - 1) { first -= 1 }
+    let last = line
+    while last - line < WRAP_LIMIT && g.wraps(last) { last += 1 }
+    let out = LineText {}
+    for at in first..=last {
+        for col in 0..g.cols {
+            let cell = g.line_at(at, col)
+            if cell.flags & WIDE_SPACER != 0 { continue }
+            let span = LinkSpan { line: at, from: col, to: col + if cell.flags & WIDE != 0 { 2 } else { 1 } }
+            let glyph = ""
+            g.push_glyph(cell, mut glyph)
+            for ch: u32 in glyph.chars() { out.chars.push(ch); out.cells.push(span) }
+        }
+    }
+    out
+}
+
+/// The link drawn over a cell. `roots` starts with the terminal's own checkout, which a relative
+/// path is read against.
+pub fn Grid.link_at(g: Grid, at: Spot, roots: Vec<LinkRoot>) -> Option<TermLink> {
+    if at.line >= g.rows.to_i64() || at.col >= g.cols { return .None }
+    let text = g.line_text(at.line)
+    let .Some(ix) = text.cells.find_index({ c => c.line == at.line && at.col >= c.from && at.col < c.to }) else { return .None }
+    for f in move links_in(text.chars, roots) {
+        if ix < f.from || ix >= f.to { continue }
+        let spans: Vec<LinkSpan> = []
+        for i in f.from..f.to {
+            let c = text.cells[i]
+            let n = spans.len()
+            if n > 0 && spans[n - 1].line == c.line { spans[n - 1].to = c.to } else { spans.push(c) }
+        }
+        return .Some(TermLink { to: f.target.clone(), spans })
+    }
+    .None
+}
+
+/// Every link of a line. A web address wins over a path inside it.
+pub fn links_in(text: Vec<u32>, roots: Vec<LinkRoot>) -> Vec<Found> {
+    let out = web_links(text)
+    let webs = out.len()
+    for p in move file_links(text, roots) {
+        let inside = false
+        for i in 0..webs { if p.from < out[i].to && out[i].from < p.to { inside = true } }
+        if !inside { out.push(p) }
+    }
+    out
+}
+
+priv fn is_blank(c: u32) -> bool { c <= 32 || c == 0xA0 || c == 0x3000 }
+
+priv fn one_of(c: u32, set: str) -> bool { c < 128 && set.contains(std.text.from_scalar(c)) }
+
+priv fn slice_text(text: Vec<u32>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push_scalar(text[i]) }
+    out
+}
+
+priv fn has_at(text: Vec<u32>, at: u64, lower: str) -> bool {
+    if at + lower.len() > text.len() { return false }
+    for i in 0..lower.len() {
+        let c = text[at + i]
+        let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != lower.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+const WEB_STOPS: str = "<>\"'`)]"
+const SENTENCE_MARKS: str = ".,;:!?"
+
+priv fn web_links(text: Vec<u32>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let scheme = if has_at(text, at, "https://") { "https://" } else if has_at(text, at, "http://") { "http://" } else { at += 1; continue }
+        let host = at + scheme.len()
+        let end = host
+        while end < text.len() && !is_blank(text[end]) && !one_of(text[end], WEB_STOPS) { end += 1 }
+        let to = end
+        while to > host && one_of(text[to - 1], SENTENCE_MARKS) { to -= 1 }
+        if to > host && text[host] != '/' {
+            out.push(Found { from: at, to, target: .Web("$scheme${slice_text(text, host, to)}") })
+        }
+        at = end
+    }
+    out
+}
+
+const PATH_STOPS: str = "\"'`()[]{}<>,;|&=*"
+const PATH_TAIL: str = ".,;:!?'\""
+
+priv fn file_links(text: Vec<u32>, roots: Vec<LinkRoot>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && !is_blank(text[end]) && !one_of(text[end], PATH_STOPS) { end += 1 }
+        if end == at { at += 1; continue }
+        let to = end
+        while to > at && one_of(text[to - 1], PATH_TAIL) { to -= 1 }
+        if to > at && file_named(slice_text(text, at, to), roots) is .Some(target) { out.push(Found { from: at, to, target }) }
+        at = end
+    }
+    out
+}
+
+/// What a word names when it reads as a path in one of the checkouts.
+priv fn file_named(word: str, roots: Vec<LinkRoot>) -> Option<LinkTo> {
+    if word.starts_with("-") { return .None }
+    let (body, line) = split_line(word)
+    if has_scheme(body) && !body.starts_with("file://") { return .None }
+    let explicit = body.starts_with("./") || body.starts_with("/") || body.starts_with("~/") || body.starts_with("file://")
+    let .Some((root, path)) = place_in(body, roots) else { return .None }
+    if !explicit && !looks_like_file(path) { return .None }
+    .Some(.File { workspace: roots[root].id, path, line })
+}
+
+/// Cuts a trailing `:12` off a word; the word before it must not be empty.
+priv fn cut_number(word: str) -> Option<(str, u64)> {
+    let at = (try word.rfind(":")).ok() ?? 0
+    if at == 0 { return .None }
+    match (try word[at + 1..word.len()].parse_u64()).ok() {
+        .Some(n) => .Some((word[0..at].clone(), n))
+        .None => .None
+    }
+}
+
+/// `path#L12`, `path:12` and `path:12:5`, whose column is dropped.
+priv fn split_line(word: str) -> (str, Option<u64>) {
+    let hash = (try word.rfind("#L")).ok() ?? (try word.rfind("#l")).ok() ?? 0
+    if hash > 0 && (try word[hash + 2..word.len()].parse_u64()).ok() is .Some(n) { return (word[0..hash].clone(), .Some(n)) }
+    let .Some((body, last)) = cut_number(word) else { return (word.clone(), .None) }
+    if cut_number(body) is .Some((path, line)) { return (path, .Some(line)) }
+    (body, .Some(last))
+}
+
+priv fn has_scheme(word: str) -> bool {
+    let at = (try word.find("://")).ok() ?? 0
+    if at == 0 || !std.text.is_ascii_alpha(word.byte(0)) { return false }
+    for i in 0..at {
+        let b = word.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+const EXTENSION_MAX: u64 = 10
+
+/// Without this every `cargo check/clippy`, `@scope/package` and `1.4.1` in a sentence is a link.
+/// A path with a folder may have a one-letter extension; a bare name may not.
+priv fn looks_like_file(path: str) -> bool {
+    let name = base_name(path)
+    let .Some(dot) = (try name.rfind(".")).ok() else { return false }
+    let size = name.len() - dot - 1
+    if size == 0 || size > EXTENSION_MAX || !std.text.is_ascii_alpha(name.byte(dot + 1)) { return false }
+    for i in dot + 1..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) { return false } }
+    size >= 2 || path.contains("/")
+}
+
+priv fn parts_of(path: str) -> Vec<str> { [part.clone() for part in path.split("/") if !part.is_empty()] }
+
+/// `parts[from..]` as a relative path, refused when it is empty or climbs out.
+priv fn relative(parts: Vec<str>, from: u64) -> Option<str> {
+    if from >= parts.len() { return .None }
+    let out = ""
+    for i in from..parts.len() {
+        if parts[i] == ".." { return .None }
+        if i > from { out.push("/") }
+        out.push(parts[i])
+    }
+    .Some(out)
+}
+
+priv fn starts_with_parts(parts: Vec<str>, head: Vec<str>, from: u64) -> bool {
+    if head.len() - from > parts.len() { return false }
+    for i in from..head.len() { if parts[i - from] != head[i] { return false } }
+    true
+}
+
+/// The checkout a path is in and the path from there. A `~/` or absolute path may name any
+/// checkout, and the deepest one that holds it wins; a relative one is in the first.
+priv fn place_in(word: str, roots: Vec<LinkRoot>) -> Option<(u64, str)> {
+    if roots.is_empty() { return .None }
+    let path = if word.starts_with("file://") { word[7..word.len()].clone() } else { word.clone() }
+    while path.starts_with("./") { path = path[2..path.len()].clone() }
+    let home = path.starts_with("~/")
+    let parts = parts_of(if home { path[2..path.len()].clone() } else { path.clone() })
+    if !home && !path.starts_with("/") { return if relative(parts, 0) is .Some(rest) { .Some((0, rest)) } else { .None } }
+    let best: Option<(u64, u64)> = .None
+    for i in 0..roots.len() {
+        let root = parts_of(roots[i].path)
+        // The home folder is not known here, so `~/` may stand for any number of a root's first folders.
+        for skip in 0..root.len() {
+            if skip > 0 && !home { break }
+            let depth = root.len() - skip
+            if !starts_with_parts(parts, root, skip) { continue }
+            if if best is .Some((_, so_far)) { depth > so_far } else { true } { best = .Some((i, depth)) }
+            break
+        }
+    }
+    let .Some((root, depth)) = best else { return .None }
+    if relative(parts, depth) is .Some(rest) { .Some((root, rest)) } else { .None }
+}
+
+// ---- In the window
+
+/// The checkouts a path in this terminal may be under, its own first.
+priv fn App.link_roots(s: App) -> Vec<LinkRoot> {
+    let own = if s.store.session_ix(s.session) is .Some(ix) { s.store.sessions[ix].workspace } else { s.workspace }
+    let out: Vec<LinkRoot> = []
+    for w in s.store.workspaces { if w.id == own { out.push(LinkRoot { id: w.id, path: w.path.clone() }) } }
+    for w in s.store.workspaces { if w.id != own { out.push(LinkRoot { id: w.id, path: w.path.clone() }) } }
+    out
+}
+
+pub fn App.link_under(s: App, at: Spot) -> Option<TermLink> { s.term.grid.link_at(at, s.link_roots()) }
+
+/// Reads the link under the pointer again, after the pointer, ⌘ or the text under them moved.
+pub fn App.hover_link(mut s: App) {
+    s.term.link = if s.term.held.cmd && s.term.pointer is .Some(at) { s.link_under(at) } else { .None }
+}
+
+pub fn App.open_link(mut s: App, move to: LinkTo, mut c: ui.Cmds<Msg>) {
+    s.term.link = .None
+    match move to {
+        .Web(url) => s.ask_for(.Browse(url))
+        .File { workspace, path, line } => s.files_update(.OpenAt { workspace, path, line }, mut c)
+    }
+}
+
+pub fn App.paint_link(s: App, mut v: ui.View<Msg>, x: Term) {
+    let .Some(link) = x.link else { return }
+    for span in link.spans {
+        let row = span.line + x.scroll.to_i64()
+        if row < 0 || row >= x.grid.rows.to_i64() { continue }
+        let at = ui.Rect.new(TERM_PAD + span.from.to_f32() * x.cell_w, (row.to_f32() + 1.0) * x.cell_h - 2.0, (span.to - span.from).to_f32() * x.cell_w, 1.0)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: s.theme.term_fg })
+    }
+}

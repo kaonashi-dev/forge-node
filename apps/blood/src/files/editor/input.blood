@@ -1,0 +1,143 @@
+namespace forge
+
+// What a person does to an editor session, as named keys and document places rather than bytes:
+// the editor process owns the text, the caret and the selection, so nothing is applied here.
+
+/// A key the editor knows by name. `Char` is a Unicode scalar.
+@derive(Copy, Eq, Show)
+pub enum EdKey { Char(u32), Enter, Tab, Backspace, Delete, Escape, Left, Right, Up, Down, Home, End, PageUp, PageDown, Insert, Function(u8) }
+
+@derive(Copy, Eq, Show)
+pub enum EdPointer { Down, Drag, Up }
+
+/// The modifier bits of `domain::editor_modifiers`.
+pub const ED_SHIFT: u8 = 1
+pub const ED_CONTROL: u8 = 2
+pub const ED_ALT: u8 = 4
+pub const ED_META: u8 = 8
+
+@derive(Eq)
+pub enum EdInput {
+    Key { key: EdKey, mods: u8 }
+    /// Committed text: a paste, or what an input method resolved to.
+    Text(str)
+    Pointer { kind: EdPointer, line: u64, column: u64, mods: u8 }
+    /// Whole lines, down when positive.
+    Wheel(i64)
+    Focus(bool)
+    ToggleFold(u64)
+}
+
+/// What the find panel asks of an editor session; the editor owns the search and its count.
+@derive(Eq)
+pub enum EdFind {
+    Set { pattern: str, case: bool, word: bool, regex: bool }
+    Next
+    Previous
+    /// Closes the panel and its marks, keeping the pattern.
+    Close
+}
+
+/// What the window's editor chords ask of the editor, each as the editor's own key.
+@derive(Copy, Eq, Show)
+pub enum EdChord { Definition, Back, Copy, NextOccurrence, AllOccurrences, Comment, FindNext, FindPrevious }
+
+pub fn EdChord.input(c: EdChord) -> EdInput {
+    match c {
+        .Definition => .Key { key: .Function(12), mods: 0 }
+        // Alt-O rather than Alt-D, which ⌥ turns into `∂`.
+        .Back => .Key { key: .Char('o'), mods: ED_ALT }
+        .Copy => .Key { key: .Char('c'), mods: ED_CONTROL }
+        .NextOccurrence => .Key { key: .Char('d'), mods: ED_CONTROL }
+        .AllOccurrences => .Key { key: .Char('l'), mods: ED_ALT }
+        // Ctrl-_ is what a PTY carries for Ctrl-/, the editor's comment key.
+        .Comment => .Key { key: .Char('_'), mods: ED_CONTROL }
+        .FindNext => .Key { key: .Char('n'), mods: ED_CONTROL }
+        .FindPrevious => .Key { key: .Char('b'), mods: ED_CONTROL }
+    }
+}
+
+/// The letters `forge-editor` binds with Alt.
+const ED_ALT_LETTERS: str = "cdfilnopw"
+
+pub fn ed_mods(m: ui.Mods) -> u8 {
+    (if m.shift { ED_SHIFT } else { 0 }) | (if m.ctrl { ED_CONTROL } else { 0 }) | (if m.opt { ED_ALT } else { 0 }) | (if m.cmd { ED_META } else { 0 })
+}
+
+priv fn ascii_lower32(ch: u32) -> u32 { if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch } }
+
+/// The editor's key table is Ctrl-based, so a ⌘ chord goes as the Ctrl key that does the same there.
+/// An unclaimed chord stays the window's; ⌘V is the window's paste.
+pub fn ed_command_chord(ch: u32, mods: ui.Mods) -> Option<u32> {
+    let low = ascii_lower32(ch)
+    if low == '/' || (low == '?' && mods.shift) { return if mods.opt { .None } else { .Some('_') } }
+    if mods.opt {
+        if mods.shift { return .None }
+        return match low { 'f' => .Some('r'), 'l' => .Some('g'), _ => .None }
+    }
+    if mods.shift { return match low { 'g' => .Some('b'), 'z' => .Some('y'), _ => .None } }
+    match low {
+        'g' => .Some('n')
+        's' | 'c' | 'x' | 'f' | 'a' | 'z' => .Some(low)
+        _ => .None
+    }
+}
+
+/// A key press as editor input, or none to leave it to the window.
+pub fn ed_key_input(key: ui.KeyIn, mods: ui.Mods) -> Option<EdInput> {
+    let bits = ed_mods(mods)
+    let named: EdKey = match key {
+        .Char { ch } => {
+            if mods.cmd {
+                if mods.ctrl { return .None }
+                return match ed_command_chord(ch, mods) { .Some(c) => .Some(.Key { key: .Char(c), mods: ED_CONTROL }), .None => .None }
+            }
+            if mods.opt && !mods.ctrl {
+                if ch == '/' && !mods.shift { return .Some(EdChord.Comment.input()) }
+                let low = ascii_lower32(ch)
+                if low < 128 && ED_ALT_LETTERS.contains(std.text.from_scalar(low)) { return .Some(.Key { key: .Char(low), mods: bits }) }
+                return .None
+            }
+            .Char(ch)
+        }
+        .Space => if mods.cmd { return .None } else { .Char(' ') }
+        .Enter => .Enter
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Escape => .Escape
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Insert => .Insert
+        .F { n } => .Function(n)
+        _ => return .None
+    }
+    .Some(.Key { key: named, mods: bits })
+}
+
+/// Typed text as editor input. `option` says ⌥ is held: an Alt letter macOS composed into a symbol
+/// nobody types (⌥C is `ç`) is the Alt chord, and any other ⌥ character is text, because ⌥ is how a
+/// Spanish layout types `@`.
+pub fn ed_text_input(text: str, option: bool) -> Option<EdInput> {
+    if text.is_empty() { return .None }
+    if option {
+        if text == "÷" { return .Some(EdChord.Comment.input()) }
+        if option_key(text) is .Some(base) && ED_ALT_LETTERS.contains(std.text.from_scalar(base)) { return .Some(.Key { key: .Char(base), mods: ED_ALT }) }
+    }
+    let only: Option<u32> = .None
+    let n: u64 = 0
+    for c: std.text.Char in text.chars() {
+        only = .Some(c)
+        n += 1
+    }
+    if n == 1 && only is .Some(ch) && ch >= 32 && ch != 127 { return .Some(.Key { key: .Char(ch), mods: 0 }) }
+    let clean = ""
+    for c: std.text.Char in text.chars() { if c >= 32 && c != 127 { std.text.push_char(mut clean, c) } }
+    if clean.is_empty() { .None } else { .Some(.Text(move clean)) }
+}

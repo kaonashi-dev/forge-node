@@ -1,0 +1,36 @@
+namespace forge
+
+test "the derivation gives every built-in theme its own roles" {
+    for i in 0..THEMES.len {
+        let id = THEMES[i].id
+        let (.Some(own), .Some(palette)) = (theme_named(id), palette_named(id)) else { fail std.NotFound {} }
+        assert palette.theme() == own
+    }
+}
+
+test "an edited theme matches the variants in themes.json, and is written so that it reads back" {
+    for (base, key, value, contrast, expected) in VARIANTS {
+        let palette = palette_named(base).get()?
+        let which: Option<ThemeInk> = match key { "accent" => .Some(.Accent), "bg" => .Some(.Background), "text" => .Some(.Foreground), _ => .None }
+        if which is .Some(ink) { palette = palette.with(ink, read_hex(value).get()?) }
+        let made = CustomTheme.of("Fixture", palette, contrast)
+        let .Ok(theirs) = CustomTheme.read(expected) else { fail std.NotFound {} }
+        assert made == theirs
+        let .Ok(back) = CustomTheme.read(made.pretty()) else { fail std.NotFound {} }
+        assert back == made
+    }
+}
+
+priv fn why(source: str) -> str { match CustomTheme.read(source) { .Ok(_) => "", .Err(text) => text } }
+
+test "a theme that cannot be used says what is wrong with it" {
+    let good = CustomTheme.of("Mine", palette_named("ocean").get()?, 60).json()
+    assert why(good) == ""
+    assert why("{") == "Invalid JSON. Check commas and quotation marks."
+    assert why(good.replace("\"Mine\"", "\"  \"")) == "Theme name must contain 1–60 characters."
+    assert why(good.replace("\"dark\"", "\"dim\"")) == "Mode must be \"light\" or \"dark\"."
+    assert why("{\"name\":\"x\",\"mode\":\"dark\"}") == "A palette object is required. Download a theme for all fields."
+    assert why(good.replace("\"accent\":\"#", "\"accent\":\"")) == "palette.accent must be a #RRGGBB color."
+    assert why(good.replace("\"contrast\":60", "\"contrast\":101")) == "Theme contrast must be an integer between 0 and 100."
+    assert why(" ".repeat(THEME_BYTES + 1)) == "Theme JSON must be 16 KB or smaller."
+}

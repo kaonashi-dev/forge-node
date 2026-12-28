@@ -1,0 +1,193 @@
+namespace forge
+
+/// What a review reads: a checkout's changes, or one pull request seen from it. Runs of one lane
+/// follow each other; a lane is what a person reopens.
+@derive(Copy, Eq, Show, std.Hash)
+pub enum ReviewLane { Changes, Pull(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum ReviewState { Queued, Running, Completed, Failed, Cancelled, Interrupted, Unknown }
+
+@derive(Copy, Eq, Show)
+pub enum ReviewStage { Diff, Pack, Model, Validate, Other }
+
+@derive(Copy, Eq, Show)
+pub enum Severity { P0, P1, P2, Nit }
+
+@derive(Copy, Eq, Show)
+pub enum ReviewVerdict { Block, Review, Ok }
+
+@derive(Copy, Eq, Show)
+pub enum Depth { Quick, Standard, Deep }
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Fix, Accepted, FalsePositive }
+
+@derive(Copy, Eq, Show)
+pub enum Reaction { Up, Down }
+
+/// One line of thought the reviewers were sent after, and why.
+@derive(Eq, Show)
+pub struct Hypothesis { pub name: str, pub reason: str }
+
+/// What the reviewers saw of the change, and what they could not.
+pub struct Coverage {
+    pub included: Vec<str> = []
+    pub excluded: Vec<str> = []
+    pub truncated: Vec<str> = []
+    pub redactions: u64 = 0
+    pub notes: Vec<str> = []
+    /// Findings whose evidence was not in the change. They are never shown as findings.
+    pub unverified: u64 = 0
+    pub hypotheses: Vec<Hypothesis> = []
+    pub scope: str = ""
+}
+
+pub struct DiagramNode { pub id: str, pub label: str }
+
+pub struct DiagramEdge { pub from: str, pub to: str, pub label: str }
+
+pub struct Diagram {
+    pub kind: str
+    pub title: str
+    pub nodes: Vec<DiagramNode> = []
+    pub edges: Vec<DiagramEdge> = []
+}
+
+pub struct ReviewRun {
+    pub id: Id
+    pub workspace: Id
+    pub lane: ReviewLane = .Changes
+    /// The base a person or a pull request named; empty for the repository's own.
+    pub base: str = ""
+    pub head: str = ""
+    pub depth: str = ""
+    pub preset: str = ""
+    pub provider: str = ""
+    pub state: ReviewState = .Queued
+    pub stage: Option<ReviewStage> = .None
+    pub summary: str = ""
+    /// Out of five.
+    pub score: Option<f32> = .None
+    pub verdict: Option<ReviewVerdict> = .None
+    pub error: str = ""
+    /// The reviewer's session, once it is launched.
+    pub session: Id = Id {}
+    pub coverage: Coverage = Coverage {}
+    pub created: u64 = 0
+    /// 0 until it ends.
+    pub finished: u64 = 0
+    pub diagrams: Vec<Diagram> = []
+    pub auto_approvable: bool = false
+    pub checks: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Trigger { pub kind: str, pub words: str }
+
+pub struct Finding {
+    /// Its place in its own run: another run's same number is another finding.
+    pub id: u64
+    pub path: str = ""
+    /// None is about the whole file.
+    pub line: Option<u64> = .None
+    pub severity: Severity = .P2
+    pub category: str = ""
+    pub rule: str = ""
+    /// From 0 to 1.
+    pub confidence: f32 = 0.0
+    pub title: str = ""
+    pub body: str = ""
+    pub evidence: str = ""
+    pub suggestion: str = ""
+    pub fresh: bool = false
+    pub reaction: Option<Reaction> = .None
+    pub decision: Option<Decision> = .None
+    pub reason: str = ""
+    pub hypothesis: str = ""
+    pub kb: str = ""
+    pub trigger: Option<Trigger> = .None
+}
+
+/// A finished run with what it found.
+pub struct Report {
+    pub run: Id
+    pub findings: Vec<Finding> = []
+    /// What the lane's last run reported and this one no longer does.
+    pub resolved: Vec<Finding> = []
+    /// Whether there is an earlier run to tell new findings from old ones by.
+    pub compared: bool = false
+}
+
+pub struct ReviewPreset {
+    pub id: str
+    pub name: str
+    pub detail: str = ""
+    /// The depth it always runs at.
+    pub depth: Option<Depth> = .None
+}
+
+pub struct ReviewRule { pub title: str, pub severity: Severity, pub enabled: bool }
+
+/// Findings of this shape are left out, because a person called one a false positive.
+@derive(Eq, Show)
+pub struct Suppression { pub kind: str, pub value: str, pub severity: str, pub reason: str }
+
+/// What the repository and the project say about their reviews.
+pub struct ReviewConfig {
+    pub context: str = ""
+    pub preset: str = ""
+    pub presets: Vec<ReviewPreset> = []
+    pub rules: Vec<ReviewRule> = []
+    pub errors: Vec<str> = []
+    pub suppressions: Vec<Suppression> = []
+}
+
+pub struct CheckTarget {
+    pub name: str
+    pub exit: Option<i64> = .None
+    pub millis: u64 = 0
+    pub timed_out: bool = false
+    pub out: str = ""
+    pub err: str = ""
+}
+
+/// One run of the repository's own checks inside the sandbox.
+pub struct ChecksRun {
+    pub id: str
+    pub workspace: Id
+    pub targets: Vec<CheckTarget> = []
+    pub error: str = ""
+    /// The hash of a `checks.toml` no person has approved, so none of it ran.
+    pub unapproved: Option<str> = .None
+}
+
+pub struct KbFile { pub file: str, pub content: str }
+
+pub struct GraphNode { pub path: str, pub name: str, pub line: u64, pub file: bool }
+
+pub fn ReviewState.over(x: ReviewState) -> bool { match x { .Queued | .Running => false, _ => true } }
+
+pub fn ReviewRun.running(r: ReviewRun) -> bool { !r.state.over() }
+
+/// A dismissed finding counts for nothing; an accepted one still stands.
+pub fn Finding.stands(f: Finding) -> bool { f.decision != .Some(.FalsePositive) }
+
+/// Fixers never get nits.
+pub fn Finding.to_fix(f: Finding) -> bool { f.stands() && f.severity != .Nit }
+
+pub fn Severity.rank(x: Severity) -> u64 { match x { .P0 => 0, .P1 => 1, .P2 => 2, .Nit => 3 } }
+
+priv fn ReviewRun.progress(r: ReviewRun) -> u64 {
+    if r.state.over() { return 10 }
+    match r.stage { .None => 0, .Some(.Diff) => 1, .Some(.Pack) => 2, .Some(.Model) => 3, .Some(.Validate) => 4, .Some(.Other) => 1 }
+}
+
+/// An event can overtake a reply, so a run never goes back to an earlier stage.
+pub fn ReviewRun.follows(next: ReviewRun, held: ReviewRun) -> bool { next.progress() >= held.progress() }
+
+/// The checkout moved since the run read it. Unknown is not stale, and a pull request's head is not
+/// this checkout's.
+pub fn ReviewRun.is_stale(r: ReviewRun, head: str) -> bool { r.lane == .Changes && !head.is_empty() && head != r.head }
+
+pub fn CheckTarget.passed(x: CheckTarget) -> bool { !x.timed_out && x.exit == .Some(0) }

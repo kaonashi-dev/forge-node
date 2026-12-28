@@ -1,0 +1,46 @@
+namespace forge
+
+/// The component kit's own hairline marks, thinner than the app's glyphs, on a 16 unit square.
+@derive(Copy, Eq)
+pub enum ThinMark { Search, Close, Down, Right, Up }
+
+pub fn thin_mark(mut v: ui.View<Msg>, key: str, m: ThinMark, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: ICON_BUTTON, h: ICON_BUTTON }) { mut c => draw_thin(mut c, m, 0.0, 0.0, 1.0, ink) }
+}
+
+/// A folder's mark: right when shut, turning to point down as it opens.
+pub fn thin_chevron(mut v: ui.View<Msg>, key: str, open: f32, ink: ui.Color) {
+    if open >= 1.0 { thin_mark(mut v, key, .Down, ink); return }
+    let mid = ui.canvas.Pt.new(ICON_BUTTON / 2.0, ICON_BUTTON / 2.0)
+    let angle = (open - 1.0) * QUARTER_TURN
+    v.canvas(key, ui.Size { w: ICON_BUTTON, h: ICON_BUTTON }) { mut c, _ =>
+        let st = ui.canvas.StrokeStyle { width: 1.0, ink, caps: ui.CAP_ROUND }
+        let tip = ui.canvas.Pt.new(8.0, 9.5).rotate(mid, angle)
+        c.line(ui.canvas.Pt.new(5.0, 6.5).rotate(mid, angle), tip, st)
+        c.line(tip, ui.canvas.Pt.new(11.0, 6.5).rotate(mid, angle), st)
+    }
+}
+
+/// Draws a mark with its square's corner at a point, `k` points a unit.
+pub fn draw_thin(mut c: ui.canvas.Ctx, m: ThinMark, x: f32, y: f32, k: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: k, ink, caps: ui.CAP_ROUND }
+    let lines: [(f32, f32, f32, f32); 2] = match m {
+        .Search => {
+            c.arc(ui.canvas.Pt.new(x + 6.889 * k, y + 6.889 * k), 4.889 * k, 0.0, 6.2832, st)
+            [(10.345, 10.345, 14.0, 14.0), (14.0, 14.0, 14.0, 14.0)]
+        }
+        .Close => [(4.25, 11.75, 11.75, 4.25), (11.75, 11.75, 4.25, 4.25)]
+        .Down => [(5.0, 6.5, 8.0, 9.5), (8.0, 9.5, 11.0, 6.5)]
+        .Up => [(5.0, 9.5, 8.0, 6.5), (8.0, 6.5, 11.0, 9.5)]
+        .Right => [(6.5, 5.0, 9.5, 8.0), (9.5, 8.0, 6.5, 11.0)]
+    }
+    for (ax, ay, bx, by) in lines {
+        c.line(ui.canvas.Pt.new(x + ax * k, y + ay * k), ui.canvas.Pt.new(x + bx * k, y + by * k), st)
+    }
+}
+
+pub fn thin_button(mut v: ui.View<Msg>, key: str, m: ThinMark, side: f32, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed) })
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v => thin_mark(mut v, "g", m, t.muted) }
+    v.on_click(move msg)
+}

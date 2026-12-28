@@ -2,14 +2,14 @@
 #
 # Build a distributable `Forge Node.app` bundle for macOS.
 #
-# The GUI is the Rune client in `apps/ui` (`forge-ui`); the runtime is the Rust
-# `forge-daemon`.
+# The GUI is the Blood client in `apps/blood` (`forge-blood`); the runtime is the
+# Rust `forge-daemon`. Needs the Blood toolchain (`~/.blood/bin`) and Bun.
 #
 # Outside `scripts/dev check`; the tag-triggered macOS release workflow invokes it.
 # For a local bundle:
 #
 #   scripts/package-macos                 # host-arch bundle in dist/macos/Forge Node.app
-#   scripts/package-macos --universal     # arm64 + x86_64 merged with lipo
+#   scripts/package-macos --universal     # refused: the Blood client builds for arm64 only
 #   scripts/package-macos --zip           # also produce dist/macos/ForgeNode-<ver>.zip
 #   scripts/package-macos --dry-run       # preflight only: no build, no sign, no zip
 #   scripts/package-macos --updater       # also emit the signed in-app-update artifact
@@ -20,12 +20,13 @@
 #   Forge Node.app/Contents/Info.plist
 #   Forge Node.app/Contents/PkgInfo
 #   Forge Node.app/Contents/MacOS/Forge          <- CFBundleExecutable launcher (no spaces)
-#   Forge Node.app/Contents/MacOS/forge-ui       <- Rune client
+#   Forge Node.app/Contents/MacOS/forge-blood    <- Blood client
 #   Forge Node.app/Contents/MacOS/forge-daemon   <- runtime, started by the launcher
 #   Forge Node.app/Contents/MacOS/forge-editor   <- integrated editor, spawned
 #                                                   by the daemon under a PTY
 #   Forge Node.app/Contents/MacOS/forgectl       <- orchestration client
 #   Forge Node.app/Contents/Resources/forge.icns <- repo icon by default; FORGE_ICNS overrides
+#   Forge Node.app/Contents/Resources/{fonts,icons} <- read by forge-blood at startup
 #
 # Optional signing / notarization — all parameterised by environment variables,
 # no credentials are stored or invented here. Both steps are skipped silently
@@ -48,7 +49,6 @@
 #   FORGE_ICNS        path to an .icns file to embed as Contents/Resources.
 #                     Defaults to assets/icon/forge.icns.
 #   FORGE_OUT_DIR     default: <repo>/dist/macos
-#   FORGE_UI_TARGET_DIR  cargo target for apps/ui (default: apps/ui/target)
 #   FORGE_UPDATER_KEY / FORGE_UPDATER_KEY_PATH
 #                     minisign secret key for --updater (the existing Forge key)
 
@@ -98,6 +98,7 @@ for arg in "$@"; do
 done
 
 [ "$(uname -s)" = "Darwin" ] || die "this script only runs on macOS (uname is $(uname -s))"
+[ "$universal" -eq 0 ] || die "--universal is not available: the Blood client builds for arm64 only"
 
 # xcrun --show-sdk-path can pick an SDK newer than this ld (leftover MacOSX27
 # TBD files name arm64e.x1). scripts/macos-sdk selects a linker-compatible one.
@@ -108,19 +109,21 @@ export SDKROOT
 require_cmd cargo
 require_cmd rustup
 require_cmd plutil "part of the Xcode Command Line Tools: xcode-select --install"
+PATH="$HOME/.blood/bin:$PATH"
+require_cmd blood "install Blood: https://github.com/anomalyco/blood"
+require_cmd bun "https://bun.sh"
 
 bundle_id="${FORGE_BUNDLE_ID:-dev.forgenode.forge}"
 out_dir="${FORGE_OUT_DIR:-$repo_root/dist/macos}"
 app="$out_dir/Forge Node.app"
-ui_app="$repo_root/apps/ui"
-ui_target="${FORGE_UI_TARGET_DIR:-$ui_app/target}"
+blood_app="$repo_root/apps/blood"
 root_target="${CARGO_TARGET_DIR:-$repo_root/target}"
 
 # Cargo package/binary name vs. the names users see. CFBundleExecutable is a
 # launcher named "Forge" (no spaces — Activity Monitor / force-quit) that
 # starts forge-daemon beside it. CFBundleDisplayName and the .app folder are
 # "Forge Node".
-gui_bin="forge-ui"
+gui_bin="forge-blood"
 gui_name="Forge"
 display_name="Forge Node"
 daemon_name="forge-daemon"
@@ -130,9 +133,9 @@ daemon_name="forge-daemon"
 editor_name="forge-editor"
 ctl_name="forgectl"
 
-# Rune's Metal backend needs macOS 13; that is both the Info.plist minimum and
-# what we promise installers.
-macos_min="13.0"
+# What the Blood toolchain links forge-blood against; both the Info.plist minimum
+# and what we promise installers.
+macos_min="15.0"
 
 # [workspace.package] version, unless overridden.
 version="${FORGE_VERSION:-$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/[",]/,"",$3); print $3; exit}' Cargo.toml)}"
@@ -231,8 +234,8 @@ if [ "$dry_run" -eq 1 ]; then
   for slice in "${slices[@]}"; do
     printf '    %-14s cargo build --release --locked --target %s -p daemon -p editor-cli -p forge-ctl\n' \
       "$slice" "$(rust_target_for "$slice")"
-    printf '    %-14s RUSTUP_TOOLCHAIN=%s cargo build --release --locked --manifest-path apps/ui/Cargo.toml\n' \
-      "$slice" "$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ui_app/rust-toolchain.toml")"
+    printf '    %-14s scripts/dev blood build --release --target %s\n' \
+      "$slice" "$(rust_target_for "$slice")"
   done
   printf '    gui            %s -> Contents/MacOS/%s (+ launcher %s)\n' \
     "$gui_bin" "$gui_bin" "$gui_name"
@@ -252,14 +255,9 @@ fi
 
 # ------------------------------------------------------------------ build ---
 
-ui_toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ui_app/rust-toolchain.toml")"
-[ -n "$ui_toolchain" ] || die "apps/ui/rust-toolchain.toml names no toolchain"
-
 for slice in "${slices[@]}"; do
   rust_target="$(rust_target_for "$slice")"
   require_target "$rust_target"
-  rustup target list --installed --toolchain "$ui_toolchain" 2>/dev/null | grep -qx "$rust_target" \
-    || die "rust target '$rust_target' is not installed for $ui_toolchain — run: rustup target add --toolchain $ui_toolchain $rust_target"
 
   note "building $daemon_name, $editor_name and $ctl_name (release) for $rust_target"
   cargo build --release --locked --target "$rust_target" \
@@ -273,14 +271,8 @@ for slice in "${slices[@]}"; do
     }
 
   note "building $gui_bin (release) for $rust_target"
-  RUSTUP_TOOLCHAIN="$ui_toolchain" CARGO_TARGET_DIR="$ui_target" \
-    cargo build --release --locked --manifest-path "$ui_app/Cargo.toml" --target "$rust_target" \
-    || {
-      extra=""
-      [ "$universal" -eq 1 ] \
-        && extra="; build without --universal for a $host_slice-only bundle"
-      die "Rune cargo build failed for $rust_target (SDKROOT=${SDKROOT:-<unset>})$extra"
-    }
+  BLOOD_OUT="target/$slice/$gui_bin" "$repo_root/scripts/dev" blood build --release --target "$rust_target" \
+    || die "blood build failed for $rust_target"
 done
 
 note "assembling $app (version $version, bundle id $bundle_id)"
@@ -322,7 +314,7 @@ editor_sources=()
 ctl_sources=()
 for slice in "${slices[@]}"; do
   rust_target="$(rust_target_for "$slice")"
-  gui_src="$ui_target/$rust_target/release/$gui_bin"
+  gui_src="$blood_app/target/$slice/$gui_bin"
   [ -f "$gui_src" ] || die "missing $gui_src — the release build produced no $gui_bin for $slice"
   gui_sources+=("$gui_src")
 
@@ -347,7 +339,7 @@ merge_or_copy "$app/Contents/MacOS/$ctl_name" "${ctl_sources[@]}"
 cat >"$app/Contents/MacOS/$gui_name" <<'LAUNCHER'
 #!/bin/bash
 here="$(cd "$(dirname "$0")" && pwd)"
-exec "$here/forge-ui" --daemon --spawn-daemon --daemon-bin "$here/forge-daemon" "$@"
+FORGE_DAEMON_BIN="$here/forge-daemon" exec "$here/forge-blood" "$@"
 LAUNCHER
 chmod 755 "$app/Contents/MacOS/$gui_name"
 
@@ -358,6 +350,7 @@ require_slices "$app/Contents/MacOS/$editor_name" "${slices[@]}"
 require_slices "$app/Contents/MacOS/$ctl_name" "${slices[@]}"
 
 [ -n "${FORGE_ICNS:-}" ] && cp "$FORGE_ICNS" "$app/Contents/Resources/forge.icns"
+cp -R "$blood_app/target/fonts" "$blood_app/target/icons" "$app/Contents/Resources/"
 
 write_info_plist "$app/Contents"
 printf 'APPL????' >"$app/Contents/PkgInfo"
@@ -424,7 +417,7 @@ fi
 
 # --------------------------------------------------------------- updater ----
 
-# What the Rune updater downloads and swaps in: a gzipped tar whose single
+# What the in-app updater downloads and swaps in: a gzipped tar whose single
 # top-level entry is the .app, plus its detached minisign signature. Built after
 # notarization so the archived bundle carries the stapled ticket — an unstapled
 # replacement fails Gatekeeper on the machine that installs it.

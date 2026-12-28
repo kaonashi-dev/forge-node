@@ -1,0 +1,9 @@
+namespace forge
+
+test "percentiles take the ceiling rank" {
+    let x = Samples {}
+    for n in 1..11u64 { x.push(n * 1000) }
+    assert x.at(50) == 5000
+    assert x.at(95) == 10000
+    assert x.at(100) == 10000
+}

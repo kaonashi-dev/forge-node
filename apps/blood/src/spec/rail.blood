@@ -1,0 +1,212 @@
+namespace forge
+
+priv fn rail_part(mut v: ui.View<Msg>, key: str, title: str, count: Option<u64>, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, gap: SPACE_3 }) { mut v =>
+            v.text("t", title, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle)))
+            if count is .Some(n) { v.text("n", "$n", v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+        }
+        body(mut v)
+    }
+}
+
+/// Text that wraps, in the rail's size.
+priv fn said(mut v: ui.View<Msg>, key: str, text: str, ink: ui.Color) { v.text_box(key, text, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, ink))) }
+
+priv fn spec_fact(mut v: ui.View<Msg>, key: str, label: str, value: str, t: Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        v.row("k", ui.Box { w: .Fixed(84.0), h: .Hug }) { mut v => v.text("t", label, v.style(type_style(TEXT_XSMALL, FACE, t.subtle))) }
+        said(mut v, "v", value, t.text)
+    }
+}
+
+pub fn App.draw_spec_rail(s: App, mut v: ui.View<Msg>, r: SpecRun, x: SpecDetail) {
+    let t: view Theme = s.theme
+    let wide = s.spec_rail_w()
+    let room = wide - SPACE_6 * 2.0
+    let edge = v.style(ui.Style { bg: .Some(t.surface), radius: RADIUS_LG })
+    v.scroll("rail-${r.id.key()}-${r.stage}", ui.Box { w: .Fixed(wide - SPACE_4), h: .Fill, gap: SPACE_6, pad: ui.Insets.all(SPACE_5), style: edge }) { mut v =>
+        if r.attention is .Some(why) {
+            v.row("attention", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, pad: ui.Insets.all(SPACE_4), style: v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.needs_you.soft) }) }) { mut v =>
+                glyph(mut v, "i", .NeedsYou, ICON_ROW, t.needs_you.solid)
+                said(mut v, "t", why, t.text)
+            }
+        }
+        if s.spec.load == .Failed {
+            rail_part(mut v, "stale", "The last change could not be read", .None, t) { mut v =>
+                said(mut v, "why", s.spec.error, t.danger.text)
+                v.row("b", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, SPACE_2) }) { mut v => kit_button(mut v, "again", "Read it again", .Outline, .Small, true, t, .Spec(.Open(r.id))) }
+            }
+        }
+        let form: view Option<GateForm> = s.spec.form
+        match r.stage {
+            .SpecGate => {
+                s.draw_doc_facts(mut v, r)
+                if r.sets_options() && form is .Some(f) { s.draw_options(mut v, r, f, room) }
+            }
+            .PlanGate => {
+                draw_planned(mut v, x, t)
+                if form is .Some(f) { s.draw_options(mut v, r, f, room) }
+            }
+            .ResultGate => if form is .Some(f) { s.draw_result_choices(mut v, r, x, f) }
+            _ => ()
+        }
+        if r.stage != .SpecGate { s.draw_run_facts(mut v, r, x) }
+    }
+}
+
+// ---- The first gate
+
+priv fn App.draw_doc_facts(s: App, mut v: ui.View<Msg>, r: SpecRun) {
+    let t: view Theme = s.theme
+    let m = s.spec.summary
+    if !r.warnings.is_empty() {
+        rail_part(mut v, "warnings", "Warnings", .Some(r.warnings.len()), t) { mut v => for i in 0..r.warnings.len() { said(mut v, "w$i", r.warnings[i], t.warning.text) } }
+    }
+    rail_part(mut v, "overview", "Overview", .None, t) { mut v =>
+        if r.draft is .None { spec_fact(mut v, "route", "Route", match r.route { .Short => "Short: the plan is in the spec, so this gate is both", .Standard => "Standard", .Full => "Full: one task for each capability" }, t) }
+        if !m.kind.is_empty() { spec_fact(mut v, "kind", "Kind", m.kind, t) }
+        if m.decision is .Some(what) { spec_fact(mut v, "decision", "Decision", what, t) }
+        if m.changes is .Some(what) { spec_fact(mut v, "changes", "Last save", what, t) }
+        if r.last_reason is .Some(what) { spec_fact(mut v, "asked", "Your note", what, t) }
+    }
+    rail_part(mut v, "readiness", "Readiness", .None, t) { mut v =>
+        if m.clear == 0 && m.open.is_empty() { said(mut v, "none", "The document does not rate its readiness.", t.muted) }
+        for i in 0..m.open.len() {
+            v.row("a$i", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.text("n", m.open[i].0, v.style(type_style(TEXT_XSMALL, FACE, t.text)))
+                v.space()
+                chip(mut v, "r", m.open[i].1, if m.open[i].1 == "missing" { .Danger } else { .Warning }, t)
+            }
+        }
+        if m.clear > 0 { said(mut v, "clear", if m.open.is_empty() { "All ${m.clear} areas clear" } else { "${count_of(m.clear, "other area")} clear" }, t.muted) }
+    }
+    if !m.risks.is_empty() {
+        rail_part(mut v, "risks", "Risks", .Some(m.risks.len()), t) { mut v =>
+            for i in 0..m.risks.len() {
+                let x = m.risks[i]
+                v.col("r$i", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+                    v.text("n", x.name, v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, t.text)))
+                    said(mut v, "h", x.handled, if x.weighed { t.muted } else { t.warning.text })
+                    if x.hint is .Some(why) { said(mut v, "why", "Suggested by Forge · $why", t.subtle) }
+                }
+            }
+        }
+    }
+}
+
+// ---- The second gate
+
+priv fn draw_planned(mut v: ui.View<Msg>, x: SpecDetail, t: Theme) {
+    let mono = v.style(ui.Style { font: ui.Font.sized(TEXT_SMALL, ui.FACE_MONO), color: .Some(t.text) })
+    rail_part(mut v, "planned", "Commands Forge will run", .Some(x.planned.len()), t) { mut v =>
+        if x.planned.is_empty() { said(mut v, "none", "The plan names no command.", t.warning.text) }
+        for i in 0..x.planned.len() {
+            v.row("c$i", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+                v.row("id", ui.Box { w: .Fixed(48.0), h: .Hug }) { mut v => v.text("t", x.planned[i].0, v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, t.muted))) }
+                v.text_box("cmd", x.planned[i].1, .Fill, .Hug, mono)
+            }
+        }
+        for i in 0..x.shared.len() { said(mut v, "s$i", x.shared[i], t.warning.text) }
+    }
+    if !x.manual.is_empty() {
+        rail_part(mut v, "by-hand", "You will check by hand", .Some(x.manual.len()), t) { mut v => for i in 0..x.manual.len() { said(mut v, "m$i", x.manual[i], t.text) } }
+    }
+}
+
+priv fn App.draw_options(s: App, mut v: ui.View<Msg>, r: SpecRun, f: GateForm, room: f32) {
+    let t: view Theme = s.theme
+    rail_part(mut v, "options", "How the coder works", .None, t) { mut v =>
+        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: SPACE_5 }) { mut v =>
+            labelled(mut v, "place", "Where", t) { mut v =>
+                pick_row(mut v, "p", room, [Pick { label: "New worktree", on: f.worktree, msg: .Worktree(true) }, Pick { label: "This checkout", on: !f.worktree, msg: .Worktree(false) }], t)
+                if f.worktree { entry(mut v, "branch", "Branch. Empty keeps the run's own", f.branch, t) { move text => .Spec(.Branch(move text)) } }
+            }
+            labelled(mut v, "delivery", "Delivery", t) { mut v =>
+                pick_row(mut v, "p", room, [Pick { label: d.label(), on: d == f.options.delivery, msg: .Delivery(d) } for d in [Delivery.NoCommit, Delivery.Commit, Delivery.DraftPr]], t)
+            }
+            labelled(mut v, "rounds", "Review rounds", t) { mut v => pick_row(mut v, "p", room, round_picks(f.options.rounds, { n => .Rounds(n) }), t) }
+            v.col("switches", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+                check_row(mut v, "review", "Forge Review", f.options.forge_review, t, .Spec(.Switch(.ForgeReview)))
+                check_row(mut v, "stage", "New session per stage", f.options.session_per_stage, t, .Spec(.Switch(.SessionPerStage)))
+                check_row(mut v, "offline", "Run checks without network", f.options.checks_offline, t, .Spec(.Switch(.ChecksOffline)))
+                check_row(mut v, "gate", "Save the gate as the project's gate action", f.save_gate, t, .Spec(.Switch(.SaveGate)))
+            }
+        }
+    }
+}
+
+// ---- The last gate
+
+priv fn App.draw_result_choices(s: App, mut v: ui.View<Msg>, r: SpecRun, x: SpecDetail, f: GateForm) {
+    let t: view Theme = s.theme
+    if !x.manual.is_empty() {
+        rail_part(mut v, "manual", "Manual checks you ran", .None, t) { mut v =>
+            for i in 0..x.manual.len() { wrapped_check(mut v, i, x.manual[i], f.manual.contains(x.manual[i]), t, .Spec(.Manual(x.manual[i].clone()))) }
+        }
+    }
+    let choices = r.next_choices()
+    if !r.review.is_none() && choices.contains(.AnotherRound) {
+        rail_part(mut v, "review", "Forge Review", .None, t) { mut v =>
+            let busy = s.spec.asked_review is .Some(_)
+            v.row("b", ui.Box { h: .Hug }) { mut v => kit_button(mut v, "use", if busy { "Reading its findings…" } else { "Send its findings to another round" }, .Outline, .Small, !busy, t, .Spec(.UseFindings)) }
+        }
+    }
+    rail_part(mut v, "next", "What next", .None, t) { mut v =>
+        for i in 0..choices.len() {
+            let one = choices[i]
+            let on = f.next == one
+            v.row_at("n", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4, pad: ui.Insets.xy(0.0, SPACE_1) }) { mut v =>
+                radio_ring(mut v, on, t)
+                v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+                    v.text("l", one.label(), v.style(type_style(TEXT_UI, FACE, t.text)))
+                    said(mut v, "n", one.note(), t.subtle)
+                }
+            }
+            v.on_click(.Spec(.After(one)))
+        }
+        if r.round >= r.options.rounds { said(mut v, "spent", "All ${count_of(r.options.rounds, "round")} are used.", t.subtle) }
+    }
+}
+
+/// A checkbox whose label may take several lines.
+priv fn wrapped_check(mut v: ui.View<Msg>, i: u64, label: str, on: bool, t: Theme, move msg: Msg) {
+    v.row_at("m", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+        let st = v.style(ui.Style { radius: RADIUS_SM, bg: .Some(if on { t.accent.solid } else { t.bg }), border_w: 1.0, border: .Some(if on { t.accent.solid } else { t.border_strong }) })
+        v.row("box", ui.Box { w: .Fixed(ICON_BUTTON), h: .Fixed(ICON_BUTTON), align: .Center, justify: .Center, style: st }) { mut v => if on { glyph(mut v, "on", .Done, ICON_SMALL, t.accent.fg) } }
+        said(mut v, "t", label, t.text)
+    }
+    v.on_click(move msg)
+}
+
+// ---- At any stage
+
+priv fn App.draw_run_facts(s: App, mut v: ui.View<Msg>, r: SpecRun, x: SpecDetail) {
+    let t: view Theme = s.theme
+    if r.stage == .Done && r.draft is .Some(form) {
+        rail_part(mut v, "then", "What next", .None, t) { mut v =>
+            if form == .Spec { v.row("b", ui.Box { h: .Hug }) { mut v => kit_button(mut v, "run", "Run this spec", .Contrast, .Regular, x.spec is .Some(_), t, .Spec(.RunDocument)) } }
+            said(mut v, "n", "Nothing was written into the repository. Copy the document to put it there yourself.", t.subtle)
+        }
+    }
+    if !r.deviations.is_empty() {
+        rail_part(mut v, "deviations", "Not as agreed", .Some(r.deviations.len()), t) { mut v => for i in 0..r.deviations.len() { said(mut v, "d$i", r.deviations[i], t.warning.text) } }
+    }
+    rail_part(mut v, "about", "About this run", .None, t) { mut v =>
+        if r.outcome is .Some(how) && r.stage != .ResultGate { spec_fact(mut v, "outcome", "Outcome", how.says(), t) }
+        if r.draft is .None && r.stage != .PlanGate {
+            spec_fact(mut v, "delivery", "Delivery", r.options.delivery.label(), t)
+            spec_fact(mut v, "rounds", "Rounds", if r.round == 0 { "up to ${r.options.rounds}" } else { "${r.round} of ${r.options.rounds}" }, t)
+            if r.tasks > 1 { spec_fact(mut v, "tasks", "Task", "${std.num.min(r.task + 1, r.tasks)} of ${r.tasks}", t) }
+        }
+        spec_fact(mut v, "from", "Started in", s.place(r.workspace), t)
+        if s.store.workspace_ix(r.coder_workspace) is .Some(_) {
+            spec_fact(mut v, "coder", "Coder in", s.place(r.coder_workspace), t)
+            v.row("see", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, SPACE_2) }) { mut v => kit_button(mut v, "changes", "Show its changes", .Outline, .Small, true, t, .Inspect(r.coder_workspace, .Git)) }
+        }
+        if r.last_reason is .Some(what) { spec_fact(mut v, "asked", "Your note", what, t) }
+        if s.review.run_ix(r.review) is .Some(at) {
+            v.row("reviewed", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, SPACE_2) }) { mut v => kit_button(mut v, "open", "Open its Forge Review", .Outline, .Small, true, t, .Review(.OpenRun(s.review.runs[at].id))) }
+        }
+    }
+}

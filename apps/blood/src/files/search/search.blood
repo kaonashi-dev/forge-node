@@ -1,0 +1,306 @@
+namespace forge
+
+/// Fewer characters than this match too much of a checkout to be worth asking.
+const SEARCH_MIN: u64 = 2
+const SEARCH_WAIT_MS: i64 = 250
+/// The most matches the daemon answers with.
+const SEARCH_LIMIT: u64 = 200
+pub const SEARCH_FILE_H: f32 = 26.0
+pub const SEARCH_LINE_H: f32 = 20.0
+const SEARCH_GAP_H: f32 = SPACE_3
+
+pub enum SearchMsg {
+    Show
+    Focus
+    Query(str)
+    /// The pause after a keystroke is over; only the last keystroke's counts.
+    Settled(u64)
+    Again
+    Fold(u64)
+    FoldAll
+    Wheel(f32)
+    /// Highlights the next (1) or previous (-1) match.
+    Step(i64)
+    /// Opens the highlighted match, or searches when none is.
+    Enter
+    Go(u64)
+}
+
+/// One match as the daemon sends it: its line, and a few around it.
+pub struct SearchMatch { pub path: str, pub line: u64, pub text: str, pub before: Vec<str> = [], pub after: Vec<str> = [] }
+
+pub struct SearchLine {
+    pub line: u64
+    pub code: CodeLine
+    pub hit: bool
+    /// The bytes of the line that match.
+    pub spans: Vec<(u64, u64)> = []
+}
+
+pub struct SearchFile {
+    pub path: str
+    pub mark: u64
+    pub hits: u64
+    pub lines: Vec<SearchLine>
+    pub folded: bool = false
+}
+
+/// A row of the results: a file's heading, one line of its `lines`, or the space between two runs.
+@derive(Copy, Eq, Show)
+pub enum SearchRow { File(u64), Line(u64, u64), Gap }
+
+/// ⇧⌘F: one question about the contents of the checkout.
+pub struct FileSearch {
+    pub query: str = ""
+    /// The question out or answered; an answer to any other is dropped.
+    asked: Option<(Id, str)> = .None
+    pub load: Load = .Idle
+    pub error: str = ""
+    pub files: Vec<SearchFile> = []
+    pub hits: u64 = 0
+    pub truncated: bool = false
+    /// Files changed on disk since the answer.
+    pub stale: bool = false
+    pub rows: Vec<SearchRow> = []
+    pub tops: Vec<f32> = [0.0]
+    pub scroll: f32 = 0.0
+    /// The highlighted row.
+    pub picked: Option<u64> = .None
+    typed: u64 = 0
+}
+
+pub fn FileSearch.long_enough(f: FileSearch) -> bool { std.text.char_count(f.query.trim()) >= SEARCH_MIN }
+
+/// Every occurrence of `needle` in `text`, never overlapping. ASCII case only, as the daemon's
+/// `git grep -i` runs.
+pub fn hit_spans(text: str, needle: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = needle.len()
+    if n == 0 { return out }
+    let low = std.text.ascii_lower_str(text)
+    let want = std.text.ascii_lower_str(needle)
+    let from: u64 = 0
+    loop {
+        let rest: view str = low[from..low.len()]
+        let .Some(at) = (try rest.find(want)).ok() else { return out }
+        out.push((from + at, from + at + n))
+        from += at + n
+    }
+}
+
+/// A line of a file before its runs are coloured.
+priv struct Excerpt { line: u64, text: str, hit: bool }
+
+/// Groups matches by file in the daemon's order. Context that overlaps is listed once.
+pub fn search_files_of(move matches: Vec<SearchMatch>, needle: str) -> Vec<SearchFile> {
+    let seen: Map<str, u64> = Map.new()
+    let files: Vec<SearchFile> = []
+    let lines: Vec<Vec<Excerpt>> = []
+    for m in move matches {
+        let ix = match seen.lookup(m.path) {
+            .Some(ix) => ix
+            .None => {
+                seen.insert(m.path.clone(), files.len())
+                files.push(SearchFile { mark: file_mark(base_name(m.path)), path: m.path.clone(), hits: 0, lines: [] })
+                lines.push([])
+                files.len() - 1
+            }
+        }
+        files[ix].hits += 1
+        let first = m.line.saturating_sub(m.before.len())
+        for i in 0..m.before.len() { if first + i >= 1 { lines[ix].push(Excerpt { line: first + i, text: m.before[i].clone(), hit: false }) } }
+        for i in 0..m.after.len() { lines[ix].push(Excerpt { line: m.line + 1 + i, text: m.after[i].clone(), hit: false }) }
+        lines[ix].push(Excerpt { line: m.line, text: m.text.clone(), hit: true })
+    }
+    let ix: u64 = 0
+    for held in move lines {
+        files[ix].lines = coloured(files[ix].path, move held, needle)
+        ix += 1
+    }
+    files
+}
+
+/// Sorts a file's lines, drops repeats, and colours each run of neighbours as one text, so a comment
+/// that spans lines is coloured across them.
+priv fn coloured(path: str, move held: Vec<Excerpt>, needle: str) -> Vec<SearchLine> {
+    held.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else if a.hit == b.hit { .Equal } else if a.hit { .Less } else { .Greater } }
+    held.dedup_by { a, b => a.line == b.line }
+    let out: Vec<SearchLine> = []
+    let from: u64 = 0
+    for i in 0..held.len() {
+        if i + 1 < held.len() && held[i + 1].line == held[i].line + 1 { continue }
+        let run = lex_lines(std.text.join([held[k].text.clone() for k in from..=i], "\n"), CodeLex.for_file(path, ""))
+        let at = from
+        for code in move run {
+            if at > i { break }
+            let hit = held[at].hit
+            let spans = if hit { hit_spans(code.text, needle) } else { [] }
+            out.push(SearchLine { line: held[at].line, code: move code, hit, spans: move spans })
+            at += 1
+        }
+        from = i + 1
+    }
+    out
+}
+
+pub fn FileSearch.list(mut f: FileSearch) {
+    f.rows.clear()
+    f.tops = [0.0]
+    f.picked = .None
+    for ix in 0..f.files.len() {
+        f.push_row(.File(ix), SEARCH_FILE_H)
+        if !f.files[ix].folded {
+            let n = f.files[ix].lines.len()
+            for i in 0..n {
+                if i > 0 && f.files[ix].lines[i].line != f.files[ix].lines[i - 1].line + 1 { f.push_row(.Gap, SEARCH_GAP_H) }
+                f.push_row(.Line(ix, i), SEARCH_LINE_H)
+            }
+        }
+        f.push_row(.Gap, SEARCH_GAP_H)
+    }
+}
+
+priv fn FileSearch.push_row(mut f: FileSearch, row: SearchRow, height: f32) {
+    f.rows.push(row)
+    f.tops.push(height_of(f.tops) + height)
+}
+
+/// `3 matches in 2 files`, and whether there are more.
+pub fn FileSearch.summary(f: FileSearch) -> str {
+    if f.load != .Ready || f.files.is_empty() { return "" }
+    let found = "${f.hits} ${if f.hits == 1 { "match" } else { "matches" }} in ${count_of(f.files.len(), "file")}"
+    if f.truncated { "$found — stopped at the hit budget" } else { found }
+}
+
+pub fn FileSearch.all_folded(f: FileSearch) -> bool { !f.files.is_empty() && f.files.all { x => x.folded } }
+
+priv fn FileSearch.is_hit(f: FileSearch, row: u64) -> bool {
+    match f.rows[row] { .Line(file, line) => f.files[file].lines[line].hit, _ => false }
+}
+
+/// The next match row after the highlighted one, or before it; it stops at the ends.
+priv fn FileSearch.step(mut f: FileSearch, by: i64) {
+    let n = f.rows.len()
+    if by > 0 {
+        let from = match f.picked { .Some(at) => at + 1, .None => 0 }
+        for i in from..n { if f.is_hit(i) { f.picked = .Some(i); return } }
+        return
+    }
+    let .Some(from) = f.picked else { return }
+    for back in 1..=from { if f.is_hit(from - back) { f.picked = .Some(from - back); return } }
+    f.picked = .None
+}
+
+// ---- In the app
+
+/// Asks when the question is new, or when `again` wants it asked regardless.
+priv fn App.search_contents(mut s: App, again: bool) {
+    if !s.files.search.long_enough() || s.workspace.is_none() { return }
+    let query = s.files.search.query.trim()
+    let now = Option<(Id, str)>.Some((s.workspace, query.clone()))
+    if !again && s.files.search.asked == now { return }
+    s.files.search.asked = move now
+    s.files.search.load = .Loading
+    s.files.search.error = ""
+    s.send(.Search { workspace: s.workspace, query: move query, kind: "Content", limit: SEARCH_LIMIT })
+}
+
+priv fn App.search_waits_for(s: App, workspace: Id, query: str) -> bool {
+    match s.files.search.asked { .Some((where, text)) => where == workspace && text == query, .None => false }
+}
+
+pub fn App.search_reply(mut s: App, workspace: Id, query: str, d: msgpack.Doc, body: msgpack.Node) {
+    if !s.search_waits_for(workspace, query) { return }
+    let matches: Vec<SearchMatch> = []
+    if d.get(body, "matches") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(n) {
+            matches.push(SearchMatch { path: get_str(d, n, "path"), line: get_u64(d, n, "line"), text: get_str(d, n, "text"), before: get_strs(d, n, "before"), after: get_strs(d, n, "after") })
+        }
+    }
+    s.files.search.hits = matches.len()
+    s.files.search.files = search_files_of(move matches, query)
+    s.files.search.truncated = get_bool(d, body, "truncated")
+    s.files.search.stale = false
+    s.files.search.load = .Ready
+    s.files.search.scroll = 0.0
+    s.files.search.list()
+}
+
+pub fn App.search_failed(mut s: App, workspace: Id, query: str, message: str) {
+    if !s.search_waits_for(workspace, query) { return }
+    s.files.search.load = .Failed
+    s.files.search.error = message.clone()
+}
+
+/// The checkout changed: the query stands and is asked again there once it is on screen.
+pub fn App.search_moved(mut s: App) {
+    s.files.search = FileSearch { query: s.files.search.query.clone(), typed: s.files.search.typed }
+    if s.center == .Search { s.search_contents(false) }
+}
+
+/// An answer still on its way died with the connection.
+pub fn App.search_reconnected(mut s: App) { if s.files.search.load == .Loading { s.search_contents(true) } }
+
+/// The results' height in the window.
+pub fn App.search_room(s: App) -> f32 {
+    let f = s.files.search
+    std.f32.max(s.win_h - TITLE_H - SEARCH_BAR_H - (if f.stale { SEARCH_NOTE_H } else { 0.0 }) - (if f.load == .Failed { SEARCH_NOTE_H } else { 0.0 }), SEARCH_LINE_H)
+}
+
+priv fn App.scroll_search(mut s: App, to: f32) {
+    s.files.search.scroll = std.num.clamp(to, 0.0, std.f32.max(height_of(s.files.search.tops) - s.search_room(), 0.0))
+}
+
+pub fn App.search_update(mut s: App, move msg: SearchMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Show => {
+            s.leave_settings()
+            s.center = .Search
+            s.search_contents(false)
+            c.after(std.time.millis(1), .Files(.Search(.Focus)))
+        }
+        .Focus => c.focus(search_field())
+        .Query(text) => {
+            s.files.search.query = move text
+            s.files.search.typed += 1
+            if s.files.search.long_enough() { c.after(std.time.millis(SEARCH_WAIT_MS), .Files(.Search(.Settled(s.files.search.typed)))); return }
+            s.files.search = FileSearch { query: s.files.search.query.clone(), typed: s.files.search.typed }
+        }
+        .Settled(typed) => if typed == s.files.search.typed { s.search_contents(false) }
+        .Again => s.search_contents(true)
+        .Fold(ix) => {
+            if ix >= s.files.search.files.len() { return }
+            s.files.search.files[ix].folded = !s.files.search.files[ix].folded
+            s.files.search.list()
+            s.scroll_search(s.files.search.scroll)
+        }
+        .FoldAll => {
+            let fold = !s.files.search.all_folded()
+            for x in mut s.files.search.files { x.folded = fold }
+            s.files.search.list()
+            s.scroll_search(0.0)
+        }
+        .Wheel(dy) => s.scroll_search(s.files.search.scroll + dy)
+        .Step(by) => {
+            s.files.search.step(by)
+            if s.files.search.picked is .Some(at) { s.files.search.scroll = scroll_to(s.files.search.tops, s.files.search.scroll, s.search_room(), at) } else { s.files.search.scroll = 0.0 }
+        }
+        .Enter => if s.files.search.picked is .Some(at) { s.open_match(at, mut c) } else { s.search_contents(true) }
+        .Go(row) => s.open_match(row, mut c)
+    }
+}
+
+/// Opens a result's file with its first match on that line selected.
+priv fn App.open_match(mut s: App, row: u64, mut c: ui.Cmds<Msg>) {
+    if row >= s.files.search.rows.len() { return }
+    let .Line(file, at) = s.files.search.rows[row] else { return }
+    s.files.search.picked = .Some(row)
+    let x = s.files.search.files[file].lines[at]
+    let line = x.line.saturating_sub(1)
+    let (from, to): (u64, u64) = if x.spans.is_empty() { (0, 0) } else { x.spans[0] }
+    let path = s.files.search.files[file].path.clone()
+    s.files_update(.OpenHit(move path, FindHit { line, from, to }), mut c)
+}
+
+pub fn search_field() -> ui.Id { ui.key("root").child("body").child("centre").child("search").child("bar").child("box").child("q") }

@@ -2,7 +2,8 @@
 
 A structured review of one workspace's changes, or of a GitHub pull request's
 head. It is not the agent-recipe pull-request review
-([`pr_review.rs`](../apps/ui/src/pr_review.rs)): it runs in the checkout the
+(`domain::pr_review`, mirrored in the GUI's
+[`review_prompt.blood`](../apps/blood/src/work/review_prompt.blood)): it runs in the checkout the
 user is working in, sends a bounded pack to a **read-only** agent session, and
 validates the answer against the diff before anything is shown.
 
@@ -13,8 +14,8 @@ Three pieces own it, in that order:
 - `crates/daemon/src/review.rs` runs one worker thread per run:
   `diff → pack → model → validate`. Git, the pack, the transcript and SQLite all
   happen outside the core lock.
-- `apps/ui/src/code_review.rs` is the workbench's Review mode; `forgectl review`
-  is the same requests from a shell.
+- `apps/blood/src/review/` is the GUI's Review view; `forgectl review` is the
+  same requests from a shell.
 
 ## Before the first review
 
@@ -911,9 +912,7 @@ separates alternatives). This is a lexical proxy, not semantic adjudication.
   and nit counts, head, agent, duration and **Run again**. **Partial coverage** opens
   Summary when caps left files out; unchecked findings have a separate count.
   Only eligible runs say **auto-approvable**. The second row holds the tabs:
-  **Findings** (the list, one finding at a time, and
-  the review chat beside them when the window is wide enough, under them when
-  it is not), **Summary** (the prose, the hypotheses explored, the acknowledged
+  **Findings** (the list and one finding at a time), **Summary** (the prose, the hypotheses explored, the acknowledged
   scope, a collapsible knowledge-base section with the cited entries, the
   sandbox checks of a `deep` run with **Approve checks.toml** when the file did
   not run for want of approval, and coverage), **Diff**, **Diagrams** (each
@@ -950,26 +949,13 @@ separates alternatives). This is a lexical proxy, not semantic adjudication.
   optional reason up to 1024 bytes; `d` toggles it without a reason. The
   active decision's button is highlighted and reads **Undo …**; pressing it
   clears the decision. Accepted risks do not count as worth fixing.
-- **Review chat** appears on demand with **Ask AI**, `a` or **Ask in review chat**,
-  and whenever the lane has a chat, even an ended one. It is the ordinary
-  `CreateAgentSession`, unfocused, with an initial prompt of the run's summary,
-  its standing findings and the first question within 8 KiB, closed by
-  `domain::pr_review::READ_ONLY_RULES`, so it is guarded by its prompt like a
-  pull-request review. Later questions are `SendSessionPrompt` with
-  `when: Queue`; one about a finding names it, and a refused one (a question
-  already waits) comes back to its box. When the lane runs again,
-  **Tell the chat what changed** queues the new verdict, what resolved and what
-  is new; the chat counts as told only once the daemon accepts it. An ended chat is replaced, never restarted, because a restart does not
-  re-send the initial prompt. The lane-to-session link is the GUI's alone and
-  runtime-only, like `Session::action`: the tree hangs the chat under its review
-  instead of among the checkout's sessions.
-  The panel draws the conversation itself: `GetSessionConversation` is a
-  bounded synchronous read of the agent's own transcript, re-read only when
-  the session's activity stamp or status moves (the daemon throttles those), so
-  a busy chat costs at most one read a second and an idle one none.
-  `code_review::chat::items` shows the opening report and a "ran again" update
-  as one-line notes and keeps the first question's own words; a provider whose
-  transcript Forge cannot read keeps the status line and **Open chat**.
+- **Review chat** is **Ask an agent…**: an ordinary `CreateAgentSession` in a
+  session of its own, with an initial prompt of the run's verdict, summary,
+  standing findings and an optional first question within the launch budget,
+  closed by `READ_ONLY_RULES`, so it is guarded by its prompt like a
+  pull-request review (`chat_prompt` in `apps/blood/src/review/prompts.blood`).
+  The conversation happens in that session's terminal; the Review view does not
+  draw it or relay later questions.
 - Wire requests and the `ReviewUpdated` event:
   [protocol.md](./protocol.md). The stored run/findings rows:
   [persistence.md](./persistence.md).

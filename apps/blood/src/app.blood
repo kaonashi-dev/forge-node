@@ -1,0 +1,678 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum Rail { Projects, Files, History, Pulls, Git, Processes }
+
+/// What the centre card shows. A rail picks what the sidebar lists; the centre follows the last
+/// thing opened, so switching rails never closes it.
+@derive(Copy, Eq, Show)
+pub enum Center { Session, File, Diff, Pull, Transcript, Settings, Search, Review, Spec }
+
+@derive(Copy, Eq, Show)
+pub enum Link { Connecting, Up, Down, Fixture }
+
+@derive(Copy, Eq, Show)
+pub enum DialogKind {
+    None, Palette, NewAgent, NewWorktree, AddProject, Prompt, RemoveProject, RemoveWorktree, IgnoredWorktrees, About
+    /// A pasted link, opened as the pull request's page or, as `ReviewLink`, its Forge Review setup.
+    PullLink, ReviewLink, MergePull, ReviewPull
+    EditProfile, Continue, SpawnChild, SendContext, EditActions
+    RunSpec
+}
+
+pub enum Msg {
+    Nop
+    /// The daemon's socket has bytes; the loop reads them after this turn.
+    Socket
+    Tick
+    Resized(ui.WindowInfo)
+    Show(Rail)
+    OpenSession(Id)
+    OpenWorkspace(Id)
+    ChooseTheme(str)
+    RefreshProject(Id)
+    RefreshStatus(Id)
+    NewAgentIn(Id, AgentRef)
+    AskRename(Id)
+    KillSession(Id)
+    CopyText(str)
+    /// Opens a path with an installed application.
+    OpenPath { app: str, path: str }
+    OpenMenu(Menu)
+    MenuPick(u64)
+    /// An item of the macOS menu bar, by its tag.
+    BarPick(str)
+    /// Files let go over a point of the window.
+    Dropped(Vec<str>, f32, f32)
+    System(SystemLook)
+    CloseMenu
+    SplitPane
+    JoinPanes
+    FocusOther
+    OtherTerm(TermMsg)
+    SplitGrab
+    /// Drags the divider to a window x.
+    SplitDrag(f32)
+    SplitDrop
+    /// Moves to a checkout and lists its files or changes.
+    Inspect(Id, Rail)
+    /// Closes a session, asking first while it still runs.
+    CloseSession(Id)
+    /// Closes a session, running or not.
+    EndSession(Id)
+    /// ⌘W: closes what the centre shows.
+    CloseTab
+    RestartSession(Id)
+    NewShell(Id)
+    /// Next (true) or previous tab of the active workspace.
+    CycleTab(bool)
+    PickTab(u64)
+    ToggleSidebar
+    /// The pointer is on the sidebar's edge.
+    SideHover(bool)
+    /// Takes the edge at a window x, drags it to one, and lets it go.
+    SideGrab(f32)
+    SideDrag(f32)
+    SideDrop
+    ToggleTheme
+    Dialog(DialogKind)
+    /// The palette, narrowed by a query's leading mark.
+    Find(str)
+    NextView
+    Quit
+    DismissNotice(u64)
+    Term(TermMsg)
+    Files(FilesMsg)
+    Git(GitMsg)
+    Work(WorkMsg)
+    Ask(AskMsg)
+    Agents(AgentsMsg)
+    Projects(ProjectsMsg)
+    Swipe(SwipeMsg)
+    Sessions(SessionsMsg)
+    Review(ReviewMsg)
+    Spec(SpecMsg)
+}
+
+/// A receipt for something that already happened; never a question.
+pub struct Notice {
+    pub text: str
+    pub detail: str = ""
+    pub error: bool = false
+    pub at: u64 = 0
+    pub id: u64 = 0
+}
+
+const NOTICES_MAX: u64 = 4
+const NOTICE_S: u64 = 4
+const NOTICE_ERROR_S: u64 = 8
+
+/// Everything the window shows. It owns no descriptor and does no I/O: `update` queues requests in
+/// `outbox` and the loop in `main.blood` moves the bytes.
+pub struct App {
+    pub store: Store
+    pub link: Link = .Connecting
+    pub link_error: str = ""
+    pub hold: Hold = .None
+    pub daemon_version: str = ""
+    /// The daemon paints its editors as terminals (`[editor] surface = "cells"`), not as frames.
+    pub editor_cells: bool = false
+    pub socket: str = ""
+    /// `--daemon-bin`, which starts and restarts the daemon before `$FORGE_DAEMON_BIN`.
+    pub daemon_bin: str = ""
+    /// `--open`, until the first snapshot says which checkout holds it.
+    pub opening: str = ""
+    pub outbox: Vec<Req> = []
+    pub errands: Vec<Errand> = []
+    /// Sessions to close as soon as they have ended.
+    priv closing: Vec<Id> = []
+    pub theme: Theme
+    /// The chosen theme's id, or `THEME_SYSTEM`.
+    pub theme_base: str = DEFAULT_DARK
+    pub system: SystemLook = SystemLook {}
+    pub rail: Rail = .Projects
+    pub center: Center = .Session
+    /// The menu bar's items may have changed. Terminal output never changes them.
+    pub bar_stale: bool = true
+    pub session: Id = Id {}
+    /// A session this window asked for whose event has not arrived.
+    wanted: Id = Id {}
+    pub workspace: Id = Id {}
+    /// Bumped with the theme, so memoised rows repaint.
+    pub theme_rev: u64 = 0
+    pub prefs: Prefs
+    pub split: Split
+    pub menu: Option<Menu> = .None
+    pub menu_was: Option<Menu> = .None
+    pub sidebar: bool = true
+    pub side_w: f32 = SIDEBAR_W
+    pub side_hover: bool = false
+    /// While the edge is dragged: how far right of the pointer it is.
+    pub side_grab: Option<f32> = .None
+    /// Counts changes of rail, so each one turns the sidebar's page once.
+    pub turns: u64 = 0
+    pub turned_from: Rail = .Projects
+    pub swipe: Swipe = Swipe {}
+    /// A swipe across the terminal, which moves the sidebar.
+    pub centre_swipe: Swipe = Swipe {}
+    pub dialog: DialogKind = .None
+    pub dialog_was: DialogKind = .None
+    pub notices: Vec<Notice> = []
+    priv notice_seq: u64 = 0
+    /// Wall clock in seconds, moved by `Tick`; views read it for relative times.
+    pub now: u64 = 0
+    pub win_w: f32 = WIN_W
+    pub win_h: f32 = WIN_H
+    /// The window is in front, as the toolkit last said.
+    pub active: bool = false
+    pub status: StatusRefresh = StatusRefresh {}
+    pub term: Term
+    pub files: Files
+    pub git: Git
+    pub work: Work
+    pub ask: Ask
+    pub agents: Agents
+    pub projects: Projects
+    pub settings: Settings = Settings {}
+    pub sessions: Sessions
+    pub review: Review = Review {}
+    pub spec: SpecPage
+    pub updates: Updates = Updates {}
+}
+
+pub const WIN_W: f32 = 1180.0
+pub const WIN_H: f32 = 760.0
+
+pub fn App.new() -> App {
+    App {
+        store: Store.new()
+        theme: default_theme(true)
+        term: Term.new()
+        prefs: Prefs.new()
+        split: Split.new()
+        files: Files.new()
+        git: Git.new()
+        work: Work.new()
+        ask: Ask.new()
+        agents: Agents.new()
+        projects: Projects.new()
+        sessions: Sessions.new()
+        spec: SpecPage.new()
+    }
+}
+
+pub fn App.send(mut s: App, move req: Req) { s.outbox.push(move req) }
+
+/// The connection ended: nothing it was asked for will be answered, and nothing is asked twice.
+pub fn App.link_lost(mut s: App, why: str) {
+    s.link = .Down
+    s.link_error = why.clone()
+    s.reject_unsent()
+    s.closing.clear()
+    s.split.asked = Id.none()
+    s.term.id = Id.none()
+    s.term.ready = false
+    s.split.other.id = Id.none()
+    s.split.other.ready = false
+}
+
+pub fn App.notify(mut s: App, text: str, error: bool) {
+    s.notify_about(text, "", error)
+}
+
+pub fn App.notify_about(mut s: App, title: str, detail: str, error: bool) {
+    s.notice_seq += 1
+    s.notices.push(Notice { text: title.clone(), detail: detail.clone(), error, at: s.now, id: s.notice_seq })
+    if s.notices.len() > NOTICES_MAX { let _ = (try s.notices.remove(0)).ok() }
+}
+
+pub fn App.kit(s: App) -> ui.tokens.Theme { if s.theme.dark { .Dark } else { .Light } }
+
+/// What a sidebar row has between the paddings.
+pub fn App.rail_w(s: App) -> f32 { s.side_w - s.prefs.chrome.side_left - s.prefs.chrome.side_right }
+
+pub fn App.active_session(s: App) -> Option<u64> { s.store.session_ix(s.session) }
+
+pub fn App.active_workspace(s: App) -> Option<u64> { s.store.workspace_ix(s.workspace) }
+
+/// Indexes of the sessions with a tab: the active workspace's, without background agents.
+pub fn App.tabs(s: App) -> Vec<u64> { s.sessions_of(s.workspace) }
+
+/// Makes `id` the active session and attaches its terminal.
+pub fn App.open_session(mut s: App, id: Id) {
+    if s.store.session_ix(id) is .Some(ix) && s.paints_lines(ix) { s.show_editor(id); return }
+    if s.store.session_ix(id) is .None || s.split_takes(id) { return }
+    let .Some(ix) = s.store.session_ix(id) else { return }
+    s.center = .Session
+    s.session = id
+    s.sessions.touch(id)
+    s.set_workspace(s.store.sessions[ix].workspace)
+    let terminal = s.store.sessions[ix].terminal
+    s.attach(terminal)
+    s.term.want_focus = !terminal.is_none()
+    s.sync_split()
+    s.fit_terminal()
+}
+
+/// The daemon refuses to close a live session, so one is ended first and closed when it reports so.
+pub fn App.close_session(mut s: App, id: Id) {
+    let live = if s.store.session_ix(id) is .Some(ix) { s.store.sessions[ix].live() } else { false }
+    if !live { s.send(.Close { session: id }); return }
+    if !s.is_closing(id) { s.closing.push(id) }
+    s.send(.Kill { session: id })
+}
+
+priv fn App.is_closing(s: App, id: Id) -> bool {
+    for x in s.closing { if x == id { return true } }
+    false
+}
+
+pub fn App.close_ended(mut s: App) {
+    for id in move std.mem.replace(mut s.closing, []) {
+        let .Some(ix) = s.store.session_ix(id) else { continue }
+        if s.store.sessions[ix].live() { s.closing.push(id) } else { s.send(.Close { session: id }) }
+    }
+}
+
+/// Moves to a workspace; the views that follow the checkout reload theirs.
+pub fn App.set_workspace(mut s: App, id: Id) {
+    if s.workspace == id { return }
+    s.workspace = id
+    s.read_tree()
+    s.files_workspace_changed()
+    s.git_workspace_changed()
+    s.work_workspace_changed()
+    s.review_workspace_changed()
+}
+
+pub fn App.open_workspace(mut s: App, id: Id) {
+    s.set_workspace(id)
+    let rows = s.tabs()
+    if rows.len() > 0 { let first = s.store.sessions[rows[0]].id; s.open_session(first); return }
+    let _ = s.split_takes(Id.none())
+    s.session = Id.none()
+    s.center = .Session
+    s.attach(Id.none())
+    s.sync_split()
+}
+
+/// After a snapshot or a removal: keep the active session if it is still there, else pick one.
+pub fn App.settle(mut s: App) {
+    s.settle_switch()
+    s.settle_split()
+    if s.store.session_ix(s.session) is .Some(ix) {
+        let terminal = s.store.sessions[ix].terminal
+        if terminal != s.term.id { s.attach(terminal) }
+        s.sync_split()
+        return
+    }
+    if s.store.workspace_ix(s.workspace) is .Some(_) {
+        let here = s.workspace
+        let center = s.center
+        s.open_workspace(here)
+        s.center = center
+        return
+    }
+    if s.store.sessions.len() > 0 {
+        let first = s.store.sessions[0].id
+        s.open_session(first)
+    } else if s.store.workspaces.len() > 0 {
+        let first = s.store.workspaces[0].id
+        s.open_workspace(first)
+    } else {
+        s.session = Id.none()
+        s.workspace = Id.none()
+        s.attach(Id.none())
+    }
+}
+
+/// Everything in the centre that wraps or counts by its width.
+priv fn App.fit_center(mut s: App) {
+    s.fit_terminal()
+    s.git_fit()
+    s.fit_preview()
+    s.fit_spec()
+    s.editor_sync()
+}
+
+pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    s.bar_stale = true
+    s.keep_overlays()
+    match move msg {
+        .Nop | .Socket => ()
+        .Tick => {
+            let now = s.now
+            s.notices.retain { n => now < n.at + (if n.error { NOTICE_ERROR_S } else { NOTICE_S }) }
+            s.work_ticked()
+            s.status_tick()
+            s.updates_ticked()
+            s.storage_tick()
+        }
+        .Resized(info) => {
+            s.win_w = info.w
+            s.win_h = info.h
+            if !info.focused { s.term_let_go(); s.sessions_let_go() }
+            let back = info.focused && !s.active
+            s.active = info.focused
+            if back { s.came_to_front() }
+            s.fit_center()
+            s.config_resized()
+            s.looks_resized()
+        }
+        .Show(rail) => {
+            s.leave_settings()
+            if s.rail != rail { s.turned_from = s.rail; s.turns += 1 }
+            s.rail = rail
+            s.sidebar = true
+            match rail {
+                .Files => s.files_shown()
+                .Git => s.git_shown()
+                .History | .Pulls | .Processes => s.work_shown(rail)
+                .Projects => ()
+            }
+        }
+        .OpenSession(id) => s.open_session(id)
+        .OpenWorkspace(id) => s.open_workspace(id)
+        .ChooseTheme(base) => s.choose_theme(base)
+        .RefreshProject(id) => s.send(.RefreshProject { project: id })
+        .RefreshStatus(id) => s.send(.RefreshStatus { workspace: id })
+        .NewAgentIn(id, agent) => s.start_agent(id, move agent)
+        .AskRename(id) => s.ask_rename_session(id, mut c)
+        .KillSession(id) => s.send(.Kill { session: id })
+        .CopyText(text) => s.ask_for(.Copy(move text))
+        .OpenPath { app, path } => s.ask_for(.OpenWith { app: move app, path: move path })
+        .OpenMenu(m) => { s.menu = .Some(m); if m.of is .Checkout(_) { s.ask_for(.FindApps) } }
+        .CloseMenu => s.menu = .None
+        .MenuPick(ix) => {
+            let chosen = s.menu_choice(ix)
+            s.menu = .None
+            if move chosen is .Some(m) { update(mut s, move m, mut c) }
+        }
+        .BarPick(tag) => { let m = s.bar_msg(tag); update(mut s, move m, mut c) }
+        .Dropped(paths, x, _) => s.files_dropped(paths, x, mut c)
+        .System(look) => { s.system = look; s.follow_system() }
+        .Find(mark) => { update(mut s, .Dialog(.Palette), mut c); s.ask_update(.Query(move mark), mut c) }
+        .NextView => {
+            let next: Rail = match s.rail { .Projects => .Files, .Files => .History, .History => .Pulls, .Pulls => .Git, .Git => .Processes, .Processes => .Projects }
+            update(mut s, .Show(next), mut c)
+        }
+        .SplitPane => s.split_pane()
+        .JoinPanes => s.join_panes()
+        .FocusOther => s.focus_other()
+        .OtherTerm(m) => s.other_term_update(move m, mut c)
+        .SplitGrab => s.split.dragging = true
+        .SplitDrag(x) => s.drag_split(x)
+        .SplitDrop => s.drop_split()
+        .Inspect(id, rail) => { s.set_workspace(id); update(mut s, .Show(rail), mut c) }
+        .CloseSession(id) => s.ask_close_session(id, mut c)
+        .EndSession(id) => s.close_session(id)
+        .CloseTab => match s.center {
+            .Session => if !s.session.is_none() { let id = s.session; update(mut s, .CloseSession(id), mut c) }
+            .File => s.files_update(.Close, mut c)
+            .Diff | .Pull | .Transcript | .Search | .Review | .Spec => { s.center = .Session; s.term.want_focus = !s.term.id.is_none() }
+            .Settings => ()
+        }
+        .RestartSession(id) => s.send(.Restart { session: id })
+        .NewShell(id) => s.send(.NewShell { workspace: id })
+        .CycleTab(forward) => {
+            let tabs = s.tabs()
+            for i in 0..tabs.len() {
+                if s.store.sessions[tabs[i]].id == s.session {
+                    let n = tabs.len()
+                    let next = s.store.sessions[tabs[if forward { (i + 1) % n } else { (i + n - 1) % n }]].id
+                    s.open_session(next)
+                    return
+                }
+            }
+        }
+        .PickTab(n) => {
+            let tabs = s.tabs()
+            if n < tabs.len() {
+                let next = s.store.sessions[tabs[n]].id
+                s.open_session(next)
+            }
+        }
+        .ToggleSidebar => { s.sidebar = !s.sidebar; s.fit_center() }
+        .SideHover(on) => s.side_hover = on
+        .SideGrab(x) => s.side_grab = .Some(s.side_w - x)
+        .SideDrag(x) => if s.side_grab is .Some(off) {
+            s.side_w = std.num.clamp((x + off).round(), SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+            s.fit_center()
+        }
+        .SideDrop => s.side_grab = .None
+        .ToggleTheme => s.choose_theme(if s.theme.dark { DEFAULT_LIGHT } else { DEFAULT_DARK })
+        .Dialog(kind) => {
+            s.dialog = kind
+            if kind == .None { s.term.want_focus = !s.term.id.is_none() }
+            s.dialog_opened(mut c)
+        }
+        .Quit => c.quit()
+        .DismissNotice(id) => s.notices.retain { n => n.id != id }
+        .Term(m) => s.term_update(move m, mut c)
+        .Files(m) => s.files_update(move m, mut c)
+        .Git(m) => s.git_update(move m, mut c)
+        .Work(m) => s.work_update(move m, mut c)
+        .Ask(m) => s.ask_update(move m, mut c)
+        .Agents(m) => s.agents_update(move m, mut c)
+        .Projects(m) => s.projects_update(move m, mut c)
+        .Swipe(m) => s.swipe_update(m, mut c)
+        .Sessions(m) => s.sessions_update(move m, mut c)
+        .Review(m) => s.review_update(move m, mut c)
+        .Spec(m) => s.spec_update(move m, mut c)
+    }
+}
+
+/// Takes a fresh snapshot without touching what is still in flight.
+priv fn App.reloaded(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    s.store.apply_snapshot(d, body)
+    s.read_prefs()
+    s.settings.refreshing = false
+    s.work_runs_changed()
+    s.projects_store_changed()
+    s.work_store_changed()
+    s.rebuild_history()
+    s.spec_store_changed()
+    s.review_store_changed()
+    if d.get(body, "pull_requests") is .Some(state) { s.work_pulls_arrived(d, state) }
+    let _ = s.editor_store_changed()
+    s.settle()
+    s.close_stale_menu()
+    s.ask_store_changed()
+}
+
+/// A successful reply. `body` is the `Response`: a bare string, or a one-entry map.
+pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    s.answered(req)
+    if req is .Reload { s.reloaded(d, body); return }
+    s.ask_reply(req, d, name, body)
+    match name {
+        "Snapshot" => {
+            s.store.apply_snapshot(d, body)
+            s.read_prefs()
+            s.projects_store_changed()
+            s.pictures_reconnected()
+            s.files_connected()
+            s.git_reconnected()
+            s.work_snapshot()
+            s.spec_reconnected()
+            if d.get(body, "pull_requests") is .Some(state) { s.work_pulls_arrived(d, state) }
+            let _ = s.editor_store_changed()
+            s.settle()
+            s.open_launch_file()
+            let _ = s.show_wanted()
+            s.wanted = Id.none()
+            s.close_stale_menu()
+            s.ask_store_changed()
+            s.review_reconnected()
+            return
+        }
+        "SessionCreated" | "ActionQueued" | "ActionAlreadyRunning" => {
+            s.focus_when_created(get_id(d, body, "session_id"))
+            return
+        }
+        "SpecRunStarted" => {
+            let session = get_id(d, body, "session_id")
+            if session.is_none() { s.open_spec(get_id(d, body, "spec_run_id")) } else { s.focus_when_created(session) }
+            return
+        }
+        _ => ()
+    }
+    if s.spec_reply(req, d, body) { return }
+    match req {
+        .ListDirectory { .. } | .ReadFile { .. } | .WriteFile { .. } | .CreatePath { .. } | .RenamePath { .. } | .CopyPath { .. } | .DeletePath { .. } => s.files_reply(move req, d, name, body)
+        // An open preview and a project's icon can want the same picture.
+        .ReadImage { .. } => { s.files_reply(req.clone(), d, name, body); s.projects_reply(move req, d, body) }
+        .Diff { .. } | .Commit { .. } => { s.git_reply(move req, d, name, body); s.files_git_changed() }
+        .EditorConflict { session } => if name == "EditorConflict" { s.editor_conflict_read(session, get_str(d, body, "disk"), get_str(d, body, "mine")) }
+        .Compare { .. } | .Branches { .. } | .Stopped { .. } | .ContinueStopped { .. } | .AbortStopped { .. } | .MarkResolved { .. } | .Since { .. } => s.git_reply(move req, d, name, body)
+        .ExternalSessions | .ExternalTranscript { .. } | .DeleteExternal { .. } => s.work_reply(move req, d, name, body)
+        .SetExecutable { provider, .. } => s.executable_set(provider)
+        .SendContext(sent) => s.context_sent(sent)
+        .ListFiles { .. } | .SetProjectIcon { .. } | .SetWorktreeIgnores { .. } => s.projects_reply(move req, d, body)
+        _ => s.review_reply(move req, d, name, body)
+    }
+}
+
+priv fn App.show_created(mut s: App, id: Id) {
+    let editor = if s.store.session_ix(id) is .Some(ix) { s.paints_lines(ix) } else { false }
+    if s.split.asked.is_none() || editor { s.open_session(id) } else { s.split_ready(id) }
+}
+
+/// The new session's event may arrive on either side of its reply.
+priv fn App.focus_when_created(mut s: App, id: Id) {
+    s.wanted = id
+    let _ = s.show_wanted()
+}
+
+priv fn App.show_wanted(mut s: App) -> bool {
+    let id = s.wanted
+    if id.is_none() || s.store.session_ix(id) is .None { return false }
+    s.wanted = Id.none()
+    s.show_created(id)
+    true
+}
+
+/// A menu whose subject went has no rows left, and an open menu keeps every key from the window.
+priv fn App.close_stale_menu(mut s: App) {
+    if s.menu is .Some(m) && s.menu_entries(m.of).is_empty() { s.menu = .None }
+}
+
+pub fn App.on_failure(mut s: App, move req: Req, message: str) { s.fail(move req, message, true) }
+
+/// Runs `req`'s failure path. `loud` adds the toast a refusal gets; a request that never reached
+/// the daemon, or whose answer was lost with the connection, is said once for all of them instead.
+pub fn App.fail(mut s: App, move req: Req, message: str, loud: bool) {
+    s.answered(req)
+    if req is .MergeContext { .. } | .MergePull(_) { s.merge_failed(req, message) }
+    if req is .MergeContext { .. } || s.ask_failed(req, message) || s.projects_failed(req, message) || s.review_failed(req, message) || s.spec_failed(req, message) { return }
+    if req is .ReadImage { .. } { s.files_failed(move req, message); return }
+    // A full command queue refuses these; the next scroll or key asks again.
+    if req is .EditorView { .. } { s.files.ed.ask_again(); return }
+    if req is .EditorInput { .. } | .EditorFind { .. } | .EditorAutosave { .. } { return }
+    if req is .EditorConflict { session } { s.editor_conflict_failed(session, message); return }
+    match req {
+        .NewShell { .. } => s.split.asked = Id.none()
+        .Kill { session } => s.closing.retain { x => x != session }
+        .Reload => s.settings.refreshing = false
+        .Scrollback { terminal, .. } => s.history_failed(terminal)
+        _ => ()
+    }
+    if req is .Stopped { .. } | .ContinueStopped { .. } | .MarkResolved { .. } | .Since { .. } { s.git_failed(move req, message); return }
+    if loud { s.notify(message, true) }
+    match req {
+        .ListDirectory { .. } | .ReadFile { .. } | .WriteFile { .. } => s.files_failed(move req, message)
+        .Diff { .. } | .Commit { .. } | .DraftCommit { .. } | .Compare { .. } | .FetchRemote { .. } | .OpenPr { .. } => s.git_failed(move req, message)
+        .ExternalSessions | .ExternalTranscript { .. } | .DeleteExternal { .. } | .RefreshPulls { .. } => s.work_failed(move req, message)
+        _ => ()
+    }
+}
+
+/// An event other than terminal output, which the loop applies without building a document.
+pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    let updated = if name == "SessionUpdated" { get_id(d, body, "id") } else { Id.none() }
+    let was_working = s.working(updated)
+    if s.store.apply_event(d, name, body) {
+        if was_working && !s.working(updated) && s.store.session_ix(updated) is .Some(ix) { s.turn_ended(s.store.sessions[ix].workspace) }
+        s.work_store_changed()
+        s.ask_store_changed()
+        if name == "AgentDetectionChanged" { s.agents.detecting = false }
+        s.projects_store_changed()
+        s.review_store_changed()
+        if name == "ProjectSharesChanged" { s.shares_changed() }
+        if name == "SpecRunUpdated" || name == "ProjectRemoved" { s.spec_store_changed() }
+        if name == "PullRequestsUpdated" && d.get(body, "state") is .Some(state) {
+            s.work.pulls_fetch.finish()
+            s.work_pulls_arrived(d, state)
+        }
+        s.close_stale_menu()
+        if !s.show_wanted() && (name == "SessionRemoved" || name == "SessionUpdated" || name == "WorkspaceRemoved" || name == "ProjectRemoved") {
+            s.close_ended()
+            s.settle()
+        }
+        if name == "WorkspaceUpdated" && get_id(d, body, "id") == s.workspace { s.git_checkout_moved() }
+        if name.starts_with("Session") { let _ = s.editor_store_changed(); s.list_rows() }
+        return
+    }
+    match name {
+        "EditorFrame" => if d.get(body, "frame") is .Some(f) { s.editor_frame(get_id(d, body, "session_id"), decode_ed_frame(d, f)) }
+        "EditorFocusRequested" => s.editor_focus_requested(get_id(d, body, "session_id"))
+        "FileChanged" => { s.files_changed(get_id(d, body, "workspace_id"), get_str(d, body, "path")); s.pictures_file_changed(get_id(d, body, "workspace_id"), get_str(d, body, "path")); s.git_checkout_moved() }
+        "RemoteRefsUpdated" => { s.ask_fetched(d, body); s.git_fetched(d, body) }
+        "CommitMessageDrafted" => s.git_drafted(d, body)
+        "PullRequestOpened" => s.git_pr_opened(d, body)
+        "PullRequestFetched" => { s.pull_fetched(d, body); s.review_link_fetched(d, body) }
+        "PullRequestMergeContextRead" => s.merge_context_read(d, body)
+        "PullRequestMerged" => s.pull_merged(d, body)
+        "ClipboardStore" => s.terminal_copied(get_id(d, body, "terminal_id"), get_str(d, body, "text"))
+        "ReviewUpdated" => s.review_moved(d, body)
+        "FixLoopUpdated" => s.review_loop_moved(d, body)
+        "SandboxChecksFinished" => s.review_checks_done(decode_checks(d, body))
+        "GraphIndexed" => s.review_graph_ready(get_opt_str(d, body, "error"))
+        "SharesApplied" => s.shares_applied(d, body)
+        "DaemonNotice" => s.notify(get_str(d, body, "message"), get_str(d, body, "level") == "Error")
+        "FactoryReset" => s.daemon_reset()
+        "DaemonShuttingDown" => if s.hold == .None && s.settings.restarting == 0 { s.notify("The daemon is shutting down", true) }
+        _ => ()
+    }
+}
+
+priv fn App.working(s: App, session: Id) -> bool {
+    let .Some(ix) = s.store.session_ix(session) else { return false }
+    s.store.sessions[ix].activity == .Working
+}
+
+/// Runs one `--act` step, `<area> <words>`: what a click would do, for headless pictures and tests.
+pub fn App.act(mut s: App, step: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try step.find(" ")).ok() ?? step.len()
+    let area: view str = step[0..cut]
+    let rest: view str = step[std.num.min(cut + 1, step.len())..step.len()]
+    let words = rest.to_owned()
+    match area.to_owned() {
+        "show" => update(mut s, .Show(match words {
+            "files" => .Files
+            "history" => .History
+            "pulls" => .Pulls
+            "git" => .Git
+            "processes" => .Processes
+            _ => .Projects
+        }), mut c)
+        "project" => if s.store.projects.find_index({ p => p.name == words }) is .Some(ix) && s.store.main_of(s.store.projects[ix].id) is .Some(at) { s.open_workspace(at) }
+        "tab" => update(mut s, .PickTab((try words.parse_u64()).ok() ?? 0), mut c)
+        "theme" => if words.len() == 0 { update(mut s, .ToggleTheme, mut c) } else { s.choose_theme(words) }
+        "split" => update(mut s, if words == "close" { .JoinPanes } else if words == "focus" { .FocusOther } else { .SplitPane }, mut c)
+        "menu" => s.open_menu_act(words)
+        "sidebar" => update(mut s, .ToggleSidebar, mut c)
+        "type" => s.term_update(.Bytes(text_bytes("${words}\r")), mut c)
+        "files" => s.files_act(words, mut c)
+        "git" => s.git_act(words, mut c)
+        "work" => s.work_act(words, mut c)
+        "ask" => s.ask_act(words, mut c)
+        "agents" => s.agents_act(words, mut c)
+        "projects" => s.projects_act(words, mut c)
+        "term" => s.term_act(words, mut c)
+        "sessions" => s.sessions_act(words, mut c)
+        "review" => s.review_act(words, mut c)
+        "spec" => s.spec_act(words, mut c)
+        _ => ()
+    }
+}

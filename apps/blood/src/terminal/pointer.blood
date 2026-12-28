@@ -1,0 +1,205 @@
+namespace forge
+
+/// How far the pointer may slip between press and release and still click.
+const CLICK_SLOP: f32 = 4.0
+const MAX_CURSOR_STEPS: u64 = 4096
+const EDGE_STEP_MS: i64 = 50
+const MAX_EDGE_LINES: i64 = 4
+
+/// What letting the button go does, unless the pointer moves off first.
+priv enum Then {
+    Nothing
+    Open(LinkTo)
+    /// Walks the shell's cursor to the pressed cell, if nothing was printed since `seq`.
+    Place { seq: u64 }
+}
+
+pub struct Press {
+    x: f32
+    y: f32
+    at: Spot
+    slipped: bool = false
+    then: Then = .Nothing
+    /// Where the pointer is now, which an edge step selects to after it scrolls.
+    to_x: f32 = 0.0
+    to_y: f32 = 0.0
+    /// An edge step is on its way.
+    rolling: bool = false
+}
+
+pub fn App.spot(s: App, x: f32, y: f32) -> Spot {
+    let col = std.f32.max(0.0, (x - TERM_PAD) / s.term.cell_w).to_u64()
+    let row = (y / s.term.cell_h).floor().to_i64()
+    Spot { line: row - s.term.scroll.to_i64(), col: std.num.min(col, s.term.grid.cols) }
+}
+
+pub fn App.term_press(mut s: App, x: f32, y: f32, clicks: u32, mods: ui.Mods) {
+    let at = s.spot(x, y)
+    s.term.held = mods
+    s.term.composing = ""
+    if mods.cmd && s.link_under(at) is .Some(link) {
+        s.term.press = .Some(Press { x, y, at, then: .Open(link.to.clone()) })
+        return
+    }
+    let plain = mods == ui.Mods {} && clicks <= 1 && s.term.scroll == 0
+    s.term.press = .Some(Press { x, y, at, then: if plain { .Place { seq: s.term.grid.seq } } else { .Nothing } })
+    s.term.selection = .Some(if clicks >= 2 { s.word_at(at, clicks >= 3) } else { Selection { from: at, to: at } })
+}
+
+pub fn App.term_drag(mut s: App, x: f32, y: f32, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
+    p.slipped = p.slipped || std.f32.abs(x - p.x) > CLICK_SLOP || std.f32.abs(y - p.y) > CLICK_SLOP
+    p.to_x = x
+    p.to_y = y
+    let selects = p.slipped && !(p.then is .Open(_))
+    if selects && !p.rolling && s.term.edge_lines(y) != 0 {
+        p.rolling = true
+        c.after(std.time.millis(EDGE_STEP_MS), .Term(.DragOn))
+    }
+    s.term.press = .Some(move p)
+    if selects { s.select_to(x, y) }
+}
+
+priv fn App.select_to(mut s: App, x: f32, y: f32) {
+    if s.term.selection is .Some(sel) { s.term.selection = .Some(Selection { from: sel.from, to: s.drag_spot(x, y) }) }
+}
+
+/// The cell a drag points at. Above the pane is its first line's start and below it the last
+/// line's end, so dragging off an edge selects to the end of what is shown.
+priv fn App.drag_spot(s: App, x: f32, y: f32) -> Spot {
+    let rows = s.term.grid.rows
+    let top = 0 - s.term.scroll.to_i64()
+    if rows == 0 { return s.spot(x, y) }
+    if y < 0.0 { return Spot { line: top, col: 0 } }
+    if y >= rows.to_f32() * s.term.cell_h { return Spot { line: top + rows.to_i64() - 1, col: s.term.grid.cols } }
+    s.spot(x, y)
+}
+
+/// Lines a selection held at the pane's top (into history) or bottom scrolls by in one step: none
+/// away from the edges, past either end of the history, or where a program has the screen.
+pub fn Term.edge_lines(x: Term, y: f32) -> i64 {
+    let m = x.grid.modes
+    if m.alt_screen || m.mouse > 0 || x.grid.rows == 0 { return 0 }
+    let height = x.grid.rows.to_f32() * x.cell_h
+    let edge = std.f32.min(x.cell_h, height / 2.0)
+    let distance = if y < edge { edge - y } else if y >= height - edge { height - edge - y } else { 0.0 }
+    if distance == 0.0 { return 0 }
+    let lines = std.num.clamp((std.f32.abs(distance) / x.cell_h).ceil().to_i64(), 1, MAX_EDGE_LINES)
+    if distance > 0.0 { std.num.min(lines, x.grid.history_len.saturating_sub(x.scroll).to_i64()) } else { 0 - std.num.min(lines, x.scroll.to_i64()) }
+}
+
+/// Scrolls on while the pointer is held at an edge. No step while history asked for is on its way,
+/// so a held pointer cannot outrun what is on screen.
+pub fn App.term_drag_on(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
+    let lines = s.term.edge_lines(p.to_y)
+    let (x, y) = (p.to_x, p.to_y)
+    p.rolling = lines != 0
+    s.term.press = .Some(move p)
+    if lines == 0 { return }
+    c.after(std.time.millis(EDGE_STEP_MS), .Term(.DragOn))
+    if s.term.waits_for_history() { return }
+    s.term.scroll = (s.term.scroll.to_i64() + lines).to_u64()
+    s.select_to(x, y)
+    s.want_history()
+}
+
+/// Lines ⇧PgUp, ⇧PgDn, ⇧Home, ⇧End, ⌘↑ and ⌘↓ scroll the history by. Sent bare, ⌘↑ would be ↑,
+/// which recalls the shell's last command.
+pub fn Term.scroll_key(x: Term, key: ui.KeyIn, m: ui.Mods) -> Option<f32> {
+    let page = x.grid.rows.saturating_sub(1).to_f32()
+    let all = x.grid.history_len.to_f32() + page
+    if m.shift && !m.cmd {
+        return match key { .PageUp => .Some(page), .PageDown => .Some(0.0 - page), .Home => .Some(all), .End => .Some(0.0 - all), _ => .None }
+    }
+    if m.cmd && !m.shift && !m.opt && !m.ctrl {
+        return match key { .Up => .Some(page), .Down => .Some(0.0 - page), _ => .None }
+    }
+    .None
+}
+
+pub fn App.term_release(mut s: App, x: f32, y: f32, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
+    if s.term.selection is .Some(sel) && sel.from == sel.to { s.term.selection = .None }
+    if p.slipped { return }
+    match p.then {
+        .Nothing => ()
+        .Open(to) => s.open_link(to.clone(), mut c)
+        .Place { seq } => {
+            if s.term.scroll > 0 || s.term.grid.seq != seq || s.spot(x, y) != p.at || p.at.line < 0 { return }
+            let agent = if s.store.session_ix(s.session) is .Some(ix) { s.store.sessions[ix].kind == .Agent } else { false }
+            let bytes = s.term.grid.cursor_walk(p.at.line.to_u64(), p.at.col, agent)
+            s.term_update(.Bytes(bytes), mut c)
+        }
+    }
+}
+
+/// The arrow keys that walk the cursor to a cell; empty when they would not. Only along the
+/// cursor's own line: past a hard break a shell recalls its history instead of moving. An agent's
+/// prompt is on the alternate screen, where any other program gives arrows its own meaning.
+pub fn Grid.cursor_walk(g: Grid, row: u64, col: u64, agent: bool) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if g.modes.mouse > 0 || (g.modes.alt_screen && !agent) || !g.cursor.visible { return none }
+    if row >= g.rows || col >= g.cols || g.cursor.line >= g.rows || g.cursor.col >= g.cols { return none }
+    let target = row * g.cols + col
+    if g.cells[target].flags & WIDE_SPACER != 0 { target -= 1 }
+    let cursor = g.cursor.line * g.cols + g.cursor.col
+    let back = target < cursor
+    let (from, to) = if back { (target, cursor) } else { (cursor, target) }
+    if to - from > MAX_CURSOR_STEPS { return none }
+    for line in from / g.cols..to / g.cols { if !g.wrapped[line] { return none } }
+    let key = encode_key(if back { .Left } else { .Right }, ui.Mods {}, g.modes.app_cursor)
+    let out: Vec<u8> = []
+    for i in from..to { if g.cells[i].flags & WIDE_SPACER == 0 { out.append_copy(key) } }
+    out
+}
+
+// ---- Selecting
+
+priv fn is_word(c: Cell) -> bool {
+    let g = c.glyph
+    (g >= 'a' && g <= 'z') || (g >= 'A' && g <= 'Z') || (g >= '0' && g <= '9')
+        || g == '_' || g == '-' || g == '.' || g == '/' || g == '~' || g == ':' || g > 127
+}
+
+priv fn App.word_at(s: App, spot: Spot, whole: bool) -> Selection {
+    let g = s.term.grid
+    if whole {
+        return Selection { from: Spot { line: spot.line, col: 0 }, to: Spot { line: spot.line, col: g.cols } }
+    }
+    let a = spot.col
+    let b = spot.col
+    if !is_word(g.line_at(spot.line, a)) { return Selection { from: spot, to: Spot { line: spot.line, col: spot.col + 1 } } }
+    while a > 0 && is_word(g.line_at(spot.line, a - 1)) { a -= 1 }
+    while b < g.cols && is_word(g.line_at(spot.line, b)) { b += 1 }
+    Selection { from: Spot { line: spot.line, col: a }, to: Spot { line: spot.line, col: b } }
+}
+
+pub fn Selection.ordered(x: Selection) -> (Spot, Spot) {
+    if x.to.line < x.from.line || (x.to.line == x.from.line && x.to.col < x.from.col) { (x.to, x.from) } else { (x.from, x.to) }
+}
+
+pub fn App.selected_text(s: App) -> str {
+    let out = ""
+    let .Some(sel) = s.term.selection else { return out }
+    let (a, b) = sel.ordered()
+    let g = s.term.grid
+    let line = a.line
+    while line <= b.line {
+        let row = ""
+        let from = if line == a.line { a.col } else { 0 }
+        let to = if line == b.line { std.num.min(b.col, g.cols) } else { g.cols }
+        for col in from..to {
+            let cell = g.line_at(line, col)
+            if cell.flags & WIDE_SPACER == 0 { g.push_glyph(cell, mut row) }
+        }
+        out.push(row.trim_end_view())
+        if line < b.line { out.push("\n") }
+        line += 1
+    }
+    out
+}
+
+// ---- For programs that take the mouse
+
+pub fn button_code(b: ui.Button) -> u64 { match b { .Left => 0, .Middle => 1, .Right => 2 } }

@@ -1,0 +1,55 @@
+namespace forge
+
+const WAITING_SHOWN: u64 = 4
+
+/// Spec runs and sessions waiting on a person, the longest waiting first, in every view of the sidebar.
+pub fn App.draw_needs_you(s: App, mut v: ui.View<Msg>) {
+    let waiting = s.waiting()
+    let runs: view Vec<u64> = s.spec.waiting
+    let all = runs.len() + waiting.len()
+    if all == 0 { return }
+    let t: view Theme = s.theme
+    v.col("needs-you", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+        section_header(mut v, "head", "Needs you", .Some(all), t) { _ => () }
+        let first = std.num.min(runs.len(), WAITING_SHOWN)
+        for i in 0..first { s.spec_card(mut v, s.store.spec_runs[runs[i]]) }
+        for i in 0..std.num.min(waiting.len(), WAITING_SHOWN - first) { s.waiting_card(mut v, waiting[i]) }
+        if all > WAITING_SHOWN {
+            v.text("more", "${all - WAITING_SHOWN} more", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            if runs.len() > WAITING_SHOWN { v.on_click(.Spec(.Runs)) }
+        }
+    }
+}
+
+pub fn App.waiting(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.store.sessions.len() {
+        let x = s.store.sessions[i]
+        if x.background || !s.store.needs_you(x) { continue }
+        let at = out.len()
+        while at > 0 && s.store.sessions[out[at - 1]].since > x.since { at -= 1 }
+        let _ = (try out.insert(at, i)).ok()
+    }
+    out
+}
+
+priv fn App.waiting_card(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let x = s.store.sessions[ix]
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.needs_you.soft), hover_bg: .Some(t.hover), fade_enter: true, animate: true })
+    v.col_at("w", x.id.lo, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(SPACE_4, SPACE_2), style: st }) { mut v =>
+        v.row("top", ui.Box { h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+            glyph(mut v, "i", .NeedsYou, ICON_SMALL, t.needs_you.solid)
+            v.text("t", elide(mut v, x.label(), ui.Font.sized(TEXT_SMALL, FACE_MEDIUM), s.rail_w() - 80.0), v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+            v.space()
+            v.text("for", waited(s.now, x.since), v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        }
+        v.text("p", elide(mut v, s.place(x.workspace), ui.Font.sized(TEXT_XSMALL, FACE), s.rail_w() - SPACE_4 * 2.0), v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
+    }
+    v.on_click(.Projects(.Visit(x.id)))
+}
+
+pub fn waited(now: u64, since: u64) -> str {
+    let s = now.saturating_sub(since)
+    if s < 60 { "now" } else if s < 3600 { "${s / 60}m" } else if s < 86_400 { "${s / 3600}h" } else { "${s / 86_400}d" }
+}

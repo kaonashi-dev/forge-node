@@ -1,0 +1,246 @@
+namespace forge
+
+pub const MERGE_METHOD_KEY: str = "ui.pr.merge_method"
+pub const CO_AUTHORS_KEY: str = "ui.pr.co_authors"
+pub const DELETE_BRANCH_KEY: str = "ui.pr.delete_branch"
+
+// The order they are offered in.
+pub const METHODS: [MergeMethod; 3] = [.Squash, .Merge, .Rebase]
+pub const METHOD_NAMES: [str; 3] = ["Squash", "Merge commit", "Rebase"]
+pub const CREDITS: [CoAuthors; 3] = [.One, .All, .None]
+
+/// The merge dialog's height around its message, and how tall the message is at most and least.
+const MERGE_REST: f32 = 410.0
+const MESSAGE_MOST: f32 = 160.0
+const MESSAGE_LEAST: f32 = 62.0
+
+@derive(Copy)
+pub enum MergeMsg { Method(u64), Credit(u64), DeleteBranch }
+
+/// A merge being prepared. The subject is the dialog's text and the message its multi-line field.
+pub struct Merge {
+    pub pull: PullRef
+    pub title: str
+    pub base: str
+    pub method: MergeMethod = .Squash
+    pub credit: CoAuthors = .One
+    pub delete_branch: bool = true
+    /// None until GitHub has answered; nothing can be merged before.
+    pub context: Option<MergeContext> = .None
+    pub reading: bool = false
+    /// The subject as drafted, to tell it from one a person wrote.
+    pub drafted: str
+    /// The credit lines the message ends in.
+    pub trailers: str = ""
+}
+
+pub fn MergeMethod.wire(m: MergeMethod) -> str { match m { .Squash => "squash", .Merge => "merge", .Rebase => "rebase" } }
+
+pub fn CoAuthors.wire(k: CoAuthors) -> str { match k { .One => "one", .All => "all", .None => "none" } }
+
+/// App state is untyped text, so anything unknown is the default.
+pub fn App.merge_method(s: App) -> MergeMethod { match s.store.app_value(MERGE_METHOD_KEY) { "merge" => .Merge, "rebase" => .Rebase, _ => .Squash } }
+
+pub fn App.merge_credit(s: App) -> CoAuthors { match s.store.app_value(CO_AUTHORS_KEY) { "all" => .All, "none" => .None, _ => .One } }
+
+pub fn App.merge_deletes_branch(s: App) -> bool { s.store.app_value(DELETE_BRANCH_KEY) != "false" }
+
+/// Opens the dialog for the pull request on screen and asks GitHub what it would merge.
+pub fn App.ask_merge(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = s.work.pull else { return }
+    if p.draft { return }
+    let pull = p.link()
+    if s.work.merging.any({ x => x.is(pull) }) { s.notify("${pull.name()} is still being merged. The answer comes as a notice.", false); return }
+    let drafted = merge_subject(p.title, p.number)
+    let merge = Merge {
+        pull: move pull, title: p.title.clone(), base: p.base.clone(), method: s.merge_method(), credit: s.merge_credit()
+        delete_branch: s.merge_deletes_branch(), drafted: drafted.clone()
+    }
+    s.work.merge = .Some(move merge)
+    update(mut s, .Dialog(.MergePull), mut c)
+    s.ask.text = move drafted
+    s.ask.area = TextArea.new(STANDARD_W - MODAL_PAD * 2.0 - AREA_PAD * 2.0, s.message_rows())
+    s.read_merge()
+}
+
+priv fn App.message_h(s: App) -> f32 { std.num.clamp(s.win_h - MERGE_REST, MESSAGE_LEAST, MESSAGE_MOST) }
+
+priv fn App.message_rows(s: App) -> u64 { ((s.message_h() - AREA_PAD * 2.0) / AREA_LINE_H).to_u64() }
+
+priv fn App.read_merge(mut s: App) {
+    let .Some(m) = std.mem.replace(mut s.work.merge, .None) else { return }
+    if s.link == .Up {
+        m.reading = true
+        s.ask.error = ""
+        s.send(.MergeContext { pull: m.pull.clone() })
+    } else { s.ask.error = "The daemon is offline" }
+    s.work.merge = .Some(move m)
+}
+
+pub fn App.merge_update(mut s: App, msg: MergeMsg) {
+    let .Some(m) = std.mem.replace(mut s.work.merge, .None) else { return }
+    match msg {
+        .Method(ix) => { m.method = METHODS[ix]; s.write_pref(MERGE_METHOD_KEY, m.method.wire()) }
+        .DeleteBranch => { m.delete_branch = !m.delete_branch; s.write_switch(DELETE_BRANCH_KEY, m.delete_branch) }
+        .Credit(ix) => {
+            m.credit = CREDITS[ix]
+            s.write_pref(CO_AUTHORS_KEY, m.credit.wire())
+            if m.context is .Some(x) {
+                let now = x.trailers(m.credit)
+                s.ask.area.set(with_trailers(s.ask.area.text, m.trailers, now))
+                m.trailers = move now
+            }
+        }
+    }
+    s.work.merge = .Some(move m)
+}
+
+/// `PullRequestMergeContextRead`. What a person has already written stays.
+pub fn App.merge_context_read(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let at = decode_pull_ref(d, body)
+    let mine = match s.work.merge { .Some(m) => m.reading && m.pull.is(at), .None => false }
+    if !mine || s.dialog != .MergePull { return }
+    let why = get_str(d, body, "error")
+    let context: Option<MergeContext> = if d.get(body, "context") is .Some(n) && !d.is_nil(n) { .Some(decode_merge_context(d, n)) } else { .None }
+    let .Some(m) = std.mem.replace(mut s.work.merge, .None) else { return }
+    m.reading = false
+    if move context is .Some(x) {
+        let drafted = merge_subject(x.title, m.pull.number)
+        if s.ask.text == m.drafted { s.ask.text = drafted.clone() }
+        m.drafted = move drafted
+        m.trailers = x.trailers(m.credit)
+        if s.ask.area.is_blank() {
+            s.ask.area.set(with_trailers(x.bullets(), "", m.trailers))
+            s.ask.area.move_to(0, false)
+        }
+        m.context = .Some(move x)
+    } else { s.ask.error = if why.is_empty() { "GitHub sent nothing to draft from." } else { move why } }
+    s.work.merge = .Some(move m)
+}
+
+priv fn decode_merge_context(d: msgpack.Doc, n: msgpack.Node) -> MergeContext {
+    let x = MergeContext {
+        title: get_str(d, n, "title"), body: get_str(d, n, "body"), author: get_str(d, n, "author")
+        head_oid: get_str(d, n, "head_oid"), commits_total: get_u64(d, n, "commits_total")
+    }
+    let .Some(list) = d.get(n, "commits") else { return x }
+    let it = d.array_iter(list)
+    while it.next() is .Some(k) {
+        let commit = MergeCommit { headline: get_str(d, k, "headline"), body: get_str(d, k, "body") }
+        if d.get(k, "authors") is .Some(people) {
+            let who = d.array_iter(people)
+            while who.next() is .Some(a) { commit.authors.push(MergeAuthor { name: get_str(d, a, "name"), email: get_str(d, a, "email"), login: get_str(d, a, "login") }) }
+        }
+        x.commits.push(move commit)
+    }
+    x
+}
+
+/// Merges, or reads again when the last read failed. The merge is pinned to the head that was
+/// read, so nothing pushed since gets in unseen.
+pub fn App.submit_merge(mut s: App) {
+    let .Some(m) = s.work.merge else { return }
+    if m.reading { return }
+    let .Some(x) = m.context else { s.read_merge(); return }
+    let subject = s.ask.text.trim()
+    if m.method.takes_message() && subject.is_empty() { s.ask.error = "Write a subject for the commit"; return }
+    let bare = !m.method.takes_message()
+    let pull = m.pull.clone()
+    let ask = MergeAsk {
+        pull: pull.clone(), method: m.method, subject: if bare { "" } else { move subject }, body: if bare { "" } else { s.ask.area.text.trim() }
+        head: x.head_oid.clone(), delete_branch: m.delete_branch
+    }
+    s.submit_request(.MergePull(move ask))
+    if s.ask.waiting is .Some(_) { s.work.merging.push(move pull) }
+}
+
+/// `PullRequestMerged`. The dialog may be closed by now; its answer is then a notice.
+pub fn App.pull_merged(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let told = decode_pull_ref(d, body)
+    let .Some(ix) = s.work.merging.find_index({ x => x.is(told) }) else { return }
+    let at = (try s.work.merging.remove(ix)).ok() ?? told
+    let why = get_str(d, body, "error")
+    let queued = get_str(d, body, "queued")
+    let open = match s.ask.waiting { .Some(.MergePull(m)) => m.pull.is(at), _ => false }
+    if !why.is_empty() {
+        if open { s.ask.waiting = .None; s.ask.error = move why } else { s.notify_about("${at.name()} was not merged", why, true) }
+        return
+    }
+    if open { let c = ui.Cmds.new<Msg>(); update(mut s, .Dialog(.None), mut c) }
+    if !queued.is_empty() { s.notify_about("${at.name()} is not merged yet", queued, false); return }
+    s.notify("Merged ${at.name()}", false)
+    if s.work.pull is .Some(p) && at.is(p.link()) && s.center == .Pull { s.center = .Session }
+}
+
+/// The connection was replaced. A read is asked again; a merge may have gone through.
+pub fn App.merge_lost(mut s: App) {
+    if s.dialog == .MergePull && (match s.work.merge { .Some(m) => m.reading, .None => false }) { s.read_merge() }
+    let why = "The connection dropped before GitHub answered. Check the pull request on the host before merging again."
+    for at in move std.mem.replace(mut s.work.merging, []) {
+        let shown = s.dialog == .MergePull && (match s.work.merge { .Some(m) => m.pull.is(at), .None => false })
+        if shown { s.ask.error = why.clone() } else { s.notify_about(at.name(), why, true) }
+    }
+}
+
+/// The daemon refused to start one of these, so no event will come.
+pub fn App.merge_failed(mut s: App, req: Req, why: str) {
+    if req is .MergePull(ask) { s.work.merging.retain { x => !x.is(ask.pull) }; return }
+    let .MergeContext { pull } = req else { return }
+    let .Some(m) = std.mem.replace(mut s.work.merge, .None) else { return }
+    if m.reading && m.pull.is(pull) { m.reading = false; s.ask.error = why.clone() }
+    s.work.merge = .Some(move m)
+}
+
+pub fn App.draw_merge(s: App, mut v: ui.View<Msg>) {
+    let .Some(m) = s.work.merge else { return }
+    let t: view Theme = s.theme
+    let quiet = type_style(TEXT_SMALL, FACE, t.muted)
+    let words = m.method.takes_message()
+    s.modal(mut v, "Merge pull request", STANDARD_W, false) { mut v =>
+        modal_body(mut v, SPACE_4) { mut v =>
+            let room = std.f32.min(STANDARD_W, s.win_w - MODAL_PAD * 2.0) - MODAL_PAD * 2.0
+            v.text("what", elide(mut v, "${m.pull.name()} · ${m.title}", quiet.font, room), v.style(quiet))
+            work_segments(mut v, "method", METHOD_NAMES, match m.method { .Squash => 0, .Merge => 1, .Rebase => 2 }, t, { i => .Merge(.Method(i)) })
+            if words {
+                v.text("subject", "Subject", v.style(quiet))
+                v.row("first", ui.Box {}) { mut v =>
+                    entry(mut v, "input", m.drafted, s.ask.text, t) { move text => .Ask(.Text(move text)) }
+                    wrap_back(mut v)
+                }
+                v.text("message", "Message", v.style(quiet))
+                draw_area(mut v, "area", s.ask.area, if m.reading { "Reading the pull request's commits…" } else { "No message" }, s.message_h(), t, { move x => .Ask(.Area(move x)) })
+                draw_credit(mut v, m, t)
+            }
+            check_row(mut v, "delete", "Delete the branch on the host after merging", m.delete_branch, t, .Work(.Merge(.DeleteBranch)))
+            if s.ask.error.is_empty() { v.text_box("note", s.merge_note(m), .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle))) }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            let ready = m.context is .Some(_)
+            s.go(mut v, if m.reading { "Reading…" } else if ready { "Merge" } else { "Read again" }, "Merging…", .Contrast, !m.reading && (!ready || !words || !s.ask.text.trim().is_empty()))
+        }
+    }
+}
+
+/// Whom to credit, when the commits name anyone but the author.
+priv fn draw_credit(mut v: ui.View<Msg>, m: Merge, t: Theme) {
+    let .Some(x) = m.context else { return }
+    let others = x.credited()
+    if others.is_empty() { return }
+    v.row("credit", ui.Box { h: .Hug, align: .Center, gap: SPACE_2 }) { mut v =>
+        v.text("l", "Co-authors", v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+        for i in 0..CREDITS.len {
+            let label = match CREDITS[i] { .One => others[0].name.clone(), .All => "All ${others.len()}", .None => "None" }
+            if CREDITS[i] == .All && others.len() == 1 { continue }
+            work_button(mut v, "c$i", label, if m.credit == CREDITS[i] || (m.credit == .All && i == 0 && others.len() == 1) { .Outline } else { .GhostMuted }, true, t, .Merge(.Credit(i)))
+        }
+    }
+}
+
+priv fn App.merge_note(s: App, m: Merge) -> str {
+    if s.ask.waiting is .Some(_) { return "Merging on the host. Closing this does not stop it; the answer then comes as a notice." }
+    if m.context is .None { return if m.reading { "Reading the pull request's commits…" } else { "" } }
+    if m.method.takes_message() { "One commit on ${m.base} with this message. GitHub refuses the merge if anything was pushed since this was read." } else { "Each commit lands on ${m.base} with its own message. GitHub refuses the merge if anything was pushed since this was read." }
+}

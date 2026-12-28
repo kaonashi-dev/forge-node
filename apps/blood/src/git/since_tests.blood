@@ -1,0 +1,120 @@
+namespace forge
+
+const S_ONE: Id = Id { hi: 7, lo: 1 }
+const S_TWO: Id = Id { hi: 7, lo: 2 }
+
+priv fn two_sessions() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store = store()
+    s.store.sessions = [Session { id: S_ONE, workspace: W_MAIN }, Session { id: S_TWO, workspace: W_OTHER }]
+    s.open_session(S_ONE)
+    s.outbox.clear()
+    s
+}
+
+priv fn since_val(origin: str, sharing: u64, files: Vec<(str, str)>) -> Val {
+    let rows: Vec<Val> = []
+    for (path, status) in files { rows.push(.Map([("path", .Text(path.clone())), ("status", .Text(status.clone())), ("additions", .Num(3)), ("deletions", .Num(1)), ("binary", .Yes(false))])) }
+    let commit: Val = .Map([("short_id", .Text("abc1234")), ("subject", .Text("Change it"))])
+    let summary: Val = .Map([
+        ("branch", .Text("topic")), ("base", .Text("0123abc")), ("files", .List(move rows)), ("commits", .List([move commit])), ("commit_count", .Num(3)), ("truncated", .Yes(false))
+    ])
+    .Map([("origin", .Text(origin.clone())), ("summary", move summary), ("sharing_sessions", .Num(sharing))])
+}
+
+test "a session's changes open for that session, its checkout too, and toggle shut" {
+    let s = two_sessions()
+    let c = ui.Cmds.new<Msg>()
+    s.since_update(.Toggle(S_TWO), mut c)
+    assert s.shows_since() && s.session == S_TWO && s.workspace == W_OTHER
+    assert s.outbox.count({ x => x is .Since { .. } }) == 1
+    let d = doc(since_val("Recorded", 0, [("src/a.rs", "Modified"), ("old.rs", "Deleted")]))?
+    s.on_reply(.Since { session: S_TWO }, d, "SessionChanges", d.root())
+    assert s.git.since.loaded && s.git.since.added == 6 && s.git.since.commit_count == 3
+    assert s.git.since.base_note() == "" && s.git.since.sharing_note() == ""
+    s.since_update(.Toggle(S_TWO), mut c)
+    assert s.center == .Session
+}
+
+test "an answer for a session no longer shown is dropped" {
+    let s = two_sessions()
+    let c = ui.Cmds.new<Msg>()
+    s.since_update(.Toggle(S_ONE), mut c)
+    s.since_update(.Toggle(S_TWO), mut c)
+    let d = doc(since_val("Recorded", 0, []))?
+    s.on_reply(.Since { session: S_ONE }, d, "SessionChanges", d.root())
+    assert !s.git.since.loaded && s.git.since.reading
+}
+
+test "a failed read keeps the last answer and says why, and a new connection reads again" {
+    let s = two_sessions()
+    let c = ui.Cmds.new<Msg>()
+    s.since_update(.Toggle(S_ONE), mut c)
+    let d = doc(since_val("Missing", 2, []))?
+    s.on_reply(.Since { session: S_ONE }, d, "SessionChanges", d.root())
+    assert s.git.since.base_note().starts_with("No baseline")
+    assert s.git.since.sharing_note().starts_with("2 other sessions are")
+    s.since_update(.Reload, mut c)
+    s.on_failure(.Since { session: S_ONE }, "git timed out")
+    assert s.git.since.loaded && s.git.since.error == "git timed out" && !s.git.since.reading && s.notices.is_empty()
+    s.since_update(.Reload, mut c)
+    s.outbox.clear()
+    s.git_reconnected()
+    assert s.git.since.reading && s.outbox.count({ x => x is .Since { .. } }) == 1
+}
+
+test "a file opens in the rail with its folders, and a deleted one does not" {
+    let s = two_sessions()
+    let c = ui.Cmds.new<Msg>()
+    s.since_update(.Toggle(S_ONE), mut c)
+    let d = doc(since_val("Recorded", 0, [("src/deep/a.rs", "Modified"), ("old.rs", "Deleted")]))?
+    s.on_reply(.Since { session: S_ONE }, d, "SessionChanges", d.root())
+    s.since_update(.File(1), mut c)
+    assert s.shows_since()
+    s.since_update(.File(0), mut c)
+    assert s.rail == .Files && s.outbox.any({ r => r is .OpenEditor { path, .. } && path == "src/deep/a.rs" })
+    assert s.files.tree.open.contains("src") && s.files.tree.open.contains("src/deep")
+}
+
+/// A window on a diff, with nothing focused.
+priv fn keyed() -> (App, ui.Scene<Msg>) {
+    let s = ready()
+    s.store.workspaces.push(Workspace { id: s.workspace, project: Id { hi: 3, lo: 3 }, branch: "main" })
+    s.rail = .Git
+    s.center = .Diff
+    s.show_changes([file("src/a.rs", "${long_patch(60)}@@ -200,0 +200,60 @@\n${long_patch(60).replace("@@ -0,0 +1,60 @@\n", "")}")])
+    let w = ui.Scene.open<Msg>(2048, WIN_W, WIN_H)
+    w.prefer(.Instant)
+    (move s, move w)
+}
+
+priv fn git_key(mut w: ui.Scene<Msg>, mut s: App, ch: u32, mods: ui.Mods) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch }, mods }, draw, git_on)
+}
+
+test "the hunk keys work with nothing focused, and are letters in a message" {
+    let (s, w) = keyed()
+    git_key(mut w, mut s, 'j', ui.Mods {})
+    assert s.git.pane.y > 0.0
+    assert s.git.pane.plan.hunk_from(s.git.pane.y, false) == .Some(0.0)
+    git_key(mut w, mut s, 'k', ui.Mods {})
+    assert s.git.pane.y == 0.0
+    let c = ui.Cmds.new<Msg>()
+    s.git_update(.Message(.Focused(true)), mut c)
+    git_key(mut w, mut s, 'j', ui.Mods {})
+    assert s.git.pane.y == 0.0
+}
+
+test "copying is the diff's only while lines are picked" {
+    let (s, w) = keyed()
+    let c = ui.Cmds.new<Msg>()
+    git_key(mut w, mut s, 'c', ui.Mods { cmd: true })
+    assert s.errands.is_empty()
+    s.git_act("pick 2", mut c)
+    git_key(mut w, mut s, 'c', ui.Mods { cmd: true })
+    assert s.errands.len() == 1
+}

@@ -1,0 +1,158 @@
+namespace forge
+
+/// What the person did with the daemon, which the wire heeds.
+@derive(Copy, Eq, Show)
+pub enum Hold {
+    None
+    /// Hang up and dial again now.
+    Redial
+    /// A person stopped it, so this window does not start it by itself.
+    Stopped
+    /// Another daemon is on its way: dial for it, and start none.
+    Restarting
+}
+
+@derive(Copy)
+pub enum DaemonMsg {
+    Reconnect
+    /// Asks for everything again.
+    Refresh
+    /// Asks first while sessions run.
+    AskStop
+    Stop { kill: bool }
+    AskRestart
+    Restart
+    /// The restart of that number has had its time.
+    Late(u64)
+    AskReset
+}
+
+pub const STOPPED_NOTE: str = "You stopped it. Start it again from Settings › General."
+/// The daemon has ten seconds to stop and five more to be killed, and then the next one starts.
+const RESTART_LATE_MS: i64 = 20_000
+
+priv fn daemon_msg(move m: DaemonMsg) -> Msg { .Ask(.Settings(.Daemon(move m))) }
+
+pub fn App.live_sessions(s: App) -> u64 { s.store.sessions.count({ x => x.live() }) }
+
+pub fn App.daemon_update(mut s: App, move msg: DaemonMsg, mut c: ui.Cmds<Msg>) {
+    let live = s.live_sessions()
+    match move msg {
+        .Reconnect => { s.hold = .Redial; s.link = .Connecting }
+        .Refresh => if s.link == .Up { s.send(.Reload); s.settings.refreshing = true }
+        .AskStop => {
+            if s.link != .Up { return }
+            if live == 0 { s.daemon_update(.Stop { kill: false }, mut c); return }
+            s.prompt(Prompt {
+                title: "Stop the daemon?", body: "${count_of(live, "running session")} end${if live == 1 { "s" } else { "" }} with it. Forge Node stays open and does not start it again until you ask."
+                go: "Stop the daemon", danger: true, act: .StopDaemon
+            }, mut c)
+        }
+        .Stop { kill } => {
+            if s.link != .Up { return }
+            s.send(.StopDaemon { kill })
+            // Before the answer: the daemon may hang up first.
+            s.hold = .Stopped
+        }
+        .AskRestart => {
+            if s.link == .Up && live == 0 { s.daemon_update(.Restart, mut c); return }
+            s.prompt(Prompt {
+                title: "Restart the daemon?"
+                body: "Every running session ends. Forge Node asks the daemon to stop, kills it if it is still running 10 seconds later, then starts a fresh one and reconnects."
+                go: "Restart the daemon", danger: true, act: .RestartDaemon
+            }, mut c)
+        }
+        .Restart => {
+            if s.settings.restarting > 0 { return }
+            s.settings.restarts += 1
+            s.settings.restarting = s.settings.restarts
+            s.ask_for(.RestartDaemon)
+            c.after(std.time.millis(RESTART_LATE_MS), daemon_msg(.Late(s.settings.restarting)))
+        }
+        .Late(which) => if s.settings.restarting == which { s.daemon_not_restarted("The daemon did not come back. Its log says why.") }
+        .AskReset => {
+            if s.link != .Up { return }
+            let trees = s.store.workspaces.count({ w => w.managed })
+            let unsaved = s.unsaved_files()
+            let lost = if unsaved > 0 { " ${count_of(unsaved, "file")} with unsaved changes in the editor will be lost too." } else { "" }
+            s.prompt(Prompt {
+                title: "Reset Forge Node to factory defaults?"
+                body: "${count_of(s.store.projects.len(), "project")}, ${count_of(live, "live session")}, and ${count_of(trees, "worktree")} managed by Forge Node will be removed. Dirty managed worktrees are deleted.$lost Forge Node then starts over as a fresh install."
+                go: "Reset Forge Node", busy: "Resetting…", danger: true, act: .FactoryReset
+            }, mut c)
+        }
+    }
+}
+
+/// The program that restarts it is running, or there is none to run.
+pub fn App.daemon_restarting(mut s: App, begun: bool) {
+    if begun { s.hold = .Restarting } else { s.daemon_not_restarted("No forge-daemon was found to start, so nothing was stopped.") }
+}
+
+priv fn App.daemon_not_restarted(mut s: App, why: str) {
+    s.settings.restarting = 0
+    if s.hold == .Restarting { s.hold = .None }
+    s.notify("Restart failed: $why", true)
+}
+
+/// A daemon answered a new connection.
+pub fn App.daemon_answered(mut s: App) {
+    s.hold = .None
+    if s.settings.restarting == 0 { return }
+    s.settings.restarting = 0
+    s.notify("The daemon restarted", false)
+}
+
+pub fn App.daemon_not_stopped(mut s: App, message: str) {
+    s.hold = .None
+    s.notify("The daemon was not stopped: $message", true)
+}
+
+/// The daemon forgot everything, preferences included.
+pub fn App.daemon_reset(mut s: App) {
+    s.notify("Forge Node was reset", false)
+    s.send(.Reload)
+}
+
+pub fn App.daemon_section(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let restarting = s.settings.restarting > 0
+    section(mut v, "daemon", "Daemon", "The daemon owns every PTY, so stopping it takes all running sessions with it.", t, { _ => () }, { mut v =>
+        card_row(mut v, "status", true, t) { mut v =>
+            let (ink, title, detail) = if restarting { (t.warning.solid, "Restarting…", s.socket.clone()) } else { match s.link {
+                .Up => (t.success.solid, "Connected", "Version ${s.daemon_version}, protocol $PROTOCOL_VERSION, ${s.socket}")
+                .Connecting => (t.subtle, "Connecting…", s.socket.clone())
+                .Down => (t.danger.solid, if s.hold == .Stopped { "Stopped" } else { "Disconnected" }, if s.hold == .Stopped { "You stopped it. It stays stopped until you start it." } else { s.link_error.clone() })
+                .Fixture => (t.subtle, "Recorded data", "No daemon is connected")
+            } }
+            v.row("l", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                v.rect("d", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: RADIUS_SM, bg: .Some(ink) }) })
+                v.col("w", ui.Box { h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("t", title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    let small = type_style(TEXT_UI, FACE, t.muted)
+                    v.text("d", elide(mut v, detail, small.font, s.column_w() - CARD_PAD * 2.0 - 16.0), v.style(small))
+                }
+            }
+        }
+        if s.link == .Fixture { return }
+        if s.link == .Down && s.hold != .Stopped && !restarting {
+            card_row(mut v, "help", false, t) { mut v => v.text_box("h", "Forge Node cannot reach the daemon. If reconnecting does not help, restart it: every running session ends.", .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+        }
+        card_row(mut v, "acts", false, t) { mut v =>
+            let up = s.link == .Up && !restarting
+            if s.hold == .Stopped && s.link == .Down { kit_button(mut v, "start", "Start the daemon", .Contrast, .Small, true, t, daemon_msg(.Reconnect)) }
+            else { kit_button(mut v, "again", "Reconnect", .Outline, .Small, !restarting, t, daemon_msg(.Reconnect)) }
+            if up {
+                kit_button(mut v, "refresh", if s.settings.refreshing { "Reloading…" } else { "Reload from the daemon" }, .Outline, .Small, !s.settings.refreshing, t, daemon_msg(.Refresh))
+                kit_button(mut v, "stop", "Stop the daemon", .Outline, .Small, true, t, daemon_msg(.AskStop))
+            }
+            v.space()
+            kit_button(mut v, "restart", if restarting { "Restarting…" } else { "Restart the daemon" }, .Danger, .Small, !restarting, t, daemon_msg(.AskRestart))
+        }
+    })
+    section(mut v, "danger", "Danger zone", "Reset Forge Node's own state without modifying your repositories, configuration file, or logs.", t, { _ => () }, { mut v =>
+        setting(mut v, "reset", true, "Reset to factory defaults", "Stops every session, forgets all projects and preferences, and force-removes worktrees created by Forge Node. Branches, commits, config.toml and logs stay in place.", t) { mut v =>
+            kit_button(mut v, "go", "Reset Forge Node", .Danger, .Small, s.link == .Up && !restarting, t, daemon_msg(.AskReset))
+        }
+    })
+}

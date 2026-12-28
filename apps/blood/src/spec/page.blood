@@ -1,0 +1,138 @@
+namespace forge
+
+pub fn App.draw_spec(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    v.col("spec", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+        if s.spec.listing { s.draw_runs(mut v); return }
+        let .Some(ix) = s.spec_run() else {
+            s.pane_header(mut v, t.bg) { mut v => mini_button(mut v, "back", .ArrowLeft, t, .Spec(.Runs)) }
+            file_note(mut v, "This spec run is no longer listed.", "Its project may have been removed.", t)
+            return
+        }
+        let r = s.store.spec_runs[ix]
+        s.draw_spec_head(mut v, r)
+        match (s.spec.detail, s.spec.load) {
+            (.Some(x), _) => s.draw_spec_body(mut v, r, x)
+            (.None, .Failed) => {
+                file_note(mut v, "This run could not be read", s.spec.error, t)
+                v.row("again", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets.all(SPACE_6) }) { mut v => kit_button(mut v, "b", "Read it again", .Outline, .Regular, true, t, .Spec(.Open(r.id))) }
+            }
+            _ => file_note(mut v, "Reading the run…", "", t)
+        }
+        if !r.stage.closed() { s.draw_spec_bar(mut v, r) }
+    }
+}
+
+priv fn App.draw_spec_head(s: App, mut v: ui.View<Msg>, r: SpecRun) {
+    let t: view Theme = s.theme
+    s.pane_header(mut v, t.bg) { mut v =>
+        mini_button(mut v, "back", .ArrowLeft, t, .Spec(.Runs))
+        let face = type_style(TEXT_UI, FACE_MEDIUM, t.text)
+        v.text("t", elide(mut v, r.name, face.font, std.f32.max(s.file_box().w * 0.4, 80.0)), v.style(face))
+        v.describe_heading()
+        chip(mut v, "stage", r.progress(), r.tone(), t)
+        v.space()
+        if r.spec_url is .Some(url) { kit_button(mut v, "spec-url", "Spec artifact", .Muted, .Small, true, t, .Work(.Browse(url.clone()))) }
+        if r.report_url is .Some(url) { kit_button(mut v, "report-url", "Report artifact", .Muted, .Small, true, t, .Work(.Browse(url.clone()))) }
+    }
+}
+
+priv fn SpecTab.label(x: SpecTab, r: SpecRun) -> str {
+    match x {
+        .Document => match r.draft { .Some(form) => form.label(), .None => "Spec" }
+        .Research => "Research"
+        .Plan => "Plan"
+        .Result => "Result"
+        .Report => "Report"
+        .Exit => "Why it ended"
+        .Progress => "Progress"
+    }
+}
+
+priv fn App.draw_spec_body(s: App, mut v: ui.View<Msg>, r: SpecRun, x: SpecDetail) {
+    let t: view Theme = s.theme
+    let tab = s.spec_tab()
+    v.row("tabs", ui.Box { h: .Fixed(SPEC_TABS_H), align: .Center, gap: SPACE_1, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>
+        for one in x.tabs() {
+            let on = one == tab
+            let st = v.style(ui.Style { radius: RADIUS_MD, bg: if on { .Some(t.surface_hi) } else { .None }, hover_bg: .Some(if on { t.surface_hi } else { t.hover }) })
+            v.row("tab-$one", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(SIDEBAR_GAP, 0.0), style: st }) { mut v =>
+                v.text("t", one.label(r), v.style(type_style(TEXT_SMALL, if on { FACE_MEDIUM } else { FACE }, if on { t.text_strong } else { t.muted })))
+            }
+            v.on_click(.Spec(.Tab(one)))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+        v.space()
+        if x.text(tab) is .Some(_) { mini_button(mut v, "copy", .Copy, t, .Spec(.CopyDocument)) }
+    }
+    v.row("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, right: SPACE_4, top: 0.0, bottom: SPACE_4 } }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            match tab {
+                .Progress => s.draw_progress(mut v, r)
+                .Result => s.draw_result(mut v, r)
+                _ => s.draw_spec_doc(mut v, r, tab)
+            }
+        }
+        s.draw_spec_rail(mut v, r, x)
+    }
+}
+
+priv fn App.draw_spec_doc(s: App, mut v: ui.View<Msg>, r: SpecRun, tab: SpecTab) {
+    let t: view Theme = s.theme
+    if s.spec.doc.blocks.is_empty() {
+        let what = tab.label(r)
+        let why = if r.stage == .Drafting || r.stage == .Planning { "Its agent is working on it. It shows here as soon as it is saved." } else { "" }
+        file_note(mut v, if tab == .Document { "The ${std.text.lower(what)} has not been saved yet." } else { "$what is empty." }, why, t)
+        return
+    }
+    let size = s.spec_doc_size()
+    v.row("reading", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+        v.stack("doc", ui.Box { w: .Fixed(size.w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            s.paint_doc(mut v, s.spec.doc, s.spec.found, size, s.spec.top)
+            paint_thumb(mut v, size, s.spec.top, s.spec_most(), t)
+            v.spacer("hit", .Fill, .Fill)
+        }
+        v.on_input { move e => s.spec_doc_input(move e) }
+    }
+}
+
+// ---- The decision bar
+
+priv fn SpecRun.asks_for(r: SpecRun, f: GateForm) -> str {
+    if r.stage == .ResultGate { return if f.next == .AnotherRound { "What the coder should do in the next round" } else { "Why to stop this run (needed to reject it)" } }
+    if r.stage.at_gate() { "Why: what to change, or why to stop (needed to request changes or reject)" } else { "Why to stop this run (needed to reject it)" }
+}
+
+/// What the bar says beside its buttons: a failure, a limit, or nothing.
+priv fn App.bar_says(s: App, r: SpecRun, f: GateForm) -> Option<(str, ToneKind)> {
+    if !s.spec.wrong.is_empty() { return .Some((s.spec.wrong.clone(), .Danger)) }
+    let long = s.spec.reason.text.trim_view().len()
+    if long > REASON_MOST { return .Some(("$long of $REASON_MOST bytes: shorten it", .Warning)) }
+    if s.spec.left_out > 0 { return .Some(("${count_of(s.spec.left_out, "finding")} did not fit in a round's text and ${if s.spec.left_out == 1 { "is" } else { "are" }} left out", .Warning)) }
+    if long > 0 && r.stage.at_gate() && f.next != .AnotherRound { return .Some(("${if r.stage == .ResultGate { f.next.label() } else { "Approve" }} does not send this text", .Neutral)) }
+    .None
+}
+
+priv fn App.draw_spec_bar(s: App, mut v: ui.View<Msg>, r: SpecRun) {
+    let .Some(f) = s.spec.form else { return }
+    let t: view Theme = s.theme
+    let line = v.style(ui.Style { bg: .Some(t.rail) })
+    v.col("bar", ui.Box { w: .Fill, h: .Fixed(SPEC_BAR_H), gap: SPACE_4, pad: ui.Insets.all(SPEC_BAR_PAD), style: line }) { mut v =>
+        draw_area(mut v, "reason", s.spec.reason, r.asks_for(f), REASON_H, t, { move m => .Spec(.Reason(move m)) })
+        v.row("do", ui.Box { h: .Fixed(24.0), align: .Center, gap: SPACE_4 }) { mut v =>
+            let small = ui.Font.sized(TEXT_SMALL, FACE)
+            if s.bar_says(r, f) is .Some((words, tone)) { v.text("says", elide(mut v, words, small, std.f32.max(s.file_box().w - 380.0, 60.0)), v.style(type_style(TEXT_SMALL, FACE, t.tone(tone).text))) }
+            v.space()
+            let free = s.spec.deciding is .None
+            let words = !s.spec.reason.is_blank()
+            if !free { v.text("sending", "Sending…", v.style(type_style(TEXT_SMALL, FACE, t.muted))) }
+            kit_button(mut v, "reject", if r.stage.at_gate() { "Reject" } else { "Reject run" }, .Danger, .Regular, free && words, t, .Spec(.Decide(.Reject)))
+            if r.stage.at_gate() {
+                // At the result gate another round is one of the choices.
+                if r.stage != .ResultGate { kit_button(mut v, "changes", "Request changes", .Outline, .Regular, free && words, t, .Spec(.Decide(.Changes))) }
+                let yes = if r.stage == .ResultGate { f.next.label() } else if r.draft is .Some(_) { "Approve and finish" } else { "Approve" }
+                kit_button(mut v, "approve", yes, if r.stage == .ResultGate && f.next == .DiscardWorktree { .Danger } else { .Contrast }, .Regular, free && (words || r.stage != .ResultGate || f.next != .AnotherRound), t, .Spec(.Decide(.Approve)))
+            }
+        }
+    }
+}

@@ -1,0 +1,262 @@
+namespace forge
+
+/// The file or folder a menu or a prompt is about; `path` is "" for the checkout itself.
+@derive(Eq)
+pub struct FileTarget { pub workspace: Id, pub path: str, pub dir: bool = false }
+
+/// Where something new goes from here: into a folder, or beside a file.
+pub fn FileTarget.folder(x: FileTarget) -> str { if x.dir || x.path.is_empty() { x.path.clone() } else { folder_of(x.path) } }
+
+// ---- Asking
+
+pub fn App.ask_new_path(mut s: App, at: FileTarget, directory: bool, mut c: ui.Cmds<Msg>) {
+    let parent = at.folder()
+    s.prompt(Prompt {
+        title: if directory { "New folder" } else { "New file" }
+        body: if parent.is_empty() { "" } else { "In $parent" }
+        field: .Some(PromptField { hint: "Name" }), go: "Create", busy: "Creating…"
+        act: .NewPath { workspace: at.workspace, parent, directory }
+    }, mut c)
+}
+
+pub fn App.ask_duplicate(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
+    let .Some(name) = duplicate_name(base_name(at.path), s.files.tree.names_in(folder_of(at.path))) else {
+        s.notify("Every copy name next to this file is already taken.", true)
+        return
+    }
+    s.prompt(Prompt {
+        title: "Duplicate ${at.path}", field: .Some(PromptField { hint: "Name", text: move name })
+        go: "Duplicate", busy: "Copying…", act: .CopyPath { workspace: at.workspace, path: at.path.clone() }
+    }, mut c)
+}
+
+pub fn App.ask_rename_path(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
+    s.prompt(Prompt {
+        title: "Rename ${at.path}", field: .Some(PromptField { hint: "Name", text: base_name(at.path) })
+        go: "Rename", busy: "Renaming…", act: .RenamePath { workspace: at.workspace, path: at.path.clone() }
+    }, mut c)
+}
+
+pub fn App.ask_move_path(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
+    s.prompt(Prompt {
+        title: "Move ${at.path}", body: "Destination folder, relative to the checkout. Leave it empty for the root."
+        field: .Some(PromptField { hint: "src/components", text: folder_of(at.path) })
+        go: "Move", busy: "Moving…", act: .MovePath { workspace: at.workspace, path: at.path.clone() }
+    }, mut c)
+}
+
+pub fn App.ask_delete_path(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
+    let what = if at.dir { "The folder and everything in it are removed from the checkout." } else { "The file is removed from the checkout." }
+    let unsaved = s.unsaved_under(at.workspace, at.path)
+    let lost = if unsaved == 0 { "" } else if at.dir { " Unsaved edits to $unsaved open ${if unsaved == 1 { "file" } else { "files" }} are lost." } else { " Its unsaved edits are lost." }
+    s.prompt(Prompt {
+        title: "Delete ${at.path}?", body: "$what Git is the only way back.$lost", go: "Delete", busy: "Deleting…", danger: true
+        act: .DeletePath { workspace: at.workspace, path: at.path.clone() }
+    }, mut c)
+}
+
+/// Editors under a path whose draft is not on disk; one that has not said counts.
+pub fn App.unsaved_under(s: App, workspace: Id, path: str) -> u64 {
+    let n: u64 = 0
+    for x in s.store.sessions {
+        if x.kind != .Editor || x.workspace != workspace || !x.live() || !path_within(x.editor_path(), path) { continue }
+        if if x.editor is .Some(e) { e.dirty } else { true } { n += 1 }
+    }
+    n
+}
+
+/// What an answered prompt about a path asks the daemon for.
+pub fn path_answer(act: PromptAct, text: str) -> PromptAnswer {
+    match act {
+        .NewPath { workspace, parent, directory } => {
+            let name = clean_path(text)
+            if name.is_empty() { return .Wrong(name_error("")) }
+            .Ask(.CreatePath { workspace, path: path_under(parent, name), directory })
+        }
+        .CopyPath { workspace, path } => {
+            let wrong = name_error(text)
+            if !wrong.is_empty() { return .Wrong(move wrong) }
+            .Ask(.CopyPath { workspace, from: path.clone(), to: path_under(folder_of(path), text) })
+        }
+        .RenamePath { workspace, path } => {
+            let wrong = name_error(text)
+            if !wrong.is_empty() { return .Wrong(move wrong) }
+            relocate(workspace, path, path_under(folder_of(path), text))
+        }
+        .MovePath { workspace, path } => relocate(workspace, path, path_under(clean_path(text), base_name(path)))
+        .DeletePath { workspace, path } => .Ask(.DeletePath { workspace, path: path.clone() })
+        _ => .Do(.Nop)
+    }
+}
+
+priv fn relocate(workspace: Id, from: str, move to: str) -> PromptAnswer {
+    if to == from { return .Do(.Nop) }
+    .Ask(.RenamePath { workspace, from: from.clone(), to: move to })
+}
+
+// ---- What the daemon confirmed
+
+/// Shows a change of the disk the daemon has confirmed. Replaying it here is harmless, so a late
+/// answer needs no care.
+pub fn App.path_changed(mut s: App, req: Req, mut c: ui.Cmds<Msg>) {
+    match req {
+        .CreatePath { workspace, path, directory } => {
+            s.show_new_path(workspace, path, directory)
+            if !directory && workspace == s.workspace { s.open_source(workspace, path, .None) }
+        }
+        .CopyPath { workspace, to, .. } => {
+            s.show_new_path(workspace, to, false)
+            if workspace == s.workspace { s.open_file(workspace, to, .None, mut c) }
+        }
+        .RenamePath { workspace, from, to } => {
+            s.files.retarget(workspace, from, to)
+            s.recent_moved(workspace, from, .Some(to.clone()))
+            s.relist(workspace, from)
+            s.relist(workspace, to)
+            if s.files.shown_ix() is .Some(ix) && s.files.buffers[ix].workspace == workspace && path_within(s.files.buffers[ix].path, to) { s.read_buffer(ix) }
+        }
+        .DeletePath { workspace, path } => {
+            let shown = s.files.shown_ix() is .Some(_) && s.files.workspace == workspace && path_within(s.files.path, path)
+            s.files.buffers.retain { b => b.workspace != workspace || !path_within(b.path, path) }
+            s.recent_moved(workspace, path, .None)
+            if shown { s.close_preview() }
+            s.relist(workspace, path)
+        }
+        _ => ()
+    }
+}
+
+/// Opens the folders that lead to a new path and lists the one that holds it.
+priv fn App.show_new_path(mut s: App, workspace: Id, path: str, directory: bool) {
+    if s.files.tree.workspace != workspace { return }
+    let dir = if directory { path.clone() } else { folder_of(path) }
+    while !dir.is_empty() {
+        let _ = s.files.tree.open.insert(dir.clone())
+        s.list_folder(dir)
+        dir = folder_of(dir)
+    }
+    s.relist(workspace, path)
+}
+
+priv fn App.relist(mut s: App, workspace: Id, path: str) {
+    if s.files.tree.workspace != workspace { return }
+    s.list_folder(folder_of(path))
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// Follows a move: previews follow their file, and folders stay open under their new name. The
+/// daemon moves an editor's buffer itself.
+priv fn Files.retarget(mut f: Files, workspace: Id, from: str, to: str) {
+    for b in mut f.buffers {
+        if b.workspace != workspace { continue }
+        if moved_path(b.path, from, to) is .Some(now) { b.moved(move now) }
+    }
+    if f.workspace == workspace && moved_path(f.path, from, to) is .Some(now) { f.path = move now }
+    if f.tree.workspace != workspace { return }
+    let open: Vec<str> = []
+    f.tree.open.for_each { dir => if moved_path(dir, from, to) is .Some(now) { open.push(move now) } }
+    f.tree.forget(from)
+    for dir in move open { let _ = f.tree.open.insert(move dir) }
+}
+
+/// Answers still on their way name the old path and find no buffer, so nothing is waited for.
+priv fn FileBuffer.moved(mut b: FileBuffer, move now: str) {
+    b.path = move now
+    b.reading = false
+    b.reread = false
+}
+
+// ---- A move whose answer was lost
+
+/// The connection died with `req` unanswered. Only a move needs settling: it decides which path the
+/// open buffers belong to. The next listings show the rest.
+pub fn App.path_unanswered(mut s: App, req: Req) { if req is .RenamePath { .. } { s.files.unsure = .Some(req.clone()) } }
+
+pub fn App.ask_if_moved(mut s: App) {
+    let .Some(.RenamePath { workspace, from, to }) = s.files.unsure.clone() else { return }
+    if s.files.tree.workspace != workspace { s.files.unsure = .None; return }
+    s.list_folder(folder_of(from))
+    s.list_folder(folder_of(to))
+}
+
+/// Reads the two folders' listings for what became of the move; it is never sent again.
+pub fn App.settle_move(mut s: App) {
+    let .Some(req) = s.files.unsure.clone() else { return }
+    let .RenamePath { workspace, from, to } = req else { return }
+    if s.files.tree.holds(from) is .Some(there) && s.files.tree.holds(to) is .Some(arrived) {
+        s.files.unsure = .None
+        if there || !arrived { s.files_changed(workspace, ""); return }
+        let c = ui.Cmds.new<Msg>()
+        s.path_changed(req, mut c)
+        if s.dialog == .Prompt && s.ask.prompt is .Some(p) && p.act.moves(from) { update(mut s, .Dialog(.None), mut c) }
+    }
+}
+
+priv fn PromptAct.moves(act: PromptAct, from: str) -> bool {
+    match act { .RenamePath { path, .. } => path == from, .MovePath { path, .. } => path == from, _ => false }
+}
+
+// ---- The menu
+
+pub fn App.file_menu(s: App, mut out: Vec<MenuEntry>) {
+    let .Some(x) = s.files.target else { return }
+    let root = match s.store.workspace_ix(x.workspace) { .Some(ix) => s.store.workspaces[ix].path.clone(), .None => "" }
+    if x.path.is_empty() {
+        file_menu_new(x, mut out)
+        out.push(.Rule)
+        file_menu_tree(mut out)
+        out.push(item("Copy workspace path", .Copy, .CopyText(root.clone())))
+        if !root.is_empty() { out.push(item("Reveal in Finder", .ExternalLink, .Files(.Reveal(move root)))) }
+        return
+    }
+    if !x.dir {
+        out.push(item("Open", .File, .Files(.OpenIn(x.workspace, x.path.clone()))))
+        out.push(item("Insert reference in terminal", .Terminal, .Files(.Reference(x.clone()))))
+    }
+    let full = path_under(root, x.path)
+    out.push(item("Copy path", .Copy, .CopyText(full.clone())))
+    out.push(item("Copy relative path", .Copy, .CopyText(x.path.clone())))
+    out.push(item("Reveal in Finder", .ExternalLink, .Files(.Reveal(move full))))
+    out.push(.Rule)
+    file_menu_new(x, mut out)
+    if !x.dir { out.push(item("Duplicate…", .Copy, .Files(.AskDuplicate(x.clone())))) }
+    out.push(item("Rename…", .Edit, .Files(.AskRename(x.clone()))))
+    out.push(item("Move to…", .FolderOpen, .Files(.AskMove(x.clone()))))
+    if x.dir { out.push(.Rule); file_menu_tree(mut out) }
+    out.push(.Rule)
+    out.push(danger("Delete…", .Trash, .Files(.AskDelete(x.clone()))))
+}
+
+priv fn file_menu_new(x: FileTarget, mut out: Vec<MenuEntry>) {
+    out.push(item("New file…", .File, .Files(.AskNew(x.clone(), false))))
+    out.push(item("New folder…", .Files, .Files(.AskNew(x.clone(), true))))
+}
+
+priv fn file_menu_tree(mut out: Vec<MenuEntry>) {
+    out.push(item("Refresh", .Refresh, .Files(.Refresh)))
+    out.push(item("Collapse folders", .ChevronUp, .Files(.CollapseAll)))
+}
+
+/// Types a file's quoted path into the shown terminal, without running anything.
+pub fn App.insert_reference(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
+    let here = match s.active_session() { .Some(ix) => s.store.sessions[ix].workspace == at.workspace && s.store.sessions[ix].live(), .None => false }
+    if !here || s.term.id.is_none() { s.notify("Open a connected terminal to insert a reference.", true); return }
+    let .Some(ix) = s.store.workspace_ix(at.workspace) else { return }
+    let .Some(text) = shell_reference(s.store.workspaces[ix].path, at.path) else {
+        s.notify("This path cannot be inserted as a terminal reference.", true)
+        return
+    }
+    s.center = .Session
+    s.term.want_focus = true
+    s.paste(.Terminal, text, mut c)
+}
+
+/// The row a key opens a menu for: what Enter in the filter would open, else the shown file, else the root.
+pub fn App.keyed_file_target(s: App) -> FileTarget {
+    if s.files.filter.trim_view().len() > 0 && s.files.rows.find_index({ r => r.kind == .File }) is .Some(i) {
+        return FileTarget { workspace: s.workspace, path: s.files.rows[i].path.clone() }
+    }
+    if s.center == .File && s.files.workspace == s.workspace && !s.files.path.is_empty() { return FileTarget { workspace: s.workspace, path: s.files.path.clone() } }
+    FileTarget { workspace: s.workspace, path: "", dir: true }
+}

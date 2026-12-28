@@ -1,0 +1,532 @@
+namespace forge
+
+// A text file opens in an editor session of the daemon, and the centre is a view of its frames:
+// the draft lives in that process, so it outlives this window, and every key goes to it.
+
+pub const AUTOSAVE_KEY: str = "ui.editor.autosave"
+
+/// Rows asked for above and below the ones on screen.
+const ED_OVERSCAN: u64 = 16
+/// The editor's own most rows in a window; asking for more is clamped there anyway.
+const ED_WINDOW_MAX: u64 = 512
+/// "Reopen the last thing I closed" is a few steps of undo, not a history.
+const ED_CLOSED_KEPT: u64 = 16
+
+/// A refused save as this window holds it, dropped once the session's flag clears.
+pub struct EdConflict {
+    pub comparing: bool = false
+    pub loading: bool = false
+    pub rows: Option<Vec<CompareRow>> = .None
+    pub error: str = ""
+    pub top: f32 = 0.0
+}
+
+pub struct EdPane {
+    /// The editor session the centre shows, none while it shows a preview.
+    pub session: Id = Id {}
+    pub frame: Option<EdFrame> = .None
+    /// The last frame of a session not shown yet: a new editor publishes its first window unasked,
+    /// often before its reply has made it the shown one.
+    early: Option<(Id, EdFrame)> = .None
+    /// Points scrolled off the top, and whole cells off the left.
+    pub top: f32 = 0.0
+    pub left: u64 = 0
+    asked: Option<(Id, u64, u64)> = .None
+    last_caret: Option<EdPlace> = .None
+    /// What an input method is composing, drawn at the caret and never sent.
+    pub composing: str = ""
+    /// ⌥ composes a character, so whether it is held is what tells an Alt chord from text.
+    pub held: ui.Mods = ui.Mods {}
+    pub dragging: bool = false
+    /// The find field's text, which runs ahead of the pattern the editor echoes.
+    pub find_text: str = ""
+    find_seen: Option<(Id, u64)> = .None
+    pub conflicts: Map<Id, EdConflict>
+    /// What each live editor was last told about autosave.
+    told: Map<Id, bool>
+    /// Files closed, by checkout, the last at the end, for Reopen.
+    closed: Vec<(Id, str)> = []
+    /// A path Reveal in Files is opening the tree towards, folder by folder.
+    pub reveal: str = ""
+    /// The shown editor's file, which the tree opens down to and scrolls to once.
+    pub follow: str = ""
+    pub followed: bool = true
+}
+
+pub fn EdPane.new() -> EdPane { EdPane { conflicts: Map.new(), told: Map.new() } }
+
+/// Points the pane at a session; what it showed of another is dropped.
+pub fn EdPane.set_session(mut p: EdPane, id: Id) {
+    if p.session == id { return }
+    p.session = id
+    p.frame = .None
+    p.asked = .None
+    p.last_caret = .None
+    p.composing = ""
+    p.dragging = false
+    p.top = 0.0
+    p.left = 0
+    if std.mem.replace(mut p.early, .None) is .Some((early, f)) && early == id { let _ = p.take_frame(move f) }
+}
+
+/// Takes a frame, unless one built later is held already: a coalesced burst of input can put two
+/// frames on the socket out of the order they were built in. Answers whether the caret moved.
+pub fn EdPane.take_frame(mut p: EdPane, move f: EdFrame) -> bool {
+    if p.frame is .Some(held) && held.buffer == f.buffer && f.version < held.version { return false }
+    let moved = p.last_caret != .Some(f.caret)
+    p.last_caret = .Some(f.caret)
+    p.frame = .Some(move f)
+    moved
+}
+
+/// The window to ask for when the one held does not cover `rows_shown` rows from `top_row`.
+pub fn EdPane.wanted(p: EdPane, top_row: u64, rows_shown: u64) -> Option<(u64, u64)> {
+    let visible = std.num.max(rows_shown, 1)
+    let count = std.num.min(visible + 2 * ED_OVERSCAN, ED_WINDOW_MAX)
+    let first_visual = top_row.saturating_sub(ED_OVERSCAN)
+    let .Some(f) = p.frame else { return .Some((first_visual, count)) }
+    let base = f.visual_base()
+    let end = base + f.rows.len()
+    let rows = f.content_rows()
+    let need_from = top_row.saturating_sub(ED_OVERSCAN / 2)
+    let need_to = std.num.min(top_row + visible + ED_OVERSCAN / 2, rows)
+    let short = f.rows.len() < std.num.min(count, rows) && !f.clipped
+    if need_from >= base && need_to <= end && !short { return .None }
+    .Some((f.document_line(first_visual), count))
+}
+
+/// Forgets the last window asked for, so the next sync asks again.
+pub fn EdPane.ask_again(mut p: EdPane) { p.asked = .None }
+
+/// The live editor session holding `path` of a checkout, for a second open to reveal instead.
+pub fn Store.editor_for(s: Store, workspace: Id, path: str) -> Option<Id> {
+    for x in s.sessions {
+        if x.kind != .Editor || x.workspace != workspace || !x.live() { continue }
+        if x.editor is .Some(e) && !e.read_only && e.path == path { return .Some(x.id) }
+    }
+    .None
+}
+
+pub fn App.shown_editor(s: App) -> Option<u64> {
+    if s.center != .File || s.files.ed.session.is_none() { return .None }
+    s.store.session_ix(s.files.ed.session)
+}
+
+/// What the shown editor said of its buffer last; none before its first word.
+pub fn App.editor_state(s: App) -> Option<EdState> {
+    let .Some(ix) = s.shown_editor() else { return .None }
+    s.store.sessions[ix].editor.clone()
+}
+
+/// Whether a session is an editor this window paints as lines; a daemon set to `cells` paints its
+/// editors in a terminal.
+pub fn App.paints_lines(s: App, ix: u64) -> bool { s.store.sessions[ix].kind == .Editor && !s.editor_cells }
+
+/// Opens a file of a checkout in an editor session, or moves the caret in the one that holds it.
+/// `line` is counted from 1.
+pub fn App.open_source(mut s: App, workspace: Id, path: str, line: Option<u64>) {
+    if workspace.is_none() || path.is_empty() { return }
+    s.recent_opened(workspace, path)
+    if s.store.editor_for(workspace, path) is .Some(id) {
+        if line is .Some(n) { s.send(.RevealEditor { session: id, line: n }) }
+        s.show_editor(id)
+        return
+    }
+    s.send(.OpenEditor { workspace, path: path.clone(), line, autosave: s.autosaves() })
+}
+
+pub fn App.show_editor(mut s: App, id: Id) {
+    let .Some(ix) = s.store.session_ix(id) else { return }
+    if !s.paints_lines(ix) { s.open_session(id); return }
+    let place = s.store.sessions[ix].workspace
+    if s.workspace != place { s.set_workspace(place) }
+    let path = s.store.sessions[ix].editor_path()
+    s.center = .File
+    s.sessions.touch(id)
+    s.files.ed.set_session(id)
+    s.files.workspace = place
+    s.files.path = path.clone()
+    s.follow_file(path)
+    let _ = s.follow_find()
+    s.files.owes = .Code
+    s.editor_sync()
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// The path an editor session holds, as it says or as it was opened.
+pub fn Session.editor_path(x: Session) -> str { if x.editor is .Some(e) && !e.path.is_empty() { e.path.clone() } else { x.path.clone() } }
+
+/// The tree opens down to the shown editor's file and scrolls to it, once per file.
+priv fn App.follow_file(mut s: App, path: str) {
+    if s.files.ed.follow == path { return }
+    s.files.ed.follow = path.clone()
+    s.files.ed.followed = false
+    s.reveal_followed()
+}
+
+// ---- The window and the scroll
+
+/// The rows the code area has room for at the editor's type.
+pub fn App.ed_rows_shown(s: App) -> u64 {
+    let h = s.files.type_size.row_h
+    std.num.max((s.ed_code_size().h / h).ceil().to_u64(), 1)
+}
+
+/// The scroll offset at most: the last row at the bottom.
+pub fn App.ed_most_top(s: App) -> f32 {
+    let .Some(f) = s.files.ed.frame else { return 0.0 }
+    std.f32.max(f.content_rows().to_f32() * s.files.type_size.row_h - s.ed_code_size().h, 0.0)
+}
+
+/// Asks for the window the scroll now shows, when the one held does not cover it.
+pub fn App.editor_sync(mut s: App) {
+    let session = s.files.ed.session
+    if session.is_none() || s.center != .File || s.link != .Up { return }
+    let top_row = (std.f32.max(s.files.ed.top, 0.0) / s.files.type_size.row_h).floor().to_u64()
+    let .Some((first, count)) = s.files.ed.wanted(top_row, s.ed_rows_shown()) else { return }
+    let ask = Option<(Id, u64, u64)>.Some((session, first, count))
+    if s.files.ed.asked == ask { return }
+    s.files.ed.asked = ask
+    s.send(.EditorView { session, first, count })
+}
+
+pub fn App.scroll_editor(mut s: App, dx: f32, dy: f32) {
+    s.files.ed.top = std.num.clamp(s.files.ed.top + dy, 0.0, s.ed_most_top())
+    s.files.wheel_x += dx / s.files.type_size.cell_w
+    let cells = s.files.wheel_x.trunc()
+    s.files.wheel_x -= cells
+    s.files.ed.left = std.num.max(s.files.ed.left.to_i64() + cells.to_i64(), 0).to_u64()
+    s.editor_sync()
+}
+
+/// Scrolls just enough to show the caret, when the window holds it.
+priv fn App.reveal_ed_caret(mut s: App) {
+    let .Some(f) = s.files.ed.frame else { return }
+    let .Some(row) = f.caret_row() else { return }
+    let h = s.files.type_size.row_h
+    let y = row.to_f32() * h
+    let room = s.ed_code_size().h
+    let top = s.files.ed.top
+    if y < top { top = y } else if y + h > top + room { top = y + h - room }
+    s.files.ed.top = std.num.clamp(top, 0.0, s.ed_most_top())
+    let .Some(at) = f.row_of(f.caret.line) else { return }
+    let text: view str = f.rows[at].text
+    let cell = code_cells_before(text, utf16_byte(text, f.caret.column))
+    let cells = s.ed_cells()
+    let left = s.files.ed.left
+    if cell < left { s.files.ed.left = cell.saturating_sub(4) }
+    if cell + 2 > left + cells { s.files.ed.left = cell + 6 - std.num.min(cells, cell + 6) }
+}
+
+/// A frame of a session, shown or not.
+pub fn App.editor_frame(mut s: App, session: Id, move f: EdFrame) {
+    if session != s.files.ed.session { s.files.ed.early = .Some((session, move f)); return }
+    if s.files.ed.take_frame(move f) { s.reveal_ed_caret() }
+    s.files.ed.top = std.num.clamp(s.files.ed.top, 0.0, s.ed_most_top())
+    s.editor_sync()
+}
+
+/// A connection starts with no window asked for and nothing told.
+pub fn App.editor_connected(mut s: App) {
+    s.files.ed.ask_again()
+    s.files.ed.told.clear()
+    s.files.ed.conflicts.for_each_mut { _, mut c =>
+        if c.loading {
+            c.loading = false
+            c.error = "The connection was lost"
+        }
+    }
+    s.editor_sync()
+}
+
+// ---- Input
+
+/// Sends input to the shown editor. A key waits for no frame.
+pub fn App.ed_send(mut s: App, move events: Vec<EdInput>) {
+    let session = s.files.ed.session
+    if session.is_none() || s.shown_editor() is .None || events.is_empty() { return }
+    s.send(.EditorInput { session, events: move events })
+}
+
+pub fn App.ed_input(mut s: App, move x: EdInput) { s.ed_send([move x]) }
+
+/// The document place under a point of the code area; a row outside the window reads as its start.
+pub fn App.ed_place_at(s: App, x: f32, y: f32) -> Option<EdPlace> {
+    let .Some(f) = s.files.ed.frame else { return .None }
+    let h = s.files.type_size.row_h
+    let visual = std.num.max(((y + s.files.ed.top) / h).floor().to_i64(), 0).to_u64()
+    let line = f.document_line(std.num.min(visual, f.content_rows() - 1))
+    let .Some(ix) = f.row_of(line) else { return .Some(EdPlace { line, column: 0 }) }
+    let k = s.files.type_size
+    let cell = std.f32.max((x - CODE_X - k.wider()) / k.cell_w + s.files.ed.left.to_f32(), 0.0)
+    let text: view str = f.rows[ix].text
+    .Some(EdPlace { line, column: byte_utf16(text, code_byte_near(text, cell)) })
+}
+
+/// A press in the gutter: a fold chevron folds, a git mark opens the line's diff.
+priv fn App.press_gutter(mut s: App, x: f32, y: f32) {
+    let .Some(at) = s.ed_place_at(x, y) else { return }
+    let .Some(f) = s.files.ed.frame else { return }
+    let .Some(ix) = f.row_of(at.line) else { return }
+    let wider = s.files.type_size.wider()
+    if f.rows[ix].fold is .Some(_) && x >= FOLD_X + wider { s.ed_input(.ToggleFold(at.line)); return }
+    if on_mark(x - wider) && f.rows[ix].mark != .None { s.open_line_diff(at.line) }
+}
+
+/// A press, a drag or a let-go in the text, in document places.
+pub fn App.ed_point(mut s: App, kind: EdPointer, x: f32, y: f32, mods: ui.Mods) {
+    if kind == .Down && x < GUTTER_W + s.files.type_size.wider() { s.press_gutter(x, y); return }
+    if kind == .Down { s.files.ed.dragging = true } else if !s.files.ed.dragging { return }
+    if kind == .Up { s.files.ed.dragging = false }
+    let .Some(at) = s.ed_place_at(x, std.num.clamp(y, 0.0, std.f32.max(s.ed_code_size().h - 1.0, 0.0))) else { return }
+    s.ed_input(.Pointer { kind, line: at.line, column: at.column, mods: ed_mods(mods) })
+}
+
+/// A press on a line's git mark: the file's diff in Changes, at that line. The diff is git's
+/// against `HEAD` on disk, so unsaved edits are not in it.
+pub fn App.open_line_diff(mut s: App, line: u64) {
+    let .Some(st) = s.editor_state() else { return }
+    s.show_change_at(st.path, line + 1)
+}
+
+// ---- What the window's chords ask of the editor
+
+pub fn App.editor_chord(mut s: App, chord: EdChord) { if s.shown_editor() is .Some(_) { s.ed_input(chord.input()) } }
+
+/// The pane menu's Paste and ⌘V: the clipboard goes in as one piece of text.
+pub fn App.editor_paste(mut s: App, text: str) {
+    if text.is_empty() { return }
+    s.ed_input(.Text(text.clone()))
+}
+
+// ---- Find
+
+/// Follows the panel the editor reports: each open gesture puts its pattern in the field with the
+/// keyboard there. Answers whether the field wants the keyboard.
+pub fn App.follow_find(mut s: App) -> bool {
+    let session = s.files.ed.session
+    let .Some(st) = s.editor_state() else { s.files.ed.find_seen = .None; return false }
+    let .Some(f) = st.find else { s.files.ed.find_seen = .None; return false }
+    let now = Option<(Id, u64)>.Some((session, f.focus))
+    if s.files.ed.find_seen == now { return false }
+    s.files.ed.find_seen = now
+    s.files.ed.find_text = f.pattern.clone()
+    true
+}
+
+/// A find gesture; the answer is the `find` on the session's next state.
+pub fn App.ed_find(mut s: App, move command: EdFind) {
+    if command is .Set { pattern, .. } && pattern.len() > FIND_PATTERN_MAX { return }
+    if s.shown_editor() is .None { return }
+    s.send(.EditorFind { session: s.files.ed.session, command: move command })
+}
+
+/// A search for the field's text with the panel's flags, one of them flipped.
+pub fn App.ed_find_set(mut s: App, flip: Option<FindFlag>) {
+    let .Some(st) = s.editor_state() else { return }
+    let .Some(f) = st.find else { return }
+    s.ed_find(.Set {
+        pattern: s.files.ed.find_text.clone()
+        case: f.case != (flip == .Some(.Case)), word: f.word != (flip == .Some(.Word)), regex: f.regex != (flip == .Some(.Regex))
+    })
+}
+
+/// What the counter says: `3 of 12`, `12 results`, `No results`, or why not.
+pub fn ed_find_counter(f: EdFindState, typed: str) -> str {
+    // The editor never sees a refused pattern, so its count is still the last one's.
+    if typed.len() > FIND_PATTERN_MAX { return "Pattern is too long" }
+    if f.error is .Some(why) { return why.clone() }
+    if typed.is_empty() { return "" }
+    if f.total == 0 { return "No results" }
+    let total = "${f.total}${if f.capped { "+" } else { "" }}"
+    if f.index > 0 { "${f.index} of $total" } else if f.total == 1 && !f.capped { "1 result" } else { "$total results" }
+}
+
+// ---- A refused save
+
+pub fn App.keep_mine(mut s: App) { if s.shown_editor() is .Some(_) { s.send(.KeepMine { session: s.files.ed.session }) } }
+
+pub fn App.take_disk(mut s: App) { if s.shown_editor() is .Some(_) { s.send(.TakeDisk { session: s.files.ed.session }) } }
+
+/// Shows or hides the comparison, reading both sides again on each show.
+pub fn App.toggle_compare(mut s: App) {
+    let session = s.files.ed.session
+    if s.shown_editor() is .None { return }
+    let held = s.files.ed.conflicts.take_or(session, EdConflict {})
+    held.comparing = !held.comparing
+    if held.comparing {
+        held.loading = true
+        held.error = ""
+        held.top = 0.0
+        s.send(.EditorConflict { session })
+    }
+    s.files.ed.conflicts.insert(session, move held)
+}
+
+pub fn App.editor_conflict_read(mut s: App, session: Id, disk: str, mine: str) {
+    let .Some(held) = s.files.ed.conflicts.get_view(session) else { return }
+    if !held.comparing { return }
+    s.files.ed.conflicts.insert(session, EdConflict { comparing: true, rows: .Some(compare_texts(disk, mine)) })
+}
+
+pub fn App.editor_conflict_failed(mut s: App, session: Id, message: str) {
+    if s.files.ed.conflicts.get_view(session) is .None { return }
+    s.files.ed.conflicts.insert(session, EdConflict { comparing: true, error: message.clone() })
+}
+
+pub fn App.scroll_conflict(mut s: App, dy: f32) {
+    let session = s.files.ed.session
+    let held = s.files.ed.conflicts.take_or(session, EdConflict {})
+    if held.rows is .Some(rows) {
+        let most = std.f32.max(compare_lines(rows).to_f32() * s.files.type_size.row_h - COMPARE_H, 0.0)
+        held.top = std.num.clamp(held.top + dy, 0.0, most)
+    }
+    s.files.ed.conflicts.insert(session, move held)
+}
+
+// ---- Autosave
+
+pub fn App.autosaves(s: App) -> bool { s.store.app_value(AUTOSAVE_KEY) == "true" }
+
+/// Tells each live editor the preference once per change; the editor process is what saves.
+pub fn App.tell_autosave(mut s: App) {
+    if s.link != .Up { return }
+    let on = s.autosaves()
+    let live: Vec<Id> = [x.id for x in s.store.sessions if x.kind == .Editor && x.live()]
+    let told = std.mem.replace(mut s.files.ed.told, Map.new())
+    for id in live {
+        if told.lookup(id) != .Some(on) { s.send(.EditorAutosave { session: id, on }) }
+        s.files.ed.told.insert(id, on)
+    }
+}
+
+// ---- Tabs: the checkout's editors
+
+/// The checkout's live editors, in the order of its tabs.
+pub fn App.editors_here(s: App) -> Vec<Id> {
+    [s.store.sessions[ix].id for ix in s.tabs() if s.store.sessions[ix].kind == .Editor && s.store.sessions[ix].live()]
+}
+
+/// The editor `forward` steps to from the shown one, wrapping; from elsewhere it enters at an end.
+pub fn ed_step(editors: Vec<Id>, shown: Id, forward: bool) -> Option<Id> {
+    let n = editors.len()
+    if n == 0 { return .None }
+    let next = match editors.find_index({ x => x == shown }) {
+        .Some(at) => if forward { (at + 1) % n } else { (at + n - 1) % n }
+        .None => if forward { 0 } else { n - 1 }
+    }
+    .Some(editors[next])
+}
+
+pub fn App.step_file(mut s: App, forward: bool) -> bool {
+    let shown = if s.shown_editor() is .Some(_) { s.files.ed.session } else { Id.none() }
+    let .Some(id) = ed_step(s.editors_here(), shown, forward) else { return false }
+    s.show_editor(id)
+    true
+}
+
+/// Remembers an editor's file as it closes, for Reopen. A read-only one may hold a place outside the
+/// checkout, which only a definition jump can open.
+pub fn App.remember_closed(mut s: App, id: Id) {
+    let .Some(ix) = s.store.session_ix(id) else { return }
+    let x = s.store.sessions[ix]
+    let .Some(st) = x.editor else { return }
+    if st.read_only { return }
+    let place = x.workspace
+    let path = st.path.clone()
+    s.files.ed.closed.retain { c => c.0 != place || c.1 != path }
+    s.files.ed.closed.push((place, path))
+    while s.files.ed.closed.len() > ED_CLOSED_KEPT { s.files.ed.closed.drop_front(1) }
+}
+
+pub fn App.reopen_file(mut s: App) -> bool {
+    let ix = s.files.ed.closed.len()
+    while ix > 0 && s.files.ed.closed[ix - 1].0 != s.workspace { ix -= 1 }
+    if ix == 0 { return false }
+    let .Some((place, path)) = (try s.files.ed.closed.remove(ix - 1)).ok() else { return false }
+    s.open_source(place, path, .None)
+    true
+}
+
+/// Closes editors, asking once first when any may hold unsaved work; one that has not said counts.
+pub fn App.close_editors(mut s: App, ids: Vec<Id>, mut c: ui.Cmds<Msg>) {
+    if ids.is_empty() { return }
+    let unsaved = ids.any({ id => if s.store.session_ix(id) is .Some(ix) { if s.store.sessions[ix].editor is .Some(e) { e.dirty } else { true } } else { false } })
+    if !unsaved { s.end_editors(ids); return }
+    s.prompt(Prompt {
+        title: "Close files with unsaved changes?"
+        body: "These files have unsaved changes. Cancel to save them before closing."
+        go: "Close without saving", danger: true, act: .CloseEditors(ids.clone())
+    }, mut c)
+}
+
+/// Ends editor sessions; the draft lives only in the process, so it goes with it.
+pub fn App.end_editors(mut s: App, ids: Vec<Id>) {
+    for id in ids {
+        s.remember_closed(id)
+        s.close_session(id)
+    }
+    if ids.contains(s.files.ed.session) { s.leave_editor() }
+}
+
+/// The centre leaves a closed editor for the checkout's next one, or the session behind it.
+pub fn App.leave_editor(mut s: App) {
+    let gone = s.files.ed.session
+    s.files.ed.set_session(Id.none())
+    s.files.path = ""
+    let rest = s.editors_here()
+    rest.retain { x => x != gone }
+    if s.center == .File && rest.len() > 0 { s.show_editor(rest[rest.len() - 1]); return }
+    if s.center == .File { s.center = .Session; s.term.want_focus = !s.term.id.is_none() }
+    s.list_rows()
+}
+
+/// ⌘W over a file: its editor closes, asking first when it holds unsaved work.
+pub fn App.close_file(mut s: App, mut c: ui.Cmds<Msg>) {
+    if s.shown_editor() is .Some(_) { let id = s.files.ed.session; s.close_editors([id], mut c); return }
+    s.close_preview()
+}
+
+/// The checkout's editors other than the shown one, or only those after it.
+pub fn App.close_files_beside(mut s: App, after: bool, mut c: ui.Cmds<Msg>) {
+    let all = s.editors_here()
+    let shown = s.files.ed.session
+    let at = all.find_index({ x => x == shown })
+    let from = (at ?? 0) + 1
+    let ids: Vec<Id> = []
+    for i in 0..all.len() {
+        if all[i] == shown { continue }
+        if after && (at is .None || i < from) { continue }
+        ids.push(all[i])
+    }
+    s.close_editors(ids, mut c)
+}
+
+// ---- After the daemon spoke
+
+/// The sessions changed: the find field follows its panel, a conflict that cleared drops what was
+/// read for it, a closed editor leaves the centre, and live editors hear the autosave preference.
+pub fn App.editor_store_changed(mut s: App) -> bool {
+    let wants_field = s.follow_find()
+    let flagged: Vec<Id> = [x.id for x in s.store.sessions if x.editor is .Some(e) && e.conflict]
+    s.files.ed.conflicts.retain { id, _ => flagged.contains(id) }
+    let shown = s.files.ed.session
+    if !shown.is_none() {
+        match s.store.session_ix(shown) {
+            .Some(ix) => if !s.store.sessions[ix].live() { s.leave_editor() } else {
+                let path = s.store.sessions[ix].editor_path()
+                if path != s.files.path && s.center == .File { s.files.path = path.clone(); s.follow_file(path) }
+            }
+            .None => s.leave_editor()
+        }
+    }
+    s.tell_autosave()
+    if wants_field { s.files.owes = .Find }
+    wants_field
+}
+
+/// A definition jump landed in a session: it is shown as a file this window opened would be.
+pub fn App.editor_focus_requested(mut s: App, id: Id) {
+    if s.store.session_ix(id) is .Some(_) { s.show_editor(id) } else { s.wanted = id }
+}

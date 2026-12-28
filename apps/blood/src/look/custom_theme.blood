@@ -1,0 +1,203 @@
+namespace forge
+
+/// The last custom theme, kept so choosing a built-in one does not lose it.
+pub const CUSTOM_KEY: str = "ui.custom_theme"
+pub const THEME_BYTES: u64 = 16 * 1024
+const NAME_UNITS: u64 = 60
+/// The contrast at which a palette is painted as it is written.
+pub const PLAIN_CONTRAST: u64 = 60
+pub const MOST_CONTRAST: u64 = 100
+pub const HEX_HINT: str = "Use a six-digit hex color, such as #458588."
+
+/// A theme of a person's own, stored as JSON where a built-in one is stored by its id.
+@derive(Eq)
+pub struct CustomTheme {
+    pub name: str
+    pub light: bool
+    /// As painted.
+    pub palette: Palette
+    /// Before contrast, so moving it never adds up.
+    pub origin: Palette
+    pub contrast: u64 = PLAIN_CONTRAST
+}
+
+/// The colours a person can set by hand.
+@derive(Copy, Eq, Show)
+pub enum ThemeInk { Accent, Background, Foreground }
+
+pub const THEME_INKS: [ThemeInk; 3] = [.Accent, .Background, .Foreground]
+
+pub fn ThemeInk.label(x: ThemeInk) -> str { match x { .Accent => "Accent", .Background => "Background", .Foreground => "Foreground" } }
+
+pub fn ThemeInk.of(x: ThemeInk, p: Palette) -> u32 { p.named[match x { .Accent => P_ACCENT, .Background => P_BG, .Foreground => P_TEXT }] }
+
+pub fn is_custom(stored: str) -> bool { stored.trim_start().starts_with("{") }
+
+pub fn hex_text(c: u32) -> str {
+    let out = "#"
+    for i in 0..6u32 {
+        let digit = (c >> (20 - i * 4)) & 15
+        out.push_byte((if digit < 10 { '0' + digit } else { 'a' + digit - 10 }).to_u8())
+    }
+    out
+}
+
+/// A `#RRGGBB` colour.
+pub fn read_hex(text: str) -> Option<u32> {
+    let word = text.trim()
+    if word.len() != 7 || word.byte(0) != '#' { return .None }
+    let out: u32 = 0
+    for i in 1..7u64 {
+        let b = word.byte(i).to_u32()
+        let digit = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        out = out * 16 + digit
+    }
+    .Some(out)
+}
+
+// ---- Editing
+
+/// A new accent, background or foreground, with the colours that hang off it, so it stays one theme.
+pub fn Palette.with(p: Palette, which: ThemeInk, c: u32) -> Palette {
+    let out = p.clone()
+    match which {
+        .Accent => out.named[P_ACCENT] = c
+        .Background => {
+            let was = p.named[P_BG]
+            for ix in [P_BG, P_RAIL, P_SIDEBAR, P_STRIP, P_SURFACE, P_SURFACE_HI, P_EDITOR, P_TERM_BG, P_STEP] { out.named[ix] = moved(p.named[ix], was, c) }
+            if p.extra[P_BORDER] is .Some(x) { out.extra[P_BORDER] = .Some(moved(x, was, c)) }
+            if p.finish is .Some(f) {
+                out.finish = .Some(Finish { tab: moved(f.tab, was, c), rule: moved(f.rule, was, c), hover: match f.hover { .Some(x) => .Some(moved(x, was, c)), .None => .None } })
+            }
+            out.ansi[0] = out.named[P_TERM_BG]
+        }
+        .Foreground => {
+            let was = p.named[P_TEXT]
+            out.named[P_TEXT] = c
+            out.named[P_TERM_FG] = c
+            if p.extra[P_FG_DEFAULT] is .Some(x) && c != was { out.extra[P_FG_DEFAULT] = .Some(mix(c, p.named[P_BG], step_toward(was, p.named[P_BG], x) * 100.0)) }
+            for ix in [7u64, 15] { if p.ansi[ix] == was { out.ansi[ix] = c } }
+        }
+    }
+    out
+}
+
+/// `c` moved by what took `from` to `to`.
+priv fn moved(c: u32, from: u32, to: u32) -> u32 {
+    let out: u32 = 0
+    for shift in CHANNELS {
+        let v = channel(c, shift) + channel(to, shift) - channel(from, shift)
+        out |= std.num.clamp(v, 0, 255).to_u32() << shift
+    }
+    out
+}
+
+priv fn channel(c: u32, shift: u32) -> i64 { ((c >> shift) & 255).to_i64() }
+
+/// How far `c` lies from `from` on the way to `to`, by the channel that changes most.
+priv fn step_toward(from: u32, to: u32, c: u32) -> f64 {
+    let widest: i64 = 0
+    let step: f64 = 0.0
+    for shift in CHANNELS {
+        let span = channel(to, shift) - channel(from, shift)
+        if span.abs() > widest.abs() {
+            widest = span
+            step = (channel(c, shift) - channel(from, shift)).to_f64() / span.to_f64()
+        }
+    }
+    std.num.clamp(step, 0.0, 1.0)
+}
+
+/// Less contrast melts panels and quiet type into the background; more pulls them to the foreground.
+pub fn Palette.at_contrast(p: Palette, contrast: u64) -> Palette {
+    if contrast == PLAIN_CONTRAST { return p.clone() }
+    let (level, plain) = (contrast.to_f64(), PLAIN_CONTRAST.to_f64())
+    let less = contrast < PLAIN_CONTRAST
+    let amount = if less { (plain - level) / plain * 35.0 } else { (level - plain) / (MOST_CONTRAST.to_f64() - plain) * 20.0 }
+    let toward = p.named[if less { P_BG } else { P_TEXT }]
+    let out = p.clone()
+    for ix in [P_RAIL, P_SIDEBAR, P_STRIP, P_SURFACE, P_SURFACE_HI, P_STEP, P_MUTED, P_FAINT] { out.named[ix] = mix(p.named[ix], toward, amount) }
+    for ix in [P_BORDER, P_FG_SUBTLE] { if p.extra[ix] is .Some(c) { out.extra[ix] = .Some(mix(c, toward, amount)) } }
+    out
+}
+
+pub fn CustomTheme.of(name: str, move origin: Palette, contrast: u64) -> CustomTheme {
+    let level = std.num.min(contrast, MOST_CONTRAST)
+    CustomTheme { name: name.clone(), light: luminance(origin.named[P_BG]) > 0.5, palette: origin.at_contrast(level), origin: move origin, contrast: level }
+}
+
+pub fn CustomTheme.theme(x: CustomTheme) -> Theme { Theme { dark: !x.light, ..x.palette.theme() } }
+
+// ---- The stored form: earlier installs wrote it, so its keys and shape stay put
+
+priv fn put(mut out: str, key: str, c: u32) { out.push("\"$key\":\"${hex_text(c)}\",") }
+
+priv fn Palette.json(p: Palette) -> str {
+    let out = "{"
+    for i in 0..P_COUNT { put(mut out, PALETTE_KEYS[i], p.named[i]) }
+    for i in 0..4u64 { if p.extra[i] is .Some(c) { put(mut out, PALETTE_KEYS[P_COUNT + i], c) } }
+    if p.finish is .Some(f) {
+        let hover = match f.hover { .Some(c) => ",\"hover\":\"${hex_text(c)}\"", .None => "" }
+        out.push("\"finish\":{\"tab\":\"${hex_text(f.tab)}\",\"rule\":\"${hex_text(f.rule)}\"$hover},")
+    }
+    let ansi: Vec<str> = []
+    for i in 0..16u64 { ansi.push("\"${hex_text(p.ansi[i])}\"") }
+    "$out\"ansi\":[${std.text.join(ansi, ",")}]}"
+}
+
+pub fn CustomTheme.json(x: CustomTheme) -> str {
+    let mode = if x.light { "light" } else { "dark" }
+    "{\"name\":${std.json.encode(x.name)},\"mode\":\"$mode\",\"palette\":${x.palette.json()},\"adjustments\":{\"palette\":${x.origin.json()},\"contrast\":${x.contrast}}}"
+}
+
+pub fn CustomTheme.pretty(x: CustomTheme) -> str { (try std.json.format_pretty(x.json())).ok() ?? x.json() }
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }
+
+priv fn color_of(v: std.json.Value, key: str) -> Option<u32> { match member(v, key) { .Some(.Str { value }) => read_hex(value), _ => .None } }
+
+priv fn read_palette(v: Option<std.json.Value>) -> Result<Palette, str> {
+    let .Some(o) = v else { return .Err("A palette object is required. Download a theme for all fields.") }
+    let p = Palette { named: [0; 26], ansi: [0; 16] }
+    for i in 0..P_COUNT {
+        let key = PALETTE_KEYS[i]
+        if i == P_STRIP && member(o, key) is .None { p.named[i] = mix(p.named[P_RAIL], p.named[P_BG], 50.0); continue }
+        let .Some(c) = color_of(o, key) else { return .Err("palette.$key must be a #RRGGBB color.") }
+        p.named[i] = c
+    }
+    for i in 0..4u64 {
+        let key = PALETTE_KEYS[P_COUNT + i]
+        if member(o, key) is .None { continue }
+        let .Some(c) = color_of(o, key) else { return .Err("palette.$key must be a #RRGGBB color.") }
+        p.extra[i] = .Some(c)
+    }
+    let ansi: Vec<u32> = []
+    if member(o, "ansi") is .Some(.List { items }) { for i in 0..items.len() { if items.get(i) is .Str { value } && read_hex(value) is .Some(c) { ansi.push(c) } } }
+    if ansi.len() != 16 { return .Err("palette.ansi must contain exactly 16 #RRGGBB colors.") }
+    for i in 0..16u64 { p.ansi[i] = ansi[i] }
+    if member(o, "finish") is .Some(f) {
+        let (.Some(tab), .Some(rule)) = (color_of(f, "tab"), color_of(f, "rule")) else { return .Err("palette.finish needs #RRGGBB tab and rule colors.") }
+        let hover = color_of(f, "hover")
+        if hover is .None && member(f, "hover") is .Some(_) { return .Err("palette.finish.hover must be a #RRGGBB color.") }
+        p.finish = .Some(Finish { tab, rule, hover })
+    }
+    .Ok(move p)
+}
+
+/// Reads a stored or an imported theme; the error is what to tell the person.
+pub fn CustomTheme.read(source: str) -> Result<CustomTheme, str> {
+    if source.len() > THEME_BYTES { return .Err("Theme JSON must be 16 KB or smaller.") }
+    let .Ok(v) = try std.json.decode<std.json.Value>(source) else { return .Err("Invalid JSON. Check commas and quotation marks.") }
+    let name = match member(v, "name") { .Some(.Str { value }) => value.trim(), _ => "" }
+    if name.is_empty() || std.text.char_count(name) > NAME_UNITS { return .Err("Theme name must contain 1–60 characters.") }
+    let light = match member(v, "mode") {
+        .Some(.Str { value }) if value == "light" => true
+        .Some(.Str { value }) if value == "dark" => false
+        _ => return .Err("Mode must be \"light\" or \"dark\".")
+    }
+    let palette = match read_palette(member(v, "palette")) { .Ok(p) => p, .Err(why) => return .Err(why) }
+    let .Some(more) = member(v, "adjustments") else { return .Ok(CustomTheme { name, light, origin: palette.clone(), palette }) }
+    let contrast = match member(more, "contrast") { .Some(.Number { value }) => (try value.text.parse_u64()).ok() ?? MOST_CONTRAST + 1, _ => MOST_CONTRAST + 1 }
+    if contrast > MOST_CONTRAST { return .Err("Theme contrast must be an integer between 0 and 100.") }
+    match read_palette(member(more, "palette")) { .Ok(origin) => .Ok(CustomTheme { name, light, palette, origin, contrast }), .Err(why) => .Err(why) }
+}

@@ -1,0 +1,47 @@
+namespace forge
+
+priv fn toml_at(text: str, path: str) -> str {
+    let .Some(doc) = read_toml(text) else { return "invalid" }
+    match doc.entry(path) { .Some(ix) => "${doc.entries[ix].kind} ${doc.entries[ix].value}", .None => "absent" }
+}
+
+const SAMPLE_TOML: str = "# mine\n[terminal] # screen\nscrollback_lines = 10_000 # rows\nargs = [\n  \"-l\", # login\n  '-i',\n]\n\n[review.router]\non = true\n\n[lsp]\nservers = { rust = { bin = \"ra\", args = [] } }\nwhen = 1979-05-27 07:32:00\n"
+
+test "a document's single values are found under their tables" {
+    assert toml_at(SAMPLE_TOML, "terminal.scrollback_lines") == "TomlKind.Whole 10000"
+    assert toml_at(SAMPLE_TOML, "terminal.args") == "TomlKind.Other "
+    assert toml_at(SAMPLE_TOML, "review.router.on") == "TomlKind.Bool true"
+    assert toml_at(SAMPLE_TOML, "lsp.when") == "TomlKind.Other "
+    assert toml_at("editor.surface = 'c\\d'\n", "editor.surface") == "TomlKind.Text c\\d"
+    assert toml_at("a = 0xff\nb = -7\nc = 1.5", "a") == "TomlKind.Whole 255"
+    assert toml_at("a = 0xff\nb = -7\nc = 1.5", "b") == "TomlKind.Whole -7"
+    assert toml_at("a = 0xff\nb = -7\nc = 1.5", "c") == "TomlKind.Other "
+    assert toml_at("a = \"\"\"\none \\\n   two\n\"three\"\"\"\"", "a") == "TomlKind.Text one two\n\"three\""
+    assert toml_at("a = \"\\u00e9\\t\\\"\"", "a") == "TomlKind.Text é\t\""
+    assert toml_at("[[list]]\na = 1\n[[list]]\na = 2\n", "list.a") == "absent"
+}
+
+test "what is not TOML is refused whole" {
+    for bad in ["a", "a =", "a = b", "[a", "a = \"x", "a = 1 2", "a = [1", "a = 1\na = 2", "[a]\n[a]", "a = \"\\q\"", "a = { b 1 }"] {
+        assert read_toml(bad) is .None
+    }
+}
+
+test "changing a value leaves every other byte alone" {
+    let .Some(out) = set_toml(SAMPLE_TOML, "terminal", "scrollback_lines", "500") else { assert false; return }
+    assert out == SAMPLE_TOML.replace("10_000", "500")
+    let .Some(added) = set_toml(SAMPLE_TOML, "terminal", "shell", toml_quoted("/bin/zsh")) else { assert false; return }
+    assert added == SAMPLE_TOML.replace("]\n\n[review", "]\nshell = \"/bin/zsh\"\n\n[review")
+    let .Some(fresh) = set_toml(SAMPLE_TOML, "review", "reviewers", "3") else { assert false; return }
+    assert fresh == "$SAMPLE_TOML\n[review]\nreviewers = 3\n"
+    assert set_toml("", "git", "a", "1") == .Some("[git]\na = 1\n")
+    assert set_toml("[git]", "git", "a", "1") == .Some("[git]\na = 1\n")
+    assert set_toml("git.b = 2 # two", "git", "a", "1") == .Some("git.b = 2 # two\ngit.a = 1\n")
+    assert set_toml("git = { b = 2 }\n", "git", "a", "1") is .None
+}
+
+test "any text comes back from its quoted form" {
+    for text in ["", "plain", "a \"b\" \\ c", "one\ntwo\n", "\n\"\"\"quoted\"\"\"\n", "tab\there\r\nend\"", "é漢"] {
+        assert toml_at("a = ${toml_quoted(text)}\n", "a") == "TomlKind.Text $text"
+    }
+}

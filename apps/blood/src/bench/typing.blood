@@ -1,0 +1,115 @@
+namespace forge
+
+// What a key costs this side now that the editor is a daemon session: the key becomes a request,
+// and the window the editor answers with is read and painted.
+
+const TYPING_LINES: u64 = 20_000
+const TYPING_PATH: str = "src/bench.rs"
+const TYPING_EDITOR: Id = Id { hi: 9, lo: 10 }
+/// About a screen and its overscan, as the pane asks for.
+const TYPING_ROWS: u64 = 72
+
+/// Source as long as an editor is asked to hold: functions of ten lines with a nested block each.
+priv fn long_line(i: u64) -> str {
+    match i % 10 {
+        0 => "/// Adds what step ${i} counted."
+        1 => "pub fn step_${i}(total: u64, name: &str) -> u64 {"
+        2 => "    let mut sum = total + ${i};"
+        3 => "    for part in name.split(' ') {"
+        4 => "        if part.len() > 3 {"
+        5 => "            sum += part.len() as u64; // longer than \"abc\""
+        6 => "        }"
+        7 => "    }"
+        8 => "    sum"
+        _ => "}"
+    }
+}
+
+priv fn typing_scope(i: u64) -> str { match i % 10 { 0 => "Comment", 1 => "Function", 8 => "Plain", _ => "Keyword" } }
+
+/// The window the editor sends after `n` keys around the caret: typing grows the caret's line, and
+/// with `breaks` every key is Enter, which moves every line below it.
+priv fn typing_frame(n: u64, breaks: bool) -> msgpack.Doc fails { msgpack.Error } {
+    let caret = TYPING_LINES / 2 + 2
+    let first = caret - TYPING_ROWS / 2
+    let w = msgpack.Writer.with_capacity(16_384)
+    w.write_map_len(2)
+    w.write_str("session_id")?
+    w.write_bin(TYPING_EDITOR.bytes())?
+    w.write_str("frame")?
+    w.write_map_len(6)
+    w.write_str("buffer_id")?
+    w.write_uint64(1)
+    w.write_str("doc_version")?
+    w.write_uint64(n + 1)
+    w.write_str("first_line")?
+    w.write_uint64(first)
+    w.write_str("total_lines")?
+    w.write_uint64(TYPING_LINES + if breaks { n } else { 0 })
+    w.write_str("caret")?
+    w.write_map_len(2)
+    w.write_str("line")?
+    w.write_uint64(if breaks { caret + n } else { caret })
+    w.write_str("column")?
+    w.write_uint64(if breaks { 8 } else { 8 + n })
+    w.write_str("rows")?
+    w.write_array_len(TYPING_ROWS.to_u32())
+    for line in first..first + TYPING_ROWS {
+        let source = if breaks && line > caret { line - std.num.min(n, line - caret) } else { line }
+        let text = if breaks && line > caret && line <= caret + n { "        " } else { long_line(source) }
+        if !breaks && line == caret {
+            let head: view str = text[0..8]
+            let tail: view str = text[8..text.len()]
+            let typed = head.to_owned()
+            typed.push("a".repeat(n % 200))
+            typed.push(tail)
+            text = move typed
+        }
+        w.write_map_len(3)
+        w.write_str("line")?
+        w.write_uint64(line)
+        w.write_str("spans")?
+        w.write_array_len(1)
+        w.write_map_len(2)
+        w.write_str("text")?
+        w.write_str(text)?
+        w.write_str("scope")?
+        w.write_str(typing_scope(source))?
+        w.write_str("fingerprint")?
+        w.write_uint64(line * 1_000 + (if line == caret { n } else { 0 }) + 1)
+    }
+    msgpack.Doc.decode(w.finish())?
+}
+
+/// Shows a long file's editor as if the daemon had opened it, with the caret in the middle.
+pub fn App.open_long_file(mut s: App) {
+    s.workspace = Id { hi: 9, lo: 9 }
+    s.store.sessions.push(Session { id: TYPING_EDITOR, workspace: s.workspace, kind: .Editor, editor: .Some(EdState { path: TYPING_PATH, total_lines: TYPING_LINES }) })
+    s.show_editor(TYPING_EDITOR)
+    s.outbox.clear()
+}
+
+/// What a key costs in a long file: `apply` is the key and reading the window it brings, `turn` the
+/// frame after it. With `breaks` every key is Enter.
+pub fn bench_typing(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, frames: u64, breaks: bool) needs { ui.WindowHost, std.sys.Host, Cpu } {
+    s.open_long_file()
+    let apply = Samples {}
+    let turn = Samples {}
+    let total = Samples {}
+    for n in 0..WARMUP + frames {
+        let cmds = ui.Cmds.new<Msg>()
+        let read = try { typing_frame(n, breaks)? } catch { msgpack.Error { .. } => return }
+        let start = cpu_ns()
+        update(mut s, .Files(.Input(.Key { key: if breaks { .Enter } else { .Char('a') }, mods: 0 })), mut cmds)
+        s.on_event(read, "EditorFrame", read.root())
+        s.outbox.clear()
+        let applied = cpu_ns()
+        r.invalidate(ui.app.MAIN)
+        if !r.next(mut s, { s, mut sh => shell(s, .Shown, -1, mut sh) }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => update(mut s, move m, mut c) }) { return }
+        let end = cpu_ns()
+        if n >= WARMUP { apply.push(applied - start); turn.push(end - applied); total.push(end - start) }
+    }
+    std.sys.Stdio.eprintln(apply.line("apply"))
+    std.sys.Stdio.eprintln(turn.line("turn"))
+    std.sys.Stdio.eprintln(total.line("total"))
+}

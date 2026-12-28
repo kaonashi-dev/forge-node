@@ -1,0 +1,191 @@
+namespace forge
+
+const PANE_X: f32 = SIDEBAR_W + TERM_PAD
+
+/// The middle of a cell of the left pane.
+priv fn Screen.cell(x: Screen, row: u64, col: u64) -> ui.Rect {
+    ui.Rect.new(PANE_X + (col.to_f32() + 0.5) * x.app.term.cell_w, TITLE_H + (row.to_f32() + 0.5) * x.app.term.cell_h, 0.0, 0.0)
+}
+
+priv fn Screen.click(mut x: Screen, row: u64, col: u64) {
+    let at = x.cell(row, col)
+    x.input(.Down { x: at.x, y: at.y })
+    x.input(.Up { x: at.x, y: at.y })
+}
+
+pub fn Screen.tell(mut x: Screen, move m: Msg) { let _ = on(mut x.app, move m, ui.Cmds.new()); x.scene.invalidate(); x.paint() }
+
+/// Leaves only `text` on a row of the shown terminal, as a program would have.
+priv fn Screen.print(mut x: Screen, row: u64, text: str) {
+    let start = row * x.app.term.grid.cols
+    for i in 0..x.app.term.grid.cols { x.app.term.grid.cells[start + i] = Cell { glyph: if i < text.len { text.byte(i).to_u32() } else { ' ' } } }
+}
+
+priv fn focused_screen() -> Screen {
+    let x = Screen.new()
+    x.input(.Focus { id: pane_node(false) })
+    x.app.outbox.clear()
+    x
+}
+
+test "zoom changes the cells, asks for a new size and is kept" {
+    let x = focused_screen()
+    let cols = x.app.term.cols
+    x.input(.Key { key: .Char { ch: '=' }, mods: CMD })
+    assert x.app.term.zoom == 11 && x.app.term.cell_w == 9.0 && x.app.term.cell_h == 20.0
+    assert x.app.term.cols < cols
+    assert x.app.store.app_value(TERM_ZOOM.key) == "1.1"
+    let resized = false
+    for r in x.app.outbox { if r is .Resize { .. } { resized = true } }
+    assert resized
+    for _ in 0..30 { x.input(.Key { key: .Char { ch: '-' }, mods: CMD }) }
+    assert x.app.term.zoom == ZOOM_MIN && x.app.store.app_value(TERM_ZOOM.key) == "0.5"
+    x.input(.Key { key: .Char { ch: '0' }, mods: CMD })
+    assert x.app.term.zoom == ZOOM_ONE && x.app.term.cols == cols && x.sent_text() == ""
+}
+
+test "a kept zoom is read back, and nonsense is no zoom" {
+    let s = App.new()
+    for (kept, want) in [("1.5", 15u64), ("0.1", 5), ("9", 20), ("", 10), ("NaN", 10), ("-1", 5)] {
+        s.store.keep_app_value(TERM_ZOOM.key, kept)
+        s.read_zoom()
+        assert s.term.zoom == want && s.split.other.zoom == want
+    }
+}
+
+test "a click opens a link only with ⌘ and only where it was pressed" {
+    let x = focused_screen()
+    x.print(0, "see https://x.dev/a now")
+    let at = x.cell(0, 8)
+    x.tell(.Term(.Press { x: at.x - SIDEBAR_W, y: at.y - TITLE_H, clicks: 1, mods: CMD }))
+    assert x.app.term.selection is .None
+    x.tell(.Term(.Drag { x: at.x - SIDEBAR_W + 40.0, y: at.y - TITLE_H }))
+    x.tell(.Term(.Release { x: at.x - SIDEBAR_W + 40.0, y: at.y - TITLE_H }))
+    assert x.app.errands.is_empty()
+    x.tell(.Term(.Press { x: at.x - SIDEBAR_W, y: at.y - TITLE_H, clicks: 1, mods: CMD }))
+    x.tell(.Term(.Release { x: at.x - SIDEBAR_W, y: at.y - TITLE_H }))
+    assert x.app.errands.len() == 1 && (match x.app.errands[0] { .Browse(url) => url == "https://x.dev/a", _ => false })
+}
+
+test "holding ⌘ marks the link under the pointer until ⌘ or the pointer goes" {
+    let x = focused_screen()
+    x.print(0, "see https://x.dev/a now")
+    let at = x.cell(0, 8)
+    x.input(.Move { x: at.x, y: at.y })
+    assert x.app.term.pointer == .Some(Spot { line: 0, col: 8 }) && x.app.term.link is .None
+    x.tell(.Term(.Held(CMD)))
+    assert x.app.term.link is .Some(_)
+    let off = x.cell(0, 1)
+    x.input(.Move { x: off.x, y: off.y })
+    assert x.app.term.link is .None
+    x.input(.Move { x: at.x, y: at.y })
+    assert x.app.term.link is .Some(_)
+    x.tell(.Term(.Held(ui.Mods {})))
+    assert x.app.term.link is .None
+}
+
+test "a path opens its file in an editor at its line" {
+    let x = focused_screen()
+    x.print(0, "at src/main.rs:3")
+    x.tell(.Term(.Press { x: TERM_PAD + 44.0, y: 4.0, clicks: 1, mods: CMD }))
+    x.tell(.Term(.Release { x: TERM_PAD + 44.0, y: 4.0 }))
+    assert x.app.outbox.contains(.OpenEditor { workspace: x.app.workspace, path: "src/main.rs", line: .Some(3), autosave: false })
+}
+
+test "a plain click on the prompt walks the cursor there" {
+    let x = focused_screen()
+    let line = x.app.term.grid.cursor.line
+    x.app.term.grid.cursor.col = 5
+    x.app.term.grid.cursor.visible = true
+    x.app.term.grid.modes = Modes {}
+    x.click(line, 2)
+    assert x.sent_text() == "\u{1b}[D\u{1b}[D\u{1b}[D"
+    x.app.outbox.clear()
+    // Output between the press and the release moved the text the person aimed at.
+    let at = x.cell(line, 2)
+    x.input(.Down { x: at.x, y: at.y })
+    x.app.term.grid.seq += 1
+    x.input(.Up { x: at.x, y: at.y })
+    assert x.sent_text() == ""
+}
+
+test "the pointer selects only while its button is down" {
+    let x = focused_screen()
+    let a = x.cell(0, 1)
+    let b = x.cell(0, 6)
+    let c = x.cell(0, 9)
+    x.input(.Down { x: a.x, y: a.y })
+    x.input(.Move { x: b.x, y: b.y })
+    x.input(.Up { x: b.x, y: b.y })
+    x.input(.Move { x: c.x, y: c.y })
+    assert x.app.selected_text().len == 5
+    assert x.sent_text() == ""
+}
+
+test "composing text waits at the cursor and its commit is sent once" {
+    let x = focused_screen()
+    x.input(.Preedit { text: "n", cursor_start: 1, cursor_end: 1 })
+    x.input(.Preedit { text: "ni", cursor_start: 2, cursor_end: 2 })
+    assert x.app.term.composing == "ni" && x.sent_text() == ""
+    x.input(.Commit { text: "你", composed: true })
+    assert x.app.term.composing.is_empty() && x.sent_text() == "你"
+    x.input(.Preedit { text: "n", cursor_start: 1, cursor_end: 1 })
+    x.input(.Preedit { text: "", cursor_start: 0, cursor_end: 0 })
+    assert x.app.term.composing.is_empty() && x.sent_text() == "你"
+}
+
+test "input methods hang their list at the cursor, and only for a terminal with the keyboard" {
+    let x = focused_screen()
+    x.app.term.grid.cursor.line = 2
+    x.app.term.grid.cursor.col = 3
+    let .Some(at) = x.app.input_method_at() else { assert false; return }
+    assert at == ui.Rect.new(PANE_X + 24.0, TITLE_H + 36.0, 8.0, 18.0)
+    x.app.term.focused = false
+    assert x.app.input_method_at() is .None
+}
+
+test "option and a digit pick a session whichever way the keys arrive" {
+    let x = focused_screen()
+    x.tell(.Term(.Held(ui.Mods { opt: true })))
+    x.input(.Commit { text: "¡" })
+    assert x.sent_text() == ""
+    x.tell(.Term(.Held(ui.Mods {})))
+    x.input(.Commit { text: "¡" })
+    assert x.sent_text() == "¡"
+}
+
+test "files dropped on the other pane go to its terminal" {
+    let x = focused_screen()
+    let beside = Id { hi: 7, lo: 22 }
+    x.app.store.sessions.push(Session { id: beside, workspace: x.app.workspace, terminal: Id { hi: 7, lo: 32 } })
+    x.app.split_pane()
+    x.app.split_ready(beside)
+    x.app.focus_other()
+    assert !x.app.split.right
+    x.app.outbox.clear()
+    x.tell(.Dropped(["/a b.png"], WIN_W - 40.0, 300.0))
+    assert x.app.split.right && x.app.session == beside
+    let to = Id.none()
+    for r in x.app.outbox { if r is .Input { terminal, .. } { to = terminal } }
+    assert to == Id { hi: 7, lo: 32 }
+    assert x.sent_text().contains("'/a b.png' ")
+    x.app.outbox.clear()
+    x.tell(.Dropped(["/a.png"], 20.0, 300.0))
+    assert x.sent_text() == ""
+}
+
+test "a program copies only from a terminal on screen" {
+    let s = App.new()
+    s.term.id = Id { hi: 1, lo: 1 }
+    s.terminal_copied(Id { hi: 1, lo: 2 }, "secret")
+    s.terminal_copied(Id.none(), "secret")
+    assert s.errands.is_empty()
+    s.terminal_copied(Id { hi: 1, lo: 1 }, "yes")
+    assert s.errands.len() == 1 && (match s.errands[0] { .Copy(text) => text == "yes", _ => false })
+}
+
+test "a paste over the limit is refused and said" {
+    let x = focused_screen()
+    x.tell(.Term(.Pasted("a".repeat(MAX_PASTE_BYTES + 1))))
+    assert x.sent_text() == "" && x.app.notices.len() == 1
+}

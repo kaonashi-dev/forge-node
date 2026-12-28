@@ -1,0 +1,100 @@
+namespace forge
+
+priv fn tree_dir(path: str) -> FileEntry { FileEntry { path: path.clone(), dir: true } }
+priv fn tree_file(path: str) -> FileEntry { FileEntry { path: path.clone() } }
+
+priv fn tree_outline(t: FileTree) -> Vec<str> { [
+    "${r.depth} ${r.label}" for r in t.rows()
+] }
+
+priv fn tree_sample() -> FileTree {
+    let t = FileTree.new(Id { hi: 1, lo: 1 })
+    assert t.ask("")
+    let _ = t.listed("", [tree_file("README.md"), tree_dir("src"), tree_file("a.txt"), tree_dir("Docs")], false)
+    t
+}
+
+test "folders come first, then names whatever their case" {
+    assert tree_outline(tree_sample()) == ["0 Docs", "0 src", "0 a.txt", "0 README.md"]
+}
+
+test "an open folder shows its loading, empty, failed and listed states" {
+    let t = tree_sample()
+    let _ = t.open.insert("src")
+    assert t.ask("src")
+    assert tree_outline(t) == ["0 Docs", "0 src", "1 Loading…", "0 a.txt", "0 README.md"]
+    let _ = t.listed("src", [], false)
+    assert tree_outline(t) == ["0 Docs", "0 src", "0 a.txt", "0 README.md"]
+    t.failed("src", "not found: src")
+    assert t.rows()[2].kind == .Error
+    let _ = t.listed("src", [tree_dir("src/deep"), tree_file("src/lib.rs")], true)
+    assert tree_outline(t) == [
+        "0 Docs", "0 src", "1 deep", "1 lib.rs", "1 Only the first 2 entries are listed", "0 a.txt", "0 README.md",
+    ]
+}
+
+test "a burst of changes costs one listing in flight and one after it" {
+    let t = tree_sample()
+    assert t.ask("")
+    assert !t.ask("")
+    assert !t.ask("")
+    assert t.listed("", [tree_file("a.txt")], false)
+    assert t.ask("")
+    assert !t.listed("", [tree_file("a.txt")], false)
+}
+
+test "a lost connection forgets the listings it was carrying" {
+    let t = tree_sample()
+    assert t.ask("")
+    t.disconnected()
+    assert t.ask("")
+}
+
+test "a folder that vanished takes what was open under it along" {
+    let t = tree_sample()
+    for path in ["src", "src/deep"] {
+        let _ = t.open.insert(path.clone())
+        let _ = t.ask(path)
+    }
+    let _ = t.listed("src", [tree_dir("src/deep")], false)
+    assert t.shown() == ["", "src", "src/deep"]
+    let _ = t.listed("", [tree_dir("srcs")], false)
+    assert t.shown() == [""]
+    assert !t.folders.contains("src/deep")
+}
+
+test "the watch set holds the open file's folder, stays within the daemon's bound and says when it was cut" {
+    let t = tree_sample()
+    let (few, cut) = t.watch_set("Docs/a/b.md")
+    assert few == ["Docs/a", ""]
+    assert !cut
+    let many = [tree_dir("d$i") for i in 0..200u64]
+    let _ = t.listed("", move many, false)
+    for i in 0..200u64 { let _ = t.open.insert("d$i") }
+    let (most, over) = t.watch_set("")
+    assert most.len() == TREE_WATCH_MAX
+    assert over
+}
+
+test "a folder counts the changed files under it, however deep" {
+    let marks = TreeMarks.of([DiffFile { path: "a/b/c.rs", status: .Added }, DiffFile { path: "a/d.rs", status: .Modified }])
+    assert marks.files.lookup("a/b/c.rs") == .Some(.Added)
+    assert marks.folders.lookup("a/b") == .Some(1)
+    assert marks.folders.lookup("a") == .Some(2)
+    assert marks.files.lookup("a") == .None
+}
+
+priv fn tree_found(t: FileTree, query: str) -> Vec<str> { [r.path.clone() for r in t.matching(query)] }
+
+test "the filter shows matching rows, the folders that lead to them, and nothing never listed" {
+    let t = tree_sample()
+    let _ = t.ask("src")
+    let _ = t.listed("src", [tree_file("src/main.rs"), tree_file("src/lib.rs")], false)
+    assert tree_found(t, "MAIN") == ["src", "src/main.rs"]
+    assert tree_found(t, "src") == ["src"]
+    assert tree_found(t, "src/main.rs") == ["src", "src/main.rs"]
+    assert tree_found(t, "./SRC/MAIN") == ["src", "src/main.rs"]
+    assert tree_found(t, "nothing").len() == 0
+    assert t.matching("main")[0].open && !t.matching("src")[0].open
+    assert filter_word("src/main.rs") == "main.rs" && filter_word("src") == "src"
+}

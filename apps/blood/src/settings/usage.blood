@@ -1,0 +1,309 @@
+namespace forge
+
+const USAGE_WINDOWS: [u64; 3] = [7, 30, 90]
+const USAGE_CHART_H: f32 = 80.0
+const DAY_S: u64 = 86400
+
+@derive(Copy)
+pub struct Spent { pub tokens: u64 = 0, pub cached: u64 = 0, pub micros: u64 = 0, pub unpriced: u64 = 0, pub runs: u64 = 0 }
+
+pub struct ProviderSpent { pub provider: str, pub model: str, pub worked: u64, pub all: Spent, pub accounts: Vec<(Id, Spent)> }
+
+/// What the daemon counted off the transcripts of one window.
+pub struct Counted { pub providers: Vec<ProviderSpent> = [], pub daily: Vec<(str, u64)> = [], pub days: u64 = 0, pub skipped: u64 = 0 }
+
+/// One window of a provider's subscription, in the provider's own words.
+pub struct Allowance { pub provider: str, pub profile: Id, pub window: str, pub used: u64, pub resets: u64 }
+
+pub struct Usage {
+    pub days: u64 = 30
+    /// The window asked for and not answered yet, or 0.
+    pub asked: u64 = 0
+    pub counted: Option<Counted> = .None
+    pub error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pace { Under, On, Ahead }
+
+pub fn App.count_days(mut s: App, days: u64) {
+    if days == s.settings.usage.days { return }
+    s.settings.usage.days = days
+    s.settings.usage.counted = .None
+    s.read_usage()
+}
+
+pub fn App.read_usage(mut s: App) {
+    if s.link != .Up || s.settings.usage.asked == s.settings.usage.days { return }
+    s.settings.usage.asked = s.settings.usage.days
+    s.settings.usage.error = ""
+    s.send(.Spending { days: s.settings.usage.days })
+}
+
+pub fn App.usage_arrived(mut s: App, days: u64, d: msgpack.Doc, body: msgpack.Node) {
+    if days != s.settings.usage.days { return }
+    s.settings.usage.asked = 0
+    s.settings.usage.counted = .Some(decode_counted(d, body))
+}
+
+pub fn App.usage_failed(mut s: App, days: u64, message: str) -> bool {
+    if days == s.settings.usage.days { s.settings.usage.asked = 0; s.settings.usage.error = message.clone() }
+    true
+}
+
+/// Reasoning is already part of the output, so it is never added.
+priv fn decode_spent(d: msgpack.Doc, n: msgpack.Node) -> Spent {
+    let out = Spent { micros: get_u64(d, n, "cost_micros"), unpriced: get_u64(d, n, "unpriced_turns"), runs: get_u64(d, n, "sessions") }
+    if d.get(n, "tokens") is .Some(t) {
+        out.cached = get_u64(d, t, "cache_write") + get_u64(d, t, "cache_read")
+        out.tokens = get_u64(d, t, "input") + get_u64(d, t, "output") + out.cached
+    }
+    out
+}
+
+pub fn decode_counted(d: msgpack.Doc, body: msgpack.Node) -> Counted {
+    let out = Counted { days: get_u64(d, body, "window_days"), skipped: get_u64(d, body, "skipped") }
+    if d.get(body, "daily") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { out.daily.push((get_str(d, x, "date"), get_u64(d, x, "tokens"))) }
+    }
+    if d.get(body, "providers") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) {
+            let accounts: Vec<(Id, Spent)> = []
+            if d.get(x, "accounts") is .Some(own) {
+                let each = d.array_iter(own)
+                while each.next() is .Some(a) { accounts.push((get_id(d, a, "profile_id"), decode_spent(d, a))) }
+            }
+            out.providers.push(ProviderSpent { provider: get_str(d, x, "provider_id"), model: get_str(d, x, "top_model"), worked: get_u64(d, x, "worked_secs"), all: decode_spent(d, x), accounts: move accounts })
+        }
+    }
+    out
+}
+
+pub fn allowances_of(d: msgpack.Doc, n: msgpack.Node) -> Vec<Allowance> {
+    let out: Vec<Allowance> = []
+    let .Some(list) = d.get(n, "usage") else { return out }
+    let it = d.array_iter(list)
+    while it.next() is .Some(x) {
+        let .Some(windows) = d.get(x, "windows") else { continue }
+        let each = d.array_iter(windows)
+        while each.next() is .Some(w) {
+            out.push(Allowance {
+                provider: get_str(d, x, "provider_id"), profile: get_id(d, x, "profile_id"), window: get_str(d, w, "window")
+                used: std.num.min(get_u64(d, w, "used_percent"), 100u64), resets: get_time(d, w, "resets_at")
+            })
+        }
+    }
+    out
+}
+
+pub fn Counted.total(c: Counted) -> Spent {
+    let out = Spent {}
+    for p in c.providers {
+        out.tokens += p.all.tokens
+        out.cached += p.all.cached
+        out.micros += p.all.micros
+        out.unpriced += p.all.unpriced
+        out.runs += p.all.runs
+    }
+    out
+}
+
+/// One bar a day up to today. The daemon leaves quiet days out, and a missing day is a zero.
+pub fn Counted.bars(c: Counted, now: u64) -> Vec<(str, u64)> {
+    let days = std.num.clamp(c.days, 1u64, 366u64)
+    let out: Vec<(str, u64)> = []
+    for i in 0..days {
+        let date = iso_date(now.saturating_sub((days - 1 - i) * DAY_S))
+        let tokens: u64 = 0
+        for (day, n) in c.daily { if day == date { tokens = n } }
+        out.push((move date, tokens))
+    }
+    out
+}
+
+// ---- Words
+
+priv fn one_decimal(n: u64, unit: u64) -> str { let tenths = (n * 10 + unit / 2) / unit; "${tenths / 10}.${tenths % 10}" }
+
+/// `1.2M`.
+pub fn token_count(n: u64) -> str {
+    if n >= 1_000_000_000 { "${one_decimal(n, 1_000_000_000)}B" } else if n >= 1_000_000 { "${one_decimal(n, 1_000_000)}M" } else if n >= 1000 { "${one_decimal(n, 1000)}k" } else { "$n" }
+}
+
+/// Millionths of a dollar as `$1,234.56`.
+pub fn money(micros: u64) -> str {
+    let cents = (micros + 5000) / 10000
+    let whole = "${cents / 100}"
+    let grouped = ""
+    for i in 0..whole.len() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { grouped = "$grouped," }
+        grouped = "$grouped${whole[i..i + 1]}"
+    }
+    let rest = cents % 100
+    "$$$grouped.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// A real sliver reads `<1%` rather than `0%`.
+pub fn part_of(part: u64, total: u64) -> str {
+    if total == 0 || part == 0 { return "0%" }
+    if part * 100 < total { "<1%" } else { "${(part * 100 + total / 2) / total}%" }
+}
+
+/// `35d 4h`, `4h 20m`, `12m`; `—` for nothing.
+pub fn worked(secs: u64) -> str {
+    if secs == 0 { return "—" }
+    let (days, hours, mins) = (secs / DAY_S, secs % DAY_S / 3600, secs % 3600 / 60)
+    if days > 0 { if hours > 0 { "${days}d ${hours}h" } else { "${days}d" } }
+    else if hours > 0 { if mins > 0 { "${hours}h ${mins}m" } else { "${hours}h" } }
+    else { "${std.num.max(mins, 1u64)}m" }
+}
+
+/// How long a window lasts, by the provider's label for it; an unknown one gets no pace.
+pub fn window_secs(label: str) -> Option<u64> {
+    let word = std.text.lower(label.trim())
+    if word.len() > 1 {
+        let count = (try word[0..word.len() - 1].parse_u64()).ok()
+        if count is .Some(n) { if word.ends_with("h") { return .Some(n * 3600) }; if word.ends_with("d") { return .Some(n * DAY_S) } }
+    }
+    match word { "day" | "daily" => .Some(DAY_S), "week" | "weekly" => .Some(7 * DAY_S), "month" | "monthly" => .Some(30 * DAY_S), _ => .None }
+}
+
+/// How far through its window an allowance is, in whole percent.
+pub fn Allowance.elapsed(a: Allowance, now: u64) -> Option<u64> {
+    let .Some(lasts) = window_secs(a.window) else { return .None }
+    if a.resets == 0 || lasts == 0 { return .None }
+    let left = std.num.min(a.resets.saturating_sub(now), lasts)
+    .Some(((lasts - left) * 100 + lasts / 2) / lasts)
+}
+
+/// Spending faster than, even with or slower than the window passes, give or take five points.
+pub fn Allowance.pace(a: Allowance, now: u64) -> Option<Pace> {
+    let .Some(gone) = a.elapsed(now) else { return .None }
+    .Some(if a.used >= gone + 5 { .Ahead } else if a.used + 5 <= gone { .Under } else { .On })
+}
+
+// ---- The page
+
+priv fn usage_tile(mut v: ui.View<Msg>, key: str, label: str, value: str, note: str, t: Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets.all(14.0), style: v.style(ui.Style { radius: RADIUS_LG, bg: .Some(t.float), border_w: 0.5, border: .Some(t.border) }) }) { mut v =>
+        v.text("l", label, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+        v.text("v", value, v.style(type_style(18.0, FACE_SEMIBOLD, t.text_strong)))
+        v.text("n", note, v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+    }
+}
+
+pub fn App.page_usage(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let usage = s.settings.usage
+    v.row("window", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        segments(mut v, t) { mut v => for days in USAGE_WINDOWS { segment(mut v, "d$days", "$days days", usage.days == days, t, .Ask(.Settings(.Days(days)))) } }
+        if usage.asked > 0 { v.text("w", "Counting…", v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+    }
+    if usage.counted is .Some(c) { s.usage_counted(mut v, c) } else {
+        let word = if !usage.error.is_empty() { usage.error.clone() } else if s.link == .Up { "Reading the transcripts…" } else { "unavailable until the daemon answers" }
+        v.text_box("none", word, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, if usage.error.is_empty() { t.subtle } else { t.warning.text })))
+    }
+    s.usage_limits(mut v)
+}
+
+priv fn App.usage_counted(s: App, mut v: ui.View<Msg>, c: Counted) {
+    let t: view Theme = s.theme
+    let all = c.total()
+    let floor = if all.unpriced > 0 { "at least; ${count_of(all.unpriced, "turn")} without a price" } else { "at API prices" }
+    v.row("tiles", ui.Box { h: .Hug, gap: SPACE_4 }) { mut v =>
+        usage_tile(mut v, "tokens", "Tokens", token_count(all.tokens), "${if all.tokens == 0 { 0u64 } else { all.cached * 100 / all.tokens }}% from cache", t)
+        usage_tile(mut v, "cost", "Estimated cost", if all.unpriced > 0 { "≥ ${money(all.micros)}" } else { money(all.micros) }, floor, t)
+        usage_tile(mut v, "runs", "Agent runs", "${all.runs}", "", t)
+        usage_tile(mut v, "days", "Active days", "${c.daily.len()}", "of ${c.days}", t)
+    }
+    let bars = c.bars(s.now)
+    let peak: u64 = 0
+    let when = ""
+    for (day, n) in bars { if n > peak { peak = n; when = day.clone() } }
+    section(mut v, "daily", "Daily tokens", if peak == 0 { "" } else { "The busiest day was $when, with ${token_count(peak)}. Days are UTC." }, t, { _ => () }, { mut v =>
+        card_row(mut v, "chart", true, t) { mut v =>
+            v.col("c", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+                v.row("bars", ui.Box { w: .Fill, h: .Fixed(USAGE_CHART_H), align: .End, gap: if bars.len() > 45 { 2.0 } else { SPACE_2 } }) { mut v =>
+                    for i in 0..bars.len() {
+                        let tall = if peak == 0 { 1.0 } else { std.f32.max(bars[i].1.to_f32() / peak.to_f32() * USAGE_CHART_H, 1.0) }
+                        v.rect("b$i", ui.Box { w: .Fill, h: .Fixed(tall), style: v.style(ui.Style { radius: 1.0, bg: .Some(if bars[i].1 == 0 { t.border_strong } else { t.accent.solid }) }) })
+                    }
+                }
+                v.describe(0u8, "Daily tokens over ${c.days} days")
+                v.row("axis", ui.Box { h: .Hug }) { mut v =>
+                    v.text("a", bars[0].0, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+                    v.space()
+                    v.text("b", bars[bars.len() - 1].0, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+                }
+            }
+        }
+    })
+    section(mut v, "providers", "By provider", "", t, { _ => () }, { mut v =>
+        if c.providers.is_empty() { card_row(mut v, "none", true, t) { mut v => v.text("t", "No transcript in the window carried a usage record.", v.style(type_style(TEXT_UI, FACE, t.subtle))) } }
+        for i in 0..c.providers.len() {
+            let p = c.providers[i]
+            card_row(mut v, "p$i", i == 0, t) { mut v =>
+                glyph(mut v, "i", provider_glyph(p.provider), ICON_BUTTON, t.text)
+                v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+                    spent_line(mut v, "all", s.provider_name(p.provider), p.all, all.tokens, true, t)
+                    let about = if p.model.is_empty() { "" } else { "Mostly ${p.model}" }
+                    if p.worked > 0 { about = if about.is_empty() { "Worked ${worked(p.worked)}" } else { "$about · worked ${worked(p.worked)}" } }
+                    if !about.is_empty() { v.text("m", about, v.style(type_style(TEXT_SMALL, FACE, t.muted))) }
+                    if p.accounts.len() > 1 { for j in 0..p.accounts.len() { spent_line(mut v, "a$j", s.account_name(p.accounts[j].0), p.accounts[j].1, all.tokens, false, t) } }
+                }
+            }
+        }
+        if c.skipped > 0 { card_row(mut v, "skipped", false, t) { mut v =>
+            v.text_box("t", "${count_of(c.skipped, "transcript")} skipped: the scan is bounded, so these numbers are not every file.", .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.warning.text)))
+        } }
+    })
+}
+
+priv fn App.provider_name(s: App, id: str) -> str { for p in s.store.providers { if p.id == id { return p.name.clone() } }; id.clone() }
+
+priv fn App.account_name(s: App, id: Id) -> str { for p in s.store.profiles { if p.id == id { return p.name.clone() } }; if id.is_none() { "Default account" } else { "Removed profile" } }
+
+priv fn spent_line(mut v: ui.View<Msg>, key: str, name: str, x: Spent, of: u64, lead: bool, t: Theme) {
+    let small = type_style(if lead { TEXT_UI } else { TEXT_SMALL }, FACE, t.muted)
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        v.text("n", name, v.style(if lead { type_style(TEXT_UI, FACE_MEDIUM, t.text) } else { small }))
+        v.space()
+        let cost = if x.unpriced > 0 { "≥ ${money(x.micros)}" } else { money(x.micros) }
+        let cells: Vec<(str, str, f32)> = [("part", part_of(x.tokens, of), 48.0), ("tokens", token_count(x.tokens), 72.0), ("cost", move cost, 104.0), ("runs", count_of(x.runs, "run"), 72.0)]
+        for (k, text, wide) in cells {
+            v.text_box(k, text, .Fixed(wide), .Hug, v.style(ui.Style { text_align: .Some(.Right), ..small }))
+        }
+    }
+}
+
+priv fn App.usage_limits(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    section(mut v, "limits", "Plan limits", "What the providers themselves say is used. The mark is how much of the window has passed.", t, { _ => () }, { mut v =>
+        if s.store.allowances.is_empty() { card_row(mut v, "none", true, t) { mut v => v.text("t", "No provider has reported a subscription allowance yet.", v.style(type_style(TEXT_UI, FACE, t.subtle))) } }
+        for i in 0..s.store.allowances.len() {
+            let a = s.store.allowances[i]
+            let gone = a.elapsed(s.now)
+            let wide = s.column_w() - CARD_PAD * 2.0 - 170.0 - 150.0 - SPACE_6 * 2.0
+            let fill = if a.used >= 90 { t.danger.solid } else if a.used >= 75 { t.warning.solid } else { t.accent.solid }
+            card_row(mut v, "l$i", i == 0, t) { mut v =>
+                v.col("n", ui.Box { w: .Fixed(170.0), h: .Hug, gap: SPACE_1 }) { mut v =>
+                    v.text("t", "${s.provider_name(a.provider)} · ${a.window}", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+                    if !a.profile.is_none() { v.text("p", s.account_name(a.profile), v.style(type_style(TEXT_SMALL, FACE, t.muted))) }
+                }
+                v.stack("track", ui.Box { w: .Fixed(wide), h: .Fixed(6.0), style: v.style(ui.Style { radius: 3.0, bg: .Some(t.surface_hi) }) }) { mut v =>
+                    v.rect("u", ui.Box { w: .Fixed(wide * a.used.to_f32() / 100.0), h: .Fill, style: v.style(ui.Style { radius: 3.0, bg: .Some(fill) }) })
+                    if gone is .Some(g) { v.row("mark", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: (wide - 1.5) * g.to_f32() / 100.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.rect("m", ui.Box { w: .Fixed(1.5), h: .Fill, style: v.style(ui.Style { bg: .Some(t.text) }) })
+                    } }
+                }
+                let pace = match a.pace(s.now) { .Some(.Ahead) => "ahead of pace", .Some(.On) => "on pace", .Some(.Under) => "under pace", .None => "" }
+                v.col("w", ui.Box { w: .Fixed(150.0), h: .Hug, gap: SPACE_1, align: .End }) { mut v =>
+                    v.text("u", if pace.is_empty() { "${a.used}% used" } else { "${a.used}% used, $pace" }, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, if pace == "ahead of pace" { t.warning.text } else { t.text })))
+                    if a.resets > s.now { v.text("r", "resets in ${worked(a.resets - s.now)}", v.style(type_style(TEXT_SMALL, FACE, t.subtle))) }
+                }
+            }
+        }
+    })
+}

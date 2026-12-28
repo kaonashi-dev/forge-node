@@ -1,0 +1,132 @@
+namespace forge
+
+const SHEET_ROWS_MAX: u64 = 1000
+const SHEET_COLUMNS_MAX: u64 = 100
+pub const SHEET_ROW_H: f32 = 24.0
+const SHEET_COLUMN_MIN_W: f32 = 56.0
+const SHEET_COLUMN_MAX_W: f32 = 320.0
+const SHEET_PAD: f32 = SPACE_4
+
+/// A CSV or TSV file as a table. A row's text is its cells parted by tabs, which is what find searches.
+pub struct Sheet {
+    pub lines: Vec<CodeLine> = []
+    /// Where each cell of a row is in its text.
+    pub cells: Vec<Vec<(u64, u64)>> = []
+    /// There are more rows or columns than the table takes.
+    pub cut: bool = false
+    /// Why reading stopped before the end.
+    pub error: str = ""
+    pub lefts: Vec<f32> = [0.0]
+}
+
+priv fn cell_text(field: [u8]) -> str { std.text.from_utf8_lossy(field).replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ") }
+
+pub fn Sheet.parse(source: str, tabs: bool) -> Sheet {
+    let sheet = Sheet {}
+    let data: [u8] = source
+    let opts = if tabs { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    try {
+        while cur.next_record(data, opts, mut rec)? is .Some(_) {
+            if sheet.lines.len() == SHEET_ROWS_MAX { sheet.cut = true; break }
+            if rec.len() > SHEET_COLUMNS_MAX { sheet.cut = true }
+            let text = ""
+            for i in 0..std.num.min(rec.len(), SHEET_COLUMNS_MAX) {
+                if i > 0 { text.push("\t") }
+                text.push(cell_text(rec.field(i)))
+            }
+            sheet.cells.push(cells_of(text))
+            sheet.lines.push(CodeLine { text: move text, after: CodeLex.plain() })
+        }
+    } catch { e => sheet.error = "Line ${csv_line(e)} cannot be read as a table row" }
+    sheet
+}
+
+priv fn csv_line(e: csv.Error) -> u64 {
+    match e {
+        .UnclosedQuote { line, .. } => line
+        .BareQuote { line, .. } => line
+        .TrailingAfterQuote { line, .. } => line
+        .FieldTooLarge { line, .. } => line
+        .TooManyFields { line, .. } => line
+    }
+}
+
+priv fn sheet_font(row: u64) -> ui.Font { ui.Font.sized(TEXT_XSMALL, if row == 0 { FACE_MEDIUM } else { FACE }) }
+
+/// Makes each column as wide as its longest cell, within bounds.
+pub fn Sheet.fit(mut x: Sheet, t: TypeWidths) {
+    let wide: Vec<f32> = []
+    for r in 0..x.cells.len() {
+        for c in 0..x.cells[r].len() {
+            if c == wide.len() { wide.push(SHEET_COLUMN_MIN_W) }
+            if wide[c] >= SHEET_COLUMN_MAX_W { continue }
+            let need = t.span(x.lines[r].text, x.cells[r][c].0, x.cells[r][c].1, sheet_font(r)) + SHEET_PAD * 2.0 + 1.0
+            wide[c] = std.num.clamp(need, wide[c], SHEET_COLUMN_MAX_W)
+        }
+    }
+    x.lefts = [0.0]
+    for w in wide { x.lefts.push(x.lefts[x.lefts.len() - 1] + w) }
+}
+
+pub fn Sheet.size(x: Sheet) -> ui.Size { ui.Size { w: x.lefts[x.lefts.len() - 1], h: x.lines.len().to_f32() * SHEET_ROW_H } }
+
+/// `60 rows · 4 columns`, and why there is not more.
+pub fn Sheet.says(x: Sheet) -> str {
+    let out = "${count_of(x.lines.len(), "row")} · ${count_of(x.lefts.len() - 1, "column")}"
+    if x.cut { out.push(" · Only the first rows and columns are shown.") }
+    if !x.error.is_empty() { out.push(" · ${x.error}") }
+    out
+}
+
+/// The rows under the first that show in part or whole, `first..end`.
+pub fn Sheet.rows_shown(x: Sheet, h: f32, top: f32) -> (u64, u64) {
+    let first = std.num.max((top / SHEET_ROW_H).to_u64(), 1)
+    (first, std.num.max(std.num.min(((top + h) / SHEET_ROW_H).ceil().to_u64(), x.lines.len()), first))
+}
+
+/// Paints the cells on screen. The first row stays at the top.
+pub fn App.paint_sheet(s: App, mut v: ui.View<Msg>, size: ui.Size, left: f32, top: f32) {
+    let x = s.files.preview.sheet
+    if x.lines.is_empty() { return }
+    let (first, end) = x.rows_shown(size.h, top)
+    for r in first..end { s.paint_sheet_row(mut v, r, r.to_f32() * SHEET_ROW_H - top, size.w, left) }
+}
+
+/// A container of its own: what one container paints cannot cover text it painted before.
+pub fn App.draw_sheet_head(s: App, mut v: ui.View<Msg>, size: ui.Size, left: f32) {
+    let ground = v.style(ui.Style { bg: .Some(s.theme.surface), clip_children: true })
+    v.stack("head", ui.Box { w: .Fixed(size.w), h: .Fixed(SHEET_ROW_H), style: ground }) { mut v => s.paint_sheet_row(mut v, 0, 0.0, size.w, left) }
+}
+
+priv fn App.paint_sheet_row(s: App, mut v: ui.View<Msg>, r: u64, y: f32, width: f32, left: f32) {
+    let t: view Theme = s.theme
+    let x = s.files.preview.sheet
+    let text: view str = x.lines[r].text
+    let font = sheet_font(r)
+    if y < SHEET_ROW_H && r > 0 && y <= 0.0 { return }
+    let ground = if r == 0 { t.surface } else { t.ed_bg }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, width, SHEET_ROW_H), fill: ground })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + SHEET_ROW_H - 1.0, width, 1.0), fill: t.border })
+    let (lo, hi) = s.files.find.on_line(r)
+    for c in 0..x.cells[r].len() {
+        let at = x.lefts[c] - left
+        let wide = x.lefts[c + 1] - x.lefts[c]
+        if at + wide < 0.0 { continue }
+        if at > width { break }
+        let (from, to) = x.cells[r][c]
+        let end = s.files.preview.widths.cut(text, from, to, font, wide - SHEET_PAD * 2.0)
+        for h in lo..hi {
+            let hit = s.files.find.hits[h]
+            let a = std.num.max(hit.from, from)
+            let z = std.num.min(hit.to, end)
+            if a >= z { continue }
+            let px = at + SHEET_PAD + s.files.preview.widths.span(text, from, a, font)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(px, y + 3.0, s.files.preview.widths.span(text, a, z, font), SHEET_ROW_H - 6.0), fill: s.hit_ink(hit) })
+        }
+        let shown = if end < to { "${text[from..end]}…" } else { text[from..end] }
+        let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(at + SHEET_PAD, y, wide, SHEET_ROW_H - 1.0), color: if r == 0 { t.text } else { t.ed_text }, font })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at + wide - 1.0, y, 1.0, SHEET_ROW_H), fill: t.border })
+    }
+}

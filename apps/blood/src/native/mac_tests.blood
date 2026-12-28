@@ -1,0 +1,18 @@
+namespace forge
+
+test "a drop carries every path and where it landed" {
+    let .Some(.Dropped { paths, x, y }) = read_mac_event("drop 120 -4\n/a b/c.png\n/d") else { fail std.NotFound {} }
+    assert paths == ["/a b/c.png", "/d"] && x == 120.0 && y == -4.0
+}
+
+test "a line the bridge did not write is no event" {
+    assert read_mac_event("drop 1 2") is .None
+    assert read_mac_event("menu") is .None
+    assert read_mac_event("") is .None
+}
+
+test "an item of the menu bar says its key, its modifiers and whether it can be chosen" {
+    let items: Vec<BarItem> = [BarItem { menu: "File", title: "New Agent", key: "a", mods: CMD_SHIFT, on: false, tag: "agent" }, BarItem { menu: "View" }]
+    assert bar_text(items) == "File\tNew Agent\ta\t3\t0\t0\tagent\nView\t\t\t0\t1\t0\t"
+    assert bar_text([BarItem { menu: "View", title: "Next", key: "tab", mods: ui.Mods { ctrl: true }, checked: true, tag: "next" }]) == "View\tNext\ttab\t8\t1\t1\tnext"
+}

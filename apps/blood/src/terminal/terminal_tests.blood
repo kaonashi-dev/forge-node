@@ -1,0 +1,268 @@
+namespace forge
+
+priv fn app_with_log() -> App {
+    let s = App.new()
+    s.term.id = Id { hi: 1, lo: 0 }
+    s.term.cols = 120
+    s.term.rows = 10
+    s.fixture_attach(.Log)
+    s
+}
+
+test "a selection reads the same text whichever way it was dragged" {
+    let s = app_with_log()
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 0, col: 6 } })
+    assert s.selected_text() == "100000"
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 6 }, to: Spot { line: 0, col: 0 } })
+    assert s.selected_text() == "100000"
+}
+
+test "a selection over lines drops trailing blanks" {
+    let s = app_with_log()
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 7 }, to: Spot { line: 1, col: 6 } })
+    let text = s.selected_text()
+    assert text.ends_with("]\n100001")
+}
+
+test "typing returns to the live screen and is sent to its terminal" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term.scroll = 4
+    s.term_update(.Bytes(text_bytes("x")), mut c)
+    assert s.term.scroll == 0
+    assert s.outbox.len() == 1
+    assert (match s.outbox[0] { .Input { terminal, bytes } => terminal == s.term.id && bytes.len() == 1, _ => false })
+}
+
+test "scrolling stops at the oldest line and fetches history once" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Scroll(5000.0), mut c)
+    assert s.term.scroll == s.term.grid.history_len
+    s.term_update(.Scroll(-3.0), mut c)
+    assert s.outbox.len() == 1
+}
+
+test "attaching another terminal detaches the first" {
+    let s = app_with_log()
+    s.attach(Id { hi: 2, lo: 2 })
+    let detached = false
+    let attached = false
+    for i in 0..s.outbox.len() {
+        match s.outbox[i] {
+            .Detach { terminal } => detached = terminal == Id { hi: 1, lo: 0 }
+            .Attach { terminal, .. } => attached = terminal == Id { hi: 2, lo: 2 }
+            _ => ()
+        }
+    }
+    assert detached
+    assert attached
+}
+
+test "a resized terminal on screen attaches again for a snapshot at its new size" {
+    let s = app_with_log()
+    s.term.cols = 7
+    s.fit_terminal()
+    assert s.outbox.len() == 2
+    assert (match s.outbox[0] { .Resize { terminal, cols, .. } => terminal == s.term.id && cols == s.term.cols, _ => false })
+    assert (match s.outbox[1] { .Attach { terminal, cols, rows } => terminal == s.term.id && cols == s.term.cols && rows == s.term.rows, _ => false })
+    assert s.term.ready
+}
+
+test "a terminal that is attaching is not attached twice by its first fit" {
+    let s = app_with_log()
+    s.attach(Id { hi: 2, lo: 2 })
+    assert s.outbox.count({ r => r is .Attach { .. } }) == 1
+}
+
+priv fn App.print_lines(mut s: App, from: u64, to: u64) {
+    for seq in from..to {
+        let raw = fixture_delta(s.term.grid.cols, 0, s.term.grid.rows, seq, .Log)
+        let took = try { let r = msgpack.Reader.with_options(raw, msgpack.Options.standard())?; s.term.take_delta(mut r)? } catch { msgpack.Error { .. } => .NeedsResync }
+        assert took == .Applied
+    }
+    s.want_history()
+}
+
+test "output under a scrolled view asks once for the lines it pushed up" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    // As if the last page of history had come with the snapshot.
+    s.term.grid.held = Vec.filled(s.term.grid.cols * 100, Cell {})
+    s.term.grid.held_rows = 100
+    s.term.grid.held_from = 900
+    s.term_update(.Scroll(5.0), mut c)
+    assert s.outbox.is_empty()
+    s.print_lines(2, 5)
+    assert s.outbox.len() == 1
+    let .Scrollback { from, count, .. } = s.outbox[0] else { assert false; return }
+    assert from <= s.term.grid.history_len - 5 && from + count >= s.term.grid.history_len
+    s.print_lines(5, 8)
+    assert s.outbox.len() == 1
+    s.history_failed(s.term.id)
+    s.want_history()
+    assert s.outbox.len() == 2
+}
+
+test "a selection stays on its text while output pushes it up" {
+    let s = app_with_log()
+    s.term.selection = .Some(Selection { from: Spot { line: 4, col: 0 }, to: Spot { line: 4, col: 6 } })
+    s.print_lines(2, 5)
+    // The fixture's first delta counts two lines, its own and the one before it.
+    let moved = (s.term.grid.history_len - 1000).to_i64()
+    assert s.term.selection == .Some(Selection { from: Spot { line: 4 - moved, col: 0 }, to: Spot { line: 4 - moved, col: 6 } })
+}
+
+test "clearing the history brings a scrolled view back to what is left" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term.grid.history_len = 3000
+    s.term_update(.Scroll(2500.0), mut c)
+    s.term.selection = .Some(Selection { from: Spot { line: -2400, col: 0 }, to: Spot { line: -2400, col: 6 } })
+    s.print_lines(2, 3)
+    assert s.term.scroll == s.term.grid.history_len && s.term.selection is .None
+}
+
+/// What a terminal message asked to be done later.
+priv fn term_later(mut s: App, move m: TermMsg) -> Vec<Msg> {
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(move m, mut c)
+    let out: Vec<Msg> = []
+    c.drain({ move e => if e is .After { msg: then, .. } { out.push(then.clone()) } })
+    out
+}
+
+priv fn term_sent(s: App) -> str {
+    let out = ""
+    for r in s.outbox { if r is .Input { bytes, .. } { out.push(std.text.from_utf8_lossy(bytes)) } }
+    out
+}
+
+test "a selection held at the top scrolls into history and selects what comes" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    let below = s.term.cell_h * 5.0
+    s.term_update(.Press { x: TERM_PAD + 4.0, y: below, clicks: 1, mods: ui.Mods {} }, mut c)
+    assert term_later(mut s, .Drag { x: TERM_PAD + 4.0, y: below - s.term.cell_h * 2.0 }).is_empty()
+    let next = term_later(mut s, .Drag { x: TERM_PAD + 40.0, y: -30.0 })
+    assert next.len() == 1 && next[0] is .Term(.DragOn)
+    assert term_later(mut s, .Drag { x: TERM_PAD + 40.0, y: -31.0 }).is_empty()
+    assert s.term.scroll == 0
+    assert term_later(mut s, .DragOn).len() == 1
+    assert s.term.scroll == 3
+    let .Some(sel) = s.term.selection else { assert false; return }
+    assert sel.to == Spot { line: -3, col: 0 } && sel.from == Spot { line: 5, col: 0 }
+    s.term_update(.Release { x: TERM_PAD + 40.0, y: -31.0 }, mut c)
+    assert term_later(mut s, .DragOn).is_empty()
+}
+
+test "no edge step outruns history that is on its way, nor scrolls below the live screen" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Press { x: TERM_PAD, y: s.term.cell_h * 3.0, clicks: 1, mods: ui.Mods {} }, mut c)
+    s.term_update(.Drag { x: TERM_PAD, y: -200.0 }, mut c)
+    let _ = term_later(mut s, .DragOn)
+    let scrolled = s.term.scroll
+    assert scrolled == 4 && s.outbox.count({ r => r is .Scrollback { .. } }) == 1
+    assert term_later(mut s, .DragOn).len() == 1
+    assert s.term.scroll == scrolled
+    s.term_update(.Drag { x: TERM_PAD, y: s.term.cell_h * 40.0 }, mut c)
+    assert s.term.edge_lines(s.term.cell_h * 40.0) == -4
+    s.term.scroll = 0
+    assert s.term.edge_lines(s.term.cell_h * 40.0) == 0
+    s.term.grid.modes.alt_screen = true
+    assert s.term.edge_lines(-200.0) == 0
+}
+
+test "shifted paging keys and ⌘ with an arrow scroll the history and type nothing" {
+    let x = Screen.new()
+    x.input(.Focus { id: pane_node(false) })
+    x.app.outbox.clear()
+    let page = (x.app.term.grid.rows - 1)
+    x.input(.Key { key: .PageUp, mods: ui.Mods { shift: true } })
+    assert x.app.term.scroll == page
+    x.input(.Key { key: .Up, mods: CMD })
+    assert x.app.term.scroll == page * 2
+    x.input(.Key { key: .Down, mods: CMD })
+    assert x.app.term.scroll == page
+    x.input(.Key { key: .Home, mods: ui.Mods { shift: true } })
+    assert x.app.term.scroll == x.app.term.grid.history_len
+    x.input(.Key { key: .End, mods: ui.Mods { shift: true } })
+    assert x.app.term.scroll == 0 && x.sent_text() == ""
+    x.input(.Key { key: .PageUp })
+    assert x.sent_text() == "\u{1b}[5~"
+}
+
+priv fn reporting_app(mouse: u8, sgr: bool) -> App {
+    let s = app_with_log()
+    s.term.grid.modes = Modes { mouse, mouse_sgr: sgr }
+    s
+}
+
+priv fn cell_x(s: App, col: u64) -> f32 { TERM_PAD + (col.to_f32() + 0.5) * s.term.cell_w }
+priv fn cell_y(s: App, row: u64) -> f32 { (row.to_f32() + 0.5) * s.term.cell_h }
+
+test "a drag a program asked for is reported once per cell, and its release names the button" {
+    let s = reporting_app(2, true)
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Mouse { x: cell_x(s, 1), y: cell_y(s, 2), button: 0, kind: .Press, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 1) + 1.0, y: cell_y(s, 2), button: 0, kind: .Motion, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 3), y: cell_y(s, 2), button: 0, kind: .Motion, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 3), y: -50.0, button: 0, kind: .Release, mods: ui.Mods {} }, mut c)
+    assert term_sent(s) == "\u{1b}[<0;2;3M\u{1b}[<32;4;3M\u{1b}[<0;4;1m"
+    assert s.term.mouse_held is .None
+}
+
+test "a button-only program hears no drag, and an any-motion one hears the pointer move" {
+    let s = reporting_app(1, false)
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Mouse { x: cell_x(s, 0), y: cell_y(s, 0), button: 0, kind: .Press, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 5), y: cell_y(s, 0), button: 0, kind: .Motion, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 5), y: cell_y(s, 0), button: 0, kind: .Release, mods: ui.Mods {} }, mut c)
+    assert term_sent(s) == "\u{1b}[M !!\u{1b}[M#&!"
+    let any = reporting_app(3, true)
+    any.term_update(.Mouse { x: cell_x(any, 2), y: cell_y(any, 1), button: NO_BUTTON, kind: .Motion, mods: ui.Mods {} }, mut c)
+    any.term_update(.Mouse { x: cell_x(any, 2), y: cell_y(any, 1), button: NO_BUTTON, kind: .Motion, mods: ui.Mods {} }, mut c)
+    assert term_sent(any) == "\u{1b}[<35;3;2M"
+}
+
+test "a reported drag keeps a shift-made selection" {
+    let s = reporting_app(3, true)
+    let c = ui.Cmds.new<Msg>()
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 0, col: 6 } })
+    s.term_update(.Mouse { x: cell_x(s, 2), y: cell_y(s, 1), button: NO_BUTTON, kind: .Motion, mods: ui.Mods {} }, mut c)
+    assert s.term.selection is .Some(_) && term_sent(s).len() > 0
+}
+
+test "the wheel over a program that takes the mouse is one report per line, at most ten" {
+    let s = reporting_app(1, true)
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Wheel { x: cell_x(s, 0), y: cell_y(s, 0), lines: 2.5, mods: ui.Mods {} }, mut c)
+    assert term_sent(s) == "\u{1b}[<64;1;1M\u{1b}[<64;1;1M"
+    s.outbox.clear()
+    s.term_update(.Wheel { x: cell_x(s, 0), y: cell_y(s, 0), lines: -40.0, mods: ui.Mods {} }, mut c)
+    assert s.outbox.len() == 10 && term_sent(s).starts_with("\u{1b}[<65;") && s.term.mouse_held is .None
+}
+
+priv fn right(kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent { kind: kind.clone(), x: TERM_PAD + 4.0, y: 4.0, rect: ui.Rect.new(0.0, 0.0, 600.0, 400.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+test "a right click copies the selection, pastes without one, and is reported to a program" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    let .Send(m) = s.term_input(right(.Down { button: .Right, clicks: 1 })) else { assert false; return }
+    assert m is .Term(.Secondary)
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 0, col: 6 } })
+    update(mut s, move m, mut c)
+    assert s.errands.len() == 1 && (match s.errands[0] { .Copy(text) => text == "100000", _ => false })
+    s.term.selection = .None
+    update(mut s, .Term(.Secondary), mut c)
+    assert s.errands.len() == 2 && s.errands[1] is .Paste(_)
+    s.term.grid.modes = Modes { mouse: 1, mouse_sgr: true }
+    let .Send(press) = s.term_input(right(.Down { button: .Right, clicks: 1 })) else { assert false; return }
+    update(mut s, move press, mut c)
+    let .Send(release) = s.term_input(right(.Up { button: .Right })) else { assert false; return }
+    update(mut s, move release, mut c)
+    assert term_sent(s) == "\u{1b}[<2;1;1M\u{1b}[<2;1;1m" && s.errands.len() == 2
+}

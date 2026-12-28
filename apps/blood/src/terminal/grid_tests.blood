@@ -1,0 +1,109 @@
+namespace forge
+
+priv fn loaded(cols: u64, rows: u64) -> Grid {
+    let g = Grid.new()
+    let done = try { g.load(fixture_snapshot(cols, rows, 0, .Rich))?; true } catch { msgpack.Error { .. } => false }
+    assert done
+    g
+}
+
+priv fn step(mut g: Grid, first: u64, seq: u64) -> Applied {
+    try { g.step(fixture_delta(g.cols, first, g.rows, seq, .Rich))? } catch { msgpack.Error { .. } => .NeedsResync }
+}
+
+test "a snapshot sets size, cursor and history" {
+    let g = loaded(40, 5)
+    assert g.cols == 40
+    assert g.rows == 5
+    assert g.cells.len() == 200
+    assert g.cursor.line == 4
+    assert g.history_len == 1000
+}
+
+test "single scalars stay inline and clusters are interned once" {
+    let g = loaded(40, 5)
+    assert g.cells[0].glyph == 0x6F22
+    assert g.cells[0].flags & WIDE != 0
+    assert g.cells[1].flags & WIDE_SPACER != 0
+    assert g.clusters.len() == 2
+    let text = ""
+    g.push_glyph(g.cells[4], mut text)
+    assert text == "e\u{301}"
+}
+
+test "a delta advances the sequence and marks only the lines it carries" {
+    let g = loaded(40, 5)
+    let before = g.row_rev[0]
+    assert step(mut g, 4, 2) == .Applied
+    assert g.seq == 2
+    assert g.row_rev[0] == before
+    assert g.row_rev[4] > before
+}
+
+test "a repeated delta is stale and a gap asks for a snapshot" {
+    let g = loaded(40, 5)
+    assert step(mut g, 0, 2) == .Applied
+    assert step(mut g, 0, 2) == .Stale
+    assert step(mut g, 0, 5) == .NeedsResync
+    assert g.seq == 2
+}
+
+test "a truncated frame is an error and not a crash" {
+    let g = loaded(40, 5)
+    let bytes = fixture_delta(40, 0, 5, 2, .Log)
+    bytes.truncate(bytes.len() / 2)
+    let ok = try { let _ = g.step(bytes)?; true } catch { msgpack.Error { .. } => false }
+    assert !ok
+}
+
+test "a row wider than the replica is refused" {
+    let g = loaded(40, 5)
+    let bytes = fixture_delta(40, 0, 6, 2, .Log)
+    let done = try { g.step(bytes)? } catch { msgpack.Error { .. } => .Stale }
+    assert done == .NeedsResync
+}
+
+test "a delta at another width asks for a snapshot" {
+    for cols in [60u64, 30] {
+        let g = loaded(40, 5)
+        let done = try { g.step(fixture_delta(cols, 0, 5, 2, .Log))? } catch { msgpack.Error { .. } => .Stale }
+        assert done == .NeedsResync
+    }
+}
+
+test "a count of rows that could not be held is refused before any is read" {
+    let g = loaded(40, 5)
+    let w = msgpack.Writer.with_capacity(64)
+    w.write_map_len(2)
+    w.write_str("size")?
+    w.write_map_len(1)
+    w.write_str("cols")?
+    w.write_uint64(4096)
+    w.write_str("visible")?
+    // A row on the wire may be empty and still fills a line of the replica.
+    w.write_array_len(300)
+    for _ in 0..300 { w.write_map_len(0) }
+    let fault = try { g.load(w.finish())?; "" } catch { msgpack.Error { fault, .. } => "$fault" }
+    assert fault.contains("ArrayLimit") && g.cells.is_empty()
+}
+
+test "a history page that breaks off leaves none held" {
+    let g = loaded(4, 2)
+    g.held = Vec.filled(4 * 3, Cell {})
+    g.held_rows = 3
+    g.held_from = g.history_len - 3
+    let w = msgpack.Writer.with_capacity(64)
+    w.write_map_len(3)
+    w.write_str("generation")?
+    w.write_uint64(1)
+    w.write_str("from_line")?
+    w.write_uint64(0)
+    w.write_str("rows")?
+    w.write_array_len(2)
+    w.write_map_len(0)
+    w.write_map_len(1)
+    let raw = w.finish()
+    let read = try { let r = msgpack.Reader.with_options(raw, msgpack.Options.standard())?; g.read_history(mut r)?; true } catch { msgpack.Error { .. } => false }
+    assert !read && g.held_row(1) is .None
+    assert g.line_at(-1, 0) == Cell {}
+}

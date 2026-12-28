@@ -1,0 +1,192 @@
+namespace forge
+
+pub const DIFF_MARK_H: f32 = 26.0
+/// Lines shown on each side of a finding.
+const SNIPPET_AROUND: u64 = 2
+const TABS_H: f32 = 33.0
+
+/// A finding under a line of a diff, whichever view shows it.
+@derive(Eq, Show)
+pub struct DiffMark { pub line: u32, pub run: Id, pub finding: u64, pub severity: Severity, pub title: str }
+
+pub struct SnippetLine { pub number: u32, pub text: str, pub added: bool, pub marked: bool }
+
+/// The change a review read, as the daemon rebuilds it from the commits it kept.
+pub struct ReviewDiff {
+    /// The run it is of; none until it arrives.
+    pub run: Id = Id {}
+    pub pane: DiffPane = DiffPane {}
+    pub truncated: bool = false
+    pub error: str = ""
+    /// The lines around the chosen finding.
+    pub snippet: Vec<SnippetLine> = []
+}
+
+priv fn DiffDoc.line_text(d: DiffDoc, line: DiffLine) -> view str { d.text[line.at.from..line.at.to] }
+
+/// Lines the reviewer quoted, without the marks a patch puts before them.
+priv fn quoted_lines(evidence: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in evidence.split("\n") {
+        let line = raw.trim()
+        let bare: view str = if line.starts_with("+") { line[1..line.len()] } else { line[0..line.len()] }
+        if !bare.trim().is_empty() { out.push(bare.trim()) }
+    }
+    out
+}
+
+priv fn apart(a: u32, b: u64) -> u64 { if a.to_u64() > b { a.to_u64() - b } else { b - a.to_u64() } }
+
+/// The line of `d` that `f` is about. The reviewed diff has the finding's own numbers; a live one
+/// may have moved, so there only a line the reviewer quoted counts, the nearest one first.
+pub fn DiffDoc.anchor(d: DiffDoc, part: u64, f: Finding, live: bool) -> Option<u32> {
+    let quoted = if live { quoted_lines(f.evidence) } else { [] }
+    let found: Option<u32> = .None
+    let best = u64.MAX
+    for hunk in d.parts[part].hunks..d.parts[part].hunks_end {
+        for ix in d.hunks[hunk].first..d.hunks[hunk].end {
+            let line = d.lines[ix]
+            if line.new == 0 { continue }
+            let .Some(want) = f.line else { return .Some(ix.to_u32()) }
+            if !live { if line.new.to_u64() == want { return .Some(ix.to_u32()) } else { continue } }
+            let far = apart(line.new, want)
+            if far >= best { continue }
+            let text = d.line_text(line).trim()
+            if quoted.any({ q => q == text }) { best = far; found = .Some(ix.to_u32()) }
+        }
+    }
+    found
+}
+
+pub fn DiffDoc.marks_of(d: DiffDoc, r: Report, live: bool) -> Vec<DiffMark> {
+    let out: Vec<DiffMark> = []
+    let parts = Map.new<str, u64>()
+    for i in 0..d.parts.len() { parts.insert(d.parts[i].path.clone(), i) }
+    for f in r.findings {
+        if !f.stands() { continue }
+        let .Some(part) = parts.lookup(f.path) else { continue }
+        if d.anchor(part, f, live) is .Some(line) { out.push(DiffMark { line, run: r.run, finding: f.id, severity: f.severity, title: plain_words(f.title) }) }
+    }
+    out
+}
+
+/// Puts the last review's findings under their lines in every diff on hand. The Git views show the
+/// ones of this checkout's own changes.
+pub fn App.review_mark(mut s: App) {
+    let shown = s.review.shown_report()
+    if shown is .Some(at) && s.review.diff.run == s.review.reports[at].run {
+        let marks = s.review.diff.pane.doc.marks_of(s.review.reports[at], false)
+        let room = s.review_diff_size().h
+        s.review.diff.pane.mark(move marks, room)
+    }
+    let last: Option<u64> = match s.review.last_result(s.workspace, .Changes) { .Some(run) => s.review.report_ix(run), .None => .None }
+    let changes: Vec<DiffMark> = match last { .Some(at) => s.git.pane.doc.marks_of(s.review.reports[at], true), .None => [] }
+    let compared: Vec<DiffMark> = match last { .Some(at) => s.git.compare.pane.doc.marks_of(s.review.reports[at], true), .None => [] }
+    let (h, compare_h) = (s.size_of(.Changes).h, s.size_of(.Compare).h)
+    s.git.pane.mark(move changes, h)
+    s.git.compare.pane.mark(move compared, compare_h)
+}
+
+/// The Git views need the last report of the checkout's own changes, which no page here asked for.
+pub fn App.review_marks_wanted(mut s: App) {
+    if s.link == .Up && s.review.last_result(s.workspace, .Changes) is .Some(run) {
+        if s.review.report_ix(run) is .None && s.review.first_ask(.Report(run)) { s.send(.Review { run }) }
+    }
+    s.review_mark()
+}
+
+/// The box the reviewed diff scrolls in: the page under its tabs, which hides the run's facts.
+pub fn App.review_diff_size(s: App) -> ui.Size {
+    let above = TITLE_H + TABS_H + (if s.review.lanes.len() < 2 { 0.0 } else { CONTROL + SPACE_3 })
+    ui.Size { w: s.centre_w(), h: std.f32.max(s.win_h - above, 0.0) }
+}
+
+priv fn App.review_diff_shape(s: App) -> DiffShape { DiffShape { split: s.git.split, wrap: s.git.wrap, width: s.review_diff_size().w } }
+
+pub fn App.review_fit(mut s: App) {
+    let shape = s.review_diff_shape()
+    let room = s.review_diff_size().h
+    s.review.diff.pane.reshape(shape, room)
+    if s.review.summary.doc.width != s.review_page_w() || s.review.text.body.width != s.finding_text_w() { s.fit_review_text() }
+}
+
+pub fn App.review_pane(mut s: App, move msg: PaneMsg) {
+    if msg is .CopyPicked { let text = s.review.diff.pane.picked_text(); if !text.is_empty() { s.ask_for(.Copy(move text)) } }
+    let room = s.review_diff_size().h
+    s.review.diff.pane.update(move msg, room)
+}
+
+pub fn App.review_diff_arrived(mut s: App, run: Id, d: msgpack.Doc, body: msgpack.Node) {
+    if run != s.review.shown_id() { return }
+    let files = decode_diff_files(d, body)
+    s.show_review_diff(run, move files)
+    s.review.diff.truncated = get_bool(d, body, "truncated")
+}
+
+pub fn App.show_review_diff(mut s: App, run: Id, move files: Vec<DiffFile>) {
+    let (shape, room) = (s.review_diff_shape(), s.review_diff_size().h)
+    s.review.diff = ReviewDiff { run }
+    s.review.diff.pane.show(DiffDoc.read(files), shape, room)
+    s.review_mark()
+    s.review_snippet()
+}
+
+/// Cuts the lines around the chosen finding out of the reviewed diff.
+pub fn App.review_snippet(mut s: App) {
+    s.review.diff.snippet.clear()
+    let .Some((at, ix)) = s.chosen_finding() else { return }
+    if s.review.diff.run != s.review.reports[at].run { return }
+    let out: Vec<SnippetLine> = []
+    let f = s.review.reports[at].findings[ix]
+    let doc: view DiffDoc = s.review.diff.pane.doc
+    let .Some(part) = doc.part_ix(f.path) else { return }
+    let .Some(want) = f.line else { return }
+    for hunk in doc.parts[part].hunks..doc.parts[part].hunks_end {
+        for i in doc.hunks[hunk].first..doc.hunks[hunk].end {
+            let line = doc.lines[i]
+            if line.new == 0 || apart(line.new, want) > SNIPPET_AROUND { continue }
+            out.push(SnippetLine { number: line.new, text: doc.line_text(line).to_owned(), added: line.kind == .Added, marked: line.new.to_u64() == want })
+        }
+    }
+    if out.any({ x => x.marked }) { s.review.diff.snippet = move out }
+}
+
+/// Shows a line of the reviewed diff on the Diff page.
+pub fn App.reveal_in_review(mut s: App, path: str, line: u64) {
+    s.review.page = .Diff
+    s.review_sync()
+    let room = s.review_diff_size().h
+    let .Some(part) = s.review.diff.pane.doc.part_ix(path) else { return }
+    if s.review.diff.pane.doc.parts[part].folded { s.review.diff.pane.update(.Fold(part), room) }
+    let y = s.review.diff.pane.plan.head_y(part)
+    for row in s.review.diff.pane.plan.rows {
+        if row.part.to_u64() != part || (row.kind != .One && row.kind != .Pair) { continue }
+        let at = if row.kind == .One { row.left } else { row.right }
+        if at != NO_LINE && s.review.diff.pane.doc.lines[at.to_u64()].new.to_u64() == line { y = row.y - room / 3.0; break }
+    }
+    s.review.diff.pane.scroll_to(y, 0.0, room)
+}
+
+pub fn App.draw_review_diff(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let d: view ReviewDiff = s.review.diff
+    if d.run != s.review.shown_id() || !d.error.is_empty() {
+        git_message_page(mut v, "wait", if d.error.is_empty() { "Reading the reviewed diff…" } else { "The reviewed diff could not be read: ${d.error}" }, t)
+        return
+    }
+    if d.pane.plan.rows.is_empty() { git_message_page(mut v, "none", "The reviewed change has no lines to show.", t); return }
+    s.draw_pane(mut v, d.pane, s.review_diff_size())
+}
+
+/// One finding inside a diff, `y` points down the view.
+pub fn draw_mark(mut v: ui.View<Msg>, ix: u64, m: DiffMark, y: f32, width: f32, t: Theme) {
+    v.col_at("mark", ix, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: y, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(t.float), hover_bg: .Some(t.surface_hi), border_w: 0.5, border: .Some(t.border_hi) })
+        v.row("in", ui.Box { w: .Fill, h: .Fixed(DIFF_MARK_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0), style: st }) { mut v =>
+            glyph(mut v, "g", .Review, ICON_SMALL, m.severity.ink(t))
+            v.text("s", m.severity.label(), v.style(type_style(TEXT_SMALL, FACE_SEMIBOLD, m.severity.ink(t))))
+            v.text("t", elide(mut v, one_line(m.title), ui.Font.sized(TEXT_UI, FACE), width - 90.0), v.style(type_style(TEXT_UI, FACE, t.text)))
+        }
+        v.on_click(.Review(.OpenFinding { run: m.run, finding: m.finding }))
+    }
+}

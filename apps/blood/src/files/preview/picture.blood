@@ -1,0 +1,109 @@
+namespace forge
+
+/// The most pixels a picture may hold, checked before any is decoded: 24 million are 96 MB.
+const PICTURE_PIXELS_MAX: u64 = 24_000_000
+/// The largest side kept on the GPU.
+const PICTURE_SIDE_MAX: u32 = 4096
+const PICTURE_CAPTION_H: f32 = 20.0
+
+/// Bytes on their way to the screen.
+pub enum PictureSource { Encoded(Vec<u8>), Svg(str) }
+
+pub struct Picture {
+    /// One slot, reused by every file shown.
+    image: ui.ImageId = ui.ImageId.none()
+    /// Its own size, in its own pixels.
+    pub size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    pub waiting: Option<PictureSource> = .None
+    /// Which file the slot holds, and why it does not hold one.
+    pub of: Option<(Id, str)> = .None
+    pub error: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureError { Unknown, Broken, TooLarge { w: u64, h: u64 } }
+
+pub fn PictureError.says(e: PictureError) -> str {
+    match e {
+        .Unknown => "This kind of picture cannot be shown here."
+        .Broken => "The file is damaged or not the picture its name says."
+        .TooLarge { w, h } => if w == 0 { "It is too large to show." } else { "$w × $h is too large to show." }
+    }
+}
+
+pub struct Drawn { pub pixels: Vec<u8>, pub w: u64, pub h: u64, pub size: ui.Size }
+
+/// `w` by `h` made to fit a square of `most`, never enlarged.
+pub fn fit_within(w: f32, h: f32, room_w: f32, room_h: f32) -> ui.Size {
+    if w <= 0.0 || h <= 0.0 { return ui.Size { w: 0.0, h: 0.0 } }
+    let k = std.f32.min(std.f32.min(room_w / w, room_h / h), 1.0)
+    ui.Size { w: w * k, h: h * k }
+}
+
+pub fn PictureSource.draw(p: PictureSource) -> Drawn fails { PictureError } {
+    match p { .Encoded(bytes) => decode_picture(bytes)?, .Svg(text) => draw_svg(text)? }
+}
+
+priv fn decode_picture(bytes: Vec<u8>) -> Drawn fails { PictureError } {
+    let caps = image.Caps { max_pixels: PICTURE_PIXELS_MAX }
+    try {
+        if is_ico(bytes) {
+            let icon = ico_pixels(bytes)?
+            let size = ui.Size { w: icon.w.to_f32(), h: icon.h.to_f32() }
+            return Drawn { w: icon.w.to_u64(), h: icon.h.to_u64(), pixels: std.mem.replace(mut icon.pixels, []), size }
+        }
+        let head = image.inspect(bytes, caps)?
+        let size = ui.Size { w: head.w.to_f32(), h: head.h.to_f32() }
+        let img = image.decode(bytes, caps)?
+        let side = std.num.max(img.w, img.h)
+        if side <= PICTURE_SIDE_MAX { return Drawn { w: img.w.to_u64(), h: img.h.to_u64(), pixels: std.mem.replace(mut img.pixels, []), size } }
+        let to = fit_within(size.w, size.h, PICTURE_SIDE_MAX.to_f32(), PICTURE_SIDE_MAX.to_f32())
+        // The sharper `image.resize` takes more than twice as long, and the window waits for it.
+        let small = image.resample(img, std.num.max(to.w.to_u32(), 1), std.num.max(to.h.to_u32(), 1), .Bilinear)?
+        Drawn { w: small.w.to_u64(), h: small.h.to_u64(), pixels: std.mem.replace(mut small.pixels, []), size }
+    } catch {
+        image.Error.PixelLimit { w, h } => fail PictureError.TooLarge { w: w.to_u64(), h: h.to_u64() }
+        image.Error.Unsupported => fail PictureError.Unknown
+        image.Error.Malformed => fail PictureError.Broken
+    }
+}
+
+/// Drawn at twice its size, for a Retina screen.
+priv fn draw_svg(text: str) -> Drawn fails { PictureError } {
+    if !text.contains("<svg") { fail PictureError.Broken }
+    try {
+        let own = svg.probe_svg_viewport(text, 0, 0)?
+        let size = ui.Size { w: own.width.to_f32(), h: own.height.to_f32() }
+        let to = fit_within(size.w * 2.0, size.h * 2.0, PICTURE_SIDE_MAX.to_f32(), PICTURE_SIDE_MAX.to_f32())
+        let drawn = svg.render(inline_fills(text)?, std.num.max(to.w.to_u64(), 1), std.num.max(to.h.to_u64(), 1))?
+        Drawn { w: drawn.width, h: drawn.height, pixels: std.mem.replace(mut drawn.pixels, []), size }
+    } catch {
+        svg.Error.CanvasTooLarge { .. } => fail PictureError.TooLarge { w: 0, h: 0 }
+        svg.Error.LimitExceeded => fail PictureError.TooLarge { w: 0, h: 0 }
+        svg.Error.InvalidDimension => fail PictureError.Broken
+        std.Malformed { .. } => fail PictureError.Broken
+    }
+}
+
+/// Decodes what is waiting and puts it on the GPU.
+pub fn Picture.upload(mut p: Picture, mut w: ui.Window) needs { ui.WindowHost } {
+    let .Some(source) = std.mem.replace(mut p.waiting, .None) else { return }
+    try {
+        let drawn = source.draw()?
+        p.image = w.replace_image(p.image, drawn.pixels, drawn.w, drawn.h)
+        p.size = drawn.size
+        p.error = if p.image.is_none() { "The screen did not take the picture." } else { "" }
+    } catch { e => p.error = e.says() }
+}
+
+pub fn App.draw_picture(s: App, mut v: ui.View<Msg>, size: ui.Size) {
+    let t: view Theme = s.theme
+    let p = s.files.preview.picture
+    if !p.error.is_empty() { file_note(mut v, "Could not show this picture", p.error, t); return }
+    if p.waiting is .Some(_) || p.image.is_none() { file_note(mut v, "Decoding…", "", t); return }
+    let at = fit_within(p.size.w, p.size.h, size.w - DOC_PAD * 2.0, size.h - DOC_PAD * 2.0 - SPACE_4 - PICTURE_CAPTION_H)
+    v.col("picture", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: SPACE_4 }) { mut v =>
+        v.image("i", at, p.image)
+        v.text("size", "${p.size.w.to_u64()} × ${p.size.h.to_u64()}", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+    }
+}

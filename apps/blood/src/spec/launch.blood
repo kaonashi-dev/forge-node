@@ -1,0 +1,134 @@
+namespace forge
+
+/// What a run starts from. Forge reads a file or an issue; only the agent opens a link.
+@derive(Eq)
+pub enum SpecSource { Inline(str), File(str), Artifact(str), Link(str), Issue(str) }
+
+@derive(Eq)
+pub struct SpecPick { pub agent: AgentRef, pub effort: Option<str> = .None }
+
+@derive(Eq)
+pub struct SpecAsk {
+    pub workspace: Id
+    pub name: str
+    pub source: SpecSource
+    pub planner: SpecPick
+    pub coder: SpecPick
+    pub options: SpecOptions
+    pub draft: Option<DocForm> = .None
+}
+
+/// Leaves room for the brief inside the 64 KiB a launch prompt may have.
+const INLINE_MOST: u64 = 57344
+const RUN_NAME_WORDS: u64 = 6
+const RUN_NAME_MOST: u64 = 48
+const BRANCH_SLUG_MOST: u64 = 40
+
+priv fn has_blank(text: str) -> bool { text.contains(" ") || text.contains("\n") || text.contains("\t") }
+
+priv fn only_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+/// Text up to the first of `marks`.
+priv fn until_any(text: view str, marks: str) -> str {
+    for i in 0..text.len() { for k in 0..marks.len() { if text.byte(i) == marks.byte(k) { return text[0..i].clone() } } }
+    text.clone()
+}
+
+/// `#123`, `123`, or the address of an issue.
+priv fn names_issue(text: str) -> bool {
+    let number: view str = if text.starts_with("#") { text[1..text.len()] } else { text }
+    if only_digits(number) { return true }
+    if !text.starts_with("https://") || has_blank(text) { return false }
+    let .Ok(at) = try text.find("/issues/") else { return false }
+    only_digits(until_any(text[at + "/issues/".len()..text.len()], "/#?"))
+}
+
+priv fn link_host(link: str) -> str {
+    let from: u64 = if link.starts_with("https://") { 8 } else { 7 }
+    let place = until_any(link[from..link.len()], "/?#")
+    let from_user = match (try place.find("@")).ok() { .Some(at) => at + 1, .None => 0 }
+    let host = until_any(place[from_user..place.len()], ":")
+    std.text.ascii_lower_str(host)
+}
+
+priv fn is_markdown_path(path: str) -> bool { preview_kind(path) == .Some(.Markdown) }
+
+priv fn looks_like_path(text: str) -> bool {
+    if text.contains("\n") { return false }
+    for start in ["/", "./", "../", "~/"] { if text.starts_with(start) { return true } }
+    is_markdown_path(text) || std.text.ascii_lower_str(text).ends_with(".txt")
+}
+
+/// What a person typed as a source, or why it cannot be one. The daemon finds out whether a file is there.
+pub fn source_of(typed: str, checkout: str) -> Result<SpecSource, str> {
+    let text = typed.trim()
+    if text.is_empty() { return .Err("Say what to start from first") }
+    if names_issue(text) { return .Ok(.Issue(move text)) }
+    if (text.starts_with("https://") || text.starts_with("http://")) && !has_blank(text) {
+        let host = link_host(text)
+        let artifact = host == "claude.ai" || host == "claude.site" || host.ends_with(".claude.ai") || host.ends_with(".claude.site")
+        return .Ok(if artifact { .Artifact(move text) } else { .Link(move text) })
+    }
+    if looks_like_path(text) {
+        if text.starts_with("~") { return .Err("Write the path in full: ~ is not expanded") }
+        if text.starts_with("/") { return .Ok(.File(move text)) }
+        let rest: view str = if text.starts_with("./") { text[2..text.len()] } else { text }
+        return .Ok(.File("$checkout/$rest"))
+    }
+    if text.len() > INLINE_MOST { return .Err("A pasted spec is capped at 56 KiB; save it to a file") }
+    .Ok(.Inline(move text))
+}
+
+/// A short name for the run, from what it starts from.
+pub fn SpecSource.name(x: SpecSource) -> str {
+    let name = match x {
+        .File(path) => { let base = base_name(path); match (try base.rfind(".")).ok() { .Some(at) => if at > 0 { base[0..at].clone() } else { base.clone() }, .None => base.clone() } }
+        .Issue(text) => "issue ${issue_number(text)}"
+        .Inline(text) => first_words(text)
+        .Artifact(link) | .Link(link) => link_tail(link)
+    }
+    let cut = std.text.with_capacity(RUN_NAME_MOST)
+    let n: u64 = 0
+    for c in name.trim().chars() { if n == RUN_NAME_MOST { break }; cut.push_scalar(c); n += 1 }
+    let out = cut.trim()
+    if out.is_empty() { "spec" } else { out }
+}
+
+priv fn issue_number(text: str) -> str {
+    let from = match (try text.find("/issues/")).ok() { .Some(at) => at + "/issues/".len(), .None => if text.starts_with("#") { 1 } else { 0 } }
+    until_any(text[from..text.len()], "/#?")
+}
+
+priv fn first_words(text: str) -> str {
+    let out: Vec<str> = []
+    for word in text.replace("\n", " ").replace("\t", " ").split(" ") {
+        if out.len() == RUN_NAME_WORDS { break }
+        if !word.is_empty() { out.push(word.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// The last part of a link's path; empty for a bare host.
+priv fn link_tail(link: str) -> str {
+    let from: u64 = if link.starts_with("https://") { 8 } else { 7 }
+    let path = until_any(link[from..link.len()], "?#")
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 1 { i -= 1; if !parts[i].is_empty() { return parts[i].clone() } }
+    ""
+}
+
+/// A branch for a run whose person typed none. The time in it keeps two runs of one name apart.
+pub fn default_branch(name: str, now: u64) -> str {
+    let slug = ""
+    for c in std.text.ascii_lower_str(name).chars() {
+        if slug.len() >= BRANCH_SLUG_MOST { break }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { slug.push_scalar(c) } else if !slug.is_empty() && !slug.ends_with("-") { slug.push("-") }
+    }
+    if slug.ends_with("-") { slug = slug[0..slug.len() - 1].clone() }
+    let mark = Id { lo: now }.text()
+    "spec/${if slug.is_empty() { "run" } else { slug }}-${mark[mark.len() - 6..mark.len()]}"
+}

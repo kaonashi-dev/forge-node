@@ -1,0 +1,213 @@
+namespace forge
+
+/// Where an action's run is.
+@derive(Copy, Eq, Show)
+pub enum RunPhase { Waiting, Probing, Running, Ready, TimedOut, PortInUse(u64), Exited(Option<i64>), Failed }
+
+pub fn RunPhase.live(p: RunPhase) -> bool {
+    match p {
+        .Exited(_) | .Failed => false
+        _ => true
+    }
+}
+
+pub fn run_phase(x: Session, run: ActionRun) -> RunPhase {
+    match x.state {
+        .Exited => return .Exited(x.exit_code)
+        .Failed => return .Failed
+        .Orphaned => return .Exited(.None)
+        .Starting | .Running => ()
+    }
+    match run.ready {
+        .Waiting => .Waiting
+        .Probing => .Probing
+        .Ready => .Ready
+        .TimedOut => .TimedOut
+        .PortInUse(port) => .PortInUse(port)
+        .Unprobed => .Running
+    }
+}
+
+/// Where a run serves: the address it printed, else its port on localhost once it is up.
+pub fn served_at(run: ActionRun, phase: RunPhase) -> str {
+    if phase == .Ready && run.url.len() > 0 { return run.url.clone() }
+    let up = phase == .Ready || phase == .Running || phase == .TimedOut
+    if up && run.port > 0 { "http://localhost:${run.port}" } else { "" }
+}
+
+/// One run as the Processes list shows it.
+pub struct RunRow {
+    pub session: Id
+    pub label: str
+    pub place: str
+    pub phase: RunPhase
+    pub port: u64 = 0
+    /// Empty when there is nothing to open.
+    pub url: str = ""
+    pub since: u64 = 0
+    pub created: u64 = 0
+}
+
+pub struct RunGroup { pub project: Id, pub name: str, pub rows: Vec<RunRow> }
+
+pub fn RunGroup.live(g: RunGroup) -> bool { g.rows.any { r => r.phase.live() } }
+
+/// What the end of a run's row says.
+pub fn RunRow.status(r: RunRow, now: u64) -> str {
+    match r.phase {
+        .Ready => if r.port > 0 { ":${r.port}" } else { "ready" }
+        .Waiting => "waiting"
+        .PortInUse(port) => ":$port taken"
+        .TimedOut => "not ready"
+        .Exited(.None) => "stopped"
+        .Exited(.Some(code)) => "exit $code"
+        .Failed => "failed"
+        .Probing | .Running => elapsed(now.saturating_sub(r.since))
+    }
+}
+
+pub fn elapsed(secs: u64) -> str {
+    if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m" } else { "${secs / 3600}h" }
+}
+
+priv fn live_first(a: bool, b: bool) -> Ordering {
+    if a == b { .Equal } else if a { .Less } else { .Greater }
+}
+
+/// Times are whole seconds here; session ids are ordered by when they were made.
+priv fn newer(a: RunRow, b: RunRow) -> Ordering {
+    if a.created != b.created { return a.created.cmp(b.created) }
+    if a.session.hi != b.session.hi { a.session.hi.cmp(b.session.hi) } else { a.session.lo.cmp(b.session.lo) }
+}
+
+/// Every action run by project: live runs first and then the newest; a project with a live run
+/// before one without, and then by name.
+pub fn run_groups(st: Store) -> Vec<RunGroup> {
+    let out: Vec<RunGroup> = []
+    for x in st.sessions {
+        let .Some(run) = x.run else { continue }
+        let .Some(wx) = st.workspace_ix(x.workspace) else { continue }
+        let project = st.workspaces[wx].project
+        let phase = run_phase(x, run)
+        let row = RunRow {
+            session: x.id, label: run.label.clone(), place: st.workspaces[wx].label(), phase, port: run.port
+            url: served_at(run, phase), since: if run.started > 0 { run.started } else { x.created }, created: x.created
+        }
+        match out.find_index({ g => g.project == project }) {
+            .Some(i) => out[i].rows.push(move row)
+            .None => {
+                let name = match st.project_ix(project) { .Some(p) => st.projects[p].name.clone(), .None => row.place.clone() }
+                out.push(RunGroup { project, name: move name, rows: [move row] })
+            }
+        }
+    }
+    for g in mut out {
+        g.rows.sort_by { a, b =>
+            let by_life = live_first(a.phase.live(), b.phase.live())
+            if by_life == .Equal { newer(b, a) } else { by_life }
+        }
+    }
+    out.sort_by { a, b =>
+        let by_life = live_first(a.live(), b.live())
+        if by_life == .Equal { a.name.cmp(b.name) } else { by_life }
+    }
+    out
+}
+
+/// `:3000` for an address with a port, else its host.
+pub fn url_badge(url: str) -> str {
+    let from = match (try url.find("://")).ok() { .Some(at) => at + 3, .None => 0 }
+    let to = from
+    while to < url.len() && url.byte(to) != '/' && url.byte(to) != '?' && url.byte(to) != '#' { to += 1 }
+    let host: view str = url[from..to]
+    let cut = to
+    while cut > from && url.byte(cut - 1) >= '0' && url.byte(cut - 1) <= '9' { cut -= 1 }
+    if cut < to && cut > from && url.byte(cut - 1) == ':' {
+        let port: view str = url[cut - 1..to]
+        return port.to_owned()
+    }
+    host.to_owned()
+}
+
+/// One line of a checkout's run menu.
+pub struct RunItem { pub label: str, pub glyph: Glyph, pub note: str = "", pub msg: WorkMsg }
+
+priv fn live_note(run: ActionRun, phase: RunPhase) -> str {
+    match phase {
+        .Ready => {
+            let badge = url_badge(run.url)
+            if badge.len() > 0 { badge } else { "ready" }
+        }
+        .Waiting => "waiting"
+        .Probing => "starting"
+        .TimedOut => "not ready"
+        .PortInUse(port) => ":$port taken"
+        _ => "running"
+    }
+}
+
+/// The session that stands for an action in a checkout: a live one, else the newest.
+priv fn latest_run(st: Store, workspace: Id, action: Id) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..st.sessions.len() {
+        let x = st.sessions[i]
+        if x.workspace != workspace { continue }
+        let .Some(run) = x.run else { continue }
+        if run.action != action { continue }
+        let newer = match best {
+            .None => true
+            .Some(b) => if st.sessions[b].live() == x.live() { x.created > st.sessions[b].created } else { x.live() }
+        }
+        if newer { best = .Some(i) }
+    }
+    best
+}
+
+/// Each action of the checkout's project: an idle one runs, in its finished session when it left
+/// one; a live one shows its terminal, with its browser, restart and stop beneath.
+pub fn run_items(st: Store, workspace: Id) -> Vec<RunItem> {
+    let out: Vec<RunItem> = []
+    let .Some(wx) = st.workspace_ix(workspace) else { return out }
+    for a in st.actions_of(st.workspaces[wx].project) {
+        let .Some(sx) = latest_run(st, workspace, a.id) else {
+            out.push(RunItem { label: a.label.clone(), glyph: .Play, msg: .RunAction(workspace, a.id) })
+            continue
+        }
+        let x = st.sessions[sx]
+        let .Some(run) = x.run else { continue }
+        let phase = run_phase(x, run)
+        if !phase.live() {
+            out.push(RunItem { label: a.label.clone(), glyph: .Play, msg: .Restart(x.id) })
+            continue
+        }
+        out.push(RunItem { label: a.label.clone(), glyph: .Activity, note: live_note(run, phase), msg: .Focus(x.id) })
+        let url = served_at(run, phase)
+        if url.len() > 0 { out.push(RunItem { label: "Open $url in the browser", glyph: .Globe, msg: .Browse(url.clone()) }) }
+        out.push(RunItem { label: "Restart ${a.label}", glyph: .Refresh, msg: .Restart(x.id) })
+        out.push(RunItem { label: "Stop ${a.label}", glyph: .Stop, msg: .Kill(x.id) })
+    }
+    out
+}
+
+/// The project's actions a person pinned, in their order.
+pub fn App.pinned_actions(s: App, workspace: Id) -> Vec<ProjectAction> {
+    let all = s.store.actions_of(s.store.project_of(workspace))
+    all.retain { a => a.pinned }
+    all
+}
+
+/// The live session running `action` in the checkout, if any.
+pub fn App.running_action(s: App, workspace: Id, action: Id) -> Option<Id> {
+    for x in s.store.sessions {
+        if x.workspace == workspace && x.live() && x.run is .Some(r) && r.action == action { return .Some(x.id) }
+    }
+    .None
+}
+
+/// What pressing a pinned action does: stop its live run here, or start one.
+pub fn App.pinned_press(s: App, workspace: Id, action: Id) -> Msg {
+    match s.running_action(workspace, action) {
+        .Some(session) => .Work(.Kill(session))
+        .None => .Work(.RunAction(workspace, action))
+    }
+}

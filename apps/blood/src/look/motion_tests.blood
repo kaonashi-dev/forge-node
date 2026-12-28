@@ -1,0 +1,44 @@
+namespace forge
+
+priv fn row(path: str, depth: u64) -> TreeRow { TreeRow { kind: .File, path: path.clone(), label: path.clone(), depth } }
+
+test "a folder that opens slides in only the rows it added" {
+    let x = Slide {}
+    x.between([row("a", 0), row("b", 0)], [row("a", 0), row("a/1", 1), row("a/2", 1), row("b", 0)])
+    assert x.turns == 1 && x.at == 1 && x.was_n == 0 && x.now_n == 2 && x.was.len() == 0
+}
+
+test "a folder that shuts keeps its rows to slide them out" {
+    let x = Slide {}
+    x.between([row("a", 0), row("a/1", 1), row("a/2", 1), row("b", 0)], [row("a", 0), row("b", 0)])
+    assert x.turns == 1 && x.at == 1 && x.now_n == 0 && x.was_n == 2
+    assert x.was.len() == 2 && x.was[0].path == "a/1" && x.was[1].path == "a/2"
+}
+
+test "a big folder keeps no more rows than a window shows" {
+    let old: Vec<TreeRow> = [row("a", 0)]
+    for i in 0..500u64 { old.push(row("a/$i", 1)) }
+    let x = Slide {}
+    x.between(move old, [row("a", 0)])
+    assert x.was_n == 500 && x.was.len() == SLIDE_ROWS
+}
+
+test "rows listed again as they were do not slide" {
+    let x = Slide {}
+    x.between([row("a", 0), row("b", 0)], [row("a", 0), row("b", 0)])
+    assert x.turns == 0
+}
+
+test "a closed dialog keeps what it says and drops what it waits for" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.AddProject), mut c)
+    s.ask_update(.Text("/tmp"), mut c)
+    s.ask.waiting = .Some(.AddProject { path: "/tmp" })
+    update(mut s, .Dialog(.None), mut c)
+    assert s.dialog_shown() == .AddProject && s.ask.text == "/tmp" && s.ask.waiting is .None
+    s.ask_update(.Text("/var"), mut c)
+    assert s.ask.text == "/tmp"
+    update(mut s, .Dialog(.AddProject), mut c)
+    assert s.ask.text == ""
+}

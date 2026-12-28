@@ -1,0 +1,138 @@
+namespace forge
+
+pub const DEFAULT_AGENT_KEY: str = "ui.default_agent"
+const SHOWN_PREFIX: str = "ui.agent_visible."
+const PROVIDER_PREFIX: str = "provider:"
+const PROFILE_PREFIX: str = "profile:"
+
+/// An agent that can be launched now, as a picker lists it.
+pub struct AgentChoice {
+    pub agent: AgentRef
+    pub label: str
+    /// It takes a prompt at launch.
+    pub prompts: bool = false
+}
+
+/// What ⇧⌘A starts.
+@derive(Eq)
+pub enum DefaultAgent { Ask, Shell, Provider(str), Profile(Id) }
+
+pub fn DefaultAgent.parse(text: str) -> DefaultAgent {
+    if text == "shell" { return .Shell }
+    if text.starts_with(PROVIDER_PREFIX) {
+        let id: view str = text[PROVIDER_PREFIX.len()..text.len()]
+        return .Provider(id.to_owned())
+    }
+    if text.starts_with(PROFILE_PREFIX) {
+        let id = Id.parse(text[PROFILE_PREFIX.len()..text.len()])
+        if !id.is_none() { return .Profile(id) }
+    }
+    .Ask
+}
+
+pub fn DefaultAgent.wire(a: DefaultAgent) -> str {
+    match a {
+        .Ask => "ask"
+        .Shell => "shell"
+        .Provider(id) => "$PROVIDER_PREFIX$id"
+        .Profile(id) => "$PROFILE_PREFIX${id.text()}"
+    }
+}
+
+pub fn DefaultAgent.is(a: DefaultAgent, agent: AgentRef) -> bool {
+    match a {
+        .Provider(id) => agent.profile.is_none() && agent.provider == id
+        .Profile(id) => agent.profile == id
+        _ => false
+    }
+}
+
+pub fn AgentRef.as_default(a: AgentRef) -> DefaultAgent { if a.profile.is_none() { .Provider(a.provider.clone()) } else { .Profile(a.profile) } }
+
+/// How a preference names it: the provider's id, or `profile:` and the profile's.
+pub fn AgentRef.key(a: AgentRef) -> str { if a.profile.is_none() { a.provider.clone() } else { "$PROFILE_PREFIX${a.profile.text()}" } }
+
+priv fn AgentRef.shown_key(a: AgentRef) -> str { "$SHOWN_PREFIX${a.key()}" }
+
+/// Whether the pickers list it; everything is listed until a person turns it off.
+pub fn Store.agent_shown(st: Store, a: AgentRef) -> bool { st.app_value(a.shown_key()) != "false" }
+
+pub fn App.show_agent(mut s: App, a: AgentRef, on: bool) { s.write_switch(a.shown_key(), on) }
+
+pub fn Store.provider_ix(st: Store, id: str) -> Option<u64> { st.providers.find_index({ p => p.id == id }) }
+
+pub fn Store.profile_ix(st: Store, id: Id) -> Option<u64> { st.profiles.find_index({ p => p.id == id }) }
+
+/// Every provider and profile a picker lists, each profile under its provider. A profile with its
+/// own executable can be launched where the provider itself was not found.
+pub fn Store.agents_listed(st: Store) -> Vec<(AgentChoice, bool)> {
+    let out: Vec<(AgentChoice, bool)> = []
+    for p in st.providers {
+        let bare = AgentRef { provider: p.id.clone() }
+        if st.agent_shown(bare) { out.push((AgentChoice { agent: move bare, label: p.name.clone(), prompts: p.prompts }, p.installed)) }
+        for x in st.profiles {
+            if x.provider != p.id { continue }
+            let own = AgentRef { provider: p.id.clone(), profile: x.id }
+            if !st.agent_shown(own) { continue }
+            out.push((AgentChoice { agent: move own, label: "${p.name} · ${x.name}", prompts: p.prompts }, p.installed || x.executable is .Some(_)))
+        }
+    }
+    out
+}
+
+pub fn Store.agent_choices(st: Store) -> Vec<AgentChoice> {
+    let out: Vec<AgentChoice> = []
+    let listed = st.agents_listed()
+    for (choice, ready) in move listed { if ready { out.push(choice) } }
+    out
+}
+
+/// Only what takes a prompt at launch.
+pub fn Store.prompt_choices(st: Store) -> Vec<AgentChoice> {
+    let out = st.agent_choices()
+    out.retain { x => x.prompts }
+    out
+}
+
+pub fn App.default_agent(s: App) -> DefaultAgent { DefaultAgent.parse(s.store.app_value(DEFAULT_AGENT_KEY)) }
+
+/// The default as an agent that can be launched now; none when it asks, is a terminal or is stale.
+priv fn App.default_choice(s: App) -> Option<AgentRef> {
+    let choices = s.store.agent_choices()
+    match s.default_ix(choices) { .Some(ix) => .Some(choices[ix].agent.clone()), .None => .None }
+}
+
+/// The agent kept under `key`, while it can still be started. Some keys hold a bare provider.
+pub fn App.kept_agent(s: App, choices: Vec<AgentChoice>, key: str) -> Option<u64> {
+    let kept = s.store.app_value(key)
+    let name: view str = if kept.starts_with(PROVIDER_PREFIX) { kept[PROVIDER_PREFIX.len()..kept.len()] } else { kept }
+    choices.find_index({ x => x.agent.key() == name })
+}
+
+/// Where the default agent is among `choices`.
+pub fn App.default_ix(s: App, choices: Vec<AgentChoice>) -> Option<u64> {
+    let wanted = s.default_agent()
+    choices.find_index({ x => wanted.is(x.agent) })
+}
+
+/// ⇧⌘A: starts the default agent or terminal, and asks when neither is chosen or possible.
+pub fn App.default_launch(s: App) -> Msg {
+    if s.workspace.is_none() { return .Dialog(.NewAgent) }
+    if s.default_agent() is .Shell { return .NewShell(s.workspace) }
+    match s.default_choice() {
+        .Some(agent) => .NewAgentIn(s.workspace, move agent)
+        .None => .Dialog(.NewAgent)
+    }
+}
+
+/// The choice to start a picker on: `like` itself, else its bare provider, the default, the first.
+pub fn App.closest_choice(s: App, choices: Vec<AgentChoice>, like: AgentRef) -> Option<u64> {
+    if choices.find_index({ x => x.agent == like }) is .Some(ix) { return .Some(ix) }
+    if choices.find_index({ x => x.agent.provider == like.provider && x.agent.profile.is_none() }) is .Some(ix) { return .Some(ix) }
+    if s.default_ix(choices) is .Some(ix) { return .Some(ix) }
+    if choices.is_empty() { .None } else { .Some(0) }
+}
+
+pub fn App.start_agent(mut s: App, workspace: Id, move agent: AgentRef) {
+    s.send(.NewAgent { workspace, agent: move agent, parent: Id.none(), prompt: "" })
+}

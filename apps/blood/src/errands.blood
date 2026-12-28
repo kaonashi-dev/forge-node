@@ -1,0 +1,199 @@
+namespace forge
+
+/// Which text a paste goes into.
+@derive(Copy, Eq, Show)
+pub enum PasteInto { Terminal, Message, Editor, Dialog, Theme, ThemeSource, Config, SpecReason }
+
+/// What a chosen program is for: a provider, or the open profile form.
+@derive(Eq)
+pub enum ProgramFor { Provider(str), Profile }
+
+/// Something outside the window and the daemon that `update` wants done. It only queues one; the
+/// window loop does it and answers with a message.
+@derive(Eq)
+pub enum Errand {
+    Copy(str)
+    Paste(PasteInto)
+    /// Opens a web address in the browser.
+    Browse(str)
+    /// Shows a path in Finder.
+    Reveal(str)
+    /// Opens a path with an installed application.
+    OpenWith { app: str, path: str }
+    /// Lets a person choose a folder for the open dialog's field.
+    PickFolder
+    /// Lets a person choose what to share, starting in the project's folder.
+    PickShared(str)
+    /// Lets a person choose a theme's file.
+    PickTheme
+    /// Lets a person choose where a theme goes, and writes it.
+    SaveTheme(str)
+    ReadConfig(str)
+    /// Writes config.toml when it still says `was`.
+    SaveConfig { path: str, was: str, text: str }
+    /// Opens config.toml in the text editor.
+    EditConfig(str)
+    /// Stops the daemon, kills one that will not, and starts another.
+    RestartDaemon
+    /// Starts the queued `forge-daemon migrate-home` beside this window.
+    Migrate
+    /// Reads the answer of the migration under way, which it leaves in files.
+    CheckMigration
+    /// Lets a person choose an executable file.
+    PickProgram(ProgramFor)
+    /// Measures the text of the preview on screen, or puts its picture on the GPU.
+    DrawPreview
+    /// Measures the documents of the spec run or the review on the page.
+    MeasureDocs
+    /// Which of the applications a checkout can be opened in are installed.
+    FindApps
+    /// Decodes an image file and hands it to the window's renderer.
+    LoadPicture { key: PictureKey, bytes: Vec<u8> }
+    /// Gives an image back to the renderer.
+    DropPicture(ui.ImageId)
+    CheckUpdates
+    DownloadUpdate
+    /// Reads how the update's transfer is going, or installs what it fetched.
+    PollUpdate
+    RelaunchUpdate
+}
+
+pub fn App.ask_for(mut s: App, move e: Errand) { s.errands.push(move e) }
+
+priv fn Errand.failure(e: Errand) -> str {
+    match e {
+        .Copy(_) => "Could not copy to the clipboard"
+        .Paste(_) => "Could not read the clipboard"
+        .Browse(url) => "Could not open $url"
+        .Reveal(path) => "Could not show $path in Finder"
+        .OpenWith { app, path } => "Could not open $path with $app"
+        .PickFolder => "Could not open the folder chooser"
+        .PickProgram(_) => "Could not open the file chooser"
+        .PickShared(_) => "Could not open the file chooser"
+        .PickTheme => "Could not read the theme's file"
+        .SaveTheme(_) => "Could not save the theme"
+        .EditConfig(path) => "Could not open $path"
+        .DrawPreview | .MeasureDocs => "Could not draw the preview"
+        // These answer the view that asked instead.
+        .ReadConfig(_) | .SaveConfig { .. } | .RestartDaemon | .Migrate | .CheckMigration | .FindApps | .LoadPicture { .. } | .DropPicture(_) => ""
+        .CheckUpdates | .DownloadUpdate | .PollUpdate | .RelaunchUpdate => ""
+    }
+}
+
+/// One folder, or one file.
+priv fn pick_path(folder: bool) -> Option<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: !folder, can_choose_directories: folder, prompt: .Some("Choose") })?
+    match picked { .Some(paths) => if paths.len() > 0 { .Some(paths[0].clone()) } else { .None }, .None => .None }
+}
+
+/// No more than one byte past what a theme may be, so a wrong pick is refused without being read whole.
+priv fn pick_theme() -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(picked) = try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Import a theme"), allowed_extensions: ["json"] }) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    let .Some(paths) = picked else { return .None }
+    if paths.is_empty() { return .None }
+    if std.sys.Fs.stat(paths[0])?.len > THEME_BYTES { return .Some(" ".repeat(THEME_BYTES + 1)) }
+    // What is not text reads as no JSON, which `take_theme` says.
+    .Some((try std.text.from_utf8(std.sys.Fs.read(paths[0])?)).ok() ?? "")
+}
+
+priv fn save_theme(text: str) -> bool needs { ui.desktop.Host, std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(place) = try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save the theme"), default_name: .Some("forge-theme.json"), allowed_extensions: ["json"] }) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    let .Some(path) = place else { return false }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    true
+}
+
+/// The applications of the Open in menu that are on this machine. Finder always is.
+priv fn installed_apps() -> Vec<OpenApp> needs { std.sys.Host } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<OpenApp> = []
+    for app in [OpenApp.Zed, OpenApp.Cursor] {
+        let bundle = "Applications/${app.name()}.app"
+        if is_there("/$bundle") || is_there("$home/$bundle") { out.push(app) }
+    }
+    out.push(.Finder)
+    out
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+priv fn load_picture(mut w: ui.Window, name: str, bytes: Vec<u8>) -> Thumb needs { ui.WindowHost } {
+    match try icon_pixels(name, bytes) {
+        .Ok(x) => {
+            let image = w.upload_image(x.pixels, x.w.to_u64(), x.h.to_u64())
+            Thumb { load: if image.is_none() { .Failed } else { .Ready }, image, w: x.w.to_f32(), h: x.h.to_f32() }
+        }
+        .Err(_) => Thumb { load: .Failed, image: ui.ImageId.none() }
+    }
+}
+
+/// Runs what `update` queued. A failure is a notice, because nothing else would show it.
+pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.sys.Host, ui.desktop.Host } {
+    for errand in move std.mem.replace(mut s.errands, []) {
+        let none = ui.Cmds.new<Msg>()
+        let done = match errand {
+            .Copy(text) => w.clipboard_write(text)
+            .Paste(.Terminal) => s.paste_clip(w, mut none)
+            .Paste(into) => {
+                if w.clipboard_read() is .Some(text) { s.paste(into, text, mut none) }
+                true
+            }
+            .Browse(url) => (try ui.desktop.open_url(url)) is .Ok(_)
+            .Reveal(path) => (try ui.desktop.reveal_file(path)) is .Ok(_)
+            .OpenWith { app, path } => runs(["/usr/bin/open", "-a", app.clone(), path.clone()])
+            .PickFolder => match try pick_path(true) {
+                .Ok(.Some(path)) => { s.ask_update(.Text(path), mut none); true }
+                .Ok(.None) => true
+                .Err(_) => false
+            }
+            .PickShared(root) => match try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Share a file between worktrees"), directory: .Some(root.clone()), can_choose_files: true, can_choose_directories: true }) {
+                .Ok(.Some(paths)) => { if paths.len() > 0 { s.share_picked(root, paths[0]) }; true }
+                .Ok(.None) => true
+                .Err(_) => false
+            }
+            .PickTheme => match try pick_theme() {
+                .Ok(.Some(source)) => { s.take_theme(source); true }
+                .Ok(.None) => true
+                .Err(_) => false
+            }
+            .SaveTheme(text) => match try save_theme(text) {
+                .Ok(saved) => { if saved { s.looks_say("Theme saved.", false) }; true }
+                .Err(_) => false
+            }
+            .ReadConfig(path) => { let got = read_config(path); s.config_read(path, got); true }
+            .SaveConfig { path, was, text } => { s.save_config(path, was, text); true }
+            .EditConfig(path) => edit_config(path)
+            .Migrate => { s.run_migration(); true }
+            .CheckMigration => { s.check_migration(); true }
+            .RestartDaemon => { let begun = match daemon_program(s.daemon_bin) { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
+            .PickProgram(what) => match try pick_path(false) {
+                .Ok(.Some(path)) => { s.program_picked(what, path); true }
+                .Ok(.None) => true
+                .Err(_) => false
+            }
+            .DrawPreview => { s.draw_preview(mut w); true }
+            .MeasureDocs => { s.measure_docs(mut w); true }
+            .FindApps => { s.projects.apps = installed_apps(); true }
+            .LoadPicture { key, bytes } => { let p = load_picture(mut w, key.path, bytes); s.picture_ready(key, p); true }
+            .DropPicture(id) => { w.release_image(id); true }
+            .CheckUpdates => { s.begin_update_check(); true }
+            .DownloadUpdate => { s.begin_update_download(); true }
+            .PollUpdate => { s.poll_update(); true }
+            .RelaunchUpdate => { s.relaunch_update(); true }
+        }
+        if !done { s.notify(errand.failure(), true) }
+    }
+}
+
+pub fn App.paste(mut s: App, into: PasteInto, text: str, mut c: ui.Cmds<Msg>) {
+    match into {
+        .Terminal => s.term_update(.Pasted(text.clone()), mut c)
+        .Message => s.git_update(.Message(.Typed(text.clone())), mut c)
+        .Dialog => s.ask_update(.Area(.Typed(text.clone())), mut c)
+        .Theme => s.take_theme(text)
+        .ThemeSource => s.settings_update(.Looks(.Source(.Typed(text.clone()))), mut c)
+        .Config => s.settings_update(.Form(.Pasted(text.clone())), mut c)
+        .Editor => s.files_update(.Paste(text.clone()), mut c)
+        .SpecReason => s.spec_update(.Reason(.Typed(text.clone())), mut c)
+    }
+}

@@ -1,0 +1,32 @@
+namespace forge
+
+priv fn found(pattern: str, text: str, case: bool, word: bool, regexp: bool) -> Vec<FindHit> {
+    let f = Find { open: true, pattern: pattern.clone(), case, word, regex: regexp }
+    f.search(lex_lines(text, CodeLex.plain()))
+    assert f.error == ""
+    f.hits
+}
+
+priv fn hit(line: u64, from: u64, to: u64) -> FindHit { FindHit { line, from, to } }
+
+test "a literal is a literal, and each toggle narrows or widens it" {
+    let text = "a.b A.B axb\ncat concat Cat\né1 é22"
+    assert found("a.b", text, false, false, false) == [hit(0, 0, 3), hit(0, 4, 7)]
+    assert found("a.b", text, true, false, false) == [hit(0, 0, 3)]
+    assert found("a.b", text, true, false, true) == [hit(0, 0, 3), hit(0, 8, 11)]
+    assert found("cat", text, false, true, false) == [hit(1, 0, 3), hit(1, 11, 14)]
+    assert found("é[0-9]+$", text, false, false, true) == [hit(2, 4, 8)]
+    assert found("é", text, false, false, false).len() == 2
+}
+
+test "an expression that cannot be read says why and finds nothing" {
+    let f = Find { open: true, pattern: "(", regex: true }
+    f.search(lex_lines("(", CodeLex.plain()))
+    assert f.error.len() > 0 && f.hits.len() == 0 && f.counter(0) == f.error
+}
+
+test "a match past the limit is counted, not kept" {
+    let f = Find { open: true, pattern: "a" }
+    f.search(lex_lines("a\n".repeat(FIND_HITS_MAX + 1), CodeLex.plain()))
+    assert f.hits.len() == FIND_HITS_MAX && f.capped && f.counter(0) == "${FIND_HITS_MAX}+ results"
+}

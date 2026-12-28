@@ -1,0 +1,91 @@
+namespace forge
+
+/// Previews past this are dropped, oldest first.
+const PREVIEWS_KEPT: u64 = 12
+
+/// The code area's node, for keyboard focus.
+pub fn code_node() -> ui.Id {
+    ui.key("root").child("body").child("centre").child("file").child("code")
+}
+
+/// Opens a file where it belongs: Markdown, a table or a picture rendered, anything else in an editor
+/// session, at a line counted from 1. A line into a rendered file is a caret, so it goes to the editor.
+pub fn App.open_file(mut s: App, workspace: Id, path: str, line: Option<u64>, mut c: ui.Cmds<Msg>) {
+    if workspace.is_none() || path.is_empty() { return }
+    if s.workspace != workspace { s.open_workspace(workspace) }
+    let kind = preview_kind(path)
+    if line is .None && kind is .Some(_) {
+        s.open_preview(path)
+        c.focus(code_node())
+        return
+    }
+    if kind == .Some(.Picture) { return }
+    s.open_source(workspace, path, line)
+}
+
+/// Shows a file rendered, as it is on disk: a draft lives in its editor.
+pub fn App.open_preview(mut s: App, path: str) {
+    if s.workspace.is_none() || preview_kind(path) is .None { return }
+    if s.files.tree.workspace != s.workspace { s.files_workspace_changed() }
+    s.center = .File
+    s.files.ed.set_session(Id.none())
+    s.files.path = path.clone()
+    s.files.workspace = s.workspace
+    s.recent_opened(s.workspace, path)
+    let ix = match s.files.buffer_ix(s.workspace, path) {
+        .Some(ix) => ix
+        .None => {
+            if s.files.buffers.len() >= PREVIEWS_KEPT { s.files.buffers.drop_front(s.files.buffers.len() + 1 - PREVIEWS_KEPT) }
+            s.files.buffers.push(FileBuffer { workspace: s.workspace, path: path.clone() })
+            s.files.buffers.len() - 1
+        }
+    }
+    if s.files.buffers[ix].load == .Failed || (s.files.buffers[ix].load == .Picture && !s.files.preview.picture.holds(s.workspace, path)) { s.files.buffers[ix].load = .Loading }
+    s.preview_again()
+    s.fit_preview()
+    s.find_again()
+    s.read_buffer(ix)
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// Closes the shown preview.
+pub fn App.close_preview(mut s: App) {
+    if s.files.shown_ix() is .Some(ix) { let _ = (try s.files.buffers.remove(ix)).ok() }
+    if s.center == .File {
+        s.center = .Session
+        s.term.want_focus = !s.term.id.is_none()
+    }
+    s.files.path = ""
+    s.list_rows()
+    s.watch_shown()
+}
+
+/// The checkout holding an absolute path, the deepest when worktrees nest, and the path inside it.
+pub fn Store.holder_of(st: Store, path: str) -> Option<(Id, str)> {
+    let best: Option<(Id, str)> = .None
+    let depth: u64 = 0
+    for w in st.workspaces {
+        let root = w.path
+        if root.is_empty() || root.len() <= depth || !path.starts_with("$root/") { continue }
+        depth = root.len()
+        let inside: view str = path[root.len() + 1..path.len()]
+        best = .Some((w.id, inside.to_owned()))
+    }
+    best
+}
+
+/// Opens the file `--open` named: in the checkout that holds it, or relative to the one on screen.
+pub fn App.open_launch_file(mut s: App) {
+    let path = std.mem.replace(mut s.opening, "")
+    if path.is_empty() { return }
+    if !path.starts_with("/") {
+        let here = if s.workspace.is_none() && s.store.workspaces.len() > 0 { s.store.workspaces[0].id } else { s.workspace }
+        if !here.is_none() { let c = ui.Cmds.new<Msg>(); s.open_file(here, (try std.text.strip_prefix(path, "./")).ok() ?? path, .None, mut c) }
+        return
+    }
+    match s.store.holder_of(path) {
+        .Some((workspace, inside)) => { let c = ui.Cmds.new<Msg>(); s.open_file(workspace, inside, .None, mut c) }
+        .None => s.notify_about("Nothing was opened", "No checkout here holds $path.", true)
+    }
+}

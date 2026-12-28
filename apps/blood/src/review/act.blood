@@ -1,0 +1,47 @@
+namespace forge
+
+/// `review <words>`: what a click would do, for headless pictures.
+pub fn App.review_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let head: view str = words[0..cut]
+    let tail: view str = words[std.num.min(cut + 1, words.len())..words.len()]
+    let rest = tail.to_owned()
+    let ix = (try rest.parse_u64()).ok() ?? 0
+    let m: ReviewMsg = match head.to_owned() {
+        "open" => .Open(Id.none())
+        "again" => .Setup(.Show)
+        "back" => .Setup(.Hide)
+        "pull" => .Setup(.Pull(true))
+        "number" => .Setup(.Number(move rest))
+        "focus" => .Setup(.Preset(move rest))
+        "words" => .Setup(.Words(move rest))
+        "depth" => .Setup(.Depth(read_depth(rest)))
+        "start" => .Setup(.Start)
+        "cancel" => .Cancel(s.review.shown_id())
+        "page" => .Page(match rest { "summary" => .Summary, "diff" => .Diff, "diagrams" => .Diagrams, "graph" => .Graph, _ => .Findings })
+        "choose" => .Finding(.Choose(ix))
+        "step" => .Finding(.Step(true))
+        "go" => .Finding(.Open)
+        "in-diff" => .Finding(.InDiff)
+        "fix" => .Finding(.Decide(.Fix))
+        "accept" => .Finding(.Decide(.Accepted))
+        "false" => .Finding(.Explain)
+        "dismiss" => .Finding(.Dismiss)
+        "dismissed" => .Finding(.Filter(.Dismissed))
+        "by-file" => .Finding(.ByFile)
+        "resolved" => .Finding(.ShowResolved)
+        "up" => .Finding(.React(.Up))
+        "loop" => .Fix(.AskLoop)
+        "stop" => .Fix(.StopLoop)
+        "new-agent" => .Fix(.NewAgent)
+        "send" => .Fix(.SendAll)
+        "chat" => .More(.Chat)
+        "checks" => .More(.ReadChecks)
+        "approve" => .More(.ApproveChecks(if s.review.more.checks is .Some(x) && x.unapproved is .Some(hash) { hash.clone() } else { "" }))
+        "cited" => .More(.ShowCited)
+        "context" => .More(.ShowContext)
+        "run" => if ix < s.review.runs.len() { .OpenRun(s.review.runs[ix].id) } else { .Reload }
+        _ => .Reload
+    }
+    s.review_update(move m, mut c)
+}

@@ -1,0 +1,250 @@
+namespace forge
+
+const DOC_LIST_INDENT: f32 = 32.0
+const DOC_QUOTE_INDENT: f32 = 14.0
+
+/// How a run of text looks. `link` counts from 1 in `Doc.links`; 0 is no link.
+@derive(Copy, Eq, Show)
+pub struct DocInk {
+    pub strong: bool = false
+    pub em: bool = false
+    pub code: bool = false
+    pub struck: bool = false
+    pub link: u64 = 0
+}
+
+/// A run reaches from the end of the one before it to `end`.
+@derive(Copy, Eq, Show)
+pub struct DocRun { pub end: u64, pub ink: DocInk }
+
+/// What hangs left of a list item's first block.
+@derive(Copy, Eq, Show)
+pub enum DocMark { None, Bullet, Number(u64), Task(bool) }
+
+@derive(Copy, Eq, Show)
+pub enum DocKind {
+    Heading(u64)
+    Para
+    /// One line of a fence, and whether it is the fence's first and last.
+    Code { first: bool, last: bool }
+    /// One row of a table; its cells are parted by tabs.
+    Cells { table: u64, head: bool, last: bool }
+    Rule
+}
+
+pub struct DocBlock {
+    pub kind: DocKind
+    pub runs: Vec<DocRun> = []
+    pub indent: f32 = 0.0
+    /// Where the bars of the quotes around it are.
+    pub bars: Vec<f32> = []
+    pub mark: DocMark = .None
+    pub above: f32 = 0.0
+    pub words: Vec<DocWord> = []
+}
+
+pub struct DocTable { pub aligns: Vec<md.Align>, pub widths: Vec<f32> = [] }
+
+/// A rendered document, one block a row, so only those on screen are painted. A block's text is the
+/// line of the same number, which is what find searches.
+pub struct Doc {
+    pub lines: Vec<CodeLine> = []
+    pub blocks: Vec<DocBlock> = []
+    pub links: Vec<str> = []
+    pub tables: Vec<DocTable> = []
+    /// Where each block starts, and the end of the last, once `fit` has run.
+    pub tops: Vec<f32> = [0.0]
+    pub width: f32 = 0.0
+}
+
+/// Text on its way into a block.
+priv struct DocText { text: str = "", runs: Vec<DocRun> = [], strong: u64 = 0, em: u64 = 0, struck: u64 = 0, link: u64 = 0 }
+
+priv fn DocText.push(mut p: DocText, text: str, code: bool) {
+    if text.is_empty() { return }
+    p.text.push(text)
+    let ink = DocInk { strong: p.strong > 0, em: p.em > 0, struck: p.struck > 0, code, link: p.link }
+    let n = p.runs.len()
+    if n > 0 && p.runs[n - 1].ink == ink { p.runs[n - 1].end = p.text.len() } else { p.runs.push(DocRun { end: p.text.len(), ink }) }
+}
+
+/// Only what a click can act on is a link: the web, an address, or a path in the checkout.
+pub fn usable_link(dest: str) -> bool {
+    let low = std.text.ascii_lower_str(dest)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:") { return true }
+    !dest.is_empty() && !low.starts_with("//") && !low.contains(":")
+}
+
+priv fn DocText.inline(mut p: DocText, mut links: Vec<str>, ev: md.Inline) {
+    match ev {
+        .Text { text } => p.push(std.text.from_utf8_lossy(text), false)
+        .Code { text } => p.push(std.text.from_utf8_lossy(text), true)
+        .Html { text } => if std.text.ascii_lower_str(std.text.from_utf8_lossy(text)).starts_with("<br") { p.push("\n", false) }
+        .Break { kind } => p.push(if kind == .Hard { "\n" } else { " " }, false)
+        .Open { tag } => match tag { .Em => p.em += 1, .Strong => p.strong += 1, .Del => p.struck += 1 }
+        .Close { tag } => match tag { .Em => p.em -= 1, .Strong => p.strong -= 1, .Del => p.struck -= 1 }
+        .Autolink { kind, text, .. } => {
+            let shown = std.text.from_utf8_lossy(text)
+            links.push(match kind { .Email => "mailto:$shown", .Www => "http://$shown", _ => shown.clone() })
+            p.link = links.len()
+            p.push(shown, false)
+            p.link = 0
+        }
+        .Link { dest, .. } => {
+            let to = std.text.from_utf8_lossy(dest)
+            if usable_link(to) { links.push(move to); p.link = links.len() }
+        }
+        .EndLink => p.link = 0
+        // A picture is its description, linked to the picture itself.
+        .Image { dest, .. } => {
+            let to = std.text.from_utf8_lossy(dest)
+            if p.link == 0 && usable_link(to) { links.push(move to); p.link = links.len() }
+        }
+        .EndImage => p.link = 0
+    }
+}
+
+/// Where the next block goes: how deep in quotes and lists, and what is still owed to it.
+priv struct DocPlace { indent: f32 = 0.0, bars: Vec<f32> = [], mark: DocMark = .None, lists: u64 = 0, tight: bool = false, gap: f32 = 0.0 }
+
+priv fn Doc.push(mut d: Doc, mut at: DocPlace, kind: DocKind, move line: CodeLine, move runs: Vec<DocRun>) {
+    let (before, after): (f32, f32) = match kind {
+        .Heading(level) => (if level <= 2 { 24.0 } else { 18.0 }, 8.0)
+        .Para => if at.tight { (4.0, 4.0) } else { (12.0, 12.0) }
+        .Code { first, last } => (if first { 12.0 } else { 0.0 }, if last { 16.0 } else { 0.0 })
+        .Cells { head, last, .. } => (if head { 12.0 } else { 0.0 }, if last { 16.0 } else { 0.0 })
+        .Rule => (20.0, 20.0)
+    }
+    let above = if d.blocks.is_empty() { 0.0 } else { std.f32.max(before, at.gap) }
+    d.lines.push(move line)
+    d.blocks.push(DocBlock { kind, runs: move runs, indent: at.indent, bars: at.bars.clone(), mark: std.mem.replace(mut at.mark, .None), above })
+    at.gap = after
+}
+
+priv fn plain_line(move text: str) -> CodeLine { CodeLine { text: move text, after: CodeLex.plain() } }
+
+/// An item that holds nothing still shows its mark.
+priv fn Doc.settle_mark(mut d: Doc, mut at: DocPlace) { if at.mark != .None { d.push(mut at, .Para, plain_line(""), []) } }
+
+pub fn Doc.parse(source: str) -> Doc {
+    let d = Doc {}
+    let at = DocPlace {}
+    md.parse_events(source, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Quote { count } => for _ in 0..count { at.bars.push(at.indent); at.indent += DOC_QUOTE_INDENT }
+                .EndQuote { count } => { d.settle_mark(mut at); for _ in 0..count { at.bars.truncate(at.bars.len().saturating_sub(1)); at.indent -= DOC_QUOTE_INDENT } }
+                .Item { kind, position, task } => {
+                    d.settle_mark(mut at)
+                    if position is .First { fit } { at.indent += DOC_LIST_INDENT; at.lists += 1; at.tight = fit is .Tight }
+                    at.mark = match task {
+                        .Checked => .Task(true)
+                        .Unchecked => .Task(false)
+                        .None => match kind { .Bullet => .Bullet, .Ordered { start } => .Number(start) }
+                    }
+                }
+                .EndItem => d.settle_mark(mut at)
+                .EndList { count, .. } => {
+                    d.settle_mark(mut at)
+                    at.indent -= DOC_LIST_INDENT * count.to_f32()
+                    at.lists -= count
+                    if at.lists == 0 { at.gap = std.f32.max(at.gap, 12.0) }
+                }
+                .Heading { level, text } => {
+                    let p = DocText {}
+                    inlines.parse(text.slice(batch.text)) { ev => p.inline(mut d.links, ev) }
+                    d.push(mut at, .Heading(level), plain_line(std.mem.replace(mut p.text, "")), std.mem.replace(mut p.runs, []))
+                }
+                .Para { text, .. } => {
+                    let p = DocText {}
+                    inlines.parse(text.slice(batch.text)) { ev => p.inline(mut d.links, ev) }
+                    at.tight = md.is_tight_para(batch.events, i)
+                    d.push(mut at, .Para, plain_line(std.mem.replace(mut p.text, "")), std.mem.replace(mut p.runs, []))
+                }
+                .Rule => d.push(mut at, .Rule, plain_line(""), [])
+                .Code { info, text } => d.push_fence(mut at, std.text.from_utf8_lossy(info.slice(batch.text)), std.text.from_utf8_lossy(text.slice(batch.text)))
+                .Raw { text } => {
+                    let shown = without_tags(std.text.from_utf8_lossy(text.slice(batch.text)))
+                    if !shown.is_empty() {
+                        let end = shown.len()
+                        d.push(mut at, .Para, plain_line(move shown), [DocRun { end, ink: DocInk {} }])
+                    }
+                }
+                .Table { text, layout } => {
+                    let raw = text.slice(batch.text)
+                    d.tables.push(DocTable { aligns: [batch.columns[c].align for c in layout.start..layout.end] })
+                    let table = d.tables.len() - 1
+                    let p = DocText {}
+                    for c in layout.start..layout.end {
+                        if c > layout.start { p.push("\t", false) }
+                        inlines.parse_cell(batch.columns[c].cell.slice(raw)) { ev => p.inline(mut d.links, ev) }
+                    }
+                    let body = std.text.from_utf8_lossy(raw[std.num.min(layout.body, raw.len)..raw.len])
+                    let rows = [row.clone() for row in body.split("\n") if !row.trim().is_empty()]
+                    d.push(mut at, .Cells { table, head: true, last: rows.is_empty() }, plain_line(std.mem.replace(mut p.text, "")), std.mem.replace(mut p.runs, []))
+                    let cells: Vec<md.Span> = []
+                    for r in 0..rows.len() {
+                        let bytes: [u8] = rows[r]
+                        md.split_table_row(bytes, mut cells)
+                        let q = DocText {}
+                        for c in 0..layout.end - layout.start {
+                            if c > 0 { q.push("\t", false) }
+                            if c < cells.len() { inlines.parse_cell(cells[c].slice(bytes)) { ev => q.inline(mut d.links, ev) } }
+                        }
+                        d.push(mut at, .Cells { table, head: false, last: r + 1 == rows.len() }, plain_line(std.mem.replace(mut q.text, "")), std.mem.replace(mut q.runs, []))
+                    }
+                }
+            }
+        }
+    }
+    d.settle_mark(mut at)
+    d
+}
+
+priv fn Doc.push_fence(mut d: Doc, mut at: DocPlace, info: str, text: str) {
+    let word = match (try info.find(" ")).ok() { .Some(cut) => info[0..cut].clone(), .None => info.clone() }
+    let rows = lex_lines(if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }, CodeLex.for_file("x.$word", word))
+    let n = rows.len()
+    let i: u64 = 0
+    for line in move rows {
+        d.push(mut at, .Code { first: i == 0, last: i + 1 == n }, move line, [])
+        i += 1
+    }
+}
+
+/// What a block of HTML says, without its tags and comments.
+pub fn without_tags(html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < html.len() {
+        let rest: view str = html[at..html.len()]
+        let open = (try rest.find("<")).ok() ?? rest.len()
+        out.push(rest[0..open])
+        if open == rest.len() { break }
+        let tag: view str = rest[open..rest.len()]
+        let close = if tag.starts_with("<!--") { "-->" } else { ">" }
+        let end = (try tag.find(close)).ok() ?? tag.len()
+        at += open + std.num.min(end + close.len(), tag.len())
+    }
+    std.text.join([w.clone() for w in out.replace("\n", " ").split(" ") if !w.is_empty()], " ")
+}
+
+/// The block a `#fragment` names, by its heading's words as GitHub writes them.
+pub fn Doc.heading_at(d: Doc, fragment: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(fragment)
+    for i in 0..d.blocks.len() { if d.blocks[i].kind is .Heading(_) && heading_slug(d.lines[i].text) == want { return .Some(i) } }
+    .None
+}
+
+priv fn heading_slug(text: str) -> str {
+    let out = ""
+    let low = std.text.ascii_lower_str(text.trim())
+    let at: u64 = 0
+    while at < low.len() {
+        let b = low.byte(at)
+        let next = if b < 128 { at + 1 } else { std.text.next_grapheme(low, at) }
+        if b == ' ' { out.push("-") } else if b >= 128 || b == '-' || b == '_' || std.text.is_ascii_alnum(b) { out.push(low[at..next]) }
+        at = next
+    }
+    out
+}

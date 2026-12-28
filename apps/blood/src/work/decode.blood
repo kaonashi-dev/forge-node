@@ -1,0 +1,81 @@
+namespace forge
+
+priv fn place_of(st: Store, project: Id, workspace: Id) -> str {
+    let name = match st.project_ix(project) {
+        .Some(ix) => st.projects[ix].name.clone()
+        .None => ""
+    }
+    if st.workspace_ix(workspace) is .Some(ix) { name.push(" / ${st.workspaces[ix].label()}") }
+    name
+}
+
+/// The recorded runs newest first, each with its project's name and what a filter looks in.
+pub fn runs_of(move found: Vec<External>, st: Store) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for x in move found {
+        x.title = one_line(x.title)
+        x.preview = one_line(x.preview)
+        let place = place_of(st, x.project, x.workspace)
+        let haystack = std.text.lower("${x.title} ${x.branch} ${x.provider}")
+        out.push(Run { base: move x, place: move place, haystack: move haystack })
+    }
+    out.sort_by { a, b => b.base.last.cmp(a.base.last) }
+    out
+}
+
+/// The body of `ExternalSessions`, a bare list.
+pub fn decode_externals(d: msgpack.Doc, list: msgpack.Node) -> Vec<External> {
+    let out: Vec<External> = []
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) { out.push(decode_external(d, n)) }
+    out
+}
+
+/// What a person reads for one part of a listing that failed; the daemon's own message is the CLI's.
+priv fn failure_copy(kind: str, host: str, repository: str, message: str) -> str {
+    match kind {
+        "CliMissing" => "Forge could not find the GitHub CLI, so pull requests cannot be read."
+        "NotSignedIn" => "Forge is not signed in to ${if host.len() > 0 { host } else { "the host" }}."
+        "TimedOut" => "${if host.len() > 0 { host } else { "The host" }} did not answer in time."
+        "HostRefused" => "${if host.len() > 0 { host } else { "The host" }} could not be read."
+        "RepositoryRefused" => if repository.len() > 0 { "$repository could not be read." }
+            else if host.len() > 0 { "A repository on $host could not be read." }
+            else { "A repository could not be read." }
+        _ => message.clone()
+    }
+}
+
+/// The parts of a listing that failed while the rest answered.
+pub fn decode_pull_failures(d: msgpack.Doc, state: msgpack.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = d.get(state, "failures") else { return out }
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) {
+        out.push(failure_copy(get_variant(d, n, "kind"), get_str(d, n, "host").trim(), get_str(d, n, "repository").trim(), get_str(d, n, "message")))
+    }
+    out
+}
+
+priv fn source_why(status: str) -> str {
+    match status {
+        "NoGitRepository" => "not a git repository"
+        "NoRemote" => "no remote"
+        "UnsupportedHost" => "its remote is not on GitHub"
+        "InvalidRemote" => "its remote URL could not be read"
+        _ => ""
+    }
+}
+
+/// Why each project that has no pull requests to list has none.
+pub fn decode_pull_sources(d: msgpack.Doc, state: msgpack.Node, st: Store) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = d.get(state, "sources") else { return out }
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) {
+        let why = source_why(get_variant(d, n, "status"))
+        if why.len() == 0 { continue }
+        let name = match st.project_ix(get_id(d, n, "project_id")) { .Some(ix) => st.projects[ix].name.clone(), .None => "A project" }
+        out.push("$name: $why")
+    }
+    out
+}

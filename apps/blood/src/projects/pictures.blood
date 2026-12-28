@@ -1,0 +1,186 @@
+namespace forge
+
+/// A picture file inside a checkout.
+@derive(Eq, Hash, Show)
+pub struct PictureKey { pub workspace: Id, pub path: str }
+
+/// What is known of a picture. One that is read again keeps the old image until the new one is in.
+@derive(Copy)
+pub struct Thumb {
+    pub load: Load = .Loading
+    pub image: ui.ImageId
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// The most images of a project offered as its icon.
+const ICON_CHOICES_MAX: u64 = 6
+
+/// The images of a project that could stand for it, for the prompt that sets its icon.
+pub struct IconChoices {
+    pub workspace: Id = Id {}
+    pub load: Load = .Idle
+    pub error: str = ""
+    /// The daemon's list of the project's files stopped at its limit.
+    pub cut: bool = false
+    pub found: Vec<PictureKey> = []
+}
+
+/// The project's own checkout, which its icon's path is in.
+pub fn App.main_checkout(s: App, project: Id) -> Option<Id> {
+    match s.store.workspaces.find_index({ w => w.project == project && w.main }) {
+        .Some(ix) => .Some(s.store.workspaces[ix].id)
+        .None => .None
+    }
+}
+
+/// Asks for the pictures the projects and the open prompt show, and drops the rest.
+pub fn App.want_pictures(mut s: App) {
+    let wanted = Set.new<PictureKey>()
+    for p in s.store.projects {
+        if p.icon_image is .Some(path) && s.main_checkout(p.id) is .Some(workspace) { let _ = wanted.insert(PictureKey { workspace, path: path.clone() }) }
+    }
+    if s.dialog == .Prompt { for key in s.projects.choices.found { let _ = wanted.insert(key.clone()) } }
+    let stale: Vec<ui.ImageId> = []
+    s.projects.pictures.retain { key, p =>
+        let keep = wanted.contains(key)
+        if !keep { stale.push(p.image) }
+        keep
+    }
+    for id in stale { s.drop_image(id) }
+    for key in wanted.items() {
+        if s.projects.pictures.contains(key) { continue }
+        s.projects.pictures.insert(key.clone(), Thumb { image: ui.ImageId.none() })
+        s.send(.ReadImage { workspace: key.workspace, path: key.path.clone() })
+    }
+}
+
+priv fn App.drop_image(mut s: App, id: ui.ImageId) { if !id.is_none() { s.ask_for(.DropPicture(id)) } }
+
+/// Reads again every picture `which` names.
+priv fn App.reread_pictures(mut s: App, which: |PictureKey, Thumb| -> bool) {
+    let again: Vec<PictureKey> = []
+    s.projects.pictures.for_each_mut { key, mut p => if which(key, p) { p.load = .Loading; again.push(key.clone()) } }
+    for key in move again { s.send(.ReadImage { workspace: key.workspace, path: key.path }) }
+}
+
+/// A new connection drops what the last one was asked.
+pub fn App.pictures_reconnected(mut s: App) {
+    s.reread_pictures { _, p => p.load == .Loading }
+    if s.projects.choices.load == .Loading { s.send(.ListFiles { workspace: s.projects.choices.workspace }) }
+}
+
+/// No path means the daemon lost count of what changed.
+pub fn App.pictures_file_changed(mut s: App, workspace: Id, path: str) {
+    s.reread_pictures { key, _ => key.workspace == workspace && (path.is_empty() || key.path == path) }
+}
+
+pub fn App.picture_arrived(mut s: App, move key: PictureKey, data: str) {
+    if !s.projects.pictures.contains(key) { return }
+    match try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) {
+        .Ok(bytes) => s.ask_for(.LoadPicture { key: move key, bytes: move bytes })
+        .Err(_) => s.picture_lost(key)
+    }
+}
+
+/// The project falls back to its letter or glyph, and the prompt says so of a choice.
+pub fn App.picture_lost(mut s: App, key: PictureKey) { s.picture_ready(key, Thumb { load: .Failed, image: ui.ImageId.none() }) }
+
+pub fn App.picture_ready(mut s: App, key: PictureKey, p: Thumb) {
+    let .Some(ix) = s.projects.pictures.index_of_opt(key) else { s.drop_image(p.image); return }
+    let old = ui.ImageId.none()
+    s.projects.pictures.with_value_mut(ix) { mut had => old = had.image; had = p }
+    s.drop_image(old)
+}
+
+/// Looks for the images of a project that could be its icon.
+pub fn App.look_for_icons(mut s: App, project: Id) {
+    s.projects.choices = IconChoices {}
+    let .Some(workspace) = s.main_checkout(project) else { return }
+    if s.link != .Up { return }
+    s.projects.choices.workspace = workspace
+    s.projects.choices.load = .Loading
+    s.send(.ListFiles { workspace })
+}
+
+pub fn App.icons_listed(mut s: App, workspace: Id, d: msgpack.Doc, body: msgpack.Node) {
+    if s.projects.choices.workspace != workspace || s.projects.choices.load != .Loading { return }
+    let paths: Vec<str> = []
+    if d.get(body, "entries") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) {
+            if get_bool(d, x, "ignored") || get_variant(d, x, "kind") == "Directory" { continue }
+            let path = get_str(d, x, "path")
+            if icon_rank(path) is .Some(_) { paths.push(move path) }
+        }
+    }
+    s.projects.choices.load = .Ready
+    s.projects.choices.cut = get_bool(d, body, "truncated")
+    s.projects.choices.found = [PictureKey { workspace, path: path.clone() } for path in best_icons(move paths)]
+    s.want_pictures()
+}
+
+pub fn App.icons_failed(mut s: App, workspace: Id, message: str) {
+    if s.projects.choices.workspace != workspace { return }
+    s.projects.choices.load = .Failed
+    s.projects.choices.error = message.clone()
+}
+
+/// Folders that hold what a build or a package manager put there.
+priv fn is_built(folder: str) -> bool {
+    match folder { "node_modules" | "target" | "dist" | "build" | "out" | ".next" | ".nuxt" | "coverage" | "DerivedData" | "Pods" => true, _ => false }
+}
+
+/// How much a path looks like a project's icon, best first; none for a file that does not.
+@derive(Copy)
+priv struct IconRank { kind: u64, depth: u64, ext: u64, size: u64 }
+
+priv fn icon_rank(path: str) -> Option<IconRank> {
+    if !is_picture_name(path) { return .None }
+    let parts = path.split("/")
+    let depth = parts.len() - 1
+    for i in 0..depth { if is_built(parts[i]) { return .None } }
+    let low = std.text.ascii_lower_str(path)
+    let name = std.text.ascii_lower_str(parts[depth])
+    let ext = file_extension(name)
+    let stem: view str = name[0..name.len() - ext.len() - 1]
+    let kind: u64 = if stem.starts_with("favicon") { 0 }
+        else if low.contains("appicon") || stem.starts_with("apple-touch-icon") || ext == "icns" { 1 }
+        else if stem == "icon" || stem.starts_with("icon-") || stem.starts_with("icon@") || stem.starts_with("icon_") { 2 }
+        else if stem.starts_with("logo") { 3 }
+        else { return .None }
+    let by_ext: u64 = match ext { "svg" => 0, "png" => 1, "icns" => 2, "ico" => 3, _ => 4 }
+    .Some(IconRank { kind, depth, ext: by_ext, size: largest_number(stem) })
+}
+
+/// `icon-512x512` says how large it is.
+priv fn largest_number(stem: str) -> u64 {
+    let best: u64 = 0
+    let now: u64 = 0
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        now = if b >= '0' && b <= '9' { std.num.min(now * 10 + (b - '0').to_u64(), 1_000_000) } else { 0 }
+        best = std.num.max(best, now)
+    }
+    best
+}
+
+/// The best few, one from each folder: sizes of one icon sit side by side.
+pub fn best_icons(move paths: Vec<str>) -> Vec<str> {
+    let ranked: Vec<(IconRank, str)> = []
+    for path in move paths { if icon_rank(path) is .Some(rank) { ranked.push((rank, move path)) } }
+    ranked.sort_by { a, b =>
+        if a.0.kind != b.0.kind { a.0.kind.cmp(b.0.kind) }
+        else if a.0.depth != b.0.depth { a.0.depth.cmp(b.0.depth) }
+        else if a.0.ext != b.0.ext { a.0.ext.cmp(b.0.ext) }
+        else if a.0.size != b.0.size { b.0.size.cmp(a.0.size) }
+        else { std.text.cmp(a.1, b.1) }
+    }
+    let folders = Set.new<str>()
+    let out: Vec<str> = []
+    for (_, path) in move ranked {
+        if out.len() == ICON_CHOICES_MAX { break }
+        if folders.insert(folder_of(path)) { out.push(move path) }
+    }
+    out
+}

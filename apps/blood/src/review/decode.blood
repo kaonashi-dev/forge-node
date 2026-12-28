@@ -1,0 +1,131 @@
+namespace forge
+
+/// How much of a check's output is kept to show, from its end.
+const CHECK_TAIL: u64 = 2048
+
+/// Calls `each` with every item of a list field.
+priv fn each_item(d: msgpack.Doc, m: msgpack.Node, key: view str, each: |msgpack.Node| -> ()) {
+    let .Some(list) = d.get(m, key) else { return }
+    let it = d.array_iter(list)
+    while it.next() is .Some(n) { each(n) }
+}
+
+priv fn get_float(d: msgpack.Doc, m: msgpack.Node, key: view str) -> Option<f32> {
+    let .Some(n) = d.get(m, key) else { return .None }
+    match d.as_f64(n) { .Some(x) => .Some(x.to_f32()), .None => match d.as_int64(n) { .Some(x) => .Some(x.to_f32()), .None => .None } }
+}
+
+priv fn read_severity(name: str) -> Severity { match name { "P0" => .P0, "P1" => .P1, "Nit" => .Nit, _ => .P2 } }
+
+pub fn read_depth(name: str) -> Option<Depth> {
+    match name { "quick" => .Some(.Quick), "standard" => .Some(.Standard), "deep" => .Some(.Deep), _ => .None }
+}
+
+priv fn read_stage(name: str) -> Option<ReviewStage> {
+    match name { "" => .None, "Diff" => .Some(.Diff), "Pack" => .Some(.Pack), "Model" => .Some(.Model), "Validate" => .Some(.Validate), _ => .Some(.Other) }
+}
+
+pub fn decode_run(d: msgpack.Doc, n: msgpack.Node) -> ReviewRun {
+    let r = ReviewRun {
+        id: get_id(d, n, "id"), workspace: get_id(d, n, "workspace_id"), head: get_str(d, n, "head_oid"), depth: get_str(d, n, "tier")
+        preset: get_str(d, n, "preset"), provider: get_str(d, n, "provider"), stage: read_stage(get_str(d, n, "stage")), summary: get_str(d, n, "summary")
+        score: get_float(d, n, "score"), error: get_str(d, n, "error"), session: get_id(d, n, "session_id"), created: get_time(d, n, "created_at")
+        finished: get_time(d, n, "finished_at"), auto_approvable: get_bool(d, n, "auto_approvable"), checks: get_str(d, n, "sandbox_run_id")
+        state: match get_str(d, n, "status") {
+            "Queued" => .Queued, "Running" => .Running, "Completed" => .Completed, "Failed" => .Failed
+            "Cancelled" => .Cancelled, "Interrupted" => .Interrupted, _ => .Unknown
+        }
+        verdict: match get_str(d, n, "verdict") { "Block" => .Some(.Block), "Review" => .Some(.Review), "Ok" => .Some(.Ok), _ => .None }
+    }
+    if d.get(n, "target") is .Some(at) {
+        r.base = get_str(d, at, "base")
+        if get_str(d, at, "kind") == "pull_request" { r.lane = .Pull(get_u64(d, at, "number")) }
+    }
+    if d.get(n, "coverage") is .Some(at) { r.coverage = decode_coverage(d, at) }
+    each_item(d, n, "diagrams") { x => r.diagrams.push(decode_diagram(d, x)) }
+    r
+}
+
+priv fn decode_coverage(d: msgpack.Doc, n: msgpack.Node) -> Coverage {
+    let x = Coverage {
+        included: get_strs(d, n, "included"), excluded: get_strs(d, n, "excluded"), truncated: get_strs(d, n, "truncated"), redactions: get_u64(d, n, "redactions")
+        notes: get_strs(d, n, "notes"), unverified: get_u64(d, n, "unverified"), scope: get_str(d, n, "acknowledged_scope")
+    }
+    each_item(d, n, "hypotheses") { h => x.hypotheses.push(Hypothesis { name: get_str(d, h, "hypothesis"), reason: get_str(d, h, "reason") }) }
+    x
+}
+
+priv fn decode_diagram(d: msgpack.Doc, n: msgpack.Node) -> Diagram {
+    let x = Diagram { kind: get_str(d, n, "kind"), title: get_str(d, n, "title") }
+    each_item(d, n, "nodes") { at => x.nodes.push(DiagramNode { id: get_str(d, at, "id"), label: get_str(d, at, "label") }) }
+    each_item(d, n, "edges") { at => x.edges.push(DiagramEdge { from: get_str(d, at, "from"), to: get_str(d, at, "to"), label: get_str(d, at, "label") }) }
+    x
+}
+
+priv fn decode_finding(d: msgpack.Doc, n: msgpack.Node) -> Finding {
+    let f = Finding {
+        id: get_u64(d, n, "id"), path: get_str(d, n, "path"), severity: read_severity(get_str(d, n, "severity")), category: get_str(d, n, "category")
+        rule: get_str(d, n, "rule_id"), confidence: get_float(d, n, "confidence") ?? 0.0, title: get_str(d, n, "title").trim(), body: get_str(d, n, "body").trim()
+        evidence: get_str(d, n, "evidence"), suggestion: get_str(d, n, "suggestion").trim(), fresh: get_str(d, n, "lineage") == "new"
+        reason: get_str(d, n, "decision_reason"), hypothesis: get_str(d, n, "hypothesis"), kb: get_str(d, n, "kb_ref")
+        reaction: match get_str(d, n, "reaction") { "up" => .Some(.Up), "down" => .Some(.Down), _ => .None }
+        decision: match get_str(d, n, "decision") { "fix" => .Some(.Fix), "accepted" => .Some(.Accepted), "false_positive" => .Some(.FalsePositive), _ => .None }
+    }
+    if d.get(n, "line") is .Some(at) { f.line = d.as_uint64(at) }
+    if d.get(n, "reachability") is .Some(at) && !d.is_nil(at) { f.trigger = .Some(Trigger { kind: get_str(d, at, "kind"), words: get_str(d, at, "trigger") }) }
+    f
+}
+
+/// A `Review` reply.
+pub fn decode_report(d: msgpack.Doc, body: msgpack.Node, run: Id) -> Report {
+    let r = Report { run }
+    each_item(d, body, "findings") { n => r.findings.push(decode_finding(d, n)) }
+    each_item(d, body, "resolved") { n => r.resolved.push(decode_finding(d, n)) }
+    r.compared = if d.get(body, "previous") is .Some(n) { !d.is_nil(n) } else { false }
+    r
+}
+
+pub fn decode_review_config(d: msgpack.Doc, body: msgpack.Node) -> ReviewConfig {
+    let c = ReviewConfig { context: get_str(d, body, "context").trim(), preset: get_str(d, body, "default_preset"), errors: get_strs(d, body, "errors") }
+    each_item(d, body, "presets") { n =>
+        c.presets.push(ReviewPreset { id: get_str(d, n, "id"), name: get_str(d, n, "name"), detail: get_str(d, n, "detail"), depth: read_depth(get_str(d, n, "tier")) })
+    }
+    each_item(d, body, "rules") { n => c.rules.push(ReviewRule { title: get_str(d, n, "title"), severity: read_severity(get_str(d, n, "severity")), enabled: get_bool(d, n, "enabled") }) }
+    each_item(d, body, "suppressions") { n =>
+        c.suppressions.push(Suppression { kind: get_str(d, n, "kind"), value: get_str(d, n, "value"), severity: get_str(d, n, "severity"), reason: get_str(d, n, "reason") })
+    }
+    c
+}
+
+priv fn output_tail(text: str) -> str {
+    let raw = text.trim()
+    let from = raw.len().saturating_sub(CHECK_TAIL)
+    while from < raw.len() && !raw.is_char_boundary(from) { from += 1 }
+    let cut: view str = raw[from..raw.len()]
+    if from > 0 { "…$cut" } else { cut.to_owned() }
+}
+
+/// A `SandboxRun`, as the reply and the event carry it.
+pub fn decode_checks(d: msgpack.Doc, n: msgpack.Node) -> ChecksRun {
+    let r = ChecksRun { id: get_str(d, n, "id"), workspace: get_id(d, n, "workspace_id"), error: get_str(d, n, "error"), unapproved: get_opt_str(d, n, "unapproved_hash") }
+    each_item(d, n, "targets") { x =>
+        let t = CheckTarget { name: get_str(d, x, "name"), millis: get_u64(d, x, "duration_ms"), timed_out: get_bool(d, x, "timed_out"), out: output_tail(get_str(d, x, "stdout")), err: output_tail(get_str(d, x, "stderr")) }
+        if d.get(x, "exit_code") is .Some(at) { t.exit = d.as_int64(at) }
+        r.targets.push(move t)
+    }
+    r
+}
+
+pub fn decode_kb(d: msgpack.Doc, body: msgpack.Node) -> Vec<KbFile> {
+    let out: Vec<KbFile> = []
+    let it = d.array_iter(body)
+    while it.next() is .Some(n) { out.push(KbFile { file: get_str(d, n, "file"), content: get_str(d, n, "content") }) }
+    out
+}
+
+pub fn decode_graph(d: msgpack.Doc, body: msgpack.Node) -> Vec<GraphNode> {
+    let out: Vec<GraphNode> = []
+    let it = d.array_iter(body)
+    while it.next() is .Some(n) { out.push(GraphNode { path: get_str(d, n, "path"), name: get_str(d, n, "name"), line: get_u64(d, n, "line"), file: get_str(d, n, "kind") == "File" }) }
+    out
+}

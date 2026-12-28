@@ -1,0 +1,322 @@
+namespace forge
+
+pub const UPDATE_CHECK_INTERVAL_S: u64 = 21_600
+pub const UPDATE_LAUNCH_DELAY_S: u64 = 30
+priv const CONNECT_TIMEOUT_S: u64 = 30
+priv const MANIFEST_TIMEOUT_S: u64 = 60
+priv const DOWNLOAD_TIMEOUT_S: u64 = 3_600
+/// A download that moves no byte for this long is given up.
+priv const DOWNLOAD_STALL_S: u64 = 120
+priv const MAX_REDIRECTS: u64 = 5
+/// How much of curl's own error and response headers is read back.
+priv const MAX_NOTE_BYTES: u64 = 65_536
+priv const CURL_TOO_LARGE: u64 = 63
+
+@derive(Eq)
+pub enum UpdateState {
+    Idle
+    Checking
+    UpToDate
+    Available { version: str, notes: str, kind: UpdateKind }
+    Downloading(u8)
+    Installing
+    /// The new bundle is in place, and the window waits for its unsaved files before relaunching.
+    Installed
+    /// The new bundle is starting and this window is quitting.
+    Relaunching
+    Failed(str)
+}
+
+/// Which transfer a job folder holds.
+@derive(Copy, Eq, Show)
+pub enum UpdateStep { Manifest, Archive, Downloaded }
+
+/// A transfer curl runs in the background, polled once a second: its folder and what it fetches.
+@derive(Eq)
+pub struct UpdateJob { pub dir: str, pub step: UpdateStep }
+
+pub struct Updates {
+    pub state: UpdateState = .Idle
+    pub pending: Option<Release> = .None
+    pub job: Option<UpdateJob> = .None
+    /// A check or an install is under way; one at a time.
+    pub working: bool = false
+    /// Wall seconds of the last finished check, or 0.
+    pub checked_at: u64 = 0
+    /// Wall seconds of the next scheduled check, or 0 before the first tick.
+    pub due: u64 = 0
+    /// Recorded data, a picture or a measurement, which never reach the network.
+    pub fixture: bool = false
+    /// The bundle that was replaced, to relaunch.
+    pub live: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum UpdateMsg {
+    Check
+    Install
+    Relaunch
+    /// "Check for Updates…": Settings › General shows the answer either way.
+    FromMenu
+}
+
+priv fn update_msg(m: UpdateMsg) -> Msg { .Ask(.Settings(.Updates(m))) }
+
+pub fn App.updates_update(mut s: App, m: UpdateMsg, mut c: ui.Cmds<Msg>) {
+    match m {
+        .Check => s.check_for_updates(true)
+        .Install => s.install_update()
+        .Relaunch => if s.updates.state == .Installed { s.ask_for(.RelaunchUpdate) }
+        .FromMenu => { s.settings_update(.Open(.General), mut c); s.check_for_updates(true) }
+    }
+}
+
+pub fn App.check_for_updates(mut s: App, force: bool) {
+    if s.updates.working { return }
+    if !force && s.updates.checked_at > 0 && s.now < s.updates.checked_at + UPDATE_CHECK_INTERVAL_S { return }
+    if s.updates.fixture {
+        s.updates.checked_at = s.now
+        s.updates.state = .UpToDate
+        return
+    }
+    s.updates.working = true
+    s.updates.state = .Checking
+    s.ask_for(.CheckUpdates)
+}
+
+pub fn App.install_update(mut s: App) {
+    if s.updates.working { return }
+    let .Some(release) = s.updates.pending.clone() else { s.updates.state = .Failed("No update is pending. Check again."); return }
+    if hard_refusal(release, PROTOCOL_VERSION) is .Some(why) { s.updates.state = .Failed(why); return }
+    s.updates.working = true
+    s.updates.state = .Downloading(0)
+    s.ask_for(.DownloadUpdate)
+}
+
+/// Once a second: polls a transfer, or starts the check that is due.
+pub fn App.updates_ticked(mut s: App) {
+    if s.updates.job is .Some(_) { s.ask_for(.PollUpdate); return }
+    if s.updates.fixture { return }
+    if s.updates.due == 0 { s.updates.due = s.now + UPDATE_LAUNCH_DELAY_S; return }
+    if s.now < s.updates.due { return }
+    s.updates.due = s.now + UPDATE_CHECK_INTERVAL_S
+    s.check_for_updates(false)
+}
+
+pub fn App.update_failed(mut s: App, message: str) {
+    s.updates.working = false
+    s.updates.job = .None
+    s.updates.state = .Failed(message.clone())
+}
+
+pub fn App.release_read(mut s: App, move found: Result<Option<Release>, UpdateFailed>) {
+    s.updates.working = false
+    s.updates.job = .None
+    s.updates.checked_at = s.now
+    match move found {
+        .Ok(.Some(r)) => {
+            s.updates.state = .Available { version: r.version.clone(), notes: r.notes.clone(), kind: r.kind }
+            s.updates.pending = .Some(move r)
+        }
+        .Ok(.None) => { s.updates.pending = .None; s.updates.state = .UpToDate }
+        .Err(e) => s.updates.state = .Failed(e.message)
+    }
+}
+
+/// What curl says after `curl: (N) `, or what its exit code means when it said nothing.
+pub fn curl_failure(code: u64, said: str) -> str {
+    let first = said.trim().lines().get_cloned(0) ?? ""
+    let cut = (try first.find(") ")).ok()
+    let told = if first.starts_with("curl: (") && cut is .Some(at) { first[at + 2..].trim() } else { first.trim() }
+    if !told.is_empty() { return told }
+    match code { 6 => "The host could not be found.", 7 => "The server could not be reached.", 28 => "The server did not answer in time.", _ => "curl exited with $code." }
+}
+
+/// The arguments of one HTTPS GET into `dir`: never a redirect away from HTTPS, never `~/.curlrc`,
+/// and no more than `max_bytes`.
+pub fn curl_args(url: str, dir: str, max_bytes: u64, download: bool) -> Vec<str> {
+    let args: Vec<str> = ["-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "$MAX_REDIRECTS"]
+    for a in ["--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "$CONNECT_TIMEOUT_S"] { args.push(a.clone()) }
+    for a in ["--max-filesize", "$max_bytes", "--user-agent", "forge-node/$CLIENT_VERSION"] { args.push(a.clone()) }
+    if download {
+        for a in ["--max-time", "$DOWNLOAD_TIMEOUT_S", "--speed-limit", "1", "--speed-time", "$DOWNLOAD_STALL_S"] { args.push(a.clone()) }
+    } else {
+        for a in ["--max-time", "$MANIFEST_TIMEOUT_S"] { args.push(a.clone()) }
+    }
+    for a in ["--dump-header", "$dir/headers", "--output", "$dir/body", "--", url.clone()] { args.push(a.clone()) }
+    args
+}
+
+/// A fresh private folder for one transfer.
+priv fn job_dir(name: str) -> str needs { std.sys.Host } fails { UpdateFailed } {
+    let dir = std.path.join(std.sys.temp_dir(), "forge-update-${std.sys.Process.pid()}-$name")
+    discard_tree(dir)
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => fail UpdateFailed { message: "Could not make a folder for the update." } }
+    dir
+}
+
+/// Starts curl in the background. The shell writes its exit code to `code` once it ends, and
+/// exits at once, so the window never waits on the network.
+priv fn start_transfer(dir: str, args: Vec<str>) needs { std.sys.Process } fails { UpdateFailed } {
+    let argv: Vec<str> = ["/bin/sh", "-c", "set -m; d=\"$$1\"; shift; { /usr/bin/curl \"$$@\" 2>\"$$d/error\"; echo $$? >\"$$d/code.part\"; mv \"$$d/code.part\" \"$$d/code\"; } </dev/null >/dev/null 2>&1 &", "forge-update", dir.clone()]
+    for a in args { argv.push(a.clone()) }
+    if !runs(argv) { fail UpdateFailed { message: "Could not start curl." } }
+}
+
+/// A small file curl wrote, or nothing when it is missing or larger than it should be.
+priv fn small_text(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return "" }
+    if st.kind != .File || st.len > MAX_NOTE_BYTES { return "" }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+priv fn transfer_code(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = small_text("$dir/code")
+    if text.is_empty() { return .None }
+    .Some((try text.trim().parse_u64()).ok() ?? std.u64.MAX)
+}
+
+priv fn body_len(dir: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat("$dir/body")).ok() { .Some(st) => st.len, .None => 0 }
+}
+
+pub fn App.begin_update_check(mut s: App) needs { std.sys.Host } {
+    let begun = try {
+        let dir = job_dir("manifest")?
+        start_transfer(dir, curl_args(UPDATE_MANIFEST_URL, dir, MAX_MANIFEST_BYTES, false))?
+        dir
+    }
+    match move begun {
+        .Ok(dir) => s.updates.job = .Some(UpdateJob { dir, step: .Manifest })
+        .Err(e) => s.update_failed("Could not check for updates: ${e.message}")
+    }
+}
+
+/// The bundle this window runs from; a build outside one is never updated in place.
+priv fn running_bundle() -> str needs { std.sys.Host } fails { UpdateFailed } {
+    let refused = UpdateFailed { message: "This build does not run from an app bundle; install the release build instead." }
+    let .Ok(program) = try std.sys.Process.self_path() else { fail refused }
+    let .Some(live) = bundle_of(program) else { fail refused }
+    live
+}
+
+pub fn App.begin_update_download(mut s: App) needs { std.sys.Host } {
+    let .Some(release) = s.updates.pending.clone() else { s.update_failed("No update is pending. Check again."); return }
+    let begun = try {
+        let _ = running_bundle()?
+        let dir = job_dir("download")?
+        start_transfer(dir, curl_args(release.url, dir, MAX_ARCHIVE_BYTES, true))?
+        dir
+    }
+    match move begun {
+        .Ok(dir) => s.updates.job = .Some(UpdateJob { dir, step: .Archive })
+        .Err(e) => s.update_failed(e.message)
+    }
+}
+
+priv fn App.manifest_arrived(mut s: App, dir: str) needs { std.sys.Host } {
+    let found = try {
+        if body_len(dir) > MAX_MANIFEST_BYTES { fail UpdateFailed { message: "The release manifest is over 1 MiB." } }
+        let read: Option<str> = try std.sys.Fs.read_text("$dir/body")
+        let .Some(body) = read else { fail UpdateFailed { message: "Could not read the release." } }
+        parse_release(body, CLIENT_VERSION, PROTOCOL_VERSION, platform_keys(std.os.host_arch()))?
+    }
+    s.release_read(move found)
+}
+
+priv fn App.install_downloaded(mut s: App, dir: str) needs { std.sys.Host } {
+    let .Some(release) = s.updates.pending.clone() else { s.update_failed("No update is pending. Check again."); return }
+    let installed = try {
+        let live = running_bundle()?
+        install_release("$dir/body", release.signature, live, std.sys.Process.pid())?
+        live
+    }
+    discard_tree(dir)
+    match move installed {
+        .Ok(live) => {
+            s.updates.job = .None
+            s.updates.live = live
+            s.updates.state = .Installed
+            s.relaunch_update()
+        }
+        .Err(e) => s.update_failed(e.message)
+    }
+}
+
+/// Reads what curl has done for the job under way.
+pub fn App.poll_update(mut s: App) needs { std.sys.Host } {
+    let .Some(job) = s.updates.job.clone() else { return }
+    if job.step == .Downloaded { s.install_downloaded(job.dir); return }
+    let .Some(code) = transfer_code(job.dir) else {
+        if job.step == .Archive { s.updates.state = .Downloading(download_percent(small_text("${job.dir}/headers"), body_len(job.dir))) }
+        return
+    }
+    let said = small_text("${job.dir}/error")
+    let manifest = job.step == .Manifest
+    if code != 0 {
+        discard_tree(job.dir)
+        let why = if code == CURL_TOO_LARGE { if manifest { "The release manifest is over 1 MiB." } else { "The download is over 250 MiB." } } else { curl_failure(code, said) }
+        let version = if s.updates.pending is .Some(r) { r.version.clone() } else { "" }
+        s.update_failed(if manifest { "Could not check for updates: $why" } else { "Could not download $version: $why" })
+        return
+    }
+    if manifest {
+        s.manifest_arrived(job.dir)
+        discard_tree(job.dir)
+        return
+    }
+    if body_len(job.dir) > MAX_ARCHIVE_BYTES {
+        discard_tree(job.dir)
+        s.update_failed("The download is over 250 MiB.")
+        return
+    }
+    // Installing on the next tick, so the row says so first.
+    s.updates.state = .Installing
+    s.updates.job = .Some(UpdateJob { dir: job.dir.clone(), step: .Downloaded })
+}
+
+/// Opens the new bundle beside this window and quits, unless unsaved files would be lost.
+pub fn App.relaunch_update(mut s: App) needs { std.sys.Host } {
+    if s.unsaved_files() > 0 { s.updates.working = false; s.updates.state = .Installed; return }
+    if !runs(["/usr/bin/open", "-n", s.updates.live.clone()]) { s.update_failed("Could not relaunch ${s.updates.live}."); return }
+    s.updates.state = .Relaunching
+}
+
+/// The row's words: what happened, what it means, and whether something is under way.
+pub fn update_words(state: UpdateState, unsaved: u64) -> (str, str, bool) {
+    match state {
+        .Idle => ("Not checked yet.", "Forge Node checks once shortly after launch, then every six hours.", false)
+        .Checking => ("Checking for updates…", "", true)
+        .UpToDate => ("Forge Node $CLIENT_VERSION is up to date.", "This window and its daemon speak the same protocol.", false)
+        .Available { version, notes, kind } => ("Version $version is available.", match kind {
+            .Soft => notes.clone()
+            .Hard => "$version replaces the daemon too. This build refuses it in place; download and run the full installer instead.\n\n$notes"
+        }, false)
+        .Downloading(percent) => ("Downloading… $percent%", "The release is verified before anything is unpacked.", true)
+        .Installing | .Relaunching => ("Installing and relaunching…", "The daemon keeps running; the new window reconnects to it.", true)
+        .Installed => ("Installed. Relaunch to use it.", "${count_of(unsaved, "file")} with unsaved changes would be lost; save or close them first.", false)
+        .Failed(message) => (message.clone(), "", false)
+    }
+}
+
+pub fn App.updates_section(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let state = s.updates.state.clone()
+    let (line, detail, busy) = update_words(state, s.unsaved_files())
+    let failed = state is .Failed(_)
+    let settled = !busy && state != .Installed
+    let installable = settled && s.updates.pending is .Some(r) && r.kind == .Soft
+    section(mut v, "updates", "Updates", "Signed with Forge Node's release key. A protocol change is never installed in place.", t, { _ => () }, { mut v =>
+        card_row(mut v, "state", true, t) { mut v =>
+            v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text_box("l", line, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE_MEDIUM, if failed { t.warning.fg } else { t.text })))
+                if !detail.is_empty() { v.text_box("d", detail, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.muted))) }
+            }
+            if busy { spinner(mut v, "busy", 14.0, t.muted) }
+            if settled { kit_button(mut v, "check", if state == .Idle { "Check for Updates" } else { "Check again" }, .Outline, .Small, true, t, update_msg(.Check)) }
+            if installable { kit_button(mut v, "install", "Install and Relaunch", .Contrast, .Small, true, t, update_msg(.Install)) }
+            if state == .Installed { kit_button(mut v, "relaunch", "Relaunch", .Contrast, .Small, s.unsaved_files() == 0, t, update_msg(.Relaunch)) }
+        }
+    })
+}

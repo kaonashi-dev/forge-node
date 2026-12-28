@@ -1,0 +1,19 @@
+namespace forge
+
+test "selecting a word or everything makes the arrows aim from there" {
+    let a = TextArea.new(400.0, 5)
+    a.set("wide words\nx\nwide words")
+    a.move_to(0, false)
+    a.move_line(true, false)
+    a.press(0, 60.0, 2)
+    let from = a.x_of(a.caret)
+    a.move_line(true, false)
+    a.move_line(true, false)
+    assert (a.x_of(a.caret) - from).abs() < 5.0
+    a.move_to(0, false)
+    a.move_line(true, false)
+    a.edit(.SelectAll)
+    a.move_line(false, false)
+    a.move_line(true, false)
+    assert a.caret == a.text.len()
+}

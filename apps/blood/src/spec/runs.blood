@@ -1,0 +1,106 @@
+namespace forge
+
+const SPEC_ROW_H: f32 = 46.0
+const SPEC_HEAD_H: f32 = 34.0
+
+/// A line of the list of runs: a group's title, or a run by its place in the store.
+@derive(Copy, Eq, Show)
+pub enum SpecLine { Head(SpecGroup, u64), Run(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum SpecGroup { Waiting, Open, Closed }
+
+priv fn SpecGroup.label(g: SpecGroup) -> str { match g { .Waiting => "Needs you", .Open => "Under way", .Closed => "Finished" } }
+
+priv fn SpecRun.group(r: SpecRun) -> SpecGroup { if r.waits() { .Waiting } else if r.stage.closed() { .Closed } else { .Open } }
+
+/// Groups the runs: the ones that wait first, the longest waiting on top; the others newest first.
+pub fn App.list_runs(mut s: App) {
+    let order: Vec<u64> = [i for i in 0..s.store.spec_runs.len()]
+    order.sort_by { a, b => s.store.spec_runs[b].updated.cmp(s.store.spec_runs[a].updated) }
+    s.spec.waiting = [i for i in order if s.store.spec_runs[i].waits()]
+    s.spec.waiting.reverse()
+    let lines: Vec<SpecLine> = []
+    for group in [SpecGroup.Waiting, SpecGroup.Open, SpecGroup.Closed] {
+        let ixs = if group == .Waiting { s.spec.waiting.clone() } else { [i for i in order if s.store.spec_runs[i].group() == group] }
+        if ixs.is_empty() { continue }
+        lines.push(.Head(group, ixs.len()))
+        for i in ixs { lines.push(.Run(i)) }
+    }
+    let y: f32 = 0.0
+    s.spec.tops = [0.0]
+    for line in lines { y += if line is .Head(_, _) { SPEC_HEAD_H } else { SPEC_ROW_H }; s.spec.tops.push(y) }
+    s.spec.lines = move lines
+}
+
+priv fn App.runs_room(s: App) -> f32 { std.f32.max(s.win_h - TITLE_H - SPACE_6, SPEC_ROW_H) }
+
+pub fn App.scroll_runs(mut s: App, by: f32) { s.spec.list_top = std.num.clamp(s.spec.list_top + by, 0.0, std.f32.max(height_of(s.spec.tops) - s.runs_room(), 0.0)) }
+
+pub fn App.draw_runs(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    s.pane_header(mut v, t.bg) { mut v =>
+        v.text("t", "Spec runs", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text)))
+        v.space()
+        if !s.workspace.is_none() {
+            kit_button(mut v, "draft", "Draft Spec…", .Ghost, .Small, true, t, .Spec(.Ask(true)))
+            kit_button(mut v, "run", "Run Spec…", .Outline, .Small, true, t, .Spec(.Ask(false)))
+        }
+    }
+    if s.spec.lines.is_empty() {
+        file_note(mut v, if s.link == .Up { "No spec runs yet" } else { "Not connected to the daemon" }, if s.link == .Up { "A run takes an idea, an issue or a spec to a checked change, and stops at three gates for you." } else { "" }, t)
+        return
+    }
+    let at = list_at(s.spec.tops, s.spec.list_top, s.runs_room())
+    v.stack("runs", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(SPACE_6, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                match s.spec.lines[i] {
+                    .Head(group, n) => v.row_at("h", i, ui.Box { h: .Fixed(SPEC_HEAD_H), align: .End }) { mut v => section_header(mut v, "h", group.label(), .Some(n), t) { _ => () } }
+                    .Run(ix) => s.spec_row(mut v, i, s.store.spec_runs[ix])
+                }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, precise, .. } => .Send(.Spec(.ScrollRuns(if precise { dy } else { dy * SPEC_ROW_H }))), _ => .Pass } }
+}
+
+priv fn App.spec_row(s: App, mut v: ui.View<Msg>, i: u64, r: SpecRun) {
+    let t: view Theme = s.theme
+    let room = s.file_box().w - SPACE_6 * 2.0 - SPACE_4 * 2.0
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: if r.waits() { .Some(t.needs_you.soft) } else { .None }, hover_bg: .Some(t.hover) })
+    v.row_at("slot", i, ui.Box { w: .Fill, h: .Fixed(SPEC_ROW_H), pad: ui.Insets.xy(0.0, SPACE_1) }) { mut v =>
+    v.col_at("r", i, ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: SPACE_1, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        let name = type_style(TEXT_UI, FACE_MEDIUM, if r.stage.closed() { t.muted } else { t.text })
+        let small = type_style(TEXT_SMALL, FACE, t.subtle)
+        v.row("top", ui.Box { h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+            v.text("n", elide(mut v, r.name, name.font, room * 0.6), v.style(name))
+            chip(mut v, "stage", r.progress(), r.tone(), t)
+            v.space()
+            v.text("at", waited(s.now, r.updated), v.style(small))
+        }
+        v.text("p", elide(mut v, if r.attention is .Some(why) && r.waits() { why } else { s.place(r.workspace) }, small.font, room), v.style(small))
+    }
+    v.on_click(.Spec(.Open(r.id)))
+    }
+}
+
+pub fn SpecRun.tone(r: SpecRun) -> ToneKind { match r.group() { .Waiting => .NeedsYou, .Closed => .Neutral, .Open => .Info } }
+
+/// A run that waits for a person, in the sidebar.
+pub fn App.spec_card(s: App, mut v: ui.View<Msg>, r: SpecRun) {
+    let t: view Theme = s.theme
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.needs_you.soft), hover_bg: .Some(t.hover), fade_enter: true, animate: true })
+    v.col_at("spec", r.id.lo, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(SPACE_4, SPACE_2), style: st }) { mut v =>
+        let title = type_style(TEXT_SMALL, FACE_MEDIUM, t.text)
+        let small = type_style(TEXT_XSMALL, FACE, t.muted)
+        v.row("top", ui.Box { h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+            glyph(mut v, "i", .NeedsYou, ICON_SMALL, t.needs_you.solid)
+            v.text("t", elide(mut v, "Spec · ${r.name}", title.font, s.rail_w() - 80.0), v.style(title))
+            v.space()
+            v.text("for", waited(s.now, r.updated), v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        }
+        v.text("p", elide(mut v, "${r.stage_says()} · ${s.place(r.workspace)}", small.font, s.rail_w() - SPACE_4 * 2.0), v.style(small))
+    }
+    v.on_click(.Spec(.Open(r.id)))
+}

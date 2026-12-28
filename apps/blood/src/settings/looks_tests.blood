@@ -1,0 +1,120 @@
+namespace forge
+
+priv fn look(mut s: App, move m: LooksMsg) { let c = ui.Cmds.new<Msg>(); s.settings_update(.Looks(move m), mut c) }
+
+test "a dial steps on its grid, stops at its ends and is written in its stored form" {
+    let written: Vec<str> = []
+    let now = UI_SIZE.read("")
+    for _ in 0..9u64 { written.push(hundredths(now)); now = UI_SIZE.stepped(now, true) }
+    assert std.text.join(written, " ") == "13 13.5 14 14.5 15 15.5 16 16 16"
+    assert UI_SIZE.read("99") == 1600 && UI_SIZE.read("inf") == 1300 && UI_SIZE.read("x") == 1300
+    assert hundredths(135) == "1.35" && hundredths(105) == "1.05" && hundredths(90) == "0.9"
+}
+
+test "the interface's size zooms the window and leaves the terminal and the editor alone" {
+    let s = App.new()
+    let (cell, row) = (s.term.cell_w, s.files.type_size.row_h)
+    look(mut s, .Step(.Interface, true))
+    let zoom = s.prefs.chrome.zoom()
+    assert s.store.app_value("ui.font_size") == "13.5" && zoom > 1.03
+    assert (s.term.cell_w * zoom - cell).abs() < 0.001 && (s.split.other.cell_w * zoom - cell).abs() < 0.001
+    assert (s.files.type_size.row_h * zoom - row).abs() < 0.001
+    look(mut s, .Step(.Editor, true))
+    look(mut s, .Lines(180))
+    assert s.store.app_value("ui.editor.font_size") == "14" && s.store.app_value("ui.editor.line_height") == "1.8"
+    assert (s.files.type_size.row_h * zoom - 25.0).abs() < 0.001
+}
+
+test "density and trim change the rows and the sidebar's edges, and survive a new snapshot" {
+    let s = App.new()
+    let (pitch, wide) = (s.tree_pitch(), s.rail_w())
+    look(mut s, .Spacing(.Cozy))
+    look(mut s, .Flip(.Trim))
+    assert s.tree_pitch() == pitch + 6.0 && s.rail_w() == wide + 10.0
+    s.read_prefs()
+    assert s.tree_pitch() == pitch + 6.0 && s.rail_w() == wide + 10.0
+    assert s.store.app_value("ui.density") == "cozy" && s.store.app_value("ui.trim") == "true"
+}
+
+test "glass waits for a dark theme" {
+    let s = App.new()
+    look(mut s, .Flip(.Glass))
+    assert s.glass()
+    s.choose_theme("calm-light")
+    assert !s.glass() && s.switch_on(.Glass)
+}
+
+test "a colour is painted once it is whole, and the way back is the theme it came from" {
+    let s = App.new()
+    s.choose_theme("ocean")
+    look(mut s, .Customize)
+    look(mut s, .Hex(0, "#45"))
+    assert s.theme_base == "ocean" && s.settings.looks.failed
+    look(mut s, .Hex(0, "458588"))
+    assert is_custom(s.theme_base) && s.theme.accent.solid == rgb(0x458588) && !s.settings.looks.failed
+    assert s.store.app_value(CUSTOM_KEY) == s.store.app_value(THEME_KEY)
+    look(mut s, .ResetColors)
+    assert s.theme_base == "ocean" && s.prefs.own is .Some(_)
+}
+
+test "dragging the contrast paints and only letting go keeps it" {
+    let s = App.new()
+    look(mut s, .Contrast(20, false))
+    look(mut s, .Contrast(90, false))
+    assert s.store.app_value(THEME_KEY) == "" && s.editable_theme().contrast == 90
+    look(mut s, .Contrast(90, true))
+    let once = CustomTheme.of("Calm", palette_named("calm-dark").get()?, 90)
+    let .Some(own) = s.prefs.own else { fail std.NotFound {} }
+    assert own.palette == once.palette && is_custom(s.store.app_value(THEME_KEY))
+}
+
+test "a theme from the clipboard is taken or says why not" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    s.paste(.Theme, "not a theme", mut c)
+    assert s.settings.looks.failed && s.store.app_value(THEME_KEY) == ""
+    s.paste(.Theme, CustomTheme.of("Mine", palette_named("gruvbox").get()?, 40).pretty(), mut c)
+    assert !s.settings.looks.failed && s.editable_theme().name == "Mine" && s.editable_theme().contrast == 40
+}
+
+test "Settings and the merge dialog share one set of merge preferences" {
+    let s = App.new()
+    s.store.keep_app_value("ui.pr.merge_method", "rebase")
+    s.store.keep_app_value("ui.pr.co_authors", "everyone")
+    s.store.keep_app_value("ui.pr.delete_branch", "false")
+    assert s.merge_method() == .Rebase && s.merge_credit() == .One && !s.merge_deletes_branch()
+    let c = ui.Cmds.new<Msg>()
+    s.settings_update(.MergeMethod(.Merge), mut c)
+    s.settings_update(.MergeBranch, mut c)
+    assert s.merge_method() == .Merge && s.merge_deletes_branch()
+}
+
+priv fn swiped(dx: f32, dy: f32, ms: u64, opt: bool) -> ui.InputEvent {
+    ui.InputEvent { kind: .Wheel { dx, dy, precise: true }, x: 600.0, y: 300.0, rect: ui.Rect.new(300.0, 0.0, 600.0, 600.0), mods: ui.Mods { opt }, time_ns: ms * 1_000_000 }
+}
+
+test "a sideways swipe over the terminal moves the sidebar once, and a scroll never does" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    assert s.centre_wheel(swiped(4.0, 20.0, 1000, false)) is .None
+    for i in 0..6u64 { if s.centre_wheel(swiped(20.0, 1.0, 2000 + i * 10, false)) is .Some(m) { update(mut s, m, mut c) } }
+    assert !s.sidebar
+    for i in 0..6u64 { if s.centre_wheel(swiped(-20.0, 1.0, 4000 + i * 10, false)) is .Some(m) { update(mut s, m, mut c) } }
+    assert s.sidebar
+    s.settings_update(.Swipes(.Option), mut c)
+    assert s.centre_wheel(swiped(20.0, 0.0, 9000, false)) is .None && s.centre_wheel(swiped(20.0, 0.0, 9000, true)) is .Some(_)
+}
+
+test "theme JSON typed or pasted into the field is imported and applied, or says why not" {
+    let s = App.new()
+    look(mut s, .Customize)
+    assert s.settings.looks.source.width > 0.0
+    look(mut s, .Source(.Typed("{ not json")))
+    look(mut s, .ImportSource)
+    assert s.settings.looks.failed && s.store.app_value(THEME_KEY) == "" && s.settings.looks.source.text == "{ not json"
+    s.settings.looks.source.set("")
+    let c = ui.Cmds.new<Msg>()
+    s.paste(.ThemeSource, CustomTheme.of("Pasted", palette_named("gruvbox").get()?, 30).pretty(), mut c)
+    look(mut s, .ImportSource)
+    assert !s.settings.looks.failed && s.editable_theme().name == "Pasted" && s.settings.looks.source.text.is_empty()
+}

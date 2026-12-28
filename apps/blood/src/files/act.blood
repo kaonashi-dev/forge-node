@@ -1,0 +1,63 @@
+namespace forge
+
+/// Runs one step for a picture: `open PATH`, `expand DIR`, `filter TEXT`, `line N`, `close`; to the
+/// shown editor `type TEXT`, `enter`, `save`, `undo`, `define`, `back`, `comment`, `next-match`,
+/// `every`, `bigger`, `disk`, `mine`, `compare`, `find TEXT`, `next`, `reveal`, `diff`, `menu-editor`;
+/// to a preview `source` and `scroll POINTS`; `search TEXT`, `settle`, `step N`, `pick`; and over a
+/// path `menu`, `new`, `folder`, `duplicate`, `rename`, `move`, `delete`.
+pub fn App.files_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let cut = (try words.find(" ")).ok() ?? words.len()
+    let verb: view str = words[0..cut]
+    let tail: view str = words[std.num.min(cut + 1, words.len())..words.len()]
+    let rest = tail.to_owned()
+    let count = (try rest.parse_u64()).ok() ?? 1
+    let msg: FilesMsg = match verb.to_owned() {
+        "open" => .Open(rest)
+        "expand" => .Toggle(rest)
+        "filter" => .Filter(rest)
+        "line" => .OpenAt { workspace: s.workspace, path: s.files.path.clone(), line: .Some(count) }
+        "type" => .Input(.Text(rest))
+        "enter" => .Input(.Key { key: .Enter, mods: 0 })
+        "save" => .Input(.Key { key: .Char('s'), mods: ED_CONTROL })
+        "undo" => .Input(.Key { key: .Char('z'), mods: ED_CONTROL })
+        "define" => .Chord(.Definition)
+        "back" => .Chord(.Back)
+        "comment" => .Chord(.Comment)
+        "next-match" => .Chord(.NextOccurrence)
+        "every" => .Chord(.AllOccurrences)
+        "bigger" => .Zoom(.Some(true))
+        "disk" => .TakeDisk
+        "mine" => .KeepMine
+        "compare" => .Compare
+        "find" => {
+            s.files_update(.Find, mut c)
+            .FindFor(rest)
+        }
+        "next" => .FindStep(true)
+        "reveal" => .RevealInFiles(s.files.path.clone())
+        "diff" => .OpenDiff
+        "menu-editor" => .EditorMenu(200.0, 160.0)
+        "source" => .Preview(.Edit)
+        "scroll" => .Preview(.Scroll { dx: 0.0, dy: count.to_f32() })
+        "search" => {
+            s.files_update(.Search(.Show), mut c)
+            .Search(.Query(rest))
+        }
+        "settle" => .Search(.Again)
+        "step" => .Search(.Step(count.to_i64()))
+        "pick" => .Search(.Enter)
+        "menu" => .Menu(s.act_target(rest), 120.0, 240.0)
+        "new" => .AskNew(s.act_target(rest), false)
+        "folder" => .AskNew(s.act_target(rest), true)
+        "duplicate" => .AskDuplicate(s.act_target(rest))
+        "rename" => .AskRename(s.act_target(rest))
+        "move" => .AskMove(s.act_target(rest))
+        "delete" => .AskDelete(s.act_target(rest))
+        "close" => .Close
+        "autosave" => { s.write_switch(AUTOSAVE_KEY, true); s.tell_autosave(); return }
+        _ => return
+    }
+    s.files_update(move msg, mut c)
+}
+
+priv fn App.act_target(s: App, path: str) -> FileTarget { FileTarget { workspace: s.workspace, path: path.clone(), dir: s.files.tree.folders.contains(path) } }

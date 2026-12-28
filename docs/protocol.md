@@ -1,9 +1,11 @@
 # IPC protocol
 
-How `forge` (GUI) and any other client talk to `forge-daemon`. The protocol is
+How the GUI and any other client talk to `forge-daemon`. The protocol is
 defined in `crates/protocol` and is transport-agnostic; the transport itself is
-a Unix domain socket (ADR-004). The GUI-side implementation is
-`crates/client` (`Client` + `Store`).
+a Unix domain socket (ADR-004). The Rust client implementation is
+`crates/client` (`Client` + `Store`), used by `forgectl`; the GUI, the Blood
+client, has its own codec in `apps/blood/src/wire` and its own
+`PROTOCOL_VERSION` (`wire/conn.blood`), which must match this one.
 
 `PROTOCOL_VERSION = 53` (`protocol::PROTOCOL_VERSION` is the source). Protocol 53
 replaces Juva: `DraftWithJuva` and `JuvaDraftReady` become `DraftCommitMessage` and
@@ -41,43 +43,24 @@ technical doc and ends at G1. Protocol 49 added `GetPullRequestMergeContext` /
 - The daemon raises each accepted socket's send buffer to 1 MiB; the macOS
   default of 8 KiB split a whole-grid delta into about 25 writes.
 
-## GUI-local operation identity
+## GUI-local request identity
 
-The Rune client's worker commands are not additions to the daemon wire. They
-reject when the worker is absent or its bounded queue is full. Accepted means
-enqueued, not completed.
-
-- Path mutations carry an operation id and finish on a `Project` reply.
-  Structured daemon refusals are definitive; transport failures are uncertain.
-  Listing failures never complete mutations.
-- Directory and file reads carry a workspace, path, request id and generation.
-  The request identity rejects previous workspace/connection reads;
-  invalidation during a read owes a follow-up.
-- `WatchFiles` carries a connection generation and a ticket echoed by
-  `Watched`, so an old ACK cannot arm new interests.
-- `FileChanged` invalidates the tree; the client re-reads only what it shows.
-
-These identifiers belong to the UI interaction/connection lifecycle. Daemon
-request/reply IDs still correlate the actual filesystem operation. Unknown
-write outcomes are reconciled by reading affected paths, never by replaying a
-mutation automatically.
+The Blood client adds nothing to the daemon wire for its own bookkeeping. Every
+request carries a request id, and a reply is matched to the request still
+waiting for it: an answer for another checkout or for a file no longer open is
+dropped. A lost connection ends every wait. Reads are asked again on the next
+connection; a change whose outcome was not heard becomes an error, never a
+second send. `FileChanged` invalidates the tree, and the client re-reads only
+what it shows.
 
 ## Terminal paste target
 
-Every connection carries a generation, incremented for every successful client
-connection even when the daemon instance and PTY identities survive. The
-terminal reference paste carries `{ session_id, terminal_id, generation, text }`.
-It rejects a disconnected/stale generation at enqueue; the worker also drops
-queued references from an older generation before execution. It refuses a
-changed attachment, mismatched session-to-terminal mapping or ended session,
-then uses that terminal replica's modes with `encode_paste`. No Enter is appended.
-Queue acceptance is not execution confirmation; execution refusals use the
-existing runtime notice. Neither rejection nor reconnect replays a paste.
-
-The Rune client constructs a shell-quoted absolute path from its known workspace
-root, rejecting control characters. This host-local envelope adds no daemon
-message: the encoded bytes travel through ordinary terminal input. Filesystem
-drops use the correlated workbench `rename_path` operation above.
+Files dropped from Finder, or pasted as files, go to the terminal pane they
+landed on as shell-quoted paths with a space after each; a path holding a
+control character is refused. The text travels as ordinary terminal input,
+bracketed when the program asked for bracketed paste, with no Enter appended.
+This adds no daemon message, and nothing queued before a disconnect is sent
+after it.
 
 ## Handshake
 
@@ -183,7 +166,7 @@ DaemonMessage::Event    (DaemonEvent)
 | | `GetSessionConversation { session_id, max_turns?, max_bytes? }` | Synchronous `Response::SessionConversation`: an agent session's chat turns, parsed from its provider's own transcript off the core lock and found through the provider's registry entry for the session's pid. Defaults 60 turns / 64 KiB, capped at 200 / 256 KiB before the read; the newest turns are kept and `truncated` says what was left out. `available: false`, not an error, for a non-agent session or a provider with nothing Forge reads; `NotFound` for an unknown session. |
 | Terminals | `AttachTerminal { terminal_id, size }` | `Response::AttachAck { snapshot }`; subscribes to deltas. `size` is adopted **only when this is the first subscriber** — attaching to a terminal someone else is already watching never resizes it under them. Use `ResizeTerminal` to change a shared terminal. |
 | | `DetachTerminal { terminal_id }` | Unsubscribe. |
-| | `WriteTerminalInput { terminal_id, bytes }` | Raw bytes to the PTY master. Key→bytes mapping is done client-side through the pure `terminal-input` crate, re-exported by `client`. |
+| | `WriteTerminalInput { terminal_id, bytes }` | Raw bytes to the PTY master. Key→bytes mapping is done client-side: the pure `terminal-input` crate, re-exported by `client`, and `apps/blood/src/terminal/keys.blood` in the GUI. |
 | | `ResizeTerminal { terminal_id, size }` | Last writer wins. |
 | | `FetchScrollback { terminal_id, from_line, count }` | `Response::ScrollbackRows`. `from_line` is absolute (0 = oldest). |
 | | `SendSignal { session_id, signal, foreground }` | `SigInt`, `SigTerm`, `SigHup`, `SigKill` to the session's process group, or with `foreground` (default `false`) to the terminal's foreground process group, as a typed Ctrl-C would. |
@@ -373,9 +356,9 @@ reader thread, `flume` channels — no tokio, no GUI toolkit):
   the `forgectl` commands that send them, are in
   [orchestration.md](./orchestration.md).
 - `request(body)` / `request_timeout(body, dur)` block until the matching
-  response arrives. They must be bridged off the UI thread.
+  response arrives; a caller with other work bridges them off its own thread.
 - `events()` returns a bounded receiver (64 events). The reader uses nonblocking
-  delivery; overflow disconnects so the GUI reconnects for a fresh snapshot.
+  delivery; overflow disconnects so the caller reconnects for a fresh snapshot.
 - On EOF every pending request wakes with `ClientError::Disconnected`.
 - Typed wrappers cover the requests the GUI makes by hand, including
   `set_app_state(key, value)` / `get_app_state(key) -> Option<String>`

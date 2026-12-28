@@ -41,6 +41,7 @@ pub struct Span {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Grammar {
     Rust,
+    Blood,
     CLike,
     Prisma,
     Sql,
@@ -88,6 +89,7 @@ impl Grammar {
         };
         match name[dot + 1..].to_ascii_lowercase().as_str() {
             "rs" => Self::Rust,
+            "blood" => Self::Blood,
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "java" | "kt" | "kts" | "c"
             | "h" | "cc" | "cpp" | "hpp" | "cs" | "swift" | "scala" | "php" | "dart" => Self::CLike,
             "prisma" => Self::Prisma,
@@ -274,6 +276,7 @@ impl<'a> Scanner<'a> {
     fn run(&mut self, grammar: Grammar) {
         match grammar {
             Grammar::Rust => self.c_like(&rust_keywords(), true),
+            Grammar::Blood => self.blood(),
             Grammar::CLike => self.c_like(&c_keywords(), false),
             Grammar::Prisma => self.c_like(&prisma_keywords(), false),
             Grammar::Sql => self.sql(),
@@ -435,6 +438,93 @@ fn rust_keywords() -> HashSet<&'static str> {
         "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
         "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
         "true", "type", "unsafe", "use", "where", "while", "union",
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Blood's reserved words: the `Keyword` tokens of its compiler's `parse/token/kinds.blood`.
+fn blood_keywords() -> HashSet<&'static str> {
+    [
+        "namespace",
+        "priv",
+        "fn",
+        "struct",
+        "enum",
+        "const",
+        "test",
+        "requires",
+        "ensures",
+        "view",
+        "mut",
+        "move",
+        "let",
+        "region",
+        "self",
+        "Self",
+        "true",
+        "false",
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn blood_control() -> HashSet<&'static str> {
+    [
+        "if", "else", "match", "loop", "for", "recur", "continue", "while", "return", "break",
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// Words Blood's parser reads as keywords only where a construct can start
+/// (`ExprHead` and `ContextWord`); everywhere else they are ordinary names.
+fn blood_context_words() -> HashSet<&'static str> {
+    [
+        "provide",
+        "scope",
+        "fork",
+        "all",
+        "race",
+        "race_ok",
+        "with_timeout",
+        "quote",
+        "dyn",
+        "is",
+        "as",
+        "in",
+        "where",
+        "from",
+        "needs",
+        "fails",
+        "catch",
+        "extern",
+        "service",
+        "layer",
+        "bundle",
+        "default",
+        "trait",
+        "impl",
+        "type",
+        "linear",
+        "defer",
+        "copy",
+        "errdefer",
+        "shareable",
+        "pub",
+        "prop",
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn blood_context_control() -> HashSet<&'static str> {
+    ["assert", "fail", "try"].into_iter().collect()
+}
+
+fn blood_scalars() -> HashSet<&'static str> {
+    [
+        "bool", "str", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f16", "f32", "f64",
     ]
     .into_iter()
     .collect()
@@ -812,6 +902,192 @@ impl Scanner<'_> {
                 }
                 _ => self.bump(),
             }
+        }
+    }
+
+    /// Blood: `//` comments only, strings that may span lines and hold
+    /// `${expr}`, `r#"raw"#`, `b"` / `c"` literals, `@attributes`, and
+    /// contextual keywords that stay names where no construct can start.
+    fn blood(&mut self) {
+        let keywords = blood_keywords();
+        let control = blood_control();
+        let context = blood_context_words();
+        let context_control = blood_context_control();
+        let scalars = blood_scalars();
+        while !self.done() {
+            if self.checkpoint() {
+                break;
+            }
+            let byte = self.byte(self.at);
+            let mark = self.mark();
+            match byte {
+                b'/' if self.at_pair(b'/', b'/') => {
+                    self.take_line();
+                    self.emit(mark, Scope::Comment);
+                }
+                b'#' if self.at == 0 && self.byte(1) == b'!' => {
+                    self.take_line();
+                    self.emit(mark, Scope::Comment);
+                }
+                b'"' if self.at_triple(b'"') => {
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    self.take_until(b"\"\"\"");
+                    self.emit(mark, Scope::String);
+                }
+                b'"' => {
+                    self.take_blood_string();
+                    self.emit(mark, Scope::String);
+                }
+                b'\'' => {
+                    self.take_quoted_in_line(b'\'');
+                    self.emit(mark, Scope::String);
+                }
+                b'b' | b'c' if self.byte(self.at + 1) == b'"' => {
+                    self.bump();
+                    self.take_quoted_in_line(b'"');
+                    self.emit(mark, Scope::String);
+                }
+                b'r' if matches!(self.byte(self.at + 1), b'"' | b'#') => {
+                    self.bump();
+                    let mut hashes = 0;
+                    while self.byte(self.at + hashes) == b'#' {
+                        hashes += 1;
+                    }
+                    if self.byte(self.at + hashes) == b'"' {
+                        let mut closer = vec![b'"'];
+                        closer.resize(hashes + 1, b'#');
+                        for _ in 0..=hashes {
+                            self.bump();
+                        }
+                        self.take_until(&closer);
+                        self.emit(mark, Scope::String);
+                    } else {
+                        // `r#fn` names something called `fn`: a name, never a keyword.
+                        for _ in 0..hashes {
+                            self.bump();
+                        }
+                        while !self.done() && is_word(self.byte(self.at)) {
+                            self.bump();
+                        }
+                    }
+                }
+                b'@' => {
+                    self.bump();
+                    while !self.done()
+                        && (is_word(self.byte(self.at))
+                            || matches!(self.byte(self.at), b'.' | b'#'))
+                    {
+                        self.bump();
+                    }
+                    // Only the name: `@derive(Copy, Eq)` keeps its types, and
+                    // arguments that wrap lines leave no construct open.
+                    self.emit(mark, Scope::Comment);
+                }
+                b'0'..=b'9' => {
+                    while !self.done()
+                        && (self.byte(self.at).is_ascii_alphanumeric()
+                            || self.byte(self.at) == b'.'
+                            || self.byte(self.at) == b'_')
+                    {
+                        self.bump();
+                    }
+                    self.emit(mark, Scope::Number);
+                }
+                b if is_word(b) => {
+                    while !self.done() && is_word(self.byte(self.at)) {
+                        self.bump();
+                    }
+                    let word = &self.text[mark.at..self.at];
+                    let member = mark.at > 0 && self.byte(mark.at - 1) == b'.';
+                    let heads = !member && self.blood_heads_construct();
+                    let scope = if member {
+                        Scope::Plain
+                    } else if control.contains(word) || (heads && context_control.contains(word)) {
+                        Scope::ControlKeyword
+                    } else if keywords.contains(word) || (heads && context.contains(word)) {
+                        Scope::Keyword
+                    } else if scalars.contains(word) {
+                        Scope::Type
+                    } else {
+                        Scope::Plain
+                    };
+                    let scope = match scope {
+                        Scope::Plain if word.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                            Scope::Type
+                        }
+                        Scope::Plain if self.peek_nonspace() == b'(' => Scope::Function,
+                        scope => scope,
+                    };
+                    self.emit(mark, scope);
+                }
+                _ => self.bump(),
+            }
+        }
+    }
+
+    /// Whether the word just read starts a construct: an operand follows on
+    /// the same line (`fail .Broken`, `x is .Plain`), not an operator, a
+    /// separator or the line's end (`all = 1`, `copy(x)`, a bare `scope`).
+    fn blood_heads_construct(&self) -> bool {
+        if !matches!(self.byte(self.at), b' ' | b'\t') {
+            return false;
+        }
+        let mut at = self.at;
+        while matches!(self.byte(at), b' ' | b'\t') {
+            at += 1;
+        }
+        match self.byte(at) {
+            0 | b'\n' | b'\r' | b'=' | b':' | b',' | b';' | b')' | b']' | b'}' | b'?' | b'+'
+            | b'-' | b'*' | b'/' | b'%' | b'^' | b'<' | b'>' => false,
+            b'!' => self.byte(at + 1) != b'=',
+            b'&' => self.byte(at + 1) != b'&',
+            b'|' => self.byte(at + 1) != b'|',
+            _ => true,
+        }
+    }
+
+    /// A Blood string, which may span lines: `\` escapes, and `${expr}` holes
+    /// whose expression may hold braces and strings of its own. No checkpoint
+    /// inside, and nesting is a stack, not recursion, so `"${"${"…` cannot
+    /// overflow the editor's stack.
+    fn take_blood_string(&mut self) {
+        self.bump();
+        let mut holes: Vec<u32> = Vec::new();
+        let mut in_string = true;
+        while !self.done() {
+            let byte = self.byte(self.at);
+            if in_string {
+                match byte {
+                    b'\\' => self.bump(),
+                    // `$$` is a literal dollar, so `$${` opens no hole.
+                    b'$' if self.byte(self.at + 1) == b'$' => self.bump(),
+                    b'$' if self.byte(self.at + 1) == b'{' => {
+                        self.bump();
+                        holes.push(0);
+                        in_string = false;
+                    }
+                    b'"' if holes.is_empty() => {
+                        self.bump();
+                        return;
+                    }
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+            } else {
+                match (byte, holes.last_mut()) {
+                    (b'"', _) => in_string = true,
+                    (b'{', Some(depth)) => *depth += 1,
+                    (b'}', Some(0)) => {
+                        holes.pop();
+                        in_string = true;
+                    }
+                    (b'}', Some(depth)) => *depth -= 1,
+                    _ => {}
+                }
+            }
+            self.bump();
         }
     }
 
@@ -2428,6 +2704,97 @@ mod tests {
     }
 
     #[test]
+    fn a_blood_file_is_read_with_its_own_grammar() {
+        assert_eq!(
+            Grammar::for_path("apps/blood/src/app.blood"),
+            Grammar::Blood
+        );
+        let found = spans(
+            "pub fn App.view(mut s, x: u64) -> Option<str> { fail .Broken }\n",
+            Grammar::Blood,
+            0,
+        );
+        for expected in [
+            ("pub", Scope::Keyword),
+            ("fn", Scope::Keyword),
+            ("App", Scope::Type),
+            ("view", Scope::Function),
+            ("mut", Scope::Keyword),
+            ("u64", Scope::Type),
+            ("Option", Scope::Type),
+            ("str", Scope::Type),
+            ("fail", Scope::ControlKeyword),
+            ("Broken", Scope::Type),
+        ] {
+            assert!(found.contains(&expected), "{expected:?} in {found:?}");
+        }
+    }
+
+    /// `all`, `scope` and `copy` are keywords only where a construct starts;
+    /// colouring every one would paint ordinary names.
+    #[test]
+    fn a_blood_contextual_word_is_a_name_unless_a_construct_follows() {
+        let names = spans(
+            "let all = copy(x)\nui.Insets.all(4)\nreturn scope\n",
+            Grammar::Blood,
+            0,
+        );
+        assert!(!names.contains(&("all", Scope::Keyword)), "{names:?}");
+        assert!(names.contains(&("copy", Scope::Function)), "{names:?}");
+        let member = spans("let all = copy(x)\nui.Insets.all(4)\n", Grammar::Blood, 1);
+        assert!(member.contains(&("all", Scope::Function)), "{member:?}");
+        let tail = spans("return scope\n", Grammar::Blood, 0);
+        assert!(!tail.contains(&("scope", Scope::Keyword)), "{tail:?}");
+
+        let heads = spans("x is .Plain && needs { y } as u8\n", Grammar::Blood, 0);
+        for word in ["is", "needs", "as"] {
+            assert!(
+                heads.contains(&(word, Scope::Keyword)),
+                "{word} in {heads:?}"
+            );
+        }
+    }
+
+    /// A Blood string may wrap and its `${…}` holes may hold quotes and braces;
+    /// the string ends at its own closing quote, not at the first one seen.
+    #[test]
+    fn a_blood_string_holds_lines_and_quoted_holes() {
+        let text = "let s = \"a ${f(\"}\")}\nb\" + x\nlet n = 1\n";
+        assert_eq!(
+            spans(text, Grammar::Blood, 0),
+            [("let", Scope::Keyword), ("\"a ${f(\"}\")}", Scope::String)]
+        );
+        assert_eq!(spans(text, Grammar::Blood, 1), [("b\"", Scope::String)]);
+        assert_eq!(
+            spans(text, Grammar::Blood, 2),
+            [("let", Scope::Keyword), ("1", Scope::Number)]
+        );
+        let dollars = spans("\"$${\" + f\n", Grammar::Blood, 0);
+        assert_eq!(dollars[0], ("\"$${\"", Scope::String), "{dollars:?}");
+    }
+
+    #[test]
+    fn blood_raw_block_and_byte_strings_attributes_and_comments() {
+        let text = "@derive(Copy) // c\nlet r = r#\"a \" b\"# + b\"x\" + r#fn\nlet t = \"\"\"\n\"q\"\n\"\"\"\n";
+        assert_eq!(
+            spans(text, Grammar::Blood, 0),
+            [
+                ("@derive", Scope::Comment),
+                ("Copy", Scope::Type),
+                ("// c", Scope::Comment)
+            ]
+        );
+        let line = spans(text, Grammar::Blood, 1);
+        assert!(line.contains(&("r#\"a \" b\"#", Scope::String)), "{line:?}");
+        assert!(line.contains(&("b\"x\"", Scope::String)), "{line:?}");
+        assert!(
+            !line.iter().any(|(text, _)| text.contains("fn")),
+            "{line:?}"
+        );
+        assert_eq!(spans(text, Grammar::Blood, 3), [("\"q\"", Scope::String)]);
+    }
+
+    #[test]
     fn json_tells_a_key_from_a_value() {
         let found = spans("{\"name\": \"forge\", \"n\": 3}\n", Grammar::Json, 0);
         assert!(found.contains(&("\"name\"", Scope::Property)), "{found:?}");
@@ -2898,6 +3265,7 @@ mod tests {
     fn hostile_input_does_not_hang_or_panic() {
         for grammar in [
             Grammar::Rust,
+            Grammar::Blood,
             Grammar::CLike,
             Grammar::Prisma,
             Grammar::Sql,
@@ -2937,6 +3305,13 @@ mod tests {
                 "RUN a \\",
                 "{{",
                 "GET",
+                "r#",
+                "r##\"",
+                "\"\"\"",
+                "\"${\"${\"${",
+                "\"$$",
+                "b\"",
+                "\"${}}}}\"",
                 "\u{1f600} é 漢字\n",
                 "a\u{0}b\n",
             ] {
@@ -3162,6 +3537,10 @@ mod tests {
     fn an_incremental_scan_agrees_with_a_full_one_for_every_grammar() {
         let cases = [
             (Grammar::Rust, "fn a() {}\n// c\nlet s = \"x\";\n"),
+            (
+                Grammar::Blood,
+                "fn a() {}\n// c\nlet s = \"one\n${f(\"}\")} two\"\nlet t = \"\"\"\nx\n\"\"\"\nlet r = r#\"\ny\"#\n",
+            ),
             (Grammar::CLike, "function a() {}\n// c\nconst s = `x`;\n"),
             (Grammar::Prisma, "model User {\n  // c\n  name String\n}\n"),
             (Grammar::Sql, "SELECT a\n-- c\nFROM t WHERE b = 'x';\n"),

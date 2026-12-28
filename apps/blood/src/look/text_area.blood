@@ -1,0 +1,286 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub struct AreaLine { pub from: u64, pub to: u64 }
+
+pub const MESSAGE_PT: f32 = TEXT_UI
+
+/// Inter Regular's advances for the printable ASCII, in thousandths of an em. Lines break in
+/// `update`, where the host's text measurement is out of reach.
+priv const INTER_ADVANCE: [u16; 95] = [
+    281, 288, 466, 633, 642, 982, 644, 300, 365, 365, 501, 662, 288, 460, 288, 360, 631, 407, 610,
+    618, 646, 593, 620, 566, 619, 620, 288, 302, 662, 662, 662, 511, 966, 690, 654, 730, 722, 601,
+    590, 746, 743, 269, 571, 672, 565, 903, 753, 765, 639, 765, 644, 642, 646, 744, 690, 985, 682,
+    679, 629, 365, 360, 365, 471, 456, 323, 562, 612, 571, 612, 583, 370, 613, 591, 242, 242, 549,
+    242, 876, 591, 600, 612, 612, 376, 528, 327, 591, 562, 818, 546, 562, 552, 426, 333, 426, 662,
+]
+
+pub enum AreaMsg {
+    Typed(str)
+    Edited(ui.EditKey)
+    CaretLine { down: bool, extend: bool }
+    Pressed { line: u64, x: f32, clicks: u32 }
+    Dragged { line: u64, x: f32 }
+    Released
+    Composing(str)
+    Focused(bool)
+    Scrolled(f32)
+    /// ⌘↩, which means what the owner's button means.
+    Submit
+}
+
+/// What the owner of a field has to do after a message.
+pub enum AreaWant { Nothing, Changed, Copy(str), Cut(str), Paste, Submit }
+
+/// A multi-line plain-text field. The toolkit's own multi-line editor needs its scene to commit an
+/// edit, which the app runner does not hand out.
+pub struct TextArea {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// The selection's other end; equal to `caret` when nothing is selected.
+    pub anchor: u64 = 0
+    pub focused: bool = false
+    /// The pointer went down here and is still held.
+    pub dragging: bool = false
+    /// An unfinished IME composition, which is not part of `text` yet.
+    pub marked: str = ""
+    /// Wrapped lines; a line break belongs to neither side of it.
+    pub lines: Vec<AreaLine> = [AreaLine { from: 0, to: 0 }]
+    /// Points a line has before it wraps, and whole lines in view.
+    pub width: f32
+    pub rows: u64
+    pub top: u64 = 0
+    /// Wheel movement short of a whole line.
+    priv part: f32 = 0.0
+    /// Where across Up and Down aim for while they cross shorter lines.
+    priv goal: Option<f32> = .None
+}
+
+pub fn TextArea.new(width: f32, rows: u64) -> TextArea { TextArea { width, rows } }
+
+priv fn char_w(c: u32) -> f32 {
+    let em: f32 = if c >= 32 && c < 127 { INTER_ADVANCE[(c - 32).to_u64()].to_f32() / 1000.0 } else { 0.6 * std.text.char_width(std.text.Char(c)).to_f32() }
+    em * MESSAGE_PT
+}
+
+priv fn text_w(text: str, from: u64, to: u64) -> f32 {
+    let w: f32 = 0.0
+    let at = from
+    while at < to {
+        let c = std.text.decode_char(text, at)
+        w += char_w(c.c)
+        at += c.len
+    }
+    w
+}
+
+pub fn wrap_text(text: str, room: f32) -> Vec<AreaLine> {
+    let out: Vec<AreaLine> = []
+    let from: u64 = 0
+    let brk: u64 = 0
+    let width: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let next = at + c.len
+        if c.c == '\n' {
+            out.push(AreaLine { from, to: at })
+            from = next
+            brk = next
+            width = 0.0
+            at = next
+            continue
+        }
+        let w = char_w(c.c)
+        // A space may hang past the edge, so a line never starts with the one that ended a word.
+        if width + w > room && c.c != ' ' && at > from {
+            let cut = if brk > from { brk } else { at }
+            out.push(AreaLine { from, to: cut })
+            from = cut
+            brk = cut
+            width = text_w(text, cut, at)
+        }
+        width += w
+        if c.c == ' ' { brk = next }
+        at = next
+    }
+    out.push(AreaLine { from, to: text.len() })
+    out
+}
+
+/// Pasted text as this field keeps it: one kind of line break, tabs as spaces, nothing unprintable.
+priv fn clean_text(text: str) -> str {
+    let out = ""
+    for c in text.replace("\r\n", "\n").chars() {
+        if c == '\r' { out.push("\n") } else if c == '\t' { out.push("    ") } else if c == '\n' || (c >= 32 && c != 127) { out.push_scalar(c) }
+    }
+    out
+}
+
+pub fn TextArea.line_of(a: TextArea, at: u64) -> u64 {
+    let ix = a.lines.len() - 1
+    while ix > 0 && a.lines[ix].from > at { ix -= 1 }
+    ix
+}
+
+pub fn TextArea.x_of(a: TextArea, at: u64) -> f32 { text_w(a.text, a.lines[a.line_of(at)].from, at) }
+
+/// The byte offset nearest `x` points along a wrapped line, clamped to the text.
+pub fn TextArea.offset_at(a: TextArea, line: u64, x: f32) -> u64 {
+    let ix = std.num.min(line, a.lines.len() - 1)
+    let span = a.lines[ix]
+    let at = span.from
+    let seen: f32 = 0.0
+    while at < span.to {
+        let c = std.text.decode_char(a.text, at)
+        let w = char_w(c.c)
+        if seen + w / 2.0 > x { break }
+        seen += w
+        at += c.len
+    }
+    // The end of a line that wrapped is the start of the next one: stay on this one.
+    if at == span.to && ix + 1 < a.lines.len() && a.lines[ix + 1].from == span.to && at > span.from {
+        return ui.edit_step(a.text, 0, a.text.len(), at, false, .Grapheme)
+    }
+    at
+}
+
+pub fn TextArea.selection(a: TextArea) -> (u64, u64) { (std.num.min(a.caret, a.anchor), std.num.max(a.caret, a.anchor)) }
+
+pub fn TextArea.selected(a: TextArea) -> str {
+    let (from, to) = a.selection()
+    let cut: view str = a.text[from..to]
+    cut.to_owned()
+}
+
+priv fn TextArea.reveal(mut a: TextArea) {
+    let line = a.line_of(a.caret)
+    if line < a.top { a.top = line }
+    if line >= a.top + a.rows { a.top = line + 1 - a.rows }
+    a.top = std.num.min(a.top, a.lines.len().saturating_sub(a.rows))
+}
+
+/// Wraps again at another width.
+pub fn TextArea.widen(mut a: TextArea, width: f32) {
+    if width == a.width { return }
+    a.width = width
+    a.lines = wrap_text(a.text, width)
+    a.top = std.num.min(a.top, a.lines.len().saturating_sub(a.rows))
+}
+
+priv fn TextArea.replace(mut a: TextArea, from: u64, to: u64, with: str) {
+    let next = std.text.with_capacity(a.text.len() + with.len())
+    next.push(a.text[0..from])
+    next.push(with)
+    next.push(a.text[to..a.text.len()])
+    a.text = move next
+    a.lines = wrap_text(a.text, a.width)
+    a.move_to(from + with.len(), false)
+}
+
+pub fn TextArea.set(mut a: TextArea, text: str) {
+    let n = a.text.len()
+    a.replace(0, n, clean_text(text))
+}
+
+pub fn TextArea.insert(mut a: TextArea, text: str) {
+    let (from, to) = a.selection()
+    a.marked = ""
+    a.replace(from, to, clean_text(text))
+}
+
+pub fn TextArea.move_to(mut a: TextArea, at: u64, extend: bool) {
+    a.caret = at
+    if !extend { a.anchor = at }
+    a.goal = .None
+    a.reveal()
+}
+
+/// Where a step from the caret lands; `.Line` means the text between two line breaks.
+priv fn TextArea.step(a: TextArea, right: bool, unit: ui.CaretUnit) -> u64 {
+    if !(unit is .Line) { return ui.edit_step(a.text, 0, a.text.len(), a.caret, right, unit) }
+    let at = a.caret
+    if right {
+        while at < a.text.len() && a.text.byte(at) != '\n' { at += 1 }
+    } else {
+        while at > 0 && a.text.byte(at - 1) != '\n' { at -= 1 }
+    }
+    at
+}
+
+/// Applies a decoded chord that needs no clipboard.
+pub fn TextArea.edit(mut a: TextArea, key: ui.EditKey) {
+    let (from, to) = a.selection()
+    match key {
+        .Move { unit, right, extend } => {
+            if from != to && !extend && unit is .Grapheme { a.move_to(if right { to } else { from }, false); return }
+            let at = a.step(right, unit)
+            a.move_to(at, extend)
+        }
+        .Delete { unit, right } => {
+            if from != to { a.replace(from, to, ""); return }
+            let at = a.step(right, unit)
+            a.replace(std.num.min(at, from), std.num.max(at, from), "")
+        }
+        .SelectAll => { a.anchor = 0; a.caret = a.text.len(); a.goal = .None }
+        _ => ()
+    }
+}
+
+pub fn TextArea.move_line(mut a: TextArea, down: bool, extend: bool) {
+    let line = a.line_of(a.caret)
+    let x = a.goal ?? a.x_of(a.caret)
+    let at = if down {
+        if line + 1 < a.lines.len() { a.offset_at(line + 1, x) } else { a.text.len() }
+    } else if line > 0 { a.offset_at(line - 1, x) } else { 0 }
+    a.move_to(at, extend)
+    a.goal = .Some(x)
+}
+
+pub fn TextArea.press(mut a: TextArea, line: u64, x: f32, clicks: u32) {
+    let at = a.offset_at(line, x)
+    if clicks < 2 { a.move_to(at, false); return }
+    let whole: (u64, u64) = (0, a.text.len())
+    let (from, to) = if clicks == 2 { ui.edit_run(a.text, 0, a.text.len(), at) } else { whole }
+    a.anchor = from
+    a.caret = to
+    a.goal = .None
+}
+
+pub fn TextArea.scroll_by(mut a: TextArea, lines: i64) {
+    let most = a.lines.len().saturating_sub(a.rows).to_i64()
+    a.top = std.num.clamp(a.top.to_i64() + lines, 0, most).to_u64()
+}
+
+pub fn TextArea.update(mut a: TextArea, move msg: AreaMsg) -> AreaWant {
+    match move msg {
+        .Typed(text) => { a.insert(text); return .Changed }
+        .Edited(key) => return a.edited(key)
+        .CaretLine { down, extend } => a.move_line(down, extend)
+        .Pressed { line, x, clicks } => { a.press(line, x, clicks); a.dragging = clicks < 2 }
+        .Dragged { line, x } => { let at = a.offset_at(line, x); a.move_to(at, true) }
+        .Released => a.dragging = false
+        .Composing(text) => a.marked = move text
+        .Focused(on) => { a.focused = on; a.dragging = false; a.marked = "" }
+        .Scrolled(dy) => {
+            a.part += dy / AREA_LINE_H
+            let whole = a.part.trunc()
+            a.part -= whole
+            a.scroll_by(whole.to_i64())
+        }
+        .Submit => return .Submit
+    }
+    .Nothing
+}
+
+priv fn TextArea.edited(mut a: TextArea, key: ui.EditKey) -> AreaWant {
+    match key {
+        .Copy => { let text = a.selected(); if text.is_empty() { .Nothing } else { .Copy(move text) } }
+        .Cut => { let text = a.selected(); if text.is_empty() { return .Nothing }; a.insert(""); .Cut(move text) }
+        .Paste => .Paste
+        .Delete { .. } => { a.edit(key); .Changed }
+        _ => { a.edit(key); .Nothing }
+    }
+}
+
+pub fn TextArea.is_blank(a: TextArea) -> bool { a.text.trim_view().len() == 0 }

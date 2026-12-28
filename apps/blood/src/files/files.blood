@@ -1,0 +1,260 @@
+namespace forge
+
+pub enum FilesMsg {
+    Toggle(str)
+    Open(str)
+    /// A file of another checkout: goes there first.
+    OpenIn(Id, str)
+    /// The same, with the caret on a line counted from 1.
+    OpenAt { workspace: Id, path: str, line: Option<u64> }
+    /// The next (true) or previous editor of the checkout.
+    StepFile(bool)
+    /// Opens the file closed last in this checkout.
+    Reopen
+    Filter(str)
+    /// Opens a file at a match.
+    OpenHit(str, FindHit)
+    OpenFirst
+    RailWheel { dy: f32, height: f32 }
+    Focused(bool)
+    /// The keyboard goes to what the centre shows, which a reply has just put there.
+    TakeFocus
+    /// Input for the shown editor.
+    Input(EdInput)
+    /// What a chord of the window asks of the shown editor.
+    Chord(EdChord)
+    /// The modifiers held over the code area.
+    Held(ui.Mods)
+    /// What an input method is composing, "" when it is done.
+    Compose(str)
+    /// A press, a drag or a let-go over the code area, at a point of it.
+    Point { kind: EdPointer, x: f32, y: f32, mods: ui.Mods }
+    Wheel { dx: f32, dy: f32 }
+    /// Reads the clipboard into the shown editor.
+    AskPaste
+    Paste(str)
+    /// One point bigger (true) or smaller, or back to the first size.
+    Zoom(Option<bool>)
+    /// The disk's text replaces the draft of a refused save.
+    TakeDisk
+    /// The draft is written over the disk's text.
+    KeepMine
+    /// Shows or hides the disk's version against the draft.
+    Compare
+    CompareWheel(f32)
+    Find
+    FindFor(str)
+    FindFlip(FindFlag)
+    /// To the next (true) or previous match.
+    FindStep(bool)
+    FindClose
+    Close
+    /// Closes the checkout's other editors (false) or only those after the shown one (true).
+    CloseBeside(bool)
+    /// Closes editors without asking again.
+    CloseEditors(Vec<Id>)
+    /// Opens the menu of a path at a window point.
+    Menu(FileTarget, f32, f32)
+    /// Opens the shown editor's menu at a window point.
+    EditorMenu(f32, f32)
+    /// Shift+F10 in the filter: the menu of the row Enter would open, else the shown file's or the root's.
+    KeyMenu(f32, f32)
+    AskNew(FileTarget, bool)
+    AskDuplicate(FileTarget)
+    AskRename(FileTarget)
+    AskMove(FileTarget)
+    AskDelete(FileTarget)
+    /// Types a file's path into the terminal.
+    Reference(FileTarget)
+    /// Shows a path in Finder.
+    Reveal(str)
+    /// Shows a path in the Files tree, opening each folder above it.
+    RevealInFiles(str)
+    /// The shown editor's file in Changes, at its caret.
+    OpenDiff
+    /// The shown editor's file rendered.
+    Rendered
+    Refresh
+    CollapseAll
+    Search(SearchMsg)
+    /// In a preview.
+    Preview(PageMsg)
+}
+
+/// What the keyboard is owed once a reply has drawn the centre.
+@derive(Copy, Eq)
+pub enum FileFocus { None, Code, Find }
+
+pub struct Files {
+    /// The shown file, relative to `workspace`; "" for none.
+    pub path: str = ""
+    pub workspace: Id = Id {}
+    /// Files shown rendered. Text is edited in editor sessions, which the store lists.
+    pub buffers: Vec<FileBuffer> = []
+    pub ed: EdPane
+    pub tree: FileTree
+    /// What the rail lists: the tree, or what the filter found.
+    pub rows: Vec<TreeRow> = []
+    pub slide: Slide = Slide {}
+    pub rail_top: f32 = 0.0
+    /// The list's height as the last wheel event gave it; nothing is scrolled before one.
+    rail_h: f32 = 0.0
+    pub filter: str = ""
+    /// Folders left open in the checkouts that are not shown.
+    open_elsewhere: Map<Id, Set<str>>
+    pub marks: TreeMarks
+    pub icons: FileIcons = FileIcons {}
+    pub find: Find = Find {}
+    pub preview: Preview
+    pub search: FileSearch = FileSearch {}
+    /// What the open menu of the rail is about.
+    pub target: Option<FileTarget> = .None
+    /// A `RenamePath` whose answer was lost with its connection.
+    unsure: Option<Req> = .None
+    watched: Vec<str> = []
+    watched_in: Id = Id {}
+    pub watch_cut: bool = false
+    pub focused: bool = false
+    pub owes: FileFocus = .None
+    pub type_size: CodeType = CodeType {}
+    wheel_x: f32 = 0.0
+}
+
+pub fn Files.new() -> Files { Files { ed: EdPane.new(), tree: FileTree.new(Id.none()), open_elsewhere: Map.new(), marks: TreeMarks.of([]), preview: Preview.new() } }
+
+pub fn Files.buffer_ix(f: Files, workspace: Id, path: str) -> Option<u64> {
+    for i in 0..f.buffers.len() {
+        if f.buffers[i].workspace == workspace && f.buffers[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// The preview the centre shows; none while it shows an editor.
+pub fn Files.shown_ix(f: Files) -> Option<u64> {
+    if f.path.len() == 0 || !f.ed.session.is_none() { .None } else { f.buffer_ix(f.workspace, f.path) }
+}
+
+/// Editors whose draft is not on disk, in every checkout. One that has not said counts.
+pub fn App.unsaved_files(s: App) -> u64 {
+    let n: u64 = 0
+    for x in s.store.sessions { if x.kind == .Editor && x.live() && (if x.editor is .Some(e) { e.dirty } else { true }) { n += 1 } }
+    n
+}
+
+/// Whether the keyboard is owed to the centre's file now.
+pub fn App.files_owe_focus(s: App) -> bool { s.files.owes != .None && s.center == .File && s.dialog == .None }
+
+pub fn App.files_update(mut s: App, move msg: FilesMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Toggle(path) => {
+            if !s.files.tree.open.remove(path) {
+                let _ = s.files.tree.open.insert(path.clone())
+                s.list_folder(path)
+            }
+            s.slide_rows()
+            s.watch_shown()
+        }
+        .Open(path) => { let here = s.workspace; s.open_file(here, path, .None, mut c) }
+        .OpenIn(id, path) => s.open_file(id, path, .None, mut c)
+        .OpenAt { workspace, path, line } => s.open_file(workspace, path, line, mut c)
+        .OpenHit(path, hit) => { let here = s.workspace; s.open_file(here, path, .Some(hit.line + 1), mut c) }
+        .StepFile(forward) => if s.step_file(forward) { c.focus(code_node()) }
+        .Reopen => if s.reopen_file() { c.focus(code_node()) }
+        .Search(m) => s.search_update(move m, mut c)
+        .Filter(text) => {
+            s.files.filter = move text
+            s.files.rail_top = 0.0
+            s.list_rows()
+        }
+        .OpenFirst => {
+            if s.files.rows.find_index({ r => r.kind == .File }) is .Some(i) {
+                let first = s.files.rows[i].path.clone()
+                let here = s.workspace
+                s.open_file(here, first, .None, mut c)
+            }
+        }
+        .RailWheel { dy, height } => {
+            s.files.rail_h = height
+            s.scroll_rail(dy)
+        }
+        .Focused(on) => {
+            s.files.focused = on
+            if !on { s.files.ed.composing = ""; s.files.ed.held = ui.Mods {}; s.files.ed.dragging = false }
+        }
+        .TakeFocus => {
+            let owed = std.mem.replace(mut s.files.owes, .None)
+            c.focus(if owed == .Find { find_field() } else { code_node() })
+        }
+        .Input(x) => { s.files.ed.composing = ""; s.ed_input(move x) }
+        .Chord(k) => s.editor_chord(k)
+        .Held(m) => s.files.ed.held = m
+        .Compose(text) => s.files.ed.composing = move text
+        .Point { kind, x, y, mods } => s.ed_point(kind, x, y, mods)
+        .Wheel { dx, dy } => s.scroll_editor(dx, dy)
+        .AskPaste => s.ask_for(.Paste(.Editor))
+        .Paste(text) => s.editor_paste(text)
+        .Zoom(up) => s.zoom_editor(up)
+        .TakeDisk => s.take_disk()
+        .KeepMine => s.keep_mine()
+        .Compare => s.toggle_compare()
+        .CompareWheel(dy) => s.scroll_conflict(dy)
+        .Find => {
+            if s.shown_editor() is .Some(_) { s.ed_input(.Key { key: .Char('f'), mods: ED_CONTROL }); return }
+            let .Some(ix) = s.files.shown_ix() else { return }
+            s.find_start(ix)
+            c.focus(find_field())
+        }
+        .FindFor(text) => {
+            if s.shown_editor() is .Some(_) { s.files.ed.find_text = move text; s.ed_find_set(.None); return }
+            s.files.find.pattern = move text
+            if s.files.shown_ix() is .Some(ix) { s.find_changed(ix) }
+        }
+        .FindFlip(flag) => {
+            if s.shown_editor() is .Some(_) { s.ed_find_set(.Some(flag)); return }
+            match flag {
+                .Case => s.files.find.case = !s.files.find.case
+                .Word => s.files.find.word = !s.files.find.word
+                .Regex => s.files.find.regex = !s.files.find.regex
+            }
+            if s.files.shown_ix() is .Some(ix) { s.find_changed(ix) }
+        }
+        .FindStep(down) => {
+            if s.editor_state() is .Some(st) {
+                if st.find is .Some(_) { s.ed_find(if down { .Next } else { .Previous }) } else { s.editor_chord(if down { .FindNext } else { .FindPrevious }) }
+                return
+            }
+            if s.files.shown_ix() is .Some(ix) { s.find_go(ix, down) }
+        }
+        .FindClose => {
+            if s.shown_editor() is .Some(_) { s.ed_find(.Close) } else { s.files.find.open = false }
+            c.focus(code_node())
+        }
+        .Close => s.close_file(mut c)
+        .CloseBeside(after) => s.close_files_beside(after, mut c)
+        .CloseEditors(ids) => s.end_editors(ids)
+        .KeyMenu(x, y) => { let target = s.keyed_file_target(); s.files_update(.Menu(move target, x, y), mut c) }
+        .Menu(target, x, y) => {
+            let of: MenuOf = .FilePath
+            s.files.target = .Some(move target)
+            s.menu = .Some(Menu { of, x, y })
+        }
+        .EditorMenu(x, y) => if s.shown_editor() is .Some(_) { s.menu = .Some(Menu { of: .Editor, x, y }) }
+        .AskNew(at, directory) => s.ask_new_path(at, directory, mut c)
+        .AskDuplicate(at) => s.ask_duplicate(at, mut c)
+        .AskRename(at) => s.ask_rename_path(at, mut c)
+        .AskMove(at) => s.ask_move_path(at, mut c)
+        .AskDelete(at) => s.ask_delete_path(at, mut c)
+        .Reference(at) => s.insert_reference(at, mut c)
+        .Reveal(path) => s.ask_for(.Reveal(move path))
+        .RevealInFiles(path) => s.reveal_in_files(path, mut c)
+        .OpenDiff => if s.editor_state() is .Some(st) { s.show_change_at(st.path, st.line) }
+        .Rendered => if s.editor_state() is .Some(st) { s.open_preview(st.path); c.focus(code_node()) }
+        .Refresh => { s.list_shown_folders(); s.git_wanted() }
+        .CollapseAll => { s.files.tree.open.clear(); s.slide_rows(); s.watch_shown() }
+        .Preview(m) => {
+            let .Some(ix) = s.files.shown_ix() else { return }
+            s.page_update(ix, m)
+            s.find_again()
+        }
+    }
+}

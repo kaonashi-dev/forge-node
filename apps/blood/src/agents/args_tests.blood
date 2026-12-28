@@ -1,0 +1,22 @@
+namespace forge
+
+test "arguments split as a shell quotes them" {
+    assert split_args("") is .Ok(none) && none.is_empty()
+    assert split_args("  --model opus\n--fast\t") is .Ok(a) && a == ["--model", "opus", "--fast"]
+    assert split_args("--say \"be terse\" 'a \"b\"' c\\ d") is .Ok(b) && b == ["--say", "be terse", "a \"b\"", "c d"]
+    assert split_args("a\"b c\"d \"\"") is .Ok(c) && c == ["ab cd", ""]
+    assert split_args("'a\\b'") is .Ok(d) && d == ["a\\b"]
+}
+
+test "an argument line that ends too early says why" {
+    assert split_args("--say \"be terse") is .Err(open) && open.contains("\"")
+    assert split_args("a\\") is .Err(slash) && slash.contains("backslash")
+}
+
+test "written arguments read back as they were, one flag to a line" {
+    assert join_args(["--model", "opus", "--fast"]) == "--model opus\n--fast"
+    let lists: Vec<Vec<str>> = [["--say", "be terse", "--x"], ["", "a\"b", "c\\d", "it's"], ["é ñ", "a\nb"]]
+    for args in lists {
+        assert split_args(join_args(args)) is .Ok(back) && back == args
+    }
+}

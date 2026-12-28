@@ -1,0 +1,39 @@
+namespace forge
+
+test "a frame larger than the socket takes is owed until the daemon has read all of it" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let root = std.os.temp_dir("/tmp", "forge_conn")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path = std.path.join(root, "s")
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let c = Conn.new()
+        defer { c.close() }
+        c.dial(path)?
+        let far = std.sys.Unix.accept(listener)?
+        defer { std.sys.Net.close(move far) ?? () }
+        c.queue(Vec.filled<u8>(100_000, 7))
+        assert c.flush() && c.owes()
+        let got = std.bytes.Bytes.new()
+        while got.len() < 100_004 {
+            let _ = std.sys.Net.recv_upto(far, mut got, 65_536)?
+            assert c.flush()
+        }
+        assert !c.owes() && got.len() == 100_004
+    }
+}
+
+test "the socket is FORGE_SOCKET, else under TMPDIR, else under /tmp for the user" {
+    assert resolve_socket(SocketQuery { forge_socket: "/x/d.sock", tmpdir: "/var/t", uid: 501 }) == "/x/d.sock"
+    assert resolve_socket(SocketQuery { tmpdir: "/var/folders/ab/T/", uid: 501 }) == "/var/folders/ab/T/forge/daemon.sock"
+    assert resolve_socket(SocketQuery { uid: 501 }) == "/tmp/forge-501/daemon.sock"
+}
+
+test "a TMPDIR too long for a socket address falls back to /tmp" {
+    let long = "/var/${"t".repeat(80)}"
+    assert resolve_socket(SocketQuery { tmpdir: long, uid: 7 }) == "/tmp/forge-7/daemon.sock"
+    let edge = "/${"t".repeat(80)}"
+    let joined = std.path.join(edge, "forge/daemon.sock")
+    assert joined.len() == 99
+    assert resolve_socket(SocketQuery { tmpdir: move edge, uid: 7 }) == joined
+}

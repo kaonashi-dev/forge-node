@@ -1,0 +1,111 @@
+namespace forge
+
+const LINK_SHAPE: str = "Paste a link like https://github.com/owner/repo/pull/123"
+pub const LINK_HINT: str = "https://github.com/owner/repo/pull/123"
+const MAX_NUMBER: u64 = 4294967295
+
+/// Names one pull request on one host.
+@derive(Eq)
+pub struct PullRef { pub host: str, pub repository: str, pub number: u64 }
+
+pub fn PullRequest.link(p: PullRequest) -> PullRef { PullRef { host: p.host.clone(), repository: p.repository.clone(), number: p.number } }
+
+pub fn PullRef.name(r: PullRef) -> str { "${r.repository}#${r.number}" }
+
+/// Hosts and repositories do not tell capitals apart.
+pub fn PullRef.is(r: PullRef, x: PullRef) -> bool {
+    r.number == x.number && std.text.lower(r.host) == std.text.lower(x.host) && std.text.lower(r.repository) == std.text.lower(x.repository)
+}
+
+pub fn decode_pull_ref(d: msgpack.Doc, n: msgpack.Node) -> PullRef {
+    PullRef { host: get_str(d, n, "host"), repository: get_str(d, n, "repository"), number: get_u64(d, n, "number") }
+}
+
+/// The pull request a link leads to, or what is wrong with it.
+pub fn parse_pull_link(raw: str) -> Result<PullRef, str> {
+    let text = raw.trim()
+    if text.is_empty() { return .Err(LINK_SHAPE) }
+    if !text.starts_with("https://") { return .Err("$LINK_SHAPE; the link must start with https://") }
+    let end = "https://".len()
+    while end < text.len() && text.byte(end) != '?' && text.byte(end) != '#' { end += 1 }
+    let path = text["https://".len()..end].clone()
+    let parts = path.split("/")
+    let shaped = parts.len() >= 4 && !parts[0].is_empty() && !parts[0].contains("@") && !parts[0].contains(":") && !parts[1].is_empty() && !parts[2].is_empty() && parts[3] == "pull"
+    if !shaped { return .Err(LINK_SHAPE) }
+    let number = if parts.len() > 4 { (try parts[4].parse_u64()).ok() ?? 0 } else { 0 }
+    if number == 0 || number > MAX_NUMBER { return .Err("$LINK_SHAPE; the number after /pull/ is missing") }
+    for i in 5..parts.len() {
+        let tab = i == 5 && (parts[i] == "files" || parts[i] == "commits" || parts[i] == "checks")
+        if !tab && !parts[i].is_empty() { return .Err(LINK_SHAPE) }
+    }
+    .Ok(PullRef { host: std.text.lower(parts[0]), repository: "${parts[1]}/${parts[2]}", number })
+}
+
+pub fn App.pull_at(s: App, at: PullRef) -> Option<u64> { s.store.pulls.find_index({ p => at.is(p.link()) }) }
+
+/// Shows the linked pull request, reading it first when no listing has it.
+pub fn App.submit_link(mut s: App, raw: str, mut c: ui.Cmds<Msg>) {
+    match move parse_pull_link(raw) {
+        .Err(why) => s.ask.error = move why
+        .Ok(at) => match s.pull_at(at) {
+            .Some(ix) => s.land_link(ix, mut c)
+            .None => s.submit_request(.FetchPull { pull: move at })
+        }
+    }
+}
+
+/// `PullRequestFetched`, which follows the listing that has the pull request in it.
+pub fn App.pull_fetched(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let at = decode_pull_ref(d, body)
+    let mine = match s.ask.waiting { .Some(.FetchPull { pull }) => pull.is(at), _ => false }
+    if !mine { return }
+    s.ask.waiting = .None
+    let why = get_str(d, body, "error")
+    if !why.is_empty() { s.ask.error = move why; return }
+    let .Some(ix) = s.pull_at(at) else { s.ask.error = "GitHub answered, but the pull request did not arrive. Try again."; return }
+    let c = ui.Cmds.new<Msg>()
+    s.land_link(ix, mut c)
+}
+
+/// The listed pull request a link named: its page, or its review set up in the checkout it runs in.
+priv fn App.land_link(mut s: App, ix: u64, mut c: ui.Cmds<Msg>) {
+    if s.dialog != .ReviewLink { update(mut s, .Dialog(.None), mut c); s.work_update(.OpenPull(ix), mut c); return }
+    let p = s.store.pulls[ix]
+    let .Some(workspace) = s.review_workspace(p.project) else { s.ask.error = "No checkout of ${p.repository} is open here."; return }
+    let pin = PinnedPull { workspace, number: p.number, title: p.title.clone(), base: p.base.clone() }
+    update(mut s, .Dialog(.None), mut c)
+    s.open_pull_review(move pin)
+}
+
+pub fn App.draw_pull_link(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let review = s.dialog_shown() == .ReviewLink
+    s.modal(mut v, if review { "Review a pull request" } else { "Open a pull request" }, PROMPT_W, false) { mut v =>
+        modal_body(mut v, SPACE_4) { mut v =>
+            v.text("l", "Pull request link", v.style(type_style(TEXT_SMALL, FACE, t.muted)))
+            v.row("first", ui.Box {}) { mut v =>
+                entry(mut v, "input", LINK_HINT, s.ask.text, t) { move text => .Ask(.Text(move text)) }
+                wrap_back(mut v)
+            }
+            if s.ask.error.is_empty() {
+                let note = if s.ask.waiting is .Some(.FetchPull { pull }) { "Reading ${pull.name()} from ${pull.host}…" }
+                    else if review { "Opens Forge Review for it, where you choose what to ask for, the tier and the agent before it starts." }
+                    else { "Shows any open pull request GitHub lets you see, from any repository." }
+                v.text_box("note", note, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, if review { "Review" } else { "Open" }, "Opening…", .Contrast, !s.ask.text.trim().is_empty())
+        }
+    }
+}
+
+/// A link typed elsewhere, submitted in its dialog so a refusal or a wait shows there.
+pub fn App.open_pull_link(mut s: App, kind: DialogKind, link: str, mut c: ui.Cmds<Msg>) {
+    update(mut s, .Dialog(kind), mut c)
+    s.ask.text = link.clone()
+    s.submit_link(link, mut c)
+}

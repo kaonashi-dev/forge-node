@@ -1,0 +1,267 @@
+namespace forge
+
+pub const FILE_ROW: f32 = 24.0
+pub const TREE_PAD: f32 = 12.0
+const TREE_LEVEL_W: f32 = 14.0
+const TREE_EDGE: f32 = SPACE_3
+/// Where a guide stands in the chevron's lane.
+const TREE_GUIDE_X: f32 = 7.5
+
+pub fn App.draw_files_rail(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    if s.workspace.is_none() {
+        empty_note(mut v, "none", "No checkout in this window.", "", t)
+        return
+    }
+    s.draw_files_filter(mut v)
+    v.spacer("gap", .Fill, .Fixed(SPACE_2))
+    if s.files.watch_cut {
+        let st = v.style(type_style(TEXT_XSMALL, FACE, t.subtle))
+        v.text_box("cut", "Live updates cover at most $TREE_WATCH_MAX folders. Refresh to update the others.", .Fixed(s.rail_w()), .Hug, st)
+        v.spacer("cut-gap", .Fill, .Fixed(SPACE_2))
+    }
+    let left = turn_left(mut v, "slide", s.files.slide.turns)
+    let count = s.files.rows.len()
+    let first = std.num.min((s.files.rail_top / s.prefs.chrome.file_row_h).to_u64(), count)
+    // The window's height bounds the rail's, which only the wheel event reports exactly.
+    let end = std.num.min(first + (s.win_h / s.prefs.chrome.file_row_h).to_u64() + 2, count)
+    let x = s.files.slide
+    let sliding = left > 0.0 && first <= x.at && x.at < end + x.was_n && x.at + x.now_n <= count
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * s.prefs.chrome.file_row_h - s.files.rail_top, sticky: .None, count }
+    v.list("rows", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+        if !sliding { for i in first..end { s.tree_row(mut v, i, s.files.rows[i], 0.0) }; return }
+        for i in first..x.at { s.tree_row(mut v, i, s.files.rows[i], if i + 1 == x.at { left } else { 0.0 }) }
+        let tall = x.now_n.to_f32() + (x.was_n.to_f32() - x.now_n.to_f32()) * left
+        let faint: f32 = if x.now_n == 0 { left } else if x.was_n == 0 { 1.0 - left } else { 1.0 }
+        v.col("slide", ui.Box { w: .Fill, h: .Fixed(tall * s.prefs.chrome.file_row_h), style: v.style(ui.Style { clip_children: true, opacity: faint }) }) { mut v =>
+            if x.now_n == 0 { for i in 0..x.was.len() { s.tree_row(mut v, i, x.was[i], 0.0) } }
+            else { for i in x.at..std.num.min(x.at + x.now_n, end) { s.tree_row(mut v, i, s.files.rows[i], 0.0) } }
+        }
+        let rest = x.at + x.now_n
+        for i in rest..std.num.min(rest + (end - first), count) { s.tree_row(mut v, i, s.files.rows[i], 0.0) }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => s.sidebar_wheel(e, .Some(.Files(.RailWheel { dy: if precise { dy } else { dy * s.prefs.chrome.file_row_h * 3.0 }, height: e.rect.h })))
+            .Down { button, .. } => {
+                if button != .Right { return .Pass }
+                .Send(.Files(.Menu(FileTarget { workspace: s.workspace, path: "", dir: true }, e.rect.x + e.x, e.rect.y + e.y)))
+            }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn App.draw_files_filter(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let box = v.style(ui.Style { bg: .Some(t.bg), radius: RADIUS_MD, border_w: 1.0, border: .Some(t.border) })
+    v.row("find", ui.Box { w: .Fixed(s.rail_w()), h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: SPACE_4, right: 0.0, top: 0.0, bottom: 0.0 }, style: box }) { mut v =>
+        thin_mark(mut v, "i", .Search, t.muted)
+        let ink = if s.files.filter.len() == 0 { t.subtle } else { t.text }
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ink), caret_ink: .Some(t.text), font: ui.Font.sized(TEXT_UI, FACE), pad: ui.Insets.xy(SPACE_3, 0.0) })
+        v.field("q", "Filter files…", s.files.filter, ui.FieldSpec { h: .Fixed(CONTROL), style: st }, { move text => .Files(.Filter(move text)) })
+        v.on_key(.Enter, ui.Mods {}, .Files(.OpenFirst))
+        v.on_key(.Escape, ui.Mods {}, .Files(.Filter("")))
+        // macOS keyboards have no Menu key, and the toolkit names none.
+        v.on_input { move e =>
+            match e.kind {
+                .Key { key, .. } => if key == (ui.KeyIn.F { n: 10 }) && e.mods == (ui.Mods { shift: true }) { .Send(.Files(.KeyMenu(e.rect.x, e.rect.y + e.rect.h + SPACE_2))) } else { .Pass }
+                _ => .Pass
+            }
+        }
+        thin_button(mut v, "x", .Close, CONTROL, t, .Files(.Filter("")))
+    }
+}
+
+/// The letter of a changed file, and the colour of its name.
+priv fn file_mark_look(mark: DiffStatus, t: Theme) -> (str, ui.Color) {
+    match mark {
+        .Added => ("A", t.git_added)
+        .Modified => ("M", t.git_modified)
+        .Deleted => ("D", t.git_deleted)
+        .Conflicted => ("C", t.git_conflict)
+    }
+}
+
+/// What a row says at its end, and the colour of its name.
+priv fn App.row_badge(s: App, r: TreeRow) -> (str, ui.Color) {
+    let t: view Theme = s.theme
+    match r.kind {
+        .Folder => if s.files.marks.folders.lookup(r.path) is .Some(n) { ("$n", t.git_modified) } else { ("", t.text) }
+        .File => if s.files.marks.files.lookup(r.path) is .Some(m) { file_mark_look(m, t) } else { ("", t.text) }
+        _ => ("", t.text)
+    }
+}
+
+/// `turning` is how much of its turn a folder's mark has left after it opened or shut.
+priv fn App.tree_row(s: App, mut v: ui.View<Msg>, ix: u64, r: TreeRow, turning: f32) {
+    let t: view Theme = s.theme
+    let pad = ui.Insets { left: TREE_EDGE, right: TREE_EDGE, top: 0.0, bottom: 0.0 }
+    if r.kind == .Heading || r.kind == .Hint || r.kind == .Error {
+        let indent = if r.kind == .Heading { 0.0 } else { r.depth.to_f32() * TREE_LEVEL_W + 20.0 }
+        let ink = if r.kind == .Error { t.danger.text } else if r.kind == .Heading { t.subtle } else { t.muted }
+        let font = if r.kind == .Heading { ui.Font.sized(TEXT_SMALL, FACE_MEDIUM) } else { ui.Font.sized(TEXT_UI, FACE) }
+        v.row_at("r", ix, ui.Box { h: .Fixed(s.prefs.chrome.file_row_h), align: .Center, pad: ui.Insets { left: TREE_EDGE + indent, ..pad } }) { mut v =>
+            v.text("t", elide(mut v, r.label, font, s.rail_w() - TREE_EDGE * 2.0 - indent), v.style(ui.Style { font, color: .Some(ink) }))
+        }
+        return
+    }
+    let on = s.center == .File && r.kind == .File && r.path == s.files.path
+    let picked = t.sidebar.over_srgb(t.accent.text, if t.dark { 0.24 } else { 0.20 })
+    let st = v.style(ui.Style { radius: RADIUS_SM, bg: if on { .Some(picked) } else { .None }, hover_bg: .Some(if on { picked } else { t.hover }) })
+    let (badge, ink) = s.row_badge(r)
+    v.row_at("r", ix, ui.Box { w: .Fixed(s.rail_w()), h: .Fixed(s.prefs.chrome.file_row_h), align: .Center, pad, style: st }) { mut v =>
+        for level in 0..r.depth {
+            v.row_at("g", level, ui.Box { w: .Fixed(TREE_LEVEL_W), h: .Fixed(s.prefs.chrome.file_row_h), pad: ui.Insets { left: TREE_GUIDE_X, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("l", ui.Box { w: .Fixed(1.0), h: .Fixed(s.prefs.chrome.file_row_h), style: v.style(ui.Style { bg: .Some(t.border) }) })
+            }
+        }
+        if r.kind == .Folder { thin_chevron(mut v, "c", if r.open { 1.0 - turning } else { turning }, t.muted) } else { v.spacer("c", .Fixed(ICON_BUTTON), .Fixed(1.0)) }
+        v.spacer("c-gap", .Fixed(SPACE_2), .Fixed(1.0))
+        s.row_icon(mut v, r)
+        v.spacer("i-gap", .Fixed(SPACE_2), .Fixed(1.0))
+        let small = ui.Font.sized(TEXT_XSMALL, FACE_MEDIUM)
+        let tail = if badge.len() > 0 { v.measure_text(badge, small) + SPACE_2 } else if r.kind == .Unsaved { DOT + SPACE_2 } else { 0.0 }
+        let room = std.f32.max(s.rail_w() - TREE_EDGE * 2.0 - r.depth.to_f32() * TREE_LEVEL_W - (ICON_BUTTON + SPACE_2) * 2.0 - tail, 24.0)
+        s.row_label(mut v, r, ink, room)
+        v.space()
+        if r.kind == .Unsaved { dot(mut v, "d", t.git_modified) } else if badge.len() > 0 { v.text("b", badge, v.style(ui.Style { font: small, color: .Some(t.muted) })) }
+    }
+    v.on_click(match r.kind {
+        .Folder => .Files(.Toggle(r.path.clone()))
+        .Unsaved => .Files(.OpenIn(r.workspace, r.path.clone()))
+        _ => .Files(.Open(r.path.clone()))
+    })
+    v.on_input { move e => match e.kind {
+        .Down { button, .. } => {
+            if button != .Right { return .Pass }
+            let workspace = if r.kind == .Unsaved { r.workspace } else { s.workspace }
+            .Send(.Files(.Menu(FileTarget { workspace, path: r.path.clone(), dir: r.kind == .Folder }, e.rect.x + e.x, e.rect.y + e.y)))
+        }
+        _ => .Pass
+    } }
+}
+
+priv fn App.row_icon(s: App, mut v: ui.View<Msg>, r: TreeRow) {
+    if r.kind == .Folder { glyph(mut v, "i", if r.open { .FolderOpen } else { .Files }, ICON_BUTTON, s.theme.muted); return }
+    s.file_icon(mut v, r.mark, FILE_ICON)
+}
+
+pub fn App.file_icon(s: App, mut v: ui.View<Msg>, mark: u64, size: f32) {
+    let image = s.files.icons.of(mark, s.theme.dark)
+    if image.is_none() { glyph(mut v, "i", .File, size, s.theme.muted) } else { v.image("i", ui.Size { w: size, h: size }, image) }
+}
+
+/// The row's name, the part the filter matched on a wash, and for an unsaved file of another
+/// checkout which one.
+priv fn App.row_label(s: App, mut v: ui.View<Msg>, r: TreeRow, ink: ui.Color, room: f32) {
+    let t: view Theme = s.theme
+    let font = ui.Font.sized(TEXT_UI, FACE)
+    let label = if r.kind == .Unsaved && r.workspace != s.workspace && s.store.workspace_ix(r.workspace) is .Some(ix) {
+        "${r.label} · ${s.store.workspaces[ix].label()}"
+    } else { r.label.clone() }
+    let shown = elide(mut v, label, font, room)
+    let word = std.text.ascii_lower_str(filter_word(s.files.filter.trim()))
+    let hit = if word.len() == 0 { Option<u64>.None } else { (try std.text.ascii_lower_str(shown).find(word)).ok() }
+    let plain = v.style(ui.Style { font, color: .Some(ink) })
+    let .Some(at) = hit else { v.text("t", shown, plain); return }
+    let strong = v.style(ui.Style { font: ui.Font.sized(TEXT_UI, FACE_SEMIBOLD), color: .Some(ink), bg: .Some(t.sidebar.over_srgb(t.accent.text, 0.22)), radius: 2.0 })
+    if at > 0 { v.text("t", shown[0..at], plain) }
+    v.text("hit", shown[at..at + word.len()], strong)
+    if at + word.len() < shown.len() { v.text("rest", shown[at + word.len()..shown.len()], plain) }
+}
+
+// ---- What it lists
+
+/// Lists the rail again after anything it shows changed.
+pub fn App.list_rows(mut s: App) {
+    s.files.rows = if s.files.filter.trim().len() > 0 { s.found_rows() } else { s.tree_rows() }
+    s.scroll_rail(0.0)
+}
+
+/// Lists the rail again after a folder opened, shut or was read, and slides the rows under it.
+pub fn App.slide_rows(mut s: App) {
+    let old = std.mem.replace(mut s.files.rows, [])
+    s.list_rows()
+    if s.files.filter.trim().len() == 0 { s.files.slide.between(move old, s.files.rows) }
+}
+
+pub fn App.scroll_rail(mut s: App, dy: f32) {
+    let most = std.f32.max(0.0, s.files.rows.len().to_f32() * s.prefs.chrome.file_row_h + TREE_PAD - s.files.rail_h)
+    s.files.rail_top = std.f32.min(std.f32.max(s.files.rail_top + dy, 0.0), most)
+}
+
+/// The editors with unsaved changes that are not on screen, which nothing else lists, then the tree.
+priv fn App.tree_rows(s: App) -> Vec<TreeRow> {
+    let rows: Vec<TreeRow> = []
+    for x in s.store.sessions {
+        if x.kind != .Editor || !x.live() || (x.id == s.files.ed.session && s.center == .File) { continue }
+        let .Some(e) = x.editor else { continue }
+        if !e.dirty { continue }
+        if rows.len() == 0 { rows.push(TreeRow { kind: .Heading, label: "Unsaved" }) }
+        let label = base_name(e.path)
+        rows.push(TreeRow { kind: .Unsaved, path: e.path.clone(), mark: file_mark(label), label, workspace: x.workspace })
+    }
+    if rows.len() > 0 { rows.push(TreeRow { kind: .Heading, label: "Files" }) }
+    rows.append_move(move s.files.tree.rows())
+    rows
+}
+
+priv fn App.found_rows(s: App) -> Vec<TreeRow> {
+    let rows = s.files.tree.matching(s.files.filter.trim())
+    if rows.len() == 0 { rows.push(TreeRow { kind: .Hint, label: "No open folder holds a match" }) }
+    rows
+}
+
+// ---- Showing one path
+
+/// Shows a path in the Files tree, opening each folder above it as its listing arrives.
+pub fn App.reveal_in_files(mut s: App, path: str, mut c: ui.Cmds<Msg>) {
+    if s.rail != .Files || !s.sidebar { update(mut s, .Show(.Files), mut c) }
+    s.files.ed.reveal = path.clone()
+    s.advance_reveal()
+}
+
+/// One step of a reveal: every listed folder above the path opens, which asks for the next listing,
+/// until the path itself is in the tree.
+pub fn App.advance_reveal(mut s: App) {
+    if s.files.ed.reveal.is_empty() { return }
+    if s.rail != .Files { s.files.ed.reveal = ""; return }
+    let path = s.files.ed.reveal.clone()
+    if s.reveal_step(path) { s.files.ed.reveal = "" }
+}
+
+/// Opens the tree down to the shown editor's file and scrolls to it, once per file.
+pub fn App.reveal_followed(mut s: App) {
+    if s.files.ed.followed || s.rail != .Files || s.files.ed.follow.is_empty() || s.files.tree.workspace != s.files.workspace { return }
+    let path = s.files.ed.follow.clone()
+    if s.reveal_step(path) { s.files.ed.followed = true }
+}
+
+/// Opens each listed folder above `path`, and answers whether its row is there, scrolled to.
+priv fn App.reveal_step(mut s: App, path: str) -> bool {
+    let opened = false
+    for at in 0..path.len() {
+        if path.byte(at) != '/' { continue }
+        let dir: view str = path[0..at]
+        let folder = dir.to_owned()
+        if s.files.tree.holds(folder) != .Some(true) { break }
+        if s.files.tree.open.contains(folder) { continue }
+        let _ = s.files.tree.open.insert(folder.clone())
+        s.list_folder(folder)
+        opened = true
+    }
+    if opened { s.slide_rows(); s.watch_shown() }
+    let .Some(i) = s.files.rows.find_index({ r => r.kind == .File && r.path == path }) else { return false }
+    s.rail_show_row(i)
+    true
+}
+
+/// Scrolls the rail just enough to show a row.
+priv fn App.rail_show_row(mut s: App, i: u64) {
+    let h = s.prefs.chrome.file_row_h
+    let room = if s.files.rail_h > 0.0 { s.files.rail_h } else { s.win_h - TITLE_H - CONTROL * 3.0 }
+    let y = i.to_f32() * h
+    if y < s.files.rail_top { s.files.rail_top = y } else if y + h > s.files.rail_top + room { s.files.rail_top = y + h - room }
+    s.scroll_rail(0.0)
+}

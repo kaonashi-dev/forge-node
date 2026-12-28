@@ -1,0 +1,227 @@
+namespace forge
+
+pub const FINDING_ROW_H: f32 = 44.0
+pub const FINDING_HEAD_H: f32 = 30.0
+const GONE_ROW_H: f32 = 22.0
+/// The daemon keeps no more of a reason than this.
+pub const DISMISSAL_MOST: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum FindingFilter { Open, Dismissed }
+
+/// A line of the findings list. `ix` is a place in the report's `findings`.
+@derive(Eq, Show)
+pub enum FindingRow {
+    Head { title: str, count: u64, severity: Option<Severity> }
+    Finding { ix: u64, place: str, title: str }
+    Resolved(u64)
+    /// The title of one that is resolved.
+    Gone(str)
+}
+
+pub enum FindingMsg {
+    Choose(u64)
+    Step(bool)
+    Filter(FindingFilter)
+    OnlyFresh
+    ByFile
+    ShowResolved
+    Wheel { dy: f32, tall: f32 }
+    /// Opens the chosen finding's code.
+    Open
+    Decide(Decision)
+    /// Asks why the chosen finding is a false positive, or takes that back.
+    Explain
+    /// Marks it a false positive at once, or takes that back.
+    Dismiss
+    Dismissed { run: Id, finding: u64, reason: str }
+    React(Reaction)
+    CopyNote
+    /// Shows the chosen finding's line in the reviewed diff.
+    InDiff
+}
+
+/// The shown report as the list has it, read again when the report, the filter or a decision changes.
+pub struct FindingList {
+    pub rows: Vec<FindingRow> = []
+    pub tops: Vec<f32> = [0.0]
+    pub strip: Strip = Strip {}
+    /// The findings listed, in their order on screen, by id.
+    pub order: Vec<u64> = []
+    /// The finding beside the list, by id; one no longer listed gives way to the first.
+    pub chosen: Option<u64> = .None
+    pub filter: FindingFilter = .Open
+    pub only_fresh: bool = false
+    pub by_file: bool = false
+    pub show_resolved: bool = false
+    pub open: u64 = 0
+    /// How many a fixer would get, whatever the filter shows.
+    pub fixable: u64 = 0
+    pub dismissed: u64 = 0
+    pub verdict: str = ""
+}
+
+pub fn FindingRow.height(x: FindingRow) -> f32 { match x { .Head { .. } | .Resolved(_) => FINDING_HEAD_H, .Finding { .. } => FINDING_ROW_H, .Gone(_) => GONE_ROW_H } }
+
+pub fn FindingList.current(l: FindingList) -> Option<u64> {
+    if l.chosen is .Some(id) && l.order.contains(id) { return .Some(id) }
+    if l.order.is_empty() { .None } else { .Some(l.order[0]) }
+}
+
+/// A whole-file finding comes before the file's lines.
+priv fn line_order(f: Finding) -> u64 { match f.line { .Some(n) => n + 1, .None => 0 } }
+
+priv fn finding_before(a: Finding, b: Finding, by_file: bool) -> Ordering {
+    if !by_file && a.severity != b.severity { return a.severity.rank().cmp(b.severity.rank()) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if line_order(a) != line_order(b) { return line_order(a).cmp(line_order(b)) }
+    a.severity.rank().cmp(b.severity.rank())
+}
+
+priv fn group_title(f: Finding, by_file: bool) -> str {
+    if by_file { return f.path.clone() }
+    match f.severity { .P0 | .P1 => "Blocks merge · ${f.severity.label()}", .P2 => "Worth fixing · P2", .Nit => "Nits" }
+}
+
+pub fn FindingList.read(mut l: FindingList, r: Report) {
+    l.rows.clear()
+    l.order.clear()
+    l.open = 0
+    l.dismissed = 0
+    l.fixable = r.findings.count({ f => f.to_fix() })
+    let kept: Vec<u64> = []
+    for i in 0..r.findings.len() {
+        let f = r.findings[i]
+        if l.only_fresh && !f.fresh { continue }
+        if f.stands() { l.open += 1 } else { l.dismissed += 1 }
+        if f.stands() == (l.filter == .Open) { kept.push(i) }
+    }
+    kept.sort_by { a, b => finding_before(r.findings[a], r.findings[b], l.by_file) }
+    let short = short_paths([f.path.clone() for f in r.findings])
+    let head: u64 = 0
+    let last = ""
+    for ix in kept {
+        let f = r.findings[ix]
+        let title = group_title(f, l.by_file)
+        if title != last {
+            head = l.rows.len()
+            l.rows.push(.Head { title: title.clone(), count: 0, severity: if l.by_file { .None } else { .Some(f.severity) } })
+            last = move title
+        }
+        if l.rows[head] is .Head { title, count, severity } { l.rows[head] = .Head { title: title.clone(), count: count + 1, severity } }
+        let place = short.lookup(f.path) ?? f.path.clone()
+        l.rows.push(.Finding { ix, place: if f.line is .Some(n) { "$place:$n" } else { place }, title: plain_words(f.title) })
+        l.order.push(f.id)
+    }
+    if !r.resolved.is_empty() {
+        l.rows.push(.Resolved(r.resolved.len()))
+        if l.show_resolved { for f in r.resolved { l.rows.push(.Gone(plain_words(f.title))) } }
+    }
+    l.tops = tops_of([x.height() for x in l.rows])
+}
+
+/// Why the list has no finding to show.
+pub fn FindingList.why_empty(l: FindingList, r: Report) -> str {
+    if l.filter == .Dismissed { return "No false positives." }
+    if r.findings.is_empty() { return "The review found nothing." }
+    if l.only_fresh { "No new findings in this group." } else { "Every finding is marked false positive." }
+}
+
+/// Reads the list and the verdict line again.
+pub fn App.review_list(mut s: App) {
+    let .Some(at) = s.review.shown_report() else {
+        s.review.list.rows.clear()
+        s.review.list.order.clear()
+        s.review.list.tops = [0.0]
+        s.review.list.verdict = ""
+        s.review.list.fixable = 0
+        s.review_chosen()
+        return
+    }
+    let .Some(ix) = s.review.shown else { return }
+    s.review.list.read(s.review.reports[at])
+    s.review.list.verdict = verdict_line(s.review.runs[ix], s.review.reports[at].findings) ?? ""
+    s.review_chosen()
+    s.review_mark()
+}
+
+/// The chosen finding: its report's index and its own.
+pub fn App.chosen_finding(s: App) -> Option<(u64, u64)> {
+    let .Some(at) = s.review.shown_report() else { return .None }
+    let .Some(id) = s.review.list.current() else { return .None }
+    match s.review.reports[at].findings.find_index({ f => f.id == id }) { .Some(ix) => .Some((at, ix)), .None => .None }
+}
+
+pub fn App.finding_update(mut s: App, move msg: FindingMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Choose(id) => { s.review.list.chosen = .Some(id); s.review_chosen(); c.focus(findings_id()) }
+        .Step(down) => s.step_finding(down)
+        .Filter(x) => { s.review.list.filter = x; s.review.list.strip = Strip {}; s.review_list() }
+        .OnlyFresh => { s.review.list.only_fresh = !s.review.list.only_fresh; s.review_list() }
+        .ByFile => { s.review.list.by_file = !s.review.list.by_file; s.review_list() }
+        .ShowResolved => { s.review.list.show_resolved = !s.review.list.show_resolved; s.review_list() }
+        .Wheel { dy, tall } => s.review.list.strip.wheel(dy, tall, s.win_h, s.review.list.tops)
+        .Open => s.open_finding(mut c)
+        .Decide(x) => if s.chosen_finding() is .Some((at, ix)) {
+            let was = s.review.reports[at].findings[ix].decision
+            if x == .Fix && was != .Some(.Fix) { s.fix_chosen(at, ix); return }
+            s.decide(at, ix, if was == .Some(x) { .None } else { .Some(x) }, "")
+        }
+        .Dismiss => if s.chosen_finding() is .Some((at, ix)) { let stands = s.review.reports[at].findings[ix].stands(); s.decide(at, ix, if stands { .Some(.FalsePositive) } else { .None }, "") }
+        .Explain => if s.chosen_finding() is .Some((at, ix)) {
+            if !s.review.reports[at].findings[ix].stands() { s.decide(at, ix, .None, ""); return }
+            let (run, finding) = (s.review.reports[at].run, s.review.reports[at].findings[ix].id)
+            s.prompt(Prompt {
+                title: "Mark as a false positive?", body: "It leaves the list. When enough findings like it are marked, later reviews leave them out and say so."
+                field: .Some(PromptField { hint: "Reason (optional)" }), go: "False positive", act: .DismissFinding { run, finding }
+            }, mut c)
+        }
+        .Dismissed { run, finding, reason } => if s.review.report_ix(run) is .Some(at) {
+            if s.review.reports[at].findings.find_index({ f => f.id == finding }) is .Some(ix) { s.decide(at, ix, .Some(.FalsePositive), reason) }
+        }
+        .React(x) => if s.chosen_finding() is .Some((at, ix)) {
+            let next: Option<Reaction> = if s.review.reports[at].findings[ix].reaction == .Some(x) { .None } else { .Some(x) }
+            s.review.reports[at].findings[ix].reaction = next
+            s.send_kept(.React { run: s.review.reports[at].run, finding: s.review.reports[at].findings[ix].id, reaction: next })
+        }
+        .InDiff => if s.chosen_finding() is .Some((at, ix)) {
+            let (path, line) = (s.review.reports[at].findings[ix].path.clone(), s.review.reports[at].findings[ix].line ?? 1)
+            s.reveal_in_review(path, line)
+        }
+        .CopyNote => if s.chosen_finding() is .Some((at, ix)) {
+            s.ask_for(.Copy(s.review.reports[at].findings[ix].note()))
+            s.notify("Copied a note for the author", false)
+        }
+    }
+}
+
+/// Shows the decision at once; a refusal reads the report again.
+pub fn App.decide(mut s: App, at: u64, ix: u64, decision: Option<Decision>, reason: str) {
+    s.review.reports[at].findings[ix].decision = decision
+    s.review.reports[at].findings[ix].reason = reason.clone()
+    s.send_kept(.Decide { run: s.review.reports[at].run, finding: s.review.reports[at].findings[ix].id, decision, reason: reason.clone() })
+    s.review_list()
+}
+
+/// Stays at the ends.
+priv fn App.step_finding(mut s: App, down: bool) {
+    let l: view FindingList = s.review.list
+    let .Some(id) = l.current() else { return }
+    let at = l.order.find_index({ x => x == id }) ?? 0
+    let to = l.order[if down { std.num.min(at + 1, l.order.len() - 1) } else { at.saturating_sub(1) }]
+    s.review.list.chosen = .Some(to)
+    s.review_chosen()
+    let .Some(report) = s.review.shown_report() else { return }
+    let row = s.review.list.rows.find_index({ x => match x { .Finding { ix, .. } => s.review.reports[report].findings[ix].id == to, _ => false } }) ?? 0
+    s.review.list.strip.at = scroll_to(s.review.list.tops, s.review.list.strip.at, s.win_h - s.review.list.strip.chrome, row)
+}
+
+/// A finding on this checkout opens in the editor; a pull request's code is not checked out, so it
+/// opens in the diff that was reviewed.
+priv fn App.open_finding(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some((at, ix)) = s.chosen_finding() else { return }
+    let .Some(run) = s.review.shown else { return }
+    let f = s.review.reports[at].findings[ix]
+    let (path, line) = (f.path.clone(), f.line ?? 1)
+    if s.review.runs[run].lane == .Changes { s.files_update(.OpenAt { workspace: s.workspace, path, line: .Some(line) }, mut c) } else { s.reveal_in_review(path, line) }
+}

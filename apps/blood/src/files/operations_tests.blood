@@ -1,0 +1,211 @@
+namespace forge
+
+const OPS_HOME: Id = Id { hi: 1, lo: 1 }
+
+/// A checkout whose root was listed with `src`, `src/a.md` rendered in the centre.
+priv fn ops_checkout() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.workspaces.push(Workspace { id: OPS_HOME, project: Id.none(), path: "/dev/atlas" })
+    s.workspace = OPS_HOME
+    s.files.tree = FileTree.new(OPS_HOME)
+    let _ = s.files.tree.open.insert("src")
+    ops_lists(mut s, "", [("src", true), ("README.md", false)])
+    ops_lists(mut s, "src", [("src/a.md", false), ("src/a.rs", false), ("src/b.rs", false)])
+    s.open_preview("src/a.md")
+    s.files.buffers[0].text = "# one\n"
+    s.files.buffers[0].revision = "r1"
+    s.files.buffers[0].load = .Ready
+    s.files.buffers[0].reading = false
+    s.outbox.clear()
+    s
+}
+
+/// An editor of the checkout holding unsaved work.
+priv fn ops_editing(mut s: App, path: str) {
+    s.store.sessions.push(Session { id: Id { hi: 7, lo: 7 }, workspace: OPS_HOME, kind: .Editor, editor: .Some(EdState { path: path.clone(), dirty: true }) })
+}
+
+/// Answers one folder's listing the way the daemon does.
+priv fn ops_lists(mut s: App, dir: str, entries: [(str, bool)]) {
+    let _ = s.files.tree.ask(dir)
+    let _ = s.files.tree.listed(dir, [FileEntry { path: entries[i].0.clone(), dir: entries[i].1 } for i in 0..entries.len], false)
+}
+
+priv fn ops_do(mut s: App, move msg: FilesMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.files_update(move msg, mut c)
+}
+
+priv fn ops_ask(mut s: App, move msg: AskMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.ask_update(move msg, mut c)
+}
+
+priv fn ops_acked(mut s: App, req: Req) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(8)
+    w.write_str("Ack")?
+    let d = msgpack.Doc.decode(w.finish())?
+    s.on_reply(req.clone(), d, "Ack", d.root())
+}
+
+priv fn a_target(path: str, dir: bool) -> FileTarget { FileTarget { workspace: OPS_HOME, path: path.clone(), dir } }
+
+priv fn ops_moving(from: str, to: str) -> Req { .RenamePath { workspace: OPS_HOME, from: from.clone(), to: to.clone() } }
+
+priv fn times_sent(s: App, req: Req) -> u64 {
+    let n: u64 = 0
+    for r in s.outbox { if r == req { n += 1 } }
+    n
+}
+
+test "a confirmed rename keeps the shown preview and reads it under its new path" {
+    let s = ops_checkout()
+    ops_do(mut s, .AskRename(a_target("src/a.md", false)))
+    assert s.ask.text == "a.md"
+    ops_ask(mut s, .Text("c.md"))
+    ops_ask(mut s, .Submit)
+    let req = ops_moving("src/a.md", "src/c.md")
+    assert times_sent(s, req) == 1
+    ops_acked(mut s, req)?
+    assert s.dialog == .None && s.files.path == "src/c.md" && s.files.buffers[0].path == "src/c.md"
+    assert times_sent(s, .ReadFile { workspace: OPS_HOME, path: "src/c.md" }) == 1
+    assert times_sent(s, .ListDirectory { workspace: OPS_HOME, path: "src" }) == 1
+}
+
+test "moving a folder takes its open files and keeps it open" {
+    let s = ops_checkout()
+    ops_do(mut s, .AskMove(a_target("src", true)))
+    assert s.ask.text == ""
+    ops_ask(mut s, .Text("lib/"))
+    ops_ask(mut s, .Submit)
+    ops_acked(mut s, ops_moving("src", "lib/src"))?
+    assert s.files.path == "lib/src/a.md" && s.files.buffers[0].path == "lib/src/a.md"
+    assert s.files.tree.open.contains("lib/src") && !s.files.tree.open.contains("src")
+}
+
+test "a refused rename moves nothing and says why where it was asked" {
+    let s = ops_checkout()
+    ops_do(mut s, .AskRename(a_target("src/a.md", false)))
+    ops_ask(mut s, .Text("b.rs"))
+    ops_ask(mut s, .Submit)
+    s.on_failure(ops_moving("src/a.md", "src/b.rs"), "src/b.rs already exists")
+    assert s.dialog == .Prompt && s.ask.error == "src/b.rs already exists"
+    assert s.files.path == "src/a.md" && s.notices.is_empty()
+}
+
+test "a name with a separator or no name is caught, and the same name asks for nothing" {
+    let s = ops_checkout()
+    ops_do(mut s, .AskRename(a_target("src/a.rs", false)))
+    ops_ask(mut s, .Text("x/y.rs"))
+    ops_ask(mut s, .Submit)
+    assert s.ask.error == "Enter a name without separators."
+    ops_ask(mut s, .Text(" "))
+    ops_ask(mut s, .Submit)
+    assert s.ask.error == "Enter a name." && s.outbox.is_empty()
+    ops_ask(mut s, .Text("a.rs"))
+    ops_ask(mut s, .Submit)
+    assert s.dialog == .None && s.outbox.is_empty()
+}
+
+test "a rename whose answer was lost is settled by listing and never sent again" {
+    for landed in [true, false] {
+        let s = ops_checkout()
+        ops_do(mut s, .AskRename(a_target("src/a.md", false)))
+        ops_ask(mut s, .Text("c.md"))
+        ops_ask(mut s, .Submit)
+        s.outbox.clear()
+        let d = msgpack.Doc.decode([0x80])?
+        s.ask_reply(.Snapshot, d, "Snapshot", d.root())
+        s.files_connected()
+        ops_lists(mut s, "src", [(if landed { "src/c.md" } else { "src/a.md" }, false), ("src/b.rs", false)])
+        s.settle_move()
+        let path = if landed { "src/c.md" } else { "src/a.md" }
+        assert s.files.path == path && s.files.buffers[0].path == path
+        assert times_sent(s, .ReadFile { workspace: OPS_HOME, path }) == 1
+        assert times_sent(s, ops_moving("src/a.md", "src/c.md")) == 0
+        assert (s.dialog == .None) == landed
+    }
+}
+
+test "deleting unsaved work says so first, and then closes what showed it" {
+    let s = ops_checkout()
+    ops_editing(mut s, "src/b.rs")
+    ops_do(mut s, .AskDelete(a_target("src", true)))
+    assert s.ask.prompt is .Some(p) && p.body.contains("Unsaved edits to 1 open file are lost.") && p.danger
+    ops_ask(mut s, .Submit)
+    let req = Req.DeletePath { workspace: OPS_HOME, path: "src" }
+    assert times_sent(s, req) == 1 && s.files.buffers.len() == 1
+    ops_acked(mut s, req)?
+    assert s.files.buffers.is_empty() && s.center == .Session && s.files.path == ""
+}
+
+test "a new file goes into the folder it was asked from and opens there" {
+    let s = ops_checkout()
+    ops_do(mut s, .AskNew(a_target("src/a.rs", false), false))
+    ops_ask(mut s, .Text("deep/new.rs"))
+    ops_ask(mut s, .Submit)
+    let req = Req.CreatePath { workspace: OPS_HOME, path: "src/deep/new.rs", directory: false }
+    assert times_sent(s, req) == 1
+    ops_acked(mut s, req)?
+    assert times_sent(s, .OpenEditor { workspace: OPS_HOME, path: "src/deep/new.rs", line: .None, autosave: false }) == 1
+    assert s.files.tree.open.contains("src/deep")
+}
+
+test "a duplicate is offered the next free name" {
+    let s = ops_checkout()
+    ops_lists(mut s, "src", [("src/a.rs", false), ("src/a copy.rs", false)])
+    ops_do(mut s, .AskDuplicate(a_target("src/a.rs", false)))
+    assert s.ask.text == "a copy 2.rs"
+    ops_ask(mut s, .Submit)
+    assert times_sent(s, .CopyPath { workspace: OPS_HOME, from: "src/a.rs", to: "src/a copy 2.rs" }) == 1
+}
+
+test "path requests carry the fields the daemon names" {
+    let d = msgpack.Doc.decode(encode_request(1, ops_moving("a", "b/c")))?
+    let .Some(request) = d.get(d.root(), "Request") else { assert false; return }
+    let .Some(body) = d.get(request, "body") else { assert false; return }
+    let .Some(rename) = d.get(body, "RenamePath") else { assert false; return }
+    assert get_id(d, rename, "workspace_id") == OPS_HOME && get_str(d, rename, "from") == "a" && get_str(d, rename, "to") == "b/c"
+}
+
+/// The labels of the rail's menu, a rule as `-`.
+priv fn menu_of(mut s: App, x: FileTarget) -> str {
+    ops_do(mut s, .Menu(x.clone(), 10.0, 10.0))
+    let rows: Vec<MenuEntry> = []
+    s.file_menu(mut rows)
+    std.text.join([if e is .Item { label, .. } { label.clone() } else { "-" } for e in rows], "|")
+}
+
+test "a file, a folder and the checkout each offer what can be done to them" {
+    let s = ops_checkout()
+    let file = menu_of(mut s, a_target("src/a.rs", false))
+    assert s.menu is .Some(_)
+    assert file == "Open|Insert reference in terminal|Copy path|Copy relative path|Reveal in Finder|-|New file…|New folder…|Duplicate…|Rename…|Move to…|-|Delete…"
+    let folder = menu_of(mut s, a_target("src", true))
+    assert !folder.contains("Duplicate") && !folder.contains("Insert") && folder.contains("Refresh|Collapse folders")
+    let root = menu_of(mut s, a_target("", true))
+    assert root.contains("Copy workspace path") && !root.contains("Delete") && !root.contains("Rename")
+}
+
+test "a reference is typed into the shown terminal, quoted and without a return" {
+    let s = ops_checkout()
+    ops_do(mut s, .Reference(a_target("src/a.rs", false)))
+    assert s.notices[0].text == "Open a connected terminal to insert a reference." && s.center == .File
+    let shell = Id { hi: 5, lo: 5 }
+    s.store.sessions.push(Session { id: shell, workspace: OPS_HOME, terminal: Id { hi: 6, lo: 6 } })
+    s.open_session(shell)
+    ops_do(mut s, .Open("src/a.md"))
+    s.outbox.clear()
+    ops_do(mut s, .Reference(a_target("src/a.rs", false)))
+    assert s.center == .Session
+    let typed = ""
+    for r in s.outbox { if r is .Input { bytes, .. } { typed.push(std.text.from_utf8_lossy(bytes)) } }
+    assert typed == "'/dev/atlas/src/a.rs'"
+}
+
+test "a new document opens in an editor, since there is nothing to render yet" {
+    let s = ops_checkout()
+    ops_acked(mut s, .CreatePath { workspace: OPS_HOME, path: "src/new.md", directory: false })?
+    assert times_sent(s, .OpenEditor { workspace: OPS_HOME, path: "src/new.md", line: .None, autosave: false }) == 1
+}

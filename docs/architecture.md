@@ -5,7 +5,7 @@ across Git repos and worktrees. This document is the system map and reflects
 what is implemented; see the per-topic pages in [README.md](./README.md) for
 details (domain, protocol, terminal, agents, worktrees, persistence) and
 [`AGENTS.md`](../AGENTS.md) for invariants. Cost model before touching the
-delta path, the Rune render path, the core lock, or anything that spawns a
+delta path, the GUI's render path, the core lock, or anything that spawns a
 process: [performance.md](./performance.md). ADR numbers: [decisions.md](./decisions.md).
 
 ## Principles
@@ -27,13 +27,13 @@ process: [performance.md](./performance.md). ADR numbers: [decisions.md](./decis
   [session-context.md](./session-context.md).
 - **P6 Simplicity over speculative abstraction.** Git CLI, standard PTYs,
   descriptors, a Unix socket, one window.
-- **P7 Native where it matters.** The GUI is the native Rune client
-  (`apps/ui`); the daemon owns every PTY and the only VT engine.
+- **P7 Native where it matters.** The GUI is the native Blood client
+  (`apps/blood`, macOS); the daemon owns every PTY and the only VT engine.
 
 ## Two processes (ADR-003)
 
 ```
-forge-ui      GUI (Rune)          — terminal and controls
+forge-blood   GUI (Blood, macOS)  — terminal and controls
 forge-daemon  runtime             — PTYs, sessions, git, persistence
 ```
 
@@ -85,13 +85,14 @@ forge-ctl        MCP-first client for runs, tasks, context and session dispatch
 test-support     FakePtyBackend, fake agents, temp git repos
 ```
 
-`forge-ui` lives outside `crates/` — at `apps/ui` — because it is the GUI, not
-a library: it owns a window, platform resources and its own Cargo workspace on
-Rust 1.99.1 (Rune needs edition 2024). It sits on the same spine
-(`forge-ui → client → {protocol, terminal-input} → domain`).
+The GUI, `forge-blood`, lives outside the Cargo workspace at `apps/blood`. It is
+written in [Blood](https://github.com/anomalyco/blood) (toolchain pinned in
+`apps/blood/package.blood`), links AppKit and runs only on macOS. It links none
+of these crates: `apps/blood/src/wire` implements the protocol itself, so a
+protocol change is a change to both sides, and its `PROTOCOL_VERSION`
+(`wire/conn.blood`) follows `protocol::PROTOCOL_VERSION`.
 
 Dependency direction is one-way and enforced by `Cargo.toml`:
-`forge-ui → {client, domain, editor-control, terminal-input}`,
 `client → {protocol, terminal-input, domain}`,
 `daemon → {agents, client, editor-control, fs-service, git-service, languages,
 review, review-hypotheses, codebase-graph, diagram-gen, knowledge-base, runtime-sandbox,
@@ -108,69 +109,63 @@ codebase-graph, runtime-sandbox}` — git for its review bench, `codebase-graph`
 to read `cache.bin` without a daemon, `runtime-sandbox` for the `checks.toml`
 path and cap; its binary and library never depend on `daemon` (only its integration tests boot one).
 Every other crate depends on `domain` alone or on nothing (`editor-core`,
-`editor-control`, `languages`, `lsp-client`), there is no cycle, and the host depends on neither
-`protocol` nor `terminal-core` directly. The GUI renders `domain::terminal` wire types, it does
-not emulate. ADR numbers cited in code are indexed in [decisions.md](./decisions.md).
-`forge-ui` additionally links `agents` as a **dev-dependency** for its
-fixture-only spec checks; the shipped binary still reaches providers through
-`client` and `domain`.
+`editor-control`, `languages`, `lsp-client`), and there is no cycle. The GUI decodes the
+`domain::terminal` wire types into its own replica; it does not emulate. ADR
+numbers cited in code are indexed in [decisions.md](./decisions.md).
 
-The Rune client runs blocking `client::Client` calls on a dedicated worker
-thread. A flume command channel carries input, resize, migration and session
-actions away from the UI thread; snapshots and connection updates return the
-other way. Terminal deltas stay out of the shell's update path: the worker
-applies every delta to the passive `Arc` grid, merges damage and wakes only the
-terminal surface, so a frame of output never rebuilds the sidebar.
+The Blood client is single-threaded. Its window loop waits on the daemon's
+socket, which is non-blocking: requests queue until the kernel takes them, one
+pump reads at most 2 MiB, and a frame's length is checked against 16 MiB before
+any of it is buffered. A terminal frame is decoded straight into the passive
+grid of the terminal it names, and only the lines whose revision moved are
+drawn again, so a frame of output never rebuilds the sidebar. Every other frame
+goes to `update`, which changes state, while `draw` reads it. Neither does I/O:
+a daemon request is queued as a `Req`, and anything else outside the window —
+the clipboard, file dialogs, opening a URL or a path, restarting the daemon — is
+an `Errand` the loop performs and answers with a message.
 
-On startup the client connects to the per-user socket or starts the adjacent
-`forge-daemon` (`--spawn-daemon`), adds the current directory when no project
-exists, and creates or reuses a live shell. On disconnect it reconnects and
-attaches a fresh authoritative snapshot. The workbench reads that answer inline
-— `git diff`, a directory listing, a file read, a search — share the same
-worker, because a subprocess or disk walk on the UI thread is a frozen window.
+On startup the client dials `$FORGE_SOCKET` or the per-user socket. When nobody
+listens it starts `$FORGE_DAEMON_BIN`, a `forge-daemon` beside its own
+executable, one on `PATH` or the installed app's — never a checkout's own build,
+which could migrate the everyday database — unless `--no-daemon` says not to.
+After every dial it asks for a fresh snapshot; a reply is matched to the request
+that is still wanted, so a late answer never lands on another checkout, and a
+lost connection turns pending changes into errors rather than sending them
+again. The reads the daemon answers inline — `git diff`, a directory listing, a
+file read, a search — are ordinary requests on the same socket, so the window
+never waits on one.
 
-The clipboard, file dialogs, open URL/reveal, native menus and the updater are
-host modules (`apps/ui/src/{menus,native_menus,updates}.rs`). The editor is not
-in the GUI at all: it is `forge-editor`, supervised by the daemon. The cells
-surface uses the terminal renderer and the DOM surface publishes bounded line
-windows (`docs/editor.md`). External edits arrive through connection-scoped
-directory watches (`WatchFiles`): `daemon::file_watch` coalesces native events
-into `FileChanged`, the GUI re-reads only what it shows, and every read and
-write still goes through `fs-service` (ADR-012).
+The macOS menu bar, right click, dropped files and the system's appearance and
+motion settings come from `apps/blood/native/forge_mac.m`; the rest is Blood's UI
+package. Text files open in daemon editor sessions: `forge-editor` holds the document
+and its draft, and the client (`apps/blood/src/files/editor`) paints the
+session's frames and sends it input ([editor.md](./editor.md)). Previews read
+with `ReadFile`. Saving is the editor's: a file an agent changed meanwhile
+becomes a conflict the pane offers to settle (Keep mine / Take disk / Compare)
+rather than being overwritten. External edits arrive through
+connection-scoped directory watches (`WatchFiles`): `daemon::file_watch`
+coalesces native events into `FileChanged`, the GUI re-reads only what it
+shows, and every read and write still goes through `fs-service` (ADR-012).
 
 The file tree reads real immediate children with `ListDirectory`, including the
-root (`path: ""`), empty directories and dotfiles. Each directory retains its
-last good children alongside request identity, generation, invalidation debt,
-loading/error and partial status. Closed directories are read when opened;
-file-change paths reconcile affected parents rather than scan the checkout.
-`ListFiles` remains a separate bounded navigation index, loaded on demand by
-the global file palette and terminal references and augmented by known lazy
-directory entries. It never decides which directories exist in the explorer.
-
-Workbench enqueue is fallible. Path mutations have operation IDs and an
-explicit result event, separate from directory and file-read failures. Only
-acknowledged moves retarget previews, parked views and recent paths; editor
-sessions also follow authoritative session path metadata. A timeout or
-disconnect retires the pending interaction as uncertain and schedules reads for
-reconciliation, never automatically repeats the write. Watch acknowledgments
-carry the exact generation of installed interests so stale ACKs cannot arm a
-new subscription.
-
-The file tree owns the pointer gesture and file-reference menu listener. A tree
-drop reuses the confirmed-result rename API. A terminal drop sends a local
-targeted paste with both session/terminal identities and the connection
-generation, validated again before `encode_paste` writes to the existing PTY.
-No file contents or filesystem access are involved in constructing the quoted
-absolute reference.
+root (`path: ""`), empty directories and dotfiles. A folder keeps its last
+listing and its error beside it while another read is on the way, owes one more
+read when something changed meanwhile, and is unknown — not empty — until its
+first listing lands. Only the folders on screen are watched, at most 128, and
+the watch set is sent again only when it changes. File names for the palette
+come from `SearchFiles` over the daemon's cached `ListFiles` index, which never
+decides which directories exist in the tree. Paths dropped from Finder onto a
+terminal are pasted shell-quoted; nothing on that path touches the files.
 
 ### Client ownership
 
-`apps/ui/src/` groups the shell (`ui.rs`, `chrome.rs`), the feature modules
-(`projects.rs`, `workbench/`, `editor/`, `terminal/`, `settings/`, `history.rs`,
-`processes.rs`, `code_review/`, the `spec_run*` and `pr_*` modules), the host modules (`menus.rs`, `native_menus.rs`, `updates.rs`),
-and the shared visual layer (`theme/`, `glyphs.rs`, `file_icons.rs`). The full
-map is [ui.md](./ui.md). `client` stores are read-only replicas; a widget never
-runs a subprocess, reads a workspace file or opens a socket on the UI thread.
+`apps/blood/src/` is one namespace, `forge`: the window loop and state
+(`main`, `app`, `errands`), the daemon's data (`store`, `model`, `prefs`), the
+wire (`wire/`), the shell (`shell/`), the shared visual layer (`look/`), and the
+feature directories (`terminal/`, `projects/`, `sessions/`, `files/`, `git/`,
+`work/`, `agents/`, `review/`, `spec/`, `settings/`, `dialogs/`). The full map is
+[ui.md](./ui.md). The store is a read-only replica; a view never runs a
+subprocess, reads a workspace file or opens a socket.
 
 ## Authoritative terminal (ADR-011)
 
@@ -262,8 +257,8 @@ keeps its running value, and the reload names it.
 
 ## Slow work: reads, workers and events
 
-Three shapes keep a subprocess or a network call off the GUI's command
-channel, which also carries every keystroke:
+Three shapes keep a subprocess or a network call from holding a request
+handler on the GUI's connection, which also carries every keystroke:
 
 - **Local reads answer inline.** `GetWorkspaceDiff`, `GetSessionChanges`,
   `ListDirectory`, `ReadFile`, `SearchFiles`, `GetRebaseState`,

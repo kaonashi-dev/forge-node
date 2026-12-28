@@ -1,0 +1,82 @@
+namespace forge
+
+priv fn code_tones(path: str, line: str) -> Vec<(str, syntax.Tone)> {
+    let lex = CodeLex.for_file(path, "")
+    let spans: Vec<syntax.Span> = []
+    lex.line(line, mut spans)
+    let out: Vec<(str, syntax.Tone)> = []
+    for s in spans {
+        if s.tone is .Space { continue }
+        let part: view str = line[s.start..s.end]
+        out.push((part.to_owned(), s.tone))
+    }
+    out
+}
+
+priv fn code_tone_of(path: str, line: str, word: str) -> Option<syntax.Tone> {
+    for (text, tone) in code_tones(path, line) { if text == word { return .Some(tone) } }
+    .None
+}
+
+test "each language colours keywords, strings, numbers and comments" {
+    assert code_tone_of("a.rs", "let n = 42; // note", "let") == .Some(.Keyword)
+    assert code_tone_of("a.rs", "let n = 42; // note", "42") == .Some(.Number)
+    assert code_tone_of("a.rs", "let n = 42; // note", "// note") == .Some(.Comment)
+    assert code_tone_of("a.ts", "const s = \"hi\"", "\"hi\"") == .Some(.StringLit)
+    assert code_tone_of("a.blood", "pub fn main() -> u8 { 0 }", "fn") == .Some(.Keyword)
+    assert code_tone_of("a.toml", "name = \"atlas\"", "\"atlas\"") == .Some(.StringLit)
+    assert code_tone_of("a.json", "{\"n\": 12}", "12") == .Some(.Number)
+    assert code_tone_of("run.sh", "if true; then # why", "if") == .Some(.Keyword)
+    assert code_tone_of("run.sh", "if true; then # why", "# why") == .Some(.Comment)
+}
+
+test "markdown colours headings, code and the language inside a fence" {
+    assert code_tone_of("a.md", "## Title", "## Title") == .Some(.Keyword)
+    assert code_tone_of("a.md", "run `make` now", "`make`") == .Some(.StringLit)
+    assert code_tone_of("a.md", "see [docs](x.md)", "(x.md)") == .Some(.Type)
+    let rows = lex_lines("```rust\nlet a = 1;\n```\nlet it be", CodeLex.for_file("a.md", ""))
+    assert rows[1].spans[0].tone is .Keyword
+    assert rows[2].spans[0].tone is .Comment
+    assert rows[3].spans[0].tone is .Plain
+}
+
+test "spans cover every byte, in order, even across a long line" {
+    let long = ""
+    for _ in 0..CODE_LEX_MAX + 1 { long.push("x") }
+    for line in ["fn a() { \"é\" }", long] {
+        let at: u64 = 0
+        let lex = CodeLex.for_file("a.rs", "")
+        let spans: Vec<syntax.Span> = []
+        lex.line(line, mut spans)
+        for s in spans {
+            assert s.start == at
+            at = s.end
+        }
+        assert at == line.len()
+    }
+}
+
+test "tabs and wide glyphs fill the cells they are drawn in" {
+    assert code_cells_before("\tx", 1) == 4
+    assert code_cells_before("ab\tx", 3) == 4
+    assert code_cells_before("日x", 3) == 2
+    assert code_byte_near("日x", 0.4) == 0
+    assert code_byte_near("日x", 1.2) == 3
+    assert code_byte_near("abc", 1.6) == 2
+    assert code_byte_near("abc", 40.0) == 3
+}
+
+test "control flow has its own colour and only a capitalised name is a type" {
+    let t = default_theme(true)
+    assert code_word_ink(.Keyword, "return", t) == t.syn_control
+    assert code_word_ink(.Keyword, "fn", t) == t.syn_keyword
+    assert code_word_ink(.Type, "String", t) == t.syn_type
+    assert code_word_ink(.Type, "u64", t) == t.ed_text
+}
+
+test "lines split on either break and keep a stray return" {
+    assert code_lines("") == [""]
+    assert code_lines("a\n\nb") == ["a", "", "b"]
+    assert code_lines("a\r\nb\r\n") == ["a", "b", ""]
+    assert code_lines("a\r\nb\n") == ["a\r", "b", ""]
+}

@@ -1,0 +1,205 @@
+namespace forge
+
+const TRACK_W: f32 = 320.0
+const TRACK_H: f32 = 4.0
+const REVIEW_GUTTER: f32 = 16.0
+
+/// What the review view's menus offer.
+@derive(Copy, Eq, Show)
+pub enum ReviewPick { Focus, Depth, Agent, History }
+
+const REVIEW_PAGES: [(ReviewPage, str); 5] = [(.Findings, "Findings"), (.Summary, "Summary"), (.Diff, "Diff"), (.Diagrams, "Diagrams"), (.Graph, "Graph")]
+
+/// Choices side by side, as wide as their words.
+pub fn review_segments(mut v: ui.View<Msg>, key: str, items: [(str, bool)], t: Theme, pick: |u64| -> ReviewMsg) {
+    let track = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.float), border_w: 0.5, border: .Some(t.border_hi) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL), style: track }) { mut v =>
+        for i in 0..items.len {
+            let (label, on) = items[i]
+            let st = v.style(ui.Style {
+                radius: RADIUS_MD, bg: if on { .Some(t.bg) } else { .None }, hover_bg: if on { .None } else { .Some(t.hover) }
+                border_w: if on { 0.5 } else { 0.0 }, border: .Some(t.border_strong)
+            })
+            v.row_at("s", i, ui.Box { w: .Hug, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+                v.text("t", label, v.style(type_style(TEXT_SMALL, if on { FACE_MEDIUM } else { FACE }, if on { t.text } else { t.muted })))
+            }
+            v.on_click(.Review(pick(i)))
+        }
+    }
+}
+
+priv fn setup_choice(label: str, note: str, on: bool, move msg: SetupMsg) -> MenuEntry {
+    .Item { label: label.clone(), glyph: if on { .Some(.Done) } else { .None }, note: note.clone(), danger: false, enabled: true, msg: .Review(.Setup(move msg)) }
+}
+
+pub fn App.review_menu(s: App, pick: ReviewPick, mut out: Vec<MenuEntry>) {
+    match pick {
+        .Focus => if s.review.config is .Some(c) { for p in c.presets { out.push(setup_choice(p.name, "", p.id == s.review.setup.preset, .Preset(p.id.clone()))) } }
+        .Depth => {
+            out.push(setup_choice("default", "", s.review.setup.depth is .None, .Depth(.None)))
+            for d in [Depth.Quick, Depth.Standard, Depth.Deep] { out.push(setup_choice(d.name(), "", s.review.setup.depth == .Some(d), .Depth(.Some(d)))) }
+        }
+        .Agent => {
+            let now = s.reviewer()
+            for r in s.reviewers() { out.push(setup_choice(r.label, "", now is .Some(x) && x.agent == r.agent, .Agent(r.agent.clone()))) }
+        }
+        .History => {
+            let shown = s.review.shown_id()
+            for r in s.review.runs {
+                if r.workspace != s.workspace || r.lane != s.review.lane { continue }
+                let (word, _) = r.status()
+                out.push(.Item { label: word, glyph: if r.id == shown { .Some(.Done) } else { .None }, note: "${r.depth} · ${run_age(s.now, r.created)}", danger: false, enabled: true, msg: .Review(.OpenRun(r.id)) })
+            }
+        }
+    }
+}
+
+pub fn App.draw_review(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    v.col("review", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        s.draw_review_header(mut v)
+        if s.workspace.is_none() {
+            v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => empty_note(mut v, "t", "Open a checkout to review its changes.", "", t) }
+            return
+        }
+        if !s.review.error.is_empty() {
+            v.row("error", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(REVIEW_GUTTER, SPACE_3), style: v.style(ui.Style { bg: .Some(t.danger.soft) }) }) { mut v => rail_text(mut v, "t", s.review.error, TEXT_SMALL, t.danger.text) }
+        }
+        match s.review.shown {
+            .Some(ix) => if s.review.setup.open { s.draw_setup(mut v) } else { s.draw_run(mut v, ix) }
+            .None => s.draw_setup(mut v)
+        }
+    }
+}
+
+priv fn App.draw_review_header(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    s.pane_header(mut v, t.bg) { mut v =>
+        v.text("title", "Review", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+        let mono = ui.Font.sized(TEXT_XSMALL, ui.FACE_MONO)
+        v.text("place", elide(mut v, s.place(s.workspace), mono, std.f32.max(s.centre_w() * 0.4, 80.0)), v.style(ui.Style { font: mono, color: .Some(t.subtle) }))
+        v.space()
+        if s.review.shown is .Some(ix) && !s.review.setup.open {
+            let r = s.review.runs[ix]
+            let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed) })
+            v.row("history", ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, gap: SPACE_2, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+                v.text("t", if s.review.older is .Some(_) { "Run of ${run_age(s.now, r.created)}" } else { "Latest run" }, v.style(type_style(TEXT_SMALL, FACE, if s.review.older is .Some(_) { t.warning.text } else { t.muted })))
+                glyph(mut v, "g", .ChevronDown, ICON_BUTTON, t.muted)
+            }
+            menu_trigger(mut v, .Review(.History))
+            kit_button(mut v, "new", "Run again…", .Outline, .Regular, true, t, .Review(.Setup(.Show)))
+        }
+        glyph_button(mut v, "again", .Refresh, t, .Review(.Reload))
+    }
+}
+
+/// The lanes this checkout has reviews in, one row that is not there for a single one.
+priv fn App.draw_lanes(s: App, mut v: ui.View<Msg>) {
+    if s.review.lanes.len() < 2 { return }
+    let t: view Theme = s.theme
+    v.row("lanes", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets { left: REVIEW_GUTTER, right: REVIEW_GUTTER, top: SPACE_3, bottom: 0.0 } }) { mut v =>
+        for i in 0..s.review.lanes.len() {
+            let lane = s.review.lanes[i]
+            page_tab(mut v, "lane-$i", lane.label(), lane == s.review.lane, t, .Review(.Lane(lane)))
+        }
+    }
+}
+
+/// What stands for a read that has not come, or that was refused and why nothing is shown.
+pub fn App.draw_unread(s: App, mut v: ui.View<Msg>, ask: ReviewAsk, waiting: str) {
+    let t: view Theme = s.theme
+    if s.link != .Up { rail_text(mut v, "off", "The daemon is not running.", TEXT_SMALL, t.subtle); return }
+    if !s.review.refused.contains(ask) { rail_text(mut v, "wait", waiting, TEXT_SMALL, t.subtle); return }
+    v.row("refused", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+        v.text("t", "This could not be read.", v.style(type_style(TEXT_SMALL, FACE, t.warning.text)))
+        kit_button(mut v, "again", "Read it again", .Outline, .Small, true, t, .Review(.Reload))
+    }
+}
+
+priv fn App.draw_run(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let r = s.review.runs[ix]
+    s.draw_lanes(mut v)
+    s.draw_run_head(mut v, r)
+    if r.state != .Completed && r.lane == .Changes && s.review.loop_ix(r.workspace) is .Some(at) { s.draw_loop_bar(mut v, at) }
+    if r.running() { s.draw_run_progress(mut v, r); return }
+    if r.state != .Completed {
+        v.col("ended", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(REVIEW_GUTTER) }) { mut v =>
+            if r.error.is_empty() { rail_text(mut v, "t", "This review ended before it had a result, so nothing here was verified.", TEXT_UI, t.muted) } else { rail_text(mut v, "t", r.error, TEXT_UI, t.danger.text) }
+            if s.review.last_result(r.workspace, r.lane) is .Some(run) { v.row("last", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: SPACE_5, bottom: 0.0 } }) { mut v => kit_button(mut v, "b", "Show the last result", .Outline, .Regular, true, t, .Review(.OpenRun(run))) } }
+        }
+        return
+    }
+    v.row("tabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_2, pad: ui.Insets.xy(REVIEW_GUTTER - SPACE_2, SPACE_2) }) { mut v =>
+        for i in 0..REVIEW_PAGES.len {
+            let (page, name) = REVIEW_PAGES[i]
+            page_tab(mut v, "tab-$i", if page == .Findings && s.review.shown_report() is .Some(_) { "$name ${s.review.list.open}" } else { name }, s.review.page == page, t, .Review(.Page(page)))
+        }
+        if s.review.page == .Diff && s.review.diff.run == r.id && !s.review.diff.pane.plan.rows.is_empty() { v.space(); s.draw_layout_controls(mut v) }
+    }
+    v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+    let .Some(at) = s.review.shown_report() else {
+        v.col("wait", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(REVIEW_GUTTER) }) { mut v => s.draw_unread(mut v, .Report(r.id), "Reading the report…") }
+        return
+    }
+    match s.review.page {
+        .Findings => s.draw_findings(mut v, at)
+        .Summary => s.draw_summary(mut v, ix)
+        .Diff => s.draw_review_diff(mut v)
+        .Diagrams => s.draw_diagrams(mut v, ix)
+        .Graph => s.draw_graph(mut v, ix)
+    }
+}
+
+/// The verdict on one line, what the run was under it, and what it could not see.
+priv fn App.draw_run_head(s: App, mut v: ui.View<Msg>, r: ReviewRun) {
+    let t: view Theme = s.theme
+    v.col("head", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, pad: ui.Insets { left: REVIEW_GUTTER, right: REVIEW_GUTTER, top: SPACE_5, bottom: SPACE_4 } }) { mut v =>
+        v.row("verdict", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: SPACE_4 }) { mut v =>
+            let (word, tone) = r.status()
+            chip(mut v, "chip", word, tone, t)
+            let line = if s.review.list.verdict.is_empty() { if r.running() { stage_words(r.stage) } else { "No verdict" } } else { s.review.list.verdict.clone() }
+            v.text_box("line", line, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+        }
+        v.text_box("facts", s.run_facts(r), .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        let stale = r.is_stale(s.review_head())
+        let partial = !r.coverage.truncated.is_empty() || !r.coverage.excluded.is_empty()
+        if !r.running() && (stale || partial || r.coverage.unverified > 0 || r.auto_approvable) {
+            v.row("marks", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+                if stale { chip(mut v, "stale", "Stale: the checkout moved since", .Warning, t) }
+                if partial { chip(mut v, "partial", "Partial coverage", .Warning, t); v.on_click(.Review(.Page(.Summary))) }
+                if r.coverage.unverified > 0 { chip(mut v, "unchecked", unchecked_words(r.coverage.unverified), .Warning, t) }
+                if r.auto_approvable { chip(mut v, "auto", "Auto-approvable", .Success, t) }
+            }
+        }
+    }
+}
+
+priv fn App.run_facts(s: App, r: ReviewRun) -> str {
+    let out = r.lane.label()
+    if s.review.config is .Some(c) && c.presets.find_index({ p => p.id == r.preset }) is .Some(ix) { out.push(" · ${c.presets[ix].name}") } else if !r.preset.is_empty() { out.push(" · ${r.preset}") }
+    if !r.depth.is_empty() { out.push(" · ${r.depth}") }
+    let name = r.provider.clone()
+    for p in s.store.providers { if p.id == r.provider { name = p.name.clone() } }
+    out.push(" · $name")
+    if !r.head.is_empty() { let head: view str = r.head[0..std.num.min(r.head.len(), 7)]; out.push(" · $head") }
+    out.push(if r.running() { " · running for " } else { " · took " })
+    out.push(r.took(s.now))
+    if !r.running() { out.push(" · ${run_age(s.now, r.created)}") }
+    out
+}
+
+/// A bar that moves when the run does. A review lasts minutes, so nothing here animates.
+priv fn App.draw_run_progress(s: App, mut v: ui.View<Msg>, r: ReviewRun) {
+    let t: view Theme = s.theme
+    v.col("progress", ui.Box { w: .Fill, h: .Hug, gap: SPACE_5, pad: ui.Insets.all(REVIEW_GUTTER) }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed(TRACK_W), h: .Fixed(TRACK_H), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.surface_hi) }) }) { mut v =>
+            v.rect("done", ui.Box { w: .Fixed(std.f32.max(TRACK_W * stage_share(r.stage), TRACK_H)), h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.info.solid) }) })
+        }
+        v.row("do", ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+            if !r.session.is_none() { kit_button(mut v, "show", "Show the reviewer session", .Outline, .Regular, true, t, .OpenSession(r.session)) }
+            kit_button(mut v, "stop", "Cancel", .Outline, .Regular, true, t, .Review(.Cancel(r.id)))
+        }
+        rail_text(mut v, "why", "The review goes on if you leave this page. Its result is kept here and in the project list.", TEXT_SMALL, t.subtle)
+    }
+}

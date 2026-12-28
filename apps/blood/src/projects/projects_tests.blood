@@ -1,0 +1,559 @@
+namespace forge
+
+priv const TREE_PITCH: f32 = ROW_H + SPACE_1
+
+const ATELIER: Id = Id { hi: 5, lo: 1 }
+const NOTES: Id = Id { hi: 5, lo: 2 }
+const TOOLS: Id = Id { hi: 5, lo: 3 }
+const AT_MAIN: Id = Id { hi: 5, lo: 11 }
+const AT_PARSER: Id = Id { hi: 5, lo: 12 }
+const AT_LEXER: Id = Id { hi: 5, lo: 13 }
+const NOTES_MAIN: Id = Id { hi: 5, lo: 14 }
+const API: Id = Id { hi: 5, lo: 21 }
+const DOCS: Id = Id { hi: 5, lo: 22 }
+
+/// Two projects, the first in a group and with two worktrees; a session in its main checkout and
+/// one in `parser`.
+priv fn two_projects() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.rev = 1
+    s.store.groups.push(ProjectGroup { id: TOOLS, name: "Tools" })
+    s.store.projects.push(Project { id: NOTES, name: "notes", root: "/dev/notes" })
+    s.store.projects.push(Project { id: ATELIER, name: "atelier", root: "/dev/atelier", is_git: true, group: TOOLS })
+    s.store.workspaces.push(Workspace { id: AT_PARSER, project: ATELIER, main: false, path: "/trees/atelier/parser", branch: "parser", dirty: true, measured: true })
+    s.store.workspaces.push(Workspace { id: AT_LEXER, project: ATELIER, main: false, path: "/trees/atelier/lexer", branch: "lexer", dirty: true, measured: true })
+    s.store.workspaces.push(Workspace { id: AT_MAIN, project: ATELIER, main: true, path: "/dev/atelier", branch: "main" })
+    s.store.workspaces.push(Workspace { id: NOTES_MAIN, project: NOTES, main: true, path: "/dev/notes" })
+    s.store.sessions.push(Session { id: API, workspace: AT_MAIN, terminal: Id { hi: 5, lo: 31 }, user_title: "api" })
+    s.store.sessions.push(Session { id: DOCS, workspace: AT_PARSER, terminal: Id { hi: 5, lo: 32 }, user_title: "docs" })
+    s.projects_store_changed()
+    s.open_session(API)
+    s.outbox.clear()
+    s.errands.clear()
+    s
+}
+
+priv fn ask(mut s: App, move m: ProjectsMsg) { s.projects_update(move m, mut ui.Cmds.new<Msg>()) }
+
+priv fn answer_with(mut s: App, text: str) {
+    s.ask_update(.Text(text.clone()), mut ui.Cmds.new<Msg>())
+    s.ask_update(.Submit, mut ui.Cmds.new<Msg>())
+}
+
+/// The listed lines in short: `>` folded, indentation by rank.
+priv fn listed(s: App) -> str {
+    let out: Vec<str> = []
+    for x in s.projects.tree.lines {
+        out.push(match x.spot {
+            .Group(_) => std.text.upper(s.store.groups[x.ix].name)
+            .Project(_) => s.store.projects[x.ix].name.clone()
+            .Idle(_) => "${x.ix} idle"
+            .Checkout(_) => s.store.workspaces[x.ix].label()
+            .Review(id) => "?${id.lo}"
+            .Session(_) => "-${s.store.sessions[x.ix].label()}"
+            .Actions(_) => "!actions"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+priv fn reply_doc(body: |mut msgpack.Writer| -> () fails E) -> msgpack.Doc fails { msgpack.Error, E } {
+    let w = msgpack.Writer.with_capacity(512)
+    body(mut w)?
+    msgpack.Doc.decode(w.finish())?
+}
+
+test "projects in no group come first, then the groups, each with its checkouts by name" {
+    let s = two_projects()
+    assert listed(s) == "notes ${s.store.workspaces[3].label()} TOOLS atelier main -api lexer parser -docs"
+    assert parent_line(s.projects.tree.lines, 5) == .Some(4) && parent_line(s.projects.tree.lines, 2) is .None
+}
+
+test "a project whose group is gone is listed as in none" {
+    let s = two_projects()
+    s.store.groups.clear()
+    s.read_tree()
+    assert listed(s).starts_with("notes ") && listed(s).contains(" atelier main")
+}
+
+test "a folded row says that something under it waits" {
+    let s = two_projects()
+    s.store.sessions[1].state = .Running
+    s.store.sessions[1].activity = .Waiting
+    s.read_tree()
+    assert !s.projects.tree.lines.any({ x => x.waits })
+    ask(mut s, .Fold(.Checkout(AT_PARSER)))
+    assert s.projects.tree.lines[7].spot == .Checkout(AT_PARSER) && s.projects.tree.lines[7].waits
+    ask(mut s, .Fold(.Project(ATELIER)))
+    assert s.projects.tree.lines[3].waits
+    ask(mut s, .Fold(.Group(TOOLS)))
+    assert s.projects.tree.lines[2].waits && listed(s).ends_with("TOOLS")
+}
+
+test "two idle checkouts fold behind one row and one stays in place" {
+    let s = two_projects()
+    s.store.workspaces[1].dirty = false
+    s.read_tree()
+    assert !listed(s).contains("idle")
+    s.store.sessions.remove(1)?
+    s.store.workspaces[0].dirty = false
+    s.read_tree()
+    assert listed(s).ends_with("main -api 2 idle")
+    ask(mut s, .Press(.Idle(ATELIER)))
+    assert listed(s).contains("2 idle lexer parser")
+}
+
+test "folding slides only what was under the row" {
+    let s = two_projects()
+    ask(mut s, .Fold(.Checkout(AT_MAIN)))
+    let x: view TreeSlide = s.projects.tree.slide
+    assert x.turns == 1 && x.at == 5 && x.came == 0 && x.gone.len() == 1 && x.gone[0].spot == .Session(API)
+    ask(mut s, .Fold(.Checkout(AT_MAIN)))
+    assert s.projects.tree.slide.came == 1 && s.projects.tree.slide.gone.is_empty()
+}
+
+test "the keys walk the tree, fold it, and go in and out of a row" {
+    let s = two_projects()
+    let lines = s.projects.tree.lines.clone()
+    assert tree_step(lines, .None, .Down) == .To(0) && tree_step(lines, .None, .Press) == .Stay
+    assert tree_step(lines, .Some(0), .Up) == .To(0)
+    assert tree_step(lines, .Some(lines.len() - 1), .Down) == .To(lines.len() - 1)
+    assert tree_step(lines, .Some(5), .Last) == .To(lines.len() - 1) && tree_step(lines, .Some(5), .First) == .To(0)
+    assert tree_step(lines, .Some(5), .Out) == .To(4) && tree_step(lines, .Some(5), .In) == .Stay
+    assert tree_step(lines, .Some(4), .Out) == .Fold(.Checkout(AT_MAIN)) && tree_step(lines, .Some(4), .In) == .To(5)
+    assert tree_step(lines, .Some(5), .Press) == .Press(.Session(API)) && tree_step(lines, .Some(5), .Shell) == .Shell(AT_MAIN)
+    assert tree_step(lines, .Some(2), .Shell) == .Stay
+}
+
+test "a checkout trades places with the one listed beside it, and the order is kept" {
+    let s = two_projects()
+    assert s.can_move(AT_LEXER) == (true, true) && s.can_move(AT_PARSER) == (true, false) && s.can_move(NOTES_MAIN) == (false, false)
+    ask(mut s, .MoveCheckout { workspace: AT_PARSER, way: .Up })
+    assert listed(s).contains("main -api parser -docs lexer")
+    assert s.outbox[0] is .SetAppState { key, value } && key == "ui.sidebar.workspace_order" && value.contains("[\"${AT_MAIN.text()}\",\"${AT_PARSER.text()}\",\"${AT_LEXER.text()}\"]")
+    s.read_prefs()
+    s.read_tree()
+    assert listed(s).contains("main -api parser -docs lexer")
+}
+
+test "moving passes over the idle checkouts, which are listed apart" {
+    let s = two_projects()
+    s.store.workspaces[1].dirty = false
+    s.store.workspaces.push(Workspace { id: Id { hi: 5, lo: 15 }, project: ATELIER, main: false, branch: "a-clean-one", measured: true })
+    s.read_tree()
+    assert listed(s).contains("main -api parser -docs 2 idle")
+    ask(mut s, .MoveCheckout { workspace: AT_PARSER, way: .Up })
+    assert listed(s).contains("atelier parser -docs main -api 2 idle")
+}
+
+test "each prompt asks for its own change" {
+    let s = two_projects()
+    ask(mut s, .NewGroup)
+    answer_with(mut s, "  ")
+    assert s.ask.error == "Enter a name." && s.outbox.is_empty()
+    answer_with(mut s, "Work")
+    assert s.outbox[0] is .NewGroup { name } && name == "Work"
+    ask(mut s, .RenameGroup(TOOLS))
+    assert s.ask.text == "Tools"
+    answer_with(mut s, "Kit")
+    assert s.outbox[1] is .RenameGroup { group, name } && group == TOOLS && name == "Kit"
+    ask(mut s, .Rename(NOTES))
+    answer_with(mut s, "journal")
+    assert s.outbox[2] is .RenameProject { project, name } && project == NOTES && name == "journal"
+    s.store.workspaces[1].name = "words"
+    ask(mut s, .RenameCheckout(AT_LEXER))
+    let .Some(p) = s.ask.prompt else { assert false; return }
+    assert s.ask.text == "words" && p.field is .Some(f) && f.hint == "lexer"
+    answer_with(mut s, "")
+    assert s.outbox[3] is .RenameWorkspace { workspace, name } && workspace == AT_LEXER && name is .None
+}
+
+test "a folder is added to the group whose menu asked" {
+    let s = two_projects()
+    ask(mut s, .AddTo(TOOLS))
+    answer_with(mut s, "/dev/other")
+    assert s.outbox[0] is .AddProjectToGroup { path, group } && path == "/dev/other" && group == TOOLS
+    update(mut s, .Dialog(.AddProject), mut ui.Cmds.new<Msg>())
+    answer_with(mut s, "/dev/other")
+    assert s.outbox[1] is .AddProject { .. }
+}
+
+test "an icon is a glyph or an image inside the project" {
+    assert is_icon("🦀") && is_icon("👩🏽‍💻") && is_icon("Rs") && !is_icon("") && !is_icon("a b") && !is_icon("way too long")
+    assert is_picture_path("public/favicon.svg") && is_picture_path("Icon.PNG")
+    for wrong in ["/etc/icon.png", "../icon.png", "a//icon.png", "public/.svg", "notes.txt", "icon"] { assert !is_picture_path(wrong) }
+    let s = two_projects()
+    ask(mut s, .SetIcon(NOTES))
+    answer_with(mut s, "not an icon")
+    assert s.ask.error.starts_with("Enter an emoji") && s.outbox.len() == 1
+    answer_with(mut s, "public/favicon.svg")
+    assert s.outbox[1] is .SetProjectIconImage { path, .. } && path == .Some("public/favicon.svg")
+}
+
+test "a glyph takes the picture away, since the picture would cover it" {
+    let s = two_projects()
+    let ack = reply_doc({ mut w => w.write_str("Ack")? })?
+    let set = Req.SetProjectIcon { project: NOTES, icon: .Some("🦀") }
+    s.on_reply(set.clone(), ack, "Ack", ack.root())
+    assert s.outbox.is_empty()
+    s.store.projects[0].icon_image = .Some("icon.png")
+    s.on_reply(set.clone(), ack, "Ack", ack.root())
+    assert s.outbox[0] is .SetProjectIconImage { path, .. } && path is .None
+}
+
+test "the best icons come first, one from each folder, and none a build made" {
+    assert best_icons(["logo.png", "docs/readme.png", "public/icon-192.png", "public/icon-512.png", "node_modules/x/favicon.ico", "web/favicon.ico", "web/favicon.svg", "ios/AppIcon.appiconset/60.png"])
+        == ["web/favicon.svg", "ios/AppIcon.appiconset/60.png", "public/icon-512.png", "logo.png"]
+}
+
+test "a picture is asked for once, read again when its file changes, and lost quietly" {
+    let s = two_projects()
+    s.store.projects[0].icon_image = .Some("icon.png")
+    s.projects_store_changed()
+    s.projects_store_changed()
+    let read = Req.ReadImage { workspace: NOTES_MAIN, path: "icon.png" }
+    assert s.outbox == [read.clone()]
+    let key = PictureKey { workspace: NOTES_MAIN, path: "icon.png" }
+    s.picture_ready(key, Thumb { load: .Ready, image: ui.ImageId { raw: 7 }, w: 32.0, h: 16.0 })
+    s.pictures_file_changed(NOTES_MAIN, "other.png")
+    assert s.outbox.len() == 1
+    s.pictures_file_changed(NOTES_MAIN, "")
+    assert s.outbox.len() == 2 && s.projects.pictures.get_view(key) is .Some(p) && !p.image.is_none()
+    s.pictures_reconnected()
+    assert s.outbox.len() == 3
+    s.on_failure(read.clone(), "gone")
+    assert s.notices.is_empty() && s.errands == [Errand.DropPicture(ui.ImageId { raw: 7 })]
+    s.store.projects[0].icon_image = .None
+    s.projects_store_changed()
+    assert s.projects.pictures.is_empty()
+}
+
+test "an answer for a picture nobody shows any more gives its image back" {
+    let s = two_projects()
+    s.picture_ready(PictureKey { workspace: NOTES_MAIN, path: "old.png" }, Thumb { load: .Ready, image: ui.ImageId { raw: 9 } })
+    assert s.errands == [Errand.DropPicture(ui.ImageId { raw: 9 })]
+}
+
+test "the icon prompt lists what the project has, and says when it cannot" {
+    let s = two_projects()
+    ask(mut s, .SetIcon(NOTES))
+    assert s.outbox[0] is .ListFiles { workspace } && workspace == NOTES_MAIN
+    let d = reply_doc({ mut w =>
+        w.write_map_len(2)
+        w.write_str("entries")?
+        w.write_array_len(2)
+        for (path, ignored) in [("web/favicon.svg", false), ("tmp/favicon.png", true)] {
+            w.write_map_len(3)
+            w.write_str("path")?
+            w.write_str(path)?
+            w.write_str("kind")?
+            w.write_str("File")?
+            w.write_str("ignored")?
+            w.write_bool(ignored)
+        }
+        w.write_str("truncated")?
+        w.write_bool(true)
+    })?
+    s.on_reply(.ListFiles { workspace: NOTES_MAIN }, d, "FileTree", d.root())
+    assert s.projects.choices.found.len() == 1 && s.projects.choices.cut
+    assert s.outbox[1] is .ReadImage { path, .. } && path == "web/favicon.svg"
+    ask(mut s, .SetIcon(NOTES))
+    s.on_failure(.ListFiles { workspace: NOTES_MAIN }, "no such folder")
+    assert s.projects.choices.load == .Failed && s.projects.choices.error == "no such folder" && s.notices.is_empty()
+}
+
+test "ignoring a folder keeps the project's other rules, and stopping drops one" {
+    let s = two_projects()
+    let own = IgnoreRule { project: ATELIER, path: "/tmp/scratch", scope: .Exact }
+    s.store.ignores.push(own.clone())
+    s.store.ignores.push(IgnoreRule { project: NOTES, path: "/elsewhere", scope: .Exact })
+    ask(mut s, .IgnoreFolder(AT_PARSER))
+    let folder = IgnoreRule { project: ATELIER, path: "/trees/atelier", scope: .Subtree }
+    assert s.outbox[0] == .SetWorktreeIgnores { project: ATELIER, rules: [own.clone(), folder.clone()] }
+    s.store.ignores.push(folder.clone())
+    ask(mut s, .Ignored(ATELIER))
+    ask(mut s, .StopIgnoring(0))
+    let sent = Req.SetWorktreeIgnores { project: ATELIER, rules: [folder.clone()] }
+    assert s.outbox[1] == sent && s.ask.waiting is .Some(_)
+    let ack = reply_doc({ mut w => w.write_str("Ack")? })?
+    s.on_reply(sent.clone(), ack, "Ack", ack.root())
+    assert s.dialog == .IgnoredWorktrees && s.ask.waiting is .None && s.notices.is_empty()
+}
+
+test "rules come with the snapshot and an event replaces one project's" {
+    let s = two_projects()
+    s.store.ignores.push(IgnoreRule { project: ATELIER, path: "/old", scope: .Exact })
+    s.store.ignores.push(IgnoreRule { project: NOTES, path: "/kept", scope: .Exact })
+    let d = reply_doc({ mut w =>
+        w.write_map_len(2)
+        w.write_str("project_id")?
+        w.write_bin(ATELIER.bytes())?
+        w.write_str("rules")?
+        w.write_array_len(1)
+        w.write_map_len(3)
+        w.write_str("project_id")?
+        w.write_bin(ATELIER.bytes())?
+        w.write_str("path")?
+        w.write_str("/new")?
+        w.write_str("scope")?
+        w.write_str("subtree")?
+    })?
+    s.on_event(d, "ProjectWorktreeIgnoresChanged", d.root())
+    assert s.store.ignores == [IgnoreRule { project: NOTES, path: "/kept", scope: .Exact }, IgnoreRule { project: ATELIER, path: "/new", scope: .Subtree }]
+}
+
+test "a menu offers a group's projects a way out and the others a way in" {
+    let s = two_projects()
+    s.menu = .Some(Menu { of: .Project(ATELIER) })
+    let found = false
+    for i in 0..20u64 { if s.menu_choice(i) is .Some(.Projects(.MoveTo { project, group })) { assert project == ATELIER && group is .None; found = true } }
+    assert found
+    s.menu = .Some(Menu { of: .Project(NOTES) })
+    found = false
+    for i in 0..20u64 { if s.menu_choice(i) is .Some(.Projects(.MoveTo { group, .. })) { assert group == .Some(TOOLS); found = true } }
+    assert found
+}
+
+test "going back to the theme's hue forgets the chosen one" {
+    let s = two_projects()
+    ask(mut s, .SetHue { project: NOTES, slot: .Some(3) })
+    assert s.hue_of(NOTES) == 3 && s.chose_hue(NOTES)
+    ask(mut s, .SetHue { project: NOTES, slot: .None })
+    assert !s.chose_hue(NOTES) && s.store.app_value("ui.project_hues") == "{}"
+}
+
+priv struct Rack { app: App, scene: ui.Scene<Msg>, now: u64 = 1_000_000_000 }
+
+priv fn acts_on(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { update(mut s, move m, mut c); c }
+
+priv fn Rack.new() -> Rack {
+    let x = Rack { app: two_projects(), scene: ui.Scene.new<Msg>(WIN_W, WIN_H) }
+    x.app.fit_terminal()
+    x.scene.prefer(.Instant)
+    x.paint()
+    x
+}
+
+priv fn Rack.paint(mut x: Rack) {
+    let sh = ui.Window.headless(.Dark)
+    let _ = x.scene.step_with(x.app, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn Rack.input(mut x: Rack, ev: ui.Input) { x.scene.input_with(mut x.app, ev, draw, acts_on); x.paint() }
+
+priv fn Rack.wait(mut x: Rack, ms: u64) { x.now += ms * 1_000_000; x.input(.Tick { now_ns: x.now }) }
+
+/// The middle of a listed line.
+priv fn Rack.line_at(x: Rack, ix: u64) -> (f32, f32) {
+    let r = x.scene.rect_of(tree_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (r.x + r.w / 2.0, r.y + ix.to_f32() * TREE_PITCH + ROW_H / 2.0)
+}
+
+test "a click takes the keyboard to the list, and the keys then show where it is" {
+    let x = Rack.new()
+    let (px, py) = x.line_at(3)
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert listed(x.app).ends_with("TOOLS atelier")
+    assert x.scene.focused() == tree_id() && x.app.projects.tree.focused && !x.app.projects.tree.keyed
+    x.input(.Key { key: .Right })
+    assert x.app.projects.tree.keyed && listed(x.app).contains("atelier main")
+    x.input(.Key { key: .Down })
+    x.input(.Commit { text: "j" })
+    assert x.app.projects.tree.cursor == .Some(.Session(API))
+    x.input(.Key { key: .Enter, mods: ui.Mods { cmd: true } })
+    assert x.app.outbox[x.app.outbox.len() - 1] is .NewShell { workspace } && workspace == AT_MAIN
+    x.app.term.want_focus = false
+    x.input(.Key { key: .Enter })
+    assert x.app.session == API && x.app.term.want_focus
+}
+
+test "a right click opens the menu of the row under it" {
+    let s = two_projects()
+    let rect = ui.Rect { x: 18.0, y: 160.0, w: 270.0, h: 400.0 }
+    let told = s.tree_input(ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 60.0, y: TREE_PITCH * 6.5, rect, mods: ui.Mods {}, time_ns: 0 })
+    let .Send(.OpenMenu(m)) = told else { assert false; return }
+    assert m.of == .Checkout(AT_LEXER) && m.x == 78.0
+    update(mut s, .OpenMenu(m), mut ui.Cmds.new<Msg>())
+    assert s.errands == [Errand.FindApps]
+}
+
+test "a swipe turns to the next view once, and a scroll never does" {
+    let x = Rack.new()
+    let (px, py) = x.line_at(2)
+    x.input(.Wheel { x: px, y: py, dy: 40.0, dx: 6.0, precise: true })
+    assert x.app.rail == .Projects && x.app.swipe_pull() == 0.0
+    x.wait(200)
+    x.input(.Wheel { x: px, y: py, dy: 2.0, dx: 40.0, precise: true })
+    assert x.app.rail == .Projects && x.app.swipe_pull() == -40.0
+    x.input(.Wheel { x: px, y: py, dy: 2.0, dx: 40.0, precise: true })
+    assert x.app.rail == .Files && x.app.swipe_pull() == 0.0
+    x.input(.Wheel { x: px, y: py, dy: 0.0, dx: 200.0, precise: true })
+    assert x.app.rail == .Files
+    x.wait(200)
+    assert x.app.swipe == Swipe {}
+    x.input(.Wheel { x: px, y: py, dy: 0.0, dx: -90.0, precise: true })
+    assert x.app.rail == .Projects
+}
+
+test "past the first view the page gives a little and comes back" {
+    let x = Rack.new()
+    let (px, py) = x.line_at(2)
+    x.input(.Wheel { x: px, y: py, dy: 0.0, dx: -100.0, precise: true })
+    assert x.app.rail == .Projects && x.app.swipe_pull() == 25.0
+    x.wait(200)
+    assert x.app.swipe_pull() == 0.0
+}
+
+test "a mouse wheel that goes sideways does not turn the view" {
+    let x = Rack.new()
+    let (px, py) = x.line_at(2)
+    x.input(.Wheel { x: px, y: py, dy: 0.0, dx: 100.0, precise: false })
+    assert x.app.rail == .Projects
+}
+
+test "an icon file is read from any of its containers" {
+    let red = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255] }
+    let png = image.png_encode(red)?
+    let ico: Vec<u8> = [0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0, png.len().to_u8(), 0, 0, 0, 22, 0, 0, 0]
+    ico.push_bytes(png)
+    let icns: Vec<u8> = ['i', 'c', 'n', 's', 0, 0, 0, 0, 'i', 'c', '0', '7', 0, 0, 0, (png.len() + 8).to_u8()]
+    icns.push_bytes(png)
+    // One row of ink, blue-green-red-alpha, then the mask's.
+    let dib: Vec<u8> = [40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 128, 0, 0, 0, 0]
+    let old: Vec<u8> = [0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, dib.len().to_u8(), 0, 0, 0, 22, 0, 0, 0]
+    old.push_bytes(dib)
+    assert icon_pixels("a.png", png)?.pixels == red.pixels
+    assert icon_pixels("a.ico", ico)?.pixels == red.pixels
+    assert icon_pixels("a.icns", icns)?.pixels == red.pixels
+    assert icon_pixels("a.ico", old)?.pixels == [255, 0, 0, 128]
+    let drawn = icon_pixels("a.svg", std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 4\"><rect width=\"8\" height=\"4\" fill=\"#00f\"/></svg>"))?
+    assert drawn.w == 64 && drawn.h == 32
+    ico.truncate(30)
+    assert (try icon_pixels("a.ico", ico)) is .Err(_)
+}
+
+/// What the daemon reads for a request's own fields.
+priv fn sent_as(req: Req, name: str, read: |msgpack.Doc, msgpack.Node| -> str) -> str fails { msgpack.Error } {
+    let d = msgpack.Doc.decode(encode_request(7, req))?
+    let .Some(wrap) = d.get(d.root(), "Request") else { return "no request" }
+    let .Some(body) = d.get(wrap, "body") else { return "no body" }
+    let .Some(fields) = d.get(body, name) else { return "not $name" }
+    read(d, fields)
+}
+
+test "requests are written with the daemon's names" {
+    let rules: Vec<IgnoreRule> = [IgnoreRule { project: ATELIER, path: "/trees", scope: .Subtree }, IgnoreRule { project: ATELIER, path: "/one", scope: .Exact }]
+    assert sent_as(.SetWorktreeIgnores { project: ATELIER, rules }, "SetWorktreeIgnores", { d, n =>
+        let out: Vec<str> = []
+        if d.get(n, "rules") is .Some(list) {
+            let it = d.array_iter(list)
+            while it.next() is .Some(r) { out.push("${get_str(d, r, "path")} ${get_str(d, r, "scope")} ${get_id(d, r, "project_id") == ATELIER} ${get_str(d, r, "created_at").is_empty()}") }
+        }
+        std.text.join(out, ", ")
+    })? == "/trees subtree true false, /one exact true false"
+    assert sent_as(.MoveProject { project: NOTES, group: .Some(TOOLS) }, "MoveProject", { d, n => "${get_id(d, n, "project_id") == NOTES} ${get_id(d, n, "project_group_id") == TOOLS}" })? == "true true"
+    assert sent_as(.AddProjectToGroup { path: "/x", group: TOOLS }, "AddProjectToGroup", { d, n => "${get_str(d, n, "path")} ${get_id(d, n, "project_group_id") == TOOLS}" })? == "/x true"
+    assert sent_as(.RenameWorkspace { workspace: AT_MAIN, name: .Some("home") }, "RenameWorkspace", { d, n => get_str(d, n, "display_name") })? == "home"
+    assert sent_as(.SetProjectIconImage { project: NOTES, path: .Some("a.png") }, "SetProjectIconImage", { d, n => get_str(d, n, "path") })? == "a.png"
+}
+
+test "a session moved in its checkout moves in the list" {
+    let s = two_projects()
+    s.store.sessions.push(Session { id: Id { hi: 5, lo: 23 }, workspace: AT_MAIN, user_title: "logs" })
+    s.read_tree()
+    assert listed(s).contains("main -api -logs")
+    s.move_session(API, true)
+    assert listed(s).contains("main -logs -api")
+}
+
+test "a long list draws the rows in view, and the keys bring the cursor there" {
+    let x = Rack.new()
+    for i in 0..200u64 { x.app.store.projects.push(Project { id: Id { hi: 6, lo: i }, name: "p$i", group: TOOLS }) }
+    x.app.read_tree()
+    x.scene.invalidate()
+    x.paint()
+    x.input(.Focus { id: tree_id() })
+    let tall = (x.scene.rect_of(tree_id()) ?? ui.Rect.zero()).h
+    x.input(.Key { key: .End })
+    let strip = x.app.projects.tree.strip
+    let last = x.app.projects.tree.lines.len() - 1
+    assert x.app.projects.tree.cursor == .Some(x.app.projects.tree.lines[last].spot)
+    assert strip.at == height_of(x.app.projects.tree.tops) - tall
+    let at = strip.window(x.app.projects.tree.tops, x.app.win_h)
+    assert at.end == last + 1 && at.end - at.first < 30
+    x.input(.Wheel { x: 100.0, y: 400.0, dy: -56.0, precise: true })
+    assert x.app.projects.tree.strip.at == strip.at - 56.0
+}
+
+test "Choose… asks for the folder chooser, and its answer fills the field" {
+    let s = two_projects()
+    ask(mut s, .AddTo(TOOLS))
+    ask(mut s, .PickFolder)
+    assert s.errands == [Errand.PickFolder]
+    answer_with(mut s, "/dev/picked")
+    assert s.outbox[0] is .AddProjectToGroup { path, .. } && path == "/dev/picked"
+}
+
+test "a double click on a session's row asks for its new name, and on a checkout's does not" {
+    let x = Rack.new()
+    let .Some(ix) = x.app.projects.tree.lines.find_index({ l => l.spot == .Session(API) }) else { assert false; return }
+    let (cx, cy) = x.line_at(ix - 1)
+    for _ in 0..2 { x.input(.Down { x: cx, y: cy }); x.input(.Up { x: cx, y: cy }) }
+    assert x.app.dialog == .None
+    x.wait(1000)
+    let (px, py) = x.line_at(ix)
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.dialog == .None && x.app.session == API
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.dialog == .Prompt && x.app.ask.prompt is .Some(p) && p.act is .RenameSession(id) && id == API
+}
+
+test "the checkout on screen carries its project's pinned actions, which run and then stop" {
+    let s = two_projects()
+    let dev = Id { hi: 5, lo: 41 }
+    let lint = Id { hi: 5, lo: 42 }
+    s.store.actions = [ProjectAction { id: lint, project: ATELIER, label: "lint", position: 2 }, ProjectAction { id: dev, project: ATELIER, label: "dev", pinned: true, position: 1 }]
+    s.open_workspace(AT_PARSER)
+    assert [a.label.clone() for a in s.pinned_actions(AT_PARSER)] == ["dev"]
+    assert line_of(s.projects.tree.lines, .Actions(AT_PARSER)) is .Some(_)
+    assert line_of(s.projects.tree.lines, .Actions(AT_MAIN)) is .None
+    assert s.pinned_press(AT_PARSER, dev) is .Work(.RunAction(at, action)) && at == AT_PARSER && action == dev
+    let run = Id { hi: 5, lo: 43 }
+    s.store.sessions.push(Session { id: run, workspace: AT_PARSER, kind: .Task, run: .Some(ActionRun { action: dev }) })
+    assert s.pinned_press(AT_PARSER, dev) is .Work(.Kill(id)) && id == run
+    s.open_workspace(AT_MAIN)
+    assert line_of(s.projects.tree.lines, .Actions(AT_PARSER)) is .None && line_of(s.projects.tree.lines, .Actions(AT_MAIN)) is .Some(_)
+}
+
+test "an agent opened from the changes offers the way back to the file that was shown" {
+    let s = two_projects()
+    s.open_workspace(AT_MAIN)
+    s.git_shown()
+    s.show_changes([DiffFile { path: "a.rs" }, DiffFile { path: "b.rs" }])
+    s.reveal_change("b.rs")
+    assert s.git.current == 1
+    let c = ui.Cmds.new<Msg>()
+    s.projects_update(.Visit(DOCS), mut c)
+    assert s.center == .Session && s.session == DOCS
+    let .Some(o) = s.projects.return_diff else { fail std.NotFound {} }
+    assert o.agent == DOCS && o.workspace == AT_MAIN && o.path == "b.rs"
+    s.projects_update(.BackToDiff, mut c)
+    assert s.workspace == AT_MAIN && s.center == .Diff && s.git.page == .Changes && s.projects.return_diff is .None
+    s.show_changes([DiffFile { path: "a.rs" }, DiffFile { path: "b.rs" }])
+    assert s.git.current == 1
+}
+
+test "visiting another agent from elsewhere moves the way back to it" {
+    let s = two_projects()
+    s.open_workspace(AT_MAIN)
+    s.git_shown()
+    let c = ui.Cmds.new<Msg>()
+    s.projects_update(.Visit(DOCS), mut c)
+    s.projects_update(.Visit(API), mut c)
+    let .Some(o) = s.projects.return_diff else { fail std.NotFound {} }
+    assert o.agent == API && o.path.is_empty()
+}

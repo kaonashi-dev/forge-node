@@ -1,0 +1,57 @@
+namespace forge
+
+test "a path is quoted only when the shell would read it otherwise" {
+    assert quoted_paths(["/a/b-c_1.png"]) == .Some("/a/b-c_1.png ")
+    assert quoted_paths(["/a b/it's.png", "/ñ"]) == .Some("'/a b/it'\\''s.png' /ñ ")
+    assert quoted_paths(["/ok", "/a\nb"]) is .None
+    assert quoted_paths([]) is .None
+}
+
+test "files dropped on the sidebar or under a dialog are not typed" {
+    let s = App.new()
+    let c = ui.Cmds.new<Msg>()
+    s.term.id = Id { hi: 1, lo: 1 }
+    s.term.ready = true
+    s.link = .Up
+    update(mut s, .Dropped(["/x"], 10.0, 10.0), mut c)
+    assert s.outbox.is_empty()
+    update(mut s, .Dropped(["/x"], 600.0, 10.0), mut c)
+    assert s.outbox.len() == 1
+}
+
+test "the menu bar does nothing under a dialog" {
+    let s = App.new()
+    assert s.bar_msg("toggle_sidebar") is .ToggleSidebar
+    s.dialog = .About
+    assert s.bar_msg("toggle_sidebar") is .Nop
+}
+
+test "a pasted picture is saved for its owner alone, and never through a link" {
+    let saved = false
+    provide { std.sys.Host } {
+        saved = try { std.r#test.with_temp_dir("forge-clip") { dir => saves_privately(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert saved
+}
+
+priv fn saves_privately(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let png: Vec<u8> = [1, 2, 3]
+    let folder = "$dir/paste"
+    let path = save_picture(png, folder)?
+    let shut = std.sys.Fs.stat(path)?.mode & 0o777 == 0o600 && std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700
+    std.sys.Fs.create_dir_mode("$dir/open", 0o700)?
+    std.sys.Fs.symlink("$dir/open", "$dir/link")?
+    let through = try save_picture(png, "$dir/link")
+    shut && path.starts_with("$folder/paste-") && std.sys.Fs.read(path)? == png && through is .Err(_)
+}
+
+test "copied files win over the picture that comes with them" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        let w = ui.Window.headless(.Dark)
+        assert (try read_clip(w)) is .Ok(.Empty)
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([137u8, 80, 78, 71, 13, 10, 26, 10]))
+        assert (try read_clip(w)) is .Ok(.Picture(_))
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files(["/a.png"])
+        assert (try read_clip(w)) is .Ok(.Files(_))
+    }
+}

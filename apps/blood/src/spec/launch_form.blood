@@ -1,0 +1,226 @@
+namespace forge
+
+/// What both clients remember of the last launch.
+const SPEC_CODER_KEY: str = "ui.spec_run.coder"
+const SPEC_PLANNER_KEY: str = "ui.spec_run.planner"
+/// The one provider that drafts and plans.
+const SPEC_PLANNER: str = "claude"
+const PLANNER_EFFORT: str = "high"
+const CODER_EFFORT: str = "medium"
+const DOC_FORMS: [DocForm; 3] = [.Spec, .Adr, .TechDoc]
+const SOURCE_ROWS: u64 = 5
+/// The form without its source field, with a two-line refusal and some air around it.
+const LAUNCH_REST: f32 = 424.0
+
+@derive(Eq)
+pub enum LaunchMsg { Form(DocForm), Planner(u64), Coder(u64), Worktree(bool), Branch(str), Rounds(u64), Publish }
+
+/// The form that starts a run. What it starts from is the dialog's multi-line field.
+pub struct SpecLaunch {
+    /// A document only, or none for a whole run.
+    pub draft: Option<DocForm> = .None
+    pub planners: Vec<AgentChoice> = []
+    pub planner: u64 = 0
+    pub coders: Vec<AgentChoice> = []
+    pub coder: u64 = 0
+    pub worktree: bool = true
+    pub branch: str = ""
+    pub rounds: u64 = 3
+    pub publish: bool = false
+}
+
+pub fn App.ask_spec(mut s: App, draft: bool, mut c: ui.Cmds<Msg>) {
+    let here = s.workspace
+    let shown = if s.center == .File && is_markdown_path(s.files.path) { s.files.path.clone() } else { "" }
+    s.ask_spec_from(draft, here, shown, mut c)
+}
+
+/// Starts a run from the finished document on the page, in the checkout it was written for.
+pub fn App.run_document(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some(x) = s.spec.detail else { return }
+    let text = x.spec.clone() ?? ""
+    let here = x.run.workspace
+    s.ask_spec_from(false, here, text, mut c)
+}
+
+priv fn App.ask_spec_from(mut s: App, draft: bool, workspace: Id, source: str, mut c: ui.Cmds<Msg>) {
+    if s.store.workspace_ix(workspace) is .None { s.notify_about("Open a checkout first", "A spec run starts in one.", true); return }
+    let all = s.store.prompt_choices()
+    let planners = [x.clone() for x in all if x.agent.provider == SPEC_PLANNER]
+    let coders = planners.clone()
+    for x in all { if x.agent.provider != SPEC_PLANNER { coders.push(x.clone()) } }
+    let planner = s.kept_agent(planners, SPEC_PLANNER_KEY) ?? 0
+    let coder = s.kept_agent(coders, SPEC_CODER_KEY) ?? 0
+    s.spec.launch = .Some(SpecLaunch { draft: if draft { .Some(.Spec) } else { .None }, planners: move planners, planner, coders: move coders, coder })
+    update(mut s, .Dialog(.RunSpec), mut c)
+    s.ask.workspace = workspace
+    s.ask.area = TextArea.new(STANDARD_W - MODAL_PAD * 2.0 - AREA_PAD * 2.0, SOURCE_ROWS)
+    s.ask.area.set(source)
+}
+
+pub fn App.launch_update(mut s: App, move msg: LaunchMsg) {
+    let .Some(x) = std.mem.replace(mut s.spec.launch, .None) else { return }
+    match move msg {
+        .Form(form) => x.draft = .Some(form)
+        .Planner(ix) => if ix < x.planners.len() { x.planner = ix }
+        .Coder(ix) => if ix < x.coders.len() { x.coder = ix }
+        .Worktree(on) => x.worktree = on
+        .Branch(text) => x.branch = move text
+        .Rounds(n) => x.rounds = std.num.clamp(n, 1, ROUNDS_MOST)
+        .Publish => x.publish = !x.publish
+    }
+    s.spec.launch = .Some(move x)
+    s.ask.error = ""
+}
+
+priv fn pick_of(x: AgentChoice, effort: str) -> SpecPick {
+    SpecPick { agent: x.agent.clone(), effort: if x.agent.provider == SPEC_PLANNER { .Some(effort.clone()) } else { .None } }
+}
+
+/// The run the form asks for, or what it still needs.
+pub fn App.launch_request(s: App) -> Result<SpecAsk, str> {
+    let .Some(x) = s.spec.launch else { return .Err("Open the form again") }
+    let .Some(wx) = s.store.workspace_ix(s.ask.workspace) else { return .Err("This checkout is no longer listed") }
+    if x.planners.is_empty() { return .Err("Claude is not installed") }
+    let source: SpecSource = match move source_of(s.ask.area.text, s.store.workspaces[wx].path) { .Ok(found) => move found, .Err(why) => return .Err(move why) }
+    let name = source.name()
+    let typed = x.branch.trim()
+    if x.draft is .None && x.worktree && !typed.is_empty() && !plausible_branch(typed) { return .Err("$typed is not a branch name") }
+    let place: Placement = if x.draft is .None && x.worktree { .Worktree { branch: if typed.is_empty() { default_branch(name, s.now) } else { move typed }, base: "" } } else { .Checkout }
+    .Ok(SpecAsk {
+        workspace: s.ask.workspace, name: move name, source: move source, draft: x.draft
+        planner: pick_of(x.planners[x.planner], PLANNER_EFFORT), coder: pick_of(x.coders[x.coder], CODER_EFFORT)
+        options: SpecOptions { place: move place, rounds: x.rounds, publish_spec: x.publish }
+    })
+}
+
+/// How a choice of agent is written under these two keys; earlier installs left it in this form.
+priv fn remembered(x: AgentChoice) -> str { if x.agent.profile.is_none() { "$PROVIDER_PREFIX${x.agent.provider}" } else { x.agent.key() } }
+
+pub fn App.submit_spec(mut s: App) {
+    match move s.launch_request() {
+        .Err(why) => s.ask.error = move why
+        .Ok(ask) => {
+            let .Some(x) = s.spec.launch else { return }
+            let planner = remembered(x.planners[x.planner])
+            let coder = remembered(x.coders[x.coder])
+            let whole = x.draft is .None
+            s.submit_request(.StartSpecRun(move ask))
+            if s.ask.waiting is .None { return }
+            s.write_pref(SPEC_PLANNER_KEY, planner)
+            if whole { s.write_pref(SPEC_CODER_KEY, coder) }
+        }
+    }
+}
+
+/// The daemon names a missing file and nothing else, so what is wrong with it is said here.
+pub fn launch_refusal(req: Req, message: str) -> str {
+    if req is .StartSpecRun(x) && x.source is .File(path) && message == "spec file $path" { "There is no file to read at $path" } else { message.clone() }
+}
+
+// ---- Drawing
+
+/// The source gives way first when the window is low.
+priv fn App.source_h(s: App) -> f32 { std.num.clamp(s.win_h - LAUNCH_REST, AREA_LINE_H * 2.0 + AREA_PAD * 2.0, AREA_LINE_H * SOURCE_ROWS.to_f32() + AREA_PAD * 2.0) }
+
+pub struct Pick { pub label: str, pub on: bool, pub msg: SpecMsg }
+
+/// One of a group of which exactly one is chosen, on as many lines as `room` needs.
+pub fn pick_row(mut v: ui.View<Msg>, key: str, room: f32, picks: Vec<Pick>, t: Theme) {
+    let font = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_1 }) { mut v =>
+        let from: u64 = 0
+        while from < picks.len() {
+            let end = from
+            let used: f32 = 0.0
+            while end < picks.len() {
+                used += v.measure_text(picks[end].label, font) + 20.0 + SPACE_1
+                if used > room && end > from { break }
+                end += 1
+            }
+            v.row_at("line", from, ui.Box { h: .Hug, gap: SPACE_1 }) { mut v =>
+                for i in from..end {
+                    let on = picks[i].on
+                    let st = v.style(ui.Style {
+                        radius: RADIUS_SM, pad: ui.Insets.xy(10.0, 0.0), font, text_align: .Some(.Center), color: .Some(if on { t.text_strong } else { t.muted })
+                        bg: .Some(if on { t.surface_hi } else { ui.Color.clear() }), hover_bg: .Some(if on { t.surface_hi } else { t.hover }), border_w: 1.0, border: .Some(if on { t.border_strong } else { ui.Color.clear() })
+                    })
+                    v.button_box("p$i", picks[i].label, .Hug, .Fixed(22.0), st, .Spec(picks[i].msg.clone()))
+                    v.describe(if picks[i].on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                }
+            }
+            from = end
+        }
+    }
+}
+
+pub fn round_picks(chosen: u64, to: (u64) -> SpecMsg) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for n in 1..=ROUNDS_MOST { out.push(Pick { label: "$n", on: n == chosen, msg: to(n) }) }
+    out
+}
+
+priv fn choice_picks(choices: Vec<AgentChoice>, chosen: u64, coder: bool) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for i in 0..choices.len() {
+        let x = choices[i]
+        let label = if coder && x.agent.provider == SPEC_PLANNER { "${x.label} · $CODER_EFFORT" } else { x.label.clone() }
+        out.push(Pick { label: move label, on: i == chosen, msg: .Launch(if coder { .Coder(i) } else { .Planner(i) }) })
+    }
+    out
+}
+
+pub fn App.draw_run_spec(s: App, mut v: ui.View<Msg>) {
+    let .Some(x) = s.spec.launch else { return }
+    let t: view Theme = s.theme
+    let drafting = x.draft is .Some(_)
+    let wide = std.f32.min(STANDARD_W, s.win_w - MODAL_PAD * 2.0) - MODAL_PAD * 2.0
+    s.modal(mut v, if drafting { "Draft Spec" } else { "Run a spec" }, STANDARD_W, false) { mut v =>
+        modal_body(mut v, SIDEBAR_GAP) { mut v =>
+            if x.draft is .Some(form) {
+                labelled(mut v, "form", "Document", t) { mut v => pick_row(mut v, "p", wide, [Pick { label: f.label(), on: f == form, msg: .Launch(.Form(f)) } for f in DOC_FORMS], t) }
+            }
+            v.col("first", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                v.text("what", if drafting { "Source" } else { "Spec" }, v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
+                let hint = if drafting { "An idea, #123 or an issue link, a file, or a Claude artifact link" } else { "docs/spec.md, a Claude artifact link, or the spec itself" }
+                draw_area(mut v, "input", s.ask.area, hint, s.source_h(), t, { move m => .Ask(.Area(move m)) })
+            }
+            labelled(mut v, "planner", if drafting { "Drafter" } else { "Planner" }, t) { mut v =>
+                if x.planners.is_empty() { v.text_box("none", "The drafter and planner are Claude, and Claude is not installed.", .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+                else { pick_row(mut v, "p", wide, choice_picks(x.planners, x.planner, false), t) }
+            }
+            if !drafting { s.draw_coder_fields(mut v, x, wide) }
+            check_row(mut v, "publish", if drafting { "Also publish it as a Claude artifact" } else { "Also publish the spec as a Claude artifact" }, x.publish, t, .Spec(.Launch(.Publish)))
+            if s.ask.error.is_empty() {
+                v.text_box("note", if drafting {
+                    "A Claude drafter writes the document from the idea, issue, file or artifact and revises it each time you request changes. Approving it ends the run: nothing is planned, coded or written into the repository. It stays in the run, and as a Claude artifact if you ask for one."
+                } else {
+                    "A Claude drafter checks the spec and writes it with AC-n criteria. You pass three gates: the spec, the plan with the checks Forge will run, and the result. Nothing is committed or pushed unless you choose it at the plan gate."
+                }, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+            }
+            s.draw_error(mut v)
+        }
+        footer(mut v) { mut v =>
+            v.text("where", s.place(s.ask.workspace), v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            v.space()
+            cancel(mut v, t)
+            s.go(mut v, "Start", "Starting…", .Contrast, !x.planners.is_empty())
+        }
+    }
+}
+
+priv fn App.draw_coder_fields(s: App, mut v: ui.View<Msg>, x: SpecLaunch, wide: f32) {
+    let t: view Theme = s.theme
+    labelled(mut v, "coder", "Coder", t) { mut v =>
+        if x.coders.is_empty() { v.text("none", "No installed agent takes a prompt.", v.style(type_style(TEXT_XSMALL, FACE, t.warning.text))) }
+        else { pick_row(mut v, "p", wide, choice_picks(x.coders, x.coder, true), t) }
+    }
+    let half = wide / 2.0
+    v.col("place", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+        v.row("both", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            labelled(mut v, "where", "Where the coder works", t) { mut v => pick_row(mut v, "p", half, [Pick { label: "New worktree", on: x.worktree, msg: .Launch(.Worktree(true)) }, Pick { label: "This checkout", on: !x.worktree, msg: .Launch(.Worktree(false)) }], t) }
+            labelled(mut v, "rounds", "Review rounds", t) { mut v => pick_row(mut v, "p", half, round_picks(x.rounds, { n => .Launch(.Rounds(n)) }), t) }
+        }
+        if x.worktree { entry(mut v, "branch", "Branch. Empty: spec/<the run's name>", x.branch, t) { move text => .Spec(.Launch(.Branch(move text))) } }
+    }
+}

@@ -1,0 +1,181 @@
+namespace forge
+
+pub const COMPARE_RAIL_W: f32 = 230.0
+/// A row of the rail with the point between it and the next.
+pub const COMPARE_ROW_H: f32 = ROW_H + 1.0
+pub const COMMIT_ROW_H: f32 = 20.0
+pub const COMMITS_MAX_H: f32 = 180.0
+const BASE_W: f32 = 220.0
+const BASES_H: f32 = 320.0
+const CUT_H: f32 = 32.0
+
+/// What the compare page keeps around its diff: the commits and the note on files left out.
+pub fn App.compare_above_h(s: App) -> f32 {
+    let x = s.git.compare
+    let h: f32 = 0.0
+    if x.commits.len() > 0 { h += ROW_H }
+    if x.show_commits { h += commits_h(x.commits, x.commit_count) }
+    if x.truncated { h += CUT_H }
+    h
+}
+
+pub fn App.draw_branch_compare(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.git.compare
+    let select_x = s.compare_select_x(mut v)
+    v.stack("compare", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            s.draw_compare_header(mut v)
+            if x.error.len() > 0 { git_message_page(mut v, "bad", "Could not compare: ${x.error}", t) }
+            else if !x.loaded { git_message_page(mut v, "wait", if x.asked is .Some(_) { "Comparing branches…" } else { "Nothing compared yet." }, t) }
+            else if x.base_ref.len() == 0 { git_message_page(mut v, "nobase", "No base branch resolves here: no origin default, main or master. Pick one above.", t) }
+            else if x.files.len() == 0 { git_message_page(mut v, "clean", "No changes against this base.", t) }
+            else {
+                v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    s.draw_compare_rail(mut v)
+                    v.col("diff-side", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if x.commits.len() > 0 { s.draw_commits(mut v) }
+                        s.draw_pane(mut v, x.pane, s.size_of(.Compare))
+                        if x.truncated {
+                            v.row("cut", ui.Box { h: .Fixed(CUT_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+                                v.text("t", "Some files were over budget and are not listed.", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if x.menu { s.draw_bases(mut v, select_x) }
+    }
+}
+
+priv fn App.compare_branch(s: App, mut v: ui.View<Msg>) -> str {
+    let head = s.compare_head()
+    elide(mut v, if head.len() > 0 { head } else { "detached" }, ui.Font.sized(TEXT_SMALL, FACE_MEDIUM), 160.0)
+}
+
+priv fn App.compare_select_x(s: App, mut v: ui.View<Msg>) -> f32 {
+    let branch = s.compare_branch(mut v)
+    let left = s.title_left(mut v, SPACE_5)
+    left + v.measure_text(branch, ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)) + SPACE_4 * 2.0 + v.measure_text("→", ui.Font.sized(TEXT_SMALL, FACE))
+}
+
+priv fn App.draw_compare_header(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.git.compare
+    let pad = ui.Insets { left: s.title_left(mut v, SPACE_5), right: SPACE_5, top: 0.0, bottom: 0.0 }
+    v.row("header", ui.Box { h: .Fixed(GIT_HEAD_H), align: .Center, gap: SPACE_4, pad }) { mut v =>
+        v.text("branch", s.compare_branch(mut v), v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+        v.text("to", "→", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+        let base = x.base_label()
+        let st = v.style(ui.Style { radius: RADIUS_MD, bg: .Some(t.float), hover_bg: .Some(t.hover), border_w: 1.0, border: .Some(t.border_hi) })
+        v.row("base", ui.Box { w: .Fixed(BASE_W), h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: 10.0, right: SPACE_3, top: 0.0, bottom: 0.0 }, style: st }) { mut v =>
+            let name = elide(mut v, if base.len() > 0 { base } else { "base branch" }, ui.Font.sized(TEXT_UI, FACE), BASE_W - 40.0)
+            v.text("t", name, v.style(type_style(TEXT_UI, FACE, if base.len() > 0 { t.text } else { t.subtle })))
+            v.space()
+            glyph(mut v, "open", .ChevronDown, ICON_ROW, t.muted)
+        }
+        v.on_click(.Git(.Compare(.Menu(!x.menu))))
+        if x.loaded && s.centre_w() > 760.0 {
+            let faint = type_style(TEXT_XSMALL, FACE, t.subtle)
+            v.text("n", "${count_of(x.commit_count, "commit")} · ${count_of(x.files.len(), "file")}", v.style(faint))
+            v.text("a", "+${x.added}", v.style(type_style(TEXT_XSMALL, FACE, t.git_added)))
+            v.text("d", "−${x.deleted}", v.style(type_style(TEXT_XSMALL, FACE, t.git_deleted)))
+        }
+        v.space()
+        s.draw_layout_controls(mut v)
+        small_button(mut v, "again", if x.asked is .Some(_) { "Reading…" } else { "Reload" }, .Ghost, x.asked is .None, t, .Git(.Compare(.Reload)))
+    }
+}
+
+priv fn App.draw_compare_rail(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.git.compare
+    let n = x.files.len() + 1
+    let top = (x.files_y / COMPARE_ROW_H).floor()
+    let first = std.num.min(top.to_u64(), n - 1)
+    let shown = ((s.win_h - GIT_HEAD_H) / COMPARE_ROW_H).to_u64() + 3
+    let at = ui.ListAt { first, end: std.num.min(first + shown, n), anchor: first, top: top * COMPARE_ROW_H - x.files_y, sticky: .None, count: n }
+    v.col("rail", ui.Box { w: .Fixed(COMPARE_RAIL_W), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }, at) { mut v =>
+            for ix in at.first..at.end {
+                if ix == 0 {
+                    let st = v.style(ui.Style { radius: RADIUS_SM, bg: if x.selected is .None { .Some(t.hover) } else { .None }, hover_bg: .Some(t.hover) })
+                    v.row_ix(0, ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+                        v.text("t", "All files", v.style(type_style(TEXT_SMALL, FACE, t.text)))
+                    }
+                    v.on_click(.Git(.Compare(.File(.None))))
+                    continue
+                }
+                let file = ix - 1
+                let on = if x.selected is .Some(at) { at == file } else { false }
+                s.file_row(mut v, ix, x.files[file], FileRowLook { width: COMPARE_RAIL_W, on, dir: false, icon: 13.0, toned: true })
+                v.on_click(.Git(.Compare(.File(.Some(file)))))
+            }
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Git(.Compare(.FilesScrolled(dy))))
+        _ => .Pass
+    } }
+}
+
+priv fn App.draw_commits(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let x = s.git.compare
+    let since = if x.merge_base.len() > 0 { x.merge_base } else { "the merge base" }
+    v.row("toggle", ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0), style: v.style(ui.Style { radius: RADIUS_SM, hover_bg: .Some(t.hover) }) }) { mut v =>
+        v.text("t", elide(mut v, "Commits since $since", ui.Font.sized(TEXT_XSMALL, FACE), s.size_of(.Compare).w - 16.0), v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
+    }
+    v.on_click(.Git(.Compare(.Commits)))
+    if !x.show_commits { return }
+    v.scroll("commits", ui.Box { w: .Fill, h: .Fixed(commits_h(x.commits, x.commit_count)) }) { mut v =>
+        draw_commit_rows(mut v, x.commits, x.commit_count, s.size_of(.Compare).w, t)
+    }
+}
+
+/// A row for each commit, and one for how many of the `count` there are the daemon left out.
+pub fn draw_commit_rows(mut v: ui.View<Msg>, commits: Vec<CommitLine>, count: u64, w: f32, t: Theme) {
+    for i in 0..commits.len() {
+        v.row_ix(i, ui.Box { h: .Fixed(COMMIT_ROW_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+            v.text("id", commits[i].id, v.style(type_style(TEXT_UI, ui.FACE_MONO, t.subtle)))
+            v.text("s", elide(mut v, commits[i].subject, ui.Font.sized(TEXT_SMALL, FACE), w - 100.0), v.style(type_style(TEXT_SMALL, FACE, t.text)))
+        }
+    }
+    if count > commits.len() {
+        v.row("more", ui.Box { h: .Fixed(COMMIT_ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+            v.text("t", "${count - commits.len()} more", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+        }
+    }
+}
+
+priv fn App.draw_bases(s: App, mut v: ui.View<Msg>, left: f32) {
+    let t: view Theme = s.theme
+    let bases = s.compare_bases()
+    let shown = s.git.compare.base_label()
+    v.col("away", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true }) }) { _ => () }
+    v.on_click(.Git(.Compare(.Menu(false))))
+    v.col("menu-at", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left, right: 0.0, top: GIT_HEAD_H, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(ui.Style {
+            overlay: true, radius: RADIUS_LG, bg: .Some(t.float), border_w: 1.0, border: .Some(t.border_hi), clip_children: true
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35
+        })
+        let h = std.f32.min(bases.len().to_f32() * ROW_H + SPACE_2 * 2.0, BASES_H)
+        v.scroll("menu", ui.Box { w: .Fixed(BASE_W), h: .Fixed(h), pad: ui.Insets.all(SPACE_2), style: st }) { mut v =>
+            for i in 0..bases.len() {
+                let on = bases[i] == shown
+                v.row_ix(i, ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0), style: v.style(ui.Style { overlay: true, radius: RADIUS_SM, hover_bg: .Some(t.hover) }) }) { mut v =>
+                    v.text("t", elide(mut v, bases[i], ui.Font.sized(TEXT_UI, FACE), BASE_W - 50.0), v.style(type_style(TEXT_UI, FACE, if on { t.text_strong } else { t.text })))
+                    v.space()
+                    if on { glyph(mut v, "on", .Done, ICON_ROW, t.muted) }
+                }
+                v.on_click(.Git(.Compare(.Base(bases[i].clone()))))
+            }
+            if s.git.compare.bases_cut() {
+                v.row("cut", ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+                    v.text("t", "Some branches are not listed.", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+                }
+            }
+        }
+    }
+}

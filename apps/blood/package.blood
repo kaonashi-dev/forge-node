@@ -1,0 +1,28 @@
+Package {
+    name: "forge_blood"
+    toolchain: "0.0.23"
+    entry: "forge.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["clock_gettime_nsec_np", "forge_mac_*"]
+        macos: Link { c_sources: ["native/forge_mac.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AppKit"] }
+    } }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "msgpack", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+    ]
+}

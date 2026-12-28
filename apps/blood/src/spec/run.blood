@@ -1,0 +1,312 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum SpecStage { Drafting, SpecGate, Planning, PlanGate, Executing, Verifying, Reviewing, ResultGate, Done, Rejected, Exited, Unknown }
+
+/// `Short` folds the plan into the spec, so its first gate is also the plan's.
+@derive(Copy, Eq, Show)
+pub enum SpecRoute { Short, Standard, Full }
+
+/// What a draft-only run writes. It ends when a person approves the document.
+@derive(Copy, Eq, Show)
+pub enum DocForm { Spec, Adr, TechDoc }
+
+/// What the coder hands over at the end.
+@derive(Copy, Eq, Show)
+pub enum Delivery { NoCommit, Commit, DraftPr }
+
+/// Where the coder works. An empty `base` is the checkout's own commit.
+@derive(Eq)
+pub enum Placement { Checkout, Worktree { branch: str, base: str } }
+
+@derive(Copy, Eq, Show)
+pub enum SpecRole { Drafter, Planner, Coder, Check }
+
+@derive(Copy, Eq, Show)
+pub enum RunOutcome { Done, Concerns, NeedsDecision, Blocked }
+
+/// What a person allows the coder, as chosen at the start and again at the plan gate.
+@derive(Eq)
+pub struct SpecOptions {
+    pub place: Placement
+    pub delivery: Delivery = .NoCommit
+    pub rounds: u64 = 3
+    pub forge_review: bool = true
+    pub session_per_stage: bool = false
+    pub publish_spec: bool = false
+    pub publish_report: bool = false
+    pub checks_offline: bool = false
+}
+
+/// A session of the run. A round of 0 is before the coder's first.
+@derive(Copy, Eq)
+pub struct SpecSeat { pub role: SpecRole, pub session: Id, pub stage: SpecStage, pub round: u64 }
+
+/// One command Forge ran.
+pub struct SpecCheck {
+    /// `AC-n`, or `gate`.
+    pub criterion: str
+    pub task: u64 = 0
+    pub round: u64 = 0
+    pub command: str = ""
+    /// None when it could not run, which is no failure of the code.
+    pub exit_code: Option<i64> = .None
+    pub timed_out: bool = false
+    pub not_verified: Option<str> = .None
+    pub not_sandboxed: Option<str> = .None
+    pub ms: u64 = 0
+}
+
+/// Criteria, or a document's sections, against the save before.
+pub struct SpecChanges { pub added: Vec<str> = [], pub removed: Vec<str> = [], pub changed: Vec<str> = [] }
+
+/// A risk Forge thinks the source points at.
+pub struct RiskHint { pub name: str, pub why: str }
+
+pub struct SpecRun {
+    pub id: Id
+    pub project: Id = Id {}
+    /// The checkout it was started from.
+    pub workspace: Id = Id {}
+    pub name: str = ""
+    pub stage: SpecStage = .Drafting
+    pub draft: Option<DocForm> = .None
+    pub route: SpecRoute = .Standard
+    pub options: SpecOptions
+    pub seats: Vec<SpecSeat> = []
+    /// Where the coder works, once the plan gate placed it.
+    pub coder_workspace: Id = Id {}
+    pub tasks: u64 = 0
+    pub task: u64 = 0
+    pub round: u64 = 0
+    pub checks: Vec<SpecCheck> = []
+    pub deviations: Vec<str> = []
+    pub review: Id = Id {}
+    pub spec_url: Option<str> = .None
+    pub report_url: Option<str> = .None
+    pub outcome: Option<RunOutcome> = .None
+    pub manual_checked: Vec<str> = []
+    /// Why it waits for a person outside a gate, or how it failed.
+    pub attention: Option<str> = .None
+    /// The last text a person's decision sent to an agent.
+    pub last_reason: Option<str> = .None
+    pub warnings: Vec<str> = []
+    /// None while the document was saved only once.
+    pub changes: Option<SpecChanges> = .None
+    pub hints: Vec<RiskHint> = []
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    /// `updated` as the daemon wrote it: two saves can share a second.
+    pub stamp: str = ""
+}
+
+/// A run with what its files hold.
+pub struct SpecDetail {
+    pub run: SpecRun
+    pub spec: Option<str> = .None
+    pub research: Option<str> = .None
+    pub plan: Option<str> = .None
+    pub report: Option<str> = .None
+    pub exit: Option<str> = .None
+    /// The criterion and the command Forge will run for it.
+    pub planned: Vec<(str, str)> = []
+    /// Commands that stand for several criteria at once.
+    pub shared: Vec<str> = []
+    /// What only a person can check.
+    pub manual: Vec<str> = []
+}
+
+// ---- What a run says about itself
+
+pub fn SpecStage.at_gate(x: SpecStage) -> bool { x is .SpecGate | .PlanGate | .ResultGate }
+
+pub fn SpecStage.closed(x: SpecStage) -> bool { x is .Done | .Rejected | .Exited }
+
+pub fn SpecStage.says(x: SpecStage) -> str {
+    match x {
+        .Drafting => "Drafting the spec"
+        .SpecGate => "Spec gate"
+        .Planning => "Planning"
+        .PlanGate => "Plan gate"
+        .Executing => "Coding"
+        .Verifying => "Running checks"
+        .Reviewing => "Reviewing"
+        .ResultGate => "Result gate"
+        .Done => "Done"
+        .Rejected => "Rejected"
+        .Exited => "Ended without a spec"
+        .Unknown => "A stage this version does not know"
+    }
+}
+
+/// A draft-only run has one gate and no rounds, so its stages read as a document's.
+priv fn SpecStage.says_of_draft(x: SpecStage) -> str {
+    match x {
+        .Drafting => "Drafting"
+        .SpecGate => "Waiting for your approval"
+        .Done => "Approved"
+        .Exited => "Ended without a document"
+        _ => x.says()
+    }
+}
+
+pub fn DocForm.label(x: DocForm) -> str { match x { .Spec => "Spec", .Adr => "ADR", .TechDoc => "Technical doc" } }
+
+pub fn DocForm.wire(x: DocForm) -> str { match x { .Spec => "spec", .Adr => "adr", .TechDoc => "tech_doc" } }
+
+pub fn SpecRole.label(x: SpecRole) -> str { match x { .Drafter => "Drafter", .Planner => "Planner", .Coder => "Coder", .Check => "Check" } }
+
+pub fn Delivery.label(x: Delivery) -> str { match x { .NoCommit => "No commit", .Commit => "Commit on its branch", .DraftPr => "Draft PR after G3" } }
+
+pub fn RunOutcome.says(x: RunOutcome) -> str {
+    match x { .Done => "Done", .Concerns => "Done, with concerns", .NeedsDecision => "Needs your decision", .Blocked => "Blocked" }
+}
+
+pub fn SpecRun.stage_says(r: SpecRun) -> str { if r.draft is .Some(_) { r.stage.says_of_draft() } else { r.stage.says() } }
+
+pub fn SpecRun.progress(r: SpecRun) -> str {
+    if r.draft is .Some(form) { return "${form.label()} · ${r.stage_says()}" }
+    if r.stage.closed() { return r.stage_says() }
+    if r.round == 0 { "${r.stage_says()} · up to ${count_of(r.options.rounds, "round")}" } else { "${r.stage_says()} · round ${r.round}/${r.options.rounds}" }
+}
+
+/// Whether it waits for a person: at a gate, or stuck outside one.
+pub fn SpecRun.waits(r: SpecRun) -> bool { r.stage.at_gate() || (r.attention is .Some(_) && !r.stage.closed()) }
+
+pub fn SpecCheck.passed(c: SpecCheck) -> bool { c.exit_code == .Some(0) && !c.timed_out }
+
+/// How a check ended. One that could not run says so: it is neither a pass nor a failure.
+pub fn SpecCheck.verdict(c: SpecCheck) -> (str, ToneKind) {
+    if c.timed_out { return ("timed out", .Danger) }
+    match c.exit_code {
+        .Some(0) => ("passed", .Success)
+        .Some(n) => ("exit $n", .Danger)
+        .None => ("not verified", .Warning)
+    }
+}
+
+// ---- Off the wire
+
+priv fn spec_stage_of(text: str) -> SpecStage {
+    match text {
+        "drafting" => .Drafting
+        "spec_gate" => .SpecGate
+        "planning" => .Planning
+        "plan_gate" => .PlanGate
+        "executing" => .Executing
+        "verifying" => .Verifying
+        "reviewing" => .Reviewing
+        "result_gate" => .ResultGate
+        "done" => .Done
+        "rejected" => .Rejected
+        "exited" => .Exited
+        _ => .Unknown
+    }
+}
+
+priv fn doc_form_of(text: str) -> Option<DocForm> {
+    match text { "spec" => .Some(.Spec), "adr" => .Some(.Adr), "tech_doc" => .Some(.TechDoc), _ => .None }
+}
+
+priv fn decode_spec_options(d: msgpack.Doc, n: msgpack.Node) -> SpecOptions {
+    let place: Placement = .Checkout
+    if d.get(n, "placement") is .Some(p) && get_str(d, p, "kind") == "worktree" { place = .Worktree { branch: get_str(d, p, "branch"), base: get_str(d, p, "base") } }
+    SpecOptions {
+        place: move place
+        delivery: match get_str(d, n, "delivery") { "commit" => .Commit, "draft_pr" => .DraftPr, _ => .NoCommit }
+        rounds: get_u64(d, n, "rounds")
+        forge_review: get_bool(d, n, "forge_review")
+        session_per_stage: get_bool(d, n, "session_per_stage")
+        publish_spec: get_bool(d, n, "publish_spec")
+        publish_report: get_bool(d, n, "publish_report")
+        checks_offline: get_bool(d, n, "checks_offline")
+    }
+}
+
+priv fn decode_spec_seat(d: msgpack.Doc, n: msgpack.Node) -> SpecSeat {
+    SpecSeat {
+        role: match get_str(d, n, "role") { "drafter" => .Drafter, "planner" => .Planner, "coder" => .Coder, _ => .Check }
+        session: get_id(d, n, "session_id"), stage: spec_stage_of(get_str(d, n, "stage")), round: get_u64(d, n, "round")
+    }
+}
+
+priv fn decode_spec_check(d: msgpack.Doc, n: msgpack.Node) -> SpecCheck {
+    SpecCheck {
+        criterion: get_str(d, n, "criterion"), task: get_u64(d, n, "task"), round: get_u64(d, n, "round"), command: get_str(d, n, "command")
+        exit_code: match d.get(n, "exit_code") { .Some(x) => d.as_int64(x), .None => .None }
+        timed_out: get_bool(d, n, "timed_out"), not_verified: get_opt_str(d, n, "not_verified")
+        not_sandboxed: get_opt_str(d, n, "not_sandboxed"), ms: get_u64(d, n, "duration_ms")
+    }
+}
+
+pub fn decode_spec_run(d: msgpack.Doc, n: msgpack.Node) -> SpecRun {
+    let options = match d.get(n, "options") { .Some(x) => decode_spec_options(d, x), .None => SpecOptions { place: .Checkout } }
+    let r = SpecRun { id: get_id(d, n, "id"), options: move options }
+    r.project = get_id(d, n, "project_id")
+    r.workspace = get_id(d, n, "workspace_id")
+    r.name = get_str(d, n, "name")
+    r.stage = spec_stage_of(get_str(d, n, "stage"))
+    r.draft = doc_form_of(get_str(d, n, "draft"))
+    r.route = match get_str(d, n, "route") { "short" => .Short, "full" => .Full, _ => .Standard }
+    if d.get(n, "sessions") is .Some(list) { let it = d.array_iter(list); while it.next() is .Some(x) { r.seats.push(decode_spec_seat(d, x)) } }
+    r.coder_workspace = get_id(d, n, "coder_workspace_id")
+    if d.get(n, "tasks") is .Some(list) { let it = d.array_iter(list); while it.next() is .Some(_) { r.tasks += 1 } }
+    r.task = get_u64(d, n, "current_task")
+    r.round = get_u64(d, n, "round")
+    if d.get(n, "checks") is .Some(list) { let it = d.array_iter(list); while it.next() is .Some(x) { r.checks.push(decode_spec_check(d, x)) } }
+    r.deviations = get_strs(d, n, "deviations")
+    r.review = get_id(d, n, "review_id")
+    r.spec_url = get_opt_str(d, n, "spec_artifact_url")
+    r.report_url = get_opt_str(d, n, "report_artifact_url")
+    r.outcome = match get_str(d, n, "outcome") { "done" => .Some(.Done), "done_with_concerns" => .Some(.Concerns), "needs_decision" => .Some(.NeedsDecision), "blocked" => .Some(.Blocked), _ => .None }
+    r.manual_checked = get_strs(d, n, "manual_checked")
+    r.attention = get_opt_str(d, n, "attention")
+    r.last_reason = get_opt_str(d, n, "last_reason")
+    r.warnings = get_strs(d, n, "spec_warnings")
+    if d.get(n, "spec_changes") is .Some(x) && d.kind(x) == .Map {
+        r.changes = .Some(SpecChanges { added: get_strs(d, x, "added"), removed: get_strs(d, x, "removed"), changed: get_strs(d, x, "changed") })
+    }
+    if d.get(n, "suggested_risks") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { r.hints.push(RiskHint { name: get_str(d, x, "hypothesis"), why: get_str(d, x, "reason") }) }
+    }
+    r.created = get_time(d, n, "created_at")
+    r.updated = get_time(d, n, "updated_at")
+    r.stamp = get_str(d, n, "updated_at")
+    r
+}
+
+pub fn decode_spec_detail(d: msgpack.Doc, n: msgpack.Node) -> Option<SpecDetail> {
+    let .Some(run) = d.get(n, "run") else { return .None }
+    let x = SpecDetail { run: decode_spec_run(d, run) }
+    x.spec = get_opt_str(d, n, "spec")
+    x.research = get_opt_str(d, n, "research")
+    x.plan = get_opt_str(d, n, "plan")
+    x.report = get_opt_str(d, n, "report")
+    x.exit = get_opt_str(d, n, "exit")
+    if d.get(n, "planned_checks") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(pair) {
+            let parts = d.array_iter(pair)
+            if parts.next() is .Some(id) && parts.next() is .Some(command) { x.planned.push((node_str(d, id), node_str(d, command))) }
+        }
+    }
+    x.shared = get_strs(d, n, "shared_checks")
+    x.manual = get_strs(d, n, "manual_checks")
+    .Some(move x)
+}
+
+// ---- The store's runs
+
+pub fn Store.spec_run_ix(s: Store, id: Id) -> Option<u64> { s.spec_runs.find_index({ r => r.id == id }) }
+
+pub fn Store.read_spec_runs(mut s: Store, d: msgpack.Doc, n: msgpack.Node) {
+    s.spec_runs.clear()
+    let .Some(list) = d.get(n, "spec_runs") else { return }
+    let it = d.array_iter(list)
+    while it.next() is .Some(x) { s.spec_runs.push(decode_spec_run(d, x)) }
+}
+
+pub fn Store.put_spec_run(mut s: Store, move r: SpecRun) {
+    match s.spec_run_ix(r.id) { .Some(i) => s.spec_runs[i] = move r, .None => s.spec_runs.push(move r) }
+}

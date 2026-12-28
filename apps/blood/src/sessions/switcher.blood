@@ -1,0 +1,185 @@
+namespace forge
+
+const SWITCHER_KEPT: u64 = 64
+/// Sessions of other checkouts that ⌃Tab reaches.
+const FOREIGN_SHOWN: u64 = 3
+/// How long ⌃ stays down before the list shows; a quick tap switches without it.
+const SHOW_AFTER_MS: i64 = 180
+/// A control can take the keyboard only once it has been drawn.
+pub const TAKE_KEYS_MS: i64 = 1
+
+const SWITCHER_W: f32 = 420.0
+const SWITCHER_ROW_H: f32 = 30.0
+const SWITCHER_ROWS: u64 = 12
+
+/// A ⌃Tab in progress.
+pub struct Switch {
+    pub targets: Vec<Id>
+    /// Where the other checkouts' sessions start in `targets`.
+    pub foreign_at: u64
+    pub at: u64
+    pub shown: bool = false
+}
+
+pub fn switcher_node() -> ui.Id { ui.key("root").child("switcher") }
+
+/// Puts a session at the front of the ones looked at.
+pub fn Sessions.touch(mut x: Sessions, id: Id) {
+    if id.is_none() { return }
+    x.recent.retain { y => y != id }
+    let _ = (try x.recent.insert(0, id)).ok()
+    x.recent.truncate(SWITCHER_KEPT)
+}
+
+priv fn App.is_running_elsewhere(s: App, id: Id) -> bool {
+    let .Some(ix) = s.store.session_ix(id) else { return false }
+    let x = s.store.sessions[ix]
+    x.workspace != s.workspace && !x.background && x.kind != .Editor && !x.terminal.is_none()
+}
+
+/// This checkout's sessions, last used first, then a few live ones of other checkouts; and where
+/// those start.
+pub fn App.switch_targets(s: App) -> (Vec<Id>, u64) {
+    let out: Vec<Id> = []
+    let left: std.Set<Id> = std.Set.new()
+    for ix in s.tabs() { left.insert(s.store.sessions[ix].id) }
+    if left.remove(s.session) { out.push(s.session) }
+    for id in s.sessions.recent { if left.remove(id) { out.push(id) } }
+    for ix in s.tabs() { let id = s.store.sessions[ix].id; if left.remove(id) { out.push(id) } }
+    let own = out.len()
+    let most = own + FOREIGN_SHOWN
+    for id in s.sessions.recent { if out.len() < most && s.is_running_elsewhere(id) { out.push(id); left.insert(id) } }
+    for i in 0..s.store.sessions.len() {
+        let id = s.store.sessions[i].id
+        if out.len() < most && s.is_running_elsewhere(id) && !left.contains(id) { out.push(id) }
+    }
+    (out, own)
+}
+
+/// Shows the list, with the mark moved by `to`.
+pub fn Sessions.point_switch(mut x: Sessions, to: |u64| -> u64) {
+    let .Some(held) = std.mem.replace(mut x.switch, .None) else { return }
+    held.at = to(held.at)
+    held.shown = true
+    x.switch = .Some(move held)
+}
+
+pub fn App.step_switch(mut s: App, forward: bool, mut c: ui.Cmds<Msg>) {
+    if s.sessions.switch is .Some(held) {
+        let n = held.targets.len()
+        s.sessions.point_switch({ at => if forward { (at + 1) % n } else { (at + n - 1) % n } })
+        return
+    }
+    let (targets, foreign_at) = s.switch_targets()
+    // From a file or a diff the session just left comes first, so one tap goes back to it.
+    let first: u64 = if s.center == .Session { 1 } else { 0 }
+    if targets.len() <= first { return }
+    s.sessions.switches += 1
+    let n = s.sessions.switches
+    let at = if forward { first } else { targets.len() - 1 }
+    s.sessions.switch = .Some(Switch { targets: move targets, foreign_at, at })
+    c.after(std.time.millis(TAKE_KEYS_MS), .Sessions(.TakeKeys))
+    c.after(std.time.millis(SHOW_AFTER_MS), .Sessions(.Reveal(n)))
+}
+
+pub fn App.commit_switch(mut s: App) {
+    let .Some(held) = std.mem.replace(mut s.sessions.switch, .None) else { return }
+    let id = held.targets[held.at]
+    s.open_session(id)
+    // It may have closed under the list, or be the one already here.
+    s.term.want_focus = !s.term.id.is_none()
+}
+
+pub fn App.cancel_switch(mut s: App, mut c: ui.Cmds<Msg>) {
+    if s.sessions.switch is .None { return }
+    s.sessions.switch = .None
+    if s.center == .File { c.focus(code_node()) } else { s.term.want_focus = !s.term.id.is_none() }
+}
+
+/// The window lost the keyboard, so nobody will hear ⌃ come up.
+pub fn App.sessions_let_go(mut s: App) {
+    if s.sessions.switch is .None { return }
+    s.sessions.switch = .None
+    s.term.want_focus = !s.term.id.is_none()
+}
+
+/// Drops sessions that are gone from the list being held.
+pub fn App.settle_switch(mut s: App) {
+    let here: std.Set<Id> = std.Set.new()
+    for x in s.store.sessions { here.insert(x.id) }
+    s.sessions.recent.retain { id => here.contains(id) }
+    let .Some(held) = std.mem.replace(mut s.sessions.switch, .None) else { return }
+    let own: u64 = 0
+    for i in 0..held.foreign_at { if here.contains(held.targets[i]) { own += 1 } }
+    held.foreign_at = own
+    held.targets.retain { id => here.contains(id) }
+    if held.targets.is_empty() { return }
+    held.at = std.num.min(held.at, held.targets.len() - 1)
+    s.sessions.switch = .Some(move held)
+}
+
+// ---- Drawing
+
+/// The list stays while a modifier of the chord that opened it is down.
+pub fn holds_switch(mods: ui.Mods) -> bool { mods.ctrl || mods.opt || mods.cmd }
+
+priv fn App.switcher_input(s: App, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, .. } => match key {
+            _ if s.prefs.keys.window_action(Chord { key, mods: e.mods }) == .Some(.SwitchNext) => .Send(.Sessions(.Step(true)))
+            _ if s.prefs.keys.window_action(Chord { key, mods: e.mods }) == .Some(.SwitchBack) => .Send(.Sessions(.Step(false)))
+            .Tab => .Send(.Sessions(.Step(!e.mods.shift)))
+            .Down | .Right => .Send(.Sessions(.Step(true)))
+            .Up | .Left => .Send(.Sessions(.Step(false)))
+            .Enter | .Space => .Send(.Sessions(.Commit))
+            .Escape => .Send(.Sessions(.Cancel))
+            _ => .Take
+        }
+        .Mods => if holds_switch(e.mods) { .Take } else { .Send(.Sessions(.Commit)) }
+        .Down { .. } => .Send(.Sessions(.Cancel))
+        .Wheel { .. } | .Text { .. } => .Take
+        _ => .Pass
+    }
+}
+
+/// The window over everything while ⌃ is held. It takes the keyboard at once, so it hears ⌃ come
+/// up, and shows its list after a moment.
+pub fn App.draw_switcher(s: App, mut v: ui.View<Msg>) {
+    let .Some(held) = s.sessions.switch else { return }
+    let t: view Theme = s.theme
+    v.col("switcher", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        if !held.shown { return }
+        let st = v.style(ui.Style { fade_enter: true, ..floating(t, RADIUS_LG) })
+        v.col("card", ui.Box { w: .Fixed(SWITCHER_W), h: .Hug, gap: SPACE_4, pad: ui.Insets.all(SIDEBAR_GAP), style: st }) { mut v =>
+            v.row("head", ui.Box { h: .Hug, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v => v.text("t", "Switch session", v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, t.subtle))) }
+            v.col("rows", ui.Box { h: .Hug, gap: SPACE_1 }) { mut v =>
+                let n = held.targets.len()
+                let first = std.num.min(held.at.saturating_sub(SWITCHER_ROWS - 1), n.saturating_sub(SWITCHER_ROWS))
+                for i in first..std.num.min(first + SWITCHER_ROWS, n) { s.switcher_row(mut v, i, held) }
+            }
+            v.row("foot", ui.Box { h: .Hug, pad: ui.Insets.xy(SPACE_4, 0.0) }) { mut v =>
+                v.text("k", "${s.prefs.keys.label(.SwitchNext)} steps · release commits · esc cancels", v.style(type_style(TEXT_SMALL, FACE, t.subtle)))
+            }
+        }
+    }
+    v.on_input { move e => s.switcher_input(e) }
+}
+
+priv fn App.switcher_row(s: App, mut v: ui.View<Msg>, i: u64, held: Switch) {
+    let .Some(ix) = s.store.session_ix(held.targets[i]) else { return }
+    let t: view Theme = s.theme
+    let x = s.store.sessions[ix]
+    let on = i == held.at
+    let small = ui.Font.sized(TEXT_XSMALL, FACE)
+    let room = SWITCHER_W - (SIDEBAR_GAP + SPACE_4) * 2.0 - ICON_ROW - SPACE_4 * 2.0
+    let note = if i >= held.foreign_at { elide(mut v, s.place(x.workspace), small, room * 0.5) } else { "" }
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: if on { .Some(t.wash(t.float)) } else { .None }, hover_bg: .Some(t.wash(t.float)) })
+    v.row_at("r", i, ui.Box { w: .Fill, h: .Fixed(SWITCHER_ROW_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        glyph(mut v, "i", session_glyph(x, on), ICON_ROW, t.muted)
+        let face = type_style(TEXT_UI, if on { FACE_MEDIUM } else { FACE }, if on { t.text } else { t.muted })
+        v.text("t", elide(mut v, x.label(), face.font, room - v.measure_text(note, small)), v.style(face))
+        v.space()
+        if !note.is_empty() { v.text("n", note, v.style(type_style(TEXT_XSMALL, FACE, t.subtle))) }
+    }
+    v.on_click(.Sessions(.Pick(i)))
+}

@@ -1,0 +1,402 @@
+namespace forge
+
+pub const BOLD: u32 = 1
+pub const ITALIC: u32 = 2
+pub const UNDERLINE: u32 = 4
+pub const INVERSE: u32 = 8
+pub const DIM: u32 = 16
+pub const STRIKEOUT: u32 = 32
+pub const HIDDEN: u32 = 64
+pub const WIDE: u32 = 128
+pub const WIDE_SPACER: u32 = 256
+
+/// Set on a `Cell.glyph` that indexes `Grid.clusters` instead of naming one scalar.
+pub const CLUSTER: u32 = 0x8000_0000
+
+const BLANK: u32 = 32
+const MAX_CELLS: u64 = 1_000_000
+const MAX_COLS: u64 = 4096
+
+/// Colours keep the daemon's packing: 0 default, 1..=256 indexed, 0x01RRGGBB direct.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub glyph: u32 = 32
+    pub fg: u32 = 0
+    pub bg: u32 = 0
+    pub flags: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorShape { Block, Underline, Beam, Hidden }
+
+@derive(Copy, Eq)
+pub struct Cursor {
+    pub line: u64 = 0
+    pub col: u64 = 0
+    pub shape: CursorShape = .Block
+    pub visible: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct Modes {
+    pub alt_screen: bool = false
+    pub bracketed_paste: bool = false
+    pub app_cursor: bool = false
+    pub app_keypad: bool = false
+    /// 0 off, 1 buttons, 2 buttons and drags, 3 every motion.
+    pub mouse: u8 = 0
+    pub mouse_sgr: bool = false
+    pub focus_events: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Applied { Applied, Stale, NeedsResync }
+
+/// The passive replica of one daemon terminal. There is no VT engine here: rows arrive rendered.
+pub struct Grid {
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub cells: Vec<Cell> = []
+    /// The value of `rev` when each visible row last changed.
+    pub row_rev: Vec<u64> = []
+    pub wrapped: Vec<bool> = []
+    pub clusters: Vec<str> = []
+    priv cluster_ix: Map<str, u32> = []
+    pub cursor: Cursor = Cursor {}
+    pub modes: Modes = Modes {}
+    pub seq: u64 = 0
+    pub history_len: u64 = 0
+    pub history_gen: u64 = 0
+    /// A contiguous block of history, starting at the absolute line `held_from`.
+    pub held: Vec<Cell> = []
+    held_wrapped: Vec<bool> = []
+    pub held_from: u64 = 0
+    pub held_rows: u64 = 0
+    /// The value of `rev` when the held block was read.
+    pub held_rev: u64 = 0
+    pub rev: u64 = 0
+}
+
+pub fn Grid.new() -> Grid { Grid {} }
+
+/// The row `up` lines above the live screen's top (1 is the newest history line), when held.
+pub fn Grid.held_row(g: Grid, up: u64) -> Option<u64> {
+    if up == 0 || up > g.history_len { return .None }
+    let line = g.history_len - up
+    if line < g.held_from || line >= g.held_from + g.held_rows { return .None }
+    .Some(line - g.held_from)
+}
+
+/// The cells of a line counted from the live top, when the replica holds them.
+pub fn Grid.line_at(g: Grid, line: i64, col: u64) -> Cell {
+    if col >= g.cols { return Cell {} }
+    if line >= 0 {
+        let row = line.to_u64()
+        return if row < g.rows { g.cells[row * g.cols + col] } else { Cell {} }
+    }
+    match g.held_row((0 - line).to_u64()) {
+        .Some(row) => g.held[row * g.cols + col]
+        .None => Cell {}
+    }
+}
+
+/// Whether a line goes on into the next one with no break between them.
+pub fn Grid.wraps(g: Grid, line: i64) -> bool {
+    if line >= 0 { return line + 1 < g.rows.to_i64() && g.wrapped[line.to_u64()] }
+    match g.held_row((0 - line).to_u64()) { .Some(row) => g.held_wrapped[row], .None => false }
+}
+
+pub fn Grid.push_glyph(g: Grid, c: Cell, mut out: str) {
+    if c.glyph & CLUSTER != 0 {
+        out.push(g.clusters[(c.glyph & 0x7FFF_FFFF).to_u64()])
+    } else {
+        out.push_scalar(c.glyph)
+    }
+}
+
+/// The single scalar `raw` encodes, or none when it holds a longer cluster.
+priv fn one_scalar(raw: [u8]) -> Option<u32> {
+    if raw.len == 0 { return .Some(BLANK) }
+    let a = raw[0].to_u32()
+    if a < 0x80 { return if raw.len == 1 { .Some(a) } else { .None } }
+    if a >= 0xF0 {
+        if raw.len != 4 { return .None }
+        return .Some(((a & 7) << 18) | ((raw[1].to_u32() & 63) << 12) | ((raw[2].to_u32() & 63) << 6) | (raw[3].to_u32() & 63))
+    }
+    if a >= 0xE0 {
+        if raw.len != 3 { return .None }
+        return .Some(((a & 15) << 12) | ((raw[1].to_u32() & 63) << 6) | (raw[2].to_u32() & 63))
+    }
+    if raw.len != 2 { return .None }
+    .Some(((a & 31) << 6) | (raw[1].to_u32() & 63))
+}
+
+priv fn Grid.glyph_of(mut g: Grid, raw: [u8]) -> u32 {
+    if one_scalar(raw) is .Some(c) { return c }
+    let text = std.text.from_utf8_lossy(raw)
+    if g.cluster_ix.get_view_str(text) is .Some(ix) { return ix | CLUSTER }
+    let ix = g.clusters.len().to_u32()
+    g.clusters.push(text.clone())
+    g.cluster_ix.put(move text, ix)
+    ix | CLUSTER
+}
+
+priv fn Grid.read_cell(mut g: Grid, mut r: msgpack.Reader) -> Cell fails { msgpack.Error } {
+    let _ = r.read_array_len()?
+    let glyph = g.glyph_of(r.read_str_bytes()?)
+    let fg = r.read_uint32()?
+    let bg = r.read_uint32()?
+    let flags = r.read_uint32()?
+    Cell { glyph, fg, bg, flags }
+}
+
+/// Reads a `Row` onto the end of `into`, giving its width.
+priv fn Grid.read_row(mut g: Grid, mut r: msgpack.Reader, mut into: Vec<Cell>, mut wrapped: bool) -> u64 fails { msgpack.Error } {
+    let wide: u64 = 0
+    let fields = r.read_map_len()?
+    for _ in 0..fields {
+        match r.read_str()? {
+            "cells" => {
+                wide = r.read_array_len()?.to_u64()
+                for _ in 0..wide { into.push(g.read_cell(mut r)?) }
+            }
+            "wrapped" => wrapped = r.read_bool()?
+            _ => r.skip_value()?
+        }
+    }
+    wide
+}
+
+priv fn read_cursor(mut r: msgpack.Reader) -> Cursor fails { msgpack.Error } {
+    let c = Cursor {}
+    let fields = r.read_map_len()?
+    for _ in 0..fields {
+        match r.read_str()? {
+            "line" => c.line = r.read_uint64()?
+            "col" => c.col = r.read_uint64()?
+            "shape" => c.shape = match r.read_str()? {
+                "Underline" => .Underline
+                "Beam" => .Beam
+                "Hidden" => .Hidden
+                _ => .Block
+            }
+            "visible" => c.visible = r.read_bool()?
+            _ => r.skip_value()?
+        }
+    }
+    c
+}
+
+priv fn read_modes(mut r: msgpack.Reader) -> Modes fails { msgpack.Error } {
+    let m = Modes {}
+    let fields = r.read_map_len()?
+    for _ in 0..fields {
+        match r.read_str()? {
+            "alt_screen" => m.alt_screen = r.read_bool()?
+            "bracketed_paste" => m.bracketed_paste = r.read_bool()?
+            "app_cursor_keys" => m.app_cursor = r.read_bool()?
+            "app_keypad" => m.app_keypad = r.read_bool()?
+            "mouse_mode" => m.mouse = match r.read_str()? {
+                "Normal" => 1
+                "ButtonEvent" => 2
+                "AnyEvent" => 3
+                _ => 0
+            }
+            "mouse_sgr" => m.mouse_sgr = r.read_bool()?
+            "focus_events" => m.focus_events = r.read_bool()?
+            _ => r.skip_value()?
+        }
+    }
+    m
+}
+
+/// Replaces the whole replica from a `TerminalSnapshot`.
+pub fn Grid.read_snapshot(mut g: Grid, mut r: msgpack.Reader) fails { msgpack.Error } {
+    g.rev += 1
+    g.clusters.clear()
+    g.cluster_ix.clear()
+    g.cells.clear()
+    g.row_rev.clear()
+    g.wrapped.clear()
+    g.held.clear()
+    g.held_rows = 0
+    g.rows = 0
+    let cols: u64 = 0
+    let rows: u64 = 0
+    let fields = r.read_map_len()?
+    for _ in 0..fields {
+        match r.read_str()? {
+            "seq" => g.seq = r.read_uint64()?
+            "size" => {
+                let n = r.read_map_len()?
+                for _ in 0..n {
+                    match r.read_str()? {
+                        "cols" => cols = r.read_uint64()?
+
+                        _ => r.skip_value()?
+                    }
+                }
+                if cols == 0 || cols > MAX_COLS { fail msgpack.Error { at: 0, fault: .ArrayLimit { len: cols, max: MAX_COLS } } }
+                g.cols = cols
+            }
+            "visible" => {
+                let n = r.read_array_len()?.to_u64()
+                rows_fit(n, g.cols)?
+                let cells = std.mem.replace(mut g.cells, [])
+                for _ in 0..n {
+                    let wrap = false
+                    let wide = g.read_row(mut r, mut cells, mut wrap)?
+                    pad_row(mut cells, wide, g.cols)
+                    g.wrapped.push(wrap)
+                    g.row_rev.push(g.rev)
+                }
+                g.cells = move cells
+                rows = n
+            }
+            "scrollback_tail" => {
+                let n = r.read_array_len()?.to_u64()
+                g.read_held(mut r, n)?
+            }
+            "scrollback_len" => g.history_len = r.read_uint64()?
+            "scrollback_generation" => g.history_gen = r.read_uint64()?
+            "cursor" => g.cursor = read_cursor(mut r)?
+            "modes" => g.modes = read_modes(mut r)?
+            _ => r.skip_value()?
+        }
+    }
+    g.rows = rows
+    g.held_from = g.history_len.saturating_sub(g.held_rows)
+}
+
+/// Each row is filled out to `cols` whatever it holds, so a count is checked before a row is read.
+priv fn rows_fit(n: u64, cols: u64) fails { msgpack.Error } {
+    let most = MAX_CELLS / std.num.max(cols, 1)
+    if n > most { fail msgpack.Error { at: 0, fault: .ArrayLimit { len: n, max: most } } }
+}
+
+priv fn pad_row(mut cells: Vec<Cell>, wide: u64, cols: u64) {
+    if wide > cols {
+        cells.truncate(cells.len() - (wide - cols))
+    } else {
+        for _ in wide..cols { cells.push(Cell {}) }
+    }
+}
+
+priv fn Grid.read_held(mut g: Grid, mut r: msgpack.Reader, n: u64) fails { msgpack.Error } {
+    rows_fit(n, g.cols)?
+    let held = std.mem.take(mut g.held)
+    held.clear()
+    g.held_rows = 0
+    g.held_wrapped.clear()
+    for _ in 0..n {
+        let wrap = false
+        let wide = g.read_row(mut r, mut held, mut wrap)?
+        g.held_wrapped.push(wrap)
+        pad_row(mut held, wide, g.cols)
+    }
+    g.held = move held
+    g.held_rows = n
+    g.held_rev = g.rev
+}
+
+/// Replaces the held block from a `ScrollbackRows` reply; a reply for another generation is dropped.
+pub fn Grid.read_history(mut g: Grid, mut r: msgpack.Reader) fails { msgpack.Error } {
+    let gen: u64 = 0
+    let from: u64 = 0
+    let fields = r.read_map_len()?
+    for _ in 0..fields {
+        match r.read_str()? {
+            "generation" => gen = r.read_uint64()?
+            "from_line" => from = r.read_uint64()?
+            "rows" => {
+                let n = r.read_array_len()?.to_u64()
+                if gen != g.history_gen { return }
+                g.rev += 1
+                g.read_held(mut r, n)?
+                g.held_from = from
+            }
+            _ => r.skip_value()?
+        }
+    }
+}
+
+/// Applies a `TerminalDelta`. `NeedsResync` leaves the replica to be replaced by a fresh snapshot,
+/// so a delta that turns out not to fit may already have written some of its rows. A resize sends no
+/// snapshot of its own; the daemon sends whole rows at the terminal's width, so the first row at
+/// another width or past the old height asks for one.
+pub fn Grid.read_delta(mut g: Grid, mut r: msgpack.Reader) -> Applied fails { msgpack.Error } {
+    let row = Vec.with_capacity<Cell>(g.cols)
+    let held_end = g.held_from + g.held_rows
+    let fields = r.read_map_len()?
+    g.rev += 1
+    for _ in 0..fields {
+        match r.read_str()? {
+            "seq" => {
+                let seq = r.read_uint64()?
+                if seq <= g.seq { return .Stale }
+                if seq != g.seq + 1 { return .NeedsResync }
+                g.seq = seq
+            }
+            "rows" => {
+                let n = r.read_array_len()?
+                for _ in 0..n {
+                    let _ = r.read_array_len()?
+                    let line = r.read_uint64()?
+                    if line >= g.rows { return .NeedsResync }
+                    row.clear()
+                    let wrap = false
+                    if g.read_row(mut r, mut row, mut wrap)? != g.cols { return .NeedsResync }
+                    g.put_cells(line, 0, row)
+                    g.wrapped[line] = wrap
+                }
+            }
+            "patches" => {
+                let n = r.read_array_len()?
+                for _ in 0..n {
+                    if !g.read_patch(mut r, mut row)? { return .NeedsResync }
+                }
+            }
+            "scrollback_len" => g.history_len = r.read_uint64()?
+            "scrollback_generation" => {
+                let gen = r.read_uint64()?
+                if gen != g.history_gen {
+                    g.held_rows = 0
+                    g.held.clear()
+                    g.history_gen = gen
+                }
+            }
+            "cursor" => g.cursor = read_cursor(mut r)?
+            "modes" => g.modes = read_modes(mut r)?
+            _ => r.skip_value()?
+        }
+    }
+    if held_end > g.history_len { g.held_rows = 0; g.held.clear() }
+    .Applied
+}
+
+priv fn Grid.read_patch(mut g: Grid, mut r: msgpack.Reader, mut row: Vec<Cell>) -> bool fails { msgpack.Error } {
+    let line: u64 = 0
+    let first: u64 = 0
+    let wrap = false
+    row.clear()
+    let fields = r.read_map_len()?
+    for _ in 0..fields {
+        match r.read_str()? {
+            "line" => line = r.read_uint64()?
+            "first" => first = r.read_uint64()?
+            "row" => { let _ = g.read_row(mut r, mut row, mut wrap)? }
+            _ => r.skip_value()?
+        }
+    }
+    if line >= g.rows || first + row.len() > g.cols { return false }
+    g.put_cells(line, first, row)
+    g.wrapped[line] = wrap
+    true
+}
+
+priv fn Grid.put_cells(mut g: Grid, line: u64, first: u64, row: Vec<Cell>) {
+    let at = line * g.cols + first
+    for i in 0..row.len() { g.cells[at + i] = row[i] }
+    g.row_rev[line] = g.rev
+}
+

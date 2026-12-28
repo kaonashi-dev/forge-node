@@ -1,0 +1,95 @@
+namespace forge
+
+// The bytes below are what `rmp_serde` writes for the same values on the Rust side, so a request
+// this client sends is the one the daemon reads.
+
+const ED_HOME: Id = Id { hi: 1, lo: 2 }
+const ED_SESSION: Id = Id { hi: 3, lo: 4 }
+
+priv fn ed_sent(req: Req) -> str { std.enc.hex_str(encode_request(7, req)) }
+
+test "opening a file in an editor session is the daemon's CreateEditorSession" {
+    assert ed_sent(.OpenEditor { workspace: ED_HOME, path: "src/a.rs", line: .Some(12), autosave: true }) == "81a75265717565737482aa726571756573745f696407a4626f647981b3437265617465456469746f7253657373696f6e85ac776f726b73706163655f6964c41000000000000000010000000000000002a470617468a87372632f612e7273a46c696e650ca9726561645f6f6e6c79c2a86175746f73617665c3"
+    assert ed_sent(.OpenEditor { workspace: ED_HOME, path: "b.rs", line: .None, autosave: false }) == "81a75265717565737482aa726571756573745f696407a4626f647981b3437265617465456469746f7253657373696f6e85ac776f726b73706163655f6964c41000000000000000010000000000000002a470617468a4622e7273a46c696e65c0a9726561645f6f6e6c79c2a86175746f73617665c2"
+}
+
+test "the window, the caret and the buffer's fate are the daemon's editor requests" {
+    assert ed_sent(.EditorView { session: ED_SESSION, first: 4, count: 72 }) == "81a75265717565737482aa726571756573745f696407a4626f647981ad536574456469746f725669657783aa73657373696f6e5f6964c41000000000000000030000000000000004aa66697273745f6c696e6504aa6c696e655f636f756e7448"
+    assert ed_sent(.RevealEditor { session: ED_SESSION, line: 5 }) == "81a75265717565737482aa726571756573745f696407a4626f647981b552657665616c496e456469746f7253657373696f6e83aa73657373696f6e5f6964c41000000000000000030000000000000004a46c696e6505a6636f6c756d6ec0"
+    assert ed_sent(.EditorAutosave { session: ED_SESSION, on: true }) == "81a75265717565737482aa726571756573745f696407a4626f647981b1536574456469746f724175746f7361766582aa73657373696f6e5f6964c41000000000000000030000000000000004a86175746f73617665c3"
+    assert ed_sent(.EditorConflict { session: ED_SESSION }) == "81a75265717565737482aa726571756573745f696407a4626f647981b1476574456469746f72436f6e666c69637481aa73657373696f6e5f6964c41000000000000000030000000000000004"
+    assert ed_sent(.TakeDisk { session: ED_SESSION }) == "81a75265717565737482aa726571756573745f696407a4626f647981b252656c6f6164456469746f7242756666657281aa73657373696f6e5f6964c41000000000000000030000000000000004"
+    assert ed_sent(.KeepMine { session: ED_SESSION }) == "81a75265717565737482aa726571756573745f696407a4626f647981b54f7665727772697465456469746f7242756666657281aa73657373696f6e5f6964c41000000000000000030000000000000004"
+}
+
+test "find gestures are the daemon's EditorFind commands" {
+    assert ed_sent(.EditorFind { session: ED_SESSION, command: .Set { pattern: "foo", case: true, word: false, regex: true } }) == "81a75265717565737482aa726571756573745f696407a4626f647981aa456469746f7246696e6482aa73657373696f6e5f6964c41000000000000000030000000000000004a7636f6d6d616e6481a353657484a77061747465726ea3666f6fae636173655f73656e736974697665c3aa77686f6c655f776f7264c2a57265676578c3"
+    assert ed_sent(.EditorFind { session: ED_SESSION, command: .Next }) == "81a75265717565737482aa726571756573745f696407a4626f647981aa456469746f7246696e6482aa73657373696f6e5f6964c41000000000000000030000000000000004a7636f6d6d616e64a44e657874"
+    assert ed_sent(.EditorFind { session: ED_SESSION, command: .Previous }) == "81a75265717565737482aa726571756573745f696407a4626f647981aa456469746f7246696e6482aa73657373696f6e5f6964c41000000000000000030000000000000004a7636f6d6d616e64a850726576696f7573"
+    assert ed_sent(.EditorFind { session: ED_SESSION, command: .Close }) == "81a75265717565737482aa726571756573745f696407a4626f647981aa456469746f7246696e6482aa73657373696f6e5f6964c41000000000000000030000000000000004a7636f6d6d616e64a5436c6f7365"
+}
+
+test "every kind of input is the daemon's EditorInputEvent" {
+    let events: Vec<EdInput> = [
+        .Key { key: .Char('a'), mods: 0 }, .Key { key: .Char('_'), mods: ED_CONTROL }, .Key { key: .Enter, mods: ED_SHIFT }
+        .Key { key: .Function(12), mods: 0 }, .Key { key: .Char(0xE9), mods: 0 }, .Text("héllo\n")
+        .Pointer { kind: .Down, line: 3, column: 7, mods: ED_META }, .Pointer { kind: .Drag, line: 300, column: 70000, mods: 0 }
+        .Pointer { kind: .Up, line: 3, column: 9, mods: 0 }, .Wheel(-3), .Focus(true), .ToggleFold(9)
+    ]
+    assert ed_sent(.EditorInput { session: ED_SESSION, events }) == "81a75265717565737482aa726571756573745f696407a4626f647981af53656e64456469746f72496e70757482aa73657373696f6e5f6964c41000000000000000030000000000000004a66576656e74739c81a34b657982a36b657981a443686172a161a96d6f646966696572730081a34b657982a36b657981a443686172a15fa96d6f646966696572730281a34b657982a36b6579a5456e746572a96d6f646966696572730181a34b657982a36b657981a846756e6374696f6e0ca96d6f646966696572730081a34b657982a36b657981a443686172a2c3a9a96d6f646966696572730081a454657874a768c3a96c6c6f0a81a7506f696e74657284a46b696e64a4446f776ea46c696e6503a6636f6c756d6e07a96d6f646966696572730881a7506f696e74657284a46b696e64a444726167a46c696e65cd012ca6636f6c756d6ece00011170a96d6f646966696572730081a7506f696e74657284a46b696e64a25570a46c696e6503a6636f6c756d6e09a96d6f646966696572730081a5576865656c81a56c696e6573fd81a5466f637573c381aa546f67676c65466f6c6481a46c696e6509"
+}
+
+priv fn ed_doc(hex: str) -> msgpack.Doc fails { msgpack.Error, std.Malformed } { msgpack.Doc.decode(std.enc.hex_decode_vec(hex)?)? }
+
+/// The body of a one-entry map, as the loop hands an event or a reply on.
+priv fn ed_inner(d: msgpack.Doc, n: msgpack.Node) -> msgpack.Node {
+    let it = d.map_iter(n)
+    match it.next() { .Some(pair) => pair.1, .None => n }
+}
+
+const ED_FRAME: str = "81a54576656e7481ab456469746f724672616d6582aa73657373696f6e5f6964c41000000000000000030000000000000004a56672616d658da96275666665725f696402ab646f635f76657273696f6e1faa66697273745f6c696e6504ab746f74616c5f6c696e657378ac68696464656e5f6c696e657303ac68696464656e5f61626f766500a4726f77739287a46c696e6504a97472756e6361746564c2a57370616e739382a474657874a2666ea573636f7065a74b6579776f726482a474657874a5206d61696ea573636f7065a846756e6374696f6e82a474657874a52829207b7da573636f7065a5506c61696ea46d61726ba84d6f646966696564aa646961676e6f73746963a75761726e696e67a4666f6c6400ab66696e6765727072696e74cf0002c722b892418387a46c696e6509a97472756e6361746564c3a57370616e739182a474657874a90922c3a9f09f988022a573636f7065a6537472696e67a46d61726bc0aa646961676e6f73746963c0a4666f6c6403ab66696e6765727072696e744da7636c6970706564c3a6666f6c6465649182a668656164657209a668696464656e03a5636172657482a46c696e6504a6636f6c756d6e03a973656c656374696f6e9182a466726f6d82a46c696e6504a6636f6c756d6e00a2746f82a46c696e6509a6636f6c756d6e02ac65787472615f6361726574739182a46c696e6509a6636f6c756d6e01ab6465636f726174696f6e739282a46b696e64ab4163746976654d61746368a572616e676582a466726f6d82a46c696e6504a6636f6c756d6e03a2746f82a46c696e6504a6636f6c756d6e0782a46b696e64a7427261636b6574a572616e676582a466726f6d82a46c696e6504a6636f6c756d6e08a2746f82a46c696e6504a6636f6c756d6e09"
+const ED_STATE: str = "8fa470617468a87372632f612e7273a46c696e6505a6636f6c756d6e03a56469727479c3a9726561645f6f6e6c79c2b0646f63756d656e745f76657273696f6e09a8746f705f6c696e6501ad76697369626c655f6c696e65731eab746f74616c5f6c696e657378aa63617265745f6c696e65a7666e206d61696eb073656c656374696f6e5f6c656e67746800ac637572736f725f636f756e7402a6737461747573a95265706c6163653a20a8636f6e666c696374c3a466696e6489a5666f63757302a77061747465726ea26d61ae636173655f73656e736974697665c2aa77686f6c655f776f7264c3a57265676578c2a5746f74616c0ca6636170706564c2a5696e64657803a56572726f72c0"
+const ED_FOCUS: str = "81a54576656e7481b4456469746f72466f63757352657175657374656483aa73657373696f6e5f6964c41000000000000000030000000000000004ac776f726b73706163655f6964c41000000000000000010000000000000002a470617468a87372632f622e7273"
+const ED_CONFLICT_REPLY: str = "81a8526573706f6e736582aa726571756573745f696407a4626f647981a24f6b81ae456469746f72436f6e666c69637483a470617468a4612e7273a46469736ba86f6e650a74776f0aa46d696e65a66f6e650a320a"
+
+test "a frame is read with its rows, runs, gutter, carets and marks" {
+    let d = ed_doc(ED_FRAME)?
+    let event = ed_inner(d, d.root())
+    assert variant_name(d, event) == "EditorFrame"
+    let body = ed_inner(d, event)
+    assert get_id(d, body, "session_id") == ED_SESSION
+    let .Some(n) = d.get(body, "frame") else { assert false; return }
+    let f = decode_ed_frame(d, n)
+    assert f.buffer == 2 && f.version == 31 && f.first_line == 4 && f.total_lines == 120 && f.hidden_lines == 3 && f.clipped
+    assert f.rows.len() == 2 && f.rows[0].text == "fn main() {}" && f.rows[0].mark == .Modified && f.rows[0].diagnostic == .Warning && f.rows[0].fold == .Some(0)
+    assert f.rows[0].runs == [EdRun { end: 2, scope: .Keyword }, EdRun { end: 7, scope: .Function }, EdRun { end: 12, scope: .Plain }]
+    assert f.rows[1].line == 9 && f.rows[1].truncated && f.rows[1].mark == .None && f.rows[1].fold == .Some(3) && f.rows[1].runs == [EdRun { end: f.rows[1].text.len(), scope: .Text }]
+    assert f.caret == EdPlace { line: 4, column: 3 } && f.extra_carets == [EdPlace { line: 9, column: 1 }]
+    assert f.selection == [EdRange { from: EdPlace { line: 4, column: 0 }, to: EdPlace { line: 9, column: 2 } }]
+    assert f.decorations.len() == 2 && f.decorations[0].kind == .ActiveMatch && f.decorations[1].kind == .Bracket && f.decorations[1].range.to.column == 9
+}
+
+test "an editor session's state says where its caret is, whether it is saved, and its find panel" {
+    let d = ed_doc(ED_STATE)?
+    let .Some(st) = decode_ed_state(d, d.root()) else { assert false; return }
+    assert st.path == "src/a.rs" && st.line == 5 && st.column == 3 && st.dirty && !st.read_only && st.version == 9
+    assert st.total_lines == 120 && st.carets == 2 && st.status == "Replace: " && st.conflict
+    let .Some(f) = st.find else { assert false; return }
+    assert f.focus == 2 && f.pattern == "ma" && !f.case && f.word && !f.regex && f.total == 12 && f.index == 3 && f.error is .None
+}
+
+test "a definition that landed in another file names its session" {
+    let d = ed_doc(ED_FOCUS)?
+    let body = ed_inner(d, ed_inner(d, d.root()))
+    assert get_id(d, body, "session_id") == ED_SESSION && get_id(d, body, "workspace_id") == ED_HOME && get_str(d, body, "path") == "src/b.rs"
+}
+
+test "both sides of a refused save come back as an EditorConflict" {
+    let d = ed_doc(ED_CONFLICT_REPLY)?
+    let response = ed_inner(d, d.root())
+    let .Some(result) = d.get(response, "body") else { assert false; return }
+    let .Some(ok) = d.get(result, "Ok") else { assert false; return }
+    assert variant_name(d, ok) == "EditorConflict"
+    let body = ed_inner(d, ok)
+    assert get_str(d, body, "disk") == "one\ntwo\n" && get_str(d, body, "mine") == "one\n2\n"
+}

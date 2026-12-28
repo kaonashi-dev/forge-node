@@ -1,0 +1,104 @@
+namespace forge
+
+/// What a launch starts: a provider as it is, or one of its profiles.
+@derive(Eq)
+pub struct AgentRef { pub provider: str, pub profile: Id = Id {} }
+
+/// A provider launched with its own executable, account or arguments.
+@derive(Eq)
+pub struct Profile {
+    pub id: Id
+    pub provider: str = ""
+    pub name: str = ""
+    pub executable: Option<str> = .None
+    pub config_dir: Option<str> = .None
+    pub args: Vec<str> = []
+    /// As the daemon wrote it, to send back unchanged.
+    pub created_at: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { Generic, Planner, Researcher, Executor, Reviewer, Tester }
+
+pub fn Role.label(r: Role) -> str {
+    match r {
+        .Generic => "Generic"
+        .Planner => "Planner"
+        .Researcher => "Researcher"
+        .Executor => "Executor"
+        .Reviewer => "Reviewer"
+        .Tester => "Tester"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChildPlace { SameCheckout, NewWorktree }
+
+@derive(Eq)
+pub enum ContextTarget { Session(Id), Child(AgentRef, Role) }
+
+/// Context one session hands to another, or to a child started with it.
+@derive(Eq)
+pub struct ContextDelivery {
+    pub source: Id
+    pub target: ContextTarget
+    pub summary: str = ""
+    pub instructions: str = ""
+    pub transcript: bool = false
+}
+
+pub fn decode_profile(d: msgpack.Doc, n: msgpack.Node) -> Profile {
+    Profile {
+        id: get_id(d, n, "id"), provider: get_str(d, n, "provider_id"), name: get_str(d, n, "name")
+        executable: get_opt_str(d, n, "executable"), config_dir: get_opt_str(d, n, "config_dir")
+        args: get_strs(d, n, "args"), created_at: get_str(d, n, "created_at")
+    }
+}
+
+pub fn decode_provider(d: msgpack.Doc, n: msgpack.Node) -> Provider {
+    let p = Provider { id: "", name: "" }
+    if d.get(n, "descriptor") is .Some(desc) {
+        p.id = get_str(d, desc, "id")
+        p.name = get_str(d, desc, "display_name")
+        p.binaries = get_strs(d, desc, "binary_candidates")
+        p.args = get_strs(d, desc, "default_args")
+        if d.get(desc, "capabilities") is .Some(caps) { p.prompts = get_bool(d, caps, "supports_initial_prompt"); p.drafts = get_bool(d, caps, "supports_commit_message") }
+        p.reviews = d.get(desc, "structured_review") is .Some(way) && d.kind(way) != .Nil
+        p.reads_packs = p.reviews && d.get(desc, "structured_review") is .Some(way) && !get_str(d, way, "session_id_flag").is_empty()
+        if d.get(desc, "config_dir") is .Some(dir) && d.kind(dir) == .Map { p.config_help = .Some(get_str(d, dir, "help")) }
+    }
+    if d.get(n, "detection") is .Some(found) { p.detected(d, found) }
+    p
+}
+
+/// Takes in a `DetectionResult`.
+pub fn Provider.detected(mut p: Provider, d: msgpack.Doc, result: msgpack.Node) {
+    p.installed = false
+    p.missing = ""
+    p.version = ""
+    p.executable = .None
+    let .Some(status) = d.get(result, "status") else { return }
+    match variant_name(d, status) {
+        "Installed" => {
+            p.installed = true
+            if d.get(status, "Installed") is .Some(body) {
+                p.version = get_str(d, body, "version")
+                p.executable = get_opt_str(d, body, "executable")
+            }
+        }
+        "Rejected" => if d.get(status, "Rejected") is .Some(body) {
+            p.missing = get_str(d, body, "reason")
+            p.executable = get_opt_str(d, body, "candidate")
+        }
+        "ProbeTimeout" => p.missing = "Did not answer its version check"
+        _ => p.missing = "Not found on PATH"
+    }
+}
+
+/// The version a provider answered with, or why it cannot be launched.
+pub fn Provider.detection(p: Provider) -> str {
+    if !p.installed { return p.missing.clone() }
+    if p.version.is_empty() { return "installed" }
+    let first = p.version.byte(0)
+    if first >= '0' && first <= '9' { "v${p.version}" } else { p.version.clone() }
+}

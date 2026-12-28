@@ -1,0 +1,694 @@
+namespace forge
+
+const RV_HERE: Id = Id { hi: 7, lo: 11 }
+
+priv enum RvVal { Nil, Yes(bool), Num(u64), Real(f32), Text(str), Ident(Id), List(Vec<RvVal>), Map(Vec<(str, RvVal)>) }
+
+priv fn RvVal.write(v: RvVal, mut w: msgpack.Writer) fails { msgpack.Error } {
+    match v {
+        .Nil => w.write_nil()
+        .Yes(b) => w.write_bool(b)
+        .Num(n) => w.write_uint64(n)
+        .Real(x) => w.write_f32(x)
+        .Text(t) => w.write_str(t)?
+        .Ident(id) => w.write_bin(id.bytes())?
+        .List(items) => { w.write_array_len(items.len().to_u32()); for x in items { x.write(mut w)? } }
+        .Map(pairs) => {
+            w.write_map_len(pairs.len().to_u32())
+            for i in 0..pairs.len() { w.write_str(pairs[i].0)?; pairs[i].1.write(mut w)? }
+        }
+    }
+}
+
+priv fn rv_doc(v: RvVal) -> msgpack.Doc fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(1024)
+    v.write(mut w)?
+    msgpack.Doc.decode(w.finish())?
+}
+
+priv fn rv_target(workspace: Id, lane: ReviewLane) -> RvVal {
+    match lane {
+        .Changes => .Map([("kind", .Text("workspace")), ("workspace_id", .Ident(workspace)), ("base", .Nil)])
+        .Pull(n) => .Map([("kind", .Text("pull_request")), ("workspace_id", .Ident(workspace)), ("number", .Num(n)), ("base", .Text("main"))])
+    }
+}
+
+priv fn rv_run(n: u64, lane: ReviewLane, status: str, stage: str) -> RvVal { rv_run_at(n, RV_HERE, lane, status, stage) }
+
+priv fn rv_run_at(n: u64, workspace: Id, lane: ReviewLane, status: str, stage: str) -> RvVal {
+    let done = status == "Completed"
+    .Map([
+        ("id", .Ident(Id { hi: 9, lo: n })), ("workspace_id", .Ident(workspace)), ("target", rv_target(workspace, lane)), ("head_oid", .Text("abcdef0123")), ("tier", .Text("quick"))
+        ("preset", .Text("standard")), ("provider", .Text("claude")), ("status", .Text(status.clone())), ("stage", if stage.is_empty() { .Nil } else { .Text(stage.clone()) })
+        ("summary", .Text("Two risks.")), ("score", if done { .Real(2.5) } else { .Nil }), ("verdict", if done { .Text("Block") } else { .Nil })
+        ("coverage", .Map([("included", .List([.Text("src/a.rs")])), ("notes", .List([.Text("hypothesis_uncovered: AuthBypass: budget")])), ("unverified", .Num(1))
+            ("hypotheses", .List([.Map([("hypothesis", .Text("AuthBypass")), ("reason", .Text("login changed"))]), .Map([("hypothesis", .Text("RaceCondition")), ("reason", .Text(""))])]))]))
+    ])
+}
+
+priv fn rv_finding(id: u64, path: str, line: u64, severity: str, title: str) -> RvVal {
+    .Map([
+        ("id", .Num(id)), ("path", .Text(path.clone())), ("line", .Num(line)), ("severity", .Text(severity.clone())), ("category", .Text("bug")), ("confidence", .Real(0.9)), ("title", .Text(title.clone()))
+        ("body", .Text("Why it is wrong.")), ("evidence", .Text("+    b()")), ("suggestion", .Text("Do it before.")), ("lineage", .Text("new")), ("reaction", .Nil), ("decision", .Nil)
+        ("reachability", .Map([("kind", .Text("sequence")), ("trigger", .Text("Call it twice."))]))
+    ])
+}
+
+priv fn Screen.take(mut x: Screen, move req: Req, name: str, v: RvVal) fails { msgpack.Error } {
+    let d = rv_doc(v)?
+    x.app.on_reply(move req, d, name, d.root())
+}
+
+priv fn Screen.hears(mut x: Screen, name: str, v: RvVal) fails { msgpack.Error } {
+    let d = rv_doc(v)?
+    x.app.on_event(d, name, d.root())
+}
+
+priv fn Screen.says(mut x: Screen, move m: ReviewMsg) {
+    let c = ui.Cmds.new<Msg>()
+    update(mut x.app, .Review(move m), mut c)
+}
+
+priv fn rv_config() -> RvVal {
+    .Map([
+        ("context", .Text("")), ("default_preset", .Text("standard")), ("rules", .List([])), ("errors", .List([])), ("suppressions", .List([]))
+        ("presets", .List([
+            .Map([("id", .Text("standard")), ("name", .Text("Review the change")), ("detail", .Text("")), ("tier", .Nil)])
+            .Map([("id", .Text("deep")), ("name", .Text("Deep review")), ("detail", .Text("")), ("tier", .Text("deep"))])
+            .Map([("id", .Text("custom")), ("name", .Text("Custom")), ("detail", .Text("")), ("tier", .Nil)])
+        ]))
+    ])
+}
+
+/// The review view over one checkout whose settings are read, with one agent that can review.
+priv fn rv_screen() -> Screen fails { msgpack.Error } {
+    let x = Screen.new()
+    x.app.store.providers.push(Provider { id: "claude", name: "Claude", installed: true, prompts: true, reviews: true })
+    x.says(.Open(Id.none()))
+    x.take(.ReviewConfig { workspace: RV_HERE }, "ReviewConfig", rv_config())?
+    x
+}
+
+/// The same with one finished review of the changes and its report.
+priv fn rv_reported(move findings: Vec<RvVal>) -> Screen fails { msgpack.Error } {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(1, .Changes, "Completed", "")]))?
+    x.take(.Review { run: Id { hi: 9, lo: 1 } }, "Review", .Map([("run", rv_run(1, .Changes, "Completed", "")), ("findings", .List(move findings)), ("resolved", .List([])), ("previous", .Nil)]))?
+    x.app.outbox.clear()
+    x
+}
+
+priv fn rv_three() -> Vec<RvVal> { [rv_finding(1, "src/a.rs", 2, "P2", "Slow"), rv_finding(2, "src/a.rs", 2, "P0", "Loses money"), rv_finding(3, "src/b.rs", 1, "Nit", "Name")] }
+
+test "a run is read with its lane, its coverage and a score that came as a float" {
+    let d = rv_doc(rv_run(4, .Pull(96), "Completed", ""))?
+    let r = decode_run(d, d.root())
+    assert r.lane == .Pull(96) && r.base == "main" && r.state == .Completed && r.verdict == .Some(.Block)
+    assert score_words(r.score) == "2.5 / 5"
+    assert r.coverage.unverified == 1 && r.coverage.hypotheses.len() == 2
+}
+
+test "the chat of a pull request's review sends the agent to gh, not to this checkout" {
+    let d = rv_doc(rv_run(4, .Pull(96), "Completed", ""))?
+    let prompt = chat_prompt(decode_run(d, d.root()), [], "")
+    assert prompt.contains("pull request #96, which is not checked out here") && prompt.contains("`gh pr diff 96`")
+    assert !prompt.contains("in this checkout")
+}
+
+test "a graph build that failed is reported on each file and not asked again" {
+    let s = App.new()
+    s.review.more.indexing = true
+    s.review.more.graph.push(GraphFile { path: "src/a.rs", imports: .Some("none") })
+    s.review_graph_ready(.Some("no parser"))
+    assert !s.review.more.indexing && s.outbox.is_empty()
+    assert s.review.more.graph[0].imports == .Some("none") && s.review.more.graph[0].calls == .Some("not indexed: no parser")
+}
+
+test "an event moves a run forward and a late one never takes it back" {
+    let x = rv_screen()?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Running", "Pack"))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Running", "Diff"))]))?
+    assert x.app.review.runs.len() == 1 && x.app.review.runs[0].stage == .Some(.Pack)
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Completed", ""))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Running", "Model"))]))?
+    assert x.app.review.runs[0].state == .Completed
+}
+
+test "a checkout lists the newest run of everything reviewed in it" {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(3, .Changes, "Completed", ""), rv_run(2, .Pull(96), "Failed", ""), rv_run(1, .Changes, "Completed", "")]))?
+    assert [l.spot.id().lo for l in x.app.projects.tree.lines if l.spot is .Review(_)] == [3, 2]
+    x.app.center = .Session
+    let c = ui.Cmds.new<Msg>()
+    update(mut x.app, .Projects(.Press(.Review(Id { hi: 9, lo: 2 }))), mut c)
+    assert x.app.center == .Review && x.app.review.lane == .Pull(96)
+}
+
+test "a run that ended without a result leads to the last one that has it" {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(3, .Changes, "Cancelled", ""), rv_run(2, .Pull(96), "Completed", ""), rv_run(1, .Changes, "Completed", "")]))?
+    assert x.app.review.last_result(RV_HERE, .Changes) == .Some(Id { hi: 9, lo: 1 })
+}
+
+test "a finished run on screen is read once" {
+    let x = rv_screen()?
+    x.app.outbox.clear()
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Completed", ""))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Completed", ""))]))?
+    let run = Id { hi: 9, lo: 1 }
+    assert x.app.outbox == [Req.Review { run }, .ReviewDiff { run }]
+}
+
+test "a list drops the runs the daemon no longer keeps, but not one that started after it" {
+    let x = rv_screen()?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Completed", ""))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(5, .Changes, "Running", "Diff"))]))?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(3, .Changes, "Completed", "")]))?
+    assert [r.id.lo for r in x.app.review.runs] == [5, 3]
+}
+
+test "nothing starts until Start, and then with what was chosen" {
+    let x = rv_screen()?
+    x.app.outbox.clear()
+    x.says(.Setup(.Pull(true)))
+    x.says(.Setup(.Number("#96")))
+    x.says(.Setup(.Depth(.Some(.Quick))))
+    x.says(.Setup(.Reference("PAY-412")))
+    assert x.app.outbox.is_empty()
+    x.says(.Setup(.Start))
+    assert x.app.outbox == [Req.StartReview(ReviewStart { workspace: RV_HERE, lane: .Pull(96), depth: .Some(.Quick), provider: "claude", preset: "standard", reference: "PAY-412" })]
+    x.says(.Setup(.Start))
+    assert x.app.outbox.len() == 1
+}
+
+test "a focus with its own depth decides it, and a custom one needs words" {
+    let x = rv_screen()?
+    x.says(.Setup(.Depth(.Some(.Quick))))
+    x.says(.Setup(.Preset("deep")))
+    assert x.app.setup_depth() == .Some(.Deep)
+    x.says(.Setup(.Preset("custom")))
+    x.app.outbox.clear()
+    x.says(.Setup(.Start))
+    assert x.app.outbox.is_empty() && x.app.review.error == "Write what the custom review should look for."
+}
+
+test "a start left without an answer by a lost connection becomes an error, not a wait" {
+    let x = rv_screen()?
+    x.says(.Setup(.Start))
+    assert x.app.review.setup.starting
+    x.app.review_reconnected()
+    assert !x.app.review.setup.starting && !x.app.review.error.is_empty()
+}
+
+test "a review asked for on a pull request's page is about that pull request, from this checkout" {
+    let x = rv_reported(rv_three())?
+    let project = Id { hi: 7, lo: 1 }
+    assert x.app.review_workspace(project) == .Some(RV_HERE) && x.app.review_workspace(Id { hi: 7, lo: 99 }) is .None
+    x.says(.OpenPull(PinnedPull { workspace: RV_HERE, number: 96, title: "Pay twice", base: "release" }))
+    assert x.app.outbox.is_empty()
+    x.says(.Setup(.Start))
+    assert x.app.outbox[0] is .StartReview(start) && start.lane == .Pull(96) && start.base == "release"
+}
+
+test "a subject is a number or a pull request's link, and a sentence otherwise" {
+    assert read_pull_ask(" 96 ") == .Ok(.Number(96)) && read_pull_ask("#96") == .Ok(.Number(96))
+    assert read_pull_ask("https://github.com/acme/atlas/pull/96/files") == .Ok(.Link(PullRef { host: "github.com", repository: "acme/atlas", number: 96 }))
+    assert read_pull_ask("0") is .Err(_)
+    assert read_pull_ask("ninety") is .Err(why) && why.starts_with("Type a number like 96, or paste a link")
+}
+
+test "findings are grouped by severity, and by file with the place in its order" {
+    let x = rv_reported(rv_three())?
+    assert x.app.review.list.order == [2, 1, 3]
+    assert x.app.review.list.verdict == "2.5 / 5 · Do not merge until: Loses money · 1 worth fixing · 1 nit"
+    x.says(.Finding(.ByFile))
+    let heads = [if r is .Head { title, count, .. } { "$title $count" } else { "" } for r in x.app.review.list.rows if r is .Head { .. }]
+    assert heads == ["src/a.rs 2", "src/b.rs 1"]
+}
+
+test "a false positive leaves the list at once, comes back when undone, and a refusal reads the report again" {
+    let x = rv_reported(rv_three())?
+    let run = Id { hi: 9, lo: 1 }
+    x.says(.Finding(.Dismissed { run, finding: 2, reason: "Checked above" }))
+    assert x.app.review.list.order == [1, 3] && x.app.review.list.dismissed == 1
+    assert x.app.outbox == [Req.Decide { run, finding: 2, decision: .Some(.FalsePositive), reason: "Checked above" }]
+    x.says(.Finding(.Filter(.Dismissed)))
+    x.says(.Finding(.Dismiss))
+    x.says(.Finding(.Filter(.Open)))
+    assert x.app.review.list.order == [2, 1, 3]
+    x.app.outbox.clear()
+    x.app.on_failure(.Decide { run, finding: 2, decision: .None, reason: "" }, "gone")
+    assert x.app.review.error == "gone" && x.app.outbox == [Req.Review { run }]
+}
+
+test "nits never go to a fixer, and a finding goes only to a live agent of this checkout" {
+    let x = rv_reported(rv_three())?
+    let (text, left) = findings_prompt(x.app.review.reports[0].findings, { f => f.to_fix() }, PROMPT_BUDGET)
+    assert left == 0 && text.contains("Loses money") && text.contains("Slow") && !text.contains("Name")
+    assert x.app.fixer() is .None
+    let agent = Id { hi: 7, lo: 40 }
+    x.app.store.sessions.push(Session { id: agent, workspace: RV_HERE, kind: .Agent })
+    x.app.review.runs[0].session = agent
+    assert x.app.fixer() is .None
+    x.app.review.runs[0].session = Id.none()
+    assert x.app.fixer() == .Some(agent)
+    x.says(.Fix(.SendAll))
+    assert x.app.outbox == [Req.Prompt { session: agent, text }]
+}
+
+test "a prompt keeps whole findings and says how many did not fit" {
+    let long = std.text.repeat("x", 5000)
+    let (text, left) = findings_prompt([Finding { id: 1, title: "one", body: long.clone() }, Finding { id: 2, title: "two", body: long }], { _ => true }, PROMPT_BUDGET)
+    assert left == 1 && text.len() <= PROMPT_BUDGET && text.contains("one") && !text.contains("two")
+    assert left_out_words(left) == "1 finding left out to fit 8 KiB"
+}
+
+test "the fix loop asks before it starts, and its end is said once" {
+    let x = rv_reported(rv_three())?
+    x.says(.Fix(.AskLoop))
+    assert x.app.dialog == .Prompt && x.app.outbox.is_empty()
+    let c = ui.Cmds.new<Msg>()
+    update(mut x.app, .Ask(.Submit), mut c)
+    assert x.app.outbox == [Req.FixLoop { run: Id { hi: 9, lo: 1 }, rounds: 3, provider: "claude", profile: Id.none() }]
+    x.hears("FixLoopUpdated", .Map([("workspace_id", .Ident(RV_HERE)), ("iteration", .Num(1)), ("findings", .Num(2)), ("done", .Yes(false)), ("error", .Nil)]))?
+    assert x.app.review.loops == [FixLoopState { workspace: RV_HERE, round: 1, findings: 2 }]
+    x.hears("FixLoopUpdated", .Map([("workspace_id", .Ident(RV_HERE)), ("iteration", .Num(2)), ("findings", .Num(0)), ("done", .Yes(true)), ("error", .Nil)]))?
+    assert x.app.review.loops.is_empty() && x.app.notices[0].text == "The fix loop finished"
+}
+
+test "a loop another client started can be stopped here" {
+    let x = rv_reported(rv_three())?
+    x.app.on_failure(.FixLoop { run: Id { hi: 9, lo: 1 }, rounds: 3, provider: "claude", profile: Id.none() }, "a fix loop is already running for this workspace")
+    assert x.app.review.loop_ix(RV_HERE) is .Some(_) && x.app.notices.is_empty()
+    x.hears("FixLoopUpdated", .Map([("workspace_id", .Ident(RV_HERE)), ("iteration", .Num(0)), ("findings", .Num(3)), ("done", .Yes(true)), ("error", .Text("cancelled"))]))?
+    assert x.app.review.loops.is_empty() && !x.app.notices[0].error
+}
+
+test "a hypothesis nobody looked into is never called clean" {
+    let d = rv_doc(rv_run(1, .Changes, "Completed", ""))?
+    let r = decode_run(d, d.root())
+    assert hypothesis_words(r, r.coverage.hypotheses[0], []) == "not explored: budget"
+    assert hypothesis_words(r, r.coverage.hypotheses[1], []) == "explored, no findings"
+    r.state = .Failed
+    assert hypothesis_words(r, r.coverage.hypotheses[1], []) == "not explored: the review did not complete"
+}
+
+test "only an exit of 0 passes a sandbox check" {
+    let outcomes = [CheckTarget { name: "a", exit: .Some(0) }.outcome(), CheckTarget { name: "b", exit: .Some(2) }.outcome(), CheckTarget { name: "c", exit: .Some(0), timed_out: true }.outcome(), CheckTarget { name: "d" }.outcome()]
+    assert outcomes == ["passed", "exit 2", "timed out", "killed"]
+    assert !CheckTarget { name: "c", exit: .Some(0), timed_out: true }.passed() && !CheckTarget { name: "d" }.passed()
+}
+
+const RV_PATCH: str = "@@ -1,3 +1,4 @@\n fn a() {\n+    b()\n     c()\n }\n"
+
+test "a finding sits under its line in the reviewed diff, and under the quoted line of a live one" {
+    let doc = DiffDoc.read([DiffFile { path: "src/a.rs", patch: RV_PATCH }])
+    let f = Finding { id: 1, path: "src/a.rs", line: .Some(9), severity: .P1, title: "t", evidence: "+    b()" }
+    assert doc.anchor(0, f, false) is .None
+    let .Some(at) = doc.anchor(0, f, true) else { assert false; return }
+    assert doc.lines[at.to_u64()].new == 2
+    assert doc.anchor(0, Finding { evidence: "gone()", ..f.clone() }, true) is .None
+    let pane = DiffPane {}
+    pane.show(move doc, DiffShape { width: 800.0 }, 400.0)
+    let before = pane.plan.height
+    pane.mark([DiffMark { line: at, run: Id { hi: 9, lo: 1 }, finding: 1, severity: .P1, title: "t" }], 400.0)
+    let ix = pane.plan.rows.find_index({ r => r.kind == .Mark }) ?? 0
+    assert pane.plan.rows[ix - 1].left == at && pane.plan.height == before + DIFF_MARK_H
+}
+
+test "the chosen finding shows the reviewed lines around it" {
+    let x = rv_reported(rv_three())?
+    x.app.show_review_diff(Id { hi: 9, lo: 1 }, [DiffFile { path: "src/a.rs", patch: RV_PATCH }])
+    assert [l.number for l in x.app.review.diff.snippet] == [1, 2, 3, 4]
+    assert x.app.review.diff.snippet[1].marked && x.app.review.diff.snippet[1].added
+}
+
+test "paths are as short as they can be told apart" {
+    let short = short_paths(["src/a/mod.rs", "src/b/mod.rs", "src/lib.rs"])
+    assert (short.lookup("src/a/mod.rs") ?? "") == "a/mod.rs" && (short.lookup("src/lib.rs") ?? "") == "lib.rs"
+}
+
+test "a cited section of the knowledge base is found by its slug, or said to be gone" {
+    let files: Vec<KbFile> = [KbFile { file: "patterns.md", content: "# P\n\n## Money: check first\nCheck, then take.\n\n## Other\nNo." }]
+    assert (kb_excerpt(files, "patterns.md#money--check-first") ?? "") == "Check, then take."
+    assert kb_excerpt(files, "patterns.md#gone") is .None
+}
+
+test "a click takes the keyboard to the findings, and j and k stay at the ends" {
+    let x = rv_reported(rv_three())?
+    x.scene.invalidate()
+    x.paint()
+    let r = x.scene.rect_of(findings_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (px, py) = (r.x + 40.0, r.y + FINDING_HEAD_H * 2.0 + FINDING_ROW_H + 10.0)
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.review.list.current() == .Some(1)
+    assert x.scene.focused() == findings_id()
+    x.input(.Commit { text: "k" })
+    x.input(.Key { key: .Up })
+    assert x.app.review.list.current() == .Some(2)
+    x.input(.Commit { text: "j" })
+    x.input(.Key { key: .Down })
+    x.input(.Commit { text: "j" })
+    assert x.app.review.list.current() == .Some(3)
+}
+
+test "a sequence diagram is laid out, not only listed" {
+    let d = Diagram { kind: "sequence", title: "Calls", nodes: [DiagramNode { id: "a", label: "A" }, DiagramNode { id: "b", label: "B" }], edges: [DiagramEdge { from: "a", to: "b", label: "pay" }] }
+    assert drawn_diagram(d, default_theme(true)).scene is .Some(_)
+}
+
+const RV_ELSEWHERE: Id = Id { hi: 7, lo: 12 }
+
+priv fn Screen.has_elsewhere(mut x: Screen) { x.app.store.workspaces.push(Workspace { id: RV_ELSEWHERE, project: Id { hi: 7, lo: 1 }, branch: "other" }) }
+
+test "a fix loop belongs to the checkout it was started in, wherever the answer finds the window" {
+    let x = rv_reported(rv_three())?
+    x.has_elsewhere()
+    let ask = Req.FixLoop { run: Id { hi: 9, lo: 1 }, rounds: 3, provider: "claude", profile: Id.none() }
+    x.app.set_workspace(RV_ELSEWHERE)
+    x.take(ask.clone(), "FixLoopStarted", .Map([("workspace_id", .Ident(RV_HERE))]))?
+    assert [l.workspace for l in x.app.review.loops] == [RV_HERE]
+    x.app.review.loops.clear()
+    x.app.on_failure(ask, "a fix loop is already running for this workspace")
+    assert [l.workspace for l in x.app.review.loops] == [RV_HERE]
+}
+
+test "a fix loop can be stopped while its next review runs" {
+    let x = rv_reported(rv_three())?
+    x.app.review.loop_begun(RV_HERE)
+    x.hears("ReviewUpdated", .Map([("run", rv_run(2, .Changes, "Running", "Model"))]))?
+    assert x.app.review.shown_report() is .None
+    x.says(.Fix(.StopLoop))
+    assert x.app.outbox.contains(.StopFixLoop { workspace: RV_HERE })
+}
+
+test "a review that starts after the person moved on leaves the other checkout's setup alone" {
+    let x = rv_screen()?
+    x.has_elsewhere()
+    x.says(.Setup(.Start))
+    let start = x.app.outbox[x.app.outbox.len() - 1].clone()
+    assert start is .StartReview(_)
+    x.app.set_workspace(RV_ELSEWHERE)
+    x.app.review.setup.open = true
+    x.take(move start, "ReviewStarted", .Map([]))?
+    assert x.app.review.setup.open && !x.app.review.setup.starting
+}
+
+test "a new connection reads the reports again, since they may show a decision nobody heard" {
+    let x = rv_reported(rv_three())?
+    let run = Id { hi: 9, lo: 1 }
+    x.says(.Finding(.Dismissed { run, finding: 2, reason: "" }))
+    x.app.outbox.clear()
+    x.app.review_reconnected()
+    assert x.app.review.shown_report() is .None
+    assert x.app.outbox.contains(.Review { run }) && x.app.outbox.contains(.ReviewConfig { workspace: RV_HERE })
+}
+
+test "a diff is read again on the way back to a review" {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(2, .Pull(96), "Completed", ""), rv_run(1, .Changes, "Completed", "")]))?
+    let run = Id { hi: 9, lo: 1 }
+    x.says(.OpenRun(run))
+    x.app.show_review_diff(run, [DiffFile { path: "src/a.rs", patch: RV_PATCH }])
+    x.says(.OpenRun(Id { hi: 9, lo: 2 }))
+    x.app.outbox.clear()
+    x.says(.OpenRun(run))
+    assert x.app.outbox.contains(.ReviewDiff { run })
+}
+
+test "a suppression is lifted by what it is, not by its place in the list" {
+    let x = rv_screen()?
+    let kept = Suppression { kind: "path", value: "a", severity: "P1", reason: "" }
+    x.app.outbox.clear()
+    x.says(.More(.Unsuppress(kept)))
+    assert x.app.outbox.len() == 1 && x.app.outbox[0] is .Unsuppress { rule, .. } && rule.value == "a"
+}
+
+test "a refused read offers to read again, and unread reviews are not called none" {
+    let x = rv_screen()?
+    assert !x.app.review.listed.contains(RV_HERE)
+    x.app.on_failure(.Reviews { workspace: RV_HERE, limit: 20 }, "disk")
+    assert x.app.review.refused.contains(.List(RV_HERE)) && x.app.review.error == "disk"
+    x.app.outbox.clear()
+    x.says(.Reload)
+    assert x.app.review.refused.is_empty() && x.app.outbox.contains(.Reviews { workspace: RV_HERE, limit: 20 })
+}
+
+test "a refusal about another checkout's review settings stays off this page" {
+    let x = rv_screen()?
+    x.app.on_failure(.ReviewConfig { workspace: RV_ELSEWHERE }, "gone")
+    assert x.app.review.error.is_empty() && x.app.review.refused.is_empty()
+}
+
+test "a review the daemon no longer keeps says so instead of doing nothing" {
+    let x = rv_screen()?
+    x.says(.OpenRun(Id { hi: 9, lo: 77 }))
+    assert x.app.notices.len() == 1 && x.app.notices[0].error
+}
+
+test "the marks of Markdown are read out of a review's text" {
+    let made = rv_finding(1, "src/a.rs", 2, "P1", "`pay()` runs **twice**")
+    let x = rv_reported([move made])?
+    assert x.app.review.list.verdict.contains("pay() runs twice")
+    assert x.app.review.list.rows.any({ r => r is .Finding { title, .. } && title == "pay() runs twice" })
+    assert x.app.review.text.title == "pay() runs twice"
+    // What an agent is sent keeps them.
+    let (text, _) = findings_prompt(x.app.review.reports[0].findings, { _ => true }, PROMPT_BUDGET)
+    assert text.contains("`pay()` runs **twice**")
+}
+
+test "a suggestion is read as Markdown only when it is written as such" {
+    let plain = FindingText.of_finding(Finding { id: 1, suggestion: "let a = b * c * d" })
+    let marked = FindingText.of_finding(Finding { id: 1, suggestion: "Call `lock()` first." })
+    assert plain.fix is .None && marked.fix is .Some(d) && d.lines[0].text == "Call lock() first."
+}
+
+test "a review's text is as wide as the pane and follows the window" {
+    let x = rv_reported(rv_three())?
+    let before = x.app.review.text.body.width
+    assert before > 0.0
+    x.app.win_w += 200.0
+    x.app.git_fit()
+    assert x.app.review.text.body.width > before
+}
+
+test "a press on a link in a finding opens the file it names" {
+    let f = rv_finding(1, "src/a.rs", 2, "P1", "Slow")
+    let x = rv_reported([move f])?
+    x.app.review.text.body = Doc.parse("[the ledger](src/ledger.rs#L3)")
+    x.app.fit_review_text()
+    x.scene.invalidate()
+    x.paint()
+    let r = x.scene.rect_of(ui.key("root").child("body").child("centre").child("review").child("findings").child("detail-1").child("body")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    x.input(.Down { x: r.x + DOC_PAD + 4.0, y: r.y + 8.0 })
+    assert x.app.outbox.any({ r => r is .OpenEditor { path, line, .. } && path == "src/ledger.rs" && line == .Some(3) })
+}
+
+const RV_THERE: Id = Id { hi: 7, lo: 13 }
+
+/// Another project whose pull request #12 is listed, with its base.
+priv fn Screen.has_borealis(mut x: Screen) {
+    let other = Id { hi: 7, lo: 2 }
+    x.app.store.projects.push(Project { id: other, name: "borealis" })
+    x.app.store.workspaces.push(Workspace { id: RV_THERE, project: other, branch: "main", main: true })
+    x.app.store.pulls.push(PullRequest { project: other, host: "github.com", repository: "acme/borealis", number: 12, base: "release" })
+}
+
+priv fn Screen.asks_pull(mut x: Screen, text: str) {
+    x.says(.Setup(.Pull(true)))
+    x.says(.Setup(.Number(text.clone())))
+}
+
+test "a listed pull request's link is reviewed in its own project's checkout, against its base" {
+    let x = rv_screen()?
+    x.has_borealis()
+    x.app.outbox.clear()
+    x.asks_pull("https://github.com/acme/borealis/pull/12")
+    x.says(.Setup(.Start))
+    assert x.app.outbox[0] is .StartReview(start) && start.workspace == RV_THERE && start.lane == .Pull(12) && start.base == "release"
+    assert x.app.workspace == RV_THERE
+    assert x.app.center == .Review
+    assert x.app.review.lane == .Pull(12)
+    assert x.app.review.setup.starting
+}
+
+test "a listed pull request with no checkout here is refused with its name" {
+    let x = rv_screen()?
+    x.has_borealis()
+    let _ = (try x.app.store.workspaces.remove(1)).ok()
+    x.app.outbox.clear()
+    x.asks_pull("https://github.com/acme/borealis/pull/12")
+    x.says(.Setup(.Start))
+    assert x.app.outbox.is_empty() && x.app.review.error == "No checkout of acme/borealis is open here, so its pull request cannot be reviewed."
+}
+
+test "a link no listing has is read first, and the review starts once it is listed" {
+    let x = rv_screen()?
+    x.app.outbox.clear()
+    x.asks_pull("https://github.com/acme/atlas/pull/96")
+    x.says(.Setup(.Start))
+    let link = PullRef { host: "github.com", repository: "acme/atlas", number: 96 }
+    assert x.app.outbox == [Req.FetchPull { pull: link }]
+    assert x.app.start_label(x.app.setup_target()) == "Reading #96…"
+    x.says(.Setup(.Start))
+    assert x.app.outbox.len() == 1
+    x.app.store.pulls.push(PullRequest { project: Id { hi: 7, lo: 1 }, host: "github.com", repository: "Acme/Atlas", number: 96, base: "develop" })
+    x.hears("PullRequestFetched", .Map([("host", .Text("github.com")), ("repository", .Text("acme/atlas")), ("number", .Num(96)), ("error", .Nil)]))?
+    assert x.app.outbox.len() == 2 && x.app.outbox[1] is .StartReview(start) && start.workspace == RV_HERE && start.lane == .Pull(96) && start.base == "develop"
+}
+
+test "a link the daemon could not read leaves its reason and no wait" {
+    let x = rv_screen()?
+    x.asks_pull("https://ghe.example.test/team/svc/pull/7")
+    x.says(.Setup(.Start))
+    let link = PullRef { host: "ghe.example.test", repository: "team/svc", number: 7 }
+    x.app.on_failure(.FetchPull { pull: link }, "ghe.example.test is not a host Forge may ask")
+    assert x.app.review.setup.awaiting is .None && x.app.review.error == "ghe.example.test is not a host Forge may ask"
+    x.says(.Setup(.Start))
+    x.hears("PullRequestFetched", .Map([("host", .Text("ghe.example.test")), ("repository", .Text("team/svc")), ("number", .Num(7)), ("error", .Text("Not found"))]))?
+    assert x.app.review.error == "Not found" && !x.app.review.setup.starting
+}
+
+test "a pull request link in the instructions becomes the subject, once" {
+    let x = rv_screen()?
+    x.says(.Setup(.Words("look at (https://github.com/acme/atlas/pull/7), please")))
+    assert x.app.review.setup.pull && x.app.review.setup.number == "https://github.com/acme/atlas/pull/7"
+    x.says(.Setup(.Number("#8")))
+    x.says(.Setup(.Words("look at (https://github.com/acme/atlas/pull/7), please, and more")))
+    assert x.app.review.setup.number == "#8"
+}
+
+test "the setup lists the reviews running in other lanes and checkouts" {
+    let x = rv_screen()?
+    x.has_elsewhere()
+    x.hears("ReviewUpdated", .Map([("run", rv_run(1, .Changes, "Running", "Diff"))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(2, .Pull(96), "Running", "Diff"))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run_at(3, RV_ELSEWHERE, .Changes, "Running", "Diff"))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run_at(4, RV_ELSEWHERE, .Pull(5), "Completed", ""))]))?
+    let ids = [x.app.review.runs[i].id.lo for i in x.app.also_running(x.app.setup_target())]
+    ids.sort()
+    assert ids == [2, 3]
+    x.asks_pull("96")
+    assert [x.app.review.runs[i].id.lo for i in x.app.also_running(x.app.setup_target())] == [3]
+}
+
+test "after Start the view moves to the reviewer once the daemon starts it" {
+    let x = rv_screen()?
+    x.says(.Setup(.Start))
+    let start = x.app.outbox[x.app.outbox.len() - 1].clone()
+    x.take(move start, "ReviewStarted", .Map([("review_id", .Ident(Id { hi: 9, lo: 5 }))]))?
+    x.hears("ReviewUpdated", .Map([("run", rv_run(5, .Changes, "Running", "Diff"))]))?
+    assert x.app.center == .Review && x.app.start_label(x.app.setup_target()) == "Starting the reviewer…"
+    let agent = Id { hi: 7, lo: 41 }
+    x.app.store.sessions.push(Session { id: agent, workspace: RV_HERE, kind: .Agent, terminal: Id { hi: 7, lo: 42 } })
+    x.hears("ReviewUpdated", .Map([("run", rv_reviewing(5, agent))]))?
+    assert x.app.center == .Session && x.app.session == agent && x.app.review.follow is .None
+}
+
+test "a person who left the Review tab stays where they are when the reviewer starts" {
+    let x = rv_screen()?
+    x.says(.Setup(.Start))
+    let start = x.app.outbox[x.app.outbox.len() - 1].clone()
+    x.take(move start, "ReviewStarted", .Map([("review_id", .Ident(Id { hi: 9, lo: 5 }))]))?
+    x.app.center = .Diff
+    let agent = Id { hi: 7, lo: 41 }
+    x.app.store.sessions.push(Session { id: agent, workspace: RV_HERE, kind: .Agent, terminal: Id { hi: 7, lo: 42 } })
+    x.hears("ReviewUpdated", .Map([("run", rv_reviewing(5, agent))]))?
+    assert x.app.center == .Diff && x.app.session != agent && x.app.review.follow is .None
+}
+
+/// A running run whose reviewer session is up.
+priv fn rv_reviewing(n: u64, session: Id) -> RvVal {
+    let .Map(pairs) = rv_run(n, .Changes, "Running", "Model") else { return .Nil }
+    pairs.push(("session_id", .Ident(session)))
+    .Map(move pairs)
+}
+
+test "a pinned pull request can be traded for another subject with no earlier review" {
+    let x = rv_screen()?
+    x.says(.OpenPull(PinnedPull { workspace: RV_HERE, number: 96, title: "Pay twice", base: "release" }))
+    x.says(.Setup(.Unpin))
+    assert x.app.review.setup.pinned is .None && x.app.review.setup.pull && x.app.review.setup.number == "#96" && x.app.review.setup.open
+    x.app.outbox.clear()
+    x.says(.Setup(.Start))
+    assert x.app.outbox[0] is .StartReview(start) && start.lane == .Pull(96) && start.base == ""
+}
+
+test "Forge Review from a pull request's page opens its setup in a checkout of it, or says there is none" {
+    let x = rv_screen()?
+    x.app.work.pull = .Some(PullRequest { project: Id { hi: 7, lo: 99 }, repository: "acme/elsewhere", number: 3 })
+    x.says(.ForgePull)
+    let last = x.app.notices[x.app.notices.len() - 1]
+    assert last.error && last.text == "Forge Review did not open" && last.detail == "No checkout of acme/elsewhere is open here."
+    x.app.work.pull = .Some(PullRequest { project: Id { hi: 7, lo: 1 }, repository: "acme/atlas", number: 4, title: "Fix", base: "main" })
+    x.app.center = .Pull
+    x.says(.ForgePull)
+    assert x.app.center == .Review && x.app.review.setup.pinned is .Some(p) && p.number == 4 && p.base == "main" && p.repository == "acme/atlas"
+}
+
+priv fn rv_tree_reviews(s: App) -> Vec<u64> { [l.spot.id().lo for l in s.projects.tree.lines if l.spot is .Review(_)] }
+
+test "a finished review closed in the tree stays hidden until its lane runs again" {
+    let x = rv_screen()?
+    x.take(.Reviews { workspace: RV_HERE, limit: 20 }, "Reviews", .List([rv_run(2, .Pull(96), "Completed", ""), rv_run(1, .Changes, "Running", "Diff")]))?
+    let entries = x.app.menu_entries(.TreeReview(Id { hi: 9, lo: 1 }))
+    assert entries.len() == 1 && entries[0] is .Item { enabled, note, .. } && !enabled && note == "Still reviewing"
+    x.app.outbox.clear()
+    x.says(.Close(Id { hi: 9, lo: 1 }))
+    x.says(.Close(Id { hi: 9, lo: 2 }))
+    assert rv_tree_reviews(x.app) == [1]
+    assert x.app.outbox == [Req.SetAppState { key: CLOSED_REVIEWS_KEY, value: "[\"${Id { hi: 9, lo: 2 }.text()}\"]" }]
+    x.app.prefs = Prefs.new()
+    x.app.read_prefs()
+    x.app.read_tree()
+    assert rv_tree_reviews(x.app) == [1]
+    x.hears("ReviewUpdated", .Map([("run", rv_run(3, .Pull(96), "Running", "Diff"))]))?
+    let shown = rv_tree_reviews(x.app)
+    shown.sort()
+    assert shown == [1, 3]
+}
+
+test "only the newest closed ids are kept" {
+    let s = App.new()
+    for i in 0..CLOSED_REVIEWS_MOST + 2 { s.close_run(Id { hi: 9, lo: i + 1 }) }
+    assert s.prefs.closed.len() == CLOSED_REVIEWS_MOST && s.prefs.closed[0] == Id { hi: 9, lo: 3 }
+}
+
+test "every account a reviewer can run as is offered its own trust" {
+    let x = rv_screen()?
+    x.app.store.providers[0].reads_packs = true
+    let work = Id { hi: 7, lo: 60 }
+    x.app.store.profiles.push(Profile { id: work, provider: "claude", name: "Work" })
+    x.app.store.providers.push(Provider { id: "gemini", name: "Gemini", installed: true, reviews: true })
+    assert [a.1.clone() for a in x.app.review_accounts()] == ["Claude · default account", "Claude · Work"]
+    x.app.outbox.clear()
+    x.says(.More(.TrustPacksAs(AgentRef { provider: "claude", profile: work })))
+    assert x.app.outbox == [Req.TrustPacks { workspace: RV_HERE, provider: "claude", profile: work }]
+}
+
+test "a reviewer that prints its answer reads no pack" {
+    let reads = rv_doc(.Map([("descriptor", .Map([("id", .Text("claude")), ("structured_review", .Map([("session_id_flag", .Text("--session-id")), ("add_dir_flag", .Text("--add-dir"))]))]))]))?
+    let prints = rv_doc(.Map([("descriptor", .Map([("id", .Text("gemini")), ("structured_review", .Map([("session_id_flag", .Text("")), ("add_dir_flag", .Text(""))]))]))]))?
+    assert decode_provider(reads, reads.root()).reads_packs
+    let p = decode_provider(prints, prints.root())
+    assert p.reviews && !p.reads_packs
+}
+
+priv fn Screen.rv_press(mut x: Screen, id: ui.Id) {
+    x.scene.invalidate()
+    x.paint()
+    let r = x.scene.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert r.w > 0.0
+    x.input(.Down { x: r.x + 4.0, y: r.y + 4.0 })
+    x.input(.Up { x: r.x + 4.0, y: r.y + 4.0 })
+}
+
+test "the review's Diff tab switches between unified and split" {
+    let x = rv_reported(rv_three())?
+    x.says(.Page(.Diff))
+    x.app.show_review_diff(Id { hi: 9, lo: 1 }, [DiffFile { path: "src/a.rs", patch: RV_PATCH }])
+    assert !x.app.git.split
+    x.rv_press(ui.key("root").child("body").child("centre").child("review").child("tabs").child("layout").child("split"))
+    assert x.app.git.split
+}

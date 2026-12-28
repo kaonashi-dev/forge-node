@@ -1,0 +1,164 @@
+namespace forge
+
+const AT_HOME: Id = Id { hi: 8, lo: 1 }
+const AT_AWAY: Id = Id { hi: 8, lo: 2 }
+
+priv fn sid(n: u64) -> Id { Id { hi: 8, lo: 100 + n } }
+
+/// Home holds agent 1, shells 2 and 3, agent 4; away holds shell 5 and an exited shell 6.
+priv fn desk_of_sessions() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.projects.push(Project { id: Id { hi: 8, lo: 9 }, name: "atlas" })
+    for w in [AT_HOME, AT_AWAY] { s.store.workspaces.push(Workspace { id: w, project: Id { hi: 8, lo: 9 }, branch: "main" }) }
+    for n in 1..=6u64 {
+        s.store.sessions.push(Session {
+            id: sid(n), workspace: if n < 5 { AT_HOME } else { AT_AWAY }, kind: if n == 1 || n == 4 { .Agent } else { .Shell },
+            terminal: if n == 6 { Id.none() } else { Id { hi: 9, lo: n } }, user_title: "s$n", state: if n == 6 { .Exited } else { .Running }
+        })
+    }
+    s.workspace = AT_HOME
+    s.open_session(sid(2))
+    s.outbox.clear()
+    s
+}
+
+priv fn order_of(s: App) -> Vec<u64> { [s.store.sessions[ix].id.lo - 100 for ix in s.sessions_of(AT_HOME)] }
+
+priv fn sess(mut s: App, move m: SessionsMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.sessions_update(move m, mut c)
+}
+
+priv fn marked(s: App) -> u64 { if s.sessions.switch is .Some(held) { held.targets[held.at].lo - 100 } else { 0 } }
+
+test "shells come before agents, and a move stays among its own kind" {
+    let s = desk_of_sessions()
+    assert order_of(s) == [2, 3, 1, 4]
+    sess(mut s, .Move(sid(3), false))
+    assert order_of(s) == [3, 2, 1, 4]
+    sess(mut s, .Move(sid(2), true))
+    assert order_of(s) == [3, 2, 1, 4]
+    sess(mut s, .Move(sid(1), true))
+    assert order_of(s) == [3, 2, 4, 1]
+}
+
+test "the order is kept, and a new session goes last of its kind" {
+    let s = desk_of_sessions()
+    sess(mut s, .Move(sid(3), false))
+    let kept = s.store.app_value(TAB_ORDER_KEY)
+    let ids: Vec<str> = ["\"${sid(n).text()}\"" for n in [3u64, 2, 1, 4]]
+    assert kept == "{\"${AT_HOME.text()}\":[${std.text.join(ids, ",")}]}"
+    let again = desk_of_sessions()
+    again.sessions.read_order(kept)
+    assert order_of(again) == [3, 2, 1, 4]
+    again.store.sessions.push(Session { id: sid(7), workspace: AT_HOME, kind: .Shell })
+    assert order_of(again) == [3, 2, 7, 1, 4]
+    again.sessions.read_order("not json")
+    assert order_of(again) == [2, 3, 7, 1, 4]
+}
+
+test "control tab goes back to the session used before" {
+    let s = desk_of_sessions()
+    s.open_session(sid(4))
+    sess(mut s, .Step(true))
+    assert marked(s) == 2 && s.sessions.switch is .Some(_)
+    sess(mut s, .Commit)
+    assert s.session == sid(2) && s.sessions.switch is .None
+    sess(mut s, .Step(true))
+    assert marked(s) == 4
+    sess(mut s, .Step(true))
+    assert marked(s) == 3
+    sess(mut s, .Step(false))
+    assert marked(s) == 4
+    sess(mut s, .Cancel)
+    assert s.session == sid(2) && s.sessions.switch is .None
+}
+
+test "the list ends with live sessions of other checkouts" {
+    let s = desk_of_sessions()
+    let (targets, own) = s.switch_targets()
+    assert own == 4 && targets == [sid(2), sid(3), sid(1), sid(4), sid(5)]
+    sess(mut s, .Step(false))
+    assert marked(s) == 5
+    sess(mut s, .Commit)
+    assert s.session == sid(5) && s.workspace == AT_AWAY
+}
+
+test "from a file control tab goes back to the session left" {
+    let s = desk_of_sessions()
+    s.center = .File
+    sess(mut s, .Step(true))
+    assert marked(s) == 2
+    sess(mut s, .Commit)
+    assert s.center == .Session && s.session == sid(2)
+}
+
+test "the list shows only when control stays down, and never for a gesture that ended" {
+    let s = desk_of_sessions()
+    sess(mut s, .Step(true))
+    let first = s.sessions.switches
+    sess(mut s, .Commit)
+    sess(mut s, .Step(true))
+    sess(mut s, .Reveal(first))
+    assert if s.sessions.switch is .Some(held) { !held.shown } else { false }
+    sess(mut s, .Reveal(first + 1))
+    assert if s.sessions.switch is .Some(held) { held.shown } else { false }
+}
+
+test "a session that closes under the list leaves it" {
+    let s = desk_of_sessions()
+    sess(mut s, .Step(false))
+    s.store.sessions.retain { x => x.id != sid(5) }
+    s.settle()
+    assert marked(s) == 4
+    s.store.sessions.clear()
+    s.settle()
+    assert s.sessions.switch is .None
+}
+
+test "one session has nothing to switch to" {
+    let s = desk_of_sessions()
+    s.store.sessions.retain { x => x.id == sid(2) }
+    sess(mut s, .Step(true))
+    assert s.sessions.switch is .None
+}
+
+test "control tab and its release work with the terminal holding the keyboard" {
+    let x = Screen.new()
+    let other = Id { hi: 7, lo: 22 }
+    x.app.store.sessions.push(Session { id: other, workspace: x.app.workspace, terminal: Id { hi: 7, lo: 32 }, user_title: "logs" })
+    x.input(.Focus { id: pane_node(false) })
+    x.app.outbox.clear()
+    x.input(.Key { key: .Tab, mods: ui.Mods { ctrl: true } })
+    assert x.app.sessions.switch is .Some(_)
+    x.input(.Focus { id: switcher_node() })
+    x.input(.Key { key: .Tab, mods: ui.Mods { ctrl: true } })
+    assert if x.app.sessions.switch is .Some(held) { held.shown && held.at == 0 } else { false }
+    x.input(.Key { key: .Down })
+    x.input(.Key { key: .Enter })
+    assert x.app.session == other && x.sent_text() == ""
+}
+
+test "a quick control tab switches even before the switcher has the keyboard" {
+    let s = desk_of_sessions()
+    let c = ui.Cmds.new<Msg>()
+    s.open_session(sid(3))
+    s.term_update(.Held(ui.Mods { ctrl: true }), mut c)
+    sess(mut s, .Step(true))
+    s.term_update(.Held(ui.Mods {}), mut c)
+    assert s.session == sid(2) && s.sessions.switch is .None
+}
+
+test "closing the others asks once and leaves the one it was asked on" {
+    let s = desk_of_sessions()
+    assert s.sessions_beside(sid(3), false) == [sid(2), sid(1), sid(4)]
+    assert s.sessions_beside(sid(3), true) == [sid(1), sid(4)]
+    sess(mut s, .CloseBelow(sid(3)))
+    assert s.dialog == .Prompt && s.outbox.is_empty()
+    assert if s.ask.prompt is .Some(p) && p.act is .EndSessions(ids) { ids == [sid(1), sid(4)] } else { false }
+    sess(mut s, .End([sid(1), sid(4)]))
+    let killed: Vec<Id> = []
+    for r in s.outbox { if r is .Kill { session } { killed.push(session) } }
+    assert killed == [sid(1), sid(4)]
+}

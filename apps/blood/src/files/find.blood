@@ -1,0 +1,234 @@
+namespace forge
+
+const FIND_HITS_MAX: u64 = 5000
+/// The editor's own search limit, which a preview keeps too.
+pub const FIND_PATTERN_MAX: u64 = 1024
+pub const FIND_H: f32 = FILE_NOTE_H
+const FIND_FIELD_W: f32 = 220.0
+const FIND_FIELD_MIN_W: f32 = 90.0
+/// The count and the buttons after the bar's field.
+pub const FIND_REST_W: f32 = 312.0
+/// Everything in the bar but its field.
+const FIND_OTHERS_W: f32 = FIND_REST_W + 44.0
+const FIND_COUNT_W: f32 = 110.0
+const FIND_CONTROL: f32 = 24.0
+
+@derive(Copy, Eq)
+pub enum FindFlag { Case, Word, Regex }
+
+/// One match: a line and the bytes of it that match.
+@derive(Copy, Eq, Show)
+pub struct FindHit { pub line: u64, pub from: u64, pub to: u64 }
+
+/// Find in the shown file.
+pub struct Find {
+    pub open: bool = false
+    pub pattern: str = ""
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub hits: Vec<FindHit> = []
+    /// There are more matches than `hits` holds.
+    pub capped: bool = false
+    pub error: str = ""
+    /// Which file and which of its revisions `hits` were found in.
+    seen: Option<(Id, str, str)> = .None
+}
+
+priv fn find_expression(f: Find) -> str {
+    let out = if f.case { "" } else { "(?i)" }
+    if f.regex { out.push(f.pattern); return out }
+    let done: u64 = 0
+    for i in 0..f.pattern.len() {
+        let b = f.pattern.byte(i)
+        if b <= 32 || b >= 127 || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' { continue }
+        out.push(f.pattern[done..i])
+        out.push("\\")
+        done = i
+    }
+    out.push(f.pattern[done..f.pattern.len()])
+    out
+}
+
+pub fn Find.search(mut f: Find, rows: Vec<CodeLine>) {
+    f.hits.clear()
+    f.capped = false
+    f.error = ""
+    f.look(rows, 0, rows.len())
+}
+
+priv fn Find.push(mut f: Find, h: FindHit) { if f.hits.len() == FIND_HITS_MAX { f.capped = true } else { f.hits.push(h) } }
+
+/// Adds the matches of `from..to`. Lines are searched one by one, so a pattern never spans two and
+/// `^` and `$` are a line's ends.
+priv fn Find.look(mut f: Find, rows: Vec<CodeLine>, from: u64, to: u64) {
+    if f.pattern.len() == 0 { return }
+    if f.pattern.len() > FIND_PATTERN_MAX { f.error = "Pattern is too long"; return }
+    try {
+        let m = regex.Matcher.compile(find_expression(f), regex.CompileOptions { word: f.word, budget: .Runtime })?
+        let spans: buf<regex.Span> = std.buf.new()
+        for line in from..to {
+            let raw: [u8] = rows[line].text
+            spans.clear()
+            m.find_all_bytes_into(raw, mut spans)
+            for s in spans.view_of() {
+                if s.hi == s.lo { continue }
+                f.push(FindHit { line, from: s.lo, to: s.hi })
+                if f.capped { return }
+            }
+        }
+    } catch { e => f.error = e.why.clone() }
+}
+
+/// What the counter says: `3 of 12`, `12 results`, `No results`, or why not.
+pub fn Find.counter(f: Find, index: u64) -> str {
+    if f.error.len() > 0 { return f.error.clone() }
+    if f.pattern.len() == 0 { return "" }
+    if f.hits.len() == 0 { return "No results" }
+    let total = "${f.hits.len()}${if f.capped { "+" } else { "" }}"
+    if index > 0 { "$index of $total" } else if f.hits.len() == 1 { "1 result" } else { "$total results" }
+}
+
+/// The match after (or before) a place, wrapping at the file's end.
+pub fn Find.step(f: Find, down: bool, from: CodePos) -> Option<FindHit> {
+    let n = f.hits.len()
+    if n == 0 { return .None }
+    if down {
+        for h in f.hits { if !(CodePos { line: h.line, col: h.from }).before(from) { return .Some(h) } }
+        return .Some(f.hits[0])
+    }
+    for i in 0..n {
+        let h = f.hits[n - 1 - i]
+        if (CodePos { line: h.line, col: h.from }).before(from) { return .Some(h) }
+    }
+    .Some(f.hits[n - 1])
+}
+
+// ---- In the app
+
+/// Searches again when the shown preview is not the one the matches are from.
+pub fn App.find_again(mut s: App) {
+    if !s.files.find.open { return }
+    let .Some(ix) = s.files.shown_ix() else { return }
+    if s.files.buffers[ix].load != .Ready { return }
+    let now = Option<(Id, str, str)>.Some((s.files.workspace, s.files.path.clone(), s.files.buffers[ix].revision.clone()))
+    if s.files.find.seen == now { return }
+    s.files.find.seen = move now
+    match s.previewing(ix) {
+        .Some(.Markdown) => s.files.find.search(s.files.preview.doc.lines)
+        .Some(.Table) => s.files.find.search(s.files.preview.sheet.lines)
+        _ => s.files.find.search([])
+    }
+}
+
+/// The match find is on, counted from 1; 0 for none.
+pub fn App.find_index(s: App) -> u64 {
+    match s.files.preview.hit { .Some(on) => match s.files.find.hits.find_index({ h => h == on }) { .Some(i) => i + 1, .None => 0 }, .None => 0 }
+}
+
+/// Whether a preview has words to find: a drawing and a picture have none.
+pub fn App.searchable(s: App, ix: u64) -> bool { s.previewing(ix) is .Some(.Markdown | .Table) }
+
+pub fn App.find_start(mut s: App, ix: u64) {
+    if !s.searchable(ix) { return }
+    s.files.find.open = true
+    s.files.find.regex = false
+    s.files.find.seen = .None
+    s.find_again()
+}
+
+/// Looks for a new pattern from where find is, so typing refines the match shown.
+pub fn App.find_changed(mut s: App, ix: u64) {
+    s.files.find.seen = .None
+    s.find_again()
+    s.find_show(ix, s.files.find.step(true, s.page_place(ix, false)))
+}
+
+pub fn App.find_go(mut s: App, ix: u64, down: bool) {
+    if !s.searchable(ix) { return }
+    if !s.files.find.open { s.files.find.open = true; s.files.find.seen = .None }
+    s.find_again()
+    s.find_show(ix, s.files.find.step(down, s.page_place(ix, down)))
+}
+
+priv fn App.find_show(mut s: App, ix: u64, hit: Option<FindHit>) {
+    if hit is .Some(h) { s.show_page_hit(ix, h) }
+}
+
+pub fn find_field() -> ui.Id { ui.key("root").child("body").child("centre").child("file").child("find").child("box").child("q") }
+
+/// The first of `hits` on `line` or below it.
+priv fn Find.first_from(f: Find, line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = f.hits.len()
+    while lo < hi { let mid = (lo + hi) / 2; if f.hits[mid].line < line { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// The matches on one line, as a range of `hits`.
+pub fn Find.on_line(f: Find, line: u64) -> (u64, u64) {
+    if !f.open { return (0, 0) }
+    let lo = f.first_from(line)
+    let end = lo
+    while end < f.hits.len() && f.hits[end].line == line { end += 1 }
+    (lo, end)
+}
+
+/// The wash of a match in a preview.
+pub fn App.hit_ink(s: App, hit: FindHit) -> ui.Color { if s.files.preview.hit == .Some(hit) { s.theme.ed_match_on } else { s.theme.ed_match } }
+
+/// The width of the bar's fields in a pane `room` wide.
+pub fn Find.field_w(_: Find, room: f32) -> f32 { std.f32.min(std.f32.max(room - FIND_OTHERS_W, FIND_FIELD_MIN_W), FIND_FIELD_W) }
+
+/// What a find bar shows: the editor's panel and a preview's are drawn alike.
+pub struct FindBar {
+    pub pattern: str
+    pub case: bool
+    pub word: bool
+    pub regex: bool
+    pub counter: str
+    /// The pattern cannot be searched with.
+    pub bad: bool
+    /// There are matches to step through.
+    pub steps: bool
+}
+
+pub fn App.preview_find_bar(s: App) -> FindBar {
+    let f = s.files.find
+    FindBar { pattern: f.pattern.clone(), case: f.case, word: f.word, regex: f.regex, counter: f.counter(s.find_index()), bad: f.error.len() > 0, steps: f.hits.len() > 0 }
+}
+
+pub fn App.draw_find_bar(s: App, mut v: ui.View<Msg>, f: FindBar) {
+    let t: view Theme = s.theme
+    let small = ui.Font.sized(TEXT_XSMALL, FACE)
+    v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center, justify: .End, gap: SPACE_3, pad: ui.Insets.xy(SPACE_5, 0.0), style: v.style(ui.Style { bg: .Some(t.ed_line) }) }) { mut v =>
+        let field = s.files.find.field_w(s.file_box().w)
+        let edge = v.style(ui.Style { bg: .Some(t.bg), radius: RADIUS_MD, border_w: 1.0, border: .Some(if f.bad { t.ed_deleted } else { t.border }) })
+        v.row("box", ui.Box { w: .Fixed(field), h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: SPACE_4, right: SPACE_2, top: 0.0, bottom: 0.0 }, style: edge }) { mut v =>
+            glyph(mut v, "i", .Search, ICON_BUTTON, t.muted)
+            let ink = if f.pattern.len() == 0 { t.subtle } else { t.text }
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ink), caret_ink: .Some(t.text), font: ui.Font.sized(TEXT_UI, FACE), pad: ui.Insets.xy(SPACE_3, 0.0) })
+            v.field("q", "Find", f.pattern, ui.FieldSpec { h: .Fixed(CONTROL), style: st }, { move text => .Files(.FindFor(move text)) })
+            v.on_key(.Enter, ui.Mods {}, .Files(.FindStep(true)))
+            v.on_key(.Enter, ui.Mods { shift: true }, .Files(.FindStep(false)))
+            v.on_key(.Escape, ui.Mods {}, .Files(.FindClose))
+        }
+        v.row("rest", ui.Box { w: .Fixed(FIND_REST_W), h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+            v.row("count", ui.Box { w: .Fixed(FIND_COUNT_W), h: .Hug }) { mut v =>
+                let says = elide(mut v, f.counter, small, FIND_COUNT_W)
+                v.text("t", says, v.style(ui.Style { font: small, color: .Some(if f.bad { t.ed_deleted } else { t.ed_gutter }) }))
+            }
+            v.space()
+            v.row("flags", ui.Box { w: .Hug, h: .Hug, gap: SPACE_1 }) { mut v =>
+                file_action(mut v, "case", "Aa", f.case, t, .Files(.FindFlip(.Case)))
+                file_action(mut v, "word", "ab", f.word, t, .Files(.FindFlip(.Word)))
+                file_action(mut v, "regex", ".*", f.regex, t, .Files(.FindFlip(.Regex)))
+            }
+            if f.steps {
+                thin_button(mut v, "up", .Up, FIND_CONTROL, t, .Files(.FindStep(false)))
+                thin_button(mut v, "down", .Down, FIND_CONTROL, t, .Files(.FindStep(true)))
+            }
+            thin_button(mut v, "close", .Close, FIND_CONTROL, t, .Files(.FindClose))
+        }
+    }
+}

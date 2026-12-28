@@ -1,0 +1,196 @@
+namespace forge
+
+const EXCERPT_MOST: u64 = 160
+
+@derive(Copy, Eq, Show)
+pub enum CriterionState { Met, NotMet, NotVerified, NeedsDecision }
+
+/// A line of the report's table: a criterion, or the repository's own gate.
+@derive(Eq, Show)
+pub struct CriterionRow { pub id: str, pub state: CriterionState, pub proof: str, pub result: str }
+
+/// What the document did with a risk. `hint` is why Forge asked for it.
+@derive(Eq, Show)
+pub struct SpecRisk { pub name: str, pub handled: str, pub weighed: bool, pub hint: Option<str> = .None }
+
+/// What the first gate shows beside a document.
+pub struct DocSummary {
+    pub kind: str = ""
+    /// The option an ADR or a technical doc chose, and the ones it beat.
+    pub decision: Option<str> = .None
+    /// The areas still to settle, each with how far it is.
+    pub open: Vec<(str, str)> = []
+    pub clear: u64 = 0
+    pub risks: Vec<SpecRisk> = []
+    pub changes: Option<str> = .None
+}
+
+pub fn CriterionState.says(x: CriterionState) -> (str, ToneKind) {
+    match x { .Met => ("met", .Success), .NotMet => ("not met", .Danger), .NotVerified => ("not verified", .Warning), .NeedsDecision => ("needs decision", .NeedsYou) }
+}
+
+/// The first JSON object in `text` that names `schema`. Agents write it in a fence, but not always.
+priv fn find_block(text: str, schema: str) -> Option<std.json.Doc> {
+    if !text.contains(schema) { return .None }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes[at] != '{' { at += 1; continue }
+        let rest = bytes[at..bytes.len]
+        let .Ok(raw) = try std.json.Cursor.new(rest).raw() else { at += 1; continue }
+        let .Ok(doc) = try std.json.Doc.parse_bytes(raw) else { at += 1; continue }
+        if block_text(doc.root(), "schema") == schema { return .Some(move doc) }
+        at += raw.len
+    }
+    .None
+}
+
+priv fn block_text(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) { .Some(x) => x.as_str() ?? "", .None => "" }
+}
+
+priv fn block_texts(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = n.get(key) else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(x) { if x.as_str() is .Some(text) { out.push(text) } }
+    out
+}
+
+// ---- The report
+
+priv fn criterion_row(n: std.json.DocNode) -> CriterionRow {
+    let state: CriterionState = match block_text(n, "state") { "met" => .Met, "not_met" => .NotMet, "needs_decision" => .NeedsDecision, _ => .NotVerified }
+    let row = CriterionRow { id: block_text(n, "id"), state, proof: "—", result: "" }
+    let parts: Vec<str> = []
+    if n.get("evidence") is .Some(e) {
+        let command = block_text(e, "command")
+        if !command.is_empty() { row.proof = move command }
+        if e.get("exit_code") is .Some(code) && code.as_i64() is .Some(c) { parts.push("exit $c") }
+        let excerpt = block_text(e, "excerpt").trim()
+        if !excerpt.is_empty() { parts.push(first_letters(excerpt, EXCERPT_MOST)) }
+    }
+    row.result = if parts.is_empty() { block_text(n, "reason") } else { std.text.join(parts, " · ") }
+    row
+}
+
+/// `text` cut to `most` characters, with an ellipsis when something was left out.
+pub fn first_letters(text: str, most: u64) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() {
+        if n == most { return "${text[0..at]}…" }
+        at += std.text.decode_char(text, at).len
+        n += 1
+    }
+    text.clone()
+}
+
+/// The report's criteria, then the repository's gate. Empty when its block cannot be read.
+pub fn criteria_of(report: str) -> Vec<CriterionRow> {
+    let out: Vec<CriterionRow> = []
+    let .Some(doc) = find_block(report, "forge.spec_run/v1") else { return out }
+    let root = doc.root()
+    if root.get("criteria") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(x) { out.push(criterion_row(x)) }
+    }
+    if root.get("gate") is .Some(gate) && gate.is_object() { out.push(criterion_row(gate)) }
+    out
+}
+
+// ---- The spec, and an ADR or a technical doc
+
+const SPEC_AREAS: [(str, str); 8] = [
+    ("scope", "scope"), ("data", "data"), ("user_flow", "user flow"), ("performance_security", "performance and security")
+    ("integrations", "integrations"), ("edge_cases", "edge cases"), ("terminology", "terminology"), ("done_signal", "done signal")
+]
+const ADR_AREAS: [str; 6] = ["context", "options", "decision", "consequences", "enforcement", "terminology"]
+const TECH_DOC_AREAS: [str; 7] = ["problem", "goals", "design", "contracts", "options", "risks", "terminology"]
+
+priv fn DocSummary.rate(mut m: DocSummary, readiness: std.json.DocNode, key: str, label: str) {
+    let rating = block_text(readiness, key)
+    if rating == "clear" { m.clear += 1 } else if !rating.is_empty() { m.open.push((label.clone(), move rating)) }
+}
+
+pub fn doc_summary(r: SpecRun, text: str) -> DocSummary {
+    let m = DocSummary { changes: match r.changes { .Some(c) => .Some(c.says(if r.draft is .None | .Some(.Spec) { "criterion" } else { "section" })), .None => .None } }
+    match r.draft {
+        .Some(.Adr) => m.read_doc(.Adr, text)
+        .Some(.TechDoc) => m.read_doc(.TechDoc, text)
+        _ => m.read_spec(r, text)
+    }
+    m
+}
+
+priv fn DocSummary.read_spec(mut m: DocSummary, r: SpecRun, text: str) {
+    if find_block(text, "forge.spec/v1") is .Some(doc) {
+        let root = doc.root()
+        m.kind = block_text(root, "kind")
+        if root.get("readiness") is .Some(ready) { for i in 0..SPEC_AREAS.len { m.rate(ready, SPEC_AREAS[i].0, SPEC_AREAS[i].1) } }
+        if root.get("risks") is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(x) { m.risks.push(spec_risk(x)) }
+        }
+    }
+    for hint in r.hints {
+        match m.risks.find_index({ x => x.name == hint.name }) {
+            .Some(i) => m.risks[i].hint = .Some(hint.why.clone())
+            .None => m.risks.push(SpecRisk { name: hint.name.clone(), handled: "not weighed in the spec", weighed: false, hint: .Some(hint.why.clone()) })
+        }
+    }
+}
+
+priv fn spec_risk(n: std.json.DocNode) -> SpecRisk {
+    let covered = block_texts(n, "criteria")
+    let left_out = block_text(n, "out_of_scope").trim()
+    let handled = if !covered.is_empty() { "covered by ${std.text.join(covered, ", ")}" } else if !left_out.is_empty() { "out of scope: $left_out" } else { "neither covered nor out of scope" }
+    SpecRisk { name: block_text(n, "hypothesis"), handled: move handled, weighed: !covered.is_empty() || !left_out.is_empty() }
+}
+
+priv fn DocSummary.read_doc(mut m: DocSummary, form: DocForm, text: str) {
+    m.kind = form.label()
+    let .Some(doc) = find_block(text, "forge.doc/v1") else { return }
+    let root = doc.root()
+    let status = block_text(root, "status")
+    if !status.is_empty() { m.kind = "${m.kind} · $status" }
+    if root.get("readiness") is .Some(ready) {
+        if form == .Adr { for area in ADR_AREAS { m.rate(ready, area, area) } } else { for area in TECH_DOC_AREAS { m.rate(ready, area, area) } }
+    }
+    let chosen = block_text(root, "chosen").trim()
+    if chosen.is_empty() { return }
+    let beaten: Vec<str> = []
+    if root.get("options") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(x) { let name = block_text(x, "name").trim(); if name != chosen { beaten.push(move name) } }
+    }
+    m.decision = .Some(if beaten.is_empty() { "Chosen: $chosen" } else { "Chosen: $chosen over ${std.text.join(beaten, ", ")}" })
+}
+
+pub fn SpecChanges.says(c: SpecChanges, noun: str) -> str {
+    let parts: Vec<str> = []
+    if !c.added.is_empty() { parts.push("Added ${std.text.join(c.added, ", ")}") }
+    if !c.removed.is_empty() { parts.push("Removed ${std.text.join(c.removed, ", ")}") }
+    if !c.changed.is_empty() { parts.push("Changed ${std.text.join(c.changed, ", ")}") }
+    if parts.is_empty() { "No $noun changed since the last save." } else { std.text.join(parts, " · ") }
+}
+
+/// A document without the fence that holds its `forge.` block: the page shows what that says itself.
+pub fn readable_spec(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let fence = ""
+    let open = false
+    for line in text.split("\n") {
+        let edge = line.trim().starts_with("```")
+        if !open && !edge { out.push(line); out.push("\n"); continue }
+        fence.push(line)
+        fence.push("\n")
+        if edge && open {
+            if !fence.contains("\"forge.") { out.push(fence) }
+            fence.clear()
+        }
+        if edge { open = !open }
+    }
+    out.push(fence)
+    out
+}

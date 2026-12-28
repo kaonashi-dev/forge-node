@@ -1,0 +1,92 @@
+namespace forge
+
+// Lines of text coloured on this side, for what is read rather than edited here: previews, search
+// results and diffs. Text is edited in an editor session of the daemon.
+
+pub const CODE_TAB_CELLS: u64 = 4
+
+/// A place in a text: a line and a byte offset in it.
+@derive(Copy, Eq, Show)
+pub struct CodePos { pub line: u64 = 0, pub col: u64 = 0 }
+
+pub fn CodePos.before(a: CodePos, b: CodePos) -> bool { a.line < b.line || (a.line == b.line && a.col < b.col) }
+
+pub struct CodeLine {
+    pub text: str
+    pub spans: Vec<syntax.Span> = []
+    after: CodeLex
+}
+
+priv fn code_break(text: str) -> str {
+    let raw: [u8] = text
+    let feeds: u64 = 0
+    for i in 0..raw.len {
+        if raw[i] != '\n' { continue }
+        if i == 0 || raw[i - 1] != '\r' { return "\n" }
+        feeds += 1
+    }
+    if feeds > 0 { "\r\n" } else { "\n" }
+}
+
+/// Never empty: a text without a break is one line.
+pub fn code_lines(text: str) -> Vec<str> {
+    let crlf = code_break(text) == "\r\n"
+    let raw: [u8] = text
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..raw.len {
+        if raw[i] != '\n' { continue }
+        let line: view str = text[from..if crlf { i - 1 } else { i }]
+        out.push(line.to_owned())
+        from = i + 1
+    }
+    let last: view str = text[from..raw.len]
+    out.push(last.to_owned())
+    out
+}
+
+/// A text's lines, each coloured from where the one before it left the lexer.
+pub fn lex_lines(text: str, lex: CodeLex) -> Vec<CodeLine> {
+    let parts = code_lines(text)
+    let out: Vec<CodeLine> = Vec.with_capacity(parts.len())
+    let state = lex
+    for part in move parts {
+        let spans: Vec<syntax.Span> = []
+        state.line(part, mut spans)
+        out.push(CodeLine { text: move part, spans: move spans, after: state })
+    }
+    out
+}
+
+/// The grapheme at byte `at`: the byte after it and the cells it fills when it starts at `cell`.
+pub fn code_glyph(text: str, at: u64, cell: u64) -> (u64, u64) {
+    let c = text.byte(at)
+    if c == '\t' { return (at + 1, CODE_TAB_CELLS - cell % CODE_TAB_CELLS) }
+    if c < 128 { return (at + 1, 1) }
+    let next = std.text.next_grapheme(text, at)
+    (next, std.num.max(std.text.str_width_range(text, at, next), 1))
+}
+
+pub fn code_cells_before(text: str, col: u64) -> u64 {
+    let at: u64 = 0
+    let cell: u64 = 0
+    while at < std.num.min(col, text.len()) {
+        let (next, wide) = code_glyph(text, at, cell)
+        at = next
+        cell += wide
+    }
+    cell
+}
+
+/// The grapheme edge nearest to a cell, so a click on a letter's right half lands after it.
+pub fn code_byte_near(text: str, x: f32) -> u64 {
+    let at: u64 = 0
+    let cell: u64 = 0
+    while at < text.len() {
+        let (next, wide) = code_glyph(text, at, cell)
+        if x < cell.to_f32() + wide.to_f32() / 2.0 { return at }
+        at = next
+        cell += wide
+    }
+    at
+}

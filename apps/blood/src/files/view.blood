@@ -1,0 +1,221 @@
+namespace forge
+
+pub const CODE_ROW_H: f32 = 18.0
+pub const CODE_PT: f32 = 13.0
+/// The advance of the system's monospaced face at `CODE_PT`.
+pub const CODE_CELL_W: f32 = 8.036
+/// What a line of code is moved down by to sit in the middle of its row.
+pub const CODE_TEXT_DY: f32 = 0.0
+const FILE_HEAD_H: f32 = TITLE_H + 2.0
+pub const FILE_PATH_MIN_W: f32 = 90.0
+const FILE_STATUS_H: f32 = 24.0
+const FILE_NOTE_H: f32 = CONTROL + SPACE_2
+
+/// The gutter, left to right: the line's number, its git bar, then its fold chevron.
+const GUTTER_W: f32 = 92.0
+const GUTTER_PAD_L: f32 = 6.0
+const NUMBER_W: f32 = 40.0
+const BAR_X: f32 = 54.0
+const BAR_W: f32 = 3.0
+const CHEVRON_X: f32 = 69.0
+const CHEVRON_PT: f32 = 16.0
+/// A press from here to the end of the gutter folds.
+const FOLD_X: f32 = GUTTER_W - 22.0
+const CODE_X: f32 = GUTTER_W + 4.0
+
+// ---- The code area's geometry, shared by painting, clicks and scrolling
+
+/// The file view's box inside the window.
+pub fn App.file_box(s: App) -> ui.Size {
+    ui.Size { w: std.f32.max(s.win_w - (if s.sidebar { s.side_w } else { 0.0 }), 0.0), h: s.win_h }
+}
+
+/// A preview's area: the file's box less its header, find bar and status bar.
+pub fn App.code_size(s: App, ix: u64) -> ui.Size {
+    let room = s.file_box()
+    let above = FILE_HEAD_H + (if s.files.find.open && s.searchable(ix) { FIND_H } else { 0.0 })
+    ui.Size { w: room.w, h: std.f32.max(room.h - above - (if s.has_status(ix) { FILE_STATUS_H } else { 0.0 }), 0.0) }
+}
+
+/// A document or a picture has no caret to place, so its status bar is there only to say something.
+priv fn App.has_status(s: App, ix: u64) -> bool {
+    match s.previewing(ix) { .Some(.Table) => true, .Some(_) => !s.files.buffers[ix].error.is_empty(), .None => true }
+}
+
+/// The caret's cell in the window, where an input method hangs its candidates.
+pub fn App.composing_in_file(s: App) -> Option<ui.Rect> { s.composing_in_editor() }
+
+// ---- Painting code
+
+/// Where one line is painted: its left edge and top, and the cells of it that fit.
+@derive(Copy)
+pub struct CodeStrip { x: f32, y: f32, cw: f32, h: f32, left: u64, right: u64 }
+
+pub fn CodeStrip.at(p: CodeStrip, cell: u64, cells: u64) -> ui.Rect {
+    ui.Rect.new(p.x + (cell - p.left).to_f32() * p.cw, p.y, (cells + 1).to_f32() * p.cw, p.h)
+}
+
+/// A wash over the bytes `from..to` of a line, as far as they are on the strip.
+pub fn paint_cells(mut v: ui.View<Msg>, text: str, from: u64, to: u64, p: CodeStrip, fill: ui.Color) {
+    let a = std.num.max(code_cells_before(text, from), p.left)
+    let z = std.num.min(code_cells_before(text, to), p.right + 1)
+    if z <= a { return }
+    let at = ui.Rect.new(p.x + (a - p.left).to_f32() * p.cw, p.y, (z - a).to_f32() * p.cw, p.h)
+    let _ = v.paint_rect(ui.PaintRect { at, fill })
+}
+
+/// ASCII shares one mark a span; any other glyph is pinned to its cell, because a fallback font's
+/// advance is not ours.
+pub fn paint_code_line(mut v: ui.View<Msg>, row: CodeLine, p: CodeStrip, t: Theme, font: ui.Font, mut buf: str) {
+    let cell: u64 = 0
+    for span in row.spans {
+        let ink = code_word_ink(span.tone, row.text[span.start..span.end], t)
+        let at = span.start
+        while at < span.end {
+            if cell >= p.right { return }
+            let c = row.text.byte(at)
+            if c < 32 || c > 126 {
+                let (next, wide) = code_glyph(row.text, at, cell)
+                if c > 127 && cell >= p.left {
+                    let _ = v.paint_text(row.text[at..next], ui.PaintText { at: p.at(cell, wide), color: ink, font })
+                }
+                at = next
+                cell += wide
+                continue
+            }
+            buf.clear()
+            let from = std.num.max(cell, p.left)
+            while at < span.end && row.text.byte(at) >= 32 && row.text.byte(at) <= 126 {
+                if cell >= p.left && cell < p.right { buf.push_byte(row.text.byte(at) & 127) }
+                at += 1
+                cell += 1
+            }
+            if buf.len() > 0 && !(span.tone is .Space) {
+                let _ = v.paint_text(buf, ui.PaintText { at: p.at(from, buf.len()), color: ink, font })
+            }
+        }
+    }
+}
+
+/// The scroll bar of something that scrolls `most` points.
+pub fn paint_thumb(mut v: ui.View<Msg>, size: ui.Size, top: f32, most: f32, t: Theme) {
+    if most <= 0.0 { return }
+    let thumb = std.f32.max(size.h * size.h / (most + size.h), 28.0)
+    let at = ui.Rect.new(size.w - 9.0, 3.0 + (size.h - thumb - 6.0) * top / most, 5.0, thumb)
+    let _ = v.paint_rect(ui.PaintRect { at, fill: t.subtle.with_alpha(0.32), radius: 2.5 })
+}
+
+// ---- The centre
+
+pub fn App.draw_file(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let editing = s.shown_editor() is .Some(_)
+    v.col("file", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.ed_bg) }) }) { mut v =>
+        s.draw_file_head(mut v)
+        if editing { s.draw_editor(mut v) } else { s.draw_preview_body(mut v) }
+    }
+    if !editing { v.key(.Char { ch: 'f' }, CMD, .Files(.Find)) }
+    s.editor_keys(mut v)
+}
+
+priv fn App.draw_preview_body(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let shown = s.files.shown_ix()
+    if shown is .Some(ix) && s.files.find.open && s.files.buffers[ix].load == .Ready && s.searchable(ix) { s.draw_find_bar(mut v, s.preview_find_bar()) }
+    v.stack("code", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.ed_bg), clip_children: true }) }) { mut v =>
+        match shown {
+            .Some(ix) => match s.files.buffers[ix].load {
+                .Ready | .Picture => if s.previewing(ix) is .Some(kind) { s.draw_rendered(mut v, ix, kind) }
+                .Loading => file_note(mut v, "Reading…", "", t)
+                .Binary => file_note(mut v, "Not a text file", "It holds binary data, so it is not shown.", t)
+                .TooLarge => file_note(mut v, "Too large to open", "It is over the daemon's limit for a preview.", t)
+                .Failed => file_note(mut v, "This file could not be read", s.files.buffers[ix].error, t)
+            }
+            .None => file_note(mut v, "No file open", "Pick one in the Files list.", t)
+        }
+    }
+    v.on_input { move e => s.preview_input(move e) }
+    if shown is .Some(ix) && s.has_status(ix) { s.draw_preview_status(mut v, ix) }
+}
+
+priv fn App.preview_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let .Some(ix) = s.files.shown_ix() else { return .Pass }
+    if e.kind is .Focus { return .Send(.Files(.Focused(true))) }
+    if e.kind is .Blur { return .Send(.Files(.Focused(false))) }
+    if s.previewing(ix) is .Some(_) { s.page_input(ix, move e) } else { .Pass }
+}
+
+pub fn file_note(mut v: ui.View<Msg>, title: str, why: str, t: Theme) {
+    v.col("note", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => empty_note(mut v, "n", title, why, t) }
+}
+
+priv fn App.draw_file_head(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let st = s.editor_state()
+    let shown = s.files.shown_ix()
+    let renders = preview_kind(s.files.path) is .Some(.Markdown | .Table | .Svg)
+    v.spacer("over", .Fill, .Fixed(1.0))
+    s.pane_header(mut v, t.ed_bg) { mut v =>
+        v.row("name", ui.Box { w: .Hug, align: .Center, gap: SIDEBAR_GAP }) { mut v =>
+            let font = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+            let small = ui.Font.sized(TEXT_XSMALL, FACE)
+            let room = s.file_box().w - (if s.sidebar { SPACE_5 } else { TITLE_CLEAR }) - SPACE_5 - SIDEBAR_GAP * 2.0
+            let about = match st { .Some(x) => ed_about(x), .None => if shown is .Some(_) { "rendered · read only" } else { "" } }
+            room = room - v.measure_text(about, small) - v.measure_text("unsaved", small)
+            if renders { room = room - v.measure_text(SHOW_RENDERED, small) - CONTROL - SIDEBAR_GAP * 3.0 }
+            v.text("path", elide(mut v, s.files.path, font, std.f32.max(room, FILE_PATH_MIN_W)), v.style(ui.Style { font, color: .Some(t.ed_text) }))
+            if st is .Some(x) {
+                v.text("mark", if x.dirty { "unsaved" } else { "clean" }, v.style(type_style(TEXT_XSMALL, FACE, if x.dirty { t.ed_modified } else { t.ed_gutter })))
+            } else if s.shown_editor() is .Some(_) {
+                v.text("mark", "state unknown", v.style(type_style(TEXT_XSMALL, FACE, t.ed_gutter)))
+            }
+            if !about.is_empty() { v.text("about", about, v.style(type_style(TEXT_XSMALL, FACE, t.ed_gutter))) }
+        }
+        v.space()
+        if renders && st is .Some(_) { small_button(mut v, "flip", SHOW_RENDERED, .Ghost, true, t, .Files(.Rendered)) }
+        if renders && shown is .Some(ix) && s.files.buffers[ix].load == .Ready {
+            if s.searchable(ix) { glyph_button(mut v, "look", .Search, t, .Files(.Find)) }
+            small_button(mut v, "flip", EDIT_SOURCE, .Ghost, true, t, .Files(.Preview(.Edit)))
+        }
+    }
+    v.spacer("under", .Fill, .Fixed(1.0))
+}
+
+pub fn App.draw_disk_moved(s: App, mut v: ui.View<Msg>, comparing: bool) {
+    let t: view Theme = s.theme
+    let fill = v.style(ui.Style { bg: .Some(t.ed_bg.over_srgb(t.ed_deleted, 0.12)) })
+    v.row("moved", ui.Box { h: .Fixed(FILE_NOTE_H), align: .Center, gap: SPACE_4, pad: ui.Insets.xy(SPACE_5, 0.0), style: fill }) { mut v =>
+        dot(mut v, "dot", t.ed_deleted)
+        let room = std.f32.max(s.file_box().w - 290.0, 60.0)
+        v.text("t", elide(mut v, FILE_MOVED, ui.Font.sized(TEXT_XSMALL, FACE), room), v.style(type_style(TEXT_XSMALL, FACE, t.ed_text)))
+        v.space()
+        file_action(mut v, "mine", "Keep mine", false, t, .Files(.KeepMine))
+        file_action(mut v, "disk", "Take disk", false, t, .Files(.TakeDisk))
+        file_action(mut v, "compare", "Compare", comparing, t, .Files(.Compare))
+    }
+}
+
+const EDIT_SOURCE: str = "Edit"
+const SHOW_RENDERED: str = "Show Rendered"
+const FILE_MOVED: str = "This file changed on disk while you were editing it."
+
+priv fn file_action(mut v: ui.View<Msg>, key: str, label: str, on: bool, t: Theme, move msg: Msg) {
+    let st = v.style(ui.Style { radius: RADIUS_MD, bg: if on { .Some(t.surface) } else { .None }, hover_bg: .Some(t.hover), pressed_bg: .Some(t.pressed) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(SPACE_4, 0.0), style: st }) { mut v =>
+        v.text("t", label, v.style(type_style(TEXT_XSMALL, FACE_MEDIUM, if on { t.text } else { t.muted })))
+    }
+    v.on_click(move msg)
+}
+
+/// What a preview's status bar says: a table's size, or why it could not be read again.
+priv fn App.draw_preview_status(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    v.row("status", ui.Box { h: .Fixed(FILE_STATUS_H), align: .Center, gap: SPACE_6, pad: ui.Insets.xy(SPACE_5, 0.0), style: v.style(ui.Style { bg: .Some(t.ed_line) }) }) { mut v =>
+        if s.previewing(ix) is .Some(kind) {
+            let says = s.page_says(kind)
+            if !says.is_empty() { v.text("page", says, v.style(type_style(TEXT_XSMALL, FACE, t.ed_gutter))) }
+        }
+        let error: view str = s.files.buffers[ix].error
+        if !error.is_empty() { v.text("says", error, v.style(type_style(TEXT_XSMALL, FACE, t.ed_deleted))) }
+    }
+}

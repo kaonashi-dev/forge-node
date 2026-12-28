@@ -1,0 +1,379 @@
+namespace forge
+
+/// The daemon keeps this many runs of a checkout.
+const RUNS_KEPT: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub enum ReviewPage { Findings, Summary, Diff, Diagrams, Graph }
+
+pub enum ReviewMsg {
+    /// A checkout's reviews; none is the one on screen.
+    Open(Id)
+    /// One run, from the tree or the history.
+    OpenRun(Id)
+    /// The setup for one listed pull request. Nothing starts until the person presses it.
+    OpenPull(PinnedPull)
+    Lane(ReviewLane)
+    Reload
+    Cancel(Id)
+    /// Hides a finished run from the project tree until its lane runs again.
+    Close(Id)
+    /// The setup for the pull request on screen, wherever a checkout of it is.
+    ForgePull
+    Page(ReviewPage)
+    Setup(SetupMsg)
+    Finding(FindingMsg)
+    /// A finding from a diff, on its own page.
+    OpenFinding { run: Id, finding: u64 }
+    Fix(FixMsg)
+    More(MoreMsg)
+    /// A link in the review's text.
+    Link(str)
+}
+
+/// A read this connection was asked for.
+@derive(Copy, Eq)
+pub enum ReviewAsk { List(Id), Config(Id), Report(Id), Diff(Id), Kb(Id), Checks(Id), Graph(Id) }
+
+/// The reviews of every checkout, and the one on screen: always the active checkout's.
+pub struct Review {
+    /// Newest first, all checkouts together.
+    pub runs: Vec<ReviewRun> = []
+    pub reports: Vec<Report> = []
+    pub lane: ReviewLane = .Changes
+    /// A run a person went back to; none shows the lane's newest.
+    pub older: Option<Id> = .None
+    /// The run on screen, as its index in `runs`.
+    pub shown: Option<u64> = .None
+    /// The lanes the active checkout has runs in.
+    pub lanes: Vec<ReviewLane> = []
+    pub page: ReviewPage = .Findings
+    pub error: str = ""
+    pub config: Option<ReviewConfig> = .None
+    pub list: FindingList = FindingList {}
+    pub setup: ReviewSetup = ReviewSetup {}
+    pub text: FindingText = FindingText {}
+    pub summary: SummaryText = SummaryText {}
+    /// These documents have no search, so none of their text is ever marked.
+    pub unmarked: Find = Find {}
+    pub diff: ReviewDiff = ReviewDiff {}
+    pub loops: Vec<FixLoopState> = []
+    pub more: ReviewMore = ReviewMore {}
+    /// What this connection was already asked for, so that nothing is asked twice.
+    priv asked: Vec<ReviewAsk> = []
+    /// Which of those were refused.
+    pub refused: Vec<ReviewAsk> = []
+    /// The checkouts whose reviews are known: until then none may be said to have none.
+    pub listed: Vec<Id> = []
+    /// A run that was started here and has no reviewer session yet: the view moves to it once it has.
+    pub follow: Option<Id> = .None
+}
+
+priv fn later_run(a: Id, b: Id) -> bool { a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo) }
+
+pub fn Review.run_ix(r: Review, id: Id) -> Option<u64> { r.runs.find_index({ x => x.id == id }) }
+
+/// A lane's newest run.
+pub fn Review.newest(r: Review, workspace: Id, lane: ReviewLane) -> Option<u64> { r.runs.find_index({ x => x.workspace == workspace && x.lane == lane }) }
+
+/// A lane's newest run that has a result: a later one that was cancelled or still runs does not hide it.
+pub fn Review.last_result(r: Review, workspace: Id, lane: ReviewLane) -> Option<Id> {
+    for x in r.runs { if x.workspace == workspace && x.lane == lane && x.state == .Completed { return .Some(x.id) } }
+    .None
+}
+
+pub fn Review.report_ix(r: Review, run: Id) -> Option<u64> { r.reports.find_index({ x => x.run == run }) }
+
+/// The report of the run on screen, once it is read.
+pub fn Review.shown_report(r: Review) -> Option<u64> { match r.shown { .Some(ix) => r.report_ix(r.runs[ix].id), .None => .None } }
+
+pub fn Review.first_ask(mut r: Review, x: ReviewAsk) -> bool {
+    if r.asked.contains(x) { return false }
+    r.asked.push(x)
+    true
+}
+
+/// Keeps `run` unless what is held already went further. Answers whether it was kept.
+pub fn Review.take_run(mut r: Review, move run: ReviewRun) -> bool {
+    if r.run_ix(run.id) is .Some(ix) {
+        if !run.follows(r.runs[ix]) { return false }
+        r.runs[ix] = move run
+        return true
+    }
+    let at: u64 = 0
+    while at < r.runs.len() && later_run(r.runs[at].id, run.id) { at += 1 }
+    let _ = (try r.runs.insert(at, move run)).ok()
+    true
+}
+
+/// Drops what only the run that left the screen had on hand, so that it is read again on the way back.
+priv fn Review.leave_run(mut r: Review, run: Id) {
+    r.more.leave_run()
+    r.asked.retain { x => x != .Diff(run) && x != .Checks(run) && x != .Graph(run) }
+}
+
+/// Everything may be asked again.
+priv fn Review.ask_afresh(mut r: Review) {
+    r.asked.clear()
+    r.refused.clear()
+}
+
+priv fn App.ask_reviews(mut s: App, workspace: Id) { if s.review.first_ask(.List(workspace)) { s.send(.Reviews { workspace, limit: RUNS_KEPT }) } }
+
+pub fn App.review_head(s: App) -> str { match s.active_workspace() { .Some(ix) => s.store.workspaces[ix].head.clone(), .None => "" } }
+
+/// What is on screen after the runs, the checkout or the lane changed.
+priv fn App.review_settle(mut s: App) {
+    let here = s.workspace
+    s.review.lanes.clear()
+    for r in s.review.runs { if r.workspace == here && !s.review.lanes.contains(r.lane) { s.review.lanes.push(r.lane) } }
+    s.review.lanes.sort_by { a, b => a.order().cmp(b.order()) }
+    if s.review.setup.pinned is .None && !s.review.lanes.is_empty() && !s.review.lanes.contains(s.review.lane) { s.review.lane = s.review.lanes[0] }
+    let was = s.review.shown_id()
+    if s.review.older is .Some(id) && s.review.run_ix(id) is .Some(ix) && s.review.runs[ix].workspace == here && s.review.runs[ix].lane == s.review.lane {
+        s.review.shown = .Some(ix)
+    } else {
+        s.review.older = .None
+        s.review.shown = s.review.newest(here, s.review.lane)
+    }
+    if s.review.shown_id() != was { s.review.list.chosen = .None; s.review.list.strip = Strip {}; s.review.diff = ReviewDiff {}; s.review.leave_run(was) }
+    s.review_list()
+    s.review_summary()
+    s.read_tree()
+}
+
+priv fn ReviewLane.order(x: ReviewLane) -> u64 { match x { .Changes => 0, .Pull(n) => n } }
+
+pub fn Review.shown_id(r: Review) -> Id { match r.shown { .Some(ix) => if ix < r.runs.len() { r.runs[ix].id } else { Id.none() }, .None => Id.none() } }
+
+/// Reads what the view on screen still lacks, each thing once a connection.
+pub fn App.review_sync(mut s: App) {
+    if s.workspace.is_none() || s.link != .Up { return }
+    if s.center != .Review { return }
+    s.ask_reviews(s.workspace)
+    if s.review.config is .None && s.review.first_ask(.Config(s.workspace)) { s.send(.ReviewConfig { workspace: s.workspace }) }
+    let .Some(ix) = s.review.shown else { return }
+    let run = s.review.runs[ix].id
+    if s.review.runs[ix].state != .Completed { return }
+    if s.review.report_ix(run) is .None && s.review.first_ask(.Report(run)) { s.send(.Review { run }) }
+    if s.review.diff.run != run && s.review.first_ask(.Diff(run)) { s.send(.ReviewDiff { run }) }
+    s.review_more_wanted(ix)
+}
+
+/// Reviews are listed under their checkouts, so every checkout is asked once a connection.
+pub fn App.review_reconnected(mut s: App) {
+    s.review.ask_afresh()
+    s.review.listed.clear()
+    s.review.loops.clear()
+    // They may show a decision the daemon never heard.
+    s.review.reports.clear()
+    s.review.config = .None
+    s.review.more.leave_run()
+    if s.review.setup.starting {
+        s.review.setup.starting = false
+        s.review.error = "The connection dropped before the daemon answered. Look for the review here before you start it again."
+    }
+    if std.mem.replace(mut s.review.setup.awaiting, .None) is .Some(_) { s.review.error = "The connection dropped while the pull request was being read. Start the review again." }
+    s.review.follow = .None
+    for i in 0..s.store.workspaces.len() { let id = s.store.workspaces[i].id; s.ask_reviews(id) }
+    s.review_changed()
+}
+
+pub fn App.review_changed(mut s: App) { s.review_settle(); s.review_sync(); s.follow_reviewer() }
+
+/// The reviewer's session exists only once the diff and the pack are done, so the switch waits for
+/// it. A person who has left the Review tab meanwhile stays where they are: their keys must not land
+/// in it.
+priv fn App.follow_reviewer(mut s: App) {
+    let .Some(id) = s.review.follow else { return }
+    let .Some(ix) = s.review.run_ix(id) else { return }
+    let (session, workspace, running) = (s.review.runs[ix].session, s.review.runs[ix].workspace, s.review.runs[ix].running())
+    if session.is_none() || s.store.session_ix(session) is .None {
+        if !running { s.review.follow = .None }
+        return
+    }
+    s.review.follow = .None
+    if s.center == .Review && s.workspace == workspace { s.open_session(session) }
+}
+
+/// Hidden from the project tree until the lane runs again. The run stays in the daemon: the lane's
+/// next review compares itself with it.
+pub fn App.close_review(mut s: App, run: Id) {
+    let .Some(ix) = s.review.run_ix(run) else { return }
+    if s.review.runs[ix].running() || s.review.newest(s.review.runs[ix].workspace, s.review.runs[ix].lane) != .Some(ix) { return }
+    s.close_run(run)
+    s.read_tree()
+}
+
+pub fn App.review_workspace_changed(mut s: App) {
+    s.review.config = .None
+    // The lists of the other checkouts are still being read.
+    s.review.asked.retain { x => x is .List(_) }
+    s.review.refused.retain { x => x is .List(_) }
+    s.review.reports.clear()
+    s.review.more = ReviewMore {}
+    s.review.error = ""
+    s.review.older = .None
+    s.review.lane = .Changes
+    s.review.setup = std.mem.replace(mut s.review.setup, ReviewSetup {}).for_checkout()
+    s.review_changed()
+}
+
+/// A checkout or a session came or went.
+pub fn App.review_store_changed(mut s: App) {
+    let n = s.review.runs.len()
+    let kept = Set.new<Id>()
+    for w in s.store.workspaces { let _ = kept.insert(w.id) }
+    s.review.runs.retain { r => kept.contains(r.workspace) }
+    if s.review.runs.len() != n { s.review_settle() }
+    s.follow_reviewer()
+}
+
+pub fn App.review_update(mut s: App, move msg: ReviewMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Open(id) => {
+            if !id.is_none() { s.set_workspace(id) }
+            if s.workspace.is_none() { return }
+            s.review.setup.pinned = .None
+            s.center = .Review
+            s.review_changed()
+            c.focus(findings_id())
+        }
+        .OpenRun(id) => {
+            let .Some(ix) = s.review.run_ix(id) else { s.notify("The daemon no longer keeps that review", true); return }
+            let (workspace, lane) = (s.review.runs[ix].workspace, s.review.runs[ix].lane)
+            s.set_workspace(workspace)
+            s.review.setup.pinned = .None
+            s.review.setup.open = false
+            s.review.lane = lane
+            s.review.older = if s.review.newest(workspace, lane) == s.review.run_ix(id) { .None } else { .Some(id) }
+            s.center = .Review
+            s.review_changed()
+            c.focus(findings_id())
+        }
+        .OpenPull(pin) => s.open_pull_review(move pin)
+        .Lane(lane) => { s.review.lane = lane; s.review.older = .None; s.review_changed() }
+        .Reload => {
+            s.review.ask_afresh()
+            s.review.error = ""
+            s.review.config = .None
+            if s.review.shown is .Some(ix) { let run = s.review.runs[ix].id; s.review.reports.retain { x => x.run != run } }
+            s.review.more = ReviewMore {}
+            s.review_changed()
+        }
+        .Cancel(run) => s.send(.CancelReview { run })
+        .Close(run) => s.close_review(run)
+        .ForgePull => {
+            let .Some(p) = s.work.pull else { return }
+            match s.review_workspace(p.project) {
+                .Some(from) => s.open_pull_review(PinnedPull { workspace: from, number: p.number, title: p.title.clone(), base: p.base.clone(), repository: p.repository.clone() })
+                .None => s.notify_about("Forge Review did not open", "No checkout of ${p.repository} is open here.", true)
+            }
+        }
+        .OpenFinding { run, finding } => {
+            let shown = s.review.list.filter
+            if shown != .Open { s.review.list.filter = .Open }
+            s.review.list.only_fresh = false
+            s.review.page = .Findings
+            s.review_update(.OpenRun(run), mut c)
+            s.finding_update(.Choose(finding), mut c)
+        }
+        .Fix(m) => s.fix_update(move m, mut c)
+        .More(m) => s.more_update(move m, mut c)
+        .Link(link) => { let here = s.workspace; s.follow_doc_link(here, link, mut c) }
+        .Page(page) => { s.review.page = page; s.review_sync(); if page == .Findings { c.focus(findings_id()) } }
+        .Setup(m) => s.setup_update(move m, mut c)
+        .Finding(m) => s.finding_update(move m, mut c)
+    }
+}
+
+pub fn App.review_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    match req {
+        .Reviews { workspace, .. } => {
+            let came: Vec<ReviewRun> = []
+            let it = d.array_iter(body)
+            while it.next() is .Some(n) { came.push(decode_run(d, n)) }
+            let listed = Set.new<Id>()
+            for r in came { let _ = listed.insert(r.id) }
+            // A run started after the list was made is only known from its event.
+            let last = if came.is_empty() { Id.none() } else { came[0].id }
+            s.review.runs.retain { r => r.workspace != workspace || listed.contains(r.id) || later_run(r.id, last) }
+            for r in move came { let _ = s.review.take_run(move r) }
+            if !s.review.listed.contains(workspace) { s.review.listed.push(workspace) }
+            s.review_changed()
+        }
+        .Review { run } => {
+            let r = decode_report(d, body, run)
+            s.review.reports.retain { x => x.run != run }
+            s.review.reports.push(move r)
+            if d.get(body, "run") is .Some(n) { let _ = s.review.take_run(decode_run(d, n)) }
+            s.review_changed()
+            s.findings_read(run)
+        }
+        .ReviewConfig { workspace } => if workspace == s.workspace {
+            let config = decode_review_config(d, body)
+            s.review.setup.offer(config)
+            s.review.config = .Some(move config)
+        }
+        .StartReview(start) => {
+            s.review.setup.starting = false
+            let started = get_id(d, body, "review_id")
+            if !started.is_none() { s.review.follow = .Some(started) }
+            if start.workspace == s.workspace {
+                s.review.setup.open = false
+                s.review.setup.pinned = .None
+                s.review.error = ""
+                s.review.older = .None
+                s.review.lane = start.lane
+            }
+            s.review_changed()
+        }
+        .Decide { .. } | .React { .. } | .Unsuppress { .. } => s.send(.ReviewConfig { workspace: s.workspace })
+        .ReviewDiff { run } => s.review_diff_arrived(run, d, body)
+        .Prompt { .. } => s.notify(if get_bool(d, body, "queued") { "Queued for the agent's next idle" } else { "Sent to the agent" }, false)
+        .FixLoop { .. } => s.review.loop_begun(get_id(d, body, "workspace_id"))
+        _ => s.more_reply(move req, d, name, body)
+    }
+}
+
+/// Answers whether the refusal is shown where the person asked, which leaves nothing to say twice.
+pub fn App.review_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .StartReview(start) => {
+            s.review.setup.starting = false
+            if start.workspace != s.workspace { return false }
+        }
+        .Decide { run, .. } | .React { run, .. } => {
+            // The report already shows the change that did not happen: read the true one.
+            s.review.reports.retain { x => x.run != run }
+            s.review.asked.retain { x => x != .Report(run) }
+            s.review_changed()
+        }
+        .Reviews { workspace, .. } => { s.review.refused.push(.List(workspace)); if workspace != s.workspace { return true } }
+        .ReviewConfig { workspace } => { if workspace != s.workspace { return true }; s.review.refused.push(.Config(workspace)) }
+        .Review { run } => { if s.findings_refused(run, message) { return true }; s.review.refused.push(.Report(run)) }
+        .CancelReview { .. } | .Unsuppress { .. } => ()
+        .FetchPull { pull } => {
+            let mine = match s.review.setup.awaiting { .Some(link) => link.is(pull), .None => false }
+            if !mine { return false }
+            s.review.setup.awaiting = .None
+        }
+        // The daemon tells a running loop only as it moves, so a client that joined late learns of it here.
+        .FixLoop { run, .. } => {
+            if !message.contains("already running") { return false }
+            let .Some(ix) = s.review.run_ix(run) else { return false }
+            s.review.loop_begun(s.review.runs[ix].workspace)
+            return true
+        }
+        .ReviewDiff { run } => { if run == s.review.shown_id() { s.review.diff.error = message.clone() }; return true }
+        _ => return s.more_failed(req, message)
+    }
+    s.review.error = message.clone()
+    s.center == .Review
+}
+
+/// `ReviewUpdated`.
+pub fn App.review_moved(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let .Some(n) = d.get(body, "run") else { return }
+    if s.review.take_run(decode_run(d, n)) { s.review_changed() }
+}

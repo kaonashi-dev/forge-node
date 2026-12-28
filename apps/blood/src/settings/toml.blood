@@ -1,0 +1,288 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum TomlKind { Bool, Whole, Text, Other }
+
+/// One `key = value` of a document. `path` is its table's name and its own, joined by dots;
+/// `from..to` is the value as written, and `next` is where the following line starts.
+pub struct TomlEntry {
+    pub path: str
+    /// Whether a `[header]` stands above it; without one, the dots in `path` are its own.
+    pub in_table: bool
+    pub kind: TomlKind
+    /// Unquoted, or a whole number in decimal. Empty for `Other`.
+    pub value: str
+    from: u64
+    to: u64
+    next: u64
+}
+
+priv struct TomlTable { path: str, end: u64 }
+
+pub struct TomlDoc {
+    pub entries: Vec<TomlEntry>
+    tables: Vec<TomlTable>
+}
+
+const TOML_DEEP: u64 = 64
+const HEX_DIGITS: str = "0123456789abcdef"
+
+/// Reads as much TOML as naming and replacing single values takes. None for what is not TOML.
+pub fn read_toml(text: str) -> Option<TomlDoc> {
+    let doc = TomlDoc { entries: [], tables: [] }
+    let seen: Set<str> = Set.new()
+    let at: u64 = 0
+    let table = ""
+    loop {
+        toml_blank(text, mut at, true)
+        if at >= text.len() { return .Some(doc) }
+        if text.byte(at) == '[' {
+            let list = toml_is(text, at + 1, '[')
+            at += if list { 2 } else { 1 }
+            let .Some(name) = toml_key(text, mut at) else { return .None }
+            for _ in 0..(if list { 2u64 } else { 1u64 }) {
+                if !toml_is(text, at, ']') { return .None }
+                at += 1
+            }
+            if !toml_line_end(text, mut at) { return .None }
+            // A list's tables share a name, so none of their keys is one place to write to.
+            table = if list { "$name[${doc.tables.len()}]" } else { move name }
+            if !seen.insert("[$table]") { return .None }
+            doc.tables.push(TomlTable { path: table.clone(), end: at })
+            continue
+        }
+        let .Some(name) = toml_key(text, mut at) else { return .None }
+        if !toml_is(text, at, '=') { return .None }
+        at += 1
+        toml_blank(text, mut at, false)
+        let from = at
+        let .Some((kind, value)) = toml_value(text, mut at, 0) else { return .None }
+        let to = at
+        if !toml_line_end(text, mut at) { return .None }
+        let path = if table.is_empty() { move name } else { "$table.$name" }
+        if !seen.insert(path.clone()) { return .None }
+        doc.entries.push(TomlEntry { path: move path, in_table: !table.is_empty(), kind, value: move value, from, to, next: at })
+        let last = doc.tables.len()
+        if last > 0 { doc.tables[last - 1].end = at }
+    }
+}
+
+pub fn TomlDoc.entry(d: TomlDoc, path: str) -> Option<u64> { d.entries.find_index({ x => x.path == path }) }
+
+/// `text` with `section.name` holding `written`, every other byte as it was. None when the
+/// section is written in a way that has no line to change.
+pub fn set_toml(text: str, section: str, name: str, written: str) -> Option<str> {
+    let .Some(doc) = read_toml(text) else { return .None }
+    if doc.entry("$section.$name") is .Some(ix) {
+        let x = doc.entries[ix]
+        return .Some("${text[0..x.from]}$written${text[x.to..text.len()]}")
+    }
+    if doc.entry(section) is .Some(_) { return .None }
+    let line = "$name = $written\n"
+    if doc.tables.find_index({ x => x.path == section }) is .Some(ix) { return .Some(toml_insert(text, doc.tables[ix].end, line)) }
+    let dotted = "$section."
+    let after: Option<u64> = .None
+    for x in doc.entries { if !x.in_table && x.path.starts_with(dotted) { after = .Some(x.next) } }
+    if after is .Some(at) { return .Some(toml_insert(text, at, "$dotted$line")) }
+    .Some(toml_insert(text, text.len(), if text.is_empty() { "[$section]\n$line" } else { "\n[$section]\n$line" }))
+}
+
+priv fn toml_insert(text: str, at: u64, line: str) -> str {
+    let gap = if at > 0 && text.byte(at - 1) != '\n' { "\n" } else { "" }
+    "${text[0..at]}$gap$line${text[at..text.len()]}"
+}
+
+/// `text` as a TOML string, over several lines when it has them.
+pub fn toml_quoted(text: str) -> str {
+    let long = text.contains("\n")
+    let out = if long { "\"\"\"\n" } else { "\"" }
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i).to_u32()
+        let kept = b >= 32 && b != 127 && b != '"' && b != '\\' || long && b == '\n' || b == '\t'
+        if kept { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match b {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            _ => { out.push("\\u00"); let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64()); out.push(HEX_DIGITS[hi..hi + 1]); out.push(HEX_DIGITS[lo..lo + 1]) }
+        }
+    }
+    out.push(text[from..text.len()])
+    out.push(if long { "\"\"\"" } else { "\"" })
+    out
+}
+
+priv fn toml_is(text: str, at: u64, b: u8) -> bool { at < text.len() && text.byte(at) == b }
+
+/// Skips spaces, and with `lines` also line ends and comments.
+priv fn toml_blank(text: str, mut at: u64, lines: bool) {
+    while at < text.len() {
+        match text.byte(at) {
+            ' ' | '\t' => at += 1
+            '\n' | '\r' => { if !lines { return }; at += 1 }
+            '#' => { if !lines { return }; toml_comment(text, mut at) }
+            _ => return
+        }
+    }
+}
+
+priv fn toml_comment(text: str, mut at: u64) { while at < text.len() && text.byte(at) != '\n' { at += 1 } }
+
+/// Moves past the rest of a line that may only hold a comment.
+priv fn toml_line_end(text: str, mut at: u64) -> bool {
+    toml_blank(text, mut at, false)
+    if toml_is(text, at, '#') { toml_comment(text, mut at) }
+    if toml_is(text, at, '\r') { at += 1 }
+    if at >= text.len() { return true }
+    if text.byte(at) != '\n' { return false }
+    at += 1
+    true
+}
+
+priv fn toml_bare(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' }
+
+/// A bare, quoted or dotted key, and the blanks after it. A quoted part that holds a dot keeps its quotes.
+priv fn toml_key(text: str, mut at: u64) -> Option<str> {
+    let out = ""
+    loop {
+        toml_blank(text, mut at, false)
+        if at >= text.len() { return .None }
+        let b = text.byte(at)
+        if b == '"' || b == '\'' {
+            let .Some(part) = toml_string(text, mut at) else { return .None }
+            if part.contains(".") { out.push("\"$part\"") } else { out.push(part) }
+        } else {
+            let from = at
+            while at < text.len() && toml_bare(text.byte(at)) { at += 1 }
+            if at == from { return .None }
+            out.push(text[from..at])
+        }
+        toml_blank(text, mut at, false)
+        if !toml_is(text, at, '.') { return .Some(out) }
+        out.push(".")
+        at += 1
+    }
+}
+
+priv fn toml_value(text: str, mut at: u64, deep: u64) -> Option<(TomlKind, str)> {
+    if at >= text.len() || deep > TOML_DEEP { return .None }
+    match text.byte(at) {
+        '"' | '\'' => match move toml_string(text, mut at) { .Some(x) => .Some((.Text, move x)), .None => .None }
+        '[' => if toml_group(text, mut at, ']', false, deep) { .Some((.Other, "")) } else { .None }
+        '{' => if toml_group(text, mut at, '}', true, deep) { .Some((.Other, "")) } else { .None }
+        _ => toml_word(text, mut at)
+    }
+}
+
+/// A list, or with `keyed` an inline table.
+priv fn toml_group(text: str, mut at: u64, close: u8, keyed: bool, deep: u64) -> bool {
+    at += 1
+    loop {
+        toml_blank(text, mut at, true)
+        if toml_is(text, at, close) { at += 1; return true }
+        if keyed {
+            if toml_key(text, mut at) is .None || !toml_is(text, at, '=') { return false }
+            at += 1
+            toml_blank(text, mut at, false)
+        }
+        if toml_value(text, mut at, deep + 1) is .None { return false }
+        toml_blank(text, mut at, true)
+        if toml_is(text, at, ',') { at += 1 } else if !toml_is(text, at, close) { return false }
+    }
+}
+
+/// A switch, a number or a date.
+priv fn toml_word(text: str, mut at: u64) -> Option<(TomlKind, str)> {
+    let from = at
+    while at < text.len() {
+        let b = text.byte(at)
+        // A date and its time may be a space apart.
+        let within = b == ' ' && at - from == 10 && text.byte(from + 4) == '-' && at + 1 < text.len() && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9'
+        if !toml_bare(b) && b != '+' && b != '.' && b != ':' && !within { break }
+        at += 1
+    }
+    let word = text[from..at].clone()
+    if word == "true" || word == "false" { return .Some((.Bool, move word)) }
+    let unsigned = if word.starts_with("-") || word.starts_with("+") { word[1..word.len()].clone() } else { word.clone() }
+    if unsigned == "inf" || unsigned == "nan" { return .Some((.Other, "")) }
+    if unsigned.is_empty() || unsigned.byte(0) < '0' || unsigned.byte(0) > '9' { return .None }
+    let digits = unsigned.replace("_", "")
+    let radix: u8 = if digits.starts_with("0x") { 16 } else if digits.starts_with("0o") { 8 } else if digits.starts_with("0b") { 2 } else { 10 }
+    let body = if radix == 10 { move digits } else { digits[2..digits.len()].clone() }
+    match (try std.num.parse_u64_radix(body, radix)).ok() {
+        .Some(n) => .Some((.Whole, if word.starts_with("-") && n > 0 { "-$n" } else { "$n" }))
+        .None => .Some((.Other, ""))
+    }
+}
+
+priv fn toml_string(text: str, mut at: u64) -> Option<str> {
+    let quote = text.byte(at)
+    let long = toml_is(text, at + 1, quote) && toml_is(text, at + 2, quote)
+    at += if long { 3 } else { 1 }
+    if long {
+        if toml_is(text, at, '\r') && toml_is(text, at + 1, '\n') { at += 1 }
+        if toml_is(text, at, '\n') { at += 1 }
+    }
+    let out = ""
+    let from = at
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == quote {
+            let run: u64 = 1
+            while toml_is(text, at + run, quote) { run += 1 }
+            if !long { out.push(text[from..at]); at += 1; return .Some(out) }
+            if run < 3 { at += run; continue }
+            // Up to two quotes of its own may stand right before the closing three.
+            if run > 5 { return .None }
+            at += run
+            out.push(text[from..at - 3])
+            return .Some(out)
+        }
+        if b == '\n' && !long { return .None }
+        if b == '\\' && quote == '"' {
+            out.push(text[from..at])
+            at += 1
+            if !toml_escape(text, mut at, long, mut out) { return .None }
+            from = at
+            continue
+        }
+        at += 1
+    }
+    .None
+}
+
+/// What follows a backslash.
+priv fn toml_escape(text: str, mut at: u64, long: bool, mut out: str) -> bool {
+    if at >= text.len() { return false }
+    let b = text.byte(at)
+    at += 1
+    match b {
+        'n' => out.push("\n")
+        't' => out.push("\t")
+        'r' => out.push("\r")
+        'b' => out.push("\u{8}")
+        'f' => out.push("\u{c}")
+        '"' => out.push("\"")
+        '\\' => out.push("\\")
+        'u' | 'U' => {
+            let end = at + if b == 'u' { 4 } else { 8 }
+            if end > text.len() { return false }
+            let .Some(c) = (try std.num.parse_u64_radix(text[at..end], 16)).ok() else { return false }
+            if c > 0x10FFFF { return false }
+            let .Some(char) = std.text.Char.check(c.to_u32()) else { return false }
+            std.text.push_char(mut out, char)
+            at = end
+        }
+        // The line goes on after the blanks.
+        ' ' | '\t' | '\r' | '\n' => {
+            if !long { return false }
+            let from = at - 1
+            while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\r' || text.byte(at) == '\n') { at += 1 }
+            if !text[from..at].contains("\n") { return false }
+        }
+        _ => return false
+    }
+    true
+}

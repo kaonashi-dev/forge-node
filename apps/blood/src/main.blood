@@ -1,0 +1,320 @@
+namespace forge
+
+pub struct Args {
+    pub fixture: str = ""
+    pub light: bool = false
+    pub width: f32 = WIN_W
+    pub height: f32 = WIN_H
+    /// `--width` or `--height` was given, so the window does not fill the screen.
+    pub sized: bool = false
+    /// `stream`, `log`, `echo`, `switch`, `type` or `enter`: measure instead of running; use it with a headless render.
+    pub bench: str = ""
+    pub frames: u64 = 300
+    /// Print a line once the first frame is up, for the startup measurement.
+    pub announce: bool = false
+    /// With a headless render: quit after this long, so the picture holds the daemon's answers.
+    pub settle_ms: u64 = 0
+    /// Steps to take once the snapshot is in, one every 250 ms: see `App.act`.
+    pub acts: Vec<str> = []
+    /// Never start a daemon, only connect to one.
+    pub no_daemon: bool = false
+    /// Instead of `$FORGE_SOCKET` and the default.
+    pub socket: str = ""
+    /// The daemon to start, before `$FORGE_DAEMON_BIN`.
+    pub daemon_bin: str = ""
+    /// A file to open once connected: inside a checkout here, or relative to the one on screen.
+    pub open: str = ""
+    /// The option whose value is missing.
+    pub bare: Option<str> = .None
+    pub help: bool = false
+    /// The first option nobody reads.
+    pub unknown: Option<str> = .None
+}
+
+const USAGE: str = "usage: forge-blood [options]
+
+  --light                 use the light theme
+  --width N, --height N   open at this size instead of the whole screen
+  --no-daemon             connect to a running daemon, never start one
+  --socket PATH           the daemon's socket, instead of $$FORGE_SOCKET or the default
+  --daemon-bin PATH       the daemon to start when none answers, instead of $$FORGE_DAEMON_BIN
+  --open PATH             open a file once connected
+  --spawn-daemon, --daemon, --live, --no-reconnect
+                          accepted for older launchers; this client already does what they ask
+  --fixture FILE          show a saved snapshot, with no daemon
+  --bench KIND            measure stream, log, echo, switch, type or enter (with --headless-render)
+  --bench-frames N        frames to measure
+  --bench-startup         say when the first frame is up
+  --headless-render PNG   draw into a picture instead of a window
+  --frames N              frames to draw into it
+  --settle MS             quit that long after the start
+  --act STEP              take a step once connected; repeat it for more
+  --help                  show this
+"
+
+priv fn points(word: str, otherwise: f32) -> f32 {
+    match (try word.parse_u64()).ok() { .Some(n) => n.to_f32(), .None => otherwise }
+}
+
+pub fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        let wants = words[i] == "--socket" || words[i] == "--daemon-bin" || words[i] == "--open"
+        if wants && (next.is_empty() || next.starts_with("--")) {
+            if a.bare is .None { a.bare = .Some(words[i].clone()) }
+            i += 1
+            continue
+        }
+        match words[i] {
+            "--fixture" => { a.fixture = move next; i += 1 }
+            "--act" => { a.acts.push(move next); i += 1 }
+            "--settle" => { a.settle_ms = (try next.parse_u64()).ok() ?? 0; i += 1 }
+            "--light" => a.light = true
+            "--no-daemon" => a.no_daemon = true
+            "--spawn-daemon" => a.no_daemon = false
+            "--daemon" | "--live" => a.fixture = ""
+            // Accepted for older launchers: this fixture never drops its connection.
+            "--no-reconnect" => ()
+            "--socket" => { a.socket = move next; a.fixture = ""; i += 1 }
+            "--daemon-bin" => { a.daemon_bin = move next; i += 1 }
+            "--open" => { a.open = move next; a.fixture = ""; i += 1 }
+            "--width" => { a.width = points(next, WIN_W); a.sized = true; i += 1 }
+            "--height" => { a.height = points(next, WIN_H); a.sized = true; i += 1 }
+            "--bench" => { a.bench = move next; i += 1 }
+            "--bench-frames" => { a.frames = (try next.parse_u64()).ok() ?? 300; i += 1 }
+            "--bench-startup" => a.announce = true
+            "--help" | "-h" => a.help = true
+            // The toolkit reads these two itself.
+            "--headless-render" | "--frames" => i += 1
+            word => if word.starts_with("--") && a.unknown is .None { a.unknown = .Some(word.clone()) }
+        }
+        i += 1
+    }
+    a
+}
+
+const MIN_SIZE: ui.app.Size = ui.app.Size { w: 760.0, h: 480.0 }
+
+/// Opening over the whole screen. The toolkit sizes a window only when it opens, before anything
+/// can say how big the screen is, but it does grow one to a larger minimum. So the window opens
+/// hidden, takes the screen as its minimum, and is shown once that is lifted.
+@derive(Copy, Eq)
+pub enum Opening { Hidden, Growing(ui.Rect), Shown }
+
+priv fn Opening.min(o: Opening) -> ui.app.Size { match o { .Growing(r) => ui.app.Size.new(r.w, r.h), _ => MIN_SIZE } }
+
+pub fn shell(s: App, opening: Opening, raw_fd: i32, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Forge", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(s.win_w, s.win_h)
+            min: .Some(opening.min())
+            visible: opening == .Shown
+            // Leaves ⌘W to the app; the system's Close Window moves to ⇧⌘W.
+            tabbed: true
+        }
+        theme: s.kit()
+        motion: if s.less_motion() { .Reduced } else { .Full }
+        capacity: 2048
+    })
+    sh.on_change { info => .Resized(info) }
+    if raw_fd >= 0 { sh.fd(raw_fd, .Socket) }
+    sh.every("tick", std.time.seconds(1), .Tick)
+}
+
+const PROMPT_FONTS: [str; 4] = [
+    "JetBrainsMono Nerd Font Mono", "GeistMono Nerd Font Mono", "FiraCode Nerd Font Mono", "Hack Nerd Font Mono",
+]
+
+/// Registers the bundled terminal faces, which `scripts/dev blood build` puts beside the binary,
+/// and an installed Nerd Font for prompt icons. What is missing falls back to the system's face.
+priv fn load_faces(mut w: ui.Window, dir: str) -> Faces needs { ui.WindowHost } {
+    let f = Faces {}
+    if w.font(ui.FACE_USER, "${dir}/GeistMono-Regular.ttf", 0) {
+        f = Faces { regular: ui.FACE_USER, bold: ui.FACE_USER, italic: ui.FACE_USER, icons: ui.FACE_USER }
+        if w.font(ui.FACE_USER + 1, "${dir}/GeistMono-Bold.ttf", 0) { f.bold = ui.FACE_USER + 1 }
+        if w.font(ui.FACE_USER + 2, "${dir}/GeistMono-Italic.ttf", 0) { f.italic = ui.FACE_USER + 2 }
+    }
+    for i in 0..PROMPT_FONTS.len {
+        if w.font(ui.FACE_USER + 3, PROMPT_FONTS[i], 0) { f.icons = ui.FACE_USER + 3; break }
+    }
+    f
+}
+
+/// Inter, the interface typeface; without it the system's face stands in.
+priv fn load_type(mut w: ui.Window, dir: str) needs { ui.WindowHost } {
+    if !w.font(FACE, "${dir}/Inter-Regular.ttf", 0) { let _ = w.font(FACE, "Helvetica Neue", 0) }
+    if !w.font(FACE_MEDIUM, "${dir}/Inter-Medium.ttf", 0) { let _ = w.font(FACE_MEDIUM, "Helvetica Neue", 1) }
+    if !w.font(FACE_SEMIBOLD, "${dir}/Inter-SemiBold.ttf", 0) { let _ = w.font(FACE_SEMIBOLD, "Helvetica Neue", 2) }
+}
+
+/// A file or folder that `scripts/dev blood build` puts next to the binary.
+pub fn beside(name: str) -> str needs { std.sys.Host } {
+    let path = (try std.sys.Process.self_path()).ok() ?? ""
+    let cut = (try path.rfind("/")).ok() ?? 0
+    "${path[0..cut]}/$name"
+}
+
+/// A folder of fonts or icons: an app bundle keeps it in `Contents/Resources`, a build beside the binary.
+priv fn bundled(name: str) -> str needs { std.sys.Host } {
+    let packed = beside("../Resources/$name")
+    if (try std.sys.Fs.stat(packed)) is .Ok(_) { packed } else { beside(name) }
+}
+
+priv fn measure(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.sys.Host } {
+    let dir = bundled("fonts")
+    s.files.icons = FileIcons.load(mut w, bundled("icons"))
+    load_type(mut w, dir)
+    s.term.faces = load_faces(mut w, dir)
+}
+
+/// The next step of filling the screen, once per turn of the loop.
+priv fn Opening.step(o: Opening, mut w: ui.Window) -> Opening needs { ui.WindowHost } {
+    match o {
+        .Hidden => match w.window_display() { .Some(d) => .Growing(d.visible_rect()), .None => .Shown }
+        .Growing(r) => { let _ = w.set_panel_origin(r.x, r.y); .Shown }
+        .Shown => .Shown
+    }
+}
+
+priv fn App.pointer_shape(s: App) -> ui.PointerCursor {
+    if s.side_hover || s.side_grab is .Some(_) { return .ResizeEW }
+    if s.term.link is .Some(_) && s.shows_terminal() { .Pointer } else { .Default }
+}
+
+/// Turns input methods on over the terminal's cursor. `on` is whether this did so last: leaving
+/// gives back what the toolkit wants for its own fields, which it tells the system only once.
+priv fn App.sync_input_method(s: App, mut w: ui.Window, mut on: bool) needs { ui.WindowHost } {
+    if s.input_method_at() is .Some(at) { on = w.set_ime_cursor(.at(at, 0, 0)); return }
+    if on { let _ = w.set_ime_cursor(w.core.ime_cursor); on = false }
+}
+
+/// The window's zoom and glass follow the preferences; `last` is what it was given.
+priv fn App.sync_surface(s: App, mut w: ui.Window, mut last: (u64, bool)) needs { ui.WindowHost } {
+    let next = ((s.prefs.chrome.zoom() * 1000.0).round().to_u64(), s.glass())
+    if next == last { return }
+    if next.0 != last.0 { let _ = w.set_ui_scale(next.0) }
+    if next.1 != last.1 { let _ = w.set_glass(if next.1 { ui.GlassKnobs.glass(.Regular, 0.0) } else { ui.GlassKnobs.off() }) }
+    last = next
+}
+
+/// Hands the window what macOS told the bridge, and keeps the menu bar up to date.
+priv fn heed_mac(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, mut bar: str) needs { ui.WindowHost, std.sys.Host, Mac } {
+    if Mac.start(r.window_handle(ui.app.MAIN)) == 0 { return }
+    if s.bar_stale {
+        s.bar_stale = false
+        let items = bar_text(s.bar_items())
+        if items != bar { Mac.menus(std.bytes.of_str(items)); bar = move items }
+    }
+    for e in move take_mac_events() {
+        let msg: Msg = match move e {
+            .Dropped { paths, x, y } => .Dropped(move paths, x / s.prefs.chrome.zoom(), y / s.prefs.chrome.zoom())
+            .MenuItem(tag) => .BarPick(move tag)
+            .SystemChanged => .System(SystemLook.now())
+        }
+        let _ = r.send(mut s, ui.app.MAIN, move msg, { mut s, move m, mut c => update(mut s, move m, mut c) })
+    }
+}
+
+/// How soon a request the socket had no room for goes on.
+const FLUSH_NS: u64 = 1_000_000
+
+priv fn run(args: Args) -> u8 needs { ui.WindowHost, std.sys.Host, ui.desktop.Host, Cpu, Mac } {
+    let s = App.new()
+    s.win_w = args.width
+    s.win_h = args.height
+    s.system = SystemLook.now()
+    if args.light { s.theme = default_theme(false) }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    s.socket = if args.socket.is_empty() { socket_path() } else { args.socket.clone() }
+    s.daemon_bin = args.daemon_bin.clone()
+    s.opening = args.open.clone()
+    let wire = Wire.new(s.socket)
+    // A render or a measurement must not leave a daemon behind.
+    if !args.no_daemon && args.settle_ms == 0 && args.bench.is_empty() { wire.may_start(daemon_program(s.daemon_bin)) }
+    let measured = false
+    let bar = ""
+    let composes = false
+    let surface: (u64, bool) = (1000, false)
+    s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    s.agents.dice = std.rand.seeded(std.time.wall_ns().to_u64())
+    let live = args.fixture.len() == 0
+    s.updates.fixture = !live || args.settle_ms > 0 || !args.bench.is_empty()
+    if live {
+        let _ = wire.pump(mut s)
+    } else {
+        let loaded = try { s.load_fixture(std.sys.Fs.read(args.fixture)?)?; true } catch { std.sys.IoError { .. } => false, msgpack.Error { .. } => false }
+        if !loaded { s.notify("Cannot read ${args.fixture}", true) }
+    }
+    let started = std.sys.Clock.now()
+    let flush_at: Option<u64> = .None
+    let opening: Opening = if args.sized { .Shown } else { .Hidden }
+    let acted: u64 = 0
+    let act_at: u64 = 0
+    while r.next(mut s, { s, mut sh => { shell(s, opening, wire.conn.raw, mut sh); if flush_at is .Some(at) { sh.at("flush", at, .Socket) } } }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut c => update(mut s, move m, mut c) }) {
+        s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        if !measured {
+            let _ = r.with_window(ui.app.MAIN) { mut w => measure(mut s, mut w) }
+            measured = true
+            s.fit_terminal()
+            r.invalidate(ui.app.MAIN)
+            if args.announce { std.sys.Stdio.eprintln("forge-blood-first-frame") }
+            if args.bench == "type" || args.bench == "enter" { bench_typing(mut s, mut r, args.frames, args.bench == "enter"); break }
+            if args.bench.len() > 0 {
+                let kind: BenchKind = match args.bench { "switch" => .Switch, "echo" => .Echo, "log" => .Stream(.Log), _ => .Stream(.Rich) }
+                bench(mut s, mut r, args.frames, kind)
+                break
+            }
+        }
+        if opening != .Shown {
+            let _ = r.with_window(ui.app.MAIN) { mut w => opening = opening.step(mut w) }
+            r.wake_now()
+        }
+        // The toolkit keeps the resize events of a drag to itself, so the size is read back.
+        if r.window(ui.app.MAIN) is .Some(info) && (info.w != s.win_w || info.h != s.win_h) {
+            let _ = r.send(mut s, ui.app.MAIN, .Resized(info), { mut s, move m, mut c => update(mut s, move m, mut c) })
+        }
+        let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_cursor(s.pointer_shape()); s.sync_input_method(mut w, mut composes); s.sync_surface(mut w, mut surface) } }
+        if s.owes_focus() {
+            let _ = r.send(mut s, ui.app.MAIN, .Term(.TakeFocus), { mut s, move m, mut c => update(mut s, move m, mut c) })
+        }
+        if s.files_owe_focus() {
+            let _ = r.send(mut s, ui.app.MAIN, .Files(.TakeFocus), { mut s, move m, mut c => update(mut s, move m, mut c) })
+        }
+        heed_mac(mut s, mut r, mut bar)
+        if live { if wire.pump(mut s) { r.invalidate(ui.app.MAIN) } } else { s.fixture_attach(.Log) }
+        flush_at = if wire.conn.owes() { .Some(r.now_ns() + FLUSH_NS) } else { .None }
+        // After the pump and before the next draw, so what an answer asked for is on its first frame.
+        if !s.errands.is_empty() {
+            let _ = r.with_window(ui.app.MAIN) { mut w => s.run_errands(mut w) }
+            r.invalidate(ui.app.MAIN)
+        }
+        if acted < args.acts.len() && s.store.rev > 0 && std.sys.Clock.now() > act_at {
+            // Through the runner, so a step's timers and focus happen as a person's would.
+            let _ = r.send(mut s, ui.app.MAIN, .Nop, { mut s, move _, mut c => s.act(args.acts[acted], mut c) })
+            acted += 1
+            act_at = std.sys.Clock.now() + 250_000_000
+            r.invalidate(ui.app.MAIN)
+        }
+        if s.updates.state == .Relaunching { r.request_quit() }
+        if args.settle_ms > 0 {
+            if std.sys.Clock.now() - started > args.settle_ms * 1_000_000 { r.request_quit() }
+            std.sys.Clock.sleep(std.time.millis(4))
+        }
+    }
+    wire.close()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, ui.desktop.DesktopSys, Cpu, Mac } {
+        std.sys.Process.ignore_sigpipe()
+        let args = parse_args(std.os.args())
+        if args.help { let _ = try std.sys.Stdio.write_out(USAGE); return 0 }
+        if args.unknown is .Some(word) { std.sys.Stdio.eprintln("forge-blood: unknown option $word\n\n$USAGE"); return 2 }
+        if args.bare is .Some(word) { std.sys.Stdio.eprintln("forge-blood: $word needs a path\n\n$USAGE"); return 2 }
+        provide { ui.desktop.Host.Live } { run(args) }
+    }
+}

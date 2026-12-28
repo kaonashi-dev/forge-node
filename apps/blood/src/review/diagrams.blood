@@ -1,0 +1,103 @@
+namespace forge
+
+const MOST_STROKES: u64 = 200
+
+/// A diagram laid out once, when its page opens; `why` says what kept it from being drawn.
+pub struct DrawnDiagram { pub title: str, pub scene: Option<mermaid.Scene> = .None, pub why: str = "", pub source: str = "" }
+
+priv fn mermaid_id(id: str) -> str {
+    let out = ""
+    for c in id.chars() { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { out.push_scalar(c) } else { out.push("_") } }
+    out
+}
+
+priv fn mermaid_text(text: str) -> str { text.replace("\"", "#quot;").replace("\n", " ").replace("\r", " ") }
+
+/// The diagram as Mermaid. A schema and a class diagram are drawn as boxes and arrows, which carry
+/// the same nodes and edges.
+pub fn Diagram.source(d: Diagram) -> str {
+    let out = if d.kind == "sequence" { "sequenceDiagram\n" } else { "flowchart LR\n" }
+    for n in d.nodes {
+        if d.kind == "sequence" { out.push("    participant ${mermaid_id(n.id)} as ${mermaid_text(n.label)}\n") } else { out.push("    ${mermaid_id(n.id)}[\"${mermaid_text(n.label)}\"]\n") }
+    }
+    for e in d.edges {
+        let (from, to, label) = (mermaid_id(e.from), mermaid_id(e.to), mermaid_text(e.label))
+        if d.kind == "sequence" { out.push("    $from->>$to: $label\n") } else if label.is_empty() { out.push("    $from --> $to\n") } else { out.push("    $from -->|\"$label\"| $to\n") }
+    }
+    out
+}
+
+priv fn diagram_style(t: Theme) -> mermaid.Style { if t.dark { mermaid.Style.dark() } else { mermaid.Style.light() } }
+
+priv fn laid_out(source: str, style: mermaid.Style) -> mermaid.Scene fails { mermaid.Error } { mermaid.layout(mermaid.parse(source)?, style)? }
+
+pub fn drawn_diagram(d: Diagram, t: Theme) -> DrawnDiagram {
+    let source = d.source()
+    match (try laid_out(source, diagram_style(t))).ok() {
+        .Some(scene) => DrawnDiagram { title: d.title.clone(), scene: .Some(move scene), source }
+        .None => DrawnDiagram { title: d.title.clone(), why: "This diagram could not be drawn, so here is its source.", source }
+    }
+}
+
+pub fn App.draw_diagrams(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    v.scroll("diagrams", ui.Box { w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        if s.review.runs[ix].diagrams.is_empty() { rail_text(mut v, "none", "This change drew no diagram.", TEXT_UI, t.muted); return }
+        for i in 0..s.review.more.diagrams.len() {
+            let p = s.review.more.diagrams[i]
+            v.col_at("d", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_4 }) { mut v =>
+                v.row("h", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                    v.text("t", p.title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+                    kit_button(mut v, "copy", "Copy as Mermaid", .Muted, .Small, true, t, .CopyText(p.source.clone()))
+                }
+                match p.scene {
+                    .Some(scene) => draw_scene(mut v, scene, t)
+                    .None => { rail_text(mut v, "why", p.why, TEXT_SMALL, t.warning.text); code_card(mut v, "src", p.source, t) }
+                }
+            }
+        }
+    }
+}
+
+priv fn scene_ink(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+priv fn draw_scene(mut v: ui.View<Msg>, x: mermaid.Scene, t: Theme) {
+    let size = ui.Size { w: x.width, h: x.height }
+    v.stack("scene", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: v.style(ui.Style { radius: RADIUS_MD, clip_children: true, border_w: 1.0, border: .Some(t.border) }) }) { mut v =>
+        for f in x.fills {
+            if f is .Rect { x: left, y, w, h, radius, color: fill, .. } { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, y, w, h), fill: scene_ink(fill), radius }) }
+        }
+        let from: u64 = 0
+        let part: u64 = 0
+        while from < x.strokes.len() {
+            let to = std.num.min(from + MOST_STROKES, x.strokes.len())
+            v.canvas_static("lines-$part", size) { mut c =>
+                for i in from..to {
+                    let k = x.strokes[i]
+                    let st = ui.canvas.StrokeStyle { ink: scene_ink(k.color), width: k.width }
+                    match k.kind {
+                        .Line => c.line(ui.canvas.Pt.new(k.p0.x, k.p0.y), ui.canvas.Pt.new(k.p1.x, k.p1.y), st)
+                        .QuadBezier => c.quad_bezier(ui.canvas.Pt.new(k.p0.x, k.p0.y), ui.canvas.Pt.new(k.ctrl.x, k.ctrl.y), ui.canvas.Pt.new(k.p1.x, k.p1.y), st)
+                        .Arc => c.arc(ui.canvas.Pt.new(k.p0.x, k.p0.y), k.p1.x, k.ctrl.x, k.ctrl.y, st)
+                    }
+                }
+                if part == 0 {
+                    for f in x.fills {
+                        if f is .Tris { from: first, len, color: fill, .. } {
+                            for i in first..first + len { let q = x.tris[i.to_u64()]; c.tri_solid(ui.canvas.Pt.new(q.a.x, q.a.y), ui.canvas.Pt.new(q.b.x, q.b.y), ui.canvas.Pt.new(q.c.x, q.c.y), scene_ink(fill), q.sharp_bits) }
+                        }
+                    }
+                }
+            }
+            from = to
+            part += 1
+        }
+        // Marks belong to the last node, and a canvas draws none: the words need a node of their own.
+        v.stack("words", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+            for l in x.labels {
+                let font = ui.Font { align: match l.align { .Left => .Left, .Center => .Center, .Right => .Right }, ..ui.Font.sized(l.font.size_pt, FACE) }
+                let _ = v.paint_text(l.text, ui.PaintText { at: ui.Rect.new(l.x, l.y, l.w, l.h), color: scene_ink(l.color), font })
+            }
+        }
+    }
+}

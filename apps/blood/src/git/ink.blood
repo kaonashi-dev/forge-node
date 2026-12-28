@@ -1,0 +1,130 @@
+namespace forge
+
+/// OKLab, where a mix towards a hue does not grey out on the way.
+@derive(Copy)
+priv struct Lab { l: f32, a: f32, b: f32 }
+
+priv fn cube_root(x: f32) -> f32 { if x <= 0.0 { 0.0 } else { std.f32.pow(x, 1.0 / 3.0) } }
+
+priv fn Lab.of(c: ui.Color) -> Lab {
+    let l = cube_root(0.41222146 * c.r + 0.53633255 * c.g + 0.051445995 * c.b)
+    let m = cube_root(0.2119035 * c.r + 0.6806995 * c.g + 0.10739696 * c.b)
+    let s = cube_root(0.08830246 * c.r + 0.28171885 * c.g + 0.6299787 * c.b)
+    Lab {
+        l: 0.21045426 * l + 0.7936178 * m - 0.004072047 * s
+        a: 1.9779985 * l - 2.4285922 * m + 0.4505937 * s
+        b: 0.025904037 * l + 0.78277177 * m - 0.80867577 * s
+    }
+}
+
+priv fn Lab.color(x: Lab, alpha: f32) -> ui.Color {
+    let l = x.l + 0.39633778 * x.a + 0.21580376 * x.b
+    let m = x.l - 0.105561346 * x.a - 0.06385417 * x.b
+    let s = x.l - 0.08948418 * x.a - 1.2914855 * x.b
+    let l = l * l * l
+    let m = m * m * m
+    let s = s * s * s
+    ui.Color {
+        r: std.num.clamp(4.0767417 * l - 3.3077116 * m + 0.23096994 * s, 0.0, 1.0)
+        g: std.num.clamp(-1.268438 * l + 2.6097574 * m - 0.34131938 * s, 0.0, 1.0)
+        b: std.num.clamp(-0.0041960863 * l - 0.7034186 * m + 1.7076147 * s, 0.0, 1.0)
+        a: alpha
+    }
+}
+
+/// `ground` moved `t` of the way to `hue`.
+pub fn tint(ground: ui.Color, hue: ui.Color, t: f32) -> ui.Color {
+    let a = Lab.of(ground)
+    let b = Lab.of(hue)
+    Lab { l: a.l + (b.l - a.l) * t, a: a.a + (b.a - a.a) * t, b: a.b + (b.b - a.b) * t }.color(1.0)
+}
+
+/// The inks of one side of a change.
+@derive(Copy)
+pub struct SideInk {
+    pub line: ui.Color
+    pub gutter: ui.Color
+    /// Behind the words that differ.
+    pub word: ui.Color
+    pub number: ui.Color
+    pub bar: ui.Color
+    pub count: ui.Color
+}
+
+/// Every colour of the diff, mixed from the theme's roles.
+pub struct DiffInk {
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub border: ui.Color
+    pub head: ui.Color
+    pub hover: ui.Color
+    pub gap: ui.Color
+    /// The half of a split row that has no line.
+    pub empty: ui.Color
+    pub chosen: ui.Color
+    pub chosen_gutter: ui.Color
+    pub added: SideInk
+    pub removed: SideInk
+    priv keyword: ui.Color
+    priv string: ui.Color
+    priv number: ui.Color
+    priv kind: ui.Color
+    priv function: ui.Color
+    priv property: ui.Color
+    priv comment: ui.Color
+    priv operator: ui.Color
+}
+
+priv fn SideInk.of(t: Theme, tone: Tone) -> SideInk {
+    let (line, gutter, word): (f32, f32, f32) = if t.dark { (0.13, 0.2, 0.32) } else { (0.1, 0.17, 0.27) }
+    SideInk {
+        line: tint(t.bg, tone.solid, line), gutter: tint(t.bg, tone.solid, gutter), word: tint(t.bg, tone.solid, word)
+        number: tint(t.muted, tone.solid, 0.7), bar: tone.solid, count: tone.text
+    }
+}
+
+/// A syntax colour at the text's own lightness, so that no token outshines the words around it.
+priv fn token_ink(t: Theme, hue: f64) -> ui.Color {
+    let text = Lab.of(t.text).l.to_f64()
+    let l = if t.dark { std.num.clamp(text - 0.16, 0.62, 0.84) } else { std.num.clamp(text + 0.3, 0.38, 0.52) }
+    match ui.tokens.oklch_to_srgba8(l, if t.dark { 0.1 } else { 0.12 }, hue, 1.0) {
+        .Ok(packed) => ui.Color.from_rgb(packed >> 8, 1.0)
+        .Err(_) => t.text
+    }
+}
+
+pub fn DiffInk.of(t: Theme) -> DiffInk {
+    let info = t.info.solid
+    DiffInk {
+        text: t.text, muted: t.muted, faint: t.subtle, border: t.border, head: t.float
+        hover: t.text.with_alpha(if t.dark { 0.06 } else { 0.035 })
+        gap: tint(t.bg, info, if t.dark { 0.1 } else { 0.06 })
+        empty: tint(t.bg, t.text, if t.dark { 0.03 } else { 0.025 })
+        chosen: tint(t.bg, info, if t.dark { 0.2 } else { 0.14 })
+        chosen_gutter: tint(t.bg, info, if t.dark { 0.32 } else { 0.26 })
+        added: SideInk.of(t, t.success), removed: SideInk.of(t, t.danger)
+        keyword: token_ink(t, 305.0), string: token_ink(t, 145.0), number: token_ink(t, 60.0)
+        kind: token_ink(t, 195.0), function: token_ink(t, 255.0), property: token_ink(t, 15.0)
+        comment: tint(t.muted, t.subtle, 0.4), operator: tint(t.muted, t.text, 0.5)
+    }
+}
+
+pub fn DiffInk.token(k: DiffInk, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => k.keyword
+        .StringLit => k.string
+        .Number | .Constant => k.number
+        .Type => k.kind
+        .Function => k.function
+        .Property => k.property
+        .Comment => k.comment
+        .Punctuation => k.muted
+        .Operator => k.operator
+        _ => k.text
+    }
+}
+
+pub fn DiffInk.side(k: DiffInk, kind: LineKind) -> Option<SideInk> {
+    match kind { .Added => .Some(k.added), .Removed => .Some(k.removed), .Context => .None }
+}

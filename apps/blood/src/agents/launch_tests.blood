@@ -1,0 +1,82 @@
+namespace forge
+
+const WORK: Id = Id { hi: 7, lo: 1 }
+const SOLO: Id = Id { hi: 7, lo: 2 }
+const CLAUDE: str = "claude"
+
+/// The dialogs' sample with a profile of an installed agent, and one that brings its own program
+/// to an agent that was not found.
+priv fn with_profiles() -> App {
+    let s = sample()
+    s.store.profiles.push(Profile { id: WORK, provider: CLAUDE, name: "Work", args: ["--model", "opus"], created_at: "2026-12-01T00:00:00Z" })
+    s.store.profiles.push(Profile { id: SOLO, provider: "ghost", name: "Solo", executable: .Some("/opt/ghost") })
+    s
+}
+
+priv fn agents(mut s: App, move msg: AgentsMsg) {
+    let c = ui.Cmds.new<Msg>()
+    s.agents_update(move msg, mut c)
+}
+
+priv fn choice_labels(choices: Vec<AgentChoice>) -> str { std.text.join([x.label.clone() for x in choices], ", ") }
+
+/// The body of a request as it goes on the wire.
+priv fn wire_body(d: msgpack.Doc, name: str) -> msgpack.Node {
+    let .Some(request) = d.get(d.root(), "Request") else { assert false; return d.root() }
+    let .Some(body) = d.get(request, "body") else { assert false; return d.root() }
+    let .Some(ask) = d.get(body, name) else { assert false; return d.root() }
+    ask
+}
+
+test "a profile is offered under its agent, and one with its own program even when the agent is missing" {
+    let s = with_profiles()
+    assert choice_labels(s.store.agent_choices()) == "Ghost · Solo, Claude Code, Claude Code · Work, Plain"
+    assert choice_labels(s.store.prompt_choices()) == "Claude Code, Claude Code · Work"
+}
+
+test "an agent turned off leaves every picker, and its profiles stay" {
+    let s = with_profiles()
+    s.show_agent(AgentRef { provider: CLAUDE }, false)
+    assert choice_labels(s.store.agent_choices()) == "Ghost · Solo, Claude Code · Work, Plain"
+    s.show_agent(AgentRef { provider: CLAUDE }, true)
+    assert s.store.agent_choices().len() == 4
+}
+
+test "the default agent survives being written and read" {
+    for x in [DefaultAgent.Ask, DefaultAgent.Shell, DefaultAgent.Provider(CLAUDE), DefaultAgent.Profile(WORK)] { assert DefaultAgent.parse(x.wire()) == x }
+    assert DefaultAgent.parse("") == .Ask
+    assert DefaultAgent.parse("profile:nonsense") == .Ask
+}
+
+test "the default starts without asking, and a stale one asks" {
+    let s = with_profiles()
+    assert s.default_launch() is .Dialog(.NewAgent)
+    agents(mut s, .MakeDefault(.Shell))
+    assert s.default_launch() is .NewShell(at) && at == HERE
+    agents(mut s, .MakeDefault(.Profile(WORK)))
+    assert s.default_launch() is .NewAgentIn(at, agent) && at == HERE && agent == AgentRef { provider: CLAUDE, profile: WORK }
+    s.store.profiles.retain { p => p.id != WORK }
+    assert s.default_launch() is .Dialog(.NewAgent)
+    agents(mut s, .MakeDefault(.Provider("ghost")))
+    assert s.default_launch() is .Dialog(.NewAgent)
+}
+
+test "a picker starts on the session's own profile, then its agent, then the default" {
+    let s = with_profiles()
+    let choices = s.store.agent_choices()
+    assert s.closest_choice(choices, AgentRef { provider: CLAUDE, profile: WORK }) == .Some(2)
+    assert s.closest_choice(choices, AgentRef { provider: CLAUDE, profile: Id { hi: 9, lo: 9 } }) == .Some(1)
+    agents(mut s, .MakeDefault(.Provider("plain")))
+    assert s.closest_choice(choices, AgentRef { provider: "" }) == .Some(3)
+    assert s.closest_choice([], AgentRef { provider: CLAUDE }) is .None
+}
+
+test "a launch names its profile on the wire, and nil without one" {
+    let d = msgpack.Doc.decode(encode_request(1, .NewAgent { workspace: HERE, agent: AgentRef { provider: CLAUDE, profile: WORK }, parent: DEMO, prompt: "go on" }))?
+    let body = wire_body(d, "CreateAgentSession")
+    assert get_id(d, body, "profile_id") == WORK && get_id(d, body, "parent") == DEMO
+    assert get_str(d, body, "initial_prompt") == "go on"
+    let bare = msgpack.Doc.decode(encode_request(1, .NewAgent { workspace: HERE, agent: AgentRef { provider: CLAUDE }, parent: Id.none(), prompt: "" }))?
+    let n = wire_body(bare, "CreateAgentSession")
+    for key in ["profile_id", "parent", "initial_prompt"] { assert bare.get(n, key) is .Some(x) && bare.kind(x) == .Nil }
+}

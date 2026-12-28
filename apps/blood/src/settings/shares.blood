@@ -1,0 +1,288 @@
+namespace forge
+
+pub enum ShareMsg {
+    /// Opens the page on a project.
+    For(Id)
+    Scan
+    Path(str)
+    Add
+    /// Shares what the scan found at this place.
+    Take(u64)
+    Browse
+    /// Opens a rule's details, or closes them.
+    Unfold(Id)
+    Strategy(Id, u64)
+    Switch(Id)
+    Command(str)
+    KeepCommand(Id)
+    Move(Id, bool)
+    /// Backs up and replaces what is there, in one checkout or in all of them.
+    Reapply { rule: Id, workspace: Option<Id> }
+    /// Puts what is missing into a checkout, or into all of them.
+    Apply(Option<Id>)
+    Preview(Id)
+    /// Asks what happens to the files of the open rule, picks an answer, or takes the question back.
+    Removing(Option<ShareCleanup>)
+    Remove(Id)
+}
+
+/// The shared files page. The rules are the store's; this is what the daemon said about them.
+pub struct Shares {
+    /// Whose page it is; none is the project of the window's checkout.
+    pub picked: Id = Id {}
+    /// The project `found` is about.
+    pub scanned: Id = Id {}
+    pub scanning: bool = false
+    pub found: Vec<ShareFound> = []
+    /// The scan stopped at its budget.
+    pub cut: bool = false
+    pub states: Map<Id, Vec<(Id, ShareState)>> = Map.new()
+    pub plans: Map<Id, Vec<str>> = Map.new()
+    pub applying: Set<Id> = Set.new()
+    pub error: str = ""
+    pub path: str = ""
+    pub path_error: str = ""
+    /// The rule whose details show, its command while it is typed, and what its removal would do.
+    pub open: Id = Id {}
+    pub command: str = ""
+    pub removing: Option<ShareCleanup> = .None
+}
+
+/// The project the page is about.
+pub fn App.share_project(s: App) -> Id {
+    let picked = s.settings.shares.picked
+    if s.store.project_ix(picked) is .Some(_) { picked } else { s.store.project_of(s.workspace) }
+}
+
+pub fn App.share_rules(s: App, project: Id) -> Vec<ShareRule> {
+    let own = [r.clone() for r in s.store.shares if r.project == project]
+    own.sort_by { a, b => a.position.cmp(b.position) }
+    own
+}
+
+pub fn App.read_shares(mut s: App) {
+    let project = s.share_project()
+    if project.is_none() || s.link != .Up { return }
+    if s.settings.shares.scanned != project { s.scan_shares(project) }
+    s.read_share_states()
+}
+
+priv fn App.scan_shares(mut s: App, project: Id) {
+    s.settings.shares.scanned = project
+    s.settings.shares.scanning = true
+    s.settings.shares.found.clear()
+    s.settings.shares.cut = false
+    s.send(.FindShares { project })
+}
+
+priv fn App.read_share_states(mut s: App) {
+    for ix in s.checkouts(s.share_project()) { s.send(.ShareStates { workspace: s.store.workspaces[ix].id }) }
+}
+
+pub fn App.shares_update(mut s: App, move msg: ShareMsg, mut c: ui.Cmds<Msg>) {
+    let project = s.share_project()
+    match move msg {
+        .For(id) => {
+            if s.settings.shares.picked != id { s.settings.shares.open = Id.none(); s.settings.shares.error = "" }
+            s.settings.shares.picked = id
+            s.settings_update(.Open(.Shared), mut c)
+        }
+        .Scan => { s.scan_shares(project); s.read_share_states() }
+        .Path(text) => { s.settings.shares.path = move text; s.settings.shares.path_error = "" }
+        .Add => s.add_share(project, s.settings.shares.path.clone(), .Copy)
+        .Take(ix) => if ix < s.settings.shares.found.len() {
+            let (path, how) = (s.settings.shares.found[ix].path.clone(), s.settings.shares.found[ix].how.clone())
+            s.add_share(project, path, how)
+        }
+        .Browse => if s.store.project_ix(project) is .Some(ix) { s.ask_for(.PickShared(s.store.projects[ix].root.clone())) }
+        .Unfold(id) => {
+            s.settings.shares.open = if s.settings.shares.open == id { Id.none() } else { id }
+            s.settings.shares.removing = .None
+            s.fill_command()
+        }
+        .Strategy(id, at) => s.edit_share(id, { r => r.how = how_at(at, r.how) })
+        .Switch(id) => s.edit_share(id, { r => r.on = !r.on })
+        .Command(text) => s.settings.shares.command = move text
+        .KeepCommand(id) => { let text = s.settings.shares.command.clone(); s.edit_share(id, { r => r.how = r.how.running(text) }) }
+        .Move(id, down) => {
+            let rules = s.share_rules(project)
+            for i in 0..rules.len() {
+                if rules[i].id != id { continue }
+                if if down { i + 1 >= rules.len() } else { i == 0 } { return }
+                rules.swap(i, if down { i + 1 } else { i - 1 })
+                break
+            }
+            s.save_shares(project, move rules)
+        }
+        .Reapply { rule, workspace } => s.apply_shares(project, workspace, .Some([rule]))
+        .Apply(workspace) => s.apply_shares(project, workspace, .None)
+        .Preview(workspace) => if s.settings.shares.plans.contains(workspace) { let _ = s.settings.shares.plans.remove(workspace) } else { s.send(.PreviewShares { workspace }) }
+        .Removing(what) => s.settings.shares.removing = what
+        .Remove(rule) => if s.settings.shares.removing is .Some(cleanup) { s.send(.RemoveShare { project, rule, cleanup }) }
+    }
+}
+
+priv fn App.save_shares(mut s: App, project: Id, move rules: Vec<ShareRule>) {
+    s.settings.shares.error = ""
+    s.send(.SetShares { project, rules: renumbered(move rules) })
+}
+
+priv fn App.add_share(mut s: App, project: Id, path: str, how: ShareHow) {
+    if project.is_none() { return }
+    let rules = s.share_rules(project)
+    match clean_share(path, rules) {
+        .Err(why) => s.settings.shares.path_error = move why
+        .Ok(clean) => {
+            s.settings.shares.path = ""
+            s.settings.shares.path_error = ""
+            rules.push(ShareRule { id: s.mint_id(), project, path: clean.clone(), how: how.clone(), created_at: s.stamp() })
+            s.save_shares(project, move rules)
+        }
+    }
+}
+
+/// Changes one rule and sends the set. A rule that becomes a link also moves the project's own file
+/// into the shared store, which is the one step that touches it, and the daemon backs it up first.
+priv fn App.edit_share(mut s: App, id: Id, change: |mut ShareRule| -> ()) {
+    let project = s.share_project()
+    let rules = s.share_rules(project)
+    for i in 0..rules.len() {
+        if rules[i].id != id { continue }
+        let was = rules[i].clone()
+        change(mut rules[i])
+        if rules[i] == was { return }
+        let linked = if rules[i].how == .Link && was.how != .Link { was.path.clone() } else { "" }
+        s.save_shares(project, move rules)
+        if !linked.is_empty() { s.send(.AdoptShare { project, path: move linked }) }
+        return
+    }
+}
+
+priv fn App.apply_shares(mut s: App, project: Id, workspace: Option<Id>, only: Option<Vec<Id>>) {
+    s.settings.shares.error = ""
+    for ix in s.checkouts(project) {
+        let id = s.store.workspaces[ix].id
+        if workspace is .Some(one) && one != id { continue }
+        s.settings.shares.applying.insert(id)
+        s.send(.ApplyShares { workspace: id, only: only.clone() })
+    }
+}
+
+priv fn App.fill_command(mut s: App) {
+    s.settings.shares.command = ""
+    for r in s.store.shares { if r.id == s.settings.shares.open && r.how is .Run { command, .. } { s.settings.shares.command = command.clone() } }
+}
+
+/// Takes a path the file chooser gave, which must be inside the project.
+pub fn App.share_picked(mut s: App, root: str, path: str) {
+    if path == root || !path_within(path, root) { s.settings.shares.path_error = "Pick a file inside the repository. A path outside it cannot be shared."; return }
+    s.settings.shares.path = path[root.len() + 1..path.len()].clone()
+    s.settings.shares.path_error = ""
+}
+
+/// The daemon replaced a project's rules.
+pub fn App.shares_changed(mut s: App) {
+    if s.center != .Settings || s.settings.page != .Shared { return }
+    let open = s.settings.shares.open
+    if !open.is_none() && !s.store.shares.any({ r => r.id == open }) { s.settings.shares.open = Id.none(); s.settings.shares.removing = .None }
+    s.fill_command()
+    s.settings.shares.plans = Map.new()
+    s.read_share_states()
+}
+
+/// An apply ended, or a new checkout got its files.
+pub fn App.shares_applied(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
+    let workspace = get_id(d, body, "workspace_id")
+    let error = get_str(d, body, "error")
+    let seen = s.center == .Settings && s.settings.page == .Shared
+    s.settings.shares.applying.remove(workspace)
+    if !error.is_empty() {
+        s.settings.shares.error = error.clone()
+        if !seen { s.notify("Shared files: $error", true) }
+    }
+    if seen {
+        s.settings.shares.plans.insert(workspace, plan_lines(d, body))
+        s.send(.ShareStates { workspace })
+    }
+}
+
+priv fn plan_lines(d: msgpack.Doc, body: msgpack.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.get(body, "actions") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) { out.push(plan_line(d, x)) }
+    }
+    out
+}
+
+pub fn App.shares_reply(mut s: App, req: Req, d: msgpack.Doc, body: msgpack.Node) {
+    match req {
+        .FindShares { project } => {
+            if project != s.settings.shares.scanned { return }
+            s.settings.shares.scanning = false
+            s.settings.shares.cut = get_bool(d, body, "truncated")
+            s.settings.shares.found.clear()
+            let .Some(list) = d.get(body, "candidates") else { return }
+            let it = d.array_iter(list)
+            while it.next() is .Some(x) {
+                if get_bool(d, x, "already_ruled") { continue }
+                let sized = d.get(x, "size_bytes") is .Some(n) && d.kind(n) != .Nil
+                s.settings.shares.found.push(ShareFound {
+                    path: get_str(d, x, "path"), class: get_str(d, x, "class"), how: decode_how(d, x, "suggested")
+                    bytes: if sized { .Some(get_u64(d, x, "size_bytes")) } else { .None }
+                })
+            }
+        }
+        .ShareStates { workspace } => {
+            let out: Vec<(Id, ShareState)> = []
+            if d.get(body, "entries") is .Some(list) {
+                let it = d.array_iter(list)
+                while it.next() is .Some(x) { out.push((get_id(d, x, "rule_id"), decode_state(d, x))) }
+            }
+            s.settings.shares.states.insert(workspace, move out)
+        }
+        .PreviewShares { workspace } => s.settings.shares.plans.insert(workspace, plan_lines(d, body))
+        .AdoptShare { .. } => s.read_share_states()
+        .RemoveShare { .. } => {
+            s.settings.shares.open = Id.none()
+            s.settings.shares.removing = .None
+            let done = plan_lines(d, body)
+            s.notify(if done.is_empty() { "The rule is gone. Its files were left as they are." } else { "The rule is gone: ${std.text.join(done, "; ")}." }, false)
+            s.settings.shares.scanned = Id.none()
+            s.read_shares()
+        }
+        _ => ()
+    }
+}
+
+/// True when the page shows the failure itself.
+pub fn App.shares_failed(mut s: App, req: Req, message: str) -> bool {
+    match req {
+        .FindShares { .. } => s.settings.shares.scanning = false
+        .ApplyShares { workspace, .. } => s.settings.shares.applying.remove(workspace)
+        // The file is already where the rule wants it.
+        .AdoptShare { .. } => if message.contains("already") { s.read_share_states(); return true }
+        .SetShares { .. } | .RemoveShare { .. } | .PreviewShares { .. } | .ShareStates { .. } => ()
+        _ => return false
+    }
+    s.settings.shares.error = message.clone()
+    s.center == .Settings && s.settings.page == .Shared
+}
+
+/// How many of a project's checkouts have a rule applied, of how many, and the worst state of the rest.
+pub fn App.share_summary(s: App, rule: Id, project: Id) -> (u64, u64, Option<ShareState>) {
+    let applied: u64 = 0
+    let worst: Option<ShareState> = .None
+    let own = s.checkouts(project)
+    for ix in own {
+        let .Some(x) = s.share_state(rule, s.store.workspaces[ix].id) else { continue }
+        if x == .Applied { applied += 1 } else if worst is .None || x.bad() { worst = .Some(move x) }
+    }
+    (applied, own.len(), worst)
+}
+
+pub fn App.share_state(s: App, rule: Id, workspace: Id) -> Option<ShareState> {
+    let .Some(states) = s.settings.shares.states.lookup(workspace) else { return .None }
+    for (id, x) in states { if id == rule { return .Some(x.clone()) } }
+    .None
+}

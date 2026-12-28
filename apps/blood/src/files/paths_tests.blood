@@ -1,0 +1,29 @@
+namespace forge
+
+test "a copy takes the next free name and a copy of a copy counts on" {
+    assert duplicate_name("notes.md", []) == .Some("notes copy.md")
+    assert duplicate_name("notes.md", ["notes copy.md"]) == .Some("notes copy 2.md")
+    assert duplicate_name("notes copy.md", ["notes copy.md", "notes copy 2.md"]) == .Some("notes copy 3.md")
+    assert duplicate_name("notes copy 7.md", []) == .Some("notes copy 8.md")
+    assert duplicate_name(".env", []) == .Some(".env copy")
+    assert duplicate_name("src", []) == .Some("src copy")
+    assert duplicate_name("a copy 1000", []) is .None
+}
+
+test "a move takes along what is under it and nothing beside it" {
+    assert moved_path("src/a.rs", "src/a.rs", "lib/a.rs") == .Some("lib/a.rs")
+    assert moved_path("src/deep/a.rs", "src", "lib") == .Some("lib/deep/a.rs")
+    assert moved_path("src-old/a.rs", "src", "lib") is .None
+}
+
+test "a terminal reference is quoted whole and refuses what quoting cannot save" {
+    assert shell_reference("/dev/it's", "a b.rs") == .Some("'/dev/it'\\''s/a b.rs'")
+    assert shell_reference("/", "etc") == .Some("'/etc'")
+    for path in ["", "/etc/passwd", "a/../../b", "a//b", "a\nb"] { assert shell_reference("/dev", path) is .None }
+    assert shell_reference("dev", "a") is .None
+}
+
+test "a typed path loses the segments that say nothing" {
+    assert clean_path("./src//deep/") == "src/deep"
+    assert clean_path("/") == ""
+}

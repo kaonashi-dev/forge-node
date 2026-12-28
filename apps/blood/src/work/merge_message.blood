@@ -1,0 +1,164 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum MergeMethod { Squash, Merge, Rebase }
+
+/// Who a merge message credits besides the pull request's author.
+@derive(Copy, Eq, Show)
+pub enum CoAuthors { One, All, None }
+
+pub struct MergeAuthor { pub name: str, pub email: str, pub login: str = "" }
+
+pub struct MergeCommit { pub headline: str, pub body: str = "", pub authors: Vec<MergeAuthor> = [] }
+
+/// What GitHub says about a pull request that is about to be merged.
+pub struct MergeContext {
+    pub title: str = ""
+    pub body: str = ""
+    pub author: str = ""
+    /// The head the message was written against; GitHub refuses the merge when it has moved.
+    pub head_oid: str = ""
+    pub commits: Vec<MergeCommit> = []
+    /// More than `commits` when the read was cut.
+    pub commits_total: u64 = 0
+}
+
+const MAX_SUBJECT: u64 = 256
+const SUMMARY_BULLETS: u64 = 5
+const CO_AUTHOR: str = "co-authored-by:"
+
+/// A rebase replays the commits as they are, so it carries no message.
+pub fn MergeMethod.takes_message(m: MergeMethod) -> bool { m != .Rebase }
+
+/// "Title (#42)", the title cut so that the number survives GitHub's limit.
+pub fn merge_subject(title: str, number: u64) -> str {
+    let suffix = "(#$number)"
+    let text = title.trim()
+    if text.ends_with(suffix) {
+        let bare: view str = text[0..text.len() - suffix.len()]
+        text = bare.trim()
+    }
+    if text.is_empty() { return suffix }
+    let room = MAX_SUBJECT - suffix.len() - 1
+    if text.len() <= room { return "$text $suffix" }
+    let cut = room - "…".len()
+    while !text.is_char_boundary(cut) { cut -= 1 }
+    let kept: view str = text[0..cut]
+    "${kept.trim()}… $suffix"
+}
+
+/// The text of a Markdown heading: one to six `#`, then a space or nothing.
+priv fn heading_text(line: str) -> Option<str> {
+    let text = line.trim()
+    let level: u64 = 0
+    while level < text.len() && text.byte(level) == '#' { level += 1 }
+    if level == 0 || level > 6 || (level < text.len() && text.byte(level) != ' ' && text.byte(level) != '\t') { return .None }
+    let rest: view str = text[level..text.len()]
+    .Some(rest.trim())
+}
+
+priv fn is_item(line: str) -> bool { line.starts_with("- ") || line.starts_with("* ") }
+
+/// The top-level items of the list under a "Summary" heading, or else of a list before the first
+/// heading.
+priv fn summary_bullets(body: str) -> Vec<str> {
+    let lines = body.split("\n")
+    let start: u64 = 0
+    for i in 0..lines.len() {
+        if heading_text(lines[i]) is .Some(text) && std.text.lower(text) == "summary" { start = i + 1; break }
+    }
+    let items: Vec<str> = []
+    for i in start..lines.len() {
+        let line = lines[i]
+        let text = line.trim()
+        if heading_text(line) is .Some(_) { break }
+        if text.is_empty() { continue }
+        if is_item(line) {
+            let rest: view str = line[2..line.len()]
+            items.push(rest.trim())
+        } else if !items.is_empty() {
+            if !line.starts_with(" ") && !line.starts_with("\t") { break }
+            if !is_item(text) { items[items.len() - 1].push(" $text") }
+        }
+    }
+    items.retain { x => !x.is_empty() }
+    items
+}
+
+priv fn commit_bullets(commits: Vec<MergeCommit>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for x in commits {
+        let line = x.headline.trim()
+        if line.is_empty() || line.starts_with("Merge ") || line.starts_with("fixup!") || line.starts_with("squash!") { continue }
+        if seen.insert(std.text.lower(line)) { out.push(move line) }
+    }
+    out
+}
+
+/// The list a message says what changed with: the author's summary, or else the commits.
+pub fn MergeContext.bullets(c: MergeContext) -> str {
+    let all = summary_bullets(c.body)
+    let unread: u64 = 0
+    if all.is_empty() {
+        all = commit_bullets(c.commits)
+        unread = c.commits_total.saturating_sub(c.commits.len())
+    }
+    let lines = ["- ${all[i]}" for i in 0..std.num.min(all.len(), SUMMARY_BULLETS)]
+    let more = all.len().saturating_sub(SUMMARY_BULLETS) + unread
+    if more > 0 { lines.push("- and $more more") }
+    std.text.join(lines, "\n")
+}
+
+/// The person a commit's `Co-authored-by` line names.
+priv fn co_author(line: str) -> Option<MergeAuthor> {
+    let text = line.trim()
+    if !std.text.lower(text).starts_with(CO_AUTHOR) || !text.ends_with(">") { return .None }
+    let open = (try text.find("<")).ok()?
+    let name: view str = text[CO_AUTHOR.len()..open]
+    let email: view str = text[open + 1..text.len() - 1]
+    if email.trim().is_empty() { .None } else { .Some(MergeAuthor { name: name.trim(), email: email.trim() }) }
+}
+
+priv struct Credit { who: MergeAuthor, commits: u64, order: u64 }
+
+/// Everyone the commits credit besides the pull request's author, most credited first. A person
+/// counts once a commit: GitHub's authors already hold its `Co-authored-by` lines.
+pub fn MergeContext.credited(c: MergeContext) -> Vec<MergeAuthor> {
+    let own = Set.new<str>()
+    let opener = std.text.lower(c.author)
+    for x in c.commits { for a in x.authors { if !a.login.is_empty() && std.text.lower(a.login) == opener { let _ = own.insert(std.text.lower(a.email)) } } }
+    let found: Vec<Credit> = []
+    let at = Map.new<str, u64>()
+    for x in c.commits {
+        let here = Set.new<str>()
+        let people = x.authors.clone()
+        for line in x.body.split("\n") { if co_author(line) is .Some(who) { people.push(who.clone()) } }
+        for who in people {
+            let key = std.text.lower(who.email)
+            if key.is_empty() || own.contains(key) || !here.insert(key.clone()) { continue }
+            match at.lookup(key) {
+                .Some(ix) => found[ix].commits += 1
+                .None => { at.insert(key, found.len()); found.push(Credit { who: who.clone(), commits: 1, order: found.len() }) }
+            }
+        }
+    }
+    found.sort_by { a, b => if a.commits != b.commits { b.commits.cmp(a.commits) } else { a.order.cmp(b.order) } }
+    [x.who.clone() for x in found]
+}
+
+pub fn MergeContext.trailers(c: MergeContext, keep: CoAuthors) -> str {
+    let all = c.credited()
+    let n = match keep { .One => std.num.min(all.len(), 1), .All => all.len(), .None => 0 }
+    std.text.join(["Co-authored-by: ${all[i].name} <${all[i].email}>" for i in 0..n], "\n")
+}
+
+/// `body` with the trailers `was` replaced by `now`, whatever else a person wrote in it.
+pub fn with_trailers(body: str, was: str, now: str) -> str {
+    let text = body.trim()
+    if !was.is_empty() && text.ends_with(was) {
+        let bare: view str = text[0..text.len() - was.len()]
+        text = bare.trim()
+    }
+    if now.is_empty() || text.contains(now) { text } else if text.is_empty() { now.clone() } else { "$text\n\n$now" }
+}

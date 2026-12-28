@@ -1,0 +1,621 @@
+namespace forge
+
+pub const TERM_PAD: f32 = 12.0
+const TERM_FOOT: f32 = 6.0
+const CURSOR_STROKE: f32 = 1.0
+const UNFOCUSED_CURSOR: f32 = 0.314
+const HISTORY_PAGE: u64 = 400
+const MAX_PASTE_BYTES: u64 = 1 << 20
+const MAX_WHEEL_REPORTS: u64 = 10
+
+@derive(Copy, Eq)
+pub struct Spot { pub line: i64 = 0, pub col: u64 = 0 }
+
+/// A selection in lines counted from the live screen's top; history is negative.
+@derive(Copy, Eq)
+pub struct Selection { pub from: Spot, pub to: Spot }
+
+pub enum TermMsg {
+    Bytes(Vec<u8>)
+    /// Lines to move up into history; negative moves down.
+    Scroll(f32)
+    Press { x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Drag { x: f32, y: f32 }
+    /// A step of scrolling while a selection is dragged past the top or the bottom.
+    DragOn
+    Release { x: f32, y: f32 }
+    /// A report for a program that takes the mouse; `button` is xterm's code.
+    Mouse { x: f32, y: f32, button: u64, kind: MouseKind, mods: ui.Mods }
+    /// The wheel, for a program that takes the mouse: lines up, negative down.
+    Wheel { x: f32, y: f32, lines: f32, mods: ui.Mods }
+    /// A right click: copies the selection, or pastes when there is none.
+    Secondary
+    /// The cell under the pointer; none once it left.
+    Point(Option<Spot>)
+    /// The modifiers held now.
+    Held(ui.Mods)
+    /// What an input method has not committed yet.
+    Compose(str)
+    Zoom(Zoom)
+    Copy
+    Paste
+    Pasted(str)
+    Focused(bool)
+    TakeFocus
+}
+
+/// The faces a terminal draws with. The defaults are the system's mono face, which has one weight.
+@derive(Copy, Eq)
+pub struct Faces {
+    pub regular: u8 = ui.FACE_MONO
+    pub bold: u8 = ui.FACE_MONO
+    pub italic: u8 = ui.FACE_MONO
+    /// For the private-use glyphs shell prompts draw, which no system font has.
+    pub icons: u8 = ui.FACE_MONO
+}
+
+/// The attached terminal: its replica, and what this window adds (scroll, selection, focus).
+pub struct Term {
+    pub id: Id = Id {}
+
+    pub grid: Grid
+    /// False from the attach request until its snapshot lands.
+    pub ready: bool = false
+    pub faces: Faces = Faces {}
+    /// In tenths; `set_zoom` keeps the cell's size in step.
+    pub zoom: u64 = ZOOM_ONE
+    /// The window's own zoom.
+    pub window: f32 = 1.0
+    /// Counts changes to the cell's size, which the window's zoom moves as well as the terminal's.
+    pub sized: u64 = 0
+    pub cell_w: f32 = CELL_W
+    pub cell_h: f32 = CELL_H
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub scroll: u64 = 0
+    priv scroll_part: f32 = 0.0
+    /// How much history there was when more of it was asked for, until the answer.
+    priv asked_history: Option<u64> = .None
+    pub selection: Option<Selection> = .None
+    pub press: Option<Press> = .None
+    /// The button whose press was reported to the program, until its release is.
+    pub mouse_held: Option<u64> = .None
+    /// The screen cell the last report named, so a motion inside it is not reported again.
+    priv reported: Option<(u64, u64)> = .None
+    pub pointer: Option<Spot> = .None
+    /// From the last event that told: a move of the pointer carries none.
+    pub held: ui.Mods = ui.Mods {}
+    /// The link under the pointer while ⌘ is held.
+    pub link: Option<TermLink> = .None
+    pub composing: str = ""
+    pub focused: bool = false
+    /// Set when the keyboard belongs in the terminal; the window loop moves it there once drawn.
+    pub want_focus: bool = false
+}
+
+pub fn Term.new() -> Term { Term { grid: Grid.new() } }
+
+/// The centre's room under its title row, less the terminal's margins.
+pub fn App.term_box(s: App) -> ui.Size {
+    ui.Size { w: std.f32.max(s.centre_w() - TERM_PAD * 2.0, 0.0), h: std.f32.max(s.win_h - TITLE_H - TERM_FOOT, 0.0) }
+}
+
+/// The cells a pane holds, from the same constants the layout uses.
+priv fn App.pane_cells(s: App, right: bool) -> (u64, u64) {
+    (fit(s.pane_w(right) - TERM_PAD * 2.0, s.term.cell_w), fit(s.term_box().h, s.term.cell_h))
+}
+
+priv fn fit(room: f32, step: f32) -> u64 {
+    let n = (room / step).to_u64()
+    if n < 2 { 2 } else if n > 1000 { 1000 } else { n }
+}
+
+/// Resizes the daemon's PTYs whose panes hold a different number of cells.
+pub fn App.fit_terminal(mut s: App) {
+    let (cols, rows) = s.pane_cells(s.split.right)
+    if cols != s.term.cols || rows != s.term.rows {
+        s.term.cols = cols
+        s.term.rows = rows
+        s.resize(s.term.id, cols, rows, s.term.ready)
+    }
+    if s.split.other.id.is_none() { return }
+    let (cols, rows) = s.pane_cells(!s.split.right)
+    if cols == s.split.other.cols && rows == s.split.other.rows { return }
+    s.split.other.cols = cols
+    s.split.other.rows = rows
+    s.resize(s.split.other.id, cols, rows, s.split.other.ready)
+}
+
+/// The daemon answers a resize with no snapshot, so a replica on screen attaches again for one. It
+/// keeps drawing the old one until the answer comes.
+priv fn App.resize(mut s: App, terminal: Id, cols: u64, rows: u64, shown: bool) {
+    if terminal.is_none() { return }
+    s.send(.Resize { terminal, cols, rows })
+    if shown { s.send(.Attach { terminal, cols, rows }) }
+}
+
+pub fn App.attach(mut s: App, id: Id) {
+    if s.term.id == id { return }
+    if !s.term.id.is_none() { s.send(.Detach { terminal: s.term.id }) }
+    s.term.id = id
+    s.term.ready = false
+    s.term.scroll = 0
+    s.term.selection = .None
+    s.term.press = .None
+    s.term.mouse_held = .None
+    s.term.link = .None
+    s.term.composing = ""
+    s.term.asked_history = .None
+    s.term.want_focus = !id.is_none()
+    s.fit_terminal()
+    if !id.is_none() { s.send(.Attach { terminal: id, cols: s.term.cols, rows: s.term.rows }) }
+}
+
+/// The place of a pane's terminal in the tree `draw` builds.
+pub fn pane_node(right: bool) -> ui.Id {
+    ui.key("root").child("body").child("centre").child("panes").child(if right { "right" } else { "left" }).child("term")
+}
+
+/// Whether the terminal is on screen and owed the keyboard.
+pub fn App.owes_focus(s: App) -> bool {
+    s.term.want_focus && s.term.ready && s.center == .Session && s.dialog == .None
+}
+
+/// Asks for a fresh snapshot of every drawn terminal after a gap in a sequence.
+pub fn App.resync(mut s: App) {
+    if !s.term.id.is_none() {
+        s.term.ready = false
+        s.send(.Attach { terminal: s.term.id, cols: s.term.cols, rows: s.term.rows })
+    }
+    if !s.split.other.id.is_none() {
+        s.split.other.ready = false
+        s.send(.Attach { terminal: s.split.other.id, cols: s.split.other.cols, rows: s.split.other.rows })
+    }
+}
+
+/// The request for the history on screen that the replica lacks: older lines a scroll reached, or
+/// new ones that output pushed up since. One at a time.
+priv fn Term.want_history(mut x: Term) -> Option<Req> {
+    if x.scroll == 0 || !x.ready || x.asked_history is .Some(_) { return .None }
+    let low = std.num.max((x.scroll + 1).saturating_sub(x.grid.rows), 1)
+    if x.grid.held_row(x.scroll) is .Some(_) && x.grid.held_row(low) is .Some(_) { return .None }
+    x.asked_history = .Some(x.grid.history_len)
+    let line = x.grid.history_len.saturating_sub(x.scroll)
+    .Some(.Scrollback { terminal: x.id, from: line.saturating_sub(HISTORY_PAGE / 2), count: HISTORY_PAGE + x.rows })
+}
+
+pub fn App.want_history(mut s: App) {
+    if s.term.want_history() is .Some(req) { s.send(req) }
+    if s.split.other.want_history() is .Some(req) { s.send(req) }
+}
+
+pub fn Term.take_delta(mut x: Term, mut r: msgpack.Reader) -> Applied fails { msgpack.Error } {
+    if !x.ready { return .Stale }
+    let was = x.grid.history_len
+    let took = x.grid.read_delta(mut r)?
+    x.keep_place(was)
+    took
+}
+
+pub fn Term.take_snapshot(mut x: Term, mut r: msgpack.Reader) fails { msgpack.Error } {
+    let was = x.grid.history_len
+    x.grid.read_snapshot(mut r)?
+    x.keep_place(was)
+    x.ready = true
+}
+
+/// True when more lines went into history while the answer was on its way.
+pub fn Term.take_history(mut x: Term, mut r: msgpack.Reader) -> bool fails { msgpack.Error } {
+    let asked = std.mem.replace(mut x.asked_history, .None)
+    x.grid.read_history(mut r)?
+    asked != .Some(x.grid.history_len)
+}
+
+pub fn Term.waits_for_history(x: Term) -> bool { x.asked_history is .Some(_) }
+
+pub fn App.history_failed(mut s: App, terminal: Id) {
+    if terminal == s.term.id { s.term.asked_history = .None }
+    if terminal == s.split.other.id { s.split.other.asked_history = .None }
+}
+
+/// History was `was` lines long before the grid changed: a selection stays on its text as lines
+/// move up, and goes with history that was cleared.
+priv fn Term.keep_place(mut x: Term, was: u64) {
+    let now = x.grid.history_len
+    if now == was { return }
+    x.scroll = std.num.min(x.scroll, now)
+    let .Some(sel) = x.selection else { return }
+    let up = now.to_i64() - was.to_i64()
+    x.selection = if up < 0 { .None } else { .Some(Selection { from: Spot { line: sel.from.line - up, col: sel.from.col }, to: Spot { line: sel.to.line - up, col: sel.to.col } }) }
+}
+
+/// A message for the pane without the keyboard, which only scrolls.
+pub fn App.other_term_update(mut s: App, move msg: TermMsg, mut c: ui.Cmds<Msg>) {
+    if !s.split_here() { return }
+    s.swap_panes()
+    s.term_update(move msg, mut c)
+    s.swap_panes()
+}
+
+pub fn App.term_update(mut s: App, move msg: TermMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Bytes(bytes) => {
+            if s.term.id.is_none() || bytes.len() == 0 { return }
+            s.term.scroll = 0
+            s.term.selection = .None
+            s.term.composing = ""
+            s.term_write(move bytes)
+        }
+        .Scroll(lines) => {
+            s.term.scroll_part += lines
+            let whole = s.term.scroll_part.trunc()
+            s.term.scroll_part -= whole
+            let next = s.term.scroll.to_i64() + whole.to_i64()
+            let most = s.term.grid.history_len.to_i64()
+            s.term.scroll = (if next < 0 { 0 } else if next > most { most } else { next }).to_u64()
+            s.want_history()
+            s.hover_link()
+        }
+        .Press { x, y, clicks, mods } => s.term_press(x, y, clicks, mods)
+        .Drag { x, y } => s.term_drag(x, y, mut c)
+        .DragOn => s.term_drag_on(mut c)
+        .Release { x, y } => s.term_release(x, y, mut c)
+        .Mouse { x, y, button, kind, mods } => s.term_mouse(x, y, button, kind, mods)
+        .Wheel { x, y, lines, mods } => {
+            s.term.scroll_part += lines
+            let whole = s.term.scroll_part.trunc()
+            s.term.scroll_part -= whole
+            let n = std.num.min(std.f32.abs(whole).to_u64(), MAX_WHEEL_REPORTS)
+            for _ in 0..n { s.term_mouse(x, y, if whole > 0.0 { WHEEL_UP } else { WHEEL_DOWN }, .Press, mods) }
+        }
+        .Secondary => {
+            if s.term.selection is .Some(_) { s.term_update(.Copy, mut c) } else { s.term_update(.Paste, mut c) }
+        }
+        .Point(at) => { s.term.pointer = at; s.hover_link() }
+        .Held(mods) => {
+            s.term.held = mods
+            s.hover_link()
+            // The chord's modifier came up before the switcher had the keyboard.
+            if !holds_switch(mods) { s.commit_switch() }
+        }
+        .Compose(text) => { s.term.composing = move text; s.term.scroll = 0 }
+        .Zoom(by) => s.zoom_terminal(by)
+        .Copy => {
+            let text = s.selected_text()
+            if text.len() > 0 { s.ask_for(.Copy(move text)) }
+        }
+        .Paste => s.ask_for(.Paste(.Terminal))
+        .Pasted(text) => {
+            if text.len() > MAX_PASTE_BYTES { s.notify("That is too long to paste: a terminal takes up to 1 MB", true); return }
+            let bytes = paste_bytes(text, s.term.grid.modes.bracketed_paste)
+            s.term_update(.Bytes(move bytes), mut c)
+        }
+        .TakeFocus => {
+            s.term.want_focus = false
+            c.focus(pane_node(s.split.right))
+        }
+        .Focused(on) => {
+            s.term.focused = on
+            if !on { s.term_let_go() }
+            if s.term.grid.modes.focus_events && !s.term.id.is_none() {
+                s.send(.Input { terminal: s.term.id, bytes: text_bytes(if on { "\x1b[I" } else { "\x1b[O" }) })
+            }
+        }
+    }
+}
+
+/// A press on the pane without the keyboard brings the keyboard; the wheel scrolls it where it is.
+priv fn other_input(e: ui.InputEvent, cell_h: f32) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { .. } => .Send(.FocusOther)
+        .Wheel { dy, .. } => .Send(.OtherTerm(.Scroll(0.0 - dy / cell_h)))
+        _ => .Pass
+    }
+}
+
+/// Sends bytes to the terminal with the keyboard, which answers a bell it rang. A return may have run
+/// a command that moved the checkout.
+priv fn App.term_write(mut s: App, move bytes: Vec<u8>) {
+    let terminal = s.term.id
+    if terminal.is_none() || bytes.is_empty() { return }
+    if bytes.contains('\r') { s.command_sent(terminal) }
+    if s.store.answer(terminal) { s.projects_store_changed() }
+    s.send(.Input { terminal, bytes: move bytes })
+}
+
+/// A report to a program that takes the mouse. A drag past the pane is held to its edge cell.
+priv fn App.term_mouse(mut s: App, x: f32, y: f32, button: u64, kind: MouseKind, mods: ui.Mods) {
+    let col = std.num.min(std.f32.max(0.0, (x - TERM_PAD) / s.term.cell_w).to_u64(), s.term.grid.cols.saturating_sub(1))
+    let row = std.num.min(std.f32.max(0.0, y / s.term.cell_h).to_u64(), s.term.grid.rows.saturating_sub(1))
+    let code = match kind {
+        // A wheel step is a press with no release, so nothing is held.
+        .Press => { if button < NO_BUTTON { s.term.mouse_held = .Some(button) }; button }
+        .Release => std.mem.replace(mut s.term.mouse_held, .None) ?? button
+        .Motion => {
+            if s.term.reported == .Some((col, row)) { return }
+            if s.term.mouse_held is .None { s.term.pointer = .Some(s.spot(x, y)); s.hover_link() }
+            s.term.mouse_held ?? NO_BUTTON
+        }
+    }
+    s.term.reported = .Some((col, row))
+    let bytes = mouse_bytes(code, kind, col, row, mods, s.term.grid.modes)
+    if !bytes.is_empty() { s.term_write(move bytes) }
+}
+
+/// Forgets what was held down: its release goes to whatever has the keyboard now.
+pub fn App.term_let_go(mut s: App) {
+    s.term.held = ui.Mods {}
+    s.term.press = .None
+    s.term.mouse_held = .None
+    s.term.reported = .None
+    s.term.link = .None
+    s.term.composing = ""
+}
+
+/// What ⌥ and a key type on a US keyboard, which is how the chord arrives through an input method.
+/// ⌥ with `, e, i, n or u types nothing yet, so those keys are not here.
+const OPTION_KEYS: str = "1234567890-=abcdfghjklmopqrstvwxyz"
+const OPTION_TYPED: [str; 34] = [
+    "¡", "™", "£", "¢", "∞", "§", "¶", "•", "ª", "º", "–", "≠", "å", "∫", "ç", "∂", "ƒ", "©", "˙", "∆", "˚", "¬", "µ", "ø", "π", "œ", "®", "ß", "†", "√", "∑", "≈", "¥", "Ω",
+]
+
+pub fn option_key(text: str) -> Option<u32> {
+    for i in 0..OPTION_TYPED.len { if OPTION_TYPED[i] == text { return .Some(OPTION_KEYS.byte(i).to_u32()) } }
+    .None
+}
+
+/// What the window does for a character typed with ⌥ held.
+priv fn App.option_action(s: App, text: str) -> Option<Action> {
+    if !s.term.held.opt { return .None }
+    let .Some(ch) = option_key(text) else { return .None }
+    s.prefs.keys.window_action(Chord { key: .Char { ch }, mods: ui.Mods { opt: true } })
+}
+
+pub fn App.term_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let modes = s.term.grid.modes
+    let reports = modes.mouse > 0 && !e.mods.shift
+    match e.kind {
+        .Key { key, .. } => {
+            if e.mods == CMD && key is .Char { ch } {
+                if ch == 'c' { return .Send(.Term(.Copy)) }
+                if ch == 'v' { return .Send(.Term(.Paste)) }
+            }
+            if s.prefs.keys.window_action(Chord { key, mods: e.mods }) is .Some(_) { return .Pass }
+            if s.term.scroll_key(key, e.mods) is .Some(lines) { return .Send(.Term(.Scroll(lines))) }
+            if e.mods.cmd { return .Pass }
+            let bytes = encode_key(key, e.mods, modes.app_cursor)
+            if bytes.is_empty() { .Pass } else { .Send(.Term(.Bytes(move bytes))) }
+        }
+        .Text { text } => {
+            if s.option_action(text) is .Some(action) { return .Send(s.act_msg(action)) }
+            .Send(.Term(.Bytes(text_bytes(text))))
+        }
+        .Composing { text, .. } => if text == s.term.composing { .Take } else { .Send(.Term(.Compose(text.clone()))) }
+        .Mods => if e.mods == s.term.held { .Take } else { .Send(.Term(.Held(e.mods))) }
+        .Down { button, clicks } => {
+            let link = e.mods.cmd && s.link_under(s.spot(e.x, e.y)) is .Some(_)
+            if reports && !link { return .Send(.Term(.Mouse { x: e.x, y: e.y, button: button_code(button), kind: .Press, mods: e.mods })) }
+            match button {
+                .Left => .Send(.Term(.Press { x: e.x, y: e.y, clicks, mods: e.mods }))
+                .Right => .Send(.Term(.Secondary))
+                .Middle => .Take
+            }
+        }
+        .Move => {
+            if s.term.mouse_held is .Some(button) { return .Send(.Term(.Mouse { x: e.x, y: e.y, button, kind: .Motion, mods: e.mods })) }
+            if s.term.press is .Some(_) { return .Send(.Term(.Drag { x: e.x, y: e.y })) }
+            if reports && modes.mouse == 3 { return .Send(.Term(.Mouse { x: e.x, y: e.y, button: NO_BUTTON, kind: .Motion, mods: e.mods })) }
+            let at = s.spot(e.x, e.y)
+            if s.term.pointer == .Some(at) { .Pass } else { .Send(.Term(.Point(.Some(at)))) }
+        }
+        .Leave => if s.term.pointer is .None { .Pass } else { .Send(.Term(.Point(.None))) }
+        .Up { button } => {
+            if s.term.mouse_held is .Some(held) { return .Send(.Term(.Mouse { x: e.x, y: e.y, button: held, kind: .Release, mods: e.mods })) }
+            if s.term.press is .Some(_) { .Send(.Term(.Release { x: e.x, y: e.y })) } else { .Take }
+        }
+        .Wheel { dy, .. } => {
+            if s.centre_wheel(e) is .Some(msg) { return .Send(msg) }
+            let lines = dy / s.term.cell_h
+            if reports { return .Send(.Term(.Wheel { x: e.x, y: e.y, lines: 0.0 - lines, mods: e.mods })) }
+            if modes.alt_screen {
+                return .Send(.Term(.Bytes(encode_key(if dy < 0.0 { .Up } else { .Down }, ui.Mods {}, modes.app_cursor))))
+            }
+            .Send(.Term(.Scroll(0.0 - lines)))
+        }
+        .Focus => .Send(.Term(.Focused(true)))
+        .Blur => .Send(.Term(.Focused(false)))
+        _ => .Pass
+    }
+}
+
+const DIM_MIX: f32 = 150.0 / 255.0
+
+@derive(Copy)
+priv struct Ink { fg: ui.Color, bg: Option<ui.Color> }
+
+priv fn cell_ink(c: Cell, t: Theme) -> Ink {
+    let fg = cell_color(c.fg, t, t.term_fg)
+    if c.flags & INVERSE != 0 {
+        return Ink { fg: cell_color(c.bg, t, t.term_bg), bg: .Some(cell_color(c.fg, t, t.term_fg)) }
+    }
+    let bg = cell_color(c.bg, t, t.term_bg)
+    // The GPU blends alpha in linear light, which would leave dim text brighter than the theme means it.
+    let ink = if c.flags & DIM != 0 { ui.Color.mix_srgb(bg, fg, DIM_MIX) } else { fg }
+    Ink { fg: ink, bg: if c.bg == 0 { .None } else { .Some(bg) } }
+}
+
+priv fn is_private_use(glyph: u32) -> bool {
+    (glyph >= 0xE000 && glyph <= 0xF8FF) || (glyph >= 0xF0000 && glyph <= 0xFFFFD)
+}
+
+priv fn Faces.of(f: Faces, c: Cell) -> u8 {
+    if is_private_use(c.glyph) { return f.icons }
+    if c.flags & BOLD != 0 { return f.bold }
+    if c.flags & ITALIC != 0 { f.italic } else { f.regular }
+}
+
+/// The part of a cell a block element fills, in cell fractions, when it is one solid rectangle.
+/// A font draws these at its own height, which leaves seams between lines.
+priv fn solid_block(glyph: u32) -> Option<ui.Rect> {
+    if glyph == 0x2580 { return .Some(ui.Rect.new(0.0, 0.0, 1.0, 0.5)) }
+    if glyph >= 0x2581 && glyph <= 0x2588 {
+        let part = (glyph - 0x2580).to_f32() / 8.0
+        return .Some(ui.Rect.new(0.0, 1.0 - part, 1.0, part))
+    }
+    if glyph >= 0x2589 && glyph <= 0x258F { return .Some(ui.Rect.new(0.0, 0.0, (0x2590 - glyph).to_f32() / 8.0, 1.0)) }
+    if glyph == 0x2590 { return .Some(ui.Rect.new(0.5, 0.0, 0.5, 1.0)) }
+    .None
+}
+
+/// Paints one row: background runs, then text runs. ASCII cells of one style share a mark;
+/// anything else gets its own, pinned to its cell, because a fallback font's advance is not ours.
+priv fn paint_row(mut v: ui.View<Msg>, g: Grid, cells: [Cell], faces: Faces, points: f32, cw: f32, ch: f32, t: Theme, mut buf: str) {
+    let n = cells.len
+    let i: u64 = 0
+    while i < n {
+        let c = cells[i]
+        if c.bg == 0 && c.flags & INVERSE == 0 { i += 1; continue }
+        let from = i
+        while i < n && cells[i].bg == c.bg && cells[i].fg == c.fg && (cells[i].flags ^ c.flags) & INVERSE == 0 { i += 1 }
+        if cell_ink(c, t).bg is .Some(fill) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(TERM_PAD + from.to_f32() * cw, 0.0, (i - from).to_f32() * cw, ch), fill })
+        }
+    }
+    i = 0
+    while i < n {
+        let c = cells[i]
+        if solid_block(c.glyph) is .Some(part) {
+            let at = ui.Rect.new(TERM_PAD + (i.to_f32() + part.x) * cw, part.y * ch, part.w * cw, part.h * ch)
+            let _ = v.paint_rect(ui.PaintRect { at, fill: cell_ink(c, t).fg })
+            i += 1
+            continue
+        }
+        if c.glyph == 32 && c.flags & (UNDERLINE | STRIKEOUT) == 0 || c.flags & (WIDE_SPACER | HIDDEN) != 0 { i += 1; continue }
+        let from = i
+        buf.clear()
+        if c.glyph < 127 {
+            let last = i
+            while i < n && cells[i].glyph < 127 && cells[i].fg == c.fg && cells[i].bg == c.bg && cells[i].flags == c.flags {
+                if cells[i].glyph != 32 { last = i }
+                i += 1
+            }
+            for at in from..last + 1 { buf.push_byte(cells[at].glyph.to_u8() & 127) }
+        } else {
+            g.push_glyph(c, mut buf)
+            i += 1
+        }
+        let ink = cell_ink(c, t).fg
+        let font = ui.Font.sized(points, faces.of(c))
+        let x = TERM_PAD + from.to_f32() * cw
+        let wide = (if c.flags & WIDE != 0 { 2.0 } else { (i - from).to_f32() }) * cw
+        let at = ui.Rect.new(x, 0.0, wide + cw, ch)
+        let _ = v.paint_text(buf, ui.PaintText { at, color: ink, font })
+        // Without a bold face, bold is a second strike under half a point over.
+        if c.flags & BOLD != 0 && faces.bold == faces.regular { let _ = v.paint_text(buf, ui.PaintText { at: at.offset(0.4, 0.0), color: ink, font }) }
+        if c.flags & UNDERLINE != 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, ch - 2.0, wide, 1.0), fill: ink }) }
+        if c.flags & STRIKEOUT != 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, ch * 0.52, wide, 1.0), fill: ink }) }
+    }
+}
+
+priv fn App.paint_selection(s: App, mut v: ui.View<Msg>, x: Term) {
+    let .Some(sel) = x.selection else { return }
+    let (a, b) = sel.ordered()
+    let up = x.scroll.to_i64()
+    for row in 0..x.grid.rows {
+        let line = row.to_i64() - up
+        if line < a.line || line > b.line { continue }
+        let from = if line == a.line { a.col } else { 0 }
+        let to = if line == b.line { b.col } else { x.grid.cols }
+        if to <= from { continue }
+        let at = ui.Rect.new(
+            TERM_PAD + from.to_f32() * x.cell_w, row.to_f32() * x.cell_h,
+            (to - from).to_f32() * x.cell_w, x.cell_h,
+        )
+        let _ = v.paint_rect(ui.PaintRect { at, fill: s.theme.term_selection() })
+    }
+}
+
+priv fn App.paint_cursor(s: App, mut v: ui.View<Msg>, term: Term) {
+    let g = term.grid
+    let cur = g.cursor
+    if !cur.visible || cur.shape == .Hidden || term.scroll > 0 || cur.line >= g.rows || cur.col >= g.cols { return }
+    let x = TERM_PAD + cur.col.to_f32() * term.cell_w
+    let y = cur.line.to_f32() * term.cell_h
+    let ink = if term.focused { s.theme.term_cursor() } else { s.theme.ed_caret.with_alpha(UNFOCUSED_CURSOR) }
+    let _ = match cur.shape {
+        .Beam => v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, CURSOR_STROKE, term.cell_h), fill: ink })
+        .Underline => v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + term.cell_h - CURSOR_STROKE, term.cell_w, CURSOR_STROKE), fill: ink })
+        _ => v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, term.cell_w, term.cell_h), fill: ink })
+    }
+}
+
+/// Theme changes a line's key can tell apart from its own revisions, and the steps of zoom.
+const THEME_REVS: u64 = 64
+const ZOOM_REVS: u64 = 32
+
+/// One line, rebuilt only when `rev` moves: a keystroke repaints a line and not the screen.
+priv fn App.draw_line(s: App, mut v: ui.View<Msg>, x: Term, key: str, rev: u64, cells: [Cell]) {
+    let t: view Theme = s.theme
+    let cw = x.cell_w
+    let ch = x.cell_h
+    v.row_rev(key, (rev * THEME_REVS + s.theme_rev % THEME_REVS) * ZOOM_REVS + x.sized % ZOOM_REVS, ui.Box { w: .Fill, h: .Fixed(ch) }) { mut v =>
+        let buf = std.text.with_capacity(256)
+        paint_row(mut v, x.grid, cells, x.faces, x.points(), cw, ch, t, mut buf)
+    }
+}
+
+pub fn App.draw_terminal(s: App, mut v: ui.View<Msg>, x: Term, keys: bool) {
+    let bg = v.style(ui.Style { bg: .Some(s.theme.term_bg), clip_children: true })
+    v.stack("term", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        if x.ready {
+            s.paint_selection(mut v, x)
+            v.col("lines", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let g = x.grid
+                for row in 0..g.rows {
+                    if row >= x.scroll {
+                        let line = row - x.scroll
+                        let at = line * g.cols
+                        s.draw_line(mut v, x, "l${line}", g.row_rev[line], g.cells[at..at + g.cols])
+                    } else if g.held_row(x.scroll - row) is .Some(at) {
+                        s.draw_line(mut v, x, "h${g.held_from + at}", g.held_rev, g.held[at * g.cols..(at + 1) * g.cols])
+                    } else {
+                        v.spacer("g${row}", .Fill, .Fixed(x.cell_h))
+                    }
+                }
+            }
+            v.stack("cursor", ui.Box { w: .Fill, h: .Fill }) { mut v => s.paint_cursor(mut v, x); s.paint_link(mut v, x); s.paint_composing(mut v, x) }
+        }
+        if !keys { s.dim_pane(mut v) }
+    }
+    if keys { v.on_input { move e => s.term_input(move e) } } else { let ch = x.cell_h; v.on_input { move e => other_input(e, ch) } }
+}
+
+/// Runs one step for a picture: `zoom in|out|reset`, `compose TEXT`, `write TEXT`, `point COL ROW` with ⌘ held,
+/// `click COL ROW` with ⌘ held, `place COL ROW` without.
+pub fn App.term_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
+    let w = words.split(" ")
+    let col = if w.len() > 1 { (try w[1].parse_u64()).ok() ?? 0 } else { 0 }
+    let row = if w.len() > 2 { (try w[2].parse_u64()).ok() ?? 0 } else { 0 }
+    let x = TERM_PAD + col.to_f32() * s.term.cell_w + 1.0
+    let y = row.to_f32() * s.term.cell_h + 1.0
+    match w[0] {
+        "zoom" => s.term_update(.Zoom(if words.ends_with("in") { .In } else if words.ends_with("out") { .Out } else { .Actual }), mut c)
+        "compose" => s.term_update(.Compose(words[std.num.min(8, words.len())..words.len()].clone()), mut c)
+        "write" => s.term_update(.Bytes(text_bytes(words[std.num.min(6, words.len())..words.len()])), mut c)
+        "point" => { s.term_update(.Held(CMD), mut c); s.term_update(.Point(.Some(s.spot(x, y))), mut c) }
+        "click" | "place" => {
+            s.term_update(.Press { x, y, clicks: 1, mods: if w[0] == "click" { CMD } else { ui.Mods {} } }, mut c)
+            s.term_update(.Release { x, y }, mut c)
+        }
+        _ => ()
+    }
+}
+
+/// A program in a terminal asked for the clipboard (OSC 52). Only one a person is looking at may
+/// have it.
+pub fn App.terminal_copied(mut s: App, terminal: Id, text: str) {
+    // A shown editor copies through the PTY it was born under.
+    let editor = if s.shown_editor() is .Some(ix) { s.store.sessions[ix].terminal } else { Id.none() }
+    if terminal.is_none() || terminal != s.term.id && terminal != s.split.other.id && terminal != editor { return }
+    if !text.is_empty() { s.ask_for(.Copy(text.clone())) }
+}

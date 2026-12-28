@@ -1,0 +1,37 @@
+namespace forge
+
+@derive(Copy, Eq, Show)
+pub enum FileLoad { Loading, Ready, Picture, Binary, TooLarge, Failed }
+
+/// A file shown rendered, as it is on disk. Its text is edited in an editor session.
+pub struct FileBuffer {
+    pub workspace: Id
+    pub path: str
+    pub load: FileLoad = .Loading
+    pub text: str = ""
+    /// Names the text on disk: a preview is made again only when it moves.
+    pub revision: str = ""
+    /// Why the last read failed.
+    pub error: str = ""
+    reading: bool = false
+    reread: bool = false
+    /// Points the preview is scrolled.
+    pub page_top: f32 = 0.0
+    pub page_left: f32 = 0.0
+}
+
+pub fn FileBuffer.take_contents(mut b: FileBuffer, d: msgpack.Doc, body: msgpack.Node) {
+    b.error = ""
+    if get_bool(d, body, "too_large") { b.load = .TooLarge; return }
+    if get_bool(d, body, "binary") { b.load = .Binary; return }
+    b.text = get_str(d, body, "text")
+    b.revision = get_str(d, body, "revision")
+    b.load = .Ready
+}
+
+pub fn FileBuffer.read_failed(mut b: FileBuffer, message: str) {
+    b.reading = false
+    b.reread = false
+    b.error = message.clone()
+    if b.load != .Ready { b.load = .Failed }
+}

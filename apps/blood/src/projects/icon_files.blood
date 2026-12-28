@@ -1,0 +1,121 @@
+namespace forge
+
+/// The longest side a picture is kept at: twice the largest it is drawn at, for a Retina screen.
+const PICTURE_PX: u32 = 64
+const PICTURE_CAPS: image.Caps = image.Caps { max_pixels: 4_000_000, max_chunks: 4096 }
+/// Read on the window's thread whenever a project shows its icon, so a larger drawing is refused.
+const PICTURE_SVG_BYTES: u64 = 524_288
+/// An `.ico` entry says its side in one byte, where 0 stands for 256.
+const ICO_MAX: u64 = 256
+
+pub fn is_picture_name(name: str) -> bool {
+    match file_extension(std.text.ascii_lower_str(name)) { "png" | "jpg" | "jpeg" | "svg" | "ico" | "icns" => true, _ => false }
+}
+
+/// Reads an icon file by its name's extension and shrinks it to what the sidebar needs.
+pub fn icon_pixels(name: str, bytes: Vec<u8>) -> image.Image fails { image.Error } {
+    let full = match file_extension(std.text.ascii_lower_str(name)) {
+        "svg" => {
+            if bytes.len() > PICTURE_SVG_BYTES { fail image.Error.Malformed }
+            let source = match try inline_fills(std.text.from_utf8_lossy(bytes)) { .Ok(text) => text, .Err(_) => fail image.Error.Malformed }
+            match try svg.render(source, PICTURE_PX.to_u64(), 0) {
+                .Ok(drawn) => image.Image { w: drawn.width.to_u32(), h: drawn.height.to_u32(), pixels: move drawn.pixels }
+                .Err(_) => fail image.Error.Malformed
+            }
+        }
+        "ico" => ico_pixels(bytes)?
+        "icns" => image.decode(icns_png(bytes)?, PICTURE_CAPS)?
+        _ => image.decode(bytes, PICTURE_CAPS)?
+    }
+    let side = std.num.max(full.w, full.h)
+    if side <= PICTURE_PX { return full }
+    let w = std.num.max(full.w * PICTURE_PX / side, 1)
+    let h = std.num.max(full.h * PICTURE_PX / side, 1)
+    image.resample(full, w, h, .Lanczos)?
+}
+
+/// `n` bytes at `at` as one number; a file that ends before them is malformed.
+priv fn number(b: [u8], at: u64, n: u64, big: bool) -> u64 fails { image.Error } {
+    if at > b.len || b.len - at < n { fail image.Error.Malformed }
+    let out: u64 = 0
+    for i in 0..n { out = out * 256 + b[if big { at + i } else { at + n - 1 - i }].to_u64() }
+    out
+}
+
+priv fn part(b: [u8], at: u64, n: u64) -> Vec<u8> fails { image.Error } {
+    if at > b.len || b.len - at < n { fail image.Error.Malformed }
+    let bytes: [u8] = b[at..at + n]
+    std.slice.to_vec(bytes)
+}
+
+pub fn is_ico(b: [u8]) -> bool { b.len > 6 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0 }
+
+priv fn is_png(b: [u8]) -> bool { b.len > 24 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' }
+
+/// The largest entry of an `.ico`, which is a whole PNG or the body of a BMP.
+pub fn ico_pixels(b: Vec<u8>) -> image.Image fails { image.Error } {
+    let best: (u64, u64, u64) = (0, 0, 0)
+    for i in 0..number(b, 4, 2, false)? {
+        let at = 6 + i * 16
+        let side = number(b, at, 1, false)?
+        let rank = (if side == 0 { ICO_MAX } else { side }) * 256 + number(b, at + 6, 1, false)?
+        if rank > best.0 { best = (rank, number(b, at + 12, 4, false)?, number(b, at + 8, 4, false)?) }
+    }
+    if best.0 == 0 { fail image.Error.Unsupported }
+    let entry = part(b, best.1, best.2)?
+    if is_png(entry) { image.decode(entry, PICTURE_CAPS)? } else { dib_pixels(entry)? }
+}
+
+/// A BMP without its file header, twice as tall as the picture: a one-bit mask of what is clear
+/// follows the colours.
+priv fn dib_pixels(dib: Vec<u8>) -> image.Image fails { image.Error } {
+    let header = number(dib, 0, 4, false)?
+    let w = number(dib, 4, 4, false)?
+    let h = number(dib, 8, 4, false)? / 2
+    let bits = number(dib, 14, 2, false)?
+    let named = number(dib, 32, 4, false)?
+    if w == 0 || h == 0 || w > ICO_MAX || h > ICO_MAX || header > dib.len() || bits > 32 || named > 256 { fail image.Error.Malformed }
+    let inks: u64 = if bits > 8 { 0 } else if named > 0 { named } else { 1 << bits }
+    let colours = header + inks * 4
+    let file: Vec<u8> = ['B', 'M', 0, 0, 0, 0, 0, 0, 0, 0]
+    push_le32(mut file, colours + 14)
+    file.push_bytes(part(dib, 0, 8)?)
+    push_le32(mut file, h)
+    file.push_bytes(part(dib, 12, dib.len() - 12)?)
+    let out = image.decode(file, PICTURE_CAPS)?
+    let row = (w * bits + 31) / 32 * 4
+    let mask_row = (w + 31) / 32 * 4
+    let mask = colours + row * h
+    let has_alpha = false
+    if bits == 32 { for i in 0..w * h { if number(dib, colours + i * 4 + 3, 1, false)? > 0 { has_alpha = true; break } } }
+    for y in 0..h {
+        let up = h - 1 - y
+        for x in 0..w {
+            let alpha: u64 = if has_alpha { number(dib, colours + up * row + x * 4 + 3, 1, false)? }
+                else if (number(dib, mask + up * mask_row + x / 8, 1, false)? >> (7 - x % 8)) & 1 == 1 { 0 } else { 255 }
+            out.pixels[(y * w + x) * 4 + 3] = alpha.to_u8()
+        }
+    }
+    out
+}
+
+priv fn push_le32(mut out: Vec<u8>, n: u64) { for i in 0..4u64 { out.push(((n >> (i * 8)) & 0xff).to_u8()) } }
+
+/// The smallest PNG of an `.icns` that is large enough, else its largest. Sizes kept in Apple's
+/// older encodings are passed over.
+priv fn icns_png(b: Vec<u8>) -> Vec<u8> fails { image.Error } {
+    let best: Option<(u64, Vec<u8>)> = .None
+    let at: u64 = 8
+    while at + 8 < b.len() {
+        let size = number(b, at + 4, 4, true)?
+        if size < 8 { fail image.Error.Malformed }
+        let body = part(b, at + 8, size - 8)?
+        at += size
+        if !is_png(body) { continue }
+        let side = number(body, 16, 4, true)?
+        let enough = PICTURE_PX.to_u64()
+        let better = match best { .Some((had, _)) => if had >= enough { side >= enough && side < had } else { side > had }, .None => true }
+        if better { best = .Some((side, move body)) }
+    }
+    match move best { .Some((_, png)) => png, .None => fail image.Error.Unsupported }
+}

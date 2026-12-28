@@ -1,0 +1,122 @@
+namespace forge
+
+pub const FACE: u8 = ui.FACE_USER + 4
+pub const FACE_MEDIUM: u8 = ui.FACE_USER + 5
+pub const FACE_SEMIBOLD: u8 = ui.FACE_USER + 6
+
+pub const DEFAULT_DARK: str = "calm-dark"
+pub const DEFAULT_LIGHT: str = "calm-light"
+/// Where the choice lives in the daemon's app state, which both clients read.
+pub const THEME_KEY: str = "ui.theme_base"
+/// The stored value that follows the system's light or dark.
+pub const THEME_SYSTEM: str = "system"
+
+pub struct ThemeName { pub id: str, pub label: str, pub light: bool }
+
+/// A status hue in its four uses: a mark, type in it, type on it, and the wash behind it.
+@derive(Copy, Eq)
+pub struct Tone { pub solid: ui.Color, pub text: ui.Color, pub fg: ui.Color, pub soft: ui.Color }
+
+/// Every colour the client draws, named by role.
+/// A view takes one from here and never writes a literal.
+@derive(Eq)
+pub struct Theme {
+    pub dark: bool
+    pub rail: ui.Color
+    pub sidebar: ui.Color
+    pub strip: ui.Color
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub surface_hi: ui.Color
+    pub float: ui.Color
+    pub editor: ui.Color
+    pub step: ui.Color
+    pub border: ui.Color
+    pub border_hi: ui.Color
+    pub border_strong: ui.Color
+    pub hover: ui.Color
+    pub selected: ui.Color
+    pub pressed: ui.Color
+    pub sidebar_hover: ui.Color
+    pub text_strong: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub focus_ring: ui.Color
+    pub accent: Tone
+    pub accent_hover: ui.Color
+    pub danger: Tone
+    pub success: Tone
+    pub warning: Tone
+    pub info: Tone
+    /// A session waiting on a person.
+    pub needs_you: Tone
+    pub select: ui.Color
+    pub tab: ui.Color
+    pub strip_rule: ui.Color
+    pub diff_added_bg: ui.Color
+    pub diff_removed_bg: ui.Color
+    pub git_added: ui.Color
+    pub git_modified: ui.Color
+    pub git_deleted: ui.Color
+    pub git_untracked: ui.Color
+    pub git_conflict: ui.Color
+    pub git_ignored: ui.Color
+    pub hues: [ui.Color; 9]
+    pub hue_tint: f32
+    pub term_bg: ui.Color
+    pub term_fg: ui.Color
+    pub ansi: [ui.Color; 16]
+    pub ed_bg: ui.Color
+    pub ed_text: ui.Color
+    pub ed_caret: ui.Color
+    pub ed_selection: ui.Color
+    pub ed_line: ui.Color
+    pub ed_gutter: ui.Color
+    pub ed_gutter_on: ui.Color
+    pub ed_bracket: ui.Color
+    pub ed_match: ui.Color
+    pub ed_match_on: ui.Color
+    pub ed_added: ui.Color
+    pub ed_modified: ui.Color
+    pub ed_deleted: ui.Color
+    pub syn_comment: ui.Color
+    pub syn_keyword: ui.Color
+    pub syn_control: ui.Color
+    pub syn_string: ui.Color
+    pub syn_number: ui.Color
+    pub syn_type: ui.Color
+    pub syn_function: ui.Color
+    pub syn_property: ui.Color
+    pub syn_constant: ui.Color
+    pub syn_meta: ui.Color
+}
+
+pub fn rgb(v: u32) -> ui.Color { ui.Color.from_rgb(v, 1.0) }
+
+/// The theme stored as `base`, or the default for the system's appearance when it names none of ours.
+pub fn theme_for(base: str, system_dark: bool) -> Theme {
+    match theme_named(base) { .Some(t) => t, .None => default_theme(system_dark) }
+}
+
+pub fn Theme.scrim(_: Theme) -> ui.Color { ui.Color.from_rgb(0, 0.3) }
+
+pub fn Theme.term_selection(t: Theme) -> ui.Color { t.accent.solid.with_alpha(0.4) }
+
+pub fn Theme.term_cursor(t: Theme) -> ui.Color { t.ed_caret.with_alpha(0.667) }
+
+/// A daemon-packed cell colour; `fallback` is the default foreground or background.
+pub fn cell_color(packed: u32, t: Theme, fallback: ui.Color) -> ui.Color {
+    if packed == 0 { return fallback }
+    if packed >= 0x0100_0000 { return rgb(packed & 0xFF_FFFF) }
+    let ix = packed - 1
+    if ix < 16 { return t.ansi[ix.to_u64()] }
+    if ix >= 232 {
+        let g = 8 + (ix - 232) * 10
+        return rgb((g << 16) | (g << 8) | g)
+    }
+    let c = ix - 16
+    rgb((cube(c / 36) << 16) | (cube(c / 6 % 6) << 8) | cube(c % 6))
+}
+
+priv fn cube(step: u32) -> u32 { if step == 0 { 0 } else { 55 + step * 40 } }

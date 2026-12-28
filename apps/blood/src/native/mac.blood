@@ -1,0 +1,83 @@
+namespace forge
+
+/// `native/forge_mac.m`.
+extern service Mac {
+    fn start(host: u64) -> u32 = "forge_mac_start";
+    fn take(mut out: [u8]) -> u64 = "forge_mac_take";
+    fn system() -> u32 = "forge_mac_system";
+    fn menus(text: [u8]) = "forge_mac_menus";
+}
+
+/// What macOS is set to.
+@derive(Copy, Eq)
+pub struct SystemLook { pub dark: bool = true, pub less_motion: bool = false }
+
+pub enum MacEvent {
+    /// Files let go over the window, at a point of it.
+    Dropped { paths: Vec<str>, x: f32, y: f32 }
+    /// An item of the menu bar, by its tag.
+    MenuItem(str)
+    SystemChanged
+}
+
+pub fn SystemLook.now() -> SystemLook needs { Mac } {
+    let bits = Mac.system()
+    SystemLook { dark: bits & 1 != 0, less_motion: bits & 2 != 0 }
+}
+
+const EVENT_BYTES: u64 = 4096
+
+/// Everything that happened since the last call, oldest first.
+pub fn take_mac_events() -> Vec<MacEvent> needs { Mac } {
+    let out: Vec<MacEvent> = []
+    let room = Vec.filled<u8>(EVENT_BYTES, 0)
+    loop {
+        let n = Mac.take(mut room)
+        if n == 0 { return out }
+        if n > room.len() { room = Vec.filled<u8>(n, 0); continue }
+        let line = std.text.from_utf8_lossy(room[0..n])
+        if read_mac_event(line) is .Some(e) { out.push(e) }
+    }
+}
+
+/// Reads one line of the bridge: `drop X Y` with a path on each further line, `menu TAG`, or `system`.
+pub fn read_mac_event(line: str) -> Option<MacEvent> {
+    let rows = line.split("\n")
+    let words = rows[0].split(" ")
+    match words[0] {
+        "drop" => {
+            if words.len() < 3 || rows.len() < 2 { return .None }
+            let paths: Vec<str> = []
+            for i in 1..rows.len() { paths.push(rows[i].clone()) }
+            .Some(.Dropped { paths: move paths, x: whole(words[1]), y: whole(words[2]) })
+        }
+        "menu" => if words.len() == 2 { .Some(.MenuItem(words[1].clone())) } else { .None }
+        "system" => .Some(.SystemChanged)
+        _ => .None
+    }
+}
+
+priv fn whole(word: str) -> f32 { ((try word.parse_i64()).ok() ?? 0).to_f32() }
+
+/// One item of the menu bar; an empty title is a separator.
+pub struct BarItem {
+    /// "App" is the application's own menu.
+    pub menu: str
+    pub title: str = ""
+    /// One lower-case character, a key's name as `Chord.key_name` gives it, or none.
+    pub key: str = ""
+    pub mods: ui.Mods = ui.Mods {}
+    pub on: bool = true
+    /// Shows a check mark, for an item that toggles what is on screen.
+    pub checked: bool = false
+    pub tag: str = ""
+}
+
+pub fn bar_text(items: Vec<BarItem>) -> str {
+    let lines: Vec<str> = []
+    for x in items {
+        let mods: u32 = (if x.mods.cmd { 1 } else { 0 }) + (if x.mods.shift { 2 } else { 0 }) + (if x.mods.opt { 4 } else { 0 }) + (if x.mods.ctrl { 8 } else { 0 })
+        lines.push("${x.menu}\t${x.title}\t${x.key}\t$mods\t${if x.on { "1" } else { "0" }}\t${if x.checked { "1" } else { "0" }}\t${x.tag}")
+    }
+    std.text.join(lines, "\n")
+}

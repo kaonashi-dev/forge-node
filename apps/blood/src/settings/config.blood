@@ -1,0 +1,290 @@
+namespace forge
+
+/// One value of config.toml the page can change.
+pub struct ConfigField {
+    /// `section.name`.
+    pub key: str
+    pub kind: TomlKind
+    /// What the file says, or what the daemon runs with when the file says nothing.
+    pub value: str
+    /// The file says one thing and the daemon still runs with another.
+    pub pending: bool = false
+}
+
+priv struct ConfigEdit { key: str, text: str }
+
+/// A field that takes several lines.
+pub struct ConfigArea { pub key: str, pub area: TextArea }
+
+pub enum ConfigMsg {
+    Section(str)
+    Set { key: str, text: str }
+    Area(str, AreaMsg)
+    /// Puts the clipboard into the field that asked for it.
+    Pasted(str)
+    Discard
+    Save
+    Edit
+}
+
+pub struct ConfigForm {
+    /// The file as it was last read, which a save must still find.
+    pub source: str = ""
+    /// The file it was read from. Empty until it was.
+    pub path: str = ""
+    pub fields: Vec<ConfigField> = []
+    pub wrong: str = ""
+    pub saving: bool = false
+    pub section: str = ""
+    pub areas: Vec<ConfigArea> = []
+    edits: Vec<ConfigEdit> = []
+    /// The long field the next paste goes to.
+    pasting: str = ""
+}
+
+pub const CONFIG_LIMIT: u64 = 1024 * 1024
+pub const RUNNING_SECTION: str = "Effective configuration"
+const CONFIG_AREA_ROWS: u64 = 6
+const NOT_HERE: [str; 3] = ["terminal.font_family", "git.auto_fetch_secs", "orchestration.keep_closed_runs_days"]
+const LONG_FIELDS: [str; 3] = ["pull_requests.system_prompt", "review.instructions", "worktrees.setup_script"]
+
+priv fn key_among(names: [str; 3], key: str) -> bool {
+    for name in names { if name == key { return true } }
+    false
+}
+
+pub fn config_section(key: str) -> str {
+    let dot = (try key.find(".")).ok() ?? key.len()
+    match key[0..dot].clone() {
+        "terminal" | "sessions" => "Terminal & sessions"
+        "worktrees" => "Worktrees"
+        "git" | "github" => "Git & GitHub"
+        "commit_message" => "Commit messages"
+        "review" => "Review"
+        "pull_requests" => "Pull requests"
+        "editor" => "Editor"
+        "definitions" => "Go to definition"
+        "lsp" => "Language servers"
+        "daemon" => "Daemon"
+        "orchestration" => "Orchestration"
+        _ => "Other"
+    }
+}
+
+/// The daemon's own single values, as the file has them. A nested table is left out: a language
+/// server's options may hold a credential.
+pub fn config_fields(effective: str, source: str) -> Result<Vec<ConfigField>, str> {
+    let .Some(running) = read_toml(effective) else { return .Err("The daemon's configuration cannot be read here.") }
+    let .Some(disk) = read_toml(source) else { return .Err("Invalid TOML. Fix config.toml in the editor, then reload.") }
+    let out: Vec<ConfigField> = []
+    for x in running.entries {
+        if x.kind == .Other || x.path.split(".").len() != 2 || key_among(NOT_HERE, x.path) { continue }
+        let value = x.value.clone()
+        if disk.entry(x.path) is .Some(ix) {
+            if disk.entries[ix].kind != x.kind { return .Err("Invalid type for ${x.path}. Edit config.toml, then reload.") }
+            value = disk.entries[ix].value.clone()
+        }
+        let pending = value != x.value
+        out.push(ConfigField { key: x.path.clone(), kind: x.kind, value: move value, pending })
+    }
+    .Ok(out)
+}
+
+/// `text` as the file would hold it, or what is wrong with it.
+priv fn ConfigField.written(f: ConfigField, text: str) -> Result<str, str> {
+    if f.kind != .Whole { return .Ok(if f.kind == .Bool { text.clone() } else { toml_quoted(text) }) }
+    let (least, most): (u64, u64) = match f.key { "terminal.scrollback_lines" => (0, 100000), "review.reviewers" => (1, 8), _ => (0, 4294967295) }
+    if (try text.trim().parse_u64()).ok() is .Some(n) && n >= least && n <= most { return .Ok("$n") }
+    .Err("${config_label(f.key)} must be a whole number from $least to $most.")
+}
+
+pub fn ConfigField.long(f: ConfigField) -> bool { f.kind == .Text && (key_among(LONG_FIELDS, f.key) || f.value.contains("\n")) }
+
+pub fn ConfigForm.field(c: ConfigForm, key: str) -> Option<u64> { c.fields.find_index({ x => x.key == key }) }
+
+/// What the page shows for a field: the edit, or the file's value.
+pub fn ConfigForm.shown(c: ConfigForm, f: ConfigField) -> str {
+    for x in c.edits { if x.key == f.key { return x.text.clone() } }
+    f.value.clone()
+}
+
+pub fn ConfigForm.edited(c: ConfigForm, key: str) -> bool { c.edits.any({ x => x.key == key }) }
+
+pub fn ConfigForm.edits_in(c: ConfigForm, section: str) -> u64 { c.edits.count({ x => config_section(x.key) == section }) }
+
+pub fn ConfigForm.dirty(c: ConfigForm) -> u64 { c.edits.len() }
+
+/// The sections the daemon's configuration has, in its order, and then the whole of it.
+pub fn ConfigForm.sections(c: ConfigForm) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c.fields { let name = config_section(f.key); if !out.contains(name) { out.push(move name) } }
+    out.push(RUNNING_SECTION.clone())
+    out
+}
+
+pub fn ConfigForm.showing(c: ConfigForm) -> str {
+    let all = c.sections()
+    if all.contains(c.section) { c.section.clone() } else { all[0].clone() }
+}
+
+/// An edit back to the file's own value is none.
+priv fn ConfigForm.set(mut c: ConfigForm, key: str, text: str) {
+    let .Some(ix) = c.field(key) else { return }
+    c.edits.retain({ x => x.key != key })
+    if c.fields[ix].value != text { c.edits.push(ConfigEdit { key: key.clone(), text: text.clone() }) }
+}
+
+/// The file with every edit in it.
+priv fn ConfigForm.written(c: ConfigForm) -> Result<str, str> {
+    let out = c.source.clone()
+    for x in c.edits {
+        let .Some(ix) = c.field(x.key) else { continue }
+        let value = match move c.fields[ix].written(x.text) { .Ok(value) => value, .Err(why) => return .Err(why) }
+        let .Some(dot) = (try x.key.find(".")).ok() else { continue }
+        let section = x.key[0..dot].clone()
+        let .Some(next) = set_toml(out, section, x.key[dot + 1..x.key.len()].clone(), value) else {
+            return .Err("$section is written on one line in config.toml. Change it there, then reload.")
+        }
+        out = move next
+    }
+    if out.len() > CONFIG_LIMIT { .Err("Files over 1 MiB must be edited externally.") } else { .Ok(out) }
+}
+
+priv fn App.area_w(s: App) -> f32 { s.column_w() - CARD_PAD * 2.0 - AREA_PAD * 2.0 }
+
+/// Fresh long fields, holding what the page shows.
+priv fn App.fill_config_areas(mut s: App) {
+    let wide = s.area_w()
+    let out: Vec<ConfigArea> = []
+    for f in s.settings.form.fields {
+        if !f.long() { continue }
+        let area = TextArea.new(wide, CONFIG_AREA_ROWS)
+        area.set(s.settings.form.shown(f))
+        area.move_to(0, false)
+        out.push(ConfigArea { key: f.key.clone(), area: move area })
+    }
+    s.settings.form.areas = move out
+}
+
+pub fn App.config_resized(mut s: App) {
+    let wide = s.area_w()
+    for x in mut s.settings.form.areas { x.area.widen(wide) }
+}
+
+/// The file arrived, or why it did not. Edits stay, whatever the file now says.
+pub fn App.config_read(mut s: App, path: str, read: Result<str, str>) {
+    s.settings.form.fields = []
+    s.settings.form.wrong = ""
+    // Another daemon's file is not what the edits were for.
+    if s.settings.form.path != path { s.settings.form.edits = [] }
+    s.settings.form.path = path.clone()
+    match read {
+        .Err(why) => s.settings.form.wrong = why.clone()
+        .Ok(source) => {
+            s.settings.form.source = source.clone()
+            match move config_fields(s.settings.toml, source) { .Ok(fields) => s.settings.form.fields = move fields, .Err(why) => s.settings.form.wrong = move why }
+        }
+    }
+    // With no fields to put them in, the edits wait for a file that reads.
+    if !s.settings.form.fields.is_empty() {
+        for x in move std.mem.replace(mut s.settings.form.edits, []) { s.settings.form.set(x.key, x.text) }
+    }
+    s.fill_config_areas()
+}
+
+/// The file was written, and the daemon reads it next.
+pub fn App.config_saved(mut s: App, source: str) {
+    s.settings.form.saving = false
+    s.settings.form.source = source.clone()
+    s.settings.form.edits = []
+    if s.link != .Up { s.notify("config.toml was saved. The daemon reads it when it is back.", false); return }
+    s.settings.reloading = true
+    s.send(.ReloadConfig)
+}
+
+pub fn App.config_not_saved(mut s: App, why: str) {
+    s.settings.form.saving = false
+    s.notify("Configuration not saved: $why", true)
+}
+
+/// Somebody else wrote the file since it was read: the page takes theirs and keeps the edits over it.
+pub fn App.config_moved(mut s: App, source: str) {
+    let path = s.settings.form.path.clone()
+    s.config_read(path, .Ok(source.clone()))
+    s.config_not_saved("config.toml changed outside Forge Node. It was read again and your edits are still here: check them, then save.")
+}
+
+pub fn App.config_update(mut s: App, move msg: ConfigMsg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Section(name) => s.settings.form.section = move name
+        .Set { key, text } => s.settings.form.set(key, text)
+        .Area(key, m) => {
+            let .Some(ix) = s.settings.form.areas.find_index({ x => x.key == key }) else { return }
+            match move s.settings.form.areas[ix].area.update(move m) {
+                .Nothing => ()
+                .Changed => s.settings.form.set(key, s.settings.form.areas[ix].area.text.clone())
+                .Copy(text) => s.ask_for(.Copy(move text))
+                .Cut(text) => { s.ask_for(.Copy(move text)); s.settings.form.set(key, s.settings.form.areas[ix].area.text.clone()) }
+                .Paste => { s.settings.form.pasting = move key; s.ask_for(.Paste(.Config)) }
+                .Submit => s.config_update(.Save, mut c)
+            }
+        }
+        .Pasted(text) => { let key = s.settings.form.pasting.clone(); s.config_update(.Area(move key, .Typed(move text)), mut c) }
+        .Discard => { s.settings.form.edits = []; s.fill_config_areas() }
+        .Save => {
+            if s.settings.form.dirty() == 0 || s.settings.form.saving || s.settings.reloading || s.link != .Up { return }
+            match move s.settings.form.written() {
+                .Err(why) => s.config_not_saved(why)
+                .Ok(text) => {
+                    s.settings.form.saving = true
+                    s.ask_for(.SaveConfig { path: s.settings.form.path.clone(), was: s.settings.form.source.clone(), text: move text })
+                }
+            }
+        }
+        .Edit => s.ask_for(.EditConfig(s.settings.config_path.clone()))
+    }
+}
+
+// ---- The file, for the errands
+
+priv fn config_target(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind == .Symlink { std.sys.Fs.resolve(path)? } else { path.clone() }
+}
+
+/// The text of config.toml. One that is not there yet is empty.
+pub fn read_config(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Err(e) && e.kind == .NotFound { return .Ok("") }
+    let text = try {
+        let real = config_target(path)?
+        let st = std.sys.Fs.stat(real)?
+        if st.kind != .File { return .Err("config.toml is not a regular file") }
+        if st.len > CONFIG_LIMIT { return .Err("Files over 1 MiB must be edited externally.") }
+        std.sys.Fs.read_text(real)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("config.toml cannot be read")
+        std.Malformed { .. } => return .Err("config.toml is not UTF-8 text")
+    }
+    .Ok(text)
+}
+
+/// Replaces config.toml, or the file it links to, in one step. The daemon's folder is there already.
+pub fn write_config(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        let real = if (try std.sys.Fs.stat(path)) is .Err(_) { path.clone() } else { config_target(path)? }
+        std.sys.Fs.write(real, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn App.save_config(mut s: App, path: str, was: str, text: str) needs { std.sys.Fs } {
+    match move read_config(path) {
+        .Err(why) => s.config_not_saved(why)
+        .Ok(now) => if now != was { s.config_moved(now) } else if write_config(path, text) { s.config_saved(text) } else { s.config_not_saved("the file could not be written") }
+    }
+}
+
+/// Opens config.toml in the person's text editor, making it first when it is not there.
+pub fn edit_config(path: str) -> bool needs { std.sys.Host } {
+    if (try std.sys.Fs.stat(path)) is .Err(e) && e.kind == .NotFound && !write_config(path, "") { return false }
+    runs(["/usr/bin/open", "-t", path.clone()])
+}

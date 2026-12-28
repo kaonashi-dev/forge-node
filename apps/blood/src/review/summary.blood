@@ -1,0 +1,135 @@
+namespace forge
+
+/// The widest text of the pages beside the findings is set.
+const SUMMARY_TEXT_W: f32 = 760.0
+const SUMMARY_PAD: f32 = DOC_PAD
+
+/// A section of the knowledge base a finding cites. None: it is not there any more.
+pub struct Citation { pub name: str, pub text: Option<str> }
+
+/// The Summary page's words, put together when the run or the report changes.
+pub struct SummaryText {
+    pub doc: Doc = Doc {}
+    pub ideas: Vec<str> = []
+    pub excluded: str = ""
+    pub truncated: str = ""
+    pub cites: Vec<Citation> = []
+}
+
+/// The sections of the knowledge base the findings cite, each once.
+priv fn cited(findings: Vec<Finding>, files: Option<Vec<KbFile>>) -> Vec<Citation> {
+    let seen = Set.new<str>()
+    let out: Vec<Citation> = []
+    for f in findings { if !f.kb.is_empty() && seen.insert(f.kb.clone()) { out.push(Citation { name: f.kb.clone(), text: match files { .Some(all) => kb_excerpt(all, f.kb), .None => .None } }) } }
+    out
+}
+
+pub fn App.review_summary(mut s: App) {
+    s.review.summary = SummaryText {}
+    let .Some(ix) = s.review.shown else { return }
+    let r = s.review.runs[ix]
+    let out = SummaryText { doc: Doc.parse(r.summary), excluded: std.text.join(r.coverage.excluded, ", "), truncated: std.text.join(r.coverage.truncated, ", ") }
+    if s.review.shown_report() is .Some(at) {
+        let found: view Vec<Finding> = s.review.reports[at].findings
+        out.ideas = ["${h.name} · ${hypothesis_words(r, h, found)}${if h.reason.is_empty() { "" } else { " · ${h.reason}" }}" for h in r.coverage.hypotheses]
+        out.cites = cited(found, s.review.more.kb)
+    }
+    s.review.summary = move out
+    s.fit_review_text()
+    s.ask_for(.MeasureDocs)
+}
+
+pub fn review_section(mut v: ui.View<Msg>, key: str, title: str, t: Theme, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+        v.text("h", title, v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+        body(mut v)
+    }
+}
+
+priv fn page_right(room: f32) -> f32 { std.f32.max(SUMMARY_PAD, room - SUMMARY_TEXT_W - SUMMARY_PAD) }
+
+pub fn review_page_box(room: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fill, gap: 20.0, pad: ui.Insets { left: SUMMARY_PAD, right: page_right(room), top: 16.0, bottom: 24.0 } } }
+
+/// How wide a document is laid out on these pages, its own margins included.
+pub fn App.review_page_w(s: App) -> f32 { std.f32.max(s.centre_w() - SUMMARY_PAD - page_right(s.centre_w()), 0.0) + DOC_PAD * 2.0 }
+
+pub fn App.draw_summary(s: App, mut v: ui.View<Msg>, ix: u64) {
+    let t: view Theme = s.theme
+    let r = s.review.runs[ix]
+    let x: view SummaryText = s.review.summary
+    let page = review_page_box(s.centre_w())
+    let beside = ui.Insets { top: 0.0, bottom: 0.0, ..page.pad }
+    v.scroll("summary", ui.Box { pad: ui.Insets { left: 0.0, right: 0.0, ..page.pad }, ..page }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+            v.col("h", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3, pad: beside }) { mut v =>
+                v.text("t", "Summary", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+                if x.doc.blocks.is_empty() { rail_text(mut v, "none", "The reviewers wrote no summary.", TEXT_UI, t.muted) }
+            }
+            s.draw_doc_text(mut v, "doc", x.doc)
+        }
+        v.col("rest", ui.Box { w: .Fill, h: .Hug, gap: page.gap, pad: beside }) { mut v =>
+            s.draw_coverage(mut v, r)
+            if !x.ideas.is_empty() {
+                review_section(mut v, "ideas", "Hypotheses explored", t) { mut v => for i in 0..x.ideas.len() { rail_text(mut v, "h-$i", x.ideas[i], TEXT_UI, t.text) } }
+            }
+            if !r.coverage.scope.is_empty() {
+                review_section(mut v, "scope", "Acknowledged scope", t) { mut v =>
+                    rail_text(mut v, "why", "The reviewers were told not to report these.", TEXT_SMALL, t.subtle)
+                    rail_text(mut v, "t", r.coverage.scope, TEXT_UI, t.text)
+                }
+            }
+            if !r.checks.is_empty() { s.draw_checks(mut v) }
+            s.draw_cited(mut v)
+            if s.review.config is .Some(c) && !c.suppressions.is_empty() { draw_suppressions(mut v, c.suppressions, t) }
+        }
+    }
+}
+
+priv fn draw_suppressions(mut v: ui.View<Msg>, all: Vec<Suppression>, t: Theme) {
+    review_section(mut v, "quiet", "Suppressed (${all.len()})", t) { mut v =>
+        rail_text(mut v, "why", "Later reviews leave findings of these kinds out, because people marked them false positives.", TEXT_SMALL, t.subtle)
+        for i in 0..all.len() {
+            let x = all[i]
+            v.row_at("s", i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                rail_text(mut v, "t", "${if x.kind == "fingerprint" { "finding" } else { x.kind }} ${x.value} · ${x.reason}", TEXT_UI, t.text)
+                kit_button(mut v, "undo", "Undo", .Outline, .Small, true, t, .Review(.More(.Unsuppress(x.clone()))))
+            }
+        }
+    }
+}
+
+priv fn App.draw_coverage(s: App, mut v: ui.View<Msg>, r: ReviewRun) {
+    let t: view Theme = s.theme
+    let c = r.coverage
+    let x: view SummaryText = s.review.summary
+    review_section(mut v, "coverage", "Coverage", t) { mut v =>
+        rail_text(mut v, "n", "${c.included.len()} included · ${c.excluded.len()} excluded · ${c.truncated.len()} truncated · ${c.redactions} redacted", TEXT_UI, t.text)
+        if c.unverified > 0 { rail_text(mut v, "bad", "${unchecked_words(c.unverified)}: what the reviewer quoted is not in the change. It is not shown as a finding, and it is not a pass either.", TEXT_UI, t.warning.text) }
+        if !x.truncated.is_empty() { rail_text(mut v, "cut", "Read only in part: ${x.truncated}", TEXT_SMALL, t.warning.text) }
+        if !x.excluded.is_empty() { rail_text(mut v, "out", "Left out: ${x.excluded}", TEXT_SMALL, t.muted) }
+        // The unchecked findings are already said above, in warning ink.
+        for i in 0..c.notes.len() { if c.unverified == 0 || !c.notes[i].contains("could not be verified") { rail_text(mut v, "note-$i", c.notes[i], TEXT_SMALL, t.muted) } }
+    }
+}
+
+priv fn App.draw_cited(s: App, mut v: ui.View<Msg>) {
+    let cites: view Vec<Citation> = s.review.summary.cites
+    if cites.is_empty() { return }
+    let t: view Theme = s.theme
+    let m: view ReviewMore = s.review.more
+    v.col("kb", ui.Box { w: .Fill, h: .Hug, gap: SPACE_3 }) { mut v =>
+        v.row("h", ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, gap: SPACE_3 }) { mut v =>
+            v.text("t", "Knowledge base · ${cites.len()} cited", v.style(type_style(TEXT_UI, FACE_MEDIUM, t.text_strong)))
+            glyph(mut v, "g", if m.cited_open { .ChevronDown } else { .ChevronRight }, ICON_BUTTON, t.muted)
+        }
+        v.on_click(.Review(.More(.ShowCited)))
+        if !m.cited_open { return }
+        for i in 0..cites.len() {
+            v.col_at("c", i, ui.Box { w: .Fill, h: .Hug, gap: SPACE_2, pad: ui.Insets.all(SPACE_4), style: v.style(ui.Style { radius: RADIUS_SM, bg: .Some(t.surface) }) }) { mut v =>
+                v.text("r", cites[i].name, v.style(type_style(TEXT_XSMALL, ui.FACE_MONO, t.text)))
+                let missing = if !m.kb_error.is_empty() { m.kb_error.clone() } else if m.kb is .Some(_) { "The knowledge base no longer holds this section." } else { "Reading the knowledge base…" }
+                rail_text(mut v, "t", if cites[i].text is .Some(words) { words } else { missing }, TEXT_SMALL, t.muted)
+            }
+        }
+    }
+}

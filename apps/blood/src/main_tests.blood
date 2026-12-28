@@ -1,0 +1,21 @@
+namespace forge
+
+test "an option nobody reads is named instead of opening a window" {
+    let a = parse_args(["forge-blood", "--light", "--act", "--odd words", "--frames", "10", "-psn_0_1", "--hepl", "--other"])
+    assert a.light && a.acts == ["--odd words"] && !a.help
+    assert a.unknown == .Some("--hepl")
+    assert parse_args(["forge-blood", "--help"]).help
+}
+
+test "the socket, the daemon and a file to open come from the command line" {
+    let a = parse_args(["--fixture", "f.msgpack", "--socket", "/tmp/s.sock", "--daemon-bin", "/opt/forge-daemon", "--open", "src/main.rs", "--no-daemon", "--spawn-daemon", "--no-reconnect"])
+    assert a.socket == "/tmp/s.sock" && a.daemon_bin == "/opt/forge-daemon" && a.open == "src/main.rs"
+    assert a.fixture == "" && !a.no_daemon && a.unknown is .None && a.bare is .None
+    assert parse_args(["--fixture", "f", "--daemon"]).fixture == ""
+}
+
+test "a path option without its path is named" {
+    let a = parse_args(["--socket", "--light"])
+    assert a.bare == .Some("--socket") && a.light && a.socket == ""
+    assert parse_args(["--open"]).bare == .Some("--open")
+}

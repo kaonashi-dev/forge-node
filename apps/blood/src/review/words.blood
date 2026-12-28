@@ -1,0 +1,222 @@
+namespace forge
+
+const HEADLINE_TITLES: u64 = 3
+const HEADLINE_TITLE_CHARS: u64 = 80
+/// What one prompt to an agent may carry.
+pub const PROMPT_BUDGET: u64 = 8192
+/// How a coverage note starts that says why a hypothesis was not looked into.
+const UNCOVERED: str = "hypothesis_uncovered: "
+
+pub fn ReviewLane.label(x: ReviewLane) -> str { match x { .Changes => "Changes", .Pull(n) => "PR #$n" } }
+
+pub fn stage_words(x: Option<ReviewStage>) -> str {
+    match x {
+        .None => "Queued"
+        .Some(.Diff) => "Reading the diff"
+        .Some(.Pack) => "Building the pack"
+        .Some(.Model) => "Waiting for the reviewer"
+        .Some(.Validate) => "Validating findings"
+        .Some(.Other) => "Working"
+    }
+}
+
+/// How far a run is, from 0 to 1: halfway into its stage, because no stage reports its own.
+pub fn stage_share(x: Option<ReviewStage>) -> f32 {
+    match x { .None => 0.0, .Some(.Diff) | .Some(.Other) => 0.125, .Some(.Pack) => 0.375, .Some(.Model) => 0.625, .Some(.Validate) => 0.875 }
+}
+
+pub fn ReviewState.label(x: ReviewState) -> str {
+    match x { .Queued => "Queued", .Running => "Running", .Completed => "Completed", .Failed => "Failed", .Cancelled => "Cancelled", .Interrupted => "Interrupted", .Unknown => "Unknown" }
+}
+
+pub fn ReviewVerdict.label(x: ReviewVerdict) -> str { match x { .Block => "Blocks merge", .Review => "Needs review", .Ok => "OK to merge" } }
+
+pub fn ReviewVerdict.tone(x: ReviewVerdict) -> ToneKind { match x { .Block => .Danger, .Review => .Warning, .Ok => .Success } }
+
+pub fn Severity.label(x: Severity) -> str { match x { .P0 => "P0", .P1 => "P1", .P2 => "P2", .Nit => "Nit" } }
+
+pub fn Severity.meaning(x: Severity) -> str { match x { .P0 | .P1 => "blocks merge", .P2 => "worth fixing", .Nit => "a detail" } }
+
+pub fn Severity.ink(x: Severity, t: Theme) -> ui.Color { match x { .P0 => t.danger.text, .P1 => t.warning.text, .P2 => t.muted, .Nit => t.subtle } }
+
+pub fn Depth.name(x: Depth) -> str { match x { .Quick => "quick", .Standard => "standard", .Deep => "deep" } }
+
+/// What a row says about a lane's newest run, and in which tone.
+pub fn ReviewRun.status(r: ReviewRun) -> (str, ToneKind) {
+    if r.running() { return ("Reviewing", .Info) }
+    if r.state == .Failed { return ("Failed", .Danger) }
+    if r.state != .Completed { return (r.state.label(), .Neutral) }
+    match r.verdict { .Some(v) => (v.label(), v.tone()), .None => ("Done", .Neutral) }
+}
+
+pub fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "42s", "3m 05s", "1h 07m".
+pub fn run_time(secs: u64) -> str {
+    if secs < 60 { "${secs}s" } else if secs < 3600 { "${secs / 60}m ${two_digits(secs % 60)}s" } else { "${secs / 3600}h ${two_digits(secs % 3600 / 60)}m" }
+}
+
+/// "just now", "5m ago".
+pub fn run_age(now: u64, at: u64) -> str { if now < at + 60 { "just now" } else { "${pull_age(now, at)} ago" } }
+
+pub fn ReviewRun.took(r: ReviewRun, now: u64) -> str { run_time((if r.finished > 0 { r.finished } else { now }).saturating_sub(r.created)) }
+
+pub fn score_words(score: Option<f32>) -> str {
+    let .Some(x) = score else { return "—" }
+    let tenths = (x * 10.0).round().to_u64()
+    "${tenths / 10}.${tenths % 10} / 5"
+}
+
+pub fn Finding.place(f: Finding) -> str { if f.line is .Some(n) { "${f.path}:$n" } else { f.path.clone() } }
+
+/// The titles of what blocks the merge, the most severe first, or that nothing does.
+pub fn headline(findings: Vec<Finding>) -> str {
+    let titles: Vec<str> = []
+    let more: u64 = 0
+    for severity in [Severity.P0, Severity.P1] {
+        for f in findings {
+            if f.severity != severity || !f.stands() { continue }
+            if titles.len() < HEADLINE_TITLES { titles.push(short_title(plain_words(f.title))) } else { more += 1 }
+        }
+    }
+    if titles.is_empty() { return "No blocking findings" }
+    if more > 0 { titles.push("+$more more") }
+    "Do not merge until: ${std.text.join(titles, "; ")}"
+}
+
+priv fn short_title(title: str) -> str {
+    let line = title.trim().replace("\n", " ").replace("\r", " ")
+    let seen: u64 = 0
+    let cut: u64 = 0
+    for i in 0..line.len() {
+        if !line.is_char_boundary(i) { continue }
+        seen += 1
+        if seen == HEADLINE_TITLE_CHARS { cut = i }
+        if seen > HEADLINE_TITLE_CHARS { let head: view str = line[0..cut]; return "${head.trim_end()}…" }
+    }
+    line
+}
+
+/// The score, what blocks and how much is left, on one line beside the verdict. None without a verdict.
+pub fn verdict_line(r: ReviewRun, findings: Vec<Finding>) -> Option<str> {
+    if r.verdict is .None { return .None }
+    let worth: u64 = 0
+    let nits: u64 = 0
+    for f in findings {
+        if !f.stands() || f.decision == .Some(.Accepted) { continue }
+        if f.severity == .P2 { worth += 1 }
+        if f.severity == .Nit { nits += 1 }
+    }
+    let line = "${score_words(r.score)} · ${headline(findings)}"
+    if worth > 0 { line.push(" · $worth worth fixing") }
+    if nits > 0 { line.push(" · ${count_of(nits, "nit")}") }
+    .Some(line)
+}
+
+pub fn unchecked_words(n: u64) -> str { "${count_of(n, "finding")} could not be checked" }
+
+/// What came of each hypothesis. One nobody looked into says why, and is never "no findings".
+pub fn hypothesis_words(r: ReviewRun, h: Hypothesis, findings: Vec<Finding>) -> str {
+    let mark = "$UNCOVERED${h.name}: "
+    for note in r.coverage.notes {
+        if note.starts_with(mark) { let why: view str = note[mark.len()..note.len()]; return "not explored: $why" }
+    }
+    let n: u64 = 0
+    for f in findings { if f.stands() && f.hypothesis == h.name { n += 1 } }
+    if n > 0 { count_of(n, "finding") } else if r.state == .Completed { "explored, no findings" } else { "not explored: the review did not complete" }
+}
+
+/// The shortest end of each path that no other path shares.
+pub fn short_paths(paths: Vec<str>) -> Map<str, str> {
+    let distinct = Map.new<str, str>()
+    let shared = Map.new<str, u64>()
+    for path in paths {
+        if distinct.contains(path) { continue }
+        distinct.insert(path.clone(), "")
+        each_end(path) { end => shared.insert(end.to_owned(), (shared.lookup(end.to_owned()) ?? 0) + 1); false }
+    }
+    let out = Map.new<str, str>()
+    for path in paths {
+        if out.contains(path) { continue }
+        let short = path.clone()
+        each_end(path) { end =>
+            let mine = (shared.lookup(end.to_owned()) ?? 0) == 1
+            if mine { short = end.to_owned() }
+            mine
+        }
+        out.insert(path.clone(), move short)
+    }
+    out
+}
+
+/// Calls `each` with the last part of a path, then the last two, up to all of it, until it answers true.
+priv fn each_end(path: str, each: |view str| -> bool) {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' || i == 0 {
+            let end: view str = path[(if path.byte(i) == '/' { i + 1 } else { 0 })..path.len()]
+            if each(end) { return }
+        }
+    }
+}
+
+/// A prompt that hands findings to an agent, whole ones only, and how many did not fit.
+pub fn findings_prompt(findings: Vec<Finding>, keep: |Finding| -> bool, budget: u64) -> (str, u64) {
+    let out = "Forge Review found these issues in your changes. Fix each one, or say why it is not a problem:\n\n"
+    let empty = out.len()
+    let left: u64 = 0
+    for f in findings {
+        if !keep(f) { continue }
+        let one = "- [${f.severity.label()}] ${f.place()} — ${f.title}\n  ${f.body.replace("\n", "\n  ")}\n"
+        if !f.suggestion.is_empty() { one.push("  Suggestion:\n  ${f.suggestion.replace("\n", "\n  ")}\n") }
+        one.push("\n")
+        if out.len() + one.len() > budget { left += 1 } else { out.push(one) }
+    }
+    if out.len() == empty { ("", left) } else { (out, left) }
+}
+
+/// A finding as a comment for the author of a pull request, to paste where the person wants it.
+pub fn Finding.note(f: Finding) -> str {
+    let out = "${f.title}\n${f.place()}\n\n${f.body}"
+    if !f.suggestion.is_empty() { out.push("\n\nSuggested fix: ${f.suggestion}") }
+    out
+}
+
+pub fn no_prompt_reason(left: u64) -> str {
+    if left == 0 { "No finding is left to send: none was reported, or every one is dismissed." } else { "The findings are longer than one prompt can carry." }
+}
+
+pub fn left_out_words(left: u64) -> str { if left == 0 { "" } else { "${count_of(left, "finding")} left out to fit 8 KiB" } }
+
+priv fn kb_slug(heading: view str) -> str {
+    let out = ""
+    for c in std.text.lower(heading.trim()).chars() { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c > 127 { out.push_scalar(c) } else { out.push("-") } }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && out.byte(from) == '-' { from += 1 }
+    while to > from && out.byte(to - 1) == '-' { to -= 1 }
+    let cut: view str = out[from..to]
+    cut.to_owned()
+}
+
+/// What the knowledge base says at `file.md#section`, or nothing when it no longer does.
+pub fn kb_excerpt(files: Vec<KbFile>, reference: str) -> Option<str> {
+    let hash = (try reference.find("#")).ok() ?? reference.len()
+    let name: view str = reference[0..hash]
+    let section: view str = reference[std.num.min(hash + 1, reference.len())..reference.len()]
+    for f in files {
+        if f.file != name { continue }
+        if section.is_empty() { return .Some(f.content.clone()) }
+        let parts = f.content.split("\n## ")
+        for i in 1..parts.len() {
+            let end = (try parts[i].find("\n")).ok() ?? parts[i].len()
+            let heading: view str = parts[i][0..end]
+            if kb_slug(heading) != section { continue }
+            let body: view str = parts[i][end..parts[i].len()]
+            return .Some(body.trim())
+        }
+        return .None
+    }
+    .None
+}

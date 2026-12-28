@@ -1,0 +1,476 @@
+namespace forge
+
+pub struct Project {
+    pub id: Id
+    pub name: str
+    pub icon: str = ""
+    /// A picture inside the project, relative to its root. It is shown over `icon`.
+    pub icon_image: Option<str> = .None
+    pub root: str = ""
+    pub is_git: bool = false
+    pub group: Id = Id {}
+}
+
+pub struct ProjectGroup { pub id: Id, pub name: str }
+
+@derive(Copy, Eq, Show)
+pub enum IgnoreScope { Exact, Subtree }
+
+/// Worktrees Forge Node must not adopt: the one at `path`, or every one under it.
+@derive(Eq)
+pub struct IgnoreRule { pub project: Id, pub path: str, pub scope: IgnoreScope }
+
+pub struct Workspace {
+    pub id: Id
+    pub project: Id
+    pub main: bool = true
+    pub path: str = ""
+    pub branch: str = ""
+    pub name: str = ""
+    pub dirty: bool = false
+    /// Unmeasured is not clean: a view must not show it as such.
+    pub measured: bool = false
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub head: str = ""
+    /// Created by Forge Node, so removing it may delete it from disk.
+    pub managed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionKind { Shell, Agent, Editor, Task }
+
+@derive(Copy, Eq, Show)
+pub enum RunState { Starting, Running, Exited, Failed, Orphaned }
+
+@derive(Copy, Eq, Show)
+pub enum Activity { Unknown, Starting, Working, Waiting, Idle }
+
+@derive(Copy, Eq, Show)
+pub enum Readiness { Unprobed, Waiting, Probing, Ready, TimedOut, PortInUse(u64) }
+
+/// The project action a `Task` session runs, as it was when the run started.
+pub struct ActionRun {
+    pub action: Id
+    pub label: str = ""
+    pub port: u64 = 0
+    pub ready: Readiness = .Unprobed
+    /// The address a ready run printed.
+    pub url: str = ""
+    pub started: u64 = 0
+}
+
+pub struct Session {
+    pub id: Id
+    pub workspace: Id
+    pub kind: SessionKind = .Shell
+    pub terminal: Id = Id {}
+    pub provider: str = ""
+    /// Kept after the profile itself is deleted.
+    pub profile: Id = Id {}
+    pub user_title: str = ""
+    pub term_title: str = ""
+    pub path: str = ""
+    pub state: RunState = .Running
+    pub activity: Activity = .Unknown
+    pub since: u64 = 0
+    pub created: u64 = 0
+    pub last_activity: u64 = 0
+    pub command: str = ""
+    pub background: bool = false
+    pub run: Option<ActionRun> = .None
+    pub exit_code: Option<i64> = .None
+    /// What an editor session says of its buffer; none for every other kind.
+    pub editor: Option<EdState> = .None
+    pub exit_signal: Option<i64> = .None
+    /// Why it failed to start, when the daemon said.
+    pub failure: str = ""
+}
+
+pub struct Provider {
+    pub id: str
+    pub name: str
+    pub installed: bool = false
+    /// Why it cannot be launched; empty when it is installed.
+    pub missing: str = ""
+    pub version: str = ""
+    pub prompts: bool = false
+    /// Can answer a review as data, and can draft a commit message in one run.
+    pub reviews: bool = false
+    /// Its reviewer reads a pack from Forge's folder, which it asks to trust; one that prints its
+    /// answer reads none.
+    pub reads_packs: bool = false
+    pub drafts: bool = false
+    /// The program detection settled on, or the one it tried and turned down.
+    pub executable: Option<str> = .None
+    /// The names detection looks for, best first.
+    pub binaries: Vec<str> = []
+    /// What the daemon passes before a profile's own arguments.
+    pub args: Vec<str> = []
+    /// What a profile's own config directory does; none when the provider has no such thing.
+    pub config_help: Option<str> = .None
+}
+
+/// `ink` is the host's own colour for the label.
+pub struct PullLabel { pub name: str, pub ink: Option<ui.Color> = .None }
+
+pub struct PullRequest {
+    pub project: Id
+    pub host: str = ""
+    pub repository: str = ""
+    pub number: u64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub body_truncated: bool = false
+    pub url: str = ""
+    pub author: str = ""
+    pub base: str = ""
+    pub head: str = ""
+    pub draft: bool = false
+    pub decision: str = ""
+    pub labels: Vec<PullLabel> = []
+    pub assignees: Vec<str> = []
+    pub reviewers: Vec<str> = []
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub files: u64 = 0
+    pub comments: u64 = 0
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    pub mine: bool = false
+    pub assigned: bool = false
+    pub review_requested: bool = false
+}
+
+pub struct External {
+    pub id: str
+    pub provider: str = ""
+    pub title: str = ""
+    pub branch: str = ""
+    pub preview: str = ""
+    pub model: str = ""
+    pub messages: u64 = 0
+    pub subagents: u64 = 0
+    pub last: u64 = 0
+    pub project: Id = Id {}
+    pub workspace: Id = Id {}
+    pub profile: Id = Id {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffStatus { Added, Modified, Deleted, Conflicted }
+
+pub struct DiffFile {
+    pub path: str
+    pub status: DiffStatus = .Modified
+    pub additions: u64 = 0
+    pub deletions: u64 = 0
+    pub patch: str = ""
+    pub binary: bool = false
+    pub truncated: bool = false
+}
+
+pub struct FileEntry {
+    pub path: str
+    pub dir: bool = false
+    pub ignored: bool = false
+}
+
+pub fn Workspace.label(w: Workspace) -> str {
+    // The daemon names a worktree after its directory, which is the branch with its slashes flattened.
+    if w.name.len() > 0 && w.name != w.branch.replace("/", "-") { w.name.clone() } else if w.branch.len() > 0 { w.branch.clone() } else { base_name(w.path) }
+}
+
+priv fn Session.is_agent(s: Session) -> bool { s.kind == .Agent || s.provider.len() > 0 }
+
+/// What a session is, for a row with no title: an editor's file, an agent's provider, or a shell.
+priv fn Session.kind_name(s: Session) -> str {
+    if s.kind == .Editor { return if s.path.len() > 0 { base_name(s.path) } else { "Editor" } }
+    if s.is_agent() { return if s.provider.len() > 0 { s.provider.clone() } else { "Agent" } }
+    "Shell"
+}
+
+/// A blank title is unset, so it never names a row.
+pub fn Session.label(s: Session) -> str {
+    let user = !s.user_title.trim().is_empty()
+    let titled = !s.term_title.trim().is_empty()
+    if s.kind == .Task {
+        if user { return s.user_title.clone() }
+        // A dev server retitles its terminal as it likes; the action names the session.
+        if s.run is .Some(run) && run.label.len() > 0 { return run.label.clone() }
+        return if titled { s.term_title.clone() } else { "Task" }
+    }
+    if user { return s.user_title.clone() }
+    if titled && !s.is_agent() && prompt_path(s.term_title) is .Some(path) { return "${s.kind_name()} $path" }
+    if titled { s.term_title.clone() } else { s.kind_name() }
+}
+
+/// The directory of a shell prompt's `user@host:path` title, home-relative. `user@host` is the same
+/// on every row of one machine, so it is dropped.
+pub fn prompt_path(title: str) -> Option<str> {
+    let t = title.trim()
+    let .Some(colon) = (try t.find(":")).ok() else { return .None }
+    let who: view str = t[0..colon]
+    let .Some(at) = (try who.find("@")).ok() else { return .None }
+    let user: view str = who[0..at]
+    let host: view str = who[at + 1..who.len()]
+    let rest: view str = t[colon + 1..t.len()]
+    let path = rest.trim_start()
+    if !is_name(user) || !is_name(host) || path.is_empty() { return .None }
+    for home in ["/Users/", "/home/"] {
+        if !path.starts_with(home) { continue }
+        let after: view str = path[home.len()..path.len()]
+        let tail: view str = match (try after.find("/")).ok() { .Some(cut) => after[cut..after.len()], .None => "" }
+        return .Some("~$tail")
+    }
+    .Some(path)
+}
+
+/// A user or host name: letters, digits, `_`, `.` and `-`.
+priv fn is_name(part: str) -> bool {
+    if part.is_empty() { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b > 127
+        if !ok { return false }
+    }
+    true
+}
+
+/// How a session that is not running ended, or its state, in plain words.
+pub fn Session.state_label(s: Session) -> str {
+    match s.state {
+        .Starting => "starting"
+        .Running => "running"
+        .Orphaned => "orphaned"
+        .Failed => if s.failure.is_empty() { "failed" } else { s.failure.clone() }
+        .Exited => match s.exit_code {
+            .Some(0) => "finished"
+            .Some(code) => "exited $code"
+            .None => if s.exit_signal is .Some(signal) { "signal $signal" } else { "exited" }
+        }
+    }
+}
+
+pub fn Session.live(s: Session) -> bool { s.state == .Running || s.state == .Starting }
+
+pub fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    let cut: view str = path[at..end]
+    cut.to_owned()
+}
+
+pub fn decode_project(d: msgpack.Doc, n: msgpack.Node) -> Project {
+    Project {
+        id: get_id(d, n, "id")
+        name: get_str(d, n, "name")
+        icon: get_str(d, n, "icon")
+        icon_image: get_opt_str(d, n, "icon_image")
+        root: get_str(d, n, "root_path")
+        is_git: get_str(d, n, "git_root").len() > 0
+        group: get_id(d, n, "project_group_id")
+    }
+}
+
+pub fn decode_ignore(d: msgpack.Doc, n: msgpack.Node) -> IgnoreRule {
+    IgnoreRule { project: get_id(d, n, "project_id"), path: get_str(d, n, "path"), scope: if get_variant(d, n, "scope") == "subtree" { .Subtree } else { .Exact } }
+}
+
+pub fn decode_workspace(d: msgpack.Doc, n: msgpack.Node) -> Workspace {
+    let w = Workspace {
+        id: get_id(d, n, "id")
+        project: get_id(d, n, "project_id")
+        main: get_str(d, n, "kind") == "Main"
+        path: get_str(d, n, "path")
+        branch: get_str(d, n, "branch")
+        name: get_str(d, n, "display_name")
+        managed: get_bool(d, n, "managed_by_app")
+    }
+    if d.get(n, "status") is .Some(st) {
+        w.dirty = get_bool(d, st, "dirty")
+        w.head = get_str(d, st, "head")
+        w.ahead = get_u64(d, st, "ahead")
+        w.behind = get_u64(d, st, "behind")
+        w.measured = get_str(d, st, "measured_at").len() > 0
+    }
+    w
+}
+
+priv fn session_kind(name: str) -> SessionKind {
+    match name {
+        "Agent" => .Agent
+        "Editor" => .Editor
+        "Task" => .Task
+        _ => .Shell
+    }
+}
+
+priv fn run_state(name: str) -> RunState {
+    match name {
+        "Starting" => .Starting
+        "Running" => .Running
+        "Failed" => .Failed
+        "Orphaned" => .Orphaned
+        _ => .Exited
+    }
+}
+
+priv fn activity_state(name: str) -> Activity {
+    match name {
+        "starting" => .Starting
+        "working" => .Working
+        "waiting" => .Waiting
+        "idle" => .Idle
+        _ => .Unknown
+    }
+}
+
+pub fn decode_session(d: msgpack.Doc, n: msgpack.Node) -> Session {
+    let s = Session {
+        id: get_id(d, n, "id")
+        workspace: get_id(d, n, "workspace_id")
+        kind: session_kind(get_variant(d, n, "kind"))
+        terminal: get_id(d, n, "terminal_id")
+        provider: get_str(d, n, "agent_provider_id")
+        profile: get_id(d, n, "agent_profile_id")
+        state: run_state(get_variant(d, n, "state"))
+        created: get_time(d, n, "created_at")
+        last_activity: get_time(d, n, "last_activity_at")
+        command: get_str(d, n, "launch_command")
+        background: get_bool(d, n, "background")
+    }
+    if d.get(n, "title") is .Some(t) {
+        s.user_title = get_str(d, t, "user")
+        s.term_title = get_str(d, t, "terminal")
+    }
+    if d.get(n, "activity") is .Some(a) {
+        s.activity = activity_state(get_str(d, a, "state"))
+        s.since = get_time(d, a, "since")
+    }
+    if d.get(n, "editor") is .Some(e) {
+        s.path = get_str(d, e, "path")
+        s.editor = decode_ed_state(d, e)
+    }
+    if d.get(n, "action") is .Some(a) && d.kind(a) == .Map { s.run = .Some(decode_run_of(d, a)) }
+    if d.get(n, "state") is .Some(st) && d.kind(st) == .Map {
+        if d.get(st, "Exited") is .Some(end) {
+            if d.get(end, "code") is .Some(code) { s.exit_code = d.as_int64(code) }
+            if d.get(end, "signal") is .Some(signal) { s.exit_signal = d.as_int64(signal) }
+        }
+        if d.get(st, "Failed") is .Some(failed) { s.failure = get_str(d, failed, "reason") }
+    }
+    s
+}
+
+priv fn readiness(d: msgpack.Doc, n: msgpack.Node) -> Readiness {
+    match get_str(d, n, "state") {
+        "waiting" => .Waiting
+        "probing" => .Probing
+        "ready" => .Ready
+        "timed_out" => .TimedOut
+        "port_in_use" => .PortInUse(get_u64(d, n, "port"))
+        _ => .Unprobed
+    }
+}
+
+priv fn decode_run_of(d: msgpack.Doc, n: msgpack.Node) -> ActionRun {
+    let run = ActionRun {
+        action: get_id(d, n, "action_id"), label: get_str(d, n, "label")
+        port: get_u64(d, n, "port"), started: get_time(d, n, "started_at")
+    }
+    if d.get(n, "readiness") is .Some(r) {
+        run.ready = readiness(d, r)
+        run.url = get_str(d, r, "url")
+    }
+    run
+}
+
+/// `RRGGBB` as GitHub writes a label's colour.
+pub fn hex_ink(text: str) -> Option<ui.Color> {
+    if text.len() != 6 { return .None }
+    match (try std.num.parse_u64_radix(text, 16)).ok() {
+        .Some(v) => .Some(rgb(v.to_u32()))
+        .None => .None
+    }
+}
+
+pub fn decode_pull(d: msgpack.Doc, n: msgpack.Node) -> PullRequest {
+    let pr = PullRequest {
+        project: get_id(d, n, "project_id")
+        host: get_str(d, n, "host")
+        repository: get_str(d, n, "repository")
+        number: get_u64(d, n, "number")
+        title: get_str(d, n, "title")
+        body: get_str(d, n, "body")
+        body_truncated: get_bool(d, n, "body_truncated")
+        url: get_str(d, n, "url")
+        author: get_str(d, n, "author")
+        base: get_str(d, n, "base_ref")
+        head: get_str(d, n, "head_ref")
+        draft: get_bool(d, n, "is_draft")
+        decision: get_str(d, n, "review_decision")
+        additions: get_u64(d, n, "additions")
+        deletions: get_u64(d, n, "deletions")
+        files: get_u64(d, n, "changed_files")
+        comments: get_u64(d, n, "comment_count")
+        created: get_time(d, n, "created_at")
+        updated: get_time(d, n, "updated_at")
+        assignees: get_strs(d, n, "assignees")
+        reviewers: get_strs(d, n, "review_requests")
+    }
+    if d.get(n, "labels") is .Some(ls) {
+        let it = d.array_iter(ls)
+        while it.next() is .Some(l) { pr.labels.push(PullLabel { name: get_str(d, l, "name"), ink: hex_ink(get_str(d, l, "color")) }) }
+    }
+    if d.get(n, "relations") is .Some(r) {
+        pr.mine = get_bool(d, r, "authored")
+        pr.assigned = get_bool(d, r, "assigned")
+        pr.review_requested = get_bool(d, r, "review_requested")
+    }
+    pr
+}
+
+pub fn decode_external(d: msgpack.Doc, n: msgpack.Node) -> External {
+    External {
+        id: get_str(d, n, "session_id")
+        provider: get_str(d, n, "provider")
+        title: get_str(d, n, "title")
+        branch: get_str(d, n, "branch")
+        preview: get_str(d, n, "preview")
+        model: get_str(d, n, "model")
+        messages: get_u64(d, n, "message_count")
+        subagents: get_u64(d, n, "subagent_count")
+        last: get_time(d, n, "last_activity")
+        project: get_id(d, n, "project_id")
+        workspace: get_id(d, n, "workspace_id")
+        profile: get_id(d, n, "profile_id")
+    }
+}
+
+pub fn decode_diff_file(d: msgpack.Doc, n: msgpack.Node) -> DiffFile {
+    DiffFile {
+        path: get_str(d, n, "path")
+        status: match get_str(d, n, "status") {
+            "Added" => .Added
+            "Deleted" => .Deleted
+            "Conflicted" => .Conflicted
+            _ => .Modified
+        }
+        additions: get_u64(d, n, "additions")
+        deletions: get_u64(d, n, "deletions")
+        patch: get_str(d, n, "patch")
+        binary: get_bool(d, n, "binary")
+        truncated: get_bool(d, n, "truncated")
+    }
+}
+
+pub fn decode_entry(d: msgpack.Doc, n: msgpack.Node) -> FileEntry {
+    FileEntry {
+        path: get_str(d, n, "path")
+        dir: get_str(d, n, "kind") == "Directory"
+        ignored: get_bool(d, n, "ignored")
+    }
+}
