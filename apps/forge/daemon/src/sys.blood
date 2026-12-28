@@ -1,0 +1,43 @@
+/// The few POSIX calls `std` does not wrap: process-group signals, ownership and modes.
+namespace daemon
+
+pub shareable extern service Posix {
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn getpid() -> i32 = "getpid";
+    fn getuid() -> u32 = "getuid";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod";
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate";
+}
+
+pub const SIGHUP: i32 = 1
+pub const SIGINT: i32 = 2
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+
+/// A non-positive group would address the daemon's own process group, so it is refused.
+pub fn signal_group(pgid: i32, sig: i32) needs { Posix } {
+    if pgid <= 0 { return }
+    let _ = Posix.kill(0 - pgid, sig)
+}
+
+pub fn group_alive(pgid: i32) -> bool needs { Posix } {
+    pgid > 0 && Posix.kill(0 - pgid, 0) == 0
+}
+
+pub fn pid_alive(pid: i32) -> bool needs { Posix } {
+    pid > 0 && Posix.kill(pid, 0) == 0
+}
+
+pub fn chmod_path(path: str, mode: u32) -> bool needs { Posix } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        Posix.chmod(c, mode) == 0
+    }
+}
+
+/// Blocks for `ns` on a flag nobody raises: for the few waits with nothing to wake them.
+pub fn nap(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}

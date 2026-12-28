@@ -1,0 +1,145 @@
+/// Where the daemon's socket, singleton lock and Forge home live, read once from the environment.
+namespace daemon
+
+pub const SOCKET_NAME: str = "daemon.sock"
+
+/// What path resolution reads from the process environment, captured once so every caller sees
+/// the same answer.
+@derive(Eq, Show)
+pub struct EnvPaths {
+    pub forge_socket: Option<str> = .None
+    pub tmpdir: Option<str> = .None
+    pub xdg_runtime_dir: Option<str> = .None
+    pub home: Option<str> = .None
+    pub uid: u32 = 0
+}
+
+pub fn EnvPaths.read() -> EnvPaths needs { std.sys.Env, Posix } {
+    EnvPaths {
+        forge_socket: non_empty(std.sys.Env.var("FORGE_SOCKET"))
+        tmpdir: non_empty(std.sys.Env.var("TMPDIR"))
+        xdg_runtime_dir: non_empty(std.sys.Env.var("XDG_RUNTIME_DIR"))
+        home: non_empty(std.sys.Env.var("HOME"))
+        uid: Posix.getuid()
+    }
+}
+
+pub fn non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.is_empty() { .None } else { .Some(text.clone()) }
+        .None => .None
+    }
+}
+
+pub fn EnvPaths.socket(e: EnvPaths) -> str fails { proto.SocketPathTooLong } {
+    proto.resolve_socket(proto.SocketQuery {
+        forge_socket: e.forge_socket.clone()
+        tmpdir: e.tmpdir.clone()
+        xdg_runtime_dir: e.xdg_runtime_dir.clone()
+        uid: e.uid
+    }, std.os.target())?
+}
+
+/// The socket the daemon would use with no `FORGE_SOCKET`; its lock keeps the historical name.
+pub fn EnvPaths.default_socket(e: EnvPaths) -> str fails { proto.SocketPathTooLong } {
+    EnvPaths { forge_socket: .None, ..e.clone() }.socket()?
+}
+
+/// The singleton follows the socket namespace, so an overridden socket has a lock of its own.
+pub fn EnvPaths.lock(e: EnvPaths) -> str fails { proto.SocketPathTooLong } {
+    let socket = e.socket()?
+    let default = e.default_socket()?
+    lock_for(socket, default)
+}
+
+pub fn lock_for(socket: str, default: str) -> str {
+    if socket == default && socket.ends_with(".sock") {
+        let stem: view str = socket[..socket.len() - 5]
+        return "$stem.lock"
+    }
+    "$socket.lock"
+}
+
+/// `~/Library/Application Support/Forge` (or the XDG directories) while it still holds a database.
+pub fn legacy_dirs(home: Option<str>) -> Option<proto.LegacyDirs> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(h) = home else { return .None }
+    let dirs: proto.LegacyDirs = if std.os.target() is .MacOs {
+        let dir = std.path.join(h, "Library/Application Support/Forge")
+        proto.LegacyDirs { data: dir.clone(), config: dir }
+    } else {
+        let data_base = non_empty(std.sys.Env.var("XDG_DATA_HOME")) ?? std.path.join(h, ".local/share")
+        let config_base = non_empty(std.sys.Env.var("XDG_CONFIG_HOME")) ?? std.path.join(h, ".config")
+        proto.LegacyDirs { data: std.path.join(data_base, "forge"), config: std.path.join(config_base, "forge") }
+    }
+    if is_file(std.path.join(dirs.data, "app.db")) { .Some(dirs) } else { .None }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+pub fn path_inputs(e: EnvPaths) -> proto.PathInputs needs { std.sys.Env, std.sys.Fs } {
+    let home_db = match e.home {
+        .Some(h) => is_file(std.path.join(h, ".forge-node/app.db"))
+        .None => false
+    }
+    proto.PathInputs {
+        home: e.home.clone()
+        forge_home: non_empty(std.sys.Env.var("FORGE_HOME"))
+        data_dir: non_empty(std.sys.Env.var("FORGE_DATA_DIR"))
+        config_dir: non_empty(std.sys.Env.var("FORGE_CONFIG_DIR"))
+        legacy: legacy_dirs(e.home.clone())
+        home_db_exists: home_db
+    }
+}
+
+/// Creates `dir` private, or tightens an existing one back to `0700`; anything that is not a
+/// directory there is refused, since a link would redirect the socket somewhere unchecked.
+pub fn ensure_private_dir(dir: str) -> Option<str> needs { std.sys.Fs, Posix } {
+    let st = try { std.sys.Fs.lstat(dir)? } catch { std.sys.IoError { .. } => {
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => return .Some("create $dir: ${kind.message()}") }
+        let _ = chmod_path(dir, 448)
+        return .None
+    } }
+    if !(st.kind is .Dir) { return .Some("refusing to use $dir: exists but is not a directory") }
+    if (st.mode.to_u32() & 63) != 0 { let _ = chmod_path(dir, 448) }
+    .None
+}
+
+/// The home stays private; a symlinked home is checked where it points.
+pub fn ensure_private_home(home: str) -> Option<str> needs { std.sys.Fs, Posix } {
+    let st = try { std.sys.Fs.lstat(home)? } catch { std.sys.IoError { .. } => return ensure_private_dir(home) }
+    if st.kind is .Symlink {
+        let target = std.sys.Fs.resolve(home) catch { std.sys.IoError { kind, .. } => return .Some("resolve $home: ${kind.message()}") }
+        return ensure_private_dir(target)
+    }
+    ensure_private_dir(home)
+}
+
+priv const RISKY_FOLDERS: [str; 5] = ["Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage"]
+
+/// A macOS-protected or synced folder that may block SQLite or corrupt its WAL.
+pub fn risky_location(path: str, home: str) -> Option<str> {
+    for folder in RISKY_FOLDERS {
+        let root = std.path.join(home, folder)
+        if path == root || path.starts_with("$root/") { return .Some(folder.clone()) }
+    }
+    .None
+}
+
+/// `path` under `home` as `~/...`.
+pub fn shorten(path: str, home: Option<str>) -> str {
+    let .Some(h) = home else { return path.clone() }
+    if path == h { return "~" }
+    if path.starts_with("$h/") {
+        let rest: view str = path[h.len() + 1..]
+        return "~/$rest"
+    }
+    path.clone()
+}

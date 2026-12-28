@@ -1,0 +1,448 @@
+/// Project groups, projects and their workspaces. Git runs on a worker (`inspect_project`,
+/// `RefreshProject`, `WorkspaceStatus`); the reactor only writes the rows and broadcasts.
+namespace daemon
+
+pub const MAX_GROUP_NAME_BYTES: u64 = 120
+
+/// What a worker learned about a directory before it becomes a project.
+@derive(Eq, Show)
+pub struct Inspected {
+    pub root: str
+    pub git_root: Option<str>
+    pub branch: Option<str>
+    /// Existing worktrees to adopt as workspaces: path and branch.
+    pub worktrees: Vec<(str, Option<str>)>
+}
+
+/// The canonical root, its repository and its live worktrees. Runs on a worker.
+pub fn inspect_project(path: str, ignore: [str]) -> Result<Inspected, proto.ProtocolError> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let root = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => return .Err(proto.ProtocolError.new(.IoError, "canonicalize $path: ${kind.message()}")) }
+    let git_root: Option<str> = match (try git.discover_root(root)) { .Ok(r) => .Some(r), .Err(_) => .None }
+    let branch: Option<str> = .None
+    let worktrees: Vec<(str, Option<str>)> = []
+    if git_root is .Some(gr) {
+        branch = (try git.current_branch(gr)).ok() ?? .None
+        let listed: Vec<git.WorktreeEntry> = (try git.list_worktrees(gr)).ok() ?? []
+        for e in listed {
+            if e.bare { continue }
+            let p = std.sys.Fs.resolve(e.path) ?? e.path.clone()
+            if p == root || e.is_stale() { continue }
+            if ignored_by(p, gr, ignore) { continue }
+            worktrees.push((p, e.branch.clone()))
+        }
+    }
+    .Ok(Inspected { root, git_root, branch, worktrees })
+}
+
+/// `[worktrees] ignore`: a relative entry is under the project's git root, an absolute one is used
+/// as written, and an entry covers its whole subtree.
+pub fn ignored_by(path: str, git_root: str, ignore: [str]) -> bool {
+    for raw in ignore {
+        let entry = raw.trim()
+        if entry.is_empty() { continue }
+        let base = if entry.starts_with("/") { entry.clone() } else { std.path.join(git_root, entry) }
+        if path == base || path.starts_with("$base/") { return true }
+    }
+    false
+}
+
+pub fn validate_group_name(name: str) -> Result<str, proto.ProtocolError> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return .Err(proto.ProtocolError.invalid_request("a project group needs a name")) }
+    if trimmed.len() > MAX_GROUP_NAME_BYTES { return .Err(proto.ProtocolError.invalid_request("a project group name is at most $MAX_GROUP_NAME_BYTES bytes")) }
+    for c in trimmed.chars() {
+        if c < 32 || c == 127 { return .Err(proto.ProtocolError.invalid_request("a project group name cannot contain control characters")) }
+    }
+    .Ok(trimmed)
+}
+
+pub fn Core.create_project_group(mut core: Core, name: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let name = match validate_group_name(name) { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let group = proto.ProjectGroup { id: new_id(), name, created_at: proto.Timestamp.now() }
+    if (try core.db.upsert_project_group(group)) is .Err(e) { return .Err(db_err(e)) }
+    core.project_groups.insert(group.id, group.clone())
+    core.broadcast(proto.DaemonEvent.ProjectGroupCreated(group))
+    .Ok(.Ack)
+}
+
+pub fn Core.rename_project_group(mut core: Core, id: proto.Id, name: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let name = match validate_group_name(name) { .Ok(n) => n, .Err(e) => return .Err(e) }
+    let .Some(group) = core.project_groups.get_cloned(id) else { return .Err(proto.ProtocolError.not_found("project group")) }
+    let group = group
+    group.name = name
+    if (try core.db.upsert_project_group(group)) is .Err(e) { return .Err(db_err(e)) }
+    core.project_groups.insert(id, group.clone())
+    core.broadcast(proto.DaemonEvent.ProjectGroupUpdated(group))
+    .Ok(.Ack)
+}
+
+/// Only the grouping goes; its projects move to General untouched.
+pub fn Core.remove_project_group(mut core: Core, id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !core.project_groups.contains(id) { return .Err(proto.ProtocolError.not_found("project group")) }
+    let removed = match (try core.db.delete_project_group(id.text())) { .Ok(r) => r, .Err(e) => return .Err(db_err(e)) }
+    if !removed { return .Err(proto.ProtocolError.not_found("project group")) }
+    let _ = core.project_groups.remove(id)
+    let moved: Vec<proto.Id> = []
+    for p in core.projects.values_view() { if p.project_group_id == .Some(id) { moved.push(p.id) } }
+    for pid in moved {
+        let _ = core.projects.modify(pid) { p => p.project_group_id = .None }
+        if core.projects.get_cloned(pid) is .Some(p) { core.broadcast(proto.DaemonEvent.ProjectUpdated(p)) }
+    }
+    core.broadcast(proto.DaemonEvent.ProjectGroupRemoved { project_group_id: id })
+    .Ok(.Ack)
+}
+
+pub fn Core.move_project(mut core: Core, project_id: proto.Id, group: Option<proto.Id>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if group is .Some(g) { if !core.project_groups.contains(g) { return .Err(proto.ProtocolError.not_found("project group")) } }
+    let .Some(p) = core.projects.get_cloned(project_id) else { return .Err(proto.ProtocolError.not_found("project")) }
+    if p.project_group_id == group { return .Ok(.Ack) }
+    let p = p
+    p.project_group_id = group
+    core.save_project(move p)
+}
+
+priv fn Core.save_project(mut core: Core, move p: proto.Project) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if (try core.db.upsert_project(p)) is .Err(e) { return .Err(db_err(e)) }
+    core.projects.insert(p.id, p.clone())
+    core.broadcast(proto.DaemonEvent.ProjectUpdated(p))
+    .Ok(.Ack)
+}
+
+pub fn Core.rename_project(mut core: Core, project_id: proto.Id, name: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Some(p) = core.projects.get_cloned(project_id) else { return .Err(proto.ProtocolError.not_found("project")) }
+    let p = p
+    p.name = name.clone()
+    core.save_project(move p)
+}
+
+/// `None` or blank clears to the initials; a mark that is not one drawable glyph is refused.
+pub fn Core.set_project_icon(mut core: Core, project_id: proto.Id, icon: Option<str>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let normalized: Option<str> = match icon {
+        .Some(raw) => match (try proto.Project.normalize_icon(raw)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(proto.ProtocolError.invalid_request(e.message()))
+        }
+        .None => .None
+    }
+    let .Some(p) = core.projects.get_cloned(project_id) else { return .Err(proto.ProtocolError.not_found("project")) }
+    let p = p
+    p.icon = normalized
+    core.save_project(move p)
+}
+
+/// An image file inside the checkout, by extension and size, before it is stored.
+pub fn Core.set_project_icon_image(mut core: Core, project_id: proto.Id, path: Option<str>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let normalized: Option<str> = match path {
+        .Some(raw) => match (try proto.Project.normalize_icon_image(raw)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(proto.ProtocolError.invalid_request(e.message()))
+        }
+        .None => .None
+    }
+    let .Some(p) = core.projects.get_cloned(project_id) else { return .Err(proto.ProtocolError.not_found("project")) }
+    if normalized is .Some(relative) {
+        if (try files.check_image(p.root_path, relative)) is .Err(e) { return .Err(proto.ProtocolError.invalid_request(fs_error_text(e))) }
+    }
+    let p = p
+    p.icon_image = normalized
+    core.save_project(move p)
+}
+
+pub fn Core.list_workspaces(core: Core, project_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> {
+    let list: Vec<proto.Workspace> = []
+    for w in core.workspaces.values_view() { if w.project_id == project_id { list.push(w.clone()) } }
+    .Ok(.Workspaces(list))
+}
+
+/// `AddProject`: a worker canonicalizes and inspects the directory; the rows are written when it
+/// answers.
+pub fn Core.add_project(mut core: Core, reply: Reply, path: str, group: Option<proto.Id>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if group is .Some(g) { if !core.project_groups.contains(g) { return .Now(.Err(proto.ProtocolError.not_found("project group"))) } }
+    if !core.jobs.submit(Job.InspectProject { reply, path: path.clone(), group, ignore: core.config.worktrees_ignore.clone() }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+pub fn Core.on_project_inspected(mut core: Core, reply: Reply, move inspected: Result<Inspected, proto.ProtocolError>, group: Option<proto.Id>) needs { std.sys.Host, std.os.Libc } {
+    let answer = core.apply_project(move inspected, group)
+    core.respond(reply, answer, true)
+}
+
+priv fn Core.apply_project(mut core: Core, move inspected: Result<Inspected, proto.ProtocolError>, group: Option<proto.Id>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let found = match move inspected { .Ok(i) => i, .Err(e) => return .Err(e) }
+    if group is .Some(g) { if !core.project_groups.contains(g) { return .Err(proto.ProtocolError.not_found("project group")) } }
+    let root = found.root.clone()
+    for p in core.projects.values_view() {
+        if p.root_path == root { return .Err(proto.ProtocolError.conflict("project already added: $root")) }
+    }
+    let warnings: Vec<str> = []
+    for p in core.projects.values_view() {
+        if root.starts_with("${p.root_path}/") || p.root_path.starts_with("$root/") {
+            warnings.push("project $root is nested with the already registered \"${p.name}\" (${p.root_path})")
+        }
+    }
+    if core.home is .Some(h) {
+        if root != h && !root.starts_with("$h/") { warnings.push("project $root is outside $h") }
+    }
+    let now = proto.Timestamp.now()
+    let name = last_segment(root) ?? root.clone()
+    let project = proto.Project {
+        id: new_id()
+        project_group_id: group
+        name
+        root_path: root.clone()
+        git_root: found.git_root.clone()
+        created_at: now.clone()
+        last_opened_at: now.clone()
+    }
+    if (try core.db.upsert_project(project)) is .Err(e) { return .Err(db_err(e)) }
+    core.projects.insert(project.id, project.clone())
+    let created: Vec<proto.Workspace> = []
+    created.push(proto.Workspace {
+        id: new_id()
+        project_id: project.id
+        kind: .Main
+        path: root.clone()
+        branch: found.branch.clone()
+        managed_by_app: false
+        created_at: now.clone()
+    })
+    if found.git_root.is_some() {
+        for wt in found.worktrees {
+            created.push(proto.Workspace {
+                id: new_id()
+                project_id: project.id
+                kind: .GitWorktree
+                path: wt.0.clone()
+                branch: wt.1.clone()
+                display_name: inferred_display_name(wt.0, wt.1)
+                managed_by_app: false
+                created_at: now.clone()
+            })
+        }
+    }
+    for w in created {
+        if (try core.db.upsert_workspace(w)) is .Err(e) { return .Err(db_err(e)) }
+        core.workspaces.insert(w.id, w.clone())
+    }
+    core.broadcast(proto.DaemonEvent.ProjectAdded(project))
+    for w in move created { core.broadcast(proto.DaemonEvent.WorkspaceCreated(w)) }
+    for m in move warnings { core.notice(.Warning, m) }
+    .Ok(.Ack)
+}
+
+/// A detached worktree has no branch to show, so the directory name stands in.
+pub fn inferred_display_name(path: str, branch: Option<str>) -> Option<str> {
+    if branch.is_some() { return .None }
+    last_segment(path)
+}
+
+/// Re-detects the git root and re-reads every workspace's status, on a worker.
+pub fn Core.refresh_project(mut core: Core, reply: Reply, project_id: proto.Id) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let root = p.root_path.clone()
+    let workspaces: Vec<(proto.Id, str)> = []
+    for w in core.workspaces.values_view() { if w.project_id == project_id { workspaces.push((w.id, w.path.clone())) } }
+    if !core.jobs.submit(Job.RefreshProject { reply, project_id, root, workspaces }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+pub fn Core.on_project_refreshed(mut core: Core, reply: Reply, project_id: proto.Id, git_root: Option<str>, move statuses: Vec<(proto.Id, git.RepoStatus)>) needs { std.sys.Host, std.os.Libc } {
+    let .Some(p) = core.projects.get_cloned(project_id) else {
+        core.respond(reply, .Err(proto.ProtocolError.not_found("project")), true)
+        return
+    }
+    let p = p
+    p.git_root = git_root.clone()
+    if (try core.db.upsert_project(p)) is .Err(e) {
+        core.respond(reply, .Err(db_err(e)), true)
+        return
+    }
+    core.projects.insert(project_id, p.clone())
+    core.broadcast(proto.DaemonEvent.ProjectUpdated(p))
+    for pair in statuses { core.apply_status(pair.0, pair.1) }
+    core.respond(reply, .Ok(.Ack), true)
+}
+
+/// `branch` is a column; the rest of `WorkspaceStatus` is runtime-only.
+pub fn Core.apply_status(mut core: Core, workspace_id: proto.Id, status: git.RepoStatus) needs { std.sys.Host, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_cloned(workspace_id) else { return }
+    let w = w
+    w.branch = status.branch.clone()
+    w.status = proto.WorkspaceStatus { dirty: status.dirty, head: status.head.clone(), ahead: status.ahead, behind: status.behind, measured_at: .Some(proto.Timestamp.now()) }
+    if (try core.db.upsert_workspace(w)) is .Err(_) {
+        core.log.warn("could not persist a workspace's branch")
+        return
+    }
+    core.workspaces.insert(workspace_id, w.clone())
+    core.broadcast(proto.DaemonEvent.WorkspaceUpdated(w))
+}
+
+/// At most one `git status` per workspace every two seconds (ADR-008); a throttled ask is
+/// acknowledged without a read.
+pub fn Core.refresh_workspace_status(mut core: Core, reply: Reply, workspace_id: proto.Id) -> Answer needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let path = w.path.clone()
+    let now = std.sys.Clock.now()
+    if core.status_checks.get_view(workspace_id) is .Some(last) {
+        if now < last + GIT_STATUS_THROTTLE_NS { return .Now(.Ok(.Ack)) }
+    }
+    core.status_checks.insert(workspace_id, now)
+    if !core.jobs.submit(Job.WorkspaceStatus { reply: .Some(reply), workspace_id, path }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+pub fn Core.on_status_read(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus>) needs { std.sys.Host, std.os.Libc } {
+    if status is .Some(s) { core.apply_status(workspace_id, s) }
+    if reply is .Some(r) {
+        let answer: Result<proto.Response, proto.ProtocolError> = if status.is_some() || core.workspaces.contains(workspace_id) { .Ok(.Ack) } else { .Err(proto.ProtocolError.not_found("workspace")) }
+        core.respond(r, answer, true)
+    }
+}
+
+/// Sessions are stopped (per policy) on a worker before any row goes, so no child outlives the
+/// rows that name it.
+pub fn Core.remove_project(mut core: Core, reply: Reply, project_id: proto.Id, policy: proto.RemoveProjectPolicy) -> Answer needs { std.sys.Host, pty.PtySys, std.os.Libc } {
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let git_root = p.git_root.clone()
+    let ws_ids: Vec<proto.Id> = []
+    let managed: Vec<str> = []
+    for w in core.workspaces.values_view() {
+        if w.project_id == project_id {
+            ws_ids.push(w.id)
+            if w.managed_by_app { managed.push(w.path.clone()) }
+        }
+    }
+    for id in ws_ids {
+        if core.removing.contains(id) { return .Now(.Err(proto.ProtocolError.conflict("a workspace in this project is already being removed"))) }
+    }
+    let session_ids: Vec<proto.Id> = []
+    let running = false
+    for s in core.sessions.values_view() {
+        if ws_ids.contains(s.workspace_id) {
+            session_ids.push(s.id)
+            if s.state.is_active() { running = true }
+        }
+    }
+    if policy is .KeepEverything {
+        if running { return .Now(.Err(proto.ProtocolError.precondition_failed("project has running sessions; kill them or choose another policy"))) }
+        return .Now(core.drop_project(project_id))
+    }
+    for id in ws_ids { let _ = core.removing.insert(id) }
+    let groups = core.kill_targets(.Some(session_ids))
+    let removing_worktrees = policy is .KillSessionsRemoveManagedWorktrees
+    let then = AfterKill.RemoveProject { project_id, git_root: if removing_worktrees { git_root } else { .None }, managed: if removing_worktrees { managed } else { [] } }
+    if !core.jobs.submit(Job.KillGroups { reply, groups, grace_ns: core.config.kill_grace_ms * 1_000_000, then }) {
+        for id in ws_ids { let _ = core.removing.remove(id) }
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+pub fn Core.on_killed(mut core: Core, reply: Reply, then: AfterKill, failed: u64) needs { std.sys.Host, std.os.Libc } {
+    match then {
+        .RemoveProject { project_id, .. } => {
+            let answer = core.drop_project(project_id)
+            core.respond(reply, answer, true)
+        }
+        .FactoryReset { .. } => {
+            let answer = core.finish_reset(failed)
+            core.respond(reply, answer, true)
+        }
+    }
+}
+
+/// Every session is stopped and every managed worktree removed on a worker first; then the
+/// metadata goes in one transaction and every client is told to bootstrap again. Repository
+/// files, branches, `config.toml` and the logs stay.
+pub fn Core.factory_reset(mut core: Core, reply: Reply) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.resetting { return .Now(.Err(proto.ProtocolError.conflict("factory reset is already in progress"))) }
+    let worktrees: Vec<(str, Option<str>)> = []
+    for w in core.workspaces.values_view() {
+        if w.managed_by_app {
+            let root: Option<str> = match core.projects.get_view(w.project_id) { .Some(p) => p.git_root.clone(), .None => .None }
+            worktrees.push((w.path.clone(), root))
+        }
+    }
+    let groups = core.kill_targets(.None)
+    if !core.jobs.submit(Job.KillGroups { reply, groups, grace_ns: core.config.kill_grace_ms * 1_000_000, then: .FactoryReset { worktrees } }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    core.resetting = true
+    .Later
+}
+
+priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    core.resetting = false
+    if (try core.db.reset()) is .Err(e) { return .Err(db_err(e)) }
+    core.project_groups.clear()
+    core.projects.clear()
+    core.workspaces.clear()
+    core.sessions.clear()
+    core.removing.clear()
+    core.status_checks.clear()
+    core.launches.clear()
+    core.restarting.clear()
+    core.broadcast(.FactoryReset)
+    if failed > 0 {
+        core.notice(.Warning, "factory reset completed, but $failed managed worktree(s) could not be removed; see the daemon log")
+    }
+    .Ok(.Ack)
+}
+
+/// Rows in foreign-key order (sessions, workspaces, project), then the caches, then the
+/// broadcasts by id.
+pub fn Core.drop_project(mut core: Core, project_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let ws_ids: Vec<proto.Id> = []
+    for w in core.workspaces.values_view() { if w.project_id == project_id { ws_ids.push(w.id) } }
+    let session_ids: Vec<proto.Id> = []
+    for s in core.sessions.values_view() { if ws_ids.contains(s.workspace_id) { session_ids.push(s.id) } }
+    let result: Result<(), store.Error> = try {
+        for id in session_ids { let _ = core.db.delete_session(id.text())? }
+        for id in ws_ids { let _ = core.db.delete_workspace(id.text())? }
+        let _ = core.db.delete_project(project_id.text())?
+    }
+    for id in ws_ids { let _ = core.removing.remove(id) }
+    if result is .Err(e) { return .Err(db_err(e)) }
+    for id in session_ids {
+        let _ = core.sessions.remove(id)
+        let _ = core.launches.remove(id)
+    }
+    for id in ws_ids {
+        let _ = core.workspaces.remove(id)
+        let _ = core.status_checks.remove(id)
+    }
+    let _ = core.projects.remove(project_id)
+    for id in session_ids { core.broadcast(proto.DaemonEvent.SessionRemoved { session_id: id }) }
+    for id in ws_ids { core.broadcast(proto.DaemonEvent.WorkspaceRemoved { workspace_id: id }) }
+    core.broadcast(proto.DaemonEvent.ProjectRemoved { project_id })
+    .Ok(.Ack)
+}
+
+/// The final path component; none for `/` or an empty path.
+pub fn last_segment(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    if start == end { return .None }
+    let name: view str = path[start..end]
+    .Some(name.to_owned())
+}
+
+pub fn fs_error_text(e: files.FsError) -> str {
+    match e {
+        .EscapesWorkspace(p) => "$p escapes the checkout"
+        .AlreadyExists(p) => "$p already exists"
+        .NotFound(p) => "$p does not exist"
+        .TooLarge { size, limit } => "the file is $size bytes, over the $limit byte limit"
+        .NotAFile(p) => "$p is not a file"
+        .NotAnImage(p) => "$p is not an image"
+        _ => "$e"
+    }
+}

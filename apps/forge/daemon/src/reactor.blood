@@ -1,0 +1,379 @@
+/// Startup, the event loop and the orderly shutdown. The reactor waits in one `poll` on the
+/// listener, every client socket, the signal watcher and the waker the PTY readers and workers
+/// ring; it never sleeps between reads, and its timeout is the earliest timer or frame deadline.
+namespace daemon
+
+pub const VERSION: str = "0.3.0"
+/// PTY batches applied per turn before sockets are looked at again, so one flooding terminal
+/// cannot starve the clients.
+pub const PTY_BATCHES_PER_TURN: u64 = 256
+priv const SHUTDOWN_FLUSH_NS: u64 = 1_000_000_000
+
+/// What `run` resolved before the core exists, shared with `info`.
+pub struct Startup {
+    pub env: EnvPaths
+    pub socket: str
+    pub lock: str
+    pub paths: proto.ForgePaths
+    pub config: Config
+}
+
+pub fn resolve_startup() -> Result<Startup, str> needs { std.sys.Env, std.sys.Fs, Posix } {
+    let env = EnvPaths.read()
+    let socket = env.socket() catch { proto.SocketPathTooLong { path } => return .Err("socket path too long: $path") }
+    let lock = env.lock() catch { proto.SocketPathTooLong { path } => return .Err("socket path too long: $path") }
+    let paths = proto.resolve_paths(path_inputs(env)) catch { e => return .Err(e.text()) }
+    let config = load_config(paths.config_file) catch { ConfigError { message } => return .Err(message) }
+    .Ok(Startup { env, socket, lock, paths, config })
+}
+
+pub fn effective_worktrees_root(s: Startup) -> (str, Option<str>) {
+    match (try proto.worktrees_root(s.config.worktrees_root, s.env.home.clone(), s.paths.default_worktrees_root)) {
+        .Ok(root) => (root, .None)
+        .Err(e) => (s.paths.default_worktrees_root.clone(), .Some("[worktrees] root \"${e.root}\" is not an absolute path; using ${s.paths.default_worktrees_root}"))
+    }
+}
+
+/// The daemon's own directory, so a session can call back into `forge-daemon` and `forgectl`.
+pub fn exe_dir(env_home: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(raw) = std.sys.Env.arg0_bytes() else { return .None }
+    let arg0 = raw.to_str() ?? ""
+    if arg0.is_empty() { return .None }
+    let _ = env_home
+    let resolved: str = if arg0.contains("/") {
+        std.sys.Fs.resolve(arg0) ?? arg0.clone()
+    } else {
+        let found: Option<str> = .None
+        for dir in (non_empty(std.sys.Env.var("PATH")) ?? "").split(":") {
+            let candidate = std.path.join(dir, arg0)
+            if found.is_none() && is_file(candidate) { found = .Some(std.sys.Fs.resolve(candidate) ?? candidate.clone()) }
+        }
+        let .Some(f) = found else { return .None }
+        f
+    }
+    (try std.path.parent(resolved)).ok()
+}
+
+/// `forge-daemon run`: the singleton lock, the data lock, the database, the socket, then the
+/// reactor until a signal or `StopDaemon`.
+pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads, files.RenameSys } {
+    let startup = match resolve_startup() {
+        .Ok(s) => s
+        .Err(why) => {
+            std.sys.Stdio.eprintln("forge-daemon: $why")
+            return 1
+        }
+    }
+    let instance_id = new_id().text()
+    let started_at = proto.Timestamp.now()
+    let lock_fd = acquire_lock(startup.lock, instance_id, VERSION, started_at.text) catch {
+        LockError.Held => {
+            std.sys.Stdio.eprintln("forge-daemon: another instance already running; exiting.")
+            return 0
+        }
+        LockError.Io(why) => {
+            std.sys.Stdio.eprintln("forge-daemon: $why")
+            return 1
+        }
+    }
+    if ensure_private_home(startup.paths.home) is .Some(why) {
+        std.sys.Stdio.eprintln("forge-daemon: $why")
+        return 1
+    }
+    let log = Log.open(startup.paths.logs, startup.config.log_level)
+    log.info("forge-daemon starting instance=$instance_id version=$VERSION")
+    let data_lock = acquire_lock(std.path.join(startup.paths.home, "app.db.lock"), instance_id, VERSION, started_at.text) catch {
+        e => {
+            log.error("forge-daemon: data directory ${startup.paths.home}: ${e.text()}")
+            return 1
+        }
+    }
+    let db = store.Db.open(startup.paths.db) catch { e => {
+        log.error("open db: ${e.text()}")
+        return 1
+    } }
+    let (worktrees_root, root_notice) = effective_worktrees_root(startup)
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => {
+        log.error("open the event queue: ${kind.message()}")
+        db.close()
+        return 1
+    } }
+    let jobs = Jobs.start(mut poll, log) catch { std.sys.IoError { kind, .. } => {
+        log.error("start the workers: ${kind.message()}")
+        db.close()
+        return 1
+    } }
+    let core = Core {
+        db
+        log
+        config: startup.config.clone()
+        paths: startup.paths.clone()
+        worktrees_root: worktrees_root.clone()
+        socket_path: startup.socket.clone()
+        home: startup.env.home.clone()
+        instance_id
+        version: VERSION
+        started_at
+        started_ns: std.sys.Clock.now()
+        poll
+        ptys: Vec.new_linear()
+        jobs
+        exe_dir: exe_dir(startup.env.home.clone())
+    }
+    if core.load_state() is .Some(why) {
+        core.log.error("load state: $why")
+        core.teardown()
+        return 1
+    }
+    if root_notice is .Some(n) { core.notice(.Warning, n) }
+    if startup.env.home is .Some(h) {
+        if risky_location(core.paths.home, h) is .Some(folder) {
+            core.notice(.Warning, "the data directory ${core.paths.home} is inside $folder, which macOS may block or a file-sync service may corrupt; consider moving it")
+        }
+        if risky_location(worktrees_root, h) is .Some(folder) {
+            core.notice(.Warning, "the worktrees directory $worktrees_root is inside $folder, which macOS may block or a file-sync service may corrupt; consider moving it")
+        }
+    }
+    let listener = match bind_socket(startup.socket) {
+        .Ok(fd) => fd
+        .Err(why) => {
+            core.log.error("bind ${startup.socket}: $why")
+            core.teardown()
+            return 1
+        }
+    }
+    std.sys.Poll.register(mut core.poll, listener, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable)) ?? ()
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => {
+        core.log.error("watch signals: ${kind.message()}")
+        close_fd(listener)
+        core.teardown()
+        return 1
+    } }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut core.poll, fd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable)) ?? ()
+    }
+    let shell = session_shell(core.config.shell)
+    let _ = core.jobs.submit(Job.CaptureEnv { shell, term: core.config.term.clone(), terminfo_dir: core.config.terminfo_dir.clone() })
+    core.log.info("listening on ${startup.socket}")
+
+    core.serve(listener, signals)
+
+    core.broadcast(proto.DaemonEvent.DaemonShuttingDown { reason: core.stop_reason.clone() })
+    core.flush_all(SHUTDOWN_FLUSH_NS)
+    std.sys.Poll.deregister(mut core.poll, listener) ?? ()
+    close_fd(listener)
+    std.os.unlink_quiet(startup.socket)
+    std.sys.Signals.close(move signals) ?? ()
+    let groups = core.kill_targets(.None)
+    if !groups.is_empty() {
+        core.log.info("killing ${groups.len()} live session(s) on shutdown")
+        kill_groups_blocking(groups, core.config.kill_grace_ms * 1_000_000, core.log)
+    }
+    core.teardown()
+    std.os.close_quiet(std.os.from_raw(data_lock))
+    std.os.close_quiet(std.os.from_raw(lock_fd))
+    log.info("forge-daemon stopped")
+    0
+}
+
+/// Replaces a stale socket (the lock proves nobody listens on it) and binds `0600`.
+pub fn bind_socket(path: str) -> Result<i32, str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc, Posix } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if ensure_private_dir(parent) is .Some(why) { return .Err(why) }
+    }
+    std.os.unlink_quiet(path)
+    let fd = std.sys.Unix.listen_with_mode(path, 128, 384) catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+    let blocked = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if blocked is .Err(e) {
+        close_fd(raw)
+        return .Err(e.kind.message())
+    }
+    let _ = chmod_path(path, 384)
+    .Ok(raw)
+}
+
+/// The startup reconciliation: a PTY never survives the daemon, so the rows a restart finds are
+/// dropped, or with `persist_history` kept as `Orphaned`.
+pub fn Core.load_state(mut core: Core) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let loaded: Result<(), store.Error> = try {
+        if core.config.persist_history {
+            let n = core.db.reconcile_orphaned(proto.Timestamp.now().text)?
+            if n > 0 { core.log.info("reconciled $n orphaned session(s) on startup") }
+        } else {
+            let n = core.db.purge_sessions()?
+            if n > 0 { core.log.info("dropped $n session row(s) on startup") }
+        }
+        for g in move core.db.project_groups()? { core.project_groups.insert(g.id, g) }
+        let projects = core.db.projects()?
+        for p in move projects {
+            for w in move core.db.workspaces_of(p.id)? { core.workspaces.insert(w.id, w) }
+            core.projects.insert(p.id, p.clone())
+        }
+        for s in move core.db.sessions()? { core.sessions.insert(s.id, s) }
+    }
+    match loaded { .Ok(_) => .None, .Err(e) => .Some(e.text()) }
+}
+
+priv fn Core.next_deadline(core: Core) -> Option<u64> {
+    let best = core.next_terminal_wake()
+    for t in core.timers {
+        best = .Some(match best { .Some(b) => std.num.min(b, t.at), .None => t.at })
+    }
+    best
+}
+
+pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    while !core.stop_requested {
+        let now = std.sys.Clock.now()
+        let busy = core.jobs.pty.len() > 0 || core.jobs.done.len() > 0
+        let timeout: Option<u64> = if busy { .Some(0) } else {
+            match core.next_deadline() { .Some(at) => .Some(if at > now { at - now } else { 0 }), .None => .None }
+        }
+        events.clear()
+        let waited = try std.sys.Poll.wait(mut core.poll, mut events, timeout)
+        if waited is .Err(e) {
+            if !core.poll.was_interrupted() {
+                core.log.error("event queue wait failed: ${e.kind.message()}")
+                core.stop_reason = "event queue failed"
+                break
+            }
+        }
+        for ev in events {
+            let raw = ev.token.raw
+            if raw == LISTENER_TOKEN {
+                core.accept_all(listener)
+            } else if raw == SIGNAL_TOKEN {
+                while (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) {
+                    core.log.info("received shutdown signal")
+                    core.stop_requested = true
+                    core.stop_reason = "signal"
+                }
+            } else if raw >= CLIENT_TOKEN_BASE {
+                core.on_client(raw - CLIENT_TOKEN_BASE, ev.readable, ev.writable, ev.hangup || ev.error)
+            }
+        }
+        core.drain_inbound()
+        core.fire_timers()
+        core.pump_due()
+        core.sweep_clients()
+    }
+}
+
+/// PTY batches first (bounded per turn), then whatever workers finished.
+pub fn Core.drain_inbound(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    let n: u64 = 0
+    while n < PTY_BATCHES_PER_TURN {
+        match core.jobs.pty.try_recv() {
+            .Ok(.Data { terminal_id, bytes }) => core.pump(terminal_id, bytes, false, false)
+            .Ok(.Eof { terminal_id }) => core.on_terminal_eof(terminal_id)
+            .Err(_) => break
+        }
+        n += 1
+    }
+    loop {
+        match move core.jobs.done.try_recv() {
+            .Ok(d) => core.finish(move d)
+            .Err(_) => break
+        }
+    }
+}
+
+pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    match move done {
+        .EnvCaptured { env, term } => core.on_env_captured(move env, move term)
+        .Spawned { reply, session_id, child, base_commit } => core.on_spawned(reply, session_id, move child, base_commit)
+        .Reaped { session_id, status, .. } => core.on_reaped(session_id, status)
+        .Nothing => {}
+        .ProjectInspected { reply, inspected, group } => core.on_project_inspected(reply, move inspected, group)
+        .ProjectRefreshed { reply, project_id, git_root, statuses } => core.on_project_refreshed(reply, project_id, git_root, move statuses)
+        .StatusRead { reply, workspace_id, status } => core.on_status_read(reply, workspace_id, status)
+        .Killed { reply, then, failed } => core.on_killed(reply, then, failed)
+        .Answered { reply, body, workspace_id, changed } => core.on_answered(reply, move body, workspace_id, move changed)
+    }
+}
+
+/// The login-shell environment is in: tell the user if it fell back, then run every request
+/// that was waiting for it.
+pub fn Core.on_env_captured(mut core: Core, move env: proto.ResolvedEnvironment, move selection: TermSelection) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    if env.source is .ProcessFallback {
+        core.notice(.Warning, "could not read the login shell's environment from ${env.shell}; sessions use the daemon's own PATH plus the usual bin directories")
+    }
+    if selection.fell_back_from is .Some(name) {
+        core.notice(.Warning, "no terminfo entry for TERM=$name on this machine; shell sessions use $FALLBACK_TERM")
+    }
+    core.log.info("resolved the login-shell environment (${env.vars.len()} variables)")
+    core.env = .Some(env)
+    core.term = .Some(selection)
+    let waiting = std.mem.take(mut core.env_waiters)
+    for d in move waiting {
+        let Deferred { reply, kind, request } = move d
+        match core.dispatch(reply, kind, move request) {
+            .Now(body) => core.respond(reply, body, true)
+            .Later => {}
+        }
+    }
+}
+
+pub fn Core.fire_timers(mut core: Core) needs { Posix, std.sys.Clock } {
+    if core.timers.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let due: Vec<Timer> = []
+    let rest: Vec<Timer> = []
+    for t in move std.mem.take(mut core.timers) {
+        if t.at <= now { due.push(t) } else { rest.push(t) }
+    }
+    core.timers = rest
+    for t in due {
+        match t.kind {
+            .KillEscalate { session_id, pgid } => core.escalate_kill(session_id, pgid)
+        }
+    }
+}
+
+pub fn Core.sweep_clients(mut core: Core) needs { std.sys.Net, std.sys.Poll } {
+    let dead: Vec<u64> = []
+    for c in core.clients.values_view() { if c.dead { dead.push(c.id) } }
+    for id in dead { core.drop_client(id) }
+}
+
+/// Writes what is queued, waiting at most `budget_ns` for slow readers, before the sockets close.
+pub fn Core.flush_all(mut core: Core, budget_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + budget_ns
+    loop {
+        let pending = false
+        let ids: Vec<u64> = []
+        for c in core.clients.values_view() { ids.push(c.id) }
+        for id in ids {
+            let _ = core.clients.modify(id) { c =>
+                if !c.dead && c.sent < c.out.len() {
+                    if c.flush() && c.sent < c.out.len() { pending = true }
+                }
+            }
+        }
+        if !pending || std.sys.Clock.now() >= deadline { break }
+        nap(5_000_000)
+    }
+}
+
+/// Closes every client, stops the PTY threads and the workers, and closes the database.
+pub fn Core.teardown(move core: Core) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let ids: Vec<u64> = []
+    for c in core.clients.values_view() { ids.push(c.id) }
+    for id in ids { core.drop_client(id) }
+    let Core { db, ptys, jobs, poll, .. } = move core
+    std.sync.Channel.close(jobs.pty)
+    jobs.stop.with { a => a.store(1, .Release) }
+    ptys.drain_with { move hold =>
+        let PtyHold { child, input, reader, writer, .. } = move hold
+        let _ = child.kill_and_close()
+        std.sync.Channel.close(input)
+        std.sys.Thread.join(move reader)
+        std.sys.Thread.join(move writer)
+        std.sync.Channel.release(move input)
+    }
+    jobs.shutdown()
+    std.sys.Poll.close(mut poll) ?? ()
+    db.close()
+}

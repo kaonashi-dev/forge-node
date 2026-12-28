@@ -1,0 +1,152 @@
+/// The daemon's state. One thread, the reactor, owns all of it; nothing here is shared, so there is
+/// no core lock. Work that can block runs on a worker (`jobs.blood`) with copies of what it needs,
+/// and its result comes back as a `Done` the reactor applies. See README.md.
+namespace daemon
+
+pub const FRAME_NS: u64 = 8_000_000
+pub const ACTIVITY_NOTE_NS: u64 = 1_000_000_000
+pub const ACTIVITY_BROADCAST_NS: u64 = 30_000_000_000
+pub const GIT_STATUS_THROTTLE_NS: u64 = 2_000_000_000
+pub const MAX_SCROLLBACK_FETCH: u32 = 4096
+pub const MAX_SCROLLBACK_FETCH_CELLS: u32 = 524_288
+pub const MAX_PENDING_NOTICES: u64 = 64
+pub const SPAWN_COLS: u16 = 80
+pub const SPAWN_ROWS: u16 = 24
+
+/// Who is waiting for an answer that a worker or a later event will produce.
+@derive(Copy, Eq, Show)
+pub struct Reply {
+    pub client: u64
+    pub request_id: u64
+}
+
+/// A request parked until something it needs exists (the login-shell environment).
+pub struct Deferred {
+    pub reply: Reply
+    pub kind: proto.ClientKind
+    pub request: proto.Request
+}
+
+@derive(Eq, Show)
+pub enum TimerKind {
+    /// SIGKILL a stopped session's group if that session still owns it.
+    KillEscalate { session_id: proto.Id, pgid: i32 }
+}
+
+@derive(Eq, Show)
+pub struct Timer {
+    pub at: u64
+    pub kind: TimerKind
+}
+
+/// `TERM` (and `TERMINFO`) for shell sessions, resolved once off the reactor.
+@derive(Eq, Show)
+pub struct TermSelection {
+    pub term: str
+    pub terminfo_dir: Option<str> = .None
+    pub fell_back_from: Option<str> = .None
+}
+
+/// The live terminal of a session: the only VT engine and its emit bookkeeping. Plain data; the
+/// PTY's linear handles live in `Core.ptys`.
+pub struct Terminal {
+    pub id: proto.Id
+    pub session_id: proto.Id
+    pub engine: term.Engine
+    pub builder: term.DeltaBuilder
+    /// Advanced once per emitted delta, never per feed, so clients see no false gaps.
+    pub emit_seq: u64 = 0
+    pub last_emit: Option<u64> = .None
+    pub pending_damage: bool = false
+    pub size: proto.PtySize
+    pub child_pid: u32
+    pub process_group: i32
+    pub last_title: Option<str> = .None
+    pub last_activity_broadcast: u64
+    pub last_note: u64 = 0
+    /// When this terminal must be pumped again even without input (frame floor or held frame).
+    pub wake_at: Option<u64> = .None
+    pub subscribers: u64 = 0
+}
+
+/// The linear half of a live terminal: the child, the queue its writer thread drains and the two
+/// PTY threads, kept until EOF hands them to a reaper job.
+pub linear struct PtyHold {
+    pub terminal_id: proto.Id
+    pub child: term.PtyChild
+    pub input: std.sync.Channel<Vec<u8>>
+    pub reader: std.sys.Thread<()>
+    pub writer: std.sys.Thread<()>
+}
+
+pub linear struct Core {
+    pub db: store.Db
+    pub log: Log
+    pub config: Config
+    pub paths: proto.ForgePaths
+    pub worktrees_root: str
+    pub socket_path: str
+    pub home: Option<str>
+    pub instance_id: str
+    pub version: str
+    pub started_at: proto.Timestamp
+    pub started_ns: u64
+    pub poll: std.sys.Poller
+    pub project_groups: Map<proto.Id, proto.ProjectGroup> = Map.new()
+    pub projects: Map<proto.Id, proto.Project> = Map.new()
+    pub workspaces: Map<proto.Id, proto.Workspace> = Map.new()
+    pub sessions: Map<proto.Id, proto.Session> = Map.new()
+    pub terminals: Map<proto.Id, Terminal> = Map.new()
+    pub ptys: Vec<PtyHold>
+    pub clients: Map<u64, Client> = Map.new()
+    pub next_client: u64 = 1
+    /// Workspaces whose rows are being removed; session creation refuses them.
+    pub removing: Set<proto.Id> = Set.new()
+    pub status_checks: Map<proto.Id, u64> = Map.new()
+    pub env: Option<proto.ResolvedEnvironment> = .None
+    pub term: Option<TermSelection> = .None
+    pub env_waiters: Vec<Deferred> = []
+    pub launches: Map<proto.Id, Launch> = Map.new()
+    /// Sessions whose spawn in flight answers a `RestartSession` (`Ack`) rather than a creation.
+    pub restarting: Set<proto.Id> = Set.new()
+    pub pending_notices: Vec<proto.DaemonEvent> = []
+    pub timers: Vec<Timer> = []
+    pub jobs: Jobs
+    pub stop_requested: bool = false
+    /// A factory reset is stopping sessions; every other request is refused until it ends.
+    pub resetting: bool = false
+    pub stop_reason: str = ""
+    /// The daemon's own executable, whose directory sessions find on `PATH`.
+    pub exe_dir: Option<str> = .None
+}
+
+pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+pub fn db_err(e: store.Error) -> proto.ProtocolError {
+    proto.ProtocolError.internal("database: ${e.text()}")
+}
+
+pub fn new_id() -> proto.Id needs { std.sys.Random, std.sys.Clock } {
+    proto.Id.new() ?? proto.Id { hi: std.sys.Clock.now(), lo: std.sys.Clock.now() ^ 0x5bd1e995 }
+}
+
+pub fn upsert_var(mut vars: Vec<(str, str)>, key: str, value: str) {
+    for pair in mut vars {
+        if pair.0 == key {
+            pair.1 = value.clone()
+            return
+        }
+    }
+    vars.push((key.clone(), value.clone()))
+}
+
+/// Queued while nobody is connected, so a warning raised at startup is not lost.
+pub fn Core.notice(mut core: Core, level: proto.NoticeLevel, message: str) needs { std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    core.log.write(if level is .Error { LEVEL_ERROR } else { LEVEL_WARN }, message)
+    let event = proto.DaemonEvent.DaemonNotice { level, message: message.clone() }
+    if core.greeted_clients() == 0 {
+        if core.pending_notices.len() < MAX_PENDING_NOTICES { core.pending_notices.push(event) }
+        return
+    }
+    core.broadcast(event)
+}

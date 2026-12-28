@@ -1,0 +1,269 @@
+/// Work that may block (a subprocess, a PTY spawn, a reap, a filesystem walk) runs here, on a
+/// fixed pool of worker threads, never on the reactor. A `Job` carries copies of everything it
+/// needs; its `Done` comes back through `Jobs.done` and the reactor applies it in `Core.finish`.
+namespace daemon
+
+pub const WORKERS: u64 = 8
+/// Batches of PTY output in flight to the reactor; a full queue blocks the reader thread and so
+/// throttles the child instead of growing memory.
+pub const PTY_QUEUE: u64 = 64
+pub const PTY_READ_BUF: u64 = 65_536
+pub const PTY_BATCH_NS: u64 = 2_000_000
+/// Input chunks queued for one terminal's writer before `WriteTerminalInput` is refused.
+pub const INPUT_QUEUE: u64 = 1024
+
+pub enum PtyEvent {
+    Data { terminal_id: proto.Id, bytes: Vec<u8> }
+    Eof { terminal_id: proto.Id }
+}
+
+pub linear enum Job {
+    CaptureEnv { shell: str, term: str, terminfo_dir: str }
+    Spawn { reply: Option<Reply>, session_id: proto.Id, spec: term.SpawnSpec, size: proto.PtySize, base_commit_of: Option<str> }
+    /// After EOF: join the PTY threads, then close the master and reap the child, bounded.
+    Reap { session_id: proto.Id, terminal_id: proto.Id, child: term.PtyChild, input: std.sync.Channel<Vec<u8>>, reader: std.sys.Thread<()>, writer: std.sys.Thread<()> }
+    /// A child whose session went away while it was spawning.
+    Discard { child: term.PtyChild }
+    InspectProject { reply: Reply, path: str, group: Option<proto.Id>, ignore: Vec<str> }
+    RefreshProject { reply: Reply, project_id: proto.Id, root: str, workspaces: Vec<(proto.Id, str)> }
+    WorkspaceStatus { reply: Option<Reply>, workspace_id: proto.Id, path: str }
+    /// Signal each group, wait out the grace while any lives, then SIGKILL the survivors.
+    KillGroups { reply: Reply, groups: Vec<(i32, i32)>, grace_ns: u64, then: AfterKill }
+    Files { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
+}
+
+@derive(Eq, Show)
+pub enum AfterKill {
+    RemoveProject { project_id: proto.Id, git_root: Option<str>, managed: Vec<str> }
+    /// Managed worktrees to force-remove, each with its repository when it still has one.
+    FactoryReset { worktrees: Vec<(str, Option<str>)> }
+}
+
+pub linear enum Done {
+    EnvCaptured { env: proto.ResolvedEnvironment, term: TermSelection }
+    Spawned { reply: Option<Reply>, session_id: proto.Id, child: Result<term.PtyChild, str>, base_commit: Option<str> }
+    Reaped { session_id: proto.Id, terminal_id: proto.Id, status: term.ExitStatus }
+    Nothing
+    ProjectInspected { reply: Reply, inspected: Result<Inspected, proto.ProtocolError>, group: Option<proto.Id> }
+    ProjectRefreshed { reply: Reply, project_id: proto.Id, git_root: Option<str>, statuses: Vec<(proto.Id, git.RepoStatus)> }
+    StatusRead { reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus> }
+    Killed { reply: Reply, then: AfterKill, failed: u64 }
+    /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
+    Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
+}
+
+pub linear struct Jobs {
+    pub queue: std.sync.Channel<Job>
+    pub done: std.sync.Channel<Done>
+    pub pty: std.sync.Channel<PtyEvent>
+    pub waker: std.sys.Waker
+    pub workers: Vec<std.sys.Thread<()>>
+    /// Raised at shutdown, for PTY readers whose terminal never reaches EOF.
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
+/// startup, through `std.sys.Env.Fixed`: the live service is not shareable across threads.
+pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } fails { std.sys.IoError } {
+    let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
+    let jobs = Jobs {
+        queue: std.sync.Channel.unbounded()
+        done: std.sync.Channel.unbounded()
+        pty: std.sync.Channel.new(PTY_QUEUE)
+        waker
+        workers: Vec.new_linear()
+        stop: std.sync.Shared.new_atomic<u64>(0)
+    }
+    let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
+    for _ in 0..WORKERS {
+        let rx = jobs.queue.with_receiver { r => r.share() }
+        let sink = jobs.done.sink()
+        let w = jobs.waker.share()
+        let spawned = std.sys.Thread.spawn((rx, sink, w, env.clone(), log), { move args => {
+            let (rx, sink, w, env, log) = move args
+            worker_main(move rx, move sink, move w, move env, log)
+        } })
+        match move spawned {
+            .Ok(t) => jobs.workers.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let (rx, sink, w, _, _) = move arg
+                std.sync.Receiver.release(move rx)
+                std.sync.Sink.release(move sink)
+                std.sys.Waker.release(move w)
+                log.error("could not start a worker thread: ${error.kind.message()}")
+            }
+        }
+    }
+    jobs
+}
+
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+    provide { std.sys.Env.Fixed(move env) } {
+        loop {
+            let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            let .Some(job) = move next else { break }
+            let done = run_job(move job, log)
+            match sink.send(move done) {
+                .Ok(_) => waker.wake()
+                .Err(e) => {
+                    drop_done(send_error_item(move e))
+                    break
+                }
+            }
+        }
+    }
+    std.sync.Receiver.release(move rx)
+    std.sync.Sink.release(move sink)
+    std.sys.Waker.release(move waker)
+}
+
+/// Queues `job`; false (and the job's resources released) once the pool has shut down.
+pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, std.os.Libc } {
+    match jobs.queue.send(move job) {
+        .Ok(_) => true
+        .Err(e) => {
+            drop_job(send_error_item(move e))
+            false
+        }
+    }
+}
+
+pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+    match move job {
+        .CaptureEnv { shell, term, terminfo_dir } => {
+            let env = capture_environment(shell)
+            let selection = resolve_term(term, terminfo_dir, env.vars)
+            .EnvCaptured { env, term: selection }
+        }
+        .Spawn { reply, session_id, spec, size, base_commit_of } => {
+            let base_commit: Option<str> = match base_commit_of {
+                .Some(path) => git.head_commit(path)
+                .None => .None
+            }
+            let child: Result<term.PtyChild, str> = match (try term.PtyChild.spawn(spec, size)) {
+                .Ok(c) => .Ok(c)
+                .Err(e) => .Err("spawn ${spec.program}: ${e.kind.message()}")
+            }
+            .Spawned { reply, session_id, child, base_commit }
+        }
+        .Reap { session_id, terminal_id, child, input, reader, writer } => {
+            std.sync.Channel.close(input)
+            std.sys.Thread.join(move reader)
+            std.sys.Thread.join(move writer)
+            std.sync.Channel.release(move input)
+            let status = child.close()
+            .Reaped { session_id, terminal_id, status }
+        }
+        .Discard { child } => {
+            let _ = child.kill_and_close()
+            .Nothing
+        }
+        .InspectProject { reply, path, group, ignore } => .ProjectInspected { reply, inspected: inspect_project(path, ignore), group }
+        .RefreshProject { reply, project_id, root, workspaces } => {
+            let git_root: Option<str> = match (try git.discover_root(root)) { .Ok(r) => .Some(r), .Err(_) => .None }
+            let statuses: Vec<(proto.Id, git.RepoStatus)> = []
+            if git_root.is_some() {
+                for pair in workspaces {
+                    if (try git.status(pair.1)) is .Ok(s) { statuses.push((pair.0, s)) }
+                }
+            }
+            .ProjectRefreshed { reply, project_id, git_root, statuses }
+        }
+        .WorkspaceStatus { reply, workspace_id, path } => {
+            let status: Option<git.RepoStatus> = match (try git.status(path)) { .Ok(s) => .Some(s), .Err(_) => .None }
+            .StatusRead { reply, workspace_id, status }
+        }
+        .KillGroups { reply, groups, grace_ns, then } => {
+            kill_groups_blocking(groups, grace_ns, log)
+            let failed: u64 = 0
+            match then {
+                .RemoveProject { git_root: .Some(root), managed, .. } => {
+                    for path in managed { let _ = try git.remove(root, path, .Yes) }
+                }
+                .FactoryReset { worktrees } => {
+                    for wt in worktrees {
+                        let removed = match wt.1 {
+                            .Some(root) => (try git.remove(root, wt.0, .Yes)).is_ok()
+                            .None => false
+                        }
+                        if !removed {
+                            log.warn("factory reset could not remove a managed worktree")
+                            failed += 1
+                        }
+                    }
+                }
+                _ => {}
+            }
+            .Killed { reply, then, failed }
+        }
+        .Files { reply, workspace_id, root, op } => {
+            let (body, changed) = run_file_op(workspace_id, root, move op)
+            .Answered { reply, body, workspace_id, changed }
+        }
+    }
+}
+
+/// First signal to every group, then SIGKILL whatever is still alive once `grace_ns` passes. The
+/// wait polls because a process group has nothing a thread could block on.
+pub fn kill_groups_blocking(groups: [(i32, i32)], grace_ns: u64, log: Log) needs { Posix, std.sys.Clock, std.os.Libc } {
+    if groups.is_empty() { return }
+    for g in groups { signal_group(g.0, g.1) }
+    let deadline = std.sys.Clock.now() + grace_ns
+    while std.sys.Clock.now() < deadline {
+        let alive = false
+        for g in groups { if group_alive(g.0) { alive = true } }
+        if !alive { return }
+        nap(20_000_000)
+    }
+    for g in groups {
+        if group_alive(g.0) {
+            log.warn("process group ${g.0} survived the kill grace; SIGKILL")
+            signal_group(g.0, SIGKILL)
+        }
+    }
+}
+
+/// Releases what a job that will never run was holding.
+pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
+    match move job {
+        .Reap { child, input, reader, writer, .. } => {
+            std.sync.Channel.close(input)
+            std.sys.Thread.join(move reader)
+            std.sys.Thread.join(move writer)
+            std.sync.Channel.release(move input)
+            let _ = child.close()
+        }
+        .Discard { child } => { let _ = child.kill_and_close() }
+        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
+    }
+}
+
+pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
+    match move done {
+        .Spawned { child, .. } => match move child {
+            .Ok(c) => { let _ = c.kill_and_close() }
+            .Err(_) => {}
+        }
+        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
+    }
+}
+
+/// Closes the queue, lets each worker finish its job, and joins them.
+pub fn Jobs.shutdown(move jobs: Jobs) needs { pty.PtySys, std.os.Libc } {
+    let Jobs { queue, done, pty, waker, workers, stop } = move jobs
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Channel.close(queue)
+    workers.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Channel.close_drain(move queue) { move j => drop_job(move j) }
+    std.sync.Channel.close_drain(move done) { move d => drop_done(move d) }
+    std.sync.Channel.release(move pty)
+    std.sys.Waker.release(move waker)
+}
+
+pub fn send_error_item<T: ?Discard>(move e: std.sync.SendError<T>) -> T {
+    match move e {
+        .Full { item } => item
+        .Closed { item } => item
+    }
+}

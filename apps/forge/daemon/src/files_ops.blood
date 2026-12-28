@@ -1,0 +1,97 @@
+/// Workspace file requests (ADR-012): every path is canonicalized inside the checkout by
+/// `pkg/files`, on a worker. The reactor resolves the workspace root and delivers the answer.
+/// This is the shape for any local read: a `FileOp` in, a `Done.Answered` out.
+namespace daemon
+
+pub enum FileOp {
+    ListFiles
+    ListDirectory { path: str }
+    ReadFile { path: str }
+    ReadImage { path: str }
+    WriteFile { path: str, text: str, expected_revision: str }
+    CreatePath { path: str, directory: bool }
+    RenamePath { from: str, to: str }
+    DeletePath { path: str }
+    CopyPath { from: str, to: str }
+    Search { query: str, kind: proto.SearchKind, limit: Option<u32> }
+}
+
+pub fn fs_err(e: files.FsError) -> proto.ProtocolError {
+    match e {
+        .RevisionMismatch(_) => proto.ProtocolError.precondition_failed("file changed on disk while you were editing it")
+        .Io(io) => proto.ProtocolError.new(.IoError, "${io.path}: ${io.kind.message()}")
+        .Git(g) => proto.ProtocolError.new(.GitError, "$g")
+        .Unavailable(why) => proto.ProtocolError.new(.IoError, why.clone())
+        other => proto.ProtocolError.invalid_request(fs_error_text(other))
+    }
+}
+
+/// Queues `op` against the workspace's checkout, or refuses an unknown workspace at once.
+pub fn Core.file_request(mut core: Core, reply: Reply, workspace_id: proto.Id, move op: FileOp) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let root = w.path.clone()
+    if !core.jobs.submit(Job.Files { reply, workspace_id, root, op }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+/// Runs on a worker. Returns the answer and the workspace-relative paths a successful mutation
+/// touched, which every client is told about.
+pub fn run_file_op(workspace_id: proto.Id, root: str, move op: FileOp) -> (Result<proto.Response, proto.ProtocolError>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, files.RenameSys } {
+    let changed: Vec<str> = []
+    let body: Result<proto.Response, files.FsError> = try {
+        match move op {
+            .ListFiles => {
+                let tree = files.list_files(root)?
+                proto.Response.FileTree(proto.FileTree { workspace_id, entries: tree.entries, truncated: tree.truncated })
+            }
+            .ListDirectory { path } => .DirectoryListing(files.list_directory(root, path)?)
+            .ReadFile { path } => .FileContents(files.read_file(root, path)?.to_proto(workspace_id))
+            .ReadImage { path } => {
+                let image = files.read_image(root, path)?
+                .ImageContents(proto.ImageContents { workspace_id, path: image.path.clone(), mime: image.mime.clone(), data: std.enc.base64_str(image.bytes, .Standard) })
+            }
+            .WriteFile { path, text, expected_revision } => {
+                files.write_file(root, path, text, expected_revision)?
+                .Ack
+            }
+            .CreatePath { path, directory } => {
+                files.create_path(root, path, if directory { .Directory } else { .File })?
+                .Ack
+            }
+            .RenamePath { from, to } => {
+                files.rename_path(root, from, to)?
+                changed.push(from.clone())
+                changed.push(to.clone())
+                .Ack
+            }
+            .DeletePath { path } => {
+                files.delete_path(root, path)?
+                changed.push(path.clone())
+                .Ack
+            }
+            .CopyPath { from, to } => {
+                files.copy_path(root, from, to)?
+                .Ack
+            }
+            .Search { query, kind, limit } => {
+                let cap = match limit { .Some(n) => n.to_u64(), .None => files.MAX_SEARCH_RESULTS }
+                let found = match kind {
+                    .Name => files.search_names(files.list_files(root)?, query, cap)
+                    _ => files.search_files(root, query, kind, cap)?
+                }
+                .SearchResults(proto.SearchResults { workspace_id, query: query.clone(), matches: found.matches, truncated: found.truncated })
+            }
+        }
+    }
+    match move body {
+        .Ok(r) => (.Ok(r), changed)
+        .Err(e) => (.Err(fs_err(e)), [])
+    }
+}
+
+pub fn Core.on_answered(mut core: Core, reply: Reply, move body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, move changed: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    core.respond(reply, body, true)
+    for path in move changed { core.broadcast(proto.DaemonEvent.FileChanged { workspace_id, path }) }
+}

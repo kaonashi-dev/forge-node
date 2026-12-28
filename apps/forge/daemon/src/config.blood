@@ -1,0 +1,554 @@
+/// `config.toml`: the same keys and defaults as the Rust daemon's `Config`. The schema is
+/// `CONFIG_DEFAULTS` itself (every key's default and therefore its type), plus the optional keys
+/// and free-form tables a default cannot spell. Unknown keys are ignored, a known key of the
+/// wrong type is a parse error, and a missing file is the defaults.
+namespace daemon
+
+pub const CONFIG_DEFAULTS: str = """
+    [terminal]
+    scrollback_lines = 10000
+    font_family = "JetBrains Mono"
+    font_size = 13.0
+
+    [sessions]
+    kill_grace_ms = 3000
+    shell = ""
+    login_shell = true
+    term = "xterm-ghostty"
+    terminfo_dir = ""
+    persist_history = false
+    idle_warn_after_secs = 1800
+    idle_stop_after_secs = 0
+    idle_stop_attached = false
+    idle_include_shells = false
+    long_running_warn_after_secs = 0
+
+    [worktrees]
+    root = ""
+    copy = []
+    setup_script = ""
+    setup_timeout_secs = 120
+    ignore = []
+
+    [git]
+    fetch_timeout_secs = 0
+    auto_fetch_secs = 0
+
+    [github]
+    executable = ""
+    timeout_secs = 0
+    include_all_repos = false
+    refresh_secs = 0
+    enterprise_hosts = []
+
+    [commit_message]
+    provider = "claude"
+    model = ""
+    timeout_secs = 0
+
+    [review]
+    provider = "claude"
+    timeout_secs = 900
+    instructions = ""
+    skills = []
+    reviewers = 3
+    adaptive_swarm = false
+    verify_findings = false
+    max_parallel_reviews = 2
+    kb_enabled = true
+    cross_repo_enabled = false
+    sandbox_checks = false
+    sandbox_network = false
+    sandbox_env_whitelist = ["PATH", "HOME"]
+    sandbox_write_paths = ["~/.cargo", "~/.rustup", "~/.bun", "~/.npm", "~/Library/Caches"]
+
+    [review.router]
+    enabled = true
+    model = "claude-haiku-5-5"
+    effort = "low"
+    timeout_secs = 10
+
+    [review.router.variants]
+
+    [pull_requests]
+    system_prompt = ""
+    timeout_secs = 0
+
+    [editor]
+    executable = ""
+    diagnostics_command = []
+    surface = "dom"
+
+    [definitions]
+    timeout_ms = 3000
+    syntax = true
+    ctags = false
+    ctags_executable = "ctags"
+    scip = false
+    scip_indexes = ["index.scip"]
+
+    [lsp]
+    enabled = false
+    max_servers = 4
+    idle_shutdown_secs = 600
+    definition_timeout_ms = 2000
+    initialize_timeout_secs = 120
+
+    [lsp.languages]
+
+    [lsp.servers]
+
+    [daemon]
+    log_level = "info"
+
+    [orchestration]
+    enabled = true
+    max_active_attempts_per_run = 4
+    max_tasks_per_run = 32
+    max_run_depth = 2
+    max_attempts_per_task = 3
+    stall_after_secs = 900
+    agent_may_integrate = "pr"
+    keep_closed_runs_days = 30
+    mcp = true
+    cross_profile = "read"
+
+    [spec_runs]
+    check_write_paths = ["~/.cargo", "~/.rustup", "~/.bun", "~/.npm", "~/Library/Caches"]
+    """
+
+/// String keys whose default is "absent": the provider's own default applies.
+priv const CONFIG_OPTIONAL: [str; 6] = ["review.model", "review.effort", "review.specialist_model", "review.router.variant", "pull_requests.model", "pull_requests.effort"]
+
+/// Tables whose keys the user names; taken as written.
+priv const CONFIG_FREE: [str; 3] = ["review.router.variants", "lsp.languages", "lsp.servers"]
+
+/// Integers narrower than `u64`, with their maximum.
+priv const CONFIG_NARROW: [(str, u64); 7] = [
+    ("terminal.scrollback_lines", 4294967295),
+    ("review.reviewers", 255),
+    ("orchestration.max_active_attempts_per_run", 4294967295),
+    ("orchestration.max_tasks_per_run", 4294967295),
+    ("orchestration.max_run_depth", 4294967295),
+    ("orchestration.max_attempts_per_task", 4294967295),
+    ("orchestration.keep_closed_runs_days", 4294967295),
+]
+
+/// What the daemon reads once while it starts; a reload keeps their running value and names them.
+pub const RESTART_KEYS: [str; 17] = [
+    "daemon",
+    "definitions",
+    "editor.surface",
+    "lsp",
+    "github.refresh_secs",
+    "sessions.shell",
+    "sessions.term",
+    "sessions.terminfo_dir",
+    "sessions.persist_history",
+    "worktrees.root",
+    "orchestration.enabled",
+    "orchestration.mcp",
+    "orchestration.max_active_attempts_per_run",
+    "orchestration.max_tasks_per_run",
+    "orchestration.max_run_depth",
+    "orchestration.max_attempts_per_task",
+    "orchestration.stall_after_secs",
+]
+
+pub const MAX_SCROLLBACK_LINES: u64 = 100_000
+
+pub const REDACTED: str = "<hidden>"
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// The effective configuration: `tree` holds every key with its default filled in, and the
+/// fields below are the values the core reads on its hot paths.
+pub struct Config {
+    pub tree: toml.Value
+    pub scrollback_lines: u64
+    pub kill_grace_ms: u64
+    pub shell: str
+    pub login_shell: bool
+    pub term: str
+    pub terminfo_dir: str
+    pub persist_history: bool
+    pub worktrees_root: str
+    pub worktrees_ignore: Vec<str>
+    pub log_level: str
+    pub editor_surface: proto.EditorSurface
+}
+
+pub fn Config.defaults() -> Config {
+    parse_config("") ?? config_from_tree(config_default_tree())
+}
+
+priv fn config_default_tree() -> toml.Value {
+    toml.parse(CONFIG_DEFAULTS) ?? toml.Value.Table { entries: [] }
+}
+
+/// Reads `path`; a missing file is the defaults.
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    if !is_file(path) {
+        if !(std.sys.Fs.exists(path) ?? false) { return Config.defaults() }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail ConfigError { message: "failed to read config file: ${kind.message()}" }
+        std.Malformed { .. } => fail ConfigError { message: "failed to read config file: not UTF-8" }
+    }
+    parse_config(text)?
+}
+
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let user = toml.parse(text) catch { toml.Error { line, col, msg, .. } => fail ConfigError { message: "failed to parse config.toml: $msg at line $line column $col" } }
+    if !(user is .Table { .. }) { fail ConfigError { message: "failed to parse config.toml: not a table" } }
+    let merged = config_merge(config_default_tree(), user, "")?
+    config_from_tree(merged)
+}
+
+priv fn config_is(path: view str, list: [str]) -> bool {
+    for item in list { if item == path { return true } }
+    false
+}
+
+priv fn config_key(prefix: view str, key: view str) -> str {
+    if prefix.is_empty() { key.to_owned() } else { "$prefix.$key" }
+}
+
+priv fn config_kind(v: toml.Value) -> str {
+    match v {
+        .Str { .. } => "a string"
+        .Int { .. } => "an integer"
+        .Float { .. } => "a float"
+        .Bool { .. } => "a boolean"
+        .DateTime { .. } => "a datetime"
+        .Array { .. } => "an array"
+        .Table { .. } => "a table"
+    }
+}
+
+priv fn config_bad(path: view str, expected: str, got: toml.Value) -> ConfigError {
+    ConfigError { message: "failed to parse config.toml: invalid type for `$path`: expected $expected, found ${config_kind(got)}" }
+}
+
+priv fn config_lookup(entries: [toml.Entry], key: view str) -> Option<view toml.Value> {
+    for e in entries { if e.key == key { return .Some(e.value) } }
+    .None
+}
+
+/// `default` (a table) with `user`'s values over it, every value checked against the default's
+/// type; keys the schema does not name are dropped.
+priv fn config_merge(move default: toml.Value, user: toml.Value, prefix: view str) -> toml.Value fails { ConfigError } {
+    let .Table { entries: defaults } = move default else { return toml.Value.Table { entries: [] } }
+    let .Table { entries: given } = user else { fail config_bad(prefix, "a table", user) }
+    let out: Vec<toml.Entry> = []
+    for e in move defaults {
+        let toml.Entry { key, value } = move e
+        let path = config_key(prefix, key)
+        let chosen: toml.Value = match config_lookup(given, key) {
+            .Some(u) => config_value(move value, u, path)?
+            .None => value
+        }
+        out.push(toml.Entry { key, value: chosen })
+    }
+    for e in given {
+        let path = config_key(prefix, e.key)
+        if config_is(path, CONFIG_OPTIONAL[..]) {
+            if !(e.value is .Str { .. }) { fail config_bad(path, "a string", e.value) }
+            out.push(toml.Entry { key: e.key.clone(), value: e.value.clone() })
+        }
+    }
+    toml.Value.Table { entries: out }
+}
+
+priv fn config_value(move default: toml.Value, u: toml.Value, path: str) -> toml.Value fails { ConfigError } {
+    if config_is(path, CONFIG_FREE[..]) {
+        if !(u is .Table { .. }) { fail config_bad(path, "a table", u) }
+        return u.clone()
+    }
+    match default {
+        .Table { .. } => config_merge(move default, u, path)?
+        .Str { .. } => {
+            let .Str { v } = u else { fail config_bad(path, "a string", u) }
+            if path == "editor.surface" && v != "cells" && v != "dom" {
+                fail ConfigError { message: "failed to parse config.toml: unknown variant `$v` for `editor.surface`, expected `cells` or `dom`" }
+            }
+            u.clone()
+        }
+        .Int { .. } => {
+            let .Int { v } = u else { fail config_bad(path, "an integer", u) }
+            if v < 0 { fail ConfigError { message: "failed to parse config.toml: invalid value for `$path`: $v is negative" } }
+            for (key, max) in CONFIG_NARROW {
+                if key == path && v.to_u64() > max { fail ConfigError { message: "failed to parse config.toml: invalid value for `$path`: $v is too large" } }
+            }
+            u.clone()
+        }
+        .Float { .. } => match u {
+            .Float { .. } => u.clone()
+            .Int { v } => toml.Value.Float { v: v.to_f64() }
+            _ => fail config_bad(path, "a float", u)
+        }
+        .Bool { .. } => {
+            if !(u is .Bool { .. }) { fail config_bad(path, "a boolean", u) }
+            u.clone()
+        }
+        .Array { .. } => {
+            let .Array { items } = u else { fail config_bad(path, "an array", u) }
+            for item in items {
+                if !(item is .Str { .. }) { fail config_bad(path, "an array of strings", item) }
+            }
+            u.clone()
+        }
+        _ => u.clone()
+    }
+}
+
+/// The value at a dotted `path`, when it is set.
+pub fn config_at(tree: toml.Value, path: view str) -> Option<toml.Value> {
+    let parts = path.to_owned().split(".")
+    let cur: toml.Value = tree.clone()
+    for part in parts {
+        let next = cur.get(part)
+        match move next {
+            .Some(v) => cur = v
+            .None => return .None
+        }
+    }
+    .Some(cur)
+}
+
+pub fn Config.str_at(c: Config, path: view str) -> str {
+    match config_at(c.tree, path) { .Some(.Str { v }) => v, _ => "" }
+}
+
+pub fn Config.opt_str_at(c: Config, path: view str) -> Option<str> {
+    match config_at(c.tree, path) { .Some(.Str { v }) => .Some(v), _ => .None }
+}
+
+pub fn Config.int_at(c: Config, path: view str) -> u64 {
+    match config_at(c.tree, path) { .Some(.Int { v }) => if v < 0 { 0 } else { v.to_u64() }, _ => 0 }
+}
+
+pub fn Config.bool_at(c: Config, path: view str) -> bool {
+    match config_at(c.tree, path) { .Some(.Bool { v }) => v, _ => false }
+}
+
+pub fn Config.strs_at(c: Config, path: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    if config_at(c.tree, path) is .Some(.Array { items }) {
+        for item in items { if item is .Str { v } { out.push(v.clone()) } }
+    }
+    out
+}
+
+priv fn config_from_tree(move tree: toml.Value) -> Config {
+    let c = Config {
+        tree
+        scrollback_lines: 0
+        kill_grace_ms: 0
+        shell: ""
+        login_shell: true
+        term: ""
+        terminfo_dir: ""
+        persist_history: false
+        worktrees_root: ""
+        worktrees_ignore: []
+        log_level: ""
+        editor_surface: .Dom
+    }
+    c.scrollback_lines = std.num.min(c.int_at("terminal.scrollback_lines"), MAX_SCROLLBACK_LINES)
+    c.kill_grace_ms = c.int_at("sessions.kill_grace_ms")
+    c.shell = c.str_at("sessions.shell")
+    c.login_shell = c.bool_at("sessions.login_shell")
+    c.term = c.str_at("sessions.term")
+    c.terminfo_dir = c.str_at("sessions.terminfo_dir").trim()
+    c.persist_history = c.bool_at("sessions.persist_history")
+    c.worktrees_root = c.str_at("worktrees.root")
+    c.worktrees_ignore = c.strs_at("worktrees.ignore")
+    c.log_level = c.str_at("daemon.log_level")
+    c.editor_surface = if c.str_at("editor.surface") == "cells" { .Cells } else { .Dom }
+    c
+}
+
+// ---- Display
+
+/// The configuration as TOML with defaults filled in; language-server option tables are free-form
+/// and may carry tokens, so they show as `REDACTED`.
+pub fn Config.display_toml(c: Config) -> str {
+    let out = std.bytes.Bytes.new()
+    let shown = config_redact(c.tree, "")
+    if shown is .Table { entries } {
+        config_write_table(mut out, entries, [])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn config_redact(v: toml.Value, path: view str) -> toml.Value {
+    match v {
+        .Table { entries } => {
+            let out: Vec<toml.Entry> = []
+            for e in entries {
+                let p = config_key(path, e.key)
+                let hidden = path.starts_with("lsp.servers.") && (e.key == "initialization_options" || e.key == "settings")
+                let value = if hidden { toml.Value.Str { v: REDACTED } } else { config_redact(e.value, p) }
+                out.push(toml.Entry { key: e.key.clone(), value })
+            }
+            toml.Value.Table { entries: out }
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn config_write_table(mut out: std.bytes.Bytes, entries: [toml.Entry], header: [str]) {
+    let wrote_header = false
+    let scalars: u64 = 0
+    for e in entries {
+        if !(e.value is .Table { .. }) { scalars += 1 }
+    }
+    if header.len() > 0 && (scalars > 0 || config_children(entries) == 0) {
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_byte('[')
+        toml.write_toml_key_path(mut out, header)
+        out.push_str("]\n")
+        wrote_header = true
+    }
+    let _ = wrote_header
+    for e in entries {
+        if e.value is .Table { .. } { continue }
+        toml.write_toml_key_seg(mut out, e.key)
+        out.push_str(" = ")
+        config_write_value(mut out, e.value)
+        out.push_byte('\n')
+    }
+    for e in entries {
+        if e.value is .Table { entries: inner } {
+            let path: Vec<str> = []
+            for h in header { path.push(h.clone()) }
+            path.push(e.key.clone())
+            config_write_table(mut out, inner, path)
+        }
+    }
+}
+
+priv fn config_children(entries: [toml.Entry]) -> u64 {
+    let n: u64 = 0
+    for e in entries { if e.value is .Table { .. } { n += 1 } }
+    n
+}
+
+priv fn config_write_value(mut out: std.bytes.Bytes, v: toml.Value) {
+    match v {
+        .Str { v } => toml.write_toml_basic_str(mut out, v)
+        .Int { v } => out.push_i64(v)
+        .Float { v } => {
+            let text = "$v"
+            out.push_str(text)
+            if !text.contains(".") && !text.contains("e") && !text.contains("inf") && !text.contains("nan") { out.push_str(".0") }
+        }
+        .Bool { v } => out.push_str(if v { "true" } else { "false" })
+        .DateTime { raw, .. } => out.push_str(raw)
+        .Array { items } => {
+            out.push_byte('[')
+            let first = true
+            for item in items {
+                if !first { out.push_str(", ") }
+                first = false
+                config_write_value(mut out, item)
+            }
+            out.push_byte(']')
+        }
+        .Table { entries } => {
+            out.push_byte('{')
+            let first = true
+            for e in entries {
+                if !first { out.push_str(", ") }
+                first = false
+                toml.write_toml_key_seg(mut out, e.key)
+                out.push_str(" = ")
+                config_write_value(mut out, e.value)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+// ---- Reload
+
+/// A configuration re-read while the daemon runs.
+pub struct Reload {
+    /// The next configuration with every `RESTART_KEYS` key kept at its running value.
+    pub config: Config
+    /// Every dotted key whose value differs, sorted.
+    pub changed: Vec<str>
+    /// The changed keys that take effect only after a restart.
+    pub restart_required: Vec<str>
+}
+
+pub fn needs_restart(key: view str) -> bool {
+    for restart in RESTART_KEYS {
+        if key == restart || key.starts_with("$restart.") { return true }
+    }
+    false
+}
+
+pub fn reload_config(current: Config, next: Config) -> Reload {
+    let before: Map<str, str> = Map.new()
+    let after: Map<str, str> = Map.new()
+    config_flatten("", current.tree, mut before)
+    config_flatten("", next.tree, mut after)
+    let changed: Vec<str> = []
+    for key in before.keys_view() {
+        let same = match after.get_view(key) {
+            .Some(value) => match before.get_view(key) { .Some(old) => old == value, .None => false }
+            .None => false
+        }
+        if !same { changed.push(key.clone()) }
+    }
+    for key in after.keys_view() {
+        if !before.contains(key) { changed.push(key.clone()) }
+    }
+    changed.sort()
+    let restart_required: Vec<str> = []
+    for key in changed { if needs_restart(key) { restart_required.push(key.clone()) } }
+    let tree = next.tree.clone()
+    for key in RESTART_KEYS {
+        tree = config_replace(move tree, key.split("."), 0, config_at(current.tree, key))
+    }
+    Reload { config: config_from_tree(move tree), changed, restart_required }
+}
+
+priv fn config_flatten(prefix: view str, v: toml.Value, mut out: Map<str, str>) {
+    match v {
+        .Table { entries } => {
+            for e in entries { config_flatten(config_key(prefix, e.key), e.value, mut out) }
+        }
+        _ => out.insert(prefix.to_owned(), toml.encode_json(v, true))
+    }
+}
+
+priv fn config_replace(move tree: toml.Value, parts: [str], at: u64, value: Option<toml.Value>) -> toml.Value {
+    let .Table { entries } = move tree else { return toml.Value.Table { entries: [] } }
+    let key = parts[at].clone()
+    let last = at + 1 == parts.len()
+    let out: Vec<toml.Entry> = []
+    let found = false
+    for e in move entries {
+        let toml.Entry { key: k, value: v } = move e
+        if k == key {
+            found = true
+            if last {
+                if value is .Some(running) { out.push(toml.Entry { key: k, value: running.clone() }) }
+            } else {
+                out.push(toml.Entry { key: k, value: config_replace(move v, parts, at + 1, value) })
+            }
+        } else {
+            out.push(toml.Entry { key: k, value: v })
+        }
+    }
+    if !found && last {
+        if value is .Some(running) { out.push(toml.Entry { key, value: running.clone() }) }
+    }
+    toml.Value.Table { entries: out }
+}
