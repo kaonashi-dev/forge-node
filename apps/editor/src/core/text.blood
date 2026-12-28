@@ -1,0 +1,194 @@
+namespace editor
+
+// The buffer is the file's bytes, terminators included, so a round trip is exact by construction and
+// a mixed-EOL file is never normalized. The line index shifts on an edit instead of being rescanned.
+
+pub struct Text {
+    priv bytes: str
+    /// Byte offset of every line's first byte. Always starts at 0, so the length is the line count
+    /// and a trailing terminator yields a last, empty line.
+    priv line_starts: Vec<u64>
+}
+
+pub fn Text.new(move bytes: str) -> Text {
+    let line_starts = text_scan_line_starts(bytes)
+    Text { bytes: move bytes, line_starts: move line_starts }
+}
+
+pub fn Text.as_str(t: Text) -> view str { t.bytes[..] }
+
+pub fn Text.len(t: Text) -> u64 { t.bytes.len() }
+
+pub fn Text.is_empty(t: Text) -> bool { t.bytes.is_empty() }
+
+pub fn Text.line_count(t: Text) -> u64 { t.line_starts.len() }
+
+/// First byte of `line`, clamped to the last line.
+pub fn Text.line_start(t: Text, line: u64) -> u64 { t.line_starts[std.num.min(line, t.line_starts.len() - 1)] }
+
+/// Last byte of `line` before its terminator.
+pub fn Text.line_end(t: Text, line: u64) -> u64 {
+    let i = std.num.min(line, t.line_starts.len() - 1)
+    let start = t.line_starts[i]
+    if i + 1 == t.line_starts.len() { return t.bytes.len() }
+    let end = t.line_starts[i + 1] - 1
+    // Only a `\r` that precedes the `\n` is a terminator; a lone `\r` at the end of the file is
+    // content and must stay reachable.
+    if end > start && t.bytes.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+/// The terminator `line` ends with: `"\r\n"`, `"\n"`, or `""` for a last line without one.
+pub fn Text.line_terminator(t: Text, line: u64) -> view str {
+    let i = std.num.min(line, t.line_starts.len() - 1)
+    if i + 1 == t.line_starts.len() { return t.bytes[t.bytes.len()..] }
+    t.bytes[t.line_end(i)..t.line_starts[i + 1]]
+}
+
+/// The line's characters without its terminator.
+pub fn Text.line(t: Text, line: u64) -> view str { t.bytes[t.line_start(line)..t.line_end(line)] }
+
+pub fn Text.line_of_offset(t: Text, offset: u64) -> u64 {
+    let at = std.num.min(offset, t.bytes.len())
+    t.line_starts.view_of().partition_point { start => start <= at } - 1
+}
+
+pub fn Text.line_col(t: Text, offset: u64) -> LineCol {
+    let at = t.clamp_offset(offset)
+    let line = t.line_of_offset(at)
+    LineCol { line, column: at - t.line_starts[line] }
+}
+
+/// Offset of `column` bytes into `line`, clamped to that line's end.
+pub fn Text.offset_of(t: Text, position: LineCol) -> u64 {
+    let line = std.num.min(position.line, t.line_starts.len() - 1)
+    t.clamp_offset(std.num.min(t.line_starts[line] + position.column, t.line_end(line)))
+}
+
+pub fn Text.slice(t: Text, range: Range) -> view str {
+    let r = t.clamp_range(range)
+    t.bytes[r.start..r.end]
+}
+
+/// Nearest offset inside the buffer that is a `char` boundary, rounded down.
+pub fn Text.clamp_offset(t: Text, offset: u64) -> u64 { t.bytes.floor_char_boundary(std.num.min(offset, t.bytes.len())) }
+
+pub fn Text.clamp_range(t: Text, range: Range) -> Range {
+    let start = t.clamp_offset(range.start)
+    Range { start, end: std.num.max(t.clamp_offset(range.end), start) }
+}
+
+pub fn Text.is_boundary(t: Text, offset: u64) -> bool { offset <= t.bytes.len() && t.bytes.is_char_boundary(offset) }
+
+/// Replace `range` with `insert`, moving only the line starts the edit can reach. Callers validate
+/// the range first; this clamps rather than traps.
+pub fn Text.replace(mut t: Text, range: Range, insert: str) {
+    let r = t.clamp_range(range)
+    let total = t.line_starts.len()
+    let from = t.line_starts.view_of().partition_point { start => start <= r.start }
+    let to = t.line_starts.view_of().partition_point { start => start <= r.end }
+    let removed = r.end - r.start
+    for i in to..total {
+        if insert.len() >= removed { t.line_starts[i] += insert.len() - removed } else { t.line_starts[i] -= removed - insert.len() }
+    }
+    let fresh = text_newline_count(insert)
+    let replaced = to - from
+    if fresh > replaced {
+        let grow = fresh - replaced
+        for _ in 0..grow { t.line_starts.push(0) }
+        t.line_starts.copy_within(to + grow, to, total - to)
+    } else if fresh < replaced {
+        t.line_starts.copy_within(from + fresh, to, total - to)
+        t.line_starts.truncate(total - (replaced - fresh))
+    }
+    let slot = from
+    let at: u64 = 0
+    while at < insert.len() {
+        let nl = std.text.find_byte_in(insert, at, insert.len(), '\n')
+        if nl == insert.len() { break }
+        t.line_starts[slot] = r.start + nl + 1
+        slot += 1
+        at = nl + 1
+    }
+    if removed == 0 && r.start == t.bytes.len() { t.bytes.push(insert); return }
+    t.bytes = text_spliced(t.bytes, r, insert)
+}
+
+/// The edits of one transaction applied in one pass: sorted, disjoint ranges in the coordinates of
+/// the text before any of them. One rebuild instead of one per edit keeps a replace-all linear.
+pub fn Text.replace_each(mut t: Text, edits: [Edit]) {
+    let grown: u64 = 0
+    let shrunk: u64 = 0
+    for e in edits {
+        grown += e.insert.len()
+        shrunk += e.range.end - e.range.start
+    }
+    let out = std.text.with_capacity(t.bytes.len() + grown - shrunk)
+    let starts: Vec<u64> = Vec.with_capacity(t.line_starts.len())
+    starts.push(0)
+    let copied: u64 = 0
+    let line: u64 = 1
+    for e in edits {
+        let r = t.clamp_range(e.range)
+        while line < t.line_starts.len() && t.line_starts[line] <= r.start {
+            starts.push(t.line_starts[line] + out.len() - copied)
+            line += 1
+        }
+        let kept: view str = t.bytes[copied..r.start]
+        out.push(kept)
+        let at: u64 = 0
+        while at < e.insert.len() {
+            let nl = std.text.find_byte_in(e.insert, at, e.insert.len(), '\n')
+            if nl == e.insert.len() { break }
+            starts.push(out.len() + nl + 1)
+            at = nl + 1
+        }
+        out.push(e.insert)
+        while line < t.line_starts.len() && t.line_starts[line] <= r.end { line += 1 }
+        copied = r.end
+    }
+    while line < t.line_starts.len() {
+        starts.push(t.line_starts[line] + out.len() - copied)
+        line += 1
+    }
+    let rest: view str = t.bytes[copied..]
+    out.push(rest)
+    t.bytes = move out
+    t.line_starts = move starts
+}
+
+pub fn Text.into_string(move t: Text) -> str { move t.bytes }
+
+priv fn text_spliced(bytes: str, r: Range, insert: str) -> str {
+    let out = std.text.with_capacity(bytes.len() - (r.end - r.start) + insert.len())
+    let head: view str = bytes[..r.start]
+    let tail: view str = bytes[r.end..]
+    out.push(head)
+    out.push(insert)
+    out.push(tail)
+    out
+}
+
+pub fn text_newline_count(body: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < body.len() {
+        let nl = std.text.find_byte_in(body, at, body.len(), '\n')
+        if nl == body.len() { break }
+        n += 1
+        at = nl + 1
+    }
+    n
+}
+
+priv fn text_scan_line_starts(bytes: str) -> Vec<u64> {
+    let starts: Vec<u64> = Vec.with_capacity(bytes.len() / 32 + 1)
+    starts.push(0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let nl = std.text.find_byte_in(bytes, at, bytes.len(), '\n')
+        if nl == bytes.len() { break }
+        starts.push(nl + 1)
+        at = nl + 1
+    }
+    starts
+}

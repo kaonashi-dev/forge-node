@@ -1,0 +1,65 @@
+namespace editor
+
+/// The line-comment prefix a grammar uses, or `None` when it has none.
+pub fn line_comment_prefix(grammar: Grammar) -> Option<str> {
+    match grammar {
+        .Rust | .Blood | .CLike | .Prisma => .Some("//")
+        .Sql => .Some("--")
+        .Python | .Shell | .Keyed | .Hcl | .Nix | .Dockerfile | .Http => .Some("#")
+        .Json | .Markdown | .Html | .Css | .None => .None
+    }
+}
+
+/// Comment or uncomment every line a caret touches, following the buffer's grammar and keeping every
+/// selection on the text it was on. Uncomments only when every non-blank line already has the prefix.
+pub fn Document.toggle_line_comment(mut d: Document) -> Option<Applied> fails { EditError } {
+    if d.read_only { fail EditError.ReadOnly }
+    let .Some(prefix) = line_comment_prefix(d.style.grammar) else { return .None }
+    let lines: Vec<u64> = []
+    for c in d.selection.cursors() {
+        let range = c.range()
+        let first = d.text.line_col(range.start).line
+        let end = d.text.line_col(range.end)
+        // A selection ending at column zero excludes that next line.
+        let last = if !range.is_empty() && end.column == 0 && end.line > 0 { end.line - 1 } else { end.line }
+        for line in first..last + 1 { lines.push(line) }
+    }
+    lines.sort()
+    lines.dedup()
+    let targets: Vec<(u64, str)> = []
+    for line in lines {
+        let body = d.text.line(line)
+        let indent: u64 = 0
+        while indent < body.len() && (body.byte(indent) == ' ' || body.byte(indent) == '\t') { indent += 1 }
+        let content: view str = body[indent..]
+        if leading_space_bytes(content) == content.len() { continue }
+        targets.push((d.text.line_start(line) + indent, content.to_owned()))
+    }
+    let uncomment = targets.all { t => t.1.starts_with(prefix) }
+    let edits: Vec<Edit> = Vec.with_capacity(targets.len())
+    for (at, content) in targets {
+        if uncomment {
+            let spaced = content.len() > prefix.len() && content.byte(prefix.len()) == ' '
+            edits.push(Edit.delete(Range.new(at, at + prefix.len() + if spaced { 1 } else { 0 })))
+        } else {
+            edits.push(Edit.insert(at, "$prefix "))
+        }
+    }
+    if edits.is_empty() { return .None }
+    let landed = d.selection.mapped { c => Cursor.new(comment_map_offset(edits, c.anchor), comment_map_offset(edits, c.head)) }
+    let t = Transaction.new(move edits, .Replace, d.selection.clone())?
+    d.break_undo_group()
+    .Some(d.apply(t.with_selection_after(move landed))?)
+}
+
+/// Where `offset` lands after `edits`, sorted and in the old coordinates. An offset inside an edited
+/// span lands after that span's new text.
+priv fn comment_map_offset(edits: Vec<Edit>, offset: u64) -> u64 {
+    let shift: i64 = 0
+    for e in edits {
+        if offset < e.range.start { break }
+        if offset <= e.range.end { return byte_offset_shifted(e.range.start, shift) + e.insert.len() }
+        shift += e.insert.len().to_i64() - e.range.len().to_i64()
+    }
+    byte_offset_shifted(offset, shift)
+}

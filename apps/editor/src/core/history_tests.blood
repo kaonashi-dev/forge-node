@@ -1,0 +1,84 @@
+namespace editor
+
+priv fn history_typing(at: u64, text: str) -> Transaction fails { EditError } {
+    let t = Transaction.new([Edit.insert(at, text)], .Input, Selection.caret(at))?
+    t.with_selection_after(Selection.caret(at + text.len()))
+}
+
+priv fn history_inverse(at: u64, len: u64) -> Transaction fails { EditError } {
+    let t = Transaction.new([Edit.delete(Range.new(at, at + len))], .History, Selection.caret(at + len))?
+    t.with_selection_after(Selection.caret(at))
+}
+
+test "consecutive typing becomes one entry whose inverse removes all of it" {
+    let history = History.new()
+    history.record(history_inverse(0, 1)?, history_typing(0, "a")?, 0, 1, 1)
+    history.record(history_inverse(1, 1)?, history_typing(1, "b")?, 1, 2, 2)
+    assert history.stats().undo_entries == 1
+    let .Some((t, state)) = history.pop_undo() else { assert false; return }
+    assert state == 0
+    assert t.edits()[0].range == Range.new(0, 2)
+    assert t.edits()[0].insert == ""
+}
+
+test "typing after a jump starts a new entry" {
+    let history = History.new()
+    history.record(history_inverse(0, 1)?, history_typing(0, "a")?, 0, 1, 1)
+    history.record(history_inverse(9, 1)?, history_typing(9, "b")?, 1, 2, 10)
+    assert history.stats().undo_entries == 2
+}
+
+test "a paste never joins the run before it" {
+    let history = History.new()
+    history.record(history_inverse(0, 1)?, history_typing(0, "a")?, 0, 1, 1)
+    let paste = Transaction.new([Edit.insert(1, "xyz")], .Paste, Selection.caret(1))?
+    history.record(history_inverse(1, 3)?, move paste, 1, 2, 4)
+    assert history.stats().undo_entries == 2
+}
+
+test "typing over a selection then continuing restores the replaced text" {
+    let history = History.new()
+    let overwrite = Transaction.new([Edit.replace(Range.new(0, 3), "a")], .Input, Selection.new(0, 3))?
+    let undo_overwrite = Transaction.new([Edit.replace(Range.new(0, 1), "xyz")], .History, Selection.caret(1))?
+    history.record(move undo_overwrite, move overwrite, 0, 1, 1)
+    history.record(history_inverse(1, 1)?, history_typing(1, "b")?, 1, 2, 2)
+    let .Some((t, _)) = history.pop_undo() else { assert false; return }
+    assert t.edits()[0].range == Range.new(0, 2)
+    assert t.edits()[0].insert == "xyz"
+}
+
+test "recording after an undo drops the redo branch" {
+    let history = History.new()
+    history.record(history_inverse(0, 1)?, history_typing(0, "a")?, 0, 1, 1)
+    assert history.pop_undo().is_some()
+    assert history.can_redo()
+    history.record(history_inverse(0, 1)?, history_typing(0, "z")?, 0, 2, 1)
+    assert !history.can_redo()
+    assert history.stats().retained_bytes == 2
+}
+
+test "discarded redo bytes do not evict the surviving undo branch" {
+    let history = History.new()
+    history.record(history_inverse(0, 1)?, history_typing(0, "a")?, 0, 1, 1)
+    let big = std.text.repeat("x", 64 * 1024)
+    for index in 0..80 {
+        history.seal()
+        history.record(history_inverse(1, big.len())?, history_typing(1, big)?, 1, index + 2, big.len() + 1)
+        assert history.stats().undo_entries == 2
+        assert history.stats().dropped == 0
+        assert history.stats().retained_bytes == 2 + 2 * big.len()
+        assert history.pop_undo().is_some()
+    }
+}
+
+test "the budget drops the oldest entries and says so" {
+    let history = History.new()
+    let big = std.text.repeat("x", 64 * 1024)
+    for index in 0..200 {
+        history.seal()
+        history.record(history_inverse(index, big.len())?, history_typing(index, big)?, index, index + 1, index + big.len())
+    }
+    let stats = history.stats()
+    assert stats.dropped > 0
+    assert stats.retained_bytes <= MAX_HISTORY_BYTES + 4 * big.len()
+}

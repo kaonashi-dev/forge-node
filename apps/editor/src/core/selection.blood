@@ -1,0 +1,170 @@
+namespace editor
+
+// Byte offsets are the internal unit; grapheme columns and display cells are conversions, never a
+// second source of truth. A `Selection` is a set of carets: one is primary, and a mutation applies
+// to all of them in one transaction.
+
+/// A half-open byte range, always normalized so `start <= end`.
+@derive(Copy, Eq, Show, Default)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Range.new(start: u64, end: u64) -> Range {
+    if start <= end { Range { start, end } } else { Range { start: end, end: start } }
+}
+
+pub fn Range.empty(at: u64) -> Range { Range { start: at, end: at } }
+
+pub fn Range.len(r: Range) -> u64 { r.end - r.start }
+
+pub fn Range.is_empty(r: Range) -> bool { r.start == r.end }
+
+pub fn Range.contains(r: Range, offset: u64) -> bool { r.start <= offset && offset < r.end }
+
+/// A 0-based line and a byte column within it.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct LineCol {
+    pub line: u64
+    pub column: u64
+}
+
+pub fn LineCol.new(line: u64, column: u64) -> LineCol { LineCol { line, column } }
+
+/// One caret: `head` is where it is, `anchor` the end it left behind. `goal_column` survives
+/// vertical movement so a run of Up/Down through short lines returns to the column it started from.
+@derive(Copy, Eq, Show, Default)
+pub struct Cursor {
+    pub anchor: u64
+    pub head: u64
+    pub goal_column: Option<u64> = .None
+}
+
+pub fn Cursor.caret(at: u64) -> Cursor { Cursor { anchor: at, head: at } }
+
+pub fn Cursor.new(anchor: u64, head: u64) -> Cursor { Cursor { anchor, head } }
+
+pub fn Cursor.range(c: Cursor) -> Range { Range.new(c.anchor, c.head) }
+
+pub fn Cursor.is_empty(c: Cursor) -> bool { c.anchor == c.head }
+
+/// Collapse to the caret, keeping the goal column.
+pub fn Cursor.collapsed(c: Cursor) -> Cursor { Cursor { anchor: c.head, head: c.head, goal_column: c.goal_column } }
+
+pub fn Cursor.with_head(c: Cursor, head: u64, extend: bool) -> Cursor {
+    Cursor { anchor: if extend { c.anchor } else { head }, head }
+}
+
+/// Shift both ends by a signed byte delta, clamped at zero.
+pub fn Cursor.shifted(c: Cursor, delta: i64) -> Cursor {
+    Cursor { anchor: byte_offset_shifted(c.anchor, delta), head: byte_offset_shifted(c.head, delta), goal_column: c.goal_column }
+}
+
+/// `at + delta`, clamped at zero.
+pub fn byte_offset_shifted(at: u64, delta: i64) -> u64 {
+    let moved = at.to_i64() + delta
+    if moved < 0 { 0 } else { moved.to_u64() }
+}
+
+/// Every caret in the buffer: sorted, non-overlapping, never empty. Two carets that overlap have
+/// no defined result for an edit, so they are merged the moment one is added.
+@derive(Eq, Show)
+pub struct Selection {
+    priv cursors: Vec<Cursor>
+    /// Index into `cursors`, always in range.
+    priv primary: u64 = 0
+}
+
+pub fn Selection.default() -> Selection { Selection.one(Cursor.caret(0)) }
+
+pub fn Selection.caret(at: u64) -> Selection { Selection.one(Cursor.caret(at)) }
+
+pub fn Selection.new(anchor: u64, head: u64) -> Selection { Selection.one(Cursor.new(anchor, head)) }
+
+pub fn Selection.one(cursor: Cursor) -> Selection { Selection { cursors: [cursor], primary: 0 } }
+
+/// Build from carets in any order, merging the ones that touch. `primary` names which of `cursors`
+/// stays primary; it follows its cursor through the sort and through a merge that swallows it.
+pub fn Selection.many(move cursors: Vec<Cursor>, primary: u64) -> Selection {
+    if cursors.is_empty() { return Selection.default() }
+    let keep = cursors.get_cloned(primary) ?? cursors[0]
+    let ordered = move cursors
+    ordered.sort_by_key { c => (c.range().start, c.range().end) }
+    let merged: Vec<Cursor> = Vec.with_capacity(ordered.len())
+    for cursor in ordered {
+        let n = merged.len()
+        // Touching counts: two carets at the same offset are one caret.
+        if n > 0 && cursor.range().start <= merged[n - 1].range().end {
+            let last = merged[n - 1]
+            let range = Range.new(std.num.min(last.range().start, cursor.range().start), std.num.max(last.range().end, cursor.range().end))
+            // Keep the later caret's direction: it is the one the person just moved.
+            merged[n - 1] = if cursor.head >= cursor.anchor { Cursor.new(range.start, range.end) } else { Cursor.new(range.end, range.start) }
+        } else {
+            merged.push(cursor)
+        }
+    }
+    // The carets nearest the primary are the ones being worked on.
+    if merged.len() > MAX_CURSORS {
+        let at = merged.find_index { c => c.range().start >= keep.range().start } ?? 0
+        let half = MAX_CURSORS / 2
+        let start = std.num.min(if at > half { at - half } else { 0 }, merged.len() - MAX_CURSORS)
+        merged = merged.slice(start, start + MAX_CURSORS)
+    }
+    let index = merged.find_index { c => c.range().contains(keep.head) || c.head == keep.head } ?? 0
+    Selection { cursors: move merged, primary: index }
+}
+
+/// Every caret, in document order.
+pub fn Selection.cursors(s: Selection) -> [Cursor] { s.cursors.view_of() }
+
+/// The caret the viewport follows and the status line reports.
+pub fn Selection.primary(s: Selection) -> Cursor { s.cursors[s.primary] }
+
+pub fn Selection.primary_index(s: Selection) -> u64 { s.primary }
+
+pub fn Selection.count(s: Selection) -> u64 { s.cursors.len() }
+
+pub fn Selection.is_multiple(s: Selection) -> bool { s.cursors.len() > 1 }
+
+pub fn Selection.anchor(s: Selection) -> u64 { s.primary().anchor }
+
+pub fn Selection.head(s: Selection) -> u64 { s.primary().head }
+
+pub fn Selection.goal_column(s: Selection) -> Option<u64> { s.primary().goal_column }
+
+/// The primary caret's range. Every other caret has its own.
+pub fn Selection.range(s: Selection) -> Range { s.primary().range() }
+
+/// Whether the primary caret selects nothing.
+pub fn Selection.is_empty(s: Selection) -> bool { s.primary().is_empty() }
+
+/// Whether every caret selects nothing.
+pub fn Selection.all_empty(s: Selection) -> bool { s.cursors.all { c => c.is_empty() } }
+
+pub fn Selection.collapsed(s: Selection) -> Selection { s.mapped { c => c.collapsed() } }
+
+/// Drop back to one caret at the primary's head.
+pub fn Selection.single(s: Selection) -> Selection { Selection.one(s.primary()) }
+
+/// Move the primary caret, dropping every other one, as a plain arrow key does.
+pub fn Selection.with_head(s: Selection, head: u64, extend: bool) -> Selection {
+    Selection.one(s.primary().with_head(head, extend))
+}
+
+/// Rebuild with `f` applied to every caret, re-sorting and merging.
+pub fn Selection.mapped(s: Selection, f: Cursor -> Cursor) -> Selection {
+    let out: Vec<Cursor> = Vec.with_capacity(s.cursors.len())
+    for c in s.cursors { out.push(f(c)) }
+    Selection.many(move out, s.primary)
+}
+
+/// Add a caret, which becomes the primary one.
+pub fn Selection.with_added(s: Selection, cursor: Cursor) -> Selection {
+    let cursors = s.cursors.clone()
+    cursors.push(cursor)
+    Selection.many(move cursors, s.cursors.len())
+}
+
+/// Shift every caret by a signed byte delta: what an edit above the carets does to them.
+pub fn Selection.shifted(s: Selection, delta: i64) -> Selection { s.mapped { c => c.shifted(delta) } }

@@ -1,0 +1,19 @@
+namespace editor
+
+test "edits are sorted and overlaps refused" {
+    let ok = try Transaction.new([Edit.insert(5, "b"), Edit.insert(1, "a")], .Input, Selection.caret(0))
+    assert ok is .Ok(t) && t.edits()[0].range.start == 1
+    let clash = try Transaction.new([Edit.delete(Range.new(0, 4)), Edit.delete(Range.new(2, 6))], .Input, Selection.caret(0))
+    assert clash is .Err(.Overlapping)
+}
+
+test "touching ranges are not an overlap" {
+    let t = try Transaction.new([Edit.delete(Range.new(0, 2)), Edit.delete(Range.new(2, 4))], .ReplaceAll, Selection.caret(0))
+    assert t.is_ok()
+}
+
+test "size delta counts both directions" {
+    let t = Transaction.new([Edit.replace(Range.new(0, 4), "ab")], .Replace, Selection.caret(0))?
+    assert t.size_delta() == -2
+    assert t.retained_bytes() == 6
+}

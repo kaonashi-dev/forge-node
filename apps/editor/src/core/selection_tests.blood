@@ -1,0 +1,56 @@
+namespace editor
+
+priv fn selection_heads(s: Selection) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.cursors() { out.push(c.head) }
+    out
+}
+
+test "a range normalizes a backwards selection" {
+    assert Range.new(7, 2) == Range { start: 2, end: 7 }
+    assert Selection.new(7, 2).range() == Range { start: 2, end: 7 }
+}
+
+test "moving without extending drops the anchor" {
+    let selection = Selection.new(2, 7)
+    assert selection.with_head(9, true).anchor() == 2
+    assert selection.with_head(9, false).anchor() == 9
+}
+
+test "carets are sorted and the primary follows its own" {
+    let selection = Selection.caret(10).with_added(Cursor.caret(2))
+    assert selection_heads(selection) == [2, 10]
+    // The caret just added is the primary.
+    assert selection.head() == 2
+}
+
+test "overlapping carets merge" {
+    let selection = Selection.new(0, 5).with_added(Cursor.new(3, 8))
+    assert selection.count() == 1
+    assert selection.range() == Range.new(0, 8)
+    let touching = Selection.caret(4).with_added(Cursor.caret(4))
+    assert touching.count() == 1
+}
+
+test "a plain move collapses back to one caret" {
+    let many = Selection.caret(0).with_added(Cursor.caret(10))
+    assert many.count() == 2
+    assert many.with_head(5, false).count() == 1
+}
+
+test "the number of carets is capped" {
+    let cursors: Vec<Cursor> = []
+    for n in 0..MAX_CURSORS * 4 { cursors.push(Cursor.caret(n * 2)) }
+    let selection = Selection.many(move cursors, 0)
+    assert selection.count() == MAX_CURSORS
+    // Kept the primary's side.
+    assert selection.cursors()[0].head == 0
+}
+
+test "mapping moves every caret and merges what collides" {
+    let selection = Selection.caret(0).with_added(Cursor.caret(4))
+    let moved = selection.mapped { c => Cursor.caret(c.head + 1) }
+    assert selection_heads(moved) == [1, 5]
+    let collided = selection.mapped { _ => Cursor.caret(2) }
+    assert collided.count() == 1
+}
