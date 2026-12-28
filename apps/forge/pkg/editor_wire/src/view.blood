@@ -1,0 +1,190 @@
+namespace editor_wire
+
+// The window of lines the editor publishes, and the input the GUI sends back. Every count here is
+// clamped by its producer before anything is reserved: both ends are reachable from a resize the
+// other one chose.
+
+/// Most rows one `ViewFrame` may carry: a visible window plus two overscans.
+pub const MAX_VIEW_ROWS: u64 = 512
+
+/// Rows kept mounted above and below the visible window. Fixed, so a long file costs what a short one does.
+pub const VIEW_OVERSCAN: u32 = 24
+
+/// Longest row text that travels; a longer one is cut and marked `truncated`.
+pub const MAX_ROW_BYTES: u64 = 8 * 1024
+
+/// Most spans one row carries; past this the row travels plain rather than not at all.
+pub const MAX_ROW_SPANS: u64 = 256
+
+pub const MAX_DECORATIONS: u64 = 1024
+
+/// Most carets one frame reports, the core's cursor cap.
+pub const MAX_CARETS: u64 = 64
+
+/// Hard cap for one encoded `ViewFrame`, well under `MAX_CONTROL_FRAME`.
+pub const MAX_VIEW_FRAME_BYTES: u64 = 512 * 1024
+
+/// What a frame's rows may cost before the producer stops adding them. The per-row caps do not
+/// compose (`MAX_VIEW_ROWS` rows of `MAX_ROW_BYTES` is four megabytes); this is what bounds a frame,
+/// and half the frame cap leaves room for selections, decorations and the field names.
+pub const VIEW_ROW_BUDGET: u64 = MAX_VIEW_FRAME_BYTES / 2
+
+/// What one span is charged against `VIEW_ROW_BUDGET` on top of its text: the named-map encoding
+/// writes `text` and `scope` for every span. Measured against the encoder, rounded up.
+pub const SPAN_OVERHEAD_BYTES: u64 = 32
+
+/// Most input events one `Input` may carry: a batch this long is a sender that stopped draining.
+pub const MAX_INPUT_EVENTS: u64 = 256
+
+/// Modifier bits on a key or a pointer event.
+pub const MODIFIER_SHIFT: u8 = 1
+pub const MODIFIER_CONTROL: u8 = 2
+pub const MODIFIER_ALT: u8 = 4
+/// Command on macOS, Super elsewhere.
+pub const MODIFIER_META: u8 = 8
+
+/// A run of one row's text that shares a scope.
+@derive(Eq, Show)
+pub struct WireSpan {
+    pub text: str
+    pub scope: Scope = .Plain
+}
+
+/// One line of the window.
+@derive(Eq, Show)
+pub struct ViewRow {
+    /// 0-based line in the document.
+    pub line: u32
+    /// The text was longer than `MAX_ROW_BYTES` and is cut.
+    pub truncated: bool = false
+    /// Concatenated, the spans are the row's text.
+    pub spans: Vec<WireSpan>
+    pub mark: Option<WireMarkKind> = .None
+    /// The worst thing a checker said about this line.
+    pub diagnostic: Option<WireSeverityLevel> = .None
+    /// A fold header hiding this many lines; `Some(0)` is an open fold, `None` starts no block.
+    pub fold: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireSeverityLevel { Error, Warning, Info }
+
+/// A caret: 0-based line, and a 0-based column in UTF-16 code units of that line.
+@derive(Copy, Eq, Show)
+pub struct WireCaret {
+    pub line: u32 = 0
+    pub column: u32 = 0
+}
+
+/// A selected range; the producer drops empty ones.
+@derive(Copy, Eq, Show)
+pub struct WireRange {
+    pub from: WireCaret = WireCaret {}
+    pub to: WireCaret = WireCaret {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireDecorationKind {
+    /// A hit for the live query, or another occurrence of the selected word.
+    Match
+    /// The hit the caret is on.
+    ActiveMatch
+    /// One half of the pair the caret is next to.
+    Bracket
+}
+
+@derive(Copy, Eq, Show)
+pub struct WireDecoration {
+    pub kind: WireDecorationKind
+    pub range: WireRange
+}
+
+/// The window the host chose, and everything painted in it. The GUI drops a frame whose
+/// `doc_version` is older than the one it has.
+@derive(Eq, Show)
+pub struct ViewFrame {
+    pub buffer_id: u64 = 0
+    pub doc_version: u64 = 0
+    /// 0-based first line of `rows`.
+    pub first_line: u32 = 0
+    pub total_lines: u32 = 0
+    /// Lines hidden by folds anywhere in the document.
+    pub hidden_lines: u32 = 0
+    /// Lines hidden by folds above `first_line`.
+    pub hidden_above: u32 = 0
+    /// Ascending, and contiguous except across a fold.
+    pub rows: Vec<ViewRow> = []
+    /// The window stopped short of what was asked, against `VIEW_ROW_BUDGET`.
+    pub clipped: bool = false
+    pub folded: Vec<WireFold> = []
+    pub caret: WireCaret = WireCaret {}
+    /// Every non-empty selected range, primary first.
+    pub selection: Vec<WireRange> = []
+    /// Carets beyond `caret`, in document order.
+    pub extra_carets: Vec<WireCaret> = []
+    pub decorations: Vec<WireDecoration> = []
+}
+
+/// A collapsed block: its 0-based header line, which stays visible, and the lines below it hides.
+@derive(Copy, Eq, Show)
+pub struct WireFold {
+    pub header: u32
+    pub hidden: u32
+}
+
+/// Which lines the GUI is showing. `line_count` is clamped to `MAX_VIEW_ROWS` by the host.
+@derive(Copy, Eq, Show)
+pub struct ViewRequest {
+    pub first_line: u32 = 0
+    pub line_count: u32 = 0
+}
+
+/// A key the GUI captured, by name. A key this build does not know does nothing.
+@derive(Copy, Eq, Show)
+pub enum WireKey {
+    Char(std.text.Char)
+    Enter
+    Tab
+    Backspace
+    Delete
+    Escape
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    PageUp
+    PageDown
+    Insert
+    /// `F1`..`F12`; a larger number is ignored.
+    Function(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireMouseKind { Down, Drag, Up }
+
+/// One thing that happened in the GUI's surface. `modifiers` holds the `MODIFIER_*` bits.
+@derive(Eq, Show)
+pub enum EditorInput {
+    Key { key: WireKey, modifiers: u8 }
+    /// Committed text: a paste, or what an IME composition resolved to.
+    Text(str)
+    /// `column` counts UTF-16 code units, like every column on this wire.
+    Mouse { kind: WireMouseKind, line: u32, column: u32, modifiers: u8 }
+    /// Whole lines, positive downward.
+    Wheel { lines: i32 }
+    Focus(bool)
+    /// Fold or unfold the block this 0-based line heads; a line that heads none does nothing.
+    ToggleFold { line: u32 }
+}
+
+/// A run in no scope.
+pub fn WireSpan.plain(text: str) -> WireSpan { WireSpan { text: text.clone() } }
+
+/// The row's text, reassembled from its spans.
+pub fn ViewRow.text(row: ViewRow) -> str {
+    let out = ""
+    for span in row.spans { out.push(span.text) }
+    out
+}

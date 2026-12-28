@@ -1,0 +1,118 @@
+namespace editor_wire
+
+const GOLD_D_INPUT: str = "81a5496e70757482aa726571756573745f696404a66576656e7473dc001f81a34b657982a36b657981a443686172a16ba96d6f646966696572730381a34b657982a36b657981a443686172a2c3a9a96d6f646966696572730081a34b657982a36b657981a443686172a4f09f9880a96d6f646966696572730c81a34b657982a36b6579a5456e746572a96d6f646966696572730081a34b657982a36b6579a3546162a96d6f646966696572730181a34b657982a36b6579a94261636b7370616365a96d6f646966696572730081a34b657982a36b6579a644656c657465a96d6f646966696572730081a34b657982a36b6579a6457363617065a96d6f646966696572730081a34b657982a36b6579a44c656674a96d6f646966696572730081a34b657982a36b6579a55269676874a96d6f646966696572730081a34b657982a36b6579a25570a96d6f646966696572730081a34b657982a36b6579a4446f776ea96d6f646966696572730081a34b657982a36b6579a4486f6d65a96d6f646966696572730081a34b657982a36b6579a3456e64a96d6f646966696572730081a34b657982a36b6579a6506167655570a96d6f646966696572730081a34b657982a36b6579a850616765446f776ea96d6f646966696572730081a34b657982a36b6579a6496e73657274a96d6f646966696572730081a34b657982a36b657981a846756e6374696f6e0ca96d6f64696669657273ccff81a454657874a670617374656481a454657874a081a54d6f75736584a46b696e64a4446f776ea46c696e6500a6636f6c756d6e00a96d6f646966696572730081a54d6f75736584a46b696e64a444726167a46c696e650ca6636f6c756d6e04a96d6f646966696572730481a54d6f75736584a46b696e64a25570a46c696e65cd012ca6636f6c756d6ece00011170a96d6f646966696572730081a5576865656c81a56c696e6573fd81a5576865656c81a56c696e65730581a5576865656c81a56c696e6573d1ff3881a5576865656c81a56c696e6573ce0001117081a5576865656c81a56c696e6573d28000000081a5466f637573c381a5466f637573c281aa546f67676c65466f6c6481a46c696e6509"
+const GOLD_D_INPUT_EMPTY: str = "81a5496e70757482aa726571756573745f6964c0a66576656e747390"
+const GOLD_D_SET_VIEW: str = "81a75365745669657782aa726571756573745f696405a47669657782aa66697273745f6c696e6578aa6c696e655f636f756e7440"
+const GOLD_E_VIEW_FRAME: str = "81a9566965774672616d6581a56672616d658da96275666665725f696401ab646f635f76657273696f6e09aa66697273745f6c696e651eab746f74616c5f6c696e6573cd0fa0ac68696464656e5f6c696e65730cac68696464656e5f61626f766505a4726f77739186a46c696e651ea97472756e6361746564c3a57370616e739282a474657874a3666e20a573636f7065a74b6579776f726482a474657874a46d61696ea573636f7065a5506c61696ea46d61726ba84d6f646966696564aa646961676e6f73746963a75761726e696e67a4666f6c6403a7636c6970706564c2a6666f6c64656490a5636172657482a46c696e651ea6636f6c756d6e03a973656c656374696f6e90ac65787472615f63617265747390ab6465636f726174696f6e7390"
+const GOLD_E_VIEW_FRAME_FULL: str = "81a9566965774672616d6581a56672616d658da96275666665725f6964cfffffffffffffffffab646f635f76657273696f6e00aa66697273745f6c696e6500ab746f74616c5f6c696e657300ac68696464656e5f6c696e657300ac68696464656e5f61626f766500a4726f77739386a46c696e6500a97472756e6361746564c2a57370616e739a82a474657874a2c3a9a573636f7065a5506c61696e82a474657874a2c3a9a573636f7065a7436f6d6d656e7482a474657874a2c3a9a573636f7065a74b6579776f726482a474657874a2c3a9a573636f7065ae436f6e74726f6c4b6579776f726482a474657874a2c3a9a573636f7065a6537472696e6782a474657874a2c3a9a573636f7065a64e756d62657282a474657874a2c3a9a573636f7065a45479706582a474657874a2c3a9a573636f7065a846756e6374696f6e82a474657874a2c3a9a573636f7065a850726f706572747982a474657874a2c3a9a573636f7065a8436f6e7374616e74a46d61726bc0aa646961676e6f73746963c0a4666f6c64c086a46c696e6501a97472756e6361746564c2a57370616e7390a46d61726ba54164646564aa646961676e6f73746963a54572726f72a4666f6c640086a46c696e6509a97472756e6361746564c2a57370616e739182a474657874a4f09f9880a573636f7065a5506c61696ea46d61726ba744656c65746564aa646961676e6f73746963a4496e666fa4666f6c64c0a7636c6970706564c3a6666f6c6465649182a668656164657201a668696464656e07a5636172657482a46c696e6509a6636f6c756d6e02a973656c656374696f6e9182a466726f6d82a46c696e6500a6636f6c756d6e00a2746f82a46c696e6501a6636f6c756d6e00ac65787472615f6361726574739282a46c696e6500a6636f6c756d6e0182a46c696e65ce00011170a6636f6c756d6ecd012cab6465636f726174696f6e739382a46b696e64a54d61746368a572616e676582a466726f6d82a46c696e6500a6636f6c756d6e00a2746f82a46c696e6500a6636f6c756d6e0182a46b696e64ab4163746976654d61746368a572616e676582a466726f6d82a46c696e6500a6636f6c756d6e00a2746f82a46c696e6500a6636f6c756d6e0082a46b696e64a7427261636b6574a572616e676582a466726f6d82a46c696e6509a6636f6c756d6e00a2746f82a46c696e6509a6636f6c756d6e02"
+const GOLD_E_VIEW_FRAME_DEFAULT: str = "81a9566965774672616d6581a56672616d658da96275666665725f696400ab646f635f76657273696f6e00aa66697273745f6c696e6500ab746f74616c5f6c696e657300ac68696464656e5f6c696e657300ac68696464656e5f61626f766500a4726f777390a7636c6970706564c2a6666f6c64656490a5636172657482a46c696e6500a6636f6c756d6e00a973656c656374696f6e90ac65787472615f63617265747390ab6465636f726174696f6e7390"
+
+// The worst frame a producer honouring `VIEW_ROW_BUDGET` can build: every row at the span cap,
+// every span one character.
+priv fn worst_case_frame() -> ViewFrame {
+    let rows: Vec<ViewRow> = []
+    let spent: u64 = 0
+    for line in 0..MAX_VIEW_ROWS {
+        let spans: Vec<WireSpan> = []
+        for i in 0..MAX_ROW_SPANS {
+            let scope: Scope = if i % 2 == 0 { .Keyword } else { .String }
+            spans.push(WireSpan { text: "x", scope })
+        }
+        let cost = spans.len() + spans.len() * SPAN_OVERHEAD_BYTES
+        if !rows.is_empty() && spent + cost > VIEW_ROW_BUDGET { break }
+        spent += cost
+        rows.push(ViewRow { line: line.to_u32(), spans })
+    }
+    let decorations: Vec<WireDecoration> = []
+    for i in 0..MAX_DECORATIONS {
+        let line = i.to_u32()
+        decorations.push(WireDecoration { kind: .Match, range: WireRange { from: WireCaret { line, column: 0 }, to: WireCaret { line, column: 4 } } })
+    }
+    ViewFrame {
+        buffer_id: 7, doc_version: 42, first_line: 0, total_lines: 100_000, hidden_lines: std.u32.MAX, hidden_above: std.u32.MAX
+        clipped: true, rows, folded: [WireFold { header: 3, hidden: 12 }], caret: WireCaret { line: 1, column: 4 }
+        selection: [WireRange { from: WireCaret { line: 1, column: 0 }, to: WireCaret { line: 2, column: 9 } }]
+        extra_carets: [WireCaret { line: 5, column: 2 }], decorations
+    }
+}
+
+test "a frame built to the budget fits the cap" {
+    let frame = control_encode_editor(.ViewFrame { frame: worst_case_frame() })?
+    assert frame.len() == 234170
+    assert frame.len() <= MAX_VIEW_FRAME_BYTES
+}
+
+test "the row caps alone would allow a frame the channel refuses, which is why the budget exists" {
+    assert MAX_VIEW_ROWS * MAX_ROW_BYTES >= MAX_CONTROL_FRAME
+    assert VIEW_ROW_BUDGET < MAX_VIEW_FRAME_BYTES
+}
+
+test "a frame past the control cap never encodes" {
+    let rows: Vec<ViewRow> = []
+    for line in 0..MAX_VIEW_ROWS { rows.push(ViewRow { line: line.to_u32(), spans: [WireSpan.plain("x".repeat(MAX_ROW_BYTES))] }) }
+    let sent: Result<std.bytes.Bytes, ControlError> = try control_encode_editor(.ViewFrame { frame: ViewFrame { rows } })
+    assert sent is .Err(ControlError.FrameTooLarge { .. })
+}
+
+test "view frames are written as the daemon reads them" {
+    let frame = ViewFrame {
+        buffer_id: 1, doc_version: 9, first_line: 30, total_lines: 4000, hidden_lines: 12, hidden_above: 5, clipped: false
+        rows: [ViewRow {
+            line: 30, truncated: true, mark: .Some(.Modified), diagnostic: .Some(.Warning), fold: .Some(3)
+            spans: [WireSpan { text: "fn ", scope: .Keyword }, WireSpan.plain("main")]
+        }]
+        caret: WireCaret { line: 30, column: 3 }
+    }
+    assert frame.rows[0].text() == "fn main"
+    expect_editor_gold(GOLD_E_VIEW_FRAME, .ViewFrame { frame })?
+    expect_editor_gold(GOLD_E_VIEW_FRAME_DEFAULT, .ViewFrame { frame: ViewFrame {} })?
+}
+
+test "every scope, mark, level, fold and decoration is written by name" {
+    let scopes: Vec<Scope> = [.Plain, .Comment, .Keyword, .ControlKeyword, .String, .Number, .Type, .Function, .Property, .Constant]
+    let spans: Vec<WireSpan> = []
+    for scope in scopes { spans.push(WireSpan { text: "é", scope }) }
+    let frame = ViewFrame {
+        buffer_id: std.u64.MAX, clipped: true
+        rows: [
+            ViewRow { line: 0, spans }
+            ViewRow { line: 1, mark: .Some(.Added), diagnostic: .Some(.Error), fold: .Some(0), spans: [] }
+            ViewRow { line: 9, mark: .Some(.Deleted), diagnostic: .Some(.Info), spans: [WireSpan.plain("😀")] }
+        ]
+        folded: [WireFold { header: 1, hidden: 7 }], caret: WireCaret { line: 9, column: 2 }
+        selection: [WireRange { from: WireCaret { line: 0, column: 0 }, to: WireCaret { line: 1, column: 0 } }]
+        extra_carets: [WireCaret { line: 0, column: 1 }, WireCaret { line: 70000, column: 300 }]
+        decorations: [
+            WireDecoration { kind: .Match, range: WireRange { from: WireCaret { line: 0, column: 0 }, to: WireCaret { line: 0, column: 1 } } }
+            WireDecoration { kind: .ActiveMatch, range: WireRange {} }
+            WireDecoration { kind: .Bracket, range: WireRange { from: WireCaret { line: 9, column: 0 }, to: WireCaret { line: 9, column: 2 } } }
+        ]
+    }
+    expect_editor_gold(GOLD_E_VIEW_FRAME_FULL, .ViewFrame { frame })?
+}
+
+test "the view messages read as the daemon writes them" {
+    let events: Vec<EditorInput> = [
+        .Key { key: .Char(std.text.Char('k')), modifiers: MODIFIER_CONTROL | MODIFIER_SHIFT }
+        .Key { key: .Char(std.text.Char(0xE9)), modifiers: 0 }
+        .Key { key: .Char(std.text.Char(0x1F600)), modifiers: MODIFIER_META | MODIFIER_ALT }
+        .Key { key: .Enter, modifiers: 0 }, .Key { key: .Tab, modifiers: MODIFIER_SHIFT }, .Key { key: .Backspace, modifiers: 0 }
+        .Key { key: .Delete, modifiers: 0 }, .Key { key: .Escape, modifiers: 0 }, .Key { key: .Left, modifiers: 0 }
+        .Key { key: .Right, modifiers: 0 }, .Key { key: .Up, modifiers: 0 }, .Key { key: .Down, modifiers: 0 }
+        .Key { key: .Home, modifiers: 0 }, .Key { key: .End, modifiers: 0 }, .Key { key: .PageUp, modifiers: 0 }
+        .Key { key: .PageDown, modifiers: 0 }, .Key { key: .Insert, modifiers: 0 }, .Key { key: .Function(12), modifiers: 255 }
+        .Text("pasted"), .Text("")
+        .Mouse { kind: .Down, line: 0, column: 0, modifiers: 0 }
+        .Mouse { kind: .Drag, line: 12, column: 4, modifiers: MODIFIER_ALT }
+        .Mouse { kind: .Up, line: 300, column: 70000, modifiers: 0 }
+        .Wheel { lines: -3 }, .Wheel { lines: 5 }, .Wheel { lines: -200 }, .Wheel { lines: 70000 }, .Wheel { lines: std.i32.MIN }
+        .Focus(true), .Focus(false), .ToggleFold { line: 9 }
+    ]
+    expect_daemon_gold(GOLD_D_INPUT, .Input { request_id: .Some(4), events })?
+    expect_daemon_gold(GOLD_D_INPUT_EMPTY, .Input { request_id: .None, events: [] })?
+    expect_daemon_gold(GOLD_D_SET_VIEW, .SetView { request_id: 5, view: ViewRequest { first_line: 120, line_count: 64 } })?
+}
+
+test "the modifier bits are the ones every browser and terminal reports" {
+    assert MODIFIER_SHIFT == 1 && MODIFIER_CONTROL == 2 && MODIFIER_ALT == 4 && MODIFIER_META == 8
+}
