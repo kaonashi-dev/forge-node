@@ -1,0 +1,117 @@
+namespace forge
+
+priv fn updater_app() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.now = 1_000_000
+    s
+}
+
+priv fn soft_release() -> Release {
+    Release { version: "9.8.7", notes: "", kind: .Soft, platform: "darwin-aarch64", url: "https://example.invalid/app.tar.gz", signature: "sig" }
+}
+
+priv fn updates(mut s: App, m: UpdateMsg) { let c = ui.Cmds.new<Msg>(); s.settings_update(.Updates(m), mut c) }
+
+priv fn tick(mut s: App, seconds: u64) {
+    s.now += seconds
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Tick, mut c)
+}
+
+test "a recorded session answers a check without the network" {
+    let s = updater_app()
+    s.updates.fixture = true
+    updates(mut s, .Check)
+    assert s.updates.state == .UpToDate && s.updates.checked_at == s.now && s.errands.is_empty()
+    tick(mut s, UPDATE_CHECK_INTERVAL_S * 2)
+    assert s.errands.is_empty()
+}
+
+test "the first check waits after launch, and the next one six hours" {
+    let s = updater_app()
+    tick(mut s, 1)
+    tick(mut s, UPDATE_LAUNCH_DELAY_S - 1)
+    assert s.errands.is_empty()
+    tick(mut s, 1)
+    assert s.errands == [.CheckUpdates] && s.updates.state == .Checking
+    s.errands.clear()
+    s.release_read(.Ok(.None))
+    assert s.updates.state == .UpToDate && !s.updates.working
+    tick(mut s, UPDATE_CHECK_INTERVAL_S - 1)
+    assert s.errands.is_empty()
+    tick(mut s, 1)
+    assert s.errands == [.CheckUpdates]
+}
+
+test "one check at a time, and asking again checks at once" {
+    let s = updater_app()
+    updates(mut s, .Check)
+    updates(mut s, .Check)
+    assert s.errands == [.CheckUpdates]
+    s.release_read(.Ok(.Some(soft_release())))
+    assert s.updates.state is .Available { version, kind, .. } && version == "9.8.7" && kind == .Soft
+    s.check_for_updates(false)
+    assert s.errands.len() == 1
+    updates(mut s, .Check)
+    assert s.errands.len() == 2
+}
+
+test "Check for Updates… opens General and checks" {
+    let s = updater_app()
+    assert s.bar_items().any({ x => x.tag == "updates" })
+    let m = s.bar_msg("updates")
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, move m, mut c)
+    assert s.center == .Settings && s.settings.page == .General && s.updates.state == .Checking
+}
+
+test "a hard release never reaches the download" {
+    let s = updater_app()
+    s.updates.pending = .Some(Release { kind: .Hard, ..soft_release() })
+    updates(mut s, .Install)
+    assert s.errands.is_empty() && !s.updates.working && s.updates.state is .Failed(why) && why.contains("full installer")
+    s.updates.pending = .Some(soft_release())
+    updates(mut s, .Install)
+    assert s.errands == [.DownloadUpdate] && s.updates.state == .Downloading(0)
+}
+
+test "the row offers what can be done in each state" {
+    let (line, detail, busy) = update_words(.Available { version: "9.8.7", notes: "Tabs.", kind: .Hard }, 0)
+    assert line == "Version 9.8.7 is available." && detail.contains("full installer") && detail.ends_with("Tabs.") && !busy
+    assert update_words(.Downloading(42), 0).0 == "Downloading… 42%" && update_words(.Downloading(42), 0).2
+    assert update_words(.Installed, 2).1.starts_with("2 files with unsaved changes")
+}
+
+test "a build outside an app bundle is never updated in place" {
+    let s = updater_app()
+    s.updates.pending = .Some(soft_release())
+    updates(mut s, .Install)
+    provide { std.sys.Host } { s.begin_update_download() }
+    assert s.updates.job is .None && !s.updates.working
+    assert s.updates.state is .Failed(why) && why.contains("does not run from an app bundle")
+}
+
+test "a check whose server cannot be reached says so" {
+    let s = updater_app()
+    provide { std.sys.Host } {
+        let begun = try {
+            let dir = job_dir("test-${std.time.wall_ns()}")?
+            start_transfer(dir, curl_args("https://127.0.0.1:9/latest-rune.json", dir, MAX_MANIFEST_BYTES, false))?
+            dir
+        }
+        if begun is .Ok(dir) {
+            s.updates.working = true
+            s.updates.job = .Some(UpdateJob { dir: dir.clone(), step: .Manifest })
+            loop (waited: u64 = 0) {
+                s.poll_update()
+                if s.updates.job is .None || waited > 300 { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue(waited + 1)
+            }
+            assert !(std.sys.Fs.exists(dir) ?? true)
+        }
+        assert begun is .Ok(_)
+    }
+    assert s.updates.state is .Failed(why) && why.starts_with("Could not check for updates: ") && !s.updates.working
+}

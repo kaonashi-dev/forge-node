@@ -41,6 +41,7 @@ These differ on purpose for now:
   agent…** opens it as a session of its own, and the Review view does not draw
   the conversation.
 - **Accessibility:** no screen-reader support yet.
+- **Previews:** no text selection, no AVIF, and pictures in Markdown show as links.
 - **Platform:** macOS only, Apple Silicon only.
 
 ## How it is written
@@ -75,6 +76,7 @@ Everything under `src/` is one namespace, `forge`.
 | `agents/` | profiles, launching, continuing and handing over sessions |
 | `review/`, `spec/` | Forge Review; spec runs |
 | `settings/`, `dialogs/` | the settings pages and keymap; palette, prompts, forms |
+| `update/` | the release check, its minisign signature, unpacking and swapping the app |
 | `bench/` | recorded data and measurements |
 
 `look/theme_data`, `look/glyph_data`, `files/icon_data` and

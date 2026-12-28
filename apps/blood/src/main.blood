@@ -214,6 +214,7 @@ priv fn run(args: Args) -> u8 needs { ui.WindowHost, std.sys.Host, ui.desktop.Ho
     s.now = (std.time.wall_ns() / 1_000_000_000).to_u64()
     s.agents.dice = std.rand.seeded(std.time.wall_ns().to_u64())
     let live = args.fixture.len() == 0
+    s.updates.fixture = !live || args.settle_ms > 0 || !args.bench.is_empty()
     if live {
         let _ = wire.pump(mut s)
     } else {
@@ -267,6 +268,7 @@ priv fn run(args: Args) -> u8 needs { ui.WindowHost, std.sys.Host, ui.desktop.Ho
             act_at = std.sys.Clock.now() + 250_000_000
             r.invalidate(ui.app.MAIN)
         }
+        if s.updates.state == .Relaunching { r.request_quit() }
         if args.settle_ms > 0 {
             if std.sys.Clock.now() - started > args.settle_ms * 1_000_000 { r.request_quit() }
             std.sys.Clock.sleep(std.time.millis(4))

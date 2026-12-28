@@ -24,6 +24,7 @@ pub enum SettingsMsg {
     Reload
     Form(ConfigMsg)
     Daemon(DaemonMsg)
+    Updates(UpdateMsg)
     /// Shows a path in Finder.
     Show(str)
 }
@@ -161,6 +162,7 @@ pub fn App.settings_update(mut s: App, move msg: SettingsMsg, mut c: ui.Cmds<Msg
         .Show(path) => s.ask_for(.Reveal(move path))
         .Form(m) => s.config_update(move m, mut c)
         .Daemon(m) => s.daemon_update(move m, mut c)
+        .Updates(m) => s.updates_update(m, mut c)
         .Reload => {
             if s.settings.reloading { return }
             if s.link != .Up { s.notify("Configuration not reloaded: the daemon is offline", true); return }
