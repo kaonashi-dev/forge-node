@@ -1,4 +1,4 @@
-// Converts the Rune client's recorded snapshot into the daemon's wire form, which is what this
+// Converts the recorded snapshot in fixtures/ into the daemon's wire form, which is what this
 // client decodes: ids become 16 raw bytes, everything else keeps its shape.
 //
 //   bun scripts/fixture.ts [snapshot.json] [out.msgpack]

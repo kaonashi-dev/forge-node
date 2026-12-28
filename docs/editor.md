@@ -15,9 +15,9 @@ Three crates build the editor:
 The integrated editor uses the same engine through a private control channel.
 `[editor] surface = "dom"`, the default, paints bounded view frames from a
 headless editor; `"cells"` paints its PTY output as a plain terminal. Neither
-puts a document engine in the window. The Rune client owns the file explorer and the
+puts a document engine in the window. The GUI owns the file explorer and the
 editor chrome. Markdown, CSV, SVG and raster previews have a separate read-only
-surface (`workbench::preview_kind`); editing text opens a `forge-editor` session.
+surface (`preview_kind` in `apps/blood/src/files/preview/preview.blood`).
 
 ## Run it
 
@@ -185,10 +185,8 @@ are described below. The daemon reads `editor.surface` only when it starts:
 `ReloadConfig` names it and keeps the running value until a restart.
 
 - `cells` is everything above: the TUI under the daemon's PTY, painted by the
-  GUI as a passive cell grid. The Rune client treats it as a terminal like any
-  other: the editor's ⌘ chords, its find panel and its chrome are wired to
-  `dom` only. A mouse report carries Control and Alt, and ⌘ as Control, so
-  Ctrl- or ⌘-click still asks for a definition.
+  GUI as a passive cell grid, like any other terminal. The editor's ⌘ chords,
+  its find panel and its chrome belong to `dom` only.
 - `dom` (the default) spawns the same binary with `--headless`. It never enters raw mode and
   never writes a byte of ANSI; the PTY it is still born under carries nothing,
   and stays only because that is how every session is spawned and reaped.
@@ -244,7 +242,7 @@ scrolled height, including folds outside the window, and `hidden_above` is what
 folds above `first_line` remove. `EditorInputEvent::ToggleFold { line }` folds
 or unfolds the block a gutter marker heads, the same as a click on it in the TUI.
 
-The Rune client mounts `editor::view::pane` instead of the terminal pane,
+A GUI that paints `dom` mounts its editor pane instead of the terminal pane,
 chosen from `HelloAck::editor_surface` — the daemon's word, taken at the
 handshake, because the Code region has to know which pane to build before an
 editor session exists. Rows are painted from the daemon's windows of lines;
@@ -252,10 +250,8 @@ editor session exists. Rows are painted from the daemon's windows of lines;
 caret is one element positioned from the row's measured columns: a column is a
 UTF-16 offset, and the editor's own metrics are what turn it into points.
 
-Accessibility is the pane, not a hidden mirror: `role="document"` carries the
-window's text as its value and the caret's line and column in its description.
-Keys go to the pane's own `on_key`; there is no hidden text field and no second
-input path.
+Keys go to the pane itself; there is no hidden text field and no second input
+path.
 
 ## Keys
 
@@ -323,13 +319,13 @@ reach the editor as keys. The same chords zoom terminals and agents
 **Option composes, so the pane reads the key under it.** macOS turns ⌥C into
 `ç`; the editor's Alt chords (Alt-C, Alt-D, Alt-F, Alt-I, Alt-L, Alt-N, Alt-O,
 Alt-P, Alt-W) are recognized by the key's unmodified character
-(`Tx::key_base`) when Option composed something other than ASCII. Every other
+when Option composed something other than ASCII. Every other
 ⌥ character is text: a Spanish layout types `@` with ⌥2 and a German one with
 ⌥L, and an Alt chord the editor does not bind would drop it.
 
-**On a Mac the platform chords reach the editor.** `editor/mod.rs`
-(`command_chord`) maps ⌘S/C/X, ⌘A, ⌘Z, ⇧⌘Z, ⌘F, ⌘G, ⇧⌘G, ⌥⌘F and ⌥⌘L onto the
-editor's own keys. The editor context of `keymap.rs` adds ⌘B, ⌃-, ⌘/, the zoom
+**On a Mac the platform chords reach the editor.** The GUI maps ⌘S/C/X, ⌘A,
+⌘Z, ⇧⌘Z, ⌘F, ⌘G, ⇧⌘G, ⌥⌘F and ⌥⌘L onto the editor's own keys, and its keymap's
+editor context adds ⌘B, ⌃-, ⌘/, the zoom
 chords and Zed's multi-caret chords — ⌘D is the next occurrence (Ctrl-D) and
 ⇧⌘L every occurrence (Alt-L) while an editor has the keyboard; elsewhere ⌘D
 still splits the pane and ⌘B toggles the sidebar. Those are rebindable in
@@ -343,11 +339,9 @@ inserting that character. The native pane's Edit → Copy and right-click
 it extends beyond the visible rows. Dismissing the context menu returns keyboard
 focus to the editor.
 
-⌘V is not a key-table chord. Rune intercepts it before the editor sees it and
-calls the window root's `on_paste`; `AppState::paste` sends the text to the
-active surface — an editor input event, or the terminal's paste path. The
-context menu's **Paste** reads the clipboard through `tx.read_clipboard`, so it
-never depends on the focus proxy. `--read-only` refuses every edit at the
+⌘V is not a key-table chord: the window takes the paste and sends the text to
+the active surface — an editor input event, or the terminal's paste path.
+`--read-only` refuses every edit at the
 transaction entry and says so instead of silently dropping keys.
 
 **The mouse moves the caret.** A left click places the caret; a second click on
@@ -768,34 +762,15 @@ adding it would be trading a known cost for an unknown one.
 
 ## Accessibility
 
-The pane draws its own rows, so its accessibility node is the surface rather
-than a mirror beside it — never a second input path, and never anything read
-back off the cells.
-
-- The pane is `role="document"` with its path as the label and read-only
-  from the buffer; the window's text is its value. It is not a text field:
-  keys go to the pane's `on_key`, and a reader that took it for an input would
-  offer editing keys the surface does not implement.
-- It says `Line 12 of 300, column 4.` plus the flags a person cannot see — read
-  only, unsaved changes, how many carets, how many bytes are selected — and then
-  the caret's line as text.
-- That line is the one piece of document text on the wire. `EditorState` carries
-  `caret_line`, clamped by the editor to 2 KiB and cut on a character boundary,
-  because the GUI has no copy of the buffer and the alternative is reading the
-  cells back out of the grid the editor just drew. An empty line is announced as
-  "blank line": silence is indistinguishable from a failure to announce.
-- A polite live region repeats the editor's transient message — `alpha: 3/41`,
-  `no match`, a save refusal — which is exactly the status row a person looking
-  away from the pane cannot see. A conflict is announced over it, because the
-  daemon is what saw the revision mismatch and the editor was only told a reason.
-- `editor/aria.rs` holds the rules and is tested on its own; the editor pane is
-  wired to them and never reads `viewport.rows`.
-
-What this does **not** claim: VoiceOver does not read every ANSI cell, and the
-mirror is not a document a reader can navigate by character or by word. What it
-does claim is the checklist worth running by hand — open a file and hear its
-path and position, move and hear the line, search and hear `n of m`, save and
-hear the result, and be told when the file changed under the buffer.
+The GUI has no screen-reader support. What the daemon offers one is the
+editor's state, never anything read back off the cells: `EditorState` carries
+`caret_line`, the one piece of document text on the wire, clamped by the editor
+to 2 KiB and cut on a character boundary, because the GUI has no copy of the
+buffer and the alternative is reading the cells back out of the grid the editor
+just drew. The state also carries the caret's line and column, the flags a
+person cannot see — read only, unsaved changes, how many carets, how many bytes
+are selected — and the editor's transient message (`alpha: 3/41`, `no match`, a
+save refusal).
 
 ## Candidates measured
 
@@ -826,10 +801,10 @@ broadcasts `ClipboardStore`. Over that cap nothing leaves: a copy too large for
 the terminal is kept in the register alone and the status row says which limit
 it hit. The renderer writes the escape inside the frame's DEC 2026 synchronized
 update, which is where the PTY test finds it
-(`a_drag_and_ctrl_c_leave_an_osc_52_inside_the_synchronized_update`). The Rune
-host writes the system clipboard itself — off the thread that carries
-keystrokes — and only for a terminal the
-window is showing — the focused one or an open editor pane — because OSC 52 lets
+(`a_drag_and_ctrl_c_leave_an_osc_52_inside_the_synchronized_update`). The GUI
+writes the system clipboard itself, and only for a terminal the window is
+showing (`App.terminal_copied` in `apps/blood/src/terminal/terminal.blood`),
+because OSC 52 lets
 whatever runs in a PTY set the clipboard, and a background agent replacing it
 would be a real hazard. OSC 52's *read* is never answered, by the engine or by
 anyone: it would hand the person's clipboard to the child process.
@@ -841,7 +816,7 @@ agent.
 
 What is left. A rendered Markdown document, a CSV table, an SVG and a raster
 image open as a preview in the window — a terminal cannot draw them, so that
-split is the design rather than a gap. `workbench::preview_kind` decides by
+split is the design rather than a gap. `preview_kind` decides by
 extension, with the same rule the daemon's `ReadImage` uses, because routing a
 file to a preview the daemon will refuse bytes for is worse than opening it as
 text; text is the default, which is every file the grid can show. An SVG is
@@ -856,7 +831,7 @@ the editor's viewport is without keeping a second copy of the text. It is a
 read-out and not a handle — the wheel still goes to the TUI, which owns the
 viewport, and the pane's renderer opts out of hiding the caret for a scrollback
 offset that the editor never moves. `forge-editor` now ships in the bundle
-(`scripts/package-macos`, `scripts/package-linux`), so `[editor] executable`
+(`scripts/package-macos`), so `[editor] executable`
 falling back to a `PATH` lookup resolves in a packaged install and not only in
 a dev checkout.
 
@@ -881,8 +856,8 @@ once the bytes are already resident. The integrated routes are bounded before
 the editor sees them. On `dom` a paste is one `EditorInputEvent::Text`, which
 the daemon cuts to `MAX_EDITOR_TEXT_BYTES` on a character boundary
 (`editor_wire::clamp_text`) before it forwards it. On `cells` the pane pastes
-as any terminal does, and a paste over `MAX_PASTE_BYTES` is refused whole
-(`terminal::input::paste_text`) rather than cut: truncating what somebody
+as any terminal does, and a paste over 1 MiB is refused whole
+(`MAX_PASTE_BYTES` in `apps/blood/src/terminal/terminal.blood`) rather than cut: truncating what somebody
 pasted into a shell is a worse failure than refusing it.
 
 Standalone, the debt stands, and closing it means owning the input loop rather

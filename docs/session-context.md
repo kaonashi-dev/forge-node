@@ -5,8 +5,8 @@ spawns a child — without providers talking to each other.
 
 Source: `crates/daemon/src/context_xfer.rs`, `session_cli.rs`, `core.rs`
 (`SendContext` / `CreateChildSession`); `crates/forge-ctl/src/sessions.rs`;
-GUI: `apps/ui/src/agent_ops.rs` (the `Handoff`, `SpawnChild` and
-`SendContext` forms) and `apps/ui/src/handoff.rs` (the continuation prompt).
+GUI: `apps/blood/src/agents/handoff.blood` (the Continue, Spawn Child and
+Send Context forms and the continuation prompt) and `handoff_view.blood`.
 Domain: `ChildWorkspacePolicy` and `ContextEnvelope` in [domain.md](./domain.md). Protocol: v18+.
 
 ## The rule
@@ -35,7 +35,7 @@ an optional `ContextEnvelope` are Forge state.
 
 Handoff leaves the original session running. The capture is read once when the
 dialog opens; the prompt is built locally and deterministically
-(`handoff::continuation_prompt`), with no summarizer agent, and tells the
+(`continuation_prompt` in `apps/blood/src/agents/handoff.blood`), with no summarizer agent, and tells the
 destination that the capture is reference data and the files on disk win.
 Editing the Focus line rebuilds the prompt from the capture until the person
 edits the prompt itself; from then on their text wins. The launch is an

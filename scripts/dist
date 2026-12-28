@@ -7,16 +7,16 @@
 # machine can own the release build and any Mac of the matching
 # architecture installs the result with nothing but tar:
 #
-#   scripts/dist build [--universal]
+#   scripts/dist build
 #       -> dist/release/forge-<ver>-<os>-<arch>.tar.gz
 #       -> also refreshes dist/macos/Forge Node.app (so a local `open` matches
 #          the tarball; a stale sibling against a newer daemon sticks on
 #          "connecting")
-#   scripts/dist ship <user@host> [--universal | <archive.tar.gz>]
+#   scripts/dist ship <user@host> [<archive.tar.gz>]
 #       -> build (or reuse an existing archive), scp it, print install steps
 #   scripts/dist install <archive.tar.gz> [DEST_DIR]
 #       -> unpack and install on THIS machine
-#   scripts/dist local [--universal] [DEST_DIR]
+#   scripts/dist local [DEST_DIR]
 #       -> build, replace the local macOS app, and relaunch it
 #   scripts/dist --help
 #
@@ -137,7 +137,7 @@ case "$(uname -s)" in
     command -v lipo >/dev/null 2>&1 && archs="$(lipo -archs "$bin" 2>/dev/null || true)"
     if [ -n "$archs" ]; then
       if [ "$host_arch" = x86_64 ] && contains "$archs" arm64 && ! contains "$archs" x86_64; then
-        die "this bundle is arm64-only but this Mac is $host_arch — rebuild with: scripts/dist build --universal"
+        die "this bundle is arm64-only but this Mac is $host_arch; the Blood client has no Intel build"
       fi
       if [ "$host_arch" = arm64 ] && contains "$archs" x86_64 && ! contains "$archs" arm64; then
         note "warning: x86_64-only bundle on Apple Silicon — Rosetta 2 required (softwareupdate --install-rosetta)"

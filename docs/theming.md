@@ -1,12 +1,15 @@
 # Theming
 
 Forge ships the built-in bases `themes.json` lists under `bases`, plus one
-custom slot. The source of truth is `apps/ui/src/theme/themes.json`: each base
-carries its `palette` and its derived `chrome` roles, which
-`apps/ui/src/theme/roles.rs` reads (and derives with `chrome_colors` only for a
-custom theme); `Roles::kit` lays them over a `rune_kit::Kit` and `theme/mod.rs`
-caches the result per base. A view never writes a hex value: it reads a `Kit`
-colour or metric, or a `Roles` colour.
+custom slot. The source of truth is `apps/blood/assets/themes.json`: each base
+carries its `palette`, its `editor` colours and its derived `chrome` roles.
+`apps/blood/scripts/generate.ts` turns it into
+`apps/blood/src/look/theme_data.blood` — one `Theme` per base, the palettes,
+the accents and the `variants` fixture — and `--check` fails the gate when the
+generated file is stale. `Theme` (`look/theme.blood`) names every colour the
+client draws by role; `Palette.theme` (`look/palette.blood`) derives those roles
+from a palette for a custom theme. A view never writes a hex value: it reads a
+`Theme` role or a measure from `look/metrics.blood`.
 
 Default preference: **`calm-dark`**. A `system` preference follows the OS
 appearance (`calm-dark` / `calm-light`). A stored preference is kept, so an
@@ -31,23 +34,23 @@ existing install stays on the base it chose.
 ## Contract
 
 `themes.json` pins the literal palettes and, beside each one, the `chrome`
-block derived from it. `roles::chrome_colors` is the one place that turns a
-palette into panel, border, muted and git colours: a custom theme is derived
-by it at load, and a base is read as stored. The drift test
-(`the_port_derives_what_tokens_ts_emits_for_every_base`) holds every base's
-`chrome` equal to `chrome_colors(palette)`, so changing a base's palette means
-updating its `chrome` block too; run the Rune gate to see which roles moved.
+block derived from it. `Palette.theme` is the one place that turns a palette
+into panel, border, muted and git colours: a custom theme is derived by it, and
+a base is read as stored. The test "the derivation gives every built-in theme
+its own roles" (`look/palette_tests.blood`) holds every base's stored roles
+equal to `Palette.theme` of its palette, so changing a base's palette means
+updating its `chrome` block too; run `scripts/dev blood check` to see which
+roles moved.
 
 ## Runtime switch
 
-`AppState` holds `ui.theme_base` (a base id, `"system"` or a custom slot) and
-the custom document in `ui.custom_theme`. `ui.rs` takes the resolved base's
-cached `Kit` each frame and lays the visual preferences over it
-(`settings::prefs::apply_kit`); `appearance.rs` owns the picker, the accent,
-contrast and import/export, `theme/custom.rs` the custom JSON validation, and
-`theme/preview.rs` the live preview Settings › Appearance draws under them. A
-switch applies immediately; a refused `SetAppState` keeps the new palette on
-screen and shows the error.
+The daemon's app state holds `ui.theme_base` (a base id, `"system"` or a
+custom theme's document) and the custom document in `ui.custom_theme`; every
+client reads the same keys. The client resolves the theme when the preference
+or the system's appearance changes, not per frame. `settings/appearance.blood`
+and `settings/looks.blood` own the picker, the accent, contrast, import/export
+and the live preview; `look/custom_theme.blood` owns the custom JSON and its
+validation. A switch applies immediately.
 
 **Gruvbox** uses warm gray `#32302f` panels and `#3c3836` raised controls over
 the `#282828` canvas, with cream text and a teal accent. Its saved id remains
@@ -69,7 +72,7 @@ Selection never draws a bar down an edge. A chosen row changes its own ground
 attention row takes the same shape in ember with a dot and a 3px halo. A
 selected card warms its border and gains an outer ring. A tab is chosen by a
 raised chip; the open-files strip keeps an accent underline. The card's tab
-strip uses the base's `strip` ground and `strip_rule`, derived in `roles.rs`.
+strip uses the base's `strip` ground and `strip_rule`.
 
 ### Semantic foregrounds
 
@@ -77,7 +80,7 @@ strip uses the base's `strip` ground and `strip_rule`, derived in `roles.rs`.
 - `accent_text`, `danger_text`, `success_text`, `warning_text`,
   `needs_you_text` and `info_text` (each a `Tone`'s `text`) are readable
   foregrounds on UI surfaces.
-- The chrome's `git_*` (`Roles::git`) serve Git labels and file decorations,
+- The chrome's `git_*` roles serve Git labels and file decorations,
   already lifted to read on every chrome ground; the palette's raw git colours
   remain the inputs for diff washes and gutter marks.
 - `text_base` (primary), `text_muted` (rows) and `text_faint` (icons) are
@@ -88,58 +91,63 @@ strip uses the base's `strip` ground and `strip_rule`, derived in `roles.rs`.
 These adjustments run when a theme is resolved. Raw palette values and terminal
 ANSI colours stay available for export and terminal rendering. The role tests
 cover every base; the `variants` fixture in `themes.json` pins custom
-derivations at sampled bases, colours and contrast levels.
+derivations at sampled bases, colours and contrast levels
+(`look/variants_tests.blood`, generated, and `look/palette_tests.blood`).
 
 ## Fonts
 
-The window's families are `editor::metrics::SANS` and `MONO_FAMILIES`: Inter
-(Rune's embedded font) for the chrome, and the platform's monospaced UI font
-(`ui-monospace`, falling back to Inter) for the editor, paths, counts and keys.
-The terminal shapes its own cells with Geist Mono (Regular, Bold, Italic),
-bundled under `apps/ui/assets/` (SIL OFL) by `terminal/shaping.rs`; a character
-Geist Mono lacks falls through per glyph to the system's script fallback, then
-symbol faces, then an installed Nerd Font. Prompt icon glyphs (Nerd Font /
-powerline codepoints such as U+E718) are **not** bundled — shipping a Nerd Font
-patch would roughly 10× the font payload.
+The chrome is set in Inter (Regular, Medium, SemiBold), bundled under
+`apps/blood/assets/fonts/` (SIL OFL) and loaded at startup; without it the
+client falls back to Helvetica Neue. The editor uses the system's monospaced
+face. The terminal draws its cells in Geist Mono (Regular, Bold, Italic),
+bundled beside Inter; a character Geist Mono lacks falls back to the system's
+faces, drawn at its own advance and pinned to its cell. A missing bold face is
+drawn as a second strike. Prompt icon glyphs (Nerd Font / powerline
+Private Use Area codepoints such as U+E718) are **not** bundled — shipping a
+Nerd Font patch would roughly 10× the font payload.
 
 Install [JetBrainsMono Nerd Font](https://github.com/ryanoasis/nerd-fonts) (the
-Mono variant) on the machine that runs the GUI. The terminal looks for it first
-(`PREFERRED_NERD`), then any other monospaced Nerd Font, so its icons fill the
-Private Use Area codepoints no system face covers.
+Mono variant) on the machine that runs the GUI. The terminal looks for it first,
+then GeistMono, FiraCode and Hack Nerd Font Mono (`PROMPT_FONTS` in
+`apps/blood/src/main.blood`), and draws Private Use Area codepoints with the
+first one installed.
 
 ## Controls and chrome
 
-Density (`ui.density`: `compact` or `cozy`) changes row heights and the control
-ladder. Trim (`ui.trim`) is a finish beside Glass, not a density: it lowers
-chrome heights, tightens layout gaps and flattens radius rungs while leaving
-row height, grid padding and circles alone. Glass (`ui.glass`, dark only) uses
-translucent chrome tokens and Rune's system material. UI font size
-(`ui.font_size`, half-pixel steps from 12 to 16) scales the chrome type;
-`ui.reduce_motion` removes transitions and spinner motion.
+Density (`ui.density`: `compact` or `cozy`) changes row heights. Trim
+(`ui.trim`) is a finish beside Glass, not a density: it narrows the sidebar's
+paddings. Glass (`ui.glass`, dark themes only) lets the desktop through the
+sidebar. UI font size (`ui.font_size`, half-point steps from 12 to 16) scales
+the whole window, so rows and icons keep their fit around the text;
+`ui.reduce_motion` (or the system's Reduce Motion) removes transitions. The
+shell's row and file-row heights come from `Chrome.of(density, trim, glass,
+size)` in `look/chrome.blood`.
 
-The type scale is Rune's `Kit.ty`: page title, headings, 13px rows/tabs/body,
-12px captions, and mono for branches, paths, counts and keys. Space and radii
-come from the kit; the shell's row, tab and frame metrics come from
-`ChromeMetrics::of(density, trim)` in `settings/prefs.rs`. The editor keeps
-`ui.editor.font_size` and line spacing; every terminal and agent shares
-`ui.terminal.zoom` (50–200 %).
+The type scale is in `look/metrics.blood`: 13-point chrome text, 11- and
+12-point captions, 14-point dialog prose. Space, control heights and radii are
+fixed rungs in the same file. The editor keeps `ui.editor.font_size` and
+`ui.editor.line_height`; every terminal and agent shares `ui.terminal.zoom`
+(50–200 %).
 
 ## Icons
 
-Every mark is Forge's own glyph set on one 16-grid (`apps/ui/src/glyphs.rs`).
-Language marks are the file-type icons `file_icons.rs` lists, vendored dark and
-light under `apps/ui/assets/lang/` (JetBrains artwork, Apache-2.0; see the
-LICENSE there). They keep their own colours because the colour is the
+Every mark is Forge's own glyph set on one 16-point grid, defined in
+`apps/blood/assets/glyphs.json` and generated into `look/glyph_data.blood`.
+Language marks are the file-type icons `apps/blood/assets/file_icons.json`
+maps by name, prefix, suffix and extension, vendored dark and light under
+`apps/blood/assets/lang/` (JetBrains artwork, Apache-2.0; see the LICENSE
+there). They keep their own colours because the colour is the
 information; a file row picks the set by the base's lightness. Brand marks are
 the provider exception.
 
 ## How to extend
 
-1. Add the theme to `themes` in `apps/ui/src/theme/themes.json` — `label`,
-   `light`, `palette`, `editor` and the `chrome` block `chrome_colors` derives
+1. Add the theme to `themes` in `apps/blood/assets/themes.json` — `label`,
+   `light`, `palette`, `editor` and the `chrome` block `Palette.theme` derives
    from that palette.
 2. Add its id to `bases`, in the order the picker shows them.
-3. Run `scripts/dev ui check`; the role tests cover every base.
+3. Run `bun apps/blood/scripts/generate.ts`, then `scripts/dev blood check`;
+   the role tests cover every base.
 
 ## Custom JSON themes
 

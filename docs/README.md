@@ -24,7 +24,7 @@ must match the code.
 | [actions.md](./actions.md) | project actions: one-click tasks, single instance, ports, readiness, dependencies, `.forge/actions.toml` trust |
 | [worktrees.md](./worktrees.md) | project discovery, managed worktree placement/slugs, create/remove safety rules |
 | [persistence.md](./persistence.md) | SQLite schema, migration rules, startup reconciliation |
-| [ui.md](./ui.md) | the Rune client: module ownership, dependency rules, the window layout, terminal rendering and the keyboard map |
+| [ui.md](./ui.md) | the Blood client: module ownership, the window layout, terminal rendering and the keyboard map |
 | [theming.md](./theming.md) | palettes, theme roles, fonts |
 | [performance.md](./performance.md) | the cost model — what runs per cell, per delta, per frame; the memory, CPU, process and lock rules and the defects behind them |
 | [development.md](./development.md) | prerequisites, commands, running the daemon, testing notes |
@@ -34,8 +34,8 @@ must match the code.
 ## Ten-second mental model
 
 ```
-forge-ui (GUI)  ──UDS + MessagePack──►  forge-daemon  ◄── forgectl
-  Rune, native Rust                         owns PTYs, the only VT engine,   runs, tasks,
+forge-blood (GUI) ──UDS + MessagePack──►  forge-daemon  ◄── forgectl
+  Blood, macOS                              owns PTYs, the only VT engine,   runs, tasks,
   renders cells from a replica              sessions, git, SQLite            reports
 ```
 
@@ -55,12 +55,11 @@ forge-ui (GUI)  ──UDS + MessagePack──►  forge-daemon  ◄── forgec
 
 ## Current status
 
-Backend complete and tested (`scripts/dev check` is the gate). The Rune client
-is complete for the requested local macOS scope: it connects or starts the
-daemon, renders and drives a live PTY, launches the installed agent TUIs,
-reattaches after disconnects, and reports key-to-render latency. Reference
-smoke tests cover real agents, `vim`, `htop`, reconnect and the ≤33 ms
-byte-to-grid budget. Wayland/X11 validation is deliberately deferred and
-remains required before claiming Linux support. `forge-daemon dump` is not
+Backend complete and tested (`scripts/dev check` is the gate). The GUI is the
+Blood client (`apps/blood`), macOS only: it connects to or starts the daemon,
+renders and drives a live PTY, launches the installed agent TUIs and reattaches
+after disconnects. Reference smoke tests cover real agents, `vim`, `htop`,
+reconnect and the ≤33 ms byte-to-grid budget. There is no Linux GUI; the daemon
+and `forgectl` still build there. `forge-daemon dump` is not
 wired; `forge-daemon stats` is a live `GetStats` read. See
 [`../AGENTS.md`](../AGENTS.md) for the invariants contributors must preserve.

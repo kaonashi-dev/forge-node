@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# Build `Forge Node Blood.app`: the experimental Blood client (apps/blood) with
-# this checkout's forge-daemon, forge-editor and forgectl beside it, and zip it
-# as scripts/package-macos zips the Rune app. Unsigned and not notarized.
+# Build `Forge Node Blood.app`, a review bundle of the Blood client (apps/blood)
+# with this checkout's forge-daemon, forge-editor and forgectl beside it, zipped
+# like scripts/package-macos zips Forge Node.app. Unsigned and not notarized.
 #
 #   scripts/blood-app          # dist/blood/Forge Node Blood.app and ForgeNodeBlood-<ver>.zip
 #   scripts/blood-app --open   # build, then open it

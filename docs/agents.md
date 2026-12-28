@@ -355,20 +355,18 @@ restart in memory, not across a daemon restart.
 
 ## Attention (needs-you)
 
-A session row shows attention when an agent's terminal rang and nobody has
-typed into it since (`terminal::host::asks`; a shell's bell is a completion
-beep and never counts), or when a hook reported `waiting` activity
-(`row_status` in `apps/ui/src/app.rs`). Above the tree, the rail's **Needs you**
+A session shows attention when a hook reported `waiting` activity: the
+projects tree marks its checkout, and above the sidebar's view the **Needs you**
 block lists live agent sessions in `waiting`, longest-waiting first with how
-long each has waited (`rail::needs_you`), and the spec runs waiting at a gate. Providers that do not emit BEL on a permission / question prompt get a Forge-owned adapter at launch
+long each has waited (`App.waiting` and `App.draw_needs_you` in
+`apps/blood/src/shell/sidebar.blood`), and the spec runs waiting at a gate. Providers that do not emit BEL on a permission / question prompt get a Forge-owned adapter at launch
 (`crates/agents/src/attention.rs`). Assets live under
 `~/.forge-node/agent-plugins/` (or `$FORGE_HOME/agent-plugins/`; idempotent, content-hashed).
 
 The bell is a *question*, not a notification: `client::Store` keeps it for
 every terminal (`Store::wants_attention`) and spends it only when the user
-types into that terminal (`Store::answer_attention`). Looking at the terminal
-does not answer it, so the mark stays on screen too until the prompt is
-answered. See [terminal.md](./terminal.md#the-pty-loop-daemonsrcterminalrs).
+types into that terminal (`Store::answer_attention`). The GUI does not read
+bells; its attention mark is the `waiting` activity above. See [terminal.md](./terminal.md#the-pty-loop-daemonsrcterminalrs).
 
 | Provider | Injection | Signal |
 |----------|-----------|--------|
