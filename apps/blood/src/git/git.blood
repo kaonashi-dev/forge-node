@@ -66,43 +66,13 @@ pub struct Git {
     /// Projects with a fetch under way, and what the last one said.
     pub fetching: Vec<Id> = []
     pub fetched: Vec<Fetched> = []
-    priv heard: Heard
 }
 
 pub struct Fetched { pub project: Id, pub note: str }
 
-/// The shown terminal's output, as the sign that a command there may have moved the checkout.
-@derive(Copy)
-priv struct Heard {
-    seq: u64 = 0
-    /// When output not yet measured first arrived, and when the last measurement was asked for.
-    since: Option<u64> = .None
-    asked: u64 = 0
-}
-
 pub fn Git.new() -> Git {
-    Git { pane: DiffPane {}, message: TextArea.new(RAIL_W - AREA_PAD * 2.0, MESSAGE_ROWS), compare: Compare {}, pr: OpenPr {}, conflict: ConflictView {}, heard: Heard {} }
+    Git { pane: DiffPane {}, message: TextArea.new(RAIL_W - AREA_PAD * 2.0, MESSAGE_ROWS), compare: Compare {}, pr: OpenPr {}, conflict: ConflictView {} }
  }
-
-/// The daemon acknowledges a second request within 2 s without measuring anything.
-const MEASURE_GAP_S: u64 = 3
-/// A command that never goes quiet, such as a server, is measured this often.
-const MEASURE_CAP_S: u64 = 10
-
-/// Once a second. The daemon runs `git status` only when asked, so a command's effect on the
-/// checkout is asked for once its output has been quiet for a tick.
-pub fn App.git_tick(mut s: App) {
-    if s.workspace.is_none() || s.link != .Up { return }
-    let moved = s.term.grid.seq != s.git.heard.seq
-    s.git.heard.seq = s.term.grid.seq
-    if moved && s.git.heard.since.is_none() { s.git.heard.since = .Some(s.now) }
-    let .Some(since) = s.git.heard.since else { return }
-    if moved && s.now < since + MEASURE_CAP_S { return }
-    if s.now < s.git.heard.asked + MEASURE_GAP_S { return }
-    s.git.heard.since = .None
-    s.git.heard.asked = s.now
-    s.send(.RefreshStatus { workspace: s.workspace })
-}
 
 priv fn App.git_visible(s: App) -> bool { s.center == .Diff || s.center == .File || (s.sidebar && (s.rail == .Git || s.rail == .Files)) }
 

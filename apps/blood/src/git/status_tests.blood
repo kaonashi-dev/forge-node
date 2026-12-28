@@ -1,0 +1,99 @@
+namespace forge
+
+const ST_A: Id = Id { hi: 3, lo: 1 }
+
+test "a command is measured once its output has settled, and once" {
+    let r = StatusRefresh {}
+    r.command_sent(ST_A, 100)
+    r.output(ST_A, 101)
+    assert r.take_due(101).is_empty()
+    assert r.take_due(102) == [ST_A]
+    assert r.take_due(110).is_empty()
+}
+
+test "output without a command measures nothing" {
+    let r = StatusRefresh {}
+    r.output(ST_A, 100)
+    assert r.take_due(200).is_empty()
+}
+
+test "a command that never goes quiet is measured at the cap" {
+    let r = StatusRefresh {}
+    r.command_sent(ST_A, 100)
+    for t in 101u64..110 {
+        r.output(ST_A, t)
+        assert r.take_due(t).is_empty()
+    }
+    r.output(ST_A, 110)
+    assert r.take_due(110) == [ST_A]
+}
+
+test "a command right after a measurement waits out the daemon's gap" {
+    let r = StatusRefresh {}
+    r.request(ST_A, 100)
+    assert r.take_due(100) == [ST_A]
+    r.command_sent(ST_A, 100)
+    assert r.take_due(101).is_empty() && r.take_due(102).is_empty()
+    assert r.take_due(103) == [ST_A]
+}
+
+priv fn measured(s: App) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for r in s.outbox { if r is .RefreshStatus { workspace } { out.push(workspace) } }
+    out
+}
+
+test "a return in the second pane measures that pane's checkout once it is quiet" {
+    let x = Screen.new()
+    let project = x.app.store.projects[0].id
+    let other = Id { hi: 7, lo: 12 }
+    let beside = Id { hi: 7, lo: 22 }
+    x.app.store.workspaces.push(Workspace { id: other, project, branch: "feature" })
+    x.app.store.sessions.push(Session { id: beside, workspace: other, terminal: Id { hi: 7, lo: 32 } })
+    x.app.split_pane()
+    x.app.split_ready(beside)
+    x.app.now = 100
+    x.app.status_tick()
+    x.app.outbox.clear()
+    x.tell(.Term(.Bytes(text_bytes("git switch main\r"))))
+    assert x.app.outbox.len() == 1 && x.app.outbox[0] is .Input { terminal, .. } && terminal == Id { hi: 7, lo: 32 }
+    x.app.status_tick()
+    x.app.term.grid.seq += 1
+    x.app.now = 101
+    x.app.status_tick()
+    assert measured(x.app).is_empty()
+    x.app.now = 102
+    x.app.status_tick()
+    assert measured(x.app) == [other]
+}
+
+test "typing without a return measures nothing" {
+    let x = Screen.new()
+    x.app.now = 100
+    x.tell(.Term(.Bytes(text_bytes("git sta"))))
+    x.app.now = 120
+    x.app.status_tick()
+    assert measured(x.app).is_empty()
+}
+
+test "coming back to the front measures every checkout of the project on screen" {
+    let x = Screen.new()
+    let here = x.app.workspace
+    let project = x.app.store.projects[0].id
+    let tree = Id { hi: 7, lo: 13 }
+    let elsewhere = Id { hi: 7, lo: 14 }
+    x.app.store.workspaces.push(Workspace { id: tree, project, branch: "tree" })
+    x.app.store.workspaces.push(Workspace { id: elsewhere, project: Id { hi: 7, lo: 2 }, branch: "main" })
+    x.app.now = 100
+    let info = ui.WindowInfo { w: WIN_W, h: WIN_H, focused: true }
+    x.tell(.Resized(info))
+    assert measured(x.app) == [here, tree]
+    x.tell(.Resized(info))
+    assert measured(x.app).len() == 2
+    x.tell(.Resized(ui.WindowInfo { w: WIN_W, h: WIN_H, focused: false }))
+    x.tell(.Resized(info))
+    assert measured(x.app).len() == 2
+    x.app.now = 103
+    x.app.status_tick()
+    assert measured(x.app).len() == 4
+}

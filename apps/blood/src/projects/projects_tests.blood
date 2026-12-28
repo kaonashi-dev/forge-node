@@ -494,3 +494,19 @@ test "Choose… asks for the folder chooser, and its answer fills the field" {
     answer_with(mut s, "/dev/picked")
     assert s.outbox[0] is .AddProjectToGroup { path, .. } && path == "/dev/picked"
 }
+
+test "a double click on a session's row asks for its new name, and on a checkout's does not" {
+    let x = Rack.new()
+    let .Some(ix) = x.app.projects.tree.lines.find_index({ l => l.spot == .Session(API) }) else { assert false; return }
+    let (cx, cy) = x.line_at(ix - 1)
+    for _ in 0..2 { x.input(.Down { x: cx, y: cy }); x.input(.Up { x: cx, y: cy }) }
+    assert x.app.dialog == .None
+    x.wait(1000)
+    let (px, py) = x.line_at(ix)
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.dialog == .None && x.app.session == API
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.dialog == .Prompt && x.app.ask.prompt is .Some(p) && p.act is .RenameSession(id) && id == API
+}

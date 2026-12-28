@@ -1,0 +1,116 @@
+namespace forge
+
+priv enum Wired { Text(str), Ident(Id), Num(u64), Map(Vec<(str, Wired)>) }
+
+priv fn Wired.write(v: Wired, mut w: msgpack.Writer) fails { msgpack.Error } {
+    match v {
+        .Text(t) => w.write_str(t)?
+        .Ident(id) => w.write_bin(id.bytes())?
+        .Num(n) => w.write_uint64(n)
+        .Map(pairs) => {
+            w.write_map_len(pairs.len().to_u32())
+            for i in 0..pairs.len() { w.write_str(pairs[i].0)?; pairs[i].1.write(mut w)? }
+        }
+    }
+}
+
+priv fn Screen.hear(mut x: Screen, name: str, v: Wired) fails { msgpack.Error } {
+    let w = msgpack.Writer.with_capacity(512)
+    v.write(mut w)?
+    let d = msgpack.Doc.decode(w.finish())?
+    x.app.on_event(d, name, d.root())
+}
+
+/// The screen's one session as an agent of `claude`.
+priv fn agent_screen() -> Screen {
+    let x = Screen.new()
+    x.app.store.sessions[0].kind = .Agent
+    x.app.store.sessions[0].provider = "claude"
+    x.input(.Focus { id: pane_node(false) })
+    x.app.outbox.clear()
+    x
+}
+
+priv fn agent_wire(x: Session, state: Wired, activity: str) -> Wired {
+    .Map([
+        ("id", .Ident(x.id)), ("workspace_id", .Ident(x.workspace)), ("kind", .Text("Agent")), ("terminal_id", .Ident(x.terminal))
+        ("agent_provider_id", .Text("claude")), ("state", state.clone()), ("activity", .Map([("state", .Text(activity.clone()))]))
+    ])
+}
+
+test "an agent that rang needs you until something is typed into it" {
+    let x = agent_screen()
+    let bell = Wired.Map([("terminal_id", .Ident(x.app.store.sessions[0].terminal))])
+    x.hear("TerminalBell", bell)?
+    x.hear("TerminalBell", Wired.Map([("terminal_id", .Ident(x.app.store.sessions[0].terminal))]))?
+    assert x.app.store.rang.len() == 1 && x.app.store.needs_you(x.app.store.sessions[0]) && x.app.waiting() == [0u64]
+    x.input(.Commit { text: "y" })
+    assert x.app.store.rang.is_empty() && !x.app.store.needs_you(x.app.store.sessions[0]) && x.app.waiting().is_empty()
+}
+
+test "a shell's bell is a beep, and a bell is forgotten with its session" {
+    let x = Screen.new()
+    let session = x.app.store.sessions[0].id
+    x.hear("TerminalBell", Wired.Map([("terminal_id", .Ident(x.app.store.sessions[0].terminal))]))?
+    assert !x.app.store.needs_you(x.app.store.sessions[0])
+    x.hear("SessionRemoved", Wired.Map([("session_id", .Ident(session))]))?
+    assert x.app.store.rang.is_empty()
+}
+
+test "an agent's turn ending asks for its checkout's status at once" {
+    let x = agent_screen()
+    x.app.now = 100
+    x.app.store.sessions[0].activity = .Working
+    let one = x.app.store.sessions[0].clone()
+    x.hear("SessionUpdated", agent_wire(one, .Text("Running"), "working"))?
+    assert x.app.outbox.is_empty()
+    x.hear("SessionUpdated", agent_wire(one, .Text("Running"), "waiting"))?
+    assert x.app.outbox.len() == 1 && x.app.outbox[0] is .RefreshStatus { workspace } && workspace == one.workspace
+    x.hear("SessionUpdated", agent_wire(one, .Text("Running"), "idle"))?
+    assert x.app.outbox.len() == 1
+}
+
+test "how a session ended is read from its state" {
+    let x = agent_screen()
+    let one = x.app.store.sessions[0].clone()
+    x.hear("SessionUpdated", agent_wire(one, .Map([("Failed", .Map([("reason", .Text("no such binary"))]))]), "idle"))?
+    assert x.app.store.sessions[0].state_label() == "no such binary"
+    x.hear("SessionUpdated", agent_wire(one, .Map([("Exited", .Map([("signal", .Num(9))]))]), "idle"))?
+    assert x.app.store.sessions[0].state_label() == "signal 9"
+    x.hear("SessionUpdated", agent_wire(one, .Map([("Exited", .Map([("code", .Num(2))]))]), "idle"))?
+    assert x.app.store.sessions[0].state_label() == "exited 2"
+    x.hear("SessionUpdated", agent_wire(one, .Map([("Exited", .Map([("code", .Num(0))]))]), "idle"))?
+    assert x.app.store.sessions[0].state_label() == "finished"
+    x.hear("SessionUpdated", agent_wire(one, .Text("Orphaned"), "idle"))?
+    assert x.app.store.sessions[0].state_label() == "orphaned"
+}
+
+test "a prompt's title becomes a home-relative path" {
+    assert prompt_path("me@mac:/Users/me/dev/forge") == .Some("~/dev/forge")
+    assert prompt_path("me@mac:/home/me") == .Some("~")
+    assert prompt_path("me@mac: /srv/app") == .Some("/srv/app")
+    assert prompt_path("vim README.md") is .None
+    assert prompt_path("me@:/tmp") is .None
+}
+
+test "a title prefers the person's, then the terminal's, then what the session is" {
+    let x = Session { id: Id { hi: 1, lo: 1 }, workspace: Id { hi: 1, lo: 2 }, user_title: "mine", term_title: "osc" }
+    assert x.label() == "mine"
+    x.user_title = "  "
+    assert x.label() == "osc"
+    x.term_title = " "
+    assert x.label() == "Shell"
+    x.term_title = "dev@mbp:/Users/dev/acme/admin-portal"
+    assert x.label() == "Shell ~/acme/admin-portal"
+    x.kind = .Agent
+    x.provider = "cursor"
+    assert x.label() == "dev@mbp:/Users/dev/acme/admin-portal"
+    x.term_title = ""
+    assert x.label() == "cursor"
+    x.kind = .Task
+    x.provider = ""
+    assert x.label() == "Task"
+    x.run = .Some(ActionRun { action: Id { hi: 2, lo: 2 }, label: "dev server" })
+    x.term_title = "vite"
+    assert x.label() == "dev server"
+}

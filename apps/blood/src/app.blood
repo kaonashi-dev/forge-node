@@ -156,6 +156,9 @@ pub struct App {
     pub now: u64 = 0
     pub win_w: f32 = WIN_W
     pub win_h: f32 = WIN_H
+    /// The window is in front, as the toolkit last said.
+    pub active: bool = false
+    pub status: StatusRefresh = StatusRefresh {}
     pub term: Term
     pub files: Files
     pub git: Git
@@ -332,13 +335,16 @@ pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
             let now = s.now
             s.notices.retain { n => now < n.at + (if n.error { NOTICE_ERROR_S } else { NOTICE_S }) }
             s.work_ticked()
-            s.git_tick()
+            s.status_tick()
             s.updates_ticked()
         }
         .Resized(info) => {
             s.win_w = info.w
             s.win_h = info.h
             if !info.focused { s.term_let_go(); s.sessions_let_go() }
+            let back = info.focused && !s.active
+            s.active = info.focused
+            if back { s.came_to_front() }
             s.fit_center()
             s.config_resized()
         }
@@ -557,7 +563,10 @@ pub fn App.on_failure(mut s: App, move req: Req, message: str) {
 
 /// An event other than terminal output, which the loop applies without building a document.
 pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    let updated = if name == "SessionUpdated" { get_id(d, body, "id") } else { Id.none() }
+    let was_working = s.working(updated)
     if s.store.apply_event(d, name, body) {
+        if was_working && !s.working(updated) && s.store.session_ix(updated) is .Some(ix) { s.turn_ended(s.store.sessions[ix].workspace) }
         s.work_store_changed()
         s.ask_store_changed()
         if name == "AgentDetectionChanged" { s.agents.detecting = false }
@@ -596,6 +605,11 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
         "DaemonShuttingDown" => if s.hold == .None && s.settings.restarting == 0 { s.notify("The daemon is shutting down", true) }
         _ => ()
     }
+}
+
+priv fn App.working(s: App, session: Id) -> bool {
+    let .Some(ix) = s.store.session_ix(session) else { return false }
+    s.store.sessions[ix].activity == .Working
 }
 
 /// Runs one `--act` step, `<area> <words>`: what a click would do, for headless pictures and tests.

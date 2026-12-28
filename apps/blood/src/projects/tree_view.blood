@@ -1,5 +1,7 @@
 namespace forge
 
+const META_SHARE: f32 = 0.4
+
 /// A guide hangs under the middle of the parent's leading mark, and its children one step in.
 const GUIDE_X: f32 = SPACE_2 + ICON_SMALL / 2.0
 const TREE_STEP: f32 = 16.0
@@ -133,7 +135,22 @@ priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
             .Review(id) => s.review_row(mut v, x, id, spec)
             .Session(id) => s.session_row(mut v, x, id, spec)
         }
-        v.on_click(.Projects(.Press(x.spot)))
+        if !(x.spot is .Session(_)) { v.on_click(.Projects(.Press(x.spot))) }
+    }
+    if x.spot is .Session(id) { s.session_row_input(mut v, id) }
+}
+
+/// A session's row opens it on a press and renames it on a second one. A click control would hide
+/// the count, and a row with its own handler hears the wheel and a right click before the list, so
+/// it answers those as the list would.
+priv fn App.session_row_input(s: App, mut v: ui.View<Msg>, id: Id) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(if clicks == 2 { .AskRename(id) } else { .Projects(.Press(.Session(id))) })
+            .Down { button: .Right, .. } => .Send(.OpenMenu(Menu { of: .Session(id), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+            .Wheel { dy, precise, .. } => s.sidebar_wheel(e, .Some(wheel_on(dy, precise)))
+            _ => .Pass
+        }
     }
 }
 
@@ -263,9 +280,10 @@ priv fn App.session_row(s: App, mut v: ui.View<Msg>, line: TreeLine, id: Id, spe
     let t: view Theme = s.theme
     let x = s.store.sessions[line.ix]
     let on = s.left_session() == id && s.center == .Session
-    let waiting = x.live() && x.activity == .Waiting
-    let meta = if waiting { "Needs you" } else if x.live() { "" } else if x.state == .Failed { "failed" } else { "exited" }
+    let waiting = s.store.needs_you(x)
     let small = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)
+    // A failure's reason can be a sentence; the title keeps most of the row.
+    let meta = if waiting { "Needs you" } else if x.live() { "" } else { elide(mut v, x.state_label(), small, spec.width * META_SHARE) }
     let meta_w = if meta.len() > 0 { v.measure_text(meta, small) } else { 0.0 }
     list_row(mut v, "row", RowSpec { emphasis: .Quiet, selected: on, before: ICON_ROW, after: meta_w, ..spec }, x.label(), t, { mut v =>
         let mark = session_glyph(x, on)

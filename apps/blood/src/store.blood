@@ -22,6 +22,9 @@ pub struct Store {
     /// What each provider says is left of a subscription.
     pub allowances: Vec<Allowance> = []
     pub app_state: Vec<(str, str)> = []
+    /// Terminals that rang their bell and have not been typed into since. Every terminal is kept,
+    /// not only one on screen: an agent that asks while it is watched still waits once it is not.
+    pub rang: Vec<Id> = []
     /// Bumped by every change, so derived rows rebuild only when something moved.
     pub rev: u64 = 0
 }
@@ -52,6 +55,34 @@ pub fn Store.workspace_ix(s: Store, id: Id) -> Option<u64> {
 pub fn Store.session_ix(s: Store, id: Id) -> Option<u64> {
     for i in 0..s.sessions.len() { if s.sessions[i].id == id { return .Some(i) } }
     .None
+}
+
+/// The checkout of the session a terminal belongs to.
+pub fn Store.workspace_of(s: Store, terminal: Id) -> Option<Id> {
+    if terminal.is_none() { return .None }
+    for x in s.sessions { if x.terminal == terminal { return .Some(x.workspace) } }
+    .None
+}
+
+/// A running session waiting on a person: its agent said so, or rang and nobody typed since. A
+/// shell's bell is only a beep.
+pub fn Store.needs_you(s: Store, x: Session) -> bool {
+    if !x.live() { return false }
+    x.activity == .Waiting || (x.provider.len() > 0 && !x.terminal.is_none() && s.rang.contains(x.terminal))
+}
+
+/// Typing into a terminal answers its bell; true when it had rung.
+pub fn Store.answer(mut s: Store, terminal: Id) -> bool {
+    let had = s.rang.len()
+    s.rang.retain { t => t != terminal }
+    if s.rang.len() == had { return false }
+    s.rev += 1
+    true
+}
+
+priv fn Store.forget_gone_bells(mut s: Store) {
+    let live: Vec<Id> = [x.terminal for x in s.sessions]
+    s.rang.retain { t => live.contains(t) }
 }
 
 /// The kept value of an interface choice, empty when nobody made it.
@@ -133,6 +164,7 @@ pub fn Store.apply_snapshot(mut s: Store, d: msgpack.Doc, n: msgpack.Node) {
         while it.next() is .Some(x) { s.external.push(decode_external(d, x)) }
     }
     if d.get(n, "pull_requests") is .Some(p) { s.read_pulls(d, p) }
+    s.forget_gone_bells()
     s.rev += 1
 }
 
@@ -198,6 +230,12 @@ pub fn Store.apply_event(mut s: Store, d: msgpack.Doc, name: str, n: msgpack.Nod
         "SessionRemoved" => {
             let id = get_id(d, n, "session_id")
             s.sessions.retain { x => x.id != id }
+            s.forget_gone_bells()
+        }
+        "TerminalBell" => {
+            let terminal = get_id(d, n, "terminal_id")
+            if terminal.is_none() || s.rang.contains(terminal) { return true }
+            s.rang.push(terminal)
         }
         "ProjectActionsChanged" => {
             let id = get_id(d, n, "project_id")

@@ -61,7 +61,8 @@ pub fn encode_key(key: ui.KeyIn, m: ui.Mods, app_cursor: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     if m.cmd { return out }
     match key {
-        .Enter => { if m.opt { out.push(27) }; out.push(13) }
+        // Agent prompts read ESC CR as a newline that does not submit; CSI-u is not spoken here.
+        .Enter => { if m.opt || m.shift { out.push(27) }; out.push(13) }
         .Tab => if m.shift { out.append_copy(b"\x1b[Z") } else { out.push(9) }
         .Escape => out.push(27)
         .Backspace => { if m.opt { out.push(27) }; out.push(if m.ctrl { 8 } else { 127 }) }
@@ -129,14 +130,34 @@ priv fn ends_with(bytes: Vec<u8>, tail: Vec<u8>) -> bool {
     true
 }
 
-/// An SGR mouse report; `button` already carries the wheel and motion bits.
-pub fn mouse_bytes(button: u64, col: u64, row: u64, press: bool) -> Vec<u8> {
-    let out = text_bytes("\x1b[<")
-    push_num(mut out, button)
-    out.push(';')
-    push_num(mut out, col + 1)
-    out.push(';')
-    push_num(mut out, row + 1)
-    out.push(if press { 'M' } else { 'm' })
+@derive(Copy, Eq, Show)
+pub enum MouseKind { Press, Release, Motion }
+
+/// The button code of a pointer that moves with none held.
+pub const NO_BUTTON: u64 = 3
+pub const WHEEL_UP: u64 = 64
+pub const WHEEL_DOWN: u64 = 65
+
+/// A mouse report in the encoding the program asked for; empty when its mode does not report this.
+/// `button` is xterm's code (0 left, 1 middle, 2 right, 3 none, 64/65 the wheel); ⌘ reports as ⌃.
+pub fn mouse_bytes(button: u64, kind: MouseKind, col: u64, row: u64, m: ui.Mods, modes: Modes) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if modes.mouse == 0 || (kind == .Motion && modes.mouse == 1) { return none }
+    if kind == .Motion && button == NO_BUTTON && modes.mouse < 3 { return none }
+    let code = button + (if kind == .Motion { 32 } else { 0 }) + (if m.shift { 4 } else { 0 }) + (if m.opt { 8 } else { 0 }) + (if m.ctrl || m.cmd { 16 } else { 0 })
+    if modes.mouse_sgr {
+        let out = text_bytes("\x1b[<")
+        push_num(mut out, code)
+        out.push(';')
+        push_num(mut out, col + 1)
+        out.push(';')
+        push_num(mut out, row + 1)
+        out.push(if kind == .Release { 'm' } else { 'M' })
+        return out
+    }
+    // X10 has no release of its own: it is button 3 with the motion and modifier bits kept.
+    let sent = if kind == .Release { 3 + code - (code & 3) } else { code }
+    let out = text_bytes("\x1b[M")
+    for n in [sent, col + 1, row + 1] { out.push(std.num.min(32 + n, 255).to_u8()) }
     out
 }

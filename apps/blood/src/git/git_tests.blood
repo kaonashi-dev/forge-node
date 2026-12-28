@@ -323,24 +323,6 @@ test "clicks, the wheel and keys reach the rail, the message and the diff" {
     assert s.outbox[0] is .Commit { message, .. } && message == "Fix it"
 }
 
-test "terminal output asks for one measurement once it goes quiet" {
-    let s = ready()
-    s.link = .Up
-    s.now = 100
-    s.git_tick()
-    s.term.grid.seq = 5
-    s.git_tick()
-    s.now = 101
-    s.term.grid.seq = 9
-    s.git_tick()
-    assert s.outbox.len() == 0
-    s.now = 102
-    s.git_tick()
-    assert s.outbox[0] is .RefreshStatus { workspace } && workspace == s.workspace
-    s.now = 103
-    s.git_tick()
-    assert s.outbox.len() == 1
-}
 
 /// `CommitMessageDrafted`'s body as the daemon encodes it; an empty title sends no draft.
 priv fn encode_draft(workspace: Id, title: str, body: str, error: str) -> msgpack.Doc fails { msgpack.Error } {
