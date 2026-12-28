@@ -1,5 +1,7 @@
 // Writes `pkg/proto/src/version_data.blood` from crates/protocol, so the Blood daemon and its
-// clients speak the same version and caps as the Rust one. `--check` only compares.
+// clients speak the same version and caps as the Rust one. `--check` only compares, and also fails
+// when a message enum gained, lost or reshaped a variant on one side only: the version would
+// then match while the shapes do not.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -30,6 +32,47 @@ pub const MAX_FRAME_SIZE: u64 = ${constant(framing, "MAX_FRAME_SIZE")}
 `;
 }
 
+// Variant name → its field names, read off a 4-space-indented enum body in either language.
+function variants(source: string, name: string): Map<string, string[]> {
+  const start = source.indexOf(`pub enum ${name} {`);
+  if (start < 0) throw new Error(`no enum ${name}`);
+  const out = new Map<string, string[]>();
+  let current: string[] | null = null;
+  for (const line of source.slice(start).split("\n").slice(1)) {
+    if (line.startsWith("}")) break;
+    const variant = line.match(/^    ([A-Z]\w*)\s*(\{|\(|,|$)(.*)$/);
+    if (variant) {
+      current = [];
+      out.set(variant[1], current);
+      if (variant[2] === "{") current.push(...[...variant[3].matchAll(/(\w+):/g)].map((m) => m[1]));
+      continue;
+    }
+    const field = line.match(/^        (?:pub )?(\w+):/);
+    if (field && current) current.push(field[1].replace(/^r#/, ""));
+  }
+  return out;
+}
+
+function enumDrift(): string[] {
+  const enums: [string, string, string][] = [
+    ["Request", "crates/protocol/src/request.rs", "pkg/proto/src/request.blood"],
+    ["Response", "crates/protocol/src/response.rs", "pkg/proto/src/response.blood"],
+    ["DaemonEvent", "crates/protocol/src/event.rs", "pkg/proto/src/event.blood"],
+  ];
+  const drift: string[] = [];
+  for (const [name, rust, blood] of enums) {
+    const want = variants(readFileSync(join(root, rust), "utf8"), name);
+    const have = variants(readFileSync(join(app, blood), "utf8"), name);
+    for (const [variant, fields] of want) {
+      const mine = have.get(variant);
+      if (!mine) drift.push(`${name}.${variant} is missing from ${blood}`);
+      else if (mine.join(",") !== fields.join(",")) drift.push(`${name}.${variant} has fields (${mine}) in ${blood}, (${fields}) in ${rust}`);
+    }
+    for (const variant of have.keys()) if (!want.has(variant)) drift.push(`${name}.${variant} is not in ${rust}`);
+  }
+  return drift;
+}
+
 const outputs: [string, string][] = [["pkg/proto/src/version_data.blood", versionData()]];
 let stale = false;
 for (const [name, text] of outputs) {
@@ -38,5 +81,8 @@ for (const [name, text] of outputs) {
   if (process.argv.includes("--check")) {
     if (!same) { console.error(`${name} is stale: run bun apps/forge/scripts/generate.ts`); stale = true; }
   } else if (!same) await Bun.write(file, text);
+}
+if (process.argv.includes("--check")) {
+  for (const line of enumDrift()) { console.error(line); stale = true; }
 }
 process.exit(stale ? 1 : 0);
