@@ -95,6 +95,9 @@ pub struct Provider {
     pub prompts: bool = false
     /// Can answer a review as data, and can draft a commit message in one run.
     pub reviews: bool = false
+    /// Its reviewer reads a pack from Forge's folder, which it asks to trust; one that prints its
+    /// answer reads none.
+    pub reads_packs: bool = false
     pub drafts: bool = false
     /// The program detection settled on, or the one it tried and turned down.
     pub executable: Option<str> = .None

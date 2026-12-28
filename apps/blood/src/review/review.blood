@@ -16,6 +16,10 @@ pub enum ReviewMsg {
     Lane(ReviewLane)
     Reload
     Cancel(Id)
+    /// Hides a finished run from the project tree until its lane runs again.
+    Close(Id)
+    /// The setup for the pull request on screen, wherever a checkout of it is.
+    ForgePull
     Page(ReviewPage)
     Setup(SetupMsg)
     Finding(FindingMsg)
@@ -61,6 +65,8 @@ pub struct Review {
     pub refused: Vec<ReviewAsk> = []
     /// The checkouts whose reviews are known: until then none may be said to have none.
     pub listed: Vec<Id> = []
+    /// A run that was started here and has no reviewer session yet: the view moves to it once it has.
+    pub follow: Option<Id> = .None
 }
 
 priv fn later_run(a: Id, b: Id) -> bool { a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo) }
@@ -167,11 +173,37 @@ pub fn App.review_reconnected(mut s: App) {
         s.review.setup.starting = false
         s.review.error = "The connection dropped before the daemon answered. Look for the review here before you start it again."
     }
+    if std.mem.replace(mut s.review.setup.awaiting, .None) is .Some(_) { s.review.error = "The connection dropped while the pull request was being read. Start the review again." }
+    s.review.follow = .None
     for i in 0..s.store.workspaces.len() { let id = s.store.workspaces[i].id; s.ask_reviews(id) }
     s.review_changed()
 }
 
-pub fn App.review_changed(mut s: App) { s.review_settle(); s.review_sync() }
+pub fn App.review_changed(mut s: App) { s.review_settle(); s.review_sync(); s.follow_reviewer() }
+
+/// The reviewer's session exists only once the diff and the pack are done, so the switch waits for
+/// it. A person who has left the Review tab meanwhile stays where they are: their keys must not land
+/// in it.
+priv fn App.follow_reviewer(mut s: App) {
+    let .Some(id) = s.review.follow else { return }
+    let .Some(ix) = s.review.run_ix(id) else { return }
+    let (session, workspace, running) = (s.review.runs[ix].session, s.review.runs[ix].workspace, s.review.runs[ix].running())
+    if session.is_none() || s.store.session_ix(session) is .None {
+        if !running { s.review.follow = .None }
+        return
+    }
+    s.review.follow = .None
+    if s.center == .Review && s.workspace == workspace { s.open_session(session) }
+}
+
+/// Hidden from the project tree until the lane runs again. The run stays in the daemon: the lane's
+/// next review compares itself with it.
+pub fn App.close_review(mut s: App, run: Id) {
+    let .Some(ix) = s.review.run_ix(run) else { return }
+    if s.review.runs[ix].running() || s.review.newest(s.review.runs[ix].workspace, s.review.runs[ix].lane) != .Some(ix) { return }
+    s.close_run(run)
+    s.read_tree()
+}
 
 pub fn App.review_workspace_changed(mut s: App) {
     s.review.config = .None
@@ -194,6 +226,7 @@ pub fn App.review_store_changed(mut s: App) {
     for w in s.store.workspaces { let _ = kept.insert(w.id) }
     s.review.runs.retain { r => kept.contains(r.workspace) }
     if s.review.runs.len() != n { s.review_settle() }
+    s.follow_reviewer()
 }
 
 pub fn App.review_update(mut s: App, move msg: ReviewMsg, mut c: ui.Cmds<Msg>) {
@@ -229,6 +262,14 @@ pub fn App.review_update(mut s: App, move msg: ReviewMsg, mut c: ui.Cmds<Msg>) {
             s.review_changed()
         }
         .Cancel(run) => s.send(.CancelReview { run })
+        .Close(run) => s.close_review(run)
+        .ForgePull => {
+            let .Some(p) = s.work.pull else { return }
+            match s.review_workspace(p.project) {
+                .Some(from) => s.open_pull_review(PinnedPull { workspace: from, number: p.number, title: p.title.clone(), base: p.base.clone(), repository: p.repository.clone() })
+                .None => s.notify_about("Forge Review did not open", "No checkout of ${p.repository} is open here.", true)
+            }
+        }
         .OpenFinding { run, finding } => {
             let shown = s.review.list.filter
             if shown != .Open { s.review.list.filter = .Open }
@@ -276,6 +317,8 @@ pub fn App.review_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, bo
         }
         .StartReview(start) => {
             s.review.setup.starting = false
+            let started = get_id(d, body, "review_id")
+            if !started.is_none() { s.review.follow = .Some(started) }
             if start.workspace == s.workspace {
                 s.review.setup.open = false
                 s.review.setup.pinned = .None
@@ -310,6 +353,11 @@ pub fn App.review_failed(mut s: App, req: Req, message: str) -> bool {
         .ReviewConfig { workspace } => { if workspace != s.workspace { return true }; s.review.refused.push(.Config(workspace)) }
         .Review { run } => { if s.findings_refused(run, message) { return true }; s.review.refused.push(.Report(run)) }
         .CancelReview { .. } | .Unsuppress { .. } => ()
+        .FetchPull { pull } => {
+            let mine = match s.review.setup.awaiting { .Some(link) => link.is(pull), .None => false }
+            if !mine { return false }
+            s.review.setup.awaiting = .None
+        }
         // The daemon tells a running loop only as it moves, so a client that joined late learns of it here.
         .FixLoop { run, .. } => {
             if !message.contains("already running") { return false }

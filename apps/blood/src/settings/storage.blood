@@ -1,0 +1,272 @@
+namespace forge
+
+/// What `forge-daemon migrate-home` is asked to do.
+@derive(Copy, Eq, Show)
+pub enum Migration {
+    /// The dry run that names what would move.
+    Preview
+    /// Moves the old home into the new one; with `true`, the managed worktrees too.
+    Move(bool)
+    /// Deletes the old database and agent plugins once nothing lives there.
+    RemoveLegacy
+}
+
+@derive(Copy)
+pub enum StorageMsg {
+    /// Asks first, since every move ends the running sessions.
+    Ask(Migration)
+    Run(Migration)
+}
+
+/// The daemon's report, as the page shows it.
+@derive(Eq, Show)
+pub struct MigrationPlan { pub from: str, pub to: str, pub moving: u64 = 0, pub skipped: u64 = 0, pub transcripts: u64 = 0 }
+
+/// One migrate-home run. It writes its answer to `files` with `.out`, `.err` and, last, `.status`.
+@derive(Eq, Show)
+pub struct MigrationJob {
+    pub of: Migration
+    pub run: u64
+    pub files: str = ""
+    /// The process group to stop when it outlives its budget; 0 until it has started.
+    pub group: u64 = 0
+    /// Seconds.
+    pub since: u64 = 0
+}
+
+/// Settings › Storage's move out of the old layout.
+pub struct Storage {
+    pub plan: Option<MigrationPlan> = .None
+    /// The plan was asked for on this connection.
+    pub planned: bool = false
+    pub job: Option<MigrationJob> = .None
+    pub runs: u64 = 0
+    pub error: str = ""
+    pub notice: str = ""
+}
+
+const NO_DAEMON_PROGRAM: str = "could not find forge-daemon; set FORGE_DAEMON_BIN or launch Forge Node from its bundle"
+/// The answer of a run is read; no report is near this.
+const REPORT_MOST: u64 = 4_194_304
+
+pub fn Migration.label(m: Migration) -> str {
+    match m { .Preview => "migrate-home --dry-run", .Move(true) => "migrate-home --move-worktrees", .Move(false) => "migrate-home", .RemoveLegacy => "migrate-home --remove-legacy" }
+}
+
+pub fn Migration.args(m: Migration) -> Vec<str> {
+    match m {
+        .Preview => ["migrate-home", "--dry-run", "--move-worktrees", "--json"]
+        .Move(worktrees) => if worktrees { ["migrate-home", "--json", "--wait", "30", "--move-worktrees"] } else { ["migrate-home", "--json", "--wait", "30"] }
+        .RemoveLegacy => ["migrate-home", "--remove-legacy", "--json"]
+    }
+}
+
+/// A move takes the daemon's lock, so the daemon is stopped first and started again after.
+pub fn Migration.stops_daemon(m: Migration) -> bool { m is .Move(_) }
+
+/// Seconds it may run before it is stopped.
+pub fn Migration.budget(m: Migration) -> u64 { if m.stops_daemon() { 600 } else { 120 } }
+
+/// Managed worktrees still under the old folder's `worktrees/`: a sibling such as `worktrees2` is
+/// not under it, and a checkout Forge did not make is not Forge's to move.
+pub fn legacy_worktrees(workspaces: Vec<Workspace>, legacy: str) -> u64 {
+    if legacy.is_empty() { return 0 }
+    let root = "$legacy/worktrees"
+    workspaces.count({ w => w.managed && w.path != root && path_within(w.path, root) })
+}
+
+/// The move buttons. Data alone leaves the worktrees where they are, because moving one changes its
+/// path and the transcripts recorded under it.
+pub fn move_choices(old_layout: bool, left: u64) -> Vec<(str, Migration)> {
+    if !old_layout { return [("Move worktrees…", .Move(true))] }
+    let out: Vec<(str, Migration)> = [("Move data…", .Move(false))]
+    if left > 0 { out.push(("Move data and worktrees…", .Move(true))) }
+    out
+}
+
+/// The daemon's `--json` report.
+pub fn read_plan(text: str) -> Result<MigrationPlan, str> {
+    let root = match move try std.json.Value.parse(text) { .Ok(v) => v, .Err(_) => return .Err("not JSON") }
+    let plan = MigrationPlan { from: str_at(root, "from"), to: str_at(root, "to") }
+    let .Some(list) = root.get_view("worktrees") else { return .Err("no worktrees in the report") }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        match str_at(item, "outcome") {
+            "move" => { plan.moving += 1; plan.transcripts += match item.get_view("transcripts") { .Some(n) => n.as_u64() ?? 0, .None => 0 } }
+            "skip" => plan.skipped += 1
+            _ => ()
+        }
+    }
+    .Ok(plan)
+}
+
+priv fn str_at(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+/// What a finished run said: its exit status, its report and what it wrote to stderr.
+pub fn migration_outcome(of: Migration, status: str, out: str, err: str) -> Result<MigrationPlan, str> {
+    let code = status.trim()
+    if code != "0" {
+        let detail = err.trim()
+        return .Err(if detail.is_empty() { "${of.label()} exited with $code" } else { detail })
+    }
+    match move read_plan(out) {
+        .Ok(plan) => .Ok(plan)
+        .Err(why) => {
+            let detail = err.trim()
+            .Err("${of.label()} returned unreadable JSON ($why)${if detail.is_empty() { "" } else { ": $detail" }}")
+        }
+    }
+}
+
+/// The plan is read once a connection: the daemon copies a database and rescans transcripts for it.
+pub fn App.storage_paths_read(mut s: App) {
+    let .Some(p) = s.settings.paths else { return }
+    let wants = p.old_layout || legacy_worktrees(s.store.workspaces, p.legacy) > 0
+    if !wants || s.settings.storage.planned || s.settings.storage.job is .Some(_) { return }
+    s.settings.storage.planned = true
+    let c = ui.Cmds.new<Msg>()
+    s.storage_update(.Run(.Preview), mut c)
+}
+
+pub fn App.storage_reconnected(mut s: App) { s.settings.storage.planned = false }
+
+pub fn App.storage_update(mut s: App, move msg: StorageMsg, mut c: ui.Cmds<Msg>) {
+    match msg {
+        .Ask(of) => {
+            let (title, body, go): (str, str, str) = match of {
+                .Preview => { s.storage_update(.Run(of), mut c); return }
+                .RemoveLegacy => ("Remove old Forge data?", "Deletes the old app.db and agent plugins. Worktrees, config.toml, logs and runs are kept.", "Remove old data")
+                .Move(true) => ("Move data and worktrees?", "Managed worktrees move to the visible folder with git worktree move. Live sessions end, as on any restart, and agent transcripts recorded in the old paths no longer match their worktree.", "Move data and worktrees")
+                .Move(false) => ("Move data?", "Managed worktrees stay where they are and keep working; new ones go under the visible folder. Live sessions end, as on any restart.", "Move data")
+            }
+            s.prompt(Prompt { title, body, go, danger: of == .RemoveLegacy, act: .Migrate(of) }, mut c)
+        }
+        .Run(of) => {
+            if s.settings.storage.job is .Some(_) { return }
+            if s.link != .Up { s.settings.storage.error = "Connect to the daemon first."; return }
+            s.settings.storage.runs += 1
+            s.settings.storage.job = .Some(MigrationJob { of, run: s.settings.storage.runs, since: s.now })
+            s.settings.storage.error = ""
+            s.settings.storage.notice = ""
+            // The run stops the daemon and starts the next one itself, so this window must start none.
+            if of.stops_daemon() { s.hold = .Restarting }
+            s.ask_for(.Migrate)
+        }
+    }
+}
+
+/// The run has started, in process group `group`, or could not.
+pub fn App.migration_started(mut s: App, files: str, group: Option<u64>) {
+    let .Some(job) = s.settings.storage.job.clone() else { return }
+    let .Some(g) = group else { s.migration_ended(job.run, .Err(NO_DAEMON_PROGRAM)); return }
+    s.settings.storage.job = .Some(MigrationJob { files: files.clone(), group: g, ..job })
+}
+
+/// The run of that number is over.
+pub fn App.migration_ended(mut s: App, run: u64, move result: Result<MigrationPlan, str>) {
+    let .Some(job) = s.settings.storage.job.clone() else { return }
+    if job.run != run { return }
+    let of = job.of
+    s.settings.storage.job = .None
+    match move result {
+        .Ok(plan) => {
+            s.settings.storage.error = ""
+            match of {
+                .Preview => s.settings.storage.plan = .Some(move plan)
+                .Move(_) => { s.settings.storage.plan = .Some(move plan); s.settings.storage.notice = if s.link == .Up { "The layout moved." } else { "The layout moved. Reconnecting to the new daemon…" } }
+                .RemoveLegacy => { s.settings.storage.notice = "Old Forge data was removed."; s.settings.paths = .None; s.send(.Paths) }
+            }
+        }
+        .Err(why) => {
+            if of == .Preview { s.settings.storage.plan = .None }
+            s.settings.storage.error = move why
+            // A shell that never ran stopped nothing and will start nothing.
+            if of.stops_daemon() && job.group == 0 && s.hold == .Restarting { s.hold = .None }
+        }
+    }
+}
+
+/// The second tick of the window: a run under way is looked for, since it answers through files.
+pub fn App.storage_tick(mut s: App) { if s.settings.storage.job is .Some(job) && job.group > 0 { s.ask_for(.CheckMigration) } }
+
+/// Starts `program migrate-home` for `of` in a process group of its own, out of this window's way,
+/// and answers that group. For a move, the same shell stops the daemon on `socket` first and starts
+/// it again after, whatever the move did.
+pub fn start_migration(program: str, socket: str, files: str, of: Migration) -> Option<u64> needs { std.sys.Process } {
+    let script = "set -m; p=\"$$0\"; f=\"$$2\"; stop=\"$$3\"; export FORGE_SOCKET=\"$$1\"; shift 3; { if [ \"$$stop\" = 1 ]; then \"$$p\" stop; fi; \"$$p\" \"$$@\" >\"$$f.out\" 2>\"$$f.err\"; echo $$? >\"$$f.part\" && mv \"$$f.part\" \"$$f.status\"; if [ \"$$stop\" = 1 ]; then exec \"$$p\" run; fi; } </dev/null >/dev/null 2>&1 & echo $$!"
+    let argv: Vec<str> = ["/bin/sh", "-c", script, program.clone(), socket.clone(), files.clone(), if of.stops_daemon() { "1" } else { "0" }]
+    for word in of.args() { argv.push(word.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match move ran { .Some(out) => (try out.stdout.trim().parse_u64()).ok(), .None => .None }
+}
+
+/// The answer of the run that wrote to `files`, once it has one.
+pub fn read_migration(files: str, of: Migration) -> Option<Result<MigrationPlan, str>> needs { std.sys.Fs } {
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded("$files.status", 64) else { return .None }
+    let status = raw.to_str() ?? ""
+    let out = read_bounded("$files.out")
+    let err = read_bounded("$files.err")
+    for end in [".status", ".out", ".err"] { let _ = try std.sys.Fs.remove("$files$end") }
+    .Some(migration_outcome(of, status, out, err))
+}
+
+priv fn read_bounded(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path, REPORT_MOST) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
+}
+
+/// Starts the queued run.
+pub fn App.run_migration(mut s: App) needs { std.sys.Host } {
+    let .Some(job) = s.settings.storage.job.clone() else { return }
+    let files = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "forge-blood-migrate-${std.time.wall_ns()}-${job.run}")
+    let group: Option<u64> = match daemon_program() { .Some(program) => start_migration(program, s.socket, files, job.of), .None => .None }
+    s.migration_started(files, group)
+}
+
+/// Reads the answer of the run under way, and stops one that outlived its budget.
+pub fn App.check_migration(mut s: App) needs { std.sys.Host } {
+    let .Some(job) = s.settings.storage.job.clone() else { return }
+    if job.group == 0 { return }
+    if read_migration(job.files, job.of) is .Some(result) { s.migration_ended(job.run, result); return }
+    if s.now < job.since + job.of.budget() { return }
+    let _ = runs(["/bin/kill", "-TERM", "--", "-${job.group}"])
+    // Stopped before the shell got to start the next daemon, so this window may start one.
+    if job.of.stops_daemon() && s.hold == .Restarting { s.hold = .None }
+    s.migration_ended(job.run, .Err("${job.of.label()} did not finish within ${job.of.budget()} s and was stopped"))
+}
+
+pub fn App.draw_migration(s: App, mut v: ui.View<Msg>, p: Paths, left: u64) {
+    let t: view Theme = s.theme
+    let m: view Storage = s.settings.storage
+    let moves = p.old_layout || left > 0
+    let removes = !p.old_layout && !p.legacy.is_empty()
+    if !moves && !removes && m.plan is .None && m.notice.is_empty() && m.error.is_empty() { return }
+    let busy = m.job is .Some(_)
+    section(mut v, "migration", "Upgrade", "Move Forge's own data out of the old hidden folder. Repositories and branches are never touched.", t, { _ => () }, { mut v =>
+        let first = true
+        if !m.error.is_empty() { card_row(mut v, "error", first, t) { mut v => v.text_box("t", m.error, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.danger.text))) }; first = false }
+        if !m.notice.is_empty() { card_row(mut v, "notice", first, t) { mut v => v.text_box("t", m.notice, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.success.text))) }; first = false }
+        if m.plan is .Some(plan) {
+            card_row(mut v, "plan", first, t) { mut v =>
+                v.col("w", ui.Box { w: .Fill, h: .Hug, gap: SPACE_2 }) { mut v =>
+                    v.text("n", "${count_of(plan.moving, "worktree")} to move · ${plan.skipped} skipped · ${count_of(plan.transcripts, "transcript")} would stop matching", v.style(type_style(TEXT_UI, FACE, t.muted)))
+                    let mono = type_style(TEXT_XSMALL, ui.FACE_MONO, t.subtle)
+                    v.text("p", elide_head(mut v, "${plan.from} → ${plan.to}", mono.font, s.column_w() - CARD_PAD * 2.0), v.style(mono))
+                }
+            }
+            first = false
+        } else if m.job is .Some(job) && job.of == .Preview {
+            card_row(mut v, "reading", first, t) { mut v => v.text("t", "Reading the migration plan…", v.style(type_style(TEXT_UI, FACE, t.subtle))) }
+            first = false
+        }
+        card_row(mut v, "acts", first, t) { mut v =>
+            if moves {
+                let choices = move_choices(p.old_layout, left)
+                for i in 0..choices.len() { kit_button(mut v, "move-$i", choices[i].0, .Outline, .Small, !busy, t, .Ask(.Settings(.Storage(.Ask(choices[i].1))))) }
+            }
+            if removes { kit_button(mut v, "remove", "Remove old data…", .Outline, .Small, !busy, t, .Ask(.Settings(.Storage(.Ask(.RemoveLegacy))))) }
+            kit_button(mut v, "plan", "Read the plan", .Outline, .Small, !busy, t, .Ask(.Settings(.Storage(.Ask(.Preview)))))
+        }
+    })
+}

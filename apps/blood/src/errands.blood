@@ -35,6 +35,10 @@ pub enum Errand {
     EditConfig(str)
     /// Stops the daemon, kills one that will not, and starts another.
     RestartDaemon
+    /// Starts the queued `forge-daemon migrate-home` beside this window.
+    Migrate
+    /// Reads the answer of the migration under way, which it leaves in files.
+    CheckMigration
     /// Lets a person choose an executable file.
     PickProgram(ProgramFor)
     /// Measures the text of the preview on screen, or puts its picture on the GPU.
@@ -71,7 +75,7 @@ priv fn Errand.failure(e: Errand) -> str {
         .EditConfig(path) => "Could not open $path"
         .DrawPreview | .MeasureDocs => "Could not draw the preview"
         // These answer the view that asked instead.
-        .ReadConfig(_) | .SaveConfig { .. } | .RestartDaemon | .FindApps | .LoadPicture { .. } | .DropPicture(_) => ""
+        .ReadConfig(_) | .SaveConfig { .. } | .RestartDaemon | .Migrate | .CheckMigration | .FindApps | .LoadPicture { .. } | .DropPicture(_) => ""
         .CheckUpdates | .DownloadUpdate | .PollUpdate | .RelaunchUpdate => ""
     }
 }
@@ -159,6 +163,8 @@ pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.
             .ReadConfig(path) => { let got = read_config(path); s.config_read(path, got); true }
             .SaveConfig { path, was, text } => { s.save_config(path, was, text); true }
             .EditConfig(path) => edit_config(path)
+            .Migrate => { s.run_migration(); true }
+            .CheckMigration => { s.check_migration(); true }
             .RestartDaemon => { let begun = match daemon_program() { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
             .PickProgram(what) => match try pick_path(false) {
                 .Ok(.Some(path)) => { s.program_picked(what, path); true }

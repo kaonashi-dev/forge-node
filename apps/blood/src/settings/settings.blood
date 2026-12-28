@@ -25,6 +25,7 @@ pub enum SettingsMsg {
     Form(ConfigMsg)
     Daemon(DaemonMsg)
     Updates(UpdateMsg)
+    Storage(StorageMsg)
     /// Shows a path in Finder.
     Show(str)
 }
@@ -71,6 +72,7 @@ pub struct Settings {
     pub refreshing: bool = false
     pub shares: Shares = Shares {}
     pub usage: Usage = Usage {}
+    pub storage: Storage = Storage {}
 }
 
 pub const SETTINGS_PAGES: [SettingsPage; 8] = [.General, .Appearance, .Keyboard, .Agents, .Shared, .Usage, .Storage, .Config]
@@ -163,6 +165,7 @@ pub fn App.settings_update(mut s: App, move msg: SettingsMsg, mut c: ui.Cmds<Msg
         .Form(m) => s.config_update(move m, mut c)
         .Daemon(m) => s.daemon_update(move m, mut c)
         .Updates(m) => s.updates_update(m, mut c)
+        .Storage(m) => s.storage_update(move m, mut c)
         .Reload => {
             if s.settings.reloading { return }
             if s.link != .Up { s.notify("Configuration not reloaded: the daemon is offline", true); return }
@@ -203,6 +206,7 @@ pub fn App.settings_reconnected(mut s: App) {
     let was = std.mem.replace(mut s.settings.shares, Shares {})
     s.settings.shares = Shares { picked: was.picked, open: was.open, command: move was.command, path: move was.path }
     s.settings.usage.asked = 0
+    s.storage_reconnected()
     if s.center == .Settings { s.read_settings() }
 }
 
@@ -217,6 +221,7 @@ pub fn App.settings_reply(mut s: App, req: Req, d: msgpack.Doc, body: msgpack.No
                 worktrees: get_str(d, body, "worktrees_root"), default_worktrees: get_str(d, p, "default_worktrees_root")
                 legacy: get_str(d, p, "legacy"), old_layout: get_str(d, p, "layout") == "Legacy"
             })
+            s.storage_paths_read()
         }
         .Config => {
             s.settings.config_error = ""
@@ -482,15 +487,15 @@ priv fn App.page_storage(s: App, mut v: ui.View<Msg>) {
     section(mut v, "trees", "Worktrees", "Visible to you and to your editor.", t, { mut v => reveal_button(mut v, "show", "Show worktrees in Finder", p.worktrees, t) }, { mut v =>
         s.path_row(mut v, "root", true, "worktrees", if p.worktrees != p.default_worktrees { "set by [worktrees] root in config.toml" } else { "" }, p.worktrees)
     })
-    let left: u64 = 0
-    if !p.legacy.is_empty() { for w in s.store.workspaces { if path_within(w.path, "${p.legacy}/worktrees") { left += 1 } } }
+    let left = legacy_worktrees(s.store.workspaces, p.legacy)
     let note = if p.old_layout {
-        "Your data still lives in the old hidden folder, and new managed worktrees are created there. Move it from Settings › Storage in the main Forge Node app."
+        "Your data still lives in the old hidden folder, and new managed worktrees are created there. Move it below to finish the upgrade."
     } else if left > 0 {
-        "${count_of(left, "managed worktree")} still in the old folder. Move them from Settings › Storage in the main Forge Node app."
+        "${count_of(left, "managed worktree")} still in the old folder. Move ${if left == 1 { "it" } else { "them" }} below to finish the upgrade."
     } else { "" }
     if !note.is_empty() {
         v.text_box("legacy", note, .Fill, .Hug, v.style(type_style(TEXT_UI, FACE, t.warning.text)))
     }
+    s.draw_migration(mut v, p, left)
 }
 

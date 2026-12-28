@@ -1,0 +1,166 @@
+namespace forge
+
+const MIG_REPORT: str = "{\"dry_run\":true,\"from\":\"/u/.forge\",\"to\":\"/u/.forge-node\",\"config\":\"copied\",\"runs_copied\":2,\"worktrees\":[{\"path\":\"/a\",\"destination\":\"/b\",\"outcome\":\"move\",\"transcripts\":3},{\"path\":\"/c\",\"destination\":\"/d\",\"outcome\":\"move\",\"transcripts\":1},{\"path\":\"/e\",\"destination\":\"/f\",\"outcome\":\"skip\",\"reason\":\"locked\",\"transcripts\":0},{\"path\":\"/g\",\"destination\":\"/h\",\"outcome\":\"moved\",\"transcripts\":5},{\"path\":\"/i\",\"destination\":\"/j\",\"outcome\":\"stay\",\"transcripts\":7}],\"rollback\":[]}"
+
+priv fn mig_app(old_layout: bool) -> App {
+    let s = App.new()
+    s.link = .Up
+    s.now = 1000
+    s.settings.paths = .Some(Paths { home: "/u/.forge-node", config: "", database: "", logs: "", runs: "", worktrees: "", default_worktrees: "", legacy: "/u/.forge", old_layout })
+    s
+}
+
+priv fn migrations_queued(s: App) -> u64 { s.errands.count({ e => e is .Migrate }) }
+
+test "migrate-home is asked what each action needs" {
+    assert Migration.Preview.args() == ["migrate-home", "--dry-run", "--move-worktrees", "--json"]
+    assert Migration.Move(false).args() == ["migrate-home", "--json", "--wait", "30"]
+    assert Migration.Move(true).args() == ["migrate-home", "--json", "--wait", "30", "--move-worktrees"]
+    assert Migration.RemoveLegacy.args() == ["migrate-home", "--remove-legacy", "--json"]
+    assert Migration.Move(true).stops_daemon() && !Migration.Preview.stops_daemon() && !Migration.RemoveLegacy.stops_daemon()
+}
+
+test "the report is read into what moves, what is skipped and the transcripts that stop matching" {
+    assert read_plan(MIG_REPORT) == .Ok(MigrationPlan { from: "/u/.forge", to: "/u/.forge-node", moving: 2, skipped: 1, transcripts: 4 })
+    assert read_plan("nope") is .Err(_)
+}
+
+test "a run that failed says why, from what it wrote or from its status" {
+    assert migration_outcome(.Move(false), "1\n", "", "the old daemon still holds its lock\n") == .Err("the old daemon still holds its lock")
+    assert migration_outcome(.RemoveLegacy, "2", "", "") == .Err("migrate-home --remove-legacy exited with 2")
+    assert migration_outcome(.Preview, "0", "{", "") is .Err(why) && why.starts_with("migrate-home --dry-run returned unreadable JSON")
+    assert migration_outcome(.Preview, "0\n", MIG_REPORT, "") is .Ok(plan) && plan.moving == 2
+}
+
+test "only managed worktrees under the old folder's worktrees count as left behind" {
+    let trees: Vec<Workspace> = [
+        Workspace { id: Id { hi: 1, lo: 1 }, project: Id.none(), path: "/u/.forge/worktrees/a", managed: true }
+        Workspace { id: Id { hi: 1, lo: 2 }, project: Id.none(), path: "/u/.forge/worktrees2/b", managed: true }
+        Workspace { id: Id { hi: 1, lo: 3 }, project: Id.none(), path: "/u/.forge/worktrees/c" }
+        Workspace { id: Id { hi: 1, lo: 4 }, project: Id.none(), path: "/u/.forge/worktrees", managed: true }
+    ]
+    assert legacy_worktrees(trees, "/u/.forge") == 1 && legacy_worktrees(trees, "") == 0
+}
+
+test "data alone moves first, and worktrees move only when some are left" {
+    assert [x.0.clone() for x in move_choices(true, 0)] == ["Move data…"]
+    assert move_choices(true, 2) == [("Move data…", Migration.Move(false)), ("Move data and worktrees…", Migration.Move(true))]
+    assert move_choices(false, 2) == [("Move worktrees…", Migration.Move(true))]
+}
+
+test "the plan is read once a connection, when there is something to move" {
+    let s = mig_app(true)
+    s.storage_paths_read()
+    s.storage_paths_read()
+    assert migrations_queued(s) == 1 && s.settings.storage.job is .Some(job) && job.of == .Preview
+    s.migration_started("/tmp/m-1", .Some(77))
+    s.migration_ended(1, migration_outcome(.Preview, "0", MIG_REPORT, ""))
+    assert s.settings.storage.plan is .Some(plan) && plan.transcripts == 4 && s.settings.storage.job is .None
+    s.storage_paths_read()
+    assert migrations_queued(s) == 1
+    s.storage_reconnected()
+    s.storage_paths_read()
+    assert migrations_queued(s) == 2
+    let done = mig_app(false)
+    done.settings.paths = .Some(Paths { home: "", config: "", database: "", logs: "", runs: "", worktrees: "", default_worktrees: "" })
+    done.storage_paths_read()
+    assert migrations_queued(done) == 0
+}
+
+test "a move asks first, then holds this window from starting a daemon of its own" {
+    let s = mig_app(true)
+    let c = ui.Cmds.new<Msg>()
+    s.storage_update(.Ask(.Move(true)), mut c)
+    assert migrations_queued(s) == 0 && s.ask.prompt is .Some(p) && p.act == .Migrate(.Move(true)) && p.go == "Move data and worktrees"
+    assert s.answer(.Migrate(.Move(true)), "") is .Do(.Ask(.Settings(.Storage(.Run(.Move(true))))))
+    s.storage_update(.Run(.Move(true)), mut c)
+    assert migrations_queued(s) == 1 && s.hold == .Restarting
+    s.storage_update(.Run(.Preview), mut c)
+    assert migrations_queued(s) == 1
+    s.migration_started("", .None)
+    assert s.hold == .None && s.settings.storage.error.contains("could not find forge-daemon") && s.settings.storage.job is .None
+}
+
+test "removing old data reads the paths again, and a late answer of another run is ignored" {
+    let s = mig_app(false)
+    let c = ui.Cmds.new<Msg>()
+    s.storage_update(.Run(.RemoveLegacy), mut c)
+    s.migration_started("/tmp/m-1", .Some(77))
+    s.migration_ended(9, .Err("stale"))
+    assert s.settings.storage.job is .Some(_) && s.settings.storage.error.is_empty()
+    s.migration_ended(1, migration_outcome(.RemoveLegacy, "0", MIG_REPORT, ""))
+    assert s.settings.storage.notice == "Old Forge data was removed." && s.settings.paths is .None && s.outbox.contains(.Paths)
+}
+
+test "a run is looked for on the tick only once it has started" {
+    let s = mig_app(true)
+    let c = ui.Cmds.new<Msg>()
+    s.storage_update(.Run(.Preview), mut c)
+    s.errands.clear()
+    s.storage_tick()
+    assert s.errands.is_empty()
+    s.migration_started("/tmp/m-1", .Some(77))
+    s.storage_tick()
+    assert s.errands.len() == 1 && s.errands[0] is .CheckMigration
+}
+
+/// A stand-in for forge-daemon that writes down how it was called and answers a report.
+const FAKE_DAEMON: str = "#!/bin/sh\necho \"$$FORGE_SOCKET $$*\" >> \"$$(dirname \"$$0\")/calls\"\ncase \"$$1 $$2\" in\n  \"migrate-home --dry-run\") sleep 30 ;;\n  migrate-home*) cat \"$$(dirname \"$$0\")/report\" ;;\nesac\n"
+
+priv fn wait_for(path: str) -> bool needs { std.sys.Host } {
+    for _ in 0..500u64 {
+        if (try std.sys.Fs.stat(path)) is .Ok(_) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn moves_through_the_shell(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let program = "$dir/forge-daemon"
+    std.sys.Fs.write(program, std.bytes.of_str(FAKE_DAEMON))?
+    std.sys.Fs.write("$dir/report", std.bytes.of_str(MIG_REPORT))?
+    if !runs(["/bin/chmod", "+x", program.clone()]) { return false }
+    let .Some(group) = start_migration(program, "$dir/sock", "$dir/m", .Move(true)) else { return false }
+    if group == 0 || !wait_for("$dir/m.status") { return false }
+    let read = read_migration("$dir/m", .Move(true))
+    let moved = read is .Some(.Ok(plan)) && plan.moving == 2 && read_migration("$dir/m", .Move(true)) is .None
+    // The shell starts the next daemon after the answer.
+    for _ in 0..500u64 {
+        if read_bounded("$dir/calls").contains(" run") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let calls = read_bounded("$dir/calls")
+    moved && calls == "$dir/sock stop\n$dir/sock migrate-home --json --wait 30 --move-worktrees\n$dir/sock run\n"
+}
+
+test "a move stops the daemon, migrates, answers through files and starts the daemon again" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-migrate") { dir => moves_through_the_shell(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}
+
+priv fn stops_a_late_run(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let program = "$dir/forge-daemon"
+    std.sys.Fs.write(program, std.bytes.of_str(FAKE_DAEMON))?
+    if !runs(["/bin/chmod", "+x", program.clone()]) { return false }
+    let s = mig_app(true)
+    let c = ui.Cmds.new<Msg>()
+    s.storage_update(.Run(.Preview), mut c)
+    s.migration_started("$dir/m", start_migration(program, "$dir/sock", "$dir/m", .Preview))
+    if !wait_for("$dir/calls") { return false }
+    s.check_migration()
+    let waiting = s.settings.storage.job is .Some(_)
+    s.now += Migration.Preview.budget()
+    s.check_migration()
+    waiting && s.settings.storage.job is .None && s.settings.storage.error == "migrate-home --dry-run did not finish within 120 s and was stopped"
+}
+
+test "a run that outlives its budget is stopped and said to be" {
+    let ok = false
+    provide { std.sys.Host } {
+        ok = try { std.r#test.with_temp_dir("forge-migrate") { dir => stops_a_late_run(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert ok
+}

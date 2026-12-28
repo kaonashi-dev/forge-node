@@ -10,7 +10,7 @@ const MENU_MARGIN: f32 = 8.0
 const HUE_NAMES: [str; 9] = ["Teal", "Blue", "Green", "Orchid", "Rose", "Lime", "Sky", "Gold", "Violet"]
 
 @derive(Copy, Eq)
-pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Resolver, Review(ReviewPick) }
+pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Resolver, Review(ReviewPick), TreeReview(Id) }
 
 /// The open context menu and the window point it hangs from.
 @derive(Copy)
@@ -66,6 +66,10 @@ pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
         .Resolver => s.resolver_menu(mut out)
         .FilePath => s.file_menu(mut out)
         .Review(pick) => s.review_menu(pick, mut out)
+        .TreeReview(run) => {
+            let running = match s.review.run_ix(run) { .Some(ix) => s.review.runs[ix].running(), .None => true }
+            out.push(.Item { label: "Close", glyph: .Some(.Close), note: if running { "Still reviewing" } else { "" }, danger: false, enabled: !running, msg: .Review(.Close(run)) })
+        }
         .OpenIn(id) => {
             let .Some(ix) = s.store.workspace_ix(id) else { return out }
             for app in s.projects.apps { out.push(item(app.name(), app.mark(), .OpenPath { app: app.name(), path: s.store.workspaces[ix].path.clone() })) }
