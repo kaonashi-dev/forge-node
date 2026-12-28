@@ -46,7 +46,7 @@ priv fn App.waiting_card(s: App, mut v: ui.View<Msg>, ix: u64) {
         }
         v.text("p", elide(mut v, s.place(x.workspace), ui.Font.sized(TEXT_XSMALL, FACE), s.rail_w() - SPACE_4 * 2.0), v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
     }
-    v.on_click(.OpenSession(x.id))
+    v.on_click(.Projects(.Visit(x.id)))
 }
 
 pub fn waited(now: u64, since: u64) -> str {

@@ -3,6 +3,8 @@ namespace forge
 /// Files named in the overview; the rest are counted.
 const PR_FILES_MAX: u64 = 200
 const PR_LINE_H: f32 = 20.0
+/// Where `[pull_requests] system_prompt` is edited.
+pub fn view_pr_prompt() -> Msg { .Ask(.Settings(.Open(.Config))) }
 
 priv fn App.ahead(s: App) -> u64 {
     match s.active_workspace() { .Some(ix) => s.store.workspaces[ix].ahead, .None => 0 }
@@ -29,7 +31,10 @@ pub fn App.draw_pr_page(s: App, mut v: ui.View<Msg>) {
             } else {
                 "The agent writes the title and description in the background. Forge then pushes this branch and opens the pull request."
             }, t.subtle)
-            git_note(mut v, "prompt", "Its instructions are [pull_requests] in config.toml.", t.subtle)
+            v.row("prompt", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: SPACE_4 }) { mut v =>
+                git_note(mut v, "note", "Its instructions are [pull_requests] in config.toml.", t.subtle)
+                kit_button(mut v, "view", "View prompt", .Ghost, .Small, true, t, view_pr_prompt())
+            }
             s.draw_pr_confirm(mut v)
         }
     }

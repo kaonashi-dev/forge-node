@@ -488,3 +488,11 @@ test "a base is picked by its name, and the menu does not outlive the page" {
     s.compare_shown()
     assert !s.git.compare.menu
 }
+
+test "the pull request page's View prompt lands on the configuration that holds it" {
+    let s = ready()
+    s.pr_update(.Show)
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, view_pr_prompt(), mut c)
+    assert s.center == .Settings && s.settings.page == .Config
+}

@@ -204,9 +204,9 @@ priv fn Desk.typed_into_terminal(k: Desk) -> bool {
     false
 }
 
-const EVERY_DIALOG: [DialogKind; 18] = [
+const EVERY_DIALOG: [DialogKind; 19] = [
     .IgnoredWorktrees, .Palette, .NewAgent, .NewWorktree, .AddProject, .Unsaved, .RemoveProject, .RemoveWorktree, .About
-    .PullLink, .MergePull, .ReviewPull, .EditProfile, .Continue, .SpawnChild, .SendContext, .EditActions, .RunSpec
+    .PullLink, .ReviewLink, .MergePull, .ReviewPull, .EditProfile, .Continue, .SpawnChild, .SendContext, .EditActions, .RunSpec
 ]
 const PLAIN: ui.Mods = ui.Mods {}
 
@@ -305,7 +305,7 @@ test "ranking keeps the order of an empty query and drops what does not match" {
 
 test "only installed providers and what can run now are offered" {
     let s = opened(.Palette)
-    assert labels(s).starts_with("New Claude Code,New Plain,New Terminal,New Worktree,Run Spec…,Draft Spec…,Spec Runs,Open Pull Request…,Projects")
+    assert labels(s).starts_with("New Claude Code,New Plain,New Terminal,New Worktree,Run Spec…,Draft Spec…,Spec Runs,Open Pull Request…,Review Pull Request…,Projects")
     let bare = App.new()
     let c = ui.Cmds.new<Msg>()
     update(mut bare, .Dialog(.Palette), mut c)

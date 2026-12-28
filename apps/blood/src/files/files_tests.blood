@@ -227,3 +227,46 @@ test "stepping through open files wraps and stays in the checkout" {
     does(mut s, .StepFile(true))
     assert s.files.path == "c.rs" && s.workspace == (Id { hi: 3, lo: 3 })
 }
+
+test "--open finds the deepest checkout holding the file, or reads a relative path in the one on screen" {
+    let s = App.new()
+    let nested = Id { hi: 1, lo: 2 }
+    s.store.workspaces.push(Workspace { id: FILES_HOME, project: FILES_HOME, path: "/w/app" })
+    s.store.workspaces.push(Workspace { id: nested, project: FILES_HOME, path: "/w/app/.trees/fix" })
+    assert s.store.holder_of("/w/app/.trees/fix/src/a.rs") == .Some((nested, "src/a.rs"))
+    assert s.store.holder_of("/w/app/README.md") == .Some((FILES_HOME, "README.md"))
+    assert s.store.holder_of("/w/application/x") is .None
+    s.opening = "/w/app/.trees/fix/src/a.rs"
+    s.open_launch_file()
+    assert s.workspace == nested && s.center == .File && s.files.path == "src/a.rs" && s.opening.is_empty()
+    s.opening = "./docs/b.md"
+    s.open_launch_file()
+    assert s.workspace == nested && s.files.path == "docs/b.md"
+    s.opening = "/elsewhere/c.txt"
+    s.open_launch_file()
+    assert s.files.path == "docs/b.md" && s.notices.len() == 1
+}
+
+test "shift F10 in the files filter opens a menu without the pointer" {
+    let s = editing("src/a.rs", "one")
+    s.rail = .Files
+    let w = window(s)
+    let field = ui.key("root").child("body").child("slot").child("side").child("list").child("page").index(rail_ix(.Files)).child("in").child("find").child("q")
+    w.input_with(mut s, ui.Input.Focus { id: field }, draw, on_msg)
+    press(mut w, mut s, .F { n: 10 }, ui.Mods { shift: true })
+    let .Some(m) = s.menu else { fail std.NotFound {} }
+    assert m.of == .FilePath && m.y > 0.0
+    assert if s.files.target is .Some(x) { x.path == "src/a.rs" && !x.dir } else { false }
+}
+
+test "the keyboard's file menu is for the first match, else the shown file, else the root" {
+    let s = editing("src/a.rs", "one")
+    s.files.rows = [TreeRow { kind: .Folder, path: "lib", label: "lib" }, TreeRow { kind: .File, path: "lib/b.rs", label: "b.rs" }]
+    assert s.keyed_file_target().path == "src/a.rs"
+    s.files.filter = "b"
+    assert s.keyed_file_target().path == "lib/b.rs"
+    s.files.filter = ""
+    s.center = .Session
+    let root = s.keyed_file_target()
+    assert root.path.is_empty() && root.dir
+}

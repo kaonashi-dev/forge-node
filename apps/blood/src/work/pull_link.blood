@@ -48,7 +48,7 @@ pub fn App.submit_link(mut s: App, raw: str, mut c: ui.Cmds<Msg>) {
     match move parse_pull_link(raw) {
         .Err(why) => s.ask.error = move why
         .Ok(at) => match s.pull_at(at) {
-            .Some(ix) => { update(mut s, .Dialog(.None), mut c); s.work_update(.OpenPull(ix), mut c) }
+            .Some(ix) => s.land_link(ix, mut c)
             .None => s.submit_request(.FetchPull { pull: move at })
         }
     }
@@ -64,13 +64,23 @@ pub fn App.pull_fetched(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
     if !why.is_empty() { s.ask.error = move why; return }
     let .Some(ix) = s.pull_at(at) else { s.ask.error = "GitHub answered, but the pull request did not arrive. Try again."; return }
     let c = ui.Cmds.new<Msg>()
+    s.land_link(ix, mut c)
+}
+
+/// The listed pull request a link named: its page, or its review set up in the checkout it runs in.
+priv fn App.land_link(mut s: App, ix: u64, mut c: ui.Cmds<Msg>) {
+    if s.dialog != .ReviewLink { update(mut s, .Dialog(.None), mut c); s.work_update(.OpenPull(ix), mut c); return }
+    let p = s.store.pulls[ix]
+    let .Some(workspace) = s.review_workspace(p.project) else { s.ask.error = "No checkout of ${p.repository} is open here."; return }
+    let pin = PinnedPull { workspace, number: p.number, title: p.title.clone(), base: p.base.clone() }
     update(mut s, .Dialog(.None), mut c)
-    s.work_update(.OpenPull(ix), mut c)
+    s.open_pull_review(move pin)
 }
 
 pub fn App.draw_pull_link(s: App, mut v: ui.View<Msg>) {
     let t: view Theme = s.theme
-    s.modal(mut v, "Open a pull request", PROMPT_W, false) { mut v =>
+    let review = s.dialog_shown() == .ReviewLink
+    s.modal(mut v, if review { "Review a pull request" } else { "Open a pull request" }, PROMPT_W, false) { mut v =>
         modal_body(mut v, SPACE_4) { mut v =>
             v.text("l", "Pull request link", v.style(type_style(TEXT_SMALL, FACE, t.muted)))
             v.row("first", ui.Box {}) { mut v =>
@@ -78,7 +88,9 @@ pub fn App.draw_pull_link(s: App, mut v: ui.View<Msg>) {
                 wrap_back(mut v)
             }
             if s.ask.error.is_empty() {
-                let note = if s.ask.waiting is .Some(.FetchPull { pull }) { "Reading ${pull.name()} from ${pull.host}…" } else { "Shows any open pull request GitHub lets you see, from any repository." }
+                let note = if s.ask.waiting is .Some(.FetchPull { pull }) { "Reading ${pull.name()} from ${pull.host}…" }
+                    else if review { "Opens Forge Review for it, where you choose what to ask for, the tier and the agent before it starts." }
+                    else { "Shows any open pull request GitHub lets you see, from any repository." }
                 v.text_box("note", note, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
             }
             s.draw_error(mut v)
@@ -86,7 +98,14 @@ pub fn App.draw_pull_link(s: App, mut v: ui.View<Msg>) {
         footer(mut v) { mut v =>
             v.space()
             cancel(mut v, t)
-            s.go(mut v, "Open", "Opening…", .Contrast, !s.ask.text.trim().is_empty())
+            s.go(mut v, if review { "Review" } else { "Open" }, "Opening…", .Contrast, !s.ask.text.trim().is_empty())
         }
     }
+}
+
+/// A link typed elsewhere, submitted in its dialog so a refusal or a wait shows there.
+pub fn App.open_pull_link(mut s: App, kind: DialogKind, link: str, mut c: ui.Cmds<Msg>) {
+    update(mut s, .Dialog(kind), mut c)
+    s.ask.text = link.clone()
+    s.submit_link(link, mut c)
 }

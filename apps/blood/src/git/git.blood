@@ -21,6 +21,12 @@ pub enum GitMsg {
     Pr(PrMsg)
     Stopped(StopMsg)
     Since(SinceMsg)
+    /// From a checkout's menu: its changes, with a message drafted for them.
+    DraftIn(Id)
+    /// From a checkout's menu: what its pull request would hold, against the base.
+    PreviewPr(Id)
+    /// From a checkout's menu: the page that has an agent open its pull request.
+    OpenPrIn(Id)
 }
 
 @derive(Copy, Eq, Show)
@@ -45,6 +51,8 @@ pub struct Git {
     pub list_scroll: f32 = 0.0
     pub current: u64 = 0
     pub message: TextArea
+    /// A file to select once the changes arrive.
+    pub reveal: str = ""
     pub drafting: Drafting = .No
     pub committing: bool = false
     pub committed: bool = false
@@ -212,7 +220,7 @@ priv fn App.changes_arrived(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
 }
 
 pub fn App.show_changes(mut s: App, move files: Vec<DiffFile>) {
-    let marked = if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
+    let marked = if !s.git.reveal.is_empty() { std.mem.replace(mut s.git.reveal, "") } else if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
     s.git.files = move files
     s.git.loaded = true
     s.git.error = ""
@@ -276,9 +284,21 @@ pub fn Git.can_draft(g: Git) -> bool {
     g.loaded && g.files.len() > 0 && !g.committing && g.drafting != .Asked && g.message.is_blank()
 }
 
+/// From a menu the changes may not be read yet; the daemon then says when there is nothing to draft.
+priv fn Git.may_draft_unread(g: Git) -> bool {
+    if g.loaded { return g.can_draft() }
+    !g.committing && g.drafting != .Asked && g.message.is_blank()
+}
+
 pub fn App.scroll_list_to(mut s: App, y: f32) {
     let most = std.f32.max(s.git.files.len().to_f32() * ROW_H - s.git_list_h(), 0.0)
     s.git.list_scroll = std.f32.min(std.f32.max(y, 0.0), most)
+}
+
+/// Selects a changed file by its path, now or once the changes arrive.
+pub fn App.reveal_change(mut s: App, path: str) {
+    if s.git.loaded && s.git.files.find_index({ f => f.path == path }) is .Some(ix) { s.open_change(ix); return }
+    s.git.reveal = path.clone()
 }
 
 priv fn App.open_change(mut s: App, ix: u64) {
@@ -360,6 +380,16 @@ pub fn App.git_update(mut s: App, move msg: GitMsg, mut c: ui.Cmds<Msg>) {
             s.git.drafting = .Asked
             s.send(.DraftCommit { workspace: s.workspace })
         }
+        .DraftIn(id) => {
+            update(mut s, .Inspect(id, .Git), mut c)
+            if s.git.may_draft_unread() {
+                s.git.touched()
+                s.git.drafting = .Asked
+                s.send(.DraftCommit { workspace: s.workspace })
+            }
+        }
+        .PreviewPr(id) => { s.set_workspace(id); s.compare_shown() }
+        .OpenPrIn(id) => { update(mut s, .Inspect(id, .Git), mut c); s.pr_update(.Show) }
         .Commit => if s.git.can_commit() {
             s.git.touched()
             s.git.committing = true

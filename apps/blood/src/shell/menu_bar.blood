@@ -22,10 +22,10 @@ pub fn App.bar_items(s: App) -> Vec<BarItem> {
         s.bar_item("View", "Open File…", .OpenFile, true)
         s.bar_item("View", "Find in Files…", .FindInFiles, here)
         BarItem { menu: "View" }
-        s.bar_item("View", if s.sidebar { "Hide Sidebar" } else { "Show Sidebar" }, .ToggleSidebar, true)
-        s.bar_item("View", "Projects", .ShowProjects, true)
-        s.bar_item("View", "Files", .ShowFiles, true)
-        s.bar_item("View", "Pull Requests", .ShowPulls, true)
+        BarItem { checked: s.sidebar, ..s.bar_item("View", "Toggle Sidebar", .ToggleSidebar, true) }
+        BarItem { checked: s.shows_rail(.Projects), ..s.bar_item("View", "Projects", .ShowProjects, true) }
+        BarItem { checked: s.shows_rail(.Files), ..s.bar_item("View", "Files", .ShowFiles, true) }
+        BarItem { checked: s.shows_rail(.Pulls), ..s.bar_item("View", "Pull Requests", .ShowPulls, true) }
         BarItem { menu: "View" }
         s.bar_item("View", "Split Pane", .SplitPane, session && s.center == .Session)
         BarItem { menu: "View", title: "Join Panes", on: !s.split.origin.is_none(), tag: "join" }
@@ -36,8 +36,12 @@ pub fn App.bar_items(s: App) -> Vec<BarItem> {
         BarItem { menu: "Window" }
         s.bar_item("Window", "Next Session", .NextSession, session)
         s.bar_item("Window", "Previous Session", .PreviousSession, session)
+        BarItem { menu: "Help", title: "About Forge Node", tag: "about" }
     ]
 }
+
+/// Whether the sidebar is open on a rail; Settings takes its place while it is shown.
+priv fn App.shows_rail(s: App, rail: Rail) -> bool { s.sidebar && s.center != .Settings && s.rail == rail }
 
 /// Whether a chord means something of its own in the code being typed in. The zooms mean the same there.
 priv fn App.code_takes(s: App, chord: Chord) -> bool {

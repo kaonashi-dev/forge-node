@@ -2,7 +2,7 @@ namespace forge
 
 /// Which text a paste goes into.
 @derive(Copy, Eq, Show)
-pub enum PasteInto { Terminal, Message, Editor, Dialog, Theme, Config, SpecReason }
+pub enum PasteInto { Terminal, Message, Editor, Dialog, Theme, ThemeSource, Config, SpecReason }
 
 /// What a chosen program is for: a provider, or the open profile form.
 @derive(Eq)
@@ -165,7 +165,7 @@ pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.
             .EditConfig(path) => edit_config(path)
             .Migrate => { s.run_migration(); true }
             .CheckMigration => { s.check_migration(); true }
-            .RestartDaemon => { let begun = match daemon_program() { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
+            .RestartDaemon => { let begun = match daemon_program(s.daemon_bin) { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
             .PickProgram(what) => match try pick_path(false) {
                 .Ok(.Some(path)) => { s.program_picked(what, path); true }
                 .Ok(.None) => true
@@ -191,6 +191,7 @@ pub fn App.paste(mut s: App, into: PasteInto, text: str, mut c: ui.Cmds<Msg>) {
         .Message => s.git_update(.Message(.Typed(text.clone())), mut c)
         .Dialog => s.ask_update(.Area(.Typed(text.clone())), mut c)
         .Theme => s.take_theme(text)
+        .ThemeSource => s.settings_update(.Looks(.Source(.Typed(text.clone()))), mut c)
         .Config => s.settings_update(.Form(.Pasted(text.clone())), mut c)
         .Editor => s.files_update(.Paste(text.clone()), mut c)
         .SpecReason => s.spec_update(.Reason(.Typed(text.clone())), mut c)

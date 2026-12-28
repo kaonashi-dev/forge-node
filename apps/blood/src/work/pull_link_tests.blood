@@ -92,3 +92,42 @@ test "the palette offers a pasted link first" {
     s.ask_update(.Submit, mut c)
     assert s.center == .Pull && s.dialog == .None
 }
+
+test "a link to review lands in Forge Review set up for that pull request" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.ReviewLink), mut c)
+    s.ask_update(.Text("https://github.com/acme/atlas/pull/42"), mut c)
+    s.ask_update(.Submit, mut c)
+    assert s.dialog == .None && s.center == .Review && s.workspace == W_MAIN
+    let .Some(pin) = s.review.setup.pinned else { fail std.NotFound {} }
+    assert pin.number == 42 && pin.base == "main" && pin.workspace == W_MAIN
+}
+
+test "a link to review that no listing has is read, then set up" {
+    let s = with_pull()
+    let listed = s.store.pulls[0].clone()
+    s.store.pulls.clear()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.ReviewLink), mut c)
+    s.ask_update(.Text("https://github.com/acme/atlas/pull/42"), mut c)
+    s.ask_update(.Submit, mut c)
+    assert s.dialog == .ReviewLink && s.outbox.any({ r => r is .FetchPull { .. } })
+    s.store.pulls.push(move listed)
+    let d = doc(link_val([]))?
+    s.pull_fetched(d, d.root())
+    assert s.dialog == .None && s.center == .Review
+}
+
+test "the palette reviews a pasted link, and joins panes only while they are split" {
+    let s = with_pull()
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .Dialog(.Palette), mut c)
+    s.ask_update(.Query("https://github.com/acme/atlas/pull/42"), mut c)
+    assert s.ask.rows.len() >= 2 && s.ask.rows[1].label == "Review Pull Request acme/atlas#42"
+    s.ask.picked = 1
+    s.choose(mut c)
+    assert s.center == .Review && s.dialog == .None
+    update(mut s, .Dialog(.Palette), mut c)
+    assert s.ask.rows.any({ e => e.label == "Review Pull Request…" }) && !s.ask.rows.any({ e => e.label == "Join Panes" })
+}

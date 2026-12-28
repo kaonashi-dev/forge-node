@@ -6,10 +6,10 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.kind == .File, .None => false }
 }
 
-/// The daemon to start: `$FORGE_DAEMON_BIN`, one beside this program, one on `$PATH`, or the
-/// installed app's. A checkout's own build is never guessed: it could migrate the everyday database.
-pub fn daemon_program() -> Option<str> needs { std.sys.Host } {
-    let named = std.sys.Env.var("FORGE_DAEMON_BIN") ?? ""
+/// The daemon to start: `--daemon-bin`, `$FORGE_DAEMON_BIN`, one beside this program, one on `$PATH`,
+/// or the installed app's. A checkout's own build is never guessed: it could migrate the everyday database.
+pub fn daemon_program(chosen: str) -> Option<str> needs { std.sys.Host } {
+    let named = if chosen.is_empty() { std.sys.Env.var("FORGE_DAEMON_BIN") ?? "" } else { chosen.clone() }
     if !named.is_empty() { return if is_file(named) { .Some(move named) } else { .None } }
     let own = beside("forge-daemon")
     if is_file(own) { return .Some(move own) }

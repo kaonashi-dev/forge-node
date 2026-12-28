@@ -62,6 +62,13 @@ priv fn App.draw_files_filter(s: App, mut v: ui.View<Msg>) {
         v.field("q", "Filter files…", s.files.filter, ui.FieldSpec { h: .Fixed(CONTROL), style: st }, { move text => .Files(.Filter(move text)) })
         v.on_key(.Enter, ui.Mods {}, .Files(.OpenFirst))
         v.on_key(.Escape, ui.Mods {}, .Files(.Filter("")))
+        // macOS keyboards have no Menu key, and the toolkit names none.
+        v.on_input { move e =>
+            match e.kind {
+                .Key { key, .. } => if key == (ui.KeyIn.F { n: 10 }) && e.mods == (ui.Mods { shift: true }) { .Send(.Files(.KeyMenu(e.rect.x, e.rect.y + e.rect.h + SPACE_2))) } else { .Pass }
+                _ => .Pass
+            }
+        }
         thin_button(mut v, "x", .Close, CONTROL, t, .Files(.Filter("")))
     }
 }

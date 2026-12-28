@@ -120,3 +120,16 @@ test "what was typed about shared files outlives a dropped connection" {
     assert s.settings.shares.path == "config/local.toml" && s.settings.shares.picked == SHARED_PROJECT
     assert s.outbox.any({ r => r == .FindShares { project: SHARED_PROJECT } })
 }
+
+priv fn rule(n: u64, project: Id, how: ShareHow, on: bool) -> ShareRule { ShareRule { id: Id { hi: 9, lo: n }, project, path: "p$n", how: how.clone(), on } }
+
+test "a new checkout's setup is summed up from the project's enabled rules" {
+    let other = Id { hi: 7, lo: 99 }
+    assert share_summary([], SHARED_PROJECT) == ""
+    let rules: Vec<ShareRule> = [
+        rule(1, SHARED_PROJECT, .Link, true), rule(2, SHARED_PROJECT, .Link, true), rule(3, SHARED_PROJECT, .Run { command: "bun i", timeout: 60 }, true)
+        rule(4, SHARED_PROJECT, .Copy, false), rule(5, other, .Clone, true)
+    ]
+    assert share_summary(rules, SHARED_PROJECT) == "This checkout will be set up with 2 files linked, one command run."
+    assert share_summary(rules, other) == "This checkout will be set up with one path cloned."
+}

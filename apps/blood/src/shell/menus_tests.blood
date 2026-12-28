@@ -1,0 +1,69 @@
+namespace forge
+
+const MENU_PROJECT: Id = Id { hi: 8, lo: 1 }
+const MENU_MAIN: Id = Id { hi: 8, lo: 11 }
+const MENU_FIX: Id = Id { hi: 8, lo: 12 }
+const MENU_AGENT: Id = Id { hi: 8, lo: 21 }
+const MENU_SHELL: Id = Id { hi: 8, lo: 22 }
+
+priv fn menu_app() -> App {
+    let s = App.new()
+    s.link = .Up
+    s.store.projects.push(Project { id: MENU_PROJECT, name: "atlas", is_git: true })
+    s.store.workspaces.push(Workspace { id: MENU_MAIN, project: MENU_PROJECT, branch: "main", main: true })
+    s.store.workspaces.push(Workspace { id: MENU_FIX, project: MENU_PROJECT, branch: "fix" })
+    s.store.sessions.push(Session { id: MENU_AGENT, workspace: MENU_FIX, kind: .Agent, provider: "claude" })
+    s.store.sessions.push(Session { id: MENU_SHELL, workspace: MENU_FIX })
+    s.open_workspace(MENU_MAIN)
+    s.outbox.clear()
+    s
+}
+
+priv fn menu_labels(s: App, of: MenuOf) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.menu_entries(of) { if e is .Item { label, .. } { out.push(label.clone()) } }
+    out
+}
+
+/// Picks a row of an open menu by its label, as a click on it would.
+priv fn choose_menu_row(mut s: App, of: MenuOf, label: str) {
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, .OpenMenu(Menu { of }), mut c)
+    let entries = s.menu_entries(of)
+    let .Some(ix) = entries.find_index({ e => if e is .Item { label: l, .. } { l == label } else { false } }) else { return }
+    update(mut s, .MenuPick(ix), mut c)
+}
+
+test "a checkout's menu drafts a message, previews and opens a pull request, and shares files" {
+    let s = menu_app()
+    let all = menu_labels(s, .Checkout(MENU_FIX))
+    for want in ["Draft commit message…", "Review changes", "Preview PR", "Open PR with agent…", "Shared files…", "New worktree…"] { assert all.contains(want) }
+    choose_menu_row(mut s, .Checkout(MENU_FIX), "Draft commit message…")
+    assert s.workspace == MENU_FIX && s.center == .Diff && s.rail == .Git && s.git.drafting == .Asked
+    assert s.outbox.any({ r => r == .DraftCommit { workspace: MENU_FIX } })
+    choose_menu_row(mut s, .Checkout(MENU_MAIN), "Preview PR")
+    assert s.workspace == MENU_MAIN && s.center == .Diff && s.git.page == .Compare
+    choose_menu_row(mut s, .Checkout(MENU_FIX), "Open PR with agent…")
+    assert s.workspace == MENU_FIX && s.git.page == .OpenPr
+    choose_menu_row(mut s, .Checkout(MENU_FIX), "Shared files…")
+    assert s.center == .Settings && s.settings.page == .Shared
+}
+
+test "a folder that is no repository offers none of the git rows" {
+    let s = menu_app()
+    s.store.projects[0].is_git = false
+    let all = menu_labels(s, .Checkout(MENU_FIX))
+    assert !all.contains("Draft commit message…") && !all.contains("Preview PR") && !all.contains("Shared files…")
+}
+
+priv fn review_offered(s: App, id: Id) -> bool {
+    for e in s.menu_entries(.Session(id)) { if e is .Item { label, enabled, .. } && label == "Review" { return enabled } }
+    false
+}
+
+test "only an agent's session offers a review of its checkout" {
+    let s = menu_app()
+    assert review_offered(s, MENU_AGENT) && !review_offered(s, MENU_SHELL)
+    choose_menu_row(mut s, .Session(MENU_AGENT), "Review")
+    assert s.center == .Review && s.workspace == MENU_FIX
+}

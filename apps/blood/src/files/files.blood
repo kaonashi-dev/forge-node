@@ -66,6 +66,8 @@ pub enum FilesMsg {
     CloseBeside(bool)
     /// Opens the menu of a path at a window point.
     Menu(FileTarget, f32, f32)
+    /// Shift+F10 in the filter: the menu of the row Enter would open, else the shown file's or the root's.
+    KeyMenu(f32, f32)
     AskNew(FileTarget, bool)
     AskDuplicate(FileTarget)
     AskRename(FileTarget)
@@ -177,6 +179,7 @@ pub fn App.files_update(mut s: App, move msg: FilesMsg, mut c: ui.Cmds<Msg>) {
         .FindClose => { s.files.find.open = false; s.files.find.replacing = false; c.focus(code_node()) }
         .Close => s.close_file()
         .CloseBeside(after) => s.close_files_beside(after)
+        .KeyMenu(x, y) => { let target = s.keyed_file_target(); s.files_update(.Menu(move target, x, y), mut c) }
         .Menu(target, x, y) => {
             let of: MenuOf = .FilePath
             s.files.target = .Some(move target)

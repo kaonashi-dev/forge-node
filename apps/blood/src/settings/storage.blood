@@ -220,7 +220,7 @@ priv fn read_bounded(path: str) -> str needs { std.sys.Fs } {
 pub fn App.run_migration(mut s: App) needs { std.sys.Host } {
     let .Some(job) = s.settings.storage.job.clone() else { return }
     let files = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "forge-blood-migrate-${std.time.wall_ns()}-${job.run}")
-    let group: Option<u64> = match daemon_program() { .Some(program) => start_migration(program, s.socket, files, job.of), .None => .None }
+    let group: Option<u64> = match daemon_program(s.daemon_bin) { .Some(program) => start_migration(program, s.socket, files, job.of), .None => .None }
     s.migration_started(files, group)
 }
 

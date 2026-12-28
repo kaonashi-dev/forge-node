@@ -1,0 +1,27 @@
+namespace forge
+
+priv fn checked_in_bar(s: App, title: str) -> bool {
+    for x in s.bar_items() { if x.title == title { return x.checked } }
+    false
+}
+
+test "the View menu checks the sidebar and the rail it shows" {
+    let s = App.new()
+    s.rail = .Files
+    assert checked_in_bar(s, "Toggle Sidebar") && checked_in_bar(s, "Files")
+    assert !checked_in_bar(s, "Projects") && !checked_in_bar(s, "Pull Requests")
+    s.rail = .Pulls
+    assert checked_in_bar(s, "Pull Requests") && !checked_in_bar(s, "Files")
+    s.sidebar = false
+    assert !checked_in_bar(s, "Toggle Sidebar") && !checked_in_bar(s, "Pull Requests")
+}
+
+test "Help has About, which names the client, the protocol and the editor control it speaks" {
+    let s = App.new()
+    assert s.bar_items().any({ x => x.menu == "Help" && x.tag == "about" })
+    assert s.bar_msg("about") is .Dialog(.About)
+    let facts = s.about_facts()
+    assert facts.any({ f => f.0 == "Version" && f.1 == CLIENT_VERSION })
+    assert facts.any({ f => f.0 == "Protocol" && f.1 == "$PROTOCOL_VERSION" })
+    assert facts.any({ f => f.0 == "Editor control" && f.1 == "$EDITOR_CONTROL_VERSION" })
+}

@@ -28,7 +28,14 @@ pub enum ProjectsMsg {
     /// Drops one of the open dialog's rules.
     StopIgnoring(u64)
     PickFolder
+    /// An agent that waits on a person, from Needs you.
+    Visit(Id)
+    /// Back to the changes the last `Visit` left.
+    BackToDiff
 }
+
+/// Where a person was in the Changes view when they went to an agent that waits on them.
+pub struct DiffOrigin { pub workspace: Id, pub agent: Id, pub path: str = "" }
 
 pub struct Projects {
     pub tree: ProjectTree = ProjectTree {}
@@ -36,6 +43,8 @@ pub struct Projects {
     pub choices: IconChoices = IconChoices {}
     /// The applications a checkout can be opened in, as the last menu that opened found them.
     pub apps: Vec<OpenApp> = []
+    /// Offered above that agent's terminal until it is taken.
+    pub return_diff: Option<DiffOrigin> = .None
 }
 
 /// An application that opens a folder. Its variants are those the Rust client offers.
@@ -95,7 +104,27 @@ pub fn App.projects_update(mut s: App, move msg: ProjectsMsg, mut c: ui.Cmds<Msg
         .Ignored(project) => s.open_ignored(project, mut c)
         .StopIgnoring(ix) => s.stop_ignoring(ix)
         .PickFolder => s.ask_for(.PickFolder)
+        .Visit(agent) => s.visit_agent(agent)
+        .BackToDiff => s.back_to_diff(mut c)
     }
+}
+
+/// Opens an agent's session; leaving the Changes view for it keeps the way back.
+pub fn App.visit_agent(mut s: App, agent: Id) {
+    if s.center == .Diff && s.git.page == .Changes {
+        let path = if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
+        s.projects.return_diff = .Some(DiffOrigin { workspace: s.workspace, agent, path })
+    } else if std.mem.replace(mut s.projects.return_diff, .None) is .Some(o) {
+        s.projects.return_diff = .Some(DiffOrigin { agent, ..o })
+    }
+    s.open_session(agent)
+}
+
+priv fn App.back_to_diff(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some(o) = std.mem.replace(mut s.projects.return_diff, .None) else { return }
+    if s.store.workspace_ix(o.workspace) is .None { return }
+    update(mut s, .Inspect(o.workspace, .Git), mut c)
+    if !o.path.is_empty() { s.reveal_change(o.path) }
 }
 
 priv fn App.press(mut s: App, spot: TreeSpot, mut c: ui.Cmds<Msg>) {
@@ -104,6 +133,7 @@ priv fn App.press(mut s: App, spot: TreeSpot, mut c: ui.Cmds<Msg>) {
         // The row took the keyboard with the press; a session without a terminal gives it to the list.
         .Session(id) => { s.open_session(id); if !s.term.want_focus { c.focus(tree_id()) } }
         .Review(run) => s.review_update(.OpenRun(run), mut c)
+        .Actions(_) => ()
         .Checkout(id) => {
             s.open_workspace(id)
             if s.session.is_none() { c.focus(tree_id()) }

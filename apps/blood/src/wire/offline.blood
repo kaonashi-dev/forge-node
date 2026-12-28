@@ -1,0 +1,39 @@
+namespace forge
+
+pub const OFFLINE_NOTE: str = "Not connected; command rejected"
+pub const LOST_NOTE: str = "The connection dropped before the daemon answered. Look whether it happened before you ask again."
+
+/// What the window asks on its own, and asks again on the next connection.
+priv fn Req.unasked(r: Req) -> bool {
+    r is .Snapshot | .Reload | .Attach { .. } | .Detach { .. } | .Resize { .. } | .Scrollback { .. } | .WatchFiles { .. } | .Stats
+}
+
+/// Requests the next snapshot settles: the terminal attaches afresh, a read still loading is asked
+/// again, and a file change that may have landed is reconciled from the disk, never failed or sent twice.
+priv fn Req.settled_on_reconnect(r: Req) -> bool {
+    if r.unasked() { return true }
+    r is .Input { .. } | .ListDirectory { .. } | .ReadFile { .. } | .ReadImage { .. } | .WriteFile { .. } | .CreatePath { .. } | .RenamePath { .. } | .CopyPath { .. } | .DeletePath { .. } | .Search { .. } | .Branches { .. } | .Transcript { .. } | .SuggestActions { .. }
+}
+
+/// Fails what was queued while no connection was up: none of it was sent. True when there was any.
+pub fn App.reject_unsent(mut s: App) -> bool {
+    let unsent = std.mem.replace(mut s.outbox, [])
+    if unsent.is_empty() { return false }
+    let told = false
+    for req in move unsent {
+        if !req.unasked() { told = true }
+        s.fail(move req, OFFLINE_NOTE, false)
+    }
+    // A failure path may ask again at once, which would be refused the same way on every turn.
+    s.outbox.clear()
+    if told { s.notify(OFFLINE_NOTE, true) }
+    true
+}
+
+/// The connection went with these unanswered. What the next snapshot settles is left to it; the rest
+/// fail now, so nothing waits for an answer that cannot come.
+pub fn App.requests_lost(mut s: App, move lost: Vec<Req>) {
+    s.unanswered_lost()
+    for req in move lost { if !req.settled_on_reconnect() { s.fail(move req, LOST_NOTE, false) } }
+    s.outbox.clear()
+}
