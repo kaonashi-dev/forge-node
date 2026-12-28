@@ -1,0 +1,159 @@
+namespace proto
+
+/// A user-added directory, optionally a Git repository. Two projects may not share a canonical
+/// `root_path`.
+@derive(Eq, Show)
+pub struct Project {
+    pub id: Id
+    /// None places the project in General.
+    pub project_group_id: Option<Id>
+    /// Basename of `root_path` by default; user-editable.
+    pub name: str
+    /// A glyph the user picked; none falls back to the project's initials.
+    pub icon: Option<str> = .None
+    /// A picture in the project's own checkout, relative to `root_path`, drawn instead of `icon`
+    /// while it reads and decodes.
+    pub icon_image: Option<str> = .None
+    /// Canonicalized absolute path.
+    pub root_path: str
+    /// None if the directory is not inside a Git repository.
+    pub git_root: Option<str>
+    pub created_at: Timestamp
+    pub last_opened_at: Timestamp
+}
+
+/// A named container for related projects, distinct from a `Workspace` (a checkout).
+@derive(Eq, Show)
+pub struct ProjectGroup {
+    pub id: Id
+    pub name: str
+    pub created_at: Timestamp
+}
+
+/// The most characters an icon may hold: one emoji is rarely one code point (a flag is two, a
+/// family can be seven), and eight stays far below anything that would break the tile.
+pub const MAX_ICON_CHARS: u64 = 8
+
+/// What `Project.normalize_icon` refuses.
+@derive(Copy, Eq, Show)
+pub struct InvalidIcon {}
+
+pub fn InvalidIcon.message(e: InvalidIcon) -> str { "a project icon must be a single mark with no spaces" }
+
+/// Whether `raw` would draw as one mark: no whitespace or control characters, and short enough
+/// to be a glyph rather than a label. Deliberately not an emoji test.
+pub fn is_valid_icon(raw: view str) -> bool {
+    let count: u64 = 0
+    for c in std.text.chars(raw) {
+        if std.text.is_whitespace(c) || is_control(c) || c == 0xfffc { return false }
+        count += 1
+    }
+    count > 0 && count <= MAX_ICON_CHARS
+}
+
+/// The longest icon image path accepted, in UTF-8 bytes.
+pub const MAX_ICON_IMAGE_PATH_BYTES: u64 = 1024
+
+/// Formats a favicon or an app icon ships in that the GUI can decode.
+pub const ICON_IMAGE_EXTENSIONS: [str; 6] = ["png", "jpg", "jpeg", "svg", "ico", "icns"]
+
+/// What `Project.normalize_icon_image` refuses.
+@derive(Copy, Eq, Show)
+pub struct InvalidIconImage {}
+
+pub fn InvalidIconImage.message(e: InvalidIconImage) -> str {
+    "a project icon image must be a relative path to a .png, .jpg, .svg, .ico or .icns file inside the project"
+}
+
+/// Whether `raw` names an image inside a checkout: relative, never climbing out through `..`,
+/// and ending in a known extension. Only the shape is checked.
+pub fn is_icon_image_path(raw: view str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_ICON_IMAGE_PATH_BYTES || raw.starts_with("/") { return false }
+    for c in std.text.chars(raw) {
+        if is_control(c) { return false }
+    }
+    let start: u64 = 0
+    let dot: u64 = raw.len()
+    for i in 0..raw.len() + 1 {
+        if i < raw.len() && raw.byte(i) == '.' { dot = i }
+        if i == raw.len() || raw.byte(i) == '/' {
+            if i == start { return false }
+            if i - start == 2 && raw.byte(start) == '.' && raw.byte(start + 1) == '.' { return false }
+            start = i + 1
+        }
+    }
+    if dot == raw.len() || dot == 0 || raw.byte(dot - 1) == '/' { return false }
+    let ext: str = raw[dot + 1..]
+    for known in ICON_IMAGE_EXTENSIONS {
+        if std.text.eq_ignore_ascii_case(ext, known) { return true }
+    }
+    false
+}
+
+/// Whether Git-dependent actions (worktrees, branch/status) are available.
+pub fn Project.is_git(p: Project) -> bool { p.git_root.is_some() }
+
+/// The icon to store for `raw`, or none to fall back to initials. Trims first; refuses input
+/// that is neither blank nor a valid glyph rather than silently clearing what was being set.
+pub fn Project.normalize_icon(raw: view str) -> Option<str> fails { InvalidIcon } {
+    let trimmed = trim_space(raw)
+    if trimmed.is_empty() { return .None }
+    if !is_valid_icon(trimmed) { fail InvalidIcon {} }
+    .Some(trimmed)
+}
+
+/// The image path to store for `raw`, or none to clear it; the same contract as `normalize_icon`.
+pub fn Project.normalize_icon_image(raw: view str) -> Option<str> fails { InvalidIconImage } {
+    let trimmed = trim_space(raw)
+    if trimmed.is_empty() { return .None }
+    if !is_icon_image_path(trimmed) { fail InvalidIconImage {} }
+    .Some(trimmed)
+}
+
+// ---- Wire
+
+impl Wire for Project {
+    fn write(x: Project, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 9)
+        put(mut w, "id", x.id)?
+        put(mut w, "project_group_id", x.project_group_id)?
+        put(mut w, "name", x.name)?
+        put(mut w, "icon", x.icon)?
+        put(mut w, "icon_image", x.icon_image)?
+        put(mut w, "root_path", x.root_path)?
+        put(mut w, "git_root", x.git_root)?
+        put(mut w, "created_at", x.created_at)?
+        put(mut w, "last_opened_at", x.last_opened_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Project fails { WireError } {
+        expect_struct(d, n, "Project", 9)?
+        Project {
+            id: req(d, n, "id", 0)?
+            project_group_id: opt(d, n, "project_group_id", 1)?
+            name: req(d, n, "name", 2)?
+            icon: def(d, n, "icon", 3, .None)?
+            icon_image: def(d, n, "icon_image", 4, .None)?
+            root_path: req(d, n, "root_path", 5)?
+            git_root: opt(d, n, "git_root", 6)?
+            created_at: req(d, n, "created_at", 7)?
+            last_opened_at: req(d, n, "last_opened_at", 8)?
+        }
+    }
+}
+
+impl Wire for ProjectGroup {
+    fn write(x: ProjectGroup, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "id", x.id)?
+        put(mut w, "name", x.name)?
+        put(mut w, "created_at", x.created_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ProjectGroup fails { WireError } {
+        expect_struct(d, n, "ProjectGroup", 3)?
+        ProjectGroup {
+            id: req(d, n, "id", 0)?
+            name: req(d, n, "name", 1)?
+            created_at: req(d, n, "created_at", 2)?
+        }
+    }
+}

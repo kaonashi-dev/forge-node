@@ -1,0 +1,75 @@
+namespace proto
+
+priv fn fx_workspace(move branch: Option<str>, move display_name: Option<str>) -> Workspace {
+    Workspace {
+        id: fx_a()
+        project_id: fx_b()
+        kind: .GitWorktree
+        path: "/tmp/hind"
+        branch
+        display_name
+        managed_by_app: true
+        created_at: fx_t0()
+    }
+}
+
+test "label prefers display name then branch" {
+    assert fx_workspace(.Some("kaonashi-dev/hind"), .Some("Fix payments")).label() == "Fix payments"
+    assert fx_workspace(.Some("kaonashi-dev/hind"), .None).label() == "kaonashi-dev/hind"
+    assert fx_workspace(.Some("x"), .Some("  ")).label() == "x"
+}
+
+test "a detached worktree is labelled by its directory and a main checkout by main" {
+    assert fx_workspace(.None, .None).label() == "hind"
+    let trailing = fx_workspace(.None, .None)
+    trailing.path = "/tmp/hind/"
+    assert trailing.label() == "hind"
+    let root = fx_workspace(.None, .None)
+    root.path = "/"
+    assert root.label() == "/"
+    let main = fx_workspace(.None, .None)
+    main.kind = .Main
+    assert main.label() == "main"
+}
+
+test "secondary label only when display name differs" {
+    assert fx_workspace(.Some("kaonashi-dev/hind"), .Some("Fix payments")).secondary_label() == .Some("kaonashi-dev/hind")
+    assert fx_workspace(.Some("hind"), .Some("hind")).secondary_label() == .None
+    assert fx_workspace(.Some("hind"), .None).secondary_label() == .None
+}
+
+test "status is unmeasured until read and signals only real changes" {
+    let status = WorkspaceStatus {}
+    assert !status.is_measured() && !status.has_signal()
+    status.ahead = .Some(0)
+    assert !status.has_signal()
+    status.behind = .Some(1)
+    assert status.has_signal()
+}
+
+test "workspaces match the daemon's bytes" {
+    let plain = fx_workspace(.None, .None)
+    plain.kind = .Main
+    plain.path = "/src/forge"
+    plain.managed_by_app = false
+    check_wire(plain, WORKSPACE_PLAIN)?
+    let full = fx_workspace(.Some("kaonashi-dev/hind"), .Some("Fix payments"))
+    full.path = "/wt/hind"
+    full.status = WorkspaceStatus { dirty: true, head: .Some("abc"), ahead: .Some(2), behind: .Some(std.u32.MAX), measured_at: .Some(fx_t1()) }
+    check_wire(full, WORKSPACE_FULL)?
+    assert full.is_worktree() && !plain.is_worktree()
+}
+
+test "a workspace written before display names and status existed still decodes" {
+    // Its status map loses every field too: `#[serde(default)]` covers each one.
+    let from = WORKSPACE_PLAIN.find("ac646973706c61795f6e616d65c0")?
+    let mid = WORKSPACE_PLAIN.find("ae6d616e616765645f62795f617070")?
+    let status = WORKSPACE_PLAIN.find("a6737461747573")?
+    let older = "88${WORKSPACE_PLAIN[2..from]}${WORKSPACE_PLAIN[mid..status]}a673746174757380"
+    let back: Workspace = from_msgpack(unhex(older)?)?
+    let want = fx_workspace(.None, .None)
+    want.kind = .Main
+    want.path = "/src/forge"
+    want.managed_by_app = false
+    assert back == want
+}
