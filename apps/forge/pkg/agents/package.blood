@@ -1,7 +1,8 @@
 Package {
     name: "forge_agents"
-    test_caps: [.Clock, .Fs, .Env, .Process, .Random]
+    test_caps: [.Clock, .Fs, .Env, .Process, .Random, .Net, .Scheduler]
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

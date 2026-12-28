@@ -1,0 +1,52 @@
+namespace agents.usage
+
+priv fn document(json: str) -> Option<UsageDocument> { parse_usage_document(std.bytes.of_str(json)) }
+
+test "the documented shape parses" {
+    let .Some(d) = document("{\"used_fraction\":0.42,\"window\":\"5h\"}") else {
+        assert false
+        return
+    }
+    let expected: f32 = 0.42
+    assert d.used_fraction == expected
+    assert d.window == "5h"
+    assert d.resets_at.is_none()
+    assert d.percent() == 42
+}
+
+test "only the fraction is required" {
+    let .Some(d) = document("{\"used_fraction\":0.1}") else {
+        assert false
+        return
+    }
+    assert d.window == "session"
+}
+
+// The failure that matters: human output must not become a meter.
+test "human readable output is not a usage document" {
+    assert document("You have used 42% of your weekly limit.").is_none()
+    assert document("{}").is_none()
+    assert document("{\"used\":0.42}").is_none()
+}
+
+test "a probe that prints the document becomes one window" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("usage-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = agents.testing.write_script(dir.path(), "probe", "#!/bin/sh\necho '{\"used_fraction\":0.5,\"window\":\"week\",\"resets_at\":\"2026-08-22T18:00:00Z\"}'\n")?
+        let descriptor = agents.builtin("opencode") ?? agents.builtins()[0].clone()
+        let probe = proto.UsageProbe { args: ["usage", "--json"], timeout_ms: 3000 }
+        let .Some(usage) = cli_collect(descriptor, program, probe, agents.testing.env_with_path([])) else {
+            assert false
+            return
+        }
+        assert usage.provider_id == "opencode"
+        assert usage.windows.len() == 1
+        assert usage.windows[0].used_percent == 50
+        assert usage.windows[0].window == "week"
+        assert usage.windows[0].resets_at == .Some(proto.Timestamp { text: "2026-08-22T18:00:00Z" })
+
+        let failing = agents.testing.write_script(dir.path(), "failing", "#!/bin/sh\necho '{\"used_fraction\":0.5}'\nexit 1\n")?
+        assert cli_collect(descriptor, failing, probe, agents.testing.env_with_path([])).is_none()
+    }
+}

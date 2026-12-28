@@ -1,0 +1,29 @@
+namespace agents.usage
+
+test "families match by fragment not exact id" {
+    assert price_for("claude-opus-5") == .Some(ModelPrice.of_usd(5, 25))
+    assert price_for("claude-opus-4-8") == .Some(ModelPrice.of_usd(5, 25))
+    assert price_for("claude-sonnet-5") == .Some(ModelPrice.of_usd(2, 10))
+    assert price_for("claude-sonnet-4-6") == .Some(ModelPrice.of_usd(3, 15))
+    assert price_for("claude-haiku-4-5") == .Some(ModelPrice.of_usd(1, 5))
+}
+
+test "unknown and non-anthropic models have no price" {
+    assert price_for("gpt-5.6-sol").is_none()
+    assert price_for("claude-something-unreleased").is_none()
+    assert price_for("").is_none()
+}
+
+test "cost applies the documented cache multipliers" {
+    let opus = ModelPrice.of_usd(5, 25)
+    let micros = proto.MICROS_PER_USD
+    assert opus.cost_micros(1_000_000, 0, 0, 0, 0) == 5 * micros
+    assert opus.cost_micros(0, 1_000_000, 0, 0, 0) == 25 * micros
+    assert opus.cost_micros(0, 0, 0, 0, 1_000_000) == micros / 2
+    assert opus.cost_micros(0, 0, 1_000_000, 0, 0) == 6 * micros + micros / 4
+    assert opus.cost_micros(0, 0, 0, 1_000_000, 0) == 10 * micros
+}
+
+test "a turn with no tokens costs nothing" {
+    assert ModelPrice.of_usd(5, 25).cost_micros(0, 0, 0, 0, 0) == 0
+}

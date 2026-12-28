@@ -1,0 +1,72 @@
+namespace agents.usage
+
+// A profile that moved the config directory is a different login: its credentials are read from
+// that directory and the Keychain is never consulted, because the Keychain holds one item for the
+// default account and falling back to it would show that account's allowance under the profile's
+// name. Nothing here logs the token.
+
+pub const CLAUDE_USAGE_URL: str = "https://api.anthropic.com/api/oauth/usage"
+const OAUTH_BETA: str = "oauth-2025-04-20"
+const KEYCHAIN_SERVICE: str = "Claude Code-credentials"
+/// A credentials file is a few hundred bytes; anything far past that is not one.
+const MAX_CREDENTIALS_BYTES: u64 = 65_536
+
+/// Claude's usage read with the account's OAuth token from `url`.
+pub fn claude_collect(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, account: UsageAccount, url: str) -> Option<proto.ProviderUsage> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(token) = read_access_token(env, account) else { return .None }
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $token"), ("anthropic-beta", OAUTH_BETA)]
+    let .Some(body) = http_get(url, headers, MAX_USAGE_BODY) else { return .None }
+    let windows = parse_usage(body)
+    if windows.is_empty() { return .None }
+    .Some(proto.ProviderUsage {
+        provider_id: descriptor.id.clone()
+        profile_id: account.profile_id
+        windows
+        collected_at: proto.Timestamp.now()
+    })
+}
+
+/// The account's `.credentials.json`: inside a profile's directory, or `$HOME/.claude`.
+priv fn credentials_path(env: proto.ResolvedEnvironment, account: UsageAccount) -> Option<str> {
+    if account.config_dir is .Some(dir) { return .Some(std.path.join(dir, ".credentials.json")) }
+    let .Some(home) = env.get("HOME") else { return .None }
+    .Some(std.path.join(std.path.join(home, ".claude"), ".credentials.json"))
+}
+
+pub fn read_access_token(env: proto.ResolvedEnvironment, account: UsageAccount) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if credentials_path(env, account) is .Some(path) {
+        let raw = try agents.capped_read(path, MAX_CREDENTIALS_BYTES)
+        if raw is .Ok(bytes) && parse_credentials(bytes) is .Some(token) { return .Some(token) }
+    }
+    if account.config_dir.is_some() { return .None }
+    keychain_token(env)
+}
+
+priv fn keychain_token(env: proto.ResolvedEnvironment) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let args: Vec<str> = ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]
+    let .Some(out) = run_to_completion("/usr/bin/security", args, 3000, env) else { return .None }
+    parse_credentials(out)
+}
+
+/// `.credentials.json` and the Keychain blob share one shape.
+pub fn parse_credentials(raw: [u8]) -> Option<str> {
+    let root = std.json.Value.parse_bytes(raw) ?? return .None
+    let .Some(oauth) = root.get_view("claudeAiOauth") else { return .None }
+    agents.json_str(oauth, "accessToken")
+}
+
+/// `five_hour` becomes `5h` and `seven_day` `week`; a window with no readable percent is dropped,
+/// not shown as zero.
+pub fn parse_usage(body: [u8]) -> Vec<proto.UsageWindow> {
+    let windows: Vec<proto.UsageWindow> = []
+    let root = std.json.Value.parse_bytes(body) ?? return windows
+    let keys: [str; 2] = ["five_hour", "seven_day"]
+    let labels: [str; 2] = ["5h", "week"]
+    for i in 0..keys.len() {
+        let .Some(window) = root.get_view(keys[i]) else { continue }
+        let .Some(percent) = percent_from(window) else { continue }
+        windows.push(proto.UsageWindow { used_percent: percent, window: labels[i].clone(), resets_at: resets_from(window) })
+    }
+    windows
+}
