@@ -62,6 +62,8 @@ case "$cmd" in
       exit 1
     }
     cd apps/blood
+    # The lockfile pins each package by hash; this fetches what a fresh machine lacks and changes nothing.
+    blood pkg fetch --frozen >/dev/null
     blood_build() {
       mkdir -p target/fonts target/icons
       cp assets/fonts/*.ttf target/fonts/
