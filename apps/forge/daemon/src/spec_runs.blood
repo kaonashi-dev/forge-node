@@ -1165,8 +1165,9 @@ pub fn Core.submit_spec_report(mut core: Core, reply: Reply, id: Option<proto.Id
     .Later
 }
 
-pub fn Core.on_reviewed_paths(mut core: Core, reply: Reply, id: proto.Id, content: str, artifact_url: Option<str>, move paths: Result<Vec<str>, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, Posix } {
+pub fn Core.on_reviewed_paths(mut core: Core, reply: Reply, id: proto.Id, content: str, artifact_url: Option<str>, move paths: Result<Vec<str>, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } {
     let body = core.spec_accept_report(id, content, artifact_url, move paths)
+    if body is .Ok(_) && core.spec_get(id) is .Ok(run) && run.options.forge_review && core.spec_start_forge_review(reply, run) { return }
     core.respond(reply, body, true)
 }
 
@@ -1201,16 +1202,29 @@ priv fn Core.spec_accept_report(mut core: Core, id: proto.Id, content: str, arti
     run.stage = .ResultGate
     run.attention = .None
     core.spec_put(run.clone())
-    if run.options.forge_review { core.spec_start_forge_review(run) }
     .Ok(.Ack)
 }
 
 /// One reviewer, given the approved spec's "Out of scope" as its instructions, against the
 /// coder's checkout from the run's base.
-priv fn Core.spec_start_forge_review(mut core: Core, run: proto.SpecRunView) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
-    if run.coder_workspace_id.is_none() { return }
-    let _ = core.spec_approved_scope(run)
-    core.spec_attention(run.id, "Forge Review did not start: ${not_available("StartReview").message}")
+priv fn Core.spec_start_forge_review(mut core: Core, reply: Reply, run: proto.SpecRunView) -> bool needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(workspace_id) = run.coder_workspace_id else { return false }
+    let request = proto.ReviewRequest { instructions: core.spec_approved_scope(run), reviewers: proto.ReviewerOptions { count: .Some(1) } }
+    let ask = ReviewStart { target: .Workspace { workspace_id, base: run.base_commit.clone() }, provider: .None, request }
+    if (try core.begin_review(.Spec { reply, id: run.id }, move ask)) is .Err(e) {
+        core.spec_attention(run.id, "Forge Review did not start: ${e.message}")
+        return false
+    }
+    true
+}
+
+pub fn Core.spec_review_started(mut core: Core, id: proto.Id, move result: Result<proto.Id, proto.ProtocolError>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Ok(run) = core.spec_get(id) else { return }
+    match move result {
+        .Ok(review_id) => run.review_id = .Some(review_id)
+        .Err(e) => run.attention = .Some("Forge Review did not start: ${e.message}")
+    }
+    core.spec_put(run)
 }
 
 /// The review instructions for a spec run's Forge Review: the approved spec's declared scope.

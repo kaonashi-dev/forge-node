@@ -2,6 +2,7 @@ namespace daemon
 
 pub enum ReviewOwner {
     Client(Reply)
+    Spec { reply: Reply, id: proto.Id }
 }
 
 pub struct ReviewStart {

@@ -53,6 +53,10 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
         .Prepared { owner, plan, settings } => {
             let result: Result<proto.Id, proto.ProtocolError> = match move settings { .Ok(s) => try core.admit_review(move plan, move s), .Err(e) => .Err(e) }
             match move owner {
+                .Spec { reply, id } => {
+                    core.spec_review_started(id, move result)
+                    core.respond(reply, .Ok(.Ack), true)
+                }
                 .Client(reply) => match move result {
                     .Ok(review_id) => core.respond(reply, .Ok(.ReviewStarted { review_id }), true)
                     .Err(e) => core.respond(reply, .Err(e), true)
