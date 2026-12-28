@@ -1,0 +1,7 @@
+namespace daemon
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let c = Config.defaults()
+    std.sys.Stdio.eprintln(c.display_toml())
+    0
+}

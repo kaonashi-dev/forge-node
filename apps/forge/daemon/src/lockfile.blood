@@ -1,0 +1,93 @@
+/// Singleton enforcement with an advisory `flock`, compatible with the Rust daemon's: the lock is
+/// the authority and the JSON body (`pid`, `instance_id`, `version`, `started_at`) only informs.
+namespace daemon
+
+pub enum LockError {
+    /// Another process holds the lock.
+    Held
+    Io(str)
+}
+
+pub fn LockError.text(e: LockError) -> str {
+    match e {
+        .Held => "another daemon instance already holds the lock"
+        .Io(message) => message.clone()
+    }
+}
+
+priv fn lock_errno_text(path: str, code: i32) -> str { "$path: ${std.sys.IoKind.message(std.sys.io_of(code, path).kind)}" }
+
+/// Takes the exclusive lock at `path` without waiting and writes this process's details into it.
+/// The returned descriptor must stay open for as long as the lock is meant to be held.
+pub fn acquire_lock(path: str, instance_id: str, version: str, started_at: str) -> i32 needs { std.os.Libc, std.sys.Fs, Posix } fails { LockError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if ensure_private_dir(parent) is .Some(why) { fail .Io(why) }
+    }
+    let fd = std.os.open(path, std.sys.open_flags(.ReadWriteCreate), 384) catch { std.os.Errno { code } => fail .Io(lock_errno_text(path, code)) }
+    let raw = std.os.into_raw(move fd)
+    let locked = try { std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB)? } catch { std.os.Errno { code } => {
+        std.os.close_quiet(std.os.from_raw(raw))
+        if code == std.os.EAGAIN { fail .Held }
+        fail .Io(lock_errno_text(path, code))
+    } }
+    let _ = locked
+    let body = lock_body(Posix.getpid(), instance_id, version, started_at)
+    let _ = Posix.ftruncate(raw, 0)
+    let written = try { std.os.write_raw_all(raw, std.bytes.of_str(body))? } catch { std.os.Errno { code } => {
+        std.os.close_quiet(std.os.from_raw(raw))
+        fail .Io(lock_errno_text(path, code))
+    } }
+    let _ = written
+    raw
+}
+
+pub fn lock_body(pid: i32, instance_id: str, version: str, started_at: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"pid\": $pid,\n  \"instance_id\": ")
+    std.json.push_str_with(mut out, instance_id, std.json.PutStrOptions {})
+    out.push_str(",\n  \"version\": ")
+    std.json.push_str_with(mut out, version, std.json.PutStrOptions {})
+    out.push_str(",\n  \"started_at\": ")
+    std.json.push_str_with(mut out, started_at, std.json.PutStrOptions {})
+    out.push_str("\n}")
+    out.to_str() ?? ""
+}
+
+/// The pid named in the lock at `path` while someone holds it; none when it is free or missing.
+/// Never writes: a probe must not repaint another daemon's body.
+pub fn lock_holder(path: str) -> Option<i32> needs { std.os.Libc, std.sys.Fs } fails { LockError } {
+    if !is_file(path) { return .None }
+    let fd = std.os.open(path, std.sys.open_flags(.Read), 0) catch { std.os.Errno { code } => fail .Io(lock_errno_text(path, code)) }
+    let raw = std.os.into_raw(move fd)
+    let free = try {
+        let _ = std.os.Libc.flock(raw, std.os.LOCK_EX | std.os.LOCK_NB)?
+        true
+    } catch { std.os.Errno { code } => {
+        if code != std.os.EAGAIN {
+            std.os.close_quiet(std.os.from_raw(raw))
+            fail .Io(lock_errno_text(path, code))
+        }
+        false
+    } }
+    std.os.close_quiet(std.os.from_raw(raw))
+    if free { return .None }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail .Io("$path: unreadable lock body") }
+    match pid_in_body(text) {
+        .Some(pid) => .Some(pid)
+        .None => fail .Io("$path names no pid")
+    }
+}
+
+pub fn pid_in_body(text: str) -> Option<i32> {
+    let at = text.find("\"pid\"") catch { std.NotFound {} => return .None }
+    let rest: view str = text[at + 5..]
+    let i: u64 = 0
+    while i < rest.len() && (rest.byte(i) == ' ' || rest.byte(i) == ':' || rest.byte(i) == '\n' || rest.byte(i) == '\t') { i += 1 }
+    let start = i
+    while i < rest.len() && rest.byte(i) >= '0' && rest.byte(i) <= '9' { i += 1 }
+    if i == start { return .None }
+    let digits: view str = rest[start..i]
+    let n = std.num.parse_u64(digits) catch { _ => return .None }
+    if n > 2147483647 { return .None }
+    .Some(n.to_i32())
+}
