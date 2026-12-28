@@ -1,0 +1,174 @@
+namespace daemon
+
+test "the lock sits beside the default socket and follows an overridden one" {
+    assert lock_for("/tmp/forge/daemon.sock", "/tmp/forge/daemon.sock") == "/tmp/forge/daemon.lock"
+    assert lock_for("/tmp/forge-dev-a/daemon.sock", "/tmp/forge/daemon.sock") == "/tmp/forge-dev-a/daemon.sock.lock"
+    assert lock_for("/tmp/forge/daemon.lock", "/tmp/forge/daemon.sock") == "/tmp/forge/daemon.lock.lock"
+}
+
+test "risky folders are caught and their look-alikes are not" {
+    assert risky_location("/Users/dev/Documents/forge", "/Users/dev") == .Some("Documents")
+    assert risky_location("/Users/dev/Library/CloudStorage/x", "/Users/dev") == .Some("Library/CloudStorage")
+    assert risky_location("/Users/dev/Documents-old", "/Users/dev").is_none()
+    assert risky_location("/Users/dev/code/forge", "/Users/dev").is_none()
+}
+
+test "a path under the home is shortened" {
+    assert shorten("/Users/dev/.forge-node", .Some("/Users/dev")) == "~/.forge-node"
+    assert shorten("/Users/dev", .Some("/Users/dev")) == "~"
+    assert shorten("/Users/devx/a", .Some("/Users/dev")) == "/Users/devx/a"
+}
+
+test "the lock body names its pid and reads back" {
+    let body = lock_body(4242, "inst-1", "0.3.0", "2026-12-28T00:00:00Z")
+    assert pid_in_body(body) == .Some(4242)
+    let decoded = std.json.Cursor.new(std.bytes.of_str(body)).field("instance_id")?.as_str()?
+    assert decoded == "inst-1"
+    assert pid_in_body("{}").is_none()
+}
+
+test "a second lock on the same file is refused while the first is held" {
+    provide { std.sys.Host, Posix, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("forge-lock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "daemon.lock")
+        let first = acquire_lock(path, "a", "0", "t")?
+        let second = try acquire_lock(path, "b", "0", "t")
+        assert second is .Err(.Held)
+        assert lock_holder(path)? == .Some(Posix.getpid())
+        std.os.close_quiet(std.os.from_raw(first))
+        assert lock_holder(path)?.is_none()
+        let again = acquire_lock(path, "c", "0", "t")?
+        std.os.close_quiet(std.os.from_raw(again))
+    }
+}
+
+test "the login-shell output is read between its sentinels" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("motd noise __FORGE_ENV_BEGIN__")
+    raw.push_str("A=1")
+    raw.push_byte(0)
+    raw.push_str("MULTI=x\ny")
+    raw.push_byte(0)
+    raw.push_str("=skipped")
+    raw.push_byte(0)
+    raw.push_str("__FORGE_ENV_END__ trailing")
+    let vars = parse_env_output(raw.view_of())
+    assert vars == [("A", "1"), ("MULTI", "x\ny")]
+    assert parse_env_output(std.bytes.of_str("no sentinels")).is_empty()
+}
+
+test "an unknown TERM falls back and a blank one is the fallback" {
+    provide { std.sys.Host } {
+        let none = resolve_term("forge-no-such-term", "", [])
+        assert none.term == FALLBACK_TERM
+        assert none.fell_back_from == .Some("forge-no-such-term")
+        assert resolve_term("  ", "", []).term == FALLBACK_TERM
+    }
+}
+
+test "a terminfo entry is found in either directory layout and exported only when needed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-terminfo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "78"))?
+        std.sys.write_text(std.path.join(root, "78/xterm-forge"), "entry")?
+        let sel = resolve_term("xterm-forge", root, [])
+        assert sel.term == "xterm-forge"
+        assert sel.terminfo_dir == .Some(root.clone())
+        let via_env = resolve_term("xterm-forge", "", [("TERMINFO", root)])
+        assert via_env.terminfo_dir.is_none()
+    }
+}
+
+test "worktree ignore rules cover their subtree, relative to the git root" {
+    assert ignored_by("/repo/.wt/a", "/repo", [".wt"])
+    assert ignored_by("/elsewhere/x", "/repo", ["/elsewhere"])
+    assert !ignored_by("/repo/.wtx", "/repo", [".wt"])
+    assert !ignored_by("/repo/a", "/repo", ["  "])
+}
+
+test "a project's name is its directory's" {
+    assert last_segment("/Users/dev/forge-node") == .Some("forge-node")
+    assert last_segment("/Users/dev/forge-node/") == .Some("forge-node")
+    assert last_segment("/").is_none()
+    assert inferred_display_name("/wt/feature", .Some("feature")).is_none()
+    assert inferred_display_name("/wt/detached", .None) == .Some("detached")
+}
+
+test "group names are trimmed and bounded" {
+    assert validate_group_name("  Work  ") == .Ok("Work")
+    assert validate_group_name("   ").is_err()
+    assert validate_group_name("a\nb").is_err()
+}
+
+test "a CLI connection is not sent terminal chatter" {
+    let id = proto.Id { hi: 1, lo: 2 }
+    assert cli_skips(.Cli, proto.DaemonEvent.TerminalActivity { terminal_id: id })
+    assert cli_skips(.Cli, proto.DaemonEvent.TerminalBell { terminal_id: id })
+    assert !cli_skips(.Gui, proto.DaemonEvent.TerminalBell { terminal_id: id })
+    assert !cli_skips(.Cli, proto.DaemonEvent.SessionRemoved { session_id: id })
+}
+
+test "an attached terminal emits at most once per frame and is woken for the rest" {
+    let first = frame_plan(true, true, false, 1_000, .None, .None)
+    assert first.emit
+    let soon = frame_plan(true, true, false, 1_000 + FRAME_NS - 1, .Some(1_000), .None)
+    assert !soon.emit
+    assert soon.wake_at == .Some(1_000 + FRAME_NS)
+    let due = frame_plan(true, true, false, 1_000 + FRAME_NS, .Some(1_000), .None)
+    assert due.emit
+    let forced = frame_plan(true, true, true, 1_001, .Some(1_000), .None)
+    assert forced.emit
+    let held = frame_plan(true, true, false, 1_001, .Some(1_000), .Some(500))
+    assert held.wake_at == .Some(500)
+}
+
+test "an unwatched terminal only feeds" {
+    let plan = frame_plan(false, true, true, 5, .None, .None)
+    assert !plan.emit
+    assert plan.wake_at.is_none()
+    let sync = frame_plan(false, true, false, 5, .None, .Some(99))
+    assert sync.wake_at == .Some(99)
+}
+
+test "a client queue refuses past its capacity and counts written frames out" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let c = Client { id: 1, fd: std.os.into_raw(move a) }
+        let frame = [1u8, 2, 3]
+        for _ in 0..CLIENT_QUEUE_CAPACITY { assert c.push_frame(frame) }
+        assert !c.push_frame(frame)
+        assert c.queued() == CLIENT_QUEUE_CAPACITY
+        assert c.flush()
+        assert c.queued() == 0
+        let got = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(b, mut got, 4096) ?? 0
+        assert n == CLIENT_QUEUE_CAPACITY * 3
+        close_fd(c.fd)
+        std.sys.Net.close_quiet(move b)
+    }
+}
+
+test "a client whose peer stopped reading keeps its frames queued" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let c = Client { id: 1, fd: std.os.into_raw(move a) }
+        let big = Vec.filled<u8>(1_048_576, 7)
+        let pushed: u64 = 0
+        for _ in 0..32 { if c.push_frame(big) { pushed += 1 } }
+        assert c.flush()
+        assert c.queued() > 0
+        assert c.queued() <= pushed
+        close_fd(c.fd)
+        std.sys.Net.close_quiet(move b)
+    }
+}
+
+test "every request has a name and syntax requests are refused for good" {
+    assert request_name(proto.Request.GetSnapshot) == "GetSnapshot"
+    assert request_name(proto.Request.StopDaemon { kill_sessions: true }) == "StopDaemon"
+    assert not_available("CreateWorktree").message == "CreateWorktree is not available in this build yet"
+    assert syntax_refused("QueryGraph").code == proto.ErrorCode.Internal
+}

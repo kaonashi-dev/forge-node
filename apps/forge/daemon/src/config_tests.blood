@@ -1,0 +1,121 @@
+namespace daemon
+
+test "defaults match the Rust daemon's" {
+    let c = Config.defaults()
+    assert c.scrollback_lines == 10_000
+    assert c.str_at("terminal.font_family") == "JetBrains Mono"
+    assert c.kill_grace_ms == 3000
+    assert c.shell.is_empty()
+    assert c.login_shell
+    assert c.term == "xterm-ghostty"
+    assert c.terminfo_dir.is_empty()
+    assert !c.persist_history
+    assert c.int_at("sessions.idle_warn_after_secs") == 1800
+    assert c.int_at("sessions.idle_stop_after_secs") == 0
+    assert c.worktrees_root.is_empty()
+    assert c.int_at("worktrees.setup_timeout_secs") == 120
+    assert c.int_at("git.fetch_timeout_secs") == 0
+    assert c.int_at("github.refresh_secs") == 0
+    assert c.log_level == "info"
+    assert c.editor_surface == proto.EditorSurface.Dom
+    assert c.int_at("review.reviewers") == 3
+    assert c.int_at("review.max_parallel_reviews") == 2
+    assert c.strs_at("review.sandbox_env_whitelist") == ["PATH", "HOME"]
+    assert c.str_at("review.router.model") == "claude-haiku-5-5"
+    assert c.str_at("orchestration.cross_profile") == "read"
+    assert c.opt_str_at("review.model").is_none()
+}
+
+test "a partial file fills in the defaults" {
+    let c = parse_config("[terminal]\nfont_size = 15.0\n\n[daemon]\nlog_level = \"debug\"\n")?
+    assert c.scrollback_lines == 10_000
+    assert c.log_level == "debug"
+    assert config_json(c, "terminal.font_size") == "15.0"
+}
+
+test "an integer where a float belongs is read as a float" {
+    let c = parse_config("[terminal]\nfont_size = 15\n")?
+    assert config_json(c, "terminal.font_size") == "15.0"
+}
+
+test "unknown keys and sections are ignored" {
+    let c = parse_config("[nonsense]\nx = 1\n[sessions]\nwhatever = true\nshell = \"/bin/sh\"\n")?
+    assert c.shell == "/bin/sh"
+    assert config_at(c.tree, "nonsense").is_none()
+    assert config_at(c.tree, "sessions.whatever").is_none()
+}
+
+test "a known key of the wrong type does not parse" {
+    let refused = try parse_config("[sessions]\nkill_grace_ms = \"soon\"\n")
+    assert refused.is_err()
+    let negative = try parse_config("[sessions]\nkill_grace_ms = -1\n")
+    assert negative.is_err()
+    let too_big = try parse_config("[review]\nreviewers = 300\n")
+    assert too_big.is_err()
+    let surface = try parse_config("[editor]\nsurface = \"tiles\"\n")
+    assert surface.is_err()
+}
+
+test "optional keys are kept only when set" {
+    let c = parse_config("[review]\nmodel = \"opus\"\n")?
+    assert c.opt_str_at("review.model") == .Some("opus")
+    assert c.opt_str_at("review.effort").is_none()
+}
+
+test "free-form tables are taken as written" {
+    let c = parse_config("[review.router.variants.opencode]\nprovider = \"opencode\"\nmodel = \"m\"\neffort = \"low\"\n")?
+    assert c.str_at("review.router.variants.opencode.provider") == "opencode"
+    assert c.bool_at("review.router.enabled")
+}
+
+test "scrollback is clamped" {
+    let c = parse_config("[terminal]\nscrollback_lines = 5000000\n")?
+    assert c.scrollback_lines == MAX_SCROLLBACK_LINES
+}
+
+test "the shown configuration hides language-server options and parses back to the same" {
+    let c = parse_config("[lsp.servers.secret-ls]\nsettings = { token = \"abc\" }\n[pull_requests]\nsystem_prompt = \"Write it in Spanish.\"\n")?
+    let shown = c.display_toml()
+    assert !shown.contains("abc")
+    assert shown.contains(REDACTED)
+    assert shown.contains("[pull_requests]")
+    assert shown.contains("Write it in Spanish.")
+    let defaults = Config.defaults()
+    let again = parse_config(defaults.display_toml())?
+    assert toml.encode_json(again.tree, true) == toml.encode_json(defaults.tree, true)
+}
+
+test "a reload applies what is read per use and names what waits for a restart" {
+    let running = Config.defaults()
+    let next = parse_config("[orchestration]\ncross_profile = \"off\"\nmcp = false\n[review]\nreviewers = 5\n[lsp]\nenabled = true\n")?
+    let reloaded = reload_config(running, next)
+    assert reloaded.changed == ["lsp.enabled", "orchestration.cross_profile", "orchestration.mcp", "review.reviewers"]
+    assert reloaded.restart_required == ["lsp.enabled", "orchestration.mcp"]
+    assert reloaded.config.str_at("orchestration.cross_profile") == "off"
+    assert reloaded.config.int_at("review.reviewers") == 5
+    assert !reloaded.config.bool_at("lsp.enabled")
+    assert reloaded.config.bool_at("orchestration.mcp")
+    let same = reload_config(running, Config.defaults())
+    assert same.changed.is_empty()
+    assert same.restart_required.is_empty()
+}
+
+test "a reload keeps the editor surface and the terminal selection" {
+    let running = Config.defaults()
+    let next = parse_config("[editor]\nsurface = \"cells\"\n[sessions]\nterm = \"xterm-256color\"\nterminfo_dir = \"/opt/terminfo\"\n")?
+    let reloaded = reload_config(running, next)
+    assert reloaded.restart_required == ["editor.surface", "sessions.term", "sessions.terminfo_dir"]
+    assert reloaded.config.editor_surface == proto.EditorSurface.Dom
+    assert reloaded.config.term == "xterm-ghostty"
+}
+
+test "a reload sees an optional key appear" {
+    let running = Config.defaults()
+    let reloaded = reload_config(running, parse_config("[review]\nmodel = \"opus\"\n")?)
+    assert reloaded.changed == ["review.model"]
+    assert reloaded.restart_required.is_empty()
+}
+
+priv fn config_json(c: Config, path: str) -> str {
+    match config_at(c.tree, path) { .Some(v) => toml.encode_json(v, false), .None => "" }
+}

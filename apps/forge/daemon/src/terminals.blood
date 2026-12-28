@@ -140,6 +140,26 @@ pub fn Core.write_pty(mut core: Core, terminal_id: proto.Id, move bytes: Vec<u8>
     }
 }
 
+/// Whether a batch emits now, and when the terminal must be pumped again without input.
+@derive(Copy, Eq, Show)
+pub struct FramePlan {
+    pub emit: bool
+    pub wake_at: Option<u64>
+}
+
+/// The emit floor: an attached terminal with pending damage emits once `FRAME_NS` has passed
+/// since its last delta (or at once when `force`); otherwise it is woken at that moment, or at a
+/// held synchronized frame's deadline, whichever is first. An unwatched terminal never emits.
+pub fn frame_plan(subscribed: bool, pending: bool, force: bool, now: u64, last_emit: Option<u64>, sync_deadline: Option<u64>) -> FramePlan {
+    let emit_at = match last_emit { .Some(last) => last + FRAME_NS, .None => now }
+    let emit = subscribed && pending && (force || now >= emit_at)
+    let wake = sync_deadline
+    if subscribed && pending && !emit {
+        wake = .Some(match wake { .Some(sync) => std.num.min(sync, emit_at), .None => emit_at })
+    }
+    FramePlan { emit, wake_at: wake }
+}
+
 /// One processed batch: feed the engine, decide on a coalesced delta, note activity. An attached
 /// terminal emits at most once per `FRAME_NS`; an unwatched one only feeds.
 pub fn Core.pump(mut core: Core, terminal_id: proto.Id, bytes: [u8], force: bool, eof: bool) needs { std.sys.Host, std.os.Libc } {
@@ -151,17 +171,13 @@ pub fn Core.pump(mut core: Core, terminal_id: proto.Id, bytes: [u8], force: bool
     let clipboard = t.engine.take_clipboard()
     let bell = t.engine.take_bell()
     let subscribed = t.subscribers > 0
-    let emit_at = match t.last_emit { .Some(last) => last + FRAME_NS, .None => now }
-    let emit = subscribed && t.pending_damage && (force || now >= emit_at)
+    let plan = frame_plan(subscribed, t.pending_damage, force, now, t.last_emit, t.engine.sync_deadline())
+    let emit = plan.emit
     if emit {
         t.pending_damage = false
         t.last_emit = .Some(now)
     }
-    let wake = t.engine.sync_deadline()
-    if subscribed && t.pending_damage {
-        wake = .Some(match wake { .Some(sync) => std.num.min(sync, emit_at), .None => emit_at })
-    }
-    t.wake_at = wake
+    t.wake_at = plan.wake_at
     let frame: Option<Vec<u8>> = .None
     let title_changed: Option<Option<str>> = .None
     if emit {
@@ -269,7 +285,7 @@ pub fn Core.attach(mut core: Core, client: u64, terminal_id: proto.Id, size: pro
     let size = size.sanitized()
     let .Some(t) = core.terminals.remove(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
     let already = match core.clients.get_view(client) { .Some(c) => c.subscriptions.contains(terminal_id), .None => false }
-    let shared = t.subscribers > (if already { 1 } else { 0 })
+    let shared = t.subscribers > 0
     if t.size != size && !shared {
         if core.pty_index(terminal_id) is .Some(i) { let _ = try core.ptys[i].child.resize(size) }
         t.engine.resize(size)
