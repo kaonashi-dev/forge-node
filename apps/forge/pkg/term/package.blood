@@ -1,5 +1,6 @@
 Package {
     name: "forge_term"
+    ffi: Ffi {}
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../proto" } }
         Dep { name: "vt", source: .Blood }

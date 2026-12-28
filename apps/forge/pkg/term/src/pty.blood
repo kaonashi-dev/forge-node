@@ -1,0 +1,165 @@
+/// PTY children for the daemon, which owns every PTY. A child is a session leader (`setsid`), so
+/// its process group is its pid for its whole life: that group is what the daemon signals.
+namespace term
+
+/// How a child ended; exactly one of `code` and `signal` is normally set.
+@derive(Copy, Eq, Show)
+pub struct ExitStatus {
+    pub code: Option<i32> = .None
+    pub signal: Option<i32> = .None
+}
+
+/// `program` is an absolute, already-resolved path; `env` is the complete environment, not an
+/// overlay on the daemon's.
+@derive(Eq, Show)
+pub struct SpawnSpec {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: str
+    pub env: Vec<(str, str)> = []
+}
+
+pub linear struct PtyChild {
+    priv pty: pty.Pty
+    priv pid: u32
+}
+
+/// A descriptor of its own on the PTY master, so reads need no lock shared with writers.
+pub linear struct PtyReader {
+    priv fd: i32
+}
+
+pub linear struct PtyWriter {
+    priv fd: i32
+}
+
+/// `Eof` means the child and every inheritor of the slave have gone.
+@derive(Copy, Eq, Show)
+pub enum ReadOutcome {
+    Data(u64)
+    Eof
+    TimedOut
+}
+
+priv const PTY_DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+priv const PTY_TIOCGPGRP: u64 = if std.os.linux() { 0x540F } else { 0x4004_7477 }
+priv const PTY_BLOCK_SLICE_NS: u64 = 3_600_000_000_000
+
+priv fn pty_win_size(size: proto.PtySize) -> pty.WinSize {
+    let s = size.sanitized()
+    pty.WinSize { rows: s.rows, cols: s.cols, xpixel: s.pixel_width, ypixel: s.pixel_height }
+}
+
+priv fn pty_exit(s: pty.ExitStatus) -> ExitStatus {
+    match s {
+        .Exited(code) => ExitStatus { code: .Some(code.to_i32()) }
+        .Signaled(sig) => ExitStatus { signal: .Some(sig.to_i32()) }
+        .Unknown => ExitStatus {}
+    }
+}
+
+/// Opens a PTY sized to `size` (clamped by `PtySize.sanitized`) and starts `spec` on its slave
+/// side with exactly `spec.env`.
+pub fn PtyChild.spawn(spec: SpawnSpec, size: proto.PtySize) -> PtyChild needs { pty.PtySys } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions {
+        cwd: spec.cwd.clone()
+        env: .Clear(spec.env.clone())
+        size: pty_win_size(size)
+    }
+    let p = pty.Pty.spawn(spec.program, spec.args.view_of(), options)?
+    let pid = p.process_id().raw()
+    PtyChild { pty: move p, pid }
+}
+
+pub fn PtyChild.child_pid(c: PtyChild) -> u32 { c.pid }
+
+/// Captured at spawn and never re-read: the terminal's foreground group follows the job the child
+/// hands it to, and signalling that instead would leave the shell and its other children running.
+pub fn PtyChild.process_group(c: PtyChild) -> i32 { c.pid.to_i32() }
+
+priv fn PtyChild.master(c: PtyChild) -> i32 fails { std.sys.IoError } {
+    let .Some(fd) = c.pty.wait_handle().as_raw_fd() else { fail std.sys.io_of(std.os.EBADF, "pty") }
+    fd
+}
+
+priv fn pty_dup(fd: i32) -> i32 needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.Libc.fcntl(fd, PTY_DUPFD_CLOEXEC, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, "pty") }
+}
+
+pub fn PtyChild.reader(c: PtyChild) -> PtyReader needs { std.os.Libc } fails { std.sys.IoError } {
+    PtyReader { fd: pty_dup(c.master()?)? }
+}
+
+pub fn PtyChild.writer(c: PtyChild) -> PtyWriter needs { std.os.Libc } fails { std.sys.IoError } {
+    PtyWriter { fd: pty_dup(c.master()?)? }
+}
+
+/// Applies a new window size, clamped like the engine's.
+pub fn PtyChild.resize(c: PtyChild, size: proto.PtySize) needs { pty.PtySys } fails { std.sys.IoError } {
+    c.pty.resize(pty_win_size(size))?
+}
+
+/// The terminal's foreground process group (`tcgetpgrp`), or none when it cannot be read; equal to
+/// `process_group` while the child itself, not a job it started, owns the terminal.
+pub fn PtyChild.foreground_process_group(c: PtyChild) -> Option<i32> needs { std.os.Libc } {
+    let fd = c.master() catch { std.sys.IoError { .. } => return .None }
+    let value = std.os.SockValue { bytes: [0u8; 128] }
+    let ok = try { std.os.Libc.ioctl(fd, PTY_TIOCGPGRP, mut value)? } catch { std.os.Errno { .. } => -1 }
+    if ok < 0 { return .None }
+    let pgid = value.load_u32_le(0).to_i32()
+    if pgid <= 0 { .None } else { .Some(pgid) }
+}
+
+/// Whether the child has exited, without blocking.
+pub fn PtyChild.try_wait(mut c: PtyChild) -> Option<ExitStatus> needs { pty.PtySys } {
+    match c.pty.try_wait() {
+        .Some(s) => .Some(pty_exit(s))
+        .None => .None
+    }
+}
+
+pub fn PtyChild.signal(mut c: PtyChild, sig: pty.Signal) needs { pty.PtySys } fails { std.sys.IoError } {
+    c.pty.signal(sig)?
+}
+
+/// Closes the master after a bounded grace for the child to exit, escalating to `SIGKILL`.
+pub fn PtyChild.close(move c: PtyChild) -> ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let PtyChild { pty: p, .. } = move c
+    pty_exit(p.close())
+}
+
+pub fn PtyChild.kill_and_close(move c: PtyChild) -> ExitStatus needs { pty.PtySys, std.os.Libc } {
+    let PtyChild { pty: p, .. } = move c
+    pty_exit(p.kill_and_close())
+}
+
+/// Appends what is available into `into`, waiting at most `timeout_ns`; no timeout blocks until
+/// input or EOF.
+pub fn PtyReader.read_within(mut r: PtyReader, mut into: std.bytes.Bytes, timeout_ns: Option<u64>) -> ReadOutcome needs { std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let wait = timeout_ns ?? PTY_BLOCK_SLICE_NS
+        let got: Option<u64> = try { .Some(std.sys.read_fd_within(r.fd, "pty", mut into, wait, true)?) } catch {
+            std.sys.IoError { kind, .. } if kind is .TimedOut => .None
+            e => fail e
+        }
+        match got {
+            .Some(0) => break .Eof
+            .Some(n) => break .Data(n)
+            .None => if timeout_ns.is_some() { break .TimedOut }
+        }
+    }
+}
+
+pub fn PtyReader.close(move r: PtyReader) needs { std.os.Libc } {
+    let PtyReader { fd } = move r
+    std.os.close_quiet(std.os.from_raw(fd))
+}
+
+pub fn PtyWriter.write_all(w: PtyWriter, bytes: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.write_raw_all(w.fd, bytes) catch { std.os.Errno { code } => fail std.sys.io_of(code, "pty") }
+}
+
+pub fn PtyWriter.close(move w: PtyWriter) needs { std.os.Libc } {
+    let PtyWriter { fd } = move w
+    std.os.close_quiet(std.os.from_raw(fd))
+}

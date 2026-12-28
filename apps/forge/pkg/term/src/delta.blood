@@ -4,6 +4,7 @@ namespace term
 
 /// One builder per attached terminal; it remembers the history length of its last message so a
 /// delta can say how many lines scrolled in since.
+@derive(Copy)
 pub struct DeltaBuilder {
     priv last_scrollback_len: u64 = 0
 }
