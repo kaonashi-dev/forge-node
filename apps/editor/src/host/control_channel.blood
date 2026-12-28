@@ -146,13 +146,13 @@ pub fn ControlChannel.send(mut c: ControlChannel, m: EditorMessage) needs { std.
 
 /// Writes what the socket takes now, without waiting.
 pub fn ControlChannel.flush(mut c: ControlChannel) needs { std.sys.Net } fails { ControlChannelError } {
-    let .Some(fd) = c.fd else { fail control_closed("the control socket is closed") }
+    let .Some(fd) = c.fd else { fail host_channel_closed("the control socket is closed") }
     while c.tx_at < c.tx.len() {
         let sent = try { std.sys.Net.send_from(fd, c.tx, c.tx_at)? } catch {
             std.sys.IoError { kind, .. } => {
                 if kind is std.sys.IoKind.WouldBlock { return }
                 if kind is std.sys.IoKind.Other { code } && code == std.os.EINTR { continue }
-                fail control_closed("write failed: ${kind}")
+                fail host_channel_closed("write failed: ${kind}")
             },
         }
         c.tx_at += sent
@@ -167,11 +167,11 @@ pub fn ControlChannel.settle(mut c: ControlChannel, deadline: u64) needs { std.s
     c.flush()?
     while c.owes() {
         let now = std.perf.now_ns()
-        if now >= deadline { fail control_closed("the daemon stopped reading the control socket") }
+        if now >= deadline { fail host_channel_closed("the daemon stopped reading the control socket") }
         let reading = !c.ended && c.reader.pending() < CONTROL_INBOX_MAX
         let events: i16 = if reading { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLOUT }
         let ready = std.os.term_poll(c.raw, events, control_poll_ms(deadline - now))
-        if ready < 0 && ready != -std.os.EINTR { fail control_closed("control socket wait failed (errno ${-ready})") }
+        if ready < 0 && ready != -std.os.EINTR { fail host_channel_closed("control socket wait failed (errno ${-ready})") }
         if reading { c.receive()? }
         c.flush()?
     }
@@ -180,7 +180,7 @@ pub fn ControlChannel.settle(mut c: ControlChannel, deadline: u64) needs { std.s
 /// Reads what has arrived, up to a budget per call. The end of the stream is noted, not failed:
 /// frames that arrived before it are still handed out by `next`.
 pub fn ControlChannel.receive(mut c: ControlChannel) needs { std.sys.Net } fails { ControlChannelError } {
-    let .Some(fd) = c.fd else { fail control_closed("the control socket is closed") }
+    let .Some(fd) = c.fd else { fail host_channel_closed("the control socket is closed") }
     let taken: u64 = 0
     while !c.ended && taken < CONTROL_READ_BUDGET {
         c.scratch.clear()
@@ -188,7 +188,7 @@ pub fn ControlChannel.receive(mut c: ControlChannel) needs { std.sys.Net } fails
             std.sys.IoError { kind, .. } => {
                 if kind is std.sys.IoKind.WouldBlock { return }
                 if kind is std.sys.IoKind.Other { code } && code == std.os.EINTR { continue }
-                fail control_closed("read failed: ${kind}")
+                fail host_channel_closed("read failed: ${kind}")
             },
         }
         if got == 0 {
@@ -206,13 +206,13 @@ pub fn ControlChannel.next(mut c: ControlChannel) -> Option<DaemonMessage> fails
     let got: Result<Option<DaemonMessage>, ControlError> = try c.reader.next_daemon()
     match move got {
         .Ok(.Some(m)) => .Some(move m),
-        .Ok(.None) => if c.ended { fail control_closed("the daemon closed the control socket") } else { .None },
-        .Err(ControlError.FrameTooLarge { len }) => fail control_closed("the daemon sent a $len-byte frame, over the limit"),
-        .Err(e) => fail control_closed("${e}"),
+        .Ok(.None) => if c.ended { fail host_channel_closed("the daemon closed the control socket") } else { .None },
+        .Err(ControlError.FrameTooLarge { len }) => fail host_channel_closed("the daemon sent a $len-byte frame, over the limit"),
+        .Err(e) => fail host_channel_closed("${e}"),
     }
 }
 
-priv fn control_closed(reason: str) -> ControlChannelError { ControlChannelError { reason: reason.clone() } }
+priv fn host_channel_closed(reason: str) -> ControlChannelError { ControlChannelError { reason: reason.clone() } }
 
 pub fn ControlChannel.close(move c: ControlChannel) needs { std.sys.Net } {
     let ControlChannel { fd, .. } = move c
