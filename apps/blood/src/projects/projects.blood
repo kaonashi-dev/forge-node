@@ -101,7 +101,8 @@ pub fn App.projects_update(mut s: App, move msg: ProjectsMsg, mut c: ui.Cmds<Msg
 priv fn App.press(mut s: App, spot: TreeSpot, mut c: ui.Cmds<Msg>) {
     match spot {
         .Group(_) | .Project(_) | .Idle(_) => { s.fold_line(spot); c.focus(tree_id()) }
-        .Session(id) => s.open_session(id)
+        // The row took the keyboard with the press; a session without a terminal gives it to the list.
+        .Session(id) => { s.open_session(id); if !s.term.want_focus { c.focus(tree_id()) } }
         .Review(run) => s.review_update(.OpenRun(run), mut c)
         .Checkout(id) => {
             s.open_workspace(id)

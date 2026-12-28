@@ -174,7 +174,7 @@ priv fn App.place_entries(s: App) -> Vec<Entry> {
     let out: Vec<Entry> = []
     for x in s.store.sessions {
         if x.background { continue }
-        let waiting = x.live() && x.activity == .Waiting
+        let waiting = s.store.needs_you(x)
         out.push(Entry {
             act: .Session(x.id), mark: if waiting { .NeedsYou } else { session_glyph(x, true) }
             label: x.label(), note: s.place_of(x.workspace), hint: if waiting { "waiting" } else { "" }

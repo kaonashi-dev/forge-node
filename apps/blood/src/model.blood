@@ -80,6 +80,9 @@ pub struct Session {
     pub background: bool = false
     pub run: Option<ActionRun> = .None
     pub exit_code: Option<i64> = .None
+    pub exit_signal: Option<i64> = .None
+    /// Why it failed to start, when the daemon said.
+    pub failure: str = ""
 }
 
 pub struct Provider {
@@ -173,14 +176,75 @@ pub fn Workspace.label(w: Workspace) -> str {
     if w.name.len() > 0 && w.name != w.branch.replace("/", "-") { w.name.clone() } else if w.branch.len() > 0 { w.branch.clone() } else { base_name(w.path) }
 }
 
-pub fn Session.label(s: Session) -> str {
-    if s.user_title.len() > 0 { return s.user_title.clone() }
-    // A dev server retitles its terminal as it likes; the action names the session.
-    if s.run is .Some(run) && run.label.len() > 0 { return run.label.clone() }
-    if s.kind == .Editor && s.path.len() > 0 { return base_name(s.path) }
-    if s.term_title.len() > 0 { return s.term_title.clone() }
-    if s.provider.len() > 0 { return s.provider.clone() }
+priv fn Session.is_agent(s: Session) -> bool { s.kind == .Agent || s.provider.len() > 0 }
+
+/// What a session is, for a row with no title: an editor's file, an agent's provider, or a shell.
+priv fn Session.kind_name(s: Session) -> str {
+    if s.kind == .Editor { return if s.path.len() > 0 { base_name(s.path) } else { "Editor" } }
+    if s.is_agent() { return if s.provider.len() > 0 { s.provider.clone() } else { "Agent" } }
     "Shell"
+}
+
+/// A blank title is unset, so it never names a row.
+pub fn Session.label(s: Session) -> str {
+    let user = !s.user_title.trim().is_empty()
+    let titled = !s.term_title.trim().is_empty()
+    if s.kind == .Task {
+        if user { return s.user_title.clone() }
+        // A dev server retitles its terminal as it likes; the action names the session.
+        if s.run is .Some(run) && run.label.len() > 0 { return run.label.clone() }
+        return if titled { s.term_title.clone() } else { "Task" }
+    }
+    if user { return s.user_title.clone() }
+    if titled && !s.is_agent() && prompt_path(s.term_title) is .Some(path) { return "${s.kind_name()} $path" }
+    if titled { s.term_title.clone() } else { s.kind_name() }
+}
+
+/// The directory of a shell prompt's `user@host:path` title, home-relative. `user@host` is the same
+/// on every row of one machine, so it is dropped.
+pub fn prompt_path(title: str) -> Option<str> {
+    let t = title.trim()
+    let .Some(colon) = (try t.find(":")).ok() else { return .None }
+    let who: view str = t[0..colon]
+    let .Some(at) = (try who.find("@")).ok() else { return .None }
+    let user: view str = who[0..at]
+    let host: view str = who[at + 1..who.len()]
+    let rest: view str = t[colon + 1..t.len()]
+    let path = rest.trim_start()
+    if !is_name(user) || !is_name(host) || path.is_empty() { return .None }
+    for home in ["/Users/", "/home/"] {
+        if !path.starts_with(home) { continue }
+        let after: view str = path[home.len()..path.len()]
+        let tail: view str = match (try after.find("/")).ok() { .Some(cut) => after[cut..after.len()], .None => "" }
+        return .Some("~$tail")
+    }
+    .Some(path)
+}
+
+/// A user or host name: letters, digits, `_`, `.` and `-`.
+priv fn is_name(part: str) -> bool {
+    if part.is_empty() { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-' || b > 127
+        if !ok { return false }
+    }
+    true
+}
+
+/// How a session that is not running ended, or its state, in plain words.
+pub fn Session.state_label(s: Session) -> str {
+    match s.state {
+        .Starting => "starting"
+        .Running => "running"
+        .Orphaned => "orphaned"
+        .Failed => if s.failure.is_empty() { "failed" } else { s.failure.clone() }
+        .Exited => match s.exit_code {
+            .Some(0) => "finished"
+            .Some(code) => "exited $code"
+            .None => if s.exit_signal is .Some(signal) { "signal $signal" } else { "exited" }
+        }
+    }
 }
 
 pub fn Session.live(s: Session) -> bool { s.state == .Running || s.state == .Starting }
@@ -283,8 +347,12 @@ pub fn decode_session(d: msgpack.Doc, n: msgpack.Node) -> Session {
     }
     if d.get(n, "editor") is .Some(e) { s.path = get_str(d, e, "path") }
     if d.get(n, "action") is .Some(a) && d.kind(a) == .Map { s.run = .Some(decode_run_of(d, a)) }
-    if d.get(n, "state") is .Some(st) && d.kind(st) == .Map && d.get(st, "Exited") is .Some(end) {
-        if d.get(end, "code") is .Some(code) { s.exit_code = d.as_int64(code) }
+    if d.get(n, "state") is .Some(st) && d.kind(st) == .Map {
+        if d.get(st, "Exited") is .Some(end) {
+            if d.get(end, "code") is .Some(code) { s.exit_code = d.as_int64(code) }
+            if d.get(end, "signal") is .Some(signal) { s.exit_signal = d.as_int64(signal) }
+        }
+        if d.get(st, "Failed") is .Some(failed) { s.failure = get_str(d, failed, "reason") }
     }
     s
 }

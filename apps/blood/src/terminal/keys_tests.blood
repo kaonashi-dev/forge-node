@@ -40,7 +40,35 @@ test "an unbracketed paste sends returns" {
     assert std.text.from_utf8_lossy(paste_bytes("a\r\nb\n", false)) == "a\rb\r"
 }
 
-test "mouse reports are one-based" {
-    assert std.text.from_utf8_lossy(mouse_bytes(0, 0, 9, true)) == "\x1b[<0;1;10M"
-    assert std.text.from_utf8_lossy(mouse_bytes(64, 4, 0, false)) == "\x1b[<64;5;1m"
+test "shift and return is a newline an agent's prompt does not submit" {
+    assert sent(.Enter, ui.Mods {}) == "\r"
+    assert sent(.Enter, ui.Mods { shift: true }) == "\x1b\r"
+    assert sent(.Enter, ui.Mods { opt: true }) == "\x1b\r"
+}
+
+priv fn reported(button: u64, kind: MouseKind, col: u64, row: u64, m: ui.Mods, mouse: u8, sgr: bool) -> Vec<u8> {
+    mouse_bytes(button, kind, col, row, m, Modes { mouse, mouse_sgr: sgr })
+}
+
+test "SGR mouse reports are one-based and end a release in m" {
+    assert std.text.from_utf8_lossy(reported(0, .Press, 0, 9, ui.Mods {}, 1, true)) == "\x1b[<0;1;10M"
+    assert std.text.from_utf8_lossy(reported(WHEEL_UP, .Release, 4, 0, ui.Mods {}, 1, true)) == "\x1b[<64;5;1m"
+}
+
+test "X10 reports offset every value by 32 and release as button 3" {
+    assert reported(0, .Press, 0, 9, ui.Mods {}, 1, false) == [27u8, '[', 'M', 32, 33, 42]
+    assert reported(2, .Release, 1, 1, ui.Mods {}, 1, false) == [27u8, '[', 'M', 35, 34, 34]
+    assert reported(0, .Press, 300, 0, ui.Mods {}, 1, false)[4] == 255
+}
+
+test "modifiers and motion set their bits, and ⌘ reports as control" {
+    assert std.text.from_utf8_lossy(reported(0, .Press, 0, 0, ui.Mods { opt: true, cmd: true }, 1, true)) == "\x1b[<24;1;1M"
+    assert std.text.from_utf8_lossy(reported(0, .Motion, 2, 3, ui.Mods {}, 2, true)) == "\x1b[<32;3;4M"
+}
+
+test "a mode reports only the motion it asked for" {
+    assert reported(0, .Press, 0, 0, ui.Mods {}, 0, true).is_empty()
+    assert reported(0, .Motion, 0, 0, ui.Mods {}, 1, true).is_empty()
+    assert reported(NO_BUTTON, .Motion, 0, 0, ui.Mods {}, 2, true).is_empty()
+    assert std.text.from_utf8_lossy(reported(NO_BUTTON, .Motion, 0, 0, ui.Mods {}, 3, true)) == "\x1b[<35;1;1M"
 }

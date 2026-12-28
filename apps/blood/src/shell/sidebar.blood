@@ -25,7 +25,7 @@ pub fn App.waiting(s: App) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..s.store.sessions.len() {
         let x = s.store.sessions[i]
-        if !x.live() || x.background || x.activity != .Waiting { continue }
+        if x.background || !s.store.needs_you(x) { continue }
         let at = out.len()
         while at > 0 && s.store.sessions[out[at - 1]].since > x.since { at -= 1 }
         let _ = (try out.insert(at, i)).ok()

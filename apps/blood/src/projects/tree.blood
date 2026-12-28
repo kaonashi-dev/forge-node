@@ -82,7 +82,7 @@ priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>) -> TreeSource {
         let _ = x.busy.insert(one.workspace)
         if one.background { continue }
         x.sessions.push_entry(one.workspace, i)
-        if one.live() && one.activity == .Waiting { let _ = x.waiting.insert(one.workspace) }
+        if st.needs_you(one) { let _ = x.waiting.insert(one.workspace) }
     }
     // The runs come newest first.
     let seen = Set.new<(Id, ReviewLane)>()

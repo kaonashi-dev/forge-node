@@ -122,3 +122,147 @@ test "clearing the history brings a scrolled view back to what is left" {
     s.print_lines(2, 3)
     assert s.term.scroll == s.term.grid.history_len && s.term.selection is .None
 }
+
+/// What a terminal message asked to be done later.
+priv fn term_later(mut s: App, move m: TermMsg) -> Vec<Msg> {
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(move m, mut c)
+    let out: Vec<Msg> = []
+    c.drain({ move e => if e is .After { msg: then, .. } { out.push(then.clone()) } })
+    out
+}
+
+priv fn term_sent(s: App) -> str {
+    let out = ""
+    for r in s.outbox { if r is .Input { bytes, .. } { out.push(std.text.from_utf8_lossy(bytes)) } }
+    out
+}
+
+test "a selection held at the top scrolls into history and selects what comes" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    let below = s.term.cell_h * 5.0
+    s.term_update(.Press { x: TERM_PAD + 4.0, y: below, clicks: 1, mods: ui.Mods {} }, mut c)
+    assert term_later(mut s, .Drag { x: TERM_PAD + 4.0, y: below - s.term.cell_h * 2.0 }).is_empty()
+    let next = term_later(mut s, .Drag { x: TERM_PAD + 40.0, y: -30.0 })
+    assert next.len() == 1 && next[0] is .Term(.DragOn)
+    assert term_later(mut s, .Drag { x: TERM_PAD + 40.0, y: -31.0 }).is_empty()
+    assert s.term.scroll == 0
+    assert term_later(mut s, .DragOn).len() == 1
+    assert s.term.scroll == 3
+    let .Some(sel) = s.term.selection else { assert false; return }
+    assert sel.to == Spot { line: -3, col: 0 } && sel.from == Spot { line: 5, col: 0 }
+    s.term_update(.Release { x: TERM_PAD + 40.0, y: -31.0 }, mut c)
+    assert term_later(mut s, .DragOn).is_empty()
+}
+
+test "no edge step outruns history that is on its way, nor scrolls below the live screen" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Press { x: TERM_PAD, y: s.term.cell_h * 3.0, clicks: 1, mods: ui.Mods {} }, mut c)
+    s.term_update(.Drag { x: TERM_PAD, y: -200.0 }, mut c)
+    let _ = term_later(mut s, .DragOn)
+    let scrolled = s.term.scroll
+    assert scrolled == 4 && s.outbox.count({ r => r is .Scrollback { .. } }) == 1
+    assert term_later(mut s, .DragOn).len() == 1
+    assert s.term.scroll == scrolled
+    s.term_update(.Drag { x: TERM_PAD, y: s.term.cell_h * 40.0 }, mut c)
+    assert s.term.edge_lines(s.term.cell_h * 40.0) == -4
+    s.term.scroll = 0
+    assert s.term.edge_lines(s.term.cell_h * 40.0) == 0
+    s.term.grid.modes.alt_screen = true
+    assert s.term.edge_lines(-200.0) == 0
+}
+
+test "shifted paging keys and ⌘ with an arrow scroll the history and type nothing" {
+    let x = Screen.new()
+    x.input(.Focus { id: pane_node(false) })
+    x.app.outbox.clear()
+    let page = (x.app.term.grid.rows - 1)
+    x.input(.Key { key: .PageUp, mods: ui.Mods { shift: true } })
+    assert x.app.term.scroll == page
+    x.input(.Key { key: .Up, mods: CMD })
+    assert x.app.term.scroll == page * 2
+    x.input(.Key { key: .Down, mods: CMD })
+    assert x.app.term.scroll == page
+    x.input(.Key { key: .Home, mods: ui.Mods { shift: true } })
+    assert x.app.term.scroll == x.app.term.grid.history_len
+    x.input(.Key { key: .End, mods: ui.Mods { shift: true } })
+    assert x.app.term.scroll == 0 && x.sent_text() == ""
+    x.input(.Key { key: .PageUp })
+    assert x.sent_text() == "\u{1b}[5~"
+}
+
+priv fn reporting_app(mouse: u8, sgr: bool) -> App {
+    let s = app_with_log()
+    s.term.grid.modes = Modes { mouse, mouse_sgr: sgr }
+    s
+}
+
+priv fn cell_x(s: App, col: u64) -> f32 { TERM_PAD + (col.to_f32() + 0.5) * s.term.cell_w }
+priv fn cell_y(s: App, row: u64) -> f32 { (row.to_f32() + 0.5) * s.term.cell_h }
+
+test "a drag a program asked for is reported once per cell, and its release names the button" {
+    let s = reporting_app(2, true)
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Mouse { x: cell_x(s, 1), y: cell_y(s, 2), button: 0, kind: .Press, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 1) + 1.0, y: cell_y(s, 2), button: 0, kind: .Motion, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 3), y: cell_y(s, 2), button: 0, kind: .Motion, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 3), y: -50.0, button: 0, kind: .Release, mods: ui.Mods {} }, mut c)
+    assert term_sent(s) == "\u{1b}[<0;2;3M\u{1b}[<32;4;3M\u{1b}[<0;4;1m"
+    assert s.term.mouse_held is .None
+}
+
+test "a button-only program hears no drag, and an any-motion one hears the pointer move" {
+    let s = reporting_app(1, false)
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Mouse { x: cell_x(s, 0), y: cell_y(s, 0), button: 0, kind: .Press, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 5), y: cell_y(s, 0), button: 0, kind: .Motion, mods: ui.Mods {} }, mut c)
+    s.term_update(.Mouse { x: cell_x(s, 5), y: cell_y(s, 0), button: 0, kind: .Release, mods: ui.Mods {} }, mut c)
+    assert term_sent(s) == "\u{1b}[M !!\u{1b}[M#&!"
+    let any = reporting_app(3, true)
+    any.term_update(.Mouse { x: cell_x(any, 2), y: cell_y(any, 1), button: NO_BUTTON, kind: .Motion, mods: ui.Mods {} }, mut c)
+    any.term_update(.Mouse { x: cell_x(any, 2), y: cell_y(any, 1), button: NO_BUTTON, kind: .Motion, mods: ui.Mods {} }, mut c)
+    assert term_sent(any) == "\u{1b}[<35;3;2M"
+}
+
+test "a reported drag keeps a shift-made selection" {
+    let s = reporting_app(3, true)
+    let c = ui.Cmds.new<Msg>()
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 0, col: 6 } })
+    s.term_update(.Mouse { x: cell_x(s, 2), y: cell_y(s, 1), button: NO_BUTTON, kind: .Motion, mods: ui.Mods {} }, mut c)
+    assert s.term.selection is .Some(_) && term_sent(s).len() > 0
+}
+
+test "the wheel over a program that takes the mouse is one report per line, at most ten" {
+    let s = reporting_app(1, true)
+    let c = ui.Cmds.new<Msg>()
+    s.term_update(.Wheel { x: cell_x(s, 0), y: cell_y(s, 0), lines: 2.5, mods: ui.Mods {} }, mut c)
+    assert term_sent(s) == "\u{1b}[<64;1;1M\u{1b}[<64;1;1M"
+    s.outbox.clear()
+    s.term_update(.Wheel { x: cell_x(s, 0), y: cell_y(s, 0), lines: -40.0, mods: ui.Mods {} }, mut c)
+    assert s.outbox.len() == 10 && term_sent(s).starts_with("\u{1b}[<65;") && s.term.mouse_held is .None
+}
+
+priv fn right(kind: ui.InputKind) -> ui.InputEvent {
+    ui.InputEvent { kind: kind.clone(), x: TERM_PAD + 4.0, y: 4.0, rect: ui.Rect.new(0.0, 0.0, 600.0, 400.0), mods: ui.Mods {}, time_ns: 0 }
+}
+
+test "a right click copies the selection, pastes without one, and is reported to a program" {
+    let s = app_with_log()
+    let c = ui.Cmds.new<Msg>()
+    let .Send(m) = s.term_input(right(.Down { button: .Right, clicks: 1 })) else { assert false; return }
+    assert m is .Term(.Secondary)
+    s.term.selection = .Some(Selection { from: Spot { line: 0, col: 0 }, to: Spot { line: 0, col: 6 } })
+    update(mut s, move m, mut c)
+    assert s.errands.len() == 1 && (match s.errands[0] { .Copy(text) => text == "100000", _ => false })
+    s.term.selection = .None
+    update(mut s, .Term(.Secondary), mut c)
+    assert s.errands.len() == 2 && s.errands[1] is .Paste(_)
+    s.term.grid.modes = Modes { mouse: 1, mouse_sgr: true }
+    let .Send(press) = s.term_input(right(.Down { button: .Right, clicks: 1 })) else { assert false; return }
+    update(mut s, move press, mut c)
+    let .Send(release) = s.term_input(right(.Up { button: .Right })) else { assert false; return }
+    update(mut s, move release, mut c)
+    assert term_sent(s) == "\u{1b}[<2;1;1M\u{1b}[<2;1;1m" && s.errands.len() == 2
+}
