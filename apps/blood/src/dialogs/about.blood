@@ -1,7 +1,5 @@
 namespace forge
 
-/// `editor_control::CONTROL_VERSION`, which the daemon's editor sessions speak.
-pub const EDITOR_CONTROL_VERSION: u64 = 8
 const FACT_LABEL_W: f32 = 120.0
 
 /// The lines About shows, label first.
