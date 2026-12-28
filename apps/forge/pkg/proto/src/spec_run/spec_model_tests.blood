@@ -41,7 +41,7 @@ test "a view needs attention at a gate or when it waits outside one" {
 
 test "the planner runs at high effort only where the provider offers it" {
     let offers = EffortSpec { spelling: .Flag("--effort"), allowed: ["low", "high"] }
-    assert planner_effort(.Some(offers.clone())) == .Some("high")
+    assert planner_effort(.Some(offers)) == .Some("high")
     assert planner_effort(.Some(EffortSpec { spelling: .ModelSuffix, allowed: ["low"] })) == .None
     assert planner_effort(.None) == .None
 }

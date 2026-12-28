@@ -304,7 +304,7 @@ priv fn orch_as_id(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Id fails 
 
 priv fn orch_as_ts(d: msgpack.Doc, n: msgpack.Node, name: view str) -> Timestamp fails { WireError } {
     let text = orch_as_text(d, n, name)?
-    let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(text.clone())
+    let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(text)
     if parsed.is_err() { fail orch_refuse("invalid value: `$text` is not an RFC 3339 timestamp for `$name`") }
     Timestamp { text }
 }

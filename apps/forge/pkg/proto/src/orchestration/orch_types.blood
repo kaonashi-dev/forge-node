@@ -110,7 +110,7 @@ pub enum ControllerSpec {
     Agent { provider_id: str, profile_id: Option<Id> }
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum IntegrationPlacement {
     /// New managed worktree `forge/run-<slug>` from `base`.
     New
@@ -128,7 +128,7 @@ pub enum TaskDecision {
     Unrecognized
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum AttemptPlacement {
     /// New managed worktree branched from the integration HEAD.
     Worktree
@@ -251,7 +251,7 @@ pub struct AttentionItem {
 }
 
 /// Rails the daemon applies. The always-on rules are not fields here.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct OrchestrationLimits {
     pub max_active_attempts_per_run: u32 = DEFAULT_MAX_ACTIVE_ATTEMPTS
     pub max_tasks_per_run: u32 = DEFAULT_MAX_TASKS

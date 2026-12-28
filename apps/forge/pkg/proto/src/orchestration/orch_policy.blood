@@ -320,15 +320,15 @@ pub fn attention(questions: Vec<QuestionFact>, attempts: Vec<AttemptFact>, integ
 
 /// How long `now` is after `since`; zero when it is not after, or when either is not RFC 3339.
 pub fn elapsed_since(since: Timestamp, now: Timestamp) -> std.time.Duration {
-    let from: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(since.text.clone())
-    let to: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(now.text.clone())
+    let from: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(since.text)
+    let to: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(now.text)
     match (from, to) {
         (.Ok(a), .Ok(b)) if b.ns > a.ns => std.time.Duration { ns: b.ns - a.ns }
         _ => std.time.Duration { ns: 0 }
     }
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Address {
     Controller
     Task(Id)
@@ -445,13 +445,13 @@ pub fn PrefixError.message(e: PrefixError) -> str {
 /// Git-style unique prefix, minimum `MIN_ID_PREFIX` characters, over the candidates' text forms;
 /// the answer is the index of the one it names.
 pub fn resolve_prefix(candidates: Vec<str>, raw: str) -> Result<u64, PrefixError> {
-    let raw = orch_trim(raw)
-    if raw.len() < MIN_ID_PREFIX { return .Err(.TooShort) }
+    let wanted = orch_trim(raw)
+    if wanted.len() < MIN_ID_PREFIX { return .Err(.TooShort) }
     let found: Option<u64> = .None
     for i in 0..candidates.len() {
         let text = candidates[i]
-        if text == raw { return .Ok(i) }
-        if text.starts_with(raw) {
+        if text == wanted { return .Ok(i) }
+        if text.starts_with(wanted) {
             if found.is_some() { return .Err(.Ambiguous) }
             found = .Some(i)
         }
@@ -507,7 +507,7 @@ pub fn valid_board_key(key: str) -> bool {
     true
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum BoardValueError {
     /// `len` is the size of the rejected value in bytes.
     Oversize { len: u64 }
@@ -524,7 +524,7 @@ pub fn BoardValueError.message(e: BoardValueError) -> str {
 /// Refuse an oversize value before parsing it. A short value must be JSON.
 pub fn board_value(raw: str) -> Result<str, BoardValueError> {
     if raw.len() > MAX_BOARD_VALUE_BYTES { return .Err(.Oversize { len: raw.len() }) }
-    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw.clone())
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
     if parsed.is_err() { return .Err(.NotJson) }
     .Ok(raw.clone())
 }
