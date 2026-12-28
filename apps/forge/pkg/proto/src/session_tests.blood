@@ -1,0 +1,180 @@
+namespace proto
+
+const SESSION_MINIMAL: str = "de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a55368656c6ca4726f6c65a747656e65726963b1706172656e745f73657373696f6e5f6964c0af726f6f745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab7465726d696e616c5f6964c0a6656469746f72c0b16167656e745f70726f76696465725f6964c0b06167656e745f70726f66696c655f6964c0a57469746c6582a475736572c0a87465726d696e616cc0a57374617465a752756e6e696e67aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c61756e63685f636f6d6d616e64c0b06c6173745f61637469766974795f6174b4323032362d31322d32385431303a30303a30305aa8656e6465645f6174c0ab626173655f636f6d6d6974c0a8616374697669747983a57374617465a7756e6b6e6f776ea573696e6365b4313937302d30312d30315430303a30303a30305aa865766964656e6365c0a6616374696f6ec0aa6261636b67726f756e64c2"
+const SESSION_FULL: str = "de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a6456469746f72a4726f6c6581a6437573746f6da46c656164b1706172656e745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caf726f6f745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab7465726d696e616c5f6964c410ffffffffffffffffffffffffffffffffa6656469746f728fa470617468ab7372632f6d61696e2e7273a46c696e6503a6636f6c756d6e0ca56469727479c3a9726561645f6f6e6c79c2b0646f63756d656e745f76657273696f6e07a8746f705f6c696e6501ad76697369626c655f6c696e657318ab746f74616c5f6c696e6573ccc8aa63617265745f6c696e65ac666e206d61696e2829207b7db073656c656374696f6e5f6c656e67746804ac637572736f725f636f756e7402a6737461747573ab616c7068613a20332f3431a8636f6e666c696374c3a466696e6489a5666f63757301a77061747465726ea5616c706861ae636173655f73656e736974697665c2aa77686f6c655f776f7264c3a57265676578c2a5746f74616c29a6636170706564c2a5696e64657803a56572726f72a3626164b16167656e745f70726f76696465725f6964a6636c61756465b06167656e745f70726f66696c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca57469746c6582a475736572a461757468a87465726d696e616ca67e2f636f6465a5737461746581a645786974656482a4636f6465ffa67369676e616c09aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c61756e63685f636f6d6d616e64a46d616b65b06c6173745f61637469766974795f6174b6323032362d31322d32385431303a30303a30302e355aa8656e6465645f6174b6323032362d31322d32385431303a30303a30302e355aab626173655f636f6d6d6974a6616263313233a8616374697669747983a57374617465a777616974696e67a573696e6365b6323032362d31322d32385431303a30303a30302e355aa865766964656e6365a87175657374696f6ea6616374696f6e85a9616374696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca3646576a4706f7274cd1435a972656164696e65737382a57374617465a777616974696e67a26f6e91c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa737461727465645f6174b4323032362d31322d32385431303a30303a30305aaa6261636b67726f756e64c3"
+const SESSION_FAILED: str = "de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a54167656e74a4726f6c65ac4f7263686573747261746f72b1706172656e745f73657373696f6e5f6964c0af726f6f745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab7465726d696e616c5f6964c0a6656469746f72c0b16167656e745f70726f76696465725f6964c0b06167656e745f70726f66696c655f6964c0a57469746c6582a475736572c0a87465726d696e616cc0a5737461746581a64661696c656481a6726561736f6ea76d697373696e67aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c61756e63685f636f6d6d616e64c0b06c6173745f61637469766974795f6174b4323032362d31322d32385431303a30303a30305aa8656e6465645f6174c0ab626173655f636f6d6d6974c0a8616374697669747983a57374617465a469646c65a573696e6365b4323032362d31322d32385431303a30303a30305aa865766964656e6365a4686f6f6ba6616374696f6ec0aa6261636b67726f756e64c2"
+const SESSION_TASK: str = "de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a45461736ba4726f6c65a6546573746572b1706172656e745f73657373696f6e5f6964c0af726f6f745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab7465726d696e616c5f6964c0a6656469746f72c0b16167656e745f70726f76696465725f6964c0b06167656e745f70726f66696c655f6964c0a57469746c6582a475736572c0a87465726d696e616cc0a57374617465a84f727068616e6564aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c61756e63685f636f6d6d616e64c0b06c6173745f61637469766974795f6174b4323032362d31322d32385431303a30303a30305aa8656e6465645f6174c0ab626173655f636f6d6d6974c0a8616374697669747983a57374617465a87374617274696e67a573696e6365b4323032362d31322d32385431303a30303a30305aa865766964656e6365a465786974a6616374696f6e85a9616374696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca3776562a4706f7274c0a972656164696e65737382a57374617465a57265616479a375726cb5687474703a2f2f6c6f63616c686f73743a35313733aa737461727465645f6174c0aa6261636b67726f756e64c2"
+const SESSION_STARTING: str = "de0014a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a55368656c6ca4726f6c65a7506c616e6e6572b1706172656e745f73657373696f6e5f6964c0af726f6f745f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab7465726d696e616c5f6964c0a6656469746f72c0b16167656e745f70726f76696465725f6964c0b06167656e745f70726f66696c655f6964c0a57469746c6582a475736572c0a87465726d696e616cc0a57374617465a85374617274696e67aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c61756e63685f636f6d6d616e64c0b06c6173745f61637469766974795f6174b4323032362d31322d32385431303a30303a30305aa8656e6465645f6174c0ab626173655f636f6d6d6974c0a8616374697669747983a57374617465a7776f726b696e67a573696e6365b4323032362d31322d32385431303a30303a30305aa865766964656e6365a5696e707574a6616374696f6e85a9616374696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca178a4706f7274cdffffa972656164696e65737382a57374617465ab706f72745f696e5f757365a4706f7274cdffffaa737461727465645f6174c0aa6261636b67726f756e64c2"
+const TRANSCRIPT: str = "84aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba474657874a824206c730a737263a56c696e657302a97472756e6361746564c3"
+const CONVERSATION: str = "84aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba9617661696c61626c65c3a57475726e739283a4726f6c65a475736572a474657874a26869a5746f6f6c739083a4726f6c65a56167656e74a474657874a26f6ba5746f6f6c7392af52656164207372632f6c69622e7273b0426173683a20636172676f2074657374a97472756e6361746564c2"
+const FIND_SET: str = "81a353657484a77061747465726ea3612e62ae636173655f73656e736974697665c3aa77686f6c655f776f7264c2a57265676578c3"
+const FIND_CLOSE: str = "a5436c6f7365"
+const ROLE_CUSTOM: str = "81a6437573746f6da46c656164"
+
+test "valid transitions are accepted" {
+    assert SessionState.Starting.can_transition_to(.Running)
+    assert SessionState.Starting.can_transition_to(.Failed("x"))
+    assert SessionState.Running.can_transition_to(.Exited { code: .Some(0), signal: .None })
+    assert SessionState.Running.can_transition_to(.Orphaned)
+    assert SessionState.Orphaned.can_transition_to(.Starting)
+    let exited: SessionState = .Exited { code: .None, signal: .Some(9) }
+    assert exited.can_transition_to(.Starting)
+}
+
+test "invalid transitions are rejected" {
+    assert !SessionState.Starting.can_transition_to(.Exited { code: .Some(0), signal: .None })
+    let exited: SessionState = .Exited { code: .Some(0), signal: .None }
+    assert !exited.can_transition_to(.Running)
+    assert !SessionState.Orphaned.can_transition_to(.Running)
+}
+
+test "title rule prefers user then terminal then fallback" {
+    let t = SessionTitle {}
+    assert t.resolve("Shell") == "Shell"
+    t.terminal = .Some("~/code")
+    assert t.resolve("Shell") == "~/code"
+    t.user = .Some("auth refactor")
+    assert t.resolve("Shell") == "auth refactor"
+}
+
+test "empty or whitespace titles are unset" {
+    assert SessionTitle { terminal: .Some("") }.resolve("cursor") == "cursor"
+    assert SessionTitle { terminal: .Some("   ") }.resolve("cursor") == "cursor"
+    assert SessionTitle { user: .Some(""), terminal: .Some("~/code") }.resolve("cursor") == "~/code"
+    assert SessionTitle.from_osc(.Some("")) == .None
+    assert SessionTitle.from_osc(.Some("  ")) == .None
+    assert SessionTitle.from_osc(.Some(" Cursor ")) == .Some("Cursor")
+    assert SessionTitle.from_osc(.Some("\u{3000}x\u{a0}")) == .Some("x")
+}
+
+test "every kind has a distinct tag" {
+    assert hex(to_msgpack(SessionKind.Shell)?) == "a55368656c6c"
+    assert hex(to_msgpack(SessionKind.Agent)?) == "a54167656e74"
+    assert hex(to_msgpack(SessionKind.Editor)?) == "a6456469746f72"
+    assert hex(to_msgpack(SessionKind.Task)?) == "a45461736b"
+}
+
+test "is terminal and is active are disjoint" {
+    let states: Vec<SessionState> = [.Starting, .Running, .Exited { code: .None, signal: .None }, .Failed("e"), .Orphaned]
+    for s in states { assert s.is_terminal() != s.is_active() }
+}
+
+test "a root session is its own root" {
+    let s = fx_session()
+    assert s.is_root()
+    s.parent_session_id = .Some(fx_b())
+    assert !s.is_root()
+}
+
+test "idle and age count from the session's own instants and never go negative" {
+    let s = fx_session()
+    s.last_activity_at = fx_t1()
+    assert s.idle_for(Timestamp { text: "2026-12-28T10:00:02Z" }).ns == 1_500_000_000
+    assert s.age(Timestamp { text: "2026-12-28T10:00:02Z" }).ns == 2_000_000_000
+    assert s.idle_for(fx_t0()).ns == 0
+}
+
+test "a minimal session matches the daemon's bytes" {
+    check_wire(fx_session(), SESSION_MINIMAL)?
+}
+
+test "a session with every field matches the daemon's bytes" {
+    let s = fx_session()
+    s.kind = .Editor
+    s.role = .Custom("lead")
+    s.parent_session_id = .Some(fx_b())
+    s.terminal_id = .Some(fx_c())
+    s.editor = .Some(EditorState {
+        path: "src/main.rs"
+        line: 3
+        column: 12
+        dirty: true
+        document_version: 7
+        top_line: 1
+        visible_lines: 24
+        total_lines: 200
+        caret_line: "fn main() {}"
+        selection_length: 4
+        cursor_count: 2
+        status: "alpha: 3/41"
+        conflict: true
+        find: .Some(EditorFind { focus: 1, pattern: "alpha", whole_word: true, total: 41, index: 3, error: .Some("bad") })
+    })
+    s.agent_provider_id = .Some("claude")
+    s.agent_profile_id = .Some(fx_b())
+    s.title = SessionTitle { user: .Some("auth"), terminal: .Some("~/code") }
+    s.state = .Exited { code: .Some(-1), signal: .Some(9) }
+    s.launch_command = .Some("make")
+    s.last_activity_at = fx_t1()
+    s.ended_at = .Some(fx_t1())
+    s.base_commit = .Some("abc123")
+    s.activity = AgentActivity { state: .Waiting, since: fx_t1(), evidence: .Some(.Question) }
+    s.action = .Some(ActionRun { action_id: fx_a(), label: "dev", port: .Some(5173), readiness: .Waiting([fx_b()]), started_at: .Some(fx_t0()) })
+    s.background = true
+    check_wire(s, SESSION_FULL)?
+}
+
+test "failed, orphaned and starting sessions match the daemon's bytes" {
+    let failed = fx_session()
+    failed.kind = .Agent
+    failed.role = .Orchestrator
+    failed.state = .Failed("missing")
+    failed.activity = AgentActivity { state: .Idle, since: fx_t0(), evidence: .Some(.Hook) }
+    check_wire(failed, SESSION_FAILED)?
+
+    let task = fx_session()
+    task.kind = .Task
+    task.role = .Tester
+    task.state = .Orphaned
+    task.activity = AgentActivity { state: .Starting, since: fx_t0(), evidence: .Some(.Exit) }
+    task.action = .Some(ActionRun { action_id: fx_a(), label: "web", port: .None, readiness: .Ready(.Some("http://localhost:5173")) })
+    check_wire(task, SESSION_TASK)?
+
+    let starting = fx_session()
+    starting.role = .Planner
+    starting.state = .Starting
+    starting.activity = AgentActivity { state: .Working, since: fx_t0(), evidence: .Some(.Input) }
+    starting.action = .Some(ActionRun { action_id: fx_a(), label: "x", port: .Some(65535), readiness: .PortInUse(65535) })
+    check_wire(starting, SESSION_STARTING)?
+}
+
+test "a session written before the runtime fields existed still decodes" {
+    // The minimal fixture without its last three entries, and a map length of 17.
+    let full = SESSION_MINIMAL
+    let cut = full.find("a8616374697669747983")?
+    let older = "de0011${full[6..cut]}"
+    let back: Session = from_msgpack(unhex(older)?)?
+    assert back == fx_session()
+}
+
+test "transcripts and conversations match the daemon's bytes" {
+    check_wire(SessionTranscript { session_id: fx_a(), text: "$$ ls\nsrc", lines: 2, truncated: true }, TRANSCRIPT)?
+    let turns: Vec<ConversationTurn> = [
+        ConversationTurn { role: .User, text: "hi", tools: [] }
+        ConversationTurn { role: .Agent, text: "ok", tools: ["Read src/lib.rs", "Bash: cargo test"] }
+    ]
+    check_wire(SessionConversation { session_id: fx_a(), available: true, turns, truncated: false }, CONVERSATION)?
+    assert SessionConversation.unavailable(fx_a()).turns.is_empty()
+}
+
+test "find commands and custom roles match the daemon's bytes" {
+    check_wire(EditorFindCommand.Set { pattern: "a.b", case_sensitive: true, whole_word: false, regex: true }, FIND_SET)?
+    check_wire(EditorFindCommand.Close, FIND_CLOSE)?
+    check_wire(SessionRole.Custom("lead"), ROLE_CUSTOM)?
+}
+
+test "unknown activity reads as unrecognized and an unknown kind is refused" {
+    // "busy", and {"busy": nil}
+    assert from_msgpack<ActivityState>(unhex("a462757379")?)? == .Unrecognized
+    assert from_msgpack<ActivityEvidence>(unhex("81a462757379c0")?)? == .Unrecognized
+    assert wire_reason<ActivityState>("81a46275737901") != ""
+    assert wire_reason<SessionKind>("a462757379") != ""
+}
+
+test "a struct may arrive as an array or keyed by field index" {
+    // [ "hi", nil ] and { 0: "hi" }
+    assert from_msgpack<SessionTitle>(unhex("92a26869c0")?)? == SessionTitle { user: .Some("hi") }
+    assert from_msgpack<SessionTitle>(unhex("8100a26869")?)? == SessionTitle { user: .Some("hi") }
+    assert wire_reason<SessionTitle>("93a26869c0c0") != ""
+    assert wire_reason<SessionTitle>("82a475736572c0a475736572c0") != ""
+}

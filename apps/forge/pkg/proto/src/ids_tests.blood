@@ -1,0 +1,57 @@
+namespace proto
+
+test "ids drawn from one sequence are time ordered" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let seq = std.uuid.Sequence {}
+        let a = Id.next(mut seq)?
+        let b = Id.next(mut seq)?
+        assert a < b
+    }
+}
+
+test "an id round trips through its text" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let id = Id.new()?
+        assert Id.parse(id.text()) == id
+        assert Id.parse_strict(id.text()) == .Some(id)
+    }
+}
+
+test "an id parses in every form uuid accepts and nothing else" {
+    let id = Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+    assert Id.parse_strict("0190a1b2c3d47e5f8a9b0c1d2e3f4a5b") == .Some(id)
+    assert Id.parse_strict("{0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b}") == .Some(id)
+    assert Id.parse_strict("urn:uuid:0190A1B2-C3D4-7E5F-8A9B-0C1D2E3F4A5B") == .Some(id)
+    assert Id.parse_strict("0190a1b2-c3d47e5f-8a9b-0c1d2e3f4a5b") == .None
+    assert Id.parse_strict("0190a1b2") == .None
+    assert Id.parse_strict("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5g") == .None
+}
+
+test "a timestamp round trips through rfc 3339" {
+    provide { std.sys.Clock.Live } {
+        let ts = Timestamp.now()
+        let back = Timestamp.parse_rfc3339(ts.to_rfc3339())?
+        assert back == ts
+        assert ts.unix_nanos().is_some()
+    }
+}
+
+test "a timestamp from unix seconds" {
+    let ts = Timestamp.from_unix_secs(1_787_707_211) ?? Timestamp.unix_epoch()
+    assert ts.to_rfc3339().starts_with("2026-")
+    assert Timestamp.from_unix_secs(std.i64.MIN) == .None
+    assert Timestamp.from_unix_secs(0) == .Some(Timestamp.unix_epoch())
+}
+
+test "a whole second has no fraction and a fraction drops its trailing zeros" {
+    assert Timestamp.from_unix_nanos(1_500_000_000).text == "1970-01-01T00:00:01.5Z"
+    assert Timestamp.from_unix_nanos(1_000_000_000).text == "1970-01-01T00:00:01Z"
+}
+
+test "instants compare by time, not by spelling" {
+    let a = Timestamp { text: "2026-01-01T01:00:00+02:00" }
+    let b = Timestamp { text: "2026-01-01T00:30:00Z" }
+    assert a.before(b)
+    assert b.since(a).ns == 5_400_000_000_000
+    assert a.since(b).ns == 0
+}
