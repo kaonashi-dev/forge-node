@@ -217,29 +217,29 @@ pub fn Db.purge_sessions(mut db: Db) -> u64 needs { std.sys.Fs } fails { Error }
 }
 
 const RESET_SQL: str = "DELETE FROM sandbox_runs;
-DELETE FROM kb_entries;
-DELETE FROM codebase_graph_dirty;
-DELETE FROM codebase_graph_edges;
-DELETE FROM codebase_graph_nodes;
-DELETE FROM spec_runs;
-DELETE FROM review_feedback;
-DELETE FROM review_decisions;
-DELETE FROM review_findings;
-DELETE FROM review_runs;
-DELETE FROM orchestration_receipts;
-DELETE FROM run_state;
-DELETE FROM attempts;
-DELETE FROM task_deps;
-DELETE FROM tasks;
-DELETE FROM runs;
-DELETE FROM context_envelopes;
-DELETE FROM sessions;
-DELETE FROM workspaces;
-DELETE FROM projects;
-DELETE FROM project_groups;
-DELETE FROM agent_profiles;
-DELETE FROM provider_overrides;
-DELETE FROM app_state;"
+             DELETE FROM kb_entries;
+             DELETE FROM codebase_graph_dirty;
+             DELETE FROM codebase_graph_edges;
+             DELETE FROM codebase_graph_nodes;
+             DELETE FROM spec_runs;
+             DELETE FROM review_feedback;
+             DELETE FROM review_decisions;
+             DELETE FROM review_findings;
+             DELETE FROM review_runs;
+             DELETE FROM orchestration_receipts;
+             DELETE FROM run_state;
+             DELETE FROM attempts;
+             DELETE FROM task_deps;
+             DELETE FROM tasks;
+             DELETE FROM runs;
+             DELETE FROM context_envelopes;
+             DELETE FROM sessions;
+             DELETE FROM workspaces;
+             DELETE FROM projects;
+             DELETE FROM project_groups;
+             DELETE FROM agent_profiles;
+             DELETE FROM provider_overrides;
+             DELETE FROM app_state;"
 
 /// Clear every application row in one transaction, keeping the migrated schema.
 pub fn Db.reset(mut db: Db) needs { std.sys.Fs } fails { Error } {
