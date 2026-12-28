@@ -18,7 +18,8 @@ priv fn st_go(policy: Policy, command: str) -> TargetResult needs { std.sys.Proc
 
 /// The probe's exit status run outside any sandbox, to show what the sandbox takes away.
 priv fn st_outside(command: str) -> Option<i32> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    rp_run("/bin/sh", ["-c", command.clone()], "", [("PATH", "/usr/bin:/bin")], 30000000000, 1024)?.exit_code
+    let out = proc.run(sandbox_spec("/bin/sh", ["-c", command.clone()], "", [("PATH", "/usr/bin:/bin")], 30000, 1024))?
+    if out.status is .Code(code) { .Some(code.to_i32()) } else { .None }
 }
 
 priv fn st_parse_error(text: str) -> str {
