@@ -1,0 +1,85 @@
+namespace forgectl
+
+priv fn parses(args: [str]) -> bool { parse_cli(command_spec(), argv_of(args)) is .Run(_) }
+
+priv fn usage_text(args: [str]) -> str {
+    match parse_cli(command_spec(), argv_of(args)) {
+        .Usage(text) => text.clone()
+        _ => ""
+    }
+}
+
+test "spawn, shell, exec and send flags enforce exclusive inputs" {
+    assert !parses(["session", "spawn", "--project", "api", "--provider", "claude", "--workspace", "1234abcd", "--worktree", "feature"])
+    assert !parses(["session", "shell", "--project", "api", "--base", "main"])
+    assert parses(["session", "shell", "--project", "api", "--role", "tester", "--parent", "self"])
+    assert parses(["session", "spawn", "--context", "c"])
+    assert !parses(["session", "spawn", "--context", "c", "--context-file", "f"])
+    assert parses(["session", "wait", "w", "--for", "idle,waiting,exit"])
+    assert !parses(["session", "wait", "w", "--for", "idle,done"])
+    assert !parses(["session", "send", "worker", "--text", "hello", "--file", "file"])
+    assert !parses(["session", "send", "worker", "--queue", "--now", "--text", "hello"])
+    assert parses(["session", "send", "worker", "-"])
+    assert !parses(["session", "send", "worker"])
+    assert !parses(["session", "exec", "sh"])
+    assert !parses(["session", "exec", "sh", "--text", "ls", "-"])
+    assert !parses(["session", "signal", "sh"])
+    assert parses(["session", "signal", "sh", "--signal", "int"])
+}
+
+test "spec presets and overrides parse, and a brief launches no planner" {
+    assert parses(["spec", "run", "spec.md"])
+    assert parses(["spec", "run", "spec.md", "--preset", "mix", "--coder", "opencode"])
+    assert parses(["spec", "run", "spec.md", "--coder-profile", "Work", "--planner-profile", "Personal"])
+    assert !parses(["spec", "brief", "spec.md", "--planner-profile", "Personal"])
+    assert !parses(["spec", "brief", "-", "--rounds", "0"])
+    assert !parses(["spec", "brief", "x", "--base", "main"])
+    assert proto.Preset.Claude.coder() == ("claude", .Some("medium"))
+    assert proto.Preset.Mix.coder() == ("cursor", .None)
+}
+
+test "the gate takes offline checks and a round from the review instead of text" {
+    assert parses(["spec", "gate", "r1", "--approve", "--checks-offline"])
+    assert parses(["spec", "gate", "r1", "--approve", "--next", "another-round", "--from-review"])
+    assert !parses(["spec", "gate", "r1", "--approve", "--next", "another-round", "--from-review", "--text", "x"])
+}
+
+test "review start still takes the tiers' shipped names" {
+    for (old, tier) in [("base", "quick"), ("plus", "standard"), ("apex", "deep")] {
+        match parse_cli(command_spec(), argv_of(["review", "start", "--tier", old.clone()])) {
+            .Run(m) => assert m.get("tier") == .Some(tier.clone())
+            _ => assert false
+        }
+    }
+}
+
+test "clap's error text: usage of what was used, required arguments and suggestions" {
+    assert usage_text(["task", "reject"]) == "error: the following required arguments were not provided:\n  --feedback <FEEDBACK>\n  <TASK>\n\nUsage: forgectl task reject --feedback <FEEDBACK> <TASK>\n\nFor more information, try '--help'.\n"
+    assert usage_text(["session", "spawn", "--rol", "x"]) == "error: unexpected argument '--rol' found\n\n  tip: a similar argument exists: '--role'\n\nUsage: forgectl session spawn --role <ROLE>\n\nFor more information, try '--help'.\n"
+    assert usage_text(["spec", "run", "x", "--rounds", "0"]) == "error: invalid value '0' for '--rounds <ROUNDS>': 0 is not in 1..=10\n\nFor more information, try '--help'.\n"
+    assert usage_text(["session", "send", "s", "--queue", "--now", "--text", "x"]) == "error: the argument '--queue' cannot be used with '--now'\n\nUsage: forgectl session send --queue <--text <TEXT>|--file <FILE>|STDIN> <SESSION>\n\nFor more information, try '--help'.\n"
+}
+
+test "a subcommand's own --timeout does not set the global one" {
+    match parse_cli(command_spec(), argv_of(["ask", "q", "--timeout", "5s"])) {
+        .Run(m) => {
+            assert m.get("local.timeout") == .Some("5s")
+            assert m.get("timeout") == .None
+        }
+        _ => assert false
+    }
+}
+
+test "jaro scores as strsim does" {
+    assert jaro("", "") == 1.0
+    assert jaro("x", "executor") > 0.7
+    assert jaro("abc", "xyz") == 0.0
+}
+
+test "help pages lay out as clap does at 100 columns" {
+    let root = command_spec()
+    match parse_cli(root, argv_of(["session", "kill", "-h"])) {
+        .Help(text) => assert text == "Usage: forgectl session kill [OPTIONS] <SESSION>\n\nArguments:\n  <SESSION>  \n\nOptions:\n      --json                     Print `{\"ok\":true,\"result\":...}` or an error object on stdout\n      --socket <SOCKET>          Daemon socket. Defaults to `FORGE_SOCKET`, then the shared resolver\n      --timeout <TIMEOUT>        Request budget, for example `30s` or `5m`\n      --request-id <REQUEST_ID>  Ledger idempotency key; session dispatch is not deduplicated\n  -h, --help                     Print help\n"
+        _ => assert false
+    }
+}

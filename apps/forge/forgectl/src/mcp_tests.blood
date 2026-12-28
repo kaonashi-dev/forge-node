@@ -1,0 +1,180 @@
+namespace forgectl
+
+priv fn argv_or_empty(name: str, args: J) -> Vec<str> {
+    match tool_argv(name, args) {
+        .Ok(a) => a.clone()
+        .Err(_) => []
+    }
+}
+
+priv fn refused(name: str, args: J) -> bool { tool_argv(name, args).is_err() }
+
+priv fn cli_of(name: str, args: J) -> Option<Matches> {
+    let argv = argv_or_empty(name, args)
+    if argv.is_empty() { return .None }
+    let rest: Vec<str> = []
+    for k in 1..argv.len() { rest.push(argv[k].clone()) }
+    match parse_cli(command_spec(), rest) {
+        .Run(m) => .Some(m)
+        _ => .None
+    }
+}
+
+priv fn parsed(text: str) -> J { J.parse(std.bytes.of_str(text)) ?? .Null }
+
+test "tool arguments cannot inject CLI flags or unknown fields" {
+    let m = cli_of("rename_session", parsed("{\"session\":\"s\",\"title\":\"--kill\"}"))
+    assert m.is_some()
+    if m is .Some(found) { assert found.get("title") == .Some("--kill") }
+    assert refused("send_prompt", parsed("{\"session\":\"s\",\"text\":\"hello\",\"raw_keys\":true}"))
+    assert refused("wait_session", parsed("{\"session\":\"s\",\"for\":\"idle\",\"timeout\":601}"))
+    assert refused("read_session", parsed("{\"session\":\"s\",\"lines\":0}"))
+    assert refused("spec_brief", parsed("{\"spec\":\"-\"}"))
+}
+
+test "every tool parses as a CLI command" {
+    let samples: Vec<(str, str)> = [
+        ("list_projects", "{}"), ("list_providers", "{}"), ("list_workspaces", "{\"project\":\"api\"}"), ("list_actions", "{\"project\":\"api\"}"),
+        ("run_action", "{\"project\":\"api\",\"action\":\"--dev\"}"), ("status", "{}"), ("guide", "{\"topic\":\"worker\"}"),
+        ("list_sessions", "{\"project\":\"api\",\"kind\":\"shell\",\"active\":true,\"profile\":\"work\"}"),
+        ("list_external_sessions", "{\"project\":\"api\",\"provider\":\"claude\",\"profile\":\"default\"}"),
+        ("read_external_session", "{\"session\":\"--abc\",\"provider\":\"claude\",\"turns\":20,\"max_bytes\":4096}"),
+        ("adopt_session", "{\"session\":\"abc\",\"profile\":\"work\",\"name\":\"--x\",\"force\":true}"),
+        ("show_session", "{\"session\":\"s\"}"), ("read_session", "{\"session\":\"s\",\"max_bytes\":4096,\"lines\":40}"), ("session_changes", "{\"session\":\"s\"}"),
+        ("spawn_session", "{\"project\":\"api\",\"provider\":\"claude\",\"worktree\":\"w\",\"base\":\"main\",\"role\":\"tester\",\"parent\":\"self\",\"resume\":\"abc\",\"context\":\"--we agreed\"}"),
+        ("spawn_shell", "{\"name\":\"build\"}"), ("exec_shell", "{\"session\":\"s\",\"text\":\"-rf\"}"), ("send_prompt", "{\"session\":\"s\",\"text\":\"hi\",\"queue\":true}"),
+        ("wait_session", "{\"session\":\"s\",\"for\":\"idle,waiting,exit\",\"timeout\":5}"), ("rename_session", "{\"session\":\"s\",\"title\":\"t\"}"),
+        ("subscribe_session", "{\"session\":\"s\",\"for\":\"waiting,exit\"}"), ("unsubscribe_session", "{\"session\":\"s\"}"), ("list_subscriptions", "{}"),
+        ("signal_session", "{\"session\":\"s\",\"signal\":\"int\",\"foreground\":true}"), ("kill_session", "{\"session\":\"s\"}"), ("restart_session", "{\"session\":\"s\"}"), ("close_session", "{\"session\":\"s\"}"),
+        ("run_spec", "{\"spec\":\"https://claude.ai/public/artifacts/x\",\"preset\":\"mix\",\"coder\":\"opencode\",\"coder_profile\":\"Work\",\"rounds\":2,\"project\":\"api\",\"planner_effort\":\"high\",\"planner_profile\":\"Personal\"}"),
+        ("spec_brief", "{\"spec\":\"--docs/spec.md\",\"worktree\":\"spec/x\",\"base\":\"main\"}"),
+        ("draft_spec", "{\"spec\":\"#123\",\"project\":\"api\",\"checkout\":true,\"delivery\":\"draft-pr\",\"no_forge_review\":true}"),
+        ("draft_spec", "{\"spec\":\"Cache the transcript scan\",\"doc\":\"tech-doc\"}"),
+        ("spec_save", "{\"run\":\"0198a1b2\",\"kind\":\"plan\",\"file\":\"plan.md\",\"artifact_url\":\"https://claude.ai/artifact/x\"}"),
+        ("spec_report", "{\"file\":\"report.md\"}"), ("spec_round", "{\"run\":\"0198a1b2\",\"accept\":true}"), ("spec_status", "{\"attention\":true}"), ("spec_show", "{\"run\":\"0198a1b2\"}"),
+        ("context", "{}"), ("report", "{\"outcome\":\"done\",\"summary\":\"--failed\",\"verification\":\"cargo test\",\"result_file\":\"out.md\"}"),
+        ("report_show", "{\"task\":\"t\",\"attempt\":2}"), ("ask", "{\"text\":\"--which?\",\"wait\":true,\"timeout\":30}"),
+        ("inbox", "{\"wait\":true,\"timeout\":5,\"ack\":[\"a\",\"b\"],\"run\":\"r\"}"), ("inbox", "{\"ack_all\":true}"),
+        ("send_message", "{\"to\":\"controller\",\"kind\":\"message\",\"text\":\"--done\"}"), ("state_list", "{\"prefix\":\"claim/\"}"), ("state_get", "{\"key\":\"decision/db\"}"),
+        ("state_set", "{\"key\":\"decision/db\",\"value\":\"{\\\"use\\\":\\\"sqlite\\\"}\",\"if_version\":0}"), ("state_delete", "{\"key\":\"decision/db\",\"if_version\":3}"),
+        ("state_watch", "{\"key\":\"decision/db\",\"from_version\":3,\"timeout\":10}"),
+        ("pr_draft", "{\"title\":\"Fix it\",\"branch\":\"fix/it\",\"commit\":\"Fix it\",\"commit_body\":\"Why.\",\"body\":\"--body\"}"),
+        ("run_start", "{\"objective\":\"ship\",\"controller\":\"self\",\"integration\":\"current\",\"base\":\"main\",\"project\":\"api\"}"),
+        ("run_list", "{\"project\":\"api\",\"active\":true}"), ("run_show", "{}"), ("run_show", "{\"run\":\"r\"}"), ("run_brief", "{\"run\":\"r\",\"set\":\"--brief\",\"if_version\":1}"),
+        ("run_wait", "{\"for\":\"attention,reported,question\",\"task\":[\"t1\",\"t2\"],\"timeout\":60}"),
+        ("run_close", "{\"pr\":true,\"title\":\"Run\",\"body\":\"--x\",\"draft\":true,\"base\":\"main\",\"cleanup\":true}"), ("run_resume", "{\"run\":\"r\",\"provider\":\"claude\",\"profile\":\"p\"}"),
+        ("task_add", "{\"title\":\"t\",\"spec\":\"s\",\"acceptance\":\"a\",\"after\":[\"x\"],\"read_only\":true,\"allow_subruns\":true,\"run\":\"r\"}"),
+        ("task_list", "{\"run\":\"r\",\"ready\":true}"), ("task_show", "{\"task\":\"t\"}"), ("task_start", "{\"task\":\"t\",\"provider\":\"claude\",\"placement\":\"worktree\",\"branch\":\"b\"}"),
+        ("task_review", "{\"task\":\"t\",\"patch\":true}"), ("task_accept", "{\"task\":\"t\",\"note\":\"ok\"}"), ("task_reject", "{\"task\":\"t\",\"feedback\":\"--no\",\"retry\":true,\"provider\":\"opencode\"}"),
+        ("task_cancel", "{\"task\":\"t\",\"kill\":true}"), ("task_integrate", "{\"task\":\"t\",\"how\":\"squash\"}"), ("task_cleanup", "{\"task\":\"t\",\"keep_worktree\":true}"),
+        ("review_start", "{\"workspace\":\"w\",\"pr\":7,\"base\":\"main\",\"tier\":\"standard\",\"provider\":\"claude\",\"preset\":\"p\",\"instructions\":\"--x\",\"model\":\"m\",\"effort\":\"high\",\"wait\":true}"),
+        ("review_show", "{\"review\":\"r\"}"), ("review_status", "{\"workspace\":\"w\"}"), ("review_cancel", "{\"review\":\"r\"}"),
+        ("review_graph_query", "{\"workspace\":\"w\",\"query\":\"external-calls\",\"function\":\"src/lib.rs\"}"), ("review_kb_get", "{\"workspace\":\"w\",\"file\":\"architecture.md\"}"),
+        ("review_checks_run", "{\"workspace\":\"w\",\"target\":\"test\"}"),
+    ]
+    let covered: Vec<str> = []
+    for (name, args) in samples {
+        assert cli_of(name, parsed(args)).is_some()
+        if !covered.contains(name) { covered.push(name.clone()) }
+    }
+    assert covered.len() == catalog().len()
+}
+
+test "values reach the CLI as values" {
+    if cli_of("report", parsed("{\"outcome\":\"blocked\",\"summary\":\"--done\"}")) is .Some(m) {
+        assert m.flag("blocked") && !m.flag("done") && m.get("summary") == .Some("--done")
+    } else { assert false }
+    if cli_of("pr_draft", parsed("{\"title\":\"t\",\"branch\":\"b\",\"commit\":\"c\",\"body\":\"--title=x\"}")) is .Some(m) {
+        assert m.get("body") == .Some("--title=x") && m.get("title") == .Some("t")
+    } else { assert false }
+    if cli_of("inbox", parsed("{\"ack\":[\"--ack-all\",\"m2\"]}")) is .Some(m) {
+        assert m.all("ack") == ["--ack-all", "m2"] && !m.flag("ack_all")
+    } else { assert false }
+    if cli_of("review_start", parsed("{\"workspace\":\"w\",\"reviewers\":5,\"hypotheses\":[\"RaceCondition\",\"MigrationGap\"]}")) is .Some(m) {
+        assert m.get("reviewers") == .Some("5") && m.all("hypotheses") == ["RaceCondition", "MigrationGap"]
+    } else { assert false }
+    let invalid = argv_or_empty("review_start", parsed("{\"hypotheses\":[\"no pe\"]}"))
+    assert !invalid.is_empty()
+    assert cli_of("review_start", parsed("{\"hypotheses\":[\"no pe\"]}")).is_none()
+    assert refused("review_start", parsed("{\"reviewers\":9}"))
+    assert refused("review_start", parsed("{\"fix_loop\":true}"))
+    if cli_of("review_graph_query", parsed("{\"query\":\"callers\",\"function\":\"--full\"}")) is .Some(m) {
+        assert m.flag("callers") && !m.flag("callees") && m.all("names") == ["--full"]
+    } else { assert false }
+    assert refused("review_graph_query", parsed("{\"query\":\"path\",\"function\":\"f\"}"))
+    if cli_of("task_integrate", parsed("{\"task\":\"t\",\"how\":\"abort\"}")) is .Some(m) {
+        assert m.flag("abort") && !m.flag("squash")
+    } else { assert false }
+}
+
+test "enum flags and lists are bounded by their schema" {
+    assert refused("report", parsed("{\"outcome\":\"kill\",\"summary\":\"s\"}"))
+    assert refused("report", parsed("{\"outcome\":true,\"summary\":\"s\"}"))
+    assert refused("task_integrate", parsed("{\"task\":\"t\",\"how\":\"merge --x\"}"))
+    assert refused("inbox", parsed("{\"ack\":\"m1\"}"))
+    assert refused("inbox", parsed("{\"ack\":[1]}"))
+    let many: Vec<J> = []
+    for n in 0..MAX_LIST_ITEMS + 1 { many.push(ju64(n)) }
+    assert refused("inbox", jobj([jf("ack", .Arr(many))]))
+}
+
+test "ledger mutations carry an idempotency key and dispatch does not" {
+    if cli_of("state_set", parsed("{\"key\":\"k\",\"value\":\"1\",\"if_version\":0,\"request_id\":\"retry-1\"}")) is .Some(m) {
+        assert m.get("request_id") == .Some("retry-1")
+    } else { assert false }
+    let long = ""
+    for _ in 0..MAX_REQUEST_ID + 1 { long.push("x") }
+    assert refused("report", jobj([jf("outcome", jstr("done")), jf("summary", jstr("s")), jf("request_id", jstr(long))]))
+    assert refused("report", parsed("{\"outcome\":\"done\",\"summary\":\"s\",\"request_id\":\"\"}"))
+    assert refused("spawn_session", parsed("{\"request_id\":\"r\"}"))
+    assert refused("send_prompt", parsed("{\"session\":\"s\",\"text\":\"t\",\"request_id\":\"r\"}"))
+}
+
+priv fn names_for(role: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools_for(role) { out.push(t.str_at("name") ?? "") }
+    out
+}
+
+test "the catalog follows the caller's role, and every tool is someone's" {
+    let worker = names_for(ROLE_WORKER)
+    let controller = names_for(ROLE_CONTROLLER)
+    let session = names_for(ROLE_SESSION)
+    for name in ["context", "report", "ask", "state_set", "inbox", "read_session"] { assert worker.contains(name) }
+    for name in ["task_add", "run_wait", "review_start", "pr_draft", "run_spec"] { assert !worker.contains(name) }
+    for name in ["task_add", "task_start", "run_wait", "state_set", "report_show"] { assert controller.contains(name) }
+    for name in ["report", "ask", "context", "pr_draft"] { assert !controller.contains(name) }
+    for name in ["pr_draft", "run_start", "spawn_session", "state_set", "report_show"] { assert session.contains(name) }
+    for name in ["report", "ask", "context"] { assert !session.contains(name) }
+    let every: Vec<str> = []
+    for list in [worker, controller, session] {
+        for n in list { if !every.contains(n) { every.push(n.clone()) } }
+    }
+    assert every.len() == catalog().len()
+    assert !refused("run_start", parsed("{\"objective\":\"nested\"}"))
+}
+
+test "the handshake, the catalog and notifications need no daemon" {
+    provide { std.sys.Host } {
+        let app = App { json: true }
+        let init = mcp_handle(app, ROLE_SESSION, parsed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")) ?? .Null
+        assert init.at("result").str_at("protocolVersion") == .Some("2024-11-05")
+        let listed = mcp_handle(app, ROLE_SESSION, parsed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")) ?? .Null
+        assert listed.at("result").list("tools").len() == tools_for(ROLE_SESSION).len()
+        assert mcp_handle(app, ROLE_SESSION, parsed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).is_none()
+        assert (mcp_handle(app, ROLE_SESSION, jobj([])) ?? .Null).at("error").at("code").compact() == "-32600"
+        assert (mcp_handle(app, ROLE_SESSION, parsed("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"no-such-method\"}")) ?? .Null).at("error").at("code").compact() == "-32601"
+    }
+}
+
+test "bounded lines resynchronize after oversize input" {
+    provide { std.sys.Stdio.Capture } {
+        let big = ""
+        for _ in 0..MAX_MCP_LINE + 1 { big.push("x") }
+        std.sys.Stdio.Capture.feed_text("$big\n{}\n")
+        let r = LineReader {}
+        assert (r.next_line() ?? [1u8]).is_empty()
+        assert r.next_line() == .Some(std.bytes.of_str("{}\n"))
+        assert r.next_line().is_none()
+    }
+}

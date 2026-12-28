@@ -54,8 +54,6 @@ pub struct ArgSpec {
     pub ty: ValueType = .Text
     pub min: i64 = 0
     pub max: i64 = 0
-    /// `range(min..)`: clap prints the bound as `min..i64::MAX`.
-    pub open: bool = false
     pub conflicts: Vec<str> = []
     pub needs_args: Vec<str> = []
     pub required_unless: str = ""
@@ -483,7 +481,7 @@ priv fn check_value(a: ArgSpec, raw: str) -> Result<str, str> {
             }
             let n = opt_i64(raw) ?? 0
             if n < a.min || n > a.max {
-                let bounds = if a.open { "${a.min}..${a.max}" } else { "${a.min}..=${a.max}" }
+                let bounds = "${a.min}..=${a.max}"
                 return .Err(error_text("invalid value '$raw' for '$shown': $n is not in $bounds", .None, []))
             }
             let out = ""

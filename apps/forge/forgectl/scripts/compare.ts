@@ -184,6 +184,62 @@ for (const args of [["run", "show"], ["state", "get", "decision/db"], ["context"
   compare({ args: [...json, ...args] });
 }
 
+// ---- Scenarios on that run and on a shell, from crates/forge-ctl/tests. Setup goes through the
+// reference binary alone; what is compared runs through both.
+const refJson = (args: string[], env: Record<string, string> = {}) => JSON.parse(run(REF, { args: ["--json", ...args], env }).stdout || "{}");
+const runId: string = refJson(["run", "list"]).result?.[0]?.run?.id ?? "none";
+const runEnv = { FORGE_RUN_ID: runId };
+refJson(["task", "add", "--run", runId, "--title", "First", "--spec", "do it", "--acceptance", "tests pass"]);
+const taskId: string = refJson(["run", "show", runId]).result?.tasks?.[0]?.id ?? "none";
+for (const c of [
+  { args: ["run", "show", runId] },
+  { args: ["task", "list", "--run", runId] },
+  { args: ["task", "list", "--run", runId, "--ready"] },
+  { args: ["task", "show", taskId.slice(0, 8)] },
+  { args: ["task", "review", taskId] },
+  { args: ["task", "add", "--run", runId, "--title", "Second", "--after", taskId] },
+  { args: ["task", "add", "--run", runId, "--title", "Third", "--after", "zzzzzzzz"] },
+  { args: ["report", "show", taskId] },
+  { args: ["run", "brief", runId, "--set", "stale", "--if-version", "99"] },
+  { args: ["send", "--to", "controller", "status update"], env: runEnv },
+  { args: ["send", "--to", "nobody", "hello"], env: runEnv },
+  { args: ["inbox", "--run", runId] },
+  { args: ["state", "list"], env: runEnv },
+  { args: ["state", "get", "missing"], env: runEnv },
+  { args: ["state", "watch", "missing", "--timeout", "1"], env: runEnv },
+  { args: ["state", "set", "Bad Key", "1", "--if-version", "0"], env: runEnv },
+  { args: ["run", "wait", runId, "--for", "settled", "--timeout", "1"] },
+  { args: ["run", "wait", runId, "--for", "attention"] },
+  { args: ["context"], env: { ...runEnv, FORGE_TASK_ID: taskId } },
+  { args: ["task", "accept", taskId] },
+  { args: ["task", "integrate", taskId, "--abort"] },
+  { args: ["task", "start", taskId, "--provider", "nope", "--placement", "bogus"] },
+] as Case[]) {
+  compare(c);
+  compare({ ...c, args: ["--json", ...c.args] });
+}
+refJson(["session", "shell", "--project", "repo", "--name", "sh"]);
+await Bun.sleep(1500);
+for (const c of [
+  { args: ["session", "list"] },
+  { args: ["session", "list", "--kind", "shell", "--active"] },
+  { args: ["session", "show", "sh"] },
+  { args: ["session", "show", "repo/sh"] },
+  { args: ["session", "changes", "sh"] },
+  { args: ["session", "wait", "sh", "--for", "idle", "--timeout", "1"] },
+  { args: ["session", "wait", "sh", "--for", "exit", "--timeout", "1"] },
+  { args: ["session", "watch", "sh", "--timeout", "1"] },
+  { args: ["session", "send", "sh", "--text", "hello"] },
+  { args: ["session", "rename", "sh", "sh"] },
+  { args: ["session", "rename", "sh", "  "] },
+  { args: ["session", "close", "sh"] },
+  { args: ["session", "spawn", "--project", "repo", "--provider", "claude", "--read-only", "--model", "x", "--effort", "nope"] },
+  { args: ["workspace", "remove", "zzzzzzzz"] },
+] as Case[]) {
+  compare(c);
+  compare({ ...c, args: ["--json", ...c.args] });
+}
+
 // ---- MCP over stdio.
 const mcp = (bin: string, lines: string[]): Out => {
   const out = spawnSync(bin, ["mcp"], { env: baseEnv, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 60000, cwd: root });
