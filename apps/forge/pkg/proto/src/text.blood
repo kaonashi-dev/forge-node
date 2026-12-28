@@ -24,3 +24,12 @@ priv fn is_blank(s: view str) -> bool { trim_space(s).is_empty() }
 
 /// The `Cc` general category, which is what `char::is_control` tests.
 priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+priv fn trim_end_space(s: view str) -> str {
+    let end: u64 = 0
+    let it = std.text.char_indices(s)
+    while it.next() is .Some(pair) {
+        if !std.text.is_whitespace(pair.1) { end = pair.0 + utf8_len(pair.1) }
+    }
+    s[..end]
+}
