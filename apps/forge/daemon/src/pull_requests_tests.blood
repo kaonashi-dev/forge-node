@@ -1,0 +1,215 @@
+namespace daemon
+
+priv fn pinned(repository: str, number: u32) -> proto.PullRequest {
+    let minute = number % 60
+    let pad = if minute < 10 { "0" } else { "" }
+    let row = git.GhPullRequest {
+        host: "github.com"
+        repository: repository.clone()
+        number
+        title: "#$number"
+        author: "alice"
+        created_at: "2026-08-24T10:00:00Z"
+        updated_at: "2026-08-24T10:$pad$minute:00Z"
+    }
+    match map_pull_request(move row, .None, Map.new()) {
+        .Ok(p) => p
+        .Err(_) => proto.PullRequest {
+            project_id: .None
+            repository: ""
+            host: ""
+            number: 0
+            title: ""
+            body: ""
+            body_truncated: false
+            url: ""
+            author: ""
+            base_ref: ""
+            head_ref: ""
+            is_draft: false
+            review_decision: .None
+            labels: []
+            assignees: []
+            review_requests: []
+            additions: 0
+            deletions: 0
+            changed_files: 0
+            comment_count: 0
+            created_at: proto.Timestamp.unix_epoch()
+            updated_at: proto.Timestamp.unix_epoch()
+            relations: proto.PullRequestRelations { assigned: false, review_requested: false, authored: false }
+        }
+    }
+}
+
+priv fn is_fresh(cache: PrCache, fingerprint: str, now: u64) -> bool { listing_is_fresh(.Some(cache.fingerprint.clone()), cache.fetched_at, fingerprint, now) }
+
+priv fn listing(numbers: [u32]) -> proto.PullRequestState {
+    let state = proto.PullRequestState {}
+    for n in numbers { state.pull_requests.push(pinned("acme/widgets", n)) }
+    state
+}
+
+priv fn numbers_of(state: proto.PullRequestState) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in state.pull_requests { out.push(p.number) }
+    out
+}
+
+test "a missing bare CLI is reported against PATH, a configured path by that path" {
+    provide { std.sys.Host } {
+        let missing = git.Error.Io(std.sys.io(.NotFound, "gh"))
+        let bare = git.GhCli { path_entries: ["/usr/bin"] }
+        let (kind, message) = classify_host_error(bare, "github.com", missing, "refreshing github.com")
+        assert kind == .CliMissing
+        assert message == "GitHub CLI (gh) was not found on PATH"
+        let configured = git.GhCli { executable: "/opt/homebrew/bin/gh" }
+        assert classify_host_error(configured, "github.com", missing, "refreshing github.com").1 == "GitHub CLI was not found at /opt/homebrew/bin/gh"
+        let signed_out = git.Error.CommandFailed { args: [], stderr: "run gh auth login", status: 1 }
+        assert classify_host_error(bare, "github.com", signed_out, "x").0 == .NotSignedIn
+    }
+}
+
+test "the cache answers only the same question within its TTL" {
+    let cache = PrCache {}
+    cache.update("a", listing([7]), cache.generation, 1_000)
+    assert is_fresh(cache, "a", 2_000)
+    assert !is_fresh(cache, "b", 2_000)
+    assert !is_fresh(cache, "a", 1_000 + PR_CACHE_TTL_NS)
+    cache.invalidate()
+    assert !is_fresh(cache, "a", 2_000)
+    assert numbers_of(cache.snapshot()) == [7]
+}
+
+test "a pinned pull request survives a listing refresh up to the bound" {
+    let cache = PrCache {}
+    cache.pin(pinned("acme/widgets", 1))
+    cache.update("1", proto.PullRequestState {}, 0, 0)
+    assert numbers_of(cache.snapshot()) == [1]
+    cache.update("2", listing([1]), 0, 0)
+    assert numbers_of(cache.snapshot()) == [1]
+    for n in 2u32..(MAX_PINNED.to_u32() + 2) { cache.pin(pinned("acme/widgets", n)) }
+    cache.update("3", proto.PullRequestState {}, 0, 0)
+    let kept = numbers_of(cache.snapshot())
+    assert kept.len() == MAX_PINNED
+    assert !kept.contains(1)
+}
+
+test "in-flight work coalesces per pull request and kind, case-insensitively" {
+    let cache = PrCache {}
+    assert cache.begin(.Fetch, pr_key("GitHub.com", "Acme/Widgets", 7))
+    assert !cache.begin(.Fetch, pr_key("github.com", "acme/widgets", 7))
+    assert cache.begin(.Fetch, pr_key("github.com", "acme/widgets", 8))
+    assert cache.begin(.Merge, pr_key("github.com", "acme/widgets", 7))
+    assert !cache.begin(.Merge, pr_key("github.com", "acme/widgets", 7))
+    cache.end(.Fetch, pr_key("github.com", "acme/widgets", 7))
+    assert cache.begin(.Fetch, pr_key("github.com", "acme/widgets", 7))
+}
+
+test "a listing or a fetch read before a merge does not bring the merged pull request back" {
+    let cache = PrCache {}
+    cache.update("1", listing([7, 8]), cache.generation, 0)
+    let before = cache.generation
+    cache.invalidate()
+    cache.forget(pr_key("github.com", "acme/widgets", 7))
+    cache.update("1", listing([7, 8]), before, 0)
+    assert numbers_of(cache.snapshot()) == [8]
+    assert !is_fresh(cache, "1", 1)
+    assert !cache.pin_read(pinned("Acme/Widgets", 7), before)
+    cache.update("1", listing([7, 8]), cache.generation, 0)
+    assert numbers_of(cache.snapshot()) == [8, 7]
+    assert is_fresh(cache, "1", 1)
+}
+
+test "a refresh asked during another runs next unless the running one answers it" {
+    let a: Option<proto.Id> = .Some(proto.Id { hi: 1, lo: 1 })
+    let b: Option<proto.Id> = .Some(proto.Id { hi: 2, lo: 2 })
+    assert next_refresh(RefreshAsk { scope: a }, .None, RefreshAsk { scope: a }).is_none()
+    assert next_refresh(RefreshAsk { scope: a, force: true }, .None, RefreshAsk { scope: a, force: true }).is_none()
+    assert next_refresh(RefreshAsk { scope: a }, .None, RefreshAsk { scope: a, force: true }) == .Some(RefreshAsk { scope: a, force: true })
+    assert next_refresh(RefreshAsk { scope: a }, .None, RefreshAsk { scope: b }) == .Some(RefreshAsk { scope: b })
+    assert next_refresh(RefreshAsk { scope: a }, .Some(RefreshAsk { scope: b, force: true }), RefreshAsk { scope: b }) == .Some(RefreshAsk { scope: b, force: true })
+    assert next_refresh(RefreshAsk { scope: a }, .Some(RefreshAsk { scope: b, force: true }), RefreshAsk { scope: a }).is_none()
+    assert next_refresh(RefreshAsk { scope: a, force: true }, .Some(RefreshAsk { scope: a, force: true }), RefreshAsk { scope: a }) == .Some(RefreshAsk { scope: a, force: true })
+}
+
+test "only a merged read-back counts as merged" {
+    let open = git.SinglePullRequest { found: .Some((git.GhPullRequest { host: "github.com", repository: "acme/widgets", number: 7 }, .Open)) }
+    assert accepted_merge(.Ok(open)) == .Pending(MERGE_QUEUED)
+    let auto = git.SinglePullRequest { found: .Some((git.GhPullRequest { host: "github.com", repository: "acme/widgets", number: 7 }, .Open)), auto_merge: true }
+    assert accepted_merge(.Ok(auto)) == .Pending(AUTO_MERGE_ON)
+    let merged = git.SinglePullRequest { found: .Some((git.GhPullRequest { host: "github.com", repository: "acme/widgets", number: 7 }, .Merged)) }
+    assert accepted_merge(.Ok(merged)) == .Merged
+    assert accepted_merge(.Ok(git.SinglePullRequest {})) == .Pending(MERGE_UNCONFIRMED)
+    assert accepted_merge(.Err(git.Error.Timeout { timeout_ms: 60_000 })) == .Pending(MERGE_UNCONFIRMED)
+}
+
+priv fn merge_ask(method: proto.MergeMethod, subject: str, body: str, oid: str) -> MergeAsk {
+    MergeAsk { host: "github.com", repository: "acme/widgets", number: 7, method, subject: subject.clone(), body: body.clone(), head_oid: oid.clone(), delete_branch: false }
+}
+
+priv fn repeated(c: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(c) }
+    out
+}
+
+test "a merge that cannot be sent as asked is refused before the host" {
+    let sha1 = repeated("a", 40)
+    assert validate_merge(merge_ask(.Squash, "Ship (#7)", "- one", sha1)).is_ok()
+    assert validate_merge(merge_ask(.Squash, "Ship (#7)", "", repeated("B", 64))).is_ok()
+    assert validate_merge(merge_ask(.Rebase, "", "", sha1)).is_ok()
+    assert validate_merge(merge_ask(.Squash, "Ship", "", "abc123")).is_err()
+    assert validate_merge(merge_ask(.Squash, "Ship", "", repeated("g", 40))).is_err()
+    assert validate_merge(merge_ask(.Squash, "  ", "", sha1)).is_err()
+    assert validate_merge(merge_ask(.Squash, "Ship\nmore", "", sha1)).is_err()
+    assert validate_merge(merge_ask(.Squash, "Ship", "body\u{0}", sha1)).is_err()
+    assert validate_merge(merge_ask(.Squash, repeated("s", proto.MAX_MERGE_SUBJECT_BYTES + 1), "", sha1)).is_err()
+}
+
+test "only github.com and configured enterprise hosts are asked" {
+    let github = GithubSettings { enterprise_hosts: ["ghe.example.test"] }
+    let ok = single_target("GitHub.com", "acme/widgets", 7, github)
+    assert ok == .Ok(git.GhRepo { host: "github.com", owner: "acme", name: "widgets" })
+    assert single_target("ghe.example.test.", "team/svc", 1, github).is_ok()
+    assert single_target("gitlab.com", "acme/widgets", 7, github).is_err()
+    assert single_target("github.com.evil.test", "acme/widgets", 7, github).is_err()
+    assert single_target("github.com", "acme", 7, github).is_err()
+    assert single_target("github.com", "acme/widgets/extra", 7, github).is_err()
+    assert single_target("github.com", "-acme/widgets", 7, github).is_err()
+    assert single_target("github.com", "acme/wid gets", 7, github).is_err()
+    assert single_target("github.com", "acme/widgets", 0, github).is_err()
+}
+
+test "a scoped and an unscoped listing never answer for each other" {
+    let q = PrQuery { repositories: [EligibleRepository { project_id: proto.Id { hi: 1, lo: 1 }, repository: git.GhRepo { host: "github.com", owner: "acme", name: "one" } }] }
+    let github = GithubSettings {}
+    let everything = listing_fingerprint(q, github, .None)
+    let narrowed = listing_fingerprint(q, github, .Some(proto.Id { hi: 1, lo: 1 }))
+    assert everything != narrowed
+    assert narrowed != listing_fingerprint(q, github, .Some(proto.Id { hi: 2, lo: 2 }))
+    assert everything != listing_fingerprint(q, GithubSettings { include_all_repos: true }, .None)
+}
+
+test "mapping derives every viewer relation case-insensitively" {
+    let row = git.GhPullRequest {
+        host: "github.com"
+        repository: "Acme/Widgets"
+        number: 3
+        author: "ForgeUser"
+        assignees: ["FORGEUSER"]
+        review_requests: ["forgeuser"]
+        created_at: "2026-08-24T10:00:00Z"
+        updated_at: "2026-08-25T10:00:00Z"
+    }
+    let owners: Map<str, proto.Id> = Map.new()
+    owners.insert("github.com\u{0}acme/widgets", proto.Id { hi: 9, lo: 9 })
+    let .Ok(pr) = map_pull_request(move row, .Some("forgeuser"), owners) else {
+        assert false
+        return
+    }
+    assert pr.project_id == .Some(proto.Id { hi: 9, lo: 9 })
+    assert pr.relations.assigned && pr.relations.review_requested && pr.relations.authored
+    let bad = git.GhPullRequest { host: "github.com", repository: "a/b", number: 4, created_at: "yesterday", updated_at: "2026-08-25T10:00:00Z" }
+    assert map_pull_request(move bad, .None, Map.new()).is_err()
+}

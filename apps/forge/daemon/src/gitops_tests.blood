@@ -1,0 +1,105 @@
+namespace daemon
+
+// Real repositories in temporary directories; signing is off in each one's own config.
+
+priv fn git_in(repo: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    let out = git.run_git(repo, args)?
+    let _ = out.ok(args)?
+}
+
+priv fn fresh_repo(path: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    git_in(path, ["-c", "init.defaultBranch=main", "init", "-q"])?
+    git_in(path, ["config", "user.email", "test@example.com"])?
+    git_in(path, ["config", "user.name", "Forge Test"])?
+    git_in(path, ["config", "commit.gpgsign", "false"])?
+    std.sys.Fs.write(std.path.join(path, "README.md"), std.bytes.of_str("hello\n"))?
+    git_in(path, ["add", "."])?
+    git_in(path, ["commit", "-qm", "init"])?
+}
+
+test "a recorded baseline is used, an unreachable one falls back and says so" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-gitops-base")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        fresh_repo(repo)?
+        let head = git.head_commit(repo) ?? ""
+        assert resolve_base(repo, .None) == (.None, .Missing)
+        assert resolve_base(repo, .Some(head.clone())) == (.Some(head.clone()), .Recorded)
+        assert resolve_base(repo, .Some("0123456789abcdef0123456789abcdef01234567")) == (.None, .Unreachable)
+    }
+}
+
+test "a session's changes include what it committed and what it left untracked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-gitops-changes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        fresh_repo(repo)?
+        let base = git.head_commit(repo)
+        std.sys.Fs.write(std.path.join(repo, "committed.txt"), std.bytes.of_str("one\n"))?
+        git_in(repo, ["add", "committed.txt"])?
+        git_in(repo, ["commit", "-qm", "add committed.txt"])?
+        std.sys.Fs.write(std.path.join(repo, "dirty.txt"), std.bytes.of_str("two\nthree\n"))?
+        let session_id = proto.Id { hi: 3, lo: 3 }
+        let (body, _, _) = run_git_read(proto.Id { hi: 1, lo: 1 }, repo, .SessionChanges { session_id, base, sharing: 2 })
+        let .Ok(.SessionChanges(changes)) = body else {
+            assert false
+            return
+        }
+        assert changes.origin == .Recorded
+        assert changes.sharing_sessions == 2
+        assert changes.summary.commit_count == 1
+        assert changes.summary.base.is_some()
+        assert changes.summary.files.len() == 2
+    }
+}
+
+test "a commit stages everything, reports the new status and names the commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-gitops-commit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        fresh_repo(repo)?
+        std.sys.Fs.write(std.path.join(repo, "note.txt"), std.bytes.of_str("hi\n"))?
+        let ws = proto.Id { hi: 1, lo: 1 }
+        let (body, status, notice) = run_git_read(ws, repo, .Commit { message: "Add a note" })
+        assert body == .Ok(.Ack)
+        assert status.is_some()
+        if status is .Some(s) { assert !s.dirty }
+        if notice is .Some(n) { assert n.1.starts_with("Committed ") } else { assert false }
+        let (clean, _, _) = run_git_read(ws, repo, .Commit { message: "nothing" })
+        assert clean.is_err()
+    }
+}
+
+test "a draft is refused on a clean tree before the provider is judged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-gitops-draft")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        fresh_repo(repo)?
+        let clean = draft_context(repo, .Some("`cursor` cannot draft commit messages"))
+        assert clean.err() is .Some(e) && e.message.contains("clean")
+        std.sys.Fs.write(std.path.join(repo, "note.txt"), std.bytes.of_str("hi\n"))?
+        let refused = draft_context(repo, .Some("`cursor` cannot draft commit messages"))
+        assert refused.err() is .Some(e) && e.code == .InvalidRequest && e.message.contains("cannot draft")
+        assert draft_context(repo, .None).is_ok()
+    }
+}
+
+test "a pull request is never committed on the default branch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-gitops-pr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        fresh_repo(repo)?
+        std.sys.Fs.write(std.path.join(repo, "draft.txt"), std.bytes.of_str("drafted\n"))?
+        let refused = try commit_for_pull_request(repo, proto.CommitPlan { branch: .None, message: "Add the draft" })
+        assert refused.err() is .Some(e) && e.text().contains("default branch")
+        assert git.current_branch(repo)? == .Some("main")
+        commit_for_pull_request(repo, proto.CommitPlan { branch: .Some("agent/draft"), message: "Add the draft" })?
+        assert git.current_branch(repo)? == .Some("agent/draft")
+        assert !git.status(repo)?.dirty
+    }
+}

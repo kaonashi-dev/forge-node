@@ -96,7 +96,23 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .DeletePath { workspace_id, path } => core.file_request(reply, workspace_id, .DeletePath { path })
         .CopyPath { workspace_id, from, to } => core.file_request(reply, workspace_id, .CopyPath { from, to })
         .SearchFiles { workspace_id, query, kind: search, limit } => core.file_request(reply, workspace_id, .Search { query, kind: search, limit })
-        other => .Now(.Err(not_available(request_name(other))))
+        .GetChangeContext { workspace_id } => core.git_request(reply, workspace_id, .ChangeContext)
+        .GetWorkspaceDiff { workspace_id, context_lines } => core.workspace_diff(reply, workspace_id, context_lines)
+        .GetSessionChanges { session_id } => core.session_changes(reply, session_id)
+        .GetRebaseState { workspace_id } => core.git_request(reply, workspace_id, .RebaseState)
+        .ContinueRebase { workspace_id } => core.git_request(reply, workspace_id, .ContinueRebase)
+        .AbortRebase { workspace_id } => core.git_request(reply, workspace_id, .AbortRebase)
+        .MarkConflictResolved { workspace_id, paths } => core.git_request(reply, workspace_id, .MarkResolved { paths })
+        .CreateCommit { workspace_id, message } => core.git_request(reply, workspace_id, .Commit { message })
+        .DraftCommitMessage { workspace_id } => core.draft_commit_message(reply, kind, workspace_id)
+        .RefreshPullRequests { force, project_id } => core.refresh_pull_requests(reply, kind, force, project_id)
+        .FetchPullRequest { host, repository, number } => core.fetch_pull_request(reply, kind, host, repository, number)
+        .GetPullRequestMergeContext { host, repository, number } => core.get_merge_context(reply, kind, host, repository, number)
+        .MergePullRequest { host, repository, number, method, subject, body, head_oid, delete_branch } => core.merge_pull_request(reply, kind, MergeAsk { host, repository, number, method, subject, body, head_oid, delete_branch })
+        .CreatePullRequest { workspace_id, title, body, base } => core.create_pull_request(reply, kind, workspace_id, title, body, base, .None)
+        .CommitAndOpenPullRequest { workspace_id, commit, title, body, base } => core.create_pull_request(reply, kind, workspace_id, title, body, base, .Some(commit))
+        .SubmitPullRequestDraft { session_id, draft } => .Now(core.submit_pull_request_draft(session_id, draft))
+        other =>.Now(.Err(not_available(request_name(other))))
     }
 }
 
@@ -143,7 +159,7 @@ pub fn Core.snapshot(mut core: Core) -> proto.Response needs { std.sys.Fs, std.s
         project_actions: actions
         app_state
         external_agents: []
-        pull_requests: proto.PullRequestState {}
+        pull_requests: core.gitops.cache.snapshot()
         runs: []
         spec_runs: []
         usage: []
