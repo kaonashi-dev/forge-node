@@ -1,0 +1,53 @@
+namespace editor
+
+/// What a span of source is, for colouring. The order is the wire's `WireScope` order.
+@derive(Copy, Eq, Show)
+pub enum Scope { Comment, Keyword, ControlKeyword, String, Number, Type, Function, Property, Constant, Plain }
+
+/// One coloured run of a line, as byte offsets into that line.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub scope: Scope
+}
+
+/// The lexer a document is coloured with. `Http` is `.http` / `.rest` request files; `None` is an
+/// extension this build does not know.
+@derive(Copy, Eq, Show)
+pub enum Grammar { Rust, Blood, CLike, Prisma, Sql, Hcl, Python, Json, Keyed, Shell, Markdown, Html, Css, Nix, Dockerfile, Http, None }
+
+/// The grammar for a path's extension. Extension only: sniffing content would have to be undone
+/// the moment a person types.
+pub fn Grammar.for_path(path: str) -> Grammar {
+    let slash = (try path.rfind("/")).ok()
+    let name = match slash { .Some(at) => path[at + 1..path.len()].clone(), .None => path.clone() }
+    let lower = std.text.ascii_lower_str(name)
+    // Dotenv files are leading-dot basenames, which the extension rule would read as no extension.
+    if lower == ".env" || lower.starts_with(".env.") { return .Keyed }
+    if lower == "makefile" || lower == "gnumakefile" { return .Shell }
+    // `Dockerfile.ci` carries a stage after the dot, not an extension.
+    if lower == "dockerfile" || lower.starts_with("dockerfile.") || lower == "containerfile" { return .Dockerfile }
+    let .Some(dot) = (try lower.rfind(".")).ok() else { return .None }
+    if dot == 0 { return .None }
+    match lower[dot + 1..lower.len()] {
+        "rs" => .Rust
+        "blood" => .Blood
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "java" | "kt" | "kts" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "swift" | "scala" | "php" | "dart" => .CLike
+        "prisma" => .Prisma
+        "sql" | "psql" | "pgsql" | "mysql" => .Sql
+        "tf" | "tfvars" | "hcl" => .Hcl
+        "py" | "pyi" => .Python
+        "json" => .Json
+        // Helm chart templates (`.tpl`) are keyed YAML with `{{ }}` actions.
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env" | "tpl" => .Keyed
+        "sh" | "bash" | "zsh" | "fish" | "mk" | "make" => .Shell
+        "md" | "markdown" | "mdx" => .Markdown
+        "html" | "htm" | "xhtml" | "xml" | "svg" => .Html
+        "css" => .Css
+        "nix" => .Nix
+        "dockerfile" | "containerfile" => .Dockerfile
+        "http" | "rest" => .Http
+        _ => .None
+    }
+}

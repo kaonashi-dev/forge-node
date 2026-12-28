@@ -577,6 +577,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor-conformance"
+version = "0.3.0"
+dependencies = [
+ "editor-control",
+ "portable-pty",
+ "tempfile",
+]
+
+[[package]]
 name = "editor-control"
 version = "0.3.0"
 dependencies = [

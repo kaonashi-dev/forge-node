@@ -1,3 +1,5 @@
+#![cfg(feature = "binary")]
+
 //! End-to-end proof that `--headless` is an editor with no terminal.
 //!
 //! No PTY is opened anywhere in this file: the process is spawned with its
@@ -164,7 +166,7 @@ fn start_with(text: &str, display_path: &str, stdout: Stdio) -> (Host, Option<Ch
         }
     });
 
-    let child = Command::new(env!("CARGO_BIN_EXE_forge-editor"))
+    let child = Command::new(editor_conformance::editor_binary())
         .arg("--control")
         .arg(&socket)
         .arg("--headless")

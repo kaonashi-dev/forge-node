@@ -23,6 +23,7 @@ members = [
     "crates/editor-core",
     "crates/editor-control",
     "crates/editor-cli",
+    "crates/editor-conformance",
     "crates/client",
     "crates/daemon",
     "crates/forge-ctl",

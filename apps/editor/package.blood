@@ -1,0 +1,10 @@
+Package {
+    name: "forge_editor"
+    toolchain: "0.0.23"
+    entry: "editor.main"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "msgpack", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

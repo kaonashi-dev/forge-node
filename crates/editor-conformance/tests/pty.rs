@@ -1,3 +1,5 @@
+#![cfg(feature = "binary")]
+
 //! End-to-end proof: the binary really runs in a PTY.
 //!
 //! Unit tests cannot see the terminal handshake. These open a real PTY, run
@@ -93,7 +95,7 @@ fn opens_edits_saves_resizes_and_quits_under_a_real_pty() {
             pixel_height: 0,
         })
         .expect("open pty");
-    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forge-editor"));
+    let mut command = CommandBuilder::new(editor_conformance::editor_binary());
     command.arg(&path);
     command.env("TERM", "xterm-256color");
     let child = pair.slave.spawn_command(command).expect("spawn editor");
@@ -177,7 +179,7 @@ impl Harness {
                 pixel_height: 0,
             })
             .expect("open pty");
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forge-editor"));
+        let mut command = CommandBuilder::new(editor_conformance::editor_binary());
         for arg in args {
             command.arg(arg);
         }
@@ -601,7 +603,7 @@ mod integrated {
                     pixel_height: 0,
                 })
                 .expect("open pty");
-            let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forge-editor"));
+            let mut command = CommandBuilder::new(editor_conformance::editor_binary());
             command.arg("--control");
             command.arg(&socket);
             command.arg(display_path);
