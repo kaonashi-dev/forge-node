@@ -1,0 +1,85 @@
+namespace daemon
+
+test "sessions created in one millisecond keep distinct control socket paths that fit sun_path" {
+    let env = EnvPaths { tmpdir: .Some("/var/folders/xy/T"), xdg_runtime_dir: .Some("/run/user/501"), uid: 501 }
+    let first = proto.Id.parse("01990aab-1234-7000-8000-000000000001")
+    let second = proto.Id.parse("01990aab-1234-7000-8000-000000000002")
+    let a = editor_socket_path(env, first)
+    let b = editor_socket_path(env, second)
+    assert a != b
+    assert a.ends_with("editor-01990aab123470008000000000000001.sock")
+    assert a.len() < proto.MAX_SOCKET_PATH_LEN
+    let long = EnvPaths { tmpdir: .Some("/tmp/${"x".repeat(60)}"), xdg_runtime_dir: .Some("/tmp/${"x".repeat(60)}"), uid: 7 }
+    assert editor_socket_path(long, first) == "/tmp/forge-7/editor-01990aab123470008000000000000001.sock"
+}
+
+test "the editor program is the configured one, else on PATH, else beside the daemon" {
+    provide { std.sys.Host, Posix } {
+        let dir = std.r#test.TempDir.with_prefix("forge-editor-bin")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = std.path.join(dir.path(), "bin")
+        let beside = std.path.join(dir.path(), "beside")
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(beside)?
+        let on_path = std.path.join(bin, "forge-editor")
+        std.sys.write_text(on_path, "#!/bin/sh\n")?
+        assert chmod_path(on_path, 493)
+        let sibling = std.path.join(beside, "forge-editor")
+        std.sys.write_text(sibling, "#!/bin/sh\n")?
+        assert chmod_path(sibling, 493)
+        assert resolve_editor_program(EditorProgram { configured: "", path: bin.clone(), exe_dir: .Some(beside.clone()) }) == .Some(on_path)
+        assert resolve_editor_program(EditorProgram { configured: "", path: "/nowhere", exe_dir: .Some(beside.clone()) }) == .Some(sibling)
+        assert resolve_editor_program(EditorProgram { configured: "missing-editor", path: bin.clone(), exe_dir: .Some(beside.clone()) }).is_none()
+        let plain = std.path.join(bin, "not-runnable")
+        std.sys.write_text(plain, "x")?
+        assert resolve_editor_program(EditorProgram { configured: plain, path: "", exe_dir: .None }).is_none()
+    }
+}
+
+test "a save over a file somebody else changed writes nothing and teaches the next save" {
+    provide { std.sys.Host, files.RenameSys, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("forge-editor-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "a.rs"), "before\n")?
+        let opened = files.read_file(root, "a.rs")?
+        std.sys.write_text(std.path.join(root, "a.rs"), "an agent wrote this\n")?
+        let stale = save_editor_buffer(root, "a.rs", "mine\n", opened.revision)
+        let .Stale { revision, disk } = stale else { assert false; return }
+        assert disk == "an agent wrote this\n"
+        assert std.sys.Fs.read_text(std.path.join(root, "a.rs"))? == "an agent wrote this\n"
+        let written = save_editor_buffer(root, "a.rs", "mine\n", revision)
+        assert written == SaveOutcome.Written { revision: files.revision_of(std.bytes.of_str("mine\n")) }
+        assert std.sys.Fs.read_text(std.path.join(root, "a.rs"))? == "mine\n"
+    }
+}
+
+test "moving a directory carries the editors inside it and leaves the others" {
+    provide { std.sys.Host, files.RenameSys, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("forge-editor-move")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        std.sys.write_text(std.path.join(root, "src/a.rs"), "a\n")?
+        std.sys.write_text(std.path.join(root, "other.rs"), "o\n")?
+        let a = proto.Id.parse("01990aab-1234-7000-8000-00000000000a")
+        let o = proto.Id.parse("01990aab-1234-7000-8000-00000000000b")
+        let moved = rename_with_editors(root, "src", "moved", [(a, "src/a.rs"), (o, "other.rs")])
+        assert moved == .Ok([(a, "moved/a.rs")])
+        assert !(std.sys.Fs.exists(std.path.join(root, "src")) ?? true)
+        assert rename_with_editors(root, "other.rs", "moved/a.rs", [(o, "other.rs")]).is_err()
+    }
+}
+
+test "a deleted buffer reads as gone and a binary one as unusable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-editor-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert read_editor_disk(root, "missing.rs") == DiskRead.Gone
+        std.sys.Fs.write(std.path.join(root, "blob.bin"), [111u8, 107, 0, 110])?
+        assert read_editor_disk(root, "blob.bin") is .Unusable(_)
+        std.sys.write_text(std.path.join(root, "a.rs"), "text\n")?
+        assert read_editor_disk(root, "a.rs") is .Text { text: "text\n", .. }
+    }
+}

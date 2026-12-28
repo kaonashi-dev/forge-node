@@ -2,7 +2,8 @@
 
 The Blood port of `crates/daemon`. Same socket, wire, `config.toml`, database and locks; the
 syntax features (go to definition, the code graph, review diagrams, `SearchKind::Definition`)
-are refused for good (`syntax_refused` in `dispatch.blood`). Build with
+are refused for good (`syntax_refused` in `dispatch.blood`; an editor's `FindDefinition` gets an
+empty `Definitions` whose note says so). Build with
 `blood build daemon.main -o forge-daemon`; check it against the Rust suite with
 `scripts/dev daemon conformance --bin <path> --no-syntax --test <file>`.
 

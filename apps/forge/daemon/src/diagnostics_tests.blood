@@ -1,0 +1,39 @@
+namespace daemon
+
+test "a compiler's short output becomes marks for the buffer's file only" {
+    let output = "src/main.rs:12:9: error: cannot find value `x` in this scope\nsrc/main.rs:20:1: warning: unused import: `std::io`\nother.rs:3:1: error: not this file\n"
+    let found = parse_diagnostics(output, "src/main.rs")
+    assert found.len() == 2
+    assert found[0].line == 12
+    assert found[0].severity == editor_wire.WireSeverity.Error
+    assert found[0].message.contains("cannot find value")
+    assert found[1].severity == editor_wire.WireSeverity.Warning
+}
+
+test "a path is matched on its tail and at a boundary" {
+    for row in ["src/lib.rs:1:1: error: boom", "/home/dev/repo/src/lib.rs:1:1: error: boom", "  src/lib.rs:1:1: error: boom"] {
+        assert parse_diagnostics(row, "src/lib.rs").len() == 1
+    }
+    assert parse_diagnostics("xsrc/lib.rs:1:1: error: boom", "src/lib.rs").is_empty()
+}
+
+test "prose is not a diagnostic" {
+    let output = "    Checking forge v0.1.0\nwarning: 1 warning emitted\nsrc/main.rs: something without a line\nsrc/main.rs:notanumber:1: error: nope\n"
+    assert parse_diagnostics(output, "src/main.rs").is_empty()
+}
+
+test "the list is capped and deduplicated" {
+    assert parse_diagnostics("a.rs:1:1: error: same\na.rs:1:1: error: same\na.rs:1:1: error: same\n", "a.rs").len() == 1
+    let many = ""
+    for n in 0..MAX_DIAGNOSTICS * 2 { many.push("a.rs:${n + 1}:1: error: e$n\n") }
+    assert parse_diagnostics(many, "a.rs").len() == MAX_DIAGNOSTICS
+}
+
+test "no command is not the same as no findings" {
+    provide { std.sys.Host } {
+        assert run_diagnostics("/", [], "a.rs").is_none()
+        assert run_diagnostics("/", [""], "a.rs").is_none()
+        let found = run_diagnostics("/", ["/bin/sh", "-c", "echo 'a.rs:3:1: error: first' >&2"], "a.rs")
+        assert found == .Some([editor_wire.WireDiagnostic { line: 3, severity: .Error, message: "first" }])
+    }
+}

@@ -1,0 +1,76 @@
+/// The editor's on-demand checker: `[editor] diagnostics_command` run in the checkout, its
+/// `path:line:column: level: message` lines read for the buffer's file.
+namespace daemon
+
+pub const DIAGNOSTICS_TIMEOUT_MS: u64 = 120_000
+pub const MAX_DIAGNOSTICS: u64 = 500
+pub const MAX_DIAGNOSTICS_OUTPUT: u64 = 4 * 1024 * 1024
+
+/// `None` when no checker is configured or it could not run: not the same as a clean file.
+pub fn run_diagnostics(root: str, command: [str], relative: str) -> Option<Vec<editor_wire.WireDiagnostic>> needs { std.sys.Process, std.sys.Env } {
+    if command.is_empty() || command[0].is_empty() { return .None }
+    let args: Vec<str> = []
+    for i in 1..command.len() { args.push(command[i].clone()) }
+    let spec = proc.Spec {
+        program: command[0].clone(), args, cwd: root.clone(), env: proc.overlay([("LC_ALL", "C")])
+        timeout_ms: DIAGNOSTICS_TIMEOUT_MS, stdout_cap: MAX_DIAGNOSTICS_OUTPUT, stderr_cap: MAX_DIAGNOSTICS_OUTPUT, overflow: .Drain
+    }
+    let out = (try proc.run(spec)).ok() ?? return .None
+    if out.timed_out { return .None }
+    let body = out.stdout_text()
+    let room = MAX_DIAGNOSTICS_OUTPUT - std.num.min(body.len(), MAX_DIAGNOSTICS_OUTPUT)
+    let err = out.stderr_text()
+    if room > 0 {
+        let take = err.floor_char_boundary(std.num.min(err.len(), room))
+        let kept: view str = err[..take]
+        body.push(kept)
+    }
+    .Some(parse_diagnostics(body, relative))
+}
+
+/// The lines about `relative`, by line, capped and without repeats.
+pub fn parse_diagnostics(output: str, relative: str) -> Vec<editor_wire.WireDiagnostic> {
+    let found: Vec<editor_wire.WireDiagnostic> = []
+    for row in output.lines() {
+        if found.len() == MAX_DIAGNOSTICS { break }
+        if parse_diagnostic(row, relative) is .Some(d) { found.push(d) }
+    }
+    found.sort_by { a, b => a.line.cmp(b.line) }
+    let out: Vec<editor_wire.WireDiagnostic> = []
+    for d in found {
+        let repeat = match out.get_view(out.len().saturating_sub(1)) { .Some(last) => !out.is_empty() && last.line == d.line && last.message == d.message, .None => false }
+        if !repeat { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn parse_diagnostic(row: str, relative: str) -> Option<editor_wire.WireDiagnostic> {
+    let line = row.trim()
+    let at = line.find("$relative:") ?? return .None
+    let before: view str = line[..at]
+    if !before.is_empty() && !before.ends_with("/") && !before.ends_with(" ") { return .None }
+    let rest: view str = line[at + relative.len() + 1..]
+    let parts = std.text.splitn(rest.to_owned(), ":", 3)
+    if parts.len() < 3 { return .None }
+    let number = std.num.parse_u64(parts[0].trim()) ?? return .None
+    let _ = std.num.parse_u64(parts[1].trim()) ?? return .None
+    let tail = parts[2].trim()
+    let (level, message): (str, str) = match (try tail.find(":")) {
+        .Ok(i) => {
+            let head = tail[..i].trim()
+            let body = tail[i + 1..].trim()
+            (head, body)
+        }
+        .Err(_) => ("warning", tail.clone())
+    }
+    if message.is_empty() || number > std.u32.MAX.to_u64() { return .None }
+    .Some(editor_wire.WireDiagnostic { line: number.to_u32(), severity: diagnostic_severity(level), message })
+}
+
+priv fn diagnostic_severity(level: str) -> editor_wire.WireSeverity {
+    match std.text.ascii_lower_str(level) {
+        "error" | "fatal" | "fatal error" => .Error
+        "note" | "help" | "info" => .Info
+        _ => .Warning
+    }
+}

@@ -1,0 +1,1213 @@
+/// Integrated editor sessions. The daemon binds a private control socket before it spawns
+/// `forge-editor`, the editor connects and handshakes, and the buffer travels over that socket:
+/// the editor never opens the checkout. The socket is one more non-blocking fd on the reactor;
+/// what blocks (reading the buffer, a save, `git diff`) runs as a job, and an editor's frames wait
+/// in its reader while a save it asked for is in flight, so they are handled in the order sent.
+namespace daemon
+
+pub const EDITOR_TOKEN_BASE: u64 = 1_073_741_824
+/// Process start is outside the daemon's control: a freshly written executable is scanned on its
+/// first launch, which has been measured taking tens of seconds on a loaded machine.
+pub const EDITOR_CONNECT_NS: u64 = 30_000_000_000
+pub const EDITOR_HANDSHAKE_NS: u64 = 5_000_000_000
+/// A burst of typing becomes at most four `SessionUpdated`s a second; the last state always lands.
+pub const EDITOR_STATE_COOLDOWN_NS: u64 = 250_000_000
+/// Commands waiting for one editor before a request is answered busy, never dropped.
+pub const EDITOR_COMMAND_QUEUE: u64 = 8
+pub const MAX_GIT_MARKS: u64 = 65_536
+/// The handshake uses 1 and the editor's own requests start at 1000, so an id names its side.
+pub const FIRST_EDITOR_REQUEST: u64 = 1_000_000
+priv const EDITOR_READ_CHUNK: u64 = 65_536
+priv const DEFINITIONS_UNAVAILABLE: str = "go to definition is not available in this build: it has no syntax support"
+
+@derive(Copy, Eq, Show)
+pub enum EditorPhase {
+    Connecting
+    /// Waiting for `Hello`.
+    Greeting
+    /// `Open` sent, waiting for `Opened`.
+    Opening
+    Open
+}
+
+@derive(Eq, Show)
+pub struct EditorConflict {
+    pub path: str
+    pub disk: str
+    pub mine: str
+}
+
+/// A `DiskChanged` the editor has not answered yet.
+@derive(Eq, Show)
+pub struct DiskSnapshot {
+    pub request_id: u64
+    pub path: str
+    pub text: Option<str>
+    pub revision: Option<str>
+}
+
+/// What the buffer is opened with, held until the handshake sends it.
+@derive(Eq, Show)
+pub struct Opening {
+    pub path: str
+    pub text: str
+    pub revision: str
+    pub line: Option<u32>
+    pub autosave: bool
+}
+
+/// A caret move to send once a new editor is open, and the focus the GUI is asked for.
+@derive(Eq, Show)
+pub struct EditorReveal {
+    pub line: u32
+    pub column: u32
+    pub from: Option<editor_wire.WireLocation>
+}
+
+pub struct Editor {
+    pub session_id: proto.Id
+    pub workspace_id: proto.Id
+    pub slot: u64
+    pub socket_path: str
+    pub listener: i32
+    /// The control connection's fd and outbox; `fd` is -1 until the editor connects.
+    pub link: Client
+    pub rx: editor_wire.ControlFrameReader = editor_wire.ControlFrameReader.new()
+    pub phase: EditorPhase = .Connecting
+    pub deadline: Option<u64> = .None
+    pub opening: Option<Opening> = .None
+    pub read_only: bool
+    /// The revision the next save must present: the last one read, written or refused against.
+    pub revision: str = ""
+    pub conflict: Option<EditorConflict> = .None
+    pub pending_state: Option<editor_wire.EditorStateWire> = .None
+    pub last_broadcast: Option<u64> = .None
+    pub flush_at: Option<u64> = .None
+    /// Commands accepted before the buffer opened, sent once it has.
+    pub backlog: Vec<editor_wire.DaemonMessage> = []
+    pub reload: Option<(u64, Option<str>)> = .None
+    pub disk: Option<DiskSnapshot> = .None
+    pub disk_owed: bool = false
+    pub disk_reading: bool = false
+    /// A save is in flight; later frames stay in `rx` until it answers.
+    pub busy: bool = false
+    pub reveal: Option<EditorReveal> = .None
+}
+
+/// How `forge-editor` is found, captured on the reactor for a worker to resolve.
+@derive(Eq, Show)
+pub struct EditorProgram {
+    pub configured: str
+    pub path: str
+    pub exe_dir: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct EditorBuffer {
+    pub file: files.FileContents
+    pub program: str
+}
+
+@derive(Eq, Show)
+pub enum SaveOutcome {
+    Written { revision: str }
+    /// Nothing was written: the disk moved. The next save presents `revision` and overwrites.
+    Stale { revision: str, disk: str }
+    Failed(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorReadFor {
+    Reload { reply: Reply }
+    Disk
+}
+
+@derive(Eq, Show)
+pub enum DiskRead {
+    Text { text: str, revision: str }
+    Gone
+    /// Binary, too large or unreadable: nothing the editor could hold.
+    Unusable(proto.ProtocolError)
+}
+
+/// A path mutation or an editor save, run one at a time so a save and a move never interleave.
+pub enum LaneOp {
+    Save { session_id: proto.Id, request_id: u64, text: str }
+    Rename { reply: Reply, workspace_id: proto.Id, from: str, to: str }
+    Delete { reply: Reply, workspace_id: proto.Id, path: str }
+}
+
+pub fn editor_token(slot: u64, conn: bool) -> std.sys.Token {
+    std.sys.Token { raw: EDITOR_TOKEN_BASE + slot * 2 + if conn { 1 } else { 0 } }
+}
+
+/// `editor-<session id in hex>.sock` in the runtime directory, or under `/tmp/forge-$UID` when that
+/// would not fit `sun_path`: two sessions created in one millisecond keep distinct paths.
+pub fn editor_socket_path(env: EnvPaths, session_id: proto.Id) -> str {
+    let name = "editor-${session_id.text().replace("-", "")}.sock"
+    let runtime: Option<str> = match std.os.target() {
+        .Linux => env.xdg_runtime_dir.clone()
+        .MacOs => env.tmpdir.clone()
+        _ => .None
+    }
+    if runtime is .Some(dir) {
+        let path = std.path.join(std.path.join(dir, "forge"), name)
+        if path.len() < proto.MAX_SOCKET_PATH_LEN { return path }
+    }
+    std.path.join("/tmp/forge-${env.uid}", name)
+}
+
+pub fn Core.next_editor_request(mut core: Core) -> u64 {
+    let id = core.editor_requests
+    core.editor_requests += 1
+    id
+}
+
+// ---- Creation
+
+pub fn Core.create_editor(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .CreateEditorSession { workspace_id, path, line, read_only, autosave } = move request else { return .Now(.Err(proto.ProtocolError.internal("not an editor request"))) }
+    match core.open_editor(.Some(reply), workspace_id, path, line, read_only, autosave, .None) {
+        .Ok(_) => .Later
+        .Err(e) => .Now(.Err(e))
+    }
+}
+
+/// Queues the read of the buffer; the session exists only once the read and the program check
+/// have both succeeded, so a refusal leaves no row and no socket.
+pub fn Core.open_editor(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, path: str, line: Option<u32>, read_only: bool, autosave: bool, reveal: Option<EditorReveal>) -> Result<(), proto.ProtocolError> needs { pty.PtySys, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    if core.removing.contains(workspace_id) {
+        return .Err(proto.ProtocolError.conflict("the workspace is being removed; no session can start in it"))
+    }
+    let root = w.path.clone()
+    let vars = match core.env { .Some(env) => env.vars.clone(), .None => [] }
+    let program = EditorProgram { configured: core.config.str_at("editor.executable").trim(), path: env_value(vars, "PATH") ?? "", exe_dir: core.exe_dir.clone() }
+    if !core.jobs.submit(Job.EditorOpen { reply, workspace_id, root, path: path.clone(), line, read_only, autosave, program, reveal: reveal.clone() }) {
+        return .Err(proto.ProtocolError.internal("the daemon is shutting down"))
+    }
+    .Ok(())
+}
+
+/// Worker side: the buffer through the checkout's own read, and the program that will hold it.
+pub fn read_editor_buffer(root: str, relative: str, program: EditorProgram) -> Result<EditorBuffer, proto.ProtocolError> needs { std.sys.Fs } {
+    if is_dir(std.path.join(root, relative)) { return .Err(proto.ProtocolError.invalid_request("$relative is a directory")) }
+    let file = files.read_file(root, relative) catch { e => return .Err(fs_err(e)) }
+    if file.binary { return .Err(proto.ProtocolError.invalid_request("$relative is binary; the terminal editor opens text only")) }
+    if file.too_large { return .Err(proto.ProtocolError.invalid_request("$relative is larger than the editor's ${editor_wire.MAX_DOCUMENT_BYTES}-byte budget")) }
+    let .Some(found) = resolve_editor_program(program) else {
+        return .Err(proto.ProtocolError.new(.SpawnError, "forge-editor is not runnable (configured: \"${program.configured}\"); build it with `scripts/dev editor build` or point `[editor] executable` at it"))
+    }
+    .Ok(EditorBuffer { file, program: found })
+}
+
+/// `[editor] executable`, else the name on the login-shell `PATH`, else the binary beside this
+/// daemon. A configured miss never falls through to the sibling: the user named a binary.
+pub fn resolve_editor_program(p: EditorProgram) -> Option<str> needs { std.sys.Fs } {
+    let requested = if p.configured.is_empty() { "forge-editor" } else { p.configured.clone() }
+    if requested.contains("/") {
+        if is_executable_file(requested) { return .Some(std.sys.Fs.resolve(requested) ?? requested.clone()) }
+    } else {
+        for dir in p.path.split(":") {
+            if dir.is_empty() { continue }
+            let candidate = std.path.join(dir, requested)
+            if is_executable_file(candidate) { return .Some(candidate) }
+        }
+    }
+    if !p.configured.is_empty() { return .None }
+    let .Some(dir) = p.exe_dir else { return .None }
+    let sibling = std.path.join(dir, "forge-editor")
+    if is_executable_file(sibling) { .Some(sibling) } else { .None }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(resolved) ?? return false
+    st.kind is .File && (st.mode & 73) != 0
+}
+
+/// The buffer is read: bind the control socket, write the row and spawn the editor.
+pub fn Core.on_editor_opened(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, move opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, move reveal: Option<EditorReveal>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let buffer = match move opened {
+        .Ok(b) => b
+        .Err(e) => {
+            core.answer_editor(reply, e)
+            return
+        }
+    }
+    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else {
+        core.answer_editor(reply, proto.ProtocolError.not_found("workspace"))
+        return
+    }
+    if core.removing.contains(workspace_id) || core.env.is_none() {
+        core.answer_editor(reply, proto.ProtocolError.conflict("the workspace is being removed; no session can start in it"))
+        return
+    }
+    let session_id = new_id()
+    let socket_path = editor_socket_path(EnvPaths.read(), session_id)
+    let listener = match bind_socket(socket_path) {
+        .Ok(fd) => fd
+        .Err(why) => {
+            core.answer_editor(reply, proto.ProtocolError.new(.IoError, "could not bind the editor control socket: $why"))
+            return
+        }
+    }
+    let file = buffer.file
+    let spec = core.shell_spec(session_id, ws.path, .None)
+    let args: Vec<str> = ["--control", socket_path.clone()]
+    if core.config.editor_surface is .Dom { args.push("--headless") }
+    if read_only { args.push("--read-only") }
+    if line is .Some(n) { args.push("+$n") }
+    args.push("--")
+    args.push(file.path.clone())
+    spec.program = buffer.program.clone()
+    spec.args = args
+    upsert_var(mut spec.env, "FORGE_EDITOR_CONTROL", socket_path)
+    let now = proto.Timestamp.now()
+    let session = proto.Session {
+        id: session_id
+        workspace_id
+        kind: .Editor
+        role: .Generic
+        parent_session_id: .None
+        root_session_id: session_id
+        terminal_id: .None
+        editor: .Some(proto.EditorState { path: file.path.clone(), read_only })
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: proto.SessionTitle {}
+        state: .Starting
+        created_at: now.clone()
+        launch_command: .None
+        last_activity_at: now
+        ended_at: .None
+        base_commit: .None
+    }
+    if (try core.db.upsert_session(session)) is .Err(e) {
+        close_fd(listener)
+        std.os.unlink_quiet(socket_path)
+        core.answer_editor(reply, db_err(e))
+        return
+    }
+    let slot = core.next_editor_slot
+    core.next_editor_slot += 1
+    core.editor_slots.insert(slot, session_id)
+    core.editors.insert(session_id, Editor {
+        session_id
+        workspace_id
+        slot
+        socket_path
+        listener
+        link: Client { id: slot, fd: -1 }
+        opening: .Some(Opening { path: file.path.clone(), text: file.text.clone(), revision: file.revision.clone(), line, autosave })
+        read_only
+        revision: file.revision.clone()
+        reveal
+    })
+    core.sessions.insert(session_id, session.clone())
+    core.broadcast(proto.DaemonEvent.SessionCreated(session))
+    core.launches.insert(session_id, Launch { fresh: .None })
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply, session_id, spec, size, base_commit_of: .None }) {
+        core.end_editor(session_id, .Some("the daemon is shutting down"))
+    }
+}
+
+priv fn Core.answer_editor(mut core: Core, reply: Option<Reply>, e: proto.ProtocolError) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    match reply {
+        .Some(r) => core.respond(r, .Err(e.clone()), true)
+        .None => core.log.warn("could not open an editor: ${e.text()}")
+    }
+}
+
+/// The editor's PTY is up (or failed to start). The session stays `Starting` until the control
+/// handshake opens the buffer; only now is the socket watched, so the handshake cannot overtake
+/// the terminal it reports on.
+pub fn Core.on_editor_spawned(mut core: Core, reply: Option<Reply>, session_id: proto.Id, move installed: Result<proto.Id, str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move installed {
+        .Ok(terminal_id) => {
+            let _ = core.sessions.modify(session_id) { s => s.terminal_id = .Some(terminal_id) }
+            if core.sessions.get_cloned(session_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+            let listen: Option<(u64, i32)> = match core.editors.get_view(session_id) { .Some(e) => .Some((e.slot, e.listener)), .None => .None }
+            if listen is .Some((slot, fd)) {
+                let watched = try std.sys.Poll.register(mut core.poll, fd, editor_token(slot, false), std.sys.Interest.of(.Readable))
+                let deadline = std.sys.Clock.now() + EDITOR_CONNECT_NS
+                let _ = core.editors.modify(session_id) { e => e.deadline = .Some(deadline) }
+                core.timers.push(Timer { at: deadline, kind: .EditorDue { session_id } })
+                if watched is .Err(_) { core.end_editor(session_id, .Some("could not watch the editor control socket")) }
+            }
+            if reply is .Some(r) { core.respond(r, .Ok(.SessionCreated { session_id, terminal_id }), true) }
+            let focus: Option<(proto.Id, str)> = match core.editors.get_view(session_id) {
+                .Some(e) => if e.reveal.is_some() { .Some((e.workspace_id, match e.opening { .Some(o) => o.path.clone(), .None => "" })) } else { .None }
+                .None => .None
+            }
+            if focus is .Some((workspace_id, path)) { core.broadcast(proto.DaemonEvent.EditorFocusRequested { session_id, workspace_id, path }) }
+        }
+        .Err(reason) => {
+            core.end_editor(session_id, .None)
+            if core.set_session_state(session_id, .Failed { reason: reason.clone() }, .None) is .Some(s) {
+                core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+            }
+            if reply is .Some(r) { core.respond(r, .Err(proto.ProtocolError.new(.SpawnError, reason)), true) }
+        }
+    }
+}
+
+/// Forgets an editor: its sockets close and the socket file goes, on every path. Before the buffer
+/// opened, `failed` says why the session failed and its process group is killed.
+pub fn Core.end_editor(mut core: Core, session_id: proto.Id, failed: Option<str>) needs { std.sys.Host, std.os.Libc, Posix } {
+    let .Some(e) = core.editors.remove(session_id) else { return }
+    let _ = core.editor_slots.remove(e.slot)
+    if e.listener >= 0 {
+        std.sys.Poll.deregister(mut core.poll, e.listener) ?? ()
+        close_fd(e.listener)
+    }
+    if e.link.fd >= 0 {
+        std.sys.Poll.deregister(mut core.poll, e.link.fd) ?? ()
+        close_fd(e.link.fd)
+    }
+    std.os.unlink_quiet(e.socket_path)
+    if e.phase != .Open && failed is .Some(reason) {
+        core.log.warn("editor session failed before its buffer opened: $reason")
+        if core.set_session_state(session_id, .Failed { reason: reason.clone() }, .None) is .Some(s) {
+            core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+        }
+        let _ = core.kill_session(session_id)
+    }
+    if e.conflict.is_some() { core.publish_editor_conflict(session_id, false) }
+}
+
+/// Every editor's sockets and socket files, at shutdown.
+pub fn Core.close_editors(mut core: Core) needs { std.sys.Net, std.os.Libc } {
+    for e in move std.mem.take(mut core.editors).into_entries() {
+        let editor = e.1
+        if editor.listener >= 0 { close_fd(editor.listener) }
+        if editor.link.fd >= 0 { close_fd(editor.link.fd) }
+        std.os.unlink_quiet(editor.socket_path)
+    }
+}
+
+// ---- The control connection
+
+pub fn Core.on_editor_event(mut core: Core, token: u64, readable: bool, writable: bool, hangup: bool) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Some(session_id) = core.editor_slots.get_cloned(token / 2) else { return }
+    if token % 2 == 0 {
+        core.accept_editor(session_id)
+        return
+    }
+    if writable {
+        let alive = true
+        let _ = core.editors.modify(session_id) { e => alive = e.link.flush() }
+        if !alive {
+            core.end_editor(session_id, .Some("the editor's control socket closed"))
+            return
+        }
+    }
+    if readable || hangup { core.read_editor(session_id) }
+    core.arm_editor(session_id)
+}
+
+priv fn Core.accept_editor(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc, Posix } {
+    let .Some(e) = core.editors.get_view(session_id) else { return }
+    let listener = e.listener
+    let slot = e.slot
+    let l = std.os.from_raw(listener)
+    let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move l)
+    let .Some(conn) = move next else { return }
+    let fd = std.os.into_raw(move conn)
+    std.sys.Poll.deregister(mut core.poll, listener) ?? ()
+    close_fd(listener)
+    let deadline = std.sys.Clock.now() + EDITOR_HANDSHAKE_NS
+    let _ = core.editors.modify(session_id) { e =>
+        e.listener = -1
+        e.link.fd = fd
+        e.phase = .Greeting
+        e.deadline = .Some(deadline)
+    }
+    core.timers.push(Timer { at: deadline, kind: .EditorDue { session_id } })
+    if (try std.sys.Poll.register(mut core.poll, fd, editor_token(slot, true), std.sys.Interest.of(.Readable))) is .Err(_) {
+        core.end_editor(session_id, .Some("could not watch the editor control connection"))
+    }
+}
+
+/// Watches the connection for what it needs: reads unless a save is in flight, writes while
+/// bytes wait.
+pub fn Core.arm_editor(mut core: Core, session_id: proto.Id) needs { std.sys.Poll } {
+    let .Some(e) = core.editors.get_view(session_id) else { return }
+    if e.link.fd < 0 { return }
+    let fd = e.link.fd
+    let token = editor_token(e.slot, true)
+    let interest = if e.busy { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+    if e.link.sent < e.link.out.len() { interest = interest.with(.Writable) }
+    if interest.is_empty() {
+        std.sys.Poll.deregister(mut core.poll, fd) ?? ()
+        return
+    }
+    let modified = try { std.sys.Poll.modify(mut core.poll, fd, token, interest)? } catch { std.sys.IoError { .. } => {
+        std.sys.Poll.register(mut core.poll, fd, token, interest) ?? ()
+    } }
+    let _ = modified
+}
+
+priv fn Core.read_editor(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let ended = false
+    let _ = core.editors.modify(session_id) { e =>
+        if e.busy { return }
+        let buf = std.bytes.Bytes.with_capacity(EDITOR_READ_CHUNK)
+        let f = std.os.from_raw(e.link.fd)
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(f, mut buf, EDITOR_READ_CHUNK)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Some(1) } else { .None }
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Some(0) | .None => ended = true
+            .Some(_) => e.rx.feed(buf.view_of())
+        }
+    }
+    core.drain_editor(session_id)
+    if ended && core.editors.contains(session_id) { core.end_editor(session_id, .Some("the editor closed its control socket before the buffer opened")) }
+}
+
+/// Handles every whole frame waiting in the editor's reader, stopping while a save is in flight.
+pub fn Core.drain_editor(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    loop {
+        let next: Option<Result<Option<editor_wire.EditorMessage>, editor_wire.ControlError>> = .None
+        let _ = core.editors.modify(session_id) { e =>
+            if !e.busy { next = .Some(try e.rx.next_editor()) }
+        }
+        match move next {
+            .None => break
+            .Some(.Ok(.None)) => break
+            .Some(.Ok(.Some(m))) => core.on_editor_message(session_id, move m)
+            .Some(.Err(err)) => {
+                core.log.debug("editor control channel ended: $err")
+                core.end_editor(session_id, .Some("the editor sent a message this daemon cannot read"))
+                break
+            }
+        }
+    }
+    core.arm_editor(session_id)
+}
+
+/// Queues one message toward the editor; false (and the editor gone) when its socket is dead.
+pub fn Core.editor_send(mut core: Core, session_id: proto.Id, m: editor_wire.DaemonMessage) -> bool needs { std.sys.Host, std.os.Libc, Posix } {
+    let frame = editor_wire.control_encode_daemon(m) catch { e => {
+        core.log.warn("editor message not encodable: $e")
+        return true
+    } }
+    let alive = true
+    let _ = core.editors.modify(session_id) { e =>
+        if !e.link.push_frame(frame.view_of()) {
+            alive = false
+            return
+        }
+        alive = e.link.flush()
+    }
+    if !alive {
+        core.end_editor(session_id, .Some("the editor stopped reading its control socket"))
+        return false
+    }
+    core.arm_editor(session_id)
+    true
+}
+
+/// A request's command for a live editor: before the buffer opens it waits, and a full queue is
+/// busy, never a silent drop of a request id.
+pub fn Core.editor_command(mut core: Core, session_id: proto.Id, move m: editor_wire.DaemonMessage) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, Posix } {
+    let .Some(e) = core.editors.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("editor session")) }
+    if e.backlog.len() + e.link.queued() >= EDITOR_COMMAND_QUEUE {
+        return .Err(proto.ProtocolError.precondition_failed("the editor is busy; retry the request"))
+    }
+    if e.phase != .Open {
+        let _ = core.editors.modify(session_id) { e => e.backlog.push(m.clone()) }
+        return .Ok(.Ack)
+    }
+    if !core.editor_send(session_id, m) { return .Err(proto.ProtocolError.not_found("editor session")) }
+    .Ok(.Ack)
+}
+
+priv fn Core.on_editor_message(mut core: Core, session_id: proto.Id, move m: editor_wire.EditorMessage) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Some(phase) = match core.editors.get_view(session_id) { .Some(e) => .Some(e.phase), .None => .None } else { return }
+    match phase {
+        .Connecting => {}
+        .Greeting => core.on_editor_hello(session_id, m)
+        .Opening => match m {
+            .Opened { .. } => core.on_editor_opened_buffer(session_id)
+            other => core.end_editor(session_id, .Some("control handshake failed: expected Opened, got ${editor_message_name(other)}"))
+        }
+        .Open => core.on_open_editor_message(session_id, move m)
+    }
+}
+
+priv fn Core.on_editor_hello(mut core: Core, session_id: proto.Id, m: editor_wire.EditorMessage) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Hello { version, session_id: who, .. } = m else {
+        core.end_editor(session_id, .Some("control handshake failed: expected Hello, got ${editor_message_name(m)}"))
+        return
+    }
+    if !editor_wire.control_version_matches(version) {
+        core.end_editor(session_id, .Some("control handshake failed: control version mismatch: the editor speaks $version, this daemon speaks ${editor_wire.CONTROL_VERSION}"))
+        return
+    }
+    if who != session_id.text() {
+        core.end_editor(session_id, .Some("control handshake failed: control session mismatch: the editor named $who, this session is ${session_id.text()}"))
+        return
+    }
+    let opening: Option<Opening> = .None
+    let read_only = false
+    let _ = core.editors.modify(session_id) { e =>
+        opening = std.mem.take(mut e.opening)
+        read_only = e.read_only
+        e.phase = .Opening
+    }
+    let .Some(o) = opening else { return }
+    let welcome: editor_wire.DaemonMessage = .Welcome { version: editor_wire.CONTROL_VERSION.to_u16(), session_id: session_id.text(), buffer_id: 1 }
+    if !core.editor_send(session_id, welcome) { return }
+    let open: editor_wire.DaemonMessage = .Open { request_id: 1, buffer_id: 1, path: o.path.clone(), text: o.text.clone(), revision: .Some(o.revision.clone()), line: o.line, read_only, autosave: o.autosave }
+    if !core.editor_send(session_id, open) { return }
+    core.request_marks(session_id, o.path, o.text)
+}
+
+/// The buffer is open and the editor usable: the session runs, keeping its terminal, and what
+/// waited for this is sent.
+priv fn Core.on_editor_opened_buffer(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let waiting: Vec<editor_wire.DaemonMessage> = []
+    let reveal: Option<EditorReveal> = .None
+    let _ = core.editors.modify(session_id) { e =>
+        e.phase = .Open
+        e.deadline = .None
+        waiting = std.mem.take(mut e.backlog)
+        reveal = std.mem.take(mut e.reveal)
+    }
+    let terminal_id: Option<proto.Id> = match core.sessions.get_view(session_id) { .Some(s) => s.terminal_id, .None => .None }
+    if core.set_session_state(session_id, .Running, terminal_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+    if reveal is .Some(r) {
+        let request_id = core.next_editor_request()
+        if !core.editor_send(session_id, .Reveal { request_id, line: r.line, column: .Some(r.column), utf16: true, from: r.from.clone() }) { return }
+    }
+    for m in move waiting {
+        if !core.editor_send(session_id, m) { return }
+    }
+    core.refresh_editor_disk(session_id)
+}
+
+priv fn Core.on_open_editor_message(mut core: Core, session_id: proto.Id, move m: editor_wire.EditorMessage) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move m {
+        .State { state, .. } => core.on_editor_state(session_id, move state)
+        .SaveRequest { request_id, text, .. } => {
+            let read_only = match core.editors.get_view(session_id) { .Some(e) => e.read_only, .None => return }
+            if read_only {
+                let _ = core.editor_send(session_id, .SaveRefused { request_id, reason: "this buffer is open read-only" })
+                return
+            }
+            if text.len() > editor_wire.MAX_DOCUMENT_BYTES {
+                let _ = core.editor_send(session_id, .SaveRefused { request_id, reason: "the document exceeds the editor's size budget" })
+                return
+            }
+            let _ = core.editors.modify(session_id) { e => e.busy = true }
+            core.lane_push(LaneOp.Save { session_id, request_id, text })
+        }
+        .ViewFrame { frame } => core.broadcast(proto.DaemonEvent.EditorFrame { session_id, frame: frame_to_proto(frame) })
+        .Applied { request_id, .. } => core.on_editor_applied(session_id, request_id)
+        .DiskConflict { request_id, text } => core.on_editor_disk_conflict(session_id, request_id, text)
+        .Refused { request_id, .. } => {
+            if core.finish_disk(session_id, request_id).is_some() { core.refresh_editor_disk(session_id) }
+            let _ = core.finish_reload(session_id, request_id)
+        }
+        .FindDefinition { request_id, symbol, .. } => {
+            let _ = core.editor_send(session_id, .Definitions { request_id, symbol, places: [], note: .Some(DEFINITIONS_UNAVAILABLE) })
+        }
+        .RunDiagnostics { request_id } => core.request_diagnostics(session_id, request_id)
+        .ChangeDetails { request_id, line } => core.request_change_details(session_id, request_id, line)
+        .OpenPath { request_id, path, line, column, external, from } => {
+            let target = EditorReveal { line, column, from }
+            if (try core.editor_open_path(session_id, path, external, target)) is .Err(e) {
+                let _ = core.editor_send(session_id, .SaveRefused { request_id, reason: "could not open $path: ${e.message}" })
+            }
+        }
+        other => core.log.debug("editor message ${editor_message_name(other)}")
+    }
+}
+
+priv fn editor_message_name(m: editor_wire.EditorMessage) -> str {
+    match m {
+        .Hello { .. } => "Hello"
+        .Opened { .. } => "Opened"
+        .Revealed { .. } => "Revealed"
+        .Applied { .. } => "Applied"
+        .Refused { .. } => "Refused"
+        .DiskConflict { .. } => "DiskConflict"
+        .SaveRequest { .. } => "SaveRequest"
+        .State { .. } => "State"
+        .FindDefinition { .. } => "FindDefinition"
+        .OpenPath { .. } => "OpenPath"
+        .ChangeDetails { .. } => "ChangeDetails"
+        .RunDiagnostics { .. } => "RunDiagnostics"
+        .ViewFrame { .. } => "ViewFrame"
+        .Closed { .. } => "Closed"
+    }
+}
+
+// ---- State
+
+priv fn Core.on_editor_state(mut core: Core, session_id: proto.Id, move state: editor_wire.EditorStateWire) needs { std.sys.Host, std.os.Libc, Posix } {
+    let now = std.sys.Clock.now()
+    let due = false
+    let schedule: Option<u64> = .None
+    let _ = core.editors.modify(session_id) { e =>
+        e.pending_state = .Some(state.clone())
+        match e.last_broadcast {
+            .None => due = true
+            .Some(at) => if now >= at + EDITOR_STATE_COOLDOWN_NS { due = true } else if e.flush_at.is_none() {
+                e.flush_at = .Some(at + EDITOR_STATE_COOLDOWN_NS)
+                schedule = e.flush_at
+            }
+        }
+    }
+    if due { core.flush_editor_state(session_id) }
+    if schedule is .Some(at) { core.timers.push(Timer { at, kind: .EditorDue { session_id } }) }
+}
+
+/// Publishes the last state the editor sent. The path stays the daemon's: an old queued state must
+/// never redirect where the next save goes.
+pub fn Core.flush_editor_state(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc } {
+    let pending: Option<editor_wire.EditorStateWire> = .None
+    let conflict = false
+    let now = std.sys.Clock.now()
+    let _ = core.editors.modify(session_id) { e =>
+        pending = std.mem.take(mut e.pending_state)
+        conflict = e.conflict.is_some()
+        e.flush_at = .None
+        if pending.is_some() { e.last_broadcast = .Some(now) }
+    }
+    let .Some(state) = pending else { return }
+    let next = state_to_proto(state, conflict)
+    let _ = core.sessions.modify(session_id) { s =>
+        if s.editor is .Some(current) { next.path = current.path.clone() }
+        s.editor = .Some(next.clone())
+    }
+    if core.sessions.get_cloned(session_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+}
+
+/// A connect or handshake deadline, or a held state, has come due.
+pub fn Core.editor_due(mut core: Core, session_id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let now = std.sys.Clock.now()
+    let .Some(e) = core.editors.get_view(session_id) else { return }
+    let expired = e.deadline is .Some(at) && at <= now
+    let flush = e.flush_at is .Some(at) && at <= now
+    let phase = e.phase
+    if expired {
+        let why = if phase is .Connecting { "the editor never connected to its control socket" } else { "control handshake failed: the editor did not answer in time" }
+        core.end_editor(session_id, .Some(why))
+        return
+    }
+    if flush { core.flush_editor_state(session_id) }
+}
+
+pub fn Core.publish_editor_conflict(mut core: Core, session_id: proto.Id, conflict: bool) needs { std.sys.Net, std.sys.Poll } {
+    let changed = false
+    let _ = core.sessions.modify(session_id) { s =>
+        if s.editor is .Some(state) && state.conflict != conflict {
+            let next = state.clone()
+            next.conflict = conflict
+            s.editor = .Some(next)
+            changed = true
+        }
+    }
+    if changed {
+        if core.sessions.get_cloned(session_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+    }
+}
+
+priv fn Core.set_editor_conflict(mut core: Core, session_id: proto.Id, move conflict: Option<EditorConflict>) needs { std.sys.Net, std.sys.Poll } {
+    let flag = conflict.is_some()
+    let _ = core.editors.modify(session_id) { e => e.conflict = conflict.clone() }
+    core.publish_editor_conflict(session_id, flag)
+}
+
+// ---- Requests
+
+/// The workspace and path one editor session holds.
+pub fn Core.editor_target(core: Core, session_id: proto.Id) -> Result<(proto.Id, str), proto.ProtocolError> {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if !(s.kind is .Editor) { return .Err(proto.ProtocolError.invalid_request("not an editor session")) }
+    let .Some(state) = s.editor else { return .Err(proto.ProtocolError.precondition_failed("the buffer has not opened yet")) }
+    .Ok((s.workspace_id, state.path.clone()))
+}
+
+pub fn Core.editor_request(mut core: Core, reply: Reply, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move request {
+        .SetEditorAutosave { session_id, autosave } => {
+            let request_id = core.next_editor_request()
+            .Now(core.editor_command(session_id, .SetAutosave { request_id, autosave }))
+        }
+        .RevealInEditorSession { session_id, line, column } => {
+            let request_id = core.next_editor_request()
+            .Now(core.editor_command(session_id, .Reveal { request_id, line, column, utf16: false, from: .None }))
+        }
+        .SendEditorInput { session_id, events } => {
+            let wire = input_to_wire(events)
+            if wire.is_empty() { return .Now(.Ok(.Ack)) }
+            .Now(core.editor_command(session_id, .Input { request_id: .None, events: wire }))
+        }
+        .SetEditorView { session_id, first_line, line_count } => {
+            let request_id = core.next_editor_request()
+            .Now(core.editor_command(session_id, .SetView { request_id, view: editor_wire.ViewRequest { first_line, line_count } }))
+        }
+        .EditorFind { session_id, command } => match find_command_to_wire(command) {
+            .Ok(c) => .Now(core.editor_command(session_id, .Find { command: c }))
+            .Err(why) => .Now(.Err(proto.ProtocolError.invalid_request(why)))
+        }
+        .GetEditorConflict { session_id } => match core.editors.get_view(session_id) {
+            .Some(e) => match e.conflict {
+                .Some(c) => .Now(.Ok(.EditorConflict { path: c.path.clone(), disk: c.disk.clone(), mine: c.mine.clone() }))
+                .None => .Now(.Err(proto.ProtocolError.not_found("editor conflict")))
+            }
+            .None => .Now(.Err(proto.ProtocolError.not_found("editor conflict")))
+        }
+        .ReloadEditorBuffer { session_id } => core.reload_editor(reply, session_id)
+        .OverwriteEditorBuffer { session_id } => {
+            let request_id = core.next_editor_request()
+            .Now(core.editor_command(session_id, .Save { request_id }))
+        }
+        _ => .Now(.Err(proto.ProtocolError.internal("not an editor request")))
+    }
+}
+
+/// Take disk: what is on disk now, read again rather than the conflict's copy, since a third writer
+/// may have landed since the refusal.
+priv fn Core.reload_editor(mut core: Core, reply: Reply, session_id: proto.Id) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(e) => return .Now(.Err(e)) }
+    if !core.editors.contains(session_id) { return .Now(.Err(proto.ProtocolError.not_found("editor session"))) }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if !core.jobs.submit(Job.EditorRead { session_id, root: w.path.clone(), path, purpose: .Reload { reply } }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+/// Worker side of a reload or a disk sync.
+pub fn read_editor_disk(root: str, relative: str) -> DiskRead needs { std.sys.Fs } {
+    let file = files.read_file(root, relative) catch {
+        files.FsError.NotFound(_) => return .Gone
+        e => return .Unusable(fs_err(e))
+    }
+    if file.binary || file.too_large { return .Unusable(proto.ProtocolError.invalid_request("the file on disk is no longer text this editor can hold")) }
+    .Text { text: file.text.clone(), revision: file.revision.clone() }
+}
+
+pub fn Core.on_editor_read(mut core: Core, session_id: proto.Id, path: str, purpose: EditorReadFor, move read: DiskRead) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match purpose {
+        .Reload { reply } => {
+            let answer: Result<proto.Response, proto.ProtocolError> = match move read {
+                .Gone => {
+                    let request_id = core.next_editor_request()
+                    core.editor_command(session_id, .DiscardDeleted { request_id, path: path.clone() })
+                }
+                .Unusable(e) => .Err(e)
+                .Text { text, revision } => {
+                    let pending = match core.editors.get_view(session_id) { .Some(e) => e.reload.is_some(), .None => false }
+                    if pending {
+                        .Err(proto.ProtocolError.precondition_failed("the editor is busy; retry the request"))
+                    } else {
+                        let request_id = core.next_editor_request()
+                        let sent = core.editor_command(session_id, .Reload { request_id, text, revision: .Some(revision.clone()) })
+                        if sent.is_ok() { let _ = core.editors.modify(session_id) { e => e.reload = .Some((request_id, .Some(revision.clone()))) } }
+                        sent
+                    }
+                }
+            }
+            core.respond(reply, answer, true)
+        }
+        .Disk => core.on_disk_read(session_id, path, move read)
+    }
+}
+
+/// Follows a definition out of an editor that holds one buffer: the editor that already holds the
+/// file moves its caret, otherwise a new one opens; either way the GUI is asked to show it.
+priv fn Core.editor_open_path(mut core: Core, session_id: proto.Id, path: str, external: Option<u64>, target: EditorReveal) -> () needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } fails { proto.ProtocolError } {
+    if external.is_some() { fail proto.ProtocolError.not_found("that place is no longer known") }
+    let .Some(s) = core.sessions.get_view(session_id) else { fail proto.ProtocolError.invalid_request("no such editor session") }
+    let workspace_id = s.workspace_id
+    let live: Option<proto.Id> = .None
+    for x in core.sessions.values_view() {
+        if live.is_some() || !(x.kind is .Editor) || x.workspace_id != workspace_id || x.state.is_terminal() || !core.editors.contains(x.id) { continue }
+        if x.editor is .Some(state) && state.path == path { live = .Some(x.id) }
+    }
+    let .Some(shown) = live else {
+        match core.open_editor(.None, workspace_id, path, .Some(target.line), false, false, .Some(target.clone())) {
+            .Ok(_) => return
+            .Err(e) => fail e
+        }
+    }
+    let request_id = core.next_editor_request()
+    match core.editor_command(shown, .Reveal { request_id, line: target.line, column: .Some(target.column), utf16: true, from: target.from.clone() }) {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+    core.broadcast(proto.DaemonEvent.EditorFocusRequested { session_id: shown, workspace_id, path: path.clone() })
+}
+
+// ---- Saves and path mutations, one at a time
+
+pub fn Core.lane_push(mut core: Core, move op: LaneOp) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if core.file_lane_busy {
+        core.file_lane.push(op)
+        return
+    }
+    core.lane_start(move op)
+}
+
+/// The next queued operation, built from the state as it is now: a save queued behind a move
+/// writes where the move put the file.
+pub fn Core.lane_next(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    core.file_lane_busy = false
+    if core.file_lane.is_empty() { return }
+    core.file_lane.reverse()
+    let next = core.file_lane.pop() catch { std.NotFound { .. } => return }
+    core.file_lane.reverse()
+    core.lane_start(move next)
+}
+
+priv fn Core.lane_start(mut core: Core, move op: LaneOp) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let job: Option<Job> = match move op {
+        .Save { session_id, request_id, text } => match core.save_job(session_id, request_id, text) {
+            .Ok(j) => .Some(j)
+            .Err(reason) => {
+                let _ = core.editors.modify(session_id) { e => e.busy = false }
+                if core.editors.contains(session_id) {
+                    let _ = core.editor_send(session_id, .SaveRefused { request_id, reason })
+                    core.drain_editor(session_id)
+                }
+                .None
+            }
+        }
+        .Rename { reply, workspace_id, from, to } => match core.workspaces.get_view(workspace_id) {
+            .Some(w) => {
+                let editors: Vec<(proto.Id, str)> = []
+                for s in core.sessions.values_view() {
+                    if s.workspace_id == workspace_id && s.kind is .Editor {
+                        if s.editor is .Some(state) { editors.push((s.id, state.path.clone())) }
+                    }
+                }
+                .Some(Job.EditorRename { reply, workspace_id, root: w.path.clone(), from, to, editors })
+            }
+            .None => {
+                core.respond(reply, .Err(proto.ProtocolError.not_found("workspace")), true)
+                .None
+            }
+        }
+        .Delete { reply, workspace_id, path } => match core.workspaces.get_view(workspace_id) {
+            .Some(w) => .Some(Job.LaneFiles { reply, workspace_id, root: w.path.clone(), op: .DeletePath { path } })
+            .None => {
+                core.respond(reply, .Err(proto.ProtocolError.not_found("workspace")), true)
+                .None
+            }
+        }
+    }
+    let .Some(j) = move job else {
+        core.lane_next()
+        return
+    }
+    core.file_lane_busy = true
+    if !core.jobs.submit(move j) { core.file_lane_busy = false }
+}
+
+/// The path and revision are the daemon's, never what the editor named, so an editor cannot
+/// redirect a write out of its own buffer.
+priv fn Core.save_job(core: Core, session_id: proto.Id, request_id: u64, text: str) -> Result<Job, str> {
+    let .Some(e) = core.editors.get_view(session_id) else { return .Err("the editor session is gone") }
+    let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(err) => return .Err(err.message.clone()) }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Err("the workspace is gone") }
+    .Ok(Job.EditorSave { session_id, request_id, root: w.path.clone(), path, text: text.clone(), expected: e.revision.clone() })
+}
+
+/// Worker side of a save. A revision mismatch writes nothing and carries what is on disk.
+pub fn save_editor_buffer(root: str, relative: str, text: str, expected: str) -> SaveOutcome needs { std.sys.Fs, std.os.Libc, files.RenameSys } {
+    let written = try files.write_file(root, relative, text, expected)
+    match move written {
+        .Ok(_) => .Written { revision: files.revision_of(std.bytes.of_str(text)) }
+        .Err(.RevisionMismatch(current)) => .Stale { revision: current.revision.clone(), disk: current.text.clone() }
+        .Err(e) => .Failed(fs_error_text(e))
+    }
+}
+
+pub fn Core.on_editor_saved(mut core: Core, session_id: proto.Id, request_id: u64, path: str, text: str, move outcome: SaveOutcome) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if core.editors.contains(session_id) {
+        let answer: editor_wire.DaemonMessage = match move outcome {
+            .Written { revision } => {
+                let _ = core.editors.modify(session_id) { e => e.revision = revision.clone() }
+                core.set_editor_conflict(session_id, .None)
+                .Saved { request_id, revision }
+            }
+            .Stale { revision, disk } => {
+                let _ = core.editors.modify(session_id) { e => e.revision = revision.clone() }
+                core.set_editor_conflict(session_id, .Some(EditorConflict { path: path.clone(), disk, mine: text.clone() }))
+                .SaveRefused { request_id, reason: "the file changed on disk — save again to overwrite it" }
+            }
+            .Failed(reason) => .SaveRefused { request_id, reason }
+        }
+        let saved = answer is .Saved { .. }
+        let _ = core.editors.modify(session_id) { e => e.busy = false }
+        if core.editor_send(session_id, answer) {
+            if saved { core.request_marks(session_id, path, text) }
+            core.drain_editor(session_id)
+        }
+    }
+    core.lane_next()
+}
+
+/// Worker side of a move: which editors' buffers it carries along, then the move itself.
+pub fn rename_with_editors(root: str, from: str, to: str, editors: [(proto.Id, str)]) -> Result<Vec<(proto.Id, str)>, proto.ProtocolError> needs { std.sys.Fs, std.os.Libc, files.RenameSys } {
+    let movement = files.prepare_rename(root, from, to) catch { e => return .Err(fs_err(e)) }
+    let targets: Vec<(proto.Id, str)> = []
+    for pair in editors {
+        if movement.retarget(pair.1) is .Some(t) { targets.push((pair.0, t)) }
+    }
+    let applied = try movement.apply()
+    if applied is .Err(e) { return .Err(fs_err(e)) }
+    .Ok(targets)
+}
+
+/// A confirmed move retargets each editor it carried: the buffer and its history stay, only the
+/// save destination and the display path change.
+pub fn Core.on_editor_renamed(mut core: Core, reply: Reply, workspace_id: proto.Id, from: str, to: str, move result: Result<Vec<(proto.Id, str)>, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    match move result {
+        .Ok(targets) => {
+            for pair in targets {
+                let (id, path) = pair
+                let open = false
+                let _ = core.editors.modify(id) { e =>
+                    if e.conflict is .Some(c) {
+                        let moved = c.clone()
+                        moved.path = path.clone()
+                        e.conflict = .Some(moved)
+                    }
+                    if e.opening is .Some(o) {
+                        let moved = o.clone()
+                        moved.path = path.clone()
+                        e.opening = .Some(moved)
+                    }
+                    open = e.phase != .Connecting && e.phase != .Greeting
+                }
+                if open { let _ = core.editor_send(id, .Retarget { path: path.clone() }) }
+                let _ = core.sessions.modify(id) { s =>
+                    if s.editor is .Some(state) {
+                        let next = state.clone()
+                        next.path = path.clone()
+                        s.editor = .Some(next)
+                    }
+                }
+                if core.sessions.get_cloned(id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+            }
+            core.respond(reply, .Ok(.Ack), true)
+            core.broadcast(proto.DaemonEvent.FileChanged { workspace_id, path: from.clone() })
+            core.broadcast(proto.DaemonEvent.FileChanged { workspace_id, path: to.clone() })
+        }
+        .Err(e) => core.respond(reply, .Err(e), true)
+    }
+    core.lane_next()
+}
+
+pub fn Core.on_lane_answered(mut core: Core, reply: Reply, move body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, move changed: Vec<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    for path in changed { core.invalidate_editor_files(workspace_id, path) }
+    core.on_answered(reply, move body, workspace_id, move changed)
+    core.lane_next()
+}
+
+// ---- Keeping the buffer in step with the disk
+
+/// Every editor in `workspace_id` whose file is `path` or under it; an empty `path` is all of them.
+pub fn Core.invalidate_editor_files(mut core: Core, workspace_id: proto.Id, path: str) needs { pty.PtySys, std.os.Libc } {
+    let hit: Vec<proto.Id> = []
+    for s in core.sessions.values_view() {
+        if s.workspace_id != workspace_id || !core.editors.contains(s.id) { continue }
+        let .Some(state) = s.editor else { continue }
+        if path.is_empty() || state.path == path || state.path.starts_with("$path/") { hit.push(s.id) }
+    }
+    for id in hit { core.refresh_editor_disk(id) }
+}
+
+/// Reads the file again; a revision other than the buffer's travels as `DiskChanged`. One read and
+/// one unanswered change at a time, with any further ask owed rather than queued.
+pub fn Core.refresh_editor_disk(mut core: Core, session_id: proto.Id) needs { pty.PtySys, std.os.Libc } {
+    let .Some(e) = core.editors.get_view(session_id) else { return }
+    if e.phase != .Open { return }
+    if e.disk.is_some() || e.disk_reading {
+        let _ = core.editors.modify(session_id) { e => e.disk_owed = true }
+        return
+    }
+    let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(_) => return }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return }
+    let root = w.path.clone()
+    let _ = core.editors.modify(session_id) { e => e.disk_reading = true }
+    if !core.jobs.submit(Job.EditorRead { session_id, root, path, purpose: .Disk }) {
+        let _ = core.editors.modify(session_id) { e => e.disk_reading = false }
+    }
+}
+
+priv fn Core.on_disk_read(mut core: Core, session_id: proto.Id, path: str, move read: DiskRead) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let owed = false
+    let current = ""
+    let _ = core.editors.modify(session_id) { e =>
+        e.disk_reading = false
+        owed = e.disk_owed
+        e.disk_owed = false
+        current = e.revision.clone()
+    }
+    if !core.editors.contains(session_id) { return }
+    let still = match core.editor_target(session_id) { .Ok((_, p)) => p == path, .Err(_) => false }
+    let (text, revision): (Option<str>, Option<str>) = match move read {
+        .Text { text, revision } => (.Some(text), .Some(revision))
+        .Gone => (.None, .None)
+        .Unusable(_) => {
+            if owed || !still { core.refresh_editor_disk(session_id) }
+            return
+        }
+    }
+    if !still || (revision ?? "") == current {
+        if owed || !still { core.refresh_editor_disk(session_id) }
+        return
+    }
+    let request_id = core.next_editor_request()
+    let _ = core.editors.modify(session_id) { e =>
+        e.disk = .Some(DiskSnapshot { request_id, path: path.clone(), text: text.clone(), revision: revision.clone() })
+        e.disk_owed = owed
+    }
+    let _ = core.editor_send(session_id, .DiskChanged { request_id, path: path.clone(), text, revision })
+}
+
+priv fn Core.finish_disk(mut core: Core, session_id: proto.Id, request_id: u64) -> Option<DiskSnapshot> needs { pty.PtySys, std.os.Libc } {
+    let taken: Option<DiskSnapshot> = .None
+    let owed = false
+    let _ = core.editors.modify(session_id) { e =>
+        if e.disk is .Some(d) && d.request_id == request_id {
+            taken = std.mem.take(mut e.disk)
+            owed = e.disk_owed
+            e.disk_owed = false
+        }
+    }
+    if owed { core.refresh_editor_disk(session_id) }
+    taken
+}
+
+priv fn Core.finish_reload(mut core: Core, session_id: proto.Id, request_id: u64) -> Option<Option<str>> {
+    let taken: Option<Option<str>> = .None
+    let _ = core.editors.modify(session_id) { e =>
+        if e.reload is .Some((id, revision)) && id == request_id {
+            taken = .Some(revision.clone())
+            e.reload = .None
+        }
+    }
+    taken
+}
+
+priv fn Core.on_editor_applied(mut core: Core, session_id: proto.Id, request_id: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if core.finish_disk(session_id, request_id) is .Some(loaded) {
+        let still = match core.editor_target(session_id) { .Ok((_, p)) => p == loaded.path, .Err(_) => false }
+        if still {
+            let _ = core.editors.modify(session_id) { e =>
+                e.revision = loaded.revision.clone() ?? ""
+                e.pending_state = .None
+            }
+            core.set_editor_conflict(session_id, .None)
+            if loaded.text is .Some(text) { core.request_marks(session_id, loaded.path, text) }
+        } else {
+            core.refresh_editor_disk(session_id)
+        }
+    }
+    if core.finish_reload(session_id, request_id) is .Some(revision) {
+        let _ = core.editors.modify(session_id) { e =>
+            if revision is .Some(r) { e.revision = r.clone() }
+            e.pending_state = .None
+        }
+        core.set_editor_conflict(session_id, .None)
+    }
+}
+
+priv fn Core.on_editor_disk_conflict(mut core: Core, session_id: proto.Id, request_id: u64, text: str) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if text.len() > editor_wire.MAX_DOCUMENT_BYTES {
+        core.log.warn("editor draft exceeds the document budget; ending the session")
+        core.end_editor(session_id, .None)
+        let _ = core.kill_session(session_id)
+        return
+    }
+    let .Some(loaded) = core.finish_disk(session_id, request_id) else { return }
+    let still = match core.editor_target(session_id) { .Ok((_, p)) => p == loaded.path, .Err(_) => false }
+    if !still {
+        core.refresh_editor_disk(session_id)
+        return
+    }
+    let _ = core.editors.modify(session_id) { e => e.revision = loaded.revision.clone() ?? "" }
+    core.set_editor_conflict(session_id, .Some(EditorConflict { path: loaded.path.clone(), disk: loaded.text.clone() ?? "", mine: text.clone() }))
+}
+
+// ---- The gutter
+
+/// Marks are decoration: a git failure leaves the gutter as it was and never takes the buffer.
+pub fn Core.request_marks(mut core: Core, session_id: proto.Id, path: str, text: str) needs { pty.PtySys, std.os.Libc } {
+    let .Some(e) = core.editors.get_view(session_id) else { return }
+    let .Some(w) = core.workspaces.get_view(e.workspace_id) else { return }
+    let lines = text.lines().len()
+    let _ = core.jobs.submit(Job.EditorMarks { session_id, root: w.path.clone(), path: path.clone(), lines })
+}
+
+/// Worker side: `None` when git cannot say, an empty gutter past the budget.
+pub fn read_editor_marks(root: str, relative: str, lines: u64) -> Option<Vec<editor_wire.WireMark>> needs { std.sys.Process, std.sys.Env } {
+    if lines > MAX_GIT_MARKS { return .Some([]) }
+    let marks = (try git.file_marks(root, relative, lines.to_u32())).ok() ?? return .None
+    let out: Vec<editor_wire.WireMark> = []
+    for m in marks {
+        let kind: editor_wire.WireMarkKind = match m.kind {
+            .Added => .Added
+            .Modified => .Modified
+            .Deleted => .Deleted
+        }
+        out.push(editor_wire.WireMark { line: m.line, kind })
+    }
+    .Some(out)
+}
+
+pub fn Core.on_editor_marks(mut core: Core, session_id: proto.Id, path: str, move marks: Option<Vec<editor_wire.WireMark>>) needs { std.sys.Host, std.os.Libc, Posix } {
+    let .Some(found) = move marks else { return }
+    let still = match core.editor_target(session_id) { .Ok((_, p)) => p == path, .Err(_) => false }
+    if !still || !core.editors.contains(session_id) { return }
+    let kept = if found.len() > MAX_GIT_MARKS { [] } else { found }
+    let _ = core.editor_send(session_id, .GitMarks { request_id: 0, marks: kept })
+}
+
+priv fn Core.request_change_details(mut core: Core, session_id: proto.Id, request_id: u64, line: u32) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(_) => return }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return }
+    if !core.jobs.submit(Job.EditorHunk { session_id, request_id, root: w.path.clone(), path, line }) {
+        let _ = core.editor_send(session_id, .ChangeDetails { request_id, line: 0, before: [], after: [], truncated: false })
+    }
+}
+
+pub fn Core.on_editor_hunk(mut core: Core, session_id: proto.Id, request_id: u64, move hunk: Option<git.Hunk>) needs { std.sys.Host, std.os.Libc, Posix } {
+    if !core.editors.contains(session_id) { return }
+    let answer: editor_wire.DaemonMessage = match move hunk {
+        .Some(h) => .ChangeDetails { request_id, line: h.line, before: h.before, after: h.after, truncated: h.truncated }
+        .None => .ChangeDetails { request_id, line: 0, before: [], after: [], truncated: false }
+    }
+    let _ = core.editor_send(session_id, answer)
+}
+
+priv fn Core.request_diagnostics(mut core: Core, session_id: proto.Id, request_id: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let command = core.config.strs_at("editor.diagnostics_command")
+    let (workspace_id, path) = match core.editor_target(session_id) { .Ok(t) => t, .Err(_) => return }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return }
+    if command.is_empty() || !core.jobs.submit(Job.EditorDiagnostics { session_id, request_id, root: w.path.clone(), path, command }) {
+        let _ = core.editor_send(session_id, .Diagnostics { request_id, command: false, items: [] })
+    }
+}
+
+pub fn Core.on_editor_diagnostics(mut core: Core, session_id: proto.Id, request_id: u64, move items: Option<Vec<editor_wire.WireDiagnostic>>) needs { std.sys.Host, std.os.Libc, Posix } {
+    if !core.editors.contains(session_id) { return }
+    let command = items.is_some()
+    let _ = core.editor_send(session_id, .Diagnostics { request_id, command, items: items ?? [] })
+}

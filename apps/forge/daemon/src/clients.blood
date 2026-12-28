@@ -320,6 +320,8 @@ pub fn close_fd(fd: i32) needs { std.sys.Net } {
 /// Forgets a client: its subscriptions die with it, and its socket is closed.
 pub fn Core.drop_client(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(c) = core.clients.remove(id) else { return }
+    core.retire_watch(id)
+    let _ = core.watch_generations.remove(id)
     for t in c.subscriptions.items_view() {
         let _ = core.terminals.modify(t) { term => if term.subscribers > 0 { term.subscribers -= 1 } }
     }

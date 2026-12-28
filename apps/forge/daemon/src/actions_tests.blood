@@ -1,0 +1,292 @@
+namespace daemon
+
+priv fn test_action(label: str) -> proto.ProjectAction {
+    proto.ProjectAction {
+        id: proto.Id { hi: 7, lo: label.len() + 100 * (if label.is_empty() { 0 } else { label.byte(0).to_u64() }) }
+        project_id: proto.Id { hi: 1, lo: 1 }
+        label: label.clone()
+        command: "make $label"
+        kind: .Custom
+        single_instance: true
+        pinned: false
+        source: .Manual
+        position: 0
+        created_at: proto.Timestamp.unix_epoch()
+    }
+}
+
+priv fn refused(move actions: Vec<proto.ProjectAction>) -> str {
+    match validate_set(proto.Id { hi: 9, lo: 9 }, move actions) { .Err(why) => why, .Ok(_) => "" }
+}
+
+test "a set is normalized onto its project" {
+    let dev = test_action(" dev ")
+    dev.cwd = .Some("./web/")
+    let project = proto.Id { hi: 5, lo: 5 }
+    let .Ok(set) = validate_set(project, [dev]) else { fail std.NotFound {} }
+    assert set[0].project_id == project
+    assert set[0].label == "dev"
+    assert set[0].cwd == .Some("web")
+}
+
+test "labels are unique ignoring case" {
+    assert refused([test_action("Dev"), test_action("dev")]).contains("another action")
+}
+
+test "a cwd may not leave the checkout" {
+    let escaping = test_action("dev")
+    escaping.cwd = .Some("../other")
+    assert refused([escaping]).contains("..")
+}
+
+test "too many actions are refused" {
+    let many: Vec<proto.ProjectAction> = []
+    for n in 0..proto.MAX_PROJECT_ACTIONS + 1 {
+        let a = test_action("a$n")
+        a.id = proto.Id { hi: 3, lo: n }
+        many.push(a)
+    }
+    assert refused(many).contains("at most")
+}
+
+test "a port probe needs a port" {
+    let dev = test_action("dev")
+    dev.ready = .Port(30)
+    assert refused([dev.clone()]).contains("needs a port")
+    dev.port = .Some(proto.ActionPort { base: 5173, per_worktree: true })
+    assert validate_set(proto.Id { hi: 9, lo: 9 }, [dev]).is_ok()
+}
+
+test "dependencies must be in the set and acyclic" {
+    let a = test_action("a")
+    let b = test_action("b")
+    a.depends_on = [proto.Id { hi: 42, lo: 42 }]
+    assert refused([a.clone(), b.clone()]).contains("not in the set")
+    a.depends_on = [b.id]
+    b.depends_on = [a.id]
+    assert refused([a, b]).contains("cycle")
+}
+
+test "a chain deeper than the limit is refused" {
+    let chain: Vec<proto.ProjectAction> = []
+    for n in 0..MAX_DEPENDENCY_DEPTH + 1 {
+        let a = test_action("step$n")
+        a.id = proto.Id { hi: 4, lo: n }
+        if n > 0 { a.depends_on = [proto.Id { hi: 4, lo: n - 1 }] }
+        chain.push(a)
+    }
+    assert refused(chain.clone()).contains("deep")
+    chain.truncate(chain.len() - 1)
+    assert validate_set(proto.Id { hi: 9, lo: 9 }, chain).is_ok()
+}
+
+test "a step dependency gets the whole cap and probe timeouts add along a chain" {
+    let build = test_action("build")
+    build.kind = .Build
+    let tst = test_action("test")
+    tst.depends_on = [build.id]
+    assert dependency_budget_ns([build.clone(), tst.clone()], tst, 0) == MAX_DEPENDENCY_WAIT_NS
+    let db = test_action("db")
+    db.ready = .Port(30)
+    let api = test_action("api")
+    api.kind = .Dev
+    api.ready = .Port(90)
+    api.depends_on = [db.id]
+    let web = test_action("web")
+    web.kind = .Dev
+    web.depends_on = [api.id]
+    let unprobed = test_action("unprobed")
+    unprobed.kind = .Dev
+    let after = test_action("zafter")
+    after.depends_on = [unprobed.id]
+    let all = [db, api, web.clone(), unprobed, after.clone()]
+    assert dependency_budget_ns(all, web, 0) == 120_000_000_000
+    assert dependency_budget_ns(all, after, 0) == 0
+}
+
+test "an untagged task adopts only an unambiguous command" {
+    let a = test_action("a")
+    let b = test_action("b")
+    assert adopt_action([a.clone(), b.clone()], "make a") == .Some(a.clone())
+    b.command = "make a"
+    assert adopt_action([a, b], "make a") == .None
+}
+
+priv fn scan_ready(s: Scan) -> Option<Option<str>> {
+    match s {
+        .Ready(url) => .Some(url.clone())
+        _ => .None
+    }
+}
+
+priv fn test_watch(pattern: str) -> OutputWatch { OutputWatch.new(proto.Id { hi: 1, lo: 1 }, pattern, 60, .Some(5173)) }
+
+test "a match across reads and colors falls back to the port without a url" {
+    let w = test_watch("ready in")
+    assert scan_ready(w.scan(std.bytes.of_str("\x1b[32mVITE\x1b[0m READ"), 0)) == .None
+    assert scan_ready(w.scan(std.bytes.of_str("Y in 300ms\r\n"), 0)) == .Some(.Some("http://localhost:5173"))
+}
+
+test "the url on the matched line wins over the port" {
+    let w = test_watch("localhost:")
+    let line = "  \x1b[32m>\x1b[39m  Local:   \x1b[36mhttp://localhost:\x1b[1m5174\x1b[22m/\x1b[39m\r\n"
+    assert scan_ready(w.scan(std.bytes.of_str(line), 0)) == .Some(.Some("http://localhost:5174/"))
+}
+
+test "a printed url is trimmed of trailing punctuation" {
+    let w = test_watch("ready at")
+    assert scan_ready(w.scan(std.bytes.of_str("ready at http://127.0.0.1:1234/.\n"), 0)) == .Some(.Some("http://127.0.0.1:1234/"))
+}
+
+test "osc titles do not match and the deadline times out" {
+    let w = OutputWatch.new(proto.Id { hi: 1, lo: 1 }, "ready", 10, .None)
+    assert w.scan(std.bytes.of_str("\x1b]0;ready\x07working\n"), 0) == .Pending
+    assert w.scan([], 20) == .TimedOut
+}
+
+test "charset designators and string payloads are stripped" {
+    let w = test_watch("ready in")
+    assert scan_ready(w.scan(std.bytes.of_str("\x1bP1$$r0m\x1b\\ready\x1b(B\x1b[m"), 0)) == .None
+    assert scan_ready(w.scan(std.bytes.of_str("\x1b_payload ready in\x1b\\ \x1b#8in 5ms\n"), 0)).is_some()
+    assert w.tail == std.bytes.of_str("ready in 5ms\n")
+}
+
+test "the tail stays bounded" {
+    let w = test_watch("never")
+    let noise: Vec<u8> = Vec.filled(65_536, 'x')
+    for _ in 0..4u64 { assert w.scan(noise, 0) == .Pending }
+    assert w.tail.len() <= READY_TAIL_BYTES
+}
+
+test "a fixed port that is taken is reported and a per worktree one moves" {
+    provide { std.sys.Host } {
+        let held = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move held)
+        let port = std.sys.Net.local_port(held)?
+        assert choose_port(proto.ActionPort { base: port, per_worktree: false }, [], .None) == .Taken(port)
+        assert port_answers(port)
+        let moved = choose_port(proto.ActionPort { base: port, per_worktree: true }, [port + 1], .None)
+        assert moved.port() >= port + 2
+        assert moved is .Free(_)
+    }
+}
+
+test "a cwd is canonicalized inside the checkout and a missing one is named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-actions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "web"))?
+        let .Ok(web) = resolve_cwd(root, .Some("web")) else { fail std.NotFound {} }
+        assert web.ends_with("/web")
+        let .Err(e) = resolve_cwd(root, .Some("gone")) else { fail std.NotFound {} }
+        assert e.message == "gone does not exist in this workspace"
+    }
+}
+
+priv fn labels_of(out: [proto.ActionSuggestion]) -> Vec<str> {
+    let v: Vec<str> = []
+    for s in out { v.push(s.label.clone()) }
+    v
+}
+
+priv fn package_root(scripts: str, extra: str) -> RootFiles {
+    RootFiles { package_json: .Some("{ $extra \"scripts\": { $scripts } }") }
+}
+
+test "package scripts pick the runner from the lockfile or packageManager" {
+    let root = package_root("\"test\": \"vitest\"", "")
+    assert suggest_from(root)[0].command == "npm run test"
+    let _ = root.present.insert("pnpm-lock.yaml")
+    assert suggest_from(root)[0].command == "pnpm run test"
+    let declared = package_root("\"lint\": \"oxlint\"", "\"packageManager\": \"bun@1.2.0\",")
+    let _ = declared.present.insert("yarn.lock")
+    assert suggest_from(declared)[0].command == "bun run lint"
+}
+
+test "scripts are kinded ordered and only dev is pinned and probed" {
+    let root = package_root("\"build\": \"vite build\", \"dev\": \"vite\", \"format\": \"oxfmt\", \"lint:css\": \"x\", \"postinstall\": \"x\", \"prebuild\": \"x\", \"preview\": \"vite preview\", \"release\": \"x\", \"test:unit\": \"vitest\"", "")
+    let out = suggest_from(root)
+    assert labels_of(out) == ["dev", "preview", "test:unit", "format", "lint:css", "build", "release"]
+    assert out[0].pinned
+    assert !out[1].pinned
+    assert out[0].ready == .Output { pattern: "localhost:", timeout_secs: 60 }
+    assert out[2].ready == .None
+}
+
+test "a broken package json suggests nothing and an odd name is quoted" {
+    assert suggest_from(RootFiles { package_json: .Some("{ \"scripts\": ") }).is_empty()
+    assert suggest_from(package_root("\"it's on\": \"x\"", ""))[0].command == "npm run 'it'\\''s on'"
+}
+
+test "cargo offers run only for a binary" {
+    let root = RootFiles { cargo_toml: .Some("[package]\nname = \"x\"\n") }
+    assert labels_of(suggest_from(root)) == ["cargo test", "cargo clippy", "cargo check"]
+    let _ = root.present.insert("src/main.rs")
+    assert labels_of(suggest_from(root))[0] == "cargo run"
+}
+
+test "makefile targets skip variables specials and patterns" {
+    let root = RootFiles { makefile: .Some(".PHONY: test\nCC := cc\nFOO = 1\n%.o: %.c\ntest: build\n\tcargo test\nbuild:\nlint: ## run lint\n# comment:\n") }
+    assert labels_of(suggest_from(root)) == ["make test", "make lint", "make build"]
+}
+
+test "just recipes with parameters are skipped" {
+    let root = RootFiles { justfile: .Some("set shell := [\"bash\"]\n@dev:\n  run\ndeploy env:\n  x\ntest:\n") }
+    assert labels_of(suggest_from(root)) == ["just dev", "just test"]
+}
+
+priv const REPO_FILE_TEXT: str = """
+    [[action]]
+    label = "dev"
+    command = "bun run dev -- --port {port}"
+    kind = "dev"
+    pinned = true
+    port = { base = 5173, per_worktree = true }
+    ready = { kind = "port", timeout_secs = 60 }
+    depends_on = ["docker up"]
+
+    [[action]]
+    label = "docker up"
+    command = "docker compose up"
+    """
+
+test "a repo file parses into suggestions sourced from its hash" {
+    let file = parse_repo_file(REPO_FILE_TEXT, [])
+    assert file.error == .None
+    assert file.file_hash.len() == 64
+    let dev = file.actions[0].clone()
+    assert dev.kind is .Dev
+    assert dev.pinned
+    assert dev.ready == .Port(60)
+    assert dev.port == .Some(proto.ActionPort { base: 5173, per_worktree: true })
+    assert dev.depends_on == ["docker up"]
+    assert dev.source == .Repo { file_hash: file.file_hash.clone() }
+    assert file.actions[1].kind is .Custom
+    assert file.actions[1].single_instance
+}
+
+test "a saved copy of another version is drift" {
+    let current = sha256_hex(std.bytes.of_str(REPO_FILE_TEXT))
+    let fresh = test_action("dev")
+    fresh.source = .Repo { file_hash: current }
+    let stale = test_action("docker up")
+    stale.source = .Repo { file_hash: sha256_hex(std.bytes.of_str("older")) }
+    let file = parse_repo_file(REPO_FILE_TEXT, [fresh.clone(), stale.clone(), test_action("lint")])
+    assert file.drift == [stale.id]
+    assert file.actions[0].saved_as == .Some(fresh.id)
+}
+
+test "a broken repo file is reported not raised" {
+    let missing = parse_repo_file("[[action]]\nlabel = \"dev\"\n", [])
+    assert missing.actions.is_empty()
+    assert (missing.error ?? "").contains("command")
+    let typo = parse_repo_file("[[action]]\nlabel = \"a\"\ncommand = \"x\"\ncomand = \"y\"\n", [])
+    assert (typo.error ?? "").contains("comand")
+    let dangling = parse_repo_file("[[action]]\nlabel = \"a\"\ncommand = \"x\"\ndepends_on = [\"b\"]\n", [])
+    assert (dangling.error ?? "").contains("does not define")
+}
+
+test "sha256 is the hex of the file's bytes" {
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

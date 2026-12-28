@@ -1,0 +1,123 @@
+/// Idle-session policy: a pure function of (session, now, attached, warned). The sweeper in
+/// `actions_run.blood` supplies the inputs and performs the effects. Only inactivity can stop; age
+/// only warns.
+namespace daemon
+
+pub const IDLE_SWEEP_NS: u64 = 30_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum IdleReason {
+    /// No terminal input or output for this many seconds.
+    Inactive(u64)
+    /// Open for this many seconds, however busy.
+    LongRunning(u64)
+}
+
+pub fn IdleReason.secs(r: IdleReason) -> u64 {
+    match r {
+        .Inactive(s) => s
+        .LongRunning(s) => s
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum IdleAction {
+    Keep
+    Warn(IdleReason)
+    Stop(IdleReason)
+}
+
+/// `[sessions]` thresholds in seconds; `.None` is off.
+@derive(Copy, Eq, Show)
+pub struct IdlePolicy {
+    pub warn_after: Option<u64> = .None
+    pub stop_after: Option<u64> = .None
+    pub long_running_after: Option<u64> = .None
+    /// Stop even while a client is attached.
+    pub stop_attached: bool = false
+    /// Apply the policy to shells and tasks too.
+    pub include_shells: bool = false
+}
+
+priv fn opt_secs(secs: u64) -> Option<u64> { if secs > 0 { .Some(secs) } else { .None } }
+
+/// A stop threshold below the warning one is raised to it, so a session is warned before it stops.
+pub fn IdlePolicy.from_config(c: Config) -> IdlePolicy {
+    let warn_after = opt_secs(c.int_at("sessions.idle_warn_after_secs"))
+    let stop_after: Option<u64> = match opt_secs(c.int_at("sessions.idle_stop_after_secs")) {
+        .Some(stop) => .Some(match warn_after { .Some(warn) => std.num.max(stop, warn), .None => stop })
+        .None => .None
+    }
+    IdlePolicy {
+        warn_after
+        stop_after
+        long_running_after: opt_secs(c.int_at("sessions.long_running_warn_after_secs"))
+        stop_attached: c.bool_at("sessions.idle_stop_attached")
+        include_shells: c.bool_at("sessions.idle_include_shells")
+    }
+}
+
+pub fn IdlePolicy.is_enabled(p: IdlePolicy) -> bool {
+    p.warn_after.is_some() || p.stop_after.is_some() || p.long_running_after.is_some()
+}
+
+priv fn secs_of(d: std.time.Duration) -> u64 {
+    if d.ns <= 0 { 0 } else { d.ns.to_u64() / 1_000_000_000 }
+}
+
+/// Terminal-state sessions hold no process and are always kept. An editor is exempt by kind:
+/// ending one could discard a draft the daemon cannot reconstruct.
+pub fn IdlePolicy.evaluate(p: IdlePolicy, session: proto.Session, now: proto.Timestamp, attached: bool, warned: bool) -> IdleAction {
+    if !session.state.is_active() { return .Keep }
+    if session.kind is .Editor { return .Keep }
+    if session.kind is .Shell | .Task {
+        if !p.include_shells { return .Keep }
+    }
+    let idle_for = secs_of(session.idle_for(now))
+    if p.stop_after is .Some(stop) {
+        if idle_for >= stop && (!attached || p.stop_attached) { return .Stop(.Inactive(idle_for)) }
+    }
+    if warned { return .Keep }
+    if p.warn_after is .Some(warn) {
+        if idle_for >= warn { return .Warn(.Inactive(idle_for)) }
+    }
+    if p.long_running_after is .Some(after) {
+        let age = secs_of(session.age(now))
+        if age >= after { return .Warn(.LongRunning(age)) }
+    }
+    .Keep
+}
+
+/// Whether a session is back below every warning threshold, so its next quiet spell is reported
+/// again. Age never falls back, so a long-running session stays flagged while it lives.
+pub fn IdlePolicy.is_settled(p: IdlePolicy, session: proto.Session, now: proto.Timestamp) -> bool {
+    if !session.state.is_active() { return true }
+    let below_idle = match p.warn_after { .Some(w) => secs_of(session.idle_for(now)) < w, .None => true }
+    let below_age = match p.long_running_after { .Some(a) => secs_of(session.age(now)) < a, .None => true }
+    below_idle && below_age
+}
+
+pub fn humanize(secs: u64) -> str {
+    let h = secs / 3600
+    let m = (secs % 3600) / 60
+    let s = secs % 60
+    if h == 0 && m == 0 { return "${s}s" }
+    if h == 0 { return "${m}m" }
+    if m == 0 { return "${h}h" }
+    "${h}h ${m}m"
+}
+
+pub fn describe_idle(session: proto.Session, reason: IdleReason, stopping: bool) -> str {
+    let what: str = match session.kind {
+        .Agent => session.agent_provider_id.clone() ?? "Agent"
+        .Editor => "Editor"
+        .Task => match session.action { .Some(run) => run.label.clone(), .None => "Task" }
+        .Shell => "Shell"
+    }
+    let name = session.title.resolve(what)
+    let how_long = humanize(reason.secs())
+    match reason {
+        .Inactive(_) => if stopping { "Stopping \"$name\": idle for $how_long (sessions.idle_stop_after_secs)." } else { "\"$name\" has been idle for $how_long." }
+        .LongRunning(_) => "\"$name\" has been open for $how_long."
+    }
+}

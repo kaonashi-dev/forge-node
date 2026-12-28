@@ -34,6 +34,10 @@ pub enum TimerKind {
     PullRequestSweep
     /// Move the log to the new day's file.
     RotateLog
+    /// An editor's connect or handshake deadline, or its held state's flush.
+    EditorDue { session_id: proto.Id }
+    /// Wakes the reactor so `Core.settle_actions` sees a readiness, dependency or idle deadline.
+    ActionWake
 }
 
 @derive(Eq, Show)
@@ -130,6 +134,30 @@ pub linear struct Core {
     pub provisioning: Set<proto.Id> = Set.new()
     /// Projects with a fetch in flight.
     pub fetching: Set<proto.Id> = Set.new()
+    pub editors: Map<proto.Id, Editor> = Map.new()
+    pub editor_slots: Map<u64, proto.Id> = Map.new()
+    pub next_editor_slot: u64 = 1
+    pub editor_requests: u64 = FIRST_EDITOR_REQUEST
+    /// Editor saves and path mutations waiting for the one in flight.
+    pub file_lane: Vec<LaneOp> = []
+    pub file_lane_busy: bool = false
+    pub watchers: Vec<WatchHold> = Vec.new_linear()
+    /// The latest `WatchFiles` of each connection; an older one's resolution is acknowledged and dropped.
+    pub watch_generations: Map<u64, u64> = Map.new()
+    pub next_watch_generation: u64 = 1
+    pub task_plans: Map<u64, TaskPlan> = Map.new()
+    pub next_task_plan: u64 = 1
+    pub task_ready: Map<proto.Id, ReadySpec> = Map.new()
+    pub output_watches: Map<proto.Id, OutputWatch> = Map.new()
+    pub port_probes: Map<proto.Id, PortProbe> = Map.new()
+    pub task_waiters: Map<proto.Id, Waiter> = Map.new()
+    /// Tasks a person stopped, closed once they have exited.
+    pub close_on_exit: Set<proto.Id> = Set.new()
+    /// Running tasks a restart stopped, relaunched once exited or given up at the deadline.
+    pub restart_pending: Map<proto.Id, u64> = Map.new()
+    pub action_wake: Option<u64> = .None
+    pub idle_warned: Set<proto.Id> = Set.new()
+    pub idle_next: u64 = 0
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

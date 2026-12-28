@@ -1,0 +1,180 @@
+/// The boundary between the editor's control wire and Forge's own types: `editor_wire` carries no
+/// Forge types and `proto` no editor ones, so something converts, and nothing here decides.
+namespace daemon
+
+pub fn frame_to_proto(f: editor_wire.ViewFrame) -> proto.EditorFrame {
+    let rows: Vec<proto.EditorRow> = []
+    for r in f.rows {
+        let spans: Vec<proto.EditorSpan> = []
+        for s in r.spans { spans.push(proto.EditorSpan { text: s.text.clone(), scope: scope_to_proto(s.scope) }) }
+        let mark: Option<proto.EditorMark> = match r.mark { .Some(m) => .Some(mark_to_proto(m)), .None => .None }
+        let diagnostic: Option<proto.EditorSeverity> = match r.diagnostic { .Some(l) => .Some(level_to_proto(l)), .None => .None }
+        let row = proto.EditorRow { line: r.line, truncated: r.truncated, spans, mark, diagnostic, fold: r.fold }
+        row.fingerprint = row.content_fingerprint()
+        rows.push(row)
+    }
+    let folded: Vec<proto.EditorFold> = []
+    for x in f.folded { folded.push(proto.EditorFold { header: x.header, hidden: x.hidden }) }
+    let selection: Vec<proto.EditorRange> = []
+    for x in f.selection { selection.push(range_to_proto(x)) }
+    let extra: Vec<proto.EditorPlace> = []
+    for x in f.extra_carets { extra.push(place_to_proto(x)) }
+    let decorations: Vec<proto.EditorDecoration> = []
+    for x in f.decorations {
+        let kind: proto.EditorDecorationKind = match x.kind {
+            .Match => .Match
+            .ActiveMatch => .ActiveMatch
+            .Bracket => .Bracket
+        }
+        decorations.push(proto.EditorDecoration { kind, range: range_to_proto(x.range) })
+    }
+    proto.EditorFrame {
+        buffer_id: f.buffer_id
+        doc_version: f.doc_version
+        first_line: f.first_line
+        total_lines: f.total_lines
+        hidden_lines: f.hidden_lines
+        hidden_above: f.hidden_above
+        rows
+        clipped: f.clipped
+        folded
+        caret: place_to_proto(f.caret)
+        selection
+        extra_carets: extra
+        decorations
+    }
+}
+
+priv fn scope_to_proto(s: editor_wire.Scope) -> proto.EditorScope {
+    match s {
+        .Plain => .Plain
+        .Comment => .Comment
+        .Keyword => .Keyword
+        .ControlKeyword => .ControlKeyword
+        .String => .String
+        .Number => .Number
+        .Type => .Type
+        .Function => .Function
+        .Property => .Property
+        .Constant => .Constant
+    }
+}
+
+priv fn mark_to_proto(m: editor_wire.WireMarkKind) -> proto.EditorMark {
+    match m {
+        .Added => .Added
+        .Modified => .Modified
+        .Deleted => .Deleted
+    }
+}
+
+priv fn level_to_proto(l: editor_wire.WireSeverityLevel) -> proto.EditorSeverity {
+    match l {
+        .Error => .Error
+        .Warning => .Warning
+        .Info => .Info
+    }
+}
+
+priv fn place_to_proto(c: editor_wire.WireCaret) -> proto.EditorPlace { proto.EditorPlace { line: c.line, column: c.column } }
+
+priv fn range_to_proto(r: editor_wire.WireRange) -> proto.EditorRange {
+    proto.EditorRange { from: place_to_proto(r.from), to: place_to_proto(r.to) }
+}
+
+/// What a client sent, clamped before it reaches the editor's socket: the daemon is what a client
+/// can reach, so a burst or a paste over budget is cut here rather than allocated and forwarded.
+pub fn input_to_wire(events: [proto.EditorInputEvent]) -> Vec<editor_wire.EditorInput> {
+    let out: Vec<editor_wire.EditorInput> = []
+    for e in events {
+        if out.len() >= proto.MAX_EDITOR_INPUT_EVENTS { break }
+        match e {
+            .Key { key, modifiers } => if key_to_wire(key) is .Some(k) { out.push(.Key { key: k, modifiers }) }
+            .Text(text) => out.push(.Text(clamp_text(text)))
+            .Pointer { kind, line, column, modifiers } => {
+                let k: editor_wire.WireMouseKind = match kind {
+                    .Down => .Down
+                    .Drag => .Drag
+                    .Up => .Up
+                }
+                out.push(.Mouse { kind: k, line, column, modifiers })
+            }
+            .Wheel { lines } => out.push(.Wheel { lines })
+            .Focus(has) => out.push(.Focus(has))
+            .ToggleFold { line } => out.push(.ToggleFold { line })
+        }
+    }
+    out
+}
+
+/// Cut on a char boundary, never mid-code-point.
+priv fn clamp_text(text: str) -> str {
+    if text.len() <= proto.MAX_EDITOR_TEXT_BYTES { return text.clone() }
+    let end = text.floor_char_boundary(proto.MAX_EDITOR_TEXT_BYTES)
+    let kept: view str = text[..end]
+    kept.to_owned()
+}
+
+priv fn key_to_wire(k: proto.EditorKey) -> Option<editor_wire.WireKey> {
+    .Some(match k {
+        .Char(c) => .Char(std.text.Char.check(c)?)
+        .Enter => .Enter
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Escape => .Escape
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Insert => .Insert
+        .Function(n) => .Function(n)
+    })
+}
+
+/// A find-panel command for the editor; a pattern over the limit is refused whole, since half a
+/// pattern searches for something the person did not type.
+pub fn find_command_to_wire(c: proto.EditorFindCommand) -> Result<editor_wire.WireFindCommand, str> {
+    match c {
+        .Set { pattern, case_sensitive, whole_word, regex } => {
+            if pattern.len() > proto.MAX_EDITOR_FIND_PATTERN_BYTES { return .Err("find pattern is too long") }
+            .Ok(.Set { pattern: pattern.clone(), case_sensitive, whole_word, regex })
+        }
+        .Next => .Ok(.Next)
+        .Previous => .Ok(.Previous)
+        .Close => .Ok(.Close)
+    }
+}
+
+/// The editor's published state as a session carries it. `conflict` is the daemon's word, merged in
+/// so a later notification from the editor cannot quietly clear it.
+pub fn state_to_proto(s: editor_wire.EditorStateWire, conflict: bool) -> proto.EditorState {
+    let find: Option<proto.EditorFind> = match s.find {
+        .Some(f) => .Some(proto.EditorFind {
+            focus: f.focus, pattern: f.pattern.clone(), case_sensitive: f.case_sensitive, whole_word: f.whole_word, regex: f.regex
+            total: f.total, capped: f.capped, index: f.index, error: f.error.clone()
+        })
+        .None => .None
+    }
+    proto.EditorState {
+        path: s.path.clone()
+        line: s.line
+        column: s.column
+        dirty: s.dirty
+        read_only: s.read_only
+        document_version: s.document_version
+        top_line: s.top_line
+        visible_lines: s.visible_lines
+        total_lines: s.total_lines
+        caret_line: s.caret_line.clone()
+        selection_length: s.selection_length
+        cursor_count: s.cursor_count
+        status: s.status.clone()
+        conflict
+        find
+    }
+}
