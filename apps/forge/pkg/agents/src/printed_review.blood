@@ -29,7 +29,7 @@ pub fn prepare_review_prompt(provider: str, review: proto.StructuredReview, move
 }
 
 priv fn is_readable(path: str) -> bool needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { _ => return false }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return false
     std.sys.Fs.close_quiet(move fd)
     true
 }
@@ -101,7 +101,7 @@ pub fn read_error_text(e: std.sys.IoError) -> str {
 priv fn review_partial_error(provider: str, path: str) -> Option<str> needs { std.sys.Fs } {
     let partial = "$path.partial"
     if !is_file(partial) { return .None }
-    let bytes = capped_read(partial, MAX_REVIEW_OUTPUT) catch { _ => return .None }
+    let bytes = capped_read(partial, MAX_REVIEW_OUTPUT) ?? return .None
     for event in json_stream(bytes).values {
         if review_error(provider, event) is .Some(error) { return .Some(error) }
     }

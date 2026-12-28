@@ -10,14 +10,14 @@ pub fn capped_read(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { 
 
 /// Whether `path` is a regular file, following links, like `Path::is_file`.
 pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    let resolved = std.sys.Fs.resolve(path) catch { _ => return false }
-    let st = std.sys.Fs.stat(resolved) catch { _ => return false }
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(resolved) ?? return false
     st.kind is .File
 }
 
 /// Whether `path` is a directory, following links, like `Path::is_dir`.
 pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let resolved = std.sys.Fs.resolve(path) catch { _ => return false }
-    let st = std.sys.Fs.stat(resolved) catch { _ => return false }
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(resolved) ?? return false
     st.kind is .Dir
 }

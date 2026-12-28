@@ -173,7 +173,7 @@ pub fn command_for(program: str) -> (str, Vec<str>) needs { std.sys.Fs } {
     if head.len() < 2 || head[0] != '#' || head[1] != '!' { return none }
     let end: u64 = 2
     while end < head.len() && head[end] != '\n' { end += 1 }
-    let line = std.text.from_utf8(head.view_of()[2..end].to_vec()) catch { _ => return none }
+    let line = std.text.from_utf8(head.view_of()[2..end].to_vec()) ?? return none
     let trimmed = line.trim()
     let words: Vec<str> = []
     for word in trimmed.split(" ") {
@@ -191,7 +191,7 @@ pub fn command_for(program: str) -> (str, Vec<str>) needs { std.sys.Fs } {
 }
 
 priv fn read_head(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { _ => return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
     let st = std.sys.Fs.stat_fd(fd) catch { _ => {
         std.sys.Fs.close_quiet(move fd)
         return .None

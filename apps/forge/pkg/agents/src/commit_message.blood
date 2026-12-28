@@ -65,8 +65,8 @@ pub fn opencode_current_model(env: proto.ResolvedEnvironment) -> Option<str> nee
     let path = std.path.join(state_dir, "opencode/model.json")
     // A FIFO under that name would block `open` forever.
     if !is_file(path) { return .None }
-    let bytes = capped_read(path, MAX_STATE_FILE) catch { _ => return .None }
-    let state = std.json.Value.parse_bytes(bytes) catch { _ => return .None }
+    let bytes = capped_read(path, MAX_STATE_FILE) ?? return .None
+    let state = std.json.Value.parse_bytes(bytes) ?? return .None
     let .Some(recent) = state.get_view("recent") else { return .None }
     let .Some(current) = recent.at_view(0) else { return .None }
     let .Some(provider) = json_str(current, "providerID") else { return .None }

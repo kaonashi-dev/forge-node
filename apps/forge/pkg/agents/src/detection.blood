@@ -110,7 +110,7 @@ pub fn find_executable(name: str, path_entries: Vec<str>) -> Option<str> needs {
 
 /// A regular file with any executable bit set, following links.
 priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
-    let resolved = std.sys.Fs.resolve(path) catch { _ => return false }
-    let st = std.sys.Fs.stat(resolved) catch { _ => return false }
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(resolved) ?? return false
     st.kind is .File && (st.mode & 73) != 0
 }
