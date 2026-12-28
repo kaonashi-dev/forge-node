@@ -266,6 +266,8 @@ pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher)
         core.pump_due()
         core.sweep_clients()
         core.settle_actions()
+        core.settle_pr_agents()
+        core.settle_handoffs()
     }
 }
 
@@ -365,6 +367,7 @@ pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.P
             .ActionWake => {}
             .PromptSubmit { terminal_id } => core.submit_prompt(terminal_id)
             .UsageSweep => core.on_usage_timer()
+            .PrAgentDue => {}
         }
     }
 }

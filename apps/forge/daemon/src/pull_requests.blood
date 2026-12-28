@@ -894,6 +894,7 @@ pub fn Core.submit_pull_request_draft(mut core: Core, session_id: proto.Id, move
     }
     let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("no session ${session_id.text()}")) }
     let workspace_id = s.workspace_id
+    if core.hand_pr_draft_over(session_id, draft) { return .Ok(.Ack) }
     core.broadcast(proto.DaemonEvent.PullRequestDraftReady { workspace_id, session_id, draft })
     .Ok(.Ack)
 }

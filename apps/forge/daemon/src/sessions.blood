@@ -74,20 +74,28 @@ pub fn Core.create_shell(mut core: Core, reply: Reply, kind: proto.ClientKind, m
         return .Later
     }
     let .CreateShellSession { workspace_id, parent, role, title } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a shell request"))) }
-    let title: Option<str> = match title { .Some(t) => if t.trim().is_empty() { .None } else { .Some(t.trim()) }, .None => .None }
-    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
-    if core.removing.contains(workspace_id) {
-        return .Now(.Err(proto.ProtocolError.conflict("the workspace is being removed; no session can start in it")))
+    match core.start_shell(reply, workspace_id, parent, role, title) {
+        .Ok(_) => .Later
+        .Err(e) => .Now(.Err(e))
     }
-    let placed = core.graph_placement(parent, workspace_id)
-    let (parent_id, root) = match placed { .Ok(p) => p, .Err(e) => return .Now(.Err(e)) }
+}
+
+/// Queues a shell's spawn and returns its minted id; `reply` is answered when the spawn lands.
+/// Needs the login-shell environment.
+pub fn Core.start_shell(mut core: Core, reply: Reply, workspace_id: proto.Id, parent: Option<proto.Id>, role: proto.SessionRole, title: Option<str>) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let title: Option<str> = match title { .Some(t) => if t.trim().is_empty() { .None } else { .Some(t.trim()) }, .None => .None }
+    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    if core.removing.contains(workspace_id) {
+        return .Err(proto.ProtocolError.conflict("the workspace is being removed; no session can start in it"))
+    }
+    let (parent_id, root) = core.graph_placement(parent, workspace_id)?
     let id = new_id()
     let now = proto.Timestamp.now()
     let session = proto.Session {
         id
         workspace_id
         kind: .Shell
-        role
+        role: role.clone()
         parent_session_id: parent_id
         root_session_id: root ?? id
         terminal_id: .None
@@ -107,9 +115,9 @@ pub fn Core.create_shell(mut core: Core, reply: Reply, kind: proto.ClientKind, m
     let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
     if !core.jobs.submit(Job.Spawn { reply: .Some(reply), session_id: id, spec, size, base_commit_of: .Some(ws.path.clone()) }) {
         let _ = core.launches.remove(id)
-        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+        return .Err(proto.ProtocolError.internal("the daemon is shutting down"))
     }
-    .Later
+    .Ok(id)
 }
 
 /// A spawn answered. A new session gets its row now, then runs; a restart only runs. A session
@@ -367,8 +375,8 @@ pub fn Core.kill_targets(core: Core, only: Option<Vec<proto.Id>>) -> Vec<(i32, i
     out
 }
 
-/// A shell child under `parent`, in the parent's workspace or a named one. Agent children and a
-/// new managed worktree need subsystems this build does not carry.
+/// A shell child under `parent`, in the parent's workspace, a named one or a new managed worktree.
+/// Agent children are `agents_intercept`'s.
 pub fn Core.create_child(mut core: Core, reply: Reply, kind: proto.ClientKind, parent: proto.Id, child: proto.SessionKind, role: proto.SessionRole, policy: proto.ChildWorkspacePolicy) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     let .Some(p) = core.sessions.get_view(parent) else { return .Now(.Err(proto.ProtocolError.not_found("parent session"))) }
     let parent_workspace = p.workspace_id
@@ -378,7 +386,14 @@ pub fn Core.create_child(mut core: Core, reply: Reply, kind: proto.ClientKind, p
             if !core.workspaces.contains(ws) { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
             ws
         }
-        .NewManagedWorktree { .. } => return .Now(.Err(not_available("CreateChildSession in a new managed worktree")))
+        .NewManagedWorktree { branch_hint, base } => {
+            if !(child is .Shell) { return .Now(.Err(not_available("CreateChildSession of a ${child.name()} session"))) }
+            if core.env.is_none() {
+                core.env_waiters.push(Deferred { reply, kind, request: .CreateChildSession { parent_session_id: parent, kind: child, provider_id: .None, profile_id: .None, role: role.clone(), workspace_policy: policy.clone(), initial_prompt: .None } })
+                return .Later
+            }
+            return core.child_in_new_worktree(reply, ChildPlan { parent, kind: .Shell, role: role.clone() }, branch_hint, base)
+        }
     }
     match child {
         .Shell => core.create_shell(reply, kind, proto.Request.CreateShellSession { workspace_id, parent: .Some(parent), role: role.clone() })

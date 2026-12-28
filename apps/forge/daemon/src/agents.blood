@@ -540,6 +540,9 @@ pub fn Core.create_agent_child(mut core: Core, reply: Reply, kind: proto.ClientK
     let .CreateChildSession { parent_session_id, provider_id, profile_id, role, workspace_policy, initial_prompt, .. } = move request else {
         return .Now(.Err(proto.ProtocolError.internal("not a child request")))
     }
+    if workspace_policy is .NewManagedWorktree { branch_hint, base } {
+        return core.child_in_new_worktree(reply, ChildPlan { parent: parent_session_id, kind: .Agent, provider_id, profile_id, role, initial_prompt }, branch_hint, base)
+    }
     match core.agent_child(.Some(reply), parent_session_id, provider_id, profile_id, role, workspace_policy, initial_prompt) {
         .Ok(_) => .Later
         .Err(e) => .Now(.Err(e))

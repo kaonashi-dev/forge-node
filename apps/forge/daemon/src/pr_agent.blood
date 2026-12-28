@@ -1,0 +1,231 @@
+/// `OpenPullRequestWithAgent`: a background agent drafts the pull request, then the daemon
+/// commits, pushes and opens it under the workspace's `opening` hold. The agent's session is
+/// stopped and closed as soon as it hands its draft over, gives up or runs out of time.
+namespace daemon
+
+priv const AGENT_TITLE: str = "Open PR"
+priv const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 600
+
+@derive(Eq, Show)
+pub struct PrAgentAsk {
+    pub workspace_id: proto.Id
+    pub provider_id: str
+    pub profile_id: Option<proto.Id>
+    pub draft: bool
+}
+
+/// What the draft was written against: the branch, its commit, and every uncommitted change down
+/// to its patch, so a checkout that moved while the agent wrote is never published.
+@derive(Eq, Show)
+pub struct CheckoutPrint {
+    pub branch: Option<str>
+    pub head: Option<str>
+    pub dirty: bool
+    pub truncated: bool
+    pub files: str
+}
+
+@derive(Eq, Show)
+pub struct PrAgentRead {
+    pub prompt: str
+    pub print: CheckoutPrint
+}
+
+@derive(Eq, Show)
+pub struct PrAgent {
+    pub workspace_id: proto.Id
+    pub path: str
+    pub draft: bool
+    pub drafted: CheckoutPrint
+    pub deadline: u64
+    pub timeout_secs: u64
+    /// Set once the agent is being stopped: the draft it handed over, or why there is none.
+    pub outcome: Option<Result<proto.PullRequestDraft, str>> = .None
+    pub stopping: bool = false
+}
+
+pub fn checkout_print(status: git.RepoStatus, diff: proto.WorkspaceDiff) -> CheckoutPrint {
+    let text: str = ""
+    for f in diff.files {
+        text.push(f.path)
+        text.push("\u{0}${f.additions}\u{0}${f.deletions}\u{0}")
+        text.push(f.patch)
+        text.push("\u{0}")
+    }
+    CheckoutPrint { branch: status.branch.clone(), head: status.head.clone(), dirty: status.dirty, truncated: diff.truncated, files: sha256_hex(std.bytes.of_str(text)) }
+}
+
+priv fn read_checkout(path: str) -> (git.RepoStatus, proto.WorkspaceDiff) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { git.Error } {
+    let diff = git.working_tree_diff(path, .None, git.DIFF_CONTEXT_LINES)?
+    (git.status(path)?, diff)
+}
+
+/// On a worker: the agent's prompt and the print of the checkout it describes, or why there is
+/// nothing to propose.
+pub fn read_for_pr_agent(workspace_id: proto.Id, path: str, system_prompt: str) -> Result<PrAgentRead, proto.ProtocolError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let read = try read_checkout(path)
+    let (status, diff) = match move read {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(proto.ProtocolError.invalid_request(e.text()))
+    }
+    let default_branch = (try git.default_branch(path)).ok() ?? .None
+    let on_default = proto.branch_step(status.branch, default_branch, .None).is_err()
+    if diff.files.is_empty() && on_default {
+        return .Err(proto.ProtocolError.invalid_request("nothing to propose: this checkout is on its default branch with no uncommitted changes"))
+    }
+    let print = checkout_print(status, diff)
+    diff.workspace_id = workspace_id
+    let prompt = proto.agent_prompt(system_prompt, diff, proto.BranchFacts { default_branch, ahead: status.ahead })
+    .Ok(PrAgentRead { prompt, print })
+}
+
+/// On a worker, after the agent is gone: refuses a checkout that is not the one the draft
+/// describes, then commits (when there is anything to commit), pushes and opens.
+pub fn publish_pr_draft(path: str, drafted: CheckoutPrint, pr: proto.PullRequestDraft, draft: bool, cli: git.GhCli, push_timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let now: Option<CheckoutPrint> = match (try read_checkout(path)) {
+        .Ok(pair) => .Some(checkout_print(pair.0, pair.1))
+        .Err(_) => .None
+    }
+    let now_truncated = match now { .Some(p) => p.truncated, .None => false }
+    if drafted.truncated || now_truncated {
+        return .Err("the checkout is over the diff budget, so Forge cannot prove it stayed the same while the agent was drafting; nothing was committed or pushed")
+    }
+    if now != .Some(drafted.clone()) {
+        return .Err("the checkout changed while the agent was drafting (branch, commit or uncommitted files); nothing was committed or pushed, so open the pull request again")
+    }
+    let commit: Option<proto.CommitPlan> = if drafted.dirty {
+        .Some(proto.CommitPlan { branch: if pr.branch.trim().is_empty() { .None } else { .Some(pr.branch.clone()) }, message: pr.commit_message.clone() })
+    } else { .None }
+    open_pull_request(path, pr.title, pr.body, .None, draft, commit, cli, push_timeout_ms)
+}
+
+// ---- Reactor side
+
+pub fn Core.open_pull_request_with_agent(mut core: Core, reply: Reply, kind: proto.ClientKind, move ask: PrAgentAsk) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if !core.agents_ready() {
+        let PrAgentAsk { workspace_id, provider_id, profile_id, draft } = move ask
+        core.defer_until_agents_ready(Deferred { reply, kind, request: .OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft } })
+        return .Later
+    }
+    let .Some(w) = core.workspaces.get_view(ask.workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if core.gitops.opening.contains(ask.workspace_id) { return .Now(.Ok(.Ack)) }
+    let job = GitJob.PrAgentRead { reply, ask: ask.clone(), path: w.path.clone(), system_prompt: core.config.str_at("pull_requests.system_prompt") }
+    if !core.jobs.submit(Job.Git(job)) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+pub fn Core.on_pr_agent_read(mut core: Core, reply: Reply, move ask: PrAgentAsk, path: str, move read: Result<PrAgentRead, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let PrAgentRead { prompt, print } = match move read {
+        .Ok(r) => r
+        .Err(e) => {
+            core.respond(reply, .Err(e), true)
+            return
+        }
+    }
+    let workspace_id = ask.workspace_id
+    if !core.gitops.opening.insert(workspace_id) {
+        core.respond(reply, .Ok(.Ack), true)
+        return
+    }
+    core.respond(reply, .Ok(.Ack), true)
+    let options = proto.AgentLaunchOptions { model: core.config.opt_str_at("pull_requests.model"), effort: core.config.opt_str_at("pull_requests.effort") }
+    let launch = AgentLaunch { workspace_id, provider_id: ask.provider_id.clone(), profile_id: ask.profile_id, initial_prompt: .Some(prompt), options, title: .Some(AGENT_TITLE), background: true }
+    let session_id = match core.launch_agent(.None, launch) {
+        .Ok(id) => id
+        .Err(e) => {
+            core.pr_agent_failed(workspace_id, .None, "the agent did not start: ${e.message}")
+            return
+        }
+    }
+    let configured = core.config.int_at("pull_requests.timeout_secs")
+    let timeout_secs = if configured == 0 { DEFAULT_AGENT_TIMEOUT_SECS } else { configured }
+    let deadline = std.sys.Clock.now() + timeout_secs * 1_000_000_000
+    core.gitops.pr_agents.insert(session_id, PrAgent { workspace_id, path: path.clone(), draft: ask.draft, drafted: print, deadline, timeout_secs })
+    core.timers.push(Timer { at: deadline, kind: .PrAgentDue })
+}
+
+/// The draft of a background agent goes to its opener, never to the clients. False when
+/// `session_id` is not one.
+pub fn Core.hand_pr_draft_over(mut core: Core, session_id: proto.Id, draft: proto.PullRequestDraft) -> bool {
+    let .Some(agent) = core.gitops.pr_agents.get_view(session_id) else { return false }
+    let waiting = agent.outcome.is_none()
+    if waiting { let _ = core.gitops.pr_agents.modify(session_id) { a => a.outcome = .Some(.Ok(draft.clone())) } }
+    true
+}
+
+/// The end of every reactor turn: an agent that handed over, stopped, went away or ran out of
+/// time is stopped; once its session has ended it is closed and the draft published or the
+/// failure reported.
+pub fn Core.settle_pr_agents(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if core.gitops.pr_agents.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let ids: Vec<proto.Id> = []
+    for k in core.gitops.pr_agents.keys_view() { ids.push(k) }
+    for id in ids {
+        let .Some(agent) = core.gitops.pr_agents.get_cloned(id) else { continue }
+        let ended: Option<bool> = match core.sessions.get_view(id) { .Some(s) => .Some(s.state.is_terminal()), .None => .None }
+        if agent.outcome.is_none() {
+            let why: Option<str> = match ended {
+                .None => if core.launches.contains(id) { .None } else { .Some("the agent's session was closed") }
+                .Some(true) => .Some("the agent stopped without handing a draft over")
+                .Some(false) => .None
+            }
+            let failure: Option<str> = if why.is_some() { why } else if now >= agent.deadline { .Some("the agent handed no draft over within ${agent.timeout_secs} s") } else { .None }
+            let .Some(reason) = failure else { continue }
+            let _ = core.gitops.pr_agents.modify(id) { a => a.outcome = .Some(.Err(reason.clone())) }
+        }
+        match ended {
+            .Some(false) => {
+                if !agent.stopping {
+                    let _ = core.gitops.pr_agents.modify(id) { a => a.stopping = true }
+                    let _ = core.kill_session(id)
+                }
+                continue
+            }
+            .Some(true) => {
+                if core.close_session(id) is .Err(e) { core.log.warn("could not close a pull-request agent: ${e.message}") }
+            }
+            .None => { let _ = core.launches.remove(id) }
+        }
+        let .Some(done) = core.gitops.pr_agents.remove(id) else { continue }
+        let PrAgent { workspace_id, path, draft, drafted, outcome, .. } = move done
+        match move outcome {
+            .Some(.Ok(pr)) => core.publish_pr_agent_draft(workspace_id, id, move path, move drafted, move pr, draft)
+            .Some(.Err(why)) => core.pr_agent_failed(workspace_id, .Some(id), why)
+            .None => core.pr_agent_failed(workspace_id, .Some(id), "the agent's session ended")
+        }
+    }
+}
+
+priv fn Core.publish_pr_agent_draft(mut core: Core, workspace_id: proto.Id, session_id: proto.Id, move path: str, move drafted: CheckoutPrint, move pr: proto.PullRequestDraft, draft: bool) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let timeout = core.config.int_at("git.fetch_timeout_secs")
+    let job = GitJob.PrAgentPublish {
+        workspace_id
+        session_id
+        path
+        drafted
+        pr
+        draft
+        cli: core.gh_cli()
+        push_timeout_ms: if timeout == 0 { git.GIT_NETWORK_TIMEOUT_MS } else { timeout * 1000 }
+    }
+    if !core.jobs.submit(Job.Git(job)) { core.pr_agent_failed(workspace_id, .Some(session_id), "the daemon is shutting down") }
+}
+
+pub fn Core.on_pr_agent_opened(mut core: Core, workspace_id: proto.Id, session_id: proto.Id, move opened: Result<str, str>, status: Option<git.RepoStatus>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let _ = core.gitops.opening.remove(workspace_id)
+    if status is .Some(s) { core.apply_status(workspace_id, s) }
+    match move opened {
+        .Ok(url) => {
+            core.broadcast(proto.DaemonEvent.PullRequestOpened { workspace_id, url: .Some(url), error: .None, session_id: .Some(session_id) })
+            core.gitops.cache.invalidate()
+            core.refresh_pull_requests_in_background(true)
+        }
+        .Err(why) => core.broadcast(proto.DaemonEvent.PullRequestOpened { workspace_id, url: .None, error: .Some(why), session_id: .Some(session_id) })
+    }
+}
+
+priv fn Core.pr_agent_failed(mut core: Core, workspace_id: proto.Id, session_id: Option<proto.Id>, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let _ = core.gitops.opening.remove(workspace_id)
+    core.broadcast(proto.DaemonEvent.PullRequestOpened { workspace_id, url: .None, error: .Some(why.clone()), session_id })
+}

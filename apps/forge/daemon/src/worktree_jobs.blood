@@ -3,7 +3,7 @@
 namespace daemon
 
 pub enum WorktreeJob {
-    Create { reply: Reply, project_id: proto.Id, git_root: str, branch: str, base: Option<str>, name: Option<str>, project_dir: str, taken: Set<str> }
+    Create { reply: Reply, project_id: proto.Id, git_root: str, branch: str, base: Option<str>, name: Option<str>, project_dir: str, taken: Set<str>, child: Option<ChildPlan> = .None }
     /// Unforced: the pre-checks. Forced: the workspace's sessions are killed first.
     RemoveCheck { reply: Reply, workspace_id: proto.Id, git_root: str, path: str, force: bool, running: bool, groups: Vec<(i32, i32)>, grace_ns: u64 }
     /// After the rows are gone: a managed worktree leaves the disk, an unmanaged one only git's
@@ -40,7 +40,7 @@ pub struct RescanResult {
 pub enum WorktreeDone {
     Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError> }
     /// The worktree's path as created and canonical.
-    Created { reply: Reply, project_id: proto.Id, branch: str, name: Option<str>, created: Result<(str, str), proto.ProtocolError> }
+    Created { reply: Reply, project_id: proto.Id, branch: str, name: Option<str>, created: Result<(str, str), proto.ProtocolError>, child: Option<ChildPlan> }
     /// The canonical path the tombstone is written under.
     RemoveChecked { reply: Reply, workspace_id: proto.Id, force: bool, checked: Result<str, proto.ProtocolError> }
     Rescanned { reply: Option<Reply>, project_id: proto.Id, rescan: Result<RescanResult, str> }
@@ -61,7 +61,7 @@ pub fn worktree_git_err(e: git.Error) -> proto.ProtocolError {
 
 pub fn run_worktree_job(move job: WorktreeJob, log: Log) -> WorktreeDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, Posix } {
     match move job {
-        .Create { reply, project_id, git_root, branch, base, name, project_dir, taken } => .Created { reply, project_id, branch: branch.clone(), name: name.clone(), created: create_worktree_on_disk(git_root, branch, base, name, project_dir, move taken) }
+        .Create { reply, project_id, git_root, branch, base, name, project_dir, taken, child } => .Created { reply, project_id, branch: branch.clone(), name: name.clone(), created: create_worktree_on_disk(git_root, branch, base, name, project_dir, move taken), child }
         .RemoveCheck { reply, workspace_id, git_root, path, force, running, groups, grace_ns } => {
             let checked: Result<str, proto.ProtocolError> = if force {
                 kill_groups_blocking(groups, grace_ns, log)
@@ -117,7 +117,7 @@ pub fn run_worktree_job(move job: WorktreeJob, log: Log) -> WorktreeDone needs {
 pub fn Core.on_worktree_done(mut core: Core, move done: WorktreeDone) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     match move done {
         .Answered { reply, body } => core.respond(reply, body, true)
-        .Created { reply, project_id, branch, name, created } => core.on_worktree_created(reply, project_id, branch, name, move created)
+        .Created { reply, project_id, branch, name, created, child } => core.on_worktree_created(reply, project_id, branch, name, move created, move child)
         .RemoveChecked { reply, workspace_id, force, checked } => core.on_remove_checked(reply, workspace_id, force, move checked)
         .Rescanned { reply, project_id, rescan } => core.on_rescanned(reply, project_id, move rescan)
         .IgnoresNormalized { reply, project_id, normalized } => core.on_ignores_normalized(reply, project_id, move normalized)

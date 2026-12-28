@@ -1,0 +1,79 @@
+namespace daemon
+
+priv fn pr_git(repo: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    let out = git.run_git(repo, args)?
+    let _ = out.ok(args)?
+}
+
+priv fn pr_repo(path: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    pr_git(path, ["-c", "init.defaultBranch=main", "init", "-q"])?
+    pr_git(path, ["config", "user.email", "test@example.com"])?
+    pr_git(path, ["config", "user.name", "Forge Test"])?
+    pr_git(path, ["config", "commit.gpgsign", "false"])?
+    std.sys.Fs.write(std.path.join(path, "README.md"), std.bytes.of_str("hello\n"))?
+    pr_git(path, ["add", "."])?
+    pr_git(path, ["commit", "-qm", "init"])?
+}
+
+priv fn pr_draft_named(branch: str) -> proto.PullRequestDraft {
+    proto.PullRequestDraft { title: "Draft title", body: "Draft body", branch: branch.clone(), commit_message: "Add the draft file" }
+}
+
+test "a clean default branch has nothing to propose and a change is in the agent's prompt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-pr-agent-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        pr_repo(repo)?
+        let ws = proto.Id { hi: 1, lo: 1 }
+        let clean = read_for_pr_agent(ws, repo, "")
+        assert clean.err() is .Some(e) && e.code == .InvalidRequest && e.message.contains("nothing to propose")
+        std.sys.Fs.write(std.path.join(repo, "draft.txt"), std.bytes.of_str("drafted\n"))?
+        let .Ok(read) = read_for_pr_agent(ws, repo, "Write it short.") else {
+            assert false
+            return
+        }
+        assert read.prompt.starts_with("Write it short.")
+        assert read.prompt.contains("`draft.txt`")
+        assert read.prompt.contains("`pr_draft`")
+        assert read.print.dirty
+        assert read.print.branch == .Some("main")
+    }
+}
+
+test "a checkout print changes with an uncommitted edit, not with a second read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-pr-agent-print")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        pr_repo(repo)?
+        std.sys.Fs.write(std.path.join(repo, "draft.txt"), std.bytes.of_str("drafted\n"))?
+        let first = checkout_print(git.status(repo)?, git.working_tree_diff(repo, .None, git.DIFF_CONTEXT_LINES)?)
+        let again = checkout_print(git.status(repo)?, git.working_tree_diff(repo, .None, git.DIFF_CONTEXT_LINES)?)
+        assert first == again
+        std.sys.Fs.write(std.path.join(repo, "draft.txt"), std.bytes.of_str("drafted twice\n"))?
+        let edited = checkout_print(git.status(repo)?, git.working_tree_diff(repo, .None, git.DIFF_CONTEXT_LINES)?)
+        assert edited != first
+        assert edited.branch == first.branch && edited.head == first.head
+    }
+}
+
+test "a draft is not published once the checkout moved under it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-pr-agent-moved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = dir.path()
+        pr_repo(repo)?
+        std.sys.Fs.write(std.path.join(repo, "draft.txt"), std.bytes.of_str("drafted\n"))?
+        let .Ok(read) = read_for_pr_agent(proto.Id { hi: 1, lo: 1 }, repo, "") else {
+            assert false
+            return
+        }
+        std.sys.Fs.write(std.path.join(repo, "unrelated.txt"), std.bytes.of_str("typed meanwhile\n"))?
+        let gh = std.path.join(dir.path(), "no-gh")
+        let published = publish_pr_draft(repo, read.print, pr_draft_named("agent/moved"), false, git.GhCli { executable: gh }, 1000)
+        assert published.err() is .Some(why) && why.contains("checkout changed")
+        assert git.current_branch(repo)? == .Some("main")
+        assert git.status(repo)?.dirty
+    }
+}

@@ -1,0 +1,76 @@
+/// Child sessions started somewhere their parent is not yet: in a new managed worktree, and the
+/// children `SendContext` spawns, whose envelope is recorded once the child's row exists.
+namespace daemon
+
+priv const CHILD_BRANCH_PREFIX: str = "forge/child-"
+priv const CHILD_BRANCH_ID_CHARS: u64 = 12
+
+@derive(Eq, Show)
+pub struct ChildPlan {
+    pub parent: proto.Id
+    pub kind: proto.SessionKind
+    pub provider_id: Option<str> = .None
+    pub profile_id: Option<proto.Id> = .None
+    pub role: proto.SessionRole = .Generic
+    pub initial_prompt: Option<str> = .None
+    pub envelope: Option<proto.ContextEnvelope> = .None
+}
+
+/// The hint as given, else a name unique to this call: the tail of a fresh id is random.
+pub fn child_branch(hint: Option<str>, id: proto.Id) -> str {
+    if hint is .Some(h) && !h.trim().is_empty() { return h.clone() }
+    let text = id.text()
+    let tail: view str = text[text.len() - CHILD_BRANCH_ID_CHARS..]
+    let branch: str = CHILD_BRANCH_PREFIX
+    branch.push(tail)
+    branch
+}
+
+/// Creates the worktree in the parent's project, then launches the child in it; the request is
+/// answered by the launch. Call once the launch can be built (`agents_ready` for an agent).
+pub fn Core.child_in_new_worktree(mut core: Core, reply: Reply, move plan: ChildPlan, branch_hint: Option<str>, base: Option<str>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(p) = core.sessions.get_view(plan.parent) else { return .Now(.Err(proto.ProtocolError.not_found("parent session"))) }
+    let .Some(ws) = core.workspaces.get_view(p.workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let project_id = ws.project_id
+    match plan.kind {
+        .Shell => {}
+        .Agent => if plan.provider_id.is_none() { return .Now(.Err(proto.ProtocolError.invalid_request("agent session needs a provider"))) }
+        other => return .Now(.Err(proto.ProtocolError.invalid_request("a child session is a shell or an agent, not ${other.name()}")))
+    }
+    core.create_worktree_then(reply, project_id, child_branch(branch_hint, new_id()), base, .None, .Some(plan))
+}
+
+/// Launches `plan` under its parent in `workspace_id` and returns the minted id; `reply` is
+/// answered `SessionCreated` when the spawn lands.
+pub fn Core.launch_child(mut core: Core, reply: Reply, workspace_id: proto.Id, move plan: ChildPlan) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let ChildPlan { parent, kind, provider_id, profile_id, role, initial_prompt, envelope } = move plan
+    let id = match kind {
+        .Shell => core.start_shell(reply, workspace_id, .Some(parent), role, .None)?
+        .Agent => {
+            let .Some(provider) = provider_id else { return .Err(proto.ProtocolError.invalid_request("agent session needs a provider")) }
+            core.launch_agent(.Some(reply), AgentLaunch { workspace_id, provider_id: provider, profile_id, parent: .Some(parent), role, initial_prompt })?
+        }
+        other => return .Err(proto.ProtocolError.invalid_request("a child session is a shell or an agent, not ${other.name()}"))
+    }
+    if move envelope is .Some(e) {
+        let e = e
+        e.target_session_id = .Some(id)
+        core.handoffs.insert(id, e)
+    }
+    .Ok(id)
+}
+
+/// The end of every reactor turn: an envelope is recorded once its child's row exists, and dropped
+/// with a launch that never produced one.
+pub fn Core.settle_handoffs(mut core: Core) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if core.handoffs.is_empty() { return }
+    let ids: Vec<proto.Id> = []
+    for k in core.handoffs.keys_view() {
+        if core.sessions.contains(k) || !core.launches.contains(k) { ids.push(k) }
+    }
+    for id in ids {
+        let .Some(envelope) = core.handoffs.remove(id) else { continue }
+        if !core.sessions.contains(id) { continue }
+        if (try core.db.insert_envelope(envelope)) is .Err(e) { core.log.warn("could not record a context handoff: ${e.text()}") }
+    }
+}
