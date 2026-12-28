@@ -108,7 +108,7 @@ test "a handoff names its source and sections and cites the transcript" {
 
 test "a context paste follows the terminal's bracketed-paste mode and adds no newline" {
     let plain = encode_context_paste("review this\n", "Planner", proto.TermModes {})
-    let text = std.text.from_utf8(plain.clone())?
+    let text = std.text.from_utf8(plain)?
     assert text == "Forge context from Planner: review this\n"
     let bracketed = encode_context_paste("review this\n", "Planner", proto.TermModes { bracketed_paste: true })
     let n = bracketed.len()

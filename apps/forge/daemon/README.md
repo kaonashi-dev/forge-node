@@ -63,9 +63,21 @@ returns an `Answer`:
    `cli_skips`.
 6. Tests beside it in `<subsystem>_tests.blood`, against real files, sockets and processes.
 
+## Agent sessions
+
+`Core.launch_agent(reply, AgentLaunch { .. })` (`agents.blood`) is the one way to start an agent:
+it validates the provider, profile and launch options, builds the complete spawn spec on the
+reactor and returns the minted session id; the row appears, and `reply` is answered
+`SessionCreated`, when the spawn job comes back. It refuses until `agents_ready` (the
+login-shell environment is captured and the first detection pass answered); a request handler
+that arrives earlier parks itself with `defer_until_agents_ready`. `agents_intercept` runs before
+`dispatch` matches: the `[orchestration] cross_profile` and person-only refusals, the snapshot's
+agent fields, and the agent arms of `RestartSession` and `CreateChildSession`.
+
 ## Not in this build yet
 
 Every `Request` without an arm answers `Internal: "<Variant> is not available in this build
-yet"`. Startup does not run worktree reconciliation, agent detection, the idle sweeper or the
-pull-request sweeper; the snapshot's providers, external agents, pull requests, runs, spec runs
-and usage are empty. `migrate-home` and the `session` / `context` CLIs are refused.
+yet"`. Startup does not run worktree reconciliation, the idle sweeper or the pull-request
+sweeper; the snapshot's pull requests, runs and spec runs are empty, and external-agent
+discovery sees no orphaned managed worktrees. `migrate-home` and the `session` / `context` CLIs
+are refused.

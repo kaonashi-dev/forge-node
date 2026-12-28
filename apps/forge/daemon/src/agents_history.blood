@@ -364,7 +364,7 @@ pub fn Core.send_context(mut core: Core, reply: Reply, kind: proto.ClientKind, m
                     core.defer_until_agents_ready(Deferred { reply, kind, request: deferred })
                     return .Later
                 }
-                core.agent_child(.Some(reply), source_session_id, sp.provider_id.clone(), sp.profile_id, sp.role.clone(), sp.workspace_policy.clone(), .Some(paste))
+                core.agent_child(.Some(reply), source_session_id, sp.provider_id, sp.profile_id, sp.role, sp.workspace_policy, .Some(paste))
             }
             other => return .Now(.Err(proto.ProtocolError.invalid_request("SendContext can spawn an agent child, not a ${other.name()} session")))
         }

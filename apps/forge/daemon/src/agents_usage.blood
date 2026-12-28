@@ -67,7 +67,7 @@ pub fn Core.list_provider_usage(mut core: Core, reply: Reply) -> Answer needs { 
     core.agents.usage_waiters.push(reply)
     core.sweep_usage()
     if !core.agents.usage_collecting {
-        let _ = try core.agents.usage_waiters.pop()
+        core.agents.usage_waiters.truncate(core.agents.usage_waiters.len() - 1)
         return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
     }
     .Later
@@ -124,7 +124,7 @@ pub fn Core.usage_analytics(mut core: Core, reply: Reply, kind: proto.ClientKind
     core.agents.analytics.waiters.push((reply, days))
     if core.agents.analytics.scanning.is_none() {
         if !core.start_analytics(days) {
-            let _ = try core.agents.analytics.waiters.pop()
+            core.agents.analytics.waiters.truncate(core.agents.analytics.waiters.len() - 1)
             return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
         }
     }

@@ -80,14 +80,14 @@ priv fn Core.audit(mut core: Core, context: proto.Id, caller: Option<proto.Id>, 
 /// `SendSessionPrompt`: CR only while the agent is hook-confirmed idle, even for `Now`; one
 /// queued prompt per session, bound to the terminal generation it was accepted for.
 pub fn Core.send_prompt(mut core: Core, caller: Option<proto.Id>, session_id: proto.Id, text: str, submit: bool, when: proto.PromptDelivery) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
-    let text = clean_prompt(text)?
+    let cleaned = clean_prompt(text)?
     if when is .Unknown { return .Err(proto.ProtocolError.invalid_request("unknown prompt delivery policy")) }
     let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
     let .Some(terminal) = s.terminal_id else { return .Err(proto.ProtocolError.precondition_failed("target has no live terminal")) }
     let live = s.state.is_active()
     let stale = match core.agents.pending_prompts.get_view(session_id) { .Some(slot) => slot.terminal != terminal || !live, .None => false }
     if stale { let _ = core.agents.pending_prompts.remove(session_id) }
-    let pending = PendingPrompt { text, submit, terminal, context: new_id() }
+    let pending = PendingPrompt { text: cleaned, submit, terminal, context: new_id() }
     let _ = core.check_prompt_target(session_id, when, pending, true)?
     if caller is .Some(id) && !core.sessions.contains(id) { return .Err(proto.ProtocolError.not_found("caller session")) }
     core.audit(pending.context, caller, session_id, "Session prompt (accepted, not proof of delivery)", pending.text)?
@@ -158,16 +158,14 @@ pub fn Core.hold_input(mut core: Core, terminal_id: proto.Id, bytes: [u8]) -> bo
 /// `SendShellCommand`: one line, pasted with its CR only while the shell's own process group
 /// owns the terminal's foreground; a running job is never typed into.
 pub fn Core.send_shell_command(mut core: Core, caller: Option<proto.Id>, session_id: proto.Id, command: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let command = clean_command(command)?
+    let line = clean_command(command)?
     if caller is .Some(id) && !core.sessions.contains(id) { return .Err(proto.ProtocolError.not_found("caller session")) }
     let terminal = core.shell_terminal(session_id)?
     core.check_shell_prompt(terminal)?
     let context = new_id()
-    core.audit(context, caller, session_id, "Shell command (accepted, not proof of execution)", command)?
-    if core.shell_terminal(session_id)? != terminal { return .Err(proto.ProtocolError.precondition_failed("target terminal changed")) }
-    core.check_shell_prompt(terminal)?
+    core.audit(context, caller, session_id, "Shell command (accepted, not proof of execution)", line)?
     let modes = match core.terminals.get_view(terminal) { .Some(t) => t.engine.modes(), .None => return .Err(proto.ProtocolError.not_found("terminal")) }
-    let bytes = term.paste(command, modes)
+    let bytes = term.paste(line, modes)
     bytes.push('\r')
     if core.write_pty(terminal, bytes) is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, e.message.clone())) }
     .Ok(delivery(context, true, true))

@@ -97,7 +97,7 @@ pub fn Core.agents_startup(mut core: Core) needs { std.sys.Fs, std.os.Libc, std.
         }
         .None => .None
     }
-    match (try agents.install_assets_with_ctl(core.paths.agent_plugins, sibling.clone())) {
+    match (try agents.install_assets_with_ctl(core.paths.agent_plugins, sibling)) {
         .Ok(assets) => core.agents.attention = .Some(assets)
         .Err(e) => core.log.warn("could not install agent attention assets in ${core.paths.agent_plugins}: ${e.kind.message()}")
     }
@@ -163,7 +163,7 @@ pub fn Core.set_provider_executable(mut core: Core, reply: Reply, kind: proto.Cl
         core.env_waiters.push(Deferred { reply, kind, request: proto.Request.SetProviderExecutable { provider_id: provider_id.clone(), path: path.clone() } })
         return .Later
     }
-    core.agents.registry.set_override(provider_id, path.clone())
+    core.agents.registry.set_override(provider_id, path)
     if (try core.db.set_provider_override(provider_id, path)) is .Err(e) { return .Now(.Err(db_err(e))) }
     if !core.submit_detection(.Some(reply), .None, false) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
     .Later
@@ -188,9 +188,9 @@ pub fn Core.on_detected(mut core: Core, reply: Option<Reply>, move results: Vec<
         core.sweep_usage()
         let waiting = std.mem.take(mut core.agents.waiters)
         for d in move waiting {
-            let Deferred { reply, kind, request } = move d
-            match core.dispatch(reply, kind, move request) {
-                .Now(body) => core.respond(reply, body, true)
+            let Deferred { reply: parked, kind, request } = move d
+            match core.dispatch(parked, kind, move request) {
+                .Now(body) => core.respond(parked, body, true)
                 .Later => {}
             }
         }
@@ -211,15 +211,15 @@ pub fn Core.save_agent_profile(mut core: Core, reply: Reply, kind: proto.ClientK
         return .Later
     }
     let .Some(descriptor) = core.agents.registry.descriptor(profile.provider_id) else { return .Now(.Err(proto.ProtocolError.not_found("agent provider"))) }
-    let profile = match validate_profile(move profile, descriptor) { .Ok(p) => p, .Err(e) => return .Now(.Err(e)) }
+    let checked = match validate_profile(move profile, descriptor) { .Ok(p) => p, .Err(e) => return .Now(.Err(e)) }
     let .Some(env) = core.env.clone() else { return .Now(.Err(proto.ProtocolError.internal("no environment"))) }
-    if profile.executable.is_some() {
-        if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .ProbeProfile { profile, descriptor, env } }) {
+    if checked.executable.is_some() {
+        if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .ProbeProfile { profile: checked, descriptor, env } }) {
             return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
         }
         return .Later
     }
-    .Now(core.store_profile(profile))
+    .Now(core.store_profile(checked))
 }
 
 pub fn Core.store_profile(mut core: Core, profile: proto.AgentProfile) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
@@ -412,6 +412,16 @@ pub fn Core.agent_spec(core: Core, a: AgentSpawn) -> Result<term.SpawnSpec, prot
     .Ok(term.SpawnSpec { program: spec.program, args: spec.args, cwd: spec.cwd, env: spec.env })
 }
 
+/// How a launch of `provider_id` reaches Forge, so its prompt names what it has; matches the
+/// `forge` MCP injection in `agent_spec`.
+pub fn Core.tool_surface(core: Core, provider_id: str, read_only: bool) -> proto.ToolSurface {
+    if read_only || core.agents.forgectl.is_none() { return .Cli }
+    match core.agents.registry.descriptor(provider_id) {
+        .Some(d) => if agents.accepts_forge_mcp(d) { .Mcp } else { .Cli }
+        .None => .Cli
+    }
+}
+
 /// Launches an agent session; the API every subsystem that starts an agent calls.
 ///
 /// Returns the minted session id once the launch is accepted. The row and its
@@ -431,7 +441,7 @@ pub fn Core.launch_agent(mut core: Core, reply: Option<Reply>, move launch: Agen
         return .Err(proto.ProtocolError.conflict("the workspace is being removed; no session can start in it"))
     }
     let (parent_id, root) = core.graph_placement(launch.parent, launch.workspace_id)?
-    core.ensure_profile_config_dir(profile.clone())?
+    core.ensure_profile_config_dir(profile)?
     let id = new_id()
     let cwd = launch.cwd.clone() ?? ws.path.clone()
     let spec = core.agent_spec(AgentSpawn {
@@ -470,6 +480,7 @@ pub fn Core.launch_agent(mut core: Core, reply: Option<Reply>, move launch: Agen
         activity: proto.AgentActivity.starting(now)
         background: launch.background
     }
+    core.prune_agent_state()
     if launch.resume is .Some(r) { core.agents.resumed_from.insert(id, r.clone()) }
     if launch.read_only { let _ = core.agents.read_only.insert(id) }
     if launch.options.model.is_some() || launch.options.effort.is_some() { core.agents.launch_options.insert(id, launch.options.clone()) }
@@ -487,6 +498,21 @@ priv fn Core.forget_launch_facts(mut core: Core, id: proto.Id) {
     let _ = core.agents.resumed_from.remove(id)
     let _ = core.agents.read_only.remove(id)
     let _ = core.agents.launch_options.remove(id)
+}
+
+/// Launch facts and queued prompts of sessions whose rows are gone, dropped when a launch adds
+/// new ones rather than on every close path.
+priv fn Core.prune_agent_state(mut core: Core) {
+    let gone: Vec<proto.Id> = []
+    for id in core.agents.resumed_from.keys_view() { if !core.sessions.contains(id) && !core.launches.contains(id) { gone.push(id) } }
+    for id in core.agents.read_only.items_view() { if !core.sessions.contains(id) && !core.launches.contains(id) { gone.push(id) } }
+    for id in core.agents.launch_options.keys_view() { if !core.sessions.contains(id) && !core.launches.contains(id) { gone.push(id) } }
+    for id in core.agents.pending_prompts.keys_view() { if !core.sessions.contains(id) { gone.push(id) } }
+    for id in gone {
+        core.forget_launch_facts(id)
+        let _ = core.agents.pending_prompts.remove(id)
+        let _ = core.agents.conversations.remove(id)
+    }
 }
 
 pub fn Core.create_agent_session(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
@@ -554,7 +580,7 @@ priv fn Core.restart_agent_now(mut core: Core, reply: Reply, session_id: proto.I
     let profile = core.launch_profile(provider_id, s.agent_profile_id)?
     let has_own_binary = match profile { .Some(p) => p.executable.is_some(), .None => false }
     let verified: Option<str> = if has_own_binary { .None } else { .Some(core.verified_agent_executable(provider_id)?) }
-    core.ensure_profile_config_dir(profile.clone())?
+    core.ensure_profile_config_dir(profile)?
     let .Some(ws) = core.workspaces.get_cloned(s.workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
     if core.removing.contains(s.workspace_id) {
         return .Err(proto.ProtocolError.conflict("the workspace is being removed; the session cannot restart in it"))
