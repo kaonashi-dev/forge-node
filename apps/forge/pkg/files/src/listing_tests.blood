@@ -84,14 +84,14 @@ test "directory budgets mark a listing partial before accumulating paths" {
         let dir = std.r#test.TempDir.with_prefix("files")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
-        for i in 0..MAX_DIRECTORY_ENTRIES + 1 { fx_write(root, "f$i", "")? }
+        for i in 0..MAX_DIRECTORY_ENTRIES + 1 { fx_touch(root, "f$i")? }
         let listing = list_directory(root, "")?
         assert listing.truncated
         assert listing.entries.len() == MAX_DIRECTORY_ENTRIES
         let wide = std.r#test.TempDir.with_prefix("wide")?
         defer std.r#test.TempDir.close_quiet(move wide)
         let filler = "x".repeat(240)
-        for i in 0u64..1000 { fx_write(wide.path(), "${1000 + i}$filler", "")? }
+        for i in 0u64..1000 { fx_touch(wide.path(), "${1000 + i}$filler")? }
         let big = list_directory(wide.path(), "")?
         assert big.truncated
         assert big.entries.len() < 1000

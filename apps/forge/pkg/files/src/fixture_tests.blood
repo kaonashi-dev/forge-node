@@ -10,6 +10,12 @@ priv fn fx_write_bytes(root: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs }
     std.sys.Fs.write(path, bytes)?
 }
 
+/// An empty file without the durable write `Fs.write` pays for, for fixtures of thousands.
+priv fn fx_touch(root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path_join(root, rel), .CreateNew)?
+    std.sys.Fs.close(move fd)?
+}
+
 priv fn fx_mkdir(root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(path_join(root, rel))?
 }
