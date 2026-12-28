@@ -1,0 +1,67 @@
+/// Snapshot and row-delta construction: the daemon sends a snapshot on attach and resync, then
+/// only the rows the engine marked damaged, with the cursor, modes and history growth.
+namespace term
+
+/// One builder per attached terminal; it remembers the history length of its last message so a
+/// delta can say how many lines scrolled in since.
+pub struct DeltaBuilder {
+    priv last_scrollback_len: u64 = 0
+}
+
+pub fn DeltaBuilder.new() -> DeltaBuilder { DeltaBuilder {} }
+
+/// A full snapshot that also resets the delta baseline: use it on attach and on resync.
+pub fn DeltaBuilder.snapshot(mut b: DeltaBuilder, e: Engine, scrollback_tail: u64) -> proto.TerminalSnapshot {
+    let snap = e.snapshot(scrollback_tail)
+    b.last_scrollback_len = snap.scrollback_len
+    snap
+}
+
+/// The delta since the previous poll; reads and clears the engine's damage.
+///
+/// Full damage repaints every visible row. It is not narrowed to the rows a scroll brought in: a
+/// scroll marks the whole screen dirty, which hides any mid-screen edit made in the same chunk, and
+/// recovering it would need a shadow grid the replica model forbids.
+pub fn DeltaBuilder.delta(mut b: DeltaBuilder, mut e: Engine) -> proto.TerminalDelta {
+    let seq = e.seq()
+    let cursor = e.cursor()
+    let modes = e.modes()
+    let scrollback_len = e.scrollback_len()
+    let rows: Vec<(u16, proto.Row)> = []
+    let patches: Vec<proto.CellPatch> = []
+    match e.take_damage() {
+        .Columns(bounds) => {
+            for (line, first, last) in bounds {
+                patches.push(proto.CellPatch { line, first, row: e.row_slice(line, first, last) })
+            }
+        }
+        .Partial(indices) => {
+            for i in indices {
+                let got = e.rows(i.to_i64(), i.to_i64() + 1)
+                for row in move got { rows.push((i, move row)) }
+            }
+        }
+        .Full => {
+            let screen = e.screen_lines()
+            let got = e.rows(0, screen.to_i64())
+            let i: u16 = 0
+            for row in move got {
+                rows.push((i, move row))
+                i += 1
+            }
+        }
+    }
+    // Growth is a viewport hint; the generation, not growth, validates cached history.
+    let scrolled = scrollback_len.saturating_sub(b.last_scrollback_len)
+    b.last_scrollback_len = scrollback_len
+    proto.TerminalDelta {
+        seq
+        rows
+        patches
+        scrollback_len
+        scrollback_generation: e.scrollback_generation()
+        scrolled_lines: std.num.min(scrolled, std.u32.MAX.to_u64()).to_u32()
+        cursor
+        modes
+    }
+}

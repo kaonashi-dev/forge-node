@@ -1,0 +1,8 @@
+Package {
+    name: "forge_term"
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,376 @@
+/// The daemon's only VT engine: `pkg/vt` driven as a library, translated into the `proto` grid
+/// types so nothing downstream depends on the emulator.
+namespace term
+
+pub const DEFAULT_SCROLLBACK_LINES: u64 = 10_000
+pub const MAX_SCROLLBACK_LINES: u64 = 100_000
+
+/// How long a synchronized update (DEC mode 2026) may hold its frame before it is published anyway.
+pub const SYNC_UPDATE_TIMEOUT_NS: u64 = 150_000_000
+/// A synchronized update that buffers this many bytes is published without waiting for its end.
+pub const SYNC_BUFFER_SIZE: u64 = 0x20_0000
+
+priv const ENGINE_BSU: [u8; 8] = b"\x1b[?2026h"
+priv const ENGINE_ESU: [u8; 8] = b"\x1b[?2026l"
+priv const ENGINE_ESCAPE_LEN: u64 = 8
+
+pub struct Engine {
+    priv vt: vt.Terminal
+    priv size: proto.PtySize
+    priv seq: u64 = 0
+    priv history_generation: u64 = 0
+    priv scan: EscapeScan = EscapeScan {}
+    priv title: Option<str> = .None
+    priv bell: bool = false
+    priv pty_writes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv clipboard: Option<str> = .None
+    priv events: Vec<vt.Event> = []
+    priv full_damage: bool = true
+    priv sync_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// `std.sys.Clock.now()` at which a held synchronized frame must be published.
+    priv sync_deadline: Option<u64> = .None
+    priv bsu_matched: u64 = 0
+}
+
+pub fn Engine.new(size: proto.PtySize) -> Engine {
+    Engine.with_scrollback(size, DEFAULT_SCROLLBACK_LINES)
+}
+
+/// `scrollback_lines` is clamped to `MAX_SCROLLBACK_LINES`; `0` keeps no history.
+pub fn Engine.with_scrollback(size: proto.PtySize, scrollback_lines: u64) -> Engine {
+    let lines = std.num.min(scrollback_lines, MAX_SCROLLBACK_LINES)
+    let config = vt.Config {
+        size: vt.GridSize.new(std.num.max(size.rows, 1).to_u64(), std.num.max(size.cols, 1).to_u64())
+        scrollback: if lines == 0 { .Disabled } else { .Lines(lines) }
+        color_scheme: .Dark
+    }
+    Engine { vt: vt.Terminal.with_config(config), size }
+}
+
+priv fn engine_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + SYNC_UPDATE_TIMEOUT_NS
+}
+
+priv fn Engine.apply(mut e: Engine, bytes: [u8]) {
+    e.scan.feed(bytes)
+    e.vt.feed(bytes)
+}
+
+/// Applies bytes up to and including a synchronized-update start, returning how many it consumed.
+priv fn Engine.advance_until_bsu(mut e: Engine, bytes: [u8]) -> u64 needs { std.sys.Clock } {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ENGINE_BSU[e.bsu_matched] {
+            e.bsu_matched += 1
+        } else {
+            e.bsu_matched = if b == ENGINE_BSU[0] { 1 } else { 0 }
+        }
+        i += 1
+        if e.bsu_matched == ENGINE_ESCAPE_LEN {
+            e.bsu_matched = 0
+            e.apply(bytes[..i])
+            e.sync_deadline = .Some(engine_deadline())
+            return i
+        }
+    }
+    e.apply(bytes)
+    bytes.len()
+}
+
+priv fn Engine.advance_sync(mut e: Engine, bytes: [u8]) -> u64 needs { std.sys.Clock } {
+    if e.sync_buf.len() + bytes.len() >= SYNC_BUFFER_SIZE - 1 {
+        e.stop_sync(.None)
+        return e.advance_until_bsu(bytes)
+    }
+    e.sync_buf.push_bytes(bytes)
+    e.sync_scan_new(bytes.len())
+    bytes.len()
+}
+
+/// Looks for a start or end of the update among the bytes just buffered (and the seven before
+/// them), latest first: an end releases everything before the latest later start.
+priv fn Engine.sync_scan_new(mut e: Engine, added: u64) needs { std.sys.Clock } {
+    let len = e.sync_buf.len()
+    let start = (len - added).saturating_sub(ENGINE_ESCAPE_LEN - 1)
+    let end = len.saturating_sub(ENGINE_ESCAPE_LEN - 1)
+    let bsu_offset: Option<u64> = .None
+    let i = end
+    while i > start {
+        i -= 1
+        let buf = e.sync_buf.view_of()
+        if buf[i] != ENGINE_BSU[0] { continue }
+        let escape = buf[i..i + ENGINE_ESCAPE_LEN]
+        if escape.eq(ENGINE_BSU[..]) {
+            e.sync_deadline = .Some(engine_deadline())
+            bsu_offset = .Some(i)
+        } else if escape.eq(ENGINE_ESU[..]) {
+            e.stop_sync(bsu_offset)
+            break
+        }
+    }
+}
+
+priv fn Engine.stop_sync(mut e: Engine, bsu_offset: Option<u64>) {
+    let buffer = std.mem.take(mut e.sync_buf)
+    let upto = bsu_offset ?? buffer.len()
+    e.apply(buffer.view_of()[..upto])
+    match bsu_offset {
+        .Some(at) => {
+            let rest = std.bytes.Bytes.with_capacity(buffer.len() - at)
+            rest.push_bytes(buffer.view_of()[at..])
+            e.sync_buf = move rest
+        }
+        .None => {
+            e.sync_deadline = .None
+            if e.vt.modes.sync_output { e.vt.feed(ENGINE_ESU[..]) }
+            buffer.clear()
+            e.sync_buf = move buffer
+        }
+    }
+}
+
+priv fn Engine.advance(mut e: Engine, bytes: [u8]) needs { std.sys.Clock } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let rest = bytes[done..]
+        done += if e.sync_deadline.is_some() { e.advance_sync(rest) } else { e.advance_until_bsu(rest) }
+    }
+}
+
+/// The bytes a synchronized update is holding back from the grid.
+pub fn Engine.sync_bytes_count(e: Engine) -> u64 { e.sync_buf.len() }
+
+/// When a held synchronized frame must be published, on the `std.sys.Clock.now()` scale.
+pub fn Engine.sync_deadline(e: Engine) -> Option<u64> { e.sync_deadline }
+
+/// Releases a synchronized frame at EOF, when its closing escape cannot arrive.
+pub fn Engine.finish_sync(mut e: Engine) -> bool {
+    if e.sync_deadline.is_none() { return false }
+    e.stop_sync(.None)
+    e.seq += 1
+    e.history_generation += 1
+    e.scan.cleared = false
+    e.drain()
+    true
+}
+
+/// Feeds raw PTY output; escapes may be split across calls.
+///
+/// Returns whether consumers should publish the resulting damage. A synchronized-output block
+/// (DEC mode 2026) holds its body and returns `false` until the closing escape (or the timeout,
+/// checked on the next call) applies the complete frame: publishing every held chunk is visible as
+/// prompt flicker.
+pub fn Engine.feed(mut e: Engine, bytes: [u8]) -> bool needs { std.sys.Clock } {
+    let expired = if e.sync_deadline is .Some(at) && std.sys.Clock.now() >= at { e.finish_sync() } else { false }
+    if bytes.is_empty() { return expired }
+    let history_len = e.scrollback_len()
+    let evicted = e.vt.primary.evicted_rows
+    e.seq += 1
+    e.advance(bytes)
+    let publish = expired || e.sync_buf.len() < bytes.len()
+    // Growth below the cap keeps absolute history indices; an eviction, a shrink or a clear does not.
+    if e.scan.cleared || e.scrollback_len() < history_len || e.vt.primary.evicted_rows != evicted {
+        e.history_generation += 1
+    }
+    e.scan.cleared = false
+    e.drain()
+    publish
+}
+
+priv fn Engine.drain(mut e: Engine) {
+    e.vt.drain_events(mut e.events)
+    for ev in e.events {
+        match ev {
+            .Bell => e.bell = true
+            .Reply(bytes) => e.pty_writes.push_bytes(bytes.view_of())
+            _ => {}
+        }
+    }
+    e.events.clear()
+    let same = match e.title {
+        .Some(t) => t == e.vt.sink.title_str
+        .None => e.vt.sink.title_str.is_empty()
+    }
+    if !same {
+        e.title = if e.vt.sink.title_str.is_empty() { .None } else { .Some(e.vt.sink.title_str.clone()) }
+    }
+    if e.scan.clipboard.is_some() {
+        // Last writer wins: a burst of copies means the one made last.
+        e.clipboard = std.mem.take(mut e.scan.clipboard)
+    }
+}
+
+/// Resizes the grid (reflowing the primary screen); the next damage is full.
+pub fn Engine.resize(mut e: Engine, size: proto.PtySize) {
+    e.history_generation += 1
+    e.size = size
+    e.vt.resize(std.num.max(size.rows, 1).to_u64(), std.num.max(size.cols, 1).to_u64())
+    e.full_damage = true
+    e.drain()
+}
+
+/// Bytes the emulator wants written back to the PTY (device-attribute and cursor-position
+/// replies); the PTY loop writes them so programs that query the terminal do not stall.
+pub fn Engine.take_pty_writes(mut e: Engine) -> std.bytes.Bytes {
+    std.mem.take(mut e.pty_writes)
+}
+
+/// Text an OSC 52 asked to put on the clipboard.
+pub fn Engine.take_clipboard(mut e: Engine) -> Option<str> {
+    std.mem.take(mut e.clipboard)
+}
+
+pub fn Engine.take_bell(mut e: Engine) -> bool {
+    let bell = e.bell
+    e.bell = false
+    bell
+}
+
+/// Window title set by OSC 0/2, if any.
+pub fn Engine.title(e: Engine) -> Option<str> { e.title.clone() }
+
+/// Bumped on every `feed`; matches the `seq` carried by snapshots and deltas.
+pub fn Engine.seq(e: Engine) -> u64 { e.seq }
+
+/// Invalidates history addresses after scrolling, clearing or reflow.
+pub fn Engine.scrollback_generation(e: Engine) -> u64 { e.history_generation }
+
+pub fn Engine.scrollback_len(e: Engine) -> u64 { e.vt.scrollback_len() }
+
+pub fn Engine.screen_lines(e: Engine) -> u16 { e.vt.rows().to_u16() }
+
+pub fn Engine.cols(e: Engine) -> u16 { e.vt.cols().to_u16() }
+
+priv fn Engine.on_alt(e: Engine) -> bool { e.vt.modes.screen is .Alternate }
+
+/// Damaged visible rows since the previous call, or `Full`; reading damage resets it.
+pub fn Engine.take_damage(mut e: Engine) -> proto.Damage {
+    let alt = e.on_alt()
+    let full = e.full_damage || (if alt { e.vt.alt.all_dirty } else { e.vt.primary.all_dirty })
+    e.full_damage = false
+    if full {
+        e.vt.clear_dirty()
+        return .Full
+    }
+    let rows: Vec<u16> = []
+    let screen_rows = e.vt.rows()
+    for r in 0..screen_rows {
+        let dirty = if alt { e.vt.alt.is_dirty(r) } else { e.vt.primary.is_dirty(r) }
+        if dirty { rows.push(r.to_u16()) }
+    }
+    e.vt.clear_dirty()
+    .Partial(rows)
+}
+
+priv fn engine_cursor_shape(style: u16) -> proto.CursorShape {
+    match style {
+        1 | 2 => .Block
+        3 | 4 => .Underline
+        _ => .Beam
+    }
+}
+
+/// The program's chosen shape, `Hidden` when DECTCEM hides it; a cursor on a wide character's
+/// continuation cell reports the lead cell.
+pub fn Engine.cursor(e: Engine) -> proto.Cursor {
+    let alt = e.on_alt()
+    let c = if alt { e.vt.alt.cursor } else { e.vt.primary.cursor }
+    let visible = c.visible && e.vt.modes.cursor_visible
+    let col = c.col
+    if col > 0 {
+        let lead = if alt { engine_cell_raw(e.vt.alt, e.vt.alt.live_abs_row(c.row), col) } else { engine_cell_raw(e.vt.primary, e.vt.primary.live_abs_row(c.row), col) }
+        if vt.Cell.from_raw(lead).width_bits() == vt.WIDE_TAIL { col -= 1 }
+    }
+    proto.Cursor {
+        line: c.row.to_u16()
+        col: col.to_u16()
+        shape: if visible { engine_cursor_shape(e.scan.cursor_style) } else { .Hidden }
+        visible
+    }
+}
+
+pub fn Engine.modes(e: Engine) -> proto.TermModes {
+    let m = e.vt.modes
+    let mouse_mode: proto.MouseMode = if m.has_mouse_tracking_bit(1003) {
+        .AnyEvent
+    } else if m.has_mouse_tracking_bit(1002) {
+        .ButtonEvent
+    } else if m.has_mouse_tracking_bit(1000) {
+        .Normal
+    } else {
+        .Off
+    }
+    proto.TermModes {
+        alt_screen: m.screen is .Alternate
+        bracketed_paste: m.bracketed_paste
+        app_cursor_keys: m.app_cursor
+        app_keypad: m.app_keypad
+        mouse_mode
+        mouse_sgr: m.has_mouse_encoding_bit(1006)
+        focus_events: m.focus_events
+    }
+}
+
+/// The visible grid plus up to `scrollback_tail` trailing history rows, oldest first.
+pub fn Engine.snapshot(e: Engine, scrollback_tail: u64) -> proto.TerminalSnapshot {
+    let screen = e.vt.rows()
+    let hist = e.scrollback_len()
+    let tail = std.num.min(scrollback_tail, hist)
+    let visible = Vec.with_capacity<proto.Row>(screen)
+    let back = Vec.with_capacity<proto.Row>(tail)
+    if e.on_alt() {
+        for r in 0..screen { visible.push(engine_row(e.vt.alt, e.vt.alt.live_abs_row(r), 0, e.vt.cols())) }
+    } else {
+        for r in 0..screen { visible.push(engine_row(e.vt.primary, e.vt.primary.live_abs_row(r), 0, e.vt.cols())) }
+        for abs in hist - tail..hist { back.push(engine_row(e.vt.primary, abs, 0, e.vt.cols())) }
+    }
+    proto.TerminalSnapshot {
+        seq: e.seq
+        size: e.size
+        visible
+        scrollback_tail: back
+        scrollback_len: hist
+        scrollback_generation: e.history_generation
+        cursor: e.cursor()
+        modes: e.modes()
+        title: e.title.clone()
+    }
+}
+
+/// Rows by index: `0..rows` are visible and negative indices address history (`-1` is the most
+/// recent line). Out-of-range indices yield blank rows.
+pub fn Engine.rows(e: Engine, from: i64, to: i64) -> Vec<proto.Row> {
+    let screen = e.vt.rows().to_i64()
+    let hist = e.scrollback_len().to_i64()
+    let cols = e.vt.cols()
+    let out = Vec.with_capacity<proto.Row>(if to > from { (to - from).to_u64() } else { 0 })
+    let alt = e.on_alt()
+    let i = from
+    while i < to {
+        if i < 0 - hist || i >= screen {
+            out.push(proto.Row.blank(cols.to_u16()))
+        } else if alt {
+            out.push(engine_row(e.vt.alt, e.vt.alt.live_abs_row(i.to_u64()), 0, cols))
+        } else if i >= 0 {
+            out.push(engine_row(e.vt.primary, e.vt.primary.live_abs_row(i.to_u64()), 0, cols))
+        } else {
+            out.push(engine_row(e.vt.primary, (hist + i).to_u64(), 0, cols))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Inclusive columns of one visible row, without converting the rest of it.
+pub fn Engine.row_slice(e: Engine, line: u16, first: u16, last: u16) -> proto.Row {
+    let cols = e.vt.cols()
+    let row = std.num.min(line.to_u64(), e.vt.rows() - 1)
+    let start = std.num.min(first.to_u64(), cols)
+    let end = std.num.max(std.num.min(last.to_u64() + 1, cols), start)
+    if e.on_alt() {
+        engine_row(e.vt.alt, e.vt.alt.live_abs_row(row), start, end)
+    } else {
+        engine_row(e.vt.primary, e.vt.primary.live_abs_row(row), start, end)
+    }
+}
