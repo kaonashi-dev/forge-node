@@ -2,7 +2,7 @@ namespace forge
 
 /// Which text a paste goes into.
 @derive(Copy, Eq, Show)
-pub enum PasteInto { Terminal, Message, Editor, Dialog, Theme, Config, SpecReason }
+pub enum PasteInto { Terminal, Message, Editor, Dialog, Theme, ThemeSource, Config, SpecReason }
 
 /// What a chosen program is for: a provider, or the open profile form.
 @derive(Eq)
@@ -35,6 +35,10 @@ pub enum Errand {
     EditConfig(str)
     /// Stops the daemon, kills one that will not, and starts another.
     RestartDaemon
+    /// Starts the queued `forge-daemon migrate-home` beside this window.
+    Migrate
+    /// Reads the answer of the migration under way, which it leaves in files.
+    CheckMigration
     /// Lets a person choose an executable file.
     PickProgram(ProgramFor)
     /// Measures the text of the preview on screen, or puts its picture on the GPU.
@@ -47,6 +51,11 @@ pub enum Errand {
     LoadPicture { key: PictureKey, bytes: Vec<u8> }
     /// Gives an image back to the renderer.
     DropPicture(ui.ImageId)
+    CheckUpdates
+    DownloadUpdate
+    /// Reads how the update's transfer is going, or installs what it fetched.
+    PollUpdate
+    RelaunchUpdate
 }
 
 pub fn App.ask_for(mut s: App, move e: Errand) { s.errands.push(move e) }
@@ -66,7 +75,8 @@ priv fn Errand.failure(e: Errand) -> str {
         .EditConfig(path) => "Could not open $path"
         .DrawPreview | .MeasureDocs => "Could not draw the preview"
         // These answer the view that asked instead.
-        .ReadConfig(_) | .SaveConfig { .. } | .RestartDaemon | .FindApps | .LoadPicture { .. } | .DropPicture(_) => ""
+        .ReadConfig(_) | .SaveConfig { .. } | .RestartDaemon | .Migrate | .CheckMigration | .FindApps | .LoadPicture { .. } | .DropPicture(_) => ""
+        .CheckUpdates | .DownloadUpdate | .PollUpdate | .RelaunchUpdate => ""
     }
 }
 
@@ -153,7 +163,9 @@ pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.
             .ReadConfig(path) => { let got = read_config(path); s.config_read(path, got); true }
             .SaveConfig { path, was, text } => { s.save_config(path, was, text); true }
             .EditConfig(path) => edit_config(path)
-            .RestartDaemon => { let begun = match daemon_program() { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
+            .Migrate => { s.run_migration(); true }
+            .CheckMigration => { s.check_migration(); true }
+            .RestartDaemon => { let begun = match daemon_program(s.daemon_bin) { .Some(program) => restart_daemon(program, s.socket), .None => false }; s.daemon_restarting(begun); true }
             .PickProgram(what) => match try pick_path(false) {
                 .Ok(.Some(path)) => { s.program_picked(what, path); true }
                 .Ok(.None) => true
@@ -164,6 +176,10 @@ pub fn App.run_errands(mut s: App, mut w: ui.Window) needs { ui.WindowHost, std.
             .FindApps => { s.projects.apps = installed_apps(); true }
             .LoadPicture { key, bytes } => { let p = load_picture(mut w, key.path, bytes); s.picture_ready(key, p); true }
             .DropPicture(id) => { w.release_image(id); true }
+            .CheckUpdates => { s.begin_update_check(); true }
+            .DownloadUpdate => { s.begin_update_download(); true }
+            .PollUpdate => { s.poll_update(); true }
+            .RelaunchUpdate => { s.relaunch_update(); true }
         }
         if !done { s.notify(errand.failure(), true) }
     }
@@ -175,6 +191,7 @@ pub fn App.paste(mut s: App, into: PasteInto, text: str, mut c: ui.Cmds<Msg>) {
         .Message => s.git_update(.Message(.Typed(text.clone())), mut c)
         .Dialog => s.ask_update(.Area(.Typed(text.clone())), mut c)
         .Theme => s.take_theme(text)
+        .ThemeSource => s.settings_update(.Looks(.Source(.Typed(text.clone()))), mut c)
         .Config => s.settings_update(.Form(.Pasted(text.clone())), mut c)
         .Editor => s.files_update(.Paste(text.clone()), mut c)
         .SpecReason => s.spec_update(.Reason(.Typed(text.clone())), mut c)

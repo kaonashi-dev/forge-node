@@ -323,24 +323,6 @@ test "clicks, the wheel and keys reach the rail, the message and the diff" {
     assert s.outbox[0] is .Commit { message, .. } && message == "Fix it"
 }
 
-test "terminal output asks for one measurement once it goes quiet" {
-    let s = ready()
-    s.link = .Up
-    s.now = 100
-    s.git_tick()
-    s.term.grid.seq = 5
-    s.git_tick()
-    s.now = 101
-    s.term.grid.seq = 9
-    s.git_tick()
-    assert s.outbox.len() == 0
-    s.now = 102
-    s.git_tick()
-    assert s.outbox[0] is .RefreshStatus { workspace } && workspace == s.workspace
-    s.now = 103
-    s.git_tick()
-    assert s.outbox.len() == 1
-}
 
 /// `CommitMessageDrafted`'s body as the daemon encodes it; an empty title sends no draft.
 priv fn encode_draft(workspace: Id, title: str, body: str, error: str) -> msgpack.Doc fails { msgpack.Error } {
@@ -505,4 +487,12 @@ test "a base is picked by its name, and the menu does not outlive the page" {
     s.center = .Session
     s.compare_shown()
     assert !s.git.compare.menu
+}
+
+test "the pull request page's View prompt lands on the configuration that holds it" {
+    let s = ready()
+    s.pr_update(.Show)
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, view_pr_prompt(), mut c)
+    assert s.center == .Settings && s.settings.page == .Config
 }

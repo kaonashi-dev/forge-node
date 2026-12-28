@@ -214,7 +214,7 @@ pub struct EditorConfig {
     ///
     /// `dom` spawns `--headless` and the GUI mounts the window of lines it
     /// publishes; `cells` spawns the TUI under a PTY and the GUI paints it as a
-    /// terminal. The Rune client wires the editor's chords, find panel and
+    /// terminal. The GUI wires the editor's chords, find panel and
     /// chrome only to `dom`, so `cells` is a fallback rather than a choice.
     #[serde(default)]
     pub surface: EditorSurface,

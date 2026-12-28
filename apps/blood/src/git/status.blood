@@ -1,0 +1,117 @@
+namespace forge
+
+// The daemon runs `git status` only when asked, so a checkout moved from outside this window is
+// measured on request. Times are in seconds, as `App.now` counts.
+
+/// A tick without new output reads as the command having finished.
+const QUIET_S: u64 = 1
+/// A command still printing after this, such as a dev server, is measured anyway.
+const CAP_S: u64 = 10
+/// The daemon acknowledges a second request for one checkout within 2 s without measuring it, so
+/// a later one waits rather than being lost.
+const DAEMON_GAP_S: u64 = 3
+
+@derive(Copy, Eq)
+priv struct Pending { workspace: Id, armed: u64, quiet_from: u64 }
+
+pub struct StatusRefresh {
+    priv pending: Vec<Pending> = []
+    priv sent: Vec<(Id, u64)> = []
+    /// Each shown terminal's output count at the last tick.
+    priv seen: Vec<(Id, u64)> = []
+}
+
+priv fn StatusRefresh.find(r: StatusRefresh, workspace: Id) -> Option<u64> { r.pending.find_index({ p => p.workspace == workspace }) }
+
+/// A command was sent: measured once its output has settled.
+pub fn StatusRefresh.command_sent(mut r: StatusRefresh, workspace: Id, now: u64) {
+    match r.find(workspace) {
+        .Some(i) => r.pending[i].quiet_from = now
+        .None => r.pending.push(Pending { workspace, armed: now, quiet_from: now })
+    }
+}
+
+/// Measured as soon as the daemon will, with no output to wait for.
+pub fn StatusRefresh.request(mut r: StatusRefresh, workspace: Id, now: u64) {
+    let settled = now.saturating_sub(QUIET_S)
+    match r.find(workspace) {
+        .Some(i) => r.pending[i].quiet_from = std.num.min(r.pending[i].quiet_from, settled)
+        .None => r.pending.push(Pending { workspace, armed: settled, quiet_from: settled })
+    }
+}
+
+/// Output only postpones a measurement already asked for; it never asks for one.
+pub fn StatusRefresh.output(mut r: StatusRefresh, workspace: Id, now: u64) {
+    if r.find(workspace) is .Some(i) { r.pending[i].quiet_from = now }
+}
+
+priv fn StatusRefresh.due(r: StatusRefresh, p: Pending) -> u64 {
+    let settled = std.num.min(p.quiet_from + QUIET_S, p.armed + CAP_S)
+    for x in r.sent { if x.0 == p.workspace { return std.num.max(settled, x.1 + DAEMON_GAP_S) } }
+    settled
+}
+
+/// The checkouts to measure now, each forgotten once taken.
+pub fn StatusRefresh.take_due(mut r: StatusRefresh, now: u64) -> Vec<Id> {
+    let due: Vec<Id> = []
+    for p in r.pending { if r.due(p) <= now { due.push(p.workspace) } }
+    r.sent.retain { x => now < x.1 + DAEMON_GAP_S }
+    r.pending.retain { p => !due.contains(p.workspace) }
+    for w in due { r.sent.push((w, now)) }
+    due
+}
+
+/// Notes whether a shown terminal printed since the last tick; true when it did.
+priv fn StatusRefresh.printed(mut r: StatusRefresh, terminal: Id, seq: u64) -> bool {
+    if terminal.is_none() { return false }
+    match r.seen.find_index({ x => x.0 == terminal }) {
+        .Some(i) => {
+            let moved = r.seen[i].1 != seq
+            r.seen[i] = (terminal, seq)
+            moved
+        }
+        .None => { r.seen.push((terminal, seq)); false }
+    }
+}
+
+/// A return typed into a terminal, in either pane and for whichever checkout it is in.
+pub fn App.command_sent(mut s: App, terminal: Id) {
+    if s.store.workspace_of(terminal) is .Some(w) { s.status.command_sent(w, s.now) }
+}
+
+/// Once a second: output in a shown pane postpones its checkout's measurement, then what is due goes.
+pub fn App.status_tick(mut s: App) {
+    let left = s.term.id
+    let right = s.split.other.id
+    s.status.seen.retain { x => x.0 == left || x.0 == right }
+    s.output_seen(left, s.term.grid.seq)
+    s.output_seen(right, s.split.other.grid.seq)
+    s.measure_due()
+}
+
+priv fn App.output_seen(mut s: App, terminal: Id, seq: u64) {
+    if !s.status.printed(terminal, seq) { return }
+    if s.store.workspace_of(terminal) is .Some(w) { s.status.output(w, s.now) }
+}
+
+priv fn App.measure_due(mut s: App) {
+    if s.link != .Up { return }
+    for w in s.status.take_due(s.now) { s.send(.RefreshStatus { workspace: w }) }
+}
+
+/// A session leaving `Working` ended an agent's turn, which may have committed or switched branches.
+pub fn App.turn_ended(mut s: App, workspace: Id) {
+    s.status.request(workspace, s.now)
+    s.measure_due()
+}
+
+/// A git command typed in another app shows once the window is back in front: every checkout of
+/// the project on screen, not every checkout there is.
+pub fn App.came_to_front(mut s: App) {
+    let .Some(ix) = s.store.workspace_ix(s.workspace) else { return }
+    let project = s.store.workspaces[ix].project
+    let now = s.now
+    let all: Vec<Id> = [w.id for w in s.store.workspaces if w.project == project]
+    for w in all { s.status.request(w, now) }
+    s.measure_due()
+}

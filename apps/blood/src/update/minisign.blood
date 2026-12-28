@@ -1,0 +1,118 @@
+namespace forge
+
+/// The release key's `minisign.pub`, base64 encoded. A release signed by any other key is refused.
+pub const UPDATER_PUBKEY: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkgN0Y2Q0E2MDgxMjY0RTc0QgpSV1JMNTJRU0NLWnNmOFlhVTFEQldjTk1VLzJYOEFQaTg1eWZFRkI5RXVlck5XbithSklzaWg0UQo="
+
+priv const ALG_ED25519: u8 = 'E'
+/// The second byte of the algorithm: `D` signs BLAKE2b-512 of the file, `d` the file itself.
+priv const ALG_PREHASHED: u8 = 'D'
+priv const ALG_LEGACY: u8 = 'd'
+priv const TRUSTED_PREFIX: str = "trusted comment: "
+priv const HASH_CHUNK: u64 = 65_536
+
+pub struct MinisignKey {
+    pub id: Vec<u8>
+    pub key: [u8; 32]
+}
+
+pub struct MinisignSignature {
+    pub prehashed: bool
+    pub key_id: Vec<u8>
+    pub signature: Vec<u8>
+    /// The text after `trusted comment: `, which the global signature covers.
+    pub trusted: str
+    pub global: Vec<u8>
+}
+
+priv fn unreadable_key() -> UpdateFailed { UpdateFailed { message: "The updater's public key is unreadable." } }
+
+priv fn unreadable_signature() -> UpdateFailed { UpdateFailed { message: "The release's signature is unreadable; it was not installed." } }
+
+/// The lines of a minisign file as Rust's `str::lines` gives them: a trailing `\r` is not part of one.
+priv fn sig_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in move text.split("\n") {
+        let cut = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        let kept: str = line[0..cut].clone()
+        out.push(move kept)
+    }
+    out
+}
+
+priv fn base64(line: str) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(line, .Standard)).ok() }
+
+priv fn key_bytes(b: [u8]) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = b[i] }
+    k
+}
+
+/// A `minisign.pub`: a comment line, then the algorithm, the key id and the key in base64.
+pub fn minisign_key(text: str) -> MinisignKey fails { UpdateFailed } {
+    let lines = sig_lines(text)
+    if lines.len() < 2 { fail unreadable_key() }
+    let .Some(bin) = base64(lines[1]) else { fail unreadable_key() }
+    if bin.len() != 42 || bin[0] != ALG_ED25519 || (bin[1] != ALG_PREHASHED && bin[1] != ALG_LEGACY) { fail unreadable_key() }
+    MinisignKey { id: bin.slice(2, 10), key: key_bytes(bin[10..42]) }
+}
+
+pub fn updater_key() -> MinisignKey fails { UpdateFailed } {
+    let .Some(raw) = base64(UPDATER_PUBKEY) else { fail unreadable_key() }
+    let .Ok(text) = try std.text.from_utf8(raw) else { fail unreadable_key() }
+    minisign_key(text)?
+}
+
+/// A `.minisig` file: the untrusted comment, the signature, the trusted comment and the global signature.
+pub fn minisign_signature(text: str) -> MinisignSignature fails { UpdateFailed } {
+    let lines = sig_lines(text)
+    if lines.len() < 4 { fail unreadable_signature() }
+    let .Some(bin) = base64(lines[1]) else { fail unreadable_signature() }
+    let .Some(global) = base64(lines[3]) else { fail unreadable_signature() }
+    if bin.len() != 74 || global.len() != 64 || !lines[2].starts_with(TRUSTED_PREFIX) { fail unreadable_signature() }
+    if bin[0] != ALG_ED25519 || (bin[1] != ALG_PREHASHED && bin[1] != ALG_LEGACY) { fail unreadable_signature() }
+    MinisignSignature {
+        prehashed: bin[1] == ALG_PREHASHED
+        key_id: bin.slice(2, 10)
+        signature: bin.slice(10, 74)
+        trusted: lines[2][TRUSTED_PREFIX.len()..].clone()
+        global
+    }
+}
+
+/// Checks the signature over the file's BLAKE2b-512 and the global signature over the trusted
+/// comment. A legacy signature over the whole file is refused, as the Rust client's stream check does.
+pub fn verify_digest(key: MinisignKey, sig: MinisignSignature, digest: [u8]) fails { UpdateFailed } {
+    if sig.key_id != key.id { fail UpdateFailed { message: "The release was signed by another key; it was not installed." } }
+    if !sig.prehashed { fail UpdateFailed { message: "The release's signature is not a prehashed minisign signature." } }
+    let failed = UpdateFailed { message: "The release failed signature verification; it was not installed." }
+    if std.crypto.ed25519_verify_bytes(key.key, digest, sig.signature) != .Valid { fail failed }
+    let covered = std.bytes.Bytes.with_capacity(64 + sig.trusted.len())
+    covered.push_bytes(sig.signature)
+    covered.push_str(sig.trusted)
+    if std.crypto.ed25519_verify_bytes(key.key, covered.view_of(), sig.global) != .Valid { fail failed }
+}
+
+priv fn hash_fd(fd: std.os.Fd) -> [u8; 64] needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = std.crypto.Blake2b.new()
+    let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK)
+    loop {
+        chunk.clear()
+        if std.sys.Fs.read_some(fd, mut chunk)? == 0 { break }
+        h.update(chunk.view_of())
+    }
+    h.finish()
+}
+
+pub fn blake2b_file(path: str) -> [u8; 64] needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let hashed = try hash_fd(fd)
+    std.sys.Fs.close(move fd)?
+    hashed?
+}
+
+/// Verifies the file at `path` against a `.minisig` text and a key.
+pub fn verify_file(path: str, signature: str, key: MinisignKey) needs { std.sys.Fs } fails { UpdateFailed } {
+    let sig = minisign_signature(signature)?
+    let .Ok(digest) = try blake2b_file(path) else { fail UpdateFailed { message: "Could not read the download to verify it." } }
+    verify_digest(key, sig, digest)?
+}

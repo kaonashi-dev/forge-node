@@ -1,0 +1,208 @@
+namespace forge
+
+pub const MAX_UNPACKED_BYTES: u64 = 524_288_000
+pub const MAX_ENTRIES: u64 = 10_000
+priv const UNPACK_STEP: u64 = 1_048_576
+/// A member is written in pieces this large, so one large file is never held whole.
+priv const WRITE_STEP: u64 = 1_048_576
+/// What the headers of `MAX_ENTRIES` members can add to the decompressed stream beyond their contents.
+priv const TAR_OVERHEAD: u64 = 33_554_432
+priv const STAGING_MODE: u32 = 0o700
+priv const EXEC_MODE: u32 = 0o755
+priv const FILE_MODE: u32 = 0o644
+priv const ANY_EXEC: u32 = 0o111
+
+/// What is left lies in a temporary or hidden folder, so a failure to remove it changes nothing a person sees.
+pub fn discard_tree(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
+
+priv fn failed(message: str) -> UpdateFailed { UpdateFailed { message: message.clone() } }
+
+/// A member's path stays inside the folder it is unpacked into. The tar reader checks the same;
+/// this keeps the rule here, where a reader option cannot turn it off.
+pub fn safe_member(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") { return false }
+    for part in path.split("/") { if part == ".." { return false } }
+    true
+}
+
+priv fn tar_refusal(e: tar.Error) -> UpdateFailed {
+    match e {
+        .PathRejected { .. } | .LinkRejected { .. } => failed("The download contains an unsafe path.")
+        .UnsupportedType { .. } => failed("The download contains an unsupported file type.")
+        .TooLarge { .. } => failed("The download has a name or header that is too long.")
+        _ => failed("The download is damaged.")
+    }
+}
+
+/// The member being read and what is unpacked so far.
+priv struct Unpacking {
+    root: str
+    entries: u64 = 0
+    total: u64 = 0
+    writing: bool = false
+    path: str = ""
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Unpacking.begin(mut u: Unpacking, h: tar.Header) needs { std.sys.Fs } fails { UpdateFailed } {
+    u.entries += 1
+    if u.entries > MAX_ENTRIES { fail failed("The download has too many files.") }
+    if !safe_member(h.path) { fail failed("The download contains an unsafe path.") }
+    let at = std.path.join(u.root, h.path)
+    match h.kind {
+        .Symlink | .Hardlink => fail failed("The download contains a link.")
+        .Directory => std.sys.Fs.make_dir_all(at) catch { std.sys.IoError { .. } => fail failed("Could not unpack the update.") }
+        .Regular => {
+            if h.size > MAX_UNPACKED_BYTES - u.total { fail failed("The download unpacks to over 500 MiB.") }
+            u.total += h.size
+            let mode = if h.mode & ANY_EXEC != 0 { EXEC_MODE } else { FILE_MODE }
+            create_new(at, mode) catch { std.sys.IoError { .. } => fail failed("Could not unpack the update.") }
+            u.writing = true
+            u.path = at
+            u.data.clear()
+        }
+    }
+}
+
+/// Refuses a name that is already there, so nothing is written through a link.
+priv fn create_new(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    std.sys.Fs.close(move file)?
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    wrote?
+}
+
+priv fn Unpacking.flush(mut u: Unpacking) needs { std.sys.Fs } fails { UpdateFailed } {
+    if u.data.is_empty() { return }
+    append(u.path, u.data.view_of()) catch { std.sys.IoError { .. } => fail failed("Could not unpack the update.") }
+    u.data.clear()
+}
+
+priv fn Unpacking.end(mut u: Unpacking) needs { std.sys.Fs } fails { UpdateFailed } {
+    if !u.writing { return }
+    u.writing = false
+    u.flush()?
+}
+
+priv fn Unpacking.drain(mut u: Unpacking, mut r: tar.Reader) needs { std.sys.Fs } fails { UpdateFailed } {
+    loop {
+        let step = r.next() catch { e => fail tar_refusal(e) }
+        match move step {
+            .Entry { header } => u.begin(header)?
+            .Data { at, len } => if u.writing {
+                u.data.push_bytes(r.buffer()[at..at + len])
+                if u.data.len() >= WRITE_STEP { u.flush()? }
+            }
+            .EntryEnd => u.end()?
+            .NeedMore | .End => break
+        }
+    }
+}
+
+priv fn Unpacking.feed(mut u: Unpacking, mut r: tar.Reader, bytes: [u8]) needs { std.sys.Fs } fails { UpdateFailed } {
+    if bytes.is_empty() { return }
+    r.push(bytes)
+    u.drain(mut r)?
+}
+
+priv fn read_chunk(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { UpdateFailed } {
+    into.clear()
+    std.sys.Fs.read_some(fd, mut into) catch { std.sys.IoError { .. } => fail failed("Could not read the download.") }
+}
+
+priv fn unpack_fd(fd: std.os.Fd, root: str) needs { std.sys.Fs } fails { UpdateFailed } {
+    let u = Unpacking { root: root.clone() }
+    let r = tar.Reader.with_options(tar.Options.extract())
+    let gz = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_UNPACKED_BYTES + TAR_OVERHEAD })
+    let damaged = failed("The download is not a gzipped tar archive.")
+    let chunk = std.bytes.Bytes.with_capacity(UNPACK_STEP)
+    let out: Vec<u8> = []
+    let nothing: Vec<u8> = []
+    while read_chunk(fd, mut chunk)? > 0 {
+        let taken: u64 = 0
+        while taken < chunk.len() {
+            out.clear()
+            let (took, _) = gz.push_bounded(chunk.view_of()[taken..], UNPACK_STEP, mut out) catch { _ => fail damaged }
+            taken += took
+            u.feed(mut r, out)?
+            if took == 0 && out.is_empty() { break }
+        }
+        loop {
+            out.clear()
+            let (_, made) = gz.push_bounded(nothing, UNPACK_STEP, mut out) catch { _ => fail damaged }
+            if made == 0 { break }
+            u.feed(mut r, out)?
+        }
+    }
+    loop {
+        out.clear()
+        let made = gz.finish_bounded(UNPACK_STEP, mut out) catch { _ => fail damaged }
+        u.feed(mut r, out)?
+        if made == 0 { break }
+    }
+    if !gz.is_finished() { fail damaged }
+    r.finish()
+    u.drain(mut r)?
+    r.expect_end() catch { e => fail tar_refusal(e) }
+}
+
+/// Unpacks a gzipped tar into `root`, which must exist and be empty. Links, devices, paths that
+/// leave `root`, more than `MAX_ENTRIES` members and more than `MAX_UNPACKED_BYTES` are refused.
+pub fn unpack_archive(archive: str, root: str) needs { std.sys.Fs } fails { UpdateFailed } {
+    let fd = std.sys.Fs.open(archive, .Read) catch { std.sys.IoError { .. } => fail failed("Could not open the download.") }
+    let unpacked = try unpack_fd(fd, root)
+    std.sys.Fs.close_quiet(move fd)
+    unpacked?
+}
+
+/// The one app bundle at the top of `root`.
+pub fn staged_app(root: str) -> str needs { std.sys.Fs } fails { UpdateFailed } {
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => fail failed("Could not read the staged update.") }
+    let apps = entries.filter { e => e.kind == .Dir && e.name.ends_with(".app") }
+    if apps.is_empty() { fail failed("The download does not contain an app.") }
+    if apps.len() > 1 { fail failed("The download contains more than one app.") }
+    std.path.join(root, apps[0].name)
+}
+
+/// A private folder beside the live bundle, so the swap is a rename on one volume.
+pub fn stage_update(archive: str, parent: str, pid: u32) -> (str, str) needs { std.sys.Fs } fails { UpdateFailed } {
+    let dir = std.path.join(parent, ".forge-node-update-$pid")
+    discard_tree(dir)
+    std.sys.Fs.create_dir_mode(dir, STAGING_MODE) catch { std.sys.IoError { .. } => fail failed("Could not stage the update beside the app.") }
+    let staged = try { unpack_archive(archive, dir)?; staged_app(dir)? }
+    match move staged {
+        .Ok(app) => (app, dir)
+        .Err(e) => { discard_tree(dir); fail e }
+    }
+}
+
+/// Moves the running bundle aside, puts the staged one in its place, and puts the old one back if that fails.
+pub fn install_bundle(staged: str, live: str, pid: u32) needs { std.sys.Fs } fails { UpdateFailed } {
+    let .Ok(parent) = try std.path.parent(live) else { fail failed("The app bundle has no parent folder.") }
+    let cut = (try live.rfind("/")).ok() ?? 0
+    let backup = std.path.join(parent, ".${live[cut + 1..]}.previous-$pid")
+    discard_tree(backup)
+    std.sys.Fs.rename(live, backup) catch { std.sys.IoError { .. } => fail failed("Could not move the current app aside.") }
+    let swapped = try std.sys.Fs.rename(staged, live)
+    if swapped is .Err(_) {
+        let restored = try std.sys.Fs.rename(backup, live)
+        fail failed(if restored is .Ok(_) { "Could not install the new app." } else { "Could not install the new app; the old one is at $backup." })
+    }
+    discard_tree(backup)
+}
+
+/// Verifies the download against the release key, unpacks it beside `live` and swaps it in.
+pub fn install_release(archive: str, signature: str, live: str, pid: u32) needs { std.sys.Fs } fails { UpdateFailed } {
+    verify_file(archive, signature, updater_key()?)?
+    let .Ok(parent) = try std.path.parent(live) else { fail failed("The app bundle has no parent folder.") }
+    let (staged, staging) = stage_update(archive, parent, pid)?
+    let installed = try install_bundle(staged, live, pid)
+    discard_tree(staging)
+    installed?
+}

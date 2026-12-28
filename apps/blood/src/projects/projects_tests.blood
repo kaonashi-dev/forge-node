@@ -52,6 +52,7 @@ priv fn listed(s: App) -> str {
             .Checkout(_) => s.store.workspaces[x.ix].label()
             .Review(id) => "?${id.lo}"
             .Session(_) => "-${s.store.sessions[x.ix].label()}"
+            .Actions(_) => "!actions"
         })
     }
     std.text.join(out, " ")
@@ -493,4 +494,66 @@ test "Choose… asks for the folder chooser, and its answer fills the field" {
     assert s.errands == [Errand.PickFolder]
     answer_with(mut s, "/dev/picked")
     assert s.outbox[0] is .AddProjectToGroup { path, .. } && path == "/dev/picked"
+}
+
+test "a double click on a session's row asks for its new name, and on a checkout's does not" {
+    let x = Rack.new()
+    let .Some(ix) = x.app.projects.tree.lines.find_index({ l => l.spot == .Session(API) }) else { assert false; return }
+    let (cx, cy) = x.line_at(ix - 1)
+    for _ in 0..2 { x.input(.Down { x: cx, y: cy }); x.input(.Up { x: cx, y: cy }) }
+    assert x.app.dialog == .None
+    x.wait(1000)
+    let (px, py) = x.line_at(ix)
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.dialog == .None && x.app.session == API
+    x.input(.Down { x: px, y: py })
+    x.input(.Up { x: px, y: py })
+    assert x.app.dialog == .Prompt && x.app.ask.prompt is .Some(p) && p.act is .RenameSession(id) && id == API
+}
+
+test "the checkout on screen carries its project's pinned actions, which run and then stop" {
+    let s = two_projects()
+    let dev = Id { hi: 5, lo: 41 }
+    let lint = Id { hi: 5, lo: 42 }
+    s.store.actions = [ProjectAction { id: lint, project: ATELIER, label: "lint", position: 2 }, ProjectAction { id: dev, project: ATELIER, label: "dev", pinned: true, position: 1 }]
+    s.open_workspace(AT_PARSER)
+    assert [a.label.clone() for a in s.pinned_actions(AT_PARSER)] == ["dev"]
+    assert line_of(s.projects.tree.lines, .Actions(AT_PARSER)) is .Some(_)
+    assert line_of(s.projects.tree.lines, .Actions(AT_MAIN)) is .None
+    assert s.pinned_press(AT_PARSER, dev) is .Work(.RunAction(at, action)) && at == AT_PARSER && action == dev
+    let run = Id { hi: 5, lo: 43 }
+    s.store.sessions.push(Session { id: run, workspace: AT_PARSER, kind: .Task, run: .Some(ActionRun { action: dev }) })
+    assert s.pinned_press(AT_PARSER, dev) is .Work(.Kill(id)) && id == run
+    s.open_workspace(AT_MAIN)
+    assert line_of(s.projects.tree.lines, .Actions(AT_PARSER)) is .None && line_of(s.projects.tree.lines, .Actions(AT_MAIN)) is .Some(_)
+}
+
+test "an agent opened from the changes offers the way back to the file that was shown" {
+    let s = two_projects()
+    s.open_workspace(AT_MAIN)
+    s.git_shown()
+    s.show_changes([DiffFile { path: "a.rs" }, DiffFile { path: "b.rs" }])
+    s.reveal_change("b.rs")
+    assert s.git.current == 1
+    let c = ui.Cmds.new<Msg>()
+    s.projects_update(.Visit(DOCS), mut c)
+    assert s.center == .Session && s.session == DOCS
+    let .Some(o) = s.projects.return_diff else { fail std.NotFound {} }
+    assert o.agent == DOCS && o.workspace == AT_MAIN && o.path == "b.rs"
+    s.projects_update(.BackToDiff, mut c)
+    assert s.workspace == AT_MAIN && s.center == .Diff && s.git.page == .Changes && s.projects.return_diff is .None
+    s.show_changes([DiffFile { path: "a.rs" }, DiffFile { path: "b.rs" }])
+    assert s.git.current == 1
+}
+
+test "visiting another agent from elsewhere moves the way back to it" {
+    let s = two_projects()
+    s.open_workspace(AT_MAIN)
+    s.git_shown()
+    let c = ui.Cmds.new<Msg>()
+    s.projects_update(.Visit(DOCS), mut c)
+    s.projects_update(.Visit(API), mut c)
+    let .Some(o) = s.projects.return_diff else { fail std.NotFound {} }
+    assert o.agent == API && o.path.is_empty()
 }

@@ -68,6 +68,13 @@ test "app chords win over the terminal" {
     assert x.sent_text() == ""
 }
 
+test "command slash toggles the sidebar from the terminal" {
+    let x = Screen.new()
+    x.input(.Focus { id: pane_node(false) })
+    x.input(.Key { key: .Char { ch: '/' }, mods: ui.Mods { cmd: true } })
+    assert !x.app.sidebar && x.sent_text() == ""
+}
+
 test "a click on another rail shows it" {
     let x = Screen.new()
     let at_x = SIDEBAR_LEFT + RAIL_W / 2.0
@@ -276,4 +283,23 @@ test "a menu goes with the session it is about" {
     msgpack.Doc.decode_into(w.finish(), mut d, msgpack.Options.standard())?
     x.app.on_event(d, "SessionRemoved", d.root())
     assert x.app.menu is .None && x.app.bar_msg("about") is .Dialog(_)
+}
+
+priv fn start_keys(s: App) -> str { std.text.join([e.key.clone() for e in s.start_entries()], " ") }
+
+test "an empty centre offers what the checkout can start, and another project" {
+    let s = App.new()
+    assert start_keys(s) == "add"
+    let project = Id { hi: 7, lo: 1 }
+    let workspace = Id { hi: 7, lo: 11 }
+    s.store.projects.push(Project { id: project, name: "atlas", is_git: true })
+    s.store.workspaces.push(Workspace { id: workspace, project, branch: "main" })
+    s.open_workspace(workspace)
+    assert start_keys(s) == "terminal agent worktree add"
+    let entries = s.start_entries()
+    assert entries[0].msg is .NewShell(id) && id == workspace
+    assert entries[2].msg is .Ask(.WorktreeIn(p)) && p == project
+    assert entries[3].msg is .Dialog(.AddProject)
+    s.store.projects[0].is_git = false
+    assert start_keys(s) == "terminal agent add"
 }

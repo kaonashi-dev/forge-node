@@ -243,6 +243,8 @@ pub fn App.draw_new_worktree(s: App, mut v: ui.View<Msg>) {
                 v.text("t", "Open with", v.style(type_style(TEXT_SMALL, FACE, t.muted)))
                 s.draw_open_with(mut v)
             }
+            let shares = share_summary(s.store.shares, s.ask.project)
+            if !shares.is_empty() { v.text_box("shares", shares, .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle))) }
             s.draw_error(mut v)
         }
         footer(mut v) { mut v =>

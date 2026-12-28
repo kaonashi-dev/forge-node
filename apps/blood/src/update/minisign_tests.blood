@@ -1,0 +1,63 @@
+namespace forge
+
+// The vectors of the minisign-verify crate the Rust client uses: one key, and signatures over "test".
+priv const CRATE_KEY: str = "untrusted comment: minisign public key E7620F1842B4E81F\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+priv const CRATE_PREHASHED: str = "untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1556193335\tfile:test\ny/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg=="
+priv const CRATE_LEGACY: str = "untrusted comment: signature from minisign secret key\nRWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\ntrusted comment: timestamp:1555779966\tfile:test\nQtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA=="
+
+// Made with `minisign -G -W` and `minisign -S -W -t`, as the release is signed; the secret key was discarded.
+priv const FIXTURE_KEY: str = "untrusted comment: minisign public key 8B5359FD26649D5D\nRWRdnWQm/VlTixTnTPwW6OqTQ4p6NgTP/kQN56JxIntpAf94q3BLZ5BG\n"
+priv const FIXTURE_PAYLOAD: str = "Forge Node update fixture\n"
+priv const FIXTURE_SIG: str = "untrusted comment: signature from minisign secret key\r\nRURdnWQm/VlTi+KbLnCsbUmR4NdqbIfaQzvghup9Z/NcsXWbi06OPPthswrHnBNsSUQu1gE79EI5g7i/PM/C3L6Irni00jlOjgU=\r\ntrusted comment: Forge Node 9.9.9 (protocol 53)\r\nafXjOKUNwu+pLzBDl0PYaXjCqn0rDLuO0x6JFch1/64iERd5vP4e31Yj088KZCTYFaSawy6wcjRAdq6U8hROCQ==\r\n"
+
+priv fn checked(key: str, sig: str, payload: str) -> str {
+    let checked = try { verify_digest(minisign_key(key)?, minisign_signature(sig)?, std.crypto.blake2b_512(std.bytes.of_str(payload)))? }
+    if checked is .Err(e) { e.message } else { "" }
+}
+
+test "the release key compiled in is a minisign key" {
+    let key = updater_key()?
+    assert key.id.len() == 8
+}
+
+test "a prehashed signature verifies only the bytes it was made for" {
+    assert checked(CRATE_KEY, CRATE_PREHASHED, "test") == ""
+    assert checked(CRATE_KEY, CRATE_PREHASHED, "Test") == "The release failed signature verification; it was not installed."
+    // Line ends written as \r\n read as minisign's own.
+    assert checked(FIXTURE_KEY, FIXTURE_SIG, FIXTURE_PAYLOAD) == ""
+}
+
+test "the trusted comment is covered by the global signature" {
+    assert checked(FIXTURE_KEY, FIXTURE_SIG.replace("protocol 53", "protocol 54"), FIXTURE_PAYLOAD) == "The release failed signature verification; it was not installed."
+}
+
+test "a signature from another key or over the whole file is refused" {
+    assert checked(CRATE_KEY, FIXTURE_SIG, FIXTURE_PAYLOAD) == "The release was signed by another key; it was not installed."
+    assert checked(CRATE_KEY, CRATE_LEGACY, "test") == "The release's signature is not a prehashed minisign signature."
+}
+
+test "a signature that is not minisign's is unreadable" {
+    let unreadable = "The release's signature is unreadable; it was not installed."
+    assert checked(CRATE_KEY, "", "test") == unreadable
+    assert checked(CRATE_KEY, "untrusted comment: x\nRWR", "test") == unreadable
+    assert checked(CRATE_KEY, CRATE_PREHASHED.replace("trusted comment: ", "comment: "), "test") == unreadable
+    assert checked("untrusted comment: x\nnot base64", CRATE_PREHASHED, "test") == "The updater's public key is unreadable."
+}
+
+test "a file on disk is verified as it is streamed" {
+    let verified = false
+    provide { std.sys.Host } {
+        verified = try { std.r#test.with_temp_dir("forge-minisign") { dir => file_verifies(dir)? }? } catch { std.sys.IoError { .. } => false }
+    }
+    assert verified
+}
+
+priv fn file_verifies(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let path = "$dir/payload"
+    std.sys.Fs.write(path, std.bytes.of_str(FIXTURE_PAYLOAD))?
+    let good = (try verify_file(path, FIXTURE_SIG, minisign_key(FIXTURE_KEY) ?? updater_key() ?? MinisignKey { id: [], key: [0; 32] })) is .Ok(_)
+    std.sys.Fs.write(path, std.bytes.of_str("Forge Node update fixture!\n"))?
+    let tampered = (try verify_file(path, FIXTURE_SIG, minisign_key(FIXTURE_KEY) ?? MinisignKey { id: [], key: [0; 32] })) is .Err(_)
+    let missing = (try verify_file("$dir/none", FIXTURE_SIG, minisign_key(FIXTURE_KEY) ?? MinisignKey { id: [], key: [0; 32] })) is .Err(_)
+    good && tampered && missing
+}

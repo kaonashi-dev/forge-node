@@ -1,0 +1,87 @@
+namespace forge
+
+priv fn manifest(version: str, protocol: u64) -> str {
+    let base = "https://github.com/kaonashi-dev/forge-node/releases/download/v$version"
+    "{\"version\": \"$version\", \"notes\": \"protocol: $protocol\\nA softer landing.\", \"pub_date\": \"2026-11-10T00:00:00Z\", \"platforms\": {\"darwin-aarch64\": {\"signature\": \"untrusted comment: signature\\nRWR\", \"url\": \"$base/ForgeNode-$version-darwin-aarch64.app.tar.gz\"}, \"darwin-x86_64\": {\"signature\": \"intel signature\", \"url\": \"$base/ForgeNode-$version-darwin-x86_64.app.tar.gz\"}}}"
+}
+
+priv fn release_in(body: str) -> Result<Option<Release>, UpdateFailed> {
+    try parse_release(body, "0.1.13", PROTOCOL_VERSION, platform_keys(.Some(.Aarch64)))
+}
+
+priv fn refusal_of(body: str) -> str { if release_in(body) is .Err(e) { e.message } else { "" } }
+
+test "a matching protocol is soft and the header is not part of the notes" {
+    assert classify_notes("protocol: $PROTOCOL_VERSION\nDrag-reorderable tabs.", PROTOCOL_VERSION) == (.Soft, "Drag-reorderable tabs.")
+    assert classify_notes("  protocol:  $PROTOCOL_VERSION  ", PROTOCOL_VERSION) == (.Soft, "")
+}
+
+test "a missing or different protocol is hard" {
+    assert classify_notes("", PROTOCOL_VERSION).0 == .Hard
+    assert classify_notes("Just a human changelog.\nSecond line.", PROTOCOL_VERSION) == (.Hard, "Just a human changelog.\nSecond line.")
+    assert classify_notes("protocol: ${PROTOCOL_VERSION + 1}\nnotes", PROTOCOL_VERSION) == (.Hard, "notes")
+    assert classify_notes("protocol: soon\nnotes", PROTOCOL_VERSION).0 == .Hard
+}
+
+test "versions order by semver and an older release is not newer" {
+    assert is_newer("0.2.0", "0.1.9")? && !is_newer("0.1.9", "0.1.9")? && !is_newer("0.1.0", "0.1.9")?
+    assert is_newer("1.0.0-beta.2", "1.0.0-beta.1")? && is_newer("1.0.0", "1.0.0-beta.2")?
+    assert !is_newer("9.0.0", "10.0.0")?
+    assert (try is_newer("nope", "0.1.9")) is .Err(_)
+}
+
+test "the manifest gives this Mac's build of a newer release" {
+    let .Ok(.Some(r)) = release_in(manifest("9.8.7", PROTOCOL_VERSION)) else { fail NotFound {} }
+    assert r.version == "9.8.7" && r.platform == "darwin-aarch64" && r.kind == .Soft && r.notes == "A softer landing."
+    assert r.url.ends_with("darwin-aarch64.app.tar.gz") && r.signature.starts_with("untrusted comment")
+    let .Ok(.Some(intel)) = try parse_release(manifest("9.8.7", PROTOCOL_VERSION), "0.1.13", PROTOCOL_VERSION, platform_keys(.Some(.X86_64))) else { fail NotFound {} }
+    assert intel.platform == "darwin-x86_64"
+    assert release_in(manifest("0.1.13", PROTOCOL_VERSION)) is .Ok(.None)
+    assert release_in(manifest("9.8.7", PROTOCOL_VERSION + 1)) is .Ok(.Some(hard)) && hard.kind == .Hard
+}
+
+test "a universal build stands in for this architecture's" {
+    let body = manifest("9.8.7", PROTOCOL_VERSION).replace("darwin-aarch64", "darwin-universal")
+    assert release_in(body) is .Ok(.Some(r)) && r.platform == "darwin-universal"
+}
+
+test "a manifest that cannot be trusted is refused before anything is downloaded" {
+    assert refusal_of(manifest("9.8.7", PROTOCOL_VERSION).replace("https://github.com", "http://github.com")).contains("HTTPS")
+    assert refusal_of(manifest("9.8.7", PROTOCOL_VERSION).replace("untrusted comment: signature\\nRWR", " ")) == "The release's signature is empty."
+    assert refusal_of(manifest("9.8.7", PROTOCOL_VERSION).replace("darwin-", "linux-")) == "The release has no build for this Mac."
+    assert refusal_of("{\"version\": \"9.8.7\"}") == "Could not read the release."
+    assert refusal_of(" ".repeat(MAX_MANIFEST_BYTES + 1)).contains("over 1 MiB")
+}
+
+test "a hard release is refused in place with the protocols named" {
+    let hard = Release { version: "9.8.7", notes: "", kind: .Hard, platform: "darwin-aarch64", url: "https://example.invalid/app.tar.gz", signature: "sig" }
+    let .Some(why) = hard_refusal(hard, PROTOCOL_VERSION) else { fail NotFound {} }
+    assert why.contains("daemon protocol") && why.contains("$PROTOCOL_VERSION") && why.contains("full installer")
+    assert hard_refusal(Release { kind: .Soft, ..hard }, PROTOCOL_VERSION) is .None
+}
+
+test "only a program inside an app bundle has one to replace" {
+    assert bundle_of("/Applications/Forge Node Blood.app/Contents/MacOS/forge-blood") == .Some("/Applications/Forge Node Blood.app")
+    assert bundle_of("/Users/me/forge-node/apps/blood/target/forge-blood") is .None
+    assert bundle_of("forge-blood") is .None
+}
+
+test "progress follows the length of the last response, not a redirect's" {
+    let headers = "HTTP/2 302\r\ncontent-length: 0\r\nlocation: https://objects.example/x\r\n\r\nHTTP/2 200\r\nContent-Length: 200\r\n\r\n"
+    assert download_percent(headers, 50) == 25 && download_percent(headers, 400) == 100
+    assert download_percent("HTTP/2 200\r\n\r\n", 50) == 0 && download_percent("", 0) == 0
+}
+
+test "curl's own words name the failure, and its exit code does when it said nothing" {
+    assert curl_failure(22, "curl: (22) The requested URL returned error: 404\n") == "The requested URL returned error: 404"
+    assert curl_failure(7, "") == "The server could not be reached."
+    assert curl_failure(99, "") == "curl exited with 99."
+}
+
+test "curl reads no curlrc, follows only HTTPS and takes the address after the options" {
+    let args = curl_args("https://example.invalid/-x", "/tmp/d", MAX_ARCHIVE_BYTES, true)
+    // `-q` disables ~/.curlrc only as the first argument.
+    assert args[0] == "-q" && args[args.len() - 2] == "--" && args[args.len() - 1] == "https://example.invalid/-x"
+    assert args.contains("--fail") && args.contains("=https") && args.contains("$MAX_ARCHIVE_BYTES") && args.contains("--speed-time")
+    assert !curl_args("https://example.invalid", "/tmp/d", MAX_MANIFEST_BYTES, false).contains("--speed-time")
+}

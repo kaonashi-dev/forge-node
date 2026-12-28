@@ -188,7 +188,7 @@ pub fn App.ask_update(mut s: App, move msg: AskMsg, mut c: ui.Cmds<Msg>) {
 pub fn App.has_field(s: App) -> bool {
     match s.dialog {
         .None | .RemoveProject | .RemoveWorktree | .IgnoredWorktrees | .About | .ReviewPull => false
-        .Palette | .NewAgent | .AddProject | .PullLink | .EditProfile | .Continue | .SpawnChild | .SendContext | .EditActions | .RunSpec => true
+        .Palette | .NewAgent | .AddProject | .PullLink | .ReviewLink | .EditProfile | .Continue | .SpawnChild | .SendContext | .EditActions | .RunSpec => true
         .MergePull => match s.work.merge { .Some(m) => m.method.takes_message(), .None => false }
         .NewWorktree => s.project_is_git()
         .Prompt => match s.ask.prompt { .Some(p) => p.field is .Some(_), .None => false }
@@ -263,7 +263,7 @@ priv fn App.submit(mut s: App, mut c: ui.Cmds<Msg>) {
         .None => return
         .Palette | .NewAgent => { s.choose(mut c); return }
         .IgnoredWorktrees | .About => { update(mut s, .Dialog(.None), mut c); return }
-        .PullLink => { let link = s.ask.text.clone(); s.submit_link(link, mut c); return }
+        .PullLink | .ReviewLink => { let link = s.ask.text.clone(); s.submit_link(link, mut c); return }
         .MergePull => { s.submit_merge(); return }
         .ReviewPull => { s.submit_review(); return }
         .RunSpec => { s.submit_spec(); return }
@@ -441,7 +441,7 @@ pub fn App.draw_dialog(s: App, mut v: ui.View<Msg>) {
         .RemoveWorktree => s.draw_remove_worktree(mut v)
         .IgnoredWorktrees => s.draw_ignored(mut v)
         .About => s.draw_about(mut v)
-        .PullLink => s.draw_pull_link(mut v)
+        .PullLink | .ReviewLink => s.draw_pull_link(mut v)
         .MergePull => s.draw_merge(mut v)
         .ReviewPull => s.draw_pull_review(mut v)
         .EditProfile => s.draw_profile(mut v)

@@ -5,6 +5,7 @@ const SLIDER_W: f32 = 180.0
 const SLIDER_KNOB: f32 = 16.0
 const CONTRAST_STEP: i64 = 5
 const LINE_CHOICES: [(i64, str); 4] = [(120, "Tight"), (135, "Default"), (150, "Relaxed"), (180, "Loose")]
+const THEME_SOURCE_ROWS: u64 = 4
 
 /// The parts of Appearance that are being edited, and what the last edit came to.
 pub struct Looks {
@@ -13,6 +14,8 @@ pub struct Looks {
     pub hex: [str; 3] = ["", "", ""]
     pub said: str = ""
     pub failed: bool = false
+    /// Theme JSON pasted in to import.
+    pub source: TextArea = TextArea { width: 0.0, rows: THEME_SOURCE_ROWS }
 }
 
 @derive(Copy, Eq)
@@ -38,6 +41,9 @@ pub enum LooksMsg {
     Export
     CopyTheme
     PasteTheme
+    Source(AreaMsg)
+    /// Imports what `Looks.source` holds and applies it.
+    ImportSource
 }
 
 /// The theme on screen as one that can be edited: a built-in one lends its name.
@@ -97,7 +103,7 @@ pub fn App.looks_update(mut s: App, move msg: LooksMsg) {
             if next != now { s.keep_look(dial.key, hundredths(next)) }
         }
         .Lines(n) => s.keep_look(LINE_HEIGHT.key, hundredths(n))
-        .Customize => { s.settings.looks.customizing = !s.settings.looks.customizing; s.looks_say("", false); s.fill_hex() }
+        .Customize => { s.settings.looks.customizing = !s.settings.looks.customizing; s.looks_say("", false); s.fill_hex(); s.looks_resized() }
         .Accent(c) => { s.paint_ink(.Accent, c); s.fill_hex() }
         .Hex(ix, text) => {
             let c = read_hex(if text.starts_with("#") { text.clone() } else { "#$text" })
@@ -114,8 +120,25 @@ pub fn App.looks_update(mut s: App, move msg: LooksMsg) {
         .PasteTheme => s.ask_for(.Paste(.Theme))
         .Export => s.ask_for(.SaveTheme("${s.editable_theme().pretty()}\n"))
         .CopyTheme => { s.ask_for(.Copy(s.editable_theme().pretty())); s.looks_say("Theme copied.", false) }
+        .Source(m) => match move s.settings.looks.source.update(move m) {
+            .Nothing => ()
+            .Changed => s.looks_say("", false)
+            .Copy(text) => s.ask_for(.Copy(move text))
+            .Cut(text) => { s.ask_for(.Copy(move text)); s.looks_say("", false) }
+            .Paste => s.ask_for(.Paste(.ThemeSource))
+            .Submit => s.looks_update(.ImportSource)
+        }
+        .ImportSource => {
+            let source = s.settings.looks.source.text.clone()
+            if source.trim_view().is_empty() { return }
+            s.take_theme(source)
+            if !s.settings.looks.failed { s.settings.looks.source.set("") }
+        }
     }
 }
+
+/// The pasted theme wraps at the column's width.
+pub fn App.looks_resized(mut s: App) { s.settings.looks.source.widen(s.column_w() - AREA_PAD * 2.0) }
 
 priv fn App.keep_look(mut s: App, key: str, value: str) { s.write_pref(key, value); s.read_look() }
 
@@ -253,6 +276,7 @@ pub fn App.accent_row(s: App, mut v: ui.View<Msg>) {
 pub fn App.theme_controls(s: App, mut v: ui.View<Msg>) {
     let t: view Theme = s.theme
     let own = s.editable_theme()
+    s.theme_source(mut v)
     card(mut v, "colors", t) { mut v =>
         for i in 0..THEME_INKS.len {
             setting(mut v, "c$i", i == 0, THEME_INKS[i].label(), "", t) { mut v =>
@@ -292,6 +316,19 @@ priv fn contrast_slider(mut v: ui.View<Msg>, now: i64, t: Theme) {
             v.rect("on", ui.Box { w: .Fixed(at), h: .Fixed(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.accent.solid) }) })
             v.rect("knob", ui.Box { w: .Fixed(SLIDER_KNOB), h: .Fixed(SLIDER_KNOB), style: v.style(ui.Style { corners: .Circle, bg: .Some(t.text_strong), border_w: 1.0, border: .Some(t.border_strong) }) })
             v.rect("off", ui.Box { w: .Fill, h: .Fixed(4.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(t.surface_hi) }) })
+        }
+    }
+}
+
+/// Theme JSON pasted as text, for a theme that is not in a file.
+priv fn App.theme_source(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let a = s.settings.looks.source
+    v.col("paste", ui.Box { h: .Hug, gap: SPACE_3 }) { mut v =>
+        v.text("l", "Paste theme JSON", v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.text)))
+        draw_area(mut v, "source", a, "Paste theme JSON", a.rows.to_f32() * AREA_LINE_H + AREA_PAD * 2.0, t, { move m => .Ask(.Settings(.Looks(.Source(move m)))) })
+        v.row("go", ui.Box { h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
+            kit_button(mut v, "import", "Import and apply", .Outline, .Small, !a.is_blank(), t, .Ask(.Settings(.Looks(.ImportSource))))
         }
     }
 }

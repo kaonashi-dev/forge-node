@@ -6,9 +6,10 @@ pub fn App.tree_pitch(s: App) -> f32 { s.prefs.chrome.row_h + SPACE_1 }
 /// Fewer idle checkouts stay in place: a row to fold them would save no rows.
 const IDLE_FOLD_MIN: u64 = 2
 
-/// What a line of the Projects view stands for. `Idle` folds a project's idle checkouts.
+/// What a line of the Projects view stands for. `Idle` folds a project's idle checkouts; `Actions`
+/// holds the pinned actions under the checkout on screen.
 @derive(Copy, Eq, Show)
-pub enum TreeSpot { Group(Id), Project(Id), Idle(Id), Checkout(Id), Review(Id), Session(Id) }
+pub enum TreeSpot { Group(Id), Project(Id), Idle(Id), Checkout(Id), Review(Id), Session(Id), Actions(Id) }
 
 @derive(Copy, Eq, Show)
 pub enum Fold { None, Open, Shut }
@@ -49,7 +50,7 @@ pub struct ProjectTree {
     pub focused: bool = false
 }
 
-pub fn TreeSpot.id(x: TreeSpot) -> Id { match x { .Group(id) | .Project(id) | .Idle(id) | .Checkout(id) | .Review(id) | .Session(id) => id } }
+pub fn TreeSpot.id(x: TreeSpot) -> Id { match x { .Group(id) | .Project(id) | .Idle(id) | .Checkout(id) | .Review(id) | .Session(id) | .Actions(id) => id } }
 
 /// What the store holds, by what the tree asks for it.
 priv struct TreeSource {
@@ -68,7 +69,7 @@ priv struct TreeSource {
 priv fn pull_key(project: Id, branch: str) -> str { "${project.lo}:$branch" }
 
 /// Projects of a group that is gone are listed as if in none.
-priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>) -> TreeSource {
+priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>, closed: Vec<Id>) -> TreeSource {
     let x = TreeSource { members: Map.new(), checkouts: Map.new(), sessions: Map.new(), reviews: Map.new(), busy: Set.new(), waiting: Set.new(), pulls: Map.new() }
     let groups = Set.new<Id>()
     for g in st.groups { let _ = groups.insert(g.id) }
@@ -82,11 +83,11 @@ priv fn TreeSource.read(st: Store, runs: Vec<ReviewRun>) -> TreeSource {
         let _ = x.busy.insert(one.workspace)
         if one.background { continue }
         x.sessions.push_entry(one.workspace, i)
-        if one.live() && one.activity == .Waiting { let _ = x.waiting.insert(one.workspace) }
+        if st.needs_you(one) { let _ = x.waiting.insert(one.workspace) }
     }
     // The runs come newest first.
     let seen = Set.new<(Id, ReviewLane)>()
-    for i in 0..runs.len() { if seen.insert((runs[i].workspace, runs[i].lane)) { x.reviews.push_entry(runs[i].workspace, i) } }
+    for i in 0..runs.len() { if seen.insert((runs[i].workspace, runs[i].lane)) && !closed.contains(runs[i].id) { x.reviews.push_entry(runs[i].workspace, i) } }
     for p in st.pulls {
         let key = pull_key(p.project, p.head)
         if !x.pulls.contains(key) { x.pulls.insert(move key, p.number) }
@@ -112,7 +113,7 @@ priv fn App.is_idle(s: App, x: TreeSource, ix: u64) -> bool {
 /// Reads the lines again. Called when the store, the folds, the order or the checkout on screen
 /// change, never while drawing.
 pub fn App.read_tree(mut s: App) {
-    let x = TreeSource.read(s.store, s.review.runs)
+    let x = TreeSource.read(s.store, s.review.runs, s.prefs.closed)
     let out: Vec<TreeLine> = []
     // Before the groups: after them they would read as part of the last one.
     for p in x.members.lookup(Id.none()) ?? [] { s.project_lines(x, p, 0, mut out) }
@@ -152,14 +153,16 @@ priv fn App.checkout_lines(s: App, x: TreeSource, ix: u64, rank: u64, mut out: V
     let held: Vec<u64> = x.sessions.lookup(w.id) ?? []
     s.sort_sessions(w.id, mut held)
     let reviews: Vec<u64> = x.reviews.lookup(w.id) ?? []
+    let pinned = w.id == s.workspace && s.pinned_actions(w.id).len() > 0
     let shut = s.is_collapsed(w.id)
     out.push(TreeLine {
-        spot: .Checkout(w.id), ix, rank, fold: if held.is_empty() && reviews.is_empty() { .None } else if shut { .Shut } else { .Open }
+        spot: .Checkout(w.id), ix, rank, fold: if held.is_empty() && reviews.is_empty() && !pinned { .None } else if shut { .Shut } else { .Open }
         waits: shut && x.waiting.contains(w.id), pull: if w.branch.is_empty() { .None } else { x.pulls.lookup(pull_key(w.project, w.branch)) }
     })
     if shut { return }
     for at in reviews { out.push(TreeLine { spot: .Review(s.review.runs[at].id), ix: at, rank: rank + 3 }) }
     for at in held { out.push(TreeLine { spot: .Session(s.store.sessions[at].id), ix: at, rank: rank + 3 }) }
+    if pinned { out.push(TreeLine { spot: .Actions(w.id), ix, rank: rank + 3 }) }
 }
 
 pub fn line_of(lines: Vec<TreeLine>, spot: TreeSpot) -> Option<u64> { lines.find_index({ x => x.spot == spot }) }
@@ -230,7 +233,7 @@ pub fn App.fold_line(mut s: App, spot: TreeSpot) {
     match spot {
         .Idle(project) => s.toggle_idle(project)
         .Group(id) | .Project(id) | .Checkout(id) => s.toggle_fold(id)
-        .Session(_) | .Review(_) => ()
+        .Session(_) | .Review(_) | .Actions(_) => ()
     }
     s.read_tree()
     let .Some(row) = line_of(old, spot) else { return }

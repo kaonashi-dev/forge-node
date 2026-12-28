@@ -17,12 +17,25 @@ pub linear struct Conn {
     pub ops: u64 = 0
 }
 
-/// The socket the daemon listens on: `$FORGE_SOCKET`, then the per-user default for the platform.
+/// `sun_path` holds 104 bytes on macOS; the daemon and every client keep under this many.
+const SOCKET_PATH_MAX: u64 = 100
+
+/// What the socket's path is chosen from. Empty is unset.
+pub struct SocketQuery { pub forge_socket: str = "", pub tmpdir: str = "", pub uid: u32 = 0 }
+
+/// The socket the daemon listens on, as `client::paths::resolve_socket` picks it on macOS:
+/// `$FORGE_SOCKET`, then `$TMPDIR/forge/daemon.sock` when it fits, then `/tmp/forge-<uid>/daemon.sock`.
+pub fn resolve_socket(q: SocketQuery) -> str {
+    if !q.forge_socket.is_empty() { return q.forge_socket.clone() }
+    if !q.tmpdir.is_empty() {
+        let path = std.path.join(q.tmpdir, "forge/daemon.sock")
+        if path.len() < SOCKET_PATH_MAX { return path }
+    }
+    "/tmp/forge-${q.uid}/daemon.sock"
+}
+
 pub fn socket_path() -> str needs { std.sys.Env } {
-    let set = std.sys.Env.var("FORGE_SOCKET") ?? ""
-    if set.len() > 0 { return set }
-    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    std.path.join(tmp, "forge/daemon.sock")
+    resolve_socket(SocketQuery { forge_socket: std.sys.Env.var("FORGE_SOCKET") ?? "", tmpdir: std.sys.Env.var("TMPDIR") ?? "", uid: std.os.current_euid() ?? 0 })
 }
 
 pub fn Conn.new() -> Conn { Conn { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() } }

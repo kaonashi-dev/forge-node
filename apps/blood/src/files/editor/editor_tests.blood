@@ -246,7 +246,7 @@ test "a press on a fold chevron folds, and one on a git mark opens the line's di
     s.git.files = [DiffFile { path: "src/a.rs" }]
     s.git.loaded = true
     ed_does(mut s, .Point { kind: .Down, x: BAR_X + k.wider() + 1.0, y: k.row_h * 1.5, mods: ui.Mods {} })
-    assert s.rail == .Git && s.center == .Diff && s.git.current == 0 && s.git.reveal is .None
+    assert s.rail == .Git && s.center == .Diff && s.git.current == 0 && s.git.reveal_at is .None
 }
 
 test "the editor's menu copies through the editor, pastes here, and shows the file in Files or Changes" {
@@ -534,4 +534,64 @@ test "a refused save, its comparison and the find panel are drawn above the code
     let w = ed_window(s)
     let file = ui.key("root").child("body").child("centre").child("file")
     assert w.rect_of(find_field()) is .Some(_) && w.rect_of(file.child("moved")) is .Some(_) && w.rect_of(file.child("compare")) is .Some(_)
+}
+
+test "command slash comments in the editor, where the sidebar does not take it" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, ed_frame(0, ["one"], 1))
+    s.outbox.clear()
+    let w = ed_window(s)
+    let k = s.files.type_size
+    let sh = ui.FakeShell {}
+    w.input_with(mut s, ui.Input.Down { x: SIDEBAR_W + CODE_X + k.wider() + 4.0, y: FILE_HEAD_H + 4.0 }, draw, ed_on_msg)
+    w.input_with(mut s, ui.Input.Up { x: SIDEBAR_W + CODE_X + k.wider() + 4.0, y: FILE_HEAD_H + 4.0 }, draw, ed_on_msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    s.outbox.clear()
+    ed_press(mut w, mut s, .Char { ch: '/' }, CMD)
+    assert ed_typed(s) == [EdChord.Comment.input()] && s.sidebar
+    assert s.prefs.keys.window_action(Chord { key: .Char { ch: '/' }, mods: CMD }) == .Some(.ToggleSidebar)
+}
+
+test "--open finds the deepest checkout holding the file, or reads a relative path in the one on screen" {
+    let s = ed_app()
+    let nested = Id { hi: 2, lo: 3 }
+    s.store.workspaces.clear()
+    s.store.workspaces.push(Workspace { id: ED_HERE, project: ED_HERE, path: "/w/app" })
+    s.store.workspaces.push(Workspace { id: nested, project: ED_HERE, path: "/w/app/.trees/fix" })
+    assert s.store.holder_of("/w/app/.trees/fix/src/a.rs") == .Some((nested, "src/a.rs"))
+    assert s.store.holder_of("/w/app/README.md") == .Some((ED_HERE, "README.md"))
+    assert s.store.holder_of("/w/application/x") is .None
+    s.opening = "/w/app/.trees/fix/src/a.rs"
+    s.open_launch_file()
+    assert s.workspace == nested && s.opening.is_empty() && ed_asked(s).contains(.OpenEditor { workspace: nested, path: "src/a.rs", line: .None, autosave: false })
+    s.opening = "./docs/b.md"
+    s.open_launch_file()
+    assert s.workspace == nested && s.center == .File && s.files.path == "docs/b.md"
+    s.opening = "/elsewhere/c.txt"
+    s.open_launch_file()
+    assert s.files.path == "docs/b.md" && s.notices.len() == 1
+}
+
+test "shift F10 in the files filter opens a menu without the pointer" {
+    let s = ed_showing("src/a.rs")
+    s.rail = .Files
+    let w = ed_window(s)
+    let field = ui.key("root").child("body").child("slot").child("side").child("list").child("page").index(rail_ix(.Files)).child("in").child("find").child("q")
+    w.input_with(mut s, ui.Input.Focus { id: field }, draw, ed_on_msg)
+    ed_press(mut w, mut s, .F { n: 10 }, ui.Mods { shift: true })
+    let .Some(m) = s.menu else { fail std.NotFound {} }
+    assert m.of == .FilePath && m.y > 0.0
+    assert if s.files.target is .Some(x) { x.path == "src/a.rs" && !x.dir } else { false }
+}
+
+test "the keyboard's file menu is for the first match, else the shown file, else the root" {
+    let s = ed_showing("src/a.rs")
+    s.files.rows = [TreeRow { kind: .Folder, path: "lib", label: "lib" }, TreeRow { kind: .File, path: "lib/b.rs", label: "b.rs" }]
+    assert s.keyed_file_target().path == "src/a.rs"
+    s.files.filter = "b"
+    assert s.keyed_file_target().path == "lib/b.rs"
+    s.files.filter = ""
+    s.center = .Session
+    let root = s.keyed_file_target()
+    assert root.path.is_empty() && root.dir
 }

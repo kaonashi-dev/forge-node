@@ -10,7 +10,7 @@ const MENU_MARGIN: f32 = 8.0
 const HUE_NAMES: [str; 9] = ["Teal", "Blue", "Green", "Orchid", "Rose", "Lime", "Sky", "Gold", "Violet"]
 
 @derive(Copy, Eq)
-pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Editor, Resolver, Review(ReviewPick) }
+pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Editor, Resolver, Review(ReviewPick), TreeReview(Id) }
 
 /// The open context menu and the window point it hangs from.
 @derive(Copy)
@@ -67,6 +67,10 @@ pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
         .FilePath => s.file_menu(mut out)
         .Editor => s.editor_menu(mut out)
         .Review(pick) => s.review_menu(pick, mut out)
+        .TreeReview(run) => {
+            let running = match s.review.run_ix(run) { .Some(ix) => s.review.runs[ix].running(), .None => true }
+            out.push(.Item { label: "Close", glyph: .Some(.Close), note: if running { "Still reviewing" } else { "" }, danger: false, enabled: !running, msg: .Review(.Close(run)) })
+        }
         .OpenIn(id) => {
             let .Some(ix) = s.store.workspace_ix(id) else { return out }
             for app in s.projects.apps { out.push(item(app.name(), app.mark(), .OpenPath { app: app.name(), path: s.store.workspaces[ix].path.clone() })) }
@@ -79,6 +83,8 @@ pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
             out.push(item("Continue in a New Session…", .Handoff, .Agents(.Continue(id))))
             out.push(item("Spawn Child…", .SpawnChild, .Agents(.SpawnChild(id))))
             out.push(item("Send Context…", .Handoff, .Agents(.SendContext(id))))
+            let agent = s.store.sessions[ix].kind == .Agent
+            out.push(.Item { label: "Review", glyph: .Some(.Review), note: "", danger: false, enabled: agent, msg: .Review(.Open(s.store.sessions[ix].workspace)) })
             out.push(.Rule)
             out.push(if live { danger("Kill", .Close, .KillSession(id)) } else { item("Restart", .Plus, .RestartSession(id)) })
             out.push(danger("Close", .Trash, .CloseSession(id)))
@@ -162,8 +168,18 @@ priv fn App.checkout_menu(s: App, id: Id, mut out: Vec<MenuEntry>) {
     let w = s.store.workspaces[ix]
     s.launch_menu(id, mut out)
     out.push(.Rule)
-    if s.store.project_ix(w.project) is .Some(px) && s.store.projects[px].is_git { out.push(item("New worktree…", .Worktree, .Ask(.WorktreeIn(w.project)))) }
+    let git = if s.store.project_ix(w.project) is .Some(px) { s.store.projects[px].is_git } else { false }
+    if git { out.push(item("Draft commit message…", .Sparkles, .Git(.DraftIn(id)))) }
     out.push(item("Review changes", .Review, .Review(.Open(id))))
+    if git {
+        out.push(item("Preview PR", .PullRequest, .Git(.PreviewPr(id))))
+        out.push(item("Open PR with agent…", .PullRequest, .Git(.OpenPrIn(id))))
+    }
+    out.push(.Rule)
+    if git {
+        out.push(item("Shared files…", .SharedFiles, .Ask(.Settings(.Shares(.For(w.project))))))
+        out.push(item("New worktree…", .Worktree, .Ask(.WorktreeIn(w.project))))
+    }
     out.push(item("Refresh status", .Refresh, .RefreshStatus(id)))
     out.push(item("Copy path", .Copy, .CopyText(w.path.clone())))
     out.push(item("Open in…", .ExternalLink, s.instead(.OpenIn(id))))

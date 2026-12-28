@@ -51,7 +51,7 @@ The current implementation removes these additional costs:
 | `editor-core::complete` | Retain the best twelve borrowed candidates during scanning. | At most twelve owned candidate strings, with no full-result sort. |
 | `fs-service::name_search` | Partition to the best K hits, then sort those hits. | O(N + K log K) ranking instead of O(N log N), with K capped at 200. Scoring still visits the index. |
 | `agents::usage::analytics` | Keep the newest 500 transcript candidates in a bounded heap. | O(500) retained candidates instead of O(N); directory enumeration still visits all candidates. |
-| `apps/ui/src/terminal/renderer.rs` | Decode each text run once when constructing row columns. | A 200-column run creates one code-point array instead of 200, visiting 200 code points instead of 40,000. |
+| The previous Rust GUI's terminal renderer | Decode each text run once when constructing row columns. | A 200-column run creates one code-point array instead of 200, visiting 200 code points instead of 40,000. |
 | Portable file explorer | Cache filter-independent directory interests against listing/fold changes. | Subsequent filter keystrokes do not reconstruct the unfiltered tree for watches. |
 | Git decorations | Clear pending timers and queued refresh debt on disposal. | No stale diff request after teardown. |
 | `daemon::environment` | Cap shell capture at 1 MiB and apply the deadline through process exit, with group kill on failure. | Oversized shell output cannot grow capture without bound; closing stdout cannot bypass the timeout. |
@@ -124,12 +124,12 @@ its cost times its rung.
 
 | Rung | Rate | Where | Budget |
 |------|------|-------|--------|
-| per cell | ~10 000 / frame | `apps/ui/src/terminal/renderer.rs`, `terminal/palette.rs` | **zero allocations, zero lock acquisitions** |
-| per row | ~50 / frame, ~50 / delta | `DeltaBuilder::delta`, `CellGrid::apply_delta` | one `Vec` at most |
+| per cell | ~10 000 / frame | `paint_row` in `apps/blood/src/terminal/terminal.blood`, `cell_color` in `look/theme.blood` | **zero allocations, zero lock acquisitions** |
+| per row | ~50 / frame, ~50 / delta | `DeltaBuilder::delta`, `Grid.read_delta` (`apps/blood/src/terminal/grid.blood`), `CellGrid::apply_delta` | one `Vec` at most |
 | per PTY batch | input-driven; not capped by `FRAME` | `Daemon::pump_terminal_batch` | no blocking syscall or grid-sized clone under the core lock |
-| per emitted delta | ≤125 /s **per attached terminal** on the daemon (`FRAME` = 8 ms); the client applies each to `SharedTerminal` and the compositor draws the pane without rebuilding the view | `route_terminal_delta`, `pty_loop`, `SharedTerminal::apply_delta` | no syscall that can block, no clone that scales with the grid |
-| per frame | every repaint | Rune view build | nothing derivable from the store |
-| per store change | user actions and daemon broadcasts | `AppState::set_store`, `TabMemo` | this is where per-frame work belongs |
+| per emitted delta | ≤125 /s **per attached terminal** on the daemon (`FRAME` = 8 ms); the GUI decodes each straight into its `Grid` and repaints only the lines whose revision moved | `route_terminal_delta`, `pty_loop`, `App.terminal_frame` (`apps/blood/src/wire/session_loop.blood`) | no syscall that can block, no clone that scales with the grid |
+| per frame | every repaint | the Blood client's `draw` | nothing derivable from the store |
+| per store change | user actions and daemon broadcasts | the Blood client's `update` and the rebuilds it calls (`rebuild_history`, `list_rows`) | this is where per-frame work belongs |
 | per request | user-initiated | daemon request handlers | subprocesses and disk are fine, **outside the core lock** |
 | per sweep | 30 s / 300 s | idle, usage, PR sweepers | anything, within its timeout |
 
@@ -163,11 +163,11 @@ it is bounded and drops, the way the daemon side already does
 (`registry.rs`: `flume::bounded(256)` plus a fresh resync for a `behind`
 client — never a replayed backlog).
 
-> **Current Rune path.** Grid rows are `Arc`, and both the daemon outbound queue
-> and the client event queue are bounded. The worker applies a delta to the
-> passive grid and wakes the terminal surface only; the shell reads the store
-> when it changes, never per frame. The whole-store emission above is a
-> historical finding.
+> **Current GUI path.** The daemon's outbound queue is bounded and its rows are
+> `Arc`. The Blood client decodes a terminal frame straight into the `Grid` of
+> the terminal it names, without building a document first, and repaints only
+> the lines whose revision moved; the rest of the window's state is not
+> touched. The whole-store emission above is a historical finding.
 
 ### Cap before you allocate, not after
 
@@ -196,6 +196,7 @@ the allocation.
 | Pattern | Where |
 |---|---|
 | length checked against `MAX_FRAME_SIZE` *before* reserving | `protocol::framing`, both sides |
+| frame length checked against 16 MiB before buffering; a row count checked against a million cells before the grid grows | the Blood client: `MAX_FRAME` in `wire/conn.blood`, `rows_fit` in `terminal/grid.blood` |
 | `metadata()` checked before `File::open` | `fs-service` (`MAX_FILE_BYTES`) |
 | reader wrapped in `.take(cap)` | `agents::detection::read_all` (`MAX_PROBE_OUTPUT`) |
 | checked arithmetic on a client-supplied offset | `fetch_scrollback` (`MAX_SCROLLBACK_FETCH`) |
@@ -233,9 +234,7 @@ owner remove."
 The original Rust GUI's `pending_echoes` was drained only when the active
 terminal's sequence advanced. If that terminal had no replica — it exited, or
 was detached — both sides were `None`, the condition was false forever, and the
-`Vec<Instant>` grew one entry per keystroke. The Rune client keeps a single
-`u64` high-water mark on its worker (`apps/ui/src/connection.rs`), which cannot
-grow.
+`Vec<Instant>` grew one entry per keystroke.
 
 **Rule.** An accumulator whose drain is conditional needs a second,
 unconditional bound: a cap, a clear on session switch, or both.
@@ -264,8 +263,8 @@ resync instead of replaying a backlog.
 
 ### Compute on change, not on frame
 
-Everything derivable from the store belongs where the store changes
-(`AppState::set_store`, a memo such as `TabMemo`), not in a render path. Per frame, the
+Everything derivable from the store belongs where the store changes (in the
+Blood client, `update` and the rebuilds it calls), not in `draw`. Per frame, the
 audit found: the diff pane re-parsing, re-flattening and re-hashing the whole patch; the sidebar running four sorts whose comparator is
 `a.name.to_lowercase().cmp(&b.name.to_lowercase())` — two `String`s per
 comparison — over nested O(P·W·S) scans; the history panel allocating two
@@ -274,13 +273,15 @@ comparison — over nested O(P·W·S) scans; the history panel allocating two
 only in a tooltip.
 
 **Rule.** If the output is a pure function of `(store, a bit of UI state)`,
-memoize it against the thing that changes. Hoist `Timestamp::now()` out of row
-loops — `rail::waited_since` takes `now` as a parameter, so the waiting list in
-`projects.rs` renders every row from one instant; that is the pattern.
+derive it when that input changes. History and pull-request rows
+(`rebuild_history`, `rebuild_pull_rows` in `apps/blood/src/work/work.blood`)
+are rebuilt when the runs, the filter or the scope change, each with its top
+precomputed, so a frame draws only the rows in view; that is the pattern. Read
+the clock once, not once per row.
 
-Build a menu's entries only for the menu that is open (`menus::items` runs for
-`s.menus.open` in the overlay), not beside every row: a menu that only appears
-on click must not cost anything on the frames where nobody clicked.
+Build a menu's entries only for the menu that is open, not beside every row: a
+menu that only appears on click must not cost anything on the frames where
+nobody clicked.
 
 ### An answer that says nothing is not an update
 
@@ -339,12 +340,12 @@ already shown. A repaint the user can see is a promise that something changed.
 ~10 000 malloc/free per full-screen frame — while `palette()` returned a 164-byte
 `Palette` by value from behind an `RwLock`, two to four times *per cell*.
 
-Both are fixed, and the fixes are the patterns to reuse: push the
-`CompactString`'s `&str` directly and keep the owning helper only for the
-branches that genuinely need a value (cursor, wide characters); and resolve
-colours from a `Palette` the renderer owns, rebuilt only when the theme base
-changes and passed by reference (`apps/ui/src/terminal/palette.rs`), so the
-steady-state read is an array index.
+Both are fixed, and the fixes are the patterns to reuse. In the Blood client a
+`Cell` is four `u32`s (glyph, colours, flags), and a grapheme cluster is
+interned once per replica into `Grid.clusters`. `paint_row` reuses one text
+buffer per line, joins ASCII cells of one style into one text run, and
+`cell_color` turns a packed colour into a theme ANSI slot, a 256-colour step or
+the truecolour value by arithmetic, with nothing built per cell.
 
 **Rule.** In per-cell code: no heap allocation, no lock acquisition, no
 `format!`. `SharedString::from(format!("row-{i}"))` as an element id is the same
@@ -355,6 +356,9 @@ mistake one rung up.
 The UI runtime thread used a 4 ms `recv_timeout` as a poll interval because it
 could not block on two channels — 250 wake/sleep cycles per second at complete
 idle. `flume::Selector` blocks on both and the poll disappears.
+
+The Blood window loop waits on the daemon socket's descriptor and a one-second
+tick (`apps/blood/src/main.blood`); daemon data wakes it.
 
 **Rule.** A sleep-and-check loop is a defect unless it is waiting on something
 that genuinely cannot wake it (`waitpid` after EOF, a kill grace). Those two
@@ -502,71 +506,52 @@ sequential HTTPS calls with a fresh, unpooled client each time.
 
 ## GUI budgets
 
-The rungs above are the daemon's. The following table defines the shell's
-budgets for changes to `apps/ui`.
+The rungs above are the daemon's. The following table defines the GUI's
+budgets for changes to `apps/blood`.
 
 | Surface | Budget | How it is held |
 |---|---|---|
-| Editor (`surface = cells`) | keystroke → paint p95 ≤ 16 ms on a 20 000-line file; open ≤ 100 ms after `ReadFile` returns | `forge-editor` under a PTY, painted by the same canvas renderer as a terminal (`docs/editor.md`). The cost is a frame of cells: the editor damages the rows an edit reached and the loop paints at most once per 8 ms. |
-| Editor (`surface = dom`) | one window per input burst, ≤125/s; a window is what is on screen plus 2×24 overscan, never the file | The rung is **visible DOM rows**, not VT cells. A headless host publishes `ViewFrame`s and the browser composites the scroll, so scrolling costs the rows that entered the window and nothing repaints. Frames are clamped while they are built (`VIEW_ROW_BUDGET`), because the per-row caps do not compose into a frame budget. A window of 88 syntax-coloured Rust rows measures ~19 KB; the whole window is resent on every frame, so a sustained scroll tops out near 2.4 MB/s over a local Unix socket — a per-row `stale` delta would be the fix if that ever shows up in a profile. Rows ship behind an `Arc`, so broadcasting to a second client is a refcount. |
-| Diff | expand a 2 000-line patch ≤ 50 ms | Unified and split patches mount viewport rows plus 24 rows of overscan on either side; closed and distant patches mount no rows. |
-| File tree | 50 000 paths at 60 fps; filter keystroke ≤ 8 ms | Windowed rows with an overscan; the filter narrows the daemon's listing rather than re-scoring it. |
+| Editor (`surface = cells`) | keystroke → paint p95 ≤ 16 ms on a 20 000-line file; open ≤ 100 ms after `ReadFile` returns | `forge-editor` under a PTY, painted by the same renderer as a terminal (`docs/editor.md`). The cost is a frame of cells: the editor damages the rows an edit reached and the loop paints at most once per 8 ms. |
+| Editor (`surface = dom`) | one window per input burst, ≤125/s; a window is what is on screen plus 2×24 overscan, never the file | The rung is **visible rows**, not VT cells. A headless host publishes `ViewFrame`s, so scrolling costs the rows that entered the window. Frames are clamped while they are built (`VIEW_ROW_BUDGET`), because the per-row caps do not compose into a frame budget. A window of 88 syntax-coloured Rust rows measures ~19 KB; the whole window is resent on every frame, so a sustained scroll tops out near 2.4 MB/s over a local Unix socket — a per-row `stale` delta would be the fix if that ever shows up in a profile. Rows ship behind an `Arc`, so broadcasting to a second client is a refcount. |
+| Diff | expand a 2 000-line patch ≤ 50 ms | Only the rows in view are painted (`git/diff_view.blood`). |
+| File tree | 50 000 paths at 60 fps; filter keystroke ≤ 8 ms | Rows are derived when the tree, the open folders or the filter change, and only the rows in view, plus two, are drawn (`files/rail.blood`). |
 
 One cost on this side is deliberate and documented rather than fixed:
 
-- **The colour of a cell is cached, the font already was.** `terminal::palette`
-  (`apps/ui/src/terminal/palette.rs`) holds one colour per indexed slot and
-  packs truecolour inline, with no lookup. Before it, a full-screen 256-colour
-  TUI rebuilt a string per run per frame — per-cell work on the frame rung.
+- **The colour of a cell is arithmetic.** `cell_color` (`look/theme.blood`)
+  reads an ANSI slot from the theme, computes a 256-colour cube or grey step,
+  or unpacks truecolour inline. A full-screen 256-colour TUI builds nothing per
+  run per frame.
 
-### The Rune client's view
+### The Blood client's view
 
-Rune rebuilds the whole view on every commit, and while a screen reader is
-attached a terminal that is printing commits up to 8 times a second (its
-accessibility mirror refreshes every 125 ms, gated on
-`Tx::assistive_technology`), so the cost of a panel is paid per rebuild, not
-per user action.
+`update` changes state and `draw` reads it; every change rebuilds the view,
+lays it out and encodes a frame, so the cost of a panel is paid per change.
 
-- A list that can hold hundreds of entries is `virtual_rows`, with
-  `virtual_rows_version` when its keys only change with its count. History
-  went from 2 531 mounted elements to 378 at 400 runs, and its frame from
-  1.75 to 0.33 ms p50.
-- A handler that only records layout (`on_layout` storing a rect) calls
-  `tx.live_only()`, so scrolling does not rebuild the view.
-- `poll` returns `true` only when something visible changed.
-- Derived data is built in `AppState::set_store`; at 400 runs and 144
-  sessions the History index and process groups cost 0.11 ms per store change.
-  A session-only event (`SessionUpdated`, `TerminalBell`) leaves the History
-  index alone, since it cannot change the transcripts.
-- An idle window sleeps: `AppState::next_wake` polls every 100 ms and sooner
-  only for a debounce that is due; daemon data wakes the window itself. A
-  perpetual animation is a bounded loop (`Cycle` with an `fps`, as
-  `ds::working`), never a `Rotation` like rune-kit's `Loader`, which asks for
-  every vsync and kept the whole window painting at the display's refresh
-  rate while any agent was busy.
-- `the_window_moves_without_pops_jumps_or_blinks` (`apps/ui/src/motion_audit.rs`)
-  is the window's motion gate; a deliberate cut carries
-  `MotionIntent::CUT`, and an allow row says why.
+- A terminal line is a memoised row keyed by its revision, the theme's revision
+  and the zoom (`App.draw_line`): output on one line repaints that line, not
+  the screen.
+- Lists that can hold hundreds of entries — history, pull requests, the file
+  tree, a diff, a CSV preview, the editor — draw only the rows in view, from
+  row positions computed when their data changed.
+- An idle window sleeps: the loop wakes for socket data, input and a
+  one-second tick.
+- `ui.reduce_motion` or the system's Reduce Motion turns transitions off.
 
-Measure with `RUNE_COMMIT_BUDGET_MS=8` (prints every commit over budget with
-its view/layout/apply split), `scripts/dev ui run --bench`,
-`apps/ui/scripts/perf.sh`, and the per-panel view cost against a large
-snapshot: `FORGE_UI_VIEW_FIXTURE=<snapshot.json> cargo test --release
-view_cost_per_panel -- --ignored --nocapture` in `apps/ui`.
+Measure with `--bench stream|log|echo|switch|type|enter` on a headless render
+(`target/forge-blood --fixture target/snapshot.msgpack --bench stream
+--headless-render /dev/null --frames 1000000` in `apps/blood`, after
+`scripts/dev blood fixture` has written the snapshot). It prints p50, p95 and
+the maximum of the thread's CPU time per change, because a headless frame waits
+for the GPU to read the picture back and wall time would measure that wait.
 
 ### Diff and preview windows
 
 A workspace diff is one read: the daemon parses each file's patch once when its
-text changes, and the view mounts rows per file. Patches over the daemon's budget
-arrive flagged rather than truncated, so the UI never renders half a patch. The
-Changes file list is a virtual row set; the patch body is not virtualized, and
-its bound is the daemon's `MAX_DIFF_BYTES`, not a per-frame scan. CSV previews
-use `virtual_rows`, so a large table mounts only the visible slice.
-
-The old DOM measurements (40,100 → 84 mounted rows, 22.0 → 17.1 ms frame
-interval) describe the previous client and are retained only as history. The
-Rune editor's budget is the row rung: visible rows plus overscan, a row rebuilt
-when its fingerprint changes, and a caret-only frame rebuilding no text row.
+text changes. Patches over the daemon's budget arrive flagged rather than
+truncated, so the UI never renders half a patch; its bound is the daemon's
+`MAX_DIFF_BYTES`, not a per-frame scan. A CSV preview paints only the rows on
+screen and says when it shows only the first rows and columns.
 
 ## Known open
 
@@ -577,21 +562,18 @@ Carry these forward; they are real, verified, and not yet fixed.
 | Whole-grid delta on a line feed | `DeltaBuilder::delta` | Mid-screen edits now travel as column patches. A line feed can still report `TermDamage::Full` (see Alacritty `Term::damage()`), so that path still repaints the viewport. |
 | `resolved_env` lazy fallback | `Daemon::resolved_env` | Only reachable by a caller that skips `ensure_env`; a debug build asserts on it and a release build logs it, but it would still capture under the lock. |
 | Full fold rescanning | `editor-cli::App::rescan_edited` | Edits still rebuild fold regions (now ~1 ms at 20 000 lines); an indent-signature splice would make it incremental. |
-| Eager diff parsing | `apps/ui/src/workbench/view.rs` | Expanded patches are parsed when their text changes; unchanged files keep identity and intra-line marks are lazy. |
 | Git work before PR cache lookup | `daemon::pull_requests::read_listing` | Remote resolution still spawns Git per project before consulting the cache. |
 | Trailing blank cells on the wire | `domain::Row` | ~70% of a typical full delta is default blanks. Eliding them is a decode-side amplification risk (a 6-byte row can claim 1 000 cells) unless the decoder is budgeted per frame. |
 | Transcript text under the lock | `Daemon` session transcript read | Builds up to 4 096 rows of cells under the core lock to keep a 36–96 KB text tail. |
-| Whole-transcript conversation read | `Daemon::get_session_conversation` | Each read streams the agent's whole JSONL to keep its last turns. The review chat asks at most once per activity bump (≤1/s while busy), but a long chat pays its full length each time; an offset-resumed read would make it incremental. |
+| Whole-transcript conversation read | `Daemon::get_session_conversation` | Each read streams the agent's whole JSONL to keep its last turns, so a long conversation pays its full length on every read; an offset-resumed read would make it incremental. |
 | Filesystem work in `build_spawn_spec` | `core.rs` | `inject_attention` (which reads and may write `~/.cursor/hooks.json`) and executable resolution run under the core lock. |
 | Unthrottled title broadcasts | `core.rs` OSC title → `SessionUpdated` | Every title change of an attached terminal is a broadcast and a full row rebuild in each client; a provider that animates its title would pay that per frame. Unmeasured. |
-| `CreateAgentSession` on the command worker | `apps/ui/src/connection.rs` | Right after startup the daemon can wait on the login-shell capture and an inline version probe (seconds), and typing in other terminals waits with it. |
-| `GetSnapshot` on the command worker | `Command::RefreshSnapshot` in `apps/ui/src/connection.rs` | A blocking snapshot read holds the worker that also carries terminal input; whether a slow one can overflow the 64-slot event queue in the Rune client is unmeasured. |
 
 The original Rust-GUI observations about cloning the whole `Store` and
-repainting the window are historical. The Rune worker applies terminal deltas to
-a passive `Arc` grid and wakes the terminal surface only; the shell reads the
-store when it changes. The file tree is windowed. This does not establish
-virtualization or render cost for every other list; see [ui.md](./ui.md).
+repainting the window are historical. The Blood client applies terminal deltas
+to its passive grid on the socket's fast path and repaints only changed lines;
+the rest of the window reads the store when it changes. This does not establish
+render cost for every other panel; see [ui.md](./ui.md).
 
 ## How this was measured
 

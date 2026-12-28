@@ -1,10 +1,10 @@
 name: CI
 
 # The gate `scripts/dev check` runs locally, split across runners so lint and
-# tests, and the root workspace and the Rune client, do not queue behind each
+# tests, and the root workspace and the Blood client, do not queue behind each
 # other: wall clock is the slowest job instead of the sum. macOS for anything
-# that compiles — the daemon owns PTYs and Unix sockets and the Rune client
-# links Metal. `fmt` is the exception: rustfmt is platform-independent, and the
+# that compiles — the daemon owns PTYs and Unix sockets and the Blood client
+# links AppKit. `fmt` is the exception: rustfmt is platform-independent, and the
 # cheaper Linux image starts sooner, so a formatting slip fails first.
 
 on:
@@ -42,15 +42,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust (both pinned toolchains)
-        run: |
-          rustup show
-          ( cd apps/ui && rustup show )
+      - name: Install Rust (pinned toolchain)
+        run: rustup show
 
       - name: Check formatting
-        run: |
-          cargo fmt --all -- --check
-          ( cd apps/ui && cargo fmt --all -- --check )
+        run: cargo fmt --all -- --check
 
   workspace-clippy:
     name: workspace clippy
@@ -121,52 +117,29 @@ jobs:
       - name: Test
         run: bun test src
 
-  # rustup reads rust-toolchain.toml from the working directory, not from the
-  # manifest, so the Rune cargo steps run inside apps/ui.
-  rune-clippy:
-    name: rune clippy
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust (pinned toolchain)
-        working-directory: apps/ui
-        run: rustup show
-
-      - name: Select a linker-compatible macOS SDK
-        run: echo "SDKROOT=$(scripts/macos-sdk)" >>"$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/ui -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Clippy
-        working-directory: apps/ui
-        run: cargo clippy --all-targets -- -D warnings
-
-  rune-test:
-    name: rune test
+  # The installer verifies each archive against the release's SHA256SUMS before
+  # extracting; it is fetched from a pinned commit, and package.blood pins the
+  # compiler version the client builds with.
+  blood:
+    name: blood client
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust (pinned toolchain)
-        working-directory: apps/ui
-        run: rustup show
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL --proto =https -o "$RUNNER_TEMP/install-blood.sh" \
+            https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' apps/blood/package.blood)"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
 
       - name: Select a linker-compatible macOS SDK
         run: echo "SDKROOT=$(scripts/macos-sdk)" >>"$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/ui -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Test
-        working-directory: apps/ui
-        run: cargo test
+      - name: Check and test
+        run: scripts/dev blood check

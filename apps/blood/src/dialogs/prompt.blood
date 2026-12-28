@@ -39,6 +39,7 @@ pub enum PromptAct {
     StopDaemon
     RestartDaemon
     FactoryReset
+    Migrate(Migration)
 }
 
 /// A question with at most one field: the whole dialog for a name, an address or a yes.
@@ -74,6 +75,7 @@ pub fn App.answer(s: App, act: PromptAct, text: str) -> PromptAnswer {
         .StopDaemon => .Do(.Ask(.Settings(.Daemon(.Stop { kill: true }))))
         .RestartDaemon => .Do(.Ask(.Settings(.Daemon(.Restart))))
         .FactoryReset => .Ask(.FactoryReset)
+        .Migrate(of) => .Do(.Ask(.Settings(.Storage(.Run(of)))))
         .EndSessions(ids) => .Do(.Sessions(.End(ids.clone())))
         .NewPath { .. } | .CopyPath { .. } | .RenamePath { .. } | .MovePath { .. } | .DeletePath { .. } => path_answer(act, text)
         .StartFixLoop(run) => .Do(.Review(.Fix(.StartLoop(run))))

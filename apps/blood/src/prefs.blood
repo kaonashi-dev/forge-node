@@ -10,6 +10,10 @@ const DEFAULT_HUE: u64 = 8
 pub const DIFF_SPLIT_KEY: str = "ui.diff.split"
 pub const DIFF_WRAP_KEY: str = "ui.diff.wrap"
 pub const KEYMAP_KEY: str = "ui.keymap"
+pub const CLOSED_REVIEWS_KEY: str = "ui.sidebar.closed_reviews"
+/// A closed lane's next run shows again, so old ids only grow the list; dropping the oldest at worst
+/// brings back a review closed long ago.
+pub const CLOSED_REVIEWS_MOST: u64 = 256
 
 /// The interface choices both clients keep in the daemon, parsed.
 pub struct Prefs {
@@ -25,6 +29,8 @@ pub struct Prefs {
     /// The custom theme on offer: the chosen one, else the last one kept.
     pub own: Option<CustomTheme> = .None
     pub swipe: CentreSwipe = .Swipe
+    /// Review runs closed from the project tree, oldest first.
+    pub closed: Vec<Id> = []
 }
 
 pub fn Prefs.new() -> Prefs { Prefs { folded: Set.new(), idle_open: Set.new(), hues: Map.new(), order: Map.new(), keys: Keymap.read("") } }
@@ -49,6 +55,8 @@ pub fn App.read_prefs(mut s: App) {
     if (try std.json.decode<std.Map<str, Vec<str>>>(s.store.app_value(ORDER_KEY))).ok() is .Some(map) {
         for (id, list) in move map.into_entries() { s.prefs.order.insert(Id.parse(id), [Id.parse(word) for word in list]) }
     }
+    let closed: Vec<str> = (try std.json.decode<Vec<str>>(s.store.app_value(CLOSED_REVIEWS_KEY))).ok() ?? []
+    for word in closed { let id = Id.parse(word); if !id.is_none() { s.prefs.closed.push(id) } }
     s.read_split_ratio()
     s.prefs.own = CustomTheme.read(s.store.app_value(CUSTOM_KEY)).ok()
     s.read_look()
@@ -145,4 +153,12 @@ pub fn App.sort_checkouts(s: App, project: Id, mut rows: Vec<u64>) {
     keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { std.text.cmp(a.1, b.1) } }
     rows.clear()
     for (_, _, ix) in move keyed { rows.push(ix) }
+}
+
+pub fn App.close_run(mut s: App, run: Id) {
+    if s.prefs.closed.contains(run) { return }
+    s.prefs.closed.push(run)
+    let n = s.prefs.closed.len()
+    if n > CLOSED_REVIEWS_MOST { s.prefs.closed = s.prefs.closed.slice(n - CLOSED_REVIEWS_MOST, n) }
+    s.write_pref(CLOSED_REVIEWS_KEY, std.json.encode([x.text() for x in s.prefs.closed]))
 }

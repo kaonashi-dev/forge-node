@@ -3,6 +3,8 @@ namespace forge
 /// How far the pointer may slip between press and release and still click.
 const CLICK_SLOP: f32 = 4.0
 const MAX_CURSOR_STEPS: u64 = 4096
+const EDGE_STEP_MS: i64 = 50
+const MAX_EDGE_LINES: i64 = 4
 
 /// What letting the button go does, unless the pointer moves off first.
 priv enum Then {
@@ -12,7 +14,18 @@ priv enum Then {
     Place { seq: u64 }
 }
 
-pub struct Press { x: f32, y: f32, at: Spot, slipped: bool = false, then: Then = .Nothing }
+pub struct Press {
+    x: f32
+    y: f32
+    at: Spot
+    slipped: bool = false
+    then: Then = .Nothing
+    /// Where the pointer is now, which an edge step selects to after it scrolls.
+    to_x: f32 = 0.0
+    to_y: f32 = 0.0
+    /// An edge step is on its way.
+    rolling: bool = false
+}
 
 pub fn App.spot(s: App, x: f32, y: f32) -> Spot {
     let col = std.f32.max(0.0, (x - TERM_PAD) / s.term.cell_w).to_u64()
@@ -33,14 +46,76 @@ pub fn App.term_press(mut s: App, x: f32, y: f32, clicks: u32, mods: ui.Mods) {
     s.term.selection = .Some(if clicks >= 2 { s.word_at(at, clicks >= 3) } else { Selection { from: at, to: at } })
 }
 
-pub fn App.term_drag(mut s: App, x: f32, y: f32) {
-    let to = s.spot(x, y)
+pub fn App.term_drag(mut s: App, x: f32, y: f32, mut c: ui.Cmds<Msg>) {
     let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
     p.slipped = p.slipped || std.f32.abs(x - p.x) > CLICK_SLOP || std.f32.abs(y - p.y) > CLICK_SLOP
+    p.to_x = x
+    p.to_y = y
     let selects = p.slipped && !(p.then is .Open(_))
+    if selects && !p.rolling && s.term.edge_lines(y) != 0 {
+        p.rolling = true
+        c.after(std.time.millis(EDGE_STEP_MS), .Term(.DragOn))
+    }
     s.term.press = .Some(move p)
-    if !selects { return }
-    if s.term.selection is .Some(sel) { s.term.selection = .Some(Selection { from: sel.from, to }) }
+    if selects { s.select_to(x, y) }
+}
+
+priv fn App.select_to(mut s: App, x: f32, y: f32) {
+    if s.term.selection is .Some(sel) { s.term.selection = .Some(Selection { from: sel.from, to: s.drag_spot(x, y) }) }
+}
+
+/// The cell a drag points at. Above the pane is its first line's start and below it the last
+/// line's end, so dragging off an edge selects to the end of what is shown.
+priv fn App.drag_spot(s: App, x: f32, y: f32) -> Spot {
+    let rows = s.term.grid.rows
+    let top = 0 - s.term.scroll.to_i64()
+    if rows == 0 { return s.spot(x, y) }
+    if y < 0.0 { return Spot { line: top, col: 0 } }
+    if y >= rows.to_f32() * s.term.cell_h { return Spot { line: top + rows.to_i64() - 1, col: s.term.grid.cols } }
+    s.spot(x, y)
+}
+
+/// Lines a selection held at the pane's top (into history) or bottom scrolls by in one step: none
+/// away from the edges, past either end of the history, or where a program has the screen.
+pub fn Term.edge_lines(x: Term, y: f32) -> i64 {
+    let m = x.grid.modes
+    if m.alt_screen || m.mouse > 0 || x.grid.rows == 0 { return 0 }
+    let height = x.grid.rows.to_f32() * x.cell_h
+    let edge = std.f32.min(x.cell_h, height / 2.0)
+    let distance = if y < edge { edge - y } else if y >= height - edge { height - edge - y } else { 0.0 }
+    if distance == 0.0 { return 0 }
+    let lines = std.num.clamp((std.f32.abs(distance) / x.cell_h).ceil().to_i64(), 1, MAX_EDGE_LINES)
+    if distance > 0.0 { std.num.min(lines, x.grid.history_len.saturating_sub(x.scroll).to_i64()) } else { 0 - std.num.min(lines, x.scroll.to_i64()) }
+}
+
+/// Scrolls on while the pointer is held at an edge. No step while history asked for is on its way,
+/// so a held pointer cannot outrun what is on screen.
+pub fn App.term_drag_on(mut s: App, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = std.mem.replace(mut s.term.press, .None) else { return }
+    let lines = s.term.edge_lines(p.to_y)
+    let (x, y) = (p.to_x, p.to_y)
+    p.rolling = lines != 0
+    s.term.press = .Some(move p)
+    if lines == 0 { return }
+    c.after(std.time.millis(EDGE_STEP_MS), .Term(.DragOn))
+    if s.term.waits_for_history() { return }
+    s.term.scroll = (s.term.scroll.to_i64() + lines).to_u64()
+    s.select_to(x, y)
+    s.want_history()
+}
+
+/// Lines ⇧PgUp, ⇧PgDn, ⇧Home, ⇧End, ⌘↑ and ⌘↓ scroll the history by. Sent bare, ⌘↑ would be ↑,
+/// which recalls the shell's last command.
+pub fn Term.scroll_key(x: Term, key: ui.KeyIn, m: ui.Mods) -> Option<f32> {
+    let page = x.grid.rows.saturating_sub(1).to_f32()
+    let all = x.grid.history_len.to_f32() + page
+    if m.shift && !m.cmd {
+        return match key { .PageUp => .Some(page), .PageDown => .Some(0.0 - page), .Home => .Some(all), .End => .Some(0.0 - all), _ => .None }
+    }
+    if m.cmd && !m.shift && !m.opt && !m.ctrl {
+        return match key { .Up => .Some(page), .Down => .Some(0.0 - page), _ => .None }
+    }
+    .None
 }
 
 pub fn App.term_release(mut s: App, x: f32, y: f32, mut c: ui.Cmds<Msg>) {
@@ -128,10 +203,3 @@ pub fn App.selected_text(s: App) -> str {
 // ---- For programs that take the mouse
 
 pub fn button_code(b: ui.Button) -> u64 { match b { .Left => 0, .Middle => 1, .Right => 2 } }
-
-pub fn App.mouse_report(s: App, e: ui.InputEvent, button: u64, press: bool) -> ui.Reply<Msg> {
-    let at = s.spot(e.x, e.y)
-    if at.line < 0 { return .Take }
-    let col = std.num.min(at.col, s.term.grid.cols.saturating_sub(1))
-    .Send(.Term(.Bytes(mouse_bytes(button, col, at.line.to_u64(), press))))
-}

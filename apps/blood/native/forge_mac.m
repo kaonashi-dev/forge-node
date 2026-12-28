@@ -122,6 +122,7 @@ static NSMenu *submenu(NSString *title) {
     NSMenuItem *top = [NSMenuItem new];
     top.submenu = [[NSMenu alloc] initWithTitle:title];
     if ([title isEqualToString:@"File"]) [bar insertItem:top atIndex:1]; else [bar addItem:top];
+    if ([title isEqualToString:@"Help"]) NSApp.helpMenu = top.submenu;
     return top.submenu;
 }
 
@@ -136,8 +137,8 @@ static NSString *key_equivalent(NSString *name) {
     return key == 0 ? @"" : [NSString stringWithCharacters:&key length:1];
 }
 
-/// Replaces the app's own items. Each line of `text` is `menu, title, key, mods, on, tag` between
-/// tabs; an empty title is a separator. `mods` are the toolkit's bits, 1 command, 2 shift, 4 option, 8 control.
+/// Replaces the app's own items. Each line of `text` is `menu, title, key, mods, on, checked, tag`
+/// between tabs; an empty title is a separator. `mods` are the toolkit's bits, 1 command, 2 shift, 4 option, 8 control.
 void forge_mac_menus(const uint8_t *text, size_t len) {
     if (!g_target) return;
     for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
@@ -147,7 +148,7 @@ void forge_mac_menus(const uint8_t *text, size_t len) {
     NSInteger in_app = 0;
     for (NSString *line in [spec componentsSeparatedByString:@"\n"]) {
         NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
-        if (f.count != 6) continue;
+        if (f.count != 7) continue;
         NSMenuItem *item = [NSMenuItem separatorItem];
         if (f[1].length > 0) {
             BOOL on = [f[4] isEqualToString:@"1"];
@@ -155,7 +156,8 @@ void forge_mac_menus(const uint8_t *text, size_t len) {
             uint32_t mods = (uint32_t)f[3].integerValue;
             item.keyEquivalentModifierMask = ((mods & 1) ? NSEventModifierFlagCommand : 0) | ((mods & 2) ? NSEventModifierFlagShift : 0) | ((mods & 4) ? NSEventModifierFlagOption : 0) | ((mods & 8) ? NSEventModifierFlagControl : 0);
             item.target = g_target;
-            item.representedObject = f[5];
+            item.state = [f[5] isEqualToString:@"1"] ? NSControlStateValueOn : NSControlStateValueOff;
+            item.representedObject = f[6];
         }
         item.tag = 7070;
         NSMenu *menu = submenu(f[0]);

@@ -1,6 +1,6 @@
 # Build output
 /target
-# Release bundles produced by scripts/package-macos and scripts/package-linux
+# Release bundles produced by scripts/package-macos, scripts/dist and scripts/blood-app
 /dist
 
 # Rust / Cargo (Cargo.lock IS committed: this workspace ships binaries)
@@ -41,8 +41,3 @@ harness/features.json.tmp
 harness/progress/
 harness/specs/*/
 
-# Rune client build output (its own workspace)
-apps/ui/target
-
-# Review bundles built by scripts/rune-app
-/dist/rune

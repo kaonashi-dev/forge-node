@@ -76,6 +76,24 @@ pub fn clean_share(raw: str, rules: Vec<ShareRule>) -> Result<str, str> {
     .Ok(move path)
 }
 
+/// How each kind of rule is counted, one and many, in the order the sentence names them.
+const SHARE_WORDS: [(str, str); 4] = [("one file linked", "files linked"), ("one file copied", "files copied"), ("one path cloned", "paths cloned"), ("one command run", "commands run")]
+
+/// What a new checkout of the project will be set up with, or "" when its rules do nothing.
+pub fn share_summary(rules: Vec<ShareRule>, project: Id) -> str {
+    let counts = Vec.filled<u64>(SHARE_WORDS.len, 0)
+    for r in rules {
+        if r.project != project || !r.on { continue }
+        let at: u64 = match r.how { .Link => 0, .Copy => 1, .Clone => 2, .Run { .. } => 3 }
+        counts[at] += 1
+    }
+    let words: Vec<str> = []
+    for i in 0..SHARE_WORDS.len {
+        if counts[i] == 1 { words.push(SHARE_WORDS[i].0.clone()) } else if counts[i] > 1 { words.push("${counts[i]} ${SHARE_WORDS[i].1}") }
+    }
+    if words.is_empty() { "" } else { "This checkout will be set up with ${std.text.join(words, ", ")}." }
+}
+
 pub fn renumbered(move rules: Vec<ShareRule>) -> Vec<ShareRule> {
     for i in 0..rules.len() { rules[i].position = i }
     rules

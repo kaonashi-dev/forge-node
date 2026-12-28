@@ -188,3 +188,26 @@ pub fn run_items(st: Store, workspace: Id) -> Vec<RunItem> {
     }
     out
 }
+
+/// The project's actions a person pinned, in their order.
+pub fn App.pinned_actions(s: App, workspace: Id) -> Vec<ProjectAction> {
+    let all = s.store.actions_of(s.store.project_of(workspace))
+    all.retain { a => a.pinned }
+    all
+}
+
+/// The live session running `action` in the checkout, if any.
+pub fn App.running_action(s: App, workspace: Id, action: Id) -> Option<Id> {
+    for x in s.store.sessions {
+        if x.workspace == workspace && x.live() && x.run is .Some(r) && r.action == action { return .Some(x.id) }
+    }
+    .None
+}
+
+/// What pressing a pinned action does: stop its live run here, or start one.
+pub fn App.pinned_press(s: App, workspace: Id, action: Id) -> Msg {
+    match s.running_action(workspace, action) {
+        .Some(session) => .Work(.Kill(session))
+        .None => .Work(.RunAction(workspace, action))
+    }
+}

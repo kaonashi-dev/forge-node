@@ -1,8 +1,9 @@
 # Context
 
 Forge Node is a two-process desktop workbench. `forge-daemon` owns PTYs, the
-only VT engine, sessions, Git, and SQLite. `forge-ui` (the native Rune client)
-is a passive replica of a cell grid. Closing the window kills nothing.
+only VT engine, sessions, Git, and SQLite. `forge-blood` (the Blood client in
+`apps/blood`, macOS only) is a passive replica of a cell grid. Closing the window
+kills nothing.
 
 ## Vocabulary
 
@@ -27,7 +28,7 @@ Orchestration: [`docs/orchestration.md`](docs/orchestration.md).
 | Runtime configuration and `ReloadConfig` | [`docs/config.example.toml`](docs/config.example.toml) |
 | Commands and "where to change X" | [`docs/development.md`](docs/development.md) |
 | GUI layout, module ownership, tokens, keymap | [`docs/ui.md`](docs/ui.md) |
-| Experimental client in Blood | [`apps/blood/README.md`](apps/blood/README.md) |
+| Building and running the Blood client, its layout and known gaps | [`apps/blood/README.md`](apps/blood/README.md) |
 | Repeatable architecture/quality review | `/forge-clean-code` (`.agents/skills/forge-clean-code`) |
 | Wire protocol | [`docs/protocol.md`](docs/protocol.md) |
 | Providers | [`docs/agents.md`](docs/agents.md) |

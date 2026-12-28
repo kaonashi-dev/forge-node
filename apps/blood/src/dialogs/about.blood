@@ -1,14 +1,32 @@
 namespace forge
 
+const FACT_LABEL_W: f32 = 120.0
+
+/// The lines About shows, label first.
+pub fn App.about_facts(s: App) -> Vec<(str, str)> {
+    [
+        ("Version", CLIENT_VERSION.clone())
+        ("Protocol", "$PROTOCOL_VERSION")
+        ("Editor control", "$EDITOR_CONTROL_VERSION")
+        ("Daemon", if s.daemon_version.is_empty() { "Not connected" } else { s.daemon_version.clone() })
+    ]
+}
+
 pub fn App.draw_about(s: App, mut v: ui.View<Msg>) {
     let t: view Theme = s.theme
     s.modal(mut v, "About Forge Node", PROMPT_W, false) { mut v =>
         modal_body(mut v, SPACE_4) { mut v =>
             let plain = v.style(type_style(TEXT_SMALL, FACE, t.text))
-            let quiet = v.style(type_style(TEXT_SMALL, FACE, t.muted))
+            let quiet = v.style(type_style(TEXT_SMALL, FACE, t.subtle))
             v.text_box("what", "A terminal workbench for coding agents.", .Fill, .Hug, plain)
-            v.text("client", "Client $CLIENT_VERSION", quiet)
-            v.text("daemon", if s.daemon_version.is_empty() { "No daemon connected" } else { "Daemon ${s.daemon_version}" }, quiet)
+            let facts = s.about_facts()
+            for i in 0..facts.len() {
+                v.row_at("fact", i, ui.Box { h: .Hug, gap: SPACE_5 }) { mut v =>
+                    v.text_box("k", facts[i].0, .Fixed(FACT_LABEL_W), .Hug, quiet)
+                    v.text("v", facts[i].1, plain)
+                }
+            }
+            v.text_box("note", "The daemon owns every terminal. An update to this window reconnects to the one already running.", .Fill, .Hug, v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
         }
         footer(mut v) { mut v =>
             v.space()

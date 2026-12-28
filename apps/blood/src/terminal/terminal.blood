@@ -6,6 +6,7 @@ const CURSOR_STROKE: f32 = 1.0
 const UNFOCUSED_CURSOR: f32 = 0.314
 const HISTORY_PAGE: u64 = 400
 const MAX_PASTE_BYTES: u64 = 1 << 20
+const MAX_WHEEL_REPORTS: u64 = 10
 
 @derive(Copy, Eq)
 pub struct Spot { pub line: i64 = 0, pub col: u64 = 0 }
@@ -20,7 +21,15 @@ pub enum TermMsg {
     Scroll(f32)
     Press { x: f32, y: f32, clicks: u32, mods: ui.Mods }
     Drag { x: f32, y: f32 }
+    /// A step of scrolling while a selection is dragged past the top or the bottom.
+    DragOn
     Release { x: f32, y: f32 }
+    /// A report for a program that takes the mouse; `button` is xterm's code.
+    Mouse { x: f32, y: f32, button: u64, kind: MouseKind, mods: ui.Mods }
+    /// The wheel, for a program that takes the mouse: lines up, negative down.
+    Wheel { x: f32, y: f32, lines: f32, mods: ui.Mods }
+    /// A right click: copies the selection, or pastes when there is none.
+    Secondary
     /// The cell under the pointer; none once it left.
     Point(Option<Spot>)
     /// The modifiers held now.
@@ -69,6 +78,10 @@ pub struct Term {
     priv asked_history: Option<u64> = .None
     pub selection: Option<Selection> = .None
     pub press: Option<Press> = .None
+    /// The button whose press was reported to the program, until its release is.
+    pub mouse_held: Option<u64> = .None
+    /// The screen cell the last report named, so a motion inside it is not reported again.
+    priv reported: Option<(u64, u64)> = .None
     pub pointer: Option<Spot> = .None
     /// From the last event that told: a move of the pointer carries none.
     pub held: ui.Mods = ui.Mods {}
@@ -129,6 +142,7 @@ pub fn App.attach(mut s: App, id: Id) {
     s.term.scroll = 0
     s.term.selection = .None
     s.term.press = .None
+    s.term.mouse_held = .None
     s.term.link = .None
     s.term.composing = ""
     s.term.asked_history = .None
@@ -197,6 +211,8 @@ pub fn Term.take_history(mut x: Term, mut r: msgpack.Reader) -> bool fails { msg
     asked != .Some(x.grid.history_len)
 }
 
+pub fn Term.waits_for_history(x: Term) -> bool { x.asked_history is .Some(_) }
+
 pub fn App.history_failed(mut s: App, terminal: Id) {
     if terminal == s.term.id { s.term.asked_history = .None }
     if terminal == s.split.other.id { s.split.other.asked_history = .None }
@@ -228,7 +244,7 @@ pub fn App.term_update(mut s: App, move msg: TermMsg, mut c: ui.Cmds<Msg>) {
             s.term.scroll = 0
             s.term.selection = .None
             s.term.composing = ""
-            s.send(.Input { terminal: s.term.id, bytes: move bytes })
+            s.term_write(move bytes)
         }
         .Scroll(lines) => {
             s.term.scroll_part += lines
@@ -241,8 +257,20 @@ pub fn App.term_update(mut s: App, move msg: TermMsg, mut c: ui.Cmds<Msg>) {
             s.hover_link()
         }
         .Press { x, y, clicks, mods } => s.term_press(x, y, clicks, mods)
-        .Drag { x, y } => s.term_drag(x, y)
+        .Drag { x, y } => s.term_drag(x, y, mut c)
+        .DragOn => s.term_drag_on(mut c)
         .Release { x, y } => s.term_release(x, y, mut c)
+        .Mouse { x, y, button, kind, mods } => s.term_mouse(x, y, button, kind, mods)
+        .Wheel { x, y, lines, mods } => {
+            s.term.scroll_part += lines
+            let whole = s.term.scroll_part.trunc()
+            s.term.scroll_part -= whole
+            let n = std.num.min(std.f32.abs(whole).to_u64(), MAX_WHEEL_REPORTS)
+            for _ in 0..n { s.term_mouse(x, y, if whole > 0.0 { WHEEL_UP } else { WHEEL_DOWN }, .Press, mods) }
+        }
+        .Secondary => {
+            if s.term.selection is .Some(_) { s.term_update(.Copy, mut c) } else { s.term_update(.Paste, mut c) }
+        }
         .Point(at) => { s.term.pointer = at; s.hover_link() }
         .Held(mods) => {
             s.term.held = mods
@@ -285,10 +313,41 @@ priv fn other_input(e: ui.InputEvent, cell_h: f32) -> ui.Reply<Msg> {
     }
 }
 
+/// Sends bytes to the terminal with the keyboard, which answers a bell it rang. A return may have run
+/// a command that moved the checkout.
+priv fn App.term_write(mut s: App, move bytes: Vec<u8>) {
+    let terminal = s.term.id
+    if terminal.is_none() || bytes.is_empty() { return }
+    if bytes.contains('\r') { s.command_sent(terminal) }
+    if s.store.answer(terminal) { s.projects_store_changed() }
+    s.send(.Input { terminal, bytes: move bytes })
+}
+
+/// A report to a program that takes the mouse. A drag past the pane is held to its edge cell.
+priv fn App.term_mouse(mut s: App, x: f32, y: f32, button: u64, kind: MouseKind, mods: ui.Mods) {
+    let col = std.num.min(std.f32.max(0.0, (x - TERM_PAD) / s.term.cell_w).to_u64(), s.term.grid.cols.saturating_sub(1))
+    let row = std.num.min(std.f32.max(0.0, y / s.term.cell_h).to_u64(), s.term.grid.rows.saturating_sub(1))
+    let code = match kind {
+        // A wheel step is a press with no release, so nothing is held.
+        .Press => { if button < NO_BUTTON { s.term.mouse_held = .Some(button) }; button }
+        .Release => std.mem.replace(mut s.term.mouse_held, .None) ?? button
+        .Motion => {
+            if s.term.reported == .Some((col, row)) { return }
+            if s.term.mouse_held is .None { s.term.pointer = .Some(s.spot(x, y)); s.hover_link() }
+            s.term.mouse_held ?? NO_BUTTON
+        }
+    }
+    s.term.reported = .Some((col, row))
+    let bytes = mouse_bytes(code, kind, col, row, mods, s.term.grid.modes)
+    if !bytes.is_empty() { s.term_write(move bytes) }
+}
+
 /// Forgets what was held down: its release goes to whatever has the keyboard now.
 pub fn App.term_let_go(mut s: App) {
     s.term.held = ui.Mods {}
     s.term.press = .None
+    s.term.mouse_held = .None
+    s.term.reported = .None
     s.term.link = .None
     s.term.composing = ""
 }
@@ -312,16 +371,18 @@ priv fn App.option_action(s: App, text: str) -> Option<Action> {
     s.prefs.keys.window_action(Chord { key: .Char { ch }, mods: ui.Mods { opt: true } })
 }
 
-priv fn App.term_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
+pub fn App.term_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
     let modes = s.term.grid.modes
-    let reports = modes.mouse > 0 && modes.mouse_sgr && !e.mods.shift
+    let reports = modes.mouse > 0 && !e.mods.shift
     match e.kind {
         .Key { key, .. } => {
             if e.mods == CMD && key is .Char { ch } {
                 if ch == 'c' { return .Send(.Term(.Copy)) }
                 if ch == 'v' { return .Send(.Term(.Paste)) }
             }
-            if e.mods.cmd || s.prefs.keys.window_action(Chord { key, mods: e.mods }) is .Some(_) { return .Pass }
+            if s.prefs.keys.window_action(Chord { key, mods: e.mods }) is .Some(_) { return .Pass }
+            if s.term.scroll_key(key, e.mods) is .Some(lines) { return .Send(.Term(.Scroll(lines))) }
+            if e.mods.cmd { return .Pass }
             let bytes = encode_key(key, e.mods, modes.app_cursor)
             if bytes.is_empty() { .Pass } else { .Send(.Term(.Bytes(move bytes))) }
         }
@@ -333,22 +394,29 @@ priv fn App.term_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
         .Mods => if e.mods == s.term.held { .Take } else { .Send(.Term(.Held(e.mods))) }
         .Down { button, clicks } => {
             let link = e.mods.cmd && s.link_under(s.spot(e.x, e.y)) is .Some(_)
-            if reports && !link { return s.mouse_report(e, button_code(button), true) }
-            if button == .Left { .Send(.Term(.Press { x: e.x, y: e.y, clicks, mods: e.mods })) } else { .Take }
+            if reports && !link { return .Send(.Term(.Mouse { x: e.x, y: e.y, button: button_code(button), kind: .Press, mods: e.mods })) }
+            match button {
+                .Left => .Send(.Term(.Press { x: e.x, y: e.y, clicks, mods: e.mods }))
+                .Right => .Send(.Term(.Secondary))
+                .Middle => .Take
+            }
         }
         .Move => {
+            if s.term.mouse_held is .Some(button) { return .Send(.Term(.Mouse { x: e.x, y: e.y, button, kind: .Motion, mods: e.mods })) }
             if s.term.press is .Some(_) { return .Send(.Term(.Drag { x: e.x, y: e.y })) }
+            if reports && modes.mouse == 3 { return .Send(.Term(.Mouse { x: e.x, y: e.y, button: NO_BUTTON, kind: .Motion, mods: e.mods })) }
             let at = s.spot(e.x, e.y)
             if s.term.pointer == .Some(at) { .Pass } else { .Send(.Term(.Point(.Some(at)))) }
         }
         .Leave => if s.term.pointer is .None { .Pass } else { .Send(.Term(.Point(.None))) }
         .Up { button } => {
-            if reports && s.term.press is .None { s.mouse_report(e, button_code(button), false) } else { .Send(.Term(.Release { x: e.x, y: e.y })) }
+            if s.term.mouse_held is .Some(held) { return .Send(.Term(.Mouse { x: e.x, y: e.y, button: held, kind: .Release, mods: e.mods })) }
+            if s.term.press is .Some(_) { .Send(.Term(.Release { x: e.x, y: e.y })) } else { .Take }
         }
         .Wheel { dy, .. } => {
             if s.centre_wheel(e) is .Some(msg) { return .Send(msg) }
             let lines = dy / s.term.cell_h
-            if reports { return s.mouse_report(e, if dy < 0.0 { 64 } else { 65 }, true) }
+            if reports { return .Send(.Term(.Wheel { x: e.x, y: e.y, lines: 0.0 - lines, mods: e.mods })) }
             if modes.alt_screen {
                 return .Send(.Term(.Bytes(encode_key(if dy < 0.0 { .Up } else { .Down }, ui.Mods {}, modes.app_cursor))))
             }

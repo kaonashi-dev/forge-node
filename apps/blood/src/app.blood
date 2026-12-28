@@ -14,7 +14,8 @@ pub enum Link { Connecting, Up, Down, Fixture }
 @derive(Copy, Eq, Show)
 pub enum DialogKind {
     None, Palette, NewAgent, NewWorktree, AddProject, Prompt, RemoveProject, RemoveWorktree, IgnoredWorktrees, About
-    PullLink, MergePull, ReviewPull
+    /// A pasted link, opened as the pull request's page or, as `ReviewLink`, its Forge Review setup.
+    PullLink, ReviewLink, MergePull, ReviewPull
     EditProfile, Continue, SpawnChild, SendContext, EditActions
     RunSpec
 }
@@ -117,6 +118,10 @@ pub struct App {
     /// The daemon paints its editors as terminals (`[editor] surface = "cells"`), not as frames.
     pub editor_cells: bool = false
     pub socket: str = ""
+    /// `--daemon-bin`, which starts and restarts the daemon before `$FORGE_DAEMON_BIN`.
+    pub daemon_bin: str = ""
+    /// `--open`, until the first snapshot says which checkout holds it.
+    pub opening: str = ""
     pub outbox: Vec<Req> = []
     pub errands: Vec<Errand> = []
     /// Sessions to close as soon as they have ended.
@@ -158,6 +163,9 @@ pub struct App {
     pub now: u64 = 0
     pub win_w: f32 = WIN_W
     pub win_h: f32 = WIN_H
+    /// The window is in front, as the toolkit last said.
+    pub active: bool = false
+    pub status: StatusRefresh = StatusRefresh {}
     pub term: Term
     pub files: Files
     pub git: Git
@@ -169,6 +177,7 @@ pub struct App {
     pub sessions: Sessions
     pub review: Review = Review {}
     pub spec: SpecPage
+    pub updates: Updates = Updates {}
 }
 
 pub const WIN_W: f32 = 1180.0
@@ -198,7 +207,7 @@ pub fn App.send(mut s: App, move req: Req) { s.outbox.push(move req) }
 pub fn App.link_lost(mut s: App, why: str) {
     s.link = .Down
     s.link_error = why.clone()
-    s.outbox.clear()
+    s.reject_unsent()
     s.closing.clear()
     s.split.asked = Id.none()
     s.term.id = Id.none()
@@ -335,14 +344,20 @@ pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
             let now = s.now
             s.notices.retain { n => now < n.at + (if n.error { NOTICE_ERROR_S } else { NOTICE_S }) }
             s.work_ticked()
-            s.git_tick()
+            s.status_tick()
+            s.updates_ticked()
+            s.storage_tick()
         }
         .Resized(info) => {
             s.win_w = info.w
             s.win_h = info.h
             if !info.focused { s.term_let_go(); s.sessions_let_go() }
+            let back = info.focused && !s.active
+            s.active = info.focused
+            if back { s.came_to_front() }
             s.fit_center()
             s.config_resized()
+            s.looks_resized()
         }
         .Show(rail) => {
             s.leave_settings()
@@ -483,6 +498,7 @@ pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: 
             if d.get(body, "pull_requests") is .Some(state) { s.work_pulls_arrived(d, state) }
             let _ = s.editor_store_changed()
             s.settle()
+            s.open_launch_file()
             let _ = s.show_wanted()
             s.wanted = Id.none()
             s.close_stale_menu()
@@ -541,7 +557,11 @@ priv fn App.close_stale_menu(mut s: App) {
     if s.menu is .Some(m) && s.menu_entries(m.of).is_empty() { s.menu = .None }
 }
 
-pub fn App.on_failure(mut s: App, move req: Req, message: str) {
+pub fn App.on_failure(mut s: App, move req: Req, message: str) { s.fail(move req, message, true) }
+
+/// Runs `req`'s failure path. `loud` adds the toast a refusal gets; a request that never reached
+/// the daemon, or whose answer was lost with the connection, is said once for all of them instead.
+pub fn App.fail(mut s: App, move req: Req, message: str, loud: bool) {
     s.answered(req)
     if req is .MergeContext { .. } | .MergePull(_) { s.merge_failed(req, message) }
     if req is .MergeContext { .. } || s.ask_failed(req, message) || s.projects_failed(req, message) || s.review_failed(req, message) || s.spec_failed(req, message) { return }
@@ -558,7 +578,7 @@ pub fn App.on_failure(mut s: App, move req: Req, message: str) {
         _ => ()
     }
     if req is .Stopped { .. } | .ContinueStopped { .. } | .MarkResolved { .. } | .Since { .. } { s.git_failed(move req, message); return }
-    s.notify(message, true)
+    if loud { s.notify(message, true) }
     match req {
         .ListDirectory { .. } | .ReadFile { .. } | .WriteFile { .. } => s.files_failed(move req, message)
         .Diff { .. } | .Commit { .. } | .DraftCommit { .. } | .Compare { .. } | .FetchRemote { .. } | .OpenPr { .. } => s.git_failed(move req, message)
@@ -569,7 +589,10 @@ pub fn App.on_failure(mut s: App, move req: Req, message: str) {
 
 /// An event other than terminal output, which the loop applies without building a document.
 pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
+    let updated = if name == "SessionUpdated" { get_id(d, body, "id") } else { Id.none() }
+    let was_working = s.working(updated)
     if s.store.apply_event(d, name, body) {
+        if was_working && !s.working(updated) && s.store.session_ix(updated) is .Some(ix) { s.turn_ended(s.store.sessions[ix].workspace) }
         s.work_store_changed()
         s.ask_store_changed()
         if name == "AgentDetectionChanged" { s.agents.detecting = false }
@@ -597,7 +620,7 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
         "RemoteRefsUpdated" => { s.ask_fetched(d, body); s.git_fetched(d, body) }
         "CommitMessageDrafted" => s.git_drafted(d, body)
         "PullRequestOpened" => s.git_pr_opened(d, body)
-        "PullRequestFetched" => s.pull_fetched(d, body)
+        "PullRequestFetched" => { s.pull_fetched(d, body); s.review_link_fetched(d, body) }
         "PullRequestMergeContextRead" => s.merge_context_read(d, body)
         "PullRequestMerged" => s.pull_merged(d, body)
         "ClipboardStore" => s.terminal_copied(get_id(d, body, "terminal_id"), get_str(d, body, "text"))
@@ -611,6 +634,11 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
         "DaemonShuttingDown" => if s.hold == .None && s.settings.restarting == 0 { s.notify("The daemon is shutting down", true) }
         _ => ()
     }
+}
+
+priv fn App.working(s: App, session: Id) -> bool {
+    let .Some(ix) = s.store.session_ix(session) else { return false }
+    s.store.sessions[ix].activity == .Working
 }
 
 /// Runs one `--act` step, `<area> <words>`: what a click would do, for headless pictures and tests.

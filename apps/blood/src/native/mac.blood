@@ -68,6 +68,8 @@ pub struct BarItem {
     pub key: str = ""
     pub mods: ui.Mods = ui.Mods {}
     pub on: bool = true
+    /// Shows a check mark, for an item that toggles what is on screen.
+    pub checked: bool = false
     pub tag: str = ""
 }
 
@@ -75,7 +77,7 @@ pub fn bar_text(items: Vec<BarItem>) -> str {
     let lines: Vec<str> = []
     for x in items {
         let mods: u32 = (if x.mods.cmd { 1 } else { 0 }) + (if x.mods.shift { 2 } else { 0 }) + (if x.mods.opt { 4 } else { 0 }) + (if x.mods.ctrl { 8 } else { 0 })
-        lines.push("${x.menu}\t${x.title}\t${x.key}\t$mods\t${if x.on { "1" } else { "0" }}\t${x.tag}")
+        lines.push("${x.menu}\t${x.title}\t${x.key}\t$mods\t${if x.on { "1" } else { "0" }}\t${if x.checked { "1" } else { "0" }}\t${x.tag}")
     }
     std.text.join(lines, "\n")
 }

@@ -5,12 +5,10 @@
 #   scripts/dev daemon      # build + run the daemon in the foreground (verbose logs)
 #                           # isolated socket/db/config per run; the daily daemon is untouched
 #   scripts/dev check       # fmt-check + clippy + test the workspace, the
-#                           # OpenCode attention plugin (Bun) and apps/ui
-#   scripts/dev check --root-only  # skip apps/ui
+#                           # OpenCode attention plugin (Bun) and the Blood client
+#   scripts/dev check --root-only  # skip the Blood client
 #   scripts/dev dump        # unwired placeholder (forge-daemon dump --json)
-#   scripts/dev ui check    # fmt-check + clippy + test the Rune client (apps/ui, Rust 1.99)
-#   scripts/dev ui run ...  # run the Rune client; arguments go to forge-ui
-#   scripts/dev blood check # type-check + test the experimental Blood client (apps/blood)
+#   scripts/dev blood check # generated-table check + type-check + test the Blood client (apps/blood)
 #   scripts/dev blood build [--release] # build it into apps/blood/target
 #   scripts/dev blood run ... # build and run it; arguments go to forge-blood
 set -euo pipefail
@@ -53,40 +51,11 @@ case "$cmd" in
     # The OpenCode plugin is TypeScript that OpenCode's Bun loads as it is.
     (cd crates/agents && bun install --frozen-lockfile && bun run check && bun test src)
     if [ "${2:-}" != "--root-only" ]; then
-      RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' apps/ui/rust-toolchain.toml)"
-      export RUSTUP_TOOLCHAIN
-      cargo fmt --manifest-path apps/ui/Cargo.toml --all -- --check
-      cargo clippy --manifest-path apps/ui/Cargo.toml --all-targets -- -D warnings
-      cargo test --manifest-path apps/ui/Cargo.toml
+      "$0" blood check
     fi
     ;;
-  ui)
-    # apps/ui is its own workspace on its own toolchain; rustup reads
-    # rust-toolchain.toml from the cwd, not the manifest, so name it here.
-    export RUSTUP_TOOLCHAIN
-    RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' apps/ui/rust-toolchain.toml)"
-    manifest=(--manifest-path apps/ui/Cargo.toml)
-    case "${2:-check}" in
-      check)
-        cargo fmt "${manifest[@]}" --all -- --check
-        cargo clippy "${manifest[@]}" --all-targets -- -D warnings
-        cargo test "${manifest[@]}"
-        ;;
-      run)
-        exec cargo run "${manifest[@]}" --release -- "${@:3}"
-        ;;
-      build)
-        cargo build "${manifest[@]}" --release "${@:3}"
-        ;;
-      *)
-        echo "usage: scripts/dev ui {check|build [cargo args]|run [forge-ui args]}" >&2
-        exit 2
-        ;;
-    esac
-    ;;
   blood)
-    # Experimental and macOS only. It is not part of `check` or CI, because its
-    # toolchain is pre-alpha and is not installed by rustup or Bun.
+    # macOS only: the client links AppKit. The toolchain version is pinned in package.blood.
     PATH="$HOME/.blood/bin:$PATH"
     command -v blood >/dev/null || {
       echo "scripts/dev: install Blood first: https://github.com/anomalyco/blood" >&2
@@ -94,18 +63,13 @@ case "$cmd" in
     }
     cd apps/blood
     blood_build() {
-      mkdir -p target/fonts
-      cp ../ui/assets/GeistMono-*.ttf target/fonts/
-      # Inter is not in this repository: it comes from the Rune checkout cargo already has. Without
-      # one the client falls back to a system face.
-      rune_rev="$(sed -n 's/^rune = .*rev = "\([0-9a-f]\{7\}\).*/\1/p' ../ui/Cargo.toml)"
-      for inter in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/rune-*/"$rune_rev"/crates/rune/assets/Inter-{Regular,Medium,SemiBold}.ttf; do
-        if [[ -f "$inter" ]]; then cp "$inter" target/fonts/; fi
-      done
-      mkdir -p target/icons
-      cp -R ../ui/assets/lang/dark ../ui/assets/lang/light target/icons/
+      mkdir -p target/fonts target/icons
+      cp assets/fonts/*.ttf target/fonts/
+      cp -R assets/lang/dark assets/lang/light target/icons/
       bun scripts/generate.ts
-      blood build forge.main -o target/forge-blood "$@"
+      out="${BLOOD_OUT:-target/forge-blood}"
+      mkdir -p "$(dirname "$out")"
+      blood build forge.main -o "$out" "$@"
     }
     case "${2:-check}" in
       check)
@@ -133,7 +97,7 @@ case "$cmd" in
     ;;
   *)
     echo "unknown command: $cmd" >&2
-    echo "usage: scripts/dev {daemon|check|dump|ui|blood}" >&2
+    echo "usage: scripts/dev {daemon|check|dump|blood}" >&2
     exit 2
     ;;
 esac

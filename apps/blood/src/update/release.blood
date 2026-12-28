@@ -1,0 +1,109 @@
+namespace forge
+
+/// Both clients read one channel, so an install of either follows the same releases.
+pub const UPDATE_MANIFEST_URL: str = "https://github.com/kaonashi-dev/forge-node/releases/latest/download/latest-rune.json"
+pub const MAX_MANIFEST_BYTES: u64 = 1_048_576
+pub const MAX_ARCHIVE_BYTES: u64 = 262_144_000
+
+/// Whether a release can replace this window while the daemon keeps running.
+@derive(Copy, Eq, Show)
+pub enum UpdateKind { Soft, Hard }
+
+@derive(Eq)
+pub struct Release {
+    pub version: str
+    pub notes: str
+    pub kind: UpdateKind
+    pub platform: str
+    pub url: str
+    pub signature: str
+}
+
+/// Why a check or an install stopped, in words for the Settings row.
+pub struct UpdateFailed { pub message: str }
+
+priv fn refuse(message: str) -> UpdateFailed { UpdateFailed { message: message.clone() } }
+
+@derive(std.Json)
+priv struct ReleaseManifest {
+    version: str
+    notes: str = ""
+    platforms: Map<str, ReleasePlatform>
+}
+
+@derive(std.Json)
+priv struct ReleasePlatform {
+    signature: str
+    url: str
+}
+
+/// The manifest's platform keys this Mac can run, its own architecture first.
+pub fn platform_keys(arch: Option<std.os.CpuArch>) -> Vec<str> {
+    match arch {
+        .Some(.Aarch64) => ["darwin-aarch64", "darwin-universal"]
+        .Some(.X86_64) => ["darwin-x86_64", "darwin-universal"]
+        .None => ["darwin-universal"]
+    }
+}
+
+/// A release note's first line is the protocol it speaks. A missing or different line is hard:
+/// guessing soft wrongly relaunches the window into a handshake the running daemon rejects.
+pub fn classify_notes(body: str, protocol: u64) -> (UpdateKind, str) {
+    if body.is_empty() { return (.Hard, "") }
+    let cut = (try body.find("\n")).ok() ?? body.len()
+    let first = body[0..cut].trim()
+    let rest = body[std.num.min(cut + 1, body.len())..].trim()
+    if !first.starts_with("protocol:") { return (.Hard, body.trim()) }
+    let spoken = (try first["protocol:".len()..].trim().parse_u64()).ok()
+    (if spoken == .Some(protocol) { .Soft } else { .Hard }, rest)
+}
+
+/// SemVer precedence, so a pre-release sorts below its release and build metadata counts for nothing.
+pub fn is_newer(remote: str, current: str) -> bool fails { UpdateFailed } {
+    let .Ok(theirs) = try semver.Version.parse(remote) else { fail refuse("Invalid release version: $remote") }
+    let .Ok(ours) = try semver.Version.parse(current) else { fail refuse("Invalid app version: $current") }
+    theirs.cmp_precedence(ours) == .Greater
+}
+
+/// The release `body` offers this Mac, when it is newer than `current`.
+pub fn parse_release(body: str, current: str, protocol: u64, keys: Vec<str>) -> Option<Release> fails { UpdateFailed } {
+    if body.len() > MAX_MANIFEST_BYTES { fail refuse("The release manifest is over 1 MiB.") }
+    let .Ok(manifest) = try std.json.decode<ReleaseManifest>(body) else { fail refuse("Could not read the release.") }
+    if !is_newer(manifest.version, current)? { return .None }
+    for key in keys {
+        let .Some(entry) = manifest.platforms.lookup(key) else { continue }
+        if entry.signature.trim().is_empty() { fail refuse("The release's signature is empty.") }
+        if !entry.url.starts_with("https://") { fail refuse("The release URL is not HTTPS.") }
+        let (kind, notes) = classify_notes(manifest.notes, protocol)
+        return .Some(Release { version: manifest.version.clone(), notes, kind, platform: key.clone(), url: entry.url.clone(), signature: entry.signature.clone() })
+    }
+    fail refuse("The release has no build for this Mac.")
+}
+
+/// Why a hard release is not installed in place, or nothing for a soft one.
+pub fn hard_refusal(r: Release, protocol: u64) -> Option<str> {
+    if r.kind == .Soft { return .None }
+    .Some("${r.version} changes the daemon protocol (this build speaks $protocol). An in-app update cannot replace the daemon without stopping every session; download and run the full installer instead.")
+}
+
+/// The app bundle a program runs from: the nearest folder above it named `*.app`.
+pub fn bundle_of(program: str) -> Option<str> {
+    let at = program.clone()
+    loop {
+        let .Ok(up) = try std.path.parent(at) else { return .None }
+        if up == at || up.is_empty() { return .None }
+        if up.ends_with(".app") { return .Some(up) }
+        at = up
+    }
+}
+
+/// How far a download is, from what curl has written and the length the last response announced.
+pub fn download_percent(headers: str, have: u64) -> u8 {
+    let total: u64 = 0
+    for line in headers.lines() {
+        let low = std.text.ascii_lower_str(line.trim())
+        if low.starts_with("content-length:") { total = (try low["content-length:".len()..].trim().parse_u64()).ok() ?? 0 }
+    }
+    if total == 0 { return 0 }
+    (std.num.min(have, total) * 100 / total).to_u8()
+}

@@ -21,6 +21,12 @@ pub enum GitMsg {
     Pr(PrMsg)
     Stopped(StopMsg)
     Since(SinceMsg)
+    /// From a checkout's menu: its changes, with a message drafted for them.
+    DraftIn(Id)
+    /// From a checkout's menu: what its pull request would hold, against the base.
+    PreviewPr(Id)
+    /// From a checkout's menu: the page that has an agent open its pull request.
+    OpenPrIn(Id)
 }
 
 @derive(Copy, Eq, Show)
@@ -45,6 +51,8 @@ pub struct Git {
     pub list_scroll: f32 = 0.0
     pub current: u64 = 0
     pub message: TextArea
+    /// A file to select once the changes arrive.
+    pub reveal: str = ""
     pub drafting: Drafting = .No
     pub committing: bool = false
     pub committed: bool = false
@@ -64,47 +72,17 @@ pub struct Git {
     pub stopped_unread: str = ""
     pub conflict: ConflictView
     /// A changed file to show at a line of its new side, from 1, once the changes are read.
-    pub reveal: Option<(str, u64)> = .None
+    pub reveal_at: Option<(str, u64)> = .None
     /// Projects with a fetch under way, and what the last one said.
     pub fetching: Vec<Id> = []
     pub fetched: Vec<Fetched> = []
-    priv heard: Heard
 }
 
 pub struct Fetched { pub project: Id, pub note: str }
 
-/// The shown terminal's output, as the sign that a command there may have moved the checkout.
-@derive(Copy)
-priv struct Heard {
-    seq: u64 = 0
-    /// When output not yet measured first arrived, and when the last measurement was asked for.
-    since: Option<u64> = .None
-    asked: u64 = 0
-}
-
 pub fn Git.new() -> Git {
-    Git { pane: DiffPane {}, message: TextArea.new(RAIL_W - AREA_PAD * 2.0, MESSAGE_ROWS), compare: Compare {}, pr: OpenPr {}, conflict: ConflictView {}, heard: Heard {} }
+    Git { pane: DiffPane {}, message: TextArea.new(RAIL_W - AREA_PAD * 2.0, MESSAGE_ROWS), compare: Compare {}, pr: OpenPr {}, conflict: ConflictView {} }
  }
-
-/// The daemon acknowledges a second request within 2 s without measuring anything.
-const MEASURE_GAP_S: u64 = 3
-/// A command that never goes quiet, such as a server, is measured this often.
-const MEASURE_CAP_S: u64 = 10
-
-/// Once a second. The daemon runs `git status` only when asked, so a command's effect on the
-/// checkout is asked for once its output has been quiet for a tick.
-pub fn App.git_tick(mut s: App) {
-    if s.workspace.is_none() || s.link != .Up { return }
-    let moved = s.term.grid.seq != s.git.heard.seq
-    s.git.heard.seq = s.term.grid.seq
-    if moved && s.git.heard.since.is_none() { s.git.heard.since = .Some(s.now) }
-    let .Some(since) = s.git.heard.since else { return }
-    if moved && s.now < since + MEASURE_CAP_S { return }
-    if s.now < s.git.heard.asked + MEASURE_GAP_S { return }
-    s.git.heard.since = .None
-    s.git.heard.asked = s.now
-    s.send(.RefreshStatus { workspace: s.workspace })
-}
 
 priv fn App.git_visible(s: App) -> bool { s.center == .Diff || s.center == .File || (s.sidebar && (s.rail == .Git || s.rail == .Files)) }
 
@@ -244,7 +222,7 @@ priv fn App.changes_arrived(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
 }
 
 pub fn App.show_changes(mut s: App, move files: Vec<DiffFile>) {
-    let marked = if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
+    let marked = if !s.git.reveal.is_empty() { std.mem.replace(mut s.git.reveal, "") } else if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
     s.git.files = move files
     s.git.loaded = true
     s.git.error = ""
@@ -261,14 +239,14 @@ pub fn App.show_change_at(mut s: App, path: str, line: u64) {
     if s.rail != .Git { s.turned_from = s.rail; s.turns += 1 }
     s.rail = .Git
     s.sidebar = true
-    s.git.reveal = .Some((path.clone(), line))
+    s.git.reveal_at = .Some((path.clone(), line))
     s.git_shown()
     s.git_reveal()
 }
 
 priv fn App.git_reveal(mut s: App) {
     if !s.git.loaded { return }
-    let .Some((path, line)) = std.mem.replace(mut s.git.reveal, .None) else { return }
+    let .Some((path, line)) = std.mem.replace(mut s.git.reveal_at, .None) else { return }
     let .Some(ix) = s.git.files.find_index({ f => f.path == path }) else { s.notify("$path has no changes against HEAD", false); return }
     s.open_change(ix)
     let room = s.size_of(.Changes).h
@@ -335,9 +313,21 @@ pub fn Git.can_draft(g: Git) -> bool {
     g.loaded && g.files.len() > 0 && !g.committing && g.drafting != .Asked && g.message.is_blank()
 }
 
+/// From a menu the changes may not be read yet; the daemon then says when there is nothing to draft.
+priv fn Git.may_draft_unread(g: Git) -> bool {
+    if g.loaded { return g.can_draft() }
+    !g.committing && g.drafting != .Asked && g.message.is_blank()
+}
+
 pub fn App.scroll_list_to(mut s: App, y: f32) {
     let most = std.f32.max(s.git.files.len().to_f32() * ROW_H - s.git_list_h(), 0.0)
     s.git.list_scroll = std.f32.min(std.f32.max(y, 0.0), most)
+}
+
+/// Selects a changed file by its path, now or once the changes arrive.
+pub fn App.reveal_change(mut s: App, path: str) {
+    if s.git.loaded && s.git.files.find_index({ f => f.path == path }) is .Some(ix) { s.open_change(ix); return }
+    s.git.reveal = path.clone()
 }
 
 priv fn App.open_change(mut s: App, ix: u64) {
@@ -419,6 +409,16 @@ pub fn App.git_update(mut s: App, move msg: GitMsg, mut c: ui.Cmds<Msg>) {
             s.git.drafting = .Asked
             s.send(.DraftCommit { workspace: s.workspace })
         }
+        .DraftIn(id) => {
+            update(mut s, .Inspect(id, .Git), mut c)
+            if s.git.may_draft_unread() {
+                s.git.touched()
+                s.git.drafting = .Asked
+                s.send(.DraftCommit { workspace: s.workspace })
+            }
+        }
+        .PreviewPr(id) => { s.set_workspace(id); s.compare_shown() }
+        .OpenPrIn(id) => { update(mut s, .Inspect(id, .Git), mut c); s.pr_update(.Show) }
         .Commit => if s.git.can_commit() {
             s.git.touched()
             s.git.committing = true

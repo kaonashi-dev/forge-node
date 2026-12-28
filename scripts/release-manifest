@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Write the `latest-rune.json` the Rune updater polls.
+# Write the `latest-rune.json` the in-app updater polls. The name predates the
+# Blood client; installs of either client follow this one feed.
 #
 #   scripts/release-manifest <version> <tag> <artifact.app.tar.gz> [notes-file]
 #
@@ -8,7 +9,7 @@
 # updater surfaces exactly one field we control — `notes`. So the protocol
 # version rides in its first line as `protocol: <n>`: the app compares it with
 # its own and refuses to swap a bundle whose daemon it could not talk to
-# (apps/ui/src/updates.rs). Omitting it is read as "unknown", which is treated
+# (the updater in apps/blood). Omitting it is read as "unknown", which is treated
 # as protocol-breaking rather than assumed compatible.
 set -euo pipefail
 
@@ -40,7 +41,6 @@ case "$(basename "$artifact")" in
   *darwin-aarch64*)   platform="darwin-aarch64" ;;
   *darwin-x86_64*)    platform="darwin-x86_64" ;;
   *darwin-universal*) platform="darwin-universal" ;;
-  *linux-x86_64*)     platform="linux-x86_64" ;;
   *) die "cannot derive an updater platform key from $(basename "$artifact")" ;;
 esac
 

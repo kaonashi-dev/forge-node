@@ -178,8 +178,10 @@ priv fn App.draw_session_pane(s: App, mut v: ui.View<Msg>, right: bool) {
             glyph(mut v, "i", session_glyph(x, true), ICON_ROW, t.muted)
             let place = s.place(x.workspace)
             let small = ui.Font.sized(TEXT_SMALL, FACE)
-            let room = s.pane_w(right) - TITLE_CLEAR - v.measure_text(place, small) - ICON_ROW
+            let back = if keys && s.projects.return_diff is .Some(o) && o.agent == id { s.projects.return_diff.clone() } else { Option<DiffOrigin>.None }
+            let room = s.pane_w(right) - TITLE_CLEAR - v.measure_text(place, small) - ICON_ROW - (if back is .Some(_) { BACK_LINK_W + SPACE_5 * 2.0 } else { 0.0 })
             v.text("t", elide(mut v, x.label(), ui.Font.sized(TEXT_UI, FACE), std.f32.max(room, 40.0)), v.style(type_style(TEXT_UI, FACE, if keys { t.text } else { t.muted })))
+            if back is .Some(o) { s.back_link(mut v, o) }
             v.space()
             v.text("w", place, v.style(type_style(TEXT_SMALL, FACE, t.muted)))
             if right { mini_button(mut v, "join", .Close, t, .JoinPanes) }
@@ -199,4 +201,19 @@ priv fn App.draw_session_pane(s: App, mut v: ui.View<Msg>, right: bool) {
 /// Covers a pane that does not have the keyboard.
 pub fn App.dim_pane(s: App, mut v: ui.View<Msg>) {
     v.rect("dim", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(s.theme.term_bg.with_alpha(UNFOCUSED_DIM)) }) })
+}
+
+const BACK_LINK_W: f32 = 200.0
+
+/// The way back to the changes a person left for this agent, as forge-ui offers it.
+priv fn App.back_link(s: App, mut v: ui.View<Msg>, o: DiffOrigin) {
+    let t: view Theme = s.theme
+    let label = if o.path.is_empty() { "Back to changes" } else { "Back to ${o.path}" }
+    let st = v.style(ui.Style { radius: RADIUS_MD, hover_bg: .Some(t.hover) })
+    v.row("back", ui.Box { w: .Hug, h: .Fixed(s.prefs.chrome.row_h), align: .Center, gap: SPACE_2, pad: ui.Insets.xy(SPACE_3, 0.0), style: st }) { mut v =>
+        glyph(mut v, "i", .ArrowLeft, ICON_SMALL, t.muted)
+        v.text("t", elide(mut v, label, ui.Font.sized(TEXT_SMALL, FACE), BACK_LINK_W), v.style(type_style(TEXT_SMALL, FACE, t.text)))
+    }
+    v.on_click(.Projects(.BackToDiff))
+    v.describe(0u8, label)
 }

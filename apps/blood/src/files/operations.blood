@@ -251,3 +251,12 @@ pub fn App.insert_reference(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
     s.term.want_focus = true
     s.paste(.Terminal, text, mut c)
 }
+
+/// The row a key opens a menu for: what Enter in the filter would open, else the shown file, else the root.
+pub fn App.keyed_file_target(s: App) -> FileTarget {
+    if s.files.filter.trim_view().len() > 0 && s.files.rows.find_index({ r => r.kind == .File }) is .Some(i) {
+        return FileTarget { workspace: s.workspace, path: s.files.rows[i].path.clone() }
+    }
+    if s.center == .File && s.files.workspace == s.workspace && !s.files.path.is_empty() { return FileTarget { workspace: s.workspace, path: s.files.path.clone() } }
+    FileTarget { workspace: s.workspace, path: "", dir: true }
+}

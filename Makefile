@@ -1,12 +1,13 @@
 # Forge — development shortcuts
 #
-# Primary GUI: Rune (`apps/ui`, `forge-ui`). Rust daemon and workspace live
-# under `crates/`. Canonical gate: `scripts/dev check` (also `make check`).
+# GUI: the Blood client (`apps/blood`, `forge-blood`, macOS only). Rust daemon
+# and workspace live under `crates/`. Canonical gate: `scripts/dev check`
+# (also `make check`).
 #
 # Quick start:
-#   make run-rune        # Rune client on recorded fixture data
-#   make run-live        # Rune client against the daily daemon socket
-#   make open-rune       # build a review bundle and open it (own data)
+#   make run             # Blood client on recorded fixture data
+#   make run-live        # Blood client against the daemon FORGE_SOCKET names
+#   make open-blood      # build a review bundle and open it (own data)
 #   make package         # release bundle in dist/macos
 #
 SHELL := /bin/bash
@@ -31,38 +32,27 @@ endif
 
 .DEFAULT_GOAL := help
 
-.PHONY: help dev daemon run run-live run-rune build build-rust build-daemon \
-        build-rune build-rune-debug app-rune open-rune test check check-fast \
-        fmt clippy clean clean-rust clean-ui package package-linux dist \
-        install-local info
+.PHONY: help dev daemon run run-live build build-rust build-daemon build-blood \
+        app-blood open-blood test check check-blood check-fast fmt clippy clean \
+        clean-rust clean-blood package dist install-local info
 
 help: ## Show this help
 	@printf 'Forge make targets (macOS=%s)\n\n' "$(UNAME_S)"
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target>\n\nTargets:\n"} \
 		/^[a-zA-Z0-9_.-]+:.*##/ { printf "  %-22s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
-	@printf '\nRune client (apps/ui, own toolchain):\n'
-	@printf '  make run-rune              # recorded fixture, no daemon\n'
-	@printf '  make run-live              # connect to the daily daemon\n'
-	@printf '  make open-rune             # build Forge Node Rune.app and open it\n'
-	@printf '  make build-rune            # release forge-ui\n'
-	@printf '  make check-rune            # apps/ui gate\n'
-	@printf '\nGate:\n'
-	@printf '  make check                 # root + Bun plugin + apps/ui (fmt, clippy, tests)\n'
 
 dev: run-live ## Alias for run-live
 
 daemon: ## Run forge-daemon in the foreground with an isolated scratch home
 	"$(ROOT)/scripts/dev" daemon
 
-run: run-rune ## Alias for run-rune
+run: ## Run the Blood client on recorded fixture data (no daemon)
+	"$(ROOT)/scripts/dev" blood fixture
 
-run-live: ## Run the Rune client against the daemon FORGE_SOCKET names
-	"$(ROOT)/scripts/dev" ui run --daemon
+run-live: ## Run the Blood client against the daemon FORGE_SOCKET names
+	"$(ROOT)/scripts/dev" blood run
 
-run-rune: ## Run the Rune client on recorded fixture data (no daemon)
-	"$(ROOT)/scripts/dev" ui run
-
-build: build-rust build-rune ## Build the workspace and the Rune client
+build: build-rust build-blood ## Build the workspace and the Blood client
 
 build-rust: ## `cargo build --workspace`
 	cargo build --workspace
@@ -70,62 +60,47 @@ build-rust: ## `cargo build --workspace`
 build-daemon: ## Build forge-daemon only (debug)
 	cargo build -p daemon --bin forge-daemon
 
-build-rune: ## Release build of the Rune client (`forge-ui`)
-	"$(ROOT)/scripts/dev" ui build
+build-blood: ## Release build of the Blood client (`forge-blood`)
+	"$(ROOT)/scripts/dev" blood build --release
 
-build-rune-debug: ## Debug build of the Rune client
-	cd "$(ROOT)" && RUSTUP_TOOLCHAIN="$$(sed -n 's/^channel = "\(.*\)"/\1/p' apps/ui/rust-toolchain.toml)" \
-		cargo build --manifest-path apps/ui/Cargo.toml
+app-blood: ## Build dist/blood/Forge Node Blood.app with its own daemon and data
+	"$(ROOT)/scripts/blood-app"
 
-app-rune: ## Build dist/rune/Forge Node Rune.app with its own daemon and data
-	"$(ROOT)/scripts/rune-app"
+open-blood: ## Build Forge Node Blood.app and open it
+	"$(ROOT)/scripts/blood-app" --open
 
-open-rune: ## Build Forge Node Rune.app and open it
-	"$(ROOT)/scripts/rune-app" --open
-
-test: ## `cargo test --workspace` plus the Rune client gate
+test: ## `cargo test --workspace` plus the Blood client gate
 	cargo test --workspace
-	"$(ROOT)/scripts/dev" ui check
+	"$(ROOT)/scripts/dev" blood check
 
-check: ## Full gate: root workspace + Bun plugin + Rune client
+check: ## Full gate: root workspace + Bun plugin + Blood client
 	"$(ROOT)/scripts/dev" check
 
-check-rune: ## Rune gate: fmt + clippy + tests for apps/ui
-	"$(ROOT)/scripts/dev" ui check
+check-blood: ## Blood gate: generated tables, type-check and tests for apps/blood
+	"$(ROOT)/scripts/dev" blood check
 
-check-fast: ## Root workspace + Bun plugin, no Rune client
+check-fast: ## Root workspace + Bun plugin, no Blood client
 	"$(ROOT)/scripts/dev" check --root-only
 
-fmt: ## `cargo fmt --all` (root and Rune client)
+fmt: ## `cargo fmt --all`
 	cargo fmt --all
-	cd "$(ROOT)" && RUSTUP_TOOLCHAIN="$$(sed -n 's/^channel = "\(.*\)"/\1/p' apps/ui/rust-toolchain.toml)" \
-		cargo fmt --manifest-path apps/ui/Cargo.toml --all
 
 clippy: ## `cargo clippy --workspace --all-targets -- -D warnings`
 	cargo clippy --workspace --all-targets -- -D warnings
 
-clean: clean-rust clean-ui ## Remove Rust and Rune build artifacts
-	cargo clean
+clean: clean-rust clean-blood ## Remove Rust and Blood build artifacts
 
 clean-rust: ## `cargo clean`
 	cargo clean
 
-clean-ui: ## Remove the Rune client's target directory
-	rm -rf "$(ROOT)/apps/ui/target"
+clean-blood: ## Remove the Blood client's target directory
+	rm -rf "$(ROOT)/apps/blood/target"
 
 package: ## Release Forge Node.app (`scripts/package-macos`)
 ifndef IS_DARWIN
 	$(error package requires macOS)
 endif
 	"$(ROOT)/scripts/package-macos"
-
-# Never run by CI or by `scripts/dev`: build on the oldest distro you intend
-# to support — glibc-linked binaries run forward, not backward.
-package-linux: ## Release .deb and AppImage (`scripts/package-linux`)
-ifdef IS_DARWIN
-	$(error package-linux must run on the Linux host you are targeting)
-endif
-	"$(ROOT)/scripts/package-linux" all
 
 dist: ## Release tarball (`scripts/dist build`)
 ifndef IS_DARWIN
@@ -146,4 +121,4 @@ info: ## Print resolved paths and toolchain
 	@printf 'DAEMON_DBG=%s\n' "$(DAEMON_DBG)"
 	@printf 'DAEMON_REL=%s\n' "$(DAEMON_REL)"
 	@command -v cargo >/dev/null && cargo --version || printf 'cargo: not found\n'
-	@printf 'rune toolchain: %s\n' "$$(sed -n 's/^channel = "\(.*\)"/\1/p' apps/ui/rust-toolchain.toml)"
+	@PATH="$$HOME/.blood/bin:$$PATH"; command -v blood >/dev/null && blood --version || printf 'blood: not found\n'

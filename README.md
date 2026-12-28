@@ -92,7 +92,7 @@ and paths, show or hide providers, and manage launch profiles.
 
 ## Install
 
-Published builds target **macOS 13 or newer on Apple Silicon**.
+Published builds target **macOS 15 or newer on Apple Silicon**.
 
 - Have `git` available on `PATH`.
 - Install and authenticate the agent CLIs you want to use; they are not bundled.
@@ -126,9 +126,9 @@ scrollback keep running. A protocol-changing release requires a manual install
 and a deliberate daemon restart (**Settings → Daemon → Restart the daemon** or
 `forge-daemon stop`); restarting the daemon ends its live processes.
 
-Intel macOS and Linux builds are not published. Source packagers are available
-in [Packaging](#packaging), but Linux Wayland/X11 runtime validation remains
-deferred. Windows is not a target.
+The GUI is macOS only and builds for Apple Silicon only, so there are no Intel
+macOS or Linux builds. The daemon and `forgectl` still build on Linux, but
+there is no Linux GUI. Windows is not a target.
 
 ## Quick start
 
@@ -200,7 +200,7 @@ not as running processes. Projects and workspaces survive either way.
 ## How it works
 
 ```text
-forge-ui (Rune) ───────────── Unix socket / MessagePack ── forge-daemon
+forge-blood (Blood) ───────── Unix socket / MessagePack ── forge-daemon
   window, controls, passive cell grid                       PTYs, VT engine,
                                                            sessions, Git, SQLite
 forgectl ──────────────────────────────────► runs, tasks, context, reviews, specs
@@ -219,17 +219,19 @@ See [Architecture](docs/architecture.md) for the crate graph and runtime boundar
 ### Prerequisites
 
 - Rust **1.89.0** for the workspace, pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-- Rust **1.99.1** for the Rune client, pinned in
-  [`apps/ui/rust-toolchain.toml`](apps/ui/rust-toolchain.toml); `rustup`
-  installs it on first use.
+- [Blood](https://github.com/anomalyco/blood) for the GUI, at the version
+  pinned in [`apps/blood/package.blood`](apps/blood/package.blood)
+  (`toolchain`). Its installer (`tools/install/install.sh` in that repository)
+  verifies the archive's SHA-256 and installs into `~/.blood/bin`, where
+  `scripts/dev` looks for it.
 - `git`, `make`, and a C toolchain for bundled SQLite.
 - [Bun](https://bun.sh/) **1.4** for the gate: the OpenCode attention plugin is
-  TypeScript checked and tested with it, and the editor scenarios' fake
-  `forge-editor` is a Bun script.
-- macOS: Xcode Command Line Tools (`xcode-select --install`).
-- Linux: a Vulkan or GL driver plus the usual windowing libraries
-  (`libvulkan1`, `libxkbcommon0`, `libx11-6`); Wayland/X11 runtime validation is
-  still deferred.
+  TypeScript checked and tested with it, the editor scenarios' fake
+  `forge-editor` is a Bun script, and `apps/blood/scripts/generate.ts` writes the
+  Blood client's theme, glyph, icon and version tables.
+- macOS: Xcode Command Line Tools (`xcode-select --install`). The GUI builds and
+  runs only on macOS; on Linux, `scripts/dev check --root-only` covers the daemon
+  and `forgectl`.
 
 ### Run from source
 
@@ -237,12 +239,14 @@ See [Architecture](docs/architecture.md) for the crate graph and runtime boundar
 git clone https://github.com/kaonashi-dev/forge-node.git
 cd forge-node
 make build-rust
-make run-live          # or: make run-rune for recorded fixture data
+make run-live          # or: make run for recorded fixture data, no daemon
 ```
 
 The workspace build includes `forge-editor` and `forgectl` alongside the
-daemon. The Rune client builds on its own toolchain. By default it connects to
-the daily per-user daemon. To isolate development, start `scripts/dev daemon`,
+daemon. The Blood client builds with its own toolchain into `apps/blood/target`.
+By default it connects to the daily per-user daemon; when none is running it
+starts `$FORGE_DAEMON_BIN`, a `forge-daemon` on `PATH` or the installed app's,
+never this checkout's build. To isolate development, start `scripts/dev daemon`,
 then apply the environment exports it prints in a second terminal before
 running `make run-live` there.
 
@@ -250,18 +254,19 @@ running `make run-live` there.
 
 | Command | Purpose |
 | --- | --- |
-| `scripts/dev check` | Canonical gate: root fmt, Clippy with warnings denied and tests, the OpenCode plugin's Bun checks, then the Rune client |
+| `scripts/dev check` | Canonical gate: root fmt, Clippy with warnings denied and tests, the OpenCode plugin's Bun checks, then the Blood client |
 | `make check` | Alias for `scripts/dev check` |
-| `make check-rune` | Rune client gate only |
+| `make check-fast` | The gate without the Blood client (`scripts/dev check --root-only`) |
+| `make check-blood` | Blood client gate only: generated tables, `blood check`, `blood test` |
 | `cargo build --workspace` | Build all root workspace members |
 | `make install-local` | macOS release build, install in Applications, and relaunch the GUI |
 | `scripts/dev daemon` | Run an isolated development daemon |
 | `forge-daemon info` | Print resolved runtime paths and effective configuration |
 | `forge-daemon stop` | Stop the daemon that holds the lock by signal (SIGTERM, then SIGKILL after `--grace`, default 10 s); reaches one that speaks another protocol or stopped answering |
 
-CI runs the same gates as one job per workspace and phase — `fmt` and the
-OpenCode plugin on Ubuntu, clippy and tests for each workspace on macOS — so
-lint and the two workspaces do not queue behind each other. `cargo deny
+CI runs the same gates as one job per phase — `fmt` and the OpenCode plugin on
+Ubuntu, workspace clippy, workspace tests and the Blood client on macOS — so
+they do not queue behind each other. `cargo deny
 check` is a separate dependency policy check, not part of those gates.
 `forge-daemon dump` remains
 an unwired placeholder; `forge-daemon stats` reads a running daemon and does
@@ -274,18 +279,17 @@ rendering, locking or subprocess paths.
 
 ### Packaging
 
-Run each packager on its matching platform. Packaging is separate from the
-development gates and ordinary PR CI.
+Packaging runs on macOS and is separate from the development gates and ordinary
+PR CI. It needs the Blood toolchain and Bun as well as Rust.
 
 ```sh
 scripts/package-macos --updater --zip   # dist/macos/Forge Node.app + release assets
-scripts/package-macos --universal       # arm64 + x86_64 via lipo
-scripts/package-linux deb               # dist/linux/forge_<ver>_<arch>.deb
-scripts/package-linux appimage          # dist/linux/ForgeNode-<ver>-<arch>.AppImage
+scripts/blood-app --open                # dist/blood/Forge Node Blood.app, its own data in ~/.forge-node-blood
 ```
 
-Bundles include the GUI, `forge-daemon`, `forge-editor` and `forgectl` as sibling
-binaries. Local Developer ID signing and notarization are optional, configured
+`--universal` is refused: the Blood client builds for arm64 only. Bundles
+include the GUI (`forge-blood`, started by the `Forge` launcher),
+`forge-daemon`, `forge-editor` and `forgectl` as sibling binaries. Local Developer ID signing and notarization are optional, configured
 with `FORGE_CODESIGN_IDENTITY`, `FORGE_ENTITLEMENTS` and `FORGE_NOTARY_PROFILE`.
 Updater artifacts also require a minisign key: set `FORGE_UPDATER_KEY_PATH`
 or `FORGE_UPDATER_KEY`. Run the packager with `--help` for its requirements.
@@ -294,7 +298,7 @@ For a machine without a checkout, `scripts/dist` creates a self-contained
 tarball with an embedded installer:
 
 ```sh
-scripts/dist build                  # dist/release/forge-<ver>-<os>-<arch>.tar.gz
+scripts/dist build                  # dist/release/forge-<ver>-macos-<arch>.tar.gz
 scripts/dist ship user@host          # build, copy with scp, print install command
 ```
 

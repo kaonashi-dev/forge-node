@@ -13,6 +13,8 @@ pub linear struct Wire {
     /// The daemon to start when nobody listens, if this window may start one.
     program: Option<str> = .None
     started_at: Option<u64> = .None
+    /// When a dialled daemon that has not answered `Hello` is given up on.
+    hello_by: Option<u64> = .None
     doc: msgpack.Doc
 }
 
@@ -21,6 +23,8 @@ const RETRY_NS: u64 = 1_500_000_000
 const START_RETRY_NS: u64 = 150_000_000
 /// How long a started daemon has before another is tried.
 const START_GRACE_NS: u64 = 15_000_000_000
+/// A live daemon answers `Hello` from its accept task, without the core lock.
+const HANDSHAKE_NS: u64 = 5_000_000_000
 
 pub fn Wire.new(path: str) -> Wire { Wire { conn: Conn.new(), path: path.clone(), doc: msgpack.Doc.new() } }
 
@@ -33,9 +37,11 @@ pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
 
 priv fn Wire.lost(mut w: Wire, mut s: App, why: str, now_ns: u64) needs { std.sys.Net } {
     w.conn.hang_up()
-    w.waiting.clear()
+    w.hello_by = .None
+    let lost = [x.req.clone() for x in std.mem.replace(mut w.waiting, [])]
     w.retry_at = now_ns + RETRY_NS
     s.link_lost(if s.hold == .Stopped { STOPPED_NOTE } else { why })
+    s.requests_lost(move lost)
 }
 
 /// Dials when there is no connection and it is time to.
@@ -47,7 +53,8 @@ pub fn Wire.ensure(mut w: Wire, mut s: App) needs { std.sys.Net, std.sys.Unix, s
     let dialled: Result<(), std.sys.IoError> = try w.conn.dial(w.path)
     if dialled is .Err(_) { w.absent(mut s, now); return }
     w.conn.queue(encode_hello("blood-$CLIENT_VERSION"))
-    s.outbox.clear()
+    w.hello_by = .Some(now + HANDSHAKE_NS)
+    let _ = s.reject_unsent()
     s.send(.Snapshot)
     s.link = .Connecting
 }
@@ -74,7 +81,7 @@ pub fn Wire.pump(mut w: Wire, mut s: App) -> bool needs { std.sys.Net, std.sys.U
         s.link = .Connecting
     }
     w.ensure(mut s)
-    if !w.conn.is_open() { return false }
+    if !w.conn.is_open() { return s.reject_unsent() }
     let changed = false
     w.send_all(mut s)
     let alive = w.conn.fill()
@@ -92,6 +99,10 @@ pub fn Wire.pump(mut w: Wire, mut s: App) -> bool needs { std.sys.Net, std.sys.U
         }
     }
     if !alive { w.lost(mut s, "The daemon closed the connection", std.sys.Clock.now()); return true }
+    if w.hello_by is .Some(at) && std.sys.Clock.now() >= at {
+        w.lost(mut s, "The daemon did not answer within ${HANDSHAKE_NS / 1_000_000_000} s", std.sys.Clock.now())
+        return true
+    }
     w.send_all(mut s)
     changed
 }
@@ -128,6 +139,7 @@ priv fn Wire.on_frame(mut w: Wire, mut s: App, from: u64, to: u64) -> bool {
     let body = pair.1
     match node_str(w.doc, pair.0) {
         "HelloAck" => {
+            w.hello_by = .None
             s.link = .Up
             s.daemon_version = get_str(w.doc, body, "daemon_version")
             s.editor_cells = get_str(w.doc, body, "editor_surface") != "dom"
