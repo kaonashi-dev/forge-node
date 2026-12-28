@@ -1,0 +1,165 @@
+namespace agents.history
+
+/// Turns a transcript read returns when the caller names no number.
+pub const DEFAULT_EXTERNAL_TURNS: u32 = 80
+/// Hard cap on one read, so a wire `u32` cannot fold a year of history.
+pub const MAX_EXTERNAL_TURNS: u32 = 400
+
+/// Who spoke, matching the terminal capture's prose so a handoff reads the same either way.
+pub const USER_SPEAKER: str = "You"
+pub const AGENT_SPEAKER: str = "Agent"
+
+@derive(Eq, Show)
+pub struct Turn {
+    pub speaker: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct BoundedConversation {
+    pub turns: Vec<Turn> = []
+    pub truncated: bool = false
+}
+
+/// A discovered run's transcript folded to plain text, newest turns first to survive the budget.
+/// An unreadable file is an empty transcript, not an error. `max_bytes` bounds what is built:
+/// turns are walked backwards and the fold stops at the budget.
+pub fn read_transcript(session: proto.ExternalAgentSession, max_turns: u32, max_bytes: u64) -> proto.ExternalTranscript needs { std.sys.Fs } {
+    let limit = std.num.min(max_turns, MAX_EXTERNAL_TURNS).to_u64()
+    // One more than asked for: a reader that stops exactly at the limit cannot tell a
+    // conversation that fit from one that was cut.
+    let probe = limit + 1
+    let incomplete = false
+    let turns: Vec<Turn> = if session.provider == CURSOR_PROVIDER {
+        incomplete = true
+        cursor_turns(session.transcript_path, probe)
+    } else if session.provider == CLAUDE_PROVIDER {
+        let read = claude_turns(session.transcript_path, probe)
+        incomplete = read.truncated
+        read.turns
+    } else if session.provider == OPENCODE_PROVIDER && session.store == .SharedDatabase {
+        opencode_db_turns(session.transcript_path, session.session_id, probe)
+    } else if session.provider == OPENCODE_PROVIDER {
+        opencode_turns(session.transcript_path, session.session_id)
+    } else {
+        []
+    }
+    // Keep the last `limit`: a handoff carries where the conversation got to.
+    let from: u64 = if turns.len() > limit { turns.len() - limit } else { 0 }
+    let pieces: Vec<str> = []
+    let size: u64 = 0
+    let i = turns.len()
+    while i > from {
+        i -= 1
+        let turn = turns[i]
+        let separator: u64 = if pieces.is_empty() { 0 } else { 2 }
+        let prefix = turn.speaker.len() + 2
+        let used = size + separator
+        let available: u64 = if max_bytes > used { max_bytes - used } else { 0 }
+        if prefix > available || (!pieces.is_empty() && prefix + turn.text.len() > available) {
+            incomplete = true
+            break
+        }
+        let end = turn.text.floor_char_boundary(std.num.min(turn.text.len(), available - prefix))
+        if end < turn.text.len() { incomplete = true }
+        let cut: str = turn.text[..end].clone()
+        pieces.push("${turn.speaker}: $cut")
+        size += separator + prefix + end
+    }
+    let kept = pieces.len()
+    pieces.reverse()
+    proto.ExternalTranscript {
+        session_id: session.session_id.clone()
+        text: std.text.join(pieces, "\n\n")
+        turns: clamp_u32(kept)
+        truncated: incomplete || kept < turns.len() - from || from > 0
+    }
+}
+
+/// The last `limit` turns of a Claude `.jsonl`, oldest first, streamed through a sliding
+/// window: a long run's transcript is megabytes and only the tail is returned.
+pub fn claude_turns(path: str, limit: u64) -> BoundedConversation needs { std.sys.Fs } {
+    let turns: Vec<Turn> = []
+    let read = try agents.for_each_record(path, MAX_RECORD_BYTES) { raw =>
+        if utf8(raw) is .Some(text) {
+            let line = text.trim()
+            if !line.is_empty() {
+                let speaker = if line.contains("\"type\":\"user\"") { USER_SPEAKER } else if line.contains("\"type\":\"assistant\"") { AGENT_SPEAKER } else { "" }
+                if !speaker.is_empty() && (try std.json.Value.parse(line)) is .Ok(value) {
+                    let said: Option<str> = if speaker == USER_SPEAKER {
+                        if is_typed_prompt(value) { user_text(value) } else { .None }
+                    } else {
+                        assistant_text(value)
+                    }
+                    if said is .Some(t) {
+                        turns.push(Turn { speaker, text: t })
+                        if turns.len() > limit { let _ = try turns.remove(0) }
+                    }
+                }
+            }
+        }
+    }
+    match read {
+        .Ok(unread) => BoundedConversation { turns, truncated: unread.any() }
+        .Err(_) => BoundedConversation {}
+    }
+}
+
+pub enum DeleteError {
+    /// The run is recorded in a store holding every other run of its provider.
+    Shared
+    Io(str)
+}
+
+pub fn DeleteError.text(e: DeleteError) -> str {
+    match e {
+        .Shared => "the run is recorded in a shared store"
+        .Io(message) => message.clone()
+    }
+}
+
+/// Remove a discovered run's transcript and the artifacts recorded beside it: never the
+/// checkout, never a daemon row, never a shared store. Siblings are best effort, the transcript
+/// itself is not.
+pub fn delete_transcript(session: proto.ExternalAgentSession) needs { std.sys.Fs } fails { DeleteError } {
+    if session.store == .SharedDatabase { fail DeleteError.Shared }
+    let path = session.transcript_path
+    if session.provider == CURSOR_PROVIDER {
+        delete_session_directory(session)?
+        return
+    } else if session.provider == OPENCODE_PROVIDER {
+        delete_opencode_siblings(path, session.session_id)
+    } else if session.provider == CLAUDE_PROVIDER {
+        delete_claude_siblings(path, session.session_id)
+    } else {
+        fail DeleteError.Io("Unknown transcript provider")
+    }
+    std.sys.Fs.remove(path) catch { e => fail DeleteError.Io("$e") }
+}
+
+priv fn delete_claude_siblings(transcript: str, session_id: str) needs { std.sys.Fs } {
+    let .Some(parent) = parent_of(transcript) else { return }
+    let run = std.path.join(parent, session_id)
+    remove_tree(std.path.join(run, "subagents"))
+    // Only when nothing else was recorded under it: removing a non-empty directory fails.
+    let _ = try std.sys.Fs.remove(run)
+}
+
+/// The part directories are named by the message ids, read before the message directory goes.
+priv fn delete_opencode_siblings(transcript: str, session_id: str) needs { std.sys.Fs } {
+    let .Some(base) = opencode_base(transcript) else { return }
+    let ids = message_ids(base, session_id)
+    remove_tree(std.path.join(std.path.join(base, "message"), session_id))
+    for id in ids { remove_tree(std.path.join(std.path.join(base, "part"), id)) }
+}
+
+priv fn remove_tree(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+pub fn delete_session_directory(session: proto.ExternalAgentSession) needs { std.sys.Fs } fails { DeleteError } {
+    let outside = DeleteError.Io("Transcript is outside its session directory")
+    let .Some(dir) = parent_of(session.transcript_path) else { fail outside }
+    if file_name(dir) != session.session_id { fail outside }
+    std.sys.Fs.remove_tree(dir) catch { e => fail DeleteError.Io("$e") }
+}

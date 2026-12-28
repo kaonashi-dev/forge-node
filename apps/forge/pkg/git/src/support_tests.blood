@@ -1,0 +1,60 @@
+namespace git
+
+// Real repositories in temporary directories, never a stand-in for git. Commit signing is off
+// in each repository's own config, so a commit the code under test makes is not signed with the
+// developer's global key either.
+
+priv fn setup(repo: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, args)?
+    let _ = out.ok(args)?
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// A repository on `main` with one commit of `README.md` and a local identity.
+priv fn init_repo(path: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    setup(path, ["-c", "init.defaultBranch=main", "init", "-q"])?
+    identity(path)?
+    write(std.path.join(path, "README.md"), "hello\n")?
+    setup(path, ["add", "."])?
+    setup(path, ["commit", "-qm", "init"])?
+}
+
+priv fn identity(path: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    setup(path, ["config", "user.email", "test@example.com"])?
+    setup(path, ["config", "user.name", "Forge Test"])?
+    setup(path, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn commit_all(path: str, message: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    setup(path, ["add", "-A"])?
+    setup(path, ["commit", "-qm", message.clone()])?
+}
+
+priv fn rev(repo: str, name: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["rev-parse", name.clone()])?
+    out.stdout_trimmed()
+}
+
+priv fn canon(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) ?? path.clone()
+}
+
+/// An executable script at `dir/name`.
+priv fn script(dir: str, name: str, body: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    write(path, body)?
+    let made = proc.run(proc.Spec { program: "/bin/chmod", args: ["755", path.clone()], timeout_ms: 5_000 })?
+    assert made.success()
+    path
+}

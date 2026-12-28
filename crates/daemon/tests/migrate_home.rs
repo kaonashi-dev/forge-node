@@ -6,6 +6,10 @@
 //! spawns the actual binary with `HOME` and `FORGE_SOCKET` pointing into a
 //! temporary tree, never the developer's real Forge dirs.
 
+#[path = "common/external.rs"]
+#[allow(dead_code, reason = "only the binary under test is used here")]
+mod external;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::SystemTime;
@@ -210,7 +214,7 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_forge-daemon"));
+        let mut command = Command::new(external::daemon_exe());
         command
             .args(args)
             .env_clear()

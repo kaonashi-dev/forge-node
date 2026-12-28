@@ -1,0 +1,130 @@
+/// Path mutations: create, move, delete and copy, each refusing to overwrite.
+namespace files
+
+priv const MAX_MUTATION_PATH_BYTES: u64 = 4096
+
+/// Creates an empty file or a directory, with any missing parents. An existing path is refused:
+/// there is no revision to condition on, and a create that clobbered an agent's file would lose it.
+pub fn create_path(root: str, relative: str, kind: PathKind) needs { std.sys.Fs } fails { FsError } {
+    let root = canonicalize_root(root)?
+    let path = resolve_inside(root, relative)?
+    if (try stat_follow(path)).is_ok() { fail FsError.AlreadyExists(relative.clone()) }
+    match kind {
+        .Directory => std.sys.Fs.make_dir_all(path) catch { e => fail FsError.Io(e) }
+        .File => {
+            let parent = std.path.parent(path) ?? root.clone()
+            std.sys.Fs.make_dir_all(parent) catch { e => fail FsError.Io(e) }
+            // `CreateNew`: an agent may have written the same path since the check above.
+            let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail FsError.Io(e) }
+            std.sys.Fs.close(move fd) catch { e => fail FsError.Io(e) }
+        }
+    }
+}
+
+/// Moves one entry without overwriting; identical paths are refused.
+pub fn rename_path(root: str, from: str, to: str) needs { std.sys.Fs, std.os.Libc, RenameSys } fails { FsError } {
+    prepare_rename(root, from, to)?.apply()?
+}
+
+/// Validated entry paths; a final link is moved, never followed.
+@derive(Eq, Show)
+pub struct Rename {
+    priv root: str
+    priv source: str
+    priv source_directory: Option<str>
+    priv target: str
+    priv from: str
+    priv to: str
+}
+
+pub fn prepare_rename(root: str, from: str, to: str) -> Rename needs { std.sys.Fs } fails { FsError } {
+    check_mutation_path(from)?
+    check_mutation_path(to)?
+    let root = canonicalize_root(root)?
+    let source = resolve_entry_inside(root, from)?
+    let target = resolve_entry_inside(root, to)?
+    let st = std.sys.Fs.lstat(source) catch { e => fail not_found_or_io(move e, from) }
+    let source_directory: Option<str> = if st.kind is .Dir { .Some(canonicalize(source) catch { e => fail FsError.Io(e) }) } else { .None }
+    let inside_self = if source_directory is .Some(d) { path_within(target, d) } else { false }
+    if source == target || inside_self { fail FsError.AlreadyExists(to.clone()) }
+    Rename { root, source, source_directory, target, from: from.clone(), to: to.clone() }
+}
+
+/// Where an open document at `relative` lives after this move, matched by path components and
+/// through aliases of a moved directory; none when the move does not touch it.
+pub fn Rename.retarget(r: Rename, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let rel_parts = path_parts(relative)
+    let from_parts = path_parts(r.from)
+    if parts_start_with(rel_parts, from_parts) {
+        let out = path_parts(r.to)
+        for i in from_parts.len()..rel_parts.len() { out.push(rel_parts[i].clone()) }
+        return .Some(std.text.join(out, "/"))
+    }
+    // A broken alias in an unrelated editor cannot veto this validated move.
+    let .Ok(entry) = try resolve_entry_inside(r.root, relative) else { return .None }
+    let base = r.source_directory ?? r.source.clone()
+    if !path_within(entry, base) { return .None }
+    let target_rel = strip_root(r.target, r.root) ?? r.target.clone()
+    let out = path_parts(target_rel)
+    for part in path_parts(strip_root(entry, base) ?? "") { out.push(part.clone()) }
+    .Some(std.text.join(out, "/"))
+}
+
+priv fn parts_start_with(parts: [str], prefix: [str]) -> bool {
+    if prefix.len() > parts.len() { return false }
+    for i in 0..prefix.len() {
+        if parts[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Refuses an occupied destination atomically, dangling links included.
+pub fn Rename.apply(move r: Rename) needs { std.os.Libc, RenameSys } fails { FsError } {
+    entry_rename(r.root, r.source, r.target) catch {
+        e => {
+            if e.kind is .Exists { fail FsError.AlreadyExists(r.to.clone()) }
+            fail FsError.Io(e)
+        }
+    }
+}
+
+priv fn check_mutation_path(path: str) fails { FsError } {
+    if path.len() > MAX_MUTATION_PATH_BYTES { fail FsError.TooLarge { size: path.len(), limit: MAX_MUTATION_PATH_BYTES } }
+}
+
+/// Deletes `relative`, recursively for a directory. No trash: the checkout is under git, which is
+/// the real undo, and the GUI asks first.
+pub fn delete_path(root: str, relative: str) needs { std.sys.Fs } fails { FsError } {
+    let root = canonicalize_root(root)?
+    let path = resolve_entry_inside(root, relative)?
+    let st = std.sys.Fs.lstat(path) catch { e => fail not_found_or_io(move e, relative) }
+    if st.kind is .Dir {
+        std.sys.Fs.remove_tree(path) catch { e => fail FsError.Io(e) }
+    } else {
+        std.sys.Fs.remove(path) catch { e => fail FsError.Io(e) }
+    }
+}
+
+/// Copies one file to a new path inside the checkout, never overwriting. A directory is refused;
+/// a link is copied as a link, so a duplicate cannot pull in a target outside the checkout.
+pub fn copy_path(root: str, from: str, to: str) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    copy_path_limited(root, from, to, MAX_COPY_BYTES)?
+}
+
+priv fn copy_path_limited(root: str, from: str, to: str, limit: u64) needs { std.sys.Fs, std.os.Libc } fails { FsError } {
+    check_mutation_path(from)?
+    check_mutation_path(to)?
+    let root = canonicalize_root(root)?
+    let source = resolve_entry_inside(root, from)?
+    let target = resolve_entry_inside(root, to)?
+    if source == target { fail FsError.AlreadyExists(to.clone()) }
+    entry_copy(root, source, target, limit) catch {
+        CopyFail.NotAFile => fail FsError.NotAFile(from.clone())
+        CopyFail.TooLarge(size) => fail FsError.TooLarge { size, limit }
+        CopyFail.Io(e) => {
+            if e.kind is .Exists { fail FsError.AlreadyExists(to.clone()) }
+            if e.kind is .NotFound { fail FsError.NotFound(from.clone()) }
+            fail FsError.Io(e)
+        }
+    }
+}

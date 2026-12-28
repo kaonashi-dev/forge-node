@@ -1,0 +1,68 @@
+namespace review
+
+// The Rust `toml` crate keeps a table's keys sorted (a `BTreeMap`) and implements TOML 1.0; a
+// note or a list built by walking a table follows that order here too.
+
+pub struct TomlError {
+    pub message: str
+}
+
+/// `text` as a TOML 1.0 document.
+pub fn toml_table(text: str) -> toml.Value fails { TomlError } {
+    toml.parse_with(text, .V1_0) catch { toml.Error { msg, .. } => { fail TomlError { message: msg.clone() } } }
+}
+
+/// A table's entries sorted by key; empty for anything else.
+pub fn toml_entries(v: toml.Value) -> Vec<toml.Entry> {
+    let .Table(entries) = v else { return [] }
+    let sorted: Vec<toml.Entry> = entries.clone()
+    sorted.sort_by { a, b => a.key.cmp(b.key) }
+    sorted
+}
+
+pub fn toml_get(v: toml.Value, key: str) -> Option<toml.Value> { v.get(key) }
+
+pub fn toml_str(v: toml.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn toml_bool(v: toml.Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn toml_array(v: toml.Value) -> Option<Vec<toml.Value>> {
+    match v {
+        .Array(items) => .Some(items.clone())
+        _ => .None
+    }
+}
+
+pub fn toml_is_table(v: toml.Value) -> bool { v is .Table(_) }
+
+/// A value as a note quotes it, after the `toml` crate's `Display`.
+pub fn toml_show(v: toml.Value) -> str {
+    match v {
+        .Str(s) => toml.format_toml_string(s)
+        .Int(n) => "$n"
+        .Float(f) => "$f"
+        .Bool(b) => if b { "true" } else { "false" }
+        .DateTime { raw, .. } => raw.clone()
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(toml_show(item)) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Table(entries) => {
+            if entries.is_empty() { return "{}" }
+            let parts: Vec<str> = []
+            for e in toml_entries(v) { parts.push("${e.key} = ${toml_show(e.value)}") }
+            "{ ${std.text.join(parts, ", ")} }"
+        }
+    }
+}

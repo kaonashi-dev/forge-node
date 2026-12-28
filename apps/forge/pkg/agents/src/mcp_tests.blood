@@ -1,0 +1,60 @@
+namespace agents
+
+priv fn mcp_spec(args: Vec<str>) -> proto.SpawnSpec {
+    proto.SpawnSpec { program: "agent", args: args.clone(), cwd: "/w", env: [] }
+}
+
+priv fn mcp_server() -> ForgeMcp { ForgeMcp { command: "/a path/forgectl", env: [("FORGE_SESSION_ID", "s1")] } }
+
+test "claude gets a trailing inline config with the session identity" {
+    let descriptor = builtin("claude") ?? builtins()[0].clone()
+    let launch = mcp_spec(["--settings", "/x.json"])
+    assert inject_forge_mcp(descriptor, mut launch, mcp_server())
+    assert launch.args.len() == 4
+    assert launch.args[0] == "--settings" && launch.args[1] == "/x.json" && launch.args[2] == "--mcp-config"
+    assert launch.args[3] == "{\"mcpServers\":{\"forge\":{\"type\":\"stdio\",\"command\":\"/a path/forgectl\",\"args\":[\"mcp\"],\"env\":{\"FORGE_SESSION_ID\":\"s1\"}}}}"
+    let config = std.json.Value.parse(launch.args[3])?
+    let .Some(servers) = config.get_view("mcpServers") else {
+        assert false
+        return
+    }
+    let .Some(forge) = servers.get_view("forge") else {
+        assert false
+        return
+    }
+    assert json_str(forge, "command") == .Some("/a path/forgectl")
+    assert json_str2(forge, "env", "FORGE_SESSION_ID") == .Some("s1")
+}
+
+test "opencode gets a config overlay unless the user set one" {
+    let descriptor = builtin("opencode") ?? builtins()[0].clone()
+    let launch = mcp_spec([])
+    assert inject_forge_mcp(descriptor, mut launch, mcp_server())
+    assert launch.args == ["--standalone"]
+    let .Some(value) = env_var(launch.env, "OPENCODE_CONFIG_CONTENT") else {
+        assert false
+        return
+    }
+    assert value == "{\"$$schema\":\"https://opencode.ai/config.json\",\"mcp\":{\"servers\":{\"forge\":{\"type\":\"local\",\"command\":[\"/a path/forgectl\",\"mcp\"],\"environment\":{\"FORGE_SESSION_ID\":\"s1\"},\"protocol\":\"legacy\"}}}}"
+
+    let owned = mcp_spec([])
+    owned.env.push(("OPENCODE_CONFIG_CONTENT", "{\"mine\":true}"))
+    assert !inject_forge_mcp(descriptor, mut owned, mcp_server())
+    assert owned.env.len() == 1
+    assert owned.args.is_empty()
+    let remote = mcp_spec(["--server", "http://localhost:1234"])
+    assert !inject_forge_mcp(descriptor, mut remote, mcp_server())
+    assert remote.env.is_empty()
+    let private = mcp_spec(["--standalone", "--prompt", "--server"])
+    assert inject_forge_mcp(descriptor, mut private, mcp_server())
+    assert private.args == ["--standalone", "--prompt", "--server"]
+}
+
+test "a provider without a launch local mcp config is untouched" {
+    let descriptor = builtin("cursor") ?? builtins()[0].clone()
+    assert !accepts_forge_mcp(descriptor)
+    let launch = mcp_spec(["--x"])
+    assert !inject_forge_mcp(descriptor, mut launch, mcp_server())
+    assert launch.args == ["--x"]
+    assert launch.env.is_empty()
+}

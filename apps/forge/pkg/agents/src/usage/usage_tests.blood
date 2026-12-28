@@ -1,0 +1,32 @@
+namespace agents.usage
+
+priv fn window(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+test "percent reads an explicit percent" {
+    assert percent_from(window("{\"used_percent\": 42.4}")) == .Some(42)
+}
+
+// Live Anthropic payloads use 10.0 / 49.0, not 0.10 / 0.49.
+test "percent reads claude utilization as whole percent" {
+    assert percent_from(window("{\"utilization\": 10.0}")) == .Some(10)
+    assert percent_from(window("{\"utilization\": 49.0}")) == .Some(49)
+    assert percent_from(window("{\"utilization\": 0.5}")) == .Some(1)
+}
+
+test "percent reads an explicit fraction and clamps" {
+    assert percent_from(window("{\"used_fraction\": 0.5}")) == .Some(50)
+    assert percent_from(window("{\"used_fraction\": 1.04}")) == .Some(100)
+}
+
+test "percent is none without a known field" {
+    assert percent_from(window("{\"other\": 1}")).is_none()
+}
+
+test "resets parses rfc3339 and unix seconds" {
+    assert resets_from(window("{\"resets_at\": \"2026-08-22T18:00:00Z\"}")).is_some()
+    assert resets_from(window("{\"reset_at\": 1787707211}")).is_some()
+    assert resets_from(window("{\"resets_at\": \"soon\"}")).is_none()
+    assert resets_from(window("{}")).is_none()
+}

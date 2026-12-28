@@ -1,0 +1,100 @@
+namespace agents.history
+
+priv fn put(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { _ => fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+}
+
+priv fn mkdirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn new_id() -> proto.Id needs { std.sys.Random, std.sys.Clock } { proto.Id.new() ?? proto.Id { hi: 1, lo: std.sys.Clock.now() } }
+
+priv fn root_of(path: str) -> Root needs { std.sys.Random, std.sys.Clock } {
+    Root { project_id: new_id(), workspace_id: .None, path: path.clone() }
+}
+
+priv fn sample_project(root: str) -> proto.Project needs { std.sys.Random, std.sys.Clock } {
+    proto.Project {
+        id: new_id()
+        project_group_id: .None
+        name: "p"
+        root_path: root.clone()
+        git_root: .None
+        created_at: proto.Timestamp.now()
+        last_opened_at: proto.Timestamp.now()
+    }
+}
+
+priv fn sample_profile(provider: str, dir: str) -> proto.AgentProfile needs { std.sys.Random, std.sys.Clock } {
+    proto.AgentProfile {
+        id: new_id()
+        provider_id: provider.clone()
+        name: "Personal"
+        executable: .None
+        config_dir: .Some(dir.clone())
+        args: []
+        created_at: proto.Timestamp.now()
+    }
+}
+
+priv fn sample_workspace(project: proto.Project, path: str) -> proto.Workspace needs { std.sys.Random, std.sys.Clock } {
+    proto.Workspace {
+        id: new_id()
+        project_id: project.id
+        kind: .GitWorktree
+        path: path.clone()
+        branch: .Some("feature")
+        managed_by_app: true
+        created_at: proto.Timestamp.now()
+    }
+}
+
+priv fn external(id: str, profile: Option<proto.Id>, provider: str, transcript: str) -> proto.ExternalAgentSession needs { std.sys.Random, std.sys.Clock } {
+    proto.ExternalAgentSession {
+        session_id: id.clone()
+        project_id: new_id()
+        workspace_id: .None
+        provider: provider.clone()
+        profile_id: profile
+        title: "t"
+        branch: .None
+        preview: .None
+        model: .None
+        message_count: 0
+        subagent_count: 0
+        transcript_path: transcript.clone()
+        store: .File
+        started_at: proto.Timestamp.now()
+        last_activity: proto.Timestamp.now()
+    }
+}
+
+/// A Claude run on disk, with `turns` alternating prompt and reply.
+priv fn claude_run(dir: str, session_id: str, turns: u64) -> proto.ExternalAgentSession needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let transcript = std.path.join(dir, "$session_id.jsonl")
+    let lines: str = ""
+    for turn in 0..turns {
+        lines.push("{\"type\":\"user\",\"message\":{\"content\":\"ask $turn\"},\"timestamp\":\"2026-01-01T00:00:00Z\"}\n")
+        lines.push("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"answer $turn\"}]},\"timestamp\":\"2026-01-01T00:00:01Z\"}\n")
+    }
+    put(transcript, lines)?
+    external(session_id, .None, CLAUDE_PROVIDER, transcript)
+}
+
+/// One `user` record recorded in `cwd`, the shape every Claude store fixture starts with.
+priv fn claude_hello(cwd: str) -> str {
+    "{\"type\":\"user\",\"cwd\":${agents.json_quote(cwd)},\"message\":{\"content\":\"hello\"},\"timestamp\":\"2026-01-01T00:00:00Z\"}\n"
+}
+
+priv fn assistant_line(content: str) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":$content}}"
+}
+
+priv fn session_ids(sessions: [proto.ExternalAgentSession]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sessions { out.push(s.session_id.clone()) }
+    out
+}

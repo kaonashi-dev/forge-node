@@ -1,0 +1,212 @@
+namespace agents.history
+
+/// Scan opencode sessions for one directory. The database is the current layout and the JSON
+/// tree the old one; an upgraded machine has both, so a session recorded in each is listed
+/// once, from the database.
+pub fn discover_opencode(data: str, root: Root, mut out: Vec<proto.ExternalAgentSession>) needs { std.sys.Fs, std.sys.Clock } {
+    let recorded = discover_opencode_databases(data, root, mut out)
+    discover_opencode_storage(std.path.join(data, "storage"), root, recorded, mut out)
+}
+
+/// Read every opencode database in `data` for this directory, returning the ids listed.
+pub fn discover_opencode_databases(data: str, root: Root, mut out: Vec<proto.ExternalAgentSession>) -> Set<str> needs { std.sys.Fs, std.sys.Clock } {
+    let recorded: Set<str> = []
+    let directories = path_spellings(root.path)
+    for db in opencode_databases(data) {
+        for session in opencode_db_sessions(db, directories, SCAN_LIMIT) {
+            if !recorded.insert(session.id.clone()) { continue }
+            out.push(opencode_db_session(db, session, root))
+        }
+    }
+    recorded
+}
+
+priv fn opencode_db_session(db: str, session: DbSession, root: Root) -> proto.ExternalAgentSession needs { std.sys.Clock } {
+    let started = millis_to_ns(session.created_ms) ?? now_ns()
+    let last = millis_to_ns(session.updated_ms) ?? started
+    let title = if session.title is .Some(t) && non_empty(t) is .Some(clean) { truncate_title(clean) } else { session.id.clone() }
+    let preview: Option<str> = if session.last_reply is .Some(r) { .Some(fold_preview(r)) } else { .None }
+    proto.ExternalAgentSession {
+        session_id: session.id.clone()
+        project_id: root.project_id
+        workspace_id: root.workspace_id
+        provider: OPENCODE_PROVIDER
+        title
+        branch: .None
+        preview
+        model: session.model.clone()
+        message_count: session.messages
+        subagent_count: session.subagents
+        // There is no per-session file any more: the database is what "reveal" points at.
+        transcript_path: db.clone()
+        store: .SharedDatabase
+        started_at: ts(started)
+        last_activity: ts(last)
+    }
+}
+
+/// Read the legacy per-session JSON tree (opencode < 1.17), skipping sessions already listed
+/// from a database.
+pub fn discover_opencode_storage(base: str, root: Root, recorded: Set<str>, mut out: Vec<proto.ExternalAgentSession>) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(hash) = opencode_project_hash(base, root.path) else { return }
+    let top: Vec<(str, std.json.Value)> = []
+    let subagents: Map<str, u32> = Map.new()
+    for path in json_files(std.path.join(std.path.join(base, "session"), hash)) {
+        let .Some(value) = read_json(path) else { continue }
+        if agents.json_str(value, "parentID") is .Some(parent) {
+            let n = subagents.lookup(parent) ?? 0
+            subagents.insert(parent, n + 1)
+        } else {
+            top.push((path.clone(), value))
+        }
+    }
+    // Newest first, then capped: each surviving session costs a listing and a few small reads.
+    top.sort_by { a, b => (opencode_updated(b.1) ?? std.i64.MIN).cmp(opencode_updated(a.1) ?? std.i64.MIN) }
+    let taken: u64 = 0
+    for entry in top {
+        if taken >= SCAN_LIMIT { break }
+        taken += 1
+        let .Some(session) = parse_opencode_session(base, entry.0, entry.1, root, subagents) else { continue }
+        if recorded.contains(session.session_id) { continue }
+        out.push(session)
+    }
+}
+
+/// The opencode project hash whose `worktree` is `root`.
+pub fn opencode_project_hash(base: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    for path in json_files(std.path.join(base, "project")) {
+        let .Some(value) = read_json(path) else { continue }
+        if agents.json_str(value, "worktree") is .Some(worktree) && same_path(worktree, root) { return .Some(file_stem(path)) }
+    }
+    .None
+}
+
+/// One parsed opencode session record as a card, or none when it was recorded in another
+/// directory (one opencode project spans a repository and its worktrees).
+pub fn parse_opencode_session(base: str, path: str, value: std.json.Value, root: Root, subagents: Map<str, u32>) -> Option<proto.ExternalAgentSession> needs { std.sys.Fs, std.sys.Clock } {
+    if agents.json_str(value, "directory") is .Some(directory) && !same_path(directory, root.path) { return .None }
+    let .Some(session_id) = agents.json_str(value, "id") else { return .None }
+    let title = if agents.json_str(value, "title") is .Some(t) && !t.trim().is_empty() { truncate_title(t) } else { session_id.clone() }
+    let created: Option<i64> = if time_field(value, "created") is .Some(ms) { millis_to_ns(ms) } else { .None }
+    let updated: Option<i64> = if opencode_updated(value) is .Some(ms) { millis_to_ns(ms) } else { .None }
+    let mtime = file_mtime(path)
+    let started = created ?? mtime ?? now_ns()
+    let last = updated ?? created ?? mtime ?? started
+    let conversation = opencode_conversation(base, session_id)
+    let preview: Option<str> = if conversation.last_reply is .Some(r) { .Some(fold_preview(r)) } else { .None }
+    .Some(proto.ExternalAgentSession {
+        session_id: session_id.clone()
+        project_id: root.project_id
+        workspace_id: root.workspace_id
+        provider: OPENCODE_PROVIDER
+        title
+        branch: .None
+        preview
+        model: conversation.model.clone()
+        message_count: conversation.messages
+        subagent_count: subagents.lookup(session_id) ?? 0
+        transcript_path: path.clone()
+        store: .File
+        started_at: ts(started)
+        last_activity: ts(last)
+    })
+}
+
+priv fn time_field(value: std.json.Value, key: str) -> Option<i64> {
+    let .Some(field) = json_at(value, "time", key) else { return .None }
+    field.as_i64()
+}
+
+/// Last-touched epoch millis, falling back to creation; ranks and dates a session.
+pub fn opencode_updated(value: std.json.Value) -> Option<i64> {
+    if time_field(value, "updated") is .Some(ms) { return .Some(ms) }
+    time_field(value, "created")
+}
+
+@derive(Eq, Show)
+pub struct OpencodeConversation {
+    pub messages: u32 = 0
+    pub last_reply: Option<str> = .None
+    pub model: Option<str> = .None
+}
+
+/// Message ids are time-ordered, so walking the sorted listing backwards walks the conversation
+/// backwards; the walk stops at the first assistant message that said something, or after
+/// `OPENCODE_TAIL` messages.
+pub fn opencode_conversation(base: str, session_id: str) -> OpencodeConversation needs { std.sys.Fs } {
+    let ids = message_ids(base, session_id)
+    let conversation = OpencodeConversation { messages: clamp_u32(ids.len()) }
+    let i = ids.len()
+    let walked: u64 = 0
+    while i > 0 && walked < OPENCODE_TAIL {
+        i -= 1
+        walked += 1
+        let id = ids[i].clone()
+        let .Some(value) = read_json(message_path(base, session_id, id)) else { continue }
+        if !agents.json_is(value, "role", "assistant") { continue }
+        if conversation.model.is_none() { conversation.model = agents.json_str(value, "modelID") }
+        if opencode_message_text(base, id) is .Some(text) {
+            conversation.last_reply = .Some(text)
+            break
+        }
+    }
+    conversation
+}
+
+pub fn message_ids(base: str, session_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for path in json_files(std.path.join(std.path.join(base, "message"), session_id)) { ids.push(file_stem(path)) }
+    ids.sort()
+    ids
+}
+
+priv fn message_path(base: str, session_id: str, id: str) -> str {
+    std.path.join(std.path.join(std.path.join(base, "message"), session_id), "$id.json")
+}
+
+/// The last non-synthetic `text` part of one message.
+pub fn opencode_message_text(base: str, message_id: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = json_files(std.path.join(std.path.join(base, "part"), message_id))
+    parts.sort()
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let .Some(value) = read_json(parts[i]) else { continue }
+        if !agents.json_is(value, "type", "text") { continue }
+        if json_bool(value, "synthetic") == .Some(true) { continue }
+        if agents.json_str(value, "text") is .Some(text) && non_empty(text) is .Some(clean) { return .Some(clean) }
+    }
+    .None
+}
+
+/// Every readable turn of a legacy opencode session, oldest first. `transcript` is
+/// `<base>/session/<hash>/<id>.json`, so the store is three levels up.
+pub fn opencode_turns(transcript: str, session_id: str) -> Vec<Turn> needs { std.sys.Fs } {
+    let .Some(base) = opencode_base(transcript) else { return [] }
+    let turns: Vec<Turn> = []
+    for id in message_ids(base, session_id) {
+        let .Some(value) = read_json(message_path(base, session_id, id)) else { continue }
+        let role = agents.json_str(value, "role") ?? ""
+        let speaker = if role == "user" { USER_SPEAKER } else if role == "assistant" { AGENT_SPEAKER } else { continue }
+        let .Some(text) = opencode_message_text(base, id) else { continue }
+        turns.push(Turn { speaker, text })
+    }
+    turns
+}
+
+pub fn opencode_db_turns(db: str, session_id: str, limit: u64) -> Vec<Turn> needs { std.sys.Fs } {
+    let turns: Vec<Turn> = []
+    for turn in opencode_db_conversation(db, session_id, limit) {
+        let speaker = if turn.role == "assistant" { AGENT_SPEAKER } else { USER_SPEAKER }
+        turns.push(Turn { speaker, text: turn.text.clone() })
+    }
+    turns
+}
+
+pub fn opencode_base(transcript: str) -> Option<str> {
+    let a = parent_of(transcript) ?? return .None
+    let b = parent_of(a) ?? return .None
+    parent_of(b)
+}
+
+pub fn clamp_u32(n: u64) -> u32 { if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() } }

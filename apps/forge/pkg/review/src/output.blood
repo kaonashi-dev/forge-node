@@ -1,0 +1,186 @@
+namespace review
+
+pub const SCHEMA: str = "forge.review/v1"
+pub const SCHEMA_V2: str = "forge.review/v2"
+
+const OU_MAX_SUMMARY_BYTES: u64 = 16384
+const OU_MAX_PATTERNS: u64 = 10
+const OU_MAX_PATTERN_BYTES: u64 = 200
+const OU_MAX_COVERAGE_NOTES: u64 = 20
+const OU_MAX_NOTE_BYTES: u64 = 500
+const OU_MAX_KB_REF_BYTES: u64 = 200
+const OU_MAX_TRIGGER_BYTES: u64 = 500
+
+@derive(Eq, Show)
+pub struct ReviewOutput {
+    pub schema: proto.SchemaVersion
+    pub summary: str
+    pub findings: Vec<RawFinding>
+    /// A v1 answer's mermaid diagram, fenced or not; a v2 answer's `diagrams` are ignored.
+    pub diagram: Option<str>
+    /// Conventions the reviewer confirmed, for the knowledge base.
+    pub patterns: Vec<str>
+    pub coverage_notes: Vec<str>
+}
+
+/// A finding as the model wrote it, strings already capped.
+@derive(Eq, Show)
+pub struct RawFinding {
+    pub path: str
+    pub line: Option<u32>
+    pub end_line: Option<u32>
+    pub severity: proto.Severity
+    pub category: str
+    pub rule_id: Option<str>
+    pub confidence: f32
+    pub title: str
+    pub body: str
+    pub evidence: str
+    pub suggestion: Option<str>
+    /// The hypothesis the model says it hunted; the daemon keeps its agent's own.
+    pub hypothesis: Option<str>
+    pub kb_ref: Option<str>
+    pub reachability: Option<proto.Reachability>
+}
+
+priv fn ou_first_object(text: str) -> Option<Json> {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = text.find_from("{", at) catch { NotFound => { return .None } }
+        let parsed = json_prefix_at(text, next) catch { JsonError { .. } => { at = next + 1; continue } }
+        if parsed.0 is .Object(_) {
+            if parsed.0.has("schema") { return .Some(parsed.0) }
+        }
+        at = next + 1
+    }
+    .None
+}
+
+/// The first JSON object in `text` that carries a `schema` key, fences and prose ignored.
+/// Fails with no such object, or one whose schema is neither `SCHEMA` nor `SCHEMA_V2`.
+pub fn parse_output(text: str) -> ReviewOutput fails { Problem } {
+    let .Some(object) = ou_first_object(text) else {
+        fail problem("no JSON object with a `schema` key in the reviewer's answer")
+    }
+    let name = match object.get("schema") {
+        .Some(.Str(s)) => s
+        _ => ""
+    }
+    let schema: proto.SchemaVersion = if name == SCHEMA {
+        .V1
+    } else if name == SCHEMA_V2 {
+        .V2
+    } else {
+        fail problem("unexpected schema `$name`, expected `$SCHEMA` or `$SCHEMA_V2`")
+    }
+    let v2 = schema == .V2
+    let findings: Vec<RawFinding> = []
+    if object.get("findings") is .Some(.Array(items)) {
+        for item in items {
+            if findings.len() >= MAX_FINDINGS { break }
+            if !(item is .Object(_)) { continue }
+            if ou_raw_finding(item) is .Some(raw) { findings.push(raw) }
+        }
+    }
+    ReviewOutput {
+        schema, summary: ou_text_field(object, "summary", OU_MAX_SUMMARY_BYTES) ?? "", findings
+        diagram: if v2 { .None } else { ou_text_field(object, "diagram", MAX_SUGGESTION_BYTES) }
+        patterns: if v2 { ou_strings(object, "patterns", OU_MAX_PATTERNS, OU_MAX_PATTERN_BYTES) } else { [] }
+        coverage_notes: if v2 { ou_strings(object, "coverage_notes", OU_MAX_COVERAGE_NOTES, OU_MAX_NOTE_BYTES) } else { [] }
+    }
+}
+
+priv fn ou_strings(object: Json, key: str, count: u64, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(.Array(items)) = object.get(key) else { return out }
+    for item in items {
+        if out.len() >= count { break }
+        let text: Option<str> = match item {
+            .Str(s) => .Some(s.clone())
+            _ => match item.get("note") {
+                .Some(.Str(s)) => .Some(s)
+                _ => .None
+            }
+        }
+        let .Some(t) = text else { continue }
+        let trimmed = utrim(t)
+        if !trimmed.is_empty() { out.push(clip(trimmed, max)) }
+    }
+    out
+}
+
+/// `None` for a finding without a path or a recognisable severity.
+priv fn ou_raw_finding(map: Json) -> Option<RawFinding> {
+    let .Some(.Str(severity_name)) = map.get("severity") else { return .None }
+    let severity: proto.Severity = match utrim(severity_name) {
+        "P0" | "p0" => .P0
+        "P1" | "p1" => .P1
+        "P2" | "p2" => .P2
+        "Nit" | "nit" | "NIT" => .Nit
+        _ => return .None
+    }
+    let .Some(path) = ou_text_field(map, "path", MAX_TEXT_BYTES) else { return .None }
+    let confidence: f64 = match map.get("confidence") {
+        .Some(v) => v.as_f64() ?? 0.5
+        .None => 0.5
+    }
+    let clamped = if confidence < 0.0 { 0.0 } else if confidence > 1.0 { 1.0 } else { confidence }
+    .Some(RawFinding {
+        path, line: ou_number(map, "line"), end_line: ou_number(map, "end_line"), severity
+        category: ou_text_field(map, "category", 64) ?? "general", rule_id: ou_text_field(map, "rule_id", 64)
+        confidence: clamped.to_f32(), title: ou_text_field(map, "title", MAX_TEXT_BYTES) ?? ""
+        body: ou_text_field(map, "body", MAX_TEXT_BYTES) ?? "", evidence: ou_text_field(map, "evidence", MAX_TEXT_BYTES) ?? ""
+        suggestion: ou_text_field(map, "suggestion", MAX_SUGGESTION_BYTES), hypothesis: ou_text_field(map, "hypothesis", 64)
+        kb_ref: ou_text_field(map, "kb_ref", OU_MAX_KB_REF_BYTES), reachability: ou_reachability(map.get("reachability"))
+    })
+}
+
+priv fn ou_number(map: Json, key: str) -> Option<u32> {
+    let .Some(v) = map.get(key) else { return .None }
+    let .Some(n) = v.as_u64() else { return .None }
+    if n == 0 || n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn ou_trigger_trim(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        let skip = std.text.is_whitespace(d.c) || c == ':' || c == '-' || c == 0x2014 || c == 0x2013
+        if !skip { break }
+        at += d.len
+    }
+    text[at..].clone()
+}
+
+/// `{"kind": "automatic", "trigger": "…"}`, or the same as one string, `"automatic: …"`;
+/// `None` for a kind that is none of the three.
+priv fn ou_reachability(value: Option<Json>) -> Option<proto.Reachability> {
+    let .Some(v) = value else { return .None }
+    let (kind, trigger) = match v {
+        .Object(_) => {
+            let .Some(.Str(k)) = v.get("kind") else { return .None }
+            let t = match v.get("trigger") {
+                .Some(.Str(s)) => s
+                _ => ""
+            }
+            (utrim(k), t)
+        }
+        .Str(text) => {
+            let rest = utrim_start(text)
+            let end: u64 = 0
+            while end < rest.len() && std.text.is_ascii_alpha(rest.byte(end)) { end += 1 }
+            (rest[..end].clone(), rest[end..].clone())
+        }
+        _ => return .None
+    }
+    let .Some(parsed) = proto.ReachabilityKind.from_name(kind) else { return .None }
+    .Some(proto.Reachability { kind: parsed, trigger: clip(utrim(ou_trigger_trim(trigger)), OU_MAX_TRIGGER_BYTES) })
+}
+
+priv fn ou_text_field(map: Json, key: str, max: u64) -> Option<str> {
+    let .Some(.Str(raw)) = map.get(key) else { return .None }
+    let text = utrim(raw)
+    if text.is_empty() { .None } else { .Some(clip(text, max)) }
+}

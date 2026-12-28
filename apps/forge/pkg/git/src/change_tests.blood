@@ -1,0 +1,120 @@
+namespace git
+
+test "the change context sees a dirty file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        write(std.path.join(p, "README.md"), "two\n")?
+        let snap = change_context(p)?
+        assert snap.dirty
+        assert snap.files.contains(proto.ChangeFile { path: "README.md", status: "M" })
+        assert snap.patch.contains("+two")
+        assert !snap.truncated
+        assert snap.branch == .Some("main")
+    }
+}
+
+test "recent subjects are newest first, without merges, and empty when unborn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        setup(p, ["init", "-q", "-b", "main"])?
+        identity(p)?
+        assert recent_subjects(p, 5)?.is_empty()
+        setup(p, ["commit", "-q", "--allow-empty", "-m", "First"])?
+        setup(p, ["switch", "-qc", "side"])?
+        setup(p, ["commit", "-q", "--allow-empty", "-m", "Side work"])?
+        setup(p, ["switch", "-q", "main"])?
+        setup(p, ["commit", "-q", "--allow-empty", "-m", "Second\n\nBody text"])?
+        setup(p, ["merge", "-q", "--no-ff", "-m", "Merge side", "side"])?
+        let two = recent_subjects(p, 2)?
+        assert two.len() == 2
+        for s in two {
+            assert !s.starts_with("Merge") && !s.contains("Body text")
+        }
+        assert recent_subjects(p, 10)?.len() == 3
+    }
+}
+
+test "the patch budget can end inside a multibyte character" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        setup(p, ["init", "-q"])?
+        identity(p)?
+        let file = std.path.join(p, "a.txt")
+        write(file, "base\n")?
+        commit_all(p, "base")?
+        for staged in [false, true] {
+            for character in ["é", "界", "🦀"] {
+                setup(p, ["reset", "--quiet"])?
+                write(file, "MARKER\n")?
+                let diff = run_git(p, ["diff", "--"])?
+                let prefix = (diff.stdout.find("+MARKER") ?? 0) + 1
+                write(file, "${std.text.repeat("a", MAX_PATCH_BYTES - prefix - 1)}$character\n")?
+                if staged { setup(p, ["add", "a.txt"])? }
+                let (patch, truncated) = collect_patch(p)?
+                assert truncated
+                assert patch.len() == MAX_PATCH_BYTES - 1
+            }
+        }
+    }
+}
+
+test "a commit stages everything and records the message" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        write(std.path.join(p, "README.md"), "two\n")?
+        write(std.path.join(p, "new.txt"), "untracked\n")?
+        let sha = commit(p, "  Update the readme  ")?
+        assert sha == rev(p, "HEAD")?
+        assert !change_context(p)?.dirty
+        assert recent_subjects(p, 1)? == ["Update the readme"]
+        let empty: Result<str, Error> = try commit(p, "   ")
+        assert empty is .Err(.CommandFailed { .. })
+    }
+}
+
+test "switching to a new branch carries the change and refuses a bad name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        write(std.path.join(p, "README.md"), "two\n")?
+        switch_new_branch(p, "feature/x")?
+        assert current_branch(p)? == .Some("feature/x")
+        assert status(p)?.dirty
+        let bad: Result<(), Error> = try switch_new_branch(p, "--orphan")
+        assert bad is .Err(.InvalidBranchName { .. })
+        let taken: Result<(), Error> = try switch_new_branch(p, "main")
+        assert taken is .Err(.CommandFailed { .. })
+    }
+}
+
+test "a push sets the upstream, and a detached head or an option-like remote is refused" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        setup(o.path(), ["init", "-q", "--bare"])?
+        init_repo(p)?
+        setup(p, ["remote", "add", "origin", o.path()])?
+        push(p, "origin", .None)?
+        assert run_git(p, ["rev-parse", "--abbrev-ref", "main@{upstream}"])?.stdout_trimmed() == "origin/main"
+        let option: Result<(), Error> = try push(p, "--receive-pack=x", .None)
+        assert option is .Err(.InvalidBranchName { .. })
+        setup(p, ["checkout", "-q", "--detach"])?
+        let detached: Result<(), Error> = try push(p, "origin", .None)
+        assert detached is .Err(.CommandFailed { .. })
+    }
+}

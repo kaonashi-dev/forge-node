@@ -249,8 +249,9 @@ test "a task decodes what serde accepts and refuses what it refuses" {
 
     assert decode_refusal("8f${full[2..]}a26964c0").starts_with("duplicate field `id`")
     assert decode_refusal("81a57469746c65a161") == "missing field `id`"
-    let text_id = full.replace("a26964c4100198a1b2000070008000000000000010", "a26964d92430313938613162322d303030302d373030302d383030302d303030303030303030303130")
-    assert decode_task(text_id)?.id == ou(10)
+    let text_id = full.replace("a26964c4100198a1b200007000800000000000000a", "a26964d92430313938613162322d303030302d373030302d383030302d303030303030303030303061")
+    assert text_id != full
+    assert decode_refusal(text_id) == "invalid type: expected a UUID for `id`"
 }
 
 test "a struct sent as an array reads its fields in declaration order" {

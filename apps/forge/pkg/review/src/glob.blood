@@ -1,0 +1,221 @@
+namespace review
+
+// The `glob` crate's `Pattern`: the same syntax, the same refusals and the same matching, so a
+// rule scope, an ignore list or a check's `paths` means what it meant.
+
+@derive(Copy, Eq, Show)
+priv enum GbSpec {
+    Single(u32)
+    Range(u32, u32)
+}
+
+@derive(Eq, Show)
+priv enum GbToken {
+    Char(u32)
+    AnyChar
+    AnySequence
+    AnyRecursiveSequence
+    AnyWithin(Vec<GbSpec>)
+    AnyExcept(Vec<GbSpec>)
+}
+
+@derive(Eq, Show)
+pub struct Glob {
+    pub text: str
+    priv tokens: Vec<GbToken>
+}
+
+@derive(Copy, Eq)
+priv enum GbResult {
+    Match
+    SubPatternDoesntMatch
+    EntirePatternDoesntMatch
+}
+
+pub struct GlobError {
+    pub pos: u64
+    pub msg: str
+}
+
+priv fn gb_specs(chars: [u32]) -> Vec<GbSpec> {
+    let out: Vec<GbSpec> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        if i + 3 <= chars.len() && chars[i + 1] == '-' {
+            out.push(.Range(chars[i], chars[i + 2]))
+            i += 3
+        } else {
+            out.push(.Single(chars[i]))
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn gb_find_close(chars: [u32], from: u64) -> Option<u64> {
+    for j in from..chars.len() {
+        if chars[j] == ']' { return .Some(j - from) }
+    }
+    .None
+}
+
+pub fn Glob.new(pattern: str) -> Glob fails { GlobError } {
+    let chars: Vec<u32> = []
+    for c in pattern.chars() {
+        let v: u32 = c
+        chars.push(v)
+    }
+    let tokens: Vec<GbToken> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == '?' {
+            tokens.push(.AnyChar)
+            i += 1
+        } else if c == '*' {
+            let old = i
+            while i < chars.len() && chars[i] == '*' { i += 1 }
+            let count = i - old
+            if count > 2 { fail GlobError { pos: old + 2, msg: "wildcards are either regular `*` or recursive `**`" } }
+            if count == 2 {
+                if i == 2 || chars[i - count - 1] == '/' {
+                    if i < chars.len() && chars[i] == '/' {
+                        i += 1
+                    } else if i != chars.len() {
+                        fail GlobError { pos: i, msg: "recursive wildcards must form a single path component" }
+                    }
+                } else {
+                    fail GlobError { pos: old - 1, msg: "recursive wildcards must form a single path component" }
+                }
+                let n = tokens.len()
+                if !(n > 1 && tokens[n - 1] is .AnyRecursiveSequence) { tokens.push(.AnyRecursiveSequence) }
+            } else {
+                tokens.push(.AnySequence)
+            }
+        } else if c == '[' {
+            let taken = if i + 4 <= chars.len() && chars[i + 1] == '!' {
+                match gb_find_close(chars, i + 3) {
+                    .Some(j) => {
+                        tokens.push(.AnyExcept(gb_specs(chars.view_of()[i + 2..i + 3 + j])))
+                        i += j + 4
+                        true
+                    }
+                    .None => false
+                }
+            } else if i + 3 <= chars.len() && chars[i + 1] != '!' {
+                match gb_find_close(chars, i + 2) {
+                    .Some(j) => {
+                        tokens.push(.AnyWithin(gb_specs(chars.view_of()[i + 1..i + 2 + j])))
+                        i += j + 3
+                        true
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if !taken { fail GlobError { pos: i, msg: "invalid range pattern" } }
+        } else {
+            tokens.push(.Char(c))
+            i += 1
+        }
+    }
+    Glob { text: pattern.clone(), tokens }
+}
+
+pub fn glob_valid(pattern: str) -> bool {
+    let _ = Glob.new(pattern) catch { GlobError { .. } => { return false } }
+    true
+}
+
+priv fn gb_lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn gb_chars_eq(a: u32, b: u32, case_sensitive: bool) -> bool {
+    if !case_sensitive && a < 128 && b < 128 { return gb_lower(a) == gb_lower(b) }
+    a == b
+}
+
+priv fn gb_in_specs(specs: [GbSpec], c: u32, case_sensitive: bool) -> bool {
+    for spec in specs {
+        match spec {
+            .Single(sc) => {
+                if gb_chars_eq(c, sc, case_sensitive) { return true }
+            }
+            .Range(start, end) => {
+                if !case_sensitive && c < 128 && start < 128 && end < 128 {
+                    let lo = gb_lower(start)
+                    let hi = gb_lower(end)
+                    let lo_letter = lo >= 'a' && lo <= 'z'
+                    let hi_letter = hi >= 'a' && hi <= 'z'
+                    if lo_letter && hi_letter {
+                        let lc = gb_lower(c)
+                        if lc >= lo && lc <= hi { return true }
+                    }
+                }
+                if c >= start && c <= end { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn gb_from(g: Glob, follows_separator: bool, file: [u32], at: u64, ti: u64, case_sensitive: bool) -> GbResult {
+    let pos = at
+    let sep = follows_separator
+    for t in ti..g.tokens.len() {
+        match g.tokens[t] {
+            .AnySequence | .AnyRecursiveSequence => {
+                let recursive = g.tokens[t] is .AnyRecursiveSequence
+                let first = gb_from(g, sep, file, pos, t + 1, case_sensitive)
+                if first != .SubPatternDoesntMatch { return first }
+                while pos < file.len() {
+                    let c = file[pos]
+                    pos += 1
+                    sep = c == '/'
+                    if recursive && !sep { continue }
+                    let m = gb_from(g, sep, file, pos, t + 1, case_sensitive)
+                    if m != .SubPatternDoesntMatch { return m }
+                }
+            }
+            _ => {
+                if pos >= file.len() { return .EntirePatternDoesntMatch }
+                let c = file[pos]
+                pos += 1
+                let ok = match g.tokens[t] {
+                    .AnyChar => true
+                    .AnyWithin(specs) => gb_in_specs(specs, c, case_sensitive)
+                    .AnyExcept(specs) => !gb_in_specs(specs, c, case_sensitive)
+                    .Char(c2) => gb_chars_eq(c, c2, case_sensitive)
+                    _ => false
+                }
+                if !ok { return .SubPatternDoesntMatch }
+                sep = c == '/'
+            }
+        }
+    }
+    if pos >= file.len() { .Match } else { .SubPatternDoesntMatch }
+}
+
+priv fn gb_matches(g: Glob, text: str, case_sensitive: bool) -> bool {
+    let file: Vec<u32> = []
+    for c in text.chars() {
+        let v: u32 = c
+        file.push(v)
+    }
+    gb_from(g, true, file, 0, 0, case_sensitive) == .Match
+}
+
+/// `matches` under the default options: case-sensitive, `*` crossing `/`.
+pub fn Glob.matches(g: Glob, text: str) -> bool { gb_matches(g, text, true) }
+
+pub fn Glob.matches_any_case(g: Glob, text: str) -> bool { gb_matches(g, text, false) }
+
+/// The valid patterns of `globs`, compiled once; an invalid one is left out.
+pub fn compile_globs(globs: [str]) -> Vec<Glob> {
+    let out: Vec<Glob> = []
+    for text in globs {
+        let g = Glob.new(text) catch { GlobError { .. } => { continue } }
+        out.push(g)
+    }
+    out
+}

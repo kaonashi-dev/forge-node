@@ -1,0 +1,489 @@
+/// The one way the daemon runs a captured subprocess: its own process group, a wall-clock
+/// budget enforced by killing that group, every stream capped before it is held, and the child
+/// reaped before the call returns, except a leader still there half a second after `SIGKILL`,
+/// which is disowned rather than waited for.
+namespace proc
+
+/// Most of one stream a spec keeps when it names no cap.
+pub const DEFAULT_CAP: u64 = 8 * 1024 * 1024
+
+// std has no wait on both pipes that hands back the first readable one: a read on one stream
+// buffers the other inside `IoChild`, unbounded, so the slice is what bounds that buffer.
+const READ_SLICE_NS: u64 = 20_000_000
+
+/// While stdin still has bytes to write, the pipe is revisited this often.
+const WRITE_SLICE_NS: u64 = 2_000_000
+
+/// How long a leader sent `SIGKILL` has to be reaped before the call stops waiting for it.
+const KILL_GRACE_NS: u64 = 500_000_000
+
+/// Under `Until.LeaderExits`, how long what the pipes already hold is read once the leader exits.
+const LEADER_DRAIN_NS: u64 = 5_000_000_000
+
+const KILL_COMMAND_TIMEOUT_NS: u64 = 2_000_000_000
+
+const MAX_SHEBANG: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum Overflow {
+    /// Past a cap the whole group is killed; what fit is kept and `truncated` is set.
+    Kill
+    /// Past a cap the rest is read and discarded, so the command still runs to its own exit.
+    Drain
+    /// The last `cap` bytes are kept and older ones dropped, so the command runs to its own exit.
+    Tail
+}
+
+@derive(Copy, Eq, Show)
+pub enum Until {
+    /// Done once both pipes reach end of file and the program has exited. A descendant that
+    /// keeps a pipe open keeps the call reading until the budget runs out.
+    PipesClosed
+    /// Done once the program itself exits: what its pipes hold is read, then whatever it left
+    /// running in its group is killed.
+    LeaderExits
+}
+
+@derive(Eq, Show)
+pub enum Env {
+    /// The daemon's own environment.
+    Inherit
+    /// Exactly these variables; nothing is inherited.
+    Complete(Vec<(str, str)>)
+}
+
+/// The daemon's environment with `vars` set over it.
+pub fn overlay(vars: Vec<(str, str)>) -> Env needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for (k, v) in std.sys.Env.vars() {
+        if !overlay_names(vars, k) {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    for (k, v) in vars {
+        out.push((k.clone(), v.clone()))
+    }
+    .Complete(out)
+}
+
+priv fn overlay_names(vars: Vec<(str, str)>, name: str) -> bool {
+    for (k, _) in vars {
+        if k == name { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct Spec {
+    /// A bare name is looked up on the `PATH` of the daemon, not of the child.
+    pub program: str
+    pub args: Vec<str> = []
+    /// Empty runs in the daemon's working directory.
+    pub cwd: str = ""
+    pub env: Env = .Inherit
+    /// Written to the child's stdin while its output is read; none gives it `/dev/null`.
+    pub stdin: Option<Vec<u8>> = .None
+    pub timeout_ms: u64
+    pub stdout_cap: u64 = DEFAULT_CAP
+    pub stderr_cap: u64 = DEFAULT_CAP
+    pub overflow: Overflow = .Kill
+    pub until: Until = .PipesClosed
+}
+
+@derive(Eq, Show)
+pub struct Output {
+    /// `Unknown` when the group was killed (a timeout, a cancel, or a cap under `Overflow.Kill`).
+    pub status: std.sys.Exit
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    /// A stream passed its cap: what is held is its prefix, or its tail under `Overflow.Tail`.
+    pub truncated: bool = false
+    /// The budget ran out and the group was killed.
+    pub timed_out: bool = false
+    /// The caller gave up and the group was killed.
+    pub cancelled: bool = false
+}
+
+/// The exit code, when the process exited rather than being signalled or killed.
+pub fn Output.code(o: Output) -> Option<u8> {
+    if o.status is .Code(c) { .Some(c) } else { .None }
+}
+
+pub fn Output.success(o: Output) -> bool { o.code() == .Some(0) }
+
+pub fn Output.stdout_text(o: Output) -> str { std.text.from_utf8_lossy(o.stdout) }
+
+pub fn Output.stderr_text(o: Output) -> str { std.text.from_utf8_lossy(o.stderr) }
+
+/// How the program ended, in Rust's `ExitStatus` words: `exit status: 3`, `signal: 9`.
+pub fn Output.status_text(o: Output) -> str {
+    match o.status {
+        .Code(code) => "exit status: $code"
+        .Signal(number) => "signal: $number"
+        .Unknown => "unknown exit status"
+    }
+}
+
+/// Run `spec` to completion. A non-zero exit, a timeout and an overflowing stream are all an
+/// `Output`; only a child that could not be started, or a pipe that failed, fails.
+pub fn run(spec: Spec) -> Output needs { std.sys.Process } fails { std.sys.IoError } {
+    run_cancellable(spec) { => false }?
+}
+
+/// `run` that also kills the group, reporting `cancelled`, once `cancelled` answers true; it is
+/// asked between reads, so an answer is seen within a read slice.
+pub fn run_cancellable(spec: Spec, cancelled: () -> bool) -> Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !spec.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, spec.cwd)
+    }
+    if spec.env is .Complete(vars) {
+        let entries: Vec<str> = []
+        for (k, v) in vars {
+            entries.push("$k=$v")
+        }
+        cmd.env = .Some(entries)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: if spec.stdin.is_some() { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    drive(move child, spec, cancelled)?
+}
+
+/// `spec` with a `#!` script handed to the interpreter its first line names, the script's path
+/// going before the caller's arguments: macOS can stall in dyld when the kernel opens a fresh
+/// script through its shebang, and exec of the interpreter's own path does not.
+pub fn via_interpreter(move spec: Spec) -> Spec needs { std.sys.Fs } {
+    let .Some(words) = shebang(spec.program) else { return spec }
+    let args: Vec<str> = []
+    for i in 1..words.len() {
+        args.push(words[i].clone())
+    }
+    args.push(spec.program.clone())
+    for a in spec.args {
+        args.push(a.clone())
+    }
+    spec.program = words[0].clone()
+    spec.args = args
+    spec
+}
+
+priv fn shebang(program: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let head = read_head(program) ?? return .None
+    if head.len() < 2 || head[0] != '#' || head[1] != '!' { return .None }
+    let end: u64 = 2
+    while end < head.len() && head[end] != '\n' {
+        end += 1
+    }
+    let line = std.text.from_utf8(head.view_of()[2..end].to_vec()) ?? return .None
+    let words: Vec<str> = []
+    for word in line.trim().split(" ") {
+        for part in word.split("\t") {
+            let p = part.trim()
+            if !p.is_empty() { words.push(p) }
+        }
+    }
+    if words.is_empty() { .None } else { .Some(words) }
+}
+
+priv fn read_head(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    } }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let into = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, MAX_SHEBANG, mut into) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    if n == 0 { return .None }
+    .Some(std.bytes.Bytes.into_vec(move into))
+}
+
+priv fn deadline_after(ms: u64) -> u64 {
+    let ns: u64 = if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
+    after_ns(ns)
+}
+
+priv fn after_ns(ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns }
+}
+
+priv fn remaining(deadline: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= deadline { 0 } else { deadline - now }
+}
+
+/// Keep what `overflow` allows of `chunk` under `cap`; true when some of it was not kept.
+priv fn absorb(mut into: std.bytes.Bytes, chunk: std.bytes.Bytes, cap: u64, overflow: Overflow) -> bool {
+    if overflow == .Tail {
+        into.push_bytes(chunk.view_of())
+        // Compacting only past twice the cap keeps the copy amortized per byte.
+        if into.len() >= 2 * cap { keep_tail(mut into, cap) }
+        return into.len() > cap
+    }
+    let room: u64 = if into.len() >= cap { 0 } else { cap - into.len() }
+    if chunk.len() <= room {
+        into.push_bytes(chunk.view_of())
+        return false
+    }
+    into.push_bytes(chunk.view_range(0, room))
+    true
+}
+
+priv fn keep_tail(mut into: std.bytes.Bytes, cap: u64) {
+    let len = into.len()
+    if len <= cap { return }
+    let kept = std.bytes.Bytes.with_capacity(cap)
+    kept.push_bytes(into.view_range(len - cap, len))
+    into = kept
+}
+
+priv enum Step {
+    Data
+    Eof
+    Idle
+    Failed(std.sys.IoError)
+}
+
+priv fn read_out(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, wait_ns: u64) -> Step {
+    let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, wait_ns)
+    classify(got)
+}
+
+priv fn read_err(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, wait_ns: u64) -> Step {
+    let got: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut chunk, wait_ns)
+    classify(got)
+}
+
+priv fn classify(got: Result<u64, std.sys.IoError>) -> Step {
+    match got {
+        .Ok(n) => if n == 0 { .Eof } else { .Data }
+        .Err(e) => if e.kind is .TimedOut | .WouldBlock { .Idle } else { .Failed(e.clone()) }
+    }
+}
+
+priv struct Capture {
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    out_open: bool = true
+    err_open: bool = true
+    truncated: bool = false
+}
+
+priv enum Read {
+    Quiet
+    Got
+    /// A stream passed its cap under `Overflow.Kill`.
+    Over
+    Failed(std.sys.IoError)
+}
+
+/// One read of each open stream, stdout waiting up to `wait_ns` and stderr only when stdout is
+/// closed.
+priv fn read_round(mut child: std.sys.IoChild, mut cap: Capture, spec: Spec, wait_ns: u64) -> Read {
+    let got = false
+    if cap.out_open {
+        let chunk = std.bytes.Bytes.new()
+        match read_out(mut child, mut chunk, wait_ns) {
+            .Data => {
+                got = true
+                if absorb(mut cap.out, chunk, spec.stdout_cap, spec.overflow) {
+                    cap.truncated = true
+                    if spec.overflow == .Kill { return .Over }
+                }
+            }
+            .Eof => cap.out_open = false
+            .Idle => ()
+            .Failed(e) => return .Failed(e)
+        }
+    }
+    if cap.err_open {
+        let chunk = std.bytes.Bytes.new()
+        match read_err(mut child, mut chunk, if cap.out_open { 0 } else { wait_ns }) {
+            .Data => {
+                got = true
+                if absorb(mut cap.err, chunk, spec.stderr_cap, spec.overflow) {
+                    cap.truncated = true
+                    if spec.overflow == .Kill { return .Over }
+                }
+            }
+            .Eof => cap.err_open = false
+            .Idle => ()
+            .Failed(e) => return .Failed(e)
+        }
+    }
+    if got { .Got } else { .Quiet }
+}
+
+priv fn finish(move cap: Capture, status: std.sys.Exit, spec: Spec) -> Output {
+    let Capture { out, err, truncated, .. } = move cap
+    if spec.overflow == .Tail {
+        keep_tail(mut out, spec.stdout_cap)
+        keep_tail(mut err, spec.stderr_cap)
+    }
+    Output {
+        status
+        stdout: std.bytes.Bytes.into_vec(move out)
+        stderr: std.bytes.Bytes.into_vec(move err)
+        truncated
+    }
+}
+
+priv fn killed(move child: std.sys.IoChild, move cap: Capture, spec: Spec, timed_out: bool, cancelled: bool) -> Output needs { std.sys.Process } {
+    stop(move child, KILL_GRACE_NS)
+    let out = finish(move cap, .Unknown, spec)
+    out.timed_out = timed_out
+    out.cancelled = cancelled
+    out
+}
+
+priv fn drive(move child: std.sys.IoChild, spec: Spec, cancelled: () -> bool) -> Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let deadline = deadline_after(spec.timeout_ms)
+    let cap = Capture { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    let input: Vec<u8> = spec.stdin.clone() ?? []
+    let written: u64 = 0
+    let writing = spec.stdin.is_some()
+    if writing && input.is_empty() {
+        child.close_stdin()
+        writing = false
+    }
+    while cap.out_open || cap.err_open {
+        if cancelled() {
+            return killed(move child, move cap, spec, false, true)
+        }
+        let left = remaining(deadline)
+        if left == 0 {
+            return killed(move child, move cap, spec, true, false)
+        }
+        if spec.until == .LeaderExits {
+            let exited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+            match exited {
+                .Ok(.Some(status)) => return leader_exited(move child, move cap, spec, status, deadline)
+                .Ok(.None) => ()
+                .Err(e) => {
+                    stop(move child, KILL_GRACE_NS)
+                    fail e.clone()
+                }
+            }
+        }
+        if writing {
+            let sent: Result<u64, std.sys.IoError> = try child.write_some(input.view_of()[written..])
+            match sent {
+                .Ok(n) => written += n
+                .Err(e) => if e.kind is .BrokenPipe {
+                    written = input.len()
+                } else if !(e.kind is .WouldBlock) {
+                    stop(move child, KILL_GRACE_NS)
+                    fail e.clone()
+                }
+            }
+            if written >= input.len() {
+                child.close_stdin()
+                writing = false
+            }
+        }
+        let slice: u64 = if writing { WRITE_SLICE_NS } else { READ_SLICE_NS }
+        match read_round(mut child, mut cap, spec, if slice < left { slice } else { left }) {
+            .Over => return killed(move child, move cap, spec, false, false)
+            .Failed(e) => {
+                stop(move child, KILL_GRACE_NS)
+                fail e.clone()
+            }
+            .Quiet | .Got => ()
+        }
+    }
+    let status = loop {
+        if cancelled() {
+            return killed(move child, move cap, spec, false, true)
+        }
+        let left = remaining(deadline)
+        if left == 0 {
+            return killed(move child, move cap, spec, true, false)
+        }
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(if READ_SLICE_NS < left { READ_SLICE_NS } else { left })
+        match waited {
+            .Ok(.Some(s)) => break s
+            .Ok(.None) => ()
+            .Err(e) => {
+                stop(move child, KILL_GRACE_NS)
+                fail e.clone()
+            }
+        }
+    }
+    if spec.until == .LeaderExits {
+        child.abort()
+        return finish(move cap, status, spec)
+    }
+    let closed = child.close_exit()?
+    finish(move cap, closed, spec)
+}
+
+/// The leader is reaped, so `abort` kills what it left in its group without waiting on anyone.
+priv fn leader_exited(move child: std.sys.IoChild, move cap: Capture, spec: Spec, status: std.sys.Exit, deadline: u64) -> Output needs { std.sys.Process } {
+    let until = std.num.min(deadline, after_ns(LEADER_DRAIN_NS))
+    while (cap.out_open || cap.err_open) && remaining(until) > 0 {
+        match read_round(mut child, mut cap, spec, 0) {
+            .Got => ()
+            _ => break
+        }
+    }
+    child.abort()
+    finish(move cap, status, spec)
+}
+
+/// Kill `child`'s group and reap it, waiting at most `grace_ns` for the leader to go.
+priv fn stop(move child: std.sys.IoChild, grace_ns: u64) needs { std.sys.Process } {
+    if exited_within(mut child, 0) {
+        child.abort()
+        return
+    }
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
+    if exited_within(mut child, grace_ns) {
+        child.abort()
+    } else {
+        abandon(move child)
+    }
+}
+
+priv fn exited_within(mut child: std.sys.IoChild, wait_ns: u64) -> bool {
+    let got: Result<Option<std.sys.Exit>, std.sys.IoError> = if wait_ns == 0 { try child.try_wait() } else { try child.wait_within(wait_ns) }
+    got is .Ok(.Some(_))
+}
+
+/// A leader that outlived `SIGKILL` sits in an uninterruptible kernel wait, and reaping it would
+/// block the caller for as long as the kernel holds it. Blood cannot hand it to a thread that
+/// outlives this call (a `Thread` must be joined), so its group is killed and it is disowned:
+/// pipes closed, never reaped, a zombie of the daemon if it ever leaves that wait.
+priv fn abandon(move child: std.sys.IoChild) needs { std.sys.Process } {
+    kill_group(child.pid())
+    match child.detach() {
+        .Ok(_) => ()
+        .Err(failed) => {
+            let std.sys.IoDetachError { child: kept, .. } = move failed
+            kept.abort()
+        }
+    }
+}
+
+// `Process.kill` refuses a group id, so the group goes through kill(1).
+priv fn kill_group(pgid: u32) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    for a in ["-s", "KILL", "--", "-$pgid"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, KILL_COMMAND_TIMEOUT_NS)
+    let _ = try std.sys.Process.run_status(cmd)
+}

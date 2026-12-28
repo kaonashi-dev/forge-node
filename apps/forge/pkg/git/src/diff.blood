@@ -1,0 +1,702 @@
+/// Per-file patches for the diff view, and the patchless summary beside a live terminal. The
+/// subprocess count stays flat in the number of changed files: `status` names them, `numstat`
+/// counts them, and one `diff --patch` writes every tracked patch, split afterwards on its own
+/// `diff --git ` markers. Only an untracked file costs a process, through `--no-index`.
+namespace git
+
+/// Context around each hunk; wider than git's three because this feeds a window, not a pager.
+pub const DIFF_CONTEXT_LINES: u32 = 12
+/// Past this a hunk is the whole file, and a wire number would be sizing git's output.
+pub const MAX_DIFF_CONTEXT_LINES: u32 = 200
+pub const MAX_DIFF_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_FILE_PATCH_BYTES: u64 = 256 * 1024
+pub const MAX_DIFF_FILES: u64 = 500
+/// Bounds a pathological path listing; the file cap is what normally stops the parse.
+const MAX_PATH_LIST_BYTES: u64 = 4 * 1024 * 1024
+/// The batch covers every changed path, not only those the budgets keep, so this bounds the
+/// peak rather than the answer.
+const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024
+pub const MAX_SUMMARY_COMMITS: u64 = 50
+/// A summary counts an untracked file's lines from a prefix this long.
+pub const MAX_UNTRACKED_SCAN_BYTES: u64 = 256 * 1024
+pub const MAX_MESSAGE_COMMITS: u64 = 50
+pub const MAX_MESSAGE_BODY_BYTES: u64 = 4 * 1024
+const MAX_MESSAGES_OUTPUT_BYTES: u64 = 256 * 1024
+const MAX_CHANGED_LINES_BYTES: u64 = 1024 * 1024
+
+priv struct Entry {
+    path: str
+    status: proto.DiffStatus
+    untracked: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct Stat {
+    additions: u32
+    deletions: u32
+    binary: bool
+}
+
+/// Everything not committed in `repo` against `base` (HEAD when none), staged, unstaged and
+/// untracked. A base widens it to everything since a commit, and the file list then comes from
+/// `diff --name-status`: `status` cannot see a path a commit changed and left clean. One file
+/// git refuses to describe gets an empty patch rather than failing the other forty.
+pub fn working_tree_diff(repo: str, base: Option<str>, context: u32) -> proto.WorkspaceDiff needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let width = std.num.min(context, MAX_DIFF_CONTEXT_LINES)
+    // A recorded base is itself a commit, so there is history to diff against.
+    let head = base.is_some() || has_head(repo)
+    let revs: Vec<str> = [base.clone() ?? "HEAD"]
+    let (entries, truncated) = listed_paths(repo, base)?
+    assemble(repo, move entries, truncated, revs, head, width)?
+}
+
+/// The committed diff from `base` to `head`, ignoring the working tree: what a pull request
+/// would show. Pass the merge base for GitHub's three-dot view.
+pub fn commit_range_diff(repo: str, base: str, head: str, context: u32) -> proto.WorkspaceDiff needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let width = std.num.min(context, MAX_DIFF_CONTEXT_LINES)
+    let revs: Vec<str> = [base.clone(), head.clone()]
+    let (entries, truncated) = named_paths(repo, revs)?
+    assemble(repo, move entries, truncated, revs, true, width)?
+}
+
+/// Write `paths` as they are in the working tree, over the checkout's index, into a tree object
+/// without touching that index; a path left out keeps its indexed version. `scratch` holds the
+/// throwaway index and is removed before returning. The tree is unreachable, so a `git gc` may
+/// prune it after `gc.pruneExpire`.
+pub fn snapshot_tree(repo: str, paths: [str], scratch: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    match git_path(repo, "index") {
+        .Some(index) => match (try std.sys.Fs.copy_file(index, scratch)) {
+            .Ok(_) => ()
+            .Err(e) => fail Error.Io(e.clone())
+        }
+        .None => {
+            let _ = try std.sys.Fs.remove(scratch)
+        }
+    }
+    let written: Result<str, Error> = try write_snapshot(repo, paths, scratch)
+    let _ = try std.sys.Fs.remove(scratch)
+    match written {
+        .Ok(tree) => tree.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+priv fn literal(paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        out.push(":(literal)$p")
+    }
+    out
+}
+
+/// `add -A` refuses a pathspec that matches nothing, and a path in neither the working tree nor
+/// the index is already absent from the tree.
+priv fn write_snapshot(repo: str, paths: [str], index: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let present: Vec<str> = []
+    let gone: Vec<str> = []
+    for p in paths {
+        let there = match (try std.sys.Fs.stat(std.path.join(repo, p))) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if there { present.push(p.clone()) } else { gone.push(p.clone()) }
+    }
+    if !gone.is_empty() {
+        let args: Vec<str> = ["ls-files", "-z", "--cached", "--"]
+        for s in literal(gone) {
+            args.push(s.clone())
+        }
+        let ran = run_git_with_index(repo, index, args)?
+        let out = ran.ok(args)?
+        let indexed = out.stdout.split("\u{0}")
+        for g in gone {
+            if indexed.contains(g) { present.push(g.clone()) }
+        }
+    }
+    if !present.is_empty() {
+        let args: Vec<str> = ["add", "-A", "--"]
+        for s in literal(present) {
+            args.push(s.clone())
+        }
+        let ran = run_git_with_index(repo, index, args)?
+        let _ = ran.ok(args)?
+    }
+    let args = ["write-tree"]
+    let ran = run_git_with_index(repo, index, args)?
+    ran.ok(args)?.stdout_trimmed()
+}
+
+priv enum Fetched {
+    Text(str)
+    /// The patch's place in the batch text, so a patch over budget is never copied.
+    Chunks(Vec<(u64, u64)>)
+    OverBudget
+}
+
+priv fn assemble(repo: str, move entries: Vec<Entry>, cut: bool, revs: [str], head: bool, context: u32) -> proto.WorkspaceDiff needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let branch = current_branch(repo) ?? .None
+    let truncated = cut
+    if entries.len() > MAX_DIFF_FILES {
+        truncated = true
+        entries.truncate(MAX_DIFF_FILES)
+    }
+    let stats: Map<str, Stat> = if head { numstat(repo, revs)? } else { Map.new() }
+    let batch = if head { batch_patches(repo, revs, context, entries, stats) } else { Batch {} }
+    let total: u64 = 0
+    let files: Vec<proto.DiffFile> = []
+    for entry in entries {
+        let fetched: Fetched = if entry.untracked || !head {
+            untracked_patch(repo, entry.path, context)
+        } else if batch.chunks.get_view(entry.path) is .Some(ranges) {
+            .Chunks(ranges.to_owned())
+        } else if batch.over_budget.contains(entry.path) || total >= MAX_DIFF_BYTES {
+            .OverBudget
+        } else {
+            // git listed the path but the batch did not describe it: ask for that one file
+            // rather than showing an empty diff.
+            tracked_patch(repo, revs, entry.path, context)
+        }
+        let stat: Option<Stat> = stats.lookup(entry.path)
+        let kept: Option<str> = .None
+        let binary = false
+        let additions: u32 = 0
+        let deletions: u32 = 0
+        let size: Option<u64> = match fetched {
+            .Text(t) => .Some(t.len())
+            .Chunks(ranges) => .Some(chunks_len(ranges))
+            .OverBudget => .None
+        }
+        if size is .Some(len) {
+            let over = len > MAX_FILE_PATCH_BYTES || total + len > MAX_DIFF_BYTES
+            let needs_text = !over || stat.is_none()
+            let text: str = if !needs_text { "" } else {
+                match fetched {
+                    .Text(t) => t.clone()
+                    .Chunks(ranges) => batch_slice(batch, ranges)
+                    .OverBudget => ""
+                }
+            }
+            // `numstat` is the authority where it saw the file; an untracked one it never saw
+            // is judged by what git wrote in the patch.
+            if stat is .Some(s) {
+                binary = s.binary
+                additions = s.additions
+                deletions = s.deletions
+            } else {
+                binary = is_binary_patch(text)
+                let (a, d) = count_changed_lines(text)
+                additions = a
+                deletions = d
+            }
+            if !over { kept = .Some(text) }
+        } else if stat is .Some(s) {
+            binary = s.binary
+            additions = s.additions
+            deletions = s.deletions
+        } else if entry.untracked || !head {
+            let (lines, _) = untracked_lines(repo, entry.path)
+            additions = lines
+        }
+        let dropped = kept.is_none()
+        if kept is .Some(p) { total += p.len() } else { truncated = true }
+        files.push(proto.DiffFile {
+            path: entry.path.clone()
+            status: entry.status
+            additions
+            deletions
+            patch: kept ?? ""
+            binary
+            truncated: dropped
+        })
+    }
+    proto.WorkspaceDiff { workspace_id: proto.Id.none(), branch, files, truncated }
+}
+
+priv fn chunks_len(ranges: Vec<(u64, u64)>) -> u64 {
+    let n: u64 = 0
+    for (a, b) in ranges {
+        n += b - a
+    }
+    n
+}
+
+priv fn has_head(repo: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(repo, ["rev-parse", "--verify", "HEAD"]) ?? return false
+    out.success()
+}
+
+/// Every changed path, untracked ones included, in git's order. `-z` keeps a path with a
+/// space, a quote or a newline intact; `--no-renames` keeps one record per path.
+priv fn listed_paths(repo: str, base: Option<str>) -> (Vec<Entry>, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (entries, truncated): (Vec<Entry>, bool) = match base {
+        .Some(b) => named_paths(repo, [b.clone()])?
+        .None => ([], false)
+    }
+    let seen: Set<str> = Set.new()
+    for e in entries {
+        seen.insert(e.path.clone())
+    }
+    let (status, cut) = status_paths(repo)?
+    if cut { truncated = true }
+    for e in status {
+        // With a base, `status` is only here for the untracked files `diff` cannot see.
+        if base.is_some() && !e.untracked { continue }
+        if !seen.insert(e.path.clone()) { continue }
+        if entries.len() > MAX_DIFF_FILES {
+            truncated = true
+            break
+        }
+        entries.push(Entry { path: e.path.clone(), status: e.status, untracked: e.untracked })
+    }
+    (entries, truncated)
+}
+
+/// Everything that differs between `revs`: one rev against the working tree, two commits.
+priv fn named_paths(repo: str, revs: [str]) -> (Vec<Entry>, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = diff_args(["--no-ext-diff", "--no-renames", "--name-status", "-z"], revs, ".")
+    let (out, cut) = run_git_prefix(repo, args, MAX_PATH_LIST_BYTES)?
+    // An unreachable base is the caller's to report: it falls back and says which base it used.
+    if !cut && !out.success() { return ([], false) }
+    let fields = nul_records(out.stdout, cut)
+    let entries: Vec<Entry> = []
+    let truncated = cut
+    // The status letter and the path are two separate NUL fields.
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let code = fields[i].clone()
+        let path = fields[i + 1].clone()
+        i += 2
+        if code.is_empty() || path.is_empty() { continue }
+        if entries.len() > MAX_DIFF_FILES {
+            truncated = true
+            break
+        }
+        entries.push(Entry { path, status: classify_name_status(code) })
+    }
+    (entries, truncated)
+}
+
+priv fn classify_name_status(code: str) -> proto.DiffStatus {
+    if code.starts_with("A") { return .Added }
+    if code.starts_with("D") { return .Deleted }
+    if code.starts_with("U") { return .Conflicted }
+    .Modified
+}
+
+priv fn status_paths(repo: str) -> (Vec<Entry>, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["status", "--porcelain=v1", "--untracked-files=all", "--no-renames", "-z", "--", "."]
+    let (ran, cut) = run_git_prefix(repo, args, MAX_PATH_LIST_BYTES)?
+    let out = if cut { ran } else { ran.ok(args)? }
+    let entries: Vec<Entry> = []
+    let truncated = cut
+    for record in nul_records(out.stdout, cut) {
+        // `XY <path>`: two status columns, a space, then the path.
+        if record.len() < 4 { continue }
+        if entries.len() > MAX_DIFF_FILES {
+            truncated = true
+            break
+        }
+        let code = record[..3].clone()
+        let path = record[3..].clone()
+        if path.is_empty() { continue }
+        entries.push(Entry { path, status: classify(code), untracked: code.starts_with("??") })
+    }
+    (entries, truncated)
+}
+
+/// A porcelain `XY` pair in the viewer's terms. The working tree is what is on screen, so its
+/// column decides: `AD` is gone, not added. Unmerged first, because `DU`, `UD` and `AA` read
+/// as an ordinary delete or add on one column.
+priv fn classify(code: str) -> proto.DiffStatus {
+    let index: u8 = if code.len() > 0 { code.byte(0) } else { ' ' }
+    let tree: u8 = if code.len() > 1 { code.byte(1) } else { ' ' }
+    if index == 'U' || tree == 'U' || (index == 'A' && tree == 'A') || (index == 'D' && tree == 'D') {
+        return .Conflicted
+    }
+    if tree == 'D' || (tree == ' ' && index == 'D') { return .Deleted }
+    if index == 'A' || index == '?' || tree == '?' { return .Added }
+    .Modified
+}
+
+/// `path -> counts` for everything tracked; `-` for a count is git saying binary.
+priv fn numstat(repo: str, revs: [str]) -> Map<str, Stat> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = diff_args(["--no-ext-diff", "--no-renames", "--numstat", "-z"], revs, ".")
+    let (out, cut) = run_git_prefix(repo, args, MAX_PATH_LIST_BYTES)?
+    let stats: Map<str, Stat> = Map.new()
+    if !cut && !out.success() { return stats }
+    for record in nul_records(out.stdout, cut) {
+        if stats.len() > MAX_DIFF_FILES { break }
+        let fields = std.text.splitn(record, "\t", 3)
+        if fields.len() < 3 || fields[2].is_empty() { continue }
+        let binary = fields[0] == "-" || fields[1] == "-"
+        stats.insert(fields[2].clone(), Stat {
+            additions: parse_u32(fields[0]) ?? 0
+            deletions: parse_u32(fields[1]) ?? 0
+            binary
+        })
+    }
+    stats
+}
+
+/// Every tracked patch git wrote in one subprocess: the text once, and where each path's
+/// chunks sit in it.
+priv struct Batch {
+    text: str = ""
+    chunks: Map<str, Vec<(u64, u64)>> = Map.new()
+    /// Paths `numstat` already proves over the per-file budget.
+    over_budget: Set<str> = Set.new()
+}
+
+priv fn batch_slice(b: Batch, ranges: Vec<(u64, u64)>) -> str {
+    let out = ""
+    for (from, to) in ranges {
+        out.push(b.text[from..to])
+    }
+    out
+}
+
+priv enum BatchRun {
+    Got(Batch)
+    TooBig
+    Failed
+}
+
+/// Best effort: a failed batch leaves one bounded command per file. One past
+/// `MAX_BATCH_BYTES` is retried once over the listed paths, minus those whose `numstat`
+/// proves them over the per-file budget: a changed line is at least its sign and its newline.
+priv fn batch_patches(repo: str, revs: [str], context: u32, entries: Vec<Entry>, stats: Map<str, Stat>) -> Batch needs { std.sys.Process, std.sys.Env } {
+    let flags: Vec<str> = ["--patch", "--no-ext-diff", "--no-renames", "--unified=$context"]
+    match run_batch(repo, diff_args(flags, revs, ".")) {
+        .Got(b) => return b
+        .TooBig => ()
+        .Failed => return Batch {}
+    }
+    let over: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for e in entries {
+        if e.untracked { continue }
+        let lines: u64 = if stats.lookup(e.path) is .Some(s) { s.additions.to_u64() + s.deletions.to_u64() } else { 0 }
+        if lines * 2 > MAX_FILE_PATCH_BYTES {
+            over.insert(e.path.clone())
+        } else {
+            paths.push(e.path.clone())
+        }
+    }
+    let batch = Batch {}
+    if !paths.is_empty() {
+        // Named paths are paths, not patterns: a `*` in a name must not widen the batch.
+        let args: Vec<str> = ["--literal-pathspecs", "diff"]
+        for f in flags {
+            args.push(f.clone())
+        }
+        for r in revs {
+            args.push(r.clone())
+        }
+        args.push("--")
+        for p in paths {
+            args.push(p.clone())
+        }
+        if run_batch(repo, args) is .Got(b) { batch = b }
+    }
+    batch.over_budget = over
+    batch
+}
+
+priv fn run_batch(repo: str, args: [str]) -> BatchRun needs { std.sys.Process, std.sys.Env } {
+    match (try run_git_bounded(repo, args, MAX_BATCH_BYTES)) {
+        .Ok(out) => if out.success() { .Got(split_patch(out.stdout)) } else { .Failed }
+        .Err(.OutputLimit { .. }) => .TooBig
+        .Err(_) => .Failed
+    }
+}
+
+priv fn diff_args(flags: [str], revs: [str], path: str) -> Vec<str> {
+    let args: Vec<str> = ["diff"]
+    for f in flags {
+        args.push(f.clone())
+    }
+    for r in revs {
+        args.push(r.clone())
+    }
+    args.push("--")
+    args.push(path.clone())
+    args
+}
+
+/// `(offset, line)` for every line of `text`, the newline excluded.
+priv fn line_starts(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        out.push((at, end))
+        at = end + 1
+    }
+    out
+}
+
+/// Split a multi-file patch on its `diff --git ` markers.
+priv fn split_patch(move text: str) -> Batch {
+    let starts: Vec<u64> = []
+    for (from, to) in line_starts(text) {
+        if text[from..to].starts_with("diff --git ") { starts.push(from) }
+    }
+    let chunks: Map<str, Vec<(u64, u64)>> = Map.new()
+    for i in 0..starts.len() {
+        let from = starts[i]
+        let to = if i + 1 < starts.len() { starts[i + 1] } else { text.len() }
+        let path = path_from_chunk(text[from..to]) ?? continue
+        chunks.push_entry(path, (from, to))
+    }
+    Batch { text, chunks }
+}
+
+/// The path one chunk describes: `+++ b/<path>` first (the side that exists, never
+/// abbreviated), `--- a/<path>` for a deletion, and the `diff --git` header last, because for
+/// a path with a space it is ambiguous.
+priv fn path_from_chunk(chunk: str) -> Option<str> {
+    let fallback: Option<str> = .None
+    for (from, to) in line_starts(chunk) {
+        let line = chunk[from..to].clone()
+        if after(line, "+++ ") is .Some(rest) {
+            if rest != "/dev/null" { return .Some(strip_side(rest)) }
+        } else if after(line, "--- ") is .Some(rest) {
+            if rest != "/dev/null" { fallback = .Some(strip_side(rest)) }
+        } else if line.starts_with("@@") {
+            break
+        }
+    }
+    if fallback.is_some() { return fallback }
+    let first = chunk.lines().get_cloned(0) ?? return .None
+    let header = after(first, "diff --git ") ?? return .None
+    let sep = header.find(" b/") ?? return .None
+    .Some(strip_side(header[sep + 1..].clone()))
+}
+
+priv fn strip_side(path: str) -> str {
+    after(path, "a/") ?? after(path, "b/") ?? path.clone()
+}
+
+priv fn tracked_patch(repo: str, revs: [str], path: str, context: u32) -> Fetched needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = ["--literal-pathspecs"]
+    for a in diff_args(["--patch", "--no-ext-diff", "--no-renames", "--unified=$context"], revs, path) {
+        args.push(a.clone())
+    }
+    match (try run_git_bounded(repo, args, MAX_FILE_PATCH_BYTES)) {
+        .Ok(out) => if out.success() { .Text(out.stdout.clone()) } else { .Text("") }
+        .Err(.OutputLimit { .. }) => .OverBudget
+        .Err(_) => .Text("")
+    }
+}
+
+/// An untracked file against `/dev/null`. `--no-index` exits 1 when the inputs differ, which
+/// for a new file is always, so only a status above 1 is a failure.
+priv fn untracked_patch(repo: str, path: str, context: u32) -> Fetched needs { std.sys.Process, std.sys.Env } {
+    let args = ["diff", "--no-index", "--patch", "--no-ext-diff", "--no-renames", "--unified=$context", "--", "/dev/null", path.clone()]
+    match (try run_git_bounded(repo, args, MAX_FILE_PATCH_BYTES)) {
+        .Ok(out) => if out.status == 0 || out.status == 1 { .Text(out.stdout.clone()) } else { .Text("") }
+        .Err(.OutputLimit { .. }) => .OverBudget
+        .Err(_) => .Text("")
+    }
+}
+
+priv fn is_binary_patch(patch: str) -> bool {
+    for line in patch.lines() {
+        if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") { return true }
+    }
+    false
+}
+
+/// Added and removed lines read off a patch, for the files `numstat` never covers.
+priv fn count_changed_lines(patch: str) -> (u32, u32) {
+    let added: u32 = 0
+    let removed: u32 = 0
+    let in_hunk = false
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            in_hunk = true
+            continue
+        }
+        if !in_hunk { continue }
+        if line.starts_with("+") { added += 1 } else if line.starts_with("-") { removed += 1 }
+    }
+    (added, removed)
+}
+
+/// Everything that changed since `base`, without patches, in four subprocesses whatever the
+/// number of changed files: a panel beside a live terminal refreshes this on its own.
+/// Untracked additions are counted from a capped read rather than a process per file.
+pub fn change_summary(repo: str, base: Option<str>) -> proto.ChangeSummary needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let branch = current_branch(repo) ?? .None
+    let head = base.is_some() || has_head(repo)
+    let (entries, cut) = listed_paths(repo, base)?
+    let truncated = cut || entries.len() > MAX_DIFF_FILES
+    entries.truncate(MAX_DIFF_FILES)
+    let revs: Vec<str> = [base.clone() ?? "HEAD"]
+    let stats: Map<str, Stat> = if head { numstat(repo, revs)? } else { Map.new() }
+    let files: Vec<proto.ChangeSummaryFile> = []
+    for e in entries {
+        let (additions, deletions, binary): (u32, u32, bool) = if stats.lookup(e.path) is .Some(s) {
+            (s.additions, s.deletions, s.binary)
+        } else if e.untracked {
+            let (lines, capped) = untracked_lines(repo, e.path)
+            if capped { truncated = true }
+            (lines, 0, false)
+        } else {
+            (0, 0, false)
+        }
+        files.push(proto.ChangeSummaryFile { path: e.path.clone(), status: e.status, additions, deletions, binary })
+    }
+    let (commits, commit_count): (Vec<proto.CommitLine>, u32) = match base {
+        .Some(b) => if head { commits_since(repo, b) } else { ([], 0) }
+        .None => ([], 0)
+    }
+    if commits.len() < commit_count.to_u64() { truncated = true }
+    proto.ChangeSummary { branch, files, commits, commit_count, truncated }
+}
+
+/// `(lines, capped)` for an untracked file, read no further than the cap: the size is checked
+/// before the read, and the read itself is bounded.
+priv fn untracked_lines(repo: str, path: str) -> (u32, bool) needs { std.sys.Fs } {
+    let full = std.path.join(repo, path)
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) ?? return (0, false)
+    if !(st.kind is .File) { return (0, false) }
+    let capped = st.len > MAX_UNTRACKED_SCAN_BYTES
+    let fd = std.sys.Fs.open(full, .ReadNonBlock) ?? return (0, false)
+    let buffer = std.bytes.Bytes.with_capacity(std.num.min(st.len, MAX_UNTRACKED_SCAN_BYTES))
+    let got = try std.sys.Fs.read_at(fd, 0, MAX_UNTRACKED_SCAN_BYTES, mut buffer)
+    let _ = try std.sys.Fs.close(move fd)
+    if got.is_err() { return (0, capped) }
+    let newlines: u32 = 0
+    for b in buffer.view_of() {
+        if b == '\n' { newlines += 1 }
+    }
+    // A last line with no trailing newline is still a line.
+    let n = buffer.len()
+    let trailing: u32 = if n > 0 && buffer.view_of()[n - 1] != '\n' { 1 } else { 0 }
+    (newlines + trailing, capped)
+}
+
+/// `commits_between` `base` and HEAD.
+pub fn commits_since(repo: str, base: str) -> (Vec<proto.CommitLine>, u32) needs { std.sys.Process, std.sys.Env } {
+    commits_between(repo, base, "HEAD")
+}
+
+/// The newest commits in `base..head`, capped at `MAX_SUMMARY_COMMITS`, and how many there are
+/// up to one past the cap, so a caller can say "and more" without holding them.
+pub fn commits_between(repo: str, base: str, head: str) -> (Vec<proto.CommitLine>, u32) needs { std.sys.Process, std.sys.Env } {
+    let args = ["log", "--no-color", "--format=%h%x00%s", "-z", "-n${MAX_SUMMARY_COMMITS + 1}", "$base..$head"]
+    let out = run_git(repo, args) ?? return ([], 0)
+    if !out.success() { return ([], 0) }
+    // `-z` ends each record and `%x00` splits its two fields, so fields alternate.
+    let fields: Vec<str> = []
+    for record in out.stdout.split("\u{0}") {
+        if !record.is_empty() { fields.push(record.clone()) }
+    }
+    let commits: Vec<proto.CommitLine> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        commits.push(proto.CommitLine { short_id: fields[i].clone(), subject: trim_start_newlines(fields[i + 1]) })
+        i += 2
+    }
+    let count: u32 = commits.len().to_u32()
+    commits.truncate(MAX_SUMMARY_COMMITS)
+    (commits, count)
+}
+
+priv fn trim_start_newlines(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) == '\n' { at += 1 }
+    s[at..].clone()
+}
+
+/// One non-merge commit's message, its body cut to `MAX_MESSAGE_BODY_BYTES`.
+@derive(Eq, Show)
+pub struct CommitMessage {
+    pub short_id: str
+    pub subject: str
+    pub body: str
+    pub body_truncated: bool
+}
+
+@derive(Eq, Show)
+pub struct CommitMessages {
+    /// Oldest first.
+    pub commits: Vec<CommitMessage> = []
+    /// Older commits in the range were not read: past the count or the output budget.
+    pub more: bool = false
+}
+
+/// The messages of the non-merge commits in `base..head`, the newest `MAX_MESSAGE_COMMITS` at
+/// most, oldest first.
+pub fn commit_messages(repo: str, base: str, head: str) -> CommitMessages needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["log", "--no-color", "--no-merges", "-z", "--format=%h%x00%s%x00%b", "-n${MAX_MESSAGE_COMMITS + 1}", "$base..$head", "--"]
+    let (ran, cut) = run_git_prefix(repo, args, MAX_MESSAGES_OUTPUT_BYTES)?
+    let out = if cut { ran } else { ran.ok(args)? }
+    // Whatever follows the last NUL is a field the prefix cut. A cut body keeps its record:
+    // otherwise one huge newest body would hide every message.
+    let fields = out.stdout.split("\u{0}")
+    let partial: str = if fields.is_empty() { "" } else { fields.pop() ?? "" }
+    let cut_body = cut && fields.len() % 3 == 2
+    if cut_body { fields.push(partial) }
+    let commits: Vec<CommitMessage> = []
+    let i: u64 = 0
+    while i + 2 < fields.len() {
+        let body = fields[i + 2].trim_end()
+        let kept = clip_utf8(body, MAX_MESSAGE_BODY_BYTES)
+        let short = kept.len() < body.len()
+        commits.push(CommitMessage { short_id: fields[i].clone(), subject: fields[i + 1].clone(), body: kept, body_truncated: short })
+        i += 3
+    }
+    if cut_body && !commits.is_empty() {
+        let last = commits.len() - 1
+        commits[last].body_truncated = true
+    }
+    let more = cut || commits.len() > MAX_MESSAGE_COMMITS
+    commits.truncate(MAX_MESSAGE_COMMITS)
+    commits.reverse()
+    CommitMessages { commits, more }
+}
+
+/// How many commits `base..HEAD` holds, in one subprocess.
+pub fn commit_count(repo: str, base: str) -> u32 needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(repo, ["rev-list", "--count", "$base..HEAD"]) ?? return 0
+    if !out.success() { return 0 }
+    parse_u32(out.stdout_trimmed()) ?? 0
+}
+
+/// New-side `(first, last)` lines of each path that changed from `from` to `to`; a pure
+/// deletion marks the line it sits after. Output over 1 MiB is refused, not guessed.
+pub fn changed_lines(repo: str, from: str, to: str, paths: [str]) -> Map<str, Vec<(u32, u32)>> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args: Vec<str> = ["diff", "-U0", "--no-color", "--no-ext-diff", from.clone(), to.clone(), "--"]
+    for p in paths {
+        args.push(p.clone())
+    }
+    let ran = run_git_bounded(repo, args, MAX_CHANGED_LINES_BYTES)?
+    let out = ran.ok(args)?
+    let changed: Map<str, Vec<(u32, u32)>> = Map.new()
+    let current: Option<str> = .None
+    for line in out.stdout.lines() {
+        if after(line, "+++ b/") is .Some(path) {
+            current = .Some(path)
+        } else if line.starts_with("+++ ") {
+            current = .None
+        } else if current is .Some(path) && line.starts_with("@@ -") {
+            let new: str = ""
+            for part in std.text.split_whitespace(line[4..]) {
+                if part.starts_with("+") && new.is_empty() { new = part[1..].clone() }
+            }
+            if new.is_empty() { continue }
+            let parts = std.text.splitn(new, ",", 2)
+            let start = parse_u32(parts[0]) ?? continue
+            let count: Option<u32> = if parts.len() > 1 { parse_u32(parts[1]) } else { .Some(1) }
+            let range: (u32, u32) = match count {
+                .Some(0) => (std.num.max(start, 1), start + 1)
+                .Some(n) => (start, start + n - 1)
+                .None => continue
+            }
+            changed.push_entry(path.clone(), range)
+        }
+    }
+    changed
+}

@@ -1,0 +1,366 @@
+namespace files
+
+priv fn fx_none() -> proto.FileEntry { proto.FileEntry { path: "", kind: .File, ignored: false, symlink: .Some(.Unavailable) } }
+
+test "a directory root lists real, empty, hidden and ignored children" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git(root, ["init", "-q"])?
+        fx_write(root, ".gitignore", ".agents/\nbuild/\n*.secret\n")?
+        for p in [".agents", "empty", "build", "build/.agents", "node_modules", ".venv"] { fx_mkdir(root, p)? }
+        for name in ["space name.secret", "quote\".secret", "line\n.secret", "é.secret", "back\\slash.secret"] { fx_write(root, name, "")? }
+        let listing = list_directory(root, "")?
+        assert listing.path == ""
+        assert !listing.truncated
+        let paths = fx_paths(listing.entries)
+        assert !paths.contains(".git") && !paths.contains("node_modules") && !paths.contains(".venv")
+        for name in [".agents", "empty", "build"] {
+            let entry = fx_entry(listing.entries, name) ?? fx_none()
+            assert entry.kind == .Directory
+            assert entry.ignored == (name != "empty")
+        }
+        let secrets: u64 = 0
+        for e in listing.entries {
+            if e.path.ends_with(".secret") {
+                secrets += 1
+                assert e.ignored
+            }
+        }
+        assert secrets == 5
+        assert list_directory(root, ".agents")?.entries.is_empty()
+        let nested = list_directory(root, "build/./")?
+        assert nested.path == "build"
+        assert nested.entries[0].path == "build/.agents"
+        assert nested.entries[0].ignored
+        assert (try list_directory(root, "/")).is_err()
+        assert (try list_directory(root, "../")).is_err()
+        assert (try list_directory(root, ".gitignore")).is_err()
+        assert (try list_directory(root, "missing")).is_err()
+        assert (try delete_path(root, "")).is_err()
+        assert (try rename_path(root, "", "oops")).is_err()
+        assert (try rename_path(root, ".", "oops")).is_err()
+    }
+}
+
+test "directory links report their targets and keep their aliases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        fx_git(root, ["init", "-q"])?
+        fx_write(root, "real/file", "text")?
+        fx_link("real", root, "alias")?
+        fx_link("real/file", root, "file-link")?
+        fx_link("missing", root, "broken")?
+        fx_link(away.path(), root, "external")?
+        fx_link("loop", root, "loop")?
+        let listing = list_directory(root, "")?
+        let expected: Vec<(str, proto.SymlinkTarget, proto.FileKind)> = [
+            ("alias", .Directory, .Directory)
+            ("file-link", .File, .File)
+            ("broken", .Broken, .File)
+            ("external", .External, .File)
+            ("loop", .Unavailable, .File)
+        ]
+        for row in expected {
+            let entry = fx_entry(listing.entries, row.0) ?? fx_none()
+            assert entry.symlink == .Some(row.1)
+            assert entry.kind == row.2
+        }
+        let alias = list_directory(root, "alias")?
+        assert alias.path == "alias"
+        assert alias.entries[0].path == "alias/file"
+        assert (try list_directory(root, "external")) is .Err(.EscapesWorkspace(_))
+        assert (try read_file(root, "external/file")) is .Err(.EscapesWorkspace(_))
+    }
+}
+
+test "directory budgets mark a listing partial before accumulating paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for i in 0..MAX_DIRECTORY_ENTRIES + 1 { fx_touch(root, "f$i")? }
+        let listing = list_directory(root, "")?
+        assert listing.truncated
+        assert listing.entries.len() == MAX_DIRECTORY_ENTRIES
+        let wide = std.r#test.TempDir.with_prefix("wide")?
+        defer std.r#test.TempDir.close_quiet(move wide)
+        let filler = "x".repeat(240)
+        for i in 0u64..1000 { fx_touch(wide.path(), "${1000 + i}$filler")? }
+        let big = list_directory(wide.path(), "")?
+        assert big.truncated
+        assert big.entries.len() < 1000
+        let spent: u64 = 128
+        for e in big.entries { spent += e.path.len() * 6 + 128 }
+        assert spent <= MAX_DIRECTORY_BYTES
+        assert (try list_directory(wide.path(), "x".repeat(MAX_DIRECTORY_PATH_BYTES + 1))) is .Err(.TooLarge { .. })
+    }
+}
+
+test "a directory that cannot be read is an error, not an empty listing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_mkdir(root, "private")?
+        let private = std.os.DirFd.open_dir(path_join(root, "private"))?
+        let locked = try std.os.fchmod(private.raw_fd(), 0)
+        let denied = (try std.sys.Fs.list(path_join(root, "private"))).is_err()
+        let result = try list_directory(root, "private")
+        let unlocked = try std.os.fchmod(private.raw_fd(), 0o700)
+        private.close()?
+        locked?
+        unlocked?
+        // A privileged runner can bypass mode bits.
+        if denied { assert result is .Err(.Io(std.sys.IoError { kind: .Denied, .. })) }
+    }
+}
+
+test "a listing honors configured excludes and keeps a parent that emptied" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("excludes")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        let excludes = path_join(away.path(), "excludes")
+        std.sys.Fs.write(excludes, std.bytes.of_str(".agents/\n"))?
+        fx_git(root, ["init", "-q"])?
+        fx_git(root, ["config", "core.excludesFile", excludes])?
+        fx_write(root, ".agents/last", "")?
+        std.sys.Fs.rename(path_join(root, ".agents/last"), path_join(root, "moved"))?
+        let listing = list_directory(root, "")?
+        let entry = fx_entry(listing.entries, ".agents") ?? fx_none()
+        assert entry.kind == .Directory
+        assert entry.ignored
+        assert list_directory(root, ".agents")?.entries.is_empty()
+    }
+}
+
+test "a name that is not UTF-8 marks the listing partial" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let name = std.bytes.Bytes.new()
+        name.push_str(root)
+        name.push_str("/bad-")
+        name.push_byte(255)
+        // macOS file systems may refuse a name that is not UTF-8.
+        let made = try std.os.open_bytes(name.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o644)
+        if move made is .Ok(fd) {
+            std.os.close(move fd)?
+            let listing = list_directory(root, "")?
+            assert listing.truncated
+            assert listing.entries.is_empty()
+        }
+    }
+}
+
+test "a cut prefix drops the partial record" {
+    assert complete_records("a\0b\0", false) == "a\0b\0"
+    assert complete_records("a\0b", true) == "a\0"
+    assert complete_records("a", true) == ""
+}
+
+test "git quoting matches core.quotePath" {
+    assert git_quoted_path("./plain name.txt") == "./plain name.txt"
+    assert git_quoted_path("./quote\".secret") == "\"./quote\\\".secret\""
+    assert git_quoted_path("./é") == "\"./\\303\\251\""
+    assert git_quoted_path("./line\n") == "\"./line\\n\""
+}
+
+test "the index lists tracked and untracked files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "a.rs", "fn main() {}")?
+        fx_write(root, "src/lib.rs", "")?
+        fx_git(root, ["add", "a.rs"])?
+        let tree = list_files(root)?
+        let paths = fx_paths(tree.entries)
+        assert paths.contains("a.rs")
+        assert paths.contains("src/lib.rs")
+        for e in tree.entries { assert e.kind == .File }
+    }
+}
+
+test "the index drops paths deleted from the worktree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "plan.md", "notes")?
+        fx_write(root, "docs/orca/worktrees.md", "notes")?
+        fx_write(root, "keep.rs", "fn main() {}")?
+        fx_git(root, ["add", "-A"])?
+        // Deleted on disk, still in the index: what `delete_path`, `rm` and an agent leave behind.
+        delete_path(root, "plan.md")?
+        delete_path(root, "docs")?
+        assert fx_paths(list_files(root)?.entries) == ["keep.rs"]
+    }
+}
+
+test "an ignored file is listed after the work and flagged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "secret.txt\ndist/\n")?
+        fx_write(root, "secret.txt", "nope")?
+        fx_write(root, "dist/app.js", "built")?
+        fx_write(root, "ok.txt", "yes")?
+        let tree = list_files(root)?
+        let flagged: Vec<(str, bool)> = [(e.path.clone(), e.ignored) for e in tree.entries]
+        assert flagged == [(".gitignore", false), ("ok.txt", false), ("dist", true), ("secret.txt", true)]
+        assert (fx_entry(tree.entries, "dist") ?? fx_none()).kind == .Directory
+        assert (fx_entry(tree.entries, "ok.txt") ?? fx_none()).symlink == .None
+    }
+}
+
+test "an ignored directory costs one row however much is under it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "dist/\n")?
+        for name in ["a.js", "b.js", "c.js"] { fx_write(root, "dist/assets/deep/$name", "")? }
+        fx_write(root, "app.js", "source")?
+        let tree = list_files(root)?
+        let dist: Vec<proto.FileEntry> = []
+        for e in tree.entries {
+            if e.path.starts_with("dist") { dist.push(e.clone()) }
+        }
+        assert dist.len() == 1
+        assert dist[0].path == "dist"
+        assert dist[0].kind == .Directory
+        assert dist[0].ignored
+        assert !tree.truncated
+    }
+}
+
+test "dependency directories are not listed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "node_modules/\nvendor/\n")?
+        fx_write(root, "node_modules/left-pad/index.js", "")?
+        fx_write(root, "vendor/pkg/lib.go", "")?
+        fx_write(root, "app.js", "source")?
+        let tree = list_files(root)?
+        assert fx_paths(tree.entries) == [".gitignore", "app.js"]
+    }
+}
+
+test "list_directory peels one ignored folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "plan/\n")?
+        fx_write(root, "plan/notes.md", "x")?
+        fx_write(root, "plan/nested/more.md", "y")?
+        let peeled = list_directory(root, "plan")?
+        let rows: Vec<(str, proto.FileKind, bool)> = [(e.path.clone(), e.kind, e.ignored) for e in peeled.entries]
+        assert rows == [("plan/nested", .Directory, true), ("plan/notes.md", .File, true)]
+        assert !peeled.truncated
+        let nested = list_directory(root, "plan/nested")?
+        assert nested.entries.len() == 1
+        assert nested.entries[0].path == "plan/nested/more.md"
+        assert nested.entries[0].ignored
+    }
+}
+
+test "list_directory follows a link into the git dir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".git/forge-shares/ai-docs/plan.md", "x")?
+        fx_link(path_join(root, ".git/forge-shares/ai-docs"), root, "ai-docs")?
+        let listing = list_directory(root, "ai-docs")?
+        assert listing.entries.len() == 1
+        assert listing.entries[0].path == "ai-docs/plan.md"
+        assert !listing.entries[0].ignored
+    }
+}
+
+test "list_directory inside a git dir not named .git" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_git(root, ["init", "--bare", "-q", "store"])?
+        let listing = list_directory(root, "store")?
+        assert fx_paths(listing.entries).contains("store/HEAD")
+        for e in listing.entries { assert !e.ignored }
+    }
+}
+
+test "list_directory skips dependency children" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "build/\n")?
+        fx_mkdir(root, "build/node_modules/x")?
+        fx_write(root, "build/out.js", "")?
+        assert fx_paths(list_directory(root, "build")?.entries) == ["build/out.js"]
+    }
+}
+
+test "the navigation index keeps a directory link's type" {
+    provide { std.sys.Host } {
+        for git in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("files")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.path()
+            if git { fx_git_repo(root)? }
+            fx_write(root, "real/file", "text")?
+            fx_link("real", root, "alias")?
+            let entry = fx_entry(list_files(root)?.entries, "alias") ?? fx_none()
+            assert entry.kind == .Directory
+            assert entry.symlink == .Some(.Directory)
+        }
+    }
+}
+
+test "literal unix names round-trip through the directory, the index, a read and a write" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_mkdir(root, "nested")?
+        fx_write(root, "back/slash.secret", "other")?
+        for parent in ["", "nested"] {
+            for name in ["back\\slash.secret", ":(glob)*", ":(literal)name"] {
+                let path = path_join(parent, name)
+                fx_write(root, path, "original")?
+                assert fx_paths(list_directory(root, parent)?.entries).contains(path)
+                assert fx_paths(list_files(root)?.entries).contains(path)
+                let contents = read_file(root, path)?
+                assert contents.path == path
+                write_file(root, contents.path, "changed", contents.revision)?
+                assert fx_read(root, path)? == "changed"
+            }
+        }
+        assert fx_read(root, "back/slash.secret")? == "other"
+    }
+}

@@ -1,0 +1,107 @@
+namespace store
+
+priv fn mk_run(n: u64) -> proto.Run {
+    proto.Run { id: tid(n), project_id: tid(1), objective: "ship it", brief: "brief", brief_version: 1, controller_session_id: .None, integration_workspace_id: .None, base: .None, parent_attempt_id: .None, status: .Active, revision: 0, created_at: ts(T0), updated_at: ts(T0), closed_at: .None }
+}
+
+priv fn mk_task(n: u64, run: proto.Id, after: [proto.Id]) -> proto.Task {
+    proto.Task { id: tid(n), run_id: run, title: "t$n", spec: "do it", acceptance: "it works", after: after.to_vec(), mode: .Write, allow_subruns: false, status: .Pending, attempts_used: 0, revision: 0, created_at: ts("2026-01-01T00:00:0${n % 10}Z"), updated_at: ts(T0) }
+}
+
+priv fn mk_attempt(n: u64, task: proto.Id) -> proto.Attempt {
+    proto.Attempt { id: tid(n), task_id: task, n: 1, session_id: .None, workspace_id: .None, branch: .None, base_commit: .None, provider_id: "claude", profile_id: .None, read_only: false, phase: .Starting, outcome: .None, lost_reason: .None, report: .None, integrated_commit: .None, created_at: ts(T0), settled_at: .None }
+}
+
+test "runs round trip and an update keeps their creation" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        let run = mk_run(90)
+        db.insert_run(run)?
+        assert db.runs()? == [run.clone()]
+        db.insert_task(mk_task(101, tid(90), []))?
+        db.insert_attempt(mk_attempt(120, tid(101)))?
+        let closed = proto.Run { objective: "shipped", brief_version: 3, controller_session_id: .Some(tid(100)), integration_workspace_id: .Some(tid(2)), base: .Some("main"), parent_attempt_id: .Some(tid(120)), status: .Completed, revision: 7, created_at: ts("2027-01-01T00:00:00Z"), updated_at: ts("2026-01-01T00:05:00Z"), closed_at: .Some(ts("2026-01-01T00:05:00Z")), ..run.clone() }
+        db.update_run(closed)?
+        assert db.runs()? == [proto.Run { created_at: ts(T0), ..closed.clone() }]
+        assert (try db.insert_run(proto.Run { status: .Unrecognized, ..mk_run(91) })).is_err()
+        db.delete_run(tid(90).text())?
+        assert db.runs()?.is_empty()
+    }
+}
+
+test "tasks round trip with their dependencies and an update replaces them" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.insert_run(mk_run(90))?
+        let first = mk_task(101, tid(90), [])
+        let second = mk_task(102, tid(90), [])
+        let third = proto.Task { mode: .ReadOnly, allow_subruns: true, status: .Review, attempts_used: 2, revision: 4, feedback: .Some("again"), ..mk_task(103, tid(90), [tid(102), tid(101)]) }
+        db.insert_task(first)?
+        db.insert_task(second)?
+        db.insert_task(third)?
+        // Dependencies come back by id, whatever order they were given in.
+        assert db.tasks()? == [first.clone(), second.clone(), proto.Task { after: [tid(101), tid(102)], ..third.clone() }]
+        let moved = proto.Task { title: "renamed", status: .Accepted, after: [tid(101)], updated_at: ts("2026-01-01T00:09:00Z"), ..third.clone() }
+        db.update_task(moved)?
+        assert db.tasks()?[2] == moved
+        assert db.task_dep_ids(tid(103))? == [tid(101)]
+        db.delete_run(tid(90).text())?
+        assert db.tasks()?.is_empty()
+    }
+}
+
+test "an attempt's report rides in its columns" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.insert_run(mk_run(90))?
+        db.insert_task(mk_task(101, tid(90), []))?
+        let started = mk_attempt(120, tid(101))
+        db.insert_attempt(started)?
+        assert db.attempts()? == [started.clone()]
+        let report = proto.AttemptReport { outcome: .Blocked, summary: "stuck", verification: .Some("bun test"), result_path: .Some("/tmp/r.md"), reported_head: .Some("abc"), dirty_at_report: true, files_changed: ["a.rs", "b \"c\".rs"] }
+        let reported = proto.Attempt { n: 9, session_id: .Some(tid(100)), workspace_id: .Some(tid(2)), branch: .Some("forge/x"), base_commit: .Some("def"), provider_id: "opencode", profile_id: .Some(tid(64)), read_only: true, phase: .Reported, outcome: .Some(.Blocked), report: .Some(report), integrated_commit: .Some("123"), settled_at: .Some(ts("2026-01-01T00:02:00Z")), ..started.clone() }
+        db.update_attempt(reported)?
+        // `n` is fixed at insert.
+        assert db.attempts()? == [proto.Attempt { n: 1, ..reported.clone() }]
+        let files = db.query("SELECT files_changed_json FROM attempts", [])?
+        assert cell_text(files, 0, 0, "files")? == "[\"a.rs\",\"b \\\"c\\\".rs\"]"
+        let lost = proto.Attempt { phase: .Lost, lost_reason: .Some(.DaemonRestarted), ..mk_attempt(121, tid(101)) }
+        db.insert_attempt(lost)?
+        assert db.attempts()?[1] == lost
+    }
+}
+
+test "a report stored without an outcome reads as done" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.insert_run(mk_run(90))?
+        db.insert_task(mk_task(101, tid(90), []))?
+        db.insert_attempt(mk_attempt(120, tid(101)))?
+        let _ = db.execute("UPDATE attempts SET summary = 'done it', dirty_at_report = NULL, files_changed_json = NULL", [])?
+        let .Some(report) = db.attempts()?[0].report.clone() else { fail Error.Decode("no report") }
+        assert report == proto.AttemptReport { outcome: .Done, summary: "done it", verification: .None, result_path: .None, reported_head: .None, dirty_at_report: false, files_changed: [] }
+    }
+}
+
+test "board entries round trip as the domain carries them" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.insert_run(mk_run(90))?
+        let entry = proto.BoardEntry { run_id: tid(90), key: "plan", value_json: "{\"step\":1}", version: 2, updated_by: .Some(tid(100)), updated_at: ts(T0) }
+        db.upsert_board_entry(entry)?
+        db.upsert_board_entry(proto.BoardEntry { key: "a", updated_by: .None, ..entry.clone() })?
+        assert db.board_entries(tid(90))? == [proto.BoardEntry { key: "a", updated_by: .None, ..entry.clone() }, entry.clone()]
+        db.upsert_board_entry(proto.BoardEntry { value_json: "2", version: 3, ..entry.clone() })?
+        assert db.board_entries(tid(90))?[1] == proto.BoardEntry { value_json: "2", version: 3, ..entry.clone() }
+    }
+}

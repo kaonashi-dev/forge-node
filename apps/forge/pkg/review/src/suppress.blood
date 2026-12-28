@@ -1,0 +1,102 @@
+namespace review
+
+const SU_WINDOW_SECS: i64 = 2592000
+const SU_RULE_DISMISSALS: u64 = 3
+const SU_STYLE_DISMISSALS: u64 = 5
+
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    Reaction(proto.FindingReaction)
+    Decision(proto.FindingDecision)
+}
+
+@derive(Eq, Show)
+pub struct Feedback {
+    pub fingerprint: str
+    pub rule_id: Option<str>
+    pub category: str
+    pub severity: proto.Severity
+    pub signal: Signal
+    /// Unix seconds.
+    pub created_at: i64
+    /// Whether a dismissal still counts toward its rule's and `style`'s thresholds; its
+    /// fingerprint is suppressed either way.
+    pub counted: bool
+}
+
+priv fn su_severity_rank(s: proto.Severity) -> u64 {
+    match s {
+        .P0 => 0
+        .P1 => 1
+        .P2 => 2
+        .Nit => 3
+    }
+}
+
+/// A rule with 3 dismissals in the last 30 days and no 👍 in them, `style` with 5, and every
+/// dismissed fingerprint at the severity it was dismissed at.
+pub fn suppressions(feedback: [Feedback], now_unix: i64) -> Vec<proto.ReviewSuppression> {
+    let rule_dismissals: Map<str, u64> = Map.new()
+    let liked_rules: Set<str> = Set.new()
+    let style_dismissals: u64 = 0
+    let style_liked = false
+    for f in feedback {
+        if now_unix - f.created_at > SU_WINDOW_SECS { continue }
+        match f.signal {
+            .Decision(.FalsePositive) if f.counted => {
+                if f.rule_id is .Some(rule) {
+                    let n = rule_dismissals.lookup(rule) ?? 0
+                    rule_dismissals.insert(rule.clone(), n + 1)
+                }
+                if f.category == STYLE { style_dismissals += 1 }
+            }
+            .Reaction(.Up) => {
+                if f.rule_id is .Some(rule) { let _ = liked_rules.insert(rule.clone()) }
+                if f.category == STYLE { style_liked = true }
+            }
+            _ => {}
+        }
+    }
+    let rules: Vec<str> = rule_dismissals.keys()
+    rules.sort()
+    let list: Vec<proto.ReviewSuppression> = []
+    for rule in rules {
+        let count = rule_dismissals.lookup(rule) ?? 0
+        if count >= SU_RULE_DISMISSALS && !liked_rules.contains(rule) {
+            list.push(proto.ReviewSuppression { kind: .Rule, value: rule.clone(), severity: .None, reason: "$count false positives in 30 days" })
+        }
+    }
+    if style_dismissals >= SU_STYLE_DISMISSALS && !style_liked {
+        list.push(proto.ReviewSuppression { kind: .Category, value: STYLE, severity: .None, reason: "$style_dismissals false positives in 30 days" })
+    }
+    let dismissed: Vec<(str, proto.Severity)> = []
+    let seen: Set<str> = Set.new()
+    for f in feedback {
+        if !(f.signal is .Decision(.FalsePositive)) { continue }
+        if seen.insert("${f.fingerprint}\n${su_severity_rank(f.severity)}") { dismissed.push((f.fingerprint.clone(), f.severity)) }
+    }
+    dismissed.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => su_severity_rank(a.1).cmp(su_severity_rank(b.1))
+            other => other
+        }
+    }
+    for d in dismissed {
+        list.push(proto.ReviewSuppression { kind: .Fingerprint, value: d.0.clone(), severity: .Some(d.1), reason: "previously marked false positive" })
+    }
+    list
+}
+
+/// P0 and `security` findings are never suppressed, whatever the list says.
+pub fn is_suppressed(finding: proto.Finding, suppressions: [proto.ReviewSuppression]) -> bool {
+    if finding.severity == .P0 || finding.category == "security" { return false }
+    for s in suppressions {
+        let hit = match s.kind {
+            .Rule => finding.rule_id == .Some(s.value.clone())
+            .Category => finding.category == s.value
+            .Fingerprint => finding.fingerprint == s.value && s.severity == .Some(finding.severity)
+        }
+        if hit { return true }
+    }
+    false
+}

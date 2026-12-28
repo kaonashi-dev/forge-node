@@ -1,0 +1,620 @@
+namespace review
+
+test "hunks are new-side ranges" {
+    assert hunks(FX_PATCH) == [(1u32, 4u32), (21u32, 25u32)]
+    assert hunks("@@ -3 +0,0 @@\n-gone\n").is_empty()
+    assert hunks("@@ -1 +7 @@\n+x\n") == [(7u32, 7u32)]
+}
+
+const VT_ANSWER: str = r#"{"schema":"forge.review/v1","summary":"Adds b.","findings":[{"path":"src/lib.rs","line":2,"end_line":null,"side":"new","severity":"P2","category":"style","rule_id":"x","confidence":0.5,"title":"T","body":"B","evidence":"fn b() {}","suggestion":null}]}"#
+
+test "output parses plain, fenced and wrapped in prose" {
+    let plain = parse_output(VT_ANSWER)?
+    assert plain.summary == "Adds b."
+    assert plain.findings.len() == 1
+    assert plain.findings[0].severity == .P2
+    let fenced = "Here is the review {as asked}:\n\n```json\n$VT_ANSWER\n```\nThanks."
+    assert parse_output(fenced)? == plain
+}
+
+test "output with the wrong schema or no json is an error" {
+    let wrong = VT_ANSWER.replace("forge.review/v1", "forge.review/v9")
+    assert fx_output_error(wrong).contains("schema")
+    assert !fx_output_error("I could not review this.").is_empty()
+    assert !fx_output_error("{ not json").is_empty()
+}
+
+test "evidence within three lines re-anchors" {
+    let v = fx_valid([fx_raw(.Some(25), "let total = price * qty;")])?
+    assert v.findings[0].line == .Some(23)
+    assert v.invalid_anchors == 0
+}
+
+test "end line moves with the anchor and never overflows" {
+    for pair in [(26u32, Option<u32>.Some(24)), (std.u32.MAX, Option<u32>.None)] {
+        let finding = fx_raw(.Some(25), "let total = price * qty;")
+        finding.end_line = .Some(pair.0)
+        assert fx_valid([finding])?.findings[0].end_line == pair.1
+    }
+}
+
+test "an answer whose findings cannot be verified is rejected" {
+    let other = fx_raw(.Some(2), "fn b() {}")
+    other.path = "src/other.rs"
+    let escaping = fx_raw(.Some(2), "fn b() {}")
+    escaping.path = "src/../src/lib.rs"
+    let absolute = fx_raw(.None, "fn b() {}")
+    absolute.path = "/src/lib.rs"
+    let missing = fx_raw(.Some(2), "nowhere in the file")
+    for finding in [other, escaping, absolute, missing] {
+        assert fx_refusal([finding.clone()])?.contains("1 could not be verified")
+    }
+}
+
+test "invalid anchors are weighed against anchors, not general findings" {
+    let findings = [
+        fx_raw(.Some(10), "line 10"), fx_raw(.Some(12), "line 12"), fx_raw(.None, "line 5"), fx_raw(.None, "line 6")
+        fx_raw(.None, "line 7")
+    ]
+    assert fx_refusal(findings)?.contains("2 of 2 anchors")
+}
+
+test "one unverifiable finding among verified ones is counted" {
+    let other = fx_raw(.Some(2), "fn b() {}")
+    other.path = "src/other.rs"
+    let v = fx_valid([other, fx_raw(.Some(2), "fn b() {}"), fx_raw(.Some(23), "let total = price * qty;"), fx_raw(.Some(21), "line 21")])?
+    assert v.unverified == 1
+    assert v.findings.len() == 3
+}
+
+test "a line outside every hunk becomes general" {
+    let findings: Vec<RawFinding> = [fx_raw(.Some(2), "fn b() {}"), fx_raw(.Some(2), "fn b() {}")]
+    findings[1].category = "other"
+    findings.push(fx_raw(.Some(10), "line 10"))
+    let v = fx_valid(findings)?
+    let general = v.findings.find_index { f => f.evidence == "line 10" }
+    assert general.is_some()
+    assert v.findings[general ?? 0].line == .None
+    assert v.invalid_anchors == 1
+    assert v.total == 3
+}
+
+test "more than half invalid anchors fails" {
+    assert fx_refusal([fx_raw(.Some(10), "line 10"), fx_raw(.Some(2), "fn b() {}")])?.is_empty()
+    assert fx_refusal([fx_raw(.Some(10), "line 10"), fx_raw(.Some(12), "line 12"), fx_raw(.Some(2), "fn b() {}")])?.contains("anchor")
+}
+
+test "caps truncate strings and findings" {
+    let big = fx_raw(.Some(2), "fn b() {}")
+    big.title = std.text.repeat("é", 5000)
+    big.suggestion = .Some(std.text.repeat("x", 20000))
+    let v = fx_valid([big])?
+    assert v.findings[0].title.len() <= MAX_TEXT_BYTES
+    assert (v.findings[0].suggestion ?? "").len() == MAX_SUGGESTION_BYTES
+    let many: Vec<RawFinding> = []
+    for n in 0..300u64 {
+        let f = fx_raw(.Some(2), "fn b() {}")
+        f.category = "c$n"
+        many.push(f)
+    }
+    assert fx_valid(many)?.total == MAX_FINDINGS.to_u32()
+}
+
+test "an unknown rule id is cleared" {
+    let parsed = parse_output(VT_ANSWER)?
+    let style_on = fx_resolved()?
+    let _ = style_on.categories.set("style", true)
+    let v = validate(Redactor.new(), parsed, fx_changed(), [], style_on, [])?
+    assert v.findings[0].rule_id == .None
+}
+
+test "dedupe keeps the highest severity" {
+    let low = fx_raw(.Some(2), "fn b() {}")
+    low.severity = .P2
+    let high = fx_raw(.Some(2), "fn b() {}")
+    high.severity = .P0
+    high.end_line = .Some(3)
+    let v = fx_valid([low, high])?
+    assert v.findings.len() == 1
+    assert v.findings[0].severity == .P0
+}
+
+test "fingerprint is stable across line moves and whitespace" {
+    let a = fingerprint("a.rs", "logic", .None, "let  x =\n 1;")
+    let b = fingerprint("a.rs", "logic", .None, "let x = 1;")
+    assert a == b
+    assert a.len() == 16
+    assert a != fingerprint("a.rs", "style", .None, "let x = 1;")
+}
+
+test "fingerprints are the persisted SHA-256 prefix, Unicode whitespace collapsed" {
+    assert fingerprint("a.rs", "logic", .None, "let x = 1;") == "cb22ba4c65edca29"
+    assert fingerprint("src/lib.rs", "security", .Some("no-unwrap"), "let\u{a0}x = y.unwrap();") == "c22a3ec21b9141d7"
+}
+
+test "only false positives leave the score and verdict" {
+    let findings = fx_with([.P0, .P1, .P2])
+    findings[0].decision = .Some(.FalsePositive)
+    findings[1].decision = .Some(.Accepted)
+    findings[2].decision = .Some(.Fix)
+    assert score(findings) == 3.5
+    assert verdict(findings, score(findings)) == .Review
+}
+
+test "score clamps, rounds and caps P2" {
+    assert score(fx_with([])) == 5.0
+    assert score(fx_with([.P0])) == 2.5
+    assert score(fx_with([.P0, .P0])) == 0.0
+    assert score(fx_with([.P0, .P0, .P0])) == 0.0
+    assert score(fx_with([.P2, .P2, .P2, .P2, .P2, .P2])) == 4.0
+    assert score(fx_with([.P1, .P2])) == 3.5
+}
+
+priv fn vt_verdict(severities: [proto.Severity]) -> proto.Verdict {
+    let f = fx_with(severities)
+    verdict(f, score(f))
+}
+
+test "verdicts" {
+    assert vt_verdict([]) == .Ok
+    assert vt_verdict([.P2, .P2]) == .Ok
+    assert vt_verdict([.P2, .P2, .P2, .P2, .P2, .P2]) == .Ok
+    assert vt_verdict([.P1]) == .Review
+    assert vt_verdict([.P0]) == .Block
+}
+
+test "a verdict reviews a score under four without P1" {
+    assert verdict(fx_with([.P2, .P2, .P2, .P2]), 3.5) == .Review
+}
+
+test "output reads a capped rule id" {
+    assert parse_output(VT_ANSWER)?.findings[0].rule_id == .Some("x")
+    let long = VT_ANSWER.replace("\"rule_id\":\"x\"", "\"rule_id\":\"${std.text.repeat("r", 100)}\"")
+    assert (parse_output(long)?.findings[0].rule_id ?? "").len() == 64
+    let empty = VT_ANSWER.replace("\"rule_id\":\"x\"", "\"rule_id\":\"  \"")
+    assert parse_output(empty)?.findings[0].rule_id == .None
+}
+
+priv fn vt_ruled(rule_id: str, severity: proto.Severity) -> RawFinding {
+    let f = fx_raw(.Some(2), "fn b() {}")
+    f.rule_id = .Some(rule_id.clone())
+    f.severity = severity
+    f
+}
+
+priv fn vt_find(findings: [proto.Finding], keep: proto.Finding -> bool) -> proto.Finding {
+    for f in findings {
+        if keep(f) { return f.clone() }
+    }
+    assert false
+    findings[0].clone()
+}
+
+test "validate honours rules" {
+    let rules = [fx_rule("money", .P1, "src/**")]
+    let ghost = vt_ruled("ghost", .P2)
+    ghost.category = "security"
+    let v = validate(Redactor.new(), fx_output([vt_ruled("money", .P0), ghost]), fx_changed(), rules, fx_resolved()?, [])?
+    let money = vt_find(v.findings) { f => f.category == "logic" }
+    assert money.rule_id == .Some("money")
+    assert money.severity == .P1
+    assert vt_find(v.findings, { f => f.category == "security" }).rule_id == .None
+    let out_of_scope = validate(Redactor.new(), fx_output([vt_ruled("money", .P2)]), fx_changed(), [], fx_resolved()?, [])?
+    assert out_of_scope.findings[0].rule_id == .None
+    assert out_of_scope.findings[0].severity == .P2
+}
+
+test "validate does not trust a line away from its evidence" {
+    let far = fx_raw(.Some(22), "fn b() {}")
+    far.category = "security"
+    let v = fx_valid([fx_raw(.Some(2), "fn b() {}"), far])?
+    assert v.invalid_anchors == 1
+    assert v.findings.len() == 2
+    assert v.findings.count { f => f.line == .Some(2) } == 1
+    assert v.findings.count { f => f.line.is_none() } == 1
+}
+
+test "validate drops disabled categories unless a rule backs them" {
+    let naming = fx_rule("naming", .P2, "src/**")
+    naming.category = "style"
+    let style = fx_raw(.Some(2), "fn b() {}")
+    style.category = "style"
+    let backed = vt_ruled("naming", .P2)
+    backed.category = "style"
+    backed.evidence = "let total = price * qty;"
+    backed.line = .Some(23)
+    let unknown = fx_raw(.Some(10), "line 10")
+    unknown.category = "naming"
+    let without_style = fx_resolved()?
+    let _ = without_style.categories.set("style", false)
+    let v = validate(Redactor.new(), fx_output([style, backed, unknown]), fx_changed(), [naming], without_style, [])?
+    assert v.findings.len() == 2
+    assert v.findings.any({ f => f.rule_id == .Some("naming") })
+    assert v.findings.any({ f => f.category == "logic" && f.evidence == "line 10" })
+    assert v.invalid_anchors == 1
+}
+
+test "validate orders by severity and cuts at max findings" {
+    let r = fx_resolved()?
+    r.max_findings = 2
+    let findings: Vec<RawFinding> = []
+    let severities: [proto.Severity; 4] = [.P2, .P0, .P1, .P0]
+    for n in 0..4u64 {
+        let f = fx_raw(.None, "line ${n + 10}")
+        f.severity = severities[n]
+        findings.push(f)
+    }
+    let v = validate(Redactor.new(), fx_output(findings), fx_changed(), [], r, [])?
+    assert v.findings.len() == 2
+    assert v.findings[0].severity == .P0 && v.findings[0].evidence == "line 11"
+    assert v.findings[1].severity == .P0 && v.findings[1].evidence == "line 13"
+    assert v.trimmed == 2
+    assert v.findings[1].id == 2
+}
+
+test "fingerprint differs by rule" {
+    assert fingerprint("a.rs", "logic", .Some("money"), "x") != fingerprint("a.rs", "logic", .None, "x")
+}
+
+test "validate drops findings below min confidence" {
+    let r = fx_resolved()?
+    assert r.min_confidence == 0.5
+    let findings: Vec<RawFinding> = []
+    for pair in [(0.5f32, "logic"), (0.49f32, "security"), (0.1f32, "performance")] {
+        let f = fx_raw(.Some(2), "fn b() {}")
+        f.confidence = pair.0
+        f.category = pair.1.clone()
+        findings.push(f)
+    }
+    let v = validate(Redactor.new(), fx_output(findings), fx_changed(), [], r, [])?
+    assert v.findings.len() == 1
+    assert v.findings[0].category == "logic"
+    assert v.low_confidence == 2
+}
+
+priv fn vt_printed(fingerprint: str) -> proto.Finding {
+    let f = fx_with([.P1])[0].clone()
+    f.fingerprint = fingerprint.clone()
+    f
+}
+
+priv fn vt_run(workspace_id: proto.Id, target: proto.ReviewTarget, preset: str, branch: Option<str>) -> proto.ReviewRun {
+    proto.ReviewRun {
+        id: proto.Id.parse("0198a1b2-0000-7000-8000-0000000000aa"), workspace_id, target: target.clone(), head_oid: "h", base_oid: .None
+        tier: .Quick, preset: preset.clone(), provider: "claude", status: .Completed, stage: .None, summary: "", score: .None
+        verdict: .None, error: .None, session_id: .None, coverage: proto.Coverage {}, created_at: proto.Timestamp.unix_epoch()
+        finished_at: .None, branch: branch.clone()
+    }
+}
+
+test "same lineage needs workspace, preset and branch or pull request" {
+    let ws = proto.Id.parse("0198a1b2-0000-7000-8000-000000000001")
+    let target = proto.ReviewTarget.Workspace { workspace_id: ws, base: .None }
+    let main = vt_run(ws, target, "standard", .Some("main"))
+    assert same_lineage(main, vt_run(ws, target, "standard", .Some("main")))
+    assert !same_lineage(main, vt_run(ws, target, "security", .Some("main")))
+    assert !same_lineage(main, vt_run(ws, target, "standard", .Some("feature")))
+    let other = proto.Id.parse("0198a1b2-0000-7000-8000-000000000002")
+    assert !same_lineage(main, vt_run(other, .Workspace { workspace_id: other, base: .None }, "standard", .Some("main")))
+    let pr1 = vt_run(ws, .PullRequest { workspace_id: ws, number: 1, base: .None }, "standard", .Some("main"))
+    assert !same_lineage(main, pr1)
+    assert same_lineage(pr1, vt_run(ws, .PullRequest { workspace_id: ws, number: 1, base: .None }, "standard", .None))
+    assert !same_lineage(pr1, vt_run(ws, .PullRequest { workspace_id: ws, number: 2, base: .None }, "standard", .None))
+}
+
+test "mark lineage and resolved compare fingerprints" {
+    let previous = [vt_printed("a"), vt_printed("b")]
+    let current: Vec<proto.Finding> = [vt_printed("b"), vt_printed("c")]
+    mark_lineage(mut current, previous)
+    assert current[0].lineage == .Persisting
+    assert current[1].lineage == .New
+    let gone = resolved(previous, current, [])
+    assert gone.len() == 1
+    assert gone[0].fingerprint == "a"
+    let alone: Vec<proto.Finding> = [vt_printed("x")]
+    mark_lineage(mut alone, [])
+    assert alone[0].lineage == .New
+    assert resolved([], alone, []).is_empty()
+}
+
+const VT_DAY: i64 = 86400
+const VT_NOW: i64 = 1800000000
+
+priv fn vt_feedback(signal: Signal, rule_id: Option<str>, category: str, age_days: i64) -> Feedback {
+    Feedback {
+        fingerprint: "$category-$age_days", rule_id: rule_id.clone(), category: category.clone(), severity: .P1, signal
+        created_at: VT_NOW - age_days * VT_DAY, counted: true
+    }
+}
+
+priv fn vt_has(list: [proto.ReviewSuppression], kind: proto.SuppressionKind, value: str) -> bool {
+    list.any({ s => s.kind == kind && s.value == value })
+}
+
+const VT_FALSE_POSITIVE: Signal = .Decision(.FalsePositive)
+
+test "an accepted risk never suppresses" {
+    for d in [proto.FindingDecision.Accepted, proto.FindingDecision.Fix] {
+        let rows: Vec<Feedback> = []
+        for n in 0..6i64 { rows.push(vt_feedback(.Decision(d), .Some("money"), "style", n)) }
+        assert suppressions(rows, VT_NOW).is_empty()
+    }
+}
+
+test "a rule is suppressed after three recent dismissals without an up" {
+    let two: Vec<Feedback> = [vt_feedback(VT_FALSE_POSITIVE, .Some("money"), "logic", 1), vt_feedback(VT_FALSE_POSITIVE, .Some("money"), "logic", 2)]
+    assert !vt_has(suppressions(two, VT_NOW), .Rule, "money")
+    let three = two.clone()
+    three.push(vt_feedback(VT_FALSE_POSITIVE, .Some("money"), "logic", 29))
+    assert vt_has(suppressions(three, VT_NOW), .Rule, "money")
+    let old = two.clone()
+    old.push(vt_feedback(VT_FALSE_POSITIVE, .Some("money"), "logic", 31))
+    assert !vt_has(suppressions(old, VT_NOW), .Rule, "money")
+    let liked = three.clone()
+    liked.push(vt_feedback(.Reaction(.Up), .Some("money"), "logic", 3))
+    assert !vt_has(suppressions(liked, VT_NOW), .Rule, "money")
+}
+
+test "style is suppressed after five recent dismissals without an up" {
+    let four: Vec<Feedback> = []
+    for d in 0..4i64 { four.push(vt_feedback(VT_FALSE_POSITIVE, .None, "style", d)) }
+    assert !vt_has(suppressions(four, VT_NOW), .Category, "style")
+    let five = four.clone()
+    five.push(vt_feedback(VT_FALSE_POSITIVE, .None, "style", 10))
+    assert vt_has(suppressions(five, VT_NOW), .Category, "style")
+    let liked = five.clone()
+    liked.push(vt_feedback(.Reaction(.Up), .None, "style", 1))
+    assert !vt_has(suppressions(liked, VT_NOW), .Category, "style")
+    let logic: Vec<Feedback> = []
+    for d in 0..9i64 { logic.push(vt_feedback(VT_FALSE_POSITIVE, .None, "logic", d)) }
+    assert !suppressions(logic, VT_NOW).any({ s => s.kind == .Category })
+}
+
+test "any dismissal suppresses its fingerprint at its severity" {
+    let list = suppressions([vt_feedback(VT_FALSE_POSITIVE, .None, "logic", 400)], VT_NOW)
+    let at = list.find_index { s => s.kind == .Fingerprint }
+    assert at.is_some()
+    assert list[at ?? 0].value == "logic-400"
+    assert list[at ?? 0].severity == .Some(.P1)
+    assert suppressions([vt_feedback(.Reaction(.Up), .None, "logic", 1)], VT_NOW).is_empty()
+}
+
+test "an uncounted dismissal suppresses its finding but not its rule" {
+    let uncounted: Vec<Feedback> = []
+    for d in 1..4i64 {
+        let f = vt_feedback(VT_FALSE_POSITIVE, .Some("money"), "style", d)
+        f.counted = false
+        uncounted.push(f)
+    }
+    let list = suppressions(uncounted, VT_NOW)
+    assert !vt_has(list, .Rule, "money")
+    assert list.count { s => s.kind == .Fingerprint } == 3
+}
+
+priv fn vt_suppression(kind: proto.SuppressionKind, value: str, severity: Option<proto.Severity>) -> proto.ReviewSuppression {
+    proto.ReviewSuppression { kind, value: value.clone(), severity, reason: "" }
+}
+
+test "validation drops suppressed findings but never P0 or security" {
+    let kept = fx_raw(.Some(2), "fn b() {}")
+    let print = fingerprint("src/lib.rs", "logic", .None, "fn b() {}")
+    let hidden = validate(Redactor.new(), fx_output([kept.clone()]), fx_changed(), [], fx_resolved()?, [vt_suppression(.Fingerprint, print, .Some(.P1))])?
+    assert hidden.findings.is_empty()
+    assert hidden.suppressed == 1
+    let other = validate(Redactor.new(), fx_output([kept.clone()]), fx_changed(), [], fx_resolved()?, [vt_suppression(.Fingerprint, print, .Some(.P2))])?
+    assert other.findings.len() == 1
+    assert other.suppressed == 0
+    let p0 = kept.clone()
+    p0.severity = .P0
+    let blocker = validate(
+        Redactor.new(), fx_output([p0]), fx_changed(), [], fx_resolved()?
+        [vt_suppression(.Fingerprint, print, .Some(.P0)), vt_suppression(.Category, "logic", .None)]
+    )?
+    assert blocker.findings.len() == 1
+    let security = kept.clone()
+    security.category = "security"
+    let sec = validate(Redactor.new(), fx_output([security]), fx_changed(), [], fx_resolved()?, [vt_suppression(.Category, "security", .None)])?
+    assert sec.findings.len() == 1
+}
+
+test "suppressed findings do not use up max findings" {
+    let loud = fx_raw(.Some(2), "fn b() {}")
+    let quiet = fx_raw(.Some(2), "fn b() {}")
+    quiet.severity = .P2
+    quiet.category = "performance"
+    let one = fx_resolved()?
+    one.max_findings = 1
+    let v = validate(Redactor.new(), fx_output([loud, quiet]), fx_changed(), [], one, [vt_suppression(.Category, "logic", .None)])?
+    assert v.suppressed == 1
+    assert v.trimmed == 0
+    assert v.findings.len() == 1 && v.findings[0].category == "performance"
+}
+
+priv fn vt_print(raw: RawFinding) -> str { fingerprint(raw.path, raw.category, .None, raw.evidence) }
+
+test "what validation hides is withheld and never resolved" {
+    let suppressed = fx_raw(.Some(2), "fn b() {}")
+    let kept = fx_raw(.Some(23), "let total = price * qty;")
+    kept.category = "performance"
+    let trimmed = fx_raw(.Some(2), "fn b() {}")
+    trimmed.category = "security"
+    trimmed.severity = .P2
+    let low = fx_raw(.Some(2), "fn b() {}")
+    low.category = "performance"
+    low.confidence = 0.1
+    let one = fx_resolved()?
+    one.max_findings = 1
+    let previous: Vec<proto.Finding> = []
+    for raw in [suppressed.clone(), kept.clone(), trimmed.clone(), low.clone()] { previous.push(vt_printed(vt_print(raw))) }
+    let v = validate(
+        Redactor.new(), fx_output([suppressed.clone(), kept.clone(), trimmed.clone(), low.clone()]), fx_changed(), [], one
+        [vt_suppression(.Fingerprint, vt_print(suppressed), .Some(.P1))]
+    )?
+    let expected: Vec<str> = [vt_print(suppressed), vt_print(trimmed), vt_print(low)]
+    expected.sort()
+    assert v.withheld == expected
+    assert v.findings.len() == 1
+    assert resolved(previous, v.findings, v.withheld).is_empty()
+}
+
+test "a dismissed finding that disappears is not resolved" {
+    let hidden = vt_printed("a")
+    hidden.decision = .Some(.FalsePositive)
+    let gone = resolved([hidden, vt_printed("b")], [], [])
+    assert gone.len() == 1 && gone[0].fingerprint == "b"
+}
+
+priv fn vt_changed_text(path: str, text: str) -> ChangedFile {
+    ChangedFile { path: path.clone(), patch: "@@ -0,0 +1,${text.lines().len()} @@\n", text: .Some(text.clone()), excluded: false }
+}
+
+priv fn vt_at(path: str, line: u32, evidence: str) -> RawFinding {
+    let f = fx_raw(.Some(line), evidence)
+    f.path = path.clone()
+    f
+}
+
+test "evidence may skip a blank line of the file" {
+    let file = vt_changed_text("a.rs", "fn a() {\n    let x = 1;\n\n    let y = 2;\n}\n")
+    let v = validate(Redactor.new(), fx_output([vt_at("a.rs", 2, "let x = 1;\nlet y = 2;")]), [file], [], fx_resolved()?, [])?
+    assert v.findings[0].line == .Some(2)
+}
+
+test "evidence matches whatever the inner spacing" {
+    let file = vt_changed_text("a.rs", "fn a() {\n    let x = 1;\n}\n")
+    let v = validate(Redactor.new(), fx_output([vt_at("a.rs", 2, "let  x  =   1;")]), [file], [], fx_resolved()?, [])?
+    assert v.findings[0].line == .Some(2)
+}
+
+test "only the head of a long evidence is compared" {
+    let text = ""
+    for n in 1..41u64 { text.push("let v$n = $n;\n") }
+    let evidence = ""
+    for n in 1..2001u64 { evidence.push("let v$n = $n;\n") }
+    let v = validate(Redactor.new(), fx_output([vt_at("a.rs", 1, evidence)]), [vt_changed_text("a.rs", text)], [], fx_resolved()?, [])?
+    assert v.findings[0].line == .Some(1)
+}
+
+test "an unknown category is logic" {
+    let security = resolve(Config {}, [], builtins(), .Some("security"), .None, .None)?
+    let correctness = fx_raw(.Some(2), "fn b() {}")
+    correctness.category = "correctness"
+    let v = validate(Redactor.new(), fx_output([correctness.clone()]), fx_changed(), [], security, [])?
+    assert v.findings.is_empty()
+    assert fx_valid([correctness])?.findings[0].category == "logic"
+}
+
+test "a rule out of scope for the finding is cleared" {
+    let finding = vt_at("src/b/x.rs", 1, "fn x() {}")
+    finding.severity = .P0
+    finding.rule_id = .Some("narrow")
+    let v = validate(Redactor.new(), fx_output([finding]), [vt_changed_text("src/b/x.rs", "fn x() {}\n")], [fx_rule("narrow", .P2, "src/a/**")], fx_resolved()?, [])?
+    assert v.findings[0].rule_id == .None
+    assert v.findings[0].severity == .P0
+}
+
+test "identical general findings dedupe" {
+    let general = fx_raw(.None, "line 10")
+    assert fx_valid([general.clone(), general])?.findings.len() == 1
+}
+
+test "a fixed finding repeated with stale evidence is resolved" {
+    let stale = fx_raw(.Some(2), "fn gone() {}")
+    let print = fingerprint(stale.path, stale.category, .None, stale.evidence)
+    let findings: Vec<RawFinding> = [stale]
+    for category in ["logic", "security", "performance"] {
+        let f = fx_raw(.Some(2), "fn b() {}")
+        f.category = category.clone()
+        findings.push(f)
+    }
+    let v = fx_valid(findings)?
+    assert v.unverified == 1
+    assert !contains_str(v.withheld, print)
+    let gone = resolved([vt_printed(print)], v.findings, v.withheld)
+    assert gone.len() == 1
+    assert gone[0].fingerprint == print
+}
+
+const VT_TOKEN: str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+test "findings and the summary are stored redacted" {
+    let file = vt_changed_text("a.rs", "fn a() {\n    let t = \"$VT_TOKEN\";\n}\n")
+    let finding = vt_at("a.rs", 2, "let t = \"$VT_TOKEN\";")
+    finding.title = "leaks $VT_TOKEN"
+    finding.body = "the body quotes $VT_TOKEN"
+    finding.suggestion = .Some("drop $VT_TOKEN")
+    let answer = fx_output([finding])
+    answer.summary = "Found $VT_TOKEN."
+    answer.diagram = .Some("graph TD; A[$VT_TOKEN]")
+    let v = validate(Redactor.new(), answer, [file], [], fx_resolved()?, [])?
+    let stored = v.findings[0].clone()
+    assert stored.line == .Some(2)
+    for text in [stored.title, stored.body, stored.evidence, stored.suggestion ?? "", v.summary] {
+        assert !text.contains(VT_TOKEN) && text.contains("«redacted»")
+    }
+}
+
+test "a finding on an excluded file is kept general without evidence" {
+    let file = vt_changed_text(".env.production", "API_KEY=1234\n")
+    file.excluded = true
+    let v = validate(Redactor.new(), fx_output([vt_at(".env.production", 1, "API_KEY=1234")]), [file], [], fx_resolved()?, [])?
+    assert v.unverified == 0
+    assert v.findings.len() == 1
+    assert v.findings[0].line == .None
+    assert v.findings[0].evidence == ""
+}
+
+test "auto-approve is off by default and parses its table" {
+    assert !auto_approvable(AutoApprove {}, [], 5.0, proto.Coverage {})
+    let (config, notes) = Config.parse("[review.auto_approve]\nenabled = true\nrisk_ceiling = \"medium\"\nmin_score = 4\nrequire_clean_diff = false\n")
+    assert notes.is_empty()
+    assert config.auto_approve == AutoApprove { enabled: true, risk_ceiling: .Medium, min_score: 4.0, require_clean_diff: false }
+    let (bad, bad_notes) = Config.parse("[review.auto_approve]\nrisk_ceiling = \"none\"\nmin_score = 9\n")
+    assert bad.auto_approve == AutoApprove {}
+    assert bad_notes.len() == 2
+}
+
+priv fn vt_on(risk_ceiling: RiskCeiling) -> AutoApprove { AutoApprove { enabled: true, risk_ceiling, min_score: 4.0, require_clean_diff: true } }
+
+test "auto-approve checks the score, severity, coverage and the ceiling" {
+    let clean = proto.Coverage {}
+    assert auto_approvable(vt_on(.Low), [], 5.0, clean)
+    assert !auto_approvable(vt_on(.Low), [], 3.5, clean)
+    assert !auto_approvable(vt_on(.Low), fx_with([.P2]), 4.5, clean)
+    assert auto_approvable(vt_on(.Medium), fx_with([.P2]), 4.5, clean)
+    assert !auto_approvable(vt_on(.Medium), fx_with([.P1]), 4.5, clean)
+    assert auto_approvable(vt_on(.High), fx_with([.P1]), 4.5, clean)
+    assert !auto_approvable(vt_on(.Critical), fx_with([.P0]), 4.5, clean)
+    let unverified = proto.Coverage { unverified: 1 }
+    assert !auto_approvable(vt_on(.High), fx_with([.P1]), 4.5, unverified)
+    assert auto_approvable(vt_on(.High), fx_with([.P2]), 4.5, unverified)
+    let truncated = proto.Coverage { truncated: ["big.rs"] }
+    assert !auto_approvable(vt_on(.Low), [], 5.0, truncated)
+    let lenient = vt_on(.Low)
+    lenient.require_clean_diff = false
+    assert auto_approvable(lenient, [], 5.0, truncated)
+}
+
+test "late counts new findings on lines the previous run reviewed unchanged" {
+    let reviewed = ["src/a.rs", "src/b.rs"]
+    let changed: Map<str, Vec<(u32, u32)>> = Map.new()
+    changed.insert("src/a.rs", [(10u32, 12u32)])
+    let near = vt_line_at("src/a.rs", 14)
+    let far = vt_line_at("src/a.rs", 30)
+    let other = vt_line_at("src/b.rs", 1)
+    let unreviewed = vt_line_at("src/c.rs", 1)
+    let general = vt_printed("g")
+    general.path = "src/b.rs"
+    let persisting = vt_line_at("src/b.rs", 2)
+    persisting.lineage = .Persisting
+    assert late([near, far, other, unreviewed, general, persisting], reviewed, changed) == 2
+    let r = Routing.none()
+    assert r.choices.is_empty()
+}
+
+priv fn vt_line_at(path: str, line: u32) -> proto.Finding {
+    let f = vt_printed("x")
+    f.path = path.clone()
+    f.line = .Some(line)
+    f
+}

@@ -1,0 +1,121 @@
+namespace files
+
+priv fn fx_tree(paths: [str]) -> FileTree {
+    FileTree { entries: [proto.FileEntry { path: p.clone(), kind: .File, ignored: false } for p in paths] }
+}
+
+priv fn fx_sw(needle: str, hay: str, lanes: u64) -> u64 {
+    let mx: u64 = if lanes == 16 { 255 } else { 65535 }
+    let nb = std.bytes.of_str(needle)
+    let hb = std.bytes.of_str(hay)
+    if fz_is_ascii(nb) && fz_is_ascii(hb) { fz_sw_ascii(nb, hb, true, lanes, mx) } else { fz_sw_unicode(needle, hb, true, lanes, mx) }
+}
+
+test "the kernel scores the crate's own cases at both lane widths" {
+    let ch: u64 = 16
+    let cases: Vec<(str, str, u64)> = [
+        ("b", "abc", ch), ("c", "abc", ch), ("a", "abc", ch + 12), ("a", "aabc", ch + 12), ("a", "babc", ch)
+        ("a", "a", ch + 12), ("abc", "abc", 3 * ch + 12), ("é", "é", ch + 12), ("éx", "éx", 2 * ch + 12)
+        ("ab", "aéb", 2 * ch + 12 - 5), ("ab", "aé😀b", 2 * ch + 12 - 6)
+        ("-", "a--bc", ch), ("b", "a-b", ch + 4), ("a", "a-b-c", ch + 12), ("b", "a--b", ch + 4)
+        ("c", "a--bc", ch), ("a", "-a--bc", ch + 4), ("-", "a-bc", ch)
+        ("test", "Uteost", 4 * ch - 5), ("test", "Uteoost", 4 * ch - 6)
+        ("test", "Utooooeoooosoooot", 4 * ch - 15 - 9), ("test", "Utooooooeoooooosoooooot", 4 * ch - 15 - 15)
+        ("a", "A", 12 + 12), ("A", "Aa", ch + 12), ("D", "forDist", ch + 4), ("D", "foRDist", ch)
+        ("D", "FOR_DIST", ch + 4), ("foo", "Ufooo", 3 * ch)
+    ]
+    for lanes in [8u64, 16] {
+        for c in cases { assert fx_sw(c.0, c.1, lanes) == c.2 }
+        assert fx_sw("a_b", "a_bb", lanes) > fx_sw("a_b", "a__b", lanes)
+        assert fx_sw("swap", "swap(test)", lanes) > fx_sw("swap", "iter_swap(test)", lanes)
+        assert fx_sw("H", "HELLO", lanes) > fx_sw("H", "fooHello", lanes)
+        assert fx_sw("abc", "a111bc", lanes) > fx_sw("abc", "a1b1c", lanes)
+        assert fx_sw("B", "aB", lanes) > fx_sw("b", "aB", lanes)
+    }
+    assert fx_sw("éx", "ébx", 8) == fx_sw("éx", "é😀x", 8)
+}
+
+test "the matcher's windows, filters and exact flag" {
+    let filtered: Vec<str> = ["docs/entries/overview.md", "src/other.ts"]
+    assert fuzzy_match("entries.ts", filtered[0]) == .None
+    assert fuzzy_match("AppShell", filtered[1]) == .None
+    let vectors: Vec<(str, str, u64, bool)> = [
+        ("entries.ts", "src/palette/entries.ts", 168, false)
+        ("entries.ts", "src/palette/entries.test.ts", 163, false)
+        ("appshell", "web/src/app_shell.rs", 131, false)
+        ("fb", "FooBar.rs", 34, false)
+        ("fb", "offbeat.rs", 32, false)
+        ("she", "zshell.rs", 48, false)
+        ("she", "zsxhxe.rs", 38, false)
+        ("AppShell", "src/appShell.ts", 132, false)
+        ("AppShell", "src/AppShell.tsx", 136, false)
+        ("src/appshell", "src/appShell.ts", 208, false)
+        ("target", "target.rs", 108, false)
+        ("target", "zzz_0_target.rs", 100, false)
+        ("target.rs", "target.rs", 168, true)
+        ("target.rs", "Target.rs", 156, false)
+        ("a", "a", 36, true)
+        ("a", "A", 24, false)
+        ("a", "ba", 16, false)
+        ("a", "b_a", 20, false)
+        ("éa", "xx/éa", 36, false)
+        ("ob", "oob", 39, false)
+        ("abcdefghijklm", "abcdefghijklm", 228, true)
+        ("abcdefghijklmn", "abcdefghijklmn", 244, true)
+    ]
+    for v in vectors { assert fuzzy_match(v.0, v.1) == .Some((v.2, v.3)) }
+    assert fuzzy_match("abc", "a${"z".repeat(1100)}bc") == .Some((20, false))
+    assert fuzzy_match("", "anything") == .Some((0, false))
+}
+
+test "an exact basename beats a longer path that contains it" {
+    let hits = search_names(fx_tree(["src/palette/entries.test.ts", "src/palette/entries.ts", "docs/entries/overview.md"]), "entries.ts", 10)
+    assert hits.matches[0].path == "src/palette/entries.ts"
+}
+
+test "a camel hump and a missing underscore still match" {
+    assert search_names(fx_tree(["web/src/app_shell.rs"]), "appshell", 10).matches.len() == 1
+}
+
+test "camel humps and consecutive runs rank first" {
+    assert search_names(fx_tree(["FooBar.rs", "offbeat.rs"]), "fb", 10).matches[0].path == "FooBar.rs"
+    assert search_names(fx_tree(["zshell.rs", "zsxhxe.rs"]), "she", 10).matches[0].path == "zshell.rs"
+}
+
+test "case and spaces are ignored but the exact spelling ranks first" {
+    let paths = fx_tree(["src/appShell.ts", "src/AppShell.tsx", "src/other.ts"])
+    assert fx_match_paths(search_names(paths, "AppShell", 10)) == ["src/AppShell.tsx", "src/appShell.ts"]
+    assert search_names(paths, "app shell", 10).matches.len() == 2
+    assert search_names(paths, "./SRC/appshell", 10).matches.len() == 2
+}
+
+test "a basename with spaces typed exactly earns the exact bonus" {
+    assert name_score("docs/Release Notes.md", needle_of("Release Notes.md"), 0, false, false) == BASENAME_BONUS + EXACT_BONUS - 1
+}
+
+test "an empty query invents no hits" {
+    assert search_names(fx_tree(["a.rs"]), "  ", 10).matches.is_empty()
+}
+
+test "a limited result keeps the full ranking and its tie order" {
+    let paths: Vec<str> = []
+    for i in 0u64..150 {
+        let n = if i < 10 { "00$i" } else if i < 100 { "0$i" } else { "$i" }
+        paths.push(if i % 3 == 0 { "src/$n/entries.ts" } else if i % 3 == 1 { "src/entries/$n.ts" } else { "entries/$n/entries.test.ts" })
+    }
+    let tree = fx_tree(paths)
+    tree.entries[0].ignored = true
+    tree.entries[1].kind = .Directory
+    for query in ["entries", "entries.ts", "src/entries", "missing"] {
+        let full = search_names(tree, query, MAX_SEARCH_RESULTS)
+        assert !full.truncated
+        for limit in [1u64, 2, 17, 100, 149, MAX_SEARCH_RESULTS] {
+            let limited = search_names(tree, query, limit)
+            let n = std.num.min(limit, full.matches.len())
+            assert limited.matches == full.matches.slice(0, n)
+            assert limited.truncated == (full.matches.len() > limit)
+        }
+    }
+    tree.truncated = true
+    assert search_names(tree, "missing", MAX_SEARCH_RESULTS).truncated
+}

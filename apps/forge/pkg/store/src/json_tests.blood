@@ -1,0 +1,244 @@
+namespace store
+
+// Every golden string is what `serde_json` writes for the same value through the Rust daemon's
+// own types (`crates/wire-gold`): a JSON column written here must read there, byte for byte.
+
+priv const GOLD_ARTIFACTS: str = r#"[{"kind":"Plan","value":"step 1, step 2"},{"kind":"FileReference","value":"a\"b\\c/d\ne\tf\u0001é😀"},{"kind":"StructuredJson","value":"{\"a\":1}"}]"#
+
+priv const GOLD_GIT_CONTEXT: str = r#"{"repo_path":"/tmp/repo","branch":"main","commit":null}"#
+
+priv const GOLD_NO_ARTIFACTS: str = r#"[]"#
+
+priv const GOLD_SHARE_0: str = r#"{"kind":"link"}"#
+
+priv const GOLD_SHARE_1: str = r#"{"kind":"run","command":"pnpm install && echo \"done\"","timeout_secs":600}"#
+
+priv const GOLD_SHARE_2: str = r#"{"kind":"copy"}"#
+
+priv const GOLD_SHARE_3: str = r#"{"kind":"clone"}"#
+
+priv const GOLD_ACTION_0_SPEC: str = r#"{"cwd":"web","single_instance":true,"ready":{"kind":"port","timeout_secs":60},"port":{"base":5173,"per_worktree":true},"depends_on":["00000000-0000-7000-8000-000000000031"],"source":{"kind":"repo","file_hash":"abababababababababababababababababababababababababababababababab"},"gate":true}"#
+
+priv const GOLD_ACTION_1_SPEC: str = r#"{"cwd":null,"single_instance":false,"ready":{"kind":"none"},"port":null,"depends_on":[],"source":{"kind":"manual"},"gate":false}"#
+
+priv const GOLD_ACTION_2_SPEC: str = r#"{"cwd":null,"single_instance":true,"ready":{"kind":"output","pattern":"Listening on \"http\"","timeout_secs":30},"port":null,"depends_on":[],"source":{"kind":"detected"},"gate":false}"#
+
+priv const GOLD_ARGS: str = r#"["--model","a\"b\\c/d\ne\tf\u0001é😀",""]"#
+
+priv const GOLD_NO_ARGS: str = r#"[]"#
+
+priv const GOLD_TARGET_WORKSPACE: str = r#"{"kind":"workspace","workspace_id":"00000000-0000-7000-8000-000000000002","base":"main"}"#
+
+priv const GOLD_TARGET_PR: str = r#"{"kind":"pull_request","workspace_id":"00000000-0000-7000-8000-000000000002","number":42,"base":null}"#
+
+priv const GOLD_COVERAGE_FULL: str = r#"{"included":["a.rs"],"excluded":["b.rs"],"truncated":[],"redactions":1,"notes":["n"],"rules":["money"],"withheld":[],"unverified":2,"proposed":4,"without_reachability":1,"hypotheses":[{"hypothesis":"TransitionCleanup","reason":"diff: pending ×2"},{"hypothesis":"Billing","reason":"repo"}],"acknowledged_scope":"- No Windows support.","intent":{"sources":["spec.md"],"bytes":120,"truncated":true},"late":3}"#
+
+priv const GOLD_COVERAGE_MIN: str = r#"{"included":["a.rs"],"excluded":[],"truncated":[],"redactions":1,"notes":[],"rules":["money"],"withheld":[],"unverified":0,"proposed":0,"without_reachability":0,"hypotheses":[],"acknowledged_scope":null,"intent":null,"late":null}"#
+
+priv const GOLD_DIAGRAMS: str = r#"[{"kind":"sequence","title":"flow \"x\"","nodes":[{"id":"a","label":"A"},{"id":"b","label":"a\"b\\c/d\ne\tf\u0001é😀"}],"edges":[{"from":"a","to":"b","label":""},{"from":"b","to":"a","label":"back"}]}]"#
+
+priv const GOLD_SANDBOX_TARGETS: str = r#"[{"name":"lint","exit_code":0,"duration_ms":5,"timed_out":false,"stdout":"out","stderr":"err"},{"name":"test","exit_code":null,"duration_ms":7,"timed_out":true,"stdout":"a\"b\\c/d\ne\tf\u0001é😀","stderr":""},{"name":"build","exit_code":-1,"duration_ms":0,"timed_out":false,"stdout":"","stderr":"x"}]"#
+
+priv const GOLD_SPEC_FULL: str = r#"{"id":"00000000-0000-7000-8000-000000000050","project_id":"00000000-0000-7000-8000-000000000001","workspace_id":"00000000-0000-7000-8000-000000000002","name":"cache","stage":"result_gate","draft":"tech_doc","route":"full","source":{"kind":"inline","reference":"","sha256":"ab"},"planner":{"provider":"claude","profile":null,"effort":"high","model":null},"coder":{"provider":"opencode","profile":"00000000-0000-7000-8000-000000000041","effort":null,"model":"m"},"options":{"placement":{"kind":"worktree","branch":"spec/cache","base":"main"},"delivery":"draft_pr","rounds":3,"forge_review":true,"session_per_stage":true,"publish_spec":false,"publish_report":true,"checks_offline":false},"sessions":[{"role":"drafter","session_id":"00000000-0000-7000-8000-000000000003","stage":"drafting","round":0},{"role":"coder","session_id":"00000000-0000-7000-8000-000000000004","stage":"executing","round":2}],"coder_workspace_id":"00000000-0000-7000-8000-000000000002","base_commit":"9f1c","dirty_at_launch":["x.rs"],"ledger_run":"00000000-0000-7000-8000-000000000060","tasks":["00000000-0000-7000-8000-000000000061","00000000-0000-7000-8000-000000000062"],"current_task":1,"round":2,"gate":{"command":"bun test","action_id":"00000000-0000-7000-8000-000000000030"},"checks":[{"criterion":"c1","task":1,"round":2,"command":"bun test","exit_code":0,"timed_out":false,"not_verified":null,"not_sandboxed":"no sandbox","duration_ms":12,"log":"a\"b\\c/d\ne\tf\u0001é😀"}],"deviations":["d"],"review_id":"00000000-0000-7000-8000-000000000005","spec_sha256":"s","plan_sha256":null,"has_research":true,"has_plan":true,"has_report":false,"spec_artifact_url":null,"report_artifact_url":"https://x","outcome":"done_with_concerns","manual_checked":["m"],"attention":null,"last_reason":"why","spec_warnings":["w"],"spec_changes":{"added":["a"],"removed":[],"changed":["c"]},"suggested_risks":[{"hypothesis":"RaceCondition","reason":"r"}],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T03:04:05.123456789Z"}"#
+
+priv const GOLD_SPEC_MIN: str = r#"{"id":"00000000-0000-7000-8000-000000000051","project_id":"00000000-0000-7000-8000-000000000001","workspace_id":"00000000-0000-7000-8000-000000000002","name":"cache","stage":"drafting","draft":null,"route":"standard","source":{"kind":"file","reference":"/a b","sha256":null},"planner":{"provider":"claude","profile":null,"effort":null,"model":null},"coder":{"provider":"claude","profile":null,"effort":null,"model":null},"options":{"placement":{"kind":"checkout"},"delivery":"no_commit","rounds":1,"forge_review":false,"session_per_stage":false,"publish_spec":false,"publish_report":false,"checks_offline":false},"sessions":[],"coder_workspace_id":null,"base_commit":null,"dirty_at_launch":[],"ledger_run":null,"tasks":[],"current_task":0,"round":0,"gate":null,"checks":[],"deviations":[],"review_id":null,"spec_sha256":null,"plan_sha256":null,"has_research":false,"has_plan":false,"has_report":false,"spec_artifact_url":null,"report_artifact_url":null,"outcome":null,"manual_checked":[],"attention":null,"last_reason":null,"spec_warnings":[],"spec_changes":null,"suggested_risks":[],"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#
+
+
+priv fn tid(n: u64) -> proto.Id { proto.Id { hi: 0x7000, lo: 0x8000000000000000 + n } }
+
+priv fn ts(text: str) -> proto.Timestamp { proto.Timestamp { text: text.clone() } }
+
+// A quote, a backslash, a slash, a newline, a tab, a control character, DEL and non-ASCII text:
+// every escaping rule serde_json has.
+priv fn tricky() -> str {
+    let s = "a\"b\\c/d\ne\tf"
+    s.push(std.text.from_utf8([1u8, 127u8]) ?? "")
+    s.push("é😀")
+    s
+}
+
+test "artifacts and git context are written as serde writes them" {
+    let artifacts = [proto.ContextArtifactRef { kind: .Plan, value: "step 1, step 2" }, proto.ContextArtifactRef { kind: .FileReference, value: tricky() }, proto.ContextArtifactRef { kind: .StructuredJson, value: "{\"a\":1}" }]
+    assert encode_artifacts(artifacts) == GOLD_ARTIFACTS
+    assert decode_artifacts(GOLD_ARTIFACTS)? == artifacts
+    assert encode_artifacts([]) == GOLD_NO_ARTIFACTS
+    let git = proto.GitContextRef { repo_path: "/tmp/repo", branch: .Some("main"), commit: .None }
+    assert encode_git_context(git) == GOLD_GIT_CONTEXT
+    assert decode_git_context(GOLD_GIT_CONTEXT)? == git
+}
+
+test "share strategies are written as serde writes them" {
+    let strategies: Vec<proto.ShareStrategy> = [.Link, .Run { command: "pnpm install && echo \"done\"", timeout_secs: 600 }, .Copy, .Clone]
+    let gold = [GOLD_SHARE_0, GOLD_SHARE_1, GOLD_SHARE_2, GOLD_SHARE_3]
+    for i in 0..strategies.len() {
+        assert encode_share_strategy(strategies[i]) == gold[i]
+        assert decode_share_strategy(gold[i])? == strategies[i]
+    }
+}
+
+priv fn action_specs() -> Vec<ActionSpec> {
+    [
+        ActionSpec { cwd: .Some("web"), single_instance: true, ready: .Port { timeout_secs: 60 }, port: .Some(proto.ActionPort { base: 5173, per_worktree: true }), depends_on: [tid(49)], source: .Repo { file_hash: "ab".repeat(32) }, gate: true }
+        ActionSpec { single_instance: false, source: .Manual }
+        ActionSpec { single_instance: true, ready: .Output { pattern: "Listening on \"http\"", timeout_secs: 30 }, source: .Detected }
+    ]
+}
+
+test "an action's spec column is written as serde writes the private Spec" {
+    let specs = action_specs()
+    let gold = [GOLD_ACTION_0_SPEC, GOLD_ACTION_1_SPEC, GOLD_ACTION_2_SPEC]
+    for i in 0..specs.len() {
+        assert encode_action_spec(specs[i]) == gold[i]
+        let back = decode_action_spec(gold[i])?
+        assert encode_action_spec(back) == gold[i]
+    }
+}
+
+test "an action spec missing its defaulted fields still reads" {
+    let spec = decode_action_spec("{\"single_instance\":true,\"source\":{\"kind\":\"manual\"},\"ready\":{\"kind\":\"http\",\"url\":\"x\"}}")?
+    assert spec.cwd == .None
+    assert spec.ready == .None
+    assert spec.depends_on.is_empty()
+    assert !spec.gate
+    assert (try decode_action_spec("{\"source\":{\"kind\":\"manual\"}}")).is_err()
+}
+
+test "profile arguments are written as serde writes a string list" {
+    let args = ["--model", tricky(), ""]
+    assert json_strings(args) == GOLD_ARGS
+    assert decode_strings("args", GOLD_ARGS)? == args
+    assert json_strings([]) == GOLD_NO_ARGS
+}
+
+priv fn coverage_full() -> proto.Coverage {
+    proto.Coverage {
+        included: ["a.rs"]
+        excluded: ["b.rs"]
+        redactions: 1
+        notes: ["n"]
+        rules: ["money"]
+        unverified: 2
+        proposed: 4
+        without_reachability: 1
+        hypotheses: [proto.HypothesisChoice { hypothesis: .TransitionCleanup, reason: "diff: pending ×2" }, proto.HypothesisChoice { hypothesis: .Repository("Billing"), reason: "repo" }]
+        acknowledged_scope: .Some("- No Windows support.")
+        intent: .Some(proto.IntentCoverage { sources: ["spec.md"], bytes: 120, truncated: true })
+        late: .Some(3)
+    }
+}
+
+priv fn diagrams() -> Vec<proto.Diagram> {
+    [proto.Diagram { kind: .Sequence, title: "flow \"x\"", nodes: [proto.DiagramNode { id: "a", label: "A" }, proto.DiagramNode { id: "b", label: tricky() }], edges: [proto.DiagramEdge { from: "a", to: "b", label: "" }, proto.DiagramEdge { from: "b", to: "a", label: "back" }] }]
+}
+
+test "a review run's JSON columns are written as serde writes them" {
+    let ws: proto.ReviewTarget = .Workspace { workspace_id: tid(2), base: .Some("main") }
+    let pr: proto.ReviewTarget = .PullRequest { workspace_id: tid(2), number: 42, base: .None }
+    assert encode_review_target(ws) == GOLD_TARGET_WORKSPACE
+    assert encode_review_target(pr) == GOLD_TARGET_PR
+    assert decode_review_target(GOLD_TARGET_WORKSPACE)? == ws
+    assert decode_review_target(GOLD_TARGET_PR)? == pr
+    assert encode_coverage(coverage_full()) == GOLD_COVERAGE_FULL
+    assert decode_coverage(GOLD_COVERAGE_FULL)? == coverage_full()
+    let min = proto.Coverage { included: ["a.rs"], redactions: 1, rules: ["money"] }
+    assert encode_coverage(min) == GOLD_COVERAGE_MIN
+    assert decode_coverage(GOLD_COVERAGE_MIN)? == min
+    assert encode_diagrams(diagrams()) == GOLD_DIAGRAMS
+    assert decode_diagrams(GOLD_DIAGRAMS)? == diagrams()
+    assert encode_diagrams([]) == "[]"
+}
+
+test "coverage from before its defaulted fields still reads" {
+    let old = decode_coverage("{\"included\":[],\"excluded\":[],\"truncated\":[],\"redactions\":0,\"notes\":[]}")?
+    assert old == proto.Coverage {}
+    assert (try decode_coverage("{\"included\":[]}")).is_err()
+}
+
+test "sandbox targets are written as serde writes them" {
+    let targets = [
+        proto.SandboxTarget { name: "lint", exit_code: .Some(0), duration_ms: 5, stdout: "out", stderr: "err" }
+        proto.SandboxTarget { name: "test", exit_code: .None, duration_ms: 7, timed_out: true, stdout: tricky(), stderr: "" }
+        proto.SandboxTarget { name: "build", exit_code: .Some(-1), duration_ms: 0, stdout: "", stderr: "x" }
+    ]
+    assert encode_sandbox_targets(targets) == GOLD_SANDBOX_TARGETS
+    assert decode_sandbox_targets(GOLD_SANDBOX_TARGETS)? == targets
+}
+
+priv fn pick(provider: str) -> proto.AgentPick { proto.AgentPick { provider: provider.clone() } }
+
+priv fn spec_full() -> proto.SpecRunView {
+    proto.SpecRunView {
+        id: tid(80)
+        project_id: tid(1)
+        workspace_id: tid(2)
+        name: "cache"
+        stage: .ResultGate
+        draft: .Some(.TechDoc)
+        route: .Full
+        source: proto.SourceRef { kind: "inline", reference: "", sha256: .Some("ab") }
+        planner: proto.AgentPick { provider: "claude", effort: .Some("high") }
+        coder: proto.AgentPick { provider: "opencode", profile: .Some(tid(65)), model: .Some("m") }
+        options: proto.SpecOptions { placement: .Worktree { branch: "spec/cache", base: .Some("main") }, delivery: .DraftPr, rounds: 3, forge_review: true, session_per_stage: true, publish_report: true }
+        sessions: [proto.SpecSession { role: .Drafter, session_id: tid(3), stage: .Drafting }, proto.SpecSession { role: .Coder, session_id: tid(4), stage: .Executing, round: 2 }]
+        coder_workspace_id: .Some(tid(2))
+        base_commit: .Some("9f1c")
+        dirty_at_launch: ["x.rs"]
+        ledger_run: .Some(tid(96))
+        tasks: [tid(97), tid(98)]
+        current_task: 1
+        round: 2
+        gate: .Some(proto.GateCheck { command: "bun test", action_id: .Some(tid(48)) })
+        checks: [proto.CheckRecord { criterion: "c1", task: 1, round: 2, command: "bun test", exit_code: .Some(0), not_sandboxed: .Some("no sandbox"), duration_ms: 12, log: tricky() }]
+        deviations: ["d"]
+        review_id: .Some(tid(5))
+        spec_sha256: .Some("s")
+        has_research: true
+        has_plan: true
+        report_artifact_url: .Some("https://x")
+        outcome: .Some(.DoneWithConcerns)
+        manual_checked: ["m"]
+        last_reason: .Some("why")
+        spec_warnings: ["w"]
+        spec_changes: .Some(proto.CriteriaDiff { added: ["a"], changed: ["c"] })
+        suggested_risks: [proto.HypothesisChoice { hypothesis: .RaceCondition, reason: "r" }]
+        created_at: ts(T0)
+        updated_at: ts("2026-01-02T03:04:05.123456789Z")
+    }
+}
+
+priv fn spec_min() -> proto.SpecRunView {
+    proto.SpecRunView {
+        id: tid(81)
+        project_id: tid(1)
+        workspace_id: tid(2)
+        name: "cache"
+        stage: .Drafting
+        source: proto.SourceRef { kind: "file", reference: "/a b" }
+        planner: pick("claude")
+        coder: pick("claude")
+        options: proto.SpecOptions { placement: .Checkout, rounds: 1 }
+        created_at: ts(T0)
+        updated_at: ts(T0)
+    }
+}
+
+test "a spec run's metadata is written as serde writes the whole view" {
+    assert encode_spec_run(spec_full()) == GOLD_SPEC_FULL
+    assert decode_spec_run(GOLD_SPEC_FULL)? == spec_full()
+    assert encode_spec_run(spec_min()) == GOLD_SPEC_MIN
+    assert decode_spec_run(GOLD_SPEC_MIN)? == spec_min()
+}
+
+test "a spec run from before its defaulted fields still reads" {
+    let old = decode_spec_run("{\"id\":\"00000000-0000-7000-8000-000000000051\",\"project_id\":\"00000000-0000-7000-8000-000000000001\",\"workspace_id\":\"00000000-0000-7000-8000-000000000002\",\"name\":\"cache\",\"stage\":\"drafting\",\"source\":{\"kind\":\"file\",\"reference\":\"/a b\"},\"planner\":{\"provider\":\"claude\"},\"coder\":{\"provider\":\"claude\"},\"options\":{\"placement\":{\"kind\":\"checkout\"},\"rounds\":1},\"created_at\":\"$T0\",\"updated_at\":\"$T0\"}")?
+    assert old == spec_min()
+}
+
+test "a review request is written as serde writes it" {
+    let none = proto.ReviewRequest {}
+    assert encode_review_request(none) == "{\"tier\":null,\"preset\":null,\"instructions\":null,\"options\":{\"model\":null,\"effort\":null},\"reviewers\":{\"reference\":null,\"count\":null,\"hypotheses\":[]},\"profile_id\":null}"
+    assert decode_review_request("{}")? == none
+    let full = proto.ReviewRequest { tier: .Some(.Deep), preset: .Some("security"), instructions: .Some(tricky()), options: proto.AgentLaunchOptions { model: .Some("opus"), effort: .Some("high") }, reviewers: proto.ReviewerOptions { reference: .Some("main"), count: .Some(3), hypotheses: [.Idempotency, .Repository("Billing")] }, profile_id: .Some(tid(65)) }
+    assert decode_review_request(encode_review_request(full))? == full
+    assert decode_review_request("{\"tier\":\"apex\"}")?.tier == .Some(.Deep)
+}

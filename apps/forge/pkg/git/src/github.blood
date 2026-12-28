@@ -1,0 +1,763 @@
+/// Pull requests and issues through the `gh` CLI, which reuses the user's GitHub auth,
+/// Enterprise included, and keeps tokens out of the daemon. Every call is non-interactive,
+/// captured, bounded by the caller's budget, and killed and reaped when that runs out.
+namespace git
+
+pub const GH_TIMEOUT_MS: u64 = 60_000
+/// UTF-8 bytes kept of a pull request body.
+pub const MAX_PR_BODY: u64 = 4_000
+/// The largest issue body a spec run keeps.
+pub const MAX_ISSUE_BYTES: u64 = 48 * 1024
+/// Longest commit message body a merge context keeps.
+pub const MAX_COMMIT_BODY_BYTES: u64 = 4 * 1024
+const MAX_COMMIT_HEADLINE_BYTES: u64 = 1024
+/// Commits a merge context reads; `commits_total` counts the rest.
+const MERGE_CONTEXT_COMMITS: u64 = 100
+
+pub const ASSIGNED_QUERY: str = "is:open is:pr assignee:@me archived:false"
+pub const REVIEW_REQUESTED_QUERY: str = "is:open is:pr review-requested:@me archived:false"
+pub const AUTHORED_QUERY: str = "is:open is:pr author:@me archived:false"
+
+const PR_FIELDS: str = "fragment PrFields on PullRequest {\n  number title url body isDraft createdAt updatedAt\n  author { login }\n  repository { nameWithOwner }\n  baseRefName headRefName reviewDecision\n  additions deletions changedFiles\n  comments { totalCount }\n  labels(first: 8) { nodes { name color } }\n  assignees(first: 8) { nodes { login } }\n  reviewRequests(first: 8) {\n    nodes { requestedReviewer { ... on User { login } ... on Team { slug } } }\n  }\n}\n"
+
+@derive(Eq, Show)
+pub struct GhCli {
+    /// A path is launched as is; a bare name is searched along `path_entries`.
+    pub executable: str = "gh"
+    pub timeout_ms: u64 = GH_TIMEOUT_MS
+    /// The login shell's `PATH`, which the daemon resolves: a GUI launched from Finder inherits
+    /// `/usr/bin:/bin:/usr/sbin:/sbin`, where a Homebrew `gh` is not found. It is also the
+    /// child's `PATH`, since `gh` shells out to `git`. Empty leaves the environment alone.
+    pub path_entries: Vec<str> = []
+}
+
+/// The program launched: the executable when it names a path, else the first executable match
+/// along `path_entries`, else the bare name so the inherited `PATH` still gets its turn.
+pub fn GhCli.program(cli: GhCli) -> str needs { std.sys.Fs } {
+    if cli.executable.contains("/") { return cli.executable.clone() }
+    for dir in cli.path_entries {
+        let candidate = std.path.join(dir, cli.executable)
+        if is_executable_file(candidate) { return candidate }
+    }
+    cli.executable.clone()
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    st.kind is .File && (st.mode.to_u32() & 0o111) != 0
+}
+
+/// Coordinates parsed from a remote URL; the host is not classified, which is the daemon's
+/// decision (`github.com` plus the configured Enterprise hosts).
+@derive(Eq, Show, Hash)
+pub struct GhRepo {
+    pub host: str
+    pub owner: str
+    pub name: str
+}
+
+pub fn GhRepo.name_with_owner(r: GhRepo) -> str { "${r.owner}/${r.name}" }
+
+/// What `gh pr create` printed.
+@derive(Eq, Show)
+pub struct CreatedPullRequest {
+    pub url: str
+}
+
+/// A listed pull request, before the daemon maps it and derives the viewer's relations.
+@derive(Eq, Show)
+pub struct GhPullRequest {
+    pub host: str
+    pub repository: str
+    pub number: u32
+    pub title: str = ""
+    pub body: str = ""
+    pub body_truncated: bool = false
+    pub url: str = ""
+    pub author: str = ""
+    pub base_ref: str = ""
+    pub head_ref: str = ""
+    pub is_draft: bool = false
+    pub review_decision: Option<proto.ReviewDecision> = .None
+    pub labels: Vec<proto.PullRequestLabel> = []
+    pub assignees: Vec<str> = []
+    pub review_requests: Vec<str> = []
+    /// Found by the `review-requested:@me` search, which also counts a request to a team the
+    /// viewer belongs to; `review_requests` names only the team.
+    pub viewer_review_requested: bool = false
+    pub additions: u32 = 0
+    pub deletions: u32 = 0
+    pub changed_files: u32 = 0
+    pub comment_count: u32 = 0
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+/// One host's GraphQL answer.
+@derive(Eq, Show)
+pub struct PullRequestPage {
+    pub pull_requests: Vec<GhPullRequest> = []
+    pub viewer: Option<str> = .None
+    /// `(repository identity, GraphQL message)` for the parts that failed.
+    pub failures: Vec<(str, str)> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum PullRequestLifecycle {
+    Open
+    Closed
+    Merged
+    /// A state GitHub added after this build.
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct SinglePullRequest {
+    pub viewer: Option<str> = .None
+    /// None when the repository or number does not exist, or the viewer cannot see it.
+    pub found: Option<(GhPullRequest, PullRequestLifecycle)> = .None
+    /// GitHub's own words when `found` is none.
+    pub message: Option<str> = .None
+    /// GitHub merges or queues it once its required checks pass.
+    pub auto_merge: bool = false
+}
+
+@derive(Eq, Show)
+pub struct MergeContextRead {
+    pub found: Option<(proto.MergeContext, PullRequestLifecycle)> = .None
+    pub message: Option<str> = .None
+}
+
+/// A captured `gh` run; a non-zero exit is still an answer here.
+@derive(Eq, Show)
+pub struct GhOutput {
+    pub stdout: str
+    pub stderr: str
+    pub status: i32
+}
+
+priv fn gh_failure(o: GhOutput, cli: GhCli, args: [str]) -> Error {
+    command_failed(cli, args, o.status, if o.stderr.trim().is_empty() { o.stdout } else { o.stderr })
+}
+
+priv fn command_failed(cli: GhCli, args: [str], status: i32, stderr: str) -> Error {
+    let full: Vec<str> = [cli.executable.clone()]
+    for a in args {
+        full.push(a.clone())
+    }
+    Error.CommandFailed { args: full, status, stderr: stderr.trim() }
+}
+
+priv fn command_detail(o: GhOutput, fallback: str) -> str {
+    if !o.stderr.trim().is_empty() { return "$fallback: ${o.stderr.trim()}" }
+    if !o.stdout.trim().is_empty() { return "$fallback: ${o.stdout.trim()}" }
+    fallback.clone()
+}
+
+/// Run `gh` with `args`, in `cwd` unless it is empty.
+pub fn run_gh(cli: GhCli, cwd: str, args: [str]) -> GhOutput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let env: Vec<(str, str)> = [
+        ("GH_PROMPT_DISABLED", "1")
+        ("GIT_TERMINAL_PROMPT", "0")
+        ("GH_NO_UPDATE_NOTIFIER", "1")
+        ("NO_COLOR", "1")
+        ("GH_PAGER", "cat")
+    ]
+    if !cli.path_entries.is_empty() {
+        env.push(("PATH", std.text.join(cli.path_entries, ":")))
+    }
+    let owned: Vec<str> = []
+    for a in args {
+        owned.push(a.clone())
+    }
+    let spec = proc.Spec {
+        program: cli.program()
+        args: owned
+        cwd: cwd.clone()
+        env: proc.overlay(env)
+        timeout_ms: cli.timeout_ms
+        stdout_cap: MAX_CAPTURE_BYTES
+        stderr_cap: MAX_CAPTURE_BYTES
+    }
+    let out = match (try proc.run(spec)) {
+        .Ok(o) => o
+        .Err(e) => fail Error.Io(e)
+    }
+    if out.timed_out { fail Error.Timeout { timeout_ms: cli.timeout_ms } }
+    if out.truncated { fail Error.OutputLimit { limit: MAX_CAPTURE_BYTES } }
+    let status: i32 = if out.status is .Code(c) { c.to_i32() } else { -1 }
+    GhOutput { stdout: out.stdout_text(), stderr: out.stderr_text(), status }
+}
+
+/// `create_pull_request_with_cli` with the default `gh`.
+pub fn create_pull_request(repo: str, title: str, body: str, base: Option<str>) -> CreatedPullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    create_pull_request_with_cli(GhCli {}, repo, title, body, base, false)?
+}
+
+/// Open a pull request from the current branch of `repo`, assigned to the account `gh` is
+/// signed in as.
+pub fn create_pull_request_with_cli(cli: GhCli, repo: str, title: str, body: str, base: Option<str>, draft: bool) -> CreatedPullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let heading = title.trim()
+    if heading.is_empty() { fail command_failed(cli, ["pr", "create"], -1, "pull request title is empty") }
+    let args: Vec<str> = ["pr", "create", "--title", heading, "--body", body.clone(), "--assignee", "@me"]
+    if base is .Some(b) && !b.is_empty() {
+        args.push("--base")
+        args.push(b.clone())
+    }
+    if draft { args.push("--draft") }
+    let out = run_gh(cli, repo, args)?
+    if out.status != 0 { fail gh_failure(out, cli, args) }
+    let url = out.stdout.trim()
+    let lines = out.stdout.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if lines[i].starts_with("http://") || lines[i].starts_with("https://") {
+            url = lines[i].trim()
+            break
+        }
+    }
+    if url.is_empty() { fail command_failed(cli, args, 0, "gh pr create produced no URL") }
+    CreatedPullRequest { url }
+}
+
+/// An issue as Markdown: its title, link and body, the body cut at `MAX_ISSUE_BYTES` and said
+/// so. `reference` is `123`, `#123` or the issue's URL, and goes after `--`.
+pub fn issue_markdown(cli: GhCli, repo: str, reference: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let number = trim_start_all(reference.trim(), "#")
+    let args = ["issue", "view", "--json", "title,body,url", "--", number]
+    let out = run_gh(cli, repo, args)?
+    if out.status != 0 { fail gh_failure(out, cli, args) }
+    let issue = match (try std.json.Value.parse(out.stdout.trim())) {
+        .Ok(v) => v
+        .Err(e) => fail command_failed(cli, args, 0, "unreadable issue JSON: ${e.format()}")
+    }
+    let title = json_str(issue, "title") ?? fail command_failed(cli, args, 0, "unreadable issue JSON: missing title")
+    let url = json_str(issue, "url") ?? fail command_failed(cli, args, 0, "unreadable issue JSON: missing url")
+    let body = json_str(issue, "body") ?? ""
+    if body.len() > MAX_ISSUE_BYTES {
+        body = clip_utf8(body, MAX_ISSUE_BYTES)
+        body.push("\n\n(truncated by Forge)")
+    }
+    "# ${title.trim()}\n\nIssue: $url\n\n$body\n"
+}
+
+priv fn trim_start_all(s: str, prefix: str) -> str {
+    let at: u64 = 0
+    while s[at..].starts_with(prefix) { at += prefix.len() }
+    s[at..].clone()
+}
+
+
+/// Host and `owner/name` from scp-style SSH, HTTPS, `ssh://` or `git://` remote URLs.
+pub fn parse_remote_url(url: str) -> Option<GhRepo> {
+    let text = url.trim()
+    if text.is_empty() { return .None }
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return .None }
+    }
+    let scheme_at = text.find("://") ?? std.u64.MAX
+    let authority = ""
+    let path = ""
+    if scheme_at != std.u64.MAX {
+        let scheme_text = text[..scheme_at].clone()
+        let scheme = std.text.ascii_lower_str(scheme_text)
+        if !(scheme == "http" || scheme == "https" || scheme == "ssh" || scheme == "git") { return .None }
+        let rest = text[scheme_at + 3..].clone()
+        let slash = rest.find("/") ?? return .None
+        authority = rest[..slash].clone()
+        path = rest[slash + 1..].clone()
+    } else {
+        let colon = text.find(":") ?? return .None
+        authority = text[..colon].clone()
+        if authority.contains("/") || authority.is_empty() { return .None }
+        path = text[colon + 1..].clone()
+    }
+    let host = match (try std.text.rsplit_once(authority, "@")) {
+        .Ok(pair) => pair.after.clone()
+        .Err(_) => authority.clone()
+    }
+    if host.is_empty() { return .None }
+    let parts = trim_end_all(trim_start_all(path, "/"), "/").split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+    let name = after_suffix(parts[1], ".git")
+    if name.is_empty() { return .None }
+    .Some(GhRepo { host, owner: parts[0].clone(), name })
+}
+
+priv fn after_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+/// Which pull requests a listing asks for besides the open ones of the listed repositories.
+@derive(Copy, Eq, Show)
+pub struct Listing {
+    /// Also search every repository the account can see for pull requests assigned to,
+    /// review-requested from, or authored by the viewer.
+    pub include_all_repos: bool = false
+    /// Add a `repo:` qualifier per listed repository to those searches, so their 50 results
+    /// are not spent elsewhere.
+    pub narrow_searches: bool = false
+}
+
+/// `list_pull_requests_with_cli` with the default `gh` and `timeout_ms`.
+pub fn list_pull_requests(repos: [GhRepo], include_all_repos: bool, timeout_ms: u64) -> PullRequestPage needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    list_pull_requests_with_cli(GhCli { timeout_ms }, repos, Listing { include_all_repos })?
+}
+
+/// Open pull requests of `repos`, all on one host, in one GraphQL query, plus the searches
+/// `listing` asks for. `gh api graphql` exits non-zero while still returning usable `data`, so stdout is
+/// parsed whatever the exit, and only a response without data fails.
+pub fn list_pull_requests_with_cli(cli: GhCli, repos: [GhRepo], listing: Listing) -> PullRequestPage needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    if repos.is_empty() { return PullRequestPage {} }
+    let host = repos[0].host.clone()
+    for r in repos {
+        if host.is_empty() || !std.text.eq_ignore_ascii_case(r.host, host) {
+            fail command_failed(cli, ["api", "graphql"], -1, "list_pull_requests requires non-empty repositories from one host")
+        }
+    }
+    let unique = unique_repositories(repos)
+    let (query, fields) = build_query(unique, listing)
+    let args: Vec<str> = ["api", "graphql", "--hostname", host.clone(), "-f", "query=$query"]
+    for f in fields {
+        args.push(f.clone())
+    }
+    let out = run_gh(cli, "", args)?
+    parse_graphql_response(out, cli, args, host, unique, listing.include_all_repos)?
+}
+
+/// One pull request by number, in any state. One that does not exist is an answer with
+/// `found: none`, because GitHub reports it inside `data`.
+pub fn fetch_pull_request_with_cli(cli: GhCli, repo: GhRepo, number: u32) -> SinglePullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let query = r#"query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $number) { state autoMergeRequest { enabledAt } ...PrFields }
+  }
+}
+"#
+    query.push(PR_FIELDS)
+    let args = single_args(repo, number, query)
+    let out = run_gh(cli, "", args)?
+    parse_single_response(out, cli, args, repo)?
+}
+
+priv fn single_args(repo: GhRepo, number: u32, query: str) -> Vec<str> {
+    ["api", "graphql", "--hostname", repo.host.clone(), "-f", "query=$query", "-f", "owner=${repo.owner}", "-f", "name=${repo.name}", "-F", "number=$number"]
+}
+
+/// What a merge message is drafted from: title, body, head and the first commits with their
+/// authors, bodies cut on a UTF-8 boundary.
+pub fn fetch_merge_context_with_cli(cli: GhCli, repo: GhRepo, number: u32) -> MergeContextRead needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let query = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state title body headRefOid author { login }
+      commits(first: "#
+    query.push("$MERGE_CONTEXT_COMMITS")
+    query.push(r#") {
+        totalCount
+        nodes { commit { messageHeadline messageBody authors(first: 5) { nodes { name email user { login } } } } }
+      }
+    }
+  }
+}
+"#)
+    let args = single_args(repo, number, query)
+    let out = run_gh(cli, "", args)?
+    parse_merge_context_response(out, cli, args)?
+}
+
+/// `gh pr merge`, refused by the host when the head is no longer `head_oid`. It runs with no
+/// working directory and with `--repo`, so no local checkout is read or switched, and
+/// `delete_branch` only deletes the host's branch. Success does not mean merged: on a base
+/// with a merge queue `gh` enables auto-merge or enqueues, exits 0 and ignores the message, so
+/// the caller reads the state back.
+pub fn merge_pull_request_with_cli(cli: GhCli, repo: GhRepo, number: u32, method: proto.MergeMethod, subject: str, body: str, head_oid: str, delete_branch: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let args = merge_args(repo, number, method, subject, body, head_oid, delete_branch)
+    let out = run_gh(cli, "", args)?
+    if out.status != 0 { fail gh_failure(out, cli, args) }
+}
+
+/// Every value rides in `--flag=value` form, so one starting with `-` is never a flag.
+priv fn merge_args(repo: GhRepo, number: u32, method: proto.MergeMethod, subject: str, body: str, head_oid: str, delete_branch: bool) -> Vec<str> {
+    let flag = match method {
+        .Squash => "--squash"
+        .Merge => "--merge"
+        .Rebase => "--rebase"
+    }
+    let args: Vec<str> = ["pr", "merge", "--repo=${repo.host}/${repo.name_with_owner()}", flag]
+    if method.takes_message() {
+        args.push("--subject=$subject")
+        args.push("--body=$body")
+    }
+    args.push("--match-head-commit=$head_oid")
+    if delete_branch { args.push("--delete-branch") }
+    args.push("--")
+    args.push("$number")
+    args
+}
+
+priv fn lifecycle(state: Option<str>) -> PullRequestLifecycle {
+    match state ?? "" {
+        "OPEN" => .Open
+        "CLOSED" => .Closed
+        "MERGED" => .Merged
+        _ => .Unknown
+    }
+}
+
+priv fn unique_repositories(repos: [GhRepo]) -> Vec<GhRepo> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<GhRepo> = []
+    for r in repos {
+        if seen.insert("${std.text.ascii_lower_str(r.owner)}/${std.text.ascii_lower_str(r.name)}") {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// The listing query and its `-f` fields. Owners and names travel as GraphQL variables, never
+/// spliced into the query text.
+priv fn build_query(repos: [GhRepo], listing: Listing) -> (str, Vec<str>) {
+    // GitHub ORs several `repo:` qualifiers.
+    let scope = ""
+    if listing.narrow_searches {
+        for r in repos {
+            scope.push(" repo:${r.name_with_owner()}")
+        }
+    }
+    let variables: Vec<str> = []
+    let fields: Vec<str> = []
+    for i in 0..repos.len() {
+        variables.push("$$p${i}Owner: String!")
+        variables.push("$$p${i}Name: String!")
+        fields.push("-f")
+        fields.push("p${i}Owner=${repos[i].owner}")
+        fields.push("-f")
+        fields.push("p${i}Name=${repos[i].name}")
+    }
+    variables.push("$$reviewRequestedQuery: String!")
+    fields.push("-f")
+    fields.push("reviewRequestedQuery=$REVIEW_REQUESTED_QUERY$scope")
+    if listing.include_all_repos {
+        variables.push("$$assignedQuery: String!")
+        variables.push("$$authoredQuery: String!")
+        fields.push("-f")
+        fields.push("assignedQuery=$ASSIGNED_QUERY$scope")
+        fields.push("-f")
+        fields.push("authoredQuery=$AUTHORED_QUERY$scope")
+    }
+    let query = "query(${std.text.join(variables, ", ")}) {\n  viewer { login }\n"
+    for i in 0..repos.len() {
+        query.push("  p$i: repository(owner: $$p${i}Owner, name: $$p${i}Name) {\n    nameWithOwner\n    pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) {\n      totalCount\n      nodes { ...PrFields }\n    }\n  }\n")
+    }
+    query.push("  reviewRequested: search(query: $$reviewRequestedQuery, type: ISSUE, first: 50) {\n    nodes { ... on PullRequest { ...PrFields } }\n  }\n")
+    if listing.include_all_repos {
+        query.push("  assigned: search(query: $$assignedQuery, type: ISSUE, first: 50) {\n    nodes { ... on PullRequest { ...PrFields } }\n  }\n  authored: search(query: $$authoredQuery, type: ISSUE, first: 50) {\n    nodes { ... on PullRequest { ...PrFields } }\n  }\n")
+    }
+    query.push("  rateLimit { cost remaining resetAt }\n}\n")
+    query.push(PR_FIELDS)
+    (query, fields)
+}
+
+// ---- JSON reading. A null and an absent field are the same: absent.
+
+priv fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = v.get_view(key) ?? return .None
+    if found.is_null() { .None } else { .Some(found.to_owned()) }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let found = json_get(v, key) ?? return .None
+    found.as_str()
+}
+
+priv fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let found = json_get(v, key) ?? return .None
+    found.as_u64()
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let found = json_get(v, key) ?? return .None
+    found.as_bool()
+}
+
+/// The non-null elements of a JSON array.
+priv fn json_items(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let item = list.at_view(i) ?? continue
+        if !item.is_null() { out.push(item.to_owned()) }
+    }
+    out
+}
+
+/// The non-null `nodes` of a GraphQL connection at `v[key]`.
+priv fn connection_nodes(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let connection = json_get(v, key) ?? return []
+    let nodes = json_get(connection, "nodes") ?? return []
+    json_items(nodes)
+}
+
+priv fn u32_of(n: Option<u64>) -> u32 {
+    let v = n ?? 0
+    if v > 4_294_967_295 { std.u32.MAX } else { v.to_u32() }
+}
+
+priv fn review_decision(value: str) -> proto.ReviewDecision {
+    match value {
+        "APPROVED" => .Approved
+        "CHANGES_REQUESTED" => .ChangesRequested
+        "REVIEW_REQUIRED" => .ReviewRequired
+        _ => .Unknown
+    }
+}
+
+priv fn convert_pull_request(host: str, repository: str, raw: std.json.Value) -> GhPullRequest {
+    let body = json_str(raw, "body") ?? ""
+    let labels: Vec<proto.PullRequestLabel> = []
+    for label in connection_nodes(raw, "labels") {
+        let name = json_str(label, "name") ?? ""
+        if !name.is_empty() { labels.push(proto.PullRequestLabel { name, color: json_str(label, "color") ?? "" }) }
+    }
+    let assignees: Vec<str> = []
+    for actor in connection_nodes(raw, "assignees") {
+        if json_str(actor, "login") is .Some(login) { assignees.push(login) }
+    }
+    let review_requests: Vec<str> = []
+    for request in connection_nodes(raw, "reviewRequests") {
+        let reviewer = json_get(request, "requestedReviewer") ?? continue
+        let who = json_str(reviewer, "login") ?? json_str(reviewer, "slug") ?? continue
+        review_requests.push(who)
+    }
+    let comments: Option<u64> = if json_get(raw, "comments") is .Some(c) { json_u64(c, "totalCount") } else { .None }
+    let author: str = if json_get(raw, "author") is .Some(a) { json_str(a, "login") ?? "" } else { "" }
+    let decision: Option<proto.ReviewDecision> = if json_str(raw, "reviewDecision") is .Some(d) { .Some(review_decision(d)) } else { .None }
+    GhPullRequest {
+        host: host.clone()
+        repository: repository.clone()
+        number: u32_of(json_u64(raw, "number"))
+        title: json_str(raw, "title") ?? ""
+        body: clip_utf8(body, MAX_PR_BODY)
+        body_truncated: body.len() > MAX_PR_BODY
+        url: json_str(raw, "url") ?? ""
+        author
+        base_ref: json_str(raw, "baseRefName") ?? ""
+        head_ref: json_str(raw, "headRefName") ?? ""
+        is_draft: json_bool(raw, "isDraft") ?? false
+        review_decision: decision
+        labels
+        assignees
+        review_requests
+        additions: u32_of(json_u64(raw, "additions"))
+        deletions: u32_of(json_u64(raw, "deletions"))
+        changed_files: u32_of(json_u64(raw, "changedFiles"))
+        comment_count: u32_of(comments)
+        created_at: json_str(raw, "createdAt") ?? ""
+        updated_at: json_str(raw, "updatedAt") ?? ""
+    }
+}
+
+/// The parsed response and its `data` object; a response with no data, or data that is not an
+/// object, is a failure of the whole call.
+priv fn response_data(out: GhOutput, cli: GhCli, args: [str]) -> (std.json.Value, std.json.Value) fails { Error } {
+    let response = match (try std.json.Value.parse(out.stdout)) {
+        .Ok(v) => v
+        .Err(e) => fail command_failed(cli, args, out.status, command_detail(out, "invalid GraphQL response: ${e.format()}"))
+    }
+    let data = json_get(response, "data") ?? fail command_failed(cli, args, out.status, command_detail(out, "GraphQL response contained no data"))
+    if !data.is_object() { fail command_failed(cli, args, out.status, command_detail(out, "GraphQL response contained no data")) }
+    (response, data)
+}
+
+/// The first non-empty GraphQL error message.
+priv fn first_message(response: std.json.Value) -> Option<str> {
+    let errors = json_get(response, "errors") ?? return .None
+    for e in json_items(errors) {
+        let m = json_str(e, "message") ?? ""
+        if !m.is_empty() { return .Some(m) }
+    }
+    .None
+}
+
+priv fn viewer_login(data: std.json.Value) -> Option<str> {
+    let viewer = json_get(data, "viewer") ?? return .None
+    json_str(viewer, "login")
+}
+
+pub fn parse_single_response(out: GhOutput, cli: GhCli, args: [str], repo: GhRepo) -> SinglePullRequest fails { Error } {
+    let (response, data) = response_data(out, cli, args)?
+    let viewer = viewer_login(data)
+    let message = first_message(response)
+    let repository = json_get(data, "repository") ?? return SinglePullRequest { viewer, message }
+    if !repository.is_object() { return SinglePullRequest { viewer, message } }
+    let raw = json_get(repository, "pullRequest") ?? return SinglePullRequest { viewer, message }
+    if !raw.is_object() { return SinglePullRequest { viewer, message } }
+    let identity = json_str(repository, "nameWithOwner") ?? ""
+    if identity.is_empty() { identity = repo.name_with_owner() }
+    let state = lifecycle(json_str(raw, "state"))
+    let auto_merge = json_get(raw, "autoMergeRequest").is_some()
+    SinglePullRequest { viewer, found: .Some((convert_pull_request(repo.host, identity, raw), state)), message, auto_merge }
+}
+
+pub fn parse_merge_context_response(out: GhOutput, cli: GhCli, args: [str]) -> MergeContextRead fails { Error } {
+    let (response, data) = response_data(out, cli, args)?
+    let message = first_message(response)
+    let repository = json_get(data, "repository") ?? return MergeContextRead { message }
+    let raw = json_get(repository, "pullRequest") ?? return MergeContextRead { message }
+    if !raw.is_object() { return MergeContextRead { message } }
+    let state = lifecycle(json_str(raw, "state"))
+    let commits: Vec<proto.MergeCommit> = []
+    let total: Option<u64> = .None
+    if json_get(raw, "commits") is .Some(connection) {
+        total = json_u64(connection, "totalCount")
+        for node in connection_nodes(raw, "commits") {
+            let commit = json_get(node, "commit") ?? continue
+            let authors: Vec<proto.MergeAuthor> = []
+            for a in connection_nodes(commit, "authors") {
+                let login: Option<str> = if json_get(a, "user") is .Some(user) { json_str(user, "login") } else { .None }
+                authors.push(proto.MergeAuthor {
+                    name: json_str(a, "name") ?? ""
+                    email: json_str(a, "email") ?? ""
+                    login: if login == .Some("") { .None } else { login }
+                })
+            }
+            commits.push(proto.MergeCommit {
+                headline: clip_utf8(json_str(commit, "messageHeadline") ?? "", MAX_COMMIT_HEADLINE_BYTES)
+                body: clip_utf8(json_str(commit, "messageBody") ?? "", MAX_COMMIT_BODY_BYTES)
+                authors
+            })
+        }
+    }
+    let listed = u32_of(.Some(commits.len()))
+    let author: str = if json_get(raw, "author") is .Some(a) { json_str(a, "login") ?? "" } else { "" }
+    let context = proto.MergeContext {
+        title: json_str(raw, "title") ?? ""
+        body: clip_utf8(json_str(raw, "body") ?? "", MAX_PR_BODY)
+        author
+        head_oid: json_str(raw, "headRefOid") ?? ""
+        commits
+        commits_total: std.num.max(if total is .Some(t) { u32_of(.Some(t)) } else { listed }, listed)
+    }
+    MergeContextRead { found: .Some((context, state)), message }
+}
+
+priv fn search_failure_identity(alias: str) -> str {
+    match alias {
+        "assigned" => "@assigned"
+        "reviewRequested" => "@review-requested"
+        "authored" => "@authored"
+        _ => "@graphql"
+    }
+}
+
+priv fn push_failure_once(mut failures: Vec<(str, str)>, identity: str, message: str) {
+    for (i, m) in failures {
+        if i == identity && m == message { return }
+    }
+    failures.push((identity.clone(), message.clone()))
+}
+
+priv fn push_pull_request(mut pull_requests: Vec<GhPullRequest>, mut seen: Set<str>, host: str, repository: str, raw: std.json.Value) -> bool {
+    let pr = convert_pull_request(host, repository, raw)
+    let identity = "${std.text.ascii_lower_str(pr.host)}\u{0}${std.text.ascii_lower_str(pr.repository)}\u{0}${pr.number}"
+    if !seen.insert(identity) { return false }
+    pull_requests.push(pr)
+    true
+}
+
+pub fn parse_graphql_response(out: GhOutput, cli: GhCli, args: [str], host: str, repos: [GhRepo], include_all_repos: bool) -> PullRequestPage fails { Error } {
+    let (response, data) = response_data(out, cli, args)?
+    if data.len() == 0 {
+        fail command_failed(cli, args, out.status, command_detail(out, "GraphQL response data was empty"))
+    }
+    let viewer = viewer_login(data)
+    let failures: Vec<(str, str)> = []
+    if json_get(response, "errors") is .Some(errors) {
+        for e in json_items(errors) {
+            let path = json_get(e, "path") ?? continue
+            let first = path.at_view(0) ?? continue
+            let alias = first.as_str() ?? continue
+            let identity = search_failure_identity(alias)
+            for i in 0..repos.len() {
+                if alias == "p$i" { identity = repos[i].name_with_owner() }
+            }
+            failures.push((identity, json_str(e, "message") ?? ""))
+        }
+    }
+    let pull_requests: Vec<GhPullRequest> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..repos.len() {
+        let identity = repos[i].name_with_owner()
+        if !data.get_view("p$i").is_some() {
+            push_failure_once(mut failures, identity, "repository alias was absent from GraphQL data")
+            continue
+        }
+        let value = json_get(data, "p$i") ?? {
+            let named = false
+            for (who, _) in failures {
+                if who == identity { named = true }
+            }
+            if !named { push_failure_once(mut failures, identity, "repository returned no data") }
+            continue
+        }
+        if !value.is_object() {
+            push_failure_once(mut failures, identity, "invalid repository data: expected an object")
+            continue
+        }
+        let repository = json_str(value, "nameWithOwner") ?? ""
+        if repository.is_empty() { repository = identity }
+        for raw in connection_nodes(value, "pullRequests") {
+            let _ = push_pull_request(mut pull_requests, mut seen, host, repository, raw)
+        }
+    }
+    let registered: Set<str> = Set.new()
+    for r in repos {
+        registered.insert(std.text.ascii_lower_str(r.name_with_owner()))
+    }
+    let aliases: Vec<str> = if include_all_repos { ["assigned", "reviewRequested", "authored"] } else { ["reviewRequested"] }
+    for alias in aliases {
+        if !data.get_view(alias).is_some() {
+            // Only the searches the user turned on are worth a failure line; the
+            // review-requested one only refines the registered repositories.
+            if include_all_repos {
+                push_failure_once(mut failures, search_failure_identity(alias), "search alias was absent from GraphQL data")
+            }
+            continue
+        }
+        let search = json_get(data, alias) ?? continue
+        if !search.is_object() {
+            push_failure_once(mut failures, search_failure_identity(alias), "invalid search data: expected an object")
+            continue
+        }
+        let review_requested = alias == "reviewRequested"
+        for raw in connection_nodes(data, alias) {
+            let repository: str = if json_get(raw, "repository") is .Some(r) { json_str(r, "nameWithOwner") ?? "" } else { "" }
+            if repository.is_empty() {
+                push_failure_once(mut failures, search_failure_identity(alias), "search result omitted repository identity")
+                continue
+            }
+            if !include_all_repos && !registered.contains(std.text.ascii_lower_str(repository)) { continue }
+            if review_requested {
+                let number = u32_of(json_u64(raw, "number"))
+                let marked = false
+                for known in mut pull_requests {
+                    if !marked && known.number == number && std.text.eq_ignore_ascii_case(known.repository, repository) {
+                        known.viewer_review_requested = true
+                        marked = true
+                    }
+                }
+                if marked { continue }
+            }
+            if push_pull_request(mut pull_requests, mut seen, host, repository, raw) && review_requested {
+                let last = pull_requests.len() - 1
+                pull_requests[last].viewer_review_requested = true
+            }
+        }
+    }
+    PullRequestPage { pull_requests, viewer, failures }
+}

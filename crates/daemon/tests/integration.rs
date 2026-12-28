@@ -1,6 +1,13 @@
 //! End-to-end daemon integration tests: a real daemon on a temporary
 //! socket driven by the real `client`, spawning real shell PTYs.
 
+#[path = "common/external.rs"]
+#[allow(
+    dead_code,
+    reason = "the conformance mode shares this module with the scenario harness"
+)]
+mod external;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -20,9 +27,28 @@ use protocol::{
 /// A running daemon on a temp socket, torn down on drop.
 struct TestDaemon {
     socket: PathBuf,
+    runtime: Runtime,
     _tmp: tempfile::TempDir,
-    daemon: Arc<Daemon>,
-    _thread: std::thread::JoinHandle<()>,
+}
+
+enum Runtime {
+    InProcess {
+        daemon: Arc<Daemon>,
+        _thread: std::thread::JoinHandle<()>,
+    },
+    External(external::ExternalDaemon),
+}
+
+impl TestDaemon {
+    /// The core's shutdown flag in process; a binary has exited or stopped accepting.
+    fn shutting_down(&self) -> bool {
+        match &self.runtime {
+            Runtime::InProcess { daemon, .. } => daemon.is_shutting_down(),
+            Runtime::External(process) => {
+                process.exited() || UnixStream::connect(&self.socket).is_err()
+            }
+        }
+    }
 }
 
 fn start_daemon() -> TestDaemon {
@@ -45,9 +71,28 @@ fn start_daemon_with(cfg: daemon::config::Config) -> TestDaemon {
     // Keep the socket path short by rooting it under /tmp (ADR-004).
     let tmp = tempfile::tempdir_in("/tmp").expect("tempdir");
     let socket = tmp.path().join("d.sock");
-    let db = persistence::Db::open_in_memory().expect("db");
     let worktrees_root = tmp.path().join("worktrees");
     let forge_home = tmp.path().join("forge-home");
+    if let Some(bin) = external::binary() {
+        let process = external::ExternalDaemon::spawn(
+            &bin,
+            &external::Launch {
+                socket: &socket,
+                forge_home: &forge_home,
+                home: None,
+                worktrees_root: &worktrees_root,
+                config: &cfg,
+                scratch: tmp.path(),
+            },
+        );
+        return TestDaemon {
+            socket,
+            runtime: Runtime::External(process),
+            _tmp: tmp,
+        };
+    }
+
+    let db = persistence::Db::open_in_memory().expect("db");
     let forge = client::paths::resolve(&client::paths::PathInputs {
         home: Some(tmp.path().to_path_buf()),
         forge_home: Some(forge_home.into_os_string()),
@@ -89,9 +134,11 @@ fn start_daemon_with(cfg: daemon::config::Config) -> TestDaemon {
 
     TestDaemon {
         socket,
+        runtime: Runtime::InProcess {
+            daemon,
+            _thread: thread,
+        },
         _tmp: tmp,
-        daemon,
-        _thread: thread,
     }
 }
 
@@ -499,7 +546,14 @@ fn end_to_end_shell_session() {
     let _ = client.request(Request::StopDaemon {
         kill_sessions: true,
     });
-    assert!(td.daemon.is_shutting_down());
+    if let Runtime::InProcess { daemon, .. } = &td.runtime {
+        assert!(daemon.is_shutting_down());
+    } else {
+        assert!(
+            poll_until(Duration::from_secs(30), || td.shutting_down()),
+            "StopDaemon ends the daemon process"
+        );
+    }
 }
 
 #[test]
@@ -820,6 +874,11 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogCapture {
 /// from the whole capture" the strongest form of the assertion.
 #[test]
 fn terminal_content_never_reaches_the_log() {
+    if external::skip_against_binary(
+        "reads the daemon's tracing spans through a subscriber in the test process",
+    ) {
+        return;
+    }
     const TYPED: &str = "forge_secret_keystrokes_zzz1";
     const PRINTED: &str = "forge_secret_output_zzz2";
 
@@ -894,7 +953,11 @@ fn shutdown_kills_a_session_that_ignores_the_first_signal() {
     let shell = number_after(&row, "shell=").expect("shell pid");
     assert!(pid_alive(shell));
 
-    td.daemon.shutdown_sessions();
+    match &td.runtime {
+        Runtime::InProcess { daemon, .. } => daemon.shutdown_sessions(),
+        // The binary runs the same shutdown when SIGTERM ends it.
+        Runtime::External(process) => process.terminate(),
+    }
 
     assert!(
         poll_until(Duration::from_secs(30), || !pid_alive(shell)),
@@ -1309,11 +1372,11 @@ fn stop_daemon_kills_sessions_and_frees_the_socket() {
             .is_err(),
         "StopDaemon without kill_sessions is refused while a session is live"
     );
-    assert!(!td.daemon.is_shutting_down());
+    assert!(!td.shutting_down());
 
     stop_daemon(&client);
     assert!(
-        poll_until(Duration::from_secs(10), || td.daemon.is_shutting_down()),
+        poll_until(Duration::from_secs(10), || td.shutting_down()),
         "the shutdown flag is set"
     );
     assert!(
@@ -1506,7 +1569,7 @@ fn slow_subscriber_gets_a_resync_instead_of_an_unbounded_backlog() {
 
 /// Spawn the `forge-daemon` binary with `FORGE_SOCKET` pointed at `socket`.
 fn run_stats_cli(socket: &Path) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_forge-daemon"))
+    std::process::Command::new(external::daemon_exe())
         .arg("stats")
         .env("FORGE_SOCKET", socket)
         .env_remove("RUST_BACKTRACE")
@@ -1648,7 +1711,7 @@ fn stop_cli_ends_the_daemon_holding_the_lock() {
     use std::os::unix::process::CommandExt;
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let socket = tmp.path().join("d.sock");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_forge-daemon"))
+    let mut child = std::process::Command::new(external::daemon_exe())
         .arg("run")
         .env("FORGE_SOCKET", &socket)
         .env("FORGE_DATA_DIR", tmp.path().join("data"))
@@ -1659,7 +1722,7 @@ fn stop_cli_ends_the_daemon_holding_the_lock() {
         .spawn()
         .unwrap();
     let stop = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_forge-daemon"))
+        std::process::Command::new(external::daemon_exe())
             .arg("stop")
             .env("FORGE_SOCKET", &socket)
             .output()
@@ -1709,7 +1772,7 @@ fn another_socket_cannot_initialize_an_owned_data_directory() {
         domain::Timestamp::now(),
     )
     .unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_forge-daemon"))
+    let mut child = std::process::Command::new(external::daemon_exe())
         .env("FORGE_SOCKET", tmp.path().join("other.sock"))
         .env("FORGE_DATA_DIR", &data)
         .env("FORGE_CONFIG_DIR", tmp.path().join("config"))

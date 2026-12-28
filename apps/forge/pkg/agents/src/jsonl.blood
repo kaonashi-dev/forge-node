@@ -1,0 +1,95 @@
+namespace agents
+
+/// What `for_each_record` did not hand over.
+@derive(Copy, Eq, Show)
+pub struct Unread {
+    /// Records longer than the cap, skipped without being held in memory.
+    pub oversized: u32 = 0
+    /// A read failed and the rest of the stream was abandoned.
+    pub failed: bool = false
+}
+
+pub fn Unread.any(u: Unread) -> bool { u.oversized > 0 || u.failed }
+
+const JSONL_CHUNK: u64 = 65_536
+
+/// Split `bytes` the way `for_each_record` splits a file.
+pub fn for_each_record_in(bytes: [u8], max_bytes: u64, visit: [u8] -> () fails E) -> Unread fails E {
+    let splitter = Splitter { max: max_bytes }
+    splitter.feed(bytes, visit)?
+    splitter.finish(visit)?
+    splitter.unread
+}
+
+/// Hand `visit` each newline-delimited record of the file at `path`, terminator stripped the way
+/// `BufRead::lines` strips it. A record over `max_bytes` is skipped whole: the buffer never holds
+/// more than `max_bytes + 1` bytes of it. Fails only when the file cannot be opened.
+pub fn for_each_record(path: str, max_bytes: u64, visit: [u8] -> () fails E) -> Unread needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    let st = std.sys.Fs.stat_fd(fd) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    } }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(.Invalid, path)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let splitter = Splitter { max: max_bytes }
+    let chunk = std.bytes.Bytes.with_capacity(JSONL_CHUNK)
+    let at: u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, JSONL_CHUNK, mut chunk) catch { _ => {
+            splitter.unread.failed = true
+            break
+        } }
+        if n == 0 { break }
+        at += n
+        splitter.feed(chunk.view_of(), visit)?
+    }
+    if !splitter.unread.failed { splitter.finish(visit)? }
+    splitter.unread
+}
+
+priv struct Splitter {
+    max: u64
+    record: std.bytes.Bytes = std.bytes.Bytes.new()
+    skipping: bool = false
+    unread: Unread = Unread {}
+}
+
+priv fn Splitter.feed(mut s: Splitter, bytes: [u8], visit: [u8] -> () fails E) fails E {
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        let terminated = end < bytes.len()
+        if !s.skipping {
+            let room = s.max + 1 - s.record.len()
+            let take = std.num.min(end - start, room)
+            s.record.push_bytes(bytes[start..start + take])
+            if s.record.len() > s.max {
+                s.unread.oversized += 1
+                s.record.clear()
+                s.skipping = !terminated
+            } else if terminated {
+                let len = s.record.len()
+                let view: [u8] = s.record.view_of()
+                let keep = if len > 0 && view[len - 1] == '\r' { len - 1 } else { len }
+                visit(view[..keep])?
+                s.record.clear()
+            }
+        } else if terminated {
+            s.skipping = false
+        }
+        start = if terminated { end + 1 } else { end }
+    }
+}
+
+priv fn Splitter.finish(mut s: Splitter, visit: [u8] -> () fails E) fails E {
+    if !s.skipping && !s.record.is_empty() {
+        visit(s.record.view_of())?
+        s.record.clear()
+    }
+}

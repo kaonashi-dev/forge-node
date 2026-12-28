@@ -1,0 +1,446 @@
+namespace git
+
+priv fn repo_with_commit(p: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    setup(p, ["init", "-q"])?
+    identity(p)?
+    write(std.path.join(p, "a.txt"), "one\ntwo\nthree\n")?
+    setup(p, ["add", "a.txt"])?
+    setup(p, ["commit", "-qm", "init"])?
+}
+
+priv fn file_named(diff: proto.WorkspaceDiff, path: str) -> proto.DiffFile {
+    for f in diff.files {
+        if f.path == path { return f.clone() }
+    }
+    proto.DiffFile { path: "", status: .Modified, additions: 0, deletions: 0, patch: "", binary: false, truncated: false }
+}
+
+priv fn paths_of(diff: proto.WorkspaceDiff) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in diff.files {
+        out.push(f.path.clone())
+    }
+    out
+}
+
+test "changed lines are new-side ranges per path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\nfour\n")?
+        write(std.path.join(p, "b.txt"), "b\n")?
+        commit_all(p, "change")?
+        let changed = changed_lines(p, "HEAD~1", "HEAD", [])?
+        assert changed.lookup("a.txt") == .Some([(2, 2), (4, 4)])
+        assert changed.lookup("b.txt") == .Some([(1, 1)])
+        let only_a = changed_lines(p, "HEAD~1", "HEAD", ["a.txt"])?
+        assert !only_a.contains("b.txt")
+    }
+}
+
+test "a commit range ignores the working tree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        setup(p, ["branch", "-M", "main"])?
+        setup(p, ["checkout", "-qb", "feature"])?
+        write(std.path.join(p, "b.txt"), "new\n")?
+        commit_all(p, "add b")?
+        write(std.path.join(p, "a.txt"), "uncommitted\n")?
+        write(std.path.join(p, "c.txt"), "untracked\n")?
+        let base = compare_base(p, .None) ?? ""
+        assert base == "main"
+        let diff = commit_range_diff(p, base, "HEAD", 3)?
+        assert paths_of(diff) == ["b.txt"]
+        assert diff.files[0].status == .Added && diff.files[0].additions == 1
+        assert diff.files[0].patch.contains("+new")
+    }
+}
+
+test "a modified file carries its own patch and counts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        assert diff.files.len() == 1
+        let f = diff.files[0].clone()
+        assert f.path == "a.txt" && f.status == .Modified
+        assert f.additions == 1 && f.deletions == 1
+        assert f.patch.contains("+TWO") && f.patch.contains("-two")
+        assert !diff.truncated
+        assert diff.branch.is_some()
+    }
+}
+
+// Over budget is decided by the bounded capture, so the patch is never resident, and the
+// count still says how much the file adds.
+test "an untracked file over budget is flagged and counted without its patch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        let body = std.text.repeat("abc\n", MAX_FILE_PATCH_BYTES / 4)
+        body.push("tail")
+        write(std.path.join(p, "big.log"), body)?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        let big = file_named(diff, "big.log")
+        assert big.truncated && diff.truncated
+        assert big.patch.is_empty() && !big.binary
+        assert big.additions.to_u64() == MAX_UNTRACKED_SCAN_BYTES / 4
+        assert big.deletions == 0
+    }
+}
+
+// A batch past its own budget is retried without the file `numstat` already proves too big,
+// so the small patch beside it still arrives.
+test "a batch over its budget keeps the patches that fit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "huge.txt"), std.text.repeat("x\n", MAX_BATCH_BYTES / 2 + 1))?
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        let huge = file_named(diff, "huge.txt")
+        assert huge.truncated && huge.patch.is_empty()
+        assert huge.additions.to_u64() == MAX_UNTRACKED_SCAN_BYTES / 2
+        let small = file_named(diff, "a.txt")
+        assert small.patch.contains("+TWO") && !small.truncated
+    }
+}
+
+test "a tracked file over the per-file budget is dropped whole beside one that fits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "wide.txt"), "base\n")?
+        commit_all(p, "wide")?
+        write(std.path.join(p, "wide.txt"), std.text.repeat("y\n", MAX_FILE_PATCH_BYTES))?
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        let wide = file_named(diff, "wide.txt")
+        assert wide.truncated && wide.patch.is_empty()
+        assert wide.additions.to_u64() == MAX_FILE_PATCH_BYTES && wide.deletions == 1
+        assert diff.truncated
+        assert file_named(diff, "a.txt").patch.contains("+TWO")
+    }
+}
+
+test "a wire-sized context width is clamped before git sees it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "a.txt"), numbered("line 500"))?
+        commit_all(p, "long")?
+        write(std.path.join(p, "a.txt"), numbered("CHANGED"))?
+        let diff = working_tree_diff(p, .None, std.u32.MAX)?
+        let patch = diff.files[0].patch.clone()
+        assert patch.contains("+CHANGED")
+        assert patch.contains("line 400")
+        assert !patch.contains("line 100\n")
+    }
+}
+
+test "staged, unstaged and untracked changes all appear" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "staged.txt"), "s\n")?
+        setup(p, ["add", "staged.txt"])?
+        write(std.path.join(p, "a.txt"), "one\ntwo\nfour\n")?
+        write(std.path.join(p, "new.txt"), "fresh\n")?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        let paths = paths_of(diff)
+        assert paths.contains("staged.txt") && paths.contains("a.txt") && paths.contains("new.txt")
+        let new = file_named(diff, "new.txt")
+        assert new.status == .Added && new.additions == 1 && new.deletions == 0
+        assert new.patch.contains("+fresh")
+    }
+}
+
+test "a deleted file is reported as deleted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        std.sys.Fs.remove(std.path.join(p, "a.txt"))?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        assert diff.files[0].status == .Deleted && diff.files[0].deletions == 3
+    }
+}
+
+test "a repository without commits treats everything as new" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        setup(p, ["init", "-q"])?
+        identity(p)?
+        write(std.path.join(p, "a.txt"), "one\n")?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        assert diff.files.len() == 1
+        assert diff.files[0].status == .Added && diff.files[0].patch.contains("+one")
+    }
+}
+
+test "a path with a space survives the round trip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "two words.txt"), "hello\n")?
+        commit_all(p, "add")?
+        write(std.path.join(p, "two words.txt"), "goodbye\n")?
+        let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
+        assert diff.files[0].path == "two words.txt"
+        assert diff.files[0].patch.contains("+goodbye")
+    }
+}
+
+test "a multi-file patch splits by path" {
+    let text = "diff --git a/one.rs b/one.rs\nindex 111..222 100644\n--- a/one.rs\n+++ b/one.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/two.rs b/two.rs\ndeleted file mode 100644\n--- a/two.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"
+    let batch = split_patch(text)
+    assert batch.chunks.len() == 2
+    let one = batch.chunks.lookup("one.rs") ?? []
+    let two = batch.chunks.lookup("two.rs") ?? []
+    assert batch_slice(batch, one).contains("+b")
+    assert batch_slice(batch, two).contains("-gone")
+}
+
+test "the worktree column decides what a status pair means" {
+    assert classify("?? ") == .Added
+    assert classify("A  ") == .Added
+    assert classify("AD ") == .Deleted
+    assert classify("D  ") == .Deleted
+    assert classify(" M ") == .Modified
+    assert classify("MM ") == .Modified
+    assert classify("UU ") == .Conflicted
+    assert classify("DD ") == .Conflicted
+}
+
+// `status` cannot see a file a commit changed and left clean, so against a base the list has
+// to come from `diff --name-status` or a session's own commits vanish from its diff.
+test "a base sees what a commit changed and left clean" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        let base = head_commit(p) ?? ""
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
+        setup(p, ["commit", "-qam", "change a"])?
+        assert working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?.files.is_empty()
+        let since = working_tree_diff(p, .Some(base), DIFF_CONTEXT_LINES)?
+        assert since.files.len() == 1
+        assert since.files[0].path == "a.txt" && since.files[0].status == .Modified
+        assert since.files[0].patch.contains("+TWO")
+    }
+}
+
+test "more changed files than the cap are reported as truncated" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        let base = head_commit(p) ?? ""
+        for i in 0..MAX_DIFF_FILES + 5 {
+            write(std.path.join(p, "file-$i.txt"), "one\n")?
+        }
+        commit_all(p, "many files")?
+        let head = head_commit(p) ?? ""
+        let diff = commit_range_diff(p, base, head, DIFF_CONTEXT_LINES)?
+        assert diff.files.len() == MAX_DIFF_FILES
+        assert diff.truncated
+    }
+}
+
+test "a summary counts commits and untracked lines without patches" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        let base = head_commit(p) ?? ""
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
+        setup(p, ["commit", "-qam", "change a"])?
+        write(std.path.join(p, "new.txt"), "x\ny")?
+        let summary = change_summary(p, .Some(base.clone()))?
+        assert summary.commit_count == 1
+        assert summary.commits[0].subject == "change a"
+        let paths: Vec<str> = []
+        for f in summary.files {
+            paths.push(f.path.clone())
+        }
+        paths.sort()
+        assert paths == ["a.txt", "new.txt"]
+        for f in summary.files {
+            if f.path == "a.txt" { assert f.additions == 1 && f.deletions == 1 }
+            // A last line with no trailing newline is still a line.
+            if f.path == "new.txt" { assert f.additions == 2 && f.status == .Added }
+        }
+        assert !summary.truncated
+        assert commit_count(p, base) == 1
+    }
+}
+
+test "a summary with no base reports the working tree and no commits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
+        let summary = change_summary(p, .None)?
+        assert summary.commit_count == 0 && summary.commits.is_empty()
+        assert summary.files.len() == 1
+        assert summary.files[0].additions == 1 && summary.files[0].deletions == 1
+    }
+}
+
+test "commit messages read bodies oldest first, without merges, and say what they cut" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        setup(p, ["branch", "-M", "main"])?
+        let base = head_commit(p) ?? ""
+        setup(p, ["commit", "--allow-empty", "-qm", "Add the flag", "-m", "It reads --dry-run.\n\nCo-authored-by: A <a@x>"])?
+        setup(p, ["checkout", "-qb", "side"])?
+        setup(p, ["commit", "--allow-empty", "-qm", "Side work"])?
+        setup(p, ["checkout", "-q", "main"])?
+        setup(p, ["merge", "--no-ff", "-q", "-m", "Merge side", "side"])?
+        let long = "${std.text.repeat("b", MAX_MESSAGE_BODY_BYTES - 1)}étail"
+        setup(p, ["commit", "--allow-empty", "-qm", "Long", "-m", long])?
+        let read = commit_messages(p, base, "HEAD")?
+        assert read.commits[read.commits.len() - 1].subject == "Long"
+        let subjects: Vec<str> = []
+        for c in read.commits {
+            subjects.push(c.subject.clone())
+        }
+        subjects.sort()
+        assert subjects == ["Add the flag", "Long", "Side work"]
+        for c in read.commits {
+            if c.subject == "Add the flag" { assert c.body == "It reads --dry-run.\n\nCo-authored-by: A <a@x>" }
+            if c.subject == "Side work" { assert c.body.is_empty() }
+            // Cut before the split character, never through it.
+            if c.subject == "Long" { assert c.body_truncated && c.body.len() == MAX_MESSAGE_BODY_BYTES - 1 }
+        }
+        assert !read.more
+        for n in 0..MAX_MESSAGE_COMMITS {
+            setup(p, ["commit", "--allow-empty", "-qm", "c$n"])?
+        }
+        let many = commit_messages(p, base, "HEAD")?
+        assert many.commits.len() == MAX_MESSAGE_COMMITS
+        assert many.more
+        assert many.commits[many.commits.len() - 1].subject == "c49"
+    }
+}
+
+test "a newest body past the output budget keeps its commit, clipped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        repo_with_commit(p)?
+        let base = head_commit(p) ?? ""
+        setup(p, ["commit", "--allow-empty", "-qm", "Older"])?
+        let message = std.path.join(p, "message")
+        write(message, "Huge\n\n${std.text.repeat("x", MAX_MESSAGES_OUTPUT_BYTES + 1024)}")?
+        setup(p, ["commit", "--allow-empty", "-q", "-F", message.clone()])?
+        let read = commit_messages(p, base, "HEAD")?
+        assert read.more
+        assert read.commits.len() == 1
+        assert read.commits[0].subject == "Huge"
+        assert read.commits[0].body_truncated
+        assert read.commits[0].body.len() == MAX_MESSAGE_BODY_BYTES
+    }
+}
+
+test "a snapshot keeps the reviewed working tree and leaves the index alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let scratch = std.r#test.TempDir.with_prefix("scratch")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let p = dir.path()
+        init_repo(p)?
+        write(std.path.join(p, "README.md"), "hello\nreviewed\n")?
+        write(std.path.join(p, "new.rs"), "fn new() {}\n")?
+        write(std.path.join(p, "big.bin"), "left out\n")?
+        let index = std.path.join(scratch.path(), "index")
+        let tree = snapshot_tree(p, ["README.md", "new.rs"], index)?
+        assert !exists(index)
+        write(std.path.join(p, "README.md"), "hello\nchanged after\n")?
+        setup(p, ["add", "README.md"])?
+        setup(p, ["commit", "-qm", "later"])?
+        let diff = commit_range_diff(p, "HEAD~1", tree, 3)?
+        assert paths_of(diff) == ["README.md", "new.rs"]
+        assert diff.files[0].patch.contains("+reviewed")
+        let staged = run_git(p, ["diff", "--cached", "--name-only"])?
+        assert staged.stdout_trimmed() == ""
+    }
+}
+
+test "a snapshot keeps deletions and renames" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let scratch = std.r#test.TempDir.with_prefix("scratch")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let p = dir.path()
+        init_repo(p)?
+        for name in ["committed.txt", "staged.txt", "unstaged.txt", "old.txt"] {
+            write(std.path.join(p, name), "$name\n")?
+        }
+        commit_all(p, "files")?
+        let base = rev(p, "HEAD")?
+        setup(p, ["rm", "-q", "committed.txt"])?
+        setup(p, ["mv", "old.txt", "new.txt"])?
+        setup(p, ["commit", "-qm", "delete and rename"])?
+        setup(p, ["rm", "-q", "staged.txt"])?
+        std.sys.Fs.remove(std.path.join(p, "unstaged.txt"))?
+        let reviewed = working_tree_diff(p, .Some(base.clone()), 3)?
+        let tree = snapshot_tree(p, paths_of(reviewed), std.path.join(scratch.path(), "index"))?
+        let again = commit_range_diff(p, base, tree, 3)?
+        let shown: Vec<(str, proto.DiffStatus)> = []
+        for f in again.files {
+            shown.push((f.path.clone(), f.status))
+        }
+        let expected: Vec<(str, proto.DiffStatus)> = []
+        for f in reviewed.files {
+            expected.push((f.path.clone(), f.status))
+        }
+        assert shown == expected
+        for gone in ["committed.txt", "staged.txt", "unstaged.txt", "old.txt"] {
+            assert shown.contains((gone.clone(), proto.DiffStatus.Deleted))
+        }
+        assert shown.contains(("new.txt", proto.DiffStatus.Added))
+    }
+}
+
+priv fn numbered(middle: str) -> str {
+    let out = ""
+    for n in 0..1000 {
+        if n == 500 { out.push("$middle\n") } else { out.push("line $n\n") }
+    }
+    out
+}

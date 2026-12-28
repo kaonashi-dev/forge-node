@@ -1,0 +1,158 @@
+namespace agents
+
+priv fn cursor() -> proto.AgentDescriptor { builtin("cursor") ?? builtins()[0].clone() }
+priv fn opencode() -> proto.AgentDescriptor { builtin("opencode") ?? builtins()[0].clone() }
+priv fn claude() -> proto.AgentDescriptor { builtin("claude") ?? builtins()[0].clone() }
+
+test "foreign agent alone is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "agent", testing.echo_script("other-cli 1.2"))?
+        let env = testing.env_with_path([dir.path()])
+        let result = detect(cursor(), env, .None)
+        match result.status {
+            .Rejected { candidate, .. } => assert candidate == "agent"
+            _ => assert false
+        }
+    }
+}
+
+test "rejects foreign agent then detects cursor agent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "agent", testing.echo_script("other-cli 1.2"))?
+        testing.write_script(dir.path(), "cursor-agent", testing.echo_script("cursor agent 2026.1"))?
+        let env = testing.env_with_path([dir.path()])
+        match detect(cursor(), env, .None).status {
+            .Installed { executable, version } => {
+                assert file_name(executable) == "cursor-agent"
+                assert version == .Some("cursor agent 2026.1")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "cursor agent name is enough when version is numeric" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "agent", testing.echo_script("other-cli 1.2"))?
+        testing.write_script(dir.path(), "cursor-agent", testing.echo_script("2026.08.04-aaa8809"))?
+        let env = testing.env_with_path([dir.path()])
+        match detect(cursor(), env, .None).status {
+            .Installed { executable, version } => {
+                assert file_name(executable) == "cursor-agent"
+                assert version == .Some("2026.08.04-aaa8809")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "falls through to the lower priority candidate" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "opencode2", testing.echo_script("opencode 2.0.0"))?
+        let env = testing.env_with_path([dir.path()])
+        match detect(opencode(), env, .None).status {
+            .Installed { executable, .. } => assert file_name(executable) == "opencode2"
+            _ => assert false
+        }
+    }
+}
+
+test "first candidate wins when both are present" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "opencode", testing.echo_script("opencode 1.0.0"))?
+        testing.write_script(dir.path(), "opencode2", testing.echo_script("opencode 2.0.0"))?
+        let env = testing.env_with_path([dir.path()])
+        match detect(opencode(), env, .None).status {
+            .Installed { executable, version } => {
+                assert file_name(executable) == "opencode"
+                assert version == .Some("opencode 1.0.0")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "path entries are searched in order" {
+    provide { std.sys.Host } {
+        let first = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move first)
+        let second = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move second)
+        testing.write_script(first.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        testing.write_script(second.path(), "claude", testing.echo_script("Claude Code 2.0"))?
+        let env = testing.env_with_path([first.path(), second.path()])
+        match detect(claude(), env, .None).status {
+            .Installed { version, .. } => assert version == .Some("Claude Code 1.0")
+            _ => assert false
+        }
+    }
+}
+
+// Without the executable-bit check the probe would fail with EACCES and the provider would be
+// reported Rejected rather than NotFound.
+test "a non-executable file is not a candidate" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_text(std.path.join(dir.path(), "claude"), "not a program")?
+        let env = testing.env_with_path([dir.path()])
+        assert detect(claude(), env, .None).status == .NotFound
+    }
+}
+
+test "not found when no candidate on path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = testing.env_with_path([dir.path()])
+        assert detect(claude(), env, .None).status == .NotFound
+    }
+}
+
+test "probe that hangs times out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", "#!/bin/sh\nsleep 3\n")?
+        let env = testing.env_with_path([dir.path(), "/usr/bin", "/bin"])
+        let descriptor = claude()
+        descriptor.version_probe.timeout_ms = 200
+        assert detect(descriptor, env, .None).status == .ProbeTimeout
+    }
+}
+
+test "a nonzero version probe is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", "#!/bin/sh\necho 'Claude Code 1.0'\nexit 7\n")?
+        let env = testing.env_with_path([dir.path()])
+        assert detect(claude(), env, .None).status is .Rejected { .. }
+    }
+}
+
+test "override is probed directly without path search" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("detect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let over = testing.write_script(dir.path(), "my-cursor", testing.echo_script("cursor build 9"))?
+        let env = testing.env_with_path([])
+        match detect(cursor(), env, .Some(over.clone())).status {
+            .Installed { executable, version } => {
+                assert executable == over
+                assert version == .Some("cursor build 9")
+            }
+            _ => assert false
+        }
+    }
+}

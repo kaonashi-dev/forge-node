@@ -1,0 +1,55 @@
+namespace agents
+
+/// Whitespace-separated JSON values read one after another, the way a stream deserializer reads
+/// them: `values` are those before the first malformed one, and `error` says why reading stopped.
+pub struct JsonStream {
+    pub values: Vec<std.json.Value>
+    pub error: Option<str> = .None
+}
+
+pub fn json_stream(bytes: [u8]) -> JsonStream {
+    let values: Vec<std.json.Value> = []
+    let at = std.json.skip_ws(bytes, 0)
+    while at < bytes.len() {
+        let start = at
+        let skipped = try std.json.skip_value_at(bytes, mut at, 0)
+        if skipped is .Err(bad) { return JsonStream { values, error: .Some(bad.format()) } }
+        let parsed = try std.json.Value.parse_bytes(bytes[start..at])
+        match move parsed {
+            .Ok(value) => values.push(value)
+            .Err(bad) => return JsonStream { values, error: .Some(bad.format()) }
+        }
+        at = std.json.skip_ws(bytes, at)
+    }
+    JsonStream { values }
+}
+
+/// `value[key]` as a string, the way `Value::as_str` reads it: any other type is none.
+pub fn json_str(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_str()
+}
+
+/// `value[a][b]` as a string.
+pub fn json_str2(value: std.json.Value, a: str, b: str) -> Option<str> {
+    let .Some(inner) = value.get_view(a) else { return .None }
+    json_str(inner, b)
+}
+
+/// Whether `value[key]` is the JSON string `text`, like `value[key] == text`.
+pub fn json_is(value: std.json.Value, key: str, text: str) -> bool {
+    if json_str(value, key) is .Some(s) && s == text { true } else { false }
+}
+
+/// Whether `value[key]` is JSON `true`.
+pub fn json_true(value: std.json.Value, key: str) -> bool {
+    let .Some(field) = value.get_view(key) else { return false }
+    field.as_bool() ?? false
+}
+
+/// A JSON string literal for `text`, escaped the way serde_json escapes one.
+pub fn json_quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.to_str() ?? ""
+}

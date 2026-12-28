@@ -1,0 +1,77 @@
+namespace agents.usage
+
+// A one-connection HTTP/1.1 server on loopback, so the real client and its limits are exercised
+// without credentials or the network. It answers whatever is asked and returns the request head.
+priv fn serve_once(listener: std.os.Fd, status: u16, body: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let peer: std.os.Fd = loop {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => break fd
+            .Err(_) => {
+                if std.sys.Clock.now() >= deadline { return "" }
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move peer)
+    let _ = try std.sys.Net.set_nonblocking(peer, false)
+    let head = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(peer, mut head, 4096) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+        if (head.to_str() ?? "").contains("\r\n\r\n") { break }
+    }
+    let reply = "HTTP/1.1 $status OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let _ = try std.sys.Net.send(peer, std.bytes.of_str(reply))
+    head.to_str() ?? ""
+}
+
+const LOOPBACK: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+priv struct Exchange {
+    head: str
+    body: Option<Vec<u8>>
+}
+
+priv fn exchange(status: u16, reply: str, path: str, headers: Vec<(str, str)>, cap: u64) -> Exchange needs { std.sys.Net, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
+    {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port$path"
+        scope {
+            let server: std.tasks.Task<str, std.tasks.NoError> = fork { serve_once(listener, status, reply) }
+            let body = http_get(url, headers, cap)
+            let joined = std.tasks.Task.join<str, std.tasks.NoError>(move server)
+            let head: str = match joined {
+                .Ok(text) => text
+                .Err { .. } => ""
+            }
+            Exchange { head, body }
+        }
+    }
+}
+
+test "a 2xx body is read and the headers reach the server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
+        let got = exchange(200, "{\"ok\":1}", "/api/oauth/usage", [("anthropic-beta", "oauth-2025-04-20")], MAX_USAGE_BODY)?
+        assert got.body == .Some(std.bytes.of_str("{\"ok\":1}"))
+        assert got.head.starts_with("GET /api/oauth/usage HTTP/1.1\r\n")
+        assert got.head.contains("anthropic-beta: oauth-2025-04-20\r\n")
+    }
+}
+
+test "oversize body is no reading" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
+        assert exchange(200, "12345678", "/", [], 4)?.body.is_none()
+        assert exchange(200, "12345678", "/", [], 8)?.body == .Some(std.bytes.of_str("12345678"))
+    }
+}
+
+test "a non-2xx answer is no reading" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
+        assert exchange(401, "{\"type\":\"error\"}", "/", [], MAX_USAGE_BODY)?.body.is_none()
+    }
+}

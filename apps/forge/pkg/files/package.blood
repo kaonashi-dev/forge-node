@@ -1,0 +1,9 @@
+Package {
+    name: "forge_files"
+    ffi: Ffi { symbols: ["renameatx_np", "renameat2"] }
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+        Dep { name: "forge_git", source: .Path { path: "../git" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

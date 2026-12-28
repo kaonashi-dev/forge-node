@@ -1,0 +1,20 @@
+namespace files
+
+/// What went wrong talking to the workspace filesystem.
+@derive(Show)
+pub enum FsError {
+    EscapesWorkspace(str)
+    /// The path is already there, and this operation will not overwrite it.
+    AlreadyExists(str)
+    NotFound(str)
+    TooLarge { size: u64, limit: u64 }
+    NotAFile(str)
+    NotAnImage(str)
+    /// The on-disk content no longer matches the expected revision; carries what is on disk now.
+    RevisionMismatch(FileContents)
+    Git(git.Error)
+    Io(std.sys.IoError)
+    /// A request this build cannot answer, never answered with an empty result instead.
+    Unavailable(str)
+}
+

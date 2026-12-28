@@ -1,0 +1,10 @@
+Package {
+    name: "forge_review"
+    test_caps: [.Fs, .Env, .Process, .Clock, .Net]
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+        Dep { name: "forge_proc", source: .Path { path: "../proc" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

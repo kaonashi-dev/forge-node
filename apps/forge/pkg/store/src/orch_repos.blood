@@ -1,0 +1,351 @@
+namespace store
+
+// The orchestration ledger. Enum tags are the snake_case names the CLI prints.
+
+priv fn run_status_tag(s: proto.RunStatus) -> str fails { Error } {
+    match s {
+        .Active => "active"
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+        .Unrecognized => fail Error.Encode("unhandled RunStatus")
+    }
+}
+
+priv fn run_status_from(tag: str) -> proto.RunStatus fails { Error } {
+    match tag {
+        "active" => .Active
+        "completed" => .Completed
+        "cancelled" => .Cancelled
+        "interrupted" => .Interrupted
+        _ => fail decode_error("RunStatus", tag, "unknown tag")
+    }
+}
+
+priv fn task_status_tag(s: proto.TaskStatus) -> str fails { Error } {
+    match s {
+        .Pending => "pending"
+        .Ready => "ready"
+        .Active => "active"
+        .Review => "review"
+        .Accepted => "accepted"
+        .Integrated => "integrated"
+        .Blocked => "blocked"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+        .Unrecognized => fail Error.Encode("unhandled TaskStatus")
+    }
+}
+
+priv fn task_status_from(tag: str) -> proto.TaskStatus fails { Error } {
+    match tag {
+        "pending" => .Pending
+        "ready" => .Ready
+        "active" => .Active
+        "review" => .Review
+        "accepted" => .Accepted
+        "integrated" => .Integrated
+        "blocked" => .Blocked
+        "cancelled" => .Cancelled
+        "failed" => .Failed
+        _ => fail decode_error("TaskStatus", tag, "unknown tag")
+    }
+}
+
+priv fn work_mode_tag(m: proto.WorkMode) -> str fails { Error } {
+    match m {
+        .Write => "write"
+        .ReadOnly => "read_only"
+        .Unrecognized => fail Error.Encode("unhandled WorkMode")
+    }
+}
+
+priv fn work_mode_from(tag: str) -> proto.WorkMode fails { Error } {
+    match tag {
+        "write" => .Write
+        "read_only" => .ReadOnly
+        _ => fail decode_error("WorkMode", tag, "unknown tag")
+    }
+}
+
+priv fn phase_tag(p: proto.AttemptPhase) -> str fails { Error } {
+    match p {
+        .Starting => "starting"
+        .Running => "running"
+        .Reported => "reported"
+        .Rejected => "rejected"
+        .Lost => "lost"
+        .Unrecognized => fail Error.Encode("unhandled AttemptPhase")
+    }
+}
+
+priv fn phase_from(tag: str) -> proto.AttemptPhase fails { Error } {
+    match tag {
+        "starting" => .Starting
+        "running" => .Running
+        "reported" => .Reported
+        "rejected" => .Rejected
+        "lost" => .Lost
+        _ => fail decode_error("AttemptPhase", tag, "unknown tag")
+    }
+}
+
+priv fn outcome_tag(o: proto.ReportOutcome) -> str fails { Error } {
+    match o {
+        .Done => "done"
+        .Failed => "failed"
+        .Blocked => "blocked"
+        .Unrecognized => fail Error.Encode("unhandled ReportOutcome")
+    }
+}
+
+priv fn outcome_from(tag: str) -> proto.ReportOutcome fails { Error } {
+    match tag {
+        "done" => .Done
+        "failed" => .Failed
+        "blocked" => .Blocked
+        _ => fail decode_error("ReportOutcome", tag, "unknown tag")
+    }
+}
+
+priv fn lost_tag(r: proto.LostReason) -> str fails { Error } {
+    match r {
+        .ExitedWithoutReport => "exited_without_report"
+        .DaemonRestarted => "daemon_restarted"
+        .Cancelled => "cancelled"
+        .SpawnFailed => "spawn_failed"
+        .Unrecognized => fail Error.Encode("unhandled LostReason")
+    }
+}
+
+priv fn lost_from(tag: str) -> proto.LostReason fails { Error } {
+    match tag {
+        "exited_without_report" => .ExitedWithoutReport
+        "daemon_restarted" => .DaemonRestarted
+        "cancelled" => .Cancelled
+        "spawn_failed" => .SpawnFailed
+        _ => fail decode_error("LostReason", tag, "unknown tag")
+    }
+}
+
+priv fn u64_val(n: u64) -> bsqlite.OwnedVal {
+    if n > std.i64.MAX.to_u64() { .Int(std.i64.MAX) } else { .Int(n.to_i64()) }
+}
+
+// ---- runs --------------------------------------------------------------------------------------
+
+pub fn Db.insert_run(mut db: Db, r: proto.Run) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO runs (id, project_id, objective, brief, brief_version, controller_session_id, integration_workspace_id, base, parent_attempt_id, status, revision, created_at, updated_at, closed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)", [id_val(r.id), id_val(r.project_id), text(r.objective), text(r.brief), u64_val(r.brief_version), opt_id_val(r.controller_session_id), opt_id_val(r.integration_workspace_id), opt_text(r.base), opt_id_val(r.parent_attempt_id), text(run_status_tag(r.status)?), u64_val(r.revision), ts_val(r.created_at), ts_val(r.updated_at), opt_ts_val(r.closed_at)])?
+}
+
+/// Everything but the id, the project and `created_at`.
+pub fn Db.update_run(mut db: Db, r: proto.Run) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "UPDATE runs SET objective=?1, brief=?2, brief_version=?3, controller_session_id=?4, integration_workspace_id=?5, base=?6, parent_attempt_id=?7, status=?8, revision=?9, updated_at=?10, closed_at=?11 WHERE id=?12", [text(r.objective), text(r.brief), u64_val(r.brief_version), opt_id_val(r.controller_session_id), opt_id_val(r.integration_workspace_id), opt_text(r.base), opt_id_val(r.parent_attempt_id), text(run_status_tag(r.status)?), u64_val(r.revision), ts_val(r.updated_at), opt_ts_val(r.closed_at), id_val(r.id)])?
+}
+
+/// Oldest first.
+pub fn Db.runs(mut db: Db) -> Vec<proto.Run> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT id, project_id, objective, brief, brief_version, controller_session_id, integration_workspace_id, base, parent_attempt_id, status, revision, created_at, updated_at, closed_at FROM runs ORDER BY created_at ASC", [])?
+    let out: Vec<proto.Run> = []
+    for i in 0..rows.len() {
+        out.push(proto.Run {
+            id: parse_id("RunId", cell_text(rows, i, 0, "runs.id")?)?
+            project_id: parse_id("ProjectId", cell_text(rows, i, 1, "runs.project_id")?)?
+            objective: cell_text(rows, i, 2, "runs.objective")?
+            brief: cell_text(rows, i, 3, "runs.brief")?
+            brief_version: u64_or_zero(cell_int(rows, i, 4, "runs.brief_version")?)
+            controller_session_id: parse_opt_id("SessionId", cell_opt_text(rows, i, 5, "runs.controller_session_id")?)?
+            integration_workspace_id: parse_opt_id("WorkspaceId", cell_opt_text(rows, i, 6, "runs.integration_workspace_id")?)?
+            base: cell_opt_text(rows, i, 7, "runs.base")?
+            parent_attempt_id: parse_opt_id("AttemptId", cell_opt_text(rows, i, 8, "runs.parent_attempt_id")?)?
+            status: run_status_from(cell_text(rows, i, 9, "runs.status")?)?
+            revision: u64_or_zero(cell_int(rows, i, 10, "runs.revision")?)
+            created_at: parse_ts(cell_text(rows, i, 11, "runs.created_at")?)?
+            updated_at: parse_ts(cell_text(rows, i, 12, "runs.updated_at")?)?
+            closed_at: parse_opt_ts(cell_opt_text(rows, i, 13, "runs.closed_at")?)?
+        })
+    }
+    out
+}
+
+// ---- tasks -------------------------------------------------------------------------------------
+
+priv fn insert_deps(mut db: Db, t: proto.Task) needs { std.sys.Fs } fails { Error } {
+    for after in t.after {
+        let _ = exec_params(mut db.conn, "INSERT INTO task_deps (task_id, after_task_id) VALUES (?1, ?2)", [id_val(t.id), id_val(after)])?
+    }
+}
+
+pub fn Db.insert_task(mut db: Db, t: proto.Task) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO tasks (id, run_id, title, spec, acceptance, mode, allow_subruns, status, attempts_used, revision, feedback, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", [id_val(t.id), id_val(t.run_id), text(t.title), text(t.spec), text(t.acceptance), text(work_mode_tag(t.mode)?), bool_val(t.allow_subruns), text(task_status_tag(t.status)?), int(t.attempts_used.to_i64()), u64_val(t.revision), opt_text(t.feedback), ts_val(t.created_at), ts_val(t.updated_at)])?
+    insert_deps(mut db, t)?
+}
+
+/// Everything but the id, the run and `created_at`; the dependencies are replaced.
+pub fn Db.update_task(mut db: Db, t: proto.Task) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "UPDATE tasks SET title=?1, spec=?2, acceptance=?3, mode=?4, allow_subruns=?5, status=?6, attempts_used=?7, revision=?8, feedback=?9, updated_at=?10 WHERE id=?11", [text(t.title), text(t.spec), text(t.acceptance), text(work_mode_tag(t.mode)?), bool_val(t.allow_subruns), text(task_status_tag(t.status)?), int(t.attempts_used.to_i64()), u64_val(t.revision), opt_text(t.feedback), ts_val(t.updated_at), id_val(t.id)])?
+    let _ = exec_params(mut db.conn, "DELETE FROM task_deps WHERE task_id=?1", [id_val(t.id)])?
+    insert_deps(mut db, t)?
+}
+
+/// Oldest first, each with its dependencies.
+pub fn Db.tasks(mut db: Db) -> Vec<proto.Task> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT id, run_id, title, spec, acceptance, mode, allow_subruns, status, attempts_used, revision, feedback, created_at, updated_at FROM tasks ORDER BY created_at ASC", [])?
+    let out: Vec<proto.Task> = []
+    for i in 0..rows.len() {
+        let id = parse_id("TaskId", cell_text(rows, i, 0, "tasks.id")?)?
+        out.push(proto.Task {
+            id
+            run_id: parse_id("RunId", cell_text(rows, i, 1, "tasks.run_id")?)?
+            title: cell_text(rows, i, 2, "tasks.title")?
+            spec: cell_text(rows, i, 3, "tasks.spec")?
+            acceptance: cell_text(rows, i, 4, "tasks.acceptance")?
+            after: db.task_dep_ids(id)?
+            mode: work_mode_from(cell_text(rows, i, 5, "tasks.mode")?)?
+            allow_subruns: cell_bool(rows, i, 6, "tasks.allow_subruns")?
+            status: task_status_from(cell_text(rows, i, 7, "tasks.status")?)?
+            attempts_used: u32_or_zero(cell_int(rows, i, 8, "tasks.attempts_used")?)
+            revision: u64_or_zero(cell_int(rows, i, 9, "tasks.revision")?)
+            feedback: cell_opt_text(rows, i, 10, "tasks.feedback")?
+            created_at: parse_ts(cell_text(rows, i, 11, "tasks.created_at")?)?
+            updated_at: parse_ts(cell_text(rows, i, 12, "tasks.updated_at")?)?
+        })
+    }
+    out
+}
+
+pub fn Db.task_dep_ids(mut db: Db, task: proto.Id) -> Vec<proto.Id> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<proto.Id> = []
+    for id in db.task_deps(task.text())? { out.push(parse_id("TaskId", id)?) }
+    out
+}
+
+// ---- attempts ----------------------------------------------------------------------------------
+
+// The report's fields are columns of the attempt; `summary` being set is what says it reported.
+priv fn attempt_values(a: proto.Attempt) -> Vec<bsqlite.OwnedVal> fails { Error } {
+    let outcome: bsqlite.OwnedVal = match a.outcome {
+        .Some(o) => text(outcome_tag(o)?)
+        .None => .Null
+    }
+    let lost: bsqlite.OwnedVal = match a.lost_reason {
+        .Some(r) => text(lost_tag(r)?)
+        .None => .Null
+    }
+    let summary: bsqlite.OwnedVal = .Null
+    let verification: bsqlite.OwnedVal = .Null
+    let result_path: bsqlite.OwnedVal = .Null
+    let reported_head: bsqlite.OwnedVal = .Null
+    let dirty: bsqlite.OwnedVal = .Null
+    let files: bsqlite.OwnedVal = .Null
+    if a.report is .Some(r) {
+        summary = text(r.summary)
+        verification = opt_text(r.verification)
+        result_path = opt_text(r.result_path)
+        reported_head = opt_text(r.reported_head)
+        dirty = bool_val(r.dirty_at_report)
+        files = text(json_strings(r.files_changed))
+    }
+    [id_val(a.id), id_val(a.task_id), int(a.n.to_i64()), opt_id_val(a.session_id), opt_id_val(a.workspace_id), opt_text(a.branch), opt_text(a.base_commit), text(a.provider_id), opt_id_val(a.profile_id), bool_val(a.read_only), text(phase_tag(a.phase)?), outcome, lost, summary, verification, result_path, reported_head, dirty, files, opt_text(a.integrated_commit), ts_val(a.created_at), opt_ts_val(a.settled_at)]
+}
+
+pub fn Db.insert_attempt(mut db: Db, a: proto.Attempt) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO attempts (id, task_id, n, session_id, workspace_id, branch, base_commit, provider_id, profile_id, read_only, phase, outcome, lost_reason, summary, verification, result_path, reported_head, dirty_at_report, files_changed_json, integrated_commit, created_at, settled_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)", attempt_values(a)?)?
+}
+
+/// Everything but the id, the task, `n` and `created_at`.
+pub fn Db.update_attempt(mut db: Db, a: proto.Attempt) needs { std.sys.Fs } fails { Error } {
+    let v = attempt_values(a)?
+    let kept: Vec<bsqlite.OwnedVal> = []
+    for i in [0u64, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21] { kept.push(v[i].clone()) }
+    let _ = exec_params(mut db.conn, "UPDATE attempts SET session_id=?2, workspace_id=?3, branch=?4, base_commit=?5, provider_id=?6, profile_id=?7, read_only=?8, phase=?9, outcome=?10, lost_reason=?11, summary=?12, verification=?13, result_path=?14, reported_head=?15, dirty_at_report=?16, files_changed_json=?17, integrated_commit=?18, settled_at=?19 WHERE id=?1", kept)?
+}
+
+// A report row with no outcome column reads as `done`, the only outcome the ledger stored before
+// it had one.
+priv fn attempt_from(rows: bsqlite.RowSet, i: u64) -> proto.Attempt fails { Error } {
+    let outcome: Option<proto.ReportOutcome> = match cell_opt_text(rows, i, 11, "attempts.outcome")? {
+        .Some(t) => .Some(outcome_from(t)?)
+        .None => .None
+    }
+    let lost: Option<proto.LostReason> = match cell_opt_text(rows, i, 12, "attempts.lost_reason")? {
+        .Some(t) => .Some(lost_from(t)?)
+        .None => .None
+    }
+    let files: Vec<str> = match cell_opt_text(rows, i, 18, "attempts.files_changed_json")? {
+        .Some(t) => decode_strings("files_changed", t)?
+        .None => []
+    }
+    let dirty = (cell_opt_int(rows, i, 17, "attempts.dirty_at_report")? ?? 0) != 0
+    let report: Option<proto.AttemptReport> = match cell_opt_text(rows, i, 13, "attempts.summary")? {
+        .Some(summary) => .Some(proto.AttemptReport {
+            outcome: outcome ?? .Done
+            summary
+            verification: cell_opt_text(rows, i, 14, "attempts.verification")?
+            result_path: cell_opt_text(rows, i, 15, "attempts.result_path")?
+            reported_head: cell_opt_text(rows, i, 16, "attempts.reported_head")?
+            dirty_at_report: dirty
+            files_changed: files
+        })
+        .None => .None
+    }
+    proto.Attempt {
+        id: parse_id("AttemptId", cell_text(rows, i, 0, "attempts.id")?)?
+        task_id: parse_id("TaskId", cell_text(rows, i, 1, "attempts.task_id")?)?
+        n: u32_or_zero(cell_int(rows, i, 2, "attempts.n")?)
+        session_id: parse_opt_id("SessionId", cell_opt_text(rows, i, 3, "attempts.session_id")?)?
+        workspace_id: parse_opt_id("WorkspaceId", cell_opt_text(rows, i, 4, "attempts.workspace_id")?)?
+        branch: cell_opt_text(rows, i, 5, "attempts.branch")?
+        base_commit: cell_opt_text(rows, i, 6, "attempts.base_commit")?
+        provider_id: cell_text(rows, i, 7, "attempts.provider_id")?
+        profile_id: parse_opt_id("AgentProfileId", cell_opt_text(rows, i, 8, "attempts.profile_id")?)?
+        read_only: cell_bool(rows, i, 9, "attempts.read_only")?
+        phase: phase_from(cell_text(rows, i, 10, "attempts.phase")?)?
+        outcome
+        lost_reason: lost
+        report
+        integrated_commit: cell_opt_text(rows, i, 19, "attempts.integrated_commit")?
+        created_at: parse_ts(cell_text(rows, i, 20, "attempts.created_at")?)?
+        settled_at: parse_opt_ts(cell_opt_text(rows, i, 21, "attempts.settled_at")?)?
+    }
+}
+
+/// Oldest first.
+pub fn Db.attempts(mut db: Db) -> Vec<proto.Attempt> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT id, task_id, n, session_id, workspace_id, branch, base_commit, provider_id, profile_id, read_only, phase, outcome, lost_reason, summary, verification, result_path, reported_head, dirty_at_report, files_changed_json, integrated_commit, created_at, settled_at FROM attempts ORDER BY created_at ASC", [])?
+    let out: Vec<proto.Attempt> = []
+    for i in 0..rows.len() { out.push(attempt_from(rows, i)?) }
+    out
+}
+
+// ---- the board ---------------------------------------------------------------------------------
+
+/// A run's board as the domain carries it, by key.
+pub fn Db.board_entries(mut db: Db, run: proto.Id) -> Vec<proto.BoardEntry> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<proto.BoardEntry> = []
+    for row in db.board(run.text())? {
+        out.push(proto.BoardEntry {
+            run_id: parse_id("RunId", row.run_id)?
+            key: row.key.clone()
+            value_json: row.value_json.clone()
+            version: row.version
+            updated_by: parse_opt_id("SessionId", row.updated_by)?
+            updated_at: parse_ts(row.updated_at)?
+        })
+    }
+    out
+}
+
+pub fn Db.upsert_board_entry(mut db: Db, e: proto.BoardEntry) needs { std.sys.Fs } fails { Error } {
+    db.upsert_board(BoardRow {
+        run_id: e.run_id.text()
+        key: e.key.clone()
+        value_json: e.value_json.clone()
+        version: std.num.min(e.version, std.i64.MAX.to_u64())
+        updated_by: match e.updated_by {
+            .Some(id) => .Some(id.text())
+            .None => .None
+        }
+        updated_at: e.updated_at.text.clone()
+    })?
+}

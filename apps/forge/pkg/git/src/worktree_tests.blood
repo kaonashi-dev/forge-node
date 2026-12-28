@@ -1,0 +1,235 @@
+namespace git
+
+test "slugify replaces slashes and specials and collapses dashes" {
+    assert slugify("feature/auth") == "feature-auth"
+    assert slugify("feat/JIRA-123_fix.v2") == "feat-JIRA-123_fix.v2"
+    assert slugify("hello world!") == "hello-world-"
+    assert slugify("a///b") == "a-b"
+    assert slugify("a  --  b") == "a-b"
+    assert slugify("weird@@@name") == "weird-name"
+}
+
+test "slugify maps a non-ASCII character to one dash" {
+    assert slugify("café") == "caf-"
+    assert slugify("ééé") == "-"
+}
+
+test "slugify caps at 64 characters" {
+    let slug = slugify(std.text.repeat("a", 200))
+    assert slug == std.text.repeat("a", 64)
+}
+
+// `.` and `-` survive, so these would otherwise escape the worktrees root when joined.
+test "slugify never returns a path-traversing component" {
+    assert slugify("..") == "worktree"
+    assert slugify(".") == "worktree"
+    assert slugify("") == "worktree"
+    assert slugify("../..") == "..-.."
+}
+
+test "unique_slug suffixes a collision and keeps the cap" {
+    let existing: Set<str> = Set.new()
+    assert unique_slug(existing, "feature/auth") == "feature-auth"
+    existing.insert("feature-auth")
+    assert unique_slug(existing, "feature/auth") == "feature-auth-2"
+    existing.insert("feature-auth-2")
+    existing.insert("feature-auth-3")
+    assert unique_slug(existing, "feature/auth") == "feature-auth-4"
+
+    let long = std.text.repeat("a", 200)
+    let base = slugify(long)
+    let taken: Set<str> = Set.new()
+    taken.insert(base.clone())
+    let next = unique_slug(taken, long)
+    assert next.len() == 64 && next.ends_with("-2") && next != base
+    for n in 2..11 {
+        taken.insert("${base[..62]}-$n")
+    }
+    assert unique_slug(taken, long).len() <= 64
+}
+
+test "unique_slug never leaves a double dash after a cut" {
+    let branch = "${std.text.repeat("b", 61)}/${std.text.repeat("c", 20)}"
+    let base = slugify(branch)
+    assert base.len() == 64
+    let existing: Set<str> = Set.new()
+    existing.insert(base)
+    let next = unique_slug(existing, branch)
+    assert !next.contains("--") && next.len() <= 64
+}
+
+// Without the guard `git check-ref-format --branch --help` exits 0.
+test "branch names that look like options or are malformed are refused" {
+    provide { std.sys.Host } {
+        let help: Result<(), Error> = try validate_branch_name("--help")
+        assert help is .Err(.InvalidBranchName { .. })
+        let b: Result<(), Error> = try validate_branch_name("-b")
+        assert b is .Err(.InvalidBranchName { .. })
+        let spaced: Result<(), Error> = try validate_branch_name("bad name")
+        assert spaced is .Err(.InvalidBranchName { .. })
+        validate_branch_name("feature/ok")?
+    }
+}
+
+priv fn worktree_of(entries: Vec<WorktreeEntry>, path: str) -> Option<WorktreeEntry> needs { std.sys.Fs } {
+    let want = canon(path)
+    for e in entries {
+        if canon(e.path) == want { return .Some(e.clone()) }
+    }
+    .None
+}
+
+test "a new branch worktree is listed, prechecked and removed, keeping its branch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.with_prefix("wt")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let repo = dir.path()
+        init_repo(repo)?
+        let wt = std.path.join(root.path(), "wt-feature")
+        create(repo, wt, "feature-x", .None)?
+        assert list_branches(repo)?.contains("feature-x")
+        let entry = worktree_of(list_worktrees(repo)?, wt) ?? WorktreeEntry { path: "" }
+        assert entry.branch == .Some("feature-x") && entry.head.is_some()
+        let wt_canon = canon(wt)
+        let pre = precheck_remove(repo, wt)?
+        assert !pre.dirty && !pre.merge_or_rebase_in_progress
+        write(std.path.join(wt, "scratch.txt"), "wip\n")?
+        assert precheck_remove(repo, wt)?.dirty
+        remove(repo, wt, .Yes)?
+        for e in list_worktrees(repo)? {
+            assert canon(e.path) != wt_canon
+        }
+        assert list_branches(repo)?.contains("feature-x")
+    }
+}
+
+test "a worktree whose directory was deleted by hand can still be removed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.with_prefix("wt")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let repo = dir.path()
+        init_repo(repo)?
+        let wt = std.path.join(root.path(), "wt-vanished")
+        create(repo, wt, "vanished", .None)?
+        let wt_canon = canon(wt)
+        std.sys.Fs.remove_tree(wt)?
+        let pre = precheck_remove(repo, wt)?
+        assert !pre.dirty && !pre.merge_or_rebase_in_progress
+        remove(repo, wt, .No)?
+        for e in list_worktrees(repo)? {
+            assert canon(e.path) != wt_canon
+        }
+        assert list_branches(repo)?.contains("vanished")
+    }
+}
+
+test "a hand-deleted worktree is prunable and its branch is reusable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.with_prefix("wt")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let repo = dir.path()
+        init_repo(repo)?
+        let ghost = std.path.join(root.path(), "wt-ghost")
+        create(repo, ghost, "ghost", .None)?
+        std.sys.Fs.remove_tree(ghost)?
+        let listed = false
+        for e in list_worktrees(repo)? {
+            if e.branch == .Some("ghost") {
+                listed = true
+                assert e.prunable && e.is_stale()
+            }
+        }
+        assert listed
+        let again = std.path.join(root.path(), "wt-ghost-2")
+        create(repo, again, "ghost", .None)?
+        let entry = worktree_of(list_worktrees(repo)?, again) ?? WorktreeEntry { path: "" }
+        assert entry.branch == .Some("ghost")
+    }
+}
+
+test "prune removes only dead bookkeeping" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.with_prefix("wt")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let repo = dir.path()
+        init_repo(repo)?
+        let live = std.path.join(root.path(), "wt-live")
+        let ghost = std.path.join(root.path(), "wt-ghost")
+        create(repo, live, "live", .None)?
+        create(repo, ghost, "ghost", .None)?
+        std.sys.Fs.remove_tree(ghost)?
+        prune(repo)?
+        let listed = list_worktrees(repo)?
+        assert (worktree_of(listed, live) ?? WorktreeEntry { path: "" }).branch == .Some("live")
+        for e in listed {
+            assert e.branch != .Some("ghost")
+        }
+        assert list_branches(repo)?.contains("ghost")
+    }
+}
+
+test "an existing branch is checked out, and one live elsewhere is a conflict" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.with_prefix("wt")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let repo = dir.path()
+        init_repo(repo)?
+        setup(repo, ["branch", "solo"])?
+        let wt = std.path.join(root.path(), "wt-solo")
+        create(repo, wt, "solo", .None)?
+        assert (worktree_of(list_worktrees(repo)?, wt) ?? WorktreeEntry { path: "" }).branch == .Some("solo")
+        let main: Result<(), Error> = try create(repo, std.path.join(root.path(), "wt-main"), "main", .None)
+        match main {
+            .Err(.Conflict { branch, path }) => {
+                assert branch == "main"
+                assert canon(path) == canon(repo)
+            }
+            _ => assert false
+        }
+        let option_base: Result<(), Error> = try create(repo, std.path.join(root.path(), "x"), "x", .Some("--orphan"))
+        assert option_base is .Err(.InvalidBranchName { .. })
+    }
+}
+
+test "move relocates the checkout and git's bookkeeping" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = std.path.join(dir.path(), "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        init_repo(repo)?
+        let old = std.path.join(dir.path(), "wt-old")
+        let new = std.path.join(dir.path(), "wt-new")
+        setup(repo, ["worktree", "add", "-q", old.clone(), "-b", "topic"])?
+        move_worktree(repo, old, new)?
+        assert !exists(old)
+        assert exists(std.path.join(new, "README.md"))
+        let entries = list_worktrees(repo)?
+        assert worktree_of(entries, new).is_some()
+        for e in entries {
+            assert e.path != old
+        }
+    }
+}
+
+test "a merge marker is a sequencer in progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        assert !sequencer_in_progress(dir.path())
+        write(std.path.join(dir.path(), ".git/MERGE_HEAD"), "deadbeef\n")?
+        assert sequencer_in_progress(dir.path())
+        assert precheck_remove(dir.path(), dir.path())?.merge_or_rebase_in_progress
+    }
+}

@@ -1,0 +1,189 @@
+namespace review
+
+/// Bytes of the pack's `<intent>` block, after redaction and escaping.
+pub const MAX_INTENT_BYTES: u64 = 8192
+
+/// Bytes of one source read before it is cleaned, so an oversized description costs the
+/// redaction no more than a block's worth of text.
+const IN_MAX_SOURCE_BYTES: u64 = 16384
+
+const IN_TRAILERS: [str; 11] = [
+    "co-authored-by", "signed-off-by", "reviewed-by", "acked-by", "tested-by", "reported-by", "suggested-by", "helped-by", "cc"
+    "change-id", "generated-by"
+]
+
+const IN_SQUASHED: [str; 3] = ["fixup!", "squash!", "amend!"]
+
+/// One commit of the reviewed range, as its author wrote it.
+@derive(Eq, Show)
+pub struct CommitMessage {
+    pub subject: str = ""
+    pub body: str = ""
+    /// The body reached here already cut.
+    pub body_truncated: bool = false
+}
+
+/// What the change says it is meant to do, ready for the pack.
+@derive(Eq, Show)
+pub struct Intent {
+    /// Redacted and escaped, at most `MAX_INTENT_BYTES`.
+    pub text: str = ""
+    /// Such as `pull request title` or `3 commit message(s)`.
+    pub sources: Vec<str> = []
+    /// A source or the block was cut; a caller that read a source already cut upstream sets it
+    /// too.
+    pub truncated: bool = false
+    pub redactions: u32 = 0
+}
+
+/// `intent_with_spec` without a spec.
+pub fn intent(r: Redactor, title: Option<str>, description: Option<str>, commits: [CommitMessage]) -> Option<Intent> {
+    intent_with_spec(r, .None, title, description, commits)
+}
+
+/// The change's stated intent: the sections of the `spec` a person approved for it (see
+/// `spec_sections`), its pull request's `title` and `description`, and the messages of its
+/// non-merge `commits`, oldest first. Trailers, `fixup!`/`squash!`/`amend!` commits and
+/// repeated messages are left out. Only sources a person stated or approved belong here: never
+/// the implementing agent's transcript or the prompts it was sent. `None` when nothing is
+/// stated.
+pub fn intent_with_spec(r: Redactor, spec: Option<str>, title: Option<str>, description: Option<str>, commits: [CommitMessage]) -> Option<Intent> {
+    let sources: Vec<str> = []
+    let truncated = false
+    let raw = ""
+    let sections: Option<str> = match spec {
+        .Some(s) => spec_sections(s)
+        .None => .None
+    }
+    if sections is .Some(text) {
+        raw.push("Approved spec, the criteria first:\n${in_source(text, mut truncated)}\n\n")
+        sources.push("approved spec")
+    }
+    let stated_title: Option<str> = match title {
+        .Some(t) if !utrim(t).is_empty() => .Some(utrim(t))
+        _ => .None
+    }
+    if stated_title is .Some(t) {
+        raw.push("Pull request title: ${in_source(t, mut truncated)}\n\n")
+        sources.push("pull request title")
+    }
+    if description is .Some(d) {
+        let text = utrim(d)
+        if !text.is_empty() {
+            raw.push("Pull request description:\n${in_source(text, mut truncated)}\n\n")
+            sources.push("pull request description")
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let listed = ""
+    let count: u64 = 0
+    for commit in commits {
+        let subject = utrim_start(in_source(commit.subject, mut truncated))
+        if subject.is_empty() || IN_SQUASHED.any({ p => subject.starts_with(p) }) { continue }
+        let body = in_without_trailers(in_source(commit.body, mut truncated))
+        if body.is_empty() && stated_title == .Some(subject.clone()) { continue }
+        if !seen.insert("$subject\n$body") { continue }
+        if commit.body_truncated { truncated = true }
+        listed.push("- $subject\n")
+        for line in body.lines() {
+            if line.is_empty() { listed.push("\n") } else { listed.push("  $line\n") }
+        }
+        count += 1
+    }
+    if count > 0 {
+        raw.push("Commit messages, oldest first:\n$listed")
+        sources.push("$count commit message(s)")
+    }
+    if sources.is_empty() { return .None }
+    let (redacted, redactions) = r.redact(raw)
+    let escaped = utrim_end(r.neutralise(redacted))
+    let text = on_a_line(escaped, MAX_INTENT_BYTES)
+    if text.len() < escaped.len() { truncated = true }
+    .Some(Intent { text, sources, truncated, redactions })
+}
+
+pub fn attach(r: Redactor, previous: Option<Intent>, label: str, document: str) -> Intent {
+    let base = previous ?? Intent {}
+    let (text, redactions) = r.redact("Selected reference ($label):\n$document")
+    let combined = "${r.neutralise(text)}\n\n${base.text}"
+    let kept = on_a_line(combined, MAX_INTENT_BYTES)
+    let sources: Vec<str> = [r.redact(label).0]
+    for s in base.sources { sources.push(s.clone()) }
+    Intent {
+        truncated: base.truncated || kept.len() < combined.len(), text: kept, sources, redactions: base.redactions + redactions
+    }
+}
+
+priv fn in_source(text: str, mut truncated: bool) -> str {
+    let kept = clip(text, IN_MAX_SOURCE_BYTES)
+    if kept.len() < text.len() { truncated = true }
+    utrim_end(kept)
+}
+
+priv fn in_without_trailers(body: str) -> str {
+    let kept: Vec<str> = []
+    for line in body.lines() {
+        if !in_trailer(line) { kept.push(line.clone()) }
+    }
+    utrim(std.text.join(kept, "\n"))
+}
+
+priv fn in_trailer(line: str) -> bool {
+    let .Some((key, _)) = split_once(utrim_start(line), ":") else { return false }
+    let k = utrim(key)
+    IN_TRAILERS.any({ t => std.text.eq_ignore_ascii_case(k, t) })
+}
+
+/// The longest prefix of `text` within `max` bytes that ends on a line, or on a char when its
+/// first line alone is longer.
+pub fn on_a_line(text: str, max: u64) -> str {
+    let prefix = clip(text, max)
+    if prefix.len() == text.len() || text.byte(prefix.len()) == '\n' { return prefix }
+    let end = prefix.rfind("\n") catch { NotFound => { return prefix } }
+    if end == 0 { return prefix }
+    utrim_end(prefix[..end])
+}
+
+/// The sections of an approved spec a reviewer judges the change against, in this order.
+const IN_SPEC_SECTIONS: [str; 4] = ["acceptance criteria", "boundaries", "unchanged behaviour", "assumptions"]
+
+priv fn in_heading(line: str) -> Option<(u64, str)> {
+    let .Some(level) = heading_level(line) else { return .None }
+    .Some((level, std.text.ascii_lower_str(utrim(line[level..]))))
+}
+
+/// The `IN_SPEC_SECTIONS` of `prose` (a spec without its JSON block), each with its heading,
+/// the acceptance criteria first; `None` when it has none of them. `## Out of scope` travels as
+/// the acknowledged scope instead.
+pub fn spec_sections(prose: str) -> Option<str> {
+    let lines = prose.lines()
+    let out = ""
+    for wanted in IN_SPEC_SECTIONS {
+        let start: Option<u64> = .None
+        for i in 0..lines.len() {
+            if start.is_none() {
+                if in_heading(lines[i]) is .Some((_, title)) {
+                    if title.starts_with(wanted) { start = .Some(i) }
+                }
+            }
+        }
+        let .Some(at) = start else { continue }
+        let level = match in_heading(lines[at]) {
+            .Some((l, _)) => l
+            .None => 0
+        }
+        let end = lines.len()
+        for j in at + 1..lines.len() {
+            if end == lines.len() {
+                if in_heading(lines[j]) is .Some((next, _)) {
+                    if next <= level { end = j }
+                }
+            }
+        }
+        let section: Vec<str> = []
+        for k in at..end { section.push(lines[k].clone()) }
+        out.push("${utrim_end(std.text.join(section, "\n"))}\n\n")
+    }
+    let trimmed = utrim_end(out)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
