@@ -275,34 +275,6 @@ A host is eligible when it is `github.com` or is listed in
 `[github] enterprise_hosts`: remote-URL syntax alone cannot tell GitHub
 Enterprise from GitLab, so it is never guessed.
 
-### `ReviewRecipe` (`pr_review.rs`)
-
-What to ask an agent for when reviewing someone else's pull request.
-The sibling of the pull-request prompt (`pr_task.rs`), and deliberately not the
-same thing: that prompt is about your own work on the way to *opening* a pull
-request, a recipe is about one that already exists.
-
-Built-in recipes live in code like the agent descriptors do, and travel with
-the launch: no table, no migration, no daemon state. `compose_review_prompt`
-joins the recipe, the `gh` commands that reach the pull request, a small
-identity block, and whatever the user added.
-
-| Field | Meaning |
-|-------|---------|
-| `id` | stable key, for remembering the last choice — `builtin_recipes()` is the list of record |
-| `name` / `detail` | what the menu entry says, and one line on what picking it does |
-| `body` | the wording sent before the context; empty for `custom`, which is the user's own text and nothing else |
-| `explainer` | the answer is one HTML page at `explainer_path` (`$TMPDIR/forge-show-me/`), outside every checkout, published as a Claude artifact when the agent has a tool for it and opened locally otherwise; the closing rules then name that file as their one exception |
-
-The prompt is the guard: the launch is an ordinary writable session, so any
-agent and profile can run it. `READ_ONLY_RULES` closes every prompt, after
-anything the user added, and overrides it — no edits, commits or pushes, and
-nothing posted to GitHub; findings stay in the session.
-
-The "Show me" recipe, adapted from HumanLayer's `show-me` skill, is the one
-explainer: it draws the change (file tree, call flow, types, diagrams) instead
-of judging it, and the pull-request view opens the dialog with it preselected.
-
 ### `MergeContext` (`pr_merge.rs`)
 
 What a merge message is drafted from, read from the host by
@@ -315,10 +287,11 @@ What a merge message is drafted from, read from the host by
 | `head_oid` | the head the message was drafted against; `MergePullRequest` sends it back and the host refuses the merge if the head moved |
 | `commits` / `commits_total` | the commits read (`MergeCommit { headline, body, authors }`), and how many the pull request has, which is more when the read was capped |
 
-`compose_merge_message` drafts `Title (#N)`, the bullets under the body's
-"Summary" heading (else its commits' headlines, merge and fixup commits left
-out) and the `Co-authored-by` trailers `CoAuthors` keeps. The GUI drafts it and
-the person edits it; the daemon only validates what `MergePullRequest` sends.
+The GUI drafts the message from it (`apps/blood/src/work/merge_message.blood`):
+`Title (#N)`, the bullets under the body's "Summary" heading (else its commits'
+headlines, merge and fixup commits left out) and the `Co-authored-by` trailers
+the person's setting keeps. The person edits it; the daemon only validates what
+`MergePullRequest` sends.
 `MergeMethod` is `Squash` (the default), `Merge` or `Rebase`, and a rebase
 carries no message.
 

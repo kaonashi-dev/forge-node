@@ -80,8 +80,13 @@ daemon's last refresh, narrowed to the focused checkout's project
 refresh did not list (`FetchPullRequest`). Merge… reads the commits
 (`GetPullRequestMergeContext`), drafts an editable `Title (#N)` message with
 the co-authors Settings › General keeps, and sends `MergePullRequest` pinned to
-the head it read. Review… launches a prompt-taking agent with the recipes in
-`work/review_prompt.blood`, the client's copy of `domain::pr_review`. Opening a
+the head it read. Review… launches a prompt-taking agent with a recipe from
+`work/review_prompt.blood` in the checkout already open; the agent reaches the
+pull request through `gh`. The launch is an ordinary writable session, so
+`READ_ONLY_RULES` closes every prompt after anything the person added: no edits,
+commits or pushes, and nothing posted to GitHub. The "Show me" recipe, adapted
+from HumanLayer's `show-me` skill, draws the change as one HTML page under
+`$TMPDIR/forge-show-me/`, outside every checkout, instead of judging it. Opening a
 pull request is an agent launch (`OpenPullRequestWithAgent`).
 
 ## Terminal

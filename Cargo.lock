@@ -262,7 +262,6 @@ dependencies = [
  "nix 0.31.4",
  "protocol",
  "tempfile",
- "terminal-input",
  "thiserror 2.0.21",
  "tracing",
 ]

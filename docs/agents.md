@@ -33,7 +33,7 @@ of two different postures the user is picking.
 
 It serves read-only orchestration tasks, review chat and `forgectl session
 spawn --read-only`. The GUI's pull-request review does not use it: that review
-is kept a read by its prompt (`domain::pr_review::READ_ONLY_RULES`), so every
+is kept a read by its prompt (`READ_ONLY_RULES` in `apps/blood/src/work/review_prompt.blood`), so every
 agent and profile can run it. `build_launch` appends those flags **after** a profile's own
 arguments so they win — a profile must not turn a review into a session that
 can edit the checkout — and refuses with

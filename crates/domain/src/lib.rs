@@ -8,7 +8,6 @@ pub mod agent;
 pub mod branch;
 pub mod change;
 pub mod commit_message;
-pub mod conflict_prompt;
 pub mod context;
 pub mod diff;
 pub mod editor_frame;
@@ -17,7 +16,6 @@ pub mod file;
 pub mod ids;
 pub mod orchestration;
 pub mod pr_merge;
-pub mod pr_review;
 pub mod pr_task;
 pub mod project;
 pub mod pull_request;
@@ -72,14 +70,7 @@ pub use ids::{
     ProjectGroupId, ProjectId, ReviewId, RunId, SessionId, ShareRuleId, SpecRunId, TaskId,
     TerminalId, Timestamp, WorkspaceId,
 };
-pub use pr_merge::{
-    compose_merge_message, CoAuthors, MergeAuthor, MergeCommit, MergeContext, MergeMessage,
-    MergeMethod,
-};
-pub use pr_review::{
-    builtin_recipes, compose_review_prompt, explainer_path, recipe_or_default, ReviewRecipe,
-    CUSTOM_RECIPE, SHOW_ME_RECIPE,
-};
+pub use pr_merge::{MergeAuthor, MergeCommit, MergeContext, MergeMethod};
 pub use pr_task::{
     agent_prompt, branch_step, effective_system_prompt, BranchFacts, BranchStep, CommitPlan,
     PullRequestDraft, DEFAULT_SYSTEM_PROMPT, MAX_DRAFT_FIELD_BYTES, MAX_PROMPT_PATCH,

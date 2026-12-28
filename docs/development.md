@@ -160,7 +160,7 @@ executable = "/path/to/forge-node/apps/editor/target/forge-editor"
 | Client replica and command methods | `crates/client` |
 | Agent providers, detection, launch | `crates/agents` → [agents.md](./agents.md) |
 | Git operations and diffs | `crates/git-service` |
-| Pull requests: listing, merge, review recipes | `crates/daemon/src/{pull_requests,pr_agent}.rs`, `crates/git-service/src/github.rs`, `crates/domain/src/{pr_merge,pr_review}.rs` |
+| Pull requests: listing, merge, review recipes | `crates/daemon/src/{pull_requests,pr_agent}.rs`, `crates/git-service/src/github.rs`, `crates/domain/src/pr_merge.rs`, `apps/blood/src/work/{pull_merge,merge_message,review_prompt}.blood` |
 | `config.toml` keys, defaults and reload | `crates/daemon/src/config.rs` (`RESTART_KEYS`), [config.example.toml](./config.example.toml) |
 | File reads/writes/search, definitions | `crates/fs-service` → [editor.md](./editor.md) |
 | Editor: document model, keys, rendering, its side of the control wire | `apps/editor/src` → [editor.md](./editor.md), [`apps/editor/README.md`](../apps/editor/README.md) |

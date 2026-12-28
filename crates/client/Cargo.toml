@@ -10,7 +10,6 @@ authors.workspace = true
 domain.workspace = true
 protocol.workspace = true
 nix.workspace = true
-terminal-input.workspace = true
 flume.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
