@@ -23,6 +23,7 @@ and verify them. Do not stop at a plan or a findings list.
 | ADR numbers in code | `docs/decisions.md` |
 | Commands / "where to change X" | `docs/development.md`, `scripts/dev` |
 | GUI | Blood client (`apps/blood`, macOS only, toolchain pinned in `package.blood`). Theme: `apps/blood/assets/themes.json` → generated `src/look/theme_data.blood`, read through `src/look/theme.blood` |
+| Editor | `forge-editor`, Blood (`apps/editor`, same toolchain). Its control-wire codec `src/control` mirrors `crates/editor-control`; `crates/editor-conformance` tests the built binary |
 
 `Cargo.toml`, crate `//!` docs, `scripts/dev`, and current source beat `plan/`.
 
@@ -49,8 +50,8 @@ Read `CONTEXT.md` and `docs/architecture.md`. Split work by **owned paths** (no 
 | Docs / AGENTS / agent-nav | `AGENTS.md`, `CONTEXT.md`, `README.md`, `docs/**`, `.agents/**`, crate `lib.rs` headers, `scripts/dev`, `Makefile`, `init.sh`, `.github/workflows/**` |
 | Daemon runtime | `crates/daemon/src/**`, `crates/terminal-core/**` |
 | Crate seams | `domain`, `protocol`, `client`, `git-service`, `fs-service`, `persistence`, `terminal-input` |
-| Review, spec runs and definitions | `review`, `codebase-graph`, `diagram-gen`, `review-hypotheses`, `knowledge-base`, `runtime-sandbox`, `syntax-index`, `external-index`, `lsp-client`, `languages`, `agents`, `forge-ctl`, `editor-*` |
-| Blood client | `apps/blood/src/**`, `apps/blood/native/**`, `apps/blood/scripts/**` (no I/O in `update`/`draw`, the wire codec and `PROTOCOL_VERSION`, request identity, rows derived on change) |
+| Review, spec runs and definitions | `review`, `codebase-graph`, `diagram-gen`, `review-hypotheses`, `knowledge-base`, `runtime-sandbox`, `syntax-index`, `external-index`, `lsp-client`, `languages`, `agents`, `forge-ctl`, `editor-control`, `editor-conformance` |
+| Blood client and editor | `apps/blood/src/**`, `apps/blood/native/**`, `apps/blood/scripts/**`, `apps/editor/**` (no I/O in `update`/`draw`, the wire codec and `PROTOCOL_VERSION`, request identity, rows derived on change) |
 | Comments | module `//!` / file headers only — no repo-wide comment sweep |
 
 Launch **explore** subagents for independent slices. Each prompt must include: owned paths, hard limits, this hunt list, and: write findings to an absolute path under `plan/architecture-review/` and **return only that path**.
@@ -86,6 +87,7 @@ Do not treat this as a closed checklist. It is where previous passes found real 
 - Per-frame style/layout work that is derivable from store/metrics.
 - A wire string decoded into an enum (`session_kind` in `model.blood` and similar) that silently defaults.
 - A copy of Rust-side words or wire shapes (`wire/proto.blood`, `work/review_prompt.blood`, `git/conflict_prompt.blood`) that drifted from `protocol` / `domain`.
+- In `apps/editor`: a control-wire shape in `src/control` that drifted from `crates/editor-control`, or I/O reaching into `src/core`.
 
 **Docs / agent-nav**
 
@@ -102,8 +104,8 @@ Do not treat this as a closed checklist. It is where previous passes found real 
 
 Targeted tests per batch. Then:
 
-- `scripts/dev check` (fmt, clippy `-D warnings`, `cargo test --workspace`, the Bun plugin, then `scripts/dev blood check`)
-- If only `apps/blood` changed: `scripts/dev blood check` (it is also the last step of `scripts/dev check`)
+- `scripts/dev check` (fmt, clippy `-D warnings`, `cargo test --workspace`, the Bun plugin, then `scripts/dev blood check`, `scripts/dev editor check` and `scripts/dev editor conformance`)
+- If only `apps/blood` changed: `scripts/dev blood check`; if only `apps/editor` (or `crates/editor-control`): `scripts/dev editor check` and `scripts/dev editor conformance`
 
 Do not claim a test ran if you only read the code. Tests passing do **not** prove cost rungs.
 

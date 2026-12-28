@@ -209,7 +209,9 @@ forgectl ───────────────────────�
 The daemon owns every session process and the only terminal emulator
 (`alacritty_terminal`). The GUI renders snapshots and damaged-row deltas; it
 does not run a second emulator or access workspace files directly. Git and
-file operations go through daemon services. `forgectl` is a client of the same
+file operations go through daemon services. A text file is edited in
+`forge-editor` (Blood, [`apps/editor`](apps/editor/README.md)), which the daemon
+runs as a session and the GUI paints. `forgectl` is a client of the same
 runtime, not a separate job runner.
 
 See [Architecture](docs/architecture.md) for the crate graph and runtime boundaries.
@@ -219,16 +221,18 @@ See [Architecture](docs/architecture.md) for the crate graph and runtime boundar
 ### Prerequisites
 
 - Rust **1.89.0** for the workspace, pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-- [Blood](https://github.com/anomalyco/blood) for the GUI, at the version
-  pinned in [`apps/blood/package.blood`](apps/blood/package.blood)
-  (`toolchain`). Its installer (`tools/install/install.sh` in that repository)
-  verifies the archive's SHA-256 and installs into `~/.blood/bin`, where
-  `scripts/dev` looks for it.
+- [Blood](https://github.com/anomalyco/blood) for the GUI and `forge-editor`,
+  at the version pinned in [`apps/blood/package.blood`](apps/blood/package.blood)
+  (`toolchain`; `apps/editor/package.blood` pins the same one). Its installer
+  (`tools/install/install.sh` in that repository) verifies the archive's
+  SHA-256 and installs into `~/.blood/bin`, where `scripts/dev` looks for it.
 - `git`, `make`, and a C toolchain for bundled SQLite.
 - [Bun](https://bun.sh/) **1.4** for the gate: the OpenCode attention plugin is
   TypeScript checked and tested with it, the editor scenarios' fake
-  `forge-editor` is a Bun script, and `apps/blood/scripts/generate.ts` writes the
-  Blood client's theme, glyph, icon and version tables.
+  `forge-editor` is a Bun script, `apps/blood/scripts/generate.ts` writes the
+  Blood client's theme, glyph, icon and version tables, and
+  `apps/editor/scripts/generate.ts` writes the editor's version and control-wire
+  constants.
 - macOS: Xcode Command Line Tools (`xcode-select --install`). The GUI builds and
   runs only on macOS; on Linux, `scripts/dev check --root-only` covers the daemon
   and `forgectl`.
@@ -242,9 +246,10 @@ make build-rust
 make run-live          # or: make run for recorded fixture data, no daemon
 ```
 
-The workspace build includes `forge-editor` and `forgectl` alongside the
-daemon. The Blood client builds with its own toolchain into `apps/blood/target`.
-By default it connects to the daily per-user daemon; when none is running it
+The workspace build is the daemon and `forgectl`. The Blood client and
+`forge-editor` build with the Blood toolchain into `apps/blood/target` and
+`apps/editor/target` (`make build` builds all three). By default the client
+connects to the daily per-user daemon; when none is running it
 starts `$FORGE_DAEMON_BIN`, a `forge-daemon` on `PATH` or the installed app's,
 never this checkout's build. To isolate development, start `scripts/dev daemon`,
 then apply the environment exports it prints in a second terminal before
@@ -254,10 +259,11 @@ running `make run-live` there.
 
 | Command | Purpose |
 | --- | --- |
-| `scripts/dev check` | Canonical gate: root fmt, Clippy with warnings denied and tests, the OpenCode plugin's Bun checks, then the Blood client |
+| `scripts/dev check` | Canonical gate: root fmt, Clippy with warnings denied and tests, the OpenCode plugin's Bun checks, then the Blood client and `forge-editor` |
 | `make check` | Alias for `scripts/dev check` |
-| `make check-fast` | The gate without the Blood client (`scripts/dev check --root-only`) |
+| `make check-fast` | The gate without the Blood client and the editor (`scripts/dev check --root-only`) |
 | `make check-blood` | Blood client gate only: generated tables, `blood check`, `blood test` |
+| `make check-editor` | `forge-editor` gate only: `scripts/dev editor check`, then `scripts/dev editor conformance` (the black-box suite against the built binary) |
 | `cargo build --workspace` | Build all root workspace members |
 | `make install-local` | macOS release build, install in Applications, and relaunch the GUI |
 | `scripts/dev daemon` | Run an isolated development daemon |
@@ -265,8 +271,8 @@ running `make run-live` there.
 | `forge-daemon stop` | Stop the daemon that holds the lock by signal (SIGTERM, then SIGKILL after `--grace`, default 10 s); reaches one that speaks another protocol or stopped answering |
 
 CI runs the same gates as one job per phase — `fmt` and the OpenCode plugin on
-Ubuntu, workspace clippy, workspace tests and the Blood client on macOS — so
-they do not queue behind each other. `cargo deny
+Ubuntu, workspace clippy, workspace tests, and the Blood client with the editor
+on macOS — so they do not queue behind each other. `cargo deny
 check` is a separate dependency policy check, not part of those gates.
 `forge-daemon dump` remains
 an unwired placeholder; `forge-daemon stats` reads a running daemon and does
@@ -333,7 +339,7 @@ Start with the [documentation index](docs/README.md) or choose a topic:
 | Spec runs | [Spec runs](docs/spec-runs.md) |
 | Project actions | [Actions](docs/actions.md) |
 | Worktrees and provisioning | [Worktrees](docs/worktrees.md) |
-| Editing and previews | [Editor](docs/editor.md) |
+| Editing and previews | [Editor](docs/editor.md) · [`apps/editor`](apps/editor/README.md) |
 | Layout and keyboard behavior | [UI](docs/ui.md) |
 | Session handoffs and child sessions | [Session context](docs/session-context.md) |
 | Runs, tasks and the CLI | [Orchestration](docs/orchestration.md) |

@@ -120,9 +120,10 @@ surface = "dom"                 # "cells" paints the TUI as a plain terminal: no
                                 # editor chords, find panel or chrome in the GUI.
 executable = ""                 # empty searches the login-shell PATH, then the
                                 # forge-editor sitting next to forge-daemon (the
-                                # app bundle and a cargo target/ share that
-                                # layout). A Finder launch's login PATH does not
-                                # include Contents/MacOS. A named binary that is
+                                # app bundle and scripts/dev daemon's
+                                # target/debug share that layout). A Finder
+                                # launch's login PATH does not include
+                                # Contents/MacOS. A named binary that is
                                 # missing fails the spawn; there is no fallback
                                 # to a shell.
 

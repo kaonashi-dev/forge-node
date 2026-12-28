@@ -47,8 +47,8 @@ The current implementation removes these additional costs:
 
 | Path | Change | Cost reduced |
 |---|---|---|
-| `editor-core::syntax`, `editor-cli::App::rescan_edited` | Consume and splice the previous syntax cache; grow scanner storage only as lines are visited. | Untouched span vectors are retained rather than cloned; incremental scans no longer count and preallocate the entire suffix. |
-| `editor-core::complete` | Retain the best twelve borrowed candidates during scanning. | At most twelve owned candidate strings, with no full-result sort. |
+| `forge-editor`'s `Syntax.edit`, `App.rescan_edited` (`apps/editor/src/core/syntax.blood`, `src/app/app.blood`) | Consume and splice the previous syntax cache; grow scanner storage only as lines are visited. | Untouched span vectors are retained rather than cloned; incremental scans no longer count and preallocate the entire suffix. |
+| `forge-editor`'s `complete_at` (`apps/editor/src/core/complete.blood`) | Retain the best twelve borrowed candidates during scanning. | At most twelve owned candidate strings, with no full-result sort. |
 | `fs-service::name_search` | Partition to the best K hits, then sort those hits. | O(N + K log K) ranking instead of O(N log N), with K capped at 200. Scoring still visits the index. |
 | `agents::usage::analytics` | Keep the newest 500 transcript candidates in a bounded heap. | O(500) retained candidates instead of O(N); directory enumeration still visits all candidates. |
 | The previous Rust GUI's terminal renderer | Decode each text run once when constructing row columns. | A 200-column run creates one code-point array instead of 200, visiting 200 code points instead of 40,000. |
@@ -59,11 +59,8 @@ The current implementation removes these additional costs:
 
 A release-mode microbenchmark of 1,000 single-line edits midway through a
 20,000-line Rust document measured **667.446 ms before, 66.548 ms after**
-(about 10× faster for incremental highlighting). Reproduce the current path with:
-
-```sh
-cargo test -p editor-core --release incremental_syntax_timing -- --ignored --nocapture
-```
+(about 10× faster for incremental highlighting). The Blood editor keeps the same
+splice; its suite has no timing test that reproduces this number.
 
 A standalone optimized benchmark of ranking 10,000 synthetic hits down to 200
 measured **361.4 ms before, 43.8 ms after** over 2,000 iterations; comparisons
@@ -561,7 +558,7 @@ Carry these forward; they are real, verified, and not yet fixed.
 |---|---|---|
 | Whole-grid delta on a line feed | `DeltaBuilder::delta` | Mid-screen edits now travel as column patches. A line feed can still report `TermDamage::Full` (see Alacritty `Term::damage()`), so that path still repaints the viewport. |
 | `resolved_env` lazy fallback | `Daemon::resolved_env` | Only reachable by a caller that skips `ensure_env`; a debug build asserts on it and a release build logs it, but it would still capture under the lock. |
-| Full fold rescanning | `editor-cli::App::rescan_edited` | Edits still rebuild fold regions (now ~1 ms at 20 000 lines); an indent-signature splice would make it incremental. |
+| Full fold rescanning | `App.rescan_edited` in `apps/editor/src/app/app.blood` | Every edit rebuilds the whole document's fold regions (`App.refold`); an indent-signature splice would make it incremental. |
 | Git work before PR cache lookup | `daemon::pull_requests::read_listing` | Remote resolution still spawns Git per project before consulting the cache. |
 | Trailing blank cells on the wire | `domain::Row` | ~70% of a typical full delta is default blanks. Eliding them is a decode-side amplification risk (a 6-byte row can claim 1 000 cells) unless the decoder is budgeted per frame. |
 | Transcript text under the lock | `Daemon` session transcript read | Builds up to 4 096 rows of cells under the core lock to keep a 36–96 KB text tail. |

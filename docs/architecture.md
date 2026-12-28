@@ -52,9 +52,9 @@ protocol         ClientMessage/DaemonMessage, framing, handshake, requests,
 terminal-core    PtyBackend/PtyHandle (portable-pty), TerminalEngine trait,
                  AlacrittyEngine, DeltaBuilder
 terminal-input   pure key/mouse/paste mapping shared without PTY/VT dependencies
-editor-core      document, transactions, history, search and syntax; no I/O
 editor-control   independent daemon–editor control framing and messages
-editor-cli       standalone/integrated editor host      → binary forge-editor
+editor-conformance
+                 black-box tests of a built forge-editor (feature `binary`)
 agents           provider registry, verified detection, three built-ins
                  (claude, opencode, cursor)
 review           Forge Review's pure engine: pack, rules, presets, answer
@@ -92,6 +92,14 @@ of these crates: `apps/blood/src/wire` implements the protocol itself, so a
 protocol change is a change to both sides, and its `PROTOCOL_VERSION`
 (`wire/conn.blood`) follows `protocol::PROTOCOL_VERSION`.
 
+The terminal editor, `forge-editor`, is Blood as well and also outside the
+workspace, at `apps/editor` ([README](../apps/editor/README.md)). The daemon
+spawns it for an Editor session and speaks to it over the `editor-control` wire;
+`apps/editor/src/control` is the editor's own codec for that wire, and
+`apps/editor/scripts/generate.ts` copies its version and caps from
+`crates/editor-control` into `src/version_data.blood`. `editor-conformance`
+runs the black-box suite against whatever binary `$FORGE_EDITOR_BIN` names.
+
 Dependency direction is one-way and enforced by `Cargo.toml`:
 `client → {protocol, terminal-input, domain}`,
 `daemon → {agents, client, editor-control, fs-service, git-service, languages,
@@ -103,13 +111,13 @@ terminal-core, terminal-input, domain}`, `fs-service → {git-service, languages
 `runtime-sandbox` → none of ours (`nix`, `toml`),
 `persistence → {codebase-graph, knowledge-base, review, domain}`,
 `{syntax-index, external-index} → {fs-service, git-service, languages}`,
-`editor-cli → {editor-core, editor-control}` and `test-support → {domain,
-terminal-core}`. `forgectl` is `forge-ctl → {client, protocol, domain, git-service,
+`editor-conformance → editor-control` (dev-dependency only) and
+`test-support → {domain, terminal-core}`. `forgectl` is `forge-ctl → {client, protocol, domain, git-service,
 codebase-graph, runtime-sandbox}` — git for its review bench, `codebase-graph`
 to read `cache.bin` without a daemon, `runtime-sandbox` for the `checks.toml`
 path and cap; its binary and library never depend on `daemon` (only its integration tests boot one).
-Every other crate depends on `domain` alone or on nothing (`editor-core`,
-`editor-control`, `languages`, `lsp-client`), and there is no cycle. The GUI decodes the
+Every other crate depends on `domain` alone or on nothing (`editor-control`,
+`languages`, `lsp-client`), and there is no cycle. The GUI decodes the
 `domain::terminal` wire types into its own replica; it does not emulate. ADR
 numbers cited in code are indexed in [decisions.md](./decisions.md).
 

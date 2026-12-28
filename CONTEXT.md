@@ -3,7 +3,9 @@
 Forge Node is a two-process desktop workbench. `forge-daemon` owns PTYs, the
 only VT engine, sessions, Git, and SQLite. `forge-blood` (the Blood client in
 `apps/blood`, macOS only) is a passive replica of a cell grid. Closing the window
-kills nothing.
+kills nothing. Text is edited in `forge-editor` (Blood, `apps/editor`), a
+process the daemon runs as an Editor session and drives over a private control
+socket.
 
 ## Vocabulary
 
@@ -29,6 +31,8 @@ Orchestration: [`docs/orchestration.md`](docs/orchestration.md).
 | Commands and "where to change X" | [`docs/development.md`](docs/development.md) |
 | GUI layout, module ownership, tokens, keymap | [`docs/ui.md`](docs/ui.md) |
 | Building and running the Blood client, its layout and known gaps | [`apps/blood/README.md`](apps/blood/README.md) |
+| The editor: document model, surfaces, keys, control wire | [`docs/editor.md`](docs/editor.md) |
+| Building and testing `forge-editor`, its layout and the conformance suite | [`apps/editor/README.md`](apps/editor/README.md) |
 | Repeatable architecture/quality review | `/forge-clean-code` (`.agents/skills/forge-clean-code`) |
 | Wire protocol | [`docs/protocol.md`](docs/protocol.md) |
 | Providers | [`docs/agents.md`](docs/agents.md) |

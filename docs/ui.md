@@ -102,11 +102,11 @@ screen.
 ## Editor
 
 A text file opens in a daemon editor session (`CreateEditorSession`): the
-document, its undo and an unsaved draft live in `forge-editor`, so closing or
-crashing the window loses nothing. The pane (`files/editor/`) paints the
-session's `EditorFrame`s — scopes from `editor-core`, git marks, diagnostics,
-folds, selections and find hits — asks for the lines its scroll shows with
-`SetEditorView`, and sends keys and pointer events at UTF-16 columns with
+document, its undo and an unsaved draft live in `forge-editor` (`apps/editor`),
+so closing or crashing the window loses nothing. The pane (`files/editor/`)
+paints the session's `EditorFrame`s — the editor's syntax scopes, git marks,
+diagnostics, folds, selections and find hits — asks for the lines its scroll
+shows with `SetEditorView`, and sends keys and pointer events at UTF-16 columns with
 `SendEditorInput`. Opening a file a session already holds reveals it there.
 Find, the Keep mine / Take disk / Compare conflict, autosave
 (`ui.editor.autosave`), go to definition (the daemon's chain) and

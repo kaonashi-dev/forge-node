@@ -6276,7 +6276,7 @@ impl Daemon {
     /// when set, else the name on the login-shell `PATH`, else the binary
     /// sitting next to this `forge-daemon`. A Finder/Dock launch's login-shell
     /// `PATH` does not include `Contents/MacOS` (or `target/debug`), which is
-    /// where the package and a cargo build both lay the editor.
+    /// where the package and `scripts/dev daemon` both lay the editor.
     fn editor_program(&self, env: &ResolvedEnvironment) -> Result<PathBuf, ProtocolError> {
         let config = self.config();
         let configured = config.editor.executable.trim();
