@@ -1,0 +1,524 @@
+namespace store
+
+priv fn mk_project(n: u64, root: str) -> proto.Project {
+    proto.Project { id: tid(n), project_group_id: .None, name: "demo", root_path: root.clone(), git_root: .None, created_at: ts(T0), last_opened_at: ts(T0) }
+}
+
+priv fn mk_workspace(n: u64, project: proto.Id, path: str) -> proto.Workspace {
+    proto.Workspace { id: tid(n), project_id: project, kind: .Main, path: path.clone(), branch: .None, managed_by_app: false, created_at: ts(T0) }
+}
+
+priv fn mk_session(n: u64, workspace: proto.Id, state: proto.SessionState) -> proto.Session {
+    proto.Session {
+        id: tid(n)
+        workspace_id: workspace
+        kind: .Shell
+        role: .Generic
+        parent_session_id: .None
+        root_session_id: tid(n)
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: proto.SessionTitle {}
+        state: state.clone()
+        created_at: ts(T0)
+        launch_command: .None
+        last_activity_at: ts(T0)
+        ended_at: .None
+        base_commit: .None
+    }
+}
+
+priv fn mk_envelope(n: u64, source: Option<proto.Id>, target: Option<proto.Id>) -> proto.ContextEnvelope {
+    proto.ContextEnvelope { id: tid(n), source_session_id: source, target_session_id: target, summary: .Some("hand-off"), instructions: .None, artifacts: [], git_context: .None, created_at: ts(T0) }
+}
+
+priv fn mk_profile(n: u64, provider: str, name: str) -> proto.AgentProfile {
+    proto.AgentProfile { id: tid(n), provider_id: provider.clone(), name: name.clone(), executable: .Some("/opt/bin/agent"), config_dir: .Some(".claude-work"), args: ["--verbose", "--model=opus"], created_at: ts(T0) }
+}
+
+// A project `tid(1)` at /tmp/forge-demo and its workspace `tid(2)`, so sessions satisfy their keys.
+priv fn open_with_workspace() -> Db needs { std.sys.Fs } fails { Error } {
+    let db = Db.open_in_memory()?
+    let seeded = try {
+        db.upsert_project(mk_project(1, "/tmp/forge-demo"))?
+        db.upsert_workspace(mk_workspace(2, tid(1), "/tmp/forge-demo"))?
+    }
+    if seeded is .Err(e) {
+        Db.close(move db)
+        fail e
+    }
+    db
+}
+
+test "agent profiles round trip with their directory and args" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        let profile = mk_profile(64, "claude", "Work")
+        db.upsert_agent_profile(profile)?
+        assert db.agent_profile(tid(64))? == .Some(profile.clone())
+        let renamed = proto.AgentProfile { name: "Work 2", args: [], ..profile.clone() }
+        db.upsert_agent_profile(renamed)?
+        assert db.agent_profiles()? == [renamed]
+        assert db.delete_agent_profile(tid(64).text())?
+        assert db.agent_profiles()?.is_empty()
+        assert !db.delete_agent_profile(tid(64).text())?
+    }
+}
+
+test "a profile name is unique per provider ignoring case" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_agent_profile(mk_profile(64, "claude", "Work"))?
+        assert (try db.upsert_agent_profile(mk_profile(65, "claude", "work"))).is_err()
+        db.upsert_agent_profile(mk_profile(66, "opencode", "Work"))?
+        assert db.agent_profiles()?.len() == 2
+    }
+}
+
+test "profiles are listed by provider then name ignoring case" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_agent_profile(mk_profile(64, "opencode", "Work"))?
+        db.upsert_agent_profile(mk_profile(65, "claude", "work"))?
+        db.upsert_agent_profile(mk_profile(66, "claude", "Personal"))?
+        let listed: Vec<(str, str)> = []
+        for p in db.agent_profiles()? { listed.push((p.provider_id.clone(), p.name.clone())) }
+        assert listed == [("claude", "Personal"), ("claude", "work"), ("opencode", "Work")]
+    }
+}
+
+test "a session survives the deletion of its profile" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_agent_profile(mk_profile(64, "claude", "Work"))?
+        let session = proto.Session { agent_provider_id: .Some("claude"), agent_profile_id: .Some(tid(64)), ..mk_session(100, tid(2), .Running) }
+        db.upsert_session(session)?
+        assert db.delete_agent_profile(tid(64).text())?
+        let .Some(back) = db.session(tid(100))? else { fail Error.Decode("session gone") }
+        assert back.agent_profile_id == .Some(tid(64))
+    }
+}
+
+test "project groups round trip and their projects fall back to none on delete" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        let group = proto.ProjectGroup { id: tid(20), name: "Product X", created_at: ts(T0) }
+        db.upsert_project_group(group)?
+        assert db.project_group(tid(20))? == .Some(group.clone())
+        assert db.project_groups()? == [group.clone()]
+        db.upsert_project_group(proto.ProjectGroup { name: "Renamed", created_at: ts("2027-01-01T00:00:00Z"), ..group.clone() })?
+        assert db.project_group(tid(20))? == .Some(proto.ProjectGroup { name: "Renamed", ..group.clone() })
+        db.upsert_project(proto.Project { project_group_id: .Some(tid(20)), ..mk_project(1, "/tmp/grouped") })?
+        assert db.project(tid(1))?.map { move p => p.project_group_id } == .Some(.Some(tid(20)))
+        assert db.delete_project_group(tid(20).text())?
+        assert db.project(tid(1))?.map { move p => p.project_group_id } == .Some(.None)
+    }
+}
+
+test "groups are listed by creation then id" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project_group(proto.ProjectGroup { id: tid(22), name: "b", created_at: ts(T0) })?
+        db.upsert_project_group(proto.ProjectGroup { id: tid(21), name: "a", created_at: ts("2027-01-01T00:00:00Z") })?
+        db.upsert_project_group(proto.ProjectGroup { id: tid(20), name: "c", created_at: ts(T0) })?
+        let ids: Vec<proto.Id> = []
+        for g in db.project_groups()? { ids.push(g.id) }
+        assert ids == [tid(20), tid(22), tid(21)]
+    }
+}
+
+test "a session pointing at a missing workspace is refused" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        assert (try db.upsert_session(mk_session(100, tid(2), .Running))).is_err()
+    }
+}
+
+test "a deleted target keeps the envelope and a deleted source takes it" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.upsert_session(mk_session(101, tid(2), .Running))?
+        db.insert_envelope(mk_envelope(16, .Some(tid(100)), .Some(tid(101))))?
+        assert db.delete_session(tid(101).text())?
+        let kept = db.envelopes_from(tid(100))?
+        assert kept.len() == 1
+        assert kept[0].target_session_id == .None
+        assert db.delete_session(tid(100).text())?
+        assert db.envelopes_from(tid(100))?.is_empty()
+    }
+}
+
+test "run messages outlive their sessions and only the target reads them" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.upsert_session(mk_session(101, tid(2), .Running))?
+        let question = proto.ContextEnvelope { summary: .None, instructions: .Some("which API?"), run_id: .Some(tid(90)), kind: .Some(.Question), ..mk_envelope(16, .Some(tid(100)), .Some(tid(101))) }
+        db.insert_envelope(question)?
+        assert db.envelopes_for_target(tid(100))?.is_empty()
+        assert db.envelopes_for_target(tid(101))?.len() == 1
+        assert db.questions_for_run(tid(90))? == [question.clone()]
+        assert db.envelopes_for_run(tid(90))?.len() == 1
+        assert db.delete_session(tid(100).text())?
+        assert db.delete_session(tid(101).text())?
+        let kept = db.envelopes_from(tid(100))?
+        assert kept.len() == 1
+        // A nulled target would read as mail for the human controller.
+        assert kept[0].target_session_id == .Some(tid(101))
+    }
+}
+
+test "envelopes for a session are both directions, newest first" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.upsert_session(mk_session(101, tid(2), .Running))?
+        db.insert_envelope(mk_envelope(16, .Some(tid(100)), .Some(tid(101))))?
+        db.insert_envelope(proto.ContextEnvelope { created_at: ts("2026-01-01T00:00:05Z"), ..mk_envelope(17, .Some(tid(101)), .Some(tid(100))) })?
+        let ids: Vec<proto.Id> = []
+        for e in db.envelopes_for_session(tid(100))? { ids.push(e.id) }
+        assert ids == [tid(17), tid(16)]
+    }
+}
+
+test "projects round trip and a root path belongs to one project" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        let p1 = mk_project(10, "/tmp/a")
+        db.upsert_project(p1)?
+        assert db.project(tid(10))? == .Some(p1.clone())
+        let p2 = proto.Project { git_root: .Some("/tmp/b/.git-root"), icon: .Some("🚀"), icon_image: .Some("data:image/png;base64,AA"), last_opened_at: ts("2026-01-01T00:00:01Z"), ..mk_project(11, "/tmp/b") }
+        db.upsert_project(p2)?
+        assert db.project(tid(11))? == .Some(p2.clone())
+        assert db.projects()? == [p2.clone(), p1.clone()]
+        db.upsert_project(proto.Project { name: "renamed", ..p1.clone() })?
+        assert db.project(tid(10))?.map { move p => p.name } == .Some("renamed")
+        assert db.projects()?.len() == 2
+        assert (try db.upsert_project(mk_project(12, "/tmp/a"))).is_err()
+        assert db.touch_project(tid(10).text(), "2026-02-01T00:00:00Z")?
+        assert db.project(tid(10))?.map { move p => p.last_opened_at } == .Some(ts("2026-02-01T00:00:00Z"))
+        assert db.delete_project(tid(11).text())?
+        assert db.projects()?.len() == 1
+    }
+}
+
+test "workspaces round trip with their kind and managed flag" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/proj"))?
+        let main = mk_workspace(2, tid(1), "/tmp/proj")
+        db.upsert_workspace(main)?
+        let worktree = proto.Workspace { id: tid(3), project_id: tid(1), kind: .GitWorktree, path: "/tmp/proj-wt/feature", branch: .Some("feature/auth"), display_name: .Some("Auth refresh"), managed_by_app: true, created_at: ts("2026-01-01T00:00:01Z") }
+        db.upsert_workspace(worktree)?
+        assert db.workspace(tid(2))? == .Some(main.clone())
+        assert db.workspace(tid(3))? == .Some(worktree.clone())
+        assert db.workspaces_of(tid(1))? == [main.clone(), worktree.clone()]
+        assert db.delete_workspace(tid(3).text())?
+        assert db.workspaces_of(tid(1))?.len() == 1
+    }
+}
+
+test "a loaded workspace is unmeasured" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/proj"))?
+        db.upsert_workspace(proto.Workspace { status: proto.WorkspaceStatus { dirty: true, head: .Some("abc"), measured_at: .Some(ts(T0)) }, ..mk_workspace(2, tid(1), "/tmp/proj") })?
+        assert db.workspace(tid(2))?.map { move w => w.status } == .Some(proto.WorkspaceStatus {})
+    }
+}
+
+test "sessions round trip their custom role, state and tree, losing only runtime fields" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        let ended = ts("2026-01-01T00:10:00Z")
+        let root = proto.Session {
+            kind: .Agent
+            role: .Custom("Auth Refactor")
+            terminal_id: .Some(tid(200))
+            agent_provider_id: .Some("claude")
+            title: proto.SessionTitle { user: .Some("auth refactor"), terminal: .Some("~/code") }
+            state: .Exited { code: .Some(42), signal: .Some(9) }
+            // Far from `ended_at`, so the reload cannot match it by coincidence.
+            last_activity_at: ts("2026-01-01T03:00:00Z")
+            ended_at: .Some(ended.clone())
+            activity: proto.AgentActivity.starting(ts(T0))
+            background: true
+            ..mk_session(100, tid(2), .Running)
+        }
+        db.upsert_session(root)?
+        let expected = proto.Session { terminal_id: .None, last_activity_at: ended.clone(), state: .Exited { code: .Some(42), signal: .None }, activity: proto.AgentActivity.unknown(), background: false, ..root.clone() }
+        assert db.session(tid(100))? == .Some(expected)
+        let child = proto.Session { role: .Planner, parent_session_id: .Some(tid(100)), root_session_id: tid(100), state: .Orphaned, launch_command: .Some("npm run dev"), base_commit: .Some("9f1c0de4c0ffee0000000000000000000000cafe"), created_at: ts("2026-01-01T00:00:01Z"), last_activity_at: ts("2026-01-01T00:00:01Z"), ..mk_session(101, tid(2), .Running) }
+        db.upsert_session(child)?
+        assert db.session(tid(101))? == .Some(child.clone())
+        db.upsert_session(proto.Session { created_at: ts("2026-01-01T00:00:02Z"), ..mk_session(102, tid(2), .Failed { reason: "boom" }) })?
+        let .Some(failed) = db.session(tid(102))? else { fail Error.Decode("failed session gone") }
+        assert failed.state == .Failed { reason: FAILED_REASON_PLACEHOLDER }
+        assert db.sessions()?.len() == 3
+        let ids: Vec<proto.Id> = []
+        for s in db.sessions_of(tid(2))? { ids.push(s.id) }
+        assert ids == [tid(100), tid(101), tid(102)]
+    }
+}
+
+test "a custom role spelled like a known one or with colons round trips" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        let names = ["Reviewer", "a:b:c", "custom:nested", "", "  spaced  "]
+        for i in 0..names.len() {
+            let s = proto.Session { role: .Custom(names[i].clone()), ..mk_session(100 + i, tid(2), .Running) }
+            db.upsert_session(s)?
+            assert db.session(tid(100 + i))?.map { move x => x.role } == .Some(proto.SessionRole.Custom(names[i].clone()))
+        }
+    }
+}
+
+test "a session's state is updated in place" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Starting))?
+        let exited: proto.SessionState = .Exited { code: .Some(0), signal: .None }
+        assert db.update_session_state(tid(100), exited, .Some(ts("2026-01-01T00:01:00Z")))?
+        let .Some(back) = db.session(tid(100))? else { fail Error.Decode("session gone") }
+        assert back.state == exited
+        assert back.ended_at == .Some(ts("2026-01-01T00:01:00Z"))
+        assert !db.update_session_state(tid(999), exited, .None)?
+    }
+}
+
+test "a session row never stores editor state or a running action" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(proto.Session { kind: .Editor, editor: .Some(proto.EditorState { path: "src/main.rs", line: 12, column: 4, dirty: true, document_version: 9 }), ..mk_session(100, tid(2), .Running) })?
+        let .Some(editor) = db.session(tid(100))? else { fail Error.Decode("editor gone") }
+        assert editor.kind == .Editor
+        assert editor.editor == .None
+        let run = proto.ActionRun { action_id: tid(48), label: "dev", port: .Some(5173), readiness: .Probing, started_at: .Some(ts(T0)) }
+        db.upsert_session(proto.Session { kind: .Task, launch_command: .Some("bun run dev"), action: .Some(run), ..mk_session(101, tid(2), .Running) })?
+        let .Some(task) = db.session(tid(101))? else { fail Error.Decode("task gone") }
+        assert task.kind == .Task
+        assert task.launch_command == .Some("bun run dev")
+        assert task.action == .None
+    }
+}
+
+test "context envelopes round trip their artifacts and git context" {
+    provide { std.sys.Host } {
+        let db = open_with_workspace()?
+        defer Db.close(move db)
+        db.upsert_session(mk_session(100, tid(2), .Running))?
+        db.upsert_session(mk_session(101, tid(2), .Running))?
+        let envelope = proto.ContextEnvelope {
+            summary: .Some("did the thing")
+            instructions: .Some("now do the next thing")
+            artifacts: [proto.ContextArtifactRef { kind: .Plan, value: "step 1, step 2" }, proto.ContextArtifactRef { kind: .FileReference, value: "src/main.rs" }]
+            git_context: .Some(proto.GitContextRef { repo_path: "/tmp/repo", branch: .Some("main"), commit: .Some("abc123") })
+            run_id: .Some(tid(90))
+            task_id: .Some(tid(91))
+            kind: .Some(.Answer)
+            in_reply_to: .Some(tid(15))
+            acked_at: .Some(ts("2026-01-01T00:00:09Z"))
+            ..mk_envelope(16, .Some(tid(100)), .Some(tid(101)))
+        }
+        db.insert_envelope(envelope)?
+        assert db.envelopes_from(tid(100))? == [envelope.clone()]
+        let bare = proto.ContextEnvelope { summary: .None, created_at: ts("2026-01-01T00:00:01Z"), ..mk_envelope(17, .Some(tid(100)), .None) }
+        db.insert_envelope(bare)?
+        assert db.envelopes_from(tid(100))? == [envelope.clone(), bare.clone()]
+    }
+}
+
+test "an unknown envelope kind reads as unrecognized" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        let _ = db.execute("INSERT INTO context_envelopes (id, artifacts_json, created_at, run_id, kind) VALUES (?1, '[]', '$T0', ?2, 'telepathy')", [id_val(tid(16)), id_val(tid(90))])?
+        assert db.envelopes_for_run(tid(90))?.map { e => e.kind } == [.Some(proto.ContextKind.Unrecognized)]
+    }
+}
+
+test "the context writer inserts on its own connection and the core one reads it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Db.open(dir.join("app.db")?)?
+        defer Db.close(move db)
+        let writer = db.connect()?
+        defer Conn.close(move writer)
+        let audit = proto.ContextEnvelope { summary: .Some("audit"), instructions: .Some("bounded prompt"), ..mk_envelope(16, .None, .None) }
+        writer.insert_envelope(audit)?
+        assert cell_int(db.query("SELECT count(*) FROM context_envelopes WHERE id = ?1", [id_val(tid(16))])?, 0, 0, "count")? == 1
+    }
+}
+
+priv fn mk_rule(n: u64, path: str, strategy: proto.ShareStrategy) -> proto.ShareRule {
+    proto.ShareRule { id: tid(n), project_id: tid(1), path: path.clone(), strategy: strategy.clone(), enabled: true, position: 9, created_at: ts(T0) }
+}
+
+test "a project's share rules round trip in the order they were given" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-shares"))?
+        let rules = [mk_rule(32, ".env", .Link), proto.ShareRule { enabled: false, ..mk_rule(33, "node_modules", .Run { command: "pnpm install", timeout_secs: 600 }) }]
+        db.replace_share_rules(tid(1), rules)?
+        // `position` is the slice order, not the client's.
+        assert db.share_rules_of(tid(1))? == [proto.ShareRule { position: 0, ..rules[0].clone() }, proto.ShareRule { position: 1, ..rules[1].clone() }]
+        assert db.all_share_rules()?.len() == 2
+    }
+}
+
+test "replacing a share set drops what is no longer in it" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-shares"))?
+        db.replace_share_rules(tid(1), [mk_rule(32, ".env", .Copy), mk_rule(33, "target", .Clone)])?
+        db.replace_share_rules(tid(1), [mk_rule(32, ".env", .Copy)])?
+        assert db.share_rules_of(tid(1))?.map { r => r.path.clone() } == [".env"]
+    }
+}
+
+test "two rules cannot claim one path and a failed set keeps the old one" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-shares"))?
+        db.replace_share_rules(tid(1), [mk_rule(32, ".env", .Copy)])?
+        assert (try db.replace_share_rules(tid(1), [mk_rule(33, ".env", .Copy), mk_rule(34, ".env", .Link)])).is_err()
+        assert db.share_rules_of(tid(1))?.map { r => r.strategy.clone() } == [proto.ShareStrategy.Copy]
+        db.replace_share_rules(tid(1), [mk_rule(35, ".env", .Link)])?
+        assert db.share_rules_of(tid(1))?.map { r => r.id } == [tid(35)]
+    }
+}
+
+test "removing a project takes its share rules with it" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-shares"))?
+        db.replace_share_rules(tid(1), [mk_rule(32, ".env", .Copy)])?
+        assert db.delete_share_rule(tid(32).text())?
+        db.replace_share_rules(tid(1), [mk_rule(32, ".env", .Copy)])?
+        assert db.delete_project(tid(1).text())?
+        assert db.all_share_rules()?.is_empty()
+    }
+}
+
+priv fn mk_ignore(path: str, scope: proto.IgnoreScope) -> proto.WorktreeIgnore {
+    proto.WorktreeIgnore { project_id: tid(1), path: path.clone(), scope, created_at: ts(T0) }
+}
+
+test "a project's ignore rules round trip and a replaced set drops the rest" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-ignores"))?
+        let rules = [mk_ignore("/tmp/one", .Exact), mk_ignore("/tmp/tree", .Subtree)]
+        db.replace_ignores(tid(1), rules)?
+        assert db.ignores()? == rules
+        db.replace_ignores(tid(1), [rules[0].clone()])?
+        assert db.ignores()? == [rules[0].clone()]
+    }
+}
+
+test "upserting an ignore rule keeps the created_at of the row it replaces" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-ignores"))?
+        db.upsert_ignore(mk_ignore("/tmp/one", .Exact))?
+        db.upsert_ignore(proto.WorktreeIgnore { created_at: ts("2026-01-01T00:01:00Z"), ..mk_ignore("/tmp/one", .Subtree) })?
+        assert db.ignores()? == [mk_ignore("/tmp/one", .Subtree)]
+        assert db.delete_ignore(tid(1).text(), "/tmp/one")?
+        assert !db.delete_ignore(tid(1).text(), "/tmp/one")?
+    }
+}
+
+test "removing a project takes its ignore rules with it" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-ignores"))?
+        db.replace_ignores(tid(1), [mk_ignore("/tmp/one", .Exact)])?
+        assert db.delete_project(tid(1).text())?
+        assert db.ignores()?.is_empty()
+    }
+}
+
+test "an unknown ignore scope is a decode error" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-ignores"))?
+        let _ = db.execute("INSERT INTO worktree_ignores (project_id, path, scope, created_at) VALUES (?1, '/tmp/one', 'sideways', '$T0')", [id_val(tid(1))])?
+        let refused = match (try db.ignores()) {
+            .Ok(_) => false
+            .Err(e) => e is .Decode(_)
+        }
+        assert refused
+    }
+}
+
+priv fn mk_action(n: u64, label: str, kind: proto.ActionKind) -> proto.ProjectAction {
+    proto.ProjectAction { id: tid(n), project_id: tid(1), label: label.clone(), command: "bun run $label", kind, single_instance: true, pinned: false, source: .Manual, position: 7, created_at: ts(T0) }
+}
+
+test "a project's actions round trip in the order they were given" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-actions"))?
+        let docker = mk_action(49, "docker up", .Custom)
+        let dev = proto.ProjectAction { cwd: .Some("web"), pinned: true, gate: true, ready: .Port { timeout_secs: 60 }, port: .Some(proto.ActionPort { base: 5173, per_worktree: true }), depends_on: [tid(49)], source: .Repo { file_hash: "ab".repeat(32) }, ..mk_action(48, "dev", .Dev) }
+        db.replace_actions(tid(1), [dev.clone(), docker.clone()])?
+        assert db.actions_of(tid(1))? == [proto.ProjectAction { position: 0, ..dev.clone() }, proto.ProjectAction { position: 1, ..docker.clone() }]
+        let stored = db.query("SELECT kind, spec FROM project_actions WHERE id = ?1", [id_val(tid(48))])?
+        assert cell_text(stored, 0, 0, "kind")? == "dev"
+        assert cell_text(stored, 0, 1, "spec")? == GOLD_ACTION_0_SPEC
+    }
+}
+
+test "two actions cannot share a label in any case and a failed set keeps the old one" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-actions"))?
+        db.replace_actions(tid(1), [mk_action(48, "test", .Test)])?
+        assert (try db.replace_actions(tid(1), [mk_action(49, "Dev", .Dev), mk_action(50, "dev", .Dev)])).is_err()
+        assert db.actions_of(tid(1))?.map { a => a.label.clone() } == ["test"]
+    }
+}
+
+test "an unknown action kind reads as custom and a removed project takes its actions" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        db.upsert_project(mk_project(1, "/tmp/p-actions"))?
+        db.replace_actions(tid(1), [mk_action(48, "lint", .Lint)])?
+        let _ = db.execute("UPDATE project_actions SET kind = 'deploy'", [])?
+        assert db.all_actions()?.map { a => a.kind } == [proto.ActionKind.Custom]
+        assert db.delete_project(tid(1).text())?
+        assert db.all_actions()?.is_empty()
+    }
+}

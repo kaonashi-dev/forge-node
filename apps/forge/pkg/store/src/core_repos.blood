@@ -1,0 +1,477 @@
+namespace store
+
+/// Like `in_transaction`, but takes the write lock at `BEGIN`: a set replaced in one is never seen
+/// half written, and a failed set leaves the previous one.
+pub fn in_immediate(mut conn: bsqlite.Database, body: (mut bsqlite.Database) -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    exec_sql(mut conn, "BEGIN IMMEDIATE")?
+    let ran = body(mut conn)
+    if ran is .Err(e) {
+        if (try conn.exec("ROLLBACK")) is .Err(_) {}
+        fail e
+    }
+    exec_sql(mut conn, "COMMIT")?
+}
+
+// ---- projects ----------------------------------------------------------------------------------
+
+const PROJECT_COLUMNS: str = "id, project_group_id, name, icon, root_path, git_root, created_at, last_opened_at, icon_image"
+
+pub fn Db.upsert_project(mut db: Db, p: proto.Project) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO projects (id, project_group_id, name, icon, root_path, git_root, created_at, last_opened_at, icon_image) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(id) DO UPDATE SET project_group_id = excluded.project_group_id, name = excluded.name, icon = excluded.icon, root_path = excluded.root_path, git_root = excluded.git_root, created_at = excluded.created_at, last_opened_at = excluded.last_opened_at, icon_image = excluded.icon_image", [id_val(p.id), opt_id_val(p.project_group_id), text(p.name), opt_text(p.icon), text(p.root_path), opt_text(p.git_root), ts_val(p.created_at), ts_val(p.last_opened_at), opt_text(p.icon_image)])?
+}
+
+priv fn project_from(rows: bsqlite.RowSet, i: u64) -> proto.Project fails { Error } {
+    proto.Project {
+        id: parse_id("ProjectId", cell_text(rows, i, 0, "projects.id")?)?
+        project_group_id: parse_opt_id("ProjectGroupId", cell_opt_text(rows, i, 1, "projects.project_group_id")?)?
+        name: cell_text(rows, i, 2, "projects.name")?
+        icon: cell_opt_text(rows, i, 3, "projects.icon")?
+        root_path: cell_text(rows, i, 4, "projects.root_path")?
+        git_root: cell_opt_text(rows, i, 5, "projects.git_root")?
+        created_at: parse_ts(cell_text(rows, i, 6, "projects.created_at")?)?
+        last_opened_at: parse_ts(cell_text(rows, i, 7, "projects.last_opened_at")?)?
+        icon_image: cell_opt_text(rows, i, 8, "projects.icon_image")?
+    }
+}
+
+pub fn Db.project(mut db: Db, id: proto.Id) -> Option<proto.Project> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $PROJECT_COLUMNS FROM projects WHERE id = ?1", [id_val(id)])?
+    if rows.len() == 0 { return .None }
+    .Some(project_from(rows, 0)?)
+}
+
+/// Most recently opened first.
+pub fn Db.projects(mut db: Db) -> Vec<proto.Project> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $PROJECT_COLUMNS FROM projects ORDER BY last_opened_at DESC", [])?
+    let out: Vec<proto.Project> = []
+    for i in 0..rows.len() { out.push(project_from(rows, i)?) }
+    out
+}
+
+// ---- project groups ----------------------------------------------------------------------------
+
+/// A group's `created_at` is kept from its first write.
+pub fn Db.upsert_project_group(mut db: Db, g: proto.ProjectGroup) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO project_groups (id, name, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET name = excluded.name", [id_val(g.id), text(g.name), ts_val(g.created_at)])?
+}
+
+priv fn group_from(rows: bsqlite.RowSet, i: u64) -> proto.ProjectGroup fails { Error } {
+    proto.ProjectGroup {
+        id: parse_id("ProjectGroupId", cell_text(rows, i, 0, "project_groups.id")?)?
+        name: cell_text(rows, i, 1, "project_groups.name")?
+        created_at: parse_ts(cell_text(rows, i, 2, "project_groups.created_at")?)?
+    }
+}
+
+pub fn Db.project_group(mut db: Db, id: proto.Id) -> Option<proto.ProjectGroup> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT id, name, created_at FROM project_groups WHERE id = ?1", [id_val(id)])?
+    if rows.len() == 0 { return .None }
+    .Some(group_from(rows, 0)?)
+}
+
+pub fn Db.project_groups(mut db: Db) -> Vec<proto.ProjectGroup> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT id, name, created_at FROM project_groups ORDER BY created_at, id", [])?
+    let out: Vec<proto.ProjectGroup> = []
+    for i in 0..rows.len() { out.push(group_from(rows, i)?) }
+    out
+}
+
+// ---- workspaces --------------------------------------------------------------------------------
+
+const WORKSPACE_COLUMNS: str = "id, project_id, kind, path, branch, managed_by_app, created_at, display_name"
+
+pub fn Db.upsert_workspace(mut db: Db, w: proto.Workspace) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO workspaces (id, project_id, kind, path, branch, managed_by_app, created_at, display_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, kind = excluded.kind, path = excluded.path, branch = excluded.branch, managed_by_app = excluded.managed_by_app, created_at = excluded.created_at, display_name = excluded.display_name", [id_val(w.id), id_val(w.project_id), text(workspace_kind_tag(w.kind)), text(w.path), opt_text(w.branch), bool_val(w.managed_by_app), ts_val(w.created_at), opt_text(w.display_name)])?
+}
+
+// `status` is runtime-only: a loaded workspace is unmeasured.
+priv fn workspace_from(rows: bsqlite.RowSet, i: u64) -> proto.Workspace fails { Error } {
+    proto.Workspace {
+        id: parse_id("WorkspaceId", cell_text(rows, i, 0, "workspaces.id")?)?
+        project_id: parse_id("ProjectId", cell_text(rows, i, 1, "workspaces.project_id")?)?
+        kind: workspace_kind_from(cell_text(rows, i, 2, "workspaces.kind")?)?
+        path: cell_text(rows, i, 3, "workspaces.path")?
+        branch: cell_opt_text(rows, i, 4, "workspaces.branch")?
+        managed_by_app: cell_bool(rows, i, 5, "workspaces.managed_by_app")?
+        created_at: parse_ts(cell_text(rows, i, 6, "workspaces.created_at")?)?
+        display_name: cell_opt_text(rows, i, 7, "workspaces.display_name")?
+    }
+}
+
+pub fn Db.workspace(mut db: Db, id: proto.Id) -> Option<proto.Workspace> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $WORKSPACE_COLUMNS FROM workspaces WHERE id = ?1", [id_val(id)])?
+    if rows.len() == 0 { return .None }
+    .Some(workspace_from(rows, 0)?)
+}
+
+/// Oldest first.
+pub fn Db.workspaces_of(mut db: Db, project: proto.Id) -> Vec<proto.Workspace> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $WORKSPACE_COLUMNS FROM workspaces WHERE project_id = ?1 ORDER BY created_at ASC", [id_val(project)])?
+    let out: Vec<proto.Workspace> = []
+    for i in 0..rows.len() { out.push(workspace_from(rows, i)?) }
+    out
+}
+
+// ---- sessions ----------------------------------------------------------------------------------
+
+const SESSION_COLUMNS: str = "id, workspace_id, kind, role, parent_session_id, root_session_id, agent_provider_id, agent_profile_id, user_title, terminal_title, last_state, last_exit_code, created_at, ended_at, launch_command, base_commit"
+
+/// The runtime fields (`terminal_id`, `editor`, `last_activity_at`, `activity`, `action`,
+/// `background`) are not written: they have no column.
+pub fn Db.upsert_session(mut db: Db, s: proto.Session) needs { std.sys.Fs } fails { Error } {
+    let exit: bsqlite.OwnedVal = match state_exit_code(s.state) {
+        .Some(code) => .Int(code.to_i64())
+        .None => .Null
+    }
+    let _ = exec_params(mut db.conn, "INSERT INTO sessions (id, workspace_id, kind, role, parent_session_id, root_session_id, agent_provider_id, agent_profile_id, user_title, terminal_title, last_state, last_exit_code, created_at, ended_at, launch_command, base_commit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) ON CONFLICT(id) DO UPDATE SET workspace_id = excluded.workspace_id, kind = excluded.kind, role = excluded.role, parent_session_id = excluded.parent_session_id, root_session_id = excluded.root_session_id, agent_provider_id = excluded.agent_provider_id, agent_profile_id = excluded.agent_profile_id, user_title = excluded.user_title, terminal_title = excluded.terminal_title, last_state = excluded.last_state, last_exit_code = excluded.last_exit_code, created_at = excluded.created_at, ended_at = excluded.ended_at, launch_command = excluded.launch_command, base_commit = excluded.base_commit", [id_val(s.id), id_val(s.workspace_id), text(session_kind_tag(s.kind)), text(role_tag(s.role)), opt_id_val(s.parent_session_id), id_val(s.root_session_id), opt_text(s.agent_provider_id), opt_id_val(s.agent_profile_id), opt_text(s.title.user), opt_text(s.title.terminal), text(state_tag(s.state)), exit, ts_val(s.created_at), opt_ts_val(s.ended_at), opt_text(s.launch_command), opt_text(s.base_commit)])?
+}
+
+// A row describes a session whose PTY is gone: no terminal, no editor buffer, no hook state, and
+// its last activity is when it ended, else when it began.
+priv fn session_from(rows: bsqlite.RowSet, i: u64) -> proto.Session fails { Error } {
+    let created_at = parse_ts(cell_text(rows, i, 12, "sessions.created_at")?)?
+    let ended_at = parse_opt_ts(cell_opt_text(rows, i, 13, "sessions.ended_at")?)?
+    let exit: Option<i32> = match cell_opt_int(rows, i, 11, "sessions.last_exit_code")? {
+        .Some(n) => {
+            if n < -2147483648 || n > 2147483647 { fail Error.Decode("sessions.last_exit_code: $n is not an i32") }
+            .Some(n.to_i32())
+        }
+        .None => .None
+    }
+    let last_activity_at = match ended_at {
+        .Some(t) => t.clone()
+        .None => created_at.clone()
+    }
+    proto.Session {
+        id: parse_id("SessionId", cell_text(rows, i, 0, "sessions.id")?)?
+        workspace_id: parse_id("WorkspaceId", cell_text(rows, i, 1, "sessions.workspace_id")?)?
+        kind: session_kind_from(cell_text(rows, i, 2, "sessions.kind")?)?
+        role: role_from(cell_text(rows, i, 3, "sessions.role")?)?
+        parent_session_id: parse_opt_id("SessionId", cell_opt_text(rows, i, 4, "sessions.parent_session_id")?)?
+        root_session_id: parse_id("SessionId", cell_text(rows, i, 5, "sessions.root_session_id")?)?
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: cell_opt_text(rows, i, 6, "sessions.agent_provider_id")?
+        agent_profile_id: parse_opt_id("AgentProfileId", cell_opt_text(rows, i, 7, "sessions.agent_profile_id")?)?
+        title: proto.SessionTitle { user: cell_opt_text(rows, i, 8, "sessions.user_title")?, terminal: cell_opt_text(rows, i, 9, "sessions.terminal_title")? }
+        state: state_from(cell_text(rows, i, 10, "sessions.last_state")?, exit)?
+        created_at
+        launch_command: cell_opt_text(rows, i, 14, "sessions.launch_command")?
+        last_activity_at
+        ended_at
+        base_commit: cell_opt_text(rows, i, 15, "sessions.base_commit")?
+    }
+}
+
+priv fn sessions_from(rows: bsqlite.RowSet) -> Vec<proto.Session> fails { Error } {
+    let out: Vec<proto.Session> = []
+    for i in 0..rows.len() { out.push(session_from(rows, i)?) }
+    out
+}
+
+pub fn Db.session(mut db: Db, id: proto.Id) -> Option<proto.Session> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $SESSION_COLUMNS FROM sessions WHERE id = ?1", [id_val(id)])?
+    if rows.len() == 0 { return .None }
+    .Some(session_from(rows, 0)?)
+}
+
+/// Oldest first.
+pub fn Db.sessions(mut db: Db) -> Vec<proto.Session> needs { std.sys.Fs } fails { Error } {
+    sessions_from(query_sql(mut db.conn, "SELECT $SESSION_COLUMNS FROM sessions ORDER BY created_at ASC", [])?)?
+}
+
+pub fn Db.sessions_of(mut db: Db, workspace: proto.Id) -> Vec<proto.Session> needs { std.sys.Fs } fails { Error } {
+    sessions_from(query_sql(mut db.conn, "SELECT $SESSION_COLUMNS FROM sessions WHERE workspace_id = ?1 ORDER BY created_at ASC", [id_val(workspace)])?)?
+}
+
+/// Whether a row was updated.
+pub fn Db.update_session_state(mut db: Db, id: proto.Id, state: proto.SessionState, ended_at: Option<proto.Timestamp>) -> bool needs { std.sys.Fs } fails { Error } {
+    let exit: bsqlite.OwnedVal = match state_exit_code(state) {
+        .Some(code) => .Int(code.to_i64())
+        .None => .Null
+    }
+    exec_params(mut db.conn, "UPDATE sessions SET last_state = ?2, last_exit_code = ?3, ended_at = ?4 WHERE id = ?1", [id_val(id), text(state_tag(state)), exit, opt_ts_val(ended_at)])? > 0
+}
+
+// ---- context envelopes -------------------------------------------------------------------------
+
+const ENVELOPE_COLUMNS: str = "id, source_session_id, target_session_id, summary, instructions, artifacts_json, git_context_json, created_at, run_id, task_id, kind, in_reply_to, acked_at"
+
+priv fn insert_envelope(mut conn: bsqlite.Database, e: proto.ContextEnvelope) needs { std.sys.Fs } fails { Error } {
+    let git: bsqlite.OwnedVal = match e.git_context {
+        .Some(g) => text(encode_git_context(g))
+        .None => .Null
+    }
+    let kind: bsqlite.OwnedVal = match e.kind {
+        .Some(k) => text(k.name())
+        .None => .Null
+    }
+    let _ = exec_params(mut conn, "INSERT INTO context_envelopes (id, source_session_id, target_session_id, summary, instructions, artifacts_json, git_context_json, created_at, run_id, task_id, kind, in_reply_to, acked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", [id_val(e.id), opt_id_val(e.source_session_id), opt_id_val(e.target_session_id), opt_text(e.summary), opt_text(e.instructions), text(encode_artifacts(e.artifacts)), git, ts_val(e.created_at), opt_id_val(e.run_id), opt_id_val(e.task_id), kind, opt_id_val(e.in_reply_to), opt_ts_val(e.acked_at)])?
+}
+
+pub fn Db.insert_envelope(mut db: Db, e: proto.ContextEnvelope) needs { std.sys.Fs } fails { Error } {
+    insert_envelope(mut db.conn, e)?
+}
+
+/// The context writer's insert: an audit envelope from a path that must not take the core lock.
+pub fn Conn.insert_envelope(mut c: Conn, e: proto.ContextEnvelope) needs { std.sys.Fs } fails { Error } {
+    insert_envelope(mut c.conn, e)?
+}
+
+priv fn context_kind_from(tag: str) -> proto.ContextKind {
+    match tag {
+        "message" => .Message
+        "question" => .Question
+        "answer" => .Answer
+        "feedback" => .Feedback
+        "pointer" => .Pointer
+        _ => .Unrecognized
+    }
+}
+
+priv fn envelope_from(rows: bsqlite.RowSet, i: u64) -> proto.ContextEnvelope fails { Error } {
+    let git: Option<proto.GitContextRef> = match cell_opt_text(rows, i, 6, "context_envelopes.git_context_json")? {
+        .Some(t) => .Some(decode_git_context(t)?)
+        .None => .None
+    }
+    let kind: Option<proto.ContextKind> = match cell_opt_text(rows, i, 10, "context_envelopes.kind")? {
+        .Some(t) => .Some(context_kind_from(t))
+        .None => .None
+    }
+    proto.ContextEnvelope {
+        id: parse_id("ContextId", cell_text(rows, i, 0, "context_envelopes.id")?)?
+        source_session_id: parse_opt_id("SessionId", cell_opt_text(rows, i, 1, "context_envelopes.source_session_id")?)?
+        target_session_id: parse_opt_id("SessionId", cell_opt_text(rows, i, 2, "context_envelopes.target_session_id")?)?
+        summary: cell_opt_text(rows, i, 3, "context_envelopes.summary")?
+        instructions: cell_opt_text(rows, i, 4, "context_envelopes.instructions")?
+        artifacts: decode_artifacts(cell_text(rows, i, 5, "context_envelopes.artifacts_json")?)?
+        git_context: git
+        created_at: parse_ts(cell_text(rows, i, 7, "context_envelopes.created_at")?)?
+        run_id: parse_opt_id("RunId", cell_opt_text(rows, i, 8, "context_envelopes.run_id")?)?
+        task_id: parse_opt_id("TaskId", cell_opt_text(rows, i, 9, "context_envelopes.task_id")?)?
+        kind
+        in_reply_to: parse_opt_id("ContextId", cell_opt_text(rows, i, 11, "context_envelopes.in_reply_to")?)?
+        acked_at: parse_opt_ts(cell_opt_text(rows, i, 12, "context_envelopes.acked_at")?)?
+    }
+}
+
+priv fn envelopes(mut db: Db, sql: str, id: proto.Id) -> Vec<proto.ContextEnvelope> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, sql, [id_val(id)])?
+    let out: Vec<proto.ContextEnvelope> = []
+    for i in 0..rows.len() { out.push(envelope_from(rows, i)?) }
+    out
+}
+
+/// What `source` sent, oldest first.
+pub fn Db.envelopes_from(mut db: Db, source: proto.Id) -> Vec<proto.ContextEnvelope> needs { std.sys.Fs } fails { Error } {
+    envelopes(mut db, "SELECT $ENVELOPE_COLUMNS FROM context_envelopes WHERE source_session_id = ?1 ORDER BY created_at ASC", source)?
+}
+
+/// What `session` sent or received, newest first.
+pub fn Db.envelopes_for_session(mut db: Db, session: proto.Id) -> Vec<proto.ContextEnvelope> needs { std.sys.Fs } fails { Error } {
+    envelopes(mut db, "SELECT $ENVELOPE_COLUMNS FROM context_envelopes WHERE source_session_id = ?1 OR target_session_id = ?1 ORDER BY created_at DESC", session)?
+}
+
+/// What `session` received, newest first.
+pub fn Db.envelopes_for_target(mut db: Db, session: proto.Id) -> Vec<proto.ContextEnvelope> needs { std.sys.Fs } fails { Error } {
+    envelopes(mut db, "SELECT $ENVELOPE_COLUMNS FROM context_envelopes WHERE target_session_id = ?1 ORDER BY created_at DESC", session)?
+}
+
+pub fn Db.envelopes_for_run(mut db: Db, run: proto.Id) -> Vec<proto.ContextEnvelope> needs { std.sys.Fs } fails { Error } {
+    envelopes(mut db, "SELECT $ENVELOPE_COLUMNS FROM context_envelopes WHERE run_id = ?1 ORDER BY created_at ASC", run)?
+}
+
+pub fn Db.questions_for_run(mut db: Db, run: proto.Id) -> Vec<proto.ContextEnvelope> needs { std.sys.Fs } fails { Error } {
+    envelopes(mut db, "SELECT $ENVELOPE_COLUMNS FROM context_envelopes WHERE run_id = ?1 AND kind IN ('question', 'answer') ORDER BY created_at ASC", run)?
+}
+
+// ---- agent profiles ----------------------------------------------------------------------------
+
+const PROFILE_COLUMNS: str = "id, provider_id, name, executable_path, config_dir, args_json, created_at"
+
+/// `config_dir` is stored as typed: what a relative one is relative to is decided at launch.
+pub fn Db.upsert_agent_profile(mut db: Db, p: proto.AgentProfile) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO agent_profiles (id, provider_id, name, executable_path, config_dir, args_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET provider_id = excluded.provider_id, name = excluded.name, executable_path = excluded.executable_path, config_dir = excluded.config_dir, args_json = excluded.args_json", [id_val(p.id), text(p.provider_id), text(p.name), opt_text(p.executable), opt_text(p.config_dir), text(json_strings(p.args)), ts_val(p.created_at)])?
+}
+
+priv fn profile_from(rows: bsqlite.RowSet, i: u64) -> proto.AgentProfile fails { Error } {
+    proto.AgentProfile {
+        id: parse_id("AgentProfileId", cell_text(rows, i, 0, "agent_profiles.id")?)?
+        provider_id: cell_text(rows, i, 1, "agent_profiles.provider_id")?
+        name: cell_text(rows, i, 2, "agent_profiles.name")?
+        executable: cell_opt_text(rows, i, 3, "agent_profiles.executable_path")?
+        config_dir: cell_opt_text(rows, i, 4, "agent_profiles.config_dir")?
+        args: decode_strings("profile args", cell_text(rows, i, 5, "agent_profiles.args_json")?)?
+        created_at: parse_ts(cell_text(rows, i, 6, "agent_profiles.created_at")?)?
+    }
+}
+
+pub fn Db.agent_profile(mut db: Db, id: proto.Id) -> Option<proto.AgentProfile> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $PROFILE_COLUMNS FROM agent_profiles WHERE id = ?1", [id_val(id)])?
+    if rows.len() == 0 { return .None }
+    .Some(profile_from(rows, 0)?)
+}
+
+/// By provider, then by name ignoring case.
+pub fn Db.agent_profiles(mut db: Db) -> Vec<proto.AgentProfile> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT $PROFILE_COLUMNS FROM agent_profiles ORDER BY provider_id ASC, name COLLATE NOCASE ASC", [])?
+    let out: Vec<proto.AgentProfile> = []
+    for i in 0..rows.len() { out.push(profile_from(rows, i)?) }
+    out
+}
+
+// ---- project actions ---------------------------------------------------------------------------
+
+const ACTION_COLUMNS: str = "id, project_id, label, command, kind, spec, pinned, position, created_at"
+
+priv fn action_kind_from(tag: str) -> proto.ActionKind {
+    match tag {
+        "dev" => .Dev
+        "test" => .Test
+        "lint" => .Lint
+        "build" => .Build
+        _ => .Custom
+    }
+}
+
+priv fn action_from(rows: bsqlite.RowSet, i: u64) -> proto.ProjectAction fails { Error } {
+    let spec = decode_action_spec(cell_text(rows, i, 5, "project_actions.spec")?)?
+    proto.ProjectAction {
+        id: parse_id("ProjectActionId", cell_text(rows, i, 0, "project_actions.id")?)?
+        project_id: parse_id("ProjectId", cell_text(rows, i, 1, "project_actions.project_id")?)?
+        label: cell_text(rows, i, 2, "project_actions.label")?
+        command: cell_text(rows, i, 3, "project_actions.command")?
+        kind: action_kind_from(cell_text(rows, i, 4, "project_actions.kind")?)
+        cwd: spec.cwd
+        single_instance: spec.single_instance
+        pinned: cell_bool(rows, i, 6, "project_actions.pinned")?
+        gate: spec.gate
+        ready: spec.ready
+        port: spec.port
+        depends_on: spec.depends_on
+        source: spec.source
+        position: u32_or_max(cell_int(rows, i, 7, "project_actions.position")?)
+        created_at: parse_ts(cell_text(rows, i, 8, "project_actions.created_at")?)?
+    }
+}
+
+priv fn actions_from(rows: bsqlite.RowSet) -> Vec<proto.ProjectAction> fails { Error } {
+    let out: Vec<proto.ProjectAction> = []
+    for i in 0..rows.len() { out.push(action_from(rows, i)?) }
+    out
+}
+
+/// Every project's actions, by project then position.
+pub fn Db.all_actions(mut db: Db) -> Vec<proto.ProjectAction> needs { std.sys.Fs } fails { Error } {
+    actions_from(query_sql(mut db.conn, "SELECT $ACTION_COLUMNS FROM project_actions ORDER BY project_id ASC, position ASC", [])?)?
+}
+
+pub fn Db.actions_of(mut db: Db, project: proto.Id) -> Vec<proto.ProjectAction> needs { std.sys.Fs } fails { Error } {
+    actions_from(query_sql(mut db.conn, "SELECT $ACTION_COLUMNS FROM project_actions WHERE project_id = ?1 ORDER BY position ASC", [id_val(project)])?)?
+}
+
+/// Replace a project's whole set in one transaction; an action's position is its index here.
+pub fn Db.replace_actions(mut db: Db, project: proto.Id, actions: [proto.ProjectAction]) needs { std.sys.Fs } fails { Error } {
+    in_immediate(mut db.conn) { mut c =>
+        try {
+            let _ = exec_params(mut c, "DELETE FROM project_actions WHERE project_id = ?1", [id_val(project)])?
+            for position in 0..actions.len() {
+                let a = actions[position]
+                let spec = encode_action_spec(ActionSpec { cwd: a.cwd.clone(), single_instance: a.single_instance, ready: a.ready.clone(), port: a.port, depends_on: a.depends_on.clone(), source: a.source.clone(), gate: a.gate })
+                let _ = exec_params(mut c, "INSERT INTO project_actions (id, project_id, label, command, kind, spec, pinned, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [id_val(a.id), id_val(project), text(a.label), text(a.command), text(a.kind.name()), text(spec), bool_val(a.pinned), int(position.to_i64()), ts_val(a.created_at)])?
+            }
+        }
+    }?
+}
+
+// ---- share rules -------------------------------------------------------------------------------
+
+const SHARE_COLUMNS: str = "id, project_id, path, strategy, enabled, position, created_at"
+
+priv fn share_from(rows: bsqlite.RowSet, i: u64) -> proto.ShareRule fails { Error } {
+    proto.ShareRule {
+        id: parse_id("ShareRuleId", cell_text(rows, i, 0, "worktree_shares.id")?)?
+        project_id: parse_id("ProjectId", cell_text(rows, i, 1, "worktree_shares.project_id")?)?
+        path: cell_text(rows, i, 2, "worktree_shares.path")?
+        strategy: decode_share_strategy(cell_text(rows, i, 3, "worktree_shares.strategy")?)?
+        enabled: cell_bool(rows, i, 4, "worktree_shares.enabled")?
+        position: u32_or_max(cell_int(rows, i, 5, "worktree_shares.position")?)
+        created_at: parse_ts(cell_text(rows, i, 6, "worktree_shares.created_at")?)?
+    }
+}
+
+priv fn shares_from(rows: bsqlite.RowSet) -> Vec<proto.ShareRule> fails { Error } {
+    let out: Vec<proto.ShareRule> = []
+    for i in 0..rows.len() { out.push(share_from(rows, i)?) }
+    out
+}
+
+pub fn Db.all_share_rules(mut db: Db) -> Vec<proto.ShareRule> needs { std.sys.Fs } fails { Error } {
+    shares_from(query_sql(mut db.conn, "SELECT $SHARE_COLUMNS FROM worktree_shares ORDER BY project_id ASC, position ASC", [])?)?
+}
+
+pub fn Db.share_rules_of(mut db: Db, project: proto.Id) -> Vec<proto.ShareRule> needs { std.sys.Fs } fails { Error } {
+    shares_from(query_sql(mut db.conn, "SELECT $SHARE_COLUMNS FROM worktree_shares WHERE project_id = ?1 ORDER BY position ASC", [id_val(project)])?)?
+}
+
+/// Replace a project's whole set in one transaction; a rule's position is its index here.
+pub fn Db.replace_share_rules(mut db: Db, project: proto.Id, rules: [proto.ShareRule]) needs { std.sys.Fs } fails { Error } {
+    in_immediate(mut db.conn) { mut c =>
+        try {
+            let _ = exec_params(mut c, "DELETE FROM worktree_shares WHERE project_id = ?1", [id_val(project)])?
+            for position in 0..rules.len() {
+                let r = rules[position]
+                let _ = exec_params(mut c, "INSERT INTO worktree_shares (id, project_id, path, strategy, enabled, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", [id_val(r.id), id_val(project), text(r.path), text(encode_share_strategy(r.strategy)), bool_val(r.enabled), int(position.to_i64()), ts_val(r.created_at)])?
+            }
+        }
+    }?
+}
+
+// ---- worktree ignores --------------------------------------------------------------------------
+
+priv fn scope_tag(s: proto.IgnoreScope) -> str {
+    match s {
+        .Exact => "exact"
+        .Subtree => "subtree"
+    }
+}
+
+priv fn scope_from(tag: str) -> proto.IgnoreScope fails { Error } {
+    match tag {
+        "exact" => .Exact
+        "subtree" => .Subtree
+        _ => fail decode_error("IgnoreScope", tag, "unknown scope tag")
+    }
+}
+
+priv fn upsert_ignore(mut conn: bsqlite.Database, r: proto.WorktreeIgnore) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut conn, "INSERT INTO worktree_ignores (project_id, path, scope, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(project_id, path) DO UPDATE SET scope = excluded.scope", [id_val(r.project_id), text(r.path), text(scope_tag(r.scope)), ts_val(r.created_at)])?
+}
+
+/// A rule already on that path keeps its `created_at`.
+pub fn Db.upsert_ignore(mut db: Db, r: proto.WorktreeIgnore) needs { std.sys.Fs } fails { Error } {
+    upsert_ignore(mut db.conn, r)?
+}
+
+pub fn Db.ignores(mut db: Db) -> Vec<proto.WorktreeIgnore> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT project_id, path, scope, created_at FROM worktree_ignores ORDER BY project_id, path", [])?
+    let out: Vec<proto.WorktreeIgnore> = []
+    for i in 0..rows.len() {
+        out.push(proto.WorktreeIgnore {
+            project_id: parse_id("ProjectId", cell_text(rows, i, 0, "worktree_ignores.project_id")?)?
+            path: cell_text(rows, i, 1, "worktree_ignores.path")?
+            scope: scope_from(cell_text(rows, i, 2, "worktree_ignores.scope")?)?
+            created_at: parse_ts(cell_text(rows, i, 3, "worktree_ignores.created_at")?)?
+        })
+    }
+    out
+}
+
+pub fn Db.replace_ignores(mut db: Db, project: proto.Id, rules: [proto.WorktreeIgnore]) needs { std.sys.Fs } fails { Error } {
+    in_immediate(mut db.conn) { mut c =>
+        try {
+            let _ = exec_params(mut c, "DELETE FROM worktree_ignores WHERE project_id = ?1", [id_val(project)])?
+            for r in rules { upsert_ignore(mut c, r)? }
+        }
+    }?
+}

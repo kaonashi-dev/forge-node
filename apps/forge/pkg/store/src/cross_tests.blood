@@ -1,0 +1,159 @@
+namespace store
+
+// The database the Rust daemon created, read and written through these repositories; and the two
+// queries bsqlite needs written differently, run against the Rust SQL on the same rows by SQLite
+// itself (the `sqlite3` shell), the engine the Rust daemon links.
+
+priv const RUST_FALSE_POSITIVES_SQL: str = "SELECT f.fingerprint, rf.path, f.rule_id, f.severity FROM ( SELECT review_id, finding_id, fingerprint, rule_id, severity, created_at FROM review_decisions WHERE project_id = ?1 AND decision = 'false_positive' UNION ALL SELECT review_id, finding_id, fingerprint, rule_id, severity, created_at FROM review_feedback fb WHERE project_id = ?1 AND reaction = 'down' AND NOT EXISTS (SELECT 1 FROM review_decisions d WHERE d.review_id = fb.review_id AND d.finding_id = fb.finding_id AND d.decision = 'false_positive') ) f LEFT JOIN review_findings rf ON rf.review_id = f.review_id AND rf.id = f.finding_id ORDER BY f.created_at DESC LIMIT 1000"
+
+priv const RUST_CLEAR_FINGERPRINT_SQL: str = "DELETE FROM review_decisions WHERE project_id = ?1 AND decision = ?2 AND fingerprint = ?3 RETURNING review_id"
+
+priv fn sql_quote(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+// `None` when there is no `sqlite3` to ask.
+priv fn sqlite3(path: str, sql: str) -> Option<Vec<str>> needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("sqlite3")
+    cmd.args.push("-separator")
+    cmd.args.push("|")
+    cmd.args.push("-nullvalue")
+    cmd.args.push("NULL")
+    cmd.args.push(path.clone())
+    cmd.args.push(sql.clone())
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => fail Error.Decode("sqlite3 failed on: $sql")
+    }
+    let lines: Vec<str> = []
+    for line in out.stdout.lines() {
+        if !line.is_empty() { lines.push(line.clone()) }
+    }
+    .Some(lines)
+}
+
+priv fn rust_db(dir: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { Error } {
+    let path = dir.join("rust.db") ?? ""
+    let bytes = match (try rust_db_bytes()) {
+        .Ok(b) => b
+        .Err(_) => fail Error.Decode("the Rust database fixture")
+    }
+    if (try std.sys.Fs.write(path, bytes)) is .Err(_) { fail Error.Sqlite(.Io) }
+    path
+}
+
+test "a database the Rust daemon wrote takes every repository's rows and reads them back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = rust_db(dir)?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let c = db.connect()?
+        defer Conn.close(move c)
+        assert db.projects()?.is_empty() && db.sessions()?.is_empty() && db.runs()?.is_empty() && db.agent_profiles()?.is_empty()
+        assert c.spec_runs()?.is_empty() && c.review_runs(tid(2), 10)?.is_empty()
+        let project = proto.Project { project_group_id: .Some(tid(20)), ..mk_project(1, "/tmp/forge-demo") }
+        db.upsert_project_group(proto.ProjectGroup { id: tid(20), name: "g", created_at: ts(T0) })?
+        db.upsert_project(project)?
+        db.upsert_workspace(mk_workspace(2, tid(1), "/tmp/forge-demo"))?
+        let session = proto.Session { kind: .Agent, role: .Custom("x"), agent_provider_id: .Some("claude"), ..mk_session(100, tid(2), .Exited { code: .Some(1), signal: .None }) }
+        db.upsert_session(session)?
+        db.insert_envelope(proto.ContextEnvelope { artifacts: [proto.ContextArtifactRef { kind: .Text, value: tricky() }], ..mk_envelope(16, .Some(tid(100)), .None) })?
+        db.upsert_agent_profile(mk_profile(64, "claude", "Work"))?
+        db.replace_actions(tid(1), [proto.ProjectAction { ready: .Output { pattern: "ready", timeout_secs: 5 }, ..mk_action(48, "dev", .Dev) }])?
+        db.replace_share_rules(tid(1), [mk_rule(32, ".env", .Run { command: "cp", timeout_secs: 1 })])?
+        db.replace_ignores(tid(1), [mk_ignore("/tmp/one", .Subtree)])?
+        db.insert_run(mk_run(90))?
+        db.insert_task(mk_task(101, tid(90), []))?
+        db.insert_attempt(proto.Attempt { report: .Some(proto.AttemptReport { outcome: .Done, summary: "ok", verification: .None, result_path: .None, reported_head: .None, dirty_at_report: false, files_changed: ["a"] }), ..mk_attempt(120, tid(101)) })?
+        c.insert_review_run(proto.ReviewRun { coverage: coverage_full(), diagrams: diagrams(), ..mk_review(5, .Completed) })?
+        c.insert_findings(tid(5), [mk_finding(1)])?
+        c.save_sandbox_run(proto.SandboxRun { id: "s1", workspace_id: tid(2), review_id: .Some(tid(5)), targets: [], started_at: ts(T0) })?
+        c.upsert_spec_run(spec_full())?
+        assert db.project(tid(1))? == .Some(project.clone())
+        assert db.session(tid(100))?.map { move s => s.role } == .Some(proto.SessionRole.Custom("x"))
+        assert db.envelopes_from(tid(100))?[0].artifacts[0].value == tricky()
+        assert db.agent_profiles()?.len() == 1 && db.actions_of(tid(1))?.len() == 1 && db.share_rules_of(tid(1))?.len() == 1 && db.ignores()?.len() == 1
+        assert db.tasks()?.len() == 1 && db.attempts()?[0].report.is_some()
+        assert c.review(tid(5))?.map { move r => r.0.coverage } == .Some(coverage_full())
+        assert c.sandbox_run("s1")?.is_some()
+        assert c.spec_runs()? == [spec_full()]
+        if sqlite3(path, "PRAGMA integrity_check")? is .Some(check) { assert check == ["ok"] }
+    }
+}
+
+// Decisions and thumbs that cross each other: a thumb down on a finding also called a false
+// positive, a down on a finding only fixed, an up, and a decision whose run is gone.
+priv fn seed_judgements(mut c: Conn) needs { std.sys.Fs } fails { Error } {
+    c.insert_review_run(mk_review(5, .Completed))?
+    c.insert_review_run(mk_review(6, .Completed))?
+    c.insert_findings(tid(5), [mk_finding(1), mk_finding(2), mk_finding(3), mk_finding(4), proto.Finding { rule_id: .Some("money"), ..mk_finding(5) }])?
+    c.insert_findings(tid(6), [mk_finding(1), proto.Finding { path: "b.rs", ..mk_finding(2) }])?
+    c.set_review_feedback(tid(1), tid(5), mk_finding(1), .Down, ts("2026-01-01T00:00:01Z"))?
+    c.set_review_feedback(tid(1), tid(5), mk_finding(2), .Up, ts("2026-01-01T00:00:02Z"))?
+    c.set_review_feedback(tid(1), tid(5), mk_finding(5), .Down, ts("2026-01-01T00:00:03Z"))?
+    c.set_review_feedback(tid(1), tid(6), mk_finding(1), .Down, ts("2026-01-01T00:00:04Z"))?
+    c.set_review_feedback(tid(1), tid(6), mk_finding(2), .Down, ts("2026-01-01T00:00:05Z"))?
+    c.set_review_decision(tid(1), tid(5), mk_finding(3), .FalsePositive, .None, ts("2026-01-01T00:00:06Z"))?
+    c.set_review_decision(tid(1), tid(5), mk_finding(4), .Accepted, .None, ts("2026-01-01T00:00:07Z"))?
+    c.set_review_decision(tid(1), tid(5), proto.Finding { rule_id: .Some("money"), ..mk_finding(5) }, .FalsePositive, .None, ts("2026-01-01T00:00:08Z"))?
+    c.set_review_decision(tid(1), tid(6), mk_finding(2), .FalsePositive, .None, ts("2026-01-01T00:00:09Z"))?
+    c.set_review_decision(tid(1), tid(6), mk_finding(1), .Fix, .None, ts("2026-01-01T00:00:10Z"))?
+    c.set_review_decision(tid(1), tid(6), mk_finding(3), .FalsePositive, .None, ts("2026-01-01T00:00:11Z"))?
+    c.set_review_decision(tid(1), tid(7), mk_finding(1), .FalsePositive, .None, ts("2026-01-01T00:00:12Z"))?
+}
+
+test "the false-positive anti-join answers what the Rust NOT EXISTS answers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = rust_db(dir)?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let c = db.connect()?
+        defer Conn.close(move c)
+        db.upsert_project(mk_project(1, "/tmp/forge-demo"))?
+        db.upsert_workspace(mk_workspace(2, tid(1), "/tmp/forge-demo"))?
+        seed_judgements(mut c)?
+        let ours: Vec<str> = []
+        for row in c.false_positives(tid(1))? {
+            ours.push("${row.fingerprint}|${row.path ?? "NULL"}|${row.rule_id ?? "NULL"}|${row.severity.name()}")
+        }
+        assert ours == ["fp1|NULL|NULL|P1", "fp3|NULL|NULL|P1", "fp2|b.rs|NULL|P1", "fp5|a.rs|money|P1", "fp3|a.rs|NULL|P1", "fp1|a.rs|NULL|P1", "fp1|a.rs|NULL|P1"]
+        let copy = dir.join("copy.db") ?? ""
+        vacuum_into(path, copy)?
+        let rust_sql = RUST_FALSE_POSITIVES_SQL.replace("?1", sql_quote(tid(1).text()))
+        if sqlite3(copy, rust_sql)? is .Some(theirs) { assert theirs == ours }
+    }
+}
+
+test "reading a fingerprint's runs before deleting matches DELETE RETURNING" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = rust_db(dir)?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let c = db.connect()?
+        defer Conn.close(move c)
+        db.upsert_project(mk_project(1, "/tmp/forge-demo"))?
+        db.upsert_workspace(mk_workspace(2, tid(1), "/tmp/forge-demo"))?
+        seed_judgements(mut c)?
+        let copy = dir.join("copy.db") ?? ""
+        vacuum_into(path, copy)?
+        let lifted = c.clear_suppression(tid(1), proto.ReviewSuppression { kind: .Fingerprint, value: "fp3", severity: .None, reason: "" })?
+        let ours: Vec<str> = []
+        for id in lifted { ours.push(id.text()) }
+        ours.sort()
+        assert ours == [tid(5).text(), tid(6).text()]
+        assert c.false_positives(tid(1))?.filter { r => r.fingerprint == "fp3" }.is_empty()
+        let rust_sql = RUST_CLEAR_FINGERPRINT_SQL.replace("?1", sql_quote(tid(1).text())).replace("?2", sql_quote("false_positive")).replace("?3", sql_quote("fp3"))
+        // RETURNING has no defined row order, and the Rust repository keeps the first of each id.
+        if sqlite3(copy, rust_sql)? is .Some(returned) {
+            let theirs: Vec<str> = []
+            for id in returned { if !theirs.contains(id) { theirs.push(id.clone()) } }
+            theirs.sort()
+            assert theirs == ours
+            assert sqlite3(copy, "SELECT count(*) FROM review_decisions WHERE fingerprint = 'fp3'")? == .Some(["0"])
+        }
+    }
+}
