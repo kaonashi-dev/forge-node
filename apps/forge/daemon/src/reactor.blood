@@ -148,6 +148,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
         }
     }
     std.sys.Poll.register(mut core.poll, listener, std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable)) ?? ()
+    provide { std.sys.ProcSys } { default_shutdown_signals() }
     let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => {
         core.log.error("watch signals: ${kind.message()}")
         close_fd(listener)

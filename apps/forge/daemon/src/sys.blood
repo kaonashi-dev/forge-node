@@ -52,3 +52,10 @@ pub fn nap(ns: u64) {
     let _ = flag.wait_timeout(ns)
     std.sync.WaitFlag.close(move flag)
 }
+
+/// A daemon started in the background of a non-interactive shell inherits SIGINT ignored, and std
+/// keeps an already-ignored signal ignored in every child it spawns; the watcher takes them over.
+pub fn default_shutdown_signals() needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(SIGINT, std.os.SIG_DFL)
+    let _ = std.sys.ProcSys.signal(SIGTERM, std.os.SIG_DFL)
+}
