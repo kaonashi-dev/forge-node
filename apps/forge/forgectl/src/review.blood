@@ -18,7 +18,7 @@ priv fn review_id_of(mut app: App, raw: str) -> proto.Id needs { std.sys.Stdio }
     }
 }
 
-priv fn workspace_at(store: J, path: str) -> Option<J> needs { std.sys.Host } {
+priv fn workspace_at(store: J, path: str) -> Option<J> needs { CommandHost } {
     let resolved = canonical(path)
     for w in store.list("workspaces") {
         let wpath = w.str_at("path") ?? ""
@@ -29,7 +29,7 @@ priv fn workspace_at(store: J, path: str) -> Option<J> needs { std.sys.Host } {
 }
 
 /// `--workspace`, else the checkout `FORGE_WORKSPACE` names.
-priv fn target_workspace(mut app: App, store: J, raw: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+priv fn target_workspace(mut app: App, store: J, raw: Option<str>) -> J needs { CommandHost } fails { Exit } {
     if raw.is_some() { return place_workspace(mut app, store, .None, raw)? }
     let .Some(here) = std.sys.Env.var("FORGE_WORKSPACE") else {
         fail app.usage("review needs --workspace outside a Forge session", ["forgectl", "workspace", "list"])
@@ -62,7 +62,7 @@ priv fn hypotheses_of(names: Vec<str>) -> Vec<proto.Hypothesis> {
     out
 }
 
-pub fn review_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+pub fn review_dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let sub: str = m.path.get_cloned(1) ?? ""
     match sub {
         "start" => review_start(mut app, mut client, m)?
@@ -145,7 +145,7 @@ pub fn review_dispatch(mut app: App, mut client: Client, m: Matches) needs { std
     }
 }
 
-priv fn review_start(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn review_start(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let store = load_store(mut app, mut client)?
     let w = target_workspace(mut app, store, m.get("workspace"))?
     let provider = m.get("provider")
@@ -221,7 +221,7 @@ pub fn review_report(run: proto.ReviewRun, findings: Vec<proto.Finding>) -> J {
 }
 
 /// Start a review and block until it ends; events queued from the request on cannot be missed.
-priv fn run_to_end(mut app: App, mut client: Client, start: proto.Request, cancel_at_deadline: bool) -> (proto.ReviewRun, Vec<proto.Finding>) needs { std.sys.Host } fails { Exit } {
+priv fn run_to_end(mut app: App, mut client: Client, start: proto.Request, cancel_at_deadline: bool) -> (proto.ReviewRun, Vec<proto.Finding>) needs { CommandHost } fails { Exit } {
     let until = after_ns(app.review_ns)
     let a = call(mut app, mut client, start, true)?
     let (variant, body) = event_kind(a.body)
@@ -245,7 +245,7 @@ priv fn run_to_end(mut app: App, mut client: Client, start: proto.Request, cance
     }
 }
 
-priv fn print_finished(mut app: App, run: proto.ReviewRun, findings: Vec<proto.Finding>) needs { std.sys.Host } fails { Exit } {
+priv fn print_finished(mut app: App, run: proto.ReviewRun, findings: Vec<proto.Finding>) needs { CommandHost } fails { Exit } {
     let run_j = to_json(run)
     if run.status == .Completed {
         app.print_ok(jobj([jf("run", run_j), jf("findings", to_json(findings)), jf("report", review_report(run, findings))]))
@@ -275,14 +275,14 @@ priv fn graph_question(mut app: App, m: Matches) -> proto.GraphQuery needs { std
 
 /// A read that found no graph yet started the project's first build; a CLI waits for it with a
 /// synchronous rebuild instead of the event.
-priv fn graph_read(mut app: App, mut client: Client, workspace_id: proto.Id, req: proto.Request) -> Answer needs { std.sys.Host } fails { Exit } {
+priv fn graph_read(mut app: App, mut client: Client, workspace_id: proto.Id, req: proto.Request) -> Answer needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, req.clone(), false)?
     if a.body.as_str() != .Some("GraphIndexing") { return a }
     let _ = call(mut app, mut client, .RebuildGraph { workspace_id, full: false }, true)?
     call(mut app, mut client, req, false)?
 }
 
-priv fn graph(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn graph(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let store = load_store(mut app, mut client)?
     let sub: str = m.path.get_cloned(2) ?? ""
     let response: J = match sub {
@@ -316,7 +316,7 @@ priv fn graph(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host
 
 /// `review graph query` with no daemon. The checkout's `cache.bin` is the codebase graph's own
 /// encoding, which this build does not carry, so a readable cache still ends in a refusal.
-pub fn offline_graph_query(mut app: App, m: Matches) needs { std.sys.Host } fails { Exit } {
+pub fn offline_graph_query(mut app: App, m: Matches) needs { CommandHost } fails { Exit } {
     let _ = graph_question(mut app, m)?
     let next = next1(["forgectl", "review", "graph", "rebuild"])
     let here: str = match std.sys.Env.var("FORGE_WORKSPACE") {
@@ -367,7 +367,7 @@ priv fn confirm(question: str) -> bool needs { std.sys.Stdio } {
 
 priv fn stdin_is_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) }
 
-priv fn fix_loop(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn fix_loop(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let max_iters: u32 = (m.u64_of("max_iters") ?? 3).to_u32()
     let review_id: proto.Id = match m.get("review") {
         .Some(raw) => review_id_of(mut app, raw)?
@@ -421,7 +421,7 @@ priv fn hex_of(raw: [u8]) -> str {
     out
 }
 
-priv fn approve_sandbox(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn approve_sandbox(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let store = load_store(mut app, mut client)?
     let w = target_workspace(mut app, store, m.get("workspace"))?
     let path = std.path.join(w.str_at("path") ?? "", CHECKS_CONFIG)
@@ -456,7 +456,7 @@ priv fn approve_sandbox(mut app: App, mut client: Client, m: Matches) needs { st
     app.print_ok(jobj([jf("workspace_id", jid(workspace_id)), jf("file_hash", jstr(file_hash))]))
 }
 
-priv fn checks(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn checks(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let sub: str = m.path.get_cloned(2) ?? ""
     let run: J = match sub {
         "approve" => {
@@ -507,14 +507,14 @@ priv fn sandbox_failed(run: J) -> bool {
     false
 }
 
-priv fn kb_files(mut app: App, mut client: Client, workspace_id: proto.Id) -> Vec<J> needs { std.sys.Host } fails { Exit } {
+priv fn kb_files(mut app: App, mut client: Client, workspace_id: proto.Id) -> Vec<J> needs { CommandHost } fails { Exit } {
     let a = call(mut app, mut client, .GetKb { workspace_id }, false)?
     let (variant, files) = event_kind(a.body)
     if variant != "Kb" { fail app.fail(1, "internal", "GetKb was not understood", jobj([]), []) }
     files.items()
 }
 
-priv fn kb(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn kb(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let store = load_store(mut app, mut client)?
     let sub: str = m.path.get_cloned(2) ?? ""
     match sub {
@@ -586,7 +586,7 @@ priv fn kb(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } 
 }
 
 /// `text` in a private temp file, opened in the person's editor; what it holds after.
-priv fn edit_in_editor(name: str, text: str) -> Result<str, str> needs { std.sys.Host } {
+priv fn edit_in_editor(name: str, text: str) -> Result<str, str> needs { CommandHost } {
     let editor: str = match std.sys.Env.var_non_empty("VISUAL") {
         .Some(e) => e.clone()
         .None => match std.sys.Env.var_non_empty("EDITOR") {
@@ -734,7 +734,7 @@ priv fn ratio(n: u64, total: u64) -> J {
     jf64(n.to_f64() / total.to_f64())
 }
 
-priv fn bench(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+priv fn bench(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
     let corpus = m.get("corpus") ?? ""
     let repeat = m.u64_of("repeat") ?? 1
     let reviewers: Option<u8> = match m.u64_of("reviewers") {
@@ -861,7 +861,7 @@ priv fn bench(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host
 
 /// Check out the fix's commit, reverse-apply the fix as an uncommitted change, and review it in
 /// a project of its own.
-priv fn bench_case(mut app: App, mut client: Client, repo: str, worktree: str, c: Case, reviewers: Option<u8>) -> Result<(proto.ReviewRun, Vec<proto.Finding>), str> needs { std.sys.Host } {
+priv fn bench_case(mut app: App, mut client: Client, repo: str, worktree: str, c: Case, reviewers: Option<u8>) -> Result<(proto.ReviewRun, Vec<proto.Finding>), str> needs { CommandHost } {
     if git_text(repo, ["worktree", "add", "--detach", worktree.clone(), c.commit.clone()]) is .Err(e) { return .Err(e.clone()) }
     let fix: str = match c.patch {
         .Some(p) => p.clone()

@@ -69,7 +69,7 @@ test "a failed state prints its reason as Rust's Debug does" {
 }
 
 test "projects match names case-insensitively and paths exactly" {
-    provide { std.sys.Host } {
+    provide { CommandHost } {
         let store = fixture()
         assert matching_projects(store, "API").len() == 1
         assert matching_projects(store, "/dev/api").len() == 1

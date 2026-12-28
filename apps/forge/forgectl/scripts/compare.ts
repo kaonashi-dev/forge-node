@@ -1,26 +1,29 @@
 // Runs the same forgectl commands through two binaries against one isolated reference daemon and
 // diffs stdout, stderr and exit status. Usage:
-//   bun compare.ts --ref <forgectl> --new <forgectl> --daemon <forge-daemon> --wire-gold <wire-gold>
+//   FORGE_BIN_DIR=<dir> bun compare.ts
 // Only what must differ between two runs is normalized: ids, timestamps, the scratch directory and
 // each binary's own path.
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, realpathSync } from "fs";
-import { join } from "path";
+import { join, resolve } from "path";
+import { tmpdir } from "os";
 import { spawn, spawnSync } from "child_process";
 
-const opt = (name: string): string => {
+const binary = (name: string, file: string): string => {
   const i = process.argv.indexOf(`--${name}`);
-  if (i < 0 || !process.argv[i + 1]) throw new Error(`missing --${name}`);
-  return process.argv[i + 1];
+  if (i >= 0 && process.argv[i + 1]) return resolve(process.argv[i + 1]);
+  if (!process.env.FORGE_BIN_DIR) throw new Error(`set FORGE_BIN_DIR or pass --${name}`);
+  return resolve(process.env.FORGE_BIN_DIR, file);
 };
-const REF = opt("ref");
-const NEW = opt("new");
-const DAEMON = opt("daemon");
-const WIRE_GOLD = opt("wire-gold");
+const REF = binary("ref", "forgectl");
+const NEW = binary("new", "forgectl-blood");
+const DAEMON = binary("daemon", "forge-daemon");
+const WIRE_GOLD = binary("wire-gold", "wire-gold");
 const verbose = process.argv.includes("--verbose");
 
-const root = realpathSync(mkdtempSync("/tmp/fctl-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "fctl-")));
+process.chdir(root);
 const home = join(root, "home");
-const socket = join(root, "s.sock");
+const socket = "./s.sock";
 const repo = join(root, "repo");
 mkdirSync(home);
 mkdirSync(repo);
@@ -36,7 +39,7 @@ writeFileSync(join(root, "corpus.toml"), "this is not toml = = =\n");
 
 const baseEnv: Record<string, string> = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
-  HOME: process.env.HOME ?? root,
+  HOME: root,
   TMPDIR: root + "/",
   FORGE_SOCKET: socket,
   FORGE_HOME: home,
@@ -111,14 +114,14 @@ const normalize = (text: string, bin: string): string => {
 };
 
 const results: { label: string; same: boolean; detail?: string }[] = [];
-const compare = (c: Case) => {
+const compare = (c: Case, valid?: (out: Out) => boolean) => {
   const label = c.args.join(" ") + (c.env ? ` [${Object.keys(c.env).join(",")}]` : "");
   const a = run(REF, c);
   if (c.between) run(REF, { args: c.between });
   const b = run(NEW, c);
   const na = { stdout: normalize(a.stdout, REF), stderr: normalize(a.stderr, REF), status: a.status };
   const nb = { stdout: normalize(b.stdout, NEW), stderr: normalize(b.stderr, NEW), status: b.status };
-  const same = na.stdout === nb.stdout && na.stderr === nb.stderr && na.status === nb.status;
+  const same = na.stdout === nb.stdout && na.stderr === nb.stderr && na.status === nb.status && (!valid || valid(b));
   let detail: string | undefined;
   if (!same) {
     detail = `  ref exit ${na.status}, new exit ${nb.status}\n`;
@@ -143,9 +146,9 @@ add(["hook", "--state", "idle"]);
 add(["hook", "--state", "working"], { env: { FORGE_SESSION_ID: "00000000-0000-7000-8000-000000000000" } });
 add(["--timeout", "abc", "status"]);
 add([...json, "--timeout", "abc", "status"]);
-add(["status"], { env: { FORGE_SOCKET: join(root, "nope.sock") } });
-add([...json, "status"], { env: { FORGE_SOCKET: join(root, "nope.sock") } });
-add(["providers"], { env: { FORGE_SOCKET: join(root, "nope.sock") } });
+add(["status"], { env: { FORGE_SOCKET: "./nope.sock" } });
+add([...json, "status"], { env: { FORGE_SOCKET: "./nope.sock" } });
+add(["providers"], { env: { FORGE_SOCKET: "./nope.sock" } });
 
 // Reads against a daemon with one project and no runs.
 for (const args of [
@@ -209,7 +212,7 @@ for (const c of [
   { args: ["state", "watch", "missing", "--timeout", "1"], env: runEnv },
   { args: ["state", "set", "Bad Key", "1", "--if-version", "0"], env: runEnv },
   { args: ["run", "wait", runId, "--for", "settled", "--timeout", "1"] },
-  { args: ["run", "wait", runId, "--for", "attention"] },
+  { args: ["run", "wait", runId, "--for", "attention", "--timeout", "1"] },
   { args: ["context"], env: { ...runEnv, FORGE_TASK_ID: taskId } },
   { args: ["task", "accept", taskId] },
   { args: ["task", "integrate", taskId, "--abort"] },
@@ -220,6 +223,19 @@ for (const c of [
 }
 refJson(["session", "shell", "--project", "repo", "--name", "sh"]);
 await Bun.sleep(1500);
+const concurrent = [
+  { jsonrpc: "2.0", id: "slow", method: "tools/call", params: { name: "wait_session", arguments: { session: "sh", for: "exit", timeout: 12 }, _meta: { progressToken: "wait" } } },
+  { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "slow" } },
+  { jsonrpc: "2.0", id: "fast", method: "tools/call", params: { name: "list_projects" } },
+];
+compare({ args: ["mcp"], stdin: concurrent.map((line) => JSON.stringify(line)).join("\n") + "\n" }, (out) => {
+  const lines = out.stdout.trim().split("\n");
+  if (out.status !== 0 || lines.length !== 3) return false;
+  const [fast, progress, slow] = lines.map((line) => JSON.parse(line));
+  return fast.id === "fast" && fast.result?.isError === false &&
+    progress.method === "notifications/progress" && progress.params?.progressToken === "wait" && progress.params?.progress === 10 &&
+    slow.id === "slow" && slow.result?.structuredContent?.error?.code === "timeout";
+});
 for (const c of [
   { args: ["session", "list"] },
   { args: ["session", "list", "--kind", "shell", "--active"] },
@@ -241,10 +257,6 @@ for (const c of [
 }
 
 // ---- MCP over stdio.
-const mcp = (bin: string, lines: string[]): Out => {
-  const out = spawnSync(bin, ["mcp"], { env: baseEnv, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 60000, cwd: root });
-  return { stdout: out.stdout ?? "", stderr: out.stderr ?? "", status: out.status };
-};
 const mcpLines = [
   JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
   JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
@@ -271,14 +283,15 @@ for (const [label, env] of [["mcp session", {}], ["mcp worker", { FORGE_ATTEMPT_
   const a = spawnSync(REF, ["mcp"], { env: env2, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 60000, cwd: root });
   const b = spawnSync(NEW, ["mcp"], { env: env2, input: lines.join("\n") + "\n", encoding: "utf8", timeout: 60000, cwd: root });
   const sortLines = (t: string) => t.split("\n").filter(Boolean).sort().join("\n");
-  const na = sortLines(normalize(a.stdout ?? "", REF));
-  const nb = sortLines(normalize(b.stdout ?? "", NEW));
+  const na = normalize(sortLines(a.stdout ?? ""), REF);
+  const nb = normalize(sortLines(b.stdout ?? ""), NEW);
   const same = na === nb && a.status === b.status;
   results.push({ label, same, detail: same ? undefined : `  ref: ${JSON.stringify(na.slice(0, 1500))}\n  new: ${JSON.stringify(nb.slice(0, 1500))}\n  exit ${a.status}/${b.status}` });
 }
 
 daemon.kill("SIGTERM");
 await Bun.sleep(300);
+process.chdir(tmpdir());
 rmSync(root, { recursive: true, force: true });
 
 const failed = results.filter((r) => !r.same);
