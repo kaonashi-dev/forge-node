@@ -26,17 +26,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust (both pinned toolchains)
-        run: |
-          rustup show
-          ( cd apps/ui && rustup show )
+      - name: Install Rust (pinned toolchain)
+        run: rustup show
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            apps/ui -> target
+          workspaces: . -> target
           key: release-macos-arm64
+
+      # Same pinned installer as ci.yml; it verifies the archive's SHA-256.
+      - name: Install Blood
+        run: |
+          curl -fsSL --proto =https -o "$RUNNER_TEMP/install-blood.sh" \
+            https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' apps/blood/package.blood)"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
 
       - name: Install the updater signer
         run: brew install minisign
@@ -68,7 +72,8 @@ jobs:
         run: |
           key="$RUNNER_TEMP/updater.key"
           printf '%s\n' "$FORGE_UPDATER_KEY" >"$key"
-          pubkey="$(awk -F'"' '/pub const UPDATER_PUBKEY/{print $2}' apps/ui/src/updates.rs | base64 -d | sed -n 2p)"
+          pubkey="$(grep -rh 'UPDATER_PUBKEY' apps/blood/src --include='*.blood' | awk -F'"' '/const UPDATER_PUBKEY/{print $2; exit}' | base64 -d | sed -n 2p)"
+          [ -n "$pubkey" ] || { echo "no UPDATER_PUBKEY in apps/blood/src" >&2; exit 1; }
           echo probe >"$RUNNER_TEMP/probe"
           minisign -S -W -s "$key" -m "$RUNNER_TEMP/probe" >/dev/null
           minisign -V -P "$pubkey" -m "$RUNNER_TEMP/probe" >/dev/null

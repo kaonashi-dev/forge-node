@@ -4,7 +4,7 @@
 #
 # One artifact to copy between machines. `build` produces a single tarball
 # holding the packaged app plus a self-contained install.sh, so a faster
-# machine can own the release build and any Mac (or Linux box) of the matching
+# machine can own the release build and any Mac of the matching
 # architecture installs the result with nothing but tar:
 #
 #   scripts/dist build [--universal]
@@ -28,11 +28,10 @@
 # code signature when one is present. A custom destination works too:
 # ./install.sh "$HOME/Applications".
 #
-# Bundle assembly is delegated to scripts/package-macos / scripts/package-linux,
-# so their knobs keep working: FORGE_CODESIGN_IDENTITY /
+# Bundle assembly is delegated to scripts/package-macos, so its knobs keep
+# working: FORGE_CODESIGN_IDENTITY /
 # FORGE_ENTITLEMENTS / FORGE_NOTARY_PROFILE (signing + notarization),
-# FORGE_VERSION, FORGE_BUNDLE_ID, FORGE_ICNS / FORGE_ICON_PNG,
-# FORGE_MAINTAINER. This script adds exactly one:
+# FORGE_VERSION, FORGE_BUNDLE_ID, FORGE_ICNS. This script adds exactly one:
 #
 #   FORGE_DIST_OUT_DIR  where the transferable archives land
 #                       (default: <repo>/dist/release)
@@ -73,9 +72,7 @@ platform_tags() {
   case "$(uname -s)/$(uname -m)" in
     Darwin/arm64|Darwin/aarch64) printf 'macos arm64' ;;
     Darwin/x86_64)               printf 'macos x86_64' ;;
-    Linux/x86_64)                printf 'linux x86_64' ;;
-    Linux/arm64|Linux/aarch64)   printf 'linux arm64' ;;
-    *) die "unsupported build platform: $(uname -s)/$(uname -m)" ;;
+    *) die "unsupported build platform: $(uname -s)/$(uname -m) (the Blood client is macOS only)" ;;
   esac
 }
 
@@ -184,26 +181,6 @@ case "$(uname -s)" in
     note "done — launch with: open \"$dest\""
     ;;
 
-  Linux)
-    deb="$(find "$here" -maxdepth 1 -name 'forge_*.deb' | head -n1 || true)"
-    img="$(find "$here" -maxdepth 1 \( -name 'ForgeNode-*.AppImage' -o -name 'Forge-*.AppImage' \) | head -n1 || true)"
-
-    if [ -n "$deb" ]; then
-      note "installing $deb (sudo required)"
-      sudo dpkg -i "$deb" || note "dpkg reported problems — fix dependencies with: sudo apt-get -f install"
-      note "done — launch 'forge' from your desktop launcher"
-    elif [ -n "$img" ]; then
-      bin_dir="$HOME/.local/bin"
-      mkdir -p "$bin_dir"
-      install -m 755 "$img" "$bin_dir/forge.AppImage"
-      ln -sf "$bin_dir/forge.AppImage" "$bin_dir/forge"
-      note "installed: $bin_dir/forge.AppImage (symlinked as $bin_dir/forge)"
-      note "make sure $bin_dir is on PATH; Vulkan + Wayland/X11 runtime libraries are documented in scripts/package-linux"
-    else
-      die "no .deb or .AppImage found next to install.sh — extract the whole archive first"
-    fi
-    ;;
-
   *)
     die "unsupported platform: $(uname -s)"
     ;;
@@ -254,10 +231,6 @@ build_archive() {
         ${pkg_args[@]+"${pkg_args[@]}"} >&2
       [ -d "$stage/pkg/Forge Node.app" ] || die "package-macos produced no Forge Node.app"
       ;;
-    linux)
-      note "packaging Linux artifacts (via scripts/package-linux all)"
-      FORGE_OUT_DIR="$stage/pkg" "$repo_root/scripts/package-linux" all >&2
-      ;;
   esac
 
   local topdir="$stage/forge-${version}-${ostag}-${archtag}"
@@ -265,7 +238,6 @@ build_archive() {
 
   case "$ostag" in
     macos) mv "$stage/pkg/Forge Node.app" "$topdir/" ;;
-    linux) mv "$stage"/pkg/*.deb "$stage"/pkg/*.AppImage "$topdir/" ;;
   esac
   write_installer "$topdir"
 
@@ -330,9 +302,9 @@ default_macos_destination() {
 }
 
 installed_gui_pids() {
-  # `open` launches the bundle's launcher (Forge), which execs forge-ui; a
+  # `open` launches the bundle's launcher (Forge), which execs forge-blood; a
   # running app is usually only visible under the latter name.
-  pgrep -f "Forge Node.app/Contents/MacOS/forge-ui" 2>/dev/null || true
+  pgrep -f "Forge Node.app/Contents/MacOS/forge-blood" 2>/dev/null || true
   pgrep -f "Forge Node.app/Contents/MacOS/Forge" 2>/dev/null || true
 }
 
