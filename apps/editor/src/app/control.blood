@@ -20,7 +20,7 @@ pub fn app_open_integrated(open: DaemonMessage, headless: bool, line: Option<u64
         .Ok(d) => d
         .Err(e) => return .Err("$path: ${e.message()}")
     }
-    let a = App.new(move document, path, revision.clone())
+    let a = App.new(move document, path, revision)
     // The daemon owns the checkout: this editor never writes it, and a save travels as a request the
     // daemon answers with a revision.
     if headless { a.set_headless() } else { a.set_integrated() }
@@ -74,17 +74,17 @@ pub fn Publisher.take_control(mut p: Publisher, mut a: App, message: DaemonMessa
     match message {
         .Retarget { path } => a.retarget(path)
         .Reveal { request_id, line, column, utf16, from } => {
-            a.reveal_from(line.to_u64(), column, utf16, from.clone())
+            a.reveal_from(line.to_u64(), column, utf16, from)
             replies.push(.Revealed { request_id })
         }
         .GetState { request_id } => replies.push(.State { request_id: .Some(request_id), state: a.wire_state() })
         .Saved { request_id, revision } => a.save_confirmed(request_id, revision)
-        .Reload { request_id, text, revision } => match a.reload(text, revision.clone()) {
+        .Reload { request_id, text, revision } => match a.reload(text, revision) {
             .Ok(document_version) => replies.push(.Applied { request_id, document_version })
             .Err(reason) => replies.push(.Refused { request_id, reason })
         }
         .GitMarks { marks, .. } => a.set_marks(marks)
-        .DiskChanged { request_id, path, text, revision } => match a.disk_changed(path, text.clone(), revision.clone()) {
+        .DiskChanged { request_id, path, text, revision } => match a.disk_changed(path, text, revision) {
             .Ok(.Some(draft)) => replies.push(.DiskConflict { request_id, text: draft })
             .Ok(.None) => replies.push(.Applied { request_id, document_version: a.document.version().number })
             .Err(reason) => replies.push(.Refused { request_id, reason })
@@ -93,11 +93,11 @@ pub fn Publisher.take_control(mut p: Publisher, mut a: App, message: DaemonMessa
             .Ok(document_version) => replies.push(.Applied { request_id, document_version })
             .Err(reason) => replies.push(.Refused { request_id, reason })
         }
-        .Definitions { request_id, symbol, places, truncated, exact, note, .. } => a.definitions_arrived(request_id, symbol, places, truncated, exact, note.clone())
+        .Definitions { request_id, symbol, places, truncated, exact, note, .. } => a.definitions_arrived(request_id, symbol, places, truncated, exact, note)
         .Diagnostics { command, items, .. } => a.diagnostics_arrived(command, items)
         .ChangeDetails { line, before, after, truncated, .. } => a.details_arrived(line, before, after, truncated)
         .SetAutosave { autosave, .. } => a.set_autosave(autosave)
-        .Find { command } => a.find_command(command.clone())
+        .Find { command } => a.find_command(command)
         // Clamped before anything is done with it: a sender that stopped draining must not decide
         // how long this loop runs without publishing.
         .Input { events, .. } => {
@@ -141,7 +141,9 @@ pub fn App.take_requests(mut a: App) -> Vec<EditorMessage> {
 pub fn Publisher.state(mut p: Publisher, mut a: App) -> Option<EditorMessage> {
     a.refresh_find()
     let state = a.wire_state()
-    if p.last_state is .Some(last) && last == state { return .None }
+    if p.last_state is .Some(last) {
+        if last == state { return .None }
+    }
     p.last_state = .Some(state.clone())
     .Some(EditorMessage.State { request_id: .None, state: move state })
 }
@@ -152,7 +154,9 @@ pub fn Publisher.frame(mut p: Publisher, mut a: App) -> Option<EditorMessage> {
     // The decoration cache is an input to the window, and only the painting host fills it otherwise.
     a.prepare_view()
     let built = frame_build(a, p.buffer_id)
-    if p.last_frame is .Some(last) && last == built { return .None }
+    if p.last_frame is .Some(last) {
+        if last == built { return .None }
+    }
     p.last_frame = .Some(built.clone())
     .Some(EditorMessage.ViewFrame { frame: move built })
 }

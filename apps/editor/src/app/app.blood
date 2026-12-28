@@ -362,7 +362,6 @@ pub fn App.content_width(a: App) -> u64 {
     if width > taken { width - taken } else { 0 }
 }
 
-/// Whether the rightmost column is the overview ruler.
 pub fn App.ruler_visible(a: App) -> bool { a.width >= MIN_RULER_WIDTH && a.document.text().line_count() > 1 }
 
 pub fn App.ruler_column(a: App) -> u64 { if a.width > 0 { a.width.to_u64() - 1 } else { 0 } }
@@ -402,7 +401,7 @@ pub fn App.autosave_if_due(mut a: App, now_ns: u64) {
 /// Restart the pause, because the document just changed.
 pub fn App.arm_autosave(mut a: App) {
     if a.autosave && !a.autosave_suspended && a.document.is_dirty() && !a.document.is_read_only() {
-        a.autosave_at = .Some(a.now_ns + AUTOSAVE_PAUSE_NS)
+        a.autosave_at = .Some(if a.now_ns > std.u64.MAX - AUTOSAVE_PAUSE_NS { std.u64.MAX } else { a.now_ns + AUTOSAVE_PAUSE_NS })
     }
 }
 
@@ -463,7 +462,6 @@ pub fn App.caret_diagnostic(a: App) -> Option<WireDiagnostic> {
     a.diagnostic_at(a.caret_position().0)
 }
 
-/// Ask the daemon to run the configured checker.
 pub fn App.run_diagnostics(mut a: App) {
     if !a.integrated {
         a.status = .Some("diagnostics need the daemon")
@@ -503,7 +501,7 @@ pub fn App.diagnostics_arrived(mut a: App, command: bool, items: [WireDiagnostic
     a.status = .Some(if count == 0 { "no problems found" } else if count == 1 { "1 problem" } else { "$count problems" })
 }
 
-/// Move to the next changed block in `step`'s direction. Blocks, not lines: a run of marked lines is
+/// Move to the next or previous changed block, wrapping. Blocks, not lines: a run of marked lines is
 /// one change to a reader.
 pub fn App.goto_change(mut a: App, forward: bool) {
     let here = a.caret_position().0
@@ -541,7 +539,6 @@ pub fn App.goto_change(mut a: App, forward: bool) {
     a.goto_line(target)
 }
 
-/// Offer completions for the word at the caret.
 pub fn App.open_completion(mut a: App) {
     match complete_at(a.document.text(), a.document.caret()) {
         .Some(candidates) => {
@@ -650,7 +647,7 @@ pub fn App.damage_span(mut a: App, range: Range) {
     for line in first..last + 1 { a.damage_line(line) }
 }
 
-/// Re-read which blocks can be folded, and drop folds that no longer name one.
+/// Drop folds that no longer name a block: a line that stopped being a header must not keep hiding lines.
 pub fn App.refold(mut a: App) {
     a.regions = fold_regions(a.document.text())
     let kept: Vec<u64> = []
@@ -671,7 +668,6 @@ priv fn app_region_index(regions: [FoldRegion], line: u64) -> Option<u64> {
     if lo < regions.len() && regions[lo].header == line { .Some(lo) } else { .None }
 }
 
-/// The region `line` heads.
 pub fn App.region_at(a: App, line: u64) -> Option<FoldRegion> {
     match app_region_index(a.regions, line) {
         .Some(i) => .Some(a.regions[i])
@@ -758,7 +754,6 @@ pub fn App.toggle_fold_at(mut a: App, line: u64) {
     a.damage_all = true
 }
 
-/// Fold or unfold the block the caret is in.
 pub fn App.toggle_fold(mut a: App) {
     let line = a.document.caret_line_col().line
     let .Some(fold) = fold_enclosing(a.regions, line) else {
@@ -775,7 +770,6 @@ pub fn App.toggle_fold(mut a: App) {
     a.damage_all = true
 }
 
-/// Open every fold.
 pub fn App.unfold_all(mut a: App) {
     if a.folded.is_empty() { return }
     a.folded = []
@@ -833,7 +827,6 @@ pub fn App.shift_folds(mut a: App, applied: Applied) {
     a.folded = move shifted
 }
 
-/// The colouring of one 0-based line.
 pub fn App.syntax_line(a: App, line: u64) -> [Span] { a.syntax.line(line) }
 
 /// `ESC ] 52 ; c ; <base64> BEL`, the clipboard store. Oversize is `None`, matching the cap the
@@ -876,10 +869,10 @@ pub fn is_identifier(word: str) -> bool {
     true
 }
 
-/// The identifier around `caret`, `$` included: a word motion stops at `$`, but `$store` is one name
+/// The identifier around `offset`, `$` included: a word motion stops at `$`, but `$store` is one name
 /// to the languages that allow it.
-pub fn definition_span(text: str, caret: u64) -> (u64, u64) {
-    let caret = std.num.min(caret, text.len())
+pub fn definition_span(text: str, offset: u64) -> (u64, u64) {
+    let caret = std.num.min(offset, text.len())
     while !text.is_char_boundary(caret) { caret -= 1 }
     let start = caret
     while start > 0 {

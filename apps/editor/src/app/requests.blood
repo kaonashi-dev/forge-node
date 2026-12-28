@@ -22,7 +22,6 @@ pub fn App.save(mut a: App) {
     a.status = .None
 }
 
-/// Take the save request the host has to send to the daemon.
 pub fn App.take_save_request(mut a: App) -> Option<SaveRequest> { std.mem.replace(mut a.outbox, .None) }
 
 /// Write a requested save to disk, standalone. Optimistic, not exclusive: another program can still
@@ -166,7 +165,6 @@ pub fn App.cancel_definition_lookup(mut a: App) {
     a.lookup = .None
 }
 
-/// Ask the daemon what the change at the caret replaced.
 pub fn App.ask_change_details(mut a: App) {
     if !a.integrated {
         a.status = .Some("change details need the daemon")

@@ -1,0 +1,159 @@
+namespace editor
+
+// The goldens are the bytes the previous painter emitted for the same scenarios, so the cell
+// surface and the PTY conformance suite see the same escape sequences.
+
+priv fn rt_paint(mut a: App) -> str {
+    let out = std.bytes.Bytes.new()
+    render_draw(mut a, mut out)
+    out.to_str() catch { _ => "" }
+}
+
+priv fn rt_count(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let found = haystack.find_from(needle, at) catch { _ => break }
+        count += 1
+        at = found + needle.len()
+    }
+    count
+}
+
+priv fn rt_assert_frame(mut a: App) -> bool {
+    let text = rt_paint(mut a)
+    text.starts_with("\u{1b}[?2026h") && text.ends_with("\u{1b}[?2026l") && rt_count(text, "\u{1b}[?2026h") == 1 && rt_count(text, "\u{1b}[?2026l") == 1 && text.len() > 16
+}
+
+priv fn rt_app(text: str, path: str) -> App { App.new(Document.from_string(text.clone(), false), path, .None) }
+
+priv fn rt_key(code: KeyCode, mods: u8) -> KeyPress { KeyPress { code, mods } }
+
+test "definition picker keeps controls and filename visible in narrow panes" {
+    let sizes: Vec<(u16, u16)> = [(60, 10), (60, 2), (100, 10)]
+    for size in sizes {
+        let a = rt_app("release\n", "service.ts")
+        a.set_integrated()
+        a.resize(size.0, size.1)
+        a.handle_key(rt_key(.Char('d'), KEY_ALT))
+        let .Some(lookup) = a.take_definition_request() else { return }
+        let places: Vec<WirePlace> = [WirePlace { path: "src/a-very-long-directory/payins/services/payin-settlement.service.ts", line: 204, text: "private async release(payin: Payin, tx: Prisma.TransactionClient) {" }]
+        a.definitions_arrived(lookup.request_id, lookup.symbol, places, false, false, .None)
+        let status = render_status_text(a)
+        assert status.contains("Enter opens")
+        assert status.contains("Esc cancels")
+        assert !status.contains("Prisma")
+        let painted = rt_paint(mut a)
+        assert painted.contains("payin-settlement.service.ts:204")
+        if size.1 > 2 { assert painted.contains("private async release") }
+        a.handle_key(rt_key(.Esc, 0))
+        assert a.prompt.is_none()
+        assert !a.take_frame().rows.is_empty()
+    }
+}
+
+test "definition header preserves partial search before a long symbol" {
+    let text = definition_header(std.text.repeat("x", 128), 0, 64, true)
+    let visible = cell_window(text, 0, 60)
+    assert visible.contains("Enter opens")
+    assert visible.contains("Esc cancels")
+    assert visible.contains("1/64")
+    assert visible.contains("partial search")
+}
+
+test "scroll resize and help publish complete frames" {
+    for integrated in [false, true] {
+        let text = ""
+        for line in 0..100 { text.push("let value_$line = $line;\n") }
+        let a = rt_app(text, "fixture.rs")
+        if integrated { a.set_integrated() }
+        a.resize(80, 24)
+        assert rt_assert_frame(mut a)
+        let kinds: Vec<PointerKind> = [.ScrollDown, .ScrollUp]
+        for kind in kinds {
+            a.handle_mouse(Pointer { kind, column: 10, row: 5 })
+            assert rt_assert_frame(mut a)
+        }
+        a.resize(60, 20)
+        assert rt_assert_frame(mut a)
+        a.handle_key(rt_key(.F(1), 0))
+        assert a.help_visible()
+        assert rt_assert_frame(mut a)
+        a.handle_key(rt_key(.Esc, 0))
+        assert !a.help_visible()
+        assert rt_assert_frame(mut a)
+    }
+}
+
+test "a selection a mark and a keystroke paint the same bytes" {
+    let a = rt_app("fn main() {\n    let x = (1, 2);\n}\n", "demo.rs")
+    a.resize(40, 6)
+    for _ in 0..7 { a.handle_key(rt_key(.Right, 0)) }
+    a.handle_key(rt_key(.Right, KEY_SHIFT))
+    let marks: Vec<WireMark> = [WireMark { line: 2, kind: .Modified }]
+    a.set_marks(marks)
+    assert rt_paint(mut a) == RT_GOLDEN_1
+    a.handle_key(rt_key(.Char('Z'), 0))
+    // Only the damaged row, then the status row and the caret.
+    assert rt_paint(mut a) == RT_GOLDEN_2
+}
+
+test "a fold a diagnostic and the help paint the same bytes" {
+    let a = rt_app("fn main() {\n    let x = (1, 2);\n}\n", "demo.rs")
+    a.set_integrated()
+    a.resize(40, 6)
+    a.handle_key(rt_key(.Char('f'), KEY_ALT))
+    assert rt_paint(mut a) == RT_GOLDEN_3
+    let items: Vec<WireDiagnostic> = [WireDiagnostic { line: 3, severity: .Error, message: "bad" }]
+    a.diagnostics_arrived(true, items)
+    assert rt_paint(mut a) == RT_GOLDEN_4
+    a.handle_key(rt_key(.F(1), 0))
+    assert rt_paint(mut a) == RT_GOLDEN_5
+}
+
+test "the overlays paint the same bytes" {
+    let picker = rt_app("release\n", "service.ts")
+    picker.set_integrated()
+    picker.resize(50, 8)
+    picker.handle_key(rt_key(.Char('d'), KEY_ALT))
+    let .Some(lookup) = picker.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [WirePlace { path: "src/a.ts", line: 3, text: "  release() {}" }, WirePlace { path: "src/b.ts", line: 9, text: "function release() {}" }]
+    picker.definitions_arrived(lookup.request_id, lookup.symbol, places, false, false, .None)
+    assert rt_paint(mut picker) == RT_GOLDEN_6
+    let words = rt_app("alpha alphabet\nal", "w.txt")
+    words.resize(40, 6)
+    words.handle_key(rt_key(.End, KEY_CONTROL))
+    words.handle_key(rt_key(.Char(' '), KEY_CONTROL))
+    assert rt_paint(mut words) == RT_GOLDEN_7
+    let details = rt_app("let x = 2;\nlet y = 3;\n", "c.rs")
+    details.set_integrated()
+    details.resize(40, 6)
+    let marks: Vec<WireMark> = [WireMark { line: 1, kind: .Modified }]
+    details.set_marks(marks)
+    details.handle_key(rt_key(.Enter, KEY_ALT))
+    let before: Vec<str> = ["let x = 1;"]
+    let after: Vec<str> = ["let x = 2;"]
+    details.details_arrived(1, before, after, false)
+    assert rt_paint(mut details) == RT_GOLDEN_8
+}
+
+test "wrapped rows special characters and a copy paint the same bytes" {
+    let a = rt_app("a\tb 0123456789abcdefghij\u{a0}z\nend", "t.txt")
+    a.set_integrated()
+    a.resize(20, 5)
+    a.handle_key(rt_key(.Char('i'), KEY_ALT))
+    a.handle_key(rt_key(.Right, KEY_SHIFT))
+    a.handle_key(rt_key(.Char('c'), KEY_CONTROL))
+    // The OSC 52 rides inside the synchronized update.
+    assert rt_paint(mut a) == RT_GOLDEN_9
+}
+
+priv const RT_GOLDEN_1: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m \u{1b}[38;5;8m▾\u{1b}[39m \u{1b}[38;5;13mfn\u{1b}[39m \u{1b}[38;5;12mmain\u{1b}[39m\u{1b}[7m(\u{1b}[27m\u{1b}[39m) {\u{1b}[39m                        \u{1b}[39m \u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;8m\u{1b}[22m2\u{1b}[22m\u{1b}[38;5;11m▎ \u{1b}[39m \u{1b}[39m    \u{1b}[38;5;13mlet\u{1b}[39m x = \u{1b}[39m\u{1b}[4m(\u{1b}[24m\u{1b}[38;5;11m1\u{1b}[39m, \u{1b}[38;5;11m2\u{1b}[39m);\u{1b}[39m                \u{1b}[38;5;11m│\u{1b}[39m\u{1b}[3;1H\u{1b}[38;5;8m\u{1b}[22m3\u{1b}[22m  \u{1b}[39m \u{1b}[39m}\u{1b}[39m                                   \u{1b}[4;1H\u{1b}[38;5;8m\u{1b}[22m4\u{1b}[22m  \u{1b}[39m \u{1b}[39m                                    \u{1b}[5;1H                                        \u{1b}[6;1H\u{1b}[7mdemo.rs                   1:9/4  F1 help\u{1b}[27m\u{1b}[1;13H\u{1b}[?25h\u{1b}[?2026l"
+priv const RT_GOLDEN_2: str = "\u{1b}[?2026h\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m \u{1b}[38;5;8m▾\u{1b}[39m \u{1b}[38;5;13mfn\u{1b}[39m mainZ) {\u{1b}[39m                        \u{1b}[39m \u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;8m\u{1b}[22m2\u{1b}[22m\u{1b}[38;5;11m▎ \u{1b}[39m \u{1b}[39m    \u{1b}[38;5;13mlet\u{1b}[39m x = (\u{1b}[38;5;11m1\u{1b}[39m, \u{1b}[38;5;11m2\u{1b}[39m);\u{1b}[39m                \u{1b}[38;5;11m│\u{1b}[39m\u{1b}[6;1H\u{1b}[7mdemo.rs       [modified]  1:9/4  F1 help\u{1b}[27m\u{1b}[1;13H\u{1b}[?25h\u{1b}[?2026l"
+priv const RT_GOLDEN_3: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m \u{1b}[38;5;8m▸\u{1b}[39m \u{1b}[38;5;8m  … 1 lines\u{1b}[39m                        \u{1b}[39m \u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;8m\u{1b}[22m3\u{1b}[22m  \u{1b}[39m \u{1b}[39m}\u{1b}[39m                                   \u{1b}[3;1H\u{1b}[38;5;8m\u{1b}[22m4\u{1b}[22m  \u{1b}[39m \u{1b}[39m                                    \u{1b}[4;1H                                        \u{1b}[5;1H                                        \u{1b}[6;1H                                        \u{1b}[1;5H\u{1b}[?25h\u{1b}[?2026l"
+priv const RT_GOLDEN_4: str = "\u{1b}[?2026h\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m \u{1b}[38;5;8m▸\u{1b}[39m \u{1b}[38;5;8m  … 1 lines\u{1b}[39m                        \u{1b}[39m \u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;8m\u{1b}[22m3\u{1b}[22m\u{1b}[38;5;9m✗ \u{1b}[39m \u{1b}[39m}\u{1b}[39m                                   \u{1b}[3;1H\u{1b}[38;5;8m\u{1b}[22m4\u{1b}[22m  \u{1b}[39m \u{1b}[39m                                    \u{1b}[4;1H                                        \u{1b}[5;1H                                        \u{1b}[6;1H\u{1b}[7m1 problem                               \u{1b}[27m\u{1b}[1;5H\u{1b}[?25h\u{1b}[?2026l"
+priv const RT_GOLDEN_5: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[?25lforge-editor — keys\u{1b}[3;1H  arrows, Home/End, PgUp/PgDn  move; hol\u{1b}[4;1H  Ctrl/Alt + arrows            move by w\u{1b}[5;1H  Ctrl-S                       save\u{1b}[6;1H\u{1b}[7mpress any key to return\u{1b}[27m\u{1b}[?2026l"
+priv const RT_GOLDEN_6: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m  \u{1b}[39m \u{1b}[39mrelease\u{1b}[39m                                      \u{1b}[39m \u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;8m\u{1b}[22m2\u{1b}[22m  \u{1b}[39m \u{1b}[39m                                              \u{1b}[3;1H                                                  \u{1b}[4;1H                                                  \u{1b}[5;1H                                                  \u{1b}[6;1H                                                  \u{1b}[7;1H                                                  \u{1b}[8;1H\u{1b}[7mEnter opens · Esc cancels · ↑/↓  1/2  release     \u{1b}[27m\u{1b}[5;1H\u{1b}[7m\u{1b}[1m> src/a.ts:3                                      \u{1b}[22m\u{1b}[27m\u{1b}[6;1H\u{1b}[7m\u{1b}[22m  src/b.ts:9                                      \u{1b}[22m\u{1b}[27m\u{1b}[7;1H\u{1b}[7m\u{1b}[22mrelease() {}                                      \u{1b}[22m\u{1b}[27m\u{1b}[?25l\u{1b}[?2026l"
+priv const RT_GOLDEN_7: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[38;5;8m\u{1b}[22m1\u{1b}[22m  \u{1b}[39m \u{1b}[39malpha alphabet\u{1b}[39m                      \u{1b}[2;1H\u{1b}[39m\u{1b}[1m2\u{1b}[22m  \u{1b}[39m \u{1b}[39mal\u{1b}[39m                                  \u{1b}[3;1H                                       \u{1b}[39m \u{1b}[39m\u{1b}[4;1H                                        \u{1b}[5;1H                                        \u{1b}[6;1H\u{1b}[7mw.txt                     2:3/2  F1 help\u{1b}[27m\u{1b}[3;7H\u{1b}[7m\u{1b}[1m alpha \u{1b}[22m\u{1b}[27m\u{1b}[4;7H\u{1b}[7m alphabet \u{1b}[22m\u{1b}[27m\u{1b}[2;7H\u{1b}[?25h\u{1b}[?2026l"
+priv const RT_GOLDEN_8: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m\u{1b}[38;5;11m▎ \u{1b}[39m \u{1b}[38;5;13mlet\u{1b}[39m x = \u{1b}[38;5;11m2\u{1b}[39m;\u{1b}[39m                         \u{1b}[39m \u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;8m\u{1b}[22m2\u{1b}[22m  \u{1b}[39m \u{1b}[38;5;13mlet\u{1b}[39m y = \u{1b}[38;5;11m3\u{1b}[39m;\u{1b}[39m                          \u{1b}[3;1H\u{1b}[38;5;8m\u{1b}[22m3\u{1b}[22m  \u{1b}[39m \u{1b}[39m                                    \u{1b}[4;1H                                        \u{1b}[5;1H                                        \u{1b}[6;1H\u{1b}[7mline 1: 1 removed, 1 added   (Up/Down sc\u{1b}[27m\u{1b}[1;1H\u{1b}[38;5;9m\u{1b}[7m- let x = 1;\u{1b}[27m\u{1b}[39m\u{1b}[2;1H\u{1b}[38;5;10m\u{1b}[7m+ let x = 2;\u{1b}[27m\u{1b}[39m\u{1b}[?25l\u{1b}[?2026l"
+priv const RT_GOLDEN_9: str = "\u{1b}[?2026h\u{1b}[2J\u{1b}[1;1H\u{1b}[39m\u{1b}[1m1\u{1b}[22m  \u{1b}[39m \u{1b}[39m\u{1b}[7ma\u{1b}[27m\u{1b}[39m→  b 0123456789\u{1b}[39m\u{1b}[2;1H    \u{1b}[39m\u{1b}[4ma\u{1b}[24m\u{1b}[39mbcdefghij·z\u{1b}[39m    \u{1b}[3;1H\u{1b}[38;5;8m\u{1b}[22m2\u{1b}[22m  \u{1b}[39m \u{1b}[39mend\u{1b}[39m             \u{1b}[4;1H                    \u{1b}[5;1H                    \u{1b}[1;6H\u{1b}[?25h\u{1b}]52;c;YQ==\u{7}\u{1b}[?2026l"

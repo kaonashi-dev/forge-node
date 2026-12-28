@@ -1,0 +1,86 @@
+namespace editor
+
+test "a stale span inside a multibyte char degrades to plain" {
+    let line = "let s = \"éé\";"
+    let stale: Vec<Span> = [Span { start: 8, end: 12, scope: .String }]
+    assert frame_spans_of(line, stale) == [WireSpan.plain(line)]
+}
+
+test "a long row is cut on a char boundary" {
+    let line = std.text.repeat("é", MAX_ROW_BYTES)
+    let (end, truncated) = frame_clamp_row(line)
+    assert truncated
+    assert end <= MAX_ROW_BYTES
+    // The prefix is still the line's.
+    assert line.is_char_boundary(end)
+}
+
+test "spans reassemble into the row" {
+    let line = "fn main() {}"
+    let scopes: Vec<Span> = [Span { start: 0, end: 2, scope: .Keyword }, Span { start: 3, end: 7, scope: .Function }]
+    let spans = frame_spans_of(line, scopes)
+    let joined = ""
+    for span in spans { joined.push(span.text) }
+    assert joined == line
+    assert spans[0].scope == .Keyword
+    assert spans[1].scope == .Plain
+    assert spans[2].scope == .Function
+}
+
+test "a row past the span cap is sent plain" {
+    // A minified line is sent plain rather than as a thousand nodes.
+    let line = std.text.repeat("ab", MAX_ROW_SPANS + 8)
+    let scopes: Vec<Span> = []
+    for i in 0..line.len() / 2 { scopes.push(Span { start: i * 2, end: i * 2 + 1, scope: .Keyword }) }
+    let spans = frame_spans_of(line, scopes)
+    assert spans.len() == 1
+    assert spans[0].scope == .Plain
+    assert spans[0].text == line
+}
+
+test "a column counts utf16 units not bytes" {
+    // An astral character is two UTF-16 units and four bytes; a browser indexes the first number.
+    assert frame_utf16_column("a😀b", 5) == 3
+    assert frame_utf16_column("a😀b", 1) == 1
+    assert frame_utf16_column("héllo", 3) == 2
+}
+
+priv fn ft_headless(text: str) -> App {
+    let a = App.new(Document.from_string(text.clone(), false), "w.rs", .None)
+    a.set_headless()
+    a
+}
+
+test "a headless frame is the asked window with folds and carets" {
+    let a = ft_headless("fn f() {\n    one();\n    two();\n}\nlet x = 1;\nlet y = 2;\n")
+    a.set_view(0, 4)
+    a.toggle_fold_at(0)
+    a.prepare_view()
+    let frame = frame_build(a, 7)
+    assert frame.buffer_id == 7
+    assert frame.first_line == 0
+    assert frame.total_lines == 7
+    assert frame.hidden_lines == 2
+    assert frame.folded == [WireFold { header: 0, hidden: 2 }]
+    let lines: Vec<u32> = []
+    for row in frame.rows { lines.push(row.line) }
+    // Four rows asked; the fold's body takes none of them.
+    assert lines == [0, 3, 4, 5]
+    assert frame.rows[0].fold == .Some(2)
+    assert frame.rows[1].fold.is_none()
+    assert frame.caret == WireCaret { line: 0, column: 0 }
+}
+
+test "a headless frame clips at the row budget" {
+    let line = std.text.repeat("x", MAX_ROW_BYTES)
+    let text = ""
+    for _ in 0..200 {
+        text.push(line)
+        text.push("\n")
+    }
+    let a = ft_headless(text)
+    a.set_view(0, MAX_VIEW_ROWS)
+    let frame = frame_build(a, 1)
+    assert frame.clipped
+    assert frame.rows.len() * MAX_ROW_BYTES <= VIEW_ROW_BUDGET + MAX_ROW_BYTES
+}

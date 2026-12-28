@@ -146,7 +146,6 @@ pub fn App.set_span(mut a: App, anchor: u64, head: u64) {
     a.ensure_visible()
 }
 
-/// Toggle the fold whose marker sits on `row`.
 pub fn App.click_fold(mut a: App, row: u16) {
     let .Some((line, sub)) = a.row_line_sub(row.to_u64()) else { return }
     if sub == 0 { a.toggle_fold_at(line) }
