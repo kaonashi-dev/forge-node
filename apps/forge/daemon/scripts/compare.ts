@@ -59,8 +59,9 @@ async function exercise(binary: string) {
   git("config", "user.name", "Test");
   git("config", "user.email", "t@t");
   git("commit", "--allow-empty", "-qm", "init");
-  const daemon = spawn(binary, [], { env, stdio: ["ignore", "ignore", "inherit"] });
-  const exit = once(daemon, "exit");
+  const boot = () => spawn(binary, [], { env, stdio: ["ignore", "ignore", "inherit"] });
+  let daemon = boot();
+  let exit = once(daemon, "exit");
   try {
     for (let i = 0; i < 100 && !existsSync(socket); i++) await Bun.sleep(50);
     await raw({ AddProject: { path: repo } });
@@ -113,7 +114,26 @@ async function exercise(binary: string) {
     call(["task", "cleanup", task], runEnv);
     call(["run", "resume", run, "--provider", "claude"]);
     call(["run", "close", run, "--cancel"]);
-    call(["run", "start", "--project", "repo", "--objective", "Led", "--controller", "agent:claude"]);
+    const led = call(["run", "start", "--project", "repo", "--objective", "Led", "--controller", "agent:claude"]);
+    const controller = { FORGE_RUN_ID: led.run_id, FORGE_SESSION_ID: led.controller_session_id };
+    const assigned = call(["task", "add", "--title", "Implement"], controller);
+    const child = call(["task", "start", assigned.task_id, "--provider", "claude"], controller);
+    const coder = { FORGE_RUN_ID: led.run_id, FORGE_SESSION_ID: child.session_id, FORGE_TASK_ID: assigned.task_id, FORGE_ATTEMPT_ID: child.attempt_id };
+    call(["session", "subscribe", child.session_id, "--for", "idle,exit"], controller);
+    call(["session", "subscriptions"], controller);
+    call(["session", "subscribe", led.controller_session_id], coder);
+    call(["session", "unsubscribe", child.session_id], controller);
+    call(["ask", "continue?"], coder);
+    call(["state", "set", "progress", "42", "--if-version", "0"], coder);
+    daemon.kill();
+    await exit;
+    daemon = boot();
+    exit = once(daemon, "exit");
+    for (let i = 0; i < 100 && !existsSync(socket); i++) await Bun.sleep(50);
+    const restored = call(["run", "show", led.run_id]);
+    if (!restored?.attempts[0]?.lost_reason) throw Error("live attempt survived restart");
+    call(["state", "list"], { FORGE_RUN_ID: led.run_id });
+    call(["run", "resume", led.run_id, "--provider", "claude"]);
     return results;
   } finally {
     daemon.kill();

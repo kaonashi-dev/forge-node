@@ -176,6 +176,14 @@ pub fn Core.settle(mut core: Core, id: proto.Id, caller: Option<proto.Id>, move 
     core.save_task(move t)?
 }
 
+pub fn Core.ledger_shutdown(mut core: Core) needs { std.sys.Host, std.os.Libc } {
+    let stopped: Vec<proto.Id> = []
+    for a in core.ledger.attempts.values_view() {
+        if a.is_live() && a.session_id is .Some(id) && core.sessions.contains(id) { stopped.push(id) }
+    }
+    for id in stopped { core.ledger_exit(id, false) }
+}
+
 pub fn Core.ledger_exit(mut core: Core, id: proto.Id, removed: bool) needs { std.sys.Host, std.os.Libc } {
     core.mail_exit(id)
     let events: Vec<proto.DaemonEvent> = []

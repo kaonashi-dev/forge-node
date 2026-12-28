@@ -175,6 +175,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
     if !groups.is_empty() {
         core.log.info("killing ${groups.len()} live session(s) on shutdown")
         kill_groups_blocking(groups, core.config.kill_grace_ms * 1_000_000, core.log)
+        core.ledger_shutdown()
     }
     core.teardown()
     std.os.close_quiet(std.os.from_raw(data_lock))
