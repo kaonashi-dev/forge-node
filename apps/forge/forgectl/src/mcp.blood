@@ -1,0 +1,284 @@
+namespace forgectl
+
+// `forgectl mcp`: the agent-facing commands as MCP tools over stdio. A call is parsed into the
+// same command line a person would type and run with its outcome kept as JSON.
+
+const MAX_MCP_LINE: u64 = 65536
+const MAX_REQUEST_ID: u64 = 128
+const MAX_LIST_ITEMS: u64 = 64
+
+const INSTRUCTIONS: str = "Forge daemon tools. Identity is this session's own: a worker reports, asks and reads its inbox for its task; a controller runs the task loop (task_add, task_start, run_wait, act). Never ping peers or poll with sleep loops. Use subscribe_session for background monitoring; continue work and read inbox on notification. Use inbox(wait:true) for mail, or wait_session with for=message,idle,waiting,exit for mail or a peer's state. Acknowledge handled IDs with inbox(ack:[...]) before waiting again. Results are {ok, result} or {ok: false, error: {code, message, details, next}}; next is CLI argv for a human. Pass the same request_id when retrying a ledger mutation that timed out, so it is not applied twice. Read guide (topic worker or controller) for the full contract."
+
+/// Who the caller is, from the identity the daemon injected. It narrows the advertised catalog
+/// only: the daemon enforces the rails, so a call is never refused for the role.
+pub const ROLE_SESSION: u8 = 1
+pub const ROLE_CONTROLLER: u8 = 2
+pub const ROLE_WORKER: u8 = 4
+pub const EVERY_ROLE: u8 = 7
+pub const NOT_A_WORKER: u8 = 3
+pub const WORKER_ONLY: u8 = 4
+pub const SESSION_ONLY: u8 = 1
+
+pub fn role_from_env() -> u8 needs { std.sys.Env } {
+    if env_attempt().is_some() { return ROLE_WORKER }
+    if env_run().is_some() { return ROLE_CONTROLLER }
+    ROLE_SESSION
+}
+
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub argv: Vec<str>
+    pub properties: J
+    pub required: Vec<str>
+    /// Passed after `--`, in this order, so a value can never become a flag.
+    pub positional: Vec<str>
+    /// Enum-valued properties whose value is itself the flag (`outcome: done` is `--done`).
+    pub flags: Vec<str>
+    pub roles: u8
+}
+
+pub fn tool(name: str, description: str, argv: [str], properties: J, required: [str], positional: [str], flags: [str], roles: u8) -> Tool {
+    Tool { name: name.clone(), description: description.clone(), argv: argv_of(argv), properties: properties.clone(), required: argv_of(required), positional: argv_of(positional), flags: argv_of(flags), roles }
+}
+
+pub fn tool_schema(t: Tool) -> J {
+    jobj([jf("name", jstr(t.name)), jf("description", jstr(t.description)), jf("inputSchema", jobj([jf("type", jstr("object")), jf("properties", t.properties.clone()), jf("required", jstrs(t.required)), jf("additionalProperties", .Bool(false))]))])
+}
+
+pub fn tools_for(role: u8) -> Vec<J> {
+    let out: Vec<J> = []
+    for t in catalog() {
+        if (t.roles & role) != 0 { out.push(tool_schema(t)) }
+    }
+    out
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for k in 0..s.len() {
+        if (s.byte(k) & 0xC0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+pub fn valid_scalar(schema: J, value: J) -> bool {
+    let typed = match schema.str_at("type") {
+        .Some("string") => match value {
+            .Str(s) => {
+                let chars = char_count(s)
+                let min_ok = match schema.at("minLength").as_u64() { .Some(min) => chars >= min, .None => true }
+                let max_ok = match schema.at("maxLength").as_u64() { .Some(max) => chars <= max, .None => true }
+                min_ok && max_ok
+            }
+            _ => false
+        }
+        .Some("boolean") => value is .Bool(_)
+        .Some("integer") => match value.as_u64() {
+            .Some(v) => {
+                let min_ok = match schema.at("minimum").as_u64() { .Some(min) => v >= min, .None => true }
+                let max_ok = match schema.at("maximum").as_u64() { .Some(max) => v <= max, .None => true }
+                min_ok && max_ok
+            }
+            .None => false
+        }
+        _ => false
+    }
+    if !typed { return false }
+    if schema.at("enum") is .Arr(allowed) {
+        let wanted = value.compact()
+        for a in allowed { if a.compact() == wanted { return true } }
+        return false
+    }
+    true
+}
+
+priv fn sorted_fields(j: J) -> Vec<JField> {
+    let out: Vec<JField> = []
+    if j is .Obj(fields) {
+        for f in fields { out.push(f.clone()) }
+    }
+    out.sort_by { a, b => a.key.cmp(b.key) }
+    out
+}
+
+priv fn flag_value(key: str, value: J) -> Result<Option<str>, str> {
+    let flag = key.replace("_", "-")
+    match value {
+        .Bool(true) => .Ok(.Some("--$flag"))
+        .Bool(false) => .Ok(.None)
+        .Str(s) => .Ok(.Some("--$flag=$s"))
+        .Num(n) => .Ok(.Some("--$flag=$n"))
+        _ => .Err("invalid argument")
+    }
+}
+
+pub fn find_tool(name: str) -> Option<Tool> {
+    for t in catalog() {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// The command line a tool call stands for, after checking its arguments against the schema.
+pub fn tool_argv(name: str, args: J) -> Result<Vec<str>, str> {
+    let .Some(t) = find_tool(name) else { return .Err("unknown tool") }
+    if !args.is_obj() { return .Err("arguments must be an object") }
+    for r in t.required {
+        if !args.has(r) { return .Err("missing $r") }
+    }
+    let fields = sorted_fields(args)
+    for f in fields {
+        if !t.properties.has(f.key) { return .Err("unknown argument ${f.key}") }
+        let schema = t.properties.at(f.key)
+        let valid = if schema.str_at("type") == .Some("array") {
+            match f.value {
+                .Arr(items) => {
+                    let ok = items.len() <= MAX_LIST_ITEMS
+                    for item in items { if !valid_scalar(schema.at("items"), item) { ok = false } }
+                    ok
+                }
+                _ => false
+            }
+        } else {
+            valid_scalar(schema, f.value)
+        }
+        if !valid { return .Err("invalid ${f.key}") }
+    }
+    let argv: Vec<str> = ["forgectl"]
+    for a in t.argv { argv.push(a.clone()) }
+    for f in fields {
+        if t.positional.contains(f.key) { continue }
+        if t.flags.contains(f.key) {
+            let .Some(flag) = f.value.as_str() else { return .Err("invalid ${f.key}") }
+            argv.push("--$flag")
+            continue
+        }
+        if f.value is .Arr(items) {
+            for item in items {
+                match flag_value(f.key, item) {
+                    .Ok(.Some(arg)) => argv.push(arg.clone())
+                    .Ok(.None) => ()
+                    .Err(e) => return .Err(e.clone())
+                }
+            }
+            continue
+        }
+        match flag_value(f.key, f.value) {
+            .Ok(.Some(arg)) => argv.push(arg.clone())
+            .Ok(.None) => ()
+            .Err(e) => return .Err(e.clone())
+        }
+    }
+    for p in t.positional {
+        if args.str_at(p) == .Some("-") { return .Err("stdin (-) is not available over MCP") }
+    }
+    if !t.positional.is_empty() {
+        argv.push("--")
+        for p in t.positional {
+            if args.str_at(p) is .Some(v) { argv.push(v.clone()) }
+        }
+    }
+    .Ok(argv)
+}
+
+pub fn rpc_error(id: J, code: i64, message: str) -> J {
+    jobj([jf("jsonrpc", jstr("2.0")), jf("id", id.clone()), jf("error", jobj([jf("code", ji64(code)), jf("message", jstr(message))]))])
+}
+
+/// The answer to one request, or none for a notification.
+pub fn mcp_handle(app: App, role: u8, request: J) -> Option<J> needs { std.sys.Host } {
+    let method_ok = request.at("method") is .Str(_)
+    if !request.is_obj() || request.str_at("jsonrpc") != .Some("2.0") || !method_ok {
+        return .Some(rpc_error(request.at("id"), -32600, "expected a JSON-RPC 2.0 request"))
+    }
+    if !request.has("id") { return .None }
+    let id = request.at("id")
+    if !(id is .Null | .Str(_) | .Num(_)) { return .Some(rpc_error(.Null, -32600, "invalid request id")) }
+    let params = request.at("params")
+    let result: J = match request.str_at("method") ?? "" {
+        "initialize" => {
+            let asked = params.str_at("protocolVersion") ?? ""
+            let version: str = if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" { asked.clone() } else { "2025-06-18" }
+            jobj([jf("protocolVersion", jstr(version)), jf("capabilities", jobj([jf("tools", jobj([]))])), jf("serverInfo", jobj([jf("name", jstr("forgectl")), jf("version", jstr(VERSION))])), jf("instructions", jstr(INSTRUCTIONS))])
+        }
+        "ping" => jobj([])
+        "tools/list" => jobj([jf("tools", .Arr(tools_for(role)))])
+        "tools/call" => {
+            let .Some(name) = params.str_at("name") else { return .Some(rpc_error(id, -32602, "tool name required")) }
+            let args: J = if params.has("arguments") { params.at("arguments") } else { jobj([]) }
+            let argv = match tool_argv(name, args) {
+                .Ok(a) => a.clone()
+                .Err(message) => return .Some(rpc_error(id, -32602, message))
+            }
+            let rest: Vec<str> = []
+            for k in 1..argv.len() { rest.push(argv[k].clone()) }
+            let m = match parse_cli(command_spec(), rest) {
+                .Run(m) => m
+                .Help(text) | .Usage(text) => return .Some(rpc_error(id, -32602, text))
+            }
+            let tool_app = App { json: true, request_id: m.get("request_id"), capturing: true, captured: .Null, ..app.clone() }
+            let ran: Result<(), Exit> = try execute(mut tool_app, m)
+            let value = tool_app.captured.clone()
+            jobj([jf("content", .Arr([jobj([jf("type", jstr("text")), jf("text", jstr(value.compact()))])])), jf("structuredContent", value), jf("isError", .Bool(ran.is_err()))])
+        }
+        _ => return .Some(rpc_error(id, -32601, "method not found"))
+    }
+    .Some(jobj([jf("jsonrpc", jstr("2.0")), jf("id", id), jf("result", result)]))
+}
+
+/// One line of at most `MAX_MCP_LINE` bytes; a longer one comes back empty so the request is
+/// answered as malformed and the stream stays in step. None at the end of input.
+pub struct LineReader {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    priv eof: bool = false
+}
+
+pub fn LineReader.next_line(mut r: LineReader) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    let oversized = false
+    loop {
+        if r.at >= r.buf.len() {
+            if r.eof { break }
+            r.buf.clear()
+            r.at = 0
+            let n = (try std.sys.Stdio.read_in(mut r.buf)).ok() ?? 0
+            if n == 0 {
+                r.eof = true
+                break
+            }
+        }
+        let end = r.at
+        while end < r.buf.len() && r.buf.byte(end) != '\n' { end += 1 }
+        let ended = end < r.buf.len()
+        let take_to = if ended { end + 1 } else { end }
+        let n = take_to - r.at
+        if !oversized && line.len() + n <= MAX_MCP_LINE {
+            line.push_bytes(r.buf.view_range(r.at, take_to))
+        } else {
+            oversized = true
+            line.clear()
+        }
+        r.at = take_to
+        if ended { return .Some(std.bytes.Bytes.into_vec(move line)) }
+    }
+    if line.len() > 0 || oversized { return .Some(std.bytes.Bytes.into_vec(move line)) }
+    .None
+}
+
+priv fn write_reply(reply: J) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${reply.compact()}\n")
+}
+
+pub fn mcp_serve(mut app: App) needs { std.sys.Host } fails { Exit } {
+    let role = role_from_env()
+    let reader = LineReader {}
+    while reader.next_line() is .Some(line) {
+        let parsed: Result<J, JsonParseError> = try J.parse(line)
+        match parsed {
+            .Ok(request) => if mcp_handle(app, role, request) is .Some(reply) { write_reply(reply) }
+            .Err(_) => write_reply(rpc_error(.Null, -32700, "invalid JSON or request exceeds 64 KiB"))
+        }
+    }
+}

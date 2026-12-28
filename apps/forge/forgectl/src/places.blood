@@ -1,0 +1,203 @@
+namespace forgectl
+
+// Projects, checkouts and project actions: where a session runs, resolved one way for every
+// command. The store is the daemon's snapshot as JSON.
+
+pub fn load_store(mut app: App, mut client: Client) -> J needs { std.sys.Host } fails { Exit } {
+    let got: Result<Answer, ClientError> = try client.request(.GetSnapshot, app.timeout_ns)
+    match move got {
+        .Ok(a) => flatten(a.body)
+        .Err(e) => fail client_failure(mut app, e, false)
+    }
+}
+
+/// Exact id, case-insensitive name, root path, or a path that resolves to the root.
+pub fn matching_projects(store: J, raw: str) -> Vec<J> needs { std.sys.Host } {
+    let resolved = canonical(raw)
+    let out: Vec<J> = []
+    for p in store.list("projects") {
+        let root = p.str_at("root_path") ?? ""
+        let by_id = p.str_at("id") == .Some(raw.clone())
+        let by_name = ascii_eq_ignore_case(p.str_at("name") ?? "", raw)
+        let by_path = path_eq(root, raw)
+        let by_canonical = match resolved {
+            .Some(c) => path_eq(c, root)
+            .None => false
+        }
+        if by_id || by_name || by_path || by_canonical { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    ascii_lower(a) == ascii_lower(b)
+}
+
+pub fn place_project_json(mut app: App, store: J, raw: str) -> J needs { std.sys.Host } fails { Exit } {
+    let found = matching_projects(store, raw)
+    if found.len() == 1 { return found[0].clone() }
+    if found.is_empty() {
+        let names: Vec<J> = []
+        for p in store.list("projects") { names.push(p.at("name")) }
+        fail app.fail(4, "not_found", "project not found", jobj([jf("projects", .Arr(names))]), next1(["forgectl", "project", "list"]))
+    }
+    fail app.fail(5, "ambiguous", "project is ambiguous; use its id or path", jobj([jf("projects", .Arr(found))]), next1(["forgectl", "project", "list"]))
+}
+
+pub fn place_project(mut app: App, store: J, raw: str) -> proto.Id needs { std.sys.Host } fails { Exit } {
+    let p = place_project_json(mut app, store, raw)?
+    j_id(p.at("id")) ?? proto.Id.none()
+}
+
+/// `raw` names a checkout by UUID or prefix; none is the project's main checkout.
+pub fn place_workspace(mut app: App, store: J, project: Option<proto.Id>, raw: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+    let in_project: Vec<J> = []
+    for w in store.list("workspaces") {
+        let keep = match project {
+            .Some(id) => id_eq(w.at("project_id"), id)
+            .None => true
+        }
+        if keep { in_project.push(w.clone()) }
+    }
+    let found: Result<u64, proto.PrefixError> = match raw {
+        .None => {
+            let main: Option<u64> = .None
+            for i in 0..in_project.len() {
+                if in_project[i].str_at("kind") == .Some("Main") {
+                    main = .Some(i)
+                    break
+                }
+            }
+            match main {
+                .Some(i) => .Ok(i)
+                .None => .Err(.None)
+            }
+        }
+        .Some(text) => {
+            let ids: Vec<str> = []
+            for w in in_project { ids.push(w.str_at("id") ?? "") }
+            proto.resolve_prefix(ids, text)
+        }
+    }
+    match found {
+        .Ok(i) => in_project[i].clone()
+        .Err(e) => {
+            let ambiguous = e == proto.PrefixError.Ambiguous
+            fail app.fail(if ambiguous { 5 } else { 4 }, if ambiguous { "ambiguous" } else { "not_found" }, "workspace: ${prefix_text(e)}", jobj([]), next1(["forgectl", "workspace", "list"]))
+        }
+    }
+}
+
+pub fn project_name(store: J, id: J) -> J {
+    for p in store.list("projects") {
+        if p.at("id").compact() == id.compact() { return p.at("name") }
+    }
+    .Null
+}
+
+pub fn workspace_json(store: J, workspace: J) -> J {
+    let value = workspace.clone()
+    value.set("project", project_name(store, workspace.at("project_id")))
+    let id = workspace.str_at("id") ?? ""
+    let prefix: str = if id.len() >= 8 { id[0..8].clone() } else { id.clone() }
+    value.set("prefix", jstr(prefix))
+    value
+}
+
+priv fn pick_action(mut app: App, actions: Vec<J>, raw: str) -> J needs { std.sys.Host } fails { Exit } {
+    let by_label: Vec<u64> = []
+    for i in 0..actions.len() {
+        if ascii_eq_ignore_case(actions[i].str_at("label") ?? "", raw) { by_label.push(i) }
+    }
+    let found: Result<u64, proto.PrefixError> = if by_label.len() == 1 {
+        .Ok(by_label[0])
+    } else if by_label.is_empty() {
+        let ids: Vec<str> = []
+        for a in actions { ids.push(a.str_at("id") ?? "") }
+        proto.resolve_prefix(ids, raw)
+    } else {
+        .Err(.Ambiguous)
+    }
+    match found {
+        .Ok(i) => actions[i].clone()
+        .Err(e) => {
+            let code: u8 = if e == proto.PrefixError.Ambiguous { 5 } else { 4 }
+            let listed: Vec<J> = []
+            for a in actions { listed.push(jobj([jf("id", a.at("id")), jf("label", a.at("label"))])) }
+            fail app.fail(code, if code == 5 { "ambiguous" } else { "not_found" }, "action: ${prefix_text(e)}", jobj([jf("actions", .Arr(listed))]), next1(["forgectl", "action", "list", "--help"]))
+        }
+    }
+}
+
+pub fn places_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let cmd = m.cmd()
+    match cmd {
+        "project list" => {
+            let store = load_store(mut app, mut client)?
+            let projects: Vec<J> = []
+            for p in store.list("projects") {
+                let count: u64 = 0
+                for w in store.list("workspaces") {
+                    if w.at("project_id").compact() == p.at("id").compact() { count += 1 }
+                }
+                projects.push(jobj([jf("id", p.at("id")), jf("name", p.at("name")), jf("root_path", p.at("root_path")), jf("git", .Bool(!p.at("git_root").is_null())), jf("workspaces", ju64(count))]))
+            }
+            app.print_ok(jobj([jf("projects", .Arr(projects))]))
+        }
+        "workspace list" => {
+            let store = load_store(mut app, mut client)?
+            let project: Option<proto.Id> = match m.get("project") {
+                .Some(raw) => .Some(place_project(mut app, store, raw)?)
+                .None => .None
+            }
+            let shown: Vec<J> = []
+            for w in store.list("workspaces") {
+                let keep = match project {
+                    .Some(id) => id_eq(w.at("project_id"), id)
+                    .None => true
+                }
+                if keep { shown.push(workspace_json(store, w)) }
+            }
+            app.print_ok(jobj([jf("workspaces", .Arr(shown))]))
+        }
+        "workspace remove" => {
+            let store = load_store(mut app, mut client)?
+            let w = place_workspace(mut app, store, .None, m.get("workspace"))?
+            let workspace_id = j_id(w.at("id")) ?? proto.Id.none()
+            let a = call(mut app, mut client, .RemoveWorktree { workspace_id, force: m.flag("force") }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "action list" => {
+            let store = load_store(mut app, mut client)?
+            let project_id = place_project(mut app, store, m.get("project") ?? "")?
+            let actions: Vec<J> = []
+            for a in store.list("project_actions") {
+                if id_eq(a.at("project_id"), project_id) { actions.push(a.clone()) }
+            }
+            app.print_ok(jobj([jf("actions", .Arr(actions))]))
+        }
+        "action run" => {
+            let store = load_store(mut app, mut client)?
+            let project_id = place_project(mut app, store, m.get("project") ?? "")?
+            let actions: Vec<J> = []
+            for a in store.list("project_actions") {
+                if id_eq(a.at("project_id"), project_id) { actions.push(a.clone()) }
+            }
+            let action = pick_action(mut app, actions, m.get("action") ?? "")?
+            let w = place_workspace(mut app, store, .Some(project_id), m.get("workspace"))?
+            let a = call(mut app, mut client, .RunAction { workspace_id: j_id(w.at("id")) ?? proto.Id.none(), action_id: j_id(action.at("id")) ?? proto.Id.none() }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        _ => ()
+    }
+}

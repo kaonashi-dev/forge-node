@@ -1,0 +1,975 @@
+namespace forgectl
+
+// `forgectl`: a client of the running Forge daemon. Agents inside a session and people at a shell
+// use the same commands; the daemon keeps the ledger and enforces the rails, this process does not.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let argv = std.os.args()
+        match parse_cli(command_spec(), argv) {
+            .Help(text) => {
+                out_text(text)
+                0
+            }
+            .Usage(text) => {
+                let _ = try std.sys.Stdio.write_err_bytes(text)
+                2
+            }
+            .Run(m) => run_matches(m)
+        }
+    }
+}
+
+priv fn run_matches(m: Matches) -> u8 needs { std.sys.Host } {
+    let json = m.flag("json") || std.sys.Env.var("FORGECTL_JSON") == .Some("1")
+    let app = App { json, socket: m.get("socket"), request_id: m.get("request_id") }
+    if m.get("timeout") is .Some(raw) {
+        match parse_duration(raw) {
+            .Ok(ns) => {
+                app.timeout_ns = ns
+                app.wait_ns = ns
+                app.review_ns = ns
+            }
+            .Err(message) => return app.usage(message, ["forgectl", "--help"]).code
+        }
+    }
+    let ran: Result<(), Exit> = try execute(mut app, m)
+    match ran {
+        .Ok(_) => 0
+        .Err(e) => e.code
+    }
+}
+
+/// One parsed command line, against a daemon unless the command needs none.
+pub fn execute(mut app: App, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let top: str = m.path.get_cloned(0) ?? ""
+    match top {
+        "mcp" => mcp_serve(mut app)?
+        "guide" => {
+            let topic = m.get("topic") ?? "controller"
+            let .Some(text) = guide_text(topic) else { fail app.usage("unknown guide $topic", ["forgectl", "guide"]) }
+            if app.json {
+                app.print_ok(jobj([jf("topic", jstr(topic)), jf("text", jstr(text))]))
+            } else {
+                out_line(text)
+            }
+        }
+        "schema" => app.print_ok(schema_value())
+        "hook" => hook(app, m.get("state") ?? "", m.get("source"))
+        _ => {
+            if m.cmd() == "review graph query" {
+                match try_connect(app) {
+                    .Some(c) => {
+                        let ran: Result<(), Exit> = try dispatch(mut app, mut c, m)
+                        c.close()
+                        if ran is .Err(e) { fail Exit { code: e.code } }
+                    }
+                    .None => offline_graph_query(mut app, m)?
+                }
+                return
+            }
+            let client = connect(mut app)?
+            let ran: Result<(), Exit> = try dispatch(mut app, mut client, m)
+            client.close()
+            if ran is .Err(e) { fail Exit { code: e.code } }
+        }
+    }
+}
+
+priv fn dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let top: str = m.path.get_cloned(0) ?? ""
+    match top {
+        "status" => status(mut app, mut client)?
+        "providers" => {
+            let a = call(mut app, mut client, .ListAgentProviders, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "config" => {
+            let a = call(mut app, mut client, .ReloadConfig, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "pr" => pr_draft(mut app, mut client, m)?
+        "run" => run_cmd(mut app, mut client, m)?
+        "task" => task_cmd(mut app, mut client, m)?
+        "context" => context_cmd(mut app, mut client)?
+        "report" => {
+            if m.path.len() > 1 {
+                report_show(mut app, mut client, m.get("task") ?? "", m.u64_of("attempt"))?
+                return
+            }
+            let help = ["forgectl", "report", "--help"]
+            let outcome: proto.ReportOutcome = if m.flag("done") { .Done } else if m.flag("failed") { .Failed } else if m.flag("blocked") { .Blocked } else {
+                fail app.usage("report needs --done, --failed, or --blocked", help)
+            }
+            let .Some(summary) = m.get("summary") else { fail app.usage("report needs --summary", help) }
+            report_submit(mut app, mut client, outcome, summary, m.get("verification"), m.get("result_file"))?
+        }
+        "ask" => ask(mut app, mut client, m.get("text") ?? "", m.flag("wait"), m.get("local.timeout"))?
+        "inbox" => inbox(mut app, mut client, m)?
+        "send" => send(mut app, mut client, m)?
+        "state" => state_cmd(mut app, mut client, m)?
+        "session" => session_dispatch(mut app, mut client, m)?
+        "project" | "workspace" | "action" => places_dispatch(mut app, mut client, m)?
+        "spec" => spec_dispatch(mut app, mut client, m)?
+        "review" => review_dispatch(mut app, mut client, m)?
+        _ => ()
+    }
+}
+
+priv fn status(mut app: App, mut client: Client) needs { std.sys.Host } fails { Exit } {
+    let a = call(mut app, mut client, .OrchestrationStatus, false)?
+    let (kind, limits) = event_kind(a.body)
+    if kind != "OrchestrationStatus" {
+        fail app.fail(1, "internal", "status was not understood", jobj([jf("got", jstr(a.body.compact()))]), [])
+    }
+    app.print_ok(jobj([
+        jf("protocol_version", ju64(client.protocol_version))
+        jf("daemon_version", jstr(client.daemon_version))
+        jf("caller", caller_json())
+        jf("limits", limits)
+    ]))
+}
+
+// ---- Runs
+
+priv fn run_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let sub: str = m.path.get_cloned(1) ?? ""
+    match sub {
+        "start" => {
+            let help = ["forgectl", "run", "start", "--help"]
+            let objective = match read_text(m.get("objective"), m.get("objective_file")) {
+                .Ok(text) => text.clone()
+                .Err(message) => fail app.usage(message, help)
+            }
+            let project_id = resolve_project(mut app, mut client, m.get("project"))?
+            let controller = match parse_controller(m.get("controller"), env_session().is_some()) {
+                .Ok(c) => c.clone()
+                .Err(message) => fail app.usage(message, help)
+            }
+            let .Some(integration) = parse_integration(m.get("integration") ?? "new") else { fail Exit { code: 2 } }
+            let a = call(mut app, mut client, .CreateRun {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                project_id
+                objective
+                controller
+                integration
+                base: m.get("base")
+                parent_attempt_id: .None
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "list" => {
+            let project_id: Option<proto.Id> = match m.get("project") {
+                .Some(raw) => .Some(resolve_project(mut app, mut client, .Some(raw))?)
+                .None => .None
+            }
+            let a = call(mut app, mut client, .ListRuns { project_id, active_only: m.flag("active") }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "show" => {
+            let run_id = resolve_run(mut app, mut client, m.get("run"))?
+            let a = call(mut app, mut client, .GetRun { run_id }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "brief" => {
+            let help = ["forgectl", "run", "brief", "--help"]
+            let run_id = resolve_run(mut app, mut client, m.get("run"))?
+            let brief = match read_text(m.get("set"), m.get("set_file")) {
+                .Ok(text) => text.clone()
+                .Err(message) => fail app.usage(message, help)
+            }
+            let .Some(expected_version) = m.u64_of("if_version") else { fail app.usage("run brief needs --if-version", help) }
+            let a = call(mut app, mut client, .UpdateRunBrief {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                run_id
+                brief
+                expected_version
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "wait" => run_wait(mut app, mut client, m.get("run"), m.get("for") ?? "", m.all("task"), m.get("local.timeout"))?
+        "close" => run_close(mut app, mut client, m)?
+        "resume" => {
+            let run_id = resolve_run(mut app, mut client, m.get("run"))?
+            let profile_id = match optional_profile(m.get("profile")) {
+                .Ok(p) => p
+                .Err(message) => fail app.usage(message, ["forgectl", "run", "resume", "--help"])
+            }
+            let a = call(mut app, mut client, .ResumeRun {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                run_id
+                provider_id: m.get("provider") ?? ""
+                profile_id
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        _ => ()
+    }
+}
+
+priv fn run_close(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let run_id = resolve_run(mut app, mut client, m.get("run"))?
+    let pr = m.flag("pr")
+    let integration: Option<proto.Id> = .None
+    if pr {
+        let view = call(mut app, mut client, .GetRun { run_id }, false)?
+        let (kind, body) = event_kind(view.body)
+        if kind == "RunView" { integration = j_id(body.at("run").at("integration_workspace_id")) }
+    }
+    let pull_request: Option<proto.CloseRunPullRequest> = .None
+    if pr {
+        let title = m.get("title") ?? "Forge run"
+        let body: str = match m.get("body") {
+            .Some(text) => {
+                if text.len() > MAX_CLOSE_BODY {
+                    fail app.usage("the body exceeds $MAX_CLOSE_BODY bytes", ["forgectl", "run", "close", "--help"])
+                }
+                text.clone()
+            }
+            .None => match m.get("body_file") {
+                .Some(path) => match read_capped_text(path, MAX_CLOSE_BODY) {
+                    .Some(text) => text.clone()
+                    .None => fail Exit { code: 2 }
+                }
+                .None => ""
+            }
+        }
+        pull_request = .Some(proto.CloseRunPullRequest { title, body, draft: m.flag("draft"), base: m.get("base") })
+    }
+    client.drain()
+    let a = call(mut app, mut client, .CloseRun {
+        request_id: app.request_id.clone()
+        caller_session_id: env_session()
+        run_id
+        cancel: m.flag("cancel")
+        cleanup: m.flag("cleanup")
+        pull_request
+    }, true)?
+    let value = flatten(a.body)
+    if pr {
+        let show = next1(["forgectl", "run", "show", run_id.text()])
+        let woke = await_event(mut app, mut client, after_ns(app.wait_ns), { e =>
+            let (kind, body) = event_kind(e)
+            kind == "PullRequestOpened" && (integration.is_none() || j_id(body.at("workspace_id")) == integration)
+        })?
+        match woke {
+            .Some(e) => {
+                let (_, body) = event_kind(e)
+                match body.at("url") {
+                    .Str(url) => value.set("pull_request", jobj([jf("url", jstr(url))]))
+                    _ => {
+                        let residual: J = if value.has("residual") { value.at("residual") } else { .Arr([]) }
+                        fail app.fail(1, "git_error", body.str_at("error") ?? "pull request did not open", jobj([jf("residual", residual)]), show)
+                    }
+                }
+            }
+            .None => fail app.fail(124, "timeout", "the run closed; the pull request outcome is unknown", jobj([jf("uncertain", .Bool(true))]), show)
+        }
+    }
+    app.print_ok(value)
+}
+
+priv fn run_wait(mut app: App, mut client: Client, run: Option<str>, kinds_raw: str, tasks: Vec<str>, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+    let help = ["forgectl", "run", "wait", "--help"]
+    let parsed: Result<Vec<proto.WaitKind>, proto.WaitParseError> = proto.parse_wait_kinds(kinds_raw)
+    let kinds = match parsed {
+        .Ok(k) => k.clone()
+        .Err(_) => fail app.usage("wait --for needs attention, reported, question, or settled", help)
+    }
+    let run_id = resolve_run(mut app, mut client, run)?
+    let task_ids = resolve_tasks(mut app, mut client, run_id, tasks)?
+    let deadline = after_ns(wait_budget(mut app, timeout, help)?)
+    loop {
+        client.drain()
+        let a = call(mut app, mut client, .GetRun { run_id }, false)?
+        let view = flatten(a.body)
+        let sessions: Vec<str> = []
+        for attempt in view.list("attempts") {
+            if attempt.str_at("session_id") is .Some(s) { sessions.push(s.clone()) }
+        }
+        let triggered = wake_items(view, kinds, task_ids)
+        if !triggered.is_empty() {
+            app.print_ok(jobj([jf("run_id", jid(run_id)), jf("triggered", .Arr(triggered))]))
+            return
+        }
+        if now_ns() >= deadline {
+            fail app.fail(124, "timeout", "wait timed out", jobj([jf("run_id", jid(run_id))]), next1(["forgectl", "run", "show", run_id.text()]))
+        }
+        let recheck = after_ns(ATTENTION_RECHECK_NS)
+        let until = if recheck < deadline { recheck } else { deadline }
+        let _ = await_event(mut app, mut client, until, { e =>
+            let (kind, body) = event_kind(e)
+            match kind {
+                "RunUpdated" => id_eq(body.at("id"), run_id)
+                "TaskUpdated" => id_eq(body.at("run_id"), run_id)
+                "RunRemoved" => id_eq(body.at("run_id"), run_id)
+                "MailboxChanged" => id_eq(body.at("run_id"), run_id)
+                "AttemptUpdated" => true
+                "SessionUpdated" => sessions.contains(body.str_at("id") ?? "")
+                _ => false
+            }
+        })?
+    }
+}
+
+pub fn wake_items(view: J, kinds: Vec<proto.WaitKind>, tasks: Vec<proto.Id>) -> Vec<J> {
+    let out: Vec<J> = []
+    for item in view.list("attention") {
+        let kind = item.str_at("kind") ?? ""
+        let task_id = item.str_at("task_id") ?? ""
+        if !tasks.is_empty() {
+            let named = false
+            for id in tasks { if id.text() == task_id { named = true } }
+            if !named { continue }
+        }
+        let hit = false
+        for wanted in kinds {
+            match wanted {
+                .Attention => hit = true
+                .Reported => if kind == "reported" { hit = true }
+                .Question => if kind == "question" { hit = true }
+                _ => ()
+            }
+        }
+        if hit { out.push(item.clone()) }
+    }
+    if kinds.contains(proto.WaitKind.Settled) {
+        let status = view.at("run").str_at("status") ?? ""
+        if status == "completed" || status == "cancelled" {
+            out.push(jobj([jf("kind", jstr("settled")), jf("status", jstr(status))]))
+        }
+    }
+    out
+}
+
+// ---- Tasks
+
+priv fn task_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let sub: str = m.path.get_cloned(1) ?? ""
+    match sub {
+        "add" => {
+            let run_id = resolve_run(mut app, mut client, m.get("run"))?
+            let spec: str = match read_text(m.get("spec"), m.get("spec_file")) {
+                .Ok(text) => text.clone()
+                .Err(_) => ""
+            }
+            let after = resolve_tasks(mut app, mut client, run_id, m.all("after"))?
+            let a = call(mut app, mut client, .CreateTask {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                run_id
+                title: m.get("title") ?? ""
+                spec
+                acceptance: m.get("acceptance") ?? ""
+                after
+                mode: if m.flag("read_only") { .ReadOnly } else { .Write }
+                allow_subruns: m.flag("allow_subruns")
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "list" => {
+            let run_id = resolve_run(mut app, mut client, m.get("run"))?
+            let a = call(mut app, mut client, .GetRun { run_id }, false)?
+            let value = flatten(a.body)
+            if m.flag("ready") && value.at("tasks") is .Arr(tasks) {
+                let kept: Vec<J> = []
+                for t in tasks { if t.str_at("status") == .Some("ready") { kept.push(t.clone()) } }
+                value.set("tasks", .Arr(kept))
+            }
+            app.print_ok(value)
+        }
+        "show" => {
+            let (run_id, task_id) = find_task(mut app, mut client, m.get("task") ?? "")?
+            let a = call(mut app, mut client, .GetRun { run_id }, false)?
+            app.print_ok(task_slice(flatten(a.body), task_id))
+        }
+        "start" => {
+            let (_, task_id) = find_task(mut app, mut client, m.get("task") ?? "")?
+            let profile_id = match optional_profile(m.get("profile")) {
+                .Ok(p) => p
+                .Err(message) => fail app.usage(message, ["forgectl", "task", "start", "--help"])
+            }
+            let .Some(placement) = parse_placement(m.get("placement")) else { fail Exit { code: 2 } }
+            let a = call(mut app, mut client, .StartAttempt {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                task_id
+                provider_id: m.get("provider") ?? ""
+                profile_id
+                placement
+                branch: m.get("branch")
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "review" => {
+            let (_, task_id) = find_task(mut app, mut client, m.get("task") ?? "")?
+            let a = call(mut app, mut client, .ReviewTask { task_id, patch: m.flag("patch") }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "accept" => decide(mut app, mut client, m.get("task") ?? "", .Accept { note: m.get("note") }, .None, .None)?
+        "reject" => decide(mut app, mut client, m.get("task") ?? "", .Reject { feedback: m.get("feedback") ?? "", retry: m.flag("retry") }, m.get("provider"), m.get("profile"))?
+        "cancel" => decide(mut app, mut client, m.get("task") ?? "", .Cancel { kill: m.flag("kill") }, .None, .None)?
+        "integrate" => {
+            let (_, task_id) = find_task(mut app, mut client, m.get("task") ?? "")?
+            let how: proto.IntegrateHow = if m.flag("continue") { .Continue } else if m.flag("abort") { .Abort } else { .Merge { squash: m.flag("squash") } }
+            let a = call(mut app, mut client, .IntegrateTask {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                task_id
+                how
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "cleanup" => {
+            let (_, task_id) = find_task(mut app, mut client, m.get("task") ?? "")?
+            let a = call(mut app, mut client, .CleanupTask {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                task_id
+                keep_worktree: m.flag("keep_worktree")
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        _ => ()
+    }
+}
+
+priv fn decide(mut app: App, mut client: Client, task: str, decision: proto.TaskDecision, provider: Option<str>, profile: Option<str>) needs { std.sys.Host } fails { Exit } {
+    let (run_id, task_id) = find_task(mut app, mut client, task)?
+    let view = call(mut app, mut client, .GetRun { run_id }, false)?
+    let revision: u64 = 1
+    for t in flatten(view.body).list("tasks") {
+        if t.str_at("id") == .Some(task_id.text()) {
+            revision = t.at("revision").as_u64() ?? 1
+            break
+        }
+    }
+    let retry_profile_id = match optional_profile(profile) {
+        .Ok(p) => p
+        .Err(message) => fail app.usage(message, ["forgectl", "task", "accept", "--help"])
+    }
+    let a = call(mut app, mut client, .DecideTask {
+        request_id: app.request_id.clone()
+        caller_session_id: env_session()
+        task_id
+        expected_revision: revision
+        decision: decision.clone()
+        retry_provider_id: provider.clone()
+        retry_profile_id
+    }, true)?
+    app.print_ok(flatten(a.body))
+}
+
+pub fn latest_attempt(view: J, task_id: proto.Id, n: Option<u64>) -> J {
+    let best: J = .Null
+    let best_n: u64 = 0
+    let found = false
+    for attempt in view.list("attempts") {
+        if attempt.str_at("task_id") != .Some(task_id.text()) { continue }
+        let this_n = attempt.at("n").as_u64() ?? 0
+        if n is .Some(want) && attempt.at("n").as_u64() != .Some(want) { continue }
+        if !found || this_n >= best_n {
+            best = attempt.clone()
+            best_n = this_n
+            found = true
+        }
+    }
+    best
+}
+
+pub fn task_slice(view: J, task_id: proto.Id) -> J {
+    let task: J = .Null
+    for t in view.list("tasks") {
+        if t.str_at("id") == .Some(task_id.text()) {
+            task = t.clone()
+            break
+        }
+    }
+    let attempt = latest_attempt(view, task_id, .None)
+    jobj([jf("task", task.clone()), jf("attempt", attempt.clone()), jf("status", task.at("status")), jf("report", attempt.at("report"))])
+}
+
+// ---- A worker's side
+
+priv fn context_cmd(mut app: App, mut client: Client) needs { std.sys.Host } fails { Exit } {
+    let run_id = resolve_run(mut app, mut client, env_run().map({ move id => id.text() }))?
+    let view_answer = call(mut app, mut client, .GetRun { run_id }, false)?
+    let view = flatten(view_answer.body)
+    let board_answer = call(mut app, mut client, .ListRunState { run_id, prefix: .None }, false)?
+    let task_id = env_task()
+    let task: J = .Null
+    for t in view.list("tasks") {
+        let matches = match task_id {
+            .Some(id) => t.str_at("id") == .Some(id.text())
+            .None => true
+        }
+        if matches {
+            task = t.clone()
+            break
+        }
+    }
+    let .Some(proto.Response.RunView(parsed)) = answer_response(view_answer) else {
+        fail app.fail(1, "internal", "the run view was not understood", jobj([]), next1(["forgectl", "context"]))
+    }
+    let entries: Vec<proto.BoardEntry> = match answer_response(board_answer) {
+        .Some(.RunStateList(list)) => list.clone()
+        _ => []
+    }
+    let after: Vec<proto.Id> = []
+    let spec: str = ""
+    let acceptance: str = ""
+    for candidate in parsed.tasks {
+        let wanted = match task_id {
+            .Some(id) => candidate.id == id
+            .None => true
+        }
+        if wanted {
+            after = candidate.after.clone()
+            spec = candidate.spec.clone()
+            acceptance = candidate.acceptance.clone()
+            break
+        }
+    }
+    let summaries = proto.accepted_dependency_summaries(after, parsed.tasks, parsed.attempts)
+    let board: Vec<(str, Option<str>)> = []
+    for entry in entries { board.push((entry.key.clone(), .Some(entry.value_json.clone()))) }
+    let unread: u64 = 0
+    if env_session() is .Some(session) {
+        let inbox = call(mut app, mut client, .ReadInbox { session_id: .Some(session), run_id: .Some(run_id), unread_only: true, limit: proto.INBOX_PAGE.to_u32(), ack: [] }, false)?
+        unread = flatten(inbox.body).list("messages").len()
+    }
+    let digest = proto.compose_context_digest(proto.ContextDigestInput {
+        objective: parsed.run.objective.clone()
+        brief: parsed.run.brief.clone()
+        brief_version: parsed.run.brief_version
+        spec
+        acceptance
+        dependencies: summaries
+        board
+        unread
+    })
+    app.print_ok(jobj([jf("digest", jstr(digest)), jf("run", view.at("run")), jf("task", task)]))
+}
+
+priv fn report_submit(mut app: App, mut client: Client, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, result_file: Option<str>) needs { std.sys.Host } fails { Exit } {
+    let .Some(attempt_id) = env_attempt() else { fail app.usage("FORGE_ATTEMPT_ID is not set", ["forgectl", "report", "--help"]) }
+    let absolute: Option<str> = match result_file {
+        .Some(path) => .Some(absolute_path(path))
+        .None => .None
+    }
+    let a = call(mut app, mut client, .ReportAttempt {
+        request_id: app.request_id.clone()
+        caller_session_id: env_session()
+        attempt_id
+        outcome
+        summary: summary.clone()
+        verification: verification.clone()
+        result_file: absolute
+    }, true)?
+    app.print_ok(flatten(a.body))
+}
+
+priv fn pr_draft(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let help = ["forgectl", "pr", "draft", "--help"]
+    let .Some(session_id) = env_session() else { fail app.usage("FORGE_SESSION_ID is not set", help) }
+    let cap = proto.MAX_DRAFT_FIELD_BYTES
+    let body: str = match m.get("body") {
+        .Some(text) => {
+            if text.len() > cap { fail app.usage("the body exceeds $cap bytes", help) }
+            text.clone()
+        }
+        .None => match m.get("body_file") {
+            .Some(path) => match read_capped_text(path, cap) {
+                .Some(text) => text.clone()
+                .None => fail Exit { code: 2 }
+            }
+            .None => match read_capped_stdin(cap) {
+                .Ok(text) => text.clone()
+                .Err(message) => fail app.usage(message, help)
+            }
+        }
+    }
+    let commit = (m.get("commit") ?? "").trim()
+    let commit_message: str = match m.get("commit_body") {
+        .Some(extra) => {
+            let trimmed = extra.trim()
+            if trimmed.is_empty() { commit.clone() } else { "$commit\n\n$trimmed" }
+        }
+        .None => commit.clone()
+    }
+    let a = call(mut app, mut client, .SubmitPullRequestDraft {
+        session_id
+        draft: proto.PullRequestDraft {
+            title: (m.get("title") ?? "").trim()
+            body: body.trim()
+            branch: (m.get("branch") ?? "").trim()
+            commit_message
+        }
+    }, true)?
+    app.print_ok(flatten(a.body))
+}
+
+priv fn report_show(mut app: App, mut client: Client, task: str, attempt_n: Option<u64>) needs { std.sys.Host } fails { Exit } {
+    let (run_id, task_id) = find_task(mut app, mut client, task)?
+    let a = call(mut app, mut client, .GetRun { run_id }, false)?
+    let view = flatten(a.body)
+    app.print_ok(jobj([jf("task_id", jid(task_id)), jf("attempt", latest_attempt(view, task_id, attempt_n))]))
+}
+
+priv fn ask(mut app: App, mut client: Client, text: str, wait: bool, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+    let run_id = resolve_run(mut app, mut client, .None)?
+    let help = ["forgectl", "ask", "--help"]
+    let deadline = after_ns(wait_budget(mut app, timeout, help)?)
+    if wait {
+        if env_session() is .Some(session) {
+            let _ = call(mut app, mut client, .WatchInbox { session_id: .Some(session), run_id: .Some(run_id) }, false)?
+        }
+    }
+    let posted = call(mut app, mut client, .PostMessage {
+        request_id: app.request_id.clone()
+        caller_session_id: env_session()
+        run_id
+        address: "controller"
+        kind: .Question
+        body: text.clone()
+        in_reply_to: .None
+    }, true)?
+    if !wait {
+        app.print_ok(flatten(posted.body))
+        return
+    }
+    let id: Option<str> = .None
+    if flatten(posted.body).list("ids").get_view(0) is .Some(first) {
+        if j_id(first) is .Some(parsed) { id = .Some(parsed.text()) }
+    }
+    loop {
+        client.drain()
+        let inbox = call(mut app, mut client, .ReadInbox { session_id: env_session(), run_id: .Some(run_id), unread_only: false, limit: 50, ack: [] }, false)?
+        for message in flatten(inbox.body).list("messages") {
+            if message.str_at("kind") == .Some("answer") && message.str_at("in_reply_to") == id {
+                app.print_ok(message.clone())
+                return
+            }
+        }
+        let woke = await_event(mut app, mut client, deadline, { e =>
+            let (kind, body) = event_kind(e)
+            kind == "MailboxChanged" && id_eq(body.at("run_id"), run_id)
+        })?
+        if woke.is_none() {
+            fail app.fail(124, "timeout", "wait timed out", jobj([]), next1(["forgectl", "inbox"]))
+        }
+    }
+}
+
+priv fn inbox(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let run_id: Option<proto.Id> = match m.get("run") {
+        .Some(raw) => .Some(resolve_run(mut app, mut client, .Some(raw))?)
+        .None => .None
+    }
+    let session = env_session()
+    let wait = m.flag("wait")
+    let ack_all = m.flag("ack_all")
+    let deadline = after_ns(wait_budget(mut app, m.get("local.timeout"), ["forgectl", "inbox", "--help"])?)
+    if wait {
+        let _ = call(mut app, mut client, .WatchInbox { session_id: session, run_id }, false)?
+    }
+    let ack_ids: Vec<proto.Id> = []
+    for raw in m.all("ack") {
+        if proto.Id.parse_strict(raw) is .Some(id) { ack_ids.push(id) }
+    }
+    if !wait {
+        let a = call(mut app, mut client, .ReadInbox { session_id: session, run_id, unread_only: false, limit: 50, ack: ack_ids }, false)?
+        let value = flatten(a.body)
+        ack_shown(mut app, mut client, value, ack_all, session, run_id, false)?
+        app.print_ok(value)
+        return
+    }
+    let pending = ack_ids.clone()
+    loop {
+        client.drain()
+        let a = call(mut app, mut client, .ReadInbox { session_id: session, run_id, unread_only: true, limit: 50, ack: std.mem.take(mut pending) }, false)?
+        let value = flatten(a.body)
+        if !value.list("messages").is_empty() {
+            ack_shown(mut app, mut client, value, ack_all, session, run_id, true)?
+            app.print_ok(value)
+            return
+        }
+        let woke = await_event(mut app, mut client, deadline, { e =>
+            let (kind, body) = event_kind(e)
+            if kind != "MailboxChanged" { return false }
+            let s = j_id(body.at("session_id"))
+            let r = j_id(body.at("run_id"))
+            (session.is_none() || s == session || s.is_none()) && (run_id.is_none() || r == run_id)
+        })?
+        if woke.is_none() {
+            fail app.fail(124, "timeout", "wait timed out", jobj([]), next1(["forgectl", "inbox"]))
+        }
+    }
+}
+
+priv fn ack_shown(mut app: App, mut client: Client, value: J, ack_all: bool, session: Option<proto.Id>, run_id: Option<proto.Id>, unread_only: bool) needs { std.sys.Host } fails { Exit } {
+    if !ack_all { return }
+    let shown: Vec<proto.Id> = []
+    for message in value.list("messages") {
+        if j_id(message.at("id")) is .Some(id) { shown.push(id) }
+    }
+    if !shown.is_empty() {
+        let _ = call(mut app, mut client, .ReadInbox { session_id: session, run_id, unread_only, limit: 50, ack: shown }, false)?
+    }
+}
+
+priv fn send(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let run_id = resolve_run(mut app, mut client, .None)?
+    let body = match read_text(m.get("text"), m.get("file")) {
+        .Ok(text) => text.clone()
+        .Err(message) => fail app.usage(message, ["forgectl", "send", "--help"])
+    }
+    let kind: proto.ContextKind = match m.get("kind") ?? "message" {
+        "answer" => .Answer
+        "feedback" => .Feedback
+        "question" => .Question
+        _ => .Message
+    }
+    let a = call(mut app, mut client, .PostMessage {
+        request_id: app.request_id.clone()
+        caller_session_id: env_session()
+        run_id
+        address: m.get("to") ?? ""
+        kind
+        body
+        in_reply_to: .None
+    }, true)?
+    app.print_ok(flatten(a.body))
+}
+
+priv fn state_cmd(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let run_id = resolve_run(mut app, mut client, .None)?
+    let sub: str = m.path.get_cloned(1) ?? ""
+    let key = m.get("key") ?? ""
+    match sub {
+        "list" => {
+            let a = call(mut app, mut client, .ListRunState { run_id, prefix: m.get("prefix") }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "get" => {
+            let a = call(mut app, mut client, .GetRunState { run_id, key }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "set" => {
+            let a = call(mut app, mut client, .SetRunState {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                run_id
+                key
+                value_json: m.get("value") ?? ""
+                expected_version: m.u64_of("if_version") ?? 0
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "del" => {
+            let a = call(mut app, mut client, .DeleteRunState {
+                request_id: app.request_id.clone()
+                caller_session_id: env_session()
+                run_id
+                key
+                expected_version: m.u64_of("if_version") ?? 0
+            }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "watch" => {
+            let deadline = after_ns(wait_budget(mut app, m.get("local.timeout"), ["forgectl", "state", "watch", "--help"])?)
+            let from_version = m.u64_of("from_version")
+            let current: Result<Answer, ClientError> = try client.request(.GetRunState { run_id, key: key.clone() }, app.timeout_ns)
+            if current is .Ok(a) {
+                let value = flatten(a.body)
+                let version = value.at("version").as_u64() ?? 0
+                let newer = match from_version {
+                    .Some(from) => version > from
+                    .None => true
+                }
+                if newer {
+                    app.print_ok(value)
+                    return
+                }
+            }
+            let woke = await_event(mut app, mut client, deadline, { e =>
+                let (kind, body) = event_kind(e)
+                kind == "RunStateChanged" && id_eq(body.at("run_id"), run_id) && body.str_at("key") == .Some(key.clone())
+            })?
+            if woke.is_none() {
+                fail app.fail(124, "timeout", "wait timed out", jobj([]), next1(["forgectl", "state", "get", key]))
+            }
+            let a = call(mut app, mut client, .GetRunState { run_id, key }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        _ => ()
+    }
+}
+
+/// A provider hook. Always exits 0, and gives up after a second however far the report got.
+priv fn hook(app: App, state: str, source: Option<str>) needs { std.sys.Host } {
+    let .Some(session) = env_session() else { return }
+    let (activity, question): (proto.ActivityState, bool) = match state {
+        "working" => (.Working, false)
+        "waiting" => (.Waiting, false)
+        "question" => (.Waiting, true)
+        "idle" => (.Idle, false)
+        _ => return
+    }
+    let deadline = after_ns(1_000_000_000)
+    let path = match socket_choice(app) {
+        .Some(p) => p.clone()
+        .None => match resolved_socket() {
+            .Ok(p) => p.clone()
+            .Err(_) => return
+        }
+    }
+    let got: Result<Client, ClientError> = try Client.connect_by(path, hello(), deadline)
+    match move got {
+        .Ok(c) => {
+            let now = now_ns()
+            if now < deadline {
+                let _ = try c.request(.ReportAgentActivity { session_id: session, state: activity, source: source.clone() ?? "hook", question }, deadline - now)
+            }
+            c.close()
+        }
+        .Err(_) => ()
+    }
+}
+
+// ---- Resolution
+
+pub fn resolve_project(mut app: App, mut client: Client, raw: Option<str>) -> proto.Id needs { std.sys.Host } fails { Exit } {
+    let store = load_store(mut app, mut client)?
+    if raw is .Some(text) {
+        return place_project(mut app, store, text)?
+    }
+    let projects = store.list("projects")
+    if projects.len() == 1 { return j_id(projects[0].at("id")) ?? proto.Id.none() }
+    let help = ["forgectl", "run", "start", "--help"]
+    if projects.is_empty() { fail app.usage("no project; pass --project", help) }
+    fail app.usage("more than one project; pass --project", help)
+}
+
+priv fn run_ids(mut app: App, mut client: Client) -> Vec<proto.Id> needs { std.sys.Host } fails { Exit } {
+    let a = call(mut app, mut client, .ListRuns { project_id: .None, active_only: false }, false)?
+    let ids: Vec<proto.Id> = []
+    let (kind, views) = event_kind(a.body)
+    if kind == "Runs" {
+        for view in views.items() {
+            if j_id(view.at("run").at("id")) is .Some(id) { ids.push(id) }
+        }
+    }
+    ids
+}
+
+pub fn resolve_run(mut app: App, mut client: Client, raw: Option<str>) -> proto.Id needs { std.sys.Host } fails { Exit } {
+    let wanted: Option<str> = match raw {
+        .Some(text) => .Some(text.clone())
+        .None => env_run().map({ move id => id.text() })
+    }
+    let ids = run_ids(mut app, mut client)?
+    let texts: Vec<str> = []
+    for id in ids { texts.push(id.text()) }
+    match wanted {
+        .Some(text) => match proto.resolve_prefix(texts, text) {
+            .Ok(at) => ids[at]
+            .Err(_) => fail app.fail(4, "not_found", "run not found", jobj([]), next1(["forgectl", "run", "list"]))
+        }
+        .None => {
+            if ids.len() == 1 { return ids[0] }
+            fail app.usage("no run; pass the run id or set FORGE_RUN_ID", ["forgectl", "run", "list"])
+        }
+    }
+}
+
+pub fn find_task(mut app: App, mut client: Client, raw: str) -> (proto.Id, proto.Id) needs { std.sys.Host } fails { Exit } {
+    let a = call(mut app, mut client, .ListRuns { project_id: .None, active_only: false }, false)?
+    let (kind, views) = event_kind(a.body)
+    if kind != "Runs" { fail app.fail(1, "internal", "run list", jobj([]), []) }
+    let runs: Vec<proto.Id> = []
+    let tasks: Vec<proto.Id> = []
+    for view in views.items() {
+        let run = j_id(view.at("run").at("id")) ?? proto.Id.none()
+        for t in view.list("tasks") {
+            runs.push(run)
+            tasks.push(j_id(t.at("id")) ?? proto.Id.none())
+        }
+    }
+    let texts: Vec<str> = []
+    for id in tasks { texts.push(id.text()) }
+    match proto.resolve_prefix(texts, raw) {
+        .Ok(at) => (runs[at], tasks[at])
+        .Err(_) => fail app.fail(4, "not_found", "task not found", jobj([]), next1(["forgectl", "task", "list"]))
+    }
+}
+
+pub fn resolve_tasks(mut app: App, mut client: Client, run_id: proto.Id, raws: Vec<str>) -> Vec<proto.Id> needs { std.sys.Host } fails { Exit } {
+    if raws.is_empty() { return [] }
+    let a = call(mut app, mut client, .GetRun { run_id }, false)?
+    let ids: Vec<proto.Id> = []
+    let (kind, view) = event_kind(a.body)
+    if kind == "RunView" {
+        for t in view.list("tasks") { ids.push(j_id(t.at("id")) ?? proto.Id.none()) }
+    }
+    let texts: Vec<str> = []
+    for id in ids { texts.push(id.text()) }
+    let out: Vec<proto.Id> = []
+    for raw in raws {
+        match proto.resolve_prefix(texts, raw) {
+            .Ok(at) => out.push(ids[at])
+            .Err(e) => {
+                let code: u8 = if e == proto.PrefixError.Ambiguous { 5 } else { 4 }
+                fail app.fail(code, "not_found", "task $raw in run ${run_id.text()}: ${prefix_text(e)}", jobj([]), next1(["forgectl", "task", "list", "--run", run_id.text()]))
+            }
+        }
+    }
+    out
+}
+
+/// `PrefixError`'s `Display`.
+pub fn prefix_text(e: proto.PrefixError) -> str { e.message() }
+
+priv fn parse_controller(raw: Option<str>, have_session: bool) -> Result<proto.ControllerSpec, str> {
+    let text: str = raw ?? (if have_session { "self" } else { "none" })
+    if text == "none" { return .Ok(.None) }
+    if text == "self" { return .Ok(.SelfSession) }
+    let rest: str = if text.starts_with("agent:") { text[6..].clone() } else { text.clone() }
+    let provider: str = rest.clone()
+    let profile: Option<str> = .None
+    if index_of(rest, ":") is .Some(at) {
+        provider = rest[0..at].clone()
+        profile = .Some(rest[at + 1..].clone())
+    }
+    match optional_profile(profile) {
+        .Ok(p) => .Ok(.Agent { provider_id: provider, profile_id: p })
+        .Err(message) => .Err(message)
+    }
+}
+
+priv fn parse_integration(raw: str) -> Option<proto.IntegrationPlacement> {
+    match raw {
+        "new" => .Some(.New)
+        "current" => .Some(.Current)
+        _ => match proto.Id.parse_strict(raw) {
+            .Some(id) => .Some(.Workspace(id))
+            .None => .None
+        }
+    }
+}
+
+priv fn parse_placement(raw: Option<str>) -> Option<proto.AttemptPlacement> {
+    match raw ?? "worktree" {
+        "worktree" => .Some(.Worktree)
+        "integration" => .Some(.Integration)
+        "same" => .Some(.Same)
+        other => match proto.Id.parse_strict(other) {
+            .Some(id) => .Some(.Workspace(id))
+            .None => .None
+        }
+    }
+}

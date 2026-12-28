@@ -1,0 +1,64 @@
+namespace forgectl
+
+/// The command contract `forgectl schema` prints. Agents read this, not the manual.
+pub fn schema_value() -> J {
+    jobj([
+        jf("commands", jargv(["status", "guide", "schema", "providers", "config reload", "run start", "run list", "run show", "run brief", "run wait", "run close", "run resume", "task add", "task list", "task show", "task start", "task review", "task accept", "task reject", "task cancel", "task integrate", "task cleanup", "context", "report", "report show", "ask", "inbox", "send", "state list", "state get", "state set", "state del", "state watch", "project list", "workspace list", "workspace remove", "action list", "action run", "session list", "session show", "session read", "session changes", "session watch", "session spawn", "session shell", "session rename", "session send", "session exec", "session wait", "session subscribe", "session subscriptions", "session unsubscribe", "session signal", "session kill", "session restart", "session close", "session external list", "session external read", "session adopt", "spec run", "spec draft", "spec brief", "spec save", "spec report", "spec round", "spec gate", "spec status", "spec show", "mcp", "pr draft", "review start", "review show", "review status", "review cancel", "review rules check", "review bench", "hook"]))
+        jf("exit_codes", .Arr([
+            jobj([
+                jf("code", ju64(0))
+                jf("meaning", jstr("ok or wait condition met"))
+            ])
+            jobj([
+                jf("code", ju64(1))
+                jf("meaning", jstr("other daemon refusal"))
+            ])
+            jobj([
+                jf("code", ju64(2))
+                jf("meaning", jstr("usage"))
+            ])
+            jobj([
+                jf("code", ju64(3))
+                jf("meaning", jstr("unreachable, protocol mismatch, or sandbox_denied"))
+            ])
+            jobj([
+                jf("code", ju64(4))
+                jf("meaning", jstr("not found"))
+            ])
+            jobj([
+                jf("code", ju64(5))
+                jf("meaning", jstr("conflict, precondition failed, or ambiguous reference"))
+            ])
+            jobj([
+                jf("code", ju64(6))
+                jf("meaning", jstr("policy rail"))
+            ])
+            jobj([
+                jf("code", ju64(124))
+                jf("meaning", jstr("wait timed out"))
+            ])
+        ]))
+        jf("identity_env", jargv(["FORGE_SESSION_ID", "FORGE_RUN_ID", "FORGE_TASK_ID", "FORGE_ATTEMPT_ID"]))
+        jf("json", jobj([
+            jf("env", jstr("FORGECTL_JSON=1"))
+            jf("error", jobj([
+                jf("error", jobj([
+                    jf("code", jstr(""))
+                    jf("details", jobj([]))
+                    jf("message", jstr(""))
+                    jf("next", .Arr([
+                        jargv(["forgectl"])
+                    ]))
+                ]))
+                jf("ok", .Bool(false))
+            ]))
+            jf("flag", jstr("--json"))
+            jf("ok", jobj([
+                jf("ok", .Bool(true))
+                jf("result", jobj([]))
+            ]))
+        ]))
+        jf("program", jstr("forgectl"))
+        jf("rules", jargv(["state set requires --if-version; 0 is create-only", "run wait is level-triggered and returns the triggering items", "only an explicit report settles an attempt", "ledger mutations deduplicate --request-id; session dispatch does not", "session references accept UUID, unique UUID prefix, title or project/title", "session send submits only with hook-confirmed idle; queue rejects replacement", "session wait uses events; idle is not proof of completed work", "session subscribe returns immediately; future idle,waiting,exit notifications arrive in the caller's inbox", "session wait --for takes a comma list; idle|waiting|working are agent-only, exit|change fit every session, message watches your own unread inbox", "inside a Forge session --project defaults to the caller's checkout and spawn --provider to the caller's agent", "a launch prompt plus --context is capped at 64 KiB; session send stays at 8 KiB", "spec takes a Claude artifact link, a Markdown path or the text; a missing path exits 4", "self and parent are session references relative to FORGE_SESSION_ID", "session watch prints one JSON line per change, not one object", "session exec types one line only while the shell owns its terminal's foreground", "a malformed --timeout is a usage error; waits default to 600s unless a global --timeout is given", "a launch refused after creating a worktree names it in details.worktree_created", "review start --wait exits 0 only when the run completes; failed, cancelled or interrupted runs exit 1", "review start --model and --effort override [review] model and effort; unset uses the provider's own default", "mcp serves every agent-facing command as a tool; Forge registers it in writable Claude and OpenCode launches", "[orchestration] cross_profile (off|read|full, default read) bounds what a session may read or steer in another profile; a refusal exits 6 with code policy", "session adopt exits 5 with details.reason live while a process still owns the run, unless --force", "pr draft takes the body from --body, --body-file or stdin"]))
+    ])
+}

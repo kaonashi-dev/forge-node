@@ -1,0 +1,376 @@
+namespace forgectl
+
+pub const VERSION: str = "0.3.0"
+
+const SECOND: u64 = 1_000_000_000
+/// Default budget of every `--wait`/`wait`/`watch` command; a global `--timeout` overrides it.
+pub const DEFAULT_WAIT_NS: u64 = 600 * SECOND
+/// The daemon ends a review by its own `[review] timeout_secs`; this only backstops one that never says so.
+pub const REVIEW_WAIT_NS: u64 = 3600 * SECOND
+/// `waiting` and `stalled` appear when a clock crosses a threshold, and no event announces that.
+pub const ATTENTION_RECHECK_NS: u64 = 5 * SECOND
+pub const MAX_CLOSE_BODY: u64 = 64 * 1024
+
+/// A command's exit status, after whatever it printed.
+pub struct Exit {
+    pub code: u8
+}
+
+pub struct App {
+    pub json: bool
+    pub socket: Option<str> = .None
+    pub timeout_ns: u64 = 30_000_000_000
+    pub wait_ns: u64 = DEFAULT_WAIT_NS
+    pub review_ns: u64 = REVIEW_WAIT_NS
+    pub request_id: Option<str> = .None
+    /// Set while serving MCP: the outcome is kept as JSON instead of printed.
+    pub capturing: bool = false
+    pub captured: J = .Null
+}
+
+pub fn now_ns() -> u64 { std.perf.now_ns() }
+
+pub fn after_ns(ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns }
+}
+
+pub fn out_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$text\n")
+}
+
+pub fn out_text(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+pub fn err_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes("$text\n")
+}
+
+pub fn argv_of(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { out.push(p.clone()) }
+    out
+}
+
+/// One suggested command line, the `next` of an error.
+pub fn next1(parts: [str]) -> Vec<Vec<str>> { [argv_of(parts)] }
+
+pub fn next_json(next: Vec<Vec<str>>) -> J {
+    let out: Vec<J> = []
+    for argv in next { out.push(jstrs(argv)) }
+    .Arr(out)
+}
+
+pub fn App.print_ok(mut app: App, move result: J) needs { std.sys.Stdio } {
+    if app.capturing {
+        app.captured = jobj([jf("ok", .Bool(true)), jf("result", result)])
+        return
+    }
+    if app.json {
+        out_line(jobj([jf("ok", .Bool(true)), jf("result", result)]).compact())
+    } else {
+        out_line(result.pretty())
+    }
+}
+
+/// Print a failure the way the contract says (`{"ok":false,...}` on stdout, or `error:`/`hint:` on
+/// stderr) and return its exit status.
+pub fn App.fail(mut app: App, code: u8, name: str, message: str, move details: J, next: Vec<Vec<str>>) -> Exit needs { std.sys.Stdio } {
+    let shaped = jobj([jf("ok", .Bool(false)), jf("error", jobj([jf("code", jstr(name)), jf("message", jstr(message)), jf("details", details), jf("next", next_json(next))]))])
+    if app.capturing {
+        app.captured = shaped
+        return Exit { code }
+    }
+    if app.json {
+        out_line(shaped.compact())
+    } else {
+        err_line("error: $message")
+        if next.get_view(0) is .Some(argv) { err_line("hint: ${std.text.join(argv, " ")}") }
+    }
+    Exit { code }
+}
+
+pub fn App.usage(mut app: App, message: str, argv: [str]) -> Exit needs { std.sys.Stdio } {
+    app.fail(2, "usage", message, jobj([]), next1(argv))
+}
+
+// ---- Identity
+
+pub fn env_id(name: str) -> Option<proto.Id> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return .None }
+    proto.Id.parse_strict(text)
+}
+
+pub fn env_session() -> Option<proto.Id> needs { std.sys.Env } { env_id("FORGE_SESSION_ID") }
+
+pub fn env_run() -> Option<proto.Id> needs { std.sys.Env } { env_id("FORGE_RUN_ID") }
+
+pub fn env_task() -> Option<proto.Id> needs { std.sys.Env } { env_id("FORGE_TASK_ID") }
+
+pub fn env_attempt() -> Option<proto.Id> needs { std.sys.Env } { env_id("FORGE_ATTEMPT_ID") }
+
+pub fn jid(id: proto.Id) -> J { .Str(id.text()) }
+
+pub fn jopt_id(id: Option<proto.Id>) -> J {
+    match id {
+        .Some(v) => .Str(v.text())
+        .None => .Null
+    }
+}
+
+pub fn caller_json() -> J needs { std.sys.Env } {
+    jobj([jf("session_id", jopt_id(env_session())), jf("run_id", jopt_id(env_run())), jf("task_id", jopt_id(env_task())), jf("attempt_id", jopt_id(env_attempt()))])
+}
+
+// ---- Parsing helpers
+
+/// `30s`, `5m`, `2h`, `250ms` or bare seconds, in nanoseconds.
+pub fn parse_duration(raw: str) -> Result<u64, str> {
+    let text = raw.trim()
+    let split: u64 = 0
+    while split < text.len() && text.byte(split) >= '0' && text.byte(split) <= '9' { split += 1 }
+    let digits: str = text[0..split].clone()
+    let unit: str = text[split..].clone()
+    let .Some(value) = opt_u64(digits) else { return .Err("bad duration $text") }
+    let per: u64 = match unit {
+        "" | "s" => SECOND
+        "m" => 60 * SECOND
+        "h" => 3600 * SECOND
+        "ms" => 1_000_000
+        _ => return .Err("bad duration $text")
+    }
+    if value != 0 && per > std.u64.MAX / value { return .Ok(std.u64.MAX) }
+    .Ok(value * per)
+}
+
+pub fn optional_profile(raw: Option<str>) -> Result<Option<proto.Id>, str> {
+    match raw {
+        .None => .Ok(.None)
+        .Some(text) => match proto.Id.parse_strict(text) {
+            .Some(id) => .Ok(.Some(id))
+            .None => .Err("profile id must be a uuid: $text")
+        }
+    }
+}
+
+/// `serde_json::to_value(response)` with the variant's name taken off; `Ack` reads `{"acked":true}`.
+pub fn flatten(body: J) -> J {
+    match body {
+        .Str(s) => if s == "Ack" { jobj([jf("acked", .Bool(true))]) } else { .Str(s.clone()) }
+        .Obj(fields) => if fields.len() == 1 { fields[0].value.clone() } else { .Obj(fields.clone()) }
+        other => other.clone()
+    }
+}
+
+pub fn code_name(code: str) -> str {
+    match code {
+        "InvalidRequest" => "invalid_request"
+        "NotFound" => "not_found"
+        "Conflict" => "conflict"
+        "PreconditionFailed" => "precondition_failed"
+        "GitError" => "git_error"
+        "SpawnError" => "spawn_error"
+        "IoError" => "io_error"
+        "ProviderNotInstalled" => "provider_not_installed"
+        "ProtocolViolation" => "protocol_violation"
+        "Internal" => "internal"
+        _ => "unknown"
+    }
+}
+
+// ---- Connection
+
+pub fn socket_choice(app: App) -> Option<str> needs { std.sys.Env } {
+    if app.socket is .Some(path) { return .Some(path.clone()) }
+    std.sys.Env.var("FORGE_SOCKET")
+}
+
+pub fn resolved_socket() -> Result<str, str> needs { std.sys.Env } {
+    let q = proto.SocketQuery {
+        forge_socket: std.sys.Env.var("FORGE_SOCKET")
+        tmpdir: non_empty(std.sys.Env.var("TMPDIR"))
+        xdg_runtime_dir: non_empty(std.sys.Env.var("XDG_RUNTIME_DIR"))
+        uid: std.os.current_euid() ?? 0
+    }
+    let resolved: Result<str, proto.SocketPathTooLong> = try proto.resolve_socket(q, std.os.target())
+    match resolved {
+        .Ok(path) => .Ok(path.clone())
+        .Err(e) => .Err("daemon socket path is too long: ${e.path}")
+    }
+}
+
+priv fn non_empty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+}
+
+pub fn hello() -> proto.Hello needs { std.sys.Env } {
+    let h = proto.Hello.new(VERSION.clone(), .Cli)
+    h.caller_session_id = env_session()
+    h
+}
+
+/// A connection, or none without saying why.
+pub fn try_connect(app: App) -> Option<Client> needs { std.sys.Host } {
+    let path = match socket_choice(app) {
+        .Some(p) => p.clone()
+        .None => match resolved_socket() {
+            .Ok(p) => p.clone()
+            .Err(_) => return .None
+        }
+    }
+    let got: Result<Client, ClientError> = try Client.connect(path, hello())
+    match move got {
+        .Ok(c) => .Some(move c)
+        .Err(_) => .None
+    }
+}
+
+pub fn connect(mut app: App) -> Client needs { std.sys.Host } fails { Exit } {
+    let path = match socket_choice(app) {
+        .Some(p) => p.clone()
+        .None => match resolved_socket() {
+            .Ok(p) => p.clone()
+            .Err(message) => fail app.fail(3, "unreachable", message, jobj([]), next1(["forgectl", "status"]))
+        }
+    }
+    let got: Result<Client, ClientError> = try Client.connect(path, hello())
+    match move got {
+        .Ok(c) => move c
+        .Err(e) => {
+            match e {
+                .VersionMismatch { expected, got } => fail app.fail(3, "unreachable", "protocol $expected != $got", jobj([jf("expected", ju64(expected)), jf("got", ju64(got))]), next1(["forgectl", "status"]))
+                .Io(io) => {
+                    let denied = io.kind is .Denied || io.kind is .Other { code: 1 }
+                    fail app.fail(3, if denied { "sandbox_denied" } else { "unreachable" }, e.text(), jobj([]), next1(["forgectl", "status"]))
+                }
+                _ => fail app.fail(3, "unreachable", e.text(), jobj([]), next1(["forgectl", "status"]))
+            }
+        }
+    }
+}
+
+// ---- Requests
+
+pub fn call(mut app: App, mut client: Client, req: proto.Request, mutation: bool) -> Answer needs { std.sys.Host } fails { Exit } {
+    call_with(mut app, mut client, req, mutation, .Null, [])?
+}
+
+/// As `call`, merging `extra` into a failure's details and putting `hint` first in `next`.
+pub fn call_with(mut app: App, mut client: Client, req: proto.Request, mutation: bool, extra: J, hint: Vec<Vec<str>>) -> Answer needs { std.sys.Host } fails { Exit } {
+    let got: Result<Answer, ClientError> = try client.request(req, app.timeout_ns)
+    let e = match move got {
+        .Ok(a) => return a
+        .Err(e) => e
+    }
+    let code: u8 = 3
+    let name: str = "unreachable"
+    let message: str = e.text()
+    let details = jobj([])
+    let next: Vec<Vec<str>> = []
+    match e {
+        .Protocol(r) => {
+            details = protocol_details(r)
+            let reason = details.str_at("reason") ?? ""
+            message = r.message.clone()
+            if reason.starts_with("policy:") {
+                code = 6
+                name = "policy"
+                next = next1(["forgectl", "status"])
+            } else {
+                match r.code {
+                    "NotFound" => {
+                        code = 4
+                        name = "not_found"
+                        next = next1(["forgectl", "run", "list"])
+                    }
+                    "Conflict" => {
+                        code = 5
+                        name = "conflict"
+                        next = if details.has("current_version") { next1(["forgectl", "state", "get"]) } else { next1(["forgectl", "task", "show"]) }
+                    }
+                    "PreconditionFailed" => {
+                        code = 5
+                        name = "precondition_failed"
+                        next = next1(["forgectl", "task", "show"])
+                    }
+                    other => {
+                        code = 1
+                        name = code_name(other)
+                    }
+                }
+            }
+        }
+        .Timeout | .Disconnected => if mutation {
+            message = "the outcome is uncertain; inspect state before retrying"
+            details = jobj([jf("uncertain", .Bool(true))])
+            next = next1(["forgectl", "status"])
+        }
+        _ => ()
+    }
+    if details is .Obj(_) && extra is .Obj(more) {
+        for f in more { details.set(f.key, f.value.clone()) }
+    }
+    let all: Vec<Vec<str>> = hint.clone()
+    for argv in next { all.push(argv.clone()) }
+    fail app.fail(code, name, message, details, all)
+}
+
+pub fn protocol_details(r: Refusal) -> J {
+    if r.details is .Some(text) {
+        let parsed: Result<J, JsonParseError> = try J.parse(std.bytes.of_str(text))
+        if parsed is .Ok(v) { return v.clone() }
+    }
+    jobj([jf("text", jstr(r.details ?? ""))])
+}
+
+/// A client failure outside `call`, such as loading the store.
+pub fn client_failure(mut app: App, e: ClientError, mutation: bool) -> Exit needs { std.sys.Stdio } {
+    if mutation && (e is .Timeout | .Disconnected) {
+        return app.fail(3, "unreachable", e.text(), jobj([jf("uncertain", .Bool(true))]), [])
+    }
+    app.fail(3, "unreachable", e.text(), jobj([]), [])
+}
+
+/// Blocks until `relevant` accepts an event or `until` passes; `None` at the deadline. Only a
+/// disconnect is an error: the stream then ends and would otherwise spin.
+pub fn await_event(mut app: App, mut client: Client, until: u64, relevant: J -> bool) -> Option<J> needs { std.sys.Host } fails { Exit } {
+    loop {
+        match client.next_event(until) {
+            .Event(e) => if relevant(e) { return .Some(e.clone()) }
+            .Deadline => return .None
+            .Closed => fail app.fail(3, "unreachable", "daemon disconnected", jobj([]), next1(["forgectl", "status"]))
+        }
+    }
+}
+
+/// A malformed `--timeout` is a usage error, never a silent fallback to the default.
+pub fn wait_budget(mut app: App, raw: Option<str>, help: [str]) -> u64 needs { std.sys.Stdio } fails { Exit } {
+    match raw {
+        .None => app.wait_ns
+        .Some(text) => match parse_duration(text) {
+            .Ok(ns) => ns
+            .Err(message) => fail app.usage(message, help)
+        }
+    }
+}
+
+/// The variant name of an event and its payload.
+pub fn event_kind(e: J) -> (str, J) {
+    match e {
+        .Str(s) => (s.clone(), .Null)
+        .Obj(fields) => if fields.len() == 1 { (fields[0].key.clone(), fields[0].value.clone()) } else { ("", .Null) }
+        _ => ("", .Null)
+    }
+}
+
+pub fn id_eq(j: J, id: proto.Id) -> bool { j.as_str() == .Some(id.text()) }
+
+/// The id `j` names, when it is one.
+pub fn j_id(j: J) -> Option<proto.Id> {
+    let .Some(text) = j.as_str() else { return .None }
+    proto.Id.parse_strict(text)
+}

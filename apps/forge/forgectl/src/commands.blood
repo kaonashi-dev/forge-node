@@ -1,0 +1,926 @@
+namespace forgectl
+
+/// Every command, argument and help line `forgectl` takes.
+pub fn command_spec() -> CmdSpec {
+    CmdSpec {
+        name: "forgectl"
+        about: "Drive Forge runs from a controller or a worker"
+        args: [
+            ArgSpec { kind: .Flag, long: "json", help: "Print `{\"ok\":true,\"result\":...}` or an error object on stdout", global: true }
+            ArgSpec { kind: .Opt, long: "socket", value: "SOCKET", help: "Daemon socket. Defaults to `FORGE_SOCKET`, then the shared resolver", global: true }
+            ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT", help: "Request budget, for example `30s` or `5m`", global: true }
+            ArgSpec { kind: .Opt, long: "request-id", value: "REQUEST_ID", help: "Ledger idempotency key; session dispatch is not deduplicated", global: true }
+        ]
+        subs: [
+            CmdSpec {
+                name: "mcp"
+                about: "Serve session tools over MCP stdio; does not start a daemon"
+            }
+            CmdSpec {
+                name: "status"
+                about: "Protocol version, caller identity, and orchestration limits"
+            }
+            CmdSpec {
+                name: "guide"
+                about: "Print a guide served by this binary"
+                args: [
+                    ArgSpec { kind: .Pos, id: "topic", value: "TOPIC" }
+                ]
+            }
+            CmdSpec {
+                name: "schema"
+                about: "Machine-readable command contract"
+            }
+            CmdSpec {
+                name: "providers"
+                about: "Installed providers"
+            }
+            CmdSpec {
+                name: "config"
+                about: "The daemon's `config.toml`"
+                subs: [
+                    CmdSpec {
+                        name: "reload"
+                        about: "Re-read `config.toml` without restarting the daemon; prints what changed and what still waits for a restart. A person's action: refused from an agent session"
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "project"
+                subs: [
+                    CmdSpec {
+                        name: "list"
+                        about: "Known projects: name, root path, id and checkout count"
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "workspace"
+                subs: [
+                    CmdSpec {
+                        name: "list"
+                        about: "Checkouts, optionally of one project"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "remove"
+                        about: "Remove a managed worktree. The branch stays"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "workspace", value: "WORKSPACE", help: "Workspace UUID or unique prefix", required: true }
+                            ArgSpec { kind: .Flag, long: "force", help: "Remove even with a dirty tree or running sessions" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "action"
+                subs: [
+                    CmdSpec {
+                        name: "list"
+                        about: "Approved actions of a project"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "run"
+                        about: "Run an approved action as a task session"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "action", value: "ACTION", help: "Action label (case-insensitive), UUID or unique prefix", required: true }
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT", required: true }
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE", help: "Workspace UUID or unique prefix. Defaults to the main checkout" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "spec"
+                about: "Run a spec: a planner session plans it, launches a coder and reviews its work"
+                subs: [
+                    CmdSpec {
+                        name: "run"
+                        about: "Start a spec run from a spec: a drafter resolves its criteria, then the plan, the coder rounds and the report follow, each behind a gate the person passes"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "spec", value: "SPEC", help: "A Claude artifact link, a path to a Markdown file, the full spec text, or `-` for stdin", required: true }
+                            ArgSpec { kind: .Opt, long: "preset", value: "PRESET", default: "claude", values: [pv("claude", "A Claude coder at medium effort"), pv("mix", "A Cursor coder, or the one `--coder` names (for example opencode)")] }
+                            ArgSpec { kind: .Opt, long: "coder", value: "CODER", help: "Coder provider; replaces the preset's provider and its effort" }
+                            ArgSpec { kind: .Opt, long: "coder-effort", value: "CODER_EFFORT" }
+                            ArgSpec { kind: .Opt, long: "coder-model", value: "CODER_MODEL" }
+                            ArgSpec { kind: .Opt, long: "coder-profile", value: "CODER_PROFILE", help: "Profile (name or UUID) of the coder's provider; the brief names it by UUID" }
+                            ArgSpec { kind: .Opt, long: "worktree", value: "WORKTREE", help: "Put the coder in a new worktree on this branch instead of the planner's checkout" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", needs_args: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "rounds", value: "ROUNDS", help: "Review rounds before the planner hands what remains to the person", default: "3", ty: .Ranged, min: 1, max: 10 }
+                            ArgSpec { kind: .Opt, long: "name", value: "NAME", help: "Label for the session titles", default: "spec" }
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT", help: "Project for the planner. Inside a Forge session it defaults to the caller's checkout" }
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                            ArgSpec { kind: .Opt, long: "planner", value: "PLANNER", default: "claude" }
+                            ArgSpec { kind: .Opt, long: "planner-effort", value: "PLANNER_EFFORT", help: "Defaults to `high` when the planner's provider offers it" }
+                            ArgSpec { kind: .Opt, long: "planner-model", value: "PLANNER_MODEL" }
+                            ArgSpec { kind: .Opt, long: "planner-profile", value: "PLANNER_PROFILE", help: "Profile (name or UUID) of the planner's provider" }
+                            ArgSpec { kind: .Flag, long: "checkout", help: "Let the coder work in this checkout instead of a new worktree; what is already modified is left out of the review", conflicts: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "delivery", value: "DELIVERY", default: "no-commit", values: [pv("no-commit", "The coder leaves its changes uncommitted"), pv("commit", "The coder commits on its worktree branch"), pv("draft-pr", "Uncommitted, and Forge opens a draft pull request after the result gate")] }
+                            ArgSpec { kind: .Flag, long: "no-forge-review", help: "Skip the Forge Review that follows the report" }
+                            ArgSpec { kind: .Flag, long: "session-per-stage", help: "Start a new planner session for every stage instead of prompting the same one" }
+                            ArgSpec { kind: .Flag, long: "publish-spec", help: "Ask the drafter to publish the spec as a Claude artifact too" }
+                            ArgSpec { kind: .Flag, long: "publish-report", help: "Ask the planner to publish the report as a Claude artifact too" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "draft"
+                        about: "Start a spec run from an idea, a GitHub issue (#123 or its link), a file or an artifact. With --doc it drafts only that document and ends when the person approves it"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "spec", value: "SPEC", help: "A Claude artifact link, a path to a Markdown file, the full spec text, or `-` for stdin", required: true }
+                            ArgSpec { kind: .Opt, long: "preset", value: "PRESET", default: "claude", values: [pv("claude", "A Claude coder at medium effort"), pv("mix", "A Cursor coder, or the one `--coder` names (for example opencode)")] }
+                            ArgSpec { kind: .Opt, long: "coder", value: "CODER", help: "Coder provider; replaces the preset's provider and its effort" }
+                            ArgSpec { kind: .Opt, long: "coder-effort", value: "CODER_EFFORT" }
+                            ArgSpec { kind: .Opt, long: "coder-model", value: "CODER_MODEL" }
+                            ArgSpec { kind: .Opt, long: "coder-profile", value: "CODER_PROFILE", help: "Profile (name or UUID) of the coder's provider; the brief names it by UUID" }
+                            ArgSpec { kind: .Opt, long: "worktree", value: "WORKTREE", help: "Put the coder in a new worktree on this branch instead of the planner's checkout" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", needs_args: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "rounds", value: "ROUNDS", help: "Review rounds before the planner hands what remains to the person", default: "3", ty: .Ranged, min: 1, max: 10 }
+                            ArgSpec { kind: .Opt, long: "name", value: "NAME", help: "Label for the session titles", default: "spec" }
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT", help: "Project for the planner. Inside a Forge session it defaults to the caller's checkout" }
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                            ArgSpec { kind: .Opt, long: "planner", value: "PLANNER", default: "claude" }
+                            ArgSpec { kind: .Opt, long: "planner-effort", value: "PLANNER_EFFORT", help: "Defaults to `high` when the planner's provider offers it" }
+                            ArgSpec { kind: .Opt, long: "planner-model", value: "PLANNER_MODEL" }
+                            ArgSpec { kind: .Opt, long: "planner-profile", value: "PLANNER_PROFILE", help: "Profile (name or UUID) of the planner's provider" }
+                            ArgSpec { kind: .Flag, long: "checkout", help: "Let the coder work in this checkout instead of a new worktree; what is already modified is left out of the review", conflicts: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "delivery", value: "DELIVERY", default: "no-commit", values: [pv("no-commit", "The coder leaves its changes uncommitted"), pv("commit", "The coder commits on its worktree branch"), pv("draft-pr", "Uncommitted, and Forge opens a draft pull request after the result gate")] }
+                            ArgSpec { kind: .Flag, long: "no-forge-review", help: "Skip the Forge Review that follows the report" }
+                            ArgSpec { kind: .Flag, long: "session-per-stage", help: "Start a new planner session for every stage instead of prompting the same one" }
+                            ArgSpec { kind: .Flag, long: "publish-spec", help: "Ask the drafter to publish the spec as a Claude artifact too" }
+                            ArgSpec { kind: .Flag, long: "publish-report", help: "Ask the planner to publish the report as a Claude artifact too" }
+                            ArgSpec { kind: .Opt, long: "doc", value: "DOC", help: "Draft only this document: no planner, no coder, and G1 approval ends the run", values: [pv("spec", ""), pv("adr", ""), pv("tech-doc", "")] }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "brief"
+                        about: "Print the planner brief, for the calling session to act as the planner itself, without gates"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "spec", value: "SPEC", help: "A Claude artifact link, a path to a Markdown file, the full spec text, or `-` for stdin", required: true }
+                            ArgSpec { kind: .Opt, long: "preset", value: "PRESET", default: "claude", values: [pv("claude", "A Claude coder at medium effort"), pv("mix", "A Cursor coder, or the one `--coder` names (for example opencode)")] }
+                            ArgSpec { kind: .Opt, long: "coder", value: "CODER", help: "Coder provider; replaces the preset's provider and its effort" }
+                            ArgSpec { kind: .Opt, long: "coder-effort", value: "CODER_EFFORT" }
+                            ArgSpec { kind: .Opt, long: "coder-model", value: "CODER_MODEL" }
+                            ArgSpec { kind: .Opt, long: "coder-profile", value: "CODER_PROFILE", help: "Profile (name or UUID) of the coder's provider; the brief names it by UUID" }
+                            ArgSpec { kind: .Opt, long: "worktree", value: "WORKTREE", help: "Put the coder in a new worktree on this branch instead of the planner's checkout" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", needs_args: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "rounds", value: "ROUNDS", help: "Review rounds before the planner hands what remains to the person", default: "3", ty: .Ranged, min: 1, max: 10 }
+                            ArgSpec { kind: .Opt, long: "name", value: "NAME", help: "Label for the session titles", default: "spec" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "save"
+                        about: "Hand over the run's spec, research, plan or early exit"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN", help: "Spec run id or prefix; inside a run's session it defaults to that run" }
+                            ArgSpec { kind: .Opt, long: "kind", value: "KIND", required: true, values: [pv("spec", ""), pv("research", ""), pv("plan", ""), pv("exit", "")] }
+                            ArgSpec { kind: .Opt, long: "file", value: "FILE", required: true }
+                            ArgSpec { kind: .Opt, long: "artifact-url", value: "ARTIFACT_URL" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "report"
+                        about: "Hand over the run's report"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                            ArgSpec { kind: .Opt, long: "file", value: "FILE", required: true }
+                            ArgSpec { kind: .Opt, long: "artifact-url", value: "ARTIFACT_URL" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "round"
+                        about: "Send findings for another coder round, or accept the current task"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                            ArgSpec { kind: .Opt, long: "file", value: "FILE", help: "Numbered findings for the next coder round", conflicts: ["accept"] }
+                            ArgSpec { kind: .Flag, long: "accept", help: "Accept the current task and start the next one", required_unless: "file" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "gate"
+                        about: "Pass, send back or reject the gate a run waits at. A person's action, refused to the run's agents"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN", required: true }
+                            ArgSpec { kind: .Flag, long: "approve" }
+                            ArgSpec { kind: .Opt, long: "changes", value: "REASON", help: "Send the stage back with this text for its agent" }
+                            ArgSpec { kind: .Opt, long: "reject", value: "REASON" }
+                            ArgSpec { kind: .Flag, long: "checkout", help: "Plan gate: the coder works in this checkout instead of a worktree", conflicts: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "worktree", value: "WORKTREE" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", needs_args: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "delivery", value: "DELIVERY", values: [pv("no-commit", "The coder leaves its changes uncommitted"), pv("commit", "The coder commits on its worktree branch"), pv("draft-pr", "Uncommitted, and Forge opens a draft pull request after the result gate")] }
+                            ArgSpec { kind: .Opt, long: "rounds", value: "ROUNDS", ty: .Ranged, min: 1, max: 5 }
+                            ArgSpec { kind: .BoolSet, long: "forge-review", value: "FORGE_REVIEW" }
+                            ArgSpec { kind: .BoolSet, long: "session-per-stage", value: "SESSION_PER_STAGE" }
+                            ArgSpec { kind: .Flag, long: "checks-offline", help: "Plan gate: run the plan's checks without network" }
+                            ArgSpec { kind: .Flag, long: "save-gate-action", help: "Plan gate: keep the approved gate as the project's gate action" }
+                            ArgSpec { kind: .Multi, long: "manual", value: "MANUAL", help: "Result gate: a manual check the person ran (repeatable)" }
+                            ArgSpec { kind: .Opt, long: "next", value: "NEXT", help: "Result gate: what follows", values: [pv("finish", ""), pv("draft-pr", ""), pv("another-round", ""), pv("discard", "")] }
+                            ArgSpec { kind: .Opt, long: "text", value: "TEXT", help: "Result gate: the text for another round", conflicts: ["from_review"] }
+                            ArgSpec { kind: .Flag, long: "from-review", help: "Result gate: another round with the standing findings of the run's Forge Review" }
+                        ]
+                        groups: [
+                            GroupSpec { id: "decision", args: ["approve", "changes", "reject"] }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "status"
+                        about: "Spec runs and the stage each one is at"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                            ArgSpec { kind: .Flag, long: "attention", help: "Only runs that wait on a person" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "show"
+                        about: "One spec run with its spec, plan and report"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN", required: true }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "run"
+                subs: [
+                    CmdSpec {
+                        name: "start"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "objective", value: "OBJECTIVE" }
+                            ArgSpec { kind: .Opt, long: "objective-file", value: "OBJECTIVE_FILE" }
+                            ArgSpec { kind: .Opt, long: "controller", value: "CONTROLLER", help: "`agent:<provider>[:profile]`, `self`, or `none`" }
+                            ArgSpec { kind: .Opt, long: "integration", value: "INTEGRATION", help: "`new` (default), `current`, or a workspace id", default: "new" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE" }
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "list"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT" }
+                            ArgSpec { kind: .Flag, long: "active" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "show"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "brief"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                            ArgSpec { kind: .Opt, long: "set", value: "SET" }
+                            ArgSpec { kind: .Opt, long: "set-file", value: "SET_FILE" }
+                            ArgSpec { kind: .Opt, long: "if-version", value: "IF_VERSION", ty: .U64 }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "wait"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                            ArgSpec { kind: .Opt, long: "for", value: "FOR", required: true }
+                            ArgSpec { kind: .Multi, long: "task", value: "TASK" }
+                            ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "close"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN" }
+                            ArgSpec { kind: .Flag, long: "pr" }
+                            ArgSpec { kind: .Opt, long: "title", value: "TITLE" }
+                            ArgSpec { kind: .Opt, long: "body", value: "BODY", conflicts: ["body_file"] }
+                            ArgSpec { kind: .Opt, long: "body-file", value: "BODY_FILE" }
+                            ArgSpec { kind: .Flag, long: "draft" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE" }
+                            ArgSpec { kind: .Flag, long: "cancel" }
+                            ArgSpec { kind: .Flag, long: "cleanup" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "resume"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "run", value: "RUN", required: true }
+                            ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER", required: true }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "task"
+                subs: [
+                    CmdSpec {
+                        name: "add"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "title", value: "TITLE", required: true }
+                            ArgSpec { kind: .Opt, long: "spec", value: "SPEC" }
+                            ArgSpec { kind: .Opt, long: "spec-file", value: "SPEC_FILE" }
+                            ArgSpec { kind: .Opt, long: "acceptance", value: "ACCEPTANCE" }
+                            ArgSpec { kind: .Multi, long: "after", value: "AFTER" }
+                            ArgSpec { kind: .Flag, long: "read-only" }
+                            ArgSpec { kind: .Flag, long: "allow-subruns" }
+                            ArgSpec { kind: .Opt, long: "run", value: "RUN" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "list"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "run", value: "RUN" }
+                            ArgSpec { kind: .Flag, long: "ready" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "show"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "start"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER", required: true }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE" }
+                            ArgSpec { kind: .Opt, long: "placement", value: "PLACEMENT", help: "`worktree` (default for write), `integration`, `same`, or a workspace id" }
+                            ArgSpec { kind: .Opt, long: "branch", value: "BRANCH" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "review"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Flag, long: "patch" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "accept"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Opt, long: "note", value: "NOTE" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "reject"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Opt, long: "feedback", value: "FEEDBACK", required: true }
+                            ArgSpec { kind: .Flag, long: "retry" }
+                            ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER" }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "cancel"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Flag, long: "kill" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "integrate"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Flag, long: "merge" }
+                            ArgSpec { kind: .Flag, long: "squash" }
+                            ArgSpec { kind: .Flag, long: "continue" }
+                            ArgSpec { kind: .Flag, long: "abort" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "cleanup"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Flag, long: "keep-worktree" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "context"
+                about: "Current objective, brief, spec, accepted dependencies, and board keys"
+            }
+            CmdSpec {
+                name: "report"
+                about: "Settle this attempt, or show a report"
+                args: [
+                    ArgSpec { kind: .Flag, long: "done" }
+                    ArgSpec { kind: .Flag, long: "failed" }
+                    ArgSpec { kind: .Flag, long: "blocked" }
+                    ArgSpec { kind: .Opt, long: "summary", value: "SUMMARY" }
+                    ArgSpec { kind: .Opt, long: "verification", value: "VERIFICATION" }
+                    ArgSpec { kind: .Opt, long: "result-file", value: "RESULT_FILE" }
+                ]
+                groups: [
+                    GroupSpec { id: "outcome", args: ["done", "failed", "blocked"] }
+                ]
+                subs: [
+                    CmdSpec {
+                        name: "show"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "task", value: "TASK", required: true }
+                            ArgSpec { kind: .Opt, long: "attempt", value: "ATTEMPT", ty: .Ranged, min: 0, max: 4294967295 }
+                        ]
+                    }
+                ]
+                sub_optional: true
+            }
+            CmdSpec {
+                name: "ask"
+                about: "Ask the controller. `--wait` blocks until the answer"
+                args: [
+                    ArgSpec { kind: .Pos, id: "text", value: "TEXT", required: true }
+                    ArgSpec { kind: .Flag, long: "wait" }
+                    ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT" }
+                ]
+            }
+            CmdSpec {
+                name: "inbox"
+                about: "Read messages. `--wait` blocks until one arrives"
+                args: [
+                    ArgSpec { kind: .Flag, long: "wait" }
+                    ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT" }
+                    ArgSpec { kind: .Multi, long: "ack", value: "ACK" }
+                    ArgSpec { kind: .Flag, long: "ack-all" }
+                    ArgSpec { kind: .Opt, long: "run", value: "RUN" }
+                ]
+            }
+            CmdSpec {
+                name: "send"
+                about: "Store a message. The body is not typed into a PTY"
+                args: [
+                    ArgSpec { kind: .Pos, id: "text", value: "TEXT" }
+                    ArgSpec { kind: .Opt, long: "to", value: "TO", required: true }
+                    ArgSpec { kind: .Opt, long: "kind", value: "KIND", default: "message" }
+                    ArgSpec { kind: .Opt, long: "file", value: "FILE" }
+                ]
+            }
+            CmdSpec {
+                name: "pr"
+                subs: [
+                    CmdSpec {
+                        name: "draft"
+                        about: "Hand this session's pull-request text to Forge Node. The body is stdin"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "title", value: "TITLE", required: true }
+                            ArgSpec { kind: .Opt, long: "branch", value: "BRANCH", help: "Created only when the checkout is on its default branch", required: true }
+                            ArgSpec { kind: .Opt, long: "commit", value: "COMMIT", help: "Commit subject", required: true }
+                            ArgSpec { kind: .Opt, long: "commit-body", value: "COMMIT_BODY" }
+                            ArgSpec { kind: .Opt, long: "body", value: "BODY", help: "The body itself, instead of stdin", conflicts: ["body_file"] }
+                            ArgSpec { kind: .Opt, long: "body-file", value: "BODY_FILE", help: "Read the body from this file instead of stdin" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "review"
+                about: "Forge Review: a structured, read-only review of a workspace's changes"
+                subs: [
+                    CmdSpec {
+                        name: "start"
+                        about: "Review a workspace's changes, uncommitted ones included, against its merge base, or with `--pr` a pull request's head fetched from `origin`"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE", help: "Workspace UUID or unique prefix. Inside a Forge session, the caller's checkout" }
+                            ArgSpec { kind: .Opt, long: "pr", value: "PR", help: "A pull request number; the checkout stays where it is", ty: .Ranged, min: 0, max: 4294967295 }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", help: "Branch or commit to diff against; with `--pr`, the pull request's base branch. Defaults to the repository's default branch" }
+                            ArgSpec { kind: .Opt, long: "tier", value: "TIER", values: [pva("quick", "base"), pva("standard", "plus"), pva("deep", "apex")] }
+                            ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER", help: "Reviewer provider; defaults to `[review] provider`" }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE", help: "Reviewer account by name or UUID. Qualify a shared name with --provider" }
+                            ArgSpec { kind: .Opt, long: "preset", value: "PRESET", help: "A preset id; defaults to the repository's `default_preset`" }
+                            ArgSpec { kind: .Opt, long: "instructions", value: "INSTRUCTIONS", help: "Added after the preset's instructions; at most 4096 bytes" }
+                            ArgSpec { kind: .Opt, long: "reference", value: "REFERENCE", help: "Markdown spec in this checkout, GitHub issue (#123), or ticket reference" }
+                            ArgSpec { kind: .Opt, long: "model", value: "MODEL", help: "The reviewer's model; defaults to `[review] model`, then the provider's own" }
+                            ArgSpec { kind: .Opt, long: "effort", value: "EFFORT", help: "The reviewer's effort level; defaults to `[review] effort`, then the provider's own" }
+                            ArgSpec { kind: .Opt, long: "reviewers", value: "REVIEWERS", help: "Reviewer agents, 1 to 8; defaults to `[review] reviewers`", ty: .Ranged, min: 1, max: 8 }
+                            ArgSpec { kind: .Multi, id: "hypotheses", long: "hypothesis", value: "HYPOTHESES", help: "A hypothesis for one agent (`AuthBypass`, `RaceCondition`, …, or a reviewer the repository defines in `.forge/review/reviewers/`); repeat for more", ty: .Hypothesis, aliases: ["hypotheses"] }
+                            ArgSpec { kind: .Flag, long: "wait", help: "Block until the run ends and print it with its findings" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "show"
+                        about: "A run and its findings, or with `--diagram` one diagram of what it reviewed"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "review", value: "REVIEW", required: true }
+                            ArgSpec { kind: .Opt, long: "diagram", value: "DIAGRAM", values: [pv("sequence", ""), pv("er", ""), pv("class", ""), pv("flow", "")] }
+                            ArgSpec { kind: .Opt, long: "format", value: "FORMAT", help: "`forge` is Forge's own JSON; `mermaid` its mermaid text", default: "forge", values: [pv("forge", ""), pv("mermaid", "")], needs_args: ["diagram"] }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "status"
+                        about: "A workspace's runs, newest first"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "cancel"
+                        about: "Stop a queued or running review"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "review", value: "REVIEW", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "rules"
+                        about: "The workspace's `.forge/review/` rules and presets"
+                        subs: [
+                            CmdSpec {
+                                name: "check"
+                                about: "Print the rules, presets and errors; exits 1 when any file is invalid"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                ]
+                            }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "stats"
+                        about: "Latency by tier and the graph, hypothesis-coverage, knowledge-base and sandbox-checks rates"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE", help: "One workspace; every one when left out" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "fix-loop"
+                        about: "Send a review's findings to a new writable agent and review again, until nothing is found or `--max-iters` reviews ran. Asks first"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                            ArgSpec { kind: .Opt, long: "review", value: "REVIEW", help: "Defaults to the workspace's latest completed review" }
+                            ArgSpec { kind: .Opt, long: "max-iters", value: "MAX_ITERS", default: "3", ty: .Ranged, min: 1, max: 10 }
+                            ArgSpec { kind: .Flag, long: "yes", help: "Start without asking" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "checks"
+                        about: "`.forge/review/checks.toml`'s targets, run under the macOS sandbox"
+                        subs: [
+                            CmdSpec {
+                                name: "run"
+                                about: "Run every target (or one) and wait; exit 1 when one failed"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Opt, long: "target", value: "TARGET" }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "results"
+                                about: "A sandbox run's targets and output tails"
+                                args: [
+                                    ArgSpec { kind: .Pos, id: "id", value: "ID", required: true }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "approve"
+                                about: "Let sandbox checks run the checkout's `checks.toml` for its project, as it is now. Shows the file and asks first; a later change needs approving again"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Flag, long: "yes", help: "Approve without asking" }
+                                ]
+                            }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "kb"
+                        about: "The project's review knowledge base"
+                        subs: [
+                            CmdSpec {
+                                name: "show"
+                                about: "Every file, or one with `--file`"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Opt, long: "file", value: "FILE" }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "edit"
+                                about: "Edit `context.md`, `architecture.md` or `patterns.json` in `$$VISUAL`, `$$EDITOR`, or the `forge-editor` beside this binary; saved only when it changed"
+                                args: [
+                                    ArgSpec { kind: .Pos, id: "file", value: "FILE", required: true }
+                                    ArgSpec { kind: .Flag, long: "stdin", help: "Read the replacement from standard input instead of launching an editor" }
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "export"
+                                about: "All four files as one Markdown document, to stdout or `--output`"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Opt, long: "output", value: "OUTPUT" }
+                                ]
+                            }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "graph"
+                        about: "The project's codebase graph"
+                        subs: [
+                            CmdSpec {
+                                name: "rebuild"
+                                about: "Bring the graph up to date with the checkout; `--full` re-parses every file"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Flag, long: "full" }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "query"
+                                about: "Ask the graph one question. Without a daemon, reads the checkout's `.forge/review/graph/cache.bin`, refusing one older than `HEAD`"
+                                args: [
+                                    ArgSpec { kind: .PosMulti, id: "names", value: "NAMES", help: "The function (or file); two functions for `--path`", required: true, max_values: 2 }
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Flag, long: "callers", help: "Who calls the function" }
+                                    ArgSpec { kind: .Flag, long: "callees", help: "What the function calls" }
+                                    ArgSpec { kind: .Flag, long: "similar", help: "Functions whose callees overlap the function's" }
+                                    ArgSpec { kind: .Flag, long: "path", help: "The call chain from the first function to the second" }
+                                    ArgSpec { kind: .Flag, long: "imports", help: "The files the file imports" }
+                                    ArgSpec { kind: .Flag, long: "external-calls", help: "The external calls the file makes" }
+                                ]
+                                groups: [
+                                    GroupSpec { id: "question", args: ["callers", "callees", "similar", "path", "imports", "external_calls"] }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "show"
+                                about: "The whole graph as text, at most 2 000 nodes"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }
+                                    ArgSpec { kind: .Opt, long: "format", value: "FORMAT", default: "dot", values: [pv("dot", ""), pv("mermaid", "")] }
+                                ]
+                            }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "bench"
+                        about: "Review each corpus case's reintroduced bug and report how many were found"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "corpus", value: "CORPUS", required: true }
+                            ArgSpec { kind: .Opt, long: "repeat", value: "REPEAT", help: "Independent replays per case", default: "1", ty: .Ranged, min: 1, max: 10 }
+                            ArgSpec { kind: .Opt, long: "out", value: "OUT", help: "Defaults to `./review-bench-<unix seconds>`" }
+                            ArgSpec { kind: .Opt, long: "reviewers", value: "REVIEWERS", help: "Reviewer agents per case, 1 to 8; defaults to `[review] reviewers`", ty: .Ranged, min: 1, max: 8 }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "state"
+                subs: [
+                    CmdSpec {
+                        name: "list"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "prefix", value: "PREFIX" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "get"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "key", value: "KEY", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "set"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "key", value: "KEY", required: true }
+                            ArgSpec { kind: .Pos, id: "value", value: "VALUE", required: true }
+                            ArgSpec { kind: .Opt, long: "if-version", value: "IF_VERSION", required: true, ty: .U64 }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "del"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "key", value: "KEY", required: true }
+                            ArgSpec { kind: .Opt, long: "if-version", value: "IF_VERSION", required: true, ty: .U64 }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "watch"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "key", value: "KEY", required: true }
+                            ArgSpec { kind: .Opt, long: "from-version", value: "FROM_VERSION", ty: .U64 }
+                            ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "session"
+                subs: [
+                    CmdSpec {
+                        name: "spawn"
+                        about: "Launch an agent"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT", help: "Project name (case-insensitive), root path or UUID. Inside a Forge session it defaults to that session's project and checkout" }
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE", help: "Existing checkout: UUID or unique prefix. Defaults to the main checkout", conflicts: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "worktree", value: "WORKTREE", help: "Create a managed worktree on this branch first" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", needs_args: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "name", value: "NAME", help: "Session title. The returned id stays the stable reference" }
+                            ArgSpec { kind: .Opt, long: "role", value: "ROLE", default: "generic", values: [pv("generic", ""), pv("orchestrator", ""), pv("planner", ""), pv("researcher", ""), pv("executor", ""), pv("reviewer", ""), pv("tester", "")] }
+                            ArgSpec { kind: .Opt, long: "parent", value: "PARENT", help: "Graph parent in the same project: a session reference, or `self`" }
+                            ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER", help: "Inside a Forge agent session it defaults to that session's provider and profile" }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE" }
+                            ArgSpec { kind: .Opt, long: "prompt", value: "PROMPT", conflicts: ["prompt_file"] }
+                            ArgSpec { kind: .Opt, long: "prompt-file", value: "PROMPT_FILE" }
+                            ArgSpec { kind: .Opt, long: "context", value: "CONTEXT", help: "Handed-over context, appended to the prompt under a heading naming the caller", conflicts: ["context_file"] }
+                            ArgSpec { kind: .Opt, long: "context-file", value: "CONTEXT_FILE" }
+                            ArgSpec { kind: .Flag, long: "read-only" }
+                            ArgSpec { kind: .Opt, long: "model", value: "MODEL" }
+                            ArgSpec { kind: .Opt, long: "effort", value: "EFFORT" }
+                            ArgSpec { kind: .Opt, long: "resume", value: "RESUME", help: "Provider-owned conversation id, not a Forge session id" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "shell"
+                        about: "Open an interactive shell"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT", help: "Project name (case-insensitive), root path or UUID. Inside a Forge session it defaults to that session's project and checkout" }
+                            ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE", help: "Existing checkout: UUID or unique prefix. Defaults to the main checkout", conflicts: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "worktree", value: "WORKTREE", help: "Create a managed worktree on this branch first" }
+                            ArgSpec { kind: .Opt, long: "base", value: "BASE", needs_args: ["worktree"] }
+                            ArgSpec { kind: .Opt, long: "name", value: "NAME", help: "Session title. The returned id stays the stable reference" }
+                            ArgSpec { kind: .Opt, long: "role", value: "ROLE", default: "generic", values: [pv("generic", ""), pv("orchestrator", ""), pv("planner", ""), pv("researcher", ""), pv("executor", ""), pv("reviewer", ""), pv("tester", "")] }
+                            ArgSpec { kind: .Opt, long: "parent", value: "PARENT", help: "Graph parent in the same project: a session reference, or `self`" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "rename"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Pos, id: "title", value: "TITLE", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "send"
+                        about: "Paste a bounded prompt into an agent"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Pos, id: "stdin", value: "STDIN", values: [pv("-", "")] }
+                            ArgSpec { kind: .Opt, long: "text", value: "TEXT", conflicts: ["file", "stdin"] }
+                            ArgSpec { kind: .Opt, long: "file", value: "FILE", conflicts: ["stdin"] }
+                            ArgSpec { kind: .Flag, long: "no-submit" }
+                            ArgSpec { kind: .Flag, long: "queue", conflicts: ["now"] }
+                            ArgSpec { kind: .Flag, long: "now" }
+                        ]
+                        groups: [
+                            GroupSpec { id: "prompt", args: ["text", "file", "stdin"], required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "exec"
+                        about: "Run one command line in a shell that is at its prompt"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Pos, id: "stdin", value: "STDIN", values: [pv("-", "")] }
+                            ArgSpec { kind: .Opt, long: "text", value: "TEXT", conflicts: ["stdin"] }
+                        ]
+                        groups: [
+                            GroupSpec { id: "command", args: ["text", "stdin"], required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "wait"
+                        about: "Block on the daemon socket instead of polling the session or inbox"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Opt, long: "for", value: "FOR", help: "Target state, next state change, or an unread message in your own inbox", required: true, values: [pv("idle", ""), pv("waiting", ""), pv("working", ""), pv("exit", ""), pv("change", ""), pv("message", "")], delimiter: true }
+                            ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "subscribe"
+                        about: "Receive future state changes in your inbox; returns immediately"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Opt, long: "for", value: "FOR", default: "idle,waiting,exit", values: [pv("idle", ""), pv("waiting", ""), pv("exit", "")], delimiter: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "unsubscribe"
+                        about: "Stop receiving notifications from this session"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "subscriptions"
+                        about: "List this session's background subscriptions"
+                    }
+                    CmdSpec {
+                        name: "watch"
+                        about: "Print one JSON line per state or activity change until the named sessions end"
+                        args: [
+                            ArgSpec { kind: .PosMulti, id: "sessions", value: "SESSIONS", help: "Sessions to follow; none follows every session (narrowed by --project)" }
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT" }
+                            ArgSpec { kind: .Opt, long: "timeout", value: "TIMEOUT" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "list"
+                        args: [
+                            ArgSpec { kind: .Opt, long: "project", value: "PROJECT" }
+                            ArgSpec { kind: .Opt, long: "kind", value: "KIND", values: [pv("agent", ""), pv("shell", ""), pv("editor", ""), pv("task", "")] }
+                            ArgSpec { kind: .Flag, long: "active", help: "Only sessions whose process is starting or running" }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE", help: "Profile name or UUID, or `default` for each provider's own login" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "show"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "read"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Opt, long: "max-bytes", value: "MAX_BYTES", ty: .Ranged, min: 0, max: 4294967295 }
+                            ArgSpec { kind: .Opt, long: "lines", value: "LINES", help: "Lines back from the bottom of the terminal", ty: .Ranged, min: 0, max: 4294967295 }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "changes"
+                        about: "Files the session changed since its base commit"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "kill"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "restart"
+                        about: "Relaunch an ended session in its terminal; an agent's initial prompt is not re-sent"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "close"
+                        about: "Remove an ended session from the tree"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "signal"
+                        about: "Deliver a signal to the session's process group"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", required: true }
+                            ArgSpec { kind: .Opt, long: "signal", value: "SIGNAL", required: true, values: [pv("int", ""), pv("term", ""), pv("hup", ""), pv("kill", "")] }
+                            ArgSpec { kind: .Flag, long: "foreground", help: "Signal the terminal's foreground job, as a typed Ctrl-C would" }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "external"
+                        about: "Agent runs Forge did not launch, found in every account's transcripts"
+                        subs: [
+                            CmdSpec {
+                                name: "list"
+                                args: [
+                                    ArgSpec { kind: .Opt, long: "project", value: "PROJECT" }
+                                    ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER" }
+                                    ArgSpec { kind: .Opt, long: "profile", value: "PROFILE", help: "Profile name or UUID, or `default`" }
+                                ]
+                            }
+                            CmdSpec {
+                                name: "read"
+                                about: "The run's conversation as plain text, newest turn last"
+                                args: [
+                                    ArgSpec { kind: .Pos, id: "session", value: "SESSION", help: "The provider's own session id, or a unique prefix", required: true }
+                                    ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER" }
+                                    ArgSpec { kind: .Opt, long: "profile", value: "PROFILE" }
+                                    ArgSpec { kind: .Opt, long: "turns", value: "TURNS", ty: .Ranged, min: 1, max: 4294967295 }
+                                    ArgSpec { kind: .Opt, long: "max-bytes", value: "MAX_BYTES", ty: .Ranged, min: 0, max: 4294967295 }
+                                ]
+                            }
+                        ]
+                    }
+                    CmdSpec {
+                        name: "adopt"
+                        about: "Resume a discovered run inside Forge, in its checkout and account"
+                        args: [
+                            ArgSpec { kind: .Pos, id: "session", value: "SESSION", help: "The provider's own session id, or a unique prefix", required: true }
+                            ArgSpec { kind: .Opt, long: "provider", value: "PROVIDER" }
+                            ArgSpec { kind: .Opt, long: "profile", value: "PROFILE", help: "Which account the run was found in, when the id alone is ambiguous" }
+                            ArgSpec { kind: .Opt, long: "name", value: "NAME" }
+                            ArgSpec { kind: .Flag, long: "force", help: "Adopt even while a process still owns the conversation" }
+                        ]
+                    }
+                ]
+            }
+            CmdSpec {
+                name: "hook"
+                about: "Provider hook. Always exits 0"
+                args: [
+                    ArgSpec { kind: .Opt, long: "state", value: "STATE", required: true }
+                    ArgSpec { kind: .Opt, long: "source", value: "SOURCE" }
+                ]
+            }
+        ]
+    }
+}
