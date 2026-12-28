@@ -1,0 +1,127 @@
+namespace forgectl
+
+// `git_service::run_git` for this process alone: the pinned non-interactive environment, its own
+// process group killed whole at the budget, and each stream kept to its first 8 MiB while the
+// rest is read and dropped. Only `review` reaches for git.
+
+const GIT_TIMEOUT_NS: u64 = 30_000_000_000
+const GIT_CAPTURE: u64 = 8 * 1024 * 1024
+const GIT_SLICE_NS: u64 = 20_000_000
+
+pub struct GitOut {
+    pub stdout: str
+    pub stderr: str
+    pub success: bool
+    pub truncated: bool
+}
+
+pub enum GitFailure {
+    Io(std.sys.IoError)
+    Timeout
+}
+
+/// `GitError`'s `Display`.
+pub fn GitFailure.text(e: GitFailure) -> str {
+    match e {
+        .Io(io) => io_text(io)
+        .Timeout => "git command timed out after 30s"
+    }
+}
+
+priv fn git_env() -> Vec<str> needs { std.sys.Env } {
+    let pinned: Vec<(str, str)> = [("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true")]
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        let shadowed = false
+        for (p, _) in pinned { if p == k { shadowed = true } }
+        if !shadowed { out.push("$k=$v") }
+    }
+    for (k, v) in pinned { out.push("$k=$v") }
+    out
+}
+
+priv fn keep(mut into: std.bytes.Bytes, chunk: std.bytes.Bytes) -> bool {
+    let room: u64 = if into.len() >= GIT_CAPTURE { 0 } else { GIT_CAPTURE - into.len() }
+    if chunk.len() <= room {
+        into.push_bytes(chunk.view_of())
+        return false
+    }
+    into.push_bytes(chunk.view_range(0, room))
+    true
+}
+
+pub fn run_git(dir: Option<str>, args: Vec<str>) -> GitOut needs { std.sys.Process, std.sys.Env } fails { GitFailure } {
+    let cmd = std.sys.command("git")
+    if dir is .Some(d) {
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, d)
+    }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(git_env())
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })
+    let child = match move spawned {
+        .Ok(c) => move c
+        .Err(e) => fail .Io(e)
+    }
+    let deadline = after_ns(GIT_TIMEOUT_NS)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let truncated = false
+    while out_open || err_open {
+        if now_ns() >= deadline {
+            child.abort()
+            fail .Timeout
+        }
+        if out_open {
+            let chunk = std.bytes.Bytes.new()
+            let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, GIT_SLICE_NS)
+            match got {
+                .Ok(n) => if n == 0 { out_open = false } else if keep(mut out, chunk) { truncated = true }
+                .Err(e) => if !(e.kind is .TimedOut | .WouldBlock) {
+                    let failure = e.clone()
+                    child.abort()
+                    fail .Io(failure)
+                }
+            }
+        }
+        if err_open {
+            let chunk = std.bytes.Bytes.new()
+            let got: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut chunk, if out_open { 0 } else { GIT_SLICE_NS })
+            match got {
+                .Ok(n) => if n == 0 { err_open = false } else if keep(mut err, chunk) { truncated = true }
+                .Err(e) => if !(e.kind is .TimedOut | .WouldBlock) {
+                    let failure = e.clone()
+                    child.abort()
+                    fail .Io(failure)
+                }
+            }
+        }
+    }
+    let waited: Result<std.sys.Exit, std.sys.IoError> = try child.wait()
+    let status = match waited {
+        .Ok(s) => s
+        .Err(e) => fail .Io(e.clone())
+    }
+    GitOut {
+        stdout: std.text.from_utf8_lossy(out.view_of())
+        stderr: std.text.from_utf8_lossy(err.view_of())
+        success: status is .Code { code: 0 }
+        truncated
+    }
+}
+
+/// `git` in `dir`, its stdout when it succeeded, or the message `review` reports.
+pub fn git_text(dir: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let ran: Result<GitOut, GitFailure> = try run_git(.Some(dir.clone()), args)
+    match ran {
+        .Err(e) => .Err(e.text())
+        .Ok(o) => {
+            let shown = std.text.join(args, " ")
+            if !o.success { return .Err("git $shown: ${o.stderr.trim()}") }
+            if o.truncated { return .Err("git $shown: output over the capture budget") }
+            .Ok(o.stdout.clone())
+        }
+    }
+}

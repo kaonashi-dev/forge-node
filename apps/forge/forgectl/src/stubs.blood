@@ -1,9 +1,0 @@
-namespace forgectl
-
-pub fn spec_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {}
-
-pub fn review_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {}
-
-pub fn offline_graph_query(mut app: App, m: Matches) needs { std.sys.Host } fails { Exit } {}
-
-pub fn mcp_serve(mut app: App) needs { std.sys.Host } fails { Exit } {}
