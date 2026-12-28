@@ -1,0 +1,184 @@
+/// The stopped sequencer: a rebase, merge, cherry-pick or revert, the paths it left unmerged,
+/// and the ways out. All local, so all on `run_git`, whose pinned `GIT_EDITOR` keeps
+/// `--continue` from waiting on an editor. The state is read on every call, never remembered:
+/// a path someone just staged stops being a conflict on the very next read.
+namespace git
+
+/// A stop with more unmerged paths than this is flagged truncated rather than cut silently.
+pub const MAX_CONFLICTS: u64 = 200
+
+/// The one-line files under `rebase-merge/`; anything larger is not the file we think it is.
+const MAX_STATE_FILE_BYTES: u64 = 4 * 1024
+
+/// The porcelain-v1 codes that mean unmerged. Both columns matter: `DU` and `UD` are different
+/// questions for whoever resolves them.
+priv fn is_unmerged(code: str) -> bool {
+    match code {
+        "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => true
+        _ => false
+    }
+}
+
+/// What `--continue` did. Both carry the state read back afterwards, since the caller redraws
+/// either way.
+@derive(Eq, Show)
+pub enum Continued {
+    Finished(proto.RebaseState)
+    /// It stopped again, on the next commit's conflicts or because these are still unstaged;
+    /// `message` is git's own, trimmed.
+    Stopped { state: proto.RebaseState, message: str }
+}
+
+pub fn Continued.state(c: Continued) -> proto.RebaseState {
+    match c {
+        .Finished(s) => s.clone()
+        .Stopped { state, .. } => state.clone()
+    }
+}
+
+priv fn subcommand(op: proto.SequencerOp) -> str {
+    match op {
+        .Rebase => "rebase"
+        .Merge => "merge"
+        .CherryPick => "cherry-pick"
+        .Revert => "revert"
+        .Unknown => ""
+    }
+}
+
+/// The sequencer state of the worktree at `path`: one `rev-parse` per marker, one `status` when
+/// something is stopped, and a few small file reads. It never writes.
+pub fn sequencer_state(path: str) -> proto.RebaseState needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let operation = detect(path)
+    let state = proto.RebaseState { operation, head: short_head(path), branch: current_branch(path) ?? .None }
+    // Nothing is stopped, so the index cannot hold an unmerged entry.
+    if operation.is_none() { return state }
+    let (conflicts, truncated) = unmerged(path)?
+    state.conflicts = conflicts
+    state.truncated = truncated
+    if operation == .Some(.Rebase) { read_rebase_progress(path, mut state) }
+    state
+}
+
+/// Continue the stopped operation. Git refusing while paths are unmerged is an answer, not an
+/// error: it comes back as `Stopped` with git's message.
+pub fn continue_sequencer(path: str) -> Continued needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let op = detect(path) ?? fail nothing_in_progress("--continue")
+    let out = run_git(path, [subcommand(op), "--continue"])?
+    let after = sequencer_state(path)?
+    if after.in_progress() {
+        let message = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
+        return .Stopped { state: after, message }
+    }
+    .Finished(after)
+}
+
+/// Abort the stopped operation and restore where git started. Every resolution made since the
+/// stop goes with it, so the caller confirms first.
+pub fn abort_sequencer(path: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let op = detect(path) ?? fail nothing_in_progress("--abort")
+    let args = [subcommand(op), "--abort"]
+    let ran = run_git(path, args)?
+    let _ = ran.ok(args)?
+}
+
+/// Stage `paths` as resolved. Staging a file that still has markers stages the markers, as the
+/// command line does; `--literal-pathspecs` keeps a `*` or `:(glob)` in a name literal.
+pub fn mark_resolved(path: str, paths: [str]) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    if paths.is_empty() {
+        fail Error.CommandFailed { args: ["add"], status: -1, stderr: "no paths to stage" }
+    }
+    for p in paths {
+        validate_relative(p)?
+    }
+    let args: Vec<str> = ["--literal-pathspecs", "add", "--"]
+    for p in paths {
+        args.push(p.clone())
+    }
+    let ran = run_git(path, args)?
+    let _ = ran.ok(args)?
+}
+
+/// Order matters: a rebase stopped under the merge backend also writes `CHERRY_PICK_HEAD`, and
+/// calling it a cherry-pick would offer `cherry-pick --abort` for a rebase.
+priv fn detect(path: str) -> Option<proto.SequencerOp> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if git_path(path, "rebase-merge").is_some() || git_path(path, "rebase-apply").is_some() { return .Some(.Rebase) }
+    if git_path(path, "MERGE_HEAD").is_some() { return .Some(.Merge) }
+    if git_path(path, "CHERRY_PICK_HEAD").is_some() { return .Some(.CherryPick) }
+    if git_path(path, "REVERT_HEAD").is_some() { return .Some(.Revert) }
+    .None
+}
+
+priv fn short_head(path: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(path, ["rev-parse", "--short", "HEAD"]) ?? return .None
+    if !out.success() { return .None }
+    non_empty(out.stdout_trimmed())
+}
+
+priv fn unmerged(path: str) -> (Vec<proto.ConflictFile>, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["status", "--porcelain=v1", "--untracked-files=no", "--no-renames", "-z", "--"]
+    let ran = run_git(path, args)?
+    let out = ran.ok(args)?
+    let conflicts: Vec<proto.ConflictFile> = []
+    let truncated = out.truncated
+    for record in nul_records(out.stdout, out.truncated) {
+        if record.len() < 4 { continue }
+        let code = record[..2].clone()
+        if !is_unmerged(code) { continue }
+        if conflicts.len() >= MAX_CONFLICTS {
+            truncated = true
+            break
+        }
+        conflicts.push(proto.ConflictFile { path: record[3..].clone(), code })
+    }
+    (conflicts, truncated)
+}
+
+/// Branch, onto and progress from the rebase's own directory. Best effort: the files differ
+/// between backends and git versions, and a missing counter never fails a read that already
+/// knows the conflicts.
+priv fn read_rebase_progress(path: str, mut state: proto.RebaseState) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let dir = git_path(path, "rebase-merge") ?? git_path(path, "rebase-apply") ?? return
+    if read_state_file(std.path.join(dir, "head-name")) is .Some(name) {
+        let branch = after(name, "refs/heads/") ?? name
+        if !branch.is_empty() && branch != "detached HEAD" { state.branch = .Some(branch) }
+    }
+    if read_state_file(std.path.join(dir, "onto")) is .Some(onto) {
+        state.onto = .Some(short_commit(onto))
+    }
+    // `msgnum`/`end` is the merge backend, `next`/`last` the apply one.
+    let step = read_state_file(std.path.join(dir, "msgnum")) ?? read_state_file(std.path.join(dir, "next")) ?? ""
+    state.step = parse_u32(step)
+    let total = read_state_file(std.path.join(dir, "end")) ?? read_state_file(std.path.join(dir, "last")) ?? ""
+    state.total = parse_u32(total)
+}
+
+/// The first line of one of git's bookkeeping files, its size checked before it is read.
+priv fn read_state_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .File) || st.len == 0 || st.len > MAX_STATE_FILE_BYTES { return .None }
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    if bytes.len() > MAX_STATE_FILE_BYTES { return .None }
+    let first = std.text.from_utf8_lossy(bytes).lines().get_cloned(0) ?? return .None
+    non_empty(first.trim())
+}
+
+priv fn nothing_in_progress(flag: str) -> Error {
+    Error.CommandFailed { args: [flag.clone()], status: -1, stderr: "no rebase, merge, cherry-pick or revert is in progress" }
+}
+
+/// Refuse anything that is not a plain path inside the checkout.
+priv fn validate_relative(candidate: str) fails { Error } {
+    let reason: str = if candidate.trim().is_empty() {
+        "path is empty"
+    } else if candidate.starts_with("-") {
+        "path may not start with '-' (it would parse as a git option)"
+    } else if candidate.starts_with("/") {
+        "path must be relative to the worktree"
+    } else if candidate.split("/").contains("..") {
+        "path may not climb out of the worktree"
+    } else {
+        return
+    }
+    fail Error.CommandFailed { args: ["add", candidate.clone()], status: -1, stderr: "refusing to stage ${std.text.fmt_quoted(candidate)}: $reason" }
+}

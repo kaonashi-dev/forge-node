@@ -1,0 +1,157 @@
+namespace git
+
+/// `topic` conflicts with `main` on `a.txt`, and a rebase of it is left stopped.
+priv fn conflicting_repo(p: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    setup(p, ["init", "-q", "-b", "main"])?
+    identity(p)?
+    write(std.path.join(p, "a.txt"), "base\n")?
+    commit_all(p, "base")?
+    setup(p, ["checkout", "-qb", "topic"])?
+    write(std.path.join(p, "a.txt"), "topic\n")?
+    commit_all(p, "topic")?
+    setup(p, ["checkout", "-q", "main"])?
+    write(std.path.join(p, "a.txt"), "main\n")?
+    commit_all(p, "main")?
+    setup(p, ["checkout", "-q", "topic"])?
+    let stopped = run_git(p, ["rebase", "main"])?
+    assert !stopped.success()
+}
+
+test "a clean tree has no operation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let state = sequencer_state(dir.path())?
+        assert !state.in_progress()
+        assert state.conflicts.is_empty()
+        assert state.branch == .Some("main")
+    }
+}
+
+test "a stopped rebase reports its conflicts and progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        conflicting_repo(dir.path())?
+        let state = sequencer_state(dir.path())?
+        assert state.operation == .Some(.Rebase)
+        assert state.conflicts == [proto.ConflictFile { path: "a.txt", code: "UU" }]
+        // The branch being replayed, not the detached HEAD it replays onto.
+        assert state.branch == .Some("topic")
+        assert state.step == .Some(1) && state.total == .Some(1)
+        assert state.head.is_some()
+        assert (state.onto ?? "").len() == 7
+    }
+}
+
+test "continue stops again while paths are unmerged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        conflicting_repo(dir.path())?
+        match continue_sequencer(dir.path())? {
+            .Stopped { state, message } => {
+                assert state.conflicts.len() == 1
+                assert !message.is_empty()
+            }
+            .Finished(_) => assert false
+        }
+    }
+}
+
+// Continuing opens an editor for the message it already has; the pinned `GIT_EDITOR` is what
+// lets this finish instead of waiting out the budget.
+test "resolving and continuing finishes the rebase" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        conflicting_repo(p)?
+        write(std.path.join(p, "a.txt"), "resolved\n")?
+        mark_resolved(p, ["a.txt"])?
+        let staged = sequencer_state(p)?
+        assert staged.in_progress() && staged.conflicts.is_empty()
+        let continued = continue_sequencer(p)?
+        assert continued is .Finished(_)
+        assert !continued.state().in_progress()
+        assert continued.state().branch == .Some("topic")
+    }
+}
+
+test "abort puts the branch back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        conflicting_repo(p)?
+        abort_sequencer(p)?
+        assert !sequencer_state(p)?.in_progress()
+        assert read(std.path.join(p, "a.txt"))? == "topic\n"
+    }
+}
+
+test "a stopped merge is a merge, not a rebase" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        conflicting_repo(p)?
+        abort_sequencer(p)?
+        let merged = run_git(p, ["merge", "main"])?
+        assert !merged.success()
+        let state = sequencer_state(p)?
+        assert state.operation == .Some(.Merge)
+        assert state.conflicts.len() == 1
+        abort_sequencer(p)?
+        assert !sequencer_state(p)?.in_progress()
+    }
+}
+
+test "continue and abort refuse when nothing is in progress" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        let continued: Result<Continued, Error> = try continue_sequencer(dir.path())
+        assert continued.is_err()
+        let aborted: Result<(), Error> = try abort_sequencer(dir.path())
+        assert aborted.is_err()
+    }
+}
+
+test "resolving a literal filename does not stage matching paths" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        setup(p, ["init", "-q", "-b", "main"])?
+        identity(p)?
+        for name in ["[a].txt", "a.txt", "*.txt", "?.txt", ":(glob)**"] {
+            write(std.path.join(p, name), "base\n")?
+        }
+        commit_all(p, "base")?
+        for name in ["[a].txt", "a.txt", "*.txt", "?.txt", ":(glob)**"] {
+            write(std.path.join(p, name), "edited\n")?
+        }
+        for name in ["[a].txt", "*.txt", "?.txt", ":(glob)**"] {
+            setup(p, ["reset", "--quiet"])?
+            mark_resolved(p, [name.clone()])?
+            let staged = run_git(p, ["diff", "--cached", "--name-only", "-z"])?
+            assert staged.stdout == "$name\u{0}"
+        }
+    }
+}
+
+test "a path that could be an option or climb out is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for bad in ["--force", "../outside.txt", "/etc/passwd", " "] {
+            let got: Result<(), Error> = try mark_resolved(dir.path(), [bad.clone()])
+            assert got.is_err()
+        }
+        let none: Result<(), Error> = try mark_resolved(dir.path(), [])
+        assert none.is_err()
+    }
+}

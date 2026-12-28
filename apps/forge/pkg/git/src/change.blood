@@ -1,0 +1,122 @@
+/// The working tree's change for the commit dialog and a commit-message draft, local commits,
+/// and `push`, which opens a socket and is only ever a person's explicit request.
+namespace git
+
+/// Patch text sent over IPC or into a commit-message prompt.
+pub const MAX_PATCH_BYTES: u64 = 48 * 1024
+
+/// Changed paths listed.
+pub const MAX_FILES: u64 = 200
+
+/// Status and a bounded patch for `repo`.
+pub fn change_context(repo: str) -> proto.ChangeContext needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let st = status(repo)?
+    let files = list_changed_files(repo)?
+    let (patch, truncated) = collect_patch(repo)?
+    proto.ChangeContext {
+        branch: st.branch.clone()
+        default_branch: default_branch(repo) ?? .None
+        dirty: st.dirty
+        ahead: st.ahead
+        behind: st.behind
+        files
+        patch
+        truncated
+    }
+}
+
+/// Stage everything (`add -A`: deletions and untracked files too; the dialog has no staging)
+/// and commit with `message`; answers the new commit.
+pub fn commit(repo: str, message: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let message = message.trim()
+    if message.is_empty() {
+        fail Error.CommandFailed { args: ["commit"], status: -1, stderr: "commit message is empty" }
+    }
+    let add = ["add", "-A"]
+    let added = run_git(repo, add)?
+    let _ = added.ok(add)?
+    let args = ["commit", "-m", message]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?
+    match (try tip(repo)) {
+        .Ok(sha) => sha.clone()
+        .Err(_) => out.stdout_trimmed()
+    }
+}
+
+/// Create `branch` at HEAD and switch to it, carrying uncommitted changes.
+pub fn switch_new_branch(repo: str, branch: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    validate_branch_name(branch)?
+    let args = ["switch", "-c", branch.clone()]
+    let ran = run_git(repo, args)?
+    let _ = ran.ok(args)?
+}
+
+/// Push the current branch to `remote`, setting its upstream. A detached HEAD is refused
+/// rather than guessed at.
+pub fn push(repo: str, remote: str, timeout_ms: Option<u64>) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    refuse_remote(remote)?
+    let branch = current_branch(repo)? ?? fail Error.CommandFailed { args: ["push"], status: -1, stderr: "detached HEAD: refuse to push without an explicit ref" }
+    let args = ["push", "-u", "--", remote.clone(), branch]
+    let ran = run_git_network(repo, args, timeout_ms ?? GIT_NETWORK_TIMEOUT_MS)?
+    let _ = ran.ok(args)?
+}
+
+/// Subjects of the last `limit` non-merge commits on HEAD, newest first; none when unborn.
+pub fn recent_subjects(repo: str, limit: u64) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["log", "-n$limit", "--no-merges", "--format=%s"])?
+    let subjects: Vec<str> = []
+    if !out.success() { return subjects }
+    for line in out.stdout.lines() {
+        let s = line.trim()
+        if !s.is_empty() { subjects.push(s) }
+    }
+    subjects
+}
+
+priv fn tip(repo: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["rev-parse", "HEAD"]
+    let ran = run_git(repo, args)?
+    ran.ok(args)?.stdout_trimmed()
+}
+
+priv fn list_changed_files(repo: str) -> Vec<proto.ChangeFile> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["status", "--porcelain"]
+    let ran = run_git(repo, args)?
+    let out = ran.ok(args)?.complete()?
+    let files: Vec<proto.ChangeFile> = []
+    for line in out.stdout.lines() {
+        if line.len() < 4 { continue }
+        let path = line[3..].trim()
+        if path.is_empty() { continue }
+        files.push(proto.ChangeFile { path, status: line[..2].trim() })
+        if files.len() >= MAX_FILES { break }
+    }
+    files
+}
+
+/// Staged then unstaged, so a draft sees both; untracked content is only named by path, since
+/// diffing every untracked file is unbounded.
+priv fn collect_patch(repo: str) -> (str, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let patch = ""
+    let truncated = false
+    let reads: Vec<Vec<str>> = [["diff", "--cached", "--"], ["diff", "--"]]
+    for args in reads {
+        // One byte past what is left, so a patch that fills the rest exactly is not mistaken
+        // for one that overflowed it.
+        let room: u64 = if patch.len() > MAX_PATCH_BYTES { 0 } else { MAX_PATCH_BYTES + 1 - patch.len() }
+        let (out, cut) = run_git_prefix(repo, args, room)?
+        // An empty repository with no commits fails `diff --cached`.
+        if !cut && !out.success() { continue }
+        if !out.stdout.is_empty() {
+            if !patch.is_empty() { patch.push("\n") }
+            patch.push(out.stdout)
+        }
+        if cut || patch.len() > MAX_PATCH_BYTES {
+            patch = clip_utf8(patch, MAX_PATCH_BYTES)
+            truncated = true
+            break
+        }
+    }
+    (patch, truncated)
+}
