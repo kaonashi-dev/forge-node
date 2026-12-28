@@ -6,6 +6,9 @@
 #
 #   scripts/blood-app          # dist/blood/Forge Node Blood.app and ForgeNodeBlood-<ver>.zip
 #   scripts/blood-app --open   # build, then open it
+#   scripts/blood-app --blood-daemon [--open]
+#                              # bundle the Blood daemon and forgectl (apps/forge)
+#                              # instead of the Rust ones
 #
 # The app keeps its own data in ~/.forge-node-blood (FORGE_BLOOD_HOME
 # overrides) and starts its own daemon there: this checkout's daemon could
@@ -16,12 +19,15 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 open_after=0
-case "${1:-}" in
-  --open) open_after=1 ;;
-  "") ;;
-  -h|--help) sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) printf 'blood-app: unknown argument %s\n' "$1" >&2; exit 2 ;;
-esac
+blood_daemon=0
+for arg in "$@"; do
+  case "$arg" in
+    --open) open_after=1 ;;
+    --blood-daemon) blood_daemon=1 ;;
+    -h|--help) sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'blood-app: unknown argument %s\n' "$arg" >&2; exit 2 ;;
+  esac
+done
 
 die() { printf 'blood-app: %s\n' "$*" >&2; exit 1; }
 [ "$(uname -s)" = "Darwin" ] || die "macOS only"
@@ -31,8 +37,16 @@ version="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=
 
 export SDKROOT="${SDKROOT:-$("$root/scripts/macos-sdk")}"
 
-printf '==> forge-daemon and forgectl (release)\n'
-env -u CARGO_TARGET_DIR cargo build --release -p daemon --bin forge-daemon -p forge-ctl --bin forgectl
+if [ "$blood_daemon" -eq 1 ]; then
+  printf '==> forge-daemon and forgectl (Blood, release)\n'
+  blood="${BLOOD:-$HOME/.blood/bin/blood}"
+  (cd apps/forge && "$blood" build daemon.main -o target/forge-daemon && "$blood" build forgectl.main -o target/forgectl)
+  daemon_bins=(apps/forge/target/forge-daemon apps/forge/target/forgectl)
+else
+  printf '==> forge-daemon and forgectl (release)\n'
+  env -u CARGO_TARGET_DIR cargo build --release -p daemon --bin forge-daemon -p forge-ctl --bin forgectl
+  daemon_bins=(target/release/forge-daemon target/release/forgectl)
+fi
 
 printf '==> forge-editor (release)\n'
 "$root/scripts/dev" editor build
@@ -45,7 +59,7 @@ app="$out/Forge Node Blood.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp apps/blood/target/forge-blood "$app/Contents/MacOS/forge-blood"
-cp target/release/forge-daemon target/release/forgectl apps/editor/target/forge-editor "$app/Contents/MacOS/"
+cp "${daemon_bins[@]}" apps/editor/target/forge-editor "$app/Contents/MacOS/"
 cp -R apps/blood/target/fonts apps/blood/target/icons "$app/Contents/Resources/"
 cp assets/icon/forge.icns "$app/Contents/Resources/forge.icns"
 
