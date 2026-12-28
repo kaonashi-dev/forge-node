@@ -1,0 +1,119 @@
+namespace agents.history
+
+/// Entries a bounded walk visits before it stops.
+const MAX_WALK_ENTRIES: u64 = 20_000
+const CURSOR_META_LIMIT: u64 = 4096
+
+/// Files under `dir`, at most `depth` directories down, that `accepts` keeps: newest first,
+/// at most `limit`, and no more than `MAX_WALK_ENTRIES` entries visited.
+pub fn bounded_files(dir: str, depth: u64, accepts: str -> bool, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let remaining: u64 = MAX_WALK_ENTRIES
+    let pending: Vec<(str, u64)> = [(dir.clone(), depth)]
+    while (try pending.pop()) is .Ok(next) {
+        let entries = std.sys.Fs.list(next.0) catch { _ => continue }
+        for e in entries {
+            if remaining == 0 { break }
+            remaining -= 1
+            let path = std.path.join(next.0, e.name)
+            if e.kind is .Dir && next.1 > 0 {
+                pending.push((path, next.1 - 1))
+            } else if e.kind is .File && accepts(path) {
+                found.push(path)
+            }
+        }
+    }
+    let ranked: Vec<(i64, str)> = []
+    for path in found { ranked.push((file_mtime(path) ?? std.i64.MIN, path.clone())) }
+    ranked.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<str> = []
+    for r in ranked {
+        if out.len() >= limit { break }
+        out.push(r.1.clone())
+    }
+    out
+}
+
+pub fn root_for(cwd: str, roots: [Root]) -> Option<Root> needs { std.sys.Fs } {
+    for root in roots {
+        if same_path(cwd, root.path) { return .Some(root.clone()) }
+    }
+    .None
+}
+
+/// A card from metadata a provider keeps beside its transcript.
+pub fn bounded_session(provider: str, id: str, path: str, root: Root, scan: Scan) -> proto.ExternalAgentSession needs { std.sys.Fs, std.sys.Clock } {
+    let started = scan.first_ts ?? file_mtime(path) ?? now_ns()
+    let title = if scan.ai_title is .Some(t) && non_empty(t) is .Some(clean) {
+        truncate_title(clean)
+    } else if scan.first_user is .Some(u) {
+        truncate_title(u)
+    } else {
+        id.clone()
+    }
+    let preview: Option<str> = if scan.last_assistant is .Some(a) { .Some(fold_preview(a)) } else { .None }
+    proto.ExternalAgentSession {
+        session_id: id.clone()
+        project_id: root.project_id
+        workspace_id: root.workspace_id
+        provider: provider.clone()
+        title
+        branch: scan.branch.clone()
+        preview
+        model: scan.model.clone()
+        message_count: scan.messages
+        subagent_count: 0
+        transcript_path: path.clone()
+        store: .File
+        started_at: ts(started)
+        last_activity: ts(scan.last_ts ?? started)
+    }
+}
+
+/// Cursor chats recorded for any of `roots` under `<store>/chats/<workspace hash>/<id>/meta.json`,
+/// at most `SCAN_LIMIT` per checkout.
+pub fn discover_cursor(store: str, roots: [Root], mut out: Vec<proto.ExternalAgentSession>) needs { std.sys.Fs, std.sys.Clock } {
+    let files = bounded_files(std.path.join(store, "chats"), 2, { p => file_name(p) == "meta.json" }, CURSOR_META_LIMIT)
+    let counts: Map<str, u64> = Map.new()
+    for path in files {
+        let .Some(meta) = read_json(path) else { continue }
+        if json_bool(meta, "hasConversation") != .Some(true) { continue }
+        let .Some(cwd) = agents.json_str(meta, "cwd") else { continue }
+        let .Some(root) = root_for(cwd, roots) else { continue }
+        let count = counts.lookup(root.path) ?? 0
+        if count >= SCAN_LIMIT { continue }
+        let .Some(parent) = parent_of(path) else { continue }
+        let id = file_name(parent)
+        let prompts = cursor_turns(path, std.u64.MAX)
+        let first_user: Option<str> = if prompts.is_empty() { .None } else { .Some(truncate_title(prompts[0].text)) }
+        let first_ts: Option<i64> = if json_i64(meta, "createdAtMs") is .Some(ms) { millis_to_ns(ms) } else { .None }
+        let last_ts: Option<i64> = if json_i64(meta, "updatedAtMs") is .Some(ms) { millis_to_ns(ms) } else { .None }
+        let scan = Scan {
+            ai_title: agents.json_str(meta, "title")
+            first_user
+            messages: clamp_u32(prompts.len())
+            first_ts
+            last_ts
+        }
+        out.push(bounded_session(CURSOR_PROVIDER, id, path, root, scan))
+        counts.insert(root.path.clone(), count + 1)
+    }
+}
+
+/// Cursor encrypts its conversation blobs; the prompt history beside them is readable but is
+/// only a partial transcript, newest prompt first on disk.
+pub fn cursor_turns(meta: str, limit: u64) -> Vec<Turn> needs { std.sys.Fs } {
+    let .Some(dir) = parent_of(meta) else { return [] }
+    let .Some(value) = read_json(std.path.join(dir, "prompt_history.json")) else { return [] }
+    if !value.is_array() { return [] }
+    let turns: Vec<Turn> = []
+    for i in 0..value.len() {
+        if turns.len() >= limit { break }
+        let .Some(item) = value.at_view(i) else { continue }
+        let .Some(text) = item.as_str() else { continue }
+        if text.trim().is_empty() || text.starts_with("/") { continue }
+        turns.push(Turn { speaker: USER_SPEAKER, text })
+    }
+    turns.reverse()
+    turns
+}

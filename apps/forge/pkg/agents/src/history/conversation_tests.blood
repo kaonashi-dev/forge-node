@@ -1,0 +1,152 @@
+namespace agents.history
+
+priv fn c_user(uuid: str, text: str) -> str {
+    "{\"type\":\"user\",\"uuid\":\"$uuid\",\"cwd\":\"/repo\",\"message\":{\"role\":\"user\",\"content\":${agents.json_quote(text)}}}"
+}
+
+priv fn c_tool_result(uuid: str) -> str {
+    "{\"type\":\"user\",\"uuid\":\"$uuid\",\"toolUseResult\":{\"stdout\":\"ok\"},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"ok\"}]}}"
+}
+
+priv fn c_assistant(id: str, block: str) -> str {
+    "{\"type\":\"assistant\",\"uuid\":${agents.json_quote("$id-$block")},\"cwd\":\"/repo\",\"message\":{\"id\":\"$id\",\"role\":\"assistant\",\"content\":[$block]}}"
+}
+
+priv fn c_text(text: str) -> str { "{\"type\":\"text\",\"text\":${agents.json_quote(text)}}" }
+
+priv fn c_tool(id: str, name: str, input: str) -> str { "{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":$input}" }
+
+priv const THINKING: str = "{\"type\":\"thinking\",\"thinking\":\"hmm\"}"
+
+priv fn read_lines(lines: Vec<str>, max_turns: u32, max_bytes: u32) -> proto.SessionConversation needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("conv")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(dir.path(), "run.jsonl")
+    let body: str = ""
+    for line in lines {
+        body.push(line)
+        body.push("\n")
+    }
+    put(path, body)?
+    read_conversation(new_id(), "claude", path, max_turns, max_bytes)
+}
+
+priv fn roles_and_text(c: proto.SessionConversation) -> Vec<(proto.TurnRole, str)> {
+    let out: Vec<(proto.TurnRole, str)> = []
+    for turn in c.turns { out.push((turn.role, turn.text.clone())) }
+    out
+}
+
+test "assistant records merge into one turn with their tools" {
+    provide { std.sys.Host } {
+        let c = read_lines([
+            c_user("u1", "fix the test")
+            c_assistant("m1", THINKING)
+            c_assistant("m1", c_text("Looking."))
+            c_assistant("m1", c_tool("t1", "Read", "{\"file_path\":\"/repo/src/lib.rs\"}"))
+            c_tool_result("r1")
+            c_assistant("m2", c_tool("t2", "Bash", "{\"command\":\"cargo test\\n  --workspace\",\"description\":\"run\"}"))
+            c_tool_result("r2")
+            c_assistant("m3", c_text("Fixed."))
+            c_user("u2", "thanks")
+        ], DEFAULT_CONVERSATION_TURNS, DEFAULT_CONVERSATION_BYTES)?
+        assert c.available
+        assert !c.truncated
+        assert roles_and_text(c) == [(.User, "fix the test"), (.Agent, "Looking.\n\nFixed."), (.User, "thanks")]
+        assert c.turns[1].tools == ["Read src/lib.rs", "Bash: cargo test --workspace"]
+    }
+}
+
+test "a resumed transcript does not repeat its copied records" {
+    provide { std.sys.Host } {
+        let turn: Vec<str> = [
+            c_user("u1", "hello")
+            c_assistant("m1", c_text("Hi."))
+            c_assistant("m1", c_tool("t1", "Grep", "{\"pattern\":\"fn main\"}"))
+        ]
+        let lines: Vec<str> = turn.clone()
+        for line in turn { lines.push(line.clone()) }
+        lines.push(c_user("u2", "again"))
+        lines.push(c_assistant("m2", c_text("Hi again.")))
+        let c = read_lines(lines, DEFAULT_CONVERSATION_TURNS, DEFAULT_CONVERSATION_BYTES)?
+        assert roles_and_text(c) == [(.User, "hello"), (.Agent, "Hi."), (.User, "again"), (.Agent, "Hi again.")]
+        assert c.turns[1].tools == ["Grep fn main"]
+    }
+}
+
+test "a thinking only reply is not a turn" {
+    provide { std.sys.Host } {
+        let c = read_lines([c_user("u1", "think"), c_assistant("m1", THINKING)], DEFAULT_CONVERSATION_TURNS, DEFAULT_CONVERSATION_BYTES)?
+        assert roles_and_text(c) == [(.User, "think")]
+    }
+}
+
+test "the turn limit keeps the newest and says so" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for n in 0..5 {
+            lines.push(c_user("u$n", "q$n"))
+            lines.push(c_assistant("m$n", c_text("a$n")))
+        }
+        let exact = read_lines(lines, 10, DEFAULT_CONVERSATION_BYTES)?
+        assert exact.turns.len() == 10
+        assert !exact.truncated
+        let tail = read_lines(lines, 3, DEFAULT_CONVERSATION_BYTES)?
+        assert tail.truncated
+        assert roles_and_text(tail) == [(.Agent, "a3"), (.User, "q4"), (.Agent, "a4")]
+    }
+}
+
+test "the byte budget stops at a whole turn and cuts only the newest" {
+    provide { std.sys.Host } {
+        let accents = "é".repeat(20)
+        let lines: Vec<str> = [c_user("u1", "first question"), c_assistant("m1", c_text("an older answer")), c_user("u2", accents)]
+        let c = read_lines(lines, DEFAULT_CONVERSATION_TURNS, 25)?
+        assert c.truncated
+        // The older turns do not fit beside it, and the cut lands on a character boundary.
+        assert c.turns.len() == 1
+        assert c.turns[0].text == "é".repeat(12)
+        let roomy = read_lines(lines, DEFAULT_CONVERSATION_TURNS, 55)?
+        assert roomy.truncated
+        assert roles_and_text(roomy) == [(.Agent, "an older answer"), (.User, accents)]
+    }
+}
+
+test "tool lines are one capped line relative to the checkout" {
+    provide { std.sys.Host } {
+        let long = "x ".repeat(200)
+        let c = read_lines([
+            c_assistant("m1", c_tool("t1", "Bash", "{\"command\":${agents.json_quote(long)}}"))
+            c_assistant("m1", c_tool("t2", "TodoWrite", "{\"todos\":[]}"))
+            c_assistant("m1", c_tool("t3", "Edit", "{\"file_path\":\"/elsewhere/a.rs\"}"))
+        ], DEFAULT_CONVERSATION_TURNS, DEFAULT_CONVERSATION_BYTES)?
+        let tools = c.turns[0].tools
+        assert std.text.char_count(tools[0]) == TOOL_LINE_CHARS + 1
+        assert tools[0].starts_with("Bash: x x") && tools[0].ends_with("…")
+        assert tools[1] == "TodoWrite"
+        assert tools[2] == "Edit /elsewhere/a.rs"
+    }
+}
+
+test "an oversized record marks the read truncated" {
+    provide { std.sys.Host } {
+        let huge = "y".repeat(MAX_RECORD_BYTES + 1)
+        let c = read_lines([c_user("u1", "hi"), c_assistant("m1", c_text(huge))], DEFAULT_CONVERSATION_TURNS, DEFAULT_CONVERSATION_BYTES)?
+        assert c.truncated
+        assert roles_and_text(c) == [(.User, "hi")]
+    }
+}
+
+test "other providers and missing files are unavailable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("conv")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "run.jsonl")
+        put(path, c_user("u1", "hi"))?
+        let id = new_id()
+        assert !read_conversation(id, "opencode", path, 10, 1024).available
+        assert !read_conversation(id, "claude", std.path.join(dir.path(), "gone"), 10, 1024).available
+        assert !read_conversation(id, "claude", dir.path(), 10, 1024).available
+        assert read_conversation(id, "claude", path, 10, 1024).available
+    }
+}

@@ -5,5 +5,6 @@ Package {
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../proto" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }
