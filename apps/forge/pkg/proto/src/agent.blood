@@ -1,0 +1,860 @@
+namespace proto
+
+// Agent descriptors and the runtime types used to launch and detect them. Built-ins are
+// constructed in the agents package. `PtySize` lives with the terminal types.
+
+/// `env` is the complete environment, not an incremental overlay.
+@derive(Eq, Show)
+pub struct SpawnSpec {
+    /// Absolute, already-resolved program path.
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: Vec<(str, str)>
+}
+
+@derive(Copy, Eq, Show)
+pub enum EnvSource {
+    /// Parsed from `$SHELL -l -i -c env` between sentinels.
+    LoginShell
+    /// The daemon's environment plus well-known PATH entries.
+    ProcessFallback
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEnvironment {
+    pub shell: str
+    pub vars: Vec<(str, str)>
+    pub path_entries: Vec<str>
+    pub resolved_at: Timestamp
+    pub source: EnvSource
+}
+
+/// The first value set for `key`.
+pub fn ResolvedEnvironment.get(e: ResolvedEnvironment, key: view str) -> Option<str> {
+    for pair in e.vars {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct LaunchAgentRequest {
+    pub provider_id: str
+    pub cwd: str
+    pub extra_args: Vec<str>
+    pub executable_override: Option<str>
+    /// Provider-owned transcript id, not a Forge session id.
+    pub resume_session_id: Option<str>
+    /// Refused for a provider that declares no `PromptStyle`.
+    pub initial_prompt: Option<str>
+    /// Refused rather than downgraded if the provider declares no `ReviewStyle`.
+    pub read_only: bool = false
+    pub options: AgentLaunchOptions = AgentLaunchOptions {}
+    /// Requires `read_only` and a provider that declares `StructuredReviewStyle`.
+    pub structured_review: Option<StructuredReview> = .None
+}
+
+@derive(Eq, Show)
+pub struct StructuredReview {
+    pub session_id: str
+    pub add_dir: str
+    pub slice: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct AgentLaunchOptions {
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct FlagSpec {
+    pub flag: str
+}
+
+@derive(Eq, Show)
+pub enum EffortSpelling {
+    Flag(str)
+    ModelSuffix
+}
+
+@derive(Eq, Show)
+pub struct EffortSpec {
+    pub spelling: EffortSpelling
+    pub allowed: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum DetectionStatus {
+    Installed { executable: str, version: Option<str> }
+    NotFound
+    Rejected { candidate: str, reason: str }
+    ProbeTimeout
+}
+
+pub fn DetectionStatus.is_installed(s: DetectionStatus) -> bool { s is .Installed { .. } }
+
+/// A CLI that prints one JSON usage object on stdout:
+/// `{ "used_fraction": 0.42, "window": "5h", "resets_at": "2026-08-22T18:00:00Z" }`.
+/// Anything else reports no usage rather than a wrong number.
+@derive(Eq, Show)
+pub struct UsageProbe {
+    /// Arguments that make the CLI print the usage document.
+    pub args: Vec<str>
+    /// Hard timeout, like the version probe's.
+    pub timeout_ms: u64
+}
+
+/// Whole percentages keep wire equality; usage beyond the allowance is capped at 100.
+@derive(Eq, Show)
+pub struct UsageWindow {
+    /// `0..=100`.
+    pub used_percent: u8
+    /// Human label for the window: `5h`, `week`.
+    pub window: str
+    pub resets_at: Option<Timestamp>
+}
+
+/// Empty `windows` means no reading, not zero usage.
+@derive(Eq, Show)
+pub struct ProviderUsage {
+    pub provider_id: str
+    /// The account whose allowance was read; none selects the provider's default.
+    pub profile_id: Option<Id> = .None
+    /// In display order.
+    pub windows: Vec<UsageWindow>
+    /// When the reading was taken, so a stale reading can be shown as stale.
+    pub collected_at: Timestamp
+}
+
+/// Ignores `collected_at` so unchanged readings do not trigger broadcasts.
+pub fn ProviderUsage.same_reading(a: ProviderUsage, b: ProviderUsage) -> bool {
+    a.provider_id == b.provider_id && a.profile_id == b.profile_id && a.windows == b.windows
+}
+
+/// The account this reading belongs to: one provider can report several.
+pub fn ProviderUsage.account(u: ProviderUsage) -> (str, Option<Id>) { (u.provider_id.clone(), u.profile_id) }
+
+@derive(Eq, Show)
+pub enum UsageSource {
+    /// Run a CLI that prints the documented usage JSON on stdout.
+    Cli(UsageProbe)
+    /// Read Claude's local credentials and call the Anthropic usage endpoint.
+    ClaudeOauth
+}
+
+@derive(Eq, Show)
+pub struct DetectionResult {
+    pub provider_id: str
+    pub status: DetectionStatus
+    pub checked_at: Timestamp
+}
+
+@derive(Eq, Show)
+pub struct VersionProbe {
+    /// Typically `["--version"]`.
+    pub args: Vec<str>
+    /// Such as `cursor`, to reject an unrelated `agent` binary.
+    pub expect_substring: Option<str>
+    pub timeout_ms: u32
+}
+
+/// Informational flags derived from the descriptor's declared launch styles.
+@derive(Copy, Eq, Show)
+pub struct AgentCapabilities {
+    pub interactive_tui: bool
+    pub supports_initial_prompt: bool
+    pub supports_resume: bool
+    pub supports_review: bool = false
+    /// Can draft a commit message in one non-interactive run.
+    pub supports_commit_message: bool = false
+}
+
+/// Prompts are passed as one argument, never interpolated into a shell command.
+@derive(Eq, Show)
+pub enum PromptStyle {
+    /// The last positional argument: `claude "<prompt>"`.
+    Positional
+    /// After a flag: `<cli> --prompt "<prompt>"`.
+    Flag { flag: str }
+}
+
+/// The arguments that carry `prompt`, in the order they must appear.
+pub fn PromptStyle.args(s: PromptStyle, prompt: view str) -> Vec<str> {
+    match s {
+        .Positional => [prompt.to_owned()]
+        .Flag(flag) => [flag.clone(), prompt.to_owned()]
+    }
+}
+
+/// Provider-owned read-only flags; an absent declaration forbids review launches.
+@derive(Eq, Show)
+pub struct ReviewStyle {
+    /// In order.
+    pub args: Vec<str>
+    /// What the provider calls that mode.
+    pub label: str
+}
+
+/// The flags a structured review needs; none on a descriptor refuses one.
+@derive(Eq, Show)
+pub struct StructuredReviewStyle {
+    /// Empty for one-shot CLIs that print their answer instead of naming a transcript.
+    pub session_id_flag: str
+    pub add_dir_flag: str
+    /// How the agent loads a skill by name; none for a provider without skills.
+    pub skill_tool: Option<str> = .None
+}
+
+pub fn StructuredReviewStyle.prints_answer(s: StructuredReviewStyle) -> bool { s.session_id_flag.is_empty() }
+
+@derive(Eq, Show)
+pub enum ResumeStyle {
+    /// A flag carrying the id: `claude --resume <id>`, `opencode --session <id>`.
+    Flag { flag: str }
+}
+
+/// The arguments that re-enter `session_id`, in the order they must appear.
+pub fn ResumeStyle.args(s: ResumeStyle, session_id: view str) -> Vec<str> {
+    match s {
+        .Flag(flag) => [flag.clone(), session_id.to_owned()]
+    }
+}
+
+@derive(Eq, Show)
+pub struct AgentDescriptor {
+    pub id: str
+    pub display_name: str
+    /// Candidate binary names in order of preference.
+    pub binary_candidates: Vec<str>
+    pub default_args: Vec<str>
+    pub version_probe: VersionProbe
+    /// None means no usage is reported for this provider.
+    pub usage_source: Option<UsageSource>
+    /// None means it offers no way to, so its history is read-only.
+    pub resume: Option<ResumeStyle>
+    /// None means it only takes a prompt typed into its TUI.
+    pub prompt: Option<PromptStyle>
+    /// None means nothing may launch it for a review.
+    pub review: Option<ReviewStyle> = .None
+    pub structured_review: Option<StructuredReviewStyle> = .None
+    pub capabilities: AgentCapabilities
+    /// None forbids profile-specific config directories.
+    pub config_dir: Option<ConfigDirSpec>
+    pub model: Option<FlagSpec> = .None
+    pub effort: Option<EffortSpec> = .None
+}
+
+/// Every declared variable is set to the profile's directory.
+@derive(Eq, Show)
+pub struct ConfigDirSpec {
+    pub vars: Vec<str>
+    /// One line of help under the field.
+    pub help: str
+}
+
+@derive(Eq, Show)
+pub struct AgentProfile {
+    pub id: Id
+    pub provider_id: str
+    /// What the user calls it: `Personal`, `Work`.
+    pub name: str
+    /// Program to run instead of the detected binary; a bare name is looked up on the login-shell
+    /// PATH. None inherits the detected one.
+    pub executable: Option<str>
+    /// The account this profile logs into, stored as typed and resolved against `$HOME` at launch.
+    pub config_dir: Option<str>
+    /// Appended after the descriptor's `default_args`.
+    pub args: Vec<str>
+    pub created_at: Timestamp
+}
+
+/// Variables a profile may never set: Forge owns the terminal contract with the child process.
+pub const RESERVED_PROFILE_VARS: [str; 11] = [
+    "TERM"
+    "TERMINFO"
+    "COLORTERM"
+    "FORGE_SESSION_ID"
+    "FORGE_WORKSPACE"
+    "FORGE_SOCKET"
+    "FORGE_RUN_ID"
+    "FORGE_TASK_ID"
+    "FORGE_ATTEMPT_ID"
+    "FORGE_REVIEW_ID"
+    "FORGECTL_JSON"
+]
+
+pub fn AgentProfile.is_reserved_var(name: view str) -> bool {
+    for reserved in RESERVED_PROFILE_VARS {
+        if reserved == name { return true }
+    }
+    false
+}
+
+/// The absolute directory `dir` names for a user whose home is `home`. The daemon's working
+/// directory is `/` under launchd, so a relative directory is the home's, and `~` is expanded
+/// because no shell ever sees the text.
+pub fn AgentProfile.resolve_config_dir(dir: view str, home: view str) -> str {
+    if dir == "~" { return home.to_owned() }
+    if dir.starts_with("~/") {
+        let rest: str = dir[2..]
+        let skip: u64 = 0
+        while skip < rest.len() && rest.byte(skip) == '/' { skip += 1 }
+        return path_join(home, rest[skip..])
+    }
+    if dir.starts_with("/") { return dir.to_owned() }
+    path_join(home, dir)
+}
+
+/// `Path::join`: an absolute `rest` replaces `base`, and an empty one leaves a trailing slash.
+priv fn path_join(base: view str, rest: view str) -> str {
+    if rest.starts_with("/") { return rest.to_owned() }
+    let out: str = base.to_owned()
+    if !out.ends_with("/") { out.push("/") }
+    out.push(rest)
+    out
+}
+
+@derive(Eq, Show)
+pub enum ChildWorkspacePolicy {
+    SameWorkspace
+    NewManagedWorktree { branch_hint: Option<str>, base: Option<str> }
+    ExistingWorkspace(Id)
+}
+
+// ---- Wire
+
+impl Wire for SpawnSpec {
+    fn write(x: SpawnSpec, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "program", x.program)?
+        put(mut w, "args", x.args)?
+        put(mut w, "cwd", x.cwd)?
+        put(mut w, "env", x.env)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SpawnSpec fails { WireError } {
+        expect_struct(d, n, "SpawnSpec", 4)?
+        SpawnSpec {
+            program: req(d, n, "program", 0)?
+            args: req(d, n, "args", 1)?
+            cwd: req(d, n, "cwd", 2)?
+            env: req(d, n, "env", 3)?
+        }
+    }
+}
+
+impl Wire for EnvSource {
+    fn write(x: EnvSource, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .LoginShell => put_unit(mut w, "LoginShell")?
+            .ProcessFallback => put_unit(mut w, "ProcessFallback")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EnvSource fails { WireError } {
+        let v = variant(d, n, "EnvSource")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "LoginShell" => .LoginShell
+            "ProcessFallback" => .ProcessFallback
+            _ => fail unknown_variant("EnvSource", v.name)
+        }
+    }
+}
+
+impl Wire for ResolvedEnvironment {
+    fn write(x: ResolvedEnvironment, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "shell", x.shell)?
+        put(mut w, "vars", x.vars)?
+        put(mut w, "path_entries", x.path_entries)?
+        put(mut w, "resolved_at", x.resolved_at)?
+        put(mut w, "source", x.source)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ResolvedEnvironment fails { WireError } {
+        expect_struct(d, n, "ResolvedEnvironment", 5)?
+        ResolvedEnvironment {
+            shell: req(d, n, "shell", 0)?
+            vars: req(d, n, "vars", 1)?
+            path_entries: req(d, n, "path_entries", 2)?
+            resolved_at: req(d, n, "resolved_at", 3)?
+            source: req(d, n, "source", 4)?
+        }
+    }
+}
+
+impl Wire for LaunchAgentRequest {
+    fn write(x: LaunchAgentRequest, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 9)
+        put(mut w, "provider_id", x.provider_id)?
+        put(mut w, "cwd", x.cwd)?
+        put(mut w, "extra_args", x.extra_args)?
+        put(mut w, "executable_override", x.executable_override)?
+        put(mut w, "resume_session_id", x.resume_session_id)?
+        put(mut w, "initial_prompt", x.initial_prompt)?
+        put(mut w, "read_only", x.read_only)?
+        put(mut w, "options", x.options)?
+        put(mut w, "structured_review", x.structured_review)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> LaunchAgentRequest fails { WireError } {
+        expect_struct(d, n, "LaunchAgentRequest", 9)?
+        LaunchAgentRequest {
+            provider_id: req(d, n, "provider_id", 0)?
+            cwd: req(d, n, "cwd", 1)?
+            extra_args: req(d, n, "extra_args", 2)?
+            executable_override: opt(d, n, "executable_override", 3)?
+            resume_session_id: opt(d, n, "resume_session_id", 4)?
+            initial_prompt: opt(d, n, "initial_prompt", 5)?
+            read_only: def(d, n, "read_only", 6, false)?
+            options: def(d, n, "options", 7, AgentLaunchOptions {})?
+            structured_review: def(d, n, "structured_review", 8, .None)?
+        }
+    }
+}
+
+impl Wire for StructuredReview {
+    fn write(x: StructuredReview, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "session_id", x.session_id)?
+        put(mut w, "add_dir", x.add_dir)?
+        put(mut w, "slice", x.slice)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> StructuredReview fails { WireError } {
+        expect_struct(d, n, "StructuredReview", 3)?
+        StructuredReview {
+            session_id: req(d, n, "session_id", 0)?
+            add_dir: req(d, n, "add_dir", 1)?
+            slice: def(d, n, "slice", 2, .None)?
+        }
+    }
+}
+
+impl Wire for AgentLaunchOptions {
+    fn write(x: AgentLaunchOptions, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "model", x.model)?
+        put(mut w, "effort", x.effort)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentLaunchOptions fails { WireError } {
+        expect_struct(d, n, "AgentLaunchOptions", 2)?
+        AgentLaunchOptions {
+            model: opt(d, n, "model", 0)?
+            effort: opt(d, n, "effort", 1)?
+        }
+    }
+}
+
+impl Wire for FlagSpec {
+    fn write(x: FlagSpec, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 1)
+        put(mut w, "flag", x.flag)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FlagSpec fails { WireError } {
+        expect_struct(d, n, "FlagSpec", 1)?
+        FlagSpec { flag: req(d, n, "flag", 0)? }
+    }
+}
+
+impl Wire for EffortSpelling {
+    fn write(x: EffortSpelling, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Flag(flag) => {
+                put_variant(mut w, "Flag")?
+                emit(flag, mut w)?
+            }
+            .ModelSuffix => put_unit(mut w, "ModelSuffix")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EffortSpelling fails { WireError } {
+        let v = variant(d, n, "EffortSpelling")?
+        match v.name {
+            "Flag" => .Flag(take(d, payload(v, v.name)?)?)
+            "ModelSuffix" => {
+                unit_payload(d, v, v.name)?
+                .ModelSuffix
+            }
+            _ => fail unknown_variant("EffortSpelling", v.name)
+        }
+    }
+}
+
+impl Wire for EffortSpec {
+    fn write(x: EffortSpec, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "spelling", x.spelling)?
+        put(mut w, "allowed", x.allowed)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EffortSpec fails { WireError } {
+        expect_struct(d, n, "EffortSpec", 2)?
+        EffortSpec {
+            spelling: req(d, n, "spelling", 0)?
+            allowed: req(d, n, "allowed", 1)?
+        }
+    }
+}
+
+impl Wire for DetectionStatus {
+    fn write(x: DetectionStatus, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Installed { executable, version } => {
+                put_variant(mut w, "Installed")?
+                put_struct(mut w, 2)
+                put(mut w, "executable", executable)?
+                put(mut w, "version", version)?
+            }
+            .NotFound => put_unit(mut w, "NotFound")?
+            .Rejected { candidate, reason } => {
+                put_variant(mut w, "Rejected")?
+                put_struct(mut w, 2)
+                put(mut w, "candidate", candidate)?
+                put(mut w, "reason", reason)?
+            }
+            .ProbeTimeout => put_unit(mut w, "ProbeTimeout")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DetectionStatus fails { WireError } {
+        let v = variant(d, n, "DetectionStatus")?
+        match v.name {
+            "Installed" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Installed", 2)?
+                .Installed { executable: req(d, p, "executable", 0)?, version: opt(d, p, "version", 1)? }
+            }
+            "NotFound" => {
+                unit_payload(d, v, v.name)?
+                .NotFound
+            }
+            "Rejected" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Rejected", 2)?
+                .Rejected { candidate: req(d, p, "candidate", 0)?, reason: req(d, p, "reason", 1)? }
+            }
+            "ProbeTimeout" => {
+                unit_payload(d, v, v.name)?
+                .ProbeTimeout
+            }
+            _ => fail unknown_variant("DetectionStatus", v.name)
+        }
+    }
+}
+
+impl Wire for UsageProbe {
+    fn write(x: UsageProbe, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "args", x.args)?
+        put(mut w, "timeout_ms", x.timeout_ms)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> UsageProbe fails { WireError } {
+        expect_struct(d, n, "UsageProbe", 2)?
+        UsageProbe {
+            args: req(d, n, "args", 0)?
+            timeout_ms: req(d, n, "timeout_ms", 1)?
+        }
+    }
+}
+
+impl Wire for UsageWindow {
+    fn write(x: UsageWindow, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "used_percent", x.used_percent)?
+        put(mut w, "window", x.window)?
+        put(mut w, "resets_at", x.resets_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> UsageWindow fails { WireError } {
+        expect_struct(d, n, "UsageWindow", 3)?
+        UsageWindow {
+            used_percent: req(d, n, "used_percent", 0)?
+            window: req(d, n, "window", 1)?
+            resets_at: opt(d, n, "resets_at", 2)?
+        }
+    }
+}
+
+impl Wire for ProviderUsage {
+    fn write(x: ProviderUsage, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "provider_id", x.provider_id)?
+        put(mut w, "profile_id", x.profile_id)?
+        put(mut w, "windows", x.windows)?
+        put(mut w, "collected_at", x.collected_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ProviderUsage fails { WireError } {
+        expect_struct(d, n, "ProviderUsage", 4)?
+        ProviderUsage {
+            provider_id: req(d, n, "provider_id", 0)?
+            profile_id: def(d, n, "profile_id", 1, .None)?
+            windows: req(d, n, "windows", 2)?
+            collected_at: req(d, n, "collected_at", 3)?
+        }
+    }
+}
+
+impl Wire for UsageSource {
+    fn write(x: UsageSource, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Cli(probe) => {
+                put_variant(mut w, "Cli")?
+                emit(probe, mut w)?
+            }
+            .ClaudeOauth => put_unit(mut w, "ClaudeOauth")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> UsageSource fails { WireError } {
+        let v = variant(d, n, "UsageSource")?
+        match v.name {
+            "Cli" => .Cli(take(d, payload(v, v.name)?)?)
+            "ClaudeOauth" => {
+                unit_payload(d, v, v.name)?
+                .ClaudeOauth
+            }
+            _ => fail unknown_variant("UsageSource", v.name)
+        }
+    }
+}
+
+impl Wire for DetectionResult {
+    fn write(x: DetectionResult, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "provider_id", x.provider_id)?
+        put(mut w, "status", x.status)?
+        put(mut w, "checked_at", x.checked_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DetectionResult fails { WireError } {
+        expect_struct(d, n, "DetectionResult", 3)?
+        DetectionResult {
+            provider_id: req(d, n, "provider_id", 0)?
+            status: req(d, n, "status", 1)?
+            checked_at: req(d, n, "checked_at", 2)?
+        }
+    }
+}
+
+impl Wire for VersionProbe {
+    fn write(x: VersionProbe, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "args", x.args)?
+        put(mut w, "expect_substring", x.expect_substring)?
+        put(mut w, "timeout_ms", x.timeout_ms)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> VersionProbe fails { WireError } {
+        expect_struct(d, n, "VersionProbe", 3)?
+        VersionProbe {
+            args: req(d, n, "args", 0)?
+            expect_substring: opt(d, n, "expect_substring", 1)?
+            timeout_ms: req(d, n, "timeout_ms", 2)?
+        }
+    }
+}
+
+impl Wire for AgentCapabilities {
+    fn write(x: AgentCapabilities, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "interactive_tui", x.interactive_tui)?
+        put(mut w, "supports_initial_prompt", x.supports_initial_prompt)?
+        put(mut w, "supports_resume", x.supports_resume)?
+        put(mut w, "supports_review", x.supports_review)?
+        put(mut w, "supports_commit_message", x.supports_commit_message)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentCapabilities fails { WireError } {
+        expect_struct(d, n, "AgentCapabilities", 5)?
+        AgentCapabilities {
+            interactive_tui: req(d, n, "interactive_tui", 0)?
+            supports_initial_prompt: req(d, n, "supports_initial_prompt", 1)?
+            supports_resume: req(d, n, "supports_resume", 2)?
+            supports_review: def(d, n, "supports_review", 3, false)?
+            supports_commit_message: def(d, n, "supports_commit_message", 4, false)?
+        }
+    }
+}
+
+impl Wire for PromptStyle {
+    fn write(x: PromptStyle, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Positional => put_unit(mut w, "Positional")?
+            .Flag(flag) => {
+                put_variant(mut w, "Flag")?
+                put_struct(mut w, 1)
+                put(mut w, "flag", flag)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PromptStyle fails { WireError } {
+        let v = variant(d, n, "PromptStyle")?
+        match v.name {
+            "Positional" => {
+                unit_payload(d, v, v.name)?
+                .Positional
+            }
+            "Flag" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Flag", 1)?
+                .Flag(req(d, p, "flag", 0)?)
+            }
+            _ => fail unknown_variant("PromptStyle", v.name)
+        }
+    }
+}
+
+impl Wire for ReviewStyle {
+    fn write(x: ReviewStyle, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "args", x.args)?
+        put(mut w, "label", x.label)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewStyle fails { WireError } {
+        expect_struct(d, n, "ReviewStyle", 2)?
+        ReviewStyle {
+            args: req(d, n, "args", 0)?
+            label: req(d, n, "label", 1)?
+        }
+    }
+}
+
+impl Wire for StructuredReviewStyle {
+    fn write(x: StructuredReviewStyle, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "session_id_flag", x.session_id_flag)?
+        put(mut w, "add_dir_flag", x.add_dir_flag)?
+        put(mut w, "skill_tool", x.skill_tool)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> StructuredReviewStyle fails { WireError } {
+        expect_struct(d, n, "StructuredReviewStyle", 3)?
+        StructuredReviewStyle {
+            session_id_flag: req(d, n, "session_id_flag", 0)?
+            add_dir_flag: req(d, n, "add_dir_flag", 1)?
+            skill_tool: def(d, n, "skill_tool", 2, .None)?
+        }
+    }
+}
+
+impl Wire for ResumeStyle {
+    fn write(x: ResumeStyle, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Flag(flag) => {
+                put_variant(mut w, "Flag")?
+                put_struct(mut w, 1)
+                put(mut w, "flag", flag)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ResumeStyle fails { WireError } {
+        let v = variant(d, n, "ResumeStyle")?
+        if v.name != "Flag" { fail unknown_variant("ResumeStyle", v.name) }
+        let p = payload(v, v.name)?
+        expect_struct(d, p, "Flag", 1)?
+        .Flag(req(d, p, "flag", 0)?)
+    }
+}
+
+impl Wire for AgentDescriptor {
+    fn write(x: AgentDescriptor, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 14)
+        put(mut w, "id", x.id)?
+        put(mut w, "display_name", x.display_name)?
+        put(mut w, "binary_candidates", x.binary_candidates)?
+        put(mut w, "default_args", x.default_args)?
+        put(mut w, "version_probe", x.version_probe)?
+        put(mut w, "usage_source", x.usage_source)?
+        put(mut w, "resume", x.resume)?
+        put(mut w, "prompt", x.prompt)?
+        put(mut w, "review", x.review)?
+        put(mut w, "structured_review", x.structured_review)?
+        put(mut w, "capabilities", x.capabilities)?
+        put(mut w, "config_dir", x.config_dir)?
+        put(mut w, "model", x.model)?
+        put(mut w, "effort", x.effort)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentDescriptor fails { WireError } {
+        expect_struct(d, n, "AgentDescriptor", 14)?
+        AgentDescriptor {
+            id: req(d, n, "id", 0)?
+            display_name: req(d, n, "display_name", 1)?
+            binary_candidates: req(d, n, "binary_candidates", 2)?
+            default_args: req(d, n, "default_args", 3)?
+            version_probe: req(d, n, "version_probe", 4)?
+            usage_source: opt(d, n, "usage_source", 5)?
+            resume: opt(d, n, "resume", 6)?
+            prompt: opt(d, n, "prompt", 7)?
+            review: def(d, n, "review", 8, .None)?
+            structured_review: def(d, n, "structured_review", 9, .None)?
+            capabilities: req(d, n, "capabilities", 10)?
+            config_dir: opt(d, n, "config_dir", 11)?
+            model: def(d, n, "model", 12, .None)?
+            effort: def(d, n, "effort", 13, .None)?
+        }
+    }
+}
+
+impl Wire for ConfigDirSpec {
+    fn write(x: ConfigDirSpec, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "vars", x.vars)?
+        put(mut w, "help", x.help)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ConfigDirSpec fails { WireError } {
+        expect_struct(d, n, "ConfigDirSpec", 2)?
+        ConfigDirSpec {
+            vars: req(d, n, "vars", 0)?
+            help: req(d, n, "help", 1)?
+        }
+    }
+}
+
+impl Wire for AgentProfile {
+    fn write(x: AgentProfile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "id", x.id)?
+        put(mut w, "provider_id", x.provider_id)?
+        put(mut w, "name", x.name)?
+        put(mut w, "executable", x.executable)?
+        put(mut w, "config_dir", x.config_dir)?
+        put(mut w, "args", x.args)?
+        put(mut w, "created_at", x.created_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentProfile fails { WireError } {
+        expect_struct(d, n, "AgentProfile", 7)?
+        AgentProfile {
+            id: req(d, n, "id", 0)?
+            provider_id: req(d, n, "provider_id", 1)?
+            name: req(d, n, "name", 2)?
+            executable: opt(d, n, "executable", 3)?
+            config_dir: opt(d, n, "config_dir", 4)?
+            args: req(d, n, "args", 5)?
+            created_at: req(d, n, "created_at", 6)?
+        }
+    }
+}
+
+impl Wire for ChildWorkspacePolicy {
+    fn write(x: ChildWorkspacePolicy, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .SameWorkspace => put_unit(mut w, "SameWorkspace")?
+            .NewManagedWorktree { branch_hint, base } => {
+                put_variant(mut w, "NewManagedWorktree")?
+                put_struct(mut w, 2)
+                put(mut w, "branch_hint", branch_hint)?
+                put(mut w, "base", base)?
+            }
+            .ExistingWorkspace(id) => {
+                put_variant(mut w, "ExistingWorkspace")?
+                emit(id, mut w)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ChildWorkspacePolicy fails { WireError } {
+        let v = variant(d, n, "ChildWorkspacePolicy")?
+        match v.name {
+            "SameWorkspace" => {
+                unit_payload(d, v, v.name)?
+                .SameWorkspace
+            }
+            "NewManagedWorktree" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "NewManagedWorktree", 2)?
+                .NewManagedWorktree { branch_hint: opt(d, p, "branch_hint", 0)?, base: opt(d, p, "base", 1)? }
+            }
+            "ExistingWorkspace" => .ExistingWorkspace(take(d, payload(v, v.name)?)?)
+            _ => fail unknown_variant("ChildWorkspacePolicy", v.name)
+        }
+    }
+}

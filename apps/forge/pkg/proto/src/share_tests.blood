@@ -1,0 +1,70 @@
+namespace proto
+
+const RULE_COPY: str = "87a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a42e656e76a8737472617465677981a46b696e64a4636f7079a7656e61626c6564c3a8706f736974696f6e01aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const RULE_CLONE: str = "87a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a42e656e76a8737472617465677981a46b696e64a5636c6f6e65a7656e61626c6564c3a8706f736974696f6e01aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const RULE_LINK: str = "87a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a42e656e76a8737472617465677981a46b696e64a46c696e6ba7656e61626c6564c3a8706f736974696f6e01aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const RULE_RUN: str = "87a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a42e656e76a8737472617465677983a46b696e64a372756ea7636f6d6d616e64ac706e706d20696e7374616c6cac74696d656f75745f73656373cd0258a7656e61626c6564c2a8706f736974696f6eceffffffffaa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const CANDIDATE: str = "87a470617468ac6e6f64655f6d6f64756c6573a5636c617373ac446570656e64656e63696573a669735f646972c3aa73697a655f6279746573cf001fffffffffffffa7656e7472696573c0a973756767657374656481a46b696e64a5636c6f6e65ad616c72656164795f72756c6564c2"
+const CANDIDATE_SECRET: str = "87a470617468a42e656e76a5636c617373a6536563726574a669735f646972c2aa73697a655f6279746573c0a7656e747269657303a973756767657374656481a46b696e64a46c696e6bad616c72656164795f72756c6564c3"
+const STATUS_SKIPPED: str = "83a772756c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468a42e656e76a5737461746582a57374617465a7736b6970706564a6726561736f6ea6657869737473"
+const STATUS_FAILED: str = "83a772756c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468a42e656e76a5737461746582a57374617465a66661696c6564a76d657373616765a664656e696564"
+const STATUS_SEVERED: str = "83a772756c655f6964c410ffffffffffffffffffffffffffffffffa470617468a161a5737461746581a57374617465a773657665726564"
+const ACTION_BACKUP: str = "86a772756c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468a42e656e76a476657262a66261636b7570a562797465730ca866616c6c6261636bc3a46e6f7465a56d6f766564"
+const ACTION_SKIP: str = "86a772756c655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468a178a476657262a4736b6970a56279746573c0a866616c6c6261636bc2a46e6f7465c0"
+const TRIGGER: str = "a9526571756573746564"
+const CLEANUP: str = "af72656d6f76655f696e6a6563746564"
+
+priv fn fx_rule(move strategy: ShareStrategy) -> ShareRule {
+    ShareRule { id: fx_b(), project_id: fx_a(), path: ".env", strategy, enabled: true, position: 1, created_at: fx_t0() }
+}
+
+test "secrets are linked and dependencies cloned" {
+    assert ShareClass.Secret.suggested(false) == .Link
+    assert ShareClass.Dependencies.suggested(true) == .Clone
+    assert ShareClass.BuildOutput.suggested(false) == .Clone
+    assert ShareClass.Cache.suggested(false) == .Clone
+    assert ShareClass.EditorState.suggested(false) == .Copy
+    assert ShareClass.Other.suggested(true) == .Clone
+    assert ShareClass.Other.suggested(false) == .Copy
+}
+
+test "a strategy knows its store, its files and its name" {
+    assert ShareStrategy.Link.uses_store() && !ShareStrategy.Copy.uses_store()
+    assert ShareStrategy.Clone.writes_a_file()
+    let run: ShareStrategy = .Run { command: "pnpm install", timeout_secs: 600 }
+    assert !run.writes_a_file()
+    assert run.name() == "run"
+}
+
+test "cleanup defaults to leaving the disk alone" {
+    assert ShareCleanup.default() == .Leave
+}
+
+test "share rules match the daemon's bytes" {
+    check_wire(fx_rule(.Copy), RULE_COPY)?
+    check_wire(fx_rule(.Clone), RULE_CLONE)?
+    check_wire(fx_rule(.Link), RULE_LINK)?
+    let run = fx_rule(.Run { command: "pnpm install", timeout_secs: 600 })
+    run.enabled = false
+    run.position = std.u32.MAX
+    check_wire(run, RULE_RUN)?
+    assert wire_reason<ShareStrategy>("81a46b696e64a4636f7079") == ""
+    assert wire_reason<ShareStrategy>("81a46b696e64a46d6f7665") != ""
+}
+
+test "candidates, statuses and actions match the daemon's bytes" {
+    check_wire(ShareCandidate { path: "node_modules", class: .Dependencies, is_dir: true, size_bytes: .Some(9_007_199_254_740_991), entries: .None, suggested: .Clone, already_ruled: false }, CANDIDATE)?
+    check_wire(ShareCandidate { path: ".env", class: .Secret, is_dir: false, size_bytes: .None, entries: .Some(3), suggested: .Link, already_ruled: true }, CANDIDATE_SECRET)?
+    check_wire(ShareStatusEntry { rule_id: fx_b(), path: ".env", state: .Skipped("exists") }, STATUS_SKIPPED)?
+    check_wire(ShareStatusEntry { rule_id: fx_b(), path: ".env", state: .Failed("denied") }, STATUS_FAILED)?
+    check_wire(ShareStatusEntry { rule_id: fx_c(), path: "a", state: .Severed }, STATUS_SEVERED)?
+    check_wire(ShareAction { rule_id: fx_b(), path: ".env", verb: .Backup, bytes: .Some(12), fallback: true, note: .Some("moved") }, ACTION_BACKUP)?
+    check_wire(ShareAction { rule_id: fx_b(), path: "x", verb: .Skip, bytes: .None, fallback: false, note: .None }, ACTION_SKIP)?
+    check_wire(ShareTrigger.Requested, TRIGGER)?
+    check_wire(ShareCleanup.RemoveInjected, CLEANUP)?
+    let verbs: Vec<ShareVerb> = [.Copy, .Clone, .Link, .Run, .Skip, .Backup, .Remove]
+    for v in verbs {
+        let back: ShareVerb = from_msgpack(to_msgpack(v)?)?
+        assert back == v
+    }
+}

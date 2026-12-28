@@ -1,0 +1,119 @@
+namespace proto
+
+const ACTION_PLAIN: str = "8fa26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca3646576a7636f6d6d616e64b276697465202d2d706f7274207b706f72747da46b696e64a3646576a3637764c0af73696e676c655f696e7374616e6365c3a670696e6e6564c2a467617465c2a5726561647981a46b696e64a46e6f6e65a4706f7274c0aa646570656e64735f6f6e90a6736f7572636581a46b696e64a66d616e75616ca8706f736974696f6e00aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const ACTION_FULL: str = "8fa26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca3646576a7636f6d6d616e64b276697465202d2d706f7274207b706f72747da46b696e64a56275696c64a3637764a3776562af73696e676c655f696e7374616e6365c2a670696e6e6564c3a467617465c3a5726561647983a46b696e64a66f7574707574a77061747465726eaa6c6f63616c686f73743aac74696d656f75745f736563733ca4706f727482a462617365cd1435ac7065725f776f726b74726565c3aa646570656e64735f6f6e92c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bc410ffffffffffffffffffffffffffffffffa6736f7572636582a46b696e64a47265706fa966696c655f68617368a461623132a8706f736974696f6eceffffffffaa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const ACTION_PORT: str = "8fa26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca3646576a7636f6d6d616e64b276697465202d2d706f7274207b706f72747da46b696e64a46c696e74a3637764c0af73696e676c655f696e7374616e6365c3a670696e6e6564c2a467617465c2a5726561647982a46b696e64a4706f7274ac74696d656f75745f73656373cd0258a4706f7274c0aa646570656e64735f6f6e90a6736f7572636581a46b696e64a86465746563746564a8706f736974696f6e00aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const ACTION_CUSTOM: str = "8fa26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5caa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba56c6162656ca3646576a7636f6d6d616e64b276697465202d2d706f7274207b706f72747da46b696e64a6637573746f6da3637764c0af73696e676c655f696e7374616e6365c3a670696e6e6564c2a467617465c2a5726561647981a46b696e64a46e6f6e65a4706f7274c0aa646570656e64735f6f6e90a6736f7572636581a46b696e64a66d616e75616ca8706f736974696f6e00aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const SUGGESTION: str = "8ca56c6162656ca474657374a7636f6d6d616e64a862756e2074657374a46b696e64a474657374a670696e6e6564c3a3637764c0af73696e676c655f696e7374616e6365c3a5726561647981a46b696e64a46e6f6e65a4706f7274c0aa646570656e64735f6f6e90a6736f7572636581a46b696e64a86465746563746564ad64657465637465645f66726f6dac7061636b6167652e6a736f6ea873617665645f6173c0"
+const SUGGESTION_FULL: str = "8ca56c6162656ca474657374a7636f6d6d616e64a862756e2074657374a46b696e64a6637573746f6da670696e6e6564c3a3637764a3617069af73696e676c655f696e7374616e6365c2a5726561647982a46b696e64a4706f7274ac74696d656f75745f736563731ea4706f727482a462617365cd1f90ac7065725f776f726b74726565c2aa646570656e64735f6f6e91a26462a6736f7572636582a46b696e64a47265706fa966696c655f68617368a26666ad64657465637465645f66726f6dac7061636b6167652e6a736f6ea873617665645f6173c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c"
+const REPO_FILE: str = "84a966696c655f68617368a430306666a7616374696f6e73918ca56c6162656ca474657374a7636f6d6d616e64a862756e2074657374a46b696e64a474657374a670696e6e6564c3a3637764c0af73696e676c655f696e7374616e6365c3a5726561647981a46b696e64a46e6f6e65a4706f7274c0aa646570656e64735f6f6e90a6736f7572636581a46b696e64a86465746563746564ad64657465637465645f66726f6dac7061636b6167652e6a736f6ea873617665645f6173c0a56572726f72a862616420746f6d6ca5647269667491c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c"
+
+priv fn fx_action() -> ProjectAction {
+    ProjectAction {
+        id: fx_b()
+        project_id: fx_a()
+        label: "dev"
+        command: "vite --port {port}"
+        kind: .Dev
+        single_instance: true
+        pinned: false
+        source: .Manual
+        position: 0
+        created_at: fx_t0()
+    }
+}
+
+priv fn fx_suggestion() -> ActionSuggestion {
+    ActionSuggestion {
+        label: "test"
+        command: "bun test"
+        kind: .Test
+        pinned: true
+        source: .Detected
+        detected_from: "package.json"
+        saved_as: .None
+    }
+}
+
+test "unknown kind and probe read as the safe default" {
+    // "deploy"; {"kind": "http", "url": "x"}; {"state": "healthy"}
+    assert from_msgpack<ActionKind>(unhex("a66465706c6f79")?)? == .Custom
+    assert from_msgpack<ActionReady>(unhex("82a46b696e64a468747470a375726ca178")?)? == .None
+    assert from_msgpack<ActionReadiness>(unhex("81a57374617465a76865616c746879")?)? == .Unprobed
+    assert wire_reason<ActionSource>("81a46b696e64a3676974") != ""
+}
+
+test "ready round trips with its tag" {
+    let ready: ActionReady = .Output { pattern: "localhost:", timeout_secs: 60 }
+    // {"kind":"output","pattern":"localhost:","timeout_secs":60}
+    check_wire(ready, "83a46b696e64a66f7574707574a77061747465726eaa6c6f63616c686f73743aac74696d656f75745f736563733c")?
+    assert ready.timeout_secs() == .Some(60)
+    assert ActionReady.None.timeout_secs() == .None
+}
+
+test "the port placeholder is replaced everywhere" {
+    assert resolve_command("vite --port {port} # {port}", .Some(5174)) == "vite --port 5174 # 5174"
+    assert resolve_command("vite --port {port}", .None) == "vite --port {port}"
+}
+
+test "only a ready or unprobed dependency lets dependents start" {
+    assert ActionReadiness.Ready(.None).satisfies_dependents()
+    assert ActionReadiness.Unprobed.satisfies_dependents()
+    assert !ActionReadiness.Probing.satisfies_dependents()
+    assert !ActionReadiness.TimedOut.satisfies_dependents()
+    assert !ActionReadiness.Waiting([]).satisfies_dependents()
+}
+
+test "project actions match the daemon's bytes" {
+    check_wire(fx_action(), ACTION_PLAIN)?
+    let full = fx_action()
+    full.kind = .Build
+    full.cwd = .Some("web")
+    full.single_instance = false
+    full.pinned = true
+    full.gate = true
+    full.ready = .Output { pattern: "localhost:", timeout_secs: 60 }
+    full.port = .Some(ActionPort { base: 5173, per_worktree: true })
+    full.depends_on = [fx_a(), fx_c()]
+    full.source = .Repo("ab12")
+    full.position = std.u32.MAX
+    check_wire(full, ACTION_FULL)?
+    let port = fx_action()
+    port.kind = .Lint
+    port.ready = .Port(600)
+    port.source = .Detected
+    check_wire(port, ACTION_PORT)?
+    let custom = fx_action()
+    custom.kind = .Custom
+    check_wire(custom, ACTION_CUSTOM)?
+}
+
+test "an action saved before gate, ready, port and dependencies existed still decodes" {
+    let cut_from = ACTION_PLAIN.find("a467617465")?
+    let cut_to = ACTION_PLAIN.find("a6736f75726365")?
+    let older = "8b${ACTION_PLAIN[2..cut_from]}${ACTION_PLAIN[cut_to..]}"
+    let back: ProjectAction = from_msgpack(unhex(older)?)?
+    assert back == fx_action()
+}
+
+test "suggestions and the repository file match the daemon's bytes" {
+    check_wire(fx_suggestion(), SUGGESTION)?
+    let full = fx_suggestion()
+    full.kind = .Custom
+    full.cwd = .Some("api")
+    full.single_instance = false
+    full.ready = .Port(30)
+    full.port = .Some(ActionPort { base: 8080, per_worktree: false })
+    full.depends_on = ["db"]
+    full.source = .Repo("ff")
+    full.saved_as = .Some(fx_b())
+    check_wire(full, SUGGESTION_FULL)?
+    check_wire(RepoActionsFile { file_hash: "00ff", actions: [fx_suggestion()], error: .Some("bad toml"), drift: [fx_b()] }, REPO_FILE)?
+}
+
+test "a suggestion without single instance defaults to one" {
+    let at = SUGGESTION.find("af73696e676c655f696e7374616e6365c3")?
+    let older = "8b${SUGGESTION[2..at]}${SUGGESTION[at + 34..]}"
+    let back: ActionSuggestion = from_msgpack(unhex(older)?)?
+    assert back.single_instance
+}

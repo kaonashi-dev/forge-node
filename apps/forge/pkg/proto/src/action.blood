@@ -1,0 +1,423 @@
+namespace proto
+
+pub const MAX_PROJECT_ACTIONS: u64 = 32
+pub const MAX_ACTION_LABEL_BYTES: u64 = 64
+pub const MAX_ACTION_COMMAND_BYTES: u64 = 4096
+pub const MAX_ACTION_DEPENDENCIES: u64 = 8
+pub const MAX_READY_PATTERN_BYTES: u64 = 256
+pub const MAX_READY_TIMEOUT_SECS: u64 = 600
+/// How many ports past `ActionPort.base` a per-worktree port may land on.
+pub const ACTION_PORT_SPAN: u16 = 50
+/// The placeholder `ProjectAction.command` may carry for the resolved port.
+pub const PORT_PLACEHOLDER: str = "{port}"
+
+@derive(Eq, Show)
+pub struct ProjectAction {
+    pub id: Id
+    pub project_id: Id
+    /// Unique within the project, ignoring case.
+    pub label: str
+    /// Run as `$SHELL -l -c` from `cwd`; `{port}` is replaced by the port resolved at launch.
+    pub command: str
+    pub kind: ActionKind
+    /// Relative to the workspace root; none is the root.
+    pub cwd: Option<str> = .None
+    /// At most one live session per (workspace, action); a second run focuses it.
+    pub single_instance: bool
+    pub pinned: bool
+    /// The repository gate a spec run checks last; at most one per project.
+    pub gate: bool = false
+    pub ready: ActionReady = .None
+    pub port: Option<ActionPort> = .None
+    /// Actions of the same project this one waits for: a probed or `Dev` action until it
+    /// serves, any other until it exits 0.
+    pub depends_on: Vec<Id> = []
+    pub source: ActionSource
+    pub position: u32
+    pub created_at: Timestamp
+}
+
+/// An unrecognized kind reads as `Custom`.
+@derive(Copy, Eq, Show, Hash)
+pub enum ActionKind {
+    Dev
+    Test
+    Lint
+    Build
+    Custom
+}
+
+/// How the daemon learns that a long-running action is serving.
+@derive(Eq, Show)
+pub enum ActionReady {
+    /// A TCP connect to `127.0.0.1` on the resolved port.
+    Port { timeout_secs: u64 }
+    /// A case-insensitive literal substring of the output, ANSI stripped. Not a regex: a
+    /// repository-supplied pattern must not be able to cost more than a scan.
+    Output { pattern: str, timeout_secs: u64 }
+    /// Running is all there is to know. Also an unrecognized probe.
+    None
+}
+
+pub fn ActionReady.timeout_secs(r: ActionReady) -> Option<u64> {
+    match r {
+        .None => .None
+        .Port(timeout_secs) => .Some(timeout_secs)
+        .Output { timeout_secs, .. } => .Some(timeout_secs)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionPort {
+    pub base: u16
+    /// Take the first free port in `base..base + ACTION_PORT_SPAN`, so a worktree's server does
+    /// not collide with main's; otherwise exactly `base`.
+    pub per_worktree: bool
+}
+
+@derive(Eq, Show)
+pub enum ActionSource {
+    Detected
+    Manual
+    /// Imported from `.forge/actions.toml`; `file_hash` is the SHA-256 (hex) of the file the user
+    /// approved, so a later edit of the file is drift to review, never a new command.
+    Repo { file_hash: str }
+}
+
+/// Runtime state of a `Task` session; never a column.
+@derive(Eq, Show)
+pub struct ActionRun {
+    pub action_id: Id
+    /// Copied at launch so a deleted or renamed action still names its run.
+    pub label: str
+    pub port: Option<u16>
+    pub readiness: ActionReadiness
+    /// When this run's process was spawned; none while it waits for its dependencies.
+    pub started_at: Option<Timestamp> = .None
+}
+
+@derive(Eq, Show)
+pub enum ActionReadiness {
+    /// Dependencies are not ready; nothing is spawned yet.
+    Waiting { on: Vec<Id> }
+    Probing
+    Ready { url: Option<str> }
+    /// The probe's deadline passed; the process may still be serving.
+    TimedOut
+    /// A fixed port was already taken at launch. It launched anyway.
+    PortInUse { port: u16 }
+    /// The action has no probe. Also an unrecognized state.
+    Unprobed
+}
+
+/// Whether a dependent may start on the strength of this dependency.
+pub fn ActionReadiness.satisfies_dependents(r: ActionReadiness) -> bool {
+    r is .Ready { .. } | .Unprobed
+}
+
+/// An action proposed from a workspace's files; a `ProjectAction` once the dialog saves it.
+@derive(Eq, Show)
+pub struct ActionSuggestion {
+    pub label: str
+    pub command: str
+    pub kind: ActionKind
+    pub pinned: bool
+    pub cwd: Option<str> = .None
+    pub single_instance: bool = true
+    pub ready: ActionReady = .None
+    pub port: Option<ActionPort> = .None
+    /// Labels of other suggestions from the same source, resolved to ids when saved.
+    pub depends_on: Vec<str> = []
+    pub source: ActionSource
+    /// The file the suggestion was read from, such as `package.json`.
+    pub detected_from: str
+    /// The saved action with the same label, ignoring case.
+    pub saved_as: Option<Id>
+}
+
+/// What `.forge/actions.toml` in the workspace says, offered for import.
+@derive(Eq, Show)
+pub struct RepoActionsFile {
+    /// SHA-256 (hex) of the bytes read; what an import records.
+    pub file_hash: str
+    pub actions: Vec<ActionSuggestion>
+    /// Why the file could not be read or parsed; `actions` is empty then.
+    pub error: Option<str>
+    /// Saved actions imported from an earlier version of the file.
+    pub drift: Vec<Id>
+}
+
+/// `command` with every `{port}` replaced; unchanged without a port.
+pub fn resolve_command(command: view str, port: Option<u16>) -> str {
+    let owned: str = command.to_owned()
+    match port {
+        .Some(p) => owned.replace(PORT_PLACEHOLDER, "$p")
+        .None => owned
+    }
+}
+
+// ---- Wire
+
+impl Wire for ProjectAction {
+    fn write(x: ProjectAction, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 15)
+        put(mut w, "id", x.id)?
+        put(mut w, "project_id", x.project_id)?
+        put(mut w, "label", x.label)?
+        put(mut w, "command", x.command)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "cwd", x.cwd)?
+        put(mut w, "single_instance", x.single_instance)?
+        put(mut w, "pinned", x.pinned)?
+        put(mut w, "gate", x.gate)?
+        put(mut w, "ready", x.ready)?
+        put(mut w, "port", x.port)?
+        put(mut w, "depends_on", x.depends_on)?
+        put(mut w, "source", x.source)?
+        put(mut w, "position", x.position)?
+        put(mut w, "created_at", x.created_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ProjectAction fails { WireError } {
+        expect_struct(d, n, "ProjectAction", 15)?
+        ProjectAction {
+            id: req(d, n, "id", 0)?
+            project_id: req(d, n, "project_id", 1)?
+            label: req(d, n, "label", 2)?
+            command: req(d, n, "command", 3)?
+            kind: req(d, n, "kind", 4)?
+            cwd: def(d, n, "cwd", 5, .None)?
+            single_instance: req(d, n, "single_instance", 6)?
+            pinned: req(d, n, "pinned", 7)?
+            gate: def(d, n, "gate", 8, false)?
+            ready: def(d, n, "ready", 9, ActionReady.None)?
+            port: def(d, n, "port", 10, .None)?
+            depends_on: def(d, n, "depends_on", 11, [])?
+            source: req(d, n, "source", 12)?
+            position: req(d, n, "position", 13)?
+            created_at: req(d, n, "created_at", 14)?
+        }
+    }
+}
+
+pub fn ActionKind.name(k: ActionKind) -> str {
+    match k {
+        .Dev => "dev"
+        .Test => "test"
+        .Lint => "lint"
+        .Build => "build"
+        .Custom => "custom"
+    }
+}
+
+impl Wire for ActionKind {
+    fn write(x: ActionKind, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionKind fails { WireError } {
+        let v = variant(d, n, "ActionKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "dev" => .Dev
+            "test" => .Test
+            "lint" => .Lint
+            "build" => .Build
+            _ => .Custom
+        }
+    }
+}
+
+// Internally tagged by `kind`, snake_case; an unknown tag reads as `None`.
+impl Wire for ActionReady {
+    fn write(x: ActionReady, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Port(timeout_secs) => {
+                put_struct(mut w, 2)
+                put(mut w, "kind", "port")?
+                put(mut w, "timeout_secs", timeout_secs)?
+            }
+            .Output { pattern, timeout_secs } => {
+                put_struct(mut w, 3)
+                put(mut w, "kind", "output")?
+                put(mut w, "pattern", pattern)?
+                put(mut w, "timeout_secs", timeout_secs)?
+            }
+            .None => {
+                put_struct(mut w, 1)
+                put(mut w, "kind", "none")?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionReady fails { WireError } {
+        match tag(d, n, "kind", "ActionReady")? {
+            "port" => .Port(req(d, n, "timeout_secs", std.u64.MAX)?)
+            "output" => .Output {
+                pattern: req(d, n, "pattern", std.u64.MAX)?
+                timeout_secs: req(d, n, "timeout_secs", std.u64.MAX)?
+            }
+            _ => .None
+        }
+    }
+}
+
+impl Wire for ActionPort {
+    fn write(x: ActionPort, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "base", x.base)?
+        put(mut w, "per_worktree", x.per_worktree)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionPort fails { WireError } {
+        expect_struct(d, n, "ActionPort", 2)?
+        ActionPort {
+            base: req(d, n, "base", 0)?
+            per_worktree: req(d, n, "per_worktree", 1)?
+        }
+    }
+}
+
+// Internally tagged by `kind`, snake_case, with no fallback.
+impl Wire for ActionSource {
+    fn write(x: ActionSource, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Detected => {
+                put_struct(mut w, 1)
+                put(mut w, "kind", "detected")?
+            }
+            .Manual => {
+                put_struct(mut w, 1)
+                put(mut w, "kind", "manual")?
+            }
+            .Repo(file_hash) => {
+                put_struct(mut w, 2)
+                put(mut w, "kind", "repo")?
+                put(mut w, "file_hash", file_hash)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionSource fails { WireError } {
+        let name = tag(d, n, "kind", "ActionSource")?
+        match name {
+            "detected" => .Detected
+            "manual" => .Manual
+            "repo" => .Repo(req(d, n, "file_hash", std.u64.MAX)?)
+            _ => fail unknown_variant("ActionSource", name)
+        }
+    }
+}
+
+impl Wire for ActionRun {
+    fn write(x: ActionRun, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "action_id", x.action_id)?
+        put(mut w, "label", x.label)?
+        put(mut w, "port", x.port)?
+        put(mut w, "readiness", x.readiness)?
+        put(mut w, "started_at", x.started_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionRun fails { WireError } {
+        expect_struct(d, n, "ActionRun", 5)?
+        ActionRun {
+            action_id: req(d, n, "action_id", 0)?
+            label: req(d, n, "label", 1)?
+            port: opt(d, n, "port", 2)?
+            readiness: req(d, n, "readiness", 3)?
+            started_at: def(d, n, "started_at", 4, .None)?
+        }
+    }
+}
+
+// Internally tagged by `state`, snake_case; an unknown state reads as `Unprobed`.
+impl Wire for ActionReadiness {
+    fn write(x: ActionReadiness, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Waiting(on) => {
+                put_struct(mut w, 2)
+                put(mut w, "state", "waiting")?
+                put(mut w, "on", on)?
+            }
+            .Probing => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "probing")?
+            }
+            .Ready(url) => {
+                put_struct(mut w, 2)
+                put(mut w, "state", "ready")?
+                put(mut w, "url", url)?
+            }
+            .TimedOut => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "timed_out")?
+            }
+            .PortInUse(port) => {
+                put_struct(mut w, 2)
+                put(mut w, "state", "port_in_use")?
+                put(mut w, "port", port)?
+            }
+            .Unprobed => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "unprobed")?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionReadiness fails { WireError } {
+        match tag(d, n, "state", "ActionReadiness")? {
+            "waiting" => .Waiting(req(d, n, "on", std.u64.MAX)?)
+            "probing" => .Probing
+            "ready" => .Ready(opt(d, n, "url", std.u64.MAX)?)
+            "timed_out" => .TimedOut
+            "port_in_use" => .PortInUse(req(d, n, "port", std.u64.MAX)?)
+            _ => .Unprobed
+        }
+    }
+}
+
+impl Wire for ActionSuggestion {
+    fn write(x: ActionSuggestion, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 12)
+        put(mut w, "label", x.label)?
+        put(mut w, "command", x.command)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "pinned", x.pinned)?
+        put(mut w, "cwd", x.cwd)?
+        put(mut w, "single_instance", x.single_instance)?
+        put(mut w, "ready", x.ready)?
+        put(mut w, "port", x.port)?
+        put(mut w, "depends_on", x.depends_on)?
+        put(mut w, "source", x.source)?
+        put(mut w, "detected_from", x.detected_from)?
+        put(mut w, "saved_as", x.saved_as)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActionSuggestion fails { WireError } {
+        expect_struct(d, n, "ActionSuggestion", 12)?
+        ActionSuggestion {
+            label: req(d, n, "label", 0)?
+            command: req(d, n, "command", 1)?
+            kind: req(d, n, "kind", 2)?
+            pinned: req(d, n, "pinned", 3)?
+            cwd: def(d, n, "cwd", 4, .None)?
+            single_instance: def(d, n, "single_instance", 5, true)?
+            ready: def(d, n, "ready", 6, ActionReady.None)?
+            port: def(d, n, "port", 7, .None)?
+            depends_on: def(d, n, "depends_on", 8, [])?
+            source: req(d, n, "source", 9)?
+            detected_from: req(d, n, "detected_from", 10)?
+            saved_as: opt(d, n, "saved_as", 11)?
+        }
+    }
+}
+
+impl Wire for RepoActionsFile {
+    fn write(x: RepoActionsFile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "file_hash", x.file_hash)?
+        put(mut w, "actions", x.actions)?
+        put(mut w, "error", x.error)?
+        put(mut w, "drift", x.drift)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> RepoActionsFile fails { WireError } {
+        expect_struct(d, n, "RepoActionsFile", 4)?
+        RepoActionsFile {
+            file_hash: req(d, n, "file_hash", 0)?
+            actions: req(d, n, "actions", 1)?
+            error: opt(d, n, "error", 2)?
+            drift: req(d, n, "drift", 3)?
+        }
+    }
+}

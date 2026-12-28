@@ -1,0 +1,188 @@
+namespace proto
+
+// Context envelopes: an explicit, auditable transfer of context between sessions. `summary` and
+// `instructions` are the primary fields; artifacts and git context are optional.
+
+@derive(Copy, Eq, Show)
+pub enum ContextArtifactKind {
+    Text
+    Plan
+    Review
+    FileReference
+    DiffReference
+    CommitReference
+    TerminalExcerpt
+    StructuredJson
+}
+
+@derive(Eq, Show)
+pub struct ContextArtifactRef {
+    pub kind: ContextArtifactKind
+    /// A payload or a pointer, depending on `kind`.
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct GitContextRef {
+    pub repo_path: str
+    pub branch: Option<str>
+    pub commit: Option<str>
+}
+
+/// Why an orchestration envelope was stored. Absent on a plain handoff.
+@derive(Copy, Eq, Show)
+pub enum ContextKind {
+    Message
+    Question
+    Answer
+    Feedback
+    Pointer
+    Unrecognized
+}
+
+@derive(Eq, Show)
+pub struct ContextEnvelope {
+    pub id: Id
+    /// None when a human with no session sent it. The socket is the trust boundary.
+    pub source_session_id: Option<Id>
+    pub target_session_id: Option<Id>
+    pub summary: Option<str>
+    pub instructions: Option<str>
+    pub artifacts: Vec<ContextArtifactRef>
+    pub git_context: Option<GitContextRef>
+    pub created_at: Timestamp
+    /// Set when the envelope belongs to a run. Older rows leave this empty.
+    pub run_id: Option<Id> = .None
+    pub task_id: Option<Id> = .None
+    pub kind: Option<ContextKind> = .None
+    pub in_reply_to: Option<Id> = .None
+    pub acked_at: Option<Timestamp> = .None
+}
+
+pub fn ContextArtifactKind.name(k: ContextArtifactKind) -> str {
+    match k {
+        .Text => "Text"
+        .Plan => "Plan"
+        .Review => "Review"
+        .FileReference => "FileReference"
+        .DiffReference => "DiffReference"
+        .CommitReference => "CommitReference"
+        .TerminalExcerpt => "TerminalExcerpt"
+        .StructuredJson => "StructuredJson"
+    }
+}
+
+impl Wire for ContextArtifactKind {
+    fn write(x: ContextArtifactKind, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ContextArtifactKind fails { WireError } {
+        let v = variant(d, n, "ContextArtifactKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Text" => .Text
+            "Plan" => .Plan
+            "Review" => .Review
+            "FileReference" => .FileReference
+            "DiffReference" => .DiffReference
+            "CommitReference" => .CommitReference
+            "TerminalExcerpt" => .TerminalExcerpt
+            "StructuredJson" => .StructuredJson
+            _ => fail unknown_variant("ContextArtifactKind", v.name)
+        }
+    }
+}
+
+impl Wire for ContextArtifactRef {
+    fn write(x: ContextArtifactRef, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "kind", x.kind)?
+        put(mut w, "value", x.value)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ContextArtifactRef fails { WireError } {
+        expect_struct(d, n, "ContextArtifactRef", 2)?
+        ContextArtifactRef {
+            kind: req(d, n, "kind", 0)?
+            value: req(d, n, "value", 1)?
+        }
+    }
+}
+
+impl Wire for GitContextRef {
+    fn write(x: GitContextRef, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "repo_path", x.repo_path)?
+        put(mut w, "branch", x.branch)?
+        put(mut w, "commit", x.commit)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> GitContextRef fails { WireError } {
+        expect_struct(d, n, "GitContextRef", 3)?
+        GitContextRef {
+            repo_path: req(d, n, "repo_path", 0)?
+            branch: opt(d, n, "branch", 1)?
+            commit: opt(d, n, "commit", 2)?
+        }
+    }
+}
+
+pub fn ContextKind.name(k: ContextKind) -> str {
+    match k {
+        .Message => "message"
+        .Question => "question"
+        .Answer => "answer"
+        .Feedback => "feedback"
+        .Pointer => "pointer"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+impl Wire for ContextKind {
+    fn write(x: ContextKind, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ContextKind fails { WireError } {
+        let v = variant(d, n, "ContextKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "message" => .Message
+            "question" => .Question
+            "answer" => .Answer
+            "feedback" => .Feedback
+            "pointer" => .Pointer
+            _ => .Unrecognized
+        }
+    }
+}
+
+impl Wire for ContextEnvelope {
+    fn write(x: ContextEnvelope, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 13)
+        put(mut w, "id", x.id)?
+        put(mut w, "source_session_id", x.source_session_id)?
+        put(mut w, "target_session_id", x.target_session_id)?
+        put(mut w, "summary", x.summary)?
+        put(mut w, "instructions", x.instructions)?
+        put(mut w, "artifacts", x.artifacts)?
+        put(mut w, "git_context", x.git_context)?
+        put(mut w, "created_at", x.created_at)?
+        put(mut w, "run_id", x.run_id)?
+        put(mut w, "task_id", x.task_id)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "in_reply_to", x.in_reply_to)?
+        put(mut w, "acked_at", x.acked_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ContextEnvelope fails { WireError } {
+        expect_struct(d, n, "ContextEnvelope", 13)?
+        ContextEnvelope {
+            id: req(d, n, "id", 0)?
+            source_session_id: opt(d, n, "source_session_id", 1)?
+            target_session_id: opt(d, n, "target_session_id", 2)?
+            summary: opt(d, n, "summary", 3)?
+            instructions: opt(d, n, "instructions", 4)?
+            artifacts: req(d, n, "artifacts", 5)?
+            git_context: opt(d, n, "git_context", 6)?
+            created_at: req(d, n, "created_at", 7)?
+            run_id: def(d, n, "run_id", 8, .None)?
+            task_id: def(d, n, "task_id", 9, .None)?
+            kind: def(d, n, "kind", 10, .None)?
+            in_reply_to: def(d, n, "in_reply_to", 11, .None)?
+            acked_at: def(d, n, "acked_at", 12, .None)?
+        }
+    }
+}

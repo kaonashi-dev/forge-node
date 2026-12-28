@@ -1,0 +1,60 @@
+namespace proto
+
+const DIFF: str = "84ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba66272616e6368a46d61696ea566696c65739487a470617468a161a6737461747573a84d6f646966696564a96164646974696f6e7303a964656c6574696f6e7301a57061746368a440402078a662696e617279c2a97472756e6361746564c287a470617468a162a6737461747573a54164646564a96164646974696f6e7303a964656c6574696f6e7301a57061746368a0a662696e617279c3a97472756e6361746564c387a470617468a161a6737461747573a744656c65746564a96164646974696f6e7303a964656c6574696f6e7301a57061746368a440402078a662696e617279c2a97472756e6361746564c287a470617468a161a6737461747573aa436f6e666c6963746564a96164646974696f6e73ceffffffffa964656c6574696f6e7301a57061746368a440402078a662696e617279c2a97472756e6361746564c2a97472756e6361746564c3"
+const SESSION_CHANGES: str = "84aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba66f726967696eab556e726561636861626c65a773756d6d61727986a66272616e6368c0a462617365a3616263a566696c65739185a470617468a161a6737461747573a54164646564a96164646974696f6e7301a964656c6574696f6e7300a662696e617279c2a7636f6d6d6974739182a873686f72745f6964a3616263a77375626a656374a153ac636f6d6d69745f636f756e7409a97472756e6361746564c3b073686172696e675f73657373696f6e7302"
+const SESSION_CHANGES_EMPTY: str = "84aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca66f726967696ea85265636f72646564a773756d6d61727986a66272616e6368a46d61696ea462617365c0a566696c657390a7636f6d6d69747390ac636f6d6d69745f636f756e7400a97472756e6361746564c2b073686172696e675f73657373696f6e7300"
+const COMPARE: str = "86ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba8626173655f726566ab6f726967696e2f6d61696eaa6d657267655f62617365c0a7636f6d6d69747390ac636f6d6d69745f636f756e7400a46469666684ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba66272616e6368c0a566696c657390a97472756e6361746564c2"
+
+priv fn fx_diff_file(move path: str, status: DiffStatus, additions: u32, deletions: u32) -> DiffFile {
+    DiffFile { path, status, additions, deletions, patch: "", binary: false, truncated: false }
+}
+
+test "totals add up across files" {
+    let diff = WorkspaceDiff { workspace_id: fx_a(), files: [fx_diff_file("a", .Modified, 3, 1), fx_diff_file("b", .Modified, 4, 0)] }
+    assert diff.totals() == (7, 1)
+    assert !diff.is_empty()
+    assert WorkspaceDiff { workspace_id: fx_a() }.is_empty()
+}
+
+test "a status has git's own letter" {
+    assert DiffStatus.Added.letter() == "A"
+    assert DiffStatus.Modified.letter() == "M"
+    assert DiffStatus.Deleted.letter() == "D"
+    assert DiffStatus.Conflicted.letter() == "U"
+}
+
+test "a summary is empty only with no files and no commits" {
+    let s = ChangeSummary {}
+    assert s.is_empty()
+    s.commit_count = 1
+    assert !s.is_empty()
+    let f = ChangeSummary { files: [ChangeSummaryFile { path: "a", status: .Added, additions: 2, deletions: 5, binary: false }] }
+    assert f.totals() == (2, 5)
+}
+
+test "diffs match the daemon's bytes" {
+    let a = fx_diff_file("a", .Modified, 3, 1)
+    a.patch = "@@ x"
+    let b = fx_diff_file("b", .Added, 3, 1)
+    b.binary = true
+    b.truncated = true
+    let c = fx_diff_file("a", .Deleted, 3, 1)
+    c.patch = "@@ x"
+    let d = fx_diff_file("a", .Conflicted, std.u32.MAX, 1)
+    d.patch = "@@ x"
+    check_wire(WorkspaceDiff { workspace_id: fx_a(), branch: .Some("main"), files: [a, b, c, d], truncated: true }, DIFF)?
+}
+
+test "session changes and branch compares match the daemon's bytes" {
+    let summary = ChangeSummary {
+        base: .Some("abc")
+        files: [ChangeSummaryFile { path: "a", status: .Added, additions: 1, deletions: 0, binary: false }]
+        commits: [CommitLine { short_id: "abc", subject: "S" }]
+        commit_count: 9
+        truncated: true
+    }
+    check_wire(SessionChanges { session_id: fx_a(), origin: .Unreachable, summary, sharing_sessions: 2 }, SESSION_CHANGES)?
+    check_wire(SessionChanges { session_id: fx_b(), origin: .Recorded, summary: ChangeSummary { branch: .Some("main") }, sharing_sessions: 0 }, SESSION_CHANGES_EMPTY)?
+    check_wire(BranchCompare { workspace_id: fx_a(), base_ref: .Some("origin/main"), merge_base: .None, commits: [], commit_count: 0, diff: WorkspaceDiff { workspace_id: fx_a() } }, COMPARE)?
+    assert hex(to_msgpack(BaseOrigin.Missing)?) == "a74d697373696e67"
+}

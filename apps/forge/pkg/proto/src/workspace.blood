@@ -1,0 +1,169 @@
+namespace proto
+
+/// The kind of workspace a session runs in. The main checkout is a `Workspace` like any other.
+@derive(Copy, Eq, Show)
+pub enum WorkspaceKind {
+    /// The repository's main checkout, or a plain (non-Git) project directory.
+    Main
+    GitWorktree
+}
+
+/// Last observed `git status`, not a live reading. Runtime-only: a workspace loaded from SQLite
+/// starts with every field unset, which reads as "not measured yet", never as clean.
+@derive(Eq, Show)
+pub struct WorkspaceStatus {
+    /// At least one tracked change or untracked file.
+    pub dirty: bool = false
+    /// The commit HEAD points at; none before the first commit or when never measured. The
+    /// "the checkout moved" signal: a `git pull` rewrites it while `branch` stays.
+    pub head: Option<str> = .None
+    /// Commits ahead of upstream, when an upstream is configured.
+    pub ahead: Option<u32> = .None
+    pub behind: Option<u32> = .None
+    /// None means never measured.
+    pub measured_at: Option<Timestamp> = .None
+}
+
+pub fn WorkspaceStatus.is_measured(s: WorkspaceStatus) -> bool { s.measured_at.is_some() }
+
+/// Whether there is anything worth drawing next to the branch name.
+pub fn WorkspaceStatus.has_signal(s: WorkspaceStatus) -> bool {
+    s.dirty || (s.ahead ?? 0) > 0 || (s.behind ?? 0) > 0
+}
+
+/// A directory where sessions actually run: main checkout or worktree.
+@derive(Eq, Show)
+pub struct Workspace {
+    pub id: Id
+    pub project_id: Id
+    pub kind: WorkspaceKind
+    pub path: str
+    pub branch: Option<str>
+    /// A human label independent of the branch; none falls back to the branch.
+    pub display_name: Option<str> = .None
+    /// True only for worktrees Forge created itself.
+    pub managed_by_app: bool
+    pub created_at: Timestamp
+    /// Last known working-tree status. Runtime-only.
+    pub status: WorkspaceStatus = WorkspaceStatus {}
+}
+
+pub fn Workspace.is_worktree(w: Workspace) -> bool { w.kind == .GitWorktree }
+
+/// What the sidebar leads with: a user-chosen name, then the branch, then the directory name of
+/// a detached worktree, then `main`.
+pub fn Workspace.label(w: Workspace) -> str {
+    if w.display_name is .Some(name) {
+        let trimmed = trim_space(name)
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if w.branch is .Some(branch) { return branch.clone() }
+    if w.kind == .GitWorktree {
+        return match path_file_name(w.path) {
+            .Some(name) => name
+            .None => w.path.clone()
+        }
+    }
+    "main"
+}
+
+/// The branch to show under `label`, only when it adds something: repeating `hind` under `hind`
+/// is noise.
+pub fn Workspace.secondary_label(w: Workspace) -> Option<str> {
+    let .Some(branch) = w.branch else { return .None }
+    let .Some(name) = w.display_name else { return .None }
+    let primary = trim_space(name)
+    if primary.is_empty() || primary == branch { return .None }
+    .Some(branch.clone())
+}
+
+/// The last component of a path, as `Path::file_name` reads it: none for `/` or a path ending
+/// in `..`.
+priv fn path_file_name(path: view str) -> Option<str> {
+    let start: u64 = 0
+    let last_from: u64 = 0
+    let last_to: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i == path.len() || path.byte(i) == '/' {
+            let is_dot = i - start == 1 && path.byte(start) == '.'
+            if i > start && !is_dot {
+                last_from = start
+                last_to = i
+            }
+            start = i + 1
+        }
+    }
+    if last_to == 0 { return .None }
+    let name: str = path[last_from..last_to]
+    if name == ".." { .None } else { .Some(name.clone()) }
+}
+
+// ---- Wire
+
+impl Wire for WorkspaceKind {
+    fn write(x: WorkspaceKind, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Main => put_unit(mut w, "Main")?
+            .GitWorktree => put_unit(mut w, "GitWorktree")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> WorkspaceKind fails { WireError } {
+        let v = variant(d, n, "WorkspaceKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Main" => .Main
+            "GitWorktree" => .GitWorktree
+            _ => fail unknown_variant("WorkspaceKind", v.name)
+        }
+    }
+}
+
+impl Wire for WorkspaceStatus {
+    fn write(x: WorkspaceStatus, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "dirty", x.dirty)?
+        put(mut w, "head", x.head)?
+        put(mut w, "ahead", x.ahead)?
+        put(mut w, "behind", x.behind)?
+        put(mut w, "measured_at", x.measured_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> WorkspaceStatus fails { WireError } {
+        expect_struct(d, n, "WorkspaceStatus", 5)?
+        WorkspaceStatus {
+            dirty: def(d, n, "dirty", 0, false)?
+            head: def(d, n, "head", 1, .None)?
+            ahead: def(d, n, "ahead", 2, .None)?
+            behind: def(d, n, "behind", 3, .None)?
+            measured_at: def(d, n, "measured_at", 4, .None)?
+        }
+    }
+}
+
+impl Wire for Workspace {
+    fn write(x: Workspace, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 9)
+        put(mut w, "id", x.id)?
+        put(mut w, "project_id", x.project_id)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "path", x.path)?
+        put(mut w, "branch", x.branch)?
+        put(mut w, "display_name", x.display_name)?
+        put(mut w, "managed_by_app", x.managed_by_app)?
+        put(mut w, "created_at", x.created_at)?
+        put(mut w, "status", x.status)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Workspace fails { WireError } {
+        expect_struct(d, n, "Workspace", 9)?
+        Workspace {
+            id: req(d, n, "id", 0)?
+            project_id: req(d, n, "project_id", 1)?
+            kind: req(d, n, "kind", 2)?
+            path: req(d, n, "path", 3)?
+            branch: opt(d, n, "branch", 4)?
+            display_name: def(d, n, "display_name", 5, .None)?
+            managed_by_app: req(d, n, "managed_by_app", 6)?
+            created_at: req(d, n, "created_at", 7)?
+            status: def(d, n, "status", 8, WorkspaceStatus {})?
+        }
+    }
+}

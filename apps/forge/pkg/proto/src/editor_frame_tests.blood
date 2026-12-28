@@ -1,0 +1,129 @@
+namespace proto
+
+const FRAME_MIN: str = "8da96275666665725f696402ab646f635f76657273696f6e07aa66697273745f6c696e650aab746f74616c5f6c696e6573cd0384ac68696464656e5f6c696e657300ac68696464656e5f61626f766500a4726f777390a7636c6970706564c2a6666f6c64656490a5636172657482a46c696e6500a6636f6c756d6e00a973656c656374696f6e90ac65787472615f63617265747390ab6465636f726174696f6e7390"
+const FRAME_FULL: str = "8da96275666665725f696402ab646f635f76657273696f6e07aa66697273745f6c696e650aab746f74616c5f6c696e6573cd0384ac68696464656e5f6c696e657328ac68696464656e5f61626f766503a4726f77739387a46c696e650aa97472756e6361746564c3a57370616e739a82a474657874a46c657420a573636f7065a74b6579776f726482a474657874a178a573636f7065a5506c61696e82a474657874a3227322a573636f7065a6537472696e6782a474657874a22f2fa573636f7065a7436f6d6d656e7482a474657874a26966a573636f7065ae436f6e74726f6c4b6579776f726482a474657874a131a573636f7065a64e756d62657282a474657874a154a573636f7065a45479706582a474657874a166a573636f7065a846756e6374696f6e82a474657874a170a573636f7065a850726f706572747982a474657874a143a573636f7065a8436f6e7374616e74a46d61726ba84d6f646966696564aa646961676e6f73746963a75761726e696e67a4666f6c6400ab66696e6765727072696e74cf001fffffffffffff87a46c696e650ba97472756e6361746564c2a57370616e7390a46d61726ba54164646564aa646961676e6f73746963a54572726f72a4666f6c64c0ab66696e6765727072696e740087a46c696e650ca97472756e6361746564c2a57370616e7390a46d61726ba744656c65746564aa646961676e6f73746963a4496e666fa4666f6c6404ab66696e6765727072696e7401a7636c6970706564c3a6666f6c6465649182a66865616465720ba668696464656e04a5636172657482a46c696e650aa6636f6c756d6e04a973656c656374696f6e9182a466726f6d82a46c696e6501a6636f6c756d6e02a2746f82a46c696e6503a6636f6c756d6e04ac65787472615f6361726574739182a46c696e6505a6636f6c756d6e06ab6465636f726174696f6e739382a46b696e64a54d61746368a572616e676582a466726f6d82a46c696e6500a6636f6c756d6e00a2746f82a46c696e6500a6636f6c756d6e0182a46b696e64ab4163746976654d61746368a572616e676582a466726f6d82a46c696e6500a6636f6c756d6e00a2746f82a46c696e6500a6636f6c756d6e0182a46b696e64a7427261636b6574a572616e676582a466726f6d82a46c696e6500a6636f6c756d6e00a2746f82a46c696e6500a6636f6c756d6e01"
+const EV_KEY_CHAR: str = "81a34b657982a36b657981a443686172a4f09fa680a96d6f6469666965727309"
+const EV_KEY_F: str = "81a34b657982a36b657981a846756e6374696f6e0ca96d6f6469666965727300"
+const EV_KEY_PAGEUP: str = "81a34b657982a36b6579a6506167655570a96d6f6469666965727302"
+const EV_TEXT: str = "81a454657874a6706173746564"
+const EV_POINTER: str = "81a7506f696e74657284a46b696e64a444726167a46c696e6503a6636f6c756d6e04a96d6f6469666965727301"
+const EV_WHEEL: str = "81a5576865656c81a56c696e6573fd"
+const EV_FOCUS: str = "81a5466f637573c2"
+const EV_FOLD: str = "81aa546f67676c65466f6c6481a46c696e65ceffffffff"
+
+priv fn fx_row(move text: str, scope: EditorScope) -> EditorRow {
+    EditorRow { line: 3, spans: [EditorSpan { text, scope }] }
+}
+
+test "a fingerprint is the rust daemon's own value" {
+    // From `DefaultHasher` over the same fields, built with rustc 1.89.
+    assert fx_row("let x", .Plain).content_fingerprint() == 7_462_688_691_310_814
+    assert fx_row("let x", .Keyword).content_fingerprint() == 6_772_420_154_104_434
+    assert EditorRow { fold: .Some(4), ..fx_row("let x", .Plain) }.content_fingerprint() == 1_091_623_659_636_096
+    assert fx_row("", .Plain).content_fingerprint() == 4_784_063_745_357_407
+    assert fx_row("漢字 🦀", .Plain).content_fingerprint() == 6_173_511_961_660_127
+    assert EditorRow { line: 0, spans: [] }.content_fingerprint() == 3_022_478_521_506_462
+    let full = EditorRow {
+        line: 0
+        truncated: true
+        spans: [EditorSpan { text: "let ", scope: .Keyword }, EditorSpan { text: "x", scope: .Constant }]
+        mark: .Some(.Modified)
+        diagnostic: .Some(.Warning)
+        fold: .Some(0)
+    }
+    assert full.content_fingerprint() == 618_178_468_206_687
+}
+
+test "a fingerprint follows what the row paints" {
+    let plain = fx_row("let x", .Plain)
+    assert plain.content_fingerprint() == fx_row("let x", .Plain).content_fingerprint()
+    assert plain.content_fingerprint() != fx_row("let x", .Keyword).content_fingerprint()
+    assert plain.content_fingerprint() != fx_row("let y", .Plain).content_fingerprint()
+    let folded = EditorRow { fold: .Some(4), ..fx_row("let x", .Plain) }
+    assert plain.content_fingerprint() != folded.content_fingerprint()
+}
+
+test "a fingerprint is never unknown and fits a javascript number" {
+    let texts: Vec<str> = ["", "a", "fn main() {}", "漢字 🦀"]
+    for text in texts {
+        let fingerprint = fx_row(text.clone(), .Plain).content_fingerprint()
+        assert fingerprint != 0
+        assert fingerprint < (1 << 53)
+    }
+}
+
+test "the optional fields default" {
+    // {"buffer_id":1,"doc_version":1,"first_line":0,"total_lines":1,"rows":[],"caret":{"line":0,"column":0}}
+    let minimal = "86a96275666665725f696401ab646f635f76657273696f6e01aa66697273745f6c696e6500ab746f74616c5f6c696e657301a4726f777390a5636172657482a46c696e6500a6636f6c756d6e00"
+    let frame: EditorFrame = from_msgpack(unhex(minimal)?)?
+    assert !frame.clipped
+    assert frame.folded.is_empty()
+    assert frame.decorations.is_empty()
+    assert frame == EditorFrame { buffer_id: 1, doc_version: 1, total_lines: 1 }
+}
+
+test "frames match the daemon's bytes" {
+    check_wire(EditorFrame { buffer_id: 2, doc_version: 7, first_line: 10, total_lines: 900 }, FRAME_MIN)?
+    let spans: Vec<EditorSpan> = [
+        EditorSpan { text: "let ", scope: .Keyword }
+        EditorSpan { text: "x" }
+        EditorSpan { text: "\"s\"", scope: .String }
+        EditorSpan { text: "//", scope: .Comment }
+        EditorSpan { text: "if", scope: .ControlKeyword }
+        EditorSpan { text: "1", scope: .Number }
+        EditorSpan { text: "T", scope: .Type }
+        EditorSpan { text: "f", scope: .Function }
+        EditorSpan { text: "p", scope: .Property }
+        EditorSpan { text: "C", scope: .Constant }
+    ]
+    let one = EditorRange { to: EditorPlace { column: 1 } }
+    let frame = EditorFrame {
+        buffer_id: 2
+        doc_version: 7
+        first_line: 10
+        total_lines: 900
+        hidden_lines: 40
+        hidden_above: 3
+        rows: [
+            EditorRow { line: 10, truncated: true, spans, mark: .Some(.Modified), diagnostic: .Some(.Warning), fold: .Some(0), fingerprint: 9_007_199_254_740_991 }
+            EditorRow { line: 11, spans: [], mark: .Some(.Added), diagnostic: .Some(.Error) }
+            EditorRow { line: 12, spans: [], mark: .Some(.Deleted), diagnostic: .Some(.Info), fold: .Some(4), fingerprint: 1 }
+        ]
+        clipped: true
+        folded: [EditorFold { header: 11, hidden: 4 }]
+        caret: EditorPlace { line: 10, column: 4 }
+        selection: [EditorRange { from: EditorPlace { line: 1, column: 2 }, to: EditorPlace { line: 3, column: 4 } }]
+        extra_carets: [EditorPlace { line: 5, column: 6 }]
+        decorations: [EditorDecoration { kind: .Match, range: one }, EditorDecoration { kind: .ActiveMatch, range: one }, EditorDecoration { kind: .Bracket, range: one }]
+    }
+    check_wire(frame, FRAME_FULL)?
+    assert frame.rows[0].text() == "let x\"s\"//if1TfpC"
+}
+
+test "input events match the daemon's bytes" {
+    check_wire(EditorInputEvent.Key { key: .Char(0x1f980), modifiers: EDITOR_MODIFIER_SHIFT | EDITOR_MODIFIER_META }, EV_KEY_CHAR)?
+    check_wire(EditorInputEvent.Key { key: .Function(12) }, EV_KEY_F)?
+    check_wire(EditorInputEvent.Key { key: .PageUp, modifiers: EDITOR_MODIFIER_CONTROL }, EV_KEY_PAGEUP)?
+    check_wire(EditorInputEvent.Text("pasted"), EV_TEXT)?
+    check_wire(EditorInputEvent.Pointer { kind: .Drag, line: 3, column: 4, modifiers: 1 }, EV_POINTER)?
+    check_wire(EditorInputEvent.Wheel(-3), EV_WHEEL)?
+    check_wire(EditorInputEvent.Focus(false), EV_FOCUS)?
+    check_wire(EditorInputEvent.ToggleFold(std.u32.MAX), EV_FOLD)?
+    let keys: Vec<EditorKey> = [.Enter, .Tab, .Backspace, .Delete, .Escape, .Left, .Right, .Up, .Down, .Home, .End, .PageDown, .Insert]
+    for key in keys {
+        let back: EditorKey = from_msgpack(to_msgpack(key)?)?
+        assert back == key
+    }
+    let pointers: Vec<EditorPointer> = [.Down, .Up]
+    for p in pointers {
+        let back: EditorPointer = from_msgpack(to_msgpack(p)?)?
+        assert back == p
+    }
+}
+
+test "a key without modifiers and a char of two scalars" {
+    // {"Key":{"key":"Enter"}} reads with no modifiers; {"Char":"ab"} is refused.
+    assert from_msgpack<EditorInputEvent>(unhex("81a34b657981a36b6579a5456e746572")?)? == .Key { key: .Enter }
+    assert wire_reason<EditorKey>("81a443686172a26162") != ""
+    assert wire_reason<EditorScope>("a4426f6c64") != ""
+}

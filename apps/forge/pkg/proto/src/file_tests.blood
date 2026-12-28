@@ -1,0 +1,43 @@
+namespace proto
+
+const TREE: str = "83ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba7656e74726965739383a470617468a3737263a46b696e64a94469726563746f7279a769676e6f726564c284a470617468a6746172676574a46b696e64a94469726563746f7279a769676e6f726564c3a773796d6c696e6ba845787465726e616c84a470617468a16ca46b696e64a446696c65a769676e6f726564c2a773796d6c696e6ba642726f6b656ea97472756e6361746564c3"
+const LISTING: str = "83a470617468a0a7656e74726965739384a470617468a161a46b696e64a446696c65a769676e6f726564c2a773796d6c696e6ba446696c6584a470617468a164a46b696e64a94469726563746f7279a769676e6f726564c2a773796d6c696e6ba94469726563746f727984a470617468a175a46b696e64a446696c65a769676e6f726564c2a773796d6c696e6bab556e617661696c61626c65a97472756e6361746564c2"
+const CONTENTS: str = "87ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a4612e7273a474657874ad666e206d61696e2829207b7d0aa87265766973696f6ea27231a86c616e6775616765a472757374a662696e617279c2a9746f6f5f6c61726765c3"
+const IMAGE: str = "84ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a5612e706e67a46d696d65a9696d6167652f706e67a464617461a46956424f"
+const RESULTS: str = "84ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba57175657279a46d61696ea76d6174636865739286a470617468a4612e7273a46c696e6501a6636f6c756d6e04a474657874a7666e206d61696ea66265666f726591a42f2f2078a561667465729086a470617468a76d61696e2e7273a46c696e6500a6636f6c756d6e00a474657874a76d61696e2e7273a66265666f726590a5616674657291a179a97472756e6361746564c3"
+const SEARCH_KIND: str = "aa446566696e6974696f6e"
+
+test "older file entries default to no symlink metadata" {
+    // {"path":"src","kind":"Directory","ignored":false}
+    let plain = "83a470617468a3737263a46b696e64a94469726563746f7279a769676e6f726564c2"
+    let entry: FileEntry = from_msgpack(unhex(plain)?)?
+    assert entry.symlink == .None
+    assert hex(to_msgpack(entry)?) == plain
+    // {"path":"link","kind":"File","ignored":false,"symlink":"FutureTarget"}
+    let future: FileEntry = from_msgpack(unhex("84a470617468a46c696e6ba46b696e64a446696c65a769676e6f726564c2a773796d6c696e6bac467574757265546172676574")?)?
+    assert future.symlink == .Some(.Unavailable)
+}
+
+test "file views match the daemon's bytes" {
+    let entries: Vec<FileEntry> = [
+        FileEntry { path: "src", kind: .Directory, ignored: false }
+        FileEntry { path: "target", kind: .Directory, ignored: true, symlink: .Some(.External) }
+        FileEntry { path: "l", kind: .File, ignored: false, symlink: .Some(.Broken) }
+    ]
+    check_wire(FileTree { workspace_id: fx_a(), entries, truncated: true }, TREE)?
+    let listed: Vec<FileEntry> = [
+        FileEntry { path: "a", kind: .File, ignored: false, symlink: .Some(.File) }
+        FileEntry { path: "d", kind: .Directory, ignored: false, symlink: .Some(.Directory) }
+        FileEntry { path: "u", kind: .File, ignored: false, symlink: .Some(.Unavailable) }
+    ]
+    check_wire(DirectoryListing { entries: listed }, LISTING)?
+    check_wire(FileContents { workspace_id: fx_a(), path: "a.rs", text: "fn main() {}\n", revision: "r1", language: "rust", binary: false, too_large: true }, CONTENTS)?
+    check_wire(ImageContents { workspace_id: fx_a(), path: "a.png", mime: "image/png", data: "iVBO" }, IMAGE)?
+    let matches: Vec<SearchMatch> = [
+        SearchMatch { path: "a.rs", line: 1, column: 4, text: "fn main", before: ["// x"] }
+        SearchMatch { path: "main.rs", line: 0, column: 0, text: "main.rs", after: ["y"] }
+    ]
+    check_wire(SearchResults { workspace_id: fx_a(), query: "main", matches, truncated: true }, RESULTS)?
+    check_wire(SearchKind.Definition, SEARCH_KIND)?
+    assert wire_reason<SearchKind>("a5466f6f6279") != ""
+}

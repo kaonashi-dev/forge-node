@@ -1,0 +1,61 @@
+namespace proto
+
+// A rule recording that a project's rescan must leave a worktree alone. Policy only: it never
+// touches the disk.
+
+@derive(Copy, Eq, Show)
+pub enum IgnoreScope {
+    /// The worktree at exactly this path.
+    Exact
+    /// Every worktree under this directory, at any depth.
+    Subtree
+}
+
+@derive(Eq, Show)
+pub struct WorktreeIgnore {
+    pub project_id: Id
+    /// One path has one rule. Absolute and resolved when it was written.
+    pub path: str
+    pub scope: IgnoreScope
+    pub created_at: Timestamp
+}
+
+/// Caps one project's rule set, like `MAX_SHARE_RULES`.
+pub const MAX_WORKTREE_IGNORES: u64 = 200
+
+impl Wire for IgnoreScope {
+    fn write(x: IgnoreScope, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Exact => put_unit(mut w, "exact")?
+            .Subtree => put_unit(mut w, "subtree")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> IgnoreScope fails { WireError } {
+        let v = variant(d, n, "IgnoreScope")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "exact" => .Exact
+            "subtree" => .Subtree
+            _ => fail unknown_variant("IgnoreScope", v.name)
+        }
+    }
+}
+
+impl Wire for WorktreeIgnore {
+    fn write(x: WorktreeIgnore, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "project_id", x.project_id)?
+        put(mut w, "path", x.path)?
+        put(mut w, "scope", x.scope)?
+        put(mut w, "created_at", x.created_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> WorktreeIgnore fails { WireError } {
+        expect_struct(d, n, "WorktreeIgnore", 4)?
+        WorktreeIgnore {
+            project_id: req(d, n, "project_id", 0)?
+            path: req(d, n, "path", 1)?
+            scope: req(d, n, "scope", 2)?
+            created_at: req(d, n, "created_at", 3)?
+        }
+    }
+}

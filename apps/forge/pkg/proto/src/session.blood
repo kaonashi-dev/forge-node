@@ -1,0 +1,712 @@
+namespace proto
+
+/// Maximum depth of the session graph, validated in the daemon (ADR-010); a root is depth 1.
+pub const MAX_GRAPH_DEPTH: u32 = 8
+
+/// Longest pattern the find panel may send, the editor's own search limit.
+pub const MAX_EDITOR_FIND_PATTERN_BYTES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum SessionKind {
+    Shell
+    Agent
+    /// `forge-editor` in a PTY, with a control channel reporting `EditorState`.
+    Editor
+    /// A project action's command under `$SHELL -l -c`; its state is the action's.
+    Task
+}
+
+/// Exit status travels through `SessionUpdated`, not a separate exit event.
+@derive(Eq, Show)
+pub enum SessionState {
+    /// Request accepted, PTY not yet reporting a live process.
+    Starting
+    Running
+    Exited { code: Option<i32>, signal: Option<i32> }
+    /// Spawn failed (binary missing, cwd invalid, ...).
+    Failed { reason: str }
+    /// Was `Running` when the daemon restarted; the PTY did not survive.
+    Orphaned
+}
+
+/// No process is, or will be, attached without an explicit `RestartSession`.
+pub fn SessionState.is_terminal(s: SessionState) -> bool {
+    s is .Exited { .. } | .Failed { .. } | .Orphaned
+}
+
+/// `CloseSession` is refused in these states without an explicit kill.
+pub fn SessionState.is_active(s: SessionState) -> bool {
+    s is .Starting | .Running
+}
+
+pub fn SessionState.can_transition_to(s: SessionState, next: SessionState) -> bool {
+    match s {
+        .Starting => next is .Running | .Failed { .. }
+        .Running => next is .Exited { .. } | .Orphaned
+        .Exited { .. } | .Failed { .. } | .Orphaned => next is .Starting
+    }
+}
+
+@derive(Eq, Show)
+pub enum SessionRole {
+    Generic
+    Orchestrator
+    Planner
+    Researcher
+    Executor
+    Reviewer
+    Tester
+    Custom(str)
+}
+
+@derive(Eq, Show)
+pub struct SessionTitle {
+    /// Set via `RenameSession`; has precedence.
+    pub user: Option<str> = .None
+    /// Latest OSC 0/2 title received from the terminal.
+    pub terminal: Option<str> = .None
+}
+
+/// An empty or whitespace OSC 0/2 payload resets the title so a fallback shows.
+pub fn SessionTitle.from_osc(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(text) => {
+            let trimmed = trim_space(text)
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+}
+
+/// The user's title, then the terminal's, then `fallback`; whitespace-only titles are unset.
+pub fn SessionTitle.resolve(t: SessionTitle, fallback: view str) -> str {
+    if t.user is .Some(user) && !is_blank(user) { return user.clone() }
+    if t.terminal is .Some(term) && !is_blank(term) { return term.clone() }
+    fallback.to_owned()
+}
+
+/// Metadata of the buffer an editor session holds, published over its control channel. It
+/// carries no document text beyond the caret's line, which is there for the screen reader.
+@derive(Eq, Show)
+pub struct EditorState {
+    /// Workspace-relative path, display metadata only.
+    pub path: str = ""
+    /// 1-based.
+    pub line: u32 = 0
+    /// 1-based.
+    pub column: u32 = 0
+    pub dirty: bool = false
+    pub read_only: bool = false
+    /// Monotonic per mutation.
+    pub document_version: u64 = 0
+    /// 1-based first line on screen.
+    pub top_line: u32 = 0
+    pub visible_lines: u32 = 0
+    pub total_lines: u32 = 0
+    /// The caret's line as text, clamped by the editor before it is sent.
+    pub caret_line: str = ""
+    /// Bytes the primary caret has selected.
+    pub selection_length: u32 = 0
+    pub cursor_count: u32 = 0
+    /// The editor's transient message, as its own status row shows it.
+    pub status: str = ""
+    /// A save was refused because the file moved under the buffer: the daemon's word.
+    pub conflict: bool = false
+    /// The GUI's find panel, while it is open.
+    pub find: Option<EditorFind> = .None
+}
+
+/// An open find panel, as the editor reports it.
+@derive(Eq, Show)
+pub struct EditorFind {
+    /// Bumped by every open gesture, so the GUI can focus its field again.
+    pub focus: u32 = 0
+    pub pattern: str = ""
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub regex: bool = false
+    /// Matches counted up to a cap; `capped` says there are more.
+    pub total: u32 = 0
+    pub capped: bool = false
+    /// 1-based match the caret sits on; 0 when no find gesture has placed it.
+    pub index: u32 = 0
+    /// Why the pattern cannot be searched with. Only a regex can be invalid.
+    pub error: Option<str> = .None
+}
+
+/// What the GUI's find panel asks of an editor session.
+@derive(Eq, Show)
+pub enum EditorFindCommand {
+    /// Search from where the panel opened, as it is typed. Longer than
+    /// `MAX_EDITOR_FIND_PATTERN_BYTES` is refused whole.
+    Set { pattern: str, case_sensitive: bool, whole_word: bool, regex: bool }
+    Next
+    Previous
+    /// Close the panel and clear its highlights; the pattern is kept.
+    Close
+}
+
+/// A persistent unit of work; a node of the session graph.
+@derive(Eq, Show)
+pub struct Session {
+    pub id: Id
+    pub workspace_id: Id
+    pub kind: SessionKind
+    pub role: SessionRole
+    /// None for graph roots.
+    pub parent_session_id: Option<Id>
+    /// Equals `id` for roots (ADR-010).
+    pub root_session_id: Id
+    /// None in `Failed`/`Orphaned` or while a restart is pending.
+    pub terminal_id: Option<Id>
+    /// Buffer metadata for an `Editor` session. Runtime-only, never a column.
+    pub editor: Option<EditorState>
+    pub agent_provider_id: Option<str>
+    /// Retained after profile deletion; the UI falls back to the provider name.
+    pub agent_profile_id: Option<Id>
+    pub title: SessionTitle
+    pub state: SessionState
+    pub created_at: Timestamp
+    /// The foreground command a shell was running when the daemon went down, so a restart
+    /// re-runs it. Agent sessions never set it.
+    pub launch_command: Option<str>
+    /// Latest PTY input or output, coalesced to once per second. Runtime-only.
+    pub last_activity_at: Timestamp
+    pub ended_at: Option<Timestamp>
+    /// The commit this session started from, resolved once at creation and never again.
+    pub base_commit: Option<str>
+    /// Whether the agent is working, waiting, or idle. Runtime-only; hooks and typed input
+    /// move it, silence does not.
+    pub activity: AgentActivity = AgentActivity.unknown()
+    /// The project action a `Task` session runs. Runtime-only.
+    pub action: Option<ActionRun> = .None
+    /// Launched by the daemon for its own errand, so clients keep it out of tabs and the tree.
+    pub background: bool = false
+}
+
+pub fn Session.is_root(s: Session) -> bool {
+    s.parent_session_id.is_none() && s.root_session_id == s.id
+}
+
+/// How long the session has gone without terminal input or output; zero when its last
+/// activity is in the future (clock skew). Only meaningful while the session is active.
+pub fn Session.idle_for(s: Session, now: Timestamp) -> std.time.Duration {
+    now.since(s.last_activity_at)
+}
+
+/// How long the session has existed, busy or not.
+pub fn Session.age(s: Session, now: Timestamp) -> std.time.Duration {
+    now.since(s.created_at)
+}
+
+/// What a provider hook or a typed keystroke last said about a session.
+@derive(Copy, Eq, Show)
+pub enum ActivityState {
+    /// No hook has reported, and this process was not just spawned as an agent.
+    Unknown
+    /// Up, and not through its first turn (trust prompt, login).
+    Starting
+    /// A turn is in progress, or the user typed into an idle session.
+    Working
+    /// Blocked on a person (permission, question, elicitation).
+    Waiting
+    /// The last turn ended. Quiet is not this.
+    Idle
+    /// A state this build does not recognize.
+    Unrecognized
+}
+
+/// Why `AgentActivity` last changed.
+@derive(Copy, Eq, Show)
+pub enum ActivityEvidence {
+    Hook
+    /// A question the agent asked; only its own report closes it, never a keystroke answering it.
+    Question
+    Input
+    Exit
+    Unrecognized
+}
+
+/// Runtime activity of one session. `since` is when `state` last changed.
+@derive(Eq, Show)
+pub struct AgentActivity {
+    pub state: ActivityState
+    pub since: Timestamp
+    pub evidence: Option<ActivityEvidence> = .None
+}
+
+pub fn AgentActivity.unknown() -> AgentActivity {
+    AgentActivity { state: .Unknown, since: Timestamp.unix_epoch() }
+}
+
+/// The daemon just spawned the process. Not a hook: a provider that never reports stays here
+/// rather than being called idle.
+pub fn AgentActivity.starting(move now: Timestamp) -> AgentActivity {
+    AgentActivity { state: .Starting, since: now }
+}
+
+/// Plain text read back off a session's terminal, already free of escape sequences.
+@derive(Eq, Show)
+pub struct SessionTranscript {
+    pub session_id: Id
+    /// Oldest line first.
+    pub text: str
+    /// How many terminal lines `text` covers.
+    pub lines: u32
+    /// Whether older lines were dropped to stay inside the caller's budget.
+    pub truncated: bool
+}
+
+/// An agent session's conversation as chat turns, read off the provider's own transcript.
+@derive(Eq, Show)
+pub struct SessionConversation {
+    pub session_id: Id
+    /// False when Forge cannot read this session's conversation.
+    pub available: bool
+    /// Oldest first.
+    pub turns: Vec<ConversationTurn>
+    /// Whether older turns, part of a turn, or unreadable records were left out.
+    pub truncated: bool
+}
+
+pub fn SessionConversation.unavailable(session_id: Id) -> SessionConversation {
+    SessionConversation { session_id, available: false, turns: [], truncated: false }
+}
+
+@derive(Eq, Show)
+pub struct ConversationTurn {
+    pub role: TurnRole
+    pub text: str
+    /// One short line per tool call the agent made in this turn, oldest first.
+    pub tools: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum TurnRole {
+    User
+    Agent
+}
+
+// ---- Wire
+
+pub fn SessionKind.name(k: SessionKind) -> str {
+    match k {
+        .Shell => "Shell"
+        .Agent => "Agent"
+        .Editor => "Editor"
+        .Task => "Task"
+    }
+}
+
+impl Wire for SessionKind {
+    fn write(x: SessionKind, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionKind fails { WireError } {
+        let v = variant(d, n, "SessionKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Shell" => .Shell
+            "Agent" => .Agent
+            "Editor" => .Editor
+            "Task" => .Task
+            _ => fail unknown_variant("SessionKind", v.name)
+        }
+    }
+}
+
+impl Wire for SessionState {
+    fn write(x: SessionState, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Starting => put_unit(mut w, "Starting")?
+            .Running => put_unit(mut w, "Running")?
+            .Exited { code, signal } => {
+                put_variant(mut w, "Exited")?
+                put_struct(mut w, 2)
+                put(mut w, "code", code)?
+                put(mut w, "signal", signal)?
+            }
+            .Failed(reason) => {
+                put_variant(mut w, "Failed")?
+                put_struct(mut w, 1)
+                put(mut w, "reason", reason)?
+            }
+            .Orphaned => put_unit(mut w, "Orphaned")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionState fails { WireError } {
+        let v = variant(d, n, "SessionState")?
+        match v.name {
+            "Starting" => {
+                unit_payload(d, v, v.name)?
+                .Starting
+            }
+            "Running" => {
+                unit_payload(d, v, v.name)?
+                .Running
+            }
+            "Exited" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Exited", 2)?
+                .Exited { code: opt(d, p, "code", 0)?, signal: opt(d, p, "signal", 1)? }
+            }
+            "Failed" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Failed", 1)?
+                .Failed(req(d, p, "reason", 0)?)
+            }
+            "Orphaned" => {
+                unit_payload(d, v, v.name)?
+                .Orphaned
+            }
+            _ => fail unknown_variant("SessionState", v.name)
+        }
+    }
+}
+
+impl Wire for SessionRole {
+    fn write(x: SessionRole, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Generic => put_unit(mut w, "Generic")?
+            .Orchestrator => put_unit(mut w, "Orchestrator")?
+            .Planner => put_unit(mut w, "Planner")?
+            .Researcher => put_unit(mut w, "Researcher")?
+            .Executor => put_unit(mut w, "Executor")?
+            .Reviewer => put_unit(mut w, "Reviewer")?
+            .Tester => put_unit(mut w, "Tester")?
+            .Custom(name) => {
+                put_variant(mut w, "Custom")?
+                emit(name, mut w)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionRole fails { WireError } {
+        let v = variant(d, n, "SessionRole")?
+        if v.name == "Custom" { return .Custom(take(d, payload(v, v.name)?)?) }
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Generic" => .Generic
+            "Orchestrator" => .Orchestrator
+            "Planner" => .Planner
+            "Researcher" => .Researcher
+            "Executor" => .Executor
+            "Reviewer" => .Reviewer
+            "Tester" => .Tester
+            _ => fail unknown_variant("SessionRole", v.name)
+        }
+    }
+}
+
+impl Wire for SessionTitle {
+    fn write(x: SessionTitle, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "user", x.user)?
+        put(mut w, "terminal", x.terminal)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionTitle fails { WireError } {
+        expect_struct(d, n, "SessionTitle", 2)?
+        SessionTitle {
+            user: opt(d, n, "user", 0)?
+            terminal: opt(d, n, "terminal", 1)?
+        }
+    }
+}
+
+impl Wire for EditorState {
+    fn write(x: EditorState, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 15)
+        put(mut w, "path", x.path)?
+        put(mut w, "line", x.line)?
+        put(mut w, "column", x.column)?
+        put(mut w, "dirty", x.dirty)?
+        put(mut w, "read_only", x.read_only)?
+        put(mut w, "document_version", x.document_version)?
+        put(mut w, "top_line", x.top_line)?
+        put(mut w, "visible_lines", x.visible_lines)?
+        put(mut w, "total_lines", x.total_lines)?
+        put(mut w, "caret_line", x.caret_line)?
+        put(mut w, "selection_length", x.selection_length)?
+        put(mut w, "cursor_count", x.cursor_count)?
+        put(mut w, "status", x.status)?
+        put(mut w, "conflict", x.conflict)?
+        put(mut w, "find", x.find)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorState fails { WireError } {
+        expect_struct(d, n, "EditorState", 15)?
+        EditorState {
+            path: req(d, n, "path", 0)?
+            line: req(d, n, "line", 1)?
+            column: req(d, n, "column", 2)?
+            dirty: req(d, n, "dirty", 3)?
+            read_only: req(d, n, "read_only", 4)?
+            document_version: req(d, n, "document_version", 5)?
+            top_line: def(d, n, "top_line", 6, 0)?
+            visible_lines: def(d, n, "visible_lines", 7, 0)?
+            total_lines: def(d, n, "total_lines", 8, 0)?
+            caret_line: def(d, n, "caret_line", 9, "")?
+            selection_length: def(d, n, "selection_length", 10, 0)?
+            cursor_count: def(d, n, "cursor_count", 11, 0)?
+            status: def(d, n, "status", 12, "")?
+            conflict: def(d, n, "conflict", 13, false)?
+            find: def(d, n, "find", 14, .None)?
+        }
+    }
+}
+
+impl Wire for EditorFind {
+    fn write(x: EditorFind, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 9)
+        put(mut w, "focus", x.focus)?
+        put(mut w, "pattern", x.pattern)?
+        put(mut w, "case_sensitive", x.case_sensitive)?
+        put(mut w, "whole_word", x.whole_word)?
+        put(mut w, "regex", x.regex)?
+        put(mut w, "total", x.total)?
+        put(mut w, "capped", x.capped)?
+        put(mut w, "index", x.index)?
+        put(mut w, "error", x.error)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorFind fails { WireError } {
+        expect_struct(d, n, "EditorFind", 9)?
+        EditorFind {
+            focus: req(d, n, "focus", 0)?
+            pattern: req(d, n, "pattern", 1)?
+            case_sensitive: req(d, n, "case_sensitive", 2)?
+            whole_word: req(d, n, "whole_word", 3)?
+            regex: req(d, n, "regex", 4)?
+            total: req(d, n, "total", 5)?
+            capped: req(d, n, "capped", 6)?
+            index: req(d, n, "index", 7)?
+            error: opt(d, n, "error", 8)?
+        }
+    }
+}
+
+impl Wire for EditorFindCommand {
+    fn write(x: EditorFindCommand, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Set { pattern, case_sensitive, whole_word, regex } => {
+                put_variant(mut w, "Set")?
+                put_struct(mut w, 4)
+                put(mut w, "pattern", pattern)?
+                put(mut w, "case_sensitive", case_sensitive)?
+                put(mut w, "whole_word", whole_word)?
+                put(mut w, "regex", regex)?
+            }
+            .Next => put_unit(mut w, "Next")?
+            .Previous => put_unit(mut w, "Previous")?
+            .Close => put_unit(mut w, "Close")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorFindCommand fails { WireError } {
+        let v = variant(d, n, "EditorFindCommand")?
+        if v.name == "Set" {
+            let p = payload(v, v.name)?
+            expect_struct(d, p, "Set", 4)?
+            return .Set {
+                pattern: req(d, p, "pattern", 0)?
+                case_sensitive: req(d, p, "case_sensitive", 1)?
+                whole_word: req(d, p, "whole_word", 2)?
+                regex: req(d, p, "regex", 3)?
+            }
+        }
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Next" => .Next
+            "Previous" => .Previous
+            "Close" => .Close
+            _ => fail unknown_variant("EditorFindCommand", v.name)
+        }
+    }
+}
+
+impl Wire for Session {
+    fn write(x: Session, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 20)
+        put(mut w, "id", x.id)?
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "role", x.role)?
+        put(mut w, "parent_session_id", x.parent_session_id)?
+        put(mut w, "root_session_id", x.root_session_id)?
+        put(mut w, "terminal_id", x.terminal_id)?
+        put(mut w, "editor", x.editor)?
+        put(mut w, "agent_provider_id", x.agent_provider_id)?
+        put(mut w, "agent_profile_id", x.agent_profile_id)?
+        put(mut w, "title", x.title)?
+        put(mut w, "state", x.state)?
+        put(mut w, "created_at", x.created_at)?
+        put(mut w, "launch_command", x.launch_command)?
+        put(mut w, "last_activity_at", x.last_activity_at)?
+        put(mut w, "ended_at", x.ended_at)?
+        put(mut w, "base_commit", x.base_commit)?
+        put(mut w, "activity", x.activity)?
+        put(mut w, "action", x.action)?
+        put(mut w, "background", x.background)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Session fails { WireError } {
+        expect_struct(d, n, "Session", 20)?
+        Session {
+            id: req(d, n, "id", 0)?
+            workspace_id: req(d, n, "workspace_id", 1)?
+            kind: req(d, n, "kind", 2)?
+            role: req(d, n, "role", 3)?
+            parent_session_id: opt(d, n, "parent_session_id", 4)?
+            root_session_id: req(d, n, "root_session_id", 5)?
+            terminal_id: opt(d, n, "terminal_id", 6)?
+            editor: opt(d, n, "editor", 7)?
+            agent_provider_id: opt(d, n, "agent_provider_id", 8)?
+            agent_profile_id: opt(d, n, "agent_profile_id", 9)?
+            title: req(d, n, "title", 10)?
+            state: req(d, n, "state", 11)?
+            created_at: req(d, n, "created_at", 12)?
+            launch_command: opt(d, n, "launch_command", 13)?
+            last_activity_at: req(d, n, "last_activity_at", 14)?
+            ended_at: opt(d, n, "ended_at", 15)?
+            base_commit: opt(d, n, "base_commit", 16)?
+            activity: def(d, n, "activity", 17, AgentActivity.unknown())?
+            action: def(d, n, "action", 18, .None)?
+            background: def(d, n, "background", 19, false)?
+        }
+    }
+}
+
+pub fn ActivityState.name(s: ActivityState) -> str {
+    match s {
+        .Unknown => "unknown"
+        .Starting => "starting"
+        .Working => "working"
+        .Waiting => "waiting"
+        .Idle => "idle"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+impl Wire for ActivityState {
+    fn write(x: ActivityState, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActivityState fails { WireError } {
+        let v = variant(d, n, "ActivityState")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "unknown" => .Unknown
+            "starting" => .Starting
+            "working" => .Working
+            "waiting" => .Waiting
+            "idle" => .Idle
+            _ => .Unrecognized
+        }
+    }
+}
+
+pub fn ActivityEvidence.name(e: ActivityEvidence) -> str {
+    match e {
+        .Hook => "hook"
+        .Question => "question"
+        .Input => "input"
+        .Exit => "exit"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+impl Wire for ActivityEvidence {
+    fn write(x: ActivityEvidence, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ActivityEvidence fails { WireError } {
+        let v = variant(d, n, "ActivityEvidence")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "hook" => .Hook
+            "question" => .Question
+            "input" => .Input
+            "exit" => .Exit
+            _ => .Unrecognized
+        }
+    }
+}
+
+impl Wire for AgentActivity {
+    fn write(x: AgentActivity, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "state", x.state)?
+        put(mut w, "since", x.since)?
+        put(mut w, "evidence", x.evidence)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AgentActivity fails { WireError } {
+        expect_struct(d, n, "AgentActivity", 3)?
+        AgentActivity {
+            state: req(d, n, "state", 0)?
+            since: req(d, n, "since", 1)?
+            evidence: def(d, n, "evidence", 2, .None)?
+        }
+    }
+}
+
+impl Wire for SessionTranscript {
+    fn write(x: SessionTranscript, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "session_id", x.session_id)?
+        put(mut w, "text", x.text)?
+        put(mut w, "lines", x.lines)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionTranscript fails { WireError } {
+        expect_struct(d, n, "SessionTranscript", 4)?
+        SessionTranscript {
+            session_id: req(d, n, "session_id", 0)?
+            text: req(d, n, "text", 1)?
+            lines: req(d, n, "lines", 2)?
+            truncated: req(d, n, "truncated", 3)?
+        }
+    }
+}
+
+impl Wire for SessionConversation {
+    fn write(x: SessionConversation, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "session_id", x.session_id)?
+        put(mut w, "available", x.available)?
+        put(mut w, "turns", x.turns)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionConversation fails { WireError } {
+        expect_struct(d, n, "SessionConversation", 4)?
+        SessionConversation {
+            session_id: req(d, n, "session_id", 0)?
+            available: req(d, n, "available", 1)?
+            turns: req(d, n, "turns", 2)?
+            truncated: req(d, n, "truncated", 3)?
+        }
+    }
+}
+
+impl Wire for ConversationTurn {
+    fn write(x: ConversationTurn, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "role", x.role)?
+        put(mut w, "text", x.text)?
+        put(mut w, "tools", x.tools)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ConversationTurn fails { WireError } {
+        expect_struct(d, n, "ConversationTurn", 3)?
+        ConversationTurn {
+            role: req(d, n, "role", 0)?
+            text: req(d, n, "text", 1)?
+            tools: req(d, n, "tools", 2)?
+        }
+    }
+}
+
+impl Wire for TurnRole {
+    fn write(x: TurnRole, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .User => put_unit(mut w, "user")?
+            .Agent => put_unit(mut w, "agent")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TurnRole fails { WireError } {
+        let v = variant(d, n, "TurnRole")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "user" => .User
+            "agent" => .Agent
+            _ => fail unknown_variant("TurnRole", v.name)
+        }
+    }
+}

@@ -1,0 +1,61 @@
+namespace proto
+
+const ENVELOPE_PLAIN: str = "8da26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bb1736f757263655f73657373696f6e5f6964c0b17461726765745f73657373696f6e5f6964c0a773756d6d617279c0ac696e737472756374696f6e73c0a961727469666163747390ab6769745f636f6e74657874c0aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa672756e5f6964c0a77461736b5f6964c0a46b696e64c0ab696e5f7265706c795f746fc0a861636b65645f6174c0"
+const ENVELOPE_FULL: str = "8da26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bb1736f757263655f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cb17461726765745f73657373696f6e5f6964c410ffffffffffffffffffffffffffffffffa773756d6d617279a173ac696e737472756374696f6e73a169a96172746966616374739382a46b696e64a454657874a576616c7565a17482a46b696e64ae537472756374757265644a736f6ea576616c7565a27b7d82a46b696e64af5465726d696e616c45786365727074a576616c7565a178ab6769745f636f6e7465787483a97265706f5f70617468a22f72a66272616e6368a46d61696ea6636f6d6d6974c0aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa672756e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a87175657374696f6eab696e5f7265706c795f746fc410ffffffffffffffffffffffffffffffffa861636b65645f6174b6323032362d31322d32385431303a30303a30302e355a"
+
+priv fn fx_envelope() -> ContextEnvelope {
+    ContextEnvelope {
+        id: fx_a()
+        source_session_id: .None
+        target_session_id: .None
+        summary: .None
+        instructions: .None
+        artifacts: []
+        git_context: .None
+        created_at: fx_t0()
+    }
+}
+
+test "envelopes match the daemon's bytes" {
+    check_wire(fx_envelope(), ENVELOPE_PLAIN)?
+    let full = fx_envelope()
+    full.source_session_id = .Some(fx_b())
+    full.target_session_id = .Some(fx_c())
+    full.summary = .Some("s")
+    full.instructions = .Some("i")
+    full.artifacts = [
+        ContextArtifactRef { kind: .Text, value: "t" }
+        ContextArtifactRef { kind: .StructuredJson, value: "{}" }
+        ContextArtifactRef { kind: .TerminalExcerpt, value: "x" }
+    ]
+    full.git_context = .Some(GitContextRef { repo_path: "/r", branch: .Some("main"), commit: .None })
+    full.run_id = .Some(fx_a())
+    full.task_id = .Some(fx_b())
+    full.kind = .Some(.Question)
+    full.in_reply_to = .Some(fx_c())
+    full.acked_at = .Some(fx_t1())
+    check_wire(full, ENVELOPE_FULL)?
+}
+
+test "an envelope from before runs still decodes" {
+    let at = ENVELOPE_PLAIN.find("a672756e5f6964c0")?
+    let older = "88${ENVELOPE_PLAIN[2..at]}"
+    let back: ContextEnvelope = from_msgpack(unhex(older)?)?
+    assert back == fx_envelope()
+}
+
+test "every artifact kind and an unknown context kind" {
+    let kinds: Vec<ContextArtifactKind> = [.Text, .Plan, .Review, .FileReference, .DiffReference, .CommitReference, .TerminalExcerpt, .StructuredJson]
+    for k in kinds {
+        let back: ContextArtifactKind = from_msgpack(to_msgpack(k)?)?
+        assert back == k
+    }
+    assert hex(to_msgpack(ContextArtifactKind.FileReference)?) == "ad46696c655265666572656e6365"
+    // "nudge"
+    assert from_msgpack<ContextKind>(unhex("a56e75646765")?)? == .Unrecognized
+    let kinds2: Vec<ContextKind> = [.Message, .Question, .Answer, .Feedback, .Pointer]
+    for k in kinds2 {
+        let back: ContextKind = from_msgpack(to_msgpack(k)?)?
+        assert back == k
+    }
+}

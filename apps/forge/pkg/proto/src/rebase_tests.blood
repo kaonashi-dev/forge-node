@@ -1,0 +1,61 @@
+namespace proto
+
+const REBASE_IDLE: str = "89ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba96f7065726174696f6ec0a468656164c0a66272616e6368c0a46f6e746fc0a473746570c0a5746f74616cc0a9636f6e666c6963747390a97472756e6361746564c2"
+const REBASE_STOPPED: str = "89ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba96f7065726174696f6eaa4368657272795069636ba468656164a3616263a66272616e6368a178a46f6e746fa3646566a47374657001a5746f74616c04a9636f6e666c696374739182a470617468a5612e747874a4636f6465a25555a97472756e6361746564c3"
+
+priv fn fx_conflict(move code: str) -> ConflictFile { ConflictFile { path: "a.txt", code } }
+
+test "an idle state is not in progress" {
+    let state = RebaseState.idle(fx_a())
+    assert !state.in_progress()
+    assert !state.ready_to_continue()
+    assert state.unresolved() == 0
+}
+
+test "continuing needs every path staged" {
+    let state = RebaseState { workspace_id: fx_a(), operation: .Some(.Rebase), conflicts: [fx_conflict("UU")] }
+    assert !state.ready_to_continue()
+    state.conflicts = []
+    assert state.ready_to_continue()
+}
+
+test "progress needs both halves" {
+    let state = RebaseState.idle(fx_a())
+    assert state.progress() == .None
+    state.step = .Some(1)
+    assert state.progress() == .None
+    state.total = .Some(4)
+    assert state.progress() == .Some("1 of 4")
+    state.total = .Some(0)
+    assert state.progress() == .None
+}
+
+test "every unmerged pair reads as words" {
+    assert fx_conflict("UU").label() == "both modified"
+    assert fx_conflict("DU").label() == "deleted by us"
+    assert fx_conflict("??").label() == "unmerged"
+    assert SequencerOp.CherryPick.label() == "Cherry-pick"
+}
+
+test "rebase states match the daemon's bytes" {
+    check_wire(RebaseState.idle(fx_a()), REBASE_IDLE)?
+    let stopped = RebaseState {
+        workspace_id: fx_a()
+        operation: .Some(.CherryPick)
+        head: .Some("abc")
+        branch: .Some("x")
+        onto: .Some("def")
+        step: .Some(1)
+        total: .Some(4)
+        conflicts: [fx_conflict("UU")]
+        truncated: true
+    }
+    check_wire(stopped, REBASE_STOPPED)?
+}
+
+test "every rebase field defaults and an unknown operation reads as unknown" {
+    // {} and {"operation": "Bisect"}
+    assert from_msgpack<RebaseState>(unhex("80")?)? == RebaseState {}
+    let back: RebaseState = from_msgpack(unhex("81a96f7065726174696f6ea6426973656374")?)?
+    assert back.operation == .Some(.Unknown)
+}

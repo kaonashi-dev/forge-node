@@ -1,0 +1,111 @@
+namespace proto
+
+// One row of the branch picker. A reported value, never authoritative: the daemon re-reads git
+// on every `ListBranches`.
+
+@derive(Eq, Show)
+pub enum RefScope {
+    /// `refs/heads/<name>`.
+    Local
+    /// `refs/remotes/<remote>/<name>`.
+    Remote { remote: str }
+}
+
+@derive(Eq, Show)
+pub struct BranchRef {
+    /// Short name, without `refs/heads/` or the remote prefix.
+    pub name: str
+    pub scope: RefScope
+    /// The upstream this branch tracks; always none for a remote ref.
+    pub upstream: Option<str>
+    /// Commit date of the tip, to sort newest first.
+    pub committed_at: Option<Timestamp>
+    /// Subject line of the tip commit.
+    pub subject: Option<str>
+    /// The workspace that has this branch checked out: git refuses a second checkout, so the
+    /// picker offers the row disabled and says where it is.
+    pub checked_out_in: Option<Id>
+}
+
+pub fn BranchRef.is_remote(b: BranchRef) -> bool { b.scope is .Remote { .. } }
+
+/// The git start-point: `origin/feature/x` for a remote ref, the bare name for a local one.
+pub fn BranchRef.start_point(b: BranchRef) -> str {
+    match b.scope {
+        .Local => b.name.clone()
+        .Remote(remote) => "$remote/${b.name}"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Remote {
+    pub name: str
+    /// Its fetch URL.
+    pub url: str
+}
+
+impl Wire for RefScope {
+    fn write(x: RefScope, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Local => put_unit(mut w, "Local")?
+            .Remote(remote) => {
+                put_variant(mut w, "Remote")?
+                put_struct(mut w, 1)
+                put(mut w, "remote", remote)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> RefScope fails { WireError } {
+        let v = variant(d, n, "RefScope")?
+        match v.name {
+            "Local" => {
+                unit_payload(d, v, v.name)?
+                .Local
+            }
+            "Remote" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Remote", 1)?
+                .Remote(req(d, p, "remote", 0)?)
+            }
+            _ => fail unknown_variant("RefScope", v.name)
+        }
+    }
+}
+
+impl Wire for BranchRef {
+    fn write(x: BranchRef, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "name", x.name)?
+        put(mut w, "scope", x.scope)?
+        put(mut w, "upstream", x.upstream)?
+        put(mut w, "committed_at", x.committed_at)?
+        put(mut w, "subject", x.subject)?
+        put(mut w, "checked_out_in", x.checked_out_in)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> BranchRef fails { WireError } {
+        expect_struct(d, n, "BranchRef", 6)?
+        BranchRef {
+            name: req(d, n, "name", 0)?
+            scope: req(d, n, "scope", 1)?
+            upstream: opt(d, n, "upstream", 2)?
+            committed_at: opt(d, n, "committed_at", 3)?
+            subject: opt(d, n, "subject", 4)?
+            checked_out_in: opt(d, n, "checked_out_in", 5)?
+        }
+    }
+}
+
+impl Wire for Remote {
+    fn write(x: Remote, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "name", x.name)?
+        put(mut w, "url", x.url)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Remote fails { WireError } {
+        expect_struct(d, n, "Remote", 2)?
+        Remote {
+            name: req(d, n, "name", 0)?
+            url: req(d, n, "url", 1)?
+        }
+    }
+}

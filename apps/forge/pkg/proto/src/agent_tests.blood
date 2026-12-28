@@ -1,0 +1,134 @@
+namespace proto
+
+const PROVIDER_PLAIN: str = "82aa64657363726970746f728ea26964a6636c61756465ac646973706c61795f6e616d65ab436c6175646520436f6465b162696e6172795f63616e6469646174657391a6636c61756465ac64656661756c745f6172677390ad76657273696f6e5f70726f626583a46172677391a92d2d76657273696f6eb06578706563745f737562737472696e67c0aa74696d656f75745f6d73cd0bb8ac75736167655f736f75726365c0a6726573756d65c0a670726f6d7074c0a6726576696577c0b1737472756374757265645f726576696577c0ac6361706162696c697469657385af696e7465726163746976655f747569c3b7737570706f7274735f696e697469616c5f70726f6d7074c2af737570706f7274735f726573756d65c2af737570706f7274735f726576696577c2b7737570706f7274735f636f6d6d69745f6d657373616765c2aa636f6e6669675f646972c0a56d6f64656cc0a66566666f7274c0a9646574656374696f6e83ab70726f76696465725f6964a6636c61756465a6737461747573a84e6f74466f756e64aa636865636b65645f6174b4323032362d31322d32385431303a30303a30305a"
+const PROVIDER_FULL: str = "82aa64657363726970746f728ea26964a6636c61756465ac646973706c61795f6e616d65ab436c6175646520436f6465b162696e6172795f63616e6469646174657391a6636c61756465ac64656661756c745f6172677391a32d2d78ad76657273696f6e5f70726f626583a46172677390b06578706563745f737562737472696e67a6637572736f72aa74696d656f75745f6d73ceffffffffac75736167655f736f7572636581a3436c6982a46172677391a57573616765aa74696d656f75745f6d73cf0000000100000000a6726573756d6581a4466c616781a4666c6167a82d2d726573756d65a670726f6d707481a4466c616781a4666c6167a82d2d70726f6d7074a672657669657782a46172677392b12d2d7065726d697373696f6e2d6d6f6465a4706c616ea56c6162656ca9506c616e206d6f6465b1737472756374757265645f72657669657783af73657373696f6e5f69645f666c6167a0ac6164645f6469725f666c6167a92d2d6164642d646972aa736b696c6c5f746f6f6ca5536b696c6cac6361706162696c697469657385af696e7465726163746976655f747569c2b7737570706f7274735f696e697469616c5f70726f6d7074c3af737570706f7274735f726573756d65c3af737570706f7274735f726576696577c3b7737570706f7274735f636f6d6d69745f6d657373616765c3aa636f6e6669675f64697282a47661727391b1434c415544455f434f4e4649475f444952a468656c70a168a56d6f64656c81a4666c6167a72d2d6d6f64656ca66566666f727482a87370656c6c696e6781a4466c6167a82d2d6566666f7274a7616c6c6f77656492a36c6f77a468696768a9646574656374696f6e83ab70726f76696465725f6964a6636c61756465a673746174757381a9496e7374616c6c656482aa65786563757461626c65ab2f62696e2f636c61756465a776657273696f6ea3312e30aa636865636b65645f6174b6323032362d31322d32385431303a30303a30302e355a"
+const PROVIDER_OTHER: str = "82aa64657363726970746f728ea26964a6636c61756465ac646973706c61795f6e616d65ab436c6175646520436f6465b162696e6172795f63616e6469646174657391a6636c61756465ac64656661756c745f6172677390ad76657273696f6e5f70726f626583a46172677391a92d2d76657273696f6eb06578706563745f737562737472696e67c0aa74696d656f75745f6d73cd0bb8ac75736167655f736f75726365ab436c617564654f61757468a6726573756d65c0a670726f6d7074aa506f736974696f6e616ca6726576696577c0b1737472756374757265645f726576696577c0ac6361706162696c697469657385af696e7465726163746976655f747569c3b7737570706f7274735f696e697469616c5f70726f6d7074c2af737570706f7274735f726573756d65c2af737570706f7274735f726576696577c2b7737570706f7274735f636f6d6d69745f6d657373616765c2aa636f6e6669675f646972c0a56d6f64656cc0a66566666f727482a87370656c6c696e67ab4d6f64656c537566666978a7616c6c6f77656490a9646574656374696f6e83ab70726f76696465725f6964a178a673746174757381a852656a656374656482a963616e646964617465a56167656e74a6726561736f6eaa6e6f7420637572736f72aa636865636b65645f6174b4323032362d31322d32385431303a30303a30305a"
+const DETECTION_TIMEOUT: str = "83ab70726f76696465725f6964a178a6737461747573ac50726f626554696d656f7574aa636865636b65645f6174b4323032362d31322d32385431303a30303a30305a"
+const PROFILE: str = "87a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bab70726f76696465725f6964a6636c61756465a46e616d65a4576f726baa65786563757461626c65ab636c617564652d776f726baa636f6e6669675f646972ac2e636c617564652d776f726ba46172677392a72d2d6d6f64656ca46f707573aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const PROFILE_PLAIN: str = "87a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cab70726f76696465725f6964a5636f646578a46e616d65a150aa65786563757461626c65c0aa636f6e6669675f646972c0a46172677390aa637265617465645f6174b6323032362d31322d32385431303a30303a30302e355a"
+const USAGE: str = "84ab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c410ffffffffffffffffffffffffffffffffa777696e646f77739283ac757365645f70657263656e7464a677696e646f77a23568a97265736574735f6174b6323032362d31322d32385431303a30303a30302e355a83ac757365645f70657263656e7400a677696e646f77a47765656ba97265736574735f6174c0ac636f6c6c65637465645f6174b4323032362d31322d32385431303a30303a30305a"
+const POLICY_NEW: str = "81b24e65774d616e61676564576f726b7472656582ab6272616e63685f68696e74a3666978a462617365c0"
+const POLICY_EXISTING: str = "81b14578697374696e67576f726b7370616365c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c"
+
+priv fn fx_descriptor() -> AgentDescriptor {
+    AgentDescriptor {
+        id: "claude"
+        display_name: "Claude Code"
+        binary_candidates: ["claude"]
+        default_args: []
+        version_probe: VersionProbe { args: ["--version"], expect_substring: .None, timeout_ms: 3000 }
+        usage_source: .None
+        resume: .None
+        prompt: .None
+        capabilities: AgentCapabilities { interactive_tui: true, supports_initial_prompt: false, supports_resume: false }
+        config_dir: .None
+    }
+}
+
+/// A `ProviderInfo { descriptor, detection }`, the protocol's pair, checked half by half.
+priv fn check_provider(desc: AgentDescriptor, det: DetectionResult, want: view str) fails { WireError, msgpack.Error } {
+    let built = "82aa64657363726970746f72${hex(to_msgpack(desc)?)}a9646574656374696f6e${hex(to_msgpack(det)?)}"
+    assert built == want
+    let bytes = unhex(want)?
+    let doc = msgpack.Doc.decode(bytes) catch { msgpack.Error { .. } => fail wire_refuse("bad fixture") }
+    let back_desc: AgentDescriptor = req(doc, doc.root(), "descriptor", 0)?
+    let back_det: DetectionResult = req(doc, doc.root(), "detection", 1)?
+    assert back_desc == desc
+    assert back_det == det
+}
+
+test "a profile round trips and matches the daemon's bytes" {
+    let profile = AgentProfile { id: fx_a(), provider_id: "claude", name: "Work", executable: .Some("claude-work"), config_dir: .Some(".claude-work"), args: ["--model", "opus"], created_at: fx_t0() }
+    check_wire(profile, PROFILE)?
+    check_wire(AgentProfile { id: fx_b(), provider_id: "codex", name: "P", executable: .None, config_dir: .None, args: [], created_at: fx_t1() }, PROFILE_PLAIN)?
+}
+
+test "a config directory is resolved against the home directory" {
+    assert AgentProfile.resolve_config_dir(".claude-personal", "/home/me") == "/home/me/.claude-personal"
+    assert AgentProfile.resolve_config_dir("accounts/claude-personal", "/home/me") == "/home/me/accounts/claude-personal"
+    assert AgentProfile.resolve_config_dir("~/.claude-personal", "/home/me") == "/home/me/.claude-personal"
+    assert AgentProfile.resolve_config_dir("~", "/home/me") == "/home/me"
+    assert AgentProfile.resolve_config_dir("/Volumes/work/.claude", "/home/me") == "/Volumes/work/.claude"
+    assert AgentProfile.resolve_config_dir("~//x", "/home/me/") == "/home/me/x"
+    assert AgentProfile.resolve_config_dir("~/", "/home/me") == "/home/me/"
+}
+
+test "the terminal contract is reserved" {
+    for reserved in RESERVED_PROFILE_VARS { assert AgentProfile.is_reserved_var(reserved) }
+    assert !AgentProfile.is_reserved_var("CLAUDE_CONFIG_DIR")
+}
+
+test "launch styles produce their arguments in order" {
+    assert PromptStyle.Positional.args("hi") == ["hi"]
+    assert PromptStyle.Flag("--prompt").args("hi") == ["--prompt", "hi"]
+    assert ResumeStyle.Flag("--resume").args("s1") == ["--resume", "s1"]
+    assert StructuredReviewStyle { session_id_flag: "", add_dir_flag: "--add-dir" }.prints_answer()
+    assert !StructuredReviewStyle { session_id_flag: "--session-id", add_dir_flag: "--add-dir" }.prints_answer()
+}
+
+test "a resolved environment answers the first value for a key" {
+    let env = ResolvedEnvironment { shell: "/bin/zsh", vars: [("PATH", "/bin"), ("HOME", "/h"), ("PATH", "/x")], path_entries: ["/bin"], resolved_at: fx_t0(), source: .LoginShell }
+    assert env.get("PATH") == .Some("/bin")
+    assert env.get("NOPE") == .None
+    let back: ResolvedEnvironment = from_msgpack(to_msgpack(env)?)?
+    assert back == env
+}
+
+test "usage readings compare without their timestamp" {
+    let windows: Vec<UsageWindow> = [UsageWindow { used_percent: 100, window: "5h", resets_at: .Some(fx_t1()) }, UsageWindow { used_percent: 0, window: "week", resets_at: .None }]
+    let reading = ProviderUsage { provider_id: "claude", profile_id: .Some(fx_c()), windows, collected_at: fx_t0() }
+    check_wire(reading, USAGE)?
+    let later = ProviderUsage { collected_at: fx_t1(), ..reading.clone() }
+    assert reading.same_reading(later)
+    assert reading.account() == ("claude", .Some(fx_c()))
+}
+
+test "providers and detections match the daemon's bytes" {
+    check_provider(fx_descriptor(), DetectionResult { provider_id: "claude", status: .NotFound, checked_at: fx_t0() }, PROVIDER_PLAIN)?
+    let full = fx_descriptor()
+    full.default_args = ["--x"]
+    full.version_probe = VersionProbe { args: [], expect_substring: .Some("cursor"), timeout_ms: std.u32.MAX }
+    full.usage_source = .Some(.Cli(UsageProbe { args: ["usage"], timeout_ms: 4_294_967_296 }))
+    full.resume = .Some(.Flag("--resume"))
+    full.prompt = .Some(.Flag("--prompt"))
+    full.review = .Some(ReviewStyle { args: ["--permission-mode", "plan"], label: "Plan mode" })
+    full.structured_review = .Some(StructuredReviewStyle { session_id_flag: "", add_dir_flag: "--add-dir", skill_tool: .Some("Skill") })
+    full.capabilities = AgentCapabilities { interactive_tui: false, supports_initial_prompt: true, supports_resume: true, supports_review: true, supports_commit_message: true }
+    full.config_dir = .Some(ConfigDirSpec { vars: ["CLAUDE_CONFIG_DIR"], help: "h" })
+    full.model = .Some(FlagSpec { flag: "--model" })
+    full.effort = .Some(EffortSpec { spelling: .Flag("--effort"), allowed: ["low", "high"] })
+    let installed = DetectionResult { provider_id: "claude", status: .Installed { executable: "/bin/claude", version: .Some("1.0") }, checked_at: fx_t1() }
+    assert installed.status.is_installed()
+    check_provider(full, installed, PROVIDER_FULL)?
+    let other = fx_descriptor()
+    other.usage_source = .Some(.ClaudeOauth)
+    other.prompt = .Some(.Positional)
+    other.effort = .Some(EffortSpec { spelling: .ModelSuffix, allowed: [] })
+    check_provider(other, DetectionResult { provider_id: "x", status: .Rejected { candidate: "agent", reason: "not cursor" }, checked_at: fx_t0() }, PROVIDER_OTHER)?
+    check_wire(DetectionResult { provider_id: "x", status: .ProbeTimeout, checked_at: fx_t0() }, DETECTION_TIMEOUT)?
+}
+
+test "child workspace policies match the daemon's bytes" {
+    check_wire(ChildWorkspacePolicy.SameWorkspace, "ad53616d65576f726b7370616365")?
+    check_wire(ChildWorkspacePolicy.NewManagedWorktree { branch_hint: .Some("fix"), base: .None }, POLICY_NEW)?
+    check_wire(ChildWorkspacePolicy.ExistingWorkspace(fx_b()), POLICY_EXISTING)?
+}
+
+test "launch requests round trip and default their newer fields" {
+    let request = LaunchAgentRequest {
+        provider_id: "claude"
+        cwd: "/w"
+        extra_args: []
+        executable_override: .None
+        resume_session_id: .Some("s")
+        initial_prompt: .Some("p")
+        read_only: true
+        options: AgentLaunchOptions { model: .Some("opus") }
+        structured_review: .Some(StructuredReview { session_id: "r", add_dir: "/a", slice: .Some("/s") })
+    }
+    let back: LaunchAgentRequest = from_msgpack(to_msgpack(request)?)?
+    assert back == request
+    let spec = SpawnSpec { program: "/bin/sh", args: ["-c", "x"], cwd: "/", env: [("TERM", "xterm-256color")] }
+    // {"program":"/bin/sh","args":["-c","x"],"cwd":"/","env":[["TERM","xterm-256color"]]}
+    check_wire(spec, "84a770726f6772616da72f62696e2f7368a46172677392a22d63a178a3637764a12fa3656e769192a45445524dae787465726d2d323536636f6c6f72")?
+}

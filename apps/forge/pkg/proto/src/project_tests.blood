@@ -1,0 +1,74 @@
+namespace proto
+
+const PROJECT_PLAIN: str = "89a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bb070726f6a6563745f67726f75705f6964c0a46e616d65a5666f726765a469636f6ec0aa69636f6e5f696d616765c0a9726f6f745f70617468aa2f7372632f666f726765a86769745f726f6f74c0aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c6173745f6f70656e65645f6174b4323032362d31322d32385431303a30303a30305a"
+const PROJECT_FULL: str = "89a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bb070726f6a6563745f67726f75705f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46e616d65a5666f726765a469636f6ea4f09fa680aa69636f6e5f696d616765b27075626c69632f66617669636f6e2e737667a9726f6f745f70617468aa2f7372632f666f726765a86769745f726f6f74aa2f7372632f666f726765aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aae6c6173745f6f70656e65645f6174b6323032362d31322d32385431303a30303a30302e355a"
+const GROUP: str = "83a26964c410ffffffffffffffffffffffffffffffffa46e616d65a4576f726baa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const WORKSPACE_PLAIN: str = "89a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5baa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64a44d61696ea470617468aa2f7372632f666f726765a66272616e6368c0ac646973706c61795f6e616d65c0ae6d616e616765645f62795f617070c2aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa673746174757385a56469727479c2a468656164c0a56168656164c0a6626568696e64c0ab6d656173757265645f6174c0"
+const WORKSPACE_FULL: str = "89a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5baa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca46b696e64ab476974576f726b74726565a470617468a82f77742f68696e64a66272616e6368b16b616f6e617368692d6465762f68696e64ac646973706c61795f6e616d65ac466978207061796d656e7473ae6d616e616765645f62795f617070c3aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aa673746174757385a56469727479c3a468656164a3616263a5616865616402a6626568696e64ceffffffffab6d656173757265645f6174b6323032362d31322d32385431303a30303a30302e355a"
+
+priv fn fx_project() -> Project {
+    Project {
+        id: fx_a()
+        project_group_id: .None
+        name: "forge"
+        root_path: "/src/forge"
+        git_root: .None
+        created_at: fx_t0()
+        last_opened_at: fx_t0()
+    }
+}
+
+test "a glyph a user would pick is an icon" {
+    let icons: Vec<str> = ["🦀", "⌘", "A", "🇲🇽", "👨‍💻", "🏳️‍🌈", "→"]
+    for icon in icons { assert is_valid_icon(icon) }
+}
+
+test "a label is not an icon" {
+    assert !is_valid_icon("")
+    assert !is_valid_icon("HP Backend")
+    assert !is_valid_icon("a b")
+    assert !is_valid_icon("\u{7}")
+    assert !is_valid_icon("🦀🦀🦀🦀🦀🦀🦀🦀🦀")
+    assert !is_valid_icon("\u{fffc}")
+}
+
+test "normalizing separates clearing from a bad pick" {
+    assert Project.normalize_icon("")? == .None
+    assert Project.normalize_icon("   ")? == .None
+    assert Project.normalize_icon(" 🦀 ")? == .Some("🦀")
+    let bad: Result<Option<str>, InvalidIcon> = try Project.normalize_icon("HP Backend")
+    assert bad == .Err(InvalidIcon {})
+    assert InvalidIcon {}.message() == "a project icon must be a single mark with no spaces"
+}
+
+test "an icon image is a known image inside the checkout" {
+    let good: Vec<str> = ["favicon.ico", "public/favicon.svg", "src-tauri/icons/icon.icns", "Assets.xcassets/AppIcon.appiconset/Icon 1024.PNG"]
+    for path in good { assert is_icon_image_path(path) }
+    let bad: Vec<str> = ["", "/etc/favicon.png", "../other/favicon.png", "public/../../favicon.png", "public//favicon.png", ".env", "notes.txt", "icons/.png", "favicon"]
+    for path in bad { assert !is_icon_image_path(path) }
+    assert Project.normalize_icon_image("  ")? == .None
+    assert Project.normalize_icon_image(" public/favicon.svg ")? == .Some("public/favicon.svg")
+    let refused: Result<Option<str>, InvalidIconImage> = try Project.normalize_icon_image("../x.png")
+    assert refused == .Err(InvalidIconImage {})
+}
+
+test "projects and groups match the daemon's bytes" {
+    check_wire(fx_project(), PROJECT_PLAIN)?
+    let full = fx_project()
+    full.project_group_id = .Some(fx_b())
+    full.icon = .Some("🦀")
+    full.icon_image = .Some("public/favicon.svg")
+    full.git_root = .Some("/src/forge")
+    full.last_opened_at = fx_t1()
+    check_wire(full, PROJECT_FULL)?
+    assert full.is_git() && !fx_project().is_git()
+    check_wire(ProjectGroup { id: fx_c(), name: "Work", created_at: fx_t0() }, GROUP)?
+}
+
+test "a project written before icons existed still decodes" {
+    let from = PROJECT_PLAIN.find("a469636f6ec0")?
+    let to = PROJECT_PLAIN.find("a9726f6f745f70617468")?
+    let older = "87${PROJECT_PLAIN[2..from]}${PROJECT_PLAIN[to..]}"
+    let back: Project = from_msgpack(unhex(older)?)?
+    assert back == fx_project()
+}

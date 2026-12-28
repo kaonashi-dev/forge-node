@@ -1,0 +1,8 @@
+namespace proto
+
+const CHANGE: str = "88a66272616e6368a46d61696eae64656661756c745f6272616e6368c0a56469727479c3a5616865616401a6626568696e64c0a566696c65739282a470617468a87372632f612e7273a6737461747573a14d82a470617468a36e6577a6737461747573a23f3fa57061746368a32b780aa97472756e6361746564c2"
+
+test "a change context matches the daemon's bytes" {
+    let files: Vec<ChangeFile> = [ChangeFile { path: "src/a.rs", status: "M" }, ChangeFile { path: "new", status: "??" }]
+    check_wire(ChangeContext { branch: .Some("main"), default_branch: .None, dirty: true, ahead: .Some(1), behind: .None, files, patch: "+x\n", truncated: false }, CHANGE)?
+}

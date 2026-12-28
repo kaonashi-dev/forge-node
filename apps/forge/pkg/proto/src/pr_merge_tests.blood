@@ -1,0 +1,20 @@
+namespace proto
+
+const MERGE_CONTEXT: str = "86a57469746c65a154a4626f6479a142a6617574686f72a26d65a8686561645f6f6964a3616263a7636f6d6d6974739183a8686561646c696e65a168a4626f6479a0a7617574686f72739283a46e616d65a14ea5656d61696ca3654078a56c6f67696ec083a46e616d65a14da5656d61696ca36d4078a56c6f67696ea16dad636f6d6d6974735f746f74616c03"
+const MERGE_METHOD: str = "a6726562617365"
+
+test "a rebase takes no message" {
+    assert MergeMethod.Squash.takes_message()
+    assert MergeMethod.Merge.takes_message()
+    assert !MergeMethod.Rebase.takes_message()
+    assert MergeMethod.default() == .Squash
+}
+
+test "merge methods and contexts match the daemon's bytes" {
+    check_wire(MergeMethod.Rebase, MERGE_METHOD)?
+    check_wire(MergeMethod.Squash, "a6737175617368")?
+    check_wire(MergeMethod.Merge, "a56d65726765")?
+    let authors: Vec<MergeAuthor> = [MergeAuthor { name: "N", email: "e@x", login: .None }, MergeAuthor { name: "M", email: "m@x", login: .Some("m") }]
+    let commits: Vec<MergeCommit> = [MergeCommit { headline: "h", body: "", authors }]
+    check_wire(MergeContext { title: "T", body: "B", author: "me", head_oid: "abc", commits, commits_total: 3 }, MERGE_CONTEXT)?
+}
