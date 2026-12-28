@@ -19,6 +19,13 @@ quotes = ["\""]
 servers = ["rust-analyzer"]
 
 [[language]]
+id = "blood"
+extensions = ["blood"]
+line_comments = ["//"]
+block_comments = []
+quotes = ["\"", "'"]
+
+[[language]]
 id = "typescript"
 extensions = ["ts", "mts", "cts"]
 family = "typescript"

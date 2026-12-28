@@ -7,7 +7,7 @@ pub(crate) fn toggle(document: &mut Document) -> Result<Option<Applied>, EditErr
         return Err(EditError::ReadOnly);
     }
     let prefix = match document.input_style().grammar {
-        Grammar::Rust | Grammar::CLike | Grammar::Prisma => "//",
+        Grammar::Rust | Grammar::Blood | Grammar::CLike | Grammar::Prisma => "//",
         Grammar::Sql => "--",
         Grammar::Python
         | Grammar::Shell
