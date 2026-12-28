@@ -1,0 +1,204 @@
+namespace editor
+
+// The messages of the daemon↔editor control channel, named from the daemon's side: `DaemonMessage`
+// is what the daemon sends, `EditorMessage` what the editor answers. On the wire each is a one-entry
+// map from the variant's name to a map of its fields, keyed by field name.
+
+/// Longest pattern the find panel may send.
+pub const MAX_FIND_PATTERN_BYTES: u64 = 1024
+
+/// Most matches the find panel counts before it says "more than".
+pub const MAX_FIND_COUNT: u32 = 5_000
+
+/// Longest caret line that travels on the state, clamped before the copy.
+pub const MAX_CARET_LINE_BYTES: u64 = 2 * 1024
+
+/// Most places one definitions answer carries; past this the daemon truncates.
+pub const MAX_PLACES: u64 = 64
+
+/// Whether a peer's advertised control version is this build's.
+pub fn control_version_matches(version: u16) -> bool { version.to_u64() == CONTROL_VERSION }
+
+/// What the daemon sends to one editor process.
+@derive(Eq, Show)
+pub enum DaemonMessage {
+    /// The handshake's answer to `Hello`.
+    Welcome { version: u16, session_id: str, buffer_id: u64 }
+    /// The buffer, as the daemon read it at `revision`. `path` is display metadata only.
+    Open { request_id: u64, buffer_id: u64, path: str, text: str, revision: Option<str>, line: Option<u32>, read_only: bool, autosave: bool = false }
+    SetAutosave { request_id: u64, autosave: bool }
+    /// New display metadata, keeping the document and its undo history.
+    Retarget { path: str }
+    /// `column` is a display column, or a UTF-16 one when `utf16` says so.
+    Reveal { request_id: u64, line: u32, column: Option<u32>, utf16: bool = false, from: Option<WireLocation> = .None }
+    GetState { request_id: u64 }
+    /// A save reached the disk; the next save must present `revision`.
+    Saved { request_id: u64, revision: str }
+    SaveRefused { request_id: u64, reason: str }
+    /// Replace the buffer with the disk's text, dropping the draft and its history.
+    Reload { request_id: u64, text: str, revision: Option<str> }
+    /// No `text` means the file was deleted.
+    DiskChanged { request_id: u64, path: str, text: Option<str>, revision: Option<str> }
+    DiscardDeleted { request_id: u64, path: str }
+    /// The whole gutter, never a delta.
+    GitMarks { request_id: u64, marks: Vec<WireMark> }
+    /// Ask for the buffer as a `SaveRequest`.
+    Save { request_id: u64 }
+    /// Best first. Only an `exact` answer may be followed without asking.
+    Definitions { request_id: u64, symbol: str, places: Vec<WirePlace>, truncated: bool = false, exact: bool = false, source: str = "", note: Option<str> = .None }
+    /// `line` is 0 when no changed block starts there.
+    ChangeDetails { request_id: u64, line: u32, before: Vec<str>, after: Vec<str>, truncated: bool }
+    /// `command: false` means no checker is configured; an empty `items` is a result.
+    Diagnostics { request_id: u64, command: bool, items: Vec<WireDiagnostic> }
+    /// One input burst. Typing is not a request, so the id is optional.
+    Input { request_id: Option<u64>, events: Vec<EditorInput> }
+    SetView { request_id: u64, view: ViewRequest }
+    ApplyPreviewEdit { request_id: u64, expected_document_version: u64, edits: Vec<WireEdit> }
+    /// The answer is the `find` on the next `State`.
+    Find { command: WireFindCommand }
+}
+
+/// What the GUI's find panel asks of the editor.
+@derive(Eq, Show)
+pub enum WireFindCommand {
+    /// A pattern over `MAX_FIND_PATTERN_BYTES` is refused whole.
+    Set { pattern: str, case_sensitive: bool, whole_word: bool, regex: bool }
+    Next
+    Previous
+    /// Close the panel and clear its highlights; the pattern is kept.
+    Close
+}
+
+/// The find panel, while it is open.
+@derive(Eq, Show)
+pub struct WireFind {
+    /// Bumped by every open gesture, so the GUI can focus its field again.
+    pub focus: u32 = 0
+    pub pattern: str = ""
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub regex: bool = false
+    /// Counted up to `MAX_FIND_COUNT`; `capped` says there are more.
+    pub total: u32 = 0
+    pub capped: bool = false
+    /// The match the caret sits on, from 1; 0 when no find gesture placed it.
+    pub index: u32 = 0
+    /// Only a regex can be invalid.
+    pub error: Option<str> = .None
+}
+
+/// What the editor sends to the daemon.
+@derive(Eq, Show)
+pub enum EditorMessage {
+    /// First message on a fresh connection; `session_id` echoes `FORGE_SESSION_ID`.
+    Hello { version: u16, session_id: str, pid: u32 }
+    Opened { request_id: u64, document_version: u64 }
+    Revealed { request_id: u64 }
+    Applied { request_id: u64, document_version: u64 }
+    /// Understood and refused; `reason` is display text.
+    Refused { request_id: u64, reason: str }
+    /// A disk update raced local edits: the draft is kept and autosave suspended.
+    DiskConflict { request_id: u64, text: str }
+    /// `document_version` is the version `text` was captured at.
+    SaveRequest { request_id: u64, text: str, document_version: u64 }
+    /// A notification carries no id; the answer to `GetState` echoes it.
+    State { request_id: Option<u64>, state: EditorStateWire }
+    /// `text` is the unsaved buffer while it is dirty, within `MAX_DOCUMENT_BYTES`.
+    FindDefinition { request_id: u64, symbol: str, position: Option<WirePosition> = .None, document_version: u64 = 0, text: Option<str> = .None }
+    /// `column` is 1-based UTF-16, 0 for the start of the line. No `from` is a jump back.
+    OpenPath { request_id: u64, path: str, line: u32, column: u32 = 0, external: Option<u64> = .None, from: Option<WireLocation> = .None }
+    ChangeDetails { request_id: u64, line: u32 }
+    RunDiagnostics { request_id: u64 }
+    ViewFrame { frame: ViewFrame }
+    /// A courtesy reason: the daemon treats the socket's end the same way.
+    Closed { reason: str }
+}
+
+/// The buffer metadata an editor publishes.
+@derive(Eq, Show)
+pub struct EditorStateWire {
+    pub path: str = ""
+    /// From 1.
+    pub line: u32 = 0
+    /// From 1.
+    pub column: u32 = 0
+    pub dirty: bool = false
+    pub read_only: bool = false
+    pub document_version: u64 = 0
+    /// From 1.
+    pub top_line: u32 = 0
+    pub visible_lines: u32 = 0
+    pub total_lines: u32 = 0
+    /// Clamped to `MAX_CARET_LINE_BYTES`.
+    pub caret_line: str = ""
+    /// Bytes the primary caret has selected.
+    pub selection_length: u32 = 0
+    pub cursor_count: u32 = 0
+    /// The editor's transient message, as its status row shows it.
+    pub status: str = ""
+    pub find: Option<WireFind> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireSeverity { Error, Warning, Info }
+
+@derive(Eq, Show)
+pub struct WireDiagnostic {
+    /// From 1.
+    pub line: u32
+    pub severity: WireSeverity
+    pub message: str
+}
+
+/// One place a symbol is declared.
+@derive(Eq, Show)
+pub struct WirePlace {
+    /// Workspace-relative, or a display path when `external` is set.
+    pub path: str
+    /// From 1.
+    pub line: u32
+    pub text: str
+    /// 1-based UTF-16 column of the name, 0 when unknown.
+    pub column: u32 = 0
+    /// The id `OpenPath` must echo for a place outside the checkout.
+    pub external: Option<u64> = .None
+}
+
+/// A caret: 1-based line and 1-based UTF-16 column.
+@derive(Copy, Eq, Show)
+pub struct WirePosition {
+    pub line: u32
+    pub column: u32
+}
+
+/// A place in some buffer, for the jump list. `column` is 1-based UTF-16.
+@derive(Eq, Show)
+pub struct WireLocation {
+    pub path: str
+    pub line: u32
+    pub column: u32
+    pub external: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireMarkKind {
+    Added
+    Modified
+    /// Something was removed at this line; the line itself still exists.
+    Deleted
+}
+
+/// One line, from 1 like git counts, and its gutter mark.
+@derive(Copy, Eq, Show)
+pub struct WireMark {
+    pub line: u32
+    pub kind: WireMarkKind
+}
+
+/// A replacement of UTF-8 byte offsets; an empty range inserts.
+@derive(Eq, Show)
+pub struct WireEdit {
+    pub from: u64
+    pub to: u64
+    pub insert: str
+}

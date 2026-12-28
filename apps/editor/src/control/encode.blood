@@ -1,0 +1,568 @@
+namespace editor
+
+// Writes control messages the way the daemon's encoder does: an enum is a one-entry map from its
+// variant's name to its fields (a unit variant is the bare name), a struct is a map keyed by field
+// name in declaration order, and an absent optional is nil, never a missing key.
+
+priv fn wire_variant_open(mut w: msgpack.Writer, name: view str, fields: u32) fails { msgpack.Error } {
+    w.write_map_len(1)
+    w.write_str(name)?
+    w.write_map_len(fields)
+}
+
+priv fn wire_put_u64(mut w: msgpack.Writer, key: view str, v: u64) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_uint64(v)
+}
+
+priv fn wire_put_bool(mut w: msgpack.Writer, key: view str, v: bool) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_bool(v)
+}
+
+priv fn wire_put_text(mut w: msgpack.Writer, key: view str, v: view str) fails { msgpack.Error } {
+    w.write_str(key)?
+    w.write_str(v)?
+}
+
+priv fn wire_put_opt_u64(mut w: msgpack.Writer, key: view str, v: Option<u64>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match v {
+        .Some(n) => w.write_uint64(n)
+        .None => w.write_nil()
+    }
+}
+
+priv fn wire_put_opt_u32(mut w: msgpack.Writer, key: view str, v: Option<u32>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match v {
+        .Some(n) => w.write_uint64(n.to_u64())
+        .None => w.write_nil()
+    }
+}
+
+priv fn wire_put_opt_text(mut w: msgpack.Writer, key: view str, v: Option<str>) fails { msgpack.Error } {
+    w.write_str(key)?
+    match v {
+        .Some(text) => w.write_str(text)?
+        .None => w.write_nil()
+    }
+}
+
+// Signed values take the smallest format, and a non-negative one an unsigned format, as the daemon writes them.
+priv fn wire_write_i32(mut w: msgpack.Writer, v: i32) {
+    if v >= 0 { w.write_uint64(v.to_u64()) } else { w.write_int64(v.to_i64()) }
+}
+
+priv fn wire_write_texts(mut w: msgpack.Writer, list: Vec<str>) fails { msgpack.Error } {
+    w.write_array_len(list.len().to_u32())
+    for text in list { w.write_str(text)? }
+}
+
+priv fn wire_scope_name(s: Scope) -> str {
+    match s {
+        .Plain => "Plain"
+        .Comment => "Comment"
+        .Keyword => "Keyword"
+        .ControlKeyword => "ControlKeyword"
+        .String => "String"
+        .Number => "Number"
+        .Type => "Type"
+        .Function => "Function"
+        .Property => "Property"
+        .Constant => "Constant"
+    }
+}
+
+priv fn wire_mark_name(k: WireMarkKind) -> str {
+    match k { .Added => "Added", .Modified => "Modified", .Deleted => "Deleted" }
+}
+
+priv fn wire_severity_name(s: WireSeverity) -> str {
+    match s { .Error => "Error", .Warning => "Warning", .Info => "Info" }
+}
+
+priv fn wire_level_name(s: WireSeverityLevel) -> str {
+    match s { .Error => "Error", .Warning => "Warning", .Info => "Info" }
+}
+
+priv fn wire_decoration_name(k: WireDecorationKind) -> str {
+    match k { .Match => "Match", .ActiveMatch => "ActiveMatch", .Bracket => "Bracket" }
+}
+
+priv fn wire_mouse_name(k: WireMouseKind) -> str {
+    match k { .Down => "Down", .Drag => "Drag", .Up => "Up" }
+}
+
+// ---- What the editor sends
+
+priv fn wire_write_editor(mut w: msgpack.Writer, m: EditorMessage) fails { msgpack.Error } {
+    match m {
+        .Hello { version, session_id, pid } => {
+            wire_variant_open(mut w, "Hello", 3)?
+            wire_put_u64(mut w, "version", version.to_u64())?
+            wire_put_text(mut w, "session_id", session_id)?
+            wire_put_u64(mut w, "pid", pid.to_u64())?
+        }
+        .Opened { request_id, document_version } => {
+            wire_variant_open(mut w, "Opened", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "document_version", document_version)?
+        }
+        .Revealed { request_id } => {
+            wire_variant_open(mut w, "Revealed", 1)?
+            wire_put_u64(mut w, "request_id", request_id)?
+        }
+        .Applied { request_id, document_version } => {
+            wire_variant_open(mut w, "Applied", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "document_version", document_version)?
+        }
+        .Refused { request_id, reason } => {
+            wire_variant_open(mut w, "Refused", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "reason", reason)?
+        }
+        .DiskConflict { request_id, text } => {
+            wire_variant_open(mut w, "DiskConflict", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "text", text)?
+        }
+        .SaveRequest { request_id, text, document_version } => {
+            wire_variant_open(mut w, "SaveRequest", 3)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "text", text)?
+            wire_put_u64(mut w, "document_version", document_version)?
+        }
+        .State { request_id, state } => {
+            wire_variant_open(mut w, "State", 2)?
+            wire_put_opt_u64(mut w, "request_id", request_id)?
+            w.write_str("state")?
+            wire_write_state(mut w, state)?
+        }
+        .FindDefinition { request_id, symbol, position, document_version, text } => {
+            wire_variant_open(mut w, "FindDefinition", 5)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "symbol", symbol)?
+            w.write_str("position")?
+            match position {
+                .Some(p) => wire_write_position(mut w, p)?
+                .None => w.write_nil()
+            }
+            wire_put_u64(mut w, "document_version", document_version)?
+            wire_put_opt_text(mut w, "text", text)?
+        }
+        .OpenPath { request_id, path, line, column, external, from } => {
+            wire_variant_open(mut w, "OpenPath", 6)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "path", path)?
+            wire_put_u64(mut w, "line", line.to_u64())?
+            wire_put_u64(mut w, "column", column.to_u64())?
+            wire_put_opt_u64(mut w, "external", external)?
+            w.write_str("from")?
+            wire_write_opt_location(mut w, from)?
+        }
+        .ChangeDetails { request_id, line } => {
+            wire_variant_open(mut w, "ChangeDetails", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "line", line.to_u64())?
+        }
+        .RunDiagnostics { request_id } => {
+            wire_variant_open(mut w, "RunDiagnostics", 1)?
+            wire_put_u64(mut w, "request_id", request_id)?
+        }
+        .ViewFrame { frame } => {
+            wire_variant_open(mut w, "ViewFrame", 1)?
+            w.write_str("frame")?
+            wire_write_frame(mut w, frame)?
+        }
+        .Closed { reason } => {
+            wire_variant_open(mut w, "Closed", 1)?
+            wire_put_text(mut w, "reason", reason)?
+        }
+    }
+}
+
+priv fn wire_write_state(mut w: msgpack.Writer, s: EditorStateWire) fails { msgpack.Error } {
+    w.write_map_len(14)
+    wire_put_text(mut w, "path", s.path)?
+    wire_put_u64(mut w, "line", s.line.to_u64())?
+    wire_put_u64(mut w, "column", s.column.to_u64())?
+    wire_put_bool(mut w, "dirty", s.dirty)?
+    wire_put_bool(mut w, "read_only", s.read_only)?
+    wire_put_u64(mut w, "document_version", s.document_version)?
+    wire_put_u64(mut w, "top_line", s.top_line.to_u64())?
+    wire_put_u64(mut w, "visible_lines", s.visible_lines.to_u64())?
+    wire_put_u64(mut w, "total_lines", s.total_lines.to_u64())?
+    wire_put_text(mut w, "caret_line", s.caret_line)?
+    wire_put_u64(mut w, "selection_length", s.selection_length.to_u64())?
+    wire_put_u64(mut w, "cursor_count", s.cursor_count.to_u64())?
+    wire_put_text(mut w, "status", s.status)?
+    w.write_str("find")?
+    match s.find {
+        .Some(f) => wire_write_find(mut w, f)?
+        .None => w.write_nil()
+    }
+}
+
+priv fn wire_write_find(mut w: msgpack.Writer, f: WireFind) fails { msgpack.Error } {
+    w.write_map_len(9)
+    wire_put_u64(mut w, "focus", f.focus.to_u64())?
+    wire_put_text(mut w, "pattern", f.pattern)?
+    wire_put_bool(mut w, "case_sensitive", f.case_sensitive)?
+    wire_put_bool(mut w, "whole_word", f.whole_word)?
+    wire_put_bool(mut w, "regex", f.regex)?
+    wire_put_u64(mut w, "total", f.total.to_u64())?
+    wire_put_bool(mut w, "capped", f.capped)?
+    wire_put_u64(mut w, "index", f.index.to_u64())?
+    wire_put_opt_text(mut w, "error", f.error)?
+}
+
+priv fn wire_write_position(mut w: msgpack.Writer, p: WirePosition) fails { msgpack.Error } {
+    w.write_map_len(2)
+    wire_put_u64(mut w, "line", p.line.to_u64())?
+    wire_put_u64(mut w, "column", p.column.to_u64())?
+}
+
+priv fn wire_write_opt_location(mut w: msgpack.Writer, at: Option<WireLocation>) fails { msgpack.Error } {
+    let .Some(l) = at else {
+        w.write_nil()
+        return
+    }
+    w.write_map_len(4)
+    wire_put_text(mut w, "path", l.path)?
+    wire_put_u64(mut w, "line", l.line.to_u64())?
+    wire_put_u64(mut w, "column", l.column.to_u64())?
+    wire_put_opt_u64(mut w, "external", l.external)?
+}
+
+priv fn wire_write_frame(mut w: msgpack.Writer, f: ViewFrame) fails { msgpack.Error } {
+    w.write_map_len(13)
+    wire_put_u64(mut w, "buffer_id", f.buffer_id)?
+    wire_put_u64(mut w, "doc_version", f.doc_version)?
+    wire_put_u64(mut w, "first_line", f.first_line.to_u64())?
+    wire_put_u64(mut w, "total_lines", f.total_lines.to_u64())?
+    wire_put_u64(mut w, "hidden_lines", f.hidden_lines.to_u64())?
+    wire_put_u64(mut w, "hidden_above", f.hidden_above.to_u64())?
+    w.write_str("rows")?
+    w.write_array_len(f.rows.len().to_u32())
+    for row in f.rows { wire_write_row(mut w, row)? }
+    wire_put_bool(mut w, "clipped", f.clipped)?
+    w.write_str("folded")?
+    w.write_array_len(f.folded.len().to_u32())
+    for fold in f.folded {
+        w.write_map_len(2)
+        wire_put_u64(mut w, "header", fold.header.to_u64())?
+        wire_put_u64(mut w, "hidden", fold.hidden.to_u64())?
+    }
+    w.write_str("caret")?
+    wire_write_caret(mut w, f.caret)?
+    w.write_str("selection")?
+    w.write_array_len(f.selection.len().to_u32())
+    for range in f.selection { wire_write_range(mut w, range)? }
+    w.write_str("extra_carets")?
+    w.write_array_len(f.extra_carets.len().to_u32())
+    for caret in f.extra_carets { wire_write_caret(mut w, caret)? }
+    w.write_str("decorations")?
+    w.write_array_len(f.decorations.len().to_u32())
+    for deco in f.decorations {
+        w.write_map_len(2)
+        w.write_str("kind")?
+        w.write_str(wire_decoration_name(deco.kind))?
+        w.write_str("range")?
+        wire_write_range(mut w, deco.range)?
+    }
+}
+
+priv fn wire_write_row(mut w: msgpack.Writer, row: ViewRow) fails { msgpack.Error } {
+    w.write_map_len(6)
+    wire_put_u64(mut w, "line", row.line.to_u64())?
+    wire_put_bool(mut w, "truncated", row.truncated)?
+    w.write_str("spans")?
+    w.write_array_len(row.spans.len().to_u32())
+    for span in row.spans {
+        w.write_map_len(2)
+        wire_put_text(mut w, "text", span.text)?
+        w.write_str("scope")?
+        w.write_str(wire_scope_name(span.scope))?
+    }
+    w.write_str("mark")?
+    match row.mark {
+        .Some(kind) => w.write_str(wire_mark_name(kind))?
+        .None => w.write_nil()
+    }
+    w.write_str("diagnostic")?
+    match row.diagnostic {
+        .Some(level) => w.write_str(wire_level_name(level))?
+        .None => w.write_nil()
+    }
+    wire_put_opt_u32(mut w, "fold", row.fold)?
+}
+
+priv fn wire_write_caret(mut w: msgpack.Writer, c: WireCaret) fails { msgpack.Error } {
+    w.write_map_len(2)
+    wire_put_u64(mut w, "line", c.line.to_u64())?
+    wire_put_u64(mut w, "column", c.column.to_u64())?
+}
+
+priv fn wire_write_range(mut w: msgpack.Writer, r: WireRange) fails { msgpack.Error } {
+    w.write_map_len(2)
+    w.write_str("from")?
+    wire_write_caret(mut w, r.from)?
+    w.write_str("to")?
+    wire_write_caret(mut w, r.to)?
+}
+
+// ---- What the daemon sends
+
+priv fn wire_write_daemon(mut w: msgpack.Writer, m: DaemonMessage) fails { msgpack.Error } {
+    match m {
+        .Welcome { version, session_id, buffer_id } => {
+            wire_variant_open(mut w, "Welcome", 3)?
+            wire_put_u64(mut w, "version", version.to_u64())?
+            wire_put_text(mut w, "session_id", session_id)?
+            wire_put_u64(mut w, "buffer_id", buffer_id)?
+        }
+        .Open { request_id, buffer_id, path, text, revision, line, read_only, autosave } => {
+            wire_variant_open(mut w, "Open", 8)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "buffer_id", buffer_id)?
+            wire_put_text(mut w, "path", path)?
+            wire_put_text(mut w, "text", text)?
+            wire_put_opt_text(mut w, "revision", revision)?
+            wire_put_opt_u32(mut w, "line", line)?
+            wire_put_bool(mut w, "read_only", read_only)?
+            wire_put_bool(mut w, "autosave", autosave)?
+        }
+        .SetAutosave { request_id, autosave } => {
+            wire_variant_open(mut w, "SetAutosave", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_bool(mut w, "autosave", autosave)?
+        }
+        .Retarget { path } => {
+            wire_variant_open(mut w, "Retarget", 1)?
+            wire_put_text(mut w, "path", path)?
+        }
+        .Reveal { request_id, line, column, utf16, from } => {
+            wire_variant_open(mut w, "Reveal", 5)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "line", line.to_u64())?
+            wire_put_opt_u32(mut w, "column", column)?
+            wire_put_bool(mut w, "utf16", utf16)?
+            w.write_str("from")?
+            wire_write_opt_location(mut w, from)?
+        }
+        .GetState { request_id } => {
+            wire_variant_open(mut w, "GetState", 1)?
+            wire_put_u64(mut w, "request_id", request_id)?
+        }
+        .Saved { request_id, revision } => {
+            wire_variant_open(mut w, "Saved", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "revision", revision)?
+        }
+        .SaveRefused { request_id, reason } => {
+            wire_variant_open(mut w, "SaveRefused", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "reason", reason)?
+        }
+        .Reload { request_id, text, revision } => {
+            wire_variant_open(mut w, "Reload", 3)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "text", text)?
+            wire_put_opt_text(mut w, "revision", revision)?
+        }
+        .DiskChanged { request_id, path, text, revision } => {
+            wire_variant_open(mut w, "DiskChanged", 4)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "path", path)?
+            wire_put_opt_text(mut w, "text", text)?
+            wire_put_opt_text(mut w, "revision", revision)?
+        }
+        .DiscardDeleted { request_id, path } => {
+            wire_variant_open(mut w, "DiscardDeleted", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "path", path)?
+        }
+        .GitMarks { request_id, marks } => {
+            wire_variant_open(mut w, "GitMarks", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            w.write_str("marks")?
+            w.write_array_len(marks.len().to_u32())
+            for mark in marks {
+                w.write_map_len(2)
+                wire_put_u64(mut w, "line", mark.line.to_u64())?
+                w.write_str("kind")?
+                w.write_str(wire_mark_name(mark.kind))?
+            }
+        }
+        .Save { request_id } => {
+            wire_variant_open(mut w, "Save", 1)?
+            wire_put_u64(mut w, "request_id", request_id)?
+        }
+        .Definitions { request_id, symbol, places, truncated, exact, source, note } => {
+            wire_variant_open(mut w, "Definitions", 7)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_text(mut w, "symbol", symbol)?
+            w.write_str("places")?
+            w.write_array_len(places.len().to_u32())
+            for place in places {
+                w.write_map_len(5)
+                wire_put_text(mut w, "path", place.path)?
+                wire_put_u64(mut w, "line", place.line.to_u64())?
+                wire_put_text(mut w, "text", place.text)?
+                wire_put_u64(mut w, "column", place.column.to_u64())?
+                wire_put_opt_u64(mut w, "external", place.external)?
+            }
+            wire_put_bool(mut w, "truncated", truncated)?
+            wire_put_bool(mut w, "exact", exact)?
+            wire_put_text(mut w, "source", source)?
+            wire_put_opt_text(mut w, "note", note)?
+        }
+        .ChangeDetails { request_id, line, before, after, truncated } => {
+            wire_variant_open(mut w, "ChangeDetails", 5)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "line", line.to_u64())?
+            w.write_str("before")?
+            wire_write_texts(mut w, before)?
+            w.write_str("after")?
+            wire_write_texts(mut w, after)?
+            wire_put_bool(mut w, "truncated", truncated)?
+        }
+        .Diagnostics { request_id, command, items } => {
+            wire_variant_open(mut w, "Diagnostics", 3)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_bool(mut w, "command", command)?
+            w.write_str("items")?
+            w.write_array_len(items.len().to_u32())
+            for item in items {
+                w.write_map_len(3)
+                wire_put_u64(mut w, "line", item.line.to_u64())?
+                w.write_str("severity")?
+                w.write_str(wire_severity_name(item.severity))?
+                wire_put_text(mut w, "message", item.message)?
+            }
+        }
+        .Input { request_id, events } => {
+            wire_variant_open(mut w, "Input", 2)?
+            wire_put_opt_u64(mut w, "request_id", request_id)?
+            w.write_str("events")?
+            w.write_array_len(events.len().to_u32())
+            for event in events { wire_write_input(mut w, event)? }
+        }
+        .SetView { request_id, view } => {
+            wire_variant_open(mut w, "SetView", 2)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            w.write_str("view")?
+            w.write_map_len(2)
+            wire_put_u64(mut w, "first_line", view.first_line.to_u64())?
+            wire_put_u64(mut w, "line_count", view.line_count.to_u64())?
+        }
+        .ApplyPreviewEdit { request_id, expected_document_version, edits } => {
+            wire_variant_open(mut w, "ApplyPreviewEdit", 3)?
+            wire_put_u64(mut w, "request_id", request_id)?
+            wire_put_u64(mut w, "expected_document_version", expected_document_version)?
+            w.write_str("edits")?
+            w.write_array_len(edits.len().to_u32())
+            for edit in edits {
+                w.write_map_len(3)
+                wire_put_u64(mut w, "from", edit.from)?
+                wire_put_u64(mut w, "to", edit.to)?
+                wire_put_text(mut w, "insert", edit.insert)?
+            }
+        }
+        .Find { command } => {
+            wire_variant_open(mut w, "Find", 1)?
+            w.write_str("command")?
+            match command {
+                .Set { pattern, case_sensitive, whole_word, regex } => {
+                    wire_variant_open(mut w, "Set", 4)?
+                    wire_put_text(mut w, "pattern", pattern)?
+                    wire_put_bool(mut w, "case_sensitive", case_sensitive)?
+                    wire_put_bool(mut w, "whole_word", whole_word)?
+                    wire_put_bool(mut w, "regex", regex)?
+                }
+                .Next => w.write_str("Next")?
+                .Previous => w.write_str("Previous")?
+                .Close => w.write_str("Close")?
+            }
+        }
+    }
+}
+
+priv fn wire_write_input(mut w: msgpack.Writer, event: EditorInput) fails { msgpack.Error } {
+    match event {
+        .Key { key, modifiers } => {
+            wire_variant_open(mut w, "Key", 2)?
+            w.write_str("key")?
+            wire_write_key(mut w, key)?
+            wire_put_u64(mut w, "modifiers", modifiers.to_u64())?
+        }
+        .Text(text) => {
+            w.write_map_len(1)
+            w.write_str("Text")?
+            w.write_str(text)?
+        }
+        .Mouse { kind, line, column, modifiers } => {
+            wire_variant_open(mut w, "Mouse", 4)?
+            w.write_str("kind")?
+            w.write_str(wire_mouse_name(kind))?
+            wire_put_u64(mut w, "line", line.to_u64())?
+            wire_put_u64(mut w, "column", column.to_u64())?
+            wire_put_u64(mut w, "modifiers", modifiers.to_u64())?
+        }
+        .Wheel { lines } => {
+            wire_variant_open(mut w, "Wheel", 1)?
+            w.write_str("lines")?
+            wire_write_i32(mut w, lines)
+        }
+        .Focus(on) => {
+            w.write_map_len(1)
+            w.write_str("Focus")?
+            w.write_bool(on)
+        }
+        .ToggleFold { line } => {
+            wire_variant_open(mut w, "ToggleFold", 1)?
+            wire_put_u64(mut w, "line", line.to_u64())?
+        }
+    }
+}
+
+priv fn wire_write_key(mut w: msgpack.Writer, key: WireKey) fails { msgpack.Error } {
+    match key {
+        .Char(c) => {
+            w.write_map_len(1)
+            w.write_str("Char")?
+            let text = ""
+            text.push_char(c)
+            w.write_str(text)?
+        }
+        .Function(n) => {
+            w.write_map_len(1)
+            w.write_str("Function")?
+            w.write_uint64(n.to_u64())
+        }
+        _ => w.write_str(wire_key_name(key))?
+    }
+}
+
+priv fn wire_key_name(key: WireKey) -> str {
+    match key {
+        .Char(_) => "Char"
+        .Enter => "Enter"
+        .Tab => "Tab"
+        .Backspace => "Backspace"
+        .Delete => "Delete"
+        .Escape => "Escape"
+        .Left => "Left"
+        .Right => "Right"
+        .Up => "Up"
+        .Down => "Down"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PageUp"
+        .PageDown => "PageDown"
+        .Insert => "Insert"
+        .Function(_) => "Function"
+    }
+}
