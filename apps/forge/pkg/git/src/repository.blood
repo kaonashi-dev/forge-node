@@ -163,7 +163,7 @@ pub fn set_local_excludes(repo: str, patterns: [str]) needs { std.sys.Process, s
 
 /// The file's text, refused unread when its size passes `cap`.
 priv fn read_capped(path: str, cap: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st = std.sys.Fs.stat(path)?
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
     if !(st.kind is .File) { fail std.sys.io(.Invalid, path) }
     if st.len > cap { fail std.sys.io(.Invalid, path) }
     let bytes = std.sys.Fs.read(path)?
@@ -253,7 +253,7 @@ pub fn status(repo: str) -> RepoStatus needs { std.sys.Process, std.sys.Env } fa
     let args = ["status", "--porcelain=v2", "--branch"]
     let ran = run_git(repo, args)?
     let out = ran.ok(args)?
-    parse_status_v2(out.stdout)
+    parse_porcelain_status(out.stdout)
 }
 
 /// Local branch names.
@@ -306,7 +306,7 @@ pub fn list_worktrees(repo: str) -> Vec<WorktreeEntry> needs { std.sys.Process, 
     parse_worktrees(out.stdout)
 }
 
-pub fn parse_status_v2(text: str) -> RepoStatus {
+pub fn parse_porcelain_status(text: str) -> RepoStatus {
     let st = RepoStatus {}
     for line in text.lines() {
         if after(line, "# branch.head ") is .Some(rest) {

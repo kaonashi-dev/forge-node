@@ -21,7 +21,7 @@ pub const AUTHORED_QUERY: str = "is:open is:pr author:@me archived:false"
 const PR_FIELDS: str = "fragment PrFields on PullRequest {\n  number title url body isDraft createdAt updatedAt\n  author { login }\n  repository { nameWithOwner }\n  baseRefName headRefName reviewDecision\n  additions deletions changedFiles\n  comments { totalCount }\n  labels(first: 8) { nodes { name color } }\n  assignees(first: 8) { nodes { login } }\n  reviewRequests(first: 8) {\n    nodes { requestedReviewer { ... on User { login } ... on Team { slug } } }\n  }\n}\n"
 
 @derive(Eq, Show)
-pub struct GitHubCli {
+pub struct GhCli {
     /// A path is launched as is; a bare name is searched along `path_entries`.
     pub executable: str = "gh"
     pub timeout_ms: u64 = GH_TIMEOUT_MS
@@ -33,7 +33,7 @@ pub struct GitHubCli {
 
 /// The program launched: the executable when it names a path, else the first executable match
 /// along `path_entries`, else the bare name so the inherited `PATH` still gets its turn.
-pub fn GitHubCli.program(cli: GitHubCli) -> str needs { std.sys.Fs } {
+pub fn GhCli.program(cli: GhCli) -> str needs { std.sys.Fs } {
     if cli.executable.contains("/") { return cli.executable.clone() }
     for dir in cli.path_entries {
         let candidate = std.path.join(dir, cli.executable)
@@ -50,13 +50,13 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
 /// Coordinates parsed from a remote URL; the host is not classified, which is the daemon's
 /// decision (`github.com` plus the configured Enterprise hosts).
 @derive(Eq, Show, Hash)
-pub struct GitHubRepo {
+pub struct GhRepo {
     pub host: str
     pub owner: str
     pub name: str
 }
 
-pub fn GitHubRepo.name_with_owner(r: GitHubRepo) -> str { "${r.owner}/${r.name}" }
+pub fn GhRepo.name_with_owner(r: GhRepo) -> str { "${r.owner}/${r.name}" }
 
 /// What `gh pr create` printed.
 @derive(Eq, Show)
@@ -66,7 +66,7 @@ pub struct CreatedPullRequest {
 
 /// A listed pull request, before the daemon maps it and derives the viewer's relations.
 @derive(Eq, Show)
-pub struct GitHubPullRequest {
+pub struct GhPullRequest {
     pub host: str
     pub repository: str
     pub number: u32
@@ -96,7 +96,7 @@ pub struct GitHubPullRequest {
 /// One host's GraphQL answer.
 @derive(Eq, Show)
 pub struct PullRequestPage {
-    pub pull_requests: Vec<GitHubPullRequest> = []
+    pub pull_requests: Vec<GhPullRequest> = []
     pub viewer: Option<str> = .None
     /// `(repository identity, GraphQL message)` for the parts that failed.
     pub failures: Vec<(str, str)> = []
@@ -115,7 +115,7 @@ pub enum PullRequestLifecycle {
 pub struct SinglePullRequest {
     pub viewer: Option<str> = .None
     /// None when the repository or number does not exist, or the viewer cannot see it.
-    pub found: Option<(GitHubPullRequest, PullRequestLifecycle)> = .None
+    pub found: Option<(GhPullRequest, PullRequestLifecycle)> = .None
     /// GitHub's own words when `found` is none.
     pub message: Option<str> = .None
     /// GitHub merges or queues it once its required checks pass.
@@ -136,11 +136,11 @@ pub struct GhOutput {
     pub status: i32
 }
 
-priv fn gh_failure(o: GhOutput, cli: GitHubCli, args: [str]) -> Error {
+priv fn gh_failure(o: GhOutput, cli: GhCli, args: [str]) -> Error {
     command_failed(cli, args, o.status, if o.stderr.trim().is_empty() { o.stdout } else { o.stderr })
 }
 
-priv fn command_failed(cli: GitHubCli, args: [str], status: i32, stderr: str) -> Error {
+priv fn command_failed(cli: GhCli, args: [str], status: i32, stderr: str) -> Error {
     let full: Vec<str> = [cli.executable.clone()]
     for a in args {
         full.push(a.clone())
@@ -155,7 +155,7 @@ priv fn command_detail(o: GhOutput, fallback: str) -> str {
 }
 
 /// Run `gh` with `args`, in `cwd` unless it is empty.
-pub fn run_gh(cli: GitHubCli, cwd: str, args: [str]) -> GhOutput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn run_gh(cli: GhCli, cwd: str, args: [str]) -> GhOutput needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
     let env: Vec<(str, str)> = [
         ("GH_PROMPT_DISABLED", "1")
         ("GIT_TERMINAL_PROMPT", "0")
@@ -191,15 +191,15 @@ pub fn run_gh(cli: GitHubCli, cwd: str, args: [str]) -> GhOutput needs { std.sys
 
 /// `create_pull_request_with_cli` with the default `gh`.
 pub fn create_pull_request(repo: str, title: str, body: str, base: Option<str>) -> CreatedPullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
-    create_pull_request_with_cli(GitHubCli {}, repo, title, body, base, false)?
+    create_pull_request_with_cli(GhCli {}, repo, title, body, base, false)?
 }
 
 /// Open a pull request from the current branch of `repo`, assigned to the account `gh` is
 /// signed in as.
-pub fn create_pull_request_with_cli(cli: GitHubCli, repo: str, title: str, body: str, base: Option<str>, draft: bool) -> CreatedPullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
-    let title = title.trim()
-    if title.is_empty() { fail command_failed(cli, ["pr", "create"], -1, "pull request title is empty") }
-    let args: Vec<str> = ["pr", "create", "--title", title, "--body", body.clone(), "--assignee", "@me"]
+pub fn create_pull_request_with_cli(cli: GhCli, repo: str, title: str, body: str, base: Option<str>, draft: bool) -> CreatedPullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let heading = title.trim()
+    if heading.is_empty() { fail command_failed(cli, ["pr", "create"], -1, "pull request title is empty") }
+    let args: Vec<str> = ["pr", "create", "--title", heading, "--body", body.clone(), "--assignee", "@me"]
     if base is .Some(b) && !b.is_empty() {
         args.push("--base")
         args.push(b.clone())
@@ -223,9 +223,9 @@ pub fn create_pull_request_with_cli(cli: GitHubCli, repo: str, title: str, body:
 
 /// An issue as Markdown: its title, link and body, the body cut at `MAX_ISSUE_BYTES` and said
 /// so. `reference` is `123`, `#123` or the issue's URL, and goes after `--`.
-pub fn issue_markdown(cli: GitHubCli, repo: str, reference: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
-    let reference = trim_start_all(reference.trim(), "#")
-    let args = ["issue", "view", "--json", "title,body,url", "--", reference]
+pub fn issue_markdown(cli: GhCli, repo: str, reference: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let number = trim_start_all(reference.trim(), "#")
+    let args = ["issue", "view", "--json", "title,body,url", "--", number]
     let out = run_gh(cli, repo, args)?
     if out.status != 0 { fail gh_failure(out, cli, args) }
     let issue = match (try std.json.Value.parse(out.stdout.trim())) {
@@ -250,28 +250,28 @@ priv fn trim_start_all(s: str, prefix: str) -> str {
 
 
 /// Host and `owner/name` from scp-style SSH, HTTPS, `ssh://` or `git://` remote URLs.
-pub fn parse_remote_url(url: str) -> Option<GitHubRepo> {
-    let url = url.trim()
-    if url.is_empty() { return .None }
-    for c in url.chars() {
+pub fn parse_remote_url(url: str) -> Option<GhRepo> {
+    let text = url.trim()
+    if text.is_empty() { return .None }
+    for c in text.chars() {
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return .None }
     }
-    let scheme_at = url.find("://") ?? std.u64.MAX
+    let scheme_at = text.find("://") ?? std.u64.MAX
     let authority = ""
     let path = ""
     if scheme_at != std.u64.MAX {
-        let scheme_text = url[..scheme_at].clone()
+        let scheme_text = text[..scheme_at].clone()
         let scheme = std.text.ascii_lower_str(scheme_text)
         if !(scheme == "http" || scheme == "https" || scheme == "ssh" || scheme == "git") { return .None }
-        let rest = url[scheme_at + 3..].clone()
+        let rest = text[scheme_at + 3..].clone()
         let slash = rest.find("/") ?? return .None
         authority = rest[..slash].clone()
         path = rest[slash + 1..].clone()
     } else {
-        let colon = url.find(":") ?? return .None
-        authority = url[..colon].clone()
+        let colon = text.find(":") ?? return .None
+        authority = text[..colon].clone()
         if authority.contains("/") || authority.is_empty() { return .None }
-        path = url[colon + 1..].clone()
+        path = text[colon + 1..].clone()
     }
     let host = match (try std.text.rsplit_once(authority, "@")) {
         .Ok(pair) => pair.after.clone()
@@ -282,25 +282,33 @@ pub fn parse_remote_url(url: str) -> Option<GitHubRepo> {
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
     let name = after_suffix(parts[1], ".git")
     if name.is_empty() { return .None }
-    .Some(GitHubRepo { host, owner: parts[0].clone(), name })
+    .Some(GhRepo { host, owner: parts[0].clone(), name })
 }
 
 priv fn after_suffix(s: str, suffix: str) -> str {
     if s.ends_with(suffix) { s[..s.len() - suffix.len()].clone() } else { s.clone() }
 }
 
-/// `list_pull_requests_with_cli` with the default `gh` and `timeout_ms`.
-pub fn list_pull_requests(repos: [GitHubRepo], include_all_repos: bool, timeout_ms: u64) -> PullRequestPage needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
-    list_pull_requests_with_cli(GitHubCli { timeout_ms }, repos, include_all_repos, false)?
+/// Which pull requests a listing asks for besides the open ones of the listed repositories.
+@derive(Copy, Eq, Show)
+pub struct Listing {
+    /// Also search every repository the account can see for pull requests assigned to,
+    /// review-requested from, or authored by the viewer.
+    pub include_all_repos: bool = false
+    /// Add a `repo:` qualifier per listed repository to those searches, so their 50 results
+    /// are not spent elsewhere.
+    pub narrow_searches: bool = false
 }
 
-/// Open pull requests of `repos`, all on one host, in one GraphQL query. With
-/// `include_all_repos` the same request also searches every repository the account can see for
-/// pull requests assigned to, review-requested from, or authored by the viewer;
-/// `narrow_searches` adds a `repo:` qualifier per repository so those 50 results are not spent
-/// elsewhere. `gh api graphql` exits non-zero while still returning usable `data`, so stdout is
+/// `list_pull_requests_with_cli` with the default `gh` and `timeout_ms`.
+pub fn list_pull_requests(repos: [GhRepo], include_all_repos: bool, timeout_ms: u64) -> PullRequestPage needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    list_pull_requests_with_cli(GhCli { timeout_ms }, repos, Listing { include_all_repos })?
+}
+
+/// Open pull requests of `repos`, all on one host, in one GraphQL query, plus the searches
+/// `listing` asks for. `gh api graphql` exits non-zero while still returning usable `data`, so stdout is
 /// parsed whatever the exit, and only a response without data fails.
-pub fn list_pull_requests_with_cli(cli: GitHubCli, repos: [GitHubRepo], include_all_repos: bool, narrow_searches: bool) -> PullRequestPage needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn list_pull_requests_with_cli(cli: GhCli, repos: [GhRepo], listing: Listing) -> PullRequestPage needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
     if repos.is_empty() { return PullRequestPage {} }
     let host = repos[0].host.clone()
     for r in repos {
@@ -309,18 +317,18 @@ pub fn list_pull_requests_with_cli(cli: GitHubCli, repos: [GitHubRepo], include_
         }
     }
     let unique = unique_repositories(repos)
-    let (query, fields) = build_query(unique, include_all_repos, narrow_searches)
+    let (query, fields) = build_query(unique, listing)
     let args: Vec<str> = ["api", "graphql", "--hostname", host.clone(), "-f", "query=$query"]
     for f in fields {
         args.push(f.clone())
     }
     let out = run_gh(cli, "", args)?
-    parse_graphql_response(out, cli, args, host, unique, include_all_repos)?
+    parse_graphql_response(out, cli, args, host, unique, listing.include_all_repos)?
 }
 
 /// One pull request by number, in any state. One that does not exist is an answer with
 /// `found: none`, because GitHub reports it inside `data`.
-pub fn fetch_pull_request_with_cli(cli: GitHubCli, repo: GitHubRepo, number: u32) -> SinglePullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn fetch_pull_request_with_cli(cli: GhCli, repo: GhRepo, number: u32) -> SinglePullRequest needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
     let query = r#"query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
@@ -335,13 +343,13 @@ pub fn fetch_pull_request_with_cli(cli: GitHubCli, repo: GitHubRepo, number: u32
     parse_single_response(out, cli, args, repo)?
 }
 
-priv fn single_args(repo: GitHubRepo, number: u32, query: str) -> Vec<str> {
+priv fn single_args(repo: GhRepo, number: u32, query: str) -> Vec<str> {
     ["api", "graphql", "--hostname", repo.host.clone(), "-f", "query=$query", "-f", "owner=${repo.owner}", "-f", "name=${repo.name}", "-F", "number=$number"]
 }
 
 /// What a merge message is drafted from: title, body, head and the first commits with their
 /// authors, bodies cut on a UTF-8 boundary.
-pub fn fetch_merge_context_with_cli(cli: GitHubCli, repo: GitHubRepo, number: u32) -> MergeContextRead needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn fetch_merge_context_with_cli(cli: GhCli, repo: GhRepo, number: u32) -> MergeContextRead needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
     let query = r#"query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -366,14 +374,14 @@ pub fn fetch_merge_context_with_cli(cli: GitHubCli, repo: GitHubRepo, number: u3
 /// `delete_branch` only deletes the host's branch. Success does not mean merged: on a base
 /// with a merge queue `gh` enables auto-merge or enqueues, exits 0 and ignores the message, so
 /// the caller reads the state back.
-pub fn merge_pull_request_with_cli(cli: GitHubCli, repo: GitHubRepo, number: u32, method: proto.MergeMethod, subject: str, body: str, head_oid: str, delete_branch: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+pub fn merge_pull_request_with_cli(cli: GhCli, repo: GhRepo, number: u32, method: proto.MergeMethod, subject: str, body: str, head_oid: str, delete_branch: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
     let args = merge_args(repo, number, method, subject, body, head_oid, delete_branch)
     let out = run_gh(cli, "", args)?
     if out.status != 0 { fail gh_failure(out, cli, args) }
 }
 
 /// Every value rides in `--flag=value` form, so one starting with `-` is never a flag.
-priv fn merge_args(repo: GitHubRepo, number: u32, method: proto.MergeMethod, subject: str, body: str, head_oid: str, delete_branch: bool) -> Vec<str> {
+priv fn merge_args(repo: GhRepo, number: u32, method: proto.MergeMethod, subject: str, body: str, head_oid: str, delete_branch: bool) -> Vec<str> {
     let flag = match method {
         .Squash => "--squash"
         .Merge => "--merge"
@@ -400,9 +408,9 @@ priv fn lifecycle(state: Option<str>) -> PullRequestLifecycle {
     }
 }
 
-priv fn unique_repositories(repos: [GitHubRepo]) -> Vec<GitHubRepo> {
+priv fn unique_repositories(repos: [GhRepo]) -> Vec<GhRepo> {
     let seen: Set<str> = Set.new()
-    let out: Vec<GitHubRepo> = []
+    let out: Vec<GhRepo> = []
     for r in repos {
         if seen.insert("${std.text.ascii_lower_str(r.owner)}/${std.text.ascii_lower_str(r.name)}") {
             out.push(r.clone())
@@ -413,10 +421,10 @@ priv fn unique_repositories(repos: [GitHubRepo]) -> Vec<GitHubRepo> {
 
 /// The listing query and its `-f` fields. Owners and names travel as GraphQL variables, never
 /// spliced into the query text.
-pub fn build_query(repos: [GitHubRepo], include_all_repos: bool, narrow_searches: bool) -> (str, Vec<str>) {
+priv fn build_query(repos: [GhRepo], listing: Listing) -> (str, Vec<str>) {
     // GitHub ORs several `repo:` qualifiers.
     let scope = ""
-    if narrow_searches {
+    if listing.narrow_searches {
         for r in repos {
             scope.push(" repo:${r.name_with_owner()}")
         }
@@ -434,7 +442,7 @@ pub fn build_query(repos: [GitHubRepo], include_all_repos: bool, narrow_searches
     variables.push("$$reviewRequestedQuery: String!")
     fields.push("-f")
     fields.push("reviewRequestedQuery=$REVIEW_REQUESTED_QUERY$scope")
-    if include_all_repos {
+    if listing.include_all_repos {
         variables.push("$$assignedQuery: String!")
         variables.push("$$authoredQuery: String!")
         fields.push("-f")
@@ -447,7 +455,7 @@ pub fn build_query(repos: [GitHubRepo], include_all_repos: bool, narrow_searches
         query.push("  p$i: repository(owner: $$p${i}Owner, name: $$p${i}Name) {\n    nameWithOwner\n    pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) {\n      totalCount\n      nodes { ...PrFields }\n    }\n  }\n")
     }
     query.push("  reviewRequested: search(query: $$reviewRequestedQuery, type: ISSUE, first: 50) {\n    nodes { ... on PullRequest { ...PrFields } }\n  }\n")
-    if include_all_repos {
+    if listing.include_all_repos {
         query.push("  assigned: search(query: $$assignedQuery, type: ISSUE, first: 50) {\n    nodes { ... on PullRequest { ...PrFields } }\n  }\n  authored: search(query: $$authoredQuery, type: ISSUE, first: 50) {\n    nodes { ... on PullRequest { ...PrFields } }\n  }\n")
     }
     query.push("  rateLimit { cost remaining resetAt }\n}\n")
@@ -509,7 +517,7 @@ priv fn review_decision(value: str) -> proto.ReviewDecision {
     }
 }
 
-priv fn convert_pull_request(host: str, repository: str, raw: std.json.Value) -> GitHubPullRequest {
+priv fn convert_pull_request(host: str, repository: str, raw: std.json.Value) -> GhPullRequest {
     let body = json_str(raw, "body") ?? ""
     let labels: Vec<proto.PullRequestLabel> = []
     for label in connection_nodes(raw, "labels") {
@@ -529,7 +537,7 @@ priv fn convert_pull_request(host: str, repository: str, raw: std.json.Value) ->
     let comments: Option<u64> = if json_get(raw, "comments") is .Some(c) { json_u64(c, "totalCount") } else { .None }
     let author: str = if json_get(raw, "author") is .Some(a) { json_str(a, "login") ?? "" } else { "" }
     let decision: Option<proto.ReviewDecision> = if json_str(raw, "reviewDecision") is .Some(d) { .Some(review_decision(d)) } else { .None }
-    GitHubPullRequest {
+    GhPullRequest {
         host: host.clone()
         repository: repository.clone()
         number: u32_of(json_u64(raw, "number"))
@@ -556,7 +564,7 @@ priv fn convert_pull_request(host: str, repository: str, raw: std.json.Value) ->
 
 /// The parsed response and its `data` object; a response with no data, or data that is not an
 /// object, is a failure of the whole call.
-priv fn response_data(out: GhOutput, cli: GitHubCli, args: [str]) -> (std.json.Value, std.json.Value) fails { Error } {
+priv fn response_data(out: GhOutput, cli: GhCli, args: [str]) -> (std.json.Value, std.json.Value) fails { Error } {
     let response = match (try std.json.Value.parse(out.stdout)) {
         .Ok(v) => v
         .Err(e) => fail command_failed(cli, args, out.status, command_detail(out, "invalid GraphQL response: ${e.format()}"))
@@ -581,7 +589,7 @@ priv fn viewer_login(data: std.json.Value) -> Option<str> {
     json_str(viewer, "login")
 }
 
-pub fn parse_single_response(out: GhOutput, cli: GitHubCli, args: [str], repo: GitHubRepo) -> SinglePullRequest fails { Error } {
+pub fn parse_single_response(out: GhOutput, cli: GhCli, args: [str], repo: GhRepo) -> SinglePullRequest fails { Error } {
     let (response, data) = response_data(out, cli, args)?
     let viewer = viewer_login(data)
     let message = first_message(response)
@@ -596,7 +604,7 @@ pub fn parse_single_response(out: GhOutput, cli: GitHubCli, args: [str], repo: G
     SinglePullRequest { viewer, found: .Some((convert_pull_request(repo.host, identity, raw), state)), message, auto_merge }
 }
 
-pub fn parse_merge_context_response(out: GhOutput, cli: GitHubCli, args: [str]) -> MergeContextRead fails { Error } {
+pub fn parse_merge_context_response(out: GhOutput, cli: GhCli, args: [str]) -> MergeContextRead fails { Error } {
     let (response, data) = response_data(out, cli, args)?
     let message = first_message(response)
     let repository = json_get(data, "repository") ?? return MergeContextRead { message }
@@ -654,7 +662,7 @@ priv fn push_failure_once(mut failures: Vec<(str, str)>, identity: str, message:
     failures.push((identity.clone(), message.clone()))
 }
 
-priv fn push_pull_request(mut pull_requests: Vec<GitHubPullRequest>, mut seen: Set<str>, host: str, repository: str, raw: std.json.Value) -> bool {
+priv fn push_pull_request(mut pull_requests: Vec<GhPullRequest>, mut seen: Set<str>, host: str, repository: str, raw: std.json.Value) -> bool {
     let pr = convert_pull_request(host, repository, raw)
     let identity = "${std.text.ascii_lower_str(pr.host)}\u{0}${std.text.ascii_lower_str(pr.repository)}\u{0}${pr.number}"
     if !seen.insert(identity) { return false }
@@ -662,7 +670,7 @@ priv fn push_pull_request(mut pull_requests: Vec<GitHubPullRequest>, mut seen: S
     true
 }
 
-pub fn parse_graphql_response(out: GhOutput, cli: GitHubCli, args: [str], host: str, repos: [GitHubRepo], include_all_repos: bool) -> PullRequestPage fails { Error } {
+pub fn parse_graphql_response(out: GhOutput, cli: GhCli, args: [str], host: str, repos: [GhRepo], include_all_repos: bool) -> PullRequestPage fails { Error } {
     let (response, data) = response_data(out, cli, args)?
     if data.len() == 0 {
         fail command_failed(cli, args, out.status, command_detail(out, "GraphQL response data was empty"))
@@ -681,7 +689,7 @@ pub fn parse_graphql_response(out: GhOutput, cli: GitHubCli, args: [str], host: 
             failures.push((identity, json_str(e, "message") ?? ""))
         }
     }
-    let pull_requests: Vec<GitHubPullRequest> = []
+    let pull_requests: Vec<GhPullRequest> = []
     let seen: Set<str> = Set.new()
     for i in 0..repos.len() {
         let identity = repos[i].name_with_owner()

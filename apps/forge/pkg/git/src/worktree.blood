@@ -39,7 +39,7 @@ pub fn slugify(branch: str) -> str {
         } else {
             prev_dash = false
         }
-        out.push_byte(mapped)
+        out.push_byte(mapped & 127)
         if out.len() >= MAX_SLUG_LEN { break }
     }
     if out.is_empty() || out == "." || out == ".." { return FALLBACK_SLUG }

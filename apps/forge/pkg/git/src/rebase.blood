@@ -155,7 +155,7 @@ priv fn read_rebase_progress(path: str, mut state: proto.RebaseState) needs { st
 
 /// The first line of one of git's bookkeeping files, its size checked before it is read.
 priv fn read_state_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) ?? return .None
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
     if !(st.kind is .File) || st.len == 0 || st.len > MAX_STATE_FILE_BYTES { return .None }
     let bytes = std.sys.Fs.read(path) ?? return .None
     if bytes.len() > MAX_STATE_FILE_BYTES { return .None }

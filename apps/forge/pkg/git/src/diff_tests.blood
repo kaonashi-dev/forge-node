@@ -91,7 +91,7 @@ test "an untracked file over budget is flagged and counted without its patch" {
         body.push("tail")
         write(std.path.join(p, "big.log"), body)?
         let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
-        let big = file_named(diff.clone(), "big.log")
+        let big = file_named(diff, "big.log")
         assert big.truncated && diff.truncated
         assert big.patch.is_empty() && !big.binary
         assert big.additions.to_u64() == MAX_UNTRACKED_SCAN_BYTES / 4
@@ -110,7 +110,7 @@ test "a batch over its budget keeps the patches that fit" {
         write(std.path.join(p, "huge.txt"), std.text.repeat("x\n", MAX_BATCH_BYTES / 2 + 1))?
         write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
         let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
-        let huge = file_named(diff.clone(), "huge.txt")
+        let huge = file_named(diff, "huge.txt")
         assert huge.truncated && huge.patch.is_empty()
         assert huge.additions.to_u64() == MAX_UNTRACKED_SCAN_BYTES / 2
         let small = file_named(diff, "a.txt")
@@ -129,7 +129,7 @@ test "a tracked file over the per-file budget is dropped whole beside one that f
         write(std.path.join(p, "wide.txt"), std.text.repeat("y\n", MAX_FILE_PATCH_BYTES))?
         write(std.path.join(p, "a.txt"), "one\nTWO\nthree\n")?
         let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
-        let wide = file_named(diff.clone(), "wide.txt")
+        let wide = file_named(diff, "wide.txt")
         assert wide.truncated && wide.patch.is_empty()
         assert wide.additions.to_u64() == MAX_FILE_PATCH_BYTES && wide.deletions == 1
         assert diff.truncated
@@ -165,7 +165,7 @@ test "staged, unstaged and untracked changes all appear" {
         write(std.path.join(p, "a.txt"), "one\ntwo\nfour\n")?
         write(std.path.join(p, "new.txt"), "fresh\n")?
         let diff = working_tree_diff(p, .None, DIFF_CONTEXT_LINES)?
-        let paths = paths_of(diff.clone())
+        let paths = paths_of(diff)
         assert paths.contains("staged.txt") && paths.contains("a.txt") && paths.contains("new.txt")
         let new = file_named(diff, "new.txt")
         assert new.status == .Added && new.additions == 1 && new.deletions == 0
@@ -393,7 +393,7 @@ test "a snapshot keeps the reviewed working tree and leaves the index alone" {
         setup(p, ["add", "README.md"])?
         setup(p, ["commit", "-qm", "later"])?
         let diff = commit_range_diff(p, "HEAD~1", tree, 3)?
-        assert paths_of(diff.clone()) == ["README.md", "new.rs"]
+        assert paths_of(diff) == ["README.md", "new.rs"]
         assert diff.files[0].patch.contains("+reviewed")
         let staged = run_git(p, ["diff", "--cached", "--name-only"])?
         assert staged.stdout_trimmed() == ""
@@ -419,7 +419,7 @@ test "a snapshot keeps deletions and renames" {
         setup(p, ["rm", "-q", "staged.txt"])?
         std.sys.Fs.remove(std.path.join(p, "unstaged.txt"))?
         let reviewed = working_tree_diff(p, .Some(base.clone()), 3)?
-        let tree = snapshot_tree(p, paths_of(reviewed.clone()), std.path.join(scratch.path(), "index"))?
+        let tree = snapshot_tree(p, paths_of(reviewed), std.path.join(scratch.path(), "index"))?
         let again = commit_range_diff(p, base, tree, 3)?
         let shown: Vec<(str, proto.DiffStatus)> = []
         for f in again.files {

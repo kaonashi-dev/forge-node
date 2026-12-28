@@ -4,9 +4,11 @@ priv fn sh(script: str, timeout_ms: u64) -> Spec {
     Spec { program: "/bin/sh", args: ["-c", script.clone()], timeout_ms }
 }
 
-priv fn pid_alive(pid: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    let probe = run(Spec { program: "/bin/kill", args: ["-0", pid.clone()], timeout_ms: 5_000 }) ?? Output { status: .Unknown, stdout: [], stderr: [] }
-    probe.success()
+// A process the group kill reached is gone or a zombie awaiting its new parent's reap.
+priv fn still_running(pid: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let probe = run(Spec { program: "/bin/ps", args: ["-o", "stat=", "-p", pid.clone()], timeout_ms: 5_000 }) ?? return false
+    let stat = probe.stdout_text().trim()
+    probe.success() && !stat.is_empty() && !stat.starts_with("Z")
 }
 
 test "stdout, stderr and the exit code come back separately" {
@@ -135,13 +137,7 @@ test "a timeout kills a grandchild that still holds the pipe, and returns prompt
         assert out.stdout_text() == "started"
         assert elapsed < 5_000_000_000
         let pid = std.sys.Fs.read_text(pidfile)?
-        let gone = loop (tries: u64 = 0) {
-            if !pid_alive(pid) { break true }
-            if tries >= 40 { break false }
-            std.sys.Clock.sleep(std.time.millis(50))
-            continue(tries + 1)
-        }
-        assert gone
+        assert !still_running(pid)
     }
 }
 

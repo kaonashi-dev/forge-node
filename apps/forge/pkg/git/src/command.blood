@@ -57,7 +57,7 @@ priv fn quoted_list(items: Vec<str>) -> str {
 
 /// A completed `git`, whatever its exit: a non-zero status is an answer the caller reads.
 @derive(Eq, Show)
-pub struct GitOutput {
+pub struct Output {
     pub stdout: str
     pub stderr: str
     /// The exit code, or `-1` when the process was signalled or killed.
@@ -66,19 +66,19 @@ pub struct GitOutput {
     pub truncated: bool = false
 }
 
-pub fn GitOutput.success(o: GitOutput) -> bool { o.status == 0 }
+pub fn Output.success(o: Output) -> bool { o.status == 0 }
 
-pub fn GitOutput.stdout_trimmed(o: GitOutput) -> str { o.stdout.trim() }
+pub fn Output.stdout_trimmed(o: Output) -> str { o.stdout.trim() }
 
 /// `o` unless a stream was cut, for a reader whose answer would look exhaustive while missing
 /// its tail.
-pub fn GitOutput.complete(move o: GitOutput) -> GitOutput fails { Error } {
+pub fn Output.complete(move o: Output) -> Output fails { Error } {
     if o.truncated { fail Error.OutputLimit { limit: MAX_CAPTURE_BYTES } }
     o
 }
 
 /// `o` when it succeeded, otherwise `CommandFailed` with `args` and the trimmed stderr.
-pub fn GitOutput.ok(move o: GitOutput, args: [str]) -> GitOutput fails { Error } {
+pub fn Output.ok(move o: Output, args: [str]) -> Output fails { Error } {
     if o.success() { return o }
     fail Error.CommandFailed { args: owned(args), stderr: o.stderr.trim(), status: o.status }
 }
@@ -118,13 +118,13 @@ priv struct Call {
 }
 
 /// `git` with `args`, inside `repo` (via `-C`) unless it is empty.
-pub fn run_git(repo: str, args: [str]) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { Error } {
+pub fn run_git(repo: str, args: [str]) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
     let (out, _) = call(Call { repo: repo.clone(), args: owned(args) })?
     out
 }
 
 /// Kill and refuse a command whose stdout or stderr passes `limit` (itself capped at 8 MiB).
-pub fn run_git_bounded(repo: str, args: [str], limit: u64) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { Error } {
+pub fn run_git_bounded(repo: str, args: [str], limit: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
     let (out, _) = call(Call { repo: repo.clone(), args: owned(args), capture: .Refuse, limit: std.num.min(limit, MAX_CAPTURE_BYTES) })?
     out
 }
@@ -132,18 +132,18 @@ pub fn run_git_bounded(repo: str, args: [str], limit: u64) -> GitOutput needs { 
 /// Keep the first `limit` bytes of stdout and kill the group once it passes them; true when
 /// anything was cut. A cut command was killed, so its status says nothing about the prefix.
 /// Stderr has its own cap, and passing that also cuts.
-pub fn run_git_prefix(repo: str, args: [str], limit: u64) -> (GitOutput, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+pub fn run_git_prefix(repo: str, args: [str], limit: u64) -> (Output, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
     call(Call { repo: repo.clone(), args: owned(args), capture: .Prefix, limit: std.num.min(limit, MAX_CAPTURE_BYTES) })?
 }
 
 /// A command that opens a socket: its own budget, `ssh` in batch mode, every askpass disabled.
-pub fn run_git_network(repo: str, args: [str], timeout_ms: u64) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { Error } {
+pub fn run_git_network(repo: str, args: [str], timeout_ms: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
     let (out, _) = call(Call { repo: repo.clone(), args: owned(args), timeout_ms, network: true, capture: .Refuse })?
     out
 }
 
 /// `run_git` against the index file at `index` instead of the checkout's own.
-pub fn run_git_with_index(repo: str, index: str, args: [str]) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { Error } {
+pub fn run_git_with_index(repo: str, index: str, args: [str]) -> Output needs { std.sys.Process, std.sys.Env } fails { Error } {
     let (out, _) = call(Call { repo: repo.clone(), args: owned(args), index: index.clone() })?
     out
 }
@@ -154,11 +154,11 @@ pub fn run_git_input(repo: str, args: [str], move input: Vec<u8>, limit: u64) ->
     raw(c)?
 }
 
-priv fn call(c: Call) -> (GitOutput, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
+priv fn call(c: Call) -> (Output, bool) needs { std.sys.Process, std.sys.Env } fails { Error } {
     let out = raw(c)?
     let cut = out.truncated
     let status: i32 = if out.status is .Code(code) { code.to_i32() } else { -1 }
-    (GitOutput { stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr), status, truncated: cut }, cut)
+    (Output { stdout: std.text.from_utf8_lossy(out.stdout), stderr: std.text.from_utf8_lossy(out.stderr), status, truncated: cut }, cut)
 }
 
 priv fn raw(c: Call) -> proc.Output needs { std.sys.Process, std.sys.Env } fails { Error } {

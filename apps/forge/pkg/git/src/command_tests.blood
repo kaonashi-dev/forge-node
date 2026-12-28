@@ -1,7 +1,7 @@
 namespace git
 
-priv fn output(status: i32, stdout: str, stderr: str) -> GitOutput {
-    GitOutput { stdout: stdout.clone(), stderr: stderr.clone(), status }
+priv fn output(status: i32, stdout: str, stderr: str) -> Output {
+    Output { stdout: stdout.clone(), stderr: stderr.clone(), status }
 }
 
 test "the local budget is ADR-008's thirty seconds" {
@@ -25,7 +25,7 @@ test "stdout_trimmed drops the newline of a single-value query" {
 test "ok passes a success through and turns a failure into CommandFailed" {
     let passed = output(0, "hello\n", "").ok(["status"])?
     assert passed.stdout == "hello\n"
-    let failed: Result<GitOutput, Error> = try output(128, "", "fatal: not a git repository\n").ok(["rev-parse", "--show-toplevel"])
+    let failed: Result<Output, Error> = try output(128, "", "fatal: not a git repository\n").ok(["rev-parse", "--show-toplevel"])
     match failed {
         .Err(.CommandFailed { args, stderr, status }) => {
             assert args == ["rev-parse", "--show-toplevel"]
@@ -37,7 +37,7 @@ test "ok passes a success through and turns a failure into CommandFailed" {
 }
 
 test "errors say what went wrong" {
-    let failed: Result<GitOutput, Error> = try output(1, "", "bad ref").ok(["checkout", "nope"])
+    let failed: Result<Output, Error> = try output(1, "", "bad ref").ok(["checkout", "nope"])
     let text = if failed is .Err(e) { e.text() } else { "" }
     assert text.contains("checkout") && text.contains("bad ref") && text.contains("1")
     assert Error.Timeout { timeout_ms: GIT_TIMEOUT_MS }.text() == "git command timed out after 30s"
@@ -51,7 +51,7 @@ test "an overflowing bounded command is its own error" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("git")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let got: Result<GitOutput, Error> = try run_git_bounded(dir.path(), ["--version"], 4)
+        let got: Result<Output, Error> = try run_git_bounded(dir.path(), ["--version"], 4)
         assert got is .Err(.OutputLimit { limit: 4 })
     }
 }
@@ -91,7 +91,7 @@ test "a failed command is returned as output, not an error" {
         assert !out.success()
         assert out.stdout_trimmed().is_empty()
         assert !out.stderr.trim().is_empty()
-        let failed: Result<GitOutput, Error> = try out.ok(args)
+        let failed: Result<Output, Error> = try out.ok(args)
         assert failed is .Err(.CommandFailed { status, .. }) && status != 0
     }
 }
@@ -133,7 +133,7 @@ test "a drained capture keeps a prefix of a talkative command and lets it finish
         assert out.truncated
         assert out.stdout.len() == MAX_CAPTURE_BYTES
         assert out.status == 3
-        let complete: Result<GitOutput, Error> = try out.complete()
+        let complete: Result<Output, Error> = try out.complete()
         assert complete is .Err(.OutputLimit { .. })
     }
 }

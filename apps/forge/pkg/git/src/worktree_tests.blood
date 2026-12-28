@@ -168,7 +168,7 @@ test "prune removes only dead bookkeeping" {
         std.sys.Fs.remove_tree(ghost)?
         prune(repo)?
         let listed = list_worktrees(repo)?
-        assert (worktree_of(listed.clone(), live) ?? WorktreeEntry { path: "" }).branch == .Some("live")
+        assert (worktree_of(listed, live) ?? WorktreeEntry { path: "" }).branch == .Some("live")
         for e in listed {
             assert e.branch != .Some("ghost")
         }
@@ -215,7 +215,7 @@ test "move relocates the checkout and git's bookkeeping" {
         assert !exists(old)
         assert exists(std.path.join(new, "README.md"))
         let entries = list_worktrees(repo)?
-        assert worktree_of(entries.clone(), new).is_some()
+        assert worktree_of(entries, new).is_some()
         for e in entries {
             assert e.path != old
         }

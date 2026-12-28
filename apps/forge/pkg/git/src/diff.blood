@@ -42,21 +42,21 @@ priv struct Stat {
 /// `diff --name-status`: `status` cannot see a path a commit changed and left clean. One file
 /// git refuses to describe gets an empty patch rather than failing the other forty.
 pub fn working_tree_diff(repo: str, base: Option<str>, context: u32) -> proto.WorkspaceDiff needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
-    let context = std.num.min(context, MAX_DIFF_CONTEXT_LINES)
+    let width = std.num.min(context, MAX_DIFF_CONTEXT_LINES)
     // A recorded base is itself a commit, so there is history to diff against.
     let head = base.is_some() || has_head(repo)
     let revs: Vec<str> = [base.clone() ?? "HEAD"]
     let (entries, truncated) = listed_paths(repo, base)?
-    assemble(repo, move entries, truncated, revs, head, context)?
+    assemble(repo, move entries, truncated, revs, head, width)?
 }
 
 /// The committed diff from `base` to `head`, ignoring the working tree: what a pull request
 /// would show. Pass the merge base for GitHub's three-dot view.
 pub fn commit_range_diff(repo: str, base: str, head: str, context: u32) -> proto.WorkspaceDiff needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
-    let context = std.num.min(context, MAX_DIFF_CONTEXT_LINES)
+    let width = std.num.min(context, MAX_DIFF_CONTEXT_LINES)
     let revs: Vec<str> = [base.clone(), head.clone()]
     let (entries, truncated) = named_paths(repo, revs)?
-    assemble(repo, move entries, truncated, revs, true, context)?
+    assemble(repo, move entries, truncated, revs, true, width)?
 }
 
 /// Write `paths` as they are in the working tree, over the checkout's index, into a tree object
@@ -559,10 +559,10 @@ pub fn change_summary(repo: str, base: Option<str>) -> proto.ChangeSummary needs
 /// before the read, and the read itself is bounded.
 priv fn untracked_lines(repo: str, path: str) -> (u32, bool) needs { std.sys.Fs } {
     let full = std.path.join(repo, path)
-    let st = std.sys.Fs.stat(full) ?? return (0, false)
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) ?? return (0, false)
     if !(st.kind is .File) { return (0, false) }
     let capped = st.len > MAX_UNTRACKED_SCAN_BYTES
-    let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow) ?? return (0, false)
+    let fd = std.sys.Fs.open(full, .ReadNonBlock) ?? return (0, false)
     let buffer = std.bytes.Bytes.with_capacity(std.num.min(st.len, MAX_UNTRACKED_SCAN_BYTES))
     let got = try std.sys.Fs.read_at(fd, 0, MAX_UNTRACKED_SCAN_BYTES, mut buffer)
     let _ = try std.sys.Fs.close(move fd)

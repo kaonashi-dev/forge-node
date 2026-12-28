@@ -28,14 +28,14 @@ pub fn change_context(repo: str) -> proto.ChangeContext needs { std.sys.Process,
 /// Stage everything (`add -A`: deletions and untracked files too; the dialog has no staging)
 /// and commit with `message`; answers the new commit.
 pub fn commit(repo: str, message: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
-    let message = message.trim()
-    if message.is_empty() {
+    let text = message.trim()
+    if text.is_empty() {
         fail Error.CommandFailed { args: ["commit"], status: -1, stderr: "commit message is empty" }
     }
     let add = ["add", "-A"]
     let added = run_git(repo, add)?
     let _ = added.ok(add)?
-    let args = ["commit", "-m", message]
+    let args = ["commit", "-m", text]
     let ran = run_git(repo, args)?
     let out = ran.ok(args)?
     match (try tip(repo)) {
