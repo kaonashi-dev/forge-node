@@ -123,10 +123,11 @@ pub fn Core.review_task(core: Core, id: proto.Id, patch: bool) -> LedgerStep fai
 priv fn task_review(a: proto.Attempt, path: str, base: Option<str>, patch: bool) -> proto.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { proto.ProtocolError } {
     let recorded: Option<str> = if base is .Some(b) && git.commit_exists(path, b) { base.clone() } else { .None }
     let changes = git.change_summary(path, recorded) catch { e => fail ledger_git_error(e) }
+    changes.base = match recorded { .Some(b) => .Some(git.short_commit(b)), .None => .None }
     let files: Vec<str> = []
     for f in changes.files { files.push(f.path.clone()) }
-    let start = recorded.clone() ?? "the start"
-    let review_base = if a.base_commit.is_some() { a.base_commit.clone() } else { recorded }
+    let start = changes.base.clone() ?? "the start"
+    let review_base = if a.base_commit.is_some() { a.base_commit.clone() } else { changes.base }
     let patches: Vec<proto.DiffFile> = []
     if patch && (try git.working_tree_diff(path, review_base, git.DIFF_CONTEXT_LINES)) is .Ok(diff) { patches = diff.files }
     let reported_head: Option<str> = match a.report { .Some(r) => r.reported_head.clone(), .None => .None }
