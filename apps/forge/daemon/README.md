@@ -66,6 +66,6 @@ returns an `Answer`:
 ## Not in this build yet
 
 Every `Request` without an arm answers `Internal: "<Variant> is not available in this build
-yet"`. Startup does not run worktree reconciliation, agent detection, the idle sweeper or the
-pull-request sweeper; the snapshot's providers, external agents, pull requests, runs, spec runs
-and usage are empty. `migrate-home` and the `session` / `context` CLIs are refused.
+yet"`. Startup does not run worktree reconciliation, agent detection or the idle sweeper; the
+snapshot's providers, external agents, runs, spec runs and usage are empty. `migrate-home`
+and the `session` / `context` CLIs are refused.

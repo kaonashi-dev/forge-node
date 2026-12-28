@@ -12,5 +12,6 @@ Package {
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "toml", source: .Blood }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "forge_agents", source: .Path { path: "../pkg/agents" }, caps: [.Clock, .Fs, .Env, .Process, .Random, .Net, .Scheduler, .Stdio], allow_ffi: true }
     ]
 }
