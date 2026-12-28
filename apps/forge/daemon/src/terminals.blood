@@ -1,0 +1,360 @@
+/// Live terminals. Each PTY has a reader thread that blocks in `poll` until output arrives, drains
+/// what is available into one bounded batch and hands it to the reactor, and a writer thread that
+/// owns the input side, so a child that stops reading stalls only its own writes. The reactor
+/// applies a batch in one step (`Core.pump`): feed, optional coalesced delta, activity note.
+namespace daemon
+
+/// How long a reader waits in `poll` before it looks at the shutdown flag; only a terminal whose
+/// slave outlives its whole process group ever reaches it.
+priv const READER_SLICE_NS: u64 = 2_000_000_000
+
+priv fn reader_main(move reader: term.PtyReader, move sink: std.sync.Sink<PtyEvent>, move waker: std.sys.Waker, move stop: std.sync.Shared<std.sync.Atomic<u64>>, terminal_id: proto.Id) needs { std.os.Libc } {
+    loop {
+        let buf = std.bytes.Bytes.with_capacity(PTY_READ_BUF)
+        let first = try { reader.read_within(mut buf, .Some(READER_SLICE_NS))? } catch { std.sys.IoError { .. } => term.ReadOutcome.Eof }
+        if first is .TimedOut {
+            if stop.with({ a => a.load(.Acquire) }) != 0 { break }
+            continue
+        }
+        let eof = first is .Eof
+        let stop = std.perf.now_ns() + PTY_BATCH_NS
+        while !eof && buf.len() < PTY_READ_BUF && std.perf.now_ns() < stop {
+            let more = try { reader.read_within(mut buf, .Some(0))? } catch { std.sys.IoError { .. } => term.ReadOutcome.Eof }
+            match more {
+                .Data(_) => {}
+                .TimedOut => break
+                .Eof => eof = true
+            }
+        }
+        if buf.len() > 0 {
+            if sink.send(PtyEvent.Data { terminal_id, bytes: buf.into_vec() }) is .Err(_) { break }
+            waker.wake()
+        }
+        if eof { break }
+    }
+    let _ = sink.send(PtyEvent.Eof { terminal_id })
+    waker.wake()
+    reader.close()
+    std.sync.Sink.release(move sink)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn writer_main(move writer: term.PtyWriter, move rx: std.sync.Receiver<Vec<u8>>) needs { std.os.Libc } {
+    loop {
+        let next: Option<Vec<u8>> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(bytes) = next else { break }
+        let _ = try writer.write_all(bytes)
+    }
+    writer.close()
+    std.sync.Receiver.release(move rx)
+}
+
+/// Starts the PTY threads for a freshly spawned child and registers its terminal.
+pub fn Core.install_terminal(mut core: Core, session_id: proto.Id, move child: term.PtyChild) -> Result<proto.Id, str> needs { std.sys.Threads, std.os.Libc, pty.PtySys, std.sys.Random, std.sys.Clock } {
+    let terminal_id = new_id()
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    let r = match (try child.reader()) {
+        .Ok(x) => x
+        .Err(_) => {
+            let _ = child.kill_and_close()
+            return .Err("could not open the PTY master")
+        }
+    }
+    let w = match (try child.writer()) {
+        .Ok(x) => x
+        .Err(_) => {
+            r.close()
+            let _ = child.kill_and_close()
+            return .Err("could not open the PTY master")
+        }
+    }
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(INPUT_QUEUE)
+    let rx = input.with_receiver { x => x.share() }
+    let writer_thread = match std.sys.Thread.spawn((w, rx), { move args => {
+        let (w, rx) = move args
+        writer_main(move w, move rx)
+    } }) {
+        .Ok(t) => t
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (w, rx) = move arg
+            w.close()
+            std.sync.Receiver.release(move rx)
+            r.close()
+            std.sync.Channel.release(move input)
+            let _ = child.kill_and_close()
+            return .Err("could not start the PTY writer thread")
+        }
+    }
+    let sink = core.jobs.pty.sink()
+    let waker = core.jobs.waker.share()
+    let stop = core.jobs.stop.share()
+    let reader_thread = match std.sys.Thread.spawn((r, sink, waker, stop, terminal_id), { move args => {
+        let (r, sink, waker, stop, id) = move args
+        reader_main(move r, move sink, move waker, move stop, id)
+    } }) {
+        .Ok(t) => t
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (r, sink, waker, stop, _) = move arg
+            r.close()
+            std.sync.Sink.release(move sink)
+            std.sys.Waker.release(move waker)
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Channel.close(input)
+            std.sys.Thread.join(move writer_thread)
+            std.sync.Channel.release(move input)
+            let _ = child.kill_and_close()
+            return .Err("could not start the PTY reader thread")
+        }
+    }
+    let now = std.sys.Clock.now()
+    core.terminals.insert(terminal_id, Terminal {
+        id: terminal_id
+        session_id
+        engine: term.Engine.with_scrollback(size, core.config.scrollback_lines)
+        builder: term.DeltaBuilder.new()
+        size
+        child_pid: child.child_pid()
+        process_group: child.process_group()
+        last_activity_broadcast: now
+    })
+    core.ptys.push_linear(PtyHold { terminal_id, child, input, reader: reader_thread, writer: writer_thread })
+    .Ok(terminal_id)
+}
+
+priv fn Core.pty_index(core: Core, terminal_id: proto.Id) -> Option<u64> {
+    for i in 0..core.ptys.len() {
+        if core.ptys[i].terminal_id == terminal_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Queues bytes for the terminal's writer thread without waiting on the PTY.
+pub fn Core.write_pty(mut core: Core, terminal_id: proto.Id, move bytes: Vec<u8>) -> Result<(), proto.ProtocolError> {
+    let .Some(i) = core.pty_index(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    match core.ptys[i].input.try_send(move bytes) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err(proto.ProtocolError.precondition_failed("the terminal is not reading its input; try again"))
+    }
+}
+
+/// One processed batch: feed the engine, decide on a coalesced delta, note activity. An attached
+/// terminal emits at most once per `FRAME_NS`; an unwatched one only feeds.
+pub fn Core.pump(mut core: Core, terminal_id: proto.Id, bytes: [u8], force: bool, eof: bool) needs { std.sys.Host, std.os.Libc } {
+    let .Some(t) = core.terminals.remove(terminal_id) else { return }
+    let now = std.sys.Clock.now()
+    if t.engine.feed(bytes) { t.pending_damage = true }
+    if eof && t.engine.finish_sync() { t.pending_damage = true }
+    let replies = t.engine.take_pty_writes()
+    let clipboard = t.engine.take_clipboard()
+    let bell = t.engine.take_bell()
+    let subscribed = t.subscribers > 0
+    let emit_at = match t.last_emit { .Some(last) => last + FRAME_NS, .None => now }
+    let emit = subscribed && t.pending_damage && (force || now >= emit_at)
+    if emit {
+        t.pending_damage = false
+        t.last_emit = .Some(now)
+    }
+    let wake = t.engine.sync_deadline()
+    if subscribed && t.pending_damage {
+        wake = .Some(match wake { .Some(sync) => std.num.min(sync, emit_at), .None => emit_at })
+    }
+    t.wake_at = wake
+    let frame: Option<Vec<u8>> = .None
+    let title_changed: Option<Option<str>> = .None
+    if emit {
+        t.emit_seq += 1
+        let delta = t.builder.delta(mut t.engine)
+        delta.seq = t.emit_seq
+        let title = proto.SessionTitle.from_osc(t.engine.title())
+        if title != t.last_title {
+            t.last_title = title.clone()
+            title_changed = .Some(title)
+        }
+        frame = encode_event(proto.DaemonEvent.TerminalDelta { terminal_id, delta })
+    }
+    let note = bytes.len() > 0 && now >= t.last_note + ACTIVITY_NOTE_NS
+    if note { t.last_note = now }
+    let session_id = t.session_id
+    core.terminals.insert(terminal_id, move t)
+
+    if replies.len() > 0 { let _ = core.write_pty(terminal_id, replies.into_vec()) }
+    if frame is .Some(f) { core.route_delta(terminal_id, f) }
+    let update: Option<proto.Session> = .None
+    if title_changed is .Some(title) {
+        let _ = core.sessions.modify(session_id) { s => s.title.terminal = title.clone() }
+        update = core.sessions.get_cloned(session_id)
+        if core.config.persist_history {
+            if update is .Some(s) { let _ = try core.db.upsert_session(s) }
+        }
+    }
+    if note {
+        if core.touch_activity(terminal_id, update.is_some()) is .Some(s) { update = .Some(s) }
+    }
+    if move update is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+    if bell { core.broadcast(proto.DaemonEvent.TerminalBell { terminal_id }) }
+    if move clipboard is .Some(text) { core.broadcast(proto.DaemonEvent.ClipboardStore { terminal_id, text }) }
+    if note && !subscribed { core.notify_non_subscribers(terminal_id, proto.DaemonEvent.TerminalActivity { terminal_id }) }
+}
+
+/// Bumps the runtime-only `last_activity_at`; the session is returned (to broadcast) at most once
+/// per `ACTIVITY_BROADCAST_NS` unless `force`.
+pub fn Core.touch_activity(mut core: Core, terminal_id: proto.Id, force: bool) -> Option<proto.Session> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let session_id: Option<proto.Id> = .None
+    let due = false
+    let _ = core.terminals.modify(terminal_id) { t =>
+        session_id = .Some(t.session_id)
+        due = force || now >= t.last_activity_broadcast + ACTIVITY_BROADCAST_NS
+        if due { t.last_activity_broadcast = now }
+    }
+    let .Some(id) = session_id else { return .None }
+    let stamp = proto.Timestamp.now()
+    let _ = core.sessions.modify(id) { s => s.last_activity_at = stamp.clone() }
+    if due { core.sessions.get_cloned(id) } else { .None }
+}
+
+pub fn Core.note_client_activity(mut core: Core, terminal_id: proto.Id) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if core.touch_activity(terminal_id, false) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+}
+
+/// Pumps terminals whose frame floor or held synchronized frame has come due.
+pub fn Core.pump_due(mut core: Core) needs { std.sys.Host, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    let due: Vec<proto.Id> = []
+    for t in core.terminals.values_view() {
+        if t.wake_at is .Some(at) && at <= now { due.push(t.id) }
+    }
+    for id in due { core.pump(id, [], false, false) }
+}
+
+pub fn Core.next_terminal_wake(core: Core) -> Option<u64> {
+    let best: Option<u64> = .None
+    for t in core.terminals.values_view() {
+        if t.wake_at is .Some(at) {
+            best = .Some(match best { .Some(b) => std.num.min(b, at), .None => at })
+        }
+    }
+    best
+}
+
+/// The reader saw EOF: publish the final batch, keep the last grid for clients that are behind,
+/// and hand the child to a reaper. The session becomes `Exited` once it is reaped.
+pub fn Core.on_terminal_eof(mut core: Core, terminal_id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    core.pump(terminal_id, [], true, true)
+    let owed: Vec<u64> = []
+    for c in core.clients.values_view() { if c.behind.contains(terminal_id) { owed.push(c.id) } }
+    if !owed.is_empty() {
+        if core.resync_frame(terminal_id) is .Some(f) {
+            for id in owed { let _ = core.clients.modify(id) { c => c.finished.insert(terminal_id, f.clone()) } }
+        }
+    }
+    let .Some(t) = core.terminals.remove(terminal_id) else { return }
+    let .Some(i) = core.pty_index(terminal_id) else { return }
+    let hold = core.ptys.swap_remove(i) catch { std.NotFound { .. } => return }
+    let PtyHold { child, input, reader, writer, .. } = move hold
+    let _ = core.jobs.submit(Job.Reap { session_id: t.session_id, terminal_id, child, input, reader, writer })
+}
+
+pub fn Core.on_reaped(mut core: Core, session_id: proto.Id, status: term.ExitStatus) needs { std.sys.Host, std.os.Libc } {
+    let state = proto.SessionState.Exited { code: status.code, signal: status.signal }
+    if core.set_session_state(session_id, state, .None) is .Some(s) {
+        core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+    }
+}
+
+pub fn Core.attach(mut core: Core, client: u64, terminal_id: proto.Id, size: proto.PtySize) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let size = size.sanitized()
+    let .Some(t) = core.terminals.remove(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let already = match core.clients.get_view(client) { .Some(c) => c.subscriptions.contains(terminal_id), .None => false }
+    let shared = t.subscribers > (if already { 1 } else { 0 })
+    if t.size != size && !shared {
+        if core.pty_index(terminal_id) is .Some(i) { let _ = try core.ptys[i].child.resize(size) }
+        t.engine.resize(size)
+        t.size = size
+    }
+    let snapshot = t.builder.snapshot(t.engine, proto.DEFAULT_SCROLLBACK_TAIL)
+    snapshot.seq = t.emit_seq
+    if !already { t.subscribers += 1 }
+    core.terminals.insert(terminal_id, move t)
+    let _ = core.clients.modify(client) { c =>
+        let _ = c.subscriptions.insert(terminal_id)
+        let _ = c.behind.remove(terminal_id)
+        let _ = c.finished.remove(terminal_id)
+    }
+    if core.touch_activity(terminal_id, false) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+    .Ok(.AttachAck { snapshot })
+}
+
+pub fn Core.detach(mut core: Core, client: u64, terminal_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> {
+    let was = false
+    let _ = core.clients.modify(client) { c =>
+        was = c.subscriptions.remove(terminal_id)
+        let _ = c.behind.remove(terminal_id)
+        let _ = c.finished.remove(terminal_id)
+    }
+    if was { let _ = core.terminals.modify(terminal_id) { t => if t.subscribers > 0 { t.subscribers -= 1 } } }
+    .Ok(.Ack)
+}
+
+pub fn Core.write_input(mut core: Core, terminal_id: proto.Id, move bytes: Vec<u8>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if !core.terminals.contains(terminal_id) { return .Err(proto.ProtocolError.not_found("terminal")) }
+    if core.write_pty(terminal_id, move bytes) is .Err(e) { return .Err(e) }
+    core.note_client_activity(terminal_id)
+    .Ok(.Ack)
+}
+
+/// Last writer wins: the engine and the PTY resize together and the next delta has the new grid.
+pub fn Core.resize(mut core: Core, terminal_id: proto.Id, size: proto.PtySize) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let size = size.sanitized()
+    let .Some(i) = core.pty_index(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let resized = try core.ptys[i].child.resize(size)
+    if resized is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, "resize: ${e.kind.message()}")) }
+    let _ = core.terminals.modify(terminal_id) { t =>
+        t.engine.resize(size)
+        t.size = size
+    }
+    core.note_client_activity(terminal_id)
+    .Ok(.Ack)
+}
+
+/// `from_line` and `count` come off the wire, so both are clamped before any row is built, and the
+/// read stops at the live screen: a client caches these rows by absolute index.
+pub fn Core.fetch_scrollback(core: Core, terminal_id: proto.Id, from_line: i64, count: u32) -> Result<proto.Response, proto.ProtocolError> {
+    if count == 0 { return .Ok(.ScrollbackRows(proto.ScrollbackRows { from_line })) }
+    if count > MAX_SCROLLBACK_FETCH {
+        return .Err(proto.ProtocolError.invalid_request("count $count exceeds the maximum of $MAX_SCROLLBACK_FETCH rows per fetch"))
+    }
+    if from_line < 0 {
+        return .Err(proto.ProtocolError.invalid_request("from_line is an absolute scrollback index and cannot be negative"))
+    }
+    let .Some(t) = core.terminals.get_view(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let cols = std.num.max(t.size.cols, 1).to_u32()
+    let count = std.num.min(count, MAX_SCROLLBACK_FETCH_CELLS / cols)
+    let len = t.engine.scrollback_len().to_i64()
+    let start = from_line - len
+    let end = std.num.min(start + count.to_i64(), 0)
+    let rows = if start < end { t.engine.rows(start, end) } else { [] }
+    .Ok(.ScrollbackRows(proto.ScrollbackRows { generation: t.engine.scrollback_generation(), from_line, rows }))
+}
+
+/// One signal to the session's group, or with `foreground` to the job that owns the terminal, as
+/// a typed Ctrl-C would reach it.
+pub fn Core.send_signal(core: Core, session_id: proto.Id, signal: proto.Signal, foreground: bool) -> Result<proto.Response, proto.ProtocolError> needs { Posix, std.os.Libc } {
+    let .Some(num) = signal.number() else { return .Err(proto.ProtocolError.invalid_request("unknown signal")) }
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    let .Some(tid) = s.terminal_id else { return .Ok(.Ack) }
+    let .Some(t) = core.terminals.get_view(tid) else { return .Ok(.Ack) }
+    let pgid = t.process_group
+    if foreground {
+        if core.pty_index(tid) is .Some(i) {
+            if core.ptys[i].child.foreground_process_group() is .Some(fg) {
+                if fg > 0 { pgid = fg }
+            }
+        }
+    }
+    signal_group(pgid, num)
+    .Ok(.Ack)
+}

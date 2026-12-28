@@ -1,0 +1,364 @@
+/// Shell sessions: creation, the state machine, kill, close, restart, rename and role. A session
+/// is a row first; its PTY is spawned on a worker and installed when the spawn comes back.
+namespace daemon
+
+/// A spawn in flight. `fresh` holds the row a new session gets once its spawn answers; a restart
+/// already has its row and carries none.
+pub struct Launch {
+    pub fresh: Option<proto.Session>
+}
+
+pub fn first_kill_signal(kind: proto.SessionKind) -> i32 {
+    if kind is .Shell { SIGHUP } else { SIGTERM }
+}
+
+/// Where a child sits in the graph: same project as its parent, no cycle, at most
+/// `MAX_GRAPH_DEPTH` deep.
+pub fn Core.graph_placement(core: Core, parent: Option<proto.Id>, workspace_id: proto.Id) -> Result<(Option<proto.Id>, Option<proto.Id>), proto.ProtocolError> {
+    let .Some(parent_id) = parent else { return .Ok((.None, .None)) }
+    let .Some(p) = core.sessions.get_view(parent_id) else { return .Err(proto.ProtocolError.not_found("parent session")) }
+    let child_project: Option<proto.Id> = match core.workspaces.get_view(workspace_id) { .Some(w) => .Some(w.project_id), .None => .None }
+    let parent_project: Option<proto.Id> = match core.workspaces.get_view(p.workspace_id) { .Some(w) => .Some(w.project_id), .None => .None }
+    if child_project.is_none() || child_project != parent_project {
+        return .Err(proto.ProtocolError.invalid_request("child must be in the same project as its parent"))
+    }
+    let depth: u32 = 1
+    let seen: Set<proto.Id> = Set.new()
+    let cur: Option<proto.Id> = .Some(parent_id)
+    while cur is .Some(id) {
+        if !seen.insert(id) { return .Err(proto.ProtocolError.invalid_request("cycle in session graph")) }
+        depth += 1
+        if depth > proto.MAX_GRAPH_DEPTH { return .Err(proto.ProtocolError.invalid_request("session graph too deep")) }
+        cur = match core.sessions.get_view(id) { .Some(s) => s.parent_session_id, .None => .None }
+    }
+    .Ok((.Some(parent_id), .Some(p.root_session_id)))
+}
+
+/// The spawn spec of a shell (or of a restored shell command) with the complete environment:
+/// the login shell's variables, `TERM`, `COLORTERM`, the daemon's `FORGE_*` identity and the
+/// daemon's own directory first on `PATH`.
+pub fn Core.shell_spec(core: Core, session_id: proto.Id, cwd: str, command: Option<str>) -> term.SpawnSpec {
+    let .Some(env) = core.env else { return term.SpawnSpec { program: "/bin/sh", cwd: cwd.clone() } }
+    let vars = env.vars.clone()
+    match core.term {
+        .Some(sel) => {
+            upsert_var(mut vars, "TERM", sel.term)
+            if sel.terminfo_dir is .Some(dir) { upsert_var(mut vars, "TERMINFO", dir) }
+        }
+        .None => upsert_var(mut vars, "TERM", FALLBACK_TERM)
+    }
+    upsert_var(mut vars, "COLORTERM", "truecolor")
+    let args: Vec<str> = if core.config.login_shell { ["-l"] } else { [] }
+    if command is .Some(c) {
+        let line = c.trim()
+        if !line.is_empty() {
+            args.push("-c")
+            args.push(line)
+        }
+    }
+    upsert_var(mut vars, "FORGE_SESSION_ID", session_id.text())
+    upsert_var(mut vars, "FORGE_WORKSPACE", cwd)
+    upsert_var(mut vars, "FORGE_SOCKET", core.socket_path)
+    if core.exe_dir is .Some(dir) {
+        let path = env_value(vars, "PATH") ?? ""
+        let present = false
+        for entry in path.split(":") { if entry == dir { present = true } }
+        if !present { upsert_var(mut vars, "PATH", if path.is_empty() { dir.clone() } else { "$dir:$path" }) }
+    }
+    term.SpawnSpec { program: env.shell.clone(), args, cwd: cwd.clone(), env: vars }
+}
+
+pub fn Core.create_shell(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .CreateShellSession { workspace_id, parent, role, title } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a shell request"))) }
+    let title: Option<str> = match title { .Some(t) => if t.trim().is_empty() { .None } else { .Some(t.trim()) }, .None => .None }
+    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if core.removing.contains(workspace_id) {
+        return .Now(.Err(proto.ProtocolError.conflict("the workspace is being removed; no session can start in it")))
+    }
+    let placed = core.graph_placement(parent, workspace_id)
+    let (parent_id, root) = match placed { .Ok(p) => p, .Err(e) => return .Now(.Err(e)) }
+    let id = new_id()
+    let now = proto.Timestamp.now()
+    let session = proto.Session {
+        id
+        workspace_id
+        kind: .Shell
+        role
+        parent_session_id: parent_id
+        root_session_id: root ?? id
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: proto.SessionTitle { user: title }
+        state: .Starting
+        created_at: now.clone()
+        launch_command: .None
+        last_activity_at: now
+        ended_at: .None
+        base_commit: .None
+    }
+    let spec = core.shell_spec(id, ws.path.clone(), .None)
+    core.launches.insert(id, Launch { fresh: .Some(session) })
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply: .Some(reply), session_id: id, spec, size, base_commit_of: .Some(ws.path.clone()) }) {
+        let _ = core.launches.remove(id)
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+/// A spawn answered. A new session gets its row now, then runs; a restart only runs. A session
+/// that went away meanwhile has its child killed instead.
+pub fn Core.on_spawned(mut core: Core, reply: Option<Reply>, session_id: proto.Id, move child: Result<term.PtyChild, str>, base_commit: Option<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.Threads, Posix } {
+    let launch = core.launches.remove(session_id)
+    if move launch is .Some(l) {
+        if move l.fresh is .Some(s) {
+            let s = s
+            s.base_commit = base_commit.clone()
+            let gone = !core.workspaces.contains(s.workspace_id) || core.removing.contains(s.workspace_id)
+            if gone {
+                discard_child(mut core, move child)
+                if reply is .Some(r) { core.respond(r, .Err(proto.ProtocolError.conflict("the workspace went away while the session was starting")), true) }
+                return
+            }
+            if (try core.db.upsert_session(s)) is .Err(e) {
+                discard_child(mut core, move child)
+                if reply is .Some(r) { core.respond(r, .Err(db_err(e)), true) }
+                return
+            }
+            core.sessions.insert(session_id, s.clone())
+            core.broadcast(proto.DaemonEvent.SessionCreated(s))
+        }
+    }
+    if !core.sessions.contains(session_id) {
+        discard_child(mut core, move child)
+        if reply is .Some(r) { core.respond(r, .Err(proto.ProtocolError.not_found("session")), true) }
+        return
+    }
+    let installed: Result<proto.Id, str> = match move child {
+        .Ok(c) => core.install_terminal(session_id, move c)
+        .Err(reason) => .Err(reason)
+    }
+    match installed {
+        .Ok(terminal_id) => {
+            match core.set_session_state(session_id, .Running, .Some(terminal_id)) {
+                .Some(s) => {
+                    let new = s.created_at == s.last_activity_at
+                    let _ = new
+                    core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+                    if reply is .Some(r) {
+                        let response: proto.Response = if core.restarting.remove(session_id) { .Ack } else { .SessionCreated { session_id, terminal_id } }
+                        core.respond(r, .Ok(response), true)
+                    }
+                }
+                .None => {
+                    core.kill_terminal_now(terminal_id)
+                    if reply is .Some(r) { core.respond(r, .Err(proto.ProtocolError.new(.SpawnError, "session left Starting during spawn")), true) }
+                }
+            }
+        }
+        .Err(reason) => {
+            let _ = core.restarting.remove(session_id)
+            if core.set_session_state(session_id, .Failed { reason: reason.clone() }, .None) is .Some(s) {
+                core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+            }
+            if reply is .Some(r) { core.respond(r, .Err(proto.ProtocolError.new(.SpawnError, reason)), true) }
+        }
+    }
+}
+
+priv fn discard_child(mut core: Core, move child: Result<term.PtyChild, str>) needs { pty.PtySys, std.os.Libc } {
+    match move child {
+        .Ok(c) => { let _ = core.jobs.submit(Job.Discard { child: c }) }
+        .Err(_) => {}
+    }
+}
+
+/// SIGKILL a terminal whose session is gone; its reader still sees EOF and reaps it.
+pub fn Core.kill_terminal_now(core: Core, terminal_id: proto.Id) needs { Posix } {
+    if core.terminals.get_view(terminal_id) is .Some(t) { signal_group(t.process_group, SIGKILL) }
+}
+
+/// Invalid transitions are races (an EOF after `Failed`): the current state is kept.
+pub fn Core.set_session_state(mut core: Core, session_id: proto.Id, next: proto.SessionState, terminal_id: Option<proto.Id>) -> Option<proto.Session> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    let .Some(current) = core.sessions.get_view(session_id) else { return .None }
+    if !current.state.can_transition_to(next) {
+        core.log.debug("invalid session state transition rejected")
+        return .None
+    }
+    let now = proto.Timestamp.now()
+    let terminal = next.is_terminal()
+    let restarting = next is .Starting
+    let ended: Option<proto.Timestamp> = if terminal { .Some(now.clone()) } else { .None }
+    let _ = core.sessions.modify(session_id) { s =>
+        s.state = next.clone()
+        s.terminal_id = terminal_id
+        s.ended_at = ended.clone()
+        if restarting { s.last_activity_at = now.clone() }
+    }
+    let .Some(snapshot) = core.sessions.get_cloned(session_id) else { return .None }
+    let _ = try core.db.update_session_state(session_id, snapshot.state, ended)
+    .Some(snapshot)
+}
+
+pub fn Core.kill_session(mut core: Core, session_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { Posix, std.sys.Clock } {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    let kind = s.kind
+    let .Some(tid) = s.terminal_id else { return .Ok(.Ack) }
+    let .Some(t) = core.terminals.get_view(tid) else { return .Ok(.Ack) }
+    let pgid = t.process_group
+    signal_group(pgid, first_kill_signal(kind))
+    core.timers.push(Timer { at: std.sys.Clock.now() + core.config.kill_grace_ms * 1_000_000, kind: .KillEscalate { session_id, pgid } })
+    .Ok(.Ack)
+}
+
+/// The delayed SIGKILL of a kill, only if that session still owns the group: the kernel may have
+/// handed the number to someone else.
+pub fn Core.escalate_kill(core: Core, session_id: proto.Id, pgid: i32) needs { Posix } {
+    let .Some(s) = core.sessions.get_view(session_id) else { return }
+    let .Some(tid) = s.terminal_id else { return }
+    let .Some(t) = core.terminals.get_view(tid) else { return }
+    if t.process_group == pgid { signal_group(pgid, SIGKILL) }
+}
+
+pub fn Core.close_session(mut core: Core, session_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if s.state.is_active() {
+        return .Err(proto.ProtocolError.precondition_failed("session is active; kill it before closing"))
+    }
+    let updated = match core.delete_session(session_id) { .Ok(u) => u, .Err(e) => return .Err(e) }
+    for u in move updated { core.broadcast(proto.DaemonEvent.SessionUpdated(u)) }
+    core.broadcast(proto.DaemonEvent.SessionRemoved { session_id })
+    .Ok(.Ack)
+}
+
+/// Children move to the grandparent (ADR-010), their subtrees take its root, and the rows are
+/// written before the closed one goes.
+pub fn Core.delete_session(mut core: Core, session_id: proto.Id) -> Result<Vec<proto.Session>, proto.ProtocolError> needs { std.sys.Fs } {
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Ok([]) }
+    let grandparent = s.parent_session_id
+    let new_root: Option<proto.Id> = match grandparent {
+        .Some(gp) => match core.sessions.get_view(gp) { .Some(g) => .Some(g.root_session_id), .None => .None }
+        .None => .None
+    }
+    let children: Vec<proto.Id> = []
+    for x in core.sessions.values_view() { if x.parent_session_id == .Some(session_id) { children.push(x.id) } }
+    let updated: Vec<proto.Session> = []
+    for cid in children {
+        let root = new_root ?? cid
+        let _ = core.sessions.modify(cid) { c =>
+            c.parent_session_id = grandparent
+            c.root_session_id = root
+        }
+        if core.sessions.get_cloned(cid) is .Some(c) { updated.push(c) }
+        for u in move core.rewrite_subtree_root(cid, root) { updated.push(u) }
+    }
+    for u in updated { let _ = try core.db.upsert_session(u) }
+    if (try core.db.delete_session(session_id.text())) is .Err(e) { return .Err(db_err(e)) }
+    let _ = core.sessions.remove(session_id)
+    let _ = core.launches.remove(session_id)
+    let _ = core.restarting.remove(session_id)
+    .Ok(updated)
+}
+
+/// Iterative, so a corrupted row cannot hang the daemon.
+priv fn Core.rewrite_subtree_root(mut core: Core, from: proto.Id, root: proto.Id) -> Vec<proto.Session> {
+    let by_parent: Map<proto.Id, Vec<proto.Id>> = Map.new()
+    for s in core.sessions.values_view() {
+        if s.parent_session_id is .Some(p) { by_parent.push_entry(p, s.id) }
+    }
+    let updated: Vec<proto.Session> = []
+    let seen: Set<proto.Id> = Set.new()
+    let _ = seen.insert(from)
+    let stack: Vec<proto.Id> = by_parent.get_cloned(from) ?? []
+    while (try stack.pop()).ok() is .Some(id) {
+        if !seen.insert(id) { continue }
+        let changed = false
+        let _ = core.sessions.modify(id) { s =>
+            if s.root_session_id != root {
+                s.root_session_id = root
+                changed = true
+            }
+        }
+        if changed { if core.sessions.get_cloned(id) is .Some(s) { updated.push(s) } }
+        if by_parent.get_view(id) is .Some(kids) { for i in 0..kids.len() { stack.push(kids[i]) } }
+    }
+    updated
+}
+
+/// From `Exited`, `Failed` or `Orphaned`: a fresh terminal in the same session, re-running the
+/// shell command a daemon restart interrupted, once.
+pub fn Core.restart_session(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .RestartSession { session_id } = move request else { return .Now(.Err(proto.ProtocolError.internal("not a restart request"))) }
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Now(.Err(proto.ProtocolError.not_found("session"))) }
+    if !s.state.is_terminal() { return .Now(.Err(proto.ProtocolError.precondition_failed("session is not in a terminal state"))) }
+    match s.kind {
+        .Shell => {}
+        .Editor => return .Now(.Err(proto.ProtocolError.invalid_request("an editor session restarts by reopening its file; the buffer is not daemon state")))
+        .Agent => return .Now(.Err(not_available("restarting an agent session")))
+        .Task => return .Now(.Err(not_available("restarting a project action")))
+    }
+    let .Some(ws) = core.workspaces.get_cloned(s.workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if core.removing.contains(s.workspace_id) {
+        return .Now(.Err(proto.ProtocolError.conflict("the workspace is being removed; the session cannot restart in it")))
+    }
+    let spec = core.shell_spec(session_id, ws.path.clone(), s.launch_command.clone())
+    let .Some(updated) = core.set_session_state(session_id, .Starting, .None) else {
+        return .Now(.Err(proto.ProtocolError.precondition_failed("session cannot restart from its current state")))
+    }
+    let updated = updated
+    if updated.launch_command.is_some() {
+        let _ = core.sessions.modify(session_id) { x => x.launch_command = .None }
+        updated.launch_command = .None
+        if (try core.db.upsert_session(updated)) is .Err(e) { return .Now(.Err(db_err(e))) }
+    }
+    core.broadcast(proto.DaemonEvent.SessionUpdated(updated))
+    core.launches.insert(session_id, Launch { fresh: .None })
+    let _ = core.restarting.insert(session_id)
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply: .Some(reply), session_id, spec, size, base_commit_of: .None }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+pub fn Core.rename_session(mut core: Core, session_id: proto.Id, title: Option<str>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !core.sessions.modify(session_id, { s => s.title.user = title.clone() }) {
+        return .Err(proto.ProtocolError.not_found("session"))
+    }
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if (try core.db.upsert_session(s)) is .Err(e) { return .Err(db_err(e)) }
+    core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+    .Ok(.Ack)
+}
+
+pub fn Core.set_session_role(mut core: Core, session_id: proto.Id, role: proto.SessionRole) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !core.sessions.modify(session_id, { s => s.role = role.clone() }) {
+        return .Err(proto.ProtocolError.not_found("session"))
+    }
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if (try core.db.upsert_session(s)) is .Err(e) { return .Err(db_err(e)) }
+    core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+    .Ok(.Ack)
+}
+
+/// Every live session's group with its first signal, for a blocking kill.
+pub fn Core.kill_targets(core: Core, only: Option<Vec<proto.Id>>) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for s in core.sessions.values_view() {
+        if !s.state.is_active() { continue }
+        if only is .Some(ids) { if !ids.contains(s.id) { continue } }
+        let .Some(tid) = s.terminal_id else { continue }
+        if core.terminals.get_view(tid) is .Some(t) { out.push((t.process_group, first_kill_signal(s.kind))) }
+    }
+    out
+}

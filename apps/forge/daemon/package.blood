@@ -8,6 +8,7 @@ Package {
         Dep { name: "forge_store", source: .Path { path: "../pkg/store" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "forge_proc", source: .Path { path: "../pkg/proc" }, caps: [.Process, .Env, .Clock] }
         Dep { name: "forge_git", source: .Path { path: "../pkg/git" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "forge_files", source: .Path { path: "../pkg/files" }, caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "toml", source: .Blood }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
