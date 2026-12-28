@@ -14,7 +14,8 @@ pub enum Link { Connecting, Up, Down, Fixture }
 @derive(Copy, Eq, Show)
 pub enum DialogKind {
     None, Palette, NewAgent, NewWorktree, AddProject, Prompt, Unsaved, RemoveProject, RemoveWorktree, IgnoredWorktrees, About
-    PullLink, MergePull, ReviewPull
+    /// A pasted link, opened as the pull request's page or, as `ReviewLink`, its Forge Review setup.
+    PullLink, ReviewLink, MergePull, ReviewPull
     EditProfile, Continue, SpawnChild, SendContext, EditActions
     RunSpec
 }
@@ -343,6 +344,7 @@ pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
             if !info.focused { s.term_let_go(); s.sessions_let_go() }
             s.fit_center()
             s.config_resized()
+            s.looks_resized()
         }
         .Show(rail) => {
             s.leave_settings()

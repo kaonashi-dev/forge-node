@@ -2,9 +2,9 @@ namespace forge
 
 @derive(Copy, Eq, Show)
 pub enum Command {
-    NewShell, NewWorktree, OpenPull
+    NewShell, NewWorktree, OpenPull, ReviewPull
     ShowProjects, ShowFiles, ShowHistory, ShowPulls, ShowGit, ShowProcesses
-    SplitPane, ToggleSidebar, FindInFiles
+    SplitPane, JoinPanes, ToggleSidebar, FindInFiles
     Continue, SpawnChild, SendContext, EditActions
     RunSpec, DraftSpec, ShowSpecRuns
 }
@@ -23,6 +23,8 @@ pub enum Act {
     Symbol(CodePlace)
     /// Shows the pull request a link leads to.
     Pull(str)
+    /// Sets Forge Review up for it.
+    ReviewPull(str)
 }
 
 pub struct Entry {
@@ -147,6 +149,7 @@ priv fn App.command_entries(s: App, launch: bool) -> Vec<Entry> {
     }
     out.push(command(.ShowSpecRuns, .Review, "Spec Runs", ""))
     out.push(command(.OpenPull, .PullRequest, "Open Pull Request…", ""))
+    out.push(command(.ReviewPull, .PullRequest, "Review Pull Request…", ""))
     out.push(command(.ShowProjects, .Projects, "Projects", keys.label(.ShowProjects)))
     out.push(command(.ShowFiles, .Files, "Files", keys.label(.ShowFiles)))
     if placed { out.push(command(.FindInFiles, .Search, "Find in Files", keys.label(.FindInFiles))) }
@@ -156,6 +159,7 @@ priv fn App.command_entries(s: App, launch: bool) -> Vec<Entry> {
     out.push(command(.ShowProcesses, .Activity, "Processes", keys.label(.ShowProcesses)))
     if !s.session.is_none() {
         out.push(command(.SplitPane, .Split, "Split Pane", keys.label(.SplitPane)))
+        if !s.split.origin.is_none() { out.push(command(.JoinPanes, .Split, "Join Panes", "")) }
         out.push(command(.Continue, .Handoff, "Continue in a New Session…", ""))
         out.push(command(.SpawnChild, .SpawnChild, "Spawn Child Session…", ""))
         out.push(command(.SendContext, .Handoff, "Send Context to a Session…", ""))
@@ -212,6 +216,7 @@ priv fn act_key(act: Act) -> str {
         .File(path) => "f$path"
         .Symbol(p) => "y${p.path}:${p.line}"
         .Pull(link) => "p$link"
+        .ReviewPull(link) => "v$link"
     }
 }
 
@@ -232,7 +237,10 @@ pub fn App.rebuild_palette(mut s: App) {
         .Symbols => s.symbol_entries()
     }
     if (s.palette_scope() == .Everything || s.palette_scope() == .Commands) && parse_pull_link(text) is .Ok(pull) {
-        let first: Vec<Entry> = [Entry { act: .Pull(text.clone()), mark: .PullRequest, label: "Open Pull Request ${pull.name()}" }]
+        let first: Vec<Entry> = [
+            Entry { act: .Pull(text.clone()), mark: .PullRequest, label: "Open Pull Request ${pull.name()}" }
+            Entry { act: .ReviewPull(text.clone()), mark: .PullRequest, label: "Review Pull Request ${pull.name()}" }
+        ]
         first.append_move(move rows)
         rows = move first
     }
@@ -285,11 +293,8 @@ pub fn App.choose(mut s: App, mut c: ui.Cmds<Msg>) {
         .Checkout(id) => s.open_workspace(id)
         .File(path) => s.files_update(.Open(path), mut c)
         .Symbol(place) => { s.remember_jump(); s.go_to(workspace, place.path, place.line, 0, mut c) }
-        .Pull(link) => {
-            update(mut s, .Dialog(.PullLink), mut c)
-            s.ask.text = link.clone()
-            s.submit_link(link, mut c)
-        }
+        .Pull(link) => s.open_pull_link(.PullLink, link, mut c)
+        .ReviewPull(link) => s.open_pull_link(.ReviewLink, link, mut c)
         .Agent(agent) => s.start_agent(workspace, move agent)
         .Action(action) => s.send(.RunAction { workspace, action })
         .Theme(base) => s.choose_theme(base)
@@ -298,6 +303,8 @@ pub fn App.choose(mut s: App, mut c: ui.Cmds<Msg>) {
             .NewShell => .NewShell(workspace)
             .NewWorktree => .Dialog(.NewWorktree)
             .OpenPull => .Dialog(.PullLink)
+            .ReviewPull => .Dialog(.ReviewLink)
+            .JoinPanes => .JoinPanes
             .ShowProjects => .Show(.Projects)
             .ShowFiles => .Show(.Files)
             .ShowHistory => .Show(.History)

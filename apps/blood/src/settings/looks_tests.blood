@@ -104,3 +104,17 @@ test "a sideways swipe over the terminal moves the sidebar once, and a scroll ne
     s.settings_update(.Swipes(.Option), mut c)
     assert s.centre_wheel(swiped(20.0, 0.0, 9000, false)) is .None && s.centre_wheel(swiped(20.0, 0.0, 9000, true)) is .Some(_)
 }
+
+test "theme JSON typed or pasted into the field is imported and applied, or says why not" {
+    let s = App.new()
+    look(mut s, .Customize)
+    assert s.settings.looks.source.width > 0.0
+    look(mut s, .Source(.Typed("{ not json")))
+    look(mut s, .ImportSource)
+    assert s.settings.looks.failed && s.store.app_value(THEME_KEY) == "" && s.settings.looks.source.text == "{ not json"
+    s.settings.looks.source.set("")
+    let c = ui.Cmds.new<Msg>()
+    s.paste(.ThemeSource, CustomTheme.of("Pasted", palette_named("gruvbox").get()?, 30).pretty(), mut c)
+    look(mut s, .ImportSource)
+    assert !s.settings.looks.failed && s.editable_theme().name == "Pasted" && s.settings.looks.source.text.is_empty()
+}
