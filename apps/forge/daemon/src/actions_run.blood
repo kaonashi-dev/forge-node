@@ -1,0 +1,801 @@
+/// Project actions on the reactor: `RunAction`, `SetProjectActions`, the restart and stop of a
+/// `Task`, readiness, dependencies and the idle sweep. The single-instance check and a session's
+/// creation are one reactor step; resolving the directory and probing ports run on a worker
+/// before it (`Job.PrepareTask`). Deadlines are re-checked at the end of every reactor turn
+/// (`Core.settle_actions`) and woken by one `ActionWake` timer, so nothing blocks a thread waiting.
+namespace daemon
+
+pub enum TaskIntent {
+    Run { reply: Reply }
+    /// `reply` is `.None` for a restart that stopped a running task and is relaunching it.
+    Restart { reply: Option<Reply> }
+    /// A queued task whose dependencies let it go.
+    Queued
+    Dep { waiter: proto.Id, index: u64 }
+}
+
+pub struct TaskPlan {
+    pub intent: TaskIntent
+    pub session_id: proto.Id
+    pub workspace_id: proto.Id
+    pub action: proto.ProjectAction
+    pub root: str
+    pub attempts: u32 = 1
+}
+
+pub struct ReadySpec {
+    pub ready: proto.ActionReady
+    pub port: Option<u16>
+}
+
+pub struct PortProbe {
+    pub terminal_id: proto.Id
+    pub port: u16
+    pub deadline: u64
+    pub next_at: u64
+    pub in_flight: bool = false
+}
+
+pub struct DepSlot {
+    pub action_id: proto.Id
+    pub label: str
+    pub serves: bool
+    /// `.None` while the dependency's launch is still being prepared.
+    pub session: Option<proto.Id> = .None
+    pub failed: Option<str> = .None
+}
+
+pub struct Waiter {
+    pub workspace_id: proto.Id
+    pub action_id: proto.Id
+    pub deps: Vec<DepSlot>
+    pub deadline: u64
+    pub announced: Option<Vec<proto.Id>> = .None
+}
+
+pub enum Verdict {
+    Ready
+    Waiting(Vec<proto.Id>)
+    Failed(str)
+}
+
+pub fn Core.actions_of_workspace(mut core: Core, workspace_id: proto.Id) -> Vec<proto.ProjectAction> needs { std.sys.Fs } {
+    let .Some(ws) = core.workspaces.get_view(workspace_id) else { return [] }
+    let project_id = ws.project_id
+    (try core.db.actions_of(project_id)).ok() ?? []
+}
+
+pub fn Core.find_action(mut core: Core, workspace_id: proto.Id, action_id: proto.Id) -> Result<(proto.ProjectAction, str), proto.ProtocolError> needs { std.sys.Fs } {
+    let .Some(ws) = core.workspaces.get_view(workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    let root = ws.path.clone()
+    for a in move core.actions_of_workspace(workspace_id) {
+        if a.id == action_id { return .Ok((a, root)) }
+    }
+    .Err(proto.ProtocolError.not_found("action"))
+}
+
+pub fn Core.live_action_session(core: Core, workspace_id: proto.Id, action_id: proto.Id) -> Option<proto.Id> {
+    for s in core.sessions.values_view() {
+        if s.workspace_id == workspace_id && s.state.is_active() {
+            if s.action is .Some(run) { if run.action_id == action_id { return .Some(s.id) } }
+        }
+    }
+    .None
+}
+
+/// Ports live action sessions hold, so two servers are not handed one before either binds it.
+pub fn Core.reserved_ports(core: Core) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for s in core.sessions.values_view() {
+        if !s.state.is_active() { continue }
+        if s.action is .Some(run) { if run.port is .Some(p) { out.push(p) } }
+    }
+    out
+}
+
+priv fn task_session(session_id: proto.Id, workspace_id: proto.Id, action: proto.ProjectAction, move run: proto.ActionRun) -> proto.Session needs { std.sys.Clock } {
+    let now = proto.Timestamp.now()
+    proto.Session {
+        id: session_id
+        workspace_id
+        kind: .Task
+        role: .Generic
+        parent_session_id: .None
+        root_session_id: session_id
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: proto.SessionTitle {}
+        state: .Starting
+        created_at: now.clone()
+        launch_command: .Some(action.command.clone())
+        last_activity_at: now
+        ended_at: .None
+        base_commit: .None
+        action: .Some(run)
+    }
+}
+
+priv fn waiting_run(action: proto.ProjectAction) -> proto.ActionRun {
+    proto.ActionRun { action_id: action.id, label: action.label.clone(), port: .None, readiness: .Waiting { on: action.depends_on.clone() } }
+}
+
+priv fn shutting_down() -> proto.ProtocolError { proto.ProtocolError.internal("the daemon is shutting down") }
+
+pub fn Core.task_fail(mut core: Core, session_id: proto.Id, reason: str) needs { std.sys.Host, std.os.Libc } {
+    if core.set_session_state(session_id, .Failed { reason: reason.clone() }, .None) is .Some(s) {
+        core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+    }
+}
+
+/// A restart that was acked but failed before it relaunched. `Exited` cannot become `Failed`, so
+/// it passes through `Starting`; any other state means something else already answered.
+pub fn Core.fail_restart(mut core: Core, session_id: proto.Id, reason: str) needs { std.sys.Host, std.os.Libc } {
+    let exited = match core.sessions.get_view(session_id) { .Some(s) => s.state is .Exited { .. }, .None => false }
+    if !exited { return }
+    let _ = core.set_session_state(session_id, .Starting, .None)
+    core.task_fail(session_id, reason)
+}
+
+pub fn Core.run_action(mut core: Core, reply: Reply, kind: proto.ClientKind, workspace_id: proto.Id, action_id: proto.Id) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: proto.Request.RunAction { workspace_id, action_id } })
+        return .Later
+    }
+    let (action, root) = match core.find_action(workspace_id, action_id) { .Ok(found) => found, .Err(e) => return .Now(.Err(e)) }
+    if action.single_instance {
+        if core.live_action_session(workspace_id, action_id) is .Some(session_id) { return .Now(.Ok(.ActionAlreadyRunning { session_id })) }
+    }
+    if !action.depends_on.is_empty() { return .Now(core.queue_action(workspace_id, action)) }
+    let plan = TaskPlan { intent: .Run { reply }, session_id: new_id(), workspace_id, action, root }
+    match core.submit_plan(move plan, .None) {
+        .Ok(_) => .Later
+        .Err(e) => .Now(.Err(e))
+    }
+}
+
+pub fn Core.submit_plan(mut core: Core, move plan: TaskPlan, prior: Option<u16>) -> Result<(), proto.ProtocolError> needs { pty.PtySys, std.os.Libc } {
+    let token = core.next_task_plan
+    core.next_task_plan += 1
+    let job = Job.PrepareTask { token, action: plan.action.clone(), root: plan.root.clone(), reserved: core.reserved_ports(), prior }
+    if !core.jobs.submit(job) { return .Err(shutting_down()) }
+    core.task_plans.insert(token, plan)
+    .Ok(())
+}
+
+pub fn Core.on_task_prepared(mut core: Core, token: u64, move launch: Result<TaskLaunch, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(plan) = core.task_plans.remove(token) else { return }
+    match move launch {
+        .Err(e) => core.plan_failed(move plan, move e)
+        .Ok(l) => {
+            let claimed = match l.run.port {
+                .Some(p) => !(l.run.readiness is .PortInUse { .. }) && core.reserved_ports().contains(p)
+                .None => false
+            }
+            if !claimed {
+                core.commit_task(move plan, move l)
+                return
+            }
+            if plan.attempts >= PORT_CLAIM_ATTEMPTS {
+                core.plan_failed(move plan, proto.ProtocolError.conflict("another action kept taking the chosen port; try again"))
+                return
+            }
+            let again = plan
+            again.attempts += 1
+            if core.submit_plan(move again, .None) is .Err(e) { core.log.warn("a task launch was dropped: ${e.message}") }
+        }
+    }
+}
+
+pub fn Core.plan_failed(mut core: Core, move plan: TaskPlan, move e: proto.ProtocolError) needs { std.sys.Host, std.os.Libc } {
+    let TaskPlan { intent, session_id, action, .. } = move plan
+    match intent {
+        .Run { reply } => core.respond(reply, .Err(e), true)
+        .Restart { reply: .Some(r) } => core.respond(r, .Err(e), true)
+        .Restart { reply: .None } => core.fail_restart(session_id, "restart failed: ${e.message}")
+        .Queued => core.task_fail(session_id, e.message.clone())
+        .Dep { waiter, index } => {
+            let reason = "dependency ${action.label} did not run: ${e.message}"
+            let _ = core.task_waiters.modify(waiter) { w =>
+                if index < w.deps.len() { w.deps[index].failed = .Some(reason.clone()) }
+            }
+        }
+    }
+}
+
+/// The critical step: the authoritative single-instance check, the port re-check above, and the
+/// session's row and spawn, with nothing in between that could let a second run in.
+priv fn Core.commit_task(mut core: Core, move plan: TaskPlan, move launch: TaskLaunch) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let workspace_id = plan.workspace_id
+    let session_id = plan.session_id
+    if core.removing.contains(workspace_id) {
+        core.plan_failed(move plan, proto.ProtocolError.conflict("the workspace is being removed; no action can start in it"))
+        return
+    }
+    let action = plan.action.clone()
+    let root = plan.root.clone()
+    let live: Option<proto.Id> = if action.single_instance { core.live_action_session(workspace_id, action.id) } else { .None }
+    match plan.intent {
+        .Run { reply } => {
+            if live is .Some(running) {
+                core.respond(reply, .Ok(.ActionAlreadyRunning { session_id: running }), true)
+                return
+            }
+            let session = task_session(session_id, workspace_id, action, launch.run.clone())
+            if (try core.db.upsert_session(session)) is .Err(e) {
+                core.respond(reply, .Err(db_err(e)), true)
+                return
+            }
+            core.sessions.insert(session_id, session.clone())
+            core.broadcast(proto.DaemonEvent.SessionCreated(session))
+            core.spawn_task(session_id, root, action, move launch, .Some(reply))
+        }
+        .Restart { reply } => {
+            if live.is_some() {
+                core.plan_failed(move plan, proto.ProtocolError.conflict("this action is already running in this workspace"))
+                return
+            }
+            if core.set_session_state(session_id, .Starting, .None).is_none() {
+                core.plan_failed(move plan, proto.ProtocolError.precondition_failed("session cannot restart from its current state"))
+                return
+            }
+            let run = launch.run.clone()
+            let _ = core.sessions.modify(session_id) { s =>
+                s.action = .Some(run.clone())
+                s.launch_command = .Some(action.command.clone())
+            }
+            let .Some(updated) = core.sessions.get_cloned(session_id) else { return }
+            let _ = try core.db.upsert_session(updated)
+            core.broadcast(proto.DaemonEvent.SessionUpdated(updated))
+            if reply.is_some() { let _ = core.restarting.insert(session_id) }
+            core.spawn_task(session_id, root, action, move launch, reply)
+        }
+        .Queued => {
+            let waiting = match core.sessions.get_view(session_id) { .Some(s) => s.state is .Starting && s.terminal_id.is_none(), .None => false }
+            if !waiting { return }
+            let run = launch.run.clone()
+            let _ = core.sessions.modify(session_id) { s =>
+                s.action = .Some(run.clone())
+                s.launch_command = .Some(action.command.clone())
+            }
+            if core.sessions.get_cloned(session_id) is .Some(s) { let _ = try core.db.upsert_session(s) }
+            core.spawn_task(session_id, root, action, move launch, .None)
+        }
+        .Dep { waiter, index } => {
+            let chosen: proto.Id = match live {
+                .Some(running) => running
+                .None => {
+                    let session = task_session(session_id, workspace_id, action, launch.run.clone())
+                    if (try core.db.upsert_session(session)) is .Err(e) {
+                        core.plan_failed(move plan, db_err(e))
+                        return
+                    }
+                    core.sessions.insert(session_id, session.clone())
+                    core.broadcast(proto.DaemonEvent.SessionCreated(session))
+                    core.spawn_task(session_id, root, action, move launch, .None)
+                    session_id
+                }
+            }
+            let _ = core.task_waiters.modify(waiter) { w =>
+                if index < w.deps.len() { w.deps[index].session = .Some(chosen) }
+            }
+        }
+    }
+}
+
+/// `FORGE_WORKSPACE` names the checkout's root even when the action runs below it.
+priv fn Core.spawn_task(mut core: Core, session_id: proto.Id, root: str, action: proto.ProjectAction, move launch: TaskLaunch, reply: Option<Reply>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let spec = core.shell_spec(session_id, root, .Some(launch.command.clone()))
+    spec.cwd = launch.cwd.clone()
+    for pair in launch.env { upsert_var(mut spec.env, pair.0, pair.1) }
+    if launch.run.readiness is .Probing {
+        core.task_ready.insert(session_id, ReadySpec { ready: action.ready.clone(), port: launch.run.port })
+    }
+    core.launches.insert(session_id, Launch { fresh: .None })
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply, session_id, spec, size, base_commit_of: .None }) {
+        let _ = core.launches.remove(session_id)
+        let _ = core.task_ready.remove(session_id)
+        let _ = core.restarting.remove(session_id)
+        core.task_fail(session_id, "the daemon is shutting down")
+        if reply is .Some(r) { core.respond(r, .Err(shutting_down()), true) }
+    }
+}
+
+/// Starts each dependency (or reuses its live run), then parks the dependent as `Starting` with
+/// no process until they let it go.
+pub fn Core.queue_action(mut core: Core, workspace_id: proto.Id, action: proto.ProjectAction) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.removing.contains(workspace_id) {
+        return .Err(proto.ProtocolError.conflict("the workspace is being removed; no action can start in it"))
+    }
+    if action.single_instance {
+        if core.live_action_session(workspace_id, action.id) is .Some(session_id) { return .Ok(.ActionAlreadyRunning { session_id }) }
+    }
+    let session_id = new_id()
+    let session = task_session(session_id, workspace_id, action, waiting_run(action))
+    if (try core.db.upsert_session(session)) is .Err(e) { return .Err(db_err(e)) }
+    core.sessions.insert(session_id, session.clone())
+    core.broadcast(proto.DaemonEvent.SessionCreated(session))
+    core.start_waiting(session_id, workspace_id, action)
+    .Ok(.ActionQueued { session_id })
+}
+
+priv fn Core.start_waiting(mut core: Core, session_id: proto.Id, workspace_id: proto.Id, action: proto.ProjectAction) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let all = core.actions_of_workspace(workspace_id)
+    let root = match core.workspaces.get_view(workspace_id) { .Some(w) => w.path.clone(), .None => "" }
+    let budget = std.num.min(dependency_budget_ns(all, action, 0) + DEPENDENCY_SLACK_NS, MAX_DEPENDENCY_WAIT_NS)
+    let deps: Vec<DepSlot> = []
+    let plans: Vec<TaskPlan> = []
+    for dep_id in action.depends_on {
+        let found: Option<proto.ProjectAction> = .None
+        for a in all { if a.id == dep_id { found = .Some(a.clone()) } }
+        let .Some(dep) = found else {
+            deps.push(DepSlot { action_id: dep_id, label: "?", serves: false, failed: .Some("a dependency of ${action.label} was removed") })
+            continue
+        }
+        let slot = DepSlot { action_id: dep.id, label: dep.label.clone(), serves: action_serves(dep) }
+        let live: Option<proto.Id> = if dep.single_instance { core.live_action_session(workspace_id, dep.id) } else { .None }
+        if live is .Some(running) {
+            slot.session = .Some(running)
+        } else if !dep.depends_on.is_empty() {
+            match core.queue_action(workspace_id, dep) {
+                .Ok(.ActionQueued { session_id: s }) | .Ok(.ActionAlreadyRunning { session_id: s }) => slot.session = .Some(s)
+                .Ok(_) => slot.failed = .Some("dependency ${dep.label} did not run")
+                .Err(e) => slot.failed = .Some("dependency ${dep.label} did not run: ${e.message}")
+            }
+        } else {
+            plans.push(TaskPlan { intent: .Dep { waiter: session_id, index: deps.len() }, session_id: new_id(), workspace_id, action: dep.clone(), root: root.clone() })
+        }
+        deps.push(slot)
+    }
+    core.task_waiters.insert(session_id, Waiter { workspace_id, action_id: action.id, deps, deadline: std.sys.Clock.now() + budget })
+    for p in move plans {
+        let index = match p.intent { .Dep { index, .. } => index, _ => 0 }
+        let label = p.action.label.clone()
+        if core.submit_plan(move p, .None) is .Err(e) {
+            let _ = core.task_waiters.modify(session_id) { w => w.deps[index].failed = .Some("dependency $label did not run: ${e.message}") }
+        }
+    }
+}
+
+/// Whether every dependency lets the dependent start: a server that is ready (or unprobed, or on
+/// a taken port it was warned about), or a step such as a migration that exited 0.
+pub fn Core.verdict(core: Core, deps: [DepSlot]) -> Verdict {
+    let waiting: Vec<proto.Id> = []
+    for d in deps {
+        if d.failed is .Some(why) { return .Failed(why.clone()) }
+        let .Some(sid) = d.session else {
+            waiting.push(d.action_id)
+            continue
+        }
+        let .Some(s) = core.sessions.get_view(sid) else { return .Failed("dependency ${d.label} was closed") }
+        let readiness: Option<proto.ActionReadiness> = match s.action { .Some(run) => .Some(run.readiness.clone()), .None => .None }
+        let serving = match readiness { .Some(r) => r.satisfies_dependents() || r is .PortInUse { .. }, .None => true }
+        let timed_out = readiness == .Some(.TimedOut)
+        match s.state {
+            .Exited { code: .Some(0), .. } => {}
+            .Running => {
+                if d.serves && serving { continue }
+                if timed_out { return .Failed("dependency ${d.label} never became ready") }
+                waiting.push(d.action_id)
+            }
+            .Starting => waiting.push(d.action_id)
+            .Exited { code: .Some(c), .. } => return .Failed("dependency ${d.label} exited with $c")
+            .Exited { .. } => return .Failed("dependency ${d.label} was stopped")
+            _ => return .Failed("dependency ${d.label} did not run")
+        }
+    }
+    if waiting.is_empty() { .Ready } else { .Waiting(waiting) }
+}
+
+/// Restarts a task whether or not it still runs: a live one is stopped and relaunched once it has
+/// exited, so the request acks without waiting out the kill grace. Every other kind is a
+/// `restart_session`.
+pub fn Core.restart_any(mut core: Core, reply: Reply, kind: proto.ClientKind, session_id: proto.Id) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Now(.Err(proto.ProtocolError.not_found("session"))) }
+    if !(s.kind is .Task) { return core.restart_session(reply, kind, proto.Request.RestartSession { session_id }) }
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: proto.Request.RestartSession { session_id } })
+        return .Later
+    }
+    if core.removing.contains(s.workspace_id) {
+        return .Now(.Err(proto.ProtocolError.conflict("the workspace is being removed; the task cannot restart in it")))
+    }
+    if s.state.is_terminal() { return core.restart_task(session_id, .Some(reply)) }
+    let _ = core.close_on_exit.remove(session_id)
+    if s.state is .Starting && s.terminal_id.is_none() && !core.launches.contains(session_id) {
+        let _ = core.task_waiters.remove(session_id)
+        core.task_fail(session_id, "stopped before it started")
+    } else if core.kill_session(session_id) is .Err(e) {
+        return .Now(.Err(e))
+    }
+    core.restart_pending.insert(session_id, std.sys.Clock.now() + core.config.kill_grace_ms * 1_000_000 + RESTART_SLACK_NS)
+    .Now(.Ok(.Ack))
+}
+
+/// A finished task, with its action's *current* definition: an edit made while it ran applies
+/// now. An untagged one re-adopts the one action with its command, else re-runs that command.
+pub fn Core.restart_task(mut core: Core, session_id: proto.Id, reply: Option<Reply>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Now(.Err(proto.ProtocolError.not_found("session"))) }
+    if !s.state.is_terminal() { return .Now(.Err(proto.ProtocolError.precondition_failed("session is not in a terminal state"))) }
+    let .Some(ws) = core.workspaces.get_cloned(s.workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let current: Option<proto.ProjectAction> = match s.action {
+        .Some(run) => match core.find_action(s.workspace_id, run.action_id) { .Ok(found) => .Some(found.0), .Err(_) => .None }
+        .None => match s.launch_command { .Some(c) => adopt_action(core.actions_of_workspace(s.workspace_id), c), .None => .None }
+    }
+    if move current is .Some(action) {
+        if !action.depends_on.is_empty() {
+            if action.single_instance && core.live_action_session(s.workspace_id, action.id).is_some() {
+                return .Now(.Err(proto.ProtocolError.conflict("this action is already running in this workspace")))
+            }
+            let .Some(_) = core.set_session_state(session_id, .Starting, .None) else {
+                return .Now(.Err(proto.ProtocolError.precondition_failed("session cannot restart from its current state")))
+            }
+            let run = waiting_run(action)
+            let _ = core.sessions.modify(session_id) { x => x.action = .Some(run.clone()) }
+            if core.sessions.get_cloned(session_id) is .Some(u) { core.broadcast(proto.DaemonEvent.SessionUpdated(u)) }
+            core.start_waiting(session_id, s.workspace_id, action)
+            return .Now(.Ok(.Ack))
+        }
+        let prior: Option<u16> = match s.action { .Some(run) => run.port, .None => .None }
+        let plan = TaskPlan { intent: .Restart { reply }, session_id, workspace_id: s.workspace_id, action, root: ws.path.clone() }
+        return match core.submit_plan(move plan, prior) {
+            .Ok(_) => if reply.is_some() { .Later } else { .Now(.Ok(.Ack)) }
+            .Err(e) => .Now(.Err(e))
+        }
+    }
+    let command = s.launch_command.clone() ?? ""
+    if command.contains(proto.PORT_PLACEHOLDER) {
+        return .Now(.Err(proto.ProtocolError.precondition_failed("its action is gone and the command needs a port; run it from the actions instead")))
+    }
+    let spec = core.shell_spec(session_id, ws.path.clone(), .Some(command))
+    let .Some(updated) = core.set_session_state(session_id, .Starting, .None) else {
+        return .Now(.Err(proto.ProtocolError.precondition_failed("session cannot restart from its current state")))
+    }
+    core.broadcast(proto.DaemonEvent.SessionUpdated(updated))
+    core.launches.insert(session_id, Launch { fresh: .None })
+    if reply.is_some() { let _ = core.restarting.insert(session_id) }
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply, session_id, spec, size, base_commit_of: .None }) {
+        let _ = core.launches.remove(session_id)
+        return .Now(.Err(shutting_down()))
+    }
+    if reply.is_some() { .Later } else { .Now(.Ok(.Ack)) }
+}
+
+/// `KillSession` from a client. A stopped task is closed once it has exited: kept, it would be an
+/// exited row, and opening one runs it again. A queued one has no process and fails at once.
+pub fn Core.stop_session(mut core: Core, session_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, Posix } {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    let task = s.kind is .Task
+    let active = s.state.is_active()
+    let unspawned = s.state is .Starting && s.terminal_id.is_none()
+    if task && active {
+        let _ = core.close_on_exit.insert(session_id)
+        let _ = core.restart_pending.remove(session_id)
+    }
+    if task && unspawned {
+        let _ = core.task_waiters.remove(session_id)
+        core.task_fail(session_id, "stopped before it started")
+    }
+    let killed = core.kill_session(session_id)
+    if killed.is_err() { let _ = core.close_on_exit.remove(session_id) }
+    killed
+}
+
+pub fn Core.set_project_actions(mut core: Core, project_id: proto.Id, move actions: Vec<proto.ProjectAction>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let valid = match validate_set(project_id, move actions) { .Ok(v) => v, .Err(why) => return .Err(proto.ProtocolError.invalid_request(why)) }
+    if !core.projects.contains(project_id) { return .Err(proto.ProtocolError.not_found("project")) }
+    if (try core.db.replace_actions(project_id, valid)) is .Err(e) {
+        return .Err(proto.ProtocolError.conflict("cannot save actions: ${e.text()}"))
+    }
+    let kept: Set<proto.Id> = Set.new()
+    for a in valid { let _ = kept.insert(a.id) }
+    let gone: Vec<proto.Id> = []
+    for s in core.sessions.values_view() {
+        let in_project = match core.workspaces.get_view(s.workspace_id) { .Some(w) => w.project_id == project_id, .None => false }
+        if !in_project { continue }
+        if s.action is .Some(run) { if !kept.contains(run.action_id) { gone.push(s.id) } }
+    }
+    let untagged: Vec<proto.Session> = []
+    for id in gone {
+        let queued = match core.sessions.get_view(id) { .Some(s) => s.state is .Starting && s.terminal_id.is_none() && !core.launches.contains(id), .None => false }
+        if queued {
+            let _ = core.task_waiters.remove(id)
+            let _ = core.set_session_state(id, .Failed { reason: "its action was removed" }, .None)
+        }
+        let _ = core.sessions.modify(id) { s =>
+            let port: Option<u16> = match s.action { .Some(run) => run.port, .None => .None }
+            if s.launch_command is .Some(c) { s.launch_command = .Some(proto.resolve_command(c, port)) }
+            s.action = .None
+        }
+        if core.sessions.get_cloned(id) is .Some(s) {
+            let _ = try core.db.upsert_session(s)
+            untagged.push(s)
+        }
+    }
+    let saved = (try core.db.actions_of(project_id)).ok() ?? valid
+    core.broadcast(proto.DaemonEvent.ProjectActionsChanged { project_id, actions: saved })
+    for s in move untagged { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+    .Ok(.Ack)
+}
+
+pub fn Core.suggest_actions(mut core: Core, reply: Reply, workspace_id: proto.Id) -> Answer needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let root = w.path.clone()
+    let saved = core.actions_of_workspace(workspace_id)
+    if !core.jobs.submit(Job.SuggestActions { reply, workspace_id, root, saved }) { return .Now(.Err(shutting_down())) }
+    .Later
+}
+
+/// A spawned task with a probe gets its output watch (before any of its output is applied: the
+/// reader's batches reach the reactor in a later turn) or its port probe.
+pub fn Core.arm_readiness(mut core: Core, session_id: proto.Id) needs { std.sys.Clock } {
+    let .Some(spec) = core.task_ready.remove(session_id) else { return }
+    let .Some(s) = core.sessions.get_view(session_id) else { return }
+    let .Some(terminal_id) = s.terminal_id else { return }
+    let probing = match s.action { .Some(run) => run.readiness is .Probing, .None => false }
+    if !probing || !s.state.is_active() { return }
+    let now = std.sys.Clock.now()
+    match spec.ready {
+        .Output { pattern, timeout_secs } => core.output_watches.insert(terminal_id, OutputWatch.new(session_id, pattern, now + timeout_secs * 1_000_000_000, spec.port))
+        .Port(timeout_secs) => {
+            if spec.port is .Some(port) {
+                core.port_probes.insert(session_id, PortProbe { terminal_id, port, deadline: now + timeout_secs * 1_000_000_000, next_at: now })
+            }
+        }
+        .None => {}
+    }
+}
+
+/// After the pump: a ready watch scans the batch and is dropped the moment it settles.
+pub fn Core.scan_ready_output(mut core: Core, terminal_id: proto.Id, bytes: [u8]) needs { std.sys.Host, std.os.Libc } {
+    if core.output_watches.is_empty() { return }
+    let .Some(w) = core.output_watches.remove(terminal_id) else { return }
+    let watch = w
+    match watch.scan(bytes, std.sys.Clock.now()) {
+        .Pending => core.output_watches.insert(terminal_id, watch)
+        .Ready(url) => core.set_readiness(watch.session_id, terminal_id, .Ready { url })
+        .TimedOut => core.set_readiness(watch.session_id, terminal_id, .TimedOut)
+    }
+}
+
+priv fn Core.is_probing(core: Core, session_id: proto.Id, terminal_id: proto.Id) -> bool {
+    let .Some(s) = core.sessions.get_view(session_id) else { return false }
+    let probing = match s.action { .Some(run) => run.readiness is .Probing, .None => false }
+    s.terminal_id == .Some(terminal_id) && s.state.is_active() && probing
+}
+
+/// Settles a probing run; one that restarted, was untagged or already settled is left alone.
+pub fn Core.set_readiness(mut core: Core, session_id: proto.Id, terminal_id: proto.Id, readiness: proto.ActionReadiness) needs { std.sys.Net, std.sys.Poll } {
+    if !core.is_probing(session_id, terminal_id) { return }
+    let _ = core.sessions.modify(session_id) { s =>
+        if s.action is .Some(run) {
+            let next = run.clone()
+            next.readiness = readiness.clone()
+            s.action = .Some(next)
+        }
+    }
+    if core.sessions.get_cloned(session_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+}
+
+pub fn Core.on_port_probed(mut core: Core, session_id: proto.Id, terminal_id: proto.Id, port: u16, answered: bool) needs { std.sys.Host, std.os.Libc } {
+    let .Some(p) = core.port_probes.remove(session_id) else { return }
+    let probe = p
+    if probe.terminal_id != terminal_id || !core.is_probing(session_id, terminal_id) { return }
+    let now = std.sys.Clock.now()
+    if answered {
+        core.set_readiness(session_id, terminal_id, .Ready { url: .Some("http://localhost:$port") })
+        return
+    }
+    if now >= probe.deadline {
+        core.set_readiness(session_id, terminal_id, .TimedOut)
+        return
+    }
+    probe.in_flight = false
+    probe.next_at = now + PORT_RETRY_NS
+    core.port_probes.insert(session_id, probe)
+}
+
+/// The end of every reactor turn: readiness deadlines, port probes, stopped and restarting tasks,
+/// dependency waiters and the idle sweep, then one timer for the earliest deadline left.
+pub fn Core.settle_actions(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let now = std.sys.Clock.now()
+    let idle_due = now >= core.idle_next
+    if idle_due {
+        core.idle_next = now + IDLE_SWEEP_NS
+        core.sweep_idle()
+    }
+    if core.output_watches.is_empty() && core.port_probes.is_empty() && core.close_on_exit.is_empty() && core.restart_pending.is_empty() && core.task_waiters.is_empty() {
+        core.schedule_action_wake(now)
+        return
+    }
+    core.settle_watches(now)
+    core.settle_probes(now)
+    core.settle_stops()
+    core.settle_restarts(now)
+    core.settle_waiters(now)
+    core.schedule_action_wake(now)
+}
+
+priv fn Core.settle_watches(mut core: Core, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let ended: Vec<(proto.Id, proto.Id, bool)> = []
+    core.output_watches.for_each { terminal_id, w =>
+        let live = core.is_probing(w.session_id, terminal_id)
+        if !live || now >= w.deadline { ended.push((terminal_id, w.session_id, live)) }
+    }
+    for e in ended {
+        let _ = core.output_watches.remove(e.0)
+        if e.2 { core.set_readiness(e.1, e.0, .TimedOut) }
+    }
+}
+
+priv fn Core.settle_probes(mut core: Core, now: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let ids: Vec<proto.Id> = []
+    for k in core.port_probes.keys_view() { ids.push(k) }
+    for id in ids {
+        let .Some(p) = core.port_probes.get_cloned(id) else { continue }
+        if !core.is_probing(id, p.terminal_id) {
+            let _ = core.port_probes.remove(id)
+            continue
+        }
+        if p.in_flight || now < p.next_at { continue }
+        if now >= p.deadline {
+            let _ = core.port_probes.remove(id)
+            core.set_readiness(id, p.terminal_id, .TimedOut)
+            continue
+        }
+        if core.jobs.submit(Job.ProbePort { session_id: id, terminal_id: p.terminal_id, port: p.port }) {
+            let _ = core.port_probes.modify(id) { x => x.in_flight = true }
+        }
+    }
+}
+
+priv fn Core.settle_stops(mut core: Core) needs { std.sys.Host, std.os.Libc } {
+    let due: Vec<proto.Id> = []
+    for id in core.close_on_exit.items_view() {
+        match core.sessions.get_view(id) {
+            .Some(s) => if s.state.is_terminal() { due.push(id) }
+            .None => due.push(id)
+        }
+    }
+    for id in due {
+        let _ = core.close_on_exit.remove(id)
+        if core.sessions.contains(id) {
+            if core.close_session(id) is .Err(e) { core.log.warn("could not close a stopped task: ${e.message}") }
+        }
+    }
+}
+
+priv fn Core.settle_restarts(mut core: Core, now: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let ids: Vec<proto.Id> = []
+    for k in core.restart_pending.keys_view() { ids.push(k) }
+    for id in ids {
+        let deadline = core.restart_pending.lookup(id) ?? 0
+        let state: Option<bool> = match core.sessions.get_view(id) { .Some(s) => .Some(s.state.is_terminal()), .None => .None }
+        match state {
+            .None => { let _ = core.restart_pending.remove(id) }
+            .Some(true) => {
+                let _ = core.restart_pending.remove(id)
+                match core.restart_task(id, .None) {
+                    .Now(.Err(e)) => core.fail_restart(id, "restart failed: ${e.message}")
+                    _ => {}
+                }
+            }
+            .Some(false) => if now >= deadline {
+                let _ = core.restart_pending.remove(id)
+                core.log.warn("a task did not exit in time to restart")
+            }
+        }
+    }
+}
+
+priv fn Core.settle_waiters(mut core: Core, now: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let ids: Vec<proto.Id> = []
+    for k in core.task_waiters.keys_view() { ids.push(k) }
+    for id in ids {
+        let still = match core.sessions.get_view(id) {
+            .Some(s) => s.state is .Starting && (match s.action { .Some(run) => run.readiness is .Waiting { .. }, .None => false })
+            .None => false
+        }
+        if !still {
+            let _ = core.task_waiters.remove(id)
+            continue
+        }
+        let .Some(w) = core.task_waiters.get_view(id) else { continue }
+        let verdict = core.verdict(w.deps)
+        let deadline = w.deadline
+        let workspace_id = w.workspace_id
+        let action_id = w.action_id
+        let announced = w.announced.clone()
+        match verdict {
+            .Ready => {
+                let _ = core.task_waiters.remove(id)
+                match core.find_action(workspace_id, action_id) {
+                    .Ok(found) => {
+                        let (action, root) = move found
+                        let plan = TaskPlan { intent: .Queued, session_id: id, workspace_id, action, root }
+                        if core.submit_plan(move plan, .None) is .Err(e) { core.task_fail(id, e.message.clone()) }
+                    }
+                    .Err(_) => core.task_fail(id, "its action was removed while it waited")
+                }
+            }
+            .Failed(reason) => {
+                let _ = core.task_waiters.remove(id)
+                core.task_fail(id, reason)
+            }
+            .Waiting(on) => {
+                if now >= deadline {
+                    let _ = core.task_waiters.remove(id)
+                    core.task_fail(id, "its dependencies did not become ready in time")
+                    continue
+                }
+                if announced != .Some(on.clone()) {
+                    let _ = core.task_waiters.modify(id) { x => x.announced = .Some(on.clone()) }
+                    let _ = core.sessions.modify(id) { s =>
+                        if s.action is .Some(run) {
+                            let next = run.clone()
+                            next.readiness = .Waiting { on: on.clone() }
+                            s.action = .Some(next)
+                        }
+                    }
+                    if core.sessions.get_cloned(id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Core.schedule_action_wake(mut core: Core, now: u64) {
+    let best: Option<u64> = if core.config.int_at("sessions.idle_warn_after_secs") > 0 || core.config.int_at("sessions.idle_stop_after_secs") > 0 || core.config.int_at("sessions.long_running_warn_after_secs") > 0 { .Some(core.idle_next) } else { .None }
+    for w in core.output_watches.values_view() { best = .Some(match best { .Some(b) => std.num.min(b, w.deadline), .None => w.deadline }) }
+    for p in core.port_probes.values_view() {
+        if !p.in_flight { best = .Some(match best { .Some(b) => std.num.min(b, p.next_at), .None => p.next_at }) }
+    }
+    for d in core.restart_pending.values_view() { best = .Some(match best { .Some(b) => std.num.min(b, d), .None => d }) }
+    for w in core.task_waiters.values_view() { best = .Some(match best { .Some(b) => std.num.min(b, w.deadline), .None => w.deadline }) }
+    let .Some(at) = best else { return }
+    let at = std.num.max(at, now)
+    let pending = match core.action_wake { .Some(t) => t > now && t <= at, .None => false }
+    if pending { return }
+    core.action_wake = .Some(at)
+    core.timers.push(Timer { at, kind: .ActionWake })
+}
+
+/// Evaluates every session against the policy and performs the verdicts: one notice per quiet
+/// spell, and a stop only past an explicit threshold.
+pub fn Core.sweep_idle(mut core: Core) needs { std.sys.Host, std.os.Libc, Posix } {
+    let policy = IdlePolicy.from_config(core.config)
+    if !policy.is_enabled() { return }
+    let now = proto.Timestamp.now()
+    let settled: Vec<proto.Id> = []
+    for id in core.idle_warned.items_view() {
+        match core.sessions.get_view(id) {
+            .Some(s) => if policy.is_settled(s, now) { settled.push(id) }
+            .None => settled.push(id)
+        }
+    }
+    for id in settled { let _ = core.idle_warned.remove(id) }
+    let warn: Vec<(proto.Session, IdleReason)> = []
+    let stop: Vec<(proto.Session, IdleReason)> = []
+    for s in core.sessions.values_view() {
+        let attached = match s.terminal_id {
+            .Some(t) => match core.terminals.get_view(t) { .Some(term) => term.subscribers > 0, .None => false }
+            .None => false
+        }
+        match policy.evaluate(s, now, attached, core.idle_warned.contains(s.id)) {
+            .Keep => {}
+            .Warn(reason) => warn.push((s.clone(), reason))
+            .Stop(reason) => stop.push((s.clone(), reason))
+        }
+    }
+    for w in warn {
+        let _ = core.idle_warned.insert(w.0.id)
+        core.notice(.Info, describe_idle(w.0, w.1, false))
+    }
+    for s in stop {
+        core.notice(.Warning, describe_idle(s.0, s.1, true))
+        if core.kill_session(s.0.id) is .Err(e) { core.log.warn("idle stop failed: ${e.message}") }
+    }
+}

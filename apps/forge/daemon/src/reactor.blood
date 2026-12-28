@@ -260,6 +260,7 @@ pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher)
         core.fire_timers()
         core.pump_due()
         core.sweep_clients()
+        core.settle_actions()
     }
 }
 
@@ -268,7 +269,10 @@ pub fn Core.drain_inbound(mut core: Core) needs { std.sys.Host, std.os.Libc, pty
     let n: u64 = 0
     while n < PTY_BATCHES_PER_TURN {
         match core.jobs.pty.try_recv() {
-            .Ok(.Data { terminal_id, bytes }) => core.pump(terminal_id, bytes, false, false)
+            .Ok(.Data { terminal_id, bytes }) => {
+                core.pump(terminal_id, bytes, false, false)
+                core.scan_ready_output(terminal_id, bytes)
+            }
             .Ok(.Eof { terminal_id }) => core.on_terminal_eof(terminal_id)
             .Err(_) => break
         }
@@ -285,7 +289,10 @@ pub fn Core.drain_inbound(mut core: Core) needs { std.sys.Host, std.os.Libc, pty
 pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
     match move done {
         .EnvCaptured { env, term } => core.on_env_captured(move env, move term)
-        .Spawned { reply, session_id, child, base_commit } => core.on_spawned(reply, session_id, move child, base_commit)
+        .Spawned { reply, session_id, child, base_commit } => {
+            core.on_spawned(reply, session_id, move child, base_commit)
+            core.arm_readiness(session_id)
+        }
         .Reaped { session_id, status, .. } => core.on_reaped(session_id, status)
         .Nothing => {}
         .ProjectInspected { reply, inspected, group } => core.on_project_inspected(reply, move inspected, group)
@@ -304,6 +311,8 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .FilesChanged { client, generation, workspace_id, paths } => core.on_files_changed(client, generation, workspace_id, move paths)
         .WatchStarted { reply, started } => core.on_watch_started(reply, started)
         .EditorDiagnostics { session_id, request_id, items } => core.on_editor_diagnostics(session_id, request_id, move items)
+        .TaskPrepared { token, launch } => core.on_task_prepared(token, move launch)
+        .PortProbed { session_id, terminal_id, port, answered } => core.on_port_probed(session_id, terminal_id, port, answered)
     }
 }
 
@@ -342,6 +351,7 @@ pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.P
         match t.kind {
             .KillEscalate { session_id, pgid } => core.escalate_kill(session_id, pgid)
             .EditorDue { session_id } => core.editor_due(session_id)
+            .ActionWake => {}
         }
     }
 }

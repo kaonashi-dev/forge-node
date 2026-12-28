@@ -1,0 +1,408 @@
+/// Project actions: validation of a saved set, port choice, the launch a run needs and the output
+/// readiness scan. Everything here is pure or runs on a worker; `actions_run.blood` decides when.
+namespace daemon
+
+/// Longest dependency chain, counting the action itself.
+pub const MAX_DEPENDENCY_DEPTH: u64 = 4
+pub const MAX_DEPENDENCY_WAIT_NS: u64 = 900_000_000_000
+pub const DEPENDENCY_SLACK_NS: u64 = 60_000_000_000
+/// How long a restart waits, past the kill grace, for the old process to go.
+pub const RESTART_SLACK_NS: u64 = 5_000_000_000
+pub const PORT_RETRY_NS: u64 = 500_000_000
+/// Bounds re-choosing a port another launch claimed while this one probed.
+pub const PORT_CLAIM_ATTEMPTS: u32 = 4
+/// Recent escape-stripped output kept, to find a match that straddles two reads and its URL.
+pub const READY_TAIL_BYTES: u64 = 4096
+
+pub struct InvalidActions {
+    pub message: str
+}
+
+/// A path relative to the checkout in share-path form: no `..`, no `.git`, no root.
+pub fn validate_relative(relative: str) -> Result<str, str> {
+    let t: view str = relative.trim_view()
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '/' { end -= 1 }
+    let trimmed: str = ""
+    trimmed.push(t[0..end])
+    if trimmed.is_empty() { return .Err("the path is empty") }
+    if trimmed.starts_with("/") { return .Err("the path must be relative to the repository root") }
+    let parts: Vec<str> = []
+    for part in trimmed.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .Err("the path may not contain `..`") }
+        if part == ".git" { return .Err("the git directory is not something to share") }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { return .Err("the path is empty") }
+    .Ok(std.text.join(parts, "/"))
+}
+
+/// The set normalized onto `project_id`, or why it is refused, naming the first offender.
+pub fn validate_set(project_id: proto.Id, move actions: Vec<proto.ProjectAction>) -> Result<Vec<proto.ProjectAction>, str> {
+    if actions.len() > proto.MAX_PROJECT_ACTIONS { return .Err("at most ${proto.MAX_PROJECT_ACTIONS} actions per project") }
+    let labels: Set<str> = Set.new()
+    let out: Vec<proto.ProjectAction> = []
+    for a in move actions {
+        let action = a
+        action.project_id = project_id
+        action.label = action.label.trim()
+        action.command = action.command.trim()
+        let label = action.label.clone()
+        if label.is_empty() { return .Err("an action needs a label") }
+        if label.len() > proto.MAX_ACTION_LABEL_BYTES { return .Err("\"$label\": the label is over ${proto.MAX_ACTION_LABEL_BYTES} bytes") }
+        if !labels.insert(std.text.ascii_lower_str(label)) { return .Err("\"$label\": another action has this label") }
+        if action.command.is_empty() { return .Err("\"$label\": the command is empty") }
+        if action.command.len() > proto.MAX_ACTION_COMMAND_BYTES { return .Err("\"$label\": the command is over ${proto.MAX_ACTION_COMMAND_BYTES} bytes") }
+        let cwd: Option<str> = match action.cwd {
+            .None => .None
+            .Some(c) => {
+                let t = c.trim()
+                if t.is_empty() || t == "." { .None } else {
+                    match validate_relative(t) {
+                        .Ok(p) => .Some(p)
+                        .Err(why) => return .Err("\"$label\": $why")
+                    }
+                }
+            }
+        }
+        action.cwd = cwd
+        if validate_ready(action) is .Some(why) { return .Err("\"$label\": $why") }
+        if action.port is .Some(port) {
+            if port.base == 0 { return .Err("\"$label\": port 0 is not a port") }
+            if port.per_worktree && port.base.to_u64() + proto.ACTION_PORT_SPAN.to_u64() > 65535 {
+                return .Err("\"$label\": a per-worktree port needs room above its base")
+            }
+        }
+        if action.depends_on.len() > proto.MAX_ACTION_DEPENDENCIES { return .Err("\"$label\": at most ${proto.MAX_ACTION_DEPENDENCIES} dependencies") }
+        if action.depends_on.contains(action.id) { return .Err("\"$label\": an action cannot depend on itself") }
+        out.push(action)
+    }
+    if validate_graph(out) is .Some(why) { return .Err(why) }
+    .Ok(out)
+}
+
+priv fn validate_ready(a: proto.ProjectAction) -> Option<str> {
+    if a.ready.timeout_secs() is .Some(t) {
+        if t < 1 || t > proto.MAX_READY_TIMEOUT_SECS { return .Some("the readiness timeout must be 1 to ${proto.MAX_READY_TIMEOUT_SECS} seconds") }
+    }
+    match a.ready {
+        .Port(_) => if a.port.is_none() { .Some("a port probe needs a port") } else { .None }
+        .Output { pattern, .. } => {
+            if pattern.trim().is_empty() { .Some("the ready pattern is empty") }
+            else if pattern.len() > proto.MAX_READY_PATTERN_BYTES { .Some("the ready pattern is over ${proto.MAX_READY_PATTERN_BYTES} bytes") }
+            else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn action_index(actions: [proto.ProjectAction], id: proto.Id) -> Option<u64> {
+    for i in 0..actions.len() { if actions[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn validate_graph(actions: [proto.ProjectAction]) -> Option<str> {
+    let index: Map<proto.Id, u64> = Map.new()
+    for i in 0..actions.len() { index.insert(actions[i].id, i) }
+    for a in actions {
+        for dep in a.depends_on {
+            if !index.contains(dep) { return .Some("\"${a.label}\" depends on an action that is not in the set") }
+        }
+    }
+    let depth: Map<proto.Id, u64> = Map.new()
+    for a in actions {
+        let visiting: Set<proto.Id> = Set.new()
+        if depth_of(actions, index, a.id, mut depth, mut visiting) is .Err(why) { return .Some(why) }
+    }
+    .None
+}
+
+priv fn depth_of(actions: [proto.ProjectAction], index: Map<proto.Id, u64>, id: proto.Id, mut memo: Map<proto.Id, u64>, mut visiting: Set<proto.Id>) -> Result<u64, str> {
+    if memo.lookup(id) is .Some(known) { return .Ok(known) }
+    let i = index.lookup(id) ?? 0
+    let label = actions[i].label.clone()
+    if !visiting.insert(id) { return .Err("\"$label\" is part of a dependency cycle") }
+    let deepest: u64 = 0
+    for dep in actions[i].depends_on {
+        match depth_of(actions, index, dep, mut memo, mut visiting) {
+            .Ok(d) => deepest = std.num.max(deepest, d)
+            .Err(why) => return .Err(why)
+        }
+    }
+    let _ = visiting.remove(id)
+    let d = deepest + 1
+    if d > MAX_DEPENDENCY_DEPTH { return .Err("\"$label\" sits more than $MAX_DEPENDENCY_DEPTH dependencies deep") }
+    memo.insert(id, d)
+    .Ok(d)
+}
+
+/// How long `action` may wait on its dependency chain: each link waits for its own dependencies
+/// before it starts, so times add along a chain. A step with no timeout gets the whole cap.
+pub fn dependency_budget_ns(actions: [proto.ProjectAction], action: proto.ProjectAction, depth: u64) -> u64 {
+    if depth > MAX_DEPENDENCY_DEPTH { return MAX_DEPENDENCY_WAIT_NS }
+    let best: u64 = 0
+    for dep_id in action.depends_on {
+        let .Some(i) = action_index(actions, dep_id) else { continue }
+        let dep = actions[i].clone()
+        let own: u64 = match dep.ready.timeout_secs() {
+            .Some(secs) => secs * 1_000_000_000
+            .None => if dep.kind is .Dev { 0 } else { MAX_DEPENDENCY_WAIT_NS }
+        }
+        let total = std.num.min(own + dependency_budget_ns(actions, dep, depth + 1), MAX_DEPENDENCY_WAIT_NS * 2)
+        best = std.num.max(best, total)
+    }
+    best
+}
+
+/// Whether a dependency lets its dependents go once it runs, rather than once it exits 0.
+pub fn action_serves(a: proto.ProjectAction) -> bool { a.kind is .Dev || !(a.ready is .None) }
+
+/// The single action whose command template is `command`; two with one command are ambiguous.
+pub fn adopt_action(actions: [proto.ProjectAction], command: str) -> Option<proto.ProjectAction> {
+    let found: Option<u64> = .None
+    for i in 0..actions.len() {
+        if actions[i].command == command {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    match found { .Some(i) => .Some(actions[i].clone()), .None => .None }
+}
+
+/// Everything one spawn of an action needs, resolved off the reactor.
+@derive(Eq, Show)
+pub struct TaskLaunch {
+    pub command: str
+    pub cwd: str
+    pub run: proto.ActionRun
+    pub env: Vec<(str, str)>
+}
+
+/// The action's directory, canonicalized and required to stay in the checkout: a `cwd` that has
+/// since become a symlink out of it does not escape.
+pub fn resolve_cwd(root: str, cwd: Option<str>) -> Result<str, proto.ProtocolError> needs { std.sys.Fs } {
+    let .Some(relative) = cwd else { return .Ok(root.clone()) }
+    let canonical_root = std.sys.Fs.resolve(root) catch { std.sys.IoError { kind, .. } => return .Err(proto.ProtocolError.new(.IoError, "the workspace is unreadable: ${kind.message()}")) }
+    let dir = std.sys.Fs.resolve(std.path.join(root, relative)) catch { std.sys.IoError { .. } => return .Err(proto.ProtocolError.precondition_failed("$relative does not exist in this workspace")) }
+    if !(std.sys.Fs.exists(dir) ?? false) { return .Err(proto.ProtocolError.precondition_failed("$relative does not exist in this workspace")) }
+    let inside = dir == canonical_root || dir.starts_with("$canonical_root/")
+    if !inside || !is_dir(dir) {
+        return .Err(proto.ProtocolError.precondition_failed("$relative is not a directory inside this workspace"))
+    }
+    .Ok(dir)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PortChoice {
+    Free(u16)
+    /// Nothing in range was free; the action launches on its base anyway.
+    Taken(u16)
+}
+
+pub fn PortChoice.port(c: PortChoice) -> u16 {
+    match c {
+        .Free(p) => p
+        .Taken(p) => p
+    }
+}
+
+/// Whether something accepts connections on either loopback: Node puts `localhost` on `::1`
+/// first on macOS, so a dev server is as likely to be IPv6-only as IPv4-only.
+pub fn port_answers(port: u16) -> bool needs { std.sys.Net } {
+    for addr in [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] {
+        let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
+        if move fd is .Some(f) {
+            std.sys.Net.close_quiet(move f)
+            return true
+        }
+    }
+    false
+}
+
+priv fn bindable(addr: std.sys.SocketAddr, v6: bool) -> bool needs { std.sys.Net } {
+    let fd: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    match move fd {
+        .Ok(f) => {
+            std.sys.Net.close_quiet(move f)
+            true
+        }
+        .Err(e) => v6 && e.kind == std.sys.IoKind.Other(std.os.EADDRNOTAVAIL)
+    }
+}
+
+/// Bindable on both loopbacks and nothing answering: the connect catches a wildcard listener a
+/// loopback bind can coexist with. A host without IPv6 does not count as taken.
+pub fn port_is_free(port: u16) -> bool needs { std.sys.Net } {
+    bindable(std.sys.SocketAddr.localhost(port), false) && bindable(std.sys.SocketAddr.localhost_v6(port), true) && !port_answers(port)
+}
+
+priv fn port_in_range(spec: proto.ActionPort, port: u16) -> bool {
+    if spec.per_worktree { port >= spec.base && port.to_u64() < spec.base.to_u64() + proto.ACTION_PORT_SPAN.to_u64() } else { port == spec.base }
+}
+
+/// `reserved` are ports live action sessions were given, bound or not. `prior` is tried first, so
+/// a restart keeps the URL a browser tab already has open.
+pub fn choose_port(spec: proto.ActionPort, reserved: Vec<u16>, prior: Option<u16>) -> PortChoice needs { std.sys.Net } {
+    if prior is .Some(p) {
+        if port_in_range(spec, p) && !reserved.contains(p) && port_is_free(p) { return .Free(p) }
+    }
+    if !spec.per_worktree {
+        return if !reserved.contains(spec.base) && port_is_free(spec.base) { .Free(spec.base) } else { .Taken(spec.base) }
+    }
+    for offset in 0..proto.ACTION_PORT_SPAN.to_u64() {
+        let candidate = spec.base.to_u64() + offset
+        if candidate > 65535 { break }
+        let p = candidate.to_u16()
+        if !reserved.contains(p) && port_is_free(p) { return .Free(p) }
+    }
+    .Taken(spec.base)
+}
+
+/// Directory, port, command and environment for one launch: filesystem and bind probes, so a
+/// worker runs it.
+pub fn prepare_launch(action: proto.ProjectAction, root: str, reserved: Vec<u16>, prior: Option<u16>) -> Result<TaskLaunch, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let cwd = match resolve_cwd(root, action.cwd.clone()) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    let choice: Option<PortChoice> = match action.port { .Some(spec) => .Some(choose_port(spec, reserved, prior)), .None => .None }
+    let port: Option<u16> = match choice { .Some(c) => .Some(c.port()), .None => .None }
+    let readiness: proto.ActionReadiness = match choice {
+        .Some(.Taken(p)) => .PortInUse { port: p }
+        _ => if action.ready is .None { .Unprobed } else { .Probing }
+    }
+    let env: Vec<(str, str)> = [("FORGE_ACTION_ID", action.id.text())]
+    if port is .Some(p) {
+        env.push(("PORT", "$p"))
+        env.push(("FORGE_ACTION_PORT", "$p"))
+    }
+    .Ok(TaskLaunch {
+        command: proto.resolve_command(action.command, port)
+        cwd
+        run: proto.ActionRun { action_id: action.id, label: action.label.clone(), port, readiness, started_at: .Some(proto.Timestamp.now()) }
+        env
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Escape {
+    Text
+    Esc
+    /// `ESC` plus intermediates such as `(` in `ESC ( B`, up to a final byte.
+    Intermediate
+    /// `ESC [` up to a final byte.
+    Csi
+    /// `ESC ]` up to BEL or `ESC \`.
+    Osc
+    /// DCS, SOS, PM and APC payloads, up to `ESC \` only.
+    Str
+    /// `ESC` inside a string, which ends it whatever follows.
+    StrEsc
+}
+
+/// A case-insensitive literal search of a terminal's output with escapes stripped. A pattern is
+/// never a regex: a repository-supplied one must cost no more than a scan.
+@derive(Eq, Show)
+pub struct OutputWatch {
+    pub session_id: proto.Id
+    pub needle: Vec<u8>
+    pub port: Option<u16>
+    pub deadline: u64
+    pub tail: Vec<u8> = []
+    pub escape: Escape = .Text
+}
+
+@derive(Eq, Show)
+pub enum Scan {
+    Pending
+    Ready(Option<str>)
+    TimedOut
+}
+
+pub fn OutputWatch.new(session_id: proto.Id, pattern: str, deadline: u64, port: Option<u16>) -> OutputWatch {
+    let needle: Vec<u8> = []
+    for b in std.bytes.of_str(pattern) { needle.push(std.text.ascii_lower(b)) }
+    OutputWatch { session_id, needle, port, deadline }
+}
+
+priv fn next_escape(state: Escape, b: u8) -> Escape {
+    match state {
+        .Text => if b == 0x1b { .Esc } else { .Text }
+        .Esc => {
+            if b == '[' { .Csi }
+            else if b == ']' { .Osc }
+            else if b == 'P' || b == 'X' || b == '^' || b == '_' { .Str }
+            else if b >= 0x20 && b <= 0x2f { .Intermediate }
+            else { .Text }
+        }
+        .Intermediate => if b >= 0x20 && b <= 0x2f { .Intermediate } else { .Text }
+        .Csi => if b >= 0x40 && b <= 0x7e { .Text } else { .Csi }
+        .Osc => if b == 0x07 { .Text } else if b == 0x1b { .StrEsc } else { .Osc }
+        .Str => if b == 0x1b { .StrEsc } else { .Str }
+        .StrEsc => .Text
+    }
+}
+
+/// Feeds one batch. The search starts just before the new bytes, so a batch costs its own length.
+pub fn OutputWatch.scan(mut w: OutputWatch, bytes: [u8], now: u64) -> Scan {
+    let n = w.needle.len()
+    let from = if w.tail.len() + 1 > n { w.tail.len() + 1 - n } else { 0 }
+    for b in bytes {
+        if w.escape is .Text && b != 0x1b && b != '\r' { w.tail.push(b) }
+        w.escape = next_escape(w.escape, b)
+    }
+    let found: Option<u64> = .None
+    if n > 0 && w.tail.len() >= n {
+        let i = from
+        while i + n <= w.tail.len() {
+            let hit = true
+            for k in 0..n {
+                if std.text.ascii_lower(w.tail[i + k]) != w.needle[k] {
+                    hit = false
+                    break
+                }
+            }
+            if hit {
+                found = .Some(i)
+                break
+            }
+            i += 1
+        }
+    }
+    if found is .Some(at) {
+        let url = w.url_near(at)
+        if url.is_some() { return .Ready(url) }
+        return .Ready(match w.port { .Some(p) => .Some("http://localhost:$p"), .None => .None })
+    }
+    if w.tail.len() > READY_TAIL_BYTES {
+        let excess = w.tail.len() - READY_TAIL_BYTES
+        w.tail = w.tail.slice(excess, w.tail.len())
+    }
+    if now >= w.deadline { .TimedOut } else { .Pending }
+}
+
+/// The first `http(s)://` URL on the line holding the match.
+pub fn OutputWatch.url_near(w: OutputWatch, at: u64) -> Option<str> {
+    let start = at
+    while start > 0 && w.tail[start - 1] != '\n' { start -= 1 }
+    let end = at
+    while end < w.tail.len() && w.tail[end] != '\n' { end += 1 }
+    let line: Vec<u8> = w.tail.slice(start, end)
+    let begin: Option<u64> = .None
+    for i in 0..line.len() {
+        if begin.is_none() && (starts_at(line, i, "http://") || starts_at(line, i, "https://")) { begin = .Some(i) }
+    }
+    let .Some(b) = begin else { return .None }
+    let stop = b
+    while stop < line.len() && line[stop] > 0x20 && line[stop] != 0x7f { stop += 1 }
+    while stop > b && is_url_tail(line[stop - 1]) { stop -= 1 }
+    let url: str = std.text.from_utf8_lossy(line.view_of()[b..stop])
+    if url.len() > 7 { .Some(url.clone()) } else { .None }
+}
+
+priv fn starts_at(bytes: [u8], at: u64, prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if at + p.len() > bytes.len() { return false }
+    for k in 0..p.len() { if bytes[at + k] != p[k] { return false } }
+    true
+}
+
+priv fn is_url_tail(b: u8) -> bool { b == '.' || b == ',' || b == ')' || b == ']' || b == '\'' || b == '"' }

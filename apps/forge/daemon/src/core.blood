@@ -33,6 +33,8 @@ pub enum TimerKind {
     KillEscalate { session_id: proto.Id, pgid: i32 }
     /// An editor's connect or handshake deadline, or its held state's flush.
     EditorDue { session_id: proto.Id }
+    /// Wakes the reactor so `Core.settle_actions` sees a readiness, dependency or idle deadline.
+    ActionWake
 }
 
 @derive(Eq, Show)
@@ -131,6 +133,19 @@ pub linear struct Core {
     /// The latest `WatchFiles` of each connection; an older one's resolution is acknowledged and dropped.
     pub watch_generations: Map<u64, u64> = Map.new()
     pub next_watch_generation: u64 = 1
+    pub task_plans: Map<u64, TaskPlan> = Map.new()
+    pub next_task_plan: u64 = 1
+    pub task_ready: Map<proto.Id, ReadySpec> = Map.new()
+    pub output_watches: Map<proto.Id, OutputWatch> = Map.new()
+    pub port_probes: Map<proto.Id, PortProbe> = Map.new()
+    pub task_waiters: Map<proto.Id, Waiter> = Map.new()
+    /// Tasks a person stopped, closed once they have exited.
+    pub close_on_exit: Set<proto.Id> = Set.new()
+    /// Running tasks a restart stopped, relaunched once exited or given up at the deadline.
+    pub restart_pending: Map<proto.Id, u64> = Map.new()
+    pub action_wake: Option<u64> = .None
+    pub idle_warned: Set<proto.Id> = Set.new()
+    pub idle_next: u64 = 0
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

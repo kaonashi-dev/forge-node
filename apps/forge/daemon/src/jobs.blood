@@ -39,6 +39,9 @@ pub linear enum Job {
     LaneFiles { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
     ResolveWatch { reply: Reply, workspace_id: proto.Id, generation: u64, root: str, directories: Vec<str> }
     EditorDiagnostics { session_id: proto.Id, request_id: u64, root: str, path: str, command: Vec<str> }
+    SuggestActions { reply: Reply, workspace_id: proto.Id, root: str, saved: Vec<proto.ProjectAction> }
+    PrepareTask { token: u64, action: proto.ProjectAction, root: str, reserved: Vec<u16>, prior: Option<u16> }
+    ProbePort { session_id: proto.Id, terminal_id: proto.Id, port: u16 }
 }
 
 @derive(Eq, Show)
@@ -71,6 +74,8 @@ pub linear enum Done {
     FilesChanged { client: u64, generation: u64, workspace_id: proto.Id, paths: Vec<str> }
     WatchStarted { reply: Reply, started: Result<(), proto.ProtocolError> }
     EditorDiagnostics { session_id: proto.Id, request_id: u64, items: Option<Vec<editor_wire.WireDiagnostic>> }
+    TaskPrepared { token: u64, launch: Result<TaskLaunch, proto.ProtocolError> }
+    PortProbed { session_id: proto.Id, terminal_id: proto.Id, port: u16, answered: bool }
 }
 
 pub linear struct Jobs {
@@ -81,19 +86,25 @@ pub linear struct Jobs {
     pub workers: Vec<std.sys.Thread<()>>
     /// Raised at shutdown, for PTY readers whose terminal never reaches EOF.
     pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Held for the daemon's life: the channel closes when its last `Sink` is released, so
+    /// without it the first terminal to exit would leave every later one unable to send.
+    pub pty_hold: std.sync.Sink<PtyEvent>
 }
 
 /// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
 /// startup, through `std.sys.Env.Fixed`: the live service is not shareable across threads.
 pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } fails { std.sys.IoError } {
     let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
+    let pty: std.sync.Channel<PtyEvent> = std.sync.Channel.new(PTY_QUEUE)
+    let pty_hold = pty.sink()
     let jobs = Jobs {
         queue: std.sync.Channel.unbounded()
         done: std.sync.Channel.unbounded()
-        pty: std.sync.Channel.new(PTY_QUEUE)
+        pty
         waker
         workers: Vec.new_linear()
         stop: std.sync.Shared.new_atomic<u64>(0)
+        pty_hold
     }
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvMap.empty().case_mode(), std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
     for _ in 0..WORKERS {
@@ -119,7 +130,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
     jobs
 }
 
-priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
@@ -150,7 +161,7 @@ pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, st
     }
 }
 
-pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
+pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys, std.sys.Net } {
     match move job {
         .CaptureEnv { shell, term, terminfo_dir } => {
             let env = capture_environment(shell)
@@ -240,6 +251,9 @@ pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Cloc
         }
         .ResolveWatch { reply, workspace_id, generation, root, directories } => .WatchResolved { reply, workspace_id, generation, plan: resolve_watch(root, directories), directories }
         .EditorDiagnostics { session_id, request_id, root, path, command } => .EditorDiagnostics { session_id, request_id, items: run_diagnostics(root, command, path) }
+        .SuggestActions { reply, workspace_id, root, saved } => .Answered { reply, body: .Ok(suggest_actions_in(workspace_id, root, saved)), workspace_id, changed: [] }
+        .PrepareTask { token, action, root, reserved, prior } => .TaskPrepared { token, launch: prepare_launch(action, root, reserved, prior) }
+        .ProbePort { session_id, terminal_id, port } => .PortProbed { session_id, terminal_id, port, answered: port_answers(port) }
     }
 }
 
@@ -277,6 +291,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
         .EditorOpen { .. } | .EditorSave { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRename { .. } | .LaneFiles { .. } => {}
         .ResolveWatch { .. } | .EditorDiagnostics { .. } => {}
+        .SuggestActions { .. } | .PrepareTask { .. } | .ProbePort { .. } => {}
     }
 }
 
@@ -289,12 +304,14 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
         .EditorOpened { .. } | .EditorSaved { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRenamed { .. } | .LaneAnswered { .. } => {}
         .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } | .EditorDiagnostics { .. } => {}
+        .TaskPrepared { .. } | .PortProbed { .. } => {}
     }
 }
 
 /// Closes the queue, lets each worker finish its job, and joins them.
 pub fn Jobs.shutdown(move jobs: Jobs) needs { pty.PtySys, std.os.Libc } {
-    let Jobs { queue, done, pty, waker, workers, stop } = move jobs
+    let Jobs { queue, done, pty, waker, workers, stop, pty_hold } = move jobs
+    std.sync.Sink.release(move pty_hold)
     std.sync.Shared.release_atomic(move stop)
     std.sync.Channel.close(queue)
     workers.drain_with { move t => std.sys.Thread.join(move t) }
