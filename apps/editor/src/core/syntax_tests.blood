@@ -1,0 +1,387 @@
+namespace editor
+
+priv fn syntax_line_text(text: str, line: u64) -> str {
+    let start: u64 = 0
+    for _ in 0..line {
+        let end = std.text.find_byte_in(text, start, text.len(), '\n')
+        if end == text.len() { return "" }
+        start = end + 1
+    }
+    text[start..std.text.find_byte_in(text, start, text.len(), '\n')].clone()
+}
+
+/// The text each span on `line` covers, so a test names what it sees.
+priv fn syntax_seen(text: str, grammar: Grammar, line: u64) -> Vec<(str, Scope)> {
+    let syntax = Syntax.parse(text, grammar)
+    let body = syntax_line_text(text, line)
+    let out: Vec<(str, Scope)> = []
+    for span in syntax.line(line) { out.push((body[span.start..span.end].clone(), span.scope)) }
+    out
+}
+
+priv fn syntax_has(found: Vec<(str, Scope)>, text: str, scope: Scope) -> bool {
+    for (t, s) in found {
+        if t == text && s == scope { return true }
+    }
+    false
+}
+
+priv fn syntax_has_scope(found: Vec<(str, Scope)>, scope: Scope) -> bool {
+    for (_, s) in found {
+        if s == scope { return true }
+    }
+    false
+}
+
+priv fn syntax_is(found: Vec<(str, Scope)>, want: Vec<(str, Scope)>) -> bool {
+    if found.len() != want.len() { return false }
+    for i in 0..found.len() {
+        if found[i].0 != want[i].0 || found[i].1 != want[i].1 { return false }
+    }
+    true
+}
+
+test "an unknown grammar colours nothing" {
+    assert Syntax.parse("anything at all\n", .None).is_empty()
+}
+
+test "rust keywords, strings and calls are coloured" {
+    let found = syntax_seen("fn main() { let x = \"hi\"; }\n", .Rust, 0)
+    assert syntax_has(found, "fn", .Keyword)
+    assert syntax_has(found, "main", .Function)
+    assert syntax_has(found, "let", .Keyword)
+    assert syntax_has(found, "\"hi\"", .String)
+}
+
+test "control flow is its own scope" {
+    let found = syntax_seen("if x { return 1; }\n", .Rust, 0)
+    assert syntax_has(found, "if", .ControlKeyword)
+    assert syntax_has(found, "return", .ControlKeyword)
+    assert syntax_has(found, "1", .Number)
+}
+
+test "a block comment spans lines as one span each" {
+    let text = "let a = 1;\n/* one\n   two */\nlet b = 2;\n"
+    assert syntax_is(syntax_seen(text, .Rust, 1), [("/* one", .Comment)])
+    assert syntax_is(syntax_seen(text, .Rust, 2), [("   two */", .Comment)])
+    assert syntax_has(syntax_seen(text, .Rust, 3), "let", .Keyword)
+}
+
+test "an unterminated quote stops at the newline" {
+    let text = "let a = \"oops\nlet b = 2;\n"
+    assert syntax_is(syntax_seen(text, .Rust, 0), [("let", .Keyword), ("\"oops", .String)])
+    assert syntax_has(syntax_seen(text, .Rust, 1), "let", .Keyword)
+}
+
+test "a rust lifetime is not a string" {
+    assert !syntax_has_scope(syntax_seen("fn f<'a>(x: &'a str) -> bool { true }\n", .Rust, 0), .String)
+    assert syntax_has(syntax_seen("let c = 'x';\n", .Rust, 0), "'x'", .String)
+}
+
+test "a blood file is read with its own grammar" {
+    assert Grammar.for_path("apps/blood/src/app.blood") == .Blood
+    let found = syntax_seen("pub fn App.view(mut s, x: u64) -> Option<str> { fail .Broken }\n", .Blood, 0)
+    assert syntax_has(found, "pub", .Keyword)
+    assert syntax_has(found, "fn", .Keyword)
+    assert syntax_has(found, "App", .Type)
+    assert syntax_has(found, "view", .Function)
+    assert syntax_has(found, "mut", .Keyword)
+    assert syntax_has(found, "u64", .Type)
+    assert syntax_has(found, "Option", .Type)
+    assert syntax_has(found, "str", .Type)
+    assert syntax_has(found, "fail", .ControlKeyword)
+    assert syntax_has(found, "Broken", .Type)
+}
+
+test "a blood contextual word is a name unless a construct follows" {
+    let names = syntax_seen("let all = copy(x)\nui.Insets.all(4)\nreturn scope\n", .Blood, 0)
+    assert !syntax_has(names, "all", .Keyword)
+    assert syntax_has(names, "copy", .Function)
+    assert syntax_has(syntax_seen("let all = copy(x)\nui.Insets.all(4)\n", .Blood, 1), "all", .Function)
+    assert !syntax_has(syntax_seen("return scope\n", .Blood, 0), "scope", .Keyword)
+    let heads = syntax_seen("x is .Plain && needs { y } as u8\n", .Blood, 0)
+    assert syntax_has(heads, "is", .Keyword)
+    assert syntax_has(heads, "needs", .Keyword)
+    assert syntax_has(heads, "as", .Keyword)
+}
+
+test "a blood string holds lines and quoted holes" {
+    let text = "let s = \"a $${f(\"}\")}\nb\" + x\nlet n = 1\n"
+    assert syntax_is(syntax_seen(text, .Blood, 0), [("let", .Keyword), ("\"a $${f(\"}\")}", .String)])
+    assert syntax_is(syntax_seen(text, .Blood, 1), [("b\"", .String)])
+    assert syntax_is(syntax_seen(text, .Blood, 2), [("let", .Keyword), ("1", .Number)])
+    let dollars = syntax_seen("\"$$$${\" + f\n", .Blood, 0)
+    assert dollars[0].0 == "\"$$$${\"" && dollars[0].1 == .String
+}
+
+test "blood raw, block and byte strings, attributes and comments" {
+    let text = "@derive(Copy) // c\nlet r = r#\"a \" b\"# + b\"x\" + r#fn\nlet t = \"\"\"\n\"q\"\n\"\"\"\n"
+    assert syntax_is(syntax_seen(text, .Blood, 0), [("@derive", .Comment), ("Copy", .Type), ("// c", .Comment)])
+    let line = syntax_seen(text, .Blood, 1)
+    assert syntax_has(line, "r#\"a \" b\"#", .String)
+    assert syntax_has(line, "b\"x\"", .String)
+    for (t, _) in line { assert !t.contains("fn") }
+    assert syntax_is(syntax_seen(text, .Blood, 3), [("\"q\"", .String)])
+}
+
+test "json tells a key from a value" {
+    let found = syntax_seen("{\"name\": \"forge\", \"n\": 3}\n", .Json, 0)
+    assert syntax_has(found, "\"name\"", .Property)
+    assert syntax_has(found, "\"forge\"", .String)
+    assert syntax_has(found, "3", .Number)
+}
+
+test "a keyed file colours keys, sections and comments" {
+    let text = "# note\n[table]\nkey = \"value\"\n"
+    assert syntax_is(syntax_seen(text, .Keyed, 0), [("# note", .Comment)])
+    assert syntax_is(syntax_seen(text, .Keyed, 1), [("[table]", .Type)])
+    let row = syntax_seen(text, .Keyed, 2)
+    assert syntax_has(row, "key", .Property)
+    assert syntax_has(row, "\"value\"", .String)
+}
+
+test "dotenv colours keys, values, export and comments" {
+    let text = "# note\nFOO=bar\nexport BAZ=\"qux\"\n"
+    assert syntax_is(syntax_seen(text, .Keyed, 0), [("# note", .Comment)])
+    assert syntax_has(syntax_seen(text, .Keyed, 1), "FOO", .Property)
+    let exported = syntax_seen(text, .Keyed, 2)
+    assert syntax_has(exported, "export", .Keyword)
+    assert syntax_has(exported, "BAZ", .Property)
+    assert syntax_has(exported, "\"qux\"", .String)
+}
+
+test "a prisma schema colours comments, enums and types" {
+    let text = "// note\nmodel User { id String }\nenum Role { USER }\n"
+    assert syntax_is(syntax_seen(text, .Prisma, 0), [("// note", .Comment)])
+    let model = syntax_seen(text, .Prisma, 1)
+    assert syntax_has(model, "model", .Keyword)
+    assert syntax_has(model, "User", .Type)
+    assert syntax_has(model, "String", .Type)
+    let enumerated = syntax_seen(text, .Prisma, 2)
+    assert syntax_has(enumerated, "enum", .Keyword)
+    assert syntax_has(enumerated, "Role", .Type)
+}
+
+test "sql colours comments and case-insensitive keywords" {
+    let text = "-- note\nSELECT id FROM users WHERE name = 'x';\n/* block */\n"
+    assert syntax_is(syntax_seen(text, .Sql, 0), [("-- note", .Comment)])
+    let query = syntax_seen(text, .Sql, 1)
+    assert syntax_has(query, "SELECT", .Keyword)
+    assert syntax_has(query, "FROM", .Keyword)
+    assert syntax_has(query, "WHERE", .Keyword)
+    assert syntax_has(query, "'x'", .String)
+    assert syntax_is(syntax_seen(text, .Sql, 2), [("/* block */", .Comment)])
+    let lower = syntax_seen("select * from t;\n", .Sql, 0)
+    assert syntax_has(lower, "select", .Keyword)
+    assert syntax_has(lower, "from", .Keyword)
+}
+
+test "hcl colours terraform blocks and comments" {
+    let text = "# note\nresource \"aws_s3_bucket\" \"data\" {\n  bucket = \"x\"\n}\n"
+    assert syntax_is(syntax_seen(text, .Hcl, 0), [("# note", .Comment)])
+    let block = syntax_seen(text, .Hcl, 1)
+    assert syntax_has(block, "resource", .Keyword)
+    assert syntax_has(block, "\"aws_s3_bucket\"", .String)
+    let attr = syntax_seen(text, .Hcl, 2)
+    assert syntax_has(attr, "bucket", .Property)
+    assert syntax_has(attr, "\"x\"", .String)
+    assert syntax_is(syntax_seen("// c\nvariable \"n\" {}\n", .Hcl, 0), [("// c", .Comment)])
+}
+
+test "helm template actions are coloured in keyed files" {
+    let text = "image: {{ .Values.image }}\n# note\n"
+    assert Grammar.for_path("helpers.tpl") == .Keyed
+    let row = syntax_seen(text, .Keyed, 0)
+    assert syntax_has(row, "image", .Property)
+    assert syntax_has(row, "{{ .Values.image }}", .Keyword)
+    assert syntax_is(syntax_seen(text, .Keyed, 1), [("# note", .Comment)])
+}
+
+test "python handles triple quotes and defs" {
+    let text = "def go():\n    \"\"\"doc\n    more\"\"\"\n    return 1\n"
+    let head = syntax_seen(text, .Python, 0)
+    assert syntax_has(head, "def", .Keyword)
+    assert syntax_has(head, "go", .Function)
+    // The docstring covers both of its lines.
+    assert syntax_has_scope(syntax_seen(text, .Python, 1), .String)
+    assert syntax_has_scope(syntax_seen(text, .Python, 2), .String)
+}
+
+test "shell colours variables and words" {
+    let found = syntax_seen("if [ -n $$HOME ]; then echo \"hi\"; fi\n", .Shell, 0)
+    assert syntax_has(found, "if", .ControlKeyword)
+    assert syntax_has(found, "$$HOME", .Property)
+    assert syntax_has(found, "\"hi\"", .String)
+}
+
+test "markdown colours structure" {
+    let text = "# Title\n\n- item\n\n```rs\ncode\n```\n"
+    assert syntax_is(syntax_seen(text, .Markdown, 0), [("# Title", .Keyword)])
+    assert syntax_is(syntax_seen(text, .Markdown, 2), [("-", .ControlKeyword)])
+}
+
+test "html colours tags, attributes, comments and entities" {
+    let found = syntax_seen("<div class=\"x\" checked><!-- n --></div>\n", .Html, 0)
+    assert syntax_has(found, "<div", .Type)
+    assert syntax_has(found, "class", .Property)
+    assert syntax_has(found, "\"x\"", .String)
+    assert syntax_has(found, "checked", .Property)
+    assert syntax_has(found, "<!-- n -->", .Comment)
+    assert syntax_has(found, "</div", .Type)
+    assert syntax_has(syntax_seen("a &amp; b\n", .Html, 0), "&amp;", .Constant)
+    let decl = "<!DOCTYPE html>\n<?xml version=\"1.0\"?>\n"
+    assert syntax_has(syntax_seen(decl, .Html, 0), "<!DOCTYPE html>", .Keyword)
+    assert syntax_has(syntax_seen(decl, .Html, 1), "<?xml version=\"1.0\"?>", .Keyword)
+}
+
+test "an html script body is plain, so comparisons are not tags" {
+    let text = "<script>\nif (a < b) {}\n</script>\n"
+    assert syntax_seen(text, .Html, 1).is_empty()
+    assert syntax_has(syntax_seen(text, .Html, 2), "</script", .Type)
+    assert syntax_has(syntax_seen("<![CDATA[ a < b ]]>\n", .Html, 0), "<![CDATA[ a < b ]]>", .String)
+}
+
+test "html comments span lines and do not colour what follows" {
+    let text = "<!-- one\ntwo -->\n<div></div>\n"
+    assert syntax_is(syntax_seen(text, .Html, 0), [("<!-- one", .Comment)])
+    assert syntax_is(syntax_seen(text, .Html, 1), [("two -->", .Comment)])
+    let tag = syntax_seen(text, .Html, 2)
+    assert syntax_has(tag, "<div", .Type)
+    assert !syntax_has_scope(tag, .Comment)
+}
+
+test "css colours selectors, properties and values" {
+    let text = "/* note */\n.card > a:hover, #main {\n  --gap: 4px;\n  color: #fff !important;\n  margin: -1.5em 0 calc(100% - 2px);\n}\n"
+    assert syntax_is(syntax_seen(text, .Css, 0), [("/* note */", .Comment)])
+    let selector = syntax_seen(text, .Css, 1)
+    assert syntax_has(selector, ".card", .Type)
+    assert syntax_has(selector, "a", .Type)
+    assert syntax_has(selector, ":hover", .Keyword)
+    assert syntax_has(selector, "#main", .Type)
+    assert syntax_is(syntax_seen(text, .Css, 2), [("--gap", .Property), ("4px", .Number)])
+    let colour = syntax_seen(text, .Css, 3)
+    assert syntax_has(colour, "color", .Property)
+    assert syntax_has(colour, "#fff", .Constant)
+    assert syntax_has(colour, "!important", .Keyword)
+    let margin = syntax_seen(text, .Css, 4)
+    assert syntax_has(margin, "-1.5em", .Number)
+    assert syntax_has(margin, "calc", .Function)
+    assert syntax_has(margin, "100%", .Number)
+}
+
+// Inside `@media` a statement that reaches `{` is a rule, so its name is a selector.
+test "css at-rules nest rules and keep data uris whole" {
+    let text = "@media (min-width: 40em) {\n  a { color: red }\n}\n.i { background: url(data:image/png;base64,AA==) }\n"
+    let at = syntax_seen(text, .Css, 0)
+    assert syntax_has(at, "@media", .Keyword)
+    assert syntax_has(at, "min-width", .Property)
+    assert syntax_has(at, "40em", .Number)
+    let nested = syntax_seen(text, .Css, 1)
+    assert syntax_has(nested, "a", .Type)
+    assert syntax_has(nested, "color", .Property)
+    let url = syntax_seen(text, .Css, 3)
+    assert syntax_has(url, "url", .Function)
+    assert syntax_has(url, "data:image/png;base64,AA==", .String)
+    for (t, _) in url { assert t != "base64" }
+}
+
+test "every span is inside its line" {
+    let text = "fn main() {\n  let s = \"a\\nb\";\n  /* c */\n}\n"
+    let syntax = Syntax.parse(text, .Rust)
+    for index in 0..4 {
+        let line = syntax_line_text(text, index)
+        for span in syntax.line(index) {
+            assert span.start < span.end
+            assert span.end <= line.len()
+            assert line.is_char_boundary(span.start) && line.is_char_boundary(span.end)
+        }
+    }
+}
+
+test "nix colours bindings, strings, paths and comments" {
+    let text = "{ pkgs ? import <nixpkgs> {} }:\nlet\n  name = \"hi $${pkgs.hello}\";\n  src = ./src; # local\nin if name == \"x\" then rec { a.b = true; } else null\n"
+    assert syntax_is(syntax_seen(text, .Nix, 0), [("import", .Function), ("<nixpkgs>", .String)])
+    assert syntax_is(syntax_seen(text, .Nix, 1), [("let", .Keyword)])
+    assert syntax_is(syntax_seen(text, .Nix, 2), [("name", .Property), ("\"hi $${pkgs.hello}\"", .String)])
+    assert syntax_is(syntax_seen(text, .Nix, 3), [("src", .Property), ("./src", .String), ("# local", .Comment)])
+    let last = syntax_seen(text, .Nix, 4)
+    assert syntax_has(last, "in", .Keyword)
+    assert syntax_has(last, "if", .ControlKeyword)
+    // `==` is a comparison, so the word before it is not a binding.
+    assert !syntax_has(last, "name", .Property)
+    assert syntax_has(last, "a.b", .Property)
+    assert syntax_has(last, "true", .Constant)
+    assert syntax_has(last, "null", .Constant)
+}
+
+test "a nix indented string spans lines and honours its escapes" {
+    let text = "x = ''\n  echo ''$${HOME} '''\n  if true\n'';\ny = 1;\n"
+    assert syntax_is(syntax_seen(text, .Nix, 1), [("  echo ''$${HOME} '''", .String)])
+    // The body's `if` is text, not a keyword.
+    assert syntax_is(syntax_seen(text, .Nix, 2), [("  if true", .String)])
+    assert syntax_is(syntax_seen(text, .Nix, 4), [("y", .Property), ("1", .Number)])
+}
+
+test "a dockerfile colours instructions, flags and variables" {
+    let text = "# syntax=docker/dockerfile:1\nFROM rust:1.89 AS build\nCOPY --from=build /app /app\nENV PATH=$$HOME/bin:$${PATH}\nEXPOSE 8080/tcp\nrun echo \"hi\"\n"
+    assert syntax_is(syntax_seen(text, .Dockerfile, 0), [("# syntax=docker/dockerfile:1", .Comment)])
+    assert syntax_is(syntax_seen(text, .Dockerfile, 1), [("FROM", .Keyword), ("AS", .Keyword)])
+    assert syntax_is(syntax_seen(text, .Dockerfile, 2), [("COPY", .Keyword), ("--from", .Property)])
+    assert syntax_is(syntax_seen(text, .Dockerfile, 3), [("ENV", .Keyword), ("PATH", .Property), ("$$HOME", .Property), ("$${PATH}", .Property)])
+    assert syntax_is(syntax_seen(text, .Dockerfile, 4), [("EXPOSE", .Keyword), ("8080", .Number)])
+    // Instructions are case-insensitive.
+    assert syntax_is(syntax_seen(text, .Dockerfile, 5), [("run", .Keyword), ("\"hi\"", .String)])
+}
+
+test "a continued dockerfile line is an argument, not an instruction" {
+    let text = "RUN apt-get update \\\n    # a comment\n    copy files \\\n    && true\nUSER app\n"
+    assert syntax_is(syntax_seen(text, .Dockerfile, 1), [("# a comment", .Comment)])
+    assert syntax_seen(text, .Dockerfile, 2).is_empty()
+    assert syntax_is(syntax_seen(text, .Dockerfile, 4), [("USER", .Keyword)])
+    let syntax = Syntax.parse(text, .Dockerfile)
+    assert syntax.safe[0] && !syntax.safe[1] && !syntax.safe[2] && !syntax.safe[3] && syntax.safe[4]
+}
+
+test "a dockerfile heredoc body stays plain" {
+    let text = "RUN <<EOF\nFROM inside\nEOF\nCMD [\"x\"]\n"
+    assert syntax_is(syntax_seen(text, .Dockerfile, 0), [("RUN", .Keyword), ("<<EOF", .Keyword)])
+    assert syntax_seen(text, .Dockerfile, 1).is_empty()
+    assert syntax_seen(text, .Dockerfile, 2).is_empty()
+    assert syntax_is(syntax_seen(text, .Dockerfile, 3), [("CMD", .Keyword), ("\"x\"", .String)])
+}
+
+test "http colours requests, headers, variables and bodies" {
+    let text = "@host = localhost:8080\n### Create\n# note\nPOST http://{{host}}/users HTTP/1.1\nContent-Type: application/json\n\n{\"name\": \"{{user}}\"}\n###\nhttps://example.com\n"
+    assert syntax_is(syntax_seen(text, .Http, 0), [("@host", .Property), (" = localhost:8080", .String)])
+    assert syntax_is(syntax_seen(text, .Http, 1), [("### Create", .Comment)])
+    assert syntax_is(syntax_seen(text, .Http, 2), [("# note", .Comment)])
+    assert syntax_is(syntax_seen(text, .Http, 3), [("POST", .Keyword), ("http://", .String), ("{{host}}", .Keyword), ("/users", .String), ("HTTP/1.1", .Constant)])
+    assert syntax_is(syntax_seen(text, .Http, 4), [("Content-Type", .Property)])
+    assert syntax_is(syntax_seen(text, .Http, 6), [("\"name\"", .String), ("\"{{user}}\"", .String)])
+    assert syntax_is(syntax_seen(text, .Http, 7), [("###", .Comment)])
+    // A request line may leave the method out.
+    assert syntax_is(syntax_seen(text, .Http, 8), [("https://example.com", .String)])
+}
+
+test "an http body line is not read as a comment or header" {
+    let text = "GET /a\n\n# not a comment\nKey: value\n"
+    assert syntax_seen(text, .Http, 2).is_empty()
+    assert syntax_seen(text, .Http, 3).is_empty()
+    let syntax = Syntax.parse(text, .Http)
+    assert syntax.safe[0] && !syntax.safe[1] && !syntax.safe[2] && !syntax.safe[3]
+}
+
+test "hostile input neither hangs nor traps" {
+    let grammars: Vec<Grammar> = [.Rust, .Blood, .CLike, .Prisma, .Sql, .Hcl, .Python, .Json, .Keyed, .Shell, .Markdown, .Html, .Css, .Nix, .Dockerfile, .Http]
+    let texts: Vec<str> = [
+        "", "\n\n\n", "\"", "'", "`", "/*", "[[[[[[", "$${", "```", "<", "<!--", "<script>", "&", "a{b:url(", "@", "#",
+        "-.", "''", "<<", "RUN <<EOF\n", "RUN a \\", "{{", "GET", "r#", "r##\"", "\"\"\"", "\"$${\"$${\"$${", "\"$$$$",
+        "b\"", "\"$${}}}}\"", "😀 é 漢字\n", "a\0b\n",
+    ]
+    for grammar in grammars {
+        for text in texts {
+            let syntax = Syntax.parse(text, grammar)
+            assert syntax.scope_at(0, 0) == syntax.scope_at(0, 0)
+        }
+    }
+}

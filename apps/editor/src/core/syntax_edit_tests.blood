@@ -1,0 +1,179 @@
+namespace editor
+
+/// First byte of `line`, clamped to the last line, the way the document's line index answers it.
+priv fn syntax_doc_line_start(text: str, line: u64) -> u64 {
+    let start: u64 = 0
+    for _ in 0..line {
+        let end = std.text.find_byte_in(text, start, text.len(), '\n')
+        if end == text.len() { return start }
+        start = end + 1
+    }
+    start
+}
+
+priv fn syntax_edit_of(move s: Syntax, text: str, grammar: Grammar, first_line: u64, last_line: u64, line_delta: i64) -> Syntax {
+    s.edit(text, grammar, first_line, last_line, line_delta) { line => syntax_doc_line_start(text, line) }
+    s
+}
+
+/// Every line's spans agree, so an incremental scan can be held to the full one.
+priv fn syntax_same_spans(a: Syntax, b: Syntax, lines: u64) -> bool {
+    for line in 0..lines {
+        let x = a.line(line)
+        let y = b.line(line)
+        if x.len() != y.len() { return false }
+        for i in 0..x.len() {
+            if x[i] != y[i] { return false }
+        }
+    }
+    true
+}
+
+priv fn syntax_numbered_lines(from: u64, to: u64) -> str {
+    let out: str = ""
+    for n in from..to { out.push("let x$n = \"s$n\";\n") }
+    out
+}
+
+priv fn syntax_spliced(text: str, from: u64, to: u64, insert: str) -> str {
+    let out: str = text[0..from].clone()
+    out.push(insert)
+    out.push(text[to..text.len()])
+    out
+}
+
+/// An edit given as the old-text line span the document reports, held to a full scan and to
+/// having stayed on the incremental path.
+priv fn check_edit_matches_full_scan(before: str, after: str, first_line: u64, last_line: u64, line_delta: i64) -> bool {
+    let next = syntax_edit_of(Syntax.parse(before, .Rust), after, .Rust, first_line, last_line, line_delta)
+    let lines = std.text.count(after, "\n") + 2
+    syntax_same_spans(next, Syntax.parse(after, .Rust), lines) && next.scanned_lines().1 + 5 < lines
+}
+
+// A declaration's line depends on the `{` above it, so an edit inside a rule may not resume on the
+// line under the caret.
+test "a css edit inside a rule restarts above it" {
+    let text = "a {}\n.b {\n  color: red;\n  margin: 0;\n}\nc {}\n"
+    let edited = "a {}\n.b {\n  color: blue;\n  margin: 0;\n}\nc {}\n"
+    let next = syntax_edit_of(Syntax.parse(text, .Css), edited, .Css, 2, 2, 0)
+    assert next.scanned_lines().0 <= 1
+    assert syntax_same_spans(next, Syntax.parse(edited, .Css), 7)
+    assert next.scope_at(3, 2) == .Property
+}
+
+test "an edit low in the file rescans only from near it" {
+    let text: str = ""
+    for n in 0..400 { text.push("let x$n = $n;\n") }
+    let full = Syntax.parse(text, .Rust)
+    assert full.scanned_lines().0 == 0
+    // Line 300 gains a keyword; nothing above or below it changes shape.
+    let at = syntax_doc_line_start(text, 300)
+    let edited = syntax_spliced(text, at, at, "const Y: u8 = 1;\n")
+    let next = syntax_edit_of(move full, edited, .Rust, 300, 300, 1)
+    assert next.scanned_lines().0 >= 299
+    assert next.scanned_lines().1 <= 303
+    assert syntax_same_spans(next, Syntax.parse(edited, .Rust), 402)
+}
+
+// A block comment opened above decides the colour below it, so an edit inside one may not resume
+// at the line under the caret.
+test "an edit inside a block comment restarts above it" {
+    let edited = "fn a() {}\n/* one\ntwoX\nthree */\nfn b() {}\n"
+    let next = syntax_edit_of(Syntax.parse("fn a() {}\n/* one\ntwo\nthree */\nfn b() {}\n", .Rust), edited, .Rust, 2, 2, 0)
+    assert next.scanned_lines().0 <= 1
+    assert syntax_same_spans(next, Syntax.parse(edited, .Rust), 5)
+}
+
+test "opening a block comment recolours what is under it" {
+    let edited = "/* a() {}\nfn b() {}\nfn c() {}\n"
+    let next = syntax_edit_of(Syntax.parse("fn a() {}\nfn b() {}\nfn c() {}\n", .Rust), edited, .Rust, 0, 0, 0)
+    assert syntax_same_spans(next, Syntax.parse(edited, .Rust), 3)
+    assert next.scope_at(2, 0) == .Comment
+}
+
+// The reused tail moves up; its spans must land on the lines they describe.
+test "deleting lines shifts the reused tail" {
+    let text = syntax_numbered_lines(0, 40)
+    let edited = syntax_spliced(text, syntax_doc_line_start(text, 10), syntax_doc_line_start(text, 13), "")
+    let next = syntax_edit_of(Syntax.parse(text, .Rust), edited, .Rust, 10, 10, -3)
+    assert syntax_same_spans(next, Syntax.parse(edited, .Rust), 37)
+}
+
+test "enter between braces resumes below the new lines" {
+    let head = syntax_numbered_lines(0, 10)
+    let tail = syntax_numbered_lines(10, 40)
+    assert check_edit_matches_full_scan("${head}fn f() {}\n$tail", "${head}fn f() {\n    \n}\n$tail", 10, 10, 2)
+}
+
+test "splitting a line recolours both halves" {
+    let head = syntax_numbered_lines(0, 10)
+    let tail = syntax_numbered_lines(10, 40)
+    assert check_edit_matches_full_scan("${head}let a = 1; let b = \"x\";\n$tail", "${head}let a = 1;\n let b = \"x\";\n$tail", 10, 10, 1)
+}
+
+test "pasting several lines mid-line resumes below them" {
+    let head = syntax_numbered_lines(0, 20)
+    let tail = syntax_numbered_lines(21, 60)
+    let after = "${head}let m = 1; let a = \"a\";\nlet b = 'b';\nlet c = 3;\nlet d = 4;\nlet e = 5; let n = 2;\n$tail"
+    assert check_edit_matches_full_scan("${head}let m = 1; let n = 2;\n$tail", after, 20, 20, 4)
+}
+
+test "replacing a selection with more lines than it covered" {
+    let head = syntax_numbered_lines(0, 10)
+    let tail = syntax_numbered_lines(13, 50)
+    let before = "${head}let a = 1;\nlet b = 2;\nlet c = 3;\n$tail"
+    let after = "${head}let p = \"p\";\nlet q = 1;\nlet r = 2;\nlet s = 3;\nlet t = 4;\n$tail"
+    assert check_edit_matches_full_scan(before, after, 10, 12, 2)
+}
+
+test "an edit reuses untouched span allocations" {
+    let text = std.text.repeat("let value = 1;\n", 20_000)
+    let syntax = Syntax.parse(text, .Rust)
+    let at = syntax_doc_line_start(text, 10_000)
+    let edited = syntax_spliced(text, at, at, "let inserted = 2;\n")
+    let before = std.perf.heap_allocs()
+    syntax.edit(edited, .Rust, 10_000, 10_000, 1) { line => syntax_doc_line_start(edited, line) }
+    // A reallocation per untouched line would be twenty thousand.
+    assert std.perf.heap_allocs() - before < 16
+    // The insert's end sits on the first byte of the line it pushed down, so that line is lexed once
+    // more before the scan resyncs.
+    assert syntax.scanned_lines() == (10_000, 10_002)
+    assert syntax_same_spans(syntax, Syntax.parse(edited, .Rust), 20_002)
+}
+
+test "a resumed scan allocates only for the lines it visits" {
+    let text = std.text.repeat("let value = 1;\n", 20_000)
+    let syntax = Syntax.parse(text, .Rust)
+    let before = std.perf.heap_allocs()
+    syntax.edit(text, .Rust, 0, 0, 0) { line => syntax_doc_line_start(text, line) }
+    assert std.perf.heap_allocs() - before < 8
+    assert syntax.scanned_lines() == (0, 1)
+}
+
+test "every grammar's incremental scan agrees with its full one" {
+    let cases: Vec<(Grammar, str)> = [
+        (.Rust, "fn a() {}\n// c\nlet s = \"x\";\n"),
+        (.Blood, "fn a() {}\n// c\nlet s = \"one\n$${f(\"}\")} two\"\nlet t = \"\"\"\nx\n\"\"\"\nlet r = r#\"\ny\"#\n"),
+        (.CLike, "function a() {}\n// c\nconst s = `x`;\n"),
+        (.Prisma, "model User {\n  // c\n  name String\n}\n"),
+        (.Sql, "SELECT a\n-- c\nFROM t WHERE b = 'x';\n"),
+        (.Hcl, "resource \"x\" \"y\" {\n  # c\n  name = \"z\"\n}\n"),
+        (.Python, "def a():\n    # c\n    s = \"x\"\n"),
+        (.Json, "{\n  \"a\": 1,\n  \"b\": true\n}\n"),
+        (.Keyed, "[s]\na = 1\nb = \"x\"\n"),
+        (.Shell, "if true; then\n  echo $$HOME\nfi\n"),
+        (.Markdown, "# h\n\n- one\n`code`\n"),
+        (.Html, "<div class=\"x\">\n<!-- c -->\n<span>y</span>\n"),
+        (.Css, "/* c */\n.a,\n.b {\n  color: red;\n}\n@media (x: 1px) {\n  p { margin: 0 }\n}\n"),
+        (.Nix, "let\n  # c\n  s = ''\n    x\n  '';\nin s\n"),
+        (.Dockerfile, "FROM a\nRUN b \\\n  c\nRUN <<EOF\nx\nEOF\n"),
+        (.Http, "GET /a\nAccept: x\n\n{\"a\": 1}\n###\nPOST /b\n"),
+    ]
+    for (grammar, text) in cases {
+        let full = Syntax.parse(text, grammar)
+        for line in 0..std.text.count(text, "\n") {
+            let next = syntax_edit_of(Syntax.parse(text, grammar), text, grammar, line, line, 0)
+            assert syntax_same_spans(next, full, 8)
+        }
+    }
+}
