@@ -1,0 +1,163 @@
+/// Managed worktrees: slugs, validation, create, move, remove and the removal pre-checks. Nothing
+/// here ever deletes a branch.
+namespace git
+
+const MAX_SLUG_LEN: u64 = 64
+
+/// What a slug becomes when nothing in the input can safely name a directory.
+const FALLBACK_SLUG: str = "worktree"
+
+/// What the GUI confirms before a removal; the daemon adds its own running-session check.
+@derive(Copy, Eq, Show)
+pub struct RemovePrechecks {
+    pub dirty: bool = false
+    /// A merge or rebase is stopped in the worktree.
+    pub merge_or_rebase_in_progress: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Force {
+    /// Pass `--force` to `git worktree remove`.
+    Yes
+    /// Let git refuse a dirty worktree.
+    No
+}
+
+/// A branch name as a filesystem-safe slug: `/` and anything outside `[A-Za-z0-9._-]` become
+/// `-`, runs of `-` collapse, and the result is capped at 64 characters. Empty, `.` and `..`
+/// become `worktree`: joined to the worktrees root, `..` would name the root itself, and a
+/// forced removal would take every managed worktree with it.
+pub fn slugify(branch: str) -> str {
+    let out = ""
+    let prev_dash = false
+    for c in branch.chars() {
+        let keep = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '.' || c == '_' || c == '-')
+        let mapped: u8 = if keep { c.to_u8() } else { '-' }
+        if mapped == '-' {
+            if prev_dash { continue }
+            prev_dash = true
+        } else {
+            prev_dash = false
+        }
+        out.push_byte(mapped)
+        if out.len() >= MAX_SLUG_LEN { break }
+    }
+    if out.is_empty() || out == "." || out == ".." { return FALLBACK_SLUG }
+    out
+}
+
+/// A slug for `branch` not already in `existing`: `-2`, `-3`, ... appended on collision, with
+/// the stem shortened so the whole name stays within the 64-character cap.
+pub fn unique_slug(existing: Set<str>, branch: str) -> str {
+    let base = slugify(branch)
+    if !existing.contains(base) { return base }
+    loop (n: u64 = 2) {
+        let suffix = "-$n"
+        let keep = if MAX_SLUG_LEN > suffix.len() { MAX_SLUG_LEN - suffix.len() } else { 0 }
+        let stem = base[..std.num.min(base.len(), keep)].clone()
+        // A cut can leave a trailing `-`, which would read as `foo--2`.
+        stem = trim_end_all(stem, "-")
+        if stem.is_empty() { stem = FALLBACK_SLUG }
+        let candidate = "$stem$suffix"
+        if !existing.contains(candidate) { break candidate }
+        continue(n + 1)
+    }
+}
+
+/// `git worktree add` takes options before and after its positionals, so a value starting with
+/// `-` would be read as a flag wherever `--` cannot be placed.
+priv fn reject_option_like(what: str, value: str) fails { Error } {
+    if value.starts_with("-") {
+        fail Error.InvalidBranchName { branch: value.clone(), reason: "$what may not start with '-' (it would parse as a git option)" }
+    }
+}
+
+/// `git check-ref-format --branch`, after refusing a leading `-`: the command would read
+/// `--help` as its own option and exit 0.
+pub fn validate_branch_name(branch: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    reject_option_like("branch name", branch)?
+    let out = run_git("", ["check-ref-format", "--branch", branch.clone()])?
+    if !out.success() {
+        fail Error.InvalidBranchName { branch: branch.clone(), reason: out.stderr.trim() }
+    }
+}
+
+/// A new worktree at `path` on `branch`: created from `base` (HEAD when none) when the branch
+/// does not exist, checked out when it does. A branch live in another worktree is `Conflict`;
+/// one held only by a stale entry is freed by a prune first. The daemon owns the location and
+/// its mode; this never creates the parent directory.
+pub fn create(repo: str, path: str, branch: str, base: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    validate_branch_name(branch)?
+    if base is .Some(b) {
+        reject_option_like("base ref", b)?
+    }
+    if list_branches(repo)?.contains(branch) {
+        let entries = list_worktrees(repo)?
+        let held = false
+        for e in entries {
+            if e.branch == .Some(branch.clone()) {
+                held = true
+                if !e.is_stale() {
+                    fail Error.Conflict { branch: branch.clone(), path: e.path.clone() }
+                }
+            }
+        }
+        if held { prune(repo)? }
+        let args = ["worktree", "add", "--", path.clone(), branch.clone()]
+        let ran = run_git(repo, args)?
+        let _ = ran.ok(args)?
+    } else {
+        let start: str = base.clone() ?? "HEAD"
+        let args = ["worktree", "add", "-b", branch.clone(), "--", path.clone(), start]
+        let ran = run_git(repo, args)?
+        let _ = ran.ok(args)?
+    }
+}
+
+/// Drop administrative entries whose working directory is gone; never touches a checkout.
+pub fn prune(repo: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["worktree", "prune"]
+    let ran = run_git(repo, args)?
+    let _ = ran.ok(args)?
+}
+
+/// Remove the worktree at `path`, then prune. A path already gone from disk reduces to the
+/// prune: `worktree remove` refuses it, and its bookkeeping is all that is left.
+pub fn remove(repo: str, path: str, force: Force) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Fs.exists(path) ?? false {
+        let args: Vec<str> = ["worktree", "remove"]
+        if force == .Yes { args.push("--force") }
+        args.push("--")
+        args.push(path.clone())
+        let ran = run_git(repo, args)?
+        let _ = ran.ok(args)?
+    }
+    prune(repo)?
+}
+
+/// Whether the worktree at `path` is dirty or mid-merge or rebase. A path that is gone reports
+/// neither, so removing it is never blocked.
+pub fn precheck_remove(repo: str, path: str) -> RemovePrechecks needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let _ = repo
+    if !(std.sys.Fs.exists(path) ?? false) { return RemovePrechecks {} }
+    let args = ["status", "--porcelain"]
+    let ran = run_git(path, args)?
+    let out = ran.ok(args)?
+    let dirty = false
+    for line in out.stdout.lines() {
+        if !line.trim().is_empty() { dirty = true }
+    }
+    RemovePrechecks { dirty, merge_or_rebase_in_progress: sequencer_in_progress(path) }
+}
+
+/// The markers `precheck_remove` reads, without a `git status`.
+pub fn sequencer_in_progress(dir: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    git_path(dir, "MERGE_HEAD").is_some() || git_path(dir, "rebase-merge").is_some() || git_path(dir, "rebase-apply").is_some()
+}
+
+/// `git worktree move`; git refuses submodules, a locked worktree and an existing destination.
+pub fn move_worktree(repo: str, from: str, to: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["worktree", "move", "--", from.clone(), to.clone()]
+    let ran = run_git(repo, args)?
+    let _ = ran.ok(args)?
+}
