@@ -162,6 +162,7 @@ pub linear struct Core {
     pub idle_warned: Set<proto.Id> = Set.new()
     pub idle_next: u64 = 0
     pub agents: AgentsState = AgentsState.new()
+    pub spec: SpecRunsState = SpecRunsState {}
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

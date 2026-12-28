@@ -1,0 +1,36 @@
+namespace daemon
+
+priv fn check_at(criterion: str, task: u64, round: u32, exit: i32) -> proto.CheckRecord {
+    proto.CheckRecord { criterion: criterion.clone(), task, round, command: "true", exit_code: .Some(exit), duration_ms: 0, log: "" }
+}
+
+test "a report is held to each task's last round, not to the run's round number" {
+    let checks: Vec<proto.CheckRecord> = [check_at("AC-1", 0, 1, 1), check_at("AC-1", 0, 2, 0), check_at("AC-2", 1, 1, 0)]
+    let expected: Vec<proto.CheckRecord> = [check_at("AC-1", 0, 2, 0), check_at("AC-2", 1, 1, 0)]
+    assert final_checks(checks) == expected
+}
+
+test "a check script exits with its command's status and keeps the tail of its output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-spec-check")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let script = std.path.join(dir.path(), "c.sh")
+        let rc = std.path.join(dir.path(), "c.rc")
+        let tail = std.path.join(dir.path(), "c.out")
+        std.sys.write_text(script, spec_check_script("echo hello; /bin/sh -c 'exit 3'", rc, tail))?
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "/bin/sh \"$script\" >/dev/null 2>&1; echo status=$?")
+        let out = std.sys.Process.run(cmd)?
+        assert out.stdout.trim() == "status=3"
+        assert std.sys.Fs.read_text(tail)?.trim() == "hello"
+    }
+}
+
+test "only a path with no quote, dollar, backslash or backtick is quoted for /bin/sh" {
+    assert shell_quotable("/tmp/a b/c.sh")
+    assert !shell_quotable("/tmp/a\"b")
+    assert !shell_quotable("/tmp/$$x")
+    assert !shell_quotable("/tmp/a`b")
+    assert !shell_quotable("/tmp/a\\b")
+}

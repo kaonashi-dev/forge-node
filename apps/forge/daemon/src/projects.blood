@@ -390,6 +390,7 @@ priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response,
     core.status_checks.clear()
     core.launches.clear()
     core.restarting.clear()
+    core.spec_forget_all()
     core.broadcast(.FactoryReset)
     if failed > 0 {
         core.notice(.Warning, "factory reset completed, but $failed managed worktree(s) could not be removed; see the daemon log")
@@ -420,6 +421,7 @@ pub fn Core.drop_project(mut core: Core, project_id: proto.Id) -> Result<proto.R
         let _ = core.status_checks.remove(id)
     }
     let _ = core.projects.remove(project_id)
+    core.spec_forget_project(project_id)
     for id in session_ids { core.broadcast(proto.DaemonEvent.SessionRemoved { session_id: id }) }
     for id in ws_ids { core.broadcast(proto.DaemonEvent.WorkspaceRemoved { workspace_id: id }) }
     core.broadcast(proto.DaemonEvent.ProjectRemoved { project_id })

@@ -126,6 +126,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
         return 1
     }
     core.agents_startup()
+    core.spec_runs_startup()
     if root_notice is .Some(n) { core.notice(.Warning, n) }
     core.start_pull_request_sweeper()
     core.schedule_log_rotation()
@@ -266,6 +267,7 @@ pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher)
         core.pump_due()
         core.sweep_clients()
         core.settle_actions()
+        core.settle_spec_runs()
     }
 }
 
@@ -321,6 +323,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .TaskPrepared { token, launch } => core.on_task_prepared(token, move launch)
         .PortProbed { session_id, terminal_id, port, answered } => core.on_port_probed(session_id, terminal_id, port, answered)
         .Agents { reply, out } => core.finish_agents(reply, move out)
+        .Spec(d) => core.finish_spec(move d)
     }
 }
 
