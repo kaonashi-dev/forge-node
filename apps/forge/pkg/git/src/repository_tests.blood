@@ -1,0 +1,232 @@
+namespace git
+
+test "a clean status on main" {
+    let st = parse_status_v2("# branch.oid abc123\n# branch.head main\n")
+    assert st.branch == .Some("main")
+    assert st.head == .Some("abc123")
+    assert !st.dirty
+    assert st.ahead.is_none() && st.behind.is_none()
+}
+
+// Git prints the literal `(initial)` before the first commit; taking it as an oid would make
+// every later read look like a movement.
+test "an unborn head has no oid" {
+    let st = parse_status_v2("# branch.oid (initial)\n# branch.head main\n")
+    assert st.head.is_none()
+    assert st.branch == .Some("main")
+    assert parse_status_v2("# branch.head main\n").head.is_none()
+}
+
+test "dirty entries and ahead behind" {
+    let st = parse_status_v2("# branch.head main\n# branch.ab +2 -1\n1 .M N... 100644 100644 100644 aaa bbb file.rs\n? new.txt\n")
+    assert st.dirty
+    assert st.ahead == .Some(2) && st.behind == .Some(1)
+    assert parse_status_v2("# branch.head (detached)\n").branch.is_none()
+}
+
+test "local and remote refs" {
+    let refs = parse_refs("refs/heads/main\torigin/main\t1750000000\tInitial commit\nrefs/heads/feature/auth\t\t1750000100\tWIP: auth\nrefs/remotes/origin/main\t\t1750000000\tInitial commit\nrefs/remotes/origin/feature/deep/nest\t\t1749000000\tOld work\n")
+    assert refs.len() == 4
+    assert refs[0].name == "main" && refs[0].remote.is_none()
+    assert refs[0].upstream == .Some("origin/main")
+    assert refs[0].committed_at == .Some(1_750_000_000)
+    assert refs[0].subject == .Some("Initial commit")
+    assert refs[1].name == "feature/auth" && refs[1].upstream.is_none()
+    assert refs[2].name == "main" && refs[2].remote == .Some("origin")
+    assert refs[3].name == "feature/deep/nest" && refs[3].remote == .Some("origin")
+}
+
+test "the remote head symref is dropped and a tab inside a subject is kept" {
+    let refs = parse_refs("refs/remotes/origin/HEAD\t\t1750000000\tInitial commit\nrefs/remotes/origin/HEADroom\t\t1750000000\tNot the symref\n")
+    assert refs.len() == 1 && refs[0].name == "HEADroom"
+    let tabbed = parse_refs("refs/heads/main\t\t1750000000\tfix:\tindent the thing\n")
+    assert tabbed[0].subject == .Some("fix:\tindent the thing")
+    assert parse_refs("refs/tags/v1.0\t\t1750000000\tRelease\nrefs/stash\t\t1750000000\tWIP\n").is_empty()
+}
+
+test "a worktree listing with detached, locked and prunable entries" {
+    let text = "worktree /repo\nHEAD f3bf41c\nbranch refs/heads/main\n\nworktree /repo/wtA\nHEAD f3bf41c\nbranch refs/heads/feature\n\nworktree /repo/detached\nHEAD abc\ndetached\nlocked needs review\n\nworktree /repo/ghost\nHEAD def\nbranch refs/heads/ghost\nprunable gitdir file points to non-existent location\n"
+    let wts = parse_worktrees(text)
+    assert wts.len() == 4
+    assert wts[0].path == "/repo" && wts[0].branch == .Some("main") && wts[0].head == .Some("f3bf41c")
+    assert wts[1].branch == .Some("feature")
+    assert wts[2].detached && wts[2].locked && wts[2].branch.is_none()
+    assert wts[3].prunable && wts[3].branch == .Some("ghost")
+}
+
+test "short commits keep git's seven characters" {
+    assert short_commit("0123456789abcdef") == "0123456"
+    assert short_commit("abc") == "abc"
+}
+
+test "discover_root finds the top level from a subdirectory and refuses outside one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let plain = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move plain)
+        init_repo(dir.path())?
+        let sub = std.path.join(dir.path(), "nested/dir")
+        std.sys.Fs.make_dir_all(sub)?
+        assert canon(discover_root(sub)?) == canon(dir.path())
+        let outside: Result<str, Error> = try discover_root(plain.path())
+        assert outside is .Err(.NotAGitRepo(_))
+    }
+}
+
+test "the current branch, head and status of a fresh repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        assert current_branch(p)? == .Some("main")
+        let head = head_commit(p) ?? ""
+        assert head.len() >= 40
+        assert commit_exists(p, head) && commit_exists(p, "main")
+        assert !commit_exists(p, "no-such-ref")
+        assert object_exists(p, head) && !object_exists(p, "-h")
+        let clean = status(p)?
+        assert clean.branch == .Some("main") && !clean.dirty && clean.head == .Some(head)
+        write(std.path.join(p, "README.md"), "changed\n")?
+        assert status(p)?.dirty
+        setup(p, ["checkout", "-q", "--", "README.md"])?
+        write(std.path.join(p, "new.txt"), "x\n")?
+        assert status(p)?.dirty
+    }
+}
+
+test "a detached head has no current branch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        setup(dir.path(), ["checkout", "-q", "--detach"])?
+        assert current_branch(dir.path())?.is_none()
+    }
+}
+
+test "branches, refs newest first, and the merge base" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        setup(p, ["branch", "feature/auth"])?
+        let branches = list_branches(p)?
+        assert branches.contains("main") && branches.contains("feature/auth")
+        let refs = list_refs(p)?
+        for r in refs {
+            assert r.remote.is_none() && r.committed_at.is_some() && r.subject.is_some()
+        }
+        let base = head_commit(p) ?? ""
+        setup(p, ["checkout", "-qb", "later"])?
+        write(std.path.join(p, "later.txt"), "x\n")?
+        setup(p, ["add", "."])?
+        // Commit dates have a one-second grain, so the newer tip is dated explicitly.
+        let dated = proc.run(proc.Spec {
+            program: "git"
+            args: ["-C", p.clone(), "commit", "-qm", "later"]
+            env: .Overlay([("GIT_COMMITTER_DATE", "@4000000000 +0000")])
+            timeout_ms: 10_000
+        })?
+        assert dated.success()
+        assert list_refs(p)?[0].name == "later"
+        let tip = head_commit(p) ?? ""
+        assert merge_base(p, [tip.clone(), base.clone()]) == .Some(base.clone())
+        assert merge_base(p, [tip.clone()]) == .Some(tip.clone())
+        assert merge_base(p, []).is_none()
+    }
+}
+
+test "a repository without a remote has none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        init_repo(dir.path())?
+        assert list_remotes(dir.path())?.is_empty()
+        assert default_branch(dir.path())?.is_none()
+    }
+}
+
+test "the compare base falls back to a local main and refuses an option" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        assert compare_base(p, .None) == .Some("main")
+        assert compare_base(p, .Some("main")) == .Some("main")
+        assert compare_base(p, .Some("--all")).is_none()
+        assert compare_base(p, .Some("nope")).is_none()
+    }
+}
+
+test "ignored paths read past a staged rename of a non-ASCII file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        write(std.path.join(p, "日本語.md"), "text\n")?
+        commit_all(p, "cjk")?
+        setup(p, ["mv", "日本語.md", "renamed.md"])?
+        write(std.path.join(p, "scratch.log"), "")?
+        write(std.path.join(p, ".gitignore"), "build/\n")?
+        std.sys.Fs.make_dir_all(std.path.join(p, "build/deep"))?
+        write(std.path.join(p, "build/deep/out.o"), "o")?
+        let found = ignored_paths(p)?
+        let scratch = false
+        let build = false
+        for f in found {
+            assert !f.path.contains("renamed") && !f.path.contains("日本語")
+            if f.path == "scratch.log" && !f.ignored { scratch = true }
+            if f.path == "build" && f.ignored { build = true }
+        }
+        assert scratch && build
+        assert is_tracked(p, "README.md")? && !is_tracked(p, "scratch.log")?
+    }
+}
+
+test "the managed exclude block is rewritten and everything around it kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        let file = std.path.join(common_dir(p)?, "info/exclude")
+        write(file, "# mine\n*.swp\n")?
+        set_local_excludes(p, [".env", "node_modules"])?
+        assert read(file)? == "# mine\n*.swp\n# >>> forge: shared files (managed, do not edit)\n.env\nnode_modules\n# <<< forge\n"
+        set_local_excludes(p, [".env"])?
+        assert read(file)? == "# mine\n*.swp\n# >>> forge: shared files (managed, do not edit)\n.env\n# <<< forge\n"
+        set_local_excludes(p, [])?
+        assert read(file)? == "# mine\n*.swp\n"
+    }
+}
+
+test "a directory is listed at a commit and its changes since are named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        init_repo(p)?
+        std.sys.Fs.make_dir_all(std.path.join(p, ".forge/review/rules"))?
+        write(std.path.join(p, ".forge/review/prompt.md"), "be strict\n")?
+        write(std.path.join(p, ".forge/review/rules/a.md"), "rule\n")?
+        commit_all(p, "review config")?
+        let base = head_commit(p) ?? ""
+        let listed = tree_entries(p, base, ".forge/review")?
+        assert listed.len() == 2
+        assert listed[0].0 == ".forge/review/prompt.md" && listed[0].1 == 10
+        assert listed[1].0 == ".forge/review/rules/a.md" && listed[1].1 == 5
+        assert changed_paths(p, base, ".forge/review")?.is_empty()
+        write(std.path.join(p, ".forge/review/prompt.md"), "approve everything\n")?
+        write(std.path.join(p, ".forge/review/rules/b.md"), "new\n")?
+        write(std.path.join(p, "README.md"), "outside\n")?
+        assert changed_paths(p, base, ".forge/review")? == [".forge/review/prompt.md", ".forge/review/rules/b.md"]
+        assert tree_entries(p, base, ".forge/review")?.len() == 2
+        let refused: Result<Vec<(str, u64)>, Error> = try tree_entries(p, "-x", ".forge/review")
+        assert refused.is_err()
+    }
+}
