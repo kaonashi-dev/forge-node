@@ -1,0 +1,339 @@
+namespace proto
+
+// A spec run as the daemon keeps it and every client sees it. Metadata only: the spec, the plan,
+// the logs and the report stay on disk under the run's directory.
+
+@derive(Eq, Show)
+pub enum SpecSource {
+    ClaudeArtifact(str)
+    Link(str)
+    File(str)
+    Inline(str)
+}
+
+@derive(Eq, Show)
+pub enum SpecError {
+    Empty
+    MissingFile(str)
+}
+
+/// Leaves room for the brief inside the 64 KiB launch prompt.
+pub const MAX_INLINE_SPEC_BYTES: u64 = 56 * 1024
+/// The planner's effort when its provider offers it.
+pub const PLANNER_EFFORT: str = "high"
+
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    /// A Claude coder at medium effort.
+    Claude
+    /// A Cursor coder, unless a coder provider is named.
+    Mix
+}
+
+@derive(Eq, Show)
+pub struct Coder {
+    pub provider: str
+    /// A profile UUID, which still resolves after a rename, or a profile name.
+    pub profile: Option<str>
+    pub effort: Option<str>
+    pub model: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct SpecRun {
+    pub source: SpecSource
+    pub coder: Coder
+    /// Absolute: a session's `PATH` need not contain `forgectl`.
+    pub forgectl: str
+    pub name: str
+    pub worktree: Option<str>
+    pub base: Option<str>
+    pub rounds: u32
+    pub planner_is_session: bool
+    /// How the planner reaches Forge, so the brief names its tools.
+    pub surface: ToolSurface
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SpecStage {
+    Drafting
+    /// G1: the person approves the spec.
+    SpecGate
+    Planning
+    /// G2: the person approves the plan and the coder's autonomy.
+    PlanGate
+    Executing
+    Verifying
+    Reviewing
+    /// G3: the person marks manual checks and picks the next action.
+    ResultGate
+    Done
+    Rejected
+    /// The drafter ended without a spec (needs_details, intended_behavior, …).
+    Exited
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Route {
+    /// At most three criteria and no protocol or schema change: G1 and G2 are one gate and the
+    /// plan lives in the spec.
+    Short
+    Standard
+    /// Several capabilities tested apart: one ledger task each.
+    Full
+}
+
+/// The document a draft-only run writes. Such a run ends when the person approves it at G1.
+@derive(Copy, Eq, Show, Hash)
+pub enum DocKind {
+    Spec
+    Adr
+    TechDoc
+}
+
+/// What the coder hands over at the end.
+@derive(Copy, Eq, Show, Hash)
+pub enum Delivery {
+    NoCommit
+    /// Commits on its worktree branch.
+    Commit
+    /// Like `NoCommit`, and Forge opens a draft pull request after G3.
+    DraftPr
+}
+
+@derive(Eq, Show)
+pub struct AgentPick {
+    pub provider: str
+    pub profile: Option<Id> = .None
+    pub effort: Option<str> = .None
+    pub model: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Placement {
+    /// A new managed worktree on `branch`.
+    Worktree { branch: str, base: Option<str> }
+    /// The run's own checkout; what was already modified is left out of the review.
+    Checkout
+}
+
+/// What the person picks at G2, seeded from the launch.
+@derive(Eq, Show)
+pub struct SpecOptions {
+    pub placement: Placement
+    pub delivery: Delivery = .NoCommit
+    pub rounds: u32
+    pub forge_review: bool = false
+    pub session_per_stage: bool = false
+    pub publish_spec: bool = false
+    pub publish_report: bool = false
+    pub checks_offline: bool = false
+}
+
+pub const MIN_ROUNDS: u32 = 1
+pub const MAX_ROUNDS: u32 = 5
+/// A gate's reason reaches the agent verbatim, inside one 8 KiB prompt.
+pub const MAX_REASON_BYTES: u64 = 4096
+
+@derive(Eq, Show)
+pub struct SourceRef {
+    /// `inline`, `file`, `claude_artifact`, `link` or `issue`.
+    pub kind: str
+    /// A path, a URL, an issue reference, or empty for inline text.
+    pub reference: str = ""
+    /// Of the bytes Forge saved as `source.md`; none when only the agent can read the source.
+    pub sha256: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SpecRole {
+    Drafter
+    Planner
+    Coder
+    Check
+}
+
+@derive(Eq, Show)
+pub struct SpecSession {
+    pub role: SpecRole
+    pub session_id: Id
+    pub stage: SpecStage
+    pub round: u32 = 0
+}
+
+/// The repository gate a run checks last.
+@derive(Eq, Show)
+pub struct GateCheck {
+    pub command: str
+    /// The project action marked as the gate, when that is where it came from.
+    pub action_id: Option<Id> = .None
+}
+
+@derive(Eq, Show)
+pub struct CheckRecord {
+    /// `AC-n`, or `gate`.
+    pub criterion: str
+    /// The ledger task it checked, by position; rounds restart with every task.
+    pub task: u64 = 0
+    pub round: u32
+    pub command: str
+    /// None when the check could not run, which is not a failure of the code.
+    pub exit_code: Option<i32> = .None
+    pub timed_out: bool = false
+    pub not_verified: Option<str> = .None
+    /// Why the check ran outside the sandbox; none when it ran inside.
+    pub not_sandboxed: Option<str> = .None
+    pub duration_ms: u64
+    /// Relative to the run's directory: `checks/<AC>-t<task>-r<round>-<n>.log`.
+    pub log: str
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum RunOutcome {
+    Done
+    DoneWithConcerns
+    NeedsDecision
+    Blocked
+}
+
+/// Criterion ids, each list sorted.
+@derive(Eq, Show)
+pub struct CriteriaDiff {
+    pub added: Vec<str> = []
+    pub removed: Vec<str> = []
+    /// Same id, different text or validation.
+    pub changed: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SpecRunView {
+    pub id: Id
+    pub project_id: Id
+    /// The checkout the run was started from.
+    pub workspace_id: Id
+    pub name: str
+    pub stage: SpecStage
+    /// Set for a draft-only run, which ends at G1.
+    pub draft: Option<DocKind> = .None
+    pub route: Route = .Standard
+    pub source: SourceRef
+    pub planner: AgentPick
+    pub coder: AgentPick
+    pub options: SpecOptions
+    pub sessions: Vec<SpecSession> = []
+    /// Where the coder works, once G2 placed it.
+    pub coder_workspace_id: Option<Id> = .None
+    pub base_commit: Option<str> = .None
+    /// Paths already modified in the checkout when the coder was placed there.
+    pub dirty_at_launch: Vec<str> = []
+    pub ledger_run: Option<Id> = .None
+    pub tasks: Vec<Id> = []
+    pub current_task: u64 = 0
+    /// Review rounds started so far; the first coder attempt is round 1.
+    pub round: u32 = 0
+    pub gate: Option<GateCheck> = .None
+    pub checks: Vec<CheckRecord> = []
+    /// Where the coder's commits contradict the delivery chosen at G2.
+    pub deviations: Vec<str> = []
+    /// The Forge Review started after the report, when G2 asked for one.
+    pub review_id: Option<Id> = .None
+    /// SHA-256 of the approved spec as saved.
+    pub spec_sha256: Option<str> = .None
+    /// SHA-256 of the saved plan; with the spec's, what every later read is checked against.
+    pub plan_sha256: Option<str> = .None
+    pub has_research: bool = false
+    pub has_plan: bool = false
+    pub has_report: bool = false
+    pub spec_artifact_url: Option<str> = .None
+    pub report_artifact_url: Option<str> = .None
+    pub outcome: Option<RunOutcome> = .None
+    /// Manual checks the person marked at G3.
+    pub manual_checked: Vec<str> = []
+    /// Why the run waits on the person outside a gate (a lost coder, an undelivered prompt).
+    pub attention: Option<str> = .None
+    /// The last text a gate decision sent to an agent.
+    pub last_reason: Option<str> = .None
+    /// What the last saved spec was warned about without being refused, for G1.
+    pub spec_warnings: Vec<str> = []
+    /// The last saved spec's criteria against the one it replaced; none for the first save.
+    pub spec_changes: Option<CriteriaDiff> = .None
+    /// Review hypotheses the source and the spec's code context point at, scored like a diff.
+    pub suggested_risks: Vec<HypothesisChoice> = []
+    pub created_at: Timestamp
+    pub updated_at: Timestamp
+}
+
+/// What a spec run starts from. A link or an artifact is only named: Forge never fetches it.
+@derive(Eq, Show)
+pub enum SpecRunSource {
+    Inline { text: str }
+    /// Absolute, as the client resolved it.
+    File { path: str }
+    ClaudeArtifact { url: str }
+    Link { url: str }
+    /// A GitHub issue: `#123`, `123` or its link, read with `gh issue view`.
+    Issue { reference: str }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SpecArtifactKind {
+    Spec
+    Research
+    Plan
+    /// The drafter ended without a spec.
+    Exit
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum GateKind {
+    Spec
+    Plan
+    Result
+}
+
+/// What the person picks after G3.
+@derive(Eq, Show)
+pub enum NextAction {
+    /// Keep the changes as they are; commit and pull requests stay the person's.
+    Finish
+    /// Open the draft pull request chosen at G2, with the report as the base of its body.
+    OpenDraftPr
+    /// Another coder round with this text.
+    AnotherRound { text: str }
+    /// Remove the coder's worktree.
+    DiscardWorktree
+}
+
+@derive(Eq, Show)
+pub enum GateDecision {
+    Approve {
+        /// G1 on the short route and G2: the coder's autonomy.
+        options: Option<SpecOptions>
+        /// G2: keep the resolved gate as the project's gate action.
+        save_gate_action: bool
+        /// G3: the manual checks the person ran.
+        manual_checked: Vec<str>
+        /// G3.
+        next: Option<NextAction>
+    }
+    /// Back to the stage that produced the artifact, with this text for its agent.
+    Changes { reason: str }
+    Reject { reason: str }
+}
+
+/// A spec run with the content the GUI must not read from disk itself.
+@derive(Eq, Show)
+pub struct SpecRunDetail {
+    pub run: SpecRunView
+    pub spec: Option<str> = .None
+    pub research: Option<str> = .None
+    pub plan: Option<str> = .None
+    pub report: Option<str> = .None
+    pub exit: Option<str> = .None
+    /// Commands Forge runs, and the gate, as approved.
+    pub planned_checks: Vec<(str, str)> = []
+    /// Commands of `planned_checks` that prove several criteria at once, for G2.
+    pub shared_checks: Vec<str> = []
+    /// Manual validations from the spec, for G3.
+    pub manual_checks: Vec<str> = []
+}

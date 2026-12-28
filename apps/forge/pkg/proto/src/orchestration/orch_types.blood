@@ -1,0 +1,279 @@
+namespace proto
+
+// Orchestration ledger types. No I/O: the daemon loads rows, calls the policy functions and
+// performs effects. Nothing here chooses the next task, retries, or merges into a default branch.
+
+/// Bytes, checked before a copy is stored.
+pub const MAX_OBJECTIVE_BYTES: u64 = 8 * 1024
+pub const MAX_BRIEF_BYTES: u64 = 16 * 1024
+pub const MAX_TITLE_BYTES: u64 = 200
+pub const MAX_SPEC_BYTES: u64 = 32 * 1024
+pub const MAX_ACCEPTANCE_BYTES: u64 = 8 * 1024
+pub const MAX_SUMMARY_BYTES: u64 = 16 * 1024
+pub const MAX_VERIFICATION_BYTES: u64 = 4 * 1024
+pub const MAX_RESULT_FILE_BYTES: u64 = 1024 * 1024
+pub const MAX_MESSAGE_BYTES: u64 = 16 * 1024
+pub const MAX_BOARD_VALUE_BYTES: u64 = 16 * 1024
+pub const MAX_BOARD_KEYS: u64 = 256
+pub const MAX_BOARD_KEY_BYTES: u64 = 128
+/// `domain::orchestration::MAX_PROMPT_BYTES`; the protocol's own prompt cap has the bare name.
+pub const ORCHESTRATION_MAX_PROMPT_BYTES: u64 = 48 * 1024
+pub const MAX_CONTEXT_DIGEST_BYTES: u64 = 64 * 1024
+pub const INBOX_PAGE: u64 = 50
+pub const MIN_ID_PREFIX: u64 = 8
+
+pub const DEFAULT_MAX_ACTIVE_ATTEMPTS: u32 = 4
+pub const DEFAULT_MAX_TASKS: u32 = 32
+pub const DEFAULT_MAX_RUN_DEPTH: u32 = 2
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3
+pub const DEFAULT_STALL_AFTER_SECS: u64 = 900
+pub const WAITING_ATTENTION_SECS: u64 = 60
+pub const STARTING_ATTENTION_SECS: u64 = 90
+
+/// What an agent controller may do. A human caller is never limited by this.
+@derive(Copy, Eq, Show)
+pub enum IntegratePermission {
+    /// May not merge into the integration branch or open a pull request.
+    None
+    /// May merge into the integration branch. May not open a pull request.
+    Merge
+    /// May merge and open one pull request. Nothing in Forge merges that pull request.
+    Pr
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum RunStatus {
+    Active
+    Completed
+    Cancelled
+    Interrupted
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskStatus {
+    Pending
+    Ready
+    Active
+    Review
+    Accepted
+    Integrated
+    Blocked
+    Cancelled
+    Failed
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkMode {
+    /// Own worktree by default. One writer per workspace.
+    Write
+    /// Provider read-only mode. May share a checkout.
+    ReadOnly
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReportOutcome {
+    Done
+    Failed
+    Blocked
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttemptPhase {
+    Starting
+    Running
+    Reported
+    Rejected
+    Lost
+    Unrecognized
+}
+
+@derive(Copy, Eq, Show)
+pub enum LostReason {
+    ExitedWithoutReport
+    DaemonRestarted
+    Cancelled
+    SpawnFailed
+    Unrecognized
+}
+
+/// Who drives the run. `None` is a human at a shell.
+@derive(Eq, Show)
+pub enum ControllerSpec {
+    None
+    /// The calling session (`FORGE_SESSION_ID`).
+    SelfSession
+    Agent { provider_id: str, profile_id: Option<Id> }
+}
+
+@derive(Eq, Show)
+pub enum IntegrationPlacement {
+    /// New managed worktree `forge/run-<slug>` from `base`.
+    New
+    /// The controller's workspace, or the project's main checkout.
+    Current
+    Workspace(Id)
+}
+
+/// A controller's verdict. Retry is a new attempt, not a second write on the old one.
+@derive(Eq, Show)
+pub enum TaskDecision {
+    Accept { note: Option<str> }
+    Reject { feedback: str, retry: bool }
+    Cancel { kill: bool }
+    Unrecognized
+}
+
+@derive(Eq, Show)
+pub enum AttemptPlacement {
+    /// New managed worktree branched from the integration HEAD.
+    Worktree
+    /// The run's integration workspace.
+    Integration
+    /// The controller's workspace.
+    Same
+    Workspace(Id)
+}
+
+@derive(Eq, Show)
+pub struct Run {
+    pub id: Id
+    pub project_id: Id
+    pub objective: str
+    pub brief: str
+    pub brief_version: u64
+    pub controller_session_id: Option<Id>
+    pub integration_workspace_id: Option<Id>
+    pub base: Option<str>
+    pub parent_attempt_id: Option<Id>
+    pub status: RunStatus
+    pub revision: u64
+    pub created_at: Timestamp
+    pub updated_at: Timestamp
+    pub closed_at: Option<Timestamp>
+}
+
+@derive(Eq, Show)
+pub struct Task {
+    pub id: Id
+    pub run_id: Id
+    pub title: str
+    pub spec: str
+    pub acceptance: str
+    pub after: Vec<Id>
+    pub mode: WorkMode
+    pub allow_subruns: bool
+    pub status: TaskStatus
+    pub attempts_used: u32
+    pub revision: u64
+    pub created_at: Timestamp
+    pub updated_at: Timestamp
+    /// Feedback from the latest reject, included in the next attempt's prompt.
+    pub feedback: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct AttemptReport {
+    pub outcome: ReportOutcome
+    pub summary: str
+    pub verification: Option<str>
+    pub result_path: Option<str>
+    pub reported_head: Option<str>
+    pub dirty_at_report: bool
+    pub files_changed: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Attempt {
+    pub id: Id
+    pub task_id: Id
+    pub n: u32
+    pub session_id: Option<Id>
+    pub workspace_id: Option<Id>
+    pub branch: Option<str>
+    pub base_commit: Option<str>
+    pub provider_id: str
+    pub profile_id: Option<Id>
+    pub read_only: bool
+    pub phase: AttemptPhase
+    pub outcome: Option<ReportOutcome>
+    pub lost_reason: Option<LostReason>
+    pub report: Option<AttemptReport>
+    pub integrated_commit: Option<str>
+    pub created_at: Timestamp
+    pub settled_at: Option<Timestamp>
+}
+
+@derive(Eq, Show)
+pub struct BoardEntry {
+    pub run_id: Id
+    pub key: str
+    pub value_json: str
+    pub version: u64
+    pub updated_by: Option<Id>
+    pub updated_at: Timestamp
+}
+
+/// One run as a client reads it. Attention is derived, never stored.
+@derive(Eq, Show)
+pub struct RunView {
+    pub run: Run
+    pub tasks: Vec<Task>
+    pub attempts: Vec<Attempt>
+    pub attention: Vec<AttentionItem>
+    pub board_keys: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttentionKind {
+    Question
+    Reported
+    Waiting
+    Stalled
+    Starting
+    ExitedWithoutReport
+    IntegrationConflict
+    Unrecognized
+}
+
+@derive(Eq, Show)
+pub struct AttentionItem {
+    pub kind: AttentionKind
+    pub task_id: Option<Id>
+    pub attempt_id: Option<Id>
+    pub message_id: Option<Id>
+    pub text: Option<str>
+    pub outcome: Option<ReportOutcome>
+}
+
+/// Rails the daemon applies. The always-on rules are not fields here.
+@derive(Eq, Show)
+pub struct OrchestrationLimits {
+    pub max_active_attempts_per_run: u32 = DEFAULT_MAX_ACTIVE_ATTEMPTS
+    pub max_tasks_per_run: u32 = DEFAULT_MAX_TASKS
+    pub max_run_depth: u32 = DEFAULT_MAX_RUN_DEPTH
+    pub max_attempts_per_task: u32 = DEFAULT_MAX_ATTEMPTS
+    pub stall_after: std.time.Duration = std.time.Duration { ns: 900_000_000_000 }
+    pub waiting_attention_after: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+    pub starting_attention_after: std.time.Duration = std.time.Duration { ns: 90_000_000_000 }
+    pub agent_may_integrate: IntegratePermission = .Pr
+}
+
+/// A guard the daemon refused. `rail` is the stable suffix of `policy:<rail>`.
+@derive(Eq, Show)
+pub struct RailRefusal {
+    pub rail: str
+    pub message: str
+}
+
+/// How a launched agent reaches Forge: the `forge` MCP server the daemon registered in its
+/// launch, or `forgectl` in its shell.
+@derive(Copy, Eq, Show)
+pub enum ToolSurface {
+    Mcp
+    Cli
+}

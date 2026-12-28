@@ -1,0 +1,39 @@
+namespace proto
+
+// Golden bytes come from `crates/wire-gold`, which serializes the value with the daemon's own
+// `rmp_serde::to_vec_named`.
+
+priv fn gold_hex(raw: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}
+
+priv fn gold_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else { c - 'a' + 10 }
+}
+
+priv fn gold_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        out.push((gold_nibble(hex.byte(i)) << 4) | gold_nibble(hex.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+/// A document over the golden bytes, for a decoder to read from its root.
+priv fn gold_doc(hex: str) -> msgpack.Doc fails { DecodeError } { orch_doc(gold_bytes(hex))? }
+
+priv fn gold_id(text: str) -> Id { Id.parse(text) }
+
+priv fn gold_ts(text: str) -> Timestamp { Timestamp { text: text.clone() } }
+
+test "the golden helpers round-trip bytes" {
+    assert gold_hex(gold_bytes("00ff7fa1")) == "00ff7fa1"
+}

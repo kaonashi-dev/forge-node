@@ -1,0 +1,20 @@
+namespace proto
+
+priv fn board_gold(hex: str, value: BoardEntry) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert BoardEntry.decode(d, d.root())? == value
+}
+
+test "a board entry matches the daemon's bytes" {
+    board_gold("86a672756e5f6964c4100198a1b2000070008000000000000001a36b6579b66465636973696f6e2f6578706f72742d666f726d6174aa76616c75655f6a736f6eb17b226d6f6465223a2273747265616d227da776657273696f6e03aa757064617465645f6279c4100198a1b2000070008000000000000002aa757064617465645f6174b4323032362d31322d32385431323a30303a30305a", BoardEntry {
+        run_id: gold_id("0198a1b2-0000-7000-8000-000000000001"), key: "decision/export-format", value_json: "{\"mode\":\"stream\"}"
+        version: 3, updated_by: .Some(gold_id("0198a1b2-0000-7000-8000-000000000002")), updated_at: gold_ts("2026-12-28T12:00:00Z")
+    })?
+    board_gold("86a672756e5f6964c4100198a1b2000070008000000000000001a36b6579a16baa76616c75655f6a736f6ea131a776657273696f6e00aa757064617465645f6279c0aa757064617465645f6174bb323032362d31322d32385431323a30303a30302e352b30313a3030", BoardEntry {
+        run_id: gold_id("0198a1b2-0000-7000-8000-000000000001"), key: "k", value_json: "1", version: 0, updated_by: .None
+        updated_at: gold_ts("2026-12-28T12:00:00.5+01:00")
+    })?
+}

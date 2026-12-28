@@ -1,0 +1,33 @@
+namespace proto
+
+// What an ADR or a technical doc of a draft-only run must declare in its `forge.doc/v1` block and
+// its sections, and the warnings G1 shows beside it. A draft-only spec is checked by `check_spec`.
+
+pub const DOC_SCHEMA: str = "forge.doc/v1"
+/// A doc past this is skimmed rather than read; a warning, never a refusal.
+pub const LONG_DOC_BYTES: u64 = 24 * 1024
+
+const DOC_ADR_READINESS: [str; 6] = ["context", "options", "decision", "consequences", "enforcement", "terminology"]
+const DOC_TECH_DOC_READINESS: [str; 7] = ["problem", "goals", "design", "contracts", "options", "risks", "terminology"]
+const DOC_ADR_SECTIONS: [str; 7] = ["Context", "Options considered", "Decision", "Consequences", "Enforcement", "Assumptions", "Out of scope"]
+const DOC_TECH_DOC_SECTIONS: [str; 8] = ["Problem", "Goals", "Design", "Contracts", "Options considered", "Risks", "Assumptions", "Out of scope"]
+
+/// The readiness categories a kind rates, in the order its prompt names them.
+pub fn readiness_categories(kind: DocKind) -> Vec<str> {
+    let out: Vec<str> = []
+    match kind {
+        .Adr => for name in DOC_ADR_READINESS { out.push(name.clone()) }
+        _ => for name in DOC_TECH_DOC_READINESS { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The `## ` sections a kind cannot leave out.
+pub fn required_sections(kind: DocKind) -> Vec<str> {
+    let out: Vec<str> = []
+    match kind {
+        .Adr => for name in DOC_ADR_SECTIONS { out.push(name.clone()) }
+        _ => for name in DOC_TECH_DOC_SECTIONS { out.push(name.clone()) }
+    }
+    out
+}

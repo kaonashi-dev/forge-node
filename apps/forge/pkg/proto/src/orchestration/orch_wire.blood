@@ -1,0 +1,22 @@
+namespace proto
+
+pub fn BoardEntry.encode(b: BoardEntry, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(6)
+    orch_put_id(mut w, "run_id", b.run_id)?
+    orch_put_text(mut w, "key", b.key)?
+    orch_put_text(mut w, "value_json", b.value_json)?
+    orch_put_u64(mut w, "version", b.version)?
+    orch_put_opt_id(mut w, "updated_by", b.updated_by)?
+    orch_put_ts(mut w, "updated_at", b.updated_at)?
+}
+
+pub fn BoardEntry.decode(d: msgpack.Doc, n: msgpack.Node) -> BoardEntry fails { DecodeError } {
+    BoardEntry {
+        run_id: orch_req_id(d, n, "run_id", 0)?
+        key: orch_req_text(d, n, "key", 1)?
+        value_json: orch_req_text(d, n, "value_json", 2)?
+        version: orch_req_u64(d, n, "version", 3)?
+        updated_by: orch_opt_id(d, n, "updated_by", 4)?
+        updated_at: orch_req_ts(d, n, "updated_at", 5)?
+    }
+}

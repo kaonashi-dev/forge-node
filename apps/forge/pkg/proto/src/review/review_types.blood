@@ -1,0 +1,533 @@
+namespace proto
+
+// Forge Review: a structured review of one workspace's changes. A run and its findings are
+// metadata the daemon persists; the diff, the pack and the reviewer's transcript never are.
+
+/// The built-in preset with no wording of its own: a run of it must bring instructions.
+pub const CUSTOM_PRESET: str = "custom"
+
+@derive(Eq, Show)
+pub enum ReviewTarget {
+    /// The working tree, uncommitted changes included, against the merge base with `base` (or the
+    /// default branch when none).
+    Workspace { workspace_id: Id, base: Option<str> }
+    /// A pull request's head, fetched into a private ref and reviewed against its merge base with
+    /// `base` (or the default branch when none). The checkout is not moved.
+    PullRequest { workspace_id: Id, number: u32, base: Option<str> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewStatus {
+    Queued
+    Running
+    Completed
+    Failed
+    Cancelled
+    /// The daemon stopped while the run was in flight.
+    Interrupted
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewStage {
+    Diff
+    Pack
+    Model
+    Validate
+}
+
+/// Declared most severe first: `P0 < P1 < P2 < Nit`.
+@derive(Copy, Eq, Ord, Show, Hash)
+pub enum Severity {
+    P0
+    P1
+    P2
+    /// A code smell, a misused language feature or syntax that could be simpler: shown, never
+    /// weighed in the score, the verdict or auto-approval.
+    Nit
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Block
+    Review
+    Ok
+}
+
+/// Sets the pack's caps; every tier runs one pass.
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    Quick
+    Standard
+    Deep
+}
+
+@derive(Eq, Show)
+pub struct Coverage {
+    pub included: Vec<str> = []
+    pub excluded: Vec<str> = []
+    /// Left out of the pack by the tier's caps.
+    pub truncated: Vec<str> = []
+    pub redactions: u32 = 0
+    pub notes: Vec<str> = []
+    /// The ids of the project rules that entered the pack.
+    pub rules: Vec<str> = []
+    /// Fingerprints the reviewer reported that validation left out. At most 200.
+    pub withheld: Vec<str> = []
+    /// Findings dropped because their path or evidence could not be checked against the diff.
+    pub unverified: u32 = 0
+    /// Findings the reviewers proposed, before validation dropped any.
+    pub proposed: u32 = 0
+    /// Dropped from a `forge.review/v2` answer for want of a `reachability`.
+    pub without_reachability: u32 = 0
+    /// The parallel reviewers' hypotheses, in launch order, each with why it was chosen.
+    pub hypotheses: Vec<HypothesisChoice> = []
+    /// What the change's description puts out of scope, as the reviewers were given it; at most 2 KiB.
+    pub acknowledged_scope: Option<str> = .None
+    /// Where the pack's statement of what the change is for came from; none when the reviewers
+    /// inferred it.
+    pub intent: Option<IntentCoverage> = .None
+    /// New findings on lines the previous run of the lineage reviewed unchanged.
+    pub late: Option<u32> = .None
+}
+
+@derive(Eq, Show)
+pub struct IntentCoverage {
+    /// Such as `pull request title`, `pull request description`, `3 commit message(s)`.
+    pub sources: Vec<str> = []
+    pub bytes: u32 = 0
+    /// Something stated was left out: a budget, a cap on commits or a cut body.
+    pub truncated: bool = false
+}
+
+/// One reviewer's hypothesis and why the run hunts it.
+@derive(Eq, Show)
+pub struct HypothesisChoice {
+    pub hypothesis: Hypothesis
+    /// One of the `HYPOTHESIS_*` reasons, or the diff signals that chose it, such as
+    /// `diff: cancel ×3, drop ×1`.
+    pub reason: str
+}
+
+pub const HYPOTHESIS_REQUESTED: str = "requested"
+pub const HYPOTHESIS_DEFAULT_ORDER: str = "default order"
+pub const HYPOTHESIS_STATED_INTENT: str = "stated intent"
+pub const HYPOTHESIS_GENERALIST: str = "generalist"
+pub const HYPOTHESIS_REPOSITORY: str = "repository"
+/// A risk family the approved spec covers with criteria.
+pub const HYPOTHESIS_SPEC_RISK: str = "approved spec risk"
+
+/// How a finding's defect is reached.
+@derive(Copy, Eq, Show, Hash)
+pub enum ReachabilityKind {
+    /// A normal operation reaches it.
+    Automatic
+    /// A plausible sequence of events reaches it.
+    Sequence
+    /// Input the repository or a caller controls reaches it.
+    Adversarial
+}
+
+@derive(Eq, Show)
+pub struct Reachability {
+    pub kind: ReachabilityKind
+    /// One sentence naming the operation, sequence or input.
+    pub trigger: str
+}
+
+/// One hypothesis a run explored and how many of its findings stand.
+@derive(Eq, Show)
+pub struct Explored {
+    pub hypothesis: Hypothesis
+    pub reason: str
+    pub findings: u64
+    /// Why its reviewer gave no answer (timed out, failed, rejected); none when it answered.
+    pub uncovered: Option<str>
+}
+
+/// Starts the coverage note of a hypothesis whose reviewer gave no answer: `<prefix><name>: <reason>`.
+pub const UNCOVERED_NOTE: str = "hypothesis_uncovered: "
+
+/// Compact on purpose: it is what `ReviewUpdated` carries, so it holds no findings.
+@derive(Eq, Show)
+pub struct ReviewRun {
+    pub id: Id
+    pub workspace_id: Id
+    pub target: ReviewTarget
+    pub head_oid: str
+    pub base_oid: Option<str>
+    pub tier: Tier
+    /// The resolved preset id.
+    pub preset: str
+    pub provider: str
+    pub status: ReviewStatus
+    pub stage: Option<ReviewStage>
+    pub summary: str
+    /// `0.0..=5.0` in steps of `0.5`.
+    pub score: Option<f32>
+    pub verdict: Option<Verdict>
+    pub error: Option<str>
+    /// The reviewer agent session, once launched.
+    pub session_id: Option<Id>
+    pub coverage: Coverage
+    pub created_at: Timestamp
+    pub finished_at: Option<Timestamp>
+    /// The workspace's branch when the run started; none when detached.
+    pub branch: Option<str> = .None
+    /// A workspace review's working tree, written as a tree object when it was reviewed.
+    pub tree_oid: Option<str> = .None
+    /// At most two, generated from the reviewed diff and the codebase graph.
+    pub diagrams: Vec<Diagram> = []
+    /// `[review.auto_approve]` would let it through; never acted on by Forge.
+    pub auto_approvable: bool = false
+    /// Reviewer agents launched; `1` is the single v1 reviewer.
+    pub reviewers: u8 = 1
+    pub schema_version: SchemaVersion = .V1
+    pub sandbox_run_id: Option<str> = .None
+}
+
+/// The answer format the run asked its reviewers for.
+@derive(Copy, Eq, Show)
+pub enum SchemaVersion {
+    V1
+    V2
+}
+
+/// How long completed runs of one tier took, wall clock.
+@derive(Eq, Show)
+pub struct TierLatency {
+    pub tier: Tier
+    pub runs: u32
+    pub p50_secs: u64
+    pub p95_secs: u64
+}
+
+/// Forge Review's own numbers. Each rate is a percentage, none with nothing to measure.
+@derive(Eq, Show)
+pub struct ReviewStats {
+    pub runs: u32
+    pub latency: Vec<TierLatency>
+    /// Graph queries answered from a stored graph against rebuilds, since the daemon started.
+    pub graph_hit_rate: Option<f32>
+    /// Hypotheses with at least one kept finding, over the reviewers of every multi-reviewer run.
+    pub hypothesis_coverage: Option<f32>
+    /// Kept findings that say how they are reached, over every finding the reviewers proposed.
+    pub reachability_rate: Option<f32> = .None
+    /// New findings on code the previous run of their lineage already reviewed unchanged.
+    pub late_rate: Option<f32> = .None
+    /// Completed runs with a finding that cites the knowledge base.
+    pub kb_hit_rate: Option<f32>
+    /// Sandbox-linked runs with a failed target.
+    pub sandbox_checks_failure_rate: Option<f32>
+    pub kb_bytes: u64
+}
+
+/// One target of a sandbox run.
+@derive(Eq, Show)
+pub struct SandboxTarget {
+    pub name: str
+    /// None when it was killed by its timeout or a signal.
+    pub exit_code: Option<i32>
+    pub duration_ms: u64
+    pub timed_out: bool = false
+    /// The last 8 KiB of each, redacted.
+    pub stdout: str
+    pub stderr: str
+}
+
+/// `.forge/review/checks.toml`'s targets run once, for a review or by hand.
+@derive(Eq, Show)
+pub struct SandboxRun {
+    pub id: str
+    pub workspace_id: Id
+    pub review_id: Option<Id> = .None
+    pub targets: Vec<SandboxTarget>
+    /// Why nothing ran, or why the run stopped early.
+    pub error: Option<str> = .None
+    /// The SHA-256 of a `checks.toml` that did not run because the project has not approved it.
+    pub unapproved_hash: Option<str> = .None
+    pub started_at: Timestamp
+    pub finished_at: Option<Timestamp> = .None
+}
+
+/// One file of a project's review knowledge base.
+@derive(Eq, Show)
+pub struct KbFile {
+    /// `architecture.md`, `patterns.json`, `learned-rules.md` or `false-positives.json`.
+    pub file: str
+    pub content: str
+    /// `daemon`, `user`, or `derived` for the two read off feedback.
+    pub source: str
+    pub updated_at: Option<Timestamp> = .None
+}
+
+/// A run's reviewers: `count` agents (none takes `[review] reviewers`), or one per listed hypothesis.
+@derive(Eq, Show)
+pub struct ReviewerOptions {
+    pub reference: Option<str> = .None
+    pub count: Option<u8> = .None
+    pub hypotheses: Vec<Hypothesis> = []
+}
+
+/// What a `StartReview` asked for, with the daemon's model, effort and reviewer count filled in:
+/// enough to start the same review again.
+@derive(Eq, Show)
+pub struct ReviewRequest {
+    pub tier: Option<Tier> = .None
+    pub preset: Option<str> = .None
+    pub instructions: Option<str> = .None
+    pub options: AgentLaunchOptions = AgentLaunchOptions {}
+    pub reviewers: ReviewerOptions = ReviewerOptions {}
+    pub profile_id: Option<Id> = .None
+}
+
+/// What one reviewer hunts for; on the wire its name, so a name no build knows reads back as
+/// `Repository`.
+@derive(Eq, Ord, Show, Hash)
+pub enum Hypothesis {
+    RaceCondition
+    AuthBypass
+    RetryNesting
+    BrokenContract
+    DefaultMismatch
+    ResourceLeak
+    ErrorSwallow
+    NPlusOneQuery
+    MissingValidation
+    DeadCode
+    InconsistentPattern
+    CrossLayerMismatch
+    MissingTest
+    MigrationGap
+    ConfigDrift
+    UntrustedRepoInput
+    MemoryDiskDrift
+    LifecycleCancelRetry
+    TransitionCleanup
+    /// Money handled as money: amounts, currencies, ledgers, payments.
+    MoneyFlow
+    PerformanceRegression
+    TransactionAtomicity
+    Idempotency
+    SensitiveDataExposure
+    BackwardCompatibility
+    BlockingIO
+    UnboundedGrowth
+    StateMachineViolation
+    TestQuality
+    DataIsolation
+    TimeAndDate
+    ObservabilityGap
+    IntentGap
+    /// The swarm's generalist: any defect in an enabled category, and every rule.
+    Correctness
+    /// A specialist a repository defines in `.forge/review/reviewers/`.
+    Repository(str)
+}
+
+pub const MAX_HYPOTHESIS_NAME: u64 = 40
+
+/// Anchored on the new side of the diff.
+@derive(Eq, Show)
+pub struct Finding {
+    /// Position within its run.
+    pub id: u32
+    /// Stable across line moves: path, category, rule and evidence only.
+    pub fingerprint: str
+    pub path: str
+    /// 1-based; none is a finding about the file as a whole.
+    pub line: Option<u32>
+    pub end_line: Option<u32>
+    pub severity: Severity
+    pub category: str
+    pub rule_id: Option<str>
+    /// `0.0..=1.0`.
+    pub confidence: f32
+    pub title: str
+    pub body: str
+    /// Copied literally from the new code; what the anchor was checked against.
+    pub evidence: str
+    pub suggestion: Option<str>
+    pub lineage: Lineage = .New
+    /// Read from the feedback table, never stored with the finding.
+    pub reaction: Option<FindingReaction> = .None
+    pub decision: Option<FindingDecision> = .None
+    pub decision_reason: Option<str> = .None
+    /// The hypothesis of the reviewer that reported it; none for a single reviewer.
+    pub hypothesis: Option<Hypothesis> = .None
+    /// The knowledge-base section it cites: `architecture.md#<section>`.
+    pub kb_ref: Option<str> = .None
+    /// Required of a `forge.review/v2` answer; a v1 reviewer may leave it out.
+    pub reachability: Option<Reachability> = .None
+}
+
+/// Against the previous run of the same lineage; a run with none marks every finding `New`.
+@derive(Copy, Eq, Show)
+pub enum Lineage {
+    New
+    Persisting
+}
+
+@derive(Copy, Eq, Show)
+pub enum FindingReaction {
+    Up
+    Down
+}
+
+pub const MAX_DECISION_REASON_BYTES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum FindingDecision {
+    Fix
+    Accepted
+    FalsePositive
+}
+
+@derive(Copy, Eq, Show)
+pub enum SuppressionKind {
+    Rule
+    Category
+    Fingerprint
+}
+
+/// Derived from a project's dismissals; never stored.
+@derive(Eq, Show)
+pub struct ReviewSuppression {
+    pub kind: SuppressionKind
+    /// The rule id, the category or the fingerprint.
+    pub value: str
+    /// Set for a fingerprint: only a finding at the dismissed severity is suppressed.
+    pub severity: Option<Severity>
+    pub reason: str
+}
+
+/// `.forge/review/` of one workspace's working tree, answering `GetReviewConfig`.
+@derive(Eq, Show)
+pub struct ReviewSettings {
+    pub context: str = ""
+    /// Resolved, so always one of `presets`.
+    pub default_preset: str
+    /// The built-ins, then the repository's; one that replaces a built-in is listed once.
+    pub presets: Vec<ReviewPreset>
+    pub rules: Vec<ReviewRule>
+    pub errors: Vec<str>
+    /// The workspace's project's, derived from its feedback.
+    pub suppressions: Vec<ReviewSuppression> = []
+    /// `.forge/review/reviewers/`: the hypotheses this repository adds, by name.
+    pub reviewers: Vec<str> = []
+    /// The skills every review of this workspace names: the daemon's, then the repository's.
+    pub skills: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ReviewPreset {
+    pub id: str
+    pub name: str
+    /// One line for the picker; empty when the preset file gives none.
+    pub detail: str = ""
+    pub tier: Option<Tier>
+}
+
+/// A rule without its body.
+@derive(Eq, Show)
+pub struct ReviewRule {
+    pub id: str
+    pub title: str
+    /// The most severe level a finding under this rule may carry.
+    pub severity: Severity
+    pub category: str
+    pub scope: Vec<str>
+    pub enabled: bool
+}
+
+@derive(Copy, Eq, Ord, Show, Hash)
+pub enum NodeKind {
+    File
+    Function
+    Class
+    Variable
+    /// A call nothing in the project defines, one node per name.
+    ExternalCall
+}
+
+@derive(Copy, Eq, Ord, Show, Hash)
+pub enum EdgeKind {
+    Calls
+    Imports
+    Uses
+    Declares
+    Inherits
+    Defines
+}
+
+/// One node of a project's codebase graph, as a query answers it.
+@derive(Eq, Show)
+pub struct GraphNode {
+    pub kind: NodeKind
+    /// Empty for an external call.
+    pub path: str
+    pub name: str
+    /// 1-based line of the declaration; `0` for a file or an external call.
+    pub line: u32
+    pub signature: str = ""
+}
+
+@derive(Eq, Show)
+pub enum GraphQuery {
+    Callers(str)
+    Callees(str)
+    Similar(str)
+    Path(str, str)
+    Imports(str)
+    ExternalCalls(str)
+}
+
+@derive(Eq, Show)
+pub struct GraphStats {
+    pub nodes: u32 = 0
+    pub edges: u32 = 0
+    /// Files parsed by this build; an incremental build parses only what changed.
+    pub parsed: u32 = 0
+    /// Files listed but not parsed (over a budget, unreadable).
+    pub skipped: Vec<str> = []
+    pub git_oid: str = ""
+    /// What the build could not do besides the graph, such as writing `cache.bin`.
+    pub notes: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphFormat {
+    Dot
+    Mermaid
+}
+
+@derive(Copy, Eq, Ord, Show, Hash)
+pub enum DiagramKind {
+    Sequence
+    Er
+    Class
+    Flow
+}
+
+/// Forge's own diagram, drawn by the GUI and exportable to mermaid. A sequence's nodes are its
+/// participants in order and its edges its messages in order; an entity's label is its name,
+/// then one field per line.
+@derive(Eq, Show)
+pub struct Diagram {
+    pub kind: DiagramKind
+    pub title: str
+    pub nodes: Vec<DiagramNode>
+    pub edges: Vec<DiagramEdge>
+}
+
+@derive(Eq, Show)
+pub struct DiagramNode {
+    pub id: str
+    pub label: str
+}
+
+@derive(Eq, Show)
+pub struct DiagramEdge {
+    pub from: str
+    pub to: str
+    pub label: str = ""
+}
