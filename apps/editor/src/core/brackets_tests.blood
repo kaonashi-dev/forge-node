@@ -1,0 +1,40 @@
+namespace editor
+
+priv fn bracket_fixture(body: str) -> (Text, Syntax) { (Text.new(body.clone()), Syntax.parse(body, .Rust)) }
+
+test "a caret on an opener finds its closer" {
+    let (text, syntax) = bracket_fixture("fn f(a: (u8, u8)) {}")
+    assert bracket_matching(text, syntax, 4) == .Some((4, 16))
+    assert bracket_matching(text, syntax, 8) == .Some((8, 15))
+}
+
+test "a caret after a closer finds its opener" {
+    let (text, syntax) = bracket_fixture("fn f(a: (u8, u8)) {}")
+    assert bracket_matching(text, syntax, 17) == .Some((4, 16))
+}
+
+test "brackets in strings and comments are not pairs" {
+    let (text, syntax) = bracket_fixture("let s = \"(\";\nfn f() {}\n")
+    assert bracket_matching(text, syntax, 9) == .None
+    let (text2, syntax2) = bracket_fixture("fn f(/* ) */) {}")
+    assert bracket_matching(text2, syntax2, 4) == .Some((4, 12))
+}
+
+test "an unmatched bracket answers nothing" {
+    let (text, syntax) = bracket_fixture("fn f(a")
+    assert bracket_matching(text, syntax, 4) == .None
+    let (text2, syntax2) = bracket_fixture("a)")
+    assert bracket_matching(text2, syntax2, 2) == .None
+}
+
+test "a caret nowhere near a bracket answers nothing" {
+    let (text, syntax) = bracket_fixture("let x = 1;")
+    assert bracket_matching(text, syntax, 4) == .None
+}
+
+test "the scan gives up past its budget" {
+    let body = "("
+    body.push(std.text.repeat("x", BRACKET_MAX_SCAN_BYTES + 16))
+    let (text, syntax) = bracket_fixture(body)
+    assert bracket_matching(text, syntax, 0) == .None
+}

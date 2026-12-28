@@ -1,0 +1,104 @@
+namespace editor
+
+// Grapheme and display-cell conversions over byte offsets. A wide grapheme takes two cells, a
+// combining mark none, and a tab as many as the next stop. These never paint.
+
+/// Columns a tab advances to.
+pub const TAB_WIDTH: u64 = 4
+
+/// Cells one grapheme occupies when it starts at display column `cell`. A control character counts
+/// as one because it is drawn as a control picture, never emitted: a file's `ESC` must not become a
+/// terminal command. CR LF is one grapheme of one cell.
+pub fn grapheme_width(grapheme: str, cell: u64) -> u64 {
+    if grapheme == "\t" { return TAB_WIDTH - cell % TAB_WIDTH }
+    if grapheme.is_empty() { return 0 }
+    if metrics_is_control(std.text.decode_char(grapheme, 0).c) { return 1 }
+    std.text.grapheme_width(grapheme)
+}
+
+/// The control character of a single-control grapheme, or `None`.
+pub fn single_control(grapheme: str) -> Option<std.text.Char> {
+    if grapheme.is_empty() { return .None }
+    let first = std.text.decode_char(grapheme, 0)
+    if first.len == grapheme.len() && metrics_is_control(first.c) { .Some(first.c) } else { .None }
+}
+
+/// General category Cc.
+pub fn metrics_is_control(c: std.text.Char) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+pub fn grapheme_count(line: str) -> u64 { std.text.grapheme_count(line) }
+
+/// Display column of a byte column within `line`.
+pub fn display_column(line: str, byte_column: u64) -> u64 {
+    if ascii_display_column(line, byte_column) is .Some(cell) { return cell }
+    segmented_display_column(line, byte_column)
+}
+
+priv fn segmented_display_column(line: str, byte_column: u64) -> u64 {
+    let cell: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && at < byte_column {
+        let next = std.text.next_grapheme(line, at)
+        let g: view str = line[at..next]
+        cell += grapheme_width(g, cell)
+        at = next
+    }
+    cell
+}
+
+/// `display_column` without segmenting, for a prefix of plain ASCII. The byte at `byte_column` is
+/// checked too: a combining mark after the prefix would join its last character into one grapheme. A
+/// newline anywhere declines, because CR LF is the one ASCII pair that segments as one grapheme.
+priv fn ascii_display_column(line: str, byte_column: u64) -> Option<u64> {
+    let end = std.num.min(byte_column, line.len())
+    let checked = std.num.min(end + 1, line.len())
+    let tabs = false
+    for i in 0..checked {
+        let b = line.byte(i)
+        if b >= 128 || b == '\n' { return .None }
+        if i < end && b == '\t' { tabs = true }
+    }
+    if !tabs { return .Some(end) }
+    let cell: u64 = 0
+    for i in 0..end {
+        if line.byte(i) == '\t' { cell += TAB_WIDTH - cell % TAB_WIDTH } else { cell += 1 }
+    }
+    .Some(cell)
+}
+
+/// Byte column whose display column is nearest to `target`, rounded down so a vertical move never
+/// lands inside a wide grapheme.
+pub fn byte_column_for_display(line: str, target: u64) -> u64 {
+    let cell: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let next = std.text.next_grapheme(line, at)
+        let g: view str = line[at..next]
+        let width = grapheme_width(g, cell)
+        if cell + width > target { return at }
+        cell += width
+        at = next
+    }
+    line.len()
+}
+
+/// Byte offset of the grapheme boundary before `offset` within `line`.
+pub fn previous_boundary(line: str, offset: u64) -> u64 {
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && at < offset {
+        last = at
+        at = std.text.next_grapheme(line, at)
+    }
+    last
+}
+
+/// Byte offset of the grapheme boundary after `offset` within `line`.
+pub fn next_boundary(line: str, offset: u64) -> u64 {
+    let at: u64 = 0
+    while at < line.len() {
+        if at > offset { return at }
+        at = std.text.next_grapheme(line, at)
+    }
+    line.len()
+}

@@ -58,7 +58,8 @@ forge-blood (GUI) ──UDS + MessagePack──►  forge-daemon  ◄── forg
 Backend complete and tested (`scripts/dev check` is the gate). The GUI is the
 Blood client (`apps/blood`), macOS only: it connects to or starts the daemon,
 renders and drives a live PTY, launches the installed agent TUIs and reattaches
-after disconnects. Reference smoke tests cover real agents, `vim`, `htop`,
+after disconnects. Text is edited in `forge-editor`, also Blood (`apps/editor`),
+which the daemon runs as a session. Reference smoke tests cover real agents, `vim`, `htop`,
 reconnect and the ≤33 ms byte-to-grid budget. There is no Linux GUI; the daemon
 and `forgectl` still build there. `forge-daemon dump` is not
 wired; `forge-daemon stats` is a live `GetStats` read. See

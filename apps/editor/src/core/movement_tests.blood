@@ -1,0 +1,76 @@
+namespace editor
+
+test "horizontal movement crosses lines and whole graphemes" {
+    let body = Text.new("a🇪🇸\nb")
+    let flag = "🇪🇸".len()
+    assert move_right(body, 0) == 1
+    assert move_right(body, 1) == 1 + flag
+    assert move_right(body, 1 + flag) == 1 + flag + 1
+    assert move_left(body, 1 + flag + 1) == 1 + flag
+    assert move_left(body, 0) == 0
+}
+
+test "the goal column survives a short line" {
+    let body = Text.new("abcdef\nx\nabcdef")
+    let (offset, goal) = move_vertical(body, 5, 1, .None)
+    assert goal == 5
+    assert body.line_col(offset) == LineCol.new(1, 1)
+    let (offset, _) = move_vertical(body, offset, 1, .Some(goal))
+    assert body.line_col(offset) == LineCol.new(2, 5)
+}
+
+test "vertical movement lands on a grapheme start" {
+    let body = Text.new("a中b\nxxxx")
+    let (offset, _) = move_vertical(body, body.len(), -1, .Some(2))
+    assert offset == 1
+}
+
+test "a crlf line end stops before the carriage return" {
+    let body = Text.new("ab\r\ncd")
+    assert move_line_end(body, 0) == 2
+    assert move_right(body, 2) == 4
+}
+
+test "words step over separators but stop at a line break" {
+    let body = Text.new("one  two\nthree")
+    assert move_word_right(body, 0) == 5
+    assert move_word_right(body, 5) == 9
+    assert move_word_right(body, 9) == 14
+    assert move_word_left(body, 8) == 5
+    assert move_word_left(body, 5) == 0
+    assert move_word_left(body, 9) == 5
+}
+
+test "a camel case identifier is one word" {
+    // Humps and underscores stay inside the word. A dot is a boundary.
+    let body = Text.new("export enum PayinEvents {\n  CHECKOUT_INFO_UPDATED = 'payin.processing',\n")
+    let name = body.as_str().find("PayinEvents")?
+    let between = name + "Payin".len()
+    assert word_span(body, between) == (name, name + "PayinEvents".len())
+    let constant = body.as_str().find("CHECKOUT_INFO_UPDATED")?
+    assert word_span(body, constant + 8) == (constant, constant + "CHECKOUT_INFO_UPDATED".len())
+    let dotted = body.as_str().find("payin.processing")?
+    let after_dot = dotted + "payin.".len()
+    assert word_span(body, dotted) == (dotted, dotted + "payin".len())
+    assert word_span(body, after_dot) == (after_dot, after_dot + "processing".len())
+}
+
+test "home toggles between the indent and the margin" {
+    let body = Text.new("    value")
+    assert move_line_first_non_blank(body, 9) == 4
+    assert move_line_first_non_blank(body, 4) == 0
+}
+
+test "a line span includes the terminator when one exists" {
+    let body = Text.new("a\nb\nc")
+    assert line_span(body, Selection.caret(0)) == (0, 2)
+    assert line_span(body, Selection.new(0, 3)) == (0, 4)
+    assert line_span(body, Selection.caret(4)) == (4, 5)
+}
+
+test "leading space counts ASCII and Unicode blanks but not other control bytes" {
+    assert leading_space_bytes(" \t\r\x0B\x0Cx") == 5
+    assert leading_space_bytes("\u{00A0}\u{3000} y") == 6
+    assert leading_space_bytes("\x1Cz") == 0
+    assert leading_space_bytes("   ") == 3
+}

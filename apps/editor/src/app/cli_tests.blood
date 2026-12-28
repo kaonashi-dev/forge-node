@@ -1,0 +1,50 @@
+namespace editor
+
+test "parses a path and the read-only flag" {
+    assert cli_parse(["--read-only", "src/main.rs"]) == .Ok(.Edit(CliOptions { path: "src/main.rs", read_only: true }))
+}
+
+test "a double dash ends options" {
+    assert cli_parse(["--", "--read-only"]) == .Ok(.Edit(CliOptions { path: "--read-only" }))
+}
+
+test "rejects unknown options and extra paths" {
+    assert cli_parse(["--wat", "a.rs"]).is_err()
+    assert cli_parse(["a.rs", "b.rs"]).is_err()
+    let none: Vec<str> = []
+    assert cli_parse(none).is_err()
+}
+
+test "a line arrives as a plus number or a flag" {
+    let forms: Vec<Vec<str>> = [["+12", "a.rs"], ["--line", "12", "a.rs"]]
+    for form in forms {
+        assert cli_parse(form) == .Ok(.Edit(CliOptions { path: "a.rs", line: .Some(12) }))
+    }
+    assert cli_parse(["+0", "a.rs"]).is_err()
+    assert cli_parse(["--line", "a.rs"]).is_err()
+}
+
+test "control is not a path" {
+    // `--control` names the socket; the positional stays the display path the daemon named.
+    let args: Vec<str> = ["--control", "/tmp/forge-editor.sock", "--read-only", "+9", "harness/tsconfig.json"]
+    assert cli_parse(args) == .Ok(.Edit(CliOptions { path: "harness/tsconfig.json", read_only: true, line: .Some(9), control: .Some("/tmp/forge-editor.sock") }))
+    assert cli_parse(["--control"]).is_err()
+    assert cli_parse(["--control", "s.sock"]).is_err()
+    assert cli_parse(["--control", "s.sock", "a.rs"]) == .Ok(.Edit(CliOptions { path: "a.rs", control: .Some("s.sock") }))
+}
+
+test "headless is an integrated mode only" {
+    assert cli_parse(["--control", "s.sock", "--headless", "a.rs"]) == .Ok(.Edit(CliOptions { path: "a.rs", control: .Some("s.sock"), headless: true }))
+    assert cli_parse(["--headless", "a.rs"]).is_err()
+}
+
+test "help and version do not need a path" {
+    assert cli_parse(["--help"]) == .Ok(.Help)
+    assert cli_parse(["-V"]) == .Ok(.Version)
+}
+
+test "the usage starts with the name and ends with a newline" {
+    assert CLI_USAGE.starts_with("forge-editor — terminal editor")
+    assert CLI_USAGE.ends_with("Print the version and exit.\n")
+    assert CLI_USAGE.contains("\n  forge-editor [--read-only]")
+}

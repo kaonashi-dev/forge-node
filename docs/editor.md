@@ -1,16 +1,21 @@
 # Editor
 
-Three crates build the editor:
+`forge-editor` is a Blood program in `apps/editor` (layout and commands in its
+[README](../apps/editor/README.md)):
 
-- `crates/editor-core` is the document model — text, selection, transactions,
-  history, versions, search. It owns no terminal, no filesystem and no Forge
-  type. Mutations are validated transactions: `Document::apply` enforces
-  read-only for user edits; `reload_clean` lets read-only views follow disk
-  while refusing unsaved changes. Both enforce the byte budget, versions and undo.
-- `crates/editor-cli` builds `forge-editor`, the standalone binary: argument
-  parsing, a bounded read, raw mode, key bindings and the viewport.
-- `crates/editor-control` owns the independent daemon–editor control wire,
-  including integrated buffer reads, saves and DOM view frames.
+- `src/core` is the document model — text, selection, transactions, history,
+  versions, search and the grammar scanner. It owns no terminal, no filesystem
+  and no Forge type. Mutations are validated transactions: `Document.apply`
+  enforces read-only for user edits; `Document.reload_clean` lets read-only
+  views follow disk while refusing unsaved changes. Both enforce the byte
+  budget, versions and undo.
+- `src/app` and `src/host` are the binary: argument parsing, a bounded read,
+  raw mode, key bindings, the viewport and the control socket.
+- `src/control` is the editor's codec for the daemon–editor control wire, which
+  carries integrated buffer reads, saves and DOM view frames. The daemon's side
+  is `crates/editor-control`, which owns the framing, the version and the
+  message set; the two are byte-compatible, and `scripts/generate.ts` copies the
+  version and caps from the crate.
 
 The integrated editor uses the same engine through a private control channel.
 `[editor] surface = "dom"`, the default, paints bounded view frames from a
@@ -22,8 +27,9 @@ surface (`preview_kind` in `apps/blood/src/files/preview/preview.blood`).
 ## Run it
 
 ```sh
-cargo run -p editor-cli --bin forge-editor -- path/to/file.rs
-cargo run -p editor-cli --bin forge-editor -- +42 path/to/file.rs
+scripts/dev editor build
+apps/editor/target/forge-editor path/to/file.rs
+apps/editor/target/forge-editor +42 path/to/file.rs
 ```
 
 It is standalone by design: no daemon, no GUI, no network and no Node are
@@ -44,11 +50,13 @@ What happens then:
   binary file or one past the 2 MiB budget — then spawns `forge-editor` under
   the daemon's PTY as a `SessionKind::Editor` session. `[editor] executable`
   names the binary; otherwise it is `forge-editor` on the resolved `PATH`,
-  then the binary next to this `forge-daemon` (the package layout). A
+  then the binary next to this `forge-daemon` (the package layout, and where
+  `scripts/dev daemon` builds it). A
   missing binary fails the spawn and never falls back to a shell.
 - The buffer travels over a private Unix socket named by `FORGE_EDITOR_CONTROL`,
   not through argv and not through the PTY: `crates/editor-control` owns the
-  framing, the version and the message set. `--control <socket>` is what selects
+  framing, the version and the message set, and `apps/editor/src/control`
+  speaks it. `--control <socket>` is what selects
   integrated mode, and in it the editor reads no disk at all — the text arrives
   in `Open`.
 - The editor publishes `path`, 1-based `line:column`, dirty and read-only back
@@ -73,10 +81,10 @@ header marks unsaved changes until the daemon confirms the save. Closing a live
 editor's tab asks first, because closing stops the process and the draft lives
 only there.
 
-**Colour is the grammar's.** `editor_core::Syntax` caches per-line spans and
+**Colour is the grammar's.** `Syntax` (`src/core/syntax.blood`) caches per-line spans and
 resumes scanning from the changed line until lexer state and text converge;
 a block comment can propagate damage beyond the visible window. The grammar comes from the
-extension (`Grammar::for_path`) and an unknown one stays plain — a wrong colour
+extension (`Grammar.for_path`) and an unknown one stays plain — a wrong colour
 is worse than none. Past 512 KiB the buffer is shown plain, which is what bounds
 the cost rather than merely spreading it. The scopes paint in the ANSI 16, so
 the reader's terminal theme is the theme.
@@ -94,7 +102,7 @@ lines is one change to a reader.
 **Autosave is the opener's preference, carried across.** It rides `Open` and
 `SetEditorAutosave` toggles it live; the daemon holds no opinion about it. The
 editor arms a one-second pause on a mutation and the main loop *waits on* that
-deadline (`Selector::wait_deadline`) rather than polling for it — a
+deadline (`editor_deadline` in `src/main.blood`) rather than polling for it — a
 sleep-and-check loop here is the defect `docs/performance.md` names. The
 deadline is re-checked when it fires, so a keystroke in between pushes the pause
 out, which is the whole point of waiting for stillness. A read-only buffer never
@@ -130,7 +138,7 @@ to `GetEditorConflict`, because two buffers on the broadcast channel are exactly
 the payload its bound exists to keep off. The `dom` pane then offers three
 answers — *keep mine* (`OverwriteEditorBuffer`), *take disk*
 (`ReloadEditorBuffer`) and *compare*, a bounded line diff of disk against the
-draft drawn in the pane (`editor/conflict.rs`).
+draft drawn in the pane (`apps/blood/src/files/editor`).
 
 A second open of a file that already has a live editor session becomes a
 `RevealInEditorSession` on that session — the caret moves in the tab that is
@@ -192,7 +200,7 @@ are described below. The daemon reads `editor.surface` only when it starts:
   and stays only because that is how every session is spawned and reaped.
 
 What changes is the *sink*, not the editor. The same `App`, the same key table,
-the same `editor-core` document and the same save-as-a-request. `render::draw`
+the same `src/core` document and the same save-as-a-request. `render_draw`
 is simply never called, and after each input burst the host publishes a window
 of lines instead:
 
@@ -200,7 +208,7 @@ of lines instead:
   text split into scoped spans, the caret, every selected range, the extra
   carets, folds and the decorations inside that window. Never the file: a
   ten-thousand-line buffer costs one window, which measures about 19 KB of Rust
-  with its colouring. A row's gutter (git mark, diagnostic level, fold arrow)
+  source with its colouring. A row's gutter (git mark, diagnostic level, fold arrow)
   travels *on the row*, because a mark list arriving on its own would point at
   lines that had already moved.
 - `DaemonMessage::SetView` is the surface saying which lines it has mounted,
@@ -218,10 +226,10 @@ a second convention living beside the first, which is how a caret ends up one
 cell left of where it was clicked next to a wide character.
 
 The decoration cache is an input to a window, and the TUI happens to fill it
-inside `take_frame`. `App::prepare_view` is what the headless host calls for the
+inside `App.take_frame`. `App.prepare_view` is what the headless host calls for the
 same reason, and without it a DOM surface shows no find hits and no bracket
 match at all. An open prompt travels on `EditorState::status` rather than on a
-status row nobody paints, built by the one `App::prompt_line` the TUI also uses.
+status row nobody paints, built by the one `App.prompt_line` the TUI also uses.
 
 Costs are clamped while the frame is built, never after it is encoded. The
 per-row caps bound one pathological line; `VIEW_ROW_BUDGET` is what bounds a
@@ -355,8 +363,8 @@ viewport — on the cell surface the caret follows only when the scroll would pu
 it off screen, and scrolling the DOM surface never moves it. Command-click and Ctrl-click ask where the
 identifier under the pointer is declared, the same request as F12. The cell
 surface reports Command as Control, because an SGR mouse report has no Command
-bit. The editor turns on mouse capture on entry
-(`EnableMouseCapture`), so a real terminal reports the events and the `cells`
+bit. The editor turns on SGR mouse reporting on entry
+(`screen_options` in `src/host/screen.blood`), so a real terminal reports the events and the `cells`
 pane forwards them as the same SGR reports the main terminal sends — the editor reads
 the mouse itself either way. Out of scope for now: middle-click paste, and a
 native right-click menu (the editor pane draws its own context menu,
@@ -422,8 +430,9 @@ native right-click menu (the editor pane draws its own context menu,
   clears it. A save confirms the snapshot it wrote, so a keystroke that lands
   during the write leaves the buffer dirty — which is the truth.
 - **Search limits are two different numbers.** 5 000 results are listed; a
-  replace-all scans past that and either rewrites every match or refuses and
-  rewrites none.
+  replace-all scans past that and rewrites every match, up to 200 000
+  (`MAX_REPLACE_MATCHES`). Past that it refuses and rewrites none, rather than
+  rewriting a prefix of the file.
 - **Rows, not frames.** A keystroke damages one line and the renderer repaints
   one row plus the status line — wrapped or not. With wrap on, a frame compares
   each visible line's row count against what is already on screen: a line that
@@ -473,11 +482,13 @@ native right-click menu (the editor pane draws its own context menu,
 
 ## Limits, and what replaces them
 
-- Regular-expression search is opt-in (`Ctrl-E`) and runs on `regex`, whose
-  guarantee is linear time in the haystack: there is no catastrophic
-  backtracking to time out against, so the budgets sit on the *pattern*, which
-  is the input a person can grow without bound — 1 KiB of source and a 1 MiB
-  compiled program, both refused before the allocation. A pattern that does not
+- Regular-expression search is opt-in (`Ctrl-E`) and runs on Blood's `regex`
+  package, whose guarantee is linear time in the haystack: there is no
+  catastrophic backtracking to time out against, so the budgets sit on the
+  *pattern*, which is the input a person can grow without bound — 1 KiB of
+  source and the package's compile budget on the program it names (a short
+  `(a{1000}){1000}` is refused), both before the allocation. A match is
+  leftmost-longest where an alternation could stop early: `a|ab` finds `ab`. A pattern that does not
   compile reports why and matches nothing, because one is invalid on the way to
   being valid while it is still being typed. `.` stops at a line break, an empty
   match is dropped (it would be returned once per byte and never advance a
@@ -529,7 +540,7 @@ native right-click menu (the editor pane draws its own context menu,
 
 ## Language
 
-The grammars `editor_core::Grammar` lists, chosen by the file name: its
+The grammars `Grammar` (`src/core/grammar.blood`) lists, chosen by the file name: its
 extension, plus a few basenames that have none (`.env`, `.env.*`, `Makefile`,
 `GNUmakefile`, `Dockerfile`, `Dockerfile.*`, `Containerfile`). Never by content:
 sniffing it would have to be undone the moment a person types, and a shebang is
@@ -560,7 +571,7 @@ dependency.
 
 Ten scopes. On the `dom` surface a row's spans carry the scope itself
 (`EditorScope`), and the pane paints it with the active theme's `editor.scopes`
-colours from `themes.json` (`editor/theme.rs`). The TUI paints them as the
+colours from `themes.json` (`ed_ink` in `apps/blood/src/files/editor/view.blood`). The TUI paints them as the
 ANSI 16 below, and that is not a limitation on the `cells` surface: the GUI
 resolves those slots through the active theme's `ansi` palette, so a keyword
 lands on the theme's own magenta without a truecolour side-channel. Standalone
@@ -750,14 +761,13 @@ how a person narrows what they meant.
 (Go to definition does use it, in the daemon; see Definition providers.) It would buy the
 long tail of grammars and a real parse tree, and the scanner here is a
 hand-rolled approximation that will keep needing arms. Against that: the editor
-is a standalone binary that must build with no network and no C toolchain beyond
-the one SQLite already needs, each grammar is its own crate or a wasm blob to
-ship and version, and the incremental colouring here already re-lexes from the
-edit rather than the top — which is most of what an incremental parser was going
-to buy. The decision to revisit it is not "is tree-sitter good" but a
-measurement: a grammar set that covers what is missing, built for Rust 1.89,
-under a licence `deny.toml` accepts, costing less per keystroke on a 2 MiB
-buffer than the current scanner's resume-and-resync. Until someone runs that,
+is a standalone Blood binary, each grammar is C to link through Blood's FFI or a
+wasm blob to ship and version, and the incremental colouring here already
+re-lexes from the edit rather than the top — which is most of what an
+incremental parser was going to buy. The decision to revisit it is not "is
+tree-sitter good" but a measurement: a grammar set that covers what is missing,
+linkable from Blood, under a licence the project accepts, costing less per
+keystroke on a 2 MiB buffer than the current scanner's resume-and-resync. Until someone runs that,
 adding it would be trading a known cost for an unknown one.
 
 ## Accessibility
@@ -774,23 +784,15 @@ save refusal).
 
 ## Candidates measured
 
-`crossterm` 0.29 was chosen over a widget library: the viewport is arithmetic
-either way, and the cell rules want no intermediate buffer to diff. `ratatui`
-stays a candidate if layout or widgets earn their cost in a measurement.
-crossterm adds a second `signal-hook` (0.3 against alacritty's 0.4) to the
-workspace; both are small and permissively licensed.
-
-`regex` was taken over `regex-automata` for find. It was already in the graph
-through other crates, so the direct edge adds no node, no license and no
-advisory surface, and it brings the replacement side (captures, `$1`) that the
-lower-level crate would have meant hand-rolling. Default features are on because
-`\w` and `\b` are what a find bar's patterns are made of and both need the
-Unicode tables.
+The terminal is Blood's `terminal` package — raw mode, the alternate screen,
+input decoding, SGR mouse and bracketed paste — with no widget library on top:
+the viewport is arithmetic either way, and the cell rules want no intermediate
+buffer to diff. Find uses Blood's `regex` package, which brings the replacement
+side (captures, `$1`) and the Unicode classes `\w` and `\b` need.
 
 A rope is still a candidate for the core's storage. The current `Text` keeps
-one `String` plus a line index it shifts rather than rescans, which is enough
-for the 2 MiB budget; adopting a rope is a dependency decision that needs a
-version compatible with Rust 1.89.
+one string plus a line index it shifts rather than rescans, which is enough
+for the 2 MiB budget.
 
 ## What the next milestone still has to prove
 
@@ -830,18 +832,21 @@ carries `top_line` / `visible_lines` / `total_lines`, so the GUI reports where
 the editor's viewport is without keeping a second copy of the text. It is a
 read-out and not a handle — the wheel still goes to the TUI, which owns the
 viewport, and the pane's renderer opts out of hiding the caret for a scrollback
-offset that the editor never moves. `forge-editor` now ships in the bundle
-(`scripts/package-macos`), so `[editor] executable`
-falling back to a `PATH` lookup resolves in a packaged install and not only in
-a dev checkout.
+offset that the editor never moves. `forge-editor` ships in the bundle beside
+`forge-daemon` (`scripts/package-macos`), so an unset `[editor] executable`
+resolves in a packaged install, whose login-shell `PATH` does not reach it.
 
-End to end, `crates/editor-cli/tests/pty.rs` drives a real PTY in both modes: a
+End to end, `crates/editor-conformance/tests/pty.rs` drives the built binary in
+a real PTY in both modes: a
 typed character on screen, bracketed paste as one undo step, a resize mid-paste,
 CRLF preserved through a save, a control byte drawn rather than executed, a
 read-only refusal, a dirty close that asks first, and — integrated — a buffer
 that came from the socket, a reveal that moves the caret, a `Ctrl-S` that
 becomes a request and never a write, a refusal that is reported, and a display
-path that is never opened. `crates/daemon/tests/scenario_editor.rs` covers the
+path that is never opened. `crates/editor-conformance/tests/headless.rs` runs
+`--headless` with no terminal at all and reads its `ViewFrame`s. Both are the
+`binary` feature's, run by `scripts/dev editor conformance` against
+`$FORGE_EDITOR_BIN`. `crates/daemon/tests/scenario_editor.rs` covers the
 daemon's half: the control socket in the child's environment, the text
 `fs-service` read on the child's screen, state surviving a client reconnect,
 detach leaving the process alive, a crash marking the session and releasing the
@@ -849,20 +854,13 @@ supervisor, a save that reaches the disk through `fs-service`, and a read-only
 session that refuses one. Its stand-in reads `CONTROL_VERSION` rather than
 hardcoding it, so a bumped wire fails loudly instead of as a mute handshake.
 
-Bracketed paste has an unbounded peak **standalone**, and a bounded one
-integrated. crossterm 0.29 accumulates a whole paste into a `String` before it
-delivers `Event::Paste`, so the document budget refuses an oversize paste only
-once the bytes are already resident. The integrated routes are bounded before
-the editor sees them. On `dom` a paste is one `EditorInputEvent::Text`, which
+Bracketed paste is bounded on every route. Standalone and on `cells`, the
+editor holds at most 8 MiB of undecoded input (`TERM_INPUT_MAX_PENDING` in
+`src/host/term_input.blood`); a paste longer than that is dropped whole before
+it is decoded, and the document budget refuses one that fits there but not in
+the buffer. The integrated routes are bounded before the editor sees them too. On `dom` a paste is one `EditorInputEvent::Text`, which
 the daemon cuts to `MAX_EDITOR_TEXT_BYTES` on a character boundary
 (`editor_wire::clamp_text`) before it forwards it. On `cells` the pane pastes
 as any terminal does, and a paste over 1 MiB is refused whole
 (`MAX_PASTE_BYTES` in `apps/blood/src/terminal/terminal.blood`) rather than cut: truncating what somebody
 pasted into a shell is a worse failure than refusing it.
-
-Standalone, the debt stands, and closing it means owning the input loop rather
-than writing a line: crossterm exposes no hook between the read and the
-`String`, so a cap needs a VT input parser of our own (CSI and SS3 keys, SGR
-mouse, UTF-8, the paste markers). Turning bracketed paste *off* is not the
-cheaper version of that — the markers are exactly what stops pasted code being
-re-indented as it lands, and stops it arriving as one undo step per character.

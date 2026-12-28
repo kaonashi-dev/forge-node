@@ -70,10 +70,9 @@ pub const MAX_CONTROL_FRAME: usize = 4 * 1024 * 1024;
 
 /// Document budget shared by the editor and the daemon.
 ///
-/// Must equal `editor_core::limits::MAX_DOCUMENT_BYTES` and
-/// `fs_service::MAX_FILE_BYTES`; `editor-cli` unit-tests the first equality and
-/// `crates/daemon` uses `fs-service` for the real read, so the three cannot
-/// drift apart silently.
+/// Must equal `fs_service::MAX_FILE_BYTES`, which `crates/daemon` uses for the
+/// real read. `apps/editor/scripts/generate.ts` copies this value into the
+/// editor, so the three cannot drift apart silently.
 pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Why a control message could not travel.
@@ -456,8 +455,6 @@ mod tests {
 
     #[test]
     fn the_document_budget_is_two_mebibytes() {
-        // One place asserts the shared number; the editor-side test ties it to
-        // `editor_core::limits`.
         assert_eq!(MAX_DOCUMENT_BYTES, 2 * 1024 * 1024);
     }
 }

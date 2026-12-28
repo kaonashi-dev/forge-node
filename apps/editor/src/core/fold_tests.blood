@@ -1,0 +1,42 @@
+namespace editor
+
+test "a block is a line and what is indented under it" {
+    let body = Text.new("fn f() {\n    let x = 1;\n    let y = 2;\n}\nfn g() {}\n")
+    // The closing brace is at the header's own indent, so it is outside.
+    assert fold_regions(body) == [FoldRegion { header: 0, last: 2 }]
+}
+
+test "nested blocks each get a region" {
+    let body = Text.new("a:\n  b:\n    c: 1\n    d: 2\n  e: 3\n")
+    assert fold_regions(body) == [FoldRegion { header: 0, last: 4 }, FoldRegion { header: 1, last: 3 }]
+}
+
+test "a blank line does not close a block" {
+    // A paragraph break inside a function does not end it.
+    let body = Text.new("fn f() {\n    one();\n\n    two();\n}\n")
+    assert fold_regions(body) == [FoldRegion { header: 0, last: 3 }]
+}
+
+test "a file with no indentation has nothing to fold" {
+    assert fold_regions(Text.new("a\nb\nc\n")).is_empty()
+    assert fold_regions(Text.new("")).is_empty()
+}
+
+test "the enclosing region is the innermost one" {
+    let found = fold_regions(Text.new("a:\n  b:\n    c: 1\n  d: 2\n"))
+    assert fold_enclosing(found, 2) is .Some(r) && r.header == 1
+    assert fold_enclosing(found, 3) is .Some(r) && r.header == 0
+    assert fold_enclosing(found, 0) is .Some(r) && r.header == 0
+}
+
+test "indentation is measured in display columns" {
+    // A tab is a tab stop wide, so a tabbed and a spaced file nest the same.
+    let tabbed = Text.new("fn f() {\n\tone();\n}\n")
+    assert fold_regions(tabbed) == [FoldRegion { header: 0, last: 1 }]
+}
+
+test "a region hides the lines under its header" {
+    let r = FoldRegion { header: 2, last: 4 }
+    assert r.first_hidden() == 3
+    assert !r.hides(2) && r.hides(3) && r.hides(4) && !r.hides(5)
+}

@@ -1,0 +1,145 @@
+namespace editor
+
+priv fn search_ranges_of(m: Matches) -> Vec<Range> {
+    let out: Vec<Range> = []
+    for found in m.found { out.push(found.range) }
+    out
+}
+
+test "matches do not overlap and run in order" {
+    let found = search_find_all(Text.new("aaaa"), Query.literal("aa"))
+    assert search_ranges_of(found) == [Range.new(0, 2), Range.new(2, 4)]
+    assert !found.truncated
+}
+
+test "case insensitive and whole word narrow the answer" {
+    let body = Text.new("Cat category cat")
+    assert search_find_all(body, Query.literal("cat")).found.len() == 2
+    assert search_find_all(body, Query.literal("cat").case_insensitive()).found.len() == 3
+    assert search_find_all(body, Query.literal("cat").case_insensitive().whole_word()).found.len() == 2
+}
+
+test "a match never starts inside a multibyte character" {
+    let found = search_find_all(Text.new("éa"), Query.literal("a"))
+    assert found.found[0].range == Range.new(2, 3)
+}
+
+test "next and previous wrap" {
+    let body = Text.new("a b a")
+    assert search_find_next(body, Query.literal("a"), 1) == .Some(Range.new(4, 5))
+    assert search_find_next(body, Query.literal("a"), 5) == .Some(Range.new(0, 1))
+    assert search_find_previous(body, Query.literal("a"), 5) == .Some(Range.new(4, 5))
+    assert search_find_previous(body, Query.literal("a"), 0) == .Some(Range.new(4, 5))
+}
+
+test "listing truncates where replacing does not" {
+    let body = Text.new(std.text.repeat("x", MAX_SEARCH_RESULTS + 10))
+    let listed = search_find_all(body, Query.literal("x"))
+    assert listed.found.len() == MAX_SEARCH_RESULTS
+    assert listed.truncated
+    let ranges = search_replace_all_ranges(body, Query.literal("x"))
+    assert ranges is .Ok(r) && r.len() == MAX_SEARCH_RESULTS + 10
+}
+
+test "an empty pattern finds nothing" {
+    let body = Text.new("abc")
+    assert search_find_all(body, Query.literal("")).found.is_empty()
+    assert search_find_next(body, Query.literal(""), 0).is_none()
+}
+
+test "a regular expression matches where a literal would not" {
+    let body = Text.new("fn one() {}\nfn two() {}\nlet three = 3;\n")
+    let found = search_find_all(body, Query.literal(r"fn \w+").regular_expression())
+    assert found.found.len() == 2
+    assert body.slice(found.found[0].range) == "fn one"
+    assert body.slice(found.found[1].range) == "fn two"
+}
+
+test "a dot does not cross a line" {
+    // So one match never swallows the file.
+    let body = Text.new("a\nb\n")
+    let found = search_find_all(body, Query.literal("a.*").regular_expression())
+    assert found.found.len() == 1
+    assert body.slice(found.found[0].range) == "a"
+}
+
+test "case and whole word apply to a regular expression too" {
+    let body = Text.new("Cat category\n")
+    let insensitive = Query.literal("cat").regular_expression().case_insensitive()
+    assert search_find_all(body, insensitive).found.len() == 2
+    let bounded = insensitive.whole_word()
+    let found = search_find_all(body, bounded)
+    assert found.found.len() == 1
+    assert body.slice(found.found[0].range) == "Cat"
+}
+
+test "an unfinished pattern matches nothing and says why" {
+    // A pattern being typed is invalid on the way to being valid.
+    let query = Query.literal("(ab").regular_expression()
+    let checked = try query.validate()
+    assert checked is .Err(.Invalid(_))
+    assert search_find_all(Text.new("ab"), query).found.is_empty()
+    assert search_find_next(Text.new("ab"), query, 0).is_none()
+}
+
+test "an empty match is not a match" {
+    let found = search_find_all(Text.new("bbb"), Query.literal("a*").regular_expression())
+    assert found.found.is_empty()
+}
+
+test "an oversize pattern is refused before it is compiled" {
+    let long = Query.literal(std.text.repeat("a", MAX_PATTERN_BYTES + 1)).regular_expression()
+    let checked = try long.validate()
+    assert checked is .Err(.TooLong { limit }) && limit == MAX_PATTERN_BYTES
+    assert search_find_all(Text.new("aaa"), long).found.is_empty()
+    // Short source, very large program: refused at the size limit rather than allocated.
+    let huge = Query.literal("(a{1000}){1000}").regular_expression()
+    let refused = try huge.validate()
+    assert refused is .Err(.Invalid(_))
+}
+
+test "a literal query is still literal" {
+    let body = Text.new("abc a.c\n")
+    let found = search_find_all(body, Query.literal("a.c"))
+    assert found.found.len() == 1
+    assert body.slice(found.found[0].range) == "a.c"
+}
+
+test "the same pattern is compiled once" {
+    let body = Text.new("abcabc")
+    let query = Query.literal("a.c").regular_expression()
+    query.validate()?
+    assert query.is_prepared()
+    assert search_find_all(body, query).found.len() == 2
+    // The program stayed for the next scan.
+    assert query.is_prepared()
+    assert search_count(body, query, 10) == 2
+    let edited = query.whole_word()
+    assert !edited.is_prepared()
+}
+
+test "regex counts and windows stop where their caller does" {
+    let body = Text.new("ab ab ab ab ab\n")
+    let query = Query.literal("a.").regular_expression()
+    assert search_count(body, query, 3) == 3
+    assert search_count(body, query, 100) == 5
+    assert search_count_before(body, query, 6, 100) == 2
+    assert search_find_in(body, query, Range.new(4, 7)) == [Range.new(3, 5), Range.new(6, 8)]
+    let broken = Query.literal("(").regular_expression()
+    assert search_count(body, broken, 100) == 0
+    assert search_find_in(body, broken, Range.new(0, 5)).is_empty()
+}
+
+test "a regular expression over the replace budget is refused rather than cut short" {
+    let body = Text.new(std.text.repeat("x", MAX_REPLACE_MATCHES + 1))
+    let ranges = search_replace_all_ranges(body, Query.literal("x").regular_expression())
+    assert ranges is .Err(.OverBudget { limit }) && limit == MAX_REPLACE_MATCHES
+}
+
+test "the matches nearest a caret are kept from both sides" {
+    let body = Text.new(std.text.repeat("ab ", 10))
+    let near = search_around(body, Query.literal("ab"), 15, 4)
+    assert near == [Range.new(9, 11), Range.new(12, 14), Range.new(15, 17), Range.new(18, 20)]
+    let at_end = search_around(body, Query.literal("ab"), 30, 3)
+    assert at_end == [Range.new(21, 23), Range.new(24, 26), Range.new(27, 29)]
+}

@@ -2,18 +2,20 @@
 
 ## Prerequisites
 
-- macOS for the whole tree. The daemon, `forge-editor` and `forgectl` also
-  build on Linux (they use Unix sockets, PTYs and signals); the GUI is macOS
-  only. Windows is not supported.
+- macOS for the whole tree. The daemon and `forgectl` also build on Linux
+  (they use Unix sockets, PTYs and signals); the GUI is macOS only, and
+  `forge-editor` is built and gated on macOS. Windows is not supported.
 - Rust: the root workspace is pinned to 1.89.0 in `rust-toolchain.toml`.
-- Blood for the GUI: the version is `toolchain` in `apps/blood/package.blood`.
+- Blood for the GUI and `forge-editor`: the version is `toolchain` in
+  `apps/blood/package.blood`, and `apps/editor/package.blood` pins the same one.
   Install it with the installer in [anomalyco/blood](https://github.com/anomalyco/blood)
   (`tools/install/install.sh --version <toolchain>`, which checks the archive's
   SHA-256) into `~/.blood/bin`; `scripts/dev` puts that directory on `PATH`.
 - `git`, a C toolchain (bundled SQLite compiles from source), and Bun **1.4**.
   The gate runs the OpenCode attention plugin's strict `tsc` check and tests,
   the editor scenarios' fake `forge-editor` is a Bun script, and
-  `apps/blood/scripts/generate.ts` writes the Blood client's generated tables.
+  `apps/blood/scripts/generate.ts` and `apps/editor/scripts/generate.ts` write
+  the Blood client's and the editor's generated tables.
 - A linker-compatible macOS SDK: `scripts/macos-sdk` picks one this `ld` can
   parse (the highest `xcrun` SDK can name an architecture the installed linker
   does not know). `scripts/dev` exports it; bare `cargo` on macOS needs
@@ -23,18 +25,22 @@
 ## Gate
 
 ```sh
-scripts/dev check          # root fmt + clippy + test, the Bun plugin, then the Blood client
+scripts/dev check          # root fmt + clippy + test, the Bun plugin, the Blood client, then forge-editor
 ./init.sh                  # toolchain check, then the same gate
 ./init.sh --fast           # toolchain check only
 ```
 
-`scripts/dev check --root-only` skips the Blood client. `scripts/dev blood
-check` is that client's gate alone: `bun scripts/generate.ts --check` (the
-generated tables match `apps/blood/assets/*.json` and the workspace version),
-then `blood check` and `blood test`. CI runs the same checks as one job per
+`scripts/dev check --root-only` skips the Blood client and the editor.
+`scripts/dev blood check` is that client's gate alone: `bun scripts/generate.ts
+--check` (the generated tables match `apps/blood/assets/*.json` and the
+workspace version), then `blood check` and `blood test`. `scripts/dev editor
+check` is the same for `apps/editor`, whose generated file carries the workspace
+version and the `editor-control` constants, and `scripts/dev editor
+conformance` builds the editor and runs `crates/editor-conformance` against it. CI runs the same checks as one job per
 phase — `fmt` and the OpenCode plugin on Ubuntu; workspace clippy, workspace
-tests and `blood client` on macOS, the last installing Blood from a pinned
-installer commit — so they do not queue behind each other. `cargo deny check`
+tests and `blood client and editor` on macOS, the last installing Blood from a
+pinned installer commit and running the editor's gate and conformance suite —
+so they do not queue behind each other. `cargo deny check`
 is a separate policy check, not part of the gate; `cargo-deny` is not installed
 by the pinned toolchain.
 
@@ -45,6 +51,8 @@ cargo test -p daemon --test integration end_to_end_shell_session -- --exact
 cargo test -p terminal-core --test golden plain_text -- --exact
 cargo test -p client --lib ipc::tests::connect_request_and_event_round_trip -- --exact
 scripts/dev blood check
+scripts/dev editor check
+scripts/dev editor conformance
 ```
 
 Golden snapshots live in `crates/terminal-core/tests/snapshots/`; accepting a
@@ -75,12 +83,20 @@ installed app's, never this checkout's build; `--no-daemon` only connects.
 
 ### Editor
 
-A `forge-editor` session is spawned by the daemon. Name this checkout's build
-so the daemon and editor control versions match:
+```sh
+scripts/dev editor build [--target T]           # apps/editor/target/forge-editor, or $EDITOR_OUT
+apps/editor/target/forge-editor +42 src/lib.rs  # standalone: no daemon, no GUI
+```
+
+The daemon spawns `forge-editor` for an Editor session: `[editor] executable`
+when set, else the one on the login-shell `PATH`, else the one beside
+`forge-daemon`. `scripts/dev daemon` builds it into `target/debug`, beside the
+dev daemon. To run this checkout's editor under another daemon, name it; the
+handshake refuses an editor whose `CONTROL_VERSION` is not the daemon's:
 
 ```toml
 [editor]
-executable = "/path/to/forge-node/target/debug/forge-editor"
+executable = "/path/to/forge-node/apps/editor/target/forge-editor"
 ```
 
 ## Tests
@@ -100,6 +116,13 @@ executable = "/path/to/forge-node/target/debug/forge-editor"
   test, run by `blood test`. A headless picture is
   `--headless-render out.png --frames N`, with `--act "<area> <words>"` to take
   steps first; `apps/blood/README.md` lists the options and `--bench` kinds.
+- `forge-editor`'s unit tests are `*_tests.blood` beside its modules. What the
+  daemon relies on — the PTY handshake, bracketed paste, the control socket,
+  headless frames — is the black-box suite in `crates/editor-conformance`,
+  which runs only with `--features binary` and `FORGE_EDITOR_BIN` set (as
+  `scripts/dev editor conformance` does); `cargo test --workspace` compiles it
+  and runs none of it. `crates/daemon/tests/scenario_editor.rs` covers the
+  daemon's half against a Bun stand-in, `crates/daemon/tests/fake_editor.ts`.
 
 ## Bundles
 
@@ -140,7 +163,8 @@ executable = "/path/to/forge-node/target/debug/forge-editor"
 | Pull requests: listing, merge, review recipes | `crates/daemon/src/{pull_requests,pr_agent}.rs`, `crates/git-service/src/github.rs`, `crates/domain/src/pr_merge.rs`, `apps/blood/src/work/{pull_merge,merge_message,review_prompt}.blood` |
 | `config.toml` keys, defaults and reload | `crates/daemon/src/config.rs` (`RESTART_KEYS`), [config.example.toml](./config.example.toml) |
 | File reads/writes/search, definitions | `crates/fs-service` → [editor.md](./editor.md) |
-| Editor engine and control wire | `crates/editor-*` → [editor.md](./editor.md) |
+| Editor: document model, keys, rendering, its side of the control wire | `apps/editor/src` → [editor.md](./editor.md), [`apps/editor/README.md`](../apps/editor/README.md) |
+| Daemon–editor control wire (the daemon's side), editor conformance tests | `crates/editor-control`, `crates/editor-conformance`, `crates/daemon/src/{editor,editor_wire}.rs` |
 | SQLite schema and migrations | `crates/persistence` → [persistence.md](./persistence.md) |
 | GUI shell, views, keymap, theme | `apps/blood/src`, `apps/blood/assets` → [ui.md](./ui.md), [theming.md](./theming.md), [`apps/blood/README.md`](../apps/blood/README.md) |
 | Release packaging and updater | `scripts/package-macos`, `scripts/blood-app`, `scripts/release-manifest`, the updater in `apps/blood` |

@@ -1,0 +1,78 @@
+namespace editor
+
+// The bracket a caret is next to, and the one that closes it. Depth counting over bytes, not a
+// parse: the grammar already said which bytes are string or comment, and a `)` inside either is text
+// rather than a closer.
+
+/// How far a match is looked for, in bytes either side of the caret. A caret move is not a mutation,
+/// so this runs on a rung where a document scan does not: past it the answer is "no visible pair".
+pub const BRACKET_MAX_SCAN_BYTES: u64 = 64 * 1024
+
+/// The two byte offsets of the pair around the caret, ordered. A caret *at* an opener matches
+/// forward, a caret just *after* a closer matches backward, so a caret between `)` and `(` prefers
+/// the one it just typed past.
+pub fn bracket_matching(text: Text, syntax: Syntax, caret: u64) -> Option<(u64, u64)> {
+    let body = text.as_str()
+    if caret > 0 && caret - 1 < body.len() {
+        let at = caret - 1
+        if bracket_closer_opener(body.byte(at)) is .Some(open) && !bracket_is_literal(text, syntax, at) {
+            return match bracket_scan_back(text, syntax, at, open) {
+                .Some(found) => .Some((found, at))
+                .None => .None
+            }
+        }
+    }
+    if caret >= body.len() { return .None }
+    let .Some(close) = bracket_opener_closer(body.byte(caret)) else { return .None }
+    if bracket_is_literal(text, syntax, caret) { return .None }
+    match bracket_scan_forward(text, syntax, caret, close) {
+        .Some(found) => .Some((caret, found))
+        .None => .None
+    }
+}
+
+priv fn bracket_opener_closer(b: u8) -> Option<u8> {
+    if b == '(' { .Some(')') } else if b == '[' { .Some(']') } else if b == '{' { .Some('}') } else { .None }
+}
+
+priv fn bracket_closer_opener(b: u8) -> Option<u8> {
+    if b == ')' { .Some('(') } else if b == ']' { .Some('[') } else if b == '}' { .Some('{') } else { .None }
+}
+
+priv fn bracket_is_literal(text: Text, syntax: Syntax, at: u64) -> bool {
+    let line = text.line_of_offset(at)
+    let column = at - text.line_start(line)
+    syntax.scope_at(line, column) is .String | .Comment
+}
+
+priv fn bracket_scan_forward(text: Text, syntax: Syntax, from: u64, close: u8) -> Option<u64> {
+    let body = text.as_str()
+    let open = body.byte(from)
+    let stop = std.num.min(from + BRACKET_MAX_SCAN_BYTES, body.len())
+    let depth: i64 = 0
+    for at in from..stop {
+        let b = body.byte(at)
+        if b != open && b != close { continue }
+        if bracket_is_literal(text, syntax, at) { continue }
+        if b == open { depth += 1 } else { depth -= 1 }
+        if depth == 0 { return .Some(at) }
+    }
+    .None
+}
+
+priv fn bracket_scan_back(text: Text, syntax: Syntax, from: u64, open: u8) -> Option<u64> {
+    let body = text.as_str()
+    let close = body.byte(from)
+    let stop = if from > BRACKET_MAX_SCAN_BYTES { from - BRACKET_MAX_SCAN_BYTES } else { 0 }
+    let depth: i64 = 0
+    let at = from + 1
+    while at > stop {
+        at -= 1
+        let b = body.byte(at)
+        if b != open && b != close { continue }
+        if bracket_is_literal(text, syntax, at) { continue }
+        if b == close { depth += 1 } else { depth -= 1 }
+        if depth == 0 { return .Some(at) }
+    }
+    .None
+}

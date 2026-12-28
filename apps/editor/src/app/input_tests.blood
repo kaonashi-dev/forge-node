@@ -1,0 +1,53 @@
+namespace editor
+
+test "a utf16 column becomes the cell it sits at" {
+    // A tab is one UTF-16 unit and four cells; an astral character two units and two cells; a 中
+    // one unit and two cells.
+    assert input_display_column("ab", 0) == 0
+    assert input_display_column("ab", 2) == 2
+    assert input_display_column("\tx", 1) == TAB_WIDTH
+    assert input_display_column("a😀b", 3) == 3
+    assert input_display_column("a中b", 2) == 3
+    // Past the end clamps to the line's width.
+    assert input_display_column("ab", 99) == 2
+    assert input_display_column("", 4) == 0
+}
+
+test "a wire key arrives as the same key press" {
+    let a = App.new(Document.from_string("hello", false), "w.txt", .None)
+    a.set_headless()
+    a.apply_input(.Key { key: .Char(std.text.Char('X')), modifiers: 0 }, 0)
+    a.apply_input(.Key { key: .Right, modifiers: MODIFIER_SHIFT }, 0)
+    assert a.document.as_str() == "Xhello"
+    assert a.document.selection().range() == Range.new(1, 2)
+    // A function key this build does not know does nothing.
+    a.apply_input(.Key { key: .Function(13), modifiers: 0 }, 0)
+    a.apply_input(.Text("yz"), 0)
+    assert a.document.as_str() == "Xyzello"
+}
+
+test "a click names a document line and a utf16 column" {
+    let a = App.new(Document.from_string("a\tbc\nsecond\n", false), "w.txt", .None)
+    a.set_headless()
+    a.set_view(0, 10)
+    // Column 3 is after `a`, the tab and `b`.
+    a.apply_input(.Mouse { kind: .Down, line: 0, column: 3, modifiers: 0 }, 0)
+    a.apply_input(.Mouse { kind: .Up, line: 0, column: 3, modifiers: 0 }, 0)
+    assert a.document.caret() == 3
+    a.apply_input(.Mouse { kind: .Down, line: 1, column: 2, modifiers: MODIFIER_SHIFT }, 0)
+    assert a.document.selection().range() == Range.new(3, 7)
+}
+
+test "a wheel scrolls whole lines and is capped" {
+    let text = ""
+    for n in 0..1000 { text.push("line $n\n") }
+    let a = App.new(Document.from_string(text, false), "w.txt", .None)
+    a.set_headless()
+    a.set_view(0, 10)
+    a.apply_input(.Wheel { lines: 3 }, 0)
+    assert a.top() == 3
+    a.apply_input(.Wheel { lines: -1 }, 0)
+    assert a.top() == 2
+    a.apply_input(.Wheel { lines: 100_000 }, 0)
+    assert a.top() == 2 + MAX_WHEEL_LINES
+}

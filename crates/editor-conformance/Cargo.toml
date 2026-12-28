@@ -1,0 +1,21 @@
+[package]
+name = "editor-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Black-box tests for a built forge-editor binary, run by scripts/dev editor conformance"
+
+[features]
+# Off in `cargo test --workspace`: the binary under test is built by Blood, outside Cargo.
+binary = []
+
+[dev-dependencies]
+editor-control.workspace = true
+portable-pty.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

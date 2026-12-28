@@ -1,0 +1,69 @@
+namespace editor
+
+test "a prefix is completed from the buffer's own words" {
+    let body = Text.new("let total = 0;\nlet totals = 1;\nlet to")
+    let .Some(found) = complete_at(body, body.len()) else { assert false; return }
+    assert found.words == ["total", "totals"]
+    assert body.as_str()[found.from..found.to] == "to"
+}
+
+test "nothing is offered where there is no question" {
+    // Too short to be a question.
+    assert complete_at(Text.new("total\nt"), 7).is_none()
+    // Not at the end of a word: completing would replace what was read.
+    assert complete_at(Text.new("total total"), 2).is_none()
+    // Nothing else starts with it.
+    assert complete_at(Text.new("alpha beta\nzz"), 13).is_none()
+    // A number is not an identifier.
+    assert complete_at(Text.new("1234 12"), 7).is_none()
+}
+
+test "the prefix itself is never a candidate" {
+    let body = Text.new("total\ntotal")
+    assert complete_at(body, body.len()).is_none()
+    let with_longer = Text.new("total totally\ntotal")
+    let .Some(found) = complete_at(with_longer, with_longer.len()) else { assert false; return }
+    assert found.words == ["totally"]
+}
+
+priv fn completion_padded(n: u64) -> str {
+    let out = "value"
+    std.text.push_u64_pad_start(mut out, n, 4, std.text.Char('0'))
+    out
+}
+
+test "the list is capped and shortest first" {
+    let body = ""
+    for n in 0..COMPLETION_MAX_CANDIDATES * 3 {
+        body.push(completion_padded(n))
+        body.push(" ")
+    }
+    body.push("val")
+    let text = Text.new(move body)
+    let .Some(found) = complete_at(text, text.len()) else { assert false; return }
+    assert found.words.len() == COMPLETION_MAX_CANDIDATES
+    for i in 1..found.words.len() { assert !completion_before(found.words[i], found.words[i - 1]) }
+}
+
+test "bounded candidates match full ranking with duplicates and late winners" {
+    let body = ""
+    for k in 0..10000 {
+        let word = completion_padded(9999 - k)
+        body.push("$word $word ")
+    }
+    body.push("valué valα valz vala vala valbb valaa val")
+    let text = Text.new(move body)
+    let .Some(found) = complete_at(text, text.len()) else { assert false; return }
+    let all: Vec<str> = []
+    let source = text.as_str()
+    let at: u64 = 0
+    while completion_next_word(source, at, source.len()) is .Some((start, end)) {
+        at = end
+        let word: view str = source[start..end]
+        if word.len() > 3 && word.starts_with("val") { all.push(word.to_owned()) }
+    }
+    all.sort_by { a, b => if completion_before(a, b) { .Less } else if a == b { .Equal } else { .Greater } }
+    all.dedup()
+    all.truncate(COMPLETION_MAX_CANDIDATES)
+    assert found.words == all
+}

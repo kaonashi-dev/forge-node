@@ -1,0 +1,94 @@
+namespace editor
+
+// Completions from the words the buffer already contains: the identifiers in front of a person are
+// the ones they are about to type again. A candidate that is only ever wrong (a fragment, the word
+// being typed itself) is not offered, because a list that has to be dismissed costs more than none.
+
+/// Most candidates one list holds. A list is read, not scrolled.
+pub const COMPLETION_MAX_CANDIDATES: u64 = 12
+
+/// Shortest prefix that asks a question. One character matches most of a file.
+pub const COMPLETION_MIN_PREFIX: u64 = 2
+
+/// How much of the buffer is scanned for words. This runs at a keystroke, so it is bounded like every
+/// other per-mutation pass.
+pub const COMPLETION_MAX_SCAN_BYTES: u64 = 524288
+
+/// What a completion would replace, and with what.
+@derive(Eq, Show)
+pub struct Completions {
+    /// Byte range of the prefix being completed.
+    pub from: u64
+    pub to: u64
+    /// Candidates, shortest first then by bytes, none equal to the prefix.
+    pub words: Vec<str>
+}
+
+/// Words in the buffer that continue the identifier at `caret`. `None` when there is no prefix worth
+/// completing: the caret is not at the end of a word, the word is too short, or nothing else in the
+/// buffer starts with it.
+pub fn complete_at(text: Text, caret: u64) -> Option<Completions> {
+    let (from, to) = word_span(text, caret)
+    // Only a prefix: completing from the middle of a word would replace the half already read.
+    if to != caret || caret - from < COMPLETION_MIN_PREFIX { return .None }
+    let body = text.as_str()
+    if std.text.is_ascii_digit(body.byte(from)) { return .None }
+    let prefix: view str = body[from..caret]
+    let (start, end) = completion_window(text, caret)
+    let found: Vec<str> = []
+    let at = start
+    while completion_next_word(body, at, end) is .Some((word_start, word_end)) {
+        at = word_end
+        let word: view str = body[word_start..word_end]
+        if word.len() > prefix.len() && word.starts_with(prefix) { completion_offer(mut found, word) }
+    }
+    if found.is_empty() { return .None }
+    .Some(Completions { from, to: caret, words: move found })
+}
+
+/// Keep `found` the smallest candidates by (length, bytes), without duplicates and at most
+/// `COMPLETION_MAX_CANDIDATES` long.
+priv fn completion_offer(mut found: Vec<str>, word: view str) {
+    let at: u64 = 0
+    while at < found.len() && completion_before(found[at], word) { at += 1 }
+    if at < found.len() && found[at] == word { return }
+    if at == COMPLETION_MAX_CANDIDATES { return }
+    found.insert(at, word.to_owned()) catch { NotFound { .. } => return }
+    if found.len() > COMPLETION_MAX_CANDIDATES { found.truncate(COMPLETION_MAX_CANDIDATES) }
+}
+
+priv fn completion_before(a: str, b: str) -> bool {
+    if a.len() != b.len() { return a.len() < b.len() }
+    std.text.cmp(a, b) == .Less
+}
+
+/// The slice of the buffer words are taken from, on character boundaries.
+priv fn completion_window(text: Text, caret: u64) -> (u64, u64) {
+    let half = COMPLETION_MAX_SCAN_BYTES / 2
+    let start = if caret > half { caret - half } else { 0 }
+    while start > 0 && !text.is_boundary(start) { start -= 1 }
+    let end = std.num.min(caret + half, text.len())
+    while end < text.len() && !text.is_boundary(end) { end += 1 }
+    (start, end)
+}
+
+/// The next identifier-shaped run in `body[at..end]` that could be a candidate: long enough and not
+/// starting with a digit.
+priv fn completion_next_word(body: str, at: u64, end: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < end {
+        let d = std.text.decode_char(body, i)
+        if !is_word_char(d.c) {
+            i += d.len
+            continue
+        }
+        let start = i
+        while i < end {
+            let w = std.text.decode_char(body, i)
+            if !is_word_char(w.c) { break }
+            i += w.len
+        }
+        if i - start >= COMPLETION_MIN_PREFIX && !std.text.is_ascii_digit(body.byte(start)) { return .Some((start, i)) }
+    }
+    .None
+}

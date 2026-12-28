@@ -1,0 +1,71 @@
+namespace editor
+
+test "a reload preserves undo and maps carets in the unchanged suffix" {
+    let d = Document.from_string("first\ntarget\ntail\n", false)
+    d.set_selection(Selection.caret(7))
+    let .Some(applied) = d.reload_clean("longer first\ntarget\ntail\n", "new")? else { assert false; return }
+    assert applied.first_line == 0
+    assert d.caret() == 14
+    assert !d.is_dirty()
+    assert d.disk_revision() == .Some("new")
+    assert d.undo().is_some()
+    assert d.as_str() == "first\ntarget\ntail\n"
+    assert d.caret() == 7
+    assert d.is_dirty()
+    assert d.redo().is_some()
+    assert !d.is_dirty()
+}
+
+test "matching text changes neither version nor history" {
+    let d = Document.from_string("unchanged\r\n", false)
+    let version = d.version()
+    assert d.reload_clean("unchanged\r\n", "new")?.is_none()
+    assert d.version() == version
+    assert !d.can_undo()
+    assert d.disk_revision() == .Some("new")
+}
+
+test "inserting lines at the caret keeps it with the original text" {
+    let d = Document.from_string("target\n", false)
+    let _ = d.reload_clean("intro\ntarget\n", "new")?
+    assert d.caret() == "intro\n".len()
+    assert d.undo().is_some()
+    assert d.caret() == 0
+}
+
+test "dirty buffers are refused and read only buffers still follow disk" {
+    let dirty = Document.from_string("original", false)
+    let _ = dirty.insert("X", .Input)?
+    let refused = try dirty.reload_clean("external", "new")
+    assert refused is .Err(.UnsavedChanges)
+    assert dirty.as_str() == "Xoriginal"
+    let read_only = Document.from_string("original", true)
+    let _ = read_only.reload_clean("external", "new")?
+    assert read_only.as_str() == "external"
+    assert read_only.is_read_only()
+    assert !read_only.is_dirty()
+    let typed = try read_only.insert("X", .Input)
+    assert typed is .Err(.ReadOnly)
+}
+
+test "unicode boundaries and multiple carets survive a reload" {
+    let cases: Vec<(str, str)> = [("aéz", "aêz"), ("a中z", "a文z"), ("éz", "êz"), ("a", ""), ("", "中")]
+    for (old, new) in cases {
+        let d = Document.from_string(old.clone(), false)
+        d.set_selection(Selection.many([Cursor.caret(0), Cursor.caret(old.len())], 0))
+        let _ = d.reload_clean(new, "new")?
+        assert d.as_str() == new
+        for c in d.selection().cursors() { assert new.is_char_boundary(c.head) }
+        assert d.undo().is_some()
+        assert d.as_str() == old
+    }
+}
+
+test "the budget is checked before building a reload transaction" {
+    let d = Document.from_string("original", false)
+    let oversized = std.text.repeat("x", MAX_DOCUMENT_BYTES + 1)
+    let refused = try d.reload_clean(oversized, "new")
+    assert refused is .Err(.TooLarge { .. })
+    assert d.as_str() == "original"
+    assert !d.can_undo()
+}

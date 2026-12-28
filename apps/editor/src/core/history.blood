@@ -1,0 +1,127 @@
+namespace editor
+
+// Undo and redo as inverse transactions, under a byte budget. Only a run of contiguous typing
+// coalesces into one entry; a paste or a replace-all never does, because undoing half of one is not
+// a state the person ever saw.
+
+/// What the caller may show about a history that has been trimmed.
+@derive(Copy, Eq, Show, Default)
+pub struct HistoryStats {
+    pub undo_entries: u64 = 0
+    pub redo_entries: u64 = 0
+    pub retained_bytes: u64 = 0
+    /// Entries dropped to stay inside the budget: the oldest edits can no longer be undone.
+    pub dropped: u64 = 0
+}
+
+priv struct HistoryEntry {
+    priv undo: Transaction
+    priv redo: Transaction
+    /// Content identity on each side. Undo and redo restore one of these rather than counting, so a
+    /// saved state stays recognizable after a trim.
+    priv state_before: u64
+    priv state_after: u64
+    priv retained: u64
+    /// Offset the caret reached after `redo`: the next keystroke joins this entry only if it
+    /// continues exactly there.
+    priv resume_at: u64
+}
+
+pub struct History {
+    priv undo: std.VecDeque<HistoryEntry>
+    priv redo: Vec<HistoryEntry>
+    priv retained: u64 = 0
+    priv dropped: u64 = 0
+    priv sealed: bool = false
+}
+
+pub fn History.new() -> History { History { undo: std.VecDeque.new(), redo: [] } }
+
+/// Record `redo` and its inverse `undo`, coalescing with the previous entry when both are ordinary
+/// typing that continued where the last one stopped.
+pub fn History.record(mut h: History, move undo: Transaction, move redo: Transaction, state_before: u64, state_after: u64, resume_at: u64) {
+    for e in h.redo { h.retained -= e.retained }
+    h.redo.clear()
+    let retained = undo.retained_bytes() + redo.retained_bytes()
+    if !h.sealed {
+        if h.undo.pop_back() is .Some(last) {
+            let joined = move last
+            let merged = history_coalesce(mut joined, undo, redo)
+            if merged {
+                joined.undo.selection_before = undo.selection_before.clone()
+                joined.redo.selection_after = redo.selection_after.clone()
+                joined.state_after = state_after
+                joined.resume_at = resume_at
+                joined.retained += retained
+            }
+            h.undo.push_back(move joined)
+            if merged {
+                h.retained += retained
+                h.trim()
+                return
+            }
+        }
+    }
+    h.sealed = false
+    h.retained += retained
+    h.undo.push_back(HistoryEntry { undo: move undo, redo: move redo, state_before, state_after, retained, resume_at })
+    h.trim()
+}
+
+/// Stop the next edit from joining the current typing run.
+pub fn History.seal(mut h: History) { h.sealed = true }
+
+/// The transaction that undoes the newest entry, and the content state it restores.
+pub fn History.pop_undo(mut h: History) -> Option<(Transaction, u64)> {
+    let .Some(entry) = h.undo.pop_back() else { return .None }
+    let t = entry.undo.clone()
+    let state = entry.state_before
+    h.redo.push(move entry)
+    h.sealed = true
+    .Some((move t, state))
+}
+
+pub fn History.pop_redo(mut h: History) -> Option<(Transaction, u64)> {
+    let .Some(entry) = (try h.redo.pop()).ok() else { return .None }
+    let t = entry.redo.clone()
+    let state = entry.state_after
+    h.undo.push_back(move entry)
+    h.sealed = true
+    .Some((move t, state))
+}
+
+pub fn History.can_undo(h: History) -> bool { !h.undo.is_empty() }
+
+pub fn History.can_redo(h: History) -> bool { !h.redo.is_empty() }
+
+pub fn History.stats(h: History) -> HistoryStats {
+    HistoryStats { undo_entries: h.undo.len(), redo_entries: h.redo.len(), retained_bytes: h.retained, dropped: h.dropped }
+}
+
+/// Drop the oldest entries until the budget holds. Dropping the newest would make the next undo
+/// skip the edit the person just made.
+priv fn History.trim(mut h: History) {
+    while h.undo.len() > MAX_HISTORY_ENTRIES || (h.retained > MAX_HISTORY_BYTES && h.undo.len() > 1) {
+        let .Some(oldest) = h.undo.pop_front() else { break }
+        h.retained -= oldest.retained
+        h.dropped += 1
+    }
+}
+
+/// Merge a keystroke into the entry before it, in place, or refuse. Refusing is the safe answer: a
+/// rejected merge costs one extra undo step, a wrong one loses text. Both sides must be single-edit,
+/// the newcomer a pure insertion resuming exactly where the entry left off. The run's text grows by
+/// the keystroke and is never copied, so a long typing run is not quadratic.
+priv fn history_coalesce(mut last: HistoryEntry, undo: Transaction, redo: Transaction) -> bool {
+    if !last.redo.origin.coalesces() || !redo.origin.coalesces() { return false }
+    if redo.edits.len() != 1 || undo.edits.len() != 1 || last.undo.edits.len() != 1 || last.redo.edits.len() != 1 { return false }
+    if !redo.edits[0].range.is_empty() || redo.edits[0].range.start != last.resume_at { return false }
+    last.redo.edits[0].insert.push(redo.edits[0].insert)
+    let start = last.redo.edits[0].range.start
+    let inserted = last.redo.edits[0].insert.len()
+    // The inverse of the merged edit: remove everything inserted so far and put back the text the
+    // first edit displaced.
+    last.undo.edits[0].range = Range.new(start, start + inserted)
+    last.undo.origin = .History
+    true
+}

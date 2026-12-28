@@ -1,0 +1,20 @@
+namespace editor
+
+test "a grammar is chosen by extension" {
+    let cases: Vec<(str, Grammar)> = [
+        ("src/main.rs", .Rust), ("app.TSX", .CLike), ("build.gradle.kts", .CLike), ("a/b/notes.md", .Markdown),
+        ("Cargo.toml", .Keyed), (".env", .Keyed), ("app/.env.local", .Keyed), ("config.env", .Keyed),
+        ("Makefile", .Shell), ("src/rules.mk", .Shell), ("schema.prisma", .Prisma), ("migrations/001.sql", .Sql),
+        ("query.PSQL", .Sql), ("main.tf", .Hcl), ("prod.tfvars", .Hcl), ("shared.hcl", .Hcl), ("values.yaml", .Keyed),
+        ("Chart.yml", .Keyed), ("nginx.conf", .Keyed), ("templates/_helpers.tpl", .Keyed), ("index.HTML", .Html),
+        ("page.htm", .Html), ("app.xhtml", .Html), ("data.xml", .Html), ("icon.svg", .Html), ("styles/app.CSS", .Css),
+        ("flake.nix", .Nix), ("Dockerfile", .Dockerfile), ("docker/Dockerfile.ci", .Dockerfile),
+        ("Containerfile", .Dockerfile), ("api.dockerfile", .Dockerfile), ("requests/users.http", .Http),
+        ("smoke.rest", .Http), ("lib/kinds.blood", .Blood),
+        // A dotfile's name is not an extension, and neither is a directory's.
+        (".gitignore", .None), ("docs.md/main.rs", .Rust), ("LICENSE", .None),
+    ]
+    for (path, grammar) in cases {
+        assert Grammar.for_path(path) == grammar
+    }
+}

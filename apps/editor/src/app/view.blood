@@ -1,0 +1,152 @@
+namespace editor
+
+// Display-cell arithmetic for the viewport. A wide grapheme occupies two cells, a combining mark none,
+// and a control byte in the file must never reach the terminal as one.
+
+/// What a run carries on top of its colour and the selection. One slot and not a set: a cell is a
+/// search hit or a bracket, never both.
+@derive(Copy, Eq, Show)
+pub enum Decoration {
+    None
+    /// A hit for the live query, or another occurrence of the selected word.
+    Match
+    /// One half of the pair the caret is next to.
+    Bracket
+    /// A caret that is not the primary one, drawn as a cell.
+    Caret
+}
+
+/// A run of cells that share one highlight state.
+@derive(Eq, Show)
+pub struct Part {
+    pub text: str
+    pub selected: bool
+    pub scope: Scope = .Plain
+    pub decoration: Decoration = .None
+}
+
+/// A byte range inside one line and what it carries.
+@derive(Copy, Eq, Show)
+pub struct LineMark {
+    pub from: u64
+    pub to: u64
+    pub what: Decoration
+}
+
+/// Everything a row needs besides its text and its window. `selections` are byte ranges within the
+/// line, the primary caret's first; `carets` are the byte columns of the non-primary carets, drawn as
+/// cells because a terminal has one hardware cursor; `marks` are ascending and non-overlapping.
+pub struct RowDecor {
+    pub selections: Vec<(u64, u64)> = []
+    pub carets: Vec<u64> = []
+    pub scopes: Vec<Span> = []
+    pub marks: Vec<LineMark> = []
+    pub special_chars: bool = false
+}
+
+/// The stand-in for a whitespace character that is easy to mistake. A tab reads as its arrow and then
+/// the spaces it bought, so the columns still line up.
+priv fn view_special_glyph(grapheme: str) -> Option<str> {
+    if grapheme == "\t" { return .Some("\u{2192}") }
+    if grapheme == "\u{a0}" { return .Some("\u{b7}") }
+    if grapheme == "\u{200b}" || grapheme == "\u{feff}" { return .Some("\u{2423}") }
+    .None
+}
+
+/// The printable stand-in for a control character: C0 maps to Unicode's control pictures (ESC
+/// becomes ␛), DEL to ␡ and C1 to U+FFFD.
+priv fn view_control_glyph(c: std.text.Char) -> str {
+    let out = ""
+    if c == 0x7f { out.push_char(0x2421) } else if c < 0x20 { out.push_char(std.text.Char(0x2400 + c)) } else { out.push_char(0xfffd) }
+    out
+}
+
+priv fn view_push(mut parts: Vec<Part>, text: str, selected: bool, scope: Scope, decoration: Decoration) {
+    let n = parts.len()
+    if n > 0 && parts[n - 1].selected == selected && parts[n - 1].scope == scope && parts[n - 1].decoration == decoration {
+        parts[n - 1].text.push(text)
+        return
+    }
+    parts.push(Part { text: text.clone(), selected, scope, decoration })
+}
+
+/// The cells `[left, left + width)` of `line`, split where the selection, the scope or the decoration
+/// changes. A grapheme straddling an edge becomes spaces: half a wide character cannot be drawn, and
+/// dropping the cells would shift every column after it.
+pub fn window_parts(line: str, left: u64, width: u64, decor: RowDecor) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let cell: u64 = 0
+    let produced: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        if produced >= width { break }
+        let next = std.text.next_grapheme(line, at)
+        let grapheme: view str = line[at..next]
+        let offset = at
+        at = next
+        let w = grapheme_width(grapheme, cell)
+        let start = cell
+        cell += w
+        if cell <= left { continue }
+        let inside = false
+        for s in decor.selections {
+            if offset >= s.0 && offset < s.1 { inside = true }
+        }
+        let scope = view_scope_of(decor.scopes, offset)
+        let decoration = if decor.carets.contains(offset) { Decoration.Caret } else { view_mark_of(decor.marks, offset) }
+        if start < left {
+            let pad = std.num.min(cell - left, width - produced)
+            view_push(mut parts, std.text.repeat(" ", pad), inside, scope, decoration)
+            produced += pad
+        } else if produced + w > width {
+            view_push(mut parts, std.text.repeat(" ", width - produced), inside, scope, decoration)
+            produced = width
+        } else if decor.special_chars && view_special_glyph(grapheme) is .Some(glyph) {
+            let shown = glyph.clone()
+            if w > 1 { shown.push(std.text.repeat(" ", w - 1)) }
+            view_push(mut parts, shown, inside, scope, decoration)
+            produced += std.num.max(w, 1)
+        } else if grapheme == "\t" {
+            view_push(mut parts, std.text.repeat(" ", w), inside, scope, decoration)
+            produced += w
+        } else if single_control(grapheme) is .Some(c) {
+            view_push(mut parts, view_control_glyph(c), inside, scope, decoration)
+            produced += 1
+        } else {
+            view_push(mut parts, grapheme.to_owned(), inside, scope, decoration)
+            produced += w
+        }
+    }
+    // An empty selection at the end of a line still has to read as selected, so the trailing cell is
+    // padded when the range reaches past the last grapheme.
+    if decor.selections.get_view(0) is .Some(first) {
+        if first.1 > line.len() && first.0 <= line.len() && produced < width {
+            view_push(mut parts, " ", true, .Plain, .None)
+        }
+    }
+    parts
+}
+
+priv fn view_mark_of(marks: [LineMark], offset: u64) -> Decoration {
+    for m in marks {
+        if offset >= m.from && offset < m.to { return m.what }
+    }
+    .None
+}
+
+priv fn view_scope_of(scopes: [Span], offset: u64) -> Scope {
+    for span in scopes {
+        if offset >= span.start && offset < span.end { return span.scope }
+    }
+    .Plain
+}
+
+/// The cells `[left, left + width)` of `line`, with no highlighting.
+pub fn cell_window(line: str, left: u64, width: u64) -> str {
+    let out = ""
+    for part in window_parts(line, left, width, RowDecor {}) { out.push(part.text) }
+    out
+}
+
+/// Display cells `text` occupies from column 0.
+pub fn display_cells(text: str) -> u64 { display_column(text, text.len()) }

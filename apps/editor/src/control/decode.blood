@@ -1,0 +1,465 @@
+namespace editor
+
+// Reads what the daemon sends with the tolerance its decoder has: unknown fields are skipped, a
+// struct may arrive as a map keyed by name (or by field index) or as an array in declaration order,
+// a missing optional is none, a missing defaulted field takes its default, and a unit variant may be
+// a bare name or a one-entry map to nil. Anything else, including an unknown variant, a duplicate
+// field or a number out of its type's range, refuses the whole message.
+
+/// The message one payload carries. Bytes after the first value are ignored.
+pub fn control_decode_daemon(payload: [u8]) -> DaemonMessage fails { ControlError } {
+    let options = msgpack.Options { max_bytes: MAX_CONTROL_FRAME }
+    let parsed: Result<msgpack.Doc, msgpack.Error> = try {
+        let r = msgpack.Reader.with_options(payload, options)?
+        let first = r.read_raw_value()?
+        msgpack.Doc.decode_with(first, options)?
+    }
+    let doc = match move parsed {
+        .Ok(d) => move d
+        .Err(e) => fail ControlError.Decode { reason: "malformed MessagePack at byte ${e.at}: ${e.fault}" }
+    }
+    wire_daemon(doc, doc.root())?
+}
+
+priv fn wire_refuse(move reason: str) -> ControlError { ControlError.Decode { reason } }
+
+// ---- Fields
+
+/// A field by name, or by its position when the struct arrived as an array.
+priv fn wire_field(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { ControlError } {
+    match d.kind(n) {
+        .Map => {
+            let found: Option<msgpack.Node> = .None
+            let it = d.map_iter(n)
+            while it.next() is .Some(pair) {
+                let hit = match d.kind(pair.0) {
+                    .Str => match d.as_str_bytes(pair.0) {
+                        .Some(raw) => std.bytes.eq(raw, name)
+                        .None => false
+                    }
+                    .Uint => d.as_uint64(pair.0) == .Some(index)
+                    _ => false
+                }
+                if hit {
+                    if found.is_some() { fail wire_refuse("duplicate field `$name`") }
+                    found = .Some(pair.1)
+                }
+            }
+            found
+        }
+        .Array => d.at(n, index)
+        _ => fail wire_refuse("expected the fields of a struct for `$name`")
+    }
+}
+
+priv fn wire_required(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> msgpack.Node fails { ControlError } {
+    match wire_field(d, n, name, index)? {
+        .Some(v) => v
+        .None => fail wire_refuse("missing field `$name`")
+    }
+}
+
+/// An `Option` field with no default: a map may leave it out, an array may not.
+priv fn wire_optional(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { ControlError } {
+    let found = wire_field(d, n, name, index)?
+    if found.is_none() && d.kind(n) == .Array { fail wire_refuse("missing field `$name`") }
+    match found {
+        .Some(v) => if d.is_nil(v) { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+/// A defaulted `Option` field: absent or nil is none.
+priv fn wire_defaulted_option(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { ControlError } {
+    match wire_field(d, n, name, index)? {
+        .Some(v) => if d.is_nil(v) { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+// ---- Values
+
+priv fn wire_as_u64(d: msgpack.Doc, n: msgpack.Node, name: view str) -> u64 fails { ControlError } {
+    if d.kind(n) == .Uint {
+        if d.as_uint64(n) is .Some(v) { return v }
+    }
+    fail wire_refuse("`$name` is not an unsigned integer")
+}
+
+priv fn wire_as_bounded(d: msgpack.Doc, n: msgpack.Node, name: view str, max: u64) -> u64 fails { ControlError } {
+    let v = wire_as_u64(d, n, name)?
+    if v > max { fail wire_refuse("`$name` is out of range: $v") }
+    v
+}
+
+priv fn wire_as_u32(d: msgpack.Doc, n: msgpack.Node, name: view str) -> u32 fails { ControlError } {
+    wire_as_bounded(d, n, name, std.u32.MAX.to_u64())?.to_u32()
+}
+
+priv fn wire_as_i32(d: msgpack.Doc, n: msgpack.Node, name: view str) -> i32 fails { ControlError } {
+    match d.kind(n) {
+        .Uint => wire_as_bounded(d, n, name, std.i32.MAX.to_u64())?.to_i32()
+        .Int => {
+            let .Some(v) = d.as_int64(n) else { fail wire_refuse("`$name` is not an integer") }
+            if v < std.i32.MIN.to_i64() { fail wire_refuse("`$name` is out of range: $v") }
+            v.to_i32()
+        }
+        _ => fail wire_refuse("`$name` is not an integer")
+    }
+}
+
+priv fn wire_as_bool(d: msgpack.Doc, n: msgpack.Node, name: view str) -> bool fails { ControlError } {
+    match d.as_bool(n) {
+        .Some(v) => v
+        .None => fail wire_refuse("`$name` is not a boolean")
+    }
+}
+
+/// Text, which the daemon's decoder also takes from a binary that is valid UTF-8.
+priv fn wire_as_text(d: msgpack.Doc, n: msgpack.Node, name: view str) -> str fails { ControlError } {
+    match d.kind(n) {
+        .Str => if d.as_str(n) is .Some(text) { return text }
+        .Bin => if d.as_bin(n) is .Some(raw) {
+            let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+            if text is .Ok(t) { return t }
+        }
+        _ => {}
+    }
+    fail wire_refuse("`$name` is not text")
+}
+
+priv fn wire_req_u64(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u64 fails { ControlError } {
+    wire_as_u64(d, wire_required(d, n, name, index)?, name)?
+}
+
+priv fn wire_req_u32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u32 fails { ControlError } {
+    wire_as_u32(d, wire_required(d, n, name, index)?, name)?
+}
+
+priv fn wire_req_u8(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u8 fails { ControlError } {
+    wire_as_bounded(d, wire_required(d, n, name, index)?, name, 255)?.to_u8()
+}
+
+priv fn wire_req_bool(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> bool fails { ControlError } {
+    wire_as_bool(d, wire_required(d, n, name, index)?, name)?
+}
+
+priv fn wire_req_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> str fails { ControlError } {
+    wire_as_text(d, wire_required(d, n, name, index)?, name)?
+}
+
+priv fn wire_opt_u64(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<u64> fails { ControlError } {
+    match wire_optional(d, n, name, index)? {
+        .Some(v) => .Some(wire_as_u64(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn wire_opt_u32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<u32> fails { ControlError } {
+    match wire_optional(d, n, name, index)? {
+        .Some(v) => .Some(wire_as_u32(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn wire_opt_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<str> fails { ControlError } {
+    match wire_optional(d, n, name, index)? {
+        .Some(v) => .Some(wire_as_text(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn wire_def_bool(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> bool fails { ControlError } {
+    match wire_field(d, n, name, index)? {
+        .Some(v) => wire_as_bool(d, v, name)?
+        .None => false
+    }
+}
+
+priv fn wire_def_u32(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> u32 fails { ControlError } {
+    match wire_field(d, n, name, index)? {
+        .Some(v) => wire_as_u32(d, v, name)?
+        .None => 0
+    }
+}
+
+priv fn wire_def_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> str fails { ControlError } {
+    match wire_field(d, n, name, index)? {
+        .Some(v) => wire_as_text(d, v, name)?
+        .None => ""
+    }
+}
+
+priv fn wire_def_opt_u64(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<u64> fails { ControlError } {
+    match wire_defaulted_option(d, n, name, index)? {
+        .Some(v) => .Some(wire_as_u64(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn wire_def_opt_text(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<str> fails { ControlError } {
+    match wire_defaulted_option(d, n, name, index)? {
+        .Some(v) => .Some(wire_as_text(d, v, name)?)
+        .None => .None
+    }
+}
+
+priv fn wire_req_list(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> msgpack.Node fails { ControlError } {
+    let list = wire_required(d, n, name, index)?
+    if d.kind(list) != .Array { fail wire_refuse("`$name` is not a list") }
+    list
+}
+
+priv fn wire_req_texts(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<str> fails { ControlError } {
+    let out: Vec<str> = []
+    let it = d.array_iter(wire_req_list(d, n, name, index)?)
+    while it.next() is .Some(v) { out.push(wire_as_text(d, v, name)?) }
+    out
+}
+
+// ---- Enums
+
+/// An externally tagged value: its variant's name, and the body a non-unit variant carries.
+priv fn wire_variant(d: msgpack.Doc, n: msgpack.Node, what: view str) -> (str, Option<msgpack.Node>) fails { ControlError } {
+    match d.kind(n) {
+        .Str => (wire_as_text(d, n, what)?, .None)
+        .Map => {
+            if d.len(n) != 1 { fail wire_refuse("`$what` is not one variant") }
+            let it = d.map_iter(n)
+            let .Some(pair) = it.next() else { fail wire_refuse("`$what` is not one variant") }
+            if d.kind(pair.0) != .Str { fail wire_refuse("`$what` names no variant") }
+            (wire_as_text(d, pair.0, what)?, .Some(pair.1))
+        }
+        _ => fail wire_refuse("`$what` is not a variant")
+    }
+}
+
+priv fn wire_unit(d: msgpack.Doc, body: Option<msgpack.Node>, name: view str) fails { ControlError } {
+    if body is .Some(v) && !d.is_nil(v) { fail wire_refuse("unit variant `$name` carries a value") }
+}
+
+priv fn wire_body(body: Option<msgpack.Node>, name: view str) -> msgpack.Node fails { ControlError } {
+    match body {
+        .Some(v) => v
+        .None => fail wire_refuse("variant `$name` carries no value")
+    }
+}
+
+priv fn wire_unit_variant(d: msgpack.Doc, n: msgpack.Node, what: view str) -> str fails { ControlError } {
+    let (name, body) = wire_variant(d, n, what)?
+    wire_unit(d, body, name)?
+    name
+}
+
+priv fn wire_mark_kind(d: msgpack.Doc, n: msgpack.Node) -> WireMarkKind fails { ControlError } {
+    let name = wire_unit_variant(d, n, "kind")?
+    match name {
+        "Added" => .Added
+        "Modified" => .Modified
+        "Deleted" => .Deleted
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}
+
+priv fn wire_severity(d: msgpack.Doc, n: msgpack.Node) -> WireSeverity fails { ControlError } {
+    let name = wire_unit_variant(d, n, "severity")?
+    match name {
+        "Error" => .Error
+        "Warning" => .Warning
+        "Info" => .Info
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}
+
+priv fn wire_mouse_kind(d: msgpack.Doc, n: msgpack.Node) -> WireMouseKind fails { ControlError } {
+    let name = wire_unit_variant(d, n, "kind")?
+    match name {
+        "Down" => .Down
+        "Drag" => .Drag
+        "Up" => .Up
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}
+
+priv fn wire_key(d: msgpack.Doc, n: msgpack.Node) -> WireKey fails { ControlError } {
+    let (name, body) = wire_variant(d, n, "key")?
+    if name == "Char" {
+        let text = wire_as_text(d, wire_body(body, name)?, "Char")?
+        if text.is_empty() { fail wire_refuse("`Char` is not one character") }
+        let c = std.text.decode_char(text, 0)
+        if c.len != text.len() { fail wire_refuse("`Char` is not one character") }
+        return .Char(c.c)
+    }
+    if name == "Function" { return .Function(wire_as_bounded(d, wire_body(body, name)?, "Function", 255)?.to_u8()) }
+    wire_unit(d, body, name)?
+    match name {
+        "Enter" => .Enter
+        "Tab" => .Tab
+        "Backspace" => .Backspace
+        "Delete" => .Delete
+        "Escape" => .Escape
+        "Left" => .Left
+        "Right" => .Right
+        "Up" => .Up
+        "Down" => .Down
+        "Home" => .Home
+        "End" => .End
+        "PageUp" => .PageUp
+        "PageDown" => .PageDown
+        "Insert" => .Insert
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}
+
+priv fn wire_input(d: msgpack.Doc, n: msgpack.Node) -> EditorInput fails { ControlError } {
+    let (name, body) = wire_variant(d, n, "event")?
+    let b = wire_body(body, name)?
+    match name {
+        "Key" => .Key { key: wire_key(d, wire_required(d, b, "key", 0)?)?, modifiers: wire_req_u8(d, b, "modifiers", 1)? }
+        "Text" => .Text(wire_as_text(d, b, "Text")?)
+        "Mouse" => .Mouse {
+            kind: wire_mouse_kind(d, wire_required(d, b, "kind", 0)?)?, line: wire_req_u32(d, b, "line", 1)?
+            column: wire_req_u32(d, b, "column", 2)?, modifiers: wire_req_u8(d, b, "modifiers", 3)?
+        }
+        "Wheel" => .Wheel { lines: wire_as_i32(d, wire_required(d, b, "lines", 0)?, "lines")? }
+        "Focus" => .Focus(wire_as_bool(d, b, "Focus")?)
+        "ToggleFold" => .ToggleFold { line: wire_req_u32(d, b, "line", 0)? }
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}
+
+priv fn wire_find_command(d: msgpack.Doc, n: msgpack.Node) -> WireFindCommand fails { ControlError } {
+    let (name, body) = wire_variant(d, n, "command")?
+    if name == "Set" {
+        let b = wire_body(body, name)?
+        return .Set {
+            pattern: wire_req_text(d, b, "pattern", 0)?, case_sensitive: wire_req_bool(d, b, "case_sensitive", 1)?
+            whole_word: wire_req_bool(d, b, "whole_word", 2)?, regex: wire_req_bool(d, b, "regex", 3)?
+        }
+    }
+    wire_unit(d, body, name)?
+    match name {
+        "Next" => .Next
+        "Previous" => .Previous
+        "Close" => .Close
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}
+
+// ---- Structs
+
+priv fn wire_location(d: msgpack.Doc, n: msgpack.Node) -> WireLocation fails { ControlError } {
+    WireLocation {
+        path: wire_req_text(d, n, "path", 0)?, line: wire_req_u32(d, n, "line", 1)?, column: wire_req_u32(d, n, "column", 2)?
+        external: wire_def_opt_u64(d, n, "external", 3)?
+    }
+}
+
+priv fn wire_place(d: msgpack.Doc, n: msgpack.Node) -> WirePlace fails { ControlError } {
+    WirePlace {
+        path: wire_req_text(d, n, "path", 0)?, line: wire_req_u32(d, n, "line", 1)?, text: wire_req_text(d, n, "text", 2)?
+        column: wire_def_u32(d, n, "column", 3)?, external: wire_def_opt_u64(d, n, "external", 4)?
+    }
+}
+
+priv fn wire_daemon(d: msgpack.Doc, n: msgpack.Node) -> DaemonMessage fails { ControlError } {
+    let (name, body) = wire_variant(d, n, "message")?
+    let b = wire_body(body, name)?
+    match name {
+        "Welcome" => .Welcome {
+            version: wire_as_bounded(d, wire_required(d, b, "version", 0)?, "version", 65535)?.to_u16()
+            session_id: wire_req_text(d, b, "session_id", 1)?, buffer_id: wire_req_u64(d, b, "buffer_id", 2)?
+        }
+        "Open" => .Open {
+            request_id: wire_req_u64(d, b, "request_id", 0)?, buffer_id: wire_req_u64(d, b, "buffer_id", 1)?
+            path: wire_req_text(d, b, "path", 2)?, text: wire_req_text(d, b, "text", 3)?
+            revision: wire_opt_text(d, b, "revision", 4)?, line: wire_opt_u32(d, b, "line", 5)?
+            read_only: wire_req_bool(d, b, "read_only", 6)?, autosave: wire_def_bool(d, b, "autosave", 7)?
+        }
+        "SetAutosave" => .SetAutosave { request_id: wire_req_u64(d, b, "request_id", 0)?, autosave: wire_req_bool(d, b, "autosave", 1)? }
+        "Retarget" => .Retarget { path: wire_req_text(d, b, "path", 0)? }
+        "Reveal" => {
+            let from: Option<WireLocation> = match wire_defaulted_option(d, b, "from", 4)? {
+                .Some(v) => .Some(wire_location(d, v)?)
+                .None => .None
+            }
+            .Reveal {
+                request_id: wire_req_u64(d, b, "request_id", 0)?, line: wire_req_u32(d, b, "line", 1)?
+                column: wire_opt_u32(d, b, "column", 2)?, utf16: wire_def_bool(d, b, "utf16", 3)?, from
+            }
+        }
+        "GetState" => .GetState { request_id: wire_req_u64(d, b, "request_id", 0)? }
+        "Saved" => .Saved { request_id: wire_req_u64(d, b, "request_id", 0)?, revision: wire_req_text(d, b, "revision", 1)? }
+        "SaveRefused" => .SaveRefused { request_id: wire_req_u64(d, b, "request_id", 0)?, reason: wire_req_text(d, b, "reason", 1)? }
+        "Reload" => .Reload {
+            request_id: wire_req_u64(d, b, "request_id", 0)?, text: wire_req_text(d, b, "text", 1)?
+            revision: wire_opt_text(d, b, "revision", 2)?
+        }
+        "DiskChanged" => .DiskChanged {
+            request_id: wire_req_u64(d, b, "request_id", 0)?, path: wire_req_text(d, b, "path", 1)?
+            text: wire_opt_text(d, b, "text", 2)?, revision: wire_opt_text(d, b, "revision", 3)?
+        }
+        "DiscardDeleted" => .DiscardDeleted { request_id: wire_req_u64(d, b, "request_id", 0)?, path: wire_req_text(d, b, "path", 1)? }
+        "GitMarks" => {
+            let marks: Vec<WireMark> = []
+            let it = d.array_iter(wire_req_list(d, b, "marks", 1)?)
+            while it.next() is .Some(m) {
+                marks.push(WireMark { line: wire_req_u32(d, m, "line", 0)?, kind: wire_mark_kind(d, wire_required(d, m, "kind", 1)?)? })
+            }
+            .GitMarks { request_id: wire_req_u64(d, b, "request_id", 0)?, marks }
+        }
+        "Save" => .Save { request_id: wire_req_u64(d, b, "request_id", 0)? }
+        "Definitions" => {
+            let places: Vec<WirePlace> = []
+            let it = d.array_iter(wire_req_list(d, b, "places", 2)?)
+            while it.next() is .Some(p) { places.push(wire_place(d, p)?) }
+            .Definitions {
+                request_id: wire_req_u64(d, b, "request_id", 0)?, symbol: wire_req_text(d, b, "symbol", 1)?, places
+                truncated: wire_def_bool(d, b, "truncated", 3)?, exact: wire_def_bool(d, b, "exact", 4)?
+                source: wire_def_text(d, b, "source", 5)?, note: wire_def_opt_text(d, b, "note", 6)?
+            }
+        }
+        "ChangeDetails" => .ChangeDetails {
+            request_id: wire_req_u64(d, b, "request_id", 0)?, line: wire_req_u32(d, b, "line", 1)?
+            before: wire_req_texts(d, b, "before", 2)?, after: wire_req_texts(d, b, "after", 3)?
+            truncated: wire_req_bool(d, b, "truncated", 4)?
+        }
+        "Diagnostics" => {
+            let items: Vec<WireDiagnostic> = []
+            let it = d.array_iter(wire_req_list(d, b, "items", 2)?)
+            while it.next() is .Some(x) {
+                items.push(WireDiagnostic {
+                    line: wire_req_u32(d, x, "line", 0)?, severity: wire_severity(d, wire_required(d, x, "severity", 1)?)?
+                    message: wire_req_text(d, x, "message", 2)?
+                })
+            }
+            .Diagnostics { request_id: wire_req_u64(d, b, "request_id", 0)?, command: wire_req_bool(d, b, "command", 1)?, items }
+        }
+        "Input" => {
+            let events: Vec<EditorInput> = []
+            let it = d.array_iter(wire_req_list(d, b, "events", 1)?)
+            while it.next() is .Some(x) { events.push(wire_input(d, x)?) }
+            .Input { request_id: wire_opt_u64(d, b, "request_id", 0)?, events }
+        }
+        "SetView" => {
+            let v = wire_required(d, b, "view", 1)?
+            .SetView {
+                request_id: wire_req_u64(d, b, "request_id", 0)?
+                view: ViewRequest { first_line: wire_req_u32(d, v, "first_line", 0)?, line_count: wire_req_u32(d, v, "line_count", 1)? }
+            }
+        }
+        "ApplyPreviewEdit" => {
+            let edits: Vec<WireEdit> = []
+            let it = d.array_iter(wire_req_list(d, b, "edits", 2)?)
+            while it.next() is .Some(x) {
+                edits.push(WireEdit { from: wire_req_u64(d, x, "from", 0)?, to: wire_req_u64(d, x, "to", 1)?, insert: wire_req_text(d, x, "insert", 2)? })
+            }
+            .ApplyPreviewEdit {
+                request_id: wire_req_u64(d, b, "request_id", 0)?
+                expected_document_version: wire_req_u64(d, b, "expected_document_version", 1)?, edits
+            }
+        }
+        "Find" => .Find { command: wire_find_command(d, wire_required(d, b, "command", 0)?)? }
+        _ => fail wire_refuse("unknown variant `$name`")
+    }
+}

@@ -1,0 +1,97 @@
+namespace editor
+
+// The shapes that break editors: size, one enormous line, mixed terminators and the byte exactly on
+// the limit, generated here so the gate needs no fixture directory.
+
+priv fn corpus_lines(count: u64) -> str {
+    let body = std.text.with_capacity(count * 40)
+    for index in 0..count { body.push("fn line_$index() { /* ñ 中 🇪🇸 */ }\n") }
+    body
+}
+
+test "a twenty thousand line file round trips through an edit and an undo" {
+    let body = corpus_lines(20000)
+    // The corpus must fit the budget it tests.
+    assert body.len() <= MAX_DOCUMENT_BYTES
+    let d = Document.from_bytes(std.bytes.of_str(body), false)?
+    assert d.text().line_count() == 20001
+    let _ = d.execute(.GotoLine(10000))
+    let _ = d.execute(.InsertText("X"))
+    assert d.text().line_count() == 20001
+    assert d.as_str().contains("Xfn line_9999")
+    let _ = d.execute(.Undo)
+    assert d.as_str() == body
+    assert !d.is_dirty()
+}
+
+test "an edit in the middle of a large file reports only the lines it touched" {
+    let d = Document.from_string(corpus_lines(20000), false)
+    let _ = d.execute(.GotoLine(10000))
+    let outcome = d.execute(.InsertText("X"))
+    let .Some(applied) = outcome.applied else { assert false; return }
+    assert applied.first_line == 9999
+    assert applied.last_line == 9999
+    assert applied.line_delta == 0
+    let split = d.execute(.InsertNewline)
+    // A split adds a line.
+    assert split.applied is .Some(a) && a.line_delta == 1
+}
+
+test "one enormous line moves and edits without losing a byte" {
+    let body = std.text.repeat("abcdé中🇪🇸\t", 20000)
+    body.push("\n")
+    let d = Document.from_bytes(std.bytes.of_str(body), false)?
+    assert d.text().line_count() == 2
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.InsertText("Z"))
+    assert d.as_str().contains("\tZ\n")
+    let _ = d.execute(.Undo)
+    assert d.as_str() == body
+}
+
+test "the budget is a limit on the byte not on the line" {
+    let at_limit: Vec<u8> = Vec.filled(MAX_DOCUMENT_BYTES, 97)
+    assert (try Document.from_bytes(at_limit, false)).is_ok()
+    let over: Vec<u8> = Vec.filled(MAX_DOCUMENT_BYTES + 1, 97)
+    let refused = try Document.from_bytes(over, false)
+    assert refused is .Err(.TooLarge { .. })
+    // One byte under: a single character still fits, the next one does not.
+    let under: Vec<u8> = Vec.filled(MAX_DOCUMENT_BYTES - 1, 97)
+    let d = Document.from_bytes(under, false)?
+    let _ = d.execute(.InsertText("b"))
+    assert d.text().len() == MAX_DOCUMENT_BYTES
+    let next = d.execute(.InsertText("c"))
+    assert next.refusal.is_some()
+    assert d.text().len() == MAX_DOCUMENT_BYTES
+}
+
+test "invalid utf8 is refused rather than repaired" {
+    // Latin-1 "café": no NUL, so a probe would call it text.
+    let latin1: Vec<u8> = ['c', 'a', 'f', 0xe9]
+    let refused = try Document.from_bytes(latin1, false)
+    assert refused is .Err(.NotUtf8)
+}
+
+test "a mixed terminator file keeps every terminator it arrived with" {
+    let body = "lf\ncrlf\r\nlf\nnone"
+    let d = Document.from_bytes(std.bytes.of_str(body), false)?
+    assert d.text().line_count() == 4
+    // Editing one line must not normalize the others.
+    let _ = d.execute(.GotoLine(2))
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.InsertText("!"))
+    assert d.as_str() == "lf\ncrlf!\r\nlf\nnone"
+    // A new line takes the terminator of the line it splits.
+    let _ = d.execute(.InsertNewline)
+    assert d.as_str() == "lf\ncrlf!\r\n\r\nlf\nnone"
+}
+
+test "replace all across a large file is one transaction" {
+    let d = Document.from_string(corpus_lines(20000), false)
+    let outcome = d.execute(.ReplaceAll { query: Query.literal("fn line_"), replacement: "fn row_" })
+    assert outcome.replaced == .Some(20000)
+    assert !d.as_str().contains("fn line_")
+    let _ = d.execute(.Undo)
+    assert d.as_str().contains("fn line_19999")
+    assert !d.is_dirty()
+}

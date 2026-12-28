@@ -1,0 +1,150 @@
+namespace editor
+
+// Caret movement as pure offset maps, so every caller shares one definition of "word left". Nothing
+// here scrolls, and moving the caret must not cost work proportional to the document.
+
+/// Move one grapheme left, crossing into the previous line at column 0.
+pub fn move_left(text: Text, offset: u64) -> u64 {
+    let line = text.line_of_offset(offset)
+    let start = text.line_start(line)
+    if offset > start { start + previous_boundary(text.line(line), offset - start) } else if line > 0 { text.line_end(line - 1) } else { 0 }
+}
+
+/// Move one grapheme right, crossing into the next line past its end.
+pub fn move_right(text: Text, offset: u64) -> u64 {
+    let line = text.line_of_offset(offset)
+    let end = text.line_end(line)
+    if offset < end {
+        let start = text.line_start(line)
+        start + next_boundary(text.line(line), offset - start)
+    } else if line + 1 < text.line_count() {
+        text.line_start(line + 1)
+    } else {
+        end
+    }
+}
+
+/// Move `delta` lines, keeping the display column the caret is aiming for. Returns the new offset
+/// and the goal column to carry into the next move; a goal recomputed from the caret collapses on
+/// the first short line.
+pub fn move_vertical(text: Text, offset: u64, delta: i64, goal: Option<u64>) -> (u64, u64) {
+    let line = text.line_of_offset(offset)
+    let column = text.line_col(offset).column
+    let aim = goal ?? display_column(text.line(line), column)
+    let last = text.line_count() - 1
+    let target = std.num.min(byte_offset_shifted(line, delta), last)
+    (text.line_start(target) + byte_column_for_display(text.line(target), aim), aim)
+}
+
+pub fn move_line_start(text: Text, offset: u64) -> u64 { text.line_start(text.line_of_offset(offset)) }
+
+/// First non-blank character of the line, or its start when already there.
+pub fn move_line_first_non_blank(text: Text, offset: u64) -> u64 {
+    let line = text.line_of_offset(offset)
+    let start = text.line_start(line)
+    let indent = leading_space_bytes(text.line(line))
+    if start + indent == offset { start } else { start + indent }
+}
+
+pub fn move_line_end(text: Text, offset: u64) -> u64 { text.line_end(text.line_of_offset(offset)) }
+
+/// Start of the word before `offset`, crossing at most one line break.
+pub fn move_word_left(text: Text, offset: u64) -> u64 {
+    let body = text.as_str()
+    let at = std.num.min(offset, body.len())
+    while at > 0 && !is_word_char_opt(char_before_byte(body, at)) {
+        let crossed = char_before_byte(body, at)
+        at = std.text.char_start_before(body, at)
+        if crossed is .Some(c) && c == '\n' { break }
+    }
+    while at > 0 && is_word_char_opt(char_before_byte(body, at)) { at = std.text.char_start_before(body, at) }
+    at
+}
+
+/// Start of the word after `offset`, crossing at most one line break.
+pub fn move_word_right(text: Text, offset: u64) -> u64 {
+    let body = text.as_str()
+    let at = std.num.min(offset, body.len())
+    while at < body.len() && is_word_char_opt(char_at_byte(body, at)) { at = next_char_byte(body, at) }
+    while at < body.len() && !is_word_char_opt(char_at_byte(body, at)) {
+        let crossed = char_at_byte(body, at)
+        at = next_char_byte(body, at)
+        if crossed is .Some(c) && c == '\n' { break }
+    }
+    at
+}
+
+/// The word `offset` is inside or touching, as a byte range. Empty when there is no word there:
+/// `Ctrl-D` on a run of spaces has nothing to select, and returning the spaces would make the next
+/// press search for them.
+pub fn word_span(text: Text, offset: u64) -> (u64, u64) {
+    let body = text.as_str()
+    let at = std.num.min(offset, body.len())
+    let inside = is_word_char_opt(char_at_byte(body, at))
+    let touching = !inside && is_word_char_opt(char_before_byte(body, at))
+    if !inside && !touching { return (at, at) }
+    let start = at
+    while start > 0 && is_word_char_opt(char_before_byte(body, start)) { start = std.text.char_start_before(body, start) }
+    let end = at
+    while end < body.len() && is_word_char_opt(char_at_byte(body, end)) { end = next_char_byte(body, end) }
+    (start, end)
+}
+
+/// Whole lines covering the selection, terminator included when there is one.
+pub fn line_span(text: Text, selection: Selection) -> (u64, u64) {
+    let range = selection.range()
+    let first = text.line_of_offset(range.start)
+    let last = text.line_of_offset(range.end)
+    let end = if last + 1 < text.line_count() { text.line_start(last + 1) } else { text.len() }
+    (text.line_start(first), end)
+}
+
+/// A letter, a number or `_`: what an identifier is made of, in any script.
+pub fn is_word_char(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
+
+priv fn is_word_char_opt(c: Option<std.text.Char>) -> bool { c is .Some(ch) && is_word_char(ch) }
+
+/// The character starting at byte `at`, which must be a boundary.
+pub fn char_at_byte(body: str, at: u64) -> Option<std.text.Char> {
+    if at >= body.len() { return .None }
+    .Some(std.text.decode_char(body, at).c)
+}
+
+/// The character ending at byte `at`, which must be a boundary.
+pub fn char_before_byte(body: str, at: u64) -> Option<std.text.Char> {
+    if at == 0 { return .None }
+    .Some(std.text.decode_char(body, std.text.char_start_before(body, at)).c)
+}
+
+priv fn next_char_byte(body: str, at: u64) -> u64 {
+    if at >= body.len() { return at }
+    at + std.text.decode_char(body, at).len
+}
+
+/// Bytes of Unicode whitespace at the start of `s`.
+pub fn leading_space_bytes(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        // ASCII without decoding: this runs over every line when folds are rebuilt on an edit.
+        let b = s.byte(at)
+        if b < 0x80 {
+            if b == 32 || (b >= 9 && b <= 13) { at += 1; continue }
+            break
+        }
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// Where trailing Unicode whitespace starts in `s`.
+pub fn trailing_space_start(s: str) -> u64 {
+    let at = s.len()
+    while at > 0 {
+        let before = std.text.char_start_before(s, at)
+        if !std.text.is_whitespace(std.text.decode_char(s, before).c) { break }
+        at = before
+    }
+    at
+}

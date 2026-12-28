@@ -1,0 +1,321 @@
+namespace editor
+
+priv fn command_heads(d: Document) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in d.selection().cursors() { out.push(c.head) }
+    out
+}
+
+priv fn command_rust_style() -> InputStyle { InputStyle { indent: .Spaces(4), close_brackets: true, grammar: .Rust } }
+
+priv fn command_styled(body: str, style: InputStyle) -> Document {
+    let d = Document.from_string(body.clone(), false)
+    d.set_input_style(style)
+    d
+}
+
+test "typing then undo restores text and selection" {
+    let d = Document.from_string("hello", false)
+    let _ = d.execute(.MoveDocumentEnd { extend: false })
+    let _ = d.execute(.InsertText("!"))
+    let _ = d.execute(.InsertText("?"))
+    assert d.as_str() == "hello!?"
+    assert d.is_dirty()
+    let _ = d.execute(.Undo)
+    assert d.as_str() == "hello"
+    assert d.caret() == 5
+    // Undo back to the loaded text is not dirty.
+    assert !d.is_dirty()
+    let _ = d.execute(.Redo)
+    assert d.as_str() == "hello!?"
+    assert d.is_dirty()
+}
+
+test "a paste undoes as one unit" {
+    let d = Document.from_string("", false)
+    let _ = d.execute(.Paste("one\ntwo\nthree"))
+    assert d.text().line_count() == 3
+    let _ = d.execute(.Undo)
+    assert d.as_str() == ""
+}
+
+test "a new line keeps the file's terminator" {
+    let d = Document.from_string("a\r\nb\r\n", false)
+    let _ = d.execute(.InsertNewline)
+    assert d.as_str() == "\r\na\r\nb\r\n"
+}
+
+test "read only refuses every edit at the transaction entry" {
+    let d = Document.from_string("hello", true)
+    let commands: Vec<Command> = [.InsertText("x"), .InsertNewline, .InsertTab, .DeleteBackward, .DeleteForward, .DeleteLine, .Paste("x"), .Cut]
+    for command in move commands {
+        let outcome = d.execute(move command)
+        assert outcome.refusal == .Some(.ReadOnly)
+    }
+    assert d.as_str() == "hello"
+    assert !d.is_dirty()
+}
+
+test "cut with no selection takes the whole line" {
+    let d = Document.from_string("one\ntwo\n", false)
+    let outcome = d.execute(.Cut)
+    assert outcome.clipboard == .Some("one\n")
+    assert d.as_str() == "two\n"
+}
+
+test "a multi caret copy joins every selection in document order" {
+    let d = Document.from_string("one two three", false)
+    d.set_selection(Selection.many([Cursor.new(0, 3), Cursor.new(8, 13)], 0))
+    let outcome = d.execute(.Copy)
+    assert outcome.clipboard == .Some("one\nthree")
+    // A copy is not an edit.
+    assert d.as_str() == "one two three"
+}
+
+test "a multi caret cut removes every selection in one step" {
+    let d = Document.from_string("one two three", false)
+    d.set_selection(Selection.many([Cursor.new(0, 3), Cursor.new(8, 13)], 0))
+    let outcome = d.execute(.Cut)
+    assert outcome.clipboard == .Some("one\nthree")
+    assert d.as_str() == " two "
+    let _ = d.execute(.Undo)
+    // The whole cut undoes at once.
+    assert d.as_str() == "one two three"
+}
+
+test "replace all is one undo step and rewrites every match" {
+    let d = Document.from_string("a a a", false)
+    let outcome = d.execute(.ReplaceAll { query: Query.literal("a"), replacement: "bb" })
+    assert outcome.replaced == .Some(3)
+    assert d.as_str() == "bb bb bb"
+    let _ = d.execute(.Undo)
+    assert d.as_str() == "a a a"
+}
+
+test "find wraps and reports a miss" {
+    let d = Document.from_string("alpha beta alpha", false)
+    let query = Query.literal("alpha")
+    let _ = d.execute(.FindNext(query.clone()))
+    assert d.selection().range() == Range.new(0, 5)
+    let _ = d.execute(.FindNext(query.clone()))
+    assert d.selection().range() == Range.new(11, 16)
+    let _ = d.execute(.FindNext(move query))
+    assert d.selection().range() == Range.new(0, 5)
+    let miss = d.execute(.FindNext(Query.literal("zzz")))
+    assert miss.refusal == .Some(.NoMatch)
+}
+
+test "a tab advances to the next stop from the caret" {
+    let d = Document.from_string("ab", false)
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.InsertTab)
+    assert d.as_str() == "ab  "
+}
+
+test "every command reports a stable name" {
+    let undo: Command = .Undo
+    assert undo.name() == "history.undo"
+    let page: Command = .MovePage { lines: 10, down: true, extend: false }
+    assert page.name() == "move.page"
+}
+
+test "typing an opener brings its closer and leaves the caret between" {
+    let d = command_styled("", command_rust_style())
+    let _ = d.execute(.InsertText("("))
+    assert d.as_str() == "()"
+    assert d.caret() == 1
+    let _ = d.execute(.InsertText("a"))
+    assert d.as_str() == "(a)"
+}
+
+test "an auto closed pair undoes as one step" {
+    // The closer came with the opener and goes back with it.
+    let d = command_styled("", command_rust_style())
+    let _ = d.execute(.InsertText("["))
+    let _ = d.execute(.Undo)
+    assert d.as_str() == ""
+}
+
+test "typing a closer over one that is there steps past it" {
+    let d = command_styled("", command_rust_style())
+    let _ = d.execute(.InsertText("("))
+    let _ = d.execute(.InsertText(")"))
+    // The closer was not doubled.
+    assert d.as_str() == "()"
+    assert d.caret() == 2
+}
+
+test "an opener before a word is typed alone" {
+    // Wrapping a word is what `(` before one means; a closer there would have to be deleted.
+    let d = command_styled("word", command_rust_style())
+    let _ = d.execute(.InsertText("("))
+    assert d.as_str() == "(word"
+}
+
+test "closing brackets can be turned off" {
+    let d = command_styled("", InputStyle { close_brackets: false, ..command_rust_style() })
+    let _ = d.execute(.InsertText("("))
+    assert d.as_str() == "("
+}
+
+test "enter carries the indentation the line had" {
+    let d = command_styled("    let x = 1;", command_rust_style())
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.InsertNewline)
+    let _ = d.execute(.InsertText("y"))
+    assert d.as_str() == "    let x = 1;\n    y"
+}
+
+test "enter after an opener goes one level deeper" {
+    let d = command_styled("fn f() {", command_rust_style())
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.InsertNewline)
+    let _ = d.execute(.InsertText("g"))
+    assert d.as_str() == "fn f() {\n    g"
+}
+
+test "enter between a pair opens a block" {
+    // The closer goes on its own line at the opening depth: the shape `{` then Enter produces.
+    let d = command_styled("  fn f() {}", command_rust_style())
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.MoveLeft { extend: false })
+    let _ = d.execute(.InsertNewline)
+    assert d.as_str() == "  fn f() {\n      \n  }"
+    let _ = d.execute(.InsertText("g"))
+    assert d.as_str() == "  fn f() {\n      g\n  }"
+}
+
+test "a colon opens a block only in python" {
+    let d = command_styled("if x:", InputStyle { indent: .Spaces(2), grammar: .Python, ..command_rust_style() })
+    let _ = d.execute(.MoveLineEnd { extend: false })
+    let _ = d.execute(.InsertNewline)
+    let _ = d.execute(.InsertText("y"))
+    assert d.as_str() == "if x:\n  y"
+}
+
+test "tab uses the unit the buffer already has" {
+    // A tabbed file must not gain spaces, and a two-space file must not drift to four.
+    let tabbed = command_styled("", InputStyle { indent: .Tab, ..command_rust_style() })
+    let _ = tabbed.execute(.InsertTab)
+    assert tabbed.as_str() == "\t"
+    let spaced = command_styled("", InputStyle { indent: .Spaces(2), ..command_rust_style() })
+    let _ = spaced.execute(.InsertTab)
+    let _ = spaced.execute(.InsertTab)
+    assert spaced.as_str() == "    "
+}
+
+test "typing with three carets edits all three" {
+    // Each caret lands past its own insertion, not past the ones above it.
+    let d = Document.from_string("a\nb\nc\n", false)
+    d.set_selection(Selection.caret(0).with_added(Cursor.caret(2)).with_added(Cursor.caret(4)))
+    let _ = d.execute(.InsertText("X"))
+    assert d.as_str() == "Xa\nXb\nXc\n"
+    assert command_heads(d) == [1, 4, 7]
+}
+
+test "backspace with three carets deletes at all three" {
+    let d = Document.from_string("aX\nbX\ncX\n", false)
+    d.set_selection(Selection.caret(2).with_added(Cursor.caret(5)).with_added(Cursor.caret(8)))
+    let _ = d.execute(.DeleteBackward)
+    assert d.as_str() == "a\nb\nc\n"
+}
+
+test "a multi caret edit undoes as one entry" {
+    let d = Document.from_string("a\nb\nc\n", false)
+    d.set_selection(Selection.caret(0).with_added(Cursor.caret(2)).with_added(Cursor.caret(4)))
+    let _ = d.execute(.InsertText("X"))
+    let _ = d.execute(.Undo)
+    assert d.as_str() == "a\nb\nc\n"
+    // Undo restores the carets the edit was made with.
+    assert d.selection().count() == 3
+}
+
+test "carets below an edit land where the text moved them" {
+    let d = Document.from_string("aaa\nbbb\n", false)
+    d.set_selection(Selection.new(0, 2).with_added(Cursor.new(4, 6)))
+    let _ = d.execute(.InsertText("Z"))
+    assert d.as_str() == "Za\nZb\n"
+    assert command_heads(d) == [1, 4]
+}
+
+test "control d takes the word then its next occurrence" {
+    let d = Document.from_string("total = total + total\n", false)
+    let _ = d.execute(.AddNextOccurrence)
+    assert d.selection().count() == 1
+    assert d.text().slice(d.selection().range()) == "total"
+    let _ = d.execute(.AddNextOccurrence)
+    assert d.selection().count() == 2
+    let _ = d.execute(.AddNextOccurrence)
+    assert d.selection().count() == 3
+    let _ = d.execute(.InsertText("n"))
+    assert d.as_str() == "n = n + n\n"
+}
+
+test "every occurrence is selected at once and edits together" {
+    let d = Document.from_string("total = total + total\nother\n", false)
+    let _ = d.execute(.SelectAllOccurrences)
+    assert d.selection().count() == 3
+    let _ = d.execute(.InsertText("n"))
+    assert d.as_str() == "n = n + n\nother\n"
+}
+
+test "a caret past thousands of matches keeps its own occurrence" {
+    let d = Document.from_string(std.text.repeat("total\n", 6000), false)
+    let last = d.as_str().len() - "total\n".len()
+    d.set_selection(Selection.caret(last))
+    let _ = d.execute(.SelectAllOccurrences)
+    assert d.selection().count() == MAX_CURSORS
+    let _ = d.execute(.InsertText("x"))
+    // The caret's own line changed, and the top was left alone.
+    assert d.as_str().ends_with("x\n")
+    assert d.as_str().starts_with("total\n")
+}
+
+test "every occurrence of the word under the caret is whole words only" {
+    let d = Document.from_string("n = total + subtotal\n", false)
+    d.set_selection(Selection.caret(5))
+    let _ = d.execute(.SelectAllOccurrences)
+    let _ = d.execute(.InsertText("sum"))
+    assert d.as_str() == "n = sum + subtotal\n"
+}
+
+test "control d on nothing refuses instead of selecting space" {
+    let d = Document.from_string("   \n", false)
+    let _ = d.execute(.MoveRight { extend: false })
+    let outcome = d.execute(.AddNextOccurrence)
+    assert outcome.refusal == .Some(.NoMatch)
+}
+
+test "a caret can be added on the line below" {
+    let d = Document.from_string("one\ntwo\nthree\n", false)
+    let _ = d.execute(.AddCaretVertically { down: true })
+    assert d.selection().count() == 2
+    let _ = d.execute(.AddCaretVertically { down: true })
+    assert d.selection().count() == 3
+    let _ = d.execute(.InsertText("-"))
+    assert d.as_str() == "-one\n-two\n-three\n"
+}
+
+test "adding a caret past the end does nothing" {
+    // There is nowhere to put one, and saying so beats a caret stacked on the one already there.
+    let d = Document.from_string("one\n", false)
+    let _ = d.execute(.AddCaretVertically { down: false })
+    assert d.selection().count() == 1
+}
+
+test "collapsing goes back to the primary caret" {
+    let d = Document.from_string("a\nb\nc\n", false)
+    let _ = d.execute(.AddCaretVertically { down: true })
+    let _ = d.execute(.AddCaretVertically { down: true })
+    assert d.selection().count() == 3
+    let _ = d.execute(.CollapseCarets)
+    assert d.selection().count() == 1
+}
+
+test "a plain move drops the extra carets" {
+    // A plain arrow key is a movement, not a multi-caret operation.
+    let d = Document.from_string("a\nb\n", false)
+    let _ = d.execute(.AddCaretVertically { down: true })
+    let _ = d.execute(.MoveRight { extend: false })
+    assert d.selection().count() == 1
+}

@@ -40,8 +40,8 @@ pub const MAX_DECORATIONS: usize = 1024;
 
 /// Most carets one frame reports.
 ///
-/// Matches `editor_core::limits::MAX_CURSORS`; `editor-cli` asserts the
-/// equality, the way it does for the document budget.
+/// Matches the editor's `MAX_CURSORS` (`apps/editor/src/core/limits.blood`);
+/// a test there asserts the equality.
 pub const MAX_CARETS: usize = 64;
 
 /// Hard cap for one encoded [`ViewFrame`].
@@ -74,7 +74,7 @@ const _: () = assert!(VIEW_ROW_BUDGET < MAX_VIEW_FRAME_BYTES);
 
 /// The colour class a run of text carries.
 ///
-/// Mirrors `editor_core::Scope` without depending on it, like
+/// Mirrors the editor's `Scope` (`apps/editor`), like
 /// [`crate::EditorStateWire`] mirrors `domain::EditorState`. The GUI maps each
 /// one to a theme token; a build that does not know a variant paints it plain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +189,7 @@ pub struct WireDecoration {
 
 /// The window the host chose, and everything painted in it.
 ///
-/// `doc_version` is `editor_core`'s monotonic counter: the GUI drops a frame
+/// `doc_version` is the editor document's monotonic counter: the GUI drops a frame
 /// older than the one it has, because a coalesced input burst can produce two
 /// frames whose order on the socket is not the order they were built in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

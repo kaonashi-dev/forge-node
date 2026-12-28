@@ -5,7 +5,8 @@ Forge Node's GUI: a macOS client written in
 UI package. It speaks the daemon's socket protocol (MessagePack, protocol 53)
 with its own codec and follows the rule the whole app keeps: the daemon owns
 every PTY and the only VT engine, and this client paints the rows it is sent.
-The daemon, `forge-editor` and `forgectl` are Rust.
+The daemon and `forgectl` are Rust; `forge-editor`, the terminal editor whose
+sessions it paints, is Blood too ([`apps/editor`](../editor/README.md)).
 
 Its gate is the last step of `scripts/dev check` and its own CI job, and
 `scripts/package-macos` ships it as `Forge Node.app`.

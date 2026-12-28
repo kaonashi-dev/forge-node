@@ -1,0 +1,144 @@
+namespace editor
+
+// The document against a naive model: a string and a cursor. The generator is a deterministic LCG,
+// so a failure names a seed that reproduces it.
+
+@derive(Copy)
+priv struct ModelLcg {
+    state: u64
+}
+
+priv fn ModelLcg.next(mut l: ModelLcg) -> u64 {
+    l.state = std.u64.wrapping_add(std.u64.wrapping_mul(l.state, 6364136223846793005), 1442695040888963407)
+    l.state >> 33
+}
+
+priv fn ModelLcg.below(mut l: ModelLcg, bound: u64) -> u64 { l.next() % bound }
+
+priv fn model_word(mut seed: ModelLcg) -> str {
+    let words: Vec<str> = ["a", "ñ", "中", "🇪🇸", "\n", "  "]
+    words[seed.below(words.len())].clone()
+}
+
+priv fn model_command(mut seed: ModelLcg, d: Document) -> Command {
+    match seed.below(10) {
+        0 => .MoveLeft { extend: false }
+        1 => .MoveRight { extend: false }
+        2 => .MoveUp { extend: false }
+        3 => .MoveDown { extend: false }
+        4 => .MoveRight { extend: true }
+        5 => .DeleteBackward
+        6 => .DeleteForward
+        7 => .GotoLine(seed.below(d.text().line_count()) + 1)
+        8 => .Paste(std.text.repeat(model_word(mut seed), 3))
+        _ => .InsertText(model_word(mut seed))
+    }
+}
+
+test "undo returns every intermediate state in order" {
+    for seed in 0..40 {
+        let random = ModelLcg { state: std.u64.wrapping_mul(seed, 0x9E3779B97F4A7C15) | 1 }
+        let d = Document.from_string("one\ntwo\r\nthree", false)
+        let states: Vec<str> = [d.as_str().to_owned()]
+        for _ in 0..120 {
+            let command = model_command(mut random, d)
+            let outcome = d.execute(move command)
+            if outcome.changed { states.push(d.as_str().to_owned()) }
+        }
+        // Coalescing merges typing runs, so an undo may skip several recorded states, and typing a
+        // character over the same character changes no bytes but is still an edit. What must never
+        // happen is landing on a text that never existed.
+        while d.can_undo() {
+            let _ = d.execute(.Undo)
+            let now = d.as_str()
+            assert states.any { s => s == now }
+        }
+        assert d.as_str() == "one\ntwo\r\nthree"
+        assert !d.is_dirty()
+    }
+}
+
+test "redo replays exactly what undo removed" {
+    let random = ModelLcg { state: 7 }
+    let d = Document.from_string("alpha\nbeta\n", false)
+    for _ in 0..80 {
+        let command = model_command(mut random, d)
+        let _ = d.execute(move command)
+    }
+    let final_text = d.as_str().to_owned()
+    let undone: u64 = 0
+    while d.can_undo() {
+        let _ = d.execute(.Undo)
+        undone += 1
+    }
+    for _ in 0..undone { let _ = d.execute(.Redo) }
+    assert d.as_str() == final_text
+}
+
+test "the bytes of a loaded file survive an edit and an undo" {
+    let bodies: Vec<str> = ["", "\n", "a", "a\n", "a\r\nb\nc\r\n", "\u{feff}bom\n", "tab\there\n", "emoji 🇪🇸 and 中\n", "trailing spaces   \n\n\n"]
+    for body in bodies {
+        let d = Document.from_bytes(std.bytes.of_str(body), false)?
+        // Load did not change the bytes.
+        assert d.as_str() == body
+        let _ = d.execute(.MoveDocumentEnd { extend: false })
+        let _ = d.execute(.InsertText("X"))
+        let _ = d.execute(.Undo)
+        assert d.as_str() == body
+    }
+}
+
+test "a transaction over the budget leaves the document untouched" {
+    let body = std.text.repeat("x", MAX_DOCUMENT_BYTES - 4)
+    let d = Document.from_string(body.clone(), false)
+    let refusal = try d.insert(std.text.repeat("y", 16), .Paste)
+    assert refusal.is_err()
+    assert d.as_str() == body
+    assert !d.is_dirty()
+}
+
+test "oversized replace all is refused before cloning per match" {
+    let original = std.text.repeat("x", 200000)
+    let d = Document.from_string(original.clone(), false)
+    let result = try d.replace_all(Query.literal("x"), std.text.repeat("y", 64 * 1024))
+    assert result is .Err(.TooLarge { .. })
+    assert d.as_str() == original
+    assert !d.is_dirty()
+    assert !d.can_undo()
+}
+
+test "replace all is atomic across the whole document" {
+    let d = Document.from_string("ab\nab\nab\n", false)
+    let _ = d.execute(.ReplaceAll { query: Query.literal("ab"), replacement: "wxyz" })
+    assert d.as_str() == "wxyz\nwxyz\nwxyz\n"
+    let _ = d.execute(.Undo)
+    assert d.as_str() == "ab\nab\nab\n"
+    assert !d.is_dirty()
+}
+
+test "saving while typing continues leaves the buffer dirty" {
+    let d = Document.from_string("value", false)
+    let _ = d.execute(.InsertText("a"))
+    let snapshot = d.snapshot()
+    // The keystroke that lands between taking the bytes and confirming the write: the save is for the
+    // older state, so dirty must survive it.
+    d.break_undo_group()
+    let _ = d.execute(.InsertText("b"))
+    d.confirm_save(snapshot, "revision-1")
+    assert d.is_dirty()
+    let current = d.snapshot()
+    d.confirm_save(current, "revision-2")
+    assert !d.is_dirty()
+}
+
+test "a reload replaces the buffer and clears dirty" {
+    let d = Document.from_string("old\n", false)
+    let _ = d.execute(.InsertText("x"))
+    assert d.is_dirty()
+    let _ = d.reload("new\n", "revision-2")?
+    assert d.as_str() == "new\n"
+    assert !d.is_dirty()
+    assert d.disk_revision() == .Some("revision-2")
+    // A reload keeps where the person was looking, it does not jump to the end.
+    assert d.selection() == Selection.caret(1)
+}

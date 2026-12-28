@@ -1,0 +1,227 @@
+namespace editor
+
+// The integrated editor's one connection to the daemon. The daemon creates the socket before it
+// spawns the editor; the editor joins, says `Hello`, and takes the `Welcome` and the `Open`.
+
+/// How long the editor waits for each handshake answer. The daemon has its own timeout; this one
+/// only keeps a half-open socket from hanging the process.
+pub const CONTROL_HANDSHAKE_NS: u64 = 5_000_000_000
+
+/// How long `ControlChannel.settle` waits for the daemon to take what is queued.
+pub const CONTROL_SETTLE_NS: u64 = 5_000_000_000
+
+/// Bytes queued for the daemon past which a send first waits for it to read.
+priv const CONTROL_OUTBOX_MAX: u64 = MAX_CONTROL_FRAME + 4
+
+/// Bytes read in one `receive`, so a chatty daemon cannot hold off the terminal.
+priv const CONTROL_READ_BUDGET: u64 = 1_048_576
+priv const CONTROL_READ_CHUNK: u64 = 65_536
+
+/// Incoming bytes `settle` keeps reading while it waits to write; past this the daemon must wait.
+priv const CONTROL_INBOX_MAX: u64 = 2 * (MAX_CONTROL_FRAME + 4)
+
+/// Why the control channel stopped. `reason` is display text.
+@derive(Eq, Show)
+pub struct ControlChannelError {
+    pub reason: str
+}
+
+/// What the daemon's `Open` named.
+@derive(Eq, Show)
+pub struct ControlOpened {
+    pub request_id: u64
+    /// Echoed on every `ViewFrame`, so a frame from a replaced session is never painted.
+    pub buffer_id: u64
+    pub path: str
+    pub text: str
+    pub revision: Option<str>
+    pub line: Option<u32>
+    pub read_only: bool
+    pub autosave: bool
+}
+
+pub linear struct ControlChannel {
+    priv fd: Option<std.os.Fd> = .None
+    priv raw: i32 = -1
+    priv reader: ControlFrameReader = ControlFrameReader.new()
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CONTROL_READ_CHUNK)
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx_at: u64 = 0
+    priv ended: bool = false
+}
+
+/// Connects to `path`, says `Hello` as `session_id`, and takes the daemon's `Welcome` and `Open`.
+/// Refuses a daemon that speaks another control version or names another session.
+pub fn ControlChannel.connect(path: str, session_id: str) -> (ControlChannel, ControlOpened) needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { ControlChannelError } {
+    let c = control_dial(path)?
+    let opened: Result<ControlOpened, ControlChannelError> = try control_handshake(mut c, session_id, CONTROL_HANDSHAKE_NS)
+    match move opened {
+        .Ok(o) => (move c, move o),
+        .Err(e) => {
+            c.close()
+            fail e
+        },
+    }
+}
+
+priv fn control_dial(path: str) -> ControlChannel needs { std.sys.Unix, std.sys.Net } fails { ControlChannelError } {
+    let fd = try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { kind, .. } => fail ControlChannelError { reason: "control socket $path: ${kind}" },
+    }
+    let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail ControlChannelError { reason: "control socket $path: ${e.kind}" }
+    }
+    control_channel_of(move fd)
+}
+
+priv fn control_channel_of(move fd: std.os.Fd) -> ControlChannel {
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    ControlChannel { fd: .Some(move fd), raw }
+}
+
+/// Each answer gets its own `wait_ns`, as a read timeout would.
+priv fn control_handshake(mut c: ControlChannel, session_id: str, wait_ns: u64) -> ControlOpened needs { std.sys.Net, std.os.Libc } fails { ControlChannelError } {
+    c.send(.Hello { version: CONTROL_VERSION.to_u16(), session_id: session_id.clone(), pid: std.os.current_pid() })?
+    match c.await_message(std.perf.now_ns() + wait_ns)? {
+        .Welcome { version, session_id: named, .. } => {
+            if !control_version_matches(version) {
+                fail ControlChannelError { reason: "control version mismatch: daemon speaks $version, this editor speaks $CONTROL_VERSION" }
+            }
+            if named != session_id {
+                fail ControlChannelError { reason: "control session mismatch: daemon named $named, this is $session_id" }
+            }
+        },
+        other => fail ControlChannelError { reason: "expected Welcome, got ${other}" },
+    }
+    match c.await_message(std.perf.now_ns() + wait_ns)? {
+        .Open { request_id, buffer_id, path, text, revision, line, read_only, autosave } => ControlOpened { request_id, buffer_id, path, text, revision, line, read_only, autosave },
+        other => fail ControlChannelError { reason: "expected Open, got ${other}" },
+    }
+}
+
+priv fn ControlChannel.await_message(mut c: ControlChannel, deadline: u64) -> DaemonMessage needs { std.sys.Net, std.os.Libc } fails { ControlChannelError } {
+    loop {
+        if c.next()? is .Some(m) { break m }
+        let now = std.perf.now_ns()
+        if now >= deadline { fail ControlChannelError { reason: "the daemon did not answer the control handshake in time" } }
+        let events: i16 = if c.owes() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+        let ready = std.os.term_poll(c.raw, events, control_poll_ms(deadline - now))
+        if ready < 0 && ready != -std.os.EINTR { fail ControlChannelError { reason: "control socket wait failed (errno ${-ready})" } }
+        c.flush()?
+        c.receive()?
+    }
+}
+
+/// Whole milliseconds, rounded up so a wait never wakes before its deadline only to wait again.
+priv fn control_poll_ms(ns: u64) -> i32 {
+    let ms = (ns + 999_999) / 1_000_000
+    if ms > 60_000 { 60_000 } else { ms.to_i32() }
+}
+
+/// The descriptor `HostWait` watches for incoming bytes.
+pub fn ControlChannel.raw_fd(c: ControlChannel) -> i32 { c.raw }
+
+/// Whether queued bytes wait for the daemon to read; `settle` waits them out.
+pub fn ControlChannel.owes(c: ControlChannel) -> bool { c.tx_at < c.tx.len() }
+
+/// Queues `m` and writes what the socket takes now. Waits for the daemon to read only when the queue
+/// is already a whole frame long.
+pub fn ControlChannel.send(mut c: ControlChannel, m: EditorMessage) needs { std.sys.Net, std.os.Libc } fails { ControlChannelError } {
+    let frame = try { control_encode_editor(m)? } catch {
+        ControlError.FrameTooLarge { len } => fail ControlChannelError { reason: "a $len-byte control message is over the frame limit" },
+        e => fail ControlChannelError { reason: "${e}" },
+    }
+    if c.tx.len() - c.tx_at + frame.len() > CONTROL_OUTBOX_MAX {
+        c.settle(std.perf.now_ns() + CONTROL_SETTLE_NS)?
+    }
+    if c.tx_at == c.tx.len() {
+        c.tx.clear()
+        c.tx_at = 0
+    }
+    c.tx.push_bytes(frame)
+    c.flush()?
+}
+
+/// Writes what the socket takes now, without waiting.
+pub fn ControlChannel.flush(mut c: ControlChannel) needs { std.sys.Net } fails { ControlChannelError } {
+    let .Some(fd) = c.fd else { fail host_channel_closed("the control socket is closed") }
+    while c.tx_at < c.tx.len() {
+        let sent = try { std.sys.Net.send_from(fd, c.tx, c.tx_at)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.WouldBlock { return }
+                if kind is std.sys.IoKind.Other { code } && code == std.os.EINTR { continue }
+                fail host_channel_closed("write failed: ${kind}")
+            },
+        }
+        c.tx_at += sent
+    }
+    c.tx.clear()
+    c.tx_at = 0
+}
+
+/// Waits until everything queued is written, reading what the daemon sends meanwhile so neither
+/// side blocks on the other. Fails when `deadline` (monotonic ns) passes first.
+pub fn ControlChannel.settle(mut c: ControlChannel, deadline: u64) needs { std.sys.Net, std.os.Libc } fails { ControlChannelError } {
+    c.flush()?
+    while c.owes() {
+        let now = std.perf.now_ns()
+        if now >= deadline { fail host_channel_closed("the daemon stopped reading the control socket") }
+        let reading = !c.ended && c.reader.pending() < CONTROL_INBOX_MAX
+        let events: i16 = if reading { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLOUT }
+        let ready = std.os.term_poll(c.raw, events, control_poll_ms(deadline - now))
+        if ready < 0 && ready != -std.os.EINTR { fail host_channel_closed("control socket wait failed (errno ${-ready})") }
+        if reading { c.receive()? }
+        c.flush()?
+    }
+}
+
+/// Reads what has arrived, up to a budget per call. The end of the stream is noted, not failed:
+/// frames that arrived before it are still handed out by `next`.
+pub fn ControlChannel.receive(mut c: ControlChannel) needs { std.sys.Net } fails { ControlChannelError } {
+    let .Some(fd) = c.fd else { fail host_channel_closed("the control socket is closed") }
+    let taken: u64 = 0
+    while !c.ended && taken < CONTROL_READ_BUDGET {
+        c.scratch.clear()
+        let got = try { std.sys.Net.recv_upto(fd, mut c.scratch, CONTROL_READ_CHUNK)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.WouldBlock { return }
+                if kind is std.sys.IoKind.Other { code } && code == std.os.EINTR { continue }
+                fail host_channel_closed("read failed: ${kind}")
+            },
+        }
+        if got == 0 {
+            c.ended = true
+            return
+        }
+        c.reader.feed(c.scratch)
+        taken += got
+    }
+}
+
+/// The next whole message already read. Fails once the daemon closed the socket and nothing whole
+/// is left, or when a frame is over the limit or not a message this build understands.
+pub fn ControlChannel.next(mut c: ControlChannel) -> Option<DaemonMessage> fails { ControlChannelError } {
+    let got: Result<Option<DaemonMessage>, ControlError> = try c.reader.next_daemon()
+    match move got {
+        .Ok(.Some(m)) => .Some(move m),
+        .Ok(.None) => if c.ended { fail host_channel_closed("the daemon closed the control socket") } else { .None },
+        .Err(ControlError.FrameTooLarge { len }) => fail host_channel_closed("the daemon sent a $len-byte frame, over the limit"),
+        .Err(e) => fail host_channel_closed("${e}"),
+    }
+}
+
+priv fn host_channel_closed(reason: str) -> ControlChannelError { ControlChannelError { reason: reason.clone() } }
+
+/// A whole frame already read and not yet handed out by `next`, or an end not yet reported: waiting
+/// on the socket would sleep on them, because they have left it.
+pub fn ControlChannel.holds(c: ControlChannel) -> bool { c.reader.ready() || c.ended }
+
+/// A channel to nobody, for the standalone editor: no descriptor to wait on and nothing to send.
+pub fn ControlChannel.detached() -> ControlChannel { ControlChannel {} }
+
+pub fn ControlChannel.close(move c: ControlChannel) needs { std.sys.Net } {
+    let ControlChannel { fd, .. } = move c
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}

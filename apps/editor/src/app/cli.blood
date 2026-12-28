@@ -1,0 +1,121 @@
+namespace editor
+
+// Argument parsing for the binary. `+N` is the convention every terminal editor honours, so a
+// compiler error pasted into a shell opens at the right line.
+
+pub const CLI_USAGE: str = """
+    forge-editor — terminal editor (standalone spike)
+
+    Usage:
+      forge-editor [--read-only] [+LINE | --line LINE] [--] <file>
+      forge-editor --control <socket> [--headless] [--read-only] [+LINE | --line LINE] <display-path>
+
+    Options:
+      --control SOCK   Integrated mode: open the buffer the daemon sends over the
+                       Unix socket instead of reading <display-path> from disk.
+      --headless       Publish the buffer as a window of lines on the control
+                       channel instead of painting it. No raw mode, no ANSI, no
+                       terminal: the surface is the GUI's. Needs --control.
+      --read-only      Open the file without allowing edits.
+      --line LINE      Put the caret on LINE (1-based); +LINE does the same.
+      -h, --help       Print this help and exit.
+      -V, --version    Print the version and exit.
+
+    """
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Edit(CliOptions)
+    Help
+    Version
+}
+
+@derive(Eq, Show)
+pub struct CliOptions {
+    /// The file to open, or — with `control` — the display path the daemon named the buffer.
+    /// Integrated mode never resolves it on disk.
+    pub path: str
+    pub read_only: bool = false
+    /// 1-based, the way a compiler error counts.
+    pub line: Option<u64> = .None
+    /// The daemon's socket: the daemon owns the document and the local disk adapter is off.
+    pub control: Option<str> = .None
+    /// No raw mode and no paint; the buffer travels as `ViewFrame`s. Only valid with `control`.
+    pub headless: bool = false
+}
+
+/// `Err` is the message to print before the usage.
+pub fn cli_parse(args: [str]) -> Result<CliCommand, str> {
+    let read_only = false
+    let positional_only = false
+    let path: Option<str> = .None
+    let line: Option<u64> = .None
+    let control: Option<str> = .None
+    let headless = false
+    let expecting_line = false
+    let expecting_control = false
+    for arg in args {
+        if expecting_line {
+            match cli_parse_line(arg) {
+                .Ok(n) => line = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            expecting_line = false
+            continue
+        }
+        if expecting_control {
+            control = .Some(arg.clone())
+            expecting_control = false
+            continue
+        }
+        if !positional_only {
+            if arg == "--help" || arg == "-h" { return .Ok(.Help) }
+            if arg == "--version" || arg == "-V" { return .Ok(.Version) }
+            if arg == "--read-only" {
+                read_only = true
+                continue
+            }
+            if arg == "--line" {
+                expecting_line = true
+                continue
+            }
+            if arg == "--control" {
+                expecting_control = true
+                continue
+            }
+            if arg == "--headless" {
+                headless = true
+                continue
+            }
+            if arg == "--" {
+                positional_only = true
+                continue
+            }
+            if arg.starts_with("+") {
+                match cli_parse_line(arg[1..]) {
+                    .Ok(n) => line = .Some(n)
+                    .Err(e) => return .Err(e)
+                }
+                continue
+            }
+            // `-` is a path (it will just not exist), not an option.
+            if arg.starts_with("-") && arg != "-" { return .Err("unknown option: $arg") }
+        }
+        if path.is_some() { return .Err("expected exactly one file, got an extra: $arg") }
+        path = .Some(arg.clone())
+    }
+    if expecting_line { return .Err("--line needs a number") }
+    if expecting_control { return .Err("--control needs a socket path") }
+    // A headless standalone editor would publish the buffer to nobody.
+    if headless && control.is_none() { return .Err("--headless needs --control") }
+    match move path {
+        .Some(p) => .Ok(.Edit(CliOptions { path: move p, read_only, line, control: move control, headless }))
+        .None => .Err("missing file")
+    }
+}
+
+priv fn cli_parse_line(raw: str) -> Result<u64, str> {
+    let n = std.num.parse_u64(raw) catch { _ => return .Err("not a line number: $raw") }
+    if n == 0 { return .Err("not a line number: $raw") }
+    .Ok(n)
+}

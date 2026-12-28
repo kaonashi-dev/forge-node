@@ -1,0 +1,443 @@
+namespace editor
+
+// Saves, lookups and the daemon's answers to them. A request is left in an outbox for the host to
+// send; an answer arrives as a method call. Standalone, the host writes a save through `disk`.
+
+/// Ask for a save. The snapshot stays here until the answer, so keystrokes that land while the write
+/// is in flight leave the buffer dirty. One at a time: a second save in flight would confirm the
+/// wrong state.
+pub fn App.save(mut a: App) {
+    if a.document.is_read_only() {
+        a.status = .Some(describe_refusal(.ReadOnly))
+        return
+    }
+    if a.in_flight_save.is_some() {
+        a.status = .Some("a save is already in flight")
+        return
+    }
+    let snapshot = a.document.snapshot()
+    let request_id = a.next_id()
+    a.outbox = .Some(SaveRequest { request_id, text: snapshot.text().to_owned(), document_version: snapshot.version().number })
+    a.in_flight_save = .Some((request_id, move snapshot))
+    a.status = .None
+}
+
+pub fn App.take_save_request(mut a: App) -> Option<SaveRequest> { std.mem.replace(mut a.outbox, .None) }
+
+/// Write a requested save to disk, standalone. Optimistic, not exclusive: another program can still
+/// write between the revision check and the rename; it catches the agent that already did.
+pub fn App.save_to_disk(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.integrated { return }
+    let .Some(request) = std.mem.replace(mut a.outbox, .None) else { return }
+    let .Some((_, snapshot)) = std.mem.replace(mut a.in_flight_save, .None) else { return }
+    let close = std.mem.replace(mut a.close_after_save, false)
+    if a.revision is .Some(expected) && disk_revision(a.path) is .Some(current) && expected != current {
+        a.status = .Some("the file changed on disk \u{2014} press Ctrl-S again to overwrite")
+        a.revision = .Some(current.clone())
+        a.autosave_suspended = true
+        a.autosave_at = .None
+        return
+    }
+    let saved: Result<str, DiskError> = try disk_save(a.path, request.text)
+    match saved {
+        .Ok(revision) => {
+            a.document.confirm_save(snapshot, revision)
+            a.revision = .Some(revision.clone())
+            a.autosave_suspended = false
+            a.status = .Some(if a.document.is_dirty() { "saved \u{2014} newer keystrokes are still unsaved" } else { "saved" })
+            if close && !a.document.is_dirty() { a.quit = true }
+        }
+        .Err(e) => a.status = .Some("save failed: ${e.message()}")
+    }
+}
+
+/// The daemon wrote the buffer: mark the captured snapshot saved.
+pub fn App.save_confirmed(mut a: App, request_id: u64, revision: str) {
+    let .Some(pending) = std.mem.replace(mut a.in_flight_save, .None) else { return }
+    if pending.0 != request_id {
+        // Not ours: put it back rather than confirming a save still waiting for its own answer.
+        a.in_flight_save = .Some(move pending)
+        return
+    }
+    a.document.confirm_save(pending.1, revision)
+    a.autosave_suspended = false
+    if std.mem.replace(mut a.close_after_save, false) && !a.document.is_dirty() { a.quit = true }
+    a.arm_autosave()
+    a.status = if a.document.is_dirty() { .Some("saved \u{2014} newer keystrokes are still unsaved") } else { .None }
+}
+
+/// The daemon refused the write; the buffer is untouched and stays dirty.
+pub fn App.save_refused(mut a: App, request_id: u64, reason: str) {
+    // The daemon answers a failed open with this same message, so only the save in flight is a
+    // refusal that may suspend autosave.
+    let ours = a.in_flight_save is .Some(pending) && pending.0 == request_id
+    if !ours {
+        a.status = .Some(reason.clone())
+        return
+    }
+    a.in_flight_save = .None
+    a.autosave_suspended = true
+    a.autosave_at = .None
+    a.close_after_save = false
+    a.status = .Some(reason.clone())
+}
+
+/// Send the buffer again, whatever the daemon last said about the disk: the "keep mine" gesture.
+pub fn App.request_save(mut a: App) { a.save() }
+
+/// Ask the daemon where the word at the caret is declared. A word that is not an identifier is
+/// refused here as well as on the far side: a symbol that reaches `git grep` must be a name.
+pub fn App.find_definition(mut a: App) {
+    if !a.integrated {
+        a.status = .Some("go to definition needs the daemon")
+        return
+    }
+    let caret = a.document.caret()
+    let text = a.document.text()
+    let (start, end) = definition_span(text.as_str(), caret)
+    let symbol = ""
+    symbol.push(text.as_str()[start..end])
+    if symbol.is_empty() || !is_identifier(symbol) {
+        a.status = .Some("no symbol under the caret")
+        return
+    }
+    let at = text.line_col(start)
+    let position = WirePosition { line: app_u32(at.line + 1), column: wire_utf16_column(text.line(at.line), at.column) }
+    let version = a.document.version().number
+    let dirty_text: Option<str> = if a.document.is_dirty() { .Some(a.document.as_str().to_owned()) } else { .None }
+    let request_id = a.next_id()
+    a.lookup = .Some(Lookup { request_id, symbol: move symbol, position, document_version: version, text: move dirty_text })
+    a.pending_lookup = .Some((request_id, version, caret))
+    a.status = .Some("looking\u{2026}")
+}
+
+pub fn app_u32(n: u64) -> u32 { if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() } }
+
+/// Where the primary caret is, as the jump list and the wire count.
+pub fn App.here(a: App) -> WireLocation {
+    let text = a.document.text()
+    let at = a.document.caret_line_col()
+    WireLocation { path: a.path.clone(), line: app_u32(at.line + 1), column: wire_utf16_column(text.line(at.line), at.column) }
+}
+
+pub fn App.remember_jump(mut a: App, move from: WireLocation) {
+    if a.jumps.len() >= MAX_JUMPS { let _oldest = (try a.jumps.remove(0)).ok() }
+    a.jumps.push(move from)
+}
+
+/// Go to a declaration: in place when it is this buffer, otherwise ask the daemon, which owns every
+/// other buffer.
+pub fn App.follow(mut a: App, place: WirePlace) {
+    let from = a.here()
+    if place.external.is_none() && place.path == from.path {
+        a.remember_jump(from)
+        a.reveal_utf16(place.line.to_u64(), place.column)
+        a.status = .None
+        return
+    }
+    let request_id = a.next_id()
+    a.open_request = .Some(OpenRequest { request_id, path: place.path.clone(), line: place.line, column: place.column, external: place.external, from: .Some(from) })
+    a.status = .Some("opening ${place.path}")
+}
+
+/// Return to where the last definition jump started.
+pub fn App.go_back(mut a: App) {
+    let .Some(back) = (try a.jumps.pop()).ok() else {
+        a.status = .Some("no earlier place to go back to")
+        return
+    }
+    if back.external.is_none() && back.path == a.path {
+        a.reveal_utf16(back.line.to_u64(), back.column)
+        return
+    }
+    if !a.integrated { return }
+    let request_id = a.next_id()
+    a.status = .Some("back to ${back.path}")
+    a.open_request = .Some(OpenRequest { request_id, path: back.path.clone(), line: back.line, column: back.column, external: back.external })
+}
+
+pub fn App.cancel_definition_lookup(mut a: App) {
+    let was_pending = std.mem.replace(mut a.pending_lookup, .None).is_some()
+    if was_pending && a.status is .Some(s) && s == "looking\u{2026}" {
+        a.status = .None
+        a.damage_all = true
+    }
+    a.lookup = .None
+}
+
+pub fn App.ask_change_details(mut a: App) {
+    if !a.integrated {
+        a.status = .Some("change details need the daemon")
+        return
+    }
+    let line = a.caret_position().0
+    if a.mark_at(line).is_none() {
+        a.status = .Some("this line did not change")
+        return
+    }
+    let request_id = a.next_id()
+    a.details_request = .Some((request_id, app_u32(line)))
+    a.status = .Some("reading\u{2026}")
+}
+
+pub fn App.take_details_request(mut a: App) -> Option<(u64, u32)> { std.mem.replace(mut a.details_request, .None) }
+
+/// The daemon answered a change-details request; `line` 0 means no changed block starts there now.
+pub fn App.details_arrived(mut a: App, line: u32, before: [str], after: [str], truncated: bool) {
+    a.damage_all = true
+    if line == 0 {
+        a.status = .Some("no change here any more")
+        return
+    }
+    a.status = .None
+    a.prompt = .Some(.ChangeDetails { line, before: before.to_vec(), after: after.to_vec(), truncated, offset: 0 })
+}
+
+pub fn App.take_definition_request(mut a: App) -> Option<Lookup> { std.mem.replace(mut a.lookup, .None) }
+
+pub fn App.take_open_request(mut a: App) -> Option<OpenRequest> { std.mem.replace(mut a.open_request, .None) }
+
+/// The daemon answered a definition lookup. `exact` with a single place jumps; anything else is a
+/// list to choose from. An answer to a lookup asked at another version or caret is dropped.
+pub fn App.definitions_arrived(mut a: App, request_id: u64, symbol: str, places: [WirePlace], truncated: bool, exact: bool, note: Option<str>) {
+    let .Some((pending, version, caret)) = a.pending_lookup else { return }
+    if pending != request_id { return }
+    a.cancel_definition_lookup()
+    if version != a.document.version().number || caret != a.document.caret() { return }
+    a.damage_all = true
+    if places.is_empty() {
+        a.status = .Some(match note {
+            .Some(n) => "$symbol: no declaration found ($n)"
+            .None => if truncated { "$symbol: no declaration found (search incomplete)" } else { "$symbol: not declared anywhere I can see" }
+        })
+        return
+    }
+    if exact && places.len() == 1 {
+        a.follow(places[0])
+        return
+    }
+    a.status = .None
+    a.prompt = .Some(.Definitions { symbol: symbol.clone(), places: places.to_vec(), selected: 0, truncated })
+}
+
+/// The daemon's `Reveal`: a definition jump (UTF-16 column, and where it came from) or an ordinary
+/// reveal (display column).
+pub fn App.reveal_from(mut a: App, line: u64, column: Option<u32>, utf16: bool, from: Option<WireLocation>) {
+    if from is .Some(f) { a.remember_jump(f.clone()) }
+    if utf16 {
+        a.reveal_utf16(line, column ?? 0)
+    } else {
+        a.reveal(line, match column {
+            .Some(c) => .Some(c.to_u64())
+            .None => .None
+        })
+    }
+}
+
+/// Move to a 1-based line and 1-based UTF-16 column; 0 keeps the goto's.
+pub fn App.reveal_utf16(mut a: App, line: u64, column: u32) {
+    a.goto_line(line)
+    if column > 0 {
+        let at = a.document.caret_line_col()
+        let text = a.document.text()
+        let offset = text.line_start(at.line) + wire_byte_for_utf16(text.line(at.line), column)
+        a.document.set_selection(Selection.caret(offset))
+        a.ensure_visible()
+    }
+    a.damage_all = true
+}
+
+/// Move the viewport to a 1-based line. `column` is a 1-based display column, as the wire counts;
+/// `None` leaves the caret where the goto put it.
+pub fn App.reveal(mut a: App, line: u64, column: Option<u64>) {
+    a.goto_line(line)
+    if column is .Some(c) {
+        let position = a.document.caret_line_col()
+        let display = if c > 0 { c - 1 } else { 0 }
+        let offset = app_offset_for_display(a.document.text(), position.line, display)
+        a.document.set_selection(Selection.caret(offset))
+        a.ensure_visible()
+    }
+    a.damage_all = true
+}
+
+/// State as the control channel reports it. The wire counts columns from 1 while `caret_position`
+/// returns the screen column from 0; converting here keeps what `reveal` accepts what the next state
+/// reports back.
+pub fn App.wire_state(a: App) -> EditorStateWire {
+    let (line, column) = a.caret_position()
+    let visible = a.last_visible_line() + 1 - a.top
+    let selection = a.document.selection()
+    // A headless host has no status row, so the open prompt travels here: it outranks a transient
+    // message because it is the thing being interacted with.
+    let prompt: Option<str> = if a.headless { a.prompt_line() } else { .None }
+    let status = match prompt {
+        .Some(p) => p
+        .None => a.status.clone() ?? ""
+    }
+    let find = match a.find_panel {
+        .Some(panel) => Option.Some(a.wire_find(panel))
+        .None => Option<WireFind>.None
+    }
+    EditorStateWire {
+        path: a.path.clone()
+        line: app_u32(line)
+        column: app_u32(column + 1)
+        dirty: a.document.is_dirty()
+        read_only: a.document.is_read_only()
+        document_version: a.document.version().number
+        top_line: app_u32(a.top + 1)
+        visible_lines: app_u32(std.num.max(visible, 1))
+        total_lines: app_u32(a.document.text().line_count())
+        caret_line: a.caret_line_text()
+        selection_length: app_u32(selection.range().len())
+        cursor_count: app_u32(selection.count())
+        status: move status
+        find: move find
+    }
+}
+
+/// The caret's line, cut on a character boundary and marked so a minified file does not travel on a
+/// state.
+pub fn App.caret_line_text(a: App) -> str {
+    let text = a.document.text()
+    let line = text.line(a.document.caret_line_col().line)
+    let out = ""
+    if line.len() <= MAX_CARET_LINE_BYTES {
+        out.push(line)
+        return out
+    }
+    let cut = MAX_CARET_LINE_BYTES
+    while cut > 0 && !line.is_char_boundary(cut) { cut -= 1 }
+    out.push(line[..cut])
+    out.push("\u{2026}")
+    out
+}
+
+/// The one-line prompt, as a surface with no status row can show it. Definition candidates travel
+/// here too so the headless surface can offer them.
+pub fn App.prompt_line(a: App) -> Option<str> {
+    let flags = a.query_flags()
+    let .Some(prompt) = a.prompt else { return .None }
+    match prompt {
+        .Find { input } => .Some("find: ${input}_$flags")
+        .Replace { find, with, editing_replacement } => .Some(if editing_replacement {
+            "replace: $find  with: ${with}_$flags   (Tab switches, Enter: this one, Ctrl-R: all)"
+        } else {
+            "replace: ${find}_  with: $with$flags   (Tab switches, Enter: this one, Ctrl-R: all)"
+        })
+        .GotoLine { input } => .Some("go to line: ${input}_")
+        .ConfirmClose => .Some("unsaved changes \u{2014} (s)ave, (d)iscard, any other key cancels")
+        .Definitions { symbol, places, selected, truncated } => {
+            let header = definition_header(symbol, selected, places.len(), truncated)
+            .Some(match places.get_view(selected) {
+                .Some(place) => "$header: ${place.path}:${place.line}  ${place.text.trim()}"
+                .None => header
+            })
+        }
+        .ChangeDetails { .. } => .None
+    }
+}
+
+/// Retain the document, selection, undo and in-flight save across a move.
+pub fn App.retarget(mut a: App, path: str) {
+    a.cancel_definition_lookup()
+    if a.prompt is .Some(.Definitions { .. }) { a.prompt = .None }
+    a.path = path.clone()
+    a.grammar = Grammar.for_path(path)
+    a.rescan()
+    a.damage_all = true
+}
+
+/// Replace the buffer with what the daemon read from disk. A new document, not an edit: the person
+/// chose the other side, and there is no undo back to text this buffer never had. The caret keeps
+/// its line where the new text is long enough for it.
+pub fn App.reload(mut a: App, text: str, revision: Option<str>) -> Result<u64, str> {
+    let line = a.caret_position().0
+    let read_only = a.document.is_read_only()
+    let loaded: Result<Document, LoadError> = try Document.from_bytes(std.bytes.of_str(text), read_only)
+    let document = match move loaded {
+        .Ok(d) => d
+        .Err(e) => return .Err(e.message())
+    }
+    document.continue_from(a.document.version())
+    a.document = move document
+    if revision is .Some(r) { a.document.set_disk_revision(r) }
+    // A save that was in flight described text that is no longer here.
+    a.in_flight_save = .None
+    a.outbox = .None
+    a.close_after_save = false
+    a.autosave_suspended = false
+    a.autosave_at = .None
+    a.adopt_input_style()
+    a.rescan()
+    a.goto_line(line)
+    a.damage_all = true
+    a.status = .Some("reloaded from disk")
+    .Ok(a.document.version().number)
+}
+
+/// The disk changed under a buffer. A dirty one keeps its draft and answers with it, so the daemon
+/// can report the conflict; a clean one takes the new text, or closes when the file is gone.
+pub fn App.disk_changed(mut a: App, path: str, text: Option<str>, revision: Option<str>) -> Result<Option<str>, str> {
+    if a.path != path { return .Err("the buffer moved before the disk update arrived") }
+    if a.in_flight_save.is_some() { return .Err("a save is still in flight") }
+    if a.document.is_dirty() {
+        a.autosave_suspended = true
+        a.autosave_at = .None
+        a.status = .Some(if text.is_some() { "the file changed on disk \u{2014} unsaved changes preserved" } else { "the file was deleted \u{2014} unsaved changes preserved" })
+        return .Ok(.Some(a.document.as_str().to_owned()))
+    }
+    let .Some(body) = text else {
+        a.quit = true
+        return .Ok(.None)
+    }
+    let reloaded: Result<Option<Applied>, EditError> = try a.document.reload_clean(body, revision ?? "")
+    let applied = match reloaded {
+        .Ok(x) => x
+        .Err(e) => return .Err(e.message())
+    }
+    if applied is .Some(edit) {
+        a.cancel_definition_lookup()
+        a.adopt_input_style()
+        a.rescan_edited(edit)
+        a.marks = []
+        a.diagnostics = []
+        a.ensure_visible()
+        a.damage_all = true
+    }
+    a.autosave_suspended = false
+    a.autosave_at = .None
+    a.status = .None
+    .Ok(.None)
+}
+
+pub fn App.discard_deleted(mut a: App, path: str) -> Result<u64, str> {
+    if a.path != path { return .Err("the buffer moved before the close request arrived") }
+    a.quit = true
+    .Ok(a.document.version().number)
+}
+
+/// Apply a preview edit, refusing when the document moved under the caller. The version check and the
+/// apply share one thread, so a keystroke cannot slip between them.
+pub fn App.apply_preview_edit(mut a: App, edits: [WireEdit], expected_document_version: u64) -> Result<u64, str> {
+    let current = a.document.version().number
+    if current != expected_document_version { return .Err("document is at version $current, expected $expected_document_version") }
+    let before = a.document.selection()
+    let list: Vec<Edit> = []
+    for e in edits { list.push(Edit.replace(Range.new(e.from, e.to), e.insert)) }
+    let built: Result<Transaction, EditError> = try Transaction.new(move list, .Preview, move before)
+    let transaction = match move built {
+        .Ok(t) => t
+        .Err(e) => return .Err(e.message())
+    }
+    let done: Result<Applied, EditError> = try a.document.apply(move transaction)
+    let applied = match done {
+        .Ok(x) => x
+        .Err(e) => return .Err(e.message())
+    }
+    a.rescan_edited(applied)
+    a.damage_all = true
+    a.ensure_visible()
+    .Ok(applied.version.number)
+}

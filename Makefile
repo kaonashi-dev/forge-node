@@ -1,7 +1,8 @@
 # Forge — development shortcuts
 #
-# GUI: the Blood client (`apps/blood`, `forge-blood`, macOS only). Rust daemon
-# and workspace live under `crates/`. Canonical gate: `scripts/dev check`
+# GUI: the Blood client (`apps/blood`, `forge-blood`, macOS only); the terminal
+# editor `forge-editor` is Blood too (`apps/editor`). Rust daemon and workspace
+# live under `crates/`. Canonical gate: `scripts/dev check`
 # (also `make check`).
 #
 # Quick start:
@@ -33,8 +34,8 @@ endif
 .DEFAULT_GOAL := help
 
 .PHONY: help dev daemon run run-live build build-rust build-daemon build-blood \
-        app-blood open-blood test check check-blood check-fast fmt clippy clean \
-        clean-rust clean-blood package dist install-local info
+        build-editor app-blood open-blood test check check-blood check-editor \
+        check-fast fmt clippy clean clean-rust clean-blood package dist install-local info
 
 help: ## Show this help
 	@printf 'Forge make targets (macOS=%s)\n\n' "$(UNAME_S)"
@@ -52,7 +53,7 @@ run: ## Run the Blood client on recorded fixture data (no daemon)
 run-live: ## Run the Blood client against the daemon FORGE_SOCKET names
 	"$(ROOT)/scripts/dev" blood run
 
-build: build-rust build-blood ## Build the workspace and the Blood client
+build: build-rust build-blood build-editor ## Build the workspace, the Blood client and forge-editor
 
 build-rust: ## `cargo build --workspace`
 	cargo build --workspace
@@ -63,23 +64,32 @@ build-daemon: ## Build forge-daemon only (debug)
 build-blood: ## Release build of the Blood client (`forge-blood`)
 	"$(ROOT)/scripts/dev" blood build --release
 
+build-editor: ## Release build of forge-editor (`apps/editor`)
+	"$(ROOT)/scripts/dev" editor build
+
 app-blood: ## Build dist/blood/Forge Node Blood.app with its own daemon and data
 	"$(ROOT)/scripts/blood-app"
 
 open-blood: ## Build Forge Node Blood.app and open it
 	"$(ROOT)/scripts/blood-app" --open
 
-test: ## `cargo test --workspace` plus the Blood client gate
+test: ## `cargo test --workspace` plus the Blood client and forge-editor gates
 	cargo test --workspace
 	"$(ROOT)/scripts/dev" blood check
+	"$(ROOT)/scripts/dev" editor check
+	"$(ROOT)/scripts/dev" editor conformance
 
-check: ## Full gate: root workspace + Bun plugin + Blood client
+check: ## Full gate: root workspace + Bun plugin + Blood client + forge-editor
 	"$(ROOT)/scripts/dev" check
 
 check-blood: ## Blood gate: generated tables, type-check and tests for apps/blood
 	"$(ROOT)/scripts/dev" blood check
 
-check-fast: ## Root workspace + Bun plugin, no Blood client
+check-editor: ## forge-editor gate: unit tests, then the black-box suite against the built binary
+	"$(ROOT)/scripts/dev" editor check
+	"$(ROOT)/scripts/dev" editor conformance
+
+check-fast: ## Root workspace + Bun plugin, no Blood client or forge-editor
 	"$(ROOT)/scripts/dev" check --root-only
 
 fmt: ## `cargo fmt --all`
@@ -93,8 +103,8 @@ clean: clean-rust clean-blood ## Remove Rust and Blood build artifacts
 clean-rust: ## `cargo clean`
 	cargo clean
 
-clean-blood: ## Remove the Blood client's target directory
-	rm -rf "$(ROOT)/apps/blood/target"
+clean-blood: ## Remove the Blood client's and forge-editor's target directories
+	rm -rf "$(ROOT)/apps/blood/target" "$(ROOT)/apps/editor/target"
 
 package: ## Release Forge Node.app (`scripts/package-macos`)
 ifndef IS_DARWIN

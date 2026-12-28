@@ -1,0 +1,158 @@
+namespace editor
+
+// Framing for the control channel: a u32 big-endian length, then a MessagePack payload of at most
+// `MAX_CONTROL_FRAME` bytes. The declared length is checked before any of the payload is buffered.
+
+/// Why a control message could not travel.
+@derive(Eq, Show)
+pub enum ControlError {
+    /// A peer declared, or this side built, a frame over `MAX_CONTROL_FRAME`.
+    FrameTooLarge { len: u64 }
+    /// The message could not be written as MessagePack.
+    Encode { reason: str }
+    /// The payload was not a message this build understands. The frame is consumed either way.
+    Decode { reason: str }
+}
+
+/// 1-based UTF-16 column of the byte at `byte` in `line`; a byte inside a character or past the end
+/// counts up to that point.
+pub fn wire_utf16_column(line: str, byte: u64) -> u32 {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && at < byte {
+        let c = std.text.decode_char(line, at)
+        units += wire_utf16_width(c.c)
+        at += c.len
+    }
+    if units >= std.u32.MAX.to_u64() { std.u32.MAX } else { (units + 1).to_u32() }
+}
+
+/// Byte offset in `line` of a 1-based UTF-16 column, clamped to the line and to the start of a
+/// character the column lands inside.
+pub fn wire_byte_for_utf16(line: str, column: u32) -> u64 {
+    let remaining: u64 = if column == 0 { 0 } else { (column - 1).to_u64() }
+    let at: u64 = 0
+    while at < line.len() {
+        let c = std.text.decode_char(line, at)
+        let width = wire_utf16_width(c.c)
+        if remaining < width { return at }
+        remaining -= width
+        at += c.len
+    }
+    line.len()
+}
+
+priv fn wire_utf16_width(c: std.text.Char) -> u64 { if c >= 0x10000 { 2 } else { 1 } }
+
+/// The frame for a message the editor sends: header and payload, ready to write.
+pub fn control_encode_editor(m: EditorMessage) -> std.bytes.Bytes fails { ControlError } {
+    let w = wire_frame_writer()
+    let wrote: Result<(), msgpack.Error> = try wire_write_editor(mut w, m)
+    if wrote is .Err(e) { fail ControlError.Encode { reason: "MessagePack refused a value: ${e.fault}" } }
+    wire_seal_frame(move w)?
+}
+
+/// The frame for a message the daemon sends, for tests and tools that stand in for it.
+pub fn control_encode_daemon(m: DaemonMessage) -> std.bytes.Bytes fails { ControlError } {
+    let w = wire_frame_writer()
+    let wrote: Result<(), msgpack.Error> = try wire_write_daemon(mut w, m)
+    if wrote is .Err(e) { fail ControlError.Encode { reason: "MessagePack refused a value: ${e.fault}" } }
+    wire_seal_frame(move w)?
+}
+
+priv fn wire_frame_writer() -> msgpack.Writer {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_be(0)
+    msgpack.Writer.from_bytes(move out)
+}
+
+priv fn wire_seal_frame(move w: msgpack.Writer) -> std.bytes.Bytes fails { ControlError } {
+    let out = w.finish_bytes()
+    let len = out.len() - 4
+    if len > MAX_CONTROL_FRAME { fail ControlError.FrameTooLarge { len } }
+    out.put_u32_be(0, len.to_u32())
+    out
+}
+
+/// Whole frames out of the bytes a non-blocking socket hands over in pieces. A partial header or
+/// payload waits for the next `feed`. After an oversized declaration the stream cannot be resynced,
+/// so every later read fails the same way.
+pub struct ControlFrameReader {
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    priv oversized: Option<u64> = .None
+}
+
+pub fn ControlFrameReader.new() -> ControlFrameReader { ControlFrameReader {} }
+
+/// Bytes waiting for the rest of their frame.
+pub fn ControlFrameReader.pending(r: ControlFrameReader) -> u64 { r.rx.len() - r.at }
+
+/// Whether `next_payload` or `next_daemon` would hand out a frame, or fail on one, without more bytes.
+pub fn ControlFrameReader.ready(r: ControlFrameReader) -> bool {
+    if r.oversized is .Some(_) { return true }
+    let have = r.rx.len() - r.at
+    if have < 4 { return false }
+    let len: u64 = 0
+    for i in 0..4u64 { len = (len << 8) | r.rx.byte(r.at + i).to_u64() }
+    len > MAX_CONTROL_FRAME || have >= 4 + len
+}
+
+pub fn ControlFrameReader.feed(mut r: ControlFrameReader, bytes: [u8]) { r.rx.push_bytes(bytes) }
+
+/// The next whole payload, or none until more bytes arrive.
+pub fn ControlFrameReader.next_payload(mut r: ControlFrameReader) -> Option<std.bytes.Bytes> fails { ControlError } {
+    let .Some(len) = r.next_len()? else { return .None }
+    let payload = std.bytes.Bytes.with_capacity(len)
+    payload.push_bytes(r.rx.view_range(r.at + 4, r.at + 4 + len))
+    r.advance(len)
+    .Some(move payload)
+}
+
+/// The next whole message from the daemon, or none until more bytes arrive. A payload that does
+/// not decode is consumed before the failure, so the next frame still reads.
+pub fn ControlFrameReader.next_daemon(mut r: ControlFrameReader) -> Option<DaemonMessage> fails { ControlError } {
+    let .Some(len) = r.next_len()? else { return .None }
+    let decoded: Result<DaemonMessage, ControlError> = try control_decode_daemon(r.rx.view_range(r.at + 4, r.at + 4 + len))
+    r.advance(len)
+    match move decoded {
+        .Ok(m) => .Some(move m)
+        .Err(e) => fail e
+    }
+}
+
+priv fn ControlFrameReader.next_len(mut r: ControlFrameReader) -> Option<u64> fails { ControlError } {
+    if r.oversized is .Some(len) { fail ControlError.FrameTooLarge { len } }
+    let have = r.rx.len() - r.at
+    if have < 4 {
+        r.compact()
+        return .None
+    }
+    let len: u64 = 0
+    for i in 0..4u64 { len = (len << 8) | r.rx.byte(r.at + i).to_u64() }
+    if len > MAX_CONTROL_FRAME {
+        r.oversized = .Some(len)
+        fail ControlError.FrameTooLarge { len }
+    }
+    if have < 4 + len {
+        r.compact()
+        return .None
+    }
+    .Some(len)
+}
+
+priv fn ControlFrameReader.advance(mut r: ControlFrameReader, len: u64) {
+    r.at += 4 + len
+    if r.at == r.rx.len() {
+        r.rx.clear()
+        r.at = 0
+    }
+}
+
+priv fn ControlFrameReader.compact(mut r: ControlFrameReader) {
+    if r.at == 0 || r.at < r.rx.len() - r.at { return }
+    let rest = r.rx.len() - r.at
+    if rest > 0 { r.rx.copy_within(0, r.at, rest) }
+    r.rx.truncate(rest)
+    r.at = 0
+}

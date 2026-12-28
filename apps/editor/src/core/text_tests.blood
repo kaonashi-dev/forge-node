@@ -1,0 +1,73 @@
+namespace editor
+
+test "a trailing terminator makes a last empty line" {
+    let text = Text.new("a\nb\n")
+    assert text.line_count() == 3
+    assert text.line(0) == "a"
+    assert text.line(1) == "b"
+    assert text.line(2) == ""
+}
+
+test "mixed terminators survive and are stripped per line" {
+    let text = Text.new("a\r\nb\nc")
+    assert text.line(0) == "a"
+    assert text.line(1) == "b"
+    assert text.line(2) == "c"
+    assert text.as_str() == "a\r\nb\nc"
+}
+
+test "the line index matches a full rescan after every edit" {
+    let text = Text.new("one\ntwo\nthree\n")
+    let edits: Vec<(Range, str)> = [
+        (Range.new(0, 0), "X"), (Range.new(4, 4), "\n"), (Range.new(1, 6), ""), (Range.new(2, 2), "a\nb\nc"),
+        (Range.new(0, 3), "\n\n"),
+    ]
+    for (range, insert) in edits {
+        text.replace(range, insert)
+        assert text.line_starts == text_scan_line_starts(text.as_str())
+    }
+}
+
+test "one pass over many edits builds the same text and index as one edit at a time" {
+    let body = "one\ntwo\r\nthree\nfour"
+    let edits: Vec<Edit> = [
+        Edit.insert(0, "X\n"), Edit.delete(Range.new(3, 5)), Edit.replace(Range.new(6, 9), "a\nb"),
+        Edit.replace(Range.new(9, 15), ""), Edit.insert(19, "\n"),
+    ]
+    let batched = Text.new(body.clone())
+    batched.replace_each(edits)
+    let single = Text.new(body)
+    let shift: i64 = 0
+    for e in edits {
+        single.replace(Range.new(byte_offset_shifted(e.range.start, shift), byte_offset_shifted(e.range.end, shift)), e.insert)
+        shift += e.insert.len().to_i64() - e.range.len().to_i64()
+    }
+    assert batched.as_str() == single.as_str()
+    assert batched.line_starts == single.line_starts
+    assert batched.line_starts == text_scan_line_starts(batched.as_str())
+}
+
+test "offsets round trip through line and column" {
+    let text = Text.new("añ\r\nbb\n")
+    for line in 0..text.line_count() {
+        for offset in text.line_start(line)..text.line_end(line) + 1 {
+            if !text.is_boundary(offset) { continue }
+            assert text.offset_of(text.line_col(offset)) == offset
+        }
+    }
+}
+
+test "an offset inside a terminator clamps to the line end" {
+    // A caret cannot sit between the `\r` and the `\n`, so a save cannot end up with a stray `\r`.
+    let text = Text.new("a\r\nb")
+    assert text.line_end(0) == 1
+    assert text.offset_of(LineCol.new(0, 2)) == 1
+    assert text.line_terminator(0) == "\r\n"
+}
+
+test "clamping never splits a multibyte char" {
+    let text = Text.new("é")
+    assert text.clamp_offset(1) == 0
+    assert text.clamp_offset(2) == 2
+    assert text.clamp_offset(99) == 2
+}

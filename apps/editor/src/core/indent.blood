@@ -1,0 +1,132 @@
+namespace editor
+
+// What a buffer indents with, sniffed from the file rather than configured: a buffer that already
+// uses tabs must not gain spaces because a setting somewhere says two. The rules are shallow on
+// purpose, because a wrong indent a person has to undo is worse than none.
+
+/// How many lines are read to decide what a buffer indents with; this runs once per open.
+const INDENT_DETECT_LINES: u64 = 2000
+
+/// The whitespace one level of indentation is made of.
+@derive(Copy, Eq, Show)
+pub enum IndentUnit {
+    Tab
+    Spaces(u64)
+}
+
+pub fn IndentUnit.default() -> IndentUnit { .Spaces(TAB_WIDTH) }
+
+/// The text of one level.
+pub fn IndentUnit.text(u: IndentUnit) -> str {
+    match u {
+        .Tab => "\t"
+        .Spaces(width) => std.text.repeat(" ", width)
+    }
+}
+
+/// Display columns one level is worth.
+pub fn IndentUnit.width(u: IndentUnit) -> u64 {
+    match u {
+        .Tab => TAB_WIDTH
+        .Spaces(width) => width
+    }
+}
+
+/// How typing behaves in one buffer. The adapter sets it from the path and the file's own
+/// whitespace; the core never looks at a path, and a command never guesses a language.
+@derive(Copy, Eq, Show)
+pub struct InputStyle {
+    pub indent: IndentUnit = .Spaces(TAB_WIDTH)
+    /// Insert the closer when an opener is typed, and skip over one that is already there. Off means
+    /// every bracket is typed literally.
+    pub close_brackets: bool = false
+    pub grammar: Grammar = .None
+}
+
+pub fn InputStyle.default() -> InputStyle { InputStyle {} }
+
+/// What a buffer indents with, read off what it already does. Tabs win on a tie: a file with both is
+/// a file somebody edited with the wrong setting, and matching the majority is the least surprising
+/// repair.
+pub fn indent_detect(text: Text) -> IndentUnit {
+    let tabbed: u64 = 0
+    let spaced: u64 = 0
+    let steps: [u64; 9] = [0; 9]
+    let previous: Option<u64> = .None
+    for index in 0..std.num.min(text.line_count(), INDENT_DETECT_LINES) {
+        let line = text.line(index)
+        // A blank line indents nothing and says nothing about the file.
+        if leading_space_bytes(line) == line.len() { continue }
+        let first = line.byte(0)
+        if first == '\t' {
+            tabbed += 1
+        } else if first == ' ' {
+            spaced += 1
+            let width: u64 = 0
+            while width < line.len() && line.byte(width) == ' ' { width += 1 }
+            if previous is .Some(before) && width > before && width - before < 9 { steps[width - before] += 1 }
+            previous = .Some(width)
+        } else {
+            previous = .Some(0)
+        }
+    }
+    if tabbed >= spaced && tabbed > 0 { return .Tab }
+    let best: u64 = 0
+    for step in 1..9 {
+        if steps[step] > 0 && (best == 0 || steps[step] > steps[best]) { best = step }
+    }
+    .Spaces(if best == 0 { TAB_WIDTH } else { best })
+}
+
+/// The leading spaces and tabs of the line `offset` is on.
+pub fn indent_leading(text: Text, offset: u64) -> str {
+    let line = text.line(text.line_of_offset(offset))
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    line[..n]
+}
+
+/// Whether the text before `offset` on its line opens a block: a brace, a bracket or a paren for
+/// every grammar; a colon as well for Python, where that is what a block is made of.
+pub fn indent_opens_block(text: Text, offset: u64, grammar: Grammar) -> bool {
+    let line = text.line_of_offset(offset)
+    let before: view str = text.as_str()[text.line_start(line)..offset]
+    let end = trailing_space_start(before)
+    let .Some(last) = char_before_byte(before, end) else { return false }
+    if last == '{' || last == '[' || last == '(' { return true }
+    last == ':' && grammar == .Python
+}
+
+/// The closer an opener wants, or `None` when the character is not one.
+pub fn indent_closer_for(opener: u32) -> Option<u32> {
+    let closer: u32 = match opener {
+        '(' => ')'
+        '[' => ']'
+        '{' => '}'
+        '"' => '"'
+        '\'' => '\''
+        '`' => '`'
+        _ => return .None
+    }
+    .Some(closer)
+}
+
+/// Whether an opener typed at `offset` should bring its closer: only when what follows is nothing,
+/// whitespace or another closer. Typing `(` before a word is somebody wrapping it.
+pub fn indent_wants_closer(text: Text, offset: u64, opener: u32) -> bool {
+    let body = text.as_str()
+    if char_at_byte(body, offset) is .Some(c) {
+        let free = std.text.is_whitespace(c) || c == ')' || c == ']' || c == '}' || c == ',' || c == ';' || c == '.'
+        if !free { return false }
+    }
+    // A quote is its own closer, so `it's` would gain one every time.
+    if opener == '"' || opener == '\'' || opener == '`' {
+        if char_before_byte(body, offset) is .Some(c) && is_word_char(c) { return false }
+    }
+    true
+}
+
+/// Whether typing `closer` at `offset` should step over one already there.
+pub fn indent_skips_closer(text: Text, offset: u64, closer: u32) -> bool {
+    char_at_byte(text.as_str(), offset) is .Some(c) && c == closer
+}

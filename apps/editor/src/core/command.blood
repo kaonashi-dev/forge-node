@@ -1,0 +1,431 @@
+namespace editor
+
+// Named intentions, one per thing a person can ask the editor to do. A key binding resolves to one of
+// these, so there is a single definition of what "delete word" means and one list to build a help
+// screen from. Geometry arrives as data (`lines`), never as a peek at the view.
+
+pub enum Command {
+    MoveLeft { extend: bool }
+    MoveRight { extend: bool }
+    MoveUp { extend: bool }
+    MoveDown { extend: bool }
+    MoveWordLeft { extend: bool }
+    MoveWordRight { extend: bool }
+    MoveLineStart { extend: bool }
+    MoveLineEnd { extend: bool }
+    MoveDocumentStart { extend: bool }
+    MoveDocumentEnd { extend: bool }
+    /// Move by a page the view has measured; `lines` is its content height.
+    MovePage { lines: u64, down: bool, extend: bool }
+    SelectAll
+    SelectLine
+    InsertText(str)
+    InsertNewline
+    InsertTab
+    ToggleLineComment
+    DeleteBackward
+    DeleteForward
+    DeleteWordBackward
+    DeleteLine
+    /// Cut and copy answer with the text; the clipboard is an adapter's job.
+    Copy
+    Cut
+    Paste(str)
+    Undo
+    Redo
+    /// 1-based, the way a person and a compiler error count lines.
+    GotoLine(u64)
+    FindNext(Query)
+    FindPrevious(Query)
+    ReplaceMatch { query: Query, replacement: str }
+    ReplaceAll { query: Query, replacement: str }
+    /// Add a caret on the line above or below the primary, at its column.
+    AddCaretVertically { down: bool }
+    /// Select the next occurrence of what is selected, keeping the carets already placed. With
+    /// nothing selected it takes the word under the caret first, the way `Ctrl-D` does elsewhere.
+    AddNextOccurrence
+    /// Select every occurrence of what is selected, or of the word under the caret, at once. Capped
+    /// at `MAX_CURSORS`, keeping those nearest the caret.
+    SelectAllOccurrences
+    CollapseCarets
+}
+
+/// A stable name for the palette, help and logs.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .MoveLeft { .. } => "move.left"
+        .MoveRight { .. } => "move.right"
+        .MoveUp { .. } => "move.up"
+        .MoveDown { .. } => "move.down"
+        .MoveWordLeft { .. } => "move.wordLeft"
+        .MoveWordRight { .. } => "move.wordRight"
+        .MoveLineStart { .. } => "move.lineStart"
+        .MoveLineEnd { .. } => "move.lineEnd"
+        .MoveDocumentStart { .. } => "move.documentStart"
+        .MoveDocumentEnd { .. } => "move.documentEnd"
+        .MovePage { .. } => "move.page"
+        .SelectAll => "select.all"
+        .SelectLine => "select.line"
+        .InsertText(_) => "edit.insert"
+        .InsertNewline => "edit.newline"
+        .InsertTab => "edit.tab"
+        .ToggleLineComment => "edit.toggleLineComment"
+        .DeleteBackward => "edit.deleteBackward"
+        .DeleteForward => "edit.deleteForward"
+        .DeleteWordBackward => "edit.deleteWordBackward"
+        .DeleteLine => "edit.deleteLine"
+        .Copy => "clipboard.copy"
+        .Cut => "clipboard.cut"
+        .Paste(_) => "clipboard.paste"
+        .Undo => "history.undo"
+        .Redo => "history.redo"
+        .GotoLine(_) => "go.line"
+        .FindNext(_) => "find.next"
+        .FindPrevious(_) => "find.previous"
+        .ReplaceMatch { .. } => "find.replace"
+        .ReplaceAll { .. } => "find.replaceAll"
+        .AddCaretVertically { .. } => "select.addCaret"
+        .AddNextOccurrence => "select.addNextOccurrence"
+        .SelectAllOccurrences => "select.allOccurrences"
+        .CollapseCarets => "select.collapseCarets"
+    }
+}
+
+/// Why a command did nothing. A command that refuses says so; it never edits part of what it was
+/// asked for.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    ReadOnly
+    /// The result would cross the document budget.
+    TooLarge { size: u64, limit: u64 }
+    NothingToUndo
+    NothingToRedo
+    NoMatch
+    /// More matches than one replace-all may rewrite; nothing was replaced.
+    TooManyMatches { limit: u64 }
+}
+
+@derive(Eq, Show)
+pub struct Outcome {
+    pub changed: bool = false
+    pub applied: Option<Applied> = .None
+    /// Text a copy or cut produced, for the adapter to put on the clipboard.
+    pub clipboard: Option<str> = .None
+    pub replaced: Option<u64> = .None
+    pub refusal: Option<Refusal> = .None
+}
+
+priv fn Outcome.refused(r: Refusal) -> Outcome { Outcome { refusal: .Some(r) } }
+
+priv fn Outcome.from_edit(r: Result<Applied, EditError>) -> Outcome {
+    match r {
+        .Ok(applied) => Outcome { changed: true, applied: .Some(applied) }
+        .Err(e) => Outcome.refused(command_refusal_for(e))
+    }
+}
+
+priv fn Outcome.from_optional_edit(r: Result<Option<Applied>, EditError>) -> Outcome {
+    match r {
+        .Ok(.Some(applied)) => Outcome { changed: true, applied: .Some(applied) }
+        .Ok(.None) => Outcome {}
+        .Err(e) => Outcome.refused(command_refusal_for(e))
+    }
+}
+
+priv fn command_refusal_for(e: EditError) -> Refusal {
+    match e {
+        .ReadOnly => .ReadOnly
+        .TooLarge { size, limit } => .TooLarge { size, limit }
+        // A range the document rejected is a caller bug, not a person's; the honest report is that
+        // nothing happened.
+        .UnsavedChanges | .Overlapping | .OutOfBounds { .. } => .NoMatch
+    }
+}
+
+pub fn Document.execute(mut d: Document, move command: Command) -> Outcome {
+    match move command {
+        .MoveLeft { extend } => command_move_to(mut d, extend, move_left)
+        .MoveRight { extend } => command_move_to(mut d, extend, move_right)
+        .MoveUp { extend } => command_vertical(mut d, -1, extend)
+        .MoveDown { extend } => command_vertical(mut d, 1, extend)
+        .MovePage { lines, down, extend } => {
+            let step = std.num.max(lines, 1).to_i64()
+            command_vertical(mut d, if down { step } else { -step }, extend)
+        }
+        .MoveWordLeft { extend } => command_move_to(mut d, extend, move_word_left)
+        .MoveWordRight { extend } => command_move_to(mut d, extend, move_word_right)
+        .MoveLineStart { extend } => command_move_to(mut d, extend, move_line_first_non_blank)
+        .MoveLineEnd { extend } => command_move_to(mut d, extend, move_line_end)
+        .MoveDocumentStart { extend } => command_move_to(mut d, extend, { _, _ => 0 })
+        .MoveDocumentEnd { extend } => command_move_to(mut d, extend, { text, _ => text.len() })
+        .SelectAll => {
+            let all = Selection.new(0, d.text.len())
+            d.set_selection(all)
+            Outcome {}
+        }
+        .SelectLine => {
+            let (start, end) = line_span(d.text, d.selection)
+            d.set_selection(Selection.new(start, end))
+            Outcome {}
+        }
+        .InsertText(text) => command_insert_text(mut d, text)
+        .InsertNewline => command_insert_newline(mut d)
+        .InsertTab => {
+            let unit = command_indent_text(d)
+            Outcome.from_edit(try d.insert(unit, .Input))
+        }
+        .DeleteBackward => Outcome.from_optional_edit(try d.delete(move_left, .Input))
+        .DeleteForward => Outcome.from_optional_edit(try d.delete(move_right, .Input))
+        .DeleteWordBackward => {
+            d.break_undo_group()
+            Outcome.from_optional_edit(try d.delete(move_word_left, .Input))
+        }
+        .DeleteLine => command_delete_line(mut d)
+        .Copy => command_copy(mut d, false)
+        .Cut => command_copy(mut d, true)
+        .ToggleLineComment => Outcome.from_optional_edit(try d.toggle_line_comment())
+        .Paste(text) => {
+            d.break_undo_group()
+            let outcome = Outcome.from_edit(try d.insert(text, .Paste))
+            d.break_undo_group()
+            outcome
+        }
+        .Undo => match d.undo() {
+            .Some(applied) => Outcome { changed: true, applied: .Some(applied) }
+            .None => Outcome.refused(.NothingToUndo)
+        }
+        .Redo => match d.redo() {
+            .Some(applied) => Outcome { changed: true, applied: .Some(applied) }
+            .None => Outcome.refused(.NothingToRedo)
+        }
+        .GotoLine(line) => {
+            d.goto_line(line)
+            Outcome {}
+        }
+        .FindNext(query) => command_find(mut d, move query, true)
+        .FindPrevious(query) => command_find(mut d, move query, false)
+        .AddCaretVertically { down } => command_add_caret_vertically(mut d, down)
+        .AddNextOccurrence => command_add_next_occurrence(mut d)
+        .SelectAllOccurrences => command_select_all_occurrences(mut d)
+        .CollapseCarets => {
+            let single = d.selection.single()
+            d.set_selection(single)
+            Outcome {}
+        }
+        .ReplaceMatch { query, replacement } => command_replace_match(mut d, move query, replacement)
+        .ReplaceAll { query, replacement } => {
+            query.prepare()
+            match try d.replace_all(query, replacement) {
+                .Ok(.Replaced { count, applied }) => if count == 0 { Outcome.refused(.NoMatch) } else { Outcome { changed: true, replaced: .Some(count), applied } }
+                .Ok(.OverBudget { limit }) => Outcome.refused(.TooManyMatches { limit })
+                .Err(e) => Outcome.refused(command_refusal_for(e))
+            }
+        }
+    }
+}
+
+priv fn command_move_to(mut d: Document, extend: bool, to: (Text, u64) -> u64) -> Outcome {
+    let head = to(d.text, d.selection.head())
+    let moved = d.selection.with_head(head, extend)
+    d.set_selection(moved)
+    Outcome {}
+}
+
+priv fn command_vertical(mut d: Document, delta: i64, extend: bool) -> Outcome {
+    let (head, goal) = move_vertical(d.text, d.selection.head(), delta, d.selection.goal_column())
+    let cursor = d.selection.primary().with_head(head, extend)
+    cursor.goal_column = .Some(goal)
+    d.set_selection(Selection.one(cursor))
+    Outcome {}
+}
+
+/// Put another caret one line up or down from the primary, in its display column, so a caret walking
+/// past a tab lands under what it looks like it is under rather than under the same byte count.
+priv fn command_add_caret_vertically(mut d: Document, down: bool) -> Outcome {
+    let primary = d.selection.primary()
+    let here = d.text.line_col(primary.head)
+    if !down && here.line == 0 { return Outcome {} }
+    let line = if down { here.line + 1 } else { here.line - 1 }
+    if line >= d.text.line_count() { return Outcome {} }
+    let goal = primary.goal_column ?? display_column(d.text.line(here.line), here.column)
+    let target = d.text.line(line)
+    let column = std.num.min(goal, display_column(target, target.len()))
+    let added = Cursor.caret(d.text.line_start(line) + byte_column_for_display(target, column))
+    added.goal_column = .Some(goal)
+    let grown = d.selection.with_added(added)
+    // A caret that merged into one already there is not a new caret; saying so beats a gesture that
+    // silently does nothing.
+    let gained = grown.count() > d.selection.count()
+    d.set_selection(grown)
+    if gained { Outcome {} } else { Outcome.refused(.NoMatch) }
+}
+
+/// `Ctrl-D`: select the next occurrence, keeping the carets already placed.
+priv fn command_add_next_occurrence(mut d: Document) -> Outcome {
+    let primary = d.selection.primary()
+    // Nothing selected takes the word under the caret first, which is the gesture's first press.
+    if primary.is_empty() {
+        let (start, end) = word_span(d.text, primary.head)
+        if start == end { return Outcome.refused(.NoMatch) }
+        d.set_selection(Selection.one(Cursor.new(start, end)))
+        return Outcome {}
+    }
+    // Literal and case-sensitive: this is "the same text again", not a search.
+    let query = Query.literal(d.text.slice(primary.range()))
+    let from: u64 = 0
+    for c in d.selection.cursors() { from = std.num.max(from, c.range().end) }
+    let .Some(found) = search_find_next(d.text, query, from) else { return Outcome.refused(.NoMatch) }
+    let grown = d.selection.with_added(Cursor.new(found.start, found.end))
+    let gained = grown.count() > d.selection.count()
+    d.set_selection(grown)
+    if gained { Outcome {} } else { Outcome.refused(.NoMatch) }
+}
+
+priv fn command_select_all_occurrences(mut d: Document) -> Outcome {
+    let primary = d.selection.primary()
+    let word = primary.is_empty()
+    let (start, end) = if word { word_span(d.text, primary.head) } else { (primary.range().start, primary.range().end) }
+    if start == end { return Outcome.refused(.NoMatch) }
+    let query = Query.literal(d.text.slice(Range.new(start, end)))
+    // The word under a bare caret means that identifier, not every string that contains it: `total`
+    // must leave `subtotal` alone.
+    if word { query.whole_word = true }
+    let found = search_around(d.text, query, start, MAX_CURSORS)
+    let at = found.find_index { hit => hit.start >= start } ?? (if found.len() > 0 { found.len() - 1 } else { 0 })
+    let cursors: Vec<Cursor> = Vec.with_capacity(found.len())
+    for hit in found { cursors.push(Cursor.new(hit.start, hit.end)) }
+    d.set_selection(Selection.many(move cursors, at))
+    Outcome {}
+}
+
+/// The terminator a new line should carry: the one the current line already uses, so a CRLF file
+/// does not grow LF lines.
+priv fn command_newline_for(d: Document) -> str {
+    let here = d.text.line_terminator(d.text.line_of_offset(d.selection.head()))
+    if !here.is_empty() { return here.to_owned() }
+    let first = d.text.line_terminator(0)
+    if first.is_empty() { "\n" } else { first.to_owned() }
+}
+
+/// What Tab inserts: the buffer's own indent unit, aligned to its next stop. A spaced file gets
+/// enough spaces to reach the next multiple of its own width, so a two-space file indented to four
+/// columns does not drift on every Tab.
+priv fn command_indent_text(d: Document) -> str {
+    let unit = d.style.indent
+    if unit == .Tab { return "\t" }
+    let position = d.text.line_col(d.selection.head())
+    let column = display_column(d.text.line(position.line), position.column)
+    let width = std.num.max(unit.width(), 1)
+    std.text.repeat(" ", width - column % width)
+}
+
+/// Typing one character, with the bracket and quote rules on top: a closer already under the caret
+/// is stepped over rather than doubled, and an opener brings its partner only where one would not be
+/// in the way. A selection replaces as it always did.
+priv fn command_insert_text(mut d: Document, typed: str) -> Outcome {
+    let style = d.style
+    let caret = d.selection.head()
+    let single = !typed.is_empty() && std.text.decode_char(typed, 0).len == typed.len()
+    if !single || !style.close_brackets || !d.selection.is_empty() { return Outcome.from_edit(try d.insert(typed, .Input)) }
+    let character: u32 = std.text.decode_char(typed, 0).c
+    let closes = character == ')' || character == ']' || character == '}' || character == '"' || character == '\'' || character == '`'
+    if closes && indent_skips_closer(d.text, caret, character) {
+        d.set_selection(Selection.caret(caret + typed.len()))
+        return Outcome {}
+    }
+    if indent_closer_for(character) is .Some(closer) && indent_wants_closer(d.text, caret, character) {
+        return Outcome.from_edit(try d.insert_around(typed, std.text.from_scalar(closer), .Input))
+    }
+    Outcome.from_edit(try d.insert(typed, .Input))
+}
+
+/// Enter, carrying the indentation the line already had: one level deeper when the line opens a
+/// block, and a closer waiting on the other side of the caret is pushed onto a line of its own at the
+/// original depth, the shape `{` then Enter is supposed to produce.
+priv fn command_insert_newline(mut d: Document) -> Outcome {
+    let terminator = command_newline_for(d)
+    let caret = d.selection.head()
+    let here = indent_leading(d.text, d.text.line_start(d.text.line_of_offset(caret)))
+    let deeper = indent_opens_block(d.text, caret, d.style.grammar)
+    let opened = "$terminator$here"
+    if deeper { opened.push(d.style.indent.text()) }
+    let next = char_at_byte(d.text.as_str(), caret)
+    let closing = deeper && next is .Some(c) && (c == '}' || c == ']' || c == ')')
+    if closing { return Outcome.from_edit(try d.insert_around(opened, "$terminator$here", .Input)) }
+    Outcome.from_edit(try d.insert(opened, .Input))
+}
+
+priv fn command_delete_line(mut d: Document) -> Outcome {
+    let (start, end) = line_span(d.text, d.selection)
+    if start == end { return Outcome {} }
+    d.break_undo_group()
+    let t = Transaction.new([Edit.delete(Range.new(start, end))], .Input, d.selection.clone()) catch { e => return Outcome.refused(command_refusal_for(e)) }
+    let outcome = Outcome.from_edit(try d.apply(t.with_selection_after(Selection.caret(start))))
+    d.break_undo_group()
+    outcome
+}
+
+/// Copy or cut the selection, or the whole line when there is none. Every caret contributes: a
+/// multi-caret copy joins each selection in document order with `\n`. The whole-line rule belongs to
+/// the single caret; a line copied once per empty caret would usually be a surprise.
+priv fn command_copy(mut d: Document, cut: bool) -> Outcome {
+    let single = d.selection.count() == 1
+    let spans: Vec<Range> = Vec.with_capacity(d.selection.count())
+    for c in d.selection.cursors() {
+        if single && c.is_empty() {
+            let (start, end) = line_span(d.text, Selection.one(c))
+            spans.push(Range.new(start, end))
+        } else {
+            spans.push(c.range())
+        }
+    }
+    let clipboard = ""
+    for i in 0..spans.len() {
+        if i > 0 { clipboard.push("\n") }
+        clipboard.push(d.text.slice(spans[i]))
+    }
+    if !cut { return Outcome { clipboard: .Some(move clipboard) } }
+    // Only the selections are removed, and they never overlap: `Selection` keeps its carets apart, so
+    // one transaction can carry them all.
+    let edits: Vec<Edit> = Vec.with_capacity(spans.len())
+    let carets: Vec<Cursor> = Vec.with_capacity(spans.len())
+    let shift: i64 = 0
+    for range in spans {
+        if range.is_empty() { continue }
+        carets.push(Cursor.caret(byte_offset_shifted(range.start, shift)))
+        shift -= range.len().to_i64()
+        edits.push(Edit.delete(range))
+    }
+    if edits.is_empty() { return Outcome { clipboard: .Some(move clipboard) } }
+    d.break_undo_group()
+    let landed = Selection.many(move carets, d.selection.primary_index())
+    let t = Transaction.new(move edits, .Input, d.selection.clone()) catch { e => return Outcome.refused(command_refusal_for(e)) }
+    let outcome = Outcome.from_edit(try d.apply(t.with_selection_after(move landed)))
+    d.break_undo_group()
+    outcome.clipboard = .Some(move clipboard)
+    outcome
+}
+
+priv fn command_find(mut d: Document, move query: Query, forward: bool) -> Outcome {
+    if query.is_empty() { return Outcome.refused(.NoMatch) }
+    query.prepare()
+    let range = d.selection.range()
+    let found = if forward { search_find_next(d.text, query, std.num.max(range.end, d.selection.head())) } else { search_find_previous(d.text, query, range.start) }
+    let .Some(hit) = found else { return Outcome.refused(.NoMatch) }
+    d.set_selection(Selection.new(hit.start, hit.end))
+    Outcome {}
+}
+
+/// Replace the selection when it already is a match, then move to the next one.
+priv fn command_replace_match(mut d: Document, move query: Query, replacement: str) -> Outcome {
+    let selected = d.text.slice(d.selection.range())
+    let matches = if query.case_sensitive { selected == query.pattern } else { std.text.eq_ignore_ascii_case(selected, query.pattern) }
+    if !matches || query.is_empty() { return command_find(mut d, move query, true) }
+    d.break_undo_group()
+    let outcome = Outcome.from_edit(try d.insert(replacement, .Replace))
+    d.break_undo_group()
+    if outcome.refusal.is_some() { return outcome }
+    outcome.replaced = .Some(1)
+    let _ = command_find(mut d, move query, true)
+    outcome
+}

@@ -5,12 +5,15 @@
 #   scripts/dev daemon      # build + run the daemon in the foreground (verbose logs)
 #                           # isolated socket/db/config per run; the daily daemon is untouched
 #   scripts/dev check       # fmt-check + clippy + test the workspace, the
-#                           # OpenCode attention plugin (Bun) and the Blood client
-#   scripts/dev check --root-only  # skip the Blood client
+#                           # OpenCode attention plugin (Bun), the Blood client and forge-editor
+#   scripts/dev check --root-only  # skip the Blood client and forge-editor
 #   scripts/dev dump        # unwired placeholder (forge-daemon dump --json)
 #   scripts/dev blood check # generated-table check + type-check + test the Blood client (apps/blood)
 #   scripts/dev blood build [--release] # build it into apps/blood/target
 #   scripts/dev blood run ... # build and run it; arguments go to forge-blood
+#   scripts/dev editor check # generated-table check + type-check + test forge-editor (apps/editor)
+#   scripts/dev editor build [--target T] # build it into apps/editor/target/forge-editor ($EDITOR_OUT)
+#   scripts/dev editor conformance # build it, then run the black-box suite against that binary
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,6 +41,12 @@ case "$cmd" in
       echo "forge-dev: GUI/devtools join it with:"
       echo "forge-dev:   export FORGE_SOCKET='$FORGE_SOCKET' FORGE_HOME='$FORGE_HOME'"
     } >&2
+    # The daemon finds forge-editor beside its own binary when [editor] executable is unset.
+    if command -v "$HOME/.blood/bin/blood" >/dev/null; then
+      EDITOR_OUT="$PWD/target/debug/forge-editor" "$0" editor build
+    else
+      echo "forge-dev: Blood is not installed, so Editor sessions have no forge-editor" >&2
+    fi
     RUST_LOG="${RUST_LOG:-forge=debug,daemon=debug,info}" \
       exec cargo run -p daemon --bin forge-daemon -- "${@:2}"
     ;;
@@ -52,6 +61,8 @@ case "$cmd" in
     (cd crates/agents && bun install --frozen-lockfile && bun run check && bun test src)
     if [ "${2:-}" != "--root-only" ]; then
       "$0" blood check
+      "$0" editor check
+      "$0" editor conformance
     fi
     ;;
   blood)
@@ -103,9 +114,46 @@ case "$cmd" in
         ;;
     esac
     ;;
+  editor)
+    # forge-editor, the terminal editor the daemon launches. Pinned to the same toolchain as the client.
+    PATH="$HOME/.blood/bin:$PATH"
+    command -v blood >/dev/null || {
+      echo "scripts/dev: install Blood first: https://github.com/anomalyco/blood" >&2
+      exit 1
+    }
+    editor_out="${EDITOR_OUT:-$PWD/apps/editor/target/forge-editor}"
+    (
+      cd apps/editor
+      lock_before="$(shasum package.lock)"
+      blood pkg fetch >/dev/null
+      [ "$(shasum package.lock)" = "$lock_before" ] || {
+        echo "scripts/dev: apps/editor/package.lock is out of date with package.blood; commit what blood pkg fetch wrote" >&2
+        exit 1
+      }
+      case "${2:-check}" in
+        check)
+          bun scripts/generate.ts --check
+          blood check
+          blood test
+          ;;
+        build | conformance)
+          bun scripts/generate.ts
+          mkdir -p "$(dirname "$editor_out")"
+          blood build editor.main -o "$editor_out" "${@:3}"
+          ;;
+        *)
+          echo "usage: scripts/dev editor {check|build|conformance}" >&2
+          exit 2
+          ;;
+      esac
+    )
+    if [ "${2:-check}" = conformance ]; then
+      FORGE_EDITOR_BIN="$editor_out" cargo test -p editor-conformance --features binary
+    fi
+    ;;
   *)
     echo "unknown command: $cmd" >&2
-    echo "usage: scripts/dev {daemon|check|dump|blood}" >&2
+    echo "usage: scripts/dev {daemon|check|dump|blood|editor}" >&2
     exit 2
     ;;
 esac

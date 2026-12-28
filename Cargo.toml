@@ -20,9 +20,8 @@ members = [
     "crates/lsp-client",
     "crates/persistence",
     "crates/test-support",
-    "crates/editor-core",
     "crates/editor-control",
-    "crates/editor-cli",
+    "crates/editor-conformance",
     "crates/client",
     "crates/daemon",
     "crates/forge-ctl",
@@ -57,7 +56,6 @@ external-index = { path = "crates/external-index" }
 lsp-client = { path = "crates/lsp-client" }
 persistence = { path = "crates/persistence" }
 test-support = { path = "crates/test-support" }
-editor-core = { path = "crates/editor-core" }
 editor-control = { path = "crates/editor-control" }
 client = { path = "crates/client" }
 
@@ -101,15 +99,8 @@ alacritty_terminal = "0.26"
 portable-pty = "0.9"
 compact_str = { version = "0.10", features = ["serde"] }
 
-# Standalone editor (F1 spike): raw terminal control and cell arithmetic.
-crossterm = "0.29"
-unicode-width = "0.2"
-unicode-segmentation = "1"
-# Regular-expression find. Already in the graph through other crates, so this
-# adds a direct edge and no new node. Default features: `\w` and `\b` are what
-# a find bar's patterns are made of, and both need the Unicode tables.
+# Review rules and ignore globs.
 regex = "1"
-# Review ignore globs. Already in the graph, so no new crate.
 glob = "0.3"
 
 # System

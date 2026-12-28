@@ -1,0 +1,1792 @@
+namespace editor
+
+priv fn at_app(text: str, read_only: bool) -> App {
+    let doc = Document.from_bytes(std.bytes.of_str(text), read_only) catch { _ => Document.from_string("", read_only) }
+    App.new(move doc, "fixture.txt", .None)
+}
+
+priv fn at_key(code: KeyCode) -> KeyPress { KeyPress { code } }
+
+priv fn at_char(c: u32) -> KeyPress { KeyPress { code: .Char(c) } }
+
+priv fn at_ctrl(c: u32) -> KeyPress { KeyPress { code: .Char(c), mods: KEY_CONTROL } }
+
+priv fn at_alt(c: u32) -> KeyPress { KeyPress { code: .Char(c), mods: KEY_ALT } }
+
+priv fn at_shifted(code: KeyCode) -> KeyPress { KeyPress { code, mods: KEY_SHIFT } }
+
+priv fn at_type(mut a: App, text: str) {
+    for c in text.chars() { a.handle_key(KeyPress { code: .Char(c) }) }
+}
+
+priv fn at_mouse(kind: PointerKind, column: u16, row: u16, mods: u8) -> Pointer { Pointer { kind, column, row, mods } }
+
+priv fn at_click_cell(mut a: App, column: u16, row: u16) {
+    a.handle_mouse(at_mouse(.Down(.Left), column, row, 0))
+    a.handle_mouse(at_mouse(.Up(.Left), column, row, 0))
+}
+
+priv fn at_numbered(count: u64, prefix: str) -> str {
+    let lines: Vec<str> = []
+    for n in 0..count { lines.push("$prefix$n") }
+    std.text.join(lines, "\n")
+}
+
+priv fn at_all_rows(a: App) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for r in 0..a.content_height() { rows.push(r) }
+    rows
+}
+
+priv fn at_status_is(a: App, expected: str) -> bool { a.status is .Some(s) && s == expected }
+
+priv fn at_mark(from: u64, to: u64, what: Decoration) -> LineMark { LineMark { from, to, what } }
+
+priv fn at_marked(mut a: App, lines: [(u32, WireMarkKind)]) {
+    let marks: Vec<WireMark> = []
+    for entry in lines { marks.push(WireMark { line: entry.0, kind: entry.1 }) }
+    a.set_marks(marks)
+}
+
+test "typing inserts and marks dirty" {
+    let a = at_app("hello", false)
+    a.handle_key(at_char('X'))
+    a.handle_key(at_char('!'))
+    assert a.document.as_str() == "X!hello"
+    assert a.document.is_dirty()
+    assert a.caret_position() == (1, 2)
+}
+
+test "a keystroke repaints one row not the viewport" {
+    let a = at_app(at_numbered(100, "line "), false)
+    a.resize(40, 12)
+    // The first frame paints everything.
+    assert a.take_frame().rows == at_all_rows(a)
+    a.handle_key(at_char('X'))
+    assert a.take_frame().rows == [0]
+}
+
+test "a line break repaints the rows below it" {
+    let a = at_app(at_numbered(100, "line "), false)
+    a.resize(40, 12)
+    let _ = a.take_frame()
+    a.handle_key(at_key(.Enter))
+    assert a.take_frame().rows == at_all_rows(a)
+}
+
+test "shift arrow selects and typing replaces the selection" {
+    let a = at_app("hello", false)
+    a.handle_key(at_shifted(.Right))
+    a.handle_key(at_shifted(.Right))
+    assert a.selections_in_line(0) == [(0, 2)]
+    a.handle_key(at_char('Z'))
+    assert a.document.as_str() == "Zllo"
+}
+
+test "undo and redo walk the typing run" {
+    let a = at_app("", false)
+    at_type(mut a, "abc")
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == ""
+    a.handle_key(at_ctrl('y'))
+    assert a.document.as_str() == "abc"
+}
+
+test "retarget preserves draft selection undo and in flight save" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.handle_key(at_char('X'))
+    a.request_save()
+    let .Some(request) = a.take_save_request() else { return }
+    a.handle_key(at_shifted(.Right))
+    let before = a.wire_state()
+    a.retarget("moved.rs")
+    let after = a.wire_state()
+    assert after.path == "moved.rs"
+    assert after.line == before.line
+    assert after.column == before.column
+    assert after.selection_length == before.selection_length
+    assert after.document_version == before.document_version
+    assert a.document.as_str() == request.text
+    assert after.dirty
+    a.save_confirmed(request.request_id, "saved")
+    assert !a.document.is_dirty()
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == "hello"
+    a.handle_key(at_ctrl('y'))
+    assert a.document.as_str() == "Xhello"
+}
+
+test "cut and paste go through the register" {
+    let a = at_app("one\ntwo\n", false)
+    a.handle_key(at_ctrl('x'))
+    assert a.document.as_str() == "two\n"
+    a.handle_key(at_ctrl('v'))
+    assert a.document.as_str() == "one\ntwo\n"
+}
+
+test "control c copies instead of quitting" {
+    let a = at_app("one\n", false)
+    a.handle_key(at_ctrl('c'))
+    assert !a.should_quit()
+    assert a.register == "one\n"
+}
+
+test "closing a dirty buffer asks before discarding" {
+    let a = at_app("hello", false)
+    a.handle_key(at_char('X'))
+    a.handle_key(at_ctrl('q'))
+    assert !a.should_quit()
+    assert a.prompt == .Some(.ConfirmClose)
+    // An unrecognized answer cancels.
+    a.handle_key(at_char('c'))
+    assert !a.should_quit()
+    a.handle_key(at_ctrl('q'))
+    a.handle_key(at_char('d'))
+    assert a.should_quit()
+}
+
+test "a clean buffer closes without a prompt" {
+    let a = at_app("hello", false)
+    a.handle_key(at_ctrl('q'))
+    assert a.should_quit()
+}
+
+test "disk changes reload clean buffers without losing the caret or undo" {
+    let a = at_app("first\ntarget\n", false)
+    a.set_integrated()
+    a.reveal(2, .Some(3))
+    let path = a.path.clone()
+    assert a.disk_changed(path, .Some("longer first\ntarget\n"), .Some("new")) == .Ok(.None)
+    assert a.caret_position() == (2, 2)
+    assert !a.document.is_dirty()
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == "first\ntarget\n"
+    assert a.document.is_dirty()
+}
+
+test "deletion only closes a buffer that is clean on the input thread" {
+    let clean = at_app("original", false)
+    let path = clean.path.clone()
+    assert clean.disk_changed(path, .None, .None).is_ok()
+    assert clean.should_quit()
+    let dirty = at_app("original", false)
+    dirty.set_integrated()
+    dirty.set_autosave(true)
+    dirty.handle_key(at_char('X'))
+    assert dirty.disk_changed(path, .None, .None) == .Ok(.Some("Xoriginal"))
+    assert !dirty.should_quit()
+    assert dirty.document.is_dirty()
+    assert dirty.autosave_deadline().is_none()
+    dirty.handle_key(at_char('Y'))
+    assert dirty.autosave_deadline().is_none()
+    assert dirty.take_save_request().is_none()
+}
+
+test "edits that race a disk update are preserved and autosave is suspended" {
+    let a = at_app("original", false)
+    a.set_integrated()
+    a.set_autosave(true)
+    a.handle_key(at_char('X'))
+    let path = a.path.clone()
+    let version = a.document.version()
+    assert a.disk_changed(path, .Some("other branch"), .Some("new")) == .Ok(.Some("Xoriginal"))
+    assert a.document.version() == version
+    assert a.autosave_deadline().is_none()
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == "original"
+}
+
+test "a stale path or an in flight save refuses disk reconciliation" {
+    let a = at_app("original", false)
+    a.set_integrated()
+    assert a.disk_changed("wrong-path", .None, .None).is_err()
+    a.request_save()
+    let path = a.path.clone()
+    assert a.disk_changed(path, .Some("external"), .Some("new")).is_err()
+    assert a.in_flight_save.is_some()
+    assert a.document.as_str() == "original"
+    assert !a.should_quit()
+}
+
+test "taking the deleted disk side requires the current path" {
+    let a = at_app("draft", false)
+    a.handle_key(at_char('X'))
+    assert a.discard_deleted("old-path").is_err()
+    assert !a.should_quit()
+    let path = a.path.clone()
+    assert a.discard_deleted(path).is_ok()
+    assert a.should_quit()
+}
+
+test "read only reports instead of editing" {
+    let a = at_app("hello", true)
+    a.handle_key(at_char('X'))
+    assert a.document.as_str() == "hello"
+    assert at_status_is(a, "read-only: editing is off")
+}
+
+test "find selects as you type and enter steps on" {
+    let a = at_app("alpha beta alpha", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('f'))
+    at_type(mut a, "alp")
+    // The first match, without pressing Enter.
+    assert a.document.selection().range() == Range.new(0, 3)
+    a.handle_key(at_char('h'))
+    a.handle_key(at_char('a'))
+    // Narrowing re-searches the same place instead of walking forward.
+    assert a.document.selection().range() == Range.new(0, 5)
+    a.handle_key(at_key(.Enter))
+    assert a.document.selection().range() == Range.new(11, 16)
+    assert at_status_is(a, "alpha: 2/2")
+    assert a.prompt.is_none()
+}
+
+test "the status counts which match the caret is on" {
+    let a = at_app("x x x x", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('f'))
+    a.handle_key(at_char('x'))
+    a.handle_key(at_key(.Enter))
+    assert at_status_is(a, "x: 2/4")
+    a.handle_key(at_ctrl('n'))
+    assert at_status_is(a, "x: 3/4")
+}
+
+test "replace takes one match on enter and the rest on control r" {
+    let a = at_app("a a a", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('r'))
+    a.handle_key(at_char('a'))
+    a.handle_key(at_key(.Tab))
+    a.handle_key(at_char('b'))
+    a.handle_key(at_key(.Enter))
+    assert a.document.as_str() == "b a a"
+    // The prompt stays for the next one.
+    assert a.prompt.is_some()
+    a.handle_key(at_ctrl('r'))
+    assert a.document.as_str() == "b b b"
+    assert at_status_is(a, "replaced 2")
+    assert a.prompt.is_none()
+}
+
+test "find marks every visible match" {
+    let a = at_app("cat dog cat\ncat\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('f'))
+    at_type(mut a, "cat")
+    let _ = a.take_frame()
+    assert a.marks_in_line(0) == [at_mark(0, 3, .Match), at_mark(8, 11, .Match)]
+    assert a.marks_in_line(1) == [at_mark(0, 3, .Match)]
+}
+
+test "escape clears the query marks and keeps the pattern" {
+    let a = at_app("cat cat\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('f'))
+    at_type(mut a, "cat")
+    let _ = a.take_frame()
+    // The live query marks every hit, the caret's included.
+    assert a.marks_in_line(0) == [at_mark(0, 3, .Match), at_mark(4, 7, .Match)]
+    a.handle_key(at_key(.Esc))
+    let _ = a.take_frame()
+    // No orphan mark under the caret; the sibling is the selection's.
+    assert a.marks_in_line(0) == [at_mark(4, 7, .Match)]
+    a.handle_key(at_ctrl('n'))
+    assert at_status_is(a, "cat: 2/2")
+}
+
+test "a selection marks its other occurrences" {
+    let a = at_app("total = total + 1\n", false)
+    a.resize(40, 10)
+    for _ in 0..5 { a.handle_key(at_shifted(.Right)) }
+    let _ = a.take_frame()
+    assert a.marks_in_line(0) == [at_mark(8, 13, .Match)]
+}
+
+test "the caret marks the bracket pair it is next to" {
+    let a = at_app("fn f(a: u8) {}\n", false)
+    a.resize(40, 10)
+    for _ in 0..4 { a.handle_key(at_key(.Right)) }
+    let _ = a.take_frame()
+    assert a.marks_in_line(0) == [at_mark(4, 5, .Bracket), at_mark(10, 11, .Bracket)]
+}
+
+priv fn at_app_at(text: str, path: str) -> App { App.new(Document.from_string(text.clone(), false), path, .None) }
+
+test "a copy leaves an osc 52 for the terminal" {
+    let a = at_app("hello", false)
+    a.handle_key(at_shifted(.Right))
+    a.handle_key(at_shifted(.Right))
+    a.handle_key(at_ctrl('c'))
+    assert a.take_clipboard_escape() == .Some("\u{1b}]52;c;aGU=\u{7}")
+    // Take-and-clear.
+    assert a.take_clipboard_escape().is_none()
+}
+
+test "osc 52 encodes every padding case" {
+    assert osc52("a") == .Some("\u{1b}]52;c;YQ==\u{7}")
+    assert osc52("ab") == .Some("\u{1b}]52;c;YWI=\u{7}")
+    assert osc52("abc") == .Some("\u{1b}]52;c;YWJj\u{7}")
+    assert osc52("") == .Some("\u{1b}]52;c;\u{7}")
+    // Bytes past ASCII, and the `+` and `/` base64 puts at indexes 62 and 63.
+    assert osc52("é") == .Some("\u{1b}]52;c;w6k=\u{7}")
+    assert osc52("~~~") == .Some("\u{1b}]52;c;fn5+\u{7}")
+    assert osc52("\u{7f}\u{7f}\u{7f}") == .Some("\u{1b}]52;c;f39/\u{7}")
+}
+
+test "an oversize copy emits nothing" {
+    assert osc52(std.text.repeat("a", MAX_CLIPBOARD_BYTES + 1)).is_none()
+    assert osc52(std.text.repeat("a", MAX_CLIPBOARD_BYTES)).is_some()
+}
+
+test "an oversize copy stays in the editor and says so" {
+    let text = std.text.repeat("a", MAX_CLIPBOARD_BYTES + 1)
+    let a = at_app(text, false)
+    a.handle_key(at_ctrl('c'))
+    assert a.take_clipboard_escape().is_none()
+    assert at_status_is(a, "copied in the editor only: 65 KiB is over the terminal's 64 KiB clipboard limit")
+    assert a.register.len() == text.len()
+}
+
+test "autosave arms on a change and only when it is on" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    // Off by default: a buffer must not start writing itself.
+    a.handle_key(at_char('!'))
+    assert a.autosave_deadline().is_none()
+    a.set_autosave(true)
+    a.handle_event(.Key(at_char('?')), 5_000)
+    assert a.autosave_deadline() == .Some(5_000 + AUTOSAVE_PAUSE_NS)
+    // Turning it off disarms what was already running.
+    a.set_autosave(false)
+    assert a.autosave_deadline().is_none()
+}
+
+test "an autosave that is not due does not fire" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.set_autosave(true)
+    a.handle_event(.Key(at_char('!')), 10)
+    a.autosave_if_due(10 + AUTOSAVE_PAUSE_NS - 1)
+    assert a.take_save_request().is_none()
+    // And it is still armed.
+    assert a.autosave_deadline().is_some()
+    a.autosave_if_due(10 + AUTOSAVE_PAUSE_NS)
+    assert a.take_save_request().is_some()
+}
+
+test "a read only buffer never autosaves" {
+    let a = at_app("hello", true)
+    a.set_integrated()
+    a.set_autosave(true)
+    a.handle_key(at_char('!'))
+    assert a.autosave_deadline().is_none()
+}
+
+test "gutter marks are stored by line and replaced whole" {
+    let a = at_app("a\nb\nc\n", false)
+    at_marked(mut a, [(1, .Added), (3, .Deleted)])
+    assert a.mark_at(1) == .Some(.Added)
+    assert a.mark_at(2) == .None
+    assert a.mark_at(3) == .Some(.Deleted)
+    // Whole, not merged: a stale mark must not survive the next answer.
+    at_marked(mut a, [(2, .Modified)])
+    assert a.mark_at(1) == .None
+    assert a.mark_at(2) == .Some(.Modified)
+}
+
+test "the gutter does not widen when marks arrive" {
+    let a = at_app("a\nb\nc\n", false)
+    let before = a.gutter_width()
+    at_marked(mut a, [(1, .Added)])
+    assert a.gutter_width() == before
+}
+
+test "change navigation steps blocks and wraps" {
+    let a = at_app("1\n2\n3\n4\n5\n6\n", false)
+    at_marked(mut a, [(2, .Added), (3, .Added), (5, .Modified)])
+    a.goto_line(1)
+    a.goto_change(true)
+    // The first block's start.
+    assert a.caret_position().0 == 2
+    a.goto_change(true)
+    // Past the run, not into it.
+    assert a.caret_position().0 == 5
+    a.goto_change(true)
+    assert a.caret_position().0 == 2
+    a.goto_change(false)
+    assert a.caret_position().0 == 5
+}
+
+test "change navigation says so when there is nothing to step to" {
+    let a = at_app("a\nb\n", false)
+    a.goto_change(true)
+    assert a.caret_position().0 == 1
+    assert at_status_is(a, "no changes in this file")
+}
+
+test "go to line takes a one based number" {
+    let a = at_app("one\ntwo\nthree\n", false)
+    a.handle_key(at_ctrl('g'))
+    a.handle_key(at_char('3'))
+    a.handle_key(at_key(.Enter))
+    assert a.caret_position() == (3, 0)
+}
+
+test "paging keeps the cursor inside the viewport" {
+    let a = at_app(at_numbered(100, "line "), false)
+    a.resize(40, 10)
+    a.handle_key(at_key(.PageDown))
+    assert a.caret_position().0 == 10
+    assert a.top() == 1
+    a.handle_key(at_key(.PageDown))
+    assert a.caret_position().0 == 19
+    assert a.top() == 10
+}
+
+test "esc cancels a prompt without touching the document" {
+    let a = at_app("hello", false)
+    a.handle_key(at_ctrl('f'))
+    a.handle_key(at_char('z'))
+    a.handle_key(at_key(.Esc))
+    assert a.prompt.is_none()
+    assert a.document.as_str() == "hello"
+    assert !a.document.is_dirty()
+}
+
+test "a selection that crosses a line break shows on both rows" {
+    let a = at_app("ab\ncd", false)
+    a.handle_key(at_ctrl('a'))
+    assert a.selections_in_line(0) == [(0, 3)]
+    assert a.selections_in_line(1) == [(0, 2)]
+}
+
+test "wire state reports path position and version" {
+    let a = at_app("hello\nworld", false)
+    a.handle_key(at_key(.Down))
+    a.handle_key(at_char('!'))
+    let state = a.wire_state()
+    assert state.path == "fixture.txt"
+    assert state.line == 2
+    // The caret sits after the typed `!`: screen column 1, wire column 2.
+    assert state.column == 2
+    assert a.caret_position() == (2, 1)
+    assert state.dirty
+    assert !state.read_only
+    assert state.document_version == a.document.version().number
+}
+
+test "one state shape for notifications and requests" {
+    let a = at_app("hello\nworld", true)
+    a.reveal(2, .Some(1))
+    let notified = a.wire_state()
+    let requested = a.wire_state()
+    assert notified == requested
+    assert notified.line == 2
+    assert notified.column == 1
+    assert notified.read_only
+}
+
+test "control requests apply on the event thread" {
+    let a = at_app("alpha\nbeta\ngamma\n", false)
+    a.reveal(3, .Some(2))
+    // `reveal` takes the wire's 1-based column and `wire_state` reports it back unchanged.
+    let state = a.wire_state()
+    assert (state.line, state.column) == (3, 2)
+    assert a.caret_position() == (3, 1)
+    a.handle_key(at_char('x'))
+    assert a.document.as_str().lines()[2] == "gxamma"
+}
+
+test "reveal moves the caret to a line and display column" {
+    // `é` is one grapheme over two bytes, so the wire's column is a display column.
+    let a = at_app("alpha\nbeta\né_char\n", false)
+    a.reveal(3, .Some(3))
+    assert a.caret_position() == (3, 2)
+}
+
+test "refusal suspends autosave until an explicit save succeeds" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.set_autosave(true)
+    a.handle_key(at_char('!'))
+    a.save()
+    let .Some(first) = a.take_save_request() else { return }
+    a.save_refused(first.request_id, "conflict")
+    a.handle_key(at_char('?'))
+    a.set_autosave(false)
+    a.set_autosave(true)
+    assert a.autosave_deadline().is_none()
+    a.autosave_if_due(std.u64.MAX)
+    assert a.take_save_request().is_none()
+    a.request_save()
+    let .Some(second) = a.take_save_request() else { return }
+    a.save_confirmed(second.request_id, "new")
+    a.handle_key(at_char('.'))
+    assert a.autosave_deadline().is_some()
+}
+
+test "replace all recolours the buffer and arms autosave" {
+    let a = at_app_at("let aa = \"aa\";\nlet b = 1;\n", "fixture.rs")
+    a.set_integrated()
+    a.set_autosave(true)
+    a.run(.ReplaceAll { query: Query.literal("aa"), replacement: "x\ny" })
+    let replaced = a.document.as_str().to_owned()
+    assert replaced == "let x\ny = \"x\ny\";\nlet b = 1;\n"
+    let fresh = Syntax.parse(replaced, .Rust)
+    for line in 0..5 { assert a.syntax_line(line).to_vec() == fresh.line(line).to_vec() }
+    assert a.autosave_deadline().is_some()
+}
+
+test "a reload never moves the document version backwards" {
+    let a = at_app("hello", false)
+    a.handle_key(at_char('a'))
+    a.handle_key(at_char('b'))
+    let before = a.document.version()
+    assert a.reload("fresh", .None).is_ok()
+    assert a.document.version() > before
+}
+
+test "a refusal that is not for the save in flight keeps autosave on" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.set_autosave(true)
+    a.handle_key(at_char('!'))
+    a.save_refused(999, "could not open src/lib.rs")
+    a.handle_key(at_char('?'))
+    assert a.autosave_deadline().is_some()
+}
+
+test "asynchronous save and close waits and preserves newer edits or refusals" {
+    for outcome in 0..3 {
+        let a = at_app("hello", false)
+        a.set_integrated()
+        a.handle_key(at_char('!'))
+        a.request_close()
+        a.handle_key(at_char('s'))
+        assert !a.should_quit()
+        let .Some(request) = a.take_save_request() else { return }
+        if outcome == 1 { a.handle_key(at_char('?')) }
+        if outcome == 2 { a.save_refused(request.request_id, "conflict") } else { a.save_confirmed(request.request_id, "new") }
+        assert a.should_quit() == (outcome == 0)
+        assert !a.close_after_save
+    }
+}
+
+test "comment keys toggle the current line" {
+    let chords: Vec<KeyPress> = [at_ctrl('/'), at_ctrl('?'), at_ctrl('_'), at_ctrl('7'), at_alt('/')]
+    for chord in chords {
+        let a = at_app_at("let x = 1;", "fixture.ts")
+        a.handle_key(at_key(.End))
+        a.handle_key(chord)
+        assert a.document.as_str() == "// let x = 1;"
+        a.handle_key(chord)
+        assert a.document.as_str() == "let x = 1;"
+    }
+}
+
+test "alt slash toggles only the caret line" {
+    let columns: Vec<u64> = [0, 6, 12]
+    for column in columns {
+        let original = "before\n  let x = 1;\nafter"
+        let a = at_app_at(original, "fixture.ts")
+        let caret = a.document.text().line_start(1) + column
+        a.document.set_selection(Selection.caret(caret))
+        a.handle_key(at_alt('/'))
+        assert a.document.as_str() == "before\n  // let x = 1;\nafter"
+        assert a.document.selection().is_empty()
+        a.handle_key(at_alt('/'))
+        assert a.document.as_str() == original
+        assert a.document.caret() == caret
+    }
+}
+
+test "alt slash toggles selected lines and undo restores the selection" {
+    let original = "before\n  one\r\n\r\n\ttwo\r\nafter"
+    let a = at_app_at(original, "fixture.ts")
+    let start = a.document.text().line_start(1)
+    let end = a.document.text().line_start(4)
+    let selection = Selection.new(end, start)
+    a.document.set_selection(selection.clone())
+    a.handle_key(at_alt('/'))
+    assert a.document.as_str() == "before\n  // one\r\n\r\n\t// two\r\nafter"
+    let commented_selection = a.document.selection()
+    a.handle_key(at_alt('/'))
+    assert a.document.as_str() == original
+    assert a.document.selection() == selection
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == "before\n  // one\r\n\r\n\t// two\r\nafter"
+    assert a.document.selection() == commented_selection
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == original
+    assert a.document.selection() == selection
+    assert !a.document.is_dirty()
+}
+
+test "an integrated save asks the daemon instead of writing" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.handle_key(at_char('!'))
+    assert a.document.is_dirty()
+    a.save()
+    let .Some(request) = a.take_save_request() else { return }
+    assert request.text == "!hello"
+    assert request.document_version == a.document.version().number
+    assert a.status.is_none()
+    // The request is taken once.
+    assert a.take_save_request().is_none()
+    a.save_confirmed(request.request_id, "rev-2")
+    // The confirmed snapshot is saved.
+    assert !a.document.is_dirty()
+    assert a.status.is_none()
+    assert a.document.disk_revision() == .Some("rev-2")
+}
+
+test "a keystroke during an integrated save keeps the buffer dirty" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.save()
+    let .Some(request) = a.take_save_request() else { return }
+    a.handle_key(at_char('!'))
+    a.save_confirmed(request.request_id, "rev-2")
+    assert a.document.is_dirty()
+    assert at_status_is(a, "saved \u{2014} newer keystrokes are still unsaved")
+}
+
+test "a refused integrated save keeps the buffer" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.handle_key(at_char('!'))
+    a.save()
+    let .Some(request) = a.take_save_request() else { return }
+    a.save_refused(request.request_id, "the file changed on disk")
+    assert at_status_is(a, "the file changed on disk")
+    // A refusal is not a save.
+    assert a.document.is_dirty()
+    assert a.document.as_str() == "!hello"
+}
+
+test "a read only integrated buffer sends no save request" {
+    let a = at_app("hello", true)
+    a.set_integrated()
+    a.save()
+    assert a.take_save_request().is_none()
+    assert at_status_is(a, describe_refusal(.ReadOnly))
+}
+
+priv fn at_set(pattern: str) -> WireFindCommand { WireFindCommand.Set { pattern: pattern.clone(), case_sensitive: false, whole_word: false, regex: false } }
+
+priv fn at_find(a: App) -> WireFind { a.wire_state().find ?? WireFind {} }
+
+test "a second integrated save waits for the first" {
+    let a = at_app("hello", false)
+    a.set_integrated()
+    a.save()
+    let .Some(first) = a.take_save_request() else { return }
+    a.save()
+    // No second request.
+    assert a.take_save_request().is_none()
+    assert at_status_is(a, "a save is already in flight")
+    a.save_confirmed(first.request_id, "rev-2")
+    a.save()
+    // The next save goes out once the first is answered.
+    assert a.take_save_request().is_some()
+}
+
+test "a preview edit applies and reports its version" {
+    let a = at_app("hello", false)
+    let before = a.wire_state().document_version
+    let edits: Vec<WireEdit> = [WireEdit { from: 0, to: 5, insert: "HELLO" }]
+    assert a.apply_preview_edit(edits, before) == .Ok(before + 1)
+    assert a.document.as_str() == "HELLO"
+    // Undo walks the preview out like any other transaction.
+    a.handle_key(at_ctrl('z'))
+    assert a.document.as_str() == "hello"
+}
+
+test "a preview edit refuses a stale version" {
+    let a = at_app("hello", false)
+    let version = a.wire_state().document_version
+    a.handle_key(at_char('X'))
+    let edits: Vec<WireEdit> = []
+    let result = a.apply_preview_edit(edits, version)
+    assert result is .Err(error) && error.contains("version")
+    assert a.document.as_str() == "Xhello"
+}
+
+test "integrated idle reclaims the status row" {
+    let a = at_app("hello\nworld\n", false)
+    a.set_integrated()
+    a.resize(80, 24)
+    assert !a.needs_status_row()
+    assert a.content_height() == 24
+}
+
+test "a prompt keeps the status row in integrated mode" {
+    let a = at_app("hello\nworld\n", false)
+    a.set_integrated()
+    a.resize(80, 24)
+    a.handle_key(at_ctrl('g'))
+    assert a.prompt is .Some(.GotoLine { .. })
+    assert a.needs_status_row()
+    assert a.content_height() == 23
+}
+
+test "integrated find opens the panel instead of the row" {
+    let a = at_app("alpha beta alpha\n", false)
+    a.set_integrated()
+    a.resize(80, 24)
+    a.handle_key(at_ctrl('f'))
+    assert a.prompt.is_none()
+    assert !a.needs_status_row()
+    assert a.wire_state().find.is_some()
+    let first = at_find(a).focus
+    a.handle_key(at_ctrl('f'))
+    assert at_find(a).focus == first + 1
+}
+
+test "the panel counts matches and steps through them wrapping" {
+    let a = at_app("alpha beta alpha gamma alpha\n", false)
+    a.set_integrated()
+    a.resize(80, 24)
+    a.handle_key(at_ctrl('f'))
+    a.find_command(at_set("alpha"))
+    a.refresh_find()
+    let find = at_find(a)
+    assert (find.total, find.index, find.capped) == (3, 1, false)
+    a.find_command(.Next)
+    assert at_find(a).index == 2
+    a.find_command(.Next)
+    a.find_command(.Next)
+    // Wraps to the first.
+    assert at_find(a).index == 1
+    a.find_command(.Previous)
+    assert at_find(a).index == 3
+    // The panel carries the tally, not the row.
+    assert a.status.is_none()
+}
+
+test "the panel reports flags and a bad regex" {
+    let a = at_app("Alpha alpha\n", false)
+    a.set_integrated()
+    a.find_command(.Set { pattern: "alpha", case_sensitive: true, whole_word: true, regex: false })
+    a.refresh_find()
+    let find = at_find(a)
+    assert find.case_sensitive && find.whole_word && !find.regex
+    assert find.total == 1
+    a.find_command(.Set { pattern: "(", case_sensitive: false, whole_word: false, regex: true })
+    a.refresh_find()
+    let bad = at_find(a)
+    assert bad.error.is_some()
+    assert bad.total == 0
+}
+
+test "the count stops at the cap" {
+    let a = at_app(std.text.repeat("a ", MAX_FIND_COUNT.to_u64() + 10), false)
+    a.set_integrated()
+    a.find_command(at_set("a"))
+    a.refresh_find()
+    let find = at_find(a)
+    assert find.total == MAX_FIND_COUNT
+    assert find.capped
+}
+
+test "an edit recounts and forgets which match was current" {
+    let a = at_app("alpha\n", false)
+    a.set_integrated()
+    a.find_command(at_set("alpha"))
+    a.refresh_find()
+    assert at_find(a).index == 1
+    a.handle_key(at_key(.End))
+    at_type(mut a, " alpha")
+    a.refresh_find()
+    let find = at_find(a)
+    assert (find.total, find.index) == (2, 0)
+}
+
+test "moving the caret off a match drops its position but keeps the count" {
+    let a = at_app("alpha alpha\n", false)
+    a.set_integrated()
+    a.find_command(at_set("alpha"))
+    a.refresh_find()
+    assert at_find(a).index == 1
+    a.handle_key(at_key(.End))
+    let find = at_find(a)
+    assert (find.total, find.index) == (2, 0)
+}
+
+test "closing the panel clears it and keeps the pattern" {
+    let a = at_app("alpha\n", false)
+    a.set_integrated()
+    a.find_command(at_set("alpha"))
+    a.find_command(.Close)
+    assert a.wire_state().find.is_none()
+    a.handle_key(at_ctrl('f'))
+    assert at_find(a).pattern == "alpha"
+}
+
+test "an oversized pattern is ignored whole" {
+    let a = at_app("alpha\n", false)
+    a.set_integrated()
+    a.find_command(at_set(std.text.repeat("x", MAX_FIND_PATTERN_BYTES + 1)))
+    assert a.wire_state().find.is_none()
+}
+
+test "the wire limits match the core search limits" {
+    assert MAX_FIND_PATTERN_BYTES == MAX_PATTERN_BYTES
+    assert MAX_FIND_COUNT.to_u64() == MAX_SEARCH_RESULTS
+}
+
+test "a message keeps the status row in integrated mode" {
+    let a = at_app("hello\nworld\n", true)
+    a.set_integrated()
+    a.resize(80, 24)
+    // A read-only buffer refuses the edit and reports why.
+    a.handle_key(at_char('X'))
+    assert a.status.is_some()
+    assert a.needs_status_row()
+    assert a.content_height() == 23
+}
+
+test "standalone always keeps the status row" {
+    let a = at_app("hello\nworld\n", false)
+    a.resize(80, 24)
+    assert a.needs_status_row()
+    assert a.content_height() == 23
+}
+
+test "a click lands the caret past the gutter" {
+    let a = at_app("hello\nworld\n", false)
+    a.resize(80, 24)
+    let gutter = a.gutter_width()
+    // One number column, a mark cell, a fold cell and a space.
+    assert gutter == 4
+    a.handle_mouse(at_mouse(.Down(.Left), (gutter + 2).to_u16(), 1, 0))
+    // Row 1 is "world"; two cells past the gutter is byte 2 of it, offset 8 in the buffer.
+    assert a.caret_position() == (2, 2)
+    assert a.document.caret() == 8
+}
+
+test "a click on the status row moves nothing" {
+    let a = at_app("hello\nworld\n", false)
+    a.resize(20, 5)
+    let before = a.document.caret()
+    // content_height is 4, so row 4 is the status row.
+    a.handle_mouse(at_mouse(.Down(.Left), 5, 4, 0))
+    assert a.document.caret() == before
+}
+
+test "wrapping spreads a long line across rows" {
+    // The first line is 25 cells wide; at content_width 10 that is three rows.
+    let a = at_app("0123456789abcdefghijklmno\nsecond\n", false)
+    a.set_integrated()
+    a.resize(14, 10)
+    assert a.wrap
+    assert a.content_width() == 10
+    assert a.line_rows(0) == 3
+    assert a.line_rows(1) == 1
+    assert a.row_line_sub(0) == .Some((0, 0))
+    assert a.row_line_sub(1) == .Some((0, 1))
+    assert a.row_line_sub(2) == .Some((0, 2))
+    assert a.row_line_sub(3) == .Some((1, 0))
+}
+
+test "the caret follows a wrapped line onto its continuation row" {
+    let a = at_app("0123456789abcdefghijklmno\nsecond\n", false)
+    a.set_integrated()
+    a.resize(14, 10)
+    a.handle_key(at_key(.End))
+    assert a.caret_position() == (1, 25)
+    // Column 25 is the sixth cell of the third segment, four cells of gutter in.
+    assert a.caret_screen() == .Some((2, 9))
+}
+
+test "a click on a continuation row lands past the wrap" {
+    let a = at_app("0123456789abcdefghijklmno\nsecond\n", false)
+    a.set_integrated()
+    a.resize(14, 10)
+    let gutter = a.gutter_width().to_u16()
+    // Third row (segment 2), three cells in: 2 * 10 + 3.
+    a.handle_mouse(at_mouse(.Down(.Left), gutter + 3, 2, 0))
+    assert a.document.caret() == 23
+}
+
+test "wrapping scrolls to keep the caret visible" {
+    // 25 cells, three rows each.
+    let a = at_app(std.text.repeat("0123456789abcdefghijklmno\n", 4), false)
+    a.set_integrated()
+    a.resize(14, 5)
+    assert a.content_height() == 5
+    a.goto_line(4)
+    // The anchor advanced the five rows it took, and no more.
+    assert (a.top, a.top_sub) == (1, 2)
+    assert a.caret_screen() is .Some(at) && at.0 < 5
+}
+
+test "a line taller than the viewport scrolls within itself" {
+    let a = at_app(std.text.repeat("x", 95), false)
+    a.set_integrated()
+    a.resize(14, 4)
+    // 95 cells over a 10-cell column is ten rows; the viewport holds four.
+    assert a.line_rows(0) == 10
+    a.handle_key(KeyPress { code: .End, mods: KEY_CONTROL })
+    // The anchor walked into the line instead of past it.
+    assert (a.top, a.top_sub) == (0, 6)
+    assert a.caret_screen().is_some()
+}
+
+test "a far jump with wrap lands where row steps would" {
+    let text = ""
+    for n in 0..300 {
+        text.push(std.text.repeat("x", n % 37))
+        text.push("\n")
+    }
+    let heights: Vec<u16> = [1, 2, 5, 13]
+    let targets: Vec<u64> = [40, 41, 120, 299]
+    for height in heights {
+        let a = at_app(text, false)
+        a.set_integrated()
+        a.resize(14, height)
+        for target in targets {
+            for end in [false, true] {
+                let before = (a.top, a.top_sub)
+                a.goto_line(target)
+                if end { a.handle_key(at_key(.End)) }
+                let jumped = (a.top, a.top_sub)
+                a.top = before.0
+                a.top_sub = before.1
+                let position = a.document.caret_line_col()
+                let column = display_column(a.document.text().line(position.line), position.column)
+                let sub = column / std.num.max(a.content_width(), 1)
+                // The upward half of `ensure_visible`, which the walk does not replace.
+                if position.line < a.top {
+                    a.top = position.line
+                    a.top_sub = 0
+                }
+                if position.line == a.top && sub < a.top_sub { a.top_sub = sub }
+                while a.line_sub_to_row(position.line, sub).is_none() {
+                    let at = (a.top, a.top_sub)
+                    a.advance_anchor()
+                    if (a.top, a.top_sub) == at { break }
+                }
+                assert (a.top, a.top_sub) == jumped
+                a.top = jumped.0
+                a.top_sub = jumped.1
+            }
+        }
+    }
+}
+
+test "standalone does not wrap" {
+    let a = at_app("0123456789abcdefghijklmno\nsecond\n", false)
+    a.resize(14, 10)
+    assert !a.wrap
+    assert a.line_rows(0) == 1
+    assert a.row_line_sub(1) == .Some((1, 0))
+}
+
+test "a shift click extends the selection" {
+    let a = at_app("hello world\n", false)
+    a.resize(80, 24)
+    let gutter = a.gutter_width().to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), gutter, 0, 0))
+    assert a.document.caret() == 0
+    a.handle_mouse(at_mouse(.Down(.Left), gutter + 5, 0, KEY_SHIFT))
+    assert a.document.selection().range() == Range.new(0, 5)
+}
+
+test "a drag extends the selection" {
+    let a = at_app("hello world\n", false)
+    a.resize(80, 24)
+    let gutter = a.gutter_width().to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), gutter, 0, 0))
+    a.handle_mouse(at_mouse(.Drag(.Left), gutter + 5, 0, 0))
+    assert a.document.selection().range() == Range.new(0, 5)
+}
+
+priv fn at_find_at(haystack: str, needle: str) -> u64 { haystack.find(needle) catch { _ => 0 } }
+
+test "a double click selects the whole identifier" {
+    let line = "export enum PayinEvents {"
+    let a = at_app("$line\n  PROCESSING = 'payin.processing',\n", false)
+    a.resize(80, 24)
+    let gutter = a.gutter_width()
+    let start = at_find_at(line, "PayinEvents")
+    let into = (gutter + start + 5).to_u16()
+    at_click_cell(mut a, into, 0)
+    at_click_cell(mut a, into, 0)
+    assert a.document.selection().range() == Range.new(start, start + 11)
+    let processing = at_find_at(a.document.as_str(), "payin.processing")
+    let col = (gutter + 2 + "PROCESSING = '".len()).to_u16()
+    at_click_cell(mut a, col, 1)
+    at_click_cell(mut a, col, 1)
+    // A dot stays a boundary.
+    assert a.document.selection().range() == Range.new(processing, processing + 5)
+}
+
+test "a third click selects the line" {
+    let line = "export enum PayinEvents {"
+    let a = at_app("$line\n", false)
+    a.resize(80, 24)
+    let col = (a.gutter_width() + at_find_at(line, "P")).to_u16()
+    at_click_cell(mut a, col, 0)
+    at_click_cell(mut a, col, 0)
+    at_click_cell(mut a, col, 0)
+    // The terminator comes with the line, so cutting the selection removes the row.
+    assert a.document.selection().range() == Range.new(0, line.len() + 1)
+}
+
+test "a second click on another cell is a caret" {
+    let line = "export enum PayinEvents {"
+    let a = at_app("$line\n", false)
+    a.resize(80, 24)
+    let payin = (a.gutter_width() + at_find_at(line, "PayinEvents")).to_u16()
+    at_click_cell(mut a, payin, 0)
+    at_click_cell(mut a, payin + 5, 0)
+    assert a.document.selection().is_empty()
+}
+
+test "a double click drag grows by identifier" {
+    let first = "export enum PayinEvents {"
+    let text = "$first\n  PROCESSING = 1,\n"
+    let a = at_app(text, false)
+    a.resize(80, 24)
+    let gutter = a.gutter_width().to_u16()
+    let col = gutter + at_find_at(first, "PayinEvents").to_u16()
+    at_click_cell(mut a, col, 0)
+    a.handle_mouse(at_mouse(.Down(.Left), col, 0, 0))
+    a.handle_mouse(at_mouse(.Drag(.Left), gutter + 2, 1, 0))
+    let processing = at_find_at(text, "PROCESSING")
+    assert a.document.selection().range() == Range.new(at_find_at(first, "PayinEvents"), processing + 10)
+}
+
+test "a command or control click asks for the declaration" {
+    let line = "export enum PayinEvents {"
+    let chords: Vec<u8> = [KEY_SUPER, KEY_CONTROL]
+    for mods in chords {
+        let a = at_app("$line\n", false)
+        a.set_integrated()
+        a.resize(80, 24)
+        let gutter = a.gutter_width()
+        let start = at_find_at(line, "PayinEvents")
+        a.handle_mouse(at_mouse(.Down(.Left), (gutter + start + 5).to_u16(), 0, mods))
+        let lookup = a.take_definition_request()
+        assert lookup is .Some(l) && l.symbol == "PayinEvents"
+        assert a.document.selection().range() == Range.new(start, start + 11)
+        a.handle_mouse(at_mouse(.Drag(.Left), gutter.to_u16(), 0, mods))
+        assert a.document.selection().range() == Range.new(start, start + 11)
+    }
+}
+
+test "a command click on a gap has nothing to look up" {
+    let line = "export enum PayinEvents {"
+    let a = at_app("$line\n", false)
+    a.set_integrated()
+    a.resize(80, 24)
+    // The caret sits on `{`, and the character before it is a space.
+    let col = (a.gutter_width() + at_find_at(line, "{")).to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), col, 0, KEY_SUPER))
+    assert a.take_definition_request().is_none()
+    assert at_status_is(a, "no symbol under the caret")
+    assert a.document.selection().is_empty()
+}
+
+test "a click run resets past the window and after the third" {
+    let at: u64 = 1_000
+    let first = ClickRun { column: 4, row: 1, at_ns: at, count: 1 }
+    assert next_click_count(.Some(first), 4, 1, at) == 2
+    assert next_click_count(.Some(first), 4, 1, at + MULTI_CLICK_NS) == 2
+    assert next_click_count(.Some(first), 4, 1, at + MULTI_CLICK_NS + 1_000_000) == 1
+    assert next_click_count(.Some(first), 5, 1, at) == 1
+    let third = ClickRun { count: 3, ..first }
+    assert next_click_count(.Some(third), 4, 1, at) == 1
+}
+
+test "a shifted command click extends the selection" {
+    let a = at_app("hello world\n", false)
+    a.set_integrated()
+    a.resize(80, 24)
+    let gutter = a.gutter_width().to_u16()
+    at_click_cell(mut a, gutter, 0)
+    a.handle_mouse(at_mouse(.Down(.Left), gutter + 5, 0, KEY_SUPER | KEY_SHIFT))
+    assert a.take_definition_request().is_none()
+    assert a.document.selection().range() == Range.new(0, 5)
+}
+
+test "the wheel scrolls and leaves a visible caret alone" {
+    let a = at_app(at_numbered(100, "line "), false)
+    a.resize(40, 10)
+    a.goto_line(5)
+    let caret = a.document.caret()
+    a.handle_mouse(at_mouse(.ScrollDown, 0, 0, 0))
+    assert a.top() == 1
+    assert a.document.caret() == caret
+}
+
+test "scrolling repaints without clearing the screen" {
+    let a = at_app(at_numbered(100, "line "), false)
+    a.resize(40, 10)
+    // The first frame owns the alt screen.
+    assert a.take_frame().clear
+    a.handle_mouse(at_mouse(.ScrollDown, 0, 0, 0))
+    let frame = a.take_frame()
+    // The viewport moved, so nothing is reusable; a move is not a resize.
+    assert frame.rows.len() == a.content_height()
+    assert !frame.clear
+    a.resize(40, 20)
+    let taller = a.take_frame()
+    // A taller viewport paints the rows it gained; it does not blank.
+    assert !taller.clear
+    assert taller.rows.len() == a.content_height()
+    a.resize(50, 20)
+    // Only a width change can leave half a grapheme behind.
+    assert a.take_frame().clear
+}
+
+test "a keystroke in a wrapped buffer repaints one line" {
+    let a = at_app(std.text.repeat("0123456789abcdefghijklmno\n", 6), false)
+    a.set_integrated()
+    a.resize(14, 9)
+    let _ = a.take_frame()
+    a.goto_line(2)
+    let _ = a.take_frame()
+    a.handle_key(at_char('X'))
+    // Only the edited line's own rows.
+    assert a.take_frame().rows == [3, 4, 5]
+}
+
+test "a wrapped line that grows repaints from itself down" {
+    let a = at_app(std.text.repeat("0123456789abcdefghijk\n", 6), false)
+    a.set_integrated()
+    a.resize(14, 9)
+    let _ = a.take_frame()
+    a.goto_line(2)
+    let _ = a.take_frame()
+    // Ten more cells take line 2 to four rows, and every row below it is somebody else's text now.
+    for _ in 0..10 { a.handle_key(at_char('X')) }
+    assert a.take_frame().rows == [3, 4, 5, 6, 7, 8]
+}
+
+test "the wheel pulls a caret that would leave the viewport" {
+    let a = at_app(at_numbered(100, "line "), false)
+    a.resize(40, 10)
+    a.handle_mouse(at_mouse(.ScrollDown, 0, 0, 0))
+    assert a.top() == 1
+    // Pulled to the first visible line.
+    assert a.caret_position().0 == 2
+}
+
+test "scrolling up stops at the top" {
+    let a = at_app("a\nb\nc\n", false)
+    a.resize(40, 10)
+    a.handle_mouse(at_mouse(.ScrollUp, 0, 0, 0))
+    assert a.top() == 0
+}
+
+test "a regular expression find marks and counts" {
+    let a = at_app("fn one() {}\nfn two() {}\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('e'))
+    a.handle_key(at_ctrl('f'))
+    at_type(mut a, "fn .")
+    let _ = a.take_frame()
+    assert a.marks_in_line(0) == [at_mark(0, 4, .Match)]
+    assert a.marks_in_line(1) == [at_mark(0, 4, .Match)]
+    a.handle_key(at_key(.Enter))
+    assert at_status_is(a, "fn .: 2/2")
+}
+
+test "an unfinished pattern reports instead of searching" {
+    let a = at_app("abc\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('e'))
+    a.handle_key(at_ctrl('f'))
+    a.handle_key(at_char('('))
+    // The `regex` package words it "a group needs `)`".
+    assert a.status is .Some(text) && text.contains("group")
+    let _ = a.take_frame()
+    assert a.marks_in_line(0).is_empty()
+}
+
+test "the prompt names the flags that are on" {
+    let a = at_app("abc\n", false)
+    assert a.query_flags() == "  [case]"
+    a.handle_key(at_ctrl('t'))
+    assert a.query_flags() == ""
+    a.handle_key(at_ctrl('w'))
+    a.handle_key(at_ctrl('e'))
+    assert a.query_flags() == "  [word regex]"
+}
+
+test "alt click adds a caret" {
+    let a = at_app("one\ntwo\n", false)
+    a.resize(40, 10)
+    let gutter = a.gutter_width().to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), gutter, 1, KEY_ALT))
+    assert a.document.selection().count() == 2
+    a.handle_key(at_char('-'))
+    assert a.document.as_str() == "-one\n-two\n"
+}
+
+test "alt drag makes a column of carets" {
+    let a = at_app("aaaa\nbb\ncccc\n", false)
+    a.resize(40, 10)
+    let gutter = a.gutter_width().to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), gutter + 1, 0, KEY_ALT))
+    a.handle_mouse(at_mouse(.Drag(.Left), gutter + 1, 2, KEY_ALT))
+    assert a.document.selection().count() == 3
+    a.handle_key(at_char('.'))
+    assert a.document.as_str() == "a.aaa\nb.b\nc.ccc\n"
+}
+
+test "an alt drag that comes back up shrinks the column" {
+    let a = at_app("a\nb\nc\nd\n", false)
+    a.resize(40, 10)
+    let gutter = a.gutter_width().to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), gutter, 0, KEY_ALT))
+    a.handle_mouse(at_mouse(.Drag(.Left), gutter, 3, KEY_ALT))
+    assert a.document.selection().count() == 4
+    a.handle_mouse(at_mouse(.Drag(.Left), gutter, 1, KEY_ALT))
+    assert a.document.selection().count() == 2
+}
+
+test "escape collapses the carets before it does anything else" {
+    let a = at_app("a\nb\n", false)
+    a.resize(40, 10)
+    a.handle_key(KeyPress { code: .Down, mods: KEY_ALT })
+    assert a.document.selection().count() == 2
+    a.handle_key(at_key(.Esc))
+    assert a.document.selection().count() == 1
+}
+
+priv fn at_place(path: str, line: u32, text: str) -> WirePlace { WirePlace { path: path.clone(), line, text: text.clone() } }
+
+priv fn at_hundred() -> str {
+    let text = ""
+    for n in 0..100 { text.push("line $n\n") }
+    text
+}
+
+test "the extra carets are reported for painting" {
+    let a = at_app("one\ntwo\n", false)
+    a.resize(40, 10)
+    a.handle_key(KeyPress { code: .Down, mods: KEY_ALT })
+    // The caret just added is the primary and owns the hardware cursor, so the one left behind is
+    // the cell the renderer has to draw.
+    assert a.carets_in_line(0) == [0]
+    assert a.carets_in_line(1).is_empty()
+}
+
+test "control d selects the next occurrence and marks both" {
+    let a = at_app("sum = sum\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_ctrl('d'))
+    a.handle_key(at_ctrl('d'))
+    assert a.document.selection().count() == 2
+    assert a.selections_in_line(0) == [(0, 3), (6, 9)]
+}
+
+test "folding a block takes its rows out of the viewport" {
+    let a = at_app("fn f() {\n    one();\n    two();\n}\nfn g() {}\n", false)
+    a.resize(40, 10)
+    // Line 1 is foldable.
+    assert a.fold_state(0) == .Some(false)
+    a.handle_key(at_alt('f'))
+    assert a.fold_state(0) == .Some(true)
+    assert a.row_line_sub(0) == .Some((0, 0))
+    // The body is gone, so the closing brace is the next row.
+    assert a.row_line_sub(1) == .Some((3, 0))
+    assert a.folded_line_count(0) == 2
+    a.handle_key(at_alt('f'))
+    assert a.row_line_sub(1) == .Some((1, 0))
+}
+
+test "folding pulls a caret out of what it hid" {
+    let a = at_app("fn f() {\n    one();\n}\n", false)
+    a.resize(40, 10)
+    a.goto_line(2)
+    a.handle_key(at_alt('f'))
+    assert a.caret_position().0 == 1
+    assert a.caret_screen().is_some()
+}
+
+test "a click on the fold marker toggles it" {
+    let a = at_app("fn f() {\n    one();\n}\n", false)
+    a.resize(40, 10)
+    let column = (a.number_width() + 1).to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), column, 0, 0))
+    assert a.fold_state(0) == .Some(true)
+    // The click folded, it did not move.
+    assert a.caret_position().0 == 1
+}
+
+test "a fold toggled by line counts what it hides" {
+    let a = at_app("fn f() {\n    one();\n    two();\n}\nfn g() {\n    three();\n}\n", false)
+    a.resize(40, 10)
+    a.toggle_fold_at(1)
+    // Line 2 heads no block.
+    assert a.hidden_line_count() == 0
+    a.toggle_fold_at(0)
+    a.toggle_fold_at(4)
+    assert a.hidden_line_count() == 3
+    assert a.hidden_before(0) == 0
+    // A fold the line sits inside counts up to it.
+    assert a.hidden_before(2) == 1
+    assert a.hidden_before(4) == 2
+    assert a.hidden_before(7) == 3
+    a.toggle_fold_at(0)
+    assert a.fold_state(0) == .Some(false)
+    assert a.hidden_line_count() == 1
+}
+
+test "a fold whose block disappeared is dropped" {
+    let a = at_app("fn f() {\n    one();\n}\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_alt('f'))
+    assert a.fold_state(0) == .Some(true)
+    a.handle_key(at_ctrl('a'))
+    a.handle_key(at_char('x'))
+    assert a.fold_state(0) == .None
+    assert !a.is_hidden(0)
+}
+
+test "a fold moves down with its block when a line is added above" {
+    let a = at_app("top\nfn f() {\n    one();\n}\n", false)
+    a.resize(40, 10)
+    a.goto_line(2)
+    a.handle_key(at_alt('f'))
+    assert a.fold_state(1) == .Some(true)
+    a.goto_line(1)
+    a.handle_key(at_key(.End))
+    a.handle_key(at_key(.Enter))
+    // The fold followed its block.
+    assert a.fold_state(2) == .Some(true)
+    assert a.is_hidden(3)
+    assert a.fold_state(1) == .None
+}
+
+test "unfold all opens everything" {
+    let a = at_app("a:\n  b:\n    c: 1\n", false)
+    a.resize(40, 10)
+    a.handle_key(at_alt('f'))
+    a.goto_line(1)
+    assert a.is_hidden(1)
+    a.handle_key(KeyPress { code: .Char('f'), mods: KEY_ALT | KEY_SHIFT })
+    assert !a.is_hidden(1)
+}
+
+test "the ruler shows changes matches and the caret" {
+    let a = at_app(at_hundred(), false)
+    a.resize(60, 11)
+    assert a.ruler_visible()
+    at_marked(mut a, [(90, .Modified)])
+    a.handle_key(at_ctrl('f'))
+    at_type(mut a, "line 5")
+    let _ = a.take_frame()
+    let height = a.content_height()
+    // The caret wins its row.
+    assert a.ruler_at(0) == .Some(.Caret)
+    assert a.ruler_at(89 * height / 100) == .Some(.Change)
+    let matched = false
+    for row in 0..height {
+        if a.ruler_at(row) == .Some(.Match) { matched = true }
+    }
+    assert matched
+}
+
+test "a click on the ruler jumps to that line" {
+    let a = at_app(at_hundred(), false)
+    a.resize(60, 11)
+    let column = a.ruler_column().to_u16()
+    a.handle_mouse(at_mouse(.Down(.Left), column, 5, 0))
+    assert a.caret_position().0 == a.ruler_line(5)
+    assert a.caret_position().0 == 51
+}
+
+test "a narrow grid has no ruler" {
+    let a = at_app("a\nb\n", false)
+    a.resize(30, 10)
+    assert !a.ruler_visible()
+    let wide = a.content_width()
+    a.resize(60, 10)
+    assert a.ruler_visible()
+    // The ruler costs exactly one cell.
+    assert a.content_width() == wide + 30 - 1
+}
+
+test "wrap can be turned off in integrated mode" {
+    let a = at_app(std.text.repeat("x", 60), false)
+    a.set_integrated()
+    a.resize(20, 10)
+    assert a.wrap
+    assert a.line_rows(0) > 1
+    a.handle_key(at_alt('w'))
+    assert !a.wrap
+    // One row, scrolling sideways instead.
+    assert a.line_rows(0) == 1
+    assert at_status_is(a, "wrap: off")
+}
+
+test "showing whitespace is off until it is asked for" {
+    let a = at_app("a\tb\n", false)
+    a.resize(40, 10)
+    assert !a.special_chars
+    a.handle_key(at_alt('i'))
+    assert a.special_chars
+    assert at_status_is(a, "show whitespace: on")
+}
+
+test "completion offers buffer words and accepts one" {
+    let a = at_app("let total = 0;\nlet to", false)
+    a.resize(40, 10)
+    a.handle_key(KeyPress { code: .End, mods: KEY_CONTROL })
+    a.handle_key(at_ctrl(' '))
+    assert a.completion is .Some(open) && open.candidates.words == ["total"] && open.selected == 0
+    a.handle_key(at_key(.Enter))
+    assert a.document.as_str() == "let total = 0;\nlet total"
+    assert a.completion.is_none()
+    a.handle_key(at_ctrl('z'))
+    // The completion is one step.
+    assert a.document.as_str() == "let total = 0;\nlet to"
+}
+
+test "the completion list steps and wraps" {
+    let a = at_app("alpha alphabet\nal", false)
+    a.resize(40, 10)
+    a.handle_key(KeyPress { code: .End, mods: KEY_CONTROL })
+    a.handle_key(at_ctrl(' '))
+    assert a.completion is .Some(open) && open.candidates.words.len() == 2
+    a.handle_key(at_key(.Down))
+    assert a.completion is .Some(open) && open.selected == 1
+    a.handle_key(at_key(.Down))
+    // It wraps.
+    assert a.completion is .Some(open) && open.selected == 0
+    a.handle_key(at_key(.Up))
+    assert a.completion is .Some(open) && open.selected == 1
+}
+
+test "typing on closes the list and still lands" {
+    let a = at_app("alpha alphabet\nal", false)
+    a.resize(40, 10)
+    a.handle_key(KeyPress { code: .End, mods: KEY_CONTROL })
+    a.handle_key(at_ctrl(' '))
+    a.handle_key(at_char('p'))
+    assert a.completion.is_none()
+    assert a.document.as_str() == "alpha alphabet\nalp"
+}
+
+test "nothing to complete says so instead of opening an empty list" {
+    let a = at_app("zz", false)
+    a.resize(40, 10)
+    a.handle_key(KeyPress { code: .End, mods: KEY_CONTROL })
+    a.handle_key(at_ctrl(' '))
+    assert a.completion.is_none()
+    assert at_status_is(a, "no completions")
+}
+
+test "go to definition asks the daemon and offers the answers" {
+    let a = at_app("let x = answer();\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    for _ in 0..9 { a.handle_key(at_key(.Right)) }
+    a.handle_key(at_alt('d'))
+    let .Some(lookup) = a.take_definition_request() else { return }
+    assert lookup.symbol == "answer"
+    let places: Vec<WirePlace> = [at_place("lib.rs", 1, "pub fn answer() -> u8 {"), at_place("other.rs", 9, "fn answer() {}")]
+    a.definitions_arrived(lookup.request_id, lookup.symbol, places, false, false, .None)
+    assert a.prompt is .Some(.Definitions { .. })
+    a.handle_key(at_key(.Down))
+    a.handle_key(at_key(.Enter))
+    assert a.take_open_request() is .Some(open) && open.path == "other.rs" && open.line == 9
+}
+
+test "go to definition refuses what it cannot ask" {
+    let blank = at_app("   \n", false)
+    blank.set_integrated()
+    blank.resize(60, 10)
+    blank.handle_key(at_alt('d'))
+    assert at_status_is(blank, "no symbol under the caret")
+    assert blank.take_definition_request().is_none()
+    let standalone = at_app("answer\n", false)
+    standalone.resize(60, 10)
+    standalone.handle_key(at_alt('d'))
+    assert at_status_is(standalone, "go to definition needs the daemon")
+}
+
+test "a symbol with no declaration says so" {
+    let a = at_app("answer\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    let none: Vec<WirePlace> = []
+    a.definitions_arrived(lookup.request_id, lookup.symbol, none, false, false, .None)
+    assert a.prompt.is_none()
+    assert at_status_is(a, "answer: not declared anywhere I can see")
+}
+
+test "definition answers are correlated and cancelled by input" {
+    let a = at_app("release\n", false)
+    a.set_integrated()
+    a.find_definition()
+    let .Some(old) = a.take_definition_request() else { return }
+    a.find_definition()
+    let .Some(current) = a.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [at_place("service.ts", 204, "private async release(payin: Payin) {")]
+    a.definitions_arrived(old.request_id, old.symbol, places, false, false, .None)
+    assert a.prompt.is_none()
+    a.definitions_arrived(current.request_id, old.symbol, places, false, false, .None)
+    assert a.prompt is .Some(.Definitions { .. })
+    a.handle_key(at_key(.Esc))
+    let inputs: Vec<KeyPress> = [at_key(.Esc), at_key(.Right), at_char('x'), at_ctrl('f')]
+    for input in inputs {
+        a.find_definition()
+        let .Some(lookup) = a.take_definition_request() else { return }
+        a.handle_key(input)
+        a.definitions_arrived(lookup.request_id, old.symbol, places, false, false, .None)
+        assert !(a.prompt is .Some(.Definitions { .. }))
+    }
+}
+
+priv fn at_exact(path: str, line: u32, column: u32) -> WirePlace { WirePlace { path: path.clone(), line, text: "", column } }
+
+priv fn at_problem(line: u32, severity: WireSeverity, message: str) -> WireDiagnostic { WireDiagnostic { line, severity, message: message.clone() } }
+
+priv fn at_status_has(a: App, needle: str) -> bool { a.wire_state().status.contains(needle) }
+
+test "definition answers do not replace a changed buffer" {
+    let a = at_app("release\n", false)
+    a.set_integrated()
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    a.run(.InsertText("x"))
+    let places: Vec<WirePlace> = [at_place("service.ts", 204, "release() {}")]
+    a.definitions_arrived(lookup.request_id, lookup.symbol, places, false, false, .None)
+    assert a.prompt.is_none()
+    assert !at_status_is(a, "looking\u{2026}")
+}
+
+test "headless definition candidates are visible and keyboard accessible" {
+    let a = at_app("release\n", false)
+    a.set_headless()
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [at_place("service.py", 2, "def release():"), at_place("service.kt", 3, "fun release() {}")]
+    a.definitions_arrived(lookup.request_id, lookup.symbol, places, true, false, .None)
+    assert at_status_has(a, "Enter opens")
+    assert at_status_has(a, "partial search")
+    assert at_status_has(a, "service.py:2")
+    a.handle_key(at_key(.Tab))
+    assert at_status_has(a, "service.kt:3")
+    a.handle_key(at_key(.BackTab))
+    a.handle_key(at_key(.Enter))
+    assert a.take_open_request() is .Some(open) && open.path == "service.py" && open.line == 2
+}
+
+test "a shift tab selects the previous definition candidate" {
+    // Three candidates on purpose: with two, previous and next land on the same place.
+    let a = at_app("release\n", false)
+    a.set_headless()
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [at_place("service.rs", 1, "fn release() {}"), at_place("service.py", 2, "def release():"), at_place("service.kt", 3, "fun release() {}")]
+    a.definitions_arrived(lookup.request_id, lookup.symbol, places, false, false, .None)
+    a.handle_key(at_key(.Tab))
+    a.handle_key(at_key(.Tab))
+    assert at_status_has(a, "service.kt:3")
+    a.handle_key(at_shifted(.Tab))
+    assert at_status_has(a, "service.py:2")
+}
+
+test "an incomplete definition search stays visible while choosing" {
+    let a = at_app("upsertJobScheduler\n", false)
+    a.set_integrated()
+    a.resize(80, 10)
+    a.find_definition()
+    let .Some(first) = a.take_definition_request() else { return }
+    let none: Vec<WirePlace> = []
+    a.definitions_arrived(first.request_id, first.symbol, none, true, false, .None)
+    assert at_status_is(a, "upsertJobScheduler: no declaration found (search incomplete)")
+    a.find_definition()
+    let .Some(second) = a.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [at_place("node_modules/bullmq/queue.d.ts", 12, "upsertJobScheduler(id: string): Promise<void>;")]
+    a.definitions_arrived(second.request_id, second.symbol, places, true, false, .None)
+    a.handle_key(at_key(.Down))
+    assert a.prompt is .Some(.Definitions { truncated: true, .. })
+    a.handle_key(at_key(.Enter))
+    assert a.take_open_request() is .Some(open) && open.path == "node_modules/bullmq/queue.d.ts" && open.line == 12
+}
+
+test "a lookup carries the name start in utf16 and the text only when dirty" {
+    let a = at_app("é = $$store.x;\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    a.handle_key(at_key(.Right))
+    for _ in 0..5 { a.handle_key(at_key(.Right)) }
+    a.handle_key(at_key(.F(12)))
+    let .Some(lookup) = a.take_definition_request() else { return }
+    assert lookup.symbol == "$$store"
+    assert lookup.position == WirePosition { line: 1, column: 5 }
+    // A clean buffer is read from disk.
+    assert lookup.text.is_none()
+    a.run(.InsertText(" "))
+    a.find_definition()
+    let .Some(dirty) = a.take_definition_request() else { return }
+    assert dirty.text is .Some(text) && text.starts_with("é")
+}
+
+test "an exact answer in this file jumps and alt o comes back" {
+    let a = at_app("fn answer() {}\nlet x = answer();\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    a.goto_line(2)
+    for _ in 0..9 { a.handle_key(at_key(.Right)) }
+    let start = a.document.caret()
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [at_exact("fixture.txt", 1, 4)]
+    a.definitions_arrived(lookup.request_id, lookup.symbol, places, false, true, .None)
+    // An exact single answer is not a list.
+    assert a.prompt.is_none()
+    assert a.document.caret() == 3
+    assert a.take_open_request().is_none()
+    a.handle_key(at_alt('o'))
+    assert a.document.caret() == start
+    a.handle_key(at_alt('o'))
+    assert at_status_is(a, "no earlier place to go back to")
+}
+
+test "an exact answer elsewhere asks the daemon and says where it came from" {
+    let a = at_app("answer();\n", false)
+    a.set_integrated()
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    let places: Vec<WirePlace> = [at_exact("src/lib.rs", 7, 8)]
+    a.definitions_arrived(lookup.request_id, lookup.symbol, places, false, true, .None)
+    let .Some(open) = a.take_open_request() else { return }
+    assert (open.path, open.line, open.column) == ("src/lib.rs", 7, 8)
+    assert open.from is .Some(from) && from.path == "fixture.txt" && from.line == 1 && from.column == 1
+}
+
+test "a reveal from another file can be gone back from" {
+    let a = at_app("a\nb\nc\n", false)
+    a.set_integrated()
+    a.reveal_from(3, .Some(1), true, .Some(WireLocation { path: "src/main.rs", line: 12, column: 5 }))
+    assert a.caret_position().0 == 3
+    a.handle_key(at_alt('o'))
+    let .Some(back) = a.take_open_request() else { return }
+    assert (back.path, back.line, back.column) == ("src/main.rs", 12, 5)
+    // Going back pushes nothing.
+    assert back.from.is_none()
+}
+
+test "an empty answer names the providers reason" {
+    let a = at_app("answer\n", false)
+    a.set_integrated()
+    a.find_definition()
+    let .Some(lookup) = a.take_definition_request() else { return }
+    let none: Vec<WirePlace> = []
+    a.definitions_arrived(lookup.request_id, lookup.symbol, none, false, false, .Some("rust-analyzer is indexing"))
+    assert at_status_is(a, "answer: no declaration found (rust-analyzer is indexing)")
+}
+
+test "identifiers include dollar and stop at the name budget" {
+    assert is_identifier("$$store")
+    assert is_identifier("_x9")
+    assert !is_identifier("9x")
+    assert !is_identifier(std.text.repeat("a", MAX_SYMBOL_BYTES + 1))
+    assert definition_span("a.$$b_c(", 4) == (2, 6)
+    // The end of a word is on it.
+    assert definition_span("x y", 1) == (0, 1)
+    // A caret inside a char backs off.
+    assert definition_span("é", 1) == (0, 2)
+}
+
+test "change details ask the daemon and open a panel" {
+    let a = at_app("let x = 2;\nlet y = 3;\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    at_marked(mut a, [(1, .Modified)])
+    a.handle_key(KeyPress { code: .Enter, mods: KEY_ALT })
+    assert a.take_details_request() is .Some(request) && request.1 == 1
+    let before: Vec<str> = ["let x = 1;"]
+    let after: Vec<str> = ["let x = 2;"]
+    a.details_arrived(1, before, after, false)
+    assert a.prompt is .Some(.ChangeDetails { .. })
+    a.handle_key(at_key(.Esc))
+    assert a.prompt.is_none()
+}
+
+test "change details refuse what they cannot ask" {
+    let integrated = at_app("a\nb\n", false)
+    integrated.set_integrated()
+    integrated.resize(60, 10)
+    integrated.handle_key(KeyPress { code: .Enter, mods: KEY_ALT })
+    assert at_status_is(integrated, "this line did not change")
+    assert integrated.take_details_request().is_none()
+    let standalone = at_app("a\n", false)
+    standalone.resize(60, 10)
+    standalone.handle_key(KeyPress { code: .Enter, mods: KEY_ALT })
+    assert at_status_is(standalone, "change details need the daemon")
+}
+
+test "a change that is gone says so" {
+    let a = at_app("a\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    let none: Vec<str> = []
+    a.details_arrived(0, none, none, false)
+    assert a.prompt.is_none()
+    assert at_status_is(a, "no change here any more")
+}
+
+test "diagnostics mark the gutter and say what they are" {
+    let a = at_app("let x = 1;\nlet y = 2;\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    a.handle_key(at_alt('c'))
+    assert a.take_diagnostics_request() == .Some(1000)
+    let items: Vec<WireDiagnostic> = [at_problem(2, .Error, "cannot find value `y`")]
+    a.diagnostics_arrived(true, items)
+    assert at_status_is(a, "1 problem")
+    assert a.diagnostic_at(2).is_some()
+    assert a.diagnostic_at(1).is_none()
+    // The status message wins while it is showing; once it clears, the caret's own problem is what
+    // the row says.
+    a.goto_line(2)
+    a.handle_key(at_key(.Right))
+    assert a.caret_diagnostic() is .Some(item) && item.message == "cannot find value `y`"
+}
+
+test "a clean run clears the marks" {
+    let a = at_app("a\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    let items: Vec<WireDiagnostic> = [at_problem(1, .Warning, "unused")]
+    a.diagnostics_arrived(true, items)
+    assert a.diagnostic_at(1).is_some()
+    let none: Vec<WireDiagnostic> = []
+    a.diagnostics_arrived(true, none)
+    assert a.diagnostic_at(1).is_none()
+    assert at_status_is(a, "no problems found")
+}
+
+test "no checker says so rather than showing a clean file" {
+    let a = at_app("a\n", false)
+    a.set_integrated()
+    a.resize(60, 10)
+    let none: Vec<WireDiagnostic> = []
+    a.diagnostics_arrived(false, none)
+    assert a.diagnostic_at(1).is_none()
+    assert a.status is .Some(text) && text.contains("diagnostics_command")
+}
+
+test "diagnostics need the daemon" {
+    let a = at_app("a\n", false)
+    a.resize(60, 10)
+    a.handle_key(at_alt('c'))
+    assert at_status_is(a, "diagnostics need the daemon")
+    assert a.take_diagnostics_request().is_none()
+}

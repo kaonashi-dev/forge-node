@@ -117,6 +117,7 @@ bundle_id="${FORGE_BUNDLE_ID:-dev.forgenode.forge}"
 out_dir="${FORGE_OUT_DIR:-$repo_root/dist/macos}"
 app="$out_dir/Forge Node.app"
 blood_app="$repo_root/apps/blood"
+editor_app="$repo_root/apps/editor"
 root_target="${CARGO_TARGET_DIR:-$repo_root/target}"
 
 # Cargo package/binary name vs. the names users see. CFBundleExecutable is a
@@ -232,9 +233,11 @@ if [ "$dry_run" -eq 1 ]; then
   printf '    SDKROOT        %s\n' "$SDKROOT"
   printf '    slices         %s\n' "${slices[*]}"
   for slice in "${slices[@]}"; do
-    printf '    %-14s cargo build --release --locked --target %s -p daemon -p editor-cli -p forge-ctl\n' \
+    printf '    %-14s cargo build --release --locked --target %s -p daemon -p forge-ctl\n' \
       "$slice" "$(rust_target_for "$slice")"
     printf '    %-14s scripts/dev blood build --release --target %s\n' \
+      "$slice" "$(rust_target_for "$slice")"
+    printf '    %-14s scripts/dev editor build --target %s\n' \
       "$slice" "$(rust_target_for "$slice")"
   done
   printf '    gui            %s -> Contents/MacOS/%s (+ launcher %s)\n' \
@@ -259,10 +262,10 @@ for slice in "${slices[@]}"; do
   rust_target="$(rust_target_for "$slice")"
   require_target "$rust_target"
 
-  note "building $daemon_name, $editor_name and $ctl_name (release) for $rust_target"
+  note "building $daemon_name and $ctl_name (release) for $rust_target"
   cargo build --release --locked --target "$rust_target" \
-    -p daemon -p editor-cli -p forge-ctl \
-    --bin "$daemon_name" --bin "$editor_name" --bin "$ctl_name" \
+    -p daemon -p forge-ctl \
+    --bin "$daemon_name" --bin "$ctl_name" \
     || {
       extra=""
       [ "$universal" -eq 1 ] \
@@ -273,6 +276,10 @@ for slice in "${slices[@]}"; do
   note "building $gui_bin (release) for $rust_target"
   BLOOD_OUT="target/$slice/$gui_bin" "$repo_root/scripts/dev" blood build --release --target "$rust_target" \
     || die "blood build failed for $rust_target"
+
+  note "building $editor_name (release) for $rust_target"
+  EDITOR_OUT="$editor_app/target/$slice/$editor_name" "$repo_root/scripts/dev" editor build --target "$rust_target" \
+    || die "blood build of $editor_name failed for $rust_target"
 done
 
 note "assembling $app (version $version, bundle id $bundle_id)"
@@ -322,7 +329,7 @@ for slice in "${slices[@]}"; do
   [ -f "$daemon_src" ] || die "missing $daemon_src — the release build produced no $daemon_name for $slice"
   daemon_sources+=("$daemon_src")
 
-  editor_src="$root_target/$rust_target/release/$editor_name"
+  editor_src="$editor_app/target/$slice/$editor_name"
   [ -f "$editor_src" ] || die "missing $editor_src — the release build produced no $editor_name for $slice"
   editor_sources+=("$editor_src")
 

@@ -1,0 +1,26 @@
+namespace editor
+
+// Byte budgets, checked before an allocation rather than after it. `MAX_DOCUMENT_BYTES` is generated
+// into `version_data.blood` because the daemon's read uses the same budget.
+
+/// Undo/redo text retained for one document. Per document, not per instance: the instance budget
+/// belongs to whoever owns the instance.
+pub const MAX_HISTORY_BYTES: u64 = 4194304
+
+/// Undo entries retained for one document, whatever their size.
+pub const MAX_HISTORY_ENTRIES: u64 = 4096
+
+/// Matches a search reports at once. A UI lists these; it is not the number a replacement may rewrite.
+pub const MAX_SEARCH_RESULTS: u64 = 5000
+
+/// Matches one replace-all may rewrite. Above this the whole replacement is refused, because half a
+/// replace-all is not a replace-all.
+pub const MAX_REPLACE_MATCHES: u64 = 200000
+
+/// Longest find pattern, literal or regular expression, clamped before the pattern reaches the
+/// engine: a compiled program's size is a function of its source.
+pub const MAX_PATTERN_BYTES: u64 = 1024
+
+/// Most carets one buffer may have at once. A cap and not a refusal: `Ctrl-D` through ten thousand
+/// matches is a gesture with a reasonable intent and an unreasonable result.
+pub const MAX_CURSORS: u64 = 64
