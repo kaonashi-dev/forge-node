@@ -1,0 +1,62 @@
+namespace editor
+
+priv fn comment_doc(body: str) -> Document {
+    let d = Document.from_string(body.clone(), false)
+    d.set_input_style(InputStyle { grammar: .CLike })
+    d
+}
+
+test "end of line toggles and undo restores clean state" {
+    let d = comment_doc("  const café = 1;")
+    let end = d.as_str().len()
+    d.set_selection(Selection.caret(end))
+    let _ = d.toggle_line_comment()?
+    assert d.as_str() == "  // const café = 1;"
+    assert d.caret() == end + 3
+    assert d.is_dirty()
+    let _ = d.execute(.Undo)
+    assert !d.is_dirty()
+    let _ = d.execute(.Redo)
+    let _ = d.toggle_line_comment()?
+    assert d.as_str() == "  const café = 1;"
+    assert d.caret() == end
+}
+
+test "reversed selection preserves indent crlf and excludes next line" {
+    let d = comment_doc("  one\r\n\r\n\ttwo\r\nthree")
+    let end = d.text().line_start(3)
+    d.set_selection(Selection.new(end, 0))
+    let _ = d.toggle_line_comment()?
+    assert d.as_str() == "  // one\r\n\r\n\t// two\r\nthree"
+    let _ = d.toggle_line_comment()?
+    assert d.as_str() == "  one\r\n\r\n\ttwo\r\nthree"
+    assert d.selection() == Selection.new(end, 0)
+}
+
+test "overlapping carets comment each line once" {
+    let d = comment_doc("one\ntwo")
+    d.set_selection(Selection.new(0, 5).with_added(Cursor.caret(6)))
+    let _ = d.toggle_line_comment()?
+    assert d.as_str() == "// one\n// two"
+    let _ = d.execute(.Undo)
+    assert d.as_str() == "one\ntwo"
+}
+
+test "hash languages and unsupported and read only buffers" {
+    let python = comment_doc("print(1)")
+    python.set_input_style(InputStyle { grammar: .Python })
+    let _ = python.toggle_line_comment()?
+    assert python.as_str() == "# print(1)"
+    let sql = Document.from_string("SELECT 1", false)
+    sql.set_input_style(InputStyle { grammar: .Sql })
+    let _ = sql.toggle_line_comment()?
+    assert sql.as_str() == "-- SELECT 1"
+    let plain = Document.from_string("text", false)
+    assert plain.toggle_line_comment()?.is_none()
+    let html = Document.from_string("<div></div>", false)
+    html.set_input_style(InputStyle { grammar: .Html })
+    assert html.toggle_line_comment()?.is_none()
+    let read_only = Document.from_string("text", true)
+    let refused = try read_only.toggle_line_comment()
+    assert refused is .Err(.ReadOnly)
+}

@@ -1,0 +1,102 @@
+namespace editor
+
+// User edits and disk reloads are range replacements applied atomically, with selections on both
+// sides so undo restores the gesture.
+
+/// One range replacement. An empty `range` inserts; an empty `insert` deletes.
+@derive(Eq, Show)
+pub struct Edit {
+    pub range: Range
+    pub insert: str
+}
+
+pub fn Edit.insert(at: u64, text: view str) -> Edit { Edit { range: Range.empty(at), insert: text.to_owned() } }
+
+pub fn Edit.delete(range: Range) -> Edit { Edit { range, insert: "" } }
+
+pub fn Edit.replace(range: Range, text: view str) -> Edit { Edit { range, insert: text.to_owned() } }
+
+/// Why an edit happened. History groups by it, and a view can tell a person's keystroke from a
+/// preview round trip without inspecting the text.
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    /// A typed character or a deletion at the caret.
+    Input
+    /// Bracketed paste or a clipboard command: one undo unit however long.
+    Paste
+    /// A single replacement from find-and-replace.
+    Replace
+    /// Replace-all: one undo unit however many matches.
+    ReplaceAll
+    /// Reapplied by undo or redo; never recorded again.
+    History
+    /// A block edited in a preview surface and sent back.
+    Preview
+    /// Content taken from disk after an external change.
+    Reload
+}
+
+/// Whether two consecutive edits of this origin may share an undo entry.
+pub fn Origin.coalesces(o: Origin) -> bool { o == .Input }
+
+@derive(Copy, Eq, Show)
+pub enum EditError {
+    UnsavedChanges
+    ReadOnly
+    Overlapping
+    OutOfBounds { start: u64, end: u64 }
+    TooLarge { size: u64, limit: u64 }
+}
+
+pub fn EditError.message(e: EditError) -> str {
+    match e {
+        .UnsavedChanges => "the buffer has unsaved changes"
+        .ReadOnly => "the buffer is read-only"
+        .Overlapping => "edit ranges overlap"
+        .OutOfBounds { start, end } => "range $start..$end is outside the document or splits a character"
+        .TooLarge { size, limit } => "the result would be $size bytes, over the $limit byte limit"
+    }
+}
+
+/// Edits applied as a unit, with the selection on both sides.
+@derive(Show)
+pub struct Transaction {
+    /// Sorted and disjoint: `Transaction.new` refuses anything else.
+    priv edits: Vec<Edit>
+    pub origin: Origin
+    pub selection_before: Selection
+    pub selection_after: Option<Selection> = .None
+}
+
+/// Build a transaction, sorting the edits and refusing overlaps: overlapping ranges have no single
+/// defined result, so they are rejected rather than resolved by application order.
+pub fn Transaction.new(move edits: Vec<Edit>, origin: Origin, move selection_before: Selection) -> Transaction fails { EditError } {
+    edits.sort_by_key { e => (e.range.start, e.range.end) }
+    for i in 1..std.num.max(edits.len(), 1) {
+        if edits[i - 1].range.end > edits[i].range.start { fail EditError.Overlapping }
+    }
+    Transaction { edits: move edits, origin, selection_before: move selection_before }
+}
+
+pub fn Transaction.with_selection_after(move t: Transaction, move selection: Selection) -> Transaction {
+    t.selection_after = .Some(move selection)
+    t
+}
+
+pub fn Transaction.edits(t: Transaction) -> [Edit] { t.edits.view_of() }
+
+pub fn Transaction.is_empty(t: Transaction) -> bool { t.edits.all { e => e.range.is_empty() && e.insert.is_empty() } }
+
+/// Bytes this transaction adds, minus those it removes.
+pub fn Transaction.size_delta(t: Transaction) -> i64 {
+    let delta: i64 = 0
+    for e in t.edits { delta += e.insert.len().to_i64() - e.range.len().to_i64() }
+    delta
+}
+
+/// Text retained if this transaction is kept in history.
+pub fn Transaction.retained_bytes(t: Transaction) -> u64 {
+    let n: u64 = 0
+    for e in t.edits { n += e.insert.len() + e.range.len() }
+    n
+}

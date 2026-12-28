@@ -1,0 +1,366 @@
+namespace editor
+
+// One open document: text, selection, history, versions and the dirty flag. Every mutation enters
+// through `Document.apply` or a path that validates the same way, so undo, the dirty flag and the
+// version counter cannot be bypassed. The document owns no I/O: adapters supply bytes and confirm
+// saved snapshots.
+
+/// Monotonic token for "which text produced this". Strictly increasing, undo included: a highlight
+/// computed against an older version is stale even when the text matches again.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct DocumentVersion {
+    pub number: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    TooLarge { bytes: u64, limit: u64 }
+    NotUtf8
+}
+
+pub fn LoadError.message(e: LoadError) -> str {
+    match e {
+        .TooLarge { bytes, limit } => "file is larger than $limit bytes ($bytes bytes)"
+        .NotUtf8 => "file is not valid UTF-8"
+    }
+}
+
+/// Text handed to an adapter to write, with the state it was taken at.
+@derive(Eq, Show)
+pub struct Snapshot {
+    priv version: DocumentVersion
+    priv state: u64
+    priv text: str
+}
+
+pub fn Snapshot.version(s: Snapshot) -> DocumentVersion { s.version }
+
+pub fn Snapshot.text(s: Snapshot) -> view str { s.text[..] }
+
+pub fn Snapshot.len(s: Snapshot) -> u64 { s.text.len() }
+
+pub fn Snapshot.is_empty(s: Snapshot) -> bool { s.text.is_empty() }
+
+/// What an applied transaction changed, for a caller that has to invalidate.
+@derive(Copy, Eq, Show)
+pub struct Applied {
+    pub version: DocumentVersion
+    /// Lines the edit touched, before renumbering: rows outside this span keep whatever the view
+    /// already painted.
+    pub first_line: u64
+    pub last_line: u64
+    /// Lines added (positive) or removed (negative) below `first_line`.
+    pub line_delta: i64
+}
+
+pub struct Document {
+    priv text: Text
+    priv selection: Selection
+    priv history: History
+    priv read_only: bool
+    priv version: DocumentVersion = DocumentVersion {}
+    /// Content identity, restored by undo and redo. Separate from `version` so undoing back to the
+    /// saved text clears the dirty flag.
+    priv state: u64 = 0
+    priv next_state: u64 = 1
+    priv saved_state: Option<u64> = .Some(0)
+    /// Revision of the bytes this document was loaded from, for a save that refuses to overwrite
+    /// someone else's write.
+    priv disk_revision: Option<str> = .None
+    /// How typing behaves here. The adapter sets it from the path; the core never looks at one.
+    priv style: InputStyle = InputStyle {}
+}
+
+/// Decode `bytes`, refusing an oversize file before the copy and a lossy decode outright: text that
+/// changes bytes on the way in cannot be saved back without corrupting the file.
+pub fn Document.from_bytes(bytes: [u8], read_only: bool) -> Document fails { LoadError } {
+    if bytes.len() > MAX_DOCUMENT_BYTES { fail LoadError.TooLarge { bytes: bytes.len(), limit: MAX_DOCUMENT_BYTES } }
+    let body = std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail LoadError.NotUtf8 }
+    Document.from_string(move body, read_only)
+}
+
+pub fn Document.from_string(move body: str, read_only: bool) -> Document {
+    Document { text: Text.new(move body), selection: Selection.caret(0), history: History.new(), read_only }
+}
+
+pub fn Document.set_input_style(mut d: Document, style: InputStyle) { d.style = style }
+
+pub fn Document.input_style(d: Document) -> InputStyle { d.style }
+
+pub fn Document.text(d: Document) -> view Text { d.text }
+
+pub fn Document.as_str(d: Document) -> view str { d.text.as_str() }
+
+pub fn Document.selection(d: Document) -> Selection { d.selection.clone() }
+
+/// The primary caret. Every other one is in `Selection.cursors`.
+pub fn Document.caret(d: Document) -> u64 { d.selection.head() }
+
+pub fn Document.caret_line_col(d: Document) -> LineCol { d.text.line_col(d.selection.head()) }
+
+pub fn Document.version(d: Document) -> DocumentVersion { d.version }
+
+/// Number this document after one it replaces, so a consumer that drops anything older than the
+/// version it has shown never sees it go backwards.
+pub fn Document.continue_from(mut d: Document, replaced: DocumentVersion) {
+    let next = if replaced.number == std.u64.MAX { replaced.number } else { replaced.number + 1 }
+    if next > d.version.number { d.version = DocumentVersion { number: next } }
+}
+
+pub fn Document.is_read_only(d: Document) -> bool { d.read_only }
+
+pub fn Document.is_dirty(d: Document) -> bool { !(d.saved_state is .Some(saved) && saved == d.state) }
+
+pub fn Document.disk_revision(d: Document) -> Option<str> { d.disk_revision.clone() }
+
+pub fn Document.history_stats(d: Document) -> HistoryStats { d.history.stats() }
+
+pub fn Document.can_undo(d: Document) -> bool { d.history.can_undo() }
+
+pub fn Document.can_redo(d: Document) -> bool { d.history.can_redo() }
+
+pub fn Document.set_selection(mut d: Document, selection: Selection) {
+    let clamped = selection.mapped { c => Cursor { anchor: d.text.clamp_offset(c.anchor), head: d.text.clamp_offset(c.head), goal_column: c.goal_column } }
+    // A caret that jumped is a new undo unit; without this a word typed here and a word typed there
+    // undo as one. A caret added is one too: the next keystroke is a different edit from the last.
+    if clamped.head() != d.selection.head() || clamped.count() != d.selection.count() { d.history.seal() }
+    d.selection = move clamped
+}
+
+pub fn Document.set_read_only(mut d: Document, read_only: bool) { d.read_only = read_only }
+
+/// The text to write, tagged with the state it was taken at.
+pub fn Document.snapshot(d: Document) -> Snapshot {
+    Snapshot { version: d.version, state: d.state, text: d.text.as_str().to_owned() }
+}
+
+/// Record that `snapshot` reached the disk at `revision`. The snapshot rather than "the current
+/// text", because a keystroke can land while the bytes are being written: the save then confirms an
+/// older state and the buffer stays dirty, which is the truth.
+pub fn Document.confirm_save(mut d: Document, snapshot: Snapshot, revision: str) {
+    d.saved_state = .Some(snapshot.state)
+    d.disk_revision = .Some(revision.clone())
+}
+
+/// Record the revision a load came from without touching the dirty flag.
+pub fn Document.set_disk_revision(mut d: Document, revision: str) { d.disk_revision = .Some(revision.clone()) }
+
+/// Reconcile saved disk text, including read-only buffers, without discarding undo. Only the
+/// changed middle is replaced, so carets in the unchanged prefix and suffix stay on their text.
+pub fn Document.reload_clean(mut d: Document, text: str, revision: str) -> Option<Applied> fails { EditError } {
+    if d.is_dirty() { fail EditError.UnsavedChanges }
+    if text.len() > MAX_DOCUMENT_BYTES { fail EditError.TooLarge { size: text.len(), limit: MAX_DOCUMENT_BYTES } }
+    let old = d.text.as_str()
+    if old == text {
+        d.set_disk_revision(revision)
+        return .None
+    }
+    let shorter = std.num.min(old.len(), text.len())
+    let start: u64 = 0
+    while start < shorter && old.byte(start) == text.byte(start) { start += 1 }
+    while !old.is_char_boundary(start) || !text.is_char_boundary(start) { start -= 1 }
+    let suffix: u64 = 0
+    while suffix < old.len() - start && suffix < text.len() - start && old.byte(old.len() - 1 - suffix) == text.byte(text.len() - 1 - suffix) { suffix += 1 }
+    let old_end = old.len() - suffix
+    let new_end = text.len() - suffix
+    while !old.is_char_boundary(old_end) || !text.is_char_boundary(new_end) {
+        old_end += 1
+        new_end += 1
+    }
+    let after = d.selection.mapped { c => Cursor.new(reload_map(c.anchor, start, old_end, new_end), reload_map(c.head, start, old_end, new_end)) }
+    let middle: view str = text[start..new_end]
+    let t = Transaction.new([Edit.replace(Range.new(start, old_end), middle)], .Reload, d.selection.clone())?
+    let t = t.with_selection_after(move after)
+    d.validate(t)?
+    d.history.seal()
+    // Read-only blocks user edits, not updates to the file being read.
+    let applied = d.apply_validated(move t, true)
+    d.saved_state = .Some(d.state)
+    d.set_disk_revision(revision)
+    .Some(applied)
+}
+
+priv fn reload_map(offset: u64, start: u64, old_end: u64, new_end: u64) -> u64 {
+    if offset < start { offset } else if offset >= old_end { new_end + offset - old_end } else { start + std.num.min(offset - start, new_end - start) }
+}
+
+/// Start a new undo entry, whatever comes next.
+pub fn Document.break_undo_group(mut d: Document) { d.history.seal() }
+
+/// Apply user edits atomically, enforcing read-only and the byte budget.
+pub fn Document.apply(mut d: Document, move t: Transaction) -> Applied fails { EditError } {
+    if d.read_only { fail EditError.ReadOnly }
+    d.validate(t)?
+    d.apply_validated(move t, true)
+}
+
+/// Apply with or without recording history: undo and redo replay their own inverse, and going
+/// through `apply` would record the replay as a new edit.
+priv fn Document.apply_validated(mut d: Document, move t: Transaction, record: bool) -> Applied {
+    let count = t.edits.len()
+    let first_line = d.text.line_of_offset(if count > 0 { t.edits[0].range.start } else { d.selection.head() })
+    let last_line = d.text.line_of_offset(if count > 0 { t.edits[count - 1].range.end } else { d.selection.head() })
+    let inverse: Option<Transaction> = if record { .Some(d.inverse_of(t)) } else { .None }
+    let line_delta: i64 = 0
+    let shift: i64 = 0
+    let resume_at = d.selection.head()
+    for e in t.edits {
+        line_delta += text_newline_count(e.insert).to_i64() - text_newline_count(d.text.slice(e.range)).to_i64()
+        resume_at = byte_offset_shifted(e.range.start, shift) + e.insert.len()
+        shift += e.insert.len().to_i64() - e.range.len().to_i64()
+    }
+    if count == 1 { d.text.replace(t.edits[0].range, t.edits[0].insert) } else if count > 1 { d.text.replace_each(t.edits.view_of()) }
+
+    let state_before = d.state
+    d.state = d.next_state
+    d.next_state += 1
+    d.version = DocumentVersion { number: d.version.number + 1 }
+
+    let wanted = match t.selection_after {
+        .Some(s) => s.clone()
+        .None => Selection.caret(resume_at)
+    }
+    let landed = wanted.mapped { c => Cursor.new(d.text.clamp_offset(c.anchor), d.text.clamp_offset(c.head)) }
+    d.selection = move landed
+    match move inverse {
+        .Some(undo) => d.history.record(move undo, move t, state_before, d.state, resume_at)
+        .None => {}
+    }
+    Applied { version: d.version, first_line, last_line, line_delta }
+}
+
+priv fn Document.validate(d: Document, t: Transaction) fails { EditError } {
+    for e in t.edits {
+        if e.range.end > d.text.len() || !d.text.is_boundary(e.range.start) || !d.text.is_boundary(e.range.end) {
+            fail EditError.OutOfBounds { start: e.range.start, end: e.range.end }
+        }
+    }
+    let size = byte_offset_shifted(d.text.len(), t.size_delta())
+    if size > MAX_DOCUMENT_BYTES { fail EditError.TooLarge { size, limit: MAX_DOCUMENT_BYTES } }
+}
+
+/// The transaction that puts back exactly what `t` displaces.
+priv fn Document.inverse_of(d: Document, t: Transaction) -> Transaction {
+    let edits: Vec<Edit> = Vec.with_capacity(t.edits.len())
+    let shift: i64 = 0
+    for e in t.edits {
+        let start = byte_offset_shifted(e.range.start, shift)
+        edits.push(Edit.replace(Range.new(start, start + e.insert.len()), d.text.slice(e.range)))
+        shift += e.insert.len().to_i64() - e.range.len().to_i64()
+    }
+    // Built from a validated transaction, so it is already disjoint and ordered.
+    let inverse = Transaction { edits: move edits, origin: .History, selection_before: d.selection.clone() }
+    inverse.with_selection_after(t.selection_before.clone())
+}
+
+/// Replace the selection (or insert at the caret) with `text`.
+pub fn Document.insert(mut d: Document, text: str, origin: Origin) -> Applied fails { EditError } { d.insert_around(text, "", origin)? }
+
+/// Insert `before` and `after` around every caret, leaving each between them. One transaction, so an
+/// auto-closed bracket and the character that asked for it undo together.
+pub fn Document.insert_around(mut d: Document, before: str, after: str, origin: Origin) -> Applied fails { EditError } {
+    let inserted = "$before$after"
+    let edits: Vec<Edit> = Vec.with_capacity(d.selection.count())
+    let carets: Vec<Cursor> = Vec.with_capacity(d.selection.count())
+    // Each caret lands at the start of its own range shifted by what the carets above it changed:
+    // the edits apply together, so a caret computed against the old text would be off.
+    let shift: i64 = 0
+    for c in d.selection.cursors() {
+        let range = c.range()
+        edits.push(Edit.replace(range, inserted))
+        carets.push(Cursor.caret(byte_offset_shifted(range.start, shift) + before.len()))
+        shift += inserted.len().to_i64() - range.len().to_i64()
+    }
+    let landed = Selection.many(move carets, d.selection.primary_index())
+    let t = Transaction.new(move edits, origin, d.selection.clone())?
+    d.apply(t.with_selection_after(move landed))?
+}
+
+/// Delete the selection, or the range `into` maps each caret to. `.None` is "there was nothing
+/// there": backspace at offset zero is not an edit, and reporting it as one would put an empty entry
+/// in history. Read-only is still a refusal, checked before the range is even computed.
+pub fn Document.delete(mut d: Document, into: (Text, u64) -> u64, origin: Origin) -> Option<Applied> fails { EditError } {
+    if d.read_only { fail EditError.ReadOnly }
+    let edits: Vec<Edit> = Vec.with_capacity(d.selection.count())
+    let carets: Vec<Cursor> = Vec.with_capacity(d.selection.count())
+    let shift: i64 = 0
+    for c in d.selection.cursors() {
+        let range = if c.is_empty() { Range.new(c.head, into(d.text, c.head)) } else { c.range() }
+        carets.push(Cursor.caret(byte_offset_shifted(range.start, shift)))
+        if !range.is_empty() {
+            shift -= range.len().to_i64()
+            edits.push(Edit.delete(range))
+        }
+    }
+    if edits.is_empty() { return .None }
+    let landed = Selection.many(move carets, d.selection.primary_index())
+    let t = Transaction.new(move edits, origin, d.selection.clone())?
+    .Some(d.apply(t.with_selection_after(move landed))?)
+}
+
+pub fn Document.undo(mut d: Document) -> Option<Applied> {
+    if d.read_only { return .None }
+    let .Some((t, state)) = d.history.pop_undo() else { return .None }
+    let applied = d.apply_validated(move t, false)
+    d.state = state
+    .Some(applied)
+}
+
+pub fn Document.redo(mut d: Document) -> Option<Applied> {
+    if d.read_only { return .None }
+    let .Some((t, state)) = d.history.pop_redo() else { return .None }
+    let applied = d.apply_validated(move t, false)
+    d.state = state
+    .Some(applied)
+}
+
+/// Replace every match of `query` with `replacement`, as one undo unit. All of it or none: a partial
+/// replace-all is the defect the display limit on search results would otherwise cause.
+pub fn Document.replace_all(mut d: Document, query: Query, replacement: str) -> ReplaceOutcome fails { EditError } {
+    if d.read_only { fail EditError.ReadOnly }
+    let ranges = match search_replace_all_ranges(d.text, query) {
+        .Ok(r) => r
+        .Err(outcome) => return outcome
+    }
+    if ranges.is_empty() { return .Replaced { count: 0, applied: .None } }
+    let count = ranges.len()
+    let removed: u64 = 0
+    for r in ranges { removed += r.len() }
+    // Sized before a single replacement is copied: a huge replacement times every match is the
+    // allocation this refuses.
+    let inserted = replacement.len().checked_mul(count) ?? std.u64.MAX
+    let size = (d.text.len() - removed).checked_add(inserted) ?? std.u64.MAX
+    if size > MAX_DOCUMENT_BYTES { fail EditError.TooLarge { size, limit: MAX_DOCUMENT_BYTES } }
+    let edits: Vec<Edit> = Vec.with_capacity(count)
+    for r in ranges { edits.push(Edit.replace(r, replacement)) }
+    let t = Transaction.new(move edits, .ReplaceAll, d.selection.clone())?
+    d.history.seal()
+    let applied = d.apply(move t)?
+    d.history.seal()
+    .Replaced { count, applied: .Some(applied) }
+}
+
+/// Move the caret to the start of a 1-based line, the way a person counts.
+pub fn Document.goto_line(mut d: Document, line_one_based: u64) {
+    let line = std.num.min(if line_one_based > 0 { line_one_based - 1 } else { 0 }, d.text.line_count() - 1)
+    d.set_selection(Selection.caret(d.text.line_start(line)))
+}
+
+/// Replace the whole buffer with content read from disk again. Recorded like any other transaction,
+/// so a reload that lands on a dirty buffer by mistake is still undoable.
+pub fn Document.reload(mut d: Document, body: str, revision: str) -> Applied fails { EditError } {
+    let was_read_only = d.read_only
+    d.read_only = false
+    let caret = std.num.min(d.selection.head(), body.len())
+    let t = Transaction.new([Edit.replace(Range.new(0, d.text.len()), body)], .Reload, d.selection.clone())?
+    d.history.seal()
+    let applied = try d.apply(t.with_selection_after(Selection.caret(caret)))
+    d.read_only = was_read_only
+    let applied = match applied {
+        .Ok(a) => a
+        .Err(e) => fail e
+    }
+    d.saved_state = .Some(d.state)
+    d.disk_revision = .Some(revision.clone())
+    applied
+}

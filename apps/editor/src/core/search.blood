@@ -1,0 +1,335 @@
+namespace editor
+
+// Literal and regular-expression search over the buffer's bytes. The number of matches a UI lists
+// and the number a replacement may rewrite are different budgets: replacing only the listed ones
+// would silently rewrite part of a file, so a replacement over budget is refused whole.
+//
+// A regular expression is opt-in and compiled once per pattern edit (`Query.validate`). The `regex`
+// engine is linear in the haystack, so the caps are on the pattern: its length and its compiled size.
+// Its matches are leftmost-longest where an alternation could stop early (`a|ab` finds `ab`).
+
+pub struct Query {
+    pub pattern: str
+    pub case_sensitive: bool = true
+    pub whole_word: bool = false
+    /// Read `pattern` as a regular expression rather than as literal bytes.
+    pub regex: bool = false
+    /// The program compiled from the fields above, kept until they change.
+    priv compiled: Option<CompiledQuery> = .None
+}
+
+priv struct CompiledQuery {
+    pattern: str
+    case_sensitive: bool
+    whole_word: bool
+    program: Result<regex.Matcher, QueryError>
+}
+
+/// Why a pattern cannot be searched with. Only a regular expression can be invalid.
+@derive(Eq, Show)
+pub enum QueryError {
+    /// The pattern is longer than `MAX_PATTERN_BYTES`.
+    TooLong { limit: u64 }
+    /// `regex` could not parse it, or the compiled program was over budget.
+    Invalid(str)
+}
+
+pub fn QueryError.message(e: QueryError) -> str {
+    match e {
+        .TooLong { limit } => "pattern is longer than $limit bytes"
+        .Invalid(reason) => reason.clone()
+    }
+}
+
+pub fn Query.literal(pattern: view str) -> Query { Query { pattern: pattern.to_owned() } }
+
+pub fn Query.regular_expression(move q: Query) -> Query {
+    q.regex = true
+    q
+}
+
+pub fn Query.case_insensitive(move q: Query) -> Query {
+    q.case_sensitive = false
+    q
+}
+
+pub fn Query.whole_word(move q: Query) -> Query {
+    q.whole_word = true
+    q
+}
+
+pub fn Query.is_empty(q: Query) -> bool { q.pattern.is_empty() }
+
+/// Whether the asked question is the same, whatever has been compiled for either.
+pub fn Query.same_as(a: Query, b: Query) -> bool {
+    a.pattern == b.pattern && a.case_sensitive == b.case_sensitive && a.whole_word == b.whole_word && a.regex == b.regex
+}
+
+/// Whether this query can be searched with, and why not when it cannot. Called when the pattern
+/// changes, not per scan: it keeps the compiled program, so every scan after it reuses that.
+pub fn Query.validate(mut q: Query) fails { QueryError } {
+    if q.pattern.len() > MAX_PATTERN_BYTES { fail QueryError.TooLong { limit: MAX_PATTERN_BYTES } }
+    if !q.regex || q.pattern.is_empty() { return }
+    q.prepare()
+    if q.compiled is .Some(c) && c.program is .Err(e) { fail e.clone() }
+}
+
+/// Compile the program now unless the one kept is still this query's.
+pub fn Query.prepare(mut q: Query) {
+    if !q.regex || q.is_prepared() { return }
+    q.compiled = .Some(CompiledQuery { pattern: q.pattern.clone(), case_sensitive: q.case_sensitive, whole_word: q.whole_word, program: query_build(q) })
+}
+
+/// Whether a scan of this query reuses a kept program rather than compiling its own.
+pub fn Query.is_prepared(q: Query) -> bool {
+    q.compiled is .Some(c) && c.pattern == q.pattern && c.case_sensitive == q.case_sensitive && c.whole_word == q.whole_word
+}
+
+priv fn query_build(q: Query) -> Result<regex.Matcher, QueryError> {
+    if q.pattern.len() > MAX_PATTERN_BYTES { return .Err(.TooLong { limit: MAX_PATTERN_BYTES }) }
+    // `(?m)`: `^` and `$` are a line's ends, and `.` already stops at a line break, which keeps one
+    // match inside one line.
+    let body = if q.case_sensitive { "(?m)" } else { "(?mi)" }
+    if q.whole_word { body.push("\\b(?:${q.pattern})\\b") } else { body.push(q.pattern) }
+    // The default budget refuses a short pattern that names a very large program (`(a{1000}){1000}`)
+    // instead of allocating it.
+    let m = regex.Matcher.compile(body, regex.CompileOptions {}) catch { e => return .Err(.Invalid(e.why.clone())) }
+    .Ok(move m)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Match {
+    pub range: Range
+}
+
+@derive(Eq, Show)
+pub struct Matches {
+    pub found: Vec<Match> = []
+    /// Matches exist past the last one listed: the answer is "at least", not "exactly".
+    pub truncated: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplaceOutcome {
+    /// `applied` is what the one transaction changed, `None` when nothing matched.
+    Replaced { count: u64, applied: Option<Applied> }
+    /// More matches than one transaction may carry; nothing was replaced.
+    OverBudget { limit: u64 }
+}
+
+/// Non-overlapping matches in ascending order, one at a time. A query whose kept program is stale
+/// compiles its own once per scan; one that does not compile matches nothing, which is what an
+/// unfinished `(` being typed should do.
+priv struct SearchScan {
+    at: u64
+    /// Regular-expression offsets are relative to this byte: a scan's haystack starts where it does.
+    base: u64
+    done: bool = false
+    own: Option<regex.Matcher> = .None
+    invalid: bool = false
+}
+
+priv fn SearchScan.start(text: Text, q: Query, from: u64) -> SearchScan {
+    let at = std.num.min(from, text.len())
+    let s = SearchScan { at, base: at, done: q.pattern.is_empty() }
+    if s.done || !q.regex { return s }
+    if q.is_prepared() {
+        s.invalid = q.compiled is .Some(c) && c.program.is_err()
+    } else {
+        match move query_build(q) {
+            .Ok(m) => s.own = .Some(move m)
+            .Err(_) => s.invalid = true
+        }
+    }
+    s.done = s.invalid
+    s
+}
+
+priv fn SearchScan.next(mut s: SearchScan, text: Text, q: Query) -> Option<Range> {
+    if s.done { return .None }
+    let found = if q.regex { s.next_regex(text, q) } else { s.next_literal(text, q) }
+    if found.is_none() { s.done = true }
+    found
+}
+
+priv fn SearchScan.next_regex(mut s: SearchScan, text: Text, q: Query) -> Option<Range> {
+    let hay: view str = text.as_str()[s.base..]
+    loop {
+        let rel = s.at - s.base
+        if rel > hay.len() { return .None }
+        let span: Option<regex.Span> = match s.own {
+            .Some(m) => regex.find_at(m, hay, rel)
+            .None => match q.compiled {
+                .Some(c) => match c.program {
+                    .Ok(m) => regex.find_at(m, hay, rel)
+                    .Err(_) => .None
+                }
+                .None => .None
+            }
+        }
+        let .Some(found) = span else { return .None }
+        // An empty match (`a*` against `b`) would otherwise be returned once per byte and never
+        // advance a find-next.
+        if found.hi == found.lo {
+            if found.hi >= hay.len() { return .None }
+            s.at = s.base + found.hi + std.text.decode_char(hay, found.hi).len
+            continue
+        }
+        s.at = s.base + found.hi
+        return .Some(Range.new(s.base + found.lo, s.base + found.hi))
+    }
+}
+
+priv fn SearchScan.next_literal(mut s: SearchScan, text: Text, q: Query) -> Option<Range> {
+    let hay = text.as_str()
+    let pattern_len = q.pattern.len()
+    loop {
+        let .Some(found) = (if q.case_sensitive { (try hay.find_from(q.pattern, s.at)).ok() } else { find_ascii_folded(hay, q.pattern, s.at) }) else { return .None }
+        // An ASCII-folded hit has the needle's length and stays on a char boundary, because the
+        // comparison never folds a byte that is not ASCII.
+        let end = found + pattern_len
+        if !text.is_boundary(found) || !text.is_boundary(end) {
+            s.at = found + 1
+            while !text.is_boundary(s.at) { s.at += 1 }
+            continue
+        }
+        s.at = std.num.max(end, found + 1)
+        if q.whole_word && !is_word_bounded(hay, found, end) { continue }
+        return .Some(Range.new(found, end))
+    }
+}
+
+/// ASCII-only case folding. A Turkish dotless i is not folded here, and saying so is better than a
+/// wrong match in a language this cannot reason about.
+priv fn find_ascii_folded(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    for start in from..hay.len() - needle.len() + 1 {
+        let same = for i in 0..needle.len() {
+            if std.text.ascii_lower(hay.byte(start + i)) != std.text.ascii_lower(needle.byte(i)) { break false }
+        } else {
+            true
+        }
+        if same { return .Some(start) }
+    }
+    .None
+}
+
+priv fn is_word_bounded(hay: str, start: u64, end: u64) -> bool {
+    !(char_before_byte(hay, start) is .Some(c) && is_word_char(c)) && !(char_at_byte(hay, end) is .Some(c) && is_word_char(c))
+}
+
+/// Every match, up to `MAX_SEARCH_RESULTS`.
+pub fn search_find_all(text: Text, q: Query) -> Matches {
+    let out = Matches {}
+    let scan = SearchScan.start(text, q, 0)
+    while scan.next(text, q) is .Some(range) {
+        if out.found.len() == MAX_SEARCH_RESULTS {
+            out.truncated = true
+            break
+        }
+        out.found.push(Match { range })
+    }
+    out
+}
+
+/// How many matches exist, counted without keeping them, up to `limit`.
+pub fn search_count(text: Text, q: Query, limit: u64) -> u64 {
+    let n: u64 = 0
+    let scan = SearchScan.start(text, q, 0)
+    while n < limit && scan.next(text, q).is_some() { n += 1 }
+    n
+}
+
+/// Matches that overlap `window`, in ascending order. Bounded by the window and not by the
+/// document: highlighting is a viewport decoration. The scan starts a pattern's length before the
+/// window so a match that begins above it and reaches in is still found.
+pub fn search_find_in(text: Text, q: Query, window: Range) -> Vec<Range> {
+    let out: Vec<Range> = []
+    if q.is_empty() { return out }
+    let start = window.start - std.num.min(q.pattern.len(), window.start)
+    while start > 0 && !text.is_boundary(start) { start -= 1 }
+    let scan = SearchScan.start(text, q, start)
+    while scan.next(text, q) is .Some(range) {
+        if range.start >= window.end { break }
+        if range.end > window.start { out.push(range) }
+    }
+    out
+}
+
+/// How many matches start before `offset`, up to `limit`: the `n` of an `n/m`.
+pub fn search_count_before(text: Text, q: Query, offset: u64, limit: u64) -> u64 {
+    let n: u64 = 0
+    let scan = SearchScan.start(text, q, 0)
+    while n < limit && scan.next(text, q) is .Some(range) {
+        if range.start >= offset { break }
+        n += 1
+    }
+    n
+}
+
+/// Up to `limit` matches nearest `at`, in order and in one pass: half before it and half from it on,
+/// either side taking what the other cannot fill. A caret deep in a large file keeps its own match.
+pub fn search_around(text: Text, q: Query, at: u64, limit: u64) -> Vec<Range> {
+    let before: std.VecDeque<Range> = std.VecDeque.with_capacity(limit)
+    let after: Vec<Range> = []
+    let after_cap: Option<u64> = .None
+    let scan = SearchScan.start(text, q, 0)
+    while scan.next(text, q) is .Some(range) {
+        if range.start < at {
+            if before.len() == limit { let _ = before.pop_front() }
+            before.push_back(range)
+            continue
+        }
+        let cap = after_cap ?? limit - std.num.min(before.len(), limit / 2)
+        after_cap = .Some(cap)
+        if after.len() == cap { break }
+        after.push(range)
+    }
+    let keep = std.num.min(limit - after.len(), before.len())
+    let out: Vec<Range> = Vec.with_capacity(keep + after.len())
+    for i in before.len() - keep..before.len() {
+        if before.get(i) is .Some(r) { out.push(r.to_owned()) }
+    }
+    for r in after { out.push(r) }
+    out
+}
+
+/// The first match at or after `from`, wrapping to the start of the buffer.
+pub fn search_find_next(text: Text, q: Query, from: u64) -> Option<Range> {
+    let scan = SearchScan.start(text, q, 0)
+    let first: Option<Range> = .None
+    while scan.next(text, q) is .Some(range) {
+        if range.start >= from { return .Some(range) }
+        if first.is_none() { first = .Some(range) }
+    }
+    first
+}
+
+/// The last match before `from`, wrapping to the end of the buffer.
+pub fn search_find_previous(text: Text, q: Query, from: u64) -> Option<Range> {
+    let scan = SearchScan.start(text, q, 0)
+    let before: Option<Range> = .None
+    let last: Option<Range> = .None
+    while scan.next(text, q) is .Some(range) {
+        if range.end <= from {
+            before = .Some(range)
+            continue
+        }
+        if before.is_some() { return before }
+        last = .Some(range)
+    }
+    if before.is_some() { before } else { last }
+}
+
+/// Ranges to rewrite for a replace-all, or the refusal. The ranges rather than the edit: the
+/// document owns every mutation, and this way the caller gets one transaction it can undo at once.
+pub fn search_replace_all_ranges(text: Text, q: Query) -> Result<Vec<Range>, ReplaceOutcome> {
+    let ranges: Vec<Range> = []
+    if q.is_empty() { return .Ok(move ranges) }
+    let scan = SearchScan.start(text, q, 0)
+    while scan.next(text, q) is .Some(range) {
+        if ranges.len() == MAX_REPLACE_MATCHES { return .Err(.OverBudget { limit: MAX_REPLACE_MATCHES }) }
+        ranges.push(range)
+    }
+    .Ok(move ranges)
+}

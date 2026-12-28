@@ -1,0 +1,63 @@
+namespace editor
+
+// Which lines can be folded away, by indentation and not by grammar: it is the one rule that is right
+// for Rust, TypeScript, Python, YAML and Markdown at once, and a fold that disagrees with the brace a
+// person can see is worse than no fold. A region is a line and everything indented under it.
+
+/// How many lines are scanned for regions: past the colouring cap a buffer is shown plain, and a
+/// fold gutter that disagreed with the colours would be its own defect.
+const FOLD_MAX_SCAN_LINES: u64 = 100000
+
+/// A block that can be folded: `header` stays, `header + 1 ..= last` hide.
+@derive(Copy, Eq, Show)
+pub struct FoldRegion {
+    pub header: u64
+    pub last: u64
+}
+
+/// The first line this region hides when it is folded; it hides through `last`.
+pub fn FoldRegion.first_hidden(r: FoldRegion) -> u64 { r.header + 1 }
+
+/// Whether `line` is one of the lines this region hides.
+pub fn FoldRegion.hides(r: FoldRegion, line: u64) -> bool { line > r.header && line <= r.last }
+
+/// Every foldable region, outermost first, in document order. A blank line belongs to whichever
+/// block surrounds it rather than ending one.
+pub fn fold_regions(text: Text) -> Vec<FoldRegion> {
+    let count = std.num.min(text.line_count(), FOLD_MAX_SCAN_LINES)
+    let out: Vec<FoldRegion> = []
+    // Open blocks as (header line, its indent). A line at or under an open block's indent closes it.
+    let open: Vec<(u64, u64)> = []
+    let last_content: u64 = 0
+    for line in 0..count {
+        let body = text.line(line)
+        let blank = leading_space_bytes(body)
+        if blank == body.len() { continue }
+        let indent = display_column(body, blank)
+        while open.len() > 0 {
+            let (header, level) = open[open.len() - 1]
+            if indent > level { break }
+            open.truncate(open.len() - 1)
+            if last_content > header { out.push(FoldRegion { header, last: last_content }) }
+        }
+        open.push((line, indent))
+        last_content = line
+    }
+    for (header, _) in open {
+        if last_content > header { out.push(FoldRegion { header, last: last_content }) }
+    }
+    out.sort_by_key { r => (r.header, std.u64.MAX - r.last) }
+    out
+}
+
+/// The innermost region whose header is at or above `line` and that covers it: the block the caret
+/// is in, not the file it is in.
+pub fn fold_enclosing(regions: [FoldRegion], line: u64) -> Option<FoldRegion> {
+    let best: Option<FoldRegion> = .None
+    for r in regions {
+        if r.header == line || (r.header < line && r.last >= line) {
+            if !(best is .Some(b) && b.header > r.header) { best = .Some(r) }
+        }
+    }
+    best
+}

@@ -1,0 +1,52 @@
+namespace editor
+
+test "a tabbed file indents with tabs" {
+    let body = Text.new("fn f() {\n\tlet x = 1;\n\tif x {\n\t\tg();\n\t}\n}\n")
+    assert indent_detect(body) == .Tab
+}
+
+test "a spaced file reports the step it uses" {
+    let two = Text.new("a:\n  b:\n    c: 1\n  d: 2\n")
+    assert indent_detect(two) == .Spaces(2)
+    let four = Text.new("fn f() {\n    let x = 1;\n    if x {\n        g();\n    }\n}\n")
+    assert indent_detect(four) == .Spaces(4)
+}
+
+test "a file with no indentation falls back" {
+    // Nothing to go on is four spaces, the terminal convention the tab stop already uses.
+    assert indent_detect(Text.new("a\nb\nc\n")) == .Spaces(TAB_WIDTH)
+    assert indent_detect(Text.new("")) == .Spaces(TAB_WIDTH)
+}
+
+test "a line that opens a block is recognised per grammar" {
+    let body = Text.new("fn f() {\nif x:\nlet y = 1;\n")
+    assert indent_opens_block(body, 8, .Rust)
+    assert !indent_opens_block(body, 14, .Rust)
+    assert indent_opens_block(body, 14, .Python)
+    assert !indent_opens_block(body, 25, .Rust)
+}
+
+test "a closer is only added where it would not be in the way" {
+    let body = Text.new("ab cd")
+    // Before a word: the person is wrapping it, and a closer would have to be deleted.
+    assert !indent_wants_closer(body, 0, '(')
+    assert indent_wants_closer(body, 2, '(')
+    assert indent_wants_closer(body, 5, '(')
+    // A quote after a word is an apostrophe, not an opening quote.
+    assert !indent_wants_closer(body, 2, '\'')
+    let spaced = Text.new("a ")
+    assert indent_wants_closer(spaced, 2, '\'')
+}
+
+test "a closer already there is stepped over" {
+    let body = Text.new("f()")
+    assert indent_skips_closer(body, 2, ')')
+    assert !indent_skips_closer(body, 2, ']')
+    assert !indent_skips_closer(body, 3, ')')
+}
+
+test "leading whitespace is copied verbatim" {
+    let body = Text.new("\t  x\ny\n")
+    assert indent_leading(body, 4) == "\t  "
+    assert indent_leading(body, 5) == ""
+}
