@@ -5,7 +5,7 @@ priv struct Collected {
     usage: Option<proto.ProviderUsage>
 }
 
-priv fn collect_against(reply: str, env: proto.ResolvedEnvironment, account: UsageAccount) -> Collected needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn collect_against(reply: str, env: proto.ResolvedEnvironment, account: Account) -> Collected needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -52,7 +52,7 @@ test "collect reads token from home then calls endpoint" {
         let dir = std.path.join(home.path(), ".claude")
         std.sys.Fs.make_dir_all(dir)?
         agents.testing.write_text(std.path.join(dir, ".credentials.json"), "{ \"claudeAiOauth\": { \"accessToken\": \"secret\" } }")?
-        let got = collect_against("{ \"five_hour\": { \"utilization\": 60.0 } }", home_env(home.path()), UsageAccount {})?
+        let got = collect_against("{ \"five_hour\": { \"utilization\": 60.0 } }", home_env(home.path()), Account {})?
         let .Some(usage) = got.usage else {
             assert false
             return
@@ -73,7 +73,7 @@ test "a profile reads the credentials in its own directory" {
         std.sys.Fs.make_dir_all(work)?
         agents.testing.write_text(std.path.join(work, ".credentials.json"), "{ \"claudeAiOauth\": { \"accessToken\": \"work-token\" } }")?
         let profile = proto.Id.new()?
-        let account = UsageAccount { profile_id: .Some(profile), config_dir: .Some(work) }
+        let account = Account { profile_id: .Some(profile), config_dir: .Some(work) }
         let got = collect_against("{ \"five_hour\": { \"utilization\": 12.0 } }", home_env(home.path()), account)?
         let .Some(usage) = got.usage else {
             assert false
@@ -93,7 +93,7 @@ test "a profile without credentials does not fall back to the keychain" {
         defer std.r#test.TempDir.close_quiet(move home)
         let empty = std.path.join(home.path(), ".claude-personal")
         std.sys.Fs.make_dir_all(empty)?
-        let account = UsageAccount { profile_id: .Some(proto.Id.new()?), config_dir: .Some(empty) }
+        let account = Account { profile_id: .Some(proto.Id.new()?), config_dir: .Some(empty) }
         assert read_access_token(home_env(home.path()), account).is_none()
     }
 }
@@ -101,6 +101,6 @@ test "a profile without credentials does not fall back to the keychain" {
 test "the oauth source is the claude descriptor's and stamps the account" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.LiteralLookup, http.ClientFetch(LOOPBACK) } {
         let descriptor = agents.builtin("cursor") ?? agents.builtins()[0].clone()
-        assert collect(descriptor, .None, agents.testing.env_with_path([]), UsageAccount {}).is_none()
+        assert collect(descriptor, .None, agents.testing.env_with_path([]), Account {}).is_none()
     }
 }

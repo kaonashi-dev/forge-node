@@ -19,7 +19,7 @@ priv fn serve_once(listener: std.os.Fd, status: u16, body: str) -> str needs { s
     let _ = try std.sys.Net.set_nonblocking(peer, false)
     let head = std.bytes.Bytes.new()
     loop {
-        let n = std.sys.Net.recv_upto(peer, mut head, 4096) catch { _ => break }
+        let n = std.sys.Net.recv_upto(peer, mut head, 4096) catch { std.sys.IoError { .. } => break }
         if n == 0 { break }
         if (head.to_str() ?? "").contains("\r\n\r\n") { break }
     }

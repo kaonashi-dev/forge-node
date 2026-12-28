@@ -8,19 +8,19 @@ const PROBE_OUTPUT_CAP: u64 = 65_536
 /// The document a usage probe prints: `used_fraction` is required, `window` defaults to
 /// `session`, and `resets_at` is RFC 3339 text.
 @derive(Eq, Show)
-pub struct UsageDocument {
+pub struct Document {
     pub used_fraction: f32
     pub window: str = "session"
     pub resets_at: Option<proto.Timestamp> = .None
 }
 
 /// The probe's document, or none for anything that is not one.
-pub fn parse_usage_document(bytes: [u8]) -> Option<UsageDocument> {
+pub fn parse_usage_document(bytes: [u8]) -> Option<Document> {
     let root = std.json.Value.parse_bytes(bytes) ?? return .None
     if !root.is_object() { return .None }
     let .Some(fraction) = root.get_view("used_fraction") else { return .None }
     let .Some(used) = fraction.as_f64() else { return .None }
-    let document = UsageDocument { used_fraction: used.to_f32() }
+    let document = Document { used_fraction: used.to_f32() }
     if root.get_view("window") is .Some(window) {
         let .Some(text) = window.as_str() else { return .None }
         document.window = text
@@ -35,7 +35,7 @@ pub fn parse_usage_document(bytes: [u8]) -> Option<UsageDocument> {
 }
 
 /// The fraction as a whole percent, rounded the way the probe implied it.
-pub fn UsageDocument.percent(d: UsageDocument) -> u8 {
+pub fn Document.percent(d: Document) -> u8 {
     let one: f32 = 1.0
     let zero: f32 = 0.0
     let hundred: f32 = 100.0

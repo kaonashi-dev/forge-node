@@ -1,6 +1,6 @@
 namespace agents.usage
 
-priv fn document(json: str) -> Option<UsageDocument> { parse_usage_document(std.bytes.of_str(json)) }
+priv fn document(json: str) -> Option<Document> { parse_usage_document(std.bytes.of_str(json)) }
 
 test "the documented shape parses" {
     let .Some(d) = document("{\"used_fraction\":0.42,\"window\":\"5h\"}") else {

@@ -12,7 +12,7 @@ pub struct ModelPrice {
     pub output: u64
 }
 
-pub fn ModelPrice.of_usd(input_usd: u64, output_usd: u64) -> ModelPrice {
+pub fn ModelPrice.from_usd(input_usd: u64, output_usd: u64) -> ModelPrice {
     ModelPrice { input: input_usd * proto.MICROS_PER_USD, output: output_usd * proto.MICROS_PER_USD }
 }
 
@@ -36,7 +36,7 @@ pub fn price_for(model: str) -> Option<ModelPrice> {
     let lower = std.text.ascii_lower_str(model)
     if !lower.starts_with("claude") { return .None }
     for i in 0..PRICE_FAMILIES.len() {
-        if lower.contains(PRICE_FAMILIES[i]) { return .Some(ModelPrice.of_usd(PRICE_INPUT_USD[i], PRICE_OUTPUT_USD[i])) }
+        if lower.contains(PRICE_FAMILIES[i]) { return .Some(ModelPrice.from_usd(PRICE_INPUT_USD[i], PRICE_OUTPUT_USD[i])) }
     }
     .None
 }

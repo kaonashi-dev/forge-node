@@ -12,7 +12,7 @@ const KEYCHAIN_SERVICE: str = "Claude Code-credentials"
 const MAX_CREDENTIALS_BYTES: u64 = 65_536
 
 /// Claude's usage read with the account's OAuth token from `url`.
-pub fn claude_collect(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, account: UsageAccount, url: str) -> Option<proto.ProviderUsage> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn claude_collect(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, account: Account, url: str) -> Option<proto.ProviderUsage> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(token) = read_access_token(env, account) else { return .None }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer $token"), ("anthropic-beta", OAUTH_BETA)]
     let .Some(body) = http_get(url, headers, MAX_USAGE_BODY) else { return .None }
@@ -27,13 +27,13 @@ pub fn claude_collect(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvi
 }
 
 /// The account's `.credentials.json`: inside a profile's directory, or `$HOME/.claude`.
-priv fn credentials_path(env: proto.ResolvedEnvironment, account: UsageAccount) -> Option<str> {
+priv fn credentials_path(env: proto.ResolvedEnvironment, account: Account) -> Option<str> {
     if account.config_dir is .Some(dir) { return .Some(std.path.join(dir, ".credentials.json")) }
     let .Some(home) = env.get("HOME") else { return .None }
     .Some(std.path.join(std.path.join(home, ".claude"), ".credentials.json"))
 }
 
-pub fn read_access_token(env: proto.ResolvedEnvironment, account: UsageAccount) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn read_access_token(env: proto.ResolvedEnvironment, account: Account) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if credentials_path(env, account) is .Some(path) {
         let raw = try agents.capped_read(path, MAX_CREDENTIALS_BYTES)
         if raw is .Ok(bytes) && parse_credentials(bytes) is .Some(token) { return .Some(token) }

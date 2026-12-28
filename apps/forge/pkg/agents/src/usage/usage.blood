@@ -6,7 +6,7 @@ namespace agents.usage
 /// One login of a provider. The default account is what an unmodified CLI uses; a profile that
 /// moved the config directory is a second login with limits of its own.
 @derive(Eq, Show)
-pub struct UsageAccount {
+pub struct Account {
     /// Stamped onto the reading; none is the provider's default account.
     pub profile_id: Option<proto.Id> = .None
     /// Where that profile moved the config directory, already absolute.
@@ -17,8 +17,8 @@ pub struct UsageAccount {
 /// cannot be produced. `executable` is needed only by the CLI source. The probe runs against an
 /// environment whose config-directory variables point at the account, so the CLI source and
 /// the credential reads agree on which login they describe.
-pub fn collect(descriptor: proto.AgentDescriptor, executable: Option<str>, env: proto.ResolvedEnvironment, account: UsageAccount) -> Option<proto.ProviderUsage> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let scoped = agents.env_for_config_dir(descriptor, env, account.config_dir.clone())
+pub fn collect(descriptor: proto.AgentDescriptor, executable: Option<str>, env: proto.ResolvedEnvironment, account: Account) -> Option<proto.ProviderUsage> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let scoped = agents.env_for_config_dir(descriptor, env, account.config_dir)
     let .Some(source) = descriptor.usage_source.clone() else { return .None }
     let reading: Option<proto.ProviderUsage> = match source {
         .Cli(probe) => {
