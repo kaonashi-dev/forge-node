@@ -1,0 +1,47 @@
+namespace proto
+
+const EXT_TRANSCRIPT: str = "84aa73657373696f6e5f6964a57365735f31a474657874a8757365723a206869a57475726e7301a97472756e6361746564c2"
+const EXT_ENTRY: str = "de0010aa73657373696f6e5f6964a57365735f31aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c0a870726f7669646572a6636c61756465aa70726f66696c655f6964c0a57469746c65a6466978206974a66272616e6368c0a770726576696577c0a56d6f64656cc0ad6d6573736167655f636f756e7400ae7375626167656e745f636f756e7400af7472616e7363726970745f70617468b22f682f2e636c617564652f782e6a736f6e6ca573746f7265a446696c65aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aad6c6173745f6163746976697479b4323032362d31322d32385431303a30303a30305aa46c697665c0"
+const EXT_ENTRY_FULL: str = "de0010aa73657373696f6e5f6964a57365735f31aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca870726f7669646572a6636c61756465aa70726f66696c655f6964c410ffffffffffffffffffffffffffffffffa57469746c65a6466978206974a66272616e6368a46d61696ea770726576696577a4646f6e65a56d6f64656cad636c617564652d6f7075732d35ad6d6573736167655f636f756e740cae7375626167656e745f636f756e7402af7472616e7363726970745f70617468b22f682f2e636c617564652f782e6a736f6e6ca573746f7265ae5368617265644461746162617365aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aad6c6173745f6163746976697479b6323032362d31322d32385431303a30303a30302e355aa46c697665c3"
+const EXT_SESSION: str = "8faa73657373696f6e5f6964a57365735f31aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5bac776f726b73706163655f6964c0a870726f7669646572a6636c61756465aa70726f66696c655f6964c0a57469746c65a6466978206974a66272616e6368c0a770726576696577c0a56d6f64656cc0ad6d6573736167655f636f756e7400ae7375626167656e745f636f756e7400af7472616e7363726970745f70617468b22f682f2e636c617564652f782e6a736f6e6ca573746f7265a446696c65aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aad6c6173745f6163746976697479b4323032362d31322d32385431303a30303a30305a"
+
+priv fn fx_external() -> ExternalAgentSession {
+    ExternalAgentSession {
+        session_id: "ses_1"
+        project_id: fx_a()
+        workspace_id: .None
+        provider: "claude"
+        title: "Fix it"
+        branch: .None
+        preview: .None
+        model: .None
+        message_count: 0
+        subagent_count: 0
+        transcript_path: "/h/.claude/x.jsonl"
+        started_at: fx_t0()
+        last_activity: fx_t0()
+    }
+}
+
+test "external sessions and transcripts match the daemon's bytes" {
+    check_wire(fx_external(), EXT_SESSION)?
+    check_wire(ExternalTranscript { session_id: "ses_1", text: "user: hi", turns: 1, truncated: false }, EXT_TRANSCRIPT)?
+    check_wire(ExternalSessionEntry { session: fx_external(), live: .None }, EXT_ENTRY)?
+    let full = fx_external()
+    full.workspace_id = .Some(fx_b())
+    full.profile_id = .Some(fx_c())
+    full.branch = .Some("main")
+    full.preview = .Some("done")
+    full.model = .Some("claude-opus-5")
+    full.message_count = 12
+    full.subagent_count = 2
+    full.store = .SharedDatabase
+    full.last_activity = fx_t1()
+    check_wire(ExternalSessionEntry { session: full, live: .Some(true) }, EXT_ENTRY_FULL)?
+}
+
+test "a flattened entry is read from a map only, and a missing live is none" {
+    let back: ExternalSessionEntry = from_msgpack(unhex(EXT_SESSION)?)?
+    assert back == ExternalSessionEntry { session: fx_external(), live: .None }
+    assert wire_reason<ExternalSessionEntry>("90") != ""
+}

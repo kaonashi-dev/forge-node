@@ -1,0 +1,73 @@
+namespace proto
+
+// A working tree's uncommitted change, as a commit-message draft and the GUI read it. It
+// travels on the wire and is never persisted.
+
+/// One path that differs from HEAD (staged, unstaged, or untracked).
+@derive(Eq, Show)
+pub struct ChangeFile {
+    /// Relative to the worktree root.
+    pub path: str
+    /// Porcelain-style status letters (`M`, `A`, `??`, ...).
+    pub status: str
+}
+
+@derive(Eq, Show)
+pub struct ChangeContext {
+    /// Current branch, when not detached.
+    pub branch: Option<str>
+    /// Suggested PR base, when known.
+    pub default_branch: Option<str>
+    pub dirty: bool
+    /// Commits ahead of upstream, when an upstream is configured.
+    pub ahead: Option<u32>
+    pub behind: Option<u32>
+    /// Changed paths, capped; see `truncated`.
+    pub files: Vec<ChangeFile>
+    /// Combined `git diff --cached` and `git diff` text, capped.
+    pub patch: str
+    /// True when `patch` was cut short to stay within the wire budget.
+    pub truncated: bool
+}
+
+impl Wire for ChangeFile {
+    fn write(x: ChangeFile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "path", x.path)?
+        put(mut w, "status", x.status)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ChangeFile fails { WireError } {
+        expect_struct(d, n, "ChangeFile", 2)?
+        ChangeFile {
+            path: req(d, n, "path", 0)?
+            status: req(d, n, "status", 1)?
+        }
+    }
+}
+
+impl Wire for ChangeContext {
+    fn write(x: ChangeContext, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 8)
+        put(mut w, "branch", x.branch)?
+        put(mut w, "default_branch", x.default_branch)?
+        put(mut w, "dirty", x.dirty)?
+        put(mut w, "ahead", x.ahead)?
+        put(mut w, "behind", x.behind)?
+        put(mut w, "files", x.files)?
+        put(mut w, "patch", x.patch)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ChangeContext fails { WireError } {
+        expect_struct(d, n, "ChangeContext", 8)?
+        ChangeContext {
+            branch: opt(d, n, "branch", 0)?
+            default_branch: opt(d, n, "default_branch", 1)?
+            dirty: req(d, n, "dirty", 2)?
+            ahead: opt(d, n, "ahead", 3)?
+            behind: opt(d, n, "behind", 4)?
+            files: req(d, n, "files", 5)?
+            patch: req(d, n, "patch", 6)?
+            truncated: req(d, n, "truncated", 7)?
+        }
+    }
+}

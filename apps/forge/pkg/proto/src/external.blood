@@ -1,0 +1,167 @@
+namespace proto
+
+// Discovered transcripts have no PTY or daemon row; resuming one launches a session.
+
+/// Where a run is recorded, and so whether it can be removed on its own.
+@derive(Copy, Eq, Show)
+pub enum TranscriptStore {
+    /// Its own file, plus any sibling artifacts, which can be removed alone.
+    File
+    /// A database holding every other run of this provider, opened read-only, so a single run
+    /// cannot be deleted from it.
+    SharedDatabase
+}
+
+/// A discovered run's conversation, folded to plain text; mirrors `SessionTranscript`.
+@derive(Eq, Show)
+pub struct ExternalTranscript {
+    pub session_id: str = ""
+    /// Oldest turn first, each prefixed by who spoke.
+    pub text: str = ""
+    pub turns: u32 = 0
+    /// Whether older turns were dropped to stay inside the caller's budget.
+    pub truncated: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ExternalAgentSession {
+    /// Provider-owned resume id, stable across snapshots.
+    pub session_id: str
+    /// The project this transcript belongs to, matched by recorded `cwd`.
+    pub project_id: Id
+    /// The workspace whose directory the transcript was recorded in, when Forge knows it.
+    pub workspace_id: Option<Id>
+    /// Provider slug, such as `claude`.
+    pub provider: str
+    /// Resume must use this profile's account; none selects the default account.
+    pub profile_id: Option<Id> = .None
+    /// The provider's title, else the first user prompt, else the session id.
+    pub title: str
+    pub branch: Option<str>
+    /// The agent's last readable message, folded to one paragraph and capped.
+    pub preview: Option<str>
+    /// The model that produced the last agent message, as the provider names it.
+    pub model: Option<str>
+    /// Prompts typed plus replies written; tool traffic is not counted.
+    pub message_count: u32
+    /// Subagent runs this session spawned, each with its own transcript.
+    pub subagent_count: u32
+    /// Absolute path to the transcript file, for opening a run that cannot be resumed.
+    pub transcript_path: str
+    /// Whether `transcript_path` is this run's alone.
+    pub store: TranscriptStore = .File
+    pub started_at: Timestamp
+    pub last_activity: Timestamp
+}
+
+/// A discovered run as `ListExternalSessions` reports it; `session`'s fields sit beside `live`
+/// in one map (`#[serde(flatten)]`).
+@derive(Eq, Show)
+pub struct ExternalSessionEntry {
+    pub session: ExternalAgentSession
+    /// Whether a process still owns the conversation; none when the provider keeps no registry
+    /// that says so cheaply.
+    pub live: Option<bool>
+}
+
+impl Wire for TranscriptStore {
+    fn write(x: TranscriptStore, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .File => put_unit(mut w, "File")?
+            .SharedDatabase => put_unit(mut w, "SharedDatabase")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TranscriptStore fails { WireError } {
+        let v = variant(d, n, "TranscriptStore")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "File" => .File
+            "SharedDatabase" => .SharedDatabase
+            _ => fail unknown_variant("TranscriptStore", v.name)
+        }
+    }
+}
+
+impl Wire for ExternalTranscript {
+    fn write(x: ExternalTranscript, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "session_id", x.session_id)?
+        put(mut w, "text", x.text)?
+        put(mut w, "turns", x.turns)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ExternalTranscript fails { WireError } {
+        expect_struct(d, n, "ExternalTranscript", 4)?
+        ExternalTranscript {
+            session_id: req(d, n, "session_id", 0)?
+            text: req(d, n, "text", 1)?
+            turns: req(d, n, "turns", 2)?
+            truncated: req(d, n, "truncated", 3)?
+        }
+    }
+}
+
+priv fn put_external_fields(x: ExternalAgentSession, mut w: msgpack.Writer) fails { msgpack.Error } {
+    put(mut w, "session_id", x.session_id)?
+    put(mut w, "project_id", x.project_id)?
+    put(mut w, "workspace_id", x.workspace_id)?
+    put(mut w, "provider", x.provider)?
+    put(mut w, "profile_id", x.profile_id)?
+    put(mut w, "title", x.title)?
+    put(mut w, "branch", x.branch)?
+    put(mut w, "preview", x.preview)?
+    put(mut w, "model", x.model)?
+    put(mut w, "message_count", x.message_count)?
+    put(mut w, "subagent_count", x.subagent_count)?
+    put(mut w, "transcript_path", x.transcript_path)?
+    put(mut w, "store", x.store)?
+    put(mut w, "started_at", x.started_at)?
+    put(mut w, "last_activity", x.last_activity)?
+}
+
+priv fn read_external_fields(d: msgpack.Doc, n: msgpack.Node) -> ExternalAgentSession fails { WireError } {
+    ExternalAgentSession {
+        session_id: req(d, n, "session_id", 0)?
+        project_id: req(d, n, "project_id", 1)?
+        workspace_id: opt(d, n, "workspace_id", 2)?
+        provider: req(d, n, "provider", 3)?
+        profile_id: def(d, n, "profile_id", 4, .None)?
+        title: req(d, n, "title", 5)?
+        branch: opt(d, n, "branch", 6)?
+        preview: opt(d, n, "preview", 7)?
+        model: opt(d, n, "model", 8)?
+        message_count: req(d, n, "message_count", 9)?
+        subagent_count: req(d, n, "subagent_count", 10)?
+        transcript_path: req(d, n, "transcript_path", 11)?
+        store: def(d, n, "store", 12, TranscriptStore.File)?
+        started_at: req(d, n, "started_at", 13)?
+        last_activity: req(d, n, "last_activity", 14)?
+    }
+}
+
+impl Wire for ExternalAgentSession {
+    fn write(x: ExternalAgentSession, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 15)
+        put_external_fields(x, mut w)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ExternalAgentSession fails { WireError } {
+        expect_struct(d, n, "ExternalAgentSession", 15)?
+        read_external_fields(d, n)?
+    }
+}
+
+// A flattened struct is serialized as a map only, so the array form is refused.
+impl Wire for ExternalSessionEntry {
+    fn write(x: ExternalSessionEntry, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 16)
+        put_external_fields(x.session, mut w)?
+        put(mut w, "live", x.live)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ExternalSessionEntry fails { WireError } {
+        if d.kind(n) != .Map { fail wire_refuse("expected the fields of `ExternalSessionEntry`") }
+        ExternalSessionEntry {
+            session: read_external_fields(d, n)?
+            live: opt(d, n, "live", std.u64.MAX)?
+        }
+    }
+}

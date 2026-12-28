@@ -1,0 +1,126 @@
+namespace proto
+
+// Merging a pull request from Forge: what the host is asked to do, and what the merge message
+// is drafted from.
+
+/// Longest subject a merge request carries; GitHub truncates past this anyway.
+pub const MAX_MERGE_SUBJECT_BYTES: u64 = 256
+/// Longest message body a merge request carries.
+pub const MAX_MERGE_BODY_BYTES: u64 = 16 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum MergeMethod {
+    Squash
+    Merge
+    Rebase
+}
+
+pub fn MergeMethod.default() -> MergeMethod { .Squash }
+
+/// A rebase replays the commits as they are, so it carries no message.
+pub fn MergeMethod.takes_message(m: MergeMethod) -> bool { m != .Rebase }
+
+@derive(Eq, Show)
+pub struct MergeAuthor {
+    pub name: str
+    pub email: str
+    pub login: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct MergeCommit {
+    pub headline: str
+    pub body: str
+    pub authors: Vec<MergeAuthor>
+}
+
+/// What a merge message is drafted from, read from the host when the merge dialog opens.
+@derive(Eq, Show)
+pub struct MergeContext {
+    pub title: str
+    pub body: str
+    /// The pull request's author login.
+    pub author: str
+    /// The head the message was drafted against; the merge is refused if it moved.
+    pub head_oid: str
+    pub commits: Vec<MergeCommit>
+    /// Commits on the pull request; more than `commits.len()` when the read was capped.
+    pub commits_total: u32
+}
+
+impl Wire for MergeMethod {
+    fn write(x: MergeMethod, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Squash => put_unit(mut w, "squash")?
+            .Merge => put_unit(mut w, "merge")?
+            .Rebase => put_unit(mut w, "rebase")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> MergeMethod fails { WireError } {
+        let v = variant(d, n, "MergeMethod")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "squash" => .Squash
+            "merge" => .Merge
+            "rebase" => .Rebase
+            _ => fail unknown_variant("MergeMethod", v.name)
+        }
+    }
+}
+
+impl Wire for MergeAuthor {
+    fn write(x: MergeAuthor, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "name", x.name)?
+        put(mut w, "email", x.email)?
+        put(mut w, "login", x.login)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> MergeAuthor fails { WireError } {
+        expect_struct(d, n, "MergeAuthor", 3)?
+        MergeAuthor {
+            name: req(d, n, "name", 0)?
+            email: req(d, n, "email", 1)?
+            login: opt(d, n, "login", 2)?
+        }
+    }
+}
+
+impl Wire for MergeCommit {
+    fn write(x: MergeCommit, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "headline", x.headline)?
+        put(mut w, "body", x.body)?
+        put(mut w, "authors", x.authors)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> MergeCommit fails { WireError } {
+        expect_struct(d, n, "MergeCommit", 3)?
+        MergeCommit {
+            headline: req(d, n, "headline", 0)?
+            body: req(d, n, "body", 1)?
+            authors: req(d, n, "authors", 2)?
+        }
+    }
+}
+
+impl Wire for MergeContext {
+    fn write(x: MergeContext, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "title", x.title)?
+        put(mut w, "body", x.body)?
+        put(mut w, "author", x.author)?
+        put(mut w, "head_oid", x.head_oid)?
+        put(mut w, "commits", x.commits)?
+        put(mut w, "commits_total", x.commits_total)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> MergeContext fails { WireError } {
+        expect_struct(d, n, "MergeContext", 6)?
+        MergeContext {
+            title: req(d, n, "title", 0)?
+            body: req(d, n, "body", 1)?
+            author: req(d, n, "author", 2)?
+            head_oid: req(d, n, "head_oid", 3)?
+            commits: req(d, n, "commits", 4)?
+            commits_total: req(d, n, "commits_total", 5)?
+        }
+    }
+}
