@@ -33,7 +33,7 @@ test "the prompt validates the intent before it hunts" {
     ]
     let at: u64 = 0
     for phrase in order {
-        let found: u64 = text.find_from(phrase, at) catch { NotFound => { dbg(phrase); assert false; 0 } }
+        let found: u64 = text.find_from(phrase, at) catch { NotFound => { assert false; 0 } }
         at = found + phrase.len()
     }
     assert !text.contains("at the line of the diff where the implementation is or should be")

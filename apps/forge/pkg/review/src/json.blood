@@ -79,6 +79,8 @@ pub fn Json.as_array(v: Json) -> Option<Vec<Json>> {
 
 priv struct JsReader {
     at: u64
+    /// A repeated key is refused, as a serde-derived struct refuses a duplicate field.
+    strict: bool = false
 }
 
 priv fn js_fail(r: JsReader, why: str) -> JsonError { JsonError { at: r.at, why: why.clone() } }
@@ -270,6 +272,7 @@ priv fn js_value(t: str, mut r: JsReader, depth: u64) -> Json fails { JsonError 
                         replaced = true
                     }
                 }
+                if replaced && r.strict { fail js_fail(r, "duplicate field `$key`") }
                 if !replaced { members.push(JsonMember { key: key.clone(), value: value.clone() }) }
                 js_skip_space(t, mut r)
                 if r.at >= t.len() { fail js_fail(r, "EOF while parsing an object") }
@@ -430,4 +433,13 @@ pub fn json_opt_str(value: Option<str>) -> Json {
         .Some(s) => .Str(s.clone())
         .None => .Null
     }
+}
+
+/// `json_parse` that refuses an object with a key twice.
+pub fn json_parse_strict(text: str) -> Json fails { JsonError } {
+    let r = JsReader { at: 0, strict: true }
+    let v = js_value(text, mut r, 0)?
+    js_skip_space(text, mut r)
+    if r.at < text.len() { fail js_fail(r, "trailing characters") }
+    v
 }
