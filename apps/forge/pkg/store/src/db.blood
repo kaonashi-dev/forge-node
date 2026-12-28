@@ -113,7 +113,7 @@ pub fn migrate_to(mut conn: bsqlite.Database, target: u64) needs { std.sys.Fs } 
         exec_sql(mut conn, "COMMIT")?
     }
     if ran is .Err(e) {
-        let _ = try conn.exec("ROLLBACK")
+        rollback(mut conn)
         fail e
     }
 }
@@ -190,14 +190,19 @@ pub fn in_transaction(mut conn: bsqlite.Database, body: (mut bsqlite.Database) -
     match ran {
         .Ok(_) => {}
         .Err(e) => {
-            let _ = try conn.exec("ROLLBACK")
+            rollback(mut conn)
             fail e
         }
     }
     if (try exec_sql(mut conn, "COMMIT")) is .Err(e) {
-        let _ = try conn.exec("ROLLBACK")
+        rollback(mut conn)
         fail e
     }
+}
+
+// The failure that made us roll back is the one to report, not a failed ROLLBACK after it.
+priv fn rollback(mut conn: bsqlite.Database) needs { std.sys.Fs } {
+    if (try conn.exec("ROLLBACK")) is .Err(_) { return }
 }
 
 pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
