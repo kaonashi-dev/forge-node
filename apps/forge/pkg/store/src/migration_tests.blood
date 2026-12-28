@@ -1,0 +1,178 @@
+namespace store
+
+priv const T0: str = "2026-01-01T00:00:00Z"
+
+priv fn legacy_at(path: str, version: u64, seed: [str]) needs { std.sys.Fs } fails { Error } {
+    let conn = match (try bsqlite.Database.open_rw(path)) {
+        .Ok(c) => move c
+        .Err(e) => fail Error.Sqlite(e)
+    }
+    let made = try {
+        migrate_to(mut conn, version)?
+        for sql in seed { exec_sql(mut conn, sql)? }
+    }
+    bsqlite.Database.close(move conn)
+    made?
+}
+
+priv fn scalar_text(mut db: Db, sql: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql, [])?
+    cell_opt_text(rows, 0, 0, sql)?
+}
+
+priv fn scalar_int(mut db: Db, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql, [])?
+    cell_int(rows, 0, 0, sql)?
+}
+
+test "every table is queryable and user_version counts the migrations" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        assert user_version(mut db.conn)? == 34
+        let tables = ["projects", "project_groups", "workspaces", "sessions", "context_envelopes", "provider_overrides", "app_state", "agent_profiles", "worktree_shares", "worktree_ignores", "project_actions", "runs", "tasks", "task_deps", "attempts", "run_state", "orchestration_receipts", "review_runs", "review_findings", "review_feedback", "review_decisions"]
+        for t in tables {
+            assert scalar_int(mut db, "SELECT count(*) FROM $t")? == 0
+        }
+    }
+}
+
+test "review runs from before presets get the standard preset" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("preset.db")?
+        legacy_at(path, 17, ["PRAGMA foreign_keys = OFF", "INSERT INTO review_runs (id, workspace_id, target, head_oid, tier, provider, status, summary, coverage, created_at) VALUES ('r1', 'w1', '{}', 'head', 'base', 'claude', 'Completed', '', '{}', '$T0')"])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT preset FROM review_runs WHERE id = 'r1'")? == .Some("standard")
+    }
+}
+
+test "a version two database keeps its projects ungrouped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v2.db")?
+        legacy_at(path, 2, ["INSERT INTO projects (id, name, root_path, git_root, created_at, last_opened_at) VALUES ('p1', 'legacy', '/tmp/legacy', NULL, '$T0', '$T0')"])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT name FROM projects WHERE id = 'p1'")? == .Some("legacy")
+        assert scalar_text(mut db, "SELECT project_group_id FROM projects WHERE id = 'p1'")? == .None
+        assert scalar_int(mut db, "SELECT count(*) FROM project_groups")? == 0
+        assert user_version(mut db.conn)? == 34
+    }
+}
+
+test "a version three database keeps its sessions without a profile" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v3.db")?
+        legacy_at(path, 3, [
+            "INSERT INTO projects (id, name, root_path, git_root, created_at, last_opened_at) VALUES ('p1', 'legacy', '/tmp/legacy-v3', NULL, '$T0', '$T0')",
+            "INSERT INTO workspaces (id, project_id, kind, path, branch, managed_by_app, created_at) VALUES ('w1', 'p1', 'Main', '/tmp/legacy-v3', NULL, 0, '$T0')",
+            "INSERT INTO sessions (id, workspace_id, kind, role, parent_session_id, root_session_id, agent_provider_id, user_title, terminal_title, last_state, last_exit_code, created_at, ended_at) VALUES ('s1', 'w1', 'Agent', 'Generic', NULL, 's1', 'claude', NULL, NULL, 'Orphaned', NULL, '$T0', NULL)",
+        ])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT agent_provider_id FROM sessions WHERE id = 's1'")? == .Some("claude")
+        assert scalar_text(mut db, "SELECT agent_profile_id FROM sessions WHERE id = 's1'")? == .None
+        assert scalar_int(mut db, "SELECT count(*) FROM agent_profiles")? == 0
+    }
+}
+
+test "a version four database gives its projects no icon" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v4.db")?
+        legacy_at(path, 4, ["INSERT INTO projects (id, name, root_path, git_root, created_at, last_opened_at) VALUES ('p1', 'legacy', '/tmp/legacy-icons', NULL, '$T0', '$T0')"])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT icon FROM projects WHERE id = 'p1'")? == .None
+        assert scalar_text(mut db, "SELECT icon_image FROM projects WHERE id = 'p1'")? == .None
+        let _ = db.execute("UPDATE projects SET icon = ?1 WHERE id = 'p1'", [text("🦀")])?
+        assert scalar_text(mut db, "SELECT icon FROM projects WHERE id = 'p1'")? == .Some("🦀")
+    }
+}
+
+test "a version five database gives its workspaces no display name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v5.db")?
+        legacy_at(path, 5, [
+            "INSERT INTO projects (id, name, root_path, git_root, created_at, last_opened_at) VALUES ('p1', 'legacy', '/tmp/legacy-names', NULL, '$T0', '$T0')",
+            "INSERT INTO workspaces (id, project_id, kind, path, branch, managed_by_app, created_at) VALUES ('w1', 'p1', 'Main', '/tmp/legacy-names', 'main', 0, '$T0')",
+        ])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT branch FROM workspaces WHERE id = 'w1'")? == .Some("main")
+        assert scalar_text(mut db, "SELECT display_name FROM workspaces WHERE id = 'w1'")? == .None
+    }
+}
+
+test "version nine profiles keep their config directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v9.db")?
+        let insert = "INSERT INTO agent_profiles (id, provider_id, name, executable_path, args_json, env_json, created_at) VALUES"
+        legacy_at(path, 9, [
+            "$insert ('a', 'claude', 'Personal', NULL, '[\"--model\",\"opus\"]', '[[\"HTTP_PROXY\",\"http://localhost:8080\"],[\"CLAUDE_CONFIG_DIR\",\"/home/me/.claude-personal\"]]', '$T0')",
+            "$insert ('b', 'opencode', 'Work', NULL, '[\"--model\",\"opus\"]', '[[\"OPENCODE_CONFIG_DIR\",\".opencode-work\"]]', '$T0')",
+            "$insert ('c', 'claude', 'Bare', NULL, '[\"--model\",\"opus\"]', '[]', '$T0')",
+        ])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT config_dir FROM agent_profiles WHERE id = 'a'")? == .Some("/home/me/.claude-personal")
+        assert scalar_text(mut db, "SELECT config_dir FROM agent_profiles WHERE id = 'b'")? == .Some(".opencode-work")
+        assert scalar_text(mut db, "SELECT config_dir FROM agent_profiles WHERE id = 'c'")? == .None
+        assert scalar_text(mut db, "SELECT args_json FROM agent_profiles WHERE id = 'c'")? == .Some(r#"["--model","opus"]"#)
+    }
+}
+
+test "dismissals migrate to false-positive decisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v33.db")?
+        let feedback = "INSERT INTO review_feedback (review_id, finding_id, project_id, fingerprint, category, severity, reaction, created_at, counted) VALUES"
+        legacy_at(path, 33, [
+            "INSERT INTO projects (id, name, root_path, git_root, created_at, last_opened_at) VALUES ('p1', 'old', '/tmp/old', NULL, '$T0', '$T0')",
+            "$feedback ('r1', 1, 'p1', 'f', 'logic', 'P1', 'dismiss', '$T0', 0)",
+            "$feedback ('r1', 2, 'p1', 'f', 'logic', 'P1', 'up', '$T0', 0)",
+        ])?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert scalar_text(mut db, "SELECT group_concat(reaction) FROM review_feedback")? == .Some("up")
+        assert scalar_int(mut db, "SELECT count(*) FROM review_decisions WHERE decision = 'false_positive' AND reason IS NULL AND counted = 0 AND created_at = '$T0' AND finding_id = 1")? == 1
+    }
+}
+
+test "a failed migration keeps nothing of its batch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("half.db")?
+        // Migration 3 creates a table and adds a column before its index name collides.
+        legacy_at(path, 2, ["CREATE TABLE squatter (a TEXT)", "CREATE INDEX idx_projects_group ON squatter (a)"])?
+        let failed = match (try Db.open(path)) {
+            .Ok(d) => {
+                Db.close(move d)
+                0
+            }
+            .Err(e) => if e is .Migration { version, .. } { version } else { 0 }
+        }
+        assert failed == 3
+        let conn = bsqlite.Database.open(path)?
+        let version = try user_version(mut conn)
+        let columns = try query_sql(mut conn, "PRAGMA table_info(projects)", [])
+        let groups = try query_sql(mut conn, "SELECT name FROM sqlite_master WHERE name = 'project_groups'", [])
+        bsqlite.Database.close(move conn)
+        assert version? == 2
+        assert columns?.len() == 6
+        assert groups?.len() == 0
+    }
+}

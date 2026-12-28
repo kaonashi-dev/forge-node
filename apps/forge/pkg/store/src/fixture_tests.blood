@@ -1,0 +1,512 @@
+namespace store
+
+// `sqlite3 .schema` of a database the Rust daemon created and migrated to user_version 34.
+priv const RUST_SCHEMA: str = r#"CREATE TABLE projects (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    root_path      TEXT NOT NULL UNIQUE,
+    git_root       TEXT,
+    created_at     TEXT NOT NULL,
+    last_opened_at TEXT NOT NULL
+, project_group_id TEXT
+    REFERENCES project_groups(id) ON DELETE SET NULL, icon TEXT, icon_image TEXT);
+CREATE TABLE provider_overrides (
+    provider_id     TEXT PRIMARY KEY,
+    executable_path TEXT NOT NULL
+);
+CREATE TABLE app_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE "sessions" (
+    id                TEXT PRIMARY KEY,
+    workspace_id      TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
+    kind              TEXT NOT NULL,
+    role              TEXT NOT NULL,
+    parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    root_session_id   TEXT NOT NULL,
+    agent_provider_id TEXT,
+    user_title        TEXT,
+    terminal_title    TEXT,
+    last_state        TEXT NOT NULL,
+    last_exit_code    INTEGER,
+    created_at        TEXT NOT NULL,
+    ended_at          TEXT
+, agent_profile_id TEXT, launch_command TEXT, base_commit TEXT);
+CREATE TABLE "workspaces" (
+    id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    kind           TEXT NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
+    branch         TEXT,
+    managed_by_app INTEGER NOT NULL,
+    created_at     TEXT NOT NULL
+, display_name TEXT);
+CREATE INDEX idx_workspaces_project    ON workspaces (project_id);
+CREATE INDEX idx_sessions_workspace    ON sessions (workspace_id);
+CREATE INDEX idx_sessions_parent       ON sessions (parent_session_id);
+CREATE INDEX idx_sessions_root         ON sessions (root_session_id);
+CREATE TABLE project_groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_projects_group ON projects (project_group_id);
+CREATE TABLE agent_profiles (
+    id              TEXT PRIMARY KEY,
+    provider_id     TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    executable_path TEXT,
+    args_json       TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+, config_dir TEXT);
+CREATE INDEX idx_agent_profiles_provider ON agent_profiles (provider_id);
+CREATE UNIQUE INDEX idx_agent_profiles_name
+    ON agent_profiles (provider_id, name COLLATE NOCASE);
+CREATE TABLE worktree_shares (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    strategy   TEXT NOT NULL,
+    enabled    INTEGER NOT NULL,
+    position   INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_worktree_shares_project ON worktree_shares (project_id);
+CREATE UNIQUE INDEX idx_worktree_shares_path ON worktree_shares (project_id, path);
+CREATE TABLE worktree_ignores (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, path)
+);
+CREATE INDEX idx_worktree_ignores_project ON worktree_ignores (project_id);
+CREATE TABLE runs (
+    id                        TEXT PRIMARY KEY,
+    project_id                TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    objective                 TEXT NOT NULL,
+    brief                     TEXT NOT NULL,
+    brief_version             INTEGER NOT NULL,
+    controller_session_id     TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    integration_workspace_id  TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    base                      TEXT,
+    status                    TEXT NOT NULL,
+    revision                  INTEGER NOT NULL,
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL,
+    closed_at                 TEXT
+, parent_attempt_id TEXT
+    REFERENCES attempts(id) ON DELETE SET NULL);
+CREATE TABLE tasks (
+    id            TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    title         TEXT NOT NULL,
+    spec          TEXT NOT NULL,
+    acceptance    TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    allow_subruns INTEGER NOT NULL,
+    status        TEXT NOT NULL,
+    attempts_used INTEGER NOT NULL,
+    revision      INTEGER NOT NULL,
+    feedback      TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE TABLE task_deps (
+    task_id       TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    after_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, after_task_id)
+);
+CREATE TABLE attempts (
+    id                 TEXT PRIMARY KEY,
+    task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    n                  INTEGER NOT NULL,
+    session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    workspace_id       TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    branch             TEXT,
+    base_commit        TEXT,
+    provider_id        TEXT NOT NULL,
+    profile_id         TEXT,
+    read_only          INTEGER NOT NULL,
+    phase              TEXT NOT NULL,
+    outcome            TEXT,
+    lost_reason        TEXT,
+    summary            TEXT,
+    verification       TEXT,
+    result_path        TEXT,
+    reported_head      TEXT,
+    dirty_at_report    INTEGER,
+    files_changed_json TEXT,
+    integrated_commit  TEXT,
+    created_at         TEXT NOT NULL,
+    settled_at         TEXT
+);
+CREATE TABLE run_state (
+    run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    key         TEXT NOT NULL,
+    value_json  TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    updated_by  TEXT,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (run_id, key)
+);
+CREATE TABLE orchestration_receipts (
+    request_id      TEXT NOT NULL,
+    caller          TEXT NOT NULL,
+    response_msgpack BLOB NOT NULL,
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (request_id, caller)
+);
+CREATE INDEX idx_tasks_run        ON tasks (run_id);
+CREATE INDEX idx_attempts_task    ON attempts (task_id);
+CREATE INDEX idx_attempts_session ON attempts (session_id);
+CREATE INDEX idx_runs_project     ON runs (project_id);
+CREATE TABLE "context_envelopes" (
+    id                TEXT PRIMARY KEY,
+    source_session_id TEXT,
+    target_session_id TEXT,
+    summary           TEXT,
+    instructions      TEXT,
+    artifacts_json    TEXT NOT NULL,
+    git_context_json  TEXT,
+    created_at        TEXT NOT NULL,
+    run_id            TEXT,
+    task_id           TEXT,
+    kind              TEXT,
+    in_reply_to       TEXT,
+    acked_at          TEXT
+);
+CREATE INDEX idx_envelopes_source ON context_envelopes (source_session_id);
+CREATE INDEX idx_envelopes_target ON context_envelopes (target_session_id);
+CREATE INDEX idx_envelopes_run    ON context_envelopes (run_id);
+CREATE TRIGGER envelopes_follow_session AFTER DELETE ON sessions
+BEGIN
+    DELETE FROM context_envelopes
+     WHERE run_id IS NULL AND source_session_id = OLD.id;
+    UPDATE context_envelopes SET target_session_id = NULL
+     WHERE run_id IS NULL AND target_session_id = OLD.id;
+END;
+CREATE TRIGGER envelopes_follow_run AFTER DELETE ON runs
+BEGIN
+    DELETE FROM context_envelopes WHERE run_id = OLD.id;
+END;
+CREATE INDEX idx_runs_controller_session  ON runs (controller_session_id);
+CREATE INDEX idx_runs_integration_workspace ON runs (integration_workspace_id);
+CREATE INDEX idx_runs_parent_attempt      ON runs (parent_attempt_id);
+CREATE INDEX idx_attempts_workspace       ON attempts (workspace_id);
+CREATE INDEX idx_task_deps_after          ON task_deps (after_task_id);
+CREATE TABLE project_actions (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    label      TEXT NOT NULL,
+    command    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    spec       TEXT NOT NULL,
+    pinned     INTEGER NOT NULL,
+    position   INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_project_actions_project ON project_actions (project_id);
+CREATE UNIQUE INDEX idx_project_actions_label ON project_actions (project_id, label COLLATE NOCASE);
+CREATE TABLE review_runs (
+    id           TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    target       TEXT NOT NULL,
+    head_oid     TEXT NOT NULL,
+    base_oid     TEXT,
+    tier         TEXT NOT NULL,
+    provider     TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    stage        TEXT,
+    summary      TEXT NOT NULL,
+    score        REAL,
+    verdict      TEXT,
+    error        TEXT,
+    session_id   TEXT,
+    coverage     TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    finished_at  TEXT
+, preset TEXT NOT NULL DEFAULT 'estandar', branch TEXT, tree_oid TEXT, diagrams TEXT NOT NULL DEFAULT '[]', auto_approvable INTEGER NOT NULL DEFAULT 0, swarm_size INTEGER NOT NULL DEFAULT 1, schema_version TEXT NOT NULL DEFAULT 'v1', sandbox_run_id TEXT, agent_sessions TEXT NOT NULL DEFAULT '[]', request TEXT, proposed INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX idx_review_runs_workspace ON review_runs (workspace_id, created_at);
+CREATE TABLE review_findings (
+    review_id   TEXT NOT NULL REFERENCES review_runs(id) ON DELETE CASCADE,
+    id          INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    line        INTEGER,
+    end_line    INTEGER,
+    severity    TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    rule_id     TEXT,
+    confidence  REAL NOT NULL,
+    title       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    evidence    TEXT NOT NULL,
+    suggestion  TEXT, lineage TEXT NOT NULL DEFAULT 'new', hypothesis TEXT, kb_ref TEXT, reachability TEXT, reachability_trigger TEXT,
+    PRIMARY KEY (review_id, id)
+);
+CREATE TABLE review_feedback (
+    review_id   TEXT NOT NULL,
+    finding_id  INTEGER NOT NULL,
+    project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    rule_id     TEXT,
+    category    TEXT NOT NULL,
+    severity    TEXT NOT NULL,
+    reaction    TEXT NOT NULL,
+    created_at  TEXT NOT NULL, counted INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (review_id, finding_id)
+);
+CREATE INDEX idx_review_feedback_project ON review_feedback (project_id, created_at);
+CREATE TABLE spec_runs (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    stage      TEXT NOT NULL,
+    meta       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_spec_runs_project ON spec_runs (project_id);
+CREATE TABLE codebase_graph_nodes (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    id         BLOB NOT NULL,
+    kind       TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    span_start INTEGER NOT NULL,
+    span_end   INTEGER NOT NULL,
+    line       INTEGER NOT NULL,
+    end_line   INTEGER NOT NULL,
+    lang       TEXT NOT NULL,
+    signature  TEXT,
+    git_oid    TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+CREATE INDEX idx_graph_nodes_path ON codebase_graph_nodes (project_id, path);
+CREATE INDEX idx_graph_nodes_git_oid ON codebase_graph_nodes (project_id, git_oid);
+CREATE INDEX idx_graph_nodes_name ON codebase_graph_nodes (project_id, name);
+CREATE TABLE codebase_graph_edges (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    src        BLOB NOT NULL,
+    dst        BLOB NOT NULL,
+    kind       TEXT NOT NULL,
+    weight     INTEGER NOT NULL,
+    PRIMARY KEY (project_id, src, dst, kind)
+);
+CREATE INDEX idx_graph_edges_dst ON codebase_graph_edges (project_id, dst);
+CREATE TABLE kb_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    file       TEXT NOT NULL,
+    section    TEXT,
+    content    TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+);
+CREATE TABLE sqlite_sequence(name,seq);
+CREATE INDEX idx_kb_entries_project_file ON kb_entries (project_id, file);
+CREATE TABLE sandbox_runs (
+    id             TEXT PRIMARY KEY,
+    review_run_id  TEXT REFERENCES review_runs(id) ON DELETE CASCADE,
+    workspace_id   TEXT NOT NULL,
+    targets_run    TEXT NOT NULL,
+    targets_failed TEXT NOT NULL,
+    stdout_excerpt TEXT,
+    stderr_excerpt TEXT,
+    exit_code      INTEGER NOT NULL,
+    duration_ms    INTEGER NOT NULL,
+    started_at     TEXT NOT NULL,
+    finished_at    TEXT,
+    error          TEXT
+, unapproved_hash TEXT);
+CREATE INDEX idx_sandbox_runs_review ON sandbox_runs (review_run_id);
+CREATE TABLE sandbox_approvals (
+    project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    file_hash   TEXT NOT NULL,
+    approved_at TEXT NOT NULL
+);
+CREATE TABLE codebase_graph_dirty (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    PRIMARY KEY (project_id, path)
+);
+CREATE TABLE review_decisions (
+    review_id TEXT NOT NULL,
+    finding_id INTEGER NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    rule_id TEXT,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT,
+    counted INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (review_id, finding_id)
+);
+CREATE INDEX idx_review_decisions_project ON review_decisions (project_id, created_at);
+"#
+
+// gzip of that database's main file, hex: written by the Rust daemon, WAL mode, empty WAL.
+priv const RUST_DB_GZ_HEX: str = r#"1f8b0800000000000213ec57c16edb46105dcab6e8c876e4387118a756bc760b544283a8b4d102412e51652670ebca8d
+24a3892f8b35b956694b244bae5cfb54c8358aa2fd819efb19fd819e7aedb15f904b7be8a59746a4c825b924e3a08702
+05df85bb336f77963b3bb3b39d67bb3a25f0c8b40798c22db0080a05f01842004001007008182c00c034601000001b20
+1b05f0e0fba599f1c0f2cb717fbffc77f9aff21fe597f3bf942e4b9dd99f66915828fe5afcb1589df979e6e3e9dfa70f
+a67e9baa17fe2cfc202c175ae0bfc1c5876ba254ab0997ef527cd827b8470c8a2cdb3cd2fbc489f6569a6da5d15560b7
+f1d1ae02a33a582d4108a1aec108bacaf32efcacbdf369a3fd027ea2bcb8efb22cdb3cd53562235d63acd65e17b6f677
+773d8a8107849b284a2167441dba8b4616a65fb8144f83ed9e838e1dd3c8186c9c86194914d52698120d619a4029d51e
+c1a2b45713806e68e4ccf9b2af5382f0909a6e1f457707c9d1fe5d724f94e48a30bae6b275ed6cac3a262a7550cf3687
+96dfbb33d9f29dd6b6f21cf23cb8d782be0456272d4f8574adf6a892b5c608dd4172b42f8dde59754fc6c594bbc9516d
+b4773b7232a23afe64241f8a90c7b39d11f3c348784b943ea80ba3f782bd24c629e99b167110c5768f50d5342839a34c
+becc6d6b7c0874f16a77b9b1b0ea3190431c47378df13e8f84bbe96b70cca1ad126e9e5b196bf08664adc16384d770bc
+224af58a305a0e9630513ac8364dea776e726623b489075cb3be0256c79ab02de38e286d5584d10a6fcbc23631026b62
+ba358f9864cdd384edf525517a58114665dede57a67de2585825bea4986e32e07226038dfb77b745e9e17ad81a33e207
+0d93cc70f678f6c41e53b0587d656f6bb9283d5d4f8bd2d06c9bacbdb475eb8a8364d69ebb38b8294aebebc2e5d76e48
+330d6b9522a1bcc1141b7c206766f863a2d2c4040fdbca13a5adb49a4a27c85d555dab8d77685bd955ba0a6c2b9d6e7b
+a73949e727ba11b699901ddcfc9fc280fbad9d67fb8a473cb4b1a1322abb3206d8c03da2a1c373842d0beeb4baca53a5
+9d7d23c4125163a928edd7d33cc2c5309239d1b56f1edc10a57a5df876cef50f47e004b3516f71fa14a7a5fa8d4b2be9
+aef38327e6ba66a3d36c6c4fb69bcb94de74af9fa5a384f7dd190e06d83e8730c171bae1507ba852378e633a6c53fd08
+ab94150391bff1483d9d06cef1686c8298c3799fd7178b52b392e6f320f1c87eebc6e5e3b228552ac2771dd7c3bedcff
+2e46fde98bdfd48de17416e225b99105f89bc460f256da667f726965c6aa4d8c7f7f26625752b2ada0ea0aca4de6dba1
+436c4475ca96cc7494d803ddc07da667ba3e76287228a6917131c32e899cb9474b7389938c72a573e597a85a84e2914a
+35f97a5152d6520b4fcbf25687e4a0591e2c88d2da9a30aa7935be2f0f1ad7a395bd2f9e9cba13729e7ad24e717f48e2
+51d19c2f4a9fcb1965a7e70ef394d8b6ae8d53212f5b18adce89922c0b23d52f3f630c5e321f2f43637a584d7f7e707f
+96f4bc0847fe5456e4fbf71adaf45bd3f5c29506c87e6beaa225b8a9e2d20cd7df8eff2d24d5dc4e72a2786dc51d905a
+7b5c90b1cb35fd5eede9345c3eb268c9ba3243a1625ac448aaeeefc3f89bc60b82f140be8c98bc38c6790300f0e40000
+f0fef85d7d6f1300b0faf6c2f8bdbb0872e4c89123478e1c3972e4c89123478e1cff63fcc3ce1d9c0008044110ec8f72
+1ef833ff58c52c3cadcaa29965a7fe07000000fd0f000000e87f00000040ff030000006feaffbddaecff00000060ff07
+00000096eeff11000000f049a7fd1f000000feb4ff4ffb3f000000d8ff01000080e5f7ff00000000fb3f00000060ff07
+000000ecff00000080fd1f000000d0ff00000080fe07000000f43f000000fcbcff1f577554c3ff7f000000f0ff1f0000
+005876ff07000000f43f000000e0fe1f000000b0ff03000000faff66d70876e336ae4bd95e466b5b4ae3ca63b7de6a64
+dbf1325a45a55d14300c3795d76c2058916a4942e34b9911395ad1e2920c6756b10e4db1b29c2040da6b6f05da0239f6
+d814bde50b0af4d88fe8b1d7d61c922487e470d72ada4bf9805dcebcf76666e6bd37ef0dde4c0d35d450430d35d45043
+0d35d450430d35d4f05f7cff7f457adc901ecffe75f6b733ff9af9cbcce3992be77f737e6ffa9fd3df4c7f397ded8d3f
+bef123f96ff262f31fcdcfcf7d74eec6d93f9c6d4dfdb951431e8e9f493268b7a597b729dab5b1e7bbcfb04149fc9dea
+6d6a2bdb1adc5e79b8a6c1180b3b2d0821b44c98856dedc36df8d3cdd50f56369fc2c7dad32e6372d000e799d637b6e1
+faceda5ac8e1bb2ed53d44f74b38e0cefaea931d2d64ec5b540f98335d8504c3c7886253475434868d08d55d0f3b2117
+c7d1eac60bd3fbbe3bf474cb640cace1a6f6136d535bef695b3c13e958a60237d6e1236d4ddbd6e096160d072dc375c2
+b9b1a26e0d501f338472bc7143068b8bd2c90e13f627ae7f407d8c75b28f7c4c72d5794ef439625103e5d28fe76c9939
+b916d7955f516f65abb7f228127daa9e32e912ea238afb47e554ec048b65335d5ddfd6ded736730c9e4b2c6ab98e9021
+a35f5e73cae8f27519dc57a4d18ee598f8b9653ed7511f3b54f77c77cfb231d103fbe351ed48b0a169c1d5f547da8750
+d0920dff4a263c09763cdf3db44ceceb96d90d4dbcb7b1b616f4babed15bd9d2944f1764d053a4515b34afb8071efddd
+686ec249c5cdc64c4ab90f9b6043911a6c78f2b16d51aca32175593ddfa9cad7bf737c735e068a229d9c6176ca53f9da
+55ce4af3332a7313624b8d272f32b39c2b29b5b5e7d818b249871e25f511c8ef13fd19711d71e39c1b297809c375f6ac
+be6e5a7eb89df1f764a0b6a5d174a2e3782b853e22ae5d292895e70b7499bad6bc2f52eeb7ab54c97b255de5eb6074f3
+1a53e571a84a9ecad72e97f9fa8836a9bfc9a8a85ac0b97dfcecaa0c96dbd2682e1125c18458ae4398c78f2b970a92e4
+d8a291d98e8d09b0c3e24b540de4e95c91c1ddb634ba5a1ccb433e7692d164f1682163d96821253b9e0d6470af2d8d66
+8be3055e9d78c8c031a6291e32e12d0c9950d8ea2ecbe0de4276b47490d85852ccb9c27845ee68bc9490dae8abf1eece
+35c1fb0b22ebccf476272dbf75f7db133652d3f2f9e3c125192c2c482f6f25d133a4a4a51667c2d753c2f5d739b26482
+66c19027089c9bdad6f6e66a2ff23b0796931db3645764626bf5f967d7478e91b2a6be6d801cd4c7a6be7ba423cf1b1f
+44cb9c9b6911cf46472cea85ee6df9cd26e8b5454a4aec528d4bdf3af974969d25bfd8600a8af1f1f74d5e39315aa01a
+a176b2d60eab1594eaff7554243aa5da5cf011a832b7f943a6cc94e2558b8e8fe98938d349e95849ac4dc2666a104382
+7d9d5a349d724aa3d81f580eb2537a4a63c7644211e5da959da5f1738bea866be2ccb1aed4ce446742936309995a5dfe
+04912c0ada68e818fbbae10e06c88991bb886086b26868b1ea4c1368f3c2438fe7856bd3d5a4383bb82883f97969a484
+279d189f1466f8f34d8c8e6cf6001f09edf410d9439c8f73bd0b4df033b5229687ca740fb1ef5b66e0008bb88ba36be7
+65a0aad2c888637a8ea388b9908fed393aec880f618595951db2326b5c3e53e53762a7a9df894b6797a7266aa0c6a533
+f5fd7f0d35d450430d35d450430d35d450430d35fc7fdcffcf4a4f1ab3dfccfe78e6eb8bbfbbf8d185bf4f7f3dfd6bf9
+0bf9e74dabf9c3a93f4dbd949e341a8daf1a5f05fc177edf88e033f88e0ce6e6a42f6fb0fc853f7448f07b9b4b8f0498
+342979fcd60f6470ef9ef4e23dd6c4f58d7dcc2e3c83e49c8f0d6c7994946355aedb729e68201f7f3cc424c93997de9e
+20dbc63e845557e99878ae43b03e207d0f1907f0e1dac6c3096eb98ed53b2c0d76a2c66209d35c49e1ddbc80b8345850
+1f9b8c0da45a75c57c808faa96c6d269d1055e1919fb41b6148a6f99879ec9d6bd7b94cd78c658444bbbcde4be60275c
+663798a9d25296d5aaac15a2140fbc206b1597963efbc5f7597afc571f84b9c6081f7fbb7ca631c20a93e382dc1c45e4
+20d1c5188d04bc952a716001ca65cbe5aa33a3be6ee2bb98db2ff423cce9f33de5ee4af8347736715c20e673a0b0d430
+3219ea62173e46a6ee3af6d138b979fb888cbf557087d4708b57df5136de2554f73122ae532492e16080fca3f296afb6
+8cb56719cc1d952c810cedecb31c9ee8b97eb06bf63132f344d3f2e9918ea81e7215ee07c22707c63e72fad80c3774da
+d87228eefb6c47c6fa113ef3113d46c194da45ae96a22e57dd0eb08d63628fe86a525c1cf9ef32bff8e22edbb2092129
+bcc36dda040d3b259bf1f4fb10ed51eceb716fa7ef87f36651775dbe77a5a5284b4df00054c9299211514ea6ba320040
+fadc48e443c25914e452eec9ca9d58369efc071185bb002b35150f1bb08a011906f628720c2c6018b826aeeec1b6dd4f
+7432dc65870a81f7a4880e495527713019126c0a3af1f1a195444001cf1ec6e62e320eaadfcf954c60e899228696727b
+b109eecf89ec2558b7ae06ffb74f71f812c044f7f69384c049debeb9bb018b75886165b771dcb1f05e96672cb39e3dba
+54870bc375a8ef06a740fe76f894d13676b6413f7ce43d6dd02d44b39290c419fb1801f1463d81808a1142dcf9d03327
+67366c9794f2c617d7d1d57fb455456f48e39d2c10a3323aa3c8405b92460bdcf31df6f2d3ea3baecf3fe2c9e26f953e
+e5296b19bfe6c9d2b8373def759a606ba9ea790ed7ad9ac7dc3cbe745b064b4bd28ba7fc43d7889eafdf287fea1a5161
+e77ff994d5703dfcda0fd84ac26b3add2e1b526929a3e6db3278b0288dd4a272c367bdecbc95c35d173d572d6bcba936
+c4974ce597b764d05b94466df13c723616a217c426c6b71b330de5c1cd2678b238d6c0c296ba9aefeadfecdc310d0000
+0cc33004e14fb7347ad82caa4ccbff3f000000f0ff0f000000b0ff01000000fb1f000000b8f8ffa7ff03000080fe0f00
+0000d8ff00000080fb7f00000040ff07000000f47f00000040ff07000000f47f000000d0fff57f000000d0ff01000000
+fd1f000000d0ff01000000fd7fec19416edb4650b463d2918318286ab0456a988981c6849d1aaae3b6aea33892b4b255
+cb942dc96d020460696aad30964985bb4a62344520db2d7ae8177aec0b7ae8b9b79e8b7ea2d7de0b74499224c925e55e
+7ae30086b933333333b3b333033b830c32c820830c32c820830c32c820830c32f8dfffff3ff5418e9fa8e5aefd35f9e7
+ec2fb35fcf4edcfce926b8717c6371e6e799bbf95faff7a77f9f3ee0fee054f66f76345163cb53bf4d7d98fb31077260
+e6ada323576cb3fcc13293d3f42e7c8d5ef4350c6565880dfb2c9bf0a5065fc9c7e4a4e93d2417620890cb4dfd63a919
+31071cbfb5c88ceed9825ad79735873a925f19e6091a282a0c212b95162875805097aae0b1902a213425214410967c8a
+ac755704d5840a865d59c1e2fa3ecbd717af08c5565e081dca975293e31717991f54ac1cf5c31e863e4baeb39d52b901
+a2fee405025a5708a0031e7784fd567dafd47a22ec82272b364bd86f87456a929fc3464368811a6801a902da01175ad2
+baa2157c153400b15c29b52ba52a707461c5ec411c36e7e972e8cfa0d2950dad9b463f521074e91733bb1cbfbccc7cb7
+67873f308de750c5b2a262cdd051ec588ca42146a453919c084f6c5c1a5c9eb149e82b47b02fa485a81aa7a78ade4da1
+9e680e29998a06504da70e345d878e745dea806dd08a331848b33292ca10146d547f5e3c7fe73ec76f6c30175bf66d18
+a6fa0c226c2a963a52c22ad4061825630b91bb49e671afc8842f8610d9379016a4aaf4c95b70c8292c26440372ed503e
+453d52b12742b9d12ca7479aa626541fc252e0d98aeb8298170b6b2c0f16521ff65097112656e482ffb96afd79945f58
+602e0ba3f724d299969951dbef4cb1ba95ed428a211fb9d93c94ea0787e12695286c9528f51a823a5f716bb5d26c342c
+a55293143210dfee717c8578369fea997b8ea1b7a8ce992277855b62b131aef9c79516628887c6171cbfb6c08cdef7fd
+c70a3a91bb708064e51843d33f3ea03c8e710a3e10977d9ab064131d66e2af51278f639e19cdf906158ce1e90087e685
+87d9a44cd2bc81498f161d2fe2e90ec76fce31233e986a432bbd8a0975ec29b4509fd3c38c66f4ad3983234ab4cc7dbb
+cdf175624e8c9ad3740c7bee4b0e2629a1dc4fb69ac81fd84d245be68735528fc4fc42d4bc6ae8d834acb72823881011
+b3d06bc9b669e650c434d1323bba0db85beb73d3e793d8d47a3d48b2f212f68d0144f2316136ec416b6f0c6e836bd5b7
+ad9e9ac426946a1dd0f2c6856b385f06db75c96e362ea1d66aee099637f035967d3dc2573b64fe582256672c0acd46f5
+23adbb990752f57ca7cadd2ace4f5f96d27c7403f27e5de5ab979cb8bf9efc7ff5d9e6883a5e6f3be3b4245505640c4d
+1586b21d0acb123cdcaf5a6ed2a968838ebb654485ed3135de66925828957a85e3575799d18c5f6541728836ca9577a9
+428bf0bb4f8a8e60c9714d7c53e6f87562ef76823dc7554af6fa1893eeea956c920a5d7c534ab7ee5c0ea5667a8c7547
+24c53a75d962e911cb1faea635784a855ca0501b174fb7ecfbfabe676f24140385f82cb287dca1e877e83d71ecba4845
+65f385f7e0641a1a9205d03c8be95f716ceb88b46d7722c6688a89b56332e290fc1c197acad2d2d3b09f3e872d5010df
+79929727e7dd84201c953dee1269a1c535212ab2e80dfa673236042a2af524e29243cb8b5f3e64f97b73cc59b4e5bb93
+defafe34b9cf7b1b4674a205ab855a24754f4635438f6af7b6bcf327e983da6b9291011d2aefa70f587e759ef986b661
+a5d03baca71bb0d8a80dc04dbf78b0c9f277790645b61bbbe7d81f73893b8ddf9342bb4cd08b76d7595ede487b8fc93b
+bb5c48c67ffc2f3b774c0340084541704b28e870827f6fd8e02e332e36ef83fb7f00000070ff0f000000e87f000000e0
+53fd7faa5dcd6ae87f000000f865ff03000000fa1f000000d0ff000000c0a396fd1f000000ecff00000080fe07000000
+f43f000000e0ff3f000000c0ff7f00000080fd1f000000d0ff00000080f7ff000000e0fd3f00000060ff07000000f43f
+000000e0fe1f000000b0ff5ff6ac60b76d23889a892b058ee1f6521039145ed4075b300b440723bd04852c33a91d454e
+64b9b51b04c48a3ba6b69696ccee4ab28b5e9cba0d7ae9b93df723fa07fd90fe406f057a6b4892f48ae64a2992f6c439
+71f7edeecccebc995980a594524a29a594524a29a594524a29a59452ca3bfaffbf7c636f61b9bbfcd1ed5f6efd75ebb7
+ca1f955f2b1f2efebdf8fbe2f31b7b377f7effdb953f574e173e5df958ddf772cfa99a5b5bc6e53d897b03707d023d2c
+c0f1380efa0e100f44d15ca7d9b11b5d1b751bdb2d1b15ad401b4b08211470ff6b70a54309eada475dd4deefa2f661ab
+853af603bb63b79bf641ba466c505243fb6db463b7ecae8d9a8d836663c7b6a27304775122dbadfdedec9c182542ce40
+4f2923093a65438c4e807afd78fb6ebb6b3fb43bb9054f3abb8f1b9d63f4c83e461b57f7b1429bac50b51569a82dd52e
+3ff82a72e6ab669133994f4014cd3d9ee5cc6845ce99af6afb55736dcdf8e94ea487c398c2c4e1232694cfc6d4a90a90
+1c46539f647e892ffa7f5de26d19a1d8ffaf631e60d9d7a30c0f418f8a00334748cca5862fd10288d4172f1850969e5f
+bc00187192459a1330f36658483d86e588438cc6931e958e4f89668b96e334e4b5775c35efad1a17ef5146e08c923347
+04e0466472d250a513ad8407bbed1dfb0815ae0d239a4daaea6af5a38a69af1a0b911ef1624025387824fd68ac1c54cf
+3e1fbdbcf365d55c5d352e8d88ae19907dec4d1153d19b679192039123ac775bc024f6401bb221488cb4a8cb014b200e
+9645e8282085e852ede2f61755b3b9695c6c65814beac00900e961f7340d496e7af75a1035fbc2dbe6a069fe5c995ebb
+7f58319f6eea829b5750cf4d7cfe5da75b3537378d1f9ea9452f8573c38745c5efcac2c86fc92c25c54e3fa18c50e645
+7871162ad4783b6ebc56e5010f3865b2c8123e1a406ca69ad02e96e0f9fc5c5704600c9c4a1dcc01bb92fa6c3ee37230
+72fd119340aef904edd80f1a87ad2eaa179494ccd796e2d7d795e5fec19b7022de219c7a6ec2fe1e75224efc3899e244
+02e7863b859c48c0799c5043aaf4d2376c501a02cd89bbd2a58a60a58da4e75f6b1fd3c01c4ecc619486863e3ba10498
+0b0875ec462bb749523998d14c7b3e399f714518a74717737ce47920621a4716453ec11e4c2fce98b9ce60b26ea1fe79
+e0cb3e082a925da73d87c349320833a38f7b74103aeafa942339f53ce08a0b744c8f187e613cad9a9fad19179fe46b70
+d4c9263e3f150176d5475c53577da77728b5376e681992afbc5b4f2ae6eeda9c2c8b1bab32d8fe4f9f994a8b55edd667
+5db66a66d249cc3d907a46f50193f41d5448c8f0d1aae2298d814fdfe25a2b08a9cab54f3289e548e8f72baf0355ad18
+0d87989febb7b93ecfb685d9174f8f8113eacafc69c0b9cf0b948010d46757452f4dec31f0d4aa392d42d33fa9e82b3d
+64c94201070152979d20246604f3750bf538666e3f493fc9218e493c24147b1c0f85ee9867cfd72d14d2dbc141189790
+bbfa6e75d7426282f9d011f41b98d5d49070fb30c4ce1878e82e9df6717ddd420233d2f3cfc23c7032bbb1074c3a89b7
+675bcfe1c50844eca8d06b7ee08b592df76eed1f76ee980600000061987fd733b1b3754120d8ff03000080fd3f000000
+20ff03000000feff01000000fd3f00000060ff0f000000d8ff03000000fa7f00000040fe07000000f91f00000090ff01
+000000ff7f00000080fe1f000000b0ff0700000096fd7fec5cc16ee33610b59ac44ab5dd16285ae858e66020c23a088c
+c058147b281c471ba4eb3889e3ec269b4db4b4c8d8dc389243d28917058a2adb768f05da5bffa6c71e7beea9f7fd8846
+94624b12e526407ad39cc49999e170f86646ba68e643e18bc261e1c187073ded6fedc5c7dafc1ff3b5e23fc55f8a9f17
+0ee7fe9ab9f8e8f9cccaecef733f7c5a9add79f89b6f33bb53b80dbd1b61552f9594f72b1c76fa98410775dc9145870e
+8b3e1fd45b66ad6d82766db56182a8042c6a000040108852dbdc6f83edd6c666ad75009e990765a144f105c197be9945
+50a8d4329f9a2db35937772362b6489001b69a60cd6c986d13d46bbbf5da9a1978b974e9291b401b0b278197e6561b34
+f71a8d408343dac59cf99ec0748d1348fa18c9341847ee905b7864633ae042632cc0944a047844b865bb0803411bcdb6
+b96eb6126ed190424e5cc73a63d94a8c43ca31b2200719f19f1087b0de58251204a52e8ddf83560643070e06d4bdc0c8
+ea41d6136cc37bd953f5e565e5ca8e5d7da009fb2cc5782505c1581c226140dd37d8e6931b8ec0207adba1ded4ab3e21
+7d1c442ccdc2f85090c7c59a5123457d6f59291007e1113bef138e2d38e4ae585ba9d8ad4a8a75c4bbaafea4a4785f0a
+1b8226663e42ad00ad51d661989f8de69ab90f320cfca3c6eb275615c6ecaf052c0a52fd1f0bf29bb3a2bebb94959d30
+20846dc288eb30ab92e4c0b93f0bf37efbf0ec37aa5ead2a574444eba3bf0319b6ba140e7a162294bf95f18e63d1cb34
+d2608a5df05d813480dcc75046354511ba38d9b22ccc0ccd583f2dea87d5ac74c9c2b72a526e510bd2f6f8a4a83f2bfd
+173a056a2ad1d5cb4faa8183ef90aad71714efab31364f3b1676382598593727f0ab67c2de4fa133c3c4cfe144144f88
+2f37b6eda2fee89172100034889ee1f32176ece4f2451ca671e1a203cf7099e173e3eaa8a3ea0b0bca4f73c2e764f7c9
+d3f398a7687c49b8dff4d4e8add6f6da5b1bcd7acbdc349bedf2bd424ba42c135a0cdb7ebb8f3769db7538767896893b
+a436ce7268530cc3d9201f1e78342014b38882667c0f557da5aa780b63b804a8c4a88b9985184fa055f0db29c0248cfc
+8cc80ce390418c1bebafef504081ff8a8cbb7bf5ad25facd8f8f65fd46e8c878ad69fd268cf95e41c1a80d425a6d6cad
+265f02189f223d250eca06d42526dd1e8f01fd96cdec3a26711b65b183a1199e722c92e99512b0705c8499e557672255
+42b093818b8995041842188fc7d7343ced48d59f5415af228da14bb8e5122473b63d358cd0f0769184ca86a7bc9a9610
+7f1ac89c6d4d8d448c9e5b8521a6cdfae11d4a25d8a122e3360b05e5d83fccfbbaac54848e8cb739ad54c2a0efb55422
+9dfbcec5307dac0b28664ad9003a9678d3ce2824a180c5f66905ef3347d5cd25c5fb7a0c95d46b5378fa24bf93824b96
+a59fb2a42c0e99c93430deedf7557d6949f939789d4fda25d7af63f79cde25fac14650c63708224ed797a6f3739f08b9
+dea88be9801287cbe2a0c3bef8148ccc57c871d7a56fe503f90253c2a5b29be34b77c190b94e6c880f1d8ed367076be6
+d3da5ea30d2aa9812d711bebd6e3749723c9bd6ed40ff3ffffe594534e39e594534e39e594534e39e59453feffbf7fdb
+b7831a0000180861fe5de38257ebe2c206000000f8ff07000000f47f00000040ff07000000ec7f000000c0fd3f000000
+a0ff03000000fa3f000000e8ff00000080fe0f000000e8ff00000080fd0f0000000c02613c3ac500200600"#

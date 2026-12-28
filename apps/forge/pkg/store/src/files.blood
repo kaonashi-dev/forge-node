@@ -1,0 +1,69 @@
+namespace store
+
+priv fn open_reader(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    let conn = match (try bsqlite.Database.open(path)) {
+        .Ok(c) => move c
+        .Err(e) => fail Error.Sqlite(e)
+    }
+    conn.set_busy_timeout(std.time.seconds(5))
+    conn
+}
+
+/// Every managed worktree path in the database at `path`, read without migrating it.
+pub fn managed_worktree_paths(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let conn = open_reader(path)?
+    let read = try {
+        let has = query_sql(mut conn, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspaces')", [])?
+        if cell_int(has, 0, 0, "workspaces table")? == 0 {
+            Vec.new<str>()
+        } else {
+            let rows = query_sql(mut conn, "SELECT path FROM workspaces WHERE managed_by_app = 1", [])?
+            text_column(rows, 0, "workspaces.path")?
+        }
+    }
+    bsqlite.Database.close(move conn)
+    read?
+}
+
+/// Copy the committed state of `source` into a new file at `dest`, as `VACUUM INTO` would: the
+/// source is only read, a WAL beside it is folded in, and an existing `dest` is refused.
+/// bsqlite has no `VACUUM INTO`, so this exports the whole image, which it holds in memory.
+pub fn vacuum_into(source: str, dest: str) needs { std.sys.Fs } fails { Error } {
+    let handle: u64 = 0
+    let opened = bsqlite.c_bs_open(std.bytes.of_str(source), bsqlite.ABI_READER, mut handle)
+    if opened != bsqlite.ABI_OK { fail Error.Sqlite(abi_error(opened)) }
+    let image = try export_image(handle)
+    let _ = bsqlite.c_bs_close(handle)
+    let bytes = image?
+    match (try std.sys.Fs.open(dest, .CreateNew)) {
+        .Ok(fd) => {
+            if (try std.sys.Fs.close(move fd)) is .Err(_) { fail Error.Sqlite(.Io) }
+        }
+        .Err(_) => fail Error.Sqlite(.Io)
+    }
+    if (try std.sys.Fs.write(dest, bytes)) is .Err(_) { fail Error.Sqlite(.Io) }
+}
+
+priv fn export_image(handle: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let needed: u64 = 0
+    let none: Vec<u8> = []
+    let sized = bsqlite.c_bs_export_db(handle, mut none.items.slice_mut(0, 0), mut needed)
+    if sized != bsqlite.ABI_OK { fail Error.Sqlite(abi_error(sized)) }
+    let out: Vec<u8> = Vec.filled(needed, 0u8)
+    let got: u64 = 0
+    let done = bsqlite.c_bs_export_db(handle, mut out.items.slice_mut(0, needed), mut got)
+    if done != bsqlite.ABI_OK { fail Error.Sqlite(abi_error(done)) }
+    if got != needed { fail Error.Sqlite(.Busy) }
+    out
+}
+
+priv fn abi_error(rc: i32) -> bsqlite.Error {
+    if rc == bsqlite.ABI_BUSY || rc == bsqlite.ABI_FILE_BUSY { return .Busy }
+    if rc == bsqlite.ABI_CORRUPT { return .Corrupt }
+    if rc == bsqlite.ABI_NOTADB { return .InvalidHeader }
+    if rc == bsqlite.ABI_FULL { return .Full }
+    if rc == bsqlite.ABI_LIMIT { return .ResourceLimit }
+    if rc == bsqlite.ABI_UNSUPPORTED { return .Unsupported }
+    if rc == bsqlite.ABI_NOTFOUND { return .NotFound }
+    .Io
+}

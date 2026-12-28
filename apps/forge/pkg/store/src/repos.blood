@@ -1,0 +1,395 @@
+namespace store
+
+/// One `run_state` row: a key on a run's board.
+@derive(Eq, Show)
+pub struct BoardRow {
+    pub run_id: str
+    pub key: str
+    pub value_json: str
+    pub version: u64
+    pub updated_by: Option<str> = .None
+    pub updated_at: str
+}
+
+/// One `kb_entries` row. Times are unix seconds, not RFC 3339.
+@derive(Eq, Show)
+pub struct KbEntry {
+    pub file: str
+    pub content: str
+    pub source: str
+    pub created_at: i64
+    pub expires_at: Option<i64> = .None
+}
+
+pub const KB_DAEMON: str = "daemon"
+
+pub fn opt_int(n: Option<i64>) -> bsqlite.OwnedVal {
+    match n {
+        .Some(v) => .Int(v)
+        .None => .Null
+    }
+}
+
+pub fn blob(bytes: [u8]) -> bsqlite.OwnedVal { bsqlite.OwnedVal.blob(bytes) }
+
+pub fn cell_blob(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> Vec<u8> fails { Error } {
+    let .Some(v) = rows.cell(row, column) else { fail Error.Decode("$what: no column $column") }
+    match v {
+        .Blob(bytes) => bytes.clone()
+        .Text(bytes) => bytes.clone()
+        _ => fail Error.Decode("$what: not BLOB")
+    }
+}
+
+/// The ids as the JSON array `serde_json` writes for a `Vec<String>`.
+pub fn json_strings(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+priv fn text_column(rows: bsqlite.RowSet, column: u64, what: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(cell_text(rows, i, column, what)?) }
+    out
+}
+
+priv fn text_pairs(rows: bsqlite.RowSet, what: str) -> Vec<(str, str)> fails { Error } {
+    let out: Vec<(str, str)> = []
+    for i in 0..rows.len() { out.push((cell_text(rows, i, 0, what)?, cell_text(rows, i, 1, what)?)) }
+    out
+}
+
+// ---- app_state ---------------------------------------------------------------
+
+pub fn Db.set_app_state(mut db: Db, key: str, value: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO app_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [text(key), text(value)])?
+}
+
+pub fn Db.app_state(mut db: Db, key: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT value FROM app_state WHERE key = ?1", [text(key)])?
+    if rows.len() == 0 { return .None }
+    .Some(cell_text(rows, 0, 0, "app_state.value")?)
+}
+
+pub fn Db.delete_app_state(mut db: Db, key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM app_state WHERE key = ?1", [text(key)])? > 0
+}
+
+/// Every `(key, value)`, ordered by key.
+pub fn Db.app_states(mut db: Db) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT key, value FROM app_state ORDER BY key ASC", [])?
+    text_pairs(rows, "app_state")?
+}
+
+// ---- provider_overrides ------------------------------------------------------
+
+/// `.None` removes the override.
+pub fn Db.set_provider_override(mut db: Db, provider: str, path: Option<str>) needs { std.sys.Fs } fails { Error } {
+    match path {
+        .Some(p) => {
+            let _ = exec_params(mut db.conn, "INSERT INTO provider_overrides (provider_id, executable_path) VALUES (?1, ?2) ON CONFLICT(provider_id) DO UPDATE SET executable_path = excluded.executable_path", [text(provider), text(p)])?
+        }
+        .None => {
+            let _ = exec_params(mut db.conn, "DELETE FROM provider_overrides WHERE provider_id = ?1", [text(provider)])?
+        }
+    }
+}
+
+pub fn Db.provider_override(mut db: Db, provider: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT executable_path FROM provider_overrides WHERE provider_id = ?1", [text(provider)])?
+    if rows.len() == 0 { return .None }
+    .Some(cell_text(rows, 0, 0, "provider_overrides.executable_path")?)
+}
+
+/// Every `(provider_id, executable_path)`, ordered by provider.
+pub fn Db.provider_overrides(mut db: Db) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT provider_id, executable_path FROM provider_overrides ORDER BY provider_id ASC", [])?
+    text_pairs(rows, "provider_overrides")?
+}
+
+// ---- deletes by id -----------------------------------------------------------
+
+pub fn Db.delete_project(mut db: Db, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM projects WHERE id = ?1", [text(id)])? > 0
+}
+
+pub fn Db.touch_project(mut db: Db, id: str, at: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "UPDATE projects SET last_opened_at = ?2 WHERE id = ?1", [text(id), text(at)])? > 0
+}
+
+pub fn Db.delete_project_group(mut db: Db, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM project_groups WHERE id = ?1", [text(id)])? > 0
+}
+
+pub fn Db.delete_workspace(mut db: Db, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM workspaces WHERE id = ?1", [text(id)])? > 0
+}
+
+pub fn Db.delete_session(mut db: Db, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM sessions WHERE id = ?1", [text(id)])? > 0
+}
+
+pub fn Db.delete_agent_profile(mut db: Db, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM agent_profiles WHERE id = ?1", [text(id)])? > 0
+}
+
+pub fn Db.delete_share_rule(mut db: Db, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM worktree_shares WHERE id = ?1", [text(id)])? > 0
+}
+
+pub fn Db.delete_ignore(mut db: Db, project: str, path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM worktree_ignores WHERE project_id = ?1 AND path = ?2", [text(project), text(path)])? > 0
+}
+
+// ---- context envelopes -------------------------------------------------------
+
+/// One statement per id and no transaction, as the Rust repository does: an id already acked
+/// keeps its first time.
+pub fn Db.ack_envelopes(mut db: Db, ids: [str], at: str) needs { std.sys.Fs } fails { Error } {
+    for id in ids {
+        let _ = exec_params(mut db.conn, "UPDATE context_envelopes SET acked_at=?1 WHERE id=?2 AND acked_at IS NULL", [text(at), text(id)])?
+    }
+}
+
+// ---- orchestration -----------------------------------------------------------
+
+pub fn Db.task_deps(mut db: Db, task: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT after_task_id FROM task_deps WHERE task_id=?1 ORDER BY after_task_id ASC", [text(task)])?
+    text_column(rows, 0, "task_deps.after_task_id")?
+}
+
+pub fn Db.board(mut db: Db, run: str) -> Vec<BoardRow> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT run_id, key, value_json, version, updated_by, updated_at FROM run_state WHERE run_id=?1 ORDER BY key ASC", [text(run)])?
+    let out: Vec<BoardRow> = []
+    for i in 0..rows.len() {
+        let version = cell_int(rows, i, 3, "run_state.version")?
+        out.push(BoardRow {
+            run_id: cell_text(rows, i, 0, "run_state.run_id")?
+            key: cell_text(rows, i, 1, "run_state.key")?
+            value_json: cell_text(rows, i, 2, "run_state.value_json")?
+            version: if version < 0 { 0 } else { version.to_u64() }
+            updated_by: cell_opt_text(rows, i, 4, "run_state.updated_by")?
+            updated_at: cell_text(rows, i, 5, "run_state.updated_at")?
+        })
+    }
+    out
+}
+
+pub fn Db.upsert_board(mut db: Db, row: BoardRow) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO run_state (run_id, key, value_json, version, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (run_id, key) DO UPDATE SET value_json=excluded.value_json, version=excluded.version, updated_by=excluded.updated_by, updated_at=excluded.updated_at", [text(row.run_id), text(row.key), text(row.value_json), int(row.version.to_i64()), opt_text(row.updated_by), text(row.updated_at)])?
+}
+
+pub fn Db.delete_board(mut db: Db, run: str, key: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "DELETE FROM run_state WHERE run_id=?1 AND key=?2", [text(run), text(key)])?
+}
+
+pub fn Db.put_receipt(mut db: Db, request_id: str, caller: str, response: [u8], at: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "INSERT INTO orchestration_receipts (request_id, caller, response_msgpack, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (request_id, caller) DO UPDATE SET response_msgpack=excluded.response_msgpack, created_at=excluded.created_at", [text(request_id), text(caller), blob(response), text(at)])?
+}
+
+/// The stored response and its `created_at`.
+pub fn Db.receipt(mut db: Db, request_id: str, caller: str) -> Option<(Vec<u8>, str)> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut db.conn, "SELECT response_msgpack, created_at FROM orchestration_receipts WHERE request_id=?1 AND caller=?2", [text(request_id), text(caller)])?
+    if rows.len() == 0 { return .None }
+    .Some((cell_blob(rows, 0, 0, "orchestration_receipts.response_msgpack")?, cell_text(rows, 0, 1, "orchestration_receipts.created_at")?))
+}
+
+pub fn Db.delete_run(mut db: Db, run: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut db.conn, "DELETE FROM runs WHERE id=?1", [text(run)])?
+}
+
+// ---- startup and maintenance -------------------------------------------------
+
+/// Sessions left `Starting` or `Running` by a stopped daemon become `Orphaned`, ended `now`: a PTY
+/// never survives the daemon.
+pub fn Db.reconcile_orphaned(mut db: Db, now: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "UPDATE sessions SET last_state = 'Orphaned', ended_at = ?1 WHERE last_state IN ('Starting', 'Running')", [text(now)])?
+}
+
+/// Every session row goes; their handoff envelopes follow by trigger, run messages stay.
+pub fn Db.purge_sessions(mut db: Db) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, "DELETE FROM sessions", [])?
+}
+
+const RESET_SQL: str = "DELETE FROM sandbox_runs;
+DELETE FROM kb_entries;
+DELETE FROM codebase_graph_dirty;
+DELETE FROM codebase_graph_edges;
+DELETE FROM codebase_graph_nodes;
+DELETE FROM spec_runs;
+DELETE FROM review_feedback;
+DELETE FROM review_decisions;
+DELETE FROM review_findings;
+DELETE FROM review_runs;
+DELETE FROM orchestration_receipts;
+DELETE FROM run_state;
+DELETE FROM attempts;
+DELETE FROM task_deps;
+DELETE FROM tasks;
+DELETE FROM runs;
+DELETE FROM context_envelopes;
+DELETE FROM sessions;
+DELETE FROM workspaces;
+DELETE FROM projects;
+DELETE FROM project_groups;
+DELETE FROM agent_profiles;
+DELETE FROM provider_overrides;
+DELETE FROM app_state;"
+
+/// Clear every application row in one transaction, keeping the migrated schema.
+pub fn Db.reset(mut db: Db) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut db.conn) { mut c => try { exec_sql(mut c, RESET_SQL)? } }?
+}
+
+/// Rewrite every stored path equal to `from` or under it, in one transaction. `substr`, not
+/// `LIKE`: these paths routinely contain `_` and `%`.
+pub fn Db.replace_path_prefix(mut db: Db, from: str, to: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let changed: u64 = 0
+    in_transaction(mut db.conn) { mut c =>
+        try {
+            for (table, column) in [("workspaces", "path"), ("worktree_ignores", "path"), ("attempts", "result_path")] {
+                changed += exec_params(mut c, "UPDATE $table SET $column = ?2 || substr($column, length(?1) + 1) WHERE $column = ?1 OR substr($column, 1, length(?1) + 1) = ?1 || '/'", [text(from), text(to)])?
+            }
+        }
+    }?
+    changed
+}
+
+// ---- the second connection ---------------------------------------------------
+
+/// An `UPDATE`, never an upsert: the session's row may already be gone, and must stay gone.
+pub fn Conn.set_terminal_title(mut c: Conn, session: str, title: Option<str>) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut c.conn, "UPDATE sessions SET terminal_title = ?2 WHERE id = ?1", [text(session), opt_text(title)])?
+}
+
+pub fn Conn.unread_count(mut c: Conn, session: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut c.conn, "SELECT count(*) FROM context_envelopes WHERE target_session_id = ?1 AND kind IS NOT NULL AND acked_at IS NULL", [text(session)])?
+    cell_int(rows, 0, 0, "unread count")?.to_u64()
+}
+
+pub fn Conn.delete_spec_run(mut c: Conn, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exec_params(mut c.conn, "DELETE FROM spec_runs WHERE id = ?1", [text(id)])? > 0
+}
+
+// ---- reviews -----------------------------------------------------------------
+
+/// `Queued` and `Running` become `Interrupted`, finished `now`: no reviewer survives the daemon.
+pub fn Conn.interrupt_unfinished_reviews(mut c: Conn, now: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut c.conn, "UPDATE review_runs SET status = 'Interrupted', finished_at = ?1 WHERE status IN ('Queued', 'Running')", [text(now)])?
+}
+
+pub fn Conn.set_review_agent_sessions(mut c: Conn, run: str, sessions: [str]) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut c.conn, "UPDATE review_runs SET agent_sessions = ?2 WHERE id = ?1", [text(run), text(json_strings(sessions))])?
+}
+
+/// Every session a review launched, each once: a restart keeps them read-only.
+pub fn Conn.reviewer_sessions(mut c: Conn) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut c.conn, "SELECT session_id FROM review_runs WHERE session_id IS NOT NULL UNION SELECT j.value FROM review_runs, json_each(review_runs.agent_sessions) j", [])?
+    text_column(rows, 0, "reviewer session")?
+}
+
+/// Keep a workspace's newest `keep` runs, none created before `cutoff`; a run whose reviewer
+/// session row still exists is kept.
+pub fn Conn.prune_reviews(mut c: Conn, workspace: str, keep: u32, cutoff: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut c.conn, "DELETE FROM review_runs WHERE workspace_id = ?1 AND (created_at < ?3 OR id NOT IN (SELECT id FROM review_runs WHERE workspace_id = ?1 ORDER BY id DESC LIMIT ?2)) AND (session_id IS NULL OR session_id NOT IN (SELECT id FROM sessions)) AND NOT EXISTS (SELECT 1 FROM json_each(review_runs.agent_sessions) j WHERE j.value IN (SELECT id FROM sessions))", [text(workspace), int(keep.to_i64()), text(cutoff)])?
+}
+
+pub fn Conn.clear_review_decision(mut c: Conn, review: str, finding: u32) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut c.conn, "DELETE FROM review_decisions WHERE review_id=?1 AND finding_id=?2", [text(review), int(finding.to_i64())])?
+}
+
+pub fn Conn.clear_review_feedback(mut c: Conn, review: str, finding: u32) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut c.conn, "DELETE FROM review_feedback WHERE review_id = ?1 AND finding_id = ?2", [text(review), int(finding.to_i64())])?
+}
+
+/// Knowledge-base bytes of one project, or of every project for `.None`.
+pub fn Conn.kb_bytes(mut c: Conn, project: Option<str>) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut c.conn, "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM kb_entries WHERE ?1 IS NULL OR project_id = ?1", [opt_text(project)])?
+    let n = cell_int(rows, 0, 0, "kb bytes")?
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+// ---- knowledge base ----------------------------------------------------------
+
+pub fn Conn.kb_entries(mut c: Conn, project: str, now: i64) -> Vec<KbEntry> needs { std.sys.Fs } fails { Error } {
+    kb_entries_in(mut c.conn, project, now)?
+}
+
+priv fn kb_entries_in(mut conn: bsqlite.Database, project: str, now: i64) -> Vec<KbEntry> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut conn, "SELECT file, content, source, created_at, expires_at FROM kb_entries WHERE project_id = ?1 AND (expires_at IS NULL OR expires_at > ?2) ORDER BY id", [text(project), int(now)])?
+    let out: Vec<KbEntry> = []
+    for i in 0..rows.len() {
+        out.push(KbEntry {
+            file: cell_text(rows, i, 0, "kb_entries.file")?
+            content: cell_text(rows, i, 1, "kb_entries.content")?
+            source: cell_text(rows, i, 2, "kb_entries.source")?
+            created_at: cell_int(rows, i, 3, "kb_entries.created_at")?
+            expires_at: cell_opt_int(rows, i, 4, "kb_entries.expires_at")?
+        })
+    }
+    out
+}
+
+/// Replace what `source` wrote for `file` with one entry.
+pub fn Conn.set_kb_entry(mut c: Conn, project: str, file: str, content: str, source: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c.conn) { mut t =>
+        try {
+            let _ = exec_params(mut t, "DELETE FROM kb_entries WHERE project_id = ?1 AND file = ?2 AND source = ?3", [text(project), text(file), text(source)])?
+            let _ = exec_params(mut t, "INSERT INTO kb_entries (project_id, file, content, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", [text(project), text(file), text(content), text(source), int(now)])?
+        }
+    }?
+}
+
+/// Replace every entry of `file`, whoever wrote it, with one row per item.
+pub fn Conn.replace_kb_items(mut c: Conn, project: str, file: str, items: [str], source: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    in_transaction(mut c.conn) { mut t =>
+        try {
+            let _ = exec_params(mut t, "DELETE FROM kb_entries WHERE project_id = ?1 AND file = ?2", [text(project), text(file)])?
+            for item in items {
+                let _ = exec_params(mut t, "INSERT INTO kb_entries (project_id, file, content, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", [text(project), text(file), text(item), text(source), int(now)])?
+            }
+        }
+    }?
+}
+
+pub fn Conn.clear_kb_entry(mut c: Conn, project: str, file: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut c.conn, "DELETE FROM kb_entries WHERE project_id = ?1 AND file = ?2", [text(project), text(file)])?
+}
+
+/// Drop expired entries and the daemon's entries created before `cutoff`.
+pub fn Conn.prune_kb(mut c: Conn, now: i64, cutoff: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut c.conn, "DELETE FROM kb_entries WHERE (expires_at IS NOT NULL AND expires_at <= ?1) OR (source = ?3 AND created_at < ?2)", [int(now), int(cutoff), text(KB_DAEMON)])?
+}
+
+// ---- sandbox checks ----------------------------------------------------------
+
+/// `(review_run_id, failed)` for every sandbox run attached to a review.
+pub fn Conn.linked_sandbox_runs(mut c: Conn) -> Vec<(str, bool)> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut c.conn, "SELECT review_run_id, targets_failed, error FROM sandbox_runs WHERE review_run_id IS NOT NULL", [])?
+    let out: Vec<(str, bool)> = []
+    for i in 0..rows.len() {
+        let failed = cell_text(rows, i, 1, "sandbox_runs.targets_failed")? != "[]" || cell_opt_text(rows, i, 2, "sandbox_runs.error")?.is_some()
+        out.push((cell_text(rows, i, 0, "sandbox_runs.review_run_id")?, failed))
+    }
+    out
+}
+
+pub fn Conn.approve_sandbox(mut c: Conn, project: str, file_hash: str, now: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(mut c.conn, "INSERT INTO sandbox_approvals (project_id, file_hash, approved_at) VALUES (?1, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET file_hash = excluded.file_hash, approved_at = excluded.approved_at", [text(project), text(file_hash), text(now)])?
+}
+
+pub fn Conn.approved_sandbox(mut c: Conn, project: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut c.conn, "SELECT file_hash FROM sandbox_approvals WHERE project_id = ?1", [text(project)])?
+    if rows.len() == 0 { return .None }
+    .Some(cell_text(rows, 0, 0, "sandbox_approvals.file_hash")?)
+}
+
+pub fn Conn.graph_dirty_paths(mut c: Conn, project: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut c.conn, "SELECT path FROM codebase_graph_dirty WHERE project_id = ?1 ORDER BY path", [text(project)])?
+    text_column(rows, 0, "codebase_graph_dirty.path")?
+}
