@@ -1,0 +1,96 @@
+namespace editor
+
+// The terminal the standalone and cells modes paint on: raw mode, the alternate screen, SGR mouse
+// reports, bracketed paste and no line wrap, each undone on close and, through the terminal
+// package's exit snapshot, on a trap or a fatal signal too.
+
+/// Why the host could not run. `reason` is display text.
+@derive(Eq, Show)
+pub struct HostError {
+    pub reason: str
+}
+
+/// Terminal reads in one pump; the wait reports the descriptor again if more is left.
+priv const SCREEN_READ_ROUNDS: u64 = 16
+
+/// Kitty keys and capability probes stay off: legacy keys are what the editor's bindings expect,
+/// and an unanswered probe would only add bytes to the stream the daemon parses.
+priv fn screen_options() -> terminal.HostOptions { terminal.HostOptions { mouse: true, kitty: false, probes: false } }
+
+pub linear struct HostScreen {
+    priv host: terminal.Host
+    priv input: TermInput = TermInput.new()
+    priv resized: Option<InputEvent> = .None
+    priv closed: bool = false
+}
+
+/// Enters the controlling terminal on standard input and output.
+pub fn HostScreen.open() -> HostScreen needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { HostError } {
+    screen_open_fds(0, 1)?
+}
+
+priv fn screen_open_fds(input: i32, output: i32) -> HostScreen needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { HostError } {
+    let host = terminal.host_open_fds(input, output, screen_options())
+    if !host.is_tty() {
+        let status = terminal.Host.close(move host)
+        fail HostError { reason: "the terminal could not enter raw mode (errno $status)" }
+    }
+    let wrap = std.os.term_exit_step_for(output, 1, b"\x1b[?7l", b"\x1b[?7h")
+    if wrap != 0 {
+        let _ = terminal.Host.close(move host)
+        fail HostError { reason: "the terminal refused a mode (errno $wrap)" }
+    }
+    HostScreen { host: move host }
+}
+
+/// `(columns, rows)` now.
+pub fn HostScreen.size(s: HostScreen) -> (u16, u16) needs { terminal.HostSys, std.os.Libc } {
+    let ws = s.host.size()
+    (ws.ws_col, ws.ws_row)
+}
+
+/// Writes a painted frame whole. False once the terminal is gone.
+pub fn HostScreen.write(mut s: HostScreen, bytes: [u8]) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if s.closed { return false }
+    let ok = s.host.write(bytes)
+    if !ok { s.closed = true }
+    ok
+}
+
+/// Whether the terminal went away (its input ended or a write failed); the loop should end.
+pub fn HostScreen.is_closed(s: HostScreen) -> bool { s.closed }
+
+/// The next input already read, resizes first. A lone Escape is held until its timeout passes;
+/// `HostScreen.wait` wakes in time for it.
+pub fn HostScreen.next_input(mut s: HostScreen) -> Option<InputEvent> {
+    if std.mem.replace(mut s.resized, .None) is .Some(ev) { return .Some(ev) }
+    s.input.next(std.perf.now_ns())
+}
+
+/// Reads what the terminal has ready without waiting.
+priv fn screen_pump(mut s: HostScreen) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if s.closed { return }
+    let buf: [u8; 4096] = [0; 4096]
+    for _ in 0..SCREEN_READ_ROUNDS {
+        let n = s.host.read(s.host.now(), mut buf)
+        if n == 0 { return }
+        if n < 0 {
+            s.closed = true
+            return
+        }
+        s.input.feed(buf[0..n.to_u64()], s.host.last_read_was_report())
+    }
+}
+
+/// Notes a size change the wait drained, as the resize `next_input` hands out first.
+priv fn screen_note_resize(mut s: HostScreen) needs { terminal.HostSys, std.os.Libc } {
+    let ws = s.host.size()
+    s.resized = .Some(s.input.note_size(ws))
+}
+
+/// Leaves the alternate screen and raw mode. Returns the host's status: 0, or the errno that
+/// stopped it.
+pub fn HostScreen.close(move s: HostScreen) -> i32 needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let HostScreen { host, .. } = move s
+    terminal.Host.close(move host)
+}

@@ -1,0 +1,77 @@
+namespace editor
+
+// The loop's one wait: the terminal and/or the control socket becomes readable, the window is
+// resized, or a deadline passes. It blocks in the kernel; nothing here polls on a timer.
+
+/// What ended a wait. All false: the deadline passed.
+@derive(Copy, Eq, Show)
+pub struct HostWake {
+    /// Terminal input was read; drain `HostScreen.next_input`.
+    pub input: bool = false
+    /// The window changed size; `HostScreen.next_input` hands out the resize first.
+    pub resized: bool = false
+    /// The control socket is readable or hung up; call `ControlChannel.receive` and drain `next`.
+    pub control: bool = false
+}
+
+pub linear struct HostWait {
+    priv ch: terminal.WakeChannel
+}
+
+pub fn HostWait.open() -> HostWait needs { terminal.TermWakeCtlSys, std.os.Libc } fails { HostError } {
+    let ch = terminal.WakeChannel.open()
+    if !ch.is_open() {
+        let status = ch.status()
+        ch.close()
+        fail HostError { reason: "could not open the wait channel (errno ${-status})" }
+    }
+    HostWait { ch: move ch }
+}
+
+pub fn HostWait.close(move w: HostWait) needs { terminal.TermWakeCtlSys, std.os.Libc } {
+    let HostWait { ch } = move w
+    ch.close()
+}
+
+/// Waits on the control socket alone (`control_fd` from `ControlChannel.raw_fd`; negative for
+/// none) until `deadline`, monotonic ns with 0 for none.
+pub fn HostWait.control(w: HostWait, control_fd: i32, deadline: u64) -> HostWake needs { terminal.TermWakeCtlSys, std.os.Libc } fails { HostError } {
+    let ready = w.ch.wait(-1, control_fd, host_wait_ns(deadline))
+    if ready < 0 { fail HostError { reason: "the wait failed (errno ${-ready})" } }
+    HostWake { control: (ready & terminal.WAIT_EXTRA) != 0 }
+}
+
+/// Waits on the terminal and the control socket (negative `control_fd` for none) until `deadline`,
+/// monotonic ns with 0 for none, cut short to settle held input such as a lone Escape. Terminal
+/// input is read before this returns.
+pub fn HostScreen.wait(mut s: HostScreen, w: HostWait, control_fd: i32, deadline: u64) -> HostWake needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } fails { HostError } {
+    let due = s.input.deadline(deadline)
+    let ready = w.ch.wait_host(mut s.host, control_fd, host_wait_ns(due))
+    if ready < 0 { fail HostError { reason: "the wait failed (errno ${-ready})" } }
+    let resized = (ready & terminal.WAIT_RESIZE) != 0
+    if resized { screen_note_resize(mut s) }
+    let input = (ready & terminal.WAIT_INPUT) != 0
+    if input { screen_pump(mut s) }
+    HostWake { input, resized, control: (ready & terminal.WAIT_EXTRA) != 0 }
+}
+
+/// A monotonic deadline as the wake channel's relative wait: `-1` forever, `0` poll once.
+priv fn host_wait_ns(deadline: u64) -> i64 {
+    if deadline == 0 { return -1 }
+    let now = std.perf.now_ns()
+    if now >= deadline { 0 } else { std.num.min<u64>(deadline - now, std.i64.MAX.to_u64()).to_i64() }
+}
+
+/// `ESC ] 52 ; c ; <base64> BEL`: the escape that puts `text` on the clipboard of the terminal
+/// reading this process's output.
+pub fn host_clipboard_escape(text: str) -> str { terminal.clip_seq(text) }
+
+/// Writes `bytes` whole to standard output, which the headless editor's PTY carries to the daemon.
+/// A closed standard output is not an error: the editor may run with none.
+pub fn host_write_stdout(bytes: [u8]) needs { std.os.Libc } fails { HostError } { host_write_fd(1, bytes)? }
+
+priv fn host_write_fd(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { HostError } {
+    try { std.os.write_raw_all(fd, bytes)? } catch {
+        std.os.Errno { code } => if code != std.os.EBADF { fail HostError { reason: "standard output: errno $code" } },
+    }
+}

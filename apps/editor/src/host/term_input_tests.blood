@@ -1,0 +1,139 @@
+namespace editor
+
+priv const TIT_NOW: u64 = 1_000_000_000
+
+priv fn tit_events(bytes: [u8]) -> Vec<InputEvent> {
+    let input = TermInput.new()
+    input.feed(bytes, false)
+    let out: Vec<InputEvent> = []
+    while input.next(TIT_NOW) is .Some(ev) { out.push(ev) }
+    let late = input.deadline(0)
+    if late != 0 {
+        while input.next(late) is .Some(ev) { out.push(ev) }
+    }
+    out
+}
+
+priv fn tit_one(bytes: [u8]) -> InputEvent {
+    let got = tit_events(bytes)
+    assert got.len() == 1
+    got[0].clone()
+}
+
+priv fn tit_key(code: KeyCode, mods: u8) -> InputEvent { .Key(KeyPress { code, mods }) }
+
+test "plain text and control bytes arrive as keys" {
+    assert tit_events(b"ab") == [tit_key(.Char('a'), 0), tit_key(.Char('b'), 0)]
+    assert tit_one(b"\r") == tit_key(.Enter, 0)
+    assert tit_one(b"\t") == tit_key(.Tab, 0)
+    assert tit_one(b"\x7f") == tit_key(.Backspace, 0)
+    assert tit_one(b"\x13") == tit_key(.Char('s'), KEY_CONTROL)
+    assert tit_one(b"\x03") == tit_key(.Char('c'), KEY_CONTROL)
+    assert tit_one(std.bytes.of_str("é")) == tit_key(.Char(0xE9), 0)
+}
+
+test "a lone escape waits for its timeout, then is Esc" {
+    let input = TermInput.new()
+    input.feed(b"\x1b", false)
+    assert input.next(TIT_NOW) is .None
+    let due = input.deadline(0)
+    assert due > TIT_NOW
+    assert input.next(due) == .Some(tit_key(.Esc, 0))
+}
+
+test "cursor keys carry their modifiers" {
+    assert tit_one(b"\x1b[A") == tit_key(.Up, 0)
+    assert tit_one(b"\x1bOB") == tit_key(.Down, 0)
+    assert tit_one(b"\x1b[1;5C") == tit_key(.Right, KEY_CONTROL)
+    assert tit_one(b"\x1b[1;2D") == tit_key(.Left, KEY_SHIFT)
+    assert tit_one(b"\x1b[1;3H") == tit_key(.Home, KEY_ALT)
+    assert tit_one(b"\x1b[F") == tit_key(.End, 0)
+    assert tit_one(b"\x1b[5~") == tit_key(.PageUp, 0)
+    assert tit_one(b"\x1b[6;5~") == tit_key(.PageDown, KEY_CONTROL)
+    assert tit_one(b"\x1b[3~") == tit_key(.Delete, 0)
+    assert tit_one(b"\x1b[2~") == tit_key(.Insert, 0)
+}
+
+test "shift tab is BackTab and keeps shift" {
+    assert tit_one(b"\x1b[Z") == tit_key(.BackTab, KEY_SHIFT)
+}
+
+test "function keys number from one" {
+    assert tit_one(b"\x1bOP") == tit_key(.F(1), 0)
+    assert tit_one(b"\x1b[15~") == tit_key(.F(5), 0)
+    assert tit_one(b"\x1b[24;2~") == tit_key(.F(12), KEY_SHIFT)
+}
+
+test "alt and a letter is the letter with alt" {
+    assert tit_one(b"\x1bx") == tit_key(.Char('x'), KEY_ALT)
+}
+
+test "kitty keys carry super, release and repeat" {
+    assert tit_one(b"\x1b[115;9u") == tit_key(.Char('s'), KEY_SUPER)
+    assert tit_one(b"\x1b[97;5u") == tit_key(.Char('a'), KEY_CONTROL)
+    assert tit_one(b"\x1b[97;1:3u") == .Key(KeyPress { code: .Char('a'), kind: .Release })
+    assert tit_one(b"\x1b[97;1:2u") == .Key(KeyPress { code: .Char('a'), kind: .Repeat })
+    assert tit_one(b"\x1b[9;2u") == tit_key(.BackTab, KEY_SHIFT)
+    // A lone modifier key is Kitty's private-use code and types nothing.
+    assert tit_events(b"\x1b[57441u") == []
+}
+
+test "a bracketed paste is one event with its text" {
+    assert tit_one(b"\x1b[200~hi\nthere\x1b[201~") == .Paste("hi\nthere")
+}
+
+test "a paste split across reads waits for its end" {
+    let input = TermInput.new()
+    input.feed(b"\x1b[200~one ", false)
+    assert input.next(TIT_NOW) is .None
+    input.feed(b"two\x1b[201~x", false)
+    assert input.next(TIT_NOW) == .Some(.Paste("one two"))
+    assert input.next(TIT_NOW) == .Some(tit_key(.Char('x'), 0))
+    assert input.next(TIT_NOW) is .None
+    assert input.pending() == 0
+}
+
+test "SGR mouse reports are 0-based pointer events" {
+    assert tit_one(b"\x1b[<0;10;5M") == .Pointer(Pointer { kind: .Down(.Left), column: 9, row: 4 })
+    assert tit_one(b"\x1b[<0;10;5m") == .Pointer(Pointer { kind: .Up(.Left), column: 9, row: 4 })
+    assert tit_one(b"\x1b[<32;11;5M") == .Pointer(Pointer { kind: .Drag(.Left), column: 10, row: 4 })
+    assert tit_one(b"\x1b[<2;1;1M") == .Pointer(Pointer { kind: .Down(.Right), column: 0, row: 0 })
+    assert tit_one(b"\x1b[<1;1;1M") == .Pointer(Pointer { kind: .Down(.Middle), column: 0, row: 0 })
+    assert tit_one(b"\x1b[<35;3;4M") == .Pointer(Pointer { kind: .Moved, column: 2, row: 3 })
+    assert tit_one(b"\x1b[<64;1;1M") == .Pointer(Pointer { kind: .ScrollUp, column: 0, row: 0 })
+    assert tit_one(b"\x1b[<65;1;1M") == .Pointer(Pointer { kind: .ScrollDown, column: 0, row: 0 })
+    assert tit_one(b"\x1b[<16;2;2M") == .Pointer(Pointer { kind: .Down(.Left), column: 1, row: 1, mods: KEY_CONTROL })
+    assert tit_one(b"\x1b[<4;2;2M") == .Pointer(Pointer { kind: .Down(.Left), column: 1, row: 1, mods: KEY_SHIFT })
+}
+
+test "focus and in-band resize reports" {
+    assert tit_one(b"\x1b[I") == .Focus(true)
+    assert tit_one(b"\x1b[O") == .Focus(false)
+    assert tit_one(b"\x1b[48;30;100;0;0t") == .Resize { columns: 100, rows: 30 }
+}
+
+test "replies the editor never asked about are skipped" {
+    assert tit_events(b"\x1b[?62;22c\x1b[?2026;2$y") == []
+}
+
+test "a host size report decodes as a resize" {
+    let input = TermInput.new()
+    input.feed(b"\x1b[=48;43;132;0;0t", true)
+    assert input.next(TIT_NOW) == .Some(.Resize { columns: 132, rows: 43 })
+    assert input.note_size(terminal.winsize_cells(90, 20)) == .Resize { columns: 90, rows: 20 }
+}
+
+test "a capital typed on a legacy terminal says shift" {
+    assert tit_one(b"A") == tit_key(.Char('A'), KEY_SHIFT)
+    assert tit_one(b"\x1bA") == tit_key(.Char('A'), KEY_SHIFT | KEY_ALT)
+    assert tit_one(b"\x1b[65;2u") == tit_key(.Char('A'), KEY_SHIFT)
+}
+
+test "a newline and the legacy backspace byte are the keys they name" {
+    assert tit_one(b"\n") == tit_key(.Enter, 0)
+    assert tit_one(b"\x08") == tit_key(.Backspace, 0)
+}
+
+test "the legacy ctrl-slash byte is ctrl and underscore" {
+    assert tit_one(b"\x1f") == tit_key(.Char('_'), KEY_CONTROL)
+}

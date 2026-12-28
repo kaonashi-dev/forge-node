@@ -1,0 +1,150 @@
+namespace editor
+
+// Terminal bytes into the editor's `InputEvent`s. The decoder is the terminal package's; this file
+// only translates its events and owns the buffer the decoder reads.
+
+/// Most bytes held waiting for the rest of a sequence or a paste. A paste longer than this is
+/// dropped whole rather than grown without bound.
+priv const TERM_INPUT_MAX_PENDING: u64 = 8 * 1024 * 1024
+
+pub struct TermInput {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    priv stream: terminal.InputStream = terminal.input_stream()
+    priv host_report: bool = false
+}
+
+pub fn TermInput.new() -> TermInput { TermInput {} }
+
+/// Bytes waiting for the rest of their sequence.
+pub fn TermInput.pending(t: TermInput) -> u64 { t.buf.len() }
+
+/// Appends what one read returned. `host_report` says the read was the host's own size report
+/// (`terminal.Host.last_read_was_report`), which the decoder trusts over a terminal's bytes.
+pub fn TermInput.feed(mut t: TermInput, bytes: [u8], host_report: bool) {
+    if t.buf.len() + bytes.len() > TERM_INPUT_MAX_PENDING {
+        t.buf.clear()
+        t.stream = terminal.input_stream()
+        t.host_report = false
+    }
+    t.buf.push_bytes(bytes)
+    if host_report { t.host_report = true }
+}
+
+/// The next event at monotonic `now`, or none until more bytes arrive or `deadline` passes. Events
+/// the editor has no use for (capability replies, scroll sideways, unknown sequences) are skipped.
+pub fn TermInput.next(mut t: TermInput, now: u64) -> Option<InputEvent> {
+    loop {
+        let ev = if t.host_report {
+            t.host_report = false
+            terminal.decode_host_report(mut t.stream, t.buf, now)
+        } else {
+            terminal.decode(mut t.stream, t.buf, now)
+        }
+        if ev is terminal.Event.None {
+            terminal.compact_input(mut t.stream, mut t.buf)
+            break .None
+        }
+        if term_event(t.buf, ev) is .Some(mapped) { break .Some(mapped) }
+    }
+}
+
+/// `cap` (monotonic ns, 0 for none) moved earlier to when a lone Escape or a stalled paste must be
+/// settled; wake by then and call `next` again.
+pub fn TermInput.deadline(t: TermInput, cap: u64) -> u64 { t.stream.wait_deadline(cap) }
+
+/// The resize a host reported out of band, as the event the editor handles.
+pub fn TermInput.note_size(mut t: TermInput, size: terminal.Winsize) -> InputEvent {
+    let ev = terminal.note_host_resize(mut t.stream, size)
+    if ev is terminal.Event.Resize { cols, rows, .. } {
+        return .Resize { columns: term_cells(cols), rows: term_cells(rows) }
+    }
+    .Resize { columns: size.ws_col, rows: size.ws_row }
+}
+
+priv fn term_event(buf: std.bytes.Bytes, ev: terminal.Event) -> Option<InputEvent> {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => {
+            let .Some(key) = term_key(code, term_mods(mods), kind) else { return .None }
+            .Some(.Key(key))
+        }
+        terminal.Event.Mouse { kind, button, col, row, mods, .. } => {
+            let .Some(pointer) = term_pointer(kind, button) else { return .None }
+            .Some(.Pointer(Pointer { kind: pointer, column: term_cells(col), row: term_cells(row), mods: term_mods(mods) }))
+        }
+        terminal.Event.Paste { span } => .Some(.Paste(std.text.from_utf8_lossy(buf.view_span(span)))),
+        terminal.Event.Focus { gained } => .Some(.Focus(gained)),
+        terminal.Event.Resize { cols, rows, .. } => .Some(.Resize { columns: term_cells(cols), rows: term_cells(rows) }),
+        _ => .None,
+    }
+}
+
+priv fn term_cells(n: u32) -> u16 { if n > std.u16.MAX.to_u32() { std.u16.MAX } else { n.to_u16() } }
+
+priv fn term_mods(m: u8) -> u8 {
+    let out: u8 = 0
+    if (m & terminal.MOD_SHIFT) != 0 { out |= KEY_SHIFT }
+    if (m & terminal.MOD_CTRL) != 0 { out |= KEY_CONTROL }
+    if (m & terminal.MOD_ALT) != 0 { out |= KEY_ALT }
+    if (m & terminal.MOD_SUPER) != 0 { out |= KEY_SUPER }
+    out
+}
+
+priv fn term_kind(kind: u8) -> KeyKind {
+    if kind == terminal.KEY_RELEASE { .Release } else if kind == terminal.KEY_REPEAT { .Repeat } else { .Press }
+}
+
+/// Kitty's private-use block holds the functional keys; one the editor does not name (a keypad
+/// key, a lone modifier, media keys) is dropped rather than typed as a character.
+priv const TERM_PRIVATE_USE_FIRST: u32 = 0xE000
+priv const TERM_PRIVATE_USE_LAST: u32 = 0xF8FF
+priv const TERM_F_KEYS: u32 = 35
+
+priv fn term_key(code: u32, mods: u8, kind: u8) -> Option<KeyPress> {
+    let named: Option<KeyCode> = if code == terminal.KEY_ENTER {
+        .Some(.Enter)
+    } else if code == terminal.KEY_ESCAPE {
+        .Some(.Esc)
+    } else if code == terminal.KEY_TAB {
+        .Some(if (mods & KEY_SHIFT) != 0 { KeyCode.BackTab } else { KeyCode.Tab })
+    } else if code == terminal.KEY_BACKSPACE {
+        .Some(.Backspace)
+    } else if code == terminal.KEY_DELETE {
+        .Some(.Delete)
+    } else if code == terminal.KEY_INSERT {
+        .Some(.Insert)
+    } else if code == terminal.KEY_LEFT {
+        .Some(.Left)
+    } else if code == terminal.KEY_RIGHT {
+        .Some(.Right)
+    } else if code == terminal.KEY_UP {
+        .Some(.Up)
+    } else if code == terminal.KEY_DOWN {
+        .Some(.Down)
+    } else if code == terminal.KEY_HOME {
+        .Some(.Home)
+    } else if code == terminal.KEY_END {
+        .Some(.End)
+    } else if code == terminal.KEY_PAGE_UP {
+        .Some(.PageUp)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        .Some(.PageDown)
+    } else if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + TERM_F_KEYS {
+        .Some(.F((code - terminal.KEY_F1 + 1).to_u8()))
+    } else if code < 0x20 || code == 0x7F || (code >= TERM_PRIVATE_USE_FIRST && code <= TERM_PRIVATE_USE_LAST) {
+        .None
+    } else {
+        .Some(.Char(code))
+    }
+    let .Some(key) = named else { return .None }
+    let shifted = if key is .Char(c) && c >= 'A' && c <= 'Z' { mods | KEY_SHIFT } else { mods }
+    .Some(KeyPress { code: key, mods: shifted, kind: term_kind(kind) })
+}
+
+priv fn term_pointer(kind: u8, button: u8) -> Option<PointerKind> {
+    let which: Option<PointerButton> = if button == 0 { .Some(.Left) } else if button == 1 { .Some(.Middle) } else if button == 2 { .Some(.Right) } else { .None }
+    if kind == terminal.MOUSE_MOVE { return .Some(.Moved) }
+    if kind == terminal.MOUSE_SCROLL_UP { return .Some(.ScrollUp) }
+    if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(.ScrollDown) }
+    let .Some(b) = which else { return .None }
+    if kind == terminal.MOUSE_PRESS { .Some(.Down(b)) } else if kind == terminal.MOUSE_RELEASE { .Some(.Up(b)) } else if kind == terminal.MOUSE_DRAG { .Some(.Drag(b)) } else { .None }
+}

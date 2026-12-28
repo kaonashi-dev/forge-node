@@ -1,0 +1,204 @@
+namespace editor
+
+priv const CCT_SESSION: str = "ses-editor-19"
+
+priv fn cct_open() -> DaemonMessage {
+    .Open { request_id: 101, buffer_id: 1, path: "src/a.rs", text: "hello\nworld\n", revision: .Some("rev-1"), line: .Some(2), read_only: false, autosave: true }
+}
+
+priv fn cct_welcome(version: u64, session_id: str) -> DaemonMessage {
+    .Welcome { version: version.to_u16(), session_id: session_id.clone(), buffer_id: 1 }
+}
+
+priv fn cct_write(fd: std.os.Fd, frame: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < frame.len() { at += std.sys.Net.send_from(fd, frame, at)? }
+}
+
+/// Everything the far end has received so far, without waiting.
+priv fn cct_drain(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let got = try { std.sys.Net.recv_upto(fd, mut into, 65_536)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is std.sys.IoKind.WouldBlock { break }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        if got == 0 { break }
+    }
+}
+
+priv fn cct_hello() -> std.bytes.Bytes fails { ControlError } {
+    control_encode_editor(.Hello { version: CONTROL_VERSION.to_u16(), session_id: CCT_SESSION, pid: std.os.current_pid() })?
+}
+
+/// Answers queued before the editor speaks, so one thread can play both sides: the socket holds
+/// them until the handshake reads.
+priv fn cct_handshake_with(answers: Vec<DaemonMessage>, wait_ns: u64) -> Result<ControlOpened, ControlChannelError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno, ControlError } {
+    let root = std.os.temp_dir("/tmp", "forge_editor_control")?
+    defer { let _ = (try std.os.remove_all(root)).ok() }
+    let path = std.path.join(root, "editor.sock")
+    let listener = std.sys.Unix.listen(path, 1)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let c = try { control_dial(path)? } catch { ControlChannelError { reason } => fail std.sys.io(std.sys.IoKind.Invalid, reason) }
+    defer { c.close() }
+    let far = std.sys.Unix.accept(listener)?
+    defer { std.sys.Net.close_quiet(move far) }
+    std.sys.Net.set_nonblocking(far, true)?
+    for m in answers { cct_write(far, control_encode_daemon(m)?)? }
+    let opened = try control_handshake(mut c, CCT_SESSION, wait_ns)
+    let said = std.bytes.Bytes.new()
+    cct_drain(far, mut said)?
+    assert said.view_of() == cct_hello()?.view_of()
+    opened
+}
+
+priv fn cct_refusal(answers: Vec<DaemonMessage>, wait_ns: u64) -> str needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno, ControlError } {
+    match cct_handshake_with(answers, wait_ns)? {
+        .Ok(_) => "",
+        .Err(e) => e.reason,
+    }
+}
+
+test "the handshake says Hello and takes the Welcome and the Open" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let opened = cct_handshake_with([cct_welcome(CONTROL_VERSION, CCT_SESSION), cct_open()], CONTROL_HANDSHAKE_NS)?
+        assert opened == .Ok(ControlOpened { request_id: 101, buffer_id: 1, path: "src/a.rs", text: "hello\nworld\n", revision: .Some("rev-1"), line: .Some(2), read_only: false, autosave: true })
+    }
+}
+
+test "a daemon on another control version is refused" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let reason = cct_refusal([cct_welcome(CONTROL_VERSION + 1, CCT_SESSION), cct_open()], CONTROL_HANDSHAKE_NS)?
+        assert reason == "control version mismatch: daemon speaks ${CONTROL_VERSION + 1}, this editor speaks $CONTROL_VERSION"
+    }
+}
+
+test "a Welcome for another session is refused" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let reason = cct_refusal([cct_welcome(CONTROL_VERSION, "ses-other"), cct_open()], CONTROL_HANDSHAKE_NS)?
+        assert reason == "control session mismatch: daemon named ses-other, this is $CCT_SESSION"
+    }
+}
+
+test "anything but Welcome first is refused" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let reason = cct_refusal([cct_open()], CONTROL_HANDSHAKE_NS)?
+        assert reason.starts_with("expected Welcome, got ")
+        let second = cct_refusal([cct_welcome(CONTROL_VERSION, CCT_SESSION), .GetState { request_id: 3 }], CONTROL_HANDSHAKE_NS)?
+        assert second.starts_with("expected Open, got ")
+    }
+}
+
+test "a daemon that never answers times the handshake out" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let started = std.perf.now_ns()
+        let reason = cct_refusal([cct_welcome(CONTROL_VERSION, CCT_SESSION)], 50_000_000)?
+        assert reason == "the daemon did not answer the control handshake in time"
+        assert std.perf.now_ns() - started >= 50_000_000
+    }
+}
+
+test "connect refuses a socket nobody listens on" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let refused = try { let (c, _) = ControlChannel.connect("/tmp/forge-editor-no-such.sock", CCT_SESSION)?; c.close(); "" } catch {
+            ControlChannelError { reason } => reason,
+        }
+        assert refused.starts_with("control socket /tmp/forge-editor-no-such.sock: ")
+    }
+}
+
+test "a frame split across reads is handed out once whole" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move far) }
+        let c = control_channel_of(move near)
+        defer { c.close() }
+        let frame = control_encode_daemon(.GetState { request_id: 7 })?
+        let first = std.bytes.Bytes.new()
+        first.push_bytes(frame.view_range(0, 3))
+        cct_write(far, first)?
+        c.receive()?
+        assert c.next()? is .None
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(frame.view_range(3, frame.len()))
+        cct_write(far, rest)?
+        c.receive()?
+        assert c.next()? == .Some(.GetState { request_id: 7 })
+        assert c.next()? is .None
+    }
+}
+
+test "a frame declared over the limit is refused before it is buffered" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move far) }
+        let c = control_channel_of(move near)
+        defer { c.close() }
+        let header = std.bytes.Bytes.new()
+        header.push_u32_be((MAX_CONTROL_FRAME + 1).to_u32())
+        cct_write(far, header)?
+        c.receive()?
+        let reason = try { let _ = c.next()?; "" } catch { ControlChannelError { reason } => reason }
+        assert reason == "the daemon sent a ${MAX_CONTROL_FRAME + 1}-byte frame, over the limit"
+    }
+}
+
+test "the daemon's close is seen after the frames it sent first" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let frame = control_encode_daemon(.Save { request_id: 9 })?
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        let c = control_channel_of(move near)
+        defer { c.close() }
+        let wrote: Result<(), std.sys.IoError> = try cct_write(far, frame)
+        std.sys.Net.close_quiet(move far)
+        assert wrote.is_ok()
+        c.receive()?
+        assert c.next()? == .Some(.Save { request_id: 9 })
+        let reason = try { let _ = c.next()?; "" } catch { ControlChannelError { reason } => reason }
+        assert reason == "the daemon closed the control socket"
+    }
+}
+
+test "a send larger than the socket takes is owed until the daemon reads all of it" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move far) }
+        let c = control_channel_of(move near)
+        defer { c.close() }
+        let message: EditorMessage = .SaveRequest { request_id: 4, text: "x".repeat(1_000_000), document_version: 2 }
+        let frame = control_encode_editor(message)?
+        c.send(message)?
+        assert c.owes()
+        let got = std.bytes.Bytes.new()
+        while got.len() < frame.len() {
+            cct_drain(far, mut got)?
+            c.flush()?
+        }
+        assert !c.owes()
+        assert got.view_of() == frame.view_of()
+    }
+}
+
+test "settle gives up when the daemon stops reading" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        defer { std.sys.Net.close_quiet(move far) }
+        let c = control_channel_of(move near)
+        defer { c.close() }
+        c.send(.SaveRequest { request_id: 4, text: "x".repeat(1_000_000), document_version: 2 })?
+        let reason = try { c.settle(std.perf.now_ns() + 30_000_000)?; "" } catch { ControlChannelError { reason } => reason }
+        assert reason == "the daemon stopped reading the control socket"
+    }
+}
+
+test "a send to a daemon that hung up fails instead of killing the editor" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (near, far) = std.sys.Unix.pair_nonblocking()?
+        std.sys.Net.close_quiet(move far)
+        let c = control_channel_of(move near)
+        defer { c.close() }
+        let failed = try { c.send(.Closed { reason: "quit" })?; false } catch { ControlChannelError { .. } => true }
+        assert failed
+    }
+}

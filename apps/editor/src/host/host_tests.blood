@@ -1,0 +1,192 @@
+namespace editor
+
+priv fn ht_close(fd: i32) needs { std.os.Libc } {
+    let _ = (try std.os.close(move std.os.from_raw(fd))).ok()
+}
+
+/// A PTY master and the path of its peer, as a terminal emulator opens them.
+priv fn ht_open_pty() -> (i32, str) needs { std.os.Libc } fails { std.os.Errno } {
+    let no_ctty: i32 = if std.os.linux() { 0 } else { 0x20000 }
+    let master: i32 = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | no_ctty, 0u32)?
+    let peer: str = try {
+        let value = std.os.SockValue { bytes: [0u8; 128] }
+        if std.os.linux() {
+            let _ = std.os.Libc.ioctl(master, 0x4004_5431u64, mut value)?
+            let _ = std.os.Libc.ioctl(master, 0x8004_5430u64, mut value)?
+            "/dev/pts/${std.os.SockValue.load_u32_le(value, 0u64)}"
+        } else {
+            // TIOCPTYGRANT, TIOCPTYUNLK, TIOCPTYGNAME.
+            let _ = std.os.Libc.ioctl(master, 0x2000_7454u64, mut value)?
+            let _ = std.os.Libc.ioctl(master, 0x2000_7452u64, mut value)?
+            let _ = std.os.Libc.ioctl(master, 0x4080_7453u64, mut value)?
+            let nul: u64 = std.bytes.find_byte(value.bytes, 0u64, 128u64, 0u8)
+            std.text.from_utf8_lossy(value.bytes[0u64..nul])
+        }
+    } catch {
+        std.os.Errno { code } => {
+            ht_close(master)
+            fail std.os.Errno { code }
+        },
+    }
+    (master, peer)
+}
+
+priv fn ht_set_size(master: i32, cols: u32, rows: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let ws = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u32_le(mut ws, 0, (cols << 16) | rows)
+    let tiocswinsz: u64 = if std.os.linux() { 0x5414 } else { 0x8008_7467 }
+    let _ = std.os.Libc.ioctl(master, tiocswinsz, mut ws)?
+}
+
+priv fn ht_termios(fd: i32) -> std.os.SockValue needs { std.os.Libc } fails { std.os.Errno } {
+    let attrs = std.os.SockValue { bytes: [0; 128] }
+    let tcgets: u64 = if std.os.linux() { 0x5401 } else { 0x4048_7413 }
+    let _ = std.os.Libc.ioctl(fd, tcgets, mut attrs)?
+    attrs
+}
+
+/// ISIG, ICANON, ECHO and IEXTEN all cleared.
+priv fn ht_is_raw(attrs: std.os.SockValue) -> bool {
+    if std.os.linux() {
+        (std.os.SockValue.load_u32_le(attrs, 12) & 0x800b) == 0
+    } else {
+        (std.os.SockValue.load_u32_le(attrs, 24) & 0x588) == 0
+    }
+}
+
+/// Everything the master has to read within `wait_ms`, until it goes quiet.
+priv fn ht_read(master: i32, wait_ms: i32) -> std.bytes.Bytes needs { std.os.Libc } fails { std.os.Errno } {
+    let out = std.bytes.Bytes.new()
+    let chunk: [u8; 1024] = [0; 1024]
+    loop (first: bool = true) {
+        if std.os.term_poll(master, std.os.POLLIN, if first { wait_ms } else { 50 }) != 1 { break }
+        let n = std.os.Libc.read(master, mut chunk)?
+        if n <= 0 { break }
+        out.push_bytes(chunk[0..n.to_u64()])
+        continue(false)
+    }
+    out
+}
+
+priv fn ht_send(master: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } { std.os.write_raw_all(master, bytes)? }
+
+priv fn ht_inputs(mut s: HostScreen) -> Vec<InputEvent> {
+    let out: Vec<InputEvent> = []
+    while s.next_input() is .Some(ev) { out.push(ev) }
+    out
+}
+
+priv const HT_SECOND: u64 = 1_000_000_000
+
+priv fn ht_drive(mut s: HostScreen, w: HostWait, master: i32, fd: i32) needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Unix, std.sys.Net } fails { std.os.Errno, HostError, std.sys.IoError } {
+    assert ht_is_raw(ht_termios(fd)?)
+    let entry = ht_read(master, 1000)?
+    assert entry.view_of() == b"\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?1003h\x1b[?1006h\x1b[?2048h\x1b[?7l"[..]
+    assert s.size() == (60, 12)
+
+    assert s.write(b"frame")
+    assert ht_read(master, 1000)?.view_of() == b"frame"[..]
+
+    ht_send(master, b"x\x1b[<0;10;5M\x1b[200~a\nb\x1b[201~")?
+    let wake = s.wait(w, -1, std.perf.now_ns() + 2 * HT_SECOND)?
+    assert wake.input && !wake.control
+    assert ht_inputs(mut s) == [.Key(KeyPress { code: .Char('x') }), .Pointer(Pointer { kind: .Down(.Left), column: 9, row: 4 }), .Paste("a\nb")]
+
+    ht_send(master, b"\x1b")?
+    let _ = s.wait(w, -1, std.perf.now_ns() + 2 * HT_SECOND)?
+    assert ht_inputs(mut s) == []
+    let started = std.perf.now_ns()
+    let settled = s.wait(w, -1, std.perf.now_ns() + 2 * HT_SECOND)?
+    assert !settled.input && std.perf.now_ns() - started < HT_SECOND
+    assert ht_inputs(mut s) == [.Key(KeyPress { code: .Esc })]
+
+    ht_set_size(master, 132, 43)?
+    assert std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGWINCH) == 0
+    let resized = s.wait(w, -1, std.perf.now_ns() + 2 * HT_SECOND)?
+    assert resized.resized
+    assert ht_inputs(mut s) == [.Resize { columns: 132, rows: 43 }]
+
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let raw = std.os.Fd.borrow(near).raw_fd()
+    let quiet_at = std.perf.now_ns()
+    let quiet = try s.wait(w, raw, quiet_at + 20_000_000)
+    let quiet_headless = try w.control(raw, std.perf.now_ns() + 20_000_000)
+    let quiet_took = std.perf.now_ns() - quiet_at
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(far, b"!")
+    let spoke = try s.wait(w, raw, std.perf.now_ns() + 2 * HT_SECOND)
+    let spoke_headless = try w.control(raw, std.perf.now_ns() + 2 * HT_SECOND)
+    std.sys.Net.close_quiet(move far)
+    let hung_up = try w.control(raw, std.perf.now_ns() + 2 * HT_SECOND)
+    std.sys.Net.close_quiet(move near)
+    assert quiet == .Ok(HostWake {}) && quiet_headless == .Ok(HostWake {})
+    assert quiet_took >= 40_000_000
+    assert sent.is_ok()
+    assert spoke == .Ok(HostWake { control: true }) && spoke_headless == .Ok(HostWake { control: true })
+    assert hung_up == .Ok(HostWake { control: true })
+}
+
+/// One test, because the terminal host and the wake channel are each one per process.
+priv fn ht_session(master: i32, fd: i32) needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Unix, std.sys.Net } fails { std.os.Errno, HostError } {
+    let before = ht_termios(fd)?
+    ht_set_size(master, 60, 12)?
+    let s = screen_open_fds(fd, fd)?
+    let w = try { HostWait.open()? } catch {
+        HostError { reason } => {
+            let _ = s.close()
+            fail HostError { reason }
+        },
+    }
+    let failure: Option<str> = try { ht_drive(mut s, w, master, fd)?; .None } catch {
+        std.os.Errno { code } => .Some("errno $code"),
+        HostError { reason } => .Some(reason),
+        std.sys.IoError { kind, .. } => .Some("${kind}"),
+    }
+    w.close()
+    let status = s.close()
+    assert failure == .None
+    assert status == 0
+    let exit = ht_read(master, 1000)?
+    assert exit.view_of() == b"\x1b[?7h\x1b[?2048l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h\x1b[r\x1b[?1049l"[..]
+    assert !ht_is_raw(ht_termios(fd)?) && !ht_is_raw(before)
+}
+
+test "the screen enters and leaves a real terminal and its wait wakes for input, a resize, the socket and the deadline" {
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (master, peer) = ht_open_pty()?
+        defer { ht_close(master) }
+        let fd = std.os.Libc.open(peer, std.os.O_RDWR | (if std.os.linux() { 0 } else { 0x20000 }), 0)?
+        defer { ht_close(fd) }
+        ht_session(master, fd)?
+    }
+}
+
+test "a stream that is not a terminal is refused" {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        let raw = std.os.Fd.borrow(a).raw_fd()
+        let refused = try { let s = screen_open_fds(raw, raw)?; let _ = s.close(); "" } catch { HostError { reason } => reason }
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert refused.starts_with("the terminal could not enter raw mode")
+    }
+}
+
+test "the clipboard escape is OSC 52 with base64 text" {
+    assert host_clipboard_escape("hello") == "\x1b]52;c;aGVsbG8=\x07"
+}
+
+test "raw bytes reach the descriptor whole, and a closed one is no error" {
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        let raw = std.os.Fd.borrow(a).raw_fd()
+        let wrote = try host_write_fd(raw, b"\x1b]52;c;aGVsbG8=\x07")
+        std.sys.Net.close_quiet(move a)
+        let got = std.bytes.Bytes.new()
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(b, mut got, 64)
+        std.sys.Net.close_quiet(move b)
+        assert wrote.is_ok() && read.is_ok()
+        assert got.view_of() == b"\x1b]52;c;aGVsbG8=\x07"[..]
+        // Far past any descriptor this process holds, so the write cannot land on a live one.
+        host_write_fd(999_999, b"after close")?
+    }
+}
