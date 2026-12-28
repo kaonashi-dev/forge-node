@@ -78,7 +78,7 @@ fn preset(
 }
 
 /// The same four choices, names and details as the pull-request review recipes
-/// (`domain::pr_review`); the wording differs
+/// (`apps/blood/src/work/review_prompt.blood`); the wording differs
 /// because the answer here is the structured JSON the prompt already specifies.
 #[must_use]
 pub fn builtins() -> Vec<Preset> {

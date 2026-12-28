@@ -1,7 +1,6 @@
 namespace forge
 
-// The words `crates/domain/src/pr_review.rs` gives an agent, so both clients ask for the same
-// review. The launch can write: only the prompt keeps it from doing so.
+// The launch can write: only the prompt keeps it from doing so.
 
 @derive(Copy, Eq, Show)
 pub enum Recipe { Standard, Deep, Security, ShowMe, Custom }
