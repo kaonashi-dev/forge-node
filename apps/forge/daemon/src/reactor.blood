@@ -175,6 +175,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
     if !groups.is_empty() {
         core.log.info("killing ${groups.len()} live session(s) on shutdown")
         kill_groups_blocking(groups, core.config.kill_grace_ms * 1_000_000, core.log)
+        core.ledger_shutdown()
     }
     core.teardown()
     std.os.close_quiet(std.os.from_raw(data_lock))
@@ -218,6 +219,7 @@ pub fn Core.load_state(mut core: Core) -> Option<str> needs { std.sys.Fs, std.sy
             core.projects.insert(p.id, p.clone())
         }
         for s in move core.db.sessions()? { core.sessions.insert(s.id, s) }
+        core.load_ledger()?
     }
     match loaded { .Ok(_) => .None, .Err(e) => .Some(e.text()) }
 }
@@ -302,6 +304,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .Spawned { reply, session_id, child, base_commit } => {
             core.on_spawned(reply, session_id, move child, base_commit)
             core.arm_readiness(session_id)
+            core.on_ledger_spawn(session_id)
         }
         .Reaped { session_id, status, .. } => core.on_reaped(session_id, status)
         .Nothing => {}
@@ -327,6 +330,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .PortProbed { session_id, terminal_id, port, answered } => core.on_port_probed(session_id, terminal_id, port, answered)
         .Agents { reply, out } => core.finish_agents(reply, move out)
         .Spec(d) => core.finish_spec(move d)
+        .LedgerResult { reply, key, result } => core.finish_ledger(reply, move key, move result)
     }
 }
 
@@ -372,6 +376,8 @@ pub fn Core.fire_timers(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.P
             .PromptSubmit { terminal_id } => core.submit_prompt(terminal_id)
             .UsageSweep => core.on_usage_timer()
             .PrAgentDue => {}
+            .DeliverMail => core.deliver_mail()
+            .SubmitPointer { session_id, terminal_id } => core.submit_pointer(session_id, terminal_id)
         }
     }
 }

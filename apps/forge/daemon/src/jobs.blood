@@ -46,6 +46,7 @@ pub linear enum Job {
     ProbePort { session_id: proto.Id, terminal_id: proto.Id, port: u16 }
     Agents { reply: Option<Reply>, op: AgentOp }
     Spec(SpecJob)
+    LedgerWork { reply: Reply, key: Option<ReceiptKey>, op: LedgerOp }
 }
 
 @derive(Eq, Show)
@@ -84,6 +85,7 @@ pub linear enum Done {
     PortProbed { session_id: proto.Id, terminal_id: proto.Id, port: u16, answered: bool }
     Agents { reply: Option<Reply>, out: AgentOut }
     Spec(SpecDone)
+    LedgerResult { reply: Reply, key: Option<ReceiptKey>, result: LedgerResult }
 }
 
 pub linear struct Jobs {
@@ -272,6 +274,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
         .ProbePort { session_id, terminal_id, port } => .PortProbed { session_id, terminal_id, port, answered: port_answers(port) }
         .Agents { reply, op } => .Agents { reply, out: run_agent_op(move op, reaped) }
         .Spec(j) => .Spec(run_spec_job(move j))
+        .LedgerWork { reply, key, op } => .LedgerResult { reply, key, result: ledger_work(move op, log) }
     }
 }
 
@@ -313,6 +316,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .ResolveWatch { .. } | .EditorDiagnostics { .. } => {}
         .SuggestActions { .. } | .PrepareTask { .. } | .ProbePort { .. } => {}
         .Spec(_) => {}
+        .LedgerWork { .. } => {}
     }
 }
 
@@ -329,6 +333,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         .WatchResolved { .. } | .FilesChanged { .. } | .WatchStarted { .. } | .EditorDiagnostics { .. } => {}
         .TaskPrepared { .. } | .PortProbed { .. } => {}
         .Spec(_) => {}
+        .LedgerResult { .. } => {}
     }
 }
 

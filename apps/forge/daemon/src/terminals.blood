@@ -276,6 +276,7 @@ pub fn Core.on_reaped(mut core: Core, session_id: proto.Id, status: term.ExitSta
     let state = proto.SessionState.Exited { code: status.code, signal: status.signal }
     if core.set_session_state(session_id, state, .None) is .Some(s) {
         core.broadcast(proto.DaemonEvent.SessionUpdated(s))
+        core.ledger_exit(session_id, false)
     }
 }
 
@@ -313,9 +314,11 @@ pub fn Core.detach(mut core: Core, client: u64, terminal_id: proto.Id) -> Result
     .Ok(.Ack)
 }
 
-pub fn Core.write_input(mut core: Core, terminal_id: proto.Id, move bytes: Vec<u8>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    if !core.terminals.contains(terminal_id) { return .Err(proto.ProtocolError.not_found("terminal")) }
+pub fn Core.write_input(mut core: Core, terminal_id: proto.Id, move bytes: Vec<u8>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    let .Some(runtime) = core.terminals.get_view(terminal_id) else { return .Err(proto.ProtocolError.not_found("terminal")) }
+    let input = typed_input(bytes, runtime.engine.modes().focus_events)
     if core.write_pty(terminal_id, move bytes) is .Err(e) { return .Err(e) }
+    if input { core.ledger_input(terminal_id) }
     core.note_client_activity(terminal_id)
     .Ok(.Ack)
 }
