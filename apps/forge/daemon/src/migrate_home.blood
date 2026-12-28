@@ -1,0 +1,598 @@
+/// `forge-daemon migrate-home`: copy a legacy install into the Forge home. The daemon must be
+/// stopped, so this takes the singleton and both data locks before it reads anything. `decide` is
+/// the pure part; the rest copies files and runs git.
+namespace daemon
+
+priv const MIGRATE_USAGE: str = "usage: forge-daemon migrate-home [--dry-run] [--move-worktrees] [--json] [--wait SECS] [--remove-legacy]"
+priv const LOCK_RETRY_NS: u64 = 50_000_000
+priv const MAX_PROJECT_SLUG_LEN: u64 = 32
+
+@derive(Eq, Show)
+pub struct MigrateOptions {
+    pub dry_run: bool = false
+    pub move_worktrees: bool = false
+    pub json: bool = false
+    pub wait_secs: u64 = 0
+    pub remove_legacy: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Stay
+    Move
+    AlreadyMoved
+    Skip
+}
+
+pub fn Outcome.word(o: Outcome) -> str {
+    match o {
+        .Stay => "stay"
+        .Move => "move"
+        .AlreadyMoved => "moved"
+        .Skip => "skip"
+    }
+}
+
+/// What a pure decision needs to know about one worktree.
+@derive(Copy, Eq, Show)
+pub struct MigrateFacts {
+    pub old_exists: bool = false
+    pub new_exists: bool = false
+    pub locked: bool = false
+    pub submodules: bool = false
+    pub sequencer: bool = false
+}
+
+pub fn decide(facts: MigrateFacts, move_worktrees: bool) -> (Outcome, Option<str>) {
+    if !move_worktrees { return (.Stay, .None) }
+    if !facts.old_exists {
+        return if facts.new_exists { (.AlreadyMoved, .None) } else { (.Skip, .Some("directory missing")) }
+    }
+    if facts.new_exists { return (.Skip, .Some("destination exists")) }
+    if facts.locked { return (.Skip, .Some("locked")) }
+    if facts.submodules { return (.Skip, .Some("submodules")) }
+    if facts.sequencer { return (.Skip, .Some("merge or rebase in progress")) }
+    (.Move, .None)
+}
+
+@derive(Eq, Show)
+pub struct WorktreeReport {
+    pub path: str
+    pub destination: str
+    pub outcome: Outcome
+    pub reason: Option<str> = .None
+    pub transcripts: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct MigrateReport {
+    pub dry_run: bool
+    pub from: str
+    pub to: str
+    pub config: str
+    pub runs_copied: u64
+    pub worktrees: Vec<WorktreeReport> = []
+    pub rollback: Vec<str> = []
+}
+
+priv struct Candidate {
+    path: str
+    destination: str
+    git_root: str
+    transcripts: u64
+    facts: MigrateFacts
+}
+
+/// The `<repo>-<id6>` directory a project's managed worktrees live in under the worktrees root.
+pub fn project_dir_name(project_root: str, project_id: proto.Id) -> str {
+    let slug = git.slugify(path_file_name(project_root))
+    let keep = std.num.min(slug.len(), MAX_PROJECT_SLUG_LEN)
+    while keep > 0 && slug.byte(keep - 1) == '-' { keep -= 1 }
+    let stem: view str = slug[..keep]
+    let id = project_id.text()
+    let from = if id.len() > 6 { id.len() - 6 } else { 0 }
+    let id6: view str = id[from..]
+    if keep == 0 { return "${git.slugify("")}-$id6" }
+    "$stem-$id6"
+}
+
+/// The last component of `path`, as `Path::file_name` reads it: none for `..`.
+pub fn path_file_name(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if name == ".." || name == "." { "" } else { name }
+}
+
+/// `Path::starts_with`: `path` is `root` or lies under it, component by component.
+pub fn path_under(path: str, root: str) -> bool {
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let r: view str = root[..end]
+    if path == r { return true }
+    if r == "/" { return path.starts_with("/") }
+    path.starts_with("$r/")
+}
+
+/// Removes the `<repo>-<id6>` directory that held `worktree` once nothing is left in it; only a
+/// direct child of `root` qualifies, so a worktree outside the layout never takes its parent.
+pub fn remove_emptied_project_dir(worktree: str, root: str) needs { std.os.Libc } {
+    let parent = (try std.path.parent(worktree)).ok() ?? return
+    let grand = (try std.path.parent(parent)).ok() ?? return
+    if std.path.normalize(grand) != std.path.normalize(root) { return }
+    let _ = try std.os.rmdir(parent)
+}
+
+pub fn parse_migrate_args(args: [str]) -> Result<MigrateOptions, str> {
+    let o = MigrateOptions {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--dry-run" {
+            o.dry_run = true
+        } else if a == "--move-worktrees" {
+            o.move_worktrees = true
+        } else if a == "--json" {
+            o.json = true
+        } else if a == "--remove-legacy" {
+            o.remove_legacy = true
+        } else if a == "--wait" || a.starts_with("--wait=") {
+            let value: str = args[i].clone()
+            if a == "--wait" {
+                if i + 1 >= args.len() { return .Err("a value is required for '--wait <WAIT>' but none was supplied") }
+                i += 1
+                value = args[i].clone()
+            } else {
+                let tail: view str = a[7..]
+                value = "$tail"
+            }
+            o.wait_secs = std.num.parse_u64(value) catch { _ => return .Err("invalid value '$value' for '--wait <WAIT>': invalid digit found in string") }
+        } else {
+            return .Err("unexpected argument '$a' found")
+        }
+        i += 1
+    }
+    .Ok(o)
+}
+
+pub fn migrate_home_cli(args: [str]) -> u8 needs { std.sys.Host, std.os.Libc, Posix } {
+    let options = match parse_migrate_args(args) {
+        .Ok(o) => o
+        .Err(why) => {
+            std.sys.Stdio.eprintln("error: $why\n\n$MIGRATE_USAGE")
+            return 2
+        }
+    }
+    let ran = if options.remove_legacy { remove_legacy(options) } else { migrate_home(options) }
+    match ran {
+        .Ok(_) => 0
+        .Err(why) => {
+            std.sys.Stdio.eprintln("Error: $why")
+            1
+        }
+    }
+}
+
+/// The platform data directory a legacy install would use, named in the refusal when none is there.
+priv fn platform_data_dir(home: Option<str>) -> str needs { std.sys.Env } {
+    let .Some(h) = home else { return "the platform data directory" }
+    if std.os.target() is .MacOs { return std.path.join(h, "Library/Application Support/Forge") }
+    let base = non_empty(std.sys.Env.var("XDG_DATA_HOME")) ?? std.path.join(h, ".local/share")
+    std.path.join(base, "forge")
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn migrate_home(o: MigrateOptions) -> Result<(), str> needs { std.sys.Host, std.os.Libc, Posix } {
+    let env = EnvPaths.read()
+    let inputs = path_inputs(env)
+    if inputs.data_dir.is_some() || inputs.config_dir.is_some() {
+        return .Err("refusing to migrate while FORGE_DATA_DIR or FORGE_CONFIG_DIR is set; unset both so the target is $$FORGE_HOME or ~/.forge-node")
+    }
+    let .Some(legacy) = inputs.legacy.clone() else { return .Err("no legacy install at ${platform_data_dir(env.home.clone())}") }
+    let target = proto.resolve_paths(proto.PathInputs { legacy: .None, home_db_exists: false, ..inputs.clone() }) catch { e => return .Err(e.text()) }
+    let legacy_config = std.path.join(legacy.config, "config.toml")
+    let target_config = if exists(target.config_file) { target.config_file.clone() } else { legacy_config.clone() }
+    let cfg = load_config(target_config) catch { ConfigError { message } => return .Err(message) }
+    let target_root = proto.worktrees_root(cfg.worktrees_root, inputs.home.clone(), target.default_worktrees_root) ?? target.default_worktrees_root.clone()
+
+    let first_migration = !exists(target.db)
+    let locks: Vec<i32> = []
+    if !o.dry_run {
+        match acquire_migration_locks(env, legacy, target.home, o.wait_secs) {
+            .Ok(held) => locks = held
+            .Err(why) => return .Err("the daemon is running; stop it first ($why)")
+        }
+    }
+    let ran = migrate_locked(o, legacy, target, target_root, first_migration)
+    for fd in locks { std.os.close_quiet(std.os.from_raw(fd)) }
+    ran
+}
+
+priv fn migrate_locked(o: MigrateOptions, legacy: proto.LegacyDirs, target: proto.ForgePaths, target_root: str, first_migration: bool) -> Result<(), str> needs { std.sys.Host, std.os.Libc, Posix } {
+    let source_db = if first_migration { std.path.join(legacy.data, "app.db") } else { target.db.clone() }
+    let migrating_db = std.path.join(target.home, "app.db.migrating")
+    let scratch: Option<str> = .None
+    let live_db: str = if o.dry_run {
+        let dir = scratch_dir() catch { std.sys.IoError { kind, .. } => return .Err("create a scratch directory: ${kind.message()}") }
+        scratch = .Some(dir.clone())
+        std.path.join(dir, "app.db")
+    } else if first_migration {
+        std.os.unlink_quiet(migrating_db)
+        migrating_db.clone()
+    } else {
+        target.db.clone()
+    }
+    let ran = migrate_with_db(o, legacy, target, target_root, first_migration, source_db, live_db, migrating_db)
+    if scratch is .Some(dir) { let _ = try std.os.remove_all(dir) }
+    ran
+}
+
+priv fn scratch_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.temp_dir(), "forge-migrate-${new_id().text()}")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    dir
+}
+
+priv fn store_text(e: store.Error) -> str { e.text() }
+
+priv fn migrate_with_db(o: MigrateOptions, legacy: proto.LegacyDirs, target: proto.ForgePaths, target_root: str, first_migration: bool, source_db: str, live_db: str, migrating_db: str) -> Result<(), str> needs { std.sys.Host, std.os.Libc, Posix } {
+    if o.dry_run || first_migration {
+        store.vacuum_into(source_db, live_db) catch { e => return .Err("copy $source_db: ${store_text(e)}") }
+    }
+    let db = store.Db.open(live_db) catch { e => return .Err("open $live_db: ${store_text(e)}") }
+
+    let legacy_config = std.path.join(legacy.config, "config.toml")
+    let config_outcome: str = if first_migration {
+        if !is_file(legacy_config) {
+            "absent"
+        } else if exists(target.config_file) {
+            "kept"
+        } else if o.dry_run {
+            "copied"
+        } else {
+            if copy_config(legacy_config, target.config_file) is .Some(why) {
+                db.close()
+                return .Err(why)
+            }
+            "copied"
+        }
+    } else if exists(target.config_file) {
+        "kept"
+    } else {
+        "absent"
+    }
+
+    let legacy_runs = std.path.join(legacy.data, "runs")
+    let runs_copied: u64 = 0
+    if first_migration {
+        if o.dry_run {
+            runs_copied = count_files(legacy_runs)
+        } else {
+            let copied = try copy_tree_no_overwrite(legacy_runs, target.runs)
+            match copied {
+                .Ok(n) => runs_copied = n
+                .Err(e) => {
+                    db.close()
+                    return .Err("copy $legacy_runs: ${e.kind.message()}")
+                }
+            }
+            if (try db.replace_path_prefix(legacy_runs, target.runs)) is .Err(e) {
+                db.close()
+                return .Err(store_text(e))
+            }
+        }
+    }
+
+    // The home database goes live before any worktree moves: a failure from here on leaves a home
+    // layout whose rows match the disk, and a rerun finishes the moves.
+    if !o.dry_run && first_migration {
+        let _ = try db.query("PRAGMA wal_checkpoint(TRUNCATE)", [])
+        db.close()
+        std.sys.Fs.rename(migrating_db, target.db) catch { std.sys.IoError { kind, .. } => return .Err("rename $migrating_db: ${kind.message()}") }
+        std.os.unlink_quiet(std.path.join(target.home, "app.db.migrating-wal"))
+        std.os.unlink_quiet(std.path.join(target.home, "app.db.migrating-shm"))
+        db = store.Db.open(target.db) catch { e => return .Err("open ${target.db}: ${store_text(e)}") }
+    }
+
+    let found = try migration_candidates(mut db, legacy, target_root)
+    let candidates = match found {
+        .Ok(c) => c
+        .Err(e) => {
+            db.close()
+            return .Err(store_text(e))
+        }
+    }
+    let old_root = std.path.join(legacy.data, "worktrees")
+    let report = MigrateReport { dry_run: o.dry_run, from: legacy.data.clone(), to: target.home.clone(), config: config_outcome, runs_copied }
+    for candidate in candidates {
+        let (decision, why) = decide(candidate.facts, o.move_worktrees)
+        let reason = why
+        let outcome = decision
+        if !o.dry_run {
+            let applied: Option<str> = match decision {
+                .Move => move_candidate(mut db, candidate, old_root)
+                .AlreadyMoved => record_moved(mut db, candidate, old_root)
+                .Stay | .Skip => .None
+            }
+            match applied {
+                .None => if decision == .Move { outcome = .AlreadyMoved }
+                .Some(error) => {
+                    outcome = .Skip
+                    reason = .Some(error)
+                }
+            }
+        }
+        if outcome == .Move || outcome == .AlreadyMoved {
+            report.rollback.push("git -C ${candidate.git_root} worktree move ${candidate.destination} ${candidate.path}")
+        }
+        report.worktrees.push(WorktreeReport { path: candidate.path.clone(), destination: candidate.destination.clone(), outcome, reason, transcripts: candidate.transcripts })
+    }
+    db.close()
+
+    // The migration has already succeeded; the breadcrumb is for a person browsing the old folder.
+    if !o.dry_run {
+        let breadcrumb = std.path.join(report.from, "MIGRATED-TO")
+        if (try std.sys.write_text(breadcrumb, "${report.to}\n")) is .Err(e) {
+            std.sys.Stdio.eprintln("warning: could not write $breadcrumb: ${e.kind.message()}")
+        }
+    }
+    if o.json { out_line(report_json(report)) } else { print_report(report) }
+    .Ok(())
+}
+
+priv fn move_candidate(mut db: store.Db, candidate: Candidate, old_root: str) -> Option<str> needs { std.sys.Host, std.os.Libc, Posix } {
+    if (try std.path.parent(candidate.destination)) is .Ok(parent) {
+        if ensure_private_dir(parent) is .Some(why) { return .Some(why) }
+    }
+    if (try git.move_worktree(candidate.git_root, candidate.path, candidate.destination)) is .Err(e) { return .Some(e.text()) }
+    record_moved(mut db, candidate, old_root)
+}
+
+priv fn record_moved(mut db: store.Db, candidate: Candidate, old_root: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if (try db.replace_path_prefix(candidate.path, candidate.destination)) is .Err(e) { return .Some(store_text(e)) }
+    remove_emptied_project_dir(candidate.path, old_root)
+    .None
+}
+
+priv fn migration_candidates(mut db: store.Db, legacy: proto.LegacyDirs, target_root: str) -> Vec<Candidate> needs { std.sys.Host } fails { store.Error } {
+    let projects = db.projects()?
+    let profiles = db.agent_profiles()?
+    let workspaces: Vec<proto.Workspace> = []
+    for p in projects {
+        for w in move db.workspaces_of(p.id)? { workspaces.push(w) }
+    }
+    let transcripts: Map<proto.Id, u64> = Map.new()
+    for s in agents.history.discover(projects, workspaces, profiles, []) {
+        if s.workspace_id is .Some(id) {
+            let n = transcripts.get(id) ?? 0
+            transcripts.insert(id, n + 1)
+        }
+    }
+    let old_root = std.path.join(legacy.data, "worktrees")
+    let listings: Map<str, Vec<git.WorktreeEntry>> = Map.new()
+    let out: Vec<Candidate> = []
+    for w in workspaces {
+        if !w.managed_by_app || !(w.kind is .GitWorktree) || !path_under(w.path, old_root) { continue }
+        let project: Option<proto.Project> = .None
+        for p in projects { if p.id == w.project_id && project.is_none() { project = .Some(p.clone()) } }
+        let .Some(p) = project else { continue }
+        let destination = std.path.join(std.path.join(target_root, project_dir_name(p.root_path, p.id)), path_file_name(w.path))
+        let locked = false
+        if p.git_root is .Some(root) {
+            if !listings.contains(root) {
+                listings.insert(root.clone(), (try git.list_worktrees(root)).ok() ?? [])
+            }
+            if listings.get_cloned(root) is .Some(entries) {
+                for entry in entries {
+                    if entry.locked && same_path(entry.path, w.path) { locked = true }
+                }
+            }
+        }
+        out.push(Candidate {
+            path: w.path.clone()
+            destination: destination.clone()
+            git_root: p.git_root.clone() ?? p.root_path.clone()
+            transcripts: transcripts.get(w.id) ?? 0
+            facts: MigrateFacts {
+                old_exists: exists(w.path)
+                new_exists: exists(destination)
+                locked
+                submodules: exists(std.path.join(w.path, ".gitmodules"))
+                sequencer: git.sequencer_in_progress(w.path)
+            }
+        })
+    }
+    out
+}
+
+priv fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    a == b || (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone())
+}
+
+priv fn copy_config(source: str, target: str) -> Option<str> needs { std.sys.Fs, Posix } {
+    if (try std.path.parent(target)) is .Ok(parent) {
+        if ensure_private_dir(parent) is .Some(why) { return .Some(why) }
+    }
+    let _ = std.sys.Fs.copy_file(source, target) catch { std.sys.IoError { kind, .. } => return .Some("copy $source: ${kind.message()}") }
+    .None
+}
+
+pub fn count_files(root: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
+    let n: u64 = 0
+    for e in entries {
+        let path = std.path.join(root, e.name)
+        if is_dir(path) { n += count_files(path) } else if is_file(path) { n += 1 }
+    }
+    n
+}
+
+/// Copies regular files under `from` into `to`, never replacing one that is already there.
+pub fn copy_tree_no_overwrite(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_dir(from) { return 0 }
+    std.sys.Fs.make_dir_all(to)?
+    let copied: u64 = 0
+    for e in std.sys.Fs.list(from)? {
+        let source = std.path.join(from, e.name)
+        let dest = std.path.join(to, e.name)
+        let st = std.sys.Fs.lstat(source)?
+        if st.kind is .Dir {
+            copied += copy_tree_no_overwrite(source, dest)?
+        } else if st.kind is .File && !(std.sys.Fs.exists(dest)?) {
+            let _ = std.sys.Fs.copy_file(source, dest)?
+            copied += 1
+        }
+    }
+    copied
+}
+
+/// The singleton lock and both data locks, each waited for up to `wait_secs`.
+priv fn acquire_migration_locks(env: EnvPaths, legacy: proto.LegacyDirs, home: str, wait_secs: u64) -> Result<Vec<i32>, str> needs { std.sys.Host, std.os.Libc, Posix } {
+    let singleton = env.lock() catch { proto.SocketPathTooLong { path } => return .Err("socket path too long: $path") }
+    let instance = new_id().text()
+    let started_at = proto.Timestamp.now().text
+    let held: Vec<i32> = []
+    for path in [singleton, std.path.join(legacy.data, "app.db.lock"), std.path.join(home, "app.db.lock")] {
+        match lock_within(path, instance, started_at, wait_secs * 1_000_000_000) {
+            .Ok(fd) => held.push(fd)
+            .Err(why) => {
+                for fd in held { std.os.close_quiet(std.os.from_raw(fd)) }
+                return .Err(why)
+            }
+        }
+    }
+    .Ok(held)
+}
+
+/// Retries because `flock` has no timed wait, and a thread blocked in it could not be abandoned.
+priv fn lock_within(path: str, instance: str, started_at: str, wait_ns: u64) -> Result<i32, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Posix } {
+    let deadline = std.sys.Clock.now() + wait_ns
+    loop {
+        match (try acquire_lock(path, instance, VERSION, started_at)) {
+            .Ok(fd) => return .Ok(fd)
+            .Err(.Held) => {
+                if wait_ns == 0 { return .Err(LockError.Held.text()) }
+                if std.sys.Clock.now() >= deadline { return .Err("timed out waiting for ${std.text.fmt_quoted(path)}") }
+                nap(LOCK_RETRY_NS)
+            }
+            .Err(e) => return .Err(e.text())
+        }
+    }
+}
+
+pub fn remove_legacy(o: MigrateOptions) -> Result<(), str> needs { std.sys.Host, std.os.Libc, Posix } {
+    let env = EnvPaths.read()
+    let target = proto.resolve_paths(path_inputs(env)) catch { e => return .Err(e.text()) }
+    let legacy: str = match target.legacy {
+        .Some(dir) => if target.layout is .Home { dir.clone() } else { return .Err("the current layout is not a migrated home; nothing to remove") }
+        .None => return .Err("the current layout is not a migrated home; nothing to remove")
+    }
+    let lock = match lock_within(std.path.join(legacy, "app.db.lock"), new_id().text(), proto.Timestamp.now().text, 0) {
+        .Ok(fd) => fd
+        .Err(why) => return .Err("the daemon is running; stop it first ($why)")
+    }
+    let ran = remove_legacy_locked(o, legacy, target.db)
+    std.os.close_quiet(std.os.from_raw(lock))
+    ran
+}
+
+priv fn remove_legacy_locked(o: MigrateOptions, legacy: str, db: str) -> Result<(), str> needs { std.sys.Host, std.os.Libc } {
+    let old_root = std.path.join(legacy, "worktrees")
+    let paths = store.managed_worktree_paths(db) catch { e => return .Err(store_text(e)) }
+    let remaining: u64 = 0
+    for p in paths { if path_under(p, old_root) { remaining += 1 } }
+    if remaining > 0 {
+        return .Err("$remaining managed worktree(s) still live under $old_root; move or remove them first")
+    }
+    let removed: Vec<str> = []
+    for name in ["app.db", "app.db-wal", "app.db-shm"] {
+        let path = std.path.join(legacy, name)
+        if exists(path) {
+            std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => return .Err("remove $path: ${kind.message()}") }
+            removed.push(path)
+        }
+    }
+    let plugins = std.path.join(legacy, "agent-plugins")
+    if is_dir(plugins) {
+        std.os.remove_all(plugins) catch { std.os.Errno { code } => return .Err("remove $plugins: ${std.sys.IoKind.message(std.sys.io_of(code, plugins).kind)}") }
+        removed.push(plugins)
+    }
+    if o.json {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("{\"removed\":")
+        push_json_strs(mut raw, removed)
+        raw.push_str("}")
+        out_line(pretty(raw))
+    } else {
+        for path in removed { out_line("removed $path") }
+    }
+    .Ok(())
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn push_json_strs(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_str("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(",") }
+        push_json_str(mut out, items[i])
+    }
+    out.push_str("]")
+}
+
+priv fn pretty(raw: std.bytes.Bytes) -> str {
+    let compact = raw.to_str() ?? ""
+    std.json.format_pretty(compact) ?? compact
+}
+
+pub fn report_json(r: MigrateReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"dry_run\":${if r.dry_run { "true" } else { "false" }},\"from\":")
+    push_json_str(mut out, r.from)
+    out.push_str(",\"to\":")
+    push_json_str(mut out, r.to)
+    out.push_str(",\"config\":")
+    push_json_str(mut out, r.config)
+    out.push_str(",\"runs_copied\":${r.runs_copied},\"worktrees\":[")
+    for i in 0..r.worktrees.len() {
+        let w = r.worktrees[i].clone()
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"path\":")
+        push_json_str(mut out, w.path)
+        out.push_str(",\"destination\":")
+        push_json_str(mut out, w.destination)
+        out.push_str(",\"outcome\":\"${w.outcome.word()}\"")
+        if w.reason is .Some(reason) {
+            out.push_str(",\"reason\":")
+            push_json_str(mut out, reason)
+        }
+        out.push_str(",\"transcripts\":${w.transcripts}}")
+    }
+    out.push_str("],\"rollback\":")
+    push_json_strs(mut out, r.rollback)
+    out.push_str("}")
+    pretty(out)
+}
+
+priv fn print_report(r: MigrateReport) needs { std.sys.Stdio } {
+    let prefix = if r.dry_run { "would " } else { "" }
+    out_line("from: ${r.from}")
+    out_line("to:   ${r.to}")
+    out_line("config: $prefix${r.config}")
+    out_line("runs copied: ${r.runs_copied}")
+    let staying: u64 = 0
+    for w in r.worktrees {
+        let reason = if w.reason is .Some(why) { ": $why" } else { "" }
+        out_line("  ${w.path} -> ${w.destination} [${w.outcome.word()}$reason] (${w.transcripts} transcript(s))")
+        if w.outcome == .Stay { staying += 1 }
+    }
+    if !r.rollback.is_empty() {
+        out_line("rollback:")
+        for line in r.rollback { out_line("  $line") }
+    }
+    if staying > 0 {
+        let verb = if r.dry_run { "would stay" } else { "stay" }
+        out_line("$staying worktree(s) $verb in the old folder; rerun with --move-worktrees to move them")
+    }
+}
