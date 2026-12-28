@@ -82,6 +82,16 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .ExportGraph { .. } => .Now(.Err(syntax_refused("ExportGraph")))
         .GetReviewDiagram { .. } => .Now(.Err(syntax_refused("GetReviewDiagram")))
         .SearchFiles { kind: .Definition, .. } => .Now(.Err(syntax_refused("SearchFiles for definitions")))
+        .ListFiles { workspace_id } => core.file_request(reply, workspace_id, .ListFiles)
+        .ListDirectory { workspace_id, path } => core.file_request(reply, workspace_id, .ListDirectory { path })
+        .ReadFile { workspace_id, path } => core.file_request(reply, workspace_id, .ReadFile { path })
+        .ReadImage { workspace_id, path } => core.file_request(reply, workspace_id, .ReadImage { path })
+        .WriteFile { workspace_id, path, text, expected_revision } => core.file_request(reply, workspace_id, .WriteFile { path, text, expected_revision })
+        .CreatePath { workspace_id, path, directory } => core.file_request(reply, workspace_id, .CreatePath { path, directory })
+        .RenamePath { workspace_id, from, to } => core.file_request(reply, workspace_id, .RenamePath { from, to })
+        .DeletePath { workspace_id, path } => core.file_request(reply, workspace_id, .DeletePath { path })
+        .CopyPath { workspace_id, from, to } => core.file_request(reply, workspace_id, .CopyPath { from, to })
+        .SearchFiles { workspace_id, query, kind: search, limit } => core.file_request(reply, workspace_id, .Search { query, kind: search, limit })
         other => .Now(.Err(not_available(request_name(other))))
     }
 }

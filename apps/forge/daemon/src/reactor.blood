@@ -56,7 +56,7 @@ pub fn exe_dir(env_home: Option<str>) -> Option<str> needs { std.sys.Env, std.sy
 
 /// `forge-daemon run`: the singleton lock, the data lock, the database, the socket, then the
 /// reactor until a signal or `StopDaemon`.
-pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads, files.RenameSys } {
     let startup = match resolve_startup() {
         .Ok(s) => s
         .Err(why) => {
@@ -290,6 +290,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .ProjectRefreshed { reply, project_id, git_root, statuses } => core.on_project_refreshed(reply, project_id, git_root, move statuses)
         .StatusRead { reply, workspace_id, status } => core.on_status_read(reply, workspace_id, status)
         .Killed { reply, then } => core.on_killed(reply, then)
+        .Answered { reply, body, workspace_id, changed } => core.on_answered(reply, move body, workspace_id, move changed)
     }
 }
 

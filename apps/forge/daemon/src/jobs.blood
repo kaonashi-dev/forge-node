@@ -29,6 +29,7 @@ pub linear enum Job {
     WorkspaceStatus { reply: Option<Reply>, workspace_id: proto.Id, path: str }
     /// Signal each group, wait out the grace while any lives, then SIGKILL the survivors.
     KillGroups { reply: Reply, groups: Vec<(i32, i32)>, grace_ns: u64, then: AfterKill }
+    Files { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
 }
 
 @derive(Eq, Show)
@@ -45,6 +46,8 @@ pub linear enum Done {
     ProjectRefreshed { reply: Reply, project_id: proto.Id, git_root: Option<str>, statuses: Vec<(proto.Id, git.RepoStatus)> }
     StatusRead { reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus> }
     Killed { reply: Reply, then: AfterKill }
+    /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
+    Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
 }
 
 pub linear struct Jobs {
@@ -59,7 +62,7 @@ pub linear struct Jobs {
 
 /// Opens the channels and starts the pool. Workers see the daemon's environment as it was at
 /// startup, through `std.sys.Env.Fixed`: the live service is not shareable across threads.
-pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix } fails { std.sys.IoError } {
+pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } fails { std.sys.IoError } {
     let waker = poll.waker(std.sys.Token { raw: WAKE_TOKEN })?
     let jobs = Jobs {
         queue: std.sync.Channel.unbounded()
@@ -93,7 +96,7 @@ pub fn Jobs.start(mut poll: std.sys.Poller, log: Log) -> Jobs needs { std.sys.Th
     jobs
 }
 
-priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix } {
+priv fn worker_main(move rx: std.sync.Receiver<Job>, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move env: std.sys.EnvMap, log: Log) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let next: Option<Job> = try { .Some(rx.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
@@ -124,7 +127,7 @@ pub fn Jobs.submit(mut jobs: Jobs, move job: Job) -> bool needs { pty.PtySys, st
     }
 }
 
-pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix } {
+pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, pty.PtySys, Posix, files.RenameSys } {
     match move job {
         .CaptureEnv { shell, term, terminfo_dir } => {
             let env = capture_environment(shell)
@@ -176,6 +179,10 @@ pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Cloc
             }
             .Killed { reply, then }
         }
+        .Files { reply, workspace_id, root, op } => {
+            let (body, changed) = run_file_op(workspace_id, root, move op)
+            .Answered { reply, body, workspace_id, changed }
+        }
     }
 }
 
@@ -210,7 +217,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
             let _ = child.close()
         }
         .Discard { child } => { let _ = child.kill_and_close() }
-        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } => {}
+        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
     }
 }
 
@@ -220,7 +227,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
             .Ok(c) => { let _ = c.kill_and_close() }
             .Err(_) => {}
         }
-        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } => {}
+        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
     }
 }
 
