@@ -1,0 +1,80 @@
+namespace editor
+
+priv fn view_width_of(line: str) -> u64 { display_column(line, line.len()) }
+
+priv fn view_joined(parts: Vec<Part>) -> str {
+    let out = ""
+    for part in parts { out.push(part.text) }
+    out
+}
+
+test "wide graphemes straddling an edge become spaces" {
+    let line = "a中b"
+    assert cell_window(line, 0, 4) == "a中b"
+    assert cell_window(line, 1, 2) == "中"
+    assert cell_window(line, 2, 2) == " b"
+    assert cell_window(line, 0, 2) == "a "
+    assert view_width_of(line) == 4
+}
+
+test "special characters are drawn without moving the columns" {
+    let shown = view_joined(window_parts("a\tb", 0, 5, RowDecor { special_chars: true }))
+    assert shown == "a\u{2192}  b"
+    assert std.text.char_count(shown) == std.text.char_count(cell_window("a\tb", 0, 5))
+    let nbsp = view_joined(window_parts("a\u{a0}b", 0, 3, RowDecor { special_chars: true }))
+    assert nbsp == "a\u{b7}b"
+    // Off, it is the space.
+    assert cell_window("a\u{a0}b", 0, 3) == "a\u{a0}b"
+}
+
+test "tabs expand to the next stop" {
+    assert cell_window("a\tb", 0, 5) == "a   b"
+    assert cell_window("\tb", 0, 5) == "    b"
+    assert view_width_of("\t") == TAB_WIDTH
+}
+
+test "combining marks do not take cells" {
+    assert view_width_of("e\u{301}") == 1
+    assert cell_window("e\u{301}x", 0, 2) == "e\u{301}x"
+}
+
+test "control characters render as pictures" {
+    assert cell_window("\u{1b}[31m", 0, 6) == "\u{241b}[31m"
+    assert cell_window("\u{7f}", 0, 1) == "\u{2421}"
+}
+
+test "a narrow window shows nothing when width is zero" {
+    assert cell_window("abc", 3, 0) == ""
+}
+
+test "a selection splits the row into runs" {
+    let parts = window_parts("abcdef", 0, 6, RowDecor { selections: [(2, 4)] })
+    assert parts == [
+        Part { text: "ab", selected: false },
+        Part { text: "cd", selected: true },
+        Part { text: "ef", selected: false },
+    ]
+}
+
+test "a scope splits the row and composes with the selection" {
+    let scopes: Vec<Span> = [Span { start: 0, end: 2, scope: .Keyword }]
+    let plain = window_parts("fn main", 0, 7, RowDecor { scopes: scopes.clone() })
+    assert plain.len() == 2
+    assert plain[0].text == "fn"
+    assert plain[0].scope == .Keyword
+    assert plain[1].scope == .Plain
+    let split = window_parts("fn main", 0, 7, RowDecor { selections: [(1, 4)], scopes })
+    assert split == [
+        Part { text: "f", selected: false, scope: .Keyword },
+        Part { text: "n", selected: true, scope: .Keyword },
+        Part { text: " m", selected: true, scope: .Plain },
+        Part { text: "ain", selected: false, scope: .Plain },
+    ]
+}
+
+test "a selection that swallows the line break shows one trailing cell" {
+    let parts = window_parts("ab", 0, 8, RowDecor { selections: [(0, 3)] })
+    assert parts.len() == 1
+    assert parts[0].text == "ab "
+    assert parts[0].selected
+}
