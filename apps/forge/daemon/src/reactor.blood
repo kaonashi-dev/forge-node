@@ -126,6 +126,7 @@ pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, 
         return 1
     }
     if root_notice is .Some(n) { core.notice(.Warning, n) }
+    core.start_worktree_rescans()
     if startup.env.home is .Some(h) {
         if risky_location(core.paths.home, h) is .Some(folder) {
             core.notice(.Warning, "the data directory ${core.paths.home} is inside $folder, which macOS may block or a file-sync service may corrupt; consider moving it")
@@ -291,6 +292,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .StatusRead { reply, workspace_id, status } => core.on_status_read(reply, workspace_id, status)
         .Killed { reply, then, failed } => core.on_killed(reply, then, failed)
         .Answered { reply, body, workspace_id, changed } => core.on_answered(reply, move body, workspace_id, move changed)
+        .Worktree(d) => core.on_worktree_done(move d)
     }
 }
 

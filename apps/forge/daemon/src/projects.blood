@@ -250,7 +250,7 @@ pub fn Core.refresh_project(mut core: Core, reply: Reply, project_id: proto.Id) 
     .Later
 }
 
-pub fn Core.on_project_refreshed(mut core: Core, reply: Reply, project_id: proto.Id, git_root: Option<str>, move statuses: Vec<(proto.Id, git.RepoStatus)>) needs { std.sys.Host, std.os.Libc } {
+pub fn Core.on_project_refreshed(mut core: Core, reply: Reply, project_id: proto.Id, git_root: Option<str>, move statuses: Vec<(proto.Id, git.RepoStatus)>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     let .Some(p) = core.projects.get_cloned(project_id) else {
         core.respond(reply, .Err(proto.ProtocolError.not_found("project")), true)
         return
@@ -264,7 +264,7 @@ pub fn Core.on_project_refreshed(mut core: Core, reply: Reply, project_id: proto
     core.projects.insert(project_id, p.clone())
     core.broadcast(proto.DaemonEvent.ProjectUpdated(p))
     for pair in statuses { core.apply_status(pair.0, pair.1) }
-    core.respond(reply, .Ok(.Ack), true)
+    if git_root.is_some() { core.rescan_project(project_id, .Some(reply)) } else { core.respond(reply, .Ok(.Ack), true) }
 }
 
 /// `branch` is a column; the rest of `WorkspaceStatus` is runtime-only.
@@ -297,8 +297,10 @@ pub fn Core.refresh_workspace_status(mut core: Core, reply: Reply, workspace_id:
     .Later
 }
 
-pub fn Core.on_status_read(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus>) needs { std.sys.Host, std.os.Libc } {
+pub fn Core.on_status_read(mut core: Core, reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     if status is .Some(s) { core.apply_status(workspace_id, s) }
+    // A checkout git cannot read may be gone: reconciling now beats a dead row until a restart.
+    if status.is_none() { if core.workspaces.get_view(workspace_id) is .Some(w) { core.rescan_project(w.project_id, .None) } }
     if reply is .Some(r) {
         let answer: Result<proto.Response, proto.ProtocolError> = if status.is_some() || core.workspaces.contains(workspace_id) { .Ok(.Ack) } else { .Err(proto.ProtocolError.not_found("workspace")) }
         core.respond(r, answer, true)

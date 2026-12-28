@@ -1,0 +1,91 @@
+/// Branches, remotes and a branch against its base. Listing and comparing are local reads on a
+/// worker; a fetch acks when it starts, is coalesced per project in `Core.fetching`, and reports
+/// through `RemoteRefsUpdated`.
+namespace daemon
+
+pub const MAX_COMPARE_REF_BYTES: u64 = 256
+
+/// Each local branch knows the workspace that has it checked out: git refuses a second checkout,
+/// so the picker offers that row disabled.
+pub fn Core.list_branches(mut core: Core, reply: Reply, project_id: proto.Id) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let .Some(git_root) = p.git_root.clone() else { return .Now(.Err(proto.ProtocolError.new(.GitError, "project is not a git repo"))) }
+    let held: Map<str, proto.Id> = Map.new()
+    for w in core.workspaces.values_view() {
+        if w.project_id == project_id { if w.branch is .Some(b) { held.insert(b.clone(), w.id) } }
+    }
+    core.submit_worktree(.Read { reply, op: .Branches { git_root, held } })
+}
+
+/// On a worker. With no `origin/HEAD` the current branch stands in for the default.
+pub fn list_branches_now(git_root: str, held: Map<str, proto.Id>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Process, std.sys.Env } {
+    let refs = git.list_refs(git_root) catch { e => return .Err(worktree_git_err(e)) }
+    let remotes = git.list_remotes(git_root) catch { e => return .Err(worktree_git_err(e)) }
+    let default_branch: Option<str> = match (try git.default_branch(git_root)) {
+        .Ok(.Some(b)) => .Some(b)
+        _ => (try git.current_branch(git_root)).ok() ?? .None
+    }
+    let branches: Vec<proto.BranchRef> = []
+    for entry in move refs {
+        let scope: proto.RefScope = match entry.remote { .Some(r) => .Remote(r.clone()), .None => .Local }
+        let checked_out_in: Option<proto.Id> = if scope is .Local { held.get_cloned(entry.name) } else { .None }
+        let committed_at: Option<proto.Timestamp> = match entry.committed_at { .Some(secs) => proto.Timestamp.from_unix_secs(secs), .None => .None }
+        branches.push(proto.BranchRef { name: entry.name.clone(), scope, upstream: entry.upstream.clone(), committed_at, subject: entry.subject.clone(), checked_out_in })
+    }
+    .Ok(.Branches { branches, remotes, default_branch })
+}
+
+/// An explicit remote acks at once; `None` first resolves `origin`, else the first remote, and a
+/// project with none is refused rather than guessed at.
+pub fn Core.fetch_remote(mut core: Core, reply: Reply, project_id: proto.Id, remote: Option<str>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let .Some(git_root) = p.git_root.clone() else { return .Now(.Err(proto.ProtocolError.new(.GitError, "project is not a git repo"))) }
+    match remote {
+        .Some(name) => .Now(core.begin_fetch(project_id, git_root, name.clone()))
+        .None => core.submit_worktree(.ResolveRemote { reply, project_id, git_root })
+    }
+}
+
+/// A fetch already in flight for the project answers this one too.
+pub fn Core.begin_fetch(mut core: Core, project_id: proto.Id, git_root: str, remote: str) -> Result<proto.Response, proto.ProtocolError> needs { pty.PtySys, std.os.Libc } {
+    if core.fetching.contains(project_id) { return .Ok(.Ack) }
+    let secs = core.config.int_at("git.fetch_timeout_secs")
+    let timeout_ms = if secs == 0 { git.GIT_NETWORK_TIMEOUT_MS } else { secs * 1000 }
+    let _ = core.fetching.insert(project_id)
+    if !core.jobs.submit(Job.Worktree(.Fetch { project_id, git_root: git_root.clone(), remote: remote.clone(), timeout_ms })) {
+        let _ = core.fetching.remove(project_id)
+        return .Err(proto.ProtocolError.new(.IoError, "cannot start fetch: the daemon is shutting down"))
+    }
+    .Ok(.Ack)
+}
+
+pub fn Core.branch_compare(mut core: Core, reply: Reply, workspace_id: proto.Id, base: Option<str>, context_lines: Option<u32>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let path = w.path.clone()
+    if base is .Some(b) { if b.len() > MAX_COMPARE_REF_BYTES { return .Now(.Err(proto.ProtocolError.invalid_request("base ref too long"))) } }
+    core.submit_worktree(.Read { reply, op: .Compare { workspace_id, path, base: base.clone(), context: context_lines ?? git.DIFF_CONTEXT_LINES } })
+}
+
+/// On a worker. Against the working tree, not `HEAD`: opening the pull request commits every
+/// uncommitted and untracked change first.
+pub fn branch_compare_now(workspace_id: proto.Id, path: str, base: Option<str>, context: u32) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let base_ref = git.compare_base(path, base)
+    if base.is_some() && base_ref.is_none() { return .Err(proto.ProtocolError.invalid_request("base ref does not name a commit")) }
+    let merge_base: Option<str> = match base_ref { .Some(b) => git.merge_base(path, [b.clone(), "HEAD"]), .None => .None }
+    let diff: proto.WorkspaceDiff = proto.WorkspaceDiff { workspace_id }
+    let commits: Vec<proto.CommitLine> = []
+    let commit_count: u32 = 0
+    match merge_base {
+        .Some(m) => {
+            let from = m.clone()
+            diff = git.working_tree_diff(path, .Some(from.clone()), context) catch { e => return .Err(worktree_git_err(e)) }
+            let (c, n) = git.commits_since(path, from)
+            commits = c
+            commit_count = n
+        }
+        .None => diff.branch = (try git.current_branch(path)).ok() ?? .None
+    }
+    diff.workspace_id = workspace_id
+    let short: Option<str> = match merge_base { .Some(m) => .Some(git.short_commit(m)), .None => .None }
+    .Ok(.BranchCompare(proto.BranchCompare { workspace_id, base_ref, merge_base: short, commits, commit_count, diff }))
+}

@@ -1,0 +1,450 @@
+/// Filesystem and subprocess effects for `share_plan.blood`. Every function here can block, so
+/// it only runs on a worker.
+namespace daemon
+
+/// Directory in the repository's common git dir that holds what `Link` rules point at: the one
+/// path every workspace of a project agrees on.
+pub const SHARE_STORE_DIR: str = "forge/shared"
+pub const SHARE_BACKUP_DIR: str = "forge/backups"
+/// Stderr kept from a setup script: enough for its last line.
+pub const SETUP_STDERR_TAIL: u64 = 4096
+/// Content compared byte for byte; a larger file is not judged.
+priv const COMPARE_MAX_BYTES: u64 = 1024 * 1024
+
+/// Why a share effect failed: a path and a reason, never file contents.
+@derive(Eq, Show)
+pub struct ShareFail {
+    pub message: str
+}
+
+/// What the reactor knows about one workspace's shares; the worker resolves the store.
+@derive(Eq, Show)
+pub struct ShareInputs {
+    /// The project's `Main` checkout.
+    pub source: str
+    pub target: str
+    pub git_root: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ShareContext {
+    pub source: str
+    pub target: str
+    pub store: Option<str>
+    pub backups: Option<str>
+    pub caps: ShareCaps
+    /// The user named these rules, so what is in the way may be backed up and replaced.
+    pub explicit: bool
+}
+
+pub fn ShareContext.store_path(c: ShareContext, relative: str) -> Option<str> {
+    match c.store { .Some(s) => .Some(std.path.join(s, relative)), .None => .None }
+}
+
+pub fn ShareContext.target_is_source(c: ShareContext) -> bool { c.source == c.target }
+
+priv fn io_fail(e: std.sys.IoError) -> ShareFail { ShareFail { message: "${e.path}: ${e.kind.message()}" } }
+
+pub fn path_kind(path: str) -> SharePathKind needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .Missing }
+    match st.kind {
+        .File => .File
+        .Dir => .Dir
+        .Symlink => .Symlink
+        .Other => .Other
+    }
+}
+
+pub fn canonical_or_self(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// The store and backups live in the common git dir. Clones are not attempted: std offers no
+/// copy-on-write tree clone, so a `Clone` rule copies and reports the fallback.
+pub fn share_context(inputs: ShareInputs, explicit: bool) -> ShareContext needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let common: Option<str> = match inputs.git_root {
+        .Some(root) => (try git.common_dir(root)).ok()
+        .None => .None
+    }
+    let same = match ((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(inputs.source))), (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(inputs.target)))) {
+        (.Ok(a), .Ok(b)) => a.dev == b.dev
+        _ => false
+    }
+    ShareContext {
+        source: inputs.source.clone()
+        target: inputs.target.clone()
+        store: match common { .Some(d) => .Some(std.path.join(d, SHARE_STORE_DIR)), .None => .None }
+        backups: match common { .Some(d) => .Some(std.path.join(d, SHARE_BACKUP_DIR)), .None => .None }
+        caps: ShareCaps { supports_clone: false, same_filesystem: same }
+        explicit
+    }
+}
+
+priv fn link_points_to(target: str, store: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(s) = store else { return false }
+    match (try std.sys.Fs.read_link(target)) { .Ok(dest) => dest == s, .Err(_) => false }
+}
+
+pub fn share_observe(ctx: ShareContext, rule: proto.ShareRule) -> Observation needs { std.sys.Fs } {
+    let .Ok(relative) = validate_share_path(rule.path) else { return Observation {} }
+    let source = std.path.join(ctx.source, relative)
+    let target = std.path.join(ctx.target, relative)
+    let store = ctx.store_path(relative)
+    let source_kind = path_kind(source)
+    let measured: (Option<u64>, Option<u64>) = if source_kind is .File | .Dir { measure_tree(source, MAX_MEASURE_ENTRIES) } else { (.None, .None) }
+    let (bytes, entries) = measured
+    let target_kind = path_kind(target)
+    Observation {
+        source: source_kind
+        target: target_kind
+        store: match store { .Some(s) => path_kind(s), .None => .Missing }
+        link_is_ours: target_kind is .Symlink && link_points_to(target, store)
+        bytes
+        entries
+    }
+}
+
+/// Bytes and entries under `path`, or none past `limit` entries: the budget is checked while
+/// walking, so a monorepo cannot make provisioning take minutes.
+pub fn measure_tree(path: str, limit: u64) -> (Option<u64>, Option<u64>) needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    let entries: u64 = 0
+    let discovered: u64 = 1
+    let stack: Vec<str> = [path.clone()]
+    while (try stack.pop()).ok() is .Some(current) {
+        let st = std.sys.Fs.lstat(current) catch { std.sys.IoError { .. } => continue }
+        entries += 1
+        if entries > limit { return (.None, .None) }
+        if st.kind is .File {
+            bytes += st.len
+        } else if st.kind is .Dir {
+            let listed = std.sys.Fs.list(current) catch { std.sys.IoError { .. } => continue }
+            for entry in listed {
+                if discovered >= limit { return (.None, .None) }
+                discovered += 1
+                stack.push(std.path.join(current, entry.name))
+            }
+        }
+    }
+    (.Some(bytes), .Some(entries))
+}
+
+/// A project's rules applied to one workspace, `Run` rules last. Never fatal: a rule that cannot
+/// apply becomes a `Skip` with a note, since the checkout already exists.
+pub fn apply_share_rules(ctx: ShareContext, rules: [proto.ShareRule]) -> Vec<proto.ShareAction> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<proto.ShareAction> = []
+    for rule in share_apply_order(rules) {
+        let action = plan_rule(rule, share_observe(ctx, rule), ctx.caps, ctx.explicit)
+        out.push(perform_share(ctx, rule, action))
+    }
+    out
+}
+
+pub fn preview_shares(ctx: ShareContext, rules: [proto.ShareRule]) -> Vec<proto.ShareAction> needs { std.sys.Fs } {
+    let out: Vec<proto.ShareAction> = []
+    for rule in rules { out.push(plan_rule(rule, share_observe(ctx, rule), ctx.caps, ctx.explicit)) }
+    out
+}
+
+priv fn perform_share(ctx: ShareContext, rule: proto.ShareRule, move action: proto.ShareAction) -> proto.ShareAction needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let relative = match validate_share_path(rule.path) {
+        .Ok(r) => r
+        .Err(why) => {
+            action.verb = .Skip
+            action.note = .Some(why)
+            return action
+        }
+    }
+    let target = std.path.join(ctx.target, relative)
+    let outcome: Result<(), ShareFail> = try {
+        match action.verb {
+            .Copy | .Clone => {
+                write_into(ctx, std.path.join(ctx.source, relative), target)?
+                if action.verb is .Clone {
+                    action.verb = .Copy
+                    action.fallback = true
+                }
+            }
+            .Link => match ctx.store_path(relative) {
+                .Some(store) => link_into(ctx, store, target)?
+                .None => fail ShareFail { message: "the project has no shared store" }
+            }
+            .Run => if rule.strategy is .Run { command, timeout_secs } {
+                run_setup(ctx.target, command, std.num.clamp(timeout_secs, 1, 3600))?
+            }
+            _ => {}
+        }
+    }
+    if outcome is .Err(e) {
+        action.verb = .Skip
+        // A path, never a content: a failed `.env` copy must not print the secret.
+        action.note = .Some(e.message.clone())
+    }
+    action
+}
+
+priv fn write_into(ctx: ShareContext, source: str, target: str) needs { std.sys.Fs, std.sys.Clock } fails { ShareFail } {
+    let src = std.sys.Fs.lstat(source) catch { e => fail io_fail(e) }
+    if (try std.sys.Fs.lstat(target)) is .Ok(t) {
+        if t.dev == src.dev && t.inode == src.inode && t.inode_hi == src.inode_hi { fail ShareFail { message: "source and target are the same entry" } }
+    }
+    if (try std.path.parent(target)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent) catch { e => fail io_fail(e) } }
+    if path_kind(target).exists() {
+        backup_entry(ctx, target, false)?
+        remove_entry(target)?
+    }
+    let budget = CopyBudget {}
+    copy_tree(source, target, mut budget)?
+}
+
+priv fn link_into(ctx: ShareContext, store: str, target: str) needs { std.sys.Fs, std.sys.Clock } fails { ShareFail } {
+    if (try std.path.parent(target)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent) catch { e => fail io_fail(e) } }
+    if path_kind(target).exists() {
+        backup_entry(ctx, target, false)?
+        remove_entry(target)?
+    }
+    std.sys.Fs.symlink(store, target) catch { e => fail io_fail(e) }
+}
+
+priv struct CopyBudget {
+    bytes: u64 = MAX_COPY_BYTES
+    entries: u64 = MAX_COPY_ENTRIES
+}
+
+/// Recursive copy that keeps modes and recreates symlinks as symlinks: following one would turn
+/// `.bin/tsc` into a copy of the binary and a linked `.env` into a copy of the secret. The budget
+/// is spent as the walk goes, so an oversized tree stops early instead of filling the disk.
+priv fn copy_tree(source: str, target: str, mut budget: CopyBudget) needs { std.sys.Fs } fails { ShareFail } {
+    let st = std.sys.Fs.lstat(source) catch { e => fail io_fail(e) }
+    if budget.entries == 0 { fail ShareFail { message: "over the copy budget of entries" } }
+    budget.entries -= 1
+    match st.kind {
+        .Symlink => {
+            let dest = std.sys.Fs.read_link(source) catch { e => fail io_fail(e) }
+            std.sys.Fs.symlink(dest, target) catch { e => fail io_fail(e) }
+        }
+        .File => {
+            if st.len > budget.bytes { fail ShareFail { message: "over the copy budget of bytes" } }
+            budget.bytes -= st.len
+            let _ = std.sys.Fs.copy_file(source, target) catch { e => fail io_fail(e) }
+        }
+        .Dir => {
+            std.sys.Fs.make_dir_all(target) catch { e => fail io_fail(e) }
+            let listed = std.sys.Fs.list(source) catch { e => fail io_fail(e) }
+            for entry in listed { copy_tree(std.path.join(source, entry.name), std.path.join(target, entry.name), mut budget)? }
+        }
+        .Other => fail ShareFail { message: "$source: not a file, directory or symlink" }
+    }
+}
+
+/// Moves (or, for adoption, copies) `path` into a timestamped backup directory.
+priv fn backup_entry(ctx: ShareContext, path: str, preserve_source: bool) needs { std.sys.Fs, std.sys.Clock } fails { ShareFail } {
+    let .Some(root) = ctx.backups else { return }
+    let stamp = proto.Timestamp.now().text.replace(":", "-").replace(".", "-")
+    let dir = std.path.join(root, stamp)
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_fail(e) }
+    let into = std.path.join(dir, last_segment(path) ?? "entry")
+    if !preserve_source && (try std.sys.Fs.rename(path, into)).is_ok() { return }
+    let budget = CopyBudget {}
+    copy_tree(path, into, mut budget)?
+}
+
+priv fn remove_entry(path: str) needs { std.sys.Fs } fails { ShareFail } {
+    std.sys.Fs.remove_tree(path) catch { e => fail io_fail(e) }
+}
+
+/// `sh -c` from the workspace root in its own process group; stdout is discarded and only the
+/// tail of stderr is kept, so a chatty install is neither held nor blocked on.
+pub fn run_setup(workspace: str, command: str, timeout_secs: u64) needs { std.sys.Process } fails { ShareFail } {
+    let out = proc.run(proc.Spec {
+        program: "sh"
+        args: ["-c", command.clone()]
+        cwd: workspace.clone()
+        timeout_ms: timeout_secs * 1000
+        stdout_cap: 0
+        stderr_cap: SETUP_STDERR_TAIL
+        overflow: .Tail
+    }) catch { e => fail ShareFail { message: "sh: ${e.kind.message()}" } }
+    if out.timed_out { fail ShareFail { message: "the command timed out after ${timeout_secs}s and was killed" } }
+    if !out.success() {
+        let said = out.stderr_text().trim()
+        let lines = said.lines()
+        let last: str = if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+        let status: i64 = match out.code() { .Some(c) => c.to_i64(), .None => 0 - 1 }
+        fail ShareFail { message: "the command failed (status $status): $last" }
+    }
+}
+
+pub fn share_status(ctx: ShareContext, rules: [proto.ShareRule]) -> Vec<proto.ShareStatusEntry> needs { std.sys.Fs } {
+    let out: Vec<proto.ShareStatusEntry> = []
+    for rule in rules { out.push(proto.ShareStatusEntry { rule_id: rule.id, path: rule.path.clone(), state: share_state(ctx, rule) }) }
+    out
+}
+
+priv fn share_state(ctx: ShareContext, rule: proto.ShareRule) -> proto.ShareState needs { std.sys.Fs } {
+    let relative = match validate_share_path(rule.path) { .Ok(r) => r, .Err(why) => return .Skipped(why) }
+    let target = std.path.join(ctx.target, relative)
+    let seen = path_kind(target)
+    match rule.strategy {
+        .Link => match seen {
+            .Missing => .Missing
+            .Symlink => if link_points_to(target, ctx.store_path(relative)) { .Applied } else { .Skipped("a symlink Forge did not write") }
+            // An editor's `rename()` left a file where the link was: sharing stopped in silence.
+            _ => .Severed
+        }
+        .Copy | .Clone => {
+            if !seen.exists() { return .Missing }
+            if diverged(std.path.join(ctx.source, relative), target) { .Diverged } else { .Applied }
+        }
+        .Run { .. } => if seen.exists() { .Applied } else { .Missing }
+    }
+}
+
+priv fn bounded_contents(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_regular_bounded_nofollow(path, COMPARE_MAX_BYTES)).ok()
+}
+
+/// A cheap status heuristic: a content question, never a timestamp one, since a copy keeps its
+/// mtime on one platform and not on another.
+priv fn diverged(source: str, target: str) -> bool needs { std.sys.Fs } {
+    let a = std.sys.Fs.lstat(source) catch { std.sys.IoError { .. } => return false }
+    let b = std.sys.Fs.lstat(target) catch { std.sys.IoError { .. } => return false }
+    if a.kind is .Dir || b.kind is .Dir { return false }
+    if a.len != b.len { return true }
+    if a.len > COMPARE_MAX_BYTES { return false }
+    match (bounded_contents(source), bounded_contents(target)) {
+        (.Some(x), .Some(y)) => x.view_of() != y.view_of()
+        _ => false
+    }
+}
+
+/// What a destructive cleanup needs: both regular files, within budget, byte-identical.
+priv fn verified_copy(source: str, target: str) -> bool needs { std.sys.Fs } {
+    let a = std.sys.Fs.lstat(source) catch { std.sys.IoError { .. } => return false }
+    let b = std.sys.Fs.lstat(target) catch { std.sys.IoError { .. } => return false }
+    if !(a.kind is .File) || !(b.kind is .File) || a.len > COMPARE_MAX_BYTES || b.len > COMPARE_MAX_BYTES { return false }
+    match (bounded_contents(source), bounded_contents(target)) {
+        (.Some(x), .Some(y)) => x.view_of() == y.view_of()
+        _ => false
+    }
+}
+
+/// Moves a real file into the shared store and leaves a link: the one operation that changes the
+/// primary checkout, so it backs the original up first and refuses rather than guesses.
+pub fn adopt_into_store(ctx: ShareContext, requested: str) needs { std.sys.Fs, std.sys.Clock } fails { ShareFail } {
+    let relative = match validate_share_path(requested) { .Ok(r) => r, .Err(why) => fail ShareFail { message: why } }
+    let .Some(store) = ctx.store_path(relative) else { fail ShareFail { message: "the project has no shared store" } }
+    let source = std.path.join(ctx.source, relative)
+    if path_kind(store).exists() { fail ShareFail { message: "already in the shared store" } }
+    match path_kind(source) {
+        .File | .Dir => {}
+        .Symlink => fail ShareFail { message: "already a link" }
+        _ => fail ShareFail { message: "not present in the source workspace" }
+    }
+    if (try std.path.parent(store)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent) catch { e => fail io_fail(e) } }
+    backup_entry(ctx, source, true)?
+    if (try std.sys.Fs.rename(source, store)).is_err() {
+        let budget = CopyBudget {}
+        copy_tree(source, store, mut budget)?
+        remove_entry(source)?
+    }
+    std.sys.Fs.symlink(store, source) catch { e => fail io_fail(e) }
+}
+
+/// Copies a store file back into a workspace as a real file, replacing only a link.
+pub fn materialize_share(ctx: ShareContext, requested: str) needs { std.sys.Fs } fails { ShareFail } {
+    let relative = match validate_share_path(requested) { .Ok(r) => r, .Err(why) => fail ShareFail { message: why } }
+    let .Some(store) = ctx.store_path(relative) else { fail ShareFail { message: "the project has no shared store" } }
+    if !path_kind(store).exists() { fail ShareFail { message: "not in the shared store" } }
+    let target = std.path.join(ctx.target, relative)
+    if (try std.path.parent(target)) is .Ok(parent) { std.sys.Fs.make_dir_all(parent) catch { e => fail io_fail(e) } }
+    match path_kind(target) {
+        .Symlink => std.sys.Fs.remove(target) catch { e => fail io_fail(e) }
+        .Missing => {}
+        _ => fail ShareFail { message: "a real file is already there" }
+    }
+    let budget = CopyBudget {}
+    copy_tree(store, target, mut budget)?
+}
+
+/// Undoes one rule in one workspace as far as `mode` allows. `RemoveInjected` deletes only what is
+/// still recognizably Forge's; the source workspace's own file is the original, never an injection.
+pub fn clean_up_share(ctx: ShareContext, rule: proto.ShareRule, mode: proto.ShareCleanup) -> proto.ShareAction needs { std.sys.Fs } {
+    let action = proto.ShareAction { rule_id: rule.id, path: rule.path.clone(), verb: .Skip, bytes: .None, fallback: false, note: .None }
+    let relative = match validate_share_path(rule.path) {
+        .Ok(r) => r
+        .Err(why) => {
+            action.note = .Some(why)
+            return action
+        }
+    }
+    let target = std.path.join(ctx.target, relative)
+    if ctx.target_is_source() && mode is .RemoveInjected {
+        action.note = .Some("the source workspace keeps its own file")
+        return action
+    }
+    match mode {
+        .Leave => action.note = .Some("left as it is")
+        .Materialize => match (try materialize_share(ctx, relative)) {
+            .Ok(_) => {
+                action.verb = .Copy
+                action.note = .Some("kept as a real file")
+            }
+            .Err(e) => action.note = .Some(e.message.clone())
+        }
+        .RemoveInjected => {
+            let state = share_state(ctx, rule)
+            let ours = state is .Applied && match rule.strategy {
+                .Link => true
+                .Copy | .Clone => verified_copy(std.path.join(ctx.source, relative), target)
+                .Run { .. } => false
+            }
+            if ours {
+                match (try remove_entry(target)) {
+                    .Ok(_) => action.verb = .Remove
+                    .Err(e) => action.note = .Some(e.message.clone())
+                }
+            } else if state is .Missing {
+                action.note = .Some("nothing there")
+            } else {
+                action.note = .Some("changed or could not verify Forge's copy — left alone")
+            }
+        }
+    }
+    action
+}
+
+/// Ignored paths turned into candidates, secrets first. Paths that already have a rule stay in
+/// the list, flagged, so the scan visibly agrees with what is configured.
+pub fn share_candidates(source: str, reported: [git.IgnoredPath], rules: [proto.ShareRule]) -> (Vec<proto.ShareCandidate>, bool) needs { std.sys.Fs } {
+    let out: Vec<proto.ShareCandidate> = []
+    let truncated = reported.len() > MAX_SHARE_CANDIDATES
+    let n = std.num.min(reported.len(), MAX_SHARE_CANDIDATES)
+    for i in 0..n {
+        let path = reported[i].path.clone()
+        while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+        if path.is_empty() || path.starts_with(".git/") { continue }
+        let full = std.path.join(source, path)
+        let kind = path_kind(full)
+        if !kind.exists() { continue }
+        let is_dir = kind is .Dir
+        let class = classify_share(path)
+        // Sizing every ignored path would walk the build tree; only a directory's number changes
+        // what the user picks.
+        let measured: (Option<u64>, Option<u64>) = if is_dir {
+            measure_tree(full, MAX_MEASURE_ENTRIES)
+        } else {
+            let size: Option<u64> = match (try std.sys.Fs.lstat(full)) { .Ok(st) => .Some(st.len), .Err(_) => .None }
+            let one: Option<u64> = .Some(1)
+            (size, one)
+        }
+        let (size_bytes, entries) = measured
+        let ruled = false
+        for r in rules { if r.path == path { ruled = true } }
+        out.push(proto.ShareCandidate { path: path.clone(), class, is_dir, size_bytes, entries, suggested: class.suggested(is_dir), already_ruled: ruled })
+    }
+    out.sort_by { a, b =>
+        let ra = share_class_rank(a.class)
+        let rb = share_class_rank(b.class)
+        if ra != rb { ra.cmp(rb) } else { a.path.cmp(b.path) }
+    }
+    (out, truncated)
+}

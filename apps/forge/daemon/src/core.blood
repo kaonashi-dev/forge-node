@@ -118,6 +118,12 @@ pub linear struct Core {
     pub stop_reason: str = ""
     /// The daemon's own executable, whose directory sessions find on `PATH`.
     pub exe_dir: Option<str> = .None
+    /// A project's stored worktree-ignore rules, loaded at startup.
+    pub worktree_ignores: Map<proto.Id, Vec<proto.WorktreeIgnore>> = Map.new()
+    /// Workspaces with a provisioning run in flight.
+    pub provisioning: Set<proto.Id> = Set.new()
+    /// Projects with a fetch in flight.
+    pub fetching: Set<proto.Id> = Set.new()
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

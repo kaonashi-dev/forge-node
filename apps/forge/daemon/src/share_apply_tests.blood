@@ -1,0 +1,120 @@
+namespace daemon
+
+priv fn apply_rule(path: str, strategy: proto.ShareStrategy) -> proto.ShareRule {
+    proto.ShareRule { id: proto.Id { hi: 5, lo: 6 }, project_id: proto.Id { hi: 7, lo: 8 }, path: path.clone(), strategy: strategy.clone(), enabled: true, position: 0, created_at: proto.Timestamp.unix_epoch() }
+}
+
+priv fn scratch_context(root: str) -> ShareContext needs { std.sys.Fs } {
+    let source = std.path.join(root, "source")
+    let target = std.path.join(root, "target")
+    let _ = try std.sys.Fs.make_dir_all(source)
+    let _ = try std.sys.Fs.make_dir_all(target)
+    ShareContext {
+        source
+        target
+        store: .Some(std.path.join(root, "store"))
+        backups: .Some(std.path.join(root, "backups"))
+        caps: ShareCaps { supports_clone: false, same_filesystem: true }
+        explicit: true
+    }
+}
+
+test "a setup script keeps only the tail of what it printed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-run")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run_setup(dir.path(), "head -c 2000000 /dev/zero; head -c 2000000 /dev/zero >&2", 30)?
+        let failed = try run_setup(dir.path(), "head -c 100000 /dev/zero >&2; printf '\\nboom\\n' >&2; exit 3", 30)
+        assert failed == .Err(ShareFail { message: "the command failed (status 3): boom" })
+    }
+}
+
+test "a copy recreates a broken symlink instead of following it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = scratch_context(dir.path())
+        std.sys.Fs.symlink("missing", std.path.join(ctx.source, "link"))?
+        let actions = apply_share_rules(ctx, [apply_rule("link", .Copy)])
+        assert actions[0].verb == .Copy
+        assert std.sys.Fs.read_link(std.path.join(ctx.target, "link"))? == "missing"
+    }
+}
+
+test "copying into the source workspace itself is refused and leaves it alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-self")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = scratch_context(dir.path())
+        ctx.target = ctx.source.clone()
+        std.sys.write_text(std.path.join(ctx.source, ".env"), "secret")?
+        let actions = apply_share_rules(ctx, [apply_rule(".env", .Copy)])
+        assert actions[0].verb == .Skip
+        assert std.sys.Fs.read_text(std.path.join(ctx.source, ".env"))? == "secret"
+        assert !(std.sys.Fs.exists(std.path.join(dir.path(), "backups"))?)
+    }
+}
+
+test "adoption moves the file into the store, links it and keeps a backup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-adopt")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = scratch_context(dir.path())
+        let env = std.path.join(ctx.source, ".env")
+        std.sys.write_text(env, "secret")?
+        adopt_into_store(ctx, ".env")?
+        assert std.sys.Fs.read_text(env)? == "secret"
+        assert path_kind(env) == .Symlink
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "store/.env"))? == "secret"
+        let stamps = std.sys.Fs.list(std.path.join(dir.path(), "backups"))?
+        assert stamps.len() == 1
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(dir.path(), "backups/${stamps[0].name}"), ".env"))? == "secret"
+    }
+}
+
+test "remove-injected takes back an untouched copy and leaves edited work and run output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-clean")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = scratch_context(dir.path())
+        std.sys.Fs.make_dir_all(std.path.join(ctx.source, "entry"))?
+        std.sys.Fs.make_dir_all(std.path.join(ctx.target, "entry"))?
+        std.sys.write_text(std.path.join(ctx.target, "entry/user-work"), "keep")?
+        assert clean_up_share(ctx, apply_rule("entry", .Copy), .RemoveInjected).verb == .Skip
+        assert std.sys.Fs.read_text(std.path.join(ctx.target, "entry/user-work"))? == "keep"
+
+        std.sys.write_text(std.path.join(ctx.source, "same"), "same")?
+        std.sys.write_text(std.path.join(ctx.target, "same"), "same")?
+        assert clean_up_share(ctx, apply_rule("same", .Run { command: "true", timeout_secs: 1 }), .RemoveInjected).verb == .Skip
+        assert std.sys.Fs.exists(std.path.join(ctx.target, "same"))?
+        assert clean_up_share(ctx, apply_rule("same", .Copy), .RemoveInjected).verb == .Remove
+        assert !(std.sys.Fs.exists(std.path.join(ctx.target, "same"))?)
+    }
+}
+
+test "an edited copy of the same length reads as diverged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-status")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ctx = scratch_context(dir.path())
+        std.sys.write_text(std.path.join(ctx.source, ".env"), "SECRET=1\n")?
+        let rules = [apply_rule(".env", .Copy)]
+        assert share_status(ctx, rules)[0].state == .Missing
+        let _ = apply_share_rules(ctx, rules)
+        assert share_status(ctx, rules)[0].state == .Applied
+        std.sys.write_text(std.path.join(ctx.target, ".env"), "SECRET=2\n")?
+        assert share_status(ctx, rules)[0].state == .Diverged
+    }
+}
+
+test "measurement stops at its discovery budget" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-share-measure")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for i in 0..5 { std.sys.write_text(std.path.join(dir.path(), "f$i"), "x")? }
+        let over: (Option<u64>, Option<u64>) = (.None, .None)
+        assert measure_tree(dir.path(), 5) == over
+        let fits: (Option<u64>, Option<u64>) = (.Some(5), .Some(6))
+        assert measure_tree(dir.path(), 6) == fits
+    }
+}
