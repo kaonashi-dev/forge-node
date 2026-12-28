@@ -1,0 +1,109 @@
+/// Adoption and forgetting of worktrees, as a pure function of git's listing, the model's rows and
+/// the project's ignore rules. `worktrees.blood` observes every path on a worker (canonical, on
+/// disk or not) and applies the plan on the reactor. An `Exact` rule is a tombstone the rescan
+/// collects once its worktree is really gone; a `Subtree` rule is user policy and never collected.
+namespace daemon
+
+/// Kept short so `<repo>-<id6>/<branch>` stays readable in a prompt.
+pub const MAX_PROJECT_SLUG_LEN: u64 = 32
+
+/// One ignore rule plus the one fact only the observer can see; `path` is canonical.
+@derive(Eq, Show)
+pub struct IgnoreRule {
+    pub scope: proto.IgnoreScope
+    pub path: str
+    pub on_disk: bool
+}
+
+/// One non-bare, non-main entry of `git worktree list`, canonical.
+@derive(Eq, Show)
+pub struct Listed {
+    pub path: str
+    pub branch: Option<str>
+    /// `prunable`, or its directory is gone: git still lists it, but it is no live checkout.
+    pub stale: bool
+}
+
+/// One `GitWorktree` row of the project, its path canonical.
+@derive(Eq, Show)
+pub struct Known {
+    pub id: proto.Id
+    pub path: str
+    pub on_disk: bool
+    /// Sessions reference their workspace, so such a row is kept and reported, never dropped.
+    pub has_sessions: bool
+}
+
+@derive(Eq, Show)
+pub struct WorktreePlan {
+    pub adopt: Vec<Listed> = []
+    pub drop: Vec<proto.Id> = []
+    pub kept_with_sessions: Vec<proto.Id> = []
+    /// `Exact` tombstones whose path git no longer lists and the disk no longer has.
+    pub stale_rules: Vec<str> = []
+}
+
+/// `path` is `parent` or lies under it, component by component: `/a/bc` is not under `/a/b`.
+pub fn path_within(path: str, parent: str) -> bool {
+    if path == parent { return true }
+    if parent == "/" { return path.starts_with("/") }
+    path.starts_with("$parent/")
+}
+
+pub fn ignores(rules: [IgnoreRule], path: str) -> bool {
+    for rule in rules {
+        let hit = match rule.scope {
+            .Exact => rule.path == path
+            .Subtree => path_within(path, rule.path)
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn listed_live(listed: [Listed], path: str) -> bool {
+    for l in listed { if l.path == path && !l.stale { return true } }
+    false
+}
+
+priv fn listed_at(listed: [Listed], path: str) -> bool {
+    for l in listed { if l.path == path { return true } }
+    false
+}
+
+/// What one project's reconcile pass adopts, drops and collects. A row is forgotten when a rule
+/// covers it, or when both git and the disk say it is gone, never on one of the two.
+pub fn plan_worktrees(listed: [Listed], known: [Known], rules: [IgnoreRule]) -> WorktreePlan {
+    let decision = WorktreePlan {}
+    for l in listed {
+        if l.stale || ignores(rules, l.path) { continue }
+        let already = false
+        for k in known { if k.path == l.path { already = true } }
+        if !already { decision.adopt.push(l.clone()) }
+    }
+    for row in known {
+        let forget = ignores(rules, row.path) || (!listed_live(listed, row.path) && !row.on_disk)
+        if !forget { continue }
+        if row.has_sessions { decision.kept_with_sessions.push(row.id) } else { decision.drop.push(row.id) }
+    }
+    for rule in rules {
+        if rule.scope is .Exact && !listed_at(listed, rule.path) && !rule.on_disk {
+            decision.stale_rules.push(rule.path.clone())
+        }
+    }
+    decision
+}
+
+/// `<repo-slug>-<id6>`: the directory one project's managed worktrees live in. The suffix is the
+/// random end of a UUIDv7, so two repositories with one basename stay apart.
+pub fn project_dir_name(project_root: str, project_id: proto.Id) -> str {
+    let slug = git.slugify(last_segment(project_root) ?? "")
+    let keep = std.num.min(slug.len(), MAX_PROJECT_SLUG_LEN)
+    let stem: str = slug[..keep].clone()
+    while stem.ends_with("-") { stem = stem[..stem.len() - 1].clone() }
+    if stem.is_empty() { stem = git.slugify("") }
+    let id = project_id.text()
+    let from = if id.len() > 6 { id.len() - 6 } else { 0 }
+    let id6: view str = id[from..]
+    "$stem-$id6"
+}

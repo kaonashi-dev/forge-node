@@ -31,6 +31,7 @@ pub linear enum Job {
     KillGroups { reply: Reply, groups: Vec<(i32, i32)>, grace_ns: u64, then: AfterKill }
     Files { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
     Git(GitJob)
+    Worktree(WorktreeJob)
 }
 
 @derive(Eq, Show)
@@ -52,6 +53,7 @@ pub linear enum Done {
     /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
     Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
     Git(GitDone)
+    Worktree(WorktreeDone)
 }
 
 pub linear struct Jobs {
@@ -210,6 +212,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
             .Answered { reply, body, workspace_id, changed }
         }
         .Git(job) => .Git(run_git_job(move job))
+        .Worktree(w) => .Worktree(run_worktree_job(move w, log))
     }
 }
 
@@ -246,6 +249,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         .Discard { child } => { let _ = child.kill_and_close() }
         .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } => {}
         .Git(_) => {}
+        .Worktree(_) => {}
     }
 }
 
@@ -257,6 +261,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
         }
         .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } => {}
         .Git(_) => {}
+        .Worktree(_) => {}
     }
 }
 

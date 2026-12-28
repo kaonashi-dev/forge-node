@@ -68,5 +68,5 @@ returns an `Answer`:
 ## Not in this build yet
 
 Every `Request` without an arm answers `Internal: "<Variant> is not available in this build
-yet"`. Startup does not run worktree reconciliation, agent detection or the idle sweeper; the
-snapshot's providers, external agents, runs, spec runs and usage are empty.
+yet"`. Startup does not run agent detection or the idle sweeper; the snapshot's providers,
+external agents, runs, spec runs and usage are empty.

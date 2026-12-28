@@ -1,0 +1,108 @@
+namespace daemon
+
+priv fn listed_entry(path: str, stale: bool) -> Listed {
+    Listed { path: path.clone(), branch: .Some("b"), stale }
+}
+
+priv fn known_row(id: proto.Id, path: str, on_disk: bool, has_sessions: bool) -> Known {
+    Known { id, path: path.clone(), on_disk, has_sessions }
+}
+
+priv fn ignore_rule(scope: proto.IgnoreScope, path: str, on_disk: bool) -> IgnoreRule {
+    IgnoreRule { scope, path: path.clone(), on_disk }
+}
+
+priv fn some_id(n: u64) -> proto.Id { proto.Id { hi: 7, lo: n } }
+
+test "an exact rule does not match a common-prefix sibling" {
+    let rules = [ignore_rule(.Exact, "/a/b", true)]
+    assert plan_worktrees([listed_entry("/a/bc", false)], [], rules).adopt.len() == 1
+    assert plan_worktrees([listed_entry("/a/b", false)], [], rules).adopt.is_empty()
+}
+
+test "a subtree rule matches its descendants and itself" {
+    let rules = [ignore_rule(.Subtree, "/repo/.claude/worktrees", true)]
+    let entries = [
+        listed_entry("/repo/.claude/worktrees", false)
+        listed_entry("/repo/.claude/worktrees/agent-1", false)
+        listed_entry("/repo/.claude/worktrees/nested/agent-2", false)
+        listed_entry("/repo/.claude/worktrees-other/agent-3", false)
+    ]
+    let decision = plan_worktrees(entries, [], rules)
+    assert decision.adopt.len() == 1
+    assert decision.adopt[0].path == "/repo/.claude/worktrees-other/agent-3"
+}
+
+test "a stale entry is never adopted" {
+    assert plan_worktrees([listed_entry("/repo/ghost", true)], [], []).adopt.is_empty()
+}
+
+test "an ignored row is dropped even though its directory exists" {
+    let id = some_id(1)
+    let rules = [ignore_rule(.Subtree, "/repo/.claude/worktrees", true)]
+    let decision = plan_worktrees([], [known_row(id, "/repo/.claude/worktrees/agent-1", true, false)], rules)
+    assert decision.drop == [id]
+    assert decision.kept_with_sessions.is_empty()
+}
+
+test "an ignored row with sessions is kept, then released once they are gone" {
+    let id = some_id(2)
+    let rules = [ignore_rule(.Subtree, "/repo/.claude/worktrees", true)]
+    let with = plan_worktrees([], [known_row(id, "/repo/.claude/worktrees/agent-1", true, true)], rules)
+    assert with.drop.is_empty()
+    assert with.kept_with_sessions == [id]
+    assert plan_worktrees([], [known_row(id, "/repo/.claude/worktrees/agent-1", true, false)], rules).drop == [id]
+}
+
+test "a vanished row is dropped but a half-vanished one is kept" {
+    let id = some_id(3)
+    assert plan_worktrees([], [known_row(id, "/repo/gone", false, false)], []).drop == [id]
+    assert plan_worktrees([listed_entry("/repo/live", false)], [known_row(id, "/repo/live", true, false)], []).drop.is_empty()
+    // Prunable but still on disk: the directory is the side that can still hold work.
+    assert plan_worktrees([listed_entry("/repo/locked", true)], [known_row(id, "/repo/locked", true, false)], []).drop.is_empty()
+}
+
+test "only exact rules are collected, and only when their path is really gone" {
+    let rules = [
+        ignore_rule(.Exact, "/repo/one", false)
+        ignore_rule(.Exact, "/repo/two", true)
+        ignore_rule(.Subtree, "/repo/tree", false)
+    ]
+    assert plan_worktrees([], [], rules).stale_rules == ["/repo/one"]
+}
+
+test "a tombstone stays while git still lists its path" {
+    let rules = [ignore_rule(.Exact, "/repo/one", false)]
+    assert plan_worktrees([listed_entry("/repo/one", true)], [], rules).stale_rules.is_empty()
+}
+
+test "an adopted entry does not duplicate an existing row" {
+    let id = some_id(4)
+    assert plan_worktrees([listed_entry("/repo/one", false)], [known_row(id, "/repo/one", true, false)], []).adopt.is_empty()
+}
+
+test "api and API get distinct project directories" {
+    let a = some_id(0xabcdef)
+    let b = some_id(0x123456)
+    let lower = project_dir_name("/a/api", a)
+    let upper = project_dir_name("/b/API", b)
+    assert lower != upper
+    assert lower.starts_with("api-")
+    let id = a.text()
+    assert lower.ends_with(id[id.len() - 6..])
+}
+
+test "a long or empty repository name still yields one path component" {
+    let name = project_dir_name("/a/this-is-a-very-long-repository-name-that-must-be-shortened", some_id(9))
+    assert name.len() <= 32 + 1 + 6
+    assert !name.starts_with("-")
+    assert project_dir_name("/", some_id(9)).starts_with("worktree-")
+    assert project_dir_name("/a/my repo", some_id(9)).starts_with("my-repo-")
+}
+
+test "a path is within itself and its ancestors only" {
+    assert path_within("/a/b", "/a/b")
+    assert path_within("/a/b/c", "/a/b")
+    assert !path_within("/a/bc", "/a/b")
+    assert path_within("/a", "/")
+}

@@ -1,0 +1,182 @@
+/// What applying a sharing rule would do, as a pure function of the rule and what its paths look
+/// like now. `share_apply.blood` performs these actions and makes no decision of its own.
+namespace daemon
+
+/// Bytes one `Copy` (or a `Clone` that fell back) may write before it is refused: a fallback copy
+/// of `node_modules` without copy-on-write is a surprise, not a provisioning strategy.
+pub const MAX_COPY_BYTES: u64 = 250 * 1024 * 1024
+pub const MAX_COPY_ENTRIES: u64 = 50_000
+/// Entries the sizing walk visits before it reports no number rather than a partial one.
+pub const MAX_MEASURE_ENTRIES: u64 = 20_000
+/// Ignored paths reported before detection stops.
+pub const MAX_SHARE_CANDIDATES: u64 = 200
+
+/// What stands at one path, read without following a link.
+@derive(Copy, Eq, Show)
+pub enum SharePathKind {
+    Missing
+    File
+    Dir
+    Symlink
+    /// A socket, fifo or device: never copied.
+    Other
+}
+
+pub fn SharePathKind.exists(k: SharePathKind) -> bool { !(k is .Missing) }
+
+@derive(Copy, Eq, Show)
+pub struct ShareCaps {
+    /// The platform can clone copy-on-write.
+    pub supports_clone: bool
+    /// Source and target share a filesystem, which a clone requires.
+    pub same_filesystem: bool
+}
+
+pub fn ShareCaps.can_clone(c: ShareCaps) -> bool { c.supports_clone && c.same_filesystem }
+
+/// One rule's three paths as they are now.
+@derive(Copy, Eq, Show)
+pub struct Observation {
+    pub source: SharePathKind = .Missing
+    pub target: SharePathKind = .Missing
+    pub store: SharePathKind = .Missing
+    /// The target is a symlink into this rule's store path.
+    pub link_is_ours: bool = false
+    pub bytes: Option<u64> = .None
+    pub entries: Option<u64> = .None
+}
+
+/// A rule's path in normalized form, or why it may not be shared: absolute, escaping the
+/// workspace, inside `.git`, or empty. Refused, never rewritten: `../../.ssh/id_rsa` is user input.
+pub fn validate_share_path(relative: str) -> Result<str, str> {
+    let trimmed = relative.trim()
+    while trimmed.ends_with("/") { trimmed = trimmed[..trimmed.len() - 1].clone() }
+    if trimmed.is_empty() { return .Err("the path is empty") }
+    if trimmed.starts_with("/") { return .Err("the path must be relative to the repository root") }
+    let parts: Vec<str> = []
+    for part in trimmed.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .Err("the path may not contain `..`") }
+        if part == ".git" { return .Err("the git directory is not something to share") }
+        parts.push(part.clone())
+    }
+    if parts.is_empty() { return .Err("the path is empty") }
+    .Ok(std.text.join(parts, "/"))
+}
+
+/// `explicit` is the user naming this rule: only then may something already on disk be moved
+/// aside and rewritten. A background run never overwrites, because the file may be an agent's work.
+pub fn plan_rule(rule: proto.ShareRule, seen: Observation, caps: ShareCaps, explicit: bool) -> proto.ShareAction {
+    let action = proto.ShareAction { rule_id: rule.id, path: rule.path.clone(), verb: .Skip, bytes: seen.bytes, fallback: false, note: .None }
+    if !rule.enabled {
+        action.note = .Some("rule is off")
+        return action
+    }
+    match rule.strategy {
+        .Run { command, .. } => {
+            if seen.target.exists() { action.note = .Some("already present") } else {
+                action.verb = .Run
+                action.note = .Some(command.clone())
+            }
+        }
+        .Link => plan_link(mut action, seen, explicit)
+        .Copy => plan_write(mut action, seen, caps, explicit, false)
+        .Clone => plan_write(mut action, seen, caps, explicit, true)
+    }
+    action
+}
+
+priv fn plan_link(mut action: proto.ShareAction, seen: Observation, explicit: bool) {
+    if !seen.store.exists() {
+        // Seeding the store moves the user's real file: its own gesture, never an apply's.
+        action.note = .Some(if seen.source.exists() { "not in the shared store yet — adopt it first" } else { "nothing to share yet" })
+        return
+    }
+    match seen.target {
+        .Missing => action.verb = .Link
+        .Symlink if seen.link_is_ours => action.note = .Some("already linked")
+        .File | .Symlink => {
+            // An editor's `rename()` turns the link into a file and the share stops in silence;
+            // repairing it is a gesture, not a background rewrite.
+            if explicit { action.verb = .Link } else { action.note = .Some("a real file is in the way — re-link to replace it") }
+        }
+        .Dir | .Other => action.note = .Some("a directory is in the way")
+    }
+}
+
+priv fn plan_write(mut action: proto.ShareAction, seen: Observation, caps: ShareCaps, explicit: bool, cloning: bool) {
+    if !seen.source.exists() {
+        action.note = .Some("not present in the source workspace")
+        return
+    }
+    if seen.source is .Other {
+        action.note = .Some("not a file or a directory")
+        return
+    }
+    if seen.target.exists() && !explicit {
+        action.note = .Some("already present")
+        return
+    }
+    let cloned = cloning && caps.can_clone()
+    action.fallback = cloning && !cloned
+    // A clone costs nothing at any size; a copy, the fallback included, is budgeted before the
+    // bytes are written.
+    if !cloned {
+        if (seen.bytes ?? 0) > MAX_COPY_BYTES {
+            let what = if action.fallback { "this volume cannot clone, and the copy" } else { "the copy" }
+            action.note = .Some("$what is over the copy budget of ${MAX_COPY_BYTES / (1024 * 1024)} MB")
+            return
+        }
+        if (seen.entries ?? 0) > MAX_COPY_ENTRIES {
+            action.note = .Some("over the copy budget of $MAX_COPY_ENTRIES entries")
+            return
+        }
+        if seen.bytes.is_none() && seen.source is .Dir {
+            action.note = .Some("could not measure the directory")
+            return
+        }
+    }
+    action.verb = if cloned { .Clone } else { .Copy }
+    if seen.target.exists() { action.note = .Some("replacing what is there, backed up first") }
+}
+
+/// A path classified by name alone, the only thing known before anything is read. A suggestion
+/// made once; the stored rule is what runs.
+pub fn classify_share(path: str) -> proto.ShareClass {
+    let name = last_segment(path) ?? path.clone()
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with(".env") || lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") || lower.ends_with(".keystore") || lower == ".npmrc" || lower == ".netrc" || lower == "credentials.json" || lower == "secrets.json" {
+        return .Secret
+    }
+    match lower {
+        "node_modules" | ".venv" | "venv" | "vendor" | "pods" | ".bundle" | "bower_components" => .Dependencies
+        "target" | "dist" | "build" | "out" | ".next" | ".nuxt" | ".svelte-kit" => .BuildOutput
+        ".turbo" | ".cache" | ".parcel-cache" | ".gradle" | ".pytest_cache" | "__pycache__" => .Cache
+        ".vscode" | ".idea" | ".claude" | ".cursor" | ".zed" | ".tool-versions" | ".direnv" => .EditorState
+        _ => .Other
+    }
+}
+
+/// Secrets first, then dependencies: the order a person acts in.
+pub fn share_class_rank(c: proto.ShareClass) -> u64 {
+    match c {
+        .Secret => 0
+        .Dependencies => 1
+        .EditorState => 2
+        .BuildOutput => 3
+        .Cache => 4
+        .Other => 5
+    }
+}
+
+/// `Run` rules last, then by position.
+pub fn share_apply_order(rules: [proto.ShareRule]) -> Vec<proto.ShareRule> {
+    let ordered: Vec<proto.ShareRule> = []
+    for r in rules { ordered.push(r.clone()) }
+    ordered.sort_by { a, b =>
+        let ra: u64 = if a.strategy is .Run { .. } { 1 } else { 0 }
+        let rb: u64 = if b.strategy is .Run { .. } { 1 } else { 0 }
+        if ra != rb { ra.cmp(rb) } else { a.position.cmp(b.position) }
+    }
+    ordered
+}

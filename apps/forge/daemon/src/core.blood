@@ -124,6 +124,12 @@ pub linear struct Core {
     pub gitops: GitOps = GitOps {}
     /// The second-connection writer for terminal titles; empty unless `persist_history` is set.
     pub title_writer: Vec<TitleWriter> = Vec.new_linear()
+    /// A project's stored worktree-ignore rules, loaded at startup.
+    pub worktree_ignores: Map<proto.Id, Vec<proto.WorktreeIgnore>> = Map.new()
+    /// Workspaces with a provisioning run in flight.
+    pub provisioning: Set<proto.Id> = Set.new()
+    /// Projects with a fetch in flight.
+    pub fetching: Set<proto.Id> = Set.new()
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

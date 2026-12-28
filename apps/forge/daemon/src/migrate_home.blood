@@ -5,7 +5,6 @@ namespace daemon
 
 priv const MIGRATE_USAGE: str = "usage: forge-daemon migrate-home [--dry-run] [--move-worktrees] [--json] [--wait SECS] [--remove-legacy]"
 priv const LOCK_RETRY_NS: u64 = 50_000_000
-priv const MAX_PROJECT_SLUG_LEN: u64 = 32
 
 @derive(Copy, Eq, Show)
 pub struct MigrateOptions {
@@ -84,18 +83,6 @@ priv struct Candidate {
 }
 
 /// The `<repo>-<id6>` directory a project's managed worktrees live in under the worktrees root.
-pub fn project_dir_name(project_root: str, project_id: proto.Id) -> str {
-    let slug = git.slugify(path_file_name(project_root))
-    let keep = std.num.min(slug.len(), MAX_PROJECT_SLUG_LEN)
-    while keep > 0 && slug.byte(keep - 1) == '-' { keep -= 1 }
-    let stem: view str = slug[..keep]
-    let id = project_id.text()
-    let from = if id.len() > 6 { id.len() - 6 } else { 0 }
-    let id6: view str = id[from..]
-    if keep == 0 { return "${git.slugify("")}-$id6" }
-    "$stem-$id6"
-}
-
 /// The last component of `path`, as `Path::file_name` reads it: none for `..`.
 pub fn path_file_name(path: str) -> str {
     let name = std.path.file_name(path) ?? ""

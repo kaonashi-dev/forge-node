@@ -1,0 +1,179 @@
+/// Which workspace is provisioned from which rules, and when. The decisions are
+/// `share_plan.blood`'s and the effects `share_apply.blood`'s, both on a worker; provisioning is
+/// coalesced per workspace by `Core.provisioning` and never runs on the request path.
+namespace daemon
+
+/// What one workspace's shares are read from and written to: the project's `Main` checkout is
+/// the source, whatever branch it has out.
+pub fn Core.share_inputs(core: Core, workspace_id: proto.Id) -> Result<(ShareInputs, proto.Id), proto.ProtocolError> {
+    let .Some(ws) = core.workspaces.get_view(workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    let project_id = ws.project_id
+    let .Some(p) = core.projects.get_view(project_id) else { return .Err(proto.ProtocolError.not_found("project")) }
+    .Ok((ShareInputs { source: core.share_source(project_id), target: ws.path.clone(), git_root: p.git_root.clone() }, project_id))
+}
+
+pub fn Core.share_source(core: Core, project_id: proto.Id) -> str {
+    for w in core.workspaces.values_view() { if w.project_id == project_id && w.kind is .Main { return w.path.clone() } }
+    match core.projects.get_view(project_id) { .Some(p) => p.root_path.clone(), .None => "" }
+}
+
+/// A project's own rules, or the global `[worktrees] copy` and `setup_script` synthesised into
+/// rules when it has none. Never merged: an inherited entry could then not be removed.
+pub fn Core.rules_for_project(mut core: Core, project_id: proto.Id) -> Vec<proto.ShareRule> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let stored = (try core.db.share_rules_of(project_id)).ok() ?? []
+    if !stored.is_empty() { return stored }
+    let out: Vec<proto.ShareRule> = []
+    let copies = core.config.strs_at("worktrees.copy")
+    for i in 0..copies.len() {
+        out.push(proto.ShareRule { id: new_id(), project_id, path: copies[i].clone(), strategy: .Copy, enabled: true, position: i.to_u32(), created_at: proto.Timestamp.now() })
+    }
+    let script = core.config.str_at("worktrees.setup_script").trim()
+    if !script.is_empty() {
+        // The legacy script names no path: it runs while the `.forge-setup` marker is absent.
+        let timeout = std.num.max(core.config.int_at("worktrees.setup_timeout_secs"), 1)
+        out.push(proto.ShareRule { id: new_id(), project_id, path: ".forge-setup", strategy: .Run { command: script, timeout_secs: timeout }, enabled: true, position: std.u32.MAX, created_at: proto.Timestamp.now() })
+    }
+    out
+}
+
+/// Starts a provisioning run unless one is already in flight for the workspace; its outcome is
+/// `SharesApplied`. Only `only`, the user naming rules, lets a run replace what is on disk.
+pub fn Core.start_provisioning(mut core: Core, workspace_id: proto.Id, trigger: proto.ShareTrigger, only: Option<Vec<proto.Id>>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.provisioning.contains(workspace_id) { return }
+    let (inputs, project_id) = match core.share_inputs(workspace_id) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            core.broadcast(proto.DaemonEvent.SharesApplied { workspace_id, trigger, actions: [], error: .Some(e.message.clone()) })
+            return
+        }
+    }
+    let rules = core.rules_for_project(project_id)
+    let explicit = only.is_some()
+    if only is .Some(ids) { rules.retain { r => ids.contains(r.id) } }
+    let _ = core.provisioning.insert(workspace_id)
+    if !core.jobs.submit(Job.Worktree(.Provision { workspace_id, trigger, inputs, rules, explicit })) {
+        let _ = core.provisioning.remove(workspace_id)
+        core.notice(.Warning, "could not start provisioning: the daemon is shutting down")
+    }
+}
+
+pub fn Core.on_provisioned(mut core: Core, workspace_id: proto.Id, trigger: proto.ShareTrigger, move actions: Vec<proto.ShareAction>) needs { std.sys.Host, std.os.Libc } {
+    let _ = core.provisioning.remove(workspace_id)
+    for a in actions {
+        if a.fallback { core.notice(.Info, "${a.path} was copied instead of cloned: this volume has no copy-on-write") }
+    }
+    core.broadcast(proto.DaemonEvent.SharesApplied { workspace_id, trigger, actions, error: .None })
+}
+
+pub fn Core.apply_shares(mut core: Core, workspace_id: proto.Id, only: Option<Vec<proto.Id>>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.share_inputs(workspace_id) is .Err(e) { return .Err(e) }
+    core.start_provisioning(workspace_id, .Requested, only)
+    .Ok(.Ack)
+}
+
+pub fn Core.detect_share_candidates(mut core: Core, reply: Reply, project_id: proto.Id) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let .Some(git_root) = p.git_root.clone() else { return .Now(.Err(proto.ProtocolError.new(.GitError, "project is not a git repo"))) }
+    let source = core.share_source(project_id)
+    let rules = core.rules_for_project(project_id)
+    core.submit_worktree(.Read { reply, op: .Detect { project_id, source, git_root, rules } })
+}
+
+/// The patterns that keep what Forge injects out of `git status`, so a provisioned worktree does
+/// not read as dirty.
+pub fn exclude_patterns(rules: [proto.ShareRule]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules { if validate_share_path(r.path) is .Ok(p) { out.push("/$p") } }
+    out
+}
+
+pub fn Core.set_project_shares(mut core: Core, reply: Reply, project_id: proto.Id, move rules: Vec<proto.ShareRule>) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if rules.len() > proto.MAX_SHARE_RULES { return .Now(.Err(proto.ProtocolError.invalid_request("at most ${proto.MAX_SHARE_RULES} rules per project"))) }
+    let normalized: Vec<proto.ShareRule> = []
+    for rule in move rules {
+        let path = match validate_share_path(rule.path) { .Ok(p) => p, .Err(why) => return .Now(.Err(proto.ProtocolError.invalid_request(why))) }
+        normalized.push(proto.ShareRule { project_id, path, ..rule })
+    }
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let git_root = p.git_root.clone()
+    if (try core.db.replace_share_rules(project_id, normalized)) is .Err(e) { return .Now(.Err(db_err(e))) }
+    core.broadcast_shares(project_id)
+    core.submit_worktree(.Read { reply, op: .Excludes { git_root, patterns: exclude_patterns(normalized) } })
+}
+
+pub fn Core.broadcast_shares(mut core: Core, project_id: proto.Id) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let rules = (try core.db.share_rules_of(project_id)).ok() ?? []
+    core.broadcast(proto.DaemonEvent.ProjectSharesChanged { project_id, rules })
+}
+
+/// The cleanup runs over every workspace before the row goes, and its result is the answer: a
+/// removal that silently left files, or silently deleted an edited `.env`, would be equally wrong.
+pub fn Core.remove_share_rule(mut core: Core, reply: Reply, project_id: proto.Id, rule_id: proto.Id, cleanup: proto.ShareCleanup) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let rules = match (try core.db.share_rules_of(project_id)) { .Ok(r) => r, .Err(e) => return .Now(.Err(db_err(e))) }
+    let found: Option<proto.ShareRule> = .None
+    let kept: Vec<proto.ShareRule> = []
+    for r in move rules { if r.id == rule_id { found = .Some(r) } else { kept.push(r) } }
+    let .Some(rule) = found else { return .Now(.Err(proto.ProtocolError.not_found("share rule"))) }
+    let targets: Vec<ShareInputs> = []
+    if !(cleanup is .Leave) {
+        let ids: Vec<proto.Id> = []
+        for w in core.workspaces.values_view() { if w.project_id == project_id { ids.push(w.id) } }
+        for id in ids { if core.share_inputs(id) is .Ok((inputs, _)) { targets.push(inputs) } }
+    }
+    let git_root: Option<str> = match core.projects.get_view(project_id) { .Some(p) => p.git_root.clone(), .None => .None }
+    core.submit_worktree(.RemoveShareRule { reply, project_id, rule_id, rule, cleanup, targets, git_root, patterns: exclude_patterns(kept) })
+}
+
+pub fn Core.on_share_rule_removed(mut core: Core, reply: Reply, project_id: proto.Id, rule_id: proto.Id, move actions: Vec<proto.ShareAction>) needs { std.sys.Host, std.os.Libc } {
+    let rules = match (try core.db.share_rules_of(project_id)) {
+        .Ok(r) => r
+        .Err(e) => {
+            core.respond(reply, .Err(db_err(e)), true)
+            return
+        }
+    }
+    rules.retain { r => r.id != rule_id }
+    if (try core.db.replace_share_rules(project_id, rules)) is .Err(e) {
+        core.respond(reply, .Err(db_err(e)), true)
+        return
+    }
+    core.broadcast_shares(project_id)
+    core.respond(reply, .Ok(.SharePlan { workspace_id: .None, actions }), true)
+}
+
+pub fn Core.preview_shares(mut core: Core, reply: Reply, workspace_id: proto.Id) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let (inputs, project_id) = match core.share_inputs(workspace_id) { .Ok(pair) => pair, .Err(e) => return .Now(.Err(e)) }
+    let rules = core.rules_for_project(project_id)
+    core.submit_worktree(.Read { reply, op: .Preview { workspace_id, inputs, rules } })
+}
+
+pub fn Core.share_status(mut core: Core, reply: Reply, workspace_id: proto.Id) -> Answer needs { std.sys.Fs, std.sys.Random, std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let (inputs, project_id) = match core.share_inputs(workspace_id) { .Ok(pair) => pair, .Err(e) => return .Now(.Err(e)) }
+    let rules = core.rules_for_project(project_id)
+    core.submit_worktree(.Read { reply, op: .Status { workspace_id, inputs, rules } })
+}
+
+pub fn Core.adopt_into_share_store(mut core: Core, reply: Reply, project_id: proto.Id, path: str) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let main: Option<proto.Id> = .None
+    for w in core.workspaces.values_view() { if w.project_id == project_id && w.kind is .Main { main = .Some(w.id) } }
+    let .Some(id) = main else { return .Now(.Err(proto.ProtocolError.not_found("main workspace"))) }
+    let (inputs, _) = match core.share_inputs(id) { .Ok(pair) => pair, .Err(e) => return .Now(.Err(e)) }
+    core.submit_worktree(.Read { reply, op: .Adopt { inputs, path: path.clone() } })
+}
+
+/// A copy that cannot be made in one workspace is skipped, not fatal for the others.
+pub fn Core.materialize_from_share_store(mut core: Core, reply: Reply, project_id: proto.Id, path: str, workspace_id: Option<proto.Id>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let ids: Vec<proto.Id> = []
+    match workspace_id {
+        .Some(id) => ids.push(id)
+        .None => { for w in core.workspaces.values_view() { if w.project_id == project_id { ids.push(w.id) } } }
+    }
+    let targets: Vec<ShareInputs> = []
+    for id in ids {
+        match core.share_inputs(id) {
+            .Ok((inputs, _)) => targets.push(inputs)
+            .Err(e) => return .Now(.Err(e))
+        }
+    }
+    core.submit_worktree(.Read { reply, op: .Materialize { targets, path: path.clone() } })
+}
