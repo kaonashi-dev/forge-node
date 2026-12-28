@@ -72,6 +72,12 @@ pub fn discover_root(path: str) -> str needs { std.sys.Process, std.sys.Env } fa
     out.stdout_trimmed()
 }
 
+/// Whether `path` is inside a working tree; a git that cannot run answers false.
+pub fn is_git_repo(path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let out = run_git(path, ["rev-parse", "--show-toplevel"]) ?? return false
+    out.success()
+}
+
 /// The repository's common git directory, absolute: the one location every worktree of a
 /// project agrees on.
 pub fn common_dir(repo: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {

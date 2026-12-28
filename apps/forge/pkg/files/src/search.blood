@@ -27,7 +27,7 @@ pub fn search_files(root: str, query: str, kind: proto.SearchKind, limit: u64) -
 
 priv fn search_by_content(root: str, query: str, limit: u64) -> SearchResults needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
     let root = canonicalize_root(root)?
-    if !is_git_repo(root) { return search_content_walk(root, query, limit)? }
+    if !git.is_git_repo(root) { return search_content_walk(root, query, limit)? }
     // Fixed-string: find-in-project takes typed text, not a regex, and `-e` keeps a query that
     // starts with `-` from being a flag. `-i` folds ASCII only under `LC_ALL=C`, which is how
     // `find_folded` folds, or a hit would be miscounted as context.
@@ -35,7 +35,7 @@ priv fn search_by_content(root: str, query: str, limit: u64) -> SearchResults ne
     let (out, cut) = fs_git_prefix(root, args, MAX_CONTENT_OUTPUT_BYTES)?
     // Exit 1 is no match; a cut grep was killed, so its status says nothing.
     if !cut && out.status != 0 && out.status != 1 {
-        fail FsError.Git(GitError.CommandFailed { args, stderr: out.stderr, status: out.status })
+        fail FsError.Git(git.Error.CommandFailed { args, stderr: out.stderr, status: out.status })
     }
     if (!cut && out.status == 1) || out.stdout.is_empty() { return SearchResults { truncated: cut } }
     let results = parse_grep_z(whole_records(out.stdout, cut), .Some(query.clone()), limit)

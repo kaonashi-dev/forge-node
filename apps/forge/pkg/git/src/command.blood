@@ -19,6 +19,7 @@ const PREFIX_STDERR_BYTES: u64 = 64 * 1024
 // `accept-new` pins a host on first contact and still detects a changed key later.
 const SSH_BATCH_COMMAND: str = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
 
+@derive(Show)
 pub enum Error {
     /// `rev-parse --show-toplevel` failed: the path is not inside a repository.
     NotAGitRepo(str)

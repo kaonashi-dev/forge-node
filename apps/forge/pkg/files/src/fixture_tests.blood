@@ -32,12 +32,12 @@ priv fn fx_link(target: str, root: str, rel: str) needs { std.sys.Fs } fails { s
     std.sys.Fs.symlink(target, path_join(root, rel))?
 }
 
-priv fn fx_git(root: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { GitError } {
-    let _ = run_git(root, args)?.ok(args)?
+priv fn fx_git(root: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    let _ = git.run_git(root, args)?.ok(args)?
 }
 
 /// A fresh repository whose commits need no signing key.
-priv fn fx_git_repo(root: str) needs { std.sys.Process, std.sys.Env } fails { GitError } {
+priv fn fx_git_repo(root: str) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
     fx_git(root, ["init", "-q"])?
     fx_git(root, ["config", "user.email", "t@t"])?
     fx_git(root, ["config", "user.name", "t"])?

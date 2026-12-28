@@ -230,3 +230,17 @@ test "a directory is listed at a commit and its changes since are named" {
         assert refused.is_err()
     }
 }
+
+test "is_git_repo answers for a working tree and not for a plain directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert !is_git_repo(root)
+        assert run_git(root, ["init", "-q"])?.status == 0
+        assert is_git_repo(root)
+        let failed = run_git(root, ["rev-parse", "--verify", "no-such-ref"])?
+        assert failed.status == 128
+        assert failed.stderr.contains("fatal")
+    }
+}
