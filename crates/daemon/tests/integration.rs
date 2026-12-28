@@ -343,8 +343,7 @@ fn wait_for_shell_prompt(
 /// Type `text` into a terminal's PTY, as a real keyboard would.
 ///
 /// Newlines are sent as `\r`, not `\n`. Pressing Enter on a terminal transmits
-/// carriage return, which is what `terminal_core::input` encodes for
-/// `Key::Enter`; an interactive shell runs its own line editor in raw
+/// carriage return; an interactive shell runs its own line editor in raw
 /// mode and does not accept a bare line feed as "submit". Sending `\n` here left
 /// the command echoed on the grid but never executed, so assertions that only
 /// looked for the typed text passed while the ones that waited for its *output*

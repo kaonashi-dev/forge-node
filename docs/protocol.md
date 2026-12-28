@@ -360,15 +360,12 @@ reader thread, `flume` channels — no tokio, no GUI toolkit):
 - `events()` returns a bounded receiver (64 events). The reader uses nonblocking
   delivery; overflow disconnects so the caller reconnects for a fresh snapshot.
 - On EOF every pending request wakes with `ClientError::Disconnected`.
-- Typed wrappers cover the requests the GUI makes by hand, including
+- Typed wrappers cover the requests its callers make, including
   `set_app_state(key, value)` / `get_app_state(key) -> Option<String>`
-  (`SetAppState`/`GetAppState`) and
-  `set_provider_executable(provider_id, Option<PathBuf>)`
-  (`SetProviderExecutable`, `None` clears the override). Ack-only requests
+  (`SetAppState`/`GetAppState`). Ack-only requests
   return `()`; a non-`Ack` answer is `ClientError::UnexpectedResponse`.
 
-`client::Store` is the passive replica: `apply_snapshot`, `apply_event`,
-`attach_terminal`, `detach_terminal`, `merge_scrollback`, `app_state_value(key)`
-for a persisted GUI preference from the last snapshot, and a `CellGrid` per
-attached terminal. `EventOutcome`/`DeltaOutcome` tell the GUI when it must
-re-attach (sequence gap) — see [terminal.md](./terminal.md).
+`client::Store` holds one `GetSnapshot` answer (`apply_snapshot`).
+`CellGrid` is a passive grid replica whose `apply_delta` returns a
+`DeltaOutcome` telling the caller when it must re-attach (sequence gap) — see
+[terminal.md](./terminal.md).

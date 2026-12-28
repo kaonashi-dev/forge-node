@@ -254,7 +254,7 @@ pub(crate) fn write_agent_input(
     modes: &domain::TermModes,
     submit: bool,
 ) -> std::io::Result<()> {
-    writer.write_all(&terminal_input::paste(text, modes))?;
+    writer.write_all(&terminal_core::input::paste(text, modes))?;
     writer.flush()?;
     if submit {
         // A PTY can coalesce even flushed writes. Give the TUI a turn to apply the
@@ -377,7 +377,7 @@ pub(crate) fn send_shell(
             .engine
             .modes()
     };
-    let mut bytes = terminal_input::paste(&command, &modes);
+    let mut bytes = terminal_core::input::paste(&command, &modes);
     bytes.push(b'\r');
     writer
         .write_all(&bytes)
