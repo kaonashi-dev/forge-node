@@ -94,8 +94,15 @@ controller. `ledger_mail.blood` coalesces subscription notifications and schedul
 for hook-confirmed idle. Run `bun apps/forge/daemon/scripts/compare.ts` with the binaries in
 `target/forge-tools` to compare isolated Rust and Blood daemons using one `forgectl`.
 
+## Forge Review
+
+`review_start.blood` admits or joins a run after the worker resolves its base and configuration.
+`review_jobs.blood` moves the run between the reactor and workers for the diff, pack, sandbox,
+answer reads, validation and cleanup. `review_wait.blood` launches reviewers and follows their
+sessions on reactor events and deadlines. `review_fix.blood` uses the same path for re-reviews.
+Spec reports wait for admission so the report links to the review as soon as it is acknowledged.
+
 ## Not in this build yet
 
 Every `Request` without an arm answers `Internal: "<Variant> is not available in this build
-yet"`. External-agent discovery sees no orphaned managed worktrees. A spec run's Forge Review
-is refused by name until review exists.
+yet"`. External-agent discovery sees no orphaned managed worktrees.
