@@ -83,9 +83,9 @@ pub fn SandboxConfig.parse(text: str) -> SandboxConfig fails { Problem } {
             let .Array(globs) = value else { fail problem(invalid) }
             if globs.is_empty() { fail problem(invalid) }
             for g in globs {
-                let .Str(text) = g else { fail problem(invalid) }
-                if utrim(text).is_empty() { fail problem(invalid) }
-                paths.push(Glob.new(text) catch { GlobError { .. } => { fail problem(invalid) } })
+                let .Str(glob_text) = g else { fail problem(invalid) }
+                if utrim(glob_text).is_empty() { fail problem(invalid) }
+                paths.push(Glob.new(glob_text) catch { GlobError { .. } => { fail problem(invalid) } })
             }
         }
         targets.push(Target { name, command, paths })

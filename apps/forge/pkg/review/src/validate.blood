@@ -80,7 +80,7 @@ pub fn hunks(patch: str) -> Vec<(u32, u32)> {
 priv fn vd_parse_u32(text: str) -> Option<u32> {
     let digits = strip_prefix(text, "+") ?? text.clone()
     if digits.is_empty() || !ascii_digits(digits) { return .None }
-    let n = std.num.parse_u64(digits) catch { _ => { return .None } }
+    let n = std.num.parse_u64(digits) catch { std.Overflow { .. } | std.Malformed { .. } => { return .None } }
     if n > std.u32.MAX.to_u64() { return .None }
     .Some(n.to_u32())
 }
@@ -117,12 +117,10 @@ priv fn vd_evidence_lines(nonblank: [(u32, str)], evidence: str) -> Vec<u32> {
     let out: Vec<u32> = []
     if wanted.is_empty() || wanted.len() > nonblank.len() { return out }
     for start in 0..nonblank.len() - wanted.len() + 1 {
-        let all = true
-        for k in 0..wanted.len() {
-            if !nonblank[start + k].1.contains(wanted[k]) {
-                all = false
-                break
-            }
+        let all = for k in 0..wanted.len() {
+            if !nonblank[start + k].1.contains(wanted[k]) { break false }
+        } else {
+            true
         }
         if all { out.push(nonblank[start].0) }
     }

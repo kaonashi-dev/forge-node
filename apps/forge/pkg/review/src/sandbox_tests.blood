@@ -22,7 +22,7 @@ priv fn st_outside(command: str) -> Option<i32> needs { std.sys.Process, std.sys
 }
 
 priv fn st_parse_error(text: str) -> str {
-    let _ = SandboxConfig.parse(text) catch { Problem { text } => { return text.clone() } }
+    let _ = SandboxConfig.parse(text) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 

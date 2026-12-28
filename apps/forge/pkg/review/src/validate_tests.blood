@@ -290,10 +290,10 @@ priv fn vt_run(workspace_id: proto.Id, target: proto.ReviewTarget, preset: str, 
 test "same lineage needs workspace, preset and branch or pull request" {
     let ws = proto.Id.parse("0198a1b2-0000-7000-8000-000000000001")
     let target = proto.ReviewTarget.Workspace { workspace_id: ws, base: .None }
-    let main = vt_run(ws, target.clone(), "standard", .Some("main"))
-    assert same_lineage(main, vt_run(ws, target.clone(), "standard", .Some("main")))
-    assert !same_lineage(main, vt_run(ws, target.clone(), "security", .Some("main")))
-    assert !same_lineage(main, vt_run(ws, target.clone(), "standard", .Some("feature")))
+    let main = vt_run(ws, target, "standard", .Some("main"))
+    assert same_lineage(main, vt_run(ws, target, "standard", .Some("main")))
+    assert !same_lineage(main, vt_run(ws, target, "security", .Some("main")))
+    assert !same_lineage(main, vt_run(ws, target, "standard", .Some("feature")))
     let other = proto.Id.parse("0198a1b2-0000-7000-8000-000000000002")
     assert !same_lineage(main, vt_run(other, .Workspace { workspace_id: other, base: .None }, "standard", .Some("main")))
     let pr1 = vt_run(ws, .PullRequest { workspace_id: ws, number: 1, base: .None }, "standard", .Some("main"))
@@ -322,7 +322,7 @@ const VT_NOW: i64 = 1800000000
 
 priv fn vt_feedback(signal: Signal, rule_id: Option<str>, category: str, age_days: i64) -> Feedback {
     Feedback {
-        fingerprint: "$category-$age_days", rule_id: rule_id.clone(), category: category.clone(), severity: .P1, signal: signal.clone()
+        fingerprint: "$category-$age_days", rule_id: rule_id.clone(), category: category.clone(), severity: .P1, signal
         created_at: VT_NOW - age_days * VT_DAY, counted: true
     }
 }
@@ -593,4 +593,28 @@ test "auto-approve checks the score, severity, coverage and the ceiling" {
     let lenient = vt_on(.Low)
     lenient.require_clean_diff = false
     assert auto_approvable(lenient, [], 5.0, truncated)
+}
+
+test "late counts new findings on lines the previous run reviewed unchanged" {
+    let reviewed = ["src/a.rs", "src/b.rs"]
+    let changed: Map<str, Vec<(u32, u32)>> = Map.new()
+    changed.insert("src/a.rs", [(10u32, 12u32)])
+    let near = vt_line_at("src/a.rs", 14)
+    let far = vt_line_at("src/a.rs", 30)
+    let other = vt_line_at("src/b.rs", 1)
+    let unreviewed = vt_line_at("src/c.rs", 1)
+    let general = vt_printed("g")
+    general.path = "src/b.rs"
+    let persisting = vt_line_at("src/b.rs", 2)
+    persisting.lineage = .Persisting
+    assert late([near, far, other, unreviewed, general, persisting], reviewed, changed) == 2
+    let r = Routing.none()
+    assert r.choices.is_empty()
+}
+
+priv fn vt_line_at(path: str, line: u32) -> proto.Finding {
+    let f = vt_printed("x")
+    f.path = path.clone()
+    f.line = .Some(line)
+    f
 }

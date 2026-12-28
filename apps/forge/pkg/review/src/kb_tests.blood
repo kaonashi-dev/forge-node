@@ -5,12 +5,12 @@ priv fn kt_files() -> Vec<(str, str)> {
 }
 
 priv fn kt_write_error(file: str, content: str, others: u64) -> str {
-    check_write(file, content, others) catch { Problem { text } => { return text.clone() } }
+    check_write(file, content, others) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 
 priv fn kt_patterns_error(text: str) -> str {
-    let _ = parse_patterns(text) catch { Problem { text } => { return text.clone() } }
+    let _ = parse_patterns(text) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 

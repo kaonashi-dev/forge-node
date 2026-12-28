@@ -77,6 +77,7 @@ pub fn Json.as_array(v: Json) -> Option<Vec<Json>> {
     }
 }
 
+@derive(Copy)
 priv struct JsReader {
     at: u64
     /// A repeated key is refused, as a serde-derived struct refuses a duplicate field.
@@ -199,10 +200,10 @@ priv fn js_number(t: str, mut r: JsReader) -> Json fails { JsonError } {
     let raw: str = t[start..r.at]
     if integral {
         if negative {
-            let n = std.num.parse_i64(raw) catch { _ => { return .Float(std.num.parse_f64(raw) ?? 0.0) } }
+            let n = std.num.parse_i64(raw) catch { std.Overflow { .. } => { return .Float(std.num.parse_f64(raw) ?? 0.0) }, std.Malformed { .. } => { fail js_fail(r, "invalid number") } }
             return .Int(n)
         }
-        let n = std.num.parse_u64(raw) catch { _ => { return .Float(std.num.parse_f64(raw) ?? 0.0) } }
+        let n = std.num.parse_u64(raw) catch { std.Overflow { .. } => { return .Float(std.num.parse_f64(raw) ?? 0.0) }, std.Malformed { .. } => { fail js_fail(r, "invalid number") } }
         return .UInt(n)
     }
     .Float(std.num.parse_f64(raw) catch { _ => { fail js_fail(r, "invalid number") } })

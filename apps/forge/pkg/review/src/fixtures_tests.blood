@@ -37,12 +37,12 @@ priv fn fx_valid(findings: [RawFinding]) -> Validated fails { Problem } {
 /// Why `validate` refused `findings`; empty when it accepted them.
 priv fn fx_refusal(findings: [RawFinding]) -> str fails { Problem } {
     let resolved = fx_resolved()?
-    let _ = validate(Redactor.new(), fx_output(findings), fx_changed(), [], resolved, []) catch { Problem { text } => { return text.clone() } }
+    let _ = validate(Redactor.new(), fx_output(findings), fx_changed(), [], resolved, []) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 
 priv fn fx_validation_error(output: ReviewOutput, files: [ChangedFile], rules: [Rule], resolved: Resolved, suppressions: [proto.ReviewSuppression]) -> str {
-    let _ = validate(Redactor.new(), output, files, rules, resolved, suppressions) catch { Problem { text } => { return text.clone() } }
+    let _ = validate(Redactor.new(), output, files, rules, resolved, suppressions) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 
@@ -71,13 +71,13 @@ priv fn fx_rule(id: str, severity: proto.Severity, scope: str) -> Rule {
 
 /// Why `parse_output` refused `text`; empty when it accepted it.
 priv fn fx_output_error(text: str) -> str {
-    let _ = parse_output(text) catch { Problem { text } => { return text.clone() } }
+    let _ = parse_output(text) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 
 /// Why `resolve` refused; empty when it resolved.
 priv fn fx_resolve_error(config: Config, rules: [Rule], presets: [Preset], preset: Option<str>, tier: Option<proto.Tier>, instructions: Option<str>) -> str {
-    let _ = resolve(config, rules, presets, preset, tier, instructions) catch { Problem { text } => { return text.clone() } }
+    let _ = resolve(config, rules, presets, preset, tier, instructions) catch { Problem { text: why } => { return why.clone() } }
     ""
 }
 

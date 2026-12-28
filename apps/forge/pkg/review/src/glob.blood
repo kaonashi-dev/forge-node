@@ -3,7 +3,7 @@ namespace review
 // The `glob` crate's `Pattern`: the same syntax, the same refusals and the same matching, so a
 // rule scope, an ignore list or a check's `paths` means what it meant.
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 priv enum GbSpec {
     Single(u32)
     Range(u32, u32)

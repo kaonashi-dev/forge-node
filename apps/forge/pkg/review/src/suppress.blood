@@ -4,7 +4,7 @@ const SU_WINDOW_SECS: i64 = 2592000
 const SU_RULE_DISMISSALS: u64 = 3
 const SU_STYLE_DISMISSALS: u64 = 5
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Signal {
     Reaction(proto.FindingReaction)
     Decision(proto.FindingDecision)
