@@ -1,0 +1,169 @@
+namespace editor
+
+// Find: the one-line prompt standalone, the GUI's panel integrated. Counts are scans of the buffer,
+// so they run when the query or the document changes and never on a caret move.
+
+/// The live modifiers, as the prompt row shows them. Only what is on is named.
+pub fn App.query_flags(a: App) -> str {
+    if a.query_error is .Some(error) { return "  [$error]" }
+    let on: Vec<str> = []
+    if a.query.case_sensitive { on.push("case") }
+    if a.query.whole_word { on.push("word") }
+    if a.query.regex { on.push("regex") }
+    if on.is_empty() { "" } else { "  [${std.text.join(on, " ")}]" }
+}
+
+pub fn App.set_query(mut a: App, pattern: str) {
+    a.query.pattern = pattern.clone()
+    // Reported as the pattern changes, not at Enter: a half-typed `(` is invalid on the way to being
+    // valid, and saying so beats a find bar that silently finds nothing.
+    let checked: Result<(), QueryError> = try a.query.validate()
+    a.query_error = match checked {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.message())
+    }
+}
+
+pub fn App.find(mut a: App, forward: bool) {
+    // The panel carries the tally, the error and "no results" itself.
+    let panel = a.find_panel.is_some()
+    if a.query.is_empty() {
+        if !panel { a.status = .Some("nothing to find") }
+        return
+    }
+    if a.query_error is .Some(error) {
+        if !panel { a.status = .Some(error.clone()) }
+        return
+    }
+    a.highlight = true
+    let q = a.query.clone()
+    if forward { a.run(.FindNext(q)) } else { a.run(.FindPrevious(q)) }
+    if panel {
+        a.status = .None
+        a.refresh_find()
+        a.mark_found()
+    } else if a.status.is_none() {
+        a.status = .Some(a.match_tally())
+    }
+}
+
+/// `pattern: 3/41`, or what it can say when there are more than it counted.
+pub fn App.match_tally(a: App) -> str {
+    let cap = MAX_SEARCH_RESULTS
+    let text = a.document.text()
+    let total = search_count(text, a.query, cap + 1)
+    let here = a.document.selection().range().start
+    let before = search_count_before(text, a.query, here, cap + 1)
+    let index = std.num.min(before + 1, std.num.max(total, 1))
+    if total > cap { "${a.query.pattern}: $index of more than $cap" } else { "${a.query.pattern}: $index/$total" }
+}
+
+/// Move to the first match at or after where the prompt opened. The origin is fixed so that
+/// narrowing a query re-searches the same place rather than walking forward one match per keystroke.
+pub fn App.find_as_you_type(mut a: App) {
+    a.highlight = true
+    let panel = a.find_panel.is_some()
+    if a.query.is_empty() {
+        a.status = .None
+        return
+    }
+    if a.query_error is .Some(error) {
+        if !panel { a.status = .Some(error.clone()) }
+        return
+    }
+    let .Some(found) = search_find_next(a.document.text(), a.query, a.find_origin) else {
+        if !panel { a.status = .Some("${a.query.pattern}: no matches") }
+        return
+    }
+    a.document.set_selection(Selection.new(found.start, found.end))
+    a.ensure_visible()
+    a.status = .None
+}
+
+/// Open the GUI's find panel, or focus it again when it is already open.
+pub fn App.open_find_panel(mut a: App) {
+    a.find_opens = a.find_opens.wrapping_add(1)
+    a.find_origin = a.document.selection().range().start
+    a.highlight = true
+    if a.find_panel.is_none() { a.find_panel = .Some(FindPanel {}) }
+    a.refresh_find()
+    a.damage_all = true
+}
+
+pub fn App.close_find_panel(mut a: App) {
+    a.find_panel = .None
+    a.highlight = false
+    a.status = .None
+    a.damage_all = true
+}
+
+/// What the GUI's find panel asked for.
+pub fn App.find_command(mut a: App, command: WireFindCommand) {
+    match command {
+        .Set { pattern, case_sensitive, whole_word, regex } => {
+            if pattern.len() > MAX_FIND_PATTERN_BYTES { return }
+            if a.find_panel.is_none() {
+                a.find_origin = a.document.selection().range().start
+                a.find_panel = .Some(FindPanel {})
+            }
+            a.query.case_sensitive = case_sensitive
+            a.query.whole_word = whole_word
+            a.query.regex = regex
+            a.set_query(pattern)
+            a.find_as_you_type()
+            a.refresh_find()
+            a.mark_found()
+        }
+        .Next => a.find(true)
+        .Previous => a.find(false)
+        .Close => a.close_find_panel()
+    }
+    a.damage_all = true
+}
+
+/// Recount the panel's matches when the document or the query moved.
+pub fn App.refresh_find(mut a: App) {
+    let version = a.document.version().number
+    let .Some(panel) = a.find_panel else { return }
+    if panel.counted is .Some(counted) && counted.0 == version && counted.1.same_as(a.query) { return }
+    let total = if a.query.is_empty() || a.query_error.is_some() { 0 } else { search_count(a.document.text(), a.query, MAX_FIND_COUNT.to_u64() + 1) }
+    let found = panel.found
+    a.find_panel = .Some(FindPanel { total, index: 0, found, counted: .Some((version, a.query.clone())) })
+}
+
+/// Which match a find gesture left the caret on, for "3 of 12".
+pub fn App.mark_found(mut a: App) {
+    let range = a.document.selection().range()
+    let index = if range.is_empty() || a.query.is_empty() || a.query_error.is_some() {
+        0
+    } else {
+        search_count_before(a.document.text(), a.query, range.start, MAX_FIND_COUNT.to_u64() + 1) + 1
+    }
+    if a.find_panel is .Some(panel) {
+        let counted = panel.counted.clone()
+        a.find_panel = .Some(FindPanel { total: panel.total, index, found: range, counted: move counted })
+    }
+}
+
+pub fn App.wire_find(a: App, panel: FindPanel) -> WireFind {
+    let pattern = a.query.pattern.clone()
+    if pattern.len() > MAX_FIND_PATTERN_BYTES {
+        let cut = MAX_FIND_PATTERN_BYTES
+        while !pattern.is_char_boundary(cut) { cut -= 1 }
+        let kept = ""
+        kept.push(pattern[..cut])
+        pattern = move kept
+    }
+    let cap = MAX_FIND_COUNT.to_u64()
+    WireFind {
+        focus: a.find_opens
+        pattern: move pattern
+        case_sensitive: a.query.case_sensitive
+        whole_word: a.query.whole_word
+        regex: a.query.regex
+        total: std.num.min(panel.total, cap).to_u32()
+        capped: panel.total > cap
+        index: if a.document.selection().range() == panel.found { std.num.min(panel.index, cap).to_u32() } else { 0 }
+        error: a.query_error.clone()
+    }
+}

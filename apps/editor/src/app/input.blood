@@ -1,0 +1,105 @@
+namespace editor
+
+// The GUI's structured input as the events the app already handles. The DOM surface has no PTY, so a
+// keystroke arrives named rather than as an escape sequence; everything here is a translation.
+
+/// Most lines one wheel event may scroll: a notch is a line, and anything past a screenful here is a
+/// number from the wire deciding how long this loop runs.
+pub const MAX_WHEEL_LINES: u64 = 256
+
+/// Apply one event from the GUI.
+pub fn App.apply_input(mut a: App, event: EditorInput, now_ns: u64) {
+    a.now_ns = now_ns
+    match event {
+        .Key { key, modifiers } => if input_key_code(key) is .Some(code) { a.handle_key(KeyPress { code, mods: input_mods(modifiers) }) }
+        // A paste and a resolved IME composition are the same thing here: committed text.
+        .Text(text) => a.paste(text)
+        .Mouse { kind, line, column, modifiers } => if input_pointer(a, kind, line, column, modifiers) is .Some(p) { a.handle_mouse(p) }
+        .Wheel { lines } => {
+            let count = std.num.min(if lines < 0 { (0 - lines.to_i64()).to_u64() } else { lines.to_u64() }, MAX_WHEEL_LINES)
+            let kind: PointerKind = if lines > 0 { .ScrollDown } else { .ScrollUp }
+            for _ in 0..count { a.handle_mouse(Pointer { kind, column: 0, row: 0 }) }
+        }
+        // The GUI's container is what scrolls and its textarea what holds the keyboard.
+        .Focus(_) => {}
+        .ToggleFold { line } => a.toggle_fold_at(line.to_u64())
+    }
+}
+
+/// A key a later GUI knows and this build does not is ignored, never guessed at.
+pub fn input_key_code(key: WireKey) -> Option<KeyCode> {
+    match key {
+        .Char(c) => .Some(.Char(c))
+        .Enter => .Some(.Enter)
+        .Tab => .Some(.Tab)
+        .Backspace => .Some(.Backspace)
+        .Delete => .Some(.Delete)
+        .Escape => .Some(.Esc)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Insert => .Some(.Insert)
+        .Function(n) => if n >= 1 && n <= 12 { .Some(.F(n)) } else { .None }
+    }
+}
+
+pub fn input_mods(bits: u8) -> u8 {
+    let out: u8 = 0
+    if (bits & MODIFIER_SHIFT) != 0 { out |= KEY_SHIFT }
+    if (bits & MODIFIER_CONTROL) != 0 { out |= KEY_CONTROL }
+    if (bits & MODIFIER_ALT) != 0 { out |= KEY_ALT }
+    if (bits & MODIFIER_META) != 0 { out |= KEY_SUPER }
+    out
+}
+
+/// A click in document coordinates, as the cell `handle_mouse` expects. The GUI says which line a
+/// node is; the host converts back, because folds and the window's anchor are the host's state.
+priv fn input_pointer(a: App, kind: WireMouseKind, line: u32, column: u32, modifiers: u8) -> Option<Pointer> {
+    let .Some(row) = input_screen_row(a, line.to_u64()) else { return .None }
+    let display = input_display_column(a.document.text().line(line.to_u64()), column)
+    let shifted = if display > a.left { display - a.left } else { 0 }
+    let cell = a.gutter_width() + shifted
+    let pointer_kind: PointerKind = match kind {
+        .Down => .Down(.Left)
+        .Drag => .Drag(.Left)
+        .Up => .Up(.Left)
+    }
+    .Some(Pointer { kind: pointer_kind, column: std.num.min(cell, std.u16.MAX.to_u64()).to_u16(), row, mods: input_mods(modifiers) })
+}
+
+/// A UTF-16 column within `line` as the display cell it sits at. Two conversions, not one: a tab is
+/// one code unit and four cells, so collapsing them would put the caret inside the tab.
+pub fn input_display_column(line: str, utf16: u32) -> u64 {
+    let wanted = utf16.to_u64()
+    let units: u64 = 0
+    let bytes = line.len()
+    let at: u64 = 0
+    while at < line.len() {
+        if units >= wanted {
+            bytes = at
+            break
+        }
+        let c = std.text.decode_char(line, at)
+        units += if c.c >= 0x10000 { 2 } else { 1 }
+        at += c.len
+    }
+    if units < wanted { bytes = line.len() }
+    display_column(line, bytes)
+}
+
+/// Which screen row a 0-based line sits on, or `None` off-window. A linear walk of the viewport,
+/// bounded by what fits on a screen: folds make the mapping non-arithmetic.
+priv fn input_screen_row(a: App, line: u64) -> Option<u16> {
+    let shown = a.row_lines(a.content_height())
+    for row in 0..shown.len() {
+        if shown[row] is .Some(at) && at.0 == line {
+            return if row <= std.u16.MAX.to_u64() { .Some(row.to_u16()) } else { .None }
+        }
+    }
+    .None
+}

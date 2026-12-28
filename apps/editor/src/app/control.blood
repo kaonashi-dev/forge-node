@@ -1,0 +1,158 @@
+namespace editor
+
+// The pure half of the control loop: building the app from an `Open`, applying a daemon message, and
+// turning what the app asked for into outgoing messages. The host does the I/O and nothing else.
+
+/// An integrated buffer, ready to run: the app, the daemon's buffer id for its frames, and the
+/// `Opened` answer the host must send first.
+pub struct OpenedBuffer {
+    pub app: App
+    pub buffer_id: u64
+    pub reply: EditorMessage
+}
+
+/// Build the app for the daemon's `Open`. `line` is the command line's `+LINE`, used when the daemon
+/// names none. `Err` is the message to exit with.
+pub fn app_open_integrated(open: DaemonMessage, headless: bool, line: Option<u64>) -> Result<OpenedBuffer, str> {
+    let .Open { request_id, buffer_id, path, text, revision, line: wanted, read_only, autosave } = open else { return .Err("expected Open from the daemon") }
+    let loaded: Result<Document, LoadError> = try Document.from_bytes(std.bytes.of_str(text), read_only)
+    let document = match move loaded {
+        .Ok(d) => d
+        .Err(e) => return .Err("$path: ${e.message()}")
+    }
+    let a = App.new(move document, path, revision.clone())
+    // The daemon owns the checkout: this editor never writes it, and a save travels as a request the
+    // daemon answers with a revision.
+    if headless { a.set_headless() } else { a.set_integrated() }
+    a.set_autosave(autosave)
+    let reveal: Option<u64> = match wanted {
+        .Some(n) => .Some(n.to_u64())
+        .None => line
+    }
+    if reveal is .Some(n) { a.reveal(n, .None) }
+    let reply = EditorMessage.Opened { request_id, document_version: a.document.version().number }
+    .Ok(OpenedBuffer { app: move a, buffer_id, reply })
+}
+
+/// Build the standalone app: a bounded read of the file, never the daemon. `Err` is the message to
+/// exit with.
+pub fn app_open_file(options: CliOptions) -> Result<App, str> needs { std.sys.Fs } {
+    let read: Result<DiskLoaded, DiskError> = try disk_load(options.path)
+    let loaded = match move read {
+        .Ok(l) => l
+        .Err(e) => return .Err("could not read ${options.path}: ${e.message()}")
+    }
+    let parsed: Result<Document, LoadError> = try Document.from_bytes(loaded.bytes, options.read_only)
+    let document = match move parsed {
+        .Ok(d) => d
+        .Err(e) => return .Err("${options.path}: ${e.message()}")
+    }
+    let a = App.new(move document, options.path, .Some(loaded.revision.clone()))
+    if options.line is .Some(n) { a.goto_line(n) }
+    .Ok(a)
+}
+
+/// What the host remembers between publishes, so a keystroke that moved nothing stays off the socket.
+pub struct Publisher {
+    pub buffer_id: u64
+    pub last_state: Option<EditorStateWire> = .None
+    pub last_frame: Option<ViewFrame> = .None
+}
+
+pub fn Publisher.new(buffer_id: u64) -> Publisher { Publisher { buffer_id } }
+
+/// The courtesy goodbye the host sends when the app wants to quit.
+pub fn control_closed() -> EditorMessage { EditorMessage.Closed { reason: "quit" } }
+
+/// Apply one message from the daemon and return the answers to send now, in order. `Err` is a
+/// protocol error the host must end the session on. A `SetView` is a surface asking for its window,
+/// often after it dropped its own copy, so it is answered with a frame even when nothing changed.
+pub fn Publisher.take_control(mut p: Publisher, mut a: App, message: DaemonMessage, now_ns: u64) -> Result<Vec<EditorMessage>, str> {
+    a.now_ns = now_ns
+    if message is .SetView { .. } { p.last_frame = .None }
+    let replies: Vec<EditorMessage> = []
+    match message {
+        .Retarget { path } => a.retarget(path)
+        .Reveal { request_id, line, column, utf16, from } => {
+            a.reveal_from(line.to_u64(), column, utf16, from.clone())
+            replies.push(.Revealed { request_id })
+        }
+        .GetState { request_id } => replies.push(.State { request_id: .Some(request_id), state: a.wire_state() })
+        .Saved { request_id, revision } => a.save_confirmed(request_id, revision)
+        .Reload { request_id, text, revision } => match a.reload(text, revision.clone()) {
+            .Ok(document_version) => replies.push(.Applied { request_id, document_version })
+            .Err(reason) => replies.push(.Refused { request_id, reason })
+        }
+        .GitMarks { marks, .. } => a.set_marks(marks)
+        .DiskChanged { request_id, path, text, revision } => match a.disk_changed(path, text.clone(), revision.clone()) {
+            .Ok(.Some(draft)) => replies.push(.DiskConflict { request_id, text: draft })
+            .Ok(.None) => replies.push(.Applied { request_id, document_version: a.document.version().number })
+            .Err(reason) => replies.push(.Refused { request_id, reason })
+        }
+        .DiscardDeleted { request_id, path } => match a.discard_deleted(path) {
+            .Ok(document_version) => replies.push(.Applied { request_id, document_version })
+            .Err(reason) => replies.push(.Refused { request_id, reason })
+        }
+        .Definitions { request_id, symbol, places, truncated, exact, note, .. } => a.definitions_arrived(request_id, symbol, places, truncated, exact, note.clone())
+        .Diagnostics { command, items, .. } => a.diagnostics_arrived(command, items)
+        .ChangeDetails { line, before, after, truncated, .. } => a.details_arrived(line, before, after, truncated)
+        .SetAutosave { autosave, .. } => a.set_autosave(autosave)
+        .Find { command } => a.find_command(command.clone())
+        // Clamped before anything is done with it: a sender that stopped draining must not decide
+        // how long this loop runs without publishing.
+        .Input { events, .. } => {
+            let count = std.num.min(events.len(), MAX_INPUT_EVENTS)
+            for i in 0..count { a.apply_input(events[i].clone(), now_ns) }
+        }
+        .SetView { view, .. } => a.set_view(view.first_line.to_u64(), std.num.min(view.line_count.to_u64(), MAX_VIEW_ROWS))
+        // The answer is the `SaveRequest` the next flush sends, then the daemon's `Saved` or
+        // `SaveRefused` for it.
+        .Save { .. } => a.request_save()
+        .SaveRefused { request_id, reason } => a.save_refused(request_id, reason)
+        .ApplyPreviewEdit { request_id, expected_document_version, edits } => match a.apply_preview_edit(edits, expected_document_version) {
+            .Ok(document_version) => replies.push(.Applied { request_id, document_version })
+            .Err(reason) => replies.push(.Refused { request_id, reason })
+        }
+        // A second open would replace the buffer behind the daemon's back.
+        .Open { request_id, .. } => replies.push(.Refused { request_id, reason: "a buffer is already open" })
+        .Welcome { .. } => return .Err("unexpected Welcome after the control handshake")
+    }
+    .Ok(replies)
+}
+
+/// The requests the last events left for the daemon, in the order they must travel: the save goes
+/// before anything that reports state, so the daemon's write and the `dirty` the GUI paints cannot
+/// arrive in the wrong order.
+pub fn App.take_requests(mut a: App) -> Vec<EditorMessage> {
+    let out: Vec<EditorMessage> = []
+    if a.take_save_request() is .Some(save) { out.push(.SaveRequest { request_id: save.request_id, text: save.text.clone(), document_version: save.document_version }) }
+    if a.take_definition_request() is .Some(lookup) {
+        out.push(.FindDefinition { request_id: lookup.request_id, symbol: lookup.symbol.clone(), position: .Some(lookup.position), document_version: lookup.document_version, text: lookup.text.clone() })
+    }
+    if a.take_diagnostics_request() is .Some(request_id) { out.push(.RunDiagnostics { request_id }) }
+    if a.take_details_request() is .Some(details) { out.push(.ChangeDetails { request_id: details.0, line: details.1 }) }
+    if a.take_open_request() is .Some(open) {
+        out.push(.OpenPath { request_id: open.request_id, path: open.path.clone(), line: open.line, column: open.column, external: open.external, from: open.from.clone() })
+    }
+    out
+}
+
+/// The buffer's state when it changed since the last one published.
+pub fn Publisher.state(mut p: Publisher, mut a: App) -> Option<EditorMessage> {
+    a.refresh_find()
+    let state = a.wire_state()
+    if p.last_state is .Some(last) && last == state { return .None }
+    p.last_state = .Some(state.clone())
+    .Some(EditorMessage.State { request_id: .None, state: move state })
+}
+
+/// The window when it changed since the last one published. Building it is per input and not per
+/// tick, so the cost is the one the person just asked for.
+pub fn Publisher.frame(mut p: Publisher, mut a: App) -> Option<EditorMessage> {
+    // The decoration cache is an input to the window, and only the painting host fills it otherwise.
+    a.prepare_view()
+    let built = frame_build(a, p.buffer_id)
+    if p.last_frame is .Some(last) && last == built { return .None }
+    p.last_frame = .Some(built.clone())
+    .Some(EditorMessage.ViewFrame { frame: move built })
+}

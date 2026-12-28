@@ -1,0 +1,218 @@
+namespace editor
+
+// A click lands the caret. A second click on the same cell selects the identifier, a third the line,
+// and a drag after either grows by that unit. Shift extends, Command or Ctrl asks where the
+// identifier is declared, Alt adds carets, and the wheel moves the viewport.
+
+pub fn App.handle_mouse(mut a: App, event: Pointer) {
+    if event.kind is .Down(_) { a.cancel_definition_lookup() }
+    let alt = (event.mods & KEY_ALT) != 0
+    match event.kind {
+        .Down(.Left) => {
+            if alt {
+                a.end_click_run()
+                a.drag_origin = .Some((event.column, event.row))
+                a.add_caret_at(event.column, event.row)
+            } else if a.ruler_visible() && event.column.to_u64() >= a.ruler_column() {
+                a.end_click_run()
+                let line = a.ruler_line(event.row.to_u64())
+                a.goto_line(line)
+                a.damage_all = true
+            } else if event.column.to_u64() == a.number_width() + 1 {
+                a.end_click_run()
+                a.click_fold(event.row)
+            } else {
+                a.text_click(event.column, event.row, event.mods)
+            }
+        }
+        // Alt-drag is a column, not a run: every line between the two rows gets its own caret.
+        .Drag(.Left) => {
+            if alt {
+                a.rectangular(event.column, event.row)
+            } else if !a.define_click {
+                if a.pointer_unit == .Char { a.click(event.column, event.row, true) } else { a.extend_unit(event.column, event.row) }
+            }
+        }
+        .Up(.Left) => {
+            a.drag_origin = .None
+            a.define_click = false
+            a.pointer_unit = .Char
+        }
+        .ScrollUp => a.scroll(false, 1)
+        .ScrollDown => a.scroll(true, 1)
+        _ => {}
+    }
+}
+
+/// A left click in the text, once the gutter's own targets have declined it.
+pub fn App.text_click(mut a: App, column: u16, row: u16, mods: u8) {
+    a.drag_origin = .Some((column, row))
+    a.define_click = false
+    if opens_definition(mods) {
+        a.click_run = .None
+        // The status row is chrome: a lookup from it would name whatever the caret was already on.
+        if row.to_u64() >= a.content_height() { return }
+        a.define_click = true
+        a.select_unit(column, row, .Word)
+        a.find_definition()
+        return
+    }
+    if mods != 0 {
+        a.click_run = .None
+        a.pointer_unit = .Char
+        a.click(column, row, (mods & KEY_SHIFT) != 0)
+        return
+    }
+    let count = a.note_click(column, row)
+    if count == 2 {
+        a.select_unit(column, row, .Word)
+    } else if count == 3 {
+        a.select_unit(column, row, .Line)
+    } else {
+        a.pointer_unit = .Char
+        a.click(column, row, false)
+    }
+}
+
+/// Forget a multi-click. The next press is a caret again.
+pub fn App.end_click_run(mut a: App) {
+    a.click_run = .None
+    a.pointer_unit = .Char
+    a.define_click = false
+}
+
+pub fn App.note_click(mut a: App, column: u16, row: u16) -> u8 {
+    let count = next_click_count(a.click_run, column, row, a.now_ns)
+    a.click_run = .Some(ClickRun { column, row, at_ns: a.now_ns, count })
+    count
+}
+
+/// Select the identifier or the line under the cell. An empty span stays a caret: a word drag needs
+/// an edge to grow from.
+pub fn App.select_unit(mut a: App, column: u16, row: u16, unit: PointerUnit) {
+    if row.to_u64() >= a.content_height() { return }
+    let offset = a.offset_at(column, row)
+    let (start, end) = a.unit_span(unit, offset)
+    if start == end {
+        a.pointer_unit = .Char
+        a.multi_click_start = offset
+        a.multi_click_end = offset
+        a.move_caret_to(offset, false)
+        return
+    }
+    a.pointer_unit = unit
+    a.multi_click_start = start
+    a.multi_click_end = end
+    a.set_span(start, end)
+}
+
+/// Grow the multi-click's selection out to the unit under the pointer.
+pub fn App.extend_unit(mut a: App, column: u16, row: u16) {
+    if row.to_u64() >= a.content_height() { return }
+    let at = a.offset_at(column, row)
+    let origin_start = a.multi_click_start
+    let origin_end = a.multi_click_end
+    let (hit_start, hit_end) = a.unit_span(a.pointer_unit, at)
+    if hit_start == hit_end {
+        hit_start = at
+        hit_end = at
+    }
+    let (anchor, head) = if at >= origin_end {
+        (origin_start, std.num.max(hit_end, origin_end))
+    } else if at < origin_start {
+        (origin_end, std.num.min(hit_start, origin_start))
+    } else {
+        (origin_start, origin_end)
+    }
+    a.set_span(anchor, head)
+}
+
+pub fn App.unit_span(a: App, unit: PointerUnit, offset: u64) -> (u64, u64) {
+    match unit {
+        .Word => word_span(a.document.text(), offset)
+        .Line => line_span(a.document.text(), Selection.caret(offset))
+        .Char => (offset, offset)
+    }
+}
+
+pub fn App.set_span(mut a: App, anchor: u64, head: u64) {
+    let before = a.document.selection()
+    a.document.set_selection(Selection.new(anchor, head))
+    let after = a.document.selection()
+    if before != after {
+        a.damage_selection(before)
+        a.damage_selection(after)
+    }
+    a.ensure_visible()
+}
+
+/// Toggle the fold whose marker sits on `row`.
+pub fn App.click_fold(mut a: App, row: u16) {
+    let .Some((line, sub)) = a.row_line_sub(row.to_u64()) else { return }
+    if sub == 0 { a.toggle_fold_at(line) }
+}
+
+/// Alt-click: another caret where the pointer is.
+pub fn App.add_caret_at(mut a: App, col: u16, row: u16) {
+    if row.to_u64() >= a.content_height() { return }
+    let grown = a.document.selection().with_added(Cursor.caret(a.offset_at(col, row)))
+    a.document.set_selection(grown)
+    a.damage_all = true
+    a.report_carets()
+}
+
+/// Alt-drag: one caret per line, between the two display columns. Rebuilt from the drag's origin on
+/// every motion rather than accumulated, so dragging back up removes the carets it added.
+pub fn App.rectangular(mut a: App, col: u16, row: u16) {
+    let .Some((from_col, from_row)) = a.drag_origin else { return }
+    if row.to_u64() >= a.content_height() { return }
+    let top = std.num.min(from_row, row)
+    let bottom = std.num.max(from_row, row)
+    let left = std.num.min(from_col, col).to_u64()
+    let right = std.num.max(from_col, col).to_u64()
+    let gutter = a.gutter_width()
+    let start_column = (if left > gutter { left - gutter } else { 0 }) + a.left
+    let end_column = (if right > gutter { right - gutter } else { 0 }) + a.left
+    let cursors: Vec<Cursor> = []
+    let text = a.document.text()
+    for screen_row in top.to_u64()..bottom.to_u64() + 1 {
+        let .Some((line, _)) = a.row_line_sub(screen_row) else { continue }
+        // A line too short for the column contributes a caret at its end, which is what makes a
+        // column of them usable for appending.
+        let from = app_offset_for_display(text, line, start_column)
+        let to = app_offset_for_display(text, line, end_column)
+        cursors.push(Cursor.new(from, to))
+    }
+    if cursors.is_empty() { return }
+    let primary = cursors.len() - 1
+    a.document.set_selection(Selection.many(move cursors, primary))
+    a.damage_all = true
+    a.report_carets()
+}
+
+/// Say how many carets there are, and that the cap bit when it did.
+pub fn App.report_carets(mut a: App) {
+    let count = a.document.selection().count()
+    if count <= 1 { return }
+    a.status = .Some(if count == MAX_CURSORS { "$count carets \u{2014} the most this buffer will hold" } else { "$count carets" })
+}
+
+/// Point the caret at the cell `(col, row)` names, or extend to it. The status/prompt row is chrome:
+/// a click at or past it moves nothing.
+pub fn App.click(mut a: App, col: u16, row: u16, extend: bool) {
+    if row.to_u64() >= a.content_height() { return }
+    let offset = a.offset_at(col, row)
+    a.move_caret_to(offset, extend)
+}
+
+/// The click twin of a movement command: the old and new caret rows are the only damage.
+pub fn App.move_caret_to(mut a: App, offset: u64, extend: bool) {
+    let before = a.document.selection()
+    a.document.set_selection(before.with_head(offset, extend))
+    let after = a.document.selection()
+    if before != after {
+        a.damage_selection(before)
+        a.damage_selection(after)
+    }
+    a.ensure_visible()
+}

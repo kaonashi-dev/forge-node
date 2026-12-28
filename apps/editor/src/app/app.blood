@@ -1,0 +1,920 @@
+namespace editor
+
+// The editor's decision half: events in, damage and outgoing requests out. No terminal and no I/O
+// except the standalone save, which goes through `disk`. Keys resolve to `Command`s; this owns the
+// viewport and which rows a frame must repaint, never the text, which lives in one `Document`.
+
+/// The one-line surface at the bottom, when it is not the status line.
+@derive(Eq, Show)
+pub enum Prompt {
+    Find { input: str }
+    /// `editing_replacement` is the field the caret is in; Tab moves between them.
+    Replace { find: str, with: str, editing_replacement: bool }
+    GotoLine { input: str }
+    /// A close with unsaved changes: save, discard or cancel.
+    ConfirmClose
+    /// What the changed block at the caret replaced; `offset` is the first shown row of the two lists.
+    ChangeDetails { line: u32, before: Vec<str>, after: Vec<str>, truncated: bool, offset: u64 }
+    /// Candidate declarations to choose between. Only an `exact` answer with one place is followed
+    /// without asking: a wrong answer taken silently is the worst of the three outcomes.
+    Definitions { symbol: str, places: Vec<WirePlace>, selected: u64, truncated: bool }
+}
+
+pub fn definition_header(symbol: str, selected: u64, count: u64, truncated: bool) -> str {
+    let cut = if truncated { " (partial search)" } else { "" }
+    "Enter opens \u{b7} Esc cancels \u{b7} \u{2191}/\u{2193}  ${selected + 1}/$count$cut  $symbol"
+}
+
+/// A definition lookup the host has to send. `text` is the buffer, only while it differs from the
+/// saved file.
+@derive(Eq, Show)
+pub struct Lookup {
+    pub request_id: u64
+    pub symbol: str
+    pub position: WirePosition
+    pub document_version: u64
+    pub text: Option<str> = .None
+}
+
+/// A place the host has to ask the daemon to open.
+@derive(Eq, Show)
+pub struct OpenRequest {
+    pub request_id: u64
+    pub path: str
+    pub line: u32
+    pub column: u32
+    pub external: Option<u64> = .None
+    pub from: Option<WireLocation> = .None
+}
+
+/// A save the host has to send; the snapshot stays with the app until the daemon answers.
+@derive(Eq, Show)
+pub struct SaveRequest {
+    pub request_id: u64
+    pub text: str
+    pub document_version: u64
+}
+
+/// Places "go back" remembers; the oldest is dropped past this.
+pub const MAX_JUMPS: u64 = 64
+
+/// Longest name a lookup sends, the same bound `fs-service` applies.
+pub const MAX_SYMBOL_BYTES: u64 = 128
+
+/// Largest copy that travels as an OSC 52: the terminal drops anything over it.
+pub const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024
+
+/// How long the buffer has to stand still before an autosave fires, in nanoseconds. Shorter and a
+/// burst of typing becomes a burst of writes; longer and "it saves by itself" stops being true.
+pub const AUTOSAVE_PAUSE_NS: u64 = 1_000_000_000
+
+/// A second press on the same cell within this window is the next click of one gesture, in
+/// nanoseconds. The mouse reports are presses, not click counts.
+pub const MULTI_CLICK_NS: u64 = 500_000_000
+
+/// Past this many bytes a buffer is shown without colour: colouring is a linear pass on every
+/// mutation, and past a point a correct colour is not worth a frame.
+pub const MAX_HIGHLIGHT_BYTES: u64 = 512 * 1024
+
+/// Largest slice of the buffer decorations are looked for in. The viewport bounds the rows, not the
+/// bytes: one logical line can be taller than the screen.
+pub const MAX_DECORATION_WINDOW: u64 = 64 * 1024
+
+/// Narrowest grid that still gets an overview ruler.
+pub const MIN_RULER_WIDTH: u16 = 40
+
+/// Longest selection that marks its own other occurrences: a word, not a paragraph.
+pub const MAX_SELECTION_MATCH_BYTES: u64 = 128
+
+/// What a drag after a press grows by.
+@derive(Copy, Eq, Show)
+pub enum PointerUnit { Char, Word, Line }
+
+/// One press in a multi-click, in screen cells. `at_ns` is the host's monotonic clock.
+@derive(Copy, Eq, Show)
+pub struct ClickRun {
+    pub column: u16
+    pub row: u16
+    pub at_ns: u64
+    pub count: u8
+}
+
+/// The next click of `previous`, or 1 when the cell or the window changed. A fourth press starts
+/// over: click, identifier, line, click.
+pub fn next_click_count(previous: Option<ClickRun>, column: u16, row: u16, now_ns: u64) -> u8 {
+    let .Some(prev) = previous else { return 1 }
+    let elapsed = if now_ns > prev.at_ns { now_ns - prev.at_ns } else { 0 }
+    if prev.column == column && prev.row == row && elapsed <= MULTI_CLICK_NS {
+        if prev.count >= 3 { 1 } else { prev.count + 1 }
+    } else {
+        1
+    }
+}
+
+/// Command-click or Ctrl-click, the two ways a pointer asks for a declaration. The cell surface's
+/// mouse report has no Command bit, so that pane sends Command as Control.
+pub fn opens_definition(mods: u8) -> bool {
+    ((mods & KEY_CONTROL) != 0 || (mods & KEY_SUPER) != 0) && (mods & KEY_ALT) == 0 && (mods & KEY_SHIFT) == 0
+}
+
+/// What the find panel shows, counted when the query or the document changes and never per frame.
+pub struct FindPanel {
+    /// Matches, counted up to one past `MAX_FIND_COUNT`.
+    pub total: u64 = 0
+    /// 1-based match a find gesture put the caret on; reported only while the selection is `found`.
+    pub index: u64 = 0
+    pub found: Range = Range.empty(0)
+    /// The document version and query `total` was counted against.
+    pub counted: Option<(u64, Query)> = .None
+}
+
+/// A completion list and which candidate is highlighted. Opened by a gesture and never on its own: a
+/// list that appeared while a person typed would take the Enter they meant for a newline.
+@derive(Eq, Show)
+pub struct Completion {
+    pub candidates: Completions
+    pub selected: u64 = 0
+}
+
+/// What one row of the overview ruler shows, weakest first: the caret wins a shared cell.
+@derive(Copy, Eq, Show)
+pub enum RulerMark { Change, Match, Caret }
+
+pub fn RulerMark.rank(m: RulerMark) -> u8 {
+    match m {
+        .Change => 0
+        .Match => 1
+        .Caret => 2
+    }
+}
+
+/// Every input the visible decorations were computed against, so a mismatch is the whole recompute
+/// trigger. `query` is `None` when Escape cleared the marks; the pattern itself stays.
+pub struct DecorKey {
+    pub version: u64
+    pub selection: Range
+    pub caret: u64
+    pub top: u64
+    pub top_sub: u64
+    pub height: u64
+    pub width: u16
+    pub query: Option<Query>
+}
+
+pub fn DecorKey.same(a: DecorKey, b: DecorKey) -> bool {
+    let queries = match a.query {
+        .Some(qa) => b.query is .Some(qb) && qa.same_as(qb)
+        .None => b.query.is_none()
+    }
+    queries && a.version == b.version && a.selection == b.selection && a.caret == b.caret && a.top == b.top && a.top_sub == b.top_sub && a.height == b.height && a.width == b.width
+}
+
+pub struct RulerMatches {
+    pub version: u64
+    pub query: Query
+    pub height: u64
+    pub rows: Vec<bool>
+}
+
+/// What the last frame was painted against. `rows_per_line` is the screen rows each visible line
+/// occupied from `top`, empty without wrap: an edit that changes how many rows a line takes reflows
+/// every row under it.
+pub struct Painted {
+    pub top: u64
+    pub top_sub: u64
+    pub left: u64
+    pub height: u64
+    pub width: u16
+    pub rows_per_line: Vec<u64>
+}
+
+/// Rows a frame has to repaint, and whether the grid changed shape (only a resize needs the clear).
+@derive(Eq, Show)
+pub struct Frame {
+    pub rows: Vec<u64>
+    pub clear: bool
+}
+
+pub struct App {
+    pub document: Document
+    pub path: str
+    /// The disk revision a standalone save is conditioned on.
+    pub revision: Option<str> = .None
+    /// The daemon owns this buffer: the local disk adapter is off and a save travels as a request.
+    pub integrated: bool = false
+    /// Published as a window of lines rather than painted: no status row and no wrap.
+    pub headless: bool = false
+    pub grammar: Grammar = .None
+    pub close_brackets: bool = true
+    pub special_chars: bool = false
+    /// Gutter marks by 1-based line, ascending and unique, as the daemon last computed them.
+    pub marks: Vec<WireMark> = []
+    /// What a checker last said, by 1-based line, ascending and unique. Empty is a result, which is
+    /// why `checked` is separate.
+    pub diagnostics: Vec<WireDiagnostic> = []
+    pub checked: bool = false
+    /// Header lines of the folded blocks, 0-based and ascending.
+    pub folded: Vec<u64> = []
+    /// Foldable regions, recomputed when the text changes and never per row; sorted by header.
+    pub regions: Vec<FoldRegion> = []
+    /// The lines `folded` hides, merged and ascending, so `is_hidden` is a binary search.
+    pub hidden: Vec<(u64, u64)> = []
+    pub drag_origin: Option<(u16, u16)> = .None
+    pub click_run: Option<ClickRun> = .None
+    pub pointer_unit: PointerUnit = .Char
+    pub multi_click_start: u64 = 0
+    pub multi_click_end: u64 = 0
+    /// Command-click already asked for a declaration; a drag must not turn that into a selection.
+    pub define_click: bool = false
+    /// An OSC 52 the host has not written yet.
+    pub clipboard_escape: Option<str> = .None
+    pub autosave: bool = false
+    pub autosave_suspended: bool = false
+    pub close_after_save: bool = false
+    /// When the pause is up, on the host's monotonic clock in nanoseconds.
+    pub autosave_at: Option<u64> = .None
+    /// Spans per line, rescanned when the document changes and never per row.
+    pub syntax: Syntax = Syntax.new()
+    /// The save asked of the daemon and not yet answered, with the snapshot it captured.
+    pub in_flight_save: Option<(u64, Snapshot)> = .None
+    pub outbox: Option<SaveRequest> = .None
+    pub lookup: Option<Lookup> = .None
+    /// The lookup in flight: request id, document version and caret it was asked at.
+    pub pending_lookup: Option<(u64, u64, u64)> = .None
+    pub open_request: Option<OpenRequest> = .None
+    /// Where definition jumps started, newest last.
+    pub jumps: Vec<WireLocation> = []
+    pub details_request: Option<(u64, u32)> = .None
+    pub diagnostics_request: Option<u64> = .None
+    /// The daemon mints ids from 1 for its own requests; the editor's start past them so a log line
+    /// names one side unambiguously.
+    pub next_request_id: u64 = 1_000
+    pub register: str = ""
+    pub query: Query = Query.literal("")
+    /// Whether the live query paints marks. Escape clears this and keeps the pattern.
+    pub highlight: bool = false
+    pub query_error: Option<str> = .None
+    /// Where find-as-you-type searches from, fixed when the prompt opens.
+    pub find_origin: u64 = 0
+    /// The GUI's find panel, while it is open. Integrated only.
+    pub find_panel: Option<FindPanel> = .None
+    pub find_opens: u32 = 0
+    pub decorations: Vec<(u64, LineMark)> = []
+    pub decor_key: Option<DecorKey> = .None
+    /// The overview ruler's column, one entry per screen row.
+    pub ruler: Vec<Option<RulerMark>> = []
+    pub ruler_matches: Option<RulerMatches> = .None
+    pub completion: Option<Completion> = .None
+    pub prompt: Option<Prompt> = .None
+    pub help: bool = false
+    pub status: Option<str> = .None
+    pub top: u64 = 0
+    /// Wrap segment of `top` the first row shows; non-zero only for a line taller than the viewport.
+    pub top_sub: u64 = 0
+    pub left: u64 = 0
+    /// Wrap long lines onto continuation rows instead of scrolling sideways. When on, `left` stays 0.
+    pub wrap: bool = false
+    pub width: u16 = 80
+    pub height: u16 = 24
+    pub quit: bool = false
+    /// Damaged lines, ascending and unique.
+    pub damaged: Vec<u64> = []
+    pub damage_all: bool = true
+    pub painted: Option<Painted> = .None
+    /// The host's monotonic clock, in nanoseconds, as the last entry point was given it.
+    pub now_ns: u64 = 0
+}
+
+/// A standalone app over `document`; `revision` is the disk revision it was read at.
+pub fn App.new(move document: Document, path: str, revision: Option<str>) -> App {
+    let a = App { document: move document, path: path.clone(), revision: revision.clone() }
+    a.grammar = Grammar.for_path(path)
+    a.adopt_input_style()
+    a.rescan()
+    a
+}
+
+/// Tell the document how this file indents and what its blocks are made of. Read here rather than
+/// in the core: the core owns no path, and the answer changes only when the text is replaced.
+pub fn App.adopt_input_style(mut a: App) {
+    let indent = indent_detect(a.document.text())
+    a.document.set_input_style(InputStyle { indent, close_brackets: a.close_brackets, grammar: a.grammar })
+}
+
+/// This buffer belongs to the daemon: a save becomes a request, and long lines wrap because the pane
+/// is a fixed width the person cannot widen.
+pub fn App.set_integrated(mut a: App) {
+    a.integrated = true
+    a.wrap = true
+}
+
+/// This buffer is published as a window of lines. Wrapping is off because the DOM surface scrolls
+/// sideways natively.
+pub fn App.set_headless(mut a: App) {
+    a.integrated = true
+    a.headless = true
+    a.wrap = false
+    a.left = 0
+}
+
+pub fn App.should_quit(a: App) -> bool { a.quit }
+
+pub fn App.help_visible(a: App) -> bool { a.help }
+
+/// 0-based, like a `ViewFrame`'s `first_line`.
+pub fn App.top(a: App) -> u64 { a.top }
+
+pub fn App.content_height(a: App) -> u64 {
+    if a.headless || (a.integrated && !a.needs_status_row()) {
+        a.height.to_u64()
+    } else if a.height > 0 {
+        a.height.to_u64() - 1
+    } else {
+        0
+    }
+}
+
+/// Whether the last row belongs to the status/prompt bar. Standalone always keeps it; integrated
+/// claims it only for a prompt or a transient message, the two things the GUI pane cannot show.
+pub fn App.needs_status_row(a: App) -> bool {
+    !a.headless && (!a.integrated || a.prompt.is_some() || a.status.is_some())
+}
+
+pub fn App.number_width(a: App) -> u64 {
+    let n = std.num.max(a.document.text().line_count(), 1)
+    let digits: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    digits
+}
+
+/// The line numbers, the mark column, the fold column and the space after them. Every column is
+/// always there: a gutter that widened the first time git answered would shift every line sideways.
+pub fn App.gutter_width(a: App) -> u64 { a.number_width() + 3 }
+
+pub fn App.content_width(a: App) -> u64 {
+    let ruler: u64 = if a.ruler_visible() { 1 } else { 0 }
+    let taken = a.gutter_width() + ruler
+    let width = a.width.to_u64()
+    if width > taken { width - taken } else { 0 }
+}
+
+/// Whether the rightmost column is the overview ruler.
+pub fn App.ruler_visible(a: App) -> bool { a.width >= MIN_RULER_WIDTH && a.document.text().line_count() > 1 }
+
+pub fn App.ruler_column(a: App) -> u64 { if a.width > 0 { a.width.to_u64() - 1 } else { 0 } }
+
+pub fn App.ruler_at(a: App, row: u64) -> Option<RulerMark> {
+    if row < a.ruler.len() { a.ruler[row] } else { .None }
+}
+
+/// The 1-based line a click on the ruler's `row` means.
+pub fn App.ruler_line(a: App, row: u64) -> u64 {
+    let total = std.num.max(a.document.text().line_count(), 1)
+    let height = std.num.max(a.content_height(), 1)
+    std.num.min(row * total / height, total - 1) + 1
+}
+
+/// The OSC 52 a copy left for the host to write. Take-and-clear.
+pub fn App.take_clipboard_escape(mut a: App) -> Option<str> { std.mem.replace(mut a.clipboard_escape, .None) }
+
+pub fn App.set_autosave(mut a: App, autosave: bool) {
+    a.autosave = autosave
+    if !autosave { a.autosave_at = .None } else { a.arm_autosave() }
+}
+
+/// When the host should wake to autosave, on its monotonic clock in nanoseconds.
+pub fn App.autosave_deadline(a: App) -> Option<u64> { a.autosave_at }
+
+/// Fire a due autosave; a no-op before the pause has elapsed. Re-checked here rather than trusted
+/// from the host's timer: a keystroke between the wake-up and this call pushes the pause out again.
+pub fn App.autosave_if_due(mut a: App, now_ns: u64) {
+    a.now_ns = now_ns
+    let .Some(at) = a.autosave_at else { return }
+    if now_ns < at { return }
+    a.autosave_at = .None
+    if !a.autosave_suspended && a.document.is_dirty() && !a.document.is_read_only() { a.save() }
+}
+
+/// Restart the pause, because the document just changed.
+pub fn App.arm_autosave(mut a: App) {
+    if a.autosave && !a.autosave_suspended && a.document.is_dirty() && !a.document.is_read_only() {
+        a.autosave_at = .Some(a.now_ns + AUTOSAVE_PAUSE_NS)
+    }
+}
+
+/// Replace every gutter mark: whole, never a delta. A later mark for the same line wins.
+pub fn App.set_marks(mut a: App, marks: [WireMark]) {
+    let sorted: Vec<WireMark> = []
+    for m in marks { app_put_mark(mut sorted, m) }
+    a.marks = move sorted
+    a.damage_all = true
+}
+
+priv fn app_put_mark(mut sorted: Vec<WireMark>, m: WireMark) {
+    let i = app_mark_index(sorted, m.line.to_u64())
+    if i < sorted.len() && sorted[i].line == m.line { sorted[i] = m } else { sorted.insert(i, m) catch { _ => {} } }
+}
+
+/// The first index whose line is at or after `line`.
+priv fn app_mark_index(marks: [WireMark], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if marks[mid].line.to_u64() < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn app_diagnostic_index(items: [WireDiagnostic], line: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if items[mid].line.to_u64() < line { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The mark on a 1-based line, if it has one.
+pub fn App.mark_at(a: App, line: u64) -> Option<WireMarkKind> {
+    let i = app_mark_index(a.marks, line)
+    if i < a.marks.len() && a.marks[i].line.to_u64() == line { .Some(a.marks[i].kind) } else { .None }
+}
+
+/// What the checker said about a 1-based line, if anything.
+pub fn App.diagnostic_at(a: App, line: u64) -> Option<WireDiagnostic> {
+    let i = app_diagnostic_index(a.diagnostics, line)
+    if i < a.diagnostics.len() && a.diagnostics[i].line.to_u64() == line { .Some(a.diagnostics[i].clone()) } else { .None }
+}
+
+pub fn App.diagnostic_severity_at(a: App, line: u64) -> Option<WireSeverity> {
+    let i = app_diagnostic_index(a.diagnostics, line)
+    if i < a.diagnostics.len() && a.diagnostics[i].line.to_u64() == line { .Some(a.diagnostics[i].severity) } else { .None }
+}
+
+/// The checker's message for the caret's line, when nothing more urgent is being said.
+pub fn App.caret_diagnostic(a: App) -> Option<WireDiagnostic> {
+    if a.status.is_some() { return .None }
+    a.diagnostic_at(a.caret_position().0)
+}
+
+/// Ask the daemon to run the configured checker.
+pub fn App.run_diagnostics(mut a: App) {
+    if !a.integrated {
+        a.status = .Some("diagnostics need the daemon")
+        return
+    }
+    let request_id = a.next_id()
+    a.diagnostics_request = .Some(request_id)
+    a.status = .Some("checking\u{2026}")
+}
+
+pub fn App.next_id(mut a: App) -> u64 {
+    let id = a.next_request_id
+    a.next_request_id += 1
+    id
+}
+
+pub fn App.take_diagnostics_request(mut a: App) -> Option<u64> { std.mem.replace(mut a.diagnostics_request, .None) }
+
+/// The daemon answered a diagnostics run. Replacing the whole set is the clear: a second run that
+/// finds nothing empties the gutter.
+pub fn App.diagnostics_arrived(mut a: App, command: bool, items: [WireDiagnostic]) {
+    a.damage_all = true
+    if !command {
+        a.diagnostics = []
+        a.checked = false
+        a.status = .Some("no checker configured \u{2014} set [editor] diagnostics_command")
+        return
+    }
+    let count = items.len()
+    let sorted: Vec<WireDiagnostic> = []
+    for item in items {
+        let i = app_diagnostic_index(sorted, item.line.to_u64())
+        if i < sorted.len() && sorted[i].line == item.line { sorted[i] = item.clone() } else { sorted.insert(i, item.clone()) catch { _ => {} } }
+    }
+    a.diagnostics = move sorted
+    a.checked = true
+    a.status = .Some(if count == 0 { "no problems found" } else if count == 1 { "1 problem" } else { "$count problems" })
+}
+
+/// Move to the next changed block in `step`'s direction. Blocks, not lines: a run of marked lines is
+/// one change to a reader.
+pub fn App.goto_change(mut a: App, forward: bool) {
+    let here = a.caret_position().0
+    let starts: Vec<u64> = []
+    let previous: u64 = 0
+    let have_previous = false
+    for m in a.marks {
+        let line = m.line.to_u64()
+        if !(have_previous && previous + 1 == line) { starts.push(line) }
+        previous = line
+        have_previous = true
+    }
+    if starts.is_empty() {
+        a.status = .Some("no changes in this file")
+        return
+    }
+    let target = if forward { starts[0] } else { starts[starts.len() - 1] }
+    if forward {
+        for line in starts {
+            if line > here {
+                target = line
+                break
+            }
+        }
+    } else {
+        let i = starts.len()
+        while i > 0 {
+            i -= 1
+            if starts[i] < here {
+                target = starts[i]
+                break
+            }
+        }
+    }
+    a.goto_line(target)
+}
+
+/// Offer completions for the word at the caret.
+pub fn App.open_completion(mut a: App) {
+    match complete_at(a.document.text(), a.document.caret()) {
+        .Some(candidates) => {
+            a.completion = .Some(Completion { candidates })
+            a.damage_all = true
+        }
+        .None => a.status = .Some("no completions")
+    }
+}
+
+/// Put the highlighted candidate in, replacing the prefix: one transaction, so undo takes the
+/// completion and leaves what was typed.
+pub fn App.accept_completion(mut a: App) {
+    let .Some(open) = std.mem.replace(mut a.completion, .None) else { return }
+    a.damage_all = true
+    let .Some(word) = open.candidates.words.get_cloned(open.selected) else { return }
+    a.document.set_selection(Selection.new(open.candidates.from, open.candidates.to))
+    a.run(.InsertText(word))
+}
+
+/// Move the highlight, wrapping at both ends.
+pub fn App.step_completion(mut a: App, down: bool) {
+    let .Some(open) = a.completion else { return }
+    let count = open.candidates.words.len()
+    if count == 0 { return }
+    let next = if down { (open.selected + 1) % count } else { (open.selected + count - 1) % count }
+    if a.completion is .Some(c) {
+        let updated = Completion { candidates: c.candidates.clone(), selected: next }
+        a.completion = .Some(updated)
+    }
+    a.damage_all = true
+}
+
+/// Caret as a 1-based line and its display column.
+pub fn App.caret_position(a: App) -> (u64, u64) {
+    let position = a.document.caret_line_col()
+    let column = display_column(a.document.text().line(position.line), position.column)
+    (position.line + 1, column)
+}
+
+pub fn App.is_active_line(a: App, line: u64) -> bool { a.document.caret_line_col().line == line }
+
+/// Open on a 1-based line, for `forge-editor +42 file.rs`.
+pub fn App.goto_line(mut a: App, line: u64) { a.run(.GotoLine(line)) }
+
+/// Run one command and damage the rows it can have changed.
+pub fn App.run(mut a: App, move command: Command) {
+    let before = a.document.selection()
+    let outcome = a.document.execute(move command)
+    a.mark(before, outcome)
+    if outcome.clipboard is .Some(text) {
+        // The register is the editor's own scratch space; OSC 52 is how a copy leaves it, even
+        // standalone, because the terminal a person ran this in owns their clipboard.
+        a.clipboard_escape = osc52(text)
+        if a.clipboard_escape.is_none() {
+            a.status = .Some("copied in the editor only: ${(text.len() + 1023) / 1024} KiB is over the terminal's ${MAX_CLIPBOARD_BYTES / 1024} KiB clipboard limit")
+        }
+        a.register = text.clone()
+    }
+    if outcome.replaced is .Some(count) { a.status = .Some("replaced $count") }
+    if outcome.refusal is .Some(refusal) { a.status = .Some(describe_refusal(refusal)) }
+    a.ensure_visible()
+}
+
+/// Damage the rows an outcome can have changed.
+pub fn App.mark(mut a: App, before: Selection, outcome: Outcome) {
+    if outcome.applied is .Some(applied) {
+        a.rescan_edited(applied)
+        a.arm_autosave()
+        if applied.line_delta != 0 {
+            a.damage_all = true
+        } else {
+            for line in applied.first_line..applied.last_line + 1 { a.damage_line(line) }
+        }
+    }
+    let after = a.document.selection()
+    if before != after {
+        a.damage_selection(before)
+        a.damage_selection(after)
+    }
+}
+
+pub fn App.damage_line(mut a: App, line: u64) {
+    let lo: u64 = 0
+    let hi = a.damaged.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.damaged[mid] < line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < a.damaged.len() && a.damaged[lo] == line { return }
+    a.damaged.insert(lo, line) catch { _ => {} }
+}
+
+/// Damage every row any of a selection's carets touches.
+pub fn App.damage_selection(mut a: App, selection: Selection) {
+    for cursor in selection.cursors() { a.damage_span(cursor.range()) }
+}
+
+pub fn App.damage_span(mut a: App, range: Range) {
+    let first = a.document.text().line_of_offset(range.start)
+    let last = a.document.text().line_of_offset(range.end)
+    if last - first >= a.content_height() {
+        a.damage_all = true
+        return
+    }
+    for line in first..last + 1 { a.damage_line(line) }
+}
+
+/// Re-read which blocks can be folded, and drop folds that no longer name one.
+pub fn App.refold(mut a: App) {
+    a.regions = fold_regions(a.document.text())
+    let kept: Vec<u64> = []
+    for header in a.folded {
+        if app_region_index(a.regions, header).is_some() { kept.push(header) }
+    }
+    a.folded = move kept
+    a.sync_hidden()
+}
+
+priv fn app_region_index(regions: [FoldRegion], line: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = regions.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if regions[mid].header < line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < regions.len() && regions[lo].header == line { .Some(lo) } else { .None }
+}
+
+/// The region `line` heads.
+pub fn App.region_at(a: App, line: u64) -> Option<FoldRegion> {
+    match app_region_index(a.regions, line) {
+        .Some(i) => .Some(a.regions[i])
+        .None => .None
+    }
+}
+
+pub fn App.sync_hidden(mut a: App) {
+    let hidden: Vec<(u64, u64)> = []
+    for header in a.folded {
+        let .Some(fold) = a.region_at(header) else { continue }
+        let start = fold.header + 1
+        let end = fold.last
+        let n = hidden.len()
+        if n > 0 && start <= hidden[n - 1].1 + 1 {
+            if end > hidden[n - 1].1 { hidden[n - 1] = (hidden[n - 1].0, end) }
+        } else {
+            hidden.push((start, end))
+        }
+    }
+    a.hidden = move hidden
+}
+
+/// Lines hidden inside folds, in the whole document.
+pub fn App.hidden_line_count(a: App) -> u64 {
+    let total: u64 = 0
+    for span in a.hidden {
+        if span.1 >= span.0 { total += span.1 + 1 - span.0 }
+    }
+    total
+}
+
+/// Lines hidden inside folds strictly above `line`.
+pub fn App.hidden_before(a: App, line: u64) -> u64 {
+    let total: u64 = 0
+    for span in a.hidden {
+        if span.0 >= line { break }
+        let end = std.num.min(span.1, line - 1)
+        if end + 1 > span.0 { total += end + 1 - span.0 }
+    }
+    total
+}
+
+/// Whether `line` is inside a folded block, and so takes no rows.
+pub fn App.is_hidden(a: App, line: u64) -> bool {
+    let lo: u64 = 0
+    let hi = a.hidden.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.hidden[mid].0 <= line { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && a.hidden[lo - 1].1 >= line
+}
+
+/// The fold marker a line's gutter carries: `Some(true)` folded, `Some(false)` foldable and open.
+pub fn App.fold_state(a: App, line: u64) -> Option<bool> {
+    if app_region_index(a.regions, line).is_none() { return .None }
+    .Some(a.folded.contains(line))
+}
+
+/// How many lines the fold on `line` is hiding.
+pub fn App.folded_line_count(a: App, line: u64) -> u64 {
+    match a.region_at(line) {
+        .Some(r) => r.last - r.header
+        .None => 0
+    }
+}
+
+pub fn App.set_folded(mut a: App, header: u64, folded: bool) {
+    let i: u64 = 0
+    while i < a.folded.len() && a.folded[i] < header { i += 1 }
+    let present = i < a.folded.len() && a.folded[i] == header
+    if folded && !present { a.folded.insert(i, header) catch { _ => {} } }
+    if !folded && present { let _gone = a.folded.remove(i) catch { _ => 0 } }
+}
+
+/// Fold or unfold the block `line` heads, as a click on its marker does.
+pub fn App.toggle_fold_at(mut a: App, line: u64) {
+    let .Some(folded) = a.fold_state(line) else { return }
+    a.set_folded(line, !folded)
+    a.sync_hidden()
+    a.clamp_anchor()
+    a.ensure_visible()
+    a.damage_all = true
+}
+
+/// Fold or unfold the block the caret is in.
+pub fn App.toggle_fold(mut a: App) {
+    let line = a.document.caret_line_col().line
+    let .Some(fold) = fold_enclosing(a.regions, line) else {
+        a.status = .Some("nothing to fold here")
+        return
+    }
+    let folding = !a.folded.contains(fold.header)
+    a.set_folded(fold.header, folding)
+    a.sync_hidden()
+    // A caret inside what just folded has nowhere to be; the header is the line the block is now.
+    if folding && fold.hides(line) { a.goto_line(fold.header + 1) }
+    a.clamp_anchor()
+    a.ensure_visible()
+    a.damage_all = true
+}
+
+/// Open every fold.
+pub fn App.unfold_all(mut a: App) {
+    if a.folded.is_empty() { return }
+    a.folded = []
+    a.hidden = []
+    a.ensure_visible()
+    a.damage_all = true
+}
+
+/// Re-read the document's colouring: one linear pass, on a mutation and never on a cursor move.
+/// Past the cap the buffer is shown plain.
+pub fn App.rescan(mut a: App) {
+    a.refold()
+    a.syntax = if a.document.text().len() > MAX_HIGHLIGHT_BYTES { Syntax.new() } else { app_parse(a.document, a.grammar) }
+}
+
+/// Re-colour what one edit can have reached: the scan restarts above the edit and stops as soon as
+/// the grammar is back in the state the previous scan was in.
+pub fn App.rescan_edited(mut a: App, applied: Applied) {
+    a.shift_folds(applied)
+    a.refold()
+    if a.document.text().len() > MAX_HIGHLIGHT_BYTES {
+        a.syntax = Syntax.new()
+        return
+    }
+    let syntax = std.mem.replace(mut a.syntax, Syntax.new())
+    app_reparse(mut syntax, a.document, a.grammar, applied)
+    a.syntax = move syntax
+}
+
+// The scan is handed an owned copy: the ownership checker reads a `Syntax` built from a view of the
+// document as a borrow of it, which a field beside the document cannot hold. The copy is bounded by
+// `MAX_HIGHLIGHT_BYTES` and costs what the edit already paid to rebuild the text.
+priv fn app_parse(doc: Document, grammar: Grammar) -> Syntax { Syntax.parse(doc.as_str().to_owned(), grammar) }
+
+priv fn app_reparse(mut syntax: Syntax, doc: Document, grammar: Grammar, applied: Applied) {
+    let body = doc.as_str().to_owned()
+    let text = doc.text()
+    syntax.edit(body, grammar, applied.first_line, applied.last_line, applied.line_delta) { line => text.line_start(line) }
+}
+
+/// Renumber the folds below an edit that added or removed lines, so a fold stays on its block.
+pub fn App.shift_folds(mut a: App, applied: Applied) {
+    if applied.line_delta == 0 { return }
+    let shifted: Vec<u64> = []
+    for header in a.folded {
+        if header <= applied.last_line {
+            shifted.push(header)
+        } else {
+            let moved = header.to_i64() + applied.line_delta
+            if moved >= 0 { shifted.push(moved.to_u64()) }
+        }
+    }
+    shifted.sort()
+    shifted.dedup()
+    a.folded = move shifted
+}
+
+/// The colouring of one 0-based line.
+pub fn App.syntax_line(a: App, line: u64) -> [Span] { a.syntax.line(line) }
+
+/// `ESC ] 52 ; c ; <base64> BEL`, the clipboard store. Oversize is `None`, matching the cap the
+/// terminal applies on the other side: a copy nobody can accept is better dropped than truncated.
+pub fn osc52(text: str) -> Option<str> {
+    if text.len() > MAX_CLIPBOARD_BYTES { return .None }
+    let out = "\u{1b}]52;c;"
+    out.push(std.enc.base64_str(std.bytes.of_str(text), .Standard))
+    out.push("\u{7}")
+    .Some(out)
+}
+
+pub fn describe_refusal(refusal: Refusal) -> str {
+    match refusal {
+        .ReadOnly => "read-only: editing is off"
+        .TooLarge { size, limit } => "refused: the result would be $size bytes, over the $limit byte limit"
+        .NothingToUndo => "nothing to undo"
+        .NothingToRedo => "nothing to redo"
+        .NoMatch => "no match"
+        .TooManyMatches { limit } => "refused: more than $limit matches, nothing was replaced"
+    }
+}
+
+pub fn on_off(value: bool) -> str { if value { "on" } else { "off" } }
+
+priv fn app_is_name_char(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' || c == '$' }
+
+/// Whether a word may be searched for as a declaration: the shape `fs-service` validates on the far
+/// side, checked here too so a refusal costs no round trip.
+pub fn is_identifier(word: str) -> bool {
+    if word.is_empty() || word.len() > MAX_SYMBOL_BYTES { return false }
+    let first = std.text.decode_char(word, 0)
+    if !(std.text.is_alphabetic(first.c) || first.c == '_' || first.c == '$') { return false }
+    let at = first.len
+    while at < word.len() {
+        let c = std.text.decode_char(word, at)
+        if !app_is_name_char(c.c) { return false }
+        at += c.len
+    }
+    true
+}
+
+/// The identifier around `caret`, `$` included: a word motion stops at `$`, but `$store` is one name
+/// to the languages that allow it.
+pub fn definition_span(text: str, caret: u64) -> (u64, u64) {
+    let caret = std.num.min(caret, text.len())
+    while !text.is_char_boundary(caret) { caret -= 1 }
+    let start = caret
+    while start > 0 {
+        let before = std.text.char_start_before(text, start)
+        if !app_is_name_char(std.text.decode_char(text, before).c) { break }
+        start = before
+    }
+    let end = caret
+    while end < text.len() {
+        let c = std.text.decode_char(text, end)
+        if !app_is_name_char(c.c) { break }
+        end += c.len
+    }
+    (start, end)
+}
+
+/// Keys the help overlay lists, in the order it shows them.
+pub const HELP: [(str, str); 19] = [
+    ("arrows, Home/End, PgUp/PgDn", "move; hold Shift to select"),
+    ("Ctrl/Alt + arrows", "move by word"),
+    ("Ctrl-S", "save"),
+    ("Alt-/ / Ctrl-_", "toggle line comments"),
+    ("Ctrl-Z / Ctrl-Y", "undo / redo"),
+    ("Ctrl-C / Ctrl-X / Ctrl-V", "copy / cut / paste"),
+    ("Ctrl-A / Ctrl-L / Ctrl-K", "select all / select line / delete line"),
+    ("Ctrl-F", "find; Enter searches, Esc closes"),
+    ("Ctrl-N / F3", "find next"),
+    ("Ctrl-B / Shift-F3", "find previous"),
+    ("Ctrl-T / Ctrl-W / Ctrl-E", "toggle match case / whole word / regex"),
+    ("Ctrl-R", "replace; Tab switches field, Enter one, Ctrl-R all"),
+    ("Ctrl-G", "go to line"),
+    ("F12 / Alt-D", "go to the definition of the name at the caret"),
+    ("Alt-O", "go back to where the last definition jump started"),
+    ("Ctrl-P", "toggle closing brackets as you type"),
+    ("Alt-F / Alt-Shift-F", "fold the block at the caret / unfold everything"),
+    ("Ctrl-Q", "close; unsaved changes ask first"),
+    ("F1", "this help"),
+]

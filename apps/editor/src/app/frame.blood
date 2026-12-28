@@ -1,0 +1,168 @@
+namespace editor
+
+// The window the headless host publishes: a window of lines with their scopes and ranges, never a
+// cell grid. Positions travel as UTF-16 code units because the consumer is a browser. Every count is
+// capped while the frame is built, not after it is encoded.
+
+/// The window `a` currently shows, as the GUI paints it. Call `prepare_view` first: the decorations
+/// are an input to the window.
+pub fn frame_build(a: App, buffer_id: u64) -> ViewFrame {
+    let text = a.document.text()
+    let total_lines = text.line_count()
+    let first_line = std.num.min(a.top, if total_lines > 0 { total_lines - 1 } else { 0 })
+    let wanted = std.num.min(a.content_height(), MAX_VIEW_ROWS)
+    let rows: Vec<ViewRow> = Vec.with_capacity(wanted)
+    let folded: Vec<WireFold> = []
+    let decorations: Vec<WireDecoration> = []
+    let spent: u64 = 0
+    let clipped = false
+    let line = first_line
+    while rows.len() < wanted && line < total_lines {
+        // A folded block contributes its header and nothing else; the GUI needs the count to draw
+        // "… 12 lines", not the lines themselves.
+        if a.is_hidden(line) {
+            line += 1
+            continue
+        }
+        let fold = a.fold_state(line)
+        if fold is .Some(true) { folded.push(WireFold { header: app_u32(line), hidden: app_u32(a.folded_line_count(line)) }) }
+        let source = text.line(line)
+        let (end, truncated) = frame_clamp_row(source)
+        let shown: view str = source[..end]
+        let spans = frame_spans_of(shown, a.syntax_line(line))
+        // Charged before the row is kept, not after the frame is encoded: the per-row caps bound one
+        // line, this is what bounds the frame.
+        let cost = shown.len() + spans.len() * SPAN_OVERHEAD_BYTES
+        if !rows.is_empty() && spent + cost > VIEW_ROW_BUDGET {
+            clipped = true
+            break
+        }
+        spent += cost
+        let severity: Option<WireSeverityLevel> = match a.diagnostic_severity_at(line + 1) {
+            .Some(.Error) => .Some(.Error)
+            .Some(.Warning) => .Some(.Warning)
+            .Some(.Info) => .Some(.Info)
+            .None => .None
+        }
+        let fold_count: Option<u32> = match fold {
+            .Some(true) => .Some(app_u32(a.folded_line_count(line)))
+            .Some(false) => .Some(0)
+            .None => .None
+        }
+        // The gutter counts from 1, the way git and every checker do.
+        rows.push(ViewRow { line: app_u32(line), truncated, spans: move spans, mark: a.mark_at(line + 1), diagnostic: severity, fold: fold_count })
+        frame_push_decorations(a, line, shown, mut decorations)
+        line += 1
+    }
+    let caret_offset = a.document.caret()
+    let selection = a.document.selection()
+    let carets: Vec<WireCaret> = []
+    let ranges: Vec<WireRange> = []
+    for cursor in selection.cursors() {
+        if cursor.head != caret_offset { carets.push(frame_place(text, cursor.head)) }
+        if !cursor.is_empty() {
+            let range = cursor.range()
+            ranges.push(WireRange { from: frame_place(text, range.start), to: frame_place(text, range.end) })
+        }
+    }
+    ViewFrame {
+        buffer_id
+        doc_version: a.document.version().number
+        first_line: app_u32(first_line)
+        total_lines: app_u32(total_lines)
+        hidden_lines: app_u32(a.hidden_line_count())
+        hidden_above: app_u32(a.hidden_before(first_line))
+        rows: move rows
+        clipped
+        folded: move folded
+        caret: frame_place(text, caret_offset)
+        selection: move ranges
+        extra_carets: move carets
+        decorations: move decorations
+    }
+}
+
+/// How much of `line` travels, and whether anything was cut. Cut on a char boundary: half a code
+/// point is not text.
+pub fn frame_clamp_row(line: str) -> (u64, bool) {
+    if line.len() <= MAX_ROW_BYTES { return (line.len(), false) }
+    let end = MAX_ROW_BYTES
+    while end > 0 && !line.is_char_boundary(end) { end -= 1 }
+    (end, true)
+}
+
+/// Split `line` where its colouring changes. Past `MAX_ROW_SPANS` the row is sent as one plain run:
+/// text without highlighting still reads, and a row with a thousand spans is a minified file.
+pub fn frame_spans_of(line: str, scopes: [Span]) -> Vec<WireSpan> {
+    if line.is_empty() { return [] }
+    if scopes.is_empty() { return [frame_plain(line)] }
+    let spans: Vec<WireSpan> = []
+    let at: u64 = 0
+    for span in scopes {
+        let start = std.num.min(span.start, line.len())
+        let end = std.num.min(span.end, line.len())
+        if end <= at || start >= line.len() { continue }
+        let from = std.num.max(start, at)
+        // A span from a scan the text has since outgrown can end mid-character.
+        if !line.is_char_boundary(from) || !line.is_char_boundary(end) { return [frame_plain(line)] }
+        if start > at { frame_push_run(mut spans, line, at, start, .Plain) }
+        frame_push_run(mut spans, line, from, end, span.scope)
+        at = end
+        if spans.len() > MAX_ROW_SPANS { return [frame_plain(line)] }
+    }
+    if at < line.len() { frame_push_run(mut spans, line, at, line.len(), .Plain) }
+    spans
+}
+
+priv fn frame_push_run(mut spans: Vec<WireSpan>, line: str, from: u64, to: u64, scope: Scope) {
+    if to <= from { return }
+    let piece: view str = line[from..to]
+    let text = piece.to_owned()
+    let n = spans.len()
+    if n > 0 && spans[n - 1].scope == scope {
+        spans[n - 1].text.push(text)
+        return
+    }
+    spans.push(WireSpan { text: move text, scope })
+}
+
+/// The find hits and bracket pairs on one row, in the window's coordinates. An extra caret is a
+/// caret, not a decoration: the DOM draws it as one.
+priv fn frame_push_decorations(a: App, line: u64, shown: str, mut out: Vec<WireDecoration>) {
+    for entry in a.decorations {
+        if entry.0 != line { continue }
+        if out.len() >= MAX_DECORATIONS { return }
+        let m = entry.1
+        let kind: WireDecorationKind = match m.what {
+            .Match => .Match
+            .Bracket => .Bracket
+            .Caret | .None => continue
+        }
+        let row = app_u32(line)
+        out.push(WireDecoration { kind, range: WireRange { from: WireCaret { line: row, column: frame_utf16_column(shown, m.from) }, to: WireCaret { line: row, column: frame_utf16_column(shown, m.to) } } })
+    }
+}
+
+/// A document offset as the line and 0-based UTF-16 column a browser can index.
+priv fn frame_place(text: Text, offset: u64) -> WireCaret {
+    let position = text.line_col(offset)
+    WireCaret { line: app_u32(position.line), column: frame_utf16_column(text.line(position.line), position.column) }
+}
+
+/// UTF-16 code units in `line` before byte offset `column`.
+pub fn frame_utf16_column(line: str, column: u64) -> u32 {
+    let end = std.num.min(column, line.len())
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < end {
+        let c = std.text.decode_char(line, at)
+        units += if c.c >= 0x10000 { 2 } else { 1 }
+        at += c.len
+    }
+    app_u32(units)
+}
+
+priv fn frame_plain(line: str) -> WireSpan {
+    let whole: view str = line[..]
+    WireSpan { text: whole.to_owned() }
+}

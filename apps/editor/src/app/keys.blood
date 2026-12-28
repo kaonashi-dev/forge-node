@@ -1,0 +1,475 @@
+namespace editor
+
+// The key table and what the editor's own gestures do. A key resolves to a `Command` or to one of
+// the editor's actions, so this is the only place that knows which key means what.
+
+pub enum EditorAction {
+    Save
+    Close
+    OpenFind
+    OpenReplace
+    OpenGotoLine
+    FindNext
+    FindPrevious
+    ToggleHelp
+    ToggleCase
+    ToggleCloseBrackets
+    ToggleSpecialChars
+    ToggleWrap
+    Complete
+    FindDefinition
+    /// Return to where the last definition jump started.
+    GoBack
+    ChangeDetails
+    RunDiagnostics
+    ToggleWholeWord
+    ToggleRegex
+    PasteRegister
+    /// The next or previous changed block in the gutter.
+    NextChange
+    PreviousChange
+    ToggleFold
+    UnfoldAll
+    Cancel
+}
+
+pub enum KeyAction {
+    Run(Command)
+    Editor(EditorAction)
+}
+
+/// Feed one event. `now_ns` is the host's monotonic clock: the multi-click window and the autosave
+/// pause are measured on it.
+pub fn App.handle_event(mut a: App, event: InputEvent, now_ns: u64) {
+    a.now_ns = now_ns
+    match event {
+        .Key(key) => if key.kind != .Release { a.handle_key(key) }
+        .Pointer(p) => a.handle_mouse(p)
+        .Paste(text) => a.paste(text)
+        .Resize { columns, rows } => a.resize(columns, rows)
+        .Focus(_) => {}
+    }
+}
+
+pub fn App.handle_key(mut a: App, key: KeyPress) {
+    a.cancel_definition_lookup()
+    a.status = .None
+    if a.help {
+        a.help = false
+        a.damage_all = true
+        return
+    }
+    if a.prompt.is_some() {
+        a.handle_prompt_key(key)
+        return
+    }
+    if a.completion.is_some() && a.handle_completion_key(key) { return }
+    match a.binding(key) {
+        .Some(.Run(command)) => a.run(command)
+        .Some(.Editor(action)) => a.run_editor_action(action)
+        .None => {}
+    }
+}
+
+priv fn keys_char(code: KeyCode) -> u32 {
+    match code {
+        .Char(c) => c
+        _ => 0
+    }
+}
+
+/// The key table.
+pub fn App.binding(a: App, key: KeyPress) -> Option<KeyAction> {
+    let control = key.has(KEY_CONTROL)
+    let shift = key.has(KEY_SHIFT)
+    let alt = key.has(KEY_ALT)
+    let word = control || alt
+    let page = std.num.max(a.content_height(), 1)
+    let c = keys_char(key.code)
+    let code = key.code
+    // The legacy Ctrl-_ byte (0x1f) decodes as Ctrl-7.
+    if (control && !alt && (c == '/' || c == '?' || c == '_' || c == '7')) || (c == '/' && !control && alt) { return .Some(.Run(.ToggleLineComment)) }
+    if control {
+        if c == 's' { return .Some(.Editor(.Save)) }
+        if c == 'q' { return .Some(.Editor(.Close)) }
+        if c == 'f' { return .Some(.Editor(.OpenFind)) }
+        if c == 'r' { return .Some(.Editor(.OpenReplace)) }
+        if c == 'g' { return .Some(.Editor(.OpenGotoLine)) }
+        if c == 't' { return .Some(.Editor(.ToggleCase)) }
+        if c == 'w' { return .Some(.Editor(.ToggleWholeWord)) }
+        if c == 'e' { return .Some(.Editor(.ToggleRegex)) }
+        if c == 'p' { return .Some(.Editor(.ToggleCloseBrackets)) }
+        if c == ' ' { return .Some(.Editor(.Complete)) }
+    }
+    if (alt && c == 'd') || (code == .F(12) && !control && !alt) { return .Some(.Editor(.FindDefinition)) }
+    if alt {
+        if c == 'o' { return .Some(.Editor(.GoBack)) }
+        if code == .Enter { return .Some(.Editor(.ChangeDetails)) }
+        if c == 'c' { return .Some(.Editor(.RunDiagnostics)) }
+        if c == 'i' { return .Some(.Editor(.ToggleSpecialChars)) }
+        if c == 'w' { return .Some(.Editor(.ToggleWrap)) }
+        // Alt, not Ctrl: Ctrl-N and Ctrl-B are already the find bar's.
+        if c == 'n' { return .Some(.Editor(.NextChange)) }
+        if c == 'p' { return .Some(.Editor(.PreviousChange)) }
+        if c == 'f' && shift { return .Some(.Editor(.UnfoldAll)) }
+        if c == 'f' { return .Some(.Editor(.ToggleFold)) }
+    }
+    if control {
+        if c == 'v' { return .Some(.Editor(.PasteRegister)) }
+        if c == 'c' { return .Some(.Run(.Copy)) }
+        if c == 'x' { return .Some(.Run(.Cut)) }
+        if c == 'a' { return .Some(.Run(.SelectAll)) }
+        if c == 'k' { return .Some(.Run(.DeleteLine)) }
+        if c == 'l' { return .Some(.Run(.SelectLine)) }
+        if c == 'd' { return .Some(.Run(.AddNextOccurrence)) }
+    }
+    if alt {
+        if c == 'l' { return .Some(.Run(.SelectAllOccurrences)) }
+        if code == .Up { return .Some(.Run(.AddCaretVertically { down: false })) }
+        if code == .Down { return .Some(.Run(.AddCaretVertically { down: true })) }
+    }
+    if control {
+        if c == 'z' { return .Some(.Run(.Undo)) }
+        if c == 'y' { return .Some(.Run(.Redo)) }
+        if c == 'n' { return .Some(.Editor(.FindNext)) }
+        if c == 'b' { return .Some(.Editor(.FindPrevious)) }
+    }
+    match code {
+        .F(1) => .Some(.Editor(.ToggleHelp))
+        .F(3) => if shift { .Some(.Editor(.FindPrevious)) } else { .Some(.Editor(.FindNext)) }
+        .Esc => .Some(.Editor(.Cancel))
+        .Left => if word { .Some(.Run(.MoveWordLeft { extend: shift })) } else { .Some(.Run(.MoveLeft { extend: shift })) }
+        .Right => if word { .Some(.Run(.MoveWordRight { extend: shift })) } else { .Some(.Run(.MoveRight { extend: shift })) }
+        .Up => .Some(.Run(.MoveUp { extend: shift }))
+        .Down => .Some(.Run(.MoveDown { extend: shift }))
+        .Home => if control { .Some(.Run(.MoveDocumentStart { extend: shift })) } else { .Some(.Run(.MoveLineStart { extend: shift })) }
+        .End => if control { .Some(.Run(.MoveDocumentEnd { extend: shift })) } else { .Some(.Run(.MoveLineEnd { extend: shift })) }
+        .PageUp => .Some(.Run(.MovePage { lines: page, down: false, extend: shift }))
+        .PageDown => .Some(.Run(.MovePage { lines: page, down: true, extend: shift }))
+        .Enter => .Some(.Run(.InsertNewline))
+        .Tab => .Some(.Run(.InsertTab))
+        .Backspace => if alt { .Some(.Run(.DeleteWordBackward)) } else { .Some(.Run(.DeleteBackward)) }
+        .Delete => .Some(.Run(.DeleteForward))
+        .Char(ch) => {
+            if control || alt { return .None }
+            let text = ""
+            text.push_char(std.text.Char(ch))
+            .Some(.Run(.InsertText(text)))
+        }
+        _ => .None
+    }
+}
+
+pub fn App.run_editor_action(mut a: App, action: EditorAction) {
+    match action {
+        .Save => a.save()
+        .Close => a.request_close()
+        // Under the daemon the GUI draws a real find panel; the row is for a terminal that has
+        // nothing else to draw it with.
+        .OpenFind => {
+            if a.integrated {
+                a.open_find_panel()
+            } else {
+                a.find_origin = a.document.selection().range().start
+                a.highlight = true
+                a.prompt = .Some(.Find { input: a.query.pattern.clone() })
+            }
+        }
+        .OpenReplace => {
+            a.find_origin = a.document.selection().range().start
+            a.highlight = true
+            a.prompt = .Some(.Replace { find: a.query.pattern.clone(), with: "", editing_replacement: false })
+        }
+        .OpenGotoLine => a.prompt = .Some(.GotoLine { input: "" })
+        .ToggleFold => a.toggle_fold()
+        .UnfoldAll => a.unfold_all()
+        .NextChange => a.goto_change(true)
+        .PreviousChange => a.goto_change(false)
+        .FindNext => a.find(true)
+        .FindPrevious => a.find(false)
+        .ToggleHelp => {
+            a.help = true
+            a.damage_all = true
+        }
+        .PasteRegister => {
+            let text = a.register.clone()
+            if !text.is_empty() { a.run(.Paste(text)) }
+        }
+        .Complete => a.open_completion()
+        .FindDefinition => a.find_definition()
+        .GoBack => a.go_back()
+        .ChangeDetails => a.ask_change_details()
+        .RunDiagnostics => a.run_diagnostics()
+        .ToggleSpecialChars => {
+            a.special_chars = !a.special_chars
+            a.damage_all = true
+            a.status = .Some("show whitespace: ${on_off(a.special_chars)}")
+        }
+        // A setting rather than a property of the mode: a code file often reads better unwrapped even
+        // in a narrow column.
+        .ToggleWrap => {
+            a.wrap = !a.wrap
+            a.top_sub = 0
+            if !a.wrap { a.left = 0 }
+            a.ensure_visible()
+            a.damage_all = true
+            a.status = .Some("wrap: ${on_off(a.wrap)}")
+        }
+        .ToggleCloseBrackets => {
+            a.close_brackets = !a.close_brackets
+            a.adopt_input_style()
+            a.status = .Some("close brackets: ${on_off(a.close_brackets)}")
+        }
+        // With the panel open its toggles say this; a status row would say it twice.
+        .ToggleCase => {
+            a.query.case_sensitive = !a.query.case_sensitive
+            if a.find_panel.is_none() { a.status = .Some("match case: ${on_off(a.query.case_sensitive)}") }
+        }
+        .ToggleWholeWord => {
+            a.query.whole_word = !a.query.whole_word
+            let pattern = a.query.pattern.clone()
+            a.set_query(pattern)
+            if a.find_panel.is_none() { a.status = .Some("whole word: ${on_off(a.query.whole_word)}") }
+        }
+        .ToggleRegex => {
+            a.query.regex = !a.query.regex
+            let pattern = a.query.pattern.clone()
+            a.set_query(pattern)
+            if a.find_panel.is_none() {
+                a.status = .Some(match a.query_error {
+                    .Some(error) => "regex: on \u{2014} $error"
+                    .None => "regex: ${on_off(a.query.regex)}"
+                })
+            }
+        }
+        .Cancel => {
+            // Escape's first job is to get back to one caret: a person who added twenty and then
+            // reached for Escape wants out of that, not a new undo unit.
+            if a.document.selection().is_multiple() {
+                a.run(.CollapseCarets)
+                return
+            }
+            if a.find_panel.is_some() {
+                a.close_find_panel()
+                return
+            }
+            a.document.break_undo_group()
+        }
+    }
+}
+
+/// Keys the open completion list claims. `false` hands the key on, which is what closes the list:
+/// typing another character re-asks the question.
+pub fn App.handle_completion_key(mut a: App, key: KeyPress) -> bool {
+    match key.code {
+        .Up => {
+            a.step_completion(false)
+            true
+        }
+        .Down => {
+            a.step_completion(true)
+            true
+        }
+        .Enter | .Tab => {
+            a.accept_completion()
+            true
+        }
+        .Esc => {
+            a.completion = .None
+            a.damage_all = true
+            true
+        }
+        _ => {
+            a.completion = .None
+            a.damage_all = true
+            false
+        }
+    }
+}
+
+priv fn keys_pop_char(mut s: str) {
+    if s.is_empty() { return }
+    let start = std.text.char_start_before(s, s.len())
+    let kept = ""
+    kept.push(s[..start])
+    s = move kept
+}
+
+priv fn keys_push_code(mut s: str, c: u32) { s.push_char(std.text.Char(c)) }
+
+pub fn App.handle_prompt_key(mut a: App, key: KeyPress) {
+    let .Some(prompt) = std.mem.replace(mut a.prompt, .None) else { return }
+    a.damage_all = true
+    let control = key.has(KEY_CONTROL)
+    match move prompt {
+        .ChangeDetails { line, before, after, truncated, offset } => {
+            let rows = before.len() + after.len()
+            let shown = offset
+            match key.code {
+                .Down => shown = std.num.min(offset + 1, if rows > 0 { rows - 1 } else { 0 })
+                .Up => shown = if offset > 0 { offset - 1 } else { 0 }
+                .Esc | .Enter => return
+                // Stepping to the next block closes this panel; the next Alt-Enter asks about where
+                // the caret landed.
+                _ => {}
+            }
+            a.prompt = .Some(.ChangeDetails { line, before: move before, after: move after, truncated, offset: shown })
+        }
+        .Definitions { symbol, places, selected, truncated } => {
+            let count = places.len()
+            let previous = key.code == .BackTab || key.code == .Up || (key.code == .Tab && key.has(KEY_SHIFT))
+            if previous {
+                a.prompt = .Some(.Definitions { symbol: move symbol, places: move places, selected: (selected + count - 1) % count, truncated })
+            } else if key.code == .Down || key.code == .Tab {
+                a.prompt = .Some(.Definitions { symbol: move symbol, places: move places, selected: (selected + 1) % count, truncated })
+            } else if key.code == .Enter {
+                if places.get_view(selected) is .Some(place) { a.follow(place) }
+            } else if key.code != .Esc {
+                a.prompt = .Some(.Definitions { symbol: move symbol, places: move places, selected, truncated })
+            }
+        }
+        .ConfirmClose => {
+            let c = keys_char(key.code)
+            if c == 's' || c == 'S' {
+                a.save()
+                a.close_after_save = a.in_flight_save.is_some()
+                if !a.document.is_dirty() { a.quit = true }
+            } else if c == 'd' || c == 'D' {
+                a.quit = true
+            } else {
+                a.status = .Some("close cancelled")
+            }
+        }
+        .GotoLine { input } => {
+            match key.code {
+                .Enter => {
+                    let parsed: Option<u64> = try std.num.parse_u64(input)
+                    match parsed {
+                        .Some(line) if line > 0 => a.run(.GotoLine(line))
+                        _ => a.status = .Some("not a line number")
+                    }
+                }
+                .Esc => {}
+                .Backspace => {
+                    keys_pop_char(mut input)
+                    a.prompt = .Some(.GotoLine { input: move input })
+                }
+                .Char(c) if c >= '0' && c <= '9' => {
+                    keys_push_code(mut input, c)
+                    a.prompt = .Some(.GotoLine { input: move input })
+                }
+                _ => a.prompt = .Some(.GotoLine { input: move input })
+            }
+        }
+        .Find { input } => {
+            match key.code {
+                .Enter => {
+                    a.set_query(input)
+                    a.find(true)
+                }
+                // Closing leaves no marks behind; the pattern stays, so `Ctrl-N` still steps through
+                // what was being looked for.
+                .Esc => a.highlight = false
+                .Backspace => {
+                    keys_pop_char(mut input)
+                    a.set_query(input)
+                    a.find_as_you_type()
+                    a.prompt = .Some(.Find { input: move input })
+                }
+                .Char(c) if !control => {
+                    keys_push_code(mut input, c)
+                    a.set_query(input)
+                    a.find_as_you_type()
+                    a.prompt = .Some(.Find { input: move input })
+                }
+                _ => a.prompt = .Some(.Find { input: move input })
+            }
+        }
+        .Replace { find, with, editing_replacement } => {
+            let keep = true
+            let editing = editing_replacement
+            match key.code {
+                // Enter replaces this match and moves to the next, so a person can walk a file
+                // deciding one at a time; Ctrl-R rewrites the rest in one go and closes the prompt.
+                .Enter => {
+                    a.set_query(find)
+                    a.run(.ReplaceMatch { query: a.query.clone(), replacement: with.clone() })
+                    if a.status.is_none() { a.find(true) }
+                }
+                .Char(c) if c == 'r' && control => {
+                    a.set_query(find)
+                    a.run(.ReplaceAll { query: a.query.clone(), replacement: with.clone() })
+                    keep = false
+                }
+                .Esc => {
+                    a.highlight = false
+                    keep = false
+                }
+                .Tab => editing = !editing
+                .Backspace => {
+                    if editing {
+                        keys_pop_char(mut with)
+                    } else {
+                        keys_pop_char(mut find)
+                        a.set_query(find)
+                        a.find_as_you_type()
+                    }
+                }
+                .Char(c) if !control => {
+                    if editing {
+                        keys_push_code(mut with, c)
+                    } else {
+                        keys_push_code(mut find, c)
+                        a.set_query(find)
+                        a.find_as_you_type()
+                    }
+                }
+                _ => {}
+            }
+            if keep { a.prompt = .Some(.Replace { find: move find, with: move with, editing_replacement: editing }) }
+        }
+    }
+}
+
+/// Text the person committed: a bracketed paste, or a GUI paste or IME result. Inserted without
+/// running the key table over it.
+pub fn App.paste(mut a: App, text: str) {
+    a.cancel_definition_lookup()
+    let flat = text.replace("\n", " ")
+    let prompt = std.mem.replace(mut a.prompt, .None)
+    match move prompt {
+        .Some(.Find { input }) => {
+            input.push(flat)
+            a.set_query(input)
+            a.prompt = .Some(.Find { input: move input })
+        }
+        .Some(.Replace { find, with, editing_replacement }) => {
+            if editing_replacement { with.push(flat) } else { find.push(flat) }
+            a.prompt = .Some(.Replace { find: move find, with: move with, editing_replacement })
+        }
+        .Some(.GotoLine { input }) => {
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if b >= '0' && b <= '9' { keys_push_code(mut input, b.to_u32()) }
+            }
+            a.prompt = .Some(.GotoLine { input: move input })
+        }
+        // A paste into a list or a details panel is not a gesture it has.
+        .Some(other) => {
+            let runs = other == Prompt.ConfirmClose
+            a.prompt = .Some(move other)
+            if runs { a.run(.Paste(text.clone())) }
+        }
+        .None => a.run(.Paste(text.clone()))
+    }
+    a.damage_all = true
+}
+
+pub fn App.request_close(mut a: App) {
+    if a.document.is_dirty() {
+        a.prompt = .Some(.ConfirmClose)
+        a.damage_all = true
+        return
+    }
+    a.quit = true
+}

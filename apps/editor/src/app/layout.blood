@@ -1,0 +1,362 @@
+namespace editor
+
+// The viewport: which line and wrap segment each screen row shows, and the scrolling that keeps the
+// caret on screen. Every walk starts at `top` and is bounded by the viewport height.
+
+/// How many screen rows a 0-based logical line occupies: 0 inside a fold, at least 1 otherwise, and
+/// more when wrapping splits a line wider than the text column.
+pub fn App.line_rows(a: App, line: u64) -> u64 {
+    if a.is_hidden(line) { return 0 }
+    if !a.wrap { return 1 }
+    let text = a.document.text()
+    if line >= text.line_count() { return 1 }
+    let width = std.num.max(a.content_width(), 1)
+    let row = text.line(line)
+    let cells = display_column(row, row.len())
+    std.num.max((cells + width - 1) / width, 1)
+}
+
+/// The `(line, sub)` shown at screen `row`, or `None` past the last line. `sub` is the wrapped segment
+/// within the line, 0 for its first row.
+pub fn App.row_line_sub(a: App, row: u64) -> Option<(u64, u64)> {
+    let count = a.document.text().line_count()
+    if !a.wrap {
+        if a.folded.is_empty() {
+            let line = a.top + row
+            return if line < count { .Some((line, 0)) } else { .None }
+        }
+        let remaining = row
+        for line in a.top..count {
+            if a.is_hidden(line) { continue }
+            if remaining == 0 { return .Some((line, 0)) }
+            remaining -= 1
+        }
+        return .None
+    }
+    let remaining = row
+    let line = a.top
+    // The anchor line may start part-way down: `top_sub` is the segment the first row shows.
+    let skip = a.top_sub
+    while line < count {
+        let all = a.line_rows(line)
+        let rows = if all > skip { all - skip } else { 0 }
+        if rows > 0 && remaining < rows { return .Some((line, skip + remaining)) }
+        remaining -= rows
+        line += 1
+        skip = 0
+    }
+    .None
+}
+
+/// `row_line_sub` for each of `height` rows, in one walk from `top`.
+pub fn App.row_lines(a: App, height: u64) -> Vec<Option<(u64, u64)>> {
+    let count = a.document.text().line_count()
+    let out: Vec<Option<(u64, u64)>> = Vec.with_capacity(height)
+    let line = a.top
+    let sub = a.top_sub
+    while out.len() < height && line < count {
+        let rows = a.line_rows(line)
+        while sub < rows && out.len() < height {
+            out.push(.Some((line, sub)))
+            sub += 1
+        }
+        line += 1
+        sub = 0
+    }
+    while out.len() < height { out.push(.None) }
+    out
+}
+
+/// The screen row a line's segment lands on, or `None` when it is scrolled out of the viewport.
+pub fn App.line_sub_to_row(a: App, target: u64, sub: u64) -> Option<u64> {
+    if target < a.top { return .None }
+    let height = a.content_height()
+    if !a.wrap {
+        if a.is_hidden(target) { return .None }
+        if a.folded.is_empty() {
+            let row = target - a.top
+            return if row < height { .Some(row) } else { .None }
+        }
+        let row: u64 = 0
+        for line in a.top..target {
+            if !a.is_hidden(line) { row += 1 }
+        }
+        return if row < height { .Some(row) } else { .None }
+    }
+    if target == a.top && sub < a.top_sub { return .None }
+    let row: u64 = 0
+    let skip = a.top_sub
+    for line in a.top..target {
+        let all = a.line_rows(line)
+        row += if all > skip { all - skip } else { 0 }
+        skip = 0
+        if row >= height { return .None }
+    }
+    let row = row + sub - skip
+    if row < height { .Some(row) } else { .None }
+}
+
+/// The last logical line with any row on screen, for a wheel scroll's caret clamp.
+pub fn App.last_visible_line(a: App) -> u64 {
+    let lines = a.document.text().line_count()
+    let count = if lines > 0 { lines - 1 } else { 0 }
+    if !a.wrap {
+        let height = a.content_height()
+        let below = if height > 0 { height - 1 } else { 0 }
+        return std.num.min(a.top + below, count)
+    }
+    let height = std.num.max(a.content_height(), 1)
+    let rows: u64 = 0
+    let line = a.top
+    let skip = a.top_sub
+    while line < count {
+        let all = a.line_rows(line)
+        rows += if all > skip { all - skip } else { 0 }
+        skip = 0
+        if rows >= height { break }
+        line += 1
+    }
+    std.num.min(line, count)
+}
+
+/// Screen rows each visible line occupies from `top`, clipped to `height`. The first entry is the
+/// anchor line's rows below `top_sub`.
+pub fn App.visible_line_rows(a: App, height: u64) -> Vec<u64> {
+    let count = a.document.text().line_count()
+    let out: Vec<u64> = []
+    let rows: u64 = 0
+    let line = a.top
+    let skip = a.top_sub
+    while line < count && rows < height {
+        let all = a.line_rows(line)
+        let taken = if all > skip { all - skip } else { 0 }
+        out.push(taken)
+        rows += taken
+        line += 1
+        skip = 0
+    }
+    out
+}
+
+/// The caret's cell on screen, `(row, column)` with the gutter included, or `None` off screen.
+pub fn App.caret_screen(a: App) -> Option<(u64, u64)> {
+    let (line1, column) = a.caret_position()
+    let line = line1 - 1
+    if a.wrap {
+        let width = std.num.max(a.content_width(), 1)
+        let .Some(row) = a.line_sub_to_row(line, column / width) else { return .None }
+        return .Some((row, a.gutter_width() + column % width))
+    }
+    if line < a.top { return .None }
+    let row = line - a.top
+    if row >= a.content_height() { return .None }
+    let shifted = if column > a.left { column - a.left } else { 0 }
+    .Some((row, a.gutter_width() + shifted))
+}
+
+/// Every caret's selected range inside `line`, as offsets within it, ascending. The end may sit one
+/// past the line's length: a selection that swallowed the line break has to look like it did.
+pub fn App.selections_in_line(a: App, line: u64) -> Vec<(u64, u64)> {
+    let text = a.document.text()
+    let start = text.line_start(line)
+    let end = text.line_end(line)
+    let out: Vec<(u64, u64)> = []
+    let selection = a.document.selection()
+    for cursor in selection.cursors() {
+        if cursor.is_empty() { continue }
+        let range = cursor.range()
+        if range.end <= start || range.start > end { continue }
+        let from = std.num.min(if range.start > start { range.start - start } else { 0 }, end - start)
+        let to = if range.end > end { end - start + 1 } else { range.end - start }
+        out.push((from, to))
+    }
+    out
+}
+
+/// Where each non-primary caret sits on `line`, as byte columns within it.
+pub fn App.carets_in_line(a: App, line: u64) -> Vec<u64> {
+    let text = a.document.text()
+    let start = text.line_start(line)
+    let end = text.line_end(line)
+    let selection = a.document.selection()
+    let primary = selection.head()
+    let out: Vec<u64> = []
+    for cursor in selection.cursors() {
+        let head = cursor.head
+        if head != primary && head >= start && head <= end { out.push(head - start) }
+    }
+    out
+}
+
+/// Mount the window the GUI asked for. Deliberately not `ensure_visible`: the GUI owns its scroll
+/// container, so scrolling away from the caret is allowed until a key moves it.
+pub fn App.set_view(mut a: App, first_line: u64, line_count: u64) {
+    let count = a.document.text().line_count()
+    a.top = std.num.min(first_line, if count > 0 { count - 1 } else { 0 })
+    a.top_sub = 0
+    a.height = std.num.min(std.num.max(line_count, 1), std.u16.MAX.to_u64()).to_u16()
+    a.clamp_anchor()
+    a.damage_all = true
+}
+
+pub fn App.resize(mut a: App, width: u16, height: u16) {
+    a.width = std.num.max(width, 1)
+    a.height = std.num.max(height, 1)
+    // A narrower column gives the anchor line more rows, a wider one fewer; a `top_sub` past the end
+    // would anchor the viewport on nothing.
+    let rows = a.line_rows(a.top)
+    a.top_sub = std.num.min(a.top_sub, if rows > 0 { rows - 1 } else { 0 })
+    a.ensure_visible()
+    a.damage_all = true
+}
+
+/// Pull the viewport anchor onto a visible line: a `top` inside a fold takes no rows.
+pub fn App.clamp_anchor(mut a: App) {
+    let count = a.document.text().line_count()
+    while a.top < count && a.is_hidden(a.top) {
+        a.top += 1
+        a.top_sub = 0
+    }
+    while a.top > 0 && a.is_hidden(a.top) {
+        a.top -= 1
+        a.top_sub = 0
+    }
+}
+
+/// Move the viewport `delta` rows for a wheel notch. The wheel scrolls the view, not the caret: the
+/// caret only moves when the scroll pushed it off screen, to the nearest visible line, keeping its
+/// column so typing resumes where it reads that it will.
+pub fn App.scroll(mut a: App, down: bool, rows: u64) {
+    let before = (a.top, a.top_sub)
+    for _ in 0..rows {
+        if down { a.advance_anchor() } else { a.retreat_anchor() }
+    }
+    if (a.top, a.top_sub) == before { return }
+    a.damage_all = true
+    let caret_line = a.document.caret_line_col().line
+    let target_line = std.num.clamp(caret_line, a.top, std.num.max(a.last_visible_line(), a.top))
+    if target_line == caret_line { return }
+    let display = a.caret_position().1
+    let offset = app_offset_for_display(a.document.text(), target_line, display)
+    a.document.set_selection(Selection.caret(offset))
+}
+
+/// The document offset at display column `display` of `line`, clamped to the line and rounded down
+/// to a grapheme so a click never lands inside a wide character.
+pub fn app_offset_for_display(text: Text, line: u64, display: u64) -> u64 {
+    let row = text.line(line)
+    let column = std.num.min(display, display_column(row, row.len()))
+    text.line_start(line) + byte_column_for_display(row, column)
+}
+
+/// Move the viewport anchor down one screen row. A row and not a line: with wrap on, a logical line
+/// taller than the viewport would otherwise scroll past in one notch.
+pub fn App.advance_anchor(mut a: App) {
+    let lines = a.document.text().line_count()
+    let last = if lines > 0 { lines - 1 } else { 0 }
+    if a.wrap && a.top_sub + 1 < a.line_rows(a.top) {
+        a.top_sub += 1
+        return
+    }
+    // A folded block is one row on screen, so the anchor steps over every line it hides at once.
+    while a.top < last {
+        a.top += 1
+        a.top_sub = 0
+        if !a.is_hidden(a.top) { return }
+    }
+}
+
+/// Move the viewport anchor up one screen row.
+pub fn App.retreat_anchor(mut a: App) {
+    if a.top_sub > 0 {
+        a.top_sub -= 1
+        return
+    }
+    while a.top > 0 {
+        a.top -= 1
+        if !a.is_hidden(a.top) { break }
+    }
+    let rows = a.line_rows(a.top)
+    a.top_sub = if a.wrap && rows > 0 { rows - 1 } else { 0 }
+}
+
+/// The anchor that puts segment `sub` of `line` on the last of `height` rows, walking up from it: a
+/// far jump would otherwise step the anchor down one row at a time.
+pub fn App.anchor_above(a: App, line: u64, sub: u64, height: u64) -> (u64, u64) {
+    let needed = if height > 0 { height - 1 } else { 0 }
+    if sub >= needed {
+        let rows = a.line_rows(line)
+        let last = if rows > 0 { rows - 1 } else { 0 }
+        return (line, std.num.min(sub - needed, last))
+    }
+    needed -= sub
+    let at = line
+    while at > 0 {
+        at -= 1
+        let rows = a.line_rows(at)
+        if rows == 0 { continue }
+        if rows >= needed { return (at, rows - needed) }
+        needed -= rows
+    }
+    (0, 0)
+}
+
+/// Scroll just enough to keep the caret visible, never a cell more.
+pub fn App.ensure_visible(mut a: App) {
+    let height = std.num.max(a.content_height(), 1)
+    let position = a.document.caret_line_col()
+    a.clamp_anchor()
+    if a.wrap {
+        a.left = 0
+        if position.line < a.top {
+            a.top = position.line
+            a.top_sub = 0
+        }
+        let width = std.num.max(a.content_width(), 1)
+        let column = display_column(a.document.text().line(position.line), position.column)
+        let sub = column / width
+        if position.line == a.top && sub < a.top_sub { a.top_sub = sub }
+        if a.line_sub_to_row(position.line, sub).is_none() {
+            let below = a.anchor_above(position.line, sub, height)
+            if below.0 > a.top || (below.0 == a.top && below.1 > a.top_sub) {
+                a.top = below.0
+                a.top_sub = below.1
+            }
+        }
+        // Advance one row at a time until the caret's row fits. The guard is the bound: a caret on a
+        // wrap boundary has no row of its own, and the anchor at the end would otherwise spin on it.
+        while a.line_sub_to_row(position.line, sub).is_none() {
+            let before = (a.top, a.top_sub)
+            a.advance_anchor()
+            if (a.top, a.top_sub) == before { break }
+        }
+        return
+    }
+    if position.line < a.top { a.top = position.line }
+    let last_row = a.top + height - 1
+    if position.line > last_row { a.top = position.line + 1 - height }
+    // The DOM surface scrolls sideways itself and is sent whole lines.
+    if a.headless {
+        a.left = 0
+        return
+    }
+    let width = std.num.max(a.content_width(), 1)
+    let column = display_column(a.document.text().line(position.line), position.column)
+    if column < a.left { a.left = column }
+    let last_column = a.left + width - 1
+    if column > last_column { a.left = column + 1 - width }
+}
+
+/// The document offset a screen cell names, clamped into the buffer.
+pub fn App.offset_at(a: App, col: u16, row: u16) -> u64 {
+    let text = a.document.text()
+    let lines = text.line_count()
+    let (line, base) = match a.row_line_sub(row.to_u64()) {
+        .Some((line, sub)) => (line, sub * std.num.max(a.content_width(), 1))
+        .None => (if lines > 0 { lines - 1 } else { 0u64 }, 0u64)
+    }
+    let gutter = a.gutter_width()
+    let cell = col.to_u64()
+    let display = (if cell > gutter { cell - gutter } else { 0 }) + base + a.left
+    app_offset_for_display(text, line, display)
+}

@@ -1,0 +1,206 @@
+namespace editor
+
+// What the next paint must cover: the decorations of the visible rows, the overview ruler and the
+// damaged rows. Each is recomputed when one of its inputs moved, never per frame.
+
+/// The decorations on one 0-based line.
+pub fn App.marks_in_line(a: App, line: u64) -> Vec<LineMark> {
+    let out: Vec<LineMark> = []
+    for entry in a.decorations {
+        if entry.0 == line { out.push(entry.1) }
+    }
+    out
+}
+
+/// Bring the cached decorations up to date before a window is read off. Idempotent: `DecorKey` makes
+/// a second call in the same state free.
+pub fn App.prepare_view(mut a: App) {
+    let height = a.content_height()
+    a.refresh_decorations(height)
+}
+
+pub fn App.decor_key(a: App, height: u64) -> DecorKey {
+    let live = a.highlight && !a.query.is_empty() && a.query_error.is_none()
+    DecorKey {
+        version: a.document.version().number
+        selection: a.document.selection().range()
+        caret: a.document.caret()
+        top: a.top
+        top_sub: a.top_sub
+        height
+        width: a.width
+        query: if live { .Some(a.query.clone()) } else { .None }
+    }
+}
+
+/// Recompute the visible decorations when one of their inputs moved, and damage every row that
+/// gained or lost one.
+pub fn App.refresh_decorations(mut a: App, height: u64) {
+    let key = a.decor_key(height)
+    if a.decor_key is .Some(old) && old.same(key) { return }
+    let next = a.compute_decorations(key)
+    if next != a.decorations {
+        let touched: Vec<u64> = []
+        for entry in a.decorations { touched.push(entry.0) }
+        for entry in next { touched.push(entry.0) }
+        for line in touched { a.damage_line(line) }
+        a.decorations = move next
+    }
+    a.decor_key = .Some(move key)
+}
+
+pub fn App.compute_decorations(a: App, key: DecorKey) -> Vec<(u64, LineMark)> {
+    let text = a.document.text()
+    let start = text.line_start(a.top)
+    let end = std.num.min(std.num.min(text.line_end(a.last_visible_line()), start + MAX_DECORATION_WINDOW), text.len())
+    let window = Range.new(start, std.num.max(end, start))
+    let ranges: Vec<(Range, Decoration)> = []
+    // The live query wins the row: while find is open, an unrelated word under the caret marking its
+    // siblings would read as a second result.
+    let occurrences = match key.query {
+        .Some(q) => search_find_in(text, q, window)
+        .None => a.selection_matches(window)
+    }
+    for r in occurrences { ranges.push((r, Decoration.Match)) }
+    if bracket_matching(text, a.syntax, a.document.caret()) is .Some(pair) {
+        for at in [pair.0, pair.1] {
+            if at >= window.start && at < window.end { ranges.push((Range.new(at, at + 1), Decoration.Bracket)) }
+        }
+    }
+    let out: Vec<(u64, LineMark)> = []
+    for entry in ranges {
+        let range = entry.0
+        let first = text.line_of_offset(range.start)
+        let last = text.line_of_offset(std.num.max(if range.end > 0 { range.end - 1 } else { 0 }, range.start))
+        for line in first..last + 1 {
+            let line_start = text.line_start(line)
+            let line_end = text.line_end(line)
+            let from = std.num.max(range.start, line_start) - line_start
+            let to_abs = std.num.min(range.end, line_end)
+            let to = if to_abs > line_start { to_abs - line_start } else { 0 }
+            if to > from { out.push((line, LineMark { from, to, what: entry.1 })) }
+        }
+    }
+    out.sort_by { x, y =>
+        if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.from.cmp(y.1.from) }
+    }
+    out
+}
+
+/// Other literal occurrences of a short, single-line selection, its own range left out: it already
+/// reads as selected.
+pub fn App.selection_matches(a: App, window: Range) -> Vec<Range> {
+    let selection = a.document.selection()
+    if selection.is_empty() { return [] }
+    let range = selection.range()
+    let text = a.document.text()
+    if range.end - range.start > MAX_SELECTION_MATCH_BYTES || text.line_of_offset(range.start) != text.line_of_offset(range.end) { return [] }
+    let needle: view str = text.as_str()[range.start..range.end]
+    if needle.trim().is_empty() { return [] }
+    // Literal, whatever the find bar is set to: a selected `a.c` read as a pattern would mark things
+    // the person never asked about.
+    let q = Query { pattern: needle.to_owned(), case_sensitive: a.query.case_sensitive }
+    let found = search_find_in(text, q, window)
+    found.retain { r => r != range }
+    found
+}
+
+/// Recompute the ruler's column: one pass over the document's signals, not its rows. The matches are
+/// a capped scan that only runs while find highlights, cached in `ruler_matches`.
+pub fn App.refresh_ruler(mut a: App, height: u64) {
+    if !a.ruler_visible() || height == 0 {
+        a.ruler = []
+        return
+    }
+    let total = std.num.max(a.document.text().line_count(), 1)
+    let column: Vec<Option<RulerMark>> = Vec.filled(height, .None)
+    for m in a.marks {
+        let line = m.line.to_u64()
+        app_ruler_put(mut column, app_ruler_bucket(if line > 0 { line - 1 } else { 0 }, height, total), .Change)
+    }
+    if a.highlight && !a.query.is_empty() && a.query_error.is_none() {
+        let version = a.document.version().number
+        let fresh = a.ruler_matches is .Some(cached) && cached.version == version && cached.height == height && cached.query.same_as(a.query)
+        if !fresh {
+            let text = a.document.text()
+            let rows: Vec<bool> = Vec.filled(height, false)
+            for hit in search_find_all(text, a.query).found {
+                rows[app_ruler_bucket(text.line_of_offset(hit.range.start), height, total)] = true
+            }
+            a.ruler_matches = .Some(RulerMatches { version, query: a.query.clone(), height, rows: move rows })
+        }
+        if a.ruler_matches is .Some(cached) {
+            for row in 0..cached.rows.len() {
+                if cached.rows[row] { app_ruler_put(mut column, row, .Match) }
+            }
+        }
+    }
+    let selection = a.document.selection()
+    for cursor in selection.cursors() {
+        app_ruler_put(mut column, app_ruler_bucket(a.document.text().line_of_offset(cursor.head), height, total), .Caret)
+    }
+    a.ruler = move column
+}
+
+priv fn app_ruler_bucket(line: u64, height: u64, total: u64) -> u64 { std.num.min(line * height / total, height - 1) }
+
+priv fn app_ruler_put(mut column: Vec<Option<RulerMark>>, at: u64, what: RulerMark) {
+    let stronger = match column[at] {
+        .Some(current) => what.rank() > current.rank()
+        .None => true
+    }
+    if stronger { column[at] = .Some(what) }
+}
+
+/// Rows to repaint, and whether the grid changed shape since the last frame.
+pub fn App.take_frame(mut a: App) -> Frame {
+    let height = a.content_height()
+    a.refresh_decorations(height)
+    a.refresh_ruler(height)
+    let rows_per_line: Vec<u64> = if a.wrap { a.visible_line_rows(height) } else { [] }
+    let moved = match a.painted {
+        .Some(p) => p.top != a.top || p.top_sub != a.top_sub || p.left != a.left || p.height != height || p.width != a.width
+        .None => true
+    }
+    // Only a narrower or wider grid needs the blank: every row a frame paints clears itself first,
+    // and blanking is what makes a client reading the delta between two writes paint an empty screen.
+    let clear = match a.painted {
+        .Some(p) => p.width != a.width
+        .None => true
+    }
+    let rows: Vec<u64> = []
+    if a.damage_all || moved {
+        for row in 0..height { rows.push(row) }
+    } else if a.wrap {
+        rows = a.reflowed_rows(rows_per_line, height)
+    } else {
+        for line in a.damaged {
+            if line >= a.top && line - a.top < height { rows.push(line - a.top) }
+        }
+    }
+    a.damaged = []
+    a.damage_all = false
+    a.painted = .Some(Painted { top: a.top, top_sub: a.top_sub, left: a.left, height, width: a.width, rows_per_line: move rows_per_line })
+    Frame { rows: move rows, clear }
+}
+
+/// Rows a wrapped viewport must repaint for the damaged lines. A line that still takes the same
+/// number of rows repaints only its own; the first whose height changed reflows everything under it.
+pub fn App.reflowed_rows(a: App, current: [u64], height: u64) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let row: u64 = 0
+    for index in 0..current.len() {
+        if row >= height { break }
+        let taken = current[index]
+        let same = a.painted is .Some(p) && p.rows_per_line.get_view(index) is .Some(prev) && prev == taken
+        if !same {
+            for r in row..height { rows.push(r) }
+            break
+        }
+        if a.damaged.contains(a.top + index) {
+            for r in row..std.num.min(row + taken, height) { rows.push(r) }
+        }
+        row += taken
+    }
+    rows
+}

@@ -1,0 +1,438 @@
+namespace editor
+
+// Paints the damaged rows, the overlays and the caret as ANSI into a byte buffer, wrapped in one
+// synchronized update. The host writes the buffer; nothing here touches the terminal.
+
+/// The 16 colours a run is painted in. The ANSI slots rather than a palette of our own: in the pane
+/// they resolve to the active Forge theme, standalone to the person's terminal theme.
+@derive(Copy, Eq, Show)
+pub enum Paint { Reset, DarkGrey, Red, Green, Yellow, Blue, Magenta, Cyan, DarkCyan, DarkYellow }
+
+priv const SGR_BOLD: u8 = 1
+priv const SGR_UNDERLINED: u8 = 4
+priv const SGR_REVERSE: u8 = 7
+priv const SGR_NORMAL_INTENSITY: u8 = 22
+priv const SGR_NO_UNDERLINE: u8 = 24
+priv const SGR_NO_REVERSE: u8 = 27
+
+priv fn render_fg(mut out: std.bytes.Bytes, colour: Paint) {
+    let code: u64 = match colour {
+        .Reset => {
+            out.push_str("\u{1b}[39m")
+            return
+        }
+        .DarkGrey => 8
+        .Red => 9
+        .Green => 10
+        .Yellow => 11
+        .Blue => 12
+        .Magenta => 13
+        .Cyan => 14
+        .DarkCyan => 6
+        .DarkYellow => 3
+    }
+    out.push_str("\u{1b}[38;5;")
+    out.push_u64(code)
+    out.push_str("m")
+}
+
+priv fn render_sgr(mut out: std.bytes.Bytes, code: u8) {
+    out.push_str("\u{1b}[")
+    out.push_u64(code.to_u64())
+    out.push_str("m")
+}
+
+priv fn render_move(mut out: std.bytes.Bytes, column: u64, row: u64) {
+    out.push_str("\u{1b}[")
+    out.push_u64(std.num.min(row, std.u16.MAX.to_u64()) + 1)
+    out.push_str(";")
+    out.push_u64(std.num.min(column, std.u16.MAX.to_u64()) + 1)
+    out.push_str("H")
+}
+
+priv fn render_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count { out.push_byte(' ') }
+}
+
+/// Paint one frame into `out`. PTY reads can split any write; DEC 2026 keeps a partial repaint
+/// off-screen. The first call after `App.new` or a resize repaints everything; later calls repaint
+/// only what changed since the last one.
+pub fn render_draw(mut a: App, mut out: std.bytes.Bytes) {
+    out.push_str("\u{1b}[?2026h")
+    render_frame(mut a, mut out)
+    out.push_str("\u{1b}[?2026l")
+}
+
+priv fn render_frame(mut a: App, mut out: std.bytes.Bytes) {
+    if a.help {
+        render_help(mut a, mut out)
+        return
+    }
+    let frame = a.take_frame()
+    let height = a.content_height()
+    // A resize leaves half of a wide grapheme behind on rows the new geometry no longer covers.
+    if frame.clear { out.push_str("\u{1b}[2J") }
+    let lines = a.row_lines(height)
+    for row in frame.rows {
+        let shown: Option<(u64, u64)> = if row < lines.len() { lines[row] } else { .None }
+        render_row(a, mut out, row, shown)
+    }
+    // Integrated mode leaves the idle status bar to the GUI pane and only claims the row for a
+    // prompt or a message; standalone always paints it.
+    if a.needs_status_row() { render_status(a, mut out, height) }
+    render_change_details(a, mut out, height)
+    render_definitions(a, mut out, height)
+    render_completion(a, mut out, height)
+    render_caret(a, mut out, height)
+    // Written with the frame rather than at the keystroke: this is the one place that owns the
+    // output stream.
+    if a.take_clipboard_escape() is .Some(escape) { out.push_str(escape) }
+}
+
+/// Overwrite exactly `width` cells, padding included, so the previous row is erased without a clear.
+priv fn render_row(a: App, mut out: std.bytes.Bytes, row: u64, shown: Option<(u64, u64)>) {
+    render_move(mut out, 0, row)
+    let .Some((line, sub)) = shown else {
+        render_finish_row(a, mut out, row, 0)
+        return
+    }
+    if sub == 0 {
+        // The caret's own line number reads in the default foreground rather than the gutter grey.
+        let active = a.is_active_line(line)
+        render_fg(mut out, if active { Paint.Reset } else { Paint.DarkGrey })
+        render_sgr(mut out, if active { SGR_BOLD } else { SGR_NORMAL_INTENSITY })
+        let number = "${line + 1}"
+        let width = a.number_width()
+        if number.len() < width { render_spaces(mut out, width - number.len()) }
+        out.push_str(number)
+        render_sgr(mut out, SGR_NORMAL_INTENSITY)
+        // A problem outranks a change on the one cell: a person who just ran a checker is looking
+        // for what it found.
+        match a.diagnostic_severity_at(line + 1) {
+            .Some(severity) => {
+                render_fg(mut out, render_severity_colour(severity))
+                out.push_str(render_severity_glyph(severity))
+            }
+            .None => match a.mark_at(line + 1) {
+                .Some(kind) => {
+                    render_fg(mut out, render_mark_colour(kind))
+                    out.push_str(render_mark_glyph(kind))
+                }
+                .None => out.push_str(" ")
+            }
+        }
+        let fold = a.fold_state(line)
+        match fold {
+            .Some(folded) => {
+                render_fg(mut out, .DarkGrey)
+                out.push_str(if folded { "\u{25b8}" } else { "\u{25be}" })
+            }
+            .None => out.push_str(" ")
+        }
+        render_fg(mut out, .Reset)
+        out.push_str(" ")
+        // A folded block says how much it swallowed, where the body would be.
+        if fold is .Some(true) {
+            let note = "  \u{2026} ${a.folded_line_count(line)} lines"
+            render_fg(mut out, .DarkGrey)
+            out.push_str(note)
+            render_fg(mut out, .Reset)
+            render_finish_row(a, mut out, row, a.gutter_width() + display_cells(note))
+            return
+        }
+    } else {
+        // A continuation row keeps the gutter's width so wrapped text stays under its line.
+        render_spaces(mut out, a.gutter_width())
+    }
+    let base = if a.wrap { sub * a.content_width() } else { a.left }
+    let scopes: Vec<Span> = []
+    for span in a.syntax_line(line) { scopes.push(span) }
+    let decor = RowDecor { selections: a.selections_in_line(line), carets: a.carets_in_line(line), scopes: move scopes, marks: a.marks_in_line(line), special_chars: a.special_chars }
+    let parts = window_parts(a.document.text().line(line), base, a.content_width(), decor)
+    let cells = a.gutter_width()
+    for part in parts {
+        cells += display_cells(part.text)
+        // Colour first, then the attributes: a selected or marked run keeps its scope colour as the
+        // foreground the terminal swaps, so selecting a keyword does not flatten it.
+        render_fg(mut out, render_scope_colour(part.scope))
+        // Underline, not another reverse: the selection owns reverse video, and the current match is
+        // the selection, so a search hit has to read as something else.
+        let bracket = part.decoration == .Bracket
+        let underline = part.decoration == .Match || bracket
+        if bracket { render_sgr(mut out, SGR_BOLD) }
+        if underline { render_sgr(mut out, SGR_UNDERLINED) }
+        // An extra caret is reverse video on its cell: the primary owns the one hardware cursor.
+        let reversed = part.selected || part.decoration == .Caret
+        if reversed { render_sgr(mut out, SGR_REVERSE) }
+        out.push_str(part.text)
+        if reversed { render_sgr(mut out, SGR_NO_REVERSE) }
+        if underline { render_sgr(mut out, SGR_NO_UNDERLINE) }
+        if bracket { render_sgr(mut out, SGR_NORMAL_INTENSITY) }
+    }
+    render_fg(mut out, .Reset)
+    render_finish_row(a, mut out, row, cells)
+}
+
+/// Pad the row to the width, reserving the last cell for the ruler when it is visible.
+priv fn render_finish_row(a: App, mut out: std.bytes.Bytes, row: u64, cells: u64) {
+    let width = a.width.to_u64()
+    let ruler: u64 = if a.ruler_visible() { 1 } else { 0 }
+    let room = if width > ruler { width - ruler } else { 0 }
+    if room > cells { render_spaces(mut out, room - cells) }
+    if ruler == 0 { return }
+    match a.ruler_at(row) {
+        .Some(mark) => {
+            let (glyph, colour) = render_ruler_style(mark)
+            render_fg(mut out, colour)
+            out.push_str(glyph)
+            render_fg(mut out, .Reset)
+        }
+        .None => out.push_str(" ")
+    }
+}
+
+/// What the change at the caret replaced, over the rows it is about: removed lines and then added
+/// ones, the way a hunk reads. Painted over the text like the completion list.
+priv fn render_change_details(a: App, mut out: std.bytes.Bytes, height: u64) {
+    let .Some(.ChangeDetails { before, after, offset, .. }) = a.prompt else { return }
+    let room = if height > 0 { height - 1 } else { 0 }
+    let width = a.width.to_u64()
+    let total = before.len() + after.len()
+    let row: u64 = 0
+    let index = offset
+    while index < total && row < room {
+        let removed = index < before.len()
+        let line = "${if removed { "-" } else { "+" }} "
+        line.push(if removed { before[index] } else { after[index - before.len()] })
+        render_move(mut out, 0, row)
+        render_fg(mut out, if removed { Paint.Red } else { Paint.Green })
+        render_sgr(mut out, SGR_REVERSE)
+        out.push_str(cell_window(line, 0, width))
+        render_sgr(mut out, SGR_NO_REVERSE)
+        render_fg(mut out, .Reset)
+        row += 1
+        index += 1
+    }
+}
+
+priv fn render_definitions(a: App, mut out: std.bytes.Bytes, height: u64) {
+    let .Some(.Definitions { places, selected, .. }) = a.prompt else { return }
+    let preview_rows: u64 = if height > 1 { 1 } else { 0 }
+    let rows = std.num.min(std.num.min(places.len(), 5), if height > preview_rows { height - preview_rows } else { 0 })
+    if rows == 0 { return }
+    let width = a.width.to_u64()
+    let first = std.num.min(if selected > rows / 2 { selected - rows / 2 } else { 0 }, places.len() - rows)
+    let top = height - rows - preview_rows
+    for index in first..first + rows {
+        let place = places[index]
+        let prefix = if index == selected { "> " } else { "  " }
+        let text = prefix.clone()
+        text.push(render_elide_front("${place.path}:${place.line}", if width > 2 { width - 2 } else { 0 }))
+        render_candidate_row(mut out, top + index - first, text, width, index == selected)
+    }
+    if preview_rows != 0 && places.get_view(selected) is .Some(place) { render_candidate_row(mut out, height - 1, place.text.trim(), width, false) }
+}
+
+priv fn render_candidate_row(mut out: std.bytes.Bytes, row: u64, text: str, width: u64, selected: bool) {
+    let shown = cell_window(text, 0, width)
+    let cells = display_cells(shown)
+    render_move(mut out, 0, row)
+    render_sgr(mut out, SGR_REVERSE)
+    render_sgr(mut out, if selected { SGR_BOLD } else { SGR_NORMAL_INTENSITY })
+    out.push_str(shown)
+    if width > cells { render_spaces(mut out, width - cells) }
+    render_sgr(mut out, SGR_NORMAL_INTENSITY)
+    render_sgr(mut out, SGR_NO_REVERSE)
+}
+
+priv fn render_completion(a: App, mut out: std.bytes.Bytes, height: u64) {
+    let .Some(open) = a.completion else { return }
+    let .Some((caret_row, caret_cell)) = a.caret_screen() else { return }
+    let words = open.candidates.words
+    let rows = std.num.min(words.len(), if height > 0 { height - 1 } else { 0 })
+    if rows == 0 { return }
+    let longest: u64 = 0
+    for word in words { longest = std.num.max(longest, std.text.char_count(word)) }
+    let width = longest + 2
+    let screen = a.width.to_u64()
+    let left = std.num.min(caret_cell, if screen > width { screen - width } else { 0 })
+    // Below the caret, unless the list would run off the bottom.
+    let top = if caret_row + 1 + rows <= height { caret_row + 1 } else if caret_row > rows { caret_row - rows } else { 0 }
+    for index in 0..rows {
+        render_move(mut out, left, top + index)
+        render_sgr(mut out, SGR_REVERSE)
+        if index == open.selected { render_sgr(mut out, SGR_BOLD) }
+        out.push_str(cell_window(" ${words[index]} ", 0, width))
+        render_sgr(mut out, SGR_NORMAL_INTENSITY)
+        render_sgr(mut out, SGR_NO_REVERSE)
+    }
+}
+
+/// A change or a match tick; the caret's cell is blank.
+priv fn render_ruler_style(mark: RulerMark) -> (str, Paint) {
+    match mark {
+        .Change => ("\u{2502}", .Yellow)
+        .Match => ("\u{2502}", .Blue)
+        .Caret => (" ", .Reset)
+    }
+}
+
+/// A thin bar the full height of the cell, so consecutive changed lines join into one strip, and a
+/// deletion a line on the cell's top edge, where the removed lines were.
+pub fn render_mark_glyph(kind: WireMarkKind) -> str {
+    match kind {
+        .Added | .Modified => "\u{258e}"
+        .Deleted => "\u{2594}"
+    }
+}
+
+/// The three shapes a compiler's own output uses, so the column reads without a legend.
+pub fn render_severity_glyph(severity: WireSeverity) -> str {
+    match severity {
+        .Error => "\u{2717}"
+        .Warning => "!"
+        .Info => "i"
+    }
+}
+
+priv fn render_severity_colour(severity: WireSeverity) -> Paint {
+    match severity {
+        .Error => .Red
+        .Warning => .Yellow
+        .Info => .Blue
+    }
+}
+
+priv fn render_mark_colour(kind: WireMarkKind) -> Paint {
+    match kind {
+        .Added => .Green
+        .Modified => .Yellow
+        .Deleted => .Red
+    }
+}
+
+/// The terminal colour one scope paints in. The mapping is documented in `docs/editor.md`; keep the
+/// two in step.
+pub fn render_scope_colour(scope: Scope) -> Paint {
+    match scope {
+        .Comment => .DarkGrey
+        .Keyword => .Magenta
+        .ControlKeyword => .Red
+        .String => .Green
+        .Number => .Yellow
+        .Type => .Cyan
+        .Function => .Blue
+        .Property => .DarkCyan
+        .Constant => .DarkYellow
+        .Plain => .Reset
+    }
+}
+
+/// The status row, padded to the width like every other row. No clear: reverse video over a cleared
+/// row is a black bar for however long the two writes are apart.
+priv fn render_status(a: App, mut out: std.bytes.Bytes, row: u64) {
+    let width = a.width.to_u64()
+    let text = cell_window(render_status_text(a), 0, width)
+    let cells = display_cells(text)
+    render_move(mut out, 0, row)
+    render_sgr(mut out, SGR_REVERSE)
+    out.push_str(text)
+    if width > cells { render_spaces(mut out, width - cells) }
+    render_sgr(mut out, SGR_NO_REVERSE)
+}
+
+pub fn render_status_text(a: App) -> str {
+    let width = a.width.to_u64()
+    if a.prompt is .Some(prompt) {
+        // `prompt_line` is the one formatter, shared with the headless host; only the overlays are
+        // built here.
+        if !(prompt is .Definitions { .. }) && a.prompt_line() is .Some(line) { return cell_window(line, 0, width) }
+        match prompt {
+            .ChangeDetails { line, before, after, truncated, .. } => {
+                let cut = if truncated { " (truncated)" } else { "" }
+                return "line $line: ${before.len()} removed, ${after.len()} added$cut   (Up/Down scroll, Esc closes)"
+            }
+            .Definitions { symbol, places, selected, truncated } => return definition_header(symbol, selected, places.len(), truncated)
+            _ => return ""
+        }
+    }
+    if a.status is .Some(message) { return message.clone() }
+    // What the checker said about this line, when the row is otherwise idle.
+    if a.caret_diagnostic() is .Some(item) { return "${render_severity_glyph(item.severity)} ${item.message}" }
+    let dirty = if a.document.is_dirty() { " [modified]" } else { "" }
+    let read_only = if a.document.is_read_only() { " [read-only]" } else { "" }
+    let trimmed = if a.document.history_stats().dropped > 0 { " [history trimmed]" } else { "" }
+    let (line, column) = a.caret_position()
+    // The caret count shows only when there is more than one: it is the state a person can forget
+    // they are in.
+    let count = a.document.selection().count()
+    let carets = if count > 1 { "  $count carets" } else { "" }
+    let right = "$dirty$read_only$trimmed$carets  $line:${column + 1}/${a.document.text().line_count()}  F1 help"
+    // The path is the part that gives way: the position and the modified flag are what the status
+    // line exists to say.
+    let used = display_cells(right)
+    let out = render_elide_front(a.path, if width > used { width - used } else { 0 })
+    out.push(right)
+    out
+}
+
+/// `text` padded to `room` cells, keeping its tail when it does not fit.
+pub fn render_elide_front(text: str, room: u64) -> str {
+    if room == 0 { return "" }
+    let cells = display_cells(text)
+    if cells <= room {
+        let out = text.clone()
+        for _ in 0..room - cells { out.push(" ") }
+        return out
+    }
+    let keep = room - 1
+    let start = byte_column_for_display(text, cells - keep)
+    let out = "\u{2026}"
+    out.push(text[start..])
+    out
+}
+
+priv fn render_caret(a: App, mut out: std.bytes.Bytes, height: u64) {
+    // The `_` in the prompt marks where typing lands; a hardware caret on the status row would fight
+    // it in the Replace prompt's second field.
+    if a.prompt.is_some() {
+        out.push_str("\u{1b}[?25l")
+        return
+    }
+    match a.caret_screen() {
+        .Some((row, cell)) if row < height && cell < a.width.to_u64() => {
+            render_move(mut out, cell, row)
+            out.push_str("\u{1b}[?25h")
+        }
+        _ => out.push_str("\u{1b}[?25l")
+    }
+}
+
+priv fn render_help(mut a: App, mut out: std.bytes.Bytes) {
+    let _ = a.take_frame()
+    out.push_str("\u{1b}[2J")
+    render_move(mut out, 0, 0)
+    out.push_str("\u{1b}[?25l")
+    out.push_str("forge-editor \u{2014} keys")
+    let width = a.width.to_u64()
+    let rows = a.height.to_u64()
+    for index in 0..HELP.len() {
+        let row = index + 2
+        if row + 1 >= rows { break }
+        let (keys, what) = HELP[index]
+        let line = "  $keys"
+        let padding = std.text.char_count(keys)
+        while padding < 28 {
+            line.push(" ")
+            padding += 1
+        }
+        line.push(" ")
+        line.push(what)
+        render_move(mut out, 0, row)
+        out.push_str(cell_window(line, 0, width))
+    }
+    render_move(mut out, 0, if rows > 0 { rows - 1 } else { 0 })
+    render_sgr(mut out, SGR_REVERSE)
+    out.push_str(cell_window("press any key to return", 0, width))
+    render_sgr(mut out, SGR_NO_REVERSE)
+}
