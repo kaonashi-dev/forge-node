@@ -1,0 +1,115 @@
+namespace agents
+
+priv fn env_with(vars: Vec<(str, str)>) -> proto.ResolvedEnvironment {
+    let env = testing.env_with_path([])
+    env.vars = vars.clone()
+    env
+}
+
+priv fn after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag { return args.get_cloned(i + 1) }
+    }
+    .None
+}
+
+priv fn ok_args(r: Result<Vec<str>, str>) -> Vec<str> {
+    match r {
+        .Ok(a) => a.clone()
+        .Err(_) => []
+    }
+}
+
+test "claude runs haiku at low effort without tools unless a model is named" {
+    provide { std.sys.Host } {
+        let env = env_with([])
+        let args = ok_args(commit_message_args("claude", " ", env))
+        assert after(args, "--model") == .Some(COMMIT_CLAUDE_MODEL)
+        assert after(args, "--effort") == .Some("low")
+        assert after(args, "--tools") == .Some("")
+        assert args.contains("-p")
+        let named = ok_args(commit_message_args("claude", "claude-sonnet-5-5", env))
+        assert after(named, "--model") == .Some("claude-sonnet-5-5")
+    }
+}
+
+test "opencode takes the model it last used at the low variant" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("commit")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let state = std.path.join(home.path(), ".local/state/opencode")
+        std.sys.Fs.make_dir_all(state)?
+        testing.write_text(std.path.join(state, "model.json"), "{\"recent\":[{\"providerID\":\"openai\",\"modelID\":\"gpt-6.3-astra\"},{\"providerID\":\"x\",\"modelID\":\"y\"}]}")?
+        let env = env_with([("HOME", home.path())])
+        let args = ok_args(commit_message_args("opencode", "", env))
+        assert args[0] == "run"
+        assert after(args, "--model") == .Some("openai/gpt-6.3-astra#low")
+    }
+}
+
+test "opencode keeps a named variant and runs its default without state" {
+    provide { std.sys.Host } {
+        let empty = std.r#test.TempDir.with_prefix("commit")?
+        defer std.r#test.TempDir.close_quiet(move empty)
+        let env = env_with([("XDG_STATE_HOME", empty.path())])
+        assert after(ok_args(commit_message_args("opencode", "", env)), "--model").is_none()
+        assert after(ok_args(commit_message_args("opencode", "openai/gpt-6#high", env)), "--model") == .Some("openai/gpt-6#high")
+        assert after(ok_args(commit_message_args("opencode", "openai/gpt-6", env)), "--model") == .Some("openai/gpt-6#low")
+    }
+}
+
+test "a provider without the mode is refused" {
+    provide { std.sys.Host } {
+        assert commit_message_supported("claude") && commit_message_supported("opencode") && !commit_message_supported("cursor")
+        assert commit_message_args("cursor", "", env_with([])).is_err()
+    }
+}
+
+test "errors reported in json win over the exit status" {
+    let claude = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"There's an issue with the selected model.\"}"
+    assert agent_answer("claude", std.bytes.of_str(claude)) == .Error("There's an issue with the selected model.")
+    let opencode = "{\"type\":\"error\",\"error\":{\"type\":\"provider.no-route\",\"message\":\"Variant unavailable for openai/gpt-6: low\"}}"
+    assert agent_answer("opencode", std.bytes.of_str(opencode)) == .Error("Variant unavailable for openai/gpt-6: low")
+}
+
+test "text is read from each providers own shape" {
+    assert agent_answer("claude", std.bytes.of_str("{\"type\":\"result\",\"is_error\":false,\"result\":\"Fix it\"}")) == .Text("Fix it")
+    let opencode = "{\"type\":\"step_start\"}\n{\"type\":\"text\",\"part\":{\"text\":\"Add \"}}\n{\"type\":\"text\",\"part\":{\"text\":\"retries\"}}\n"
+    assert agent_answer("opencode", std.bytes.of_str(opencode)) == .Text("Add retries")
+    assert agent_answer("opencode", std.bytes.of_str("not json")) == .Nothing
+}
+
+test "a run reads the prompt from stdin and reports a hang as a timeout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("commit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let echo = testing.write_script(dir.path(), "claude", "#!/bin/sh\nread -r line\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"%s\"}' \"$$line\"\n")?
+        let env = testing.env_with_path(["/bin", "/usr/bin"])
+        assert draft_commit_message("claude", echo, "", env, dir.path(), "Subject from stdin\n", 10_000) == .Ok("Subject from stdin")
+        let hang = testing.write_script(dir.path(), "slow", "#!/bin/sh\nexec sleep 30\n")?
+        let error = draft_commit_message("claude", hang, "", env, dir.path(), "x", 300)
+        assert error is .Err(e) && e.starts_with("claude did not answer within")
+    }
+}
+
+test "a failed exit without json names its stderr" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("commit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fail_script = testing.write_script(dir.path(), "opencode", "#!/bin/sh\necho 'not logged in' >&2\nexit 3\n")?
+        let env = testing.env_with_path(["/bin", "/usr/bin"])
+        let error = draft_commit_message("opencode", fail_script, "x/y", env, dir.path(), "x", 10_000)
+        assert error is .Err(e) && e.starts_with("opencode exited with") && e.ends_with(": not logged in")
+    }
+}
+
+test "a long error is clipped to one line" {
+    let long = "word\n".repeat(400)
+    match agent_answer("claude", std.bytes.of_str("{\"type\":\"result\",\"is_error\":true,\"result\":${json_quote(long)}}")) {
+        .Error(e) => {
+            assert !e.contains("\n")
+            assert e.ends_with("…")
+        }
+        _ => assert false
+    }
+}

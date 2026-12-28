@@ -1,0 +1,45 @@
+namespace agents
+
+priv fn has_pair(args: Vec<str>, a: str, b: str) -> bool {
+    for i in 1..args.len() {
+        if args[i - 1] == a && args[i] == b { return true }
+    }
+    false
+}
+
+test "model and effort follow the cli" {
+    provide { std.sys.Host } {
+        let env = testing.env_with_path([])
+        let .Some(claude) = router_args("claude", "claude-opus-5-5", "low", mut env) else {
+            assert false
+            return
+        }
+        assert has_pair(claude, "--tools", "")
+        assert has_pair(claude, "--effort", "low")
+        let cases: Vec<(str, str)> = [
+            ("opencode/deepseek-v4.1-flash", "opencode/deepseek-v4.1-flash#low")
+            ("openai/gpt-6.3-astra#high", "openai/gpt-6.3-astra#high")
+        ]
+        for case in cases {
+            let opencode_env = testing.env_with_path([])
+            let .Some(args) = router_args("opencode", case.0, "low", mut opencode_env) else {
+                assert false
+                continue
+            }
+            assert has_pair(args, "--model", case.1)
+            assert opencode_env.get("OPENCODE_CONFIG_CONTENT") is .Some(v) && v.contains("tool.use")
+        }
+    }
+}
+
+test "a ranking reads the answer and a cancelled run is a timeout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("router")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let answer = testing.write_script(dir.path(), "claude", "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"[1]\"}'\n")?
+        let env = testing.env_with_path(["/bin", "/usr/bin"])
+        assert rank_review("claude", answer, "claude-opus-5-5", "", env.clone(), "rank", 10_000) { => false } == .Ok("[1]")
+        let hang = testing.write_script(dir.path(), "slow", "#!/bin/sh\nexec sleep 30\n")?
+        assert rank_review("claude", hang, "claude-opus-5-5", "", env.clone(), "rank", 10_000) { => true } == .Err("timed out")
+    }
+}
