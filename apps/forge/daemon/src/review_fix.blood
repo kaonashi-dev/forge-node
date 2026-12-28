@@ -1,0 +1,128 @@
+namespace daemon
+
+pub enum FixStep {
+    Review(proto.Id)
+    Fixer(proto.Id)
+    Starting
+}
+
+pub struct FixLoop {
+    pub workspace: proto.Id
+    pub max: u32
+    pub provider: str
+    pub profile: Option<proto.Id>
+    pub ask: ReviewStart
+    pub step: FixStep
+    pub iteration: u32 = 0
+    pub findings: u32 = 0
+    pub deadline: u64
+    pub cancelled: bool = false
+}
+
+pub fn Core.start_fix_loop(mut core: Core, reply: Reply, kind: proto.ClientKind, review_id: proto.Id, max_iterations: Option<u32>, move provider: Option<str>, profile_id: Option<proto.Id>) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request: .StartFixLoop { review_id, max_iterations, provider, profile_id } })
+        return .Later
+    }
+    let (run, _) = core.read_review(review_id) catch { e => return .Now(.Err(e)) }
+    let workspace = run.workspace_id
+    if !(run.target is .Workspace { .. }) { return .Now(.Err(proto.ProtocolError.invalid_request("a fix loop works on a workspace review, never a pull request's"))) }
+    if core.fix_loops.contains(workspace) { return .Now(.Err(proto.ProtocolError.conflict("a fix loop is already running for this workspace"))) }
+    let stored = core.reviews.review_run_request(review_id) catch { e => return .Now(.Err(db_err(e))) }
+    let request = stored ?? proto.ReviewRequest { tier: .Some(run.tier), preset: .Some(run.preset), reviewers: proto.ReviewerOptions { count: .Some(run.reviewers) } }
+    let fixer = provider ?? core.config.str_at("review.provider")
+    let profile = if profile_id.is_none() && fixer == run.provider { request.profile_id } else { profile_id }
+    let ask = ReviewStart { target: run.target, provider: .Some(run.provider), request }
+    let f = FixLoop {
+        workspace, max: std.num.min(10, std.num.max(1, max_iterations ?? 3)), provider: fixer, profile, ask
+        step: .Review(review_id), deadline: std.sys.Clock.now() + core.review_budget()
+    }
+    core.fix_loops.insert(workspace, f)
+    .Now(.Ok(.FixLoopStarted { workspace_id: workspace }))
+}
+
+pub fn Core.cancel_fix_loop(mut core: Core, workspace: proto.Id) -> Result<proto.Response, proto.ProtocolError> {
+    if !core.fix_loops.contains(workspace) { return .Err(proto.ProtocolError.not_found("fix loop")) }
+    let _ = core.fix_loops.modify(workspace) { f => f.cancelled = true }
+    .Ok(.Ack)
+}
+
+priv fn Core.fix_progress(mut core: Core, f: FixLoop, done: bool, move error: Option<str>) needs { std.sys.Net, std.sys.Poll } {
+    core.broadcast(.FixLoopUpdated { workspace_id: f.workspace, iteration: f.iteration, findings: f.findings, done, error })
+}
+
+pub fn Core.fix_review_started(mut core: Core, workspace: proto.Id, move result: Result<proto.Id, proto.ProtocolError>) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(f) = core.fix_loops.remove(workspace) else { return }
+    match move result {
+        .Err(e) => core.fix_progress(f, true, .Some("the review did not start: ${e.message}"))
+        .Ok(id) => {
+            f.step = .Review(id)
+            f.iteration += 1
+            core.fix_loops.insert(workspace, f)
+        }
+    }
+}
+
+priv fn Core.close_fixer(mut core: Core, id: proto.Id) needs { std.sys.Host, std.os.Libc, Posix } {
+    if core.sessions.get_view(id) is .Some(s) && s.state.is_terminal() { let _ = core.close_session(id) }
+    else {
+        let _ = core.close_on_exit.insert(id)
+        core.spec_kill(id)
+    }
+}
+
+priv fn Core.advance_fix(mut core: Core, mut f: FixLoop, now: u64) -> Result<bool, str> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if f.cancelled || now >= f.deadline {
+        match f.step {
+            .Fixer(id) => core.close_fixer(id)
+            .Review(id) => if f.iteration > 0 { core.stop_review(id) }
+            .Starting => {}
+        }
+        return .Err(if f.cancelled { "cancelled" } else { "timed out" })
+    }
+    match f.step {
+        .Starting => return .Ok(false)
+        .Review(id) => {
+            if f.iteration > 0 && !core.review_cancelled(id) { return .Ok(false) }
+            let (run, findings) = core.read_review(id) catch { e => return .Err(e.message) }
+            if !(run.status is .Completed) { return .Err("the review did not complete: ${run.error ?? "no result"}") }
+            let standing: Vec<proto.Finding> = []
+            for item in move findings { if item.is_to_fix() { standing.push(item) } }
+            f.findings = review.sat_u32(standing.len())
+            if f.iteration > 0 { core.fix_progress(f, false, .None) }
+            if standing.is_empty() || f.iteration >= f.max { return .Ok(true) }
+            let (prompt, _) = proto.findings_prompt(standing, 8192)
+            if prompt.is_empty() { return .Err("no finding fits the agent's prompt") }
+            let launch = AgentLaunch { workspace_id: f.workspace, provider_id: f.provider.clone(), profile_id: f.profile, title: .Some("Forge Review · fix loop"), initial_prompt: .Some(prompt) }
+            match core.launch_agent(.None, move launch) {
+                .Ok(session) => f.step = .Fixer(session)
+                .Err(e) => return .Err("the fixer did not start: ${e.message}")
+            }
+        }
+        .Fixer(id) => {
+            if core.launches.contains(id) { return .Ok(false) }
+            let .Some(s) = core.sessions.get_view(id) else { return .Err("the fixer session was closed") }
+            let .Some(state) = review_agent_state(s) else { return .Ok(false) }
+            if state == "is waiting for input" { return .Err("the fixer is waiting for an answer in its terminal") }
+            core.close_fixer(id)
+            if (try core.begin_review(.Fix(f.workspace), f.ask.clone())) is .Err(e) { return .Err("the review did not start: ${e.message}") }
+            f.step = .Starting
+        }
+    }
+    f.deadline = now + core.review_budget()
+    .Ok(false)
+}
+
+pub fn Core.settle_fix_loops(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if core.fix_loops.is_empty() { return }
+    let workspaces: Vec<proto.Id> = []
+    for id in core.fix_loops.keys_view() { workspaces.push(id) }
+    for id in workspaces {
+        let .Some(f) = core.fix_loops.remove(id) else { continue }
+        match core.advance_fix(mut f, std.sys.Clock.now()) {
+            .Ok(false) => core.fix_loops.insert(id, f)
+            .Ok(true) => core.fix_progress(f, true, .None)
+            .Err(error) => core.fix_progress(f, true, .Some(error.clone()))
+        }
+    }
+}

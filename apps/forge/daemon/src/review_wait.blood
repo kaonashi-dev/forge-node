@@ -22,6 +22,7 @@ pub fn Core.launch_reviewers(mut core: Core, move w: ReviewWait) needs { std.sys
 }
 
 pub fn Core.review_deadline(core: Core, mut best: Option<u64>) {
+    for f in core.fix_loops.values_view() { best = .Some(std.num.min(best ?? f.deadline, f.deadline)) }
     for w in core.waiting_reviews.values_view() {
         best = .Some(std.num.min(best ?? w.deadline, w.deadline))
         for seat in w.batch.seats {

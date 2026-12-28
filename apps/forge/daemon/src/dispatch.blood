@@ -183,6 +183,8 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .TrustReviewPacks { workspace_id, provider_id, profile_id } => core.trust_packs(reply, kind, workspace_id, move provider_id, profile_id)
         .StartReview { target, tier, provider, profile_id, preset, instructions, model, effort, reviewers } => core.start_review(reply, kind, .StartReview { target, tier, provider, profile_id, preset, instructions, model, effort, reviewers })
         .CancelReview { review_id } => .Now(try core.cancel_review(review_id))
+        .StartFixLoop { review_id, max_iterations, provider, profile_id } => core.start_fix_loop(reply, kind, review_id, max_iterations, provider, profile_id)
+        .CancelFixLoop { workspace_id } => .Now(core.cancel_fix_loop(workspace_id))
         other => .Now(.Err(not_available(request_name(other))))
     }
 }

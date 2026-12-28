@@ -285,6 +285,7 @@ pub fn Core.serve(mut core: Core, listener: i32, signals: std.sys.SignalWatcher)
         core.settle_handoffs()
         core.settle_spec_runs()
         core.settle_reviews()
+        core.settle_fix_loops()
     }
 }
 
