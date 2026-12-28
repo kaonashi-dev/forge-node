@@ -55,7 +55,7 @@ pub fn router_args(provider: str, model: str, effort: str, mut env: proto.Resolv
 
 /// Run the router once with `prompt` on stdin. Err is a fixed diagnostic: CLI output and prompt
 /// text never reach coverage.
-pub fn rank_review(provider: str, program: str, model: str, effort: str, move env: proto.ResolvedEnvironment, prompt: str, timeout_ms: u64, cancelled: () -> bool) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+pub fn rank_review(provider: str, program: str, model: str, effort: str, move env: proto.ResolvedEnvironment, prompt: str, timeout_ms: u64, cancelled: () -> bool) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let run_env = env
     let .Some(args) = router_args(provider, model, effort, mut run_env) else { return .Err("unsupported provider or model settings") }
     let spec = login_spec(program, args, run_env.vars, run_env.path_entries, timeout_ms, MAX_ROUTER_OUTPUT)

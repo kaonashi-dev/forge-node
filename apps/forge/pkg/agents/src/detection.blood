@@ -10,7 +10,7 @@ pub fn detect(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment,
     proto.DetectionResult { provider_id: descriptor.id.clone(), status, checked_at: proto.Timestamp.now() }
 }
 
-priv fn detect_status(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, override_path: Option<str>) -> proto.DetectionStatus needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn detect_status(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, override_path: Option<str>) -> proto.DetectionStatus needs { std.sys.Process, std.sys.Fs } {
     if override_path is .Some(over) { return probe_and_verify(descriptor, env, over, over) }
     let last_rejected: Option<proto.DetectionStatus> = .None
     for candidate in descriptor.binary_candidates {
@@ -26,7 +26,7 @@ priv fn detect_status(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvi
     last_rejected ?? .NotFound
 }
 
-priv fn probe_and_verify(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, program: str, candidate: str) -> proto.DetectionStatus needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn probe_and_verify(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, program: str, candidate: str) -> proto.DetectionStatus needs { std.sys.Process, std.sys.Fs } {
     let probe = descriptor.version_probe.clone()
     let out = run_capped(program, probe.args, probe.timeout_ms.to_u64(), env) catch {
         e => return .Rejected { candidate: candidate.clone(), reason: "failed to run version probe: ${spawn_failure(e)}" }
@@ -58,7 +58,7 @@ priv fn probe_and_verify(descriptor: proto.AgentDescriptor, env: proto.ResolvedE
 /// Run `program` under the resolved login environment, capped by `timeout_ms`, and return its
 /// stdout. None covers every failure (spawn, timeout, non-zero exit): a usage reader treats them
 /// all as no reading rather than a wrong one.
-pub fn run_to_completion(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub fn run_to_completion(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
     let out = run_capped(program, args, timeout_ms, env) ?? return .None
     if out.timed_out || !out.success() { return .None }
     .Some(out.stdout)

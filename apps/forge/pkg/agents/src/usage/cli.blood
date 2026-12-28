@@ -55,7 +55,7 @@ pub fn cli_collect(descriptor: proto.AgentDescriptor, executable: str, probe: pr
 }
 
 /// `program`'s stdout when it exits 0 within `timeout_ms`; every other outcome is none.
-pub fn run_to_completion(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub fn run_to_completion(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
     let out = proc.run(agents.login_spec(program, args, env.vars, env.path_entries, timeout_ms, PROBE_OUTPUT_CAP)) ?? return .None
     if out.timed_out || !out.success() { return .None }
     .Some(out.stdout)

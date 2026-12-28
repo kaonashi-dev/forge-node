@@ -11,7 +11,7 @@ pub fn login_spec(program: str, args: Vec<str>, vars: Vec<(str, str)>, path_entr
         env.push((pair.0.clone(), pair.1.clone()))
     }
     if !has_path && !path_entries.is_empty() {
-        env.push(("PATH", std.text.join(path_entries.clone(), ":")))
+        env.push(("PATH", std.text.join(path_entries, ":")))
     }
     proc.via_interpreter(proc.Spec {
         program: program.clone()

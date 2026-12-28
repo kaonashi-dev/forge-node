@@ -5,7 +5,7 @@ priv fn sh(script: str, timeout_ms: u64) -> Spec {
 }
 
 // A process the group kill reached is gone or a zombie awaiting its new parent's reap.
-priv fn still_running(pid: str) -> bool needs { std.sys.Process, std.sys.Env } {
+priv fn still_running(pid: str) -> bool needs { std.sys.Process } {
     let probe = run(Spec { program: "/bin/ps", args: ["-o", "stat=", "-p", pid.clone()], timeout_ms: 5_000 }) ?? return false
     let stat = probe.stdout_text().trim()
     probe.success() && !stat.is_empty() && !stat.starts_with("Z")

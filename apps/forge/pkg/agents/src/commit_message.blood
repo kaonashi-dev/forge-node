@@ -77,7 +77,7 @@ pub fn opencode_current_model(env: proto.ResolvedEnvironment) -> Option<str> nee
 
 /// Run `program` once with `prompt` on stdin from `cwd` and return its answer, or what went
 /// wrong in words for the person.
-pub fn draft_commit_message(provider: str, program: str, model: str, env: proto.ResolvedEnvironment, cwd: str, prompt: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub fn draft_commit_message(provider: str, program: str, model: str, env: proto.ResolvedEnvironment, cwd: str, prompt: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
     let args = match commit_message_args(provider, model, env) {
         .Ok(a) => a
         .Err(e) => return .Err(e)

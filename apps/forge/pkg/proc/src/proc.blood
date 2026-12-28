@@ -1,6 +1,7 @@
 /// The one way the daemon runs a captured subprocess: its own process group, a wall-clock
 /// budget enforced by killing that group, every stream capped before it is held, and the child
-/// reaped before the call returns unless it outlives `SIGKILL` (see `abandon`).
+/// reaped before the call returns, except a leader still there half a second after `SIGKILL`,
+/// which is disowned rather than waited for.
 namespace proc
 
 /// Most of one stream a spec keeps when it names no cap.
@@ -195,7 +196,7 @@ priv fn shebang(program: str) -> Option<Vec<str>> needs { std.sys.Fs } {
 
 priv fn read_head(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
-    let st = std.sys.Fs.stat_fd(fd) catch { _ => {
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => {
         std.sys.Fs.close_quiet(move fd)
         return .None
     } }
