@@ -1,0 +1,42 @@
+namespace agents.testing
+
+// Fixtures shared by this package's tests: real executable scripts and a resolved environment
+// whose PATH is exactly the directories a test names.
+
+/// Write `body` to `dir/name` as an executable (`0755`) and return its path.
+pub fn write_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    write_mode(path, body, 493)?
+    path
+}
+
+/// Write `body` to `path` with permission bits `mode`, replacing a file already there.
+pub fn write_mode(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(body)) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    } }
+    std.sys.Fs.close(move fd)?
+}
+
+/// A `/bin/sh` script that prints `line` and exits 0.
+pub fn echo_script(line: str) -> str { "#!/bin/sh\necho '$line'\n" }
+
+/// An environment whose PATH is exactly `dirs` and which sets no variables.
+pub fn env_with_path(dirs: Vec<str>) -> proto.ResolvedEnvironment {
+    proto.ResolvedEnvironment {
+        shell: "/bin/sh"
+        vars: []
+        path_entries: dirs
+        resolved_at: proto.Timestamp.unix_epoch()
+        source: .ProcessFallback
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+pub fn write_text(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+}

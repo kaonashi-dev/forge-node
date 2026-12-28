@@ -1,0 +1,7 @@
+Package {
+    name: "forge_agents"
+    test_caps: [.Clock, .Fs, .Env, .Process, .Random]
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+    ]
+}
