@@ -1,0 +1,525 @@
+/// Name ranking for the navigation index: neo_frizbee 0.13's fuzzy score (Smith-Waterman with
+/// affine gaps, emulated lane for lane as its aarch64 kernel runs, because its horizontal gap pass
+/// is a log-step scan whose answer depends on the lane count), plus our basename and depth bonuses
+/// so a query without `/` prefers `entries.ts` over a hit in a folder named `entries`.
+namespace files
+
+/// Enough to lift a basename hit over a longer path that also matched.
+priv const BASENAME_BONUS: u64 = 1_000
+priv const EXACT_BONUS: u64 = 500
+
+priv const FZ_MATCH: u64 = 12
+priv const FZ_MISMATCH: u64 = 6
+priv const FZ_GAP_OPEN: u64 = 5
+priv const FZ_GAP_EXTEND: u64 = 1
+priv const FZ_PREFIX: u64 = 12
+priv const FZ_DELIMITER: u64 = 4
+priv const FZ_CAPITAL: u64 = 4
+priv const FZ_MATCHING_CASE: u64 = 4
+priv const FZ_EXACT: u64 = 8
+priv const FZ_MAX_HAYSTACK: u64 = 1024
+priv const FZ_U16_MAX: u64 = 65535
+/// The prefilter's chunk width, independent of the scoring kernel's.
+priv const FZ_PREFILTER_LANES: u64 = 16
+
+/// Ranks the files in `tree` for `query`, best first, at most `limit` of them.
+pub fn search_names(tree: FileTree, query: str, limit: u64) -> SearchResults {
+    let limit = std.num.clamp(limit, 1, MAX_SEARCH_RESULTS)
+    let needle = needle_of(query)
+    if needle.is_empty() { return SearchResults { truncated: tree.truncated } }
+    let path_query = needle.contains("/")
+    let scored: Vec<(u64, u64, str)> = []
+    let index: u64 = 0
+    for entry in tree.entries {
+        if entry.ignored || entry.kind != .File { continue }
+        if fuzzy_match(needle, entry.path) is .Some(hit) {
+            scored.push((name_score(entry.path, needle, hit.0, hit.1, path_query), index, entry.path.clone()))
+        }
+        index += 1
+    }
+    let truncated = tree.truncated || scored.len() > limit
+    scored.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let matches: Vec<proto.SearchMatch> = []
+    for row in scored {
+        if matches.len() >= limit { break }
+        matches.push(proto.SearchMatch { path: row.2.clone(), line: 0, column: 0, text: row.2.clone() })
+    }
+    SearchResults { matches, truncated }
+}
+
+priv fn is_space_char(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+/// The query as the matcher sees it: whitespace dropped, so `app shell` is `appshell`, and a
+/// pasted `./src/x` is `src/x`.
+priv fn needle_of(query: str) -> str {
+    let trimmed = query.trim()
+    let relative = if trimmed.starts_with("./") { trimmed[2..].clone() } else { trimmed }
+    let out = std.bytes.Bytes.new()
+    for c in relative.chars() {
+        if !is_space_char(c) { push_char(mut out, c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn name_score(path: str, needle: str, match_score: u64, exact: bool, path_query: bool) -> u64 {
+    let score = match_score + (if exact { EXACT_BONUS } else { 0 })
+    if path_query { return score }
+    let base = last_component(path)
+    if same_without_spaces(base, needle) {
+        score += BASENAME_BONUS + EXACT_BONUS
+    } else if folded_subsequence(base, needle) {
+        score += BASENAME_BONUS
+    }
+    let slashes: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slashes += 1 }
+    }
+    if score > slashes { score - slashes } else { 0 }
+}
+
+priv fn ascii_fold_char(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// `needle` has had its whitespace dropped, so `Release Notes.md` must too.
+priv fn same_without_spaces(base: str, needle: str) -> bool {
+    let a: Vec<u32> = []
+    for c in base.chars() {
+        if !is_space_char(c) { a.push(ascii_fold_char(c)) }
+    }
+    let b: Vec<u32> = [ascii_fold_char(c) for c in needle.chars()]
+    a == b
+}
+
+priv fn folded_subsequence(haystack: str, needle: str) -> bool {
+    let hay: Vec<u32> = [ascii_fold_char(c) for c in haystack.chars()]
+    let at: u64 = 0
+    for want in needle.chars() {
+        let w = ascii_fold_char(want)
+        loop {
+            if at >= hay.len() { return false }
+            let got = hay[at]
+            at += 1
+            if got == w { break }
+        }
+    }
+    true
+}
+
+// ---- neo_frizbee 0.13, `max_typos(Some(0))`, `CaseMatching::Ignore`, aarch64 kernels
+
+/// `(score, exact)`, or none when the prefilter rejects `haystack`.
+pub fn fuzzy_match(needle: str, haystack: str) -> Option<(u64, bool)> {
+    if needle.is_empty() { return .Some((0, false)) }
+    let nb = std.bytes.of_str(needle)
+    let hb = std.bytes.of_str(haystack)
+    let char_count: u64 = 0
+    for _ in needle.chars() { char_count += 1 }
+    if hb.len() < char_count { return .None }
+    let ascii = fz_is_ascii(nb)
+    let window = if ascii { fz_prefilter_ascii(nb, hb) } else { fz_prefilter_unicode(needle, hb) }
+    let .Some(found) = window else { return .None }
+    let s = if found.0 > 0 { found.0 - 1 } else { 0 }
+    let trimmed: Vec<u8> = hb.slice(s, found.1)
+    let include_prefix = s == 0
+    let score = if trimmed.len() > FZ_MAX_HAYSTACK {
+        fz_greedy(nb, trimmed, include_prefix) ?? 0
+    } else {
+        let lanes: u64 = if 18 * nb.len() + 20 <= 255 { 16 } else { 8 }
+        let mx: u64 = if lanes == 16 { 255 } else { FZ_U16_MAX }
+        if ascii { fz_sw_ascii(nb, trimmed, include_prefix, lanes, mx) } else { fz_sw_unicode(needle, trimmed, include_prefix, lanes, mx) }
+    }
+    let exact = s == 0 && found.1 == hb.len() && nb == trimmed
+    .Some((if exact { std.num.min(score + FZ_EXACT, FZ_U16_MAX) } else { score }, exact))
+}
+
+priv fn fz_is_ascii(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] > 127 { return false }
+    }
+    true
+}
+
+priv fn fz_flip(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { return c - 32 }
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    c
+}
+
+/// Greedy leftmost subsequence under ASCII folding: from the first hit of the first byte to just
+/// past the last occurrence anywhere of the last byte.
+priv fn fz_prefilter_ascii(nb: [u8], hb: [u8]) -> Option<(u64, u64)> {
+    if hb.len() == 0 { return .None }
+    let pos: u64 = 0
+    let first: u64 = 0
+    for k in 0..nb.len() {
+        let c1 = nb[k]
+        let c2 = fz_flip(c1)
+        while pos < hb.len() && hb[pos] != c1 && hb[pos] != c2 { pos += 1 }
+        if pos >= hb.len() { return .None }
+        if k == 0 { first = pos }
+        pos += 1
+    }
+    let c1 = nb[nb.len() - 1]
+    let c2 = fz_flip(c1)
+    let last: u64 = 0
+    for i in 0..hb.len() {
+        if hb[i] == c1 || hb[i] == c2 { last = i }
+    }
+    .Some((first, last + 1))
+}
+
+/// Each needle scalar with its case flip. Only ASCII flips: Blood has no Unicode case table, so a
+/// non-ASCII letter matches its own spelling only.
+priv fn fz_unicode_chars(needle: str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for c in needle.chars() {
+        let b = std.bytes.Bytes.new()
+        push_char(mut b, c)
+        let orig = std.bytes.Bytes.into_vec(move b)
+        let flip: Vec<u8> = if c < 128 { [fz_flip(c.to_u8())] } else { orig.clone() }
+        out.push((orig, flip))
+    }
+    out
+}
+
+priv fn fz_variant_at(hb: [u8], p: u64, orig: [u8], flip: [u8]) -> bool {
+    let n = orig.len()
+    if p + n > hb.len() { return false }
+    hb[p..p + n] == orig || hb[p..p + n] == flip
+}
+
+priv fn fz_prefilter_unicode(needle: str, hb: [u8]) -> Option<(u64, u64)> {
+    let chars = fz_unicode_chars(needle)
+    let hlen = hb.len()
+    if hlen == 0 { return .None }
+    let pos: u64 = 0
+    let first: u64 = 0
+    let last_pos: u64 = 0
+    for k in 0..chars.len() {
+        while pos < hlen && !fz_variant_at(hb, pos, chars[k].0, chars[k].1) { pos += 1 }
+        if pos >= hlen { return .None }
+        if k == 0 { first = pos }
+        last_pos = pos
+        pos += 1
+    }
+    let tail = chars[chars.len() - 1].clone()
+    let cl = tail.0.len()
+    let chunk_base = (last_pos / FZ_PREFILTER_LANES) * FZ_PREFILTER_LANES
+    let best: u64 = 0
+    if chunk_base + cl - 1 + FZ_PREFILTER_LANES >= hlen {
+        for p in last_pos..hlen {
+            if fz_variant_at(hb, p, tail.0, tail.1) { best = p }
+        }
+        return .Some((first, best + cl))
+    }
+    // The backward scan accepts the last byte of either variant after the prefix of either.
+    for p in chunk_base..hlen {
+        if p + cl > hlen { continue }
+        let end_byte = hb[p + cl - 1]
+        if end_byte != tail.0[cl - 1] && end_byte != tail.1[cl - 1] { continue }
+        if cl == 1 || hb[p..p + cl - 1] == tail.0[..cl - 1] || hb[p..p + cl - 1] == tail.1[..cl - 1] { best = p }
+    }
+    .Some((first, best + cl))
+}
+
+priv fn fz_sat_add(a: u64, b: u64, mx: u64) -> u64 { std.num.min(a + b, mx) }
+
+priv fn fz_sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Lanes `0..lanes` of `v` shifted up by `s`, the low ones filled from `prev`'s high lanes.
+priv fn fz_shift(v: [u64; 16], prev: [u64; 16], s: u64, lanes: u64) -> [u64; 16] {
+    let out: [u64; 16] = [0; 16]
+    for i in 0..lanes { out[i] = if i < s { prev[lanes - s + i] } else { v[i - s] } }
+    out
+}
+
+priv fn fz_shift_bool(v: [bool; 16], prev: [bool; 16], s: u64, lanes: u64) -> [bool; 16] {
+    let out: [bool; 16] = [false; 16]
+    for i in 0..lanes { out[i] = if i < s { prev[lanes - s + i] } else { v[i - s] } }
+    out
+}
+
+@derive(Copy)
+priv struct FzChunk {
+    bytes: [u8; 16]
+    bonus: [u64; 16]
+    lower_last: bool
+    delim_last: bool
+}
+
+priv fn fz_chunk(hb: [u8], base: u64, lanes: u64, prev_lower: bool, prev_delim: bool, prefix: bool, mx: u64) -> FzChunk {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..lanes {
+        if base + i < hb.len() { bytes[i] = hb[base + i] }
+    }
+    let lower: [bool; 16] = [false; 16]
+    let delim: [bool; 16] = [false; 16]
+    let bonus: [u64; 16] = [0; 16]
+    for i in 0..lanes {
+        let b = bytes[i]
+        let up = b >= 'A' && b <= 'Z'
+        lower[i] = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        delim[i] = !(up || lower[i] || digit || b > 127)
+        let before_lower = if i == 0 { prev_lower } else { lower[i - 1] }
+        let before_delim = if i == 0 { prev_delim } else { delim[i - 1] }
+        let v: u64 = 0
+        if before_delim && !delim[i] { v = fz_sat_add(v, FZ_DELIMITER, mx) }
+        if up && before_lower { v = fz_sat_add(v, FZ_CAPITAL, mx) }
+        if prefix && i == 0 { v = fz_sat_add(v, FZ_PREFIX, mx) }
+        bonus[i] = fz_sat_add(v, FZ_MATCH + FZ_MISMATCH, mx)
+    }
+    FzChunk { bytes, bonus, lower_last: lower[lanes - 1], delim_last: delim[lanes - 1] }
+}
+
+/// The match / skip-needle step shared by both kernels, before the horizontal pass.
+priv fn fz_cell(prev_row: [u64; 16], prev_above: [u64; 16], bonus: [u64; 16], mm: [bool; 16], exact: [bool; 16], up_gap: [bool; 16], lanes: u64, mx: u64) -> ([u64; 16], [u64; 16]) {
+    let diag = fz_shift(prev_row, prev_above, 1, lanes)
+    let up: [u64; 16] = [0; 16]
+    for i in 0..lanes {
+        let d = fz_sat_add(diag[i], if mm[i] { bonus[i] } else { 0 }, mx)
+        d = fz_sat_sub(d, FZ_MISMATCH)
+        diag[i] = fz_sat_add(d, if exact[i] { FZ_MATCHING_CASE } else { 0 }, mx)
+        up[i] = fz_sat_sub(fz_sat_sub(prev_row[i], FZ_GAP_EXTEND), if up_gap[i] { FZ_GAP_OPEN - FZ_GAP_EXTEND } else { 0 })
+    }
+    (diag, up)
+}
+
+priv fn fz_propagate_ascii(row0: [u64; 16], adj: [u64; 16], mm: [bool; 16], amm: [bool; 16], lanes: u64, mx: u64) -> [u64; 16] {
+    let row = row0
+    let gex = FZ_GAP_EXTEND
+    let s: u64 = 1
+    while s < lanes {
+        let shifted = fz_shift(row, adj, s, lanes)
+        let shifted_mm = fz_shift_bool(mm, amm, s, lanes)
+        for i in 0..lanes {
+            let pen = std.num.min(gex + (if shifted_mm[i] { FZ_GAP_OPEN - FZ_GAP_EXTEND } else { 0 }), mx)
+            row[i] = std.num.max(row[i], fz_sat_sub(shifted[i], pen))
+        }
+        gex = std.num.min(gex + gex, mx)
+        s *= 2
+    }
+    row
+}
+
+priv fn fz_sw_ascii(nb: [u8], hb: [u8], include_prefix: bool, lanes: u64, mx: u64) -> u64 {
+    let n = nb.len()
+    let nchunks = (hb.len() + lanes - 1) / lanes
+    let zero: [u64; 16] = [0; 16]
+    let none: [bool; 16] = [false; 16]
+    let prev_scores: Vec<[u64; 16]> = Vec.filled(n + 1, zero)
+    let prev_mm: Vec<[bool; 16]> = Vec.filled(n + 1, none)
+    let cur_scores: Vec<[u64; 16]> = Vec.filled(n + 1, zero)
+    let cur_mm: Vec<[bool; 16]> = Vec.filled(n + 1, none)
+    let lower_last = false
+    let delim_last = false
+    let prefix = include_prefix
+    let best = zero
+    for c in 0..nchunks {
+        let chunk = fz_chunk(hb, c * lanes, lanes, lower_last, delim_last, prefix, mx)
+        lower_last = chunk.lower_last
+        delim_last = chunk.delim_last
+        let prev_row = zero
+        let up_gap = none
+        for r in 1..n + 1 {
+            let c1 = nb[r - 1]
+            let c2 = fz_flip(c1)
+            let exact: [bool; 16] = [false; 16]
+            let mm: [bool; 16] = [false; 16]
+            for i in 0..lanes {
+                exact[i] = chunk.bytes[i] == c1
+                mm[i] = exact[i] || chunk.bytes[i] == c2
+            }
+            let cell = fz_cell(prev_row, prev_scores[r - 1], chunk.bonus, mm, exact, up_gap, lanes, mx)
+            let row: [u64; 16] = [0; 16]
+            for i in 0..lanes { row[i] = std.num.max(cell.0[i], cell.1[i]) }
+            row = fz_propagate_ascii(row, prev_scores[r], mm, prev_mm[r], lanes, mx)
+            cur_scores[r] = row
+            cur_mm[r] = mm
+            prev_row = row
+            up_gap = mm
+        }
+        for i in 0..lanes { best[i] = std.num.max(best[i], prev_row[i]) }
+        std.mem.swap(mut prev_scores, mut cur_scores)
+        std.mem.swap(mut prev_mm, mut cur_mm)
+        prefix = false
+    }
+    let top: u64 = 0
+    for i in 0..lanes { top = std.num.max(top, best[i]) }
+    top
+}
+
+@derive(Copy)
+priv struct FzPending {
+    row: [u64; 16]
+    pending: [u64; 16]
+}
+
+priv fn fz_propagate_unicode(row0: [u64; 16], adj: [u64; 16], pending0: [u64; 16], adj_pending: [u64; 16], cont0: [u64; 16], adj_cont0: [u64; 16], end0: [u64; 16], adj_end0: [u64; 16], lanes: u64, mx: u64) -> FzPending {
+    let row = row0
+    let pending = pending0
+    let cont = cont0
+    let adj_cont = adj_cont0
+    let end = end0
+    let adj_end = adj_end0
+    let zero: [u64; 16] = [0; 16]
+    let total_gex: [u64; 16] = [FZ_GAP_EXTEND; 16]
+    let s: u64 = 1
+    loop {
+        let last = s * 2 >= lanes
+        let shifted_row = fz_shift(row, adj, s, lanes)
+        let shifted_pending = fz_shift(pending, adj_pending, s, lanes)
+        for i in 0..lanes {
+            let scalar_gex = fz_sat_sub(total_gex[i], cont[i])
+            let crossed = shifted_pending[i] & end[i]
+            let pen = fz_sat_add(scalar_gex, (FZ_GAP_OPEN - FZ_GAP_EXTEND) & crossed, mx)
+            row[i] = std.num.max(row[i], fz_sat_sub(shifted_row[i], pen))
+            pending[i] = std.num.max(pending[i], fz_sat_sub(shifted_pending[i], end[i]))
+        }
+        if last { break }
+        let shifted_cont = fz_shift(cont, adj_cont, s, lanes)
+        let shifted_adj_cont = fz_shift(adj_cont, zero, s, lanes)
+        let shifted_end = fz_shift(end, adj_end, s, lanes)
+        let shifted_adj_end = fz_shift(adj_end, zero, s, lanes)
+        for i in 0..lanes {
+            cont[i] = fz_sat_add(cont[i], shifted_cont[i], mx)
+            adj_cont[i] = fz_sat_add(adj_cont[i], shifted_adj_cont[i], mx)
+            end[i] = std.num.max(end[i], shifted_end[i])
+            adj_end[i] = std.num.max(adj_end[i], shifted_adj_end[i])
+            total_gex[i] = fz_sat_add(total_gex[i], total_gex[i], mx)
+        }
+        s *= 2
+    }
+    FzPending { row, pending }
+}
+
+priv fn fz_sw_unicode(needle: str, hb: [u8], include_prefix: bool, lanes: u64, mx: u64) -> u64 {
+    let chars = fz_unicode_chars(needle)
+    let n = chars.len()
+    let hlen = hb.len()
+    let nchunks = (hlen + lanes - 1) / lanes
+    let zero: [u64; 16] = [0; 16]
+    let none: [bool; 16] = [false; 16]
+    let prev_scores: Vec<[u64; 16]> = Vec.filled(n + 1, zero)
+    let cur_scores: Vec<[u64; 16]> = Vec.filled(n + 1, zero)
+    let pending_store: Vec<[u64; 16]> = Vec.filled(n + 1, zero)
+    let lower_last = false
+    let delim_last = false
+    let prev_cont = zero
+    let prev_start = zero
+    let prefix = include_prefix
+    let best = zero
+    for c in 0..nchunks {
+        let base = c * lanes
+        let chunk = fz_chunk(hb, base, lanes, lower_last, delim_last, prefix, mx)
+        lower_last = chunk.lower_last
+        delim_last = chunk.delim_last
+        prefix = false
+        let start: [u64; 16] = [0; 16]
+        let cont: [u64; 16] = [0; 16]
+        let is_start: [bool; 16] = [false; 16]
+        for i in 0..lanes {
+            let valid = base + i < hlen
+            let b = chunk.bytes[i]
+            let is_cont = valid && b >= 0x80 && b < 0xc0
+            is_start[i] = valid && !is_cont
+            start[i] = if is_start[i] { mx } else { 0 }
+            cont[i] = if is_cont { FZ_GAP_EXTEND } else { 0 }
+        }
+        let prev_row = zero
+        let up_gap = none
+        for r in 1..n + 1 {
+            let orig = chars[r - 1].0.clone()
+            let flip = chars[r - 1].1.clone()
+            let exact: [bool; 16] = [false; 16]
+            let mm: [bool; 16] = [false; 16]
+            let pend: [u64; 16] = [0; 16]
+            for i in 0..lanes {
+                exact[i] = is_start[i] && fz_variant_at(hb, base + i, orig, orig)
+                mm[i] = exact[i] || (is_start[i] && fz_variant_at(hb, base + i, flip, flip))
+                pend[i] = if mm[i] { mx } else { 0 }
+            }
+            let cell = fz_cell(prev_row, prev_scores[r - 1], chunk.bonus, mm, exact, up_gap, lanes, mx)
+            let row: [u64; 16] = [0; 16]
+            for i in 0..lanes { row[i] = std.num.max(cell.0[i] & start[i], cell.1[i] & start[i]) }
+            let out = fz_propagate_unicode(row, prev_scores[r], pend, pending_store[r], cont, prev_cont, start, prev_start, lanes, mx)
+            pending_store[r] = out.pending
+            cur_scores[r] = out.row
+            prev_row = out.row
+            up_gap = mm
+        }
+        for i in 0..lanes { best[i] = std.num.max(best[i], prev_row[i]) }
+        std.mem.swap(mut prev_scores, mut cur_scores)
+        prev_cont = cont
+        prev_start = start
+    }
+    let top: u64 = 0
+    for i in 0..lanes { top = std.num.max(top, best[i]) }
+    top
+}
+
+/// The fallback past 1024 bytes: leftmost byte-wise match under ASCII folding.
+priv fn fz_greedy(nb: [u8], hb: [u8], include_prefix: bool) -> Option<u64> {
+    let n = nb.len()
+    if n > hb.len() { return .None }
+    let score: u64 = 0
+    let idx: u64 = 0
+    let delim_enabled = false
+    let prev_lower = false
+    let prev_delim = false
+    for ni in 0..n {
+        let c1 = nb[ni]
+        let c2 = fz_flip(c1)
+        let start_idx = idx
+        let found = false
+        while idx <= hb.len() - n + ni {
+            let h = hb[idx]
+            let is_digit = h >= '0' && h <= '9'
+            let is_upper = h >= 'A' && h <= 'Z'
+            let is_lower = h >= 'a' && h <= 'z'
+            let is_delim = h < 128 && !(is_lower || is_upper || is_digit)
+            if !is_delim { delim_enabled = true }
+            if h != c1 && h != c2 {
+                prev_delim = delim_enabled && is_delim
+                prev_lower = is_lower
+                idx += 1
+                continue
+            }
+            score = std.num.min(score + FZ_MATCH, FZ_U16_MAX)
+            if idx != start_idx && ni != 0 {
+                let gap = idx - start_idx - 1
+                score = fz_sat_sub(score, FZ_GAP_OPEN + FZ_GAP_EXTEND * gap)
+            }
+            if h == c1 { score = std.num.min(score + FZ_MATCHING_CASE, FZ_U16_MAX) }
+            if is_upper && prev_lower { score = std.num.min(score + FZ_CAPITAL, FZ_U16_MAX) }
+            if include_prefix && idx == 0 { score = std.num.min(score + FZ_PREFIX, FZ_U16_MAX) }
+            if prev_delim && !is_delim { score = std.num.min(score + FZ_DELIMITER, FZ_U16_MAX) }
+            prev_delim = delim_enabled && is_delim
+            prev_lower = is_lower
+            idx += 1
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    .Some(score)
+}
