@@ -286,7 +286,8 @@ rendering, locking or subprocess paths.
 ### Packaging
 
 Packaging runs on macOS and is separate from the development gates and ordinary
-PR CI. It needs the Blood toolchain and Bun as well as Rust.
+PR CI. It needs the Blood toolchain and Bun; every binary in the bundle is Blood, so no Rust
+build is part of it.
 
 ```sh
 scripts/package-macos --updater --zip   # dist/macos/Forge Node.app + release assets

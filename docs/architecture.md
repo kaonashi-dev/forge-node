@@ -34,9 +34,12 @@ process: [performance.md](./performance.md). ADR numbers: [decisions.md](./decis
 
 ```
 forge-blood   GUI (Blood, macOS)  — terminal and controls
-forge-daemon  runtime             — PTYs, sessions, git, persistence
+forge-daemon  runtime (Blood)     — PTYs, sessions, git, persistence
 ```
 
+The packaged daemon and `forgectl` are the Blood ports in `apps/forge`; the Rust
+`crates/daemon` and `crates/forge-ctl` described below remain the reference their
+black-box suite (`scripts/dev daemon conformance`) holds them to.
 Closing the GUI never kills sessions; the daemon owns execution. They talk over
 a Unix domain socket with length-prefixed MessagePack frames (ADR-004): `u32`
 big-endian length + payload, 16 MiB max.

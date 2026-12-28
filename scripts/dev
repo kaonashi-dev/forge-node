@@ -20,7 +20,8 @@
 #   scripts/dev editor conformance # build it, then run the black-box suite against that binary
 #   scripts/dev forge check  # generated-data checks + type-check + test the Blood daemon, forgectl
 #                            # and their packages (apps/forge)
-#   scripts/dev forge build  # build forge-daemon and forgectl into apps/forge/target
+#   scripts/dev forge build [--target T] # build forge-daemon and forgectl into apps/forge/target
+#                            # ($FORGE_BUILD_OUT)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -188,6 +189,7 @@ case "$cmd" in
       echo "scripts/dev: install Blood first: https://github.com/anomalyco/blood" >&2
       exit 1
     }
+    forge_out="${FORGE_BUILD_OUT:-$PWD/apps/forge/target}"
     (
       cd apps/forge
       case "${2:-check}" in
@@ -198,8 +200,11 @@ case "$cmd" in
           blood test --all-reaching
           ;;
         build)
-          blood build daemon.main -o target/forge-daemon
-          blood build forgectl.main -o target/forgectl
+          bun scripts/generate.ts
+          bun pkg/files/scripts/generate.ts
+          mkdir -p "$forge_out"
+          blood build daemon.main -o "$forge_out/forge-daemon" "${@:3}"
+          blood build forgectl.main -o "$forge_out/forgectl" "${@:3}"
           ;;
         *)
           echo "usage: scripts/dev forge {check|build}" >&2

@@ -220,7 +220,7 @@ build_archive() {
   trap 'rm -rf "$STAGE_DIR"' EXIT
 
   # Delegate assembly so signing/notarization behavior lives in exactly one
-  # place per platform; the packager runs the release cargo build itself.
+  # place per platform; the packager runs the release builds itself.
   case "$ostag" in
     macos)
       local pkg_args=() label="scripts/package-macos"
