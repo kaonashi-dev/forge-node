@@ -43,6 +43,8 @@ pub enum TimerKind {
     UsageSweep
     /// A pull-request agent's deadline, seen by `Core.settle_pr_agents`.
     PrAgentDue
+    DeliverMail
+    SubmitPointer { session_id: proto.Id, terminal_id: proto.Id }
 }
 
 @derive(Eq, Show)
@@ -167,6 +169,7 @@ pub linear struct Core {
     /// `SendContext` envelopes waiting for their child's row, which the target column references.
     pub handoffs: Map<proto.Id, proto.ContextEnvelope> = Map.new()
     pub spec: SpecRunsState = SpecRunsState {}
+    pub ledger: Ledger = Ledger {}
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

@@ -1,0 +1,130 @@
+namespace daemon
+
+pub struct Cleanup {
+    pub closing: Option<proto.Id> = .None
+    pub cancel: bool = false
+    pub pr: Option<proto.CloseRunPullRequest> = .None
+    pub sessions: Vec<proto.Id> = []
+    pub groups: Vec<(i32, i32)> = []
+    pub grace: u64 = 0
+    pub trees: Vec<(proto.Workspace, str)> = []
+    pub residual: Vec<str> = []
+    pub removed: Vec<proto.Id> = []
+}
+
+pub fn Core.close_run(mut core: Core, caller: Option<proto.Id>, id: proto.Id, cancel: bool, cleanup: bool, move pr: Option<proto.CloseRunPullRequest>) -> LedgerStep needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } fails { proto.ProtocolError } {
+    let run = core.ledger.control(caller, id)?
+    if caller.is_some() && pr.is_some() { enforce(proto.allow_agent_integrate(true, core.config.ledger_limits().agent_may_integrate))? }
+    let plan = Cleanup { closing: .Some(id), cancel, pr }
+    for t in core.ledger.run_tasks(id) {
+        if cancel && !t.status.is_final() { let _ = core.decide(caller, t.id, .Cancel { kill: true }, t.revision)? }
+        if cleanup { core.plan_cleanup(mut plan, run, core.ledger.task(t.id)?, false) }
+    }
+    core.start_cleanup(move plan)?
+}
+
+pub fn Core.cleanup_task(mut core: Core, caller: Option<proto.Id>, id: proto.Id, keep: bool) -> LedgerStep needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } fails { proto.ProtocolError } {
+    let t = core.ledger.task(id)?
+    let run = core.ledger.control(caller, t.run_id)?
+    let plan = Cleanup {}
+    core.plan_cleanup(mut plan, run, t, keep)
+    core.start_cleanup(move plan)?
+}
+
+priv fn Core.plan_cleanup(core: Core, mut plan: Cleanup, run: proto.Run, task: proto.Task, keep: bool) {
+    let .Some(a) = core.ledger.latest(task.id) else { return }
+    if a.session_id is .Some(s) { plan.sessions.push(s) }
+    if keep { return }
+    let .Some(id) = a.workspace_id else { return }
+    let .Some(ws) = core.workspaces.get_view(id) else { return }
+    let .Some(p) = core.projects.get_view(run.project_id) else { return }
+    let .Some(root) = p.git_root else { return }
+    if !ws.managed_by_app { plan.residual.push("${ws.path} is not a managed worktree"); return }
+    if !(task.status is .Integrated | .Cancelled) { plan.residual.push("${ws.path} is not integrated or cancelled"); return }
+    if core.removing.contains(id) { plan.residual.push("${ws.path} is being removed"); return }
+    for s in core.sessions.values_view() {
+        if s.workspace_id == id && s.state.is_active() && a.session_id != .Some(s.id) {
+            plan.residual.push("${ws.path} has active sessions and was kept")
+            return
+        }
+    }
+    for pair in plan.trees { if pair.0.id == id { return } }
+    plan.trees.push((ws.to_owned(), root.clone()))
+}
+
+priv fn Core.start_cleanup(mut core: Core, move plan: Cleanup) -> LedgerStep needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } fails { proto.ProtocolError } {
+    plan.groups = core.kill_targets(.Some(plan.sessions.clone()))
+    plan.grace = core.config.kill_grace_ms * 1_000_000
+    for pair in plan.trees { let _ = core.removing.insert(pair.0.id) }
+    if plan.groups.is_empty() && plan.trees.is_empty() { return core.finish_cleanup(move plan)? }
+    .Work(.Clean(plan))
+}
+
+pub fn clean_worktrees(move plan: Cleanup, log: Log) -> Cleanup needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Clock, Posix } {
+    kill_groups_blocking(plan.groups, plan.grace, log)
+    for pair in plan.trees {
+        let path = pair.0.path.clone()
+        match (try git.precheck_remove(pair.1, path)) {
+            .Err(e) => plan.residual.push("$path could not be checked: ${e.text()}")
+            .Ok(check) if check.dirty || check.merge_or_rebase_in_progress => plan.residual.push("$path is dirty or mid-merge and was kept")
+            .Ok(_) => match (try git.remove(pair.1, path, .No)) {
+                .Err(e) => plan.residual.push("$path could not be removed: ${e.text()}")
+                .Ok(_) => plan.removed.push(pair.0.id)
+            }
+        }
+    }
+    plan
+}
+
+priv fn Core.remove_ledger_workspace(mut core: Core, id: proto.Id) needs { std.sys.Host, std.os.Libc } fails { proto.ProtocolError } {
+    let .Some(ws) = core.workspaces.get_cloned(id) else { return }
+    let sessions: Vec<proto.Id> = []
+    for s in core.sessions.values_view() { if s.workspace_id == id { sessions.push(s.id) } }
+    for sid in sessions { if core.close_session(sid) is .Err(e) { fail e } }
+    let _ = core.db.delete_workspace(id.text()) catch { e => fail db_err(e) }
+    let _ = core.workspaces.remove(id)
+    let _ = core.status_checks.remove(id)
+    core.forget_run_workspace(id)
+    core.broadcast(.WorkspaceRemoved { workspace_id: id })
+    core.db.upsert_ignore(.{ project_id: ws.project_id, path: ws.path, scope: .Exact, created_at: proto.Timestamp.now() }) catch { e => fail db_err(e) }
+}
+
+pub fn Core.finish_cleanup(mut core: Core, move plan: Cleanup) -> LedgerStep needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } fails { proto.ProtocolError } {
+    for pair in plan.trees { let _ = core.removing.remove(pair.0.id) }
+    for id in plan.sessions {
+        match core.delete_session(id) {
+            .Err(e) => plan.residual.push("session ${id.text()} could not be closed: ${e.message}")
+            .Ok(updated) => {
+                for s in move updated { core.broadcast(.SessionUpdated(s)) }
+                core.broadcast(.SessionRemoved { session_id: id })
+            }
+        }
+    }
+    for id in plan.removed {
+        core.remove_ledger_workspace(id) catch { e => plan.residual.push(e.message) }
+    }
+    let .Some(run_id) = plan.closing else { return .Answer(.CleanupResult { residual: plan.residual }) }
+    let r = core.ledger.run(run_id)?
+    if plan.pr is .Some(request) {
+        let .Some(workspace) = r.integration_workspace_id else { fail proto.ProtocolError.precondition_failed("run has no integration workspace to open a PR from") }
+        let .Some(ws) = core.workspaces.get_view(workspace) else { fail proto.ProtocolError.not_found("workspace") }
+        if core.gitops.opening.insert(workspace) {
+            let timeout = core.config.int_at("git.fetch_timeout_secs")
+            let job = GitJob.OpenPr {
+                workspace_id: workspace, path: ws.path.clone(), title: request.title.clone(), body: request.body.clone()
+                base: request.base.clone(), draft: request.draft, commit: .None, cli: core.gh_cli()
+                push_timeout_ms: if timeout == 0 { git.GIT_NETWORK_TIMEOUT_MS } else { timeout * 1000 }
+            }
+            if !core.jobs.submit(Job.Git(job)) {
+                let _ = core.gitops.opening.remove(workspace)
+                fail proto.ProtocolError.internal("worker pool stopped")
+            }
+        }
+    }
+    r.status = if plan.cancel { .Cancelled } else { .Completed }
+    r.updated_at = proto.Timestamp.now()
+    r.closed_at = .Some(r.updated_at.clone())
+    r.revision += 1
+    core.save_run(move r)?
+    .Answer(.RunClosed { residual: plan.residual })
+}

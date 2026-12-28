@@ -28,6 +28,7 @@ pub struct Client {
     pub fd: i32
     pub kind: proto.ClientKind = .Unknown
     pub caller_session_id: Option<proto.Id> = .None
+    pub watched_inbox: Option<proto.Id> = .None
     pub greeted: bool = false
     /// Close once everything queued is written (a rejected handshake).
     pub closing: bool = false

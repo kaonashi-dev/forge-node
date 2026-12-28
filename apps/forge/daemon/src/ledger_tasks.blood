@@ -1,0 +1,199 @@
+namespace daemon
+
+pub fn Ledger.task(l: Ledger, id: proto.Id) -> proto.Task fails { proto.ProtocolError } {
+    l.tasks.get(id) catch { _ => fail proto.ProtocolError.not_found("task") }
+}
+
+pub fn Ledger.latest(l: Ledger, task: proto.Id) -> Option<proto.Attempt> {
+    let best: Option<proto.Attempt> = .None
+    for a in l.attempts.values_view() {
+        if a.task_id != task { continue }
+        if best is .Some(b) && b.n >= a.n { continue }
+        best = .Some(a.clone())
+    }
+    best
+}
+
+pub fn Core.save_task(mut core: Core, move t: proto.Task) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
+    core.db.update_task(t) catch { e => fail db_err(e) }
+    core.ledger.tasks.insert(t.id, t.clone())
+    core.broadcast(.TaskUpdated(t))
+}
+
+pub fn Core.save_attempt(mut core: Core, move a: proto.Attempt) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { proto.ProtocolError } {
+    core.db.update_attempt(a) catch { e => fail db_err(e) }
+    core.ledger.attempts.insert(a.id, a.clone())
+    core.broadcast(.AttemptUpdated(a))
+}
+
+pub fn Core.promote(mut core: Core, task: proto.Task) needs { std.sys.Host } fails { proto.ProtocolError } {
+    let tasks = core.ledger.run_tasks(task.run_id)
+    for t in mut tasks { if t.id == task.id { t = task.clone() } }
+    proto.promote_ready(mut tasks)
+    for t in move tasks { core.save_task(move t)? }
+}
+
+pub fn Core.add_task(mut core: Core, caller: Option<proto.Id>, run_id: proto.Id, title: str, spec: str, acceptance: str, move after: Vec<proto.Id>, mode: proto.WorkMode, allow_subruns: bool) -> proto.Response needs { std.sys.Host } fails { proto.ProtocolError } {
+    let name = proto.clamp_text(title, proto.MAX_TITLE_BYTES).0
+    if name.trim().is_empty() { fail proto.ProtocolError.invalid_request("title is empty") }
+    let run = core.ledger.control(caller, run_id)?
+    if !run.status.is_open() { fail proto.ProtocolError.precondition_failed("run is not open") }
+    let tasks = core.ledger.run_tasks(run_id)
+    enforce(proto.allow_new_task(tasks.len(), core.config.ledger_limits()))?
+    for dep in after {
+        let .Some(t) = core.ledger.tasks.get_view(dep) else { fail proto.ProtocolError.not_found("dependency") }
+        if t.run_id != run_id { fail proto.ProtocolError.invalid_request("dependencies must be tasks in the same run") }
+    }
+    let edges: Vec<(proto.Id, proto.Id)> = []
+    for t in tasks { for d in t.after { edges.push((t.id, d)) } }
+    let id = new_id()
+    if proto.dependency_cycle(edges, id, after) { fail rail_error("cycle", "task dependencies would cycle") }
+    let now = proto.Timestamp.now()
+    tasks.push(proto.Task {
+        id, run_id, title: name, spec: proto.clamp_text(spec, proto.MAX_SPEC_BYTES).0
+        acceptance: proto.clamp_text(acceptance, proto.MAX_ACCEPTANCE_BYTES).0
+        after, mode, allow_subruns, status: .Pending, attempts_used: 0, revision: 1, created_at: now.clone(), updated_at: now
+    })
+    proto.promote_ready(mut tasks)
+    let task = tasks.pop() catch { _ => fail proto.ProtocolError.internal("missing new task") }
+    core.db.insert_task(task) catch { e => fail db_err(e) }
+    core.ledger.tasks.insert(id, task.clone())
+    core.broadcast(.TaskUpdated(task))
+    .TaskCreated { task_id: id }
+}
+
+priv fn revise(mut t: proto.Task, status: proto.TaskStatus) needs { std.sys.Clock } {
+    t.status = status
+    t.updated_at = proto.Timestamp.now()
+    t.revision += 1
+}
+
+pub fn Core.decide(mut core: Core, caller: Option<proto.Id>, id: proto.Id, decision: proto.TaskDecision, revision: u64) -> proto.Response needs { std.sys.Host, Posix } fails { proto.ProtocolError } {
+    let t = core.ledger.task(id)?
+    let run = core.ledger.control(caller, t.run_id)?
+    if t.revision != revision { fail version_conflict(t.revision) }
+    if decision is .Accept { .. } | .Reject { .. } {
+        if !(t.status is .Review | .Blocked) { fail proto.ProtocolError.precondition_failed("task is not awaiting a decision") }
+    }
+    match decision {
+        .Accept { .. } => {
+            revise(mut t, .Accepted)
+            core.promote(t)?
+        }
+        .Cancel { kill } => {
+            if t.status.is_final() { fail proto.ProtocolError.precondition_failed("task is already final") }
+            revise(mut t, .Cancelled)
+            core.save_task(move t)?
+            let live: Vec<proto.Attempt> = []
+            for a in core.ledger.attempts.values_view() { if a.task_id == id && a.is_live() { live.push(a.clone()) } }
+            for a in move live {
+                let session = a.session_id
+                a.phase = .Lost
+                a.lost_reason = .Some(.Cancelled)
+                a.settled_at = .Some(proto.Timestamp.now())
+                core.save_attempt(move a)?
+                if kill && session is .Some(s) { let _ = core.kill_session(s) }
+            }
+        }
+        .Reject { feedback, retry } => {
+            if retry {
+                if t.attempts_used >= core.config.ledger_limits().max_attempts_per_task {
+                    revise(mut t, .Failed)
+                    core.save_task(move t)?
+                    fail rail_error("max_attempts", "attempt budget is spent")
+                }
+                fail not_available("StartAttempt")
+            }
+            let .Some(a) = core.ledger.latest(id) else { fail proto.ProtocolError.not_found("attempt") }
+            if !core.controller_live(a.session_id) { fail proto.ProtocolError.precondition_failed("the attempt's session has ended; reject with a retry instead") }
+            let session = a.session_id
+            let text = proto.clamp_text(feedback, proto.MAX_MESSAGE_BYTES).0
+            t.feedback = .Some(text.clone())
+            a.outcome = .None
+            core.reopen(move t, move a)?
+            if session is .Some(s) { let _ = try core.post_message(caller, run.id, "session:${s.text()}", .Feedback, text, .None) }
+        }
+        .Unrecognized => fail proto.ProtocolError.invalid_request("decision")
+    }
+    .Ack
+}
+
+pub fn Core.reopen(mut core: Core, move t: proto.Task, move a: proto.Attempt) needs { std.sys.Host } fails { proto.ProtocolError } {
+    revise(mut t, .Active)
+    a.phase = .Running
+    a.settled_at = .None
+    core.save_task(move t)?
+    core.save_attempt(move a)?
+}
+
+pub fn Ledger.reportable(l: Ledger, id: proto.Id, caller: Option<proto.Id>) -> proto.Attempt fails { proto.ProtocolError } {
+    let .Some(a) = l.attempts.get_view(id) else { fail proto.ProtocolError.not_found("attempt") }
+    let newer = false
+    for b in l.attempts.values_view() { if b.task_id == a.task_id && b.n > a.n { newer = true; break } }
+    match proto.settle_report(a.phase, a.session_id, caller, newer) {
+        .Err(.Foreign) => fail proto.ProtocolError.conflict("report is from another session")
+        .Err(.Superseded) => fail proto.ProtocolError.conflict("attempt is superseded or already settled")
+        .Ok(_) => a.to_owned()
+    }
+}
+
+pub fn Core.report_attempt(mut core: Core, caller: Option<proto.Id>, id: proto.Id, outcome: proto.ReportOutcome, summary: str, verification: Option<str>, move file: Option<str>) -> LedgerStep fails { proto.ProtocolError } {
+    let text = proto.clamp_text(summary, proto.MAX_SUMMARY_BYTES).0
+    if text.trim().is_empty() { fail proto.ProtocolError.invalid_request("summary is empty") }
+    let a = core.ledger.reportable(id, caller)?
+    let t = core.ledger.task(a.task_id)?
+    let path: Option<str> = .None
+    if a.workspace_id is .Some(w) && core.workspaces.get_view(w) is .Some(ws) { path = .Some(ws.path.clone()) }
+    let report = proto.AttemptReport {
+        outcome, summary: text
+        verification: match verification { .Some(v) => .Some(proto.clamp_text(v, proto.MAX_VERIFICATION_BYTES).0), .None => .None }
+        result_path: .None, reported_head: .None, dirty_at_report: false, files_changed: []
+    }
+    if !core.ledger.reporting.insert(id) { fail proto.ProtocolError.conflict("attempt is superseded or already settled") }
+    let dir = std.path.join(core.paths.runs, t.run_id.text())
+    .Work(.Report { id, caller, report, file, path, dir, base: a.base_commit })
+}
+
+pub fn Core.settle(mut core: Core, id: proto.Id, caller: Option<proto.Id>, move report: proto.AttemptReport) needs { std.sys.Host } fails { proto.ProtocolError } {
+    let a = core.ledger.reportable(id, caller)?
+    let t = core.ledger.task(a.task_id)?
+    let status = proto.task_status_after_report(report.outcome, t.attempts_used, core.config.ledger_limits().max_attempts_per_task)
+    a.phase = .Reported
+    a.outcome = .Some(report.outcome)
+    a.settled_at = .Some(proto.Timestamp.now())
+    a.report = .Some(report)
+    revise(mut t, status)
+    core.save_attempt(move a)?
+    core.save_task(move t)?
+}
+
+pub fn Core.ledger_exit(mut core: Core, id: proto.Id, removed: bool) needs { std.sys.Host, std.os.Libc } {
+    core.mail_exit(id)
+    let events: Vec<proto.DaemonEvent> = []
+    if removed {
+        core.ledger.runs.for_each_mut { _, r =>
+            if r.controller_session_id == .Some(id) { r.controller_session_id = .None; events.push(.RunUpdated(r.clone())) }
+        }
+    }
+    for e in move events { core.broadcast(e) }
+    let affected: Vec<proto.Attempt> = []
+    for a in core.ledger.attempts.values_view() { if a.session_id == .Some(id) && (removed || a.is_live()) { affected.push(a.clone()) } }
+    for a in move affected {
+        if removed { a.session_id = .None }
+        let lost = a.is_live()
+        let task = a.task_id
+        if lost {
+            a.phase = .Lost
+            a.lost_reason = .Some(.ExitedWithoutReport)
+            a.settled_at = .Some(proto.Timestamp.now())
+        }
+        core.save_attempt(move a) catch { e => core.log.warn(e.message) }
+        if lost && core.ledger.tasks.get_cloned(task) is .Some(t) {
+            if t.status is .Active | .Blocked {
+                let status = proto.task_status_after_loss(t.attempts_used, core.config.ledger_limits().max_attempts_per_task)
+                revise(mut t, status)
+                core.save_task(move t) catch { e => core.log.warn(e.message) }
+            }
+        }
+    }
+}
