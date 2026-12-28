@@ -1,0 +1,322 @@
+namespace agents.history
+
+/// An opencode storage tree with one session, one subagent session and a two-message
+/// conversation.
+priv fn opencode_fixture(base: str, worktree: str, hash: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wt = agents.json_quote(worktree)
+    put(std.path.join(std.path.join(base, "project"), "$hash.json"), "{\"id\":\"$hash\",\"worktree\":$wt}")?
+    let sessions = std.path.join(std.path.join(base, "session"), hash)
+    put(std.path.join(sessions, "ses_root.json"), "{\"id\":\"ses_root\",\"title\":\"Split the modal\",\"directory\":$wt,\"time\":{\"created\":1769459636674,\"updated\":1769468294667}}")?
+    put(std.path.join(sessions, "ses_child.json"), "{\"id\":\"ses_child\",\"parentID\":\"ses_root\",\"title\":\"tool call\",\"time\":{\"created\":1769459636674}}")?
+    let messages = std.path.join(std.path.join(base, "message"), "ses_root")
+    put(std.path.join(messages, "msg_001.json"), "{\"id\":\"msg_001\",\"role\":\"user\",\"time\":{\"created\":1769459636674}}")?
+    put(std.path.join(messages, "msg_002.json"), "{\"id\":\"msg_002\",\"role\":\"assistant\",\"modelID\":\"gpt-5.3-codex\",\"providerID\":\"openai\"}")?
+    let parts = std.path.join(std.path.join(base, "part"), "msg_002")
+    put(std.path.join(parts, "prt_001.json"), "{\"id\":\"prt_001\",\"type\":\"reasoning\",\"text\":\"thinking\"}")?
+    put(std.path.join(parts, "prt_002.json"), "{\"id\":\"prt_002\",\"type\":\"text\",\"synthetic\":false,\"text\":\"The modal is split.\\n\\nTwo files changed.\"}")?
+}
+
+priv const OPENCODE_SCHEMA: str = "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER, model TEXT); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL); CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);"
+
+priv fn tval(text: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(text)) }
+
+/// Run `statements` against a fresh writable fixture database at `path`.
+priv fn fixture_db(path: str, statements: Vec<(str, Vec<bsqlite.OwnedVal>)>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(OPENCODE_SCHEMA)?
+    for s in statements { let _ = db.exec_params(s.0, s.1)? }
+}
+
+priv fn add_session(id: str, directory: str, title: str, updated: i64) -> (str, Vec<bsqlite.OwnedVal>) {
+    ("INSERT INTO session (id, directory, title, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)", [tval(id), tval(directory), tval(title), .Int(updated - 1_000), .Int(updated)])
+}
+
+priv fn add_message(id: str, session: str, role: str, at: i64) -> (str, Vec<bsqlite.OwnedVal>) {
+    ("INSERT INTO message (id, session_id, time_created, data) VALUES (?1, ?2, ?3, ?4)", [tval(id), tval(session), .Int(at), tval("{\"role\":\"$role\",\"modelID\":\"gpt-5.6-sol\"}")])
+}
+
+priv fn add_part(id: str, message: str, session: str, data: str, at: i64) -> (str, Vec<bsqlite.OwnedVal>) {
+    ("INSERT INTO part (id, message_id, session_id, time_created, data) VALUES (?1, ?2, ?3, ?4, ?5)", [tval(id), tval(message), tval(session), .Int(at), tval(data)])
+}
+
+priv fn text_part(text: str) -> str { "{\"type\":\"text\",\"text\":\"$text\"}" }
+
+/// A database with the current opencode schema holding `ids`, all recorded in `directory`.
+priv fn opencode_db_fixture(path: str, directory: str, ids: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: Vec<(str, Vec<bsqlite.OwnedVal>)> = []
+    for index in 0..ids.len() {
+        rows.push(("INSERT INTO session (id, directory, title, time_created, time_updated) VALUES (?1, ?2, ?3, ?4, ?5)", [tval(ids[index]), tval(directory), tval("From the database $index"), .Int(1_769_459_636_674), .Int(1_769_468_294_667 + index.to_i64())]))
+    }
+    fixture_db(path, rows)?
+}
+
+priv fn db_ids(found: [DbSession]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in found { out.push(s.id.clone()) }
+    out
+}
+
+test "opencode session carries its conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.join(dir.path(), "storage")
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        opencode_fixture(base, worktree, "abc123")?
+        let root = root_of(worktree)
+        let hash = opencode_project_hash(base, worktree) ?? ""
+        assert hash == "abc123"
+        let out: Vec<proto.ExternalAgentSession> = []
+        discover_opencode_storage(base, root, [], mut out)
+        // Sub-sessions are not listed.
+        assert out.len() == 1
+        let session = out[0]
+        assert session.session_id == "ses_root"
+        assert session.title == "Split the modal"
+        assert session.provider == OPENCODE_PROVIDER
+        assert session.message_count == 2
+        assert session.subagent_count == 1
+        assert session.model == .Some("gpt-5.3-codex")
+        assert session.preview == .Some("The modal is split. Two files changed.")
+        assert proto.Timestamp.before(session.started_at, session.last_activity)
+    }
+}
+
+test "opencode session from another directory is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.join(dir.path(), "storage")
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        opencode_fixture(base, worktree, "abc123")?
+        let path = std.path.join(std.path.join(std.path.join(base, "session"), "abc123"), "ses_root.json")
+        let .Some(value) = read_json(path) else {
+            assert false
+            return
+        }
+        assert parse_opencode_session(base, path, value, root_of("/somewhere/else"), Map.new()).is_none()
+    }
+}
+
+// The scan opencode >= 1.17 needs: the sessions live in the database.
+test "opencode sessions come from the database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.path.join(dir.path(), "data")
+        mkdirs(data)?
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        let db = std.path.join(data, "opencode.db")
+        opencode_db_fixture(db, worktree, ["ses_a", "ses_b"])?
+        let root = root_of(worktree)
+        let out: Vec<proto.ExternalAgentSession> = []
+        let recorded = discover_opencode_databases(data, root, mut out)
+        assert recorded.len() == 2
+        let titles: Vec<str> = []
+        for s in out { titles.push(s.title.clone()) }
+        assert titles == ["From the database 1", "From the database 0"]
+        for s in out {
+            assert s.provider == OPENCODE_PROVIDER
+            assert s.project_id == root.project_id
+            assert s.transcript_path == db
+            assert s.store == .SharedDatabase
+        }
+    }
+}
+
+// An upgraded machine has the same session in both layouts: it is listed once, from the database.
+test "a session in both layouts is listed once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.path.join(dir.path(), "data")
+        let base = std.path.join(data, "storage")
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        opencode_fixture(base, worktree, "abc123")?
+        opencode_db_fixture(std.path.join(data, "opencode.db"), worktree, ["ses_root"])?
+        let out: Vec<proto.ExternalAgentSession> = []
+        discover_opencode(data, root_of(worktree), mut out)
+        assert session_ids(out) == ["ses_root"]
+        assert out[0].title == "From the database 0"
+    }
+}
+
+test "without a database the json tree is still read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = std.path.join(dir.path(), "data")
+        let base = std.path.join(data, "storage")
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        opencode_fixture(base, worktree, "abc123")?
+        let root = root_of(worktree)
+        let out: Vec<proto.ExternalAgentSession> = []
+        let recorded = discover_opencode_databases(data, root, mut out)
+        assert recorded.len() == 0
+        discover_opencode_storage(base, root, recorded, mut out)
+        assert out.len() == 1
+        assert out[0].title == "Split the modal"
+    }
+}
+
+test "opencode project hash matches by worktree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        put(std.path.join(std.path.join(dir.path(), "project"), "abc123.json"), "{\"id\":\"abc123\",\"worktree\":${agents.json_quote(worktree)}}")?
+        assert opencode_project_hash(dir.path(), worktree) == .Some("abc123")
+        assert opencode_project_hash(dir.path(), "/nope").is_none()
+    }
+}
+
+test "a legacy opencode transcript folds its turns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.join(dir.path(), "storage")
+        let worktree = std.path.join(dir.path(), "repo")
+        mkdirs(worktree)?
+        opencode_fixture(base, worktree, "abc123")?
+        let out: Vec<proto.ExternalAgentSession> = []
+        discover_opencode_storage(base, root_of(worktree), [], mut out)
+        let read = read_transcript(out[0], 80, 36_000)
+        assert read.text == "Agent: The modal is split.\n\nTwo files changed."
+        assert read.turns == 1
+    }
+}
+
+test "reads a session with its turns reply and model" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        fixture_db(path, [
+            add_session("ses_a", "/w/one", "A plan", 2_000)
+            add_message("msg_1", "ses_a", "user", 1_100)
+            add_message("msg_2", "ses_a", "assistant", 1_200)
+            add_part("prt_1", "msg_2", "ses_a", text_part("Done."), 1_210)
+        ])?
+        let found = opencode_db_sessions(path, ["/w/one"], 60)
+        assert found.len() == 1
+        assert found[0].id == "ses_a"
+        assert found[0].title == .Some("A plan")
+        assert found[0].messages == 2
+        assert found[0].last_reply == .Some("Done.")
+        assert found[0].model == .Some("gpt-5.6-sol")
+        assert found[0].updated_ms == 2_000
+        let turns = opencode_db_conversation(path, "ses_a", 10)
+        assert turns == [DbTurn { role: "assistant", text: "Done." }]
+    }
+}
+
+// The three rows that must never be listed: another directory's, a subagent's, and one the user
+// archived.
+test "only top level live sessions of the directory are listed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        fixture_db(path, [
+            add_session("ses_a", "/w/one", "Mine", 3_000)
+            add_session("ses_b", "/w/two", "Elsewhere", 4_000)
+            add_session("ses_c", "/w/one", "Archived", 5_000)
+            ("UPDATE session SET time_archived = 9 WHERE id = 'ses_c'", [])
+            add_session("ses_d", "/w/one", "Subagent", 6_000)
+            ("UPDATE session SET parent_id = 'ses_a' WHERE id = 'ses_d'", [])
+        ])?
+        let found = opencode_db_sessions(path, ["/w/one"], 60)
+        assert db_ids(found) == ["ses_a"]
+        assert found[0].subagents == 1
+    }
+}
+
+test "any recorded spelling of the directory matches once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        fixture_db(path, [add_session("ses_a", "/private/w/one", "Mine", 3_000)])?
+        assert db_ids(opencode_db_sessions(path, ["/w/one", "/private/w/one"], 60)) == ["ses_a"]
+    }
+}
+
+test "newest first and capped by the limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        let rows: Vec<(str, Vec<bsqlite.OwnedVal>)> = []
+        for index in 0..5 { rows.push(add_session("ses_$index", "/w/one", "T", 1_000 + index.to_i64())) }
+        fixture_db(path, rows)?
+        assert db_ids(opencode_db_sessions(path, ["/w/one"], 2)) == ["ses_4", "ses_3"]
+    }
+}
+
+// A tool-only run has no prose to preview, and a synthetic part is not something the agent said.
+test "synthetic and non text parts are not a reply" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        fixture_db(path, [
+            add_session("ses_a", "/w/one", "Tools only", 2_000)
+            add_message("msg_1", "ses_a", "assistant", 1_200)
+            add_part("prt_1", "msg_1", "ses_a", "{\"type\":\"tool\",\"text\":\"ran ls\"}", 1_210)
+            add_part("prt_2", "msg_1", "ses_a", "{\"type\":\"text\",\"text\":\"caveat\",\"synthetic\":true}", 1_220)
+        ])?
+        let found = opencode_db_sessions(path, ["/w/one"], 60)
+        assert found.len() == 1
+        assert found[0].last_reply.is_none()
+    }
+}
+
+test "a foreign or missing database is simply empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert opencode_db_sessions(std.path.join(dir.path(), "nope.db"), ["/w/one"], 60).is_empty()
+        let foreign = std.path.join(dir.path(), "other.db")
+        let db = bsqlite.Database.open_rw(foreign)?
+        let created = try db.exec("CREATE TABLE unrelated (id TEXT)")
+        bsqlite.Database.close(move db)
+        assert created.is_ok()
+        assert opencode_db_sessions(foreign, ["/w/one"], 60).is_empty()
+    }
+}
+
+test "the data directory yields opencode databases only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for name in ["opencode.db", "opencode-migration.db", "opencode.db-wal", "opencode.db-shm", "notes.db", "opencode.json"] {
+            put(std.path.join(dir.path(), name), "")?
+        }
+        mkdirs(std.path.join(dir.path(), "opencode-dir.db"))?
+        let names: Vec<str> = []
+        for path in opencode_databases(dir.path()) { names.push(file_name(path)) }
+        assert names == ["opencode-migration.db", "opencode.db"]
+    }
+}
+
+test "the database is opened read only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "opencode.db")
+        fixture_db(path, [add_session("ses_a", "/w/one", "Mine", 1_000)])?
+        let before = std.sys.Fs.read(path)?
+        let conn = bsqlite.Database.open(path)?
+        let deleted = try conn.exec("DELETE FROM session")
+        bsqlite.Database.close(move conn)
+        assert deleted.is_err()
+        assert std.sys.Fs.read(path)? == before
+    }
+}
