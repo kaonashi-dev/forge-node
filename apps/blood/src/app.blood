@@ -13,7 +13,7 @@ pub enum Link { Connecting, Up, Down, Fixture }
 
 @derive(Copy, Eq, Show)
 pub enum DialogKind {
-    None, Palette, NewAgent, NewWorktree, AddProject, Prompt, Unsaved, RemoveProject, RemoveWorktree, IgnoredWorktrees, About
+    None, Palette, NewAgent, NewWorktree, AddProject, Prompt, RemoveProject, RemoveWorktree, IgnoredWorktrees, About
     PullLink, MergePull, ReviewPull
     EditProfile, Continue, SpawnChild, SendContext, EditActions
     RunSpec
@@ -114,6 +114,8 @@ pub struct App {
     pub link_error: str = ""
     pub hold: Hold = .None
     pub daemon_version: str = ""
+    /// The daemon paints its editors as terminals (`[editor] surface = "cells"`), not as frames.
+    pub editor_cells: bool = false
     pub socket: str = ""
     pub outbox: Vec<Req> = []
     pub errands: Vec<Errand> = []
@@ -229,6 +231,7 @@ pub fn App.tabs(s: App) -> Vec<u64> { s.sessions_of(s.workspace) }
 
 /// Makes `id` the active session and attaches its terminal.
 pub fn App.open_session(mut s: App, id: Id) {
+    if s.store.session_ix(id) is .Some(ix) && s.paints_lines(ix) { s.show_editor(id); return }
     if s.store.session_ix(id) is .None || s.split_takes(id) { return }
     let .Some(ix) = s.store.session_ix(id) else { return }
     s.center = .Session
@@ -320,6 +323,7 @@ priv fn App.fit_center(mut s: App) {
     s.git_fit()
     s.fit_preview()
     s.fit_spec()
+    s.editor_sync()
 }
 
 pub fn update(mut s: App, move msg: Msg, mut c: ui.Cmds<Msg>) {
@@ -455,6 +459,7 @@ priv fn App.reloaded(mut s: App, d: msgpack.Doc, body: msgpack.Node) {
     s.spec_store_changed()
     s.review_store_changed()
     if d.get(body, "pull_requests") is .Some(state) { s.work_pulls_arrived(d, state) }
+    let _ = s.editor_store_changed()
     s.settle()
     s.close_stale_menu()
     s.ask_store_changed()
@@ -476,6 +481,7 @@ pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: 
             s.work_snapshot()
             s.spec_reconnected()
             if d.get(body, "pull_requests") is .Some(state) { s.work_pulls_arrived(d, state) }
+            let _ = s.editor_store_changed()
             s.settle()
             let _ = s.show_wanted()
             s.wanted = Id.none()
@@ -501,6 +507,7 @@ pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: 
         // An open preview and a project's icon can want the same picture.
         .ReadImage { .. } => { s.files_reply(req.clone(), d, name, body); s.projects_reply(move req, d, body) }
         .Diff { .. } | .Commit { .. } => { s.git_reply(move req, d, name, body); s.files_git_changed() }
+        .EditorConflict { session } => if name == "EditorConflict" { s.editor_conflict_read(session, get_str(d, body, "disk"), get_str(d, body, "mine")) }
         .Compare { .. } | .Branches { .. } | .Stopped { .. } | .ContinueStopped { .. } | .AbortStopped { .. } | .MarkResolved { .. } | .Since { .. } => s.git_reply(move req, d, name, body)
         .ExternalSessions | .ExternalTranscript { .. } | .DeleteExternal { .. } => s.work_reply(move req, d, name, body)
         .SetExecutable { provider, .. } => s.executable_set(provider)
@@ -510,7 +517,10 @@ pub fn App.on_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body: 
     }
 }
 
-priv fn App.show_created(mut s: App, id: Id) { if s.split.asked.is_none() { s.open_session(id) } else { s.split_ready(id) } }
+priv fn App.show_created(mut s: App, id: Id) {
+    let editor = if s.store.session_ix(id) is .Some(ix) { s.paints_lines(ix) } else { false }
+    if s.split.asked.is_none() || editor { s.open_session(id) } else { s.split_ready(id) }
+}
 
 /// The new session's event may arrive on either side of its reply.
 priv fn App.focus_when_created(mut s: App, id: Id) {
@@ -536,6 +546,10 @@ pub fn App.on_failure(mut s: App, move req: Req, message: str) {
     if req is .MergeContext { .. } | .MergePull(_) { s.merge_failed(req, message) }
     if req is .MergeContext { .. } || s.ask_failed(req, message) || s.projects_failed(req, message) || s.review_failed(req, message) || s.spec_failed(req, message) { return }
     if req is .ReadImage { .. } { s.files_failed(move req, message); return }
+    // A full command queue refuses these; the next scroll or key asks again.
+    if req is .EditorView { .. } { s.files.ed.ask_again(); return }
+    if req is .EditorInput { .. } | .EditorFind { .. } | .EditorAutosave { .. } { return }
+    if req is .EditorConflict { session } { s.editor_conflict_failed(session, message); return }
     match req {
         .NewShell { .. } => s.split.asked = Id.none()
         .Kill { session } => s.closing.retain { x => x != session }
@@ -573,9 +587,12 @@ pub fn App.on_event(mut s: App, d: msgpack.Doc, name: str, body: msgpack.Node) {
             s.settle()
         }
         if name == "WorkspaceUpdated" && get_id(d, body, "id") == s.workspace { s.git_checkout_moved() }
+        if name.starts_with("Session") { let _ = s.editor_store_changed(); s.list_rows() }
         return
     }
     match name {
+        "EditorFrame" => if d.get(body, "frame") is .Some(f) { s.editor_frame(get_id(d, body, "session_id"), decode_ed_frame(d, f)) }
+        "EditorFocusRequested" => s.editor_focus_requested(get_id(d, body, "session_id"))
         "FileChanged" => { s.files_changed(get_id(d, body, "workspace_id"), get_str(d, body, "path")); s.pictures_file_changed(get_id(d, body, "workspace_id"), get_str(d, body, "path")); s.git_checkout_moved() }
         "RemoteRefsUpdated" => { s.ask_fetched(d, body); s.git_fetched(d, body) }
         "CommitMessageDrafted" => s.git_drafted(d, body)

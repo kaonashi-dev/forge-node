@@ -22,14 +22,14 @@ pub fn preview_kind(path: str) -> Option<PreviewKind> {
 pub enum PageMsg {
     Scroll { dx: f32, dy: f32 }
     Press { x: f32, y: f32 }
-    /// Between a file's rendered form and its text.
-    Flip
+    /// Opens the file's text in an editor.
+    Edit
 }
 
 /// The rendered form of the shown file.
 pub struct Preview {
     /// The text it was made from: made again only when that changes.
-    seen: Option<(Id, str, u64)> = .None
+    seen: Option<(Id, str, str)> = .None
     pub doc: Doc = Doc {}
     pub sheet: Sheet = Sheet {}
     pub picture: Picture = Picture {}
@@ -43,7 +43,6 @@ pub fn Preview.new() -> Preview { Preview { widths: TypeWidths.new() } }
 /// What a buffer is shown as now, or none for its text.
 pub fn App.previewing(s: App, ix: u64) -> Option<PreviewKind> {
     let b = s.files.buffers[ix]
-    if b.source { return .None }
     match b.load { .Ready | .Picture => preview_kind(b.path), _ => .None }
 }
 
@@ -52,11 +51,11 @@ pub fn App.preview_again(mut s: App) {
     let .Some(ix) = s.files.shown_ix() else { return }
     let .Some(kind) = s.previewing(ix) else { return }
     if kind == .Picture { return }
-    let now = Option<(Id, str, u64)>.Some((s.files.workspace, s.files.path.clone(), s.files.buffers[ix].text.id()))
+    let now = Option<(Id, str, str)>.Some((s.files.workspace, s.files.path.clone(), s.files.buffers[ix].revision.clone()))
     if s.files.preview.seen == now { return }
     s.files.preview.seen = move now
     s.files.preview.hit = .None
-    let text = s.files.buffers[ix].text.to_str()
+    let text = s.files.buffers[ix].text.clone()
     match kind {
         .Markdown => s.files.preview.doc = Doc.parse(text)
         .Table => s.files.preview.sheet = Sheet.parse(text, std.text.ascii_lower_str(s.files.path).ends_with(".tsv"))
@@ -144,11 +143,10 @@ pub fn App.page_update(mut s: App, ix: u64, move msg: PageMsg) {
             if s.previewing(ix) != .Some(.Markdown) { return }
             if s.files.preview.doc.link_at(x, y + s.files.buffers[ix].page_top) is .Some(link) { s.follow_link(ix, link) }
         }
-        .Flip => {
-            s.files.buffers[ix].source = !s.files.buffers[ix].source
-            s.files.find.seen = .None
-            s.preview_again()
-            s.fit_preview()
+        .Edit => {
+            let path = s.files.buffers[ix].path.clone()
+            let here = s.files.workspace
+            s.open_source(here, path, .None)
         }
     }
 }
@@ -165,7 +163,11 @@ priv fn App.follow_link(mut s: App, ix: u64, link: str) {
     let query = (try link.find("?")).ok() ?? cut
     let path = plain_path(link[0..std.num.min(query, cut)])
     match linked_path(folder_of(s.files.path), path) {
-        .Some(to) => s.files_open(to)
+        .Some(to) => {
+            let c = ui.Cmds.new<Msg>()
+            let here = s.workspace
+            s.open_file(here, to, .None, mut c)
+        }
         .None => s.notify("$path is outside this checkout", true)
     }
 }

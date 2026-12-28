@@ -40,8 +40,9 @@ pub fn App.bar_items(s: App) -> Vec<BarItem> {
 
 /// Whether a chord means something of its own in the code being typed in. The zooms mean the same there.
 priv fn App.code_takes(s: App, chord: Chord) -> bool {
-    if s.center != .File || !s.files.focused { return false }
-    match code_command(chord.key, chord.mods) { .None | .Some(.Bigger | .Smaller | .ActualSize) => false, .Some(_) => true }
+    if !s.files.focused || s.shown_editor() is .None { return false }
+    if s.prefs.keys.editor_action(chord) is .Some(_) { return true }
+    if chord.key is .Char { ch } && chord.mods.cmd && !chord.mods.ctrl { ed_command_chord(ch, chord.mods) is .Some(_) } else { false }
 }
 
 /// macOS gives a menu's keys to the menu first, so an item has none while the Keyboard page listens

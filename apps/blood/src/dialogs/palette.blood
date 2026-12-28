@@ -284,7 +284,7 @@ pub fn App.choose(mut s: App, mut c: ui.Cmds<Msg>) {
         .Session(id) => s.open_session(id)
         .Checkout(id) => s.open_workspace(id)
         .File(path) => s.files_update(.Open(path), mut c)
-        .Symbol(place) => { s.remember_jump(); s.go_to(workspace, place.path, place.line, 0, mut c) }
+        .Symbol(place) => s.open_file(workspace, place.path, .Some(place.line + 1), mut c)
         .Pull(link) => {
             update(mut s, .Dialog(.PullLink), mut c)
             s.ask.text = link.clone()

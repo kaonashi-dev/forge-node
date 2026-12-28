@@ -66,6 +66,7 @@ pub fn App.read_look(mut s: App) {
     s.read_editor_type()
     s.read_zoom()
     s.read_tree()
+    s.tell_autosave()
 }
 
 /// Paints with `base` without keeping it.

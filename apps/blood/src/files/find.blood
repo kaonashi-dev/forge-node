@@ -1,7 +1,8 @@
 namespace forge
 
 const FIND_HITS_MAX: u64 = 5000
-const FIND_PATTERN_MAX: u64 = 1024
+/// The editor's own search limit, which a preview keeps too.
+pub const FIND_PATTERN_MAX: u64 = 1024
 pub const FIND_H: f32 = FILE_NOTE_H
 const FIND_FIELD_W: f32 = 220.0
 const FIND_FIELD_MIN_W: f32 = 90.0
@@ -26,15 +27,12 @@ pub struct Find {
     pub case: bool = false
     pub word: bool = false
     pub regex: bool = false
-    /// The second row is open, and what it writes over a match.
-    pub replacing: bool = false
-    pub with: str = ""
     pub hits: Vec<FindHit> = []
     /// There are more matches than `hits` holds.
     pub capped: bool = false
     pub error: str = ""
-    /// Which file and which of its texts `hits` were found in.
-    seen: Option<(Id, str, u64)> = .None
+    /// Which file and which of its revisions `hits` were found in.
+    seen: Option<(Id, str, str)> = .None
 }
 
 priv fn find_expression(f: Find) -> str {
@@ -59,22 +57,6 @@ pub fn Find.search(mut f: Find, rows: Vec<CodeLine>) {
     f.look(rows, 0, rows.len())
 }
 
-/// Brings the matches up to date with a change, reading only the lines it touched.
-pub fn Find.search_changed(mut f: Find, rows: Vec<CodeLine>, at: CodeTouched) {
-    let capped = f.capped
-    // How many matches lie past the kept ones is not known, so a change down there is searched whole.
-    if !f.error.is_empty() || (capped && at.was > f.hits[f.hits.len() - 1].line) { f.search(rows); return }
-    f.capped = false
-    let below: Vec<FindHit> = [f.hits[i] for i in f.first_from(at.was)..f.hits.len()]
-    f.hits.truncate(f.first_from(at.first))
-    f.look(rows, at.first, at.now)
-    for h in below {
-        if f.capped { return }
-        f.push(FindHit { line: h.line + at.now - at.was, ..h })
-    }
-    if capped { if f.hits.len() < FIND_HITS_MAX { f.search(rows) } else { f.capped = true } }
-}
-
 priv fn Find.push(mut f: Find, h: FindHit) { if f.hits.len() == FIND_HITS_MAX { f.capped = true } else { f.hits.push(h) } }
 
 /// Adds the matches of `from..to`. Lines are searched one by one, so a pattern never spans two and
@@ -96,13 +78,6 @@ priv fn Find.look(mut f: Find, rows: Vec<CodeLine>, from: u64, to: u64) {
             }
         }
     } catch { e => f.error = e.why.clone() }
-}
-
-/// The match the selection is on, counted from 1; 0 for none.
-pub fn Find.index(f: Find, b: TextBuf) -> u64 {
-    let (from, to) = b.selection()
-    if from.line != to.line { return 0 }
-    match f.hits.find_index({ h => h.line == from.line && h.from == from.col && h.to == to.col }) { .Some(i) => i + 1, .None => 0 }
 }
 
 /// What the counter says: `3 of 12`, `12 results`, `No results`, or why not.
@@ -131,66 +106,53 @@ pub fn Find.step(f: Find, down: bool, from: CodePos) -> Option<FindHit> {
 
 // ---- In the app
 
-/// Searches again when the shown text is not the one the matches are from.
+/// Searches again when the shown preview is not the one the matches are from.
 pub fn App.find_again(mut s: App) {
     if !s.files.find.open { return }
     let .Some(ix) = s.files.shown_ix() else { return }
     if s.files.buffers[ix].load != .Ready { return }
-    let now = Option<(Id, str, u64)>.Some((s.files.workspace, s.files.path.clone(), s.files.buffers[ix].text.id()))
+    let now = Option<(Id, str, str)>.Some((s.files.workspace, s.files.path.clone(), s.files.buffers[ix].revision.clone()))
     if s.files.find.seen == now { return }
-    let same = s.files.find.seen is .Some((workspace, path, _)) && workspace == s.files.workspace && path == s.files.path
-    let touched = std.mem.replace(mut s.files.buffers[ix].text.touched, .None)
     s.files.find.seen = move now
     match s.previewing(ix) {
         .Some(.Markdown) => s.files.find.search(s.files.preview.doc.lines)
         .Some(.Table) => s.files.find.search(s.files.preview.sheet.lines)
-        _ => if same && touched is .Some(at) { s.files.find.search_changed(s.files.buffers[ix].text.rows, at) } else { s.files.find.search(s.files.buffers[ix].text.rows) }
+        _ => s.files.find.search([])
     }
 }
 
 /// The match find is on, counted from 1; 0 for none.
-pub fn App.find_index(s: App, ix: u64) -> u64 {
-    if s.previewing(ix) is .None { return s.files.find.index(s.files.buffers[ix].text) }
+pub fn App.find_index(s: App) -> u64 {
     match s.files.preview.hit { .Some(on) => match s.files.find.hits.find_index({ h => h == on }) { .Some(i) => i + 1, .None => 0 }, .None => 0 }
 }
 
-/// Where to look from: past what find is on, or its start.
-priv fn App.find_place(s: App, ix: u64, after: bool) -> CodePos {
-    if s.previewing(ix) is .Some(_) { return s.page_place(ix, after) }
-    let (from, to) = s.files.buffers[ix].text.selection()
-    if after { to } else { from }
-}
+/// Whether a preview has words to find: a drawing and a picture have none.
+pub fn App.searchable(s: App, ix: u64) -> bool { s.previewing(ix) is .Some(.Markdown | .Table) }
 
 pub fn App.find_start(mut s: App, ix: u64) {
-    // A drawing has no words on screen; its source has.
-    if s.previewing(ix) == .Some(.Svg) { s.page_update(ix, .Flip) }
-    let b = s.files.buffers[ix].text
-    let (from, to) = b.selection()
-    if s.previewing(ix) is .None && from.line == to.line && from != to { s.files.find.pattern = b.selected() }
+    if !s.searchable(ix) { return }
     s.files.find.open = true
     s.files.find.regex = false
     s.files.find.seen = .None
     s.find_again()
 }
 
-/// Looks for a new pattern from where the selection starts, so typing refines the match shown.
+/// Looks for a new pattern from where find is, so typing refines the match shown.
 pub fn App.find_changed(mut s: App, ix: u64) {
     s.files.find.seen = .None
     s.find_again()
-    s.find_show(ix, s.files.find.step(true, s.find_place(ix, false)))
+    s.find_show(ix, s.files.find.step(true, s.page_place(ix, false)))
 }
 
 pub fn App.find_go(mut s: App, ix: u64, down: bool) {
+    if !s.searchable(ix) { return }
     if !s.files.find.open { s.files.find.open = true; s.files.find.seen = .None }
     s.find_again()
-    s.find_show(ix, s.files.find.step(down, s.find_place(ix, down)))
+    s.find_show(ix, s.files.find.step(down, s.page_place(ix, down)))
 }
 
 priv fn App.find_show(mut s: App, ix: u64, hit: Option<FindHit>) {
-    let .Some(h) = hit else { return }
-    if s.previewing(ix) is .Some(_) { s.show_page_hit(ix, h); return }
-    s.files.buffers[ix].text.select(CodePos { line: h.line, col: h.from }, CodePos { line: h.line, col: h.to })
-    s.keep_in_view(ix)
+    if hit is .Some(h) { s.show_page_hit(ix, h) }
 }
 
 pub fn find_field() -> ui.Id { ui.key("root").child("body").child("centre").child("file").child("find").child("box").child("q") }
@@ -215,29 +177,33 @@ pub fn Find.on_line(f: Find, line: u64) -> (u64, u64) {
 /// The wash of a match in a preview.
 pub fn App.hit_ink(s: App, hit: FindHit) -> ui.Color { if s.files.preview.hit == .Some(hit) { s.theme.ed_match_on } else { s.theme.ed_match } }
 
-/// The washes of the matches on one line; the one selected is stronger.
-pub fn App.paint_hits(s: App, mut v: ui.View<Msg>, b: TextBuf, line: u64, p: CodeStrip) {
-    let f = s.files.find
-    let (lo, end) = f.on_line(line)
-    let (from, to) = b.selection()
-    for i in lo..end {
-        let h = f.hits[i]
-        let on = from == CodePos { line, col: h.from } && to == CodePos { line, col: h.to }
-        paint_cells(mut v, b.rows[line].text, h.from, h.to, p, if on { s.theme.ed_match_on } else { s.theme.ed_match })
-    }
-}
-
 /// The width of the bar's fields in a pane `room` wide.
 pub fn Find.field_w(_: Find, room: f32) -> f32 { std.f32.min(std.f32.max(room - FIND_OTHERS_W, FIND_FIELD_MIN_W), FIND_FIELD_W) }
 
-pub fn App.draw_find(s: App, mut v: ui.View<Msg>, ix: u64) {
-    let t: view Theme = s.theme
+/// What a find bar shows: the editor's panel and a preview's are drawn alike.
+pub struct FindBar {
+    pub pattern: str
+    pub case: bool
+    pub word: bool
+    pub regex: bool
+    pub counter: str
+    /// The pattern cannot be searched with.
+    pub bad: bool
+    /// There are matches to step through.
+    pub steps: bool
+}
+
+pub fn App.preview_find_bar(s: App) -> FindBar {
     let f = s.files.find
-    let bad = f.error.len() > 0
+    FindBar { pattern: f.pattern.clone(), case: f.case, word: f.word, regex: f.regex, counter: f.counter(s.find_index()), bad: f.error.len() > 0, steps: f.hits.len() > 0 }
+}
+
+pub fn App.draw_find_bar(s: App, mut v: ui.View<Msg>, f: FindBar) {
+    let t: view Theme = s.theme
     let small = ui.Font.sized(TEXT_XSMALL, FACE)
     v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center, justify: .End, gap: SPACE_3, pad: ui.Insets.xy(SPACE_5, 0.0), style: v.style(ui.Style { bg: .Some(t.ed_line) }) }) { mut v =>
-        let field = f.field_w(s.file_box().w)
-        let edge = v.style(ui.Style { bg: .Some(t.bg), radius: RADIUS_MD, border_w: 1.0, border: .Some(if bad { t.ed_deleted } else { t.border }) })
+        let field = s.files.find.field_w(s.file_box().w)
+        let edge = v.style(ui.Style { bg: .Some(t.bg), radius: RADIUS_MD, border_w: 1.0, border: .Some(if f.bad { t.ed_deleted } else { t.border }) })
         v.row("box", ui.Box { w: .Fixed(field), h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: SPACE_4, right: SPACE_2, top: 0.0, bottom: 0.0 }, style: edge }) { mut v =>
             glyph(mut v, "i", .Search, ICON_BUTTON, t.muted)
             let ink = if f.pattern.len() == 0 { t.subtle } else { t.text }
@@ -249,8 +215,8 @@ pub fn App.draw_find(s: App, mut v: ui.View<Msg>, ix: u64) {
         }
         v.row("rest", ui.Box { w: .Fixed(FIND_REST_W), h: .Hug, align: .Center, gap: SPACE_3 }) { mut v =>
             v.row("count", ui.Box { w: .Fixed(FIND_COUNT_W), h: .Hug }) { mut v =>
-                let says = elide(mut v, f.counter(s.find_index(ix)), small, FIND_COUNT_W)
-                v.text("t", says, v.style(ui.Style { font: small, color: .Some(if bad { t.ed_deleted } else { t.ed_gutter }) }))
+                let says = elide(mut v, f.counter, small, FIND_COUNT_W)
+                v.text("t", says, v.style(ui.Style { font: small, color: .Some(if f.bad { t.ed_deleted } else { t.ed_gutter }) }))
             }
             v.space()
             v.row("flags", ui.Box { w: .Hug, h: .Hug, gap: SPACE_1 }) { mut v =>
@@ -258,7 +224,7 @@ pub fn App.draw_find(s: App, mut v: ui.View<Msg>, ix: u64) {
                 file_action(mut v, "word", "ab", f.word, t, .Files(.FindFlip(.Word)))
                 file_action(mut v, "regex", ".*", f.regex, t, .Files(.FindFlip(.Regex)))
             }
-            if f.hits.len() > 0 {
+            if f.steps {
                 thin_button(mut v, "up", .Up, FIND_CONTROL, t, .Files(.FindStep(false)))
                 thin_button(mut v, "down", .Down, FIND_CONTROL, t, .Files(.FindStep(true)))
             }

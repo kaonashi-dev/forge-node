@@ -34,7 +34,8 @@ pub enum PromptAct {
     StartFixLoop(Id)
     DiscardSpecRun(Id)
     AskReview(Id)
-    GoToLine { workspace: Id, path: str }
+    /// Closes editors whose drafts are not saved.
+    CloseEditors(Vec<Id>)
     StopDaemon
     RestartDaemon
     FactoryReset
@@ -79,7 +80,7 @@ pub fn App.answer(s: App, act: PromptAct, text: str) -> PromptAnswer {
         .DiscardSpecRun(run) => .Do(.Spec(.Discard(run)))
         .AskReview(run) => .Do(.Review(.More(.AskAgent { run, question: text.clone() })))
         .DismissFinding { run, finding } => if text.trim().len() > DISMISSAL_MOST { .Wrong("Use at most $DISMISSAL_MOST bytes for the reason.") } else { .Do(.Review(.Finding(.Dismissed { run, finding, reason: text.trim() }))) }
-        .GoToLine { workspace, path } => line_answer(workspace, path, text)
+        .CloseEditors(ids) => .Do(.Files(.CloseEditors(ids.clone())))
         _ => s.name_answer(act, text)
     }
 }
@@ -101,6 +102,8 @@ pub fn App.ask_rename_session(mut s: App, session: Id, mut c: ui.Cmds<Msg>) {
 /// Closes a session, asking first while it still runs.
 pub fn App.ask_close_session(mut s: App, session: Id, mut c: ui.Cmds<Msg>) {
     let .Some(ix) = s.store.session_ix(session) else { return }
+    // An editor holds nothing a person can lose unless its draft is unsaved.
+    if s.store.sessions[ix].kind == .Editor && s.store.sessions[ix].live() { s.close_editors([session], mut c); return }
     if !s.store.sessions[ix].live() { s.close_session(session); return }
     s.prompt(Prompt {
         title: "${s.store.sessions[ix].label()} is still running."

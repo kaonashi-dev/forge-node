@@ -127,7 +127,12 @@ priv fn Wire.on_frame(mut w: Wire, mut s: App, from: u64, to: u64) -> bool {
     let .Some(pair) = it.next() else { return true }
     let body = pair.1
     match node_str(w.doc, pair.0) {
-        "HelloAck" => { s.link = .Up; s.daemon_version = get_str(w.doc, body, "daemon_version"); s.daemon_answered() }
+        "HelloAck" => {
+            s.link = .Up
+            s.daemon_version = get_str(w.doc, body, "daemon_version")
+            s.editor_cells = get_str(w.doc, body, "editor_surface") != "dom"
+            s.daemon_answered()
+        }
         "HelloReject" => {
             s.link_error = "Protocol mismatch: ${get_str(w.doc, body, "reason")}"
             return false

@@ -307,23 +307,6 @@ pub fn App.draw_add_project(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn App.draw_unsaved(s: App, mut v: ui.View<Msg>) {
-    let t: view Theme = s.theme
-    s.modal(mut v, "Quit without saving?", PROMPT_W, false) { mut v =>
-        modal_body(mut v, 10.0) { mut v =>
-            let n = s.unsaved_files()
-            let what = if n == 1 { "1 file has changes that are not on disk. Quitting discards them." } else { "$n files have changes that are not on disk. Quitting discards them." }
-            v.text_box("why", what, .Fill, .Hug, v.style(type_style(TEXT_SMALL, FACE, t.text)))
-        }
-        footer(mut v) { mut v =>
-            v.space()
-            kit_button(mut v, "no", "Quit without saving", .Danger, .Regular, true, t, .Quit)
-            kit_button(mut v, "go", "Keep editing", .Ghost, .Regular, true, t, .Dialog(.None))
-            wrap_tab(mut v)
-        }
-    }
-}
-
 const POLICIES: [(RemovePolicy, str, str); 3] = [
     (.KeepEverything, "Keep everything", "Forget the project; nothing on disk changes"),
     (.KillSessionsKeepWorktrees, "Kill sessions", "Stop what is running, keep every checkout"),

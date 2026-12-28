@@ -129,9 +129,9 @@ priv fn coloured(path: str, move held: Vec<Excerpt>, needle: str) -> Vec<SearchL
     let from: u64 = 0
     for i in 0..held.len() {
         if i + 1 < held.len() && held[i + 1].line == held[i].line + 1 { continue }
-        let run = TextBuf.new(std.text.join([held[k].text.clone() for k in from..=i], "\n"), CodeLex.for_file(path, ""))
+        let run = lex_lines(std.text.join([held[k].text.clone() for k in from..=i], "\n"), CodeLex.for_file(path, ""))
         let at = from
-        for code in move std.mem.replace(mut run.rows, []) {
+        for code in move run {
             if at > i { break }
             let hit = held[at].hit
             let spans = if hit { hit_spans(code.text, needle) } else { [] }

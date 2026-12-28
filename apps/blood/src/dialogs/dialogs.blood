@@ -187,7 +187,7 @@ pub fn App.ask_update(mut s: App, move msg: AskMsg, mut c: ui.Cmds<Msg>) {
 /// button, as `refuse` draws it.
 pub fn App.has_field(s: App) -> bool {
     match s.dialog {
-        .None | .Unsaved | .RemoveProject | .RemoveWorktree | .IgnoredWorktrees | .About | .ReviewPull => false
+        .None | .RemoveProject | .RemoveWorktree | .IgnoredWorktrees | .About | .ReviewPull => false
         .Palette | .NewAgent | .AddProject | .PullLink | .EditProfile | .Continue | .SpawnChild | .SendContext | .EditActions | .RunSpec => true
         .MergePull => match s.work.merge { .Some(m) => m.method.takes_message(), .None => false }
         .NewWorktree => s.project_is_git()
@@ -262,7 +262,7 @@ priv fn App.submit(mut s: App, mut c: ui.Cmds<Msg>) {
     match s.dialog {
         .None => return
         .Palette | .NewAgent => { s.choose(mut c); return }
-        .Unsaved | .IgnoredWorktrees | .About => { update(mut s, .Dialog(.None), mut c); return }
+        .IgnoredWorktrees | .About => { update(mut s, .Dialog(.None), mut c); return }
         .PullLink => { let link = s.ask.text.clone(); s.submit_link(link, mut c); return }
         .MergePull => { s.submit_merge(); return }
         .ReviewPull => { s.submit_review(); return }
@@ -437,7 +437,6 @@ pub fn App.draw_dialog(s: App, mut v: ui.View<Msg>) {
         .NewWorktree => s.draw_new_worktree(mut v)
         .AddProject => s.draw_add_project(mut v)
         .Prompt => s.draw_prompt(mut v)
-        .Unsaved => s.draw_unsaved(mut v)
         .RemoveProject => s.draw_remove_project(mut v)
         .RemoveWorktree => s.draw_remove_worktree(mut v)
         .IgnoredWorktrees => s.draw_ignored(mut v)
@@ -471,7 +470,6 @@ pub fn App.ask_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
                 "worktree" => .NewWorktree
                 "project" => .AddProject
                 "about" => .About
-                "unsaved" => .Unsaved
                 "none" => .None
                 _ => .Palette
             }), mut c)

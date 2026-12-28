@@ -204,8 +204,8 @@ priv fn Desk.typed_into_terminal(k: Desk) -> bool {
     false
 }
 
-const EVERY_DIALOG: [DialogKind; 18] = [
-    .IgnoredWorktrees, .Palette, .NewAgent, .NewWorktree, .AddProject, .Unsaved, .RemoveProject, .RemoveWorktree, .About
+const EVERY_DIALOG: [DialogKind; 17] = [
+    .IgnoredWorktrees, .Palette, .NewAgent, .NewWorktree, .AddProject, .RemoveProject, .RemoveWorktree, .About
     .PullLink, .MergePull, .ReviewPull, .EditProfile, .Continue, .SpawnChild, .SendContext, .EditActions, .RunSpec
 ]
 const PLAIN: ui.Mods = ui.Mods {}

@@ -3,6 +3,30 @@ namespace forge
 // The palette's `#` scope: declarations by name.
 
 const SYMBOLS_MAX: u64 = 50
+const SYMBOL_MAX: u64 = 128
+
+/// A line of the checkout that declares a symbol, counted from 0.
+@derive(Eq, Show)
+pub struct CodePlace { pub path: str, pub line: u64, pub text: str }
+
+priv fn symbol_byte(c: u8) -> bool { c == '$' || c == '_' || c >= 128 || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+/// Whether a text is a name the daemon looks up.
+pub fn is_symbol(text: str) -> bool {
+    let n = text.len()
+    if n == 0 || n > SYMBOL_MAX || (text.byte(0) >= '0' && text.byte(0) <= '9') { return false }
+    for i in 0..n { if !symbol_byte(text.byte(i)) { return false } }
+    true
+}
+
+pub fn read_places(d: msgpack.Doc, body: msgpack.Node) -> Vec<CodePlace> {
+    let out: Vec<CodePlace> = []
+    if d.get(body, "matches") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(n) { out.push(CodePlace { path: get_str(d, n, "path"), line: get_u64(d, n, "line").saturating_sub(1), text: get_str(d, n, "text") }) }
+    }
+    out
+}
 
 pub fn App.search_symbols(mut s: App, move text: str) {
     s.ask.files_more = false
@@ -29,17 +53,12 @@ priv fn App.asks_symbol(s: App, workspace: Id, query: str) -> bool {
     s.dialog == .Palette && s.palette_scope() == .Symbols && s.ask.files_load == .Loading && workspace == s.workspace && query == s.palette_text()
 }
 
-/// The palette and the editor ask the same question, and each knows its own.
 pub fn App.places_reply(mut s: App, workspace: Id, query: str, d: msgpack.Doc, body: msgpack.Node) {
-    let places = read_places(d, body)
-    let partial = get_bool(d, body, "truncated")
-    if s.asks_symbol(workspace, query) {
-        s.ask.symbols = places.clone()
-        s.ask.files_more = partial
-        s.ask.files_load = .Ready
-        s.rebuild_palette()
-    }
-    s.lookup_answered(workspace, query, move places, partial)
+    if !s.asks_symbol(workspace, query) { return }
+    s.ask.symbols = read_places(d, body)
+    s.ask.files_more = get_bool(d, body, "truncated")
+    s.ask.files_load = .Ready
+    s.rebuild_palette()
 }
 
 pub fn App.places_failed(mut s: App, workspace: Id, query: str, message: str) {
@@ -48,5 +67,4 @@ pub fn App.places_failed(mut s: App, workspace: Id, query: str, message: str) {
         s.ask.error = "Declaration search failed: $message"
         s.rebuild_palette()
     }
-    s.lookup_failed(workspace, query, message)
 }

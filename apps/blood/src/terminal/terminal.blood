@@ -546,6 +546,8 @@ pub fn App.term_act(mut s: App, words: str, mut c: ui.Cmds<Msg>) {
 /// A program in a terminal asked for the clipboard (OSC 52). Only one a person is looking at may
 /// have it.
 pub fn App.terminal_copied(mut s: App, terminal: Id, text: str) {
-    if terminal.is_none() || terminal != s.term.id && terminal != s.split.other.id { return }
+    // A shown editor copies through the PTY it was born under.
+    let editor = if s.shown_editor() is .Some(ix) { s.store.sessions[ix].terminal } else { Id.none() }
+    if terminal.is_none() || terminal != s.term.id && terminal != s.split.other.id && terminal != editor { return }
     if !text.is_empty() { s.ask_for(.Copy(text.clone())) }
 }

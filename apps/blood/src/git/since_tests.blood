@@ -73,7 +73,7 @@ test "a file opens in the rail with its folders, and a deleted one does not" {
     s.since_update(.File(1), mut c)
     assert s.shows_since()
     s.since_update(.File(0), mut c)
-    assert s.rail == .Files && s.center == .File && s.files.path == "src/deep/a.rs"
+    assert s.rail == .Files && s.outbox.any({ r => r is .OpenEditor { path, .. } && path == "src/deep/a.rs" })
     assert s.files.tree.open.contains("src") && s.files.tree.open.contains("src/deep")
 }
 

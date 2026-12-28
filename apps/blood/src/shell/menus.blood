@@ -10,7 +10,7 @@ const MENU_MARGIN: f32 = 8.0
 const HUE_NAMES: [str; 9] = ["Teal", "Blue", "Green", "Orchid", "Rose", "Lime", "Sky", "Gold", "Violet"]
 
 @derive(Copy, Eq)
-pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Resolver, Review(ReviewPick) }
+pub enum MenuOf { Add, Group(Id), Project(Id), Hue(Id), Checkout(Id), OpenIn(Id), Session(Id), FilePath, Editor, Resolver, Review(ReviewPick) }
 
 /// The open context menu and the window point it hangs from.
 @derive(Copy)
@@ -65,6 +65,7 @@ pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
         .Checkout(id) => s.checkout_menu(id, mut out)
         .Resolver => s.resolver_menu(mut out)
         .FilePath => s.file_menu(mut out)
+        .Editor => s.editor_menu(mut out)
         .Review(pick) => s.review_menu(pick, mut out)
         .OpenIn(id) => {
             let .Some(ix) = s.store.workspace_ix(id) else { return out }
@@ -85,6 +86,16 @@ pub fn App.menu_entries(s: App, of: MenuOf) -> Vec<MenuEntry> {
         }
     }
     out
+}
+
+/// The editor owns the selection, so Copy asks it; Paste reads the clipboard here.
+priv fn App.editor_menu(s: App, mut out: Vec<MenuEntry>) {
+    let .Some(st) = s.editor_state() else { return }
+    out.push(item("Copy", .Copy, .Files(.Chord(.Copy))))
+    out.push(.Item { label: "Paste", glyph: .None, note: "", danger: false, enabled: !st.read_only, msg: .Files(.AskPaste) })
+    out.push(.Rule)
+    out.push(.Item { label: "Reveal in Files", glyph: .Some(.FolderOpen), note: "", danger: false, enabled: !st.path.is_empty(), msg: .Files(.RevealInFiles(st.path.clone())) })
+    out.push(item("Open Diff", .Patch, .Files(.OpenDiff)))
 }
 
 priv fn OpenApp.mark(a: OpenApp) -> Glyph { match a { .Zed => .Code, .Cursor => .Cursor, .Finder => .FolderOpen } }
@@ -184,6 +195,7 @@ pub fn App.open_menu_act(mut s: App, words: str) {
         "session" => .Session(s.session)
         "resolver" => .Resolver
         "file" => .FilePath
+        "editor" => .Editor
         "review" => .Review(.Focus)
         "review-agent" => .Review(.Agent)
         "review-history" => .Review(.History)

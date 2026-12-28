@@ -80,6 +80,8 @@ pub struct Session {
     pub background: bool = false
     pub run: Option<ActionRun> = .None
     pub exit_code: Option<i64> = .None
+    /// What an editor session says of its buffer; none for every other kind.
+    pub editor: Option<EdState> = .None
 }
 
 pub struct Provider {
@@ -281,7 +283,10 @@ pub fn decode_session(d: msgpack.Doc, n: msgpack.Node) -> Session {
         s.activity = activity_state(get_str(d, a, "state"))
         s.since = get_time(d, a, "since")
     }
-    if d.get(n, "editor") is .Some(e) { s.path = get_str(d, e, "path") }
+    if d.get(n, "editor") is .Some(e) {
+        s.path = get_str(d, e, "path")
+        s.editor = decode_ed_state(d, e)
+    }
     if d.get(n, "action") is .Some(a) && d.kind(a) == .Map { s.run = .Some(decode_run_of(d, a)) }
     if d.get(n, "state") is .Some(st) && d.kind(st) == .Map && d.get(st, "Exited") is .Some(end) {
         if d.get(end, "code") is .Some(code) { s.exit_code = d.as_int64(code) }

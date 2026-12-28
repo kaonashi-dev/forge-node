@@ -184,16 +184,16 @@ pub fn App.scroll_rail(mut s: App, dy: f32) {
     s.files.rail_top = std.f32.min(std.f32.max(s.files.rail_top + dy, 0.0), most)
 }
 
-/// The unsaved files that are not on screen, which nothing else lists, then the tree.
+/// The editors with unsaved changes that are not on screen, which nothing else lists, then the tree.
 priv fn App.tree_rows(s: App) -> Vec<TreeRow> {
     let rows: Vec<TreeRow> = []
-    let shown = s.files.shown_ix()
-    for i in 0..s.files.buffers.len() {
-        let b = s.files.buffers[i]
-        if !b.unsaved() || shown == .Some(i) { continue }
+    for x in s.store.sessions {
+        if x.kind != .Editor || !x.live() || (x.id == s.files.ed.session && s.center == .File) { continue }
+        let .Some(e) = x.editor else { continue }
+        if !e.dirty { continue }
         if rows.len() == 0 { rows.push(TreeRow { kind: .Heading, label: "Unsaved" }) }
-        let label = base_name(b.path)
-        rows.push(TreeRow { kind: .Unsaved, path: b.path.clone(), mark: file_mark(label), label, workspace: b.workspace })
+        let label = base_name(e.path)
+        rows.push(TreeRow { kind: .Unsaved, path: e.path.clone(), mark: file_mark(label), label, workspace: x.workspace })
     }
     if rows.len() > 0 { rows.push(TreeRow { kind: .Heading, label: "Files" }) }
     rows.append_move(move s.files.tree.rows())
@@ -204,4 +204,57 @@ priv fn App.found_rows(s: App) -> Vec<TreeRow> {
     let rows = s.files.tree.matching(s.files.filter.trim())
     if rows.len() == 0 { rows.push(TreeRow { kind: .Hint, label: "No open folder holds a match" }) }
     rows
+}
+
+// ---- Showing one path
+
+/// Shows a path in the Files tree, opening each folder above it as its listing arrives.
+pub fn App.reveal_in_files(mut s: App, path: str, mut c: ui.Cmds<Msg>) {
+    if s.rail != .Files || !s.sidebar { update(mut s, .Show(.Files), mut c) }
+    s.files.ed.reveal = path.clone()
+    s.advance_reveal()
+}
+
+/// One step of a reveal: every listed folder above the path opens, which asks for the next listing,
+/// until the path itself is in the tree.
+pub fn App.advance_reveal(mut s: App) {
+    if s.files.ed.reveal.is_empty() { return }
+    if s.rail != .Files { s.files.ed.reveal = ""; return }
+    let path = s.files.ed.reveal.clone()
+    if s.reveal_step(path) { s.files.ed.reveal = "" }
+}
+
+/// Opens the tree down to the shown editor's file and scrolls to it, once per file.
+pub fn App.reveal_followed(mut s: App) {
+    if s.files.ed.followed || s.rail != .Files || s.files.ed.follow.is_empty() || s.files.tree.workspace != s.files.workspace { return }
+    let path = s.files.ed.follow.clone()
+    if s.reveal_step(path) { s.files.ed.followed = true }
+}
+
+/// Opens each listed folder above `path`, and answers whether its row is there, scrolled to.
+priv fn App.reveal_step(mut s: App, path: str) -> bool {
+    let opened = false
+    for at in 0..path.len() {
+        if path.byte(at) != '/' { continue }
+        let dir: view str = path[0..at]
+        let folder = dir.to_owned()
+        if s.files.tree.holds(folder) != .Some(true) { break }
+        if s.files.tree.open.contains(folder) { continue }
+        let _ = s.files.tree.open.insert(folder.clone())
+        s.list_folder(folder)
+        opened = true
+    }
+    if opened { s.slide_rows(); s.watch_shown() }
+    let .Some(i) = s.files.rows.find_index({ r => r.kind == .File && r.path == path }) else { return false }
+    s.rail_show_row(i)
+    true
+}
+
+/// Scrolls the rail just enough to show a row.
+priv fn App.rail_show_row(mut s: App, i: u64) {
+    let h = s.prefs.chrome.file_row_h
+    let room = if s.files.rail_h > 0.0 { s.files.rail_h } else { s.win_h - TITLE_H - CONTROL * 3.0 }
+    let y = i.to_f32() * h
+    if y < s.files.rail_top { s.files.rail_top = y } else if y + h > s.files.rail_top + room { s.files.rail_top = y + h - room }
+    s.scroll_rail(0.0)
 }

@@ -483,5 +483,5 @@ test "a press on a link in a finding opens the file it names" {
     x.paint()
     let r = x.scene.rect_of(ui.key("root").child("body").child("centre").child("review").child("findings").child("detail-1").child("body")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     x.input(.Down { x: r.x + DOC_PAD + 4.0, y: r.y + 8.0 })
-    assert x.app.outbox.any({ r => r is .ReadFile { path, .. } && path == "src/ledger.rs" })
+    assert x.app.outbox.any({ r => r is .OpenEditor { path, .. } && path == "src/ledger.rs" })
 }

@@ -47,7 +47,7 @@ pub fn App.ask_move_path(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
 
 pub fn App.ask_delete_path(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
     let what = if at.dir { "The folder and everything in it are removed from the checkout." } else { "The file is removed from the checkout." }
-    let unsaved = s.files.unsaved_under(at.workspace, at.path)
+    let unsaved = s.unsaved_under(at.workspace, at.path)
     let lost = if unsaved == 0 { "" } else if at.dir { " Unsaved edits to $unsaved open ${if unsaved == 1 { "file" } else { "files" }} are lost." } else { " Its unsaved edits are lost." }
     s.prompt(Prompt {
         title: "Delete ${at.path}?", body: "$what Git is the only way back.$lost", go: "Delete", busy: "Deleting…", danger: true
@@ -55,9 +55,13 @@ pub fn App.ask_delete_path(mut s: App, at: FileTarget, mut c: ui.Cmds<Msg>) {
     }, mut c)
 }
 
-pub fn Files.unsaved_under(f: Files, workspace: Id, path: str) -> u64 {
+/// Editors under a path whose draft is not on disk; one that has not said counts.
+pub fn App.unsaved_under(s: App, workspace: Id, path: str) -> u64 {
     let n: u64 = 0
-    for b in f.buffers { if b.workspace == workspace && b.unsaved() && path_within(b.path, path) { n += 1 } }
+    for x in s.store.sessions {
+        if x.kind != .Editor || x.workspace != workspace || !x.live() || !path_within(x.editor_path(), path) { continue }
+        if if x.editor is .Some(e) { e.dirty } else { true } { n += 1 }
+    }
     n
 }
 
@@ -98,28 +102,24 @@ pub fn App.path_changed(mut s: App, req: Req, mut c: ui.Cmds<Msg>) {
     match req {
         .CreatePath { workspace, path, directory } => {
             s.show_new_path(workspace, path, directory)
-            if !directory && workspace == s.workspace {
-                s.files_update(.Open(path.clone()), mut c)
-                if s.files.shown_ix() is .Some(ix) { s.files.buffers[ix].source = true }
-            }
+            if !directory && workspace == s.workspace { s.open_source(workspace, path, .None) }
         }
         .CopyPath { workspace, to, .. } => {
             s.show_new_path(workspace, to, false)
-            if workspace == s.workspace { s.files_update(.Open(to.clone()), mut c) }
+            if workspace == s.workspace { s.open_file(workspace, to, .None, mut c) }
         }
         .RenamePath { workspace, from, to } => {
             s.files.retarget(workspace, from, to)
             s.recent_moved(workspace, from, .Some(to.clone()))
             s.relist(workspace, from)
             s.relist(workspace, to)
-            for i in 0..s.files.buffers.len() {
-                if s.files.buffers[i].workspace == workspace && path_within(s.files.buffers[i].path, to) && s.wants_disk(i) { s.read_buffer(i) }
-            }
+            if s.files.shown_ix() is .Some(ix) && s.files.buffers[ix].workspace == workspace && path_within(s.files.buffers[ix].path, to) { s.read_buffer(ix) }
         }
         .DeletePath { workspace, path } => {
+            let shown = s.files.shown_ix() is .Some(_) && s.files.workspace == workspace && path_within(s.files.path, path)
             s.files.buffers.retain { b => b.workspace != workspace || !path_within(b.path, path) }
             s.recent_moved(workspace, path, .None)
-            if s.files.workspace == workspace && path_within(s.files.path, path) { s.files_update(.Close, mut c) }
+            if shown { s.close_preview() }
             s.relist(workspace, path)
         }
         _ => ()
@@ -145,7 +145,8 @@ priv fn App.relist(mut s: App, workspace: Id, path: str) {
     s.watch_shown()
 }
 
-/// Follows a move: open buffers keep their edits, and folders stay open under their new name.
+/// Follows a move: previews follow their file, and folders stay open under their new name. The
+/// daemon moves an editor's buffer itself.
 priv fn Files.retarget(mut f: Files, workspace: Id, from: str, to: str) {
     for b in mut f.buffers {
         if b.workspace != workspace { continue }
@@ -164,7 +165,6 @@ priv fn FileBuffer.moved(mut b: FileBuffer, move now: str) {
     b.path = move now
     b.reading = false
     b.reread = false
-    b.settle = b.sent is .Some(_)
 }
 
 // ---- A move whose answer was lost
@@ -172,11 +172,6 @@ priv fn FileBuffer.moved(mut b: FileBuffer, move now: str) {
 /// The connection died with `req` unanswered. Only a move needs settling: it decides which path the
 /// open buffers belong to. The next listings show the rest.
 pub fn App.path_unanswered(mut s: App, req: Req) { if req is .RenamePath { .. } { s.files.unsure = .Some(req.clone()) } }
-
-/// Whether a buffer waits to learn if its path moved.
-pub fn Files.is_unsure(f: Files, b: FileBuffer) -> bool {
-    match f.unsure { .Some(.RenamePath { workspace, from, .. }) => b.workspace == workspace && path_within(b.path, from), _ => false }
-}
 
 pub fn App.ask_if_moved(mut s: App) {
     let .Some(.RenamePath { workspace, from, to }) = s.files.unsure.clone() else { return }

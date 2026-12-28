@@ -134,30 +134,33 @@ test "a search in flight is asked again on the next connection and in the next c
     assert s.files.search.files.is_empty()
 }
 
-test "the arrows walk the matches past folded files and Enter opens the line with its match selected" {
+test "the arrows walk the matches past folded files and Enter opens the line in an editor" {
     let s = seeking("two")
     search_does(mut s, .Settled(1))
     found_reply(mut s, "two", [a_match("a.rs", 1, "two", [], []), a_match("b.rs", 2, "// two", [], [])], false)?
     search_does(mut s, .Fold(0))
     search_does(mut s, .Step(1))
     search_does(mut s, .Step(1))
+    s.outbox.clear()
     search_does(mut s, .Enter)
-    assert s.center == .File && s.files.path == "b.rs"
-    file_reply(mut s, SOUGHT, "b.rs", "one\n// two\n")?
-    assert s.files.buffers[0].text.selected() == "two" && s.files.buffers[0].text.caret.line == 1
+    assert s.outbox.contains(.OpenEditor { workspace: SOUGHT, path: "b.rs", line: .Some(2), autosave: false })
 }
 
-test "a match opened in a file that changed since lands inside it" {
+test "a match in a file an editor holds moves that editor's caret instead of opening another" {
     let s = seeking("two")
+    let held = Id { hi: 8, lo: 8 }
+    s.store.sessions.push(Session { id: held, workspace: SOUGHT, kind: .Editor, editor: .Some(EdState { path: "a.rs" }) })
+    s.outbox.clear()
     let c = ui.Cmds.new<Msg>()
     s.files_update(.OpenHit("a.rs", FindHit { line: 90, from: 10, to: 13 }), mut c)
-    file_reply(mut s, SOUGHT, "a.rs", "one\n")?
-    assert s.files.buffers[0].text.caret == s.files.buffers[0].text.end()
+    assert s.outbox.contains(.RevealEditor { session: held, line: 91 }) && !s.outbox.any({ r => r is .OpenEditor { .. } })
+    assert s.center == .File && s.files.ed.session == held && s.files.path == "a.rs"
 }
 
 test "recent files are kept per checkout, newest first, and follow a rename" {
     let s = seeking("")
-    for path in ["a.rs", "b.rs", "a.rs", "a.rs"] { s.files_open(path) }
+    let c = ui.Cmds.new<Msg>()
+    for path in ["a.rs", "b.rs", "a.rs", "a.rs"] { s.open_file(SOUGHT, path, .None, mut c) }
     assert s.recent_files() == ["a.rs", "b.rs"]
     let writes: u64 = 0
     for r in s.outbox { if r is .SetAppState { key, .. } { if key == "ui.files.recent" { writes += 1 } } }

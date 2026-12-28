@@ -93,7 +93,6 @@ pub fn shell(s: App, opening: Opening, raw_fd: i32, mut sh: ui.app.Shell<ui.app.
         capacity: 2048
     })
     sh.on_change { info => .Resized(info) }
-    if s.unsaved_files() > 0 { sh.on_close(.Dialog(.Unsaved)) }
     if raw_fd >= 0 { sh.fd(raw_fd, .Socket) }
     sh.every("tick", std.time.seconds(1), .Tick)
 }
@@ -251,6 +250,9 @@ priv fn run(args: Args) -> u8 needs { ui.WindowHost, std.sys.Host, ui.desktop.Ho
         let _ = r.with_window(ui.app.MAIN) { mut w => { let _ = w.set_cursor(s.pointer_shape()); s.sync_input_method(mut w, mut composes); s.sync_surface(mut w, mut surface) } }
         if s.owes_focus() {
             let _ = r.send(mut s, ui.app.MAIN, .Term(.TakeFocus), { mut s, move m, mut c => update(mut s, move m, mut c) })
+        }
+        if s.files_owe_focus() {
+            let _ = r.send(mut s, ui.app.MAIN, .Files(.TakeFocus), { mut s, move m, mut c => update(mut s, move m, mut c) })
         }
         heed_mac(mut s, mut r, mut bar)
         if live { if wire.pump(mut s) { r.invalidate(ui.app.MAIN) } } else { s.fixture_attach(.Log) }

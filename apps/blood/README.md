@@ -36,9 +36,8 @@ data in `~/.forge-node-blood`, never the everyday daemon's, and is unsigned.
 
 Compared with `apps/ui`:
 
-- **Daemon:** the definition chain and diagnostics reach only `forge-editor`, so go
-  to definition is a text search that always lists what it found.
-- **Editor:** no soft wrap, visible whitespace or fold all.
+- **Editor:** only the `dom` surface is painted as lines; a daemon set to `cells` shows
+  its editors as terminals.
 - **Previews:** no text selection, no AVIF, and pictures in Markdown show as links.
 - **App:** no updater and no move of data from the old layout.
 - **Platform:** macOS only.
@@ -47,6 +46,9 @@ Compared with `apps/ui`:
 
 It is written for Blood, not translated from Rust:
 
+- Text is edited in daemon editor sessions (`forge-editor`), as in `apps/ui`: the
+  centre paints the windows of lines a session publishes and sends it every key, so
+  a draft outlives the window and go to definition is the daemon's.
 - `update` changes state and `draw` reads it. Neither does I/O: a daemon request is
   queued as a `Req`, anything else outside the window as an `Errand`.
 - A reply is matched against the request that is still wanted, so a late answer
@@ -71,7 +73,7 @@ Everything under `src/` is one namespace, `forge`.
 | `look/` | controls, measures, icons, themes, motion, the multi-line field |
 | `terminal/` | the terminal replica, its painting, input, links |
 | `projects/`, `sessions/` | the projects tree; session order and the switcher |
-| `files/` | directory tree, search, editor, previews |
+| `files/` | directory tree, search, the view of editor sessions, previews |
 | `git/` | changes, diff, commit, comparison, conflicts, opening a pull request |
 | `work/` | history, pull requests, processes, project actions |
 | `agents/` | profiles, launching, continuing and handing over sessions |

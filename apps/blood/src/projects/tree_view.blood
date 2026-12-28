@@ -262,7 +262,7 @@ priv fn App.review_row(s: App, mut v: ui.View<Msg>, line: TreeLine, id: Id, spec
 priv fn App.session_row(s: App, mut v: ui.View<Msg>, line: TreeLine, id: Id, spec: RowSpec) {
     let t: view Theme = s.theme
     let x = s.store.sessions[line.ix]
-    let on = s.left_session() == id && s.center == .Session
+    let on = (s.left_session() == id && s.center == .Session) || (s.center == .File && s.files.ed.session == id)
     let waiting = x.live() && x.activity == .Waiting
     let meta = if waiting { "Needs you" } else if x.live() { "" } else if x.state == .Failed { "failed" } else { "exited" }
     let small = ui.Font.sized(TEXT_SMALL, FACE_MEDIUM)

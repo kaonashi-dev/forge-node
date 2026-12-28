@@ -1,0 +1,287 @@
+namespace forge
+
+/// A 3-point bar is too thin to aim at; a press this close still counts.
+const MARK_SLOP: f32 = 4.0
+const DIAGNOSTIC_X: f32 = 61.0
+const DIAGNOSTIC_D: f32 = 5.0
+
+/// Whether a press `x` points into the gutter, at the first type size, lands on the git mark.
+pub fn on_mark(x: f32) -> bool { x >= BAR_X - MARK_SLOP && x < BAR_X + BAR_W + MARK_SLOP }
+
+/// The code area of an editor: the file's box less its header, notes, find bar and status bar.
+pub fn App.ed_code_size(s: App) -> ui.Size {
+    let room = s.file_box()
+    let (conflict, finding) = match s.shown_editor() {
+        .Some(ix) => if s.store.sessions[ix].editor is .Some(x) { (x.conflict, x.find is .Some(_)) } else { (false, false) }
+        .None => (false, false)
+    }
+    let comparing = conflict && s.files.ed.conflicts.get_view(s.files.ed.session) is .Some(c) && c.comparing
+    let above = FILE_HEAD_H + (if conflict { FILE_NOTE_H } else { 0.0 }) + (if comparing { COMPARE_H } else { 0.0 }) + (if finding { FIND_H } else { 0.0 })
+    ui.Size { w: room.w, h: std.f32.max(room.h - above - FILE_STATUS_H, 0.0) }
+}
+
+pub fn App.ed_cells(s: App) -> u64 {
+    let k = s.files.type_size
+    std.num.max((std.f32.max(s.ed_code_size().w - CODE_X - k.wider(), 0.0) / k.cell_w).to_u64(), 1)
+}
+
+/// The box of a document place in the code area, one cell wide, when the window holds its line.
+pub fn App.ed_caret_box(s: App, at: EdPlace) -> Option<ui.Rect> {
+    let .Some(f) = s.files.ed.frame else { return .None }
+    let .Some(ix) = f.row_of(at.line) else { return .None }
+    let k = s.files.type_size
+    let text: view str = f.rows[ix].text
+    let cell = code_cells_before(text, utf16_byte(text, at.column)).to_f32() - s.files.ed.left.to_f32()
+    .Some(ui.Rect.new(CODE_X + k.wider() + cell * k.cell_w, (f.visual_base() + ix).to_f32() * k.row_h - s.files.ed.top, k.cell_w, k.row_h))
+}
+
+/// The caret's cell in the window, where an input method hangs its candidates.
+pub fn App.composing_in_editor(s: App) -> Option<ui.Rect> {
+    if !s.files.focused || s.dialog != .None || s.shown_editor() is .None { return .None }
+    let .Some(f) = s.files.ed.frame else { return .None }
+    let .Some(at) = s.ed_caret_box(f.caret) else { return .None }
+    .Some(ui.Rect.new(s.win_w - s.file_box().w + at.x, s.win_h - FILE_STATUS_H - s.ed_code_size().h + at.y, at.w, at.h))
+}
+
+priv fn ed_ink(scope: EdScope, t: Theme) -> ui.Color {
+    match scope {
+        .Comment => t.syn_comment
+        .Keyword => t.syn_keyword
+        .Control => t.syn_control
+        .Text => t.syn_string
+        .Number => t.syn_number
+        .Type => t.syn_type
+        .Function => t.syn_function
+        .Property => t.syn_property
+        .Constant => t.syn_constant
+        .Plain => t.ed_text
+    }
+}
+
+/// One row's text in its scopes. ASCII shares one mark a run; any other glyph is pinned to its cell,
+/// because a fallback font's advance is not ours.
+priv fn paint_ed_line(mut v: ui.View<Msg>, row: EdRow, p: CodeStrip, t: Theme, font: ui.Font, mut buf: str) {
+    let cell: u64 = 0
+    let at: u64 = 0
+    for run in row.runs {
+        let ink = ed_ink(run.scope, t)
+        while at < run.end {
+            if cell >= p.right { return }
+            let c = row.text.byte(at)
+            if c < 32 || c > 126 {
+                let (next, wide) = code_glyph(row.text, at, cell)
+                if c > 127 && cell >= p.left { let _ = v.paint_text(row.text[at..next], ui.PaintText { at: p.at(cell, wide), color: ink, font }) }
+                at = next
+                cell += wide
+                continue
+            }
+            buf.clear()
+            let from = std.num.max(cell, p.left)
+            while at < run.end && row.text.byte(at) >= 32 && row.text.byte(at) <= 126 {
+                if cell >= p.left && cell < p.right { buf.push_byte(row.text.byte(at) & 127) }
+                at += 1
+                cell += 1
+            }
+            if buf.len() > 0 { let _ = v.paint_text(buf, ui.PaintText { at: p.at(from, buf.len()), color: ink, font }) }
+        }
+    }
+}
+
+/// The part of a row a range covers; one that goes on below takes a cell for the break.
+priv fn paint_ed_range(mut v: ui.View<Msg>, row: EdRow, r: EdRange, p: CodeStrip, fill: ui.Color) {
+    if row.line < r.from.line || row.line > r.to.line { return }
+    let text: view str = row.text
+    let a = if row.line == r.from.line { code_cells_before(text, utf16_byte(text, r.from.column)) } else { 0 }
+    let z = if row.line == r.to.line { code_cells_before(text, utf16_byte(text, r.to.column)) } else { code_cells_before(text, text.len()) + 1 }
+    let first = std.num.max(a, p.left)
+    let last = std.num.min(z, p.right + 1)
+    if last <= first { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x + (first - p.left).to_f32() * p.cw, p.y, (last - first).to_f32() * p.cw, p.h), fill })
+}
+
+priv fn App.paint_ed_caret(s: App, mut v: ui.View<Msg>, row: EdRow, at: EdPlace, main: bool, p: CodeStrip) {
+    let text: view str = row.text
+    let cell = code_cells_before(text, utf16_byte(text, at.column))
+    if cell < p.left || cell > p.right { return }
+    let ink = if !s.files.focused { s.theme.ed_gutter } else if main { s.theme.ed_caret } else { s.theme.ed_caret.with_alpha(0.6) }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x + (cell - p.left).to_f32() * p.cw, p.y + 1.0, 1.5, p.h - 2.0), fill: ink })
+}
+
+priv fn paint_ed_gutter(mut v: ui.View<Msg>, row: EdRow, y: f32, row_h: f32, wider: f32, t: Theme) {
+    let (ink, h, radius): (ui.Color, f32, f32) = match row.mark {
+        .Added => (t.ed_added, row_h, 0.0)
+        .Modified => (t.ed_modified, row_h, 0.0)
+        .Deleted => (t.ed_deleted, 3.0, 1.5)
+        .None => (ui.Color.clear(), 0.0, 0.0)
+    }
+    if h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(BAR_X + wider, y, if row.mark == .Deleted { 6.0 } else { BAR_W }, h), fill: ink, radius }) }
+    let dot: Option<ui.Color> = match row.diagnostic { .Error => .Some(t.ed_deleted), .Warning => .Some(t.ed_modified), .Info => .Some(t.syn_property), .None => .None }
+    if dot is .Some(c) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(DIAGNOSTIC_X + wider, y + (row_h - DIAGNOSTIC_D) / 2.0, DIAGNOSTIC_D, DIAGNOSTIC_D), fill: c, radius: DIAGNOSTIC_D / 2.0 }) }
+}
+
+/// The rows of the window that are on screen, and nothing else.
+priv fn App.paint_editor(s: App, mut v: ui.View<Msg>, f: EdFrame) {
+    let t: view Theme = s.theme
+    let k = s.files.type_size
+    let wider = k.wider()
+    let size = s.ed_code_size()
+    let top = s.files.ed.top
+    let base = f.visual_base()
+    let first = (top / k.row_h).floor().to_u64()
+    let end = std.num.min(first + s.ed_rows_shown() + 1, f.content_rows())
+    let font = ui.Font.sized(k.pt, ui.FACE_MONO)
+    let numbers = ui.Font { align: .Right, ..font }
+    let buf = std.text.with_capacity(256)
+    let cells = s.ed_cells()
+    for visual in first..end {
+        if visual < base || visual >= base + f.rows.len() { continue }
+        let row = f.rows[visual - base]
+        let y = visual.to_f32() * k.row_h - top
+        let p = CodeStrip { x: CODE_X + wider, y, cw: k.cell_w, h: k.row_h, left: s.files.ed.left, right: s.files.ed.left + cells + 1 }
+        let here = row.line == f.caret.line
+        if here { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, size.w, k.row_h), fill: t.ed_line }) }
+        for r in f.selection { paint_ed_range(mut v, row, r, p, t.ed_selection) }
+        for d in f.decorations {
+            let fill = match d.kind { .ActiveMatch => t.ed_match_on, .Bracket => t.ed_bracket, .Match => t.ed_match }
+            paint_ed_range(mut v, row, d.range, p, fill)
+        }
+        if here { s.paint_ed_caret(mut v, row, f.caret, true, p) }
+        for c in f.extra_carets { if c.line == row.line { s.paint_ed_caret(mut v, row, c, false, p) } }
+        let _ = v.paint_text("${row.line + 1}", ui.PaintText {
+            at: ui.Rect.new(GUTTER_PAD_L, y + CODE_TEXT_DY, NUMBER_W + wider, k.row_h), color: if here { t.ed_gutter_on } else { t.ed_gutter }, font: numbers
+        })
+        paint_ed_gutter(mut v, row, y, k.row_h, wider, t)
+        let text = CodeStrip { y: y + CODE_TEXT_DY, ..p }
+        paint_ed_line(mut v, row, text, t, font, mut buf)
+        let cell = code_cells_before(row.text, row.text.len())
+        let tail = if row.truncated { " …" } else if row.fold is .Some(n) && n > 0 { "  … $n lines" } else { "" }
+        if !tail.is_empty() && cell >= p.left { let _ = v.paint_text(tail, ui.PaintText { at: text.at(cell, tail.len()), color: t.syn_meta, font }) }
+    }
+    paint_thumb(mut v, size, top, s.ed_most_top(), t)
+}
+
+/// The chevrons of the rows on screen that head a block: down when open, right when folded.
+priv fn App.draw_ed_chevrons(s: App, mut v: ui.View<Msg>, f: EdFrame) {
+    let k = s.files.type_size
+    let top = s.files.ed.top
+    let base = f.visual_base()
+    let first = (top / k.row_h).floor().to_u64()
+    let end = std.num.min(first + s.ed_rows_shown() + 1, f.content_rows())
+    let ink = s.theme.syn_meta
+    v.canvas_static("folds", ui.Size { w: GUTTER_W + k.wider(), h: s.ed_code_size().h }) { mut c =>
+        for visual in first..end {
+            if visual < base || visual >= base + f.rows.len() { continue }
+            let .Some(hidden) = f.rows[visual - base].fold else { continue }
+            let y = visual.to_f32() * k.row_h - top + (k.row_h - CHEVRON_PT) / 2.0
+            draw_thin(mut c, if hidden > 0 { .Right } else { .Down }, CHEVRON_X + k.wider(), y, CHEVRON_PT / ICON_BUTTON, ink)
+        }
+    }
+}
+
+/// What an input method is composing, over the text at the caret and underlined.
+priv fn App.draw_ed_preedit(s: App, mut v: ui.View<Msg>) {
+    let text: view str = s.files.ed.composing
+    if text.is_empty() { return }
+    let .Some(f) = s.files.ed.frame else { return }
+    let .Some(at) = s.ed_caret_box(f.caret) else { return }
+    let t: view Theme = s.theme
+    let k = s.files.type_size
+    let code = type_style(k.pt, ui.FACE_MONO, t.ed_text)
+    let wide = v.measure_text(text, code.font).ceil()
+    let x = std.f32.max(CODE_X + k.wider(), std.f32.min(at.x, s.ed_code_size().w - wide))
+    v.col("preedit", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: at.y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("t", ui.Box { w: .Fixed(wide), h: .Fixed(at.h), style: v.style(ui.Style { overlay: true, bg: .Some(t.ed_bg) }) }) { mut v =>
+            v.row("line", ui.Box { h: .Fixed(at.h - 2.0), align: .Center }) { mut v => v.text("w", text, v.style(code)) }
+            v.rect("under", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.ed_caret) }) })
+        }
+    }
+}
+
+/// The code area's input: the window's chords pass, everything else is the editor's.
+priv fn App.editor_input(s: App, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Key { key, .. } => {
+            let chord = Chord { key, mods: e.mods }
+            if s.prefs.keys.editor_action(chord) is .Some(_) || s.prefs.keys.window_action(chord) is .Some(_) { return .Pass }
+            if key == (ui.KeyIn.Char { ch: 'v' }) && e.mods == CMD { return .Send(.Files(.AskPaste)) }
+            match ed_key_input(key, e.mods) { .Some(x) => .Send(.Files(.Input(move x))), .None => .Pass }
+        }
+        .Text { text } => {
+            let option = e.mods.opt || s.files.ed.held.opt
+            if option && option_key(text) is .Some(ch) && s.prefs.keys.window_action(Chord { key: .Char { ch }, mods: ui.Mods { opt: true } }) is .Some(action) { return .Send(s.act_msg(action)) }
+            match ed_text_input(text, option) { .Some(x) => .Send(.Files(.Input(move x))), .None => .Take }
+        }
+        .Composing { text, .. } => if text == s.files.ed.composing { .Take } else { .Send(.Files(.Compose(text.clone()))) }
+        .Mods => if e.mods == s.files.ed.held { .Take } else { .Send(.Files(.Held(e.mods))) }
+        .Down { button, .. } => {
+            if button == .Right { return .Send(.Files(.EditorMenu(e.rect.x + e.x, e.rect.y + e.y))) }
+            if button != .Left { return .Take }
+            .Send(.Files(.Point { kind: .Down, x: e.x, y: e.y, mods: e.mods }))
+        }
+        .Move => if s.files.ed.dragging { .Send(.Files(.Point { kind: .Drag, x: e.x, y: e.y, mods: e.mods })) } else { .Pass }
+        .Up { .. } | .Cancel => if s.files.ed.dragging { .Send(.Files(.Point { kind: .Up, x: e.x, y: e.y, mods: e.mods })) } else { .Pass }
+        .Wheel { dx, dy, precise } => {
+            if s.centre_wheel(e) is .Some(msg) { return .Send(msg) }
+            let step: f32 = if precise { 1.0 } else { s.files.type_size.row_h * 3.0 }
+            .Send(.Files(.Wheel { dx: dx * step, dy: dy * step }))
+        }
+        .Focus => .Send(.Files(.Focused(true)))
+        .Blur => .Send(.Files(.Focused(false)))
+        _ => .Pass
+    }
+}
+
+/// The editor in the centre: its notes and find bar above the code area, its status below.
+pub fn App.draw_editor(s: App, mut v: ui.View<Msg>) {
+    let t: view Theme = s.theme
+    let st = s.editor_state()
+    let session = s.files.ed.session
+    if st is .Some(x) && x.conflict {
+        let held = s.files.ed.conflicts.get_view(session)
+        let comparing = if held is .Some(c) { c.comparing } else { false }
+        s.draw_disk_moved(mut v, comparing)
+        if comparing && held is .Some(c) { s.draw_compare(mut v, c) }
+    }
+    if st is .Some(x) && x.find is .Some(f) {
+        s.draw_find_bar(mut v, FindBar {
+            pattern: s.files.ed.find_text.clone(), case: f.case, word: f.word, regex: f.regex
+            counter: ed_find_counter(f, s.files.ed.find_text), bad: f.error is .Some(_) || s.files.ed.find_text.len() > FIND_PATTERN_MAX, steps: f.total > 0
+        })
+    }
+    v.stack("code", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(t.ed_bg), clip_children: true }) }) { mut v =>
+        match s.files.ed.frame {
+            .Some(f) => { s.paint_editor(mut v, f); s.draw_ed_chevrons(mut v, f); s.draw_ed_preedit(mut v) }
+            .None => file_note(mut v, if s.link == .Up { "Waiting for the editor…" } else { "The daemon is not connected" }, "", t)
+        }
+    }
+    v.on_input { move e => s.editor_input(move e) }
+    s.draw_editor_status(mut v, st)
+}
+
+/// `Ln 3, Col 9`, the carets, and what the editor said last: a find tally, a prompt or a refusal.
+priv fn App.draw_editor_status(s: App, mut v: ui.View<Msg>, st: Option<EdState>) {
+    let t: view Theme = s.theme
+    v.row("status", ui.Box { h: .Fixed(FILE_STATUS_H), align: .Center, gap: SPACE_6, pad: ui.Insets.xy(SPACE_5, 0.0), style: v.style(ui.Style { bg: .Some(t.ed_line) }) }) { mut v =>
+        let small = ui.Font.sized(TEXT_XSMALL, FACE)
+        let .Some(x) = st else { return }
+        // The frame's caret is newer than the state, which the daemon coalesces.
+        let at = match s.files.ed.frame { .Some(f) => "Ln ${f.caret.line + 1}, Col ${f.caret.column + 1}", .None => "Ln ${x.line}, Col ${x.column}" }
+        v.text("at", at, v.style(ui.Style { font: small, color: .Some(t.ed_gutter) }))
+        if x.carets > 1 { v.text("carets", "${x.carets} carets", v.style(ui.Style { font: small, color: .Some(t.ed_gutter) })) }
+        if x.read_only { v.text("ro", "read only", v.style(ui.Style { font: small, color: .Some(t.ed_gutter) })) }
+        if !x.status.is_empty() {
+            let room = std.f32.max(s.file_box().w - 300.0, 80.0)
+            v.text("says", elide(mut v, x.status, small, room), v.style(ui.Style { font: small, color: .Some(if x.conflict { t.ed_deleted } else { t.ed_gutter }) }))
+        }
+    }
+}
+
+/// `120 lines · 5 selected · RS`.
+pub fn ed_about(st: EdState) -> str {
+    let n = st.total_lines
+    let out = if n == 1 { "1 line" } else { "$n lines" }
+    if st.selected > 0 { out.push(" · ${st.selected} selected") }
+    let ext = file_extension(base_name(st.path))
+    if ext.len() > 0 { out.push(" · "); out.push(std.text.ascii_upper_str(ext)) }
+    out
+}

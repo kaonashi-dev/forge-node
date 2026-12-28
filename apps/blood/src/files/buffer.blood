@@ -3,143 +3,35 @@ namespace forge
 @derive(Copy, Eq, Show)
 pub enum FileLoad { Loading, Ready, Picture, Binary, TooLarge, Failed }
 
-pub struct FileOnDisk { pub text: str, pub revision: str }
-
-/// One opened file. Its text outlives being shown, so moving to another file loses nothing.
+/// A file shown rendered, as it is on disk. Its text is edited in an editor session.
 pub struct FileBuffer {
     pub workspace: Id
     pub path: str
     pub load: FileLoad = .Loading
-    pub text: TextBuf
-    /// What the daemon checks a write against: the disk as this buffer last knew it.
+    pub text: str = ""
+    /// Names the text on disk: a preview is made again only when it moves.
     pub revision: str = ""
-    /// The text on its way to disk, kept until a read shows what became of it.
-    pub sent: Option<str> = .None
-    sent_id: u64 = 0
-    /// The next read decides `sent`: the write was acknowledged, or its answer was lost.
-    settle: bool = false
-    save_again: bool = false
-    /// The disk moved under unsaved text; a person picks one.
-    pub theirs: Option<FileOnDisk> = .None
-    /// Why the last read failed, and why the last save was refused.
+    /// Why the last read failed.
     pub error: str = ""
-    pub refused: str = ""
     reading: bool = false
     reread: bool = false
-    /// Points scrolled off the top, and whole cells off the left.
-    pub top: f32 = 0.0
-    pub left: u64 = 0
-    /// Shows the text of a file that has a preview.
-    pub source: bool = false
     /// Points the preview is scrolled.
     pub page_top: f32 = 0.0
     pub page_left: f32 = 0.0
-    pub folds: Folds
-    /// The brackets the caret is beside.
-    pub pair: Option<(CodePos, CodePos)> = .None
-    /// The text the marks were read for, and the shape of it the folds were.
-    seen: Option<u64> = .None
-    folded_as: u64 = 0
-    disk_marks: Vec<(u64, LineMark)> = []
-    /// Characters selected, for the header.
-    pub selected: u64 = 0
-    pub compare: Option<Vec<CompareRow>> = .None
-    pub compare_top: f32 = 0.0
-}
-
-pub fn FileBuffer.unsaved(b: FileBuffer) -> bool { b.load == .Ready && b.text.dirty() }
-
-/// The text a buffer holds, or none before it was read.
-pub fn FileBuffer.held(b: FileBuffer) -> Option<u64> { if b.load == .Ready { .Some(b.text.id()) } else { .None } }
-
-/// Whether the read that settled a save found neither its text nor another's.
-pub fn FileBuffer.save_was_lost(b: FileBuffer) -> bool { b.sent is .None && b.theirs is .None && b.unsaved() && b.text.saved_id != b.sent_id }
-
-/// What a read of the disk means for the buffer. `sent` is ours when it is what the disk holds.
-pub fn FileBuffer.disk_read(mut b: FileBuffer, move now: FileOnDisk) {
-    b.error = ""
-    let ours = if b.sent is .Some(text) { text == now.text } else { false }
-    if ours {
-        b.text.saved_id = b.sent_id
-        b.revision = now.revision.clone()
-        b.theirs = .None
-        b.refused = ""
-    }
-    if ours || b.settle {
-        b.sent = .None
-        b.settle = false
-    }
-    if ours { b.compare = .None; return }
-    if now.revision == b.revision { b.theirs = .None; b.compare = .None; return }
-    b.refused = ""
-    if b.unsaved() {
-        if b.compare is .Some(_) { b.compare = .Some(compare_texts(now.text, b.text.to_str())) }
-        b.theirs = .Some(move now)
-        return
-    }
-    b.text.adopt(now.text)
-    b.revision = now.revision.clone()
-    b.theirs = .None
 }
 
 pub fn FileBuffer.take_contents(mut b: FileBuffer, d: msgpack.Doc, body: msgpack.Node) {
-    let odd: FileLoad = if get_bool(d, body, "too_large") { .TooLarge } else if get_bool(d, body, "binary") { .Binary } else { .Ready }
-    if odd != .Ready {
-        // Unsaved text stays on screen even when the disk now holds something that is not text.
-        if b.unsaved() { b.error = "The file on disk is no longer text" } else { b.load = odd }
-        b.sent = .None
-        b.settle = false
-        return
-    }
-    let now = FileOnDisk { text: get_str(d, body, "text"), revision: get_str(d, body, "revision") }
-    if b.load == .Ready { b.disk_read(move now); return }
-    b.text = TextBuf.new(now.text, CodeLex.for_file(b.path, get_str(d, body, "language")))
-    b.text.words = CodeWords.for_file(b.path)
-    b.folds = Folds {}
-    b.seen = .None
-    b.revision = now.revision.clone()
-    b.load = .Ready
     b.error = ""
+    if get_bool(d, body, "too_large") { b.load = .TooLarge; return }
+    if get_bool(d, body, "binary") { b.load = .Binary; return }
+    b.text = get_str(d, body, "text")
+    b.revision = get_str(d, body, "revision")
+    b.load = .Ready
 }
 
 pub fn FileBuffer.read_failed(mut b: FileBuffer, message: str) {
     b.reading = false
     b.reread = false
     b.error = message.clone()
-    if b.settle { b.settle = false; b.sent = .None }
-    if b.load != .Ready { b.load = .Failed; return }
-    // Only an empty revision lets the daemon create the file again; its message is all that names the cause.
-    if message.starts_with("not found") { b.revision = "" }
-}
-
-// ---- What hangs off the text
-
-/// Brings the folds, and the git marks of unedited text, up to date with the text.
-pub fn FileBuffer.refresh(mut b: FileBuffer) {
-    if b.seen == .Some(b.text.id()) { return }
-    b.seen = .Some(b.text.id())
-    if b.folded_as != b.text.shape && !b.folds.is_empty() { b.folds = b.text.fold_again() }
-    b.folded_as = b.text.shape
-    b.show_marks()
-}
-
-/// Git was asked about the text on disk, so only that text takes its marks.
-pub fn FileBuffer.show_marks(mut b: FileBuffer) { if !b.unsaved() { b.text.set_marks(b.disk_marks) } }
-
-/// Reads the brackets and the selection the carets are on.
-pub fn FileBuffer.look_again(mut b: FileBuffer) {
-    b.pair = b.text.bracket_pair()
-    b.selected = b.text.selected_count()
-}
-
-/// Opens any fold a caret is in.
-pub fn FileBuffer.show_caret(mut b: FileBuffer) {
-    b.refresh()
-    while b.text.unfold_carets(b.folds) { b.folds = b.text.fold_again() }
-}
-
-/// Moves the carets over the lines on screen, stepping over folded ones.
-pub fn FileBuffer.move_rows(mut b: FileBuffer, rows: i64, extend: bool) {
-    b.refresh()
-    b.text.move_rows(rows, extend, b.folds)
+    if b.load != .Ready { b.load = .Failed }
 }

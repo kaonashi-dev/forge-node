@@ -11,7 +11,8 @@ pub enum Action {
     PickTab(u64)
     ReopenFile, PreviousFile, NextFile, CloseOtherFiles, CloseFilesToRight, MoveTabUp, MoveTabDown
     SplitPane, ZoomIn, ZoomOut, ZoomActual
-    FindNext, FindPrevious
+    GoToDefinition, GoBack, FindNext, FindPrevious, AddNextOccurrence, SelectAllOccurrences, ToggleComment
+    EditorZoomIn, EditorZoomOut, EditorZoomReset
 }
 
 /// Where a chord answers: `Editor` ones only while a file has the centre, and there they come first.
@@ -35,7 +36,7 @@ pub struct ActionRow {
 const TAB_ID: str = "focus_session"
 
 /// In the order the Keyboard page lists them.
-pub const ACTIONS: [ActionRow; 44] = [
+pub const ACTIONS: [ActionRow; 52] = [
     ActionRow { action: .Palette, place: .Global, id: "open_command_palette", label: "Command palette", chords: "mod+k" }
     ActionRow { action: .GoTo, place: .Global, id: "go_to", label: "Go to…", chords: "mod+shift+o" }
     ActionRow { action: .FindCommand, place: .Global, id: "find_command", label: "Find command…", chords: "mod+shift+p" }
@@ -79,8 +80,16 @@ pub const ACTIONS: [ActionRow; 44] = [
     ActionRow { action: .ZoomIn, place: .Terminal, id: "terminal_zoom_in", label: "Zoom in", chords: "mod+= mod+shift+= mod+plus" }
     ActionRow { action: .ZoomOut, place: .Terminal, id: "terminal_zoom_out", label: "Zoom out", chords: "mod+-" }
     ActionRow { action: .ZoomActual, place: .Terminal, id: "terminal_zoom_reset", label: "Actual size", chords: "mod+0" }
+    ActionRow { action: .GoToDefinition, place: .Editor, id: "go_to_definition", label: "Go to definition", chords: "mod+b" }
+    ActionRow { action: .GoBack, place: .Editor, id: "go_back", label: "Go back", chords: "ctrl+-" }
     ActionRow { action: .FindNext, place: .Editor, id: "editor_find_next", label: "Find next", chords: "mod+g" }
     ActionRow { action: .FindPrevious, place: .Editor, id: "editor_find_previous", label: "Find previous", chords: "mod+shift+g" }
+    ActionRow { action: .AddNextOccurrence, place: .Editor, id: "editor_add_next_occurrence", label: "Add next occurrence", chords: "mod+d" }
+    ActionRow { action: .SelectAllOccurrences, place: .Editor, id: "editor_select_all_occurrences", label: "Select all occurrences", chords: "mod+shift+l" }
+    ActionRow { action: .ToggleComment, place: .Editor, id: "editor_toggle_comment", label: "Toggle comment", chords: "mod+/" }
+    ActionRow { action: .EditorZoomIn, place: .Editor, id: "editor_zoom_in", label: "Editor: bigger text", chords: "mod+= mod+shift+= mod+plus" }
+    ActionRow { action: .EditorZoomOut, place: .Editor, id: "editor_zoom_out", label: "Editor: smaller text", chords: "mod+-" }
+    ActionRow { action: .EditorZoomReset, place: .Editor, id: "editor_zoom_reset", label: "Editor: default text size", chords: "mod+0" }
 ]
 
 /// One row of `ui.keymap`. No chord means the action answers to nothing.
@@ -201,6 +210,12 @@ pub fn Keymap.window_action(k: Keymap, chord: Chord) -> Option<Action> {
     .None
 }
 
+/// The action an editor does for a chord while it has the keyboard.
+pub fn Keymap.editor_action(k: Keymap, chord: Chord) -> Option<Action> {
+    for b in k.binds { if b.chord == chord && ACTIONS[b.ix].place == .Editor { return .Some(ACTIONS[b.ix].action) } }
+    .None
+}
+
 /// Gives the action a chord, or none at all.
 pub fn Keymap.set(mut k: Keymap, ix: u64, chord: Option<Chord>) {
     k.stored.retain { x => x.row() != .Some(ix) }
@@ -225,17 +240,18 @@ pub fn shipped_label(ix: u64) -> str {
 
 // ---- What an action does
 
-/// Whether the centre shows a file, whose type the zoom chords then change.
-priv fn App.shows_code(s: App) -> bool { s.center == .File && s.files.shown_ix() is .Some(_) }
-
 /// Whether the action has something to act on now.
 pub fn App.can(s: App, action: Action) -> bool {
     match action {
         .NewTerminal => !s.workspace.is_none()
-        .CloseOtherFiles | .CloseFilesToRight => s.center == .File
-        .ZoomIn => if s.shows_code() { s.can_zoom_editor(.Some(true)) } else { s.shows_terminal() && s.term.zoom < ZOOM_MAX }
-        .ZoomOut => if s.shows_code() { s.can_zoom_editor(.Some(false)) } else { s.shows_terminal() && s.term.zoom > ZOOM_MIN }
-        .ZoomActual => if s.shows_code() { s.can_zoom_editor(.None) } else { s.shows_terminal() && s.term.zoom != ZOOM_ONE }
+        .CloseOtherFiles | .CloseFilesToRight => s.shown_editor() is .Some(_)
+        .ZoomIn => s.shows_terminal() && s.term.zoom < ZOOM_MAX
+        .ZoomOut => s.shows_terminal() && s.term.zoom > ZOOM_MIN
+        .ZoomActual => s.shows_terminal() && s.term.zoom != ZOOM_ONE
+        .EditorZoomIn => s.center == .File && s.can_zoom_editor(.Some(true))
+        .EditorZoomOut => s.center == .File && s.can_zoom_editor(.Some(false))
+        .EditorZoomReset => s.center == .File && s.can_zoom_editor(.None)
+        .GoToDefinition | .GoBack | .AddNextOccurrence | .SelectAllOccurrences | .ToggleComment => s.shown_editor() is .Some(_)
         _ => true
     }
 }
@@ -273,11 +289,19 @@ pub fn App.act_msg(s: App, action: Action) -> Msg {
         .MoveTabUp => .Sessions(.Move(s.session, false))
         .MoveTabDown => .Sessions(.Move(s.session, true))
         .SplitPane => .SplitPane
-        .ZoomIn => if s.center == .File { .Files(.Do(.Bigger)) } else { .Term(.Zoom(.In)) }
-        .ZoomOut => if s.center == .File { .Files(.Do(.Smaller)) } else { .Term(.Zoom(.Out)) }
-        .ZoomActual => if s.center == .File { .Files(.Do(.ActualSize)) } else { .Term(.Zoom(.Actual)) }
+        .ZoomIn => .Term(.Zoom(.In))
+        .ZoomOut => .Term(.Zoom(.Out))
+        .ZoomActual => .Term(.Zoom(.Actual))
+        .GoToDefinition => .Files(.Chord(.Definition))
+        .GoBack => .Files(.Chord(.Back))
         .FindNext => .Files(.FindStep(true))
         .FindPrevious => .Files(.FindStep(false))
+        .AddNextOccurrence => .Files(.Chord(.NextOccurrence))
+        .SelectAllOccurrences => .Files(.Chord(.AllOccurrences))
+        .ToggleComment => .Files(.Chord(.Comment))
+        .EditorZoomIn => .Files(.Zoom(.Some(true)))
+        .EditorZoomOut => .Files(.Zoom(.Some(false)))
+        .EditorZoomReset => .Files(.Zoom(.None))
     }
 }
 

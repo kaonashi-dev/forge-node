@@ -84,26 +84,12 @@ test "holding ⌘ marks the link under the pointer until ⌘ or the pointer goes
     assert x.app.term.link is .None
 }
 
-test "a path opens its file at its line once the text is here" {
+test "a path opens its file in an editor at its line" {
     let x = focused_screen()
     x.print(0, "at src/main.rs:3")
     x.tell(.Term(.Press { x: TERM_PAD + 44.0, y: 4.0, clicks: 1, mods: CMD }))
     x.tell(.Term(.Release { x: TERM_PAD + 44.0, y: 4.0 }))
-    assert x.app.center == .File && x.app.files.path == "src/main.rs"
-    let read = try {
-        let w = msgpack.Writer.with_capacity(64)
-        w.write_map_len(2)
-        w.write_str("text")?
-        w.write_str("a\nb\nc\nd\n")?
-        w.write_str("revision")?
-        w.write_str("r1")?
-        let d = msgpack.Doc.decode(w.finish())?
-        x.app.on_reply(.ReadFile { workspace: x.app.workspace, path: "src/main.rs" }, d, "FileContents", d.root())
-        true
-    } catch { msgpack.Error { .. } => false }
-    assert read
-    let .Some(ix) = x.app.files.shown_ix() else { assert false; return }
-    assert x.app.files.buffers[ix].text.caret == CodePos { line: 2, col: 0 }
+    assert x.app.outbox.contains(.OpenEditor { workspace: x.app.workspace, path: "src/main.rs", line: .Some(3), autosave: false })
 }
 
 test "a plain click on the prompt walks the cursor there" {

@@ -8,7 +8,7 @@ priv fn previewed(path: str, text: str) -> App fails { msgpack.Error } {
     s.workspace = SEEN_IN
     s.win_w = 900.0
     s.win_h = 400.0
-    s.files_open(path)
+    s.open_preview(path)
     file_reply(mut s, SEEN_IN, path, text)?
     s
 }
@@ -120,29 +120,32 @@ test "a table reads quotes, a mark, tabs, and says what it leaves out" {
     assert broken.lines.len() == 1 && broken.says().contains("Line 2")
 }
 
-test "a file with a preview opens rendered, flips to its text, and shows unsaved text rendered" {
+test "a file with a preview opens rendered, is edited in an editor session, and renders what is on disk" {
     let s = previewed("a.md", "# One\n")?
     assert s.previewing(0) == .Some(.Markdown) && texts(s.files.preview.doc) == ["One"]
-    preview_does(mut s, .Preview(.Flip))
-    assert s.previewing(0) is .None
-    preview_does(mut s, .Edge { end: true, extend: false })
-    preview_does(mut s, .Type("two"))
-    assert texts(s.files.preview.doc) == ["One"]
-    preview_does(mut s, .Preview(.Flip))
-    assert texts(s.files.preview.doc) == ["One", "two"] && s.files.buffers[0].unsaved()
+    s.outbox.clear()
+    preview_does(mut s, .Preview(.Edit))
+    assert s.outbox.contains(.OpenEditor { workspace: SEEN_IN, path: "a.md", line: .None, autosave: false })
+    let w = msgpack.Writer.with_capacity(64)
+    w.write_map_len(2)
+    w.write_str("text")?
+    w.write_str("# One\n\ntwo\n")?
+    w.write_str("revision")?
+    w.write_str("r2")?
+    let d = msgpack.Doc.decode(w.finish())?
+    s.on_reply(.ReadFile { workspace: SEEN_IN, path: "a.md" }, d, "FileContents", d.root())
+    assert texts(s.files.preview.doc) == ["One", "two"]
 }
 
 test "find looks through the rendered words, steps, wraps, and scrolls to each" {
     let s = previewed("a.md", "**fi**nd me\n\n${"para\n\n".repeat(60)}find\n")?
     preview_does(mut s, .Find)
     preview_does(mut s, .FindFor("find"))
-    assert s.files.find.counter(s.find_index(0)) == "1 of 2" && s.files.buffers[0].page_top == 0.0
+    assert s.files.find.counter(s.find_index()) == "1 of 2" && s.files.buffers[0].page_top == 0.0
     preview_does(mut s, .FindStep(true))
-    assert s.files.find.counter(s.find_index(0)) == "2 of 2" && s.files.buffers[0].page_top > 0.0
+    assert s.files.find.counter(s.find_index()) == "2 of 2" && s.files.buffers[0].page_top > 0.0
     preview_does(mut s, .FindStep(true))
-    assert s.files.find.counter(s.find_index(0)) == "1 of 2" && s.files.buffers[0].page_top == 0.0
-    preview_does(mut s, .Preview(.Flip))
-    assert s.files.find.counter(s.find_index(0)) == "1 result"
+    assert s.files.find.counter(s.find_index()) == "1 of 2" && s.files.buffers[0].page_top == 0.0
 }
 
 test "find in a table brings a far column into view" {
@@ -152,24 +155,25 @@ test "find in a table brings a far column into view" {
     assert s.files.preview.hit is .Some(_) && s.files.buffers[0].page_left > 0.0
 }
 
-test "find in a drawing shows its source" {
+test "a drawing has no words to find" {
     let s = previewed("a.svg", "<svg viewBox=\"0 0 4 2\"/>")?
     assert s.previewing(0) == .Some(.Svg) && s.files.preview.picture.waiting is .Some(_)
     preview_does(mut s, .Find)
-    assert s.previewing(0) is .None && s.files.find.open
+    assert !s.files.find.open
 }
 
-test "a match of a search opens the text of a file that has a preview" {
+test "a match of a search opens the text of a file that has a preview at its line" {
     let s = previewed("a.md", "# One\n\ntwo\n")?
+    s.outbox.clear()
     preview_does(mut s, .OpenHit("a.md", FindHit { line: 2, from: 0, to: 3 }))
-    assert s.previewing(0) is .None && s.files.buffers[0].text.selected() == "two"
+    assert s.outbox.contains(.OpenEditor { workspace: SEEN_IN, path: "a.md", line: .Some(3), autosave: false })
 }
 
 test "a picture is read as one, decoded within its limits, and says why when it cannot be" {
     let s = App.new()
     s.link = .Up
     s.workspace = SEEN_IN
-    s.files_open("a.png")
+    s.open_preview("a.png")
     let asked: u64 = 0
     for r in s.outbox { if r is .ReadImage { path, .. } { if path == "a.png" { asked += 1 } } }
     assert asked == 1
@@ -186,8 +190,8 @@ test "a picture's answer for a file no longer shown is not put in its place" {
     let s = App.new()
     s.link = .Up
     s.workspace = SEEN_IN
-    s.files_open("a.png")
-    s.files_open("b.png")
+    s.open_preview("a.png")
+    s.open_preview("b.png")
     picture_reply(mut s, "a.png", [1])?
     assert s.files.preview.picture.waiting is .None && s.files.buffers[0].load == .Loading
 }
@@ -203,7 +207,7 @@ test "a picture lost with the connection is read again, and a refused one says w
     let s = App.new()
     s.link = .Up
     s.workspace = SEEN_IN
-    s.files_open("a.png")
+    s.open_preview("a.png")
     s.outbox.clear()
     s.files_connected()
     let again: Req = .ReadImage { workspace: SEEN_IN, path: "a.png" }

@@ -203,7 +203,7 @@ test "a link to a line or a heading of a file opens the file" {
     x.app.follow_doc_link(S_HERE, "docs/a%20b.md#why", mut c)
     x.app.follow_doc_link(S_HERE, "src/lib.rs?plain=1", mut c)
     let paths: Vec<str> = []
-    for r in x.app.outbox { if r is .ReadFile { path, .. } { paths.push(path.clone()) } }
+    for r in x.app.outbox { if r is .ReadFile { path, .. } | .OpenEditor { path, .. } { paths.push(path.clone()) } }
     assert paths == ["docs/a b.md", "src/lib.rs"]
 }
 

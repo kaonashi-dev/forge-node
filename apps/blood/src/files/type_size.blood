@@ -31,7 +31,9 @@ pub fn App.read_editor_type(mut s: App) {
     if next == s.files.type_size { return }
     s.files.type_size = next
     // The same line stays at the top.
-    for b in mut s.files.buffers { b.top = b.top / was * next.row_h }
+    s.files.ed.top = s.files.ed.top / was * next.row_h
+    s.files.ed.ask_again()
+    s.editor_sync()
 }
 
 priv fn CodeType.stepped(k: CodeType, up: Option<bool>) -> i64 { match up { .Some(bigger) => EDITOR_SIZE.stepped(k.size, bigger), .None => EDITOR_SIZE.plain } }

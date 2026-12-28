@@ -1,6 +1,6 @@
 namespace forge
 
-const COMPARE_H: f32 = 260.0
+pub const COMPARE_H: f32 = 260.0
 const COMPARE_ROWS_MAX: u64 = 2000
 const COMPARE_CELLS_MAX: u64 = 4_000_000
 const COMPARE_NUMBER_W: f32 = 44.0
@@ -59,46 +59,48 @@ priv fn compare_middle(a: Vec<str>, b: Vec<str>, from: u64, a_end: u64, b_end: u
 
 priv fn compare_shown(rows: Vec<CompareRow>) -> u64 { std.num.min(rows.len(), COMPARE_ROWS_MAX) }
 
-pub fn App.scroll_compare(mut s: App, ix: u64, dy: f32) {
-    let .Some(rows) = s.files.buffers[ix].compare else { return }
-    let lines = compare_shown(rows) + (if rows.len() > COMPARE_ROWS_MAX { 1u64 } else { 0u64 })
-    let most = std.f32.max(lines.to_f32() * s.files.type_size.row_h - COMPARE_H, 0.0)
-    s.files.buffers[ix].compare_top = std.f32.min(std.f32.max(s.files.buffers[ix].compare_top + dy, 0.0), most)
-}
+/// The rows a comparison takes: those drawn, and the line saying how many are not.
+pub fn compare_lines(rows: Vec<CompareRow>) -> u64 { compare_shown(rows) + (if rows.len() > COMPARE_ROWS_MAX { 1u64 } else { 0u64 }) }
 
 /// The disk against mine as one list to read; a side is kept with the bar's buttons.
-pub fn App.draw_compare(s: App, mut v: ui.View<Msg>, ix: u64) {
-    let .Some(rows) = s.files.buffers[ix].compare else { return }
+pub fn App.draw_compare(s: App, mut v: ui.View<Msg>, held: EdConflict) {
     let t: view Theme = s.theme
-    let top = s.files.buffers[ix].compare_top
+    let top = held.top
     let width = s.file_box().w
+    let k = s.files.type_size
     v.stack("compare", ui.Box { w: .Fill, h: .Fixed(COMPARE_H), style: v.style(ui.Style { bg: .Some(t.ed_line), clip_children: true }) }) { mut v =>
-        let font = ui.Font.sized(s.files.type_size.pt, ui.FACE_MONO)
+        let note = if !held.error.is_empty() { "Could not read the conflict: ${held.error}" } else if held.loading { "Reading both sides…" } else { "" }
+        if !note.is_empty() {
+            let _ = v.paint_text(note, ui.PaintText { at: ui.Rect.new(SPACE_4, SPACE_3, width, k.row_h), color: if held.error.is_empty() { t.ed_gutter } else { t.ed_deleted }, font: ui.Font.sized(TEXT_XSMALL, FACE) })
+            return
+        }
+        let .Some(rows) = held.rows else { return }
+        let font = ui.Font.sized(k.pt, ui.FACE_MONO)
         let number = ui.Font { align: .Right, ..font }
         let count = compare_shown(rows)
-        let first = (top / s.files.type_size.row_h).to_u64()
-        for i in first..std.num.min(first + (COMPARE_H / s.files.type_size.row_h).to_u64() + 2, count) {
+        let first = (top / k.row_h).to_u64()
+        for i in first..std.num.min(first + (COMPARE_H / k.row_h).to_u64() + 2, count) {
             let r = rows[i]
-            let y = i.to_f32() * s.files.type_size.row_h - top
+            let y = i.to_f32() * k.row_h - top
             let (fill, sign) = if r.mine == 0 { (t.ed_line.over_srgb(t.git_deleted, 0.14), "−") } else if r.disk == 0 { (t.ed_line.over_srgb(t.git_added, 0.14), "+") } else { (ui.Color.clear(), "") }
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, width, s.files.type_size.row_h), fill })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, width, k.row_h), fill })
             let x = SPACE_3
             for n in [r.disk, r.mine] {
-                if n > 0 { let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, COMPARE_NUMBER_W, s.files.type_size.row_h), color: t.ed_gutter, font: number }) }
+                if n > 0 { let _ = v.paint_text("$n", ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, COMPARE_NUMBER_W, k.row_h), color: t.ed_gutter, font: number }) }
                 x += COMPARE_NUMBER_W + SPACE_4
             }
-            if sign.len() > 0 { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, 10.0, s.files.type_size.row_h), color: t.ed_gutter, font }) }
+            if sign.len() > 0 { let _ = v.paint_text(sign, ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, 10.0, k.row_h), color: t.ed_gutter, font }) }
             x += 10.0 + SPACE_4
-            let _ = v.paint_text(compare_cut(r.text), ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, std.f32.max(width - x, 0.0), s.files.type_size.row_h), color: t.ed_text, font })
+            let _ = v.paint_text(compare_cut(r.text), ui.PaintText { at: ui.Rect.new(x, y + CODE_TEXT_DY, std.f32.max(width - x, 0.0), k.row_h), color: t.ed_text, font })
         }
         if rows.len() > count {
-            let y = count.to_f32() * s.files.type_size.row_h - top
-            let _ = v.paint_text("${rows.len() - count} more lines are not drawn here.", ui.PaintText { at: ui.Rect.new(SPACE_4, y + CODE_TEXT_DY, width, s.files.type_size.row_h), color: t.ed_gutter, font: ui.Font.sized(TEXT_XSMALL, FACE) })
+            let y = count.to_f32() * k.row_h - top
+            let _ = v.paint_text("${rows.len() - count} more lines are not drawn here.", ui.PaintText { at: ui.Rect.new(SPACE_4, y + CODE_TEXT_DY, width, k.row_h), color: t.ed_gutter, font: ui.Font.sized(TEXT_XSMALL, FACE) })
         }
     }
     v.on_input { move e =>
         match e.kind {
-            .Wheel { dy, precise, .. } => .Send(.Files(.CompareWheel(if precise { dy } else { dy * s.files.type_size.row_h * 3.0 })))
+            .Wheel { dy, precise, .. } => .Send(.Files(.CompareWheel(if precise { dy } else { dy * k.row_h * 3.0 })))
             _ => .Pass
         }
     }

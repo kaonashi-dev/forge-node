@@ -63,6 +63,8 @@ pub struct Git {
     /// Why `stopped` could not be read.
     pub stopped_unread: str = ""
     pub conflict: ConflictView
+    /// A changed file to show at a line of its new side, from 1, once the changes are read.
+    pub reveal: Option<(str, u64)> = .None
     /// Projects with a fetch under way, and what the last one said.
     pub fetching: Vec<Id> = []
     pub fetched: Vec<Fetched> = []
@@ -251,6 +253,33 @@ pub fn App.show_changes(mut s: App, move files: Vec<DiffFile>) {
     s.git.current = ix
     s.show_current()
     s.scroll_list_to(s.git.list_scroll)
+    s.git_reveal()
+}
+
+/// A changed file's diff in Changes, at a line of its new side counted from 1.
+pub fn App.show_change_at(mut s: App, path: str, line: u64) {
+    if s.rail != .Git { s.turned_from = s.rail; s.turns += 1 }
+    s.rail = .Git
+    s.sidebar = true
+    s.git.reveal = .Some((path.clone(), line))
+    s.git_shown()
+    s.git_reveal()
+}
+
+priv fn App.git_reveal(mut s: App) {
+    if !s.git.loaded { return }
+    let .Some((path, line)) = std.mem.replace(mut s.git.reveal, .None) else { return }
+    let .Some(ix) = s.git.files.find_index({ f => f.path == path }) else { s.notify("$path has no changes against HEAD", false); return }
+    s.open_change(ix)
+    let room = s.size_of(.Changes).h
+    let .Some(part) = s.git.pane.doc.part_ix(path) else { return }
+    let y = s.git.pane.plan.head_y(part)
+    for row in s.git.pane.plan.rows {
+        if row.part.to_u64() != part || (row.kind != .One && row.kind != .Pair) { continue }
+        let at = if row.kind == .One { row.left } else { row.right }
+        if at != NO_LINE && s.git.pane.doc.lines[at.to_u64()].new.to_u64() >= line { y = row.y - room / 3.0; break }
+    }
+    s.git.pane.scroll_to(y, 0.0, room)
 }
 
 priv fn App.show_current(mut s: App) {

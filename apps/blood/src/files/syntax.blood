@@ -34,32 +34,6 @@ pub fn CodeLex.for_file(path: str, hint: str) -> CodeLex {
     }
 }
 
-/// What the editing commands know about a language.
-@derive(Eq, Show)
-pub struct CodeWords {
-    /// What starts a line comment, or "" where the language has none.
-    pub comment: str = ""
-    /// A line that ends in ':' opens a block.
-    pub colon: bool = false
-}
-
-pub fn CodeWords.for_file(path: str) -> CodeWords {
-    let name = std.text.ascii_lower_str(base_name(path))
-    let comment = match file_extension(name) {
-        "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "cs" | "java" | "kt" | "kts" | "swift" | "go" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
-            | "php" | "scala" | "dart" | "zig" | "blood" | "proto" | "prisma" | "jsonc" | "scss" | "less" | "groovy" | "gradle" => "//"
-        "sql" | "lua" | "hs" => "--"
-        "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "fish" | "toml" | "lock" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "env" | "properties" | "tf" | "hcl" | "nix" | "http" | "r"
-            | "pl" | "ex" | "exs" | "jl" | "cmake" => "#"
-        "" => match name {
-            "makefile" | "dockerfile" | "justfile" | "gemfile" | ".gitignore" | ".dockerignore" | ".gitattributes" | ".editorconfig" | ".env" | ".zshrc" | ".bashrc" | ".profile" => "#"
-            _ => if name.starts_with(".env") { "#" } else { "" }
-        }
-        _ => if name.starts_with("dockerfile") || name.starts_with(".env") { "#" } else { "" }
-    }
-    CodeWords { comment: comment.clone(), colon: name.ends_with(".py") || name.ends_with(".pyi") }
-}
-
 /// The part of `name` after its last dot, or "" for none and for a dotfile.
 pub fn file_extension(name: str) -> str {
     let at = name.len()

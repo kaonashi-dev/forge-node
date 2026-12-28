@@ -203,10 +203,10 @@ pub fn Doc.parse(source: str) -> Doc {
 
 priv fn Doc.push_fence(mut d: Doc, mut at: DocPlace, info: str, text: str) {
     let word = match (try info.find(" ")).ok() { .Some(cut) => info[0..cut].clone(), .None => info.clone() }
-    let code = TextBuf.new(if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }, CodeLex.for_file("x.$word", word))
-    let n = code.rows.len()
+    let rows = lex_lines(if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }, CodeLex.for_file("x.$word", word))
+    let n = rows.len()
     let i: u64 = 0
-    for line in move std.mem.replace(mut code.rows, []) {
+    for line in move rows {
         d.push(mut at, .Code { first: i == 0, last: i + 1 == n }, move line, [])
         i += 1
     }
