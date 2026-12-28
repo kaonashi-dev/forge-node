@@ -1,0 +1,10 @@
+namespace proto
+
+const IGNORE_EXACT: str = "84aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba470617468a52f77742f61a573636f7065a56578616374aa637265617465645f6174b4323032362d31322d32385431303a30303a30305a"
+const IGNORE_SUBTREE: str = "84aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca470617468a32f7774a573636f7065a773756274726565aa637265617465645f6174b6323032362d31322d32385431303a30303a30302e355a"
+
+test "worktree ignore rules match the daemon's bytes" {
+    check_wire(WorktreeIgnore { project_id: fx_a(), path: "/wt/a", scope: .Exact, created_at: fx_t0() }, IGNORE_EXACT)?
+    check_wire(WorktreeIgnore { project_id: fx_b(), path: "/wt", scope: .Subtree, created_at: fx_t1() }, IGNORE_SUBTREE)?
+    assert wire_reason<IgnoreScope>("a6676c6f62616c") != ""
+}

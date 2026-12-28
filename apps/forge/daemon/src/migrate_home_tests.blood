@@ -1,0 +1,78 @@
+namespace daemon
+
+test "a worktree stays unless moving was asked for, and moves only when nothing stands in the way" {
+    let clear = MigrateFacts { old_exists: true }
+    assert decide(clear, false) == (.Stay, .None)
+    assert decide(clear, true) == (.Move, .None)
+    assert decide(MigrateFacts { new_exists: true }, true) == (.AlreadyMoved, .None)
+    assert decide(MigrateFacts {}, true) == (.Skip, .Some("directory missing"))
+    assert decide(MigrateFacts { old_exists: true, new_exists: true }, true) == (.Skip, .Some("destination exists"))
+    assert decide(MigrateFacts { old_exists: true, locked: true, submodules: true }, true) == (.Skip, .Some("locked"))
+    assert decide(MigrateFacts { old_exists: true, submodules: true, sequencer: true }, true) == (.Skip, .Some("submodules"))
+    assert decide(MigrateFacts { old_exists: true, sequencer: true }, true) == (.Skip, .Some("merge or rebase in progress"))
+}
+
+test "a project's worktree directory is its slug and the end of its id" {
+    let id = proto.Id.parse_strict("01990aab-1234-7000-8000-00000000abcd") ?? proto.Id { hi: 0, lo: 0 }
+    assert project_dir_name("/code/Forge Node", id) == "Forge-Node-00abcd"
+    assert project_dir_name("/code/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", id) == "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-00abcd"
+    assert project_dir_name("/code/trailing!", id) == "trailing-00abcd"
+    assert project_dir_name("/", id) == "worktree-00abcd"
+}
+
+test "a path is under a root component by component" {
+    assert path_under("/a/b/c", "/a/b")
+    assert path_under("/a/b", "/a/b/")
+    assert !path_under("/a/bc", "/a/b")
+    assert path_file_name("/a/b/") == "b"
+    assert path_file_name("/a/..") == ""
+}
+
+test "migrate-home's flags parse as clap reads them" {
+    let o = parse_migrate_args(["migrate-home", "--dry-run", "--json", "--wait=3"]).ok() ?? MigrateOptions {}
+    assert o == MigrateOptions { dry_run: true, json: true, wait_secs: 3 }
+    let spaced = parse_migrate_args(["migrate-home", "--wait", "7", "--move-worktrees"]).ok() ?? MigrateOptions {}
+    assert spaced.wait_secs == 7 && spaced.move_worktrees
+    assert parse_migrate_args(["migrate-home", "--bogus"]).is_err()
+    assert parse_migrate_args(["migrate-home", "--wait"]).is_err()
+}
+
+test "runs are copied without replacing a file already there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = std.path.join(dir.path(), "from")
+        let to = std.path.join(dir.path(), "to")
+        std.sys.Fs.make_dir_all(std.path.join(from, "run-1"))?
+        std.sys.write_text(std.path.join(from, "run-1/a.md"), "new")?
+        std.sys.write_text(std.path.join(from, "run-1/b.md"), "new")?
+        std.sys.Fs.make_dir_all(std.path.join(to, "run-1"))?
+        std.sys.write_text(std.path.join(to, "run-1/a.md"), "kept")?
+        assert count_files(from) == 2
+        assert copy_tree_no_overwrite(from, to)? == 1
+        assert std.sys.Fs.read_text(std.path.join(to, "run-1/a.md"))? == "kept"
+        assert std.sys.Fs.read_text(std.path.join(to, "run-1/b.md"))? == "new"
+        assert copy_tree_no_overwrite(std.path.join(dir.path(), "missing"), to)? == 0
+    }
+}
+
+test "the JSON report carries a reason only when there is one" {
+    let r = MigrateReport {
+        dry_run: true
+        from: "/old"
+        to: "/new"
+        config: "copied"
+        runs_copied: 1
+        worktrees: [
+            WorktreeReport { path: "/old/w/a", destination: "/new/w/a", outcome: .Move, transcripts: 2 }
+            WorktreeReport { path: "/old/w/b", destination: "/new/w/b", outcome: .Skip, reason: .Some("locked") }
+        ]
+    }
+    let text = report_json(r)
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    assert doc.field("config")?.as_str()? == "copied"
+    assert doc.field("worktrees")?.index(0)?.field("outcome")?.as_str()? == "move"
+    assert doc.field("worktrees")?.index(0)?.field("transcripts")?.as_u64()? == 2
+    assert doc.field("worktrees")?.index(0)?.opt_field("reason")?.is_none()
+    assert doc.field("worktrees")?.index(1)?.field("reason")?.as_str()? == "locked"
+}

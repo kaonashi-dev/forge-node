@@ -1,0 +1,777 @@
+namespace proto
+
+// Pure checks on what agents hand a spec run: the spec, the plan, the report and their links.
+
+/// `domain::spec_run::schema::MAX_SPEC_BYTES`; the orchestration cap has the bare name.
+pub const SPEC_RUN_MAX_SPEC_BYTES: u64 = 56 * 1024
+pub const MAX_RESEARCH_BYTES: u64 = 60 * 1024
+pub const MAX_PLAN_BYTES: u64 = 60 * 1024
+pub const MAX_REPORT_BYTES: u64 = 64 * 1024
+pub const MAX_CHECK_LOG_BYTES: u64 = 16 * 1024
+pub const MAX_COMMAND_BYTES: u64 = 4 * 1024
+pub const MAX_ARTIFACT_URL_BYTES: u64 = 2048
+pub const PLAN_SCHEMA: str = "forge.spec_plan/v1"
+pub const REPORT_SCHEMA: str = "forge.spec_run/v1"
+pub const GATE: str = "gate"
+
+@derive(Eq, Show)
+pub struct Criterion {
+    pub id: str
+    pub text: str
+    /// The first backticked command of its automatic validation.
+    pub automatic: Option<str>
+    pub manual: bool
+    /// Every non-empty line under the criterion up to the next one or a heading, trimmed: its
+    /// validations with their expected results and manual steps.
+    pub detail: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct SpecDoc {
+    pub title: str
+    pub route: Route
+    pub criteria: Vec<Criterion>
+}
+
+pub fn SpecDoc.has(doc: SpecDoc, id: str) -> bool {
+    for c in doc.criteria {
+        if c.id == id { return true }
+    }
+    false
+}
+
+priv fn sc_split_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) catch { NotFound { .. } => return .None }
+    .Some((s[..at].clone(), s[at + sep.len()..].clone()))
+}
+
+priv fn sc_rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.rfind(sep) catch { NotFound { .. } => return .None }
+    .Some((s[..at].clone(), s[at + sep.len()..].clone()))
+}
+
+priv fn sc_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+priv fn sc_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn sc_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !sc_is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn sc_criterion_id(raw: str) -> Option<(str, str)> {
+    let line = raw.trim_start()
+    if line.starts_with("- ") || line.starts_with("* ") { line = line[2..].clone() }
+    let skip: u64 = 0
+    while skip < line.len() && (line.byte(skip) == '*' || line.byte(skip) == '|' || line.byte(skip) == ' ') { skip += 1 }
+    let .Some(rest) = sc_strip_prefix(line[skip..].clone(), "AC-") else { return .None }
+    let digits: u64 = 0
+    while digits < rest.len() && sc_is_digit(rest.byte(digits)) { digits += 1 }
+    if digits == 0 { return .None }
+    let after: str = rest[digits..].clone()
+    let stars: u64 = 0
+    while stars < after.len() && after.byte(stars) == '*' { stars += 1 }
+    let after: str = after[stars..].clone()
+    let text: str = if after.starts_with(":") || after.starts_with(".") {
+        after[1..].clone()
+    } else if after.starts_with(" —") || after.starts_with(" -") {
+        after[(if after.starts_with(" —") { 4u64 } else { 2u64 })..].clone()
+    } else {
+        return .None
+    }
+    .Some(("AC-${rest[..digits]}", text.trim()))
+}
+
+priv fn sc_first_backticked(line: str) -> Option<str> {
+    let .Some(parts) = sc_split_once(line, "`") else { return .None }
+    let .Some(inner) = sc_split_once(parts.1, "`") else { return .None }
+    let command = inner.0.trim()
+    if command.is_empty() { .None } else { .Some(command) }
+}
+
+priv fn sc_route_of(line: str) -> Option<Route> {
+    let lower = std.text.lower(line)
+    let rest = match sc_split_once(lower, "route:") {
+        .Some(p) => p.1
+        .None => match sc_split_once(lower, "ruta:") {
+            .Some(p) => p.1
+            .None => return .None
+        }
+    }
+    let rest = rest.trim_start()
+    let end: u64 = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == ' ' || rest.byte(i) == '|' || rest.byte(i) == ',' || rest[i..].starts_with("·") {
+            end = i
+            break
+        }
+        i += 1
+    }
+    match rest[..end] {
+        "short" | "corta" => .Some(.Short)
+        "full" | "completa" => .Some(.Full)
+        _ => .Some(.Standard)
+    }
+}
+
+/// Every reason the spec is refused: no criterion, a criterion without a validation, a repeated id.
+pub fn parse_spec(text: str) -> Result<SpecDoc, Vec<str>> {
+    if text.len() > SPEC_RUN_MAX_SPEC_BYTES { return .Err(["a spec is capped at $SPEC_RUN_MAX_SPEC_BYTES bytes"]) }
+    let lines = text.lines()
+    let title = ""
+    for l in lines {
+        if l.starts_with("# ") {
+            title = l[2..].trim()
+            break
+        }
+    }
+    let route: Route = .Standard
+    for l in lines {
+        if sc_route_of(l) is .Some(r) {
+            route = r
+            break
+        }
+    }
+    let criteria: Vec<Criterion> = []
+    let open = false
+    for line in lines {
+        if sc_criterion_id(line) is .Some(found) {
+            criteria.push(Criterion { id: found.0.clone(), text: found.1.clone(), automatic: .None, manual: false, detail: [] })
+            open = true
+            continue
+        }
+        if line.starts_with("# ") || line.starts_with("## ") || line.trim_start().starts_with("```json") { open = false }
+        if !open || criteria.is_empty() { continue }
+        let last = criteria.len() - 1
+        if !line.trim().is_empty() { criteria[last].detail.push(line.trim()) }
+        let lower = std.text.lower(line)
+        if !(lower.contains("validation") || lower.contains("validación")) { continue }
+        if lower.contains("automatic") || lower.contains("automática") {
+            if criteria[last].automatic.is_none() { criteria[last].automatic = sc_first_backticked(line) }
+        } else if lower.contains("manual") {
+            criteria[last].manual = true
+        }
+    }
+    let errors: Vec<str> = []
+    if criteria.is_empty() { errors.push("the spec has no acceptance criterion with an id (AC-1, AC-2, …)") }
+    let seen: Set<str> = []
+    for criterion in criteria {
+        if !seen.insert(criterion.id.clone()) { errors.push("${criterion.id} appears twice") }
+        if criterion.automatic.is_none() && !criterion.manual {
+            errors.push("${criterion.id} has no validation: add `Automatic validation: `<command>` → <expected>` or a manual one")
+        }
+    }
+    if errors.is_empty() { .Ok(SpecDoc { title, route, criteria }) } else { .Err(errors) }
+}
+
+pub const EARLY_EXITS: [str; 5] = ["needs_details", "intended_behavior", "not_actionable", "too_big", "not_a_decision"]
+
+/// An exit whose first line names no known exit, or that carries no evidence, is refused.
+pub fn parse_exit(text: str) -> Result<str, str> {
+    let lines = text.lines()
+    let first = if lines.is_empty() { "" } else { std.text.lower(lines[0]) }
+    let kind: Option<str> = .None
+    for k in EARLY_EXITS {
+        if first.contains(k) {
+            kind = .Some(k.clone())
+            break
+        }
+    }
+    let .Some(found) = kind else {
+        let names: Vec<str> = []
+        for k in EARLY_EXITS { names.push(k.clone()) }
+        return .Err("the first line names none of ${std.text.join(names, ", ")}")
+    }
+    let evidence = false
+    for i in 1..lines.len() {
+        if !lines[i].trim().is_empty() { evidence = true }
+    }
+    if !evidence { return .Err("an early exit carries its evidence after the first line") }
+    .Ok(found)
+}
+
+@derive(Eq, Show)
+pub struct CheckSpec {
+    pub command: str
+    pub expect: Option<str> = .None
+    pub timeout_secs: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct PlanStep {
+    pub id: str
+    pub criteria: Vec<str>
+    pub files: Vec<str> = []
+    pub check: Option<CheckSpec> = .None
+    /// A criterion's own check, in place of `check` for that criterion, sorted by criterion.
+    pub checks: Vec<(str, CheckSpec)> = []
+    pub manual: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct PlanTask {
+    pub id: str
+    pub title: str
+    pub criteria: Vec<str>
+    pub after: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct PlanDoc {
+    pub steps: Vec<PlanStep>
+    pub gate: Option<CheckSpec> = .None
+    pub tasks: Vec<PlanTask> = []
+}
+
+/// One command Forge runs after a coder report.
+@derive(Eq, Show)
+pub struct PlannedCheck {
+    pub criterion: str
+    pub command: str
+    pub timeout_secs: Option<u64>
+}
+
+priv fn sc_step_check(step: PlanStep, id: str) -> Option<CheckSpec> {
+    for entry in step.checks {
+        if entry.0 == id { return .Some(entry.1.clone()) }
+    }
+    step.check.clone()
+}
+
+/// The automatic checks of `criteria` (all when none), one per criterion a step serves.
+pub fn PlanDoc.checks(plan: PlanDoc, criteria: Option<Vec<str>>) -> Vec<PlannedCheck> {
+    let out: Vec<PlannedCheck> = []
+    for step in plan.steps {
+        for id in step.criteria {
+            if criteria is .Some(only) && !only.contains(id) { continue }
+            let .Some(check) = sc_step_check(step, id) else { continue }
+            out.push(PlannedCheck { criterion: id.clone(), command: check.command.clone(), timeout_secs: check.timeout_secs })
+        }
+    }
+    out
+}
+
+priv fn sc_check_spec(v: std.json.Value) -> CheckSpec fails { SpecJsonError } {
+    let command: Option<str> = .None
+    let expect: Option<str> = .None
+    let timeout_secs: Option<u64> = .None
+    for e in sc_entries(v, "struct CheckSpec")? {
+        match e.0 {
+            "command" => command = .Some(sc_str(e.1)?)
+            "expect" => expect = sc_opt_str(e.1)?
+            "timeout_secs" => timeout_secs = if e.1.is_null() { .None } else { .Some(sc_u64(e.1)?) }
+            _ => {}
+        }
+    }
+    let .Some(command) = command else { fail sc_missing("command") }
+    CheckSpec { command, expect, timeout_secs }
+}
+
+priv fn sc_opt_check_spec(v: std.json.Value) -> Option<CheckSpec> fails { SpecJsonError } {
+    if v.is_null() { return .None }
+    .Some(sc_check_spec(v)?)
+}
+
+priv fn sc_plan_step(v: std.json.Value) -> PlanStep fails { SpecJsonError } {
+    let id: Option<str> = .None
+    let criteria: Option<Vec<str>> = .None
+    let files: Vec<str> = []
+    let check: Option<CheckSpec> = .None
+    let checks: Vec<(str, CheckSpec)> = []
+    let manual: Option<str> = .None
+    for e in sc_entries(v, "struct PlanStep")? {
+        match e.0 {
+            "id" => id = .Some(sc_str(e.1)?)
+            "criteria" => criteria = .Some(sc_texts(e.1)?)
+            "files" => files = sc_texts(e.1)?
+            "check" => check = sc_opt_check_spec(e.1)?
+            "checks" => {
+                checks = []
+                for c in sc_sorted_entries(e.1)? { checks.push((c.0.clone(), sc_check_spec(c.1)?)) }
+            }
+            "manual" => manual = sc_opt_str(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(id) = id else { fail sc_missing("id") }
+    let .Some(criteria) = criteria else { fail sc_missing("criteria") }
+    PlanStep { id, criteria, files, check, checks, manual }
+}
+
+priv fn sc_plan_task(v: std.json.Value) -> PlanTask fails { SpecJsonError } {
+    let id: Option<str> = .None
+    let title: Option<str> = .None
+    let criteria: Option<Vec<str>> = .None
+    let after: Vec<str> = []
+    for e in sc_entries(v, "struct PlanTask")? {
+        match e.0 {
+            "id" => id = .Some(sc_str(e.1)?)
+            "title" => title = .Some(sc_str(e.1)?)
+            "criteria" => criteria = .Some(sc_texts(e.1)?)
+            "after" => after = sc_texts(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(id) = id else { fail sc_missing("id") }
+    let .Some(title) = title else { fail sc_missing("title") }
+    let .Some(criteria) = criteria else { fail sc_missing("criteria") }
+    PlanTask { id, title, criteria, after }
+}
+
+priv fn sc_plan_doc(v: std.json.Value) -> PlanDoc fails { SpecJsonError } {
+    let steps: Option<Vec<PlanStep>> = .None
+    let gate: Option<CheckSpec> = .None
+    let tasks: Vec<PlanTask> = []
+    for e in sc_entries(v, "struct PlanDoc")? {
+        match e.0 {
+            "steps" => {
+                let list: Vec<PlanStep> = []
+                for x in sc_items(e.1)? { list.push(sc_plan_step(x)?) }
+                steps = .Some(list)
+            }
+            "gate" => gate = sc_opt_check_spec(e.1)?
+            "tasks" => {
+                tasks = []
+                for x in sc_items(e.1)? { tasks.push(sc_plan_task(x)?) }
+            }
+            _ => {}
+        }
+    }
+    let .Some(steps) = steps else { fail sc_missing("steps") }
+    PlanDoc { steps, gate, tasks }
+}
+
+/// The project's gate action wins over the plan's proposal; with neither there is no gate.
+pub fn resolve_gate(actions: Vec<ProjectAction>, proposed: Option<CheckSpec>) -> Result<GateCheck, str> {
+    for action in actions {
+        if action.gate { return .Ok(GateCheck { command: action.command.clone(), action_id: .Some(action.id) }) }
+    }
+    if proposed is .Some(check) && !check.command.trim().is_empty() {
+        return .Ok(GateCheck { command: check.command.trim(), action_id: .None })
+    }
+    .Err("the plan proposes no repository gate and the project marks no action as its gate")
+}
+
+priv fn sc_command_error(step: str, check: CheckSpec) -> Option<str> {
+    if check.command.trim().is_empty() { return .Some("step $step has an empty check command") }
+    if check.command.len() > MAX_COMMAND_BYTES { return .Some("step $step's check is over $MAX_COMMAND_BYTES bytes") }
+    .None
+}
+
+priv fn sc_has_key(checks: Vec<(str, CheckSpec)>, id: str) -> bool {
+    for c in checks {
+        if c.0 == id { return true }
+    }
+    false
+}
+
+/// The `forge.spec_plan/v1` block of a plan, crossed against the approved spec; every reason the
+/// plan is refused.
+pub fn parse_plan(text: str, spec: SpecDoc, actions: Vec<ProjectAction>) -> Result<(PlanDoc, GateCheck), Vec<str>> {
+    if text.len() > MAX_PLAN_BYTES { return .Err(["a plan is capped at $MAX_PLAN_BYTES bytes"]) }
+    let .Some(block) = find_block(text, PLAN_SCHEMA) else {
+        return .Err(["the plan has no JSON block with \"schema\": \"$PLAN_SCHEMA\""])
+    }
+    let decoded: Result<PlanDoc, SpecJsonError> = try sc_plan_doc(block)
+    let plan = match move decoded {
+        .Ok(p) => move p
+        .Err(e) => return .Err(["$PLAN_SCHEMA: ${e.message}"])
+    }
+    let errors: Vec<str> = []
+    if plan.steps.is_empty() { errors.push("the plan has no step") }
+    let served: Set<str> = []
+    let ids: Set<str> = []
+    for step in plan.steps {
+        if !ids.insert(step.id.clone()) { errors.push("step ${step.id} appears twice") }
+        if step.criteria.is_empty() { errors.push("step ${step.id} serves no criterion") }
+        for id in step.criteria {
+            if spec.has(id) {
+                served.insert(id.clone())
+            } else {
+                errors.push("step ${step.id} names $id, which the spec does not have")
+            }
+        }
+        for entry in step.checks {
+            if !step.criteria.contains(entry.0) {
+                errors.push("step ${step.id} has a check for ${entry.0}, which it does not serve")
+            }
+            if sc_command_error(step.id, entry.1) is .Some(e) { errors.push(e) }
+        }
+        match step.check {
+            .Some(check) => if sc_command_error(step.id, check) is .Some(e) { errors.push(e) }
+            .None => {
+                let no_manual = match step.manual {
+                    .Some(m) => m.trim().is_empty()
+                    .None => true
+                }
+                if no_manual {
+                    if step.checks.is_empty() {
+                        errors.push("step ${step.id} has neither an automatic nor a manual check")
+                    } else {
+                        for id in step.criteria {
+                            if !sc_has_key(step.checks, id) {
+                                errors.push("step ${step.id} has neither an automatic nor a manual check for $id")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for criterion in spec.criteria {
+        if !served.contains(criterion.id) { errors.push("${criterion.id} has no step") }
+    }
+    if spec.route == .Full {
+        for e in move sc_task_errors(plan.tasks, spec) { errors.push(e) }
+    }
+    let gate: Option<GateCheck> = match move resolve_gate(actions, plan.gate.clone()) {
+        .Ok(g) => .Some(g)
+        .Err(e) => {
+            errors.push(e)
+            .None
+        }
+    }
+    if errors.is_empty() && gate is .Some(g) { return .Ok((plan, g)) }
+    .Err(errors)
+}
+
+/// One warning per command that proves several criteria: they pass or fail together, so a test
+/// one of them lacks goes unnoticed.
+pub fn shared_checks(checks: Vec<PlannedCheck>) -> Vec<str> {
+    let commands: Vec<str> = []
+    let ids: Vec<Vec<str>> = []
+    for check in checks {
+        let at: Option<u64> = .None
+        for i in 0..commands.len() {
+            if commands[i] == check.command { at = .Some(i) }
+        }
+        let i = match at {
+            .Some(i) => i
+            .None => {
+                commands.push(check.command.clone())
+                ids.push([])
+                commands.len() - 1
+            }
+        }
+        if !ids[i].contains(check.criterion) { ids[i].push(check.criterion.clone()) }
+    }
+    let order: Vec<u64> = []
+    for i in 0..commands.len() { order.push(i) }
+    order.sort_by { a, b => commands[a].cmp(commands[b]) }
+    let out: Vec<str> = []
+    for i in order {
+        if ids[i].len() > 1 {
+            out.push("${std.text.join(ids[i], ", ")} share one check (`${commands[i]}`): each passes or fails with the others, so a missing test for one of them goes unnoticed; give each criterion its own check")
+        }
+    }
+    out
+}
+
+priv fn sc_task_errors(tasks: Vec<PlanTask>, spec: SpecDoc) -> Vec<str> {
+    let errors: Vec<str> = []
+    if tasks.is_empty() { errors.push("the full route splits the plan into tasks; the plan has none") }
+    let earlier: Set<str> = []
+    let covered: Set<str> = []
+    for task in tasks {
+        for after in task.after {
+            if !earlier.contains(after) { errors.push("task ${task.id} waits for $after, which is not an earlier task") }
+        }
+        for id in task.criteria {
+            if !spec.has(id) { errors.push("task ${task.id} names $id, which the spec does not have") }
+            covered.insert(id.clone())
+        }
+        if !earlier.insert(task.id.clone()) { errors.push("task ${task.id} appears twice") }
+    }
+    for criterion in spec.criteria {
+        if !tasks.is_empty() && !covered.contains(criterion.id) { errors.push("${criterion.id} belongs to no task") }
+    }
+    errors
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum CriterionState {
+    Met
+    NotMet
+    NotVerified
+    NeedsDecision
+}
+
+@derive(Eq, Show)
+pub struct Evidence {
+    pub command: Option<str> = .None
+    pub exit_code: Option<i32> = .None
+    pub excerpt: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReportCriterion {
+    pub id: str
+    pub state: CriterionState
+    pub evidence: Option<Evidence> = .None
+    /// `path` or `path:line` in the reviewed diff.
+    pub paths: Vec<str> = []
+    pub reason: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReportBlock {
+    pub criteria: Vec<ReportCriterion>
+    pub gate: Option<ReportCriterion> = .None
+    /// `path:line` lines of "What was done".
+    pub changed: Vec<str> = []
+    /// Findings deferred because they predate the change.
+    pub deferred: Vec<str> = []
+}
+
+/// What a report is checked against.
+pub struct ReportContext {
+    pub spec: SpecDoc
+    /// Files of the reviewed diff, without what was dirty at launch.
+    pub diff_paths: Set<str>
+    /// This round's check records.
+    pub checks: Vec<CheckRecord>
+}
+
+@derive(Eq, Show)
+pub struct ValidReport {
+    pub outcome: RunOutcome
+    pub block: ReportBlock
+}
+
+priv fn sc_criterion_state(v: std.json.Value) -> CriterionState fails { SpecJsonError } {
+    let name = sc_variant(v)?
+    match name {
+        "met" => .Met
+        "not_met" => .NotMet
+        "not_verified" => .NotVerified
+        "needs_decision" => .NeedsDecision
+        _ => fail sc_unknown_variant(name, ["met", "not_met", "not_verified", "needs_decision"])
+    }
+}
+
+priv fn sc_evidence(v: std.json.Value) -> Evidence fails { SpecJsonError } {
+    let out = Evidence {}
+    for e in sc_entries(v, "struct Evidence")? {
+        match e.0 {
+            "command" => out.command = sc_opt_str(e.1)?
+            "exit_code" => out.exit_code = if e.1.is_null() { .None } else { .Some(sc_i32(e.1)?) }
+            "excerpt" => out.excerpt = sc_opt_str(e.1)?
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn sc_report_criterion(v: std.json.Value) -> ReportCriterion fails { SpecJsonError } {
+    let id: Option<str> = .None
+    let state: Option<CriterionState> = .None
+    let evidence: Option<Evidence> = .None
+    let paths: Vec<str> = []
+    let reason: Option<str> = .None
+    for e in sc_entries(v, "struct ReportCriterion")? {
+        match e.0 {
+            "id" => id = .Some(sc_str(e.1)?)
+            "state" => state = .Some(sc_criterion_state(e.1)?)
+            "evidence" => evidence = if e.1.is_null() { .None } else { .Some(sc_evidence(e.1)?) }
+            "paths" => paths = sc_texts(e.1)?
+            "reason" => reason = sc_opt_str(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(id) = id else { fail sc_missing("id") }
+    let .Some(state) = state else { fail sc_missing("state") }
+    ReportCriterion { id, state, evidence, paths, reason }
+}
+
+priv fn sc_report_block(v: std.json.Value) -> ReportBlock fails { SpecJsonError } {
+    let criteria: Option<Vec<ReportCriterion>> = .None
+    let gate: Option<ReportCriterion> = .None
+    let changed: Vec<str> = []
+    let deferred: Vec<str> = []
+    for e in sc_entries(v, "struct ReportBlock")? {
+        match e.0 {
+            "criteria" => {
+                let list: Vec<ReportCriterion> = []
+                for x in sc_items(e.1)? { list.push(sc_report_criterion(x)?) }
+                criteria = .Some(list)
+            }
+            "gate" => gate = if e.1.is_null() { .None } else { .Some(sc_report_criterion(e.1)?) }
+            "changed" => changed = sc_texts(e.1)?
+            "deferred" => deferred = sc_texts(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(criteria) = criteria else { fail sc_missing("criteria") }
+    ReportBlock { criteria, gate, changed, deferred }
+}
+
+priv fn sc_strip_line(reference: str) -> str {
+    if sc_rsplit_once(reference, ":") is .Some(parts) {
+        let line = parts.1
+        let ok = !line.is_empty()
+        for i in 0..line.len() {
+            if !sc_is_digit(line.byte(i)) && line.byte(i) != '-' { ok = false }
+        }
+        if ok { return parts.0 }
+    }
+    reference.clone()
+}
+
+priv fn sc_filled(s: Option<str>) -> bool {
+    match s {
+        .Some(text) => !text.trim().is_empty()
+        .None => false
+    }
+}
+
+priv fn sc_evidence_complete(criterion: ReportCriterion) -> bool {
+    let ran = match criterion.evidence {
+        .Some(e) => sc_filled(e.command) && e.exit_code.is_some() && sc_filled(e.excerpt)
+        .None => false
+    }
+    if ran { return true }
+    for p in criterion.paths {
+        if p.contains(":") { return true }
+    }
+    false
+}
+
+
+/// Whether every check of `criterion` passed; false when it has none.
+priv fn sc_all_passed(checks: Vec<CheckRecord>, criterion: str) -> bool {
+    let any = false
+    for c in checks {
+        if c.criterion == criterion {
+            any = true
+            if !c.passed() { return false }
+        }
+    }
+    any
+}
+
+/// Every reason the report is refused: a `met` without evidence or with any check of this round
+/// that did not pass, a path outside the reviewed diff, an id the approved spec does not have, a
+/// criterion left out.
+pub fn validate_report(text: str, ctx: ReportContext) -> Result<ValidReport, Vec<str>> {
+    if text.len() > MAX_REPORT_BYTES { return .Err(["a report is capped at $MAX_REPORT_BYTES bytes"]) }
+    let .Some(value) = find_block(text, REPORT_SCHEMA) else {
+        return .Err(["the report has no JSON block with \"schema\": \"$REPORT_SCHEMA\""])
+    }
+    let decoded: Result<ReportBlock, SpecJsonError> = try sc_report_block(value)
+    let block = match move decoded {
+        .Ok(b) => move b
+        .Err(e) => return .Err(["$REPORT_SCHEMA: ${e.message}"])
+    }
+    let errors: Vec<str> = []
+    let seen: Set<str> = []
+    for criterion in block.criteria {
+        if !ctx.spec.has(criterion.id) { errors.push("${criterion.id} is not in the approved spec") }
+        if !seen.insert(criterion.id.clone()) { errors.push("${criterion.id} is reported twice") }
+        for path in criterion.paths {
+            let p = sc_strip_line(path)
+            if !ctx.diff_paths.contains(p) { errors.push("$p is not in the reviewed diff") }
+        }
+        if criterion.state == .Met {
+            if !sc_evidence_complete(criterion) {
+                errors.push("${criterion.id} is met without evidence: give the command, its exit code and an excerpt")
+            }
+            if !sc_all_passed(ctx.checks, criterion.id) {
+                errors.push("${criterion.id} is met, but not every check of this round passed for it")
+            }
+        }
+    }
+    for path in block.changed {
+        let p = sc_strip_line(path)
+        if !ctx.diff_paths.contains(p) { errors.push("$p is not in the reviewed diff") }
+    }
+    for criterion in ctx.spec.criteria {
+        if !seen.contains(criterion.id) { errors.push("${criterion.id} has no state in the report") }
+    }
+    if block.gate is .Some(gate) && gate.state == .Met && !sc_all_passed(ctx.checks, GATE) {
+        errors.push("the gate is met, but the gate check did not pass this round")
+    }
+    if !errors.is_empty() { return .Err(errors) }
+    .Ok(ValidReport { outcome: outcome(block), block })
+}
+
+/// The `forge.spec_run/v1` block of a saved report, for display; validation happened when it was saved.
+pub fn report_block(text: str) -> Option<ReportBlock> {
+    let .Some(value) = find_block(text, REPORT_SCHEMA) else { return .None }
+    let decoded: Result<ReportBlock, SpecJsonError> = try sc_report_block(value)
+    decoded.ok()
+}
+
+priv fn sc_has_state(block: ReportBlock, state: CriterionState) -> bool {
+    for c in block.criteria {
+        if c.state == state { return true }
+    }
+    false
+}
+
+/// The overall state follows from the criteria, never from what the agent wrote.
+pub fn outcome(block: ReportBlock) -> RunOutcome {
+    let gate: Option<CriterionState> = match block.gate {
+        .Some(g) => .Some(g.state)
+        .None => .None
+    }
+    if sc_has_state(block, .NeedsDecision) || gate == .Some(CriterionState.NeedsDecision) { return .NeedsDecision }
+    if sc_has_state(block, .NotMet) || gate == .Some(CriterionState.NotMet) { return .Blocked }
+    if sc_has_state(block, .NotVerified) || gate != .Some(CriterionState.Met) || !block.deferred.is_empty() { return .DoneWithConcerns }
+    .Done
+}
+
+priv fn sc_short(oid: str) -> str {
+    if oid.len() >= 10 && oid.is_char_boundary(10) { oid[..10].clone() } else { oid.clone() }
+}
+
+/// Where the coder's commits disagree with the delivery chosen at G2.
+pub fn delivery_deviation(delivery: Delivery, base_commit: str, reported_head: Option<str>, worktree_branch: Option<str>, reported_branch: Option<str>) -> Option<str> {
+    match delivery {
+        .NoCommit | .DraftPr => {
+            let .Some(head) = reported_head else { return .None }
+            if head == base_commit { return .None }
+            .Some("HEAD moved from ${sc_short(base_commit)} to ${sc_short(head)} although the delivery is no commit")
+        }
+        .Commit => {
+            let .Some(expected) = worktree_branch else { return .None }
+            match reported_branch {
+                .Some(branch) => if branch == expected { .None } else { .Some("the coder committed on $branch, not on its worktree branch $expected") }
+                .None => .Some("the coder's HEAD is detached, not on its worktree branch $expected")
+            }
+        }
+    }
+}
+
+/// Anything but an https link to `claude.ai` or `claude.site` is refused.
+pub fn validate_artifact_url(raw: str) -> Result<(), str> {
+    let url = raw.trim()
+    if url.len() > MAX_ARTIFACT_URL_BYTES || !url.starts_with("https://") { return .Err("artifact_url must be an https link") }
+    let .Some(host) = link_host(url) else { return .Err("artifact_url has no host") }
+    for known in ARTIFACT_HOSTS {
+        if host == known || host.ends_with(".$known") { return .Ok(()) }
+    }
+    .Err("artifact_url must be on claude.ai or claude.site, not $host")
+}
+
+/// The report's "Criteria" section, heading included, for a pull request body.
+pub fn criteria_section(report: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let at = report.find_from("\n## ", from) catch { NotFound { .. } => return .None }
+        let start = at + 1
+        let rest = report[start + 3..]
+        let lines = rest.lines()
+        let heading = std.text.lower(if lines.is_empty() { "" } else { lines[0].trim() })
+        if heading == "criteria" || heading == "criterios" {
+            let tail = report[start + 3..]
+            let end = start + 3 + (tail.find("\n## ") catch { NotFound { .. } => tail.len() })
+            return .Some(report[start..end].trim_end())
+        }
+        from = at + 1
+    }
+}

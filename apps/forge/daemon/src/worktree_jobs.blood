@@ -1,0 +1,177 @@
+/// The worktree, sharing and branch subsystem's blocking work: one `Job.Worktree` carries a
+/// `WorktreeJob`, a worker runs it and its `WorktreeDone` comes back to `Core.on_worktree_done`.
+namespace daemon
+
+pub enum WorktreeJob {
+    Create { reply: Reply, project_id: proto.Id, git_root: str, branch: str, base: Option<str>, name: Option<str>, project_dir: str, taken: Set<str>, child: Option<ChildPlan> = .None }
+    /// Unforced: the pre-checks. Forced: the workspace's sessions are killed first.
+    RemoveCheck { reply: Reply, workspace_id: proto.Id, git_root: str, path: str, force: bool, running: bool, groups: Vec<(i32, i32)>, grace_ns: u64 }
+    /// After the rows are gone: a managed worktree leaves the disk, an unmanaged one only git's
+    /// dead bookkeeping when its directory is already gone.
+    RemoveDisk { reply: Reply, git_root: str, path: str, managed: bool, force: bool, worktrees_root: str }
+    Rescan { reply: Option<Reply>, project_id: proto.Id, git_root: str, root_path: str, known: Vec<(proto.Id, str, bool)>, stored: Vec<proto.WorktreeIgnore>, config_ignore: Vec<str> }
+    NormalizeIgnores { reply: Reply, project_id: proto.Id, git_root: Option<str>, rules: Vec<proto.WorktreeIgnore>, existing: Vec<proto.WorktreeIgnore> }
+    Provision { workspace_id: proto.Id, trigger: proto.ShareTrigger, inputs: ShareInputs, rules: Vec<proto.ShareRule>, explicit: bool }
+    RemoveShareRule { reply: Reply, project_id: proto.Id, rule_id: proto.Id, rule: proto.ShareRule, cleanup: proto.ShareCleanup, targets: Vec<ShareInputs>, git_root: Option<str>, patterns: Vec<str> }
+    ResolveRemote { reply: Reply, project_id: proto.Id, git_root: str }
+    Fetch { project_id: proto.Id, git_root: str, remote: str, timeout_ms: u64 }
+    Read { reply: Reply, op: WorktreeRead }
+}
+
+/// A read (or a local mutation) answered straight from the worker.
+pub enum WorktreeRead {
+    Excludes { git_root: Option<str>, patterns: Vec<str> }
+    Preview { workspace_id: proto.Id, inputs: ShareInputs, rules: Vec<proto.ShareRule> }
+    Status { workspace_id: proto.Id, inputs: ShareInputs, rules: Vec<proto.ShareRule> }
+    Detect { project_id: proto.Id, source: str, git_root: str, rules: Vec<proto.ShareRule> }
+    Adopt { inputs: ShareInputs, path: str }
+    Materialize { targets: Vec<ShareInputs>, path: str }
+    Branches { git_root: str, held: Map<str, proto.Id> }
+    Compare { workspace_id: proto.Id, path: str, base: Option<str>, context: u32 }
+}
+
+@derive(Eq, Show)
+pub struct RescanResult {
+    pub plan: WorktreePlan
+    /// Dropped rows a rule covers: hidden on purpose, so no "removed outside the app" notice.
+    pub explicit: Vec<proto.Id>
+}
+
+pub enum WorktreeDone {
+    Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError> }
+    /// The worktree's path as created and canonical.
+    Created { reply: Reply, project_id: proto.Id, branch: str, name: Option<str>, created: Result<(str, str), proto.ProtocolError>, child: Option<ChildPlan> }
+    /// The canonical path the tombstone is written under.
+    RemoveChecked { reply: Reply, workspace_id: proto.Id, force: bool, checked: Result<str, proto.ProtocolError> }
+    Rescanned { reply: Option<Reply>, project_id: proto.Id, rescan: Result<RescanResult, str> }
+    IgnoresNormalized { reply: Reply, project_id: proto.Id, normalized: Result<Vec<proto.WorktreeIgnore>, proto.ProtocolError> }
+    Provisioned { workspace_id: proto.Id, trigger: proto.ShareTrigger, actions: Vec<proto.ShareAction> }
+    ShareRuleRemoved { reply: Reply, project_id: proto.Id, rule_id: proto.Id, actions: Vec<proto.ShareAction> }
+    RemoteResolved { reply: Reply, project_id: proto.Id, git_root: str, remote: Result<str, proto.ProtocolError> }
+    Fetched { project_id: proto.Id, remote: str, updated: u32, error: Option<str> }
+}
+
+pub fn worktree_git_err(e: git.Error) -> proto.ProtocolError {
+    match e {
+        .Conflict { .. } => proto.ProtocolError.conflict(e.text())
+        .InvalidBranchName { .. } => proto.ProtocolError.invalid_request(e.text())
+        _ => proto.ProtocolError.new(.GitError, e.text())
+    }
+}
+
+pub fn run_worktree_job(move job: WorktreeJob, log: Log) -> WorktreeDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc, Posix } {
+    match move job {
+        .Create { reply, project_id, git_root, branch, base, name, project_dir, taken, child } => .Created { reply, project_id, branch: branch.clone(), name: name.clone(), created: create_worktree_on_disk(git_root, branch, base, name, project_dir, move taken), child }
+        .RemoveCheck { reply, workspace_id, git_root, path, force, running, groups, grace_ns } => {
+            let checked: Result<str, proto.ProtocolError> = if force {
+                kill_groups_blocking(groups, grace_ns, log)
+                .Ok(canonical_or_self(path))
+            } else {
+                match (try git.precheck_remove(git_root, path)) {
+                    .Err(e) => .Err(worktree_git_err(e))
+                    .Ok(checks) => {
+                        if running || checks.dirty || checks.merge_or_rebase_in_progress {
+                            .Err(proto.ProtocolError.precondition_failed("cannot remove: running_sessions=$running, dirty=${checks.dirty}, merge_or_rebase=${checks.merge_or_rebase_in_progress}"))
+                        } else {
+                            .Ok(canonical_or_self(path))
+                        }
+                    }
+                }
+            }
+            .RemoveChecked { reply, workspace_id, force, checked }
+        }
+        .RemoveDisk { reply, git_root, path, managed, force, worktrees_root } => .Answered { reply, body: remove_worktree_from_disk(git_root, path, managed, force, worktrees_root) }
+        .Rescan { reply, project_id, git_root, root_path, known, stored, config_ignore } => .Rescanned { reply, project_id, rescan: observe_rescan(git_root, root_path, known, stored, config_ignore, log) }
+        .NormalizeIgnores { reply, project_id, git_root, rules, existing } => .IgnoresNormalized { reply, project_id, normalized: normalize_ignores(project_id, git_root, move rules, existing) }
+        .Provision { workspace_id, trigger, inputs, rules, explicit } => {
+            let ctx = share_context(inputs, explicit)
+            .Provisioned { workspace_id, trigger, actions: apply_share_rules(ctx, rules) }
+        }
+        .RemoveShareRule { reply, project_id, rule_id, rule, cleanup, targets, git_root, patterns } => {
+            let actions: Vec<proto.ShareAction> = []
+            if !(cleanup is .Leave) {
+                for t in targets { actions.push(clean_up_share(share_context(t, true), rule, cleanup)) }
+            }
+            sync_excludes(git_root, patterns, log)
+            .ShareRuleRemoved { reply, project_id, rule_id, actions }
+        }
+        .ResolveRemote { reply, project_id, git_root } => {
+            let remote: Result<str, proto.ProtocolError> = match (try git.default_remote(git_root)) {
+                .Ok(.Some(r)) => .Ok(r)
+                .Ok(.None) => .Err(proto.ProtocolError.new(.GitError, "the repository has no remote"))
+                .Err(e) => .Err(worktree_git_err(e))
+            }
+            .RemoteResolved { reply, project_id, git_root: git_root.clone(), remote }
+        }
+        .Fetch { project_id, git_root, remote, timeout_ms } => match (try git.fetch(git_root, remote, .Some(timeout_ms))) {
+            .Ok(outcome) => .Fetched { project_id, remote: remote.clone(), updated: std.num.min(outcome.updated.len(), std.u32.MAX.to_u64()).to_u32(), error: .None }
+            .Err(e) => {
+                log.warn("fetch failed: ${e.text()}")
+                .Fetched { project_id, remote: remote.clone(), updated: 0, error: .Some(e.text()) }
+            }
+        }
+        .Read { reply, op } => .Answered { reply, body: run_worktree_read(move op, log) }
+    }
+}
+
+pub fn Core.on_worktree_done(mut core: Core, move done: WorktreeDone) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    match move done {
+        .Answered { reply, body } => core.respond(reply, body, true)
+        .Created { reply, project_id, branch, name, created, child } => core.on_worktree_created(reply, project_id, branch, name, move created, move child)
+        .RemoveChecked { reply, workspace_id, force, checked } => core.on_remove_checked(reply, workspace_id, force, move checked)
+        .Rescanned { reply, project_id, rescan } => core.on_rescanned(reply, project_id, move rescan)
+        .IgnoresNormalized { reply, project_id, normalized } => core.on_ignores_normalized(reply, project_id, move normalized)
+        .Provisioned { workspace_id, trigger, actions } => core.on_provisioned(workspace_id, trigger, actions)
+        .ShareRuleRemoved { reply, project_id, rule_id, actions } => core.on_share_rule_removed(reply, project_id, rule_id, actions)
+        .RemoteResolved { reply, project_id, git_root, remote } => match remote {
+            .Ok(r) => {
+                let answer = core.begin_fetch(project_id, git_root, r)
+                core.respond(reply, answer, true)
+            }
+            .Err(e) => core.respond(reply, .Err(e), true)
+        }
+        .Fetched { project_id, remote, updated, error } => {
+            let _ = core.fetching.remove(project_id)
+            core.broadcast(proto.DaemonEvent.RemoteRefsUpdated { project_id, remote, updated, error })
+        }
+    }
+}
+
+/// Queues `job`, refusing with the usual shutdown answer when the pool is gone.
+pub fn Core.submit_worktree(mut core: Core, move job: WorktreeJob) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if !core.jobs.submit(Job.Worktree(job)) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+priv fn sync_excludes(git_root: Option<str>, patterns: [str], log: Log) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let .Some(root) = git_root else { return }
+    if (try git.set_local_excludes(root, patterns)) is .Err(e) { log.warn("could not update info/exclude: ${e.text()}") }
+}
+
+priv fn run_worktree_read(move op: WorktreeRead, log: Log) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc } {
+    match move op {
+        .Excludes { git_root, patterns } => {
+            sync_excludes(git_root, patterns, log)
+            .Ok(.Ack)
+        }
+        .Preview { workspace_id, inputs, rules } => .Ok(.SharePlan { workspace_id: .Some(workspace_id), actions: preview_shares(share_context(inputs, true), rules) })
+        .Status { workspace_id, inputs, rules } => .Ok(.ShareStatus { workspace_id, entries: share_status(share_context(inputs, false), rules) })
+        .Detect { project_id, source, git_root, rules } => match (try git.ignored_paths(git_root)) {
+            .Ok(reported) => {
+                let (candidates, truncated) = share_candidates(source, reported, rules)
+                .Ok(.ShareCandidates { project_id, candidates, truncated })
+            }
+            .Err(e) => .Err(worktree_git_err(e))
+        }
+        .Adopt { inputs, path } => match (try adopt_into_store(share_context(inputs, true), path)) {
+            .Ok(_) => .Ok(.Ack)
+            .Err(e) => .Err(proto.ProtocolError.new(.IoError, e.message.clone()))
+        }
+        .Materialize { targets, path } => {
+            for t in targets { let _ = try materialize_share(share_context(t, true), path) }
+            .Ok(.Ack)
+        }
+        .Branches { git_root, held } => list_branches_now(git_root, held)
+        .Compare { workspace_id, path, base, context } => branch_compare_now(workspace_id, path, base, context)
+    }
+}

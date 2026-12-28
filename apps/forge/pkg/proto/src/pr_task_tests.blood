@@ -1,0 +1,77 @@
+namespace proto
+
+const PR_DRAFT: str = "84a57469746c65a54669782078a4626f6479a72323205768790aa66272616e6368a56669782d78ae636f6d6d69745f6d657373616765ab46697820780a0a426f6479"
+const COMMIT_PLAN: str = "82a66272616e6368a56669782d78a76d657373616765a54669782078"
+
+// Built by the Rust `agent_prompt` itself, compiled with rustc 1.89 against the same inputs.
+const PROMPT_P1: str = "Write it in Spanish.\n\nDo not edit files, commit, push or open the pull request: Forge Node does that as soon as you hand the text over.\n\nUncommitted changes go into one commit, so the commit message describes them all, in this repository's commit style. The branch is used only when this checkout is on its default branch; name it the way this repository names branches.\n\nHand the result over with the forge MCP tool `pr_draft` (title, branch, commit, commit_body, body: the pull request body in Markdown), and stop. Without that tool, run this command instead, quoting each value for the shell:\n\n```sh\nforgectl pr draft --title '<title>' --branch '<new-branch>' --commit '<commit subject>' [--commit-body '<commit body>'] <<'EOF'\n<pull request body in Markdown>\nEOF\n```\n\n## The change\n\nBranch `fix-x`. Uncommitted: 1 file · +1 −1.\n\n- `src/lib.rs` (modified, +1 −1)\n\n## The diff\n\n```diff\n@@ x\n```\n"
+const PROMPT_P2: str = "Write the pull request for the changes in this checkout, summarised below. Say what changed and why; do not list the files, the diff already does.\n\nWrite it the way this team does. Read what the repository says — CONTRIBUTING, AGENTS.md or CLAUDE.md, any commit or PR guide under docs/, `.github/pull_request_template.md` — and its recent history: `git log -n 20` and `gh pr list --state merged --limit 5 --json title,body`. If this repository has too little history to show a convention, read recent merged pull requests in other repositories of the same owner. The repository's written rules win.\n\nDo not edit files, commit, push or open the pull request: Forge Node does that as soon as you hand the text over.\n\nUncommitted changes go into one commit, so the commit message describes them all, in this repository's commit style. The branch is used only when this checkout is on its default branch; name it the way this repository names branches.\n\nHand the result over with the forge MCP tool `pr_draft` (title, branch, commit, commit_body, body: the pull request body in Markdown), and stop. Without that tool, run this command instead, quoting each value for the shell:\n\n```sh\nforgectl pr draft --title '<title>' --branch '<new-branch>' --commit '<commit subject>' [--commit-body '<commit body>'] <<'EOF'\n<pull request body in Markdown>\nEOF\n```\n\n## The change\n\n1 commit not yet pushed; read them with `git log` and `git diff main...HEAD`, they belong in the pull request too. Uncommitted: 3 files · +4 −3.\n\n- `a` (added, +3 −0)\n- `b` (deleted, +0 −2)\n- `c` (unresolved conflict, +1 −1)\n\n## The diff\n\n```diff\n+a\n-b\n\n```\n\nThe diff above is incomplete: some files were left out for length. Read the rest with `git diff` before writing.\n"
+const PROMPT_P3: str = "Write the pull request for the changes in this checkout, summarised below. Say what changed and why; do not list the files, the diff already does.\n\nWrite it the way this team does. Read what the repository says — CONTRIBUTING, AGENTS.md or CLAUDE.md, any commit or PR guide under docs/, `.github/pull_request_template.md` — and its recent history: `git log -n 20` and `gh pr list --state merged --limit 5 --json title,body`. If this repository has too little history to show a convention, read recent merged pull requests in other repositories of the same owner. The repository's written rules win.\n\nDo not edit files, commit, push or open the pull request: Forge Node does that as soon as you hand the text over.\n\nUncommitted changes go into one commit, so the commit message describes them all, in this repository's commit style. The branch is used only when this checkout is on its default branch; name it the way this repository names branches.\n\nHand the result over with the forge MCP tool `pr_draft` (title, branch, commit, commit_body, body: the pull request body in Markdown), and stop. Without that tool, run this command instead, quoting each value for the shell:\n\n```sh\nforgectl pr draft --title '<title>' --branch '<new-branch>' --commit '<commit subject>' [--commit-body '<commit body>'] <<'EOF'\n<pull request body in Markdown>\nEOF\n```\n\n## The change\n\nBranch `x`. 2 commits not yet pushed; read them with `git log` and `git diff the default branch...HEAD`, they belong in the pull request too. Nothing is uncommitted.\n"
+
+priv fn fx_prompt_diff(move patch: str) -> WorkspaceDiff {
+    WorkspaceDiff {
+        workspace_id: fx_a()
+        branch: .Some("fix-x")
+        files: [DiffFile { path: "src/lib.rs", status: .Modified, additions: 1, deletions: 1, patch, binary: false, truncated: false }]
+    }
+}
+
+test "a commit never lands on the default branch" {
+    assert branch_step(.Some("main"), .Some("main"), .Some("fix-x")) == .Ok(.Create("fix-x"))
+    assert branch_step(.Some("main"), .Some("main"), .Some("  ")).is_err()
+    assert branch_step(.None, .Some("main"), .None) == .Err(DEFAULT_BRANCH_REFUSAL)
+    assert branch_step(.Some("master"), .None, .Some("y")) == .Ok(.Create("y"))
+    assert branch_step(.Some("feature/x"), .Some("main"), .Some("ignored")) == .Ok(.Keep)
+}
+
+test "a custom prompt replaces the wording but never the handover" {
+    let custom = agent_prompt("Write it in Spanish.", fx_prompt_diff("@@ x"), BranchFacts {})
+    assert custom.starts_with("Write it in Spanish.")
+    assert !custom.contains(DEFAULT_SYSTEM_PROMPT)
+    let default = agent_prompt("   ", fx_prompt_diff("@@ x"), BranchFacts {})
+    assert default.starts_with(DEFAULT_SYSTEM_PROMPT)
+    let prompts: Vec<str> = [custom, default]
+    for prompt in prompts {
+        assert prompt.contains("`pr_draft`")
+        assert prompt.contains("forgectl pr draft")
+        assert prompt.contains("```diff\n@@ x")
+    }
+}
+
+test "a patch over budget is named but left out" {
+    let big = std.text.repeat("x", MAX_PROMPT_PATCH + 1)
+    let prompt = agent_prompt("", fx_prompt_diff(big.clone()), BranchFacts {})
+    assert prompt.contains("`src/lib.rs`")
+    assert !prompt.contains(big)
+    assert prompt.contains("incomplete")
+}
+
+test "commits ahead send the agent to the branch diff" {
+    let clean = fx_prompt_diff("")
+    clean.files = []
+    let prompt = agent_prompt("", clean, BranchFacts { default_branch: .Some("main"), ahead: .Some(2) })
+    assert prompt.contains("2 commits not yet pushed")
+    assert prompt.contains("git diff main...HEAD")
+    assert prompt.contains("Nothing is uncommitted.")
+}
+
+test "prompts are the rust daemon's own text" {
+    assert agent_prompt("Write it in Spanish.", fx_prompt_diff("@@ x"), BranchFacts {}) == PROMPT_P1
+    let mixed = WorkspaceDiff {
+        workspace_id: fx_a()
+        files: [
+            DiffFile { path: "a", status: .Added, additions: 3, deletions: 0, patch: "+a\n", binary: false, truncated: false }
+            DiffFile { path: "b", status: .Deleted, additions: 0, deletions: 2, patch: "-b\n", binary: false, truncated: false }
+            DiffFile { path: "c", status: .Conflicted, additions: 1, deletions: 1, patch: "", binary: false, truncated: false }
+        ]
+        truncated: true
+    }
+    assert agent_prompt("  ", mixed, BranchFacts { default_branch: .Some("main"), ahead: .Some(1) }) == PROMPT_P2
+    let empty = WorkspaceDiff { workspace_id: fx_a(), branch: .Some("x") }
+    assert agent_prompt("", empty, BranchFacts { ahead: .Some(2) }) == PROMPT_P3
+}
+
+test "drafts and commit plans match the daemon's bytes" {
+    check_wire(PullRequestDraft { title: "Fix x", body: "## Why\n", branch: "fix-x", commit_message: "Fix x\n\nBody" }, PR_DRAFT)?
+    check_wire(CommitPlan { branch: .Some("fix-x"), message: "Fix x" }, COMMIT_PLAN)?
+}

@@ -1,0 +1,130 @@
+namespace agents
+
+// Each review spelling is the provider's own answer to "look but do not touch", read off its
+// `--help`: Claude's plan permission mode and Cursor's ask mode. OpenCode V2 has no interactive
+// `--agent` flag, so it declares none and a read-only launch of it is refused.
+
+const ALL_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+/// The built-in descriptors, in picker order.
+pub fn builtins() -> Vec<proto.AgentDescriptor> {
+    [
+        descriptor(Spec {
+            id: "claude"
+            display_name: "Claude Code"
+            binary_candidates: ["claude"]
+            // Claude reads its existing local OAuth credentials to report usage; OpenCode bills
+            // per model provider and Cursor exposes nothing local.
+            usage_source: .Some(.ClaudeOauth)
+            config_dir: .Some(proto.ConfigDirSpec {
+                vars: ["CLAUDE_CONFIG_DIR"]
+                help: "A separate account: its own login, settings, history and plugins."
+            })
+            resume: .Some(.Flag { flag: "--resume" })
+            prompt: .Some(.Positional)
+            review: review_style("plan mode", ["--permission-mode", "plan"])
+        })
+        descriptor(Spec {
+            id: "opencode"
+            display_name: "OpenCode"
+            binary_candidates: ["opencode", "opencode2"]
+            // OpenCode keeps config and credentials apart; one profile directory has to move both.
+            config_dir: .Some(proto.ConfigDirSpec {
+                vars: ["OPENCODE_CONFIG_DIR", "XDG_DATA_HOME"]
+                help: "A separate account: its own opencode.json, credentials and sessions. Also sets the standard XDG_DATA_HOME, which anything OpenCode launches sees."
+            })
+            resume: .Some(.Flag { flag: "--session" })
+            // `opencode [project]` reads its positional as a directory, so the prompt is named.
+            prompt: .Some(.Flag { flag: "--prompt" })
+        })
+        descriptor(Spec {
+            id: "cursor"
+            display_name: "Cursor CLI"
+            // `agent` is ambiguous across vendors; the `cursor` marker keeps it honest.
+            binary_candidates: ["agent", "cursor-agent"]
+            expect_substring: .Some("cursor")
+            resume: .Some(.Flag { flag: "--resume" })
+            prompt: .Some(.Positional)
+            review: review_style("ask mode", ["--mode", "ask"])
+        })
+    ]
+}
+
+/// One built-in descriptor by provider id.
+pub fn builtin(id: str) -> Option<proto.AgentDescriptor> {
+    for d in builtins() {
+        if d.id == id { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv struct Spec {
+    id: str
+    display_name: str
+    binary_candidates: Vec<str>
+    expect_substring: Option<str> = .None
+    usage_source: Option<proto.UsageSource> = .None
+    config_dir: Option<proto.ConfigDirSpec> = .None
+    resume: Option<proto.ResumeStyle>
+    prompt: Option<proto.PromptStyle>
+    review: Option<proto.ReviewStyle> = .None
+}
+
+priv fn review_style(move label: str, move args: Vec<str>) -> Option<proto.ReviewStyle> {
+    .Some(proto.ReviewStyle { args, label })
+}
+
+priv fn descriptor(move s: Spec) -> proto.AgentDescriptor {
+    let id = s.id.clone()
+    let capabilities = proto.AgentCapabilities {
+        interactive_tui: true
+        supports_initial_prompt: s.prompt.is_some()
+        supports_resume: s.resume.is_some()
+        supports_review: s.review.is_some()
+        supports_commit_message: commit_message_supported(id)
+    }
+    proto.AgentDescriptor {
+        id: s.id
+        display_name: s.display_name
+        binary_candidates: s.binary_candidates
+        default_args: []
+        version_probe: proto.VersionProbe { args: ["--version"], expect_substring: s.expect_substring, timeout_ms: 3000 }
+        usage_source: s.usage_source
+        resume: s.resume
+        prompt: s.prompt
+        review: s.review
+        structured_review: structured_review_for(id)
+        capabilities
+        config_dir: s.config_dir
+        model: if id == "claude" || id == "cursor" { .Some(proto.FlagSpec { flag: "--model" }) } else { .None }
+        effort: effort_for(id)
+    }
+}
+
+priv fn structured_review_for(id: str) -> Option<proto.StructuredReviewStyle> {
+    if id == "claude" {
+        return .Some(proto.StructuredReviewStyle {
+            session_id_flag: "--session-id"
+            add_dir_flag: "--add-dir"
+            skill_tool: .Some("the Skill tool")
+        })
+    }
+    if id == "opencode" || id == "cursor" {
+        return .Some(proto.StructuredReviewStyle {
+            session_id_flag: ""
+            add_dir_flag: if id == "opencode" { "--file" } else { "--add-dir" }
+        })
+    }
+    .None
+}
+
+priv fn effort_for(id: str) -> Option<proto.EffortSpec> {
+    let allowed: Vec<str> = []
+    for level in ALL_EFFORTS { allowed.push(level.clone()) }
+    if id == "claude" { return .Some(proto.EffortSpec { spelling: .Flag("--effort"), allowed }) }
+    if id == "cursor" { return .Some(proto.EffortSpec { spelling: .ModelSuffix, allowed }) }
+    .None
+}
+
+/// Whether `provider` can draft a commit message in one non-interactive run.
+pub fn commit_message_supported(provider: str) -> bool { provider == "claude" || provider == "opencode" }

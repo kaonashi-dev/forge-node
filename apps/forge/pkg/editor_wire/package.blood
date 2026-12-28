@@ -1,0 +1,6 @@
+Package {
+    name: "forge_editor_wire"
+    deps: [
+        Dep { name: "msgpack", source: .Blood }
+    ]
+}

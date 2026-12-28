@@ -1,0 +1,116 @@
+namespace review
+
+// Rust's `str::trim`, `split_whitespace` and `char::is_whitespace` are Unicode-aware, and a
+// fingerprint hashes whitespace-collapsed evidence, so these follow White_Space, not ASCII.
+
+/// The longest prefix of `text` that fits in `max` bytes without splitting a char.
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = max
+    while !text.is_char_boundary(end) { end -= 1 }
+    text[..end].clone()
+}
+
+priv fn tx_space_at(s: str, at: u64) -> (bool, u64) {
+    let d = std.text.decode_char(s, at)
+    (std.text.is_whitespace(d.c), d.len)
+}
+
+pub fn utrim_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() {
+        let (space, len) = tx_space_at(s, at)
+        if !space { break }
+        at += len
+    }
+    s[at..].clone()
+}
+
+pub fn utrim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let start = std.text.char_start_before(s, end)
+        let (space, _) = tx_space_at(s, start)
+        if !space { break }
+        end = start
+    }
+    s[..end].clone()
+}
+
+pub fn utrim(s: str) -> str { utrim_end(utrim_start(s)) }
+
+pub fn usplit_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let start: Option<u64> = .None
+    while at < s.len() {
+        let (space, len) = tx_space_at(s, at)
+        if space {
+            if start is .Some(from) { out.push(s[from..at].clone()) }
+            start = .None
+        } else if start.is_none() {
+            start = .Some(at)
+        }
+        at += len
+    }
+    if start is .Some(from) { out.push(s[from..].clone()) }
+    out
+}
+
+/// `line` with each whitespace run made one space and its ends trimmed.
+pub fn collapsed(line: str) -> str { std.text.join(usplit_whitespace(line), " ") }
+
+/// General category Cc, as Rust's `char::is_control` reads it.
+pub fn is_control_scalar(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+pub fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        if is_control_scalar(c) { return true }
+    }
+    false
+}
+
+pub fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(s[..s.len() - suffix.len()].clone()) } else { .None }
+}
+
+/// `s` split at its first `sep`, as Rust's `split_once`.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) catch { NotFound => { return .None } }
+    .Some((s[..at].clone(), s[at + sep.len()..].clone()))
+}
+
+pub fn contains_str(items: [str], item: str) -> bool {
+    for known in items {
+        if known == item { return true }
+    }
+    false
+}
+
+/// Whether every byte of `s` passes `keep`; true for an empty `s`.
+pub fn all_bytes(s: str, keep: u8 -> bool) -> bool {
+    for i in 0..s.len() {
+        if !keep(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn ascii_digits(s: str) -> bool { all_bytes(s) { b => std.text.is_ascii_digit(b) } }
+
+/// Saturating `u64` to `u32`, as `u32::try_from(n).unwrap_or(u32::MAX)` reads.
+pub fn sat_u32(n: u64) -> u32 { if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() } }
+
+/// Lower-case hex of `bytes`.
+pub fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    out
+}

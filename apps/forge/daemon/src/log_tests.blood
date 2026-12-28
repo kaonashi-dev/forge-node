@@ -1,0 +1,58 @@
+namespace daemon
+
+test "the log file is named for the UTC day and rotates at the next midnight" {
+    let t = std.time.Timestamp { ns: 1_766_880_000_000_000_000 + 3_600_000_000_000 }
+    assert log_file_name(t) == "daemon.2025-12-28.log"
+    assert until_next_day_ns(t) == DAY_NS - 3_600_000_000_000
+}
+
+test "only the newest daily files are kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-logs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for day in ["01", "02", "03", "04", "05", "06", "07"] {
+            std.sys.write_text(std.path.join(dir.path(), "daemon.2026-12-$day.log"), "x")?
+        }
+        std.sys.write_text(std.path.join(dir.path(), "notes.txt"), "kept")?
+        prune_logs(dir.path(), LOG_FILES_KEPT)
+        assert !std.sys.Fs.exists(std.path.join(dir.path(), "daemon.2026-12-02.log"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "daemon.2026-12-03.log"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "daemon.2026-12-07.log"))?
+        assert std.sys.Fs.exists(std.path.join(dir.path(), "notes.txt"))?
+        assert std.sys.Fs.list(dir.path())?.len() == 6
+    }
+}
+
+test "rotating keeps the descriptor number every copy of the log holds" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        let dir = std.r#test.TempDir.with_prefix("forge-logs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = Log.open(dir.path(), "info")
+        assert log.fd >= 0
+        let today = std.path.join(dir.path(), log_file_name(std.sys.Clock.wall()))
+        std.sys.Fs.remove(today)?
+        log.rotate(dir.path())
+        log.info("after rotation")
+        assert std.sys.Fs.read_text(today)?.contains("after rotation")
+        std.os.close_quiet(std.os.from_raw(log.fd))
+    }
+}
+
+test "a runtime directory owned by someone else is refused and a loose one tightened" {
+    provide { std.sys.Host, std.os.Libc, Posix } {
+        if Posix.getuid() != 0 {
+            let refused = ensure_private_dir("/usr") ?? ""
+            assert refused.contains("owned by uid 0")
+        }
+        let dir = std.r#test.TempDir.with_prefix("forge-private")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let loose = std.path.join(dir.path(), "loose")
+        std.sys.Fs.create_dir_mode(loose, 511)?
+        let _ = chmod_path(loose, 511)
+        assert ensure_private_dir(loose).is_none()
+        assert (std.sys.Fs.stat(loose)?.mode.to_u32() & 511) == 448
+        let fresh = std.path.join(dir.path(), "fresh/inner")
+        assert ensure_private_dir(fresh).is_none()
+        assert dir_owner(fresh) == .Ok(Posix.getuid())
+    }
+}

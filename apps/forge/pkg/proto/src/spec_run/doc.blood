@@ -1,0 +1,409 @@
+namespace proto
+
+// What an ADR or a technical doc of a draft-only run must declare in its `forge.doc/v1` block and
+// its sections, and the warnings G1 shows beside it. A draft-only spec is checked by `check_spec`.
+
+pub const DOC_SCHEMA: str = "forge.doc/v1"
+/// A doc past this is skimmed rather than read; a warning, never a refusal.
+pub const LONG_DOC_BYTES: u64 = 24 * 1024
+
+const DOC_ADR_READINESS: [str; 6] = ["context", "options", "decision", "consequences", "enforcement", "terminology"]
+const DOC_TECH_DOC_READINESS: [str; 7] = ["problem", "goals", "design", "contracts", "options", "risks", "terminology"]
+const DOC_ADR_SECTIONS: [str; 7] = ["Context", "Options considered", "Decision", "Consequences", "Enforcement", "Assumptions", "Out of scope"]
+const DOC_TECH_DOC_SECTIONS: [str; 8] = ["Problem", "Goals", "Design", "Contracts", "Options considered", "Risks", "Assumptions", "Out of scope"]
+
+/// The readiness categories a kind rates, in the order its prompt names them.
+pub fn readiness_categories(kind: DocKind) -> Vec<str> {
+    let out: Vec<str> = []
+    match kind {
+        .Adr => for name in DOC_ADR_READINESS { out.push(name.clone()) }
+        _ => for name in DOC_TECH_DOC_READINESS { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The `## ` sections a kind cannot leave out.
+pub fn required_sections(kind: DocKind) -> Vec<str> {
+    let out: Vec<str> = []
+    match kind {
+        .Adr => for name in DOC_ADR_SECTIONS { out.push(name.clone()) }
+        _ => for name in DOC_TECH_DOC_SECTIONS { out.push(name.clone()) }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum AdrStatus {
+    Proposed
+    Accepted
+    Superseded
+}
+
+pub fn AdrStatus.as_str(s: AdrStatus) -> str {
+    match s {
+        .Proposed => "proposed"
+        .Accepted => "accepted"
+        .Superseded => "superseded"
+    }
+}
+
+@derive(Eq, Show)
+pub struct DocOption {
+    pub name: str
+    /// Why it lost; empty only for the chosen option.
+    pub set_aside: Option<str> = .None
+}
+
+/// How a decision is held: the command that fails when it is broken, or why nothing can.
+@derive(Eq, Show)
+pub struct Enforcement {
+    pub command: Option<str> = .None
+    pub not_enforced: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct DocBlock {
+    pub kind: DocKind
+    /// Required for an ADR.
+    pub status: Option<AdrStatus> = .None
+    /// The decision sets a rule or convention, so the doc shows a good and a bad example.
+    pub sets_rule: bool = false
+    /// Sorted by category, as a `BTreeMap` holds them.
+    pub readiness: Vec<(str, Rating)>
+    pub options: Vec<DocOption>
+    pub chosen: str
+    /// Required for an ADR.
+    pub enforcement: Option<Enforcement> = .None
+    pub supersedes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct CheckedDoc {
+    pub block: DocBlock
+    pub warnings: Vec<str>
+    /// The enforcement command's program, for the checkout to confirm it exists.
+    pub enforcement_program: Option<str>
+}
+
+const DOC_EXAMPLES: str = "Examples"
+
+priv fn sc_doc_kind(v: std.json.Value) -> DocKind fails { SpecJsonError } {
+    let name = sc_variant(v)?
+    match name {
+        "spec" => .Spec
+        "adr" => .Adr
+        "tech_doc" => .TechDoc
+        _ => fail sc_unknown_variant(name, ["spec", "adr", "tech_doc"])
+    }
+}
+
+priv fn sc_adr_status(v: std.json.Value) -> AdrStatus fails { SpecJsonError } {
+    let name = sc_variant(v)?
+    match name {
+        "proposed" => .Proposed
+        "accepted" => .Accepted
+        "superseded" => .Superseded
+        _ => fail sc_unknown_variant(name, ["proposed", "accepted", "superseded"])
+    }
+}
+
+priv fn sc_doc_option(v: std.json.Value) -> DocOption fails { SpecJsonError } {
+    let name: Option<str> = .None
+    let set_aside: Option<str> = .None
+    for e in sc_entries(v, "struct DocOption")? {
+        match e.0 {
+            "name" => name = .Some(sc_str(e.1)?)
+            "set_aside" => set_aside = sc_opt_str(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(name) = name else { fail sc_missing("name") }
+    DocOption { name, set_aside }
+}
+
+priv fn sc_enforcement(v: std.json.Value) -> Enforcement fails { SpecJsonError } {
+    let out = Enforcement {}
+    for e in sc_entries(v, "struct Enforcement")? {
+        match e.0 {
+            "command" => out.command = sc_opt_str(e.1)?
+            "not_enforced" => out.not_enforced = sc_opt_str(e.1)?
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn sc_doc_block(v: std.json.Value) -> DocBlock fails { SpecJsonError } {
+    let kind: Option<DocKind> = .None
+    let status: Option<AdrStatus> = .None
+    let sets_rule = false
+    let readiness: Option<Vec<(str, Rating)>> = .None
+    let options: Option<Vec<DocOption>> = .None
+    let chosen: Option<str> = .None
+    let enforcement: Option<Enforcement> = .None
+    let supersedes: Vec<str> = []
+    for e in sc_entries(v, "struct DocBlock")? {
+        match e.0 {
+            "kind" => kind = .Some(sc_doc_kind(e.1)?)
+            "status" => status = if e.1.is_null() { .None } else { .Some(sc_adr_status(e.1)?) }
+            "sets_rule" => sets_rule = sc_bool(e.1)?
+            "readiness" => {
+                let list: Vec<(str, Rating)> = []
+                for r in sc_sorted_entries(e.1)? { list.push((r.0.clone(), sc_rating(r.1)?)) }
+                readiness = .Some(list)
+            }
+            "options" => {
+                let list: Vec<DocOption> = []
+                for x in sc_items(e.1)? { list.push(sc_doc_option(x)?) }
+                options = .Some(list)
+            }
+            "chosen" => chosen = .Some(sc_str(e.1)?)
+            "enforcement" => enforcement = if e.1.is_null() { .None } else { .Some(sc_enforcement(e.1)?) }
+            "supersedes" => supersedes = sc_texts(e.1)?
+            _ => {}
+        }
+    }
+    let .Some(kind) = kind else { fail sc_missing("kind") }
+    let .Some(readiness) = readiness else { fail sc_missing("readiness") }
+    let .Some(options) = options else { fail sc_missing("options") }
+    let .Some(chosen) = chosen else { fail sc_missing("chosen") }
+    DocBlock { kind, status, sets_rule, readiness, options, chosen, enforcement, supersedes }
+}
+
+/// The `forge.doc/v1` block of a doc, for display; it was checked when the doc was saved.
+pub fn doc_block(text: str) -> Option<DocBlock> {
+    let .Some(value) = find_block(text, DOC_SCHEMA) else { return .None }
+    let decoded: Result<DocBlock, SpecJsonError> = try sc_doc_block(value)
+    decoded.ok()
+}
+
+/// Every reason the doc is refused: over the size cap, no title, no `forge.doc/v1` block or one of
+/// another kind, a readiness category left out, unknown or rated Missing, fewer than two options
+/// or a chosen one that is not among them, a required section missing, and for an ADR no status
+/// or no enforcement.
+pub fn check_doc(kind: DocKind, text: str) -> Result<CheckedDoc, Vec<str>> {
+    if kind == .Spec { return .Err(["a spec is checked as a spec"]) }
+    if text.len() > SPEC_RUN_MAX_SPEC_BYTES { return .Err(["a doc is capped at $SPEC_RUN_MAX_SPEC_BYTES bytes"]) }
+    let errors: Vec<str> = []
+    let titled = false
+    for line in text.lines() {
+        if line.starts_with("# ") { titled = true }
+    }
+    if !titled { errors.push("the doc has no `# ` title") }
+    let found = sc_sections(text)
+    for name in required_sections(kind) {
+        if sc_section(found, name).is_none() { errors.push("the doc has no `## $name` section") }
+    }
+    let .Some(value) = find_block(text, DOC_SCHEMA) else {
+        errors.push("the doc has no JSON block with \"schema\": \"$DOC_SCHEMA\" (kind, readiness, options, chosen)")
+        return .Err(errors)
+    }
+    let decoded: Result<DocBlock, SpecJsonError> = try sc_doc_block(value)
+    let block = match move decoded {
+        .Ok(b) => move b
+        .Err(e) => {
+            errors.push("$DOC_SCHEMA: ${e.message}")
+            return .Err(errors)
+        }
+    }
+    if block.kind != kind {
+        errors.push("the block's kind is ${block.kind.as_str()}, but this run drafts ${kind.as_str()}")
+    }
+    for e in move sc_readiness_errors(kind, block.readiness) { errors.push(e) }
+    for e in move sc_option_errors(block) { errors.push(e) }
+    if block.sets_rule && sc_section(found, DOC_EXAMPLES).is_none() {
+        errors.push("a decision that sets a rule shows it under `## $DOC_EXAMPLES`: one good case, one bad")
+    }
+    if kind == .Adr {
+        if block.status.is_none() { errors.push("an ADR's block names its status: proposed, accepted or superseded") }
+        if sc_enforcement_error(block.enforcement) is .Some(e) { errors.push(e) }
+    }
+    if !errors.is_empty() { return .Err(errors) }
+    let warnings = sc_doc_warnings(text, found, block)
+    let enforcement_program: Option<str> = match block.enforcement {
+        .Some(e) => match e.command {
+            .Some(c) => command_program(c)
+            .None => .None
+        }
+        .None => .None
+    }
+    .Ok(CheckedDoc { block, warnings, enforcement_program })
+}
+
+priv fn sc_readiness_errors(kind: DocKind, readiness: Vec<(str, Rating)>) -> Vec<str> {
+    let expected = readiness_categories(kind)
+    let errors: Vec<str> = []
+    for name in expected {
+        let rating: Option<Rating> = .None
+        for r in readiness {
+            if r.0 == name { rating = .Some(r.1) }
+        }
+        match rating {
+            .None => errors.push("readiness: $name is left out")
+            .Some(.Missing) => errors.push("readiness: $name is Missing; resolve it before saving")
+            .Some(_) => {}
+        }
+    }
+    for r in readiness {
+        if !expected.contains(r.0) {
+            errors.push("readiness: ${r.0} is not a category; rate ${std.text.join(expected, ", ")}")
+        }
+    }
+    errors
+}
+
+priv fn sc_option_errors(block: DocBlock) -> Vec<str> {
+    let errors: Vec<str> = []
+    if block.options.len() < 2 {
+        errors.push("name at least two options, keeping what exists among them: one option is not a decision")
+    }
+    let seen: Vec<str> = []
+    for option in block.options {
+        let name = option.name.trim()
+        if name.is_empty() {
+            errors.push("an option has no name")
+        } else if seen.contains(name) {
+            errors.push("option $name appears twice")
+        } else {
+            seen.push(name)
+        }
+    }
+    let chosen = block.chosen.trim()
+    if !seen.contains(chosen) { errors.push("chosen ($chosen) is not one of the options") }
+    errors
+}
+
+priv fn sc_enforcement_error(enforcement: Option<Enforcement>) -> Option<str> {
+    let command = false
+    let not_enforced = false
+    if enforcement is .Some(e) {
+        command = sc_filled(e.command)
+        not_enforced = sc_filled(e.not_enforced)
+    }
+    if command && not_enforced { return .Some("enforcement is a command or not_enforced with its reason, not both") }
+    if !command && !not_enforced {
+        return .Some("enforcement names the command that fails when the decision is broken, or not_enforced with why no check can hold it")
+    }
+    .None
+}
+
+priv fn sc_doc_warnings(text: str, found: Vec<(str, str)>, block: DocBlock) -> Vec<str> {
+    let warnings: Vec<str> = []
+    let chosen = block.chosen.trim()
+    for option in block.options {
+        let name = option.name.trim()
+        if name != chosen && !sc_filled(option.set_aside) {
+            warnings.push("option $name does not say why it was set aside")
+        }
+    }
+    if sc_section(found, "Options considered") is .Some(body) {
+        let discussed = std.text.lower(body)
+        for option in block.options {
+            let name = option.name.trim()
+            if !discussed.contains(std.text.lower(name)) {
+                warnings.push("option $name is not discussed under Options considered")
+            }
+        }
+    }
+    if sc_section(found, "Decision") is .Some(body) {
+        let hits = hedges_in(sc_words(std.text.lower(body)))
+        if !hits.is_empty() {
+            warnings.push("the decision hedges (${std.text.join(hits, ", ")}): state what is decided")
+        }
+    }
+    if text.len() > LONG_DOC_BYTES {
+        warnings.push("the doc is over ${LONG_DOC_BYTES / 1024} KiB: cut what a reader does not need to decide")
+    }
+    warnings
+}
+
+/// `## ` sections outside code fences, as (heading, body); the heading keeps its spelling. The
+/// `forge.doc/v1` fence belongs to no section, so a readiness change rewrites none.
+priv fn sc_sections(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let fence: Option<str> = .None
+    for line in text.lines() {
+        let marker = line.trim_start().starts_with("```")
+        if fence is .Some(open) {
+            let block = open.clone()
+            block.push(line)
+            block.push("\n")
+            fence = .None
+            if !marker {
+                fence = .Some(block)
+            } else if !block.contains(DOC_SCHEMA) && !out.is_empty() {
+                let last = out.len() - 1
+                out[last].1.push(block)
+            }
+            continue
+        }
+        if marker {
+            fence = .Some("$line\n")
+            continue
+        }
+        if line.starts_with("## ") {
+            out.push((line[3..].trim(), ""))
+            continue
+        }
+        if line.starts_with("# ") { continue }
+        if !out.is_empty() {
+            let last = out.len() - 1
+            out[last].1.push(line)
+            out[last].1.push("\n")
+        }
+    }
+    if fence is .Some(block) && !block.contains(DOC_SCHEMA) && !out.is_empty() {
+        let last = out.len() - 1
+        out[last].1.push(block)
+    }
+    out
+}
+
+priv fn sc_section(found: Vec<(str, str)>, name: str) -> Option<str> {
+    let lower = std.text.lower(name)
+    for s in found {
+        if std.text.lower(s.0).starts_with(lower) { return .Some(s.1.clone()) }
+    }
+    .None
+}
+
+/// Headings with trimmed bodies, sorted, a repeated heading keeping its last body.
+priv fn sc_section_map(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for s in sc_sections(text) {
+        let replaced = false
+        for i in 0..out.len() {
+            if out[i].0 == s.0 {
+                out[i] = (s.0.clone(), s.1.trim())
+                replaced = true
+            }
+        }
+        if !replaced { out.push((s.0.clone(), s.1.trim())) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn sc_lookup(map: Vec<(str, str)>, key: str) -> Option<str> {
+    for e in map {
+        if e.0 == key { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+/// The sections `new` adds, removes or rewrites against `old`, by heading.
+pub fn sections_diff(old: str, new: str) -> CriteriaDiff {
+    let before = sc_section_map(old)
+    let after = sc_section_map(new)
+    let diff = CriteriaDiff {}
+    for e in after {
+        match sc_lookup(before, e.0) {
+            .None => diff.added.push(e.0.clone())
+            .Some(body) => if body != e.1 { diff.changed.push(e.0.clone()) }
+        }
+    }
+    for e in before {
+        if sc_lookup(after, e.0).is_none() { diff.removed.push(e.0.clone()) }
+    }
+    diff
+}

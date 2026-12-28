@@ -1,0 +1,16 @@
+namespace daemon
+
+test "check write paths expand the home and drop what is missing or relative" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-spec-writes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cargo"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, "abs"))?
+        let configured: Vec<str> = ["~/.cargo", "~/.rustup", "~", "~other/.cargo", "relative/dir", std.path.join(home, "abs")]
+        let expected: Vec<str> = [std.path.join(home, ".cargo"), home.clone(), std.path.join(home, "abs")]
+        assert check_write_paths(configured, .Some(home)) == expected
+        let without: Vec<str> = []
+        assert check_write_paths(["~/.cargo"], .None) == without
+    }
+}

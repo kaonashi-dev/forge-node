@@ -1,0 +1,397 @@
+namespace proto
+
+// The prompts Forge hands each spec-run agent once the gate before it has passed.
+
+/// What every stage prompt of one run shares.
+@derive(Eq, Show)
+pub struct StageContext {
+    pub id: str
+    pub name: str
+    /// The run's directory, absolute.
+    pub dir: str
+    pub tools: Tools
+}
+
+priv fn sp_path(ctx: StageContext, file: str) -> str {
+    let dir = ctx.dir.clone()
+    "${dir}/${file}"
+}
+
+priv fn sp_save(ctx: StageContext, kind: str) -> str {
+    let id = ctx.id.clone()
+    let ctl = ctx.tools.ctl.clone()
+    match ctx.tools.surface {
+        .Mcp => "`spec_save` (run ${id}, kind ${kind}, file: the path you wrote)"
+        .Cli => "`${ctl} --json spec save ${id} --kind ${kind} --file <${kind} file>`"
+    }
+}
+
+priv fn sp_report_tool(ctx: StageContext) -> str {
+    let id = ctx.id.clone()
+    let ctl = ctx.tools.ctl.clone()
+    match ctx.tools.surface {
+        .Mcp => "`spec_report` (run ${id}, file: the report you wrote, artifact_url when you published one)"
+        .Cli => "`${ctl} --json spec report ${id} --file <report file> [--artifact-url <url>]`"
+    }
+}
+
+priv fn sp_round_tool(ctx: StageContext) -> str {
+    let id = ctx.id.clone()
+    let ctl = ctx.tools.ctl.clone()
+    match ctx.tools.surface {
+        .Mcp => "`spec_round` (run ${id}, file: your numbered findings), or with accept true to accept the current task"
+        .Cli => "`${ctl} --json spec round ${id} --file <findings file>`, or `${ctl} --json spec round ${id} --accept` to accept the current task"
+    }
+}
+
+priv fn sp_inbox(ctx: StageContext) -> str { ctx.tools.tool("inbox", "inbox") }
+
+priv fn sp_answer(ctx: StageContext) -> str {
+    let ctl = ctx.tools.ctl.clone()
+    match ctx.tools.surface {
+        .Mcp => "`send_message` (to session:<coder id>)"
+        .Cli => "`${ctl} --json send --to session:<coder id> '...'`"
+    }
+}
+
+const PLAN_BLOCK: str = """
+    ```json
+    {"schema": "forge.spec_plan/v1",
+     "steps": [{"id": "S1", "criteria": ["AC-1", "AC-3"], "files": ["src/x.rs"],
+                 "check": {"command": "cargo test -p x name -- --exact", "expect": "exit 0"},
+                 "checks": {"AC-3": {"command": "cargo test -p x other -- --exact", "expect": "exit 0"}}},
+                {"id": "S2", "criteria": ["AC-2"], "manual": "what the person does and sees"}],
+     "gate": {"command": "scripts/dev check"},
+     "tasks": []}
+    ```
+    """
+
+/// Stage 2, for the planner after G1.
+pub fn plan_stage_prompt(ctx: StageContext, gate_action: Option<str>, route: Route) -> str {
+    let gate = match gate_action {
+        .Some(command) => "the project's gate action, `${command}`. Forge runs it; leave `gate` out of the block."
+        .None => "propose one as `gate`, deduced from AGENTS.md, the Makefile or the CI, with the exact command. The person approves it at the plan gate."
+    }
+    let tasks = if route == .Full {
+        """
+
+            - This is the full route: split the plan into `tasks`, one per capability, each with `id`, `title`, the `criteria` it covers and the earlier task ids it waits for in `after`. Forge runs them in order, each with its own coder rounds.
+            """
+    } else {
+        ""
+    }
+    let id = ctx.id.clone()
+    let name = ctx.name.clone()
+    let spec = sp_path(ctx, "spec.md")
+    let research = sp_save(ctx, "research")
+    let graph = ctx.tools.graph()
+    let plan = sp_save(ctx, "plan")
+    """
+        You are the planner of spec run ${id} (${name}) in Forge. You own the plan and the review; a coder Forge launches writes the code. Until the person approves your plan you only read: do not edit files and do not launch agents, Forge refuses it.
+
+        ${POWER_OF_THE_SIMPLE}
+        ${SMALLEST_COMPLETE_CHANGE}
+        ${PRINCIPLES}
+        ## 2. Research and plan
+
+        The approved spec is ${spec}. Read all of it.
+        - Research first: facts with file:line, no proposals. ${EVIDENCE} Save it with ${research}.
+        - For each function a criterion touches, ask the project's codebase graph who calls it and what it calls with ${graph}, and note every caller with file:line: those are the places the change can break.
+        - Then the plan, in vertical slices: each step names the criteria (AC-n) it serves, the files it changes, the public contracts it adds, changes or removes (signatures, wire messages, schemas and migrations, config keys, text a person reads, test cases), its automatic check (exact command and expected result) and a manual check only when nothing can be automated.
+        - Every step leaves something that works and keeps the gate green; the first runs the happy path end to end, and edge cases and validation follow. A new dependency or migration is its own step.
+        - Before saving, build the table AC → step → check. Do not save while a criterion has no step or a step serves no criterion; Forge repeats that cross and refuses the plan otherwise.
+        - Forge runs each check unattended: `/bin/sh` from the root of the coder's checkout, no terminal and no prompts, 10 minutes unless the step sets `timeout_secs`, writing only inside the checkout, the temp directory and the build caches, possibly without network, and with no way to reach Forge or its tools. Exit 127 counts as not verified. Write checks that pass or fail on the criterion alone under those conditions.
+        - A criterion's check is the narrowest command that proves it, such as one exact test name; the whole suite is the gate's job. ${OWN_CHECK}
+        - Write "What we are not doing".
+        - The repository gate is the last check: ${gate}${tasks}
+        - ${QUESTIONS}
+
+        The plan is Markdown for people and ends with this block, which Forge reads; the checks it names are what Forge runs after every coder report:
+
+        ${PLAN_BLOCK}
+
+        Save the plan with ${plan} (schema `${PLAN_SCHEMA}`), then stop. The person approves the plan, asks for changes or rejects it in Forge; their text reaches you as a prompt.
+
+        """
+}
+
+/// After G2: the coder runs and the planner only answers it.
+pub fn watch_stage_prompt(ctx: StageContext, coder_session: str, workspace: str) -> str {
+    let id = ctx.id.clone()
+    let inbox = sp_inbox(ctx)
+    let answer = sp_answer(ctx)
+    let spec = sp_path(ctx, "spec.md")
+    let plan = sp_path(ctx, "plan.md")
+    """
+        Spec run ${id}: the person approved the plan and Forge started the coder, session ${coder_session}, in ${workspace}. The approved spec is ${spec} and the plan ${plan}.
+
+        - When you see "Forge: N new message(s)", read them with ${inbox} and answer what the spec and the plan answer with ${answer}. Take anything else to the person with your question tool.
+        - Never approve a permission, a command or a destructive action for the coder.
+        - Do not edit its files. Forge runs the plan's checks after its report and then sends you the review.
+
+        """
+}
+
+@derive(Eq, Show)
+pub struct ReviewInput {
+    pub ctx: StageContext
+    pub round: u32
+    pub rounds: u32
+    pub coder_session: str
+    pub workspace: str
+    pub base_commit: str
+    /// Already modified when the coder started; not part of its change.
+    pub dirty: Vec<str>
+    pub report_summary: str
+    pub report_file: Option<str>
+    pub checks: Vec<CheckRecord>
+    /// Criteria whose check failed this round and the one before.
+    pub repeated: Vec<str>
+    pub deviations: Vec<str>
+    pub publish_report: bool
+    /// None outside the full route; otherwise the task and whether another follows.
+    pub task: Option<(str, bool)>
+}
+
+priv fn sp_check_line(ctx: StageContext, check: CheckRecord) -> str {
+    let result = match check.not_verified {
+        .Some(reason) => "not run (${reason})"
+        .None => if check.timed_out {
+            "timed out"
+        } else {
+            match check.exit_code {
+                .Some(code) => "exit ${code}"
+                .None => "no exit code"
+            }
+        }
+    }
+    let sandbox = match check.not_sandboxed {
+        .Some(why) => " (not sandboxed: ${why})"
+        .None => ""
+    }
+    let criterion = check.criterion.clone()
+    let command = check.command.clone()
+    let log = sp_path(ctx, check.log)
+    "- ${criterion}: `${command}` → ${result}${sandbox}; log ${log}"
+}
+
+/// Stages 5 and 6, after Forge ran the checks of a coder report.
+pub fn review_stage_prompt(input: ReviewInput) -> str {
+    let ctx = input.ctx.clone()
+    let checks = if input.checks.is_empty() {
+        "None"
+    } else {
+        let lines: Vec<str> = []
+        for check in input.checks { lines.push(sp_check_line(ctx, check)) }
+        std.text.join(lines, """
+
+
+            """)
+    }
+    let dirty = if input.dirty.is_empty() {
+        ""
+    } else {
+        let joined = std.text.join(input.dirty, ", ")
+        " These paths were already modified before the coder started and are not its change: ${joined}."
+    }
+    let repeated = if input.repeated.is_empty() {
+        ""
+    } else {
+        let joined = std.text.join(input.repeated, ", ")
+        """
+
+            The check of ${joined} failed this round and the one before: state the premise both rounds share in one sentence and take it to the person before anything else; one option is to fix the plan and relaunch instead of patching the diff.
+
+            """
+    }
+    let deviations = if input.deviations.is_empty() {
+        ""
+    } else {
+        let joined = std.text.join(input.deviations, "; ")
+        """
+
+            Forge found deviations from the delivery chosen at the plan gate; report them: ${joined}.
+
+            """
+    }
+    let report_file = match input.report_file {
+        .Some(file) => " Its full report is ${file}."
+        .None => ""
+    }
+    let round_tool = sp_round_tool(ctx)
+    let next = match input.task {
+        .Some(task) => {
+            let title = task.0.clone()
+            if task.1 {
+                "This round covered task \"${title}\"; another task follows. When this task needs no more changes, accept it with ${round_tool} and Forge starts the next one."
+            } else {
+                "This round covered the last task, \"${title}\"."
+            }
+        }
+        .None => ""
+    }
+    let publish = if input.publish_report {
+        """
+
+            The person asked for the report as a Claude artifact as well.
+
+            ${ARTIFACT_RULES}
+            """
+    } else {
+        ""
+    }
+    let rounds_left: u32 = if input.rounds > input.round { input.rounds - input.round } else { 0 }
+    let id = ctx.id.clone()
+    let coder = input.coder_session.clone()
+    let round = input.round
+    let rounds = input.rounds
+    let workspace = input.workspace.clone()
+    let summary = orch_trim(input.report_summary)
+    let spec = sp_path(ctx, "spec.md")
+    let plan = sp_path(ctx, "plan.md")
+    let base = input.base_commit.clone()
+    let kb = ctx.tools.kb()
+    let report_tool = sp_report_tool(ctx)
+    """
+        Spec run ${id}: the coder (session ${coder}) reported round ${round} of ${rounds}, and Forge ran the plan's checks in ${workspace}.
+
+        ${POWER_OF_THE_SIMPLE}
+        ${SMALLEST_COMPLETE_CHANGE}
+        ${PRINCIPLES}
+        ## 5. Review
+
+        The coder's summary is a hint, never evidence: "${summary}".${report_file}
+        Checks Forge ran this round:
+        ${checks}
+
+        Read the spec ${spec} and the plan ${plan}, and the diff with `git -C ${workspace} diff ${base}` plus its untracked files (`git -C ${workspace} ls-files --others --exclude-standard`).${dirty}
+        - Open the log of every check that did not pass before you judge its criterion.
+        - First look for missing criteria and scope drift, then for quality.
+        - Hold the diff to the smallest complete change: new code where something the codebase already had would fit, an option or abstraction no criterion asks for, a caller, test or doc it breaks and leaves behind, and the coder's "Not checked" items.
+        ${PROVE_IT}
+        - Every finding cites file:line and an excerpt. A finding you cannot cite is not a finding.
+        - Before you classify, read the project's learned rules and false positives with ${kb}; do not raise what it marks as a false positive.
+        - Classify each one: patch (a clear fix, it goes to the coder), defer (only when the problem existed before this change; a problem the change caused is never deferred) or decision (it goes to the person with options).
+        ${repeated}${deviations}
+        ## Next
+
+        ${next}
+        - Patches and ${rounds_left} round(s) left: send the patches as numbered findings with ${round_tool}, each `N. AC-n path:line — what is wrong`, the excerpt, and the fix you expect. The coder sees only this text and the checkout. Forge starts the next coder round with them.
+        - Nothing left to patch, or no round left: write the report and save it once with ${report_tool}.
+
+        ${REPORT_FORMAT}
+        It ends with this block, which Forge checks against the approved spec, the diff and this round's checks: a met needs a check of this round that passed.
+
+        ```json
+        {"schema": "${REPORT_SCHEMA}",
+         "criteria": [{"id": "AC-1", "state": "met", "paths": ["src/x.rs:12"],
+                        "evidence": {"command": "cargo test -p x name -- --exact", "exit_code": 0, "excerpt": "1 passed"}},
+                       {"id": "AC-2", "state": "not_verified", "reason": "why, and the manual check"}],
+         "gate": {"id": "gate", "state": "met", "evidence": {"command": "scripts/dev check", "exit_code": 0, "excerpt": "ok"}},
+         "changed": ["src/x.rs:12"], "deferred": []}
+        ```
+        ${publish}
+        """
+}
+
+@derive(Eq, Show)
+pub struct CoderInput {
+    pub ctx: StageContext
+    pub round: u32
+    pub task: str
+    pub criteria: Vec<str>
+    /// Commits on its branch (delivery "commit"), otherwise none.
+    pub commit: bool
+    pub findings: Option<str>
+    /// What Forge runs after this round's report.
+    pub checks: Vec<PlannedCheck>
+}
+
+/// Stage 3, the coder's launch prompt for one round.
+pub fn coder_prompt(input: CoderInput) -> str {
+    let ctx = input.ctx.clone()
+    let ctl = ctx.tools.ctl.clone()
+    let report = match ctx.tools.surface {
+        .Mcp => "When done, or blocked, call `report` exactly once (outcome done, failed or blocked; summary: your report; result_file: a file with the full report), then stop. Questions go to the planner with `ask` and wait true."
+        .Cli => "When done, or blocked, run exactly once `${ctl} report --done|--failed|--blocked --summary \"<short report>\" --result-file <report file>`, then stop. Questions go to the planner with `${ctl} ask --wait \"<question>\"`."
+    }
+    let findings = match input.findings {
+        .Some(text) => """
+
+            ## Findings from the planner's review
+
+            Fix these first; the rest of your earlier work stays as it is in this checkout. A finding you do not fix needs its reason in your report.
+
+            ${text}
+
+            """
+        .None => ""
+    }
+    let checks = if input.checks.is_empty() {
+        ""
+    } else {
+        let lines: Vec<str> = []
+        for check in input.checks {
+            let criterion = check.criterion.clone()
+            let command = check.command.clone()
+            lines.push("- ${criterion}: `${command}`")
+        }
+        let joined = std.text.join(lines, """
+
+
+            """)
+        """
+             These are this round's, run from the root of this checkout; run them yourself before you report:
+            ${joined}
+
+            """
+    }
+    let id = ctx.id.clone()
+    let name = ctx.name.clone()
+    let round = input.round
+    let task = input.task.clone()
+    let criteria = std.text.join(input.criteria, ", ")
+    let spec = sp_path(ctx, "spec.md")
+    let plan = sp_path(ctx, "plan.md")
+    let rules = coder_rules(report, input.commit)
+    """
+        You are the coder of spec run ${id} (${name}), round ${round}. Your task: ${task}, covering ${criteria}.
+
+        Read the approved spec ${spec} and the plan ${plan} completely before you change anything. Forge runs the plan's checks after your report, so a claim without them is only a hint.${checks}
+        ${findings}
+        ${rules}
+        """
+}
+
+/// A gate decision's text as it reaches the agent, verbatim.
+pub fn reason_prompt(id: str, what: str, reason: str, then: str) -> str {
+    """
+        Forge, spec run ${id}: ${what}.
+
+        ${reason}
+
+        ${then}
+        """
+}
+
+/// Kept free in the reason for the note on what was left out.
+const SP_LEFT_OUT_NOTE_BYTES: u64 = 160
+
+/// A completed Forge Review's standing findings, nits aside, as the text of another round, within
+/// a gate reason's cap, and how many were left out; none while there is nothing to send.
+pub fn review_round_text(status: ReviewStatus, findings: Vec<Finding>) -> Option<(str, u64)> {
+    if status != .Completed { return .None }
+    let standing: Vec<Finding> = []
+    for f in findings {
+        if f.is_to_fix() { standing.push(f.clone()) }
+    }
+    if standing.is_empty() { return .None }
+    let (text, left_out) = findings_prompt(standing, MAX_REASON_BYTES - SP_LEFT_OUT_NOTE_BYTES)
+    if left_out > 0 {
+        text.push("""
+            ${left_out} more of Forge Review's findings did not fit here and were left out.
+
+            """)
+    }
+    .Some((orch_trim_end(text), left_out))
+}

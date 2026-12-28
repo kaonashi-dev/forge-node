@@ -1,0 +1,180 @@
+namespace proto
+
+pub fn SpecStage.is_gate(s: SpecStage) -> bool { s is .SpecGate | .PlanGate | .ResultGate }
+
+pub fn SpecStage.is_closed(s: SpecStage) -> bool { s is .Done | .Rejected | .Exited }
+
+/// Whether the coder may be running: every stage after G2.
+pub fn SpecStage.past_plan_gate(s: SpecStage) -> bool { s is .Executing | .Verifying | .Reviewing | .ResultGate | .Done }
+
+pub fn SpecStage.as_str(s: SpecStage) -> str {
+    match s {
+        .Drafting => "drafting"
+        .SpecGate => "spec_gate"
+        .Planning => "planning"
+        .PlanGate => "plan_gate"
+        .Executing => "executing"
+        .Verifying => "verifying"
+        .Reviewing => "reviewing"
+        .ResultGate => "result_gate"
+        .Done => "done"
+        .Rejected => "rejected"
+        .Exited => "exited"
+    }
+}
+
+pub fn DocKind.as_str(k: DocKind) -> str {
+    match k {
+        .Spec => "spec"
+        .Adr => "adr"
+        .TechDoc => "tech_doc"
+    }
+}
+
+pub fn DocKind.label(k: DocKind) -> str {
+    match k {
+        .Spec => "Spec"
+        .Adr => "ADR"
+        .TechDoc => "Technical doc"
+    }
+}
+
+pub fn CheckRecord.passed(c: CheckRecord) -> bool { c.exit_code == .Some(0) && !c.timed_out }
+
+pub fn RunOutcome.as_str(o: RunOutcome) -> str {
+    match o {
+        .Done => "done"
+        .DoneWithConcerns => "done_with_concerns"
+        .NeedsDecision => "needs_decision"
+        .Blocked => "blocked"
+    }
+}
+
+pub fn CriteriaDiff.is_empty(c: CriteriaDiff) -> bool { c.added.is_empty() && c.removed.is_empty() && c.changed.is_empty() }
+
+pub fn SpecRunView.needs_attention(v: SpecRunView) -> bool {
+    v.stage.is_gate() || (v.attention.is_some() && !v.stage.is_closed())
+}
+
+/// The latest session of `role`.
+pub fn SpecRunView.session(v: SpecRunView, role: SpecRole) -> Option<Id> {
+    let found: Option<Id> = .None
+    for s in v.sessions {
+        if s.role == role { found = .Some(s.session_id) }
+    }
+    found
+}
+
+pub fn SpecRunView.owns_session(v: SpecRunView, id: Id) -> bool {
+    for s in v.sessions {
+        if s.session_id == id { return true }
+    }
+    false
+}
+
+pub fn SpecArtifactKind.file(k: SpecArtifactKind) -> str {
+    match k {
+        .Spec => "spec.md"
+        .Research => "research.md"
+        .Plan => "plan.md"
+        .Exit => "exit.md"
+    }
+}
+
+pub fn GateKind.stage(k: GateKind) -> SpecStage {
+    match k {
+        .Spec => .SpecGate
+        .Plan => .PlanGate
+        .Result => .ResultGate
+    }
+}
+
+/// The coder's provider and effort.
+pub fn Preset.coder(p: Preset) -> (str, Option<str>) {
+    match p {
+        .Claude => ("claude", .Some("medium"))
+        .Mix => ("cursor", .None)
+    }
+}
+
+pub fn SpecSource.kind(s: SpecSource) -> str {
+    match s {
+        .ClaudeArtifact(_) => "claude_artifact"
+        .Link(_) => "link"
+        .File(_) => "file"
+        .Inline(_) => "inline"
+    }
+}
+
+pub fn SpecError.message(e: SpecError) -> str {
+    match e {
+        .Empty => "the spec is empty"
+        .MissingFile(path) => "spec file not found: $path"
+    }
+}
+
+const SM_SPEC_EXTENSIONS: [str; 4] = ["md", "markdown", "mdx", "txt"]
+
+/// `Path::extension` of `raw`: what follows the last dot of its last component, none for a dotfile.
+priv fn sm_extension(raw: str) -> Option<str> {
+    let end: u64 = raw.len()
+    while end > 0 && raw.byte(end - 1) == '/' { end -= 1 }
+    let start: u64 = end
+    while start > 0 && raw.byte(start - 1) != '/' { start -= 1 }
+    let name: str = raw[start..end]
+    if name.is_empty() || name == "." || name == ".." { return .None }
+    let dot: u64 = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == name.len() || dot == 0 { return .None }
+    let ext: str = name[dot + 1..]
+    .Some(ext.clone())
+}
+
+priv fn sm_looks_like_path(raw: str) -> bool {
+    if raw.contains("\n") { return false }
+    if raw.starts_with("/") || raw.starts_with("./") || raw.starts_with("../") || raw.starts_with("~/") { return true }
+    let .Some(ext) = sm_extension(raw) else { return false }
+    let lower = std.text.ascii_lower_str(ext)
+    for known in SM_SPEC_EXTENSIONS {
+        if lower == known { return true }
+    }
+    false
+}
+
+/// A path-like value that is not a file is an error, never a one-line inline spec.
+pub fn classify(raw: str, is_file: str -> bool) -> Result<SpecSource, SpecError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err(.Empty) }
+    if link_host(trimmed) is .Some(host) {
+        if spec_artifact_host(host) { return .Ok(.ClaudeArtifact(trimmed)) }
+        return .Ok(.Link(trimmed))
+    }
+    if is_file(trimmed) { return .Ok(.File(trimmed)) }
+    if sm_looks_like_path(trimmed) { return .Err(.MissingFile(trimmed)) }
+    .Ok(.Inline(trimmed))
+}
+
+/// The planner's effort, when the provider's effort spec offers it.
+pub fn planner_effort(effort: Option<EffortSpec>) -> Option<str> {
+    let .Some(spec) = effort else { return .None }
+    for level in spec.allowed {
+        if level == PLANNER_EFFORT { return .Some(PLANNER_EFFORT) }
+    }
+    .None
+}
+
+/// Why this provider cannot take this role's launch, checked before a planner starts rather than
+/// by the daemon halfway through a run. The provider's descriptor arrives as its parts.
+pub fn agent_refusal(supports_initial_prompt: bool, offers_model: bool, effort_spec: Option<EffortSpec>, effort: Option<str>, model: Option<str>) -> Option<str> {
+    if !supports_initial_prompt { return .Some("cannot take a prompt at launch") }
+    if model.is_some() && !offers_model { return .Some("does not support model selection") }
+    let .Some(wanted) = effort else { return .None }
+    let .Some(spec) = effort_spec else { return .Some("does not support effort selection") }
+    if !spec.allowed.contains(wanted) {
+        return .Some("has no effort $wanted; it offers ${std.text.join(spec.allowed, ", ")}")
+    }
+    if spec.spelling == .ModelSuffix && model.is_none() { return .Some("needs a model to apply an effort") }
+    .None
+}

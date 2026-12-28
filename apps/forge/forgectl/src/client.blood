@@ -1,0 +1,353 @@
+namespace forgectl
+
+// A blocking daemon connection for a command-line process: one socket, a request at a time, and
+// the events that arrive meanwhile queued in order. The queue holds what `client::Client`'s
+// channel holds; past that many events the connection is dropped, so a caller that stopped
+// listening reconnects for fresh state instead of reading a backlog.
+
+const HANDSHAKE_NS: u64 = 5_000_000_000
+const EVENT_QUEUE: u64 = 64
+const READ_CHUNK: u64 = 65536
+
+pub enum ClientError {
+    Io(std.sys.IoError)
+    HandshakeTimeout
+    VersionMismatch { expected: u64, got: u64 }
+    HandshakeRejected { reason: str }
+    Disconnected
+    Timeout
+    Codec { reason: str }
+    Protocol(Refusal)
+}
+
+/// A daemon refusal: `ProtocolError` with its code's variant name.
+pub struct Refusal {
+    pub code: str
+    pub message: str
+    pub details: Option<str>
+}
+
+/// `ClientError`'s `Display`.
+pub fn ClientError.text(e: ClientError) -> str {
+    match e {
+        .Io(_) => "i/o error talking to the daemon"
+        .HandshakeTimeout => "the daemon did not answer the handshake within 5 s"
+        .VersionMismatch { expected, got } => "protocol version mismatch: client speaks $expected, daemon requires $got"
+        .HandshakeRejected { reason } => "daemon rejected the handshake: $reason"
+        .Disconnected => "the connection to the daemon is closed"
+        .Timeout => "the request timed out"
+        .Codec { reason } => reason.clone()
+        .Protocol(r) => "${r.code}: ${r.message}"
+    }
+}
+
+/// A successful reply: its body as JSON, and the frame to decode it typed from.
+pub struct Answer {
+    pub body: J
+    pub raw: Vec<u8>
+}
+
+priv enum Incoming {
+    HelloAck { version: u64, daemon_version: str }
+    HelloReject { version: u64 }
+    Reply { id: u64, ok: bool, body: J, refusal: Refusal }
+    Event(J)
+    Other
+}
+
+pub linear struct Client {
+    priv fd: Option<std.os.Fd> = .None
+    priv raw_fd: i32 = -1
+    priv decoder: proto.FrameDecoder = proto.FrameDecoder.new()
+    priv next_id: u64 = 1
+    priv connected: bool = true
+    priv events: Vec<J> = []
+    priv frames: Vec<Vec<u8>> = []
+    pub protocol_version: u64 = 0
+    pub daemon_version: str = ""
+}
+
+pub enum EventStep {
+    Event(J)
+    Deadline
+    Closed
+}
+
+priv fn deadline_in(ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if ns > std.u64.MAX - now { std.u64.MAX } else { now + ns }
+}
+
+/// Connect, say hello as a CLI client and read the answer within the handshake budget.
+pub fn Client.connect(path: str, hello: proto.Hello) -> Client needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { ClientError } {
+    Client.connect_by(path, hello, deadline_in(HANDSHAKE_NS))?
+}
+
+pub fn Client.connect_by(path: str, hello: proto.Hello, deadline: u64) -> Client needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { ClientError } {
+    let opened = try std.os.unix_connect(path)
+    let fd = match move opened {
+        .Ok(fd) => move fd
+        .Err(e) => fail .Io(std.sys.io_of(e.code, path))
+    }
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let c = Client { fd: .Some(move fd), raw_fd: raw }
+    let shaken: Result<(), ClientError> = try c.handshake(hello, deadline)
+    match move shaken {
+        .Ok(_) => move c
+        .Err(e) => {
+            c.close()
+            fail e
+        }
+    }
+}
+
+priv fn Client.handshake(mut c: Client, hello: proto.Hello, deadline: u64) needs { std.sys.Net, std.sys.Poll } fails { ClientError } {
+    c.send(proto.ClientMessage.Hello(hello.clone()))?
+    loop {
+        if c.frames.is_empty() {
+            if !c.fill(deadline)? { fail .HandshakeTimeout }
+            continue
+        }
+        let frame = c.frames.remove(0) ?? []
+        match decode_incoming(frame)? {
+            .HelloAck { version, daemon_version } => {
+                if version != proto.PROTOCOL_VERSION.to_u64() {
+                    fail .VersionMismatch { expected: proto.PROTOCOL_VERSION.to_u64(), got: version }
+                }
+                c.protocol_version = version
+                c.daemon_version = daemon_version.clone()
+                return
+            }
+            .HelloReject { version } => fail .VersionMismatch { expected: proto.PROTOCOL_VERSION.to_u64(), got: version }
+            .Reply { .. } | .Event(_) => fail .HandshakeRejected { reason: "daemon sent a non-handshake message before HelloAck" }
+            .Other => fail .HandshakeRejected { reason: "daemon sent an unrecognized message before HelloAck" }
+        }
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+priv fn Client.drop_connection(mut c: Client) needs { std.sys.Net } {
+    c.connected = false
+    if move std.mem.replace(mut c.fd, .None) is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+priv fn Client.send(mut c: Client, message: proto.ClientMessage) needs { std.sys.Net } fails { ClientError } {
+    let encoded: Result<Vec<u8>, proto.ProtocolCodecError> = try proto.encode_frame(message)
+    let frame = match move encoded {
+        .Ok(bytes) => move bytes
+        .Err(e) => fail .Codec { reason: codec_text(e) }
+    }
+    let .Some(fd) = c.fd else { fail .Disconnected }
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, frame)
+    if sent is .Err(e) {
+        let err = e.clone()
+        c.drop_connection()
+        fail .Io(err)
+    }
+}
+
+priv fn codec_text(e: proto.ProtocolCodecError) -> str {
+    match e {
+        .Encode { reason } => "failed to encode message: $reason"
+        .Decode { reason } => "failed to decode message: $reason"
+        .FrameTooLarge { size, max } => "frame of $size bytes exceeds the $max byte limit"
+        .Incomplete { needed } => "incomplete frame: $needed more bytes needed"
+    }
+}
+
+/// Waits for bytes until `deadline` and queues every whole frame they complete; false at the
+/// deadline. A closed or failed socket drops the connection.
+priv fn Client.fill(mut c: Client, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { ClientError } {
+    let .Some(fd) = c.fd else { fail .Disconnected }
+    let now = std.perf.now_ns()
+    let wait: u64 = if deadline > now { deadline - now } else { 0 }
+    let ready = poll_readable(c.raw_fd, wait)
+    if !ready { return false }
+    let chunk = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, READ_CHUNK)
+    match got {
+        .Ok(n) => {
+            if n == 0 {
+                c.drop_connection()
+                fail .Disconnected
+            }
+            c.decoder.push(chunk.view_of())
+        }
+        .Err(e) => {
+            if e.kind is .WouldBlock { return true }
+            let err = e.clone()
+            c.drop_connection()
+            fail .Io(err)
+        }
+    }
+    loop {
+        let next: Result<Option<Vec<u8>>, proto.ProtocolCodecError> = try c.decoder.next_frame()
+        match move next {
+            .Ok(.Some(frame)) => c.frames.push(frame)
+            .Ok(.None) => break
+            .Err(e) => {
+                let reason = codec_text(e)
+                c.drop_connection()
+                fail .Codec { reason }
+            }
+        }
+    }
+    true
+}
+
+priv fn poll_readable(raw: i32, wait_ns: u64) -> bool needs { std.sys.Poll } {
+    let ready: Result<bool, std.sys.IoError> = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = []
+        let n = std.sys.Poll.wait(mut p, mut out, .Some(wait_ns))?
+        std.sys.Poll.close(mut p) ?? ()
+        n > 0
+    }
+    ready.ok() ?? true
+}
+
+priv fn decode_incoming(frame: Vec<u8>) -> Incoming fails { ClientError } {
+    let parsed: Result<msgpack.Doc, msgpack.Error> = try msgpack.Doc.decode(frame)
+    let d = match move parsed {
+        .Ok(doc) => move doc
+        .Err(e) => fail .Codec { reason: "failed to decode message: malformed MessagePack at byte ${e.at}" }
+    }
+    let root = d.root()
+    if d.kind(root) != .Map || d.len(root) != 1 { return .Other }
+    let it = d.map_iter(root)
+    let .Some((k, v)) = it.next() else { return .Other }
+    let name = d.as_str(k) ?? ""
+    match name {
+        "HelloAck" => .HelloAck {
+            version: mp_u64(d, d.get(v, "protocol_version"))
+            daemon_version: mp_str(d, d.get(v, "daemon_version"))
+        }
+        "HelloReject" => .HelloReject { version: mp_u64(d, d.get(v, "daemon_protocol_version")) }
+        "Event" => .Event(J.from_msgpack(d, v))
+        "Response" => {
+            let id = mp_u64(d, d.get(v, "request_id"))
+            let .Some(body) = d.get(v, "body") else { return .Other }
+            if d.kind(body) != .Map || d.len(body) != 1 { return .Other }
+            let bit = d.map_iter(body)
+            let .Some((bk, bv)) = bit.next() else { return .Other }
+            if d.as_str(bk) == .Some("Ok") {
+                return .Reply { id, ok: true, body: J.from_msgpack(d, bv), refusal: Refusal { code: "", message: "", details: .None } }
+            }
+            let err = J.from_msgpack(d, bv)
+            let code = match err.at("code") {
+                .Str(s) => s.clone()
+                other => other.compact()
+            }
+            .Reply { id, ok: false, body: .Null, refusal: Refusal { code, message: err.str_at("message") ?? "", details: err.str_at("details") } }
+        }
+        _ => .Other
+    }
+}
+
+/// Send `body` and wait up to `timeout_ns` for its answer, queueing events meanwhile.
+pub fn Client.request(mut c: Client, body: proto.Request, timeout_ns: u64) -> Answer needs { std.sys.Net, std.sys.Poll } fails { ClientError } {
+    if !c.connected { fail .Disconnected }
+    let id = c.next_id
+    c.next_id += 1
+    c.send(proto.ClientMessage.Request { request_id: id, body: body.clone() })?
+    let deadline = deadline_in(timeout_ns)
+    loop {
+        while !c.frames.is_empty() {
+            let frame = c.frames.remove(0) ?? []
+            match decode_incoming(frame.clone())? {
+                .Reply { id: got, ok, body, refusal } => {
+                    if got == id {
+                        if ok { return Answer { body: body.clone(), raw: frame } }
+                        fail .Protocol(refusal.clone())
+                    }
+                }
+                .Event(e) => c.queue_event(e.clone())?
+                _ => ()
+            }
+        }
+        if !c.connected { fail .Disconnected }
+        if !c.fill(deadline)? { fail .Timeout }
+    }
+}
+
+priv fn Client.queue_event(mut c: Client, move event: J) needs { std.sys.Net } fails { ClientError } {
+    if c.events.len() >= EVENT_QUEUE {
+        c.drop_connection()
+        fail .Disconnected
+    }
+    c.events.push(event)
+}
+
+/// The next event, waiting until `deadline`. Events already queued are delivered after a
+/// disconnect; only then does the stream report `Closed`.
+pub fn Client.next_event(mut c: Client, deadline: u64) -> EventStep needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if !c.events.is_empty() {
+            return .Event(c.events.remove(0) ?? .Null)
+        }
+        if !c.frames.is_empty() {
+            let frame = c.frames.remove(0) ?? []
+            let decoded: Result<Incoming, ClientError> = try decode_incoming(frame)
+            match decoded {
+                .Ok(.Event(e)) => {
+                    let queued: Result<(), ClientError> = try c.queue_event(e.clone())
+                    if queued.is_err() { return .Closed }
+                }
+                .Ok(_) => ()
+                .Err(_) => {
+                    c.drop_connection()
+                    return .Closed
+                }
+            }
+            continue
+        }
+        if !c.connected { return .Closed }
+        let filled: Result<bool, ClientError> = try c.fill(deadline)
+        match filled {
+            .Ok(true) => ()
+            .Ok(false) => return .Deadline
+            .Err(_) => ()
+        }
+    }
+}
+
+/// Drop every event that has arrived so far.
+pub fn Client.drain(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
+    while c.connected {
+        let filled: Result<bool, ClientError> = try c.fill(std.perf.now_ns())
+        if !(filled.ok() ?? false) { break }
+    }
+    while !c.frames.is_empty() {
+        let frame = c.frames.remove(0) ?? []
+        let _ = try decode_incoming(frame)
+    }
+    c.events.clear()
+}
+
+/// The answer's body decoded as the protocol's `Response`.
+pub fn answer_response(a: Answer) -> Option<proto.Response> {
+    let decoded: Result<proto.DaemonMessage, proto.ProtocolCodecError> = try proto.decode_payload<proto.DaemonMessage>(a.raw)
+    match move decoded {
+        .Ok(.Response { body: .Ok(r), .. }) => .Some(r)
+        _ => .None
+    }
+}
+
+priv fn mp_u64(d: msgpack.Doc, n: Option<msgpack.Node>) -> u64 {
+    match n {
+        .Some(node) => d.as_uint64(node) ?? 0
+        .None => 0
+    }
+}
+
+priv fn mp_str(d: msgpack.Doc, n: Option<msgpack.Node>) -> str {
+    match n {
+        .Some(node) => d.as_str(node) ?? ""
+        .None => ""
+    }
+}

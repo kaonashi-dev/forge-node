@@ -1,0 +1,118 @@
+/// Daemon log: `$logs/daemon.<date>.log` plus stderr. Lines carry the shape of what happened,
+/// never terminal content, keystrokes or environment values.
+namespace daemon
+
+pub const LEVEL_ERROR: u8 = 1
+pub const LEVEL_WARN: u8 = 2
+pub const LEVEL_INFO: u8 = 3
+pub const LEVEL_DEBUG: u8 = 4
+pub const LEVEL_TRACE: u8 = 5
+
+/// Plain data, so a worker thread logs through the same descriptor: each line is one `O_APPEND`
+/// write and lines from two threads never interleave.
+@derive(Copy)
+pub struct Log {
+    pub fd: i32 = -1
+    pub level: u8 = LEVEL_INFO
+}
+
+pub fn level_of(name: view str) -> u8 {
+    match name {
+        "trace" => LEVEL_TRACE
+        "debug" => LEVEL_DEBUG
+        "warn" => LEVEL_WARN
+        "error" => LEVEL_ERROR
+        _ => LEVEL_INFO
+    }
+}
+
+priv fn level_name(level: u8) -> str {
+    match level {
+        1 => "ERROR"
+        2 => " WARN"
+        4 => "DEBUG"
+        5 => "TRACE"
+        _ => " INFO"
+    }
+}
+
+/// Daily files kept, today's included, as the Rust daemon's appender keeps them.
+pub const LOG_FILES_KEPT: u64 = 5
+pub const DAY_NS: u64 = 86_400_000_000_000
+
+/// `daemon.<date>.log` for the UTC day of `wall`.
+pub fn log_file_name(wall: std.time.Timestamp) -> str {
+    let stamp = std.time.format_rfc3339(wall)
+    let date: view str = stamp[..10]
+    "daemon.$date.log"
+}
+
+/// Nanoseconds from `wall` to the next UTC midnight, when the file rotates.
+pub fn until_next_day_ns(wall: std.time.Timestamp) -> u64 {
+    if wall.ns < 0 { return DAY_NS }
+    DAY_NS - wall.ns.to_u64() % DAY_NS
+}
+
+priv fn is_log_name(name: str) -> bool {
+    name.len() == 21 && name.starts_with("daemon.") && name.ends_with(".log") && name.byte(11) == '-' && name.byte(14) == '-'
+}
+
+/// Deletes the oldest daily files past `keep`; the date in the name orders them.
+pub fn prune_logs(dir: str, keep: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .File && is_log_name(e.name) { names.push(e.name.clone()) } }
+    if names.len() <= keep { return }
+    names.sort()
+    for i in 0..names.len() - keep { let _ = try std.sys.Fs.remove(std.path.join(dir, names[i])) }
+}
+
+priv fn open_log_file(dir: str) -> Option<i32> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let path = std.path.join(dir, log_file_name(std.sys.Clock.wall()))
+    let fd = std.os.open(path, std.sys.open_flags(.Append), 384) catch { std.os.Errno { .. } => return .None }
+    .Some(std.os.into_raw(move fd))
+}
+
+/// Opens today's file under `dir`; a log that cannot be opened leaves stderr only.
+pub fn Log.open(dir: str, level_text: str) -> Log needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env } {
+    let override = non_empty(std.sys.Env.var("RUST_LOG"))
+    let level = level_of(override ?? level_text)
+    let .Some(fd) = open_log_file(dir) else { return Log { level } }
+    prune_logs(dir, LOG_FILES_KEPT)
+    Log { fd, level }
+}
+
+/// Points the log's descriptor at today's file. Every copy of `Log` holds the same descriptor
+/// number, so `dup2` moves workers and the reactor over together.
+pub fn Log.rotate(l: Log, dir: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Posix } {
+    if l.fd < 0 { return }
+    let .Some(fresh) = open_log_file(dir) else { return }
+    let _ = Posix.dup2(fresh, l.fd)
+    std.os.close_quiet(std.os.from_raw(fresh))
+    prune_logs(dir, LOG_FILES_KEPT)
+}
+
+pub fn Log.enabled(l: Log, level: u8) -> bool { level <= l.level }
+
+pub fn Log.write(l: Log, level: u8, message: view str) needs { std.sys.Clock, std.os.Libc } {
+    if level > l.level { return }
+    let line = "${std.time.format_rfc3339(std.sys.Clock.wall())} ${level_name(level)} forge_daemon: $message\n"
+    let bytes = std.bytes.of_str(line)
+    if l.fd >= 0 { let _ = try std.os.write_raw_all(l.fd, bytes) }
+    let _ = try std.os.write_raw_all(2, bytes)
+}
+
+pub fn Log.error(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_ERROR, message) }
+pub fn Log.warn(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_WARN, message) }
+pub fn Log.info(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_INFO, message) }
+pub fn Log.debug(l: Log, message: view str) needs { std.sys.Clock, std.os.Libc } { l.write(LEVEL_DEBUG, message) }
+
+pub fn Core.schedule_log_rotation(mut core: Core) needs { std.sys.Clock } {
+    core.timers.push(Timer { at: std.sys.Clock.now() + until_next_day_ns(std.sys.Clock.wall()), kind: .RotateLog })
+}
+
+pub fn Core.rotate_log(mut core: Core) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Posix } {
+    core.log.rotate(core.paths.logs)
+    core.schedule_log_rotation()
+}

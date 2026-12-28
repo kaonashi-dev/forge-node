@@ -1,0 +1,76 @@
+namespace term
+
+priv fn scan_clears(bytes: str) -> bool {
+    let s = EscapeScan.new()
+    s.feed(bytes[..])
+    s.cleared
+}
+
+test "finds ED 3 and RIS" {
+    assert scan_clears("\x1b[3J")
+    assert scan_clears("\x1b[2J\x1b[3J\x1b[H")
+    assert scan_clears("\x1b[3;1J")
+    assert scan_clears("\x1b[003J")
+    assert scan_clears("text\x1bc")
+}
+
+test "ignores clears that keep history" {
+    assert !scan_clears("\x1b[J\x1b[0J\x1b[1J\x1b[2J")
+    assert !scan_clears("\x1b[?3J")
+    assert !scan_clears("\x1b[13J\x1b[1;3J")
+    assert !scan_clears("\x1b[3K\x1b[3m")
+    assert !scan_clears("plain 3J and c")
+    assert !scan_clears("\x1b[3\x18J")
+    assert !scan_clears("\x1b[3 J")
+}
+
+test "an escape split across reads still counts" {
+    let s = EscapeScan.new()
+    s.feed("out\x1b"[..])
+    assert !s.cleared
+    s.feed("[3"[..])
+    assert !s.cleared
+    s.feed("J"[..])
+    assert s.cleared
+}
+
+test "DECSCUSR records the cursor style and RIS restores the default" {
+    let s = EscapeScan.new()
+    assert s.cursor_style == 0
+    s.feed("\x1b[2 q"[..])
+    assert s.cursor_style == 2
+    s.feed("\x1b[5 q"[..])
+    assert s.cursor_style == 5
+    s.feed("\x1b[9 q"[..])
+    assert s.cursor_style == 5
+    s.feed("\x1b[?4 q\x1b[4q"[..])
+    assert s.cursor_style == 5
+    s.feed("\x1b[ q"[..])
+    assert s.cursor_style == 0
+    s.feed("\x1b[3 q\x1bc"[..])
+    assert s.cursor_style == 0
+}
+
+test "an OSC 52 write split across reads lands once it ends" {
+    let s = EscapeScan.new()
+    s.feed("\x1b]52;c;aGVs"[..])
+    assert s.clipboard.is_none()
+    s.feed("bG8=\x1b\\"[..])
+    assert s.clipboard == .Some("hello")
+}
+
+test "an OSC 52 with no selection means the clipboard" {
+    let s = EscapeScan.new()
+    s.feed("\x1b]52;;aGk=\x07"[..])
+    assert s.clipboard == .Some("hi")
+}
+
+test "malformed or aborted clipboard writes set nothing" {
+    let s = EscapeScan.new()
+    s.feed("\x1b]52;c;not base64!\x07"[..])
+    s.feed("\x1b]52;c;aGVsbG8=\x18\x07"[..])
+    s.feed("\x1b]52;c\x07"[..])
+    s.feed("\x1b]520;c;aGVsbG8=\x07"[..])
+    s.feed("\x1b]2;52;c;aGVsbG8=\x07"[..])
+    assert s.clipboard.is_none()
+}

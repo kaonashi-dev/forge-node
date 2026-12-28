@@ -1,0 +1,112 @@
+namespace proto
+
+const SC_ADR: str = "# ADR: cache the transcript scan\n\n## Context\nEvery snapshot rescans 201 MB of transcripts (measured: crates/daemon/src/core.rs:10).\n\n## Options considered\n| Option | Cost | Set aside because |\n|---|---|---|\n| Keep the scan | 0 | every Cmd+T pays it |\n| TTL cache | small | chosen |\n\n## Decision\nWe cache the scan for 10 s, keyed on the scanned roots.\n\n## Consequences\nSnapshots stop scanning; a new transcript shows up within 10 s.\n\n## Enforcement\n`cargo test -p daemon cache_` fails when a snapshot scans twice.\n\n## Examples\nGood: the key fingerprints the roots. Bad: the key fingerprints the result.\n\n## Assumptions\n- The roots change only when a project is added (inferred).\n\n## Out of scope\nWatching the transcript directories.\n\n```json\n{\"schema\": \"forge.doc/v1\", \"kind\": \"adr\", \"status\": \"proposed\", \"sets_rule\": true,\n \"readiness\": {\"context\": \"clear\", \"options\": \"clear\", \"decision\": \"clear\",\n               \"consequences\": \"partial\", \"enforcement\": \"clear\", \"terminology\": \"clear\"},\n \"options\": [{\"name\": \"Keep the scan\", \"set_aside\": \"every Cmd+T pays it\"},\n             {\"name\": \"TTL cache\"}],\n \"chosen\": \"TTL cache\",\n \"enforcement\": {\"command\": \"cargo test -p daemon cache_\"}}\n```\n"
+
+priv fn sc_doc_ok(r: Result<CheckedDoc, Vec<str>>) -> Option<CheckedDoc> {
+    match r {
+        .Ok(c) => .Some(c.clone())
+        .Err(_) => .None
+    }
+}
+
+priv fn sc_doc_errors(r: Result<CheckedDoc, Vec<str>>) -> Vec<str> {
+    match r {
+        .Ok(_) => []
+        .Err(e) => e.clone()
+    }
+}
+
+test "a complete ADR passes and names its enforcement program" {
+    let .Some(checked) = sc_doc_ok(check_doc(.Adr, SC_ADR)) else {
+        assert false
+        return
+    }
+    assert checked.warnings.is_empty()
+    assert checked.enforcement_program == .Some("cargo")
+    assert checked.block.status == .Some(AdrStatus.Proposed)
+    assert doc_block(SC_ADR) == .Some(checked.block.clone())
+}
+
+test "one option, a foreign chosen and a missing rating are refused together" {
+    let text = SC_ADR
+        .replace("[{\"name\": \"Keep the scan\", \"set_aside\": \"every Cmd+T pays it\"},\n             {\"name\": \"TTL cache\"}]", "[{\"name\": \"TTL cache\"}]")
+        .replace("\"chosen\": \"TTL cache\"", "\"chosen\": \"LRU\"")
+        .replace("\"terminology\": \"clear\"", "\"terminology\": \"missing\"")
+    let errors = sc_doc_errors(check_doc(.Adr, text))
+    assert sc_any(errors, "at least two options")
+    assert sc_any(errors, "chosen (LRU)")
+    assert sc_any(errors, "terminology is Missing")
+}
+
+test "an ADR needs enforcement, examples for a rule and every section" {
+    let text = SC_ADR
+        .replace("\"enforcement\": {\"command\": \"cargo test -p daemon cache_\"}", "\"supersedes\": []")
+        .replace("## Examples\n", "## Samples\n")
+        .replace("## Consequences\n", "## Effects\n")
+    let errors = sc_doc_errors(check_doc(.Adr, text))
+    assert sc_any(errors, "enforcement names the command")
+    assert sc_any(errors, "## Examples")
+    assert sc_any(errors, "no `## Consequences`")
+}
+
+test "a block of another kind or an unknown category is refused" {
+    let text = SC_ADR.replace("\"kind\": \"adr\"", "\"kind\": \"tech_doc\"")
+    assert sc_any(sc_doc_errors(check_doc(.Adr, text)), "this run drafts adr")
+    let text = SC_ADR.replace("\"context\": \"clear\"", "\"scope\": \"clear\"")
+    let errors = sc_doc_errors(check_doc(.Adr, text))
+    assert sc_any(errors, "context is left out")
+    assert sc_any(errors, "scope is not a category")
+}
+
+test "an unexplained option, an undiscussed one and a hedge are warnings" {
+    let text = SC_ADR
+        .replace(", \"set_aside\": \"every Cmd+T pays it\"", "")
+        .replace("| Keep the scan | 0 | every Cmd+T pays it |\n", "")
+        .replace("We cache the scan", "We might cache the scan")
+    let .Some(checked) = sc_doc_ok(check_doc(.Adr, text)) else {
+        assert false
+        return
+    }
+    assert sc_any(checked.warnings, "Keep the scan does not say why")
+    assert sc_any(checked.warnings, "Keep the scan is not discussed")
+    assert sc_any(checked.warnings, "hedges (might)")
+}
+
+test "a heading inside a code fence is not a section" {
+    let text = SC_ADR.replace("## Examples\nGood", "## Examples\n```md\n## Decision\n```\nGood")
+    let count: u64 = 0
+    for s in sc_sections(text) {
+        if s.0 == "Decision" { count += 1 }
+    }
+    assert count == 1
+}
+
+test "the sections diff names added, removed and rewritten headings" {
+    let new = SC_ADR.replace("Watching the transcript directories.", "Watching anything.").replace("## Examples\n", "## Related\n")
+    let diff = sections_diff(SC_ADR, new)
+    assert diff.added == ["Related"]
+    assert diff.removed == ["Examples"]
+    assert diff.changed == ["Out of scope"]
+    assert sections_diff(SC_ADR, SC_ADR) == CriteriaDiff {}
+}
+
+test "a readiness change rewrites no section but a fence in a section still counts" {
+    let rerated = SC_ADR.replace("\"consequences\": \"partial\"", "\"consequences\": \"clear\"")
+    assert sections_diff(SC_ADR, rerated) == CriteriaDiff {}
+
+    let with_example = SC_ADR.replace("## Assumptions", "```json\n{\"ttl\": 10}\n```\n\n## Assumptions")
+    let rewritten = with_example.replace("{\"ttl\": 10}", "{\"ttl\": 30}")
+    assert sections_diff(with_example, rewritten).changed == ["Examples"]
+}
+
+test "a tech doc rates its own categories and needs no status" {
+    let text = "# Loader cache\n\n"
+    for s in required_sections(.TechDoc) { text.push("## $s\nKeep the scan or TTL cache.\n") }
+    text.push("\n```json\n{\"schema\": \"forge.doc/v1\", \"kind\": \"tech_doc\",\n \"readiness\": {\"problem\": \"clear\", \"goals\": \"clear\", \"design\": \"clear\", \"contracts\": \"clear\",\n               \"options\": \"clear\", \"risks\": \"partial\", \"terminology\": \"clear\"},\n \"options\": [{\"name\": \"Keep the scan\", \"set_aside\": \"slow\"}, {\"name\": \"TTL cache\"}],\n \"chosen\": \"TTL cache\"}\n```\n")
+    let .Some(checked) = sc_doc_ok(check_doc(.TechDoc, text)) else {
+        assert false
+        return
+    }
+    assert checked.warnings.is_empty()
+    assert checked.enforcement_program == .None
+}

@@ -1,0 +1,15 @@
+namespace forgectl
+
+/// `git` in `dir`, its stdout when it succeeded, or the message `review` reports.
+pub fn git_text(dir: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let ran: Result<git.Output, git.Error> = try git.run_git(dir, args)
+    match ran {
+        .Err(e) => .Err(match e { .Io(io) => io_text(io), other => other.text() })
+        .Ok(o) => {
+            let shown = std.text.join(args, " ")
+            if !o.success() { return .Err("git $shown: ${o.stderr.trim()}") }
+            if o.truncated { return .Err("git $shown: output over the capture budget") }
+            .Ok(o.stdout.clone())
+        }
+    }
+}

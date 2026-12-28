@@ -1,0 +1,270 @@
+namespace proto
+
+// Socket and storage-path resolution shared by the daemon and every client, as pure functions of
+// values the caller read from the environment and the filesystem.
+
+/// A socket path at or past this length does not fit `sun_path`.
+pub const MAX_SOCKET_PATH_LEN: u64 = 100
+
+pub struct SocketQuery {
+    /// `FORGE_SOCKET`, which wins outright.
+    pub forge_socket: Option<str> = .None
+    /// `TMPDIR`, consulted on macOS; empty counts as unset.
+    pub tmpdir: Option<str> = .None
+    /// `XDG_RUNTIME_DIR`, consulted on Linux; empty counts as unset.
+    pub xdg_runtime_dir: Option<str> = .None
+    pub uid: u32
+}
+
+/// No candidate path fits in a Unix socket address.
+@derive(Eq, Show)
+pub struct SocketPathTooLong {
+    pub path: str
+}
+
+/// The socket a client should open: `FORGE_SOCKET`, else the platform runtime directory when the
+/// path fits, else `/tmp/forge-$UID/daemon.sock`.
+pub fn resolve_socket(q: SocketQuery, os: std.os.Os) -> str fails { SocketPathTooLong } {
+    if q.forge_socket is .Some(path) { return path.clone() }
+    let runtime: Option<str> = match os {
+        .Linux => q.xdg_runtime_dir.clone()
+        .MacOs => q.tmpdir.clone()
+        _ => .None
+    }
+    if runtime is .Some(dir) && !dir.is_empty() {
+        let path = fp_join(dir, "forge/daemon.sock")
+        if path.len() < MAX_SOCKET_PATH_LEN { return path }
+    }
+    let path = "/tmp/forge-${q.uid}/daemon.sock"
+    if path.len() >= MAX_SOCKET_PATH_LEN { fail SocketPathTooLong { path } }
+    path
+}
+
+/// The legacy platform directories, probed once before resolution.
+@derive(Eq, Show)
+pub struct LegacyDirs {
+    /// `~/Library/Application Support/Forge` or `$XDG_DATA_HOME/forge`.
+    pub data: str
+    /// `~/Library/Application Support/Forge` or `$XDG_CONFIG_HOME/forge`.
+    pub config: str
+}
+
+/// Everything `resolve_paths` needs; it reads no environment and no filesystem itself.
+pub struct PathInputs {
+    /// The user's home directory.
+    pub home: Option<str> = .None
+    /// `FORGE_HOME`.
+    pub forge_home: Option<str> = .None
+    /// `FORGE_DATA_DIR`, read for compatibility.
+    pub data_dir: Option<str> = .None
+    /// `FORGE_CONFIG_DIR`, read for compatibility.
+    pub config_dir: Option<str> = .None
+    /// Present only while the legacy data directory still holds an `app.db`.
+    pub legacy: Option<LegacyDirs> = .None
+    /// Whether `$HOME/.forge-node/app.db` already exists.
+    pub home_db_exists: bool = false
+}
+
+@derive(Eq, Show)
+pub enum PathError {
+    /// `FORGE_HOME` must be absolute, or start with `~/`.
+    RelativeForgeHome { path: str }
+    /// The default layout needs a home directory.
+    NoHome
+}
+
+pub fn PathError.text(e: PathError) -> str {
+    match e {
+        .RelativeForgeHome { path } => "FORGE_HOME must be an absolute path or start with `~/`, got \"$path\""
+        .NoHome => "could not determine the user's home directory"
+    }
+}
+
+/// A `[worktrees] root` that is neither absolute nor `~`-anchored.
+@derive(Eq, Show)
+pub struct RelativeRoot {
+    pub root: str
+}
+
+/// `PathBuf::join`: an absolute `rest` replaces `base`.
+priv fn fp_join(base: view str, rest: view str) -> str {
+    if rest.starts_with("/") { return rest.to_owned() }
+    if base.ends_with("/") { return "$base$rest" }
+    "$base/$rest"
+}
+
+priv fn fp_non_empty(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.is_empty() { .None } else { .Some(text.clone()) }
+        .None => .None
+    }
+}
+
+priv fn fp_home_layout(move home: str, move worktrees: str, move legacy: Option<str>) -> ForgePaths {
+    ForgePaths {
+        layout: .Home
+        config_file: fp_join(home, "config.toml")
+        db: fp_join(home, "app.db")
+        logs: fp_join(home, "logs")
+        runs: fp_join(home, "runs")
+        agent_plugins: fp_join(home, "agent-plugins")
+        default_worktrees_root: worktrees
+        legacy
+        home
+    }
+}
+
+priv fn fp_legacy_layout(legacy: LegacyDirs) -> ForgePaths {
+    let home = legacy.data.clone()
+    ForgePaths {
+        layout: .Legacy
+        config_file: fp_join(legacy.config, "config.toml")
+        db: fp_join(home, "app.db")
+        logs: fp_join(home, "logs")
+        runs: fp_join(home, "runs")
+        agent_plugins: fp_join(home, "agent-plugins")
+        default_worktrees_root: fp_join(home, "worktrees")
+        legacy: .Some(home.clone())
+        home
+    }
+}
+
+/// Every Forge path from these inputs: `FORGE_HOME` moves everything; otherwise a legacy install
+/// keeps its paths until `~/.forge-node` holds a database, and the compatibility variables then
+/// replace the data paths and the config file.
+pub fn resolve_paths(inputs: PathInputs) -> ForgePaths fails { PathError } {
+    if fp_non_empty(inputs.forge_home) is .Some(raw) {
+        let home = if raw.starts_with("~/") {
+            let .Some(user_home) = inputs.home else { fail .NoHome }
+            fp_join(user_home, raw[2..])
+        } else {
+            raw.clone()
+        }
+        if !home.starts_with("/") { fail .RelativeForgeHome { path: raw } }
+        let worktrees = fp_join(home, "worktrees")
+        return fp_home_layout(home, worktrees, .None)
+    }
+
+    let paths = if inputs.legacy is .Some(legacy) && !inputs.home_db_exists {
+        fp_legacy_layout(legacy)
+    } else {
+        let .Some(user_home) = inputs.home else { fail .NoHome }
+        let legacy_data: Option<str> = match inputs.legacy {
+            .Some(legacy) => .Some(legacy.data.clone())
+            .None => .None
+        }
+        fp_home_layout(fp_join(user_home, ".forge-node"), fp_join(fp_join(user_home, "forge-node"), "worktrees"), legacy_data)
+    }
+
+    if fp_non_empty(inputs.data_dir) is .Some(home) {
+        paths.layout = .Home
+        paths.db = fp_join(home, "app.db")
+        paths.logs = fp_join(home, "logs")
+        paths.runs = fp_join(home, "runs")
+        paths.agent_plugins = fp_join(home, "agent-plugins")
+        paths.default_worktrees_root = fp_join(home, "worktrees")
+        paths.legacy = .None
+        paths.home = home
+    }
+    if fp_non_empty(inputs.config_dir) is .Some(dir) {
+        paths.config_file = fp_join(dir, "config.toml")
+    }
+    paths
+}
+
+/// The worktrees root the daemon uses: a blank `configured` selects `fallback`, `~` and `~/…`
+/// expand against `home`, and an absolute value is used as written.
+pub fn worktrees_root(configured: view str, home: Option<str>, fallback: view str) -> str fails { RelativeRoot } {
+    let value = configured.trim()
+    if value.is_empty() { return fallback.to_owned() }
+    if value == "~" || value.starts_with("~/") {
+        let .Some(user_home) = home else { fail RelativeRoot { root: value } }
+        if value == "~" { return user_home.clone() }
+        return fp_join(user_home, value[2..])
+    }
+    if !value.starts_with("/") { fail RelativeRoot { root: value } }
+    value
+}
+
+/// Which layout the daemon resolved at startup.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// `~/.forge-node` for config and state.
+    Home
+    /// Today's platform directories, kept until the user migrates.
+    Legacy
+    /// A layout this build does not recognize (forward compatibility).
+    Unknown
+}
+
+/// Every path Forge resolves, from one pure function.
+@derive(Eq, Show)
+pub struct ForgePaths {
+    pub layout: Layout
+    pub home: str
+    pub config_file: str
+    pub db: str
+    pub logs: str
+    pub runs: str
+    pub agent_plugins: str
+    pub default_worktrees_root: str
+    pub legacy: Option<str>
+}
+
+// ---- Wire
+
+impl Wire for Layout {
+    fn write(x: Layout, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Home => put_unit(mut w, "Home")?
+            .Legacy => put_unit(mut w, "Legacy")?
+            .Unknown => put_unit(mut w, "Unknown")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Layout fails { WireError } {
+        let v = variant(d, n, "Layout")?
+        match v.name {
+            "Home" => {
+                unit_payload(d, v, v.name)?
+                .Home
+            }
+            "Legacy" => {
+                unit_payload(d, v, v.name)?
+                .Legacy
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unknown
+            }
+        }
+    }
+}
+
+impl Wire for ForgePaths {
+    fn write(x: ForgePaths, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 9)
+        put(mut w, "layout", x.layout)?
+        put(mut w, "home", x.home)?
+        put(mut w, "config_file", x.config_file)?
+        put(mut w, "db", x.db)?
+        put(mut w, "logs", x.logs)?
+        put(mut w, "runs", x.runs)?
+        put(mut w, "agent_plugins", x.agent_plugins)?
+        put(mut w, "default_worktrees_root", x.default_worktrees_root)?
+        put(mut w, "legacy", x.legacy)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ForgePaths fails { WireError } {
+        expect_struct(d, n, "ForgePaths", 9)?
+        ForgePaths {
+            layout: req(d, n, "layout", 0)?
+            home: req(d, n, "home", 1)?
+            config_file: req(d, n, "config_file", 2)?
+            db: req(d, n, "db", 3)?
+            logs: req(d, n, "logs", 4)?
+            runs: req(d, n, "runs", 5)?
+            agent_plugins: req(d, n, "agent_plugins", 6)?
+            default_worktrees_root: req(d, n, "default_worktrees_root", 7)?
+            legacy: opt(d, n, "legacy", 8)?
+        }
+    }
+}

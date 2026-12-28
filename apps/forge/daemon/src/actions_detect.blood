@@ -1,0 +1,454 @@
+/// `SuggestActions`: what a workspace's root manifests suggest (`suggest_from`, pure over what
+/// `read_root` read) and what its `.forge/actions.toml` offers (`parse_repo_file`). Nothing here
+/// is saved or run; a repository file only ever offers, and an import keeps its SHA-256.
+namespace daemon
+
+pub const MAX_MANIFEST_BYTES: u64 = 262_144
+pub const REPO_ACTIONS_FILE: str = ".forge/actions.toml"
+pub const MAX_REPO_FILE_BYTES: u64 = 65_536
+/// Per source, so one huge `scripts` table cannot crowd out the others.
+priv const MAX_PER_SOURCE: u64 = 24
+priv const DEV_READY_PATTERN: str = "localhost:"
+priv const DEV_READY_TIMEOUT_SECS: u64 = 60
+
+pub struct RootFiles {
+    pub package_json: Option<str> = .None
+    pub cargo_toml: Option<str> = .None
+    pub makefile: Option<str> = .None
+    pub justfile: Option<str> = .None
+    pub pyproject: Option<str> = .None
+    /// The first compose file name present.
+    pub compose: Option<str> = .None
+    pub present: Set<str> = Set.new()
+    /// `scripts/dev` exists and is executable.
+    pub dev_script: bool = false
+}
+
+pub enum Capped {
+    Text(str)
+    TooLarge
+    Absent
+}
+
+/// `lstat` before the open, so a symlink out of the checkout is not followed and a FIFO is never
+/// opened; one byte past the cap is read so a file that grew since is refused, not truncated.
+pub fn read_capped_text(path: str, cap: u64) -> Capped needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .Absent }
+    if !(st.kind is .File) { return .Absent }
+    if st.len > cap { return .TooLarge }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .Absent }
+    let buf = std.bytes.Bytes.new()
+    let read = try {
+        while buf.len() <= cap {
+            if std.sys.Fs.read_some_max(fd, mut buf, cap + 1 - buf.len())? == 0 { break }
+        }
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    if read.is_err() { return .Absent }
+    if buf.len() > cap { return .TooLarge }
+    match (try buf.to_str()) { .Ok(t) => .Text(t), .Err(_) => .Absent }
+}
+
+priv fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) { .Ok(st) => st.kind is .File, .Err(_) => false }
+}
+
+pub fn read_root(root: str) -> (RootFiles, bool) needs { std.sys.Fs } {
+    let truncated = false
+    let files = RootFiles {}
+    let names: Vec<str> = ["package.json", "Cargo.toml", "Makefile", "makefile", "justfile", "Justfile", "pyproject.toml"]
+    for name in names {
+        let text: Option<str> = match read_capped_text(std.path.join(root, name), MAX_MANIFEST_BYTES) {
+            .Text(t) => .Some(t)
+            .TooLarge => {
+                truncated = true
+                .None
+            }
+            .Absent => .None
+        }
+        if text.is_none() { continue }
+        match name {
+            "package.json" => files.package_json = text
+            "Cargo.toml" => files.cargo_toml = text
+            "Makefile" | "makefile" => if files.makefile.is_none() { files.makefile = text }
+            "justfile" | "Justfile" => if files.justfile.is_none() { files.justfile = text }
+            _ => files.pyproject = text
+        }
+    }
+    for name in ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"] {
+        if files.compose.is_none() && regular_file(std.path.join(root, name)) { files.compose = .Some(name.clone()) }
+    }
+    for marker in ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "uv.lock", "src/main.rs", "scripts/dev", ".forge/actions.toml"] {
+        if regular_file(std.path.join(root, marker)) { let _ = files.present.insert(marker.clone()) }
+    }
+    if files.present.contains("scripts/dev") {
+        files.dev_script = match (try std.sys.Fs.stat(std.path.join(root, "scripts/dev"))) { .Ok(st) => st.mode.to_u64() & 73 != 0, .Err(_) => false }
+    }
+    (files, truncated)
+}
+
+priv fn suggestion(label: str, command: str, kind: proto.ActionKind, from: str) -> proto.ActionSuggestion {
+    proto.ActionSuggestion { label: label.clone(), command: command.clone(), kind, pinned: false, source: .Detected, detected_from: from.clone(), saved_as: .None }
+}
+
+pub fn kind_of(name: str) -> proto.ActionKind {
+    let lower = std.text.ascii_lower_str(name)
+    let end = 0
+    while end < lower.len() {
+        let b = lower.byte(end)
+        if b == ':' || b == '-' || b == '_' || b == '.' { break }
+        end += 1
+    }
+    let head: view str = lower[0..end]
+    match head {
+        "dev" | "start" | "serve" | "preview" => .Dev
+        "test" | "tests" | "e2e" | "spec" => .Test
+        "lint" | "format" | "fmt" | "clippy" => .Lint
+        "build" | "typecheck" | "check" | "compile" | "tsc" => .Build
+        _ => .Custom
+    }
+}
+
+priv fn kind_rank(k: proto.ActionKind) -> u64 {
+    match k {
+        .Dev => 0
+        .Test => 1
+        .Lint => 2
+        .Build => 3
+        .Custom => 4
+    }
+}
+
+priv fn plain_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ':' || b == '-' || b == '_' || b == '.' || b == '/'
+}
+
+/// A script name as one shell word: an odd one is single-quoted rather than trusted.
+pub fn shell_word(name: str) -> str {
+    let plain = true
+    for b in std.bytes.of_str(name) { if !plain_word_byte(b) { plain = false } }
+    if plain { return name.clone() }
+    "'${name.replace("'", "'\\''")}'"
+}
+
+priv fn is_lifecycle(name: str, scripts: Set<str>) -> bool {
+    if name == "install" || name == "postinstall" || name == "preinstall" || name == "prepare" || name == "prepublishOnly" || name == "prepack" || name == "postpack" { return true }
+    for prefix in ["pre", "post"] {
+        if name.starts_with(prefix) {
+            let rest: view str = name[prefix.len()..]
+            if scripts.contains(rest.to_owned()) { return true }
+        }
+    }
+    false
+}
+
+priv fn runner(manifest: std.json.Value, present: Set<str>) -> str {
+    if manifest.get_view("packageManager") is .Some(v) {
+        if v.as_str() is .Some(declared) {
+            let at = (try declared.find("@")).ok() ?? declared.len()
+            let name: str = ""
+            name.push(declared[0..at])
+            match name {
+                "bun" => return "bun run"
+                "pnpm" => return "pnpm run"
+                "yarn" => return "yarn run"
+                "npm" => return "npm run"
+                _ => {}
+            }
+        }
+    }
+    if present.contains("bun.lock") || present.contains("bun.lockb") { "bun run" }
+    else if present.contains("pnpm-lock.yaml") { "pnpm run" }
+    else if present.contains("yarn.lock") { "yarn run" }
+    else { "npm run" }
+}
+
+priv fn from_package_json(text: str, present: Set<str>) -> Vec<proto.ActionSuggestion> {
+    let manifest = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [] }
+    let .Some(scripts) = manifest.get_view("scripts") else { return [] }
+    let .Object { keys, values } = scripts else { return [] }
+    let all: Set<str> = Set.new()
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        if values[i].is_str() && all.insert(keys[i].clone()) { names.push(keys[i].clone()) }
+    }
+    names.sort()
+    let run = runner(manifest, present)
+    let out: Vec<proto.ActionSuggestion> = []
+    for name in names {
+        if out.len() >= MAX_PER_SOURCE { break }
+        if is_lifecycle(name, all) { continue }
+        out.push(suggestion(name, "$run ${shell_word(name)}", kind_of(name), "package.json"))
+    }
+    let pinned = false
+    for preferred in ["dev", "start", "serve"] {
+        if pinned { break }
+        for s in mut out {
+            if s.label == preferred {
+                s.pinned = true
+                pinned = true
+            }
+        }
+    }
+    for s in mut out {
+        if s.kind is .Dev { s.ready = .Output { pattern: DEV_READY_PATTERN, timeout_secs: DEV_READY_TIMEOUT_SECS } }
+    }
+    out
+}
+
+priv fn table_has(v: toml.Value, key: str) -> bool {
+    let .Table { entries } = v else { return false }
+    for e in entries { if e.key == key { return true } }
+    false
+}
+
+priv fn from_cargo(text: str, files: RootFiles) -> Vec<proto.ActionSuggestion> {
+    let manifest = toml.parse(text) catch { toml.Error { .. } => return [] }
+    let is_package = table_has(manifest, "package")
+    if !is_package && !table_has(manifest, "workspace") { return [] }
+    let out: Vec<proto.ActionSuggestion> = [
+        suggestion("cargo test", "cargo test", .Test, "Cargo.toml")
+        suggestion("cargo clippy", "cargo clippy --all-targets", .Lint, "Cargo.toml")
+        suggestion("cargo check", "cargo check", .Build, "Cargo.toml")
+    ]
+    if is_package && (table_has(manifest, "bin") || files.present.contains("src/main.rs")) {
+        out.push(suggestion("cargo run", "cargo run", .Dev, "Cargo.toml"))
+    }
+    if files.dev_script { out.push(suggestion("scripts/dev", "scripts/dev", .Custom, "scripts/dev")) }
+    out
+}
+
+priv fn plain_name(name: view str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+/// A plain `target:` line: not a variable, a special target, a pattern rule or a recipe line.
+pub fn make_target(line: str) -> Option<str> {
+    if line.starts_with("\t") || line.starts_with(" ") || line.starts_with("#") || line.starts_with(".") { return .None }
+    let colon = (try line.find(":")).ok() ?? return .None
+    let name: view str = line[0..colon]
+    let rest: view str = line[colon + 1..]
+    if rest.starts_with(":") || rest.starts_with("=") { return .None }
+    if name.contains("=") || name.contains("%") || name.contains("$") || name.contains(" ") || name.contains("\t") { return .None }
+    if plain_name(name) { .Some(name.to_owned()) } else { .None }
+}
+
+/// A `recipe:` line taking no parameters: one that needs arguments would fail when clicked.
+pub fn just_recipe(line: str) -> Option<str> {
+    if line.starts_with("\t") || line.starts_with(" ") || line.starts_with("#") || line.starts_with("[") { return .None }
+    let colon = (try line.find(":")).ok() ?? return .None
+    let rest: view str = line[colon + 1..]
+    if rest.starts_with("=") { return .None }
+    let head: str = line[0..colon].trim()
+    let skip: u64 = if head.starts_with("@") { 1 } else { 0 }
+    let name: str = ""
+    name.push(head[skip..])
+    if name.contains(" ") || name.contains("\t") { return .None }
+    if name == "set" || name == "alias" || name == "import" || name == "export" || name == "mod" { return .None }
+    if plain_name(name) { .Some(name) } else { .None }
+}
+
+priv fn from_targets(text: str, tool: str, file: str, make: bool) -> Vec<proto.ActionSuggestion> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<proto.ActionSuggestion> = []
+    for line in text.lines() {
+        if out.len() >= MAX_PER_SOURCE { break }
+        let found = if make { make_target(line) } else { just_recipe(line) }
+        let .Some(name) = found else { continue }
+        if !seen.insert(name.clone()) { continue }
+        out.push(suggestion("$tool $name", "$tool $name", kind_of(name), file))
+    }
+    out
+}
+
+priv fn from_pyproject(text: str, present: Set<str>) -> Vec<proto.ActionSuggestion> {
+    let manifest = toml.parse(text) catch { toml.Error { .. } => return [] }
+    let tool: Option<toml.Value> = config_at(manifest, "tool")
+    let prefix = if present.contains("uv.lock") { "uv run " } else { "python -m " }
+    let out: Vec<proto.ActionSuggestion> = []
+    for (name, command, kind) in [("pytest", "pytest", proto.ActionKind.Test), ("ruff", "ruff check", proto.ActionKind.Lint)] {
+        let in_tool = match tool { .Some(t) => table_has(t, name), .None => false }
+        if in_tool || text.contains("\"$name") { out.push(suggestion(name, "$prefix$command", kind, "pyproject.toml")) }
+    }
+    out
+}
+
+/// Deduplicated by label ignoring case (the first source wins), Dev, Test, Lint, Build, the rest.
+pub fn suggest_from(files: RootFiles) -> Vec<proto.ActionSuggestion> {
+    let out: Vec<proto.ActionSuggestion> = []
+    if files.package_json is .Some(t) { out.append_move(from_package_json(t, files.present)) }
+    if files.cargo_toml is .Some(t) { out.append_move(from_cargo(t, files)) }
+    if files.makefile is .Some(t) { out.append_move(from_targets(t, "make", "Makefile", true)) }
+    if files.justfile is .Some(t) { out.append_move(from_targets(t, "just", "justfile", false)) }
+    if files.compose is .Some(name) { out.push(suggestion("compose up", "docker compose up", .Dev, name)) }
+    if files.pyproject is .Some(t) { out.append_move(from_pyproject(t, files.present)) }
+    let seen: Set<str> = Set.new()
+    let kept: Vec<proto.ActionSuggestion> = []
+    for s in move out {
+        if s.label.len() <= proto.MAX_ACTION_LABEL_BYTES && s.command.len() <= proto.MAX_ACTION_COMMAND_BYTES && seen.insert(std.text.ascii_lower_str(s.label)) { kept.push(s) }
+    }
+    let sorted: Vec<proto.ActionSuggestion> = []
+    for rank in 0..5u64 {
+        for s in kept { if kind_rank(s.kind) == rank { sorted.push(s.clone()) } }
+    }
+    sorted
+}
+
+priv fn saved_as(saved: [proto.ProjectAction], label: str) -> Option<proto.Id> {
+    for a in saved { if std.text.eq_ignore_ascii_case(a.label, label) { return .Some(a.id) } }
+    .None
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+priv fn repo_bad(message: str) -> Result<Vec<proto.ActionSuggestion>, str> { .Err("$REPO_ACTIONS_FILE: $message") }
+
+priv fn toml_str(v: toml.Value, field: str) -> Result<str, str> {
+    match v { .Str { v } => .Ok(v.clone()), _ => .Err("$REPO_ACTIONS_FILE: `$field` must be a string") }
+}
+
+priv fn toml_bool(v: toml.Value, field: str) -> Result<bool, str> {
+    match v { .Bool { v } => .Ok(v), _ => .Err("$REPO_ACTIONS_FILE: `$field` must be a boolean") }
+}
+
+priv fn toml_u64(v: toml.Value, field: str) -> Result<u64, str> {
+    match v { .Int { v } => if v >= 0 { .Ok(v.to_u64()) } else { .Err("$REPO_ACTIONS_FILE: `$field` must not be negative") }, _ => .Err("$REPO_ACTIONS_FILE: `$field` must be an integer") }
+}
+
+priv fn repo_ready(v: toml.Value) -> Result<proto.ActionReady, str> {
+    let .Table { entries } = v else { return .Err("$REPO_ACTIONS_FILE: `ready` must be a table") }
+    let kind: str = "none"
+    let timeout: Option<u64> = .None
+    let pattern: Option<str> = .None
+    for e in entries {
+        match e.key {
+            "kind" => kind = toml_str(e.value, "ready.kind")?
+            "timeout_secs" => timeout = .Some(toml_u64(e.value, "ready.timeout_secs")?)
+            "pattern" => pattern = .Some(toml_str(e.value, "ready.pattern")?)
+            other => return .Err("$REPO_ACTIONS_FILE: unknown field `$other` in `ready`")
+        }
+    }
+    match kind {
+        "none" => .Ok(.None)
+        "port" => match timeout { .Some(t) => .Ok(.Port(t)), .None => .Err("$REPO_ACTIONS_FILE: missing field `timeout_secs` in `ready`") }
+        "output" => match (pattern, timeout) {
+            (.Some(p), .Some(t)) => .Ok(.Output { pattern: p, timeout_secs: t })
+            _ => .Err("$REPO_ACTIONS_FILE: an output readiness needs `pattern` and `timeout_secs`")
+        }
+        other => .Err("$REPO_ACTIONS_FILE: unknown readiness kind `$other`")
+    }
+}
+
+priv fn repo_port(v: toml.Value) -> Result<proto.ActionPort, str> {
+    let .Table { entries } = v else { return .Err("$REPO_ACTIONS_FILE: `port` must be a table") }
+    let base: Option<u64> = .None
+    let per_worktree = false
+    for e in entries {
+        match e.key {
+            "base" => base = .Some(toml_u64(e.value, "port.base")?)
+            "per_worktree" => per_worktree = toml_bool(e.value, "port.per_worktree")?
+            other => return .Err("$REPO_ACTIONS_FILE: unknown field `$other` in `port`")
+        }
+    }
+    let .Some(b) = base else { return .Err("$REPO_ACTIONS_FILE: missing field `base` in `port`") }
+    if b > 65535 { return .Err("$REPO_ACTIONS_FILE: `port.base` is not a port") }
+    .Ok(proto.ActionPort { base: b.to_u16(), per_worktree })
+}
+
+priv fn repo_kind(name: str) -> Result<proto.ActionKind, str> {
+    match name {
+        "dev" => .Ok(.Dev)
+        "test" => .Ok(.Test)
+        "lint" => .Ok(.Lint)
+        "build" => .Ok(.Build)
+        "custom" => .Ok(.Custom)
+        other => .Err("$REPO_ACTIONS_FILE: unknown action kind `$other`")
+    }
+}
+
+priv fn repo_entry(v: toml.Value, file_hash: str, saved: [proto.ProjectAction]) -> Result<proto.ActionSuggestion, str> {
+    let .Table { entries } = v else { return .Err("$REPO_ACTIONS_FILE: an `[[action]]` must be a table") }
+    let label: Option<str> = .None
+    let command: Option<str> = .None
+    let s = proto.ActionSuggestion { label: "", command: "", kind: .Custom, pinned: false, source: .Repo { file_hash: file_hash.clone() }, detected_from: REPO_ACTIONS_FILE, saved_as: .None }
+    for e in entries {
+        match e.key {
+            "label" => label = .Some(toml_str(e.value, "label")?)
+            "command" => command = .Some(toml_str(e.value, "command")?)
+            "kind" => s.kind = repo_kind(toml_str(e.value, "kind")?)?
+            "pinned" => s.pinned = toml_bool(e.value, "pinned")?
+            "single_instance" => s.single_instance = toml_bool(e.value, "single_instance")?
+            "cwd" => s.cwd = .Some(toml_str(e.value, "cwd")?)
+            "port" => s.port = .Some(repo_port(e.value)?)
+            "ready" => s.ready = repo_ready(e.value)?
+            "depends_on" => {
+                let .Array { items } = e.value else { return .Err("$REPO_ACTIONS_FILE: `depends_on` must be a list of labels") }
+                for item in items { s.depends_on.push(toml_str(item, "depends_on")?) }
+            }
+            other => return .Err("$REPO_ACTIONS_FILE: unknown field `$other`, expected one of `label`, `command`, `kind`, `pinned`, `single_instance`, `cwd`, `port`, `ready`, `depends_on`")
+        }
+    }
+    let .Some(l) = label else { return .Err("$REPO_ACTIONS_FILE: missing field `label`") }
+    let .Some(c) = command else { return .Err("$REPO_ACTIONS_FILE: missing field `command`") }
+    s.label = l.trim()
+    s.command = c
+    s.saved_as = saved_as(saved, s.label)
+    .Ok(s)
+}
+
+priv fn repo_entries(text: str, file_hash: str, saved: [proto.ProjectAction]) -> Result<Vec<proto.ActionSuggestion>, str> {
+    let doc = toml.parse(text) catch { toml.Error { line, col, msg, .. } => return repo_bad("$msg at line $line column $col") }
+    let .Table { entries } = doc else { return repo_bad("not a table") }
+    let out: Vec<proto.ActionSuggestion> = []
+    for e in entries {
+        if e.key != "action" { return repo_bad("unknown field `${e.key}`, expected `action`") }
+        let .Array { items } = e.value else { return repo_bad("`action` must be an array of tables") }
+        if items.len() > proto.MAX_PROJECT_ACTIONS { return repo_bad("lists more than ${proto.MAX_PROJECT_ACTIONS} actions") }
+        for item in items { out.push(repo_entry(item, file_hash, saved)?) }
+    }
+    let labels: Set<str> = Set.new()
+    for s in out { let _ = labels.insert(std.text.ascii_lower_str(s.label)) }
+    for s in out {
+        for dep in s.depends_on {
+            if !labels.contains(std.text.ascii_lower_str(dep.trim())) {
+                return repo_bad("\"${s.label}\" depends on \"$dep\", which the file does not define")
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// A broken file is reported in `error`, never raised; a saved copy of another version is drift.
+pub fn parse_repo_file(text: str, saved: [proto.ProjectAction]) -> proto.RepoActionsFile {
+    let file_hash = sha256_hex(std.bytes.of_str(text))
+    let drift: Vec<proto.Id> = []
+    for a in saved {
+        if a.source is .Repo(approved) { if approved != file_hash { drift.push(a.id) } }
+    }
+    match repo_entries(text, file_hash, saved) {
+        .Ok(actions) => proto.RepoActionsFile { file_hash, actions, error: .None, drift }
+        .Err(why) => proto.RepoActionsFile { file_hash, actions: [], error: .Some(why), drift }
+    }
+}
+
+pub fn read_repo_file(root: str, saved: [proto.ProjectAction]) -> Option<proto.RepoActionsFile> needs { std.sys.Fs } {
+    match read_capped_text(std.path.join(root, REPO_ACTIONS_FILE), MAX_REPO_FILE_BYTES) {
+        .Text(t) => .Some(parse_repo_file(t, saved))
+        .TooLarge => .Some(proto.RepoActionsFile { file_hash: "", actions: [], error: .Some("$REPO_ACTIONS_FILE is over ${MAX_REPO_FILE_BYTES / 1024} KiB"), drift: [] })
+        .Absent => .None
+    }
+}
+
+/// Runs on a worker: bounded reads of the workspace root.
+pub fn suggest_actions_in(workspace_id: proto.Id, root: str, saved: Vec<proto.ProjectAction>) -> proto.Response needs { std.sys.Fs } {
+    let (files, truncated) = read_root(root)
+    let suggestions = suggest_from(files)
+    for s in mut suggestions { s.saved_as = saved_as(saved, s.label) }
+    .ActionSuggestions { workspace_id, suggestions, repo_file: read_repo_file(root, saved), truncated }
+}

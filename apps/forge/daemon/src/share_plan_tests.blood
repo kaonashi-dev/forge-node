@@ -1,0 +1,113 @@
+namespace daemon
+
+priv fn share_rule(move strategy: proto.ShareStrategy) -> proto.ShareRule {
+    proto.ShareRule {
+        id: proto.Id { hi: 1, lo: 2 }
+        project_id: proto.Id { hi: 3, lo: 4 }
+        path: ".env"
+        strategy
+        enabled: true
+        position: 0
+        created_at: proto.Timestamp.unix_epoch()
+    }
+}
+
+priv const CLONES: ShareCaps = ShareCaps { supports_clone: true, same_filesystem: true }
+priv const COPIES: ShareCaps = ShareCaps { supports_clone: false, same_filesystem: true }
+
+test "a missing source is skipped rather than failed" {
+    let action = plan_rule(share_rule(.Copy), Observation {}, COPIES, false)
+    assert action.verb == .Skip
+    assert action.note == .Some("not present in the source workspace")
+}
+
+test "a clone falls back to a copy and says so" {
+    let seen = Observation { source: .Dir, bytes: .Some(1024), entries: .Some(10) }
+    let cloned = plan_rule(share_rule(.Clone), seen, CLONES, false)
+    assert cloned.verb == .Clone
+    assert !cloned.fallback
+    let copied = plan_rule(share_rule(.Clone), seen, COPIES, false)
+    assert copied.verb == .Copy
+    assert copied.fallback
+}
+
+test "a clone is free at any size but its fallback is budgeted" {
+    let huge = Observation { source: .Dir, bytes: .Some(MAX_COPY_BYTES * 4), entries: .Some(100) }
+    assert plan_rule(share_rule(.Clone), huge, CLONES, false).verb == .Clone
+    let refused = plan_rule(share_rule(.Clone), huge, COPIES, false)
+    assert refused.verb == .Skip
+    assert (refused.note ?? "").contains("copy budget")
+}
+
+test "an existing target is left alone unless the user asked for this rule" {
+    let seen = Observation { source: .File, target: .File, bytes: .Some(12), entries: .Some(1) }
+    assert plan_rule(share_rule(.Copy), seen, COPIES, false).verb == .Skip
+    let forced = plan_rule(share_rule(.Copy), seen, COPIES, true)
+    assert forced.verb == .Copy
+    assert (forced.note ?? "").contains("backed up")
+}
+
+test "a link waits for the store and names a severed one" {
+    let waiting = plan_rule(share_rule(.Link), Observation { source: .File }, CLONES, false)
+    assert waiting.verb == .Skip
+    assert (waiting.note ?? "").contains("adopt it first")
+    let severed = Observation { source: .File, target: .File, store: .File }
+    let quiet = plan_rule(share_rule(.Link), severed, CLONES, false)
+    assert quiet.verb == .Skip
+    assert (quiet.note ?? "").contains("re-link")
+    assert plan_rule(share_rule(.Link), severed, CLONES, true).verb == .Link
+}
+
+test "a link that is already ours is not rewritten" {
+    let seen = Observation { source: .File, target: .Symlink, store: .File, link_is_ours: true }
+    let action = plan_rule(share_rule(.Link), seen, CLONES, true)
+    assert action.verb == .Skip
+    assert action.note == .Some("already linked")
+}
+
+test "a run rule only runs when its goal is missing" {
+    let strategy: proto.ShareStrategy = .Run { command: "pnpm install", timeout_secs: 60 }
+    let missing = plan_rule(share_rule(strategy.clone()), Observation {}, COPIES, false)
+    assert missing.verb == .Run
+    assert missing.note == .Some("pnpm install")
+    assert plan_rule(share_rule(move strategy), Observation { target: .Dir }, COPIES, false).verb == .Skip
+}
+
+test "a disabled rule does nothing at all" {
+    let off = share_rule(.Copy)
+    off.enabled = false
+    let action = plan_rule(off, Observation { source: .File, bytes: .Some(1), entries: .Some(1) }, COPIES, true)
+    assert action.verb == .Skip
+    assert action.note == .Some("rule is off")
+}
+
+test "a share path is normalized or refused" {
+    assert validate_share_path(" deps/ ") == .Ok("deps")
+    assert validate_share_path("./a//b") == .Ok("a/b")
+    assert validate_share_path("../../.ssh/id_rsa").is_err()
+    assert validate_share_path(".git/config").is_err()
+    assert validate_share_path("/etc/passwd").is_err()
+    assert validate_share_path("  ").is_err()
+}
+
+test "the five buckets catch what projects actually ignore" {
+    assert classify_share(".env") == .Secret
+    assert classify_share(".env.local") == .Secret
+    assert classify_share("config/local.pem") == .Secret
+    assert classify_share("node_modules") == .Dependencies
+    assert classify_share("api/.venv") == .Dependencies
+    assert classify_share("target") == .BuildOutput
+    assert classify_share(".next") == .BuildOutput
+    assert classify_share(".turbo") == .Cache
+    assert classify_share(".claude") == .EditorState
+    assert classify_share("notes.txt") == .Other
+}
+
+test "run rules apply last" {
+    let run = share_rule(.Run { command: "true", timeout_secs: 1 })
+    run.position = 0
+    let copy = share_rule(.Copy)
+    copy.position = 5
+    let ordered = share_apply_order([run, copy])
+    assert ordered[0].strategy == .Copy
+}

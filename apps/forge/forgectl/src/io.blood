@@ -1,0 +1,132 @@
+namespace forgectl
+
+const READ_STEP: u64 = 65536
+
+/// At most `cap` bytes of a file, cut back to a UTF-8 boundary when there were more.
+pub struct Capped {
+    pub bytes: Vec<u8>
+    pub truncated: bool
+}
+
+/// `std::io::Error`'s text for the kinds a read meets.
+pub fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        .IsDir => "Is a directory (os error 21)"
+        .NotDir => "Not a directory (os error 20)"
+        .Exists => "File exists (os error 17)"
+        .Invalid => "Invalid argument (os error 22)"
+        .Other { code } => "os error $code"
+        _ => "i/o error"
+    }
+}
+
+/// `metadata` before `open`, then never more than `cap + 1` bytes read.
+pub fn read_capped(path: str, cap: u64) -> Capped needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat(path)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    let buf = std.bytes.Bytes.new()
+    let read: Result<(), std.sys.IoError> = try {
+        while buf.len() <= cap {
+            let want = if cap + 1 - buf.len() < READ_STEP { cap + 1 - buf.len() } else { READ_STEP }
+            let n = std.sys.Fs.read_at(fd, buf.len(), want, mut buf)?
+            if n == 0 { break }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if read is .Err(e) { fail e.clone() }
+    let truncated = buf.len() > cap
+    if truncated {
+        let end = cap
+        while end > 0 && end < buf.len() && (buf.byte(end) & 0xC0) == 0x80 { end -= 1 }
+        buf.truncate(end)
+    }
+    Capped { bytes: std.bytes.Bytes.into_vec(move buf), truncated }
+}
+
+/// A file's text, at most `cap` bytes of it; none when it cannot be read as UTF-8.
+pub fn read_capped_text(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    let got: Result<Capped, std.sys.IoError> = try read_capped(path, cap)
+    match got {
+        .Ok(c) => utf8(c.bytes)
+        .Err(_) => .None
+    }
+}
+
+pub fn utf8(bytes: Vec<u8>) -> Option<str> {
+    try { .Some(std.text.from_utf8(bytes)?) } catch { _ => .None }
+}
+
+/// The text, or a file's: `--text` and `--file` style pairs.
+pub fn read_text(text: Option<str>, file: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    if text is .Some(t) { return .Ok(t.clone()) }
+    if file is .Some(path) {
+        return match read_capped_text(path, 1024 * 1024) {
+            .Some(t) => .Ok(t.clone())
+            .None => .Err("exit 2")
+        }
+    }
+    .Err("pass the text or a file")
+}
+
+pub fn read_capped_stdin(cap: u64) -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let read: Result<(), std.sys.IoError> = try {
+        while buf.len() <= cap {
+            let chunk = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in(mut chunk)?
+            if n == 0 { break }
+            buf.push_bytes(chunk.view_of())
+        }
+    }
+    if read is .Err(e) { return .Err("cannot read stdin: ${io_text(e)}") }
+    if buf.len() > cap { return .Err("the body exceeds $cap bytes") }
+    match utf8(std.bytes.Bytes.into_vec(move buf)) {
+        .Some(text) => .Ok(text.clone())
+        .None => .Err("the body is not UTF-8")
+    }
+}
+
+/// The working directory as `getcwd` reports it: physical, symlinks resolved.
+pub fn current_dir() -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.path.resolve(".")?) } catch { _ => .None }
+}
+
+/// `std::path::absolute`: joined to the working directory, without touching the filesystem.
+pub fn absolute_path(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    match current_dir() {
+        .Some(cwd) => std.path.join(cwd, path)
+        .None => path.clone()
+    }
+}
+
+/// `std::fs::canonicalize`, or none when the path does not resolve.
+pub fn canonical(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.path.resolve(absolute_path(path))?) } catch { _ => .None }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match st {
+        .Ok(s) => s.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// `Path` equality: the same components, whatever the separators between them.
+pub fn path_eq(a: str, b: str) -> bool { path_parts(a) == path_parts(b) }
+
+priv fn path_parts(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.starts_with("/") { out.push("/") }
+    let parts = p.split("/")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.is_empty() { continue }
+        if part == "." && !(i == 0 && !p.starts_with("/")) { continue }
+        out.push(part)
+    }
+    out
+}

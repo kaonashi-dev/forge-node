@@ -1,0 +1,372 @@
+namespace review
+
+priv fn ht_file(path: str, patch: str) -> proto.DiffFile { fx_diff_file(path, patch) }
+
+priv fn ht_names(choices: [proto.HypothesisChoice]) -> Vec<proto.Hypothesis> {
+    let out: Vec<proto.Hypothesis> = []
+    for c in choices { out.push(c.hypothesis.clone()) }
+    out
+}
+
+priv fn ht_added(lines: [str]) -> str {
+    let out = ""
+    for line in lines { out.push("+$line\n") }
+    out
+}
+
+priv fn ht_order(size: u64, files: [proto.DiffFile], states_intent: bool) -> Vec<proto.Hypothesis> { ht_names(select(size, [], files, states_intent, [], [])) }
+
+test "the default order leads with what any change can fall into" {
+    let quiet = [ht_file("src/total.rs", "+    price + qty\n")]
+    assert ht_order(1, quiet, false) == [proto.Hypothesis.Correctness]
+    assert ht_order(3, quiet, false) == [proto.Hypothesis.Correctness, .BrokenContract, .CrossLayerMismatch]
+    assert ht_order(8, quiet, false) == [
+        proto.Hypothesis.Correctness, .BrokenContract, .CrossLayerMismatch, .MissingTest, .ErrorSwallow, .MissingValidation
+        .LifecycleCancelRetry, .TransitionCleanup
+    ]
+    assert ht_order(0, quiet, false).len() == 1
+    assert ht_order(20, quiet, false).len() == 8
+    let chosen = select(3, [], quiet, false, [], [])
+    assert chosen[0].reason == proto.HYPOTHESIS_GENERALIST
+    assert chosen[1].reason == proto.HYPOTHESIS_DEFAULT_ORDER && chosen[2].reason == proto.HYPOTHESIS_DEFAULT_ORDER
+    for states_intent in [false, true] {
+        let names = ht_order(MAX_AGENTS, quiet, states_intent)
+        for narrow in [proto.Hypothesis.AuthBypass, .RaceCondition, .UntrustedRepoInput, .MigrationGap, .RetryNesting, .MoneyFlow] {
+            assert !names.contains(narrow)
+        }
+    }
+    let every = hypothesis_order()
+    every.sort()
+    let all = proto.Hypothesis.all()
+    all.sort()
+    assert every == all
+}
+
+test "a stated intent puts IntentGap first, ahead of the signals" {
+    let quiet = [ht_file("src/total.rs", "+    price + qty\n")]
+    let chosen = select(3, [], quiet, true, [], [])
+    assert ht_names(chosen) == [proto.Hypothesis.IntentGap, .Correctness, .BrokenContract]
+    assert chosen[0].reason == proto.HYPOTHESIS_STATED_INTENT
+    assert chosen[1].reason == proto.HYPOTHESIS_GENERALIST
+    assert ht_order(1, quiet, true) == [proto.Hypothesis.IntentGap]
+    let cancel = [ht_file("src/worker.rs", ht_added(["if cancelled { abort(); }", "flag.store(cancelled);"]))]
+    assert ht_order(3, cancel, true) == [proto.Hypothesis.IntentGap, .Correctness, .LifecycleCancelRetry]
+    assert ht_order(3, cancel, false) == [proto.Hypothesis.Correctness, .LifecycleCancelRetry, .BrokenContract]
+}
+
+test "explicit hypotheses override the size" {
+    for states_intent in [false, true] {
+        let chosen = select(3, [.MigrationGap, .MigrationGap, .DeadCode], [ht_file("src/lock.rs", "+let guard = state.lock();\n")], states_intent, [], [])
+        assert ht_names(chosen) == [proto.Hypothesis.MigrationGap, .DeadCode]
+    }
+    assert select(1, hypothesis_order(), [], false, [], []).len() == MAX_AGENTS
+    assert reviewer_count(1, hypothesis_order()) == MAX_AGENTS
+    assert reviewer_count(3, [.DeadCode, .DeadCode]) == 1
+    assert select(1, [.DeadCode], [], true, [], []).all({ c => c.reason == proto.HYPOTHESIS_REQUESTED })
+}
+
+test "a slice is the files matching the hypothesis or else every file" {
+    let files = [
+        ht_file("src/worker.rs", "+let guard = state.lock();\n"), ht_file("db/migrations/2.sql", "+ALTER TABLE users ADD COLUMN x;\n")
+        ht_file("README.md", "+words\n")
+    ]
+    let p = plan([.RaceCondition, .MigrationGap, .DeadCode], files, [])
+    assert p.agents[0].slice_paths == ["src/worker.rs"]
+    assert p.agents[1].slice_paths == ["db/migrations/2.sql"]
+    assert p.agents[2].slice_paths.len() == 3
+    assert p.agents[0].extra_instructions == instruction(.RaceCondition)
+}
+
+test "a slice file names its files redacted and the prompt asks for v2" {
+    let r = Redactor.new()
+    let spec = AgentSpec { hypothesis: .ErrorSwallow, slice_paths: ["src/ghp_0123456789abcdefghijklmnopqrstuvwxyz.rs"], extra_instructions: instruction(.ErrorSwallow) }
+    let text = slice_file(r, spec, "n0nce")
+    assert text.starts_with("# Hypothesis: ErrorSwallow\n")
+    assert text.contains("<slice-n0nce>\n- src/«redacted».rs\n</slice-n0nce>")
+    let resolved = fx_resolved()?
+    let p = reviewer_prompt(resolved, "/p/pack.md", "/p/slice-ErrorSwallow.md", spec, "n0nce", [.IntentGap, .ErrorSwallow])
+    assert p.contains("\"schema\":\"forge.review/v2\"")
+    assert p.contains("\"hypothesis\":\"ErrorSwallow\"")
+    assert p.contains("\"patterns\":[]")
+    assert !p.contains("\"diagram\"")
+    assert p.contains("/p/slice-ErrorSwallow.md")
+    assert p.contains("Do not emit `diagrams` or `pr_confidence`")
+    assert p.contains("A finding without `reachability` is dropped.")
+    assert p.contains("\"reachability\":{\"kind\"")
+    let step3 = p.find("3. Read <intent-n0nce> to find the code paths that carry the stated behaviours")?
+    let no_audit = p.find("Do not audit the claims (the IntentGap reviewer does)")?
+    let why = p.find("report a claimed behaviour missing or partial only when a ErrorSwallow defect is why")?
+    let hunt = p.find("4. Hunt for defects")?
+    assert step3 < no_audit && no_audit < why && why < hunt
+    assert p.contains("`summary` opens with one line giving your hypothesis' result")
+    assert !p.contains("against the intent, such as")
+    assert !p.contains("3. Validate the change against its intent.")
+    let gap = AgentSpec { hypothesis: .IntentGap, slice_paths: [], extra_instructions: instruction(.IntentGap) }
+    let own = reviewer_prompt(resolved, "/p/pack.md", "/p/slice-IntentGap.md", gap, "n0nce", [.IntentGap])
+    assert own.find("3. Validate the change against its intent.")? < own.find("4. Skip this step: step 3 is your whole hunt")?
+    assert !own.contains("4. Hunt for defects")
+    assert own.contains("`summary` opens with one line that judges the implementation against the intent")
+    assert own.contains("\"hypothesis\":\"IntentGap\"")
+    assert own.contains("anchored on the changed line where it enters the change (the new field, flag, handler or call) with `evidence` copied from that line, and in `body` quote the claim and name the layer it never reached. A claim with no changed line to anchor on goes in `summary`.")
+    let unaudited = reviewer_prompt(resolved, "/p/pack.md", "/p/slice-ErrorSwallow.md", spec, "n0nce", [.ErrorSwallow])
+    assert unaudited.contains("Do not audit the claims: hunt your hypothesis")
+    assert !unaudited.contains("IntentGap reviewer")
+    assert unaudited.contains("Report only findings that fit your hypothesis or break a rule")
+}
+
+test "a generalist owns the rules and reports what no specialist covers" {
+    let resolved = fx_resolved()?
+    let swarm = [proto.Hypothesis.IntentGap, .Correctness, .ErrorSwallow]
+    let agents = plan(swarm, [ht_file("src/a.rs", "+x\n"), ht_file("src/b.rs", "+y\n")], []).agents
+    let rules = "Check the change against each rule in <rules-n0nce>."
+    assert agents[1].slice_paths == ["src/a.rs", "src/b.rs"]
+    let general = reviewer_prompt(resolved, "/p/pack.md", "/p/slice.md", agents[1], "n0nce", swarm)
+    assert general.contains(rules)
+    assert general.contains("4. Hunt for defects")
+    assert general.contains("Do not audit the claims (the IntentGap reviewer does)")
+    assert general.contains("including one a specialist's hypothesis covers")
+    assert general.contains("\"hypothesis\":\"Correctness\"")
+    let specialist = reviewer_prompt(resolved, "/p/pack.md", "/p/slice.md", agents[2], "n0nce", swarm)
+    assert !specialist.contains(rules)
+    assert specialist.contains("the Correctness reviewer covers everything else and the rules")
+}
+
+test "IntentGap audits only a stated intent with logic enabled" {
+    let resolved = fx_resolved()?
+    assert audits_intent(resolved, true)
+    assert !audits_intent(resolved, false)
+    resolved.categories = Categories { on: [false, true, false, false, false] }
+    assert !audits_intent(resolved, true)
+    let quiet = [ht_file("src/total.rs", "+    price + qty\n")]
+    assert ht_names(select(2, [], quiet, audits_intent(resolved, true), [], [])) == [proto.Hypothesis.Correctness, .BrokenContract]
+}
+
+priv fn ht_finding(fingerprint: str, severity: proto.Severity, rule: Option<str>) -> proto.Finding {
+    proto.Finding {
+        id: 9, fingerprint: fingerprint.clone(), path: "src/a.rs", line: .None, end_line: .None, severity, category: "logic"
+        rule_id: rule.clone(), confidence: 0.9, title: "t", body: "b", evidence: "e", suggestion: .None
+    }
+}
+
+priv fn ht_validated(findings: [proto.Finding]) -> AgentAnswer {
+    .Validated(Validated {
+        summary: "s", findings: findings.to_vec(), invalid_anchors: 0, unverified: 0, without_reachability: 0, total: 0
+        low_confidence: 0, trimmed: 0, suppressed: 0, withheld: []
+    })
+}
+
+priv fn ht_at(fingerprint: str, severity: proto.Severity, line: u32, end_line: Option<u32>) -> proto.Finding {
+    let f = ht_finding(fingerprint, severity, .None)
+    f.line = .Some(line)
+    f.end_line = end_line
+    f
+}
+
+test "the generalist and a specialist on the same lines are one finding" {
+    let out = consolidate([
+        (.Correctness, ht_validated([ht_at("general", .P2, 10, .Some(12))]))
+        (.ErrorSwallow, ht_validated([ht_at("swallow", .P1, 12, .None), ht_at("elsewhere", .P1, 40, .None)]))
+    ], 40) ?? Consolidated {}
+    assert out.findings.len() == 2
+    assert out.findings[0].fingerprint == "swallow" && out.findings[0].hypothesis == .Some(.ErrorSwallow)
+    assert out.findings[1].fingerprint == "elsewhere" && out.findings[1].hypothesis == .Some(.ErrorSwallow)
+}
+
+test "the same fingerprint keeps the more severe and then the ruled one" {
+    let .Some(out) = consolidate([
+        (.AuthBypass, ht_validated([ht_finding("f1", .P2, .None), ht_finding("f2", .P1, .None)]))
+        (.BrokenContract, ht_validated([ht_finding("f1", .P1, .None), ht_finding("f2", .P1, .Some("rule"))]))
+        (.ErrorSwallow, ht_validated([]))
+    ], 40) else { assert false; return }
+    assert out.findings.len() == 2
+    let f1 = out.findings.find_index { f => f.fingerprint == "f1" } ?? 9
+    assert out.findings[f1].severity == .P1 && out.findings[f1].hypothesis == .Some(.BrokenContract)
+    let f2 = out.findings.find_index { f => f.fingerprint == "f2" } ?? 9
+    assert out.findings[f2].rule_id == .Some("rule")
+    assert out.findings[0].id == 1 && out.findings[1].id == 2
+    assert contains_str(out.notes, "hypothesis discarded: ErrorSwallow")
+    assert out.covered == [proto.Hypothesis.BrokenContract]
+}
+
+test "a rejected agent is a note and max findings applies once" {
+    let .Some(out) = consolidate([
+        (.AuthBypass, AgentAnswer.Uncovered("timed out"))
+        (.BrokenContract, ht_validated([ht_finding("a", .P2, .None), ht_finding("b", .P0, .None)]))
+        (.ErrorSwallow, ht_validated([ht_finding("c", .P1, .None)]))
+    ], 2) else { assert false; return }
+    assert out.findings.len() == 2 && out.findings[0].fingerprint == "b" && out.findings[1].fingerprint == "c"
+    assert contains_str(out.notes, "hypothesis_uncovered: AuthBypass: timed out")
+    assert contains_str(out.withheld, "a")
+    assert consolidate([(.AuthBypass, AgentAnswer.Uncovered("x"))], 40).is_none()
+}
+
+test "the diff's signals choose before the default order" {
+    let files = [ht_file("src/worker.rs", ht_added([
+        "let cancelled = Arc::new(AtomicBool::new(false));", "if cancel_requested { return; }"
+        "impl Drop for Guard { fn drop(&mut self) {} }", "self.pending_reads.clear();", "pending.push(read);", "on_reconnect();"
+        "let guard = state.lock();", "thread::spawn(worker);"
+    ]))]
+    let chosen = select(4, [], files, false, [], [])
+    assert ht_names(chosen) == [proto.Hypothesis.Correctness, .LifecycleCancelRetry, .TransitionCleanup, .RaceCondition]
+    assert chosen[1].reason == "diff: cancel ×1, cancelled ×1, drop ×1"
+    assert chosen[2].reason == "diff: pending ×2, reconnect ×1"
+    assert chosen[3].reason == "diff: lock ×1, thread ×1, spawn ×1"
+    let more = select(6, [], files, false, [], [])
+    assert ht_names(more)[4..].to_vec() == [proto.Hypothesis.BrokenContract, .CrossLayerMismatch]
+    assert more[4].reason == proto.HYPOTHESIS_DEFAULT_ORDER
+}
+
+test "signals are whole identifier words and paths weigh like two lines" {
+    let words = [ht_file("src/a.rs", ht_added(["let block = clock.capture();", "let blocked = 1;"]))]
+    assert ht_order(2, words, false) == [proto.Hypothesis.Correctness, .BrokenContract]
+    assert ht_order(2, [ht_file("db/migrations/2.sql", "+-- nothing\n")], false) == [proto.Hypothesis.Correctness, .BrokenContract]
+    let chosen = select(2, [], [ht_file("db/migrations/2.sql", "+ALTER TABLE users ADD COLUMN x;\n")], false, [], [])
+    assert ht_names(chosen) == [proto.Hypothesis.Correctness, .MigrationGap]
+    assert chosen[1].reason == "diff: migrations ×1, alter ×1, column ×1"
+    assert ht_order(2, [ht_file("src/a.rs", "+let guard = state.lock();\n")], false) == [proto.Hypothesis.Correctness, .BrokenContract]
+    let camel = [ht_file("src/a.rs", ht_added(["fetchPendingReads();", "on_reconnect(pending);"]))]
+    assert ht_order(2, camel, false) == [proto.Hypothesis.Correctness, .TransitionCleanup]
+}
+
+test "only the first scored lines are read" {
+    let lines: Vec<str> = []
+    for _ in 0..MAX_SCORED_LINES { lines.push("let x = 1;") }
+    lines.push("mutex.lock();")
+    lines.push("thread::spawn(f);")
+    assert ht_order(2, [ht_file("src/a.rs", ht_added(lines))], false) == [proto.Hypothesis.Correctness, .BrokenContract]
+}
+
+test "every hypothesis has its own instruction and keywords" {
+    for h in proto.Hypothesis.all() {
+        assert instruction(h) != "Look for defects the change introduces."
+        if !(h is .IntentGap | .Correctness) { assert !keywords(h).is_empty() }
+    }
+    let files = [ht_file("src/a.rs", "+x\n"), ht_file("src/b.rs", "+y\n")]
+    assert plan([.IntentGap], files, []).agents[0].slice_paths == ["src/a.rs", "src/b.rs"]
+    let lifecycle = plan([.LifecycleCancelRetry, .UntrustedRepoInput], [ht_file("src/cancel.rs", "+flag.store(true);\n"), ht_file("src/fs.rs", "+std::os::unix::fs::symlink(a, b);\n")], [])
+    assert lifecycle.agents[0].slice_paths == ["src/cancel.rs"]
+    assert lifecycle.agents[1].slice_paths == ["src/fs.rs"]
+}
+
+test "a spec source suggests the risks its words and paths name" {
+    let source = "Cancel the fetch when the tab closes.\nThe retry must not run after a cancel.\nKeep the cache across a restart."
+    let chosen = suggest(source, ["crates/daemon/src/cache.rs"], 2)
+    assert ht_names(chosen) == [proto.Hypothesis.MemoryDiskDrift, .LifecycleCancelRetry]
+    assert chosen[0].reason == "spec: cache ×2, restart ×1"
+    assert suggest("Rename the button label.", [], 4).is_empty()
+}
+
+priv fn ht_specialist(name: str, signals: [str], always: bool) -> Specialist {
+    Specialist { name: name.clone(), instruction: "Hunt $name.", signals: signals.to_vec(), keywords: ["charge"], always }
+}
+
+priv fn ht_repo(name: str) -> proto.Hypothesis { .Repository(name.clone()) }
+
+test "a repository specialist takes a reviewer always or by its signals" {
+    let quiet = [ht_file("src/a.rs", "+let x = 1;\n")]
+    let ledger = ht_specialist("LedgerInvariant", [], true)
+    let chosen = select(4, [], quiet, true, [], [ledger.clone()])
+    assert ht_names(chosen) == [proto.Hypothesis.IntentGap, .Correctness, ht_repo("LedgerInvariant"), .BrokenContract]
+    assert chosen[2].reason == proto.HYPOTHESIS_REPOSITORY
+    assert ht_names(select(2, [], quiet, true, [], [ledger])) == [proto.Hypothesis.IntentGap, .Correctness]
+    let payments = ht_specialist("Payments", ["refund", "lock"], false)
+    let refunds = [ht_file("src/pay.rs", "+let guard = refund.lock();\n+thread::spawn(refund);\n")]
+    let routed = select(3, [], refunds, false, [], [payments.clone()])
+    assert ht_names(routed) == [proto.Hypothesis.Correctness, ht_repo("Payments"), .RaceCondition]
+    assert routed[1].reason == "diff: refund ×2, lock ×1"
+    let posted = [ht_file("src/l.rs", "+ledger.post();\n+ledger.close();\n")]
+    assert ht_names(select(2, [], posted, false, [], [ht_specialist("Ledger", ["ledger"], false)])) == [proto.Hypothesis.Correctness, ht_repo("Ledger")]
+    assert !ht_names(select(3, [], quiet, false, [], [payments.clone()])).contains(ht_repo("Payments"))
+    assert ht_names(select(3, [ht_repo("Payments")], quiet, false, [], [payments])) == [ht_repo("Payments")]
+}
+
+test "a requested hypothesis the repository does not define is named" {
+    let asked = [proto.Hypothesis.RaceCondition, ht_repo("Payments"), ht_repo("Ledger")]
+    assert undefined(asked, [ht_specialist("Payments", [], false)]) == ["Ledger"]
+    assert undefined(asked[..1], []).is_empty()
+}
+
+test "a repository specialist hunts with its own words and instruction" {
+    let resolved = fx_resolved()?
+    let payments = ht_specialist("Payments", [], false)
+    let swarm = [proto.Hypothesis.Correctness, ht_repo("Payments")]
+    let agents = plan(swarm, [ht_file("src/charge.rs", "+charge(card);\n"), ht_file("src/ui.rs", "+render();\n")], [payments]).agents
+    assert agents[1].slice_paths == ["src/charge.rs"]
+    assert agents[1].extra_instructions == "Hunt Payments."
+    let text = reviewer_prompt(resolved, "/p/pack.md", "/p/slice.md", agents[1], "n0nce", swarm)
+    assert text.contains("## Your hypothesis: Payments\n\nHunt Payments.\n\nThis repository defines this hypothesis")
+    assert text.contains("\"hypothesis\":\"Payments\"")
+    assert text.contains("the Correctness reviewer covers everything else and the rules")
+    assert !reviewer_prompt(resolved, "/p/pack.md", "/p/slice.md", agents[0], "n0nce", swarm).contains("This repository defines this hypothesis")
+}
+
+test "a repository specialist keeps its findings under its own name" {
+    let .Some(out) = consolidate([(ht_repo("Payments"), ht_validated([ht_finding("a", .P1, .None)]))], 10) else { assert false; return }
+    assert out.findings[0].hypothesis == .Some(ht_repo("Payments"))
+    assert out.covered == [ht_repo("Payments")]
+}
+
+test "one word a change repeats does not choose a specialist" {
+    let crud = [ht_file("src/blacklist/blacklist.controller.ts", ht_added([
+        "async create(dto: CreateBlacklistEntryDto) {", "return this.service.create(dto);", "const entry = await this.dao.create(data);"
+        "fs.writeFileSync(out, body);", "const theme = tokens.primary;", "const spacing = tokens.space;"
+    ]))]
+    assert ht_order(3, crud, false) == [proto.Hypothesis.Correctness, .BrokenContract, .CrossLayerMismatch]
+    let auth = [ht_file("src/admin/guard.ts", ht_added(["if (!user.permissions.includes(\"admin\")) {", "const token = req.headers.authorization;"]))]
+    assert ht_order(2, auth, false) == [proto.Hypothesis.Correctness, .AuthBypass]
+}
+
+test "the approved spec's risks are reviewed before what the diff words suggest" {
+    let credentials = [ht_file("docs/cors.md", ht_added(["credentials and authorization tokens", "credentials again"]))]
+    let chosen = select(4, [], credentials, true, [.MissingValidation, .Correctness], [])
+    assert ht_names(chosen) == [proto.Hypothesis.IntentGap, .Correctness, .MissingValidation, .AuthBypass]
+    assert chosen[2].reason == proto.HYPOTHESIS_SPEC_RISK
+}
+
+test "the router preserves reserved reviewers and prioritizes included files" {
+    let r = Redactor.new()
+    let files = [ht_file("job.rs", "-send_once();"), ht_file("webhook.rs", "+retry();")]
+    let specialists = [ht_specialist("Invoices", ["invoice"], true), ht_specialist("Delivery", ["delivery"], false)]
+    let baseline = select(6, [], files, true, [.AuthBypass], specialists)
+    let .Some(request) = RouterRequest.new(baseline, files, specialists) else { assert false; return }
+    let text = request.prompt(r, .Some(Intent { text: "Retry lost acknowledgements" }), [])
+    assert text.contains("Retry lost acknowledgements") && text.contains("-send_once()")
+    let answer = r#"{"hypotheses":[{"name":"Idempotency","files":[0],"reason":"lost acknowledgement"}]}"#
+    let .Some(routed) = request.parse(r, answer) else { assert false; return }
+    assert routed.choices[..4].to_vec() == baseline[..4].to_vec()
+    assert routed.choices[4].hypothesis == .Idempotency
+    assert routed.choices[5] == baseline[4]
+    let p = plan(ht_names(routed.choices), files, specialists)
+    routed.focus(mut p)
+    assert p.agents[4].slice_paths == ["job.rs", "webhook.rs"]
+    assert request.parse(r, answer.replace("Idempotency", "Delivery")).is_some()
+    for name in ["Unknown", "IntentGap", "Correctness", "AuthBypass", "Invoices"] {
+        assert request.parse(r, answer.replace("Idempotency", name)).is_none()
+    }
+    assert request.parse(r, answer.replace("[0]", "[2]")).is_none()
+    assert request.parse(r, "not json").is_none()
+    assert request.parse(r, answer.replace("\"reason\"", "\"reason\":\"x\",\"reason\"")).is_none()
+    assert request.parse(r, answer.replace("\"files\":[0]", "\"files\":[0],\"extra\":1")).is_none()
+    assert RouterRequest.new(baseline[..4], files, specialists).is_none()
+    assert RouterRequest.new(select(3, [.DeadCode], files, false, [], []), files, []).is_none()
+}
+
+test "specialist risks can win the only open seat without a model" {
+    for case in [
+        ("events/webhook.rs", "+dedup(delivery)", proto.Hypothesis.Idempotency), ("settings.toml", "+[config]", proto.Hypothesis.ConfigDrift)
+        ("queue.rs", "+unbounded()", proto.Hypothesis.UnboundedGrowth), ("db/query.rs", "+select * from posts", proto.Hypothesis.NPlusOneQuery)
+    ] {
+        assert select(3, [], [ht_file(case.0, case.1)], true, [], [])[2].hypothesis == case.2
+    }
+}
+
+test "a change to money brings in the money flow reviewer" {
+    let files = [ht_file("src/billing/refund.rs", ht_added(["let refund_amount = payment.amount - fee;", "ledger.debit(account, refund_amount);", "balance -= refund_amount;"]))]
+    assert ht_order(3, files, false).contains(proto.Hypothesis.MoneyFlow)
+}
+
+test "identifier words split on punctuation and on a lower-to-upper step" {
+    assert identifier_words("fetchPendingReads") == ["fetch", "Pending", "Reads"]
+    assert identifier_words("pending_reads-x é") == ["pending", "reads", "x"]
+    assert identifier_words("HTTPServer") == ["HTTPServer"]
+}

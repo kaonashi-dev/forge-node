@@ -1,0 +1,226 @@
+namespace agents.history
+
+// An oversized record is never resident: it is skipped, the records after it still count, and a
+// transcript read says it is incomplete.
+test "a claude record over the cap is skipped not read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let session = claude_run(dir.path(), "ses-1", 1)?
+        let lines = std.sys.Fs.read_text(session.transcript_path)?
+        let huge = "x".repeat(MAX_RECORD_BYTES)
+        lines.push("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$huge\"}]}}\n")
+        lines.push("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"after\"}]},\"timestamp\":\"2026-01-01T00:00:02Z\"}\n")
+        put(session.transcript_path, lines)?
+        let scan = scan_file(session.transcript_path) ?? Scan {}
+        assert scan.messages == 3
+        assert scan.last_assistant == .Some("after")
+        let read = read_transcript(session, 80, 36_000)
+        assert read.turns == 3
+        assert read.truncated
+    }
+}
+
+test "transcript carries the conversation and its subagents" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = root_of(dir.path())
+        let transcript = std.path.join(dir.path(), "ses-1.jsonl")
+        put(transcript, "{\"type\":\"user\",\"cwd\":${agents.json_quote(dir.path())},\"gitBranch\":\"main\",\"message\":{\"content\":\"ship it\"},\"timestamp\":\"2026-01-01T00:00:00Z\"}\n{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5\",\"content\":[{\"type\":\"text\",\"text\":\"Shipped.\\nAll green.\"}]},\"timestamp\":\"2026-01-01T00:01:00Z\"}\n")?
+        let subagents = std.path.join(std.path.join(dir.path(), "ses-1"), "subagents")
+        put(std.path.join(subagents, "agent-a.jsonl"), "{}\n")?
+        put(std.path.join(subagents, "agent-b.jsonl"), "{}\n")?
+        put(std.path.join(subagents, "agent-b.meta.json"), "{}\n")?
+        let .Some(parsed) = parse_transcript(transcript, root) else {
+            assert false
+            return
+        }
+        assert parsed.session_id == "ses-1"
+        assert parsed.title == "ship it"
+        assert parsed.branch == .Some("main")
+        assert parsed.preview == .Some("Shipped. All green.")
+        assert parsed.model == .Some("claude-opus-5")
+        assert parsed.message_count == 2
+        // Only the `.jsonl` transcripts count.
+        assert parsed.subagent_count == 2
+        assert parsed.started_at.text == "2026-01-01T00:00:00Z"
+        assert parsed.last_activity.text == "2026-01-01T00:01:00Z"
+    }
+}
+
+test "transcript from another directory is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let transcript = std.path.join(dir.path(), "ses-2.jsonl")
+        put(transcript, "{\"type\":\"user\",\"cwd\":\"/somewhere/else\",\"message\":{\"content\":\"hi\"}}\n")?
+        assert parse_transcript(transcript, root_of(dir.path())).is_none()
+    }
+}
+
+test "a truncated slug is found by prefix whatever its hash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let workdir = tmp.path()
+        for part in ["a", "b", "c", "d"] { workdir = std.path.join(workdir, part.repeat(60)) }
+        mkdirs(workdir)?
+        let slug = claude_slug(workdir)
+        assert slug.len() > CLAUDE_SLUG_MAX
+        let store = std.path.join(tmp.path(), ".claude")
+        let projects = std.path.join(store, "projects")
+        let prefix: str = slug[..CLAUDE_SLUG_MAX].clone()
+        put(std.path.join(std.path.join(projects, "$prefix-anyhash"), "ses-deep.jsonl"), claude_hello(workdir))?
+        // Another path with the same 200-character prefix lands in a sibling.
+        put(std.path.join(std.path.join(projects, "$prefix-otherhash"), "ses-sibling.jsonl"), claude_hello(std.path.join(workdir, "elsewhere")))?
+        let out: Vec<proto.ExternalAgentSession> = []
+        discover_claude(store, root_of(workdir), claude_slugs(workdir), mut out)
+        assert session_ids(out) == ["ses-deep"]
+        assert claude_transcript_in(store, workdir, "ses-deep").is_some()
+    }
+}
+
+test "claude history under a path with spaces is found" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let workdir = std.path.join(std.path.join(tmp.path(), "Application Support"), "proj")
+        mkdirs(workdir)?
+        let store = std.path.join(tmp.path(), ".claude")
+        put(std.path.join(std.path.join(std.path.join(store, "projects"), claude_slug(workdir)), "ses-spaced.jsonl"), claude_hello(workdir))?
+        let out: Vec<proto.ExternalAgentSession> = []
+        discover_claude(store, root_of(workdir), claude_slugs(workdir), mut out)
+        assert session_ids(out) == ["ses-spaced"]
+    }
+}
+
+// The transcripts of a profile's account are found where that profile put them, and the card
+// says which login can resume it.
+test "a profiles store is scanned for the directory being viewed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let workdir = std.path.join(tmp.path(), "proj")
+        mkdirs(workdir)?
+        let root = root_of(workdir)
+        let store = std.path.join(tmp.path(), ".claude-personal")
+        put(std.path.join(std.path.join(std.path.join(store, "projects"), claude_slug(workdir)), "ses-personal.jsonl"), claude_hello(workdir))?
+        let account = Account { dir: store, profile: .Some(new_id()) }
+        let out: Vec<proto.ExternalAgentSession> = []
+        discover_claude(account.dir, root, claude_slugs(workdir), mut out)
+        stamp_account(mut out, 0, account)
+        assert session_ids(out) == ["ses-personal"]
+        assert out[0].profile_id == account.profile
+        let empty: Vec<proto.ExternalAgentSession> = []
+        discover_claude(std.path.join(tmp.path(), ".claude"), root, claude_slugs(workdir), mut empty)
+        assert empty.is_empty()
+    }
+}
+
+priv fn last_of(lines: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("hist")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = std.path.join(dir.path(), "s.jsonl")
+    put(path, std.text.join(lines, "\n"))?
+    last_assistant_message(CLAUDE_PROVIDER, path)
+}
+
+test "the last assistant message is its last text block" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = [
+            "{\"type\":\"user\",\"message\":{\"content\":\"review\"}}"
+            assistant_line("[{\"type\":\"text\",\"text\":\"first\"}]")
+            assistant_line("[{\"type\":\"thinking\",\"thinking\":\"hm\"},{\"type\":\"text\",\"text\":\"{\\\"schema\\\":\\\"forge.review/v1\\\"}\"}]")
+        ]
+        assert last_of(lines)? == .Some("{\"schema\":\"forge.review/v1\"}")
+    }
+}
+
+test "a fenced reply with prose comes back whole" {
+    provide { std.sys.Host } {
+        let text = "Here it is:\n```json\n{\"schema\":\"forge.review/v1\"}\n```\nDone."
+        let lines: Vec<str> = [assistant_line("[{\"type\":\"text\",\"text\":${agents.json_quote(text)}}]")]
+        assert last_of(lines)? == .Some(text)
+    }
+}
+
+test "a reply ending in exit plan mode is its plan" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = [
+            assistant_line("[{\"type\":\"text\",\"text\":\"earlier\"}]")
+            assistant_line("[{\"type\":\"text\",\"text\":\"Here is my plan\"},{\"type\":\"tool_use\",\"name\":\"ExitPlanMode\",\"input\":{\"plan\":\"{\\\"schema\\\":\\\"forge.review/v1\\\"}\"}}]")
+        ]
+        assert last_of(lines)? == .Some("{\"schema\":\"forge.review/v1\"}")
+    }
+}
+
+test "the loaded skills are the skill tool calls in order each once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "s.jsonl")
+        let lines: Vec<str> = [
+            assistant_line("[{\"type\":\"text\",\"text\":\"Loading the guidance\"},{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{\"skill\":\"acme:review-standards\"}}]")
+            assistant_line("[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"Skill\"}},{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{\"command\":\"/payments\"}},{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{\"skill\":\"acme:review-standards\"}}]")
+        ]
+        put(path, std.text.join(lines, "\n"))?
+        assert loaded_skills(CLAUDE_PROVIDER, path) == ["acme:review-standards", "payments"]
+        assert loaded_skills("cursor", path).is_empty()
+        assert loaded_skills(CLAUDE_PROVIDER, std.path.join(dir.path(), "missing.jsonl")).is_empty()
+    }
+}
+
+test "no assistant record is none" {
+    provide { std.sys.Host } {
+        assert last_of(["{\"type\":\"user\",\"message\":{\"content\":\"review\"}}"])?.is_none()
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert last_assistant_message(CLAUDE_PROVIDER, std.path.join(dir.path(), "missing.jsonl")).is_none()
+        let other = std.path.join(dir.path(), "x.jsonl")
+        put(other, assistant_line("[{\"type\":\"text\",\"text\":\"hi\"}]"))?
+        assert last_assistant_message("cursor", other).is_none()
+    }
+}
+
+test "an oversized record is skipped by the last assistant message" {
+    provide { std.sys.Host } {
+        let huge = "x".repeat(MAX_RECORD_BYTES + 10)
+        let lines: Vec<str> = [
+            assistant_line("[{\"type\":\"text\",\"text\":\"kept\"}]")
+            assistant_line("[{\"type\":\"text\",\"text\":\"$huge\"}]")
+        ]
+        assert last_of(lines)? == .Some("kept")
+    }
+}
+
+test "a minted transcript is found at its slug without a scan" {
+    provide { std.sys.Host } {
+        let store = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move store)
+        let cwd = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move cwd)
+        let id = "0190a8f2-0000-7000-8000-000000000001"
+        assert claude_transcript_in(store.path(), cwd.path(), id).is_none()
+        let canonical = std.sys.Fs.resolve(cwd.path())?
+        let path = std.path.join(std.path.join(std.path.join(store.path(), "projects"), claude_slug(canonical)), "$id.jsonl")
+        put(path, "")?
+        assert claude_transcript_in(store.path(), cwd.path(), id) == .Some(path)
+        assert minted_transcript("cursor", .Some(store.path()), cwd.path(), id).is_none()
+        assert minted_transcript(CLAUDE_PROVIDER, .Some(store.path()), cwd.path(), "../x").is_none()
+    }
+}
+
+test "a minted transcript is read from the launch config dir" {
+    provide { std.sys.Host } {
+        let launched = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move launched)
+        let cwd = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move cwd)
+        let id = "0190a8f2-0000-7000-8000-000000000002"
+        let canonical = std.sys.Fs.resolve(cwd.path())?
+        let path = std.path.join(std.path.join(std.path.join(launched.path(), "projects"), claude_slug(canonical)), "$id.jsonl")
+        put(path, "")?
+        assert minted_transcript(CLAUDE_PROVIDER, .Some(launched.path()), cwd.path(), id) == .Some(path)
+    }
+}

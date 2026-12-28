@@ -1,0 +1,7 @@
+Package {
+    name: "forge_store"
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../proto" } }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

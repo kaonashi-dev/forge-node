@@ -1,0 +1,648 @@
+namespace proto
+
+// The window a headless editor publishes, as the GUI receives it: a window of lines (text,
+// scopes, ranges), never a cell grid. Columns are UTF-16 code units. Runtime-only.
+
+/// The colour class a run of text carries; the GUI maps each one to a theme token.
+@derive(Copy, Eq, Show)
+pub enum EditorScope {
+    Plain
+    Comment
+    Keyword
+    ControlKeyword
+    String
+    Number
+    Type
+    Function
+    Property
+    Constant
+}
+
+/// A run of one row's text that shares a scope.
+@derive(Eq, Show)
+pub struct EditorSpan {
+    pub text: str
+    pub scope: EditorScope = .Plain
+}
+
+/// One line of the window.
+@derive(Eq, Show)
+pub struct EditorRow {
+    /// 0-based line in the document.
+    pub line: u32
+    /// The row was longer than the editor's per-row cap and is cut.
+    pub truncated: bool = false
+    /// Concatenating the spans reproduces the row's text.
+    pub spans: Vec<EditorSpan>
+    /// What the working tree did to this line, drawn with the row so it cannot point at a line
+    /// that moved.
+    pub mark: Option<EditorMark> = .None
+    /// The worst thing a checker said about this line.
+    pub diagnostic: Option<EditorSeverity> = .None
+    /// A foldable block starts here; the number is how many lines it hides, so `Some(0)` is open
+    /// and none is not foldable.
+    pub fold: Option<u32> = .None
+    /// `content_fingerprint`, set by the daemon; `0` means unknown, so the row is rebuilt.
+    pub fingerprint: u64 = 0
+}
+
+const JS_SAFE_INTEGER: u64 = (1 << 53) - 1
+
+/// A hash of everything the row paints, masked to 53 bits so a JavaScript surface reads it
+/// exactly, and never `0`. The same value as the Rust daemon's: SipHash-1-3 with a zero key over
+/// what `#[derive(Hash)]` feeds it (an enum's discriminant as 8 little-endian bytes, text then
+/// `0xff`).
+pub fn EditorRow.content_fingerprint(r: EditorRow) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if r.truncated { 1 } else { 0 })
+    match r.mark {
+        .Some(m) => {
+            b.push_u64_le(1)
+            b.push_u64_le(editor_mark_index(m))
+        }
+        .None => b.push_u64_le(0)
+    }
+    match r.diagnostic {
+        .Some(s) => {
+            b.push_u64_le(1)
+            b.push_u64_le(editor_severity_index(s))
+        }
+        .None => b.push_u64_le(0)
+    }
+    match r.fold {
+        .Some(f) => {
+            b.push_u64_le(1)
+            b.push_u32_le(f)
+        }
+        .None => b.push_u64_le(0)
+    }
+    for span in r.spans {
+        b.push_str(span.text)
+        b.push_byte(0xff)
+        b.push_u64_le(editor_scope_index(span.scope))
+    }
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    std.num.max(key.hash13(b) & JS_SAFE_INTEGER, 1)
+}
+
+/// The row's text, reassembled from its spans.
+pub fn EditorRow.text(r: EditorRow) -> str {
+    let out = ""
+    for span in r.spans { out.push(span.text) }
+    out
+}
+
+priv fn editor_mark_index(m: EditorMark) -> u64 {
+    match m {
+        .Added => 0
+        .Modified => 1
+        .Deleted => 2
+    }
+}
+
+priv fn editor_severity_index(s: EditorSeverity) -> u64 {
+    match s {
+        .Error => 0
+        .Warning => 1
+        .Info => 2
+    }
+}
+
+priv fn editor_scope_index(s: EditorScope) -> u64 {
+    match s {
+        .Plain => 0
+        .Comment => 1
+        .Keyword => 2
+        .ControlKeyword => 3
+        .String => 4
+        .Number => 5
+        .Type => 6
+        .Function => 7
+        .Property => 8
+        .Constant => 9
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorMark {
+    Added
+    Modified
+    /// Something was removed at this line; the line itself still exists.
+    Deleted
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorSeverity {
+    Error
+    Warning
+    Info
+}
+
+/// A position in the document, as a browser would index it.
+@derive(Copy, Eq, Show)
+pub struct EditorPlace {
+    /// 0-based.
+    pub line: u32 = 0
+    /// 0-based, in UTF-16 code units of the line's text.
+    pub column: u32 = 0
+}
+
+/// `from` precedes `to`.
+@derive(Copy, Eq, Show)
+pub struct EditorRange {
+    pub from: EditorPlace = EditorPlace {}
+    pub to: EditorPlace = EditorPlace {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditorDecorationKind {
+    Match
+    ActiveMatch
+    Bracket
+}
+
+@derive(Copy, Eq, Show)
+pub struct EditorDecoration {
+    pub kind: EditorDecorationKind
+    pub range: EditorRange
+}
+
+/// A collapsed block: the header line, which stays visible, and how many lines it hides.
+@derive(Copy, Eq, Show)
+pub struct EditorFold {
+    pub header: u32
+    pub hidden: u32
+}
+
+/// The window the editor chose and everything painted in it. A frame older than the one a
+/// surface has is dropped on `doc_version`: two frames' order on a socket is not their build order.
+@derive(Eq, Show)
+pub struct EditorFrame {
+    pub buffer_id: u64 = 0
+    pub doc_version: u64 = 0
+    /// 0-based first line of `rows`.
+    pub first_line: u32 = 0
+    /// Lines in the document, so the scroll container has a height.
+    pub total_lines: u32 = 0
+    /// Lines hidden by folds anywhere in the document.
+    pub hidden_lines: u32 = 0
+    /// Lines hidden by folds above `first_line`.
+    pub hidden_above: u32 = 0
+    /// Ascending, contiguous except across a fold.
+    pub rows: Vec<EditorRow> = []
+    /// The window stopped short of what was asked for, against the editor's byte budget.
+    pub clipped: bool = false
+    pub folded: Vec<EditorFold> = []
+    pub caret: EditorPlace = EditorPlace {}
+    /// Every non-empty selected range.
+    pub selection: Vec<EditorRange> = []
+    /// Carets beyond `caret`, in document order.
+    pub extra_carets: Vec<EditorPlace> = []
+    pub decorations: Vec<EditorDecoration> = []
+}
+
+/// A key the surface captured, named rather than encoded as bytes. An unknown key does nothing.
+@derive(Copy, Eq, Show)
+pub enum EditorKey {
+    /// A Unicode scalar value.
+    Char(u32)
+    Enter
+    Tab
+    Backspace
+    Delete
+    Escape
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    PageUp
+    PageDown
+    Insert
+    /// `F1`..`F12`; a larger number is ignored.
+    Function(u8)
+}
+
+/// Modifier bits on an `EditorInputEvent`.
+pub const EDITOR_MODIFIER_SHIFT: u8 = 1
+pub const EDITOR_MODIFIER_CONTROL: u8 = 2
+pub const EDITOR_MODIFIER_ALT: u8 = 4
+/// Command on macOS, Super elsewhere.
+pub const EDITOR_MODIFIER_META: u8 = 8
+
+@derive(Copy, Eq, Show)
+pub enum EditorPointer {
+    Down
+    Drag
+    Up
+}
+
+/// One thing that happened in the surface.
+@derive(Eq, Show)
+pub enum EditorInputEvent {
+    Key { key: EditorKey, modifiers: u8 = 0 }
+    /// Committed text: a paste, or what an IME composition resolved to.
+    Text(str)
+    /// 0-based line; 0-based UTF-16 column within it.
+    Pointer { kind: EditorPointer, line: u32, column: u32, modifiers: u8 = 0 }
+    /// Whole lines, positive downward.
+    Wheel { lines: i32 }
+    Focus(bool)
+    /// Fold or unfold the block headed by this 0-based line.
+    ToggleFold { line: u32 }
+}
+
+/// Most input events one `SendEditorInput` may carry; must not exceed the control wire's own cap,
+/// since the daemon clamps before it forwards.
+pub const MAX_EDITOR_INPUT_EVENTS: u64 = 256
+
+/// Longest committed text one `EditorInputEvent.Text` may carry; clamped before the allocation.
+pub const MAX_EDITOR_TEXT_BYTES: u64 = 1024 * 1024
+
+// ---- Wire
+
+pub fn EditorScope.name(s: EditorScope) -> str {
+    match s {
+        .Plain => "Plain"
+        .Comment => "Comment"
+        .Keyword => "Keyword"
+        .ControlKeyword => "ControlKeyword"
+        .String => "String"
+        .Number => "Number"
+        .Type => "Type"
+        .Function => "Function"
+        .Property => "Property"
+        .Constant => "Constant"
+    }
+}
+
+impl Wire for EditorScope {
+    fn write(x: EditorScope, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorScope fails { WireError } {
+        let v = variant(d, n, "EditorScope")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Plain" => .Plain
+            "Comment" => .Comment
+            "Keyword" => .Keyword
+            "ControlKeyword" => .ControlKeyword
+            "String" => .String
+            "Number" => .Number
+            "Type" => .Type
+            "Function" => .Function
+            "Property" => .Property
+            "Constant" => .Constant
+            _ => fail unknown_variant("EditorScope", v.name)
+        }
+    }
+}
+
+impl Wire for EditorSpan {
+    fn write(x: EditorSpan, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "text", x.text)?
+        put(mut w, "scope", x.scope)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorSpan fails { WireError } {
+        expect_struct(d, n, "EditorSpan", 2)?
+        EditorSpan {
+            text: req(d, n, "text", 0)?
+            scope: def(d, n, "scope", 1, EditorScope.Plain)?
+        }
+    }
+}
+
+impl Wire for EditorRow {
+    fn write(x: EditorRow, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "line", x.line)?
+        put(mut w, "truncated", x.truncated)?
+        put(mut w, "spans", x.spans)?
+        put(mut w, "mark", x.mark)?
+        put(mut w, "diagnostic", x.diagnostic)?
+        put(mut w, "fold", x.fold)?
+        put(mut w, "fingerprint", x.fingerprint)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorRow fails { WireError } {
+        expect_struct(d, n, "EditorRow", 7)?
+        EditorRow {
+            line: req(d, n, "line", 0)?
+            truncated: def(d, n, "truncated", 1, false)?
+            spans: req(d, n, "spans", 2)?
+            mark: def(d, n, "mark", 3, .None)?
+            diagnostic: def(d, n, "diagnostic", 4, .None)?
+            fold: def(d, n, "fold", 5, .None)?
+            fingerprint: def(d, n, "fingerprint", 6, 0)?
+        }
+    }
+}
+
+impl Wire for EditorMark {
+    fn write(x: EditorMark, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Added => put_unit(mut w, "Added")?
+            .Modified => put_unit(mut w, "Modified")?
+            .Deleted => put_unit(mut w, "Deleted")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorMark fails { WireError } {
+        let v = variant(d, n, "EditorMark")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Added" => .Added
+            "Modified" => .Modified
+            "Deleted" => .Deleted
+            _ => fail unknown_variant("EditorMark", v.name)
+        }
+    }
+}
+
+impl Wire for EditorSeverity {
+    fn write(x: EditorSeverity, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Error => put_unit(mut w, "Error")?
+            .Warning => put_unit(mut w, "Warning")?
+            .Info => put_unit(mut w, "Info")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorSeverity fails { WireError } {
+        let v = variant(d, n, "EditorSeverity")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Error" => .Error
+            "Warning" => .Warning
+            "Info" => .Info
+            _ => fail unknown_variant("EditorSeverity", v.name)
+        }
+    }
+}
+
+impl Wire for EditorPlace {
+    fn write(x: EditorPlace, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "line", x.line)?
+        put(mut w, "column", x.column)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorPlace fails { WireError } {
+        expect_struct(d, n, "EditorPlace", 2)?
+        EditorPlace {
+            line: req(d, n, "line", 0)?
+            column: req(d, n, "column", 1)?
+        }
+    }
+}
+
+impl Wire for EditorRange {
+    fn write(x: EditorRange, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "from", x.from)?
+        put(mut w, "to", x.to)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorRange fails { WireError } {
+        expect_struct(d, n, "EditorRange", 2)?
+        EditorRange {
+            from: req(d, n, "from", 0)?
+            to: req(d, n, "to", 1)?
+        }
+    }
+}
+
+impl Wire for EditorDecorationKind {
+    fn write(x: EditorDecorationKind, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Match => put_unit(mut w, "Match")?
+            .ActiveMatch => put_unit(mut w, "ActiveMatch")?
+            .Bracket => put_unit(mut w, "Bracket")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorDecorationKind fails { WireError } {
+        let v = variant(d, n, "EditorDecorationKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Match" => .Match
+            "ActiveMatch" => .ActiveMatch
+            "Bracket" => .Bracket
+            _ => fail unknown_variant("EditorDecorationKind", v.name)
+        }
+    }
+}
+
+impl Wire for EditorDecoration {
+    fn write(x: EditorDecoration, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "kind", x.kind)?
+        put(mut w, "range", x.range)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorDecoration fails { WireError } {
+        expect_struct(d, n, "EditorDecoration", 2)?
+        EditorDecoration {
+            kind: req(d, n, "kind", 0)?
+            range: req(d, n, "range", 1)?
+        }
+    }
+}
+
+impl Wire for EditorFold {
+    fn write(x: EditorFold, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "header", x.header)?
+        put(mut w, "hidden", x.hidden)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorFold fails { WireError } {
+        expect_struct(d, n, "EditorFold", 2)?
+        EditorFold {
+            header: req(d, n, "header", 0)?
+            hidden: req(d, n, "hidden", 1)?
+        }
+    }
+}
+
+impl Wire for EditorFrame {
+    fn write(x: EditorFrame, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 13)
+        put(mut w, "buffer_id", x.buffer_id)?
+        put(mut w, "doc_version", x.doc_version)?
+        put(mut w, "first_line", x.first_line)?
+        put(mut w, "total_lines", x.total_lines)?
+        put(mut w, "hidden_lines", x.hidden_lines)?
+        put(mut w, "hidden_above", x.hidden_above)?
+        put(mut w, "rows", x.rows)?
+        put(mut w, "clipped", x.clipped)?
+        put(mut w, "folded", x.folded)?
+        put(mut w, "caret", x.caret)?
+        put(mut w, "selection", x.selection)?
+        put(mut w, "extra_carets", x.extra_carets)?
+        put(mut w, "decorations", x.decorations)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorFrame fails { WireError } {
+        expect_struct(d, n, "EditorFrame", 13)?
+        EditorFrame {
+            buffer_id: req(d, n, "buffer_id", 0)?
+            doc_version: req(d, n, "doc_version", 1)?
+            first_line: req(d, n, "first_line", 2)?
+            total_lines: req(d, n, "total_lines", 3)?
+            hidden_lines: def(d, n, "hidden_lines", 4, 0)?
+            hidden_above: def(d, n, "hidden_above", 5, 0)?
+            rows: req(d, n, "rows", 6)?
+            clipped: def(d, n, "clipped", 7, false)?
+            folded: def(d, n, "folded", 8, [])?
+            caret: req(d, n, "caret", 9)?
+            selection: def(d, n, "selection", 10, [])?
+            extra_carets: def(d, n, "extra_carets", 11, [])?
+            decorations: def(d, n, "decorations", 12, [])?
+        }
+    }
+}
+
+/// A `char` is written as text of exactly one scalar, which is all serde reads back.
+priv fn read_char(d: msgpack.Doc, n: msgpack.Node) -> u32 fails { WireError } {
+    let text = read_text(d, n)?
+    let it = std.text.chars(text)
+    let .Some(c) = it.next() else { fail wire_refuse("expected a character") }
+    if it.next().is_some() { fail wire_refuse("expected a single character") }
+    c
+}
+
+impl Wire for EditorKey {
+    fn write(x: EditorKey, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Char(c) => {
+                put_variant(mut w, "Char")?
+                w.write_str(std.text.from_scalar(c))?
+            }
+            .Enter => put_unit(mut w, "Enter")?
+            .Tab => put_unit(mut w, "Tab")?
+            .Backspace => put_unit(mut w, "Backspace")?
+            .Delete => put_unit(mut w, "Delete")?
+            .Escape => put_unit(mut w, "Escape")?
+            .Left => put_unit(mut w, "Left")?
+            .Right => put_unit(mut w, "Right")?
+            .Up => put_unit(mut w, "Up")?
+            .Down => put_unit(mut w, "Down")?
+            .Home => put_unit(mut w, "Home")?
+            .End => put_unit(mut w, "End")?
+            .PageUp => put_unit(mut w, "PageUp")?
+            .PageDown => put_unit(mut w, "PageDown")?
+            .Insert => put_unit(mut w, "Insert")?
+            .Function(f) => {
+                put_variant(mut w, "Function")?
+                emit(f, mut w)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorKey fails { WireError } {
+        let v = variant(d, n, "EditorKey")?
+        if v.name == "Char" { return .Char(read_char(d, payload(v, v.name)?)?) }
+        if v.name == "Function" { return .Function(take(d, payload(v, v.name)?)?) }
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Enter" => .Enter
+            "Tab" => .Tab
+            "Backspace" => .Backspace
+            "Delete" => .Delete
+            "Escape" => .Escape
+            "Left" => .Left
+            "Right" => .Right
+            "Up" => .Up
+            "Down" => .Down
+            "Home" => .Home
+            "End" => .End
+            "PageUp" => .PageUp
+            "PageDown" => .PageDown
+            "Insert" => .Insert
+            _ => fail unknown_variant("EditorKey", v.name)
+        }
+    }
+}
+
+impl Wire for EditorPointer {
+    fn write(x: EditorPointer, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Down => put_unit(mut w, "Down")?
+            .Drag => put_unit(mut w, "Drag")?
+            .Up => put_unit(mut w, "Up")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorPointer fails { WireError } {
+        let v = variant(d, n, "EditorPointer")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Down" => .Down
+            "Drag" => .Drag
+            "Up" => .Up
+            _ => fail unknown_variant("EditorPointer", v.name)
+        }
+    }
+}
+
+impl Wire for EditorInputEvent {
+    fn write(x: EditorInputEvent, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Key { key, modifiers } => {
+                put_variant(mut w, "Key")?
+                put_struct(mut w, 2)
+                put(mut w, "key", key)?
+                put(mut w, "modifiers", modifiers)?
+            }
+            .Text(text) => {
+                put_variant(mut w, "Text")?
+                emit(text, mut w)?
+            }
+            .Pointer { kind, line, column, modifiers } => {
+                put_variant(mut w, "Pointer")?
+                put_struct(mut w, 4)
+                put(mut w, "kind", kind)?
+                put(mut w, "line", line)?
+                put(mut w, "column", column)?
+                put(mut w, "modifiers", modifiers)?
+            }
+            .Wheel(lines) => {
+                put_variant(mut w, "Wheel")?
+                put_struct(mut w, 1)
+                put(mut w, "lines", lines)?
+            }
+            .Focus(on) => {
+                put_variant(mut w, "Focus")?
+                emit(on, mut w)?
+            }
+            .ToggleFold(line) => {
+                put_variant(mut w, "ToggleFold")?
+                put_struct(mut w, 1)
+                put(mut w, "line", line)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorInputEvent fails { WireError } {
+        let v = variant(d, n, "EditorInputEvent")?
+        let p = match v.name {
+            "Key" | "Text" | "Pointer" | "Wheel" | "Focus" | "ToggleFold" => payload(v, v.name)?
+            _ => fail unknown_variant("EditorInputEvent", v.name)
+        }
+        match v.name {
+            "Key" => {
+                expect_struct(d, p, "Key", 2)?
+                .Key { key: req(d, p, "key", 0)?, modifiers: def(d, p, "modifiers", 1, 0)? }
+            }
+            "Text" => .Text(take(d, p)?)
+            "Pointer" => {
+                expect_struct(d, p, "Pointer", 4)?
+                .Pointer {
+                    kind: req(d, p, "kind", 0)?
+                    line: req(d, p, "line", 1)?
+                    column: req(d, p, "column", 2)?
+                    modifiers: def(d, p, "modifiers", 3, 0)?
+                }
+            }
+            "Wheel" => {
+                expect_struct(d, p, "Wheel", 1)?
+                .Wheel(req(d, p, "lines", 0)?)
+            }
+            "Focus" => .Focus(take(d, p)?)
+            _ => {
+                expect_struct(d, p, "ToggleFold", 1)?
+                .ToggleFold(req(d, p, "line", 0)?)
+            }
+        }
+    }
+}

@@ -1,0 +1,173 @@
+namespace agents
+
+// A commit message drafted by one non-interactive run of an installed agent CLI: the arguments
+// that pick each provider's model at low effort, and how its answer or error is read back.
+
+/// Claude's model when `[commit_message] model` names none.
+pub const COMMIT_CLAUDE_MODEL: str = "claude-haiku-5-5"
+const COMMIT_EFFORT: str = "low"
+const MAX_COMMIT_OUTPUT: u64 = 262_144
+const MAX_STATE_FILE: u64 = 65_536
+const MAX_ERROR_CHARS: u64 = 300
+/// Replaces Claude Code's agent prompt: this run has no tools and one job.
+const CLAUDE_COMMIT_SYSTEM_PROMPT: str = "You write git commit messages. Answer with the message only."
+
+/// The arguments of one run. `model` is `[commit_message] model`: empty takes Claude Haiku, or
+/// the model OpenCode last switched to. Err names a provider that cannot draft.
+pub fn commit_message_args(provider: str, model: str, env: proto.ResolvedEnvironment) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let wanted = model.trim()
+    if provider == "claude" {
+        let chosen = if wanted.is_empty() { COMMIT_CLAUDE_MODEL } else { wanted }
+        return .Ok([
+            "-p"
+            "--model"
+            chosen
+            "--effort"
+            COMMIT_EFFORT
+            "--tools"
+            ""
+            "--strict-mcp-config"
+            "--no-session-persistence"
+            "--output-format"
+            "json"
+            "--system-prompt"
+            CLAUDE_COMMIT_SYSTEM_PROMPT
+        ])
+    }
+    if provider == "opencode" {
+        let args: Vec<str> = ["run", "--format", "json", "--agent", "plan", "--title", "Forge commit message"]
+        let chosen: Option<str> = if wanted.is_empty() { opencode_current_model(env) } else { .Some(wanted) }
+        // Without a model OpenCode takes its configured default, and no variant can be named.
+        if chosen is .Some(m) {
+            args.push("--model")
+            args.push(with_low_variant(m))
+        }
+        return .Ok(args)
+    }
+    .Err("$provider cannot draft commit messages")
+}
+
+/// OpenCode spells effort as a model variant, `provider/model#low`; a named variant is kept.
+priv fn with_low_variant(model: str) -> str {
+    if model.contains("#") { model.clone() } else { "$model#$COMMIT_EFFORT" }
+}
+
+/// The model OpenCode last switched to: the first of `recent` in its state file.
+pub fn opencode_current_model(env: proto.ResolvedEnvironment) -> Option<str> needs { std.sys.Fs } {
+    let state_dir: str = ""
+    if env.get("XDG_STATE_HOME") is .Some(dir) && !dir.is_empty() {
+        state_dir = dir
+    } else if env.get("HOME") is .Some(home) {
+        state_dir = std.path.join(home, ".local/state")
+    } else {
+        return .None
+    }
+    let path = std.path.join(state_dir, "opencode/model.json")
+    // A FIFO under that name would block `open` forever.
+    if !is_file(path) { return .None }
+    let bytes = capped_read(path, MAX_STATE_FILE) ?? return .None
+    let state = std.json.Value.parse_bytes(bytes) ?? return .None
+    let .Some(recent) = state.get_view("recent") else { return .None }
+    let .Some(current) = recent.at_view(0) else { return .None }
+    let .Some(provider) = json_str(current, "providerID") else { return .None }
+    let .Some(model) = json_str(current, "modelID") else { return .None }
+    if provider.is_empty() || model.is_empty() { return .None }
+    .Some("$provider/$model")
+}
+
+/// Run `program` once with `prompt` on stdin from `cwd` and return its answer, or what went
+/// wrong in words for the person.
+pub fn draft_commit_message(provider: str, program: str, model: str, env: proto.ResolvedEnvironment, cwd: str, prompt: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let args = match commit_message_args(provider, model, env) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    let spec = login_spec(program, args, env.vars, env.path_entries, timeout_ms, MAX_COMMIT_OUTPUT)
+    spec.cwd = cwd.clone()
+    spec.stdin = .Some(std.bytes.of_str(prompt))
+    let out = proc.run(spec) catch { e => return .Err("cannot run $provider: ${spawn_failure(e)}") }
+    if out.timed_out { return .Err("$provider did not answer within ${timeout_ms / 1000} s") }
+    let ok = out.success()
+    match move agent_answer(provider, out.stdout) {
+        .Error(error) => .Err("$provider: $error")
+        .Text(text) if ok => .Ok(text)
+        _ if !ok => {
+            let detail = clip_line(out.stderr_text())
+            let exit = out.status_text()
+            if detail.is_empty() { .Err("$provider exited with $exit") } else { .Err("$provider exited with $exit: $detail") }
+        }
+        _ => .Err("$provider answered with no text")
+    }
+}
+
+@derive(Eq, Show)
+pub enum AgentAnswer {
+    Text(str)
+    Error(str)
+    Nothing
+}
+
+/// Claude prints one result object; OpenCode prints one event per line. Both exit 0 with an
+/// error in the JSON for some failures.
+pub fn agent_answer(provider: str, stdout: [u8]) -> AgentAnswer {
+    let text: str = ""
+    for event in json_stream(stdout).values {
+        if provider == "claude" && json_is(event, "type", "result") {
+            let result = json_str(event, "result") ?? ""
+            if json_true(event, "is_error") { return .Error(clip_line(result)) }
+            text.push(result)
+        } else if provider == "opencode" && json_is(event, "type", "error") {
+            return .Error(clip_line(json_str2(event, "error", "message") ?? "unknown error"))
+        } else if provider == "opencode" && json_is(event, "type", "text") {
+            text.push(json_str2(event, "part", "text") ?? "")
+        }
+    }
+    if text.trim().is_empty() { .Nothing } else { .Text(text) }
+}
+
+/// One line of at most `MAX_ERROR_CHARS` characters, for a message the GUI shows.
+priv fn clip_line(text: str) -> str {
+    let line = std.text.join(split_whitespace(text), " ")
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        if count == MAX_ERROR_CHARS { return "${line[..at]}…" }
+        let decoded = std.text.decode_char(line, at)
+        at += decoded.len
+        count += 1
+    }
+    line
+}
+
+/// `text` split on Unicode whitespace, empty pieces dropped, like `str::split_whitespace`.
+pub fn split_whitespace(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if is_unicode_whitespace(decoded.c) {
+            if at > start { words.push(text[start..at].clone()) }
+            start = at + decoded.len
+        }
+        at += decoded.len
+    }
+    if text.len() > start { words.push(text[start..].clone()) }
+    words
+}
+
+/// `char::is_whitespace`: the Unicode `White_Space` property.
+pub fn is_unicode_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+/// Whether `text` contains any Unicode whitespace.
+pub fn has_whitespace(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if is_unicode_whitespace(decoded.c) { return true }
+        at += decoded.len
+    }
+    false
+}

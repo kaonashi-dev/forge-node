@@ -1,0 +1,56 @@
+namespace files
+
+priv fn fx_write(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    fx_write_bytes(root, rel, std.bytes.of_str(text))?
+}
+
+priv fn fx_write_bytes(root: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = path_join(root, rel)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root.clone())?
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// An empty file without the durable write `Fs.write` pays for, for fixtures of thousands.
+priv fn fx_touch(root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path_join(root, rel), .CreateNew)?
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn fx_mkdir(root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path_join(root, rel))?
+}
+
+priv fn fx_read(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path_join(root, rel))?
+}
+
+priv fn fx_exists(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path_join(root, rel)) ?? false
+}
+
+priv fn fx_link(target: str, root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.symlink(target, path_join(root, rel))?
+}
+
+priv fn fx_git(root: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    let _ = git.run_git(root, args)?.ok(args)?
+}
+
+/// A fresh repository whose commits need no signing key.
+priv fn fx_git_repo(root: str) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    fx_git(root, ["init", "-q"])?
+    fx_git(root, ["config", "user.email", "t@t"])?
+    fx_git(root, ["config", "user.name", "t"])?
+    fx_git(root, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn fx_paths(entries: [proto.FileEntry]) -> Vec<str> { [e.path.clone() for e in entries] }
+
+priv fn fx_entry(entries: [proto.FileEntry], path: str) -> Option<proto.FileEntry> {
+    for e in entries {
+        if e.path == path { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn fx_match_paths(r: SearchResults) -> Vec<str> { [m.path.clone() for m in r.matches] }

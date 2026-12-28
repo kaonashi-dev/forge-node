@@ -1,0 +1,23 @@
+namespace git
+
+test "blobs at a revision are read in order and the rest are none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let p = dir.path()
+        setup(p, ["init", "-q"])?
+        identity(p)?
+        std.sys.Fs.make_dir_all(std.path.join(p, "src"))?
+        write(std.path.join(p, "a.rs"), "fn a() {}\n")?
+        write(std.path.join(p, "src/b c.rs"), "fn b() {}\n")?
+        write(std.path.join(p, "big.rs"), std.text.repeat("x", 64))?
+        commit_all(p, "one")?
+        write(std.path.join(p, "a.rs"), "changed\n")?
+        let read = read_blobs(p, "HEAD", ["src/b c.rs", "gone.rs", "big.rs", "src", "a.rs", "line\nbreak"], 32, 1024)
+        assert read == [.Some("fn b() {}\n"), .None, .None, .None, .Some("fn a() {}\n"), .None]
+        let capped = read_blobs(p, "HEAD", ["a.rs", "src/b c.rs"], 32, 12)
+        assert capped == [.Some("fn a() {}\n"), .None]
+        assert read_blobs(p, "--help", ["a.rs"], 32, 1024)[0].is_none()
+        assert read_blobs(p, "HEAD", [], 32, 1024).is_empty()
+    }
+}

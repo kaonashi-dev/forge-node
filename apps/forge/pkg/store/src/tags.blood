@@ -1,0 +1,178 @@
+namespace store
+
+// Domain enums are stored as small, explicit TEXT tags, never through a serializer, so a column
+// keeps its value when a wire representation changes.
+
+/// The reason a loaded `Failed` session carries: the original is not a column.
+pub const FAILED_REASON_PLACEHOLDER: str = "reason not persisted across restart"
+
+pub fn decode_error(what: str, value: str, reason: str) -> Error {
+    Error.Decode("$what from ${std.json.encode(value)}: $reason")
+}
+
+pub fn parse_id(what: str, value: str) -> proto.Id fails { Error } {
+    let .Some(id) = proto.Id.parse_strict(value) else { fail decode_error(what, value, "not a UUID") }
+    id
+}
+
+pub fn parse_opt_id(what: str, value: Option<str>) -> Option<proto.Id> fails { Error } {
+    match value {
+        .Some(v) => .Some(parse_id(what, v)?)
+        .None => .None
+    }
+}
+
+pub fn parse_ts(value: str) -> proto.Timestamp fails { Error } {
+    match (try proto.Timestamp.parse_rfc3339(value)) {
+        .Ok(t) => t
+        .Err(_) => fail decode_error("Timestamp", value, "not RFC 3339")
+    }
+}
+
+pub fn parse_opt_ts(value: Option<str>) -> Option<proto.Timestamp> fails { Error } {
+    match value {
+        .Some(v) => .Some(parse_ts(v)?)
+        .None => .None
+    }
+}
+
+pub fn id_val(id: proto.Id) -> bsqlite.OwnedVal { text(id.text()) }
+
+pub fn opt_id_val(id: Option<proto.Id>) -> bsqlite.OwnedVal {
+    match id {
+        .Some(v) => text(v.text())
+        .None => .Null
+    }
+}
+
+pub fn ts_val(t: proto.Timestamp) -> bsqlite.OwnedVal { text(t.text) }
+
+pub fn opt_ts_val(t: Option<proto.Timestamp>) -> bsqlite.OwnedVal {
+    match t {
+        .Some(v) => text(v.text)
+        .None => .Null
+    }
+}
+
+pub fn bool_val(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1 } else { 0 }) }
+
+pub fn cell_bool(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> bool fails { Error } {
+    cell_int(rows, row, column, what)? != 0
+}
+
+pub fn cell_opt_real(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> Option<f64> fails { Error } {
+    let .Some(v) = rows.cell(row, column) else { fail Error.Decode("$what: no column $column") }
+    match v {
+        .Null => .None
+        .Real(x) => .Some(x)
+        .Int(n) => .Some(n.to_f64())
+        _ => fail Error.Decode("$what: not REAL")
+    }
+}
+
+pub fn cell_real(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> f64 fails { Error } {
+    let .Some(v) = cell_opt_real(rows, row, column, what)? else { fail Error.Decode("$what: NULL") }
+    v
+}
+
+// An integer column read into a narrower unsigned field: out of range is zero, as the Rust
+// repositories' `try_from(..).unwrap_or(0)` reads it.
+pub fn u64_or_zero(n: i64) -> u64 { if n < 0 { 0 } else { n.to_u64() } }
+
+pub fn u32_or_zero(n: i64) -> u32 { if n < 0 || n > 4294967295 { 0 } else { n.to_u64().to_u32() } }
+
+pub fn u32_or_max(n: i64) -> u32 { if n < 0 || n > 4294967295 { std.u32.MAX } else { n.to_u64().to_u32() } }
+
+pub fn workspace_kind_tag(k: proto.WorkspaceKind) -> str {
+    match k {
+        .Main => "Main"
+        .GitWorktree => "GitWorktree"
+    }
+}
+
+pub fn workspace_kind_from(s: str) -> proto.WorkspaceKind fails { Error } {
+    match s {
+        "Main" => .Main
+        "GitWorktree" => .GitWorktree
+        _ => fail decode_error("WorkspaceKind", s, "unknown kind tag")
+    }
+}
+
+pub fn session_kind_tag(k: proto.SessionKind) -> str {
+    match k {
+        .Shell => "Shell"
+        .Agent => "Agent"
+        .Editor => "Editor"
+        .Task => "Task"
+    }
+}
+
+pub fn session_kind_from(s: str) -> proto.SessionKind fails { Error } {
+    match s {
+        "Shell" => .Shell
+        "Agent" => .Agent
+        "Editor" => .Editor
+        "Task" => .Task
+        _ => fail decode_error("SessionKind", s, "unknown kind tag")
+    }
+}
+
+// `Custom(name)` is `custom:<name>`, so a custom role spelled like a known one still round-trips;
+// no known tag starts with `custom:`.
+pub fn role_tag(r: proto.SessionRole) -> str {
+    match r {
+        .Generic => "Generic"
+        .Orchestrator => "Orchestrator"
+        .Planner => "Planner"
+        .Researcher => "Researcher"
+        .Executor => "Executor"
+        .Reviewer => "Reviewer"
+        .Tester => "Tester"
+        .Custom(name) => "custom:$name"
+    }
+}
+
+pub fn role_from(s: str) -> proto.SessionRole fails { Error } {
+    if s.starts_with("custom:") { return .Custom(s[7..].clone()) }
+    match s {
+        "Generic" => .Generic
+        "Orchestrator" => .Orchestrator
+        "Planner" => .Planner
+        "Researcher" => .Researcher
+        "Executor" => .Executor
+        "Reviewer" => .Reviewer
+        "Tester" => .Tester
+        _ => fail decode_error("SessionRole", s, "unknown role tag")
+    }
+}
+
+pub fn state_tag(s: proto.SessionState) -> str {
+    match s {
+        .Starting => "Starting"
+        .Running => "Running"
+        .Exited { .. } => "Exited"
+        .Failed { .. } => "Failed"
+        .Orphaned => "Orphaned"
+    }
+}
+
+/// The `last_exit_code` column: only an `Exited` state fills it.
+pub fn state_exit_code(s: proto.SessionState) -> Option<i32> {
+    match s {
+        .Exited { code, .. } => code
+        _ => .None
+    }
+}
+
+// `signal` and a failure's reason have no column: a signalled exit comes back without its signal,
+// a failure with the placeholder reason.
+pub fn state_from(tag: str, exit_code: Option<i32>) -> proto.SessionState fails { Error } {
+    match tag {
+        "Starting" => .Starting
+        "Running" => .Running
+        "Exited" => .Exited { code: exit_code, signal: .None }
+        "Failed" => .Failed { reason: FAILED_REASON_PLACEHOLDER }
+        "Orphaned" => .Orphaned
+        _ => fail decode_error("SessionState", tag, "unknown state discriminant")
+    }
+}

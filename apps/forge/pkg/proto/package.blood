@@ -1,0 +1,8 @@
+Package {
+    name: "forge_proto"
+    caps: []
+    test_caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "msgpack", source: .Blood }
+    ]
+}

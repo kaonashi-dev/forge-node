@@ -1,0 +1,185 @@
+namespace proto
+
+priv fn worker_input(surface: ToolSurface) -> WorkerPromptInput {
+    WorkerPromptInput {
+        run_id: ou(1), task_id: ou(10), attempt_n: 2, title: "UI button", objective: "Ship export", spec: "Add the button"
+        acceptance: "Button calls /export", brief: "Stream, do not paginate", brief_version: 3, workspace_path: "/tmp/wt"
+        branch: "forge/task-ui", base_short: "abc1234"
+        dependencies: [DependencySummary { task_id: ou(11), title: "API", summary: "Added GET /export" }]
+        feedback: .Some("Name the button Export"), previous_report: .Some("First attempt missed the label"), surface
+    }
+}
+
+priv fn controller_input(surface: ToolSurface) -> ControllerPromptInput {
+    ControllerPromptInput {
+        run_id: ou(1), objective: "Ship export", brief: "Stream, do not paginate", brief_version: 3, base: "main"
+        tasks: [TaskLine { task_id: ou(10), title: "UI button", status: "ready", spec: "Add the button", acceptance: "Button calls /export" }]
+        reports: [ReportLine { task_id: ou(11), title: "API", outcome: "done", summary: "Added GET /export" }]
+        questions: [("UI button", "Which icon?")], board_keys: ["decision/export-format"], resume: true, surface
+    }
+}
+
+test "worker and controller text include the required sections" {
+    let worker = compose_worker_prompt(worker_input(.Cli))
+    for wanted in [
+        "Ship export", "Add the button", "Button calls /export", "Stream, do not paginate", "Run brief (v3)", "Added GET /export"
+        "Inputs from finished tasks", "Name the button Export", ou(10).text(), "forgectl report"
+    ] {
+        assert worker.contains(wanted)
+    }
+    let controller = compose_controller_prompt(controller_input(.Cli))
+    for wanted in [
+        "Ship export", "Add the button", "Button calls /export", "Stream, do not paginate", "Added GET /export", "interrupted"
+        "decision/export-format", "Which icon?"
+    ] {
+        assert controller.contains(wanted)
+    }
+}
+
+test "the worker prompt is assembled section by section" {
+    let worker = compose_worker_prompt(worker_input(.Cli))
+    let head = """
+        Forge task from your controller. Carry it out in this checkout.
+
+        ## Identity
+        Task: UI button (run 0198a1b2-0000-7000-8000-000000000001, task 0198a1b2-0000-7000-8000-00000000000a, attempt 2)
+        Objective of the run: Ship export
+        Workspace: /tmp/wt on branch forge/task-ui, branched from abc1234.
+
+        ## Task
+        Add the button
+
+        ## Acceptance
+        Button calls /export
+
+        ## Inputs from finished tasks
+        - API: Added GET /export (full: forgectl report show 0198a1b2-0000-7000-8000-00000000000b)
+
+        ## Run brief (v3)
+        Stream, do not paginate
+
+        ## Previous report
+        First attempt missed the label
+
+        ## Feedback on the previous attempt
+        Name the button Export
+
+
+        """
+    assert worker == "$head$PROMPT_CLI_CONTRACT"
+}
+
+test "the controller prompt is assembled section by section" {
+    let input = ControllerPromptInput { tasks: [], reports: [], questions: [], board_keys: [], resume: false, brief: "", ..controller_input(.Cli) }
+    let expected = """
+        You are the controller of a Forge run. You decide; the daemon only keeps the ledger and the rails.
+
+        ## Objective
+        Run 0198a1b2-0000-7000-8000-000000000001
+        Base: main
+
+        Ship export
+
+        ## Tasks
+        (none yet — add the first task)
+
+        ## Accepted dependency summaries
+        (none)
+
+        ## Run brief (v3)
+        (none)
+
+        ## Unanswered questions
+        (none)
+
+        ## Board keys
+        (none)
+
+
+        """
+    assert compose_controller_prompt(input) == "$expected$PROMPT_CLI_LOOP"
+    let full = compose_controller_prompt(controller_input(.Cli))
+    assert full.contains("## Tasks\n- 0198a1b2-0000-7000-8000-00000000000a [ready] UI button\n  spec: Add the button\n  acceptance: Button calls /export\n\n")
+    assert full.contains("## Accepted dependency summaries\n- API (done) 0198a1b2-0000-7000-8000-00000000000b: Added GET /export\n\n")
+    assert full.contains("## Unanswered questions\n- UI button: Which icon?\n\n## Board keys\ndecision/export-format\n")
+}
+
+test "the mcp surface names tools and keeps a cli way out" {
+    let worker = compose_worker_prompt(WorkerPromptInput {
+        title: "t", objective: "o", spec: "s", acceptance: "a", brief: "", brief_version: 0, branch: "b", base_short: "abc"
+        dependencies: [DependencySummary { task_id: ou(11), title: "API", summary: "done" }], feedback: .None, previous_report: .None
+        attempt_n: 1, ..worker_input(.Mcp)
+    })
+    assert worker.contains("call `report` exactly once")
+    assert worker.contains("report_show task ${ou(11).text()}")
+    assert !worker.contains("forgectl report")
+    assert worker.contains("forgectl guide worker")
+    assert worker.contains("## Run brief (v0)\n(none)\n")
+    assert !worker.contains("## Previous report")
+    let controller = compose_controller_prompt(ControllerPromptInput {
+        brief: "", brief_version: 0, tasks: [], reports: [], questions: [], board_keys: [], resume: false, objective: "o"
+        ..controller_input(.Mcp)
+    })
+    assert controller.contains("task_add → task_start → run_wait")
+    assert controller.contains("forgectl guide controller")
+}
+
+test "oversized sections are marked truncated" {
+    let huge = "z".repeat(ORCHESTRATION_MAX_PROMPT_BYTES)
+    let worker = compose_worker_prompt(WorkerPromptInput {
+        title: "big", objective: "obj", spec: huge, acceptance: "acc", brief: "brief text", brief_version: 1
+        branch: "forge/task-big", base_short: "abc", dependencies: [], feedback: .None, previous_report: .None, attempt_n: 1
+        ..worker_input(.Mcp)
+    })
+    assert worker.len() <= ORCHESTRATION_MAX_PROMPT_BYTES
+    assert worker.contains("[truncated]")
+    // The note lands past the budget, so the second clamp cuts it again.
+    assert worker.ends_with("\n[truncated]")
+    assert worker.contains("obj")
+}
+
+test "the context digest carries the current brief, dependencies and unread count" {
+    let digest = compose_context_digest(ContextDigestInput {
+        objective: "Ship export", brief: "v2 brief", brief_version: 2, spec: "Add the button", acceptance: "It posts"
+        dependencies: [DependencySummary { task_id: ou(11), title: "API", summary: "streaming" }]
+        board: [("decision/export-format", .Some("{\"mode\":\"stream\"}")), ("owner/api", .None)], unread: 2
+    })
+    for wanted in ["Ship export", "v2 brief", "Add the button", "It posts", "streaming", "decision/export-format", "Unread messages: 2"] {
+        assert digest.contains(wanted)
+    }
+    assert digest.ends_with("## Board\ndecision/export-format={\"mode\":\"stream\"}\nowner/api\n\n\nUnread messages: 2\n")
+    let empty = compose_context_digest(ContextDigestInput {
+        objective: "o", brief: "", brief_version: 0, spec: "s", acceptance: "a", dependencies: [], board: [], unread: 0
+    })
+    assert empty == "## Objective\no\n\n## Run brief (v0)\n(none)\n\n## Task\ns\n\n## Acceptance\na\n\n## Accepted dependency summaries\n(none)\n\n## Board\n(none)\n\n\nUnread messages: 0\n"
+}
+
+test "accepted dependency summaries follow after" {
+    let dep = Task { status: .Review, attempts_used: 1, title: "API", ..ptask(ou(10), .Review, []) }
+    let unreported = Attempt { n: 2, ..pattempt(ou(21), ou(10), .Running, .None) }
+    let attempt = Attempt {
+        workspace_id: .Some(ou(4)), provider_id: "opencode", outcome: .Some(.Done), report: .Some(pdone("streaming ndjson"))
+        ..pattempt(ou(20), ou(10), .Reported, .None)
+    }
+    assert accepted_dependency_summaries([ou(10)], [dep.clone()], [attempt.clone()]).is_empty()
+    let accepted = Task { status: .Accepted, ..dep }
+    let found = accepted_dependency_summaries([ou(10), ou(99)], [accepted], [attempt, unreported])
+    assert found.len() == 1
+    assert found[0].summary == "streaming ndjson"
+    assert found[0].title == "API"
+    assert found[0].task_id == ou(10)
+}
+
+test "the attempt of a task is its highest numbered one" {
+    let first = pattempt(ou(20), ou(10), .Lost, .None)
+    let second = Attempt { n: 2, ..pattempt(ou(21), ou(10), .Running, .None) }
+    let other = Attempt { n: 5, ..pattempt(ou(22), ou(11), .Running, .None) }
+    assert attempt_id_of([first, second, other], ou(10)) == .Some(ou(21))
+    assert attempt_id_of([], ou(10)) == .None
+}
+
+test "trailing unicode whitespace is trimmed as rust trims it" {
+    assert orch_trim("\u{3000} run:01234567\u{a0}") == "run:01234567"
+    assert orch_trim_end("a\u{2003}\n") == "a"
+    assert parse_wait_kinds("\u{a0}attention\u{a0}") == .Ok([WaitKind.Attention])
+}

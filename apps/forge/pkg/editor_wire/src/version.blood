@@ -1,0 +1,17 @@
+namespace editor_wire
+
+// Kept equal to `crates/editor-control`, like `apps/editor/src/version_data.blood`: a control-wire
+// change edits this package along with the editor.
+
+/// The daemon↔forge-editor control protocol; the handshake refuses any other.
+pub const CONTROL_VERSION: u64 = 8
+
+/// The largest document either side holds; the daemon's file read uses the same budget.
+pub const MAX_DOCUMENT_BYTES: u64 = 2097152
+
+/// The largest control frame, checked against the declared length before anything is reserved.
+pub const MAX_CONTROL_FRAME: u64 = 4194304
+
+/// What a span of source is, for colouring.
+@derive(Copy, Eq, Show)
+pub enum Scope { Comment, Keyword, ControlKeyword, String, Number, Type, Function, Property, Constant, Plain }

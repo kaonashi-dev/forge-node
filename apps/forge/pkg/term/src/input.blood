@@ -1,0 +1,20 @@
+/// Input encoding the daemon writes into a PTY on someone's behalf.
+namespace term
+
+priv const PASTE_START: [u8; 6] = b"\x1b[200~"
+priv const PASTE_END: [u8; 6] = b"\x1b[201~"
+
+/// Wraps bracketed paste and removes embedded terminators, nested ones included, so pasted text
+/// cannot end the paste early; without bracketed mode the text goes verbatim.
+pub fn paste(text: str, modes: proto.TermModes) -> Vec<u8> {
+    if !modes.bracketed_paste { return std.bytes.of_str(text) }
+    let out = Vec.with_capacity<u8>(text.len() + 12)
+    for b in PASTE_START { out.push(b) }
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+        let n = out.len()
+        if n >= 12 && out.view_of()[n - 6..].eq(PASTE_END[..]) { out.truncate(n - 6) }
+    }
+    for b in PASTE_END { out.push(b) }
+    out
+}

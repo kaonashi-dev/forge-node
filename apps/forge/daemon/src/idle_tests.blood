@@ -1,0 +1,126 @@
+namespace daemon
+
+priv const IDLE_NOW: i64 = 1_700_000_000
+
+priv fn idle_at(secs_ago: i64) -> proto.Timestamp {
+    proto.Timestamp.from_unix_nanos((IDLE_NOW - secs_ago) * 1_000_000_000)
+}
+
+priv fn idle_now() -> proto.Timestamp { idle_at(0) }
+
+priv fn idle_session(kind: proto.SessionKind, idle_secs: i64, age_secs: i64) -> proto.Session {
+    let id = proto.Id { hi: 1, lo: 2 }
+    proto.Session {
+        id
+        workspace_id: proto.Id { hi: 3, lo: 4 }
+        kind
+        role: .Generic
+        parent_session_id: .None
+        root_session_id: id
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: proto.SessionTitle {}
+        state: .Running
+        created_at: idle_at(age_secs)
+        launch_command: .None
+        last_activity_at: idle_at(idle_secs)
+        ended_at: .None
+        base_commit: .None
+    }
+}
+
+priv fn warn_only(secs: u64) -> IdlePolicy { IdlePolicy { warn_after: .Some(secs) } }
+
+test "a busy agent is left alone" {
+    assert warn_only(1800).evaluate(idle_session(.Agent, 5, 10_000), idle_now(), false, false) == .Keep
+}
+
+test "a quiet agent is warned once per quiet spell" {
+    let policy = warn_only(1800)
+    let s = idle_session(.Agent, 3600, 3600)
+    assert policy.evaluate(s, idle_now(), false, false) == .Warn(.Inactive(3600))
+    assert policy.evaluate(s, idle_now(), false, true) == .Keep
+}
+
+test "a shell is exempt unless the user opts in" {
+    let policy = warn_only(1800)
+    let s = idle_session(.Shell, 3600, 3600)
+    assert policy.evaluate(s, idle_now(), false, false) == .Keep
+    policy.include_shells = true
+    assert policy.evaluate(s, idle_now(), false, false) == .Warn(.Inactive(3600))
+}
+
+test "a task follows the shell rule" {
+    let s = idle_session(.Task, 3600, 3600)
+    assert warn_only(1800).evaluate(s, idle_now(), false, false) == .Keep
+}
+
+test "a terminal session is never flagged" {
+    let policy = IdlePolicy { warn_after: .Some(1), stop_after: .Some(1), long_running_after: .Some(1) }
+    let states: Vec<proto.SessionState> = [.Exited { code: .Some(0), signal: .None }, .Failed { reason: "x" }, .Orphaned]
+    for state in states {
+        let s = idle_session(.Agent, 10_000, 10_000)
+        s.state = state.clone()
+        assert policy.evaluate(s, idle_now(), false, false) == .Keep
+    }
+}
+
+test "stopping needs an explicit threshold and spares attached terminals" {
+    let s = idle_session(.Agent, 7200, 7200)
+    assert warn_only(60).evaluate(s, idle_now(), false, false) == .Warn(.Inactive(7200))
+    let policy = IdlePolicy { warn_after: .Some(60), stop_after: .Some(3600) }
+    assert policy.evaluate(s, idle_now(), false, false) == .Stop(.Inactive(7200))
+    assert policy.evaluate(s, idle_now(), true, false) == .Warn(.Inactive(7200))
+    let forceful = IdlePolicy { stop_attached: true, ..policy }
+    assert forceful.evaluate(s, idle_now(), true, false) == .Stop(.Inactive(7200))
+}
+
+test "an old but busy session is reported as long running not idle" {
+    let policy = IdlePolicy { warn_after: .Some(1800), long_running_after: .Some(8 * 3600) }
+    assert policy.evaluate(idle_session(.Agent, 5, 86_400), idle_now(), false, false) == .Warn(.LongRunning(86_400))
+}
+
+test "inactivity outranks age when both apply" {
+    let policy = IdlePolicy { warn_after: .Some(1800), long_running_after: .Some(8 * 3600) }
+    assert policy.evaluate(idle_session(.Agent, 7200, 86_400), idle_now(), false, false) == .Warn(.Inactive(7200))
+}
+
+test "a session settles once it is active again" {
+    let policy = warn_only(1800)
+    assert !policy.is_settled(idle_session(.Agent, 3600, 3600), idle_now())
+    assert policy.is_settled(idle_session(.Agent, 5, 3600), idle_now())
+}
+
+test "a long running session never settles while it lives" {
+    let policy = IdlePolicy { long_running_after: .Some(3600) }
+    assert !policy.is_settled(idle_session(.Agent, 1, 7200), idle_now())
+}
+
+test "a policy with no thresholds is disabled" {
+    assert !(IdlePolicy {}).is_enabled()
+    assert warn_only(1).is_enabled()
+}
+
+test "idle never stops an editor session" {
+    let policy = IdlePolicy { warn_after: .Some(1), stop_after: .Some(1), long_running_after: .Some(1), stop_attached: true, include_shells: true }
+    let s = idle_session(.Editor, 10_000, 10_000)
+    assert policy.evaluate(s, idle_now(), false, false) == .Keep
+    assert policy.evaluate(s, idle_now(), true, false) == .Keep
+    assert (IdlePolicy {}).evaluate(s, idle_now(), false, false) == .Keep
+}
+
+test "the default configuration warns and never stops" {
+    let policy = IdlePolicy.from_config(Config.defaults())
+    assert policy.warn_after == .Some(1800)
+    assert policy.stop_after == .None
+    assert policy.long_running_after == .None
+}
+
+test "durations read the way a notice should" {
+    assert humanize(30) == "30s"
+    assert humanize(45 * 60) == "45m"
+    assert humanize(2 * 3600) == "2h"
+    assert humanize(2 * 3600 + 5 * 60) == "2h 5m"
+}

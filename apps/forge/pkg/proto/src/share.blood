@@ -1,0 +1,439 @@
+namespace proto
+
+// Files a project shares between its workspaces. `ShareRule` is the persisted policy; the
+// candidates, actions and status entries are runtime state, read on demand.
+
+/// How a path reaches a workspace. A rule and not a list: a secret wants one copy everyone sees,
+/// a dependency directory wants isolation per branch, a build cache wants neither.
+@derive(Eq, Show)
+pub enum ShareStrategy {
+    /// Byte-for-byte copy from the source workspace: total isolation.
+    Copy
+    /// Copy-on-write clone, falling back to a plain copy (reported, never silent).
+    Clone
+    /// A symlink into the project's shared store: one file, every workspace.
+    Link
+    /// Produce the path by running `command` through `sh -c` from the workspace root when it is
+    /// missing, killed past `timeout_secs`.
+    Run { command: str, timeout_secs: u64 }
+}
+
+/// Whether this strategy reads the project's shared store rather than the source workspace.
+pub fn ShareStrategy.uses_store(s: ShareStrategy) -> bool { s is .Link }
+
+/// Whether this strategy writes a file the removal path can recognize as Forge's own.
+pub fn ShareStrategy.writes_a_file(s: ShareStrategy) -> bool { s is .Copy | .Clone | .Link }
+
+/// A stable, human-readable name for logs and notices.
+pub fn ShareStrategy.name(s: ShareStrategy) -> str {
+    match s {
+        .Copy => "copy"
+        .Clone => "clone"
+        .Link => "link"
+        .Run { .. } => "run"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShareRule {
+    /// Stable across edits of the path or the strategy.
+    pub id: Id
+    pub project_id: Id
+    /// Relative to the repository root: no `..`, never absolute, never inside `.git`. A trailing
+    /// `/` is not part of the identity.
+    pub path: str
+    pub strategy: ShareStrategy
+    /// Off keeps the row and stops applying it, leaving what is on disk untouched.
+    pub enabled: bool
+    /// Application order; `Run` rules always sort last.
+    pub position: u32
+    pub created_at: Timestamp
+}
+
+/// What a detected path looks like, which drives the strategy the GUI proposes. A suggestion made
+/// once; the stored rule is what runs.
+@derive(Copy, Eq, Show)
+pub enum ShareClass {
+    /// `.env`, a private key, a certificate.
+    Secret
+    /// `node_modules`, `.venv`, `vendor`: installed, per-branch, large.
+    Dependencies
+    /// `target`, `dist`, `.next`: derived and rebuildable.
+    BuildOutput
+    Cache
+    /// Editor and agent settings that must not be aliased across workspaces.
+    EditorState
+    Other
+}
+
+/// The strategy proposed for a freshly detected path of this class.
+pub fn ShareClass.suggested(c: ShareClass, is_dir: bool) -> ShareStrategy {
+    match c {
+        .Secret => .Link
+        .Dependencies | .BuildOutput | .Cache => .Clone
+        .EditorState => .Copy
+        .Other => if is_dir { .Clone } else { .Copy }
+    }
+}
+
+/// An ignored project path eligible for a sharing rule.
+@derive(Eq, Show)
+pub struct ShareCandidate {
+    pub path: str
+    pub class: ShareClass
+    pub is_dir: bool
+    /// None when the scan hit its budget first: a missing number is honest, an incomplete one is not.
+    pub size_bytes: Option<u64>
+    pub entries: Option<u64>
+    /// What the GUI preselects.
+    pub suggested: ShareStrategy
+    /// A rule for this path already exists, so the row is informational.
+    pub already_ruled: bool
+}
+
+/// One rule's state in one workspace; "not measured" is not the same as "applied".
+@derive(Eq, Show)
+pub enum ShareState {
+    Applied
+    Missing
+    /// A `Link` whose symlink became a regular file: the share silently stopped.
+    Severed
+    /// A copy or clone whose source has changed since it was made.
+    Diverged
+    /// The rule did not apply here; never carries file contents.
+    Skipped { reason: str }
+    /// The last attempt failed; never carries file contents.
+    Failed { message: str }
+}
+
+@derive(Eq, Show)
+pub struct ShareStatusEntry {
+    pub rule_id: Id
+    /// The rule's path, so a client can render without joining.
+    pub path: str
+    pub state: ShareState
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShareVerb {
+    Copy
+    Clone
+    Link
+    Run
+    /// Nothing to do, or nothing that may be done.
+    Skip
+    /// Something in the way was moved aside first.
+    Backup
+    /// Something Forge had written was taken away.
+    Remove
+}
+
+/// One line of a preview or of an application result.
+@derive(Eq, Show)
+pub struct ShareAction {
+    pub rule_id: Id
+    /// Relative path in the workspace.
+    pub path: str
+    pub verb: ShareVerb
+    /// Bytes involved, where they are known and worth showing.
+    pub bytes: Option<u64>
+    /// A `Clone` that degraded to a full copy on this filesystem.
+    pub fallback: bool
+    /// Why a `Skip`, or anything else the user should read.
+    pub note: Option<str>
+}
+
+/// What happens to the files a rule already put in every workspace when it is removed: asked
+/// once, explicitly, never guessed.
+@derive(Copy, Eq, Show)
+pub enum ShareCleanup {
+    /// Leave every workspace exactly as it is.
+    Leave
+    /// Delete only what Forge wrote and can still recognize; an edited `.env` is somebody's work.
+    RemoveInjected
+    /// `Link` only: replace each symlink with a real copy of the store file.
+    Materialize
+}
+
+pub fn ShareCleanup.default() -> ShareCleanup { .Leave }
+
+/// Why a rule is being applied to a workspace.
+@derive(Copy, Eq, Show)
+pub enum ShareTrigger {
+    /// A worktree Forge has just created.
+    Created
+    /// A worktree created outside Forge and adopted by the rescan.
+    Adopted
+    /// An explicit request from the GUI.
+    Requested
+}
+
+/// Rules one project may hold, so one `ApplyShares` stays bounded.
+pub const MAX_SHARE_RULES: u64 = 200
+
+// ---- Wire
+
+// Internally tagged by `kind`, snake_case, with no fallback.
+impl Wire for ShareStrategy {
+    fn write(x: ShareStrategy, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Run { command, timeout_secs } => {
+                put_struct(mut w, 3)
+                put(mut w, "kind", "run")?
+                put(mut w, "command", command)?
+                put(mut w, "timeout_secs", timeout_secs)?
+            }
+            _ => {
+                put_struct(mut w, 1)
+                put(mut w, "kind", x.name())?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareStrategy fails { WireError } {
+        let name = tag(d, n, "kind", "ShareStrategy")?
+        match name {
+            "copy" => .Copy
+            "clone" => .Clone
+            "link" => .Link
+            "run" => .Run {
+                command: req(d, n, "command", std.u64.MAX)?
+                timeout_secs: req(d, n, "timeout_secs", std.u64.MAX)?
+            }
+            _ => fail unknown_variant("ShareStrategy", name)
+        }
+    }
+}
+
+impl Wire for ShareRule {
+    fn write(x: ShareRule, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "id", x.id)?
+        put(mut w, "project_id", x.project_id)?
+        put(mut w, "path", x.path)?
+        put(mut w, "strategy", x.strategy)?
+        put(mut w, "enabled", x.enabled)?
+        put(mut w, "position", x.position)?
+        put(mut w, "created_at", x.created_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareRule fails { WireError } {
+        expect_struct(d, n, "ShareRule", 7)?
+        ShareRule {
+            id: req(d, n, "id", 0)?
+            project_id: req(d, n, "project_id", 1)?
+            path: req(d, n, "path", 2)?
+            strategy: req(d, n, "strategy", 3)?
+            enabled: req(d, n, "enabled", 4)?
+            position: req(d, n, "position", 5)?
+            created_at: req(d, n, "created_at", 6)?
+        }
+    }
+}
+
+pub fn ShareClass.name(c: ShareClass) -> str {
+    match c {
+        .Secret => "Secret"
+        .Dependencies => "Dependencies"
+        .BuildOutput => "BuildOutput"
+        .Cache => "Cache"
+        .EditorState => "EditorState"
+        .Other => "Other"
+    }
+}
+
+impl Wire for ShareClass {
+    fn write(x: ShareClass, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareClass fails { WireError } {
+        let v = variant(d, n, "ShareClass")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Secret" => .Secret
+            "Dependencies" => .Dependencies
+            "BuildOutput" => .BuildOutput
+            "Cache" => .Cache
+            "EditorState" => .EditorState
+            "Other" => .Other
+            _ => fail unknown_variant("ShareClass", v.name)
+        }
+    }
+}
+
+impl Wire for ShareCandidate {
+    fn write(x: ShareCandidate, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "path", x.path)?
+        put(mut w, "class", x.class)?
+        put(mut w, "is_dir", x.is_dir)?
+        put(mut w, "size_bytes", x.size_bytes)?
+        put(mut w, "entries", x.entries)?
+        put(mut w, "suggested", x.suggested)?
+        put(mut w, "already_ruled", x.already_ruled)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareCandidate fails { WireError } {
+        expect_struct(d, n, "ShareCandidate", 7)?
+        ShareCandidate {
+            path: req(d, n, "path", 0)?
+            class: req(d, n, "class", 1)?
+            is_dir: req(d, n, "is_dir", 2)?
+            size_bytes: opt(d, n, "size_bytes", 3)?
+            entries: opt(d, n, "entries", 4)?
+            suggested: req(d, n, "suggested", 5)?
+            already_ruled: req(d, n, "already_ruled", 6)?
+        }
+    }
+}
+
+// Internally tagged by `state`, snake_case, with no fallback.
+impl Wire for ShareState {
+    fn write(x: ShareState, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Applied => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "applied")?
+            }
+            .Missing => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "missing")?
+            }
+            .Severed => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "severed")?
+            }
+            .Diverged => {
+                put_struct(mut w, 1)
+                put(mut w, "state", "diverged")?
+            }
+            .Skipped(reason) => {
+                put_struct(mut w, 2)
+                put(mut w, "state", "skipped")?
+                put(mut w, "reason", reason)?
+            }
+            .Failed(message) => {
+                put_struct(mut w, 2)
+                put(mut w, "state", "failed")?
+                put(mut w, "message", message)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareState fails { WireError } {
+        let name = tag(d, n, "state", "ShareState")?
+        match name {
+            "applied" => .Applied
+            "missing" => .Missing
+            "severed" => .Severed
+            "diverged" => .Diverged
+            "skipped" => .Skipped(req(d, n, "reason", std.u64.MAX)?)
+            "failed" => .Failed(req(d, n, "message", std.u64.MAX)?)
+            _ => fail unknown_variant("ShareState", name)
+        }
+    }
+}
+
+impl Wire for ShareStatusEntry {
+    fn write(x: ShareStatusEntry, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "rule_id", x.rule_id)?
+        put(mut w, "path", x.path)?
+        put(mut w, "state", x.state)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareStatusEntry fails { WireError } {
+        expect_struct(d, n, "ShareStatusEntry", 3)?
+        ShareStatusEntry {
+            rule_id: req(d, n, "rule_id", 0)?
+            path: req(d, n, "path", 1)?
+            state: req(d, n, "state", 2)?
+        }
+    }
+}
+
+pub fn ShareVerb.name(v: ShareVerb) -> str {
+    match v {
+        .Copy => "copy"
+        .Clone => "clone"
+        .Link => "link"
+        .Run => "run"
+        .Skip => "skip"
+        .Backup => "backup"
+        .Remove => "remove"
+    }
+}
+
+impl Wire for ShareVerb {
+    fn write(x: ShareVerb, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareVerb fails { WireError } {
+        let v = variant(d, n, "ShareVerb")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "copy" => .Copy
+            "clone" => .Clone
+            "link" => .Link
+            "run" => .Run
+            "skip" => .Skip
+            "backup" => .Backup
+            "remove" => .Remove
+            _ => fail unknown_variant("ShareVerb", v.name)
+        }
+    }
+}
+
+impl Wire for ShareAction {
+    fn write(x: ShareAction, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "rule_id", x.rule_id)?
+        put(mut w, "path", x.path)?
+        put(mut w, "verb", x.verb)?
+        put(mut w, "bytes", x.bytes)?
+        put(mut w, "fallback", x.fallback)?
+        put(mut w, "note", x.note)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareAction fails { WireError } {
+        expect_struct(d, n, "ShareAction", 6)?
+        ShareAction {
+            rule_id: req(d, n, "rule_id", 0)?
+            path: req(d, n, "path", 1)?
+            verb: req(d, n, "verb", 2)?
+            bytes: opt(d, n, "bytes", 3)?
+            fallback: req(d, n, "fallback", 4)?
+            note: opt(d, n, "note", 5)?
+        }
+    }
+}
+
+impl Wire for ShareCleanup {
+    fn write(x: ShareCleanup, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Leave => put_unit(mut w, "leave")?
+            .RemoveInjected => put_unit(mut w, "remove_injected")?
+            .Materialize => put_unit(mut w, "materialize")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareCleanup fails { WireError } {
+        let v = variant(d, n, "ShareCleanup")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "leave" => .Leave
+            "remove_injected" => .RemoveInjected
+            "materialize" => .Materialize
+            _ => fail unknown_variant("ShareCleanup", v.name)
+        }
+    }
+}
+
+impl Wire for ShareTrigger {
+    fn write(x: ShareTrigger, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Created => put_unit(mut w, "Created")?
+            .Adopted => put_unit(mut w, "Adopted")?
+            .Requested => put_unit(mut w, "Requested")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ShareTrigger fails { WireError } {
+        let v = variant(d, n, "ShareTrigger")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Created" => .Created
+            "Adopted" => .Adopted
+            "Requested" => .Requested
+            _ => fail unknown_variant("ShareTrigger", v.name)
+        }
+    }
+}

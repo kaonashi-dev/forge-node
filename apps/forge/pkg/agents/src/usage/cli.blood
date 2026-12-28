@@ -1,0 +1,62 @@
+namespace agents.usage
+
+// A CLI usage source prints one documented JSON document on stdout. Human output is never
+// scraped: a meter is only worth showing if the number came from something that promised one.
+
+const PROBE_OUTPUT_CAP: u64 = 65_536
+
+/// The document a usage probe prints: `used_fraction` is required, `window` defaults to
+/// `session`, and `resets_at` is RFC 3339 text.
+@derive(Eq, Show)
+pub struct Document {
+    pub used_fraction: f32
+    pub window: str = "session"
+    pub resets_at: Option<proto.Timestamp> = .None
+}
+
+/// The probe's document, or none for anything that is not one.
+pub fn parse_usage_document(bytes: [u8]) -> Option<Document> {
+    let root = std.json.Value.parse_bytes(bytes) ?? return .None
+    if !root.is_object() { return .None }
+    let .Some(fraction) = root.get_view("used_fraction") else { return .None }
+    let .Some(used) = fraction.as_f64() else { return .None }
+    let document = Document { used_fraction: used.to_f32() }
+    if root.get_view("window") is .Some(window) {
+        let .Some(text) = window.as_str() else { return .None }
+        document.window = text
+    }
+    if root.get_view("resets_at") is .Some(resets) && !resets.is_null() {
+        let .Some(text) = resets.as_str() else { return .None }
+        let parsed = try proto.Timestamp.parse_rfc3339(text)
+        let .Ok(at) = parsed else { return .None }
+        document.resets_at = .Some(at)
+    }
+    .Some(document)
+}
+
+/// The fraction as a whole percent, rounded the way the probe implied it.
+pub fn Document.percent(d: Document) -> u8 {
+    let one: f32 = 1.0
+    let zero: f32 = 0.0
+    let hundred: f32 = 100.0
+    std.f32.round(std.f32.clamp(d.used_fraction, zero, one) * hundred).to_u8()
+}
+
+/// Run the probe against `executable` and read its single window; none when the probe fails,
+/// times out or prints anything but the documented document.
+pub fn cli_collect(descriptor: proto.AgentDescriptor, executable: str, probe: proto.UsageProbe, env: proto.ResolvedEnvironment) -> Option<proto.ProviderUsage> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let .Some(stdout) = run_to_completion(executable, probe.args, probe.timeout_ms, env) else { return .None }
+    let .Some(document) = parse_usage_document(stdout) else { return .None }
+    .Some(proto.ProviderUsage {
+        provider_id: descriptor.id.clone()
+        windows: [proto.UsageWindow { used_percent: document.percent(), window: document.window.clone(), resets_at: document.resets_at.clone() }]
+        collected_at: proto.Timestamp.now()
+    })
+}
+
+/// `program`'s stdout when it exits 0 within `timeout_ms`; every other outcome is none.
+pub fn run_to_completion(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
+    let out = proc.run(agents.login_spec(program, args, env.vars, env.path_entries, timeout_ms, PROBE_OUTPUT_CAP)) ?? return .None
+    if out.timed_out || !out.success() { return .None }
+    .Some(out.stdout)
+}

@@ -1,0 +1,71 @@
+namespace agents
+
+const MAX_MODEL_LEN: u64 = 128
+
+pub fn validate_launch_options(descriptor: proto.AgentDescriptor, options: proto.AgentLaunchOptions) fails { AgentError } {
+    if options.model is .Some(model) {
+        if descriptor.model.is_none() { fail invalid_options("provider does not support model selection") }
+        if !model_is_safe(model) {
+            fail invalid_options("model must be 1–128 ASCII letters, digits or ._:/- and not start with -")
+        }
+    }
+    if options.effort is .Some(effort) {
+        let .Some(spec) = descriptor.effort.clone() else { fail invalid_options("provider does not support effort selection") }
+        if !spec.allowed.contains(effort) { fail invalid_options("unsupported effort level") }
+        if spec.spelling is .ModelSuffix && options.model.is_none() {
+            fail invalid_options("effort requires an explicit model for this provider")
+        }
+    }
+}
+
+priv fn model_is_safe(model: str) -> bool {
+    if model.is_empty() || model.len() > MAX_MODEL_LEN || model.starts_with("-") { return false }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == ':' || b == '/' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn invalid_options(reason: str) -> AgentError { .InvalidLaunchOptions(reason.clone()) }
+
+/// Append the explicit model and effort, replacing any spelling of the same flag a profile set.
+pub fn append_launch_options(descriptor: proto.AgentDescriptor, options: proto.AgentLaunchOptions, mut args: Vec<str>) fails { AgentError } {
+    validate_launch_options(descriptor, options)?
+    if options.model is .Some(model) && descriptor.model is .Some(spec) {
+        remove_flag(mut args, [spec.flag.clone(), "--model", "-m"])
+        let value: str = model.clone()
+        if options.effort is .Some(effort) && descriptor.effort is .Some(effort_spec) && effort_spec.spelling is .ModelSuffix {
+            value = "${model}[effort=${effort}]"
+        }
+        args.push(spec.flag.clone())
+        args.push(value)
+    }
+    if options.effort is .Some(effort) && descriptor.effort is .Some(spec) {
+        if spec.spelling is .Flag(flag) {
+            remove_flag(mut args, [flag.clone()])
+            args.push(flag.clone())
+            args.push(effort.clone())
+        }
+    }
+}
+
+priv fn remove_flag(mut args: Vec<str>, flags: Vec<str>) {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if flags.contains(arg) {
+            i += 2
+            continue
+        }
+        let joined = false
+        for flag in flags {
+            if arg.starts_with("$flag=") { joined = true }
+        }
+        if !joined { kept.push(arg) }
+        i += 1
+    }
+    args = kept
+}

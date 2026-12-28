@@ -1,0 +1,271 @@
+namespace agents.history
+
+// Best-effort discovery of agent sessions the daemon did not launch: unreadable files yield
+// fewer rows, never an error, and `SCAN_LIMIT` caps the transcripts read per directory.
+
+pub const CLAUDE_PROVIDER: str = "claude"
+pub const OPENCODE_PROVIDER: str = "opencode"
+pub const CURSOR_PROVIDER: str = "cursor"
+/// Transcripts read per provider and directory, most recently modified first.
+pub const SCAN_LIMIT: u64 = 60
+pub const PREVIEW_CHARS: u64 = 220
+pub const TITLE_CHARS: u64 = 80
+/// Messages walked back from an opencode session's end looking for its last reply.
+pub const OPENCODE_TAIL: u64 = 24
+pub const MAX_RECORD_BYTES: u64 = 1_048_576
+
+/// Where the providers keep their default stores: `HOME` plus the two variables that move them.
+/// Read from the process environment by `Dirs.from_env`; a test names them instead.
+@derive(Eq, Show)
+pub struct Dirs {
+    pub home: str
+    pub claude_config_dir: Option<str> = .None
+    pub xdg_data_home: Option<str> = .None
+}
+
+pub fn Dirs.from_env() -> Option<Dirs> needs { std.sys.Env } {
+    let home = non_empty_var("HOME") ?? return .None
+    .Some(Dirs { home, claude_config_dir: non_empty_var("CLAUDE_CONFIG_DIR"), xdg_data_home: non_empty_var("XDG_DATA_HOME") })
+}
+
+priv fn non_empty_var(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+pub fn Dirs.claude_store(d: Dirs) -> str {
+    if d.claude_config_dir is .Some(dir) { return dir.clone() }
+    std.path.join(d.home, ".claude")
+}
+
+/// opencode follows XDG on every platform, macOS included.
+pub fn Dirs.opencode_data(d: Dirs) -> str {
+    if d.xdg_data_home is .Some(dir) { return std.path.join(dir, "opencode") }
+    std.path.join(d.home, ".local/share/opencode")
+}
+
+/// A directory whose agent history is attributed to one project, and to one workspace when
+/// Forge knows which.
+@derive(Eq, Show)
+pub struct Root {
+    pub project_id: proto.Id
+    pub workspace_id: Option<proto.Id>
+    pub path: str
+}
+
+/// One store of transcripts and the login it belongs to; `profile` is none for the default.
+@derive(Eq, Show)
+pub struct Account {
+    pub dir: str
+    pub profile: Option<proto.Id>
+}
+
+/// Every directory one provider keeps its data in: `default`, then each of that provider's
+/// profiles' resolved config directory with `leaf` appended. A profile naming the default
+/// directory is the default account, not a second one.
+pub fn accounts(default: str, provider: str, profiles: [proto.AgentProfile], home: str, leaf: str) -> Vec<Account> needs { std.sys.Fs } {
+    let seen: Set<str> = []
+    let out: Vec<Account> = []
+    seen.insert(dedup_key(default))
+    out.push(Account { dir: default.clone(), profile: .None })
+    for p in profiles {
+        let .Some(dir) = p.config_dir.clone() else { continue }
+        if p.provider_id != provider { continue }
+        let resolved = proto.AgentProfile.resolve_config_dir(dir, home)
+        let account_dir = if leaf.is_empty() { resolved } else { std.path.join(resolved, leaf) }
+        if seen.insert(dedup_key(account_dir)) {
+            out.push(Account { dir: account_dir, profile: .Some(p.id) })
+        }
+    }
+    out
+}
+
+pub fn stamp_account(mut found: Vec<proto.ExternalAgentSession>, from: u64, account: Account) {
+    for i in from..found.len() { found[i].profile_id = account.profile }
+}
+
+/// Workspaces first so a tracked directory keeps that attribution, then orphaned managed
+/// worktrees, then project roots.
+pub fn roots(projects: [proto.Project], workspaces: [proto.Workspace], orphans: [(proto.Id, str)]) -> Vec<Root> needs { std.sys.Fs } {
+    let known: Set<proto.Id> = []
+    for p in projects { known.insert(p.id) }
+    let seen: Set<str> = []
+    let out: Vec<Root> = []
+    for w in workspaces {
+        if !known.contains(w.project_id) { continue }
+        if seen.insert(dedup_key(w.path)) {
+            out.push(Root { project_id: w.project_id, workspace_id: .Some(w.id), path: w.path.clone() })
+        }
+    }
+    for orphan in orphans {
+        if !known.contains(orphan.0) { continue }
+        if seen.insert(dedup_key(orphan.1)) {
+            out.push(Root { project_id: orphan.0, workspace_id: .None, path: orphan.1.clone() })
+        }
+    }
+    for p in projects {
+        if seen.insert(dedup_key(p.root_path)) {
+            out.push(Root { project_id: p.id, workspace_id: .None, path: p.root_path.clone() })
+        }
+    }
+    out
+}
+
+/// The canonical path when it exists, like `fs::canonicalize`.
+pub fn canonical(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let resolved = std.sys.Fs.resolve(path) catch { _ => return .None }
+    let exists = std.sys.Fs.exists(resolved) ?? false
+    if exists { .Some(resolved) } else { .None }
+}
+
+/// Identity of a directory for de-duplication: canonical when it exists, as given otherwise.
+pub fn dedup_key(path: str) -> str needs { std.sys.Fs } { canonical(path) ?? path.clone() }
+
+/// Whether two paths name the same place, canonicalizing when both can be.
+pub fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    match (canonical(a), canonical(b)) {
+        (.Some(x), .Some(y)) => x == y
+        _ => a == b
+    }
+}
+
+/// The forms a directory may have been recorded in: as Forge knows it, and canonicalized.
+pub fn path_spellings(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [path.clone()]
+    if canonical(path) is .Some(c) && c != path { out.push(c) }
+    out
+}
+
+pub fn file_mtime(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { _ => return .None }
+    let st = std.sys.Fs.stat(resolved) catch { _ => return .None }
+    .Some(st.modified.ns)
+}
+
+/// Epoch milliseconds as nanoseconds, or none outside what an instant can name.
+pub fn millis_to_ns(ms: i64) -> Option<i64> {
+    let limit: i64 = std.i64.MAX / 1_000_000
+    if ms > limit || ms < -limit { return .None }
+    .Some(ms * 1_000_000)
+}
+
+pub fn ts(ns: i64) -> proto.Timestamp { proto.Timestamp.from_unix_nanos(ns) }
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } { std.time.wall_ns() }
+
+pub fn file_name(path: str) -> str {
+    let at = path.rfind("/") catch { _ => return path.clone() }
+    path[at + 1..].clone()
+}
+
+/// The name without its last extension, like `Path::file_stem`.
+pub fn file_stem(path: str) -> str {
+    let name = file_name(path)
+    let dot = name.rfind(".") catch { _ => return name }
+    if dot == 0 { return name }
+    let stem: str = name[..dot].clone()
+    stem
+}
+
+pub fn has_extension(path: str, ext: str) -> bool {
+    let name = file_name(path)
+    let dot = name.rfind(".") catch { _ => return false }
+    dot > 0 && name[dot + 1..] == ext
+}
+
+pub fn parent_of(path: str) -> Option<str> {
+    let p = std.path.parent(path) catch { _ => return .None }
+    .Some(p)
+}
+
+/// Every `.json` entry directly in `dir`.
+pub fn json_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for e in entries {
+        if has_extension(e.name, "json") { out.push(std.path.join(dir, e.name)) }
+    }
+    out
+}
+
+/// The `SCAN_LIMIT` most recently modified files with `ext` directly in `dir`, newest first.
+pub fn recent_files(dir: str, ext: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    for e in entries {
+        if !has_extension(e.name, ext) { continue }
+        let path = std.path.join(dir, e.name)
+        found.push((file_mtime(path) ?? 0, path))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<str> = []
+    for f in found {
+        if out.len() >= SCAN_LIMIT { break }
+        out.push(f.1.clone())
+    }
+    out
+}
+
+/// A small JSON file, or none when missing, oversized or malformed.
+pub fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes = agents.capped_read(path, MAX_RECORD_BYTES) catch { _ => return .None }
+    let value = std.json.Value.parse_bytes(bytes) catch { _ => return .None }
+    .Some(value)
+}
+
+/// `Some(trimmed)` when `text` has readable content.
+pub fn non_empty(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// `text` cut to `max` characters, with an ellipsis when anything was cut.
+pub fn cap(text: str, max: u64) -> str {
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && count < max {
+        at += std.text.decode_char(text, at).len
+        count += 1
+    }
+    if at >= text.len() { return text.clone() }
+    let out: str = text[..at].clone()
+    out.push("…")
+    out
+}
+
+/// The first line of `text`, capped so a card title stays one line.
+pub fn truncate_title(text: str) -> str {
+    let lines = std.text.lines(text)
+    let first = if lines.is_empty() { text.trim() } else { lines[0].trim() }
+    cap(first, TITLE_CHARS)
+}
+
+/// A message folded into one capped paragraph.
+pub fn fold_preview(text: str) -> str {
+    cap(std.text.join(std.text.split_whitespace(text), " "), PREVIEW_CHARS)
+}
+
+/// `value[a][b]`, borrowed.
+pub fn json_at(value: std.json.Value, a: str, b: str) -> Option<view std.json.Value> {
+    let .Some(inner) = value.get_view(a) else { return .None }
+    inner.get_view(b)
+}
+
+pub fn json_i64(value: std.json.Value, key: str) -> Option<i64> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_i64()
+}
+
+pub fn json_bool(value: std.json.Value, key: str) -> Option<bool> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_bool()
+}
+
+pub fn is_object(value: std.json.Value) -> bool { value.is_object() }
+
+/// One record as text, or none when it is not UTF-8.
+pub fn utf8(raw: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_slice(raw) catch { _ => return .None }
+    .Some(text)
+}

@@ -1,0 +1,60 @@
+namespace git
+
+/// What follows `prefix` in `s`, when `s` starts with it.
+priv fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+priv fn parse_u32(s: str) -> Option<u32> {
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > 4_294_967_295 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s) ?? return .None
+    .Some(n)
+}
+
+priv fn parse_i64(s: str) -> Option<i64> {
+    let n = std.num.parse_i64(s) ?? return .None
+    .Some(n)
+}
+
+priv fn non_empty(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+/// `s` cut to at most `max` bytes, on a UTF-8 boundary.
+priv fn clip_utf8(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[..s.floor_char_boundary(max)].clone()
+}
+
+priv fn sort_dedup(mut v: Vec<str>) {
+    v.sort()
+    let kept: Vec<str> = []
+    for s in v {
+        if kept.is_empty() || kept[kept.len() - 1] != s {
+            kept.push(s.clone())
+        }
+    }
+    v = kept
+}
+
+/// Records of a NUL-delimited listing. A cut capture may end mid-record, so its tail is dropped.
+priv fn nul_records(text: str, cut: bool) -> Vec<str> {
+    let records = text.split("\u{0}")
+    if cut && !records.is_empty() {
+        records.truncate(records.len() - 1)
+    }
+    records
+}
+
+priv fn trim_end_all(s: str, suffix: str) -> str {
+    let t = s.clone()
+    while !suffix.is_empty() && t.ends_with(suffix) {
+        t = t[..t.len() - suffix.len()].clone()
+    }
+    t
+}

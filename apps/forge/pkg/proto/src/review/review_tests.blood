@@ -1,0 +1,177 @@
+namespace proto
+
+test "the tiers' shipped names still read and the new ones are written" {
+    for pair in [("base", Tier.Quick), ("plus", Tier.Standard), ("apex", Tier.Deep)] {
+        let w = msgpack.Writer.new()
+        w.write_str(pair.0)?
+        let d = orch_doc(w.view_of())?
+        assert Tier.read(d, d.root())? == pair.1
+        assert Tier.parse(pair.0) == .Some(pair.1)
+        let out = msgpack.Writer.new()
+        pair.1.write(mut out)?
+        let od = orch_doc(out.view_of())?
+        assert od.as_str(od.root()) == .Some(pair.1.name())
+        assert Tier.parse(pair.1.name()) == .Some(pair.1)
+    }
+}
+
+test "a run and its findings round-trip through the wire" {
+    let workspace_id = gold_id("0198a1b2-0000-7000-8000-000000000001")
+    let run = ReviewRun {
+        id: gold_id("0198a1b2-0000-7000-8000-000000000002"), workspace_id
+        target: .Workspace { workspace_id, base: .Some("main") }, head_oid: "abc", base_oid: .None, tier: .Standard
+        preset: "security", provider: "claude", status: .Running, stage: .Some(.Model), summary: "", score: .Some(3.5)
+        verdict: .Some(.Review), error: .None, session_id: .Some(gold_id("0198a1b2-0000-7000-8000-000000000003"))
+        coverage: Coverage { included: ["a.rs"], redactions: 2 }, created_at: gold_ts("2026-12-28T12:00:00Z"), finished_at: .None
+        branch: .Some("main")
+    }
+    let w = msgpack.Writer.new()
+    run.write(mut w)?
+    let d = orch_doc(w.view_of())?
+    assert d.as_str(d.get(d.root(), "tier") ?? d.root()) == .Some("standard")
+    let target = d.get(d.root(), "target") ?? d.root()
+    assert d.as_str(d.get(target, "kind") ?? d.root()) == .Some("workspace")
+    assert d.as_str(d.get(d.root(), "verdict") ?? d.root()) == .Some("Review")
+    assert ReviewRun.read(d, d.root())? == run
+
+    let finding = Finding {
+        id: 1, fingerprint: "0123456789abcdef", path: "src/lib.rs", line: .Some(4), end_line: .None, severity: .P1
+        category: "bug", rule_id: .None, confidence: 0.75, title: "t", body: "b", evidence: "let x = 1;"
+        suggestion: .Some("let x = 2;"), lineage: .Persisting, reaction: .Some(.Up), hypothesis: .Some(.NPlusOneQuery)
+        reachability: .Some(Reachability { kind: .Adversarial, trigger: "a repository names the path" })
+    }
+    let fw = msgpack.Writer.new()
+    finding.write(mut fw)?
+    let fd = orch_doc(fw.view_of())?
+    assert fd.as_str(fd.get(fd.root(), "severity") ?? fd.root()) == .Some("P1")
+    let reach = fd.get(fd.root(), "reachability") ?? fd.root()
+    assert fd.as_str(fd.get(reach, "kind") ?? fd.root()) == .Some("adversarial")
+    assert Finding.read(fd, fd.root())? == finding
+}
+
+priv fn rv_titled(id: u32, severity: Severity, title: str, hypothesis: Option<Hypothesis>) -> Finding {
+    Finding {
+        id, fingerprint: "f$id", path: "a.rs", line: .None, end_line: .None, severity, category: "logic", rule_id: .None
+        confidence: 0.9, title: title.clone(), body: "", evidence: "", suggestion: .None, hypothesis: hypothesis.clone()
+    }
+}
+
+test "the headline names the standing blockers most severe first" {
+    assert headline([]) == "No blocking findings"
+    let minor = rv_titled(1, .P2, "A name is unclear", .None)
+    assert headline([minor.clone()]) == "No blocking findings"
+    let dismissed = rv_titled(2, .P0, "Dismissed", .None)
+    dismissed.decision = .Some(.FalsePositive)
+    let findings = [
+        minor, dismissed, rv_titled(3, .P1, "The cap is not enforced on write", .None)
+        rv_titled(4, .P0, "The token leaks\ninto the log", .None)
+    ]
+    assert headline(findings) == "Do not merge until: The token leaks into the log; The cap is not enforced on write"
+    let many: Vec<Finding> = []
+    for id in 0..5u32 { many.push(rv_titled(id, .P1, std.text.repeat("x", 100), .None)) }
+    let line = headline(many)
+    assert line.ends_with("; +2 more")
+    assert line.count("…") == 3
+}
+
+test "explored counts each hypothesis' standing findings and old coverage reads" {
+    let coverage = Coverage {
+        hypotheses: [
+            HypothesisChoice { hypothesis: .RaceCondition, reason: "diff: lock ×2" }
+            HypothesisChoice { hypothesis: .AuthBypass, reason: HYPOTHESIS_DEFAULT_ORDER }
+        ]
+    }
+    let dismissed = rv_titled(2, .P1, "d", .Some(.AuthBypass))
+    dismissed.decision = .Some(.FalsePositive)
+    let findings = [rv_titled(1, .P1, "r", .Some(.RaceCondition)), dismissed]
+    let found = explored(coverage, findings)
+    assert found.len() == 2
+    assert found[0].hypothesis == .RaceCondition && found[0].findings == 1
+    assert found[1].hypothesis == .AuthBypass && found[1].findings == 0
+    let timed_out = Coverage { notes: ["${UNCOVERED_NOTE}AuthBypass: timed out"], ..coverage }
+    let why = explored(timed_out, findings)
+    assert why[0].uncovered == .None
+    assert why[1].uncovered == .Some("timed out")
+
+    let w = msgpack.Writer.new()
+    w.write_map_len(5)
+    orch_put_texts(mut w, "included", [])?
+    orch_put_texts(mut w, "excluded", [])?
+    orch_put_texts(mut w, "truncated", [])?
+    orch_put_u64(mut w, "redactions", 0)?
+    orch_put_texts(mut w, "notes", [])?
+    let d = orch_doc(w.view_of())?
+    let old = Coverage.read(d, d.root())?
+    assert old.hypotheses.is_empty() && old.acknowledged_scope.is_none()
+    assert ReachabilityKind.from_name("Sequence") == .Some(.Sequence)
+}
+
+priv fn rv_mermaid_diagram(kind: DiagramKind) -> Diagram {
+    Diagram {
+        kind, title: "t", nodes: [DiagramNode { id: "a.rs", label: "a.rs" }, DiagramNode { id: "b", label: "Users\nid\nemail" }]
+        edges: [DiagramEdge { from: "a.rs", to: "b", label: "total \"x\"" }]
+    }
+}
+
+test "each diagram kind exports to its mermaid form" {
+    assert rv_mermaid_diagram(.Sequence).to_mermaid() == "sequenceDiagram\n    participant a_rs as a.rs\n    participant b as Users id email\n    a_rs->>b: total #quot;x#quot;\n"
+    let er = rv_mermaid_diagram(.Er).to_mermaid()
+    assert er.starts_with("erDiagram\n") && er.contains("    b {\n        field id\n        field email\n    }\n")
+    assert rv_mermaid_diagram(.Class).to_mermaid().contains("    b <|-- a_rs\n")
+    let flow = rv_mermaid_diagram(.Flow).to_mermaid()
+    assert flow.starts_with("flowchart TD\n    a_rs[\"a.rs\"]\n")
+    assert flow.contains("a_rs -->|total #quot;x#quot;| b")
+    let w = msgpack.Writer.new()
+    rv_mermaid_diagram(.Er).write(mut w)?
+    let d = orch_doc(w.view_of())?
+    assert d.as_str(d.get(d.root(), "kind") ?? d.root()) == .Some("er")
+}
+
+test "a test path is told by its directories and file names" {
+    assert is_test_path("crates/daemon/tests/integration.rs")
+    assert is_test_path("src/__tests__/a.ts")
+    assert is_test_path("src/Loader_Test.go")
+    assert is_test_path("web/app.spec.ts")
+    assert is_test_path("test_loader.py")
+    assert !is_test_path("src/testing/helpers.rs")
+    assert !is_test_path("src/latest.rs")
+}
+
+test "a repository specialist's name is short, alphanumeric and not a built-in's" {
+    assert Hypothesis.valid_repository_name("payments2")
+    assert !Hypothesis.valid_repository_name("2payments")
+    assert !Hypothesis.valid_repository_name("pay-ments")
+    assert !Hypothesis.valid_repository_name("RaceCondition")
+    assert !Hypothesis.valid_repository_name("")
+    assert !Hypothesis.valid_repository_name(std.text.repeat("a", 41))
+    assert Hypothesis.named("RaceCondition") == .RaceCondition
+    assert Hypothesis.named("payments") == .Repository("payments")
+    assert Hypothesis.all().len() == 34
+}
+
+test "blocking keeps the order of equal severities and a failed target fails the run" {
+    let first = rv_titled(1, .P1, "first", .None)
+    let second = rv_titled(2, .P1, "second", .None)
+    let worst = rv_titled(3, .P0, "worst", .None)
+    let ids: Vec<u32> = []
+    for f in blocking([first, rv_titled(4, .Nit, "nit", .None), second, worst]) { ids.push(f.id) }
+    assert ids == [3, 1, 2]
+    let ok = SandboxTarget { name: "t", exit_code: .Some(0), duration_ms: 1, stdout: "", stderr: "" }
+    let killed = SandboxTarget { name: "k", exit_code: .None, duration_ms: 1, stdout: "", stderr: "" }
+    let run = SandboxRun { id: "s", workspace_id: Id.none(), targets: [ok.clone()], started_at: gold_ts("2026-12-28T12:00:00Z") }
+    assert !run.failed()
+    assert SandboxRun { targets: [ok, killed], ..run }.failed()
+    assert ReviewStatus.Cancelled.is_finished() && !ReviewStatus.Running.is_finished()
+}
+
+test "the findings prompt keeps whole findings within its budget" {
+    let finding = rv_titled(1, .P1, "Off by one", .None)
+    finding.line = .Some(12)
+    finding.body = "The loop\nskips one."
+    finding.suggestion = .Some("i <= n")
+    let (text, left_out) = findings_prompt([finding.clone()], 4096)
+    assert left_out == 0
+    assert text.ends_with("- [P1] a.rs:12 — Off by one\n  The loop\n  skips one.\n  Suggestion:\n  i <= n\n\n")
+    let (none, all) = findings_prompt([finding], 10)
+    assert none == "" && all == 1
+}

@@ -1,0 +1,11 @@
+namespace term
+
+test "bracketed versus plain paste" {
+    let m = proto.TermModes {}
+    assert paste("hi", m) == std.bytes.of_str("hi")
+    m.bracketed_paste = true
+    assert paste("hi", m) == std.bytes.of_str("\x1b[200~hi\x1b[201~")
+    assert paste("a\x1b[201~b", m) == std.bytes.of_str("\x1b[200~ab\x1b[201~")
+    // Removing the inner terminator completes an outer one, which is removed too.
+    assert paste("a\x1b[20\x1b[201~1~b", m) == std.bytes.of_str("\x1b[200~ab\x1b[201~")
+}

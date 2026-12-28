@@ -1,0 +1,306 @@
+/// Checks every request passes before its handler, and the worker half of the agent jobs.
+/// `[orchestration] cross_profile` bounds what a session may read and steer in another agent
+/// account: the policy is the pure `cross_allows`; `agents_intercept` supplies it accounts.
+namespace daemon
+
+@derive(Copy, Eq, Show)
+pub enum CrossMode {
+    Off
+    Read
+    Full
+}
+
+@derive(Copy, Eq, Show)
+pub enum CrossAccess {
+    Read
+    Control
+}
+
+/// The caller's account under a mode: a profile, or none for a provider's default login.
+@derive(Copy, Eq, Show)
+pub struct CrossPolicy {
+    pub mode: CrossMode
+    pub account: Option<proto.Id>
+}
+
+/// An unknown value fails closed.
+pub fn CrossMode.parse(raw: str) -> CrossMode {
+    match raw.trim() {
+        "read" => .Read
+        "full" => .Full
+        _ => .Off
+    }
+}
+
+pub fn CrossMode.name(m: CrossMode) -> str {
+    match m {
+        .Off => "off"
+        .Read => "read"
+        .Full => "full"
+    }
+}
+
+/// `caller` none is a client acting as no session, `target` none a session bound to no
+/// account (a shell, an editor); neither is restricted.
+pub fn cross_allows(mode: CrossMode, caller: Option<Option<proto.Id>>, target: Option<Option<proto.Id>>, access: CrossAccess) -> bool {
+    let .Some(c) = caller else { return true }
+    let .Some(t) = target else { return true }
+    if c == t { return true }
+    match mode {
+        .Full => true
+        .Read => access is .Read
+        .Off => false
+    }
+}
+
+pub fn cross_refusal(mode: CrossMode, access: CrossAccess) -> proto.ProtocolError {
+    let verb = if access is .Read { "read" } else { "control" }
+    let details = agents.JsonObject.new()
+    details.str("reason", "policy:cross_profile")
+    details.str("mode", mode.name())
+    details.str("access", verb)
+    proto.ProtocolError.with_details(.PreconditionFailed, "[orchestration] cross_profile = \"${mode.name()}\" does not let this session $verb another account's sessions", details.encode())
+}
+
+pub enum Intercept {
+    Answered(Answer)
+    Pass(proto.Request)
+}
+
+/// An unknown or non-agent caller counts as the default login.
+priv fn Core.caller_account(core: Core, caller: proto.Id) -> Option<proto.Id> {
+    match core.sessions.get_view(caller) {
+        .Some(s) => if s.kind is .Agent { s.agent_profile_id } else { .None }
+        .None => .None
+    }
+}
+
+/// None for a session bound to no account, and for one that does not exist, which its handler
+/// then reports as not found.
+priv fn Core.session_account(core: Core, session_id: proto.Id) -> Option<Option<proto.Id>> {
+    match core.sessions.get_view(session_id) {
+        .Some(s) => if s.kind is .Agent { .Some(s.agent_profile_id) } else { .None }
+        .None => .None
+    }
+}
+
+/// Every account a request reads or steers.
+priv fn Core.cross_targets(core: Core, request: proto.Request) -> Vec<(Option<Option<proto.Id>>, CrossAccess)> {
+    match request {
+        .SendSessionPrompt { session_id, .. } | .SendShellCommand { session_id, .. } | .KillSession { session_id } | .RestartSession { session_id } | .CloseSession { session_id } | .SendSignal { session_id, .. } | .RenameSession { session_id, .. } | .SetSessionRole { session_id, .. } => [(core.session_account(session_id), .Control)]
+        .CreateChildSession { parent_session_id, .. } => [(core.session_account(parent_session_id), .Control)]
+        .GetSessionTranscript { session_id, .. } | .GetSessionConversation { session_id, .. } | .GetSessionChanges { session_id } => [(core.session_account(session_id), .Read)]
+        .SendContext { source_session_id, target_session_id, spawn, include_transcript, .. } => {
+            let checks: Vec<(Option<Option<proto.Id>>, CrossAccess)> = []
+            if include_transcript { checks.push((core.session_account(source_session_id), .Read)) }
+            if spawn.is_some() { checks.push((core.session_account(source_session_id), .Control)) }
+            if target_session_id is .Some(t) { checks.push((core.session_account(t), .Control)) }
+            checks
+        }
+        .GetExternalTranscript { profile_id, .. } => [(.Some(profile_id), .Read)]
+        .AdoptExternalSession { profile_id, .. } | .DeleteExternalSession { profile_id, .. } => [(.Some(profile_id), .Control)]
+        _ => []
+    }
+}
+
+/// A person-only action refuses every live agent, the one it names and the connection's own.
+priv fn Core.refuse_agent_for_person(core: Core, caller: Option<proto.Id>, request: proto.Request) -> Option<proto.ProtocolError> {
+    let (action, declared): (str, Option<proto.Id>) = match request {
+        .ApproveSandboxChecks { .. } => ("approving sandbox checks", .None)
+        .StartFixLoop { .. } => ("starting a fix loop", .None)
+        .MergePullRequest { .. } => ("merging a pull request", .None)
+        .TrustReviewPacks { .. } => ("trusting the review packs", .None)
+        .ReloadConfig => ("reloading the configuration", .None)
+        .SpecGate { caller_session_id, .. } => ("passing a spec gate", caller_session_id)
+        _ => return .None
+    }
+    for id in [declared, caller] {
+        let .Some(i) = id else { continue }
+        if core.sessions.get_view(i) is .Some(s) && s.kind is .Agent && !s.state.is_terminal() {
+            return .Some(proto.ProtocolError.precondition_failed("$action is a person's action"))
+        }
+    }
+    .None
+}
+
+/// Runs before `dispatch` matches: refusals by caller, the snapshot's agent fields, the agent
+/// arms of requests that `sessions.blood` owns, and input held behind a prompt's Enter.
+pub fn Core.agents_intercept(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Intercept needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let connection_caller: Option<proto.Id> = match core.clients.get_view(reply.client) { .Some(c) => c.caller_session_id, .None => .None }
+    if core.refuse_agent_for_person(connection_caller, request) is .Some(e) { return .Answered(.Now(.Err(e))) }
+    match request {
+        .SubscribeSession { caller_session_id, .. } | .UnsubscribeSession { caller_session_id, .. } | .ListSessionSubscriptions { caller_session_id } => {
+            if connection_caller != .Some(caller_session_id) { return .Answered(.Now(.Err(proto.ProtocolError.precondition_failed("subscriptions require the calling session")))) }
+        }
+        _ => {}
+    }
+    let explicit: Option<proto.Id> = match request {
+        .SendSessionPrompt { caller_session_id, .. } | .SendShellCommand { caller_session_id, .. } => caller_session_id
+        _ => .None
+    }
+    let policy: Option<CrossPolicy> = .None
+    let caller_id: Option<proto.Id> = if explicit.is_some() { explicit } else { connection_caller }
+    if caller_id is .Some(caller) {
+        let targets = core.cross_targets(request)
+        let filtered = request is .GetSnapshot | .ListExternalSessions { .. }
+        if !targets.is_empty() || filtered {
+            let mode = CrossMode.parse(core.config.str_at("orchestration.cross_profile"))
+            let account = core.caller_account(caller)
+            for t in targets {
+                if !cross_allows(mode, .Some(account), t.0, t.1) { return .Answered(.Now(.Err(cross_refusal(mode, t.1)))) }
+            }
+            policy = .Some(CrossPolicy { mode, account })
+        }
+    }
+    match move request {
+        .GetSnapshot => {
+            if kind is .Cli { return .Answered(.Now(.Ok(core.agents_snapshot(false, policy)))) }
+            .Answered(core.with_external(.Snapshot { reply, policy }))
+        }
+        .WriteTerminalInput { terminal_id, bytes } => {
+            if core.terminals.contains(terminal_id) && core.hold_input(terminal_id, bytes) { return .Answered(.Now(.Ok(.Ack))) }
+            .Pass(.WriteTerminalInput { terminal_id, bytes })
+        }
+        .RestartSession { session_id } => {
+            let agent = match core.sessions.get_view(session_id) { .Some(s) => s.kind is .Agent, .None => false }
+            if agent { return .Answered(core.restart_agent(reply, kind, session_id)) }
+            .Pass(.RestartSession { session_id })
+        }
+        .CreateChildSession { parent_session_id, kind: .Agent, provider_id, profile_id, role, workspace_policy, initial_prompt } => .Answered(core.create_agent_child(reply, kind, proto.Request.CreateChildSession { parent_session_id, kind: .Agent, provider_id, profile_id, role, workspace_policy, initial_prompt }))
+        .ListExternalSessions { project_id } => .Answered(core.with_external(.List { reply, project_id, policy }))
+        other => .Pass(other)
+    }
+}
+
+/// `snapshot()` with what this subsystem owns: providers, the last usage readings and, for a
+/// client that is not a CLI, the discovered runs; filtered to what the caller's account may read.
+pub fn Core.agents_snapshot(mut core: Core, history: bool, policy: Option<CrossPolicy>) -> proto.Response needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let response = core.snapshot()
+    let providers = core.provider_infos()
+    let usage = core.agents.usage.clone()
+    let external: Vec<proto.ExternalAgentSession> = []
+    if history {
+        for s in core.agents.external.sessions {
+            if policy is .Some(p) && !cross_allows(p.mode, .Some(p.account), .Some(s.profile_id), .Read) { continue }
+            external.push(s.clone())
+        }
+    }
+    match move response {
+        .Snapshot { project_groups, projects, workspaces, sessions, agent_profiles, worktree_shares, worktree_ignores, project_actions, app_state, pull_requests, runs, spec_runs, .. } => {
+            let visible: Vec<proto.Session> = []
+            for s in move sessions {
+                let target: Option<Option<proto.Id>> = if s.kind is .Agent { .Some(s.agent_profile_id) } else { .None }
+                if policy is .Some(p) && !cross_allows(p.mode, .Some(p.account), target, .Read) { continue }
+                visible.push(s)
+            }
+            .Snapshot { project_groups, projects, workspaces, sessions: visible, providers, agent_profiles, worktree_shares, worktree_ignores, project_actions, app_state, external_agents: external, pull_requests, runs, spec_runs, usage }
+        }
+        other => other
+    }
+}
+
+/// The worker half: subprocesses, network reads and transcript walks.
+pub fn run_agent_op(move op: AgentOp, reaped: std.sync.Sink<u32>) -> AgentOut needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    match move op {
+        .Detect { descriptors, overrides, env, recapture, only, background } => {
+            let fresh: Option<proto.ResolvedEnvironment> = match recapture { .Some(shell) => .Some(capture_environment(shell, reaped)), .None => .None }
+            let using = fresh.clone() ?? env
+            let results: Vec<proto.DetectionResult> = []
+            for d in descriptors {
+                if only is .Some(id) && d.id != id { continue }
+                let over: Option<str> = .None
+                for pair in overrides { if pair.0 == d.id { over = .Some(pair.1.clone()) } }
+                results.push(agents.detect(d, using, over))
+            }
+            .Detected { results, env: fresh, background }
+        }
+        .ProbeProfile { profile, descriptor, env } => {
+            let named = profile.executable.clone() ?? ""
+            let resolved = agents.resolve_executable(named, env) ?? named.clone()
+            let status = agents.detect(descriptor, env, .Some(resolved)).status
+            .ProfileProbed { profile, descriptor, status }
+        }
+        .CollectUsage { sources, env } => .UsageCollected { usage: collect_usage(sources, env) }
+        .Analytics { window_days, env, profiles } => .Analytics { window_days, analytics: agents.usage.collect_analytics(window_days, env, profiles) }
+        .Discover { dirs, projects, workspaces, profiles, fingerprint } => {
+            let sessions: Vec<proto.ExternalAgentSession> = match dirs {
+                .Some(d) => agents.history.discover_in(d, projects, workspaces, profiles, [])
+                .None => []
+            }
+            .Discovered { sessions, fingerprint }
+        }
+        .Liveness { runs, profiles } => {
+            let liveness = agents.history.Liveness.scan(profiles)
+            let entries: Vec<proto.ExternalSessionEntry> = []
+            for run in move runs {
+                let live = liveness.of(run)
+                entries.push(proto.ExternalSessionEntry { session: run, live })
+            }
+            .Listed { entries }
+        }
+        .ExternalTranscript { session, turns, budget } => .Body { body: .Ok(.ExternalTranscript(agents.history.read_transcript(session, turns, budget))), invalidate_external: false }
+        .DeleteExternal { session } => {
+            let body: Result<proto.Response, proto.ProtocolError> = match (try agents.history.delete_transcript(session)) {
+                .Ok(_) => .Ok(.Ack)
+                .Err(e) => .Err(delete_error(e))
+            }
+            .Body { body, invalidate_external: true }
+        }
+        .AdoptCheck { run, profiles, launch, kind } => {
+            let live = agents.history.Liveness.scan(profiles).of(run) == .Some(true)
+            .AdoptChecked { live, run, launch, kind }
+        }
+        .Conversation { session_id, provider, config_dir, cwd, pid, known, turns, budget } => {
+            let (found, transcript) = resolve_conversation(provider, config_dir, cwd, pid, known)
+            let conversation = match transcript {
+                .Some(path) => agents.history.read_conversation(session_id, provider, path, turns, budget)
+                .None => proto.SessionConversation.unavailable(session_id)
+            }
+            .Conversation { session_id, found, conversation }
+        }
+    }
+}
+
+/// The reactor half of an agent job.
+pub fn Core.finish_agents(mut core: Core, reply: Option<Reply>, move out: AgentOut) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    match move out {
+        .Detected { results, env, background } => core.on_detected(reply, move results, move env, background)
+        .ProfileProbed { profile, descriptor, status } => {
+            let body: Result<proto.Response, proto.ProtocolError> = if status.is_installed() {
+                core.store_profile(profile)
+            } else {
+                let named = profile.executable.clone() ?? ""
+                .Err(proto.ProtocolError.with_details(.ProviderNotInstalled, "`$named` is not a usable ${descriptor.display_name} executable", describe_detection(status)))
+            }
+            if reply is .Some(r) { core.respond(r, body, true) }
+        }
+        .UsageCollected { usage } => core.on_usage_collected(move usage)
+        .Analytics { window_days, analytics } => core.on_analytics(window_days, move analytics)
+        .Discovered { sessions, fingerprint } => core.on_discovered(move sessions, fingerprint)
+        .Listed { entries } => if reply is .Some(r) { core.respond(r, .Ok(.ExternalSessions(entries)), true) }
+        .Body { body, invalidate_external } => {
+            if invalidate_external && body.is_ok() { core.invalidate_external() }
+            if reply is .Some(r) { core.respond(r, body, true) }
+        }
+        .AdoptChecked { live, run, launch, kind } => {
+            let .Some(r) = reply else { return }
+            if live {
+                core.respond(r, .Err(live_refusal(run)), true)
+                return
+            }
+            if !core.agents_ready() {
+                core.respond(r, .Err(proto.ProtocolError.precondition_failed("agent detection has not finished yet; try again")), true)
+                return
+            }
+            let _ = kind
+            match core.launch_agent(.Some(r), launch) {
+                .Ok(_) => core.invalidate_external()
+                .Err(e) => core.respond(r, .Err(e), true)
+            }
+        }
+        .Conversation { session_id, found, conversation } => {
+            if move found is .Some(f) { core.remember_conversation(session_id, move f) }
+            if reply is .Some(r) { core.respond(r, .Ok(.SessionConversation(conversation)), true) }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+namespace proto
+
+const BRANCH_LOCAL: str = "86a46e616d65a46d61696ea573636f7065a54c6f63616ca8757073747265616dab6f726967696e2f6d61696eac636f6d6d69747465645f6174b4323032362d31322d32385431303a30303a30305aa77375626a656374a4496e6974ae636865636b65645f6f75745f696ec4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c"
+const BRANCH_REMOTE: str = "86a46e616d65ac666561747572652f61757468a573636f706581a652656d6f746581a672656d6f7465a66f726967696ea8757073747265616dc0ac636f6d6d69747465645f6174c0a77375626a656374c0ae636865636b65645f6f75745f696ec0"
+const REMOTE: str = "82a46e616d65a66f726967696ea375726cb6676974406769746875622e636f6d3a612f622e676974"
+
+test "start point qualifies remote refs only" {
+    let local = BranchRef { name: "main", scope: .Local, upstream: .Some("origin/main"), committed_at: .None, subject: .None, checked_out_in: .None }
+    assert local.start_point() == "main"
+    assert !local.is_remote()
+    let remote = BranchRef { name: "feature/auth", scope: .Remote("origin"), upstream: .None, committed_at: .None, subject: .None, checked_out_in: .None }
+    assert remote.start_point() == "origin/feature/auth"
+    assert remote.is_remote()
+}
+
+test "branches and remotes match the daemon's bytes" {
+    check_wire(BranchRef { name: "main", scope: .Local, upstream: .Some("origin/main"), committed_at: .Some(fx_t0()), subject: .Some("Init"), checked_out_in: .Some(fx_b()) }, BRANCH_LOCAL)?
+    check_wire(BranchRef { name: "feature/auth", scope: .Remote("origin"), upstream: .None, committed_at: .None, subject: .None, checked_out_in: .None }, BRANCH_REMOTE)?
+    check_wire(Remote { name: "origin", url: "git@github.com:a/b.git" }, REMOTE)?
+}

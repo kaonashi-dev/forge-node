@@ -33,6 +33,14 @@ use daemon::core::Daemon;
 use domain::{PtySize, Session, SessionId, SessionRole, SessionState, TerminalId, WorkspaceId};
 use protocol::{DaemonEvent, ProviderInfo, Request, Response};
 
+pub mod external;
+
+#[allow(
+    unused_imports,
+    reason = "each test binary uses a different subset of the harness"
+)]
+pub use external::{no_syntax, note_syntax_refusal, skip_against_binary, skip_without_syntax};
+
 /// Upper bound for anything that waits on a real process, PTY or git command.
 pub const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -120,9 +128,14 @@ impl Harness {
     }
 
     /// The database file the daemons share, so a restart sees the same rows.
+    /// A daemon binary keeps it where it reads it, in the forge home.
     #[must_use]
-    pub fn db_path(&self) -> &Path {
-        &self.db
+    pub fn db_path(&self) -> PathBuf {
+        if external::binary().is_some() {
+            self.forge_home().join("app.db")
+        } else {
+            self.db.clone()
+        }
     }
 
     /// The transcript store the usage scan reads: `claude/projects/…` lives
@@ -152,10 +165,28 @@ impl Harness {
     /// the whole point of what they assert.
     #[must_use]
     pub fn boot_with(&self, configure: impl FnOnce(&mut daemon::config::Config)) -> TestDaemon {
-        let db = persistence::Db::open(&self.db).expect("open the shared database");
         let mut cfg = daemon::config::Config::default();
         cfg.sessions.shell = self.shell.to_string_lossy().into_owned();
         configure(&mut cfg);
+        if let Some(bin) = external::binary() {
+            let process = external::ExternalDaemon::spawn(
+                &bin,
+                &external::Launch {
+                    socket: &self.socket,
+                    forge_home: &self.forge_home(),
+                    home: Some(&self.home()),
+                    worktrees_root: &self.worktrees_root,
+                    config: &cfg,
+                    scratch: self.tmp.path(),
+                },
+            );
+            return TestDaemon {
+                socket: self.socket.clone(),
+                runtime: Runtime::External(process),
+            };
+        }
+
+        let db = persistence::Db::open(&self.db).expect("open the shared database");
         let worktrees_root = client::paths::worktrees_root(
             &cfg.worktrees.root,
             Some(&self.home()),
@@ -193,9 +224,11 @@ impl Harness {
             .recv_timeout(Duration::from_secs(10))
             .expect("the test daemon should be listening");
         TestDaemon {
-            daemon,
             socket: self.socket.clone(),
-            _thread: thread,
+            runtime: Runtime::InProcess {
+                daemon,
+                _thread: thread,
+            },
         }
     }
 }
@@ -224,9 +257,16 @@ pub fn test_paths(forge_home: PathBuf, worktrees_root: PathBuf) -> daemon::core:
 
 /// One running daemon of a [`Harness`].
 pub struct TestDaemon {
-    pub daemon: Arc<Daemon>,
     pub socket: PathBuf,
-    _thread: std::thread::JoinHandle<()>,
+    runtime: Runtime,
+}
+
+enum Runtime {
+    InProcess {
+        daemon: Arc<Daemon>,
+        _thread: std::thread::JoinHandle<()>,
+    },
+    External(external::ExternalDaemon),
 }
 
 impl TestDaemon {
@@ -236,6 +276,19 @@ impl TestDaemon {
         Client::connect(&self.socket, client_version).expect("connect to the test daemon")
     }
 
+    /// The in-process daemon core. A test that needs it must return early on
+    /// [`skip_against_binary`], since a daemon binary has no core to reach.
+    #[must_use]
+    pub fn core(&self) -> &Arc<Daemon> {
+        match &self.runtime {
+            Runtime::InProcess { daemon, .. } => daemon,
+            Runtime::External(_) => panic!(
+                "this test reaches into the daemon core and must skip against {}",
+                external::BIN_ENV
+            ),
+        }
+    }
+
     /// Simulate `kill -9` on the daemon.
     ///
     /// The accept loop stops and unlinks the socket, and *nothing else
@@ -243,43 +296,73 @@ impl TestDaemon {
     /// simply abandoned. That is the state a crashed daemon leaves behind, and
     /// the reason `StopDaemon` cannot stand in for it — that path kills the
     /// sessions and records them `Exited`, so the next daemon would have
-    /// nothing left to reconcile to `Orphaned`.
+    /// nothing left to reconcile to `Orphaned`. A daemon binary gets a real
+    /// SIGKILL instead.
     pub fn crash(&self) {
-        self.daemon.request_shutdown();
-        assert!(
-            poll_until(Duration::from_secs(10), || !self.socket.exists()),
-            "the accept loop should unlink its socket on the way out"
-        );
+        match &self.runtime {
+            Runtime::InProcess { daemon, .. } => {
+                daemon.request_shutdown();
+                assert!(
+                    poll_until(Duration::from_secs(10), || !self.socket.exists()),
+                    "the accept loop should unlink its socket on the way out"
+                );
+            }
+            Runtime::External(process) => process.crash(),
+        }
     }
 
     /// Kill the PTYs a crashed daemon still owns and block until they are gone.
     ///
     /// Only the abandoned core can reach them: the daemon that replaced it
     /// never inherited the runtimes. Call this *after* asserting on the new
-    /// daemon and *before* driving it further — it writes `Exited` rows for
-    /// those session ids into the database both daemons share.
+    /// daemon and *before* driving it further — in process it writes `Exited`
+    /// rows for those session ids into the database both daemons share. A
+    /// crashed binary has no core left, so its orphaned children are killed
+    /// directly and no row is written; a live one is asked over its socket.
     pub fn kill_leftover_sessions(&self) {
-        for session in self.own_sessions().iter().filter(|s| s.state.is_active()) {
-            let _ = self.daemon.handle_request(Request::KillSession {
-                session_id: session.id,
-            });
+        match &self.runtime {
+            Runtime::InProcess { daemon, .. } => {
+                let own_sessions = || match daemon.handle_request(Request::GetSnapshot) {
+                    Ok(Response::Snapshot { sessions, .. }) => sessions,
+                    _ => Vec::new(),
+                };
+                for session in own_sessions().iter().filter(|s| s.state.is_active()) {
+                    let _ = daemon.handle_request(Request::KillSession {
+                        session_id: session.id,
+                    });
+                }
+                assert!(
+                    poll_until(DEADLINE, || own_sessions()
+                        .iter()
+                        .all(|s| !s.state.is_active())),
+                    "the abandoned PTYs should die when the crashed daemon kills them"
+                );
+            }
+            Runtime::External(process) if process.crashed() => process.kill_abandoned(),
+            Runtime::External(_) => {
+                let client = self.connect("harness-cleanup");
+                for session in sessions(&client).iter().filter(|s| s.state.is_active()) {
+                    let _ = client.request(Request::KillSession {
+                        session_id: session.id,
+                    });
+                }
+                assert!(
+                    poll_until(DEADLINE, || sessions(&client)
+                        .iter()
+                        .all(|s| !s.state.is_active())),
+                    "the daemon's sessions should die when it kills them"
+                );
+            }
         }
-        assert!(
-            poll_until(DEADLINE, || self
-                .own_sessions()
-                .iter()
-                .all(|s| !s.state.is_active())),
-            "the abandoned PTYs should die when the crashed daemon kills them"
-        );
     }
+}
 
-    /// The sessions this daemon core has in memory, asked directly rather than
-    /// over the socket (a crashed daemon no longer has one).
-    fn own_sessions(&self) -> Vec<Session> {
-        match self.daemon.handle_request(Request::GetSnapshot) {
-            Ok(Response::Snapshot { sessions, .. }) => sessions,
-            _ => Vec::new(),
-        }
+/// A daemon without syntax features refuses `what` with a protocol error
+/// instead of answering it empty.
+pub fn assert_syntax_refused(result: Result<Response, client::ClientError>, what: &str) {
+    match result {
+        Err(client::ClientError::Protocol(_)) => {}
+        other => panic!("{what} must be refused without syntax support, got {other:?}"),
     }
 }
 

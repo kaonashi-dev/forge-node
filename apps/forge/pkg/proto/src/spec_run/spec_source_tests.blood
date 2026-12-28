@@ -1,0 +1,49 @@
+namespace proto
+
+test "sources are links, files or text and a missing path is an error" {
+    assert classify("https://claude.ai/public/artifacts/abc", { _ => false }) == .Ok(.ClaudeArtifact("https://claude.ai/public/artifacts/abc"))
+    assert classify(" https://www.CLAUDE.site/x ", { _ => false }) == .Ok(.ClaudeArtifact("https://www.CLAUDE.site/x"))
+    assert classify("https://claude.ai.evil.example/x", { _ => false }) == .Ok(.Link("https://claude.ai.evil.example/x"))
+    assert classify("https://user@claude.ai:443/x", { _ => false }) == .Ok(.ClaudeArtifact("https://user@claude.ai:443/x"))
+    assert classify("docs/spec.md", { p => p == "docs/spec.md" }) == .Ok(.File("docs/spec.md"))
+    assert classify("docs/spec.md", { _ => false }) == .Err(.MissingFile("docs/spec.md"))
+    assert classify("./plan", { _ => false }) == .Err(.MissingFile("./plan"))
+    assert classify("Add a cache to the loader.\nKeep the API.", { _ => false }) == .Ok(.Inline("Add a cache to the loader.\nKeep the API."))
+    assert classify("  \n", { _ => false }) == .Err(.Empty)
+}
+
+test "a dotfile or an unknown extension is inline text, a known one is a path" {
+    assert classify(".md", { _ => false }) == .Ok(.Inline(".md"))
+    assert classify("notes.TXT", { _ => false }) == .Err(.MissingFile("notes.TXT"))
+    assert classify("v1.2 ships", { _ => false }) == .Ok(.Inline("v1.2 ships"))
+    assert classify("~/spec", { _ => false }) == .Err(.MissingFile("~/spec"))
+}
+
+test "a link host is lowercased and drops the user, the port and the path" {
+    assert link_host("https://user@Claude.AI:443/x?y#z") == .Some("claude.ai")
+    assert link_host("http://example.com") == .Some("example.com")
+    assert link_host("ftp://example.com") == .None
+    assert link_host("https:///x") == .None
+    assert link_host("https://a b") == .None
+}
+
+test "a shell word is quoted only when it needs to be" {
+    assert quote("/bin/forgectl") == "/bin/forgectl"
+    assert quote("/Applications/Forge Node.app/forgectl") == "'/Applications/Forge Node.app/forgectl'"
+    assert quote("cache's spec coder") == "'cache'\\''s spec coder'"
+    assert quote("") == "''"
+}
+
+test "each source names how the agent reads it" {
+    assert source_section(.Inline("Build it")) == "The spec follows, between the markers.\n\n<<<SPEC\nBuild it\nSPEC>>>"
+    assert source_section(.File("/w/spec.md")) == "The spec is the file /w/spec.md\n\nRead all of it."
+    assert source_section(.Link("https://e.com")) == "The spec is at https://e.com\n\nRead it with your web tools. If it cannot be read, stop and ask the person."
+    assert source_section(.ClaudeArtifact("https://claude.ai/a")).contains("Read it with your Claude artifact tool (for example `read_artifact`). A plain web fetch")
+}
+
+test "a spec error says what went wrong" {
+    assert SpecError.Empty.message() == "the spec is empty"
+    assert SpecError.MissingFile("a.md").message() == "spec file not found: a.md"
+    assert SpecSource.Link("x").kind() == "link"
+    assert SpecSource.ClaudeArtifact("x").kind() == "claude_artifact"
+}

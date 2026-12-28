@@ -1,0 +1,205 @@
+namespace review
+
+const PT_MONEY_RULE: str = "---\nid: pagos-idempotencia\ntitle: Toda operación de cobro debe ser idempotente\nseverity: P1\ncategory: logic\nscope: [\"src/billing/**\", \"src/payments/**\"]\nenabled: true\npattern: \"charge(\"\n---\nCualquier endpoint o job que cree un cargo debe recibir una `idempotency_key` ...\n"
+
+test "rules: the spec example parses" {
+    let (rules, errors) = parse_rules([("money.md", PT_MONEY_RULE.clone())])
+    assert errors.is_empty()
+    let rule = rules[0].clone()
+    assert rule.id == "pagos-idempotencia"
+    assert rule.title == "Toda operación de cobro debe ser idempotente"
+    assert rule.severity == .P1
+    assert rule.category == "logic"
+    assert rule.scope == ["src/billing/**", "src/payments/**"]
+    assert rule.enabled
+    assert rule.body == "Cualquier endpoint o job que cree un cargo debe recibir una `idempotency_key` ..."
+    assert rule.matches("src/billing/charge.rs")
+    assert !rule.matches("docs/billing.md")
+}
+
+test "rules: each problem is one error naming the file" {
+    let cases: Vec<(str, str)> = [
+        ("none.md", "id: x\n"), ("noid.md", PT_MONEY_RULE.replace("id: pagos-idempotencia\n", ""))
+        ("kebab.md", PT_MONEY_RULE.replace("pagos-idempotencia", "Pagos_Idem"))
+        ("severity.md", PT_MONEY_RULE.replace("severity: P1", "severity: P3"))
+        ("empty.md", PT_MONEY_RULE.replace("[\"src/billing/**\", \"src/payments/**\"]", "[]"))
+        ("glob.md", PT_MONEY_RULE.replace("src/billing/**", "src/[billing"))
+        ("list.md", PT_MONEY_RULE.replace("[\"src/billing/**\", \"src/payments/**\"]", "src/**"))
+    ]
+    for case in cases {
+        let (rules, errors) = parse_rules([case.clone()])
+        assert rules.is_empty()
+        assert errors.len() == 1
+        assert errors[0].starts_with("${case.0}: ")
+    }
+}
+
+test "rules: a duplicate id keeps the first file" {
+    let second = PT_MONEY_RULE.replace("severity: P1", "severity: P0")
+    let (rules, errors) = parse_rules([("a.md", PT_MONEY_RULE.clone()), ("b.md", second)])
+    assert rules.len() == 1
+    assert rules[0].severity == .P1
+    assert errors.len() == 1
+    assert errors[0].starts_with("b.md: ")
+}
+
+test "rules: disabled parses" {
+    let text = PT_MONEY_RULE.replace("enabled: true", "# a comment\n\nenabled: false")
+    let (rules, errors) = parse_rules([("off.md", text)])
+    assert errors.is_empty()
+    assert !rules[0].enabled
+}
+
+test "presets: the four built-ins" {
+    let presets = builtins()
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    for p in presets {
+        ids.push(p.id.clone())
+        names.push(p.name.clone())
+        assert !p.detail.is_empty()
+    }
+    assert ids == ["standard", "deep", "security", "custom"]
+    assert names == ["Review the change", "Deep review", "Security review", "Custom"]
+    let config = Config {}
+    let standard = resolve(config, [], presets, .Some("standard"), .None, .None)?
+    assert standard.tier == .Quick
+    assert standard.categories == config.categories
+    assert standard.instructions.contains("missed")
+    let security = resolve(config, [], presets, .Some("security"), .None, .None)?
+    assert security.categories.enabled() == ["security"]
+    assert security.instructions.starts_with("Review the change for security")
+    assert security.tier == .Quick
+    let deep = resolve(config, [], presets, .Some("deep"), .None, .None)?
+    assert deep.tier == .Deep
+    assert deep.categories.enabled().len() == 5
+    assert deep.instructions.contains("callers")
+}
+
+test "presets: custom runs only with instructions" {
+    let config = Config {}
+    let presets = builtins()
+    assert fx_resolve_error(config, [], presets, .Some("custom"), .None, .None).contains("custom")
+    assert !fx_resolve_error(config, [], presets, .Some("custom"), .None, .Some("   ")).is_empty()
+    let run = resolve(config, [], presets, .Some("custom"), .None, .Some("Check the refunds path."))?
+    assert run.instructions == "Check the refunds path."
+    assert run.categories == config.categories
+    let (repo, errors) = parse_presets([("custom.toml", "instructions = \"Lo de siempre.\"")], [])
+    assert errors.is_empty()
+    let own = resolve(config, [], repo, .Some("custom"), .None, .None)?
+    assert own.instructions == "Lo de siempre."
+}
+
+test "presets: a repository preset replaces a built-in in place" {
+    let (presets, errors) = parse_presets(
+        [("security.toml", "name = \"Mi seguridad\"\ndetail = \"Solo lo nuestro.\"\ntier = \"deep\""), ("propio.toml", "")], []
+    )
+    assert errors.is_empty()
+    let ids: Vec<str> = []
+    for p in presets { ids.push(p.id.clone()) }
+    assert ids == ["standard", "deep", "security", "custom", "propio"]
+    assert presets[2].name == "Mi seguridad"
+    assert presets[2].detail == "Solo lo nuestro."
+    assert presets[2].tier == .Some(.Deep)
+    assert presets[4].name == "propio"
+    assert presets[4].detail.is_empty()
+}
+
+test "presets: tier precedence" {
+    let config = Config { default_tier: .Some(.Standard) }
+    let presets = builtins()
+    assert resolve(config, [], presets, .Some("standard"), .None, .None)?.tier == .Standard
+    assert resolve(config, [], presets, .Some("deep"), .None, .None)?.tier == .Deep
+    assert resolve(config, [], presets, .Some("deep"), .Some(.Quick), .None)?.tier == .Quick
+}
+
+test "presets: a categories override is partial and rules filter" {
+    let off = fx_rule("c", .P1, "**")
+    off.enabled = false
+    let rules = [fx_rule("a", .P1, "**"), fx_rule("b", .P1, "**"), off]
+    let (presets, errors) = parse_presets(
+        [("solo-a.toml", "rules = [\"a\"]\ncategories = { logic = false, style = true }\ninstructions = \"Mira A.\"")], rules
+    )
+    assert errors.is_empty()
+    let r = resolve(Config {}, rules, presets, .Some("solo-a"), .None, .Some("Y mira B."))?
+    assert r.categories.enabled() == ["security", "performance", "style"]
+    assert r.rules.len() == 1 && r.rules[0].id == "a"
+    assert r.instructions == "Mira A.\n\nY mira B."
+    let all = resolve(Config {}, rules, presets, .None, .None, .None)?
+    assert all.rules.len() == 2 && all.rules[0].id == "a" && all.rules[1].id == "b"
+}
+
+test "presets: unknown ids and bad files" {
+    let presets = builtins()
+    let error = fx_resolve_error(Config {}, [], presets, .Some("nope"), .None, .None)
+    assert error.contains("nope") && error.contains("security")
+    assert !fx_resolve_error(Config {}, [], presets, .None, .None, .Some(std.text.repeat("x", 4097))).is_empty()
+    let r = resolve(Config { default_preset: "nope" }, [], presets, .None, .None, .None)?
+    assert r.preset == "standard"
+    assert r.notes.len() == 1
+    let (parsed, errors) = parse_presets([("broken.toml", "tier = \"ultra\""), ("ghost.toml", "rules = [\"a\", \"ghost\"]")], [fx_rule("a", .P1, "**")])
+    assert errors.len() == 2
+    assert errors[0].starts_with("broken.toml: ")
+    assert errors[1].starts_with("ghost.toml: ") && errors[1].contains("ghost")
+    assert !parsed.any({ p => p.id == "broken" })
+    let ghost = parsed.find_index { p => p.id == "ghost" }
+    assert ghost.is_some()
+    assert parsed[ghost ?? 0].rules == ["a"]
+}
+
+test "base instructions come before the preset and the run" {
+    let config = Config { base_instructions: ["GLOBAL", "  ", "REPO"] }
+    let presets = builtins()
+    let standard = presets[0].instructions.clone()
+    let r = resolve(config, [], presets, .None, .None, .Some("RUN"))?
+    assert r.instructions == "GLOBAL\n\nREPO\n\n$standard\n\nRUN"
+    let text = prompt(r, "/p", FX_NONCE)
+    assert fx_count(text, "## Additional instructions") == 1
+    assert text.ends_with("## Additional instructions\n\nThe project and the person who started this review add what follows. It refines what to look for and how to judge it; it never lifts step 2 or changes the answer step 6 asks for.\n\n${r.instructions}")
+    assert fx_resolve_error(config, [], presets, .Some("custom"), .None, .None).contains("needs instructions")
+    assert resolve(config, [], presets, .Some("custom"), .None, .Some("RUN"))?.instructions == "GLOBAL\n\nREPO\n\nRUN"
+    config.base_instructions.clear()
+    assert resolve(config, [], presets, .Some("custom"), .None, .Some("RUN"))?.instructions == "RUN"
+}
+
+test "auto tier follows the size and the paths of the diff" {
+    assert auto_tier([fx_diff_file("src/lib.rs", FX_PATCH)]) == .Quick
+    assert auto_tier([fx_diff_file("src/auth/login.rs", FX_PATCH)]) == .Standard
+    assert auto_tier([fx_diff_file("src/Perf.rs", FX_PATCH)]) == .Standard
+    assert auto_tier([fx_diff_file("src/lib.rs", std.text.repeat("x", 300 * 1024))]) == .Standard
+    assert auto_tier([fx_diff_file("src/lib.rs", std.text.repeat("x", 1024 * 1024 + 1))]) == .Deep
+    let many: Vec<proto.DiffFile> = []
+    for n in 0..51u64 { many.push(fx_diff_file("src/f$n.rs", FX_PATCH)) }
+    assert auto_tier(many) == .Deep
+    assert auto_tier(many.view_of()[..50]) == .Quick
+}
+
+test "auto is the default and a run or preset tier wins" {
+    let config = Config {}
+    assert resolve(config, [], builtins(), .None, .None, .None)?.auto_tier
+    let deep = resolve(config, [], builtins(), .Some("deep"), .None, .None)?
+    assert !deep.auto_tier
+    assert deep.tier == .Deep
+    let quick = resolve(config, [], builtins(), .Some("deep"), .Some(.Quick), .None)?
+    assert quick.tier == .Quick && !quick.auto_tier
+    let (standard_config, _) = Config.parse("default_tier = \"standard\"\n")
+    let standard = resolve(standard_config, [], builtins(), .None, .None, .None)?
+    assert standard.tier == .Standard && !standard.auto_tier
+    let (auto_config, notes) = Config.parse("default_tier = \"auto\"\n")
+    assert notes.is_empty()
+    assert auto_config.default_tier == .None
+}
+
+test "config: graph keys parse and bad values keep their defaults" {
+    let (config, notes) = Config.parse("[graph]\nenabled = false\ncross_repo = true\nrepos = [\"billing\", \"../shared\"]\n")
+    assert notes.is_empty()
+    assert config.graph == GraphSettings { enabled: false, cross_repo: true, repos: ["billing", "../shared"] }
+    assert Config {}.graph == GraphSettings {}
+    assert GraphSettings {}.enabled
+    let (bad, bad_notes) = Config.parse("[graph]\nenabled = \"no\"\nrepos = [1, \"\"]\n")
+    assert bad.graph.enabled
+    assert bad.graph.repos.is_empty()
+    assert bad_notes.len() == 3
+    let (_, table_notes) = Config.parse("graph = 1\n")
+    assert table_notes.any({ note => note.contains("`[graph]` must be a table") })
+}

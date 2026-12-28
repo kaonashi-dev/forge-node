@@ -1,0 +1,50 @@
+/// The macOS sandbox a spec run's check runs under: Forge's home and socket out of reach, writes
+/// only to the coder's checkout, the run's `checks/`, the temp directory and the user's tool caches.
+namespace daemon
+
+/// `configured` with `~` expanded against `home`, canonical, without what does not exist.
+pub fn check_write_paths(configured: [str], home: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for raw in configured {
+        let path: Option<str> = if raw == "~" {
+            match home { .Some(h) => .Some(h.clone()), .None => .None }
+        } else if raw.starts_with("~") {
+            if !raw.starts_with("~/") { continue }
+            match home {
+                .Some(h) => {
+                    let rest: view str = raw[2..]
+                    .Some(std.path.join(h, rest.to_owned()))
+                }
+                .None => .None
+            }
+        } else {
+            .Some(raw.clone())
+        }
+        let .Some(p) = path else { continue }
+        if !p.starts_with("/") { continue }
+        if (try std.sys.Fs.stat(p)).is_err() { continue }
+        if (try std.sys.Fs.resolve(p)) is .Ok(canonical) { out.push(canonical) }
+    }
+    out
+}
+
+/// The SBPL profile for one check, or why it runs unsandboxed.
+pub fn Core.check_profile(core: Core, checkout: str, checks_dir: str, offline: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if !(std.os.target() is .MacOs) { return .Err("Forge sandboxes checks only on macOS") }
+    if !(std.sys.Fs.exists(review.SANDBOX_EXEC) ?? false) { return .Err("${review.SANDBOX_EXEC} is missing") }
+    let launch_home: Option<str> = match core.env { .Some(env) => non_empty(env.get("HOME")), .None => .None }
+    let home: Option<str> = match launch_home { .Some(h) => .Some(h), .None => non_empty(std.sys.Env.var("HOME")) }
+    let denied: Vec<str> = [canonical_or_self(core.paths.home)]
+    if (try std.path.parent(core.socket_path)) is .Ok(dir) { denied.push(canonical_or_self(dir)) }
+    let tmp = non_empty(std.sys.Env.var("TMPDIR")) ?? "/tmp"
+    let policy = review.Policy {
+        run_dir: canonical_or_self(checkout)
+        cache_dir: canonical_or_self(checks_dir)
+        tmp_dir: canonical_or_self(tmp)
+        extra_writes: check_write_paths(core.config.strs_at("spec_runs.check_write_paths"), home)
+        denied_reads: denied
+        network: !offline
+        socket: .Some(canonical_or_self(core.socket_path))
+    }
+    .Ok(policy.profile())
+}

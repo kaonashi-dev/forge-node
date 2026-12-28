@@ -1,0 +1,440 @@
+/// Request dispatch: each request is answered on the reactor (`Answer.Now`), or handed to a worker
+/// or a later event whose finisher answers it (`Answer.Later`). Every variant has an arm; what this
+/// build does not carry is refused by name, never dropped.
+namespace daemon
+
+pub enum Answer {
+    Now(Result<proto.Response, proto.ProtocolError>)
+    Later
+}
+
+pub fn not_available(what: str) -> proto.ProtocolError {
+    proto.ProtocolError.internal("$what is not available in this build yet")
+}
+
+/// Go to definition, the code graph and review diagrams need the syntax crates, which this daemon
+/// does not link; they are refused for good, not pending a port.
+pub fn syntax_refused(what: str) -> proto.ProtocolError {
+    proto.ProtocolError.internal("$what is not available in this build: it has no syntax support")
+}
+
+/// Runs one request. A deferred answer counts against the connection's in-flight budget, and a
+/// connection at its budget stops being read until an answer frees a slot.
+pub fn Core.handle(mut core: Core, reply: Reply, move request: proto.Request) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    if core.log.enabled(LEVEL_DEBUG) {
+        core.log.debug("ipc.request request_id=${reply.request_id} request=${request_name(request)} client=${reply.client}")
+    }
+    let kind = match core.clients.get_view(reply.client) { .Some(c) => c.kind, .None => return }
+    match core.dispatch(reply, kind, move request) {
+        .Now(body) => core.respond(reply, body, false)
+        .Later => {
+            let pause = false
+            let _ = core.clients.modify(reply.client) { c =>
+                c.in_flight += 1
+                if c.in_flight >= MAX_IN_FLIGHT && c.reading {
+                    c.reading = false
+                    pause = true
+                }
+            }
+            if pause { core.arm_client(reply.client) }
+        }
+    }
+}
+
+pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    if core.resetting && !(request is .FactoryReset) {
+        return .Now(.Err(proto.ProtocolError.conflict("factory reset is in progress")))
+    }
+    if core.spec_refuses_launch(reply.client, request) is .Some(e) { return .Now(.Err(e)) }
+    let request = match core.agents_intercept(reply, kind, move request) {
+        .Answered(answer) => return answer
+        .Pass(r) => r
+    }
+    match move request {
+        .FactoryReset => core.factory_reset(reply)
+        .GetSnapshot => .Now(.Ok(core.snapshot()))
+        .GetStats => .Now(.Ok(.DaemonStats(core.stats())))
+        .GetPaths => .Now(.Ok(core.paths_response()))
+        .GetConfig => .Now(.Ok(core.config_response()))
+        .ReloadConfig => .Now(core.reload())
+        .GetAppState { key } => .Now(match (try core.db.app_state(key)) { .Ok(value) => .Ok(.AppState { value }), .Err(e) => .Err(db_err(e)) })
+        .SetAppState { key, value } => .Now(match (try core.db.set_app_state(key, value)) { .Ok(_) => .Ok(.Ack), .Err(e) => .Err(db_err(e)) })
+        .StopDaemon { kill_sessions } => .Now(core.stop_daemon(kill_sessions))
+        .AddProject { path } => core.add_project(reply, path, .None)
+        .AddProjectToGroup { path, project_group_id } => core.add_project(reply, path, .Some(project_group_id))
+        .CreateProjectGroup { name } => .Now(core.create_project_group(name))
+        .RenameProjectGroup { project_group_id, name } => .Now(core.rename_project_group(project_group_id, name))
+        .RemoveProjectGroup { project_group_id } => .Now(core.remove_project_group(project_group_id))
+        .MoveProject { project_id, project_group_id } => .Now(core.move_project(project_id, project_group_id))
+        .RemoveProject { project_id, policy } => core.remove_project(reply, project_id, policy)
+        .RefreshProject { project_id } => core.refresh_project(reply, project_id)
+        .RenameProject { project_id, name } => .Now(core.rename_project(project_id, name))
+        .SetProjectIcon { project_id, icon } => .Now(core.set_project_icon(project_id, icon))
+        .SetProjectIconImage { project_id, path } => .Now(core.set_project_icon_image(project_id, path))
+        .ListWorkspaces { project_id } => .Now(core.list_workspaces(project_id))
+        .RefreshWorkspaceStatus { workspace_id } => core.refresh_workspace_status(reply, workspace_id)
+        .CreateShellSession { workspace_id, parent, role, title } => core.create_shell(reply, kind, proto.Request.CreateShellSession { workspace_id, parent, role, title })
+        .CreateChildSession { parent_session_id, kind: child_kind, role, workspace_policy, .. } => core.create_child(reply, kind, parent_session_id, child_kind, role, workspace_policy)
+        .KillSession { session_id } => .Now(core.stop_session(session_id))
+        .CloseSession { session_id } => .Now(core.close_session(session_id))
+        .RestartSession { session_id } => core.restart_any(reply, kind, session_id)
+        .RenameSession { session_id, title } => .Now(core.rename_session(session_id, title))
+        .SetSessionRole { session_id, role } => .Now(core.set_session_role(session_id, role))
+        .AttachTerminal { terminal_id, size } => .Now(core.attach(reply.client, terminal_id, size))
+        .DetachTerminal { terminal_id } => .Now(core.detach(reply.client, terminal_id))
+        .WriteTerminalInput { terminal_id, bytes } => .Now(core.write_input(terminal_id, bytes))
+        .ResizeTerminal { terminal_id, size } => .Now(core.resize(terminal_id, size))
+        .FetchScrollback { terminal_id, from_line, count } => .Now(core.fetch_scrollback(terminal_id, from_line, count))
+        .SendSignal { session_id, signal, foreground } => .Now(core.send_signal(session_id, signal, foreground))
+        .RebuildGraph { .. } => .Now(.Err(syntax_refused("RebuildGraph")))
+        .QueryGraph { .. } => .Now(.Err(syntax_refused("QueryGraph")))
+        .ExportGraph { .. } => .Now(.Err(syntax_refused("ExportGraph")))
+        .GetReviewDiagram { .. } => .Now(.Err(syntax_refused("GetReviewDiagram")))
+        .SearchFiles { kind: .Definition, .. } => .Now(.Err(syntax_refused("SearchFiles for definitions")))
+        .ListFiles { workspace_id } => core.file_request(reply, workspace_id, .ListFiles)
+        .ListDirectory { workspace_id, path } => core.file_request(reply, workspace_id, .ListDirectory { path })
+        .ReadFile { workspace_id, path } => core.file_request(reply, workspace_id, .ReadFile { path })
+        .ReadImage { workspace_id, path } => core.file_request(reply, workspace_id, .ReadImage { path })
+        .WriteFile { workspace_id, path, text, expected_revision } => core.file_request(reply, workspace_id, .WriteFile { path, text, expected_revision })
+        .CreatePath { workspace_id, path, directory } => core.file_request(reply, workspace_id, .CreatePath { path, directory })
+        .RenamePath { workspace_id, from, to } => core.file_request(reply, workspace_id, .RenamePath { from, to })
+        .DeletePath { workspace_id, path } => core.file_request(reply, workspace_id, .DeletePath { path })
+        .CopyPath { workspace_id, from, to } => core.file_request(reply, workspace_id, .CopyPath { from, to })
+        .SearchFiles { workspace_id, query, kind: search, limit } => core.file_request(reply, workspace_id, .Search { query, kind: search, limit })
+        .GetChangeContext { workspace_id } => core.git_request(reply, workspace_id, .ChangeContext)
+        .GetWorkspaceDiff { workspace_id, context_lines } => core.workspace_diff(reply, workspace_id, context_lines)
+        .GetSessionChanges { session_id } => core.session_changes(reply, session_id)
+        .GetRebaseState { workspace_id } => core.git_request(reply, workspace_id, .RebaseState)
+        .ContinueRebase { workspace_id } => core.git_request(reply, workspace_id, .ContinueRebase)
+        .AbortRebase { workspace_id } => core.git_request(reply, workspace_id, .AbortRebase)
+        .MarkConflictResolved { workspace_id, paths } => core.git_request(reply, workspace_id, .MarkResolved { paths })
+        .CreateCommit { workspace_id, message } => core.git_request(reply, workspace_id, .Commit { message })
+        .DraftCommitMessage { workspace_id } => core.draft_commit_message(reply, kind, workspace_id)
+        .RefreshPullRequests { force, project_id } => core.refresh_pull_requests(reply, kind, force, project_id)
+        .FetchPullRequest { host, repository, number } => core.fetch_pull_request(reply, kind, host, repository, number)
+        .GetPullRequestMergeContext { host, repository, number } => core.get_merge_context(reply, kind, host, repository, number)
+        .MergePullRequest { host, repository, number, method, subject, body, head_oid, delete_branch } => core.merge_pull_request(reply, kind, MergeAsk { host, repository, number, method, subject, body, head_oid, delete_branch })
+        .CreatePullRequest { workspace_id, title, body, base } => core.create_pull_request(reply, kind, workspace_id, title, body, base, .None)
+        .CommitAndOpenPullRequest { workspace_id, commit, title, body, base } => core.create_pull_request(reply, kind, workspace_id, title, body, base, .Some(commit))
+        .SubmitPullRequestDraft { session_id, draft } => .Now(core.submit_pull_request_draft(session_id, draft))
+        .CreateWorktree { project_id, branch, base, name } => core.create_worktree(reply, project_id, branch, base, name)
+        .RemoveWorktree { workspace_id, force } => core.remove_worktree(reply, workspace_id, force)
+        .RenameWorkspace { workspace_id, display_name } => .Now(core.rename_workspace(workspace_id, display_name))
+        .ListWorktreeIgnores { project_id } => .Now(core.list_worktree_ignores(project_id))
+        .SetWorktreeIgnores { project_id, rules } => core.set_worktree_ignores(reply, project_id, move rules)
+        .DetectShareCandidates { project_id } => core.detect_share_candidates(reply, project_id)
+        .SetProjectShares { project_id, rules } => core.set_project_shares(reply, project_id, move rules)
+        .RemoveShareRule { project_id, rule_id, cleanup } => core.remove_share_rule(reply, project_id, rule_id, cleanup)
+        .PreviewShares { workspace_id } => core.preview_shares(reply, workspace_id)
+        .GetShareStatus { workspace_id } => core.share_status(reply, workspace_id)
+        .ApplyShares { workspace_id, only } => .Now(core.apply_shares(workspace_id, only))
+        .AdoptIntoShareStore { project_id, path } => core.adopt_into_share_store(reply, project_id, path)
+        .MaterializeFromShareStore { project_id, path, workspace_id } => core.materialize_from_share_store(reply, project_id, path, workspace_id)
+        .ListBranches { project_id } => core.list_branches(reply, project_id)
+        .FetchRemote { project_id, remote } => core.fetch_remote(reply, project_id, remote)
+        .GetBranchCompare { workspace_id, base, context_lines } => core.branch_compare(reply, workspace_id, base, context_lines)
+        .CreateEditorSession { workspace_id, path, line, read_only, autosave } => core.create_editor(reply, kind, proto.Request.CreateEditorSession { workspace_id, path, line, read_only, autosave })
+        .WatchFiles { workspace_id, directories } => core.watch_files(reply, workspace_id, directories)
+        .SuggestActions { workspace_id } => core.suggest_actions(reply, workspace_id)
+        .SetProjectActions { project_id, actions } => .Now(core.set_project_actions(project_id, actions))
+        .RunAction { workspace_id, action_id } => core.run_action(reply, kind, workspace_id, action_id)
+        editor if editor is .SetEditorAutosave { .. } | .RevealInEditorSession { .. } | .SendEditorInput { .. } | .SetEditorView { .. } | .EditorFind { .. } | .GetEditorConflict { .. } | .ReloadEditorBuffer { .. } | .OverwriteEditorBuffer { .. } => core.editor_request(reply, move editor)
+        .ListAgentProviders => .Now(.Ok(.Providers(core.provider_infos())))
+        .RefreshAgentDetection { provider_id } => .Now(core.refresh_agent_detection(provider_id))
+        .SetProviderExecutable { provider_id, path } => core.set_provider_executable(reply, kind, provider_id, path)
+        .SaveAgentProfile { profile } => core.save_agent_profile(reply, kind, profile)
+        .RemoveAgentProfile { profile_id } => .Now(core.remove_agent_profile(profile_id))
+        .ListProviderUsage => core.list_provider_usage(reply)
+        .GetUsageAnalytics { window_days } => core.usage_analytics(reply, kind, window_days)
+        .CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title } => core.create_agent_session(reply, kind, proto.Request.CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title })
+        .SendSessionPrompt { caller_session_id, session_id, text, submit, when } => .Now(core.send_prompt(caller_session_id, session_id, text, submit, when))
+        .SendShellCommand { caller_session_id, session_id, command } => .Now(core.send_shell_command(caller_session_id, session_id, command))
+        .GetSessionTranscript { session_id, max_lines, max_bytes } => .Now(core.session_transcript(session_id, max_lines, max_bytes))
+        .GetSessionConversation { session_id, max_turns, max_bytes } => core.session_conversation(reply, session_id, max_turns, max_bytes)
+        .GetExternalTranscript { session_id, provider, profile_id, max_turns, max_bytes } => core.external_transcript(reply, session_id, provider, profile_id, max_turns, max_bytes)
+        .AdoptExternalSession { session_id, provider, profile_id, title, force } => core.adopt_external(reply, kind, session_id, provider, profile_id, title, force)
+        .DeleteExternalSession { session_id, provider, profile_id } => core.with_external(.Delete { reply, session_id, provider, profile_id })
+        .CreateContextEnvelope { envelope } => .Now(core.create_context_envelope(envelope))
+        .SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes } => core.send_context(reply, kind, proto.Request.SendContext { source_session_id, target_session_id, spawn, summary, instructions, include_transcript, max_transcript_bytes })
+        .ListContextEnvelopes { session_id } => .Now(core.list_context_envelopes(session_id))
+        .OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft } => core.open_pull_request_with_agent(reply, kind, PrAgentAsk { workspace_id, provider_id, profile_id, draft })
+        .StartSpecRun { workspace_id, name, source, planner, coder, options, draft } => core.start_spec_run(reply, kind, proto.Request.StartSpecRun { workspace_id, name, source, planner, coder, options, draft })
+        .SaveSpecArtifact { spec_run_id, caller_session_id, kind: artifact, content, artifact_url } => core.save_spec_artifact(reply, spec_run_id, caller_session_id, artifact, content, artifact_url)
+        .SubmitSpecReport { spec_run_id, caller_session_id, content, artifact_url } => core.submit_spec_report(reply, spec_run_id, caller_session_id, content, artifact_url)
+        .SpecRound { spec_run_id, caller_session_id, findings } => core.spec_round(reply, kind, proto.Request.SpecRound { spec_run_id, caller_session_id, findings })
+        .SpecGate { spec_run_id, caller_session_id, gate, decision } => core.spec_gate(reply, kind, proto.Request.SpecGate { spec_run_id, caller_session_id, gate, decision })
+        .GetSpecRun { spec_run_id } => .Now(core.spec_run_detail(spec_run_id))
+        other if ledger_request(other) => core.orchestrate(reply, move other)
+        other => .Now(.Err(not_available(request_name(other))))
+    }
+}
+
+pub fn Core.stats(core: Core) -> proto.DaemonStats needs { std.sys.Clock } {
+    let by = proto.SessionsByState { starting: 0, running: 0, exited: 0, failed: 0, orphaned: 0 }
+    for s in core.sessions.values_view() {
+        match s.state {
+            .Starting => by.starting += 1
+            .Running => by.running += 1
+            .Exited { .. } => by.exited += 1
+            .Failed { .. } => by.failed += 1
+            .Orphaned => by.orphaned += 1
+        }
+    }
+    let uptime = (std.sys.Clock.now() - core.started_ns) / 1_000_000_000
+    proto.DaemonStats { uptime_secs: uptime, sessions_by_state: by, open_terminals: core.terminals.len(), connected_clients: core.greeted_clients() }
+}
+
+/// The full initial state. Subsystems this build does not carry contribute empty lists; nothing on
+/// this path runs a process or reads the network.
+pub fn Core.snapshot(mut core: Core) -> proto.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let groups: Vec<proto.ProjectGroup> = []
+    for g in core.project_groups.values_view() { groups.push(g.clone()) }
+    let projects: Vec<proto.Project> = []
+    for p in core.projects.values_view() { projects.push(p.clone()) }
+    let workspaces: Vec<proto.Workspace> = []
+    for w in core.workspaces.values_view() { workspaces.push(w.clone()) }
+    let sessions: Vec<proto.Session> = []
+    for s in core.sessions.values_view() { sessions.push(s.clone()) }
+    let app_state = (try core.db.app_states()).ok() ?? []
+    let profiles = (try core.db.agent_profiles()).ok() ?? []
+    let shares = (try core.db.all_share_rules()).ok() ?? []
+    let ignores = (try core.db.ignores()).ok() ?? []
+    let actions = (try core.db.all_actions()).ok() ?? []
+    let response = proto.Response.Snapshot {
+        project_groups: groups
+        projects
+        workspaces
+        sessions
+        providers: []
+        agent_profiles: profiles
+        worktree_shares: shares
+        worktree_ignores: ignores
+        project_actions: actions
+        app_state
+        external_agents: []
+        pull_requests: core.gitops.cache.snapshot()
+        runs: core.run_views(.None, true) ?? []
+        spec_runs: core.spec_run_list()
+        usage: []
+    }
+    let notices = std.mem.take(mut core.pending_notices)
+    for n in move notices { core.broadcast(n) }
+    response
+}
+
+pub fn Core.paths_response(core: Core) -> proto.Response needs { std.sys.Fs } {
+    let paths = core.paths.clone()
+    if paths.layout is .Home {
+        if paths.legacy is .Some(legacy) {
+            if !is_file(std.path.join(legacy, "app.db")) { paths.legacy = .None }
+        }
+    }
+    .Paths { paths, worktrees_root: core.worktrees_root.clone() }
+}
+
+pub fn Core.config_response(core: Core) -> proto.Response {
+    .Config {
+        path: core.paths.config_file.clone()
+        toml: core.config.display_toml()
+        pull_request_prompt: proto.effective_system_prompt(core.config.str_at("pull_requests.system_prompt"))
+    }
+}
+
+/// Re-reads `config.toml` and swaps it in whole; a key read only at startup keeps its running
+/// value and is named. A file that does not parse changes nothing.
+pub fn Core.reload(mut core: Core) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = core.paths.config_file.clone()
+    let next = load_config(path) catch { ConfigError { message } => return .Err(proto.ProtocolError.invalid_request("$path: $message; the running configuration is unchanged")) }
+    let reloaded = reload_config(core.config, next)
+    let Reload { config, changed, restart_required } = move reloaded
+    core.config = config
+    core.log.info("configuration reloaded (${changed.len()} changed, ${restart_required.len()} waiting for a restart)")
+    .Ok(.ConfigReloaded { path, changed, restart_required })
+}
+
+/// Refused while sessions run unless the caller asks to kill them; otherwise every live session
+/// is stopped and the reactor winds down once this answer is written.
+pub fn Core.stop_daemon(mut core: Core, kill_sessions: bool) -> Result<proto.Response, proto.ProtocolError> needs { Posix, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let live: Vec<proto.Id> = []
+    for s in core.sessions.values_view() { if s.state.is_active() { live.push(s.id) } }
+    if !live.is_empty() && !kill_sessions {
+        return .Err(proto.ProtocolError.precondition_failed("${live.len()} live session(s); pass kill_sessions to stop anyway"))
+    }
+    for id in live { let _ = core.kill_session(id) }
+    core.stop_requested = true
+    core.stop_reason = "StopDaemon requested"
+    core.broadcast(proto.DaemonEvent.DaemonShuttingDown { reason: "StopDaemon requested" })
+    .Ok(.Ack)
+}
+
+/// The request's variant name, for logs and refusals; never any of its payload.
+pub fn request_name(r: proto.Request) -> str {
+    match r {
+        .GetSnapshot => "GetSnapshot"
+        .StopDaemon { .. } => "StopDaemon"
+        .FactoryReset => "FactoryReset"
+        .GetAppState { .. } => "GetAppState"
+        .SetAppState { .. } => "SetAppState"
+        .RefreshPullRequests { .. } => "RefreshPullRequests"
+        .GetPullRequestMergeContext { .. } => "GetPullRequestMergeContext"
+        .MergePullRequest { .. } => "MergePullRequest"
+        .FetchPullRequest { .. } => "FetchPullRequest"
+        .GetStats => "GetStats"
+        .GetPaths => "GetPaths"
+        .GetConfig => "GetConfig"
+        .ReloadConfig => "ReloadConfig"
+        .AddProject { .. } => "AddProject"
+        .AddProjectToGroup { .. } => "AddProjectToGroup"
+        .CreateProjectGroup { .. } => "CreateProjectGroup"
+        .RenameProjectGroup { .. } => "RenameProjectGroup"
+        .RemoveProjectGroup { .. } => "RemoveProjectGroup"
+        .MoveProject { .. } => "MoveProject"
+        .RemoveProject { .. } => "RemoveProject"
+        .RefreshProject { .. } => "RefreshProject"
+        .RenameProject { .. } => "RenameProject"
+        .SetProjectIcon { .. } => "SetProjectIcon"
+        .SetProjectIconImage { .. } => "SetProjectIconImage"
+        .ListWorkspaces { .. } => "ListWorkspaces"
+        .CreateWorktree { .. } => "CreateWorktree"
+        .RemoveWorktree { .. } => "RemoveWorktree"
+        .RenameWorkspace { .. } => "RenameWorkspace"
+        .RefreshWorkspaceStatus { .. } => "RefreshWorkspaceStatus"
+        .ListBranches { .. } => "ListBranches"
+        .FetchRemote { .. } => "FetchRemote"
+        .GetChangeContext { .. } => "GetChangeContext"
+        .GetWorkspaceDiff { .. } => "GetWorkspaceDiff"
+        .GetSessionChanges { .. } => "GetSessionChanges"
+        .GetBranchCompare { .. } => "GetBranchCompare"
+        .GetSessionTranscript { .. } => "GetSessionTranscript"
+        .GetSessionConversation { .. } => "GetSessionConversation"
+        .GetExternalTranscript { .. } => "GetExternalTranscript"
+        .ListExternalSessions { .. } => "ListExternalSessions"
+        .AdoptExternalSession { .. } => "AdoptExternalSession"
+        .DeleteExternalSession { .. } => "DeleteExternalSession"
+        .WatchFiles { .. } => "WatchFiles"
+        .ListFiles { .. } => "ListFiles"
+        .ListDirectory { .. } => "ListDirectory"
+        .ReadFile { .. } => "ReadFile"
+        .ReadImage { .. } => "ReadImage"
+        .WriteFile { .. } => "WriteFile"
+        .CreatePath { .. } => "CreatePath"
+        .RenamePath { .. } => "RenamePath"
+        .DeletePath { .. } => "DeletePath"
+        .CopyPath { .. } => "CopyPath"
+        .SearchFiles { .. } => "SearchFiles"
+        .DraftCommitMessage { .. } => "DraftCommitMessage"
+        .GetRebaseState { .. } => "GetRebaseState"
+        .ContinueRebase { .. } => "ContinueRebase"
+        .AbortRebase { .. } => "AbortRebase"
+        .MarkConflictResolved { .. } => "MarkConflictResolved"
+        .CreateCommit { .. } => "CreateCommit"
+        .CreatePullRequest { .. } => "CreatePullRequest"
+        .CommitAndOpenPullRequest { .. } => "CommitAndOpenPullRequest"
+        .SubmitPullRequestDraft { .. } => "SubmitPullRequestDraft"
+        .OpenPullRequestWithAgent { .. } => "OpenPullRequestWithAgent"
+        .StartReview { .. } => "StartReview"
+        .StartSpecRun { .. } => "StartSpecRun"
+        .SaveSpecArtifact { .. } => "SaveSpecArtifact"
+        .SubmitSpecReport { .. } => "SubmitSpecReport"
+        .SpecRound { .. } => "SpecRound"
+        .SpecGate { .. } => "SpecGate"
+        .GetSpecRun { .. } => "GetSpecRun"
+        .GetReviewConfig { .. } => "GetReviewConfig"
+        .CancelReview { .. } => "CancelReview"
+        .GetReview { .. } => "GetReview"
+        .ListReviews { .. } => "ListReviews"
+        .GetReviewDiff { .. } => "GetReviewDiff"
+        .SetFindingDecision { .. } => "SetFindingDecision"
+        .SetFindingFeedback { .. } => "SetFindingFeedback"
+        .ClearReviewSuppression { .. } => "ClearReviewSuppression"
+        .GetReviewDiagram { .. } => "GetReviewDiagram"
+        .GetKb { .. } => "GetKb"
+        .UpdateKbEntry { .. } => "UpdateKbEntry"
+        .ClearKbEntry { .. } => "ClearKbEntry"
+        .ExportKb { .. } => "ExportKb"
+        .GetReviewStats { .. } => "GetReviewStats"
+        .StartFixLoop { .. } => "StartFixLoop"
+        .CancelFixLoop { .. } => "CancelFixLoop"
+        .RunSandboxChecks { .. } => "RunSandboxChecks"
+        .GetSandboxChecks { .. } => "GetSandboxChecks"
+        .ApproveSandboxChecks { .. } => "ApproveSandboxChecks"
+        .RebuildGraph { .. } => "RebuildGraph"
+        .QueryGraph { .. } => "QueryGraph"
+        .ExportGraph { .. } => "ExportGraph"
+        .CreateShellSession { .. } => "CreateShellSession"
+        .TrustReviewPacks { .. } => "TrustReviewPacks"
+        .CreateAgentSession { .. } => "CreateAgentSession"
+        .SendSessionPrompt { .. } => "SendSessionPrompt"
+        .SendShellCommand { .. } => "SendShellCommand"
+        .CreateEditorSession { .. } => "CreateEditorSession"
+        .SetEditorAutosave { .. } => "SetEditorAutosave"
+        .RevealInEditorSession { .. } => "RevealInEditorSession"
+        .SendEditorInput { .. } => "SendEditorInput"
+        .SetEditorView { .. } => "SetEditorView"
+        .EditorFind { .. } => "EditorFind"
+        .GetEditorConflict { .. } => "GetEditorConflict"
+        .ReloadEditorBuffer { .. } => "ReloadEditorBuffer"
+        .OverwriteEditorBuffer { .. } => "OverwriteEditorBuffer"
+        .CreateChildSession { .. } => "CreateChildSession"
+        .KillSession { .. } => "KillSession"
+        .CloseSession { .. } => "CloseSession"
+        .RestartSession { .. } => "RestartSession"
+        .RenameSession { .. } => "RenameSession"
+        .SetSessionRole { .. } => "SetSessionRole"
+        .CreateContextEnvelope { .. } => "CreateContextEnvelope"
+        .SendContext { .. } => "SendContext"
+        .ListContextEnvelopes { .. } => "ListContextEnvelopes"
+        .AttachTerminal { .. } => "AttachTerminal"
+        .DetachTerminal { .. } => "DetachTerminal"
+        .WriteTerminalInput { .. } => "WriteTerminalInput"
+        .ResizeTerminal { .. } => "ResizeTerminal"
+        .FetchScrollback { .. } => "FetchScrollback"
+        .SendSignal { .. } => "SendSignal"
+        .ListAgentProviders => "ListAgentProviders"
+        .ListProviderUsage => "ListProviderUsage"
+        .GetUsageAnalytics { .. } => "GetUsageAnalytics"
+        .RefreshAgentDetection { .. } => "RefreshAgentDetection"
+        .SetProviderExecutable { .. } => "SetProviderExecutable"
+        .SaveAgentProfile { .. } => "SaveAgentProfile"
+        .RemoveAgentProfile { .. } => "RemoveAgentProfile"
+        .SuggestActions { .. } => "SuggestActions"
+        .SetProjectActions { .. } => "SetProjectActions"
+        .RunAction { .. } => "RunAction"
+        .DetectShareCandidates { .. } => "DetectShareCandidates"
+        .SetProjectShares { .. } => "SetProjectShares"
+        .RemoveShareRule { .. } => "RemoveShareRule"
+        .PreviewShares { .. } => "PreviewShares"
+        .GetShareStatus { .. } => "GetShareStatus"
+        .ApplyShares { .. } => "ApplyShares"
+        .AdoptIntoShareStore { .. } => "AdoptIntoShareStore"
+        .MaterializeFromShareStore { .. } => "MaterializeFromShareStore"
+        .ListWorktreeIgnores { .. } => "ListWorktreeIgnores"
+        .SetWorktreeIgnores { .. } => "SetWorktreeIgnores"
+        .OrchestrationStatus => "OrchestrationStatus"
+        .CreateRun { .. } => "CreateRun"
+        .ListRuns { .. } => "ListRuns"
+        .GetRun { .. } => "GetRun"
+        .UpdateRunBrief { .. } => "UpdateRunBrief"
+        .CloseRun { .. } => "CloseRun"
+        .ResumeRun { .. } => "ResumeRun"
+        .CreateTask { .. } => "CreateTask"
+        .StartAttempt { .. } => "StartAttempt"
+        .RunTask { .. } => "RunTask"
+        .ReportAttempt { .. } => "ReportAttempt"
+        .DecideTask { .. } => "DecideTask"
+        .IntegrateTask { .. } => "IntegrateTask"
+        .CleanupTask { .. } => "CleanupTask"
+        .ReviewTask { .. } => "ReviewTask"
+        .PostMessage { .. } => "PostMessage"
+        .ReadInbox { .. } => "ReadInbox"
+        .WatchInbox { .. } => "WatchInbox"
+        .SubscribeSession { .. } => "SubscribeSession"
+        .UnsubscribeSession { .. } => "UnsubscribeSession"
+        .ListSessionSubscriptions { .. } => "ListSessionSubscriptions"
+        .ListRunState { .. } => "ListRunState"
+        .GetRunState { .. } => "GetRunState"
+        .SetRunState { .. } => "SetRunState"
+        .DeleteRunState { .. } => "DeleteRunState"
+        .ReportAgentActivity { .. } => "ReportAgentActivity"
+    }
+}

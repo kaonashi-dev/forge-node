@@ -1,0 +1,370 @@
+namespace proto
+
+// The daemon's wire is `rmp_serde::to_vec_named`: a struct is a map keyed by field name in
+// declaration order, an enum is externally tagged (a unit variant is its bare name, any other a
+// one-entry map from the name to the payload), `None` is nil, an id is 16 raw bytes. Decoding is
+// as tolerant as serde: a struct may also arrive as an array in declaration order or with a map
+// keyed by field index, unknown fields are skipped, text may arrive as UTF-8 binary.
+// Variants named by index are refused; serde would take them, and no peer writes them.
+
+/// Why a value could not be read off the wire.
+@derive(Eq, Show)
+pub struct WireError {
+    pub reason: str
+}
+
+/// A value with the daemon's MessagePack shape in both directions.
+pub trait Wire {
+    fn write(x: Self, mut w: msgpack.Writer) fails { msgpack.Error }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Self from {} fails { WireError }
+}
+
+pub fn wire_refuse(move reason: str) -> WireError { WireError { reason } }
+
+pub fn emit<T: Wire>(x: T, mut w: msgpack.Writer) fails { msgpack.Error } { T.write(x, mut w)? }
+
+pub fn take<T: Wire>(d: msgpack.Doc, n: msgpack.Node) -> T fails { WireError } { T.read(d, n)? }
+
+/// The bytes of one value, as the daemon writes it.
+pub fn to_msgpack<T: Wire>(x: T) -> Vec<u8> fails { msgpack.Error } {
+    let w = msgpack.Writer.new()
+    T.write(x, mut w)?
+    w.finish()
+}
+
+/// The first value in `bytes`; anything after it is ignored, as `rmp_serde::from_slice` does.
+pub fn from_msgpack<T: Wire>(bytes: [u8]) -> T fails { WireError } {
+    let parsed: Result<msgpack.Doc, msgpack.Error> = try {
+        let r = msgpack.Reader.new(bytes)?
+        let first = r.read_raw_value()?
+        msgpack.Doc.decode(first)?
+    }
+    let doc = match move parsed {
+        .Ok(d) => move d
+        .Err(e) => fail wire_refuse("malformed MessagePack at byte ${e.at}: ${e.fault}")
+    }
+    T.read(doc, doc.root())?
+}
+
+// ---- Scalars
+
+impl Wire for bool {
+    fn write(x: bool, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_bool(x) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> bool fails { WireError } {
+        match d.as_bool(n) {
+            .Some(v) => v
+            .None => fail wire_refuse("expected a boolean")
+        }
+    }
+}
+
+pub fn read_unsigned(d: msgpack.Doc, n: msgpack.Node, max: u64) -> u64 fails { WireError } {
+    let kind = d.kind(n)
+    if kind != .Uint && kind != .Int { fail wire_refuse("expected an unsigned integer") }
+    let .Some(v) = d.as_uint64(n) else { fail wire_refuse("expected an unsigned integer") }
+    if v > max { fail wire_refuse("integer $v out of range") }
+    v
+}
+
+pub fn read_signed(d: msgpack.Doc, n: msgpack.Node, min: i64, max: i64) -> i64 fails { WireError } {
+    let kind = d.kind(n)
+    if kind != .Uint && kind != .Int { fail wire_refuse("expected an integer") }
+    let .Some(v) = d.as_int64(n) else { fail wire_refuse("integer out of range") }
+    if v < min || v > max { fail wire_refuse("integer $v out of range") }
+    v
+}
+
+impl Wire for u8 {
+    fn write(x: u8, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_uint64(x.to_u64()) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> u8 fails { WireError } {
+        read_unsigned(d, n, std.u8.MAX.to_u64())?.to_u8()
+    }
+}
+
+impl Wire for u16 {
+    fn write(x: u16, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_uint64(x.to_u64()) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> u16 fails { WireError } {
+        read_unsigned(d, n, std.u16.MAX.to_u64())?.to_u16()
+    }
+}
+
+impl Wire for u32 {
+    fn write(x: u32, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_uint64(x.to_u64()) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> u32 fails { WireError } {
+        read_unsigned(d, n, std.u32.MAX.to_u64())?.to_u32()
+    }
+}
+
+impl Wire for u64 {
+    fn write(x: u64, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_uint64(x) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> u64 fails { WireError } { read_unsigned(d, n, std.u64.MAX)? }
+}
+
+impl Wire for i32 {
+    fn write(x: i32, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_int64(x.to_i64()) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> i32 fails { WireError } {
+        read_signed(d, n, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+    }
+}
+
+impl Wire for i64 {
+    fn write(x: i64, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_int64(x) }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> i64 fails { WireError } {
+        read_signed(d, n, std.i64.MIN, std.i64.MAX)?
+    }
+}
+
+/// Text, which serde also takes from a binary that is valid UTF-8.
+pub fn read_text(d: msgpack.Doc, n: msgpack.Node) -> str fails { WireError } {
+    match d.kind(n) {
+        .Str => if d.as_str(n) is .Some(text) { return text }
+        .Bin => if d.as_bin(n) is .Some(raw) {
+            let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+            if text is .Ok(t) { return t }
+        }
+        _ => {}
+    }
+    fail wire_refuse("expected text")
+}
+
+impl Wire for str {
+    fn write(x: str, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(x)? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> str fails { WireError } { read_text(d, n)? }
+}
+
+/// 16 raw bytes, or an array of 16 bytes as `uuid` also accepts; the text form is refused on this
+/// wire, as the daemon refuses it.
+impl Wire for Id {
+    fn write(x: Id, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_bin(x.bytes())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Id fails { WireError } {
+        match d.kind(n) {
+            .Bin => if d.as_bin(n) is .Some(raw) && raw.len() == 16 { return Id.from_bytes(raw) }
+            .Array => if d.len(n) == 16 {
+                let raw: [u8; 16] = [0u8; 16]
+                for i in 0..16u64 {
+                    let .Some(b) = d.at(n, i) else { fail wire_refuse("expected an id") }
+                    raw[i] = read_unsigned(d, b, 255)?.to_u8()
+                }
+                return Id.from_bytes(raw)
+            }
+            _ => {}
+        }
+        fail wire_refuse("expected an id")
+    }
+}
+
+/// RFC 3339 text, kept as it arrived once it parses.
+impl Wire for Timestamp {
+    fn write(x: Timestamp, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(x.text)? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Timestamp fails { WireError } {
+        let text = read_text(d, n) catch { WireError { .. } => fail wire_refuse("expected an RFC 3339 timestamp") }
+        if !Timestamp.is_rfc3339(text) { fail wire_refuse("`$text` is not an RFC 3339 timestamp") }
+        Timestamp { text }
+    }
+}
+
+// ---- Containers
+
+impl<T: Wire> Wire for Option<T> {
+    fn write(x: Option<T>, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Some(v) => T.write(v, mut w)?
+            .None => w.write_nil()
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Option<T> fails { WireError } {
+        if d.is_nil(n) { .None } else { .Some(T.read(d, n)?) }
+    }
+}
+
+impl<T: Wire> Wire for Vec<T> {
+    fn write(x: Vec<T>, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_array_len(x.len().to_u32())
+        for v in x { T.write(v, mut w)? }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Vec<T> fails { WireError } {
+        if d.kind(n) != .Array { fail wire_refuse("expected a list") }
+        let out: Vec<T> = Vec.with_capacity(d.len(n))
+        let it = d.array_iter(n)
+        while it.next() is .Some(c) { out.push(T.read(d, c)?) }
+        out
+    }
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn write(x: (A, B), mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_array_len(2)
+        A.write(x.0, mut w)?
+        B.write(x.1, mut w)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> (A, B) fails { WireError } {
+        if d.kind(n) != .Array || d.len(n) != 2 { fail wire_refuse("expected a pair") }
+        let .Some(a) = d.at(n, 0) else { fail wire_refuse("expected a pair") }
+        let .Some(b) = d.at(n, 1) else { fail wire_refuse("expected a pair") }
+        (A.read(d, a)?, B.read(d, b)?)
+    }
+}
+
+// ---- Structs
+
+/// Opens a struct of `fields` entries.
+pub fn put_struct(mut w: msgpack.Writer, fields: u32) { w.write_map_len(fields) }
+
+pub fn put<T: Wire>(mut w: msgpack.Writer, key: view str, v: T) fails { msgpack.Error } {
+    w.write_str(key)?
+    T.write(v, mut w)?
+}
+
+/// Checks that `n` can hold a struct of `fields` declared fields: a map, or an array no longer.
+pub fn expect_struct(d: msgpack.Doc, n: msgpack.Node, what: view str, fields: u64) fails { WireError } {
+    match d.kind(n) {
+        .Map => {}
+        .Array => if d.len(n) > fields { fail wire_refuse("`$what` has ${d.len(n)} fields, at most $fields") }
+        _ => fail wire_refuse("expected the fields of `$what`")
+    }
+}
+
+/// A field by name (or by its index as a map key), or by position when the struct is an array.
+pub fn field(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<msgpack.Node> fails { WireError } {
+    match d.kind(n) {
+        .Map => {
+            let found: Option<msgpack.Node> = .None
+            let it = d.map_iter(n)
+            while it.next() is .Some(pair) {
+                let hit = match d.kind(pair.0) {
+                    .Str => match d.as_str_bytes(pair.0) {
+                        .Some(raw) => std.bytes.eq(raw, name)
+                        .None => false
+                    }
+                    .Bin => match d.as_bin(pair.0) {
+                        .Some(raw) => std.bytes.eq(raw, name)
+                        .None => false
+                    }
+                    .Uint => d.as_uint64(pair.0) == .Some(index)
+                    _ => false
+                }
+                if hit {
+                    if found.is_some() { fail wire_refuse("duplicate field `$name`") }
+                    found = .Some(pair.1)
+                }
+            }
+            found
+        }
+        .Array => d.at(n, index)
+        _ => fail wire_refuse("expected the fields of a struct for `$name`")
+    }
+}
+
+/// A field with no default.
+pub fn req<T: Wire>(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> T fails { WireError } {
+    let .Some(v) = field(d, n, name, index)? else { fail wire_refuse("missing field `$name`") }
+    T.read(d, v) catch { WireError { reason } => fail wire_refuse("`$name`: $reason") }
+}
+
+/// An `Option` field with no default: a map may leave it out, an array may not.
+pub fn opt<T: Wire>(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Option<T> fails { WireError } {
+    match field(d, n, name, index)? {
+        .Some(v) => if d.is_nil(v) { .None } else { .Some(T.read(d, v) catch { WireError { reason } => fail wire_refuse("`$name`: $reason") }) }
+        .None => {
+            if d.kind(n) == .Array { fail wire_refuse("missing field `$name`") }
+            .None
+        }
+    }
+}
+
+/// A `#[serde(default)]` field: `fallback` when it is absent.
+pub fn def<T: Wire>(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64, move fallback: T) -> T fails { WireError } {
+    match field(d, n, name, index)? {
+        .Some(v) => T.read(d, v) catch { WireError { reason } => fail wire_refuse("`$name`: $reason") }
+        .None => fallback
+    }
+}
+
+// ---- Enums
+
+/// Writes a variant with no payload: its bare name.
+pub fn put_unit(mut w: msgpack.Writer, name: view str) fails { msgpack.Error } { w.write_str(name)? }
+
+/// Opens a variant with a payload; the payload is written next.
+pub fn put_variant(mut w: msgpack.Writer, name: view str) fails { msgpack.Error } {
+    w.write_map_len(1)
+    w.write_str(name)?
+}
+
+/// An externally tagged variant as it arrived: its name, and the payload a one-entry map carried.
+pub struct Variant {
+    pub name: str
+    pub payload: Option<msgpack.Node> = .None
+}
+
+pub fn variant(d: msgpack.Doc, n: msgpack.Node, what: view str) -> Variant fails { WireError } {
+    match d.kind(n) {
+        .Str | .Bin => {
+            let name = read_text(d, n) catch { WireError { .. } => fail wire_refuse("expected a `$what` variant") }
+            Variant { name }
+        }
+        .Map => {
+            if d.len(n) != 1 { fail wire_refuse("a `$what` variant is a map of one entry, not ${d.len(n)}") }
+            let it = d.map_iter(n)
+            let .Some(pair) = it.next() else { fail wire_refuse("expected a `$what` variant") }
+            let name = read_text(d, pair.0) catch { WireError { .. } => fail wire_refuse("expected a `$what` variant name") }
+            Variant { name, payload: .Some(pair.1) }
+        }
+        _ => fail wire_refuse("expected a `$what` variant")
+    }
+}
+
+/// Checks that a unit variant carried no payload, or nil, which is all serde accepts.
+pub fn unit_payload(d: msgpack.Doc, v: Variant, name: view str) fails { WireError } {
+    if v.payload is .Some(p) && !d.is_nil(p) { fail wire_refuse("`$name` carries no fields") }
+}
+
+/// The payload a newtype or struct variant needs.
+pub fn payload(v: Variant, name: view str) -> msgpack.Node fails { WireError } {
+    match v.payload {
+        .Some(p) => p
+        .None => fail wire_refuse("`$name` needs its fields")
+    }
+}
+
+pub fn unknown_variant(what: view str, name: view str) -> WireError {
+    wire_refuse("unknown `$what` variant `$name`")
+}
+
+/// The tag of an internally tagged enum (`#[serde(tag = ..)]`): its variant's fields sit beside it.
+pub fn tag(d: msgpack.Doc, n: msgpack.Node, key: view str, what: view str) -> str fails { WireError } {
+    if d.kind(n) != .Map { fail wire_refuse("expected a `$what` map") }
+    let .Some(t) = field(d, n, key, std.u64.MAX)? else { fail wire_refuse("`$what` has no `$key`") }
+    read_text(d, t) catch { WireError { .. } => fail wire_refuse("`$what` `$key` is not text") }
+}
+
+// ---- Hex, for fixtures and logs
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+pub fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(HEX_DIGITS[hi..hi + 1])
+        out.push(HEX_DIGITS[lo..lo + 1])
+    }
+    out
+}
+
+/// Hex text back to bytes; whitespace is skipped, anything else that is not a digit is refused.
+pub fn unhex(text: view str) -> Vec<u8> fails { WireError } {
+    let out: Vec<u8> = []
+    let high: u8 = 0
+    let half = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' { continue }
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail wire_refuse("not hex") }
+        if half { out.push((high << 4) | v) } else { high = v }
+        half = !half
+    }
+    if half { fail wire_refuse("odd number of hex digits") }
+    out
+}

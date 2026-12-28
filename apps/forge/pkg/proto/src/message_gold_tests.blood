@@ -1,0 +1,742 @@
+namespace proto
+
+// Generated from crates/protocol with bytes from `crates/wire-gold`: the envelopes, every value
+// of the protocol's small enums, and decode tolerance checked against what the daemon accepts.
+
+test "Hello has the daemon's bytes" {
+    check_gold<Hello>(Hello { protocol_version: 53, client_version: "0.3.0", client_kind: .Gui, caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }, """
+        84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea5302e332e30ab636c69656e745f
+        6b696e64a3477569b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b
+        """)?
+}
+
+test "HelloAck has the daemon's bytes" {
+    check_gold<HelloAck>(HelloAck { protocol_version: 53, daemon_version: "0.3.0", instance_id: "inst", started_at: Timestamp { text: "2026-12-28T10:00:00Z" }, editor_surface: .Dom }, """
+        85b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e332e30ab696e7374616e63
+        655f6964a4696e7374aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aae656469746f72
+        5f73757266616365a3646f6d
+        """)?
+}
+
+test "HelloReject has the daemon's bytes" {
+    check_gold<HelloReject>(HelloReject { daemon_protocol_version: 53, reason: "protocol version mismatch" }, """
+        82b76461656d6f6e5f70726f746f636f6c5f76657273696f6e35a6726561736f6eb970726f746f636f6c207665727369
+        6f6e206d69736d61746368
+        """)?
+}
+
+test "ProtocolError has the daemon's bytes" {
+    check_gold<ProtocolError>(ProtocolError { code: .PreconditionFailed, message: "session is Running", details: .Some("pid 7") }, """
+        83a4636f6465b2507265636f6e646974696f6e4661696c6564a76d657373616765b273657373696f6e2069732052756e
+        6e696e67a764657461696c73a57069642037
+        """)?
+}
+
+test "ClientMessage.Hello has the daemon's bytes" {
+    check_gold<ClientMessage>(ClientMessage.Hello(Hello { protocol_version: 53, client_version: "0.3.0", client_kind: .Gui, caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }), """
+        81a548656c6c6f84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea5302e332e30ab
+        636c69656e745f6b696e64a3477569b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5b
+        """)?
+}
+
+test "ClientMessage.Request has the daemon's bytes" {
+    check_gold<ClientMessage>(ClientMessage.Request { request_id: 42, body: Request.CreateShellSession { workspace_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), parent: .None, role: .Generic } }, """
+        81a75265717565737482aa726571756573745f69642aa4626f647981b24372656174655368656c6c53657373696f6e84
+        ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba6706172656e74c0a4726f6c65a747656e
+        65726963a57469746c65c0
+        """)?
+}
+
+test "DaemonMessage.HelloAck has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.HelloAck(HelloAck { protocol_version: 53, daemon_version: "0.3.0", instance_id: "inst", started_at: Timestamp { text: "2026-12-28T10:00:00Z" }, editor_surface: .Dom }), """
+        81a848656c6c6f41636b85b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e33
+        2e30ab696e7374616e63655f6964a4696e7374aa737461727465645f6174b4323032362d31322d32385431303a30303a
+        30305aae656469746f725f73757266616365a3646f6d
+        """)?
+}
+
+test "DaemonMessage.HelloReject has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.HelloReject(HelloReject { daemon_protocol_version: 53, reason: "protocol version mismatch" }), """
+        81ab48656c6c6f52656a65637482b76461656d6f6e5f70726f746f636f6c5f76657273696f6e35a6726561736f6eb970
+        726f746f636f6c2076657273696f6e206d69736d61746368
+        """)?
+}
+
+test "DaemonMessage.Response carries an Ok body" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 7, body: .Ok(Response.Ack) }, "81a8526573706f6e736582aa726571756573745f696407a4626f647981a24f6ba341636b")?
+}
+
+test "DaemonMessage.Response carries an Err body" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 8, body: .Err(ProtocolError { code: .PreconditionFailed, message: "session is Running", details: .Some("pid 7") }) }, """
+        81a8526573706f6e736582aa726571756573745f696408a4626f647981a345727283a4636f6465b2507265636f6e6469
+        74696f6e4661696c6564a76d657373616765b273657373696f6e2069732052756e6e696e67a764657461696c73a57069
+        642037
+        """)?
+}
+
+test "DaemonMessage.Event has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Event(DaemonEvent.TerminalActivity { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }), """
+        81a54576656e7481b05465726d696e616c416374697669747981ab7465726d696e616c5f6964c4100190a1b2c3d47e5f
+        8a9b0c1d2e3f4a5c
+        """)?
+}
+
+test "a request id above u32 survives the envelope" {
+    check_gold<ClientMessage>(ClientMessage.Request { request_id: 1099511627776, body: .GetSnapshot }, "81a75265717565737482aa726571756573745f6964cf0000010000000000a4626f6479ab476574536e617073686f74")?
+}
+
+test "ErrorCode.InvalidRequest has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.InvalidRequest, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465ae496e76616c696452
+        657175657374a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.NotFound has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.NotFound, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465a84e6f74466f756e64
+        a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.Conflict has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.Conflict, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465a8436f6e666c696374
+        a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.PreconditionFailed has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.PreconditionFailed, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465b2507265636f6e6469
+        74696f6e4661696c6564a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.GitError has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.GitError, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465a84769744572726f72
+        a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.SpawnError has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.SpawnError, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465aa537061776e457272
+        6f72a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.IoError has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.IoError, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465a7496f4572726f72a7
+        6d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.ProviderNotInstalled has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.ProviderNotInstalled, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465b450726f7669646572
+        4e6f74496e7374616c6c6564a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.ProtocolViolation has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.ProtocolViolation, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465b150726f746f636f6c
+        56696f6c6174696f6ea76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "ErrorCode.Internal has the daemon's bytes" {
+    check_gold<DaemonMessage>(DaemonMessage.Response { request_id: 1, body: .Err(ProtocolError { code: ErrorCode.Internal, message: "m", details: .None }) }, """
+        81a8526573706f6e736582aa726571756573745f696401a4626f647981a345727283a4636f6465a8496e7465726e616c
+        a76d657373616765a16da764657461696c73c0
+        """)?
+}
+
+test "Signal.SigInt has the daemon's bytes" {
+    check_gold<Request>(Request.SendSignal { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), signal: Signal.SigInt }, """
+        81aa53656e645369676e616c83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca6536967496e74aa666f726567726f756e64c2
+        """)?
+}
+
+test "Signal.SigTerm has the daemon's bytes" {
+    check_gold<Request>(Request.SendSignal { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), signal: Signal.SigTerm }, """
+        81aa53656e645369676e616c83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca75369675465726daa666f726567726f756e64c2
+        """)?
+}
+
+test "Signal.SigHup has the daemon's bytes" {
+    check_gold<Request>(Request.SendSignal { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), signal: Signal.SigHup }, """
+        81aa53656e645369676e616c83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca6536967487570aa666f726567726f756e64c2
+        """)?
+}
+
+test "Signal.SigKill has the daemon's bytes" {
+    check_gold<Request>(Request.SendSignal { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), signal: Signal.SigKill }, """
+        81aa53656e645369676e616c83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca75369674b696c6caa666f726567726f756e64c2
+        """)?
+}
+
+test "PromptDelivery.Now has the daemon's bytes" {
+    check_gold<Request>(Request.SendSessionPrompt { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), text: "go", submit: false, when: PromptDelivery.Now }, """
+        81b153656e6453657373696f6e50726f6d707485b163616c6c65725f73657373696f6e5f6964c0aa73657373696f6e5f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba474657874a2676fa67375626d6974c2a47768656ea34e6f77
+        """)?
+}
+
+test "PromptDelivery.IfIdle has the daemon's bytes" {
+    check_gold<Request>(Request.SendSessionPrompt { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), text: "go", submit: false, when: PromptDelivery.IfIdle }, """
+        81b153656e6453657373696f6e50726f6d707485b163616c6c65725f73657373696f6e5f6964c0aa73657373696f6e5f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba474657874a2676fa67375626d6974c2a47768656ea6496649646c65
+        """)?
+}
+
+test "PromptDelivery.Queue has the daemon's bytes" {
+    check_gold<Request>(Request.SendSessionPrompt { session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), text: "go", submit: false, when: PromptDelivery.Queue }, """
+        81b153656e6453657373696f6e50726f6d707485b163616c6c65725f73657373696f6e5f6964c0aa73657373696f6e5f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba474657874a2676fa67375626d6974c2a47768656ea55175657565
+        """)?
+}
+
+test "IntegrateHow.Merge has the daemon's bytes" {
+    check_gold<Request>(Request.IntegrateTask { request_id: .None, caller_session_id: .None, task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), how: IntegrateHow.Merge { squash: true } }, """
+        81ad496e746567726174655461736b84aa726571756573745f6964c0b163616c6c65725f73657373696f6e5f6964c0a7
+        7461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba3686f7781a56d6572676581a6737175617368c3
+        """)?
+}
+
+test "IntegrateHow.Continue has the daemon's bytes" {
+    check_gold<Request>(Request.IntegrateTask { request_id: .None, caller_session_id: .None, task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), how: IntegrateHow.Continue }, """
+        81ad496e746567726174655461736b84aa726571756573745f6964c0b163616c6c65725f73657373696f6e5f6964c0a7
+        7461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba3686f77a8636f6e74696e7565
+        """)?
+}
+
+test "IntegrateHow.Abort has the daemon's bytes" {
+    check_gold<Request>(Request.IntegrateTask { request_id: .None, caller_session_id: .None, task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), how: IntegrateHow.Abort }, """
+        81ad496e746567726174655461736b84aa726571756573745f6964c0b163616c6c65725f73657373696f6e5f6964c0a7
+        7461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba3686f77a561626f7274
+        """)?
+}
+
+test "SessionEvent.Idle has the daemon's bytes" {
+    check_gold<Request>(Request.SubscribeSession { caller_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), events: [SessionEvent.Idle] }, """
+        81b053756273637269626553657373696f6e83b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5baa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca66576656e747391a469646c
+        65
+        """)?
+}
+
+test "SessionEvent.Waiting has the daemon's bytes" {
+    check_gold<Request>(Request.SubscribeSession { caller_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), events: [SessionEvent.Waiting] }, """
+        81b053756273637269626553657373696f6e83b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5baa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca66576656e747391a7776169
+        74696e67
+        """)?
+}
+
+test "SessionEvent.Exit has the daemon's bytes" {
+    check_gold<Request>(Request.SubscribeSession { caller_session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), session_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), events: [SessionEvent.Exit] }, """
+        81b053756273637269626553657373696f6e83b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5baa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca66576656e747391a4657869
+        74
+        """)?
+}
+
+test "RemoveProjectPolicy.KeepEverything has the daemon's bytes" {
+    check_gold<Request>(Request.RemoveProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), policy: RemoveProjectPolicy.KeepEverything }, """
+        81ad52656d6f766550726f6a65637482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba6706f
+        6c696379ae4b65657045766572797468696e67
+        """)?
+}
+
+test "RemoveProjectPolicy.KillSessionsKeepWorktrees has the daemon's bytes" {
+    check_gold<Request>(Request.RemoveProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), policy: RemoveProjectPolicy.KillSessionsKeepWorktrees }, """
+        81ad52656d6f766550726f6a65637482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba6706f
+        6c696379b94b696c6c53657373696f6e734b656570576f726b7472656573
+        """)?
+}
+
+test "RemoveProjectPolicy.KillSessionsRemoveManagedWorktrees has the daemon's bytes" {
+    check_gold<Request>(Request.RemoveProject { project_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), policy: RemoveProjectPolicy.KillSessionsRemoveManagedWorktrees }, """
+        81ad52656d6f766550726f6a65637482aa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba6706f
+        6c696379d9224b696c6c53657373696f6e7352656d6f76654d616e61676564576f726b7472656573
+        """)?
+}
+
+test "NoticeLevel.Warning has the daemon's bytes" {
+    check_gold<DaemonEvent>(DaemonEvent.DaemonNotice { level: NoticeLevel.Warning, message: "m" }, "81ac4461656d6f6e4e6f7469636582a56c6576656ca75761726e696e67a76d657373616765a16d")?
+}
+
+test "NoticeLevel.Error has the daemon's bytes" {
+    check_gold<DaemonEvent>(DaemonEvent.DaemonNotice { level: NoticeLevel.Error, message: "m" }, "81ac4461656d6f6e4e6f7469636582a56c6576656ca54572726f72a76d657373616765a16d")?
+}
+
+test "NoticeLevel.Info has the daemon's bytes" {
+    check_gold<DaemonEvent>(DaemonEvent.DaemonNotice { level: NoticeLevel.Info, message: "m" }, "81ac4461656d6f6e4e6f7469636582a56c6576656ca4496e666fa76d657373616765a16d")?
+}
+
+test "ClientKind.Gui has the daemon's bytes" {
+    check_gold<Hello>(Hello { protocol_version: 53, client_version: "0.3.0", client_kind: ClientKind.Gui, caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }, """
+        84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea5302e332e30ab636c69656e745f
+        6b696e64a3477569b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b
+        """)?
+}
+
+test "ClientKind.Cli has the daemon's bytes" {
+    check_gold<Hello>(Hello { protocol_version: 53, client_version: "0.3.0", client_kind: ClientKind.Cli, caller_session_id: .Some(Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) }, """
+        84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea5302e332e30ab636c69656e745f
+        6b696e64a3436c69b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b
+        """)?
+}
+
+test "EditorSurface.Cells has the daemon's bytes" {
+    check_gold<HelloAck>(HelloAck { protocol_version: 53, daemon_version: "0.3.0", instance_id: "inst", started_at: Timestamp { text: "2026-12-28T10:00:00Z" }, editor_surface: EditorSurface.Cells }, """
+        85b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e332e30ab696e7374616e63
+        655f6964a4696e7374aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aae656469746f72
+        5f73757266616365a563656c6c73
+        """)?
+}
+
+test "EditorSurface.Dom has the daemon's bytes" {
+    check_gold<HelloAck>(HelloAck { protocol_version: 53, daemon_version: "0.3.0", instance_id: "inst", started_at: Timestamp { text: "2026-12-28T10:00:00Z" }, editor_surface: EditorSurface.Dom }, """
+        85b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e332e30ab696e7374616e63
+        655f6964a4696e7374aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aae656469746f72
+        5f73757266616365a3646f6d
+        """)?
+}
+
+test "Layout.Home has the daemon's bytes" {
+    check_gold<Response>(Response.Paths { paths: ForgePaths { layout: Layout.Home, home: "/h", config_file: "/h/config.toml", db: "/h/app.db", logs: "/h/logs", runs: "/h/runs", agent_plugins: "/h/agent-plugins", default_worktrees_root: "/w", legacy: .None }, worktrees_root: "/w" }, """
+        81a5506174687382a5706174687389a66c61796f7574a4486f6d65a4686f6d65a22f68ab636f6e6669675f66696c65ae
+        2f682f636f6e6669672e746f6d6ca26462a92f682f6170702e6462a46c6f6773a72f682f6c6f6773a472756e73a72f68
+        2f72756e73ad6167656e745f706c7567696e73b02f682f6167656e742d706c7567696e73b664656661756c745f776f72
+        6b74726565735f726f6f74a22f77a66c6567616379c0ae776f726b74726565735f726f6f74a22f77
+        """)?
+}
+
+test "Layout.Legacy has the daemon's bytes" {
+    check_gold<Response>(Response.Paths { paths: ForgePaths { layout: Layout.Legacy, home: "/h", config_file: "/h/config.toml", db: "/h/app.db", logs: "/h/logs", runs: "/h/runs", agent_plugins: "/h/agent-plugins", default_worktrees_root: "/w", legacy: .None }, worktrees_root: "/w" }, """
+        81a5506174687382a5706174687389a66c61796f7574a64c6567616379a4686f6d65a22f68ab636f6e6669675f66696c
+        65ae2f682f636f6e6669672e746f6d6ca26462a92f682f6170702e6462a46c6f6773a72f682f6c6f6773a472756e73a7
+        2f682f72756e73ad6167656e745f706c7567696e73b02f682f6167656e742d706c7567696e73b664656661756c745f77
+        6f726b74726565735f726f6f74a22f77a66c6567616379c0ae776f726b74726565735f726f6f74a22f77
+        """)?
+}
+
+test "TaskReview writes its patches when it has some" {
+    check_gold<Response>(Response.TaskReview { task_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"), session_id: .None, base_commit: .None, head: .None, reported_head: .None, dirty: false, files: [], summary: "s", patches: [DiffFile { path: "path", status: DiffStatus.Added, additions: 1, deletions: 2, patch: "patch", binary: true, truncated: true }] }, """
+        81aa5461736b52657669657789a77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5baa73657373696f6e5f
+        6964c0ab626173655f636f6d6d6974c0a468656164c0ad7265706f727465645f68656164c0a56469727479c2a566696c
+        657390a773756d6d617279a173a7706174636865739187a470617468a470617468a6737461747573a54164646564a961
+        64646974696f6e7301a964656c6574696f6e7302a57061746368a57061746368a662696e617279c3a97472756e636174
+        6564c3
+        """)?
+}
+
+test "a TerminalDelta event carries its cells" {
+    check_gold<DaemonEvent>(DaemonEvent.TerminalDelta { terminal_id: Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"), delta: TerminalDelta { seq: 9, rows: [(3, Row { cells: [Cell { text: "x", fg: .Default, bg: .Indexed(2), flags: CellFlags { bits: 1 } }, Cell { text: "界", fg: .Rgb(1, 2, 3), bg: .Default, flags: CellFlags { bits: 128 } }], wrapped: true })], patches: [CellPatch { line: 4, first: 1, row: Row { cells: [Cell { text: "x", fg: .Default, bg: .Indexed(2), flags: CellFlags { bits: 1 } }, Cell { text: "界", fg: .Rgb(1, 2, 3), bg: .Default, flags: CellFlags { bits: 128 } }], wrapped: false } }], scrollback_len: 0, scrollback_generation: 0, scrolled_lines: 1, cursor: Cursor { line: 1, col: 2, shape: .Beam, visible: true }, modes: TermModes { alt_screen: false, bracketed_paste: true, app_cursor_keys: false, app_keypad: false, mouse_mode: .Off, mouse_sgr: false, focus_events: false } } }, """
+        81ad5465726d696e616c44656c746182ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca564
+        656c746188a373657109a4726f777391920382a563656c6c739294a17800030194a3e7958cce0101020300cc80a77772
+        6170706564c3a7706174636865739183a46c696e6504a5666972737401a3726f7782a563656c6c739294a17800030194
+        a3e7958cce0101020300cc80a777726170706564c2ae7363726f6c6c6261636b5f6c656e00b57363726f6c6c6261636b
+        5f67656e65726174696f6e00ae7363726f6c6c65645f6c696e657301a6637572736f7284a46c696e6501a3636f6c02a5
+        7368617065a44265616da776697369626c65c3a56d6f64657387aa616c745f73637265656ec2af627261636b65746564
+        5f7061737465c3af6170705f637572736f725f6b657973c2aa6170705f6b6579706164c2aa6d6f7573655f6d6f6465a3
+        4f6666a96d6f7573655f736772c2ac666f6375735f6576656e7473c2
+        """)?
+}
+
+test "ScrollbackRows carries its rows and the snapshot it raced" {
+    check_gold<Response>(Response.ScrollbackRows(ScrollbackRows { generation: 3, snapshot: .Some(Box.new(TerminalSnapshot { seq: 2, size: PtySize {}, visible: [Row { cells: [Cell { text: "x", fg: .Default, bg: .Indexed(2), flags: CellFlags { bits: 1 } }, Cell { text: "界", fg: .Rgb(1, 2, 3), bg: .Default, flags: CellFlags { bits: 128 } }], wrapped: true }], scrollback_tail: [], scrollback_len: 1, scrollback_generation: 3, cursor: Cursor { line: 1, col: 2, shape: .Beam, visible: true }, modes: TermModes { alt_screen: false, bracketed_paste: true, app_cursor_keys: false, app_keypad: false, mouse_mode: .Off, mouse_sgr: false, focus_events: false }, title: .None })), from_line: -2, rows: [Row { cells: [Cell { text: "x", fg: .Default, bg: .Indexed(2), flags: CellFlags { bits: 1 } }, Cell { text: "界", fg: .Rgb(1, 2, 3), bg: .Default, flags: CellFlags { bits: 128 } }], wrapped: true }] }), """
+        81ae5363726f6c6c6261636b526f777384aa67656e65726174696f6e03a8736e617073686f7489a373657102a473697a
+        6584a4636f6c7350a4726f777318ab706978656c5f776964746800ac706978656c5f68656967687400a776697369626c
+        659182a563656c6c739294a17800030194a3e7958cce0101020300cc80a777726170706564c3af7363726f6c6c626163
+        6b5f7461696c90ae7363726f6c6c6261636b5f6c656e01b57363726f6c6c6261636b5f67656e65726174696f6e03a663
+        7572736f7284a46c696e6501a3636f6c02a57368617065a44265616da776697369626c65c3a56d6f64657387aa616c74
+        5f73637265656ec2af627261636b657465645f7061737465c3af6170705f637572736f725f6b657973c2aa6170705f6b
+        6579706164c2aa6d6f7573655f6d6f6465a34f6666a96d6f7573655f736772c2ac666f6375735f6576656e7473c2a574
+        69746c65c0a966726f6d5f6c696e65fea4726f77739182a563656c6c739294a17800030194a3e7958cce0101020300cc
+        80a777726170706564c3
+        """)?
+}
+
+test "SendSessionPrompt fills submit, when and the caller in" {
+    check_reencode<Request>("""
+        81b153656e6453657373696f6e50726f6d707482aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5ba474657874a4776f726b
+        """, """
+        81b153656e6453657373696f6e50726f6d707485b163616c6c65725f73657373696f6e5f6964c0aa73657373696f6e5f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba474657874a4776f726ba67375626d6974c3a47768656ea649664964
+        6c65
+        """)?
+}
+
+test "an unknown delivery policy decodes as Unknown" {
+    check_reencode<Request>("""
+        81b153656e6453657373696f6e50726f6d707483aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a
+        5ba474657874a4776f726ba47768656eab4166746572526576696577
+        """, """
+        81b153656e6453657373696f6e50726f6d707485b163616c6c65725f73657373696f6e5f6964c0aa73657373696f6e5f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba474657874a4776f726ba67375626d6974c3a47768656ea7556e6b6e
+        6f776e
+        """)?
+}
+
+test "CreateAgentSession without model, effort and title" {
+    check_reencode<Request>("""
+        81b24372656174654167656e7453657373696f6e87ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5bab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c0a6706172656e74c0a4726f6c65
+        a747656e65726963a6726573756d65c0ae696e697469616c5f70726f6d7074c0
+        """, """
+        81b24372656174654167656e7453657373696f6e8bac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d
+        2e3f4a5bab70726f76696465725f6964a6636c61756465aa70726f66696c655f6964c0a6706172656e74c0a4726f6c65
+        a747656e65726963a6726573756d65c0ae696e697469616c5f70726f6d7074c0a9726561645f6f6e6c79c2a56d6f6465
+        6cc0a66566666f7274c0a57469746c65c0
+        """)?
+}
+
+test "RefreshPullRequests with no fields" {
+    check_reencode<Request>("81b35265667265736850756c6c526571756573747380", "81b35265667265736850756c6c526571756573747382a5666f726365c2aa70726f6a6563745f6964c0")?
+}
+
+test "an unknown signal decodes as Unknown" {
+    check_reencode<Request>("""
+        81aa53656e645369676e616c82aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca853494757494e4348
+        """, """
+        81aa53656e645369676e616c83aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba67369676e61
+        6ca7556e6b6e6f776eaa666f726567726f756e64c2
+        """)?
+}
+
+test "an unknown integration decodes as Unrecognized" {
+    check_reencode<Request>("""
+        81ad496e746567726174655461736b84aa726571756573745f6964c0b163616c6c65725f73657373696f6e5f6964c0a7
+        7461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba3686f77a6726562617365
+        """, """
+        81ad496e746567726174655461736b84aa726571756573745f6964c0b163616c6c65725f73657373696f6e5f6964c0a7
+        7461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba3686f77ac756e7265636f676e697a6564
+        """)?
+}
+
+// The daemon refuses it too: msgpack: invalid type: string "0190a1b2-…", expected a 16 byte array
+test "an id sent as text is refused" {
+    assert refused<Request>("""
+        81ac436c6f736553657373696f6e81aa73657373696f6e5f6964d92430313930613162322d633364342d376535662d38
+        6139622d306331643265336634613563
+        """)
+}
+
+test "an id sent as an array of 16 bytes reads as the id" {
+    check_reencode<Request>("""
+        81ac436c6f736553657373696f6e81aa73657373696f6e5f6964dc001001cc90cca1ccb2ccc3ccd47e5fcc8acc9b0c1d
+        2e3f4a5c
+        """, "81ac436c6f736553657373696f6e81aa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5c")?
+}
+
+// The daemon refuses it too: msgpack: wrong msgpack marker FixMap(1)
+test "an unknown integration with fields is refused" {
+    assert refused<Request>("""
+        81ad496e746567726174655461736b84aa726571756573745f6964c0b163616c6c65725f73657373696f6e5f6964c0a7
+        7461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba3686f7781a672656261736581a46f6e746fa46d61696e
+        """)
+}
+
+// The daemon refuses it too: msgpack: unknown variant 'busy', expected one of 'idle', 'waiting', 'exit'
+test "an unknown session event is refused" {
+    assert refused<Request>("""
+        81b053756273637269626553657373696f6e83b163616c6c65725f73657373696f6e5f6964c4100190a1b2c3d47e5f8a
+        9b0c1d2e3f4a5baa73657373696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ca66576656e747392a469646c
+        65a462757379
+        """)
+}
+
+// The daemon refuses it too: msgpack: unknown variant 'Bogus', expected one of 'GetSnapshot', 'StopDaemon', '
+test "an unknown request is refused" {
+    assert refused<Request>("81a5426f677573c0")
+}
+
+test "a unit request may carry nil" {
+    check_reencode<Request>("81ab476574536e617073686f74c0", "ab476574536e617073686f74")?
+}
+
+// The daemon refuses it too: msgpack: wrong msgpack marker FixMap(1)
+test "a unit request may not carry fields" {
+    assert refused<Request>("81ab476574536e617073686f7481a17801")
+}
+
+// The daemon refuses it too: msgpack: missing field 'kill_sessions'
+test "a request missing a required field is refused" {
+    assert refused<Request>("81aa53746f704461656d6f6e80")
+}
+
+test "a request's fields may arrive as an array" {
+    check_reencode<Request>("81aa53746f704461656d6f6e91c3", "81aa53746f704461656d6f6e81ad6b696c6c5f73657373696f6e73c3")?
+}
+
+test "a request's fields may arrive keyed by index" {
+    check_reencode<Request>("81aa53746f704461656d6f6e8100c3", "81aa53746f704461656d6f6e81ad6b696c6c5f73657373696f6e73c3")?
+}
+
+test "unknown request fields are skipped" {
+    check_reencode<Request>("81aa53746f704461656d6f6e82ad6b696c6c5f73657373696f6e73c3aa67726163655f7365637305", "81aa53746f704461656d6f6e81ad6b696c6c5f73657373696f6e73c3")?
+}
+
+// The daemon refuses it too: msgpack: duplicate field 'kill_sessions'
+test "a duplicate request field is refused" {
+    assert refused<Request>("81aa53746f704461656d6f6e82ad6b696c6c5f73657373696f6e73c3ad6b696c6c5f73657373696f6e73c2")
+}
+
+test "Hello from a newer client skips its new fields" {
+    check_reencode<Hello>("""
+        84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea5392e392e39ab636c69656e745f
+        6b696e64a3477569b76e65676f7469617465645f6361706162696c697469657391a973747265616d696e67
+        """, """
+        84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea5392e392e39ab636c69656e745f
+        6b696e64a3477569b163616c6c65725f73657373696f6e5f6964c0
+        """)?
+}
+
+test "an unknown client kind decodes as Unknown" {
+    check_reencode<Hello>("""
+        83b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea139ab636c69656e745f6b696e64
+        a9467574757265547569
+        """, """
+        84b070726f746f636f6c5f76657273696f6e35ae636c69656e745f76657273696f6ea139ab636c69656e745f6b696e64
+        a7556e6b6e6f776eb163616c6c65725f73657373696f6e5f6964c0
+        """)?
+}
+
+test "HelloAck without editor_surface means cells" {
+    check_reencode<HelloAck>("""
+        84b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e332e30ab696e7374616e63
+        655f6964a169aa737461727465645f6174b4323032362d31322d32385431303a30303a30305a
+        """, """
+        85b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e332e30ab696e7374616e63
+        655f6964a169aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aae656469746f725f7375
+        7266616365a563656c6c73
+        """)?
+}
+
+// The daemon refuses it too: msgpack: unknown variant 'canvas', expected 'cells' or 'dom'
+test "an unknown editor surface is refused" {
+    assert refused<HelloAck>("""
+        85b070726f746f636f6c5f76657273696f6e35ae6461656d6f6e5f76657273696f6ea5302e332e30ab696e7374616e63
+        655f6964a4696e7374aa737461727465645f6174b4323032362d31322d32385431303a30303a30305aae656469746f72
+        5f73757266616365a663616e766173
+        """)
+}
+
+test "an unknown error code decodes as Unknown" {
+    check_reencode<DaemonMessage>("""
+        81a8526573706f6e736582aa726571756573745f696403a4626f647981a345727283a4636f6465ad51756f7461457863
+        6565646564a76d657373616765b1746f6f206d616e792073657373696f6e73a764657461696c73c0
+        """, """
+        81a8526573706f6e736582aa726571756573745f696403a4626f647981a345727283a4636f6465a7556e6b6e6f776ea7
+        6d657373616765b1746f6f206d616e792073657373696f6e73a764657461696c73c0
+        """)?
+}
+
+test "an error without details" {
+    check_reencode<ProtocolError>("82a4636f6465a84e6f74466f756e64a76d657373616765a4676f6e65", "83a4636f6465a84e6f74466f756e64a76d657373616765a4676f6e65a764657461696c73c0")?
+}
+
+// The daemon refuses it too: msgpack: unknown variant 'Maybe', expected 'Ok' or 'Err'
+test "a response body is Ok or Err" {
+    assert refused<DaemonMessage>("81a8526573706f6e736582aa726571756573745f696403a4626f647981a54d61796265a341636b")
+}
+
+test "an unknown notice level decodes as Unknown" {
+    check_reencode<DaemonEvent>("81ac4461656d6f6e4e6f7469636582a56c6576656ca8437269746963616ca76d657373616765a16d", "81ac4461656d6f6e4e6f7469636582a56c6576656ca7556e6b6e6f776ea76d657373616765a16d")?
+}
+
+// The daemon refuses it too: msgpack: wrong msgpack marker FixPos(1)
+test "an unknown notice level with fields is refused" {
+    assert refused<DaemonEvent>("81ac4461656d6f6e4e6f7469636582a56c6576656c81a8437269746963616c01a76d657373616765a16d")
+}
+
+test "PullRequestOpened without the drafting session" {
+    check_reencode<DaemonEvent>("""
+        81b150756c6c526571756573744f70656e656483ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ba375726ca175a56572726f72c0
+        """, """
+        81b150756c6c526571756573744f70656e656484ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ba375726ca175a56572726f72c0aa73657373696f6e5f6964c0
+        """)?
+}
+
+test "CommitMessageDrafted with only its workspace" {
+    check_reencode<DaemonEvent>("""
+        81b4436f6d6d69744d6573736167654472616674656481ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5b
+        """, """
+        81b4436f6d6d69744d6573736167654472616674656483ac776f726b73706163655f6964c4100190a1b2c3d47e5f8a9b
+        0c1d2e3f4a5ba56472616674c0a56572726f72c0
+        """)?
+}
+
+// The daemon refuses it too: msgpack: unknown variant 'WeatherChanged', expected one of 'FactoryReset', 'Proj
+test "an unknown event is refused" {
+    assert refused<DaemonEvent>("81ae576561746865724368616e67656481a573756e6e79c3")
+}
+
+test "an unknown layout decodes as Unknown" {
+    check_reencode<Response>("""
+        81a5506174687382a5706174687389a66c61796f7574a8506f727461626c65a4686f6d65a22f68ab636f6e6669675f66
+        696c65ae2f682f636f6e6669672e746f6d6ca26462a92f682f6170702e6462a46c6f6773a72f682f6c6f6773a472756e
+        73a72f682f72756e73ad6167656e745f706c7567696e73b02f682f6167656e742d706c7567696e73b664656661756c74
+        5f776f726b74726565735f726f6f74a22f77a66c6567616379c0ae776f726b74726565735f726f6f74a22f77
+        """, """
+        81a5506174687382a5706174687389a66c61796f7574a7556e6b6e6f776ea4686f6d65a22f68ab636f6e6669675f6669
+        6c65ae2f682f636f6e6669672e746f6d6ca26462a92f682f6170702e6462a46c6f6773a72f682f6c6f6773a472756e73
+        a72f682f72756e73ad6167656e745f706c7567696e73b02f682f6167656e742d706c7567696e73b664656661756c745f
+        776f726b74726565735f726f6f74a22f77a66c6567616379c0ae776f726b74726565735f726f6f74a22f77
+        """)?
+}
+
+test "Snapshot from a daemon without actions, runs or spec runs" {
+    check_reencode<Response>("""
+        81a8536e617073686f748cae70726f6a6563745f67726f75707390a870726f6a6563747390aa776f726b737061636573
+        90a873657373696f6e7390a970726f7669646572739182aa64657363726970746f728ea26964a6636c61756465ac6469
+        73706c61795f6e616d65ac646973706c61795f6e616d65b162696e6172795f63616e6469646174657391b162696e6172
+        795f63616e64696461746573ac64656661756c745f6172677391ac64656661756c745f61726773ad76657273696f6e5f
+        70726f626583a46172677391a461726773b06578706563745f737562737472696e67b06578706563745f737562737472
+        696e67aa74696d656f75745f6d7303ac75736167655f736f75726365c0a6726573756d65c0a670726f6d7074c0a67265
+        76696577c0b1737472756374757265645f726576696577c0ac6361706162696c697469657385af696e74657261637469
+        76655f747569c3b7737570706f7274735f696e697469616c5f70726f6d7074c3af737570706f7274735f726573756d65
+        c3af737570706f7274735f726576696577c3b7737570706f7274735f636f6d6d69745f6d657373616765c3aa636f6e66
+        69675f646972c0a56d6f64656cc0a66566666f7274c0a9646574656374696f6e83ab70726f76696465725f6964a6636c
+        61756465a6737461747573a84e6f74466f756e64aa636865636b65645f6174b4323032362d31322d32385431303a3030
+        3a30305aae6167656e745f70726f66696c657390af776f726b747265655f73686172657390b0776f726b747265655f69
+        676e6f72657390a96170705f737461746590af65787465726e616c5f6167656e747390ad70756c6c5f72657175657374
+        7387ad70756c6c5f726571756573747390a77669657765727390a7736f757263657390a86661696c7572657390a56572
+        726f72a56572726f72ac7265667265736865645f6174b4323032362d31322d32385431303a30303a30305aaa70726f6a
+        6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba5757361676590
+        """, """
+        81a8536e617073686f748fae70726f6a6563745f67726f75707390a870726f6a6563747390aa776f726b737061636573
+        90a873657373696f6e7390a970726f7669646572739182aa64657363726970746f728ea26964a6636c61756465ac6469
+        73706c61795f6e616d65ac646973706c61795f6e616d65b162696e6172795f63616e6469646174657391b162696e6172
+        795f63616e64696461746573ac64656661756c745f6172677391ac64656661756c745f61726773ad76657273696f6e5f
+        70726f626583a46172677391a461726773b06578706563745f737562737472696e67b06578706563745f737562737472
+        696e67aa74696d656f75745f6d7303ac75736167655f736f75726365c0a6726573756d65c0a670726f6d7074c0a67265
+        76696577c0b1737472756374757265645f726576696577c0ac6361706162696c697469657385af696e74657261637469
+        76655f747569c3b7737570706f7274735f696e697469616c5f70726f6d7074c3af737570706f7274735f726573756d65
+        c3af737570706f7274735f726576696577c3b7737570706f7274735f636f6d6d69745f6d657373616765c3aa636f6e66
+        69675f646972c0a56d6f64656cc0a66566666f7274c0a9646574656374696f6e83ab70726f76696465725f6964a6636c
+        61756465a6737461747573a84e6f74466f756e64aa636865636b65645f6174b4323032362d31322d32385431303a3030
+        3a30305aae6167656e745f70726f66696c657390af776f726b747265655f73686172657390b0776f726b747265655f69
+        676e6f72657390af70726f6a6563745f616374696f6e7390a96170705f737461746590af65787465726e616c5f616765
+        6e747390ad70756c6c5f726571756573747387ad70756c6c5f726571756573747390a77669657765727390a7736f7572
+        63657390a86661696c7572657390a56572726f72a56572726f72ac7265667265736865645f6174b4323032362d31322d
+        32385431303a30303a30305aaa70726f6a6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba472756e7390a9
+        737065635f72756e7390a5757361676590
+        """)?
+}
+
+// The daemon refuses it too: msgpack: missing field 'usage'
+test "Snapshot missing its usage is refused" {
+    assert refused<Response>("""
+        81a8536e617073686f748bae70726f6a6563745f67726f75707390a870726f6a6563747390aa776f726b737061636573
+        90a873657373696f6e7390a970726f7669646572739182aa64657363726970746f728ea26964a6636c61756465ac6469
+        73706c61795f6e616d65ac646973706c61795f6e616d65b162696e6172795f63616e6469646174657391b162696e6172
+        795f63616e64696461746573ac64656661756c745f6172677391ac64656661756c745f61726773ad76657273696f6e5f
+        70726f626583a46172677391a461726773b06578706563745f737562737472696e67b06578706563745f737562737472
+        696e67aa74696d656f75745f6d7303ac75736167655f736f75726365c0a6726573756d65c0a670726f6d7074c0a67265
+        76696577c0b1737472756374757265645f726576696577c0ac6361706162696c697469657385af696e74657261637469
+        76655f747569c3b7737570706f7274735f696e697469616c5f70726f6d7074c3af737570706f7274735f726573756d65
+        c3af737570706f7274735f726576696577c3b7737570706f7274735f636f6d6d69745f6d657373616765c3aa636f6e66
+        69675f646972c0a56d6f64656cc0a66566666f7274c0a9646574656374696f6e83ab70726f76696465725f6964a6636c
+        61756465a6737461747573a84e6f74466f756e64aa636865636b65645f6174b4323032362d31322d32385431303a3030
+        3a30305aae6167656e745f70726f66696c657390af776f726b747265655f73686172657390b0776f726b747265655f69
+        676e6f72657390a96170705f737461746590af65787465726e616c5f6167656e747390ad70756c6c5f72657175657374
+        7387ad70756c6c5f726571756573747390a77669657765727390a7736f757263657390a86661696c7572657390a56572
+        726f72a56572726f72ac7265667265736865645f6174b4323032362d31322d32385431303a30303a30305aaa70726f6a
+        6563745f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5b
+        """)
+}
+
+test "Review without resolved findings or a previous run" {
+    check_reencode<Response>("""
+        81a652657669657782a372756ede0019a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cac776f726b73706163655f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da674617267657483a46b696e64a9776f726b7370616365ac776f726b
+        73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea462617365a462617365a8686561645f6f6964a86865
+        61645f6f6964a8626173655f6f6964a8626173655f6f6964a474696572a5717569636ba6707265736574a67072657365
+        74a870726f7669646572a870726f7669646572a6737461747573a6517565756564a57374616765c0a773756d6d617279
+        a773756d6d617279a573636f7265cb3fe0000000000000a776657264696374c0a56572726f72a56572726f72aa736573
+        73696f6e5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba8636f7665726167658ea8696e636c7564656491a8696e
+        636c75646564a86578636c7564656491a86578636c75646564a97472756e636174656491a97472756e6361746564aa72
+        6564616374696f6e7304a56e6f74657391a56e6f746573a572756c657391a572756c6573a87769746868656c6491a877
+        69746868656c64aa756e766572696669656405a870726f706f73656406b4776974686f75745f72656163686162696c69
+        747907aa6879706f74686573657390b261636b6e6f776c65646765645f73636f7065b261636b6e6f776c65646765645f
+        73636f7065a6696e74656e74c0a46c61746508aa637265617465645f6174b4323032362d31322d32385431303a30303a
+        30305aab66696e69736865645f6174b4323032362d31322d32385431303a30303a30305aa66272616e6368a66272616e
+        6368a8747265655f6f6964a8747265655f6f6964a86469616772616d7390af6175746f5f617070726f7661626c65c3a9
+        72657669657765727309ae736368656d615f76657273696f6ea27631ae73616e64626f785f72756e5f6964ae73616e64
+        626f785f72756e5f6964a866696e64696e677390
+        """, """
+        81a652657669657784a372756ede0019a26964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5cac776f726b73706163655f
+        6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5da674617267657483a46b696e64a9776f726b7370616365ac776f726b
+        73706163655f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ea462617365a462617365a8686561645f6f6964a86865
+        61645f6f6964a8626173655f6f6964a8626173655f6f6964a474696572a5717569636ba6707265736574a67072657365
+        74a870726f7669646572a870726f7669646572a6737461747573a6517565756564a57374616765c0a773756d6d617279
+        a773756d6d617279a573636f7265ca3f000000a776657264696374c0a56572726f72a56572726f72aa73657373696f6e
+        5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba8636f7665726167658ea8696e636c7564656491a8696e636c7564
+        6564a86578636c7564656491a86578636c75646564a97472756e636174656491a97472756e6361746564aa7265646163
+        74696f6e7304a56e6f74657391a56e6f746573a572756c657391a572756c6573a87769746868656c6491a87769746868
+        656c64aa756e766572696669656405a870726f706f73656406b4776974686f75745f72656163686162696c69747907aa
+        6879706f74686573657390b261636b6e6f776c65646765645f73636f7065b261636b6e6f776c65646765645f73636f70
+        65a6696e74656e74c0a46c61746508aa637265617465645f6174b4323032362d31322d32385431303a30303a30305aab
+        66696e69736865645f6174b4323032362d31322d32385431303a30303a30305aa66272616e6368a66272616e6368a874
+        7265655f6f6964a8747265655f6f6964a86469616772616d7390af6175746f5f617070726f7661626c65c3a972657669
+        657765727309ae736368656d615f76657273696f6ea27631ae73616e64626f785f72756e5f6964ae73616e64626f785f
+        72756e5f6964a866696e64696e677390a87265736f6c76656490a870726576696f7573c0
+        """)?
+}
+
+test "TaskReview without patches" {
+    check_reencode<Response>("""
+        81aa5461736b52657669657788a77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5baa73657373696f6e5f
+        6964c0ab626173655f636f6d6d6974c0a468656164c0ad7265706f727465645f68656164c0a56469727479c2a566696c
+        657390a773756d6d617279a173
+        """, """
+        81aa5461736b52657669657788a77461736b5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5baa73657373696f6e5f
+        6964c0ab626173655f636f6d6d6974c0a468656164c0ad7265706f727465645f68656164c0a56469727479c2a566696c
+        657390a773756d6d617279a173
+        """)?
+}
+
+// The daemon refuses it too: msgpack: missing field 'pixel_width'
+test "a terminal size is all four fields" {
+    assert refused<Request>("""
+        81ae526573697a655465726d696e616c82ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba4
+        73697a6582a4636f6c7364a4726f77731e
+        """)
+}
+
+test "a terminal size may arrive as an array" {
+    check_reencode<Request>("""
+        81ae526573697a655465726d696e616c82ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba4
+        73697a6594641e0000
+        """, """
+        81ae526573697a655465726d696e616c82ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e3f4a5ba4
+        73697a6584a4636f6c7364a4726f77731eab706978656c5f776964746800ac706978656c5f68656967687400
+        """)?
+}
+
+test "terminal input bytes may arrive as binary" {
+    check_reencode<Request>("""
+        81b257726974655465726d696e616c496e70757482ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ba56279746573c403010203
+        """, """
+        81b257726974655465726d696e616c496e70757482ab7465726d696e616c5f6964c4100190a1b2c3d47e5f8a9b0c1d2e
+        3f4a5ba5627974657393010203
+        """)?
+}

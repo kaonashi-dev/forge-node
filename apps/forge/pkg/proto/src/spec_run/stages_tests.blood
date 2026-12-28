@@ -1,0 +1,148 @@
+namespace proto
+
+priv fn sp_ctx(tools: Tools) -> StageContext {
+    StageContext { id: "r1", name: "cache", dir: "/home/me/.forge/spec-runs/r1", tools: tools.clone() }
+}
+
+priv fn sp_count(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        let t = line.trim_start()
+        if t.starts_with("- ") || sp_is_numbered(t) { n += 1 }
+    }
+    n
+}
+
+priv fn sp_assert_short(text: str) {
+    for section in text.split("\n## ") { assert sp_count(section) < MAX_STAGE_INSTRUCTIONS }
+}
+
+priv fn sp_stage_prompts(surface: ToolSurface) -> (str, str, str) {
+    let ctx = sp_ctx(Tools.new(surface, "/bin/forgectl"))
+    let unsandboxed = CheckRecord {
+        criterion: "AC-1", round: 1, command: "test -f done.txt", exit_code: .Some(0)
+        not_sandboxed: .Some("Forge sandboxes checks only on macOS"), duration_ms: 1, log: "checks/AC-1-t1-r1-1.log"
+    }
+    let plan = plan_stage_prompt(ctx, .None, .Full)
+    let review = review_stage_prompt(ReviewInput {
+        ctx: ctx.clone(), round: 1, rounds: 3, coder_session: "c1", workspace: "/w", base_commit: "abc", dirty: ["notes.md"]
+        report_summary: "done", report_file: .None, checks: [unsandboxed], repeated: ["AC-1"], deviations: []
+        publish_report: false, task: .Some(("cache", true))
+    })
+    let coder = coder_prompt(CoderInput {
+        ctx: ctx.clone(), round: 2, task: "cache", criteria: ["AC-1"], commit: false, findings: .Some("1. src/x.rs:3 off by one")
+        checks: [
+            PlannedCheck { criterion: "AC-1", command: "cargo test -p x cache_hit -- --exact", timeout_secs: .None }
+            PlannedCheck { criterion: "gate", command: "scripts/dev check", timeout_secs: .None }
+        ]
+    })
+    (plan, review, coder)
+}
+
+priv fn sp_assert_common(plan: str, review: str, coder: str) {
+    assert plan.contains(OWN_CHECK) && plan.contains("\"checks\": {\"AC-3\"")
+    assert review.contains(PROVE_IT)
+    assert coder.contains(RED_FIRST)
+    for text in [plan.clone(), review.clone(), coder.clone()] {
+        assert text.contains(POWER_OF_THE_SIMPLE)
+        assert text.contains(SMALLEST_COMPLETE_CHANGE)
+        sp_assert_short(text)
+    }
+    assert plan.contains("note every caller with file:line")
+    assert review.contains("do not raise what it marks as a false positive")
+    assert review.contains("exit 0 (not sandboxed: Forge sandboxes checks only on macOS)")
+    // The planner's cwd is the person's checkout, so a run-relative log path is unreadable.
+    assert review.contains("; log /home/me/.forge/spec-runs/r1/checks/AC-1-t1-r1-1.log")
+    // With a session per stage the review prompt opens a fresh session.
+    assert review.contains(PRINCIPLES)
+    assert review.contains("git -C /w ls-files --others --exclude-standard")
+    assert review.contains("each `N. AC-n path:line — what is wrong`")
+    assert plan.contains("no way to reach Forge or its tools")
+    assert plan.contains("Exit 127 counts as not verified")
+    assert coder.contains("run them yourself before you report:\n- AC-1: `cargo test -p x cache_hit -- --exact`\n- gate: `scripts/dev check`\n")
+    assert coder.contains("A finding you do not fix needs its reason in your report.")
+    assert plan.contains("split the plan into `tasks`")
+    assert review.contains("notes.md")
+    assert review.contains("failed this round and the one before")
+    assert coder.contains("Do not commit")
+    assert coder.contains("off by one")
+    assert !coder.contains("send parent")
+}
+
+test "stage prompts name their mcp tools and stay short" {
+    let (plan, review, coder) = sp_stage_prompts(.Mcp)
+    sp_assert_common(plan, review, coder)
+    assert plan.contains("`spec_save` (run r1, kind plan")
+    assert review.contains("`spec_round` (run r1")
+    assert review.contains("`spec_report` (run r1")
+    assert coder.contains("call `report` exactly once")
+    assert !coder.contains("forgectl")
+    assert plan.contains("`review_graph_query` (query callers, callees")
+    assert review.contains("`review_kb_get`")
+    assert !plan.contains("forgectl") && !review.contains("forgectl")
+}
+
+test "stage prompts name their cli commands and stay short" {
+    let (plan, review, coder) = sp_stage_prompts(.Cli)
+    sp_assert_common(plan, review, coder)
+    assert plan.contains("`/bin/forgectl --json review graph query --callers|--callees|--similar|--imports <function>`")
+    assert review.contains("`/bin/forgectl --json review kb show`")
+    assert plan.contains("/bin/forgectl --json spec save r1 --kind plan")
+    assert review.contains("spec round r1 --accept")
+    assert coder.contains("/bin/forgectl report --done|--failed|--blocked")
+}
+
+priv fn sp_finding(id: u32, title: str, body: str) -> Finding {
+    Finding {
+        id, fingerprint: "f$id", path: "src/loader.rs", line: .Some(12), end_line: .None, severity: .P1, category: "bug"
+        rule_id: .None, confidence: 0.9, title: title.clone(), body: body.clone(), evidence: "let x = 1;", suggestion: .Some("let x = 2;")
+    }
+}
+
+test "a completed reviews standing findings become another round within the reason cap" {
+    let dismissed = sp_finding(2, "Not a problem", "b")
+    dismissed.decision = .Some(.FalsePositive)
+    let nit = sp_finding(3, "A clone the borrow makes unnecessary", "c")
+    nit.severity = .Nit
+    let findings: Vec<Finding> = [sp_finding(1, "Off by one", "The loop skips the last entry."), dismissed.clone(), nit.clone()]
+    assert review_round_text(.Running, findings) == .None
+    let rest: Vec<Finding> = [dismissed, nit]
+    assert review_round_text(.Completed, rest) == .None
+    let .Some(one) = review_round_text(.Completed, findings) else { assert false; return }
+    assert one.1 == 0
+    assert one.0.contains("src/loader.rs:12 — Off by one")
+    assert one.0.contains("let x = 2;")
+    assert !one.0.contains("Not a problem")
+    assert !one.0.contains("unnecessary")
+
+    let many: Vec<Finding> = []
+    for id in 0..40u32 { many.push(sp_finding(id, "Unchecked index", std.text.repeat("x", 200))) }
+    let .Some(cut) = review_round_text(.Completed, many) else { assert false; return }
+    let left_out = cut.1
+    assert left_out > 0
+    assert cut.0.len() <= MAX_REASON_BYTES
+    assert cut.0.ends_with("$left_out more of Forge Review's findings did not fit here and were left out.")
+}
+
+test "a reason reaches the agent verbatim" {
+    assert reason_prompt("r1", "the person asked for changes", "Name it Export.", "Save again.") == "Forge, spec run r1: the person asked for changes.\n\nName it Export.\n\nSave again."
+}
+
+test "the watch prompt names the coder and the run's files" {
+    let ctx = sp_ctx(Tools.new(.Cli, "/bin/forgectl"))
+    let text = watch_stage_prompt(ctx, "c1", "/w")
+    assert text.starts_with("Spec run r1: the person approved the plan and Forge started the coder, session c1, in /w. The approved spec is /home/me/.forge/spec-runs/r1/spec.md and the plan /home/me/.forge/spec-runs/r1/plan.md.\n\n")
+    assert text.contains("read them with `/bin/forgectl --json inbox` and answer what the spec and the plan answer with `/bin/forgectl --json send --to session:<coder id> '...'`.")
+}
+
+test "the review prompt trims the summary as Rust trims it, unicode spaces included" {
+    let ctx = sp_ctx(Tools.new(.Cli, "/bin/forgectl"))
+    let text = review_stage_prompt(ReviewInput {
+        ctx, round: 3, rounds: 3, coder_session: "c1", workspace: "/w", base_commit: "abc", dirty: []
+        report_summary: "  done　\n", report_file: .Some("/r.md"), checks: [], repeated: [], deviations: []
+        publish_report: true, task: .None
+    })
+    assert text.contains("never evidence: \"done\". Its full report is /r.md.\nChecks Forge ran this round:\nNone\n")
+    assert text.contains("- Patches and 0 round(s) left")
+    assert text.contains("The person asked for the report as a Claude artifact as well.")
+}

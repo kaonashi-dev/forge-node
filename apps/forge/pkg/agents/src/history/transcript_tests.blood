@@ -1,0 +1,133 @@
+namespace agents.history
+
+test "a claude transcript folds to labelled turns in order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let read = read_transcript(claude_run(dir.path(), "ses-1", 2)?, 80, 36_000)
+        assert read.session_id == "ses-1"
+        assert read.turns == 4
+        assert !read.truncated
+        assert read.text == "You: ask 0\n\nAgent: answer 0\n\nYou: ask 1\n\nAgent: answer 1"
+    }
+}
+
+test "the turn cap keeps the end of the conversation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let read = read_transcript(claude_run(dir.path(), "ses-1", 5)?, 2, 36_000)
+        assert read.turns == 2
+        assert read.truncated
+        assert read.text == "You: ask 4\n\nAgent: answer 4"
+    }
+}
+
+test "the byte budget bounds the text and says so" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let read = read_transcript(claude_run(dir.path(), "ses-1", 20)?, 80, 60)
+        assert read.truncated
+        assert read.text.len() <= 60
+        assert read.text.ends_with("Agent: answer 19")
+    }
+}
+
+test "an unreadable transcript is empty rather than an error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let session = claude_run(dir.path(), "ses-1", 1)?
+        session.transcript_path = std.path.join(dir.path(), "gone.jsonl")
+        let read = read_transcript(session, 80, 36_000)
+        assert read.turns == 0
+        assert read.text == ""
+        assert !read.truncated
+    }
+}
+
+test "deleting a claude run takes its subagents and leaves its siblings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let session = claude_run(dir.path(), "ses-1", 1)?
+        let neighbour = claude_run(dir.path(), "ses-2", 1)?
+        put(std.path.join(std.path.join(std.path.join(dir.path(), "ses-1"), "subagents"), "agent-a.jsonl"), "{}\n")?
+        delete_transcript(session)?
+        assert !exists(session.transcript_path)
+        assert !exists(std.path.join(dir.path(), "ses-1"))
+        assert exists(neighbour.transcript_path)
+    }
+}
+
+test "a shared store is refused and left byte identical" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(dir.path(), "opencode.db")
+        put(db, "not really sqlite, but bytes are bytes")?
+        let before = std.sys.Fs.read(db)?
+        let session = claude_run(dir.path(), "ses-1", 1)?
+        session.provider = OPENCODE_PROVIDER
+        session.store = .SharedDatabase
+        session.transcript_path = db.clone()
+        let refused = try delete_transcript(session)
+        assert refused is .Err(.Shared)
+        assert std.sys.Fs.read(db)? == before
+    }
+}
+
+test "the cache only resolves a run it discovered" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = Cache { sessions: [claude_run(dir.path(), "ses-1", 1)?] }
+        assert cache.find("ses-1", CLAUDE_PROVIDER, .None).is_some()
+        // A session id is only unique within a provider.
+        assert cache.find("ses-1", OPENCODE_PROVIDER, .None).is_none()
+        assert cache.find("never-scanned", CLAUDE_PROVIDER, .None).is_none()
+    }
+}
+
+test "the cache reuses a fresh pass and rescans when the roots change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dirs: Option<Dirs> = .Some(Dirs { home: tmp.path() })
+        let project = sample_project(tmp.path())
+        let cache = Cache {}
+        let _ = cache.discover_in(dirs, [project.clone()], [], []) { => [] }
+        let first = cache.scanned_at
+        assert first.is_some()
+        let walked = false
+        let _ = cache.discover_in(dirs, [project.clone()], [], []) { =>
+            walked = true
+            []
+        }
+        assert !walked
+        assert cache.scanned_at == first
+
+        let workspace = sample_workspace(project, std.path.join(tmp.path(), "wt"))
+        let _ = cache.discover_in(dirs, [project.clone()], [workspace.clone()], []) { => [] }
+        assert cache.scanned_at != first
+
+        let third = cache.scanned_at
+        let profile = sample_profile("claude", ".claude-personal")
+        let _ = cache.discover_in(dirs, [project.clone()], [workspace.clone()], [profile.clone()]) { => [] }
+        assert cache.scanned_at != third
+
+        let second = cache.scanned_at
+        cache.invalidate()
+        let _ = cache.discover_in(dirs, [project.clone()], [workspace.clone()], [profile.clone()]) { => [] }
+        assert cache.scanned_at != second
+    }
+}
+
+test "the fingerprint ignores the order roots arrive in" {
+    provide { std.sys.Host } {
+        let a = sample_project("/tmp/a")
+        let b = sample_project("/tmp/b")
+        assert fingerprint(.None, [a.clone(), b.clone()], [], []) == fingerprint(.None, [b, a], [], [])
+    }
+}

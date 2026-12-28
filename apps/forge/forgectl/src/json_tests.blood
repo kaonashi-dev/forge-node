@@ -1,0 +1,53 @@
+namespace forgectl
+
+test "floats print as ryu does" {
+    assert ryu_text(1.0) == "1.0"
+    assert ryu_text(0.1) == "0.1"
+    assert ryu_text(1e16) == "1e16"
+    assert ryu_text(1e15) == "1000000000000000.0"
+    assert ryu_text(0.00001) == "0.00001"
+    assert ryu_text(0.000001) == "1e-6"
+    assert ryu_text(123.456) == "123.456"
+    assert ryu_text(1.5e21) == "1.5e21"
+    assert ryu_text(-2.5) == "-2.5"
+    let f: f32 = 0.1
+    assert ryu_text(f.to_f64()) == "0.10000000149011612"
+}
+
+test "objects print with sorted keys, as serde_json's BTreeMap does" {
+    let v = jobj([jf("d", .Arr([])), jf("a", ju64(1)), jf("b", .Arr([jstr("x\n\"y\u{1}"), .Null])), jf("c", jobj([]))])
+    assert v.compact() == "{\"a\":1,\"b\":[\"x\\n\\\"y\\u0001\",null],\"c\":{},\"d\":[]}"
+    assert v.pretty() == "{\n  \"a\": 1,\n  \"b\": [\n    \"x\\n\\\"y\\u0001\",\n    null\n  ],\n  \"c\": {},\n  \"d\": []\n}"
+}
+
+test "parsed numbers keep serde_json's text" {
+    let v = J.parse(std.bytes.of_str("{\"a\":1e2,\"b\":-3,\"c\":1.50,\"a\":2}"))?
+    assert v.compact() == "{\"a\":2,\"b\":-3,\"c\":1.5}"
+}
+
+test "set keeps an existing key's place" {
+    let v = jobj([jf("a", ju64(1)), jf("b", ju64(2))])
+    v.set("a", jstr("x"))
+    v.set("c", .Null)
+    assert v.compact() == "{\"a\":\"x\",\"b\":2,\"c\":null}"
+    v.set("B", .Null)
+    assert v.compact() == "{\"B\":null,\"a\":\"x\",\"b\":2,\"c\":null}"
+}
+
+test "msgpack transcodes ids, keys and variants" {
+    let w = msgpack.Writer.new()
+    w.write_map_len(3)
+    w.write_str("id")?
+    let raw: [u8; 16] = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    w.write_bin(raw)?
+    w.write_uint64(7)
+    w.write_array_len(1)
+    w.write_str("Ack")?
+    w.write_str("f")?
+    let x: f32 = 0.5
+    w.write_f32(x)
+    let bytes = w.finish()
+    let d = msgpack.Doc.decode(bytes)?
+    let v = J.from_msgpack(d, d.root())
+    assert v.compact() == "{\"7\":[\"Ack\"],\"f\":0.5,\"id\":\"01020304-0506-0708-090a-0b0c0d0e0f10\"}"
+}

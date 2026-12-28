@@ -1,0 +1,120 @@
+namespace editor_wire
+
+test "UTF-16 columns count surrogate pairs and round trip" {
+    let line = "a😀é b"
+    let b: u64 = 8
+    assert line.byte(b) == 'b'
+    assert wire_utf16_column(line, 0) == 1
+    assert wire_utf16_column(line, b) == 6
+    assert wire_byte_for_utf16(line, 6) == b
+    assert wire_byte_for_utf16(line, 3) == 1
+    assert wire_byte_for_utf16(line, 0) == 0
+    assert wire_byte_for_utf16(line, 99) == line.len()
+    // A byte inside the emoji counts the whole character before it.
+    assert wire_utf16_column(line, 2) == 4
+    assert wire_utf16_column(line, 99) == 7
+}
+
+test "a foreign version is refused" {
+    let ours = CONTROL_VERSION.to_u16()
+    assert control_version_matches(ours)
+    assert !control_version_matches(ours - 1)
+    assert !control_version_matches(ours + 1)
+}
+
+test "the document budget is two mebibytes and a whole document fits one frame" {
+    assert MAX_DOCUMENT_BYTES == 2 * 1024 * 1024
+    assert MAX_CONTROL_FRAME == 4 * 1024 * 1024
+    assert MAX_CONTROL_FRAME > MAX_DOCUMENT_BYTES
+}
+
+test "a frame split anywhere reads once its last byte arrives" {
+    let message: DaemonMessage = .Open { request_id: 42, buffer_id: 1, path: "a.rs", text: "draft".repeat(100), revision: .Some("r1"), line: .None, read_only: false }
+    let frame = control_encode_daemon(message)?
+    for split in 1..frame.len() {
+        let reader = ControlFrameReader.new()
+        reader.feed(frame.view_range(0, split))
+        assert reader.next_daemon()? is .None
+        assert reader.pending() == split
+        reader.feed(frame.view_range(split, frame.len()))
+        assert reader.next_daemon()? == .Some(message.clone())
+        assert reader.pending() == 0
+        reader.feed(frame.view_of())
+        assert reader.next_daemon()? == .Some(message.clone())
+    }
+}
+
+test "a payload split anywhere comes out whole" {
+    let frame = control_encode_editor(.SaveRequest { request_id: 42, text: "draft".repeat(100), document_version: 3 })?
+    for split in 1..frame.len() {
+        let reader = ControlFrameReader.new()
+        reader.feed(frame.view_range(0, split))
+        assert reader.next_payload()? is .None
+        reader.feed(frame.view_range(split, frame.len()))
+        let .Some(payload) = reader.next_payload()? else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(payload.view_of(), frame.view_range(4, frame.len()))
+        assert reader.next_payload()? is .None
+    }
+}
+
+test "frames that arrive together read one at a time" {
+    let both = control_encode_daemon(.GetState { request_id: 1 })?
+    both.push_bytes(control_encode_daemon(.Save { request_id: 2 })?.view_of())
+    let reader = ControlFrameReader.new()
+    reader.feed(both.view_of())
+    assert reader.next_daemon()? == .Some(.GetState { request_id: 1 })
+    assert reader.next_daemon()? == .Some(.Save { request_id: 2 })
+    assert reader.next_daemon()? is .None
+}
+
+test "a payload that does not decode is consumed, and the next frame still reads" {
+    let reader = ControlFrameReader.new()
+    let junk = std.bytes.Bytes.new()
+    junk.push_u32_be(1)
+    junk.push_byte(0xc1)
+    reader.feed(junk.view_of())
+    reader.feed(control_encode_daemon(.Save { request_id: 2 })?.view_of())
+    let first: Result<Option<DaemonMessage>, ControlError> = try reader.next_daemon()
+    assert first is .Err(ControlError.Decode { .. })
+    assert reader.next_daemon()? == .Some(.Save { request_id: 2 })
+}
+
+test "a frame over the cap is refused before its body is buffered" {
+    let reader = ControlFrameReader.new()
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be((MAX_CONTROL_FRAME + 1).to_u32())
+    reader.feed(header.view_of())
+    let first: Result<Option<std.bytes.Bytes>, ControlError> = try reader.next_payload()
+    assert first is .Err(ControlError.FrameTooLarge { len }) && len == MAX_CONTROL_FRAME + 1
+    assert reader.pending() == 4
+    // The stream cannot be resynced after a length it will not read, so it stays refused.
+    reader.feed(control_encode_daemon(.Save { request_id: 2 })?.view_of())
+    let again: Result<Option<DaemonMessage>, ControlError> = try reader.next_daemon()
+    assert again == .Err(ControlError.FrameTooLarge { len: MAX_CONTROL_FRAME + 1 })
+}
+
+test "a frame at the cap is still read" {
+    let reader = ControlFrameReader.new()
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(MAX_CONTROL_FRAME.to_u32())
+    reader.feed(header.view_of())
+    assert reader.next_payload()? is .None
+}
+
+test "a frame reader is ready only once a whole frame or an oversize header is in" {
+    let frame = control_encode_daemon(DaemonMessage.GetState { request_id: 7 }) catch { _ => std.bytes.Bytes.new() }
+    let r = ControlFrameReader.new()
+    assert !r.ready()
+    r.feed(frame.view_of()[0..3])
+    assert !r.ready()
+    r.feed(frame.view_of()[3..frame.len() - 1])
+    assert !r.ready()
+    r.feed(frame.view_of()[frame.len() - 1..frame.len()])
+    assert r.ready()
+    let over = ControlFrameReader.new()
+    over.feed([0xFFu8, 0xFF, 0xFF, 0xFF])
+    assert over.ready()
+}

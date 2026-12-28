@@ -1,0 +1,9 @@
+namespace daemon
+
+test "a child's branch is its hint, else a fresh name per call" {
+    let a = proto.Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")
+    let b = proto.Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f")
+    assert child_branch(.Some("feature/x"), a) == "feature/x"
+    assert child_branch(.Some("  "), a) == "forge/child-0c1d2e3f4a5e"
+    assert child_branch(.None, b) == "forge/child-0c1d2e3f4a5f"
+}

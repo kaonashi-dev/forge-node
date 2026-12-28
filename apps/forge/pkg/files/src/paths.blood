@@ -1,0 +1,136 @@
+/// Containment: every path is canonicalized one existing component at a time and must stay inside
+/// the canonical checkout root (ADR-012).
+namespace files
+
+/// Package-manager dependency directories the tree never names, matched case-insensitively on a
+/// component. Build output stays visible as an opaque ignored row instead.
+priv const DEPENDENCY_DIRS: [str; 7] = ["node_modules", ".venv", "venv", "vendor", "pods", ".bundle", "bower_components"]
+
+pub fn is_dependency_dir_name(name: str) -> bool {
+    let lower = ascii_lower(name)
+    for d in DEPENDENCY_DIRS {
+        if d == lower { return true }
+    }
+    false
+}
+
+priv fn path_under_dependency_dir(rel: str) -> bool {
+    for part in rel.split("/") {
+        if !part.is_empty() && is_dependency_dir_name(part) { return true }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// `root` or a path below it, compared by component.
+priv fn path_within(path: str, root: str) -> bool {
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") }
+    path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == '/'
+}
+
+priv fn path_join(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn last_component(path: str) -> str {
+    let parts = path.split("/")
+    let n = parts.len()
+    if n == 0 { "" } else { parts[n - 1].clone() }
+}
+
+/// The components a lexical walk would visit: empty and `.` parts dropped, `..` kept.
+priv fn path_parts(rel: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." { continue }
+        out.push(part.clone())
+    }
+    out
+}
+
+/// `fs::canonicalize`: every link resolved, and a missing path is `NotFound`.
+priv fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = std.sys.Fs.resolve(path)?
+    let _ = std.sys.Fs.lstat(resolved)?
+    resolved
+}
+
+priv fn canonicalize_root(root: str) -> str needs { std.sys.Fs } fails { FsError } {
+    canonicalize(root) catch { e => fail FsError.Io(e) }
+}
+
+priv fn exists_lstat(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.lstat(path)
+    found.is_ok()
+}
+
+/// Follows links like `fs::metadata`.
+priv fn stat_follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn not_found_or_io(move e: std.sys.IoError, rel: str) -> FsError {
+    if e.kind is .NotFound { FsError.NotFound(rel.clone()) } else { FsError.Io(e) }
+}
+
+/// The checkout path `relative` names, every existing prefix canonicalized: a missing nested path
+/// under a link that leaves the checkout must not pass a lexical prefix check.
+priv fn resolve_inside(root: str, relative: str) -> str needs { std.sys.Fs } fails { FsError } {
+    if relative.starts_with("/") { fail FsError.EscapesWorkspace(relative.clone()) }
+    let parts = path_parts(relative)
+    for part in parts {
+        if part == ".." { fail FsError.EscapesWorkspace(relative.clone()) }
+    }
+    let current = root.clone()
+    for part in parts {
+        current = path_join(current, part)
+        if exists_lstat(current) {
+            let canon = canonicalize(current) catch { std.sys.IoError { .. } => fail FsError.EscapesWorkspace(relative.clone()) }
+            if !path_within(canon, root) { fail FsError.EscapesWorkspace(relative.clone()) }
+            current = canon
+        }
+    }
+    if !path_within(current, root) { fail FsError.EscapesWorkspace(relative.clone()) }
+    current
+}
+
+/// A mutation names a directory entry, not the target of its final link.
+priv fn resolve_entry_inside(root: str, relative: str) -> str needs { std.sys.Fs } fails { FsError } {
+    if relative.starts_with("/") { fail FsError.EscapesWorkspace(relative.clone()) }
+    let parts = path_parts(relative)
+    let n = parts.len()
+    if n == 0 || parts[n - 1] == ".." { fail FsError.EscapesWorkspace(relative.clone()) }
+    let parent = std.text.join(parts.view_of()[..n - 1].to_vec(), "/")
+    path_join(resolve_inside(root, parent)?, parts[n - 1])
+}
+
+/// `relative` below `root`, or none when `path` is not inside it.
+priv fn strip_root(path: str, root: str) -> Option<str> {
+    if path == root { return .Some("") }
+    if !path_within(path, root) { return .None }
+    let from = if root.ends_with("/") { root.len() } else { root.len() + 1 }
+    .Some(path[from..].clone())
+}
+
+pub fn symlink_target(root: str, path: str) -> proto.SymlinkTarget needs { std.sys.Fs } {
+    let target = canonicalize(path) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Broken } else { .Unavailable }
+    }
+    if !path_within(target, root) { return .External }
+    let st = std.sys.Fs.lstat(target) catch { std.sys.IoError { .. } => return .Unavailable }
+    match st.kind {
+        .Dir => .Directory
+        .File => .File
+        _ => .Unavailable
+    }
+}

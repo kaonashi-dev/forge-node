@@ -1,0 +1,3611 @@
+namespace proto
+
+/// The POSIX number, or `None` for a signal this build does not recognize.
+pub fn Signal.number(s: Signal) -> Option<i32> {
+    match s {
+        .SigHup => .Some(1)
+        .SigInt => .Some(2)
+        .SigKill => .Some(9)
+        .SigTerm => .Some(15)
+        .Unknown => .None
+    }
+}
+
+/// A `Vec<u8>` field: serde writes a list of integers and also reads MessagePack binary.
+priv fn byte_list(d: msgpack.Doc, n: msgpack.Node, name: view str, index: u64) -> Vec<u8>
+    fails { WireError } {
+    let .Some(v) = field(d, n, name, index)? else { fail wire_refuse("missing field `$name`") }
+    if d.kind(v) == .Bin && d.as_bin(v) is .Some(raw) {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        for b in raw { out.push(b) }
+        return out
+    }
+    take(d, v) catch { WireError { reason } => fail wire_refuse("`$name`: $reason") }
+}
+
+/// What to do with worktrees and running sessions when a project is removed. Branches are never
+/// deleted by any policy.
+@derive(Copy, Eq, Show)
+pub enum RemoveProjectPolicy {
+    /// Drop the project from the list; worktrees and branches stay on disk. Rejected if the project
+    /// has `Running` sessions.
+    KeepEverything
+    /// Kill the project's sessions but leave its worktrees on disk.
+    KillSessionsKeepWorktrees
+    /// Kill the project's sessions and remove only worktrees created by Forge (`managed_by_app`);
+    /// never removes branches.
+    KillSessionsRemoveManagedWorktrees
+}
+
+/// How `Request.SendContext` should spawn the receiving child.
+@derive(Eq, Show)
+pub struct SendContextSpawn {
+    pub kind: SessionKind
+    pub provider_id: Option<str>
+    pub profile_id: Option<Id>
+    pub role: SessionRole
+    pub workspace_policy: ChildWorkspacePolicy
+}
+
+/// A POSIX signal a client can ask the daemon to deliver to a session.
+@derive(Copy, Eq, Show)
+pub enum Signal {
+    /// Interrupt (Ctrl-C), signal 2.
+    SigInt
+    /// Terminate, signal 15.
+    SigTerm
+    /// Hangup, signal 1.
+    SigHup
+    /// Kill (uncatchable), signal 9.
+    SigKill
+    /// A signal this build does not recognize (forward compatibility).
+    Unknown
+}
+
+@derive(Eq, Show)
+pub enum Request {
+    /// Full initial state → `Response.Snapshot`.
+    GetSnapshot
+    /// Ask the daemon to shut down; optionally killing live sessions first.
+    StopDaemon { kill_sessions: bool }
+    /// Restore Forge-owned state to its defaults → `Ack`; `DaemonEvent.FactoryReset` when complete.
+    FactoryReset
+    /// Read an opaque app-state key → `Response.AppState`.
+    GetAppState { key: str }
+    /// Write an opaque app-state key → `Ack`.
+    SetAppState { key: str, value: str }
+    /// Refresh all pull requests in the background → `Ack` **immediately**;
+    /// `DaemonEvent.PullRequestsUpdated` when it finishes.
+    RefreshPullRequests {
+        force: bool = false
+        project_id: Option<Id> = .None
+    }
+    /// Read what a merge message is drafted from (title, body, head, commits) → `Ack` when the read
+    /// starts; `DaemonEvent.PullRequestMergeContextRead` when it ends.
+    GetPullRequestMergeContext { host: str, repository: str, number: u32 }
+    /// Merge an open pull request on its host → `Ack` when the merge starts;
+    /// `DaemonEvent.PullRequestMerged` when it ends.
+    MergePullRequest {
+        host: str
+        repository: str
+        number: u32
+        method: MergeMethod
+        subject: str
+        body: str
+        head_oid: str
+        delete_branch: bool = false
+    }
+    /// Read one pull request by its URL's parts → `Ack` when the read starts;
+    /// `DaemonEvent.PullRequestFetched` when it ends.
+    FetchPullRequest { host: str, repository: str, number: u32 }
+    /// Runtime statistics from a live daemon → `Response.DaemonStats`.
+    GetStats
+    /// The paths this daemon resolved at startup → `Response.Paths`.
+    GetPaths
+    /// The configuration this daemon is running with → `Response.Config`.
+    GetConfig
+    /// Re-read `config.toml` without a restart → `Response.ConfigReloaded`. A file that does not
+    /// parse is `InvalidRequest` and the running configuration stays; a key the daemon reads only
+    /// while it starts keeps its running value and is named. A person's action:
+    /// `PreconditionFailed` from a live agent session.
+    ReloadConfig
+    /// Add a project directory → `Ack`; `ProjectAdded` broadcast.
+    AddProject { path: str }
+    /// Add a project directory to an organizational group → `Ack`.
+    AddProjectToGroup { path: str, project_group_id: Id }
+    /// Create a named organizational group → `Ack`; `ProjectGroupCreated` broadcast.
+    CreateProjectGroup { name: str }
+    /// Rename an organizational group → `Ack`; `ProjectGroupUpdated` broadcast.
+    RenameProjectGroup { project_group_id: Id, name: str }
+    /// Remove an organizational group → `Ack`; its projects move to General.
+    RemoveProjectGroup { project_group_id: Id }
+    /// Move a project between organizational groups, or to General → `Ack`.
+    MoveProject { project_id: Id, project_group_id: Option<Id> }
+    /// Remove a project subject to `policy` → `Ack`.
+    RemoveProject { project_id: Id, policy: RemoveProjectPolicy }
+    /// Re-detect git root, branch and worktrees for a project → `Ack`.
+    RefreshProject { project_id: Id }
+    /// Rename a project → `Ack`; `ProjectUpdated` broadcast.
+    RenameProject { project_id: Id, name: str }
+    /// Set or clear a project's icon → `Ack`; `ProjectUpdated` broadcast.
+    SetProjectIcon { project_id: Id, icon: Option<str> }
+    /// Set or clear the picture that stands for a project → `Ack`; `ProjectUpdated` broadcast.
+    SetProjectIconImage { project_id: Id, path: Option<str> }
+    /// List a project's workspaces → `Response.Workspaces`.
+    ListWorkspaces { project_id: Id }
+    /// Create a managed git worktree → `Ack`; `WorkspaceCreated`.
+    CreateWorktree {
+        project_id: Id
+        branch: str
+        base: Option<str>
+        name: Option<str>
+    }
+    /// Remove a worktree → `Ack`; `WorkspaceRemoved`.
+    RemoveWorktree { workspace_id: Id, force: bool }
+    /// Set or clear a workspace's human label → `Ack`; `WorkspaceUpdated`.
+    RenameWorkspace { workspace_id: Id, display_name: Option<str> }
+    /// Recompute git status for a workspace on demand → `Ack`; `WorkspaceUpdated`.
+    RefreshWorkspaceStatus { workspace_id: Id }
+    /// Every local and remote-tracking branch of a project → `Response.Branches`.
+    ListBranches { project_id: Id }
+    /// Fetch a remote in the background → `Ack` **immediately**; `RemoteRefsUpdated` when it
+    /// finishes.
+    FetchRemote { project_id: Id, remote: Option<str> }
+    /// Working-tree status + bounded patch for a workspace → `Response.ChangeContext`.
+    GetChangeContext { workspace_id: Id }
+    /// Read one checkout's uncommitted changes as a patch per file → `Response.WorkspaceDiff`.
+    GetWorkspaceDiff { workspace_id: Id, context_lines: Option<u32> }
+    /// What one session changed since it started → `Response.SessionChanges`.
+    GetSessionChanges { session_id: Id }
+    /// One checkout's branch against the branch a pull request would target →
+    /// `Response.BranchCompare`.
+    GetBranchCompare { workspace_id: Id, base: Option<str>, context_lines: Option<u32> }
+    /// Plain text off a session's terminal → `Response.SessionTranscript`.
+    GetSessionTranscript { session_id: Id, max_lines: Option<u32>, max_bytes: Option<u32> }
+    /// An agent session's conversation as chat turns → `Response.SessionConversation`.
+    GetSessionConversation { session_id: Id, max_turns: Option<u32>, max_bytes: Option<u32> }
+    /// A discovered agent run's conversation as plain text → `Response.ExternalTranscript`.
+    GetExternalTranscript {
+        session_id: str
+        provider: str
+        profile_id: Option<Id>
+        max_turns: Option<u32>
+        max_bytes: Option<u32>
+    }
+    /// Discovered runs, each with whether a process still owns it → `Response.ExternalSessions`.
+    ListExternalSessions {
+        project_id: Option<Id> = .None
+    }
+    /// Resume a discovered run inside Forge as an agent session → `Response.SessionCreated`.
+    AdoptExternalSession {
+        session_id: str
+        provider: str
+        profile_id: Option<Id>
+        title: Option<str> = .None
+        force: bool = false
+    }
+    /// Remove a discovered agent run's transcript from disk → `Response.Ack`.
+    DeleteExternalSession { session_id: str, provider: str, profile_id: Option<Id> }
+    /// Replace this connection's non-recursive directory watches; empty directories stop them.
+    WatchFiles { workspace_id: Id, directories: Vec<str> }
+    /// List files under a workspace → `Response.FileTree`.
+    ListFiles { workspace_id: Id }
+    /// Immediate children on disk → `Response.DirectoryListing`. Local and synchronous; dependency
+    /// directories and `.git` are omitted.
+    ListDirectory { workspace_id: Id, path: str }
+    /// Read one file → `Response.FileContents`.
+    ReadFile { workspace_id: Id, path: str }
+    /// Read one image → `Response.ImageContents`.
+    ReadImage { workspace_id: Id, path: str }
+    /// Write one file → `Ack`, conditioned on `expected_revision`.
+    WriteFile {
+        workspace_id: Id
+        path: str
+        text: str
+        expected_revision: str
+    }
+    /// Create an empty file or a directory → `Ack` (ADR-012).
+    CreatePath { workspace_id: Id, path: str, directory: bool }
+    /// Move one path to another inside the same checkout → `Ack` (ADR-012).
+    RenamePath { workspace_id: Id, from: str, to: str }
+    /// Delete one path, recursively for a directory → `Ack` (ADR-012).
+    DeletePath { workspace_id: Id, path: str }
+    /// Copy one file to a new path inside the same checkout → `Ack` (ADR-012).
+    CopyPath { workspace_id: Id, from: str, to: str }
+    /// Search files by name or content → `Response.SearchResults`.
+    SearchFiles {
+        workspace_id: Id
+        query: str
+        kind: SearchKind
+        limit: Option<u32>
+    }
+    /// Ask the `[commit_message]` agent CLI to draft a commit message from the checkout's
+    /// uncommitted changes → `Ack` when the draft starts; the text or the failure arrives as
+    /// `DaemonEvent.CommitMessageDrafted`.
+    DraftCommitMessage { workspace_id: Id }
+    /// Read a checkout's stopped rebase/merge/cherry-pick state → `Response.RebaseState`.
+    GetRebaseState { workspace_id: Id }
+    /// Continue the stopped operation (`rebase --continue` and its siblings) →
+    /// `Response.RebaseState` with what git left behind.
+    ContinueRebase { workspace_id: Id }
+    /// Abort the stopped operation, restoring the branch git started from → `Ack`;
+    /// `WorkspaceUpdated`.
+    AbortRebase { workspace_id: Id }
+    /// Stage resolved paths (`git add --`) so a continue can move → `Response.RebaseState` read
+    /// back after the write.
+    MarkConflictResolved { workspace_id: Id, paths: Vec<str> }
+    /// Stage all changes in the workspace and create a local commit → `Ack`; `WorkspaceUpdated`.
+    /// Does **not** push.
+    CreateCommit { workspace_id: Id, message: str }
+    /// Push the current branch and open a GitHub pull request → `Ack` immediately;
+    /// `DaemonEvent.PullRequestOpened` when done.
+    CreatePullRequest {
+        workspace_id: Id
+        title: str
+        body: str
+        base: Option<str>
+    }
+    /// Commit every uncommitted change once, on a new branch when the checkout is on its default,
+    /// then push and open the pull request → `Ack` immediately; `DaemonEvent.PullRequestOpened`
+    /// when done.
+    CommitAndOpenPullRequest {
+        workspace_id: Id
+        commit: CommitPlan
+        title: str
+        body: str
+        base: Option<str>
+    }
+    /// An agent session hands back the pull request it was asked to write → `Ack`;
+    /// `DaemonEvent.PullRequestDraftReady` follows.
+    SubmitPullRequestDraft { session_id: Id, draft: PullRequestDraft }
+    /// Have an agent draft the pull request in the background, then commit, push and open it →
+    /// `Ack` immediately; `DaemonEvent.PullRequestOpened` when it is open or has failed.
+    OpenPullRequestWithAgent {
+        workspace_id: Id
+        provider_id: str
+        profile_id: Option<Id> = .None
+        draft: bool = false
+    }
+    /// Start a structured review → `Response.ReviewStarted`; progress and the outcome arrive as
+    /// `DaemonEvent.ReviewUpdated`.
+    StartReview {
+        target: ReviewTarget
+        tier: Option<Tier> = .None
+        provider: Option<str> = .None
+        profile_id: Option<Id> = .None
+        preset: Option<str> = .None
+        instructions: Option<str> = .None
+        model: Option<str> = .None
+        effort: Option<str> = .None
+        reviewers: ReviewerOptions = ReviewerOptions {}
+    }
+    /// Save the source under the run's directory and launch its drafter →
+    /// `Response.SpecRunStarted`, then `SpecRunUpdated` broadcasts.
+    StartSpecRun {
+        workspace_id: Id
+        name: str
+        source: SpecRunSource
+        planner: AgentPick
+        coder: AgentPick
+        options: SpecOptions
+        draft: Option<DocKind> = .None
+    }
+    /// A run agent hands over its spec, research, plan or early exit →
+    /// `Response.SpecArtifactSaved`. Validated before it is kept; `InvalidRequest` lists every
+    /// reason. `spec_run_id: None` is the caller's run.
+    SaveSpecArtifact {
+        spec_run_id: Option<Id> = .None
+        caller_session_id: Option<Id>
+        kind: SpecArtifactKind
+        content: str
+        artifact_url: Option<str> = .None
+    }
+    /// The planner's report, written once per G3 → `Ack`; validated against the approved spec, the
+    /// reviewed diff and this round's checks.
+    SubmitSpecReport {
+        spec_run_id: Option<Id> = .None
+        caller_session_id: Option<Id>
+        content: str
+        artifact_url: Option<str> = .None
+    }
+    /// The planner's verdict on a reviewed round → `Ack`: findings start another coder attempt
+    /// (`PreconditionFailed` past the run's rounds); none accepts the current task and starts the
+    /// next one.
+    SpecRound {
+        spec_run_id: Option<Id> = .None
+        caller_session_id: Option<Id>
+        findings: Option<str> = .None
+    }
+    /// A person passes, sends back or rejects a gate → `Ack`. Refused for any live agent session;
+    /// `Conflict` when the run is not at `gate`.
+    SpecGate {
+        spec_run_id: Id
+        caller_session_id: Option<Id>
+        gate: GateKind
+        decision: GateDecision
+    }
+    /// One run with its spec, plan and report → `Response.SpecRun`. Local read.
+    GetSpecRun { spec_run_id: Id }
+    /// The workspace's `.forge/review/` rules and presets → `Response.ReviewConfig`. Local read of
+    /// the working tree; `NotFound` for an unknown workspace.
+    GetReviewConfig { workspace_id: Id }
+    /// Stop a queued or running review and its reviewer session → `Ack`.
+    CancelReview { review_id: Id }
+    /// One run and its findings → `Response.Review`. Local read.
+    GetReview { review_id: Id }
+    /// A workspace's runs, newest first, without findings → `Response.Reviews`.
+    ListReviews { workspace_id: Id, limit: u32 }
+    /// Exactly the range a run reviewed → `Response.WorkspaceDiff`: a pull request's merge base to
+    /// its head, or a workspace's merge base to its `tree_oid`. Local read, never the network.
+    /// `NotFound` for an unknown review, `InvalidRequest` for a run with no diff yet or no kept
+    /// tree.
+    GetReviewDiff { review_id: Id }
+    /// → `Ack`. `InvalidRequest` for a reason over 1024 bytes or on anything but a false positive.
+    /// `NotFound` for an unknown review or finding.
+    SetFindingDecision {
+        review_id: Id
+        finding_id: u32
+        decision: Option<FindingDecision>
+        reason: Option<str>
+    }
+    /// 👍 or 👎, `None` clearing it → `Ack`. `NotFound` for an unknown review or finding.
+    SetFindingFeedback { review_id: Id, finding_id: u32, reaction: Option<FindingReaction> }
+    /// Lift one of `ReviewSettings.suppressions` → `Ack`: a fingerprint's dismissals are deleted; a
+    /// rule's or category's stop counting toward it and leave each finding dismissed.
+    ClearReviewSuppression { workspace_id: Id, suppression: ReviewSuppression }
+    /// One kind of diagram for exactly the range `review_id` reviewed, drawn from the current graph
+    /// and not stored → `Response.ReviewDiagram`.
+    GetReviewDiagram { review_id: Id, kind: DiagramKind }
+    /// The workspace's project's knowledge base, the two derived files included → `Response.Kb`.
+    /// Local read.
+    GetKb { workspace_id: Id }
+    /// A person's `architecture.md` or `patterns.json` (a JSON list of strings) → `Ack`. A derived
+    /// file, or one over its cap, is `InvalidRequest`.
+    UpdateKbEntry { workspace_id: Id, file: str, content: str }
+    /// Every stored entry of `file` → `Ack`.
+    ClearKbEntry { workspace_id: Id, file: str }
+    /// The four files as one Markdown document → `Response.KbExport`.
+    ExportKb { workspace_id: Id }
+    /// Forge Review's latency, graph, hypothesis-coverage, knowledge-base and sandbox-checks
+    /// numbers, for one workspace or every one → `Response.ReviewStats`. Local read.
+    GetReviewStats {
+        workspace_id: Option<Id> = .None
+    }
+    /// Send a workspace review's standing findings to a new writable agent, review again, and
+    /// repeat until a review finds nothing or `max_iterations` (default 3, at most 10) reviews ran
+    /// → `FixLoopStarted`, then `FixLoopUpdated` events. Never commits. A person's request only:
+    /// `PreconditionFailed` from a live agent session, `InvalidRequest` for a pull-request review,
+    /// `Conflict` while one runs.
+    StartFixLoop {
+        review_id: Id
+        max_iterations: Option<u32> = .None
+        provider: Option<str> = .None
+        profile_id: Option<Id> = .None
+    }
+    /// Stop a workspace's fix loop → `Ack`; `NotFound` when none runs.
+    CancelFixLoop { workspace_id: Id }
+    /// Run `.forge/review/checks.toml`'s sandbox checks (or one) in the checkout →
+    /// `Response.SandboxChecksStarted`, then `DaemonEvent.SandboxChecksFinished`. `Conflict` while
+    /// one runs for the workspace.
+    RunSandboxChecks {
+        workspace_id: Id
+        target: Option<str> = .None
+    }
+    /// One sandbox run → `Response.SandboxChecks`. Local read.
+    GetSandboxChecks { sandbox_run_id: str }
+    /// Let sandbox checks run the workspace's `checks.toml` for its project while the file hashes
+    /// to `file_hash` → `Ack`. `PreconditionFailed` when it no longer does or a live agent session
+    /// asks, `NotFound` without a file, `InvalidRequest` for a bad one.
+    ApproveSandboxChecks { workspace_id: Id, file_hash: str }
+    /// Bring the workspace's project graph up to date from its checkout → `Response.GraphRebuilt`.
+    /// `full` re-parses every file. Local, synchronous.
+    RebuildGraph {
+        workspace_id: Id
+        full: bool = false
+    }
+    /// One query over the project's stored graph → `Response.GraphNodes`, or
+    /// `Response.GraphIndexing` while a project with none builds its first.
+    QueryGraph { workspace_id: Id, query: GraphQuery }
+    /// The project's graph as text → `Response.GraphExport`, at most 2 000 nodes;
+    /// `Response.GraphIndexing` like `QueryGraph`.
+    ExportGraph { workspace_id: Id, format: GraphFormat }
+    /// Create a plain shell session → `Response.SessionCreated`; the `SessionCreated` event
+    /// follows.
+    CreateShellSession {
+        workspace_id: Id
+        parent: Option<Id>
+        role: SessionRole
+        title: Option<str> = .None
+    }
+    /// Start the provider's ordinary interactive session, with no prompt, in Forge's review-pack
+    /// directory → `Response.SessionCreated`. The person answers the provider's own trust question
+    /// there once per account, which covers every pack Forge Review later adds below it; Forge
+    /// writes nothing into the provider's configuration. Refused for a provider that takes no pack
+    /// (`AgentDescriptor.structured_review`).
+    TrustReviewPacks {
+        workspace_id: Id
+        provider_id: str
+        profile_id: Option<Id> = .None
+    }
+    /// Create an agent CLI session → `Response.SessionCreated`; the `SessionCreated` event follows.
+    CreateAgentSession {
+        workspace_id: Id
+        provider_id: str
+        profile_id: Option<Id>
+        parent: Option<Id>
+        role: SessionRole
+        resume: Option<str>
+        initial_prompt: Option<str>
+        read_only: bool = false
+        model: Option<str> = .None
+        effort: Option<str> = .None
+        title: Option<str> = .None
+    }
+    /// Paste bounded text into an agent; automatic submission requires hook-confirmed idle.
+    SendSessionPrompt {
+        caller_session_id: Option<Id> = .None
+        session_id: Id
+        text: str
+        submit: bool = true
+        when: PromptDelivery = PromptDelivery.IfIdle
+    }
+    /// Type one command line into a live shell session and submit it → `Response.PromptDelivery`.
+    SendShellCommand {
+        caller_session_id: Option<Id> = .None
+        session_id: Id
+        command: str
+    }
+    /// Open a file in a daemon-supervised `forge-editor` process → `SessionCreated`; buffer state
+    /// arrives as `SessionUpdated`.
+    CreateEditorSession {
+        workspace_id: Id
+        path: str
+        line: Option<u32>
+        read_only: bool = false
+        autosave: bool = false
+    }
+    /// Turn saving-on-a-pause on or off for a live editor session → `Ack`.
+    SetEditorAutosave { session_id: Id, autosave: bool }
+    /// Move the caret in a live editor session → `Ack`.
+    RevealInEditorSession { session_id: Id, line: u32, column: Option<u32> }
+    /// What the person did in a DOM editor surface → `Ack`.
+    SendEditorInput { session_id: Id, events: Vec<EditorInputEvent> }
+    /// Which lines a DOM editor surface is showing → `Ack`.
+    SetEditorView { session_id: Id, first_line: u32, line_count: u32 }
+    /// Drive an editor session's find panel → `Ack`.
+    EditorFind { session_id: Id, command: EditorFindCommand }
+    /// The two sides of a refused editor save → `EditorConflict`.
+    GetEditorConflict { session_id: Id }
+    /// Reload an editor's buffer from disk, discarding the draft → `Ack`.
+    ReloadEditorBuffer { session_id: Id }
+    /// Write the editor's draft over whatever is on disk now → `Ack`.
+    OverwriteEditorBuffer { session_id: Id }
+    /// Create a child session under a parent, choosing its workspace via `workspace_policy` →
+    /// `Response.SessionCreated`; the `SessionCreated` event follows.
+    CreateChildSession {
+        parent_session_id: Id
+        kind: SessionKind
+        provider_id: Option<str>
+        profile_id: Option<Id>
+        role: SessionRole
+        workspace_policy: ChildWorkspacePolicy
+        initial_prompt: Option<str>
+    }
+    /// Kill a session's process (SIGKILL semantics) → `Ack`; `SessionUpdated`. A live `Task` is
+    /// then closed once it exits (`SessionRemoved`): its exited row would rerun the action when
+    /// opened.
+    KillSession { session_id: Id }
+    /// Close (remove) a session; rejected while active without a kill → `Ack`.
+    CloseSession { session_id: Id }
+    /// Restart a terminal/exited session → `Ack`; `SessionUpdated`.
+    RestartSession { session_id: Id }
+    /// Set or clear the user title; `None` clears it, falling back to the terminal title → `Ack`;
+    /// `SessionUpdated`.
+    RenameSession { session_id: Id, title: Option<str> }
+    /// Change a session's role tag → `Ack`; `SessionUpdated`.
+    SetSessionRole { session_id: Id, role: SessionRole }
+    /// Persist a context envelope → `Ack`.
+    CreateContextEnvelope { envelope: ContextEnvelope }
+    /// Deliver context to an existing session, or spawn a child that starts with it → `Ack` when
+    /// targeting an existing session; `Response.SessionCreated` when spawning.
+    SendContext {
+        source_session_id: Id
+        target_session_id: Option<Id>
+        spawn: Option<SendContextSpawn>
+        summary: Option<str>
+        instructions: Option<str>
+        include_transcript: bool = false
+        max_transcript_bytes: Option<u32>
+    }
+    /// Envelopes where `session_id` is the source or the target → `Response.ContextEnvelopes`.
+    ListContextEnvelopes { session_id: Id }
+    /// Subscribe to a terminal and fetch its snapshot → `Response.AttachAck`.
+    AttachTerminal { terminal_id: Id, size: PtySize }
+    /// Unsubscribe from a terminal → `Ack`.
+    DetachTerminal { terminal_id: Id }
+    /// Write raw input bytes to a terminal's PTY → `Ack`.
+    WriteTerminalInput { terminal_id: Id, bytes: Vec<u8> }
+    /// Resize a terminal's PTY; last writer wins → `Ack`.
+    ResizeTerminal { terminal_id: Id, size: PtySize }
+    /// Fetch a block of scrollback → `Response.ScrollbackRows`.
+    FetchScrollback { terminal_id: Id, from_line: i64, count: u32 }
+    /// Deliver a signal to a session's process group → `Ack`.
+    SendSignal {
+        session_id: Id
+        signal: Signal
+        foreground: bool = false
+    }
+    /// List agent providers with detection state → `Response.Providers`.
+    ListAgentProviders
+    /// Read the account usage every installed provider reports → `Response.ProviderUsage`.
+    /// Providers that declare no usage probe are simply absent from the answer.
+    ListProviderUsage
+    /// Aggregate what the agents on this machine have actually spent, read from their own
+    /// transcripts → `Response.UsageAnalytics`.
+    GetUsageAnalytics { window_days: Option<u16> }
+    /// Re-capture the shell environment and re-run detection for one provider, or all when `None` →
+    /// `Ack` when the work starts; the results arrive as `AgentDetectionChanged`. Requests during a
+    /// refresh coalesce into one more full pass.
+    RefreshAgentDetection { provider_id: Option<str> }
+    /// Override (or clear, with `None`) a provider's executable path → `Ack`.
+    SetProviderExecutable { provider_id: str, path: Option<str> }
+    /// Create a launch profile, or replace one with the same id → `Ack`; `AgentProfilesChanged`.
+    SaveAgentProfile { profile: AgentProfile }
+    /// Delete a launch profile → `Ack`; `AgentProfilesChanged`.
+    RemoveAgentProfile { profile_id: Id }
+    /// Actions the workspace's own files suggest, and what its `.forge/actions.toml` offers for
+    /// import → `ActionSuggestions`.
+    SuggestActions { workspace_id: Id }
+    /// Replace a project's whole action set → `Ack`; `ProjectActionsChanged`.
+    SetProjectActions { project_id: Id, actions: Vec<ProjectAction> }
+    /// Run an action in a workspace of its project → `SessionCreated`, or `ActionQueued` while its
+    /// dependencies come up, or `ActionAlreadyRunning` when a single-instance action is already
+    /// live there.
+    RunAction { workspace_id: Id, action_id: Id }
+    /// Ignored paths a project could share → `ShareCandidates`.
+    DetectShareCandidates { project_id: Id }
+    /// Replace a project's whole rule set → `Ack`; `ProjectSharesChanged`.
+    SetProjectShares { project_id: Id, rules: Vec<ShareRule> }
+    /// Drop one rule and say what happens to what it already wrote → `SharePlan` (what the cleanup
+    /// did); `ProjectSharesChanged`.
+    RemoveShareRule { project_id: Id, rule_id: Id, cleanup: ShareCleanup }
+    /// What applying the project's rules to this workspace would do → `SharePlan`. Writes nothing.
+    PreviewShares { workspace_id: Id }
+    /// Per-rule state of one workspace → `ShareStatus`.
+    GetShareStatus { workspace_id: Id }
+    /// Apply the project's rules to a workspace → `Ack` when the work *starts*; the outcome arrives
+    /// as `SharesApplied`.
+    ApplyShares { workspace_id: Id, only: Option<Vec<Id>> }
+    /// Move a real file into the project's shared store and leave a symlink in its place → `Ack`;
+    /// `ProjectSharesChanged`.
+    AdoptIntoShareStore { project_id: Id, path: str }
+    /// Copy a store file back into a workspace as a real file → `Ack`.
+    MaterializeFromShareStore { project_id: Id, path: str, workspace_id: Option<Id> }
+    /// A project's worktree-ignore rules → `WorktreeIgnores`.
+    ListWorktreeIgnores { project_id: Id }
+    /// Replace a project's whole ignore set → `Ack`; `ProjectWorktreeIgnoresChanged`, then a rescan
+    /// that drops the rows the new rules cover.
+    SetWorktreeIgnores { project_id: Id, rules: Vec<WorktreeIgnore> }
+    /// Reachability is the handshake. This is the ledger's limits and whether it is on.
+    OrchestrationStatus
+    CreateRun {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        project_id: Id
+        objective: str
+        controller: ControllerSpec
+        integration: IntegrationPlacement
+        base: Option<str>
+        parent_attempt_id: Option<Id>
+    }
+    ListRuns { project_id: Option<Id>, active_only: bool }
+    GetRun { run_id: Id }
+    UpdateRunBrief {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        brief: str
+        expected_version: u64
+    }
+    CloseRun {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        cancel: bool
+        cleanup: bool
+        pull_request: Option<CloseRunPullRequest>
+    }
+    ResumeRun {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        provider_id: str
+        profile_id: Option<Id>
+    }
+    CreateTask {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        title: str
+        spec: str
+        acceptance: str
+        after: Vec<Id>
+        mode: WorkMode
+        allow_subruns: bool
+    }
+    StartAttempt {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        task_id: Id
+        provider_id: str
+        profile_id: Option<Id>
+        placement: AttemptPlacement
+        branch: Option<str>
+    }
+    /// Add and start share one receipt when `request_id` is set.
+    RunTask {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        title: str
+        spec: str
+        acceptance: str
+        after: Vec<Id>
+        mode: WorkMode
+        allow_subruns: bool
+        provider_id: str
+        profile_id: Option<Id>
+        placement: AttemptPlacement
+        branch: Option<str>
+    }
+    ReportAttempt {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        attempt_id: Id
+        outcome: ReportOutcome
+        summary: str
+        verification: Option<str>
+        result_file: Option<str>
+    }
+    DecideTask {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        task_id: Id
+        expected_revision: u64
+        decision: TaskDecision
+        retry_provider_id: Option<str>
+        retry_profile_id: Option<Id>
+    }
+    IntegrateTask {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        task_id: Id
+        how: IntegrateHow
+    }
+    CleanupTask {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        task_id: Id
+        keep_worktree: bool
+    }
+    ReviewTask { task_id: Id, patch: bool }
+    PostMessage {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        address: str
+        kind: ContextKind
+        body: str
+        in_reply_to: Option<Id>
+    }
+    ReadInbox {
+        session_id: Option<Id>
+        run_id: Option<Id>
+        unread_only: bool
+        limit: u32
+        ack: Vec<Id>
+    }
+    /// Connection-scoped. The server records it; the core does not.
+    WatchInbox { session_id: Option<Id>, run_id: Option<Id> }
+    SubscribeSession { caller_session_id: Id, session_id: Id, events: Vec<SessionEvent> }
+    UnsubscribeSession { caller_session_id: Id, session_id: Id }
+    ListSessionSubscriptions { caller_session_id: Id }
+    ListRunState { run_id: Id, prefix: Option<str> }
+    GetRunState { run_id: Id, key: str }
+    SetRunState {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        key: str
+        value_json: str
+        expected_version: u64
+    }
+    DeleteRunState {
+        request_id: Option<str>
+        caller_session_id: Option<Id>
+        run_id: Id
+        key: str
+        expected_version: u64
+    }
+    /// Runtime-only and always safe to call. Only a spec run whose agent starts or stops waiting
+    /// writes its row, on the spec runs' own connection.
+    ReportAgentActivity {
+        session_id: Id
+        state: ActivityState
+        source: str
+        question: bool = false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionEvent {
+    Idle
+    Waiting
+    Exit
+}
+
+@derive(Eq, Show)
+pub struct SessionSubscription {
+    pub session_id: Id
+    pub events: Vec<SessionEvent>
+}
+
+@derive(Copy, Eq, Show)
+pub enum PromptDelivery {
+    Now
+    IfIdle
+    Queue
+    Unknown
+}
+
+/// Pull request opened from `run close`, after cleanup is decided.
+@derive(Eq, Show)
+pub struct CloseRunPullRequest {
+    pub title: str
+    pub body: str
+    pub draft: bool
+    pub base: Option<str>
+}
+
+/// How an accepted task branch meets the integration worktree.
+@derive(Copy, Eq, Show)
+pub enum IntegrateHow {
+    Merge { squash: bool }
+    Continue
+    Abort
+    Unrecognized
+}
+
+// ---- Wire
+
+impl Wire for RemoveProjectPolicy {
+    fn write(x: RemoveProjectPolicy, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .KeepEverything => put_unit(mut w, "KeepEverything")?
+            .KillSessionsKeepWorktrees => put_unit(mut w, "KillSessionsKeepWorktrees")?
+            .KillSessionsRemoveManagedWorktrees => put_unit(mut w, "KillSessionsRemoveManagedWorktrees")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> RemoveProjectPolicy fails { WireError } {
+        let v = variant(d, n, "RemoveProjectPolicy")?
+        match v.name {
+            "KeepEverything" => {
+                unit_payload(d, v, v.name)?
+                .KeepEverything
+            }
+            "KillSessionsKeepWorktrees" => {
+                unit_payload(d, v, v.name)?
+                .KillSessionsKeepWorktrees
+            }
+            "KillSessionsRemoveManagedWorktrees" => {
+                unit_payload(d, v, v.name)?
+                .KillSessionsRemoveManagedWorktrees
+            }
+            _ => fail unknown_variant("RemoveProjectPolicy", v.name)
+        }
+    }
+}
+
+impl Wire for SendContextSpawn {
+    fn write(x: SendContextSpawn, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "kind", x.kind)?
+        put(mut w, "provider_id", x.provider_id)?
+        put(mut w, "profile_id", x.profile_id)?
+        put(mut w, "role", x.role)?
+        put(mut w, "workspace_policy", x.workspace_policy)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SendContextSpawn fails { WireError } {
+        expect_struct(d, n, "SendContextSpawn", 5)?
+        SendContextSpawn {
+            kind: req(d, n, "kind", 0)?
+            provider_id: opt(d, n, "provider_id", 1)?
+            profile_id: opt(d, n, "profile_id", 2)?
+            role: req(d, n, "role", 3)?
+            workspace_policy: req(d, n, "workspace_policy", 4)?
+        }
+    }
+}
+
+impl Wire for Signal {
+    fn write(x: Signal, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .SigInt => put_unit(mut w, "SigInt")?
+            .SigTerm => put_unit(mut w, "SigTerm")?
+            .SigHup => put_unit(mut w, "SigHup")?
+            .SigKill => put_unit(mut w, "SigKill")?
+            .Unknown => put_unit(mut w, "Unknown")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Signal fails { WireError } {
+        let v = variant(d, n, "Signal")?
+        match v.name {
+            "SigInt" => {
+                unit_payload(d, v, v.name)?
+                .SigInt
+            }
+            "SigTerm" => {
+                unit_payload(d, v, v.name)?
+                .SigTerm
+            }
+            "SigHup" => {
+                unit_payload(d, v, v.name)?
+                .SigHup
+            }
+            "SigKill" => {
+                unit_payload(d, v, v.name)?
+                .SigKill
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unknown
+            }
+        }
+    }
+}
+
+impl Wire for Request {
+    fn write(x: Request, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .GetSnapshot => put_unit(mut w, "GetSnapshot")?
+            .StopDaemon { kill_sessions } => {
+                put_variant(mut w, "StopDaemon")?
+                put_struct(mut w, 1)
+                put(mut w, "kill_sessions", kill_sessions)?
+            }
+            .FactoryReset => put_unit(mut w, "FactoryReset")?
+            .GetAppState { key } => {
+                put_variant(mut w, "GetAppState")?
+                put_struct(mut w, 1)
+                put(mut w, "key", key)?
+            }
+            .SetAppState { key, value } => {
+                put_variant(mut w, "SetAppState")?
+                put_struct(mut w, 2)
+                put(mut w, "key", key)?
+                put(mut w, "value", value)?
+            }
+            .RefreshPullRequests { force, project_id } => {
+                put_variant(mut w, "RefreshPullRequests")?
+                put_struct(mut w, 2)
+                put(mut w, "force", force)?
+                put(mut w, "project_id", project_id)?
+            }
+            .GetPullRequestMergeContext { host, repository, number } => {
+                put_variant(mut w, "GetPullRequestMergeContext")?
+                put_struct(mut w, 3)
+                put(mut w, "host", host)?
+                put(mut w, "repository", repository)?
+                put(mut w, "number", number)?
+            }
+            .MergePullRequest {
+                host
+                repository
+                number
+                method
+                subject
+                body
+                head_oid
+                delete_branch
+            } => {
+                put_variant(mut w, "MergePullRequest")?
+                put_struct(mut w, 8)
+                put(mut w, "host", host)?
+                put(mut w, "repository", repository)?
+                put(mut w, "number", number)?
+                put(mut w, "method", method)?
+                put(mut w, "subject", subject)?
+                put(mut w, "body", body)?
+                put(mut w, "head_oid", head_oid)?
+                put(mut w, "delete_branch", delete_branch)?
+            }
+            .FetchPullRequest { host, repository, number } => {
+                put_variant(mut w, "FetchPullRequest")?
+                put_struct(mut w, 3)
+                put(mut w, "host", host)?
+                put(mut w, "repository", repository)?
+                put(mut w, "number", number)?
+            }
+            .GetStats => put_unit(mut w, "GetStats")?
+            .GetPaths => put_unit(mut w, "GetPaths")?
+            .GetConfig => put_unit(mut w, "GetConfig")?
+            .ReloadConfig => put_unit(mut w, "ReloadConfig")?
+            .AddProject { path } => {
+                put_variant(mut w, "AddProject")?
+                put_struct(mut w, 1)
+                put(mut w, "path", path)?
+            }
+            .AddProjectToGroup { path, project_group_id } => {
+                put_variant(mut w, "AddProjectToGroup")?
+                put_struct(mut w, 2)
+                put(mut w, "path", path)?
+                put(mut w, "project_group_id", project_group_id)?
+            }
+            .CreateProjectGroup { name } => {
+                put_variant(mut w, "CreateProjectGroup")?
+                put_struct(mut w, 1)
+                put(mut w, "name", name)?
+            }
+            .RenameProjectGroup { project_group_id, name } => {
+                put_variant(mut w, "RenameProjectGroup")?
+                put_struct(mut w, 2)
+                put(mut w, "project_group_id", project_group_id)?
+                put(mut w, "name", name)?
+            }
+            .RemoveProjectGroup { project_group_id } => {
+                put_variant(mut w, "RemoveProjectGroup")?
+                put_struct(mut w, 1)
+                put(mut w, "project_group_id", project_group_id)?
+            }
+            .MoveProject { project_id, project_group_id } => {
+                put_variant(mut w, "MoveProject")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "project_group_id", project_group_id)?
+            }
+            .RemoveProject { project_id, policy } => {
+                put_variant(mut w, "RemoveProject")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "policy", policy)?
+            }
+            .RefreshProject { project_id } => {
+                put_variant(mut w, "RefreshProject")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .RenameProject { project_id, name } => {
+                put_variant(mut w, "RenameProject")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "name", name)?
+            }
+            .SetProjectIcon { project_id, icon } => {
+                put_variant(mut w, "SetProjectIcon")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "icon", icon)?
+            }
+            .SetProjectIconImage { project_id, path } => {
+                put_variant(mut w, "SetProjectIconImage")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "path", path)?
+            }
+            .ListWorkspaces { project_id } => {
+                put_variant(mut w, "ListWorkspaces")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .CreateWorktree { project_id, branch, base, name } => {
+                put_variant(mut w, "CreateWorktree")?
+                put_struct(mut w, 4)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "branch", branch)?
+                put(mut w, "base", base)?
+                put(mut w, "name", name)?
+            }
+            .RemoveWorktree { workspace_id, force } => {
+                put_variant(mut w, "RemoveWorktree")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "force", force)?
+            }
+            .RenameWorkspace { workspace_id, display_name } => {
+                put_variant(mut w, "RenameWorkspace")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "display_name", display_name)?
+            }
+            .RefreshWorkspaceStatus { workspace_id } => {
+                put_variant(mut w, "RefreshWorkspaceStatus")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .ListBranches { project_id } => {
+                put_variant(mut w, "ListBranches")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .FetchRemote { project_id, remote } => {
+                put_variant(mut w, "FetchRemote")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "remote", remote)?
+            }
+            .GetChangeContext { workspace_id } => {
+                put_variant(mut w, "GetChangeContext")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .GetWorkspaceDiff { workspace_id, context_lines } => {
+                put_variant(mut w, "GetWorkspaceDiff")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "context_lines", context_lines)?
+            }
+            .GetSessionChanges { session_id } => {
+                put_variant(mut w, "GetSessionChanges")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .GetBranchCompare { workspace_id, base, context_lines } => {
+                put_variant(mut w, "GetBranchCompare")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "base", base)?
+                put(mut w, "context_lines", context_lines)?
+            }
+            .GetSessionTranscript { session_id, max_lines, max_bytes } => {
+                put_variant(mut w, "GetSessionTranscript")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "max_lines", max_lines)?
+                put(mut w, "max_bytes", max_bytes)?
+            }
+            .GetSessionConversation { session_id, max_turns, max_bytes } => {
+                put_variant(mut w, "GetSessionConversation")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "max_turns", max_turns)?
+                put(mut w, "max_bytes", max_bytes)?
+            }
+            .GetExternalTranscript { session_id, provider, profile_id, max_turns, max_bytes } => {
+                put_variant(mut w, "GetExternalTranscript")?
+                put_struct(mut w, 5)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "provider", provider)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "max_turns", max_turns)?
+                put(mut w, "max_bytes", max_bytes)?
+            }
+            .ListExternalSessions { project_id } => {
+                put_variant(mut w, "ListExternalSessions")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .AdoptExternalSession { session_id, provider, profile_id, title, force } => {
+                put_variant(mut w, "AdoptExternalSession")?
+                put_struct(mut w, 5)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "provider", provider)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "title", title)?
+                put(mut w, "force", force)?
+            }
+            .DeleteExternalSession { session_id, provider, profile_id } => {
+                put_variant(mut w, "DeleteExternalSession")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "provider", provider)?
+                put(mut w, "profile_id", profile_id)?
+            }
+            .WatchFiles { workspace_id, directories } => {
+                put_variant(mut w, "WatchFiles")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "directories", directories)?
+            }
+            .ListFiles { workspace_id } => {
+                put_variant(mut w, "ListFiles")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .ListDirectory { workspace_id, path } => {
+                put_variant(mut w, "ListDirectory")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+            }
+            .ReadFile { workspace_id, path } => {
+                put_variant(mut w, "ReadFile")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+            }
+            .ReadImage { workspace_id, path } => {
+                put_variant(mut w, "ReadImage")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+            }
+            .WriteFile { workspace_id, path, text, expected_revision } => {
+                put_variant(mut w, "WriteFile")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+                put(mut w, "text", text)?
+                put(mut w, "expected_revision", expected_revision)?
+            }
+            .CreatePath { workspace_id, path, directory } => {
+                put_variant(mut w, "CreatePath")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+                put(mut w, "directory", directory)?
+            }
+            .RenamePath { workspace_id, from, to } => {
+                put_variant(mut w, "RenamePath")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "from", from)?
+                put(mut w, "to", to)?
+            }
+            .DeletePath { workspace_id, path } => {
+                put_variant(mut w, "DeletePath")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+            }
+            .CopyPath { workspace_id, from, to } => {
+                put_variant(mut w, "CopyPath")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "from", from)?
+                put(mut w, "to", to)?
+            }
+            .SearchFiles { workspace_id, query, kind, limit } => {
+                put_variant(mut w, "SearchFiles")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "query", query)?
+                put(mut w, "kind", kind)?
+                put(mut w, "limit", limit)?
+            }
+            .DraftCommitMessage { workspace_id } => {
+                put_variant(mut w, "DraftCommitMessage")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .GetRebaseState { workspace_id } => {
+                put_variant(mut w, "GetRebaseState")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .ContinueRebase { workspace_id } => {
+                put_variant(mut w, "ContinueRebase")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .AbortRebase { workspace_id } => {
+                put_variant(mut w, "AbortRebase")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .MarkConflictResolved { workspace_id, paths } => {
+                put_variant(mut w, "MarkConflictResolved")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "paths", paths)?
+            }
+            .CreateCommit { workspace_id, message } => {
+                put_variant(mut w, "CreateCommit")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "message", message)?
+            }
+            .CreatePullRequest { workspace_id, title, body, base } => {
+                put_variant(mut w, "CreatePullRequest")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "title", title)?
+                put(mut w, "body", body)?
+                put(mut w, "base", base)?
+            }
+            .CommitAndOpenPullRequest { workspace_id, commit, title, body, base } => {
+                put_variant(mut w, "CommitAndOpenPullRequest")?
+                put_struct(mut w, 5)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "commit", commit)?
+                put(mut w, "title", title)?
+                put(mut w, "body", body)?
+                put(mut w, "base", base)?
+            }
+            .SubmitPullRequestDraft { session_id, draft } => {
+                put_variant(mut w, "SubmitPullRequestDraft")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "draft", draft)?
+            }
+            .OpenPullRequestWithAgent { workspace_id, provider_id, profile_id, draft } => {
+                put_variant(mut w, "OpenPullRequestWithAgent")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "draft", draft)?
+            }
+            .StartReview {
+                target
+                tier
+                provider
+                profile_id
+                preset
+                instructions
+                model
+                effort
+                reviewers
+            } => {
+                put_variant(mut w, "StartReview")?
+                put_struct(mut w, 9)
+                put(mut w, "target", target)?
+                put(mut w, "tier", tier)?
+                put(mut w, "provider", provider)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "preset", preset)?
+                put(mut w, "instructions", instructions)?
+                put(mut w, "model", model)?
+                put(mut w, "effort", effort)?
+                put(mut w, "reviewers", reviewers)?
+            }
+            .StartSpecRun { workspace_id, name, source, planner, coder, options, draft } => {
+                put_variant(mut w, "StartSpecRun")?
+                put_struct(mut w, 7)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "name", name)?
+                put(mut w, "source", source)?
+                put(mut w, "planner", planner)?
+                put(mut w, "coder", coder)?
+                put(mut w, "options", options)?
+                put(mut w, "draft", draft)?
+            }
+            .SaveSpecArtifact { spec_run_id, caller_session_id, kind, content, artifact_url } => {
+                put_variant(mut w, "SaveSpecArtifact")?
+                put_struct(mut w, 5)
+                put(mut w, "spec_run_id", spec_run_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "kind", kind)?
+                put(mut w, "content", content)?
+                put(mut w, "artifact_url", artifact_url)?
+            }
+            .SubmitSpecReport { spec_run_id, caller_session_id, content, artifact_url } => {
+                put_variant(mut w, "SubmitSpecReport")?
+                put_struct(mut w, 4)
+                put(mut w, "spec_run_id", spec_run_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "content", content)?
+                put(mut w, "artifact_url", artifact_url)?
+            }
+            .SpecRound { spec_run_id, caller_session_id, findings } => {
+                put_variant(mut w, "SpecRound")?
+                put_struct(mut w, 3)
+                put(mut w, "spec_run_id", spec_run_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "findings", findings)?
+            }
+            .SpecGate { spec_run_id, caller_session_id, gate, decision } => {
+                put_variant(mut w, "SpecGate")?
+                put_struct(mut w, 4)
+                put(mut w, "spec_run_id", spec_run_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "gate", gate)?
+                put(mut w, "decision", decision)?
+            }
+            .GetSpecRun { spec_run_id } => {
+                put_variant(mut w, "GetSpecRun")?
+                put_struct(mut w, 1)
+                put(mut w, "spec_run_id", spec_run_id)?
+            }
+            .GetReviewConfig { workspace_id } => {
+                put_variant(mut w, "GetReviewConfig")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .CancelReview { review_id } => {
+                put_variant(mut w, "CancelReview")?
+                put_struct(mut w, 1)
+                put(mut w, "review_id", review_id)?
+            }
+            .GetReview { review_id } => {
+                put_variant(mut w, "GetReview")?
+                put_struct(mut w, 1)
+                put(mut w, "review_id", review_id)?
+            }
+            .ListReviews { workspace_id, limit } => {
+                put_variant(mut w, "ListReviews")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "limit", limit)?
+            }
+            .GetReviewDiff { review_id } => {
+                put_variant(mut w, "GetReviewDiff")?
+                put_struct(mut w, 1)
+                put(mut w, "review_id", review_id)?
+            }
+            .SetFindingDecision { review_id, finding_id, decision, reason } => {
+                put_variant(mut w, "SetFindingDecision")?
+                put_struct(mut w, 4)
+                put(mut w, "review_id", review_id)?
+                put(mut w, "finding_id", finding_id)?
+                put(mut w, "decision", decision)?
+                put(mut w, "reason", reason)?
+            }
+            .SetFindingFeedback { review_id, finding_id, reaction } => {
+                put_variant(mut w, "SetFindingFeedback")?
+                put_struct(mut w, 3)
+                put(mut w, "review_id", review_id)?
+                put(mut w, "finding_id", finding_id)?
+                put(mut w, "reaction", reaction)?
+            }
+            .ClearReviewSuppression { workspace_id, suppression } => {
+                put_variant(mut w, "ClearReviewSuppression")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "suppression", suppression)?
+            }
+            .GetReviewDiagram { review_id, kind } => {
+                put_variant(mut w, "GetReviewDiagram")?
+                put_struct(mut w, 2)
+                put(mut w, "review_id", review_id)?
+                put(mut w, "kind", kind)?
+            }
+            .GetKb { workspace_id } => {
+                put_variant(mut w, "GetKb")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .UpdateKbEntry { workspace_id, file, content } => {
+                put_variant(mut w, "UpdateKbEntry")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "file", file)?
+                put(mut w, "content", content)?
+            }
+            .ClearKbEntry { workspace_id, file } => {
+                put_variant(mut w, "ClearKbEntry")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "file", file)?
+            }
+            .ExportKb { workspace_id } => {
+                put_variant(mut w, "ExportKb")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .GetReviewStats { workspace_id } => {
+                put_variant(mut w, "GetReviewStats")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .StartFixLoop { review_id, max_iterations, provider, profile_id } => {
+                put_variant(mut w, "StartFixLoop")?
+                put_struct(mut w, 4)
+                put(mut w, "review_id", review_id)?
+                put(mut w, "max_iterations", max_iterations)?
+                put(mut w, "provider", provider)?
+                put(mut w, "profile_id", profile_id)?
+            }
+            .CancelFixLoop { workspace_id } => {
+                put_variant(mut w, "CancelFixLoop")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .RunSandboxChecks { workspace_id, target } => {
+                put_variant(mut w, "RunSandboxChecks")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "target", target)?
+            }
+            .GetSandboxChecks { sandbox_run_id } => {
+                put_variant(mut w, "GetSandboxChecks")?
+                put_struct(mut w, 1)
+                put(mut w, "sandbox_run_id", sandbox_run_id)?
+            }
+            .ApproveSandboxChecks { workspace_id, file_hash } => {
+                put_variant(mut w, "ApproveSandboxChecks")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "file_hash", file_hash)?
+            }
+            .RebuildGraph { workspace_id, full } => {
+                put_variant(mut w, "RebuildGraph")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "full", full)?
+            }
+            .QueryGraph { workspace_id, query } => {
+                put_variant(mut w, "QueryGraph")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "query", query)?
+            }
+            .ExportGraph { workspace_id, format } => {
+                put_variant(mut w, "ExportGraph")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "format", format)?
+            }
+            .CreateShellSession { workspace_id, parent, role, title } => {
+                put_variant(mut w, "CreateShellSession")?
+                put_struct(mut w, 4)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "parent", parent)?
+                put(mut w, "role", role)?
+                put(mut w, "title", title)?
+            }
+            .TrustReviewPacks { workspace_id, provider_id, profile_id } => {
+                put_variant(mut w, "TrustReviewPacks")?
+                put_struct(mut w, 3)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+            }
+            .CreateAgentSession {
+                workspace_id
+                provider_id
+                profile_id
+                parent
+                role
+                resume
+                initial_prompt
+                read_only
+                model
+                effort
+                title
+            } => {
+                put_variant(mut w, "CreateAgentSession")?
+                put_struct(mut w, 11)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "parent", parent)?
+                put(mut w, "role", role)?
+                put(mut w, "resume", resume)?
+                put(mut w, "initial_prompt", initial_prompt)?
+                put(mut w, "read_only", read_only)?
+                put(mut w, "model", model)?
+                put(mut w, "effort", effort)?
+                put(mut w, "title", title)?
+            }
+            .SendSessionPrompt { caller_session_id, session_id, text, submit, when } => {
+                put_variant(mut w, "SendSessionPrompt")?
+                put_struct(mut w, 5)
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "session_id", session_id)?
+                put(mut w, "text", text)?
+                put(mut w, "submit", submit)?
+                put(mut w, "when", when)?
+            }
+            .SendShellCommand { caller_session_id, session_id, command } => {
+                put_variant(mut w, "SendShellCommand")?
+                put_struct(mut w, 3)
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "session_id", session_id)?
+                put(mut w, "command", command)?
+            }
+            .CreateEditorSession { workspace_id, path, line, read_only, autosave } => {
+                put_variant(mut w, "CreateEditorSession")?
+                put_struct(mut w, 5)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "path", path)?
+                put(mut w, "line", line)?
+                put(mut w, "read_only", read_only)?
+                put(mut w, "autosave", autosave)?
+            }
+            .SetEditorAutosave { session_id, autosave } => {
+                put_variant(mut w, "SetEditorAutosave")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "autosave", autosave)?
+            }
+            .RevealInEditorSession { session_id, line, column } => {
+                put_variant(mut w, "RevealInEditorSession")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "line", line)?
+                put(mut w, "column", column)?
+            }
+            .SendEditorInput { session_id, events } => {
+                put_variant(mut w, "SendEditorInput")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "events", events)?
+            }
+            .SetEditorView { session_id, first_line, line_count } => {
+                put_variant(mut w, "SetEditorView")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "first_line", first_line)?
+                put(mut w, "line_count", line_count)?
+            }
+            .EditorFind { session_id, command } => {
+                put_variant(mut w, "EditorFind")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "command", command)?
+            }
+            .GetEditorConflict { session_id } => {
+                put_variant(mut w, "GetEditorConflict")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .ReloadEditorBuffer { session_id } => {
+                put_variant(mut w, "ReloadEditorBuffer")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .OverwriteEditorBuffer { session_id } => {
+                put_variant(mut w, "OverwriteEditorBuffer")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .CreateChildSession {
+                parent_session_id
+                kind
+                provider_id
+                profile_id
+                role
+                workspace_policy
+                initial_prompt
+            } => {
+                put_variant(mut w, "CreateChildSession")?
+                put_struct(mut w, 7)
+                put(mut w, "parent_session_id", parent_session_id)?
+                put(mut w, "kind", kind)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "role", role)?
+                put(mut w, "workspace_policy", workspace_policy)?
+                put(mut w, "initial_prompt", initial_prompt)?
+            }
+            .KillSession { session_id } => {
+                put_variant(mut w, "KillSession")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .CloseSession { session_id } => {
+                put_variant(mut w, "CloseSession")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .RestartSession { session_id } => {
+                put_variant(mut w, "RestartSession")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .RenameSession { session_id, title } => {
+                put_variant(mut w, "RenameSession")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "title", title)?
+            }
+            .SetSessionRole { session_id, role } => {
+                put_variant(mut w, "SetSessionRole")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "role", role)?
+            }
+            .CreateContextEnvelope { envelope } => {
+                put_variant(mut w, "CreateContextEnvelope")?
+                put_struct(mut w, 1)
+                put(mut w, "envelope", envelope)?
+            }
+            .SendContext {
+                source_session_id
+                target_session_id
+                spawn
+                summary
+                instructions
+                include_transcript
+                max_transcript_bytes
+            } => {
+                put_variant(mut w, "SendContext")?
+                put_struct(mut w, 7)
+                put(mut w, "source_session_id", source_session_id)?
+                put(mut w, "target_session_id", target_session_id)?
+                put(mut w, "spawn", spawn)?
+                put(mut w, "summary", summary)?
+                put(mut w, "instructions", instructions)?
+                put(mut w, "include_transcript", include_transcript)?
+                put(mut w, "max_transcript_bytes", max_transcript_bytes)?
+            }
+            .ListContextEnvelopes { session_id } => {
+                put_variant(mut w, "ListContextEnvelopes")?
+                put_struct(mut w, 1)
+                put(mut w, "session_id", session_id)?
+            }
+            .AttachTerminal { terminal_id, size } => {
+                put_variant(mut w, "AttachTerminal")?
+                put_struct(mut w, 2)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "size", size)?
+            }
+            .DetachTerminal { terminal_id } => {
+                put_variant(mut w, "DetachTerminal")?
+                put_struct(mut w, 1)
+                put(mut w, "terminal_id", terminal_id)?
+            }
+            .WriteTerminalInput { terminal_id, bytes } => {
+                put_variant(mut w, "WriteTerminalInput")?
+                put_struct(mut w, 2)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "bytes", bytes)?
+            }
+            .ResizeTerminal { terminal_id, size } => {
+                put_variant(mut w, "ResizeTerminal")?
+                put_struct(mut w, 2)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "size", size)?
+            }
+            .FetchScrollback { terminal_id, from_line, count } => {
+                put_variant(mut w, "FetchScrollback")?
+                put_struct(mut w, 3)
+                put(mut w, "terminal_id", terminal_id)?
+                put(mut w, "from_line", from_line)?
+                put(mut w, "count", count)?
+            }
+            .SendSignal { session_id, signal, foreground } => {
+                put_variant(mut w, "SendSignal")?
+                put_struct(mut w, 3)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "signal", signal)?
+                put(mut w, "foreground", foreground)?
+            }
+            .ListAgentProviders => put_unit(mut w, "ListAgentProviders")?
+            .ListProviderUsage => put_unit(mut w, "ListProviderUsage")?
+            .GetUsageAnalytics { window_days } => {
+                put_variant(mut w, "GetUsageAnalytics")?
+                put_struct(mut w, 1)
+                put(mut w, "window_days", window_days)?
+            }
+            .RefreshAgentDetection { provider_id } => {
+                put_variant(mut w, "RefreshAgentDetection")?
+                put_struct(mut w, 1)
+                put(mut w, "provider_id", provider_id)?
+            }
+            .SetProviderExecutable { provider_id, path } => {
+                put_variant(mut w, "SetProviderExecutable")?
+                put_struct(mut w, 2)
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "path", path)?
+            }
+            .SaveAgentProfile { profile } => {
+                put_variant(mut w, "SaveAgentProfile")?
+                put_struct(mut w, 1)
+                put(mut w, "profile", profile)?
+            }
+            .RemoveAgentProfile { profile_id } => {
+                put_variant(mut w, "RemoveAgentProfile")?
+                put_struct(mut w, 1)
+                put(mut w, "profile_id", profile_id)?
+            }
+            .SuggestActions { workspace_id } => {
+                put_variant(mut w, "SuggestActions")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .SetProjectActions { project_id, actions } => {
+                put_variant(mut w, "SetProjectActions")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "actions", actions)?
+            }
+            .RunAction { workspace_id, action_id } => {
+                put_variant(mut w, "RunAction")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "action_id", action_id)?
+            }
+            .DetectShareCandidates { project_id } => {
+                put_variant(mut w, "DetectShareCandidates")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .SetProjectShares { project_id, rules } => {
+                put_variant(mut w, "SetProjectShares")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "rules", rules)?
+            }
+            .RemoveShareRule { project_id, rule_id, cleanup } => {
+                put_variant(mut w, "RemoveShareRule")?
+                put_struct(mut w, 3)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "rule_id", rule_id)?
+                put(mut w, "cleanup", cleanup)?
+            }
+            .PreviewShares { workspace_id } => {
+                put_variant(mut w, "PreviewShares")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .GetShareStatus { workspace_id } => {
+                put_variant(mut w, "GetShareStatus")?
+                put_struct(mut w, 1)
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .ApplyShares { workspace_id, only } => {
+                put_variant(mut w, "ApplyShares")?
+                put_struct(mut w, 2)
+                put(mut w, "workspace_id", workspace_id)?
+                put(mut w, "only", only)?
+            }
+            .AdoptIntoShareStore { project_id, path } => {
+                put_variant(mut w, "AdoptIntoShareStore")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "path", path)?
+            }
+            .MaterializeFromShareStore { project_id, path, workspace_id } => {
+                put_variant(mut w, "MaterializeFromShareStore")?
+                put_struct(mut w, 3)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "path", path)?
+                put(mut w, "workspace_id", workspace_id)?
+            }
+            .ListWorktreeIgnores { project_id } => {
+                put_variant(mut w, "ListWorktreeIgnores")?
+                put_struct(mut w, 1)
+                put(mut w, "project_id", project_id)?
+            }
+            .SetWorktreeIgnores { project_id, rules } => {
+                put_variant(mut w, "SetWorktreeIgnores")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "rules", rules)?
+            }
+            .OrchestrationStatus => put_unit(mut w, "OrchestrationStatus")?
+            .CreateRun {
+                request_id
+                caller_session_id
+                project_id
+                objective
+                controller
+                integration
+                base
+                parent_attempt_id
+            } => {
+                put_variant(mut w, "CreateRun")?
+                put_struct(mut w, 8)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "project_id", project_id)?
+                put(mut w, "objective", objective)?
+                put(mut w, "controller", controller)?
+                put(mut w, "integration", integration)?
+                put(mut w, "base", base)?
+                put(mut w, "parent_attempt_id", parent_attempt_id)?
+            }
+            .ListRuns { project_id, active_only } => {
+                put_variant(mut w, "ListRuns")?
+                put_struct(mut w, 2)
+                put(mut w, "project_id", project_id)?
+                put(mut w, "active_only", active_only)?
+            }
+            .GetRun { run_id } => {
+                put_variant(mut w, "GetRun")?
+                put_struct(mut w, 1)
+                put(mut w, "run_id", run_id)?
+            }
+            .UpdateRunBrief { request_id, caller_session_id, run_id, brief, expected_version } => {
+                put_variant(mut w, "UpdateRunBrief")?
+                put_struct(mut w, 5)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "brief", brief)?
+                put(mut w, "expected_version", expected_version)?
+            }
+            .CloseRun { request_id, caller_session_id, run_id, cancel, cleanup, pull_request } => {
+                put_variant(mut w, "CloseRun")?
+                put_struct(mut w, 6)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "cancel", cancel)?
+                put(mut w, "cleanup", cleanup)?
+                put(mut w, "pull_request", pull_request)?
+            }
+            .ResumeRun { request_id, caller_session_id, run_id, provider_id, profile_id } => {
+                put_variant(mut w, "ResumeRun")?
+                put_struct(mut w, 5)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+            }
+            .CreateTask {
+                request_id
+                caller_session_id
+                run_id
+                title
+                spec
+                acceptance
+                after
+                mode
+                allow_subruns
+            } => {
+                put_variant(mut w, "CreateTask")?
+                put_struct(mut w, 9)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "title", title)?
+                put(mut w, "spec", spec)?
+                put(mut w, "acceptance", acceptance)?
+                put(mut w, "after", after)?
+                put(mut w, "mode", mode)?
+                put(mut w, "allow_subruns", allow_subruns)?
+            }
+            .StartAttempt {
+                request_id
+                caller_session_id
+                task_id
+                provider_id
+                profile_id
+                placement
+                branch
+            } => {
+                put_variant(mut w, "StartAttempt")?
+                put_struct(mut w, 7)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "task_id", task_id)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "placement", placement)?
+                put(mut w, "branch", branch)?
+            }
+            .RunTask {
+                request_id
+                caller_session_id
+                run_id
+                title
+                spec
+                acceptance
+                after
+                mode
+                allow_subruns
+                provider_id
+                profile_id
+                placement
+                branch
+            } => {
+                put_variant(mut w, "RunTask")?
+                put_struct(mut w, 13)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "title", title)?
+                put(mut w, "spec", spec)?
+                put(mut w, "acceptance", acceptance)?
+                put(mut w, "after", after)?
+                put(mut w, "mode", mode)?
+                put(mut w, "allow_subruns", allow_subruns)?
+                put(mut w, "provider_id", provider_id)?
+                put(mut w, "profile_id", profile_id)?
+                put(mut w, "placement", placement)?
+                put(mut w, "branch", branch)?
+            }
+            .ReportAttempt {
+                request_id
+                caller_session_id
+                attempt_id
+                outcome
+                summary
+                verification
+                result_file
+            } => {
+                put_variant(mut w, "ReportAttempt")?
+                put_struct(mut w, 7)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "attempt_id", attempt_id)?
+                put(mut w, "outcome", outcome)?
+                put(mut w, "summary", summary)?
+                put(mut w, "verification", verification)?
+                put(mut w, "result_file", result_file)?
+            }
+            .DecideTask {
+                request_id
+                caller_session_id
+                task_id
+                expected_revision
+                decision
+                retry_provider_id
+                retry_profile_id
+            } => {
+                put_variant(mut w, "DecideTask")?
+                put_struct(mut w, 7)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "task_id", task_id)?
+                put(mut w, "expected_revision", expected_revision)?
+                put(mut w, "decision", decision)?
+                put(mut w, "retry_provider_id", retry_provider_id)?
+                put(mut w, "retry_profile_id", retry_profile_id)?
+            }
+            .IntegrateTask { request_id, caller_session_id, task_id, how } => {
+                put_variant(mut w, "IntegrateTask")?
+                put_struct(mut w, 4)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "task_id", task_id)?
+                put(mut w, "how", how)?
+            }
+            .CleanupTask { request_id, caller_session_id, task_id, keep_worktree } => {
+                put_variant(mut w, "CleanupTask")?
+                put_struct(mut w, 4)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "task_id", task_id)?
+                put(mut w, "keep_worktree", keep_worktree)?
+            }
+            .ReviewTask { task_id, patch } => {
+                put_variant(mut w, "ReviewTask")?
+                put_struct(mut w, 2)
+                put(mut w, "task_id", task_id)?
+                put(mut w, "patch", patch)?
+            }
+            .PostMessage {
+                request_id
+                caller_session_id
+                run_id
+                address
+                kind
+                body
+                in_reply_to
+            } => {
+                put_variant(mut w, "PostMessage")?
+                put_struct(mut w, 7)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "address", address)?
+                put(mut w, "kind", kind)?
+                put(mut w, "body", body)?
+                put(mut w, "in_reply_to", in_reply_to)?
+            }
+            .ReadInbox { session_id, run_id, unread_only, limit, ack } => {
+                put_variant(mut w, "ReadInbox")?
+                put_struct(mut w, 5)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "unread_only", unread_only)?
+                put(mut w, "limit", limit)?
+                put(mut w, "ack", ack)?
+            }
+            .WatchInbox { session_id, run_id } => {
+                put_variant(mut w, "WatchInbox")?
+                put_struct(mut w, 2)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "run_id", run_id)?
+            }
+            .SubscribeSession { caller_session_id, session_id, events } => {
+                put_variant(mut w, "SubscribeSession")?
+                put_struct(mut w, 3)
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "session_id", session_id)?
+                put(mut w, "events", events)?
+            }
+            .UnsubscribeSession { caller_session_id, session_id } => {
+                put_variant(mut w, "UnsubscribeSession")?
+                put_struct(mut w, 2)
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "session_id", session_id)?
+            }
+            .ListSessionSubscriptions { caller_session_id } => {
+                put_variant(mut w, "ListSessionSubscriptions")?
+                put_struct(mut w, 1)
+                put(mut w, "caller_session_id", caller_session_id)?
+            }
+            .ListRunState { run_id, prefix } => {
+                put_variant(mut w, "ListRunState")?
+                put_struct(mut w, 2)
+                put(mut w, "run_id", run_id)?
+                put(mut w, "prefix", prefix)?
+            }
+            .GetRunState { run_id, key } => {
+                put_variant(mut w, "GetRunState")?
+                put_struct(mut w, 2)
+                put(mut w, "run_id", run_id)?
+                put(mut w, "key", key)?
+            }
+            .SetRunState {
+                request_id
+                caller_session_id
+                run_id
+                key
+                value_json
+                expected_version
+            } => {
+                put_variant(mut w, "SetRunState")?
+                put_struct(mut w, 6)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "key", key)?
+                put(mut w, "value_json", value_json)?
+                put(mut w, "expected_version", expected_version)?
+            }
+            .DeleteRunState { request_id, caller_session_id, run_id, key, expected_version } => {
+                put_variant(mut w, "DeleteRunState")?
+                put_struct(mut w, 5)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "caller_session_id", caller_session_id)?
+                put(mut w, "run_id", run_id)?
+                put(mut w, "key", key)?
+                put(mut w, "expected_version", expected_version)?
+            }
+            .ReportAgentActivity { session_id, state, source, question } => {
+                put_variant(mut w, "ReportAgentActivity")?
+                put_struct(mut w, 4)
+                put(mut w, "session_id", session_id)?
+                put(mut w, "state", state)?
+                put(mut w, "source", source)?
+                put(mut w, "question", question)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Request fails { WireError } {
+        let v = variant(d, n, "Request")?
+        match v.name {
+            "GetSnapshot" => {
+                unit_payload(d, v, v.name)?
+                .GetSnapshot
+            }
+            "StopDaemon" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "StopDaemon", 1)?
+                .StopDaemon {
+                    kill_sessions: req(d, p, "kill_sessions", 0)?
+                }
+            }
+            "FactoryReset" => {
+                unit_payload(d, v, v.name)?
+                .FactoryReset
+            }
+            "GetAppState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetAppState", 1)?
+                .GetAppState {
+                    key: req(d, p, "key", 0)?
+                }
+            }
+            "SetAppState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetAppState", 2)?
+                .SetAppState {
+                    key: req(d, p, "key", 0)?
+                    value: req(d, p, "value", 1)?
+                }
+            }
+            "RefreshPullRequests" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RefreshPullRequests", 2)?
+                .RefreshPullRequests {
+                    force: def(d, p, "force", 0, false)?
+                    project_id: def(d, p, "project_id", 1, .None)?
+                }
+            }
+            "GetPullRequestMergeContext" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetPullRequestMergeContext", 3)?
+                .GetPullRequestMergeContext {
+                    host: req(d, p, "host", 0)?
+                    repository: req(d, p, "repository", 1)?
+                    number: req(d, p, "number", 2)?
+                }
+            }
+            "MergePullRequest" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "MergePullRequest", 8)?
+                .MergePullRequest {
+                    host: req(d, p, "host", 0)?
+                    repository: req(d, p, "repository", 1)?
+                    number: req(d, p, "number", 2)?
+                    method: req(d, p, "method", 3)?
+                    subject: req(d, p, "subject", 4)?
+                    body: req(d, p, "body", 5)?
+                    head_oid: req(d, p, "head_oid", 6)?
+                    delete_branch: def(d, p, "delete_branch", 7, false)?
+                }
+            }
+            "FetchPullRequest" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "FetchPullRequest", 3)?
+                .FetchPullRequest {
+                    host: req(d, p, "host", 0)?
+                    repository: req(d, p, "repository", 1)?
+                    number: req(d, p, "number", 2)?
+                }
+            }
+            "GetStats" => {
+                unit_payload(d, v, v.name)?
+                .GetStats
+            }
+            "GetPaths" => {
+                unit_payload(d, v, v.name)?
+                .GetPaths
+            }
+            "GetConfig" => {
+                unit_payload(d, v, v.name)?
+                .GetConfig
+            }
+            "ReloadConfig" => {
+                unit_payload(d, v, v.name)?
+                .ReloadConfig
+            }
+            "AddProject" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AddProject", 1)?
+                .AddProject {
+                    path: req(d, p, "path", 0)?
+                }
+            }
+            "AddProjectToGroup" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AddProjectToGroup", 2)?
+                .AddProjectToGroup {
+                    path: req(d, p, "path", 0)?
+                    project_group_id: req(d, p, "project_group_id", 1)?
+                }
+            }
+            "CreateProjectGroup" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateProjectGroup", 1)?
+                .CreateProjectGroup {
+                    name: req(d, p, "name", 0)?
+                }
+            }
+            "RenameProjectGroup" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RenameProjectGroup", 2)?
+                .RenameProjectGroup {
+                    project_group_id: req(d, p, "project_group_id", 0)?
+                    name: req(d, p, "name", 1)?
+                }
+            }
+            "RemoveProjectGroup" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RemoveProjectGroup", 1)?
+                .RemoveProjectGroup {
+                    project_group_id: req(d, p, "project_group_id", 0)?
+                }
+            }
+            "MoveProject" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "MoveProject", 2)?
+                .MoveProject {
+                    project_id: req(d, p, "project_id", 0)?
+                    project_group_id: opt(d, p, "project_group_id", 1)?
+                }
+            }
+            "RemoveProject" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RemoveProject", 2)?
+                .RemoveProject {
+                    project_id: req(d, p, "project_id", 0)?
+                    policy: req(d, p, "policy", 1)?
+                }
+            }
+            "RefreshProject" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RefreshProject", 1)?
+                .RefreshProject {
+                    project_id: req(d, p, "project_id", 0)?
+                }
+            }
+            "RenameProject" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RenameProject", 2)?
+                .RenameProject {
+                    project_id: req(d, p, "project_id", 0)?
+                    name: req(d, p, "name", 1)?
+                }
+            }
+            "SetProjectIcon" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetProjectIcon", 2)?
+                .SetProjectIcon {
+                    project_id: req(d, p, "project_id", 0)?
+                    icon: opt(d, p, "icon", 1)?
+                }
+            }
+            "SetProjectIconImage" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetProjectIconImage", 2)?
+                .SetProjectIconImage {
+                    project_id: req(d, p, "project_id", 0)?
+                    path: opt(d, p, "path", 1)?
+                }
+            }
+            "ListWorkspaces" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListWorkspaces", 1)?
+                .ListWorkspaces {
+                    project_id: req(d, p, "project_id", 0)?
+                }
+            }
+            "CreateWorktree" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateWorktree", 4)?
+                .CreateWorktree {
+                    project_id: req(d, p, "project_id", 0)?
+                    branch: req(d, p, "branch", 1)?
+                    base: opt(d, p, "base", 2)?
+                    name: opt(d, p, "name", 3)?
+                }
+            }
+            "RemoveWorktree" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RemoveWorktree", 2)?
+                .RemoveWorktree {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    force: req(d, p, "force", 1)?
+                }
+            }
+            "RenameWorkspace" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RenameWorkspace", 2)?
+                .RenameWorkspace {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    display_name: opt(d, p, "display_name", 1)?
+                }
+            }
+            "RefreshWorkspaceStatus" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RefreshWorkspaceStatus", 1)?
+                .RefreshWorkspaceStatus {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "ListBranches" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListBranches", 1)?
+                .ListBranches {
+                    project_id: req(d, p, "project_id", 0)?
+                }
+            }
+            "FetchRemote" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "FetchRemote", 2)?
+                .FetchRemote {
+                    project_id: req(d, p, "project_id", 0)?
+                    remote: opt(d, p, "remote", 1)?
+                }
+            }
+            "GetChangeContext" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetChangeContext", 1)?
+                .GetChangeContext {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "GetWorkspaceDiff" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetWorkspaceDiff", 2)?
+                .GetWorkspaceDiff {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    context_lines: opt(d, p, "context_lines", 1)?
+                }
+            }
+            "GetSessionChanges" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetSessionChanges", 1)?
+                .GetSessionChanges {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "GetBranchCompare" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetBranchCompare", 3)?
+                .GetBranchCompare {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    base: opt(d, p, "base", 1)?
+                    context_lines: opt(d, p, "context_lines", 2)?
+                }
+            }
+            "GetSessionTranscript" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetSessionTranscript", 3)?
+                .GetSessionTranscript {
+                    session_id: req(d, p, "session_id", 0)?
+                    max_lines: opt(d, p, "max_lines", 1)?
+                    max_bytes: opt(d, p, "max_bytes", 2)?
+                }
+            }
+            "GetSessionConversation" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetSessionConversation", 3)?
+                .GetSessionConversation {
+                    session_id: req(d, p, "session_id", 0)?
+                    max_turns: opt(d, p, "max_turns", 1)?
+                    max_bytes: opt(d, p, "max_bytes", 2)?
+                }
+            }
+            "GetExternalTranscript" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetExternalTranscript", 5)?
+                .GetExternalTranscript {
+                    session_id: req(d, p, "session_id", 0)?
+                    provider: req(d, p, "provider", 1)?
+                    profile_id: opt(d, p, "profile_id", 2)?
+                    max_turns: opt(d, p, "max_turns", 3)?
+                    max_bytes: opt(d, p, "max_bytes", 4)?
+                }
+            }
+            "ListExternalSessions" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListExternalSessions", 1)?
+                .ListExternalSessions {
+                    project_id: def(d, p, "project_id", 0, .None)?
+                }
+            }
+            "AdoptExternalSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AdoptExternalSession", 5)?
+                .AdoptExternalSession {
+                    session_id: req(d, p, "session_id", 0)?
+                    provider: req(d, p, "provider", 1)?
+                    profile_id: opt(d, p, "profile_id", 2)?
+                    title: def(d, p, "title", 3, .None)?
+                    force: def(d, p, "force", 4, false)?
+                }
+            }
+            "DeleteExternalSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DeleteExternalSession", 3)?
+                .DeleteExternalSession {
+                    session_id: req(d, p, "session_id", 0)?
+                    provider: req(d, p, "provider", 1)?
+                    profile_id: opt(d, p, "profile_id", 2)?
+                }
+            }
+            "WatchFiles" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "WatchFiles", 2)?
+                .WatchFiles {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    directories: req(d, p, "directories", 1)?
+                }
+            }
+            "ListFiles" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListFiles", 1)?
+                .ListFiles {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "ListDirectory" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListDirectory", 2)?
+                .ListDirectory {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                }
+            }
+            "ReadFile" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReadFile", 2)?
+                .ReadFile {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                }
+            }
+            "ReadImage" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReadImage", 2)?
+                .ReadImage {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                }
+            }
+            "WriteFile" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "WriteFile", 4)?
+                .WriteFile {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                    text: req(d, p, "text", 2)?
+                    expected_revision: req(d, p, "expected_revision", 3)?
+                }
+            }
+            "CreatePath" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreatePath", 3)?
+                .CreatePath {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                    directory: req(d, p, "directory", 2)?
+                }
+            }
+            "RenamePath" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RenamePath", 3)?
+                .RenamePath {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    from: req(d, p, "from", 1)?
+                    to: req(d, p, "to", 2)?
+                }
+            }
+            "DeletePath" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DeletePath", 2)?
+                .DeletePath {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                }
+            }
+            "CopyPath" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CopyPath", 3)?
+                .CopyPath {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    from: req(d, p, "from", 1)?
+                    to: req(d, p, "to", 2)?
+                }
+            }
+            "SearchFiles" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SearchFiles", 4)?
+                .SearchFiles {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    query: req(d, p, "query", 1)?
+                    kind: req(d, p, "kind", 2)?
+                    limit: opt(d, p, "limit", 3)?
+                }
+            }
+            "DraftCommitMessage" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DraftCommitMessage", 1)?
+                .DraftCommitMessage {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "GetRebaseState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetRebaseState", 1)?
+                .GetRebaseState {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "ContinueRebase" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ContinueRebase", 1)?
+                .ContinueRebase {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "AbortRebase" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AbortRebase", 1)?
+                .AbortRebase {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "MarkConflictResolved" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "MarkConflictResolved", 2)?
+                .MarkConflictResolved {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    paths: req(d, p, "paths", 1)?
+                }
+            }
+            "CreateCommit" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateCommit", 2)?
+                .CreateCommit {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    message: req(d, p, "message", 1)?
+                }
+            }
+            "CreatePullRequest" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreatePullRequest", 4)?
+                .CreatePullRequest {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    title: req(d, p, "title", 1)?
+                    body: req(d, p, "body", 2)?
+                    base: opt(d, p, "base", 3)?
+                }
+            }
+            "CommitAndOpenPullRequest" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CommitAndOpenPullRequest", 5)?
+                .CommitAndOpenPullRequest {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    commit: req(d, p, "commit", 1)?
+                    title: req(d, p, "title", 2)?
+                    body: req(d, p, "body", 3)?
+                    base: opt(d, p, "base", 4)?
+                }
+            }
+            "SubmitPullRequestDraft" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SubmitPullRequestDraft", 2)?
+                .SubmitPullRequestDraft {
+                    session_id: req(d, p, "session_id", 0)?
+                    draft: req(d, p, "draft", 1)?
+                }
+            }
+            "OpenPullRequestWithAgent" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "OpenPullRequestWithAgent", 4)?
+                .OpenPullRequestWithAgent {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    provider_id: req(d, p, "provider_id", 1)?
+                    profile_id: def(d, p, "profile_id", 2, .None)?
+                    draft: def(d, p, "draft", 3, false)?
+                }
+            }
+            "StartReview" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "StartReview", 9)?
+                .StartReview {
+                    target: req(d, p, "target", 0)?
+                    tier: def(d, p, "tier", 1, .None)?
+                    provider: def(d, p, "provider", 2, .None)?
+                    profile_id: def(d, p, "profile_id", 3, .None)?
+                    preset: def(d, p, "preset", 4, .None)?
+                    instructions: def(d, p, "instructions", 5, .None)?
+                    model: def(d, p, "model", 6, .None)?
+                    effort: def(d, p, "effort", 7, .None)?
+                    reviewers: def(d, p, "reviewers", 8, ReviewerOptions {})?
+                }
+            }
+            "StartSpecRun" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "StartSpecRun", 7)?
+                .StartSpecRun {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    name: req(d, p, "name", 1)?
+                    source: req(d, p, "source", 2)?
+                    planner: req(d, p, "planner", 3)?
+                    coder: req(d, p, "coder", 4)?
+                    options: req(d, p, "options", 5)?
+                    draft: def(d, p, "draft", 6, .None)?
+                }
+            }
+            "SaveSpecArtifact" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SaveSpecArtifact", 5)?
+                .SaveSpecArtifact {
+                    spec_run_id: def(d, p, "spec_run_id", 0, .None)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    kind: req(d, p, "kind", 2)?
+                    content: req(d, p, "content", 3)?
+                    artifact_url: def(d, p, "artifact_url", 4, .None)?
+                }
+            }
+            "SubmitSpecReport" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SubmitSpecReport", 4)?
+                .SubmitSpecReport {
+                    spec_run_id: def(d, p, "spec_run_id", 0, .None)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    content: req(d, p, "content", 2)?
+                    artifact_url: def(d, p, "artifact_url", 3, .None)?
+                }
+            }
+            "SpecRound" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SpecRound", 3)?
+                .SpecRound {
+                    spec_run_id: def(d, p, "spec_run_id", 0, .None)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    findings: def(d, p, "findings", 2, .None)?
+                }
+            }
+            "SpecGate" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SpecGate", 4)?
+                .SpecGate {
+                    spec_run_id: req(d, p, "spec_run_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    gate: req(d, p, "gate", 2)?
+                    decision: req(d, p, "decision", 3)?
+                }
+            }
+            "GetSpecRun" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetSpecRun", 1)?
+                .GetSpecRun {
+                    spec_run_id: req(d, p, "spec_run_id", 0)?
+                }
+            }
+            "GetReviewConfig" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetReviewConfig", 1)?
+                .GetReviewConfig {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "CancelReview" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CancelReview", 1)?
+                .CancelReview {
+                    review_id: req(d, p, "review_id", 0)?
+                }
+            }
+            "GetReview" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetReview", 1)?
+                .GetReview {
+                    review_id: req(d, p, "review_id", 0)?
+                }
+            }
+            "ListReviews" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListReviews", 2)?
+                .ListReviews {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    limit: req(d, p, "limit", 1)?
+                }
+            }
+            "GetReviewDiff" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetReviewDiff", 1)?
+                .GetReviewDiff {
+                    review_id: req(d, p, "review_id", 0)?
+                }
+            }
+            "SetFindingDecision" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetFindingDecision", 4)?
+                .SetFindingDecision {
+                    review_id: req(d, p, "review_id", 0)?
+                    finding_id: req(d, p, "finding_id", 1)?
+                    decision: opt(d, p, "decision", 2)?
+                    reason: opt(d, p, "reason", 3)?
+                }
+            }
+            "SetFindingFeedback" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetFindingFeedback", 3)?
+                .SetFindingFeedback {
+                    review_id: req(d, p, "review_id", 0)?
+                    finding_id: req(d, p, "finding_id", 1)?
+                    reaction: opt(d, p, "reaction", 2)?
+                }
+            }
+            "ClearReviewSuppression" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ClearReviewSuppression", 2)?
+                .ClearReviewSuppression {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    suppression: req(d, p, "suppression", 1)?
+                }
+            }
+            "GetReviewDiagram" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetReviewDiagram", 2)?
+                .GetReviewDiagram {
+                    review_id: req(d, p, "review_id", 0)?
+                    kind: req(d, p, "kind", 1)?
+                }
+            }
+            "GetKb" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetKb", 1)?
+                .GetKb {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "UpdateKbEntry" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "UpdateKbEntry", 3)?
+                .UpdateKbEntry {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    file: req(d, p, "file", 1)?
+                    content: req(d, p, "content", 2)?
+                }
+            }
+            "ClearKbEntry" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ClearKbEntry", 2)?
+                .ClearKbEntry {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    file: req(d, p, "file", 1)?
+                }
+            }
+            "ExportKb" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ExportKb", 1)?
+                .ExportKb {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "GetReviewStats" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetReviewStats", 1)?
+                .GetReviewStats {
+                    workspace_id: def(d, p, "workspace_id", 0, .None)?
+                }
+            }
+            "StartFixLoop" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "StartFixLoop", 4)?
+                .StartFixLoop {
+                    review_id: req(d, p, "review_id", 0)?
+                    max_iterations: def(d, p, "max_iterations", 1, .None)?
+                    provider: def(d, p, "provider", 2, .None)?
+                    profile_id: def(d, p, "profile_id", 3, .None)?
+                }
+            }
+            "CancelFixLoop" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CancelFixLoop", 1)?
+                .CancelFixLoop {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "RunSandboxChecks" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunSandboxChecks", 2)?
+                .RunSandboxChecks {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    target: def(d, p, "target", 1, .None)?
+                }
+            }
+            "GetSandboxChecks" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetSandboxChecks", 1)?
+                .GetSandboxChecks {
+                    sandbox_run_id: req(d, p, "sandbox_run_id", 0)?
+                }
+            }
+            "ApproveSandboxChecks" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ApproveSandboxChecks", 2)?
+                .ApproveSandboxChecks {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    file_hash: req(d, p, "file_hash", 1)?
+                }
+            }
+            "RebuildGraph" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RebuildGraph", 2)?
+                .RebuildGraph {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    full: def(d, p, "full", 1, false)?
+                }
+            }
+            "QueryGraph" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "QueryGraph", 2)?
+                .QueryGraph {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    query: req(d, p, "query", 1)?
+                }
+            }
+            "ExportGraph" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ExportGraph", 2)?
+                .ExportGraph {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    format: req(d, p, "format", 1)?
+                }
+            }
+            "CreateShellSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateShellSession", 4)?
+                .CreateShellSession {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    parent: opt(d, p, "parent", 1)?
+                    role: req(d, p, "role", 2)?
+                    title: def(d, p, "title", 3, .None)?
+                }
+            }
+            "TrustReviewPacks" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "TrustReviewPacks", 3)?
+                .TrustReviewPacks {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    provider_id: req(d, p, "provider_id", 1)?
+                    profile_id: def(d, p, "profile_id", 2, .None)?
+                }
+            }
+            "CreateAgentSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateAgentSession", 11)?
+                .CreateAgentSession {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    provider_id: req(d, p, "provider_id", 1)?
+                    profile_id: opt(d, p, "profile_id", 2)?
+                    parent: opt(d, p, "parent", 3)?
+                    role: req(d, p, "role", 4)?
+                    resume: opt(d, p, "resume", 5)?
+                    initial_prompt: opt(d, p, "initial_prompt", 6)?
+                    read_only: def(d, p, "read_only", 7, false)?
+                    model: def(d, p, "model", 8, .None)?
+                    effort: def(d, p, "effort", 9, .None)?
+                    title: def(d, p, "title", 10, .None)?
+                }
+            }
+            "SendSessionPrompt" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SendSessionPrompt", 5)?
+                .SendSessionPrompt {
+                    caller_session_id: def(d, p, "caller_session_id", 0, .None)?
+                    session_id: req(d, p, "session_id", 1)?
+                    text: req(d, p, "text", 2)?
+                    submit: def(d, p, "submit", 3, true)?
+                    when: def(d, p, "when", 4, PromptDelivery.IfIdle)?
+                }
+            }
+            "SendShellCommand" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SendShellCommand", 3)?
+                .SendShellCommand {
+                    caller_session_id: def(d, p, "caller_session_id", 0, .None)?
+                    session_id: req(d, p, "session_id", 1)?
+                    command: req(d, p, "command", 2)?
+                }
+            }
+            "CreateEditorSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateEditorSession", 5)?
+                .CreateEditorSession {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    path: req(d, p, "path", 1)?
+                    line: opt(d, p, "line", 2)?
+                    read_only: def(d, p, "read_only", 3, false)?
+                    autosave: def(d, p, "autosave", 4, false)?
+                }
+            }
+            "SetEditorAutosave" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetEditorAutosave", 2)?
+                .SetEditorAutosave {
+                    session_id: req(d, p, "session_id", 0)?
+                    autosave: req(d, p, "autosave", 1)?
+                }
+            }
+            "RevealInEditorSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RevealInEditorSession", 3)?
+                .RevealInEditorSession {
+                    session_id: req(d, p, "session_id", 0)?
+                    line: req(d, p, "line", 1)?
+                    column: opt(d, p, "column", 2)?
+                }
+            }
+            "SendEditorInput" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SendEditorInput", 2)?
+                .SendEditorInput {
+                    session_id: req(d, p, "session_id", 0)?
+                    events: req(d, p, "events", 1)?
+                }
+            }
+            "SetEditorView" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetEditorView", 3)?
+                .SetEditorView {
+                    session_id: req(d, p, "session_id", 0)?
+                    first_line: req(d, p, "first_line", 1)?
+                    line_count: req(d, p, "line_count", 2)?
+                }
+            }
+            "EditorFind" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "EditorFind", 2)?
+                .EditorFind {
+                    session_id: req(d, p, "session_id", 0)?
+                    command: req(d, p, "command", 1)?
+                }
+            }
+            "GetEditorConflict" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetEditorConflict", 1)?
+                .GetEditorConflict {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "ReloadEditorBuffer" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReloadEditorBuffer", 1)?
+                .ReloadEditorBuffer {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "OverwriteEditorBuffer" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "OverwriteEditorBuffer", 1)?
+                .OverwriteEditorBuffer {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "CreateChildSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateChildSession", 7)?
+                .CreateChildSession {
+                    parent_session_id: req(d, p, "parent_session_id", 0)?
+                    kind: req(d, p, "kind", 1)?
+                    provider_id: opt(d, p, "provider_id", 2)?
+                    profile_id: opt(d, p, "profile_id", 3)?
+                    role: req(d, p, "role", 4)?
+                    workspace_policy: req(d, p, "workspace_policy", 5)?
+                    initial_prompt: opt(d, p, "initial_prompt", 6)?
+                }
+            }
+            "KillSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "KillSession", 1)?
+                .KillSession {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "CloseSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CloseSession", 1)?
+                .CloseSession {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "RestartSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RestartSession", 1)?
+                .RestartSession {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "RenameSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RenameSession", 2)?
+                .RenameSession {
+                    session_id: req(d, p, "session_id", 0)?
+                    title: opt(d, p, "title", 1)?
+                }
+            }
+            "SetSessionRole" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetSessionRole", 2)?
+                .SetSessionRole {
+                    session_id: req(d, p, "session_id", 0)?
+                    role: req(d, p, "role", 1)?
+                }
+            }
+            "CreateContextEnvelope" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateContextEnvelope", 1)?
+                .CreateContextEnvelope {
+                    envelope: req(d, p, "envelope", 0)?
+                }
+            }
+            "SendContext" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SendContext", 7)?
+                .SendContext {
+                    source_session_id: req(d, p, "source_session_id", 0)?
+                    target_session_id: opt(d, p, "target_session_id", 1)?
+                    spawn: opt(d, p, "spawn", 2)?
+                    summary: opt(d, p, "summary", 3)?
+                    instructions: opt(d, p, "instructions", 4)?
+                    include_transcript: def(d, p, "include_transcript", 5, false)?
+                    max_transcript_bytes: opt(d, p, "max_transcript_bytes", 6)?
+                }
+            }
+            "ListContextEnvelopes" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListContextEnvelopes", 1)?
+                .ListContextEnvelopes {
+                    session_id: req(d, p, "session_id", 0)?
+                }
+            }
+            "AttachTerminal" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AttachTerminal", 2)?
+                .AttachTerminal {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    size: req(d, p, "size", 1)?
+                }
+            }
+            "DetachTerminal" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DetachTerminal", 1)?
+                .DetachTerminal {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                }
+            }
+            "WriteTerminalInput" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "WriteTerminalInput", 2)?
+                .WriteTerminalInput {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    bytes: byte_list(d, p, "bytes", 1)?
+                }
+            }
+            "ResizeTerminal" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ResizeTerminal", 2)?
+                .ResizeTerminal {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    size: req(d, p, "size", 1)?
+                }
+            }
+            "FetchScrollback" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "FetchScrollback", 3)?
+                .FetchScrollback {
+                    terminal_id: req(d, p, "terminal_id", 0)?
+                    from_line: req(d, p, "from_line", 1)?
+                    count: req(d, p, "count", 2)?
+                }
+            }
+            "SendSignal" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SendSignal", 3)?
+                .SendSignal {
+                    session_id: req(d, p, "session_id", 0)?
+                    signal: req(d, p, "signal", 1)?
+                    foreground: def(d, p, "foreground", 2, false)?
+                }
+            }
+            "ListAgentProviders" => {
+                unit_payload(d, v, v.name)?
+                .ListAgentProviders
+            }
+            "ListProviderUsage" => {
+                unit_payload(d, v, v.name)?
+                .ListProviderUsage
+            }
+            "GetUsageAnalytics" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetUsageAnalytics", 1)?
+                .GetUsageAnalytics {
+                    window_days: opt(d, p, "window_days", 0)?
+                }
+            }
+            "RefreshAgentDetection" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RefreshAgentDetection", 1)?
+                .RefreshAgentDetection {
+                    provider_id: opt(d, p, "provider_id", 0)?
+                }
+            }
+            "SetProviderExecutable" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetProviderExecutable", 2)?
+                .SetProviderExecutable {
+                    provider_id: req(d, p, "provider_id", 0)?
+                    path: opt(d, p, "path", 1)?
+                }
+            }
+            "SaveAgentProfile" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SaveAgentProfile", 1)?
+                .SaveAgentProfile {
+                    profile: req(d, p, "profile", 0)?
+                }
+            }
+            "RemoveAgentProfile" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RemoveAgentProfile", 1)?
+                .RemoveAgentProfile {
+                    profile_id: req(d, p, "profile_id", 0)?
+                }
+            }
+            "SuggestActions" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SuggestActions", 1)?
+                .SuggestActions {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "SetProjectActions" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetProjectActions", 2)?
+                .SetProjectActions {
+                    project_id: req(d, p, "project_id", 0)?
+                    actions: req(d, p, "actions", 1)?
+                }
+            }
+            "RunAction" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunAction", 2)?
+                .RunAction {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    action_id: req(d, p, "action_id", 1)?
+                }
+            }
+            "DetectShareCandidates" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DetectShareCandidates", 1)?
+                .DetectShareCandidates {
+                    project_id: req(d, p, "project_id", 0)?
+                }
+            }
+            "SetProjectShares" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetProjectShares", 2)?
+                .SetProjectShares {
+                    project_id: req(d, p, "project_id", 0)?
+                    rules: req(d, p, "rules", 1)?
+                }
+            }
+            "RemoveShareRule" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RemoveShareRule", 3)?
+                .RemoveShareRule {
+                    project_id: req(d, p, "project_id", 0)?
+                    rule_id: req(d, p, "rule_id", 1)?
+                    cleanup: req(d, p, "cleanup", 2)?
+                }
+            }
+            "PreviewShares" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PreviewShares", 1)?
+                .PreviewShares {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "GetShareStatus" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetShareStatus", 1)?
+                .GetShareStatus {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                }
+            }
+            "ApplyShares" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ApplyShares", 2)?
+                .ApplyShares {
+                    workspace_id: req(d, p, "workspace_id", 0)?
+                    only: opt(d, p, "only", 1)?
+                }
+            }
+            "AdoptIntoShareStore" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "AdoptIntoShareStore", 2)?
+                .AdoptIntoShareStore {
+                    project_id: req(d, p, "project_id", 0)?
+                    path: req(d, p, "path", 1)?
+                }
+            }
+            "MaterializeFromShareStore" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "MaterializeFromShareStore", 3)?
+                .MaterializeFromShareStore {
+                    project_id: req(d, p, "project_id", 0)?
+                    path: req(d, p, "path", 1)?
+                    workspace_id: opt(d, p, "workspace_id", 2)?
+                }
+            }
+            "ListWorktreeIgnores" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListWorktreeIgnores", 1)?
+                .ListWorktreeIgnores {
+                    project_id: req(d, p, "project_id", 0)?
+                }
+            }
+            "SetWorktreeIgnores" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetWorktreeIgnores", 2)?
+                .SetWorktreeIgnores {
+                    project_id: req(d, p, "project_id", 0)?
+                    rules: req(d, p, "rules", 1)?
+                }
+            }
+            "OrchestrationStatus" => {
+                unit_payload(d, v, v.name)?
+                .OrchestrationStatus
+            }
+            "CreateRun" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateRun", 8)?
+                .CreateRun {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    project_id: req(d, p, "project_id", 2)?
+                    objective: req(d, p, "objective", 3)?
+                    controller: req(d, p, "controller", 4)?
+                    integration: req(d, p, "integration", 5)?
+                    base: opt(d, p, "base", 6)?
+                    parent_attempt_id: opt(d, p, "parent_attempt_id", 7)?
+                }
+            }
+            "ListRuns" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListRuns", 2)?
+                .ListRuns {
+                    project_id: opt(d, p, "project_id", 0)?
+                    active_only: req(d, p, "active_only", 1)?
+                }
+            }
+            "GetRun" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetRun", 1)?
+                .GetRun {
+                    run_id: req(d, p, "run_id", 0)?
+                }
+            }
+            "UpdateRunBrief" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "UpdateRunBrief", 5)?
+                .UpdateRunBrief {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    brief: req(d, p, "brief", 3)?
+                    expected_version: req(d, p, "expected_version", 4)?
+                }
+            }
+            "CloseRun" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CloseRun", 6)?
+                .CloseRun {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    cancel: req(d, p, "cancel", 3)?
+                    cleanup: req(d, p, "cleanup", 4)?
+                    pull_request: opt(d, p, "pull_request", 5)?
+                }
+            }
+            "ResumeRun" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ResumeRun", 5)?
+                .ResumeRun {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    provider_id: req(d, p, "provider_id", 3)?
+                    profile_id: opt(d, p, "profile_id", 4)?
+                }
+            }
+            "CreateTask" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CreateTask", 9)?
+                .CreateTask {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    title: req(d, p, "title", 3)?
+                    spec: req(d, p, "spec", 4)?
+                    acceptance: req(d, p, "acceptance", 5)?
+                    after: req(d, p, "after", 6)?
+                    mode: req(d, p, "mode", 7)?
+                    allow_subruns: req(d, p, "allow_subruns", 8)?
+                }
+            }
+            "StartAttempt" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "StartAttempt", 7)?
+                .StartAttempt {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    task_id: req(d, p, "task_id", 2)?
+                    provider_id: req(d, p, "provider_id", 3)?
+                    profile_id: opt(d, p, "profile_id", 4)?
+                    placement: req(d, p, "placement", 5)?
+                    branch: opt(d, p, "branch", 6)?
+                }
+            }
+            "RunTask" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "RunTask", 13)?
+                .RunTask {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    title: req(d, p, "title", 3)?
+                    spec: req(d, p, "spec", 4)?
+                    acceptance: req(d, p, "acceptance", 5)?
+                    after: req(d, p, "after", 6)?
+                    mode: req(d, p, "mode", 7)?
+                    allow_subruns: req(d, p, "allow_subruns", 8)?
+                    provider_id: req(d, p, "provider_id", 9)?
+                    profile_id: opt(d, p, "profile_id", 10)?
+                    placement: req(d, p, "placement", 11)?
+                    branch: opt(d, p, "branch", 12)?
+                }
+            }
+            "ReportAttempt" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReportAttempt", 7)?
+                .ReportAttempt {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    attempt_id: req(d, p, "attempt_id", 2)?
+                    outcome: req(d, p, "outcome", 3)?
+                    summary: req(d, p, "summary", 4)?
+                    verification: opt(d, p, "verification", 5)?
+                    result_file: opt(d, p, "result_file", 6)?
+                }
+            }
+            "DecideTask" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DecideTask", 7)?
+                .DecideTask {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    task_id: req(d, p, "task_id", 2)?
+                    expected_revision: req(d, p, "expected_revision", 3)?
+                    decision: req(d, p, "decision", 4)?
+                    retry_provider_id: opt(d, p, "retry_provider_id", 5)?
+                    retry_profile_id: opt(d, p, "retry_profile_id", 6)?
+                }
+            }
+            "IntegrateTask" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "IntegrateTask", 4)?
+                .IntegrateTask {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    task_id: req(d, p, "task_id", 2)?
+                    how: req(d, p, "how", 3)?
+                }
+            }
+            "CleanupTask" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "CleanupTask", 4)?
+                .CleanupTask {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    task_id: req(d, p, "task_id", 2)?
+                    keep_worktree: req(d, p, "keep_worktree", 3)?
+                }
+            }
+            "ReviewTask" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReviewTask", 2)?
+                .ReviewTask {
+                    task_id: req(d, p, "task_id", 0)?
+                    patch: req(d, p, "patch", 1)?
+                }
+            }
+            "PostMessage" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "PostMessage", 7)?
+                .PostMessage {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    address: req(d, p, "address", 3)?
+                    kind: req(d, p, "kind", 4)?
+                    body: req(d, p, "body", 5)?
+                    in_reply_to: opt(d, p, "in_reply_to", 6)?
+                }
+            }
+            "ReadInbox" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReadInbox", 5)?
+                .ReadInbox {
+                    session_id: opt(d, p, "session_id", 0)?
+                    run_id: opt(d, p, "run_id", 1)?
+                    unread_only: req(d, p, "unread_only", 2)?
+                    limit: req(d, p, "limit", 3)?
+                    ack: req(d, p, "ack", 4)?
+                }
+            }
+            "WatchInbox" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "WatchInbox", 2)?
+                .WatchInbox {
+                    session_id: opt(d, p, "session_id", 0)?
+                    run_id: opt(d, p, "run_id", 1)?
+                }
+            }
+            "SubscribeSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SubscribeSession", 3)?
+                .SubscribeSession {
+                    caller_session_id: req(d, p, "caller_session_id", 0)?
+                    session_id: req(d, p, "session_id", 1)?
+                    events: req(d, p, "events", 2)?
+                }
+            }
+            "UnsubscribeSession" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "UnsubscribeSession", 2)?
+                .UnsubscribeSession {
+                    caller_session_id: req(d, p, "caller_session_id", 0)?
+                    session_id: req(d, p, "session_id", 1)?
+                }
+            }
+            "ListSessionSubscriptions" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListSessionSubscriptions", 1)?
+                .ListSessionSubscriptions {
+                    caller_session_id: req(d, p, "caller_session_id", 0)?
+                }
+            }
+            "ListRunState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ListRunState", 2)?
+                .ListRunState {
+                    run_id: req(d, p, "run_id", 0)?
+                    prefix: opt(d, p, "prefix", 1)?
+                }
+            }
+            "GetRunState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "GetRunState", 2)?
+                .GetRunState {
+                    run_id: req(d, p, "run_id", 0)?
+                    key: req(d, p, "key", 1)?
+                }
+            }
+            "SetRunState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "SetRunState", 6)?
+                .SetRunState {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    key: req(d, p, "key", 3)?
+                    value_json: req(d, p, "value_json", 4)?
+                    expected_version: req(d, p, "expected_version", 5)?
+                }
+            }
+            "DeleteRunState" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "DeleteRunState", 5)?
+                .DeleteRunState {
+                    request_id: opt(d, p, "request_id", 0)?
+                    caller_session_id: opt(d, p, "caller_session_id", 1)?
+                    run_id: req(d, p, "run_id", 2)?
+                    key: req(d, p, "key", 3)?
+                    expected_version: req(d, p, "expected_version", 4)?
+                }
+            }
+            "ReportAgentActivity" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "ReportAgentActivity", 4)?
+                .ReportAgentActivity {
+                    session_id: req(d, p, "session_id", 0)?
+                    state: req(d, p, "state", 1)?
+                    source: req(d, p, "source", 2)?
+                    question: def(d, p, "question", 3, false)?
+                }
+            }
+            _ => fail unknown_variant("Request", v.name)
+        }
+    }
+}
+
+impl Wire for SessionEvent {
+    fn write(x: SessionEvent, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Idle => put_unit(mut w, "idle")?
+            .Waiting => put_unit(mut w, "waiting")?
+            .Exit => put_unit(mut w, "exit")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionEvent fails { WireError } {
+        let v = variant(d, n, "SessionEvent")?
+        match v.name {
+            "idle" => {
+                unit_payload(d, v, v.name)?
+                .Idle
+            }
+            "waiting" => {
+                unit_payload(d, v, v.name)?
+                .Waiting
+            }
+            "exit" => {
+                unit_payload(d, v, v.name)?
+                .Exit
+            }
+            _ => fail unknown_variant("SessionEvent", v.name)
+        }
+    }
+}
+
+impl Wire for SessionSubscription {
+    fn write(x: SessionSubscription, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "session_id", x.session_id)?
+        put(mut w, "events", x.events)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionSubscription fails { WireError } {
+        expect_struct(d, n, "SessionSubscription", 2)?
+        SessionSubscription {
+            session_id: req(d, n, "session_id", 0)?
+            events: req(d, n, "events", 1)?
+        }
+    }
+}
+
+impl Wire for PromptDelivery {
+    fn write(x: PromptDelivery, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Now => put_unit(mut w, "Now")?
+            .IfIdle => put_unit(mut w, "IfIdle")?
+            .Queue => put_unit(mut w, "Queue")?
+            .Unknown => put_unit(mut w, "Unknown")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PromptDelivery fails { WireError } {
+        let v = variant(d, n, "PromptDelivery")?
+        match v.name {
+            "Now" => {
+                unit_payload(d, v, v.name)?
+                .Now
+            }
+            "IfIdle" => {
+                unit_payload(d, v, v.name)?
+                .IfIdle
+            }
+            "Queue" => {
+                unit_payload(d, v, v.name)?
+                .Queue
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unknown
+            }
+        }
+    }
+}
+
+impl Wire for CloseRunPullRequest {
+    fn write(x: CloseRunPullRequest, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "title", x.title)?
+        put(mut w, "body", x.body)?
+        put(mut w, "draft", x.draft)?
+        put(mut w, "base", x.base)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> CloseRunPullRequest fails { WireError } {
+        expect_struct(d, n, "CloseRunPullRequest", 4)?
+        CloseRunPullRequest {
+            title: req(d, n, "title", 0)?
+            body: req(d, n, "body", 1)?
+            draft: req(d, n, "draft", 2)?
+            base: opt(d, n, "base", 3)?
+        }
+    }
+}
+
+impl Wire for IntegrateHow {
+    fn write(x: IntegrateHow, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Merge { squash } => {
+                put_variant(mut w, "merge")?
+                put_struct(mut w, 1)
+                put(mut w, "squash", squash)?
+            }
+            .Continue => put_unit(mut w, "continue")?
+            .Abort => put_unit(mut w, "abort")?
+            .Unrecognized => put_unit(mut w, "unrecognized")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> IntegrateHow fails { WireError } {
+        let v = variant(d, n, "IntegrateHow")?
+        match v.name {
+            "merge" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Merge", 1)?
+                .Merge {
+                    squash: req(d, p, "squash", 0)?
+                }
+            }
+            "continue" => {
+                unit_payload(d, v, v.name)?
+                .Continue
+            }
+            "abort" => {
+                unit_payload(d, v, v.name)?
+                .Abort
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unrecognized
+            }
+        }
+    }
+}

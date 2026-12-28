@@ -1,0 +1,900 @@
+/// Pull requests: the reactor-owned cache of the last listing, and the reads and writes that
+/// reach a GitHub host through `gh`. Remote state is never persisted, and `GetSnapshot` only
+/// clones the cache; every host call runs on a worker with copies of what it needs.
+namespace daemon
+
+/// A listing answers the same question again for one minute.
+pub const PR_CACHE_TTL_NS: u64 = 60_000_000_000
+/// Pull requests opened by URL that a listing refresh keeps; the oldest goes first.
+pub const MAX_PINNED: u64 = 8
+/// Forgotten pull requests a read that started earlier is filtered against. A read lasts one
+/// `gh` timeout, and nobody merges this many inside one.
+pub const MAX_FORGOTTEN: u64 = 64
+/// `gh` exits with this when it has no credentials.
+const GH_AUTH_EXIT: i32 = 4
+
+const MERGE_QUEUED: str = "Added to the merge queue; GitHub merges it when its checks pass and applies the queue's own message."
+const AUTO_MERGE_ON: str = "Auto-merge is on; it merges when required checks pass."
+const MERGE_UNCONFIRMED: str = "GitHub accepted the merge but its state could not be read back; check the pull request"
+
+/// `(host, owner/name, number)`, lowercased: GitHub matches both case-insensitively.
+@derive(Eq, Hash, Show)
+pub struct PrKey {
+    pub host: str
+    pub repository: str
+    pub number: u32
+}
+
+pub fn pr_key(host: str, repository: str, number: u32) -> PrKey {
+    PrKey { host: std.text.ascii_lower_str(host), repository: std.text.ascii_lower_str(repository), number }
+}
+
+/// Per-pull-request work that coalesces against itself and nothing else.
+@derive(Copy, Eq, Hash, Show)
+pub enum PrWork {
+    Fetch
+    MergeContext
+    Merge
+}
+
+@derive(Eq, Hash, Show)
+pub struct InFlightKey {
+    pub work: PrWork
+    pub key: PrKey
+}
+
+/// One `RefreshPullRequests`: the project it narrows to, and whether it skips the cache.
+@derive(Copy, Eq, Show)
+pub struct RefreshAsk {
+    pub scope: Option<proto.Id> = .None
+    pub force: bool = false
+}
+
+/// The completed listing, plus the pull requests read one at a time.
+pub struct PrCache {
+    pub fetched_at: Option<u64> = .None
+    pub fingerprint: str = ""
+    pub state: proto.PullRequestState = proto.PullRequestState {}
+    pub pinned: Vec<proto.PullRequest> = []
+    pub in_flight: Set<InFlightKey> = Set.new()
+    /// Bumped by every mutation a host read that started earlier cannot have seen.
+    pub generation: u64 = 0
+    /// Each forgotten key with the generation its forgetting started.
+    pub forgotten: Vec<(u64, PrKey)> = []
+}
+
+/// What the cache answers without resolving a remote or running `gh`.
+pub fn PrCache.snapshot(c: PrCache) -> proto.PullRequestState {
+    let state = c.state.clone()
+    for p in c.pinned { state.pull_requests.push(p.clone()) }
+    dedupe_and_sort(mut state.pull_requests)
+    state
+}
+
+priv fn keep_newest<T>(mut items: Vec<T>, cap: u64) {
+    if items.len() <= cap { return }
+    items.reverse()
+    items.truncate(cap)
+    items.reverse()
+}
+
+/// Whether a listing cached under `cached` at `cached_at` answers `fingerprint` at `now`.
+pub fn listing_is_fresh(cached: Option<str>, cached_at: Option<u64>, fingerprint: str, now: u64) -> bool {
+    if cached != .Some(fingerprint.clone()) { return false }
+    match cached_at {
+        .Some(at) => now < at + PR_CACHE_TTL_NS
+        .None => false
+    }
+}
+
+/// Replace the listing for `fingerprint`, read from `generation`. A read that a mutation overtook
+/// is kept for display, minus what was forgotten since, but never answers a later ask as fresh.
+pub fn PrCache.update(mut c: PrCache, fingerprint: str, move state: proto.PullRequestState, generation: u64, now: u64) {
+    let overtaken = generation != c.generation
+    if overtaken {
+        let kept: Vec<proto.PullRequest> = []
+        for pr in move std.mem.take(mut state.pull_requests) {
+            if !c.forgotten_since(generation, pr_key(pr.host, pr.repository, pr.number)) { kept.push(pr) }
+        }
+        state.pull_requests = kept
+    }
+    c.fingerprint = fingerprint.clone()
+    c.state = state
+    c.fetched_at = if overtaken { .None } else { .Some(now) }
+}
+
+/// The next listing goes to the host; the last one stays shown until it is replaced.
+pub fn PrCache.invalidate(mut c: PrCache) {
+    c.fetched_at = .None
+    c.generation += 1
+}
+
+/// Pin a pull request read from `generation`, unless it was forgotten since.
+pub fn PrCache.pin_read(mut c: PrCache, move pull_request: proto.PullRequest, generation: u64) -> bool {
+    if c.forgotten_since(generation, pr_key(pull_request.host, pull_request.repository, pull_request.number)) { return false }
+    c.pin(move pull_request)
+    true
+}
+
+/// Keep `pull_request` in every snapshot until `MAX_PINNED` newer ones push it out.
+pub fn PrCache.pin(mut c: PrCache, move pull_request: proto.PullRequest) {
+    let key = pr_key(pull_request.host, pull_request.repository, pull_request.number)
+    c.pinned.retain { p => pr_key(p.host, p.repository, p.number) != key }
+    c.pinned.push(pull_request)
+    keep_newest(mut c.pinned, MAX_PINNED)
+}
+
+/// The project the cached listing was narrowed to.
+pub fn PrCache.scope(c: PrCache) -> Option<proto.Id> { c.state.project_id }
+
+/// Drop a pull request that is no longer open from the listing and the pins.
+pub fn PrCache.forget(mut c: PrCache, key: PrKey) {
+    c.state.pull_requests.retain { p => pr_key(p.host, p.repository, p.number) != key }
+    c.pinned.retain { p => pr_key(p.host, p.repository, p.number) != key }
+    c.forgotten.push((c.generation, key.clone()))
+    keep_newest(mut c.forgotten, MAX_FORGOTTEN)
+    c.generation += 1
+}
+
+pub fn PrCache.forgotten_since(c: PrCache, generation: u64, key: PrKey) -> bool {
+    for f in c.forgotten {
+        if f.0 >= generation && f.1 == key { return true }
+    }
+    false
+}
+
+/// False when the same work on the same pull request is already in flight.
+pub fn PrCache.begin(mut c: PrCache, work: PrWork, key: PrKey) -> bool { c.in_flight.insert(InFlightKey { work, key: key.clone() }) }
+
+pub fn PrCache.end(mut c: PrCache, work: PrWork, key: PrKey) { let _ = c.in_flight.remove(InFlightKey { work, key: key.clone() }) }
+
+/// What runs after the refresh in flight once `asked` arrives during it. The latest ask wins: one
+/// the running refresh already answers empties the queue rather than re-reading a scope the
+/// person has since left. A queued force for the asked scope survives, since it may follow a
+/// mutation the running read started before.
+pub fn next_refresh(running: RefreshAsk, queued: Option<RefreshAsk>, asked: RefreshAsk) -> Option<RefreshAsk> {
+    let queued_force = match queued { .Some(q) => q.scope == asked.scope && q.force, .None => false }
+    if asked.scope == running.scope && (running.force || !asked.force) && !queued_force { return .None }
+    .Some(RefreshAsk { scope: asked.scope, force: asked.force || queued_force })
+}
+
+/// `[github]` as a worker needs it.
+@derive(Eq, Show)
+pub struct GithubSettings {
+    pub executable: str = "gh"
+    pub timeout_ms: u64 = git.GH_TIMEOUT_MS
+    pub include_all_repos: bool = false
+    /// Normalized: trimmed, lowercased, sorted, no duplicates, no trailing dot.
+    pub enterprise_hosts: Vec<str> = []
+}
+
+pub fn GithubSettings.cli(g: GithubSettings, path_entries: Vec<str>) -> git.GhCli {
+    git.GhCli { executable: g.executable.clone(), timeout_ms: g.timeout_ms, path_entries: path_entries.clone() }
+}
+
+pub fn github_settings(config: Config) -> GithubSettings {
+    let executable = config.str_at("github.executable").trim()
+    let timeout = config.int_at("github.timeout_secs")
+    let hosts: Vec<str> = []
+    for h in config.strs_at("github.enterprise_hosts") {
+        if normalize_host(h) is .Some(n) { if !hosts.contains(n) { hosts.push(n) } }
+    }
+    hosts.sort_by { a, b => std.text.cmp(a, b) }
+    GithubSettings {
+        executable: if executable.is_empty() { "gh" } else { executable }
+        timeout_ms: if timeout == 0 { git.GH_TIMEOUT_MS } else { timeout * 1000 }
+        include_all_repos: config.bool_at("github.include_all_repos")
+        enterprise_hosts: hosts
+    }
+}
+
+pub fn normalize_host(host: str) -> Option<str> {
+    let h = host.trim()
+    while h.ends_with(".") { h = h[..h.len() - 1].clone() }
+    let lower = std.text.ascii_lower_str(h)
+    if lower.is_empty() { .None } else { .Some(lower) }
+}
+
+pub fn GithubSettings.eligible(g: GithubSettings, host: str) -> bool { host == "github.com" || g.enterprise_hosts.contains(host) }
+
+/// GitHub's own alphabet for owners and repositories, which also keeps a value from reading as a
+/// `gh` flag.
+pub fn valid_segment(segment: str) -> bool {
+    if segment.is_empty() || segment.len() > 100 || segment.starts_with("-") { return false }
+    for b in std.bytes.of_str(segment) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The repository to ask, or why the request names none Forge may ask.
+pub fn single_target(host: str, repository: str, number: u32, github: GithubSettings) -> Result<git.GhRepo, str> {
+    let .Some(h) = normalize_host(host) else { return .Err("the URL names no host") }
+    if !github.eligible(h) { return .Err("$h is not github.com or a host listed in [github] enterprise_hosts") }
+    let parts = repository.split("/")
+    if parts.len() != 2 || !valid_segment(parts[0]) || !valid_segment(parts[1]) { return .Err("the repository must be owner/name") }
+    if number == 0 { return .Err("a pull request number starts at 1") }
+    .Ok(git.GhRepo { host: h, owner: parts[0].clone(), name: parts[1].clone() })
+}
+
+/// One eligible repository and the project that supplied it.
+@derive(Eq, Show)
+pub struct EligibleRepository {
+    pub project_id: proto.Id
+    pub repository: git.GhRepo
+}
+
+/// Resolved local inputs to a host refresh.
+@derive(Eq, Show)
+pub struct PrQuery {
+    pub sources: Vec<proto.PullRequestSource> = []
+    pub failures: Vec<proto.PullRequestFailure> = []
+    pub repositories: Vec<EligibleRepository> = []
+}
+
+priv fn source(project_id: proto.Id, move host: Option<str>, move repository: Option<str>, status: proto.PullRequestSourceStatus) -> proto.PullRequestSource {
+    proto.PullRequestSource { project_id, host, repository, status }
+}
+
+/// Every project's default remote, one local `git remote` each. `github.com` is always eligible;
+/// another host only when configured, since URL syntax cannot tell GitHub Enterprise from GitLab.
+pub fn resolve_sources(projects: [(proto.Id, Option<str>)], github: GithubSettings) -> PrQuery needs { std.sys.Process, std.sys.Env } {
+    let sorted: Vec<(proto.Id, Option<str>)> = []
+    for p in projects { sorted.push(p.clone()) }
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    let q = PrQuery {}
+    for p in sorted {
+        let project_id = p.0
+        let .Some(root) = p.1 else {
+            q.sources.push(source(project_id, .None, .None, .NoGitRepository))
+            continue
+        }
+        let remotes = match (try git.list_remotes(root)) {
+            .Ok(r) => r
+            .Err(e) => {
+                q.sources.push(source(project_id, .None, .None, .Failed))
+                q.failures.push(proto.PullRequestFailure { host: "", repository: .None, kind: .HostRefused, message: "could not list project remotes: ${e.text()}" })
+                continue
+            }
+        }
+        let url: Option<str> = .None
+        for r in remotes { if r.name == "origin" { url = .Some(r.url.clone()) } }
+        if url.is_none() { if remotes.get_view(0) is .Some(first) { url = .Some(first.url.clone()) } }
+        let .Some(remote_url) = url else {
+            q.sources.push(source(project_id, .None, .None, .NoRemote))
+            continue
+        }
+        let .Some(parsed) = git.parse_remote_url(remote_url) else {
+            q.sources.push(source(project_id, .None, .None, .InvalidRemote))
+            continue
+        }
+        let repository = parsed
+        repository.host = std.text.ascii_lower_str(repository.host)
+        let identity = repository.name_with_owner()
+        if !github.eligible(repository.host) {
+            q.sources.push(source(project_id, .Some(repository.host.clone()), .Some(identity), .UnsupportedHost))
+            continue
+        }
+        q.sources.push(source(project_id, .Some(repository.host.clone()), .Some(identity), .Ready))
+        q.repositories.push(EligibleRepository { project_id, repository })
+    }
+    q
+}
+
+/// The resolved question and every setting that changes its answer, as one comparable string.
+pub fn listing_fingerprint(q: PrQuery, github: GithubSettings, scope: Option<proto.Id>) -> str {
+    let out: str = match scope { .Some(id) => id.text(), .None => "-" }
+    for s in q.sources {
+        out.push("\u{0}s:${s.project_id.text()}:${std.text.ascii_lower_str(s.host ?? "")}:${std.text.ascii_lower_str(s.repository ?? "")}:${s.status.name()}")
+    }
+    for r in q.repositories {
+        out.push("\u{0}r:${r.project_id.text()}:${std.text.ascii_lower_str(r.repository.host)}:${std.text.ascii_lower_str(r.repository.name_with_owner())}")
+    }
+    out.push("\u{0}c:${github.executable}:${github.timeout_ms}:${github.include_all_repos}")
+    for h in github.enterprise_hosts { out.push(":$h") }
+    out
+}
+
+/// Query every eligible host, at most one `gh api graphql` each, and map the rows.
+pub fn refresh_listing(move q: PrQuery, github: GithubSettings, path_entries: Vec<str>, scope: Option<proto.Id>) -> proto.PullRequestState needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let PrQuery { sources, failures, repositories } = move q
+    let hosts: Vec<str> = []
+    for r in repositories {
+        let h = std.text.ascii_lower_str(r.repository.host)
+        if !hosts.contains(h) { hosts.push(h) }
+    }
+    hosts.sort_by { a, b => std.text.cmp(a, b) }
+    let cli = github.cli(path_entries)
+    let successful: u64 = 0
+    let host_errors: Vec<(str, str)> = []
+    let viewers: Vec<proto.PullRequestViewer> = []
+    let pull_requests: Vec<proto.PullRequest> = []
+    for host in hosts {
+        let eligible: Vec<EligibleRepository> = []
+        for r in repositories {
+            if std.text.ascii_lower_str(r.repository.host) == host { eligible.push(r.clone()) }
+        }
+        let repos: Vec<git.GhRepo> = []
+        for e in eligible { repos.push(e.repository.clone()) }
+        match (try git.list_pull_requests_with_cli(cli, repos, git.Listing { include_all_repos: github.include_all_repos, narrow_searches: scope.is_some() })) {
+            .Ok(page) => {
+                successful += 1
+                if page.viewer is .Some(login) && !login.is_empty() {
+                    viewers.push(proto.PullRequestViewer { host: host.clone(), login: login.clone() })
+                }
+                apply_page(host, page, eligible, mut sources, mut failures, mut pull_requests)
+            }
+            .Err(e) => {
+                let (kind, message) = classify_host_error(cli, host, e, "refreshing $host")
+                mark_host_failed(mut sources, host)
+                failures.push(proto.PullRequestFailure { host: host.clone(), repository: .None, kind, message: message.clone() })
+                host_errors.push((host.clone(), message))
+            }
+        }
+    }
+    dedupe_and_sort(mut pull_requests)
+    viewers.sort_by { a, b => std.text.cmp(a.host, b.host) }
+    let error: Option<str> = .None
+    if !hosts.is_empty() && successful == 0 {
+        if host_errors.len() == 1 {
+            error = .Some(host_errors[0].1.clone())
+        } else {
+            let details: Vec<str> = []
+            for e in host_errors { details.push("${e.0}: ${e.1}") }
+            error = .Some("all GitHub hosts failed: ${std.text.join(details, "; ")}")
+        }
+    }
+    proto.PullRequestState { pull_requests, viewers, sources, failures, error, refreshed_at: .Some(proto.Timestamp.now()), project_id: scope }
+}
+
+priv fn owners_of(eligible: [EligibleRepository]) -> Map<str, proto.Id> {
+    let owners: Map<str, proto.Id> = Map.new()
+    for e in eligible {
+        owners.insert(owner_key(e.repository.host, e.repository.name_with_owner()), e.project_id)
+    }
+    owners
+}
+
+priv fn owner_key(host: str, repository: str) -> str { "${std.text.ascii_lower_str(host)}\u{0}${std.text.ascii_lower_str(repository)}" }
+
+priv fn apply_page(host: str, move page: git.PullRequestPage, eligible: [EligibleRepository], mut sources: Vec<proto.PullRequestSource>, mut failures: Vec<proto.PullRequestFailure>, mut pull_requests: Vec<proto.PullRequest>) {
+    let owners = owners_of(eligible)
+    let git.PullRequestPage { pull_requests: rows, viewer, failures: page_failures } = move page
+    for f in page_failures {
+        let repository: Option<str> = if f.0.starts_with("@") { .None } else { .Some(f.0.clone()) }
+        if repository is .Some(r) { mark_repository_failed(mut sources, host, r) }
+        push_failure_once(mut failures, proto.PullRequestFailure {
+            host: host.clone()
+            repository: repository.clone()
+            kind: if repository.is_some() { .RepositoryRefused } else { .HostRefused }
+            message: f.1.clone()
+        })
+    }
+    for row in move rows {
+        let repository = row.repository.clone()
+        match map_pull_request(move row, viewer, owners) {
+            .Ok(pr) => pull_requests.push(pr)
+            .Err(message) => {
+                mark_repository_failed(mut sources, host, repository)
+                push_failure_once(mut failures, proto.PullRequestFailure { host: host.clone(), repository: .Some(repository), kind: .RepositoryRefused, message })
+            }
+        }
+    }
+}
+
+pub fn map_pull_request(move row: git.GhPullRequest, viewer: Option<str>, owners: Map<str, proto.Id>) -> Result<proto.PullRequest, str> {
+    let created_at = match (try proto.Timestamp.parse_rfc3339(row.created_at)) {
+        .Ok(t) => t
+        .Err(_) => return .Err("invalid createdAt for #${row.number}: ${row.created_at}")
+    }
+    let updated_at = match (try proto.Timestamp.parse_rfc3339(row.updated_at)) {
+        .Ok(t) => t
+        .Err(_) => return .Err("invalid updatedAt for #${row.number}: ${row.updated_at}")
+    }
+    let project_id = owners.lookup(owner_key(row.host, row.repository))
+    let assigned = false
+    for a in row.assignees { if is_viewer(viewer, a) { assigned = true } }
+    let review_requested = row.viewer_review_requested
+    for r in row.review_requests { if is_viewer(viewer, r) { review_requested = true } }
+    let authored = is_viewer(viewer, row.author)
+    .Ok(proto.PullRequest {
+        project_id
+        repository: row.repository.clone()
+        host: row.host.clone()
+        number: row.number
+        title: row.title.clone()
+        body: row.body.clone()
+        body_truncated: row.body_truncated
+        url: row.url.clone()
+        author: row.author.clone()
+        base_ref: row.base_ref.clone()
+        head_ref: row.head_ref.clone()
+        is_draft: row.is_draft
+        review_decision: row.review_decision
+        labels: row.labels.clone()
+        assignees: row.assignees.clone()
+        review_requests: row.review_requests.clone()
+        additions: row.additions
+        deletions: row.deletions
+        changed_files: row.changed_files
+        comment_count: row.comment_count
+        created_at
+        updated_at
+        relations: proto.PullRequestRelations { assigned, review_requested, authored }
+    })
+}
+
+priv fn is_viewer(viewer: Option<str>, candidate: str) -> bool {
+    match viewer { .Some(v) => std.text.eq_ignore_ascii_case(candidate, v), .None => false }
+}
+
+priv fn mark_host_failed(mut sources: Vec<proto.PullRequestSource>, host: str) {
+    for s in mut sources {
+        if s.host is .Some(h) && std.text.eq_ignore_ascii_case(h, host) { s.status = .Failed }
+    }
+}
+
+priv fn mark_repository_failed(mut sources: Vec<proto.PullRequestSource>, host: str, repository: str) {
+    for s in mut sources {
+        let same_host = if s.host is .Some(h) { std.text.eq_ignore_ascii_case(h, host) } else { false }
+        let same_repo = if s.repository is .Some(r) { std.text.eq_ignore_ascii_case(r, repository) } else { false }
+        if same_host && same_repo { s.status = .Failed }
+    }
+}
+
+priv fn push_failure_once(mut failures: Vec<proto.PullRequestFailure>, move failure: proto.PullRequestFailure) {
+    if !failures.contains(failure) { failures.push(failure) }
+}
+
+/// Newest update first; one entry per `(host, repository, number)`.
+pub fn dedupe_and_sort(mut pull_requests: Vec<proto.PullRequest>) {
+    let seen: Set<PrKey> = Set.new()
+    pull_requests.retain { p => seen.insert(pr_key(p.host, p.repository, p.number)) }
+    pull_requests.sort_by { a, b => newest_first(a, b) }
+}
+
+priv fn newest_first(a: proto.PullRequest, b: proto.PullRequest) -> Ordering {
+    if b.updated_at.before(a.updated_at) { return .Less }
+    if a.updated_at.before(b.updated_at) { return .Greater }
+    let host = std.text.cmp(a.host, b.host)
+    if host != .Equal { return host }
+    let repository = std.text.cmp(a.repository, b.repository)
+    if repository != .Equal { return repository }
+    a.number.cmp(b.number)
+}
+
+/// Classify a host failure, keeping the CLI's own words as detail. The kind is what a client
+/// renders; not-signed-in stands apart because it is the one the person can fix. `gh` exits 4
+/// for it, and older builds only say so on stderr, so both are checked.
+pub fn classify_host_error(cli: git.GhCli, host: str, error: git.Error, doing: str) -> (proto.PullRequestFailureKind, str) needs { std.sys.Fs } {
+    match error {
+        .Io(io) if io.kind is .NotFound => {
+            if cli.executable.contains("/") {
+                (.CliMissing, "GitHub CLI was not found at ${cli.executable}")
+            } else {
+                (.CliMissing, "GitHub CLI (${cli.executable}) was not found on PATH")
+            }
+        }
+        .Io(io) => (.HostRefused, "could not start GitHub CLI ${cli.program()} for $host: ${io.kind.message()}")
+        .Timeout { timeout_ms } => (.TimedOut, "GitHub CLI timed out after ${timeout_ms / 1000}s while $doing")
+        .CommandFailed { status, stderr, .. } => {
+            let kind: proto.PullRequestFailureKind = if status == GH_AUTH_EXIT || mentions_authentication(stderr) { .NotSignedIn } else { .HostRefused }
+            let detail = stderr.trim()
+            (kind, if detail.is_empty() { "GitHub CLI failed while $doing" } else { "GitHub CLI failed while $doing: $detail" })
+        }
+        other => (.HostRefused, "GitHub CLI failed while $doing: ${other.text()}")
+    }
+}
+
+pub fn mentions_authentication(stderr: str) -> bool {
+    let lower = std.text.ascii_lower_str(stderr)
+    for needle in ["gh auth login", "not logged", "bad credentials", "authentication", "unauthorized", "http 401"] {
+        if lower.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn not_found(target: git.GhRepo, number: u32, message: Option<str>) -> str {
+    let detail = match message { .Some(m) => ": $m", .None => "" }
+    "${target.name_with_owner()}#$number on ${target.host} was not found, or this GitHub account cannot see it$detail"
+}
+
+/// Err naming the state of a pull request that is not open; `verb` is what only an open one can be.
+pub fn require_open(lifecycle: git.PullRequestLifecycle, repository: str, number: u32, verb: str) -> Result<(), str> {
+    let state = match lifecycle {
+        .Open => return .Ok(())
+        .Merged => "merged"
+        .Closed => "closed"
+        .Unknown => "not open"
+    }
+    .Err("$repository#$number is $state; only an open pull request can be $verb")
+}
+
+/// A `MergePullRequest`'s fields.
+@derive(Eq, Show)
+pub struct MergeAsk {
+    pub host: str
+    pub repository: str
+    pub number: u32
+    pub method: proto.MergeMethod
+    pub subject: str
+    pub body: str
+    pub head_oid: str
+    pub delete_branch: bool
+}
+
+/// Why a merge cannot be sent to the host as asked.
+pub fn validate_merge(ask: MergeAsk) -> Result<(), str> {
+    let oid = ask.head_oid
+    let hex = true
+    for b in std.bytes.of_str(oid) {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { hex = false }
+    }
+    if !(oid.len() == 40 || oid.len() == 64) || !hex { return .Err("head_oid must be a full commit id (40 or 64 hex characters)") }
+    if ask.subject.len() > proto.MAX_MERGE_SUBJECT_BYTES { return .Err("the subject is longer than ${proto.MAX_MERGE_SUBJECT_BYTES} bytes") }
+    if ask.body.len() > proto.MAX_MERGE_BODY_BYTES { return .Err("the message body is longer than ${proto.MAX_MERGE_BODY_BYTES} bytes") }
+    if ask.subject.contains("\u{0}") || ask.subject.contains("\n") || ask.subject.contains("\r") || ask.body.contains("\u{0}") {
+        return .Err("the subject is one line, and neither part may hold a NUL byte")
+    }
+    if ask.method.takes_message() && ask.subject.trim().is_empty() { return .Err("a merge commit needs a subject") }
+    .Ok(())
+}
+
+/// What a `gh pr merge` that ran came to.
+@derive(Eq, Show)
+pub enum MergeOutcome {
+    Merged
+    /// Accepted without merging yet, or not confirmed; the sentence for the person.
+    Pending(str)
+    Refused(str)
+    /// No answer in time: the merge may or may not have happened.
+    Unknown(str)
+}
+
+/// `gh pr merge` also exits 0 when a merge queue or auto-merge takes it; only `MERGED` read back
+/// counts as merged.
+pub fn accepted_merge(read: Result<git.SinglePullRequest, git.Error>) -> MergeOutcome {
+    let .Ok(single) = read else { return .Pending(MERGE_UNCONFIRMED) }
+    match single.found {
+        .Some((_, .Merged)) => .Merged
+        .Some((_, .Open)) => if single.auto_merge { .Pending(AUTO_MERGE_ON) } else { .Pending(MERGE_QUEUED) }
+        _ => .Pending(MERGE_UNCONFIRMED)
+    }
+}
+
+// ---- Worker side
+
+pub fn read_one_pull_request(target: git.GhRepo, number: u32, projects: [(proto.Id, Option<str>)], github: GithubSettings, path_entries: Vec<str>) -> Result<proto.PullRequest, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cli = github.cli(path_entries)
+    let single = match (try git.fetch_pull_request_with_cli(cli, target, number)) {
+        .Ok(s) => s
+        .Err(e) => return .Err(classify_host_error(cli, target.host, e, "reading ${target.name_with_owner()}#$number").1)
+    }
+    let git.SinglePullRequest { viewer, found, message, .. } = move single
+    let .Some((row, lifecycle)) = move found else { return .Err(not_found(target, number, message)) }
+    if require_open(lifecycle, row.repository, number, "reviewed") is .Err(why) { return .Err(why) }
+    let owners = owners_of(resolve_sources(projects, github).repositories)
+    map_pull_request(move row, viewer, owners)
+}
+
+pub fn read_merge_context(target: git.GhRepo, number: u32, cli: git.GhCli) -> Result<proto.MergeContext, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let read = match (try git.fetch_merge_context_with_cli(cli, target, number)) {
+        .Ok(r) => r
+        .Err(e) => return .Err(classify_host_error(cli, target.host, e, "reading ${target.name_with_owner()}#$number").1)
+    }
+    let git.MergeContextRead { found, message } = move read
+    let .Some((context, lifecycle)) = move found else { return .Err(not_found(target, number, message)) }
+    if require_open(lifecycle, target.name_with_owner(), number, "merged") is .Err(why) { return .Err(why) }
+    .Ok(context)
+}
+
+pub fn send_merge(ask: MergeAsk, target: git.GhRepo, cli: git.GhCli) -> MergeOutcome needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let sent = try git.merge_pull_request_with_cli(cli, target, ask.number, ask.method, ask.subject.trim(), ask.body, std.text.ascii_lower_str(ask.head_oid), ask.delete_branch)
+    match sent {
+        .Ok(_) => accepted_merge(try git.fetch_pull_request_with_cli(cli, target, ask.number))
+        .Err(.Timeout { timeout_ms }) => .Unknown("GitHub did not answer within ${timeout_ms / 1000} s; the merge may have happened — check the pull request before merging again")
+        .Err(e) => .Refused(classify_host_error(cli, target.host, e, "merging ${target.name_with_owner()}#${ask.number}").1)
+    }
+}
+
+/// Commit (when asked), push, then `gh pr create`; the URL or what failed.
+pub fn open_pull_request(path: str, title: str, body: str, base: Option<str>, draft: bool, commit: Option<proto.CommitPlan>, cli: git.GhCli, push_timeout_ms: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let opened: Result<str, git.Error> = try {
+        if commit is .Some(plan) { commit_for_pull_request(path, plan)? }
+        let remote = git.default_remote(path)? ?? fail git.Error.CommandFailed { args: ["push"], status: -1, stderr: "the repository has no remote" }
+        git.push(path, remote, .Some(push_timeout_ms))?
+        git.create_pull_request_with_cli(cli, path, title, body, base, draft)?.url
+    }
+    match opened {
+        .Ok(url) => .Ok(url)
+        .Err(e) => .Err(e.text())
+    }
+}
+
+/// One commit of everything uncommitted, on a new branch when the checkout is on its default:
+/// never on the default branch itself.
+pub fn commit_for_pull_request(path: str, plan: proto.CommitPlan) needs { std.sys.Process, std.sys.Env } fails { git.Error } {
+    let current = git.current_branch(path)?
+    let default = git.default_branch(path)?
+    let step = match proto.branch_step(current, default, plan.branch) {
+        .Ok(s) => s
+        .Err(reason) => fail git.Error.CommandFailed { args: ["switch"], status: -1, stderr: reason }
+    }
+    let dirty = git.status(path)?.dirty
+    if step is .Create(branch) {
+        if !dirty { fail git.Error.CommandFailed { args: ["commit"], status: -1, stderr: "nothing to commit" } }
+        git.switch_new_branch(path, branch)?
+    }
+    if dirty { let _ = git.commit(path, plan.message)? }
+}
+
+// ---- Reactor side
+
+/// The project roots a listing resolves, narrowed to `scope`.
+pub fn Core.pull_request_projects(core: Core, scope: Option<proto.Id>) -> Vec<(proto.Id, Option<str>)> {
+    let out: Vec<(proto.Id, Option<str>)> = []
+    for p in core.projects.values_view() {
+        let wanted = match scope { .Some(id) => p.id == id, .None => true }
+        if wanted { out.push((p.id, p.git_root.clone())) }
+    }
+    out
+}
+
+/// The login-shell `PATH` `gh` is found on: a GUI launched from Finder has neither Homebrew
+/// nor a user bin directory.
+pub fn Core.gh_path_entries(core: Core) -> Vec<str> {
+    match core.env { .Some(env) => env.path_entries.clone(), .None => [] }
+}
+
+pub fn Core.gh_cli(core: Core) -> git.GhCli { github_settings(core.config).cli(core.gh_path_entries()) }
+
+/// Ack when the refresh starts. One listing runs at a time; an ask it does not answer runs after
+/// it, latest wins.
+pub fn Core.refresh_pull_requests(mut core: Core, reply: Reply, kind: proto.ClientKind, force: bool, scope: Option<proto.Id>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: .RefreshPullRequests { force, project_id: scope } })
+        return .Later
+    }
+    if scope is .Some(id) && !core.projects.contains(id) { return .Now(.Err(proto.ProtocolError.invalid_request("unknown project"))) }
+    let asked = RefreshAsk { scope, force }
+    if core.gitops.refreshing is .Some(running) {
+        core.gitops.refresh_next = next_refresh(running, core.gitops.refresh_next, asked)
+        return .Now(.Ok(.Ack))
+    }
+    core.gitops.refreshing = .Some(asked)
+    if !core.submit_listing(asked) {
+        core.gitops.refreshing = .None
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Now(.Ok(.Ack))
+}
+
+/// A refresh the daemon asks for itself: the sweeper's, or the re-read after a mutation, which
+/// no read already running answers. It keeps the scope a client asked for last and never
+/// replaces a client's queued ask.
+pub fn Core.refresh_pull_requests_in_background(mut core: Core, after_mutation: bool) needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    if core.gitops.refresh_next.is_some() { return }
+    let completed = core.gitops.cache.scope()
+    let scope: Option<proto.Id> = match core.gitops.refreshing { .Some(r) => r.scope, .None => completed }
+    if scope is .Some(id) && !core.projects.contains(id) { scope = .None }
+    let asked = RefreshAsk { scope, force: after_mutation }
+    if core.gitops.refreshing is .Some(running) {
+        core.gitops.refresh_next = if after_mutation { .Some(asked) } else { next_refresh(running, .None, asked) }
+        return
+    }
+    core.gitops.refreshing = .Some(asked)
+    if !core.submit_listing(asked) {
+        core.gitops.refreshing = .None
+        core.log.warn("could not start a pull-request refresh")
+    }
+}
+
+priv fn Core.submit_listing(mut core: Core, ask: RefreshAsk) -> bool needs { pty.PtySys, std.os.Libc } {
+    let job = GitJob.Listing {
+        ask
+        projects: core.pull_request_projects(ask.scope)
+        github: github_settings(core.config)
+        path_entries: core.gh_path_entries()
+        cached_fingerprint: if ask.force { .None } else { .Some(core.gitops.cache.fingerprint.clone()) }
+        cached_at: core.gitops.cache.fetched_at
+        generation: core.gitops.cache.generation
+    }
+    core.jobs.submit(Job.Git(job))
+}
+
+pub fn Core.on_listed(mut core: Core, fingerprint: str, generation: u64, move state: Option<proto.PullRequestState>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if move state is .Some(s) { core.gitops.cache.update(fingerprint, move s, generation, std.sys.Clock.now()) }
+    let snapshot = core.gitops.cache.snapshot()
+    core.broadcast(proto.DaemonEvent.PullRequestsUpdated { state: snapshot })
+    let next = core.gitops.refresh_next
+    core.gitops.refresh_next = .None
+    core.gitops.refreshing = next
+    if next is .Some(n) {
+        if !core.submit_listing(n) { core.gitops.refreshing = .None }
+    }
+}
+
+pub fn Core.start_pull_request_sweeper(mut core: Core) needs { std.sys.Clock } {
+    let period = core.config.int_at("github.refresh_secs")
+    if period == 0 { return }
+    core.timers.push(Timer { at: std.sys.Clock.now() + period * 1_000_000_000, kind: .PullRequestSweep })
+}
+
+pub fn Core.sweep_pull_requests(mut core: Core) needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    core.refresh_pull_requests_in_background(false)
+    core.start_pull_request_sweeper()
+}
+
+/// Read one pull request by its link and pin it; a second read of the same one rides the first.
+pub fn Core.fetch_pull_request(mut core: Core, reply: Reply, kind: proto.ClientKind, host: str, repository: str, number: u32) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: .FetchPullRequest { host: host.clone(), repository: repository.clone(), number } })
+        return .Later
+    }
+    let github = github_settings(core.config)
+    let target = match single_target(host, repository, number, github) {
+        .Ok(t) => t
+        .Err(why) => return .Now(.Err(proto.ProtocolError.invalid_request(why)))
+    }
+    let key = pr_key(target.host, target.name_with_owner(), number)
+    if !core.gitops.cache.begin(.Fetch, key) { return .Now(.Ok(.Ack)) }
+    let job = GitJob.FetchOne { key: key.clone(), target, number, host: host.clone(), repository: repository.clone(), projects: core.pull_request_projects(.None), github, path_entries: core.gh_path_entries(), generation: core.gitops.cache.generation }
+    if !core.jobs.submit(Job.Git(job)) {
+        core.gitops.cache.end(.Fetch, key)
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Now(.Ok(.Ack))
+}
+
+pub fn Core.on_fetched(mut core: Core, key: PrKey, move host: str, move repository: str, number: u32, generation: u64, move read: Result<proto.PullRequest, str>) needs { std.sys.Net, std.sys.Poll } {
+    let error: Option<str> = match move read {
+        .Ok(pr) => {
+            let name = pr.repository.clone()
+            if core.gitops.cache.pin_read(move pr, generation) {
+                let snapshot = core.gitops.cache.snapshot()
+                core.broadcast(proto.DaemonEvent.PullRequestsUpdated { state: snapshot })
+                .None
+            } else {
+                .Some("$name#$number was merged while it was being read")
+            }
+        }
+        .Err(why) => .Some(why)
+    }
+    core.gitops.cache.end(.Fetch, key)
+    core.broadcast(proto.DaemonEvent.PullRequestFetched { host, repository, number, error })
+}
+
+/// Read what a merge message is drafted from; never cached.
+pub fn Core.get_merge_context(mut core: Core, reply: Reply, kind: proto.ClientKind, host: str, repository: str, number: u32) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: .GetPullRequestMergeContext { host: host.clone(), repository: repository.clone(), number } })
+        return .Later
+    }
+    let target = match single_target(host, repository, number, github_settings(core.config)) {
+        .Ok(t) => t
+        .Err(why) => return .Now(.Err(proto.ProtocolError.invalid_request(why)))
+    }
+    let key = pr_key(target.host, target.name_with_owner(), number)
+    if !core.gitops.cache.begin(.MergeContext, key) { return .Now(.Ok(.Ack)) }
+    let job = GitJob.MergeContext { key: key.clone(), target, number, host: host.clone(), repository: repository.clone(), cli: core.gh_cli() }
+    if !core.jobs.submit(Job.Git(job)) {
+        core.gitops.cache.end(.MergeContext, key)
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Now(.Ok(.Ack))
+}
+
+pub fn Core.on_merge_context(mut core: Core, key: PrKey, move host: str, move repository: str, number: u32, move read: Result<proto.MergeContext, str>) needs { std.sys.Net, std.sys.Poll } {
+    core.gitops.cache.end(.MergeContext, key)
+    let (context, error): (Option<proto.MergeContext>, Option<str>) = match move read {
+        .Ok(c) => (.Some(c), .None)
+        .Err(why) => (.None, .Some(why))
+    }
+    core.broadcast(proto.DaemonEvent.PullRequestMergeContextRead { host, repository, number, context, error })
+}
+
+/// A person's merge, pinned to the head it read. A second merge of the same pull request while
+/// one runs is `Conflict`, not coalesced: it may carry another method or message.
+pub fn Core.merge_pull_request(mut core: Core, reply: Reply, kind: proto.ClientKind, move ask: MergeAsk) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        let MergeAsk { host, repository, number, method, subject, body, head_oid, delete_branch } = move ask
+        core.env_waiters.push(Deferred { reply, kind, request: .MergePullRequest { host, repository, number, method, subject, body, head_oid, delete_branch } })
+        return .Later
+    }
+    let target = match single_target(ask.host, ask.repository, ask.number, github_settings(core.config)) {
+        .Ok(t) => t
+        .Err(why) => return .Now(.Err(proto.ProtocolError.invalid_request(why)))
+    }
+    if validate_merge(ask) is .Err(why) { return .Now(.Err(proto.ProtocolError.invalid_request(why))) }
+    let key = pr_key(target.host, target.name_with_owner(), ask.number)
+    if !core.gitops.cache.begin(.Merge, key) {
+        return .Now(.Err(proto.ProtocolError.conflict("a merge of this pull request is already running")))
+    }
+    let job = GitJob.Merge { key: key.clone(), ask, target, cli: core.gh_cli() }
+    if !core.jobs.submit(Job.Git(job)) {
+        core.gitops.cache.end(.Merge, key)
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Now(.Ok(.Ack))
+}
+
+pub fn Core.on_merged(mut core: Core, key: PrKey, move ask: MergeAsk, move outcome: MergeOutcome) needs { std.sys.Net, std.sys.Poll } {
+    if !(outcome is .Refused(_)) {
+        core.gitops.cache.invalidate()
+        if outcome is .Merged {
+            core.gitops.cache.forget(key)
+            let snapshot = core.gitops.cache.snapshot()
+            core.broadcast(proto.DaemonEvent.PullRequestsUpdated { state: snapshot })
+        }
+    }
+    let (error, queued): (Option<str>, Option<str>) = match move outcome {
+        .Merged => (.None, .None)
+        .Pending(q) => (.None, .Some(q))
+        .Refused(e) => (.Some(e), .None)
+        .Unknown(e) => (.Some(e), .None)
+    }
+    core.gitops.cache.end(.Merge, key)
+    let MergeAsk { host, repository, number, .. } = move ask
+    core.broadcast(proto.DaemonEvent.PullRequestMerged { host, repository, number, error, queued })
+}
+
+/// Ack when the commit, push and `gh` start; `PullRequestOpened` reports the end. A second ask
+/// for the same workspace while one runs rides it.
+pub fn Core.create_pull_request(mut core: Core, reply: Reply, kind: proto.ClientKind, workspace_id: proto.Id, title: str, body: str, base: Option<str>, commit: Option<proto.CommitPlan>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        let request: proto.Request = match commit {
+            .Some(plan) => .CommitAndOpenPullRequest { workspace_id, commit: plan.clone(), title: title.clone(), body: body.clone(), base: base.clone() }
+            .None => .CreatePullRequest { workspace_id, title: title.clone(), body: body.clone(), base: base.clone() }
+        }
+        core.env_waiters.push(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let path = w.path.clone()
+    if !core.gitops.opening.insert(workspace_id) { return .Now(.Ok(.Ack)) }
+    let timeout = core.config.int_at("git.fetch_timeout_secs")
+    let job = GitJob.OpenPr {
+        workspace_id
+        path
+        title: title.clone()
+        body: body.clone()
+        base: base.clone()
+        draft: false
+        commit: commit.clone()
+        cli: core.gh_cli()
+        push_timeout_ms: if timeout == 0 { git.GIT_NETWORK_TIMEOUT_MS } else { timeout * 1000 }
+    }
+    if !core.jobs.submit(Job.Git(job)) {
+        let _ = core.gitops.opening.remove(workspace_id)
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Now(.Ok(.Ack))
+}
+
+pub fn Core.on_pull_request_opened(mut core: Core, workspace_id: proto.Id, move opened: Result<str, str>, status: Option<git.RepoStatus>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let _ = core.gitops.opening.remove(workspace_id)
+    if status is .Some(s) { core.apply_status(workspace_id, s) }
+    match move opened {
+        .Ok(url) => {
+            core.broadcast(proto.DaemonEvent.PullRequestOpened { workspace_id, url: .Some(url), error: .None })
+            core.gitops.cache.invalidate()
+            core.refresh_pull_requests_in_background(true)
+        }
+        .Err(why) => core.broadcast(proto.DaemonEvent.PullRequestOpened { workspace_id, url: .None, error: .Some(why) })
+    }
+}
+
+/// An agent hands its pull-request text to the clients; Forge stores none of it.
+pub fn Core.submit_pull_request_draft(mut core: Core, session_id: proto.Id, move draft: proto.PullRequestDraft) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Net, std.sys.Poll } {
+    let longest = std.num.max(std.num.max(draft.title.len(), draft.body.len()), std.num.max(draft.branch.len(), draft.commit_message.len()))
+    if longest > proto.MAX_DRAFT_FIELD_BYTES { return .Err(proto.ProtocolError.invalid_request("a draft field exceeds ${proto.MAX_DRAFT_FIELD_BYTES} bytes")) }
+    if draft.title.trim().is_empty() || draft.commit_message.trim().is_empty() {
+        return .Err(proto.ProtocolError.invalid_request("a draft needs a title and a commit message"))
+    }
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("no session ${session_id.text()}")) }
+    let workspace_id = s.workspace_id
+    if core.hand_pr_draft_over(session_id, draft) { return .Ok(.Ack) }
+    core.broadcast(proto.DaemonEvent.PullRequestDraftReady { workspace_id, session_id, draft })
+    .Ok(.Ack)
+}

@@ -1,0 +1,113 @@
+namespace proto
+
+@derive(Eq, Show)
+pub enum ClientMessage {
+    /// Must be the first message after connecting.
+    Hello(Hello)
+    /// The daemon echoes `request_id` in the matching `DaemonMessage.Response`.
+    Request { request_id: u64, body: Request }
+}
+
+@derive(Eq, Show)
+pub enum DaemonMessage {
+    HelloAck(HelloAck)
+    /// Sent instead of `HelloAck` when the protocol versions differ.
+    HelloReject(HelloReject)
+    Response { request_id: u64, body: Result<Response, ProtocolError> }
+    /// Unsolicited; carries no request id.
+    Event(DaemonEvent)
+}
+
+// ---- Wire
+
+/// Externally tagged, as serde writes a `Result`: `{"Ok": value}` or `{"Err": error}`.
+impl<T: Wire, E: Wire> Wire for Result<T, E> {
+    fn write(x: Result<T, E>, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Ok(v) => {
+                put_variant(mut w, "Ok")?
+                T.write(v, mut w)?
+            }
+            .Err(e) => {
+                put_variant(mut w, "Err")?
+                E.write(e, mut w)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Result<T, E> fails { WireError } {
+        let v = variant(d, n, "Result")?
+        match v.name {
+            "Ok" => .Ok(T.read(d, payload(v, v.name)?)?)
+            "Err" => .Err(E.read(d, payload(v, v.name)?)?)
+            _ => fail unknown_variant("Result", v.name)
+        }
+    }
+}
+
+impl Wire for ClientMessage {
+    fn write(x: ClientMessage, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Hello(hello) => {
+                put_variant(mut w, "Hello")?
+                emit(hello, mut w)?
+            }
+            .Request { request_id, body } => {
+                put_variant(mut w, "Request")?
+                put_struct(mut w, 2)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "body", body)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ClientMessage fails { WireError } {
+        let v = variant(d, n, "ClientMessage")?
+        match v.name {
+            "Hello" => .Hello(take(d, payload(v, v.name)?)?)
+            "Request" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Request", 2)?
+                .Request { request_id: req(d, p, "request_id", 0)?, body: req(d, p, "body", 1)? }
+            }
+            _ => fail unknown_variant("ClientMessage", v.name)
+        }
+    }
+}
+
+impl Wire for DaemonMessage {
+    fn write(x: DaemonMessage, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .HelloAck(ack) => {
+                put_variant(mut w, "HelloAck")?
+                emit(ack, mut w)?
+            }
+            .HelloReject(reject) => {
+                put_variant(mut w, "HelloReject")?
+                emit(reject, mut w)?
+            }
+            .Response { request_id, body } => {
+                put_variant(mut w, "Response")?
+                put_struct(mut w, 2)
+                put(mut w, "request_id", request_id)?
+                put(mut w, "body", body)?
+            }
+            .Event(event) => {
+                put_variant(mut w, "Event")?
+                emit(event, mut w)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DaemonMessage fails { WireError } {
+        let v = variant(d, n, "DaemonMessage")?
+        match v.name {
+            "HelloAck" => .HelloAck(take(d, payload(v, v.name)?)?)
+            "HelloReject" => .HelloReject(take(d, payload(v, v.name)?)?)
+            "Response" => {
+                let p = payload(v, v.name)?
+                expect_struct(d, p, "Response", 2)?
+                .Response { request_id: req(d, p, "request_id", 0)?, body: req(d, p, "body", 1)? }
+            }
+            "Event" => .Event(take(d, payload(v, v.name)?)?)
+            _ => fail unknown_variant("DaemonMessage", v.name)
+        }
+    }
+}

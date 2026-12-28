@@ -1,0 +1,557 @@
+namespace forgectl
+
+const MAX_ROUND_FINDINGS: u64 = 32 * 1024
+
+/// The snapshot as JSON and decoded, for the commands that need the protocol's own types.
+pub struct Snapshot {
+    pub json: J
+    pub providers: Vec<proto.ProviderInfo>
+    pub spec_runs: Vec<proto.SpecRunView>
+}
+
+pub fn load_snapshot(mut app: App, mut client: Client) -> Snapshot needs { CommandHost } fails { Exit } {
+    let got: Result<Answer, ClientError> = try client.request(.GetSnapshot, app.timeout_ns)
+    let a = match move got {
+        .Ok(a) => a
+        .Err(e) => fail client_failure(mut app, e, false)
+    }
+    let providers: Vec<proto.ProviderInfo> = []
+    let spec_runs: Vec<proto.SpecRunView> = []
+    if answer_response(a) is .Some(.Snapshot { providers: p, spec_runs: s, .. }) {
+        providers = p.clone()
+        spec_runs = s.clone()
+    }
+    Snapshot { json: flatten(a.body), providers, spec_runs }
+}
+
+/// `std::env::current_exe`, canonical; `forgectl` when it cannot be found.
+pub fn current_exe() -> str needs { CommandHost } {
+    let raw: str = match std.os.argv0_bytes() {
+        .Some(b) => b.to_str() ?? ""
+        .None => ""
+    }
+    if raw.is_empty() { return "forgectl" }
+    if index_of(raw, "/").is_some() { return canonical(raw) ?? "forgectl" }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join(dir, raw)
+        if is_file(candidate) { return canonical(candidate) ?? candidate.clone() }
+    }
+    "forgectl"
+}
+
+priv fn spec_args_of(m: Matches) -> SpecArgs {
+    SpecArgs {
+        spec: m.get("spec") ?? ""
+        preset: m.get("preset") ?? "claude"
+        coder: m.get("coder")
+        coder_effort: m.get("coder_effort")
+        coder_model: m.get("coder_model")
+        coder_profile: m.get("coder_profile")
+        worktree: m.get("worktree")
+        base: m.get("base")
+        rounds: (m.u64_of("rounds") ?? 3).to_u32()
+        name: m.get("name") ?? "spec"
+    }
+}
+
+pub struct SpecArgs {
+    pub spec: str
+    pub preset: str
+    pub coder: Option<str>
+    pub coder_effort: Option<str>
+    pub coder_model: Option<str>
+    pub coder_profile: Option<str>
+    pub worktree: Option<str>
+    pub base: Option<str>
+    pub rounds: u32
+    pub name: str
+}
+
+priv fn spec_error_text(e: proto.SpecError) -> str { e.message() }
+
+priv fn prepare(mut app: App, snap: Snapshot, args: SpecArgs, planner_is_session: bool, surface: proto.ToolSurface) -> proto.SpecRun needs { CommandHost } fails { Exit } {
+    let help = ["forgectl", "spec", "--help"]
+    let source: proto.SpecSource = if args.spec == "-" {
+        match read_capped_stdin(proto.MAX_INLINE_SPEC_BYTES) {
+            .Ok(text) => .Inline(text.clone())
+            .Err(message) => fail app.usage(message, help)
+        }
+    } else {
+        match proto.classify(args.spec, { p => is_file(p) }) {
+            .Ok(s) => s.clone()
+            .Err(e) => if e is .MissingFile(_) {
+                fail app.fail(4, "not_found", spec_error_text(e), jobj([]), next1(help))
+            } else {
+                fail app.usage(spec_error_text(e), help)
+            }
+        }
+    }
+    match source {
+        .File(path) => source = .File(canonical(path) ?? path.clone())
+        .Inline(text) => if text.len() > proto.MAX_INLINE_SPEC_BYTES {
+            fail app.usage("an inline spec is capped at ${proto.MAX_INLINE_SPEC_BYTES} bytes; save it to a file", help)
+        }
+        _ => ()
+    }
+    let provider: str = ""
+    let effort: Option<str> = .None
+    match args.coder {
+        .Some(p) => {
+            provider = p.clone()
+            effort = args.coder_effort.clone()
+        }
+        .None => {
+            let preset: proto.Preset = if args.preset == "mix" { .Mix } else { .Claude }
+            let (p, e) = preset.coder()
+            provider = p.clone()
+            effort = match args.coder_effort {
+                .Some(own) => .Some(own.clone())
+                .None => e.clone()
+            }
+        }
+    }
+    check_agent(mut app, snap, provider, effort, args.coder_model, "coder")?
+    let coder_profile: Option<str> = match args.coder_profile {
+        .Some(raw) => .Some(profile_of(mut app, snap, provider, raw, "coder")?)
+        .None => .None
+    }
+    proto.SpecRun {
+        source
+        coder: proto.Coder { provider, profile: coder_profile, effort, model: args.coder_model.clone() }
+        forgectl: current_exe()
+        name: args.name.trim()
+        worktree: args.worktree.clone()
+        base: args.base.clone()
+        rounds: args.rounds
+        planner_is_session
+        surface
+    }
+}
+
+priv fn descriptor_of(mut app: App, snap: Snapshot, id: str, role: str) -> proto.AgentDescriptor needs { CommandHost } fails { Exit } {
+    for p in snap.providers {
+        if p.descriptor.id == id { return p.descriptor.clone() }
+    }
+    fail app.fail(4, "not_found", "$role provider $id is unknown", jobj([jf("role", jstr(role)), jf("provider", jstr(id))]), next1(["forgectl", "providers"]))
+}
+
+/// The UUID of `raw`, a profile of `provider` named by UUID or case-insensitive name.
+priv fn profile_of(mut app: App, snap: Snapshot, provider: str, raw: str, role: str) -> str needs { CommandHost } fails { Exit } {
+    for p in snap.json.list("agent_profiles") {
+        if p.str_at("provider_id") == .Some(provider.clone()) && (p.str_at("id") == .Some(raw.clone()) || ascii_eq_ignore_case(p.str_at("name") ?? "", raw)) {
+            return p.str_at("id") ?? ""
+        }
+    }
+    fail app.fail(4, "not_found", "$role profile $raw is not a profile of $provider", jobj([jf("role", jstr(role)), jf("provider", jstr(provider)), jf("profile", jstr(raw))]), next1(["forgectl", "providers"]))
+}
+
+priv fn check_agent(mut app: App, snap: Snapshot, id: str, effort: Option<str>, model: Option<str>, role: str) needs { CommandHost } fails { Exit } {
+    let d = descriptor_of(mut app, snap, id, role)?
+    if proto.agent_refusal(d.capabilities.supports_initial_prompt, d.model.is_some(), d.effort.clone(), effort, model) is .Some(reason) {
+        fail app.fail(1, "invalid_request", "$role provider $id $reason", jobj([jf("role", jstr(role)), jf("provider", jstr(id))]), next1(["forgectl", "providers"]))
+    }
+}
+
+/// `#123`, `123` or an issue link; anything else is not an issue.
+pub fn issue_ref(raw: str) -> Option<str> {
+    let text = raw.trim()
+    let digits: str = if text.starts_with("#") { text[1..].clone() } else { text.clone() }
+    if !digits.is_empty() {
+        let all = true
+        for i in 0..digits.len() {
+            if digits.byte(i) < '0' || digits.byte(i) > '9' { all = false }
+        }
+        if all { return .Some(digits) }
+    }
+    let spaced = index_of(text, " ").is_some() || index_of(text, "\t").is_some() || index_of(text, "\n").is_some() || index_of(text, "\r").is_some()
+    if text.starts_with("https://") && index_of(text, "/issues/").is_some() && !spaced { return .Some(text.clone()) }
+    .None
+}
+
+priv fn caller_workspace(store: J) -> Option<proto.Id> needs { std.sys.Env } {
+    let .Some(id) = env_session() else { return .None }
+    match find_by_id(store.list("sessions"), jid(id)) {
+        .Some(s) => j_id(s.at("workspace_id"))
+        .None => .None
+    }
+}
+
+/// `--project`/`--workspace`, else the caller's checkout.
+priv fn place_for_spec(mut app: App, store: J, project: Option<str>, workspace: Option<str>) -> proto.Id needs { CommandHost } fails { Exit } {
+    if project is .Some(raw) {
+        let id = place_project(mut app, store, raw)?
+        let w = place_workspace(mut app, store, .Some(id), workspace)?
+        return j_id(w.at("id")) ?? proto.Id.none()
+    }
+    if workspace is .Some(raw) {
+        let w = place_workspace(mut app, store, .None, .Some(raw.clone()))?
+        return j_id(w.at("id")) ?? proto.Id.none()
+    }
+    match caller_workspace(store) {
+        .Some(id) => id
+        .None => fail app.usage("pass --project, or run inside a Forge session", ["forgectl", "spec", "run", "--help"])
+    }
+}
+
+pub fn default_branch(name: str, unique: str) -> str {
+    let mapped = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if alnum {
+            let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            let one = std.bytes.Bytes.new()
+            one.push_byte(lower)
+            mapped.push(one.to_str() ?? "")
+        } else if (b & 0xC0) != 0x80 {
+            mapped.push("-")
+        }
+    }
+    let parts: Vec<str> = []
+    for part in mapped.split("-") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    let slug = std.text.join(parts, "-")
+    let label: str = if slug.is_empty() { "spec" } else { slug.clone() }
+    "spec/$label-${unique[unique.len() - 6..]}"
+}
+
+priv fn coder_json(c: proto.Coder) -> J {
+    jobj([jf("provider", jstr(c.provider)), jf("profile", jopt_str(c.profile)), jf("effort", jopt_str(c.effort)), jf("model", jopt_str(c.model))])
+}
+
+priv fn source_json(s: proto.SpecSource) -> J {
+    let reference: J = match s {
+        .ClaudeArtifact(url) | .Link(url) => jstr(url)
+        .File(path) => jstr(path)
+        .Inline(text) => jobj([jf("bytes", ju64(text.len()))])
+    }
+    jobj([jf("kind", jstr(s.kind())), jf("ref", reference)])
+}
+
+pub fn spec_dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let sub: str = m.path.get_cloned(1) ?? ""
+    match sub {
+        "run" => spec_start(mut app, mut client, m, false)?
+        "draft" => spec_start(mut app, mut client, m, true)?
+        "brief" => {
+            let snap = load_snapshot(mut app, mut client)?
+            let surface: proto.ToolSurface = if app.capturing { .Mcp } else { .Cli }
+            let run = prepare(mut app, snap, spec_args_of(m), env_session().is_some(), surface)?
+            let brief = proto.compose_planner_prompt(run)
+            if app.json {
+                app.print_ok(jobj([jf("brief", jstr(brief)), jf("coder", coder_json(run.coder)), jf("spec", source_json(run.source))]))
+            } else {
+                out_line(brief)
+            }
+        }
+        "save" => {
+            let snap = load_snapshot(mut app, mut client)?
+            let spec_run_id = run_ref(mut app, snap, m.get("run"))?
+            let (kind, cap): (proto.SpecArtifactKind, u64) = match m.get("kind") ?? "" {
+                "research" => (.Research, proto.MAX_RESEARCH_BYTES)
+                "plan" => (.Plan, proto.MAX_PLAN_BYTES)
+                "exit" => (.Exit, proto.SPEC_RUN_MAX_SPEC_BYTES)
+                _ => (.Spec, proto.SPEC_RUN_MAX_SPEC_BYTES)
+            }
+            let content = spec_read_text(mut app, m.get("file") ?? "", cap)?
+            let a = call(mut app, mut client, .SaveSpecArtifact { spec_run_id, caller_session_id: env_session(), kind, content, artifact_url: m.get("artifact_url") }, true)?
+            let (variant, body) = event_kind(a.body)
+            let warnings: J = if variant == "SpecArtifactSaved" { body.at("warnings") } else { .Arr([]) }
+            app.print_ok(jobj([jf("saved", to_json(kind)), jf("warnings", warnings)]))
+        }
+        "report" => {
+            let snap = load_snapshot(mut app, mut client)?
+            let spec_run_id = run_ref(mut app, snap, m.get("run"))?
+            let content = spec_read_text(mut app, m.get("file") ?? "", proto.MAX_REPORT_BYTES)?
+            let _ = call(mut app, mut client, .SubmitSpecReport { spec_run_id, caller_session_id: env_session(), content, artifact_url: m.get("artifact_url") }, true)?
+            app.print_ok(jobj([jf("reported", .Bool(true))]))
+        }
+        "round" => {
+            let snap = load_snapshot(mut app, mut client)?
+            let spec_run_id = run_ref(mut app, snap, m.get("run"))?
+            let findings: Option<str> = match m.get("file") {
+                .Some(path) => .Some(spec_read_text(mut app, path, MAX_ROUND_FINDINGS)?)
+                .None => .None
+            }
+            let accepted = findings.is_none()
+            let _ = call(mut app, mut client, .SpecRound { spec_run_id, caller_session_id: env_session(), findings }, true)?
+            app.print_ok(jobj([jf("accepted", .Bool(accepted))]))
+        }
+        "gate" => spec_gate(mut app, mut client, m)?
+        "status" => {
+            let snap = load_snapshot(mut app, mut client)?
+            let only = run_ref(mut app, snap, m.get("run"))?
+            let attention = m.flag("attention")
+            let jruns = snap.json.list("spec_runs")
+            let shown: Vec<J> = []
+            for i in 0..snap.spec_runs.len() {
+                let run = snap.spec_runs[i].clone()
+                if only is .Some(id) && run.id != id { continue }
+                if attention && !run.needs_attention() { continue }
+                if jruns.get_view(i) is .Some(j) { shown.push(run_json(j, run.needs_attention())) }
+            }
+            app.print_ok(jobj([jf("spec_runs", .Arr(shown))]))
+        }
+        "show" => {
+            let snap = load_snapshot(mut app, mut client)?
+            let .Some(spec_run_id) = run_ref(mut app, snap, m.get("run"))? else { fail unexpected(mut app) }
+            let a = call(mut app, mut client, .GetSpecRun { spec_run_id }, false)?
+            let (variant, detail) = event_kind(a.body)
+            if variant != "SpecRun" { fail unexpected(mut app) }
+            app.print_ok(detail)
+        }
+        _ => ()
+    }
+}
+
+priv fn unexpected(mut app: App) -> Exit needs { std.sys.Stdio } {
+    app.fail(1, "protocol", "unexpected response", jobj([]), [])
+}
+
+priv fn spec_start(mut app: App, mut client: Client, m: Matches, draft: bool) needs { CommandHost } fails { Exit } {
+    let snap = load_snapshot(mut app, mut client)?
+    let args = spec_args_of(m)
+    let issue: Option<str> = if draft { issue_ref(args.spec) } else { .None }
+    let spec = if issue.is_some() {
+        prepare(mut app, snap, SpecArgs { spec: "issue", ..args.clone() }, true, .Cli)?
+    } else {
+        prepare(mut app, snap, args, true, .Cli)?
+    }
+    let planner = m.get("planner") ?? "claude"
+    let effort: Option<str> = match m.get("planner_effort") {
+        .Some(e) => .Some(e.clone())
+        .None => {
+            let d = descriptor_of(mut app, snap, planner, "planner")?
+            proto.planner_effort(d.effort.clone())
+        }
+    }
+    let planner_model = m.get("planner_model")
+    check_agent(mut app, snap, planner, effort, planner_model, "planner")?
+    let planner_profile: Option<str> = match m.get("planner_profile") {
+        .Some(raw) => .Some(profile_of(mut app, snap, planner, raw, "planner")?)
+        .None => .None
+    }
+    let workspace_id = place_for_spec(mut app, snap.json, m.get("project"), m.get("workspace"))?
+    let source: proto.SpecRunSource = match issue {
+        .Some(reference) => .Issue { reference: reference.clone() }
+        .None => match spec.source {
+            .Inline(text) => .Inline { text: text.clone() }
+            .File(path) => .File { path: path.clone() }
+            .ClaudeArtifact(url) => .ClaudeArtifact { url: url.clone() }
+            .Link(url) => .Link { url: url.clone() }
+        }
+    }
+    let placement: proto.Placement = if m.flag("checkout") {
+        .Checkout
+    } else {
+        let branch: str = match spec.worktree {
+            .Some(b) => b.clone()
+            .None => {
+                let unique = proto.Id.new() ?? proto.Id.none()
+                default_branch(spec.name, unique.text())
+            }
+        }
+        .Worktree { branch, base: spec.base.clone() }
+    }
+    let delivery: proto.Delivery = match m.get("delivery") ?? "no-commit" {
+        "commit" => .Commit
+        "draft-pr" => .DraftPr
+        _ => .NoCommit
+    }
+    let options = proto.SpecOptions {
+        placement
+        delivery
+        rounds: spec.rounds
+        forge_review: !m.flag("no_forge_review")
+        session_per_stage: m.flag("session_per_stage")
+        publish_spec: m.flag("publish_spec")
+        publish_report: m.flag("publish_report")
+        checks_offline: false
+    }
+    let planner_pick = proto.AgentPick { provider: planner.clone(), profile: profile_id(planner_profile), effort, model: planner_model }
+    let coder_pick = proto.AgentPick { provider: spec.coder.provider.clone(), profile: profile_id(spec.coder.profile), effort: spec.coder.effort.clone(), model: spec.coder.model.clone() }
+    let doc: Option<proto.DocKind> = if draft {
+        match m.get("doc") {
+            .Some("spec") => .Some(.Spec)
+            .Some("adr") => .Some(.Adr)
+            .Some("tech-doc") => .Some(.TechDoc)
+            _ => .None
+        }
+    } else { .None }
+    let a = call(mut app, mut client, .StartSpecRun { workspace_id, name: spec.name.clone(), source, planner: planner_pick, coder: coder_pick, options: options.clone(), draft: doc }, true)?
+    let (variant, body) = event_kind(a.body)
+    if variant != "SpecRunStarted" { fail unexpected(mut app) }
+    let doc_json: J = match doc {
+        .Some(k) => to_json(k)
+        .None => .Null
+    }
+    app.print_ok(jobj([
+        jf("spec_run", body.at("spec_run_id"))
+        jf("drafter", body.at("session_id"))
+        jf("coder", coder_json(spec.coder))
+        jf("spec", source_json(spec.source))
+        jf("rounds", ju64(spec.rounds.to_u64()))
+        jf("placement", to_json(options.placement))
+        jf("delivery", to_json(options.delivery))
+        jf("doc", doc_json)
+    ]))
+}
+
+priv fn profile_id(raw: Option<str>) -> Option<proto.Id> {
+    match raw {
+        .Some(text) => proto.Id.parse_strict(text)
+        .None => .None
+    }
+}
+
+/// A run named by UUID or a prefix of at least 8 characters; none leaves it to the caller's session.
+priv fn run_ref(mut app: App, snap: Snapshot, raw: Option<str>) -> Option<proto.Id> needs { CommandHost } fails { Exit } {
+    let .Some(text) = raw else { return .None }
+    let found: Vec<proto.Id> = []
+    for run in snap.spec_runs {
+        let id = run.id.text()
+        if id == text || (text.len() >= 8 && id.starts_with(text)) { found.push(run.id) }
+    }
+    if found.len() == 1 { return .Some(found[0]) }
+    if found.is_empty() {
+        fail app.fail(4, "not_found", "spec run $text is unknown", jobj([]), next1(["forgectl", "spec", "status"]))
+    }
+    let ids: Vec<J> = []
+    for id in found { ids.push(jid(id)) }
+    fail app.fail(5, "ambiguous", "spec run $text is ambiguous", jobj([jf("candidates", .Arr(ids))]), next1(["forgectl", "spec", "status"]))
+}
+
+priv fn spec_read_text(mut app: App, path: str, cap: u64) -> str needs { CommandHost } fails { Exit } {
+    let help = ["forgectl", "spec", "--help"]
+    let got: Result<Capped, std.sys.IoError> = try read_capped(path, cap)
+    match got {
+        .Err(e) => fail app.usage(io_text(e), help)
+        .Ok(read) => {
+            if read.truncated { fail app.usage("$path exceeds $cap bytes", help) }
+            match utf8(read.bytes) {
+                .Some(text) => text.clone()
+                .None => fail app.usage("the file is not UTF-8", help)
+            }
+        }
+    }
+}
+
+/// `{:?}` of a review status, which is its wire name.
+priv fn review_status_debug(s: proto.ReviewStatus) -> str { s.wire_name() }
+
+priv fn spec_gate(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let help = ["forgectl", "spec", "gate", "--help"]
+    let snap = load_snapshot(mut app, mut client)?
+    let .Some(id) = run_ref(mut app, snap, m.get("run"))? else { fail app.usage("name the spec run", help) }
+    let found: Option<proto.SpecRunView> = .None
+    for run in snap.spec_runs {
+        if run.id == id { found = .Some(run.clone()) }
+    }
+    let .Some(run) = found else { fail unexpected(mut app) }
+    let kind: proto.GateKind = match run.stage {
+        .SpecGate => .Spec
+        .PlanGate => .Plan
+        .ResultGate => .Result
+        stage => {
+            if m.has("reject") && !stage.is_closed() {
+                .Result
+            } else {
+                fail app.fail(5, "precondition_failed", "spec run ${id.text()} is at ${stage.as_str()}, not at a gate", jobj([jf("stage", to_json(stage))]), next1(["forgectl", "spec", "status", id.text()]))
+            }
+        }
+    }
+    let options = run.options.clone()
+    let changed = false
+    if m.flag("checkout") {
+        options.placement = .Checkout
+        changed = true
+    }
+    if m.get("worktree") is .Some(branch) {
+        options.placement = .Worktree { branch: branch.clone(), base: m.get("base") }
+        changed = true
+    }
+    if m.get("delivery") is .Some(d) {
+        options.delivery = match d { "commit" => .Commit, "draft-pr" => .DraftPr, _ => .NoCommit }
+        changed = true
+    }
+    if m.u64_of("rounds") is .Some(r) {
+        options.rounds = r.to_u32()
+        changed = true
+    }
+    if m.get("forge_review") is .Some(v) {
+        options.forge_review = v == "true"
+        changed = true
+    }
+    if m.get("session_per_stage") is .Some(v) {
+        options.session_per_stage = v == "true"
+        changed = true
+    }
+    if m.flag("checks_offline") {
+        options.checks_offline = true
+        changed = true
+    }
+    let next = m.get("next")
+    let left_out: J = .Null
+    let text: Option<str> = m.get("text")
+    if m.flag("from_review") {
+        if next != .Some("another-round") {
+            fail app.usage("--from-review goes with --next another-round", help)
+        }
+        let (round_text, omitted) = review_round(mut app, mut client, run)?
+        left_out = ju64(omitted)
+        text = .Some(round_text)
+    }
+    let decision: proto.GateDecision = if m.flag("approve") && !m.has("changes") && !m.has("reject") {
+        let action: Option<proto.NextAction> = match next {
+            .Some("another-round") => match text {
+                .Some(t) => .Some(.AnotherRound { text: t.clone() })
+                .None => fail app.usage("another round takes --text", help)
+            }
+            .Some("draft-pr") => .Some(.OpenDraftPr)
+            .Some("discard") => .Some(.DiscardWorktree)
+            .Some("finish") => .Some(.Finish)
+            _ => .None
+        }
+        .Approve { options: if changed { .Some(options) } else { .None }, save_gate_action: m.flag("save_gate_action"), manual_checked: m.all("manual"), next: action }
+    } else if !m.flag("approve") && m.get("changes") is .Some(reason) && !m.has("reject") {
+        .Changes { reason: reason.clone() }
+    } else if !m.flag("approve") && !m.has("changes") && m.get("reject") is .Some(reason) {
+        .Reject { reason: reason.clone() }
+    } else {
+        fail app.usage("pass one of --approve, --changes <reason> or --reject <reason>", help)
+    }
+    let _ = call(mut app, mut client, .SpecGate { spec_run_id: id, caller_session_id: env_session(), gate: kind, decision }, true)?
+    app.print_ok(jobj([jf("spec_run", jid(id)), jf("gate", to_json(kind)), jf("findings_left_out", left_out)]))
+}
+
+/// The run's completed Forge Review as another round's text, and how many findings it left out.
+priv fn review_round(mut app: App, mut client: Client, run: proto.SpecRunView) -> (str, u64) needs { CommandHost } fails { Exit } {
+    let .Some(review_id) = run.review_id else {
+        fail app.fail(5, "precondition_failed", "spec run ${run.id.text()} has no Forge Review", jobj([]), next1(["forgectl", "spec", "status", run.id.text()]))
+    }
+    let a = call(mut app, mut client, .GetReview { review_id }, false)?
+    let .Some(.Review { run: review, findings, .. }) = answer_response(a) else { fail unexpected(mut app) }
+    match proto.review_round_text(review.status, findings) {
+        .Some(pair) => pair
+        .None => fail app.fail(5, "precondition_failed", "Forge Review ${review_id.text()} is ${review_status_debug(review.status)} with no standing finding to send (nits are never sent)", jobj([jf("review_id", jid(review_id)), jf("status", to_json(review.status))]), next1(["forgectl", "review", "show", review_id.text()]))
+    }
+}
+
+priv fn run_json(run: J, needs_attention: bool) -> J {
+    jobj([
+        jf("id", run.at("id"))
+        jf("name", run.at("name"))
+        jf("stage", run.at("stage"))
+        jf("route", run.at("route"))
+        jf("round", run.at("round"))
+        jf("rounds", run.at("options").at("rounds"))
+        jf("needs_attention", .Bool(needs_attention))
+        jf("attention", run.at("attention"))
+        jf("outcome", run.at("outcome"))
+        jf("since", run.at("updated_at"))
+        jf("sessions", run.at("sessions"))
+        jf("coder_workspace", run.at("coder_workspace_id"))
+    ])
+}

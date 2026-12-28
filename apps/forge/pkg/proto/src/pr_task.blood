@@ -1,0 +1,180 @@
+namespace proto
+
+// The prompt that asks an agent to draft a pull request, and what it hands back. The agent only
+// writes text; the daemon commits, pushes and opens the pull request itself. The wording before
+// the handover is the user's; the handover is not, because without it nothing reaches the daemon.
+
+/// The wording used when `[pull_requests] system_prompt` is empty.
+pub const DEFAULT_SYSTEM_PROMPT: str = "Write the pull request for the changes in this checkout, summarised below. Say what changed and why; do not list the files, the diff already does.\n\nWrite it the way this team does. Read what the repository says — CONTRIBUTING, AGENTS.md or CLAUDE.md, any commit or PR guide under docs/, `.github/pull_request_template.md` — and its recent history: `git log -n 20` and `gh pr list --state merged --limit 5 --json title,body`. If this repository has too little history to show a convention, read recent merged pull requests in other repositories of the same owner. The repository's written rules win."
+
+/// Appended to every prompt, whatever the user configured.
+const DRAFT_HANDOVER: str = "Do not edit files, commit, push or open the pull request: Forge Node does that as soon as you hand the text over.\n\nUncommitted changes go into one commit, so the commit message describes them all, in this repository's commit style. The branch is used only when this checkout is on its default branch; name it the way this repository names branches.\n\nHand the result over with the forge MCP tool `pr_draft` (title, branch, commit, commit_body, body: the pull request body in Markdown), and stop. Without that tool, run this command instead, quoting each value for the shell:\n\n```sh\nforgectl pr draft --title '<title>' --branch '<new-branch>' --commit '<commit subject>' [--commit-body '<commit body>'] <<'EOF'\n<pull request body in Markdown>\nEOF\n```"
+
+/// Patch bytes a prompt carries; past it files are named but not shown.
+pub const MAX_PROMPT_PATCH: u64 = 24 * 1024
+
+/// Where the checkout stands against its default branch.
+@derive(Eq, Show)
+pub struct BranchFacts {
+    pub default_branch: Option<str> = .None
+    /// Commits on this branch not on its upstream; none when unknown.
+    pub ahead: Option<u32> = .None
+}
+
+/// `system_prompt` when it says anything, else `DEFAULT_SYSTEM_PROMPT`.
+pub fn effective_system_prompt(system_prompt: view str) -> str {
+    let trimmed = trim_space(system_prompt)
+    if trimmed.is_empty() { DEFAULT_SYSTEM_PROMPT } else { trimmed }
+}
+
+/// The whole prompt: the user's wording, the fixed handover, then the change.
+pub fn agent_prompt(system_prompt: view str, diff: WorkspaceDiff, branch: BranchFacts) -> str {
+    let prompt = effective_system_prompt(system_prompt)
+    prompt.push("\n\n")
+    prompt.push(DRAFT_HANDOVER)
+    prompt.push("\n\n## The change\n\n")
+    if diff.branch is .Some(name) {
+        prompt.push("Branch `$name`")
+        if branch.default_branch is .Some(default) { prompt.push(" (default branch `$default`)") }
+        prompt.push(". ")
+    }
+    if branch.ahead is .Some(ahead) && ahead > 0 {
+        let base = match branch.default_branch {
+            .Some(b) => b.clone()
+            .None => "the default branch"
+        }
+        let plural = if ahead == 1 { "" } else { "s" }
+        prompt.push("$ahead commit$plural not yet pushed; read them with `git log` and `git diff $base...HEAD`, they belong in the pull request too. ")
+    }
+    if diff.files.is_empty() {
+        prompt.push("Nothing is uncommitted.\n")
+        return prompt
+    }
+    let totals = diff.totals()
+    let count = diff.files.len()
+    let files_plural = if count == 1 { "" } else { "s" }
+    prompt.push("Uncommitted: $count file$files_plural · +${totals.0} −${totals.1}.\n")
+    for file in diff.files {
+        prompt.push("\n- `${file.path}` (${status_word(file.status)}, +${file.additions} −${file.deletions})")
+    }
+    prompt.push("\n")
+    let patch = ""
+    let truncated = diff.truncated
+    for file in diff.files {
+        if patch.len() + file.patch.len() > MAX_PROMPT_PATCH {
+            truncated = true
+            break
+        }
+        patch.push(file.patch)
+    }
+    if !patch.is_empty() {
+        prompt.push("\n## The diff\n\n```diff\n")
+        prompt.push(patch)
+        prompt.push("\n```\n")
+    }
+    if truncated {
+        prompt.push("\nThe diff above is incomplete: some files were left out for length. Read the rest with `git diff` before writing.\n")
+    }
+    prompt
+}
+
+priv fn status_word(status: DiffStatus) -> str {
+    match status {
+        .Added => "added"
+        .Modified => "modified"
+        .Deleted => "deleted"
+        .Conflicted => "unresolved conflict"
+    }
+}
+
+/// Upper bound on any one field of a `PullRequestDraft`, checked before it is broadcast.
+pub const MAX_DRAFT_FIELD_BYTES: u64 = 64 * 1024
+
+/// The text the agent hands back through `pr_draft` or `forgectl pr draft`. Runtime-only.
+@derive(Eq, Show)
+pub struct PullRequestDraft {
+    pub title: str
+    /// Markdown.
+    pub body: str
+    /// The branch to create when the checkout is on its default branch.
+    pub branch: str
+    /// Full message for the single commit Forge makes.
+    pub commit_message: str
+}
+
+/// How Forge turns a checkout's uncommitted changes into the branch it pushes.
+@derive(Eq, Show)
+pub struct CommitPlan {
+    /// Created and switched to when the checkout is on its default branch or detached; ignored
+    /// on any other branch.
+    pub branch: Option<str>
+    /// Message for one commit of everything uncommitted (`git add -A`).
+    pub message: str
+}
+
+/// What to do about the branch before committing.
+@derive(Eq, Show)
+pub enum BranchStep {
+    /// Commit on the branch already checked out.
+    Keep
+    /// `git switch -c` this name first.
+    Create(str)
+}
+
+pub const DEFAULT_BRANCH_REFUSAL: str = "this checkout is on its default branch; name a new branch for the pull request"
+
+/// The branch a `CommitPlan` commits on: never the default branch, since a pull request from it to
+/// itself cannot be opened and pushing it would publish unreviewed work. With no known default,
+/// `main` and `master` are the default. Errs with `DEFAULT_BRANCH_REFUSAL` when the checkout is on
+/// its default branch, or detached, and no branch was named.
+pub fn branch_step(current: Option<str>, default: Option<str>, requested: Option<str>) -> Result<BranchStep, str> {
+    let on_default = match current {
+        .None => true
+        .Some(c) => match default {
+            .Some(d) => c == d
+            .None => c == "main" || c == "master"
+        }
+    }
+    if !on_default { return .Ok(.Keep) }
+    if requested is .Some(name) {
+        let trimmed = trim_space(name)
+        if !trimmed.is_empty() { return .Ok(.Create(trimmed)) }
+    }
+    .Err(DEFAULT_BRANCH_REFUSAL)
+}
+
+// ---- Wire
+
+impl Wire for PullRequestDraft {
+    fn write(x: PullRequestDraft, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "title", x.title)?
+        put(mut w, "body", x.body)?
+        put(mut w, "branch", x.branch)?
+        put(mut w, "commit_message", x.commit_message)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestDraft fails { WireError } {
+        expect_struct(d, n, "PullRequestDraft", 4)?
+        PullRequestDraft {
+            title: req(d, n, "title", 0)?
+            body: req(d, n, "body", 1)?
+            branch: req(d, n, "branch", 2)?
+            commit_message: req(d, n, "commit_message", 3)?
+        }
+    }
+}
+
+impl Wire for CommitPlan {
+    fn write(x: CommitPlan, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "branch", x.branch)?
+        put(mut w, "message", x.message)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> CommitPlan fails { WireError } {
+        expect_struct(d, n, "CommitPlan", 2)?
+        CommitPlan {
+            branch: opt(d, n, "branch", 0)?
+            message: req(d, n, "message", 1)?
+        }
+    }
+}

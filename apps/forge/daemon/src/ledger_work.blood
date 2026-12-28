@@ -1,0 +1,177 @@
+namespace daemon
+
+pub enum LedgerOp {
+    Checkout { run: proto.Run, controller: proto.ControllerSpec, tree: LedgerTree }
+    Place(Placement)
+    Report { id: proto.Id, caller: Option<proto.Id>, report: proto.AttemptReport, file: Option<str>, path: Option<str>, dir: str, base: Option<str> }
+    Review { attempt: proto.Attempt, path: str, base: Option<str>, patch: bool }
+    Integrate { task: proto.Task, path: str, how: proto.IntegrateHow, branch: Option<str> }
+    Clean(Cleanup)
+}
+
+pub enum LedgerResult {
+    Checkout { run: proto.Run, controller: proto.ControllerSpec, result: Result<NewTree, proto.ProtocolError> }
+    Placed(Result<Placed, proto.ProtocolError>)
+    Report { id: proto.Id, caller: Option<proto.Id>, result: Result<proto.AttemptReport, proto.ProtocolError> }
+    Review(Result<proto.Response, proto.ProtocolError>)
+    Integrated { task: proto.Task, result: Result<proto.Response, proto.ProtocolError> }
+    Clean(Cleanup)
+}
+
+pub fn ledger_work(move op: LedgerOp, log: Log) -> LedgerResult needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, Posix } {
+    match move op {
+        .Checkout { run, controller, tree } => {
+            let result = try tree.create(run.base)
+            .Checkout { run, controller, result }
+        }
+        .Place(p) => .Placed(try place_attempt(move p))
+        .Report { id, caller, report, file, path, dir, base } => .Report { id, caller, result: try report_facts(id, move report, file, path, dir, base, log) }
+        .Review { attempt, path, base, patch } => .Review(try task_review(attempt, path, base, patch))
+        .Integrate { task, path, how, branch } => .Integrated { task, result: try integrate_branch(path, how, branch) }
+        .Clean(plan) => .Clean(clean_worktrees(move plan, log))
+    }
+}
+
+pub fn Core.apply_ledger_result(mut core: Core, move result: LedgerResult) -> LedgerStep needs { std.sys.Host, std.os.Libc, Posix, pty.PtySys } fails { proto.ProtocolError } {
+    match move result {
+        .Checkout { run, controller, result } => {
+            let tree = match move result { .Ok(t) => t, .Err(e) => fail e }
+            if run.base.is_none() { run.base = .Some(tree.branch.clone()) }
+            run.integration_workspace_id = .Some(core.adopt_tree(move tree)?)
+            core.place_controller(move run, controller)?
+        }
+        .Placed(result) => match move result { .Ok(p) => core.spawn_worker(move p)?, .Err(e) => fail e }
+        .Report { id, caller, result: outcome } => {
+            let _ = core.ledger.reporting.remove(id)
+            let report = match move outcome { .Ok(r) => r, .Err(e) => fail e }
+            core.settle(id, caller, move report)?
+            core.spec_attempt_reported(id)
+            .Answer(.Ack)
+        }
+        .Review(body) => match move body { .Ok(response) => .Answer(response), .Err(e) => fail e }
+        .Integrated { task, result: outcome } => {
+            let response = match move outcome { .Ok(r) => r, .Err(e) => fail e }
+            let current = core.ledger.task(task.id)?
+            if current.revision != task.revision { fail version_conflict(current.revision) }
+            if response is .IntegrationResult { state, integrated_commit, .. } {
+                if state == "conflict" { let _ = core.ledger.conflicts.insert(task.run_id) }
+                else { let _ = core.ledger.conflicts.remove(task.run_id) }
+                if state == "integrated" {
+                    if core.ledger.latest(task.id) is .Some(a) {
+                        a.integrated_commit = integrated_commit.clone()
+                        core.save_attempt(move a)?
+                    }
+                    revise(mut current, .Integrated)
+                    core.promote(current)?
+                }
+            }
+            .Answer(response)
+        }
+        .Clean(plan) => core.finish_cleanup(move plan)?
+    }
+}
+
+priv fn ledger_git_error(e: git.Error) -> proto.ProtocolError { proto.ProtocolError.new(.GitError, e.text()) }
+
+priv fn copy_result_file(source: str, dir: str, id: proto.Id) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.stat(source)?
+    if !(meta.kind is .File) { fail std.sys.io(.Invalid, source) }
+    let fd = std.sys.Fs.open(source, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail std.sys.io(.Invalid, source) }
+    let bytes = std.bytes.Bytes.new()
+    let limit = std.num.min(st.len, proto.MAX_RESULT_FILE_BYTES)
+    while bytes.len() < limit {
+        let offset = bytes.len()
+        if std.sys.Fs.read_at(fd, offset, limit - offset, mut bytes)? == 0 { break }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let dest = std.path.join(dir, "${id.text()}.md")
+    std.sys.Fs.write(dest, bytes.into_vec())?
+    dest
+}
+
+priv fn report_facts(id: proto.Id, move report: proto.AttemptReport, file: Option<str>, path: Option<str>, dir: str, base: Option<str>, log: Log) -> proto.AttemptReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Clock } fails { proto.ProtocolError } {
+    if file is .Some(f) {
+        let source = if f.starts_with("/") { f.clone() } else if path is .Some(root) { std.path.join(root, f) } else { fail proto.ProtocolError.invalid_request("result file must be an absolute path") }
+        let copied = copy_result_file(source, dir, id) catch { e => fail proto.ProtocolError.new(.IoError, e.kind.message()) }
+        report.result_path = .Some(copied)
+    }
+    let .Some(repo) = path else { return report }
+    report.reported_head = git.head_commit(repo)
+    if (try git.status(repo)) is .Ok(st) { report.dirty_at_report = st.dirty }
+    let args: Vec<str> = ["diff", "--name-only"]
+    if base is .Some(b) { args.push("$b...HEAD") }
+    if (try git.run_git(repo, args)) is .Ok(out) {
+        let lines = out.stdout.lines()
+        if out.truncated && !lines.is_empty() { lines.truncate(lines.len() - 1); log.warn("changed-file list truncated") }
+        lines.retain { s => !s.trim().is_empty() }
+        report.files_changed = lines
+    }
+    report
+}
+
+pub fn Core.review_task(core: Core, id: proto.Id, patch: bool) -> LedgerStep fails { proto.ProtocolError } {
+    let .Some(a) = core.ledger.latest(id) else { fail proto.ProtocolError.not_found("attempt") }
+    let .Some(sid) = a.session_id else { fail proto.ProtocolError.not_found("attempt session") }
+    let .Some(s) = core.sessions.get_view(sid) else { fail proto.ProtocolError.not_found("session") }
+    let .Some(ws) = core.workspaces.get_view(s.workspace_id) else { fail proto.ProtocolError.not_found("workspace") }
+    .Work(.Review { attempt: a, path: ws.path.clone(), base: s.base_commit.clone(), patch })
+}
+
+priv fn task_review(a: proto.Attempt, path: str, base: Option<str>, patch: bool) -> proto.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { proto.ProtocolError } {
+    let recorded: Option<str> = if base is .Some(b) && git.commit_exists(path, b) { base.clone() } else { .None }
+    let changes = git.change_summary(path, recorded) catch { e => fail ledger_git_error(e) }
+    changes.base = match recorded { .Some(b) => .Some(git.short_commit(b)), .None => .None }
+    let files: Vec<str> = []
+    for f in changes.files { files.push(f.path.clone()) }
+    let start = changes.base.clone() ?? "the start"
+    let review_base = if a.base_commit.is_some() { a.base_commit.clone() } else { changes.base }
+    let patches: Vec<proto.DiffFile> = []
+    if patch && (try git.working_tree_diff(path, review_base, git.DIFF_CONTEXT_LINES)) is .Ok(diff) { patches = diff.files }
+    let reported_head: Option<str> = match a.report { .Some(r) => r.reported_head.clone(), .None => .None }
+    .TaskReview {
+        task_id: a.task_id, session_id: a.session_id, base_commit: review_base, head: git.head_commit(path), reported_head
+        dirty: !files.is_empty() || !patches.is_empty(), summary: "${files.len()} file(s) since $start", files, patches
+    }
+}
+
+pub fn Core.integrate(core: Core, caller: Option<proto.Id>, id: proto.Id, how: proto.IntegrateHow) -> LedgerStep fails { proto.ProtocolError } {
+    let task = core.ledger.task(id)?
+    let r = core.ledger.control(caller, task.run_id)?
+    if caller.is_some() { enforce(proto.allow_agent_integrate(false, core.config.ledger_limits().agent_may_integrate))? }
+    let .Some(w) = r.integration_workspace_id else { fail proto.ProtocolError.precondition_failed("run has no integration workspace") }
+    let .Some(ws) = core.workspaces.get_view(w) else { fail proto.ProtocolError.not_found("workspace") }
+    if how is .Merge { .. } && !(task.status is .Accepted) { fail proto.ProtocolError.precondition_failed("only an accepted task can be integrated") }
+    let branch: Option<str> = match core.ledger.latest(id) { .Some(a) => a.branch, .None => .None }
+    .Work(.Integrate { task, path: ws.path.clone(), how, branch })
+}
+
+priv fn integrate_branch(path: str, how: proto.IntegrateHow, branch: Option<str>) -> proto.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { proto.ProtocolError } {
+    if how is .Abort {
+        git.abort_sequencer(path) catch { e => fail ledger_git_error(e) }
+        return .IntegrationResult { state: "aborted", integrated_commit: .None, conflicts: [] }
+    }
+    if how is .Merge { .. } && branch.is_none() { fail proto.ProtocolError.precondition_failed("attempt has no branch to merge") }
+    let current = git.current_branch(path) catch { e => fail ledger_git_error(e) }
+    let default = git.default_branch(path) catch { e => fail ledger_git_error(e) }
+    if current is .Some(name) && (default == current || (default.is_none() && (name == "main" || name == "master"))) {
+        fail proto.ProtocolError.precondition_failed("cannot integrate into the default branch")
+    }
+    let finished = match how {
+        .Continue => (git.continue_sequencer(path) catch { e => fail ledger_git_error(e) }) is .Finished(_)
+        .Merge { squash } => {
+            let .Some(b) = branch else { fail proto.ProtocolError.precondition_failed("attempt has no branch to merge") }
+            let args: Vec<str> = if squash { ["merge", "--squash", "--", b.clone()] } else { ["merge", "--no-ff", "--no-edit", "--", b.clone()] }
+            let out = git.run_git(path, args) catch { e => fail ledger_git_error(e) }
+            if out.success() && squash { let _ = git.commit(path, "Integrate $b") catch { e => fail ledger_git_error(e) } }
+            out.success()
+        }
+        _ => fail proto.ProtocolError.invalid_request("integrate how")
+    }
+    if finished { return .IntegrationResult { state: "integrated", integrated_commit: git.head_commit(path), conflicts: [] } }
+    let conflicts: Vec<str> = []
+    if (try git.sequencer_state(path)) is .Ok(state) { for c in state.conflicts { conflicts.push(c.path.clone()) } }
+    .IntegrationResult { state: "conflict", integrated_commit: .None, conflicts }
+}

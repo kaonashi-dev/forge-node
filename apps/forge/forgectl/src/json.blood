@@ -1,0 +1,511 @@
+namespace forgectl
+
+// JSON as forgectl's serde_json prints a `Value`: built without `preserve_order`, so an object's
+// keys come out sorted, and numbers keep the text serde_json would write for them.
+
+pub enum J {
+    Null
+    Bool(bool)
+    Num(str)
+    Str(str)
+    Arr(Vec<J>)
+    Obj(Vec<JField>)
+}
+
+pub struct JField {
+    pub key: str
+    pub value: J
+}
+
+pub fn jf(key: view str, move value: J) -> JField { JField { key: key.to_owned(), value } }
+
+pub fn jobj(move fields: Vec<JField>) -> J { .Obj(fields) }
+
+pub fn jstr(text: view str) -> J { .Str(text.to_owned()) }
+
+pub fn ju64(n: u64) -> J {
+    let text = ""
+    std.text.push_u64(mut text, n)
+    .Num(text)
+}
+
+pub fn ji64(n: i64) -> J {
+    let text = ""
+    std.text.push_i64(mut text, n)
+    .Num(text)
+}
+
+pub fn jf64(x: f64) -> J {
+    if !x.is_finite() { return .Null }
+    .Num(ryu_text(x))
+}
+
+pub fn jbool(b: bool) -> J { .Bool(b) }
+
+pub fn jopt_str(o: Option<str>) -> J {
+    match o {
+        .Some(s) => .Str(s.clone())
+        .None => .Null
+    }
+}
+
+pub fn jopt_u64(o: Option<u64>) -> J {
+    match o {
+        .Some(n) => ju64(n)
+        .None => .Null
+    }
+}
+
+pub fn jstrs(items: Vec<str>) -> J {
+    let out: Vec<J> = []
+    for s in items { out.push(.Str(s.clone())) }
+    .Arr(out)
+}
+
+pub fn jargv(items: [str]) -> J {
+    let out: Vec<J> = []
+    for s in items { out.push(.Str(s.clone())) }
+    .Arr(out)
+}
+
+pub fn J.is_null(j: J) -> bool { j is .Null }
+
+pub fn J.is_obj(j: J) -> bool { j is .Obj(_) }
+
+pub fn J.as_str(j: J) -> Option<str> {
+    match j {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn J.as_bool(j: J) -> Option<bool> {
+    match j {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// serde_json's `as_u64`: a non-negative integer.
+pub fn J.as_u64(j: J) -> Option<u64> {
+    match j {
+        .Num(t) => {
+            opt_u64(t)
+        }
+        _ => .None
+    }
+}
+
+pub fn J.as_i64(j: J) -> Option<i64> {
+    match j {
+        .Num(t) => {
+            opt_i64(t)
+        }
+        _ => .None
+    }
+}
+
+pub fn J.as_f64(j: J) -> Option<f64> {
+    match j {
+        .Num(t) => {
+            opt_f64(t)
+        }
+        _ => .None
+    }
+}
+
+pub fn J.items(j: J) -> Vec<J> {
+    match j {
+        .Arr(items) => items.clone()
+        _ => []
+    }
+}
+
+pub fn J.len(j: J) -> u64 {
+    match j {
+        .Arr(items) => items.len()
+        .Obj(fields) => fields.len()
+        _ => 0
+    }
+}
+
+/// The field's value, or `Null`: `value["key"]` in serde_json.
+pub fn J.at(j: J, key: view str) -> J {
+    if j is .Obj(fields) {
+        for f in fields {
+            if f.key == key { return f.value.clone() }
+        }
+    }
+    .Null
+}
+
+pub fn J.has(j: J, key: view str) -> bool {
+    if j is .Obj(fields) {
+        for f in fields {
+            if f.key == key { return true }
+        }
+    }
+    false
+}
+
+pub fn J.str_at(j: J, key: view str) -> Option<str> { j.at(key).as_str() }
+
+/// `Map::insert` with `preserve_order`: a present key keeps its place.
+pub fn J.set(mut j: J, key: view str, move value: J) {
+    let taken = std.mem.replace(mut j, .Null)
+    match move taken {
+        .Obj(fields) => {
+            let found = false
+            for f in mut fields {
+                if !found && f.key == key {
+                    f.value = value.clone()
+                    found = true
+                }
+            }
+            if !found { fields.push(JField { key: key.to_owned(), value }) }
+            j = .Obj(fields)
+        }
+        other => j = other
+    }
+}
+
+pub fn J.push(mut j: J, move value: J) {
+    let taken = std.mem.replace(mut j, .Null)
+    match move taken {
+        .Arr(items) => {
+            items.push(value)
+            j = .Arr(items)
+        }
+        other => j = other
+    }
+}
+
+/// Every element of the array at `key`, or none.
+pub fn J.list(j: J, key: view str) -> Vec<J> { j.at(key).items() }
+
+pub fn J.compact(j: J) -> str {
+    let out = std.bytes.Bytes.new()
+    write_compact(j, mut out)
+    out.to_str() ?? ""
+}
+
+pub fn J.pretty(j: J) -> str {
+    let out = std.bytes.Bytes.new()
+    write_pretty(j, mut out, 0)
+    out.to_str() ?? ""
+}
+
+priv fn write_compact(j: J, mut out: std.bytes.Bytes) {
+    match j {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(t) => out.push_str(t)
+        .Str(s) => write_escaped(s, mut out)
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_compact(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(fields) => {
+            out.push_byte('{')
+            let order = key_order(fields)
+            for k in 0..order.len() {
+                let i = order[k]
+                if k > 0 { out.push_byte(',') }
+                write_escaped(fields[i].key, mut out)
+                out.push_byte(':')
+                write_compact(fields[i].value, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+priv fn write_pretty(j: J, mut out: std.bytes.Bytes, depth: u64) {
+    match j {
+        .Arr(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('\n')
+                indent(mut out, depth + 1)
+                write_pretty(items[i], mut out, depth + 1)
+            }
+            out.push_byte('\n')
+            indent(mut out, depth)
+            out.push_byte(']')
+        }
+        .Obj(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            let order = key_order(fields)
+            for k in 0..order.len() {
+                let i = order[k]
+                if k > 0 { out.push_byte(',') }
+                out.push_byte('\n')
+                indent(mut out, depth + 1)
+                write_escaped(fields[i].key, mut out)
+                out.push_str(": ")
+                write_pretty(fields[i].value, mut out, depth + 1)
+            }
+            out.push_byte('\n')
+            indent(mut out, depth)
+            out.push_byte('}')
+        }
+        _ => write_compact(j, mut out)
+    }
+}
+
+/// `BTreeMap<String, _>` order.
+priv fn key_order(fields: Vec<JField>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..fields.len() { order.push(i) }
+    order.sort_by { a, b => fields[a].key.cmp(fields[b].key) }
+    order
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn write_escaped(s: view str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let esc: str = if b == '"' {
+            "\\\""
+        } else if b == '\\' {
+            "\\\\"
+        } else if b == '\n' {
+            "\\n"
+        } else if b == '\r' {
+            "\\r"
+        } else if b == '\t' {
+            "\\t"
+        } else if b == 8 {
+            "\\b"
+        } else if b == 12 {
+            "\\f"
+        } else if b < 32 {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15).to_u64()
+            "\\u00${HEX_DIGITS[hi..hi + 1]}${HEX_DIGITS[lo..lo + 1]}"
+        } else {
+            ""
+        }
+        if !esc.is_empty() {
+            if i > start { out.push_str(s[start..i]) }
+            out.push_str(esc)
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push_str(s[start..]) }
+    out.push_byte('"')
+}
+
+/// `ryu::Buffer::format_finite`, the text serde_json writes for a float.
+pub fn ryu_text(x: f64) -> str {
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let neg = raw.starts_with("-")
+    let body: str = if neg { raw[1..].clone() } else { raw.clone() }
+    let mantissa: str = body.clone()
+    let exp: i64 = 0
+    if index_of(body, "e") is .Some(at) {
+        mantissa = body[0..at].clone()
+        exp = opt_i64(body[at + 1..]) ?? 0
+    }
+    let digits = ""
+    let point: i64 = -1
+    for i in 0..mantissa.len() {
+        let b = mantissa.byte(i)
+        if b == '.' {
+            point = digits.len().to_i64()
+        } else {
+            digits.push(mantissa[i..i + 1])
+        }
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    let lead: u64 = 0
+    while lead < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    if lead == digits.len() {
+        return if neg { "-0.0" } else { "0.0" }
+    }
+    let trimmed: str = digits[lead..].clone()
+    point -= lead.to_i64()
+    let end = trimmed.len()
+    while end > 1 && trimmed.byte(end - 1) == '0' { end -= 1 }
+    let d: str = trimmed[0..end].clone()
+    let length = d.len().to_i64()
+    let kk = point + exp
+    let k = kk - length
+    let out = if neg { "-" } else { "" }
+    if 0 <= k && kk <= 16 {
+        out.push(d)
+        for _ in 0..k.to_u64() { out.push("0") }
+        out.push(".0")
+    } else if 0 < kk && kk <= 16 {
+        out.push(d[0..kk.to_u64()])
+        out.push(".")
+        out.push(d[kk.to_u64()..])
+    } else if -5 < kk && kk <= 0 {
+        out.push("0.")
+        for _ in 0..(-kk).to_u64() { out.push("0") }
+        out.push(d)
+    } else if length == 1 {
+        out.push(d)
+        out.push("e")
+        std.text.push_i64(mut out, kk - 1)
+    } else {
+        out.push(d[0..1])
+        out.push(".")
+        out.push(d[1..])
+        out.push("e")
+        std.text.push_i64(mut out, kk - 1)
+    }
+    out
+}
+
+/// What serde_json prints for a number it parsed from `text`.
+pub fn number_text(text: view str) -> str {
+    if opt_u64(text) is .Some(n) {
+        let out = ""
+        std.text.push_u64(mut out, n)
+        return out
+    }
+    if opt_i64(text) is .Some(n) {
+        let out = ""
+        std.text.push_i64(mut out, n)
+        return out
+    }
+    match opt_f64(text) {
+        .Some(x) => ryu_text(x)
+        .None => text.to_owned()
+    }
+}
+
+pub fn J.from_value(v: std.json.Value) -> J {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { value } => .Num(number_text(value.text))
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let out: Vec<J> = []
+            for i in 0..items.len() { out.push(J.from_value(items[i])) }
+            .Arr(out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<JField> = []
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                let value = J.from_value(values[i])
+                let replaced = false
+                for f in mut out {
+                    if f.key == key {
+                        f.value = value.clone()
+                        replaced = true
+                    }
+                }
+                if !replaced { out.push(JField { key, value }) }
+            }
+            .Obj(out)
+        }
+    }
+}
+
+pub struct JsonParseError {
+    pub reason: str
+}
+
+pub fn J.parse(bytes: [u8]) -> J fails { JsonParseError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    match parsed {
+        .Ok(v) => J.from_value(v)
+        .Err(e) => fail JsonParseError { reason: e.format() }
+    }
+}
+
+/// A uuid's hyphenated text, as serde writes an id outside MessagePack.
+pub fn uuid_text(raw: [u8]) -> str { proto.Id.from_bytes(raw).text() }
+
+/// The JSON serde would write for the value at `n`: an id (16 raw bytes) is its text, a map key
+/// is a string, and an `f32` is first widened to `f64` the way `serde_json::to_value` does.
+pub fn J.from_msgpack(d: msgpack.Doc, n: msgpack.Node) -> J {
+    match d.kind(n) {
+        .Nil => .Null
+        .Bool => .Bool(d.as_bool(n) ?? false)
+        .Uint => ju64(d.as_uint64(n) ?? 0)
+        .Int => {
+            if d.as_int64(n) is .Some(v) { ji64(v) } else { ju64(d.as_uint64(n) ?? 0) }
+        }
+        .F32 => {
+            let x: f32 = d.as_f32(n) ?? 0.0
+            jf64(x.to_f64())
+        }
+        .F64 => jf64(d.as_f64(n) ?? 0.0)
+        .Str => .Str(d.as_str(n) ?? "")
+        .Bin => {
+            let raw: [u8] = d.as_bin(n) ?? []
+            if raw.len() == 16 { return .Str(uuid_text(raw)) }
+            let out: Vec<J> = []
+            for b in raw { out.push(ju64(b.to_u64())) }
+            .Arr(out)
+        }
+        .Array => {
+            let out: Vec<J> = []
+            let it = d.array_iter(n)
+            while it.next() is .Some(c) {
+                out.push(J.from_msgpack(d, c))
+            }
+            .Arr(out)
+        }
+        .Map => {
+            let out: Vec<JField> = []
+            let it = d.map_iter(n)
+            while it.next() is .Some((k, v)) {
+                out.push(JField { key: map_key(d, k), value: J.from_msgpack(d, v) })
+            }
+            .Obj(out)
+        }
+        _ => .Null
+    }
+}
+
+priv fn map_key(d: msgpack.Doc, k: msgpack.Node) -> str {
+    match J.from_msgpack(d, k) {
+        .Str(s) => s.clone()
+        .Num(t) => t.clone()
+        .Bool(b) => if b { "true" } else { "false" }
+        other => other.compact()
+    }
+}
+
+pub fn opt_u64(t: view str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+}
+
+pub fn opt_i64(t: view str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+}
+
+pub fn opt_f64(t: view str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+}
+
+pub fn index_of(s: view str, pat: view str) -> Option<u64> {
+    try { .Some(s.find(pat)?) } catch { _ => .None }
+}

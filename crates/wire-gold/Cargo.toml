@@ -1,0 +1,19 @@
+[package]
+name = "wire-gold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Prints the daemon's MessagePack bytes for a protocol value given as JSON, for Blood codec fixtures"
+
+[dependencies]
+domain.workspace = true
+protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rmp-serde.workspace = true
+
+[lints]
+workspace = true

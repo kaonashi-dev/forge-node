@@ -1,0 +1,337 @@
+namespace proto
+
+// The working-tree diff of one checkout, as the GUI's diff view needs it. Runtime-only: computed
+// on demand from the checkout on disk, never stored and never authoritative.
+
+@derive(Copy, Eq, Show)
+pub enum DiffStatus {
+    /// Untracked, or added to the index.
+    Added
+    Modified
+    /// Gone from the working tree.
+    Deleted
+    /// Unmerged: a stopped rebase, merge or cherry-pick left both sides in it.
+    Conflicted
+}
+
+/// The single letter git itself uses, for a dense file list.
+pub fn DiffStatus.letter(s: DiffStatus) -> str {
+    match s {
+        .Added => "A"
+        .Modified => "M"
+        .Deleted => "D"
+        .Conflicted => "U"
+    }
+}
+
+/// One changed path and the unified patch that describes it.
+@derive(Eq, Show)
+pub struct DiffFile {
+    /// Repository-relative, exactly as git spells it.
+    pub path: str
+    pub status: DiffStatus
+    pub additions: u32
+    pub deletions: u32
+    /// Empty for a binary file, or one whose patch exceeded the wire budget.
+    pub patch: str
+    pub binary: bool
+    /// Whether `patch` was dropped whole for exceeding a budget: half a patch is not a patch.
+    pub truncated: bool
+}
+
+/// Everything uncommitted in one checkout: staged, unstaged and untracked.
+@derive(Eq, Show)
+pub struct WorkspaceDiff {
+    pub workspace_id: Id
+    /// Current branch, when not detached.
+    pub branch: Option<str> = .None
+    /// Changed paths in git's own order.
+    pub files: Vec<DiffFile> = []
+    /// Whether files, or one file's patch, were left out of the answer.
+    pub truncated: bool = false
+}
+
+pub fn WorkspaceDiff.is_empty(d: WorkspaceDiff) -> bool { d.files.is_empty() }
+
+/// Added and removed lines across every file.
+pub fn WorkspaceDiff.totals(d: WorkspaceDiff) -> (u32, u32) {
+    let added: u32 = 0
+    let removed: u32 = 0
+    for f in d.files {
+        added += f.additions
+        removed += f.deletions
+    }
+    (added, removed)
+}
+
+/// One changed path without its patch.
+@derive(Eq, Show)
+pub struct ChangeSummaryFile {
+    pub path: str
+    pub status: DiffStatus
+    /// `0` for a binary file, which has no lines to count.
+    pub additions: u32
+    pub deletions: u32
+    pub binary: bool
+}
+
+@derive(Eq, Show)
+pub struct CommitLine {
+    /// Abbreviated hash, as `git log --format=%h` spells it.
+    pub short_id: str
+    /// Subject line only.
+    pub subject: str
+}
+
+/// Why the base of a `ChangeSummary` is what it is: falling back to `HEAD` silently would
+/// present a smaller diff as the whole story.
+@derive(Copy, Eq, Show)
+pub enum BaseOrigin {
+    /// A recorded baseline that git still resolves.
+    Recorded
+    /// Nothing recorded a baseline, so this is `HEAD`.
+    Missing
+    /// A recorded baseline git cannot resolve any more (a rebase, an amend). This is `HEAD`.
+    Unreachable
+}
+
+/// What changed since some base, without the patches; a fixed number of subprocesses whatever
+/// the number of changed files.
+@derive(Eq, Show)
+pub struct ChangeSummary {
+    pub branch: Option<str> = .None
+    /// The base, abbreviated; none when the repository has no commits.
+    pub base: Option<str> = .None
+    pub files: Vec<ChangeSummaryFile> = []
+    /// Commits between the base and `HEAD`, newest first, capped.
+    pub commits: Vec<CommitLine> = []
+    /// Can exceed `commits.len()`.
+    pub commit_count: u32 = 0
+    pub truncated: bool = false
+}
+
+pub fn ChangeSummary.totals(s: ChangeSummary) -> (u32, u32) {
+    let added: u32 = 0
+    let removed: u32 = 0
+    for f in s.files {
+        added += f.additions
+        removed += f.deletions
+    }
+    (added, removed)
+}
+
+/// Nothing changed and nothing was committed.
+pub fn ChangeSummary.is_empty(s: ChangeSummary) -> bool { s.files.is_empty() && s.commit_count == 0 }
+
+/// One session's changes since its own baseline.
+@derive(Eq, Show)
+pub struct SessionChanges {
+    pub session_id: Id
+    pub origin: BaseOrigin
+    pub summary: ChangeSummary
+    /// Other live sessions in this checkout; non-zero means the numbers can include their work.
+    pub sharing_sessions: u32
+}
+
+/// A checkout's branch against the branch a pull request would target, uncommitted changes
+/// included: a pull request before it is opened.
+@derive(Eq, Show)
+pub struct BranchCompare {
+    pub workspace_id: Id
+    /// The ref compared against, as resolved; none when nothing named a commit.
+    pub base_ref: Option<str>
+    /// Where the branch left `base_ref`, abbreviated; the diff is from here.
+    pub merge_base: Option<str>
+    pub commits: Vec<CommitLine>
+    pub commit_count: u32
+    pub diff: WorkspaceDiff
+}
+
+// ---- Wire
+
+impl Wire for DiffStatus {
+    fn write(x: DiffStatus, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Added => put_unit(mut w, "Added")?
+            .Modified => put_unit(mut w, "Modified")?
+            .Deleted => put_unit(mut w, "Deleted")?
+            .Conflicted => put_unit(mut w, "Conflicted")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DiffStatus fails { WireError } {
+        let v = variant(d, n, "DiffStatus")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Added" => .Added
+            "Modified" => .Modified
+            "Deleted" => .Deleted
+            "Conflicted" => .Conflicted
+            _ => fail unknown_variant("DiffStatus", v.name)
+        }
+    }
+}
+
+impl Wire for DiffFile {
+    fn write(x: DiffFile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "path", x.path)?
+        put(mut w, "status", x.status)?
+        put(mut w, "additions", x.additions)?
+        put(mut w, "deletions", x.deletions)?
+        put(mut w, "patch", x.patch)?
+        put(mut w, "binary", x.binary)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DiffFile fails { WireError } {
+        expect_struct(d, n, "DiffFile", 7)?
+        DiffFile {
+            path: req(d, n, "path", 0)?
+            status: req(d, n, "status", 1)?
+            additions: req(d, n, "additions", 2)?
+            deletions: req(d, n, "deletions", 3)?
+            patch: req(d, n, "patch", 4)?
+            binary: req(d, n, "binary", 5)?
+            truncated: req(d, n, "truncated", 6)?
+        }
+    }
+}
+
+impl Wire for WorkspaceDiff {
+    fn write(x: WorkspaceDiff, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "branch", x.branch)?
+        put(mut w, "files", x.files)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> WorkspaceDiff fails { WireError } {
+        expect_struct(d, n, "WorkspaceDiff", 4)?
+        WorkspaceDiff {
+            workspace_id: req(d, n, "workspace_id", 0)?
+            branch: opt(d, n, "branch", 1)?
+            files: req(d, n, "files", 2)?
+            truncated: req(d, n, "truncated", 3)?
+        }
+    }
+}
+
+impl Wire for ChangeSummaryFile {
+    fn write(x: ChangeSummaryFile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "path", x.path)?
+        put(mut w, "status", x.status)?
+        put(mut w, "additions", x.additions)?
+        put(mut w, "deletions", x.deletions)?
+        put(mut w, "binary", x.binary)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ChangeSummaryFile fails { WireError } {
+        expect_struct(d, n, "ChangeSummaryFile", 5)?
+        ChangeSummaryFile {
+            path: req(d, n, "path", 0)?
+            status: req(d, n, "status", 1)?
+            additions: req(d, n, "additions", 2)?
+            deletions: req(d, n, "deletions", 3)?
+            binary: req(d, n, "binary", 4)?
+        }
+    }
+}
+
+impl Wire for CommitLine {
+    fn write(x: CommitLine, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "short_id", x.short_id)?
+        put(mut w, "subject", x.subject)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> CommitLine fails { WireError } {
+        expect_struct(d, n, "CommitLine", 2)?
+        CommitLine {
+            short_id: req(d, n, "short_id", 0)?
+            subject: req(d, n, "subject", 1)?
+        }
+    }
+}
+
+impl Wire for BaseOrigin {
+    fn write(x: BaseOrigin, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Recorded => put_unit(mut w, "Recorded")?
+            .Missing => put_unit(mut w, "Missing")?
+            .Unreachable => put_unit(mut w, "Unreachable")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> BaseOrigin fails { WireError } {
+        let v = variant(d, n, "BaseOrigin")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Recorded" => .Recorded
+            "Missing" => .Missing
+            "Unreachable" => .Unreachable
+            _ => fail unknown_variant("BaseOrigin", v.name)
+        }
+    }
+}
+
+impl Wire for ChangeSummary {
+    fn write(x: ChangeSummary, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "branch", x.branch)?
+        put(mut w, "base", x.base)?
+        put(mut w, "files", x.files)?
+        put(mut w, "commits", x.commits)?
+        put(mut w, "commit_count", x.commit_count)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ChangeSummary fails { WireError } {
+        expect_struct(d, n, "ChangeSummary", 6)?
+        ChangeSummary {
+            branch: opt(d, n, "branch", 0)?
+            base: opt(d, n, "base", 1)?
+            files: req(d, n, "files", 2)?
+            commits: req(d, n, "commits", 3)?
+            commit_count: req(d, n, "commit_count", 4)?
+            truncated: req(d, n, "truncated", 5)?
+        }
+    }
+}
+
+impl Wire for SessionChanges {
+    fn write(x: SessionChanges, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "session_id", x.session_id)?
+        put(mut w, "origin", x.origin)?
+        put(mut w, "summary", x.summary)?
+        put(mut w, "sharing_sessions", x.sharing_sessions)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SessionChanges fails { WireError } {
+        expect_struct(d, n, "SessionChanges", 4)?
+        SessionChanges {
+            session_id: req(d, n, "session_id", 0)?
+            origin: req(d, n, "origin", 1)?
+            summary: req(d, n, "summary", 2)?
+            sharing_sessions: req(d, n, "sharing_sessions", 3)?
+        }
+    }
+}
+
+impl Wire for BranchCompare {
+    fn write(x: BranchCompare, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "base_ref", x.base_ref)?
+        put(mut w, "merge_base", x.merge_base)?
+        put(mut w, "commits", x.commits)?
+        put(mut w, "commit_count", x.commit_count)?
+        put(mut w, "diff", x.diff)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> BranchCompare fails { WireError } {
+        expect_struct(d, n, "BranchCompare", 6)?
+        BranchCompare {
+            workspace_id: req(d, n, "workspace_id", 0)?
+            base_ref: opt(d, n, "base_ref", 1)?
+            merge_base: opt(d, n, "merge_base", 2)?
+            commits: req(d, n, "commits", 3)?
+            commit_count: req(d, n, "commit_count", 4)?
+            diff: req(d, n, "diff", 5)?
+        }
+    }
+}

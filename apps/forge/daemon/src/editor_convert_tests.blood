@@ -1,0 +1,56 @@
+namespace daemon
+
+test "a window survives the conversion and every row is fingerprinted" {
+    let frame = editor_wire.ViewFrame {
+        buffer_id: 3, doc_version: 11, first_line: 5, total_lines: 90, hidden_lines: 9, hidden_above: 2, clipped: true
+        rows: [editor_wire.ViewRow {
+            line: 5, mark: .Some(.Added), diagnostic: .Some(.Error), fold: .Some(0)
+            spans: [editor_wire.WireSpan { text: "fn", scope: .Keyword }, editor_wire.WireSpan.plain(" go")]
+        }]
+        caret: editor_wire.WireCaret { line: 5, column: 2 }
+    }
+    let converted = frame_to_proto(frame)
+    assert converted.rows[0].text() == "fn go"
+    assert converted.rows[0].spans[0].scope == proto.EditorScope.Keyword
+    assert converted.caret.column == 2
+    assert converted.rows[0].mark == .Some(proto.EditorMark.Added)
+    assert converted.rows[0].diagnostic == .Some(proto.EditorSeverity.Error)
+    assert converted.rows[0].fold == .Some(0)
+    assert converted.clipped
+    assert converted.hidden_lines == 9 && converted.hidden_above == 2
+    assert converted.rows[0].fingerprint == converted.rows[0].content_fingerprint()
+}
+
+test "a fold toggle reaches the editor" {
+    assert input_to_wire([proto.EditorInputEvent.ToggleFold { line: 41 }]) == [editor_wire.EditorInput.ToggleFold { line: 41 }]
+}
+
+test "a burst over the cap is truncated at the boundary" {
+    let events: Vec<proto.EditorInputEvent> = []
+    for _ in 0..proto.MAX_EDITOR_INPUT_EVENTS * 2 { events.push(.Key { key: .Char('a'), modifiers: 0 }) }
+    assert input_to_wire(events).len() == proto.MAX_EDITOR_INPUT_EVENTS
+}
+
+test "committed text over the cap is cut where a code point ends" {
+    let text = "é".repeat(proto.MAX_EDITOR_TEXT_BYTES)
+    let wire = input_to_wire([proto.EditorInputEvent.Text(text)])
+    let .Some(first) = wire.get_view(0) else { assert false; return }
+    let .Text(clamped) = first else { assert false; return }
+    assert clamped.len() <= proto.MAX_EDITOR_TEXT_BYTES
+    assert clamped.len() % 2 == 0
+    assert clamped.starts_with("éé")
+}
+
+test "a find pattern over the limit is refused whole" {
+    let set: proto.EditorFindCommand = .Set { pattern: "llvm", case_sensitive: false, whole_word: true, regex: false }
+    assert find_command_to_wire(set) == .Ok(.Set { pattern: "llvm", case_sensitive: false, whole_word: true, regex: false })
+    let long: proto.EditorFindCommand = .Set { pattern: "x".repeat(proto.MAX_EDITOR_FIND_PATTERN_BYTES + 1), case_sensitive: false, whole_word: true, regex: false }
+    assert find_command_to_wire(long) == .Err("find pattern is too long")
+    assert find_command_to_wire(.Next) == .Ok(.Next)
+}
+
+test "the daemon's conflict flag survives a state the editor sends" {
+    let state = state_to_proto(editor_wire.EditorStateWire { path: "a.rs", line: 3, document_version: 4 }, true)
+    assert state.conflict
+    assert state.path == "a.rs" && state.line == 3 && state.document_version == 4
+}

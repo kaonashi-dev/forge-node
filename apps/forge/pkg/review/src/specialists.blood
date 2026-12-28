@@ -1,0 +1,79 @@
+namespace review
+
+pub const MAX_SPECIALIST_WORDS: u64 = 32
+const SP_MAX_WORD_BYTES: u64 = 40
+
+/// One `.forge/review/reviewers/*.md` file: a hypothesis the repository adds to the swarm,
+/// hunted like a built-in one.
+@derive(Eq, Show)
+pub struct Specialist {
+    pub name: str
+    /// The file's body: what the reviewer hunts.
+    pub instruction: str
+    /// Identifier words of the diff that choose it, scored like a built-in's signals.
+    pub signals: Vec<str>
+    /// Words of a file's path or patch that put the file in its slice; none is every file.
+    pub keywords: Vec<str>
+    /// Takes a reviewer on every run, right after the generalist.
+    pub always: bool
+}
+
+/// `(file name, text)` pairs, sorted by name, to the enabled specialists and one
+/// `"<file name>: <problem>"` error per skipped file. A duplicate name keeps the first file.
+pub fn parse_specialists(files: [(str, str)]) -> (Vec<Specialist>, Vec<str>) {
+    let specialists: Vec<Specialist> = []
+    let errors: Vec<str> = []
+    for file in files {
+        let parsed = sp_parse(file.1) catch {
+            Problem { text } => {
+                errors.push("${file.0}: $text")
+                continue
+            }
+        }
+        let .Some(found) = parsed else { continue }
+        let duplicate = false
+        for other in specialists {
+            if other.name == found.name { duplicate = true }
+        }
+        if duplicate {
+            errors.push("${file.0}: duplicate reviewer name `${found.name}`")
+        } else {
+            specialists.push(found)
+        }
+    }
+    (specialists, errors)
+}
+
+/// `None` for a file that sets `enabled: false`.
+priv fn sp_parse(text: str) -> Option<Specialist> fails { Problem } {
+    let front = Frontmatter.parse(text)?
+    let name = front.string("name")?
+    if !proto.Hypothesis.valid_repository_name(name) {
+        fail problem("`name` `$name` must be letters and digits, start with a letter, be at most ${proto.MAX_HYPOTHESIS_NAME} bytes and not be a built-in hypothesis")
+    }
+    if !front.flag("enabled", true)? { return .None }
+    if front.body.is_empty() { fail problem("the body is empty: it is what the reviewer hunts") }
+    if front.body.len() > MAX_INSTRUCTIONS_BYTES { fail problem("the body is over $MAX_INSTRUCTIONS_BYTES bytes") }
+    let signals = sp_words(front, "signals")?
+    for word in signals {
+        if !all_bytes(word, { b => std.text.is_ascii_alnum(b) }) {
+            fail problem("`signals` entry `$word` is not one identifier word (letters and digits)")
+        }
+    }
+    let keywords: Vec<str> = []
+    for word in sp_words(front, "keywords")? { keywords.push(std.text.ascii_lower_str(word)) }
+    .Some(Specialist { name, instruction: front.body.clone(), signals, keywords, always: front.flag("always", false)? })
+}
+
+priv fn sp_words(front: Frontmatter, key: str) -> Vec<str> fails { Problem } {
+    let words = front.list(key)? ?? []
+    if words.len() > MAX_SPECIALIST_WORDS {
+        fail problem("`$key` lists ${words.len()} words, at most $MAX_SPECIALIST_WORDS")
+    }
+    for word in words {
+        if utrim(word).is_empty() || word.len() > SP_MAX_WORD_BYTES {
+            fail problem("`$key` entry `$word` must be non-empty and at most $SP_MAX_WORD_BYTES bytes")
+        }
+    }
+    words
+}

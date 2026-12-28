@@ -1,0 +1,104 @@
+namespace agents
+
+const MAX_PROBE_OUTPUT: u64 = 65_536
+
+/// Probe a descriptor's candidates in priority order. An override skips the PATH search but is
+/// still verified; otherwise a rejected candidate falls through to the next, and an installed or
+/// timed-out one ends the walk.
+pub fn detect(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, override_path: Option<str>) -> proto.DetectionResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let status = detect_status(descriptor, env, override_path)
+    proto.DetectionResult { provider_id: descriptor.id.clone(), status, checked_at: proto.Timestamp.now() }
+}
+
+priv fn detect_status(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, override_path: Option<str>) -> proto.DetectionStatus needs { std.sys.Process, std.sys.Fs } {
+    if override_path is .Some(over) { return probe_and_verify(descriptor, env, over, over) }
+    let last_rejected: Option<proto.DetectionStatus> = .None
+    for candidate in descriptor.binary_candidates {
+        let .Some(program) = find_executable(candidate, env.path_entries) else { continue }
+        let status = probe_and_verify(descriptor, env, program, candidate)
+        if status is .Rejected { .. } {
+            last_rejected = .Some(status)
+        } else {
+            return status
+        }
+    }
+    // The last rejection says more to the picker than NotFound does.
+    last_rejected ?? .NotFound
+}
+
+priv fn probe_and_verify(descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment, program: str, candidate: str) -> proto.DetectionStatus needs { std.sys.Process, std.sys.Fs } {
+    let probe = descriptor.version_probe.clone()
+    let out = run_capped(program, probe.args, probe.timeout_ms.to_u64(), env) catch {
+        e => return .Rejected { candidate: candidate.clone(), reason: "failed to run version probe: ${spawn_failure(e)}" }
+    }
+    if out.timed_out { return .ProbeTimeout }
+    if !out.success() {
+        return .Rejected { candidate: candidate.clone(), reason: "failed to run version probe: version probe exited with ${out.status_text()}" }
+    }
+    let combined = combine_output(out.stdout, out.stderr)
+    if probe.expect_substring is .Some(expect) {
+        let want = expect.lower()
+        let output_matches = combined.lower().contains(want)
+        let unambiguous_name = file_name(program).lower().contains(want)
+        if !output_matches && !unambiguous_name {
+            return .Rejected { candidate: candidate.clone(), reason: "version output did not contain the expected marker `$want`" }
+        }
+    }
+    let version: Option<str> = .None
+    for line in combined.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            version = .Some(trimmed)
+            break
+        }
+    }
+    .Installed { executable: program.clone(), version }
+}
+
+/// Run `program` under the resolved login environment, capped by `timeout_ms`, and return its
+/// stdout. None covers every failure (spawn, timeout, non-zero exit): a usage reader treats them
+/// all as no reading rather than a wrong one.
+pub fn run_to_completion(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
+    let out = run_capped(program, args, timeout_ms, env) ?? return .None
+    if out.timed_out || !out.success() { return .None }
+    .Some(out.stdout)
+}
+
+priv fn run_capped(program: str, args: Vec<str>, timeout_ms: u64, env: proto.ResolvedEnvironment) -> proc.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    proc.run(login_spec(program, args, env.vars, env.path_entries, timeout_ms, MAX_PROBE_OUTPUT))?
+}
+
+/// Stdout then stderr, decoded lossily, separated by a newline.
+priv fn combine_output(stdout: Vec<u8>, stderr: Vec<u8>) -> str {
+    let combined = std.text.from_utf8_lossy(stdout)
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with("\n") { combined.push("\n") }
+        combined.push(std.text.from_utf8_lossy(stderr))
+    }
+    combined
+}
+
+/// The last component of `path`.
+pub fn file_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..end]
+}
+
+/// The first directory in `path_entries` holding an executable file named `name`.
+pub fn find_executable(name: str, path_entries: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for dir in path_entries {
+        let candidate = std.path.join(dir, name)
+        if is_executable_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+/// A regular file with any executable bit set, following links.
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(resolved) ?? return false
+    st.kind is .File && (st.mode & 73) != 0
+}

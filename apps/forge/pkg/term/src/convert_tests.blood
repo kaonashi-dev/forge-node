@@ -1,0 +1,22 @@
+namespace term
+
+@budget(max_heap_allocs: 0)
+priv fn convert_row_cells(s: vt.Screen, abs: u64, cols: u64) -> u64 {
+    let loc = s.pages.locate(abs)
+    let p = s.pages.pages[loc.page_id.to_u64()]
+    let bytes: u64 = 0
+    for col in 0..cols {
+        let cell = engine_cell(p, std.buf.get<u64>(p.cells, loc.cell_off + col))
+        bytes += cell.text.len()
+    }
+    bytes
+}
+
+test "converting a cell allocates nothing" {
+    let e = Engine.new(proto.PtySize { cols: 40, rows: 2 })
+    provide { std.sys.Clock.Test } {
+        let _ = e.feed("plain \x1b[1;31;48;2;1;2;3mstyled\x1b[0m \u{4e2d}\u{1f600} e\u{301}\x1b[44m\x1b[K"[..])
+    }
+    let s = e.vt.primary
+    assert convert_row_cells(s, s.live_abs_row(0), 40) > 0
+}

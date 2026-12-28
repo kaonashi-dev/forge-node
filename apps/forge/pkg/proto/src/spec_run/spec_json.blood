@@ -1,0 +1,184 @@
+namespace proto
+
+// The JSON blocks agents write inside Markdown, read the way serde_json and serde's derived
+// decoders read them: object keys in document order with the last of a repeated key winning,
+// unknown keys skipped unless a type refuses them, and refusals worded as serde words them.
+
+@derive(Eq, Show)
+priv struct SpecJsonError {
+    message: str
+}
+
+priv fn sc_fail(move message: str) -> SpecJsonError { SpecJsonError { message } }
+
+/// The first JSON value that starts at a `{` of `text` and whose `schema` is `schema`.
+pub fn find_block(text: str, schema: str) -> Option<std.json.Value> {
+    let bytes = std.bytes.of_str(text)
+    for at in 0..bytes.len() {
+        if bytes[at] != '{' { continue }
+        let pos: u64 = at
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.from_json(bytes, mut pos)
+        let .Ok(value) = parsed else { continue }
+        let found = match value.get_view("schema") {
+            .Some(v) => v.as_str() == .Some(schema.clone())
+            .None => false
+        }
+        if found { return .Some(value) }
+    }
+    .None
+}
+
+/// How serde names a JSON value it did not expect.
+priv fn sc_unexpected(v: std.json.Value) -> str {
+    match v {
+        .Null => "unit value"
+        .Bool { value } => if value { "boolean `true`" } else { "boolean `false`" }
+        .Number { value } => {
+            let text = value.text.clone()
+            if text.contains(".") || text.contains("e") || text.contains("E") { "floating point `$text`" } else { "integer `$text`" }
+        }
+        .Str { value } => "string \"$value\""
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+priv fn sc_invalid_type(v: std.json.Value, expected: str) -> SpecJsonError {
+    sc_fail("invalid type: ${sc_unexpected(v)}, expected $expected")
+}
+
+/// serde's list of what it would have taken: `` `a` ``, `` `a` or `b` ``, `` one of `a`, `b`, `c` ``.
+priv fn sc_one_of(names: Vec<str>) -> str {
+    if names.len() == 1 { return "`${names[0]}`" }
+    if names.len() == 2 { return "`${names[0]}` or `${names[1]}`" }
+    let out = "one of "
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+priv fn sc_missing(name: str) -> SpecJsonError { sc_fail("missing field `$name`") }
+
+priv fn sc_unknown_variant(name: str, names: Vec<str>) -> SpecJsonError {
+    sc_fail("unknown variant `$name`, expected ${sc_one_of(names)}")
+}
+
+priv fn sc_unknown_field(name: str, names: Vec<str>) -> SpecJsonError {
+    sc_fail("unknown field `$name`, expected ${sc_one_of(names)}")
+}
+
+/// An object's entries in document order, a repeated key keeping its first place and its last value.
+priv fn sc_entries(v: std.json.Value, expected: str) -> Vec<(str, std.json.Value)> fails { SpecJsonError } {
+    let .Object { keys, values } = v else { fail sc_invalid_type(v, expected) }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let replaced = false
+        for j in 0..out.len() {
+            if out[j].0 == keys[i] {
+                out[j] = (keys[i].clone(), values[i].clone())
+                replaced = true
+            }
+        }
+        if !replaced { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+/// The name of a unit variant, written as a string or as a one-entry map to null.
+priv fn sc_variant(v: std.json.Value) -> str fails { SpecJsonError } {
+    match v {
+        .Str { value } => value.clone()
+        .Object { keys, values } => {
+            if keys.len() != 1 { fail sc_fail("invalid value: map, expected map with a single key") }
+            if !values[0].is_null() { fail sc_invalid_type(values[0], "unit variant") }
+            keys[0].clone()
+        }
+        _ => fail sc_invalid_type(v, "string or map")
+    }
+}
+
+priv fn sc_str(v: std.json.Value) -> str fails { SpecJsonError } {
+    match v {
+        .Str { value } => value.clone()
+        _ => fail sc_invalid_type(v, "a string")
+    }
+}
+
+priv fn sc_bool(v: std.json.Value) -> bool fails { SpecJsonError } {
+    match v {
+        .Bool { value } => value
+        _ => fail sc_invalid_type(v, "a boolean")
+    }
+}
+
+priv fn sc_parse_u64(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+priv fn sc_parse_i64(text: str) -> Option<i64> {
+    let n = std.num.parse_i64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+priv fn sc_is_float(text: str) -> bool { text.contains(".") || text.contains("e") || text.contains("E") }
+
+/// An integer within `lo..=hi`; `kind` is the Rust type serde names in its refusal. A number
+/// past 64 bits is a float to serde_json.
+priv fn sc_int(v: std.json.Value, kind: str, lo: i64, hi: i64) -> i64 fails { SpecJsonError } {
+    let .Number { value } = v else { fail sc_invalid_type(v, kind) }
+    let text = value.text.clone()
+    if sc_is_float(text) { fail sc_invalid_type(v, kind) }
+    let n: i64 = if text.starts_with("-") {
+        let .Some(n) = sc_parse_i64(text) else { fail sc_fail("invalid type: floating point `$text`, expected $kind") }
+        n
+    } else {
+        let .Some(u) = sc_parse_u64(text) else { fail sc_fail("invalid type: floating point `$text`, expected $kind") }
+        if u > hi.to_u64() { fail sc_fail("invalid value: integer `$text`, expected $kind") }
+        u.to_i64()
+    }
+    if n < lo || n > hi { fail sc_fail("invalid value: integer `$text`, expected $kind") }
+    n
+}
+
+priv fn sc_u64(v: std.json.Value) -> u64 fails { SpecJsonError } {
+    let .Number { value } = v else { fail sc_invalid_type(v, "u64") }
+    let text = value.text.clone()
+    if sc_is_float(text) { fail sc_invalid_type(v, "u64") }
+    if text.starts_with("-") { fail sc_fail("invalid value: integer `$text`, expected u64") }
+    let .Some(n) = sc_parse_u64(text) else { fail sc_fail("invalid type: floating point `$text`, expected u64") }
+    n
+}
+
+priv fn sc_i32(v: std.json.Value) -> i32 fails { SpecJsonError } {
+    sc_int(v, "i32", std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+}
+
+priv fn sc_items(v: std.json.Value) -> Vec<std.json.Value> fails { SpecJsonError } {
+    let .List { items } = v else { fail sc_invalid_type(v, "a sequence") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn sc_texts(v: std.json.Value) -> Vec<str> fails { SpecJsonError } {
+    let out: Vec<str> = []
+    for x in sc_items(v)? { out.push(sc_str(x)?) }
+    out
+}
+
+priv fn sc_opt_str(v: std.json.Value) -> Option<str> fails { SpecJsonError } {
+    if v.is_null() { return .None }
+    .Some(sc_str(v)?)
+}
+
+/// The entries of a map keyed by string, sorted by key as a `BTreeMap` holds them.
+priv fn sc_sorted_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> fails { SpecJsonError } {
+    let out = sc_entries(v, "a map")?
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn sc_json_error_text(e: SpecJsonError) -> str { e.message.clone() }

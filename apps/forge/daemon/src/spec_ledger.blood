@@ -1,0 +1,297 @@
+namespace daemon
+
+/// A coder round's own launch: the plan's coder rules, not the worker contract.
+@derive(Eq, Show)
+pub struct CoderLaunch {
+    pub prompt: str
+    pub options: proto.AgentLaunchOptions
+    pub title: Option<str>
+}
+
+/// One task of a spec-run ledger, `after` naming earlier tasks by position.
+@derive(Eq, Show)
+pub struct LedgerTask {
+    pub title: str
+    pub spec: str
+    pub acceptance: str
+    pub after: Vec<u64>
+}
+
+pub fn policy_error(r: proto.RailRefusal) -> proto.ProtocolError {
+    let details = agents.JsonObject.new()
+    details.str("reason", "policy:${r.rail}")
+    proto.ProtocolError.with_details(.PreconditionFailed, r.message.clone(), details.encode())
+}
+
+priv fn task_status_name(s: proto.TaskStatus) -> str {
+    match s {
+        .Pending => "Pending"
+        .Ready => "Ready"
+        .Active => "Active"
+        .Review => "Review"
+        .Accepted => "Accepted"
+        .Integrated => "Integrated"
+        .Blocked => "Blocked"
+        .Cancelled => "Cancelled"
+        .Failed => "Failed"
+        .Unrecognized => "Unrecognized"
+    }
+}
+
+priv fn Core.ledger_put_task(mut core: Core, task: proto.Task) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if (try core.db.update_task(task)) is .Err(e) { return .Err(db_err(e)) }
+    core.ledger.tasks.insert(task.id, task.clone())
+    core.broadcast(proto.DaemonEvent.TaskUpdated(task.clone()))
+    .Ok(())
+}
+
+priv fn Core.ledger_put_attempt(mut core: Core, attempt: proto.Attempt) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !core.ledger.unsaved.contains(attempt.id) {
+        if (try core.db.update_attempt(attempt)) is .Err(e) { return .Err(db_err(e)) }
+    }
+    core.ledger.attempts.insert(attempt.id, attempt.clone())
+    core.broadcast(proto.DaemonEvent.AttemptUpdated(attempt.clone()))
+    .Ok(())
+}
+
+/// The daemon is the caller, so no controller check applies; `controller` is the planner.
+pub fn Core.open_spec_ledger(mut core: Core, controller: Option<proto.Id>, project_id: proto.Id, objective: str, workspace: proto.Id, tasks: Vec<LedgerTask>) -> Result<(proto.Id, Vec<proto.Id>), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let (goal, _) = proto.clamp_text(objective, proto.MAX_OBJECTIVE_BYTES)
+    if goal.trim().is_empty() { return .Err(proto.ProtocolError.invalid_request("objective is empty")) }
+    if !core.projects.contains(project_id) { return .Err(proto.ProtocolError.not_found("project")) }
+    let limits = core.config.ledger_limits()
+    let now = proto.Timestamp.now()
+    let run = proto.Run {
+        id: new_id()
+        project_id
+        objective: goal
+        brief: ""
+        brief_version: 0
+        controller_session_id: controller
+        integration_workspace_id: .Some(workspace)
+        base: .None
+        parent_attempt_id: .None
+        status: .Active
+        revision: 1
+        created_at: now.clone()
+        updated_at: now.clone()
+        closed_at: .None
+    }
+    if (try core.db.insert_run(run)) is .Err(e) { return .Err(db_err(e)) }
+    core.ledger.runs.insert(run.id, run.clone())
+    core.broadcast(proto.DaemonEvent.RunUpdated(run.clone()))
+    let ids: Vec<proto.Id> = []
+    for t in tasks {
+        if proto.allow_new_task(ids.len(), limits) is .Err(r) { return .Err(policy_error(r)) }
+        let (title, _) = proto.clamp_text(t.title, proto.MAX_TITLE_BYTES)
+        if title.trim().is_empty() { return .Err(proto.ProtocolError.invalid_request("title is empty")) }
+        let (spec, _) = proto.clamp_text(t.spec, proto.MAX_SPEC_BYTES)
+        let (acceptance, _) = proto.clamp_text(t.acceptance, proto.MAX_ACCEPTANCE_BYTES)
+        let after: Vec<proto.Id> = []
+        for i in t.after { if i < ids.len() { after.push(ids[i]) } }
+        let met = true
+        for dep in after {
+            let ok = match core.ledger.tasks.get_view(dep) { .Some(d) => d.status.satisfies_dependency(), .None => false }
+            if !ok { met = false }
+        }
+        let task = proto.Task {
+            id: new_id()
+            run_id: run.id
+            title
+            spec
+            acceptance
+            after
+            mode: .Write
+            allow_subruns: false
+            status: if met { .Ready } else { .Pending }
+            attempts_used: 0
+            revision: 1
+            created_at: proto.Timestamp.now()
+            updated_at: proto.Timestamp.now()
+        }
+        if (try core.db.insert_task(task)) is .Err(e) { return .Err(db_err(e)) }
+        core.ledger.tasks.insert(task.id, task.clone())
+        core.broadcast(proto.DaemonEvent.TaskUpdated(task.clone()))
+        ids.push(task.id)
+    }
+    .Ok((run.id, ids))
+}
+
+/// The next coder attempt of a spec-run task in `workspace`; a reported task goes back to ready
+/// with `feedback` first, within the attempt budget.
+pub fn Core.start_spec_attempt(mut core: Core, task_id: proto.Id, coder: proto.AgentPick, workspace: proto.Id, base_commit: Option<str>, feedback: Option<str>, launch: CoderLaunch) -> Result<(proto.Id, proto.Id), proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let limits = core.config.ledger_limits()
+    let .Some(task) = core.ledger.tasks.get_cloned(task_id) else { return .Err(proto.ProtocolError.not_found("task")) }
+    if feedback is .Some(f) {
+        if task.attempts_used >= limits.max_attempts_per_task {
+            return .Err(policy_error(proto.RailRefusal { rail: "max_attempts", message: "attempt budget is spent" }))
+        }
+        let (clamped, _) = proto.clamp_text(f, proto.MAX_MESSAGE_BYTES)
+        task.feedback = .Some(clamped)
+        task.status = .Ready
+        task.revision += 1
+        task.updated_at = proto.Timestamp.now()
+        core.ledger_put_task(task)?
+    }
+    let .Some(run) = core.ledger.runs.get_cloned(task.run_id) else { return .Err(proto.ProtocolError.not_found("run")) }
+    if !run.status.is_open() { return .Err(proto.ProtocolError.precondition_failed("run is not open")) }
+    if !(task.status is .Ready | .Pending) {
+        return .Err(proto.ProtocolError.precondition_failed("task is ${task_status_name(task.status)}, not ready"))
+    }
+    for dep in task.after {
+        let ok = match core.ledger.tasks.get_view(dep) { .Some(d) => d.status.satisfies_dependency(), .None => false }
+        if !ok { return .Err(proto.ProtocolError.precondition_failed("dependencies are not accepted or integrated")) }
+    }
+    let active: u64 = 0
+    let writer = false
+    for a in core.ledger.attempts.values_view() {
+        if !a.is_live() { continue }
+        let in_run = match core.ledger.tasks.get_view(a.task_id) { .Some(t) => t.run_id == run.id, .None => false }
+        if in_run { active += 1 }
+        if !a.read_only && a.workspace_id == .Some(workspace) { writer = true }
+    }
+    if proto.allow_start(active, task.attempts_used, task.mode, writer, limits) is .Err(r) { return .Err(policy_error(r)) }
+    let n = task.attempts_used + 1
+    let attempt_id = new_id()
+    let extra_env: Vec<(str, str)> = [("FORGE_RUN_ID", run.id.text()), ("FORGE_TASK_ID", task.id.text()), ("FORGE_ATTEMPT_ID", attempt_id.text()), ("FORGECTL_JSON", "1")]
+    let session_id = core.launch_agent(.None, AgentLaunch {
+        workspace_id: workspace
+        provider_id: coder.provider.clone()
+        profile_id: coder.profile
+        parent: run.controller_session_id
+        role: .Executor
+        initial_prompt: .Some(launch.prompt.clone())
+        options: launch.options.clone()
+        title: launch.title.clone()
+        extra_env
+    })?
+    let branch: Option<str> = match core.workspaces.get_view(workspace) { .Some(w) => w.branch.clone(), .None => .None }
+    let now = proto.Timestamp.now()
+    let attempt = proto.Attempt {
+        id: attempt_id
+        task_id
+        n
+        session_id: .Some(session_id)
+        workspace_id: .Some(workspace)
+        branch
+        base_commit: base_commit.clone()
+        provider_id: coder.provider.clone()
+        profile_id: coder.profile
+        read_only: false
+        phase: .Running
+        outcome: .None
+        lost_reason: .None
+        report: .None
+        integrated_commit: .None
+        created_at: now.clone()
+        settled_at: .None
+    }
+    task.status = .Active
+    task.attempts_used = n
+    task.revision += 1
+    task.updated_at = now
+    if (try core.db.update_task(task)) is .Err(e) {
+        core.spec_kill(session_id)
+        return .Err(db_err(e))
+    }
+    let _ = core.ledger.unsaved.insert(attempt.id)
+    core.ledger.attempts.insert(attempt.id, attempt.clone())
+    core.ledger.tasks.insert(task.id, task.clone())
+    core.broadcast(proto.DaemonEvent.AttemptUpdated(attempt))
+    core.broadcast(proto.DaemonEvent.TaskUpdated(task))
+    .Ok((attempt_id, session_id))
+}
+
+/// A retry after the next task failed to start finds this one already accepted.
+pub fn Core.accept_spec_task(mut core: Core, task_id: proto.Id) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Some(task) = core.ledger.tasks.get_cloned(task_id) else { return .Err(proto.ProtocolError.not_found("task")) }
+    if task.status is .Accepted { return .Ok(()) }
+    if !(task.status is .Review | .Blocked) { return .Err(proto.ProtocolError.precondition_failed("task is not awaiting a decision")) }
+    task.status = .Accepted
+    task.updated_at = proto.Timestamp.now()
+    task.revision += 1
+    core.ledger_put_task(task)?
+    let run_id = task.run_id
+    let waiting: Vec<proto.Task> = []
+    for t in core.ledger.tasks.values_view() { if t.run_id == run_id && t.status is .Pending { waiting.push(t.clone()) } }
+    for t in move waiting {
+        let met = true
+        for dep in t.after {
+            let ok = match core.ledger.tasks.get_view(dep) { .Some(d) => d.status.satisfies_dependency(), .None => false }
+            if !ok { met = false }
+        }
+        if !met { continue }
+        let promoted = t
+        promoted.status = .Ready
+        promoted.revision += 1
+        core.ledger_put_task(promoted)?
+    }
+    .Ok(())
+}
+
+/// Every open task of the ledger cancelled and its live attempts' sessions killed.
+pub fn Core.cancel_spec_ledger(mut core: Core, run_id: proto.Id) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, Posix } {
+    let .Some(run) = core.ledger.runs.get_cloned(run_id) else { return .Err(proto.ProtocolError.not_found("run")) }
+    let now = proto.Timestamp.now()
+    let open: Vec<proto.Task> = []
+    for t in core.ledger.tasks.values_view() { if t.run_id == run_id && !t.status.is_final() { open.push(t.clone()) } }
+    for t in move open {
+        let task = t
+        task.status = .Cancelled
+        task.updated_at = now.clone()
+        task.revision += 1
+        let task_id = task.id
+        let _ = core.ledger_put_task(task)
+        let live: Vec<proto.Attempt> = []
+        for a in core.ledger.attempts.values_view() { if a.task_id == task_id && a.is_live() { live.push(a.clone()) } }
+        for a in move live {
+            let attempt = a
+            attempt.phase = .Lost
+            attempt.lost_reason = .Some(.Cancelled)
+            attempt.settled_at = .Some(now.clone())
+            let session = attempt.session_id
+            let _ = core.ledger_put_attempt(attempt)
+            if session is .Some(s) { core.spec_kill(s) }
+        }
+    }
+    run.status = .Cancelled
+    run.closed_at = .Some(now.clone())
+    run.updated_at = now
+    run.revision += 1
+    if (try core.db.update_run(run)) is .Err(e) { return .Err(db_err(e)) }
+    core.ledger.runs.insert(run.id, run.clone())
+    core.broadcast(proto.DaemonEvent.RunUpdated(run))
+    .Ok(())
+}
+
+/// The task, session and report of a settled attempt.
+pub fn Core.spec_attempt_facts(core: Core, attempt_id: proto.Id) -> Option<(proto.Id, Option<proto.Id>, Option<proto.AttemptReport>)> {
+    match core.ledger.attempts.get_view(attempt_id) {
+        .Some(a) => .Some((a.task_id, a.session_id, a.report.clone()))
+        .None => .None
+    }
+}
+
+/// Writes the attempts whose session row now exists; one whose spawn was abandoned before the row
+/// was written stays in memory only.
+pub fn Core.flush_spec_attempts(mut core: Core) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let ready: Vec<proto.Id> = []
+    let gone: Vec<proto.Id> = []
+    for id in core.ledger.unsaved.items_view() {
+        let .Some(a) = core.ledger.attempts.get_view(id) else {
+            gone.push(id)
+            continue
+        }
+        let .Some(session) = a.session_id else {
+            ready.push(id)
+            continue
+        }
+        if core.sessions.contains(session) { ready.push(id) } else if !core.launches.contains(session) { gone.push(id) }
+    }
+    for id in gone { let _ = core.ledger.unsaved.remove(id) }
+    for id in ready {
+        let _ = core.ledger.unsaved.remove(id)
+        let .Some(a) = core.ledger.attempts.get_cloned(id) else { continue }
+        if (try core.db.insert_attempt(a)) is .Err(e) { core.log.warn("could not persist attempt ${id.text()}: ${e.text()}") }
+    }
+}

@@ -1,0 +1,56 @@
+namespace daemon
+
+test "focus reports preserve hook idle but a batched keystroke invalidates it" {
+    assert !typed_input(b"\x1b[O\x1b[I", true)
+    assert typed_input(b"\x1b[Idraft", true)
+    assert typed_input(b"\x1b[Ixyz", true)
+    assert typed_input(b"\x1b[O", false)
+}
+
+test "subscriptions coalesce changes, refuse cycles and keep only a final exit" {
+    let mail = Mail {}
+    let a = proto.Id { hi: 0, lo: 1 }
+    let b = proto.Id { hi: 0, lo: 2 }
+    let c = proto.Id { hi: 0, lo: 3 }
+    mail.subscribe(a, b, .None, [.Idle, .Waiting, .Exit])?
+    mail.subscribe(b, c, .None, [.Idle])?
+    assert (try mail.subscribe(c, a, .None, [.Idle])) is .Err(e) && e.code is .Conflict
+    assert mail.notify(b, .Waiting)
+    assert mail.notify(b, .Idle)
+    assert mail.watches[0].pending == .Some(.Idle)
+    assert mail.notify(b, .Exit)
+    assert !mail.notify(b, .Waiting)
+    assert mail.watches.len() == 1 && mail.watches[0].pending == .Some(.Exit)
+    let _ = mail.notify(a, .Exit)
+    assert mail.watches.is_empty()
+}
+
+test "the attempt session alone reports and a newer assignment supersedes it" {
+    let ledger = Ledger {}
+    let worker = proto.Id { hi: 0, lo: 1 }
+    let task = proto.Id { hi: 0, lo: 2 }
+    let id = proto.Id { hi: 0, lo: 3 }
+    let a = proto.Attempt {
+        id, task_id: task, n: 1, session_id: .Some(worker), workspace_id: .None, branch: .None, base_commit: .None
+        provider_id: "claude", profile_id: .None, read_only: false, phase: .Running, outcome: .None, lost_reason: .None
+        report: .None, integrated_commit: .None, created_at: proto.Timestamp.unix_epoch(), settled_at: .None
+    }
+    ledger.attempts.insert(id, a.clone())
+    assert (try ledger.reportable(id, .None)) is .Err(e) && e.code is .Conflict
+    assert (try ledger.reportable(id, .Some(worker))).is_ok()
+    a.id = proto.Id { hi: 0, lo: 4 }
+    a.n = 2
+    ledger.attempts.insert(a.id, a)
+    assert (try ledger.reportable(id, .Some(worker))) is .Err(e) && e.code is .Conflict
+}
+
+test "inbox reminders can resume after a submitted turn" {
+    let now = proto.Timestamp.unix_epoch()
+    let idle = proto.apply_activity(proto.AgentActivity.starting(now.clone()), .Hook(.Idle), now.clone())
+    assert proto.pointer_decision(idle.state, false, false) is .Type
+    let submitted = proto.apply_activity(idle, .Input, now.clone())
+    assert proto.pointer_decision(submitted.state, false, false) is .Queue
+    let next = proto.apply_activity(submitted, .Hook(.Idle), now.clone())
+    assert proto.pointer_decision(next.state, true, false) is .Suppress
+    assert proto.pointer_decision(next.state, false, false) is .Type
+}

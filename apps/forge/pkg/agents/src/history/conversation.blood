@@ -1,0 +1,279 @@
+namespace agents.history
+
+// A Forge-launched agent's transcript as chat turns, for a polled read.
+
+pub const DEFAULT_CONVERSATION_TURNS: u32 = 60
+pub const MAX_CONVERSATION_TURNS: u32 = 200
+pub const DEFAULT_CONVERSATION_BYTES: u32 = 65_536
+pub const MAX_CONVERSATION_BYTES: u32 = 262_144
+
+/// Longest tool line, in characters.
+pub const TOOL_LINE_CHARS: u64 = 100
+/// Tool lines one turn keeps, the newest; a turn that ran more is cut.
+const MAX_TURN_TOOLS: u64 = 32
+/// Inputs that name what a tool call acted on, most telling first.
+const TOOL_SUBJECTS: [str; 6] = ["file_path", "command", "pattern", "url", "path", "description"]
+
+/// The session's conversation off `transcript`, newest turns kept first. Unavailable for every
+/// provider but Claude and for a transcript that is not a readable file. The file is streamed
+/// through a sliding window of turns and bytes; only an 8-byte hash per record taken grows.
+pub fn read_conversation(session_id: proto.Id, provider: str, transcript: str, max_turns: u32, max_bytes: u32) -> proto.SessionConversation needs { std.sys.Fs } {
+    // The store is agent-writable: a FIFO in its place would block the open.
+    if provider != CLAUDE_PROVIDER || !agents.is_file(transcript) { return proto.SessionConversation.unavailable(session_id) }
+    let window = Window {
+        limit: std.num.min(max_turns, MAX_CONVERSATION_TURNS).to_u64()
+        budget: std.num.min(max_bytes, MAX_CONVERSATION_BYTES).to_u64()
+    }
+    let read = try agents.for_each_record(transcript, MAX_RECORD_BYTES) { line => window_record(mut window, line) }
+    let .Ok(unread) = read else { return proto.SessionConversation.unavailable(session_id) }
+    let (turns, truncated) = window_finish(move window)
+    proto.SessionConversation { session_id, available: true, turns, truncated: truncated || unread.any() }
+}
+
+priv struct Pending {
+    role: proto.TurnRole
+    text: str = ""
+    tools: Vec<str> = []
+    tool_bytes: u64 = 0
+    /// Text or tool lines were left out of this turn.
+    cut: bool = false
+}
+
+priv fn pending_size(p: Pending) -> u64 { p.text.len() + p.tool_bytes }
+
+/// Text past `budget` could never be returned: only the newest turn may be cut, and it keeps its
+/// beginning.
+priv fn push_text(mut p: Pending, text: str, budget: u64) {
+    let separator = if p.text.is_empty() { "" } else { "\n\n" }
+    let room: u64 = if budget > p.text.len() { budget - p.text.len() } else { 0 }
+    if separator.len() + text.len() <= room {
+        p.text.push(separator)
+        p.text.push(text)
+        return
+    }
+    p.cut = true
+    if room > separator.len() {
+        p.text.push(separator)
+        let end = text.floor_char_boundary(room - separator.len())
+        let head: str = text[..end].clone()
+        p.text.push(head)
+    }
+}
+
+priv fn push_tool(mut p: Pending, move line: str) {
+    p.tool_bytes += line.len()
+    p.tools.push(line)
+    if p.tools.len() > MAX_TURN_TOOLS { drop_oldest_tool(mut p) }
+}
+
+priv fn drop_oldest_tool(mut p: Pending) {
+    if p.tools.is_empty() { return }
+    let old = p.tools.remove(0) catch { _ => return }
+    p.tool_bytes -= old.len()
+    p.cut = true
+}
+
+/// Fit the newest turn alone into `budget`: tool lines go oldest first, then the text is cut on
+/// a character boundary.
+priv fn fit(mut p: Pending, budget: u64) {
+    while p.tool_bytes > budget { drop_oldest_tool(mut p) }
+    let room = budget - p.tool_bytes
+    if p.text.len() > room {
+        let end = p.text.floor_char_boundary(room)
+        let head: str = p.text[..end].clone()
+        p.text = head
+        p.cut = true
+    }
+}
+
+priv struct Window {
+    turns: Vec<Pending> = []
+    size: u64 = 0
+    limit: u64
+    budget: u64
+    /// Whole turns left out.
+    dropped: bool = false
+    /// Hashes of the user records and assistant blocks already taken: resuming a Claude session
+    /// copies earlier records into the new transcript.
+    seen: Set<u64> = []
+}
+
+priv fn window_record(mut w: Window, raw: [u8]) {
+    let .Some(text) = utf8(raw) else { return }
+    let line = text.trim()
+    let assistant = line.contains("\"type\":\"assistant\"")
+    if !assistant && !line.contains("\"type\":\"user\"") { return }
+    // Tool results are most of a transcript's bytes and never a turn.
+    if !assistant && line.contains("\"toolUseResult\"") { return }
+    let value = std.json.Value.parse(line) catch { _ => return }
+    if json_bool(value, "isSidechain") == .Some(true) { return }
+    let kind = agents.json_str(value, "type") ?? ""
+    if kind == "user" { window_user(mut w, value) } else if kind == "assistant" { window_assistant(mut w, value) }
+}
+
+priv fn window_user(mut w: Window, value: std.json.Value) {
+    if !is_typed_prompt(value) { return }
+    let .Some(text) = user_text(value) else { return }
+    if !fresh(mut w, agents.json_str(value, "uuid"), "user", []) { return }
+    let turn = Pending { role: .User }
+    push_text(mut turn, text, w.budget)
+    w.size += pending_size(turn)
+    w.turns.push(turn)
+    evict(mut w)
+}
+
+/// Claude records one content block per assistant record, so `message.id` alone would keep
+/// only a message's first block: the block is the key.
+priv fn window_assistant(mut w: Window, value: std.json.Value) {
+    let .Some(message) = value.get_view("message") else { return }
+    let id = agents.json_str(message, "id")
+    let cwd = agents.json_str(value, "cwd")
+    let .Some(content) = message.get_view("content") else { return }
+    match content {
+        .Str(text) => {
+            if fresh(mut w, id, "text", [text.clone()]) { agent_text(mut w, text) }
+        }
+        .List(blocks) => {
+            for i in 0..blocks.len() {
+                let block = blocks[i]
+                let kind = agents.json_str(block, "type") ?? ""
+                if kind == "text" {
+                    let .Some(text) = agents.json_str(block, "text") else { continue }
+                    if fresh(mut w, id, "text", [text.clone()]) { agent_text(mut w, text) }
+                } else if kind == "tool_use" {
+                    let .Some(line) = tool_line(block, cwd) else { continue }
+                    let call = agents.json_str(block, "id") ?? line.clone()
+                    if fresh(mut w, id, "tool", [call]) { agent_tool(mut w, move line) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// False for a record already taken; a record with no id is always new.
+priv fn fresh(mut w: Window, id: Option<str>, kind: str, parts: Vec<str>) -> bool {
+    let .Some(key) = id else { return true }
+    let h = std.hash.Xxh64.new(0)
+    h.update(std.bytes.of_str(key))
+    h.update(b"\x00")
+    h.update(std.bytes.of_str(kind))
+    for part in parts {
+        h.update(b"\x00")
+        h.update(std.bytes.of_str(part))
+    }
+    w.seen.insert(h.finish())
+}
+
+priv fn agent_text(mut w: Window, text: str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    ensure_agent_turn(mut w)
+    let last = w.turns.len() - 1
+    let before = pending_size(w.turns[last])
+    push_text(mut w.turns[last], t, w.budget)
+    w.size = w.size - before + pending_size(w.turns[last])
+    evict(mut w)
+}
+
+priv fn agent_tool(mut w: Window, move line: str) {
+    ensure_agent_turn(mut w)
+    let last = w.turns.len() - 1
+    let before = pending_size(w.turns[last])
+    push_tool(mut w.turns[last], move line)
+    w.size = w.size - before + pending_size(w.turns[last])
+    evict(mut w)
+}
+
+/// An agent turn starts only with something to show, so thinking-only records never become an
+/// empty turn.
+priv fn ensure_agent_turn(mut w: Window) {
+    let n = w.turns.len()
+    if n == 0 || w.turns[n - 1].role != .Agent { w.turns.push(Pending { role: .Agent }) }
+}
+
+/// Sizes only grow, so a turn whose newer turns already fill the budget can never be returned
+/// and is dropped while streaming.
+priv fn evict(mut w: Window) {
+    while !w.turns.is_empty() {
+        let front = pending_size(w.turns[0])
+        let over_count = w.turns.len() > w.limit
+        let over_budget = w.turns.len() > 1 && w.size - front >= w.budget
+        if !over_count && !over_budget { break }
+        w.size -= front
+        let _ = try w.turns.remove(0)
+        w.dropped = true
+    }
+}
+
+priv fn window_finish(move w: Window) -> (Vec<proto.ConversationTurn>, bool) {
+    let truncated = w.dropped
+    let kept: Vec<proto.ConversationTurn> = []
+    let size: u64 = 0
+    let i = w.turns.len()
+    while i > 0 {
+        i -= 1
+        if kept.is_empty() {
+            fit(mut w.turns[i], w.budget)
+        } else if size + pending_size(w.turns[i]) > w.budget {
+            truncated = true
+            break
+        }
+        size += pending_size(w.turns[i])
+        if w.turns[i].cut { truncated = true }
+        kept.push(proto.ConversationTurn { role: w.turns[i].role, text: w.turns[i].text.clone(), tools: w.turns[i].tools.clone() })
+    }
+    kept.reverse()
+    (kept, truncated)
+}
+
+/// `Read src/lib.rs`, `Bash: cargo test`: the tool and what it acted on.
+pub fn tool_line(block: std.json.Value, cwd: Option<str>) -> Option<str> {
+    let .Some(raw_name) = agents.json_str(block, "name") else { return .None }
+    let name = raw_name.trim()
+    if name.is_empty() { return .None }
+    let line: str = "$name"
+    let found = false
+    if block.get_view("input") is .Some(input) {
+        for key in TOOL_SUBJECTS {
+            let .Some(value) = agents.json_str(input, key) else { continue }
+            if value.trim().is_empty() { continue }
+            found = true
+            line = if key == "command" {
+                "$name: ${one_line(value)}"
+            } else if key == "file_path" || key == "path" {
+                "$name ${one_line(relative(value, cwd))}"
+            } else {
+                "$name ${one_line(value)}"
+            }
+            break
+        }
+    }
+    if !found { line = name }
+    .Some(cap(line, TOOL_LINE_CHARS))
+}
+
+/// Whitespace folded to single spaces, stopping once past the tool-line cap so a megabyte heredoc
+/// is not folded whole.
+priv fn one_line(text: str) -> str {
+    let line: str = ""
+    let chars: u64 = 0
+    for word in std.text.split_whitespace(text) {
+        if chars > TOOL_LINE_CHARS { break }
+        if !line.is_empty() {
+            line.push(" ")
+            chars += 1
+        }
+        line.push(word)
+        chars += std.text.char_count(word)
+    }
+    line
+}
+
+priv fn relative(path: str, cwd: Option<str>) -> str {
+    let .Some(base) = cwd else { return path.clone() }
+    if !path.starts_with(base) { return path.clone() }
+    let rest: str = path[base.len()..].clone()
+    if !rest.starts_with("/") || rest.len() == 1 { return path.clone() }
+    rest[1..].clone()
+}

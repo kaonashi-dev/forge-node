@@ -1,0 +1,104 @@
+namespace review
+
+// Tickets and documents a change's description or commits point at.
+
+/// Issues Forge reads with `gh` for one run.
+pub const MAX_LINKED_ISSUES: u64 = 5
+/// Links the reviewer is told about but Forge does not read.
+pub const MAX_REFERENCES: u64 = 10
+/// Bytes of one linked issue kept in the pack.
+pub const MAX_LINKED_ISSUE_BYTES: u64 = 4096
+
+const RF_CLOSING: [str; 9] = ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"]
+
+/// Upper-case prefixes that look like a ticket key and are not one.
+const RF_NOT_TICKETS: [str; 12] = ["UTF", "SHA", "ISO", "RFC", "ADR", "TLS", "HTTP", "AES", "RSA", "IPV", "ARM", "GPT"]
+
+const RF_TRIM: str = "()[]{}<>\"'`,.;:!?"
+
+@derive(Eq, Show)
+pub struct References {
+    /// `#123` or an issue URL, as `gh issue view` takes it; closing keywords first.
+    pub issues: Vec<str> = []
+    /// Other links and ticket keys, such as a Jira key, a Linear or artifact URL.
+    pub others: Vec<str> = []
+}
+
+priv fn rf_trims(b: u8) -> bool {
+    for i in 0..RF_TRIM.len() {
+        if RF_TRIM.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn rf_trim_matches(word: str) -> str {
+    let start: u64 = 0
+    let end = word.len()
+    while start < end && rf_trims(word.byte(start)) { start += 1 }
+    while end > start && rf_trims(word.byte(end - 1)) { end -= 1 }
+    word[start..end].clone()
+}
+
+priv fn rf_trim_end_colons(word: str) -> str {
+    let end = word.len()
+    while end > 0 && word.byte(end - 1) == ':' { end -= 1 }
+    word[..end].clone()
+}
+
+/// The references in `texts`, deduplicated, at most `MAX_LINKED_ISSUES` issues and
+/// `MAX_REFERENCES` others; how many were past either cap is the second value.
+pub fn references(texts: [str]) -> (References, u64) {
+    let closing: Vec<str> = []
+    let mentioned: Vec<str> = []
+    let others: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for text in texts {
+        let words = usplit_whitespace(text)
+        for at in 0..words.len() {
+            let word = rf_trim_matches(words[at])
+            let after_closing = at > 0 && contains_str(RF_CLOSING, std.text.ascii_lower_str(rf_trim_end_colons(words[at - 1])))
+            if rf_issue_ref(word) is .Some(issue) {
+                if seen.insert(issue.clone()) {
+                    if after_closing { closing.push(issue) } else { mentioned.push(issue) }
+                }
+            } else if rf_other_ref(word) is .Some(other) {
+                if seen.insert(other.clone()) { others.push(other) }
+            }
+        }
+    }
+    let issues = closing
+    for m in mentioned { issues.push(m.clone()) }
+    let past_issues = if issues.len() > MAX_LINKED_ISSUES { issues.len() - MAX_LINKED_ISSUES } else { 0 }
+    let past_others = if others.len() > MAX_REFERENCES { others.len() - MAX_REFERENCES } else { 0 }
+    issues.truncate(MAX_LINKED_ISSUES)
+    others.truncate(MAX_REFERENCES)
+    (References { issues, others }, past_issues + past_others)
+}
+
+priv fn rf_issue_ref(word: str) -> Option<str> {
+    if strip_prefix(word, "#") is .Some(number) {
+        if !number.is_empty() && number.len() <= 9 && ascii_digits(number) { return .Some(word.clone()) }
+        return .None
+    }
+    let .Some(rest) = strip_prefix(word, "https://") else { return .None }
+    let parts = rest.split("/")
+    if parts.len() != 5 { return .None }
+    let number = parts[4].clone()
+    if parts[3] == "issues" && ascii_digits(number) && !number.is_empty() { .Some(word.clone()) } else { .None }
+}
+
+priv fn rf_other_ref(word: str) -> Option<str> {
+    if word.starts_with("https://") || word.starts_with("http://") {
+        let lower = std.text.ascii_lower_str(word)
+        let image = false
+        for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"] {
+            if lower.ends_with(ext) { image = true }
+        }
+        return if !image && word.len() <= 512 { .Some(word.clone()) } else { .None }
+    }
+    let .Some((key, number)) = split_once(word, "-") else { return .None }
+    let ticket = key.len() >= 2 && key.len() <= 10 && std.text.is_ascii_upper(key.byte(0))
+        && all_bytes(key, { b => std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) })
+        && number.len() >= 1 && number.len() <= 7 && ascii_digits(number) && !contains_str(RF_NOT_TICKETS, key)
+    if ticket { .Some(word.clone()) } else { .None }
+}

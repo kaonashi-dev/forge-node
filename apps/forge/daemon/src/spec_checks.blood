@@ -1,0 +1,399 @@
+/// The checks Forge runs after a coder report: each one a `Task` session under `/bin/sh`, in the
+/// sandbox, timed out with its whole process group. The reactor never waits on one: each turn
+/// `settle_spec_runs` looks at the check in flight and starts the next.
+namespace daemon
+
+pub const SPEC_DEFAULT_CHECK_TIMEOUT_SECS: u64 = 600
+pub const SPEC_MAX_CHECK_TIMEOUT_SECS: u64 = 3600
+/// Past the kill grace, how long a killed check may take to be reaped.
+priv const SPEC_REAP_SLACK_NS: u64 = 5_000_000_000
+/// The shell's own code for a command it could not find.
+priv const SPEC_COMMAND_NOT_FOUND: i32 = 127
+priv const SPEC_CHECKS_STOPPED: str = "the checks stopped before they finished"
+
+@derive(Eq, Show)
+pub struct RunningCheck {
+    pub session_id: proto.Id
+    pub record: proto.CheckRecord
+    pub started: u64
+    pub deadline: u64
+    /// Set once the check was killed for its timeout: when to stop waiting for its exit.
+    pub reap_by: Option<u64> = .None
+    pub tail: str
+    /// Removed once the check is over; only the log stays.
+    pub scratch: Vec<str>
+}
+
+/// One coder report's verification in flight.
+@derive(Eq, Show)
+pub struct SpecVerify {
+    pub run_id: proto.Id
+    pub workspace_id: proto.Id
+    pub path: str
+    pub planned: Vec<proto.PlannedCheck>
+    pub next: u64 = 0
+    pub records: Vec<proto.CheckRecord> = []
+    pub unreadable: Option<str> = .None
+    pub report: Option<proto.AttemptReport> = .None
+    pub current: Option<RunningCheck> = .None
+    /// Every check is done; the git facts are being read.
+    pub finishing: bool = false
+}
+
+/// The coder's attempt settled: run the plan's checks, then hand the review over.
+pub fn Core.spec_attempt_reported(mut core: Core, attempt_id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Some((task_id, session, report)) = core.spec_attempt_facts(attempt_id) else { return }
+    let .Some(coder) = session else { return }
+    let .Some(run) = core.spec_of_session(coder) else { return }
+    if run.tasks.get_cloned(run.current_task) != .Some(task_id) || run.session(.Coder) != .Some(coder) { return }
+    if core.spec_claim(run.id, .Executing, .Verifying, .None) is .Err(_) { return }
+    let _ = core.spec.coders.remove(coder)
+    let .Some(workspace) = run.coder_workspace_id else {
+        core.spec_verify_stopped(run.id)
+        return
+    }
+    let .Some(w) = core.workspaces.get_view(workspace) else {
+        core.spec_verify_stopped(run.id)
+        return
+    }
+    let verify = SpecVerify { run_id: run.id, workspace_id: workspace, path: w.path.clone(), planned: [], report }
+    match core.spec_planned_checks(run) {
+        .Ok(planned) => verify.planned = planned
+        .Err(e) => {
+            let reason = "the plan's checks could not be read: ${e.message}"
+            verify.records.push(spec_unverified_round(core.spec_dir(run.id), run, reason))
+            verify.unreadable = .Some(reason)
+        }
+    }
+    core.spec.verifying.insert(run.id, verify)
+    core.spec_advance(run.id)
+}
+
+/// A round whose checks never ran, so the report cannot fall back on an earlier round's.
+pub fn spec_unverified_round(dir: str, run: proto.SpecRunView, reason: str) -> proto.CheckRecord needs { std.sys.Fs, Posix } {
+    let record = proto.CheckRecord {
+        criterion: proto.GATE
+        task: run.current_task
+        round: run.round
+        command: ""
+        not_verified: .Some(reason.clone())
+        duration_ms: 0
+        log: "checks/${proto.GATE}-t${run.current_task + 1}-r${run.round}-0.log"
+    }
+    spec_write_log(dir, record, "")
+    record
+}
+
+/// A verification that stopped early leaves the run waiting on the person, not latched in
+/// `Verifying`.
+priv fn Core.spec_verify_stopped(mut core: Core, id: proto.Id) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, Posix } {
+    let _ = core.spec.verifying.remove(id)
+    let .Ok(run) = core.spec_get(id) else { return }
+    if !(run.stage is .Verifying) { return }
+    run.checks.push(spec_unverified_round(core.spec_dir(id), run, SPEC_CHECKS_STOPPED))
+    run.stage = .Reviewing
+    run.attention = .Some(SPEC_CHECKS_STOPPED)
+    core.spec_put(run)
+}
+
+pub fn spec_write_log(dir: str, record: proto.CheckRecord, output: str) needs { std.sys.Fs, Posix } {
+    let exit: str = if record.timed_out { "timed out, killed" } else {
+        match record.exit_code { .Some(code) => "$code", .None => "none" }
+    }
+    let text = "command: ${record.command}\nexit: $exit\nduration_ms: ${record.duration_ms}\n"
+    if record.not_verified is .Some(reason) { text.push("not_verified: $reason\n") }
+    if record.not_sandboxed is .Some(reason) { text.push("not sandboxed: $reason\n") }
+    text.push("\n--- last 16 KiB of output ---\n")
+    text.push(output)
+    let _ = spec_write(dir, record.log, text)
+}
+
+/// A path `/bin/sh` reads verbatim between double quotes.
+pub fn shell_quotable(path: str) -> bool {
+    !(path.contains("\"") || path.contains("$") || path.contains("\\") || path.contains("`"))
+}
+
+/// The check's script: its output to the session and the last 16 KiB to `tail`, its status
+/// through `rc`, since a pipeline's own status is the last command's.
+pub fn spec_check_script(command: str, rc: str, tail: str) -> str {
+    "{ $command\n  echo $? > \"$rc\"\n} 2>&1 | /usr/bin/tee /dev/stderr | /usr/bin/tail -c ${proto.MAX_CHECK_LOG_BYTES} > \"$tail\"\nrc=1\nread rc < \"$rc\"\nexit \"$$rc\"\n"
+}
+
+/// Checks in flight move on: one that ended is recorded and the next starts; one past its
+/// timeout is killed with its group; a coder that exited without a report is noted.
+pub fn Core.settle_spec_runs(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    if !core.ledger.unsaved.is_empty() { core.flush_spec_attempts() }
+    if !core.spec.kill_pending.is_empty() { core.spec_settle_kills() }
+    if !core.spec.coders.is_empty() { core.spec_settle_coders() }
+    if core.spec.verifying.is_empty() { return }
+    let ids: Vec<proto.Id> = []
+    for k in core.spec.verifying.keys_view() { ids.push(k) }
+    for id in ids { core.spec_advance(id) }
+}
+
+priv fn Core.spec_settle_coders(mut core: Core) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let ended: Vec<(proto.Id, proto.Id)> = []
+    core.spec.coders.for_each { session, run_id =>
+        let over = match core.sessions.get_view(session) { .Some(s) => s.state.is_terminal(), .None => !core.launches.contains(session) }
+        if over { ended.push((session, run_id)) }
+    }
+    for pair in ended {
+        let _ = core.spec.coders.remove(pair.0)
+        let .Ok(run) = core.spec_get(pair.1) else { continue }
+        if run.stage is .Executing && run.session(.Coder) == .Some(pair.0) {
+            run.attention = .Some(SPEC_CODER_LOST)
+            core.spec_put(run)
+        }
+    }
+}
+
+priv fn Core.spec_advance(mut core: Core, id: proto.Id) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    loop {
+        let .Some(v) = core.spec.verifying.get_cloned(id) else { return }
+        if v.current is .Some(c) {
+            let state: Option<proto.SessionState> = match core.sessions.get_view(c.session_id) {
+                .Some(s) => if s.state.is_terminal() { .Some(s.state.clone()) } else { .None }
+                .None => if core.launches.contains(c.session_id) { .None } else { .Some(.Exited { code: .None, signal: .None }) }
+            }
+            let now = std.sys.Clock.now()
+            if state is .None {
+                match c.reap_by {
+                    .None => {
+                        if now < c.deadline { return }
+                        let killed = c.clone()
+                        killed.record.timed_out = true
+                        core.spec_kill(c.session_id)
+                        let at = now + core.config.kill_grace_ms * 1_000_000 + SPEC_REAP_SLACK_NS
+                        killed.reap_by = .Some(at)
+                        core.timers.push(Timer { at, kind: .ActionWake })
+                        v.current = .Some(killed)
+                        core.spec.verifying.insert(id, v)
+                        return
+                    }
+                    .Some(at) => if now < at { return }
+                }
+            }
+            let record = core.spec_end_check(id, c, state)
+            v.records.push(record)
+            v.current = .None
+            core.spec.verifying.insert(id, v)
+            continue
+        }
+        if v.finishing { return }
+        let stage = match core.spec.runs.get_view(id) { .Some(r) => r.stage, .None => proto.SpecStage.Rejected }
+        if !(stage is .Verifying) {
+            let _ = core.spec.verifying.remove(id)
+            return
+        }
+        if v.next < v.planned.len() {
+            let index = v.next
+            v.next += 1
+            match core.spec_start_check(id, v, index) {
+                .Ok(running) => v.current = .Some(running)
+                .Err(record) => v.records.push(record)
+            }
+            core.spec.verifying.insert(id, v)
+            continue
+        }
+        v.finishing = true
+        let path = v.path.clone()
+        core.spec.verifying.insert(id, v)
+        if !core.jobs.submit(Job.Spec(.VerifyFacts { run_id: id, path })) { core.spec_verify_stopped(id) }
+        return
+    }
+}
+
+/// The check started, or its record when it could not.
+priv fn Core.spec_start_check(mut core: Core, id: proto.Id, v: SpecVerify, index: u64) -> Result<RunningCheck, proto.CheckRecord> needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let check = v.planned[index].clone()
+    let run = match core.spec_get(id) { .Ok(r) => r, .Err(_) => return .Err(proto.CheckRecord { criterion: check.criterion.clone(), round: 0, command: check.command.clone(), not_verified: .Some("the run is gone"), duration_ms: 0, log: "" }) }
+    let dir = core.spec_dir(id)
+    let round = run.round
+    // Two steps may serve one criterion, and every task restarts its rounds.
+    let stem = "checks/${check.criterion}-t${run.current_task + 1}-r$round-${index + 1}"
+    let record = proto.CheckRecord { criterion: check.criterion.clone(), task: run.current_task, round, command: check.command.clone(), duration_ms: 0, log: "$stem.log" }
+    let script = std.path.join(dir, "$stem.sh")
+    let rc = std.path.join(dir, "$stem.rc")
+    let tail = std.path.join(dir, "$stem.out")
+    let profile = std.path.join(dir, "$stem.sb")
+    if !(shell_quotable(script) && shell_quotable(rc) && shell_quotable(tail) && shell_quotable(profile)) {
+        record.not_verified = .Some("the run directory's path cannot be quoted for /bin/sh")
+        spec_write_log(dir, record, "")
+        return .Err(record)
+    }
+    if spec_write(dir, "$stem.sh", spec_check_script(check.command, rc, tail)) is .Err(e) {
+        record.not_verified = .Some(e.message.clone())
+        spec_write_log(dir, record, "")
+        return .Err(record)
+    }
+    let launch: str = match core.check_profile(v.path, std.path.join(dir, "checks"), run.options.checks_offline) {
+        .Ok(text) => {
+            if spec_write(dir, "$stem.sb", text) is .Err(e) {
+                record.not_verified = .Some(e.message.clone())
+                spec_write_log(dir, record, "")
+                spec_remove(script)
+                return .Err(record)
+            }
+            "${review.SANDBOX_EXEC} -f \"$profile\" /bin/sh \"$script\""
+        }
+        .Err(why) => {
+            record.not_sandboxed = .Some(why)
+            "/bin/sh \"$script\""
+        }
+    }
+    let secs = match check.timeout_secs { .Some(s) => std.num.clamp(s, 1, SPEC_MAX_CHECK_TIMEOUT_SECS), .None => SPEC_DEFAULT_CHECK_TIMEOUT_SECS }
+    let session_id = match core.spec_launch_check(v.workspace_id, "${run.name} check ${check.criterion} r$round", launch) {
+        .Ok(s) => s
+        .Err(e) => {
+            record.not_verified = .Some("the check did not start: ${e.message}")
+            spec_write_log(dir, record, "")
+            spec_remove(script)
+            spec_remove(profile)
+            return .Err(record)
+        }
+    }
+    run.sessions.push(proto.SpecSession { role: .Check, session_id, stage: .Verifying, round })
+    core.spec_put(run)
+    let now = std.sys.Clock.now()
+    let deadline = now + secs * 1_000_000_000
+    core.timers.push(Timer { at: deadline, kind: .ActionWake })
+    .Ok(RunningCheck { session_id, record, started: now, deadline, tail: tail.clone(), scratch: [script, rc, tail, profile] })
+}
+
+/// The check's exit read into its record; its log written and its session closed.
+priv fn Core.spec_end_check(mut core: Core, id: proto.Id, c: RunningCheck, state: Option<proto.SessionState>) -> proto.CheckRecord needs { std.sys.Host, std.os.Libc, Posix } {
+    let record = c.record.clone()
+    record.duration_ms = (std.sys.Clock.now() - c.started) / 1_000_000
+    if state is .Some(.Exited { code, .. }) { record.exit_code = code }
+    if record.exit_code == .Some(SPEC_COMMAND_NOT_FOUND) { record.not_verified = .Some("the command was not found in the check's environment") }
+    let output = spec_read_tail(c.tail)
+    spec_write_log(core.spec_dir(id), record, output)
+    if state.is_some() { let _ = core.close_session(c.session_id) }
+    for path in c.scratch { spec_remove(path) }
+    record
+}
+
+priv fn spec_read_tail(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, proto.MAX_CHECK_LOG_BYTES) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// A `Task` session running `command` in the coder's checkout.
+priv fn Core.spec_launch_check(mut core: Core, workspace_id: proto.Id, title: str, command: str) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.removing.contains(workspace_id) { return .Err(proto.ProtocolError.conflict("the workspace is being removed; no check can start in it")) }
+    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    if core.env.is_none() { return .Err(proto.ProtocolError.precondition_failed("the login-shell environment is not resolved yet")) }
+    let session_id = new_id()
+    let now = proto.Timestamp.now()
+    let session = proto.Session {
+        id: session_id
+        workspace_id
+        kind: .Task
+        role: .Tester
+        parent_session_id: .None
+        root_session_id: session_id
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: proto.SessionTitle { user: .Some(title.clone()) }
+        state: .Starting
+        created_at: now.clone()
+        launch_command: .Some(command.clone())
+        last_activity_at: now
+        ended_at: .None
+        base_commit: .None
+    }
+    if (try core.db.upsert_session(session)) is .Err(e) { return .Err(db_err(e)) }
+    core.sessions.insert(session_id, session.clone())
+    core.broadcast(proto.DaemonEvent.SessionCreated(session))
+    let spec = core.shell_spec(session_id, ws.path, .Some(command.clone()))
+    core.launches.insert(session_id, Launch { fresh: .None })
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply: .None, session_id, spec, size, base_commit_of: .None }) {
+        let _ = core.launches.remove(session_id)
+        if core.set_session_state(session_id, .Failed { reason: "the daemon is shutting down" }, .None) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
+        return .Err(proto.ProtocolError.internal("the daemon is shutting down"))
+    }
+    .Ok(session_id)
+}
+
+/// Every check ran: the delivery is compared with what the coder did, the round is recorded and
+/// the planner gets the review.
+pub fn Core.on_verify_facts(mut core: Core, id: proto.Id, branch: Option<str>, head: Option<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Some(v) = core.spec.verifying.remove(id) else { return }
+    let .Ok(run) = core.spec_get(id) else { return }
+    if !(run.stage is .Verifying) { return }
+    let placement_branch: Option<str> = match run.options.placement { .Worktree { branch: b, .. } => .Some(b.clone()), .Checkout => .None }
+    let reported: Option<str> = match v.report { .Some(r) => r.reported_head.clone(), .None => .None }
+    let current_head: Option<str> = if reported.is_some() { reported } else { head }
+    let deviation = proto.delivery_deviation(run.options.delivery, run.base_commit ?? "", current_head, placement_branch, branch)
+    let repeated: Vec<str> = []
+    for record in v.records {
+        if record.passed() || record.not_verified.is_some() { continue }
+        let again = false
+        for earlier in run.checks {
+            if earlier.criterion == record.criterion && earlier.task == record.task && earlier.round + 1 == record.round && !earlier.passed() && earlier.not_verified.is_none() { again = true }
+        }
+        if again { repeated.push(record.criterion.clone()) }
+    }
+    if deviation is .Some(d) { if !run.deviations.contains(d) { run.deviations.push(d.clone()) } }
+    for record in v.records { run.checks.push(record.clone()) }
+    run.stage = .Reviewing
+    run.attention = match v.unreadable {
+        .Some(why) => .Some(why.clone())
+        .None => if repeated.is_empty() { .None } else { .Some("${std.text.join(repeated, ", ")} failed two rounds in a row; the planner takes the premise to you") }
+    }
+    core.spec_put(run.clone())
+    let tools = core.spec_tools(run.planner)
+    let task: Option<(str, bool)> = if run.tasks.len() > 1 {
+        match core.spec_task_criteria(run) { .Ok(pair) => .Some((pair.0, run.current_task + 1 < run.tasks.len())), .Err(_) => .None }
+    } else { .None }
+    let coder: str = match run.session(.Coder) { .Some(s) => s.text(), .None => "" }
+    let summary: str = match v.report { .Some(r) => r.summary.clone(), .None => "" }
+    let report_file: Option<str> = match v.report { .Some(r) => r.result_path.clone(), .None => .None }
+    let prompt = proto.review_stage_prompt(proto.ReviewInput {
+        ctx: core.spec_context(run, tools)
+        round: run.round
+        rounds: run.options.rounds
+        coder_session: coder
+        workspace: v.path.clone()
+        base_commit: run.base_commit ?? "HEAD"
+        dirty: run.dirty_at_launch.clone()
+        report_summary: summary
+        report_file
+        checks: v.records.clone()
+        repeated
+        deviations: run.deviations.clone()
+        publish_report: run.options.publish_report
+        task
+    })
+    core.spec_deliver_to_planner(id, "review-r${run.round}", prompt)
+}
+
+/// Stops `session` now, or once its spawn answers: a coder or a check launched an instant ago may
+/// not have a process yet.
+pub fn Core.spec_kill(mut core: Core, session: proto.Id) needs { Posix, std.sys.Clock } {
+    let live = match core.sessions.get_view(session) { .Some(s) => s.terminal_id.is_some(), .None => false }
+    if live {
+        let _ = core.kill_session(session)
+        return
+    }
+    let _ = core.spec.kill_pending.insert(session)
+}
+
+priv fn Core.spec_settle_kills(mut core: Core) needs { Posix, std.sys.Clock } {
+    let done: Vec<proto.Id> = []
+    for id in core.spec.kill_pending.items_view() {
+        match core.sessions.get_view(id) {
+            .Some(s) => {
+                if s.state.is_terminal() { done.push(id) } else if s.terminal_id.is_some() {
+                    let _ = core.kill_session(id)
+                    done.push(id)
+                }
+            }
+            .None => if !core.launches.contains(id) { done.push(id) }
+        }
+    }
+    for id in done { let _ = core.spec.kill_pending.remove(id) }
+}

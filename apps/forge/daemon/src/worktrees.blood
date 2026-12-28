@@ -1,0 +1,419 @@
+/// Managed worktrees, their removal, the ignore rules that forget one, and the reconciliation
+/// that adopts and drops worktrees git reports. Git and every `stat` run on a worker; the reactor
+/// owns the rows and applies `plan_worktrees`. A branch is never deleted by any path here.
+namespace daemon
+
+pub fn Core.create_worktree(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, base: Option<str>, name: Option<str>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    core.create_worktree_then(reply, project_id, branch, base, name, .None)
+}
+
+/// With a `child`, the request is answered by that child's launch in the new worktree, not `Ack`.
+pub fn Core.create_worktree_then(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, base: Option<str>, name: Option<str>, move child: Option<ChildPlan>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let .Some(git_root) = p.git_root.clone() else { return .Now(.Err(proto.ProtocolError.new(.GitError, "project is not a git repo"))) }
+    let project_dir = std.path.join(core.worktrees_root, project_dir_name(p.root_path, project_id))
+    let taken: Set<str> = Set.new()
+    for w in core.workspaces.values_view() {
+        if w.project_id == project_id && w.managed_by_app {
+            if last_segment(w.path) is .Some(slug) { let _ = taken.insert(slug) }
+        }
+    }
+    core.submit_worktree(.Create { reply, project_id, git_root, branch: branch.clone(), base: base.clone(), name: name.clone(), project_dir, taken, child })
+}
+
+/// On a worker. A directory already on disk wins the slug: a leftover from an earlier session
+/// makes the next suffix the answer instead of letting `git worktree add` fail.
+pub fn create_worktree_on_disk(git_root: str, branch: str, base: Option<str>, name: Option<str>, project_dir: str, move taken: Set<str>) -> Result<(str, str), proto.ProtocolError> needs { std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } {
+    if (try git.validate_branch_name(branch)) is .Err(e) { return .Err(worktree_git_err(e)) }
+    let wanted = name.clone() ?? branch.clone()
+    let slug = loop {
+        let candidate = git.unique_slug(taken, wanted)
+        if !path_kind(std.path.join(project_dir, candidate)).exists() { break candidate }
+        let _ = taken.insert(candidate)
+    }
+    let path = std.path.join(project_dir, slug)
+    if ensure_private_dir(project_dir) is .Some(why) { return .Err(proto.ProtocolError.new(.IoError, why)) }
+    if (try git.create(git_root, path, branch, base)) is .Err(e) { return .Err(worktree_git_err(e)) }
+    .Ok((path.clone(), canonical_or_self(path)))
+}
+
+/// The row exists and `WorkspaceCreated` is out before provisioning starts, so the worktree is
+/// visible at once instead of waiting for a setup script.
+pub fn Core.on_worktree_created(mut core: Core, reply: Reply, project_id: proto.Id, branch: str, name: Option<str>, move created: Result<(str, str), proto.ProtocolError>, move child: Option<ChildPlan>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let (path, canonical) = match move created {
+        .Ok(pair) => pair
+        .Err(e) => {
+            core.respond(reply, .Err(e), true)
+            return
+        }
+    }
+    match core.adopt_new_worktree(project_id, branch, name, path, canonical) {
+        .Ok(id) => {
+            if move child is .Some(plan) {
+                core.start_provisioning(id, .Created, .None)
+                if core.launch_child(reply, id, move plan) is .Err(e) { core.respond(reply, .Err(e), true) }
+                return
+            }
+            core.respond(reply, .Ok(.Ack), true)
+            core.start_provisioning(id, .Created, .None)
+        }
+        .Err(e) => core.respond(reply, .Err(e), true)
+    }
+}
+
+/// The row of a worktree just created on disk, persisted and broadcast; provisioning is the
+/// caller's to start.
+pub fn Core.adopt_new_worktree(mut core: Core, project_id: proto.Id, branch: str, name: Option<str>, path: str, canonical: str) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    if !core.projects.contains(project_id) { return .Err(proto.ProtocolError.not_found("project")) }
+    let label: Option<str> = match name { .Some(n) => if n.trim().is_empty() { .None } else { .Some(n.trim()) }, .None => .None }
+    let ws = proto.Workspace {
+        id: new_id()
+        project_id
+        kind: .GitWorktree
+        path: path.clone()
+        branch: .Some(branch.clone())
+        display_name: if label.is_some() { label } else { inferred_display_name(path, .Some(branch.clone())) }
+        managed_by_app: true
+        created_at: proto.Timestamp.now()
+    }
+    if (try core.db.upsert_workspace(ws)) is .Err(e) { return .Err(db_err(e)) }
+    core.workspaces.insert(ws.id, ws.clone())
+    // A tombstone on this path, from a worktree forgotten earlier, would hide the new checkout.
+    let cleared = (try core.db.delete_ignore(project_id.text(), canonical)).ok() ?? false
+    if cleared {
+        let rules = core.worktree_ignores.get_cloned(project_id) ?? []
+        rules.retain { r => r.path != canonical }
+        core.worktree_ignores.insert(project_id, rules.clone())
+        core.broadcast(proto.DaemonEvent.ProjectWorktreeIgnoresChanged { project_id, rules })
+    }
+    let id = ws.id
+    core.broadcast(proto.DaemonEvent.WorkspaceCreated(ws))
+    .Ok(id)
+}
+
+/// Removal is marked in `Core.removing` before anything blocks, so no session can start in the
+/// workspace while its rows are on their way out; a second removal of it is refused.
+pub fn Core.remove_worktree(mut core: Core, reply: Reply, workspace_id: proto.Id, force: bool) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(ws) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if !(ws.kind is .GitWorktree) { return .Now(.Err(proto.ProtocolError.invalid_request("not a worktree"))) }
+    let path = ws.path.clone()
+    let git_root: Option<str> = match core.projects.get_view(ws.project_id) { .Some(p) => p.git_root.clone(), .None => .None }
+    let .Some(root) = git_root else { return .Now(.Err(proto.ProtocolError.new(.GitError, "project is not a git repo"))) }
+    if core.removing.contains(workspace_id) { return .Now(.Err(proto.ProtocolError.conflict("the workspace is already being removed"))) }
+    let running = false
+    let session_ids: Vec<proto.Id> = []
+    for s in core.sessions.values_view() {
+        if s.workspace_id == workspace_id {
+            session_ids.push(s.id)
+            if s.state.is_active() { running = true }
+        }
+    }
+    let groups: Vec<(i32, i32)> = if force { core.kill_targets(.Some(session_ids)) } else { [] }
+    let _ = core.removing.insert(workspace_id)
+    let answer = core.submit_worktree(.RemoveCheck { reply, workspace_id, git_root: root, path, force, running, groups, grace_ns: core.config.kill_grace_ms * 1_000_000 })
+    if answer is .Now(_) { let _ = core.removing.remove(workspace_id) }
+    answer
+}
+
+/// Rows before disk, sessions before their workspace (`ON DELETE RESTRICT`), and the tombstone
+/// with the row: without it the next rescan adopts a worktree that is not Forge's to delete.
+pub fn Core.on_remove_checked(mut core: Core, reply: Reply, workspace_id: proto.Id, force: bool, move checked: Result<str, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let canonical = match move checked {
+        .Ok(c) => c
+        .Err(e) => {
+            let _ = core.removing.remove(workspace_id)
+            core.respond(reply, .Err(e), true)
+            return
+        }
+    }
+    let .Some(ws) = core.workspaces.get_cloned(workspace_id) else {
+        let _ = core.removing.remove(workspace_id)
+        core.respond(reply, .Err(proto.ProtocolError.not_found("workspace")), true)
+        return
+    }
+    let session_ids: Vec<proto.Id> = []
+    for s in core.sessions.values_view() { if s.workspace_id == workspace_id { session_ids.push(s.id) } }
+    let updated: Vec<proto.Session> = []
+    for id in session_ids {
+        match core.delete_session(id) {
+            .Ok(u) => { for s in move u { updated.push(s) } }
+            .Err(e) => {
+                let _ = core.removing.remove(workspace_id)
+                core.respond(reply, .Err(e), true)
+                return
+            }
+        }
+    }
+    let rule = proto.WorktreeIgnore { project_id: ws.project_id, path: canonical.clone(), scope: .Exact, created_at: proto.Timestamp.now() }
+    let dropped: Result<(), store.Error> = try {
+        let _ = core.db.delete_workspace(workspace_id.text())?
+        core.db.upsert_ignore(rule)?
+    }
+    let _ = core.removing.remove(workspace_id)
+    if dropped is .Err(e) {
+        core.respond(reply, .Err(db_err(e)), true)
+        return
+    }
+    let _ = core.workspaces.remove(workspace_id)
+    core.forget_run_workspace(workspace_id)
+    let _ = core.status_checks.remove(workspace_id)
+    let rules = core.worktree_ignores.get_cloned(ws.project_id) ?? []
+    rules.retain { r => r.path != canonical }
+    rules.push(rule)
+    core.worktree_ignores.insert(ws.project_id, rules)
+    for s in move updated { if !session_ids.contains(s.id) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) } }
+    for id in session_ids { core.broadcast(proto.DaemonEvent.SessionRemoved { session_id: id }) }
+    core.broadcast(proto.DaemonEvent.WorkspaceRemoved { workspace_id })
+    let git_root: str = match core.projects.get_view(ws.project_id) { .Some(p) => p.git_root.clone() ?? "", .None => "" }
+    let answer = core.submit_worktree(.RemoveDisk { reply, git_root, path: ws.path.clone(), managed: ws.managed_by_app, force, worktrees_root: core.worktrees_root.clone() })
+    if answer is .Now(body) { core.respond(reply, body, true) }
+}
+
+/// On a worker. Forced removals killed their sessions already, so `--force` here only matters
+/// for a dirty tree the caller confirmed.
+pub fn remove_worktree_from_disk(git_root: str, path: str, managed: bool, force: bool, worktrees_root: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    if git_root.is_empty() { return .Ok(.Ack) }
+    if managed {
+        let how: git.Force = if force { .Yes } else { .No }
+        if (try git.remove(git_root, path, how)) is .Err(e) { return .Err(worktree_git_err(e)) }
+        remove_emptied_project_dir(path, worktrees_root)
+    } else if !path_kind(path).exists() {
+        if (try git.prune(git_root)) is .Err(e) { return .Err(worktree_git_err(e)) }
+    }
+    .Ok(.Ack)
+}
+
+/// The `<repo>-<id6>` directory goes once it is empty; only a direct child of the root qualifies,
+/// so a worktree outside the managed layout never takes its parent with it.
+pub fn Core.rename_workspace(mut core: Core, workspace_id: proto.Id, display_name: Option<str>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Some(w) = core.workspaces.get_cloned(workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    let w = w
+    w.display_name = match display_name { .Some(n) => if n.trim().is_empty() { .None } else { .Some(n.trim()) }, .None => .None }
+    if (try core.db.upsert_workspace(w)) is .Err(e) { return .Err(db_err(e)) }
+    core.workspaces.insert(workspace_id, w.clone())
+    core.broadcast(proto.DaemonEvent.WorkspaceUpdated(w))
+    .Ok(.Ack)
+}
+
+pub fn Core.list_worktree_ignores(core: Core, project_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> {
+    if !core.projects.contains(project_id) { return .Err(proto.ProtocolError.not_found("project")) }
+    .Ok(.WorktreeIgnores(core.worktree_ignores.get_cloned(project_id) ?? []))
+}
+
+pub fn Core.set_worktree_ignores(mut core: Core, reply: Reply, project_id: proto.Id, move rules: Vec<proto.WorktreeIgnore>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if rules.len() > proto.MAX_WORKTREE_IGNORES { return .Now(.Err(proto.ProtocolError.invalid_request("at most ${proto.MAX_WORKTREE_IGNORES} rules per project"))) }
+    let .Some(p) = core.projects.get_view(project_id) else { return .Now(.Err(proto.ProtocolError.not_found("project"))) }
+    let git_root = p.git_root.clone()
+    let existing = core.worktree_ignores.get_cloned(project_id) ?? []
+    core.submit_worktree(.NormalizeIgnores { reply, project_id, git_root, rules, existing })
+}
+
+/// On a worker. Paths are resolved against the git root and canonicalized the way `RemoveWorktree`
+/// writes its tombstone, since the plan compares against git's canonical paths and the GC deletes
+/// by them. A path is the identity: a re-sent list keeps the rules' first `created_at`.
+pub fn normalize_ignores(project_id: proto.Id, git_root: Option<str>, move rules: Vec<proto.WorktreeIgnore>, existing: [proto.WorktreeIgnore]) -> Result<Vec<proto.WorktreeIgnore>, proto.ProtocolError> needs { std.sys.Fs, std.sys.Clock } {
+    let root: Option<str> = match git_root { .Some(gr) => .Some(canonical_or_self(gr)), .None => .None }
+    let out: Vec<proto.WorktreeIgnore> = []
+    for rule in move rules {
+        let resolved = match root {
+            .Some(gr) => if rule.path.starts_with("/") { rule.path.clone() } else { std.path.join(gr, rule.path) }
+            .None => rule.path.clone()
+        }
+        let path = canonical_or_self(resolved)
+        if root is .Some(gr) {
+            if path_within(gr, path) { return .Err(proto.ProtocolError.invalid_request("a rule cannot ignore the project's own checkout")) }
+        }
+        let created_at = proto.Timestamp.now()
+        for old in existing { if old.path == path { created_at = old.created_at.clone() } }
+        out.retain { kept => kept.path != path }
+        out.push(proto.WorktreeIgnore { project_id, path, scope: rule.scope, created_at })
+    }
+    .Ok(out)
+}
+
+/// Naming a folder means "stop showing what is under it now": the project is rescanned before
+/// the answer.
+pub fn Core.on_ignores_normalized(mut core: Core, reply: Reply, project_id: proto.Id, move normalized: Result<Vec<proto.WorktreeIgnore>, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let rules = match move normalized {
+        .Ok(r) => r
+        .Err(e) => {
+            core.respond(reply, .Err(e), true)
+            return
+        }
+    }
+    if !core.projects.contains(project_id) {
+        core.respond(reply, .Err(proto.ProtocolError.not_found("project")), true)
+        return
+    }
+    if (try core.db.replace_ignores(project_id, rules)) is .Err(e) {
+        core.respond(reply, .Err(db_err(e)), true)
+        return
+    }
+    core.worktree_ignores.insert(project_id, rules.clone())
+    core.broadcast(proto.DaemonEvent.ProjectWorktreeIgnoresChanged { project_id, rules })
+    core.rescan_project(project_id, .Some(reply))
+}
+
+/// Loads the stored ignore rules and reconciles every git project's worktrees against git.
+pub fn Core.start_worktree_rescans(mut core: Core) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    match (try core.db.ignores()) {
+        .Ok(all) => { for r in move all { core.worktree_ignores.push_entry(r.project_id, r) } }
+        .Err(e) => core.log.warn("could not load worktree ignore rules: ${e.text()}")
+    }
+    let ids: Vec<proto.Id> = []
+    for p in core.projects.values_view() { if p.git_root.is_some() { ids.push(p.id) } }
+    for id in ids { core.rescan_project(id, .None) }
+}
+
+/// Queues one project's reconcile pass; a project that is gone or not a repository answers `Ack`
+/// at once.
+pub fn Core.rescan_project(mut core: Core, project_id: proto.Id, reply: Option<Reply>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let target: Option<(str, str)> = match core.projects.get_view(project_id) {
+        .Some(p) => match p.git_root { .Some(gr) => .Some((gr.clone(), p.root_path.clone())), .None => .None }
+        .None => .None
+    }
+    let .Some((git_root, root_path)) = target else {
+        if reply is .Some(r) { core.respond(r, .Ok(.Ack), true) }
+        return
+    }
+    let known: Vec<(proto.Id, str, bool)> = []
+    for w in core.workspaces.values_view() {
+        if w.project_id != project_id || !(w.kind is .GitWorktree) { continue }
+        let has_sessions = false
+        for s in core.sessions.values_view() { if s.workspace_id == w.id { has_sessions = true } }
+        known.push((w.id, w.path.clone(), has_sessions))
+    }
+    let stored = core.worktree_ignores.get_cloned(project_id) ?? []
+    let answer = core.submit_worktree(.Rescan { reply, project_id, git_root, root_path, known, stored, config_ignore: core.config.worktrees_ignore.clone() })
+    if answer is .Now(body) {
+        if reply is .Some(r) { core.respond(r, body, true) }
+    }
+}
+
+/// On a worker: git's listing, every row and every rule observed and canonicalized, then planned.
+pub fn observe_rescan(git_root: str, root_path: str, known_raw: [(proto.Id, str, bool)], stored: [proto.WorktreeIgnore], config_ignore: [str], log: Log) -> Result<RescanResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !path_kind(git_root).exists() { return .Err("the git root $git_root is gone") }
+    let entries = git.list_worktrees(git_root) catch { e => return .Err(e.text()) }
+    let main_path = canonical_or_self(root_path)
+    let listed: Vec<Listed> = []
+    for e in entries {
+        if e.bare { continue }
+        let path = canonical_or_self(e.path)
+        if path == main_path { continue }
+        listed.push(Listed { path, branch: e.branch.clone(), stale: e.is_stale() })
+    }
+    let known: Vec<Known> = []
+    for k in known_raw { known.push(Known { id: k.0, path: canonical_or_self(k.1), on_disk: path_kind(k.1).exists(), has_sessions: k.2 }) }
+    let rules = project_ignore_rules(git_root, stored, config_ignore, log)
+    let plan = plan_worktrees(listed, known, rules)
+    let explicit: Vec<proto.Id> = []
+    for k in known { if plan.drop.contains(k.id) && ignores(rules, k.path) { explicit.push(k.id) } }
+    .Ok(RescanResult { plan, explicit })
+}
+
+/// The stored rules plus `[worktrees] ignore`, each resolved against `git_root`. The config is
+/// machine-wide, so an entry that would hide a project's own checkout is skipped, not refused.
+pub fn project_ignore_rules(git_root: str, stored: [proto.WorktreeIgnore], config_ignore: [str], log: Log) -> Vec<IgnoreRule> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let rules: Vec<IgnoreRule> = []
+    for r in stored { rules.push(IgnoreRule { scope: r.scope, path: r.path.clone(), on_disk: path_kind(r.path).exists() }) }
+    for raw in config_ignore {
+        let entry = raw.trim()
+        if entry.is_empty() { continue }
+        let path = canonical_or_self(if entry.starts_with("/") { entry.clone() } else { std.path.join(git_root, entry) })
+        if path_within(git_root, path) {
+            log.warn("ignoring the project root in [worktrees] ignore")
+            continue
+        }
+        rules.push(IgnoreRule { scope: .Subtree, on_disk: path_kind(path).exists(), path })
+    }
+    rules
+}
+
+/// Applies one reconcile pass. A session can appear between the observation and now, so the
+/// foreign key gets the last word and such a row waits for the next pass.
+pub fn Core.on_rescanned(mut core: Core, reply: Option<Reply>, project_id: proto.Id, move rescan: Result<RescanResult, str>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let result = match move rescan {
+        .Ok(r) => r
+        .Err(why) => {
+            core.log.warn("worktree rescan failed: $why")
+            if reply is .Some(r) { core.respond(r, .Ok(.Ack), true) }
+            return
+        }
+    }
+    if !core.projects.contains(project_id) {
+        if reply is .Some(r) { core.respond(r, .Ok(.Ack), true) }
+        return
+    }
+    let plan = result.plan
+    let notices: Vec<str> = []
+    let added: Vec<proto.Workspace> = []
+    for entry in plan.adopt {
+        let present = false
+        for w in core.workspaces.values_view() { if w.project_id == project_id && w.path == entry.path { present = true } }
+        if present { continue }
+        let ws = proto.Workspace {
+            id: new_id()
+            project_id
+            kind: .GitWorktree
+            path: entry.path.clone()
+            branch: entry.branch.clone()
+            display_name: inferred_display_name(entry.path, entry.branch)
+            managed_by_app: false
+            created_at: proto.Timestamp.now()
+        }
+        if (try core.db.upsert_workspace(ws)) is .Err(e) {
+            core.log.warn("persist a rescanned worktree: ${e.text()}")
+            continue
+        }
+        core.workspaces.insert(ws.id, ws.clone())
+        added.push(ws)
+    }
+    let removed: Vec<proto.Id> = []
+    for id in plan.drop {
+        let busy = false
+        for s in core.sessions.values_view() { if s.workspace_id == id { busy = true } }
+        if busy {
+            notices.push("worktree of workspace ${id.text()} is gone but still has sessions; keeping it")
+            continue
+        }
+        let managed = match core.workspaces.get_view(id) { .Some(w) => w.managed_by_app, .None => false }
+        if (try core.db.delete_workspace(id.text())) is .Err(e) {
+            core.log.warn("drop a vanished worktree: ${e.text()}")
+            continue
+        }
+        let _ = core.workspaces.remove(id)
+        core.forget_run_workspace(id)
+        let _ = core.status_checks.remove(id)
+        if managed && !result.explicit.contains(id) {
+            notices.push("worktree ${id.text()} created by Forge was removed outside the app")
+        }
+        removed.push(id)
+    }
+    for id in plan.kept_with_sessions {
+        notices.push("worktree of workspace ${id.text()} would be forgotten but still has sessions; keeping it")
+    }
+    let collected = false
+    for path in plan.stale_rules {
+        if (try core.db.delete_ignore(project_id.text(), path)) is .Err(e) {
+            core.log.warn("collect a worktree ignore: ${e.text()}")
+            continue
+        }
+        let rules = core.worktree_ignores.get_cloned(project_id) ?? []
+        rules.retain { r => r.path != path }
+        core.worktree_ignores.insert(project_id, rules)
+        collected = true
+    }
+    if collected {
+        core.broadcast(proto.DaemonEvent.ProjectWorktreeIgnoresChanged { project_id, rules: core.worktree_ignores.get_cloned(project_id) ?? [] })
+    }
+    for m in move notices { core.notice(.Warning, m) }
+    let adopted: Vec<proto.Id> = []
+    for ws in move added {
+        adopted.push(ws.id)
+        core.broadcast(proto.DaemonEvent.WorkspaceCreated(ws))
+    }
+    for id in removed { core.broadcast(proto.DaemonEvent.WorkspaceRemoved { workspace_id: id }) }
+    if reply is .Some(r) { core.respond(r, .Ok(.Ack), true) }
+    // A worktree made in a terminal needs the project's files as much as one Forge created.
+    for id in adopted { core.start_provisioning(id, .Adopted, .None) }
+}

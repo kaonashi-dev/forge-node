@@ -1,0 +1,328 @@
+/// A checkout's git, answered off the reactor: the diff and change reads, the stopped rebase
+/// (read on every call, never remembered), local commits and the commit-message draft. The
+/// pull-request work in `pull_requests.blood` shares the `GitJob` / `GitDone` pair.
+namespace daemon
+
+/// Runtime-only git state on `Core`; none of it is a column.
+pub struct GitOps {
+    pub cache: PrCache = PrCache {}
+    /// The listing in flight; one runs at a time.
+    pub refreshing: Option<RefreshAsk> = .None
+    /// The listing that runs once the one in flight ends.
+    pub refresh_next: Option<RefreshAsk> = .None
+    /// Workspaces with a `CreatePullRequest` / `CommitAndOpenPullRequest` in flight.
+    pub opening: Set<proto.Id> = Set.new()
+    /// Workspaces with a commit-message draft in flight.
+    pub drafting: Set<proto.Id> = Set.new()
+    /// Background agents drafting a pull request, by session.
+    pub pr_agents: Map<proto.Id, PrAgent> = Map.new()
+}
+
+pub enum GitRead {
+    WorkspaceDiff { context: u32 }
+    SessionChanges { session_id: proto.Id, base: Option<str>, sharing: u32 }
+    ChangeContext
+    RebaseState
+    ContinueRebase
+    AbortRebase
+    MarkResolved { paths: Vec<str> }
+    Commit { message: str }
+}
+
+pub enum GitJob {
+    Read { reply: Reply, workspace_id: proto.Id, path: str, op: GitRead }
+    /// The first half of a draft: a clean tree, then a provider that cannot draft, are refused.
+    DraftContext { reply: Reply, workspace_id: proto.Id, path: str, refusal: Option<str> }
+    Draft { workspace_id: proto.Id, path: str, context: proto.ChangeContext, drafter: Drafter }
+    Listing { ask: RefreshAsk, projects: Vec<(proto.Id, Option<str>)>, github: GithubSettings, path_entries: Vec<str>, cached_fingerprint: Option<str>, cached_at: Option<u64>, generation: u64 }
+    FetchOne { key: PrKey, target: git.GhRepo, number: u32, host: str, repository: str, projects: Vec<(proto.Id, Option<str>)>, github: GithubSettings, path_entries: Vec<str>, generation: u64 }
+    MergeContext { key: PrKey, target: git.GhRepo, number: u32, host: str, repository: str, cli: git.GhCli }
+    Merge { key: PrKey, ask: MergeAsk, target: git.GhRepo, cli: git.GhCli }
+    OpenPr { workspace_id: proto.Id, path: str, title: str, body: str, base: Option<str>, draft: bool, commit: Option<proto.CommitPlan>, cli: git.GhCli, push_timeout_ms: u64 }
+    PrAgentRead { reply: Reply, ask: PrAgentAsk, path: str, system_prompt: str }
+    PrAgentPublish { workspace_id: proto.Id, session_id: proto.Id, path: str, drafted: CheckoutPrint, pr: proto.PullRequestDraft, draft: bool, cli: git.GhCli, push_timeout_ms: u64 }
+}
+
+pub enum GitDone {
+    Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, status: Option<git.RepoStatus>, notice: Option<(proto.NoticeLevel, str)> }
+    DraftContext { reply: Reply, workspace_id: proto.Id, path: str, context: Result<proto.ChangeContext, proto.ProtocolError> }
+    Drafted { workspace_id: proto.Id, draft: Result<proto.CommitMessageDraft, str> }
+    Listed { fingerprint: str, generation: u64, state: Option<proto.PullRequestState> }
+    Fetched { key: PrKey, host: str, repository: str, number: u32, generation: u64, read: Result<proto.PullRequest, str> }
+    MergeContextRead { key: PrKey, host: str, repository: str, number: u32, read: Result<proto.MergeContext, str> }
+    Merged { key: PrKey, ask: MergeAsk, outcome: MergeOutcome }
+    Opened { workspace_id: proto.Id, url: Result<str, str>, status: Option<git.RepoStatus> }
+    PrAgentRead { reply: Reply, ask: PrAgentAsk, path: str, read: Result<PrAgentRead, proto.ProtocolError> }
+    PrAgentOpened { workspace_id: proto.Id, session_id: proto.Id, url: Result<str, str>, status: Option<git.RepoStatus> }
+}
+
+/// Everything one `[commit_message]` run needs, copied off the reactor.
+@derive(Eq, Show)
+pub struct Drafter {
+    pub provider: str
+    pub model: str
+    pub executable_override: Option<str>
+    pub env: proto.ResolvedEnvironment
+    pub timeout_ms: u64
+}
+
+pub fn git_err(e: git.Error) -> proto.ProtocolError {
+    match e {
+        .Conflict { .. } => proto.ProtocolError.conflict(e.text())
+        .InvalidBranchName { .. } => proto.ProtocolError.invalid_request(e.text())
+        _ => proto.ProtocolError.new(.GitError, e.text())
+    }
+}
+
+pub fn run_git_job(move job: GitJob) -> GitDone needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    match move job {
+        .Read { reply, workspace_id, path, op } => {
+            let (body, status, notice) = run_git_read(workspace_id, path, move op)
+            .Answered { reply, body, workspace_id, status, notice }
+        }
+        .DraftContext { reply, workspace_id, path, refusal } => .DraftContext { reply, workspace_id, path: path.clone(), context: draft_context(path, refusal) }
+        .Draft { workspace_id, path, context, drafter } => .Drafted { workspace_id, draft: draft_commit_message(path, context, drafter) }
+        .Listing { ask, projects, github, path_entries, cached_fingerprint, cached_at, generation } => {
+            let query = resolve_sources(projects, github)
+            let fingerprint = listing_fingerprint(query, github, ask.scope)
+            let fresh = listing_is_fresh(cached_fingerprint, cached_at, fingerprint, std.sys.Clock.now())
+            let state: Option<proto.PullRequestState> = if fresh { .None } else { .Some(refresh_listing(move query, github, path_entries, ask.scope)) }
+            .Listed { fingerprint, generation, state }
+        }
+        .FetchOne { key, target, number, host, repository, projects, github, path_entries, generation } => {
+            let read = read_one_pull_request(target, number, projects, github, path_entries)
+            .Fetched { key, host, repository, number, generation, read }
+        }
+        .MergeContext { key, target, number, host, repository, cli } => .MergeContextRead { key, host, repository, number, read: read_merge_context(target, number, cli) }
+        .Merge { key, ask, target, cli } => {
+            let outcome = send_merge(ask, target, cli)
+            .Merged { key, ask, outcome }
+        }
+        .OpenPr { workspace_id, path, title, body, base, draft, commit, cli, push_timeout_ms } => {
+            let url = open_pull_request(path, title, body, base, draft, commit, cli, push_timeout_ms)
+            // A commit or a new branch may have landed before a failure; the GUI must not keep
+            // showing them as dirty.
+            let status = (try git.status(path)).ok()
+            .Opened { workspace_id, url, status }
+        }
+        .PrAgentRead { reply, ask, path, system_prompt } => .PrAgentRead { reply, read: read_for_pr_agent(ask.workspace_id, path, system_prompt), ask, path }
+        .PrAgentPublish { workspace_id, session_id, path, drafted, pr, draft, cli, push_timeout_ms } => {
+            let url = publish_pr_draft(path, drafted, pr, draft, cli, push_timeout_ms)
+            let status = (try git.status(path)).ok()
+            .PrAgentOpened { workspace_id, session_id, url, status }
+        }
+    }
+}
+
+/// `(answer, status to apply, notice to raise)` for a local git request.
+pub fn run_git_read(workspace_id: proto.Id, path: str, move op: GitRead) -> (Result<proto.Response, proto.ProtocolError>, Option<git.RepoStatus>, Option<(proto.NoticeLevel, str)>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let status: Option<git.RepoStatus> = .None
+    let notice: Option<(proto.NoticeLevel, str)> = .None
+    let body: Result<proto.Response, git.Error> = try {
+        match move op {
+            .WorkspaceDiff { context } => {
+                let diff = git.working_tree_diff(path, .None, context)?
+                diff.workspace_id = workspace_id
+                proto.Response.WorkspaceDiff(diff)
+            }
+            .SessionChanges { session_id, base, sharing } => {
+                let (resolved, origin) = resolve_base(path, base)
+                let summary = git.change_summary(path, resolved)?
+                summary.base = match resolved { .Some(b) => .Some(git.short_commit(b)), .None => .None }
+                .SessionChanges(proto.SessionChanges { session_id, origin, summary, sharing_sessions: sharing })
+            }
+            .ChangeContext => .ChangeContext(git.change_context(path)?)
+            .RebaseState => .RebaseState(rebase_state(workspace_id, git.sequencer_state(path)?))
+            .ContinueRebase => {
+                let continued = git.continue_sequencer(path)?
+                notice = match continued {
+                    .Finished(_) => .Some((.Info, "Rebase finished"))
+                    .Stopped { state, message } => .Some((.Warning, stopped_detail(state, message)))
+                }
+                status = (try git.status(path)).ok()
+                .RebaseState(rebase_state(workspace_id, continued.state()))
+            }
+            .AbortRebase => {
+                git.abort_sequencer(path)?
+                status = (try git.status(path)).ok()
+                notice = .Some((.Info, "Rebase aborted"))
+                .Ack
+            }
+            .MarkResolved { paths } => {
+                git.mark_resolved(path, paths)?
+                .RebaseState(rebase_state(workspace_id, git.sequencer_state(path)?))
+            }
+            .Commit { message } => {
+                let sha = git.commit(path, message)?
+                status = (try git.status(path)).ok()
+                notice = .Some((.Info, "Committed ${git.short_commit(sha)}"))
+                .Ack
+            }
+        }
+    }
+    match move body {
+        .Ok(r) => (.Ok(r), status, notice)
+        .Err(e) => (.Err(git_err(e)), status, notice)
+    }
+}
+
+priv fn rebase_state(workspace_id: proto.Id, move state: proto.RebaseState) -> proto.RebaseState {
+    let s = state
+    s.workspace_id = workspace_id
+    s
+}
+
+priv fn stopped_detail(state: proto.RebaseState, message: str) -> str {
+    if message.is_empty() { return "Rebase still stopped: ${state.conflicts.len()} unresolved" }
+    message.lines()[0].clone()
+}
+
+/// The base to diff a session against, and why it is that one. A recorded baseline that git no
+/// longer resolves (a rebase, an amend) falls back to `HEAD` and says so: a silent fallback would
+/// present a much smaller diff as everything the session did.
+pub fn resolve_base(repo: str, recorded: Option<str>) -> (Option<str>, proto.BaseOrigin) needs { std.sys.Process, std.sys.Env } {
+    match recorded {
+        .None => (.None, .Missing)
+        .Some(b) => if git.commit_exists(repo, b) { (.Some(b.clone()), .Recorded) } else { (.None, .Unreachable) }
+    }
+}
+
+priv fn draft_context(path: str, refusal: Option<str>) -> Result<proto.ChangeContext, proto.ProtocolError> needs { std.sys.Process, std.sys.Env } {
+    let context = match (try git.change_context(path)) {
+        .Ok(c) => c
+        .Err(e) => return .Err(git_err(e))
+    }
+    if !context.dirty { return .Err(proto.ProtocolError.invalid_request("nothing to commit: working tree is clean")) }
+    if refusal is .Some(why) { return .Err(proto.ProtocolError.invalid_request(why.clone())) }
+    .Ok(context)
+}
+
+/// One non-interactive run of the `[commit_message]` CLI over the change and the repository's
+/// recent subjects. A missing CLI, a failure, a timeout or an empty answer is the error, never a
+/// substitute draft.
+pub fn draft_commit_message(path: str, context: proto.ChangeContext, drafter: Drafter) -> Result<proto.CommitMessageDraft, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let .Some(descriptor) = agents.builtin(drafter.provider) else { return .Err("unknown [commit_message] provider `${drafter.provider}`") }
+    let detection = agents.detect(descriptor, drafter.env, drafter.executable_override)
+    let program = match detection.status {
+        .Installed { executable, .. } => executable.clone()
+        other => return .Err("agent provider `${drafter.provider}` is not installed: ${describe_detection(other)}")
+    }
+    let subjects = git.recent_subjects(path, proto.MAX_RECENT_SUBJECTS) ?? []
+    let prompt = proto.commit_message_prompt(context, subjects)
+    let scratch = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let answer = match agents.draft_commit_message(drafter.provider, program, drafter.model, drafter.env, scratch, prompt, drafter.timeout_ms) {
+        .Ok(a) => a
+        .Err(why) => return .Err(why)
+    }
+    match proto.CommitMessageDraft.parse(answer) {
+        .Some(d) => .Ok(d)
+        .None => .Err("${drafter.provider} answered with no commit message")
+    }
+}
+
+// ---- Reactor side
+
+pub fn Core.finish_git(mut core: Core, move done: GitDone) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    match move done {
+        .Answered { reply, body, workspace_id, status, notice } => {
+            if status is .Some(s) { core.apply_status(workspace_id, s) }
+            if notice is .Some(n) { core.notice(n.0, n.1) }
+            core.respond(reply, body, true)
+        }
+        .DraftContext { reply, workspace_id, path, context } => core.on_draft_context(reply, workspace_id, path, move context)
+        .Drafted { workspace_id, draft } => {
+            let _ = core.gitops.drafting.remove(workspace_id)
+            let event = match move draft {
+                .Ok(d) => proto.DaemonEvent.CommitMessageDrafted { workspace_id, draft: .Some(d) }
+                .Err(why) => proto.DaemonEvent.CommitMessageDrafted { workspace_id, error: .Some(why) }
+            }
+            core.broadcast(event)
+        }
+        .Listed { fingerprint, generation, state } => core.on_listed(fingerprint, generation, move state)
+        .Fetched { key, host, repository, number, generation, read } => core.on_fetched(key, move host, move repository, number, generation, move read)
+        .MergeContextRead { key, host, repository, number, read } => core.on_merge_context(key, move host, move repository, number, move read)
+        .Merged { key, ask, outcome } => core.on_merged(key, move ask, move outcome)
+        .Opened { workspace_id, url, status } => core.on_pull_request_opened(workspace_id, move url, status)
+        .PrAgentRead { reply, ask, path, read } => core.on_pr_agent_read(reply, move ask, path, move read)
+        .PrAgentOpened { workspace_id, session_id, url, status } => core.on_pr_agent_opened(workspace_id, session_id, move url, status)
+    }
+}
+
+/// Queues a local git request against the workspace's checkout, or refuses an unknown workspace.
+pub fn Core.git_request(mut core: Core, reply: Reply, workspace_id: proto.Id, move op: GitRead) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let path = w.path.clone()
+    if !core.jobs.submit(Job.Git(GitJob.Read { reply, workspace_id, path, op })) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+pub fn Core.workspace_diff(mut core: Core, reply: Reply, workspace_id: proto.Id, context_lines: Option<u32>) -> Answer needs { pty.PtySys, std.os.Libc } {
+    core.git_request(reply, workspace_id, .WorkspaceDiff { context: context_lines ?? git.DIFF_CONTEXT_LINES })
+}
+
+pub fn Core.session_changes(mut core: Core, reply: Reply, session_id: proto.Id) -> Answer needs { pty.PtySys, std.os.Libc } {
+    let .Some(s) = core.sessions.get_view(session_id) else { return .Now(.Err(proto.ProtocolError.not_found("session"))) }
+    let workspace_id = s.workspace_id
+    let base = s.base_commit.clone()
+    let sharing: u32 = 0
+    for other in core.sessions.values_view() {
+        if other.id != session_id && other.workspace_id == workspace_id && other.state.is_active() { sharing += 1 }
+    }
+    core.git_request(reply, workspace_id, .SessionChanges { session_id, base, sharing })
+}
+
+/// Acks when the draft starts; the text or the failure arrives as `CommitMessageDrafted`,
+/// coalesced per workspace. A clean tree and a provider that cannot draft are refused first, as
+/// errors the caller can act on rather than events.
+pub fn Core.draft_commit_message(mut core: Core, reply: Reply, kind: proto.ClientKind, workspace_id: proto.Id) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: .DraftCommitMessage { workspace_id } })
+        return .Later
+    }
+    let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    let path = w.path.clone()
+    let provider = core.config.str_at("commit_message.provider").trim()
+    let refusal: Option<str> = match agents.builtin(provider) {
+        .Some(d) => if d.capabilities.supports_commit_message { .None } else { .Some("`$provider` cannot draft commit messages; choose another [commit_message] provider") }
+        .None => .Some("unknown [commit_message] provider `$provider`")
+    }
+    if !core.jobs.submit(Job.Git(GitJob.DraftContext { reply, workspace_id, path, refusal })) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    .Later
+}
+
+priv fn Core.on_draft_context(mut core: Core, reply: Reply, workspace_id: proto.Id, path: str, move context: Result<proto.ChangeContext, proto.ProtocolError>) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let change = match move context {
+        .Ok(c) => c
+        .Err(e) => {
+            core.respond(reply, .Err(e), true)
+            return
+        }
+    }
+    let .Some(env) = core.env else {
+        core.respond(reply, .Err(proto.ProtocolError.internal("the login-shell environment is not resolved")), true)
+        return
+    }
+    if !core.gitops.drafting.insert(workspace_id) {
+        core.respond(reply, .Ok(.Ack), true)
+        return
+    }
+    let provider = core.config.str_at("commit_message.provider").trim()
+    let timeout = core.config.int_at("commit_message.timeout_secs")
+    let drafter = Drafter {
+        provider: provider.clone()
+        model: core.config.str_at("commit_message.model")
+        executable_override: (try core.db.provider_override(provider)).ok() ?? .None
+        env: env.clone()
+        timeout_ms: (if timeout == 0 { 60 } else { timeout }) * 1000
+    }
+    if !core.jobs.submit(Job.Git(GitJob.Draft { workspace_id, path: path.clone(), context: change, drafter })) {
+        let _ = core.gitops.drafting.remove(workspace_id)
+        core.respond(reply, .Err(proto.ProtocolError.internal("the daemon is shutting down")), true)
+        return
+    }
+    core.respond(reply, .Ok(.Ack), true)
+}

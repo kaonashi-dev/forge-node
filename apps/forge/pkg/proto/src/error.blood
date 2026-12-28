@@ -1,0 +1,165 @@
+namespace proto
+
+// `ProtocolError` is the error a request fails with on the wire; `ProtocolCodecError` in
+// `framing.blood` is the local one raised while framing bytes.
+
+pub fn ProtocolError.new(code: ErrorCode, move message: str) -> ProtocolError {
+    ProtocolError { code, message, details: .None }
+}
+
+pub fn ProtocolError.with_details(code: ErrorCode, move message: str, move details: str) -> ProtocolError {
+    ProtocolError { code, message, details: .Some(details) }
+}
+
+pub fn ProtocolError.invalid_request(move message: str) -> ProtocolError { ProtocolError.new(.InvalidRequest, message) }
+
+pub fn ProtocolError.not_found(move message: str) -> ProtocolError { ProtocolError.new(.NotFound, message) }
+
+pub fn ProtocolError.conflict(move message: str) -> ProtocolError { ProtocolError.new(.Conflict, message) }
+
+pub fn ProtocolError.precondition_failed(move message: str) -> ProtocolError { ProtocolError.new(.PreconditionFailed, message) }
+
+pub fn ProtocolError.internal(move message: str) -> ProtocolError { ProtocolError.new(.Internal, message) }
+
+pub fn ErrorCode.name(c: ErrorCode) -> str {
+    match c {
+        .InvalidRequest => "InvalidRequest"
+        .NotFound => "NotFound"
+        .Conflict => "Conflict"
+        .PreconditionFailed => "PreconditionFailed"
+        .GitError => "GitError"
+        .SpawnError => "SpawnError"
+        .IoError => "IoError"
+        .ProviderNotInstalled => "ProviderNotInstalled"
+        .ProtocolViolation => "ProtocolViolation"
+        .Internal => "Internal"
+        .Unknown => "Unknown"
+    }
+}
+
+/// `Code: message`, then the details in parentheses when there are any.
+pub fn ProtocolError.text(e: ProtocolError) -> str {
+    let out = "${e.code.name()}: ${e.message}"
+    if e.details is .Some(details) { out.push(" ($details)") }
+    out
+}
+
+/// Machine-readable error category.
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    /// The request was malformed or referenced impossible arguments.
+    InvalidRequest
+    /// A referenced entity (project/workspace/session/terminal) does not exist.
+    NotFound
+    /// The request conflicts with existing state (e.g. duplicate project path).
+    Conflict
+    /// A precondition was not met, e.g. `CloseSession` on a `Running` session.
+    PreconditionFailed
+    /// A `git` CLI invocation failed.
+    GitError
+    /// Spawning a PTY/process failed (binary missing, cwd invalid, ...).
+    SpawnError
+    /// An underlying I/O operation failed.
+    IoError
+    ProviderNotInstalled
+    /// The peer violated the protocol (bad sequence, unexpected message).
+    ProtocolViolation
+    /// An unclassified internal error.
+    Internal
+    /// A code this build does not recognize (forward compatibility).
+    Unknown
+}
+
+/// A structured error returned when a `Request` fails.
+@derive(Eq, Show)
+pub struct ProtocolError {
+    pub code: ErrorCode
+    pub message: str
+    pub details: Option<str>
+}
+
+// ---- Wire
+
+impl Wire for ErrorCode {
+    fn write(x: ErrorCode, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .InvalidRequest => put_unit(mut w, "InvalidRequest")?
+            .NotFound => put_unit(mut w, "NotFound")?
+            .Conflict => put_unit(mut w, "Conflict")?
+            .PreconditionFailed => put_unit(mut w, "PreconditionFailed")?
+            .GitError => put_unit(mut w, "GitError")?
+            .SpawnError => put_unit(mut w, "SpawnError")?
+            .IoError => put_unit(mut w, "IoError")?
+            .ProviderNotInstalled => put_unit(mut w, "ProviderNotInstalled")?
+            .ProtocolViolation => put_unit(mut w, "ProtocolViolation")?
+            .Internal => put_unit(mut w, "Internal")?
+            .Unknown => put_unit(mut w, "Unknown")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ErrorCode fails { WireError } {
+        let v = variant(d, n, "ErrorCode")?
+        match v.name {
+            "InvalidRequest" => {
+                unit_payload(d, v, v.name)?
+                .InvalidRequest
+            }
+            "NotFound" => {
+                unit_payload(d, v, v.name)?
+                .NotFound
+            }
+            "Conflict" => {
+                unit_payload(d, v, v.name)?
+                .Conflict
+            }
+            "PreconditionFailed" => {
+                unit_payload(d, v, v.name)?
+                .PreconditionFailed
+            }
+            "GitError" => {
+                unit_payload(d, v, v.name)?
+                .GitError
+            }
+            "SpawnError" => {
+                unit_payload(d, v, v.name)?
+                .SpawnError
+            }
+            "IoError" => {
+                unit_payload(d, v, v.name)?
+                .IoError
+            }
+            "ProviderNotInstalled" => {
+                unit_payload(d, v, v.name)?
+                .ProviderNotInstalled
+            }
+            "ProtocolViolation" => {
+                unit_payload(d, v, v.name)?
+                .ProtocolViolation
+            }
+            "Internal" => {
+                unit_payload(d, v, v.name)?
+                .Internal
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unknown
+            }
+        }
+    }
+}
+
+impl Wire for ProtocolError {
+    fn write(x: ProtocolError, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "code", x.code)?
+        put(mut w, "message", x.message)?
+        put(mut w, "details", x.details)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ProtocolError fails { WireError } {
+        expect_struct(d, n, "ProtocolError", 3)?
+        ProtocolError {
+            code: req(d, n, "code", 0)?
+            message: req(d, n, "message", 1)?
+            details: opt(d, n, "details", 2)?
+        }
+    }
+}

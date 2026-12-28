@@ -1,0 +1,158 @@
+namespace proto
+
+// The handshake requires exact `protocol_version` equality.
+
+/// A `Hello` speaking this build's `PROTOCOL_VERSION`, acting for no session.
+pub fn Hello.new(move client_version: str, client_kind: ClientKind) -> Hello {
+    Hello { protocol_version: PROTOCOL_VERSION, client_version, client_kind, caller_session_id: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClientKind {
+    /// The desktop GUI.
+    Gui
+    /// `forgectl` and other socket clients that must not receive terminal chatter.
+    Cli
+    /// A client kind this build does not recognize (forward compatibility).
+    Unknown
+}
+
+/// Must be the first message after connecting.
+@derive(Eq, Show)
+pub struct Hello {
+    pub protocol_version: u32
+    pub client_version: str
+    pub client_kind: ClientKind
+    pub caller_session_id: Option<Id> = .None
+}
+
+@derive(Eq, Show)
+pub struct HelloAck {
+    pub protocol_version: u32
+    pub daemon_version: str
+    pub instance_id: str
+    pub started_at: Timestamp
+    pub editor_surface: EditorSurface = EditorSurface.Cells
+}
+
+/// What an integrated editor session draws with (`[editor] surface`).
+@derive(Copy, Eq, Show)
+pub enum EditorSurface {
+    /// A TUI under a PTY, painted by the GUI as a cell grid.
+    Cells
+    /// A headless host publishing windows into a DOM surface.
+    Dom
+}
+
+@derive(Eq, Show)
+pub struct HelloReject {
+    pub daemon_protocol_version: u32
+    pub reason: str
+}
+
+// ---- Wire
+
+impl Wire for ClientKind {
+    fn write(x: ClientKind, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Gui => put_unit(mut w, "Gui")?
+            .Cli => put_unit(mut w, "Cli")?
+            .Unknown => put_unit(mut w, "Unknown")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ClientKind fails { WireError } {
+        let v = variant(d, n, "ClientKind")?
+        match v.name {
+            "Gui" => {
+                unit_payload(d, v, v.name)?
+                .Gui
+            }
+            "Cli" => {
+                unit_payload(d, v, v.name)?
+                .Cli
+            }
+            _ => {
+                unit_payload(d, v, v.name)?
+                .Unknown
+            }
+        }
+    }
+}
+
+impl Wire for Hello {
+    fn write(x: Hello, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "protocol_version", x.protocol_version)?
+        put(mut w, "client_version", x.client_version)?
+        put(mut w, "client_kind", x.client_kind)?
+        put(mut w, "caller_session_id", x.caller_session_id)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Hello fails { WireError } {
+        expect_struct(d, n, "Hello", 4)?
+        Hello {
+            protocol_version: req(d, n, "protocol_version", 0)?
+            client_version: req(d, n, "client_version", 1)?
+            client_kind: req(d, n, "client_kind", 2)?
+            caller_session_id: def(d, n, "caller_session_id", 3, .None)?
+        }
+    }
+}
+
+impl Wire for HelloAck {
+    fn write(x: HelloAck, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 5)
+        put(mut w, "protocol_version", x.protocol_version)?
+        put(mut w, "daemon_version", x.daemon_version)?
+        put(mut w, "instance_id", x.instance_id)?
+        put(mut w, "started_at", x.started_at)?
+        put(mut w, "editor_surface", x.editor_surface)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> HelloAck fails { WireError } {
+        expect_struct(d, n, "HelloAck", 5)?
+        HelloAck {
+            protocol_version: req(d, n, "protocol_version", 0)?
+            daemon_version: req(d, n, "daemon_version", 1)?
+            instance_id: req(d, n, "instance_id", 2)?
+            started_at: req(d, n, "started_at", 3)?
+            editor_surface: def(d, n, "editor_surface", 4, EditorSurface.Cells)?
+        }
+    }
+}
+
+impl Wire for EditorSurface {
+    fn write(x: EditorSurface, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Cells => put_unit(mut w, "cells")?
+            .Dom => put_unit(mut w, "dom")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> EditorSurface fails { WireError } {
+        let v = variant(d, n, "EditorSurface")?
+        match v.name {
+            "cells" => {
+                unit_payload(d, v, v.name)?
+                .Cells
+            }
+            "dom" => {
+                unit_payload(d, v, v.name)?
+                .Dom
+            }
+            _ => fail unknown_variant("EditorSurface", v.name)
+        }
+    }
+}
+
+impl Wire for HelloReject {
+    fn write(x: HelloReject, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "daemon_protocol_version", x.daemon_protocol_version)?
+        put(mut w, "reason", x.reason)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> HelloReject fails { WireError } {
+        expect_struct(d, n, "HelloReject", 2)?
+        HelloReject {
+            daemon_protocol_version: req(d, n, "daemon_protocol_version", 0)?
+            reason: req(d, n, "reason", 1)?
+        }
+    }
+}

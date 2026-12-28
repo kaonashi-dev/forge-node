@@ -1,0 +1,83 @@
+namespace agents.history
+
+priv fn register(dir: str, pid: u64, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(std.path.join(std.path.join(dir, "sessions"), "$pid.json"), "{\"pid\":$pid,\"sessionId\":\"$id\",\"status\":\"idle\"}")?
+}
+
+/// The pid of a process that has already exited and been reaped.
+priv fn ended_pid() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.command("/usr/bin/true"), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    let pid = child.pid().to_u64()
+    let _ = try std.sys.IoChild.wait(move child)
+    pid
+}
+
+test "a run is live only while its registered pid runs in the same account" {
+    provide { std.sys.Host } {
+        let default = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move default)
+        let work = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move work)
+        let none = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move none)
+        let profile = new_id()
+        let me = std.sys.Process.pid().to_u64()
+        register(default.path(), me, "running")?
+        register(default.path(), ended_pid()?, "ended")?
+        register(work.path(), me, "work-running")?
+        put(std.path.join(std.path.join(default.path(), "sessions"), "junk.json"), "{")?
+        let liveness = Liveness.scan_claude([
+            Account { dir: default.path(), profile: .None }
+            Account { dir: work.path(), profile: .Some(profile) }
+            Account { dir: none.path(), profile: .Some(new_id()) }
+        ])
+        assert liveness.of(external("running", .None, "claude", "")) == .Some(true)
+        assert liveness.of(external("ended", .None, "claude", "")) == .Some(false)
+        // The same id in another account's registry says nothing about this one.
+        assert liveness.of(external("work-running", .None, "claude", "")) == .Some(false)
+        assert liveness.of(external("work-running", .Some(profile), "claude", "")) == .Some(true)
+        assert liveness.of(external("running", .None, "opencode", "")).is_none()
+        assert liveness.of(external("x", .Some(new_id()), "claude", "")).is_none()
+    }
+}
+
+test "a running transcript is found through the pid registry entry" {
+    provide { std.sys.Host } {
+        let store = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move store)
+        let cwd = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move cwd)
+        let transcript = std.path.join(std.path.join(std.path.join(store.path(), "projects"), claude_slug(cwd.path())), "abc-1.jsonl")
+        mkdirs(parent_of(transcript) ?? transcript)?
+        register(store.path(), 4242, "abc-1")?
+        // No transcript is written yet.
+        assert running_transcript("claude", .Some(store.path()), cwd.path(), 4242).is_none()
+        put(transcript, "")?
+        assert running_transcript("claude", .Some(store.path()), cwd.path(), 4242) == .Some(transcript)
+        assert running_transcript("opencode", .Some(store.path()), cwd.path(), 4242).is_none()
+        assert running_transcript("claude", .Some(store.path()), cwd.path(), 4243).is_none()
+        put(std.path.join(std.path.join(store.path(), "sessions"), "4243.json"), "{\"pid\":1,\"sessionId\":\"abc-1\"}")?
+        // An entry naming another pid is not this one.
+        assert running_transcript("claude", .Some(store.path()), cwd.path(), 4243).is_none()
+    }
+}
+
+test "a registry past the cap is unknown and key files do not count" {
+    provide { std.sys.Host } {
+        let full = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move full)
+        let keyed = std.r#test.TempDir.with_prefix("live")?
+        defer std.r#test.TempDir.close_quiet(move keyed)
+        for n in 0..REGISTRY_LIMIT + 1 { put(std.path.join(std.path.join(full.path(), "sessions"), "$n.json"), "{}")? }
+        register(keyed.path(), std.sys.Process.pid().to_u64(), "running")?
+        for n in 0..REGISTRY_LIMIT + 1 { put(std.path.join(std.path.join(keyed.path(), "sessions"), "$n.abc.key"), "k")? }
+        let over = new_id()
+        let under = new_id()
+        let liveness = Liveness.scan_claude([
+            Account { dir: full.path(), profile: .Some(over) }
+            Account { dir: keyed.path(), profile: .Some(under) }
+        ])
+        assert liveness.of(external("any", .Some(over), "claude", "")).is_none()
+        assert liveness.of(external("running", .Some(under), "claude", "")) == .Some(true)
+    }
+}

@@ -1,0 +1,175 @@
+namespace agents.history
+
+test "slug collapses every non alphanumeric" {
+    assert claude_slug("/Users/me/dev/forge-node") == "-Users-me-dev-forge-node"
+    assert claude_slug("/Users/me/my.app") == "-Users-me-my-app"
+    assert claude_slug("/Users/me/Library/Application Support/Forge/worktrees/proj/feat") == "-Users-me-Library-Application-Support-Forge-worktrees-proj-feat"
+    assert claude_slug("/Users/me/my_app") == "-Users-me-my-app"
+    // An astral character is two UTF-16 units, so two dashes.
+    assert claude_slug("/Users/me/\u{1F680}app") == "-Users-me---app"
+    assert claude_slug("/x/é") == "-x--"
+}
+
+test "truncate keeps first line" {
+    assert truncate_title("hola\nmundo") == "hola"
+    let title = truncate_title("x".repeat(100))
+    assert std.text.char_count(title) == TITLE_CHARS + 1
+}
+
+test "preview folds a multi line answer into one paragraph" {
+    assert fold_preview("done.\n\n  two   spaces\n") == "done. two spaces"
+    assert std.text.char_count(fold_preview("word ".repeat(100))) == PREVIEW_CHARS + 1
+}
+
+test "user text skips command wrappers" {
+    let wrapped = std.json.Value.parse("{\"type\":\"user\",\"message\":{\"content\":\"<command-name>/x</command-name>\"}}")?
+    assert user_text(wrapped).is_none()
+    let real = std.json.Value.parse("{\"type\":\"user\",\"message\":{\"content\":\"real prompt\"}}")?
+    assert user_text(real) == .Some("real prompt")
+}
+
+test "assistant text prefers prose over thinking and tools" {
+    let v = std.json.Value.parse("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"Here is the answer.\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}}]}}")?
+    assert assistant_text(v) == .Some("Here is the answer.")
+    let only_tools = std.json.Value.parse("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}")?
+    assert assistant_text(only_tools).is_none()
+}
+
+// The Rust port compared a typed fast path against a `Value` read; Blood has only the `Value`
+// read, so these pin what that read takes from the odd shapes.
+test "records of odd shapes read like a value reads them" {
+    let a = fields_of("{\"type\":\"user\",\"message\":{\"content\":[7,\"s\",[{\"text\":\"in\"}],{\"text\":5},{\"text\":\"x\\ny\"}]}}") ?? Fields {}
+    assert a.user_text == .Some("x\ny")
+    let b = fields_of("{\"type\":\"user\",\"toolUseResult\":null,\"message\":{\"content\":\"x\"}}") ?? Fields {}
+    assert !b.typed_prompt
+    let c = fields_of("{\"type\":\"user\",\"isMeta\":\"yes\",\"message\":{\"content\":\"x\"}}") ?? Fields {}
+    assert c.typed_prompt
+    let d = fields_of("{\"type\":\"assistant\",\"message\":{\"model\":5,\"content\":\"  hello\\nworld \"}}") ?? Fields {}
+    assert d.model.is_none()
+    assert d.assistant_text == .Some("hello\nworld")
+    let e = fields_of("{\"type\":\"user\",\"type\":\"assistant\",\"message\":{\"content\":\"last wins\"}}") ?? Fields {}
+    assert e.kind == .Some("assistant")
+    let f = fields_of("{\"type\":\"assistant\",\"message\":{\"content\":null,\"model\":\"m\",\"model\":\"n\"}}") ?? Fields {}
+    assert f.model == .Some("n")
+    assert fields_of("[\"user\",{\"content\":\"x\"}]").is_none()
+    assert fields_of("{not json").is_none()
+}
+
+test "tool results do not count as conversation turns" {
+    let scan = Scan {}
+    for line in [
+        "{\"type\":\"user\",\"message\":{\"content\":\"do it\"},\"timestamp\":\"2026-01-01T00:00:00Z\"}"
+        "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5\",\"content\":[{\"type\":\"text\",\"text\":\"on it\"}]},\"timestamp\":\"2026-01-01T00:00:01Z\"}"
+        "{\"type\":\"user\",\"toolUseResult\":{\"stdout\":\"ok\"},\"message\":{\"content\":\"tool output\"}}"
+        "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"injected context\"}}"
+        "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]},\"timestamp\":\"2026-01-01T00:00:09Z\"}"
+    ] {
+        fold_line(line, mut scan)
+    }
+    assert scan.messages == 3
+    assert scan.last_assistant == .Some("done")
+    assert scan.model == .Some("claude-opus-5")
+    assert scan.first_user == .Some("do it")
+    assert (scan.first_ts ?? 0) < (scan.last_ts ?? 0)
+}
+
+test "millis convert to a known instant" {
+    let ns = millis_to_ns(1_769_459_636_674) ?? 0
+    assert ns / 1_000_000_000 == 1_769_459_636
+    assert ts(ns).text == "2026-01-26T20:33:56.674Z"
+}
+
+test "every profile of a provider adds an account to scan" {
+    provide { std.sys.Host } {
+        let home = "/home/me"
+        let p0 = sample_profile("claude", ".claude-personal")
+        let p1 = sample_profile("claude", "/Volumes/work/.claude")
+        let p2 = sample_profile("opencode", ".opencode-personal")
+        let p3 = sample_profile("claude", "")
+        p3.config_dir = .None
+        let profiles = [p0.clone(), p1.clone(), p2.clone(), p3]
+        assert accounts("/home/me/.claude", CLAUDE_PROVIDER, profiles, home, "") == [
+            Account { dir: "/home/me/.claude", profile: .None }
+            Account { dir: "/home/me/.claude-personal", profile: .Some(p0.id) }
+            Account { dir: "/Volumes/work/.claude", profile: .Some(p1.id) }
+        ]
+        // opencode's directory is `XDG_DATA_HOME`, so its store is one level in.
+        assert accounts("/home/me/.local/share/opencode", OPENCODE_PROVIDER, profiles, home, "opencode") == [
+            Account { dir: "/home/me/.local/share/opencode", profile: .None }
+            Account { dir: "/home/me/.opencode-personal/opencode", profile: .Some(p2.id) }
+        ]
+    }
+}
+
+test "an account named twice is scanned once" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let default = std.path.join(home.path(), ".claude")
+        mkdirs(default)?
+        let profiles = [sample_profile("claude", ".claude")]
+        assert accounts(default, CLAUDE_PROVIDER, profiles, home.path(), "") == [Account { dir: default.clone(), profile: .None }]
+    }
+}
+
+test "worktrees are scanned and keep their workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let main = std.path.join(dir.path(), "repo")
+        let tree = std.path.join(dir.path(), "repo-feature")
+        mkdirs(main)?
+        mkdirs(tree)?
+        let project = sample_project(main)
+        let workspace = sample_workspace(project, tree)
+        let scanned = roots([project.clone()], [workspace.clone()], [])
+        assert scanned.len() == 2
+        let found = false
+        for r in scanned {
+            if r.path == tree {
+                found = true
+                assert r.workspace_id == .Some(workspace.id)
+                assert r.project_id == project.id
+            }
+        }
+        assert found
+
+        let orphan_tree = std.path.join(dir.path(), "repo-orphan")
+        mkdirs(orphan_tree)?
+        let with_orphan = roots([project.clone()], [], [(project.id, orphan_tree.clone())])
+        let orphan_found = false
+        for r in with_orphan {
+            if r.path == orphan_tree {
+                orphan_found = true
+                assert r.workspace_id.is_none()
+                assert r.project_id == project.id
+            }
+        }
+        assert orphan_found
+
+        let other = std.path.join(dir.path(), "other")
+        let stranger = sample_workspace(sample_project(main), other)
+        for r in roots([project.clone()], [stranger], []) { assert r.path != other }
+    }
+}
+
+test "recent files keeps the newest and caps the rest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for index in 0..SCAN_LIMIT + 5 { put(std.path.join(dir.path(), "s$index.jsonl"), "{}\n")? }
+        put(std.path.join(dir.path(), "ignored.txt"), "x")?
+        let files = recent_files(dir.path(), "jsonl")
+        assert files.len() == SCAN_LIMIT
+        for f in files { assert has_extension(f, "jsonl") }
+        assert recent_files(std.path.join(dir.path(), "missing"), "jsonl").is_empty()
+    }
+}
+
+test "file names split the way paths do" {
+    assert file_stem("/a/b/ses-1.jsonl") == "ses-1"
+    assert file_stem("/a/.hidden") == ".hidden"
+    assert has_extension("/a/x.json", "json")
+    assert !has_extension("/a/x.json.bak", "json")
+    assert file_name("/a/b") == "b"
+}

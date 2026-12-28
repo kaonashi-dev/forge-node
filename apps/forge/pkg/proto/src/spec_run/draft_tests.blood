@@ -1,0 +1,143 @@
+namespace proto
+
+const SC_READY: str = "\"readiness\": {\"scope\": \"clear\", \"data\": \"clear\", \"user_flow\": \"partial\", \"performance_security\": \"clear\", \"integrations\": \"clear\", \"edge_cases\": \"partial\", \"terminology\": \"clear\", \"done_signal\": \"clear\"}"
+
+const SC_AC: str = "- AC-1: WHEN the loader runs twice THE SYSTEM SHALL read the disk once\n  - Automatic validation: `cargo test -p loader cache_hit -- --exact` → exit 0"
+
+priv fn sc_draft(criteria: str, block: str) -> str {
+    "# Loader cache\nRoute: standard\n\n## Acceptance criteria\n$criteria\n\n```json\n{\"schema\": \"forge.spec/v1\", $block}\n```\n"
+}
+
+priv fn sc_checked(r: Result<CheckedSpec, Vec<str>>) -> Option<CheckedSpec> {
+    match r {
+        .Ok(c) => .Some(c.clone())
+        .Err(_) => .None
+    }
+}
+
+priv fn sc_check_errors(r: Result<CheckedSpec, Vec<str>>) -> Vec<str> {
+    match r {
+        .Ok(_) => []
+        .Err(e) => e.clone()
+    }
+}
+
+test "a feature with every category rated is accepted without warnings" {
+    let text = sc_draft(SC_AC, "\"kind\": \"feature\", $SC_READY")
+    let .Some(checked) = sc_checked(check_spec(text)) else {
+        assert false
+        return
+    }
+    assert checked.block.kind == .Feature
+    assert checked.block.readiness.user_flow == .Partial
+    assert checked.warnings.is_empty()
+    assert spec_block(text) == .Some(checked.block.clone())
+}
+
+test "a missing category or block is refused with the spec errors" {
+    let missing = SC_READY.replace("\"data\": \"clear\"", "\"data\": \"missing\"")
+    let errors = sc_check_errors(check_spec(sc_draft(SC_AC, "\"kind\": \"change\", $missing")))
+    assert errors == ["readiness: data is Missing; resolve it before saving"]
+
+    let left_out = SC_READY.replace("\"terminology\": \"clear\", ", "")
+    let errors = sc_check_errors(check_spec(sc_draft(SC_AC, "\"kind\": \"change\", $left_out")))
+    assert errors[0].contains("missing field `terminology`")
+
+    let errors = sc_check_errors(check_spec("# T\nJust prose."))
+    assert errors[0].contains("no acceptance criterion")
+    assert errors[1].contains("no JSON block")
+}
+
+test "an unknown readiness category is refused as serde refuses it" {
+    let extra = SC_READY.replace("\"scope\": \"clear\"", "\"scope\": \"clear\", \"mood\": \"clear\"")
+    let errors = sc_check_errors(check_spec(sc_draft(SC_AC, "\"kind\": \"change\", $extra")))
+    assert errors == ["forge.spec/v1: unknown field `mood`, expected one of `scope`, `data`, `user_flow`, `performance_security`, `integrations`, `edge_cases`, `terminology`, `done_signal`"]
+    let errors = sc_check_errors(check_spec(sc_draft(SC_AC, "\"kind\": \"chore\", $SC_READY")))
+    assert errors == ["forge.spec/v1: unknown variant `chore`, expected one of `bug`, `feature`, `change`"]
+}
+
+test "a bug needs a reproduction that names its reachability" {
+    let bare = sc_draft(SC_AC, "\"kind\": \"bug\", $SC_READY")
+    assert sc_check_errors(check_spec(bare))[0].contains("reachability")
+    let untyped = sc_draft(SC_AC, "\"kind\": \"bug\", $SC_READY, \"reproduction\": {\"trigger\": \"twice\"}")
+    assert check_spec(untyped).is_err()
+
+    let typed = sc_draft(SC_AC, "\"kind\": \"bug\", $SC_READY, \"reproduction\": {\"reachability\": \"sequence\", \"trigger\": \"open twice\"}")
+    let .Some(checked) = sc_checked(check_spec(typed)) else {
+        assert false
+        return
+    }
+    let .Some(r) = checked.block.reproduction else {
+        assert false
+        return
+    }
+    assert r.reachability == .Some(SpecReachability.Sequence)
+    assert checked.warnings == ["the reproduction names no command"]
+}
+
+test "hedged criteria and loose risks are warnings, not errors" {
+    let criteria = "- AC-1: The loader might cache reads; we should consider a TTL\n  - Manual validation: look\n- AC-2: WHEN asked THE SYSTEM SHALL answer, si es posible\n  - Manual validation: ask\n- AC-3: WHEN the config could not be parsed THE SYSTEM SHALL name the line\n  - Manual validation: break it"
+    let risks = "\"risks\": [{\"hypothesis\": \"RaceCondition\", \"criteria\": [\"AC-9\"]}, {\"hypothesis\": \"MigrationGap\"}, {\"hypothesis\": \"Gremlins\", \"out_of_scope\": \"none\"}, {\"hypothesis\": \"MemoryDiskDrift\", \"out_of_scope\": \"no cache survives a restart\"}]"
+    let .Some(checked) = sc_checked(check_spec(sc_draft(criteria, "\"kind\": \"feature\", $SC_READY, $risks"))) else {
+        assert false
+        return
+    }
+    assert checked.warnings == [
+        "AC-1 hedges (might, should): state what THE SYSTEM SHALL do"
+        "AC-1 has no SHALL: write it as WHEN <event> THE SYSTEM SHALL <behaviour>"
+        "AC-2 hedges (si es posible): state what THE SYSTEM SHALL do"
+        "risk RaceCondition names AC-9, which the spec does not have"
+        "risk MigrationGap is neither covered by a criterion nor declared out of scope"
+        "risk Gremlins is not a review hypothesis"
+    ]
+}
+
+test "a Spanish SHALL ends the condition and its hedges count after it" {
+    assert hedges_in(sc_words(std.text.lower("CUANDO falle el sistema deberá avisar, tal vez dos veces"))) == ["tal vez"]
+    assert sc_words("deberá podría") == ["deberá", "podría"]
+}
+
+test "prose drops only the forge blocks" {
+    let text = "## Out of scope\n- Windows\n\n```sh\ncargo test\n```\n\n```json\n{\"schema\":\"forge.spec/v1\", \"kind\": \"bug\"}\n```\n"
+    assert prose(text) == "## Out of scope\n- Windows\n\n```sh\ncargo test\n```\n\n"
+    assert prose("```\nunclosed") == "```\nunclosed\n"
+}
+
+test "code context refs come only from their section" {
+    let text = "# T\n\n## Problem\nSee src/elsewhere.rs:9.\n\n## Code context\n- `crates/daemon/src/spec_runs.rs:687` saves the spec (also crates/daemon/src/spec_runs.rs:687).\n- docs/spec-runs.md:46-60, the checks; https://example.com:443 is not a path; ratio 3:2\n- src/lib.rs:10:5 builds it\n- Makefile:200 runs the gate; step:1 is prose\n\n## Assumptions\n- src/after.rs:1\n"
+    assert code_context_refs(text) == [
+        CodeRef { path: "crates/daemon/src/spec_runs.rs", line: 687 }
+        CodeRef { path: "docs/spec-runs.md", line: 60 }
+        CodeRef { path: "src/lib.rs", line: 10 }
+        CodeRef { path: "Makefile", line: 200 }
+    ]
+}
+
+test "a validation's program skips assignments and builtins" {
+    let doc = sc_ok_spec("- AC-1: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `RUST_LOG=debug cargo test -p x` → 0\n- AC-2: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `test -f done.txt` → 0\n- AC-3: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `scripts/dev check` → 0\n- AC-4: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `(cd x && make)` → 0\n- AC-5: WHEN a THE SYSTEM SHALL b\n  - Manual validation: look\n- AC-6: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `if cargo test; then exit 0; fi` → 0\n- AC-7: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `~/bin/tool --check` → 0\n- AC-8: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `LABEL=\"cache test\" X='a b' bun test` → 0")
+    assert doc.criteria.len() == 8
+    assert validation_programs(doc) == [("AC-1", "cargo"), ("AC-3", "scripts/dev"), ("AC-8", "bun")]
+}
+
+test "shell words keep quoted and escaped spaces and quotes in one word" {
+    assert shell_words("LABEL=\"cache\\\"test\" X='a\\' b\\ c bun test") == ["LABEL=\"cache\\\"test\"", "X='a\\'", "b\\ c", "bun", "test"]
+}
+
+priv fn sc_steps(manual: str, expected: str) -> SpecDoc {
+    sc_ok_spec("- AC-1: WHEN a THE SYSTEM SHALL b\n  - Automatic validation: `true` → $expected\n- AC-2: WHEN c THE SYSTEM SHALL d\n  - Manual validation:\n    1. $manual\n")
+}
+
+priv fn sc_rated(data: str) -> SpecDoc {
+    sc_ok_spec(sc_draft(SC_AC, "\"kind\": \"change\", ${SC_READY.replace("\"data\": \"clear\"", data)}"))
+}
+
+test "the criteria diff names added, removed and reworded ids" {
+    let old = sc_ok_spec("$SC_AC\n- AC-2: WHEN x THE SYSTEM SHALL y\n  - Manual validation: look\n- AC-3: WHEN z THE SYSTEM SHALL w\n  - Manual validation: look")
+    let new = sc_ok_spec("$SC_AC\n- AC-2: WHEN x THE SYSTEM SHALL y and z\n  - Manual validation: look\n- AC-4: WHEN v THE SYSTEM SHALL u\n  - Manual validation: look")
+    assert criteria_diff(old, new) == CriteriaDiff { added: ["AC-4"], removed: ["AC-3"], changed: ["AC-2"] }
+    assert criteria_diff(new, new) == CriteriaDiff {}
+
+    assert criteria_diff(sc_steps("open it", "exit 0"), sc_steps("open it twice", "exit 1")).changed == ["AC-1", "AC-2"]
+    // The block after the last criterion is not part of it.
+    assert criteria_diff(sc_rated("\"data\": \"clear\""), sc_rated("\"data\": \"partial\"")) == CriteriaDiff {}
+}

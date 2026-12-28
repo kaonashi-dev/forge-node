@@ -1,0 +1,21 @@
+Package {
+    name: "forge_daemon"
+    entry: "daemon.main"
+    ffi: Ffi { symbols: ["kill", "getpid", "getuid", "chmod", "ftruncate", "dup2", "waitpid"] }
+    deps: [
+        Dep { name: "forge_proto", source: .Path { path: "../pkg/proto" } }
+        Dep { name: "forge_editor_wire", source: .Path { path: "../pkg/editor_wire" } }
+        Dep { name: "forge_term", source: .Path { path: "../pkg/term" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler], allow_ffi: true }
+        Dep { name: "forge_store", source: .Path { path: "../pkg/store" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "forge_proc", source: .Path { path: "../pkg/proc" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "forge_git", source: .Path { path: "../pkg/git" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "forge_files", source: .Path { path: "../pkg/files" }, caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true }
+        Dep { name: "forge_agents", source: .Path { path: "../pkg/agents" }, caps: [.Clock, .Fs, .Env, .Process, .Random, .Net, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "forge_review", source: .Path { path: "../pkg/review" }, caps: [.Process, .Env, .Clock, .Fs] }
+    ]
+}

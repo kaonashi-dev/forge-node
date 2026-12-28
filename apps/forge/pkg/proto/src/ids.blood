@@ -1,0 +1,163 @@
+namespace proto
+
+/// A 128-bit identifier as the daemon mints it. `lo == hi == 0` stands for "none".
+@derive(Copy, Eq, Ord, Show, Hash)
+pub struct Id {
+    pub hi: u64 = 0
+    pub lo: u64 = 0
+}
+
+pub fn Id.none() -> Id { Id {} }
+
+pub fn Id.is_none(id: Id) -> bool { id.hi == 0 && id.lo == 0 }
+
+pub fn Id.from_bytes(raw: [u8]) -> Id {
+    if raw.len != 16 { return Id.none() }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8u64 {
+        hi = (hi << 8) | raw[i].to_u64()
+        lo = (lo << 8) | raw[i + 8].to_u64()
+    }
+    Id { hi, lo }
+}
+
+pub fn Id.bytes(id: Id) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        let shift = 56 - i * 8
+        out[i] = ((id.hi >> shift) & 255).to_u8()
+        out[i + 8] = ((id.lo >> shift) & 255).to_u8()
+    }
+    out
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// The usual text form, as the daemon's app state writes ids.
+pub fn Id.text(id: Id) -> str {
+    let out = ""
+    let raw = id.bytes()
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        out.push(HEX[(raw[i] >> 4).to_u64()..(raw[i] >> 4).to_u64() + 1])
+        out.push(HEX[(raw[i] & 15).to_u64()..(raw[i] & 15).to_u64() + 1])
+    }
+    out
+}
+
+/// Reads the text form; anything else is no id.
+pub fn Id.parse(text: view str) -> Id {
+    let raw: [u8; 16] = [0u8; 16]
+    let at: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' { continue }
+        let v: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return Id.none() }
+        if at >= 32 { return Id.none() }
+        raw[at / 2] = (raw[at / 2] << 4) | v
+        at += 1
+    }
+    if at == 32 { Id.from_bytes(raw) } else { Id.none() }
+}
+
+
+
+/// An instant as the daemon writes it on the wire: RFC 3339 text, UTC offset `Z`, nanoseconds
+/// only when non-zero (`time::serde::rfc3339`).
+@derive(Eq, Show)
+pub struct Timestamp {
+    pub text: str = ""
+}
+
+/// A fresh time-ordered (v7) id. Two made in the same millisecond are ordered by chance; a
+/// caller that needs creation order draws them from one `std.uuid.Sequence` with `Id.next`.
+pub fn Id.new() -> Id needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    Id.from_uuid(std.Uuid.v7()?)
+}
+
+pub fn Id.next(mut seq: std.uuid.Sequence) -> Id needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    Id.from_uuid(seq.next()?)
+}
+
+pub fn Id.from_uuid(u: std.Uuid) -> Id { Id { hi: u.hi, lo: u.lo } }
+
+/// The forms `uuid::Uuid::parse_str` takes: hyphenated, simple, braced and `urn:uuid:`.
+pub fn Id.parse_strict(text: view str) -> Option<Id> {
+    let body: view str = text
+    if text.starts_with("urn:uuid:") {
+        body = text[9..]
+    } else if text.starts_with("{") && text.ends_with("}") && text.len() >= 2 {
+        body = text[1..text.len() - 1]
+    }
+    let hyphens = body.len() == 36
+    if !hyphens && body.len() != 32 { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    let at: u64 = 0
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if hyphens && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if b != '-' { return .None }
+            continue
+        }
+        let v: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        raw[at / 2] = (raw[at / 2] << 4) | v
+        at += 1
+    }
+    .Some(Id.from_bytes(raw))
+}
+
+pub const UNIX_EPOCH_TEXT: str = "1970-01-01T00:00:00Z"
+
+pub fn Timestamp.unix_epoch() -> Timestamp { Timestamp { text: UNIX_EPOCH_TEXT } }
+
+pub fn Timestamp.now() -> Timestamp needs { std.sys.Clock } {
+    Timestamp.from_unix_nanos(std.time.wall_ns())
+}
+
+pub fn Timestamp.from_unix_nanos(ns: i64) -> Timestamp {
+    Timestamp { text: std.time.format_rfc3339(std.time.Timestamp { ns }) }
+}
+
+/// `None` for a second outside the range an instant can name.
+pub fn Timestamp.from_unix_secs(secs: i64) -> Option<Timestamp> {
+    let limit: i64 = std.i64.MAX / 1_000_000_000
+    if secs > limit || secs < -limit { return .None }
+    .Some(Timestamp.from_unix_nanos(secs * 1_000_000_000))
+}
+
+pub fn Timestamp.parse_rfc3339(text: view str) -> Timestamp fails { std.Malformed } {
+    let _ = std.time.parse_rfc3339(text.to_owned())?
+    Timestamp { text: text.to_owned() }
+}
+
+pub fn Timestamp.is_rfc3339(text: view str) -> bool {
+    let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(text.to_owned())
+    parsed.is_ok()
+}
+
+pub fn Timestamp.to_rfc3339(t: Timestamp) -> str { t.text.clone() }
+
+/// Nanoseconds since the Unix epoch, or `None` when the text is not an instant.
+pub fn Timestamp.unix_nanos(t: Timestamp) -> Option<i64> {
+    let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(t.text)
+    match parsed {
+        .Ok(ts) => .Some(ts.ns)
+        .Err(_) => .None
+    }
+}
+
+/// How long after `earlier` this instant is; zero when it is not after it, or either is not an instant.
+pub fn Timestamp.since(t: Timestamp, earlier: Timestamp) -> std.time.Duration {
+    let .Some(a) = t.unix_nanos() else { return std.time.Duration { ns: 0 } }
+    let .Some(b) = earlier.unix_nanos() else { return std.time.Duration { ns: 0 } }
+    if a <= b { std.time.Duration { ns: 0 } } else { std.time.Duration { ns: a - b } }
+}
+
+/// Orders instants by when they happened, not by how their text is spelled.
+pub fn Timestamp.before(a: Timestamp, b: Timestamp) -> bool {
+    match (a.unix_nanos(), b.unix_nanos()) {
+        (.Some(x), .Some(y)) => x < y
+        _ => a.text < b.text
+    }
+}

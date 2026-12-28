@@ -1,0 +1,174 @@
+namespace term
+
+priv fn golden_engine(cols: u16, rows: u16) -> Engine {
+    Engine.new(proto.PtySize { cols, rows })
+}
+
+priv fn golden_feed(mut e: Engine, bytes: str) {
+    provide { std.sys.Clock.Test } { let _ = e.feed(bytes[..]) }
+}
+
+priv fn golden_row_text(row: proto.Row) -> str {
+    let line = ""
+    for c in row.cells { line.push(c.text) }
+    line
+}
+
+priv fn golden_trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }
+    s[..end]
+}
+
+/// The visible grid as text, trailing spaces trimmed per row.
+priv fn render_plain(e: Engine) -> str {
+    let snap = e.snapshot(0)
+    let out = ""
+    for row in snap.visible {
+        out.push(golden_trim_end(golden_row_text(row)))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn golden_color(c: proto.Color) -> str {
+    match c {
+        .Default => "Default"
+        .Indexed(i) => "Indexed($i)"
+        .Rgb(r, g, b) => "Rgb($r, $g, $b)"
+    }
+}
+
+priv fn golden_bits(v: u16) -> str {
+    let out = ""
+    let i: u16 = 9
+    while i > 0 {
+        i -= 1
+        out.push(if (v >> i) & 1 == 1 { "1" } else { "0" })
+    }
+    out
+}
+
+/// Every cell whose style differs from the default, in the Rust test's `{:?}` layout.
+priv fn render_styled(e: Engine) -> str {
+    let snap = e.snapshot(0)
+    let out = ""
+    for r in 0..snap.visible.len() {
+        let row = snap.visible[r]
+        for c in 0..row.cells.len() {
+            let cell = row.cells[c]
+            if cell.fg != .Default || cell.bg != .Default || cell.flags.bits != 0 {
+                out.push("($r,$c) \"${cell.text}\" fg=${golden_color(cell.fg)} bg=${golden_color(cell.bg)} flags=0b${golden_bits(cell.flags.bits)}\n")
+            }
+        }
+    }
+    out
+}
+
+test "plain text" {
+    let e = golden_engine(20, 3)
+    golden_feed(mut e, "hello world")
+    assert render_plain(e).trim() == "hello world"
+}
+
+test "wrapping plain text" {
+    let e = golden_engine(10, 4)
+    golden_feed(mut e, "abcdefghijklmnop")
+    let wrapped = ""
+    for row in e.snapshot(0).visible { wrapped.push(if row.wrapped { "t" } else { "f" }) }
+    assert render_plain(e) == "abcdefghij\nklmnop\n\n\n"
+    assert wrapped == "tfff"
+}
+
+test "sgr 16 color" {
+    let e = golden_engine(12, 2)
+    golden_feed(mut e, "\x1b[31mRED\x1b[0m\x1b[42mGRN\x1b[0m")
+    assert render_styled(e) == """
+        (0,0) "R" fg=Indexed(1) bg=Default flags=0b000000000
+        (0,1) "E" fg=Indexed(1) bg=Default flags=0b000000000
+        (0,2) "D" fg=Indexed(1) bg=Default flags=0b000000000
+        (0,3) "G" fg=Default bg=Indexed(2) flags=0b000000000
+        (0,4) "R" fg=Default bg=Indexed(2) flags=0b000000000
+        (0,5) "N" fg=Default bg=Indexed(2) flags=0b000000000
+
+        """
+}
+
+test "sgr 256 color" {
+    let e = golden_engine(8, 1)
+    golden_feed(mut e, "\x1b[38;5;196mX\x1b[48;5;21mY")
+    assert render_styled(e) == """
+        (0,0) "X" fg=Indexed(196) bg=Default flags=0b000000000
+        (0,1) "Y" fg=Indexed(196) bg=Indexed(21) flags=0b000000000
+
+        """
+}
+
+test "sgr truecolor" {
+    let e = golden_engine(8, 1)
+    golden_feed(mut e, "\x1b[38;2;10;20;30mZ")
+    assert render_styled(e) == "(0,0) \"Z\" fg=Rgb(10, 20, 30) bg=Default flags=0b000000000\n"
+}
+
+test "sgr attributes" {
+    let e = golden_engine(16, 1)
+    golden_feed(mut e, "\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[7mR\x1b[0m")
+    assert render_styled(e) == """
+        (0,0) "B" fg=Default bg=Default flags=0b000000001
+        (0,1) "I" fg=Default bg=Default flags=0b000000010
+        (0,2) "U" fg=Default bg=Default flags=0b000000100
+        (0,3) "R" fg=Default bg=Default flags=0b000001000
+
+        """
+}
+
+test "cursor movement" {
+    let e = golden_engine(10, 4)
+    golden_feed(mut e, "abc\x1b[2;3Hxy")
+    let cur = e.cursor()
+    assert render_plain(e) == "abc\n  xy\n\n\n"
+    assert cur.line == 1 && cur.col == 4
+    assert cur.shape == .Beam
+    assert cur.visible
+}
+
+test "clear screen" {
+    let e = golden_engine(10, 3)
+    golden_feed(mut e, "line1\r\nline2\r\nline3")
+    assert render_plain(e) == "line1\nline2\nline3\n"
+    golden_feed(mut e, "\x1b[2J\x1b[H")
+    assert render_plain(e) == "\n\n\n"
+}
+
+test "alt screen enter and leave" {
+    let e = golden_engine(10, 2)
+    golden_feed(mut e, "main")
+    assert render_plain(e) == "main\n\n"
+    assert !e.modes().alt_screen
+    golden_feed(mut e, "\x1b[?1049h")
+    golden_feed(mut e, "ALT")
+    assert render_plain(e) == "    ALT\n\n"
+    assert e.modes().alt_screen
+    golden_feed(mut e, "\x1b[?1049l")
+    assert render_plain(e) == "main\n\n"
+    assert !e.modes().alt_screen
+}
+
+test "wide cjk char" {
+    let e = golden_engine(10, 1)
+    golden_feed(mut e, "a世b")
+    assert render_plain(e) == "a世b\n"
+    assert render_styled(e) == """
+        (0,1) "世" fg=Default bg=Default flags=0b010000000
+        (0,2) "" fg=Default bg=Default flags=0b100000000
+
+        """
+}
+
+test "resize with reflow" {
+    let e = golden_engine(10, 3)
+    golden_feed(mut e, "abcdefghijklmnop")
+    assert render_plain(e) == "abcdefghij\nklmnop\n\n"
+    e.resize(proto.PtySize { cols: 20, rows: 3 })
+    assert render_plain(e) == "abcdefghijklmnop\n\n\n"
+}

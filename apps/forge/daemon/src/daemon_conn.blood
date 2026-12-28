@@ -1,0 +1,84 @@
+/// A blocking connection to a running daemon for the `forge-daemon session` and `context`
+/// commands: one request at a time, every event skipped.
+namespace daemon
+
+priv const CONN_READ_CHUNK: u64 = 65536
+
+pub linear struct DaemonConn {
+    priv fd: std.os.Fd
+    priv decoder: proto.FrameDecoder
+    priv next_id: u64 = 1
+}
+
+/// Connects to `socket` and completes the handshake as a GUI client, as the Rust CLI did.
+pub fn DaemonConn.open(socket: str) -> Result<DaemonConn, str> needs { std.sys.Unix, std.sys.Net } {
+    let fd = std.sys.Unix.connect(socket) catch { std.sys.IoError { kind, .. } => return .Err("daemon not running (${kind.message()})") }
+    let c = DaemonConn { fd, decoder: proto.FrameDecoder.new() }
+    let hello = proto.encode_frame(proto.ClientMessage.Hello(proto.Hello.new(VERSION.clone(), .Gui))) ?? []
+    if (try std.sys.Net.send(c.fd, hello)) is .Err(e) {
+        c.close()
+        return .Err("daemon not running (${e.kind.message()})")
+    }
+    loop {
+        match c.next() {
+            .Ok(.HelloAck(ack)) => {
+                if ack.protocol_version != proto.PROTOCOL_VERSION {
+                    c.close()
+                    return .Err("daemon not running (protocol version mismatch: client speaks ${proto.PROTOCOL_VERSION}, daemon requires ${ack.protocol_version})")
+                }
+                return .Ok(c)
+            }
+            .Ok(.HelloReject(r)) => {
+                c.close()
+                return .Err("daemon not running (protocol version mismatch: client speaks ${proto.PROTOCOL_VERSION}, daemon requires ${r.daemon_protocol_version})")
+            }
+            .Ok(_) => {
+                c.close()
+                return .Err("daemon not running (daemon rejected the handshake: daemon sent a non-handshake message before HelloAck)")
+            }
+            .Err(why) => {
+                c.close()
+                return .Err("daemon not running ($why)")
+            }
+        }
+    }
+}
+
+pub fn DaemonConn.close(move c: DaemonConn) needs { std.sys.Net } {
+    let DaemonConn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The next whole message, reading as much as it takes.
+priv fn DaemonConn.next(mut c: DaemonConn) -> Result<proto.DaemonMessage, str> needs { std.sys.Net } {
+    loop {
+        let decoded = try { c.decoder.next_message<proto.DaemonMessage>()? }
+        match move decoded {
+            .Ok(.Some(m)) => return .Ok(m)
+            .Ok(.None) => {}
+            .Err(_) => return .Err("failed to decode MessagePack payload")
+        }
+        let buf = std.bytes.Bytes.with_capacity(CONN_READ_CHUNK)
+        let n = std.sys.Net.recv_upto(c.fd, mut buf, CONN_READ_CHUNK) catch { std.sys.IoError { .. } => return .Err("i/o error talking to the daemon") }
+        if n == 0 { return .Err("the connection to the daemon is closed") }
+        c.decoder.push(buf.view_of())
+    }
+}
+
+/// Sends `body` and waits for its answer; a refusal is its `ProtocolError` text.
+pub fn DaemonConn.request(mut c: DaemonConn, body: proto.Request) -> Result<proto.Response, str> needs { std.sys.Net } {
+    let id = c.next_id
+    c.next_id += 1
+    let frame = match (try proto.encode_frame(proto.ClientMessage.Request { request_id: id, body: body.clone() })) {
+        .Ok(f) => f
+        .Err(_) => return .Err("failed to encode message as MessagePack")
+    }
+    if (try std.sys.Net.send(c.fd, frame)) is .Err(_) { return .Err("i/o error talking to the daemon") }
+    loop {
+        match move c.next()? {
+            .Response { request_id, body: .Ok(r) } if request_id == id => return .Ok(r)
+            .Response { request_id, body: .Err(e) } if request_id == id => return .Err(e.text())
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,592 @@
+namespace proto
+
+// ---- Unit enums: `rename_all = "snake_case"`, and an unknown name reads as `Unrecognized`.
+
+pub fn IntegratePermission.wire_name(p: IntegratePermission) -> str {
+    match p { .None => "none", .Merge => "merge", .Pr => "pr", .Unrecognized => "unrecognized" }
+}
+
+pub fn IntegratePermission.from_wire(name: str) -> IntegratePermission {
+    match name { "none" => .None, "merge" => .Merge, "pr" => .Pr, _ => .Unrecognized }
+}
+
+impl Wire for IntegratePermission {
+    fn write(p: IntegratePermission, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(p.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> IntegratePermission fails { WireError } {
+        IntegratePermission.from_wire(orch_unit_name(d, n, "IntegratePermission")?)
+    }
+}
+
+pub fn RunStatus.wire_name(s: RunStatus) -> str {
+    match s {
+        .Active => "active"
+        .Completed => "completed"
+        .Cancelled => "cancelled"
+        .Interrupted => "interrupted"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+pub fn RunStatus.from_wire(name: str) -> RunStatus {
+    match name {
+        "active" => .Active
+        "completed" => .Completed
+        "cancelled" => .Cancelled
+        "interrupted" => .Interrupted
+        _ => .Unrecognized
+    }
+}
+
+impl Wire for RunStatus {
+    fn write(s: RunStatus, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> RunStatus fails { WireError } {
+        RunStatus.from_wire(orch_unit_name(d, n, "RunStatus")?)
+    }
+}
+
+pub fn TaskStatus.wire_name(s: TaskStatus) -> str {
+    match s {
+        .Pending => "pending"
+        .Ready => "ready"
+        .Active => "active"
+        .Review => "review"
+        .Accepted => "accepted"
+        .Integrated => "integrated"
+        .Blocked => "blocked"
+        .Cancelled => "cancelled"
+        .Failed => "failed"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+pub fn TaskStatus.from_wire(name: str) -> TaskStatus {
+    match name {
+        "pending" => .Pending
+        "ready" => .Ready
+        "active" => .Active
+        "review" => .Review
+        "accepted" => .Accepted
+        "integrated" => .Integrated
+        "blocked" => .Blocked
+        "cancelled" => .Cancelled
+        "failed" => .Failed
+        _ => .Unrecognized
+    }
+}
+
+impl Wire for TaskStatus {
+    fn write(s: TaskStatus, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TaskStatus fails { WireError } {
+        TaskStatus.from_wire(orch_unit_name(d, n, "TaskStatus")?)
+    }
+}
+
+pub fn WorkMode.wire_name(m: WorkMode) -> str {
+    match m { .Write => "write", .ReadOnly => "read_only", .Unrecognized => "unrecognized" }
+}
+
+pub fn WorkMode.from_wire(name: str) -> WorkMode {
+    match name { "write" => .Write, "read_only" => .ReadOnly, _ => .Unrecognized }
+}
+
+impl Wire for WorkMode {
+    fn write(m: WorkMode, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(m.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> WorkMode fails { WireError } {
+        WorkMode.from_wire(orch_unit_name(d, n, "WorkMode")?)
+    }
+}
+
+pub fn ReportOutcome.wire_name(o: ReportOutcome) -> str {
+    match o { .Done => "done", .Failed => "failed", .Blocked => "blocked", .Unrecognized => "unrecognized" }
+}
+
+pub fn ReportOutcome.from_wire(name: str) -> ReportOutcome {
+    match name { "done" => .Done, "failed" => .Failed, "blocked" => .Blocked, _ => .Unrecognized }
+}
+
+impl Wire for ReportOutcome {
+    fn write(o: ReportOutcome, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(o.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReportOutcome fails { WireError } {
+        ReportOutcome.from_wire(orch_unit_name(d, n, "ReportOutcome")?)
+    }
+}
+
+pub fn AttemptPhase.wire_name(p: AttemptPhase) -> str {
+    match p {
+        .Starting => "starting"
+        .Running => "running"
+        .Reported => "reported"
+        .Rejected => "rejected"
+        .Lost => "lost"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+pub fn AttemptPhase.from_wire(name: str) -> AttemptPhase {
+    match name {
+        "starting" => .Starting
+        "running" => .Running
+        "reported" => .Reported
+        "rejected" => .Rejected
+        "lost" => .Lost
+        _ => .Unrecognized
+    }
+}
+
+impl Wire for AttemptPhase {
+    fn write(p: AttemptPhase, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(p.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AttemptPhase fails { WireError } {
+        AttemptPhase.from_wire(orch_unit_name(d, n, "AttemptPhase")?)
+    }
+}
+
+pub fn LostReason.wire_name(r: LostReason) -> str {
+    match r {
+        .ExitedWithoutReport => "exited_without_report"
+        .DaemonRestarted => "daemon_restarted"
+        .Cancelled => "cancelled"
+        .SpawnFailed => "spawn_failed"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+pub fn LostReason.from_wire(name: str) -> LostReason {
+    match name {
+        "exited_without_report" => .ExitedWithoutReport
+        "daemon_restarted" => .DaemonRestarted
+        "cancelled" => .Cancelled
+        "spawn_failed" => .SpawnFailed
+        _ => .Unrecognized
+    }
+}
+
+impl Wire for LostReason {
+    fn write(r: LostReason, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(r.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> LostReason fails { WireError } {
+        LostReason.from_wire(orch_unit_name(d, n, "LostReason")?)
+    }
+}
+
+pub fn AttentionKind.wire_name(k: AttentionKind) -> str {
+    match k {
+        .Question => "question"
+        .Reported => "reported"
+        .Waiting => "waiting"
+        .Stalled => "stalled"
+        .Starting => "starting"
+        .ExitedWithoutReport => "exited_without_report"
+        .IntegrationConflict => "integration_conflict"
+        .Unrecognized => "unrecognized"
+    }
+}
+
+pub fn AttentionKind.from_wire(name: str) -> AttentionKind {
+    match name {
+        "question" => .Question
+        "reported" => .Reported
+        "waiting" => .Waiting
+        "stalled" => .Stalled
+        "starting" => .Starting
+        "exited_without_report" => .ExitedWithoutReport
+        "integration_conflict" => .IntegrationConflict
+        _ => .Unrecognized
+    }
+}
+
+impl Wire for AttentionKind {
+    fn write(k: AttentionKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AttentionKind fails { WireError } {
+        AttentionKind.from_wire(orch_unit_name(d, n, "AttentionKind")?)
+    }
+}
+
+// ---- Enums with bodies, externally tagged.
+
+impl Wire for ControllerSpec {
+    fn write(c: ControllerSpec, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match c {
+            .None => w.write_str("none")?
+            .SelfSession => w.write_str("self_session")?
+            .Agent { provider_id, profile_id } => {
+                orch_open_variant(mut w, "agent")?
+                w.write_map_len(2)
+                orch_put_text(mut w, "provider_id", provider_id)?
+                orch_put_opt_id(mut w, "profile_id", profile_id)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ControllerSpec fails { WireError } {
+        let (name, body) = orch_variant(d, n, "ControllerSpec")?
+        match name {
+            "none" => {
+                orch_unit(d, body, name)?
+                .None
+            }
+            "self_session" => {
+                orch_unit(d, body, name)?
+                .SelfSession
+            }
+            "agent" => {
+                let b = orch_body(body, name)?
+                .Agent { provider_id: orch_req_text(d, b, "provider_id", 0)?, profile_id: orch_opt_id(d, b, "profile_id", 1)? }
+            }
+            _ => fail orch_unknown_variant(name, "one of `none`, `self_session`, `agent`")
+        }
+    }
+}
+
+impl Wire for IntegrationPlacement {
+    fn write(p: IntegrationPlacement, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match p {
+            .New => w.write_str("new")?
+            .Current => w.write_str("current")?
+            .Workspace(id) => {
+                orch_open_variant(mut w, "workspace")?
+                orch_write_id(mut w, id)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> IntegrationPlacement fails { WireError } {
+        let (name, body) = orch_variant(d, n, "IntegrationPlacement")?
+        match name {
+            "new" => {
+                orch_unit(d, body, name)?
+                .New
+            }
+            "current" => {
+                orch_unit(d, body, name)?
+                .Current
+            }
+            "workspace" => .Workspace(orch_as_id(d, orch_body(body, name)?, name)?)
+            _ => fail orch_unknown_variant(name, "one of `new`, `current`, `workspace`")
+        }
+    }
+}
+
+impl Wire for TaskDecision {
+    fn write(t: TaskDecision, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match t {
+            .Accept { note } => {
+                orch_open_variant(mut w, "accept")?
+                w.write_map_len(1)
+                orch_put_opt_text(mut w, "note", note)?
+            }
+            .Reject { feedback, retry } => {
+                orch_open_variant(mut w, "reject")?
+                w.write_map_len(2)
+                orch_put_text(mut w, "feedback", feedback)?
+                orch_put_bool(mut w, "retry", retry)?
+            }
+            .Cancel { kill } => {
+                orch_open_variant(mut w, "cancel")?
+                w.write_map_len(1)
+                orch_put_bool(mut w, "kill", kill)?
+            }
+            .Unrecognized => w.write_str("unrecognized")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> TaskDecision fails { WireError } {
+        let (name, body) = orch_variant(d, n, "TaskDecision")?
+        match name {
+            "accept" => .Accept { note: orch_opt_text(d, orch_body(body, name)?, "note", 0)? }
+            "reject" => {
+                let b = orch_body(body, name)?
+                .Reject { feedback: orch_req_text(d, b, "feedback", 0)?, retry: orch_req_bool(d, b, "retry", 1)? }
+            }
+            "cancel" => .Cancel { kill: orch_req_bool(d, orch_body(body, name)?, "kill", 0)? }
+            _ => {
+                orch_unit(d, body, name)?
+                .Unrecognized
+            }
+        }
+    }
+}
+
+impl Wire for AttemptPlacement {
+    fn write(p: AttemptPlacement, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match p {
+            .Worktree => w.write_str("worktree")?
+            .Integration => w.write_str("integration")?
+            .Same => w.write_str("same")?
+            .Workspace(id) => {
+                orch_open_variant(mut w, "workspace")?
+                orch_write_id(mut w, id)?
+            }
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AttemptPlacement fails { WireError } {
+        let (name, body) = orch_variant(d, n, "AttemptPlacement")?
+        match name {
+            "worktree" => {
+                orch_unit(d, body, name)?
+                .Worktree
+            }
+            "integration" => {
+                orch_unit(d, body, name)?
+                .Integration
+            }
+            "same" => {
+                orch_unit(d, body, name)?
+                .Same
+            }
+            "workspace" => .Workspace(orch_as_id(d, orch_body(body, name)?, name)?)
+            _ => fail orch_unknown_variant(name, "one of `worktree`, `integration`, `same`, `workspace`")
+        }
+    }
+}
+
+// ---- Structs
+
+impl Wire for Run {
+    fn write(r: Run, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(14)
+        orch_put_id(mut w, "id", r.id)?
+        orch_put_id(mut w, "project_id", r.project_id)?
+        orch_put_text(mut w, "objective", r.objective)?
+        orch_put_text(mut w, "brief", r.brief)?
+        orch_put_u64(mut w, "brief_version", r.brief_version)?
+        orch_put_opt_id(mut w, "controller_session_id", r.controller_session_id)?
+        orch_put_opt_id(mut w, "integration_workspace_id", r.integration_workspace_id)?
+        orch_put_opt_text(mut w, "base", r.base)?
+        orch_put_opt_id(mut w, "parent_attempt_id", r.parent_attempt_id)?
+        orch_put_name(mut w, "status", r.status.wire_name())?
+        orch_put_u64(mut w, "revision", r.revision)?
+        orch_put_ts(mut w, "created_at", r.created_at)?
+        orch_put_ts(mut w, "updated_at", r.updated_at)?
+        orch_put_opt_ts(mut w, "closed_at", r.closed_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Run fails { WireError } {
+        Run {
+            id: orch_req_id(d, n, "id", 0)?
+            project_id: orch_req_id(d, n, "project_id", 1)?
+            objective: orch_req_text(d, n, "objective", 2)?
+            brief: orch_req_text(d, n, "brief", 3)?
+            brief_version: orch_req_u64(d, n, "brief_version", 4)?
+            controller_session_id: orch_opt_id(d, n, "controller_session_id", 5)?
+            integration_workspace_id: orch_opt_id(d, n, "integration_workspace_id", 6)?
+            base: orch_opt_text(d, n, "base", 7)?
+            parent_attempt_id: orch_opt_id(d, n, "parent_attempt_id", 8)?
+            status: RunStatus.read(d, orch_req(d, n, "status", 9)?)?
+            revision: orch_req_u64(d, n, "revision", 10)?
+            created_at: orch_req_ts(d, n, "created_at", 11)?
+            updated_at: orch_req_ts(d, n, "updated_at", 12)?
+            closed_at: orch_opt_ts(d, n, "closed_at", 13)?
+        }
+    }
+}
+
+impl Wire for Task {
+    fn write(t: Task, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(14)
+        orch_put_id(mut w, "id", t.id)?
+        orch_put_id(mut w, "run_id", t.run_id)?
+        orch_put_text(mut w, "title", t.title)?
+        orch_put_text(mut w, "spec", t.spec)?
+        orch_put_text(mut w, "acceptance", t.acceptance)?
+        orch_put_ids(mut w, "after", t.after)?
+        orch_put_name(mut w, "mode", t.mode.wire_name())?
+        orch_put_bool(mut w, "allow_subruns", t.allow_subruns)?
+        orch_put_name(mut w, "status", t.status.wire_name())?
+        orch_put_u64(mut w, "attempts_used", t.attempts_used.to_u64())?
+        orch_put_u64(mut w, "revision", t.revision)?
+        orch_put_ts(mut w, "created_at", t.created_at)?
+        orch_put_ts(mut w, "updated_at", t.updated_at)?
+        orch_put_opt_text(mut w, "feedback", t.feedback)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Task fails { WireError } {
+        Task {
+            id: orch_req_id(d, n, "id", 0)?
+            run_id: orch_req_id(d, n, "run_id", 1)?
+            title: orch_req_text(d, n, "title", 2)?
+            spec: orch_req_text(d, n, "spec", 3)?
+            acceptance: orch_req_text(d, n, "acceptance", 4)?
+            after: orch_req_ids(d, n, "after", 5)?
+            mode: WorkMode.read(d, orch_req(d, n, "mode", 6)?)?
+            allow_subruns: orch_req_bool(d, n, "allow_subruns", 7)?
+            status: TaskStatus.read(d, orch_req(d, n, "status", 8)?)?
+            attempts_used: orch_req_u32(d, n, "attempts_used", 9)?
+            revision: orch_req_u64(d, n, "revision", 10)?
+            created_at: orch_req_ts(d, n, "created_at", 11)?
+            updated_at: orch_req_ts(d, n, "updated_at", 12)?
+            feedback: orch_def_opt_text(d, n, "feedback", 13)?
+        }
+    }
+}
+
+impl Wire for AttemptReport {
+    fn write(r: AttemptReport, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(7)
+        orch_put_name(mut w, "outcome", r.outcome.wire_name())?
+        orch_put_text(mut w, "summary", r.summary)?
+        orch_put_opt_text(mut w, "verification", r.verification)?
+        orch_put_opt_text(mut w, "result_path", r.result_path)?
+        orch_put_opt_text(mut w, "reported_head", r.reported_head)?
+        orch_put_bool(mut w, "dirty_at_report", r.dirty_at_report)?
+        orch_put_texts(mut w, "files_changed", r.files_changed)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AttemptReport fails { WireError } {
+        AttemptReport {
+            outcome: ReportOutcome.read(d, orch_req(d, n, "outcome", 0)?)?
+            summary: orch_req_text(d, n, "summary", 1)?
+            verification: orch_opt_text(d, n, "verification", 2)?
+            result_path: orch_opt_text(d, n, "result_path", 3)?
+            reported_head: orch_opt_text(d, n, "reported_head", 4)?
+            dirty_at_report: orch_req_bool(d, n, "dirty_at_report", 5)?
+            files_changed: orch_req_texts(d, n, "files_changed", 6)?
+        }
+    }
+}
+
+impl Wire for Attempt {
+    fn write(a: Attempt, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(17)
+        orch_put_id(mut w, "id", a.id)?
+        orch_put_id(mut w, "task_id", a.task_id)?
+        orch_put_u64(mut w, "n", a.n.to_u64())?
+        orch_put_opt_id(mut w, "session_id", a.session_id)?
+        orch_put_opt_id(mut w, "workspace_id", a.workspace_id)?
+        orch_put_opt_text(mut w, "branch", a.branch)?
+        orch_put_opt_text(mut w, "base_commit", a.base_commit)?
+        orch_put_text(mut w, "provider_id", a.provider_id)?
+        orch_put_opt_id(mut w, "profile_id", a.profile_id)?
+        orch_put_bool(mut w, "read_only", a.read_only)?
+        orch_put_name(mut w, "phase", a.phase.wire_name())?
+        orch_key(mut w, "outcome")?
+        match a.outcome {
+            .Some(o) => o.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_key(mut w, "lost_reason")?
+        match a.lost_reason {
+            .Some(r) => r.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_key(mut w, "report")?
+        match a.report {
+            .Some(r) => r.write(mut w)?
+            .None => w.write_nil()
+        }
+        orch_put_opt_text(mut w, "integrated_commit", a.integrated_commit)?
+        orch_put_ts(mut w, "created_at", a.created_at)?
+        orch_put_opt_ts(mut w, "settled_at", a.settled_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> Attempt fails { WireError } {
+        let outcome: Option<ReportOutcome> = match orch_opt(d, n, "outcome", 11)? {
+            .Some(v) => .Some(ReportOutcome.read(d, v)?)
+            .None => .None
+        }
+        let lost_reason: Option<LostReason> = match orch_opt(d, n, "lost_reason", 12)? {
+            .Some(v) => .Some(LostReason.read(d, v)?)
+            .None => .None
+        }
+        let report: Option<AttemptReport> = match orch_opt(d, n, "report", 13)? {
+            .Some(v) => .Some(AttemptReport.read(d, v)?)
+            .None => .None
+        }
+        Attempt {
+            id: orch_req_id(d, n, "id", 0)?
+            task_id: orch_req_id(d, n, "task_id", 1)?
+            n: orch_req_u32(d, n, "n", 2)?
+            session_id: orch_opt_id(d, n, "session_id", 3)?
+            workspace_id: orch_opt_id(d, n, "workspace_id", 4)?
+            branch: orch_opt_text(d, n, "branch", 5)?
+            base_commit: orch_opt_text(d, n, "base_commit", 6)?
+            provider_id: orch_req_text(d, n, "provider_id", 7)?
+            profile_id: orch_opt_id(d, n, "profile_id", 8)?
+            read_only: orch_req_bool(d, n, "read_only", 9)?
+            phase: AttemptPhase.read(d, orch_req(d, n, "phase", 10)?)?
+            outcome
+            lost_reason
+            report
+            integrated_commit: orch_opt_text(d, n, "integrated_commit", 14)?
+            created_at: orch_req_ts(d, n, "created_at", 15)?
+            settled_at: orch_opt_ts(d, n, "settled_at", 16)?
+        }
+    }
+}
+
+impl Wire for BoardEntry {
+    fn write(b: BoardEntry, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(6)
+        orch_put_id(mut w, "run_id", b.run_id)?
+        orch_put_text(mut w, "key", b.key)?
+        orch_put_text(mut w, "value_json", b.value_json)?
+        orch_put_u64(mut w, "version", b.version)?
+        orch_put_opt_id(mut w, "updated_by", b.updated_by)?
+        orch_put_ts(mut w, "updated_at", b.updated_at)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> BoardEntry fails { WireError } {
+        BoardEntry {
+            run_id: orch_req_id(d, n, "run_id", 0)?
+            key: orch_req_text(d, n, "key", 1)?
+            value_json: orch_req_text(d, n, "value_json", 2)?
+            version: orch_req_u64(d, n, "version", 3)?
+            updated_by: orch_opt_id(d, n, "updated_by", 4)?
+            updated_at: orch_req_ts(d, n, "updated_at", 5)?
+        }
+    }
+}
+
+impl Wire for AttentionItem {
+    fn write(a: AttentionItem, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(6)
+        orch_put_name(mut w, "kind", a.kind.wire_name())?
+        orch_put_opt_id(mut w, "task_id", a.task_id)?
+        orch_put_opt_id(mut w, "attempt_id", a.attempt_id)?
+        orch_put_opt_id(mut w, "message_id", a.message_id)?
+        orch_put_opt_text(mut w, "text", a.text)?
+        orch_key(mut w, "outcome")?
+        match a.outcome {
+            .Some(o) => o.write(mut w)?
+            .None => w.write_nil()
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> AttentionItem fails { WireError } {
+        let outcome: Option<ReportOutcome> = match orch_opt(d, n, "outcome", 5)? {
+            .Some(v) => .Some(ReportOutcome.read(d, v)?)
+            .None => .None
+        }
+        AttentionItem {
+            kind: AttentionKind.read(d, orch_req(d, n, "kind", 0)?)?
+            task_id: orch_opt_id(d, n, "task_id", 1)?
+            attempt_id: orch_opt_id(d, n, "attempt_id", 2)?
+            message_id: orch_opt_id(d, n, "message_id", 3)?
+            text: orch_opt_text(d, n, "text", 4)?
+            outcome
+        }
+    }
+}
+
+impl Wire for RunView {
+    fn write(v: RunView, mut w: msgpack.Writer) fails { msgpack.Error } {
+        w.write_map_len(5)
+        orch_key(mut w, "run")?
+        v.run.write(mut w)?
+        orch_key(mut w, "tasks")?
+        w.write_array_len(v.tasks.len().to_u32())
+        for t in v.tasks { t.write(mut w)? }
+        orch_key(mut w, "attempts")?
+        w.write_array_len(v.attempts.len().to_u32())
+        for a in v.attempts { a.write(mut w)? }
+        orch_key(mut w, "attention")?
+        w.write_array_len(v.attention.len().to_u32())
+        for a in v.attention { a.write(mut w)? }
+        orch_put_texts(mut w, "board_keys", v.board_keys)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> RunView fails { WireError } {
+        let tasks: Vec<Task> = []
+        for x in orch_items(d, orch_req(d, n, "tasks", 1)?, "tasks")? { tasks.push(Task.read(d, x)?) }
+        let attempts: Vec<Attempt> = []
+        for x in orch_items(d, orch_req(d, n, "attempts", 2)?, "attempts")? { attempts.push(Attempt.read(d, x)?) }
+        let attention: Vec<AttentionItem> = []
+        for x in orch_items(d, orch_req(d, n, "attention", 3)?, "attention")? { attention.push(AttentionItem.read(d, x)?) }
+        RunView {
+            run: Run.read(d, orch_req(d, n, "run", 0)?)?
+            tasks
+            attempts
+            attention
+            board_keys: orch_req_texts(d, n, "board_keys", 4)?
+        }
+    }
+}
+

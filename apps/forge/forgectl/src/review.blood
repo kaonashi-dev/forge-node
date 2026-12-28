@@ -1,0 +1,895 @@
+namespace forgectl
+
+// Forge Review from the command line, and the recall bench over known fixes.
+
+/// Lines a bench finding may sit from the expected one and still count.
+const HIT_SLACK: u32 = 3
+const STATUS_LIMIT: u32 = 20
+const CHECKS_CONFIG: str = ".forge/review/checks.toml"
+const MAX_CHECKS_CONFIG: u64 = 16 * 1024
+const MAX_EDITED_BYTES: u64 = 256 * 1024
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024
+const MAX_CORPUS_BYTES: u64 = 1024 * 1024
+
+priv fn review_id_of(mut app: App, raw: str) -> proto.Id needs { std.sys.Stdio } fails { Exit } {
+    match proto.Id.parse_strict(raw) {
+        .Some(id) => id
+        .None => fail app.usage("a review is named by its full id", ["forgectl", "review", "status"])
+    }
+}
+
+priv fn workspace_at(store: J, path: str) -> Option<J> needs { CommandHost } {
+    let resolved = canonical(path)
+    for w in store.list("workspaces") {
+        let wpath = w.str_at("path") ?? ""
+        if path_eq(wpath, path) { return .Some(w.clone()) }
+        if resolved is .Some(c) && canonical(wpath) == .Some(c.clone()) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+/// `--workspace`, else the checkout `FORGE_WORKSPACE` names.
+priv fn target_workspace(mut app: App, store: J, raw: Option<str>) -> J needs { CommandHost } fails { Exit } {
+    if raw.is_some() { return place_workspace(mut app, store, .None, raw)? }
+    let .Some(here) = std.sys.Env.var("FORGE_WORKSPACE") else {
+        fail app.usage("review needs --workspace outside a Forge session", ["forgectl", "workspace", "list"])
+    }
+    match workspace_at(store, here) {
+        .Some(w) => w.clone()
+        .None => fail app.fail(4, "not_found", "FORGE_WORKSPACE is not a known checkout", jobj([jf("path", jstr(here))]), next1(["forgectl", "workspace", "list"]))
+    }
+}
+
+priv fn workspace_id_of(w: J) -> proto.Id { j_id(w.at("id")) ?? proto.Id.none() }
+
+priv fn tier_of(raw: Option<str>) -> Option<proto.Tier> {
+    match raw {
+        .Some("quick") => .Some(.Quick)
+        .Some("standard") => .Some(.Standard)
+        .Some("deep") => .Some(.Deep)
+        _ => .None
+    }
+}
+
+priv fn hypotheses_of(names: Vec<str>) -> Vec<proto.Hypothesis> {
+    let out: Vec<proto.Hypothesis> = []
+    for name in names {
+        out.push(match proto.Hypothesis.from_name(name) {
+            .Some(h) => h.clone()
+            .None => proto.Hypothesis.named(name)
+        })
+    }
+    out
+}
+
+pub fn review_dispatch(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let sub: str = m.path.get_cloned(1) ?? ""
+    match sub {
+        "start" => review_start(mut app, mut client, m)?
+        "show" => {
+            let review_id = review_id_of(mut app, m.get("review") ?? "")?
+            match m.get("diagram") {
+                .None => {
+                    let a = call(mut app, mut client, .GetReview { review_id }, false)?
+                    let shown = flatten(a.body)
+                    if answer_response(a) is .Some(.Review { run, findings, .. }) {
+                        shown.set("report", review_report(run, findings))
+                    }
+                    app.print_ok(shown)
+                }
+                .Some(kind) => {
+                    let diagram_kind: proto.DiagramKind = match kind { "sequence" => .Sequence, "er" => .Er, "class" => .Class, _ => .Flow }
+                    let a = call(mut app, mut client, .GetReviewDiagram { review_id, kind: diagram_kind }, false)?
+                    let .Some(.ReviewDiagram(diagram)) = answer_response(a) else {
+                        fail app.fail(1, "internal", "GetReviewDiagram was not understood", jobj([]), [])
+                    }
+                    let .Some(d) = diagram else {
+                        fail app.fail(4, "not_found", "the reviewed change gives no such diagram", jobj([jf("review_id", jid(review_id))]), [])
+                    }
+                    if m.get("format") == .Some("mermaid") {
+                        if app.json {
+                            app.print_ok(jobj([jf("mermaid", jstr(d.to_mermaid()))]))
+                        } else {
+                            out_line(d.to_mermaid())
+                        }
+                    } else {
+                        app.print_ok(flatten(a.body))
+                    }
+                }
+            }
+        }
+        "status" => {
+            let store = load_store(mut app, mut client)?
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let a = call(mut app, mut client, .ListReviews { workspace_id: workspace_id_of(w), limit: STATUS_LIMIT }, false)?
+            app.print_ok(jobj([jf("reviews", flatten(a.body))]))
+        }
+        "cancel" => {
+            let review_id = review_id_of(mut app, m.get("review") ?? "")?
+            let a = call(mut app, mut client, .CancelReview { review_id }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "rules" => {
+            let store = load_store(mut app, mut client)?
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let a = call(mut app, mut client, .GetReviewConfig { workspace_id: workspace_id_of(w) }, false)?
+            let (variant, settings) = event_kind(a.body)
+            if variant != "ReviewConfig" {
+                fail app.fail(1, "internal", "GetReviewConfig was not understood", jobj([]), [])
+            }
+            let errors: Vec<str> = []
+            for e in settings.list("errors") { errors.push(e.as_str() ?? "") }
+            if errors.is_empty() {
+                app.print_ok(settings)
+                return
+            }
+            fail app.fail(1, "review_rules_invalid", std.text.join(errors, "; "), settings, [])
+        }
+        "stats" => {
+            let workspace_id: Option<proto.Id> = match m.get("workspace") {
+                .Some(raw) => {
+                    let store = load_store(mut app, mut client)?
+                    .Some(workspace_id_of(target_workspace(mut app, store, .Some(raw))?))
+                }
+                .None => .None
+            }
+            let a = call(mut app, mut client, .GetReviewStats { workspace_id }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "fix-loop" => fix_loop(mut app, mut client, m)?
+        "checks" => checks(mut app, mut client, m)?
+        "kb" => kb(mut app, mut client, m)?
+        "graph" => graph(mut app, mut client, m)?
+        "bench" => bench(mut app, mut client, m)?
+        _ => ()
+    }
+}
+
+priv fn review_start(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let store = load_store(mut app, mut client)?
+    let w = target_workspace(mut app, store, m.get("workspace"))?
+    let provider = m.get("provider")
+    let profile_id: Option<proto.Id> = .None
+    if m.get("profile") is .Some(raw) {
+        let matched: Vec<J> = []
+        for p in store.list("agent_profiles") {
+            let by_provider = match provider {
+                .Some(id) => p.str_at("provider_id") == .Some(id.clone())
+                .None => true
+            }
+            if by_provider && (p.str_at("id") == .Some(raw.clone()) || ascii_eq_ignore_case(p.str_at("name") ?? "", raw)) { matched.push(p.clone()) }
+        }
+        if matched.is_empty() {
+            fail app.fail(4, "not_found", "review profile not found for provider", jobj([jf("profile", jstr(raw)), jf("provider", jopt_str(provider))]), next1(["forgectl", "providers"]))
+        }
+        if matched.len() > 1 {
+            fail app.usage("ambiguous review profile; pass --provider or a profile UUID", ["forgectl", "review", "start", "--help"])
+        }
+        provider = matched[0].str_at("provider_id")
+        profile_id = j_id(matched[0].at("id"))
+    }
+    let workspace_id = workspace_id_of(w)
+    let target: proto.ReviewTarget = match m.u64_of("pr") {
+        .Some(number) => .PullRequest { workspace_id, number: number.to_u32(), base: m.get("base") }
+        .None => .Workspace { workspace_id, base: m.get("base") }
+    }
+    let count: Option<u8> = match m.u64_of("reviewers") {
+        .Some(n) => .Some(n.to_u8())
+        .None => .None
+    }
+    let start: proto.Request = .StartReview {
+        target
+        tier: tier_of(m.get("tier"))
+        provider
+        profile_id
+        preset: m.get("preset")
+        instructions: m.get("instructions")
+        model: m.get("model")
+        effort: m.get("effort")
+        reviewers: proto.ReviewerOptions { reference: m.get("reference"), count, hypotheses: hypotheses_of(m.all("hypotheses")) }
+    }
+    if !m.flag("wait") {
+        let a = call(mut app, mut client, start, true)?
+        app.print_ok(flatten(a.body))
+        return
+    }
+    let (run, findings) = run_to_end(mut app, mut client, start, false)?
+    print_finished(mut app, run, findings)?
+}
+
+/// What a person reads first: the verdict line, each hypothesis explored and what it found, and
+/// the scope the reviewers were told not to report.
+pub fn review_report(run: proto.ReviewRun, findings: Vec<proto.Finding>) -> J {
+    let hypotheses: Vec<J> = []
+    let completed = run.status == .Completed
+    for explored in proto.explored(run.coverage, findings) {
+        let outcome: str = match explored.uncovered {
+            .Some(why) => "not explored: $why"
+            .None => if explored.findings == 0 {
+                if completed { "explored, no findings" } else { "not explored: the review did not complete" }
+            } else {
+                "found"
+            }
+        }
+        hypotheses.push(jobj([jf("hypothesis", jstr(explored.hypothesis.name())), jf("reason", jstr(explored.reason)), jf("findings", ju64(explored.findings)), jf("outcome", jstr(outcome))]))
+    }
+    jobj([
+        jf("verdict", if completed { jstr(proto.headline(findings)) } else { .Null })
+        jf("hypotheses", .Arr(hypotheses))
+        jf("acknowledged_scope", jopt_str(run.coverage.acknowledged_scope))
+    ])
+}
+
+/// Start a review and block until it ends; events queued from the request on cannot be missed.
+priv fn run_to_end(mut app: App, mut client: Client, start: proto.Request, cancel_at_deadline: bool) -> (proto.ReviewRun, Vec<proto.Finding>) needs { CommandHost } fails { Exit } {
+    let until = after_ns(app.review_ns)
+    let a = call(mut app, mut client, start, true)?
+    let (variant, body) = event_kind(a.body)
+    if variant != "ReviewStarted" { fail app.fail(1, "internal", "StartReview was not understood", jobj([]), []) }
+    let review_id = j_id(body.at("review_id")) ?? proto.Id.none()
+    let woke = await_event(mut app, mut client, until, { e =>
+        let (kind, payload) = event_kind(e)
+        let status = payload.at("run").str_at("status") ?? ""
+        kind == "ReviewUpdated" && id_eq(payload.at("run").at("id"), review_id) && status != "Queued" && status != "Running"
+    })?
+    if woke.is_none() {
+        if cancel_at_deadline {
+            let _ = try client.request(.CancelReview { review_id }, app.timeout_ns)
+        }
+        fail app.fail(124, "timeout", "the review is still running", jobj([jf("review_id", jid(review_id))]), next1(["forgectl", "review", "show", review_id.text()]))
+    }
+    let got = call(mut app, mut client, .GetReview { review_id }, false)?
+    match answer_response(got) {
+        .Some(.Review { run, findings, .. }) => (run.clone(), findings.clone())
+        _ => fail app.fail(1, "internal", "GetReview was not understood", jobj([]), [])
+    }
+}
+
+priv fn print_finished(mut app: App, run: proto.ReviewRun, findings: Vec<proto.Finding>) needs { CommandHost } fails { Exit } {
+    let run_j = to_json(run)
+    if run.status == .Completed {
+        app.print_ok(jobj([jf("run", run_j), jf("findings", to_json(findings)), jf("report", review_report(run, findings))]))
+        return
+    }
+    fail app.fail(1, "review_failed", run.error ?? "the review did not complete", jobj([jf("run", run_j)]), next1(["forgectl", "review", "show", run.id.text()]))
+}
+
+// ---- The codebase graph
+
+priv fn graph_question(mut app: App, m: Matches) -> proto.GraphQuery needs { std.sys.Stdio } fails { Exit } {
+    let help = ["forgectl", "review", "graph", "query", "--help"]
+    let names = m.all("names")
+    let first: str = names.get_cloned(0) ?? ""
+    if m.flag("path") {
+        if names.len() == 2 { return .Path(names[0].clone(), names[1].clone()) }
+        fail app.usage("--path takes two functions", help)
+    }
+    if names.len() != 1 { fail app.usage("the question takes one name", help) }
+    if m.flag("callers") { return .Callers(first) }
+    if m.flag("callees") { return .Callees(first) }
+    if m.flag("similar") { return .Similar(first) }
+    if m.flag("imports") { return .Imports(first) }
+    if m.flag("external_calls") { return .ExternalCalls(first) }
+    fail app.usage("say which question: --callers, --callees, --similar, --path, --imports or --external-calls", help)
+}
+
+/// A read that found no graph yet started the project's first build; a CLI waits for it with a
+/// synchronous rebuild instead of the event.
+priv fn graph_read(mut app: App, mut client: Client, workspace_id: proto.Id, req: proto.Request) -> Answer needs { CommandHost } fails { Exit } {
+    let a = call(mut app, mut client, req.clone(), false)?
+    if a.body.as_str() != .Some("GraphIndexing") { return a }
+    let _ = call(mut app, mut client, .RebuildGraph { workspace_id, full: false }, true)?
+    call(mut app, mut client, req, false)?
+}
+
+priv fn graph(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let store = load_store(mut app, mut client)?
+    let sub: str = m.path.get_cloned(2) ?? ""
+    let response: J = match sub {
+        "rebuild" => {
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let a = call(mut app, mut client, .RebuildGraph { workspace_id: workspace_id_of(w), full: m.flag("full") }, true)?
+            flatten(a.body)
+        }
+        "query" => {
+            let query = graph_question(mut app, m)?
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let id = workspace_id_of(w)
+            let a = graph_read(mut app, mut client, id, .QueryGraph { workspace_id: id, query })?
+            jobj([jf("nodes", flatten(a.body)), jf("source", jstr("daemon"))])
+        }
+        _ => {
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let id = workspace_id_of(w)
+            let format: proto.GraphFormat = if m.get("format") == .Some("mermaid") { .Mermaid } else { .Dot }
+            let a = graph_read(mut app, mut client, id, .ExportGraph { workspace_id: id, format })?
+            let text = flatten(a.body)
+            if !app.json {
+                out_line(text.as_str() ?? "")
+                return
+            }
+            jobj([jf("text", text)])
+        }
+    }
+    app.print_ok(response)
+}
+
+/// `review graph query` with no daemon. The checkout's `cache.bin` is the codebase graph's own
+/// encoding, which this build does not carry, so a readable cache still ends in a refusal.
+pub fn offline_graph_query(mut app: App, m: Matches) needs { CommandHost } fails { Exit } {
+    let _ = graph_question(mut app, m)?
+    let next = next1(["forgectl", "review", "graph", "rebuild"])
+    let here: str = match std.sys.Env.var("FORGE_WORKSPACE") {
+        .Some(p) => p.clone()
+        .None => match current_dir() {
+            .Some(d) => d.clone()
+            .None => fail app.fail(3, "unreachable", "the daemon is unreachable and there is no checkout", jobj([]), next)
+        }
+    }
+    let top: str = match git_text(here, ["rev-parse", "--show-toplevel"]) {
+        .Ok(out) => out.trim()
+        .Err(e) => fail app.fail(3, "unreachable", "the daemon is unreachable and $e", jobj([]), next)
+    }
+    let _ = match git_text(top, ["rev-parse", "HEAD"]) {
+        .Ok(out) => out.trim()
+        .Err(e) => fail app.fail(1, "no_graph", e, jobj([]), next)
+    }
+    let cache = std.path.join(top, ".forge/review/graph/cache.bin")
+    let read: Result<Capped, std.sys.IoError> = try read_capped(cache, MAX_CACHE_BYTES)
+    match read {
+        .Err(e) => fail app.fail(1, "no_graph", "the daemon is unreachable and cache.bin cannot be read: ${io_text(e)}", jobj([]), next)
+        .Ok(c) => if c.truncated { fail app.fail(1, "no_graph", "cache.bin is over its budget", jobj([]), next) }
+    }
+    fail app.fail(1, "not_available", "the codebase graph is not available in this build; run the query with the daemon running", jobj([]), next)
+}
+
+// ---- The fix loop, sandbox checks and the knowledge base
+
+/// A yes on the terminal; false when the person said anything else.
+priv fn confirm(question: str) -> bool needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(question)
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = (try std.sys.Stdio.read_in(mut chunk)).ok() ?? 0
+        if n == 0 { break }
+        line.push_bytes(chunk.view_of())
+        if index_of(line.to_str() ?? "", "\n").is_some() { break }
+    }
+    let text = (line.to_str() ?? "")
+    let first: str = match index_of(text, "\n") {
+        .Some(at) => text[0..at].clone()
+        .None => text.clone()
+    }
+    let answer = first.trim()
+    answer == "y" || answer == "Y" || answer == "yes"
+}
+
+priv fn stdin_is_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) }
+
+priv fn fix_loop(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let max_iters: u32 = (m.u64_of("max_iters") ?? 3).to_u32()
+    let review_id: proto.Id = match m.get("review") {
+        .Some(raw) => review_id_of(mut app, raw)?
+        .None => {
+            let store = load_store(mut app, mut client)?
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let a = call(mut app, mut client, .ListReviews { workspace_id: workspace_id_of(w), limit: STATUS_LIMIT }, false)?
+            let .Some(.Reviews(runs)) = answer_response(a) else {
+                fail app.fail(1, "internal", "ListReviews was not understood", jobj([]), [])
+            }
+            let found: Option<proto.Id> = .None
+            for run in runs {
+                if run.status == .Completed && run.target is .Workspace { .. } {
+                    found = .Some(run.id)
+                    break
+                }
+            }
+            match found {
+                .Some(id) => id
+                .None => fail app.fail(4, "not_found", "the workspace has no completed review", jobj([]), next1(["forgectl", "review", "start"]))
+            }
+        }
+    }
+    let a = call(mut app, mut client, .GetReview { review_id }, false)?
+    let .Some(.Review { findings, .. }) = answer_response(a) else {
+        fail app.fail(1, "internal", "GetReview was not understood", jobj([]), [])
+    }
+    let standing: u64 = 0
+    for f in findings { if f.is_standing() { standing += 1 } }
+    if !m.flag("yes") {
+        if !stdin_is_terminal() {
+            fail app.usage("the fix loop launches writable agents: confirm on a terminal or pass --yes", ["forgectl", "review", "fix-loop", "--yes"])
+        }
+        if !confirm("Send $standing finding(s) to a new writable agent and review again, up to $max_iters time(s)? [y/N] ") {
+            fail app.fail(1, "declined", "the fix loop was not started", jobj([]), [])
+        }
+    }
+    let started = call(mut app, mut client, .StartFixLoop { review_id, max_iterations: .Some(max_iters), provider: .None, profile_id: .None }, true)?
+    app.print_ok(jobj([jf("started", flatten(started.body)), jf("review_id", jid(review_id)), jf("findings", ju64(standing)), jf("max_iterations", ju64(max_iters.to_u64()))]))
+}
+
+priv fn hex_of(raw: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+priv fn approve_sandbox(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let store = load_store(mut app, mut client)?
+    let w = target_workspace(mut app, store, m.get("workspace"))?
+    let path = std.path.join(w.str_at("path") ?? "", CHECKS_CONFIG)
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    let size = match st {
+        .Ok(s) => s.len
+        .Err(e) => fail app.fail(4, "not_found", "$path: ${io_text(e)}", jobj([]), [])
+    }
+    if size > MAX_CHECKS_CONFIG {
+        fail app.fail(1, "invalid_request", "$CHECKS_CONFIG is over $MAX_CHECKS_CONFIG bytes", jobj([]), [])
+    }
+    let read: Result<Capped, std.sys.IoError> = try read_capped(path, MAX_CHECKS_CONFIG)
+    let text: str = match read {
+        .Ok(c) => match utf8(c.bytes) {
+            .Some(t) => t.clone()
+            .None => fail app.fail(4, "not_found", "$path: stream did not contain valid UTF-8", jobj([]), [])
+        }
+        .Err(e) => fail app.fail(4, "not_found", "$path: ${io_text(e)}", jobj([]), [])
+    }
+    let file_hash = hex_of(std.crypto.sha256(std.bytes.of_str(text)))
+    if !m.flag("yes") {
+        if !stdin_is_terminal() {
+            fail app.usage("approving checks.toml lets every deep review run its commands: confirm on a terminal or pass --yes", ["forgectl", "review", "checks", "approve", "--yes"])
+        }
+        err_line("$path:\n\n$text")
+        if !confirm("Run these commands in the sandbox for this project's reviews? [y/N] ") {
+            fail app.fail(1, "declined", "checks.toml was not approved", jobj([]), [])
+        }
+    }
+    let workspace_id = workspace_id_of(w)
+    let _ = call(mut app, mut client, .ApproveSandboxChecks { workspace_id, file_hash: file_hash.clone() }, true)?
+    app.print_ok(jobj([jf("workspace_id", jid(workspace_id)), jf("file_hash", jstr(file_hash))]))
+}
+
+priv fn checks(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let sub: str = m.path.get_cloned(2) ?? ""
+    let run: J = match sub {
+        "approve" => {
+            approve_sandbox(mut app, mut client, m)?
+            return
+        }
+        "results" => {
+            let a = call(mut app, mut client, .GetSandboxChecks { sandbox_run_id: m.get("id") ?? "" }, false)?
+            let (variant, body) = event_kind(a.body)
+            if variant != "SandboxChecks" {
+                fail app.fail(1, "internal", "GetSandboxChecks was not understood", jobj([]), [])
+            }
+            body
+        }
+        _ => {
+            let store = load_store(mut app, mut client)?
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let until = after_ns(app.review_ns)
+            let a = call(mut app, mut client, .RunSandboxChecks { workspace_id: workspace_id_of(w), target: m.get("target") }, true)?
+            let (variant, body) = event_kind(a.body)
+            if variant != "SandboxChecksStarted" {
+                fail app.fail(1, "internal", "RunSandboxChecks was not understood", jobj([]), [])
+            }
+            let id = body.str_at("sandbox_run_id") ?? ""
+            let woke = await_event(mut app, mut client, until, { e =>
+                let (kind, payload) = event_kind(e)
+                kind == "SandboxChecksFinished" && payload.str_at("id") == .Some(id.clone())
+            })?
+            match woke {
+                .Some(e) => event_kind(e).1
+                .None => fail app.fail(124, "timeout", "the sandbox is still running", jobj([jf("sandbox_run_id", jstr(id))]), next1(["forgectl", "review", "checks", "results", id]))
+            }
+        }
+    }
+    if sandbox_failed(run) {
+        let id = run.str_at("id") ?? ""
+        fail app.fail(1, "sandbox_failed", run.str_at("error") ?? "a target failed", run, next1(["forgectl", "review", "checks", "results", id]))
+    }
+    app.print_ok(run)
+}
+
+/// `SandboxRun::failed`: an error, or a target that did not exit 0.
+priv fn sandbox_failed(run: J) -> bool {
+    if !run.at("error").is_null() { return true }
+    for t in run.list("targets") {
+        if t.at("exit_code").as_i64() != .Some(0) { return true }
+    }
+    false
+}
+
+priv fn kb_files(mut app: App, mut client: Client, workspace_id: proto.Id) -> Vec<J> needs { CommandHost } fails { Exit } {
+    let a = call(mut app, mut client, .GetKb { workspace_id }, false)?
+    let (variant, files) = event_kind(a.body)
+    if variant != "Kb" { fail app.fail(1, "internal", "GetKb was not understood", jobj([]), []) }
+    files.items()
+}
+
+priv fn kb(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let store = load_store(mut app, mut client)?
+    let sub: str = m.path.get_cloned(2) ?? ""
+    match sub {
+        "show" => {
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let files = kb_files(mut app, mut client, workspace_id_of(w))?
+            match m.get("file") {
+                .None => app.print_ok(jobj([jf("files", .Arr(files))]))
+                .Some(name) => {
+                    for f in files {
+                        if f.str_at("file") == .Some(name.clone()) {
+                            app.print_ok(f.clone())
+                            return
+                        }
+                    }
+                    fail app.fail(4, "not_found", "no knowledge-base file $name", jobj([]), next1(["forgectl", "review", "kb", "show"]))
+                }
+            }
+        }
+        "export" => {
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let a = call(mut app, mut client, .ExportKb { workspace_id: workspace_id_of(w) }, false)?
+            let (variant, body) = event_kind(a.body)
+            if variant != "KbExport" { fail app.fail(1, "internal", "ExportKb was not understood", jobj([]), []) }
+            let text = body.as_str() ?? ""
+            match m.get("output") {
+                .Some(path) => {
+                    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+                    if wrote is .Err(e) { fail app.fail(1, "io", "cannot write $path: ${io_text(e)}", jobj([]), []) }
+                    app.print_ok(jobj([jf("output", jstr(path)), jf("bytes", ju64(text.len()))]))
+                }
+                .None => if app.json { app.print_ok(jobj([jf("text", jstr(text))])) } else { out_text(text) }
+            }
+        }
+        _ => {
+            let file = m.get("file") ?? ""
+            if file != "context.md" && file != "architecture.md" && file != "patterns.json" {
+                fail app.usage("$file is derived from feedback; edit context.md, architecture.md or patterns.json", ["forgectl", "review", "kb", "show"])
+            }
+            let w = target_workspace(mut app, store, m.get("workspace"))?
+            let workspace_id = workspace_id_of(w)
+            let current: str = ""
+            for f in kb_files(mut app, mut client, workspace_id)? {
+                if f.str_at("file") == .Some(file.clone()) {
+                    current = f.str_at("content") ?? ""
+                    break
+                }
+            }
+            let edited: Result<str, str> = if m.flag("stdin") {
+                match read_capped_stdin(MAX_EDITED_BYTES) {
+                    .Ok(t) => .Ok(t.clone())
+                    .Err(_) => .Err("input is over 256 KiB")
+                }
+            } else {
+                edit_in_editor(file, current)
+            }
+            let text: str = match edited {
+                .Ok(t) => t.clone()
+                .Err(error) => fail app.fail(1, "editor_failed", error, jobj([jf("file", jstr(file))]), [])
+            }
+            if text == current {
+                app.print_ok(jobj([jf("file", jstr(file)), jf("changed", .Bool(false))]))
+                return
+            }
+            let _ = call(mut app, mut client, .UpdateKbEntry { workspace_id, file: file.clone(), content: text }, true)?
+            app.print_ok(jobj([jf("file", jstr(file)), jf("changed", .Bool(true))]))
+        }
+    }
+}
+
+/// `text` in a private temp file, opened in the person's editor; what it holds after.
+priv fn edit_in_editor(name: str, text: str) -> Result<str, str> needs { CommandHost } {
+    let editor: str = match std.sys.Env.var_non_empty("VISUAL") {
+        .Some(e) => e.clone()
+        .None => match std.sys.Env.var_non_empty("EDITOR") {
+            .Some(e) => e.clone()
+            .None => {
+                let exe = current_exe()
+                let parent: str = match index_of_last(exe, "/") {
+                    .Some(at) => exe[0..at].clone()
+                    .None => "."
+                }
+                let sibling = std.path.join(parent, "forge-editor")
+                if !is_file(sibling) { return .Err("set $$VISUAL or $$EDITOR") }
+                sibling
+            }
+        }
+    }
+    let base: str = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = std.path.join(base, "forge-kb-${std.sys.Process.pid()}-${now_ns()}")
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 448)
+    if made is .Err(e) { return .Err(io_text(e)) }
+    let path = std.path.join(dir, name.replace("/", "_"))
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    if wrote is .Err(e) { return .Err(io_text(e)) }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "$editor \"$$1\"")
+    std.sys.arg(mut cmd, "forge-kb-edit")
+    std.sys.arg(mut cmd, path)
+    let ran: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })
+    let status: Result<std.sys.Exit, std.sys.IoError> = match move ran {
+        .Ok(child) => try child.wait()
+        .Err(e) => return .Err("cannot start $editor: ${io_text(e)}")
+    }
+    let read: Result<Capped, std.sys.IoError> = try read_capped(path, MAX_EDITED_BYTES)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    match status {
+        .Ok(s) => if !(s is .Code { code: 0 }) { return .Err("$editor exited with ${exit_text(s)}") }
+        .Err(e) => return .Err(io_text(e))
+    }
+    match read {
+        .Err(e) => .Err(io_text(e))
+        .Ok(c) => {
+            if c.truncated { return .Err("$name is over ${MAX_EDITED_BYTES / 1024} KiB") }
+            match utf8(c.bytes) {
+                .Some(t) => .Ok(t.clone())
+                .None => .Err(utf8_error_text(c.bytes))
+            }
+        }
+    }
+}
+
+/// `ExitStatus`'s `Display`.
+priv fn exit_text(s: std.sys.Exit) -> str {
+    match s {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => "signal: $number"
+        .Unknown => "exit status: unknown"
+    }
+}
+
+pub fn index_of_last(s: str, pat: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < s.len() {
+        let rest: str = s[from..].clone()
+        let .Some(at) = index_of(rest, pat) else { break }
+        found = .Some(from + at)
+        from = from + at + 1
+    }
+    found
+}
+
+// ---- The recall bench
+
+priv struct Case {
+    clean: bool
+    concepts: Vec<str>
+    related: Vec<str>
+    patch: Option<str>
+    id: str
+    commit: str
+    path: str
+    line: u32
+    note: str
+}
+
+priv fn toml_str(v: toml.Value, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(.Str { v: s }) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn toml_strs(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get(key) is .Some(.Array { items }) {
+        for item in items {
+            if item is .Str { v: s } { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+/// The corpus: an optional `repo`, then `[[case]]` tables; a malformed case is refused whole.
+priv fn parse_corpus(text: str) -> Result<(Option<str>, Vec<Case>), str> {
+    let parsed: Result<toml.Value, toml.Error> = try toml.parse(text)
+    let doc = match parsed {
+        .Ok(v) => v.clone()
+        .Err(e) => return .Err("TOML parse error at line ${e.line}, column ${e.col}\n${e.msg}")
+    }
+    let cases: Vec<Case> = []
+    if doc.get("case") is .Some(.Array { items }) {
+        for item in items {
+            let .Some(id) = toml_str(item, "id") else { return .Err("missing field `id`") }
+            let .Some(commit) = toml_str(item, "commit") else { return .Err("missing field `commit`") }
+            let .Some(path) = toml_str(item, "path") else { return .Err("missing field `path`") }
+            let line: u32 = match item.get("line") {
+                .Some(.Int { v }) => v.to_u32()
+                _ => return .Err("missing field `line`")
+            }
+            let clean = match item.get("clean") {
+                .Some(.Bool { v }) => v
+                _ => false
+            }
+            cases.push(Case { clean, concepts: toml_strs(item, "concepts"), related: toml_strs(item, "related"), patch: toml_str(item, "patch"), id, commit, path, line, note: toml_str(item, "note") ?? "" })
+        }
+    }
+    .Ok((toml_str(doc, "repo"), cases))
+}
+
+priv fn matches_concepts(concepts: Vec<str>, description: str) -> bool {
+    let text = ascii_lower(description)
+    for group in concepts {
+        let any = false
+        for term in group.split("|") {
+            if !term.is_empty() && index_of(text, ascii_lower(term)).is_some() { any = true }
+        }
+        if !any { return false }
+    }
+    true
+}
+
+priv fn ratio(n: u64, total: u64) -> J {
+    if total == 0 { return .Null }
+    jf64(n.to_f64() / total.to_f64())
+}
+
+priv fn bench(mut app: App, mut client: Client, m: Matches) needs { CommandHost } fails { Exit } {
+    let corpus = m.get("corpus") ?? ""
+    let repeat = m.u64_of("repeat") ?? 1
+    let reviewers: Option<u8> = match m.u64_of("reviewers") {
+        .Some(n) => .Some(n.to_u8())
+        .None => .None
+    }
+    let help = next1(["forgectl", "review", "bench", "--help"])
+    let read: Result<Capped, std.sys.IoError> = try read_capped(corpus, MAX_CORPUS_BYTES)
+    let capped = match read {
+        .Ok(c) => c
+        .Err(e) => fail app.fail(2, "usage", "cannot read the corpus: ${io_text(e)}", jobj([jf("corpus", jstr(corpus))]), help)
+    }
+    if capped.truncated {
+        fail app.fail(2, "usage", "the corpus is over ${MAX_CORPUS_BYTES / 1024} KiB", jobj([jf("corpus", jstr(corpus))]), help)
+    }
+    let .Some(text) = utf8(capped.bytes) else {
+        fail app.fail(2, "usage", "the corpus is not UTF-8: ${utf8_error_text(capped.bytes)}", jobj([jf("corpus", jstr(corpus))]), help)
+    }
+    let (repo_field, cases) = match parse_corpus(text) {
+        .Ok(parsed) => parsed
+        .Err(e) => fail app.fail(2, "usage", "invalid corpus: $e", jobj([jf("corpus", jstr(corpus))]), help)
+    }
+    let corpus_dir: str = match index_of_last(corpus, "/") {
+        .Some(at) => if at == 0 { "/" } else { corpus[0..at].clone() }
+        .None => "."
+    }
+    let repo: str = match repo_field {
+        .Some(r) => std.path.join(corpus_dir, r)
+        .None => match git_text(corpus_dir, ["rev-parse", "--show-toplevel"]) {
+            .Ok(top) => top.trim()
+            .Err(e) => fail app.fail(2, "usage", "the corpus is not inside a git repository: $e", jobj([jf("corpus", jstr(corpus))]), help)
+        }
+    }
+    let stamp = std.sys.Clock.now() / 1_000_000_000
+    let out: str = m.get("out") ?? "review-bench-$stamp"
+    let scratch = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "forge-kb-${std.sys.Process.pid()}-${now_ns()}")
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(scratch, 448)
+    if made is .Err(e) { fail app.fail(2, "usage", io_text(e), jobj([jf("corpus", jstr(corpus))]), help) }
+    let rows: Vec<J> = []
+    for index in 0..cases.len() {
+        let c = cases[index].clone()
+        for attempt in 1..repeat + 1 {
+            let started = now_ns()
+            let worktree = std.path.join(scratch, "case-$index-$attempt")
+            let ran: Result<(proto.ReviewRun, Vec<proto.Finding>), str> = bench_case(mut app, mut client, repo, worktree, c, reviewers)
+            let row: J = match ran {
+                .Ok((run, findings)) => {
+                    let actionable: u64 = 0
+                    let hit_any = false
+                    for f in findings {
+                        if f.is_to_fix() {
+                            actionable += 1
+                            let near = match f.line {
+                                .Some(l) => (if l > c.line { l - c.line } else { c.line - l }) <= HIT_SLACK
+                                .None => false
+                            }
+                            if f.path == c.path && near && matches_concepts(c.concepts, "${f.title} ${f.body}") { hit_any = true }
+                        }
+                    }
+                    let hit = if c.clean { actionable == 0 } else { hit_any }
+                    jobj([jf("completed", .Bool(run.status == .Completed)), jf("actionable", ju64(actionable)), jf("id", jstr(c.id)), jf("hit", .Bool(hit)), jf("status", to_json(run.status)), jf("findings", ju64(findings.len())), jf("score", match run.score { .Some(x) => jf64(x.to_f64()), .None => .Null }), jf("error", jopt_str(run.error)), jf("review_id", jid(run.id))])
+                }
+                .Err(error) => jobj([jf("id", jstr(c.id)), jf("hit", .Bool(false)), jf("status", jstr("Error")), jf("findings", ju64(0)), jf("score", .Null), jf("error", jstr(error)), jf("review_id", .Null)])
+            }
+            let _ = git_text(repo, ["worktree", "remove", "--force", worktree.clone()])
+            row.set("attempt", ju64(attempt))
+            row.set("clean", .Bool(c.clean))
+            row.set("note", jstr(c.note))
+            row.set("duration_secs", jf64((now_ns() - started).to_f64() / 1_000_000_000.0))
+            rows.push(row)
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(scratch)
+    let valid: Vec<J> = []
+    for r in rows { if r.at("completed").as_bool() == .Some(true) { valid.push(r.clone()) } }
+    let errors = rows.len() - valid.len()
+    let bugs: u64 = 0
+    let hits: u64 = 0
+    let noisy: u64 = 0
+    for r in valid {
+        let clean = r.at("clean").as_bool() == .Some(true)
+        let hit = r.at("hit").as_bool() == .Some(true)
+        if !clean { bugs += 1 }
+        if !clean && hit { hits += 1 }
+        if clean && !hit { noisy += 1 }
+    }
+    let controls = valid.len() - bugs
+    let unstable: u64 = 0
+    let group: u64 = 0
+    while group * repeat < rows.len() {
+        let seen: Vec<str> = []
+        for k in group * repeat..(group + 1) * repeat {
+            if rows.get_view(k) is .Some(r) && r.at("completed").as_bool() == .Some(true) { seen.push(r.at("hit").compact()) }
+        }
+        let differs = false
+        for k in 1..seen.len() { if seen[k] != seen[k - 1] { differs = true } }
+        if differs { unstable += 1 }
+        group += 1
+    }
+    let times: Vec<f64> = []
+    for r in valid { if r.at("duration_secs").as_f64() is .Some(t) { times.push(t) } }
+    times.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let p95: J = .Null
+    if !times.is_empty() {
+        let rank = (times.len() * 95 + 99) / 100
+        p95 = jf64(times[if rank > 0 { rank - 1 } else { 0 }])
+    }
+    let recall = ratio(hits, bugs)
+    let report = jobj([jf("cases", .Arr(rows.clone())), jf("total", ju64(rows.len())), jf("bugs", ju64(bugs)), jf("hits", ju64(hits)), jf("recall", recall.clone()), jf("errors", ju64(errors)), jf("controls", ju64(controls)), jf("false_positive_rate", ratio(noisy, controls)), jf("unstable_cases", ju64(unstable)), jf("p95_seconds", p95)])
+    let markdown = "# Forge Review bench\n\nDefects found: $hits/$bugs · Noisy controls: $noisy/$controls · Errors: $errors · Unstable cases: $unstable\n\n| Case | Pass | Status | Findings | Score | Seconds |\n|---|---|---|---|---|---|\n"
+    for r in rows {
+        let seconds = r.at("duration_secs").as_f64() ?? 0.0
+        let whole = (seconds + 0.5).to_u64()
+        markdown.push("| ${r.str_at("id") ?? ""} | ${if r.at("hit").as_bool() == .Some(true) { "yes" } else { "no" }} | ${r.str_at("status") ?? ""} | ${r.at("findings").compact()} | ${r.at("score").compact()} | $whole |\n")
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.write(std.path.join(out, "report.json"), std.bytes.of_str(report.pretty()))?
+        std.sys.Fs.write(std.path.join(out, "report.md"), std.bytes.of_str(markdown))?
+    }
+    if wrote is .Err(e) { fail app.fail(1, "io", "cannot write the report: ${io_text(e)}", jobj([jf("out", jstr(out))]), []) }
+    app.print_ok(jobj([jf("out", jstr(out)), jf("total", ju64(rows.len())), jf("hits", ju64(hits)), jf("recall", recall), jf("errors", ju64(errors)), jf("controls", ju64(controls)), jf("noisy", ju64(noisy)), jf("unstable_cases", ju64(unstable))]))
+}
+
+/// Check out the fix's commit, reverse-apply the fix as an uncommitted change, and review it in
+/// a project of its own.
+priv fn bench_case(mut app: App, mut client: Client, repo: str, worktree: str, c: Case, reviewers: Option<u8>) -> Result<(proto.ReviewRun, Vec<proto.Finding>), str> needs { CommandHost } {
+    if git_text(repo, ["worktree", "add", "--detach", worktree.clone(), c.commit.clone()]) is .Err(e) { return .Err(e.clone()) }
+    let fix: str = match c.patch {
+        .Some(p) => p.clone()
+        .None => {
+            let args: Vec<str> = ["--literal-pathspecs", "diff", "${c.commit}^", c.commit.clone(), "--", c.path.clone()]
+            for r in c.related { args.push(r.clone()) }
+            match git_text(worktree, args) {
+                .Ok(d) => d.clone()
+                .Err(e) => return .Err(e.clone())
+            }
+        }
+    }
+    let patch = std.path.join(worktree, ".forge-bench.patch")
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(patch, std.bytes.of_str(fix))
+    if wrote is .Err(e) { return .Err(io_text(e)) }
+    let applied = if c.patch.is_some() { git_text(worktree, ["apply", "--unidiff-zero", patch.clone()]) } else { git_text(worktree, ["apply", "-R", patch.clone()]) }
+    let _ = try std.sys.Fs.remove(patch)
+    if applied is .Err(e) { return .Err(e.clone()) }
+    let added: Result<Answer, Exit> = try call(mut app, mut client, .AddProject { path: worktree.clone() }, true)
+    if added.is_err() { return .Err("AddProject failed") }
+    let loaded: Result<J, Exit> = try load_store(mut app, mut client)
+    let .Ok(store) = loaded else { return .Err("cannot load the store") }
+    let .Some(w) = workspace_at(store, worktree) else { return .Err("the worktree was not added") }
+    let start: proto.Request = .StartReview { target: .Workspace { workspace_id: workspace_id_of(w), base: .Some("HEAD") }, reviewers: proto.ReviewerOptions { count: reviewers } }
+    let result: Result<(proto.ReviewRun, Vec<proto.Finding>), Exit> = try run_to_end(mut app, mut client, start, true)
+    let _ = try call(mut app, mut client, .RemoveProject { project_id: j_id(w.at("project_id")) ?? proto.Id.none(), policy: .KillSessionsKeepWorktrees }, true)
+    match result {
+        .Ok(pair) => .Ok(pair.clone())
+        .Err(code) => .Err("review did not finish (exit ${code.code})")
+    }
+}

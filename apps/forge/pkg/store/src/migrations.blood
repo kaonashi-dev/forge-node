@@ -1,0 +1,623 @@
+namespace store
+
+pub const INITIAL_SCHEMA: str = r#"CREATE TABLE projects (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    root_path      TEXT NOT NULL UNIQUE,
+    git_root       TEXT,
+    created_at     TEXT NOT NULL,
+    last_opened_at TEXT NOT NULL
+);
+
+CREATE TABLE workspaces (
+    id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL REFERENCES projects(id),
+    kind           TEXT NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
+    branch         TEXT,
+    managed_by_app INTEGER NOT NULL,
+    created_at     TEXT NOT NULL
+);
+
+CREATE TABLE sessions (
+    id                TEXT PRIMARY KEY,
+    workspace_id      TEXT NOT NULL REFERENCES workspaces(id),
+    kind              TEXT NOT NULL,
+    role              TEXT NOT NULL,
+    parent_session_id TEXT REFERENCES sessions(id),
+    root_session_id   TEXT NOT NULL,
+    agent_provider_id TEXT,
+    user_title        TEXT,
+    terminal_title    TEXT,
+    last_state        TEXT NOT NULL,
+    last_exit_code    INTEGER,
+    created_at        TEXT NOT NULL,
+    ended_at          TEXT
+);
+
+CREATE TABLE context_envelopes (
+    id                TEXT PRIMARY KEY,
+    source_session_id TEXT NOT NULL REFERENCES sessions(id),
+    target_session_id TEXT REFERENCES sessions(id),
+    summary           TEXT,
+    instructions      TEXT,
+    artifacts_json    TEXT NOT NULL,
+    git_context_json  TEXT,
+    created_at        TEXT NOT NULL
+);
+
+CREATE TABLE provider_overrides (
+    provider_id     TEXT PRIMARY KEY,
+    executable_path TEXT NOT NULL
+);
+
+CREATE TABLE app_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#
+
+pub const REFERENTIAL_ACTIONS: str = r#"CREATE TABLE sessions_new (
+    id                TEXT PRIMARY KEY,
+    workspace_id      TEXT NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
+    kind              TEXT NOT NULL,
+    role              TEXT NOT NULL,
+    parent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    root_session_id   TEXT NOT NULL,
+    agent_provider_id TEXT,
+    user_title        TEXT,
+    terminal_title    TEXT,
+    last_state        TEXT NOT NULL,
+    last_exit_code    INTEGER,
+    created_at        TEXT NOT NULL,
+    ended_at          TEXT
+);
+INSERT INTO sessions_new SELECT * FROM sessions;
+DROP TABLE sessions;
+ALTER TABLE sessions_new RENAME TO sessions;
+
+CREATE TABLE context_envelopes_new (
+    id                TEXT PRIMARY KEY,
+    source_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    target_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    summary           TEXT,
+    instructions      TEXT,
+    artifacts_json    TEXT NOT NULL,
+    git_context_json  TEXT,
+    created_at        TEXT NOT NULL
+);
+INSERT INTO context_envelopes_new SELECT * FROM context_envelopes;
+DROP TABLE context_envelopes;
+ALTER TABLE context_envelopes_new RENAME TO context_envelopes;
+
+CREATE TABLE workspaces_new (
+    id             TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    kind           TEXT NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
+    branch         TEXT,
+    managed_by_app INTEGER NOT NULL,
+    created_at     TEXT NOT NULL
+);
+INSERT INTO workspaces_new SELECT * FROM workspaces;
+DROP TABLE workspaces;
+ALTER TABLE workspaces_new RENAME TO workspaces;
+
+CREATE INDEX idx_workspaces_project    ON workspaces (project_id);
+CREATE INDEX idx_sessions_workspace    ON sessions (workspace_id);
+CREATE INDEX idx_sessions_parent       ON sessions (parent_session_id);
+CREATE INDEX idx_sessions_root         ON sessions (root_session_id);
+CREATE INDEX idx_envelopes_source      ON context_envelopes (source_session_id);
+CREATE INDEX idx_envelopes_target      ON context_envelopes (target_session_id);
+"#
+
+pub const PROJECT_GROUPS: str = r#"CREATE TABLE project_groups (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+ALTER TABLE projects ADD COLUMN project_group_id TEXT
+    REFERENCES project_groups(id) ON DELETE SET NULL;
+
+CREATE INDEX idx_projects_group ON projects (project_group_id);
+"#
+
+pub const AGENT_PROFILES: str = r#"CREATE TABLE agent_profiles (
+    id              TEXT PRIMARY KEY,
+    provider_id     TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    executable_path TEXT,
+    args_json       TEXT NOT NULL,
+    env_json        TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
+
+CREATE INDEX idx_agent_profiles_provider ON agent_profiles (provider_id);
+CREATE UNIQUE INDEX idx_agent_profiles_name
+    ON agent_profiles (provider_id, name COLLATE NOCASE);
+
+ALTER TABLE sessions ADD COLUMN agent_profile_id TEXT;
+"#
+
+pub const PROJECT_ICONS: str = r#"ALTER TABLE projects ADD COLUMN icon TEXT;
+"#
+
+pub const WORKSPACE_DISPLAY_NAMES: str = r#"ALTER TABLE workspaces ADD COLUMN display_name TEXT;
+"#
+
+pub const SESSION_LAUNCH_COMMAND: str = r#"ALTER TABLE sessions ADD COLUMN launch_command TEXT;
+"#
+
+pub const WORKTREE_SHARES: str = r#"CREATE TABLE worktree_shares (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    strategy   TEXT NOT NULL,
+    enabled    INTEGER NOT NULL,
+    position   INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_worktree_shares_project ON worktree_shares (project_id);
+CREATE UNIQUE INDEX idx_worktree_shares_path ON worktree_shares (project_id, path);
+"#
+
+pub const SESSION_BASE_COMMIT: str = r#"ALTER TABLE sessions ADD COLUMN base_commit TEXT;
+"#
+
+pub const PROFILE_CONFIG_DIR: str = r#"ALTER TABLE agent_profiles ADD COLUMN config_dir TEXT;
+
+UPDATE agent_profiles SET config_dir = (
+    SELECT json_extract(pair.value, '$[1]')
+      FROM json_each(agent_profiles.env_json) AS pair
+     WHERE json_extract(pair.value, '$[0]') IN
+           ('CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'OPENCODE_CONFIG_DIR', 'XDG_DATA_HOME')
+     LIMIT 1
+);
+
+ALTER TABLE agent_profiles DROP COLUMN env_json;
+"#
+
+pub const WORKTREE_IGNORES: str = r#"CREATE TABLE worktree_ignores (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, path)
+);
+
+CREATE INDEX idx_worktree_ignores_project ON worktree_ignores (project_id);
+"#
+
+pub const ORCHESTRATION: str = r#"CREATE TABLE runs (
+    id                        TEXT PRIMARY KEY,
+    project_id                TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    objective                 TEXT NOT NULL,
+    brief                     TEXT NOT NULL,
+    brief_version             INTEGER NOT NULL,
+    controller_session_id     TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    integration_workspace_id  TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    base                      TEXT,
+    status                    TEXT NOT NULL,
+    revision                  INTEGER NOT NULL,
+    created_at                TEXT NOT NULL,
+    updated_at                TEXT NOT NULL,
+    closed_at                 TEXT
+);
+
+CREATE TABLE tasks (
+    id            TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    title         TEXT NOT NULL,
+    spec          TEXT NOT NULL,
+    acceptance    TEXT NOT NULL,
+    mode          TEXT NOT NULL,
+    allow_subruns INTEGER NOT NULL,
+    status        TEXT NOT NULL,
+    attempts_used INTEGER NOT NULL,
+    revision      INTEGER NOT NULL,
+    feedback      TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE task_deps (
+    task_id       TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    after_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, after_task_id)
+);
+
+CREATE TABLE attempts (
+    id                 TEXT PRIMARY KEY,
+    task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    n                  INTEGER NOT NULL,
+    session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    workspace_id       TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    branch             TEXT,
+    base_commit        TEXT,
+    provider_id        TEXT NOT NULL,
+    profile_id         TEXT,
+    read_only          INTEGER NOT NULL,
+    phase              TEXT NOT NULL,
+    outcome            TEXT,
+    lost_reason        TEXT,
+    summary            TEXT,
+    verification       TEXT,
+    result_path        TEXT,
+    reported_head      TEXT,
+    dirty_at_report    INTEGER,
+    files_changed_json TEXT,
+    integrated_commit  TEXT,
+    created_at         TEXT NOT NULL,
+    settled_at         TEXT
+);
+
+CREATE TABLE run_state (
+    run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    key         TEXT NOT NULL,
+    value_json  TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    updated_by  TEXT,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (run_id, key)
+);
+
+CREATE TABLE orchestration_receipts (
+    request_id      TEXT NOT NULL,
+    caller          TEXT NOT NULL,
+    response_msgpack BLOB NOT NULL,
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY (request_id, caller)
+);
+
+ALTER TABLE runs ADD COLUMN parent_attempt_id TEXT
+    REFERENCES attempts(id) ON DELETE SET NULL;
+
+CREATE TABLE context_envelopes_new (
+    id                TEXT PRIMARY KEY,
+    source_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    target_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    summary           TEXT,
+    instructions      TEXT,
+    artifacts_json    TEXT NOT NULL,
+    git_context_json  TEXT,
+    created_at        TEXT NOT NULL,
+    run_id            TEXT,
+    task_id           TEXT,
+    kind              TEXT,
+    in_reply_to       TEXT,
+    acked_at          TEXT
+);
+INSERT INTO context_envelopes_new (
+    id, source_session_id, target_session_id, summary, instructions,
+    artifacts_json, git_context_json, created_at
+)
+SELECT
+    id, source_session_id, target_session_id, summary, instructions,
+    artifacts_json, git_context_json, created_at
+FROM context_envelopes;
+DROP TABLE context_envelopes;
+ALTER TABLE context_envelopes_new RENAME TO context_envelopes;
+
+CREATE INDEX idx_envelopes_source ON context_envelopes (source_session_id);
+CREATE INDEX idx_envelopes_target ON context_envelopes (target_session_id);
+CREATE INDEX idx_envelopes_run    ON context_envelopes (run_id);
+CREATE INDEX idx_tasks_run        ON tasks (run_id);
+CREATE INDEX idx_attempts_task    ON attempts (task_id);
+CREATE INDEX idx_attempts_session ON attempts (session_id);
+CREATE INDEX idx_runs_project     ON runs (project_id);
+"#
+
+pub const RUN_ENVELOPE_HISTORY: str = r#"CREATE TABLE context_envelopes_new (
+    id                TEXT PRIMARY KEY,
+    source_session_id TEXT,
+    target_session_id TEXT,
+    summary           TEXT,
+    instructions      TEXT,
+    artifacts_json    TEXT NOT NULL,
+    git_context_json  TEXT,
+    created_at        TEXT NOT NULL,
+    run_id            TEXT,
+    task_id           TEXT,
+    kind              TEXT,
+    in_reply_to       TEXT,
+    acked_at          TEXT
+);
+INSERT INTO context_envelopes_new
+SELECT id, source_session_id, target_session_id, summary, instructions,
+       artifacts_json, git_context_json, created_at, run_id, task_id, kind,
+       in_reply_to, acked_at
+FROM context_envelopes;
+DROP TABLE context_envelopes;
+ALTER TABLE context_envelopes_new RENAME TO context_envelopes;
+
+CREATE INDEX idx_envelopes_source ON context_envelopes (source_session_id);
+CREATE INDEX idx_envelopes_target ON context_envelopes (target_session_id);
+CREATE INDEX idx_envelopes_run    ON context_envelopes (run_id);
+
+CREATE TRIGGER envelopes_follow_session AFTER DELETE ON sessions
+BEGIN
+    DELETE FROM context_envelopes
+     WHERE run_id IS NULL AND source_session_id = OLD.id;
+    UPDATE context_envelopes SET target_session_id = NULL
+     WHERE run_id IS NULL AND target_session_id = OLD.id;
+END;
+
+CREATE TRIGGER envelopes_follow_run AFTER DELETE ON runs
+BEGIN
+    DELETE FROM context_envelopes WHERE run_id = OLD.id;
+END;
+"#
+
+pub const FOREIGN_KEY_INDEXES: str = r#"CREATE INDEX idx_runs_controller_session  ON runs (controller_session_id);
+CREATE INDEX idx_runs_integration_workspace ON runs (integration_workspace_id);
+CREATE INDEX idx_runs_parent_attempt      ON runs (parent_attempt_id);
+CREATE INDEX idx_attempts_workspace       ON attempts (workspace_id);
+CREATE INDEX idx_task_deps_after          ON task_deps (after_task_id);
+"#
+
+pub const PROJECT_ACTIONS: str = r#"CREATE TABLE project_actions (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    label      TEXT NOT NULL,
+    command    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    spec       TEXT NOT NULL,
+    pinned     INTEGER NOT NULL,
+    position   INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_project_actions_project ON project_actions (project_id);
+CREATE UNIQUE INDEX idx_project_actions_label ON project_actions (project_id, label COLLATE NOCASE);
+"#
+
+pub const REVIEWS: str = r#"CREATE TABLE review_runs (
+    id           TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    target       TEXT NOT NULL,
+    head_oid     TEXT NOT NULL,
+    base_oid     TEXT,
+    tier         TEXT NOT NULL,
+    provider     TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    stage        TEXT,
+    summary      TEXT NOT NULL,
+    score        REAL,
+    verdict      TEXT,
+    error        TEXT,
+    session_id   TEXT,
+    coverage     TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    finished_at  TEXT
+);
+
+CREATE INDEX idx_review_runs_workspace ON review_runs (workspace_id, created_at);
+
+CREATE TABLE review_findings (
+    review_id   TEXT NOT NULL REFERENCES review_runs(id) ON DELETE CASCADE,
+    id          INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    line        INTEGER,
+    end_line    INTEGER,
+    severity    TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    rule_id     TEXT,
+    confidence  REAL NOT NULL,
+    title       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    evidence    TEXT NOT NULL,
+    suggestion  TEXT,
+    PRIMARY KEY (review_id, id)
+);
+"#
+
+pub const REVIEW_PRESET: str = r#"ALTER TABLE review_runs ADD COLUMN preset TEXT NOT NULL DEFAULT 'estandar';"#
+
+pub const REVIEW_PRESET_STANDARD: str = r#"UPDATE review_runs SET preset = 'standard' WHERE preset = 'estandar';"#
+
+pub const PROJECT_ICON_IMAGES: str = r#"ALTER TABLE projects ADD COLUMN icon_image TEXT;"#
+
+pub const REVIEW_LINEAGE: str = r#"ALTER TABLE review_runs ADD COLUMN branch TEXT;
+ALTER TABLE review_findings ADD COLUMN lineage TEXT NOT NULL DEFAULT 'new';
+"#
+
+pub const REVIEW_FEEDBACK: str = r#"CREATE TABLE review_feedback (
+    review_id   TEXT NOT NULL,
+    finding_id  INTEGER NOT NULL,
+    project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    rule_id     TEXT,
+    category    TEXT NOT NULL,
+    severity    TEXT NOT NULL,
+    reaction    TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (review_id, finding_id)
+);
+
+CREATE INDEX idx_review_feedback_project ON review_feedback (project_id, created_at);
+"#
+
+pub const REVIEW_FEEDBACK_COUNTED: str = r#"ALTER TABLE review_feedback ADD COLUMN counted INTEGER NOT NULL DEFAULT 1;"#
+
+pub const REVIEW_TREE: str = r#"ALTER TABLE review_runs ADD COLUMN tree_oid TEXT;"#
+
+pub const SPEC_RUNS: str = r#"
+CREATE TABLE spec_runs (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    stage      TEXT NOT NULL,
+    meta       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_spec_runs_project ON spec_runs (project_id);
+"#
+
+pub const CODEBASE_GRAPH: str = r#"
+CREATE TABLE codebase_graph_nodes (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    id         BLOB NOT NULL,
+    kind       TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    span_start INTEGER NOT NULL,
+    span_end   INTEGER NOT NULL,
+    line       INTEGER NOT NULL,
+    end_line   INTEGER NOT NULL,
+    lang       TEXT NOT NULL,
+    signature  TEXT,
+    git_oid    TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+
+CREATE INDEX idx_graph_nodes_path ON codebase_graph_nodes (project_id, path);
+CREATE INDEX idx_graph_nodes_git_oid ON codebase_graph_nodes (project_id, git_oid);
+CREATE INDEX idx_graph_nodes_name ON codebase_graph_nodes (project_id, name);
+
+CREATE TABLE codebase_graph_edges (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    src        BLOB NOT NULL,
+    dst        BLOB NOT NULL,
+    kind       TEXT NOT NULL,
+    weight     INTEGER NOT NULL,
+    PRIMARY KEY (project_id, src, dst, kind)
+);
+
+CREATE INDEX idx_graph_edges_dst ON codebase_graph_edges (project_id, dst);
+"#
+
+pub const REVIEW_V2: str = r#"
+ALTER TABLE review_runs ADD COLUMN diagrams TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE review_runs ADD COLUMN auto_approvable INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE review_runs ADD COLUMN swarm_size INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE review_runs ADD COLUMN schema_version TEXT NOT NULL DEFAULT 'v1';
+ALTER TABLE review_runs ADD COLUMN sandbox_run_id TEXT;
+ALTER TABLE review_findings ADD COLUMN hypothesis TEXT;
+ALTER TABLE review_findings ADD COLUMN kb_ref TEXT;
+"#
+
+pub const KB_ENTRIES: str = r#"
+CREATE TABLE kb_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    file       TEXT NOT NULL,
+    section    TEXT,
+    content    TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+);
+
+CREATE INDEX idx_kb_entries_project_file ON kb_entries (project_id, file);
+"#
+
+pub const SANDBOX_RUNS: str = r#"
+CREATE TABLE sandbox_runs (
+    id             TEXT PRIMARY KEY,
+    review_run_id  TEXT REFERENCES review_runs(id) ON DELETE CASCADE,
+    workspace_id   TEXT NOT NULL,
+    targets_run    TEXT NOT NULL,
+    targets_failed TEXT NOT NULL,
+    stdout_excerpt TEXT,
+    stderr_excerpt TEXT,
+    exit_code      INTEGER NOT NULL,
+    duration_ms    INTEGER NOT NULL,
+    started_at     TEXT NOT NULL,
+    finished_at    TEXT,
+    error          TEXT
+);
+
+CREATE INDEX idx_sandbox_runs_review ON sandbox_runs (review_run_id);
+"#
+
+pub const REVIEW_AGENT_SESSIONS: str = r#"ALTER TABLE review_runs ADD COLUMN agent_sessions TEXT NOT NULL DEFAULT '[]';"#
+
+pub const SANDBOX_APPROVALS: str = r#"
+CREATE TABLE sandbox_approvals (
+    project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    file_hash   TEXT NOT NULL,
+    approved_at TEXT NOT NULL
+);
+
+ALTER TABLE sandbox_runs ADD COLUMN unapproved_hash TEXT;
+"#
+
+pub const CODEBASE_GRAPH_DIRTY: str = r#"
+CREATE TABLE codebase_graph_dirty (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    PRIMARY KEY (project_id, path)
+);
+"#
+
+pub const REVIEW_REQUEST: str = r#"ALTER TABLE review_runs ADD COLUMN request TEXT;"#
+
+pub const REVIEW_REACHABILITY: str = r#"ALTER TABLE review_findings ADD COLUMN reachability TEXT;
+ALTER TABLE review_findings ADD COLUMN reachability_trigger TEXT;
+ALTER TABLE review_runs ADD COLUMN proposed INTEGER NOT NULL DEFAULT 0;
+"#
+
+pub const REVIEW_DECISIONS: str = r#"CREATE TABLE review_decisions (
+    review_id TEXT NOT NULL,
+    finding_id INTEGER NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    rule_id TEXT,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT,
+    counted INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (review_id, finding_id)
+);
+CREATE INDEX idx_review_decisions_project ON review_decisions (project_id, created_at);
+INSERT INTO review_decisions
+SELECT review_id, finding_id, project_id, fingerprint, rule_id, category, severity,
+       'false_positive', NULL, counted, created_at FROM review_feedback WHERE reaction = 'dismiss';
+DELETE FROM review_feedback WHERE reaction = 'dismiss';
+"#
+
+/// The order of record: a database's `user_version` counts how many of these it has applied.
+pub fn migrations() -> Vec<str> {
+    [
+        INITIAL_SCHEMA,
+        REFERENTIAL_ACTIONS,
+        PROJECT_GROUPS,
+        AGENT_PROFILES,
+        PROJECT_ICONS,
+        WORKSPACE_DISPLAY_NAMES,
+        SESSION_LAUNCH_COMMAND,
+        WORKTREE_SHARES,
+        SESSION_BASE_COMMIT,
+        PROFILE_CONFIG_DIR,
+        WORKTREE_IGNORES,
+        ORCHESTRATION,
+        RUN_ENVELOPE_HISTORY,
+        FOREIGN_KEY_INDEXES,
+        PROJECT_ACTIONS,
+        REVIEWS,
+        REVIEW_PRESET,
+        REVIEW_PRESET_STANDARD,
+        PROJECT_ICON_IMAGES,
+        REVIEW_LINEAGE,
+        REVIEW_FEEDBACK,
+        REVIEW_FEEDBACK_COUNTED,
+        REVIEW_TREE,
+        SPEC_RUNS,
+        CODEBASE_GRAPH,
+        REVIEW_V2,
+        KB_ENTRIES,
+        SANDBOX_RUNS,
+        REVIEW_AGENT_SESSIONS,
+        SANDBOX_APPROVALS,
+        CODEBASE_GRAPH_DIRTY,
+        REVIEW_REQUEST,
+        REVIEW_REACHABILITY,
+        REVIEW_DECISIONS,
+    ]
+}

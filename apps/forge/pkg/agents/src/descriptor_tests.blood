@@ -1,0 +1,347 @@
+namespace agents
+
+priv fn launch_req(cwd: str) -> proto.LaunchAgentRequest {
+    proto.LaunchAgentRequest {
+        provider_id: "claude"
+        cwd: cwd.clone()
+        extra_args: []
+        executable_override: .None
+        resume_session_id: .None
+        initial_prompt: .None
+    }
+}
+
+priv fn structured(dir: str) -> Option<proto.StructuredReview> {
+    .Some(proto.StructuredReview { session_id: "0190a8f2-0000-7000-8000-000000000001", add_dir: std.path.join(dir, "pack") })
+}
+
+priv fn get(id: str) -> proto.AgentDescriptor { builtin(id) ?? builtins()[0].clone() }
+
+priv fn values_of(env: Vec<(str, str)>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in env {
+        if pair.0 == key { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+test "a structured review names its session and pack before the prompt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.read_only = true
+        req.initial_prompt = .Some("review")
+        req.structured_review = structured(dir.path())
+        let spec = build_launch(get("claude"), req, env)?
+        let pack = std.path.join(dir.path(), "pack")
+        assert spec.args == ["--add-dir", pack, "--session-id", "0190a8f2-0000-7000-8000-000000000001", "review"]
+    }
+}
+
+test "a structured review is refused without the capability or read only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "agent", testing.echo_script("cursor 1.0"))?
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.provider_id = "cursor"
+        req.read_only = true
+        req.structured_review = structured(dir.path())
+        let unsupported = get("cursor")
+        unsupported.structured_review = .None
+        let refused = try build_launch(unsupported, req, env)
+        assert refused is .Err(.ReviewUnsupported(_))
+        let writable = launch_req(dir.path())
+        writable.structured_review = structured(dir.path())
+        let refused_writable = try build_launch(get("claude"), writable, env)
+        assert refused_writable is .Err(.ReviewUnsupported(_))
+    }
+}
+
+test "resolves absolute program and sets terminal env" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.extra_args = ["--print"]
+        let spec = build_launch(get("claude"), req, env)?
+        assert spec.program.starts_with("/")
+        assert file_name(spec.program) == "claude"
+        assert spec.args == ["--print"]
+        assert spec.cwd == dir.path()
+        assert values_of(spec.env, "TERM") == ["xterm-256color"]
+        assert values_of(spec.env, "COLORTERM") == ["truecolor"]
+        for pair in spec.env { assert !pair.0.starts_with("FORGE_") }
+    }
+}
+
+test "terminal hints override inherited values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("v"))?
+        let env = testing.env_with_path([dir.path()])
+        env.vars.push(("TERM", "dumb"))
+        let spec = build_launch(get("claude"), launch_req(dir.path()), env)?
+        assert values_of(spec.env, "TERM") == ["xterm-256color"]
+    }
+}
+
+test "honors executable override" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let over = testing.write_script(dir.path(), "claude-custom", testing.echo_script("x"))?
+        let env = testing.env_with_path([])
+        let req = launch_req(dir.path())
+        req.executable_override = .Some(over.clone())
+        let spec = build_launch(get("claude"), req, env)?
+        assert spec.program == over
+    }
+}
+
+test "a profile directory replaces the resolved one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("v"))?
+        let env = testing.env_with_path([dir.path()])
+        env.vars.push(("CLAUDE_CONFIG_DIR", "/old"))
+        let spec = build_launch_with_config_dir(get("claude"), launch_req(dir.path()), env, .Some("/home/me/.claude-personal"))?
+        assert values_of(spec.env, "CLAUDE_CONFIG_DIR") == ["/home/me/.claude-personal"]
+    }
+}
+
+// OpenCode splits configuration from credentials, so one directory has to arrive as both.
+test "opencodes two variables point at the one directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "opencode", testing.echo_script("1.18.21"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.provider_id = "opencode"
+        let spec = build_launch_with_config_dir(get("opencode"), req, env, .Some("/home/me/.opencode-personal"))?
+        for var in ["OPENCODE_CONFIG_DIR", "XDG_DATA_HOME"] {
+            assert values_of(spec.env, var) == ["/home/me/.opencode-personal"]
+        }
+    }
+}
+
+test "a provider without a config directory ignores one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "agent", testing.echo_script("cursor 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.provider_id = "cursor"
+        let before = build_launch(get("cursor"), req, env)?.env
+        let unused = std.path.join(dir.path(), "cursor-personal")
+        let after = build_launch_with_config_dir(get("cursor"), req, env, .Some(unused.clone()))?.env
+        assert before == after
+        assert !std.sys.Fs.exists(unused)?
+    }
+}
+
+// The alias case: a profile names a wrapper script on the login shell's PATH.
+test "a bare executable name is found on the resolved path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrapper = testing.write_script(dir.path(), "claude-personal", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.executable_override = .Some("claude-personal")
+        let spec = build_launch(get("claude"), req, env)?
+        assert spec.program == wrapper
+    }
+}
+
+test "a profile directory is created before the launch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.join(dir.path(), ".claude-personal")
+        ensure_config_dir(get("claude"), config)?
+        assert is_dir(config)
+        assert (std.sys.Fs.stat(config)?.mode & 511) == 448
+        ensure_config_dir(get("claude"), config)?
+        let unused = std.path.join(dir.path(), "cursor-personal")
+        ensure_config_dir(get("cursor"), unused)?
+        assert !std.sys.Fs.exists(unused)?
+    }
+}
+
+test "an opencode profiles flags reach the command line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "opencode", testing.echo_script("1.18.21"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.provider_id = "opencode"
+        req.extra_args = ["--model", "anthropic/claude-sonnet-4-5", "--agent", "plan"]
+        let spec = build_launch(get("opencode"), req, env)?
+        assert file_name(spec.program) == "opencode"
+        assert spec.args == ["--model", "anthropic/claude-sonnet-4-5", "--agent", "plan"]
+    }
+}
+
+test "a resume leads the arguments a profile adds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.resume_session_id = .Some("39c2ae5c-4fe3")
+        req.extra_args = ["--model", "opus"]
+        let spec = build_launch(get("claude"), req, env)?
+        assert spec.args == ["--resume", "39c2ae5c-4fe3", "--model", "opus"]
+    }
+}
+
+test "cursor resumes an explicit chat before profile flags" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "cursor-agent", testing.echo_script("cursor 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.provider_id = "cursor"
+        req.resume_session_id = .Some("chat-1")
+        req.extra_args = ["--model", "auto"]
+        let spec = build_launch(get("cursor"), req, env)?
+        assert spec.args == ["--resume", "chat-1", "--model", "auto"]
+        let unsupported = get("cursor")
+        unsupported.resume = .None
+        let refused = try build_launch(unsupported, req, env)
+        assert refused is .Err(.ResumeUnsupported(_))
+    }
+}
+
+// The prompt reaches the child through execve, so flags, newlines and `$(...)` stay text.
+test "an initial prompt is one trailing argument" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.extra_args = ["--model", "opus"]
+        req.initial_prompt = .Some("open a PR --now\nand $$(whoami)")
+        let spec = build_launch(get("claude"), req, env)?
+        assert spec.args == ["--model", "opus", "open a PR --now\nand $$(whoami)"]
+    }
+}
+
+test "opencode names its prompt instead of passing it positionally" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "opencode", testing.echo_script("opencode 2.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.provider_id = "opencode"
+        req.initial_prompt = .Some("do the thing")
+        let spec = build_launch(get("opencode"), req, env)?
+        assert spec.args == ["--prompt", "do the thing"]
+    }
+}
+
+test "prompting a provider that cannot is an error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let descriptor = get("claude")
+        descriptor.prompt = .None
+        let req = launch_req(dir.path())
+        req.initial_prompt = .Some("do the thing")
+        let refused = try build_launch(descriptor, req, env)
+        assert refused is .Err(.PromptUnsupported(_))
+    }
+}
+
+test "a read only launch appends the providers flags after the profiles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("claude 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let req = launch_req(dir.path())
+        req.extra_args = ["--permission-mode", "default"]
+        req.read_only = true
+        req.initial_prompt = .Some("review it")
+        let spec = build_launch(get("claude"), req, env)?
+        assert spec.args == ["--permission-mode", "default", "--permission-mode", "plan", "review it"]
+    }
+}
+
+// Refused, never downgraded: a review that can write is a different thing.
+test "a read only launch without a read only mode is an error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        testing.write_script(dir.path(), "claude", testing.echo_script("Claude Code 1.0"))?
+        let env = testing.env_with_path([dir.path()])
+        let descriptor = get("claude")
+        descriptor.review = .None
+        let req = launch_req(dir.path())
+        req.read_only = true
+        let refused = try build_launch(descriptor, req, env)
+        assert refused is .Err(.ReviewUnsupported(_))
+    }
+}
+
+test "errors when not installed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("launch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let env = testing.env_with_path([dir.path()])
+        let refused = try build_launch(get("claude"), launch_req(dir.path()), env)
+        assert refused is .Err(.NotInstalled(_))
+    }
+}
+
+test "launch options follow each providers cli" {
+    let claude_args: Vec<str> = []
+    append_launch_options(get("claude"), proto.AgentLaunchOptions { model: .Some("opus"), effort: .Some("xhigh") }, mut claude_args)?
+    assert claude_args == ["--model", "opus", "--effort", "xhigh"]
+    let cursor_args: Vec<str> = []
+    append_launch_options(get("cursor"), proto.AgentLaunchOptions { model: .Some("opus"), effort: .Some("high") }, mut cursor_args)?
+    assert cursor_args == ["--model", "opus[effort=high]"]
+}
+
+test "unsafe models and unsupported effort are refused" {
+    let claude = get("claude")
+    for model in ["", "-opus", "opus;echo", "opus[effort=high]", "with space", "x".repeat(129)] {
+        let refused = try validate_launch_options(claude, proto.AgentLaunchOptions { model: .Some(model.clone()) })
+        assert refused.is_err()
+    }
+    let cases: Vec<(str, Option<str>, Option<str>)> = [
+        ("opencode", .Some("opus"), .None)
+        ("opencode", .None, .Some("high"))
+        ("cursor", .None, .Some("high"))
+        ("claude", .None, .Some("unlimited"))
+    ]
+    for case in cases {
+        let refused = try validate_launch_options(get(case.0), proto.AgentLaunchOptions { model: case.1.clone(), effort: case.2.clone() })
+        assert refused.is_err()
+    }
+}
+
+test "explicit model replaces singleton profile flags" {
+    let args: Vec<str> = ["--model=sonnet", "--model", "old", "--verbose"]
+    append_launch_options(get("claude"), proto.AgentLaunchOptions { model: .Some("opus") }, mut args)?
+    assert args == ["--verbose", "--model", "opus"]
+}

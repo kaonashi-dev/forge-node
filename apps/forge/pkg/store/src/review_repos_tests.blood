@@ -1,0 +1,372 @@
+namespace store
+
+priv fn mk_review(n: u64, status: proto.ReviewStatus) -> proto.ReviewRun {
+    proto.ReviewRun {
+        id: tid(n)
+        workspace_id: tid(2)
+        target: .Workspace { workspace_id: tid(2), base: .Some("main") }
+        head_oid: "abc"
+        base_oid: .Some("def")
+        tier: .Quick
+        preset: "security"
+        provider: "claude"
+        status
+        stage: .Some(.Diff)
+        summary: ""
+        score: .None
+        verdict: .None
+        error: .None
+        session_id: .None
+        coverage: proto.Coverage { included: ["a.rs"], redactions: 1, rules: ["money"] }
+        created_at: ts(T0)
+        finished_at: .None
+        branch: .Some("feature")
+    }
+}
+
+priv fn mk_finding(id: u32) -> proto.Finding {
+    proto.Finding { id, fingerprint: "fp$id", path: "a.rs", line: .Some(3), end_line: .None, severity: .P1, category: "logic", rule_id: .None, confidence: 0.5, title: "t", body: "b", evidence: "e", suggestion: .Some("s"), lineage: .Persisting }
+}
+
+// A file database with the project and workspace of `open_with_workspace`, and the review store's
+// own connection to it.
+priv fn open_store(dir: std.r#test.TempDir) -> (Db, Conn) needs { std.sys.Fs } fails { Error } {
+    let db = Db.open(dir.join("app.db") ?? "")?
+    let made = try {
+        db.upsert_project(mk_project(1, "/tmp/forge-demo"))?
+        db.upsert_workspace(mk_workspace(2, tid(1), "/tmp/forge-demo"))?
+        db.connect()?
+    }
+    match made {
+        .Ok(c) => (db, c)
+        .Err(e) => {
+            Db.close(move db)
+            fail e
+        }
+    }
+}
+
+priv fn findings_of(mut c: Conn, review: proto.Id) -> Vec<proto.Finding> needs { std.sys.Fs } fails { Error } {
+    let .Some(got) = c.review(review)? else { return [] }
+    got.1.clone()
+}
+
+test "a review run and its findings round trip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        let run = mk_review(5, .Queued)
+        c.insert_review_run(run)?
+        let done = proto.ReviewRun { status: .Completed, stage: .Some(.Validate), score: .Some(3.5), verdict: .Some(.Review), summary: "sum", session_id: .Some(tid(100)), finished_at: .Some(ts("2026-01-01T00:01:00Z")), tree_oid: .Some("tree"), tier: .Deep, diagrams: diagrams(), auto_approvable: true, reviewers: 3, schema_version: .V2, sandbox_run_id: .Some("s1"), coverage: coverage_full(), ..run.clone() }
+        c.update_review_run(done)?
+        c.insert_findings(tid(5), [mk_finding(1), proto.Finding { hypothesis: .Some(.Repository("Billing")), kb_ref: .Some("kb"), rule_id: .Some("money"), end_line: .Some(9), confidence: 0.8, reachability: .Some(proto.Reachability { kind: .Adversarial, trigger: "a crafted header" }), ..mk_finding(2) }])?
+        let .Some(back) = c.review(tid(5))? else { fail Error.Decode("review gone") }
+        assert back.0 == done
+        assert back.1 == [mk_finding(1), proto.Finding { hypothesis: .Some(.Repository("Billing")), kb_ref: .Some("kb"), rule_id: .Some("money"), end_line: .Some(9), confidence: 0.8, reachability: .Some(proto.Reachability { kind: .Adversarial, trigger: "a crafted header" }), ..mk_finding(2) }]
+        assert c.review(tid(6))? == .None
+        let stored = c.query("SELECT target, coverage, diagrams, proposed FROM review_runs", [])?
+        assert cell_text(stored, 0, 0, "target")? == GOLD_TARGET_WORKSPACE
+        assert cell_text(stored, 0, 1, "coverage")? == GOLD_COVERAGE_FULL
+        assert cell_text(stored, 0, 2, "diagrams")? == GOLD_DIAGRAMS
+        assert cell_int(stored, 0, 3, "proposed")? == 4
+    }
+}
+
+test "reviews are listed newest first per workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        db.upsert_workspace(mk_workspace(3, tid(1), "/tmp/forge-other"))?
+        c.insert_review_run(mk_review(5, .Completed))?
+        c.insert_review_run(mk_review(6, .Failed))?
+        c.insert_review_run(proto.ReviewRun { workspace_id: tid(3), ..mk_review(7, .Queued) })?
+        assert c.review_runs(tid(2), 10)?.map { r => r.id } == [tid(6), tid(5)]
+        assert c.review_runs(tid(2), 1)?.len() == 1
+    }
+}
+
+test "a run's request is stored with it and read back for the restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        let request = proto.ReviewRequest { tier: .Some(.Standard), preset: .Some("security"), reviewers: proto.ReviewerOptions { count: .Some(2), hypotheses: [.Idempotency] } }
+        c.insert_requested_review_run(mk_review(5, .Queued), request)?
+        assert c.review_run_request(tid(5))? == .Some(request.clone())
+        c.insert_review_run(mk_review(6, .Queued))?
+        assert c.review_run_request(tid(6))? == .None
+        assert c.review_run_request(tid(7))? == .None
+        assert (try c.insert_requested_review_run(mk_review(5, .Queued), request)).is_err()
+        assert cell_int(c.query("SELECT count(*) FROM review_runs", [])?, 0, 0, "count")? == 2
+    }
+}
+
+test "every reviewer is named and an unfinished run becomes interrupted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(proto.ReviewRun { session_id: .Some(tid(100)), ..mk_review(5, .Running) })?
+        c.insert_review_run(mk_review(6, .Completed))?
+        c.set_review_agent_sessions(tid(5).text(), [tid(101).text()])?
+        let named = c.reviewer_sessions()?
+        assert named.contains(tid(100).text()) && named.contains(tid(101).text())
+        assert c.interrupt_unfinished_reviews("2026-01-01T00:09:00Z")? == 1
+        let .Some(interrupted) = c.review(tid(5))? else { fail Error.Decode("review gone") }
+        assert interrupted.0.status == .Interrupted
+        assert interrupted.0.finished_at == .Some(ts("2026-01-01T00:09:00Z"))
+        assert c.review(tid(6))?.map { move r => r.0.status } == .Some(proto.ReviewStatus.Completed)
+    }
+}
+
+test "findings are written all or none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(mk_review(5, .Completed))?
+        assert (try c.insert_findings(tid(5), [mk_finding(1), mk_finding(2), mk_finding(1)])).is_err()
+        assert findings_of(mut c, tid(5))?.is_empty()
+        // The failed set left no transaction open behind it.
+        c.insert_findings(tid(5), [mk_finding(1)])?
+        assert findings_of(mut c, tid(5))?.len() == 1
+    }
+}
+
+test "a reaction and a decision coexist on one finding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(mk_review(5, .Completed))?
+        let f = mk_finding(1)
+        c.insert_findings(tid(5), [f.clone()])?
+        c.set_review_feedback(tid(1), tid(5), f, .Up, ts(T0))?
+        c.set_review_decision(tid(1), tid(5), f, .FalsePositive, .Some("guarded"), ts(T0))?
+        assert findings_of(mut c, tid(5))?[0].reaction == .Some(.Up)
+        c.clear_review_feedback(tid(5).text(), 1)?
+        let after = findings_of(mut c, tid(5))?[0].clone()
+        assert after.reaction == .None
+        assert after.decision == .Some(.FalsePositive)
+        assert after.decision_reason == .Some("guarded")
+        c.set_review_feedback(tid(1), tid(5), f, .Down, ts(T0))?
+        c.clear_review_decision(tid(5).text(), 1)?
+        let last = findings_of(mut c, tid(5))?[0].clone()
+        assert last.reaction == .Some(.Down)
+        assert last.decision == .None
+        assert last.decision_reason == .None
+    }
+}
+
+test "feedback is upserted, cleared, read back and outlives its run" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(mk_review(5, .Completed))?
+        let ruled = proto.Finding { rule_id: .Some("money"), ..mk_finding(2) }
+        c.insert_findings(tid(5), [mk_finding(1), ruled.clone()])?
+        c.set_review_feedback(tid(1), tid(5), mk_finding(1), .Up, ts(T0))?
+        c.set_review_feedback(tid(1), tid(5), mk_finding(1), .Down, ts(T0))?
+        c.set_review_feedback(tid(1), tid(5), ruled, .Down, ts("2026-01-01T00:00:30Z"))?
+        assert findings_of(mut c, tid(5))?.map { f => f.reaction } == [.Some(proto.FindingReaction.Down), .Some(proto.FindingReaction.Down)]
+        let feedback = c.review_feedback(tid(1))?
+        assert feedback.len() == 2
+        assert feedback[0] == FeedbackRow { fingerprint: "fp2", rule_id: .Some("money"), category: "logic", severity: .P1, signal: .Reaction(.Down), created_at: 1767225630, counted: true }
+        c.clear_review_feedback(tid(5).text(), 2)?
+        assert c.review_feedback(tid(1))?.len() == 1
+        assert c.prune_reviews(tid(2).text(), 0, "2096-01-01T00:00:00Z")? == 1
+        assert c.review(tid(5))? == .None
+        assert c.review_feedback(tid(1))?.len() == 1
+    }
+}
+
+test "lifting a rule keeps its findings dismissed and lifting a fingerprint deletes it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(mk_review(5, .Completed))?
+        let findings: Vec<proto.Finding> = []
+        for id in 1..=4u32 {
+            findings.push(proto.Finding { rule_id: if id <= 3 { .Some("money") } else { .None }, category: if id == 4 { "style" } else { "logic" }, ..mk_finding(id) })
+        }
+        for f in findings { c.set_review_decision(tid(1), tid(5), f, .FalsePositive, .None, ts(T0))? }
+        let rule = proto.ReviewSuppression { kind: .Rule, value: "money", severity: .None, reason: "" }
+        assert c.clear_suppression(tid(1), rule)?.is_empty()
+        let after = c.review_feedback(tid(1))?
+        assert after.len() == 4
+        assert after.filter { f => !f.counted }.len() == 3
+        assert c.clear_suppression(tid(1), rule)?.is_empty()
+        assert c.review_feedback(tid(1))?.filter { f => !f.counted }.len() == 3
+        assert c.clear_suppression(tid(1), proto.ReviewSuppression { kind: .Category, value: "style", severity: .None, reason: "" })?.is_empty()
+        assert c.review_feedback(tid(1))?.filter { f => !f.counted }.len() == 4
+        let fingerprint = proto.ReviewSuppression { kind: .Fingerprint, value: "fp4", severity: .Some(.P1), reason: "" }
+        assert c.clear_suppression(tid(1), fingerprint)? == [tid(5)]
+        assert c.review_feedback(tid(1))?.len() == 3
+        c.set_review_decision(tid(1), tid(5), findings[0], .FalsePositive, .None, ts(T0))?
+        assert c.review_feedback(tid(1))?.filter { f => f.counted }.len() == 1
+    }
+}
+
+test "pruning keeps a run while its reviewer session exists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        db.upsert_session(mk_session(100, tid(2), .Exited { code: .Some(0), signal: .None }))?
+        c.insert_review_run(proto.ReviewRun { session_id: .Some(tid(100)), ..mk_review(5, .Completed) })?
+        assert c.prune_reviews(tid(2).text(), 0, "2096-01-01T00:00:00Z")? == 0
+        assert c.review(tid(5))?.is_some()
+        assert db.delete_session(tid(100).text())?
+        assert c.prune_reviews(tid(2).text(), 0, "2096-01-01T00:00:00Z")? == 1
+        assert c.review(tid(5))? == .None
+    }
+}
+
+test "a run stored under a tier's shipped name still loads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(proto.ReviewRun { tier: .Deep, ..mk_review(5, .Completed) })?
+        assert cell_text(c.query("SELECT tier FROM review_runs", [])?, 0, 0, "tier")? == "deep"
+        let shipped: Vec<(str, proto.Tier)> = [("base", .Quick), ("plus", .Standard), ("apex", .Deep)]
+        for (old, tier) in shipped {
+            let _ = c.execute("UPDATE review_runs SET tier = ?1", [text(old)])?
+            assert c.review(tid(5))?.map { move r => r.0.tier } == .Some(tier)
+        }
+    }
+}
+
+test "statistics count each run's own findings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        db.upsert_workspace(mk_workspace(3, tid(1), "/tmp/forge-other"))?
+        let reached = proto.Reachability { kind: .Sequence, trigger: "a reconnect while a read is in flight" }
+        let first = proto.ReviewRun { status: .Completed, finished_at: .Some(ts("2026-01-01T00:01:30Z")), reviewers: 3, coverage: coverage_full(), ..mk_review(5, .Queued) }
+        c.insert_review_run(mk_review(5, .Queued))?
+        c.update_review_run(first)?
+        c.insert_findings(tid(5), [proto.Finding { reachability: .Some(reached), hypothesis: .Some(.RaceCondition), lineage: .New, ..mk_finding(1) }, proto.Finding { hypothesis: .Some(.RaceCondition), kb_ref: .Some("kb"), ..mk_finding(2) }, proto.Finding { hypothesis: .Some(.Idempotency), lineage: .New, ..mk_finding(3) }])?
+        let second = proto.ReviewRun { workspace_id: tid(3), status: .Completed, finished_at: .Some(ts("2026-01-01T00:00:10Z")), ..mk_review(6, .Queued) }
+        c.insert_review_run(second)?
+        c.insert_findings(tid(6), [mk_finding(1)])?
+        c.insert_review_run(proto.ReviewRun { status: .Completed, ..mk_review(7, .Queued) })?
+        c.insert_review_run(proto.ReviewRun { finished_at: .Some(ts(T0)), ..mk_review(8, .Failed) })?
+        let first_row = StatsRow { id: tid(5).text(), tier: .Quick, seconds: 90, reviewers: 3, hypotheses_found: 2, cites_kb: true, proposed: 4, reachable: 1, late: .Some(3), new_findings: 2 }
+        let second_row = StatsRow { id: tid(6).text(), tier: .Quick, seconds: 10, reviewers: 1, hypotheses_found: 0, cites_kb: false, proposed: 0, reachable: 0, late: .None, new_findings: 0 }
+        assert c.review_stats_rows(.None)? == [second_row, first_row.clone()]
+        assert c.review_stats_rows(.Some(tid(2)))? == [first_row]
+    }
+}
+
+test "learned patterns go through admission in the transaction that stores them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.set_kb_entry(tid(1).text(), "architecture.md", "layers", KB_USER, 100)?
+        let seen: Vec<(Vec<str>, u64)> = []
+        let first = c.add_kb_patterns(tid(1), ["a", "b"], 130, 200) { stored, others, learned =>
+            seen.push((stored.to_vec(), others))
+            learned.to_vec().filter { item => !stored.to_vec().contains(item) }
+        }?
+        let second = c.add_kb_patterns(tid(1), ["a", "c"], 131, 200) { stored, others, learned =>
+            seen.push((stored.to_vec(), others))
+            learned.to_vec().filter { item => !stored.to_vec().contains(item) }
+        }?
+        assert first == 2
+        assert second == 1
+        assert seen == [([], 6), (["a", "b"], 6)]
+        let patterns = c.kb_entries(tid(1).text(), 199)?.filter { e => e.file == KB_PATTERNS }
+        assert patterns.map { e => (e.content.clone(), e.source.clone(), e.expires_at) } == [("a", KB_DAEMON, .Some(200i64)), ("b", KB_DAEMON, .Some(200i64)), ("c", KB_DAEMON, .Some(200i64))]
+        assert c.kb_entries(tid(1).text(), 200)?.filter { e => e.file == KB_PATTERNS }.is_empty()
+    }
+}
+
+test "a sandbox run round trips and goes with its review" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        c.insert_review_run(mk_review(5, .Completed))?
+        let run = proto.SandboxRun {
+            id: "s1"
+            workspace_id: tid(2)
+            review_id: .Some(tid(5))
+            targets: [proto.SandboxTarget { name: "lint", exit_code: .Some(0), duration_ms: 5, stdout: "out", stderr: "err" }, proto.SandboxTarget { name: "test", exit_code: .None, duration_ms: 7, timed_out: true, stdout: "boom", stderr: "trace" }, proto.SandboxTarget { name: "build", exit_code: .Some(2), duration_ms: 1, stdout: "", stderr: "" }]
+            unapproved_hash: .Some("abc")
+            started_at: ts(T0)
+            finished_at: .Some(ts("2026-01-01T00:00:13Z"))
+        }
+        c.save_sandbox_run(run)?
+        assert c.sandbox_run("s1")? == .Some(run.clone())
+        let row = c.query("SELECT targets_failed, stdout_excerpt, stderr_excerpt, exit_code, duration_ms FROM sandbox_runs WHERE id = 's1'", [])?
+        assert cell_text(row, 0, 0, "failed")? == "[\"test\",\"build\"]"
+        assert cell_text(row, 0, 1, "stdout")? == "boom"
+        assert cell_text(row, 0, 2, "stderr")? == "trace"
+        assert cell_int(row, 0, 3, "exit")? == -1
+        assert cell_int(row, 0, 4, "duration")? == 13
+        assert c.linked_sandbox_runs()? == [(tid(5).text(), true)]
+        c.save_sandbox_run(proto.SandboxRun { id: "s2", review_id: .None, targets: [run.targets[0].clone()], ..run.clone() })?
+        let passed = c.query("SELECT targets_failed, stdout_excerpt, exit_code FROM sandbox_runs WHERE id = 's2'", [])?
+        assert cell_text(passed, 0, 0, "failed")? == "[]"
+        assert cell_opt_text(passed, 0, 1, "stdout")? == .None
+        assert cell_int(passed, 0, 2, "exit")? == 0
+        let _ = c.execute("DELETE FROM review_runs", [])?
+        assert c.sandbox_run("s1")? == .None
+        assert c.sandbox_run("s2")?.is_some()
+    }
+}
+
+test "a spec run round trips as metadata and an unreadable one is left out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (db, c) = open_store(dir)?
+        defer Db.close(move db)
+        defer Conn.close(move c)
+        let run = spec_min()
+        c.upsert_spec_run(run)?
+        let gated = proto.SpecRunView { stage: .SpecGate, updated_at: ts("2026-01-01T00:00:05Z"), ..run.clone() }
+        c.upsert_spec_run(gated)?
+        assert c.spec_runs()? == [gated.clone()]
+        let stored = c.query("SELECT stage, created_at, updated_at FROM spec_runs", [])?
+        assert cell_text(stored, 0, 0, "stage")? == "spec_gate"
+        assert cell_text(stored, 0, 2, "updated_at")? == "2026-01-01T00:00:05Z"
+        let _ = c.execute("INSERT INTO spec_runs (id, project_id, stage, meta, created_at, updated_at) VALUES ('x', ?1, 'drafting', '{\"id\":7}', '$T0', '$T0')", [id_val(tid(1))])?
+        assert c.spec_runs()? == [gated.clone()]
+        assert c.delete_spec_run(tid(81).text())?
+        assert c.spec_runs()?.is_empty()
+    }
+}

@@ -1,0 +1,8 @@
+namespace proto
+
+test "a new Hello speaks this build's protocol version" {
+    let h = Hello.new("0.1.0", .Gui)
+    assert h.protocol_version == PROTOCOL_VERSION
+    assert h.client_version == "0.1.0"
+    assert h.caller_session_id == .None
+}

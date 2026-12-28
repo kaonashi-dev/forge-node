@@ -1,0 +1,232 @@
+namespace files
+
+test "SipHash-1-3 matches the reference vectors" {
+    let k0: u64 = 0x0706050403020100
+    let k1: u64 = 0x0f0e0d0c0b0a0908
+    let empty: Vec<u8> = []
+    let one: Vec<u8> = [0]
+    let eight: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7]
+    assert sip13(k0, k1, empty, .None) == 0xabac0158050fc4dc
+    assert sip13(k0, k1, one, .None) == 0xc9f49bf37d57ca93
+    assert sip13(k0, k1, eight, .None) == 0x369095118d299a8e
+}
+
+test "revisions are length-prefixed and change with the bytes" {
+    let empty: Vec<u8> = []
+    assert revision_of(empty).len() == 16
+    assert revision_of(std.bytes.of_str("one")) != revision_of(std.bytes.of_str("two"))
+    let eight: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    assert revision_of(empty) == hex16(sip13(0, 0, eight, .None))
+}
+
+test "a read and a write round-trip with a new revision" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "f.rs", "one")?
+        let first = read_file(root, "f.rs")?
+        assert first.text == "one"
+        assert first.language == "rust"
+        write_file(root, "f.rs", "two", first.revision)?
+        let second = read_file(root, "f.rs")?
+        assert second.text == "two"
+        assert first.revision != second.revision
+    }
+}
+
+test "language ids follow the extension" {
+    for path in ["src/main.py", "types/models.pyi", "desktop/app.pyw"] { assert language_for(path) == "python" }
+    assert language_for("migrations/001.sql") == "sql"
+    assert language_for("query.PSQL") == "sql"
+    assert language_for("schema.prisma") == "prisma"
+    assert language_for("values.yaml") == "yaml"
+    assert language_for("Chart.yml") == "yaml"
+    assert language_for("nginx.conf") == "ini"
+    assert language_for("main.tf") == "hcl"
+    assert language_for("prod.tfvars") == "hcl"
+    assert language_for("shared.hcl") == "hcl"
+    assert language_for("templates/_helpers.tpl") == "yaml"
+    assert language_for("service.kt") == "kotlin"
+    assert language_for("build.gradle.kts") == "kotlin"
+    assert language_for("module.mts") == "typescript"
+    assert language_for(".env") == ""
+    assert language_for("Makefile") == ""
+}
+
+test "a write with a stale revision is refused with what is on disk" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "f.rs", "one")?
+        let first = read_file(root, "f.rs")?
+        fx_write(root, "f.rs", "agent")?
+        let refused = try write_file(root, "f.rs", "mine", first.revision)
+        assert refused is .Err(.RevisionMismatch(current)) && current.text == "agent"
+        assert fx_read(root, "f.rs")? == "agent"
+    }
+}
+
+test "a write over the file budget is refused before anything is created" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert (try write_file(root, "huge.txt", "a".repeat(MAX_FILE_BYTES + 1), "")) is .Err(.TooLarge { .. })
+        assert !fx_exists(root, "huge.txt")
+    }
+}
+
+test "a write that expects a file that is not there is refused" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert (try write_file(root, "gone.rs", "x", "0123456789abcdef")) is .Err(.NotFound(_))
+        write_file(root, "new/dir/made.rs", "x", "")?
+        assert fx_read(root, "new/dir/made.rs")? == "x"
+    }
+}
+
+test "a write keeps the file's mode and leaves no temporary behind" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "run.sh", "old")?
+        let fd = std.os.open(path_join(root, "run.sh"), std.os.O_RDONLY, 0)?
+        let chmod = try std.os.fchmod(fd.borrow().raw_fd(), 0o755)
+        std.os.close(move fd)?
+        chmod?
+        let contents = read_file(root, "run.sh")?
+        write_file(root, "run.sh", "new", contents.revision)?
+        assert fx_read(root, "run.sh")? == "new"
+        assert std.sys.Fs.stat(path_join(root, "run.sh"))?.mode & 0o777 == 0o755
+        for e in std.sys.Fs.list(root)? { assert !e.name.contains("forge-tmp") }
+    }
+}
+
+test "two names sharing a stem do not share a temporary" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert temp_path(path_join(root, "a.rs"))? != temp_path(path_join(root, "a.md"))?
+    }
+}
+
+test "a path that escapes the checkout is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert (try read_file(dir.path(), "../outside")) is .Err(.EscapesWorkspace(_))
+    }
+}
+
+test "a binary file is reported, not read as text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write_bytes(root, "b.bin", [0, 1, 2, 3])?
+        let c = read_file(root, "b.bin")?
+        assert c.binary
+        assert c.text.is_empty()
+    }
+}
+
+test "a lossy decode is reported as binary and cannot be written back" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        // Latin-1 "café": no NUL, so the probe passes, but it is not UTF-8.
+        fx_write_bytes(root, "latin.txt", ['c', 'a', 'f', 0xe9])?
+        let contents = read_file(root, "latin.txt")?
+        assert contents.binary
+        assert contents.text.is_empty()
+        assert (try write_file(root, "latin.txt", "cafe", contents.revision)) is .Err(.RevisionMismatch(_))
+        assert std.sys.Fs.read(path_join(root, "latin.txt"))? == ['c', 'a', 'f', 0xe9]
+    }
+}
+
+test "a file over the budget is too large and not opened" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write_bytes(root, "big.txt", Vec.filled(MAX_FILE_BYTES + 1, 'a'))?
+        let c = read_file(root, "big.txt")?
+        assert c.too_large
+        assert c.text.is_empty()
+    }
+}
+
+test "a text read refuses a FIFO and a directory without blocking" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, path_join(root, "pipe"))
+        let _ = std.sys.Process.run(cmd)?
+        assert (try read_file(root, "pipe")) is .Err(.NotFound(_))
+        assert (try read_file(root, ".")) is .Err(.NotFound(_))
+    }
+}
+
+test "an image is read whole with its media type" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let png: Vec<u8> = [0x89, 'P', 'N', 'G', 0, 0, 0, 0]
+        fx_write_bytes(root, "docs/shot.PNG", png)?
+        let image = read_image(root, "docs/shot.PNG")?
+        assert image.mime == "image/png"
+        assert image.path == "docs/shot.PNG"
+        assert image.bytes == png
+    }
+}
+
+test "an image read refuses what is not named as an image" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, ".env", "SECRET=1")?
+        assert (try read_image(root, ".env")) is .Err(.NotAnImage(_))
+        assert (try read_image(root, "../outside.png")) is .Err(.EscapesWorkspace(_))
+        assert (try read_image(root, "missing.png")) is .Err(.NotFound(_))
+    }
+}
+
+test "checking an image answers as reading it would" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "src-tauri/icons/icon.icns", "icns")?
+        fx_write(root, ".env", "SECRET=1")?
+        check_image(root, "src-tauri/icons/icon.icns")?
+        assert image_mime("icon.icns") == .Some("image/icns")
+        assert (try check_image(root, ".env")) is .Err(.NotAnImage(_))
+        assert (try check_image(root, "../outside.png")) is .Err(.EscapesWorkspace(_))
+        assert (try check_image(root, "missing.png")) is .Err(.NotFound(_))
+    }
+}
+
+test "an oversize image is refused instead of cut" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let fd = std.sys.Fs.open(path_join(root, "huge.jpg"), .CreateNew)?
+        let sized = try std.sys.Fs.truncate(fd, MAX_IMAGE_BYTES + 1)
+        std.sys.Fs.close(move fd)?
+        sized?
+        assert (try read_image(root, "huge.jpg")) is .Err(.TooLarge { .. })
+    }
+}

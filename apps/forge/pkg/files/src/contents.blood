@@ -1,0 +1,306 @@
+/// File contents: revisioned text reads and writes, and whole-image reads.
+namespace files
+
+/// Bytes inspected for a NUL when deciding whether a file is binary.
+priv const BINARY_PROBE: u64 = 8 * 1024
+
+/// Reads one file, reporting a binary or oversize one instead of its text.
+pub fn read_file(root: str, relative: str) -> FileContents needs { std.sys.Fs } fails { FsError } {
+    let root = canonicalize_root(root)?
+    let path = resolve_inside(root, relative)?
+    let st = stat_follow(path) catch { e => fail not_found_or_io(move e, relative) }
+    if !(st.kind is .File) { fail FsError.NotFound(relative.clone()) }
+    let language = language_for(relative)
+    if st.len > MAX_FILE_BYTES { return FileContents { path: relative.clone(), language, too_large: true } }
+    // The file can grow between the stat and the read; the capped read is the same answer.
+    let bytes = read_capped(path, MAX_FILE_BYTES + 1) catch { e => fail FsError.Io(e) }
+    if bytes.len() > MAX_FILE_BYTES { return FileContents { path: relative.clone(), language, too_large: true } }
+    let revision = revision_of(bytes)
+    // A lossy decode is binary, not repaired: the editor writes `text` back, and U+FFFD for a byte
+    // it could not read would rewrite the file with content that was never in it.
+    if is_binary(bytes) || !std.bytes.is_valid_utf8(bytes) {
+        return FileContents { path: relative.clone(), revision, language, binary: true }
+    }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail FsError.Io(std.sys.io(.Invalid, relative)) }
+    FileContents { path: relative.clone(), text, revision, language }
+}
+
+/// Reads one image whole or not at all. The extension is checked before the path is touched, so
+/// a preview cannot turn this into an unrevisioned read of `.env`.
+pub fn read_image(root: str, relative: str) -> ImageBytes needs { std.sys.Fs } fails { FsError } {
+    let mime = checked_image(root, relative)?
+    let path = resolve_inside(canonicalize_root(root)?, relative)?
+    let bytes = read_capped(path, MAX_IMAGE_BYTES + 1) catch { e => fail FsError.Io(e) }
+    if bytes.len() > MAX_IMAGE_BYTES { fail FsError.TooLarge { size: bytes.len(), limit: MAX_IMAGE_BYTES } }
+    ImageBytes { path: relative.clone(), mime, bytes }
+}
+
+/// Whether `read_image` would serve `relative`, without reading it.
+pub fn check_image(root: str, relative: str) needs { std.sys.Fs } fails { FsError } {
+    let _ = checked_image(root, relative)?
+}
+
+priv fn checked_image(root: str, relative: str) -> str needs { std.sys.Fs } fails { FsError } {
+    let .Some(mime) = image_mime(relative) else { fail FsError.NotAnImage(relative.clone()) }
+    let root = canonicalize_root(root)?
+    let path = resolve_inside(root, relative)?
+    let st = stat_follow(path) catch { e => fail not_found_or_io(move e, relative) }
+    if !(st.kind is .File) { fail FsError.NotFound(relative.clone()) }
+    if st.len > MAX_IMAGE_BYTES { fail FsError.TooLarge { size: st.len, limit: MAX_IMAGE_BYTES } }
+    mime
+}
+
+/// Media type for an image extension a preview can draw.
+pub fn image_mime(path: str) -> Option<str> {
+    let .Some(ext) = path_extension(path) else { return .None }
+    match ascii_lower(ext) {
+        "png" => .Some("image/png")
+        "jpg" | "jpeg" => .Some("image/jpeg")
+        "gif" => .Some("image/gif")
+        "webp" => .Some("image/webp")
+        "svg" => .Some("image/svg+xml")
+        "avif" => .Some("image/avif")
+        "bmp" => .Some("image/bmp")
+        "ico" => .Some("image/x-icon")
+        "icns" => .Some("image/icns")
+        _ => .None
+    }
+}
+
+/// Language id for the editor, keyed on the file extension.
+pub fn language_for(path: str) -> str {
+    let ext = ascii_lower(path_extension(path) ?? "")
+    match ext {
+        "rs" => "rust"
+        "js" | "mjs" | "cjs" | "jsx" => "javascript"
+        "py" | "pyi" | "pyw" => "python"
+        "ts" | "mts" | "cts" => "typescript"
+        "tsx" => "tsx"
+        "kt" | "kts" => "kotlin"
+        "json" => "json"
+        "toml" => "toml"
+        "md" | "markdown" => "markdown"
+        "sql" | "psql" | "pgsql" | "mysql" => "sql"
+        "prisma" => "prisma"
+        "yaml" | "yml" | "tpl" => "yaml"
+        "conf" | "cfg" | "ini" => "ini"
+        "tf" | "tfvars" | "hcl" => "hcl"
+        _ => ""
+    }
+}
+
+/// `Path::extension`: none for a dotfile, `..`, or a name without a dot.
+priv fn path_extension(path: str) -> Option<str> {
+    let name = last_component(trim_trailing_slashes(path))
+    if name.is_empty() || name == ".." { return .None }
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i == 0 { return .None }
+            return .Some(name[i + 1..].clone())
+        }
+    }
+    .None
+}
+
+/// Writes `text` only when the on-disk revision still matches `expected_revision`; an empty
+/// revision creates a file that must not exist yet.
+pub fn write_file(root: str, relative: str, text: str, expected_revision: str) needs { std.sys.Fs, std.os.Libc, RenameSys } fails { FsError } {
+    if text.len() > MAX_FILE_BYTES { fail FsError.TooLarge { size: text.len(), limit: MAX_FILE_BYTES } }
+    let root = canonicalize_root(root)?
+    let path = resolve_inside(root, relative)?
+    let existed = exists_lstat(path)
+    // Stamped before the read, so a write that lands between the two shows in one or the other.
+    let stamp: Option<FileStamp> = if existed { file_stamp(path) } else { .None }
+    if existed {
+        let current = read_file(root, relative)?
+        if current.binary || current.too_large || current.revision != expected_revision {
+            fail FsError.RevisionMismatch(current)
+        }
+    } else if !expected_revision.is_empty() {
+        fail FsError.NotFound(relative.clone())
+    }
+    let parent = std.path.parent(path) ?? root.clone()
+    std.sys.Fs.make_dir_all(parent) catch { e => fail FsError.Io(e) }
+    let mode: Option<u16> = if existed { file_mode(path) } else { .None }
+    let tmp = temp_path(path)?
+    // `CreateNew`, and a name built from the whole file name: two saves of `a.rs` and `a.md` in
+    // one directory must not race for one temporary.
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { e => fail FsError.Io(e) }
+    let written = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        if mode is .Some(m) {
+            let _ = try std.os.fchmod(fd.borrow().raw_fd(), (m & 0o7777).to_u32())
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) {
+        remove_quiet(tmp)
+        fail FsError.Io(e)
+    }
+    if closed is .Err(e) {
+        remove_quiet(tmp)
+        fail FsError.Io(e)
+    }
+    // A writer that landed while the bytes were written must not be lost. The rename is not a
+    // compare-and-swap, so this narrows the window rather than closing it.
+    if stamp is .Some(before) {
+        if file_stamp(path) is .Some(now) && now != before {
+            remove_quiet(tmp)
+            let current = read_file(root, relative)?
+            fail FsError.RevisionMismatch(current)
+        }
+    }
+    // A file that did not exist may have appeared meanwhile; only an exclusive rename refuses to
+    // replace it.
+    if existed {
+        std.sys.Fs.rename(tmp, path) catch {
+            e => {
+                remove_quiet(tmp)
+                fail FsError.Io(e)
+            }
+        }
+    } else {
+        entry_rename(root, tmp, path) catch {
+            e => {
+                remove_quiet(tmp)
+                fail FsError.Io(e)
+            }
+        }
+    }
+}
+
+priv fn file_mode(path: str) -> Option<u16> needs { std.sys.Fs } {
+    let st = stat_follow(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.mode)
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Identity and change marks that any write through a path moves.
+@derive(Copy, Eq)
+priv struct FileStamp {
+    ino: u64
+    len: u64
+    mtime: i64
+    ctime: i64
+}
+
+priv fn file_stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let st = stat_follow(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(FileStamp { ino: st.inode, len: st.len, mtime: st.modified.ns, ctime: st.changed.ns })
+}
+
+/// A temporary name beside `path` that no concurrent save can pick.
+priv fn temp_path(path: str) -> str needs { std.sys.Fs } fails { FsError } {
+    let dir = std.path.parent(path) ?? "."
+    let name = last_component(path)
+    let file = if name.is_empty() { "file" } else { name }
+    let pid = std.os.current_pid()
+    for attempt in 0u64..64 {
+        let candidate = path_join(dir, ".$file.forge-tmp.$pid.$attempt")
+        if !(std.sys.Fs.exists(candidate) ?? true) { return candidate }
+    }
+    fail FsError.Io(std.sys.io(.Exists, path))
+}
+
+priv fn is_binary(bytes: [u8]) -> bool {
+    let n = std.num.min(bytes.len(), BINARY_PROBE)
+    for i in 0..n {
+        if bytes[i] == 0 { return true }
+    }
+    false
+}
+
+/// At most `cap` bytes; the open never blocks on a FIFO swapped in after the caller's stat.
+priv fn read_capped(path: str, cap: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    let buf = std.bytes.Bytes.new()
+    let read = try {
+        while buf.len() < cap {
+            if std.sys.Fs.read_some_max(fd, mut buf, cap - buf.len())? == 0 { break }
+        }
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    read?
+    closed?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// The optimistic-concurrency token: Rust's `DefaultHasher` (SipHash-1-3, zero keys) over a
+/// length-prefixed byte slice, so a revision read from either daemon matches.
+pub fn revision_of(bytes: [u8]) -> str {
+    let h = sip13(0, 0, bytes, .Some(bytes.len()))
+    hex16(h)
+}
+
+priv fn hex16(h: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0u64..16 {
+        let shift = (15 - i) * 4
+        out.push_byte(digits.byte(((h >> shift) & 15)))
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy)
+priv struct Sip {
+    v0: u64
+    v1: u64
+    v2: u64
+    v3: u64
+}
+
+@overflow(wrap)
+priv fn sip_round(mut s: Sip) {
+    s.v0 = s.v0 + s.v1
+    s.v1 = s.v1.rotate_left(13)
+    s.v1 ^= s.v0
+    s.v0 = s.v0.rotate_left(32)
+    s.v2 = s.v2 + s.v3
+    s.v3 = s.v3.rotate_left(16)
+    s.v3 ^= s.v2
+    s.v0 = s.v0 + s.v3
+    s.v3 = s.v3.rotate_left(21)
+    s.v3 ^= s.v0
+    s.v2 = s.v2 + s.v1
+    s.v1 = s.v1.rotate_left(17)
+    s.v1 ^= s.v2
+    s.v2 = s.v2.rotate_left(32)
+}
+
+/// SipHash-1-3 over `prefix` (as eight little-endian bytes, when given) followed by `msg`.
+@overflow(wrap)
+priv fn sip13(k0: u64, k1: u64, msg: [u8], prefix: Option<u64>) -> u64 {
+    let s = Sip { v0: k0 ^ 0x736f6d6570736575, v1: k1 ^ 0x646f72616e646f6d, v2: k0 ^ 0x6c7967656e657261, v3: k1 ^ 0x7465646279746573 }
+    let head: u64 = if prefix.is_some() { 8 } else { 0 }
+    let total = head + msg.len()
+    let word: u64 = 0
+    let filled: u64 = 0
+    for i in 0..total {
+        let b: u64 = if i < head { ((prefix ?? 0) >> (i * 8)) & 255 } else { msg[i - head].to_u64() }
+        word |= b << (filled * 8)
+        filled += 1
+        if filled == 8 {
+            s.v3 ^= word
+            sip_round(mut s)
+            s.v0 ^= word
+            word = 0
+            filled = 0
+        }
+    }
+    let last = ((total & 255) << 56) | word
+    s.v3 ^= last
+    sip_round(mut s)
+    s.v0 ^= last
+    s.v2 ^= 255
+    sip_round(mut s)
+    sip_round(mut s)
+    sip_round(mut s)
+    s.v0 ^ s.v1 ^ s.v2 ^ s.v3
+}

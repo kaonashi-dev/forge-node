@@ -1,0 +1,321 @@
+namespace proto
+
+// Workspace filesystem views for the in-app editor (ADR-012). Runtime-only: computed on demand
+// from the checkout on disk, never stored.
+
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    File
+    Directory
+}
+
+/// One path relative to the workspace root.
+@derive(Eq, Show)
+pub struct FileEntry {
+    /// Forward-slashed.
+    pub path: str
+    pub kind: FileKind
+    /// Excluded by `.gitignore`: listed so a build directory is reachable, flagged so the tree can
+    /// dim it and keep it collapsed.
+    pub ignored: bool
+    /// Absent for ordinary entries and older senders, and then not written at all; only an
+    /// internal directory target is expandable and uses `kind: Directory`.
+    pub symlink: Option<SymlinkTarget> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SymlinkTarget {
+    File
+    Directory
+    External
+    Broken
+    /// Also what an unrecognized target reads as.
+    Unavailable
+}
+
+/// Immediate children of `path`, sorted by workspace-relative path.
+@derive(Eq, Show)
+pub struct DirectoryListing {
+    /// Empty for the workspace root; preserves an internal symlink's alias.
+    pub path: str = ""
+    pub entries: Vec<FileEntry> = []
+    pub truncated: bool = false
+}
+
+/// A bounded listing of paths under a workspace. Tracked paths come first, then the ignored
+/// ones, each group sorted.
+@derive(Eq, Show)
+pub struct FileTree {
+    pub workspace_id: Id
+    pub entries: Vec<FileEntry> = []
+    /// Whether entries were dropped for exceeding the service budget.
+    pub truncated: bool = false
+}
+
+/// The text of one file, plus the revision a later write must present.
+@derive(Eq, Show)
+pub struct FileContents {
+    pub workspace_id: Id
+    pub path: str
+    /// UTF-8 text; empty when `binary` or `too_large`.
+    pub text: str
+    /// Hash of the on-disk bytes; required by `WriteFile`.
+    pub revision: str
+    /// Language hint for the editor (`rust`, `typescript`, ...), or empty.
+    pub language: str
+    /// True when a NUL was found in the probe window.
+    pub binary: bool
+    /// True when the file exceeded the byte budget and was not opened.
+    pub too_large: bool
+}
+
+/// One image from a checkout, for a Markdown preview.
+@derive(Eq, Show)
+pub struct ImageContents {
+    pub workspace_id: Id
+    pub path: str
+    /// Media type from the extension (`image/png`, `image/svg+xml`, ...).
+    pub mime: str
+    /// The file's bytes as base64.
+    pub data: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchKind {
+    /// Subsequence match against the relative path.
+    Name
+    /// Fixed-string line match against file contents (`git grep -F`).
+    Content
+    /// Lines that declare the queried symbol, decided by the service rather than a caller's regex.
+    Definition
+}
+
+/// One hit from a workspace search.
+@derive(Eq, Show)
+pub struct SearchMatch {
+    pub path: str
+    /// 1-based, or `0` for a name match.
+    pub line: u32
+    /// 1-based, or `0` when unknown or a name match.
+    pub column: u32
+    /// The matching line (content) or the path (name).
+    pub text: str
+    /// Lines directly above a content hit, in file order; empty otherwise.
+    pub before: Vec<str> = []
+    pub after: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct SearchResults {
+    pub workspace_id: Id
+    /// What was searched for: the answer is re-broadcast without a request id, so this tells a
+    /// caller whether the hits are the ones it asked for.
+    pub query: str = ""
+    pub matches: Vec<SearchMatch> = []
+    /// Whether more hits existed beyond the cap.
+    pub truncated: bool = false
+}
+
+// ---- Wire
+
+impl Wire for FileKind {
+    fn write(x: FileKind, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .File => put_unit(mut w, "File")?
+            .Directory => put_unit(mut w, "Directory")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FileKind fails { WireError } {
+        let v = variant(d, n, "FileKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "File" => .File
+            "Directory" => .Directory
+            _ => fail unknown_variant("FileKind", v.name)
+        }
+    }
+}
+
+impl Wire for FileEntry {
+    fn write(x: FileEntry, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, if x.symlink.is_some() { 4 } else { 3 })
+        put(mut w, "path", x.path)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "ignored", x.ignored)?
+        if x.symlink is .Some(target) { put(mut w, "symlink", target)? }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FileEntry fails { WireError } {
+        expect_struct(d, n, "FileEntry", 4)?
+        FileEntry {
+            path: req(d, n, "path", 0)?
+            kind: req(d, n, "kind", 1)?
+            ignored: req(d, n, "ignored", 2)?
+            symlink: def(d, n, "symlink", 3, .None)?
+        }
+    }
+}
+
+pub fn SymlinkTarget.name(t: SymlinkTarget) -> str {
+    match t {
+        .File => "File"
+        .Directory => "Directory"
+        .External => "External"
+        .Broken => "Broken"
+        .Unavailable => "Unavailable"
+    }
+}
+
+impl Wire for SymlinkTarget {
+    fn write(x: SymlinkTarget, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SymlinkTarget fails { WireError } {
+        let v = variant(d, n, "SymlinkTarget")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "File" => .File
+            "Directory" => .Directory
+            "External" => .External
+            "Broken" => .Broken
+            _ => .Unavailable
+        }
+    }
+}
+
+impl Wire for DirectoryListing {
+    fn write(x: DirectoryListing, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "path", x.path)?
+        put(mut w, "entries", x.entries)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> DirectoryListing fails { WireError } {
+        expect_struct(d, n, "DirectoryListing", 3)?
+        DirectoryListing {
+            path: req(d, n, "path", 0)?
+            entries: req(d, n, "entries", 1)?
+            truncated: req(d, n, "truncated", 2)?
+        }
+    }
+}
+
+impl Wire for FileTree {
+    fn write(x: FileTree, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "entries", x.entries)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FileTree fails { WireError } {
+        expect_struct(d, n, "FileTree", 3)?
+        FileTree {
+            workspace_id: req(d, n, "workspace_id", 0)?
+            entries: req(d, n, "entries", 1)?
+            truncated: req(d, n, "truncated", 2)?
+        }
+    }
+}
+
+impl Wire for FileContents {
+    fn write(x: FileContents, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "path", x.path)?
+        put(mut w, "text", x.text)?
+        put(mut w, "revision", x.revision)?
+        put(mut w, "language", x.language)?
+        put(mut w, "binary", x.binary)?
+        put(mut w, "too_large", x.too_large)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> FileContents fails { WireError } {
+        expect_struct(d, n, "FileContents", 7)?
+        FileContents {
+            workspace_id: req(d, n, "workspace_id", 0)?
+            path: req(d, n, "path", 1)?
+            text: req(d, n, "text", 2)?
+            revision: req(d, n, "revision", 3)?
+            language: req(d, n, "language", 4)?
+            binary: req(d, n, "binary", 5)?
+            too_large: req(d, n, "too_large", 6)?
+        }
+    }
+}
+
+impl Wire for ImageContents {
+    fn write(x: ImageContents, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "path", x.path)?
+        put(mut w, "mime", x.mime)?
+        put(mut w, "data", x.data)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ImageContents fails { WireError } {
+        expect_struct(d, n, "ImageContents", 4)?
+        ImageContents {
+            workspace_id: req(d, n, "workspace_id", 0)?
+            path: req(d, n, "path", 1)?
+            mime: req(d, n, "mime", 2)?
+            data: req(d, n, "data", 3)?
+        }
+    }
+}
+
+impl Wire for SearchKind {
+    fn write(x: SearchKind, mut w: msgpack.Writer) fails { msgpack.Error } {
+        match x {
+            .Name => put_unit(mut w, "Name")?
+            .Content => put_unit(mut w, "Content")?
+            .Definition => put_unit(mut w, "Definition")?
+        }
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SearchKind fails { WireError } {
+        let v = variant(d, n, "SearchKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Name" => .Name
+            "Content" => .Content
+            "Definition" => .Definition
+            _ => fail unknown_variant("SearchKind", v.name)
+        }
+    }
+}
+
+impl Wire for SearchMatch {
+    fn write(x: SearchMatch, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 6)
+        put(mut w, "path", x.path)?
+        put(mut w, "line", x.line)?
+        put(mut w, "column", x.column)?
+        put(mut w, "text", x.text)?
+        put(mut w, "before", x.before)?
+        put(mut w, "after", x.after)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SearchMatch fails { WireError } {
+        expect_struct(d, n, "SearchMatch", 6)?
+        SearchMatch {
+            path: req(d, n, "path", 0)?
+            line: req(d, n, "line", 1)?
+            column: req(d, n, "column", 2)?
+            text: req(d, n, "text", 3)?
+            before: def(d, n, "before", 4, [])?
+            after: def(d, n, "after", 5, [])?
+        }
+    }
+}
+
+impl Wire for SearchResults {
+    fn write(x: SearchResults, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "query", x.query)?
+        put(mut w, "matches", x.matches)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SearchResults fails { WireError } {
+        expect_struct(d, n, "SearchResults", 4)?
+        SearchResults {
+            workspace_id: req(d, n, "workspace_id", 0)?
+            query: req(d, n, "query", 1)?
+            matches: req(d, n, "matches", 2)?
+            truncated: req(d, n, "truncated", 3)?
+        }
+    }
+}

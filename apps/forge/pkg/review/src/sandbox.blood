@@ -1,0 +1,208 @@
+namespace review
+
+// Sandbox checks: a repository's `.forge/review/checks.toml` targets run as written, under
+// macOS `sandbox-exec`: network off unless the policy allows it, writes only to the run, the
+// cache, the temp directory and listed paths, no view of Forge's own socket or home, and a
+// cleared environment. Each target is its own process group, killed whole when its leader
+// exits or times out, and only the tail of its output is kept.
+
+pub const CONFIG_PATH: str = ".forge/review/checks.toml"
+/// `CONFIG_PATH`'s earlier name: never read, only pointed out by `missing_checks`.
+const SB_RENAMED_FROM: str = ".forge/review/sandbox.toml"
+pub const MAX_CONFIG_BYTES: u64 = 16384
+pub const UNSUPPORTED: str = "Sandbox checks are unsupported on this platform"
+const SB_DEFAULT_TIMEOUT_SECS: u64 = 600
+const SB_MAX_TIMEOUT_SECS: u64 = 3600
+const SB_MAX_TARGETS: u64 = 32
+/// Bytes kept from the end of each of stdout and stderr.
+pub const TAIL_BYTES: u64 = 8192
+pub const SANDBOX_EXEC: str = "/usr/bin/sandbox-exec"
+
+@derive(Eq, Show)
+pub struct Target {
+    pub name: str
+    pub command: str
+    pub paths: Vec<Glob> = []
+}
+
+pub fn Target.impacted(t: Target, paths: [str]) -> bool {
+    if t.paths.is_empty() { return true }
+    for pattern in t.paths {
+        for path in paths {
+            if pattern.matches(path) { return true }
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct SandboxConfig {
+    pub timeout_secs: u64
+    /// Fixed values, never inherited.
+    pub env: Vec<(str, str)>
+    pub targets: Vec<Target>
+}
+
+/// Why `checkout` has nothing to run, naming the rename when it still has the earlier file.
+pub fn missing_checks(checkout: str) -> str needs { std.sys.Fs } {
+    let earlier = std.sys.Fs.exists(std.path.join(checkout, SB_RENAMED_FROM)) ?? false
+    if earlier { "no $CONFIG_PATH; rename $SB_RENAMED_FROM to it" } else { "no $CONFIG_PATH" }
+}
+
+/// Fails with invalid TOML, a target without a name or a command, a duplicate name, more than
+/// `SB_MAX_TARGETS` targets, or none at all.
+pub fn SandboxConfig.parse(text: str) -> SandboxConfig fails { Problem } {
+    let table = toml_table(text) catch { TomlError { message } => { fail problem("checks.toml is not valid TOML: $message") } }
+    let timeout_secs = match table.get("timeout_secs") {
+        .None => SB_DEFAULT_TIMEOUT_SECS
+        .Some(.Int(n)) if n > 0 => std.num.min(n.to_u64(), SB_MAX_TIMEOUT_SECS)
+        .Some(_) => fail problem("checks.toml: `timeout_secs` must be a positive integer")
+    }
+    let env: Vec<(str, str)> = []
+    match table.get("env") {
+        .None => {}
+        .Some(.Table(_)) => {
+            for entry in toml_entries(table.get("env") ?? table.clone()) {
+                let .Str(value) = entry.value else { fail problem("checks.toml: `[env] ${entry.key}` must be a string") }
+                env.push((entry.key.clone(), value.clone()))
+            }
+        }
+        .Some(_) => fail problem("checks.toml: `[env]` must be a table")
+    }
+    let .Some(.Array(listed)) = table.get("targets") else { fail problem("checks.toml: no `[[targets]]`") }
+    if listed.len() > SB_MAX_TARGETS { fail problem("checks.toml: ${listed.len()} targets listed, at most $SB_MAX_TARGETS") }
+    let targets: Vec<Target> = []
+    for item in listed {
+        let name = sb_field(item, "name")
+        let command = sb_field(item, "command")
+        if name.is_empty() || command.is_empty() { fail problem("checks.toml: every target needs a `name` and a `command`") }
+        if targets.any({ t => t.name == name }) { fail problem("checks.toml: target `$name` is listed twice") }
+        let paths: Vec<Glob> = []
+        if item.get("paths") is .Some(value) {
+            let invalid = "checks.toml: `$name` paths must be a non-empty list of valid globs"
+            let .Array(globs) = value else { fail problem(invalid) }
+            if globs.is_empty() { fail problem(invalid) }
+            for g in globs {
+                let .Str(glob_text) = g else { fail problem(invalid) }
+                if utrim(glob_text).is_empty() { fail problem(invalid) }
+                paths.push(Glob.new(glob_text) catch { GlobError { .. } => { fail problem(invalid) } })
+            }
+        }
+        targets.push(Target { name, command, paths })
+    }
+    if targets.is_empty() { fail problem("checks.toml: no `[[targets]]`") }
+    SandboxConfig { timeout_secs, env, targets }
+}
+
+/// A target's string field, trimmed; empty when it is absent or not a string.
+priv fn sb_field(item: toml.Value, key: str) -> str {
+    match item.get(key) {
+        .Some(.Str(s)) => utrim(s)
+        _ => ""
+    }
+}
+
+/// What one run may touch. Every path should already be canonical: the sandbox matches real
+/// paths, and `/tmp` is `/private/tmp` on macOS.
+@derive(Eq, Show)
+pub struct Policy {
+    pub run_dir: str
+    pub cache_dir: str
+    pub tmp_dir: str
+    /// Writable too, but unlike the run and cache directories never exempt from `denied_reads`.
+    pub extra_writes: Vec<str> = []
+    /// Forge's socket directory and home.
+    pub denied_reads: Vec<str> = []
+    pub network: bool = false
+    /// Forge's socket, unreachable even with the network on.
+    pub socket: Option<str> = .None
+}
+
+priv fn sb_quoted(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The built-in SBPL profile for the policy.
+pub fn Policy.profile(policy: Policy) -> str {
+    let out = "(version 1)\n(allow default)\n"
+    if !policy.network { out.push("(deny network*)\n") }
+    if policy.socket is .Some(socket) {
+        out.push("(deny network-outbound (remote unix-socket (path-literal ${sb_quoted(socket)})))\n")
+    }
+    let writable = ""
+    for path in [policy.run_dir.clone(), policy.cache_dir.clone(), policy.tmp_dir.clone()] { writable.push("(subpath ${sb_quoted(path)}) ") }
+    for path in policy.extra_writes { writable.push("(subpath ${sb_quoted(path)}) ") }
+    out.push("(deny file-write* (require-not (require-any $writable(subpath \"/dev\"))))\n")
+    // Data, not metadata: a shell resolves its directory through every ancestor. The run and
+    // cache directories stay reachable even inside a denied one, as a pull request's head or a
+    // managed worktree under Forge's home is.
+    for path in policy.denied_reads {
+        out.push("(deny file-read-data file-write* (require-all (subpath ${sb_quoted(path)}) (require-not (require-any (subpath ${sb_quoted(policy.run_dir)}) (subpath ${sb_quoted(policy.cache_dir)})))))\n")
+    }
+    out
+}
+
+/// The target's environment: only `whitelist`'s names from `resolved`, then the file's fixed
+/// values, then `TMPDIR` and the cache directory. Nothing named `FORGE_*` from either, so
+/// `FORGE_SANDBOX_CACHE` is the only one.
+pub fn environment(whitelist: [str], resolved: str -> Option<str>, fixed: [(str, str)], tmp_dir: str, cache_dir: str) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = []
+    for name in whitelist {
+        if name.starts_with("FORGE_") { continue }
+        if resolved(name) is .Some(value) { env.push((name.clone(), value)) }
+    }
+    for pair in fixed {
+        if pair.0.starts_with("FORGE_") { continue }
+        env.retain { e => e.0 != pair.0 }
+        env.push((pair.0.clone(), pair.1.clone()))
+    }
+    // Without it tools fall back to `/tmp`, which the profile denies.
+    env.retain { e => e.0 != "TMPDIR" }
+    env.push(("TMPDIR", tmp_dir.clone()))
+    env.push(("FORGE_SANDBOX_CACHE", cache_dir.clone()))
+    env
+}
+
+@derive(Eq, Show)
+pub struct TargetResult {
+    pub name: str
+    /// `None` when it was killed: by its timeout or a signal.
+    pub exit_code: Option<i32>
+    pub duration_ms: u64
+    pub timed_out: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn TargetResult.passed(r: TargetResult) -> bool { r.exit_code == .Some(0) }
+
+/// Runs one target in `policy.run_dir`. Fails off macOS, or when the sandbox could not be
+/// started.
+pub fn run_target(target: Target, timeout_secs: u64, policy: Policy, env: [(str, str)]) -> TargetResult needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    if !std.os.macos() { fail problem(UNSUPPORTED) }
+    let args = ["-p", policy.profile(), "/bin/sh", "-c", target.command.clone()]
+    let started = std.sys.Clock.now()
+    let out = proc.run(sandbox_spec(SANDBOX_EXEC, args, policy.run_dir, env, timeout_secs * 1000, TAIL_BYTES)) catch {
+        std.sys.IoError { kind, .. } => { fail problem("could not start $SANDBOX_EXEC: ${kind.message()}") }
+    }
+    TargetResult {
+        name: target.name.clone(), exit_code: if out.status is .Code(code) { .Some(code.to_i32()) } else { .None }
+        duration_ms: (std.sys.Clock.now() - started) / 1000000
+        timed_out: out.timed_out, stdout: out.stdout_text(), stderr: out.stderr_text()
+    }
+}
+
+/// `program` with exactly `env` and stdin closed, done when it exits: a backgrounded descendant
+/// holding the pipes neither keeps the run waiting nor survives it. Each stream keeps its last
+/// `tail` bytes.
+priv fn sandbox_spec(program: str, args: [str], cwd: str, env: [(str, str)], timeout_ms: u64, tail: u64) -> proc.Spec {
+    proc.Spec {
+        program: program.clone()
+        args: [a.clone() for a in args]
+        cwd: cwd.clone()
+        env: .Complete([(p.0.clone(), p.1.clone()) for p in env])
+        timeout_ms
+        stdout_cap: tail
+        stderr_cap: tail
+        overflow: .Tail
+        until: .LeaderExits
+    }
+}

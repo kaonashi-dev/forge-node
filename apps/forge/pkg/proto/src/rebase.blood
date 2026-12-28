@@ -1,0 +1,159 @@
+namespace proto
+
+// The state of a stopped rebase, merge, cherry-pick or revert. Runtime-only: which paths are
+// still unmerged is a question only the index can answer.
+
+@derive(Copy, Eq, Show)
+pub enum SequencerOp {
+    Rebase
+    /// `git merge` stopped on conflicts.
+    Merge
+    CherryPick
+    Revert
+    /// An operation from a newer peer.
+    Unknown
+}
+
+/// What the GUI calls this operation.
+pub fn SequencerOp.label(op: SequencerOp) -> str {
+    match op {
+        .Rebase => "Rebase"
+        .Merge => "Merge"
+        .CherryPick => "Cherry-pick"
+        .Revert => "Revert"
+        .Unknown => "Operation"
+    }
+}
+
+/// One unmerged path.
+@derive(Eq, Show)
+pub struct ConflictFile {
+    /// Relative to the checkout root, exactly as git spells it.
+    pub path: str
+    /// Git's porcelain `XY` pair (`UU`, `DU`, `AA`, ...).
+    pub code: str
+}
+
+/// Git's own words for what the two sides did; `DU` and `AA` are the pairs a reader misreads as
+/// an ordinary delete or add.
+pub fn ConflictFile.label(f: ConflictFile) -> str {
+    match f.code {
+        "UU" => "both modified"
+        "AA" => "both added"
+        "DD" => "both deleted"
+        "AU" => "added by us"
+        "UA" => "added by them"
+        "DU" => "deleted by us"
+        "UD" => "deleted by them"
+        _ => "unmerged"
+    }
+}
+
+/// What one checkout's sequencer looks like right now. Every field defaults on the wire; a
+/// missing `workspace_id` reads as `Id.none()` where the Rust side mints a fresh id.
+@derive(Eq, Show)
+pub struct RebaseState {
+    pub workspace_id: Id = Id.none()
+    /// None when nothing is stopped.
+    pub operation: Option<SequencerOp> = .None
+    /// Short object id of `HEAD`, detached while a rebase replays.
+    pub head: Option<str> = .None
+    /// The branch being replayed, or the checked-out one when idle.
+    pub branch: Option<str> = .None
+    /// Short id of the commit the replay lands on.
+    pub onto: Option<str> = .None
+    /// Which commit of the replay stopped, 1-based.
+    pub step: Option<u32> = .None
+    pub total: Option<u32> = .None
+    /// Unmerged paths; staging a file is what takes it off this list.
+    pub conflicts: Vec<ConflictFile> = []
+    /// Whether the conflict list was cut at the service's cap.
+    pub truncated: bool = false
+}
+
+/// Nothing in progress in `workspace_id`.
+pub fn RebaseState.idle(workspace_id: Id) -> RebaseState { RebaseState { workspace_id } }
+
+pub fn RebaseState.in_progress(s: RebaseState) -> bool { s.operation.is_some() }
+
+pub fn RebaseState.unresolved(s: RebaseState) -> u64 { s.conflicts.len() }
+
+/// Stopped with every path staged: the only state in which `--continue` can move.
+pub fn RebaseState.ready_to_continue(s: RebaseState) -> bool { s.in_progress() && s.conflicts.is_empty() }
+
+/// `1 of 4` when git tracks the replay's position.
+pub fn RebaseState.progress(s: RebaseState) -> Option<str> {
+    if s.step is .Some(step) && s.total is .Some(total) && total > 0 { return .Some("$step of $total") }
+    .None
+}
+
+// ---- Wire
+
+pub fn SequencerOp.name(op: SequencerOp) -> str {
+    match op {
+        .Rebase => "Rebase"
+        .Merge => "Merge"
+        .CherryPick => "CherryPick"
+        .Revert => "Revert"
+        .Unknown => "Unknown"
+    }
+}
+
+impl Wire for SequencerOp {
+    fn write(x: SequencerOp, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> SequencerOp fails { WireError } {
+        let v = variant(d, n, "SequencerOp")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Rebase" => .Rebase
+            "Merge" => .Merge
+            "CherryPick" => .CherryPick
+            "Revert" => .Revert
+            _ => .Unknown
+        }
+    }
+}
+
+impl Wire for ConflictFile {
+    fn write(x: ConflictFile, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "path", x.path)?
+        put(mut w, "code", x.code)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ConflictFile fails { WireError } {
+        expect_struct(d, n, "ConflictFile", 2)?
+        ConflictFile {
+            path: req(d, n, "path", 0)?
+            code: req(d, n, "code", 1)?
+        }
+    }
+}
+
+impl Wire for RebaseState {
+    fn write(x: RebaseState, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 9)
+        put(mut w, "workspace_id", x.workspace_id)?
+        put(mut w, "operation", x.operation)?
+        put(mut w, "head", x.head)?
+        put(mut w, "branch", x.branch)?
+        put(mut w, "onto", x.onto)?
+        put(mut w, "step", x.step)?
+        put(mut w, "total", x.total)?
+        put(mut w, "conflicts", x.conflicts)?
+        put(mut w, "truncated", x.truncated)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> RebaseState fails { WireError } {
+        expect_struct(d, n, "RebaseState", 9)?
+        RebaseState {
+            workspace_id: def(d, n, "workspace_id", 0, Id.none())?
+            operation: def(d, n, "operation", 1, .None)?
+            head: def(d, n, "head", 2, .None)?
+            branch: def(d, n, "branch", 3, .None)?
+            onto: def(d, n, "onto", 4, .None)?
+            step: def(d, n, "step", 5, .None)?
+            total: def(d, n, "total", 6, .None)?
+            conflicts: def(d, n, "conflicts", 7, [])?
+            truncated: def(d, n, "truncated", 8, false)?
+        }
+    }
+}

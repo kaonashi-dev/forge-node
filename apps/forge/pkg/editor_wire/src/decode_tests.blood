@@ -1,0 +1,78 @@
+namespace editor_wire
+
+test "a state with only its required fields reads with the rest defaulted" {
+    let w = msgpack.Writer.from_bytes(std.bytes.Bytes.new())
+    w.write_map_len(1)
+    w.write_str("State")?
+    w.write_map_len(2)
+    w.write_str("request_id")?
+    w.write_nil()
+    w.write_str("state")?
+    w.write_map_len(6)
+    w.write_str("path")?
+    w.write_str("a.rs")?
+    w.write_str("line")?
+    w.write_uint64(3)
+    w.write_str("column")?
+    w.write_uint64(1)
+    w.write_str("dirty")?
+    w.write_bool(false)
+    w.write_str("read_only")?
+    w.write_bool(true)
+    w.write_str("document_version")?
+    w.write_uint64(1)
+    let read = control_decode_editor(w.finish_bytes())?
+    assert read == .State { request_id: .None, state: EditorStateWire { path: "a.rs", line: 3, column: 1, read_only: true, document_version: 1 } }
+}
+
+test "a window without fold counts or a row scope reads as plain and unfolded" {
+    let w = msgpack.Writer.from_bytes(std.bytes.Bytes.new())
+    w.write_map_len(1)
+    w.write_str("ViewFrame")?
+    w.write_map_len(1)
+    w.write_str("frame")?
+    w.write_map_len(6)
+    w.write_str("buffer_id")?
+    w.write_uint64(1)
+    w.write_str("doc_version")?
+    w.write_uint64(2)
+    w.write_str("first_line")?
+    w.write_uint64(0)
+    w.write_str("total_lines")?
+    w.write_uint64(2)
+    w.write_str("rows")?
+    w.write_array_len(1)
+    w.write_map_len(2)
+    w.write_str("line")?
+    w.write_uint64(0)
+    w.write_str("spans")?
+    w.write_array_len(1)
+    w.write_map_len(1)
+    w.write_str("text")?
+    w.write_str("fn main")?
+    w.write_str("caret")?
+    w.write_map_len(2)
+    w.write_str("line")?
+    w.write_uint64(0)
+    w.write_str("column")?
+    w.write_uint64(1)
+    let read = control_decode_editor(w.finish_bytes())?
+    let frame = ViewFrame {
+        buffer_id: 1, doc_version: 2, total_lines: 2
+        rows: [ViewRow { line: 0, spans: [WireSpan { text: "fn main", scope: .Plain }] }]
+        caret: WireCaret { line: 0, column: 1 }
+    }
+    assert read == .ViewFrame { frame }
+}
+
+test "an editor frame split anywhere reads once its last byte arrives" {
+    let message: EditorMessage = .SaveRequest { request_id: 1000, text: "draft".repeat(50), document_version: 2 }
+    let frame = control_encode_editor(message)?
+    for split in 1..frame.len() {
+        let reader = ControlFrameReader.new()
+        reader.feed(frame.view_range(0, split))
+        assert reader.next_editor()? is .None
+        reader.feed(frame.view_range(split, frame.len()))
+        assert reader.next_editor()? == .Some(message.clone())
+    }
+}

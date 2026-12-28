@@ -1,0 +1,240 @@
+namespace editor_wire
+
+// Each payload below is what the Rust daemon's encoder writes for the value its test builds, so a
+// message read or written here is the one the Rust side writes or reads, in both directions.
+
+const GOLD_D_WELCOME: str = "81a757656c636f6d6583a776657273696f6e08aa73657373696f6e5f6964a3732d31a96275666665725f696407"
+const GOLD_D_OPEN: str = "81a44f70656e88aa726571756573745f696401a96275666665725f696407a470617468ab7372632f6d61696e2e7273a474657874ad666e206d61696e2829207b7d0aa87265766973696f6ea3616263a46c696e6503a9726561645f6f6e6c79c3a86175746f73617665c2"
+const GOLD_D_OPEN_EDGE: str = "81a44f70656e88aa726571756573745f6964cfffffffffffffffffa96275666665725f6964cd012ca470617468a0a474657874ac68c3a96c6c6f20f09f98800aa87265766973696f6ec0a46c696e65c0a9726561645f6f6e6c79c2a86175746f73617665c3"
+const GOLD_D_SET_AUTOSAVE: str = "81ab5365744175746f7361766582aa726571756573745f696408a86175746f73617665c3"
+const GOLD_D_RETARGET: str = "81a8526574617267657481a470617468ad6d6f7665642f66696c652e7273"
+const GOLD_D_REVEAL: str = "81a652657665616c85aa726571756573745f696402a46c696e650aa6636f6c756d6e04a57574663136c3a466726f6d84a470617468aa7372632f6c69622e7273a46c696e6503a6636f6c756d6e09a865787465726e616cc0"
+const GOLD_D_REVEAL_BARE: str = "81a652657665616c85aa726571756573745f696403a46c696e65ceffffffffa6636f6c756d6ec0a57574663136c2a466726f6dc0"
+const GOLD_D_GET_STATE: str = "81a8476574537461746581aa726571756573745f696403"
+const GOLD_D_SAVED: str = "81a5536176656482aa726571756573745f696405a87265766973696f6ea83966386537643663"
+const GOLD_D_SAVE_REFUSED: str = "81ab536176655265667573656482aa726571756573745f696406a6726561736f6eb87468652066696c65206368616e676564206f6e206469736b"
+const GOLD_D_RELOAD: str = "81a652656c6f616483aa726571756573745f69640ca474657874a0a87265766973696f6ec0"
+const GOLD_D_DISK_CHANGED: str = "81ab4469736b4368616e67656484aa726571756573745f696409a470617468ab7372632f6d61696e2e7273a474657874aa6e6577206272616e6368a87265766973696f6ea36e6577"
+const GOLD_D_DISK_DELETED: str = "81ab4469736b4368616e67656484aa726571756573745f69640aa470617468ab7372632f6d61696e2e7273a474657874c0a87265766973696f6ec0"
+const GOLD_D_DISCARD_DELETED: str = "81ae4469736361726444656c6574656482aa726571756573745f69640ba470617468ab7372632f6d61696e2e7273"
+const GOLD_D_GIT_MARKS: str = "81a84769744d61726b7382aa726571756573745f696407a56d61726b739382a46c696e650ca46b696e64a84d6f64696669656482a46c696e6501a46b696e64a5416464656482a46c696e6528a46b696e64a744656c65746564"
+const GOLD_D_GIT_MARKS_EMPTY: str = "81a84769744d61726b7382aa726571756573745f696408a56d61726b7390"
+const GOLD_D_SAVE: str = "81a45361766581aa726571756573745f69640d"
+const GOLD_D_DEFINITIONS: str = "81ab446566696e6974696f6e7387aa726571756573745f696409a673796d626f6ca57468696e67a6706c616365739285a470617468be7e2f2e636172676f2f72656769737472792f7372632f782f6c69622e7273a46c696e6504a474657874b170756220666e207468696e672829207b7da6636f6c756d6e08a865787465726e616c0c85a470617468a87372632f612e7273a46c696e65ce00011170a474657874a0a6636f6c756d6e00a865787465726e616cc0a97472756e6361746564c2a56578616374c3a6736f75726365a36c7370a46e6f7465c0"
+const GOLD_D_DEFINITIONS_EMPTY: str = "81ab446566696e6974696f6e7387aa726571756573745f69640aa673796d626f6ca178a6706c6163657390a97472756e6361746564c3a56578616374c2a6736f75726365a0a46e6f7465a8696e646578696e67"
+const GOLD_D_CHANGE_DETAILS: str = "81ad4368616e676544657461696c7385aa726571756573745f69640ea46c696e6503a66265666f726591a36f6c64a5616674657292a36e6577a56c696e6573a97472756e6361746564c2"
+const GOLD_D_CHANGE_DETAILS_NONE: str = "81ad4368616e676544657461696c7385aa726571756573745f69640fa46c696e6500a66265666f726590a5616674657290a97472756e6361746564c3"
+const GOLD_D_DIAGNOSTICS: str = "81ab446961676e6f737469637383aa726571756573745f696410a7636f6d6d616e64c3a56974656d739383a46c696e6501a87365766572697479a54572726f72a76d657373616765ac657870656374656420603b6083a46c696e6502a87365766572697479a75761726e696e67a76d657373616765a6756e7573656483a46c696e6503a87365766572697479a4496e666fa76d657373616765a0"
+const GOLD_D_DIAGNOSTICS_NONE: str = "81ab446961676e6f737469637383aa726571756573745f696411a7636f6d6d616e64c2a56974656d7390"
+const GOLD_D_APPLY_PREVIEW_EDIT: str = "81b04170706c79507265766965774564697483aa726571756573745f696404b965787065637465645f646f63756d656e745f76657273696f6e05a565646974739283a466726f6d00a2746f02a6696e73657274a2686983a466726f6d09a2746f09a6696e73657274a0"
+const GOLD_D_FIND_SET: str = "81a446696e6481a7636f6d6d616e6481a353657484a77061747465726ea46c6c766dae636173655f73656e736974697665c3aa77686f6c655f776f7264c2a57265676578c2"
+const GOLD_D_FIND_NEXT: str = "81a446696e6481a7636f6d6d616e64a44e657874"
+const GOLD_D_FIND_PREVIOUS: str = "81a446696e6481a7636f6d6d616e64a850726576696f7573"
+const GOLD_D_FIND_CLOSE: str = "81a446696e6481a7636f6d6d616e64a5436c6f7365"
+const GOLD_E_HELLO: str = "81a548656c6c6f83a776657273696f6e08aa73657373696f6e5f6964a3732d31a37069642a"
+const GOLD_E_OPENED: str = "81a64f70656e656482aa726571756573745f696401b0646f63756d656e745f76657273696f6e01"
+const GOLD_E_REVEALED: str = "81a852657665616c656481aa726571756573745f696402"
+const GOLD_E_APPLIED: str = "81a74170706c69656482aa726571756573745f696404b0646f63756d656e745f76657273696f6e06"
+const GOLD_E_REFUSED: str = "81a75265667573656482aa726571756573745f696404a6726561736f6ea9726561642d6f6e6c79"
+const GOLD_E_DISK_CONFLICT: str = "81ac4469736b436f6e666c69637482aa726571756573745f696409a474657874a56472616674"
+const GOLD_E_SAVE_REQUEST: str = "81ab536176655265717565737483aa726571756573745f696405a474657874ad666e206d61696e2829207b7d0ab0646f63756d656e745f76657273696f6e03"
+const GOLD_E_SAVE_REQUEST_LONG: str = "81ab536176655265717565737483aa726571756573745f69642aa474657874da01f46472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674647261667464726166746472616674b0646f63756d656e745f76657273696f6e03"
+const GOLD_E_SAVE_REQUEST_STR8: str = "81ab536176655265717565737483aa726571756573745f6964cc80a474657874d92878787878787878787878787878787878787878787878787878787878787878787878787878787878b0646f63756d656e745f76657273696f6ece00010000"
+const GOLD_E_STATE: str = "81a5537461746582aa726571756573745f6964c0a573746174658ea470617468ab7372632f6d61696e2e7273a46c696e6501a6636f6c756d6e01a56469727479c2a9726561645f6f6e6c79c3b0646f63756d656e745f76657273696f6e01a8746f705f6c696e6501ad76697369626c655f6c696e657318ab746f74616c5f6c696e6573ccc8aa63617265745f6c696e65ac666e206d61696e2829207b7db073656c656374696f6e5f6c656e67746800ac637572736f725f636f756e7401a6737461747573a0a466696e6489a5666f63757302a77061747465726ea46c6c766dae636173655f73656e736974697665c2aa77686f6c655f776f7264c2a57265676578c2a5746f74616c0ca6636170706564c2a5696e64657803a56572726f72c0"
+const GOLD_E_STATE_DEFAULT: str = "81a5537461746582aa726571756573745f696403a573746174658ea470617468a0a46c696e6500a6636f6c756d6e00a56469727479c2a9726561645f6f6e6c79c2b0646f63756d656e745f76657273696f6e00a8746f705f6c696e6500ad76697369626c655f6c696e657300ab746f74616c5f6c696e657300aa63617265745f6c696e65a0b073656c656374696f6e5f6c656e67746800ac637572736f725f636f756e7400a6737461747573a0a466696e64c0"
+const GOLD_E_STATE_FIND_ERROR: str = "81a5537461746582aa726571756573745f6964cfffffffffffffffffa573746174658ea470617468a5c3a92e7273a46c696e65ceffffffffa6636f6c756d6ece00011170a56469727479c3a9726561645f6f6e6c79c2b0646f63756d656e745f76657273696f6ecfffffffffffffffffa8746f705f6c696e6505ad76697369626c655f6c696e657301ab746f74616c5f6c696e657309aa63617265745f6c696e65a4f09f9880b073656c656374696f6e5f6c656e677468cd012cac637572736f725f636f756e7440a6737461747573a86e6f206d61746368a466696e6489a5666f63757301a77061747465726ea128ae636173655f73656e736974697665c3aa77686f6c655f776f7264c3a57265676578c3a5746f74616ccd1388a6636170706564c3a5696e64657800a56572726f72ae756e636c6f7365642067726f7570"
+const GOLD_E_FIND_DEFINITION: str = "81ae46696e64446566696e6974696f6e85aa726571756573745f696404a673796d626f6ca57468696e67a8706f736974696f6e82a46c696e6502a6636f6c756d6e05b0646f63756d656e745f76657273696f6e07a474657874b56c6574207468696e67203d20313b0a7468696e670a"
+const GOLD_E_FIND_DEFINITION_BARE: str = "81ae46696e64446566696e6974696f6e85aa726571756573745f696405a673796d626f6ca178a8706f736974696f6ec0b0646f63756d656e745f76657273696f6e00a474657874c0"
+const GOLD_E_OPEN_PATH: str = "81a84f70656e5061746886aa726571756573745f696405a470617468a87372632f622e7273a46c696e6504a6636f6c756d6e08a865787465726e616cc0a466726f6d84a470617468a87372632f612e7273a46c696e6502a6636f6c756d6e05a865787465726e616cc0"
+const GOLD_E_OPEN_PATH_EXTERNAL: str = "81a84f70656e5061746886aa726571756573745f696406a470617468a67e2f782e7273a46c696e6501a6636f6c756d6e00a865787465726e616ccfffffffffffffffffa466726f6dc0"
+const GOLD_E_CHANGE_DETAILS: str = "81ad4368616e676544657461696c7382aa726571756573745f696406a46c696e650c"
+const GOLD_E_RUN_DIAGNOSTICS: str = "81ae52756e446961676e6f737469637381aa726571756573745f696407"
+const GOLD_E_CLOSED: str = "81a6436c6f73656481a6726561736f6ea471756974"
+
+priv fn gold_hex(frame: std.bytes.Bytes) -> str {
+    assert frame.len() >= 4
+    let declared: u64 = 0
+    for i in 0..4u64 { declared = (declared << 8) | frame.byte(i).to_u64() }
+    assert declared == frame.len() - 4
+    std.enc.hex_str(frame.view_range(4, frame.len()))
+}
+
+priv fn expect_daemon_gold(hex: str, m: DaemonMessage) fails { ControlError, std.Malformed } {
+    assert control_decode_daemon(std.enc.hex_decode_vec(hex)?)? == m
+    assert gold_hex(control_encode_daemon(m)?) == hex
+}
+
+priv fn expect_editor_gold(hex: str, m: EditorMessage) fails { ControlError, std.Malformed } {
+    assert control_decode_editor(std.enc.hex_decode_vec(hex)?)? == m
+    assert gold_hex(control_encode_editor(m)?) == hex
+}
+
+priv fn gold_decode(hex: str) -> Result<DaemonMessage, ControlError> fails { std.Malformed } {
+    let raw = std.enc.hex_decode_vec(hex)?
+    try control_decode_daemon(raw)
+}
+
+test "the handshake and the buffer read as the daemon writes them" {
+    expect_daemon_gold(GOLD_D_WELCOME, .Welcome { version: CONTROL_VERSION.to_u16(), session_id: "s-1", buffer_id: 7 })?
+    expect_daemon_gold(GOLD_D_OPEN, .Open {
+        request_id: 1, buffer_id: 7, path: "src/main.rs", text: "fn main() {}\n", revision: .Some("abc"), line: .Some(3)
+        read_only: true, autosave: false
+    })?
+    expect_daemon_gold(GOLD_D_OPEN_EDGE, .Open {
+        request_id: std.u64.MAX, buffer_id: 300, path: "", text: "héllo 😀\n", revision: .None, line: .None
+        read_only: false, autosave: true
+    })?
+    expect_daemon_gold(GOLD_D_SET_AUTOSAVE, .SetAutosave { request_id: 8, autosave: true })?
+    expect_daemon_gold(GOLD_D_RETARGET, .Retarget { path: "moved/file.rs" })?
+}
+
+test "reveals, state requests and save answers read as the daemon writes them" {
+    let from = WireLocation { path: "src/lib.rs", line: 3, column: 9 }
+    expect_daemon_gold(GOLD_D_REVEAL, .Reveal { request_id: 2, line: 10, column: .Some(4), utf16: true, from: .Some(from) })?
+    expect_daemon_gold(GOLD_D_REVEAL_BARE, .Reveal { request_id: 3, line: std.u32.MAX, column: .None, utf16: false, from: .None })?
+    expect_daemon_gold(GOLD_D_GET_STATE, .GetState { request_id: 3 })?
+    expect_daemon_gold(GOLD_D_SAVED, .Saved { request_id: 5, revision: "9f8e7d6c" })?
+    expect_daemon_gold(GOLD_D_SAVE_REFUSED, .SaveRefused { request_id: 6, reason: "the file changed on disk" })?
+    expect_daemon_gold(GOLD_D_SAVE, .Save { request_id: 13 })?
+}
+
+test "disk changes read as the daemon writes them" {
+    expect_daemon_gold(GOLD_D_RELOAD, .Reload { request_id: 12, text: "", revision: .None })?
+    expect_daemon_gold(GOLD_D_DISK_CHANGED, .DiskChanged { request_id: 9, path: "src/main.rs", text: .Some("new branch"), revision: .Some("new") })?
+    expect_daemon_gold(GOLD_D_DISK_DELETED, .DiskChanged { request_id: 10, path: "src/main.rs", text: .None, revision: .None })?
+    expect_daemon_gold(GOLD_D_DISCARD_DELETED, .DiscardDeleted { request_id: 11, path: "src/main.rs" })?
+    expect_daemon_gold(GOLD_D_APPLY_PREVIEW_EDIT, .ApplyPreviewEdit {
+        request_id: 4, expected_document_version: 5, edits: [WireEdit { from: 0, to: 2, insert: "hi" }, WireEdit { from: 9, to: 9, insert: "" }]
+    })?
+}
+
+test "gutter marks, definitions, change details and diagnostics read as the daemon writes them" {
+    expect_daemon_gold(GOLD_D_GIT_MARKS, .GitMarks {
+        request_id: 7, marks: [WireMark { line: 12, kind: .Modified }, WireMark { line: 1, kind: .Added }, WireMark { line: 40, kind: .Deleted }]
+    })?
+    expect_daemon_gold(GOLD_D_GIT_MARKS_EMPTY, .GitMarks { request_id: 8, marks: [] })?
+    expect_daemon_gold(GOLD_D_DEFINITIONS, .Definitions {
+        request_id: 9, symbol: "thing"
+        places: [
+            WirePlace { path: "~/.cargo/registry/src/x/lib.rs", line: 4, text: "pub fn thing() {}", column: 8, external: .Some(12) }
+            WirePlace { path: "src/a.rs", line: 70000, text: "" }
+        ]
+        truncated: false, exact: true, source: "lsp", note: .None
+    })?
+    expect_daemon_gold(GOLD_D_DEFINITIONS_EMPTY, .Definitions { request_id: 10, symbol: "x", places: [], truncated: true, exact: false, source: "", note: .Some("indexing") })?
+    expect_daemon_gold(GOLD_D_CHANGE_DETAILS, .ChangeDetails { request_id: 14, line: 3, before: ["old"], after: ["new", "lines"], truncated: false })?
+    expect_daemon_gold(GOLD_D_CHANGE_DETAILS_NONE, .ChangeDetails { request_id: 15, line: 0, before: [], after: [], truncated: true })?
+    expect_daemon_gold(GOLD_D_DIAGNOSTICS, .Diagnostics {
+        request_id: 16, command: true
+        items: [
+            WireDiagnostic { line: 1, severity: .Error, message: "expected `;`" }
+            WireDiagnostic { line: 2, severity: .Warning, message: "unused" }
+            WireDiagnostic { line: 3, severity: .Info, message: "" }
+        ]
+    })?
+    expect_daemon_gold(GOLD_D_DIAGNOSTICS_NONE, .Diagnostics { request_id: 17, command: false, items: [] })?
+}
+
+test "every find command reads as the daemon writes it" {
+    expect_daemon_gold(GOLD_D_FIND_SET, .Find { command: .Set { pattern: "llvm", case_sensitive: true, whole_word: false, regex: false } })?
+    expect_daemon_gold(GOLD_D_FIND_NEXT, .Find { command: .Next })?
+    expect_daemon_gold(GOLD_D_FIND_PREVIOUS, .Find { command: .Previous })?
+    expect_daemon_gold(GOLD_D_FIND_CLOSE, .Find { command: .Close })?
+}
+
+test "the editor's answers are written as the daemon reads them" {
+    expect_editor_gold(GOLD_E_HELLO, .Hello { version: CONTROL_VERSION.to_u16(), session_id: "s-1", pid: 42 })?
+    expect_editor_gold(GOLD_E_OPENED, .Opened { request_id: 1, document_version: 1 })?
+    expect_editor_gold(GOLD_E_REVEALED, .Revealed { request_id: 2 })?
+    expect_editor_gold(GOLD_E_APPLIED, .Applied { request_id: 4, document_version: 6 })?
+    expect_editor_gold(GOLD_E_REFUSED, .Refused { request_id: 4, reason: "read-only" })?
+    expect_editor_gold(GOLD_E_DISK_CONFLICT, .DiskConflict { request_id: 9, text: "draft" })?
+    expect_editor_gold(GOLD_E_CHANGE_DETAILS, .ChangeDetails { request_id: 6, line: 12 })?
+    expect_editor_gold(GOLD_E_RUN_DIAGNOSTICS, .RunDiagnostics { request_id: 7 })?
+    expect_editor_gold(GOLD_E_CLOSED, .Closed { reason: "quit" })?
+}
+
+test "a save request carries its text in the smallest string header" {
+    expect_editor_gold(GOLD_E_SAVE_REQUEST, .SaveRequest { request_id: 5, text: "fn main() {}\n", document_version: 3 })?
+    expect_editor_gold(GOLD_E_SAVE_REQUEST_STR8, .SaveRequest { request_id: 128, text: "x".repeat(40), document_version: 65536 })?
+    expect_editor_gold(GOLD_E_SAVE_REQUEST_LONG, .SaveRequest { request_id: 42, text: "draft".repeat(100), document_version: 3 })?
+    let big = control_encode_editor(.SaveRequest { request_id: 1, text: "y".repeat(70000), document_version: 2 })?
+    assert big.len() - 4 == 70054
+    assert std.enc.hex_str(big.view_range(4, 44)) == "81ab536176655265717565737483aa726571756573745f696401a474657874db0001117079797979"
+}
+
+test "the editor's state is written as the daemon reads it" {
+    expect_editor_gold(GOLD_E_STATE, .State {
+        request_id: .None
+        state: EditorStateWire {
+            path: "src/main.rs", line: 1, column: 1, dirty: false, read_only: true, document_version: 1, top_line: 1
+            visible_lines: 24, total_lines: 200, caret_line: "fn main() {}", selection_length: 0, cursor_count: 1, status: ""
+            find: .Some(WireFind { focus: 2, pattern: "llvm", total: 12, index: 3 })
+        }
+    })?
+    expect_editor_gold(GOLD_E_STATE_DEFAULT, .State { request_id: .Some(3), state: EditorStateWire {} })?
+    expect_editor_gold(GOLD_E_STATE_FIND_ERROR, .State {
+        request_id: .Some(std.u64.MAX)
+        state: EditorStateWire {
+            path: "é.rs", line: std.u32.MAX, column: 70000, dirty: true, read_only: false, document_version: std.u64.MAX, top_line: 5
+            visible_lines: 1, total_lines: 9, caret_line: "😀", selection_length: 300, cursor_count: 64, status: "no match"
+            find: .Some(WireFind {
+                focus: 1, pattern: "(", case_sensitive: true, whole_word: true, regex: true, total: 5000, capped: true, index: 0
+                error: .Some("unclosed group")
+            })
+        }
+    })?
+}
+
+test "definition lookups and jumps are written as the daemon reads them" {
+    expect_editor_gold(GOLD_E_FIND_DEFINITION, .FindDefinition {
+        request_id: 4, symbol: "thing", position: .Some(WirePosition { line: 2, column: 5 }), document_version: 7
+        text: .Some("let thing = 1;\nthing\n")
+    })?
+    expect_editor_gold(GOLD_E_FIND_DEFINITION_BARE, .FindDefinition { request_id: 5, symbol: "x" })?
+    expect_editor_gold(GOLD_E_OPEN_PATH, .OpenPath {
+        request_id: 5, path: "src/b.rs", line: 4, column: 8, external: .None
+        from: .Some(WireLocation { path: "src/a.rs", line: 2, column: 5 })
+    })?
+    expect_editor_gold(GOLD_E_OPEN_PATH_EXTERNAL, .OpenPath { request_id: 6, path: "~/x.rs", line: 1, external: .Some(std.u64.MAX) })?
+}
+
+test "a message reads with what the daemon's decoder tolerates" {
+    // Missing defaulted field, an unknown field, a field keyed by its index, a struct as an array,
+    // a unit variant as a map to nil, a positive int in a signed format, trailing bytes, a missing
+    // optional, and text sent as a valid UTF-8 binary.
+    assert gold_decode("81a44f70656e87aa726571756573745f696401a96275666665725f696407a470617468a0a474657874a0a87265766973696f6ec0a46c696e65c0a9726561645f6f6e6c79c2")? == .Ok(.Open { request_id: 1, buffer_id: 7, path: "", text: "", revision: .None, line: .None, read_only: false })
+    assert gold_decode("81a8476574537461746582a57874726173c0aa726571756573745f696403")? == .Ok(.GetState { request_id: 3 })
+    assert gold_decode("81a84765745374617465810003")? == .Ok(.GetState { request_id: 3 })
+    assert gold_decode("81a8476574537461746582 0b c0 aa726571756573745f696403".replace(" ", ""))? == .Ok(.GetState { request_id: 3 })
+    assert gold_decode("81a847657453746174659103")? == .Ok(.GetState { request_id: 3 })
+    assert gold_decode("81a446696e6481a7636f6d6d616e6481a44e657874c0")? == .Ok(.Find { command: .Next })
+    assert gold_decode("81a8476574537461746581aa726571756573745f6964d005")? == .Ok(.GetState { request_id: 5 })
+    assert gold_decode("81a8476574537461746581aa726571756573745f696403c0")? == .Ok(.GetState { request_id: 3 })
+    assert gold_decode("81a652656c6f616482aa726571756573745f69640ca474657874a0")? == .Ok(.Reload { request_id: 12, text: "", revision: .None })
+    assert gold_decode("81a8526574617267657481a470617468c403616263")? == .Ok(.Retarget { path: "abc" })
+}
+
+test "a message the daemon's decoder would refuse is refused, never trapped on" {
+    let refused: Vec<str> = [
+        // An unknown variant, a missing field, a duplicate field, a number out of its type's range,
+        // a negative id, a struct variant without its fields, and a key that is two characters.
+        "81a44e6f706581aa726571756573745f696403"
+        "81a8476574537461746580"
+        "81a8476574537461746582aa726571756573745f696403aa726571756573745f696404"
+        "81a757656c636f6d6583a776657273696f6ece00010000aa73657373696f6e5f6964a0a96275666665725f696400"
+        "81a8476574537461746581aa726571756573745f6964ff"
+        "a84765745374617465"
+        "81a5496e70757482aa726571756573745f6964c0a66576656e74739181a34b657982a36b657981a443686172a26162a96d6f6469666965727300"
+        // A missing optional in a struct sent as an array, two variants in one map, truncated input,
+        // a string where a number goes, and nothing at all.
+        "81a652656c6f6164920ca0"
+        "82a84765745374617465810003a453617665810003"
+        "81a8476574537461746581aa726571756573745f6964"
+        "81a8476574537461746581aa726571756573745f6964a133"
+        ""
+    ]
+    for hex in refused {
+        assert gold_decode(hex)? is .Err(ControlError.Decode { .. })
+    }
+}

@@ -1,0 +1,445 @@
+/// Connected clients: the handshake, length-prefixed framing, a bounded outbound queue per client,
+/// broadcasts and the terminal backpressure policy. Every socket is non-blocking and owned by the
+/// reactor; a client that stops reading costs at most its queue.
+namespace daemon
+
+/// Messages queued for one client before further domain events are dropped.
+pub const CLIENT_QUEUE_CAPACITY: u64 = 256
+/// Queued messages at which a subscriber stops getting deltas and is marked behind: a whole-grid
+/// delta is hundreds of KB, and output must leave room for responses.
+pub const DELTA_HIGH_WATER: u64 = 64
+/// A client marked behind gets its single resync once its queue drains to this.
+pub const DELTA_LOW_WATER: u64 = 8
+/// Requests one connection may have accepted and not yet answered before its socket stops being
+/// read; bounds what waiting handlers hold.
+pub const MAX_IN_FLIGHT: u64 = 1024
+pub const READ_CHUNK: u64 = 65_536
+pub const SEND_BUFFER_BYTES: u64 = 1_048_576
+/// A drained outbox above this is given back, so one large answer does not stay resident.
+priv const OUTBOX_RETAIN: u64 = 262_144
+
+pub const LISTENER_TOKEN: u64 = 1
+pub const SIGNAL_TOKEN: u64 = 2
+pub const WAKE_TOKEN: u64 = 3
+pub const CLIENT_TOKEN_BASE: u64 = 4_294_967_296
+
+pub struct Client {
+    pub id: u64
+    pub fd: i32
+    pub kind: proto.ClientKind = .Unknown
+    pub caller_session_id: Option<proto.Id> = .None
+    pub watched_inbox: Option<proto.Id> = .None
+    pub greeted: bool = false
+    /// Close once everything queued is written (a rejected handshake).
+    pub closing: bool = false
+    pub dead: bool = false
+    pub decoder: proto.FrameDecoder = proto.FrameDecoder.new()
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub sent: u64 = 0
+    /// End offset in `out` of every queued frame, so the queue length is a message count.
+    pub ends: Vec<u64> = []
+    pub ends_head: u64 = 0
+    pub watching_writable: bool = false
+    pub reading: bool = true
+    pub in_flight: u64 = 0
+    pub subscriptions: Set<proto.Id> = Set.new()
+    /// Terminals whose deltas were dropped for this client; each owes one resync.
+    pub behind: Set<proto.Id> = Set.new()
+    /// The last grid of a terminal that ended while this client was behind on it.
+    pub finished: Map<proto.Id, Vec<u8>> = Map.new()
+}
+
+pub fn Client.queued(c: Client) -> u64 { c.ends.len() - c.ends_head }
+
+/// Appends one encoded frame; refused when the queue already holds `CLIENT_QUEUE_CAPACITY`.
+pub fn Client.push_frame(mut c: Client, frame: [u8]) -> bool {
+    if c.dead || c.queued() >= CLIENT_QUEUE_CAPACITY { return false }
+    c.out.push_bytes(frame)
+    c.ends.push(c.out.len())
+    true
+}
+
+/// Writes until the socket is full; false when the connection is gone.
+pub fn Client.flush(mut c: Client) -> bool needs { std.sys.Net } {
+    while c.sent < c.out.len() {
+        let f = std.os.from_raw(c.fd)
+        let step: Option<u64> = try { .Some(std.sys.Net.send_from(f, c.out, c.sent)?) } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => .Some(0)
+                .Other(code) => if code == std.os.EINTR { .None } else { c.dead = true; .Some(0) }
+                _ => { c.dead = true; .Some(0) }
+            }
+        }
+        let _ = std.os.into_raw(move f)
+        if c.dead { return false }
+        match step {
+            .Some(0) => break
+            .Some(n) => c.sent += n
+            .None => {}
+        }
+    }
+    while c.ends_head < c.ends.len() && c.ends[c.ends_head] <= c.sent { c.ends_head += 1 }
+    if c.sent == c.out.len() {
+        if c.out.cap() > OUTBOX_RETAIN { c.out = std.bytes.Bytes.new() } else { c.out.clear() }
+        c.sent = 0
+        c.ends.clear()
+        c.ends_head = 0
+    } else if c.sent >= OUTBOX_RETAIN {
+        let gone = c.sent
+        c.out.consume(gone)
+        let rest: Vec<u64> = []
+        for i in c.ends_head..c.ends.len() { rest.push(c.ends[i] - gone) }
+        c.ends = rest
+        c.ends_head = 0
+        c.sent = 0
+    }
+    true
+}
+
+pub fn client_token(id: u64) -> std.sys.Token { std.sys.Token { raw: CLIENT_TOKEN_BASE + id } }
+
+/// Watches a client for what it currently needs: reads unless paused, writes while bytes wait.
+pub fn Core.arm_client(mut core: Core, id: u64) needs { std.sys.Poll } {
+    let .Some(c) = core.clients.get_view(id) else { return }
+    let want_write = c.sent < c.out.len()
+    let interest = if c.reading { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    if want_write { interest = interest.with(.Writable) }
+    let fd = c.fd
+    let _ = core.clients.modify(id) { c => c.watching_writable = want_write }
+    if interest.is_empty() {
+        std.sys.Poll.deregister(mut core.poll, fd) ?? ()
+        return
+    }
+    let modified = try { std.sys.Poll.modify(mut core.poll, fd, client_token(id), interest)? } catch { std.sys.IoError { .. } => {
+        std.sys.Poll.register(mut core.poll, fd, client_token(id), interest) ?? ()
+    } }
+    let _ = modified
+}
+
+pub fn Core.greeted_clients(core: Core) -> u64 {
+    let n: u64 = 0
+    for c in core.clients.values_view() { if c.greeted && !c.dead { n += 1 } }
+    n
+}
+
+/// Queues `frame` for client `id` and writes what the socket takes now.
+pub fn Core.send_frame(mut core: Core, id: u64, frame: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let queued = false
+    let _ = core.clients.modify(id) { c =>
+        if c.push_frame(frame) {
+            queued = true
+            let _ = c.flush()
+        }
+    }
+    if queued { core.after_write(id) }
+    queued
+}
+
+/// Re-arms a client after a write and pays the resyncs it is owed once its queue has drained.
+pub fn Core.after_write(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = core.clients.get_view(id) else { return }
+    if c.dead { return }
+    let drained = c.queued() <= DELTA_LOW_WATER && !c.behind.is_empty()
+    let closing = c.closing && c.sent == c.out.len()
+    let wants = c.watching_writable != (c.sent < c.out.len())
+    if drained { core.recover_client(id) }
+    if closing {
+        let _ = core.clients.modify(id) { c => c.dead = true }
+        return
+    }
+    if wants { core.arm_client(id) }
+}
+
+/// One fresh snapshot per terminal this client fell behind on, never the dropped backlog.
+pub fn Core.recover_client(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = core.clients.get_view(id) else { return }
+    let owed: Vec<proto.Id> = []
+    for t in c.behind.items_view() { owed.push(t) }
+    for terminal_id in owed {
+        let queued = match core.clients.get_view(id) { .Some(c) => c.queued(), .None => return }
+        if queued > DELTA_LOW_WATER { break }
+        let kept: Option<Vec<u8>> = .None
+        let _ = core.clients.modify(id) { c => kept = c.finished.remove(terminal_id) }
+        let frame: Option<Vec<u8>> = match move kept {
+            .Some(f) => .Some(f)
+            .None => core.resync_frame(terminal_id)
+        }
+        let sent = match frame {
+            .Some(f) => {
+                let ok = false
+                let _ = core.clients.modify(id) { c => ok = c.push_frame(f) }
+                ok
+            }
+            .None => true
+        }
+        if !sent { break }
+        let _ = core.clients.modify(id) { c =>
+            let _ = c.behind.remove(terminal_id)
+            let _ = c.flush()
+        }
+    }
+    core.arm_client(id)
+}
+
+pub fn encode_event(move event: proto.DaemonEvent) -> Option<Vec<u8>> {
+    let frame = proto.encode_frame(proto.DaemonMessage.Event(event)) catch { _ => return .None }
+    .Some(frame)
+}
+
+/// A CLI connection is not sent terminal chatter: a controller waiting in `run wait` must not
+/// queue behind a terminal burst.
+pub fn cli_skips(kind: proto.ClientKind, event: proto.DaemonEvent) -> bool {
+    kind is .Cli && event is .TerminalActivity { .. } | .TerminalBell { .. } | .ClipboardStore { .. } | .EditorFrame { .. } | .EditorFocusRequested { .. } | .ProviderUsageChanged { .. }
+}
+
+/// Every greeted client; a momentarily full queue drops this one event, and the client resyncs
+/// domain state with its next snapshot.
+pub fn Core.broadcast(mut core: Core, move event: proto.DaemonEvent) needs { std.sys.Net, std.sys.Poll } {
+    let chatter = cli_skips(.Cli, event)
+    let .Some(frame) = encode_event(move event) else { return }
+    let ids: Vec<u64> = []
+    for c in core.clients.values_view() {
+        if c.greeted && !c.dead && !(chatter && c.kind is .Cli) { ids.push(c.id) }
+    }
+    for id in ids { let _ = core.send_frame(id, frame) }
+}
+
+/// `event` to every greeted client not subscribed to `terminal_id` (unread badges).
+pub fn Core.notify_non_subscribers(mut core: Core, terminal_id: proto.Id, move event: proto.DaemonEvent) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(frame) = encode_event(move event) else { return }
+    let ids: Vec<u64> = []
+    for c in core.clients.values_view() {
+        if c.greeted && !c.dead && !(c.kind is .Cli) && !c.subscriptions.contains(terminal_id) { ids.push(c.id) }
+    }
+    for id in ids { let _ = core.send_frame(id, frame) }
+}
+
+/// A delta to its subscribers. A lagging subscriber is marked behind and skipped; once its queue
+/// has drained it gets one resync instead of the backlog, so the PTY never waits on a client.
+pub fn Core.route_delta(mut core: Core, terminal_id: proto.Id, frame: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let targets: Vec<u64> = []
+    for c in core.clients.values_view() {
+        if !c.dead && c.subscriptions.contains(terminal_id) { targets.push(c.id) }
+    }
+    let resync: Option<Vec<u8>> = .None
+    for id in targets {
+        let (behind, queued) = match core.clients.get_view(id) {
+            .Some(c) => (c.behind.contains(terminal_id), c.queued())
+            .None => continue
+        }
+        if behind {
+            if queued > DELTA_LOW_WATER { continue }
+            if resync.is_none() { resync = core.resync_frame(terminal_id) }
+            if resync is .Some(f) {
+                let _ = core.clients.modify(id) { c =>
+                    if c.push_frame(f) {
+                        let _ = c.behind.remove(terminal_id)
+                        let _ = c.flush()
+                    }
+                }
+                core.after_write(id)
+            }
+            continue
+        }
+        let delivered = false
+        let _ = core.clients.modify(id) { c =>
+            if queued < DELTA_HIGH_WATER && c.push_frame(frame) {
+                delivered = true
+                let _ = c.flush()
+            } else {
+                let _ = c.behind.insert(terminal_id)
+            }
+        }
+        if delivered { core.after_write(id) }
+    }
+}
+
+/// The terminal's current grid as an encoded `TerminalResync`, at its current emit sequence.
+pub fn Core.resync_frame(core: Core, terminal_id: proto.Id) -> Option<Vec<u8>> {
+    let .Some(t) = core.terminals.get_view(terminal_id) else { return .None }
+    let snapshot = t.engine.snapshot(proto.DEFAULT_SCROLLBACK_TAIL)
+    snapshot.seq = t.emit_seq
+    encode_event(proto.DaemonEvent.TerminalResync { terminal_id, snapshot })
+}
+
+/// Answers `reply`. A response that cannot be queued drops the connection: the client blocks on
+/// its request id with no timeout of its own, and a disconnect is what it recovers from.
+pub fn Core.respond(mut core: Core, reply: Reply, move body: Result<proto.Response, proto.ProtocolError>, later: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    if later {
+        let _ = core.clients.modify(reply.client) { c => if c.in_flight > 0 { c.in_flight -= 1 } }
+    }
+    if !core.clients.contains(reply.client) { return }
+    let message = proto.DaemonMessage.Response { request_id: reply.request_id, body }
+    let frame = proto.encode_frame(message) catch { _ => {
+        let fallback = proto.DaemonMessage.Response { request_id: reply.request_id, body: .Err(proto.ProtocolError.internal("the response did not fit in a frame")) }
+        proto.encode_frame(fallback) ?? []
+    } }
+    if !core.send_frame(reply.client, frame) {
+        core.log.warn("could not deliver a response; dropping the client connection")
+        let _ = core.clients.modify(reply.client) { c => c.dead = true }
+    } else if later {
+        core.resume_reading(reply.client)
+    }
+}
+
+pub fn Core.resume_reading(mut core: Core, id: u64) needs { std.sys.Poll } {
+    let paused = match core.clients.get_view(id) { .Some(c) => !c.reading && c.in_flight < MAX_IN_FLIGHT, .None => false }
+    if paused {
+        let _ = core.clients.modify(id) { c => c.reading = true }
+        core.arm_client(id)
+    }
+}
+
+/// Accepts every pending connection; each is non-blocking with a 1 MiB send buffer, so a
+/// whole-grid delta leaves in one write instead of dozens.
+pub fn Core.accept_all(mut core: Core, listener: i32) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move l)
+        let .Some(conn) = move next else { break }
+        let fd = std.os.into_raw(move conn)
+        let _ = try std.os.Libc.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, std.os.SockOpt { value: SEND_BUFFER_BYTES.to_i32() }, 4)
+        let id = core.next_client
+        core.next_client += 1
+        core.clients.insert(id, Client { id, fd })
+        let watched = try { std.sys.Poll.register(mut core.poll, fd, client_token(id), std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => {
+            let _ = core.clients.remove(id)
+            close_fd(fd)
+        } }
+        let _ = watched
+    }
+}
+
+priv const SOL_SOCKET: i32 = if std.os.linux() { 1 } else { 65535 }
+priv const SO_SNDBUF: i32 = if std.os.linux() { 7 } else { 4097 }
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+/// Forgets a client: its subscriptions die with it, and its socket is closed.
+pub fn Core.drop_client(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = core.clients.remove(id) else { return }
+    core.retire_watch(id)
+    let _ = core.watch_generations.remove(id)
+    for t in c.subscriptions.items_view() {
+        let _ = core.terminals.modify(t) { term => if term.subscribers > 0 { term.subscribers -= 1 } }
+    }
+    std.sys.Poll.deregister(mut core.poll, c.fd) ?? ()
+    close_fd(c.fd)
+}
+
+/// Reads what arrived, frames it, and dispatches each whole message in order. The declared length
+/// of a frame is checked against `MAX_FRAME_SIZE` before any of its payload is kept.
+pub fn Core.on_client(mut core: Core, id: u64, readable: bool, writable: bool, hangup: bool) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    if writable {
+        let _ = core.clients.modify(id) { c => let _ = c.flush() }
+        core.after_write(id)
+    }
+    if !readable && !hangup {
+        core.reap_dead_client(id)
+        return
+    }
+    let payloads: Vec<Vec<u8>> = []
+    let ended = false
+    let _ = core.clients.modify(id) { c =>
+        if !c.reading || c.dead { return }
+        let buf = std.bytes.Bytes.with_capacity(READ_CHUNK)
+        let f = std.os.from_raw(c.fd)
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(f, mut buf, READ_CHUNK)?) } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Some(1) } else { .None }
+        }
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Some(0) | .None => {
+                ended = true
+                return
+            }
+            .Some(_) => {}
+        }
+        c.decoder.push(buf.view_of())
+        loop {
+            let next = try { c.decoder.next_frame()? } catch { _ => {
+                ended = true
+                break
+            } }
+            match move next {
+                .Some(p) => payloads.push(p)
+                .None => break
+            }
+        }
+    }
+    for p in payloads {
+        if core.stop_requested { break }
+        core.on_frame(id, p)
+    }
+    if ended { let _ = core.clients.modify(id) { c => c.dead = true } }
+    core.reap_dead_client(id)
+}
+
+pub fn Core.reap_dead_client(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let dead = match core.clients.get_view(id) { .Some(c) => c.dead, .None => false }
+    if dead { core.drop_client(id) }
+}
+
+/// The first frame must be a `Hello` of this protocol version; anything else is rejected and the
+/// connection closes once the rejection is written.
+pub fn Core.on_frame(mut core: Core, id: u64, payload: [u8]) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    let greeted = match core.clients.get_view(id) { .Some(c) => c.greeted, .None => return }
+    if !greeted {
+        core.handshake(id, payload)
+        return
+    }
+    let message = proto.decode_payload<proto.ClientMessage>(payload) catch { _ => {
+        core.log.warn("undecodable client frame; closing")
+        let _ = core.clients.modify(id) { c => c.dead = true }
+        return
+    } }
+    match move message {
+        .Request { request_id, body } => {
+            let reply = Reply { client: id, request_id }
+            core.handle(reply, move body)
+        }
+        .Hello(_) => {}
+    }
+}
+
+priv fn Core.handshake(mut core: Core, id: u64, payload: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let hello: Option<proto.Hello> = match (try proto.decode_payload<proto.ClientMessage>(payload)) {
+        .Ok(.Hello(h)) => .Some(h)
+        _ => .None
+    }
+    let reject: Option<str> = match hello {
+        .Some(h) => if h.protocol_version != proto.PROTOCOL_VERSION { .Some("protocol ${h.protocol_version} != ${proto.PROTOCOL_VERSION}") } else { .None }
+        .None => .Some("expected Hello")
+    }
+    if reject is .Some(reason) {
+        let message = proto.DaemonMessage.HelloReject(proto.HelloReject { daemon_protocol_version: proto.PROTOCOL_VERSION, reason: reason.clone() })
+        let frame = proto.encode_frame(message) ?? []
+        let _ = core.clients.modify(id) { c =>
+            c.closing = true
+            let _ = c.push_frame(frame)
+            let _ = c.flush()
+        }
+        core.after_write(id)
+        return
+    }
+    let .Some(h) = hello else { return }
+    let ack = proto.DaemonMessage.HelloAck(proto.HelloAck {
+        protocol_version: proto.PROTOCOL_VERSION
+        daemon_version: core.version.clone()
+        instance_id: core.instance_id.clone()
+        started_at: core.started_at.clone()
+        editor_surface: core.config.editor_surface
+    })
+    let frame = proto.encode_frame(ack) ?? []
+    let _ = core.clients.modify(id) { c =>
+        c.kind = h.client_kind
+        c.caller_session_id = h.caller_session_id
+        c.greeted = true
+        let _ = c.push_frame(frame)
+        let _ = c.flush()
+    }
+    core.after_write(id)
+}

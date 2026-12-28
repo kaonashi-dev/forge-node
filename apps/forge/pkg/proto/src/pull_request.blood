@@ -1,0 +1,380 @@
+namespace proto
+
+// Read-only pull-request state fetched from forge hosts: cached runtime data, never persisted
+// as authoritative application state.
+
+@derive(Eq, Show)
+pub struct PullRequest {
+    /// The project that owns the repository, or none for a personal result from a repository
+    /// Forge does not know.
+    pub project_id: Option<Id>
+    /// `owner/name`.
+    pub repository: str
+    /// `github.com` or a GitHub Enterprise hostname.
+    pub host: str
+    pub number: u32
+    pub title: str
+    /// Markdown, potentially truncated for the wire budget.
+    pub body: str
+    pub body_truncated: bool
+    pub url: str
+    /// Author login.
+    pub author: str
+    pub base_ref: str
+    pub head_ref: str
+    pub is_draft: bool
+    pub review_decision: Option<ReviewDecision>
+    pub labels: Vec<PullRequestLabel>
+    pub assignees: Vec<str>
+    /// User or team logins requested to review.
+    pub review_requests: Vec<str>
+    pub additions: u32
+    pub deletions: u32
+    pub changed_files: u32
+    pub comment_count: u32
+    pub created_at: Timestamp
+    pub updated_at: Timestamp
+    pub relations: PullRequestRelations
+}
+
+@derive(Eq, Show)
+pub struct PullRequestLabel {
+    pub name: str
+    /// Conventionally a hexadecimal RGB value.
+    pub color: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReviewDecision {
+    Approved
+    ChangesRequested
+    ReviewRequired
+    /// A decision this build does not recognize.
+    Unknown
+}
+
+/// Non-exclusive relationships between the authenticated viewer and a pull request.
+@derive(Copy, Eq, Show)
+pub struct PullRequestRelations {
+    pub assigned: bool
+    pub review_requested: bool
+    pub authored: bool
+}
+
+pub fn PullRequestRelations.is_mine(r: PullRequestRelations) -> bool { r.assigned || r.review_requested || r.authored }
+
+/// The authenticated account for one forge host.
+@derive(Eq, Show)
+pub struct PullRequestViewer {
+    pub host: str
+    pub login: str
+}
+
+/// What went wrong, classified so a client can write its own sentence instead of pasting the
+/// CLI's.
+@derive(Copy, Eq, Show)
+pub enum PullRequestFailureKind {
+    CliMissing
+    /// The CLI has no usable credentials for the host.
+    NotSignedIn
+    TimedOut
+    HostRefused
+    /// One repository could not be read, while the host itself answered.
+    RepositoryRefused
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct PullRequestFailure {
+    pub host: str
+    /// None for a host-wide failure.
+    pub repository: Option<str>
+    /// What the GUI renders, never `message`.
+    pub kind: PullRequestFailureKind
+    /// Diagnostic detail for logs and a details disclosure; never the headline a user reads.
+    pub message: str
+}
+
+/// Refresh status for one project.
+@derive(Eq, Show)
+pub struct PullRequestSource {
+    pub project_id: Id
+    pub host: Option<str>
+    pub repository: Option<str>
+    pub status: PullRequestSourceStatus
+}
+
+@derive(Copy, Eq, Show)
+pub enum PullRequestSourceStatus {
+    Ready
+    NoGitRepository
+    NoRemote
+    UnsupportedHost
+    InvalidRemote
+    Failed
+    Unknown
+}
+
+/// Complete cached pull-request state shared with clients.
+@derive(Eq, Show)
+pub struct PullRequestState {
+    pub pull_requests: Vec<PullRequest> = []
+    /// One per successfully queried host.
+    pub viewers: Vec<PullRequestViewer> = []
+    pub sources: Vec<PullRequestSource> = []
+    /// Host- or repository-specific failures that did not invalidate all data.
+    pub failures: Vec<PullRequestFailure> = []
+    /// Global refresh failure, if the operation could not produce a result.
+    pub error: Option<str> = .None
+    pub refreshed_at: Option<Timestamp> = .None
+    /// The project the listing was narrowed to; none asked about every project.
+    pub project_id: Option<Id> = .None
+}
+
+// ---- Wire
+
+impl Wire for PullRequest {
+    fn write(x: PullRequest, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 23)
+        put(mut w, "project_id", x.project_id)?
+        put(mut w, "repository", x.repository)?
+        put(mut w, "host", x.host)?
+        put(mut w, "number", x.number)?
+        put(mut w, "title", x.title)?
+        put(mut w, "body", x.body)?
+        put(mut w, "body_truncated", x.body_truncated)?
+        put(mut w, "url", x.url)?
+        put(mut w, "author", x.author)?
+        put(mut w, "base_ref", x.base_ref)?
+        put(mut w, "head_ref", x.head_ref)?
+        put(mut w, "is_draft", x.is_draft)?
+        put(mut w, "review_decision", x.review_decision)?
+        put(mut w, "labels", x.labels)?
+        put(mut w, "assignees", x.assignees)?
+        put(mut w, "review_requests", x.review_requests)?
+        put(mut w, "additions", x.additions)?
+        put(mut w, "deletions", x.deletions)?
+        put(mut w, "changed_files", x.changed_files)?
+        put(mut w, "comment_count", x.comment_count)?
+        put(mut w, "created_at", x.created_at)?
+        put(mut w, "updated_at", x.updated_at)?
+        put(mut w, "relations", x.relations)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequest fails { WireError } {
+        expect_struct(d, n, "PullRequest", 23)?
+        PullRequest {
+            project_id: opt(d, n, "project_id", 0)?
+            repository: req(d, n, "repository", 1)?
+            host: req(d, n, "host", 2)?
+            number: req(d, n, "number", 3)?
+            title: req(d, n, "title", 4)?
+            body: req(d, n, "body", 5)?
+            body_truncated: req(d, n, "body_truncated", 6)?
+            url: req(d, n, "url", 7)?
+            author: req(d, n, "author", 8)?
+            base_ref: req(d, n, "base_ref", 9)?
+            head_ref: req(d, n, "head_ref", 10)?
+            is_draft: req(d, n, "is_draft", 11)?
+            review_decision: opt(d, n, "review_decision", 12)?
+            labels: req(d, n, "labels", 13)?
+            assignees: req(d, n, "assignees", 14)?
+            review_requests: req(d, n, "review_requests", 15)?
+            additions: req(d, n, "additions", 16)?
+            deletions: req(d, n, "deletions", 17)?
+            changed_files: req(d, n, "changed_files", 18)?
+            comment_count: req(d, n, "comment_count", 19)?
+            created_at: req(d, n, "created_at", 20)?
+            updated_at: req(d, n, "updated_at", 21)?
+            relations: req(d, n, "relations", 22)?
+        }
+    }
+}
+
+impl Wire for PullRequestLabel {
+    fn write(x: PullRequestLabel, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "name", x.name)?
+        put(mut w, "color", x.color)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestLabel fails { WireError } {
+        expect_struct(d, n, "PullRequestLabel", 2)?
+        PullRequestLabel {
+            name: req(d, n, "name", 0)?
+            color: req(d, n, "color", 1)?
+        }
+    }
+}
+
+pub fn ReviewDecision.name(r: ReviewDecision) -> str {
+    match r {
+        .Approved => "Approved"
+        .ChangesRequested => "ChangesRequested"
+        .ReviewRequired => "ReviewRequired"
+        .Unknown => "Unknown"
+    }
+}
+
+impl Wire for ReviewDecision {
+    fn write(x: ReviewDecision, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> ReviewDecision fails { WireError } {
+        let v = variant(d, n, "ReviewDecision")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Approved" => .Approved
+            "ChangesRequested" => .ChangesRequested
+            "ReviewRequired" => .ReviewRequired
+            _ => .Unknown
+        }
+    }
+}
+
+impl Wire for PullRequestRelations {
+    fn write(x: PullRequestRelations, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 3)
+        put(mut w, "assigned", x.assigned)?
+        put(mut w, "review_requested", x.review_requested)?
+        put(mut w, "authored", x.authored)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestRelations fails { WireError } {
+        expect_struct(d, n, "PullRequestRelations", 3)?
+        PullRequestRelations {
+            assigned: req(d, n, "assigned", 0)?
+            review_requested: req(d, n, "review_requested", 1)?
+            authored: req(d, n, "authored", 2)?
+        }
+    }
+}
+
+impl Wire for PullRequestViewer {
+    fn write(x: PullRequestViewer, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 2)
+        put(mut w, "host", x.host)?
+        put(mut w, "login", x.login)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestViewer fails { WireError } {
+        expect_struct(d, n, "PullRequestViewer", 2)?
+        PullRequestViewer {
+            host: req(d, n, "host", 0)?
+            login: req(d, n, "login", 1)?
+        }
+    }
+}
+
+pub fn PullRequestFailureKind.name(k: PullRequestFailureKind) -> str {
+    match k {
+        .CliMissing => "CliMissing"
+        .NotSignedIn => "NotSignedIn"
+        .TimedOut => "TimedOut"
+        .HostRefused => "HostRefused"
+        .RepositoryRefused => "RepositoryRefused"
+        .Unknown => "Unknown"
+    }
+}
+
+impl Wire for PullRequestFailureKind {
+    fn write(x: PullRequestFailureKind, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestFailureKind fails { WireError } {
+        let v = variant(d, n, "PullRequestFailureKind")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "CliMissing" => .CliMissing
+            "NotSignedIn" => .NotSignedIn
+            "TimedOut" => .TimedOut
+            "HostRefused" => .HostRefused
+            "RepositoryRefused" => .RepositoryRefused
+            _ => .Unknown
+        }
+    }
+}
+
+impl Wire for PullRequestFailure {
+    fn write(x: PullRequestFailure, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "host", x.host)?
+        put(mut w, "repository", x.repository)?
+        put(mut w, "kind", x.kind)?
+        put(mut w, "message", x.message)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestFailure fails { WireError } {
+        expect_struct(d, n, "PullRequestFailure", 4)?
+        PullRequestFailure {
+            host: req(d, n, "host", 0)?
+            repository: opt(d, n, "repository", 1)?
+            kind: req(d, n, "kind", 2)?
+            message: req(d, n, "message", 3)?
+        }
+    }
+}
+
+impl Wire for PullRequestSource {
+    fn write(x: PullRequestSource, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 4)
+        put(mut w, "project_id", x.project_id)?
+        put(mut w, "host", x.host)?
+        put(mut w, "repository", x.repository)?
+        put(mut w, "status", x.status)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestSource fails { WireError } {
+        expect_struct(d, n, "PullRequestSource", 4)?
+        PullRequestSource {
+            project_id: req(d, n, "project_id", 0)?
+            host: opt(d, n, "host", 1)?
+            repository: opt(d, n, "repository", 2)?
+            status: req(d, n, "status", 3)?
+        }
+    }
+}
+
+pub fn PullRequestSourceStatus.name(s: PullRequestSourceStatus) -> str {
+    match s {
+        .Ready => "Ready"
+        .NoGitRepository => "NoGitRepository"
+        .NoRemote => "NoRemote"
+        .UnsupportedHost => "UnsupportedHost"
+        .InvalidRemote => "InvalidRemote"
+        .Failed => "Failed"
+        .Unknown => "Unknown"
+    }
+}
+
+impl Wire for PullRequestSourceStatus {
+    fn write(x: PullRequestSourceStatus, mut w: msgpack.Writer) fails { msgpack.Error } { put_unit(mut w, x.name())? }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestSourceStatus fails { WireError } {
+        let v = variant(d, n, "PullRequestSourceStatus")?
+        unit_payload(d, v, v.name)?
+        match v.name {
+            "Ready" => .Ready
+            "NoGitRepository" => .NoGitRepository
+            "NoRemote" => .NoRemote
+            "UnsupportedHost" => .UnsupportedHost
+            "InvalidRemote" => .InvalidRemote
+            "Failed" => .Failed
+            _ => .Unknown
+        }
+    }
+}
+
+impl Wire for PullRequestState {
+    fn write(x: PullRequestState, mut w: msgpack.Writer) fails { msgpack.Error } {
+        put_struct(mut w, 7)
+        put(mut w, "pull_requests", x.pull_requests)?
+        put(mut w, "viewers", x.viewers)?
+        put(mut w, "sources", x.sources)?
+        put(mut w, "failures", x.failures)?
+        put(mut w, "error", x.error)?
+        put(mut w, "refreshed_at", x.refreshed_at)?
+        put(mut w, "project_id", x.project_id)?
+    }
+    fn read(d: msgpack.Doc, n: msgpack.Node) -> PullRequestState fails { WireError } {
+        expect_struct(d, n, "PullRequestState", 7)?
+        PullRequestState {
+            pull_requests: req(d, n, "pull_requests", 0)?
+            viewers: req(d, n, "viewers", 1)?
+            sources: req(d, n, "sources", 2)?
+            failures: req(d, n, "failures", 3)?
+            error: opt(d, n, "error", 4)?
+            refreshed_at: opt(d, n, "refreshed_at", 5)?
+            project_id: def(d, n, "project_id", 6, .None)?
+        }
+    }
+}

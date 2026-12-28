@@ -1,0 +1,661 @@
+namespace proto
+
+// Pure transitions, rails, attention, addresses and clamps. The daemon is the only caller that
+// persists a result. These functions do not pick a next task.
+
+pub fn RunStatus.is_open(s: RunStatus) -> bool { s == .Active || s == .Interrupted }
+
+/// A dependent may start only after the predecessor was accepted or merged.
+pub fn TaskStatus.satisfies_dependency(s: TaskStatus) -> bool { s == .Accepted || s == .Integrated }
+
+pub fn TaskStatus.is_final(s: TaskStatus) -> bool {
+    s == .Integrated || s == .Cancelled || s == .Failed || s == .Unrecognized
+}
+
+pub fn Attempt.is_live(a: Attempt) -> bool { a.phase == .Starting || a.phase == .Running }
+
+priv fn policy_refusal(rail: str, message: str) -> RailRefusal { RailRefusal { rail: rail.clone(), message: message.clone() } }
+
+/// What moved activity. `Silence` is a trigger so a test can show it is a no-op.
+@derive(Copy, Eq, Show)
+pub enum ActivityTrigger {
+    /// Provider hook. Only `Working`, `Waiting` and `Idle` are applied.
+    Hook(ActivityState)
+    /// Provider hook: the agent opened a question. Waiting until a hook says otherwise.
+    Question
+    /// Bytes written to the PTY while the session was idle or waiting.
+    Input
+    /// Time passed with no hook and no input.
+    Silence
+    /// The process exited. Does not settle an attempt.
+    ProcessExit
+}
+
+/// Activity after `trigger`. Silence returns `current` unchanged.
+pub fn apply_activity(current: AgentActivity, trigger: ActivityTrigger, now: Timestamp) -> AgentActivity {
+    let next_state: ActivityState = match trigger {
+        .Silence => return current.clone()
+        .ProcessExit => return current.clone()
+        .Input => {
+            let answering = current.evidence == .Some(ActivityEvidence.Question)
+            if answering || !(current.state == .Idle || current.state == .Waiting) { return current.clone() }
+            .Working
+        }
+        .Question => {
+            let since = if current.state == .Waiting { current.since.clone() } else { now.clone() }
+            return AgentActivity { state: .Waiting, since, evidence: .Some(.Question) }
+        }
+        .Hook(state) => match state {
+            .Working | .Waiting | .Idle => state
+            _ => return current.clone()
+        }
+    }
+    if next_state == current.state { return current.clone() }
+    let evidence: Option<ActivityEvidence> = match trigger {
+        .Input => .Some(.Input)
+        .Hook(_) => .Some(.Hook)
+        .Question => .Some(.Question)
+        .ProcessExit => .Some(.Exit)
+        .Silence => .None
+    }
+    AgentActivity { state: next_state, since: now.clone(), evidence }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PointerDecision {
+    /// Type one line, then a separate carriage return.
+    Type
+    /// Remember it until the next Idle that has not already typed.
+    Queue
+    /// Do not type. The message stays in the inbox.
+    Suppress
+}
+
+/// Whether a stored message may be hinted at on the PTY. A watched inbox wins over Idle.
+/// Waiting, Starting and Unknown never type.
+pub fn pointer_decision(state: ActivityState, inbox_watched: bool, typed_this_idle: bool) -> PointerDecision {
+    if inbox_watched { return .Suppress }
+    match state {
+        .Idle if !typed_this_idle => .Type
+        .Working | .Waiting | .Starting | .Unknown => .Queue
+        .Idle | .Unrecognized => .Suppress
+    }
+}
+
+/// One line, no newline. The caller writes a carriage return afterwards.
+pub fn pointer_line(unread: u64) -> str {
+    let n = std.num.max(unread, 1)
+    let noun = if n == 1 { "message" } else { "messages" }
+    "Forge: $n new $noun for this task — read your inbox"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReportRefuse {
+    /// The caller is not the attempt's session.
+    Foreign
+    /// The attempt is not the live one, or it already settled.
+    Superseded
+}
+
+/// Only an explicit report of a live attempt, from its own session, settles it.
+pub fn settle_report(phase: AttemptPhase, attempt_session: Option<Id>, caller: Option<Id>, newer_attempt_exists: bool) -> Result<(), ReportRefuse> {
+    if newer_attempt_exists || !(phase == .Starting || phase == .Running) { return .Err(.Superseded) }
+    if caller.is_none() || caller != attempt_session { return .Err(.Foreign) }
+    .Ok(())
+}
+
+/// Task status after a report the policy accepted. Does not look at a timer.
+pub fn task_status_after_report(outcome: ReportOutcome, attempts_used: u32, max_attempts: u32) -> TaskStatus {
+    match outcome {
+        .Blocked => .Blocked
+        .Done | .Unrecognized => .Review
+        .Failed if attempts_used >= max_attempts => .Failed
+        .Failed => .Review
+    }
+}
+
+/// Where a task goes when its live attempt is lost and nobody reported.
+pub fn task_status_after_loss(attempts_used: u32, max_attempts: u32) -> TaskStatus {
+    if attempts_used >= max_attempts { .Failed } else { .Ready }
+}
+
+pub fn allow_new_task(existing: u64, limits: OrchestrationLimits) -> Result<(), RailRefusal> {
+    if existing >= limits.max_tasks_per_run.to_u64() {
+        return .Err(policy_refusal("max_tasks", "run already has $existing tasks (limit ${limits.max_tasks_per_run})"))
+    }
+    .Ok(())
+}
+
+pub fn allow_start(active_in_run: u64, attempts_used: u32, mode: WorkMode, workspace_has_writer: bool, limits: OrchestrationLimits) -> Result<(), RailRefusal> {
+    if active_in_run >= limits.max_active_attempts_per_run.to_u64() {
+        return .Err(policy_refusal("max_active_attempts", "run already has $active_in_run live attempts (limit ${limits.max_active_attempts_per_run})"))
+    }
+    if attempts_used >= limits.max_attempts_per_task {
+        return .Err(policy_refusal("max_attempts", "task already used $attempts_used attempts (limit ${limits.max_attempts_per_task})"))
+    }
+    if mode == .Write && workspace_has_writer {
+        return .Err(policy_refusal("one_writer", "this workspace already has a live writing attempt"))
+    }
+    .Ok(())
+}
+
+pub fn allow_nested_run(parent_depth: u32, parent_allows_subruns: bool, limits: OrchestrationLimits) -> Result<(), RailRefusal> {
+    if !parent_allows_subruns { return .Err(policy_refusal("subruns", "the parent task does not allow a nested run")) }
+    let depth = if parent_depth == std.u32.MAX { parent_depth } else { parent_depth + 1 }
+    if depth > limits.max_run_depth {
+        return .Err(policy_refusal("max_run_depth", "nested run would be depth $depth (limit ${limits.max_run_depth})"))
+    }
+    .Ok(())
+}
+
+/// Accept, reject, integrate and cancel. Humans (no session) always pass.
+pub fn allow_controller(caller: Option<Id>, controller: Option<Id>) -> Result<(), RailRefusal> {
+    if caller.is_none() || caller == controller { return .Ok(()) }
+    .Err(policy_refusal("controller_only", "only the run's controller or a human may decide"))
+}
+
+/// An agent controller opening a PR or merging. Humans are not checked here.
+pub fn allow_agent_integrate(open_pull_request: bool, permission: IntegratePermission) -> Result<(), RailRefusal> {
+    match permission {
+        .Unrecognized => .Err(policy_refusal("agent_may_integrate", "integration permission is not recognized"))
+        .None if !open_pull_request => .Err(policy_refusal("agent_may_integrate", "an agent controller may not merge into the integration branch"))
+        .None | .Merge if open_pull_request => .Err(policy_refusal("agent_may_integrate", "an agent controller may not open a pull request"))
+        _ => .Ok(())
+    }
+}
+
+priv fn policy_walk(node: Id, graph: Map<Id, Vec<Id>>, mut seen: Set<Id>, mut stack: Set<Id>) -> bool {
+    if !stack.insert(node) { return true }
+    if !seen.insert(node) {
+        stack.remove(node)
+        return false
+    }
+    if graph.get_view(node) is .Some(next) {
+        for i in 0..next.len() {
+            if policy_walk(next[i], graph, mut seen, mut stack) { return true }
+        }
+    }
+    stack.remove(node)
+    false
+}
+
+/// `edges` are `(task, after)`. Adding `after` onto `task` must not cycle.
+pub fn dependency_cycle(edges: Vec<(Id, Id)>, task: Id, after: Vec<Id>) -> bool {
+    let graph: Map<Id, Vec<Id>> = Map.new()
+    let nodes: Vec<Id> = []
+    for edge in edges {
+        if !graph.contains(edge.0) { nodes.push(edge.0) }
+        graph.push_entry(edge.0, edge.1)
+    }
+    if !graph.contains(task) {
+        graph.insert(task, [])
+        nodes.push(task)
+    }
+    for id in after { graph.push_entry(task, id) }
+    // A cycle might not include `task` only if the existing graph already cycled, so every node
+    // is walked and a pre-existing cycle is still refused.
+    nodes.push(task)
+    for id in after { nodes.push(id) }
+    let seen: Set<Id> = Set.new()
+    let stack: Set<Id> = Set.new()
+    for node in nodes {
+        if policy_walk(node, graph, mut seen, mut stack) { return true }
+    }
+    false
+}
+
+/// Ready only when every dependency is accepted or integrated.
+pub fn dependencies_met(after: Vec<Id>, status: Id -> Option<TaskStatus>) -> bool {
+    for id in after {
+        let met = match status(id) {
+            .Some(s) => s.satisfies_dependency()
+            .None => false
+        }
+        if !met { return false }
+    }
+    true
+}
+
+/// Tasks that are `Pending` and whose dependencies are now met become `Ready`. Does not start them.
+pub fn promote_ready(mut tasks: Vec<Task>) {
+    let statuses: Map<Id, TaskStatus> = Map.new()
+    for task in tasks { statuses.insert(task.id, task.status) }
+    for task in mut tasks {
+        if task.status == .Pending && dependencies_met(task.after, { id => statuses.lookup(id) }) { task.status = .Ready }
+    }
+}
+
+@derive(Eq, Show)
+pub struct RestartReconcile {
+    pub runs: Vec<Run>
+    pub tasks: Vec<Task>
+    pub attempts: Vec<Attempt>
+}
+
+/// Live attempts become `Lost { DaemonRestarted }`. Active runs become `Interrupted`. Tasks that
+/// were in progress go back to `Ready` while the attempt budget remains. Nothing is resumed.
+pub fn reconcile_restart(move runs: Vec<Run>, move tasks: Vec<Task>, move attempts: Vec<Attempt>, limits: OrchestrationLimits, now: Timestamp) -> RestartReconcile {
+    let lost_tasks: Set<Id> = Set.new()
+    for attempt in mut attempts {
+        if attempt.is_live() {
+            attempt.phase = .Lost
+            attempt.lost_reason = .Some(.DaemonRestarted)
+            attempt.outcome = .None
+            attempt.settled_at = .Some(now.clone())
+            lost_tasks.insert(attempt.task_id)
+        }
+    }
+    for task in mut tasks {
+        if lost_tasks.contains(task.id) && (task.status == .Active || task.status == .Blocked) {
+            task.status = task_status_after_loss(task.attempts_used, limits.max_attempts_per_task)
+            task.updated_at = now.clone()
+            task.revision = if task.revision == std.u64.MAX { task.revision } else { task.revision + 1 }
+        }
+    }
+    for run in mut runs {
+        if run.status == .Active {
+            run.status = .Interrupted
+            run.updated_at = now.clone()
+            run.revision = if run.revision == std.u64.MAX { run.revision } else { run.revision + 1 }
+        }
+    }
+    RestartReconcile { runs, tasks, attempts }
+}
+
+@derive(Eq, Show)
+pub struct QuestionFact {
+    pub id: Id
+    pub task_id: Option<Id>
+    pub text: str
+    pub answered: bool
+}
+
+@derive(Eq, Show)
+pub struct AttemptFact {
+    pub attempt: Attempt
+    pub activity: ActivityState
+    pub activity_since: Timestamp
+    pub session_exited: bool
+}
+
+priv fn policy_item(kind: AttentionKind, attempt: Attempt) -> AttentionItem {
+    AttentionItem { kind, task_id: .Some(attempt.task_id), attempt_id: .Some(attempt.id), message_id: .None, text: .None, outcome: .None }
+}
+
+/// Attention for `run wait --for attention`. Derived; never stored.
+pub fn attention(questions: Vec<QuestionFact>, attempts: Vec<AttemptFact>, integration_conflict: bool, now: Timestamp, limits: OrchestrationLimits) -> Vec<AttentionItem> {
+    let items: Vec<AttentionItem> = []
+    for question in questions {
+        if question.answered { continue }
+        items.push(AttentionItem {
+            kind: .Question, task_id: question.task_id, attempt_id: .None, message_id: .Some(question.id)
+            text: .Some(question.text.clone()), outcome: .None
+        })
+    }
+    for fact in attempts {
+        let attempt = fact.attempt
+        if attempt.phase == .Reported {
+            if attempt.report is .Some(report) {
+                items.push(AttentionItem {
+                    kind: .Reported, task_id: .Some(attempt.task_id), attempt_id: .Some(attempt.id), message_id: .None
+                    text: .Some(report.summary.clone()), outcome: .Some(report.outcome)
+                })
+            }
+        }
+        if attempt.lost_reason == .Some(LostReason.ExitedWithoutReport) { items.push(policy_item(.ExitedWithoutReport, attempt)) }
+        if !attempt.is_live() { continue }
+        let elapsed = elapsed_since(fact.activity_since, now)
+        match fact.activity {
+            .Waiting if elapsed.ns >= limits.waiting_attention_after.ns => items.push(policy_item(.Waiting, attempt))
+            .Idle if elapsed.ns >= limits.stall_after.ns => items.push(policy_item(.Stalled, attempt))
+            .Starting if elapsed.ns >= limits.starting_attention_after.ns => items.push(policy_item(.Starting, attempt))
+            _ => {}
+        }
+    }
+    if integration_conflict {
+        items.push(AttentionItem { kind: .IntegrationConflict, task_id: .None, attempt_id: .None, message_id: .None, text: .None, outcome: .None })
+    }
+    items
+}
+
+/// How long `now` is after `since`; zero when it is not after, or when either is not RFC 3339.
+pub fn elapsed_since(since: Timestamp, now: Timestamp) -> std.time.Duration {
+    let from: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(since.text)
+    let to: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(now.text)
+    match (from, to) {
+        (.Ok(a), .Ok(b)) if b.ns > a.ns => std.time.Duration { ns: b.ns - a.ns }
+        _ => std.time.Duration { ns: 0 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Address {
+    Controller
+    Task(Id)
+    Session(Id)
+    Run(Id)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AddressError {
+    Empty
+    BadPrefix
+    Unknown
+}
+
+pub fn AddressError.message(e: AddressError) -> str {
+    match e {
+        .Empty => "address is empty"
+        .BadPrefix => "address has an unknown prefix"
+        .Unknown => "address names no known target"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryTarget {
+    Session(Id)
+    /// A human controller reads this from `inbox --run`.
+    HumanController
+}
+
+@derive(Copy, Eq, Show)
+pub struct LiveAttempt {
+    pub task_id: Id
+    pub session_id: Option<Id>
+    pub n: u32
+    pub live: bool
+}
+
+/// `controller` is none for a human-driven run.
+pub fn resolve_address(address: Address, controller: Option<Id>, attempts: Vec<LiveAttempt>) -> Result<Vec<DeliveryTarget>, AddressError> {
+    match address {
+        .Controller => match controller {
+            .Some(session) => .Ok([.Session(session)])
+            .None => .Ok([.HumanController])
+        }
+        .Session(session) => .Ok([.Session(session)])
+        .Task(task) => {
+            // The latest of the maximal attempts, as `max_by_key` keeps the last of equals.
+            let current: Option<LiveAttempt> = .None
+            for attempt in attempts {
+                if attempt.task_id != task || attempt.session_id.is_none() { continue }
+                let better = match current {
+                    .None => true
+                    .Some(best) => (attempt.live && !best.live) || (attempt.live == best.live && attempt.n >= best.n)
+                }
+                if better { current = .Some(attempt) }
+            }
+            match current {
+                .Some(LiveAttempt { session_id: .Some(session), .. }) => .Ok([.Session(session)])
+                _ => .Err(.Unknown)
+            }
+        }
+        .Run(_) => {
+            let targets: Vec<DeliveryTarget> = []
+            for attempt in attempts {
+                if attempt.live && attempt.session_id is .Some(session) { targets.push(.Session(session)) }
+            }
+            .Ok(targets)
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum ParsedAddress {
+    Controller
+    Task(str)
+    Session(str)
+    Run(str)
+}
+
+/// Parse `controller`, `task:<id>`, `session:<id>` or `run:<id>`. Ids may be a unique prefix of
+/// at least `MIN_ID_PREFIX` characters; `resolve_prefix` finishes that against the ledger.
+pub fn parse_address(raw: str) -> Result<ParsedAddress, AddressError> {
+    let text: str = orch_trim(raw)
+    if text.is_empty() { return .Err(.Empty) }
+    if text == "controller" { return .Ok(.Controller) }
+    let colon: Result<u64, NotFound> = try text.find(":")
+    let .Ok(at) = colon else { return .Err(.BadPrefix) }
+    let kind = text[..at].clone()
+    let id = text[at + 1..].clone()
+    if id.len() < MIN_ID_PREFIX { return .Err(.BadPrefix) }
+    match kind {
+        "task" => .Ok(.Task(id))
+        "session" => .Ok(.Session(id))
+        "run" => .Ok(.Run(id))
+        _ => .Err(.BadPrefix)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrefixError {
+    TooShort
+    None
+    Ambiguous
+}
+
+pub fn PrefixError.message(e: PrefixError) -> str {
+    match e {
+        .TooShort => "id prefix is shorter than the minimum"
+        .None => "no id matches the prefix"
+        .Ambiguous => "the id prefix is ambiguous"
+    }
+}
+
+/// Git-style unique prefix, minimum `MIN_ID_PREFIX` characters, over the candidates' text forms;
+/// the answer is the index of the one it names.
+pub fn resolve_prefix(candidates: Vec<str>, raw: str) -> Result<u64, PrefixError> {
+    let wanted = orch_trim(raw)
+    if wanted.len() < MIN_ID_PREFIX { return .Err(.TooShort) }
+    let found: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let text = candidates[i]
+        if text == wanted { return .Ok(i) }
+        if text.starts_with(wanted) {
+            if found.is_some() { return .Err(.Ambiguous) }
+            found = .Some(i)
+        }
+    }
+    match found {
+        .Some(i) => .Ok(i)
+        .None => .Err(.None)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CasOutcome {
+    /// Version 0 against an absent key. The stored version is 1.
+    Created
+    /// `if_version` matched. The stored version is `current + 1`.
+    Updated { next: u64 }
+    /// Includes the version that is actually stored. `0` means the key is absent.
+    Mismatch { current: u64 }
+}
+
+/// Compare-and-set. Version 0 is create-only.
+pub fn compare_and_set(current: Option<u64>, if_version: u64) -> CasOutcome {
+    match current {
+        .None => if if_version == 0 { .Created } else { .Mismatch { current: 0 } }
+        .Some(version) => if version == if_version && if_version != 0 {
+            .Updated { next: if version == std.u64.MAX { version } else { version + 1 } }
+        } else {
+            .Mismatch { current: version }
+        }
+    }
+}
+
+/// Whether a board write adds a key, the only kind the key cap refuses.
+@derive(Copy, Eq, Show)
+pub enum BoardWrite {
+    /// A set of a key the board does not hold yet.
+    AddsKey
+    /// An update of a held key, or any delete.
+    KeepsKeyCount
+}
+
+pub fn board_is_full(existing_keys: u64, write: BoardWrite) -> bool {
+    write == .AddsKey && existing_keys >= MAX_BOARD_KEYS
+}
+
+pub fn valid_board_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_BOARD_KEY_BYTES { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '/' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum BoardValueError {
+    /// `len` is the size of the rejected value in bytes.
+    Oversize { len: u64 }
+    NotJson
+}
+
+pub fn BoardValueError.message(e: BoardValueError) -> str {
+    match e {
+        .Oversize { len } => "board value is $len bytes, over the budget"
+        .NotJson => "board value is not JSON"
+    }
+}
+
+/// Refuse an oversize value before parsing it. A short value must be JSON.
+pub fn board_value(raw: str) -> Result<str, BoardValueError> {
+    if raw.len() > MAX_BOARD_VALUE_BYTES { return .Err(.Oversize { len: raw.len() }) }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
+    if parsed.is_err() { return .Err(.NotJson) }
+    .Ok(raw.clone())
+}
+
+const POLICY_TRUNCATED_MARK: str = "\n[truncated]"
+
+/// Clamp to `max_bytes`, keeping the marker inside the budget. The returned text is at most
+/// `max_bytes` long, cut on a character boundary.
+pub fn clamp_text(input: str, max_bytes: u64) -> (str, bool) {
+    if input.len() <= max_bytes { return (input.clone(), false) }
+    let budget = if max_bytes > POLICY_TRUNCATED_MARK.len() { max_bytes - POLICY_TRUNCATED_MARK.len() } else { 0 }
+    let end = input.floor_char_boundary(std.num.min(budget, input.len()))
+    let out = input[..end].clone()
+    if max_bytes >= POLICY_TRUNCATED_MARK.len() { out.push(POLICY_TRUNCATED_MARK) }
+    (out, true)
+}
+
+/// Kinds `run wait --for` understands.
+@derive(Copy, Eq, Show)
+pub enum WaitKind {
+    Attention
+    Reported
+    Question
+    Settled
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaitParseError {}
+
+pub fn parse_wait_kinds(raw: str) -> Result<Vec<WaitKind>, WaitParseError> {
+    let kinds: Vec<WaitKind> = []
+    for part in raw.split(",") {
+        let part = orch_trim(part)
+        if part.is_empty() { continue }
+        kinds.push(match part {
+            "attention" => .Attention
+            "reported" => .Reported
+            "question" => .Question
+            "settled" => .Settled
+            _ => return .Err(WaitParseError {})
+        })
+    }
+    if kinds.is_empty() { .Err(WaitParseError {}) } else { .Ok(kinds) }
+}
+
+priv fn policy_filter_misses(task_filter: Vec<Id>, item: AttentionItem) -> bool {
+    if task_filter.is_empty() { return false }
+    match item.task_id {
+        .Some(id) => !task_filter.contains(id)
+        .None => true
+    }
+}
+
+/// Items that already satisfy `kinds`. Level-triggered: a non-empty result means the caller
+/// returns immediately.
+pub fn matching_wake(kinds: Vec<WaitKind>, items: Vec<AttentionItem>, task_filter: Vec<Id>, run_settled: bool) -> Vec<AttentionItem> {
+    let matched: Vec<AttentionItem> = []
+    for item in items {
+        if policy_filter_misses(task_filter, item) { continue }
+        let hit = false
+        for kind in kinds {
+            let one = match kind {
+                .Attention => true
+                .Reported => item.kind == .Reported
+                .Question => item.kind == .Question
+                .Settled => false
+            }
+            if one { hit = true }
+        }
+        if hit { matched.push(item.clone()) }
+    }
+    if kinds.contains(.Settled) && run_settled && matched.is_empty() {
+        matched.push(AttentionItem {
+            kind: .Unrecognized, task_id: .None, attempt_id: .None, message_id: .None, text: .Some("settled"), outcome: .None
+        })
+    }
+    matched
+}
+
+/// Startup and loss share this shape so a test can see a run was interrupted without a worker
+/// being revived.
+pub fn run_was_interrupted(runs: Vec<Run>) -> bool {
+    for run in runs {
+        if run.status == .Interrupted { return true }
+    }
+    false
+}
+
+/// Board entries the digest may inline. Large values stay keys-only.
+pub fn board_inline(entries: Vec<BoardEntry>, max_value_bytes: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in entries {
+        if entry.value_json.len() <= max_value_bytes { out.push((entry.key.clone(), entry.value_json.clone())) }
+    }
+    out
+}
+
+pub fn limits_or_default(move limits: Option<OrchestrationLimits>) -> OrchestrationLimits {
+    match move limits {
+        .Some(l) => l
+        .None => OrchestrationLimits {}
+    }
+}
+
+/// Where `str::trim_start` would begin: past the leading Unicode whitespace.
+priv fn orch_trim_from(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !spec_is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// Where `str::trim_end` would stop: before the trailing Unicode whitespace.
+priv fn orch_trim_to(s: str, from: u64) -> u64 {
+    let end = s.len()
+    while end > from {
+        let p = end - 1
+        while p > from && !s.is_char_boundary(p) { p -= 1 }
+        if !spec_is_whitespace(std.text.decode_char(s, p).c) { break }
+        end = p
+    }
+    end
+}
+
+/// `str::trim`, which drops Unicode whitespace where `std.text.trim` drops ASCII only.
+priv fn orch_trim(s: str) -> str {
+    let from = orch_trim_from(s)
+    s[from..orch_trim_to(s, from)].clone()
+}
+
+priv fn orch_trim_end(s: str) -> str { s[..orch_trim_to(s, 0)].clone() }

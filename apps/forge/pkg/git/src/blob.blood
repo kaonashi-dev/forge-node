@@ -1,0 +1,109 @@
+/// Many files' contents at one revision from the object store, with a number of `cat-file`
+/// processes that does not grow with the file count.
+namespace git
+
+/// What a `--batch` header takes besides its size digits: a sha256 oid, a type and separators.
+const HEADER_BYTES: u64 = 96
+
+priv struct Wanted {
+    at: u64
+    oid: str
+    size: u64
+}
+
+/// Each of `paths` at `rev`, lossily decoded: none for a path that is missing, not a blob, over
+/// `per_file` bytes, past `total` in order, or that git could not be asked about. One
+/// `--batch-check` learns every size before any content is held; `--batch` then reads in
+/// chunks of at most half the capture budget.
+pub fn read_blobs(repo: str, rev: str, paths: [str], per_file: u64, total: u64) -> Vec<Option<str>> needs { std.sys.Process, std.sys.Env } {
+    let found: Vec<Option<str>> = []
+    for _ in paths {
+        found.push(.None)
+    }
+    if rev.is_empty() || rev.starts_with("-") || paths.is_empty() { return found }
+    // A path with a newline cannot be a `--batch-check` line.
+    let asked: Vec<u64> = []
+    let input = ""
+    for i in 0..paths.len() {
+        if paths[i].contains("\n") { continue }
+        asked.push(i)
+        input.push("$rev:${paths[i]}\n")
+    }
+    // A missing object echoes its input line, so the reply can outgrow the headers.
+    let limit = input.len() + asked.len() * (HEADER_BYTES + 20)
+    let checked = run_git_input(repo, ["cat-file", "--batch-check"], std.bytes.of_str(input), limit) ?? return found
+    if !checked.success() { return found }
+    let lines = byte_lines(checked.stdout, asked.len())
+    if lines.len() != asked.len() { return found }
+    let budget = total
+    let chunk_budget = MAX_CAPTURE_BYTES / 2
+    let chunks: Vec<Vec<Wanted>> = [[]]
+    let chunk_bytes: u64 = 0
+    for k in 0..asked.len() {
+        let (from, to) = lines[k]
+        let (oid, size) = blob_header(checked.stdout.view_of()[from..to]) ?? continue
+        if size > per_file || size > budget || size + HEADER_BYTES > chunk_budget { continue }
+        budget -= size
+        if chunk_bytes + size + HEADER_BYTES > chunk_budget {
+            chunks.push([])
+            chunk_bytes = 0
+        }
+        chunk_bytes += size + HEADER_BYTES
+        let last = chunks.len() - 1
+        chunks[last].push(Wanted { at: asked[k], oid, size })
+    }
+    for chunk in chunks {
+        if chunk.is_empty() { continue }
+        let request = ""
+        let limit: u64 = 0
+        for w in chunk {
+            request.push("${w.oid}\n")
+            limit += w.size + HEADER_BYTES
+        }
+        let read = run_git_input(repo, ["cat-file", "--batch"], std.bytes.of_str(request), limit) ?? continue
+        if !read.success() { continue }
+        let bytes = read.stdout.view_of()
+        let rest: u64 = 0
+        for w in chunk {
+            let newline = find_byte(bytes, rest, '\n') ?? break
+            let header_size = if blob_header(bytes[rest..newline]) is .Some((_, n)) { n } else { std.u64.MAX }
+            let body = newline + 1
+            if header_size != w.size || bytes.len() - body < w.size { break }
+            found[w.at] = .Some(std.text.from_utf8_lossy(bytes[body..body + w.size]))
+            rest = std.num.min(body + w.size + 1, bytes.len())
+        }
+    }
+    found
+}
+
+/// The first `n` newline-terminated lines of `bytes`, as ranges.
+priv fn byte_lines(bytes: Vec<u8>, n: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while out.len() < n && at <= bytes.len() {
+        let end = find_byte(bytes.view_of(), at, '\n') ?? bytes.len()
+        if end == bytes.len() && at == bytes.len() { break }
+        out.push((at, end))
+        at = end + 1
+    }
+    out
+}
+
+priv fn find_byte(bytes: [u8], from: u64, b: u8) -> Option<u64> {
+    for i in from..bytes.len() {
+        if bytes[i] == b { return .Some(i) }
+    }
+    .None
+}
+
+/// `<oid> blob <size>`; anything else (`missing`, a tree, a gitlink) is none.
+priv fn blob_header(line: [u8]) -> Option<(str, u64)> {
+    let text = std.text.from_utf8_slice(line) ?? return .None
+    let parts = text.split(" ")
+    if parts.len() != 3 || parts[1] != "blob" { return .None }
+    for b in std.bytes.of_str(parts[0]) {
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+    }
+    let size = parse_u64(parts[2]) ?? return .None
+    .Some((parts[0].clone(), size))
+}

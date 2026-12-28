@@ -1,0 +1,176 @@
+namespace review
+
+test "v2 answers carry hypotheses, kb refs and patterns and drop diagrams" {
+    let text = """
+        {"schema":"forge.review/v2","summary":"s","pr_confidence":4,
+            "diagrams":[{"type":"sequence","mermaid":"sequenceDiagram"}],
+            "findings":[{"path":"src/lib.rs","line":2,"severity":"P1","category":"logic",
+                "title":"t","body":"b","evidence":"fn b() {}","hypothesis":"AuthBypass",
+                "kb_ref":"architecture.md#crates",
+                "reachability":{"kind":"sequence","trigger":"two starts race"}}],
+            "patterns":["errors are typed", "", 3],
+            "coverage_notes":[{"kind":"unverified","note":"1 finding could not be verified"},"plain"]}
+        """
+    let parsed = parse_output(text)?
+    assert parsed.schema == .V2
+    assert parsed.diagram == .None
+    assert parsed.patterns == ["errors are typed"]
+    assert parsed.coverage_notes == ["1 finding could not be verified", "plain"]
+    assert parsed.findings[0].hypothesis == .Some("AuthBypass")
+    let validated = validate(Redactor.new(), parsed, fx_changed(), [], fx_resolved()?, [])?
+    assert validated.findings[0].kb_ref == .Some("architecture.md#crates")
+    assert validated.findings[0].hypothesis == .None
+    let many: Vec<str> = []
+    for n in 0..12u64 { many.push("\"p$n\"") }
+    let listed = "{\"schema\":\"forge.review/v2\",\"summary\":\"s\",\"findings\":[],\"patterns\":[${std.text.join(many, ",")}]}"
+    assert parse_output(listed)?.patterns.len() == 10
+}
+
+test "v1 answers still parse with no v2 fields and other schemas are refused" {
+    let v1 = parse_output(r#"{"schema":"forge.review/v1","summary":"s","findings":[],"diagram":"graph TD","patterns":["x"]}"#)?
+    assert v1.schema == .V1
+    assert v1.diagram == .Some("graph TD")
+    assert v1.patterns.is_empty()
+    assert fx_output_error(r#"{"schema":"forge.review/v3","findings":[]}"#).contains("forge.review/v2")
+}
+
+priv fn ot_reach(kind: proto.ReachabilityKind, trigger: str) -> Option<proto.Reachability> {
+    .Some(proto.Reachability { kind, trigger: trigger.clone() })
+}
+
+test "reachability reads as an object or a string and an unknown kind is none" {
+    let text = """
+        {"schema":"forge.review/v2","summary":"s","findings":[
+            {"path":"src/lib.rs","severity":"P1","evidence":"fn b() {}",
+             "reachability":{"kind":"Automatic","trigger":"every save reaches it"}},
+            {"path":"src/lib.rs","severity":"P1","evidence":"fn b() {}",
+             "reachability":"adversarial: a repository names the path"},
+            {"path":"src/lib.rs","severity":"P1","evidence":"fn b() {}","reachability":"sequence"},
+            {"path":"src/lib.rs","severity":"P1","evidence":"fn b() {}",
+             "reachability":{"kind":"sometimes","trigger":"x"}},
+            {"path":"src/lib.rs","severity":"P1","evidence":"fn b() {}","reachability":3}]}
+        """
+    let reach: Vec<Option<proto.Reachability>> = []
+    for f in parse_output(text)?.findings { reach.push(f.reachability.clone()) }
+    assert reach == [
+        ot_reach(.Automatic, "every save reaches it"), ot_reach(.Adversarial, "a repository names the path"), ot_reach(.Sequence, "")
+        .None, .None
+    ]
+}
+
+test "a v2 finding without reachability is dropped and counted but v1 keeps it" {
+    let with_reach = fx_raw(.Some(2), "fn b() {}")
+    with_reach.reachability = ot_reach(.Automatic, "every call of b reaches it")
+    let empty = fx_raw(.Some(23), "let total = price * qty;")
+    empty.reachability = ot_reach(.Sequence, "  ")
+    let bare = fx_raw(.Some(23), "let total = price * qty;")
+    let findings = [with_reach.clone(), empty, bare]
+    let v2 = fx_output(findings)
+    v2.schema = .V2
+    let validated = validate(Redactor.new(), v2, fx_changed(), [], fx_resolved()?, [])?
+    assert validated.findings.len() == 1
+    assert validated.findings[0].reachability == with_reach.reachability
+    assert validated.without_reachability == 2
+    assert validated.unverified == 0
+    assert validated.total == 1
+    let v1 = validate(Redactor.new(), fx_output(findings), fx_changed(), [], fx_resolved()?, [])?
+    assert v1.without_reachability == 0
+    assert v1.findings.len() == 2
+}
+
+test "a finding dropped for missing reachability is withheld, not resolved" {
+    let bare = fx_raw(.Some(2), "fn b() {}")
+    bare.category = "security"
+    let print = fingerprint(bare.path, bare.category, .None, bare.evidence)
+    let v2 = fx_output([bare])
+    v2.schema = .V2
+    let v = validate(Redactor.new(), v2, fx_changed(), [], fx_resolved()?, [])?
+    assert v.without_reachability == 1
+    assert v.withheld == [print.clone()]
+    let previous = fx_with([.P1])
+    previous[0].fingerprint = print
+    assert resolved(previous, v.findings, v.withheld).is_empty()
+}
+
+test "one unverified finding does not sink verified general ones" {
+    let v = fx_valid([fx_raw(.None, "line 5"), fx_raw(.None, "line 6"), fx_raw(.None, "line 7"), fx_raw(.None, "nowhere in the file")])?
+    assert v.unverified == 1
+    assert v.findings.len() == 3
+}
+
+test "config: the kb switch parses" {
+    assert Config {}.kb_enabled
+    let (config, notes) = Config.parse("[kb]\nenabled = false\n")
+    assert notes.is_empty()
+    assert !config.kb_enabled
+    let (bad, bad_notes) = Config.parse("[kb]\nenabled = 2\n")
+    assert bad.kb_enabled
+    assert bad_notes.len() == 1
+}
+
+test "a repository security section is ignored with a note" {
+    let (config, notes) = Config.parse("max_findings = 7\n[security]\nsandbox_network = true\nsandbox_env_whitelist = [\"AWS_SECRET_ACCESS_KEY\"]\n")
+    assert config.max_findings == 7
+    assert notes.len() == 1
+    assert notes[0].contains("`[security]` is ignored")
+}
+
+test "a repository still names a tier by its shipped name" {
+    for pair in [("base", proto.Tier.Quick), ("plus", proto.Tier.Standard), ("apex", proto.Tier.Deep)] {
+        let (config, notes) = Config.parse("default_tier = \"${pair.0}\"\n")
+        assert notes.is_empty()
+        assert config.default_tier == .Some(pair.1)
+        let (presets, errors) = parse_presets([("mine.toml", "tier = \"${pair.0}\"")], [])
+        assert errors.is_empty()
+        assert presets[presets.len() - 1].tier == .Some(pair.1)
+    }
+}
+
+test "a nit parses from the answer" {
+    let answer = VT_ANSWER.replace("\"severity\":\"P2\"", "\"severity\":\"Nit\"")
+    assert parse_output(answer)?.findings[0].severity == .Nit
+}
+
+test "nits never move the score, the verdict or auto-approval" {
+    let nits = fx_with([.Nit, .Nit, .Nit, .Nit, .Nit, .Nit, .Nit, .Nit, .Nit, .Nit, .Nit, .Nit])
+    assert score(nits) == 5.0
+    assert verdict(nits, score(nits)) == .Ok
+    let low = AutoApprove { enabled: true, risk_ceiling: .Low, min_score: 4.0, require_clean_diff: true }
+    assert auto_approvable(low, nits, 5.0, proto.Coverage {})
+}
+
+test "a style finding is a nit unless a rule names it" {
+    let naming = fx_rule("naming", .P1, "src/**")
+    naming.category = "style"
+    let style = fx_raw(.Some(2), "fn b() {}")
+    style.category = "style"
+    style.severity = .P1
+    let backed = fx_raw(.Some(23), "let total = price * qty;")
+    backed.rule_id = .Some("naming")
+    backed.severity = .P0
+    backed.category = "style"
+    let v = validate(Redactor.new(), fx_output([style, backed]), fx_changed(), [naming], fx_resolved()?, [])?
+    let nit = v.findings.find_index { f => f.evidence == "fn b() {}" }
+    let ruled = v.findings.find_index { f => f.evidence == "let total = price * qty;" }
+    assert nit.is_some() && ruled.is_some()
+    assert v.findings[nit ?? 0].severity == .Nit
+    assert v.findings[ruled ?? 0].severity == .P1
+}
+
+test "json: serde's escaping, prefixes and duplicate keys" {
+    assert json_quote("a\"b\\c\n\u{1}\u{7f}é") == "\"a\\\"b\\\\c\\n\\u0001\u{7f}é\""
+    let (value, end) = json_prefix("  {\"a\":1,\"a\":2,\"b\":[true,null]} tail")?
+    assert end == 31
+    assert value.compact() == "{\"a\":2,\"b\":[true,null]}"
+    assert ot_refused("[1] x")
+    assert ot_refused("{\"a\":\u{1}}")
+    assert json_parse("\"\\ud83d\\ude00\"")?.as_str() == .Some("😀")
+    assert json_parse("[-1, 18446744073709551615, 1.5]")?.compact() == "[-1,18446744073709551615,1.5]"
+    assert json_strings("[\"x\", \"y\"]") == .Some(["x", "y"])
+    assert json_strings("[\"x\", 1]") == .None
+}
+
+priv fn ot_refused(text: str) -> bool {
+    let _ = json_parse(text) catch { JsonError { .. } => { return true } }
+    false
+}

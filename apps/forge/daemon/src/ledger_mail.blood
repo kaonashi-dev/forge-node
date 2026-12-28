@@ -1,0 +1,298 @@
+namespace daemon
+
+pub fn typed_input(bytes: [u8], focus_events: bool) -> bool {
+    if bytes.is_empty() { return false }
+    if !focus_events || bytes.len() % 3 != 0 { return true }
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 27 || bytes[i + 1] != '[' || (bytes[i + 2] != 'I' && bytes[i + 2] != 'O') { return true }
+        i += 3
+    }
+    false
+}
+
+pub struct Mail {
+    pub watches: Vec<SessionWatch> = []
+    pub queued: Set<proto.Id> = Set.new()
+    pub submitting: Set<proto.Id> = Set.new()
+    pub scheduled: bool = false
+}
+
+pub struct SessionWatch {
+    pub owner: proto.Id
+    pub target: proto.SessionSubscription
+    pub account: Option<Option<proto.Id>>
+    pub pending: Option<proto.SessionEvent> = .None
+}
+
+priv fn prefix_id(ids: [proto.Id], prefix: str, what: str) -> proto.Id fails { proto.ProtocolError } {
+    let names: Vec<str> = []
+    for i in ids { names.push(i.text()) }
+    match proto.resolve_prefix(names, prefix) {
+        .Ok(i) => ids[i]
+        .Err(_) => fail proto.ProtocolError.not_found(what.clone())
+    }
+}
+
+priv fn Core.targets(core: Core, run: proto.Run, address: str) -> Vec<proto.DeliveryTarget> fails { proto.ProtocolError } {
+    let .Ok(parsed) = proto.parse_address(address) else { fail proto.ProtocolError.invalid_request("address") }
+    let addr: proto.Address = match parsed {
+        .Controller => .Controller
+        .Task(p) => .Task(prefix_id(core.ledger.tasks.keys_view(), p, "task")?)
+        .Run(p) => .Run(prefix_id(core.ledger.runs.keys_view(), p, "run")?)
+        .Session(p) => .Session(prefix_id(core.sessions.keys_view(), p, "session")?)
+    }
+    let attempts: Vec<proto.LiveAttempt> = []
+    for a in core.ledger.attempts.values_view() {
+        if core.ledger.in_run(a.task_id, run.id) {
+            attempts.push(.{ task_id: a.task_id, session_id: a.session_id, n: a.n, live: a.is_live() })
+        }
+    }
+    let .Ok(targets) = proto.resolve_address(addr, run.controller_session_id, attempts) else { fail proto.ProtocolError.not_found("address") }
+    if targets.is_empty() { fail proto.ProtocolError.not_found("no live attempt to message") }
+    targets
+}
+
+priv fn Ledger.task_of(l: Ledger, session: Option<proto.Id>) -> Option<proto.Id> {
+    if session.is_none() { return .None }
+    let n: u32 = 0
+    let task: Option<proto.Id> = .None
+    for a in l.attempts.values_view() {
+        if a.session_id == session && (task.is_none() || a.n > n) { n = a.n; task = .Some(a.task_id) }
+    }
+    task
+}
+
+priv fn link_answer(messages: [proto.ContextEnvelope], targets: Vec<proto.Id>) -> Option<proto.Id> {
+    let answered = answered_ids(messages)
+    let latest: Option<proto.Id> = .None
+    for m in messages {
+        if m.kind is .Some(.Question) && !answered.contains(m.id) && m.source_session_id is .Some(id) && targets.contains(id) { latest = .Some(m.id) }
+    }
+    latest
+}
+
+pub fn Core.post_message(mut core: Core, caller: Option<proto.Id>, run_id: proto.Id, address: str, kind: proto.ContextKind, body: str, reply: Option<proto.Id>) -> proto.Response needs { std.sys.Host } fails { proto.ProtocolError } {
+    let text = proto.clamp_text(body, proto.MAX_MESSAGE_BYTES).0
+    if text.trim().is_empty() { fail proto.ProtocolError.invalid_request("message is empty") }
+    let targets = core.targets(core.ledger.run(run_id)?, address)?
+    let sessions: Vec<proto.Id> = []
+    for target in targets { if target is .Session(s) { sessions.push(s) } }
+    let in_reply_to = reply
+    if reply.is_none() && kind is .Answer { in_reply_to = link_answer(core.db.envelopes_for_run(run_id) ?? [], sessions) }
+    let caller_task = core.ledger.task_of(caller)
+    let ids: Vec<proto.Id> = []
+    let now = proto.Timestamp.now()
+    for target in targets {
+        let session: Option<proto.Id> = match target { .Session(s) => .Some(s), .HumanController => .None }
+        let id = new_id()
+        let envelope = proto.ContextEnvelope {
+            id, source_session_id: caller, target_session_id: session, summary: .None, instructions: .Some(text.clone())
+            artifacts: [], git_context: .None, created_at: now.clone(), run_id: .Some(run_id), kind: .Some(kind), in_reply_to
+            task_id: if caller_task.is_some() { caller_task } else { core.ledger.task_of(session) }
+        }
+        core.db.insert_envelope(envelope) catch { e => fail db_err(e) }
+        ids.push(id)
+    }
+    let blocked: Vec<proto.Attempt> = []
+    for a in core.ledger.attempts.values_view() {
+        if a.phase is .Reported && a.outcome is .Some(.Blocked) && a.session_id is .Some(s) && sessions.contains(s) { blocked.push(a.clone()) }
+    }
+    for a in move blocked {
+        if core.ledger.tasks.get_cloned(a.task_id) is .Some(t) && t.status is .Blocked { core.reopen(move t, move a)? }
+    }
+    for id in sessions { core.mail_changed(id, .Some(run_id)) }
+    core.broadcast(.MailboxChanged { session_id: .None, run_id: .Some(run_id), unread: 0 })
+    .MessagesPosted { ids }
+}
+
+pub fn Core.inbox(mut core: Core, session: Option<proto.Id>, run: Option<proto.Id>, unread: bool, limit: u32, ack: [proto.Id]) -> proto.Response needs { std.sys.Fs, std.sys.Clock } fails { proto.ProtocolError } {
+    if !ack.is_empty() {
+        let ids: Vec<str> = []
+        for id in ack { ids.push(id.text()) }
+        core.db.ack_envelopes(ids, proto.Timestamp.now().text) catch { e => fail db_err(e) }
+    }
+    let messages = if session is .Some(s) {
+        core.db.envelopes_for_target(s) catch { e => fail db_err(e) }
+    } else if run is .Some(r) {
+        core.db.envelopes_for_run(r) catch { e => fail db_err(e) }
+    } else { fail proto.ProtocolError.invalid_request("inbox needs a session or a run") }
+    messages.retain { m => m.kind.is_some() && (!unread || m.acked_at.is_none()) && (session.is_some() || m.target_session_id.is_none()) }
+    let cap = std.num.clamp(limit.to_u64(), 1, proto.INBOX_PAGE)
+    let more = messages.len() > cap
+    messages.truncate(cap)
+    .Inbox { messages, more }
+}
+
+priv fn Mail.would_cycle(mail: Mail, owner: proto.Id, target: proto.Id) -> bool {
+    let stack: Vec<proto.Id> = [target]
+    let visited: Set<proto.Id> = Set.new()
+    while (try stack.pop()).ok() is .Some(id) {
+        if id == owner { return true }
+        if !visited.insert(id) { continue }
+        for w in mail.watches { if w.owner == id { stack.push(w.target.session_id) } }
+    }
+    false
+}
+
+priv fn may_subscribe(mode: str, caller: Option<proto.Id>, target: Option<Option<proto.Id>>) -> bool {
+    mode == "read" || mode == "full" || target.is_none() || target == .Some(caller)
+}
+
+pub fn Core.subscriptions(mut core: Core, client: u64, owner: proto.Id, target: Option<proto.Id>, move events: Option<Vec<proto.SessionEvent>>) -> proto.Response fails { proto.ProtocolError } {
+    let caller: Option<proto.Id> = match core.clients.get_view(client) { .Some(c) => c.caller_session_id, .None => .None }
+    if caller != .Some(owner) { fail proto.ProtocolError.precondition_failed("subscriptions require the calling session") }
+    let .Some(s) = core.sessions.get_view(owner) else { fail proto.ProtocolError.not_found("subscriber") }
+    if !s.state.is_active() { fail proto.ProtocolError.precondition_failed("subscriber must be live") }
+    let profile = s.agent_profile_id
+    let mode = core.config.str_at("orchestration.cross_profile").trim()
+    if target is .Some(id) {
+        if events is .Some(filter) {
+            if filter.is_empty() || filter.len() > 3 { fail proto.ProtocolError.invalid_request("choose one to three session events") }
+            let .Some(other) = core.sessions.get_view(id) else { fail proto.ProtocolError.not_found("session") }
+            if !other.state.is_active() { fail proto.ProtocolError.precondition_failed("target must be live") }
+            let account: Option<Option<proto.Id>> = if other.kind is .Agent { .Some(other.agent_profile_id) } else { .None }
+            if !may_subscribe(mode, profile, account) {
+                fail proto.ProtocolError.with_details(.PreconditionFailed, "[orchestration] cross_profile = \"off\" does not let this session read another account's sessions", r#"{"reason":"policy:cross_profile","mode":"off","access":"read"}"#)
+            }
+            core.ledger.mail.subscribe(owner, id, account, filter)?
+        } else { core.ledger.mail.watches.retain { w => w.owner != owner || w.target.session_id != id } }
+    }
+    let subscriptions: Vec<proto.SessionSubscription> = []
+    for w in core.ledger.mail.watches {
+        if w.owner == owner && w.pending != .Some(.Exit) && may_subscribe(mode, profile, w.account) { subscriptions.push(w.target.clone()) }
+    }
+    .SessionSubscriptions { subscriptions }
+}
+
+pub fn Mail.subscribe(mut mail: Mail, owner: proto.Id, session_id: proto.Id, account: Option<Option<proto.Id>>, events: Vec<proto.SessionEvent>) fails { proto.ProtocolError } {
+    if mail.would_cycle(owner, session_id) { fail proto.ProtocolError.conflict("session subscription would create a notification cycle") }
+    let count: u64 = 0
+    for w in mut mail.watches {
+        if w.owner != owner { continue }
+        count += 1
+        if w.target.session_id == session_id {
+            if w.pending is .Some(event) && !events.contains(event) { w.pending = .None }
+            w.target.events = events.clone()
+            return
+        }
+    }
+    if count >= 32 || mail.watches.len() >= 256 { fail proto.ProtocolError.conflict("session subscription limit reached") }
+    mail.watches.push(.{ owner, account, target: .{ session_id, events: events.clone() } })
+}
+
+pub fn Mail.notify(mut mail: Mail, id: proto.Id, event: proto.SessionEvent) -> bool {
+    if event is .Exit { mail.watches.retain { w => w.owner != id && (w.target.session_id != id || w.target.events.contains(.Exit)) } }
+    let changed = false
+    for w in mut mail.watches {
+        if w.target.session_id == id && w.pending != .Some(.Exit) && w.target.events.contains(event) { w.pending = .Some(event); changed = true }
+    }
+    changed
+}
+
+pub fn Core.mail_exit(mut core: Core, id: proto.Id) needs { std.sys.Clock } {
+    let _ = core.ledger.mail.queued.remove(id)
+    let _ = core.ledger.mail.submitting.remove(id)
+    if core.ledger.mail.notify(id, .Exit) { core.schedule_mail() }
+}
+
+priv fn Core.schedule_mail(mut core: Core) needs { std.sys.Clock } {
+    if core.ledger.mail.scheduled { return }
+    core.ledger.mail.scheduled = true
+    core.timers.push(.{ at: Core.now(), kind: .DeliverMail })
+}
+
+pub fn Core.deliver_mail(mut core: Core) needs { std.sys.Host, std.os.Libc } {
+    core.ledger.mail.scheduled = false
+    let notices: Vec<(proto.Id, proto.Id, proto.SessionEvent)> = []
+    let mode = core.config.str_at("orchestration.cross_profile").trim()
+    for w in mut core.ledger.mail.watches {
+        let .Some(event) = w.pending else { continue }
+        if !(event is .Exit) { w.pending = .None }
+        let .Some(s) = core.sessions.get_view(w.owner) else { continue }
+        if s.state.is_active() && may_subscribe(mode, s.agent_profile_id, w.account) { notices.push((w.owner, w.target.session_id, event)) }
+    }
+    core.ledger.mail.watches.retain { w => w.pending != .Some(.Exit) }
+    if !core.config.bool_at("orchestration.enabled") { return }
+    for (owner, target, event) in notices {
+        let name = match event { .Idle => "idle", .Waiting => "waiting", .Exit => "exit" }
+        let body = "{\"event\":\"$name\",\"session_id\":\"${target.text()}\"}"
+        let envelope = proto.ContextEnvelope {
+            id: new_id(), source_session_id: .None, target_session_id: .Some(owner), summary: .Some("Forge session subscription")
+            instructions: .Some(body), artifacts: [], git_context: .None, created_at: proto.Timestamp.now(), kind: .Some(.Pointer)
+        }
+        if (try core.db.insert_envelope(envelope)) is .Err(e) { core.log.warn(e.text()); continue }
+        core.mail_changed(owner, .None)
+    }
+    for id in core.ledger.mail.queued.items() { core.deliver_pointer(id) }
+}
+
+pub fn Core.report_activity(mut core: Core, id: proto.Id, trigger: proto.ActivityTrigger) needs { std.sys.Host, std.os.Libc } {
+    let .Some(s) = core.sessions.get_view(id) else { return }
+    let before = s.activity.state
+    let next = proto.apply_activity(s.activity, trigger, proto.Timestamp.now())
+    let state = next.state
+    let _ = core.sessions.modify(id) { session => session.activity = next.clone() }
+    if before == state { return }
+    if core.sessions.get_cloned(id) is .Some(updated) { core.broadcast(.SessionUpdated(updated)) }
+    let changed = match state {
+        .Waiting => core.ledger.mail.notify(id, .Waiting)
+        .Idle => core.ledger.mail.notify(id, .Idle) || core.ledger.mail.queued.contains(id)
+        _ => false
+    }
+    core.spec_note_activity(id, state)
+    if state is .Idle { core.deliver_pending_prompt(id) }
+    if changed { core.schedule_mail() }
+}
+
+pub fn Core.ledger_input(mut core: Core, tid: proto.Id) needs { std.sys.Host, std.os.Libc } {
+    let .Some(t) = core.terminals.get_view(tid) else { return }
+    let id = t.session_id
+    let _ = core.ledger.mail.submitting.remove(id)
+    if core.sessions.get_view(id) is .Some(s) && s.activity.state is .Idle | .Waiting { core.report_activity(id, .Input) }
+}
+
+priv fn Core.watched(core: Core, id: proto.Id) -> bool {
+    for c in core.clients.values_view() { if c.watched_inbox == .Some(id) { return true } }
+    false
+}
+
+priv fn Core.unread(mut core: Core, id: proto.Id) -> u64 needs { std.sys.Fs } {
+    let messages = core.db.envelopes_for_target(id) ?? []
+    let count: u64 = 0
+    for m in messages { if m.kind.is_some() && m.acked_at.is_none() { count += 1 } }
+    count
+}
+
+priv fn Core.mail_changed(mut core: Core, id: proto.Id, run_id: Option<proto.Id>) needs { std.sys.Host } {
+    let unread = core.unread(id).to_u32()
+    core.broadcast(.MailboxChanged { session_id: .Some(id), run_id, unread })
+    let .Some(s) = core.sessions.get_view(id) else { return }
+    if !(s.kind is .Agent) || !s.state.is_active() { return }
+    let decision = proto.pointer_decision(s.activity.state, core.watched(id), false)
+    if decision is .Suppress { return }
+    let _ = core.ledger.mail.queued.insert(id)
+    if decision is .Type { core.schedule_mail() }
+}
+
+priv fn Core.deliver_pointer(mut core: Core, id: proto.Id) needs { std.sys.Host, std.os.Libc } {
+    let .Some(s) = core.sessions.get_view(id) else { return }
+    if !s.state.is_active() || !(s.activity.state is .Idle) || !(s.activity.evidence is .Some(.Hook)) { return }
+    let .Some(tid) = s.terminal_id else { return }
+    let _ = core.ledger.mail.queued.remove(id)
+    if core.watched(id) { return }
+    let count = core.unread(id)
+    if count == 0 { return }
+    let .Some(t) = core.terminals.get_view(tid) else { return }
+    let bytes = term.paste(proto.pointer_line(count), t.engine.modes())
+    if core.write_pty(tid, move bytes).is_err() { return }
+    core.report_activity(id, .Input)
+    let _ = core.ledger.mail.submitting.insert(id)
+    core.timers.push(.{ at: Core.now() + 100_000_000, kind: .SubmitPointer { session_id: id, terminal_id: tid } })
+}
+
+pub fn Core.submit_pointer(mut core: Core, id: proto.Id, tid: proto.Id) {
+    if !core.ledger.mail.submitting.remove(id) { return }
+    let .Some(s) = core.sessions.get_view(id) else { return }
+    if s.terminal_id == .Some(tid) && s.state.is_active() && s.activity.state is .Working { let _ = core.write_pty(tid, b"\r") }
+}

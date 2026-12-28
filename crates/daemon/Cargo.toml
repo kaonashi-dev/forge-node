@@ -10,6 +10,11 @@ authors.workspace = true
 name = "forge-daemon"
 path = "src/main.rs"
 
+[features]
+# The daemon tests spawn `$FORGE_DAEMON_BIN` instead of an in-process daemon (`scripts/dev daemon
+# conformance`). A feature, not the variable alone: the GUI exports that variable into its sessions.
+conformance = []
+
 [dependencies]
 base64.workspace = true
 domain.workspace = true

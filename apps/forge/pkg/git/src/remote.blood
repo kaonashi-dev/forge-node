@@ -1,0 +1,138 @@
+/// Talking to a remote. Everything that opens a socket goes through `run_git_network`.
+namespace git
+
+/// What a fetch did, for the message the GUI shows afterwards.
+@derive(Eq, Show)
+pub struct FetchOutcome {
+    pub remote: str
+    /// The ref updates git reported on stderr, trimmed; empty when nothing was new.
+    pub updated: Vec<str> = []
+}
+
+/// Whether any remote is configured: a project with none is not offered a Fetch.
+pub fn has_remote(repo: str) -> bool needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let out = run_git(repo, ["remote"])?
+    out.success() && !out.stdout_trimmed().is_empty()
+}
+
+/// `origin` when it exists, otherwise the first remote: a fork's lone `upstream` is common
+/// enough that defaulting blindly to `origin` would look broken there.
+pub fn default_remote(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let remotes = list_remotes(repo)?
+    for r in remotes {
+        if r.name == "origin" { return .Some("origin") }
+    }
+    if remotes.get_view(0) is .Some(first) { .Some(first.name.clone()) } else { .None }
+}
+
+priv fn refuse_remote(remote: str) fails { Error } {
+    if remote.starts_with("-") {
+        fail Error.InvalidBranchName { branch: remote.clone(), reason: "remote name may not start with '-' (it would parse as a git option)" }
+    }
+}
+
+/// Fetch `remote` with `--prune` (a stale remote-tracking row is exactly what the picker must
+/// not offer; only `refs/remotes/` is pruned) and `--no-tags`. A failure carries git's own
+/// stderr, which is what the GUI shows.
+pub fn fetch(repo: str, remote: str, timeout_ms: Option<u64>) -> FetchOutcome needs { std.sys.Process, std.sys.Env } fails { Error } {
+    // A remote of `--upload-pack=...` would be an argument injection into a socket command.
+    refuse_remote(remote)?
+    let args = ["fetch", "--prune", "--no-tags", "--", remote.clone()]
+    let ran = run_git_network(repo, args, timeout_ms ?? GIT_NETWORK_TIMEOUT_MS)?
+    let out = ran.ok(args)?
+    let updated: Vec<str> = []
+    for line in out.stderr.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("From ") && !t.starts_with("remote:") {
+            updated.push(t)
+        }
+    }
+    FetchOutcome { remote: remote.clone(), updated }
+}
+
+/// A pull request's head and base, fetched into private refs.
+@derive(Eq, Show)
+pub struct FetchedPullRequest {
+    pub head: str
+    pub base: str
+}
+
+@derive(Eq, Show)
+pub enum PullRequestSource {
+    /// A configured remote, with its own transport and credentials.
+    Remote(str)
+    /// A repository URL whose only credential is `gh`'s login. `gh` should be absolute: the
+    /// helper's shell inherits the daemon's `PATH`, not the login shell's.
+    GhLogin { url: str, gh: str }
+}
+
+priv fn pull_request_ref(number: u32, run: str, side: str) -> str {
+    "refs/forge/review/$number/$run/$side"
+}
+
+/// Fetch pull request `number`'s head and `base` (the source's `HEAD` when none) into
+/// `refs/forge/review/<number>/<run>/{head,base}` in one fetch. `run` keeps concurrent fetches
+/// of one pull request apart; `delete_pull_request_refs` removes them. The checkout's `HEAD`,
+/// branches and remote-tracking refs are untouched.
+pub fn fetch_pull_request(repo: str, source: PullRequestSource, number: u32, run: str, base: Option<str>, timeout_ms: u64) -> FetchedPullRequest needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let (target, helper): (str, Vec<str>) = match source {
+        .Remote(remote) => (remote.clone(), [])
+        .GhLogin { url, gh } => (url.clone(), gh_credential_config(gh))
+    }
+    if target.is_empty() || target.starts_with("-") {
+        fail Error.InvalidBranchName { branch: target.clone(), reason: "remote name may not be empty or start with '-'" }
+    }
+    if base is .Some(b) {
+        validate_branch_name(b)?
+    }
+    let head_ref = pull_request_ref(number, run, "head")
+    let base_ref = pull_request_ref(number, run, "base")
+    let base_source = if base is .Some(b) { "refs/heads/$b" } else { "HEAD" }
+    let args: Vec<str> = helper
+    // An empty `--refmap` keeps the remote's configured refspec from updating its tracking refs.
+    for a in ["fetch", "--no-tags", "--refmap=", "--", target] {
+        args.push(a.clone())
+    }
+    args.push("+refs/pull/$number/head:$head_ref")
+    args.push("+$base_source:$base_ref")
+    let ran = run_git_network(repo, args, timeout_ms)?
+    let _ = ran.ok(args)?
+    FetchedPullRequest { head: resolve_commit(repo, head_ref)?, base: resolve_commit(repo, base_ref)? }
+}
+
+priv fn resolve_commit(repo: str, name: str) -> str needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let args = ["rev-parse", "--verify", "$name^{commit}"]
+    let ran = run_git(repo, args)?
+    ran.ok(args)?.stdout_trimmed()
+}
+
+/// `-c` options making `gh auth git-credential` git's only credential helper. The empty value
+/// drops every helper configured before it, the system keychain's included, which would
+/// otherwise store `gh`'s token; git hands a `!` helper to `sh`, so the path is single-quoted.
+priv fn gh_credential_config(gh: str) -> Vec<str> {
+    let quoted = gh.replace("'", r"'\''")
+    ["-c", "credential.helper=", "-c", "credential.helper=!'$quoted' auth git-credential"]
+}
+
+/// A failed network command in git's and ssh's own words, without the argv (refspecs and
+/// private ref names), plus what to do when only the person can fix the cause.
+pub fn network_failure(error: Error) -> str {
+    let said = if error is .CommandFailed { stderr, .. } { stderr.trim() } else { return error.text() }
+    if said.is_empty() { return error.text() }
+    if said.contains("Permission denied (publickey") {
+        return "$said\nForge runs ssh without a terminal, so it cannot ask for a passphrase: load the key into the agent with `ssh-add`."
+    }
+    if said.contains("Host key verification failed") {
+        return "$said\nThe host's ssh key does not match ~/.ssh/known_hosts; verify it from a terminal before trusting it."
+    }
+    said
+}
+
+/// Delete the refs `fetch_pull_request` wrote for `run`; a missing one is fine.
+pub fn delete_pull_request_refs(repo: str, number: u32, run: str) needs { std.sys.Process, std.sys.Env } fails { Error } {
+    for side in ["head", "base"] {
+        let args = ["update-ref", "-d", pull_request_ref(number, run, side)]
+        let ran = run_git(repo, args)?
+        let _ = ran.ok(args)?
+    }
+}

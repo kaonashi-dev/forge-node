@@ -1,0 +1,269 @@
+namespace review
+
+priv fn st_policy(root: str) -> Policy needs { std.sys.Fs } fails { std.sys.IoError } {
+    let run_dir = std.path.join(root, "run")
+    let cache_dir = std.path.join(root, "cache")
+    let tmp_dir = std.path.join(root, "tmp")
+    let forge = std.path.join(root, "forge-home")
+    for dir in [run_dir.clone(), cache_dir.clone(), tmp_dir.clone(), forge.clone()] { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(std.path.join(forge, "secret"), "token")?
+    Policy { run_dir, cache_dir, tmp_dir, denied_reads: [forge] }
+}
+
+priv fn st_target(command: str) -> Target { Target { name: "t", command: command.clone() } }
+
+priv fn st_go(policy: Policy, command: str) -> TargetResult needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    run_target(st_target(command), 30, policy, [("PATH", "/usr/bin:/bin")])?
+}
+
+/// The probe's exit status run outside any sandbox, to show what the sandbox takes away.
+priv fn st_outside(command: str) -> Option<i32> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = proc.run(sandbox_spec("/bin/sh", ["-c", command.clone()], "", [("PATH", "/usr/bin:/bin")], 30000, 1024))?
+    if out.status is .Code(code) { .Some(code.to_i32()) } else { .None }
+}
+
+priv fn st_parse_error(text: str) -> str {
+    let _ = SandboxConfig.parse(text) catch { Problem { text: why } => { return why.clone() } }
+    ""
+}
+
+test "scoped checks match consumers and reject invalid globs" {
+    let checks = "[[targets]]\nname='e2e'\ncommand='true'\npaths=['ui/**/*.rs']"
+    let config = SandboxConfig.parse(checks)?
+    assert config.targets[0].impacted(["api.rs", "ui/src/view.rs"])
+    assert !config.targets[0].impacted(["docs/view.md"])
+    assert st_target("true").impacted([])
+    assert !st_parse_error(checks.replace("ui/**/*.rs", "[")).is_empty()
+}
+
+test "checks.toml parses and bad files are explained" {
+    let config = SandboxConfig.parse("timeout_secs = 9000\n[env]\nRUST_BACKTRACE = \"1\"\n[[targets]]\nname = \"test\"\ncommand = \"cargo test\"\n")?
+    assert config.timeout_secs == 3600
+    assert config.env == [("RUST_BACKTRACE", "1")]
+    assert config.targets == [Target { name: "test", command: "cargo test" }]
+    assert SandboxConfig.parse("[[targets]]\nname = \"a\"\ncommand = \"true\"\n")?.timeout_secs == 600
+    assert st_parse_error("").contains("no `[[targets]]`")
+    assert st_parse_error("[[targets]]\nname = \"a\"\n").contains("`command`")
+    assert st_parse_error("[[targets]]\nname = \"a\"\ncommand = \"b\"\n[[targets]]\nname = \"a\"\ncommand = \"c\"\n").contains("twice")
+    let many = ""
+    for n in 0..33u64 { many.push("[[targets]]\nname = \"t$n\"\ncommand = \"true\"\n") }
+    assert st_parse_error(many).contains("33 targets")
+    assert st_parse_error("timeout_secs = 0\n[[targets]]\nname = \"a\"\ncommand = \"b\"\n").contains("positive integer")
+}
+
+priv fn st_resolved(name: str) -> Option<str> {
+    match name {
+        "PATH" => .Some("/usr/bin")
+        "HOME" => .Some("/Users/me")
+        "FORGE_SOCKET" => .Some("/forge.sock")
+        _ => .None
+    }
+}
+
+test "the environment is the whitelist, the file and the cache only" {
+    let env = environment(["PATH", "FORGE_SOCKET", "MISSING"], { name => st_resolved(name) }, [("PATH", "/opt/bin")], "/t", "/c")
+    assert env == [("PATH", "/opt/bin"), ("TMPDIR", "/t"), ("FORGE_SANDBOX_CACHE", "/c")]
+}
+
+test "a forge variable in env never reaches the target" {
+    let config = SandboxConfig.parse("[env]\nFORGE_SOCKET = \"x\"\nFORGE_SESSION_ID = \"y\"\nLANG = \"C\"\n[[targets]]\nname = \"a\"\ncommand = \"b\"\n")?
+    let env = environment(["PATH"], { _ => .Some("/usr/bin") }, config.env, "/t", "/c")
+    assert env == [("PATH", "/usr/bin"), ("LANG", "C"), ("TMPDIR", "/t"), ("FORGE_SANDBOX_CACHE", "/c")]
+}
+
+test "a denied directory exempts the run and the cache it contains" {
+    let policy = Policy {
+        run_dir: "/forge/worktrees/w1", cache_dir: "/forge/worktrees/w1/.forge/review/sandbox/cache", tmp_dir: "/tmp"
+        denied_reads: ["/forge"]
+    }
+    assert policy.profile().contains("(deny file-read-data file-write* (require-all (subpath \"/forge\") (require-not (require-any (subpath \"/forge/worktrees/w1\") (subpath \"/forge/worktrees/w1/.forge/review/sandbox/cache\")))))\n")
+    let quoted = Policy { run_dir: "/a \"b\"\\c", cache_dir: "/c", tmp_dir: "/t", network: true, socket: .Some("/s.sock") }.profile()
+    assert quoted.contains("(subpath \"/a \\\"b\\\"\\\\c\")")
+    assert !quoted.contains("(deny network*)")
+    assert quoted.contains("(deny network-outbound (remote unix-socket (path-literal \"/s.sock\")))\n")
+}
+
+test "a checkout with only the earlier file is told to rename it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert missing_checks(dir.path()) == "no .forge/review/checks.toml"
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".forge/review"))?
+        std.sys.write_text(std.path.join(dir.path(), ".forge/review/sandbox.toml"), "")?
+        assert missing_checks(dir.path()) == "no .forge/review/checks.toml; rename .forge/review/sandbox.toml to it"
+    }
+}
+
+test "a passing and a failing target report their exit and output" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let passed = st_go(policy, "echo hello; echo oops >&2")?
+        assert passed.passed()
+        assert passed.stdout == "hello\n" && passed.stderr == "oops\n"
+        let failed = st_go(policy, "echo broke; exit 3")?
+        assert failed.exit_code == .Some(3)
+        assert !failed.timed_out
+        let long = st_go(policy, "i=0; while [ $$i -lt 3000 ]; do echo line-$$i; i=$$((i+1)); done")?
+        assert long.stdout.len() <= TAIL_BYTES
+        assert long.stdout.ends_with("line-2999\n")
+    }
+}
+
+test "a target cannot reach the network" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let probe = "/usr/bin/nc -z -w 2 127.0.0.1 $port"
+        assert st_outside(probe)? == .Some(0)
+        assert !st_go(policy, probe)?.passed()
+    }
+}
+
+test "a target writes only inside the run, the cache and tmp and never reads forge" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let outside = std.path.join(dir.path(), "outside.txt")
+        assert !st_go(policy, "echo x > $outside")?.passed()
+        assert !std.sys.Fs.exists(outside)?
+        assert st_go(policy, "echo x > inside.txt && echo y > \"$$TMP_TARGET\"/f 2>/dev/null || echo x > inside2.txt")?.passed()
+        assert std.sys.Fs.exists(std.path.join(policy.run_dir, "inside.txt"))?
+        assert st_go(policy, "echo x > ${std.path.join(policy.cache_dir, "c")}")?.passed()
+        assert !st_go(policy, "cat ${std.path.join(policy.denied_reads[0], "secret")}")?.passed()
+    }
+}
+
+test "a target past its timeout is killed with its children" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let result = run_target(st_target("sleep 100 & echo $$! > pid; wait"), 1, policy, [("PATH", "/usr/bin:/bin")])?
+        assert result.timed_out
+        assert result.exit_code == .None
+        assert result.duration_ms < 10000
+        let pid = std.num.parse_u64(utrim(std.sys.Fs.read_text(std.path.join(policy.run_dir, "pid"))?))?
+        assert st_gone(pid)
+    }
+}
+
+/// Whether `pid` is gone within five seconds, checked without reaping or signalling it.
+priv fn st_gone(pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    loop {
+        let alive = (try std.sys.Process.kill(pid, 0)).is_ok()
+        if !alive { return true }
+        if std.sys.Clock.now() > deadline { return false }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+test "a normal exit kills what it left running" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let result = st_go(policy, "echo $$$$ > leader; sleep 100 & echo $$! > pid; exit 0")?
+        assert result.passed()
+        assert result.duration_ms < 5000
+        let pid = std.num.parse_u64(utrim(std.sys.Fs.read_text(std.path.join(policy.run_dir, "pid"))?))?
+        assert st_gone(pid)
+    }
+}
+
+test "the target sees no forge variable" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let env = environment(["PATH", "HOME"], { name => std.sys.Env.var(name) }, [], policy.tmp_dir, policy.cache_dir)
+        let result = run_target(st_target("env"), 30, policy, env)?
+        assert result.passed()
+        assert !result.stdout.contains("FORGE_SOCKET")
+        assert result.stdout.contains("FORGE_SANDBOX_CACHE=")
+        assert !result.stdout.lines().any({ line => line.starts_with("FORGE_") && !line.starts_with("FORGE_SANDBOX_CACHE=") })
+    }
+}
+
+test "a run inside a denied directory still works and its siblings stay denied" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let home = policy.denied_reads[0].clone()
+        let inside = std.path.join(std.path.join(home, "worktrees"), "w1")
+        let cache = std.path.join(inside, ".forge/review/sandbox/cache")
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.write_text(std.path.join(inside, "pr.rs"), "x")?
+        policy.run_dir = inside
+        policy.cache_dir = cache.clone()
+        assert st_go(policy, "test -f pr.rs && echo ok > out")?.passed()
+        assert st_go(policy, "echo x > ${std.path.join(cache, "c")}")?.passed()
+        assert !st_go(policy, "cat ${std.path.join(home, "secret")}")?.passed()
+    }
+}
+
+test "an extra write path is writable but never inside a denied directory" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let tools = std.path.join(dir.path(), "tools-cache")
+        let forge = policy.denied_reads[0].clone()
+        std.sys.Fs.make_dir_all(tools)?
+        policy.extra_writes = [tools.clone(), forge.clone()]
+        assert st_go(policy, "echo x > ${std.path.join(tools, "c")}")?.passed()
+        assert !st_go(policy, "echo x > ${std.path.join(forge, "c")}")?.passed()
+        assert !std.sys.Fs.exists(std.path.join(forge, "c"))?
+    }
+}
+
+test "with the network on, the forge socket stays unreachable" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        // A socket path must fit in `sun_path`, which a test's own temporary root may not.
+        let short = std.test.TempDir.new_in(std.path.resolve("/tmp")?, "sb")?
+        defer std.test.TempDir.close_quiet(move short)
+        let socket = std.path.join(short.path(), "d.sock")
+        let listener = std.sys.Unix.listen(socket, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let probe = "/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => shift) or exit 1' $socket"
+        assert st_outside(probe)? == .Some(0)
+        policy.network = true
+        policy.socket = .Some(socket.clone())
+        assert !st_go(policy, probe)?.passed()
+        let other = std.path.join(short.path(), "other.sock")
+        let other_listener = std.sys.Unix.listen(other, 8)?
+        defer std.sys.Net.close_quiet(move other_listener)
+        assert st_go(policy, "/usr/bin/perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer => shift) or exit 1' $other")?.passed()
+    }
+}
+
+test "a target writes temporary files to the allowed temp directory" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sb")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let policy = st_policy(dir.path())?
+        let env = environment(["PATH", "TMPDIR"], { name => st_tmp_resolved(name) }, [], policy.tmp_dir, policy.cache_dir)
+        let result = run_target(st_target("f=\"$${TMPDIR:-/tmp}/probe\"; echo x > \"$$f\" && echo \"$$f\""), 30, policy, env)?
+        assert result.passed()
+        assert utrim(result.stdout).starts_with(policy.tmp_dir)
+    }
+}
+
+priv fn st_tmp_resolved(name: str) -> Option<str> {
+    match name {
+        "PATH" => .Some("/usr/bin:/bin")
+        "TMPDIR" => .Some("/tmp")
+        _ => .None
+    }
+}

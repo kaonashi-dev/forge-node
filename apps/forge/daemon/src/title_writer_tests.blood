@@ -1,0 +1,31 @@
+namespace daemon
+
+priv const TITLE_SESSION: str = "00000000-0000-7000-8000-000000000003"
+
+test "a terminal title reaches the row through the second connection and never recreates it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("forge-titles")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = store.Db.open(std.path.join(dir.path(), "app.db"))?
+        defer store.Db.close(move db)
+        let _ = db.execute("INSERT INTO projects (id, name, root_path, created_at, last_opened_at) VALUES ('00000000-0000-7000-8000-000000000001', 'p', '/repo', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')", [])?
+        let _ = db.execute("INSERT INTO workspaces (id, project_id, kind, path, managed_by_app, created_at) VALUES ('00000000-0000-7000-8000-000000000002', '00000000-0000-7000-8000-000000000001', 'Main', '/repo', 0, '2026-01-01T00:00:00Z')", [])?
+        let _ = db.execute("INSERT INTO sessions (id, workspace_id, kind, role, root_session_id, last_state, created_at) VALUES (?1, '00000000-0000-7000-8000-000000000002', 'Shell', 'Generic', ?1, 'Running', '2026-01-01T00:00:00Z')", [store.text(TITLE_SESSION)])?
+        let id = proto.Id.parse_strict(TITLE_SESSION) ?? proto.Id { hi: 0, lo: 0 }
+        let writers: Vec<TitleWriter> = Vec.new_linear()
+        TitleWriter.start(db, Log {}, mut writers)
+        assert writers.len() == 1
+        writers[0].send(id, .Some("vim"), Log {})
+        writers.drain_with { move w => w.stop() }
+        let row = db.session(id)?
+        assert row.is_some()
+        assert (row ?? return).title.terminal == .Some("vim")
+
+        assert db.delete_session(TITLE_SESSION)?
+        let again: Vec<TitleWriter> = Vec.new_linear()
+        TitleWriter.start(db, Log {}, mut again)
+        again[0].send(id, .Some("late"), Log {})
+        again.drain_with { move w => w.stop() }
+        assert db.session(id)?.is_none()
+    }
+}

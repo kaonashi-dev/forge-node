@@ -1,0 +1,106 @@
+namespace store
+
+priv fn schema_text(mut conn: bsqlite.Database) -> str needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut conn, "SELECT sql || ';' FROM sqlite_master WHERE sql IS NOT NULL AND name != 'sqlite_sequence' ORDER BY rowid", [])?
+    let out = ""
+    for i in 0..rows.len() {
+        out.push(cell_text(rows, i, 0, "sql")?)
+        out.push("\n")
+    }
+    out
+}
+
+// bsqlite inserts `sqlite_sequence` into the catalog before the AUTOINCREMENT table that needs it, SQLite
+// after it: the only difference, a catalog row order no query depends on.
+priv fn expected_schema() -> str { RUST_SCHEMA.replace(SEQUENCE_SQL, "") }
+
+const SEQUENCE_SQL: str = "CREATE TABLE sqlite_sequence(name,seq);\n"
+
+priv fn sequence_sql(mut conn: bsqlite.Database) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut conn, "SELECT sql || ';\n' FROM sqlite_master WHERE name = 'sqlite_sequence'", [])?
+    if rows.len() == 0 { return .None }
+    .Some(cell_text(rows, 0, 0, "sql")?)
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else { b - 'a' + 10 }
+}
+
+priv fn rust_db_bytes() -> Vec<u8> fails { std.compress.gzip.Error } {
+    let gz: Vec<u8> = []
+    let hi: u8 = 0
+    let half = false
+    for i in 0..RUST_DB_GZ_HEX.len() {
+        let b = RUST_DB_GZ_HEX.byte(i)
+        if b == '\n' { continue }
+        if half {
+            gz.push((hi << 4) | hex_nibble(b))
+            half = false
+        } else {
+            hi = hex_nibble(b)
+            half = true
+        }
+    }
+    std.compress.gzip.decompress(gz, 1 << 24)?
+}
+
+test "a fresh database has the schema the Rust daemon writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = Db.open(dir.join("app.db")?)?
+        defer Db.close(move db)
+        assert schema_text(mut db.conn)? == expected_schema()
+        assert user_version(mut db.conn)? == 34
+        assert sequence_sql(mut db.conn)? == .Some(SEQUENCE_SQL)
+        assert migrations().len() == 34
+    }
+}
+
+test "an in-memory database has the same schema" {
+    provide { std.sys.Host } {
+        let db = Db.open_in_memory()?
+        defer Db.close(move db)
+        assert schema_text(mut db.conn)? == expected_schema()
+        assert user_version(mut db.conn)? == 34
+        assert sequence_sql(mut db.conn)? == .Some(SEQUENCE_SQL)
+    }
+}
+
+test "a database the Rust daemon migrated opens without migrating" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.db")?
+        std.sys.Fs.write(path, rust_db_bytes()?)?
+        let before = bsqlite.Database.open(path)?
+        let found = try user_version(mut before)
+        bsqlite.Database.close(move before)
+        assert found? == migrations().len()
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        assert schema_text(mut db.conn)? == expected_schema()
+        assert user_version(mut db.conn)? == 34
+        assert sequence_sql(mut db.conn)? == .Some(SEQUENCE_SQL)
+    }
+}
+
+test "a database from a newer build is refused, not rolled back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.db")?
+        let db = Db.open(path)?
+        let bumped = try exec_sql(mut db.conn, "PRAGMA user_version = 35")
+        Db.close(move db)
+        bumped?
+        let refused = match (try Db.open(path)) {
+            .Ok(d) => {
+                Db.close(move d)
+                false
+            }
+            .Err(e) => e is .TooNew { found: 35, known: 34 }
+        }
+        assert refused
+    }
+}

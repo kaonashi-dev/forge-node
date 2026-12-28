@@ -1,0 +1,45 @@
+namespace proto
+
+priv fn fx_a() -> Id { Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b") }
+priv fn fx_b() -> Id { Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c") }
+priv fn fx_c() -> Id { Id.parse("ffffffff-ffff-ffff-ffff-ffffffffffff") }
+priv fn fx_t0() -> Timestamp { Timestamp { text: "2026-12-28T10:00:00Z" } }
+priv fn fx_t1() -> Timestamp { Timestamp { text: "2026-12-28T10:00:00.5Z" } }
+
+priv fn fx_session() -> Session {
+    Session {
+        id: fx_a()
+        workspace_id: fx_b()
+        kind: .Shell
+        role: .Generic
+        parent_session_id: .None
+        root_session_id: fx_a()
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .None
+        agent_profile_id: .None
+        title: SessionTitle {}
+        state: .Running
+        created_at: fx_t0()
+        launch_command: .None
+        last_activity_at: fx_t0()
+        ended_at: .None
+        base_commit: .None
+    }
+}
+
+/// Encodes `x` to exactly `want`, and decodes `want` back to `x`.
+priv fn check_wire<T: Wire + Eq + Show>(x: T, want: view str) fails { WireError, msgpack.Error } {
+    assert hex(to_msgpack(x)?) == want
+    let back: T = from_msgpack(unhex(want)?)?
+    assert back == x
+}
+
+/// What `hex` decodes to, or the reason it is refused.
+priv fn wire_reason<T: Wire>(text: view str) -> str {
+    let r: Result<T, WireError> = try { from_msgpack<T>(unhex(text)?)? }
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.reason
+    }
+}

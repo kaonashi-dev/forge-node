@@ -1,0 +1,616 @@
+/// Agent sessions: provider detection, launch profiles, the launch itself and its restart. A
+/// launch is validated and its spawn spec built on the reactor; the version probe, the login-shell
+/// re-capture and every transcript read run on a worker (`AgentOp`).
+namespace daemon
+
+priv const MAX_PROFILE_NAME_CHARS: u64 = 64
+/// What `forgectl mcp` needs to act as the session that started it.
+priv const FORGE_MCP_ENV: [str; 6] = ["FORGE_SOCKET", "FORGE_SESSION_ID", "FORGE_WORKSPACE", "FORGE_RUN_ID", "FORGE_TASK_ID", "FORGE_ATTEMPT_ID"]
+
+/// One agent launch, as `Core.launch_agent` takes it. `cwd` overrides the workspace's directory
+/// for this launch only; a restart runs in the workspace. `extra_env` is applied after the
+/// daemon's `FORGE_*` identity, the way orchestration adds its own.
+@derive(Eq, Show)
+pub struct AgentLaunch {
+    pub workspace_id: proto.Id
+    pub provider_id: str
+    pub profile_id: Option<proto.Id> = .None
+    pub parent: Option<proto.Id> = .None
+    pub role: proto.SessionRole = .Generic
+    /// Provider-owned transcript id to re-enter.
+    pub resume: Option<str> = .None
+    /// Fresh launches only: a restart never re-sends it.
+    pub initial_prompt: Option<str> = .None
+    pub read_only: bool = false
+    pub options: proto.AgentLaunchOptions = proto.AgentLaunchOptions {}
+    pub title: Option<str> = .None
+    pub structured_review: Option<proto.StructuredReview> = .None
+    pub background: bool = false
+    pub cwd: Option<str> = .None
+    pub extra_env: Vec<(str, str)> = []
+}
+
+/// Agent state the reactor owns. Detections, the launch facts a restart replays and the caches
+/// in front of transcript scans are runtime-only; profiles and overrides live in SQLite.
+pub struct AgentsState {
+    pub registry: agents.AgentRegistry = agents.AgentRegistry.new()
+    pub detections: Map<str, proto.DetectionResult> = Map.new()
+    /// The first detection pass has answered; launches that need a probed binary wait for it.
+    pub detected: bool = false
+    pub detecting: bool = false
+    pub detect_again: bool = false
+    pub waiters: Vec<Deferred> = []
+    pub attention: Option<agents.AttentionAssets> = .None
+    /// `forgectl` beside this daemon, registered as the `forge` MCP server when enabled.
+    pub forgectl: Option<str> = .None
+    pub resumed_from: Map<proto.Id, str> = Map.new()
+    pub read_only: Set<proto.Id> = Set.new()
+    pub launch_options: Map<proto.Id, proto.AgentLaunchOptions> = Map.new()
+    pub usage: Vec<proto.ProviderUsage> = []
+    pub usage_collecting: bool = false
+    pub usage_waiters: Vec<Reply> = []
+    pub usage_sweep_armed: bool = false
+    pub analytics: UsageStatsCache = UsageStatsCache {}
+    pub external: ExternalCache = ExternalCache {}
+    pub external_waiters: Vec<ExternalNext> = []
+    pub external_scanning: bool = false
+    pub pending_prompts: Map<proto.Id, PendingPrompt> = Map.new()
+    /// Typed input that arrived between a prompt's paste and its Enter, written after the Enter.
+    pub held_input: Map<proto.Id, Vec<Vec<u8>>> = Map.new()
+    pub conversations: Map<proto.Id, (u32, str)> = Map.new()
+}
+
+pub fn AgentsState.new() -> AgentsState { AgentsState {} }
+
+/// Work for a worker. Each carries copies of what it reads.
+pub enum AgentOp {
+    Detect { descriptors: Vec<proto.AgentDescriptor>, overrides: Vec<(str, str)>, env: proto.ResolvedEnvironment, recapture: Option<str>, only: Option<str>, background: bool }
+    ProbeProfile { profile: proto.AgentProfile, descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment }
+    CollectUsage { sources: Vec<UsageSource>, env: proto.ResolvedEnvironment }
+    Analytics { window_days: u16, env: proto.ResolvedEnvironment, profiles: Vec<proto.AgentProfile> }
+    Discover { dirs: Option<agents.history.Dirs>, projects: Vec<proto.Project>, workspaces: Vec<proto.Workspace>, profiles: Vec<proto.AgentProfile>, fingerprint: u64 }
+    Liveness { runs: Vec<proto.ExternalAgentSession>, profiles: Vec<proto.AgentProfile> }
+    ExternalTranscript { session: proto.ExternalAgentSession, turns: u32, budget: u64 }
+    DeleteExternal { session: proto.ExternalAgentSession }
+    AdoptCheck { run: proto.ExternalAgentSession, profiles: Vec<proto.AgentProfile>, launch: AgentLaunch, kind: proto.ClientKind }
+    Conversation { session_id: proto.Id, provider: str, config_dir: Option<str>, cwd: str, pid: Option<u32>, known: Option<(u32, str)>, turns: u32, budget: u32 }
+}
+
+pub enum AgentOut {
+    Detected { results: Vec<proto.DetectionResult>, env: Option<proto.ResolvedEnvironment>, background: bool }
+    ProfileProbed { profile: proto.AgentProfile, descriptor: proto.AgentDescriptor, status: proto.DetectionStatus }
+    UsageCollected { usage: Vec<proto.ProviderUsage> }
+    Analytics { window_days: u16, analytics: proto.UsageAnalytics }
+    Discovered { sessions: Vec<proto.ExternalAgentSession>, fingerprint: u64 }
+    Listed { entries: Vec<proto.ExternalSessionEntry> }
+    Body { body: Result<proto.Response, proto.ProtocolError>, invalidate_external: bool }
+    AdoptChecked { live: bool, run: proto.ExternalAgentSession, launch: AgentLaunch, kind: proto.ClientKind }
+    Conversation { session_id: proto.Id, found: Option<(u32, str)>, conversation: proto.SessionConversation }
+}
+
+/// Startup: the attention assets, `forgectl` for MCP, and the stored executable overrides.
+pub fn Core.agents_startup(mut core: Core) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let sibling: Option<str> = match core.exe_dir {
+        .Some(dir) => {
+            let path = std.path.join(dir, "forgectl")
+            if executable_file(path) { .Some(path) } else { .None }
+        }
+        .None => .None
+    }
+    match (try agents.install_assets_with_ctl(core.paths.agent_plugins, sibling)) {
+        .Ok(assets) => core.agents.attention = .Some(assets)
+        .Err(e) => core.log.warn("could not install agent attention assets in ${core.paths.agent_plugins}: ${e.kind.message()}")
+    }
+    if core.config.bool_at("orchestration.mcp") { core.agents.forgectl = sibling }
+    for pair in (try core.db.provider_overrides()).ok() ?? [] {
+        core.agents.registry.set_override(pair.0, .Some(pair.1.clone()))
+    }
+}
+
+/// The login-shell environment exists: run the first detection pass.
+pub fn Core.agents_on_env(mut core: Core) needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if core.agents.detected || core.agents.detecting { return }
+    core.agents.detecting = true
+    if !core.submit_detection(.None, .None, true) { core.agents.detecting = false }
+}
+
+/// Whether a launch can be built now: the environment is captured and detection has answered.
+pub fn Core.agents_ready(core: Core) -> bool { core.env.is_some() && core.agents.detected }
+
+/// Parks `d` until `agents_ready`, then dispatches it again.
+pub fn Core.defer_until_agents_ready(mut core: Core, move d: Deferred) {
+    if core.env.is_none() { core.env_waiters.push(d) } else { core.agents.waiters.push(d) }
+}
+
+priv fn Core.submit_detection(mut core: Core, reply: Option<Reply>, only: Option<str>, background: bool) -> bool needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    let .Some(env) = core.env.clone() else { return false }
+    let overrides = (try core.db.provider_overrides()).ok() ?? []
+    let recapture: Option<str> = if background && core.agents.detected { .Some(session_shell(core.config.shell)) } else { .None }
+    let op = AgentOp.Detect { descriptors: core.agents.registry.descriptors(), overrides, env, recapture, only: only.clone(), background }
+    core.jobs.submit(Job.Agents { reply, op })
+}
+
+pub fn Core.provider_infos(core: Core) -> Vec<proto.ProviderInfo> needs { std.sys.Clock } {
+    let out: Vec<proto.ProviderInfo> = []
+    for d in core.agents.registry.descriptors() {
+        let detection = core.agents.detections.lookup(d.id) ?? proto.DetectionResult { provider_id: d.id.clone(), status: .NotFound, checked_at: proto.Timestamp.now() }
+        out.push(proto.ProviderInfo { descriptor: d.clone(), detection })
+    }
+    out
+}
+
+/// Acked when the refresh starts; the answer is `AgentDetectionChanged`. A refresh asked for
+/// while one runs is folded into one more pass after it.
+pub fn Core.refresh_agent_detection(mut core: Core, provider_id: Option<str>) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if provider_id is .Some(id) {
+        if core.agents.registry.descriptor(id).is_none() { return .Err(proto.ProtocolError.not_found("agent provider")) }
+    }
+    if core.env.is_none() || !core.agents.detected || core.agents.detecting {
+        core.agents.detect_again = true
+        return .Ok(.Ack)
+    }
+    core.agents.detecting = true
+    if !core.submit_detection(.None, provider_id, true) {
+        core.agents.detecting = false
+        return .Err(proto.ProtocolError.new(.IoError, "cannot start detection: the daemon is shutting down"))
+    }
+    .Ok(.Ack)
+}
+
+/// Persisted, then every provider is probed again; answered once the result is broadcast.
+pub fn Core.set_provider_executable(mut core: Core, reply: Reply, kind: proto.ClientKind, provider_id: str, path: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: proto.Request.SetProviderExecutable { provider_id: provider_id.clone(), path: path.clone() } })
+        return .Later
+    }
+    core.agents.registry.set_override(provider_id, path)
+    if (try core.db.set_provider_override(provider_id, path)) is .Err(e) { return .Now(.Err(db_err(e))) }
+    if !core.submit_detection(.Some(reply), .None, false) { return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down"))) }
+    .Later
+}
+
+pub fn Core.on_detected(mut core: Core, reply: Option<Reply>, move results: Vec<proto.DetectionResult>, move env: Option<proto.ResolvedEnvironment>, background: bool) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    if move env is .Some(e) { core.env = .Some(e) }
+    for r in results { core.agents.detections.insert(r.provider_id.clone(), r.clone()) }
+    let first = !core.agents.detected
+    core.agents.detected = true
+    core.broadcast(proto.DaemonEvent.AgentDetectionChanged { results })
+    if reply is .Some(r) { core.respond(r, .Ok(.Ack), true) }
+    if background {
+        if core.agents.detect_again {
+            core.agents.detect_again = false
+            if !core.submit_detection(.None, .None, true) { core.agents.detecting = false }
+        } else {
+            core.agents.detecting = false
+        }
+    }
+    if first {
+        core.sweep_usage()
+        let waiting = std.mem.take(mut core.agents.waiters)
+        for d in move waiting {
+            let Deferred { reply: parked, kind, request } = move d
+            match core.dispatch(parked, kind, move request) {
+                .Now(body) => core.respond(parked, body, true)
+                .Later => {}
+            }
+        }
+    }
+}
+
+// ---- Profiles
+
+pub fn Core.agent_profiles(mut core: Core) -> Vec<proto.AgentProfile> needs { std.sys.Fs } {
+    (try core.db.agent_profiles()).ok() ?? []
+}
+
+/// Validated here so a broken profile never looks saved; a profile's own binary is probed on a
+/// worker first, by the same rule `SetProviderExecutable` follows.
+pub fn Core.save_agent_profile(mut core: Core, reply: Reply, kind: proto.ClientKind, move profile: proto.AgentProfile) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if core.env.is_none() {
+        core.env_waiters.push(Deferred { reply, kind, request: proto.Request.SaveAgentProfile { profile } })
+        return .Later
+    }
+    let .Some(descriptor) = core.agents.registry.descriptor(profile.provider_id) else { return .Now(.Err(proto.ProtocolError.not_found("agent provider"))) }
+    let checked = match validate_profile(move profile, descriptor) { .Ok(p) => p, .Err(e) => return .Now(.Err(e)) }
+    let .Some(env) = core.env.clone() else { return .Now(.Err(proto.ProtocolError.internal("no environment"))) }
+    if checked.executable.is_some() {
+        if !core.jobs.submit(Job.Agents { reply: .Some(reply), op: .ProbeProfile { profile: checked, descriptor, env } }) {
+            return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+        }
+        return .Later
+    }
+    .Now(core.store_profile(checked))
+}
+
+pub fn Core.store_profile(mut core: Core, profile: proto.AgentProfile) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if (try core.db.upsert_agent_profile(profile)) is .Err(e) {
+        if e is .Sqlite(.Constraint) {
+            return .Err(proto.ProtocolError.conflict("another profile of this agent is already called `${profile.name}`"))
+        }
+        return .Err(db_err(e))
+    }
+    core.forget_account_scans()
+    core.broadcast(proto.DaemonEvent.AgentProfilesChanged { profiles: core.agent_profiles() })
+    .Ok(.Ack)
+}
+
+/// Running sessions keep their profile id; only launches stop seeing it.
+pub fn Core.remove_agent_profile(mut core: Core, profile_id: proto.Id) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match (try core.db.delete_agent_profile(profile_id.text())) {
+        .Ok(true) => {}
+        .Ok(false) => return .Err(proto.ProtocolError.not_found("agent profile"))
+        .Err(e) => return .Err(db_err(e))
+    }
+    core.forget_account_scans()
+    core.broadcast(proto.DaemonEvent.AgentProfilesChanged { profiles: core.agent_profiles() })
+    .Ok(.Ack)
+}
+
+/// The set of profiles is the set of accounts the token scan covers.
+priv fn Core.forget_account_scans(mut core: Core) { core.agents.analytics.scanned_at = .None }
+
+pub fn validate_profile(move profile: proto.AgentProfile, descriptor: proto.AgentDescriptor) -> Result<proto.AgentProfile, proto.ProtocolError> {
+    let p = profile
+    p.name = p.name.trim()
+    if p.name.is_empty() { return .Err(proto.ProtocolError.invalid_request("a profile needs a name")) }
+    let chars: u64 = 0
+    for _ in p.name.chars() { chars += 1 }
+    if chars > MAX_PROFILE_NAME_CHARS { return .Err(proto.ProtocolError.invalid_request("a profile name cannot exceed $MAX_PROFILE_NAME_CHARS characters")) }
+    p.config_dir = match p.config_dir { .Some(d) => if d.trim().is_empty() { .None } else { .Some(d.trim()) }, .None => .None }
+    if p.config_dir.is_some() && descriptor.config_dir.is_none() {
+        return .Err(proto.ProtocolError.invalid_request("${descriptor.display_name} has no config directory of its own to move"))
+    }
+    p.executable = match p.executable { .Some(x) => if x.trim().is_empty() { .None } else { .Some(x.trim()) }, .None => .None }
+    .Ok(p)
+}
+
+/// Why a provider is not launchable, for the person who asked.
+pub fn describe_detection(status: proto.DetectionStatus) -> str {
+    match status {
+        .NotFound => "no candidate binary was found on PATH"
+        .Rejected { candidate, reason } => "candidate `$candidate` failed its version probe: $reason"
+        .ProbeTimeout => "the version probe timed out"
+        .Installed { .. } => "detection did not confirm an executable"
+    }
+}
+
+/// A regular file with an executable bit, following links.
+pub fn executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let st = std.sys.Fs.stat(resolved) ?? return false
+    st.kind is .File && (st.mode & 73) != 0
+}
+
+/// A profile's config directory as its launch resolves it, against the login shell's `HOME`;
+/// none when it shares the provider's default account.
+pub fn profile_config_dir(profile: proto.AgentProfile, env: proto.ResolvedEnvironment) -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = profile.config_dir else { return .None }
+    let home: Option<str> = match non_empty(env.get("HOME")) { .Some(h) => .Some(h), .None => non_empty(std.sys.Env.var("HOME")) }
+    match home {
+        .Some(h) => .Some(proto.AgentProfile.resolve_config_dir(dir, h))
+        .None => .Some(dir.clone())
+    }
+}
+
+// ---- Launch
+
+/// A profile only launches the provider it belongs to.
+pub fn Core.launch_profile(mut core: Core, provider_id: str, profile_id: Option<proto.Id>) -> Result<Option<proto.AgentProfile>, proto.ProtocolError> needs { std.sys.Fs } {
+    let .Some(id) = profile_id else { return .Ok(.None) }
+    let found: Option<proto.AgentProfile> = .None
+    for p in core.agent_profiles() { if p.id == id { found = .Some(p.clone()) } }
+    let .Some(profile) = found else { return .Err(proto.ProtocolError.not_found("agent profile")) }
+    if profile.provider_id != provider_id {
+        return .Err(proto.ProtocolError.invalid_request("profile `${profile.name}` belongs to provider `${profile.provider_id}`"))
+    }
+    .Ok(.Some(profile))
+}
+
+/// The probed `Installed` binary; never a re-walk of `PATH`.
+pub fn Core.verified_agent_executable(core: Core, provider_id: str) -> Result<str, proto.ProtocolError> {
+    let status = match core.agents.detections.get_view(provider_id) { .Some(d) => d.status.clone(), .None => proto.DetectionStatus.NotFound }
+    match status {
+        .Installed { executable, .. } => .Ok(executable)
+        other => .Err(proto.ProtocolError.new(.ProviderNotInstalled, "agent provider `$provider_id` is not installed: ${describe_detection(other)}"))
+    }
+}
+
+/// Created after the launch is validated, so a refusal leaves no directory behind.
+priv fn Core.ensure_profile_config_dir(core: Core, profile: Option<proto.AgentProfile>) -> Result<(), proto.ProtocolError> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(p) = profile else { return .Ok(()) }
+    if p.config_dir.is_none() { return .Ok(()) }
+    let .Some(env) = core.env else { return .Ok(()) }
+    let .Some(descriptor) = core.agents.registry.descriptor(p.provider_id) else { return .Ok(()) }
+    let .Some(dir) = profile_config_dir(p, env) else { return .Ok(()) }
+    match (try agents.ensure_config_dir(descriptor, dir)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(proto.ProtocolError.new(.IoError, "could not create `$dir` for profile `${p.name}`: ${e.kind.message()}"))
+    }
+}
+
+priv fn agent_error(e: agents.AgentError) -> proto.ProtocolError {
+    match e {
+        .NotInstalled(_) => proto.ProtocolError.new(.ProviderNotInstalled, e.text())
+        .ResumeUnsupported(_) | .PromptUnsupported(_) | .ReviewUnsupported(_) | .InvalidLaunchOptions(_) => proto.ProtocolError.invalid_request(e.text())
+        _ => proto.ProtocolError.new(.SpawnError, e.text())
+    }
+}
+
+/// The facts one agent spawn is built from; a restart rebuilds them without the prompt.
+pub struct AgentSpawn {
+    pub session_id: proto.Id
+    pub provider_id: str
+    pub profile: Option<proto.AgentProfile>
+    pub verified: Option<str>
+    pub resume: Option<str>
+    pub initial_prompt: Option<str>
+    pub read_only: bool
+    pub options: proto.AgentLaunchOptions
+    pub structured_review: Option<proto.StructuredReview>
+    pub cwd: str
+    pub extra_env: Vec<(str, str)>
+}
+
+/// The complete environment: the login shell's, the provider's terminal hints and config
+/// directory, the attention adapter, the `FORGE_*` identity, the daemon's directory first on
+/// `PATH`, and last the `forge` MCP server, so its identity is the session's final one.
+pub fn Core.agent_spec(core: Core, a: AgentSpawn) -> Result<term.SpawnSpec, proto.ProtocolError> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(env) = core.env else { return .Err(proto.ProtocolError.internal("the login-shell environment is not resolved yet")) }
+    let .Some(descriptor) = core.agents.registry.descriptor(a.provider_id) else { return .Err(proto.ProtocolError.invalid_request("unknown provider")) }
+    let program: str = match a.profile {
+        .Some(p) if p.executable.is_some() => {
+            let named = p.executable.clone() ?? ""
+            let resolved: Option<str> = match agents.resolve_executable(named, env) {
+                .Some(r) => if executable_file(r) { .Some(r) } else { .None }
+                .None => .None
+            }
+            let .Some(r) = resolved else { return .Err(proto.ProtocolError.new(.ProviderNotInstalled, "the profile's executable is gone or not runnable: $named")) }
+            r
+        }
+        _ => {
+            let .Some(v) = a.verified.clone() else { return .Err(proto.ProtocolError.new(.ProviderNotInstalled, "no verified executable for agent provider `${a.provider_id}`")) }
+            v
+        }
+    }
+    let config_dir: Option<str> = match a.profile { .Some(p) => profile_config_dir(p, env), .None => .None }
+    let extra_args: Vec<str> = match a.profile { .Some(p) => p.args.clone(), .None => [] }
+    let req = proto.LaunchAgentRequest {
+        provider_id: a.provider_id.clone()
+        cwd: a.cwd.clone()
+        extra_args
+        executable_override: .Some(program)
+        resume_session_id: a.resume.clone()
+        initial_prompt: a.initial_prompt.clone()
+        read_only: a.read_only
+        options: a.options.clone()
+        structured_review: a.structured_review.clone()
+    }
+    let spec = match (try core.agents.registry.build_launch_with_config_dir(req, env, config_dir)) {
+        .Ok(s) => s
+        .Err(e) => return .Err(agent_error(e))
+    }
+    if core.agents.attention is .Some(assets) { let _ = agents.inject_attention(descriptor, mut spec, assets) }
+    upsert_var(mut spec.env, "FORGE_SESSION_ID", a.session_id.text())
+    upsert_var(mut spec.env, "FORGE_WORKSPACE", a.cwd)
+    upsert_var(mut spec.env, "FORGE_SOCKET", core.socket_path)
+    for pair in a.extra_env { upsert_var(mut spec.env, pair.0, pair.1) }
+    if core.exe_dir is .Some(dir) {
+        let path = env_value(spec.env, "PATH") ?? ""
+        let present = false
+        for entry in path.split(":") { if entry == dir { present = true } }
+        if !present { upsert_var(mut spec.env, "PATH", if path.is_empty() { dir.clone() } else { "$dir:$path" }) }
+    }
+    if !a.read_only {
+        if core.agents.forgectl is .Some(command) {
+            let identity: Vec<(str, str)> = []
+            for pair in spec.env {
+                for key in FORGE_MCP_ENV { if key == pair.0 { identity.push(pair.clone()) } }
+            }
+            let _ = agents.inject_forge_mcp(descriptor, mut spec, agents.ForgeMcp { command: command.clone(), env: identity })
+        }
+    }
+    .Ok(term.SpawnSpec { program: spec.program, args: spec.args, cwd: spec.cwd, env: spec.env })
+}
+
+/// How a launch of `provider_id` reaches Forge, so its prompt names what it has; matches the
+/// `forge` MCP injection in `agent_spec`.
+pub fn Core.tool_surface(core: Core, provider_id: str, read_only: bool) -> proto.ToolSurface {
+    if read_only || core.agents.forgectl.is_none() { return .Cli }
+    match core.agents.registry.descriptor(provider_id) {
+        .Some(d) => if agents.accepts_forge_mcp(d) { .Mcp } else { .Cli }
+        .None => .Cli
+    }
+}
+
+/// Launches an agent session; the API every subsystem that starts an agent calls.
+///
+/// Returns the minted session id once the launch is accepted. The row and its
+/// `SessionCreated` appear when the spawn answers on a worker; `reply`, when given, is then
+/// answered `SessionCreated { session_id, terminal_id }` or the spawn's error. A refusal before
+/// that is returned here and `reply` is left to the caller. Call only when `agents_ready`;
+/// a request that arrives earlier parks itself with `defer_until_agents_ready`.
+pub fn Core.launch_agent(mut core: Core, reply: Option<Reply>, move launch: AgentLaunch) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() { return .Err(proto.ProtocolError.precondition_failed("agent detection has not finished yet; try again")) }
+    let .Some(descriptor) = core.agents.registry.descriptor(launch.provider_id) else { return .Err(proto.ProtocolError.invalid_request("unknown provider")) }
+    if (try agents.validate_launch_options(descriptor, launch.options)) is .Err(e) { return .Err(agent_error(e)) }
+    let profile = core.launch_profile(launch.provider_id, launch.profile_id)?
+    let has_own_binary = match profile { .Some(p) => p.executable.is_some(), .None => false }
+    let verified: Option<str> = if has_own_binary { .None } else { .Some(core.verified_agent_executable(launch.provider_id)?) }
+    let .Some(ws) = core.workspaces.get_cloned(launch.workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    if core.removing.contains(launch.workspace_id) {
+        return .Err(proto.ProtocolError.conflict("the workspace is being removed; no session can start in it"))
+    }
+    let (parent_id, root) = core.graph_placement(launch.parent, launch.workspace_id)?
+    core.ensure_profile_config_dir(profile)?
+    let id = new_id()
+    let cwd = launch.cwd.clone() ?? ws.path.clone()
+    let spec = core.agent_spec(AgentSpawn {
+        session_id: id
+        provider_id: launch.provider_id.clone()
+        profile: profile.clone()
+        verified
+        resume: launch.resume.clone()
+        initial_prompt: launch.initial_prompt.clone()
+        read_only: launch.read_only
+        options: launch.options.clone()
+        structured_review: launch.structured_review.clone()
+        cwd
+        extra_env: launch.extra_env.clone()
+    })?
+    let title: Option<str> = match launch.title { .Some(t) => if t.trim().is_empty() { .None } else { .Some(t.trim()) }, .None => .None }
+    let now = proto.Timestamp.now()
+    let session = proto.Session {
+        id
+        workspace_id: launch.workspace_id
+        kind: .Agent
+        role: launch.role.clone()
+        parent_session_id: parent_id
+        root_session_id: root ?? id
+        terminal_id: .None
+        editor: .None
+        agent_provider_id: .Some(launch.provider_id.clone())
+        agent_profile_id: match profile { .Some(p) => .Some(p.id), .None => .None }
+        title: proto.SessionTitle { user: title }
+        state: .Starting
+        created_at: now.clone()
+        launch_command: .None
+        last_activity_at: now.clone()
+        ended_at: .None
+        base_commit: .None
+        activity: proto.AgentActivity.starting(now)
+        background: launch.background
+    }
+    core.prune_agent_state()
+    if launch.resume is .Some(r) { core.agents.resumed_from.insert(id, r.clone()) }
+    if launch.read_only { let _ = core.agents.read_only.insert(id) }
+    if launch.options.model.is_some() || launch.options.effort.is_some() { core.agents.launch_options.insert(id, launch.options.clone()) }
+    core.launches.insert(id, Launch { fresh: .Some(session) })
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply, session_id: id, spec, size, base_commit_of: .Some(ws.path.clone()) }) {
+        let _ = core.launches.remove(id)
+        core.forget_launch_facts(id)
+        return .Err(proto.ProtocolError.internal("the daemon is shutting down"))
+    }
+    .Ok(id)
+}
+
+priv fn Core.forget_launch_facts(mut core: Core, id: proto.Id) {
+    let _ = core.agents.resumed_from.remove(id)
+    let _ = core.agents.read_only.remove(id)
+    let _ = core.agents.launch_options.remove(id)
+}
+
+/// Launch facts and queued prompts of sessions whose rows are gone, dropped when a launch adds
+/// new ones rather than on every close path.
+priv fn Core.prune_agent_state(mut core: Core) {
+    let gone: Vec<proto.Id> = []
+    for id in core.agents.resumed_from.keys_view() { if !core.sessions.contains(id) && !core.launches.contains(id) { gone.push(id) } }
+    for id in core.agents.read_only.items_view() { if !core.sessions.contains(id) && !core.launches.contains(id) { gone.push(id) } }
+    for id in core.agents.launch_options.keys_view() { if !core.sessions.contains(id) && !core.launches.contains(id) { gone.push(id) } }
+    for id in core.agents.pending_prompts.keys_view() { if !core.sessions.contains(id) { gone.push(id) } }
+    for id in gone {
+        core.forget_launch_facts(id)
+        let _ = core.agents.pending_prompts.remove(id)
+        let _ = core.agents.conversations.remove(id)
+    }
+}
+
+pub fn Core.create_agent_session(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title } = move request else {
+        return .Now(.Err(proto.ProtocolError.internal("not an agent request")))
+    }
+    let launch = AgentLaunch { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, options: proto.AgentLaunchOptions { model, effort }, title }
+    match core.launch_agent(.Some(reply), launch) {
+        .Ok(_) => .Later
+        .Err(e) => .Now(.Err(e))
+    }
+}
+
+/// An agent child under `parent`, in the parent's workspace or a named one. A child writes
+/// code, so it is never read-only.
+pub fn Core.create_agent_child(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request })
+        return .Later
+    }
+    let .CreateChildSession { parent_session_id, provider_id, profile_id, role, workspace_policy, initial_prompt, .. } = move request else {
+        return .Now(.Err(proto.ProtocolError.internal("not a child request")))
+    }
+    if workspace_policy is .NewManagedWorktree { branch_hint, base } {
+        return core.child_in_new_worktree(reply, ChildPlan { parent: parent_session_id, kind: .Agent, provider_id, profile_id, role, initial_prompt }, branch_hint, base)
+    }
+    match core.agent_child(.Some(reply), parent_session_id, provider_id, profile_id, role, workspace_policy, initial_prompt) {
+        .Ok(_) => .Later
+        .Err(e) => .Now(.Err(e))
+    }
+}
+
+pub fn Core.agent_child(mut core: Core, reply: Option<Reply>, parent: proto.Id, provider_id: Option<str>, profile_id: Option<proto.Id>, role: proto.SessionRole, policy: proto.ChildWorkspacePolicy, initial_prompt: Option<str>) -> Result<proto.Id, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(p) = core.sessions.get_view(parent) else { return .Err(proto.ProtocolError.not_found("parent session")) }
+    let workspace_id = match policy {
+        .SameWorkspace => p.workspace_id
+        .ExistingWorkspace(ws) => {
+            if !core.workspaces.contains(ws) { return .Err(proto.ProtocolError.not_found("workspace")) }
+            ws
+        }
+        .NewManagedWorktree { .. } => return .Err(not_available("CreateChildSession in a new managed worktree"))
+    }
+    let .Some(provider) = provider_id else { return .Err(proto.ProtocolError.invalid_request("agent session needs a provider")) }
+    core.launch_agent(reply, AgentLaunch { workspace_id, provider_id: provider.clone(), profile_id, parent: .Some(parent), role: role.clone(), initial_prompt: initial_prompt.clone() })
+}
+
+/// From `Exited`, `Failed` or `Orphaned`: the same provider, profile, resume id, read-only flags
+/// and launch options, never the initial prompt.
+pub fn Core.restart_agent(mut core: Core, reply: Reply, kind: proto.ClientKind, session_id: proto.Id) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    if !core.agents_ready() {
+        core.defer_until_agents_ready(Deferred { reply, kind, request: proto.Request.RestartSession { session_id } })
+        return .Later
+    }
+    match core.restart_agent_now(reply, session_id) {
+        .Ok(_) => .Later
+        .Err(e) => .Now(.Err(e))
+    }
+}
+
+priv fn Core.restart_agent_now(mut core: Core, reply: Reply, session_id: proto.Id) -> Result<(), proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
+    let .Some(s) = core.sessions.get_cloned(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
+    if !s.state.is_terminal() { return .Err(proto.ProtocolError.precondition_failed("session is not in a terminal state")) }
+    let .Some(provider_id) = s.agent_provider_id.clone() else { return .Err(proto.ProtocolError.invalid_request("agent session needs a provider")) }
+    let profile = core.launch_profile(provider_id, s.agent_profile_id)?
+    let has_own_binary = match profile { .Some(p) => p.executable.is_some(), .None => false }
+    let verified: Option<str> = if has_own_binary { .None } else { .Some(core.verified_agent_executable(provider_id)?) }
+    core.ensure_profile_config_dir(profile)?
+    let .Some(ws) = core.workspaces.get_cloned(s.workspace_id) else { return .Err(proto.ProtocolError.not_found("workspace")) }
+    if core.removing.contains(s.workspace_id) {
+        return .Err(proto.ProtocolError.conflict("the workspace is being removed; the session cannot restart in it"))
+    }
+    let spec = core.agent_spec(AgentSpawn {
+        session_id
+        provider_id
+        profile
+        verified
+        resume: core.agents.resumed_from.lookup(session_id)
+        initial_prompt: .None
+        read_only: core.agents.read_only.contains(session_id)
+        options: core.agents.launch_options.lookup(session_id) ?? proto.AgentLaunchOptions {}
+        structured_review: .None
+        cwd: ws.path.clone()
+        extra_env: []
+    })?
+    let .Some(updated) = core.set_session_state(session_id, .Starting, .None) else {
+        return .Err(proto.ProtocolError.precondition_failed("session cannot restart from its current state"))
+    }
+    let _ = core.agents.pending_prompts.remove(session_id)
+    core.broadcast(proto.DaemonEvent.SessionUpdated(updated))
+    core.launches.insert(session_id, Launch { fresh: .None })
+    let _ = core.restarting.insert(session_id)
+    let size = proto.PtySize { cols: SPAWN_COLS, rows: SPAWN_ROWS }.sanitized()
+    if !core.jobs.submit(Job.Spawn { reply: .Some(reply), session_id, spec, size, base_commit_of: .None }) {
+        return .Err(proto.ProtocolError.internal("the daemon is shutting down"))
+    }
+    .Ok(())
+}

@@ -1,0 +1,64 @@
+namespace files
+
+test "the built-in table parses and every named server exists" {
+    let registry = Registry.parse(BUILTIN_LANGUAGES)?
+    assert registry.language("rust").is_some()
+    let seen: Set<str> = []
+    for l in registry.languages() {
+        for server in l.servers { assert registry.server(server).is_some() }
+        for ext in l.extensions { assert seen.insert(ext.clone()) }
+    }
+    assert Registry.builtin() == registry
+}
+
+test "paths resolve by extension and by whole file name" {
+    let registry = Registry.builtin()
+    assert (registry.language_for_path("src/a.TSX") ?? Language { id: "" }).id == "tsx"
+    assert (registry.language_for_path("x/types.d.ts") ?? Language { id: "" }).id == "typescript"
+    assert (registry.language_for_path("Rakefile") ?? Language { id: "" }).id == "ruby"
+    assert registry.language_for_path("Makefile").is_none()
+    assert same_family(registry, "a.tsx", "b.js")
+    assert !same_family(registry, "a.rs", "b.js")
+    assert (registry.language("tsx") ?? Language { id: "" }).lsp_id() == "typescriptreact"
+    assert (registry.language("rust") ?? Language { id: "" }).is_comment_line("   // note")
+}
+
+test "overrides change one field and can add a server" {
+    let doc = toml.parse("""
+        [servers.rust-analyzer]
+        command = "/opt/ra"
+        [servers.ruby-lsp]
+        command = "ruby-lsp"
+        root_markers = [["Gemfile"]]
+        [servers.nameless]
+        args = ["x"]
+        [languages.ruby]
+        servers = ["ruby-lsp"]
+        [languages.klingon]
+        extensions = ["tlh"]
+        """)?
+    let registry = Registry.with_overrides(Overrides.parse(doc)?)
+    let ra = registry.server("rust-analyzer") ?? ServerSpec { id: "", command: "" }
+    assert ra.command == "/opt/ra"
+    assert ra.root_strategy == .Outermost
+    assert std.json.Cursor.new(std.bytes.of_str(ra.initialization_options)).field("cargo")?.field("targetDir")?.as_bool()?
+    assert registry.server("nameless").is_none()
+    assert [s.id.clone() for s in registry.servers_for_path("app.rb")] == ["ruby-lsp"]
+    assert registry.warnings.len() == 2
+}
+
+test "an unknown override field is refused" {
+    let doc = toml.parse("[servers.gopls]\ncommandd = \"gopls\"\n")?
+    assert (try Overrides.parse(doc)).is_err()
+}
+
+test "roots stop at the checkout and follow the strategy" {
+    let registry = Registry.builtin()
+    let markers: Set<str> = ["/w/Cargo.toml", "/w/crates/a/Cargo.toml", "/Cargo.lock"]
+    let ra = registry.server("rust-analyzer") ?? ServerSpec { id: "", command: "" }
+    let file = "/w/crates/a/src/lib.rs"
+    assert find_root(ra, "/w", file) { p => markers.contains(p) } == "/w"
+    let nearest = ServerSpec { root_strategy: .Nearest, ..ra.clone() }
+    assert find_root(nearest, "/w", file) { p => markers.contains(p) } == "/w/crates/a"
+    assert find_root(ra, "/w", "/elsewhere/x.rs") { p => markers.contains(p) } == "/w"
+}

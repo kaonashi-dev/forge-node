@@ -1,0 +1,71 @@
+namespace agents
+
+pub const ROUTER_DEFAULT_MODEL: str = COMMIT_CLAUDE_MODEL
+const MAX_ROUTER_OUTPUT: u64 = 131_072
+const MAX_ROUTER_SETTING: u64 = 160
+const ROUTER_DENY_TOOLS: str = "{\"policies\":[{\"action\":\"tool.use\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"mcp.use\",\"resource\":\"*\",\"effect\":\"deny\"}]}"
+
+/// The router run's arguments, adding OpenCode's private-server policy to `env`. None for an
+/// unsupported provider or unsafe settings.
+pub fn router_args(provider: str, model: str, effort: str, mut env: proto.ResolvedEnvironment) -> Option<Vec<str>> needs { std.sys.Fs } {
+    for value in [model.clone(), effort.clone()] {
+        if value.starts_with("-") || value.len() > MAX_ROUTER_SETTING || has_whitespace(value) { return .None }
+    }
+    if provider == "claude" {
+        if model.is_empty() || model.contains("/") { return .None }
+        let args: Vec<str> = [
+            "-p"
+            "--model"
+            model.clone()
+            "--tools"
+            ""
+            "--strict-mcp-config"
+            "--no-session-persistence"
+            "--output-format"
+            "json"
+            "--system-prompt"
+            "Rank review risks. Do not use tools. Return only the requested JSON."
+        ]
+        if !effort.is_empty() {
+            args.push("--effort")
+            args.push(effort.clone())
+        }
+        return .Some(args)
+    }
+    if provider == "opencode" {
+        let chosen: str = ""
+        if model == ROUTER_DEFAULT_MODEL || model.is_empty() {
+            chosen = opencode_current_model(env) ?? return .None
+        } else if model.contains("/") {
+            chosen = model.clone()
+        } else {
+            return .None
+        }
+        if !chosen.contains("#") && !effort.is_empty() {
+            chosen.push("#")
+            chosen.push(effort)
+        }
+        // A private server, so the account and the deny-all tool policy apply to this run.
+        if env.get("OPENCODE_CONFIG_CONTENT").is_some() { return .None }
+        env.vars.push(("OPENCODE_CONFIG_CONTENT", ROUTER_DENY_TOOLS))
+        return .Some(["--standalone", "run", "--format", "json", "--agent", "plan", "--title", "Forge review router", "--model", chosen])
+    }
+    .None
+}
+
+/// Run the router once with `prompt` on stdin. Err is a fixed diagnostic: CLI output and prompt
+/// text never reach coverage.
+pub fn rank_review(provider: str, program: str, model: str, effort: str, move env: proto.ResolvedEnvironment, prompt: str, timeout_ms: u64, cancelled: () -> bool) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let run_env = env
+    let .Some(args) = router_args(provider, model, effort, mut run_env) else { return .Err("unsupported provider or model settings") }
+    let spec = login_spec(program, args, run_env.vars, run_env.path_entries, timeout_ms, MAX_ROUTER_OUTPUT)
+    spec.cwd = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    spec.stdin = .Some(std.bytes.of_str(prompt))
+    let out = proc.run_cancellable(spec, cancelled) catch { std.sys.IoError { .. } => return .Err("agent failed or exceeded its output budget") }
+    if out.timed_out || out.cancelled { return .Err("timed out") }
+    if !out.success() || out.stdout.len() >= MAX_ROUTER_OUTPUT { return .Err("agent failed or exceeded its output budget") }
+    match move agent_answer(provider, out.stdout) {
+        .Text(text) => .Ok(text)
+        _ => .Err("no usable answer")
+    }
+}

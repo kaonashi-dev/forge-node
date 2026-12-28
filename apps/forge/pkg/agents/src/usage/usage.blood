@@ -1,0 +1,73 @@
+namespace agents.usage
+
+// Every failure (no source, not signed in, network down, an unexpected shape) is no reading:
+// the provider is absent from the result, and an error never becomes a number on screen.
+
+/// One login of a provider. The default account is what an unmodified CLI uses; a profile that
+/// moved the config directory is a second login with limits of its own.
+@derive(Eq, Show)
+pub struct Account {
+    /// Stamped onto the reading; none is the provider's default account.
+    pub profile_id: Option<proto.Id> = .None
+    /// Where that profile moved the config directory, already absolute.
+    pub config_dir: Option<str> = .None
+}
+
+/// One account's usage for `descriptor`, or none when it declares no source or the reading
+/// cannot be produced. `executable` is needed only by the CLI source. The probe runs against an
+/// environment whose config-directory variables point at the account, so the CLI source and
+/// the credential reads agree on which login they describe.
+pub fn collect(descriptor: proto.AgentDescriptor, executable: Option<str>, env: proto.ResolvedEnvironment, account: Account) -> Option<proto.ProviderUsage> needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let scoped = agents.env_for_config_dir(descriptor, env, account.config_dir)
+    let .Some(source) = descriptor.usage_source.clone() else { return .None }
+    let reading: Option<proto.ProviderUsage> = match source {
+        .Cli(probe) => {
+            let .Some(program) = executable else { return .None }
+            cli_collect(descriptor, program, probe, scoped)
+        }
+        .ClaudeOauth => claude_collect(descriptor, scoped, account, CLAUDE_USAGE_URL)
+    }
+    let .Some(usage) = reading else { return .None }
+    usage.profile_id = account.profile_id
+    .Some(usage)
+}
+
+/// A whole percent from a window object. `used_percent`/`usage_percent` and Anthropic's
+/// `utilization` are already `0..=100`; `fraction_used`/`used_fraction` are `0..=1`. Out-of-range
+/// values are clamped, not rejected: a provider reporting 104 is over its limit, not broken.
+pub fn percent_from(window: std.json.Value) -> Option<u8> {
+    let named = either_field(window, "used_percent", "usage_percent")
+    if named is .Some(field) && field.as_f64() is .Some(percent) {
+        return .Some(std.f64.round(std.f64.clamp(percent, 0.0, 100.0)).to_u8())
+    }
+    if window.get_view("utilization") is .Some(field) && field.as_f64() is .Some(utilization) {
+        return .Some(std.f64.round(std.f64.clamp(utilization, 0.0, 100.0)).to_u8())
+    }
+    let fraction_field = either_field(window, "fraction_used", "used_fraction")
+    let .Some(field) = fraction_field else { return .None }
+    let .Some(fraction) = field.as_f64() else { return .None }
+    .Some(std.f64.round(std.f64.clamp(fraction, 0.0, 1.0) * 100.0).to_u8())
+}
+
+/// A reset instant from `resets_at`/`reset_at`, as RFC 3339 text or Unix seconds.
+pub fn resets_from(window: std.json.Value) -> Option<proto.Timestamp> {
+    let .Some(value) = either_field(window, "resets_at", "reset_at") else { return .None }
+    if value.as_str() is .Some(raw) {
+        let parsed = try proto.Timestamp.parse_rfc3339(raw)
+        return parsed.ok()
+    }
+    let secs: i64 = if value.as_i64() is .Some(n) {
+        n
+    } else if value.as_f64() is .Some(f) {
+        f.to_i64()
+    } else {
+        return .None
+    }
+    proto.Timestamp.from_unix_secs(secs)
+}
+
+/// `value[first]`, or `value[second]` when the first is absent.
+priv fn either_field(value: std.json.Value, first: str, second: str) -> Option<view std.json.Value> from { value } {
+    if value.get_view(first) is .Some(field) { return .Some(field) }
+    value.get_view(second)
+}

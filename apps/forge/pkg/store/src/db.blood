@@ -1,0 +1,250 @@
+namespace store
+
+pub enum Error {
+    Sqlite(bsqlite.Error)
+    /// Migration `version` (1-based, the `user_version` it would have written) failed; nothing
+    /// from the batch it ran in was kept.
+    Migration { version: u64, cause: bsqlite.Error }
+    /// The file was migrated by a newer build than this one knows.
+    TooNew { found: u64, known: u64 }
+    /// A stored value that does not decode: external corruption of the file.
+    Decode(str)
+    Encode(str)
+    /// A private in-memory volume has no name a second connection could open.
+    Unshared
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Sqlite(cause) => "sqlite error: ${bsqlite.error_text(cause)}"
+        .Migration { version, cause } => "migration $version failed: ${bsqlite.error_text(cause)}"
+        .TooNew { found, known } => "database is at schema $found, this build knows $known"
+        .Decode(what) => "could not decode $what"
+        .Encode(what) => "could not encode $what"
+        .Unshared => "an in-memory database cannot open a second connection"
+    }
+}
+
+const BUSY_TIMEOUT_MS: u64 = 5000
+
+// `synchronous = NORMAL` is deliberate under WAL: FULL would sync on every commit, and a terminal
+// title commit sits on the PTY path. Only a power loss can drop a NORMAL commit.
+const MAIN_PRAGMAS: str = "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = NORMAL;\nPRAGMA foreign_keys = OFF;\nPRAGMA busy_timeout = 5000;"
+
+const SECOND_PRAGMAS: str = "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;"
+
+/// The daemon's metadata database: the connection that migrated it, with foreign keys enforced.
+pub linear struct Db {
+    priv conn: bsqlite.Database
+    priv location: str
+    priv memory: bool
+}
+
+/// A second connection to the same file, for writers that must not go through the core lock.
+pub linear struct Conn {
+    priv conn: bsqlite.Database
+}
+
+/// Open (creating it if needed) the database at `path` and migrate it to the latest schema.
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+    let conn = match (try bsqlite.Database.open_rw(path)) {
+        .Ok(c) => move c
+        .Err(e) => fail Error.Sqlite(e)
+    }
+    init(move conn, path, false)?
+}
+
+/// A private, migrated database that vanishes on close. It cannot open a second connection.
+pub fn Db.open_in_memory() -> Db needs { std.sys.Fs } fails { Error } {
+    let conn = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(c) => move c
+        .Err(e) => fail Error.Sqlite(e)
+    }
+    init(move conn, "", true)?
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    let Db { conn, .. } = move db
+    bsqlite.Database.close(move conn)
+}
+
+pub fn Db.location(db: Db) -> str { db.location.clone() }
+
+// Migrations run with foreign keys off: a migration that rebuilds a table drops the old one while
+// other rows still point at it. Enforcement is back on before any application statement.
+priv fn init(move conn: bsqlite.Database, location: str, memory: bool) -> Db needs { std.sys.Fs } fails { Error } {
+    let db = Db { conn, location: location.clone(), memory }
+    let applied = try {
+        exec_sql(mut db.conn, MAIN_PRAGMAS)?
+        migrate(mut db.conn)?
+        exec_sql(mut db.conn, "PRAGMA foreign_keys = ON;")?
+    }
+    match applied {
+        .Ok(_) => db
+        .Err(e) => {
+            Db.close(move db)
+            fail e
+        }
+    }
+}
+
+/// Bring `conn` to the last migration.
+pub fn migrate(mut conn: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    migrate_to(mut conn, migrations().len())?
+}
+
+/// Apply the migrations after `user_version` up to `target` in one transaction, recording `target`
+/// in `user_version`. Never migrates down: a file past `target` is `TooNew`.
+pub fn migrate_to(mut conn: bsqlite.Database, target: u64) needs { std.sys.Fs } fails { Error } {
+    let all = migrations()
+    let known = std.num.min(target, all.len())
+    let found = user_version(mut conn)?
+    if found > known { fail Error.TooNew { found, known } }
+    if found == known { return }
+    exec_sql(mut conn, "BEGIN")?
+    let ran = try {
+        for v in found..known {
+            match (try conn.exec(all[v])) {
+                .Ok(_) => {}
+                .Err(cause) => fail Error.Migration { version: v + 1, cause }
+            }
+        }
+        exec_sql(mut conn, "PRAGMA user_version = $known")?
+        exec_sql(mut conn, "COMMIT")?
+    }
+    if ran is .Err(e) {
+        rollback(mut conn)
+        fail e
+    }
+}
+
+pub fn user_version(mut conn: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut conn, "PRAGMA user_version", [])?
+    let v = cell_int(rows, 0, 0, "user_version")?
+    if v < 0 { fail Error.Decode("user_version $v") }
+    v.to_u64()
+}
+
+/// Open the second connection: same pragmas as the main one, never migrates.
+pub fn Db.connect(db: Db) -> Conn needs { std.sys.Fs } fails { Error } {
+    if db.memory { fail Error.Unshared }
+    let conn = match (try bsqlite.Database.open_rw(db.location)) {
+        .Ok(c) => move c
+        .Err(e) => fail Error.Sqlite(e)
+    }
+    let c = Conn { conn }
+    if (try exec_sql(mut c.conn, SECOND_PRAGMAS)) is .Err(e) {
+        Conn.close(move c)
+        fail e
+    }
+    c
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Fs } {
+    let Conn { conn } = move c
+    bsqlite.Database.close(move conn)
+}
+
+/// Run one statement with bound values, as `rusqlite`'s `execute`: the count of changed rows.
+pub fn Db.execute(mut db: Db, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut db.conn, sql, params)?
+}
+
+pub fn Db.query(mut db: Db, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    query_sql(mut db.conn, sql, params)?
+}
+
+pub fn Conn.execute(mut c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(mut c.conn, sql, params)?
+}
+
+pub fn Conn.query(mut c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    query_sql(mut c.conn, sql, params)?
+}
+
+pub fn exec_sql(mut conn: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    match (try conn.exec(sql)) {
+        .Ok(_) => {}
+        .Err(e) => fail Error.Sqlite(e)
+    }
+}
+
+pub fn exec_params(mut conn: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { Error } {
+    match (try conn.exec_params(sql, params)) {
+        .Ok(n) => n.to_u64()
+        .Err(e) => fail Error.Sqlite(e)
+    }
+}
+
+pub fn query_sql(mut conn: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    match (try conn.query_params(sql, params)) {
+        .Ok(rows) => rows
+        .Err(e) => fail Error.Sqlite(e)
+    }
+}
+
+/// Run `body` between `BEGIN` and `COMMIT`, rolling back when it returns an error.
+pub fn in_transaction(mut conn: bsqlite.Database, body: (mut bsqlite.Database) -> Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    exec_sql(mut conn, "BEGIN")?
+    let ran = body(mut conn)
+    match ran {
+        .Ok(_) => {}
+        .Err(e) => {
+            rollback(mut conn)
+            fail e
+        }
+    }
+    if (try exec_sql(mut conn, "COMMIT")) is .Err(e) {
+        rollback(mut conn)
+        fail e
+    }
+}
+
+// The failure that made us roll back is the one to report, not a failed ROLLBACK after it.
+priv fn rollback(mut conn: bsqlite.Database) needs { std.sys.Fs } {
+    if (try conn.exec("ROLLBACK")) is .Err(_) { return }
+}
+
+pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(v) => bsqlite.OwnedVal.text(v)
+        .None => .Null
+    }
+}
+
+pub fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+
+pub fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> str fails { Error } {
+    let .Some(v) = cell_opt_text(rows, row, column, what)? else { fail Error.Decode("$what: NULL") }
+    v
+}
+
+pub fn cell_opt_text(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> Option<str> fails { Error } {
+    let .Some(v) = rows.cell(row, column) else { fail Error.Decode("$what: no column $column") }
+    match v {
+        .Null => .None
+        .Text(bytes) => {
+            match (try std.text.from_utf8_slice(bytes)) {
+                .Ok(s) => .Some(s)
+                .Err(_) => fail Error.Decode("$what: not UTF-8")
+            }
+        }
+        _ => fail Error.Decode("$what: not TEXT")
+    }
+}
+
+pub fn cell_int(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> i64 fails { Error } {
+    let .Some(v) = cell_opt_int(rows, row, column, what)? else { fail Error.Decode("$what: NULL") }
+    v
+}
+
+pub fn cell_opt_int(rows: bsqlite.RowSet, row: u64, column: u64, what: str) -> Option<i64> fails { Error } {
+    let .Some(v) = rows.cell(row, column) else { fail Error.Decode("$what: no column $column") }
+    match v {
+        .Null => .None
+        .Int(n) => .Some(n)
+        _ => fail Error.Decode("$what: not INTEGER")
+    }
+}

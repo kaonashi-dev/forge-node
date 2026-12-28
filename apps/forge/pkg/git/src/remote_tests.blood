@@ -1,0 +1,234 @@
+namespace git
+
+/// A repository with `branches` committed on top of `main`, left on `main`, for a remote that
+/// is a local path: a first-class git transport, so this is the real fetch, not a stand-in.
+priv fn init_origin_with(path: str, branches: [str]) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    init_repo(path)?
+    for b in branches {
+        setup(path, ["checkout", "-qb", b.clone()])?
+        write(std.path.join(path, "${b.replace("/", "-")}.txt"), "x\n")?
+        commit_all(path, "work")?
+    }
+    setup(path, ["checkout", "-q", "main"])?
+}
+
+priv fn has_ref(refs: Vec<RefEntry>, name: str) -> bool {
+    for r in refs {
+        if r.name == name { return true }
+    }
+    false
+}
+
+test "a remote name that looks like an option is refused before the network" {
+    provide { std.sys.Host } {
+        let got: Result<FetchOutcome, Error> = try fetch("/nonexistent", "--upload-pack=touch /tmp/x", .None)
+        assert got is .Err(.InvalidBranchName { .. })
+    }
+}
+
+test "a network failure is said in git's words with what to do" {
+    let publickey = network_failure(fetch_failed("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n"))
+    assert publickey.starts_with("git@github.com: Permission denied (publickey).")
+    assert publickey.contains("ssh-add")
+    assert !publickey.contains("refs/forge")
+    assert network_failure(fetch_failed("Host key verification failed.")).contains("known_hosts")
+    assert network_failure(fetch_failed("fatal: couldn't find remote ref refs/pull/9/head\n")) == "fatal: couldn't find remote ref refs/pull/9/head"
+    assert network_failure(Error.Timeout { timeout_ms: 1000 }) == "git command timed out after 1s"
+}
+
+test "the gh helper is the only credential git asks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let quoted = std.path.join(dir.path(), "it's a dir")
+        std.sys.Fs.make_dir_all(quoted)?
+        let gh = script(quoted, "gh", "#!/bin/sh\n[ \"$$*\" = 'auth git-credential get' ] || exit 1\nprintf 'username=me\\npassword=from-gh\\n'\n")?
+        let args: Vec<str> = ["-c", "credential.helper=!echo password=from-an-earlier-helper"]
+        for a in gh_credential_config(gh) {
+            args.push(a.clone())
+        }
+        args.push("credential")
+        args.push("fill")
+        let out = run_git_input(dir.path(), args, std.bytes.of_str("protocol=https\nhost=github.com\n\n"), 4096)?
+        assert std.text.from_utf8_lossy(out.stdout).contains("password=from-gh\n")
+    }
+}
+
+test "remotes: none, a lone upstream, then origin wins" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let r = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move r)
+        init_repo(o.path())?
+        init_repo(r.path())?
+        assert !has_remote(r.path())?
+        assert default_remote(r.path())?.is_none()
+        setup(r.path(), ["remote", "add", "upstream", o.path()])?
+        assert default_remote(r.path())? == .Some("upstream")
+        setup(r.path(), ["remote", "add", "origin", o.path()])?
+        assert default_remote(r.path())? == .Some("origin")
+        assert has_remote(r.path())?
+        let remotes = list_remotes(r.path())?
+        assert remotes.len() == 2 && remotes[0].url == o.path()
+    }
+}
+
+test "a fetch brings down remote branches and prunes one deleted upstream" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let r = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move r)
+        init_origin_with(o.path(), ["feature/remote-only"])?
+        init_repo(r.path())?
+        setup(r.path(), ["remote", "add", "origin", o.path()])?
+        assert !has_ref(list_refs(r.path())?, "feature/remote-only")
+        let outcome = fetch(r.path(), "origin", .None)?
+        assert outcome.remote == "origin"
+        assert !outcome.updated.is_empty()
+        let after = list_refs(r.path())?
+        let found = false
+        for e in after {
+            if e.name == "feature/remote-only" {
+                found = true
+                assert e.remote == .Some("origin") && e.upstream.is_none()
+            }
+        }
+        assert found
+        setup(o.path(), ["branch", "-D", "feature/remote-only"])?
+        fetch(r.path(), "origin", .None)?
+        assert !has_ref(list_refs(r.path())?, "feature/remote-only")
+    }
+}
+
+// The captured stderr is what the GUI shows; a timeout here would mean the batch-mode
+// hardening failed.
+test "a bad remote is a command failure carrying git's stderr" {
+    provide { std.sys.Host } {
+        let r = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move r)
+        init_repo(r.path())?
+        setup(r.path(), ["remote", "add", "origin", "/definitely/not/a/repository"])?
+        let got: Result<FetchOutcome, Error> = try fetch(r.path(), "origin", .Some(30_000))
+        assert got is .Err(.CommandFailed { stderr, .. }) && !stderr.is_empty()
+    }
+}
+
+// Starting from a remote-tracking branch makes git configure the upstream itself, so `create`
+// needs no `--track`.
+test "a worktree created from a remote ref tracks it" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let r = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move r)
+        let w = std.r#test.TempDir.with_prefix("wt")?
+        defer std.r#test.TempDir.close_quiet(move w)
+        init_origin_with(o.path(), ["feature/tracked"])?
+        init_repo(r.path())?
+        setup(r.path(), ["remote", "add", "origin", o.path()])?
+        fetch(r.path(), "origin", .None)?
+        let path = std.path.join(w.path(), "tracked")
+        create(r.path(), path, "feature/tracked", .Some("origin/feature/tracked"))?
+        let upstream = run_git(path, ["rev-parse", "--abbrev-ref", "feature/tracked@{upstream}"])?
+        assert upstream.success() && upstream.stdout_trimmed() == "origin/feature/tracked"
+        let local = false
+        for e in list_refs(r.path())? {
+            if e.name == "feature/tracked" && e.remote.is_none() {
+                local = true
+                assert e.upstream == .Some("origin/feature/tracked")
+            }
+        }
+        assert local
+    }
+}
+
+/// A bare `origin.git` under `bare` whose `refs/pull/1/head` names a commit no branch holds,
+/// and a clone of it in `checkout` that has never seen that commit; answers that head.
+priv fn origin_with_pull_request(bare: str, checkout: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let source = std.path.join(bare, "source")
+    std.sys.Fs.make_dir_all(source)?
+    init_repo(source)?
+    setup(source, ["checkout", "-qb", "topic"])?
+    write(std.path.join(source, "pr.txt"), "from the pull request\n")?
+    commit_all(source, "pr")?
+    let head = rev(source, "HEAD")?
+    let origin = std.path.join(bare, "origin.git")
+    setup(source, ["clone", "-q", "--bare", ".", origin.clone()])?
+    setup(origin, ["update-ref", "refs/pull/1/head", head.clone()])?
+    setup(origin, ["branch", "-D", "topic"])?
+    // Cloned while on `topic`, so its HEAD would dangle; a host's names its default branch.
+    setup(origin, ["symbolic-ref", "HEAD", "refs/heads/main"])?
+    setup(checkout, ["clone", "-q", "--no-local", origin.clone(), "."])?
+    head
+}
+
+test "a pull request head is fetched into a private ref and the checkout stays put" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let c = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move c)
+        let head = origin_with_pull_request(o.path(), c.path())?
+        let checkout = c.path()
+        let before = rev(checkout, "HEAD")?
+        assert !object_exists(checkout, head)
+        let fetched = fetch_pull_request(checkout, .Remote("origin"), 1, "r1", .Some("main"), 30_000)?
+        assert fetched.head == head
+        assert rev(checkout, "refs/forge/review/1/r1/head")? == head
+        assert rev(checkout, "refs/forge/review/1/r1/base")? == fetched.base
+        assert rev(checkout, "HEAD")? == before
+        let (commits, count) = commits_between(checkout, fetched.base, head)
+        assert count == 1 && commits[0].subject == "pr"
+        let defaulted = fetch_pull_request(checkout, .Remote("origin"), 1, "r2", .None, 30_000)?
+        assert defaulted.base == fetched.base
+        let bad_base: Result<FetchedPullRequest, Error> = try fetch_pull_request(checkout, .Remote("origin"), 1, "r3", .Some("--upload-pack=x"), 30_000)
+        assert bad_base is .Err(.InvalidBranchName { .. })
+        let bad_remote: Result<FetchedPullRequest, Error> = try fetch_pull_request(checkout, .Remote("--upload-pack=x"), 1, "r3", .None, 30_000)
+        assert bad_remote is .Err(.InvalidBranchName { .. })
+    }
+}
+
+// `file://` asks for no credential, so the helper never runs `gh`.
+test "a pull request is fetched by URL when the remote cannot be reached" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let c = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move c)
+        let head = origin_with_pull_request(o.path(), c.path())?
+        let checkout = c.path()
+        setup(checkout, ["remote", "set-url", "origin", "/nonexistent/origin.git"])?
+        let unreachable: Result<FetchedPullRequest, Error> = try fetch_pull_request(checkout, .Remote("origin"), 1, "r1", .Some("main"), 30_000)
+        assert unreachable is .Err(.CommandFailed { .. })
+        let url = "file://${std.path.join(o.path(), "origin.git")}"
+        let fetched = fetch_pull_request(checkout, .GhLogin { url, gh: "/nonexistent/gh" }, 1, "r1", .Some("main"), 30_000)?
+        assert fetched.head == head
+        assert rev(checkout, "refs/forge/review/1/r1/head")? == head
+    }
+}
+
+test "a review fetch leaves remote-tracking refs alone and its refs can be deleted" {
+    provide { std.sys.Host } {
+        let o = std.r#test.TempDir.with_prefix("origin")?
+        defer std.r#test.TempDir.close_quiet(move o)
+        let c = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move c)
+        let head = origin_with_pull_request(o.path(), c.path())?
+        let checkout = c.path()
+        let tracking = rev(checkout, "refs/remotes/origin/main")?
+        setup(std.path.join(o.path(), "origin.git"), ["update-ref", "refs/heads/main", head.clone()])?
+        fetch_pull_request(checkout, .Remote("origin"), 1, "r1", .Some("main"), 30_000)?
+        assert rev(checkout, "refs/remotes/origin/main")? == tracking
+        delete_pull_request_refs(checkout, 1, "r1")?
+        for name in ["refs/forge/review/1/r1/head", "refs/forge/review/1/r1/base"] {
+            assert !run_git(checkout, ["rev-parse", "--verify", "--quiet", name.clone()])?.success()
+        }
+        delete_pull_request_refs(checkout, 1, "r1")?
+    }
+}
+
+priv fn fetch_failed(stderr: str) -> Error {
+    Error.CommandFailed { args: ["fetch", "+refs/pull/1/head:refs/forge/x"], stderr: stderr.clone(), status: 128 }
+}
