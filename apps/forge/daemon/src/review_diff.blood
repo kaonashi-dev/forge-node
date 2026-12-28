@@ -35,7 +35,13 @@ priv fn review_origin(plan: ReviewPlan, number: u32) -> (proto.Remote, Option<pr
     (remote, described)
 }
 
-pub fn review_diff(mut plan: ReviewPlan, redactor: review.Redactor, ignore: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { review.Problem } {
+pub fn review_diff(mut plan: ReviewPlan, redactor: review.Redactor, ignore: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { review.Problem } {
+    if std.mem.take(mut plan.refresh) is .Some(inputs) {
+        let q = resolve_sources(inputs.0, inputs.1)
+        let listing = refresh_listing(move q, inputs.1, plan.cli.path_entries, .Some(plan.project))
+        for p in move listing.pull_requests { plan.cached.push(p) }
+        dedupe_and_sort(mut plan.cached)
+    }
     let root = plan.input.root.clone()
     let described: Option<proto.PullRequest> = .None
     if plan.input.meta.pull_request is .Some(number) {

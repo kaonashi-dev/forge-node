@@ -5,7 +5,9 @@ priv const REVIEW_FILE_CAP: u64 = 65536
 
 pub fn repo_path(root: str, path: str) -> Option<str> needs { std.sys.Fs } fails { review.Problem } {
     let base = std.sys.Fs.resolve(root) catch { e => fail review.problem(e.kind.message()) }
-    let full = std.sys.Fs.resolve(std.path.join(base, path)) catch { e => {
+    let joined = std.path.join(base, path)
+    if !(std.sys.Fs.exists(joined) catch { e => fail review.problem(e.kind.message()) }) { return .None }
+    let full = std.sys.Fs.resolve(joined) catch { e => {
         if e.kind is .NotFound { return .None }
         fail review.problem(e.kind.message())
     } }

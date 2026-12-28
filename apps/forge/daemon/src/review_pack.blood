@@ -165,7 +165,12 @@ pub fn resolve_pack(input: PackInput, mut notes: Vec<str>) -> PackSettings needs
     let repo = source.load(input.instructions, input.skills)
     let req = input.request
     let unknown = review.undefined(req.reviewers.hypotheses, repo.specialists)
-    if !unknown.is_empty() { fail review.problem("unknown hypothesis ${std.text.join(unknown, ", ")}") }
+    if !unknown.is_empty() {
+        let names: Vec<str> = []
+        for s in repo.specialists { names.push(s.name.clone()) }
+        let known = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+        fail review.problem("unknown hypothesis ${std.text.join(unknown, ", ")}; the built-ins and this repository's reviewers ($known) are known")
+    }
     let resolved = review.resolve(repo.config, repo.rules, repo.presets, req.preset, req.tier, req.instructions)?
     for problem in repo.problems { notes.push(problem.clone()) }
     for note in resolved.notes { notes.push(note.clone()) }

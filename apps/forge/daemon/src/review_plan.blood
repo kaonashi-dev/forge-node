@@ -54,6 +54,7 @@ pub struct ReviewPlan {
     pub hosts: Vec<str>
     pub fetch_ms: u64
     pub cached: Vec<proto.PullRequest> = []
+    pub refresh: Option<(Vec<(proto.Id, Option<str>)>, GithubSettings)> = .None
     pub router: Option<ReviewRouter>
 }
 

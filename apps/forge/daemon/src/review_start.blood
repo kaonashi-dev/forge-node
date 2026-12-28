@@ -114,10 +114,11 @@ pub fn Core.begin_review(mut core: Core, move owner: ReviewOwner, move ask: Revi
         run.coverage.notes.push("intent: the approved spec of spec run \"${spec.run_name}\"")
     }
     let dir = std.path.join(std.path.join(core.paths.home, "review-packs"), id.text())
+    let timeout = core.config.int_at("git.fetch_timeout_secs")
     let plan = ReviewPlan {
         run, input, project, dir, adaptive, specialist_model, verify: core.config.bool_at("review.verify_findings"), budget: core.review_budget()
         printed: style.prints_answer(), account, router, cli: core.gh_cli(), hosts: core.config.strs_at("github.enterprise_hosts")
-        fetch_ms: std.num.min(core.config.int_at("git.fetch_timeout_secs"), 86400) * 1000
+        fetch_ms: if timeout == 0 { git.GIT_NETWORK_TIMEOUT_MS } else { std.num.min(timeout, std.u64.MAX / 1000) * 1000 }
     }
     if !core.jobs.submit(Job.Review(.Prepare { owner, plan })) { fail proto.ProtocolError.internal("the daemon is shutting down") }
 }
@@ -147,7 +148,11 @@ pub fn Core.admit_review(mut core: Core, move plan: ReviewPlan, move settings: P
     let cap = std.num.max(1, core.config.int_at("review.max_parallel_reviews"))
     if core.running_reviews.len() >= cap { fail proto.ProtocolError.conflict("$cap reviews are already running") }
     if core.config.bool_at("review.sandbox_checks") { plan.sandbox = .Some(core.sandbox_job(workspace, .None)?) }
-    plan.cached = core.gitops.cache.snapshot().pull_requests
+    let snapshot = core.gitops.cache.snapshot()
+    if snapshot.project_id is .Some(scope) && scope != plan.project {
+        plan.refresh = .Some((core.pull_request_projects(.Some(plan.project)), github_settings(core.config)))
+    }
+    plan.cached = snapshot.pull_requests
     let id = plan.run.id
     plan.run.created_at = proto.Timestamp.now()
     core.reviews.insert_requested_review_run(plan.run, plan.input.request) catch { e => fail db_err(e) }
