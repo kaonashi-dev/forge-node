@@ -1,0 +1,228 @@
+namespace editor
+
+@derive(Copy, Eq)
+priv enum SyntaxWords { Rust, CLike, Prisma }
+
+priv fn syntax_keyword(set: SyntaxWords, w: view str) -> bool {
+    match set {
+        .Rust => syntax_rust_keyword(w)
+        .CLike => syntax_c_keyword(w)
+        .Prisma => syntax_prisma_keyword(w)
+    }
+}
+
+priv fn syntax_control(w: view str) -> bool {
+    match w {
+        "if" | "else" | "for" | "while" | "loop" | "do" | "switch" | "case" | "match" | "break" | "continue"
+        | "return" | "throw" | "try" | "catch" | "finally" | "await" | "yield" | "goto" => true
+        _ => false
+    }
+}
+
+priv fn syntax_rust_keyword(w: view str) -> bool {
+    match w {
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else" | "enum" | "extern"
+        | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub"
+        | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super" | "trait" | "true" | "type"
+        | "unsafe" | "use" | "where" | "while" | "union" => true
+        _ => false
+    }
+}
+
+// Blood's reserved words: the `Keyword` tokens of its compiler's `parse/token/kinds.blood`.
+priv fn syntax_blood_keyword(w: view str) -> bool {
+    match w {
+        "namespace" | "priv" | "fn" | "struct" | "enum" | "const" | "test" | "requires" | "ensures" | "view"
+        | "mut" | "move" | "let" | "region" | "self" | "Self" | "true" | "false" => true
+        _ => false
+    }
+}
+
+priv fn syntax_blood_control(w: view str) -> bool {
+    match w {
+        "if" | "else" | "match" | "loop" | "for" | "recur" | "continue" | "while" | "return" | "break" => true
+        _ => false
+    }
+}
+
+// Words Blood's parser reads as keywords only where a construct can start (`ExprHead` and `ContextWord`).
+priv fn syntax_blood_context(w: view str) -> bool {
+    match w {
+        "provide" | "scope" | "fork" | "all" | "race" | "race_ok" | "with_timeout" | "quote" | "dyn" | "is"
+        | "as" | "in" | "where" | "from" | "needs" | "fails" | "catch" | "extern" | "service" | "layer"
+        | "bundle" | "default" | "trait" | "impl" | "type" | "linear" | "defer" | "copy" | "errdefer"
+        | "shareable" | "pub" | "prop" => true
+        _ => false
+    }
+}
+
+priv fn syntax_blood_context_control(w: view str) -> bool {
+    match w {
+        "assert" | "fail" | "try" => true
+        _ => false
+    }
+}
+
+priv fn syntax_blood_scalar(w: view str) -> bool {
+    match w {
+        "bool" | "str" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f16" | "f32" | "f64" => true
+        _ => false
+    }
+}
+
+priv fn syntax_c_keyword(w: view str) -> bool {
+    match w {
+        "abstract" | "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "declare" | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "final"
+        | "finally" | "for" | "from" | "func" | "function" | "go" | "if" | "implements" | "import" | "in"
+        | "instanceof" | "interface" | "let" | "new" | "null" | "package" | "private" | "protected" | "public"
+        | "readonly" | "return" | "static" | "struct" | "super" | "switch" | "this" | "throw" | "throws"
+        | "true" | "try" | "type" | "typeof" | "undefined" | "var" | "void" | "while" | "with" | "yield" => true
+        _ => false
+    }
+}
+
+priv fn syntax_prisma_keyword(w: view str) -> bool {
+    match w {
+        "datasource" | "enum" | "false" | "generator" | "model" | "null" | "true" | "type" | "view" => true
+        _ => false
+    }
+}
+
+/// `w` lowercased.
+priv fn syntax_sql_keyword(w: view str) -> bool {
+    match w {
+        "add" | "all" | "alter" | "and" | "as" | "asc" | "between" | "by" | "cascade" | "check" | "column"
+        | "constraint" | "create" | "cross" | "database" | "default" | "delete" | "desc" | "distinct" | "drop"
+        | "else" | "end" | "except" | "exists" | "false" | "foreign" | "from" | "full" | "grant" | "group"
+        | "having" | "if" | "in" | "index" | "inner" | "insert" | "intersect" | "into" | "is" | "join" | "key"
+        | "left" | "like" | "limit" | "not" | "null" | "offset" | "on" | "or" | "order" | "outer" | "over"
+        | "primary" | "references" | "returning" | "revoke" | "right" | "schema" | "select" | "set" | "table"
+        | "then" | "true" | "union" | "unique" | "update" | "using" | "values" | "view" | "when" | "where"
+        | "with" => true
+        _ => false
+    }
+}
+
+/// `w` lowercased.
+priv fn syntax_sql_control(w: view str) -> bool {
+    match w {
+        "case" | "when" | "then" | "else" | "end" | "if" => true
+        _ => false
+    }
+}
+
+const SYNTAX_SQL_LONGEST_WORD: u64 = 10
+
+priv fn syntax_hcl_keyword(w: view str) -> bool {
+    match w {
+        "check" | "data" | "dynamic" | "ephemeral" | "false" | "import" | "lifecycle" | "locals" | "module"
+        | "moved" | "null" | "output" | "provider" | "provisioner" | "resource" | "terraform" | "true"
+        | "variable" => true
+        _ => false
+    }
+}
+
+priv fn syntax_hcl_control(w: view str) -> bool {
+    match w {
+        "for" | "in" | "if" | "else" => true
+        _ => false
+    }
+}
+
+priv fn syntax_python_keyword(w: view str) -> bool {
+    match w {
+        "and" | "as" | "assert" | "async" | "await" | "class" | "def" | "del" | "elif" | "else" | "except"
+        | "False" | "finally" | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "None"
+        | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "True" | "try" | "while" | "with"
+        | "yield" => true
+        _ => false
+    }
+}
+
+priv fn syntax_shell_keyword(w: view str) -> bool {
+    match w {
+        "if" | "then" | "elif" | "else" | "fi" | "for" | "in" | "do" | "done" | "while" | "until" | "case"
+        | "esac" | "function" | "return" | "exit" | "local" | "export" | "set" | "echo" | "source" | "read" => true
+        _ => false
+    }
+}
+
+priv fn syntax_nix_keyword(w: view str) -> bool {
+    match w {
+        "assert" | "in" | "inherit" | "let" | "or" | "rec" | "with" => true
+        _ => false
+    }
+}
+
+priv fn syntax_nix_builtin(w: view str) -> bool {
+    match w {
+        "abort" | "baseNameOf" | "builtins" | "derivation" | "dirOf" | "fetchTarball" | "import" | "isNull"
+        | "map" | "removeAttrs" | "throw" | "toString" => true
+        _ => false
+    }
+}
+
+/// `w` uppercased.
+priv fn syntax_dockerfile_instruction(w: view str) -> bool {
+    match w {
+        "ADD" | "ARG" | "CMD" | "COPY" | "ENTRYPOINT" | "ENV" | "EXPOSE" | "FROM" | "HEALTHCHECK" | "LABEL"
+        | "MAINTAINER" | "ONBUILD" | "RUN" | "SHELL" | "STOPSIGNAL" | "USER" | "VOLUME" | "WORKDIR" => true
+        _ => false
+    }
+}
+
+const SYNTAX_DOCKERFILE_LONGEST_WORD: u64 = 11
+
+priv fn syntax_http_method(w: view str) -> bool {
+    match w {
+        "CONNECT" | "DELETE" | "GET" | "GRAPHQL" | "HEAD" | "OPTIONS" | "PATCH" | "POST" | "PUT" | "TRACE" => true
+        _ => false
+    }
+}
+
+/// The lowercase name of an element whose body is text, not markup.
+priv fn syntax_raw_text_tag(name: view str) -> Option<str> {
+    if name.len() > 8 { return .None }
+    match syntax_ascii_lower(name) {
+        "script" => .Some("script")
+        "style" => .Some("style")
+        "textarea" => .Some("textarea")
+        "title" => .Some("title")
+        _ => .None
+    }
+}
+
+priv fn syntax_is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' }
+
+priv fn syntax_is_nix_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '\'' }
+
+priv fn syntax_is_markup_name_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b == ':' }
+
+priv fn syntax_is_markup_name(b: u8) -> bool { syntax_is_markup_name_start(b) || std.text.is_ascii_digit(b) || b == '-' || b == '.' }
+
+priv fn syntax_is_css_name_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b == '-' || b >= 0x80 }
+
+priv fn syntax_is_css_name(b: u8) -> bool { syntax_is_css_name_start(b) || std.text.is_ascii_digit(b) }
+
+/// `w` lowercased; empty when it is not ASCII, which no keyword is.
+priv fn syntax_ascii_lower(w: view str) -> str {
+    let out: str = ""
+    for i in 0..w.len() {
+        let b = std.text.ascii_lower(w.byte(i))
+        if b >= 128 { return "" }
+        out.push_byte(b)
+    }
+    out
+}
+
+/// `w` uppercased; empty when it is not ASCII, which no keyword is.
+priv fn syntax_ascii_upper(w: view str) -> str {
+    let out: str = ""
+    for i in 0..w.len() {
+        let b = std.text.ascii_upper(w.byte(i))
+        if b >= 128 { return "" }
+        out.push_byte(b)
+    }
+    out
+}
