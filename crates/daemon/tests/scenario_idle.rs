@@ -48,6 +48,11 @@ fn detach(client: &client::Client, terminal_id: TerminalId) {
 
 #[test]
 fn a_quiet_session_is_stopped_and_the_client_is_told() {
+    if common::skip_against_binary(
+        "drives the idle sweep directly through Daemon::sweep_idle_sessions",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     let repo = test_support::init_repo().expect("git repo (git must be installed)");
     let running = harness.boot_with(stop_when_quiet);
@@ -62,14 +67,14 @@ fn a_quiet_session_is_stopped_and_the_client_is_told() {
 
     // Still warm: the shell just printed its prompt.
     assert_eq!(
-        running.daemon.sweep_idle_sessions(),
+        running.core().sweep_idle_sessions(),
         0,
         "a session that was busy a moment ago is in use"
     );
 
     std::thread::sleep(QUIET);
     assert_eq!(
-        running.daemon.sweep_idle_sessions(),
+        running.core().sweep_idle_sessions(),
         1,
         "a shell quiet for longer than the threshold is stopped"
     );
@@ -94,6 +99,11 @@ fn a_quiet_session_is_stopped_and_the_client_is_told() {
 
 #[test]
 fn typing_into_a_session_keeps_it_alive() {
+    if common::skip_against_binary(
+        "drives the idle sweep directly through Daemon::sweep_idle_sessions",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     let repo = test_support::init_repo().expect("git repo (git must be installed)");
     let running = harness.boot_with(stop_when_quiet);
@@ -111,7 +121,7 @@ fn typing_into_a_session_keeps_it_alive() {
     std::thread::sleep(QUIET);
     common::write_input(&client, terminal_id, "echo still_here\n");
     assert_eq!(
-        running.daemon.sweep_idle_sessions(),
+        running.core().sweep_idle_sessions(),
         0,
         "a session the user is working in is in use"
     );
@@ -122,13 +132,18 @@ fn typing_into_a_session_keeps_it_alive() {
 
     // Quiet again afterwards: the reprieve is not permanent.
     std::thread::sleep(QUIET);
-    assert_eq!(running.daemon.sweep_idle_sessions(), 1);
+    assert_eq!(running.core().sweep_idle_sessions(), 1);
 
     common::stop_daemon(&client);
 }
 
 #[test]
 fn a_terminal_the_user_is_watching_is_never_stopped() {
+    if common::skip_against_binary(
+        "drives the idle sweep directly through Daemon::sweep_idle_sessions",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     let repo = test_support::init_repo().expect("git repo (git must be installed)");
     let running = harness.boot_with(stop_when_quiet);
@@ -143,7 +158,7 @@ fn a_terminal_the_user_is_watching_is_never_stopped() {
 
     std::thread::sleep(QUIET);
     assert_eq!(
-        running.daemon.sweep_idle_sessions(),
+        running.core().sweep_idle_sessions(),
         0,
         "idle_stop_attached is off: a terminal on screen is in use"
     );
@@ -155,13 +170,18 @@ fn a_terminal_the_user_is_watching_is_never_stopped() {
     // Close the tab and it becomes a candidate like any other.
     detach(&client, terminal_id);
     std::thread::sleep(QUIET);
-    assert_eq!(running.daemon.sweep_idle_sessions(), 1);
+    assert_eq!(running.core().sweep_idle_sessions(), 1);
 
     common::stop_daemon(&client);
 }
 
 #[test]
 fn the_shipped_defaults_never_stop_a_quiet_session() {
+    if common::skip_against_binary(
+        "drives the idle sweep directly through Daemon::sweep_idle_sessions",
+    ) {
+        return;
+    }
     let harness = common::Harness::new();
     let repo = test_support::init_repo().expect("git repo (git must be installed)");
     // Only `idle_include_shells` is changed, so a shell is subject to the rules
@@ -178,7 +198,7 @@ fn the_shipped_defaults_never_stop_a_quiet_session() {
 
     std::thread::sleep(QUIET);
     assert_eq!(
-        running.daemon.sweep_idle_sessions(),
+        running.core().sweep_idle_sessions(),
         0,
         "the defaults warn about an idle session and stop nothing"
     );

@@ -669,6 +669,9 @@ fn install_editor_mode(harness: &common::Harness, mode: &str, text: Option<&str>
 /// heuristic, so the editor offers the list.
 #[test]
 fn the_editor_asks_the_daemon_where_a_symbol_is_declared() {
+    if common::skip_without_syntax("the editor control wire has no refusal for FindDefinition") {
+        return;
+    }
     let harness = common::Harness::new();
     install_editor_mode(&harness, "definition", None);
     let repo = test_support::init_repo().expect("git repo");
@@ -694,6 +697,9 @@ fn the_editor_asks_the_daemon_where_a_symbol_is_declared() {
 
 #[test]
 fn the_editor_can_follow_a_nestjs_dependency_method_into_ignored_types() {
+    if common::skip_without_syntax("the editor control wire has no refusal for FindDefinition") {
+        return;
+    }
     let harness = common::Harness::new();
     install_editor_mode(&harness, "definition_nestjs", None);
     let repo = test_support::init_repo().expect("git repo");
@@ -730,6 +736,9 @@ fn the_editor_can_follow_a_nestjs_dependency_method_into_ignored_types() {
 /// file would be a rival draft.
 #[test]
 fn following_a_definition_reveals_it_in_the_editor_that_holds_the_file() {
+    if common::skip_without_syntax("the editor control wire has no refusal for FindDefinition") {
+        return;
+    }
     let harness = common::Harness::new();
     install_editor_mode(&harness, "definition_follow", None);
     let repo = test_support::init_repo().expect("git repo");
