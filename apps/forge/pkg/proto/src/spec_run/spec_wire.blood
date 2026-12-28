@@ -1,0 +1,717 @@
+namespace proto
+
+// ---- Unit enums: their snake_case names
+
+priv fn sm_unit<T>(move found: Option<T>, name: str, expected: str) -> T fails { DecodeError } {
+    match move found {
+        .Some(v) => v
+        .None => fail orch_unknown_variant(name, expected)
+    }
+}
+
+pub fn Preset.wire_name(p: Preset) -> str {
+    match p {
+        .Claude => "claude"
+        .Mix => "mix"
+    }
+}
+
+pub fn Preset.from_wire(name: str) -> Option<Preset> {
+    match name {
+        "claude" => .Some(.Claude)
+        "mix" => .Some(.Mix)
+        _ => .None
+    }
+}
+
+pub fn Preset.encode(p: Preset, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(p.wire_name())? }
+
+pub fn Preset.decode(d: msgpack.Doc, n: msgpack.Node) -> Preset fails { DecodeError } {
+    let name = orch_unit_name(d, n, "Preset")?
+    sm_unit(Preset.from_wire(name), name, "one of `claude`, `mix`")?
+}
+
+pub fn SpecStage.wire_name(s: SpecStage) -> str { s.as_str() }
+
+pub fn SpecStage.from_wire(name: str) -> Option<SpecStage> {
+    match name {
+        "drafting" => .Some(.Drafting)
+        "spec_gate" => .Some(.SpecGate)
+        "planning" => .Some(.Planning)
+        "plan_gate" => .Some(.PlanGate)
+        "executing" => .Some(.Executing)
+        "verifying" => .Some(.Verifying)
+        "reviewing" => .Some(.Reviewing)
+        "result_gate" => .Some(.ResultGate)
+        "done" => .Some(.Done)
+        "rejected" => .Some(.Rejected)
+        "exited" => .Some(.Exited)
+        _ => .None
+    }
+}
+
+pub fn SpecStage.encode(s: SpecStage, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(s.wire_name())? }
+
+pub fn SpecStage.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecStage fails { DecodeError } {
+    let name = orch_unit_name(d, n, "SpecStage")?
+    sm_unit(SpecStage.from_wire(name), name, "one of `drafting`, `spec_gate`, `planning`, `plan_gate`, `executing`, `verifying`, `reviewing`, `result_gate`, `done`, `rejected`, `exited`")?
+}
+
+pub fn Route.wire_name(r: Route) -> str {
+    match r {
+        .Short => "short"
+        .Standard => "standard"
+        .Full => "full"
+    }
+}
+
+pub fn Route.from_wire(name: str) -> Option<Route> {
+    match name {
+        "short" => .Some(.Short)
+        "standard" => .Some(.Standard)
+        "full" => .Some(.Full)
+        _ => .None
+    }
+}
+
+pub fn Route.encode(r: Route, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(r.wire_name())? }
+
+pub fn Route.decode(d: msgpack.Doc, n: msgpack.Node) -> Route fails { DecodeError } {
+    let name = orch_unit_name(d, n, "Route")?
+    sm_unit(Route.from_wire(name), name, "one of `short`, `standard`, `full`")?
+}
+
+pub fn DocKind.wire_name(k: DocKind) -> str { k.as_str() }
+
+pub fn DocKind.from_wire(name: str) -> Option<DocKind> {
+    match name {
+        "spec" => .Some(.Spec)
+        "adr" => .Some(.Adr)
+        "tech_doc" => .Some(.TechDoc)
+        _ => .None
+    }
+}
+
+pub fn DocKind.encode(k: DocKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+
+pub fn DocKind.decode(d: msgpack.Doc, n: msgpack.Node) -> DocKind fails { DecodeError } {
+    let name = orch_unit_name(d, n, "DocKind")?
+    sm_unit(DocKind.from_wire(name), name, "one of `spec`, `adr`, `tech_doc`")?
+}
+
+pub fn Delivery.wire_name(v: Delivery) -> str {
+    match v {
+        .NoCommit => "no_commit"
+        .Commit => "commit"
+        .DraftPr => "draft_pr"
+    }
+}
+
+pub fn Delivery.from_wire(name: str) -> Option<Delivery> {
+    match name {
+        "no_commit" => .Some(.NoCommit)
+        "commit" => .Some(.Commit)
+        "draft_pr" => .Some(.DraftPr)
+        _ => .None
+    }
+}
+
+pub fn Delivery.encode(v: Delivery, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(v.wire_name())? }
+
+pub fn Delivery.decode(d: msgpack.Doc, n: msgpack.Node) -> Delivery fails { DecodeError } {
+    let name = orch_unit_name(d, n, "Delivery")?
+    sm_unit(Delivery.from_wire(name), name, "one of `no_commit`, `commit`, `draft_pr`")?
+}
+
+pub fn SpecRole.wire_name(r: SpecRole) -> str {
+    match r {
+        .Drafter => "drafter"
+        .Planner => "planner"
+        .Coder => "coder"
+        .Check => "check"
+    }
+}
+
+pub fn SpecRole.from_wire(name: str) -> Option<SpecRole> {
+    match name {
+        "drafter" => .Some(.Drafter)
+        "planner" => .Some(.Planner)
+        "coder" => .Some(.Coder)
+        "check" => .Some(.Check)
+        _ => .None
+    }
+}
+
+pub fn SpecRole.encode(r: SpecRole, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(r.wire_name())? }
+
+pub fn SpecRole.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecRole fails { DecodeError } {
+    let name = orch_unit_name(d, n, "SpecRole")?
+    sm_unit(SpecRole.from_wire(name), name, "one of `drafter`, `planner`, `coder`, `check`")?
+}
+
+pub fn RunOutcome.wire_name(o: RunOutcome) -> str { o.as_str() }
+
+pub fn RunOutcome.from_wire(name: str) -> Option<RunOutcome> {
+    match name {
+        "done" => .Some(.Done)
+        "done_with_concerns" => .Some(.DoneWithConcerns)
+        "needs_decision" => .Some(.NeedsDecision)
+        "blocked" => .Some(.Blocked)
+        _ => .None
+    }
+}
+
+pub fn RunOutcome.encode(o: RunOutcome, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(o.wire_name())? }
+
+pub fn RunOutcome.decode(d: msgpack.Doc, n: msgpack.Node) -> RunOutcome fails { DecodeError } {
+    let name = orch_unit_name(d, n, "RunOutcome")?
+    sm_unit(RunOutcome.from_wire(name), name, "one of `done`, `done_with_concerns`, `needs_decision`, `blocked`")?
+}
+
+pub fn SpecArtifactKind.wire_name(k: SpecArtifactKind) -> str {
+    match k {
+        .Spec => "spec"
+        .Research => "research"
+        .Plan => "plan"
+        .Exit => "exit"
+    }
+}
+
+pub fn SpecArtifactKind.from_wire(name: str) -> Option<SpecArtifactKind> {
+    match name {
+        "spec" => .Some(.Spec)
+        "research" => .Some(.Research)
+        "plan" => .Some(.Plan)
+        "exit" => .Some(.Exit)
+        _ => .None
+    }
+}
+
+pub fn SpecArtifactKind.encode(k: SpecArtifactKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+
+pub fn SpecArtifactKind.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecArtifactKind fails { DecodeError } {
+    let name = orch_unit_name(d, n, "SpecArtifactKind")?
+    sm_unit(SpecArtifactKind.from_wire(name), name, "one of `spec`, `research`, `plan`, `exit`")?
+}
+
+pub fn GateKind.wire_name(k: GateKind) -> str {
+    match k {
+        .Spec => "spec"
+        .Plan => "plan"
+        .Result => "result"
+    }
+}
+
+pub fn GateKind.from_wire(name: str) -> Option<GateKind> {
+    match name {
+        "spec" => .Some(.Spec)
+        "plan" => .Some(.Plan)
+        "result" => .Some(.Result)
+        _ => .None
+    }
+}
+
+pub fn GateKind.encode(k: GateKind, mut w: msgpack.Writer) fails { msgpack.Error } { w.write_str(k.wire_name())? }
+
+pub fn GateKind.decode(d: msgpack.Doc, n: msgpack.Node) -> GateKind fails { DecodeError } {
+    let name = orch_unit_name(d, n, "GateKind")?
+    sm_unit(GateKind.from_wire(name), name, "one of `spec`, `plan`, `result`")?
+}
+
+// ---- Structs
+
+pub fn AgentPick.encode(p: AgentPick, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(4)
+    orch_put_text(mut w, "provider", p.provider)?
+    orch_put_opt_id(mut w, "profile", p.profile)?
+    orch_put_opt_text(mut w, "effort", p.effort)?
+    orch_put_opt_text(mut w, "model", p.model)?
+}
+
+pub fn AgentPick.decode(d: msgpack.Doc, n: msgpack.Node) -> AgentPick fails { DecodeError } {
+    AgentPick {
+        provider: orch_req_text(d, n, "provider", 0)?
+        profile: orch_def_opt_id(d, n, "profile", 1)?
+        effort: orch_def_opt_text(d, n, "effort", 2)?
+        model: orch_def_opt_text(d, n, "model", 3)?
+    }
+}
+
+pub fn Placement.encode(p: Placement, mut w: msgpack.Writer) fails { msgpack.Error } {
+    match p {
+        .Worktree { branch, base } => {
+            w.write_map_len(3)
+            orch_put_text(mut w, "kind", "worktree")?
+            orch_put_text(mut w, "branch", branch)?
+            orch_put_opt_text(mut w, "base", base)?
+        }
+        .Checkout => {
+            w.write_map_len(1)
+            orch_put_text(mut w, "kind", "checkout")?
+        }
+    }
+}
+
+pub fn Placement.decode(d: msgpack.Doc, n: msgpack.Node) -> Placement fails { DecodeError } {
+    let kind = orch_tag(d, n, "kind")?
+    match kind {
+        "worktree" => .Worktree { branch: orch_req_text(d, n, "branch", 0)?, base: orch_def_opt_text(d, n, "base", 1)? }
+        "checkout" => .Checkout
+        _ => fail orch_unknown_variant(kind, "one of `worktree`, `checkout`")
+    }
+}
+
+pub fn SpecOptions.encode(o: SpecOptions, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(8)
+    orch_key(mut w, "placement")?
+    o.placement.encode(mut w)?
+    orch_put_name(mut w, "delivery", o.delivery.wire_name())?
+    orch_put_u64(mut w, "rounds", o.rounds.to_u64())?
+    orch_put_bool(mut w, "forge_review", o.forge_review)?
+    orch_put_bool(mut w, "session_per_stage", o.session_per_stage)?
+    orch_put_bool(mut w, "publish_spec", o.publish_spec)?
+    orch_put_bool(mut w, "publish_report", o.publish_report)?
+    orch_put_bool(mut w, "checks_offline", o.checks_offline)?
+}
+
+pub fn SpecOptions.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecOptions fails { DecodeError } {
+    let delivery: Delivery = match orch_def(d, n, "delivery", 1)? {
+        .Some(v) => Delivery.decode(d, v)?
+        .None => .NoCommit
+    }
+    SpecOptions {
+        placement: Placement.decode(d, orch_req(d, n, "placement", 0)?)?
+        delivery
+        rounds: orch_req_u32(d, n, "rounds", 2)?
+        forge_review: orch_def_bool(d, n, "forge_review", 3)?
+        session_per_stage: orch_def_bool(d, n, "session_per_stage", 4)?
+        publish_spec: orch_def_bool(d, n, "publish_spec", 5)?
+        publish_report: orch_def_bool(d, n, "publish_report", 6)?
+        checks_offline: orch_def_bool(d, n, "checks_offline", 7)?
+    }
+}
+
+pub fn SourceRef.encode(s: SourceRef, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(3)
+    orch_put_text(mut w, "kind", s.kind)?
+    orch_put_text(mut w, "reference", s.reference)?
+    orch_put_opt_text(mut w, "sha256", s.sha256)?
+}
+
+pub fn SourceRef.decode(d: msgpack.Doc, n: msgpack.Node) -> SourceRef fails { DecodeError } {
+    SourceRef {
+        kind: orch_req_text(d, n, "kind", 0)?
+        reference: orch_def_text(d, n, "reference", 1)?
+        sha256: orch_def_opt_text(d, n, "sha256", 2)?
+    }
+}
+
+pub fn SpecSession.encode(s: SpecSession, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(4)
+    orch_put_name(mut w, "role", s.role.wire_name())?
+    orch_put_id(mut w, "session_id", s.session_id)?
+    orch_put_name(mut w, "stage", s.stage.wire_name())?
+    orch_put_u64(mut w, "round", s.round.to_u64())?
+}
+
+pub fn SpecSession.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecSession fails { DecodeError } {
+    SpecSession {
+        role: SpecRole.decode(d, orch_req(d, n, "role", 0)?)?
+        session_id: orch_req_id(d, n, "session_id", 1)?
+        stage: SpecStage.decode(d, orch_req(d, n, "stage", 2)?)?
+        round: orch_def_u32(d, n, "round", 3)?
+    }
+}
+
+pub fn GateCheck.encode(g: GateCheck, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(2)
+    orch_put_text(mut w, "command", g.command)?
+    orch_put_opt_id(mut w, "action_id", g.action_id)?
+}
+
+pub fn GateCheck.decode(d: msgpack.Doc, n: msgpack.Node) -> GateCheck fails { DecodeError } {
+    GateCheck { command: orch_req_text(d, n, "command", 0)?, action_id: orch_def_opt_id(d, n, "action_id", 1)? }
+}
+
+priv fn sm_opt_i32(v: Option<i32>) -> Option<i64> {
+    match v {
+        .Some(n) => .Some(n.to_i64())
+        .None => .None
+    }
+}
+
+pub fn CheckRecord.encode(c: CheckRecord, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(10)
+    orch_put_text(mut w, "criterion", c.criterion)?
+    orch_put_u64(mut w, "task", c.task)?
+    orch_put_u64(mut w, "round", c.round.to_u64())?
+    orch_put_text(mut w, "command", c.command)?
+    orch_put_opt_i64(mut w, "exit_code", sm_opt_i32(c.exit_code))?
+    orch_put_bool(mut w, "timed_out", c.timed_out)?
+    orch_put_opt_text(mut w, "not_verified", c.not_verified)?
+    orch_put_opt_text(mut w, "not_sandboxed", c.not_sandboxed)?
+    orch_put_u64(mut w, "duration_ms", c.duration_ms)?
+    orch_put_text(mut w, "log", c.log)?
+}
+
+pub fn CheckRecord.decode(d: msgpack.Doc, n: msgpack.Node) -> CheckRecord fails { DecodeError } {
+    CheckRecord {
+        criterion: orch_req_text(d, n, "criterion", 0)?
+        task: orch_def_u64(d, n, "task", 1)?
+        round: orch_req_u32(d, n, "round", 2)?
+        command: orch_req_text(d, n, "command", 3)?
+        exit_code: orch_def_opt_i32(d, n, "exit_code", 4)?
+        timed_out: orch_def_bool(d, n, "timed_out", 5)?
+        not_verified: orch_def_opt_text(d, n, "not_verified", 6)?
+        not_sandboxed: orch_def_opt_text(d, n, "not_sandboxed", 7)?
+        duration_ms: orch_req_u64(d, n, "duration_ms", 8)?
+        log: orch_req_text(d, n, "log", 9)?
+    }
+}
+
+pub fn CriteriaDiff.encode(c: CriteriaDiff, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(3)
+    orch_put_texts(mut w, "added", c.added)?
+    orch_put_texts(mut w, "removed", c.removed)?
+    orch_put_texts(mut w, "changed", c.changed)?
+}
+
+pub fn CriteriaDiff.decode(d: msgpack.Doc, n: msgpack.Node) -> CriteriaDiff fails { DecodeError } {
+    CriteriaDiff {
+        added: orch_def_texts(d, n, "added", 0)?
+        removed: orch_def_texts(d, n, "removed", 1)?
+        changed: orch_def_texts(d, n, "changed", 2)?
+    }
+}
+
+// `HypothesisChoice` is the review's; its codec lives with the review types once both are merged.
+priv fn sm_hypothesis_choice_encode(c: HypothesisChoice, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(2)
+    orch_put_text(mut w, "hypothesis", c.hypothesis.name())?
+    orch_put_text(mut w, "reason", c.reason)?
+}
+
+priv fn sm_hypothesis_choice_decode(d: msgpack.Doc, n: msgpack.Node) -> HypothesisChoice fails { DecodeError } {
+    HypothesisChoice {
+        hypothesis: Hypothesis.named(orch_req_text(d, n, "hypothesis", 0)?)
+        reason: orch_req_text(d, n, "reason", 1)?
+    }
+}
+
+pub fn SpecRunView.encode(v: SpecRunView, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(39)
+    orch_put_id(mut w, "id", v.id)?
+    orch_put_id(mut w, "project_id", v.project_id)?
+    orch_put_id(mut w, "workspace_id", v.workspace_id)?
+    orch_put_text(mut w, "name", v.name)?
+    orch_put_name(mut w, "stage", v.stage.wire_name())?
+    orch_key(mut w, "draft")?
+    match v.draft {
+        .Some(k) => k.encode(mut w)?
+        .None => w.write_nil()
+    }
+    orch_put_name(mut w, "route", v.route.wire_name())?
+    orch_key(mut w, "source")?
+    v.source.encode(mut w)?
+    orch_key(mut w, "planner")?
+    v.planner.encode(mut w)?
+    orch_key(mut w, "coder")?
+    v.coder.encode(mut w)?
+    orch_key(mut w, "options")?
+    v.options.encode(mut w)?
+    orch_key(mut w, "sessions")?
+    w.write_array_len(v.sessions.len().to_u32())
+    for s in v.sessions { s.encode(mut w)? }
+    orch_put_opt_id(mut w, "coder_workspace_id", v.coder_workspace_id)?
+    orch_put_opt_text(mut w, "base_commit", v.base_commit)?
+    orch_put_texts(mut w, "dirty_at_launch", v.dirty_at_launch)?
+    orch_put_opt_id(mut w, "ledger_run", v.ledger_run)?
+    orch_put_ids(mut w, "tasks", v.tasks)?
+    orch_put_u64(mut w, "current_task", v.current_task)?
+    orch_put_u64(mut w, "round", v.round.to_u64())?
+    orch_key(mut w, "gate")?
+    match v.gate {
+        .Some(g) => g.encode(mut w)?
+        .None => w.write_nil()
+    }
+    orch_key(mut w, "checks")?
+    w.write_array_len(v.checks.len().to_u32())
+    for c in v.checks { c.encode(mut w)? }
+    orch_put_texts(mut w, "deviations", v.deviations)?
+    orch_put_opt_id(mut w, "review_id", v.review_id)?
+    orch_put_opt_text(mut w, "spec_sha256", v.spec_sha256)?
+    orch_put_opt_text(mut w, "plan_sha256", v.plan_sha256)?
+    orch_put_bool(mut w, "has_research", v.has_research)?
+    orch_put_bool(mut w, "has_plan", v.has_plan)?
+    orch_put_bool(mut w, "has_report", v.has_report)?
+    orch_put_opt_text(mut w, "spec_artifact_url", v.spec_artifact_url)?
+    orch_put_opt_text(mut w, "report_artifact_url", v.report_artifact_url)?
+    orch_key(mut w, "outcome")?
+    match v.outcome {
+        .Some(o) => o.encode(mut w)?
+        .None => w.write_nil()
+    }
+    orch_put_texts(mut w, "manual_checked", v.manual_checked)?
+    orch_put_opt_text(mut w, "attention", v.attention)?
+    orch_put_opt_text(mut w, "last_reason", v.last_reason)?
+    orch_put_texts(mut w, "spec_warnings", v.spec_warnings)?
+    orch_key(mut w, "spec_changes")?
+    match v.spec_changes {
+        .Some(c) => c.encode(mut w)?
+        .None => w.write_nil()
+    }
+    orch_key(mut w, "suggested_risks")?
+    w.write_array_len(v.suggested_risks.len().to_u32())
+    for r in v.suggested_risks { sm_hypothesis_choice_encode(r, mut w)? }
+    orch_put_ts(mut w, "created_at", v.created_at)?
+    orch_put_ts(mut w, "updated_at", v.updated_at)?
+}
+
+pub fn SpecRunView.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecRunView fails { DecodeError } {
+    let draft: Option<DocKind> = match orch_def_opt(d, n, "draft", 5)? {
+        .Some(v) => .Some(DocKind.decode(d, v)?)
+        .None => .None
+    }
+    let route: Route = match orch_def(d, n, "route", 6)? {
+        .Some(v) => Route.decode(d, v)?
+        .None => .Standard
+    }
+    let sessions: Vec<SpecSession> = []
+    if orch_def(d, n, "sessions", 11)? is .Some(list) {
+        for x in orch_items(d, list, "sessions")? { sessions.push(SpecSession.decode(d, x)?) }
+    }
+    let gate: Option<GateCheck> = match orch_def_opt(d, n, "gate", 19)? {
+        .Some(v) => .Some(GateCheck.decode(d, v)?)
+        .None => .None
+    }
+    let checks: Vec<CheckRecord> = []
+    if orch_def(d, n, "checks", 20)? is .Some(list) {
+        for x in orch_items(d, list, "checks")? { checks.push(CheckRecord.decode(d, x)?) }
+    }
+    let outcome: Option<RunOutcome> = match orch_def_opt(d, n, "outcome", 30)? {
+        .Some(v) => .Some(RunOutcome.decode(d, v)?)
+        .None => .None
+    }
+    let spec_changes: Option<CriteriaDiff> = match orch_def_opt(d, n, "spec_changes", 35)? {
+        .Some(v) => .Some(CriteriaDiff.decode(d, v)?)
+        .None => .None
+    }
+    let suggested_risks: Vec<HypothesisChoice> = []
+    if orch_def(d, n, "suggested_risks", 36)? is .Some(list) {
+        for x in orch_items(d, list, "suggested_risks")? { suggested_risks.push(sm_hypothesis_choice_decode(d, x)?) }
+    }
+    SpecRunView {
+        id: orch_req_id(d, n, "id", 0)?
+        project_id: orch_req_id(d, n, "project_id", 1)?
+        workspace_id: orch_req_id(d, n, "workspace_id", 2)?
+        name: orch_req_text(d, n, "name", 3)?
+        stage: SpecStage.decode(d, orch_req(d, n, "stage", 4)?)?
+        draft
+        route
+        source: SourceRef.decode(d, orch_req(d, n, "source", 7)?)?
+        planner: AgentPick.decode(d, orch_req(d, n, "planner", 8)?)?
+        coder: AgentPick.decode(d, orch_req(d, n, "coder", 9)?)?
+        options: SpecOptions.decode(d, orch_req(d, n, "options", 10)?)?
+        sessions
+        coder_workspace_id: orch_def_opt_id(d, n, "coder_workspace_id", 12)?
+        base_commit: orch_def_opt_text(d, n, "base_commit", 13)?
+        dirty_at_launch: orch_def_texts(d, n, "dirty_at_launch", 14)?
+        ledger_run: orch_def_opt_id(d, n, "ledger_run", 15)?
+        tasks: orch_def_ids(d, n, "tasks", 16)?
+        current_task: orch_def_u64(d, n, "current_task", 17)?
+        round: orch_def_u32(d, n, "round", 18)?
+        gate
+        checks
+        deviations: orch_def_texts(d, n, "deviations", 21)?
+        review_id: orch_def_opt_id(d, n, "review_id", 22)?
+        spec_sha256: orch_def_opt_text(d, n, "spec_sha256", 23)?
+        plan_sha256: orch_def_opt_text(d, n, "plan_sha256", 24)?
+        has_research: orch_def_bool(d, n, "has_research", 25)?
+        has_plan: orch_def_bool(d, n, "has_plan", 26)?
+        has_report: orch_def_bool(d, n, "has_report", 27)?
+        spec_artifact_url: orch_def_opt_text(d, n, "spec_artifact_url", 28)?
+        report_artifact_url: orch_def_opt_text(d, n, "report_artifact_url", 29)?
+        outcome
+        manual_checked: orch_def_texts(d, n, "manual_checked", 31)?
+        attention: orch_def_opt_text(d, n, "attention", 32)?
+        last_reason: orch_def_opt_text(d, n, "last_reason", 33)?
+        spec_warnings: orch_def_texts(d, n, "spec_warnings", 34)?
+        spec_changes
+        suggested_risks
+        created_at: orch_req_ts(d, n, "created_at", 37)?
+        updated_at: orch_req_ts(d, n, "updated_at", 38)?
+    }
+}
+
+// ---- Internally tagged enums
+
+pub fn SpecRunSource.encode(s: SpecRunSource, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(2)
+    match s {
+        .Inline { text } => {
+            orch_put_text(mut w, "kind", "inline")?
+            orch_put_text(mut w, "text", text)?
+        }
+        .File { path } => {
+            orch_put_text(mut w, "kind", "file")?
+            orch_put_text(mut w, "path", path)?
+        }
+        .ClaudeArtifact { url } => {
+            orch_put_text(mut w, "kind", "claude_artifact")?
+            orch_put_text(mut w, "url", url)?
+        }
+        .Link { url } => {
+            orch_put_text(mut w, "kind", "link")?
+            orch_put_text(mut w, "url", url)?
+        }
+        .Issue { reference } => {
+            orch_put_text(mut w, "kind", "issue")?
+            orch_put_text(mut w, "reference", reference)?
+        }
+    }
+}
+
+pub fn SpecRunSource.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecRunSource fails { DecodeError } {
+    let kind = orch_tag(d, n, "kind")?
+    match kind {
+        "inline" => .Inline { text: orch_req_text(d, n, "text", 0)? }
+        "file" => .File { path: orch_req_text(d, n, "path", 0)? }
+        "claude_artifact" => .ClaudeArtifact { url: orch_req_text(d, n, "url", 0)? }
+        "link" => .Link { url: orch_req_text(d, n, "url", 0)? }
+        "issue" => .Issue { reference: orch_req_text(d, n, "reference", 0)? }
+        _ => fail orch_unknown_variant(kind, "one of `inline`, `file`, `claude_artifact`, `link`, `issue`")
+    }
+}
+
+pub fn NextAction.encode(a: NextAction, mut w: msgpack.Writer) fails { msgpack.Error } {
+    match a {
+        .Finish => {
+            w.write_map_len(1)
+            orch_put_text(mut w, "kind", "finish")?
+        }
+        .OpenDraftPr => {
+            w.write_map_len(1)
+            orch_put_text(mut w, "kind", "open_draft_pr")?
+        }
+        .AnotherRound { text } => {
+            w.write_map_len(2)
+            orch_put_text(mut w, "kind", "another_round")?
+            orch_put_text(mut w, "text", text)?
+        }
+        .DiscardWorktree => {
+            w.write_map_len(1)
+            orch_put_text(mut w, "kind", "discard_worktree")?
+        }
+    }
+}
+
+pub fn NextAction.decode(d: msgpack.Doc, n: msgpack.Node) -> NextAction fails { DecodeError } {
+    let kind = orch_tag(d, n, "kind")?
+    match kind {
+        "finish" => .Finish
+        "open_draft_pr" => .OpenDraftPr
+        "another_round" => .AnotherRound { text: orch_req_text(d, n, "text", 0)? }
+        "discard_worktree" => .DiscardWorktree
+        _ => fail orch_unknown_variant(kind, "one of `finish`, `open_draft_pr`, `another_round`, `discard_worktree`")
+    }
+}
+
+pub fn GateDecision.encode(g: GateDecision, mut w: msgpack.Writer) fails { msgpack.Error } {
+    match g {
+        .Approve { options, save_gate_action, manual_checked, next } => {
+            w.write_map_len(5)
+            orch_put_text(mut w, "decision", "approve")?
+            orch_key(mut w, "options")?
+            match options {
+                .Some(o) => o.encode(mut w)?
+                .None => w.write_nil()
+            }
+            orch_put_bool(mut w, "save_gate_action", save_gate_action)?
+            orch_put_texts(mut w, "manual_checked", manual_checked)?
+            orch_key(mut w, "next")?
+            match next {
+                .Some(a) => a.encode(mut w)?
+                .None => w.write_nil()
+            }
+        }
+        .Changes { reason } => {
+            w.write_map_len(2)
+            orch_put_text(mut w, "decision", "changes")?
+            orch_put_text(mut w, "reason", reason)?
+        }
+        .Reject { reason } => {
+            w.write_map_len(2)
+            orch_put_text(mut w, "decision", "reject")?
+            orch_put_text(mut w, "reason", reason)?
+        }
+    }
+}
+
+pub fn GateDecision.decode(d: msgpack.Doc, n: msgpack.Node) -> GateDecision fails { DecodeError } {
+    let decision = orch_tag(d, n, "decision")?
+    match decision {
+        "approve" => {
+            let options: Option<SpecOptions> = match orch_def_opt(d, n, "options", 0)? {
+                .Some(v) => .Some(SpecOptions.decode(d, v)?)
+                .None => .None
+            }
+            let next: Option<NextAction> = match orch_def_opt(d, n, "next", 3)? {
+                .Some(v) => .Some(NextAction.decode(d, v)?)
+                .None => .None
+            }
+            .Approve {
+                options
+                save_gate_action: orch_def_bool(d, n, "save_gate_action", 1)?
+                manual_checked: orch_def_texts(d, n, "manual_checked", 2)?
+                next
+            }
+        }
+        "changes" => .Changes { reason: orch_req_text(d, n, "reason", 0)? }
+        "reject" => .Reject { reason: orch_req_text(d, n, "reason", 0)? }
+        _ => fail orch_unknown_variant(decision, "one of `approve`, `changes`, `reject`")
+    }
+}
+
+pub fn SpecRunDetail.encode(v: SpecRunDetail, mut w: msgpack.Writer) fails { msgpack.Error } {
+    w.write_map_len(9)
+    orch_key(mut w, "run")?
+    v.run.encode(mut w)?
+    orch_put_opt_text(mut w, "spec", v.spec)?
+    orch_put_opt_text(mut w, "research", v.research)?
+    orch_put_opt_text(mut w, "plan", v.plan)?
+    orch_put_opt_text(mut w, "report", v.report)?
+    orch_put_opt_text(mut w, "exit", v.exit)?
+    orch_key(mut w, "planned_checks")?
+    w.write_array_len(v.planned_checks.len().to_u32())
+    for pair in v.planned_checks {
+        w.write_array_len(2)
+        w.write_str(pair.0)?
+        w.write_str(pair.1)?
+    }
+    orch_put_texts(mut w, "shared_checks", v.shared_checks)?
+    orch_put_texts(mut w, "manual_checks", v.manual_checks)?
+}
+
+priv fn sm_pair(d: msgpack.Doc, n: msgpack.Node) -> (str, str) fails { DecodeError } {
+    let items = orch_items(d, n, "planned_checks")?
+    if items.len() != 2 { fail orch_refuse("invalid length ${items.len()}, expected a tuple of size 2 for `planned_checks`") }
+    (orch_as_text(d, items[0], "planned_checks")?, orch_as_text(d, items[1], "planned_checks")?)
+}
+
+pub fn SpecRunDetail.decode(d: msgpack.Doc, n: msgpack.Node) -> SpecRunDetail fails { DecodeError } {
+    let planned_checks: Vec<(str, str)> = []
+    if orch_def(d, n, "planned_checks", 6)? is .Some(list) {
+        for x in orch_items(d, list, "planned_checks")? { planned_checks.push(sm_pair(d, x)?) }
+    }
+    SpecRunDetail {
+        run: SpecRunView.decode(d, orch_req(d, n, "run", 0)?)?
+        spec: orch_def_opt_text(d, n, "spec", 1)?
+        research: orch_def_opt_text(d, n, "research", 2)?
+        plan: orch_def_opt_text(d, n, "plan", 3)?
+        report: orch_def_opt_text(d, n, "report", 4)?
+        exit: orch_def_opt_text(d, n, "exit", 5)?
+        planned_checks
+        shared_checks: orch_def_texts(d, n, "shared_checks", 7)?
+        manual_checks: orch_def_texts(d, n, "manual_checks", 8)?
+    }
+}
