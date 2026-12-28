@@ -193,6 +193,12 @@ priv fn App.draw_regions(s: App, mut v: ui.View<Msg>, size: ui.Size) {
     } }
 }
 
+/// The conflicted file in an editor, at the line of a conflict's opening marker.
+pub fn App.resolve_in_editor(s: App, r: Region) -> Msg {
+    let path = if s.git.current < s.git.files.len() { s.git.files[s.git.current].path.clone() } else { "" }
+    .Files(.OpenAt { workspace: s.workspace, path, line: .Some(r.line.to_u64()) })
+}
+
 priv fn App.region_row(s: App, mut v: ui.View<Msg>, i: u64, w: f32, ink: DiffInk) {
     let t: view Theme = s.theme
     let c = s.git.conflict
@@ -203,6 +209,8 @@ priv fn App.region_row(s: App, mut v: ui.View<Msg>, i: u64, w: f32, ink: DiffInk
                 dot(mut v, "d", t.warning.solid)
                 v.text("t", "Conflict ${at + 1} of ${c.regions.len()}", v.style(type_style(TEXT_XSMALL, FACE, t.muted)))
                 v.text("l", "line ${r.line}", v.style(type_style(TEXT_XSMALL, FACE, t.subtle)))
+                v.space()
+                small_button(mut v, "resolve", "Resolve in editor", .Ghost, s.git.current < s.git.files.len(), t, s.resolve_in_editor(r))
             }
         }
         .Cut(_) => v.row_at("r", i, ui.Box { w: .Fill, h: .Fixed(REGION_CUT_H), align: .Center, pad: ui.Insets.xy(SPACE_5, 0.0) }) { mut v =>

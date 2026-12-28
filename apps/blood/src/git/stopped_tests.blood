@@ -201,3 +201,12 @@ test "only a rebase may be finished by the agent" {
     assert merge.contains("Do not run `git merge --continue`")
     assert merge.contains("Leave the path unstaged when it is done")
 }
+
+test "Resolve in editor opens the conflicted file at the conflict's line" {
+    let s = in_conflict()?
+    let r = regions_in(TWO_WAY)[0]
+    s.git.current = 0
+    let c = ui.Cmds.new<Msg>()
+    update(mut s, s.resolve_in_editor(r), mut c)
+    assert s.outbox.contains(.OpenEditor { workspace: s.workspace, path: "a.txt", line: .Some(2), autosave: false })
+}

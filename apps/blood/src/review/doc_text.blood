@@ -78,6 +78,15 @@ pub fn App.draw_doc_text(s: App, mut v: ui.View<Msg>, key: str, d: Doc) {
     } }
 }
 
+/// The line a `#L12` fragment names, as GitHub writes one.
+priv fn link_line(link: str) -> Option<u64> {
+    let .Some(at) = (try link.find("#L")).ok() else { return .None }
+    let n: u64 = 0
+    let i = at + 2
+    while i < link.len() && link.byte(i) >= '0' && link.byte(i) <= '9' { n = n * 10 + (link.byte(i) - '0').to_u64(); i += 1 }
+    if n == 0 { .None } else { .Some(n) }
+}
+
 /// Opens a link of a document about `workspace`: the web in the browser, a path in the checkout.
 pub fn App.follow_doc_link(mut s: App, workspace: Id, link: str, mut c: ui.Cmds<Msg>) {
     if link.contains(":") { s.ask_for(.Browse(link.clone())); return }
@@ -85,7 +94,7 @@ pub fn App.follow_doc_link(mut s: App, workspace: Id, link: str, mut c: ui.Cmds<
     let end: u64 = 0
     while end < link.len() && link.byte(end) != '#' && link.byte(end) != '?' { end += 1 }
     match linked_path("", plain_path(link[0..end])) {
-        .Some(path) => { s.set_workspace(workspace); s.files_update(.Open(path), mut c) }
+        .Some(path) => { s.set_workspace(workspace); s.files_update(.OpenAt { workspace, path, line: link_line(link) }, mut c) }
         .None => s.notify("$link is outside the checkout", true)
     }
 }
