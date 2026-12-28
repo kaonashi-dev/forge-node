@@ -1,0 +1,258 @@
+namespace proto
+
+priv fn sp_test_run(coder: Coder, worktree: Option<str>) -> SpecRun {
+    let base: Option<str> = if worktree.is_some() { .Some("main") } else { .None }
+    SpecRun {
+        source: .Inline("Build it"), coder: coder.clone(), forgectl: "/Applications/Forge Node.app/Contents/MacOS/forgectl"
+        name: "cache's spec", worktree: worktree.clone(), base, rounds: 2, planner_is_session: true, surface: .Cli
+    }
+}
+
+priv fn sp_claude() -> Coder {
+    Coder { provider: "claude", profile: .Some("0198a1b2-0000-7000-8000-000000000001"), effort: .Some("medium"), model: .None }
+}
+
+priv fn sp_is_numbered(trimmed: str) -> bool {
+    let at = trimmed.find(". ") catch { NotFound => return false }
+    if at == 0 { return false }
+    for i in 0..at {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Bullet and numbered lines of each `## ` section through the next `## ` heading.
+priv fn sp_instructions(text: str) -> Vec<(str, u64)> {
+    let sections: Vec<(str, u64)> = []
+    for line in text.lines() {
+        if line.starts_with("## ") {
+            sections.push((line[3..].clone(), 0))
+            continue
+        }
+        let trimmed = line.trim_start()
+        if trimmed.starts_with("- ") || sp_is_numbered(trimmed) {
+            let last = sections.len()
+            if last > 0 { sections[last - 1].1 += 1 }
+        }
+    }
+    sections
+}
+
+priv fn sp_doc_prompt(kind: DocKind) -> str {
+    let tools = Tools.new(.Cli, "/bin/forgectl")
+    compose_doc_drafter_prompt(DrafterInput {
+        spec_run_id: "0198a1b2-0000-7000-8000-00000000abcd", source: "Should the loader cache its scan?", tools
+        publish_artifact: false
+    }, kind)
+}
+
+priv fn sp_drafter_prompt() -> str {
+    let tools = Tools.new(.Mcp, "/bin/forgectl")
+    compose_drafter_prompt(DrafterInput {
+        spec_run_id: "0198a1b2-0000-7000-8000-00000000abcd", source: "Make the loader faster.", tools, publish_artifact: true
+    })
+}
+
+test "the brief names the exact coder launch and the review loop" {
+    let brief = compose_planner_prompt(sp_test_run(sp_claude(), .None))
+    assert brief.contains("'/Applications/Forge Node.app/Contents/MacOS/forgectl' --json session spawn --provider claude --profile 0198a1b2-0000-7000-8000-000000000001 --role executor --effort medium --parent self --name 'cache'\\''s spec coder' --prompt-file <plan file>")
+    assert brief.contains("<<<SPEC\nBuild it\nSPEC>>>")
+    assert brief.contains("--for idle,waiting,exit")
+    assert brief.contains("session send parent --queue --file <report file>")
+    assert brief.contains("Stop after 2 review round(s)")
+    assert brief.contains("AskUserQuestion")
+    assert brief.contains("batches of at most 4")
+    assert brief.contains("Clear, Partial or Missing")
+    assert brief.contains("patch (a clear fix")
+    assert brief.contains("Expected / Found / Why it matters / Proposal")
+    assert brief.contains("Noticed, not touched")
+    assert brief.contains("not_verified")
+    assert brief.contains("do not edit files while it runs")
+
+    let cursor = Coder { provider: "cursor", profile: .None, effort: .Some("high"), model: .Some("gpt-5") }
+    let mixed = compose_planner_prompt(sp_test_run(cursor, .Some("spec/cache")))
+    assert mixed.contains("--provider cursor --role executor --effort high --model gpt-5 --parent self")
+    assert mixed.contains("--worktree spec/cache --base main --prompt-file")
+    assert mixed.contains("workspace.path")
+}
+
+test "every stage stays under forty instructions" {
+    let texts: Vec<str> = [
+        compose_planner_prompt(sp_test_run(sp_claude(), .None)), sp_drafter_prompt(), sp_doc_prompt(.Adr), sp_doc_prompt(.TechDoc)
+    ]
+    for text in texts {
+        for section in sp_instructions(text) {
+            assert section.1 < MAX_STAGE_INSTRUCTIONS
+        }
+    }
+}
+
+test "a doc drafter chooses a rung and saves through spec save" {
+    let adr = sp_doc_prompt(.Adr)
+    assert adr.contains(SMALLEST_COMPLETE_CHANGE)
+    assert adr.contains("spec save 0198a1b2-0000-7000-8000-00000000abcd --kind spec")
+    assert adr.contains("not_a_decision")
+    assert adr.contains("status and enforcement")
+    for section in required_sections(.Adr) { assert adr.contains("- $section") }
+    let tech = sp_doc_prompt(.TechDoc)
+    assert !tech.contains("not_a_decision")
+    assert tech.contains("a technical doc a person approves")
+    for section in required_sections(.TechDoc) { assert tech.contains("- $section") }
+}
+
+test "the smallest complete change shapes the plan and the code but not the spec" {
+    let planner = compose_planner_prompt(sp_test_run(sp_claude(), .None))
+    let coder = coder_rules("Report with `report`.", false)
+    assert planner.contains(SMALLEST_COMPLETE_CHANGE)
+    assert coder.contains(SMALLEST_COMPLETE_CHANGE)
+    assert !sp_drafter_prompt().contains(SMALLEST_COMPLETE_CHANGE)
+    assert planner.contains(EVIDENCE)
+    assert planner.contains("the public contracts it adds, changes or removes")
+    assert planner.contains("the first one runs the happy path end to end")
+    assert coder.contains("\"Not checked\": what you did not verify")
+    assert SMALLEST_COMPLETE_CHANGE.contains("1. Nothing:")
+    assert SMALLEST_COMPLETE_CHANGE.contains("2. What this codebase already has")
+    assert SMALLEST_COMPLETE_CHANGE.contains("4. A dependency already installed. Adding one is a decision for the person")
+    assert SMALLEST_COMPLETE_CHANGE.contains("Never trade away validation")
+}
+
+test "each role is told how its own claims are proven" {
+    let drafter = sp_drafter_prompt()
+    let planner = compose_planner_prompt(sp_test_run(sp_claude(), .None))
+    let coder = coder_rules("Report with `report`.", false)
+    assert drafter.contains(COMPOSITION)
+    assert drafter.contains("Assumptions, each about what the code does with the command")
+    assert planner.contains(OWN_CHECK) && planner.contains(PROVE_IT)
+    assert coder.contains(RED_FIRST)
+    assert !coder.contains(OWN_CHECK)
+    assert !coder.contains(PROVE_IT)
+    assert !drafter.contains(RED_FIRST)
+}
+
+test "the power of the simple is the same block everywhere" {
+    assert sp_drafter_prompt().contains(POWER_OF_THE_SIMPLE)
+    assert compose_planner_prompt(sp_test_run(sp_claude(), .None)).contains(POWER_OF_THE_SIMPLE)
+    assert coder_rules("Report with `report`.", false).contains(POWER_OF_THE_SIMPLE)
+    assert guide().contains(POWER_OF_THE_SIMPLE)
+    assert POWER_OF_THE_SIMPLE.contains("1. Understand the problem.")
+    assert POWER_OF_THE_SIMPLE.contains("2. Choose the attack.")
+    assert POWER_OF_THE_SIMPLE.contains("3. Make only the changes that approach needs.")
+    assert POWER_OF_THE_SIMPLE.contains("Then it is a decision")
+}
+
+test "the drafter saves through forge and never writes code" {
+    let text = sp_drafter_prompt()
+    assert text.contains("`spec_save` (run 0198a1b2-0000-7000-8000-00000000abcd")
+    assert text.contains("do not write or edit code")
+    assert text.contains("needs_details, intended_behavior, not_actionable or too_big")
+    assert text.contains("artifact_url")
+    let cli = compose_drafter_prompt(DrafterInput { spec_run_id: "r1", source: "x", tools: Tools.new(.Cli, "/bin/forgectl"), publish_artifact: false })
+    assert cli.contains("`/bin/forgectl --json spec save r1 --kind spec --file <spec file>`")
+    assert !cli.contains("artifact_url")
+
+    assert text.contains("`review_graph_query` (query callers, callees")
+    assert text.contains("`review_kb_get`")
+    assert !text.contains("forgectl")
+    assert cli.contains("`/bin/forgectl --json review graph query --callers|--callees|--similar|--imports <function>`")
+    assert cli.contains("`/bin/forgectl --json review kb show`")
+    assert !cli.contains("`review_graph_query`")
+}
+
+test "the drafter is told what forge now checks" {
+    let text = sp_drafter_prompt()
+    assert text.contains("actual → expected → the mechanism, with file:line")
+    assert text.contains("automatic (a command or test alone shows it), sequence")
+    assert text.contains("THE SYSTEM SHALL <behaviour>`, never \"might\", \"could\" or \"should consider\"")
+    assert text.contains("a heading that reads exactly `## Out of scope`")
+    assert text.contains("never a defect")
+    assert text.contains("that product's name appears only here")
+    assert text.contains("Every path and document you cite must exist")
+    assert text.contains("\"schema\": \"forge.spec/v1\"")
+    assert text.contains("UntrustedRepoInput")
+    assert text.contains("with `warnings`")
+}
+
+test "suggested risks reach the drafter with their reason" {
+    let risks: Vec<HypothesisChoice> = [HypothesisChoice { hypothesis: .MemoryDiskDrift, reason: "spec: cache ×2" }]
+    let text = compose_drafter_prompt(DrafterInput {
+        spec_run_id: "r1", source: "Keep the cache.", tools: Tools.new(.Mcp, "/bin/forgectl"), publish_artifact: false
+        suggested_risks: risks
+    })
+    assert text.contains("points at these risks: MemoryDiskDrift (spec: cache ×2).")
+    assert !sp_drafter_prompt().contains("points at these risks")
+}
+
+test "only a spec forge saves carries the block" {
+    let brief = compose_planner_prompt(sp_test_run(sp_claude(), .None))
+    assert !brief.contains("forge.spec/v1")
+    assert brief.contains("Clear, Partial or Missing in a table")
+    assert sp_drafter_prompt().contains("Clear, Partial or Missing in the block's")
+}
+
+priv fn sp_has_inner_upper(word: str) -> bool {
+    for i in 1..word.len() {
+        let b = word.byte(i)
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+test "the risk families are hypotheses review knows" {
+    let named: Vec<str> = []
+    let word = ""
+    for i in 0..RISKS.len() + 1 {
+        let b: u8 = if i < RISKS.len() { RISKS.byte(i) } else { ' ' }
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum && b < 128 {
+            word.push_byte(b)
+            continue
+        }
+        if word == "Idempotency" || sp_has_inner_upper(word) { named.push(word.clone()) }
+        word = ""
+    }
+    assert named.len() == 22
+    for name in named { assert Hypothesis.from_name(name).is_some() }
+}
+
+test "without a parent the coder reports to a file" {
+    let spec = sp_test_run(sp_claude(), .None)
+    spec.planner_is_session = false
+    let brief = compose_planner_prompt(spec)
+    assert !brief.contains("send parent")
+    assert !brief.contains("--parent self")
+    assert brief.contains("write your report to <report file>")
+}
+
+test "a queue conflict waits for the coder and resends" {
+    let brief = compose_planner_prompt(sp_test_run(sp_claude(), .None))
+    assert brief.contains("a send refused with Conflict means the coder has not consumed the previous one yet: wait for it to go idle again, then send once more")
+}
+
+test "the brief names mcp tools or cli commands by surface" {
+    let spec = sp_test_run(sp_claude(), .Some("spec/cache"))
+    spec.surface = .Mcp
+    let mcp = compose_planner_prompt(spec)
+    for tool in ["`spawn_session`", "`wait_session`", "`read_session`", "`send_prompt`", "`session_changes`", "`show_session`"] {
+        assert mcp.contains(tool)
+    }
+    assert !mcp.contains("--json session")
+    assert mcp.contains("parent self")
+    assert mcp.contains("worktree spec/cache")
+
+    spec.surface = .Cli
+    let cli = compose_planner_prompt(spec)
+    assert cli.contains("--json session wait <coder id>")
+    assert cli.contains("--json session spawn")
+    assert !cli.contains("`wait_session`")
+}
+
+test "an artifact is read with the artifact tool not fetched" {
+    let spec = sp_test_run(Coder { provider: "opencode", profile: .None, effort: .None, model: .None }, .None)
+    spec.source = .ClaudeArtifact("https://claude.ai/public/artifacts/abc")
+    spec.planner_is_session = false
+    let brief = compose_planner_prompt(spec)
+    assert brief.contains("read_artifact")
+    assert !brief.contains("--effort")
+    assert !brief.contains("--profile")
+}
