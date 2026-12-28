@@ -1,0 +1,1082 @@
+namespace forgectl
+
+const MAX_INPUT_BYTES: u64 = 8192
+/// A launch prompt travels as one argument, not a paste, so it may be larger than a sent prompt.
+const MAX_LAUNCH_PROMPT_BYTES: u64 = 65536
+
+/// The JSON serde writes for a protocol value.
+pub fn to_json<T: proto.Wire>(x: T) -> J {
+    let encoded: Result<Vec<u8>, msgpack.Error> = try proto.to_msgpack(x)
+    let .Ok(bytes) = encoded else { return .Null }
+    let parsed: Result<msgpack.Doc, msgpack.Error> = try msgpack.Doc.decode(bytes)
+    match move parsed {
+        .Ok(d) => J.from_msgpack(d, d.root())
+        .Err(_) => .Null
+    }
+}
+
+priv fn is_blank(s: str) -> bool { s.trim().is_empty() }
+
+/// `SessionTitle::resolve`.
+pub fn title_of(session: J, fallback: str) -> str {
+    let title = session.at("title")
+    if title.str_at("user") is .Some(user) && !is_blank(user) { return user.clone() }
+    if title.str_at("terminal") is .Some(term) && !is_blank(term) { return term.clone() }
+    fallback.clone()
+}
+
+/// The state's variant name.
+pub fn state_name(state: J) -> str { event_kind(state).0 }
+
+pub fn state_is_terminal(state: J) -> bool {
+    let name = state_name(state)
+    name == "Exited" || name == "Failed" || name == "Orphaned"
+}
+
+pub fn state_is_active(state: J) -> bool {
+    let name = state_name(state)
+    name == "Starting" || name == "Running"
+}
+
+/// Rust's `{:?}` of an `Option<i32>`.
+priv fn debug_opt(v: J) -> str {
+    match v {
+        .Num(t) => "Some($t)"
+        _ => "None"
+    }
+}
+
+/// Rust's `{:?}` of a string.
+pub fn debug_str(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c < 32 || c == 127 {
+            out.push("\\u{")
+            out.push(hex_lower(c.to_u64()))
+            out.push("}")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_lower(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = n
+    while v > 0 {
+        let d = v & 15
+        out = "${digits[d..d + 1]}$out"
+        v = v >> 4
+    }
+    out
+}
+
+/// `format!("{:?}", session.state)`.
+pub fn state_debug(state: J) -> str {
+    let (name, body) = event_kind(state)
+    match name {
+        "Exited" => "Exited { code: ${debug_opt(body.at("code"))}, signal: ${debug_opt(body.at("signal"))} }"
+        "Failed" => "Failed { reason: ${debug_str(body.str_at("reason") ?? "")} }"
+        other => other.clone()
+    }
+}
+
+pub fn find_by_id(items: Vec<J>, id: J) -> Option<J> {
+    let wanted = id.compact()
+    for item in items {
+        if item.at("id").compact() == wanted { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn project_for(store: J, session: J) -> Option<J> {
+    let .Some(w) = find_by_id(store.list("workspaces"), session.at("workspace_id")) else { return .None }
+    find_by_id(store.list("projects"), w.at("project_id"))
+}
+
+/// `null` names no account; `{"id": null, "name": "default"}` the provider's own login.
+pub fn profile_json(store: J, profile: J) -> J {
+    if profile.is_null() { return jobj([jf("id", .Null), jf("name", jstr("default"))]) }
+    let name: J = .Null
+    if find_by_id(store.list("agent_profiles"), profile) is .Some(p) { name = p.at("name") }
+    jobj([jf("id", profile.clone()), jf("name", name)])
+}
+
+priv fn session_profile(store: J, session: J) -> J {
+    if session.str_at("kind") == .Some("Agent") { profile_json(store, session.at("agent_profile_id")) } else { .Null }
+}
+
+/// `kind` and `state` stay display strings for existing scripts; the other fields are structured.
+pub fn candidate(store: J, session: J) -> J {
+    let state = session.at("state")
+    let exit_code: J = .Null
+    let signal: J = .Null
+    if state_name(state) == "Exited" {
+        let (_, body) = event_kind(state)
+        exit_code = body.at("code")
+        signal = body.at("signal")
+    }
+    let id = session.str_at("id") ?? ""
+    let prefix: str = if id.len() >= 8 { id[0..8].clone() } else { id.clone() }
+    let project: J = match project_for(store, session) {
+        .Some(p) => p.at("name")
+        .None => .Null
+    }
+    jobj([
+        jf("id", session.at("id"))
+        jf("prefix", jstr(prefix))
+        jf("project", project)
+        jf("workspace", session.at("workspace_id"))
+        jf("title", jstr(title_of(session, "session")))
+        jf("provider", session.at("agent_provider_id"))
+        jf("kind", jstr(session.str_at("kind") ?? ""))
+        jf("state", jstr(state_debug(state)))
+        jf("active", .Bool(state_is_active(state)))
+        jf("ended", .Bool(state_is_terminal(state)))
+        jf("exit_code", exit_code)
+        jf("signal", signal)
+        jf("role", session.at("role"))
+        jf("parent", session.at("parent_session_id"))
+        jf("activity", session.at("activity").at("state"))
+        jf("profile", session_profile(store, session))
+    ])
+}
+
+/// `Err` carries the candidates: none when nothing matched, several when ambiguous.
+pub fn resolve_ref(store: J, raw: str) -> Result<J, Vec<J>> {
+    let sessions = store.list("sessions")
+    if proto.Id.parse_strict(raw) is .Some(id) {
+        return match find_by_id(sessions, jid(id)) {
+            .Some(s) => .Ok(s.clone())
+            .None => .Err([])
+        }
+    }
+    let prefix: Vec<J> = []
+    let hexish = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-'
+        if !hex { hexish = false }
+    }
+    if raw.len() >= proto.MIN_ID_PREFIX && hexish {
+        let lowered = ascii_lower(raw)
+        for s in sessions {
+            if (s.str_at("id") ?? "").starts_with(lowered) { prefix.push(s.clone()) }
+        }
+    }
+    if !prefix.is_empty() { return sole(prefix) }
+    let project: Option<str> = .None
+    let title: str = raw.clone()
+    if index_of(raw, "/") is .Some(at) {
+        project = .Some(raw[0..at].clone())
+        title = raw[at + 1..].clone()
+    }
+    let matched: Vec<J> = []
+    for s in sessions {
+        if !ascii_eq_ignore_case(title_of(s, "session"), title) { continue }
+        let in_project = match project {
+            .None => true
+            .Some(name) => match project_for(store, s) {
+                .Some(p) => ascii_eq_ignore_case(p.str_at("name") ?? "", name) || p.str_at("id") == .Some(name.clone())
+                .None => false
+            }
+        }
+        if in_project { matched.push(s.clone()) }
+    }
+    sole(matched)
+}
+
+priv fn sole(move matches: Vec<J>) -> Result<J, Vec<J>> {
+    if matches.len() == 1 { .Ok(matches[0].clone()) } else { .Err(matches) }
+}
+
+/// The session `FORGE_SESSION_ID` names; one this daemon does not know is an error, not "no caller".
+priv fn caller(mut app: App, store: J, help: [str]) -> Option<J> needs { std.sys.Host } fails { Exit } {
+    let .Some(id) = env_session() else { return .None }
+    match find_by_id(store.list("sessions"), jid(id)) {
+        .Some(s) => .Some(s.clone())
+        .None => fail app.usage("FORGE_SESSION_ID names no session of this daemon", help)
+    }
+}
+
+/// `self` and `parent` are relative to `FORGE_SESSION_ID` and win over a title of the same name.
+pub fn resolve_session_json(mut app: App, store: J, raw: str) -> J needs { std.sys.Host } fails { Exit } {
+    if raw == "self" || raw == "parent" {
+        let help = ["forgectl", "session", "--help"]
+        let .Some(me) = caller(mut app, store, help)? else { fail app.usage("`$raw` needs FORGE_SESSION_ID", help) }
+        if raw == "self" { return me }
+        if !me.at("parent_session_id").is_null() {
+            if find_by_id(store.list("sessions"), me.at("parent_session_id")) is .Some(parent) { return parent.clone() }
+        }
+        fail app.fail(4, "not_found", "this session has no parent", jobj([]), [])
+    }
+    match resolve_ref(store, raw) {
+        .Ok(s) => s.clone()
+        .Err(candidates) => {
+            let ambiguous = !candidates.is_empty()
+            let shown: Vec<J> = []
+            for c in candidates { shown.push(candidate(store, c)) }
+            fail app.fail(if ambiguous { 5 } else { 4 }, if ambiguous { "ambiguous" } else { "not_found" }, if ambiguous { "session reference is ambiguous" } else { "session not found" }, jobj([jf("candidates", .Arr(shown))]), next1(["forgectl", "session", "list"]))
+        }
+    }
+}
+
+pub fn resolve_session(mut app: App, mut client: Client, raw: str) -> proto.Id needs { std.sys.Host } fails { Exit } {
+    let store = load_store(mut app, mut client)?
+    let s = resolve_session_json(mut app, store, raw)?
+    j_id(s.at("id")) ?? proto.Id.none()
+}
+
+/// Accounts a `--profile` names: `default`, or every profile matching a UUID or name.
+priv fn accounts(mut app: App, store: J, raw: str) -> Vec<str> needs { std.sys.Host } fails { Exit } {
+    if ascii_eq_ignore_case(raw, "default") { return ["null"] }
+    let matched: Vec<str> = []
+    for p in store.list("agent_profiles") {
+        if p.str_at("id") == .Some(raw.clone()) || ascii_eq_ignore_case(p.str_at("name") ?? "", raw) { matched.push(p.at("id").compact()) }
+    }
+    if matched.is_empty() {
+        fail app.fail(4, "not_found", "profile not found", jobj([jf("profile", jstr(raw))]), next1(["forgectl", "providers"]))
+    }
+    matched
+}
+
+priv fn external_runs(mut app: App, mut client: Client, project_id: Option<proto.Id>) -> Vec<J> needs { std.sys.Host } fails { Exit } {
+    let a = call(mut app, mut client, .ListExternalSessions { project_id }, false)?
+    let (kind, runs) = event_kind(a.body)
+    if kind != "ExternalSessions" {
+        fail app.fail(1, "internal", "unexpected external session response", jobj([]), [])
+    }
+    runs.items()
+}
+
+priv fn external_json(store: J, run: J) -> J {
+    let cwd: J = .Null
+    if !run.at("workspace_id").is_null() {
+        if find_by_id(store.list("workspaces"), run.at("workspace_id")) is .Some(w) { cwd = w.at("path") }
+    }
+    let project: J = match find_by_id(store.list("projects"), run.at("project_id")) {
+        .Some(p) => p.at("name")
+        .None => .Null
+    }
+    jobj([
+        jf("provider", run.at("provider"))
+        jf("session_id", run.at("session_id"))
+        jf("profile", profile_json(store, run.at("profile_id")))
+        jf("project", project)
+        jf("project_id", run.at("project_id"))
+        jf("workspace", run.at("workspace_id"))
+        jf("cwd", cwd)
+        jf("title", run.at("title"))
+        jf("summary", run.at("preview"))
+        jf("branch", run.at("branch"))
+        jf("model", run.at("model"))
+        jf("turns", run.at("message_count"))
+        jf("started_at", run.at("started_at"))
+        jf("updated_at", run.at("last_activity"))
+        jf("live", run.at("live"))
+    ])
+}
+
+/// An exact id wins; otherwise a prefix of at least `MIN_ID_PREFIX` characters.
+priv fn resolve_external(mut app: App, mut client: Client, store: J, raw: str, provider: Option<str>, profile: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+    let wanted: Option<Vec<str>> = match profile {
+        .Some(p) => .Some(accounts(mut app, store, p)?)
+        .None => .None
+    }
+    let runs: Vec<J> = []
+    for run in external_runs(mut app, mut client, .None)? {
+        let by_provider = match provider {
+            .Some(p) => ascii_eq_ignore_case(run.str_at("provider") ?? "", p)
+            .None => true
+        }
+        let by_account = match wanted {
+            .Some(list) => list.contains(run.at("profile_id").compact())
+            .None => true
+        }
+        if by_provider && by_account { runs.push(run.clone()) }
+    }
+    let exact: Vec<J> = []
+    for run in runs { if run.str_at("session_id") == .Some(raw.clone()) { exact.push(run.clone()) } }
+    let matched: Vec<J> = exact.clone()
+    if exact.is_empty() && raw.len() >= proto.MIN_ID_PREFIX {
+        matched = []
+        for run in runs { if (run.str_at("session_id") ?? "").starts_with(raw) { matched.push(run.clone()) } }
+    }
+    if matched.len() == 1 { return matched[0].clone() }
+    if matched.is_empty() {
+        fail app.fail(4, "not_found", "external session not found", jobj([]), next1(["forgectl", "session", "external", "list"]))
+    }
+    let shown: Vec<J> = []
+    for run in matched { shown.push(external_json(store, run)) }
+    fail app.fail(5, "ambiguous", "external session reference is ambiguous; pass --provider or --profile", jobj([jf("candidates", .Arr(shown))]), next1(["forgectl", "session", "external", "list"]))
+}
+
+/// `String::from_utf8`'s error text.
+pub fn utf8_error_text(bytes: Vec<u8>) -> str {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let need: u64 = if b < 0x80 { 1 } else if b >= 0xC2 && b <= 0xDF { 2 } else if b >= 0xE0 && b <= 0xEF { 3 } else if b >= 0xF0 && b <= 0xF4 { 4 } else { 0 }
+        if need == 0 { return "invalid utf-8 sequence of 1 bytes from index $i" }
+        let k: u64 = 1
+        while k < need {
+            if i + k >= bytes.len() { return "incomplete utf-8 byte sequence from index $i" }
+            let c = bytes[i + k]
+            let lo: u8 = if k == 1 && b == 0xE0 { 0xA0 } else if k == 1 && b == 0xF0 { 0x90 } else { 0x80 }
+            let hi: u8 = if k == 1 && b == 0xED { 0x9F } else if k == 1 && b == 0xF4 { 0x8F } else { 0xBF }
+            if c < lo || c > hi { return "invalid utf-8 sequence of $k bytes from index $i" }
+            k += 1
+        }
+        i += need
+    }
+    ""
+}
+
+priv fn input(mut app: App, text: Option<str>, file: Option<str>, cap: u64) -> str needs { std.sys.Host } fails { Exit } {
+    let result: Result<str, str> = match text {
+        .Some(t) => if t.len() <= cap { .Ok(t.clone()) } else { .Err("text exceeds $cap bytes") }
+        .None => match file {
+            .Some(path) => if path != "-" {
+                let got: Result<Capped, std.sys.IoError> = try read_capped(path, cap)
+                match got {
+                    .Err(e) => .Err(io_text(e))
+                    .Ok(read) => if read.truncated {
+                        .Err("file exceeds $cap bytes")
+                    } else {
+                        match utf8(read.bytes) {
+                            .Some(t) => .Ok(t.clone())
+                            .None => .Err(utf8_error_text(read.bytes))
+                        }
+                    }
+                }
+            } else {
+                read_capped_stdin(cap)
+            }
+            .None => read_capped_stdin(cap)
+        }
+    }
+    match result {
+        .Ok(t) => t.clone()
+        .Err(message) => fail app.usage(message, ["forgectl", "session", "--help"])
+    }
+}
+
+priv fn acked(mut app: App, mut client: Client, req: proto.Request) needs { std.sys.Host } fails { Exit } {
+    let a = call(mut app, mut client, req, true)?
+    app.print_ok(flatten(a.body))
+}
+
+priv fn role_of(name: str) -> proto.SessionRole {
+    match name {
+        "orchestrator" => .Orchestrator
+        "planner" => .Planner
+        "researcher" => .Researcher
+        "executor" => .Executor
+        "reviewer" => .Reviewer
+        "tester" => .Tester
+        _ => .Generic
+    }
+}
+
+pub fn session_dispatch(mut app: App, mut client: Client, m: Matches) needs { std.sys.Host } fails { Exit } {
+    let sub: str = m.path.get_cloned(1) ?? ""
+    match sub {
+        "spawn" => {
+            let spawned = spawn(mut app, mut client, spawn_args(m))?
+            app.print_ok(spawned)
+        }
+        "shell" => shell(mut app, mut client, placement_of(m))?
+        "list" => {
+            let store = load_store(mut app, mut client)?
+            let project: Option<proto.Id> = match m.get("project") {
+                .Some(raw) => .Some(place_project(mut app, store, raw)?)
+                .None => .None
+            }
+            let wanted: Option<Vec<str>> = match m.get("profile") {
+                .Some(raw) => .Some(accounts(mut app, store, raw)?)
+                .None => .None
+            }
+            let kind: Option<str> = match m.get("kind") {
+                .Some(k) => .Some(match k { "agent" => "Agent", "shell" => "Shell", "editor" => "Editor", _ => "Task" })
+                .None => .None
+            }
+            let active = m.flag("active")
+            let shown: Vec<J> = []
+            for s in store.list("sessions") {
+                let by_kind = match kind {
+                    .Some(k) => s.str_at("kind") == .Some(k.clone())
+                    .None => true
+                }
+                let by_active = !active || state_is_active(s.at("state"))
+                let by_project = match project {
+                    .Some(id) => match project_for(store, s) {
+                        .Some(p) => id_eq(p.at("id"), id)
+                        .None => false
+                    }
+                    .None => true
+                }
+                let by_account = match wanted {
+                    .Some(list) => s.str_at("kind") == .Some("Agent") && list.contains(s.at("agent_profile_id").compact())
+                    .None => true
+                }
+                if by_kind && by_active && by_project && by_account { shown.push(candidate(store, s)) }
+            }
+            app.print_ok(jobj([jf("sessions", .Arr(shown))]))
+        }
+        "show" => {
+            let store = load_store(mut app, mut client)?
+            let s = resolve_session_json(mut app, store, m.get("session") ?? "")?
+            let value = s.clone()
+            value.set("profile", profile_json(store, s.at("agent_profile_id")))
+            app.print_ok(value)
+        }
+        "external" => {
+            let store = load_store(mut app, mut client)?
+            if m.path.get_cloned(2) == .Some("list") {
+                let project: Option<proto.Id> = match m.get("project") {
+                    .Some(raw) => .Some(place_project(mut app, store, raw)?)
+                    .None => .None
+                }
+                let wanted: Option<Vec<str>> = match m.get("profile") {
+                    .Some(raw) => .Some(accounts(mut app, store, raw)?)
+                    .None => .None
+                }
+                let provider = m.get("provider")
+                let shown: Vec<J> = []
+                for run in external_runs(mut app, mut client, project)? {
+                    let by_provider = match provider {
+                        .Some(p) => ascii_eq_ignore_case(run.str_at("provider") ?? "", p)
+                        .None => true
+                    }
+                    let by_account = match wanted {
+                        .Some(list) => list.contains(run.at("profile_id").compact())
+                        .None => true
+                    }
+                    if by_provider && by_account { shown.push(external_json(store, run)) }
+                }
+                app.print_ok(jobj([jf("external_sessions", .Arr(shown))]))
+                return
+            }
+            let run = resolve_external(mut app, mut client, store, m.get("session") ?? "", m.get("provider"), m.get("profile"))?
+            let max_turns: Option<u32> = match m.u64_of("turns") { .Some(n) => .Some(n.to_u32()), .None => .None }
+            let max_bytes: Option<u32> = match m.u64_of("max_bytes") { .Some(n) => .Some(n.to_u32()), .None => .None }
+            let a = call(mut app, mut client, .GetExternalTranscript {
+                session_id: run.str_at("session_id") ?? ""
+                provider: run.str_at("provider") ?? ""
+                profile_id: j_id(run.at("profile_id"))
+                max_turns
+                max_bytes
+            }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "adopt" => {
+            let store = load_store(mut app, mut client)?
+            let run = resolve_external(mut app, mut client, store, m.get("session") ?? "", m.get("provider"), m.get("profile"))?
+            let adopted = external_json(store, run)
+            let a = call(mut app, mut client, .AdoptExternalSession {
+                session_id: run.str_at("session_id") ?? ""
+                provider: run.str_at("provider") ?? ""
+                profile_id: j_id(run.at("profile_id"))
+                title: m.get("name")
+                force: m.flag("force")
+            }, true)?
+            let (kind, body) = event_kind(a.body)
+            if kind != "SessionCreated" {
+                fail app.fail(1, "internal", "unexpected adopt response", jobj([]), [])
+            }
+            app.print_ok(jobj([jf("session_id", body.at("session_id")), jf("terminal_id", body.at("terminal_id")), jf("adopted", adopted)]))
+        }
+        "read" => {
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            let max_lines: Option<u32> = match m.u64_of("lines") { .Some(n) => .Some(n.to_u32()), .None => .None }
+            let max_bytes: Option<u32> = match m.u64_of("max_bytes") { .Some(n) => .Some(n.to_u32()), .None => .None }
+            let a = call(mut app, mut client, .GetSessionTranscript { session_id: id, max_lines, max_bytes }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "changes" => {
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            let a = call(mut app, mut client, .GetSessionChanges { session_id: id }, false)?
+            app.print_ok(flatten(a.body))
+        }
+        "kill" => {
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            acked(mut app, mut client, .KillSession { session_id: id })?
+        }
+        "restart" => {
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            acked(mut app, mut client, .RestartSession { session_id: id })?
+        }
+        "close" => {
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            acked(mut app, mut client, .CloseSession { session_id: id })?
+        }
+        "signal" => {
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            let signal: proto.Signal = match m.get("signal") ?? "" {
+                "int" => .SigInt
+                "term" => .SigTerm
+                "hup" => .SigHup
+                _ => .SigKill
+            }
+            acked(mut app, mut client, .SendSignal { session_id: id, signal, foreground: m.flag("foreground") })?
+        }
+        "rename" => {
+            let title = (m.get("title") ?? "").trim()
+            if title.is_empty() { fail app.usage("title cannot be empty", ["forgectl", "session", "rename", "--help"]) }
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            acked(mut app, mut client, .RenameSession { session_id: id, title: .Some(title) })?
+        }
+        "send" => {
+            let text = input(mut app, m.get("text"), m.get("file"), MAX_INPUT_BYTES)?
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            let when: proto.PromptDelivery = if m.flag("now") { .Now } else if m.flag("queue") { .Queue } else { .IfIdle }
+            let a = call(mut app, mut client, .SendSessionPrompt { caller_session_id: env_session(), session_id: id, text, submit: !m.flag("no_submit"), when }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "exec" => {
+            let raw = input(mut app, m.get("text"), .None, MAX_INPUT_BYTES)?
+            let command: str = raw.clone()
+            if raw.ends_with("\n") {
+                command = raw[0..raw.len() - 1].clone()
+                if command.ends_with("\r") { command = command[0..command.len() - 1].clone() }
+            }
+            let id = resolve_session(mut app, mut client, m.get("session") ?? "")?
+            let a = call(mut app, mut client, .SendShellCommand { caller_session_id: env_session(), session_id: id, command }, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "subscribe" | "unsubscribe" | "subscriptions" => {
+            let .Some(caller_session_id) = env_session() else { fail app.usage("subscriptions require FORGE_SESSION_ID", ["forgectl", "session", "--help"]) }
+            let request: proto.Request = match sub {
+                "subscribe" => {
+                    let events: Vec<proto.SessionEvent> = []
+                    for state in m.all("for") {
+                        let event: proto.SessionEvent = match state { "idle" => .Idle, "waiting" => .Waiting, _ => .Exit }
+                        if !events.contains(event) { events.push(event) }
+                    }
+                    let store = load_store(mut app, mut client)?
+                    let target = resolve_session_json(mut app, store, m.get("session") ?? "")?
+                    .SubscribeSession { caller_session_id, session_id: j_id(target.at("id")) ?? proto.Id.none(), events }
+                }
+                "unsubscribe" => {
+                    let store = load_store(mut app, mut client)?
+                    let target = resolve_session_json(mut app, store, m.get("session") ?? "")?
+                    .UnsubscribeSession { caller_session_id, session_id: j_id(target.at("id")) ?? proto.Id.none() }
+                }
+                _ => .ListSessionSubscriptions { caller_session_id }
+            }
+            let a = call(mut app, mut client, request, true)?
+            app.print_ok(flatten(a.body))
+        }
+        "wait" => session_wait(mut app, mut client, m.get("session") ?? "", m.all("for"), m.get("local.timeout"))?
+        "watch" => session_watch(mut app, mut client, m.all("sessions"), m.get("project"), m.get("local.timeout"))?
+        _ => ()
+    }
+}
+
+// ---- Launching
+
+pub struct Placement {
+    pub project: Option<str> = .None
+    pub workspace: Option<str> = .None
+    pub worktree: Option<str> = .None
+    pub base: Option<str> = .None
+    pub name: Option<str> = .None
+    pub role: str = "generic"
+    pub parent: Option<str> = .None
+}
+
+pub struct SpawnArgs {
+    pub placement: Placement
+    pub provider: Option<str> = .None
+    pub profile: Option<str> = .None
+    pub prompt: Option<str> = .None
+    pub prompt_file: Option<str> = .None
+    pub context: Option<str> = .None
+    pub context_file: Option<str> = .None
+    pub read_only: bool = false
+    pub model: Option<str> = .None
+    pub effort: Option<str> = .None
+    pub resume: Option<str> = .None
+}
+
+priv fn placement_of(m: Matches) -> Placement {
+    Placement { project: m.get("project"), workspace: m.get("workspace"), worktree: m.get("worktree"), base: m.get("base"), name: m.get("name"), role: m.get("role") ?? "generic", parent: m.get("parent") }
+}
+
+priv fn spawn_args(m: Matches) -> SpawnArgs {
+    SpawnArgs {
+        placement: placement_of(m)
+        provider: m.get("provider")
+        profile: m.get("profile")
+        prompt: m.get("prompt")
+        prompt_file: m.get("prompt_file")
+        context: m.get("context")
+        context_file: m.get("context_file")
+        read_only: m.flag("read_only")
+        model: m.get("model")
+        effort: m.get("effort")
+        resume: m.get("resume")
+    }
+}
+
+priv struct Target {
+    project: J
+    default_workspace: Option<str>
+    caller: Option<J>
+    title: Option<str>
+    role: proto.SessionRole
+    parent: Option<proto.Id>
+}
+
+/// Every check that needs no daemon round trip, so a refusal never leaves a worktree behind.
+priv fn target(mut app: App, store: J, placement: Placement, help: [str]) -> Target needs { std.sys.Host } fails { Exit } {
+    let title: Option<str> = match placement.name {
+        .Some(n) => .Some(n.trim())
+        .None => .None
+    }
+    if title == .Some("") { fail app.usage("name cannot be empty", help) }
+    let me = caller(mut app, store, help)?
+    let project: J = .Null
+    let default_workspace: Option<str> = .None
+    match placement.project {
+        .Some(raw) => project = place_project_json(mut app, store, raw)?
+        .None => match me {
+            .Some(c) => {
+                let .Some(p) = project_for(store, c) else { fail app.usage("the calling session has no project; pass --project", help) }
+                project = p.clone()
+                default_workspace = c.str_at("workspace_id")
+            }
+            .None => fail app.usage("pass --project, or run inside a Forge session", help)
+        }
+    }
+    let project_id = j_id(project.at("id"))
+    if placement.workspace is .Some(raw) {
+        let _ = place_workspace(mut app, store, project_id, .Some(raw.clone()))?
+    }
+    let parent: Option<proto.Id> = match placement.parent {
+        .None => .None
+        .Some(raw) => if raw == "self" {
+            match env_session() {
+                .Some(id) => .Some(id)
+                .None => fail app.usage("--parent self needs FORGE_SESSION_ID", help)
+            }
+        } else {
+            let s = resolve_session_json(mut app, store, raw)?
+            j_id(s.at("id"))
+        }
+    }
+    Target { project, default_workspace, caller: me, title, role: role_of(placement.role), parent }
+}
+
+priv fn checkout(mut app: App, mut client: Client, store: J, t: Target, placement: Placement) -> (J, bool) needs { std.sys.Host } fails { Exit } {
+    let project_id = j_id(t.project.at("id")) ?? proto.Id.none()
+    match placement.worktree {
+        .Some(branch) => (create_worktree(mut app, mut client, project_id, branch, placement.base)?, true)
+        .None => {
+            let raw: Option<str> = match placement.workspace {
+                .Some(w) => .Some(w.clone())
+                .None => t.default_workspace.clone()
+            }
+            (place_workspace(mut app, store, .Some(project_id), raw)?, false)
+        }
+    }
+}
+
+/// A launch that fails after creating a worktree names it, so the caller can remove it.
+priv fn created(mut app: App, mut client: Client, req: proto.Request, workspace: J, worktree: bool) -> (J, J) needs { std.sys.Host } fails { Exit } {
+    let extra: J = .Null
+    let hint: Vec<Vec<str>> = []
+    if worktree {
+        extra = jobj([jf("worktree_created", workspace.clone())])
+        hint = next1(["forgectl", "workspace", "remove", workspace.str_at("id") ?? ""])
+    }
+    let a = call_with(mut app, mut client, req, true, extra, hint)?
+    let (kind, body) = event_kind(a.body)
+    if kind != "SessionCreated" { fail app.fail(1, "internal", "unexpected spawn response", extra, hint) }
+    (body.at("session_id"), body.at("terminal_id"))
+}
+
+pub fn spawn(mut app: App, mut client: Client, args: SpawnArgs) -> J needs { std.sys.Host } fails { Exit } {
+    let help = ["forgectl", "session", "spawn", "--help"]
+    if args.prompt_file == .Some("-") && args.context_file == .Some("-") {
+        fail app.usage("only one of --prompt-file and --context-file can read stdin", help)
+    }
+    let prompt: Option<str> = .None
+    if args.prompt.is_some() || args.prompt_file.is_some() {
+        prompt = .Some(input(mut app, args.prompt, args.prompt_file, MAX_LAUNCH_PROMPT_BYTES)?)
+    }
+    let context: Option<str> = .None
+    if args.context.is_some() || args.context_file.is_some() {
+        context = .Some(input(mut app, args.context, args.context_file, MAX_LAUNCH_PROMPT_BYTES)?)
+    }
+    let store = load_store(mut app, mut client)?
+    let t = target(mut app, store, args.placement, help)?
+    let full = launch_prompt(prompt, context, t.caller)
+    if full is .Some(p) && p.len() > MAX_LAUNCH_PROMPT_BYTES {
+        fail app.usage("prompt and context exceed $MAX_LAUNCH_PROMPT_BYTES bytes together", help)
+    }
+    let provider: str = ""
+    let inherited = false
+    match args.provider {
+        .Some(raw) => provider = raw.clone()
+        .None => {
+            let from_caller: Option<str> = match t.caller {
+                .Some(c) => c.str_at("agent_provider_id")
+                .None => .None
+            }
+            match from_caller {
+                .Some(p) => {
+                    provider = p.clone()
+                    inherited = true
+                }
+                .None => fail app.usage("pass --provider, or run inside a Forge agent session", help)
+            }
+        }
+    }
+    let profile: Option<proto.Id> = match args.profile {
+        .None => if inherited {
+            match t.caller {
+                .Some(c) => j_id(c.at("agent_profile_id"))
+                .None => .None
+            }
+        } else { .None }
+        .Some(raw) => {
+            let found: Option<proto.Id> = .None
+            for p in store.list("agent_profiles") {
+                if p.str_at("provider_id") == .Some(provider.clone()) && (p.str_at("id") == .Some(raw.clone()) || ascii_eq_ignore_case(p.str_at("name") ?? "", raw)) {
+                    found = j_id(p.at("id"))
+                    break
+                }
+            }
+            match found {
+                .Some(id) => .Some(id)
+                .None => fail app.fail(4, "not_found", "profile not found for provider", jobj([]), [])
+            }
+        }
+    }
+    let descriptor: J = .Null
+    for p in store.list("providers") {
+        if p.at("descriptor").str_at("id") == .Some(provider.clone()) {
+            descriptor = p.at("descriptor")
+            break
+        }
+    }
+    if descriptor.is_null() {
+        fail app.fail(4, "not_found", "provider not found", jobj([]), next1(["forgectl", "providers"]))
+    }
+    let caps = descriptor.at("capabilities")
+    let unsupported: str = if args.read_only && caps.at("supports_review").as_bool() != .Some(true) {
+        "provider has no read-only launch mode"
+    } else if args.resume.is_some() && caps.at("supports_resume").as_bool() != .Some(true) {
+        "provider cannot resume a conversation"
+    } else if (args.model.is_some() && descriptor.at("model").is_null()) || (args.effort.is_some() && descriptor.at("effort").is_null()) {
+        "provider does not support model/effort selection"
+    } else {
+        ""
+    }
+    if !unsupported.is_empty() { fail app.fail(1, "invalid_request", unsupported, jobj([]), []) }
+    let (workspace, worktree) = checkout(mut app, mut client, store, t, args.placement)?
+    let (session_id, terminal_id) = created(mut app, mut client, .CreateAgentSession {
+        workspace_id: j_id(workspace.at("id")) ?? proto.Id.none()
+        provider_id: provider.clone()
+        profile_id: profile
+        parent: t.parent
+        role: t.role.clone()
+        resume: args.resume.clone()
+        initial_prompt: full.clone()
+        read_only: args.read_only
+        model: args.model.clone()
+        effort: args.effort.clone()
+        title: t.title.clone()
+    }, workspace, worktree)?
+    jobj([
+        jf("session_id", session_id)
+        jf("terminal_id", terminal_id)
+        jf("project", t.project.clone())
+        jf("workspace", workspace_json(store, workspace))
+        jf("title", jopt_str(t.title))
+        jf("provider", jstr(provider))
+        jf("profile", jopt_id(profile))
+        jf("role", to_json(t.role))
+        jf("parent", jopt_id(t.parent))
+        jf("spawned_by", jopt_id(env_session()))
+    ])
+}
+
+/// The context follows the task under a heading naming who handed it over.
+pub fn launch_prompt(prompt: Option<str>, context: Option<str>, from: Option<J>) -> Option<str> {
+    let .Some(text) = context else { return prompt.clone() }
+    let who: str = match from {
+        .Some(c) => "Forge session \"${title_of(c, "session")}\" (${c.str_at("id") ?? ""})"
+        .None => "the caller"
+    }
+    let handover = "Context handed over from $who:\n\n$text"
+    match prompt {
+        .Some(p) => .Some("$p\n\n$handover")
+        .None => .Some(handover)
+    }
+}
+
+priv fn shell(mut app: App, mut client: Client, placement: Placement) needs { std.sys.Host } fails { Exit } {
+    let help = ["forgectl", "session", "shell", "--help"]
+    let store = load_store(mut app, mut client)?
+    let t = target(mut app, store, placement, help)?
+    let (workspace, worktree) = checkout(mut app, mut client, store, t, placement)?
+    let (session_id, terminal_id) = created(mut app, mut client, .CreateShellSession {
+        workspace_id: j_id(workspace.at("id")) ?? proto.Id.none()
+        parent: t.parent
+        role: t.role.clone()
+        title: t.title.clone()
+    }, workspace, worktree)?
+    app.print_ok(jobj([
+        jf("session_id", session_id)
+        jf("terminal_id", terminal_id)
+        jf("project", t.project.clone())
+        jf("workspace", workspace_json(store, workspace))
+        jf("title", jopt_str(t.title))
+        jf("kind", jstr("shell"))
+        jf("role", to_json(t.role))
+        jf("parent", jopt_id(t.parent))
+        jf("spawned_by", jopt_id(env_session()))
+    ]))
+}
+
+priv fn create_worktree(mut app: App, mut client: Client, project: proto.Id, branch: str, base: Option<str>) -> J needs { std.sys.Host } fails { Exit } {
+    let _ = call(mut app, mut client, .CreateWorktree { project_id: project, branch: branch.clone(), base: base.clone(), name: .None }, true)?
+    let woke = await_event(mut app, mut client, after_ns(app.timeout_ns), { e =>
+        let (kind, body) = event_kind(e)
+        kind == "WorkspaceCreated" && id_eq(body.at("project_id"), project) && body.str_at("branch") == .Some(branch.clone())
+    })?
+    match woke {
+        .Some(e) => event_kind(e).1
+        .None => fail app.fail(3, "unreachable", "worktree creation was acknowledged but not observed", jobj([jf("uncertain", .Bool(true))]), next1(["forgectl", "workspace", "list"]))
+    }
+}
+
+// ---- Waiting on sessions
+
+/// RFC 3339 timestamps in UTC, compared as instants.
+pub fn ts_cmp(a: str, b: str) -> Ordering {
+    let head_a: str = if a.len() >= 19 { a[0..19].clone() } else { a.clone() }
+    let head_b: str = if b.len() >= 19 { b[0..19].clone() } else { b.clone() }
+    if head_a != head_b { return head_a.cmp(head_b) }
+    nanos_of(a).cmp(nanos_of(b))
+}
+
+priv fn nanos_of(t: str) -> u64 {
+    if t.len() <= 19 || t.byte(19) != '.' { return 0 }
+    let n: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 20
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+        if digits < 9 {
+            n = n * 10 + (t.byte(i) - '0').to_u64()
+            digits += 1
+        }
+        i += 1
+    }
+    while digits < 9 {
+        n = n * 10
+        digits += 1
+    }
+    n
+}
+
+/// Events queued before the snapshot only count when they are newer than its activity clock.
+priv fn observe(id: str, e: J, mut current: J, mut removed: bool) -> bool {
+    let (kind, body) = event_kind(e)
+    if kind == "SessionUpdated" && body.str_at("id") == .Some(id.clone()) {
+        let since = body.at("activity").str_at("since") ?? ""
+        let have = current.at("activity").str_at("since") ?? ""
+        if ts_cmp(since, have) != .Less {
+            current = body.clone()
+            return true
+        }
+    }
+    if kind == "SessionRemoved" && body.str_at("session_id") == .Some(id.clone()) {
+        removed = true
+        return true
+    }
+    false
+}
+
+priv fn session_wait(mut app: App, mut client: Client, raw: str, states: Vec<str>, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+    let help = ["forgectl", "session", "wait", "--help"]
+    let wanted: Vec<str> = []
+    let exit = false
+    let change = false
+    let inbox: Option<proto.Id> = .None
+    for state in states {
+        match state {
+            "idle" | "waiting" | "working" => wanted.push(state.clone())
+            "exit" => exit = true
+            "change" => change = true
+            "message" => match env_session() {
+                .Some(id) => inbox = .Some(id)
+                .None => fail app.usage("message requires FORGE_SESSION_ID", help)
+            }
+            _ => fail app.usage("unknown activity", help)
+        }
+    }
+    let deadline = after_ns(wait_budget(mut app, timeout, help)?)
+    let store = load_store(mut app, mut client)?
+    let session = resolve_session_json(mut app, store, raw)?
+    let id: str = session.str_at("id") ?? ""
+    let is_agent = session.str_at("kind") == .Some("Agent")
+    if !exit && !change && inbox.is_none() && !is_agent {
+        fail app.fail(5, "precondition_failed", "only agent sessions report activity; wait for exit instead", jobj([jf("session_id", session.at("id")), jf("kind", session.at("kind"))]), next1(["forgectl", "session", "wait", id, "--for", "exit"]))
+    }
+    if inbox.is_some() {
+        let _ = call(mut app, mut client, .WatchInbox { session_id: inbox, run_id: .None }, false)?
+    }
+    let check_mail = inbox.is_some()
+    let current = session.clone()
+    let removed = false
+    loop {
+        if check_mail {
+            check_mail = false
+            let a = call(mut app, mut client, .ReadInbox { session_id: inbox, run_id: .None, unread_only: true, limit: 50, ack: [] }, false)?
+            let (kind, body) = event_kind(a.body)
+            if kind == "Inbox" && !body.list("messages").is_empty() {
+                app.print_ok(jobj([jf("session_id", session.at("id")), jf("matched", jstr("message")), jf("inbox_session_id", jopt_id(inbox)), jf("messages", body.at("messages")), jf("more", body.at("more"))]))
+                return
+            }
+        }
+        if removed { fail app.fail(4, "not_found", "session removed", jobj([]), []) }
+        let state = current.at("state")
+        if state_is_terminal(state) {
+            if exit || change {
+                app.print_ok(jobj([jf("session_id", session.at("id")), jf("matched", jstr("exit")), jf("state", state), jf("activity", current.at("activity"))]))
+                return
+            }
+            fail app.fail(5, "precondition_failed", "session ended before wait condition", jobj([jf("session_id", session.at("id")), jf("state", state)]), [])
+        }
+        let activity = current.at("activity").str_at("state") ?? ""
+        if is_agent && wanted.contains(activity) {
+            app.print_ok(jobj([jf("session_id", session.at("id")), jf("matched", jstr(activity)), jf("state", state), jf("activity", current.at("activity"))]))
+            return
+        }
+        if change && (state.compact() != session.at("state").compact() || activity != (session.at("activity").str_at("state") ?? "")) {
+            app.print_ok(jobj([jf("session_id", session.at("id")), jf("matched", jstr("change")), jf("state", state), jf("activity", current.at("activity"))]))
+            return
+        }
+        let woke = false
+        while !woke {
+            match client.next_event(deadline) {
+                .Event(e) => {
+                    let (kind, body) = event_kind(e)
+                    check_mail = kind == "MailboxChanged" && inbox.is_some() && j_id(body.at("session_id")) == inbox
+                    woke = check_mail || observe(id, e, mut current, mut removed)
+                }
+                .Deadline => fail app.fail(124, "timeout", "session wait timed out", jobj([jf("session_id", session.at("id")), jf("activity", current.at("activity"))]), [])
+                .Closed => fail app.fail(3, "unreachable", "daemon disconnected", jobj([]), next1(["forgectl", "status"]))
+            }
+        }
+    }
+}
+
+priv fn session_watch(mut app: App, mut client: Client, refs: Vec<str>, project: Option<str>, timeout: Option<str>) needs { std.sys.Host } fails { Exit } {
+    let deadline = after_ns(wait_budget(mut app, timeout, ["forgectl", "session", "watch", "--help"])?)
+    let store = load_store(mut app, mut client)?
+    let project_id: Option<proto.Id> = match project {
+        .Some(raw) => .Some(place_project(mut app, store, raw)?)
+        .None => .None
+    }
+    let named: Vec<str> = []
+    for raw in refs {
+        let s = resolve_session_json(mut app, store, raw)?
+        named.push(s.str_at("id") ?? "")
+    }
+    let seen_ids: Vec<str> = []
+    let seen_marks: Vec<str> = []
+    for s in store.list("sessions") {
+        if !watch_follows(store, named, project_id, s) { continue }
+        seen_ids.push(s.str_at("id") ?? "")
+        seen_marks.push(watch_mark(s))
+        watch_line("snapshot", store, s)
+    }
+    let open: Vec<str> = []
+    for id in named {
+        if find_by_id(store.list("sessions"), jstr(id)) is .Some(s) {
+            if !state_is_terminal(s.at("state")) { open.push(id.clone()) }
+        }
+    }
+    loop {
+        if !named.is_empty() && open.is_empty() { return }
+        let done: Option<str> = .None
+        let woke = false
+        while !woke {
+            match client.next_event(deadline) {
+                .Event(e) => {
+                    let (kind, body) = event_kind(e)
+                    if (kind == "SessionCreated" || kind == "SessionUpdated") && watch_follows(store, named, project_id, body) {
+                        let id = body.str_at("id") ?? ""
+                        let mark = watch_mark(body)
+                        let at = seen_ids.find_index { s => s == id }
+                        let changed = match at {
+                            .Some(i) => seen_marks[i] != mark
+                            .None => true
+                        }
+                        if changed {
+                            match at {
+                                .Some(i) => seen_marks[i] = mark
+                                .None => {
+                                    seen_ids.push(id.clone())
+                                    seen_marks.push(mark)
+                                }
+                            }
+                            watch_line("updated", store, body)
+                        }
+                        if state_is_terminal(body.at("state")) { done = .Some(id) }
+                        woke = true
+                    } else if kind == "SessionRemoved" {
+                        let id = body.str_at("session_id") ?? ""
+                        if seen_ids.find_index({ s => s == id }) is .Some(i) {
+                            let _ = try seen_ids.remove(i)
+                            let _ = try seen_marks.remove(i)
+                            out_line(jobj([jf("event", jstr("removed")), jf("id", body.at("session_id"))]).compact())
+                            done = .Some(id)
+                            woke = true
+                        }
+                    }
+                }
+                .Deadline => fail app.fail(124, "timeout", "watch ended at its deadline", jobj([]), [])
+                .Closed => fail app.fail(3, "unreachable", "daemon disconnected", jobj([]), next1(["forgectl", "status"]))
+            }
+        }
+        if done is .Some(id) { open.retain { o => o != id } }
+    }
+}
+
+priv fn watch_follows(store: J, named: Vec<str>, project: Option<proto.Id>, s: J) -> bool {
+    if !named.is_empty() { return named.contains(s.str_at("id") ?? "") }
+    match project {
+        .None => true
+        .Some(id) => match project_for(store, s) {
+            .Some(p) => id_eq(p.at("id"), id)
+            .None => false
+        }
+    }
+}
+
+priv fn watch_mark(s: J) -> str { "${state_debug(s.at("state"))}|${s.at("activity").at("state").compact()}" }
+
+priv fn watch_line(event: str, store: J, s: J) needs { std.sys.Stdio } {
+    let value = candidate(store, s)
+    value.set("event", jstr(event))
+    out_line(value.compact())
+}

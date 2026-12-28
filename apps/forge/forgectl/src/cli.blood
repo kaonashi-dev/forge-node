@@ -263,7 +263,7 @@ pub fn parse_cli(root: CmdSpec, argv: Vec<str>) -> Parsed {
             let .Some(arg) = find_long(args, name) else {
                 return .Usage(unknown_long(cmd, path, args, m, order, token, name))
             }
-            let id = arg.key()
+            let id = store_key(arg, globals)
             if arg.kind == .Flag {
                 if attached is .Some(v) {
                     return .Usage(error_text("unexpected value '$v' for '${arg.display()}' found; no more were expected", .Some(usage_for(cmd, path, args, m, order, [])), []))
@@ -334,7 +334,7 @@ pub fn parse_cli(root: CmdSpec, argv: Vec<str>) -> Parsed {
             return .Usage(error_text("unexpected argument '$token' found", .Some(help_usage(cmd, path, args)), []))
         }
         let arg = pos[pos_at].clone()
-        let id = arg.key()
+        let id = store_key(arg, globals)
         let checked = check_values(arg, token)
         match checked {
             .Ok(parts) => {
@@ -377,6 +377,16 @@ pub fn parse_cli(root: CmdSpec, argv: Vec<str>) -> Parsed {
         }
     }
     .Run(m)
+}
+
+/// A subcommand's own argument named like a global keeps its value apart: `local.<id>`.
+priv fn store_key(a: ArgSpec, globals: Vec<ArgSpec>) -> str {
+    let id = a.key()
+    if a.global { return id }
+    for g in globals {
+        if g.key() == id { return "local.$id" }
+    }
+    id
 }
 
 priv fn starts_known_flag(args: Vec<ArgSpec>, token: str) -> bool {

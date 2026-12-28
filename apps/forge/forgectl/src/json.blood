@@ -1,7 +1,7 @@
 namespace forgectl
 
-// JSON as serde_json prints it with `preserve_order`: objects keep insertion order, numbers keep
-// the text serde_json would write for them.
+// JSON as forgectl's serde_json prints a `Value`: built without `preserve_order`, so an object's
+// keys come out sorted, and numbers keep the text serde_json would write for them.
 
 pub enum J {
     Null
@@ -211,8 +211,10 @@ priv fn write_compact(j: J, mut out: std.bytes.Bytes) {
         }
         .Obj(fields) => {
             out.push_byte('{')
-            for i in 0..fields.len() {
-                if i > 0 { out.push_byte(',') }
+            let order = key_order(fields)
+            for k in 0..order.len() {
+                let i = order[k]
+                if k > 0 { out.push_byte(',') }
                 write_escaped(fields[i].key, mut out)
                 out.push_byte(':')
                 write_compact(fields[i].value, mut out)
@@ -250,8 +252,10 @@ priv fn write_pretty(j: J, mut out: std.bytes.Bytes, depth: u64) {
                 return
             }
             out.push_byte('{')
-            for i in 0..fields.len() {
-                if i > 0 { out.push_byte(',') }
+            let order = key_order(fields)
+            for k in 0..order.len() {
+                let i = order[k]
+                if k > 0 { out.push_byte(',') }
                 out.push_byte('\n')
                 indent(mut out, depth + 1)
                 write_escaped(fields[i].key, mut out)
@@ -264,6 +268,14 @@ priv fn write_pretty(j: J, mut out: std.bytes.Bytes, depth: u64) {
         }
         _ => write_compact(j, mut out)
     }
+}
+
+/// `BTreeMap<String, _>` order.
+priv fn key_order(fields: Vec<JField>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..fields.len() { order.push(i) }
+    order.sort_by { a, b => fields[a].key.cmp(fields[b].key) }
+    order
 }
 
 const HEX_DIGITS: str = "0123456789abcdef"

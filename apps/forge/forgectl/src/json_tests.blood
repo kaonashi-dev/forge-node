@@ -14,8 +14,8 @@ test "floats print as ryu does" {
     assert ryu_text(f.to_f64()) == "0.10000000149011612"
 }
 
-test "compact and pretty match serde_json" {
-    let v = jobj([jf("a", ju64(1)), jf("b", .Arr([jstr("x\n\"y\u{1}"), .Null])), jf("c", jobj([])), jf("d", .Arr([]))])
+test "objects print with sorted keys, as serde_json's BTreeMap does" {
+    let v = jobj([jf("d", .Arr([])), jf("a", ju64(1)), jf("b", .Arr([jstr("x\n\"y\u{1}"), .Null])), jf("c", jobj([]))])
     assert v.compact() == "{\"a\":1,\"b\":[\"x\\n\\\"y\\u0001\",null],\"c\":{},\"d\":[]}"
     assert v.pretty() == "{\n  \"a\": 1,\n  \"b\": [\n    \"x\\n\\\"y\\u0001\",\n    null\n  ],\n  \"c\": {},\n  \"d\": []\n}"
 }
@@ -30,6 +30,8 @@ test "set keeps an existing key's place" {
     v.set("a", jstr("x"))
     v.set("c", .Null)
     assert v.compact() == "{\"a\":\"x\",\"b\":2,\"c\":null}"
+    v.set("B", .Null)
+    assert v.compact() == "{\"B\":null,\"a\":\"x\",\"b\":2,\"c\":null}"
 }
 
 test "msgpack transcodes ids, keys and variants" {
@@ -47,5 +49,5 @@ test "msgpack transcodes ids, keys and variants" {
     let bytes = w.finish()
     let d = msgpack.Doc.decode(bytes)?
     let v = J.from_msgpack(d, d.root())
-    assert v.compact() == "{\"id\":\"01020304-0506-0708-090a-0b0c0d0e0f10\",\"7\":[\"Ack\"],\"f\":0.5}"
+    assert v.compact() == "{\"7\":[\"Ack\"],\"f\":0.5,\"id\":\"01020304-0506-0708-090a-0b0c0d0e0f10\"}"
 }
