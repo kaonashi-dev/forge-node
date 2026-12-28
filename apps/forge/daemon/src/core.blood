@@ -113,6 +113,8 @@ pub linear struct Core {
     pub timers: Vec<Timer> = []
     pub jobs: Jobs
     pub stop_requested: bool = false
+    /// A factory reset is stopping sessions; every other request is refused until it ends.
+    pub resetting: bool = false
     pub stop_reason: str = ""
     /// The daemon's own executable, whose directory sessions find on `PATH`.
     pub exe_dir: Option<str> = .None

@@ -289,7 +289,7 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .ProjectInspected { reply, inspected, group } => core.on_project_inspected(reply, move inspected, group)
         .ProjectRefreshed { reply, project_id, git_root, statuses } => core.on_project_refreshed(reply, project_id, git_root, move statuses)
         .StatusRead { reply, workspace_id, status } => core.on_status_read(reply, workspace_id, status)
-        .Killed { reply, then } => core.on_killed(reply, then)
+        .Killed { reply, then, failed } => core.on_killed(reply, then, failed)
         .Answered { reply, body, workspace_id, changed } => core.on_answered(reply, move body, workspace_id, move changed)
     }
 }

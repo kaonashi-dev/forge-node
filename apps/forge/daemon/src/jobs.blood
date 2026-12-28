@@ -35,6 +35,8 @@ pub linear enum Job {
 @derive(Eq, Show)
 pub enum AfterKill {
     RemoveProject { project_id: proto.Id, git_root: Option<str>, managed: Vec<str> }
+    /// Managed worktrees to force-remove, each with its repository when it still has one.
+    FactoryReset { worktrees: Vec<(str, Option<str>)> }
 }
 
 pub linear enum Done {
@@ -45,7 +47,7 @@ pub linear enum Done {
     ProjectInspected { reply: Reply, inspected: Result<Inspected, proto.ProtocolError>, group: Option<proto.Id> }
     ProjectRefreshed { reply: Reply, project_id: proto.Id, git_root: Option<str>, statuses: Vec<(proto.Id, git.RepoStatus)> }
     StatusRead { reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus> }
-    Killed { reply: Reply, then: AfterKill }
+    Killed { reply: Reply, then: AfterKill, failed: u64 }
     /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
     Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
 }
@@ -174,10 +176,26 @@ pub fn run_job(move job: Job, log: Log) -> Done needs { std.sys.Fs, std.sys.Cloc
         }
         .KillGroups { reply, groups, grace_ns, then } => {
             kill_groups_blocking(groups, grace_ns, log)
-            if then is .RemoveProject { git_root: .Some(root), managed, .. } {
-                for path in managed { let _ = try git.remove(root, path, .Yes) }
+            let failed: u64 = 0
+            match then {
+                .RemoveProject { git_root: .Some(root), managed, .. } => {
+                    for path in managed { let _ = try git.remove(root, path, .Yes) }
+                }
+                .FactoryReset { worktrees } => {
+                    for wt in worktrees {
+                        let removed = match wt.1 {
+                            .Some(root) => (try git.remove(root, wt.0, .Yes)).is_ok()
+                            .None => false
+                        }
+                        if !removed {
+                            log.warn("factory reset could not remove a managed worktree")
+                            failed += 1
+                        }
+                    }
+                }
+                _ => {}
             }
-            .Killed { reply, then }
+            .Killed { reply, then, failed }
         }
         .Files { reply, workspace_id, root, op } => {
             let (body, changed) = run_file_op(workspace_id, root, move op)

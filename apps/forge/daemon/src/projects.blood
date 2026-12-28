@@ -344,13 +344,55 @@ pub fn Core.remove_project(mut core: Core, reply: Reply, project_id: proto.Id, p
     .Later
 }
 
-pub fn Core.on_killed(mut core: Core, reply: Reply, then: AfterKill) needs { std.sys.Host, std.os.Libc } {
+pub fn Core.on_killed(mut core: Core, reply: Reply, then: AfterKill, failed: u64) needs { std.sys.Host, std.os.Libc } {
     match then {
         .RemoveProject { project_id, .. } => {
             let answer = core.drop_project(project_id)
             core.respond(reply, answer, true)
         }
+        .FactoryReset { .. } => {
+            let answer = core.finish_reset(failed)
+            core.respond(reply, answer, true)
+        }
     }
+}
+
+/// Every session is stopped and every managed worktree removed on a worker first; then the
+/// metadata goes in one transaction and every client is told to bootstrap again. Repository
+/// files, branches, `config.toml` and the logs stay.
+pub fn Core.factory_reset(mut core: Core, reply: Reply) -> Answer needs { pty.PtySys, std.os.Libc } {
+    if core.resetting { return .Now(.Err(proto.ProtocolError.conflict("factory reset is already in progress"))) }
+    let worktrees: Vec<(str, Option<str>)> = []
+    for w in core.workspaces.values_view() {
+        if w.managed_by_app {
+            let root: Option<str> = match core.projects.get_view(w.project_id) { .Some(p) => p.git_root.clone(), .None => .None }
+            worktrees.push((w.path.clone(), root))
+        }
+    }
+    let groups = core.kill_targets(.None)
+    if !core.jobs.submit(Job.KillGroups { reply, groups, grace_ns: core.config.kill_grace_ms * 1_000_000, then: .FactoryReset { worktrees } }) {
+        return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+    }
+    core.resetting = true
+    .Later
+}
+
+priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+    core.resetting = false
+    if (try core.db.reset()) is .Err(e) { return .Err(db_err(e)) }
+    core.project_groups.clear()
+    core.projects.clear()
+    core.workspaces.clear()
+    core.sessions.clear()
+    core.removing.clear()
+    core.status_checks.clear()
+    core.launches.clear()
+    core.restarting.clear()
+    core.broadcast(.FactoryReset)
+    if failed > 0 {
+        core.notice(.Warning, "factory reset completed, but $failed managed worktree(s) could not be removed; see the daemon log")
+    }
+    .Ok(.Ack)
 }
 
 /// Rows in foreign-key order (sessions, workspaces, project), then the caches, then the

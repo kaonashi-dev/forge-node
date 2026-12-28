@@ -42,7 +42,11 @@ pub fn Core.handle(mut core: Core, reply: Reply, move request: proto.Request) ne
 }
 
 pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
+    if core.resetting && !(request is .FactoryReset) {
+        return .Now(.Err(proto.ProtocolError.conflict("factory reset is in progress")))
+    }
     match move request {
+        .FactoryReset => core.factory_reset(reply)
         .GetSnapshot => .Now(.Ok(core.snapshot()))
         .GetStats => .Now(.Ok(.DaemonStats(core.stats())))
         .GetPaths => .Now(.Ok(core.paths_response()))
