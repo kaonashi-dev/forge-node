@@ -74,6 +74,21 @@ pub enum Req {
     CopyPath { workspace: Id, from: str, to: str }
     DeletePath { workspace: Id, path: str }
     ReadImage { workspace: Id, path: str }
+    /// Opens a file in an editor session of the daemon, at a line counted from 1.
+    OpenEditor { workspace: Id, path: str, line: Option<u64>, autosave: bool }
+    /// The lines the pane shows, overscan included; the editor answers with a frame.
+    EditorView { session: Id, first: u64, count: u64 }
+    EditorInput { session: Id, events: Vec<EdInput> }
+    /// Moves the caret of a live editor session to a line counted from 1.
+    RevealEditor { session: Id, line: u64 }
+    EditorFind { session: Id, command: EdFind }
+    EditorAutosave { session: Id, on: bool }
+    /// Both sides of a save the daemon refused.
+    EditorConflict { session: Id }
+    /// The buffer takes the disk's text, dropping the draft.
+    TakeDisk { session: Id }
+    /// The draft is written over the disk's text.
+    KeepMine { session: Id }
     /// `kind` is a `domain::SearchKind` variant: "Name", "Content" or "Definition".
     Search { workspace: Id, query: str, kind: str, limit: u64 }
     WatchFiles { workspace: Id, directories: Vec<str> }
@@ -288,6 +303,49 @@ priv fn Enc.action(mut e: Enc, a: ProjectAction) {
     }
     e.uint("position", a.position)
     e.str_field("created_at", a.created_at)
+}
+
+priv fn Enc.ed_key(mut e: Enc, key: EdKey) {
+    match key {
+        .Char(c) => { e.w.write_map_len(1); e.str_field("Char", std.text.from_scalar(c)) }
+        .Function(n) => { e.w.write_map_len(1); e.uint("Function", n.to_u64()) }
+        .Enter => e.text("Enter")
+        .Tab => e.text("Tab")
+        .Backspace => e.text("Backspace")
+        .Delete => e.text("Delete")
+        .Escape => e.text("Escape")
+        .Left => e.text("Left")
+        .Right => e.text("Right")
+        .Up => e.text("Up")
+        .Down => e.text("Down")
+        .Home => e.text("Home")
+        .End => e.text("End")
+        .PageUp => e.text("PageUp")
+        .PageDown => e.text("PageDown")
+        .Insert => e.text("Insert")
+    }
+}
+
+priv fn Enc.ed_input(mut e: Enc, x: EdInput) {
+    match x {
+        .Key { key, mods } => {
+            e.open("Key", 2)
+            e.text("key")
+            e.ed_key(key)
+            e.uint("modifiers", mods.to_u64())
+        }
+        .Text(text) => { e.w.write_map_len(1); e.str_field("Text", text) }
+        .Pointer { kind, line, column, mods } => {
+            e.open("Pointer", 4)
+            e.str_field("kind", match kind { .Down => "Down", .Drag => "Drag", .Up => "Up" })
+            e.uint("line", line)
+            e.uint("column", column)
+            e.uint("modifiers", mods.to_u64())
+        }
+        .Wheel(lines) => { e.open("Wheel", 1); e.text("lines"); e.w.write_int64(lines) }
+        .Focus(on) => { e.w.write_map_len(1); e.flag("Focus", on) }
+        .ToggleFold(line) => { e.open("ToggleFold", 1); e.uint("line", line) }
+    }
 }
 
 priv fn Enc.size(mut e: Enc, cols: u64, rows: u64) {
@@ -597,6 +655,58 @@ pub fn encode_request(id: u64, req: Req) -> Vec<u8> {
             e.id("workspace_id", workspace)
             e.str_field("path", path)
         }
+        .OpenEditor { workspace, path, line, autosave } => {
+            e.open("CreateEditorSession", 5)
+            e.id("workspace_id", workspace)
+            e.str_field("path", path)
+            match line { .Some(n) => e.uint("line", n), .None => e.nil("line") }
+            e.flag("read_only", false)
+            e.flag("autosave", autosave)
+        }
+        .EditorView { session, first, count } => {
+            e.open("SetEditorView", 3)
+            e.id("session_id", session)
+            e.uint("first_line", first)
+            e.uint("line_count", count)
+        }
+        .EditorInput { session, events } => {
+            e.open("SendEditorInput", 2)
+            e.id("session_id", session)
+            e.text("events")
+            e.w.write_array_len(events.len().to_u32())
+            for x in events { e.ed_input(x) }
+        }
+        .RevealEditor { session, line } => {
+            e.open("RevealInEditorSession", 3)
+            e.id("session_id", session)
+            e.uint("line", line)
+            e.nil("column")
+        }
+        .EditorFind { session, command } => {
+            e.open("EditorFind", 2)
+            e.id("session_id", session)
+            e.text("command")
+            match command {
+                .Set { pattern, case, word, regex } => {
+                    e.open("Set", 4)
+                    e.str_field("pattern", pattern)
+                    e.flag("case_sensitive", case)
+                    e.flag("whole_word", word)
+                    e.flag("regex", regex)
+                }
+                .Next => e.text("Next")
+                .Previous => e.text("Previous")
+                .Close => e.text("Close")
+            }
+        }
+        .EditorAutosave { session, on } => {
+            e.open("SetEditorAutosave", 2)
+            e.id("session_id", session)
+            e.flag("autosave", on)
+        }
+        .EditorConflict { session } => { e.open("GetEditorConflict", 1); e.id("session_id", session) }
+        .TakeDisk { session } => { e.open("ReloadEditorBuffer", 1); e.id("session_id", session) }
+        .KeepMine { session } => { e.open("OverwriteEditorBuffer", 1); e.id("session_id", session) }
         .Search { workspace, query, kind, limit } => {
             e.open("SearchFiles", 4)
             e.id("workspace_id", workspace)

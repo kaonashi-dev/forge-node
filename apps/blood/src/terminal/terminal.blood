@@ -300,7 +300,7 @@ const OPTION_TYPED: [str; 34] = [
     "¡", "™", "£", "¢", "∞", "§", "¶", "•", "ª", "º", "–", "≠", "å", "∫", "ç", "∂", "ƒ", "©", "˙", "∆", "˚", "¬", "µ", "ø", "π", "œ", "®", "ß", "†", "√", "∑", "≈", "¥", "Ω",
 ]
 
-priv fn option_key(text: str) -> Option<u32> {
+pub fn option_key(text: str) -> Option<u32> {
     for i in 0..OPTION_TYPED.len { if OPTION_TYPED[i] == text { return .Some(OPTION_KEYS.byte(i).to_u32()) } }
     .None
 }

@@ -1,0 +1,248 @@
+namespace forge
+
+// The window of lines a daemon editor session publishes, and what an editor session says of its
+// buffer. Columns are UTF-16 code units of a line's text, as the daemon counts them.
+
+/// The colour class of a run of text; one this client does not know paints plain.
+@derive(Copy, Eq, Show)
+pub enum EdScope { Plain, Comment, Keyword, Control, Text, Number, Type, Function, Property, Constant }
+
+@derive(Copy, Eq, Show)
+pub enum EdMark { None, Added, Modified, Deleted }
+
+@derive(Copy, Eq, Show)
+pub enum EdSeverity { None, Error, Warning, Info }
+
+@derive(Copy, Eq, Show)
+pub struct EdPlace { pub line: u64 = 0, pub column: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct EdRange { pub from: EdPlace, pub to: EdPlace }
+
+@derive(Copy, Eq, Show)
+pub enum EdDecoKind { Match, ActiveMatch, Bracket }
+
+@derive(Copy, Eq, Show)
+pub struct EdDeco { pub kind: EdDecoKind, pub range: EdRange }
+
+/// A run of a row's text: the byte it ends at, and its colour.
+@derive(Copy, Eq, Show)
+pub struct EdRun { pub end: u64, pub scope: EdScope }
+
+pub struct EdRow {
+    pub line: u64
+    /// Longer than the editor sends a row, and cut.
+    pub truncated: bool = false
+    pub text: str = ""
+    pub runs: Vec<EdRun> = []
+    pub mark: EdMark = .None
+    pub diagnostic: EdSeverity = .None
+    /// How many lines a fold here hides; none where no block starts.
+    pub fold: Option<u64> = .None
+}
+
+pub struct EdFrame {
+    pub buffer: u64 = 0
+    pub version: u64 = 0
+    pub first_line: u64 = 0
+    pub total_lines: u64 = 0
+    /// Lines every fold of the document hides, and the ones above `first_line`.
+    pub hidden_lines: u64 = 0
+    pub hidden_above: u64 = 0
+    pub rows: Vec<EdRow> = []
+    /// The window stopped short of what was asked, against the editor's budget.
+    pub clipped: bool = false
+    pub caret: EdPlace = EdPlace {}
+    pub selection: Vec<EdRange> = []
+    pub extra_carets: Vec<EdPlace> = []
+    pub decorations: Vec<EdDeco> = []
+}
+
+/// The find panel as the editor reports it.
+pub struct EdFindState {
+    /// Bumped by every open gesture, so the field takes the keyboard again.
+    pub focus: u64 = 0
+    pub pattern: str = ""
+    pub case: bool = false
+    pub word: bool = false
+    pub regex: bool = false
+    pub total: u64 = 0
+    pub capped: bool = false
+    /// The match the caret is on, from 1; 0 when no find gesture placed it.
+    pub index: u64 = 0
+    pub error: Option<str> = .None
+}
+
+/// What an editor session says of its buffer. The text lives in the editor process.
+pub struct EdState {
+    pub path: str = ""
+    /// From 1.
+    pub line: u64 = 0
+    pub column: u64 = 0
+    pub dirty: bool = false
+    pub read_only: bool = false
+    pub version: u64 = 0
+    pub total_lines: u64 = 0
+    pub selected: u64 = 0
+    pub carets: u64 = 0
+    /// The editor's answer to the last gesture, or the prompt it has open.
+    pub status: str = ""
+    /// A save was refused because the file moved under the buffer.
+    pub conflict: bool = false
+    pub find: Option<EdFindState> = .None
+}
+
+// ---- Reading them off the wire
+
+priv fn ed_scope(name: str) -> EdScope {
+    match name {
+        "Comment" => .Comment
+        "Keyword" => .Keyword
+        "ControlKeyword" => .Control
+        "String" => .Text
+        "Number" => .Number
+        "Type" => .Type
+        "Function" => .Function
+        "Property" => .Property
+        "Constant" => .Constant
+        _ => .Plain
+    }
+}
+
+priv fn ed_mark(name: str) -> EdMark {
+    match name { "Added" => .Added, "Modified" => .Modified, "Deleted" => .Deleted, _ => .None }
+}
+
+priv fn ed_severity(name: str) -> EdSeverity {
+    match name { "Error" => .Error, "Warning" => .Warning, "Info" => .Info, _ => .None }
+}
+
+priv fn ed_place(d: msgpack.Doc, n: msgpack.Node) -> EdPlace { EdPlace { line: get_u64(d, n, "line"), column: get_u64(d, n, "column") } }
+
+priv fn get_place(d: msgpack.Doc, m: msgpack.Node, key: view str) -> EdPlace {
+    match d.get(m, key) { .Some(n) => ed_place(d, n), .None => EdPlace {} }
+}
+
+priv fn ed_range(d: msgpack.Doc, n: msgpack.Node) -> EdRange { EdRange { from: get_place(d, n, "from"), to: get_place(d, n, "to") } }
+
+priv fn get_opt_u64(d: msgpack.Doc, m: msgpack.Node, key: view str) -> Option<u64> {
+    match d.get(m, key) { .Some(n) => d.as_uint64(n), .None => .None }
+}
+
+priv fn decode_ed_row(d: msgpack.Doc, n: msgpack.Node) -> EdRow {
+    let row = EdRow {
+        line: get_u64(d, n, "line"), truncated: get_bool(d, n, "truncated")
+        mark: ed_mark(get_variant(d, n, "mark")), diagnostic: ed_severity(get_variant(d, n, "diagnostic"))
+        fold: get_opt_u64(d, n, "fold")
+    }
+    if d.get(n, "spans") is .Some(spans) {
+        let it = d.array_iter(spans)
+        while it.next() is .Some(span) {
+            row.text.push(get_str(d, span, "text"))
+            let scope = ed_scope(get_variant(d, span, "scope"))
+            let last = row.runs.len()
+            if last > 0 && row.runs[last - 1].scope == scope { row.runs[last - 1].end = row.text.len() } else { row.runs.push(EdRun { end: row.text.len(), scope }) }
+        }
+    }
+    row
+}
+
+/// An `EditorFrame`. A missing field reads as empty rather than dropping the window.
+pub fn decode_ed_frame(d: msgpack.Doc, n: msgpack.Node) -> EdFrame {
+    let f = EdFrame {
+        buffer: get_u64(d, n, "buffer_id"), version: get_u64(d, n, "doc_version")
+        first_line: get_u64(d, n, "first_line"), total_lines: get_u64(d, n, "total_lines")
+        hidden_lines: get_u64(d, n, "hidden_lines"), hidden_above: get_u64(d, n, "hidden_above")
+        clipped: get_bool(d, n, "clipped"), caret: get_place(d, n, "caret")
+    }
+    if d.get(n, "rows") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(row) { f.rows.push(decode_ed_row(d, row)) }
+    }
+    if d.get(n, "selection") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(r) { f.selection.push(ed_range(d, r)) }
+    }
+    if d.get(n, "extra_carets") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(p) { f.extra_carets.push(ed_place(d, p)) }
+    }
+    if d.get(n, "decorations") is .Some(list) {
+        let it = d.array_iter(list)
+        while it.next() is .Some(x) {
+            let kind: EdDecoKind = match get_variant(d, x, "kind") { "ActiveMatch" => .ActiveMatch, "Bracket" => .Bracket, _ => .Match }
+            f.decorations.push(EdDeco { kind, range: match d.get(x, "range") { .Some(r) => ed_range(d, r), .None => EdRange { from: EdPlace {}, to: EdPlace {} } } })
+        }
+    }
+    f
+}
+
+/// A session's `editor`, or none when it carries none.
+pub fn decode_ed_state(d: msgpack.Doc, n: msgpack.Node) -> Option<EdState> {
+    if d.kind(n) != .Map { return .None }
+    let st = EdState {
+        path: get_str(d, n, "path"), line: get_u64(d, n, "line"), column: get_u64(d, n, "column")
+        dirty: get_bool(d, n, "dirty"), read_only: get_bool(d, n, "read_only"), version: get_u64(d, n, "document_version")
+        total_lines: get_u64(d, n, "total_lines"), selected: get_u64(d, n, "selection_length"), carets: get_u64(d, n, "cursor_count")
+        status: get_str(d, n, "status"), conflict: get_bool(d, n, "conflict")
+    }
+    if d.get(n, "find") is .Some(f) && d.kind(f) == .Map {
+        st.find = .Some(EdFindState {
+            focus: get_u64(d, f, "focus"), pattern: get_str(d, f, "pattern")
+            case: get_bool(d, f, "case_sensitive"), word: get_bool(d, f, "whole_word"), regex: get_bool(d, f, "regex")
+            total: get_u64(d, f, "total"), capped: get_bool(d, f, "capped"), index: get_u64(d, f, "index")
+            error: get_opt_str(d, f, "error")
+        })
+    }
+    .Some(move st)
+}
+
+// ---- The window among the document's rows
+
+/// Where the window's first row sits among the rows the document takes once folds are closed.
+pub fn EdFrame.visual_base(f: EdFrame) -> u64 { f.first_line.saturating_sub(f.hidden_above) }
+
+/// Rows the whole document takes, never none.
+pub fn EdFrame.content_rows(f: EdFrame) -> u64 { std.num.max(f.total_lines.saturating_sub(f.hidden_lines), 1) }
+
+pub fn EdFrame.row_of(f: EdFrame, line: u64) -> Option<u64> { f.rows.find_index({ r => r.line == line }) }
+
+/// The caret's row among the document's rows, when the window holds it.
+pub fn EdFrame.caret_row(f: EdFrame) -> Option<u64> {
+    match f.row_of(f.caret.line) { .Some(ix) => .Some(f.visual_base() + ix), .None => .None }
+}
+
+/// The line shown at a row of the document. Exact inside the window; outside it no fold is assumed
+/// between the row and the window, which the next window corrects.
+pub fn EdFrame.document_line(f: EdFrame, visual: u64) -> u64 {
+    let base = f.visual_base()
+    if visual < base { return f.first_line.saturating_sub(base - visual) }
+    let ix = visual - base
+    if ix < f.rows.len() { return f.rows[ix].line }
+    let n = f.rows.len()
+    if n == 0 { f.first_line + ix } else { f.rows[n - 1].line + ix + 1 - n }
+}
+
+// ---- Columns
+
+/// The byte of `text` at a UTF-16 column, clamped to its end and never inside a character.
+pub fn utf16_byte(text: str, column: u64) -> u64 {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && units < column {
+        let b = text.byte(at)
+        units += if b >= 0xF0 { 2 } else { 1 }
+        at += if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    }
+    std.num.min(at, text.len())
+}
+
+/// The UTF-16 column of a byte of `text`.
+pub fn byte_utf16(text: str, byte: u64) -> u64 {
+    let units: u64 = 0
+    for i in 0..std.num.min(byte, text.len()) {
+        let b = text.byte(i)
+        if b < 0x80 || b >= 0xC0 { units += if b >= 0xF0 { 2 } else { 1 } }
+    }
+    units
+}
