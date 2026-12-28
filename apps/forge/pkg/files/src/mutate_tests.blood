@@ -1,0 +1,293 @@
+namespace files
+
+test "entry mutations do not follow the final link" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "real", "keep")?
+        fx_write(root, "tree/child", "keep child")?
+        let index: u64 = 0
+        for target in ["real", "tree", "missing", "."] {
+            let link = "alias-$index"
+            fx_link(target, root, link)?
+            rename_path(root, link, "renamed")?
+            assert std.sys.Fs.read_link(path_join(root, "renamed"))? == target
+            delete_path(root, "renamed")?
+            assert !fx_exists(root, "renamed")
+            index += 1
+        }
+        assert fx_read(root, "real")? == "keep"
+        assert fx_read(root, "tree/child")? == "keep child"
+        assert (try rename_path(root, ".", "moved-root")).is_err()
+        assert (try delete_path(root, ".")).is_err()
+        fx_link("missing", root, "occupied")?
+        assert (try rename_path(root, "real", "occupied")) is .Err(.AlreadyExists(_))
+    }
+}
+
+test "entry mutations refuse an escaping parent" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        fx_write(away.path(), "keep", "keep")?
+        fx_link(away.path(), root, "alias")?
+        assert (try delete_path(root, "alias/keep")).is_err()
+        assert (try rename_path(root, "alias/keep", "moved")).is_err()
+        assert fx_read(away.path(), "keep")? == "keep"
+    }
+}
+
+test "create makes a file with its parents, or a directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        create_path(root, "a/b/c.rs", .File)?
+        assert std.sys.Fs.stat(path_join(root, "a/b/c.rs"))?.kind is .File
+        create_path(root, "x/y", .Directory)?
+        assert std.sys.Fs.stat(path_join(root, "x/y"))?.kind is .Dir
+    }
+}
+
+test "create refuses to overwrite or to escape" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        fx_write(root, "a.rs", "keep me")?
+        assert (try create_path(root, "a.rs", .File)) is .Err(.AlreadyExists(_))
+        assert fx_read(root, "a.rs")? == "keep me"
+        assert (try create_path(root, "../outside.rs", .File)) is .Err(.EscapesWorkspace(_))
+        fx_link(away.path(), root, "vendor")?
+        assert (try create_path(root, "vendor/out/file.rs", .File)) is .Err(.EscapesWorkspace(_))
+        assert !fx_exists(away.path(), "out")
+    }
+}
+
+test "a copy duplicates bytes and mode without touching the source" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let bytes: Vec<u8> = ['k', 'e', 'e', 'p', 0, 0xff]
+        fx_write_bytes(root, "keep.rs", bytes)?
+        let fd = std.os.open(path_join(root, "keep.rs"), std.os.O_RDONLY, 0)?
+        let chmod = try std.os.fchmod(fd.borrow().raw_fd(), 0o600)
+        std.os.close(move fd)?
+        chmod?
+        copy_path(root, "keep.rs", "nested/keep copy.rs")?
+        assert std.sys.Fs.read(path_join(root, "keep.rs"))? == bytes
+        assert std.sys.Fs.read(path_join(root, "nested/keep copy.rs"))? == bytes
+        assert std.sys.Fs.stat(path_join(root, "nested/keep copy.rs"))?.mode & 0o777 == 0o600
+    }
+}
+
+test "a copy refuses a directory, an occupied path and an escape" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        fx_mkdir(root, "dir")?
+        fx_write(root, "keep.rs", "keep")?
+        fx_link("missing", root, "occupied")?
+        assert (try copy_path(root, "dir", "dir copy")) is .Err(.NotAFile(_))
+        assert !fx_exists(root, "dir copy")
+        assert (try copy_path(root, "keep.rs", "keep.rs")) is .Err(.AlreadyExists(_))
+        assert (try copy_path(root, "keep.rs", "occupied")) is .Err(.AlreadyExists(_))
+        assert std.sys.Fs.read_link(path_join(root, "occupied"))? == "missing"
+        assert (try copy_path(root, "../outside.rs", "outside.rs")) is .Err(.EscapesWorkspace(_))
+        fx_link(away.path(), root, "outside")?
+        assert (try copy_path(root, "keep.rs", "outside/copy.rs")) is .Err(.EscapesWorkspace(_))
+        assert !fx_exists(away.path(), "copy.rs")
+        assert (try copy_path(root, "missing.rs", "missing copy.rs")) is .Err(.NotFound(_))
+    }
+}
+
+test "a copy duplicates a link without reading its target" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        let secret = path_join(away.path(), "secret")
+        std.sys.Fs.write(secret, std.bytes.of_str("do not copy"))?
+        fx_link(secret, root, "link")?
+        copy_path(root, "link", "link copy")?
+        assert std.sys.Fs.lstat(path_join(root, "link copy"))?.kind is .Symlink
+        assert std.sys.Fs.read_link(path_join(root, "link copy"))? == secret
+        assert std.sys.Fs.read_text(secret)? == "do not copy"
+    }
+}
+
+test "a copy past the limit is refused without creating the destination" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write_bytes(root, "big.bin", [1, 2, 3, 4, 5])?
+        assert (try copy_path_limited(root, "big.bin", "big copy.bin", 4)) is .Err(.TooLarge { size: 5, limit: 4 })
+        assert !fx_exists(root, "big copy.bin")
+    }
+}
+
+test "a rename makes the directory it moves into" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "a.rs", "x")?
+        rename_path(root, "a.rs", "src/b.rs")?
+        assert !fx_exists(root, "a.rs")
+        assert fx_read(root, "src/b.rs")? == "x"
+    }
+}
+
+test "a rename refuses an occupied destination and a missing source" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "a.rs", "a")?
+        fx_write(root, "b.rs", "b")?
+        assert (try rename_path(root, "a.rs", "b.rs")) is .Err(.AlreadyExists(_))
+        assert fx_read(root, "b.rs")? == "b"
+        assert (try rename_path(root, "gone.rs", "c.rs")) is .Err(.NotFound(_))
+    }
+}
+
+test "a destination created after preparation is never overwritten" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for link in [false, true] {
+            fx_write(root, "source", "source")?
+            let movement = prepare_rename(root, "source", "target")?
+            if link { fx_link("missing", root, "target")? } else { fx_write(root, "target", "competitor")? }
+            assert (try movement.apply()) is .Err(.AlreadyExists(_))
+            assert fx_read(root, "source")? == "source"
+            if link {
+                assert std.sys.Fs.read_link(path_join(root, "target"))? == "missing"
+            } else {
+                assert fx_read(root, "target")? == "competitor"
+            }
+            std.sys.Fs.remove(path_join(root, "target"))?
+        }
+    }
+}
+
+test "a prepared move refuses a parent replaced by a link" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        for swap_source in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("files")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let away = std.r#test.TempDir.with_prefix("outside")?
+            defer std.r#test.TempDir.close_quiet(move away)
+            let root = dir.path()
+            fx_write(root, "src/file", "inside")?
+            fx_mkdir(root, "dst")?
+            fx_write(away.path(), "file", "outside")?
+            let movement = prepare_rename(root, "src/file", "dst/file")?
+            let parent = if swap_source { "src" } else { "dst" }
+            std.sys.Fs.rename(path_join(root, parent), path_join(root, "original"))?
+            fx_link(away.path(), root, parent)?
+            assert (try movement.apply()).is_err()
+            assert fx_read(away.path(), "file")? == "outside"
+            assert fx_read(root, if swap_source { "original/file" } else { "src/file" })? == "inside"
+        }
+    }
+}
+
+test "an unrelated broken editor alias cannot veto a move" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "other", "keep")?
+        fx_link("missing", root, "alias")?
+        let movement = prepare_rename(root, "other", "renamed")?
+        assert movement.retarget("alias/file") == .None
+        movement.apply()?
+        assert fx_read(root, "renamed")? == "keep"
+    }
+}
+
+test "case-only and invalid moves" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "Folder/file", "keep")?
+        let invalid: Vec<(str, str)> = [("", "x"), (".", "x"), ("Folder", "."), ("Folder", "Folder"), ("Folder", "Folder/new/child")]
+        for pair in invalid { assert (try rename_path(root, pair.0, pair.1)).is_err() }
+        assert !fx_exists(root, "Folder/new")
+        if fx_exists(root, "folder") {
+            assert (try rename_path(root, "folder", "folder/new/child")).is_err()
+            assert !fx_exists(root, "Folder/new")
+        }
+        rename_path(root, "Folder", "folder")?
+        assert [e.name.clone() for e in std.sys.Fs.list(root)?] == ["folder"]
+        rename_path(root, "folder/file", "folder/FILE")?
+        assert fx_read(root, "folder/FILE")? == "keep"
+    }
+}
+
+test "renaming an external link moves only the entry" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let away = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move away)
+        let root = dir.path()
+        let outside = path_join(away.path(), "file")
+        std.sys.Fs.write(outside, std.bytes.of_str("outside"))?
+        fx_link(outside, root, "link")?
+        rename_path(root, "link", "moved")?
+        assert std.sys.Fs.read_link(path_join(root, "moved"))? == outside
+        assert std.sys.Fs.read_text(outside)? == "outside"
+    }
+}
+
+test "a rename retargets by components and does not overwrite a hard link" {
+    provide { std.sys.Host, std.os.Libc, RenameSys } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "src/file", "keep")?
+        fx_mkdir(root, "src-other")?
+        fx_link("src", root, "alias")?
+        let movement = prepare_rename(root, "src", "moved")?
+        assert movement.retarget("src/file") == .Some("moved/file")
+        assert movement.retarget("alias/file") == .Some("moved/file")
+        assert movement.retarget("src-other/file") == .None
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path_join(root, "src/file")), std.path.OsPath.from_str(path_join(root, "other")))?
+        assert (try rename_path(root, "src/file", "other")) is .Err(.AlreadyExists(_))
+        assert fx_read(root, "src/file")? == "keep"
+        assert (try prepare_rename(root, "src", "x".repeat(4097))) is .Err(.TooLarge { .. })
+    }
+}
+
+test "delete removes a file and a directory, and refuses the root and a missing path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "src/a.rs", "")?
+        delete_path(root, "src/a.rs")?
+        assert !fx_exists(root, "src/a.rs")
+        delete_path(root, "src")?
+        assert !fx_exists(root, "src")
+        for relative in ["", "/", "."] { assert (try delete_path(root, relative)).is_err() }
+        assert std.sys.Fs.exists(root)?
+        assert (try delete_path(root, "gone.rs")) is .Err(.NotFound(_))
+    }
+}

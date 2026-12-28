@@ -1,0 +1,205 @@
+/// Name and content search over a checkout.
+namespace files
+
+/// A context line is orientation, not content: one minified line must not ride along once per
+/// neighbouring hit.
+priv const MAX_CONTEXT_LINE_BYTES: u64 = 512
+
+/// `git grep` output kept for a content search, bounding a match-heavy tree or a minified line
+/// before the hit cap is reached.
+priv const MAX_CONTENT_OUTPUT_BYTES: u64 = 1024 * 1024
+
+/// `-C` for `SEARCH_CONTEXT_LINES`.
+priv const CONTEXT_ARG: str = "3"
+
+/// Searches by file name or by content. A definition search needs the syntax providers this build
+/// leaves out, so it is refused rather than answered empty.
+pub fn search_files(root: str, query: str, kind: proto.SearchKind, limit: u64) -> SearchResults needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    let limit = std.num.clamp(limit, 1, MAX_SEARCH_RESULTS)
+    let query = query.trim()
+    if kind is .Definition { fail FsError.Unavailable("go to definition is not available in this build") }
+    if query.is_empty() { return SearchResults {} }
+    match kind {
+        .Name => search_names(list_files(root)?, query, limit)
+        _ => search_by_content(root, query, limit)?
+    }
+}
+
+priv fn search_by_content(root: str, query: str, limit: u64) -> SearchResults needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    let root = canonicalize_root(root)?
+    if !is_git_repo(root) { return search_content_walk(root, query, limit)? }
+    // Fixed-string: find-in-project takes typed text, not a regex, and `-e` keeps a query that
+    // starts with `-` from being a flag. `-i` folds ASCII only under `LC_ALL=C`, which is how
+    // `find_folded` folds, or a hit would be miscounted as context.
+    let args: Vec<str> = ["grep", "-n", "-I", "--no-color", "--untracked", "-z", "-F", "-i", "-C", CONTEXT_ARG, "-e", query.clone(), "--", "."]
+    let (out, cut) = fs_git_prefix(root, args, MAX_CONTENT_OUTPUT_BYTES)?
+    // Exit 1 is no match; a cut grep was killed, so its status says nothing.
+    if !cut && out.status != 0 && out.status != 1 {
+        fail FsError.Git(GitError.CommandFailed { args, stderr: out.stderr, status: out.status })
+    }
+    if (!cut && out.status == 1) || out.stdout.is_empty() { return SearchResults { truncated: cut } }
+    let results = parse_grep_z(whole_records(out.stdout, cut), .Some(query.clone()), limit)
+    if cut { results.truncated = true }
+    results
+}
+
+/// A cut grep's output without its last, partial record, which would read as a clipped hit.
+priv fn whole_records(stdout: str, cut: bool) -> str {
+    if !cut { return stdout.clone() }
+    let i = stdout.len()
+    while i > 0 {
+        if stdout.byte(i - 1) == '\n' { return stdout[..i].clone() }
+        i -= 1
+    }
+    ""
+}
+
+priv fn search_content_walk(root: str, query: str, limit: u64) -> SearchResults needs { std.sys.Fs } fails { FsError } {
+    let tree = list_via_walk(root)?
+    let folded = ascii_lower(query)
+    let matches: Vec<proto.SearchMatch> = []
+    let truncated = tree.truncated
+    for entry in tree.entries {
+        if matches.len() >= limit {
+            truncated = true
+            break
+        }
+        let .Ok(contents) = try read_file(root, entry.path) else { continue }
+        if contents.binary || contents.too_large { continue }
+        let lines = text_lines(contents.text)
+        for idx in 0..lines.len() {
+            let .Some(col) = find_folded(lines[idx], folded) else { continue }
+            if matches.len() >= limit {
+                truncated = true
+                break
+            }
+            let above = if idx > SEARCH_CONTEXT_LINES { idx - SEARCH_CONTEXT_LINES } else { 0 }
+            let below = std.num.min(idx + 1 + SEARCH_CONTEXT_LINES, lines.len())
+            matches.push(proto.SearchMatch {
+                path: entry.path.clone()
+                line: (idx + 1).to_u32()
+                column: (col + 1).to_u32()
+                text: lines[idx].clone()
+                before: [context_line(lines[i]) for i in above..idx]
+                after: [context_line(lines[i]) for i in idx + 1..below]
+            })
+        }
+    }
+    SearchResults { matches, truncated }
+}
+
+/// `str::lines`: split on `\n`, a trailing `\r` dropped, and no empty line after a final newline.
+priv fn text_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(text[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let end = if text.byte(text.len() - 1) == '\r' { text.len() - 1 } else { text.len() }
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+/// Byte offset of an ASCII-lowercased needle in `haystack`, ignoring ASCII case as `git grep -i`
+/// does under `LC_ALL=C`; the fold keeps lengths, so the offset holds in `haystack`.
+priv fn find_folded(haystack: str, folded_needle: str) -> Option<u64> {
+    let n = folded_needle.len()
+    if n > haystack.len() { return .None }
+    for at in 0..haystack.len() - n + 1 {
+        let hit = true
+        for k in 0..n {
+            let b = haystack.byte(at + k)
+            let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if lower != folded_needle.byte(k) {
+                hit = false
+                break
+            }
+        }
+        if hit { return .Some(at) }
+    }
+    .None
+}
+
+priv fn context_line(line: str) -> str {
+    if line.len() <= MAX_CONTEXT_LINE_BYTES { return line.clone() }
+    line[..line.floor_char_boundary(MAX_CONTEXT_LINE_BYTES)].clone()
+}
+
+/// Reads `git grep -z -n` output into at most `limit` hits. With `-C`, git marks a context line as
+/// it marks a hit, so `query` tells them apart: the grep was `-F -i`, so a line is a hit exactly
+/// when it holds the needle up to ASCII case. `None` takes every record as a hit.
+priv fn parse_grep_z(stdout: str, query: Option<str>, limit: u64) -> SearchResults {
+    let context = SEARCH_CONTEXT_LINES
+    let matches: Vec<proto.SearchMatch> = []
+    let truncated = false
+    let recent: Vec<(u32, str)> = []
+    let recent_path = ""
+    let folded: Option<str> = if query is .Some(q) { .Some(ascii_lower(q)) } else { .None }
+    let at: u64 = 0
+    let len = stdout.len()
+    // Records are path NUL line NUL text LF; `--` LF separates non-adjacent groups.
+    while at < len {
+        if stdout[at..].starts_with("--\n") {
+            at += 3
+            continue
+        }
+        let .Some(nul1) = grep_find_byte(stdout, 0, at) else { break }
+        let .Some(nul2) = grep_find_byte(stdout, 0, nul1 + 1) else { break }
+        let path = stdout[at..nul1].clone()
+        let line_s = stdout[nul1 + 1..nul2].clone()
+        let eol = grep_find_byte(stdout, '\n', nul2 + 1) ?? len
+        let line_text = stdout[nul2 + 1..eol].clone()
+        at = if eol < len { eol + 1 } else { len }
+        let parsed: Option<u64> = try std.num.parse_u64(line_s)
+        let .Some(line64) = parsed else { continue }
+        if line64 > 0xffffffff { continue }
+        let line = line64.to_u32()
+        if path != recent_path {
+            recent.clear()
+            recent_path = path.clone()
+        }
+        let hit = if folded is .Some(needle) { find_folded(line_text, needle).is_some() } else { true }
+        if matches.len() >= limit && matches.len() > 0 {
+            // Past the cap, a record is either the tail of the last hit's context or proof that
+            // another hit follows.
+            let last = matches[matches.len() - 1].clone()
+            let trailing = !hit && last.path == path && line.to_u64() <= last.line.to_u64() + context
+            if !trailing {
+                truncated = true
+                break
+            }
+        }
+        let k = matches.len()
+        while k > 0 {
+            k -= 1
+            let earlier = matches[k].clone()
+            if earlier.path != path || earlier.line >= line { break }
+            let next = earlier.line.to_u64() + earlier.after.len() + 1
+            if next > earlier.line.to_u64() + context { break }
+            if next == line.to_u64() { matches[k].after.push(context_line(line_text)) }
+        }
+        if hit && matches.len() < limit {
+            let before: Vec<str> = []
+            for r in recent {
+                if r.0 < line && r.0.to_u64() + context >= line.to_u64() { before.push(context_line(r.1)) }
+            }
+            matches.push(proto.SearchMatch { path: path.clone(), line, column: 0, text: line_text.clone(), before })
+        }
+        recent.push((line, line_text.clone()))
+        if recent.len() > context { let _ = try recent.remove(0) }
+    }
+    SearchResults { matches, truncated }
+}
+
+priv fn grep_find_byte(s: str, b: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}

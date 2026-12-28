@@ -1,0 +1,205 @@
+namespace files
+
+priv fn fx_shape(r: SearchResults) -> Vec<(str, u32, Vec<str>, Vec<str>)> {
+    [(m.path.clone(), m.line, m.before.clone(), m.after.clone()) for m in r.matches]
+}
+
+test "grep records keep paths, lines and the limit" {
+    let raw = "first.ts\x002\0lookup();\nsecond\nfile.ts\x009\0lookup<T>(): T;\n"
+    let all = parse_grep_z(raw, .None, 10)
+    assert all.matches.len() == 2
+    assert all.matches[0].text == "lookup();"
+    assert all.matches[1].path == "second\nfile.ts"
+    assert all.matches[1].line == 9
+    assert all.matches[1].text == "lookup<T>(): T;"
+    assert !all.truncated
+    let limited = parse_grep_z(raw, .None, 1)
+    assert limited.matches.len() == 1
+    assert limited.truncated
+}
+
+test "grep context lines attach to the hits they surround" {
+    // Hits on 3 and 5 share line 4; `--` opens a second group at 20.
+    let raw = "a.ts\x001\0one\na.ts\x002\0two\na.ts\x003\0hit three\na.ts\x004\0four\na.ts\x005\0hit five\na.ts\x006\0six\na.ts\x007\0seven\n--\na.ts\x0019\0nineteen\na.ts\x0020\0hit twenty\nb.ts\x001\0hit b\nb.ts\x002\0b two\n"
+    let all = parse_grep_z(raw, .Some("hit"), 10)
+    let expected: Vec<(str, u32, Vec<str>, Vec<str>)> = [
+        ("a.ts", 3, ["one", "two"], ["four", "hit five", "six"])
+        ("a.ts", 5, ["two", "hit three", "four"], ["six", "seven"])
+        ("a.ts", 20, ["nineteen"], [])
+        ("b.ts", 1, [], ["b two"])
+    ]
+    assert fx_shape(all) == expected
+    assert !all.truncated
+    // The cap still reads the last kept hit's trailing context.
+    let capped = parse_grep_z(raw, .Some("hit"), 2)
+    assert capped.matches.len() == 2
+    assert capped.matches[1].after == ["six", "seven"]
+    assert capped.truncated
+}
+
+test "the context argument matches the context constant" {
+    assert std.num.parse_u64(CONTEXT_ARG)? == SEARCH_CONTEXT_LINES
+}
+
+test "context lines are clipped on a char boundary" {
+    let clipped = context_line("é".repeat(MAX_CONTEXT_LINE_BYTES))
+    assert clipped.len() <= MAX_CONTEXT_LINE_BYTES
+    for c in clipped.chars() { assert c == 0xe9 }
+}
+
+test "a cut grep drops its partial last record" {
+    assert whole_records("a\x001\x00x\nb\x002\x00y", true) == "a\x001\x00x\n"
+    assert whole_records("a\x001\x00x\nb", false) == "a\x001\x00x\nb"
+    assert whole_records("no newline", true) == ""
+}
+
+test "a definition search is refused, not answered empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "lib.rs", "pub fn open_file() {}\n")?
+        assert (try search_files(root, "open_file", .Definition, 50)) is .Err(.Unavailable(_))
+    }
+}
+
+test "a name search does not offer ignored files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "build/\n")?
+        fx_write(root, "build/widget.rs", "built")?
+        fx_write(root, "widget.rs", "source")?
+        assert fx_match_paths(search_files(root, "widget", .Name, 10)?) == ["widget.rs"]
+    }
+}
+
+test "a name search is fuzzy" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "web/src/app_shell.rs", "")?
+        let r = search_files(root, "appshell", .Name, 50)?
+        assert r.matches.len() == 1
+        assert r.matches[0].path.ends_with("app_shell.rs")
+    }
+}
+
+test "a name search returns the best hit even past the limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        for i in 0u64..20 { fx_touch(root, "zzz_${i}_target.rs")? }
+        fx_touch(root, "target.rs")?
+        let found = search_files(root, "target", .Name, 1)?
+        assert found.matches.len() == 1
+        assert found.matches[0].path == "target.rs"
+        assert found.truncated
+    }
+}
+
+test "a name search carries the index's incompleteness even without hits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for i in 0u64..8000 { fx_touch(root, "file-${10000 + i}")? }
+        let result = search_files(root, "missing", .Name, 20)?
+        assert result.matches.is_empty()
+        assert result.truncated
+    }
+}
+
+test "a content search keeps three context lines in git and plain directories" {
+    provide { std.sys.Host } {
+        for git in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("files")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = dir.path()
+            if git { fx_git_repo(root)? }
+            fx_write(root, "context.txt", "outside before\none\ntwo\nthree\nneedle\nfive\nsix\nseven\noutside after\n")?
+            let results = search_files(root, "needle", .Content, 50)?
+            assert !results.truncated
+            assert results.matches.len() == 1
+            let found = results.matches[0].clone()
+            assert found.path == "context.txt"
+            assert found.line == 5
+            assert found.before == ["one", "two", "three"]
+            assert found.after == ["five", "six", "seven"]
+        }
+    }
+}
+
+test "a content search finds the line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "a.rs", "hello\nworld\n")?
+        fx_git(root, ["add", "a.rs"])?
+        let r = search_files(root, "world", .Content, 50)?
+        assert r.matches.len() == 1
+        assert r.matches[0].line == 2
+        assert r.matches[0].text.contains("world")
+        assert r.matches[0].before == ["hello"]
+        assert r.matches[0].after.is_empty()
+    }
+}
+
+test "a content search ignores case and keeps the line as written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "a.rs", "Hello World\nhello world\nother\n")?
+        let r = search_files(root, "hello WORLD", .Content, 50)?
+        let lines: Vec<(u32, str)> = [(m.line, m.text.clone()) for m in r.matches]
+        assert lines == [(1, "Hello World"), (2, "hello world")]
+        assert r.matches[1].before == ["Hello World"]
+        let plain = std.r#test.TempDir.with_prefix("plain")?
+        defer std.r#test.TempDir.close_quiet(move plain)
+        fx_write(plain.path(), "a.txt", "say HeLLo\n")?
+        let walked = search_files(plain.path(), "hello", .Content, 50)?
+        assert walked.matches.len() == 1
+        assert walked.matches[0].column == 5
+    }
+}
+
+test "a content search is capped before a huge line is held" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "a.min.js", "needle\n${"x".repeat(MAX_CONTENT_OUTPUT_BYTES)}needle\n")?
+        let r = search_files(root, "needle", .Content, 50)?
+        assert r.truncated
+        assert r.matches.len() == 1
+        assert r.matches[0].line == 1
+        assert r.matches[0].after.is_empty()
+    }
+}
+
+test "a content search is a fixed string" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "a.rs", "hello.*world\nother line\n")?
+        fx_git(root, ["add", "a.rs"])?
+        let r = search_files(root, ".*", .Content, 50)?
+        assert r.matches.len() == 1
+        assert r.matches[0].line == 1
+        assert r.matches[0].text.contains("hello.*world")
+    }
+}
