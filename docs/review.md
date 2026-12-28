@@ -2,8 +2,7 @@
 
 A structured review of one workspace's changes, or of a GitHub pull request's
 head. It is not the agent-recipe pull-request review
-(`domain::pr_review`, mirrored in the GUI's
-[`review_prompt.blood`](../apps/blood/src/work/review_prompt.blood)): it runs in the checkout the
+(the GUI's [`review_prompt.blood`](../apps/blood/src/work/review_prompt.blood)): it runs in the checkout the
 user is working in, sends a bounded pack to a **read-only** agent session, and
 validates the answer against the diff before anything is shown.
 

@@ -93,7 +93,7 @@ protocol change is a change to both sides, and its `PROTOCOL_VERSION`
 (`wire/conn.blood`) follows `protocol::PROTOCOL_VERSION`.
 
 Dependency direction is one-way and enforced by `Cargo.toml`:
-`client → {protocol, terminal-input, domain}`,
+`client → {protocol, domain}`,
 `daemon → {agents, client, editor-control, fs-service, git-service, languages,
 review, review-hypotheses, codebase-graph, diagram-gen, knowledge-base, runtime-sandbox,
 syntax-index, external-index, lsp-client, persistence, protocol,
@@ -275,8 +275,8 @@ handler on the GUI's connection, which also carries every keystroke:
   review's chat, a pull-request review or **Show me**, and every spec-run stage
   run as ordinary agent sessions with a prompt; Forge validates what they hand
   back rather than trusting a provider flag. A review of someone else's pull
-  request is guarded by `domain::pr_review::READ_ONLY_RULES` at the end of its
-  prompt.
+  request is guarded by `READ_ONLY_RULES`
+  (`apps/blood/src/work/review_prompt.blood`) at the end of its prompt.
 
 Merging is a person's action: `MergePullRequest` is pinned to the head the
 merge context read (`--match-head-commit`), refuses a concurrent merge of the

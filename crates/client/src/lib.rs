@@ -25,6 +25,3 @@ pub use protocol::{
     SendContextSpawn, MAX_PROMPT_BYTES, PROTOCOL_VERSION,
 };
 pub use store::{CellGrid, DeltaOutcome, EventOutcome, Store};
-pub use terminal_input::{
-    encode_key, encode_mouse, paste, Key, Modifiers, MouseButton, MouseEventKind,
-};

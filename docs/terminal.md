@@ -3,7 +3,7 @@
 How a session's process becomes cells on screen. Crates involved:
 `terminal-core` (engine and PTY), `terminal-input` (pure input mapping),
 `daemon` (`terminal.rs`, `registry.rs`, parts of `core.rs`), `client`
-(`CellGrid` and input re-exports), `domain::terminal` (wire types), and the
+(`CellGrid`), `domain::terminal` (wire types), and the
 GUI's own replica and key encoding in `apps/blood/src/terminal`.
 
 ADRs: 005 (PTY owned by the daemon),
@@ -40,8 +40,8 @@ ADRs: 005 (PTY owned by the daemon),
   scrollback_len, scrollback_generation, scrolled_lines, cursor, modes }`.
 - `terminal-input` compiles the **pure** key/mouse/paste → byte mapping that
   honors `TermModes` (application cursor keys, bracketed paste, SGR mouse…).
-  `client` re-exports it for Rust clients without pulling the engine or PTY
-  dependencies. The GUI encodes keys itself, in xterm's form, in
+  The daemon uses its paste encoding for the prompts it types into a session;
+  the GUI encodes keys itself, in xterm's form, in
   `apps/blood/src/terminal/keys.blood`.
 
 ### Cursor navigation in the desktop terminal

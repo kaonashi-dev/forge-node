@@ -85,7 +85,7 @@ Do not treat this as a closed checklist. It is where previous passes found real 
 - A stale answer applied under a newer request identity, or an error treated as "not loaded".
 - Per-frame style/layout work that is derivable from store/metrics.
 - A wire string decoded into an enum (`session_kind` in `model.blood` and similar) that silently defaults.
-- A copy of Rust-side words or wire shapes (`wire/proto.blood`, `work/review_prompt.blood`, `git/conflict_prompt.blood`) that drifted from `protocol` / `domain`.
+- A copy of Rust-side wire shapes (`wire/proto.blood`) that drifted from `protocol` / `domain`.
 
 **Docs / agent-nav**
 

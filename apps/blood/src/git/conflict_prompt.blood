@@ -1,7 +1,6 @@
 namespace forge
 
-// The words `crates/domain/src/conflict_prompt.rs` gives an agent, so both clients ask for the
-// same work. A rebase may be finished by the agent; anything else is left for a person to stage.
+// A rebase may be finished by the agent; anything else is left for a person to stage.
 
 struct Side { short: str, long: str }
 
