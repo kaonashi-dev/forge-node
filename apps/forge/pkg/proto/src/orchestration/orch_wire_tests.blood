@@ -1,20 +1,268 @@
 namespace proto
 
-priv fn board_gold(hex: str, value: BoardEntry) fails { msgpack.Error, DecodeError } {
+priv fn ou(n: u64) -> Id { Id { hi: 0x0198a1b2_00007000, lo: 0x80000000_00000000 | n } }
+
+priv fn orun() -> Run {
+    Run {
+        id: ou(1), project_id: ou(2), objective: "Ship export", brief: "Stream it", brief_version: 3
+        controller_session_id: .Some(ou(3)), integration_workspace_id: .Some(ou(4)), base: .Some("main")
+        parent_attempt_id: .Some(ou(5)), status: .Active, revision: 7, created_at: gold_ts("2026-12-28T12:00:00Z")
+        updated_at: gold_ts("2026-12-28T12:05:00.25Z"), closed_at: .Some(gold_ts("2026-12-28T13:00:00Z"))
+    }
+}
+
+priv fn otask() -> Task {
+    Task {
+        id: ou(10), run_id: ou(1), title: "UI button", spec: "Add the button", acceptance: "It posts", after: [ou(11), ou(12)]
+        mode: .Write, allow_subruns: true, status: .Ready, attempts_used: 2, revision: 4
+        created_at: gold_ts("2026-12-28T12:00:00Z"), updated_at: gold_ts("2026-12-28T12:00:00Z"), feedback: .Some("Name it Export")
+    }
+}
+
+priv fn oreport() -> AttemptReport {
+    AttemptReport {
+        outcome: .Done, summary: "Added it", verification: .Some("bun test"), result_path: .Some("/tmp/r.md")
+        reported_head: .Some("abc123"), dirty_at_report: true, files_changed: ["src/a.rs", "src/b.rs"]
+    }
+}
+
+priv fn oattempt() -> Attempt {
+    Attempt {
+        id: ou(20), task_id: ou(10), n: 300, session_id: .Some(ou(21)), workspace_id: .Some(ou(22)), branch: .Some("forge/task-ui")
+        base_commit: .Some("abc"), provider_id: "claude", profile_id: .Some(ou(23)), read_only: false, phase: .Reported
+        outcome: .Some(.Done), lost_reason: .Some(.ExitedWithoutReport), report: .Some(oreport()), integrated_commit: .Some("def")
+        created_at: gold_ts("2026-12-28T12:00:00Z"), settled_at: .Some(gold_ts("2026-12-28T12:30:00Z"))
+    }
+}
+
+priv fn oattention() -> Vec<AttentionItem> {
+    let kinds: Vec<AttentionKind> = [.Question, .Reported, .Waiting, .Stalled, .Starting, .ExitedWithoutReport, .IntegrationConflict, .Unrecognized]
+    let out: Vec<AttentionItem> = []
+    for i in 0..kinds.len() {
+        let odd = i % 2 == 1
+        out.push(AttentionItem {
+            kind: kinds[i], task_id: if odd { .Some(ou(10)) } else { .None }, attempt_id: if odd { .Some(ou(20)) } else { .None }
+            message_id: if i == 0 { .Some(ou(30)) } else { .None }, text: if i == 0 { .Some("stream it?") } else { .None }
+            outcome: if i == 1 { .Some(.Done) } else { .None }
+        })
+    }
+    out
+}
+
+priv fn run_gold(hex: str, value: Run) fails { msgpack.Error, DecodeError } {
     let w = msgpack.Writer.new()
     value.encode(mut w)?
     assert gold_hex(w.view_of()) == hex
     let d = gold_doc(hex)?
-    assert BoardEntry.decode(d, d.root())? == value
+    assert Run.decode(d, d.root())? == value
 }
 
-test "a board entry matches the daemon's bytes" {
-    board_gold("86a672756e5f6964c4100198a1b2000070008000000000000001a36b6579b66465636973696f6e2f6578706f72742d666f726d6174aa76616c75655f6a736f6eb17b226d6f6465223a2273747265616d227da776657273696f6e03aa757064617465645f6279c4100198a1b2000070008000000000000002aa757064617465645f6174b4323032362d31322d32385431323a30303a30305a", BoardEntry {
-        run_id: gold_id("0198a1b2-0000-7000-8000-000000000001"), key: "decision/export-format", value_json: "{\"mode\":\"stream\"}"
-        version: 3, updated_by: .Some(gold_id("0198a1b2-0000-7000-8000-000000000002")), updated_at: gold_ts("2026-12-28T12:00:00Z")
+priv fn task_gold(hex: str, value: Task) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert Task.decode(d, d.root())? == value
+}
+
+priv fn attempt_gold(hex: str, value: Attempt) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert Attempt.decode(d, d.root())? == value
+}
+
+priv fn view_gold(hex: str, value: RunView) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert RunView.decode(d, d.root())? == value
+}
+
+priv fn controller_gold(hex: str, value: ControllerSpec) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert ControllerSpec.decode(d, d.root())? == value
+}
+
+priv fn integration_gold(hex: str, value: IntegrationPlacement) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert IntegrationPlacement.decode(d, d.root())? == value
+}
+
+priv fn decision_gold(hex: str, value: TaskDecision) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert TaskDecision.decode(d, d.root())? == value
+}
+
+priv fn placement_gold(hex: str, value: AttemptPlacement) fails { msgpack.Error, DecodeError } {
+    let w = msgpack.Writer.new()
+    value.encode(mut w)?
+    assert gold_hex(w.view_of()) == hex
+    let d = gold_doc(hex)?
+    assert AttemptPlacement.decode(d, d.root())? == value
+}
+
+/// A unit enum's wire name as the daemon writes it.
+priv fn name_gold(hex: str, name: str) fails { msgpack.Error } {
+    let w = msgpack.Writer.new()
+    w.write_str(name)?
+    assert gold_hex(w.view_of()) == hex
+}
+
+test "a run matches the daemon's bytes, with every optional set and with none" {
+    run_gold(GOLD_RUN_FULL, orun())?
+    run_gold(GOLD_RUN_BARE, Run {
+        controller_session_id: .None, integration_workspace_id: .None, base: .None, parent_attempt_id: .None, closed_at: .None
+        brief: "", brief_version: 0, revision: 0, ..orun()
     })?
-    board_gold("86a672756e5f6964c4100198a1b2000070008000000000000001a36b6579a16baa76616c75655f6a736f6ea131a776657273696f6e00aa757064617465645f6279c0aa757064617465645f6174bb323032362d31322d32385431323a30303a30302e352b30313a3030", BoardEntry {
-        run_id: gold_id("0198a1b2-0000-7000-8000-000000000001"), key: "k", value_json: "1", version: 0, updated_by: .None
-        updated_at: gold_ts("2026-12-28T12:00:00.5+01:00")
+}
+
+test "a task matches the daemon's bytes" {
+    task_gold(GOLD_TASK_FULL, otask())?
+    task_gold(GOLD_TASK_BARE, Task { after: [], feedback: .None, mode: .ReadOnly, allow_subruns: false, attempts_used: 0, ..otask() })?
+}
+
+test "an attempt matches the daemon's bytes, its report included" {
+    attempt_gold(GOLD_ATTEMPT_FULL, oattempt())?
+    attempt_gold(GOLD_ATTEMPT_BARE, Attempt {
+        session_id: .None, workspace_id: .None, branch: .None, base_commit: .None, profile_id: .None, read_only: true
+        phase: .Starting, outcome: .None, lost_reason: .None, report: .None, integrated_commit: .None, settled_at: .None, n: 1
+        ..oattempt()
     })?
+    let bare = AttemptReport {
+        verification: .None, result_path: .None, reported_head: .None, dirty_at_report: false, files_changed: [], ..oreport()
+    }
+    let w = msgpack.Writer.new()
+    bare.encode(mut w)?
+    assert gold_hex(w.view_of()) == GOLD_REPORT_BARE
+    let d = gold_doc(GOLD_REPORT_BARE)?
+    assert AttemptReport.decode(d, d.root())? == bare
+}
+
+test "a run view matches the daemon's bytes, every attention kind included" {
+    view_gold(GOLD_RUN_VIEW, RunView {
+        run: orun(), tasks: [otask()], attempts: [oattempt()], attention: oattention(), board_keys: ["decision/export-format", "owner/api"]
+    })?
+    view_gold(GOLD_RUN_VIEW_EMPTY, RunView { run: orun(), tasks: [], attempts: [], attention: [], board_keys: [] })?
+}
+
+test "each unit enum writes the daemon's names" {
+    name_gold(GOLD_RUN_STATUS_ACTIVE, RunStatus.Active.wire_name())?
+    name_gold(GOLD_RUN_STATUS_COMPLETED, RunStatus.Completed.wire_name())?
+    name_gold(GOLD_RUN_STATUS_CANCELLED, RunStatus.Cancelled.wire_name())?
+    name_gold(GOLD_RUN_STATUS_INTERRUPTED, RunStatus.Interrupted.wire_name())?
+    name_gold(GOLD_RUN_STATUS_UNRECOGNIZED, RunStatus.Unrecognized.wire_name())?
+    name_gold(GOLD_TASK_STATUS_PENDING, TaskStatus.Pending.wire_name())?
+    name_gold(GOLD_TASK_STATUS_READY, TaskStatus.Ready.wire_name())?
+    name_gold(GOLD_TASK_STATUS_ACTIVE, TaskStatus.Active.wire_name())?
+    name_gold(GOLD_TASK_STATUS_REVIEW, TaskStatus.Review.wire_name())?
+    name_gold(GOLD_TASK_STATUS_ACCEPTED, TaskStatus.Accepted.wire_name())?
+    name_gold(GOLD_TASK_STATUS_INTEGRATED, TaskStatus.Integrated.wire_name())?
+    name_gold(GOLD_TASK_STATUS_BLOCKED, TaskStatus.Blocked.wire_name())?
+    name_gold(GOLD_TASK_STATUS_CANCELLED, TaskStatus.Cancelled.wire_name())?
+    name_gold(GOLD_TASK_STATUS_FAILED, TaskStatus.Failed.wire_name())?
+    name_gold(GOLD_TASK_STATUS_UNRECOGNIZED, TaskStatus.Unrecognized.wire_name())?
+    name_gold(GOLD_WORK_MODE_WRITE, WorkMode.Write.wire_name())?
+    name_gold(GOLD_WORK_MODE_READ_ONLY, WorkMode.ReadOnly.wire_name())?
+    name_gold(GOLD_WORK_MODE_UNRECOGNIZED, WorkMode.Unrecognized.wire_name())?
+    name_gold(GOLD_OUTCOME_DONE, ReportOutcome.Done.wire_name())?
+    name_gold(GOLD_OUTCOME_FAILED, ReportOutcome.Failed.wire_name())?
+    name_gold(GOLD_OUTCOME_BLOCKED, ReportOutcome.Blocked.wire_name())?
+    name_gold(GOLD_OUTCOME_UNRECOGNIZED, ReportOutcome.Unrecognized.wire_name())?
+    name_gold(GOLD_PHASE_STARTING, AttemptPhase.Starting.wire_name())?
+    name_gold(GOLD_PHASE_RUNNING, AttemptPhase.Running.wire_name())?
+    name_gold(GOLD_PHASE_REPORTED, AttemptPhase.Reported.wire_name())?
+    name_gold(GOLD_PHASE_REJECTED, AttemptPhase.Rejected.wire_name())?
+    name_gold(GOLD_PHASE_LOST, AttemptPhase.Lost.wire_name())?
+    name_gold(GOLD_PHASE_UNRECOGNIZED, AttemptPhase.Unrecognized.wire_name())?
+    name_gold(GOLD_LOST_EXITED_WITHOUT_REPORT, LostReason.ExitedWithoutReport.wire_name())?
+    name_gold(GOLD_LOST_DAEMON_RESTARTED, LostReason.DaemonRestarted.wire_name())?
+    name_gold(GOLD_LOST_CANCELLED, LostReason.Cancelled.wire_name())?
+    name_gold(GOLD_LOST_SPAWN_FAILED, LostReason.SpawnFailed.wire_name())?
+    name_gold(GOLD_LOST_UNRECOGNIZED, LostReason.Unrecognized.wire_name())?
+    for p in [IntegratePermission.None, .Merge, .Pr, .Unrecognized] {
+        assert IntegratePermission.from_wire(p.wire_name()) == p
+    }
+    assert IntegratePermission.from_wire("admin") == .Unrecognized
+}
+
+test "each controller, integration, decision and placement variant matches the daemon's bytes" {
+    controller_gold(GOLD_CONTROLLER_NONE, .None)?
+    controller_gold(GOLD_CONTROLLER_SELF, .SelfSession)?
+    controller_gold(GOLD_CONTROLLER_AGENT, .Agent { provider_id: "claude", profile_id: .Some(ou(23)) })?
+    controller_gold(GOLD_CONTROLLER_AGENT_BARE, .Agent { provider_id: "opencode", profile_id: .None })?
+    integration_gold(GOLD_INTEGRATION_NEW, .New)?
+    integration_gold(GOLD_INTEGRATION_CURRENT, .Current)?
+    integration_gold(GOLD_INTEGRATION_WORKSPACE, .Workspace(ou(4)))?
+    decision_gold(GOLD_DECISION_ACCEPT, .Accept { note: .Some("good") })?
+    decision_gold(GOLD_DECISION_ACCEPT_BARE, .Accept { note: .None })?
+    decision_gold(GOLD_DECISION_REJECT, .Reject { feedback: "Name it Export", retry: true })?
+    decision_gold(GOLD_DECISION_CANCEL, .Cancel { kill: false })?
+    decision_gold(GOLD_DECISION_UNRECOGNIZED, .Unrecognized)?
+    placement_gold(GOLD_PLACEMENT_WORKTREE, .Worktree)?
+    placement_gold(GOLD_PLACEMENT_INTEGRATION, .Integration)?
+    placement_gold(GOLD_PLACEMENT_SAME, .Same)?
+    placement_gold(GOLD_PLACEMENT_WORKSPACE, .Workspace(ou(22)))?
+}
+
+priv fn decode_task(hex: str) -> Task fails { DecodeError } {
+    let d = gold_doc(hex)?
+    Task.decode(d, d.root())?
+}
+
+priv fn decode_refusal(hex: str) -> str {
+    let r: Result<Task, DecodeError> = try decode_task(hex)
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.reason
+    }
+}
+
+test "a task decodes what serde accepts and refuses what it refuses" {
+    // GOLD_TASK_FULL with `feedback`, its last field, left out of the map.
+    let full: str = GOLD_TASK_FULL
+    let tail = "a8666565646261636bae4e616d65206974204578706f7274"
+    assert full.ends_with(tail)
+    let without = "8d${full[2..full.len() - tail.len()]}"
+    assert decode_task(without)?.feedback == .None
+    assert decode_task("8f${full[2..]}a565787472619103")? == otask()
+
+    let unknown_status = full.replace("a6737461747573a57265616479", "a6737461747573a6726574697265")
+    assert decode_task(unknown_status)?.status == .Unrecognized
+    let as_map = full.replace("a6737461747573a57265616479", "a673746174757381a5726561647ac0")
+    assert decode_task(as_map)?.status == .Unrecognized
+    let mode_map = full.replace("a46d6f6465a57772697465", "a46d6f646581a6777269746563c0")
+    assert decode_task(mode_map)?.mode == .Unrecognized
+    let mode_with_value = full.replace("a46d6f6465a57772697465", "a46d6f646581a57772697465a161")
+    assert decode_refusal(mode_with_value) == "invalid type: unit variant `write` carries a value"
+
+    assert decode_refusal("8f${full[2..]}a26964c0").starts_with("duplicate field `id`")
+    assert decode_refusal("81a57469746c65a161") == "missing field `id`"
+    let text_id = full.replace("a26964c4100198a1b2000070008000000000000010", "a26964d92430313938613162322d303030302d373030302d383030302d303030303030303030303130")
+    assert decode_task(text_id)?.id == ou(10)
+}
+
+test "a struct sent as an array reads its fields in declaration order" {
+    let w = msgpack.Writer.new()
+    w.write_array_len(6)
+    orch_write_id(mut w, ou(1))?
+    w.write_str("k")?
+    w.write_str("1")?
+    w.write_uint64(2)
+    w.write_nil()
+    w.write_str("2026-12-28T12:00:00Z")?
+    let d = gold_doc(gold_hex(w.view_of()))?
+    let entry = BoardEntry.decode(d, d.root())?
+    assert entry == BoardEntry { run_id: ou(1), key: "k", value_json: "1", version: 2, updated_by: .None, updated_at: gold_ts("2026-12-28T12:00:00Z") }
 }
