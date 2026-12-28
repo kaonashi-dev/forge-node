@@ -1,0 +1,231 @@
+namespace proto
+
+priv const TERM_HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn term_hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(TERM_HEX_DIGITS[hi..hi + 1])
+        out.push(TERM_HEX_DIGITS[lo..lo + 1])
+    }
+    out
+}
+
+priv fn term_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else { c - 'a' + 10 }
+}
+
+priv fn term_unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        out.push((term_nibble(text.byte(i)) << 4) | term_nibble(text.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+priv fn term_cell(move text: str, fg: Color, bg: Color, bits: u16) -> Cell {
+    Cell { text, fg, bg, flags: CellFlags { bits } }
+}
+
+priv fn term_snapshot_one() -> TerminalSnapshot {
+    TerminalSnapshot {
+        seq: 42
+        size: PtySize { cols: 80, rows: 24 }
+        visible: [Row.blank(2), Row.blank(2)]
+        scrollback_tail: [Row { cells: [term_cell("x", .Indexed(2), .Rgb(9, 9, 9), 5)], wrapped: true }]
+        scrollback_len: 7
+        cursor: Cursor { line: 3, col: 4, shape: .Beam, visible: true }
+        modes: TermModes { alt_screen: true, bracketed_paste: true, mouse_mode: .ButtonEvent, mouse_sgr: true }
+        title: .Some("vim")
+    }
+}
+
+priv const TERM_SNAPSHOT_ONE_HEX: str = "89a37365712aa473697a6584a4636f6c7350a4726f777318ab706978656c5f776964746800ac706978656c5f68656967687400a776697369626c659282a563656c6c739294a12000000094a120000000a777726170706564c282a563656c6c739294a12000000094a120000000a777726170706564c2af7363726f6c6c6261636b5f7461696c9182a563656c6c739194a17803ce0109090905a777726170706564c3ae7363726f6c6c6261636b5f6c656e07b57363726f6c6c6261636b5f67656e65726174696f6e00a6637572736f7284a46c696e6503a3636f6c04a57368617065a44265616da776697369626c65c3a56d6f64657387aa616c745f73637265656ec3af627261636b657465645f7061737465c3af6170705f637572736f725f6b657973c2aa6170705f6b6579706164c2aa6d6f7573655f6d6f6465ab427574746f6e4576656e74a96d6f7573655f736772c3ac666f6375735f6576656e7473c2a57469746c65a376696d"
+
+priv fn term_snapshot_two() -> TerminalSnapshot {
+    TerminalSnapshot {
+        seq: 300000
+        size: PtySize { cols: 1000, rows: 500, pixel_width: 1600, pixel_height: 65535 }
+        visible: [Row {
+            cells: [
+                term_cell("世", .Indexed(255), .Rgb(255, 128, 0), 129),
+                term_cell("", .Default, .Default, 256),
+                term_cell("é", .Indexed(0), .Default, 32767),
+            ]
+            wrapped: true
+        }]
+        scrollback_len: 4294967296
+        scrollback_generation: 70000
+        cursor: Cursor { line: 499, col: 999, shape: .Hidden, visible: false }
+        modes: TermModes { app_cursor_keys: true, app_keypad: true, mouse_mode: .AnyEvent, focus_events: true }
+    }
+}
+
+priv const TERM_SNAPSHOT_TWO_HEX: str = "89a3736571ce000493e0a473697a6584a4636f6c73cd03e8a4726f7773cd01f4ab706978656c5f7769647468cd0640ac706978656c5f686569676874cdffffa776697369626c659182a563656c6c739394a3e4b896cd0100ce01ff8000cc8194a00000cd010094a2c3a90100cd7fffa777726170706564c3af7363726f6c6c6261636b5f7461696c90ae7363726f6c6c6261636b5f6c656ecf0000000100000000b57363726f6c6c6261636b5f67656e65726174696f6ece00011170a6637572736f7284a46c696e65cd01f3a3636f6ccd03e7a57368617065a648696464656ea776697369626c65c2a56d6f64657387aa616c745f73637265656ec2af627261636b657465645f7061737465c2af6170705f637572736f725f6b657973c3aa6170705f6b6579706164c3aa6d6f7573655f6d6f6465a8416e794576656e74a96d6f7573655f736772c2ac666f6375735f6576656e7473c3a57469746c65c0"
+
+priv fn term_delta_one() -> TerminalDelta {
+    TerminalDelta {
+        seq: 5
+        rows: [
+            (0, Row { cells: [term_cell("a", .Default, .Default, 1), Cell {}] }),
+            (300, Row { cells: [], wrapped: true }),
+        ]
+        patches: [CellPatch { line: 1, first: 7, row: Row { cells: [term_cell("😀", .Rgb(1, 2, 3), .Indexed(15), 128)] } }]
+        scrollback_len: 12
+        scrollback_generation: 3
+        scrolled_lines: 200
+        cursor: Cursor { line: 1, col: 8, shape: .Underline, visible: true }
+        modes: TermModes { bracketed_paste: true, mouse_mode: .Normal, mouse_sgr: true }
+    }
+}
+
+priv const TERM_DELTA_ONE_HEX: str = "88a373657105a4726f777392920082a563656c6c739294a16100000194a120000000a777726170706564c292cd012c82a563656c6c7390a777726170706564c3a7706174636865739183a46c696e6501a5666972737407a3726f7782a563656c6c739194a4f09f9880ce0101020310cc80a777726170706564c2ae7363726f6c6c6261636b5f6c656e0cb57363726f6c6c6261636b5f67656e65726174696f6e03ae7363726f6c6c65645f6c696e6573ccc8a6637572736f7284a46c696e6501a3636f6c08a57368617065a9556e6465726c696e65a776697369626c65c3a56d6f64657387aa616c745f73637265656ec2af627261636b657465645f7061737465c3af6170705f637572736f725f6b657973c2aa6170705f6b6579706164c2aa6d6f7573655f6d6f6465a64e6f726d616ca96d6f7573655f736772c3ac666f6375735f6576656e7473c2"
+
+priv const TERM_DELTA_EMPTY_HEX: str = "88a373657100a4726f777390a77061746368657390ae7363726f6c6c6261636b5f6c656e00b57363726f6c6c6261636b5f67656e65726174696f6e00ae7363726f6c6c65645f6c696e6573ceffffffffa6637572736f7284a46c696e6500a3636f6c00a57368617065a5426c6f636ba776697369626c65c2a56d6f64657387aa616c745f73637265656ec2af627261636b657465645f7061737465c2af6170705f637572736f725f6b657973c2aa6170705f6b6579706164c2aa6d6f7573655f6d6f6465a34f6666a96d6f7573655f736772c2ac666f6375735f6576656e7473c2"
+
+test "a snapshot encodes to the daemon's bytes and decodes back" {
+    let snap = term_snapshot_one()
+    assert term_hex(snap.to_msgpack()?) == TERM_SNAPSHOT_ONE_HEX
+    assert TerminalSnapshot.from_msgpack(term_unhex(TERM_SNAPSHOT_ONE_HEX))? == snap
+}
+
+test "wide integers, multibyte text and a missing title keep the daemon's bytes" {
+    let snap = term_snapshot_two()
+    assert term_hex(snap.to_msgpack()?) == TERM_SNAPSHOT_TWO_HEX
+    assert TerminalSnapshot.from_msgpack(term_unhex(TERM_SNAPSHOT_TWO_HEX))? == snap
+}
+
+test "a delta with rows and patches encodes to the daemon's bytes and decodes back" {
+    let delta = term_delta_one()
+    assert term_hex(delta.to_msgpack()?) == TERM_DELTA_ONE_HEX
+    assert TerminalDelta.from_msgpack(term_unhex(TERM_DELTA_ONE_HEX))? == delta
+}
+
+test "an empty delta keeps the wire defaults" {
+    let delta = TerminalDelta { scrolled_lines: 4294967295 }
+    assert term_hex(delta.to_msgpack()?) == TERM_DELTA_EMPTY_HEX
+    assert TerminalDelta.from_msgpack(term_unhex(TERM_DELTA_EMPTY_HEX))? == delta
+}
+
+test "a delta names the rows it carries, whole or patched" {
+    let delta = term_delta_one()
+    assert delta.changes_row(0)
+    assert delta.changes_row(300)
+    assert delta.changes_row(1)
+    assert !delta.changes_row(2)
+}
+
+test "an unknown packed color is refused" {
+    let w = msgpack.Writer.new()
+    w.write_array_len(4)
+    w.write_str("x")?
+    w.write_uint32(0x0200_0000)
+    w.write_uint32(0)
+    w.write_uint16(0)
+    let bytes = w.finish()
+    let r = msgpack.Reader.new(bytes)?
+    let refused = try Cell.read(mut r)
+    assert refused.is_err()
+}
+
+test "scrollback rows keep a negative origin and an embedded snapshot" {
+    let block = ScrollbackRows {
+        generation: 9
+        snapshot: .Some(Box.new(term_snapshot_one()))
+        from_line: -12
+        rows: [Row.blank(1)]
+    }
+    let w = msgpack.Writer.new()
+    block.write(mut w)?
+    let bytes = w.finish()
+    let r = msgpack.Reader.new(bytes)?
+    assert ScrollbackRows.read(mut r)? == block
+}
+
+test "each attribute owns a distinct bit" {
+    let all = [CELL_BOLD, CELL_ITALIC, CELL_UNDERLINE, CELL_INVERSE, CELL_DIM, CELL_STRIKEOUT, CELL_HIDDEN, CELL_WIDE_CHAR, CELL_WIDE_SPACER]
+    for i in 0..all.len() {
+        assert all[i].bits.popcount() == 1
+        for j in i + 1..all.len() { assert all[i].bits & all[j].bits == 0 }
+    }
+}
+
+test "a color packs into one integer and back" {
+    let colors = [Color.Default, .Indexed(0), .Indexed(127), .Indexed(255), .Rgb(0, 0, 0), .Rgb(9, 128, 255)]
+    for c in colors {
+        assert Color.unpacked(c.packed()) == .Some(c)
+        let w = msgpack.Writer.new()
+        c.write(mut w)
+        assert w.len() <= 5
+        let bytes = w.finish()
+        let r = msgpack.Reader.new(bytes)?
+        assert Color.read(mut r)? == c
+    }
+    assert Color.unpacked(0x0200_0000) == .None
+}
+
+test "contains tests every bit of the queried set" {
+    let styled = CELL_BOLD.union(CELL_UNDERLINE)
+    assert styled.contains(CELL_BOLD)
+    assert styled.contains(CELL_UNDERLINE)
+    assert styled.contains(CELL_BOLD.union(CELL_UNDERLINE))
+    assert !styled.contains(CELL_ITALIC)
+    // A superset query fails even though one of its bits is present.
+    assert !styled.contains(CELL_BOLD.union(CELL_ITALIC))
+    assert styled.contains(CellFlags {})
+    assert CellFlags {}.contains(CellFlags {})
+    assert !CellFlags {}.contains(CELL_BOLD)
+}
+
+test "insert and remove touch only the named bits" {
+    let f = CellFlags {}
+    f.insert(CELL_BOLD)
+    f.insert(CELL_ITALIC)
+    assert f == CELL_BOLD.union(CELL_ITALIC)
+    f.insert(CELL_BOLD)
+    assert f == CELL_BOLD.union(CELL_ITALIC)
+    f.remove(CELL_BOLD)
+    assert f == CELL_ITALIC
+    f.remove(CELL_HIDDEN)
+    assert f == CELL_ITALIC
+    f.remove(CELL_ITALIC)
+    assert f == CellFlags {}
+}
+
+test "a default cell is one space in the terminal default colors" {
+    let cell = Cell {}
+    assert cell.text == " "
+    assert cell.fg == .Default
+    assert cell.bg == .Default
+    assert cell.flags == CellFlags {}
+}
+
+test "a blank row is cols default cells and never wrapped" {
+    let row = Row.blank(3)
+    assert row.cells.len() == 3
+    for c in row.cells { assert c == Cell {} }
+    assert !row.wrapped
+    assert Row.blank(0).cells.is_empty()
+}
+
+test "the wire defaults are the neutral ones" {
+    let cursor = Cursor {}
+    assert cursor.line == 0 && cursor.col == 0
+    assert cursor.shape == .Block
+    assert !cursor.visible
+    assert TermModes {}.mouse_mode == .Off
+    assert DEFAULT_SCROLLBACK_TAIL == 200
+}
+
+test "an untrusted size is clamped before anything allocates" {
+    let huge = PtySize { cols: 65535, rows: 65535, pixel_width: 4, pixel_height: 8 }.sanitized()
+    assert huge.cols == PTY_MAX_COLS
+    assert huge.rows == PTY_MAX_ROWS
+    assert huge.pixel_width == 4 && huge.pixel_height == 8
+    let zero = PtySize { cols: 0, rows: 0 }.sanitized()
+    assert zero.cols == 1 && zero.rows == 1
+}
