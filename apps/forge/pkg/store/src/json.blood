@@ -1,0 +1,775 @@
+namespace store
+
+// JSON columns hold byte for byte what `serde_json::to_string` writes for the Rust daemon's types
+// (field order, `null` for an absent option, internally tagged enums with the tag first), so
+// either daemon reads the other's rows. Decoding follows serde's derive: unknown fields are
+// ignored, a field marked `#[serde(default)]` may be missing, any other may not.
+
+priv fn jq(s: str) -> str { std.json.encode(s) }
+
+priv fn jq_opt(s: Option<str>) -> str {
+    match s {
+        .Some(v) => jq(v)
+        .None => "null"
+    }
+}
+
+priv fn jb(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn jid(id: proto.Id) -> str { jq(id.text()) }
+
+priv fn jid_opt(id: Option<proto.Id>) -> str {
+    match id {
+        .Some(v) => jid(v)
+        .None => "null"
+    }
+}
+
+priv fn jn_opt(n: Option<u64>) -> str {
+    match n {
+        .Some(v) => "$v"
+        .None => "null"
+    }
+}
+
+priv fn ji_opt(n: Option<i32>) -> str {
+    match n {
+        .Some(v) => "$v"
+        .None => "null"
+    }
+}
+
+priv fn jids(ids: [proto.Id]) -> str {
+    let out = "["
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push(jid(ids[i]))
+    }
+    out.push("]")
+    out
+}
+
+// ---- reading -----------------------------------------------------------------------------------
+
+priv fn bad(c: std.json.Cursor, expected: str) -> std.json.Bad {
+    std.json.Bad { at: c.offset(), expected: expected.clone(), found: .Other }
+}
+
+priv fn json_error(what: str, text: str, e: std.json.Bad) -> Error { decode_error(what, text, e.format()) }
+
+priv fn r_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { c.field(key)?.as_str()? }
+
+priv fn r_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { c.field(key)?.as_u64()? }
+
+priv fn r_u32_at(c: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let n = c.as_u64()?
+    if n > 4294967295 { fail bad(c, "u32") }
+    n.to_u32()
+}
+
+priv fn r_u32(c: std.json.Cursor, key: str) -> u32 fails { std.json.Bad } { r_u32_at(c.field(key)?)? }
+
+priv fn r_u32_or(c: std.json.Cursor, key: str) -> u32 fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => r_u32_at(v)?
+        .None => 0
+    }
+}
+
+priv fn r_opt_u32(c: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => .Some(r_u32_at(v)?)
+        .None => .None
+    }
+}
+
+priv fn r_opt_i32(c: std.json.Cursor, key: str) -> Option<i32> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    let n = v.as_i64()?
+    if n < -2147483648 || n > 2147483647 { fail bad(v, "i32") }
+    .Some(n.to_i32())
+}
+
+priv fn r_bool(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } { c.field(key)?.as_bool()? }
+
+priv fn r_id_at(c: std.json.Cursor) -> proto.Id fails { std.json.Bad } {
+    let .Some(id) = proto.Id.parse_strict(c.as_str()?) else { fail bad(c, "a UUID") }
+    id
+}
+
+priv fn r_id(c: std.json.Cursor, key: str) -> proto.Id fails { std.json.Bad } { r_id_at(c.field(key)?)? }
+
+priv fn r_opt_id(c: std.json.Cursor, key: str) -> Option<proto.Id> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => .Some(r_id_at(v)?)
+        .None => .None
+    }
+}
+
+priv fn r_ts(c: std.json.Cursor, key: str) -> proto.Timestamp fails { std.json.Bad } {
+    let v = c.field(key)?
+    let s = v.as_str()?
+    if !proto.Timestamp.is_rfc3339(s) { fail bad(v, "an RFC 3339 timestamp") }
+    proto.Timestamp { text: s }
+}
+
+priv fn r_strs_at(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let it = c
+    while it.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+    out
+}
+
+priv fn r_strs(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } { r_strs_at(c.field(key)?)? }
+
+priv fn r_strs_or(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => r_strs_at(v)?
+        .None => []
+    }
+}
+
+priv fn r_ids_or(c: std.json.Cursor, key: str) -> Vec<proto.Id> fails { std.json.Bad } {
+    let out: Vec<proto.Id> = []
+    let .Some(v) = c.opt_field(key)? else { return out }
+    let it = v
+    while it.next_elem()? is .Some(e) { out.push(r_id_at(e)?) }
+    out
+}
+
+// ---- string lists ------------------------------------------------------------------------------
+
+pub fn decode_strings(what: str, text: str) -> Vec<str> fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try r_strs_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error(what, text, e)
+    }
+}
+
+// ---- context envelopes -------------------------------------------------------------------------
+
+priv fn artifact_kind_from(name: str) -> Option<proto.ContextArtifactKind> {
+    match name {
+        "Text" => .Some(.Text)
+        "Plan" => .Some(.Plan)
+        "Review" => .Some(.Review)
+        "FileReference" => .Some(.FileReference)
+        "DiffReference" => .Some(.DiffReference)
+        "CommitReference" => .Some(.CommitReference)
+        "TerminalExcerpt" => .Some(.TerminalExcerpt)
+        "StructuredJson" => .Some(.StructuredJson)
+        _ => .None
+    }
+}
+
+pub fn encode_artifacts(items: [proto.ContextArtifactRef]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"kind\":${jq(items[i].kind.name())},\"value\":${jq(items[i].value)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn artifacts_at(c: std.json.Cursor) -> Vec<proto.ContextArtifactRef> fails { std.json.Bad } {
+    let out: Vec<proto.ContextArtifactRef> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        let k = e.field("kind")?
+        let .Some(kind) = artifact_kind_from(k.as_str()?) else { fail bad(k, "a ContextArtifactKind") }
+        out.push(proto.ContextArtifactRef { kind, value: r_str(e, "value")? })
+    }
+    out
+}
+
+pub fn decode_artifacts(text: str) -> Vec<proto.ContextArtifactRef> fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try artifacts_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("artifacts", text, e)
+    }
+}
+
+pub fn encode_git_context(g: proto.GitContextRef) -> str {
+    "{\"repo_path\":${jq(g.repo_path)},\"branch\":${jq_opt(g.branch)},\"commit\":${jq_opt(g.commit)}}"
+}
+
+priv fn git_context_at(c: std.json.Cursor) -> proto.GitContextRef fails { std.json.Bad } {
+    proto.GitContextRef { repo_path: r_str(c, "repo_path")?, branch: c.opt_str("branch")?, commit: c.opt_str("commit")? }
+}
+
+pub fn decode_git_context(text: str) -> proto.GitContextRef fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try git_context_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("git context", text, e)
+    }
+}
+
+// ---- project actions ---------------------------------------------------------------------------
+
+/// The `project_actions.spec` column: every field of an action a run reads besides its label,
+/// command and kind.
+pub struct ActionSpec {
+    pub cwd: Option<str> = .None
+    pub single_instance: bool
+    pub ready: proto.ActionReady = .None
+    pub port: Option<proto.ActionPort> = .None
+    pub depends_on: Vec<proto.Id> = []
+    pub source: proto.ActionSource
+    pub gate: bool = false
+}
+
+priv fn encode_ready(r: proto.ActionReady) -> str {
+    match r {
+        .Port { timeout_secs } => "{\"kind\":\"port\",\"timeout_secs\":$timeout_secs}"
+        .Output { pattern, timeout_secs } => "{\"kind\":\"output\",\"pattern\":${jq(pattern)},\"timeout_secs\":$timeout_secs}"
+        .None => "{\"kind\":\"none\"}"
+    }
+}
+
+priv fn encode_action_source(s: proto.ActionSource) -> str {
+    match s {
+        .Detected => "{\"kind\":\"detected\"}"
+        .Manual => "{\"kind\":\"manual\"}"
+        .Repo(file_hash) => "{\"kind\":\"repo\",\"file_hash\":${jq(file_hash)}}"
+    }
+}
+
+pub fn encode_action_spec(s: ActionSpec) -> str {
+    let port = match s.port {
+        .Some(p) => "{\"base\":${p.base},\"per_worktree\":${jb(p.per_worktree)}}"
+        .None => "null"
+    }
+    "{\"cwd\":${jq_opt(s.cwd)},\"single_instance\":${jb(s.single_instance)},\"ready\":${encode_ready(s.ready)},\"port\":$port,\"depends_on\":${jids(s.depends_on)},\"source\":${encode_action_source(s.source)},\"gate\":${jb(s.gate)}}"
+}
+
+// An unknown probe kind reads as `None` (`#[serde(other)]`); a known one with a missing field fails.
+priv fn ready_at(c: std.json.Cursor) -> proto.ActionReady fails { std.json.Bad } {
+    match r_str(c, "kind")? {
+        "port" => .Port { timeout_secs: r_u64(c, "timeout_secs")? }
+        "output" => .Output { pattern: r_str(c, "pattern")?, timeout_secs: r_u64(c, "timeout_secs")? }
+        _ => .None
+    }
+}
+
+priv fn action_source_at(c: std.json.Cursor) -> proto.ActionSource fails { std.json.Bad } {
+    let k = c.field("kind")?
+    match k.as_str()? {
+        "detected" => .Detected
+        "manual" => .Manual
+        "repo" => .Repo { file_hash: r_str(c, "file_hash")? }
+        _ => fail bad(k, "an ActionSource kind")
+    }
+}
+
+priv fn action_spec_at(c: std.json.Cursor) -> ActionSpec fails { std.json.Bad } {
+    let ready: proto.ActionReady = match c.opt_field("ready")? {
+        .Some(r) => ready_at(r)?
+        .None => .None
+    }
+    let port: Option<proto.ActionPort> = match c.opt_field("port")? {
+        .Some(p) => {
+            let base = p.field("base")?
+            let n = base.as_u64()?
+            if n > 65535 { fail bad(base, "u16") }
+            .Some(proto.ActionPort { base: n.to_u16(), per_worktree: r_bool(p, "per_worktree")? })
+        }
+        .None => .None
+    }
+    ActionSpec {
+        cwd: c.opt_str("cwd")?
+        single_instance: r_bool(c, "single_instance")?
+        ready
+        port
+        depends_on: r_ids_or(c, "depends_on")?
+        source: action_source_at(c.field("source")?)?
+        gate: c.bool_or("gate", false)?
+    }
+}
+
+pub fn decode_action_spec(text: str) -> ActionSpec fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try action_spec_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("action spec", text, e)
+    }
+}
+
+// ---- share rules -------------------------------------------------------------------------------
+
+pub fn encode_share_strategy(s: proto.ShareStrategy) -> str {
+    match s {
+        .Copy => "{\"kind\":\"copy\"}"
+        .Clone => "{\"kind\":\"clone\"}"
+        .Link => "{\"kind\":\"link\"}"
+        .Run { command, timeout_secs } => "{\"kind\":\"run\",\"command\":${jq(command)},\"timeout_secs\":$timeout_secs}"
+    }
+}
+
+priv fn share_strategy_at(c: std.json.Cursor) -> proto.ShareStrategy fails { std.json.Bad } {
+    let k = c.field("kind")?
+    match k.as_str()? {
+        "copy" => .Copy
+        "clone" => .Clone
+        "link" => .Link
+        "run" => .Run { command: r_str(c, "command")?, timeout_secs: r_u64(c, "timeout_secs")? }
+        _ => fail bad(k, "a ShareStrategy kind")
+    }
+}
+
+pub fn decode_share_strategy(text: str) -> proto.ShareStrategy fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try share_strategy_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("share strategy", text, e)
+    }
+}
+
+// ---- reviews -----------------------------------------------------------------------------------
+
+pub fn encode_review_target(t: proto.ReviewTarget) -> str {
+    match t {
+        .Workspace { workspace_id, base } => "{\"kind\":\"workspace\",\"workspace_id\":${jid(workspace_id)},\"base\":${jq_opt(base)}}"
+        .PullRequest { workspace_id, number, base } => "{\"kind\":\"pull_request\",\"workspace_id\":${jid(workspace_id)},\"number\":$number,\"base\":${jq_opt(base)}}"
+    }
+}
+
+priv fn review_target_at(c: std.json.Cursor) -> proto.ReviewTarget fails { std.json.Bad } {
+    let k = c.field("kind")?
+    match k.as_str()? {
+        "workspace" => .Workspace { workspace_id: r_id(c, "workspace_id")?, base: c.opt_str("base")? }
+        "pull_request" => .PullRequest { workspace_id: r_id(c, "workspace_id")?, number: r_u32(c, "number")?, base: c.opt_str("base")? }
+        _ => fail bad(k, "a ReviewTarget kind")
+    }
+}
+
+pub fn decode_review_target(text: str) -> proto.ReviewTarget fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try review_target_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("ReviewTarget", text, e)
+    }
+}
+
+priv fn encode_choices(items: [proto.HypothesisChoice]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"hypothesis\":${jq(items[i].hypothesis.name())},\"reason\":${jq(items[i].reason)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn choices_at(c: std.json.Cursor) -> Vec<proto.HypothesisChoice> fails { std.json.Bad } {
+    let out: Vec<proto.HypothesisChoice> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        out.push(proto.HypothesisChoice { hypothesis: proto.Hypothesis.named(r_str(e, "hypothesis")?), reason: r_str(e, "reason")? })
+    }
+    out
+}
+
+priv fn choices_or(c: std.json.Cursor, key: str) -> Vec<proto.HypothesisChoice> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => choices_at(v)?
+        .None => []
+    }
+}
+
+pub fn encode_coverage(c: proto.Coverage) -> str {
+    let intent = match c.intent {
+        .Some(i) => "{\"sources\":${json_strings(i.sources)},\"bytes\":${i.bytes},\"truncated\":${jb(i.truncated)}}"
+        .None => "null"
+    }
+    let late = match c.late {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+    "{\"included\":${json_strings(c.included)},\"excluded\":${json_strings(c.excluded)},\"truncated\":${json_strings(c.truncated)},\"redactions\":${c.redactions},\"notes\":${json_strings(c.notes)},\"rules\":${json_strings(c.rules)},\"withheld\":${json_strings(c.withheld)},\"unverified\":${c.unverified},\"proposed\":${c.proposed},\"without_reachability\":${c.without_reachability},\"hypotheses\":${encode_choices(c.hypotheses)},\"acknowledged_scope\":${jq_opt(c.acknowledged_scope)},\"intent\":$intent,\"late\":$late}"
+}
+
+priv fn coverage_at(c: std.json.Cursor) -> proto.Coverage fails { std.json.Bad } {
+    let intent: Option<proto.IntentCoverage> = match c.opt_field("intent")? {
+        .Some(i) => .Some(proto.IntentCoverage { sources: r_strs(i, "sources")?, bytes: r_u32(i, "bytes")?, truncated: r_bool(i, "truncated")? })
+        .None => .None
+    }
+    proto.Coverage {
+        included: r_strs(c, "included")?
+        excluded: r_strs(c, "excluded")?
+        truncated: r_strs(c, "truncated")?
+        redactions: r_u32(c, "redactions")?
+        notes: r_strs(c, "notes")?
+        rules: r_strs_or(c, "rules")?
+        withheld: r_strs_or(c, "withheld")?
+        unverified: r_u32_or(c, "unverified")?
+        proposed: r_u32_or(c, "proposed")?
+        without_reachability: r_u32_or(c, "without_reachability")?
+        hypotheses: choices_or(c, "hypotheses")?
+        acknowledged_scope: c.opt_str("acknowledged_scope")?
+        intent
+        late: r_opt_u32(c, "late")?
+    }
+}
+
+pub fn decode_coverage(text: str) -> proto.Coverage fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try coverage_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("Coverage", text, e)
+    }
+}
+
+pub fn encode_diagrams(items: [proto.Diagram]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        let d = items[i]
+        out.push("{\"kind\":${jq(d.kind.wire_name())},\"title\":${jq(d.title)},\"nodes\":[")
+        for j in 0..d.nodes.len() {
+            if j > 0 { out.push(",") }
+            out.push("{\"id\":${jq(d.nodes[j].id)},\"label\":${jq(d.nodes[j].label)}}")
+        }
+        out.push("],\"edges\":[")
+        for j in 0..d.edges.len() {
+            if j > 0 { out.push(",") }
+            out.push("{\"from\":${jq(d.edges[j].from)},\"to\":${jq(d.edges[j].to)},\"label\":${jq(d.edges[j].label)}}")
+        }
+        out.push("]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn diagrams_at(c: std.json.Cursor) -> Vec<proto.Diagram> fails { std.json.Bad } {
+    let out: Vec<proto.Diagram> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        let k = e.field("kind")?
+        let .Some(kind) = proto.DiagramKind.from_wire(k.as_str()?) else { fail bad(k, "a DiagramKind") }
+        let nodes: Vec<proto.DiagramNode> = []
+        let ns = e.field("nodes")?
+        while ns.next_elem()? is .Some(n) { nodes.push(proto.DiagramNode { id: r_str(n, "id")?, label: r_str(n, "label")? }) }
+        let edges: Vec<proto.DiagramEdge> = []
+        let es = e.field("edges")?
+        while es.next_elem()? is .Some(g) { edges.push(proto.DiagramEdge { from: r_str(g, "from")?, to: r_str(g, "to")?, label: g.str_or("label", "")? }) }
+        out.push(proto.Diagram { kind, title: r_str(e, "title")?, nodes, edges })
+    }
+    out
+}
+
+pub fn decode_diagrams(text: str) -> Vec<proto.Diagram> fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try diagrams_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("diagrams", text, e)
+    }
+}
+
+pub fn encode_review_request(r: proto.ReviewRequest) -> str {
+    let tier = match r.tier {
+        .Some(t) => jq(t.name())
+        .None => "null"
+    }
+    let count = match r.reviewers.count {
+        .Some(n) => "$n"
+        .None => "null"
+    }
+    let hypotheses = "["
+    for i in 0..r.reviewers.hypotheses.len() {
+        if i > 0 { hypotheses.push(",") }
+        hypotheses.push(jq(r.reviewers.hypotheses[i].name()))
+    }
+    hypotheses.push("]")
+    "{\"tier\":$tier,\"preset\":${jq_opt(r.preset)},\"instructions\":${jq_opt(r.instructions)},\"options\":{\"model\":${jq_opt(r.options.model)},\"effort\":${jq_opt(r.options.effort)}},\"reviewers\":{\"reference\":${jq_opt(r.reviewers.reference)},\"count\":$count,\"hypotheses\":$hypotheses},\"profile_id\":${jid_opt(r.profile_id)}}"
+}
+
+priv fn review_request_at(c: std.json.Cursor) -> proto.ReviewRequest fails { std.json.Bad } {
+    let tier: Option<proto.Tier> = match c.opt_field("tier")? {
+        .Some(t) => {
+            let .Some(v) = proto.Tier.parse(t.as_str()?) else { fail bad(t, "a Tier") }
+            .Some(v)
+        }
+        .None => .None
+    }
+    let options = match c.opt_field("options")? {
+        .Some(o) => proto.AgentLaunchOptions { model: o.opt_str("model")?, effort: o.opt_str("effort")? }
+        .None => proto.AgentLaunchOptions {}
+    }
+    let reviewers = match c.opt_field("reviewers")? {
+        .Some(v) => {
+            let count: Option<u8> = match v.opt_field("count")? {
+                .Some(n) => {
+                    let x = n.as_u64()?
+                    if x > 255 { fail bad(n, "u8") }
+                    .Some(x.to_u8())
+                }
+                .None => .None
+            }
+            let hypotheses: Vec<proto.Hypothesis> = []
+            if v.opt_field("hypotheses")? is .Some(hs) {
+                let it = hs
+                while it.next_elem()? is .Some(h) { hypotheses.push(proto.Hypothesis.named(h.as_str()?)) }
+            }
+            proto.ReviewerOptions { reference: v.opt_str("reference")?, count, hypotheses }
+        }
+        .None => proto.ReviewerOptions {}
+    }
+    proto.ReviewRequest {
+        tier
+        preset: c.opt_str("preset")?
+        instructions: c.opt_str("instructions")?
+        options
+        reviewers
+        profile_id: r_opt_id(c, "profile_id")?
+    }
+}
+
+pub fn decode_review_request(text: str) -> proto.ReviewRequest fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try review_request_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("ReviewRequest", text, e)
+    }
+}
+
+// ---- sandbox runs ------------------------------------------------------------------------------
+
+pub fn encode_sandbox_targets(items: [proto.SandboxTarget]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        let t = items[i]
+        out.push("{\"name\":${jq(t.name)},\"exit_code\":${ji_opt(t.exit_code)},\"duration_ms\":${t.duration_ms},\"timed_out\":${jb(t.timed_out)},\"stdout\":${jq(t.stdout)},\"stderr\":${jq(t.stderr)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn sandbox_targets_at(c: std.json.Cursor) -> Vec<proto.SandboxTarget> fails { std.json.Bad } {
+    let out: Vec<proto.SandboxTarget> = []
+    let it = c
+    while it.next_elem()? is .Some(e) {
+        out.push(proto.SandboxTarget {
+            name: r_str(e, "name")?
+            exit_code: r_opt_i32(e, "exit_code")?
+            duration_ms: r_u64(e, "duration_ms")?
+            timed_out: e.bool_or("timed_out", false)?
+            stdout: r_str(e, "stdout")?
+            stderr: r_str(e, "stderr")?
+        })
+    }
+    out
+}
+
+pub fn decode_sandbox_targets(text: str) -> Vec<proto.SandboxTarget> fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try sandbox_targets_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("sandbox targets", text, e)
+    }
+}
+
+// ---- spec runs ---------------------------------------------------------------------------------
+
+priv fn encode_pick(p: proto.AgentPick) -> str {
+    "{\"provider\":${jq(p.provider)},\"profile\":${jid_opt(p.profile)},\"effort\":${jq_opt(p.effort)},\"model\":${jq_opt(p.model)}}"
+}
+
+priv fn pick_at(c: std.json.Cursor) -> proto.AgentPick fails { std.json.Bad } {
+    proto.AgentPick { provider: r_str(c, "provider")?, profile: r_opt_id(c, "profile")?, effort: c.opt_str("effort")?, model: c.opt_str("model")? }
+}
+
+priv fn encode_options(o: proto.SpecOptions) -> str {
+    let placement = match o.placement {
+        .Worktree { branch, base } => "{\"kind\":\"worktree\",\"branch\":${jq(branch)},\"base\":${jq_opt(base)}}"
+        .Checkout => "{\"kind\":\"checkout\"}"
+    }
+    "{\"placement\":$placement,\"delivery\":${jq(o.delivery.wire_name())},\"rounds\":${o.rounds},\"forge_review\":${jb(o.forge_review)},\"session_per_stage\":${jb(o.session_per_stage)},\"publish_spec\":${jb(o.publish_spec)},\"publish_report\":${jb(o.publish_report)},\"checks_offline\":${jb(o.checks_offline)}}"
+}
+
+priv fn options_at(c: std.json.Cursor) -> proto.SpecOptions fails { std.json.Bad } {
+    let p = c.field("placement")?
+    let k = p.field("kind")?
+    let placement: proto.Placement = match k.as_str()? {
+        "worktree" => .Worktree { branch: r_str(p, "branch")?, base: p.opt_str("base")? }
+        "checkout" => .Checkout
+        _ => fail bad(k, "a Placement kind")
+    }
+    let delivery: proto.Delivery = match c.opt_field("delivery")? {
+        .Some(d) => {
+            let .Some(v) = proto.Delivery.from_wire(d.as_str()?) else { fail bad(d, "a Delivery") }
+            v
+        }
+        .None => .NoCommit
+    }
+    proto.SpecOptions {
+        placement
+        delivery
+        rounds: r_u32(c, "rounds")?
+        forge_review: c.bool_or("forge_review", false)?
+        session_per_stage: c.bool_or("session_per_stage", false)?
+        publish_spec: c.bool_or("publish_spec", false)?
+        publish_report: c.bool_or("publish_report", false)?
+        checks_offline: c.bool_or("checks_offline", false)?
+    }
+}
+
+priv fn stage_at(c: std.json.Cursor) -> proto.SpecStage fails { std.json.Bad } {
+    let .Some(v) = proto.SpecStage.from_wire(c.as_str()?) else { fail bad(c, "a SpecStage") }
+    v
+}
+
+priv fn encode_check(r: proto.CheckRecord) -> str {
+    "{\"criterion\":${jq(r.criterion)},\"task\":${r.task},\"round\":${r.round},\"command\":${jq(r.command)},\"exit_code\":${ji_opt(r.exit_code)},\"timed_out\":${jb(r.timed_out)},\"not_verified\":${jq_opt(r.not_verified)},\"not_sandboxed\":${jq_opt(r.not_sandboxed)},\"duration_ms\":${r.duration_ms},\"log\":${jq(r.log)}}"
+}
+
+priv fn check_at(c: std.json.Cursor) -> proto.CheckRecord fails { std.json.Bad } {
+    proto.CheckRecord {
+        criterion: r_str(c, "criterion")?
+        task: c.u64_or("task", 0)?
+        round: r_u32(c, "round")?
+        command: r_str(c, "command")?
+        exit_code: r_opt_i32(c, "exit_code")?
+        timed_out: c.bool_or("timed_out", false)?
+        not_verified: c.opt_str("not_verified")?
+        not_sandboxed: c.opt_str("not_sandboxed")?
+        duration_ms: r_u64(c, "duration_ms")?
+        log: r_str(c, "log")?
+    }
+}
+
+pub fn encode_spec_run(v: proto.SpecRunView) -> str {
+    let draft = match v.draft {
+        .Some(d) => jq(d.as_str())
+        .None => "null"
+    }
+    let sessions = "["
+    for i in 0..v.sessions.len() {
+        if i > 0 { sessions.push(",") }
+        let s = v.sessions[i]
+        sessions.push("{\"role\":${jq(s.role.wire_name())},\"session_id\":${jid(s.session_id)},\"stage\":${jq(s.stage.as_str())},\"round\":${s.round}}")
+    }
+    sessions.push("]")
+    let gate = match v.gate {
+        .Some(g) => "{\"command\":${jq(g.command)},\"action_id\":${jid_opt(g.action_id)}}"
+        .None => "null"
+    }
+    let checks = "["
+    for i in 0..v.checks.len() {
+        if i > 0 { checks.push(",") }
+        checks.push(encode_check(v.checks[i]))
+    }
+    checks.push("]")
+    let outcome = match v.outcome {
+        .Some(o) => jq(o.as_str())
+        .None => "null"
+    }
+    let changes = match v.spec_changes {
+        .Some(d) => "{\"added\":${json_strings(d.added)},\"removed\":${json_strings(d.removed)},\"changed\":${json_strings(d.changed)}}"
+        .None => "null"
+    }
+    let out = "{\"id\":${jid(v.id)},\"project_id\":${jid(v.project_id)},\"workspace_id\":${jid(v.workspace_id)},\"name\":${jq(v.name)},\"stage\":${jq(v.stage.as_str())},\"draft\":$draft,\"route\":${jq(v.route.wire_name())},\"source\":{\"kind\":${jq(v.source.kind)},\"reference\":${jq(v.source.reference)},\"sha256\":${jq_opt(v.source.sha256)}},\"planner\":${encode_pick(v.planner)},\"coder\":${encode_pick(v.coder)},\"options\":${encode_options(v.options)},\"sessions\":$sessions,"
+    out.push("\"coder_workspace_id\":${jid_opt(v.coder_workspace_id)},\"base_commit\":${jq_opt(v.base_commit)},\"dirty_at_launch\":${json_strings(v.dirty_at_launch)},\"ledger_run\":${jid_opt(v.ledger_run)},\"tasks\":${jids(v.tasks)},\"current_task\":${v.current_task},\"round\":${v.round},\"gate\":$gate,\"checks\":$checks,\"deviations\":${json_strings(v.deviations)},\"review_id\":${jid_opt(v.review_id)},\"spec_sha256\":${jq_opt(v.spec_sha256)},\"plan_sha256\":${jq_opt(v.plan_sha256)},")
+    out.push("\"has_research\":${jb(v.has_research)},\"has_plan\":${jb(v.has_plan)},\"has_report\":${jb(v.has_report)},\"spec_artifact_url\":${jq_opt(v.spec_artifact_url)},\"report_artifact_url\":${jq_opt(v.report_artifact_url)},\"outcome\":$outcome,\"manual_checked\":${json_strings(v.manual_checked)},\"attention\":${jq_opt(v.attention)},\"last_reason\":${jq_opt(v.last_reason)},\"spec_warnings\":${json_strings(v.spec_warnings)},\"spec_changes\":$changes,\"suggested_risks\":${encode_choices(v.suggested_risks)},\"created_at\":${jq(v.created_at.text)},\"updated_at\":${jq(v.updated_at.text)}}")
+    out
+}
+
+priv fn spec_run_at(c: std.json.Cursor) -> proto.SpecRunView fails { std.json.Bad } {
+    let draft: Option<proto.DocKind> = match c.opt_field("draft")? {
+        .Some(d) => {
+            let .Some(k) = proto.DocKind.from_wire(d.as_str()?) else { fail bad(d, "a DocKind") }
+            .Some(k)
+        }
+        .None => .None
+    }
+    let route: proto.Route = match c.opt_field("route")? {
+        .Some(r) => {
+            let .Some(v) = proto.Route.from_wire(r.as_str()?) else { fail bad(r, "a Route") }
+            v
+        }
+        .None => .Standard
+    }
+    let src = c.field("source")?
+    let sessions: Vec<proto.SpecSession> = []
+    if c.opt_field("sessions")? is .Some(ss) {
+        let it = ss
+        while it.next_elem()? is .Some(s) {
+            let r = s.field("role")?
+            let .Some(role) = proto.SpecRole.from_wire(r.as_str()?) else { fail bad(r, "a SpecRole") }
+            sessions.push(proto.SpecSession { role, session_id: r_id(s, "session_id")?, stage: stage_at(s.field("stage")?)?, round: r_u32_or(s, "round")? })
+        }
+    }
+    let gate: Option<proto.GateCheck> = match c.opt_field("gate")? {
+        .Some(g) => .Some(proto.GateCheck { command: r_str(g, "command")?, action_id: r_opt_id(g, "action_id")? })
+        .None => .None
+    }
+    let checks: Vec<proto.CheckRecord> = []
+    if c.opt_field("checks")? is .Some(cs) {
+        let it = cs
+        while it.next_elem()? is .Some(r) { checks.push(check_at(r)?) }
+    }
+    let outcome: Option<proto.RunOutcome> = match c.opt_field("outcome")? {
+        .Some(o) => {
+            let .Some(v) = proto.RunOutcome.from_wire(o.as_str()?) else { fail bad(o, "a RunOutcome") }
+            .Some(v)
+        }
+        .None => .None
+    }
+    let spec_changes: Option<proto.CriteriaDiff> = match c.opt_field("spec_changes")? {
+        .Some(d) => .Some(proto.CriteriaDiff { added: r_strs_or(d, "added")?, removed: r_strs_or(d, "removed")?, changed: r_strs_or(d, "changed")? })
+        .None => .None
+    }
+    proto.SpecRunView {
+        id: r_id(c, "id")?
+        project_id: r_id(c, "project_id")?
+        workspace_id: r_id(c, "workspace_id")?
+        name: r_str(c, "name")?
+        stage: stage_at(c.field("stage")?)?
+        draft
+        route
+        source: proto.SourceRef { kind: r_str(src, "kind")?, reference: src.str_or("reference", "")?, sha256: src.opt_str("sha256")? }
+        planner: pick_at(c.field("planner")?)?
+        coder: pick_at(c.field("coder")?)?
+        options: options_at(c.field("options")?)?
+        sessions
+        coder_workspace_id: r_opt_id(c, "coder_workspace_id")?
+        base_commit: c.opt_str("base_commit")?
+        dirty_at_launch: r_strs_or(c, "dirty_at_launch")?
+        ledger_run: r_opt_id(c, "ledger_run")?
+        tasks: r_ids_or(c, "tasks")?
+        current_task: c.u64_or("current_task", 0)?
+        round: r_u32_or(c, "round")?
+        gate
+        checks
+        deviations: r_strs_or(c, "deviations")?
+        review_id: r_opt_id(c, "review_id")?
+        spec_sha256: c.opt_str("spec_sha256")?
+        plan_sha256: c.opt_str("plan_sha256")?
+        has_research: c.bool_or("has_research", false)?
+        has_plan: c.bool_or("has_plan", false)?
+        has_report: c.bool_or("has_report", false)?
+        spec_artifact_url: c.opt_str("spec_artifact_url")?
+        report_artifact_url: c.opt_str("report_artifact_url")?
+        outcome
+        manual_checked: r_strs_or(c, "manual_checked")?
+        attention: c.opt_str("attention")?
+        last_reason: c.opt_str("last_reason")?
+        spec_warnings: r_strs_or(c, "spec_warnings")?
+        spec_changes
+        suggested_risks: choices_or(c, "suggested_risks")?
+        created_at: r_ts(c, "created_at")?
+        updated_at: r_ts(c, "updated_at")?
+    }
+}
+
+pub fn decode_spec_run(text: str) -> proto.SpecRunView fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    match (try spec_run_at(std.json.Cursor.new(bytes))) {
+        .Ok(v) => v
+        .Err(e) => fail json_error("spec run", text, e)
+    }
+}
