@@ -35,7 +35,7 @@ pub struct HelloAck {
     pub editor_surface: EditorSurface = EditorSurface.Cells
 }
 
-/// What an integrated editor session draws with (``editor` surface`).
+/// What an integrated editor session draws with (`[editor] surface`).
 @derive(Copy, Eq, Show)
 pub enum EditorSurface {
     /// A TUI under a PTY, painted by the GUI as a cell grid.

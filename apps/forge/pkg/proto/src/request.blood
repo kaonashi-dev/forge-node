@@ -219,7 +219,7 @@ pub enum Request {
         kind: SearchKind
         limit: Option<u32>
     }
-    /// Ask the ``commit_message`` agent CLI to draft a commit message from the checkout's
+    /// Ask the `[commit_message]` agent CLI to draft a commit message from the checkout's
     /// uncommitted changes → `Ack` when the draft starts; the text or the failure arrives as
     /// `DaemonEvent.CommitMessageDrafted`.
     DraftCommitMessage { workspace_id: Id }

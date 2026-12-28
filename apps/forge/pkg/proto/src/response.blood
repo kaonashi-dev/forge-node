@@ -180,7 +180,7 @@ pub enum Response {
     /// Answers `GetStats`.
     DaemonStats(DaemonStats)
     /// Every resolved path, answering `GetPaths`. The worktrees root is the effective one after
-    /// ``worktrees` root`; it never appears in `ForgePaths` because that struct is the immutable
+    /// `[worktrees] root`; it never appears in `ForgePaths` because that struct is the immutable
     /// resolution.
     Paths { paths: ForgePaths, worktrees_root: str }
     /// The loaded configuration, answering `GetConfig`.
@@ -225,7 +225,7 @@ pub enum Response {
     }
 }
 
-/// The ``orchestration`` rails a `forgectl status` prints. Durations are seconds.
+/// The `[orchestration]` rails a `forgectl status` prints. Durations are seconds.
 @derive(Eq, Show)
 pub struct OrchestrationLimitsView {
     pub enabled: bool
