@@ -25,7 +25,7 @@ pub fn write_mode(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { 
 pub fn echo_script(line: str) -> str { "#!/bin/sh\necho '$line'\n" }
 
 /// An environment whose PATH is exactly `dirs` and which sets no variables.
-pub fn env_with_path(dirs: Vec<str>) -> proto.ResolvedEnvironment {
+pub fn env_with_path(move dirs: Vec<str>) -> proto.ResolvedEnvironment {
     proto.ResolvedEnvironment {
         shell: "/bin/sh"
         vars: []
