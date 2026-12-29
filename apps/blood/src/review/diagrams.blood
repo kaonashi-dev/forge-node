@@ -33,7 +33,12 @@ priv fn laid_out(source: str, style: mermaid.Style) -> mermaid.Scene fails { mer
 
 pub fn drawn_diagram(d: Diagram, t: Theme) -> DrawnDiagram {
     let source = d.source()
-    match (try laid_out(source, diagram_style(t))).ok() {
+    let layout = (try laid_out(source, diagram_style(t))).ok()
+    if d.title.starts_with("Partial (") {
+        let title = mermaid_text(d.title).replace("'", "''")
+        source = "---\ntitle: '$title'\n---\n$source"
+    }
+    match move layout {
         .Some(scene) => DrawnDiagram { title: d.title.clone(), scene: .Some(move scene), source }
         .None => DrawnDiagram { title: d.title.clone(), why: "This diagram could not be drawn, so here is its source.", source }
     }

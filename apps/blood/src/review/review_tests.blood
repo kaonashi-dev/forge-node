@@ -356,6 +356,10 @@ test "a click takes the keyboard to the findings, and j and k stay at the ends" 
 test "a sequence diagram is laid out, not only listed" {
     let d = Diagram { kind: "sequence", title: "Calls", nodes: [DiagramNode { id: "a", label: "A" }, DiagramNode { id: "b", label: "B" }], edges: [DiagramEdge { from: "a", to: "b", label: "pay" }] }
     assert drawn_diagram(d, default_theme(true)).scene is .Some(_)
+    d.title = "Partial (skipped 1 source file): Calls"
+    let partial = drawn_diagram(d, default_theme(true))
+    assert partial.scene is .Some(_)
+    assert partial.source.starts_with("---\ntitle: 'Partial (skipped 1 source file): Calls'\n---\nsequenceDiagram\n")
 }
 
 const RV_ELSEWHERE: Id = Id { hi: 7, lo: 12 }
