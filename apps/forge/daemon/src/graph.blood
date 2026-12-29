@@ -131,6 +131,6 @@ pub fn review_diagram(workspace: proto.Id, root: str, base: str, head: str, kind
     let response = read_review_diff(workspace, root, base, head)?
     let .WorkspaceDiff(diff) = move response else { fail proto.ProtocolError.internal("missing review diff") }
     if diff.truncated { fail proto.ProtocolError.invalid_request("the review diff exceeds the diagram budget") }
-    let graph = files.reviewed_graph(root, head, diff) catch { e => fail fs_err(e) }
-    .ReviewDiagram(files.diff_diagram(graph, diff.files, kind))
+    let drawing = files.reviewed_diagram(root, head, diff, kind) catch { e => fail fs_err(e) }
+    .ReviewDiagram(move drawing)
 }

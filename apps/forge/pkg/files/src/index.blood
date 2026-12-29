@@ -81,13 +81,18 @@ priv fn index_text(root: str, relative: str, limit: u64) -> str needs { std.sys.
     std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail FsError.Unavailable(relative.clone()) }
 }
 
-pub fn reviewed_graph(root: str, head: str, diff: proto.WorkspaceDiff) -> CodeGraph needs { std.sys.Process, std.sys.Env } fails { FsError } {
+pub fn reviewed_diagram(root: str, head: str, diff: proto.WorkspaceDiff, kind: proto.DiagramKind) -> Option<proto.Diagram> needs { std.sys.Process, std.sys.Env } fails { FsError } {
     let paths: Vec<str> = []
     for file in diff.files {
         if file.binary || file.status == .Deleted || source_dialect(file.path).is_none() { continue }
         if paths.len() >= INDEX_FILE_LIMIT { fail FsError.Unavailable("too many changed files for the diagram") }
         paths.push(file.path.clone())
     }
-    let (graph, _) = graph_from_blobs(root, head, paths)
-    graph
+    let (graph, skipped) = graph_from_blobs(root, head, paths)
+    let drawing = diff_diagram(graph, diff.files, kind)
+    if skipped.is_empty() { return drawing }
+    let count = if skipped.len() == 1 { "1 source file" } else { "${skipped.len()} source files" }
+    let .Some(diagram) = move drawing else { fail FsError.Unavailable("Cannot draw diagram: skipped $count") }
+    diagram.title = "Partial (skipped $count): ${diagram.title}"
+    .Some(move diagram)
 }

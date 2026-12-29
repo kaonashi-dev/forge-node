@@ -100,6 +100,11 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
             if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
             match move batch {
                 .Ok(b) => {
+                    if b.architecture is .Some(text) && core.projects.contains(plan.project) {
+                        if (try core.reviews.set_kb_entry(plan.project.text(), review.ARCHITECTURE, text, store.KB_DAEMON, review_time())) is .Err(e) {
+                            plan.run.coverage.notes.push("Could not store architecture.md: ${e.text()}")
+                        }
+                    }
                     if move std.mem.replace(mut b.checkout, .None) is .Some(indexed) {
                         if current && core.workspaces.contains(workspace) {
                             if core.jobs.submit(.Review(.Publish { plan, batch: b, indexed })) {
@@ -121,11 +126,6 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
             let workspace = plan.run.workspace_id
             core.finish_graph(GraphResult { workspace, result: .Ok(move indexed) })
             if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
-            if batch.architecture is .Some(text) && core.projects.contains(plan.project) {
-                if (try core.reviews.set_kb_entry(plan.project.text(), review.ARCHITECTURE, text, store.KB_DAEMON, review_time())) is .Err(e) {
-                    plan.run.coverage.notes.push("Could not store architecture.md: ${e.text()}")
-                }
-            }
             let deadline = std.sys.Clock.now() + plan.budget
             core.launch_reviewers(ReviewWait { plan, batch, deadline })
         }
