@@ -20,7 +20,9 @@
 #   scripts/dev editor conformance # build it, then run the black-box suite against that binary
 #   scripts/dev forge check  # generated-data checks + type-check + test the Blood daemon, forgectl
 #                            # and their packages (apps/forge)
-#   scripts/dev forge build  # build forge-daemon and forgectl into apps/forge/target
+#   scripts/dev forge conformance # build both, then test the Blood daemon against the Rust suite
+#   scripts/dev forge build [--target T] # build forge-daemon and forgectl into apps/forge/target
+#                            # ($FORGE_BUILD_OUT)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,6 +35,18 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 
 cmd="${1:-check}"
+
+fetch_blood() {
+  # A fresh machine has no receipts yet, so --frozen would refuse the first fetch.
+  local before
+  before="$(shasum package.lock)"
+  blood pkg fetch >/dev/null
+  [ "$(shasum package.lock)" = "$before" ] || {
+    echo "scripts/dev: $PWD/package.lock changed during blood pkg fetch; review and commit it" >&2
+    exit 1
+  }
+}
+
 case "$cmd" in
   daemon)
     if [ "${2:-}" = conformance ]; then
@@ -93,6 +107,7 @@ case "$cmd" in
       "$0" editor check
       "$0" editor conformance
       "$0" forge check
+      "$0" forge conformance
     fi
     ;;
   blood)
@@ -103,14 +118,7 @@ case "$cmd" in
       exit 1
     }
     cd apps/blood
-    # The lockfile pins each package by hash; this fetches what a fresh machine lacks. `--frozen`
-    # refuses to fetch a package it has no receipt for yet, so the lockfile is compared instead.
-    lock_before="$(shasum package.lock)"
-    blood pkg fetch >/dev/null
-    [ "$(shasum package.lock)" = "$lock_before" ] || {
-      echo "scripts/dev: package.lock is out of date with package.blood; commit what blood pkg fetch wrote" >&2
-      exit 1
-    }
+    fetch_blood
     blood_build() {
       mkdir -p target/fonts target/icons
       cp assets/fonts/*.ttf target/fonts/
@@ -154,12 +162,7 @@ case "$cmd" in
     editor_out="${EDITOR_OUT:-$PWD/apps/editor/target/forge-editor}"
     (
       cd apps/editor
-      lock_before="$(shasum package.lock)"
-      blood pkg fetch >/dev/null
-      [ "$(shasum package.lock)" = "$lock_before" ] || {
-        echo "scripts/dev: apps/editor/package.lock is out of date with package.blood; commit what blood pkg fetch wrote" >&2
-        exit 1
-      }
+      fetch_blood
       case "${2:-check}" in
         check)
           bun scripts/generate.ts --check
@@ -182,14 +185,16 @@ case "$cmd" in
     fi
     ;;
   forge)
-    # The Blood daemon, forgectl and their packages: one Blood workspace, pinned like the client.
     PATH="$HOME/.blood/bin:$PATH"
     command -v blood >/dev/null || {
       echo "scripts/dev: install Blood first: https://github.com/anomalyco/blood" >&2
       exit 1
     }
+    forge_out="${FORGE_BUILD_OUT:-$PWD/apps/forge/target}"
+    case "$forge_out" in /*) ;; *) forge_out="$PWD/$forge_out" ;; esac
     (
       cd apps/forge
+      fetch_blood
       case "${2:-check}" in
         check)
           bun scripts/generate.ts --check
@@ -197,16 +202,22 @@ case "$cmd" in
           blood check
           blood test --all-reaching
           ;;
-        build)
-          blood build daemon.main -o target/forge-daemon
-          blood build forgectl.main -o target/forgectl
+        build | conformance)
+          bun scripts/generate.ts
+          bun pkg/files/scripts/generate.ts
+          mkdir -p "$forge_out"
+          blood build daemon.main -o "$forge_out/forge-daemon" "${@:3}"
+          blood build forgectl.main -o "$forge_out/forgectl" "${@:3}"
           ;;
         *)
-          echo "usage: scripts/dev forge {check|build}" >&2
+          echo "usage: scripts/dev forge {check|build|conformance}" >&2
           exit 2
           ;;
       esac
     )
+    if [ "${2:-check}" = conformance ]; then
+      "$0" daemon conformance --bin "$forge_out/forge-daemon" --no-syntax
+    fi
     ;;
   *)
     echo "unknown command: $cmd" >&2

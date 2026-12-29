@@ -3,7 +3,7 @@ namespace forgectl
 pub bundle CommandIo = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.os.Libc }
 pub bundle CommandHost = { CommandIo, std.sys.SystemEnv }
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = proto.FORGE_VERSION
 
 const SECOND: u64 = 1_000_000_000
 /// Default budget of every `--wait`/`wait`/`watch` command; a global `--timeout` overrides it.

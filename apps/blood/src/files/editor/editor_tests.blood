@@ -118,6 +118,26 @@ test "an older frame of the same buffer is dropped, and a frame for another sess
     assert s.files.ed.frame is .Some(f) && f.rows[0].text == "first"
 }
 
+test "reconnecting refreshes even a fully covered editor window" {
+    let s = ed_showing("a.rs")
+    s.editor_frame(ED_A, ed_frame(0, ["old"], 1))
+    s.outbox.clear()
+    s.editor_connected()
+    assert s.outbox.any({ r => r is .EditorView { .. } })
+}
+
+test "oversized paste is refused whole and rejected editor input is visible" {
+    let s = ed_showing("a.rs")
+    let text = "a"
+    while text.len() < MAX_EDITOR_TEXT_BYTES { text.push(text.clone()) }
+    text.push("x")
+    s.editor_paste(text)
+    assert s.outbox.is_empty()
+    assert s.notices.any({ n => n.error && n.text.contains("1 MiB") })
+    s.on_failure(.EditorInput { session: ED_A, events: [.Text("x")] }, "queue full")
+    assert s.notices.any({ n => n.text == "queue full" })
+}
+
 test "a caret that moves off screen scrolls it back, and a scroll asks for the window it shows" {
     let s = ed_showing("a.rs")
     s.editor_frame(ED_A, ed_frame(0, ["a"], 400))

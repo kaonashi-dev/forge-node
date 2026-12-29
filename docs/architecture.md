@@ -37,6 +37,9 @@ forge-blood   GUI (Blood, macOS)  — terminal and controls
 forge-daemon  runtime             — PTYs, sessions, git, persistence
 ```
 
+The release uses `crates/daemon` and `crates/forge-ctl`. The [Blood preview](../apps/forge/README.md)
+implements the same protocol with a separate reactor, CLI and libraries.
+
 Closing the GUI never kills sessions; the daemon owns execution. They talk over
 a Unix domain socket with length-prefixed MessagePack frames (ADR-004): `u32`
 big-endian length + payload, 16 MiB max.

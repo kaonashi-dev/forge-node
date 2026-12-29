@@ -114,3 +114,12 @@ test "a title prefers the person's, then the terminal's, then what the session i
     x.term_title = "vite"
     assert x.label() == "dev server"
 }
+
+test "only a turn under way spins; an agent that has not reported a turn shows its provider" {
+    let x = Session { id: Id { hi: 1, lo: 1 }, workspace: Id { hi: 1, lo: 2 }, kind: .Agent, provider: "claude", activity: .Starting }
+    assert session_glyph(x, false) == .Claude
+    x.activity = .Working
+    assert session_glyph(x, false) == .Loader
+    x.activity = .Idle
+    assert session_glyph(x, false) == .Claude
+}

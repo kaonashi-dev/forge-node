@@ -2,8 +2,8 @@
 #
 # Build a distributable `Forge Node.app` bundle for macOS.
 #
-# The GUI is the Blood client in `apps/blood` (`forge-blood`); the runtime is the
-# Rust `forge-daemon`. Needs the Blood toolchain (`~/.blood/bin`) and Bun.
+# Requires Blood, Bun and Rust. For the isolated all-Blood preview use
+# scripts/blood-app --blood-daemon instead.
 #
 # Outside `scripts/dev check`; the tag-triggered macOS release workflow invokes it.
 # For a local bundle:
@@ -70,11 +70,6 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required tool '$1' not found in PATH${2:+ — $2}"
 }
 
-require_target() {
-  rustup target list --installed 2>/dev/null | grep -qx "$1" \
-    || die "rust target '$1' is not installed — run: rustup target add $1"
-}
-
 # The leading comment block, so `--help` can never drift out of sync with it.
 print_help() {
   awk 'NR == 1 {next} !/^#/ {exit} {sub(/^# ?/, ""); print}' "$0"
@@ -120,7 +115,7 @@ blood_app="$repo_root/apps/blood"
 editor_app="$repo_root/apps/editor"
 root_target="${CARGO_TARGET_DIR:-$repo_root/target}"
 
-# Cargo package/binary name vs. the names users see. CFBundleExecutable is a
+# Binary names vs. the names users see. CFBundleExecutable is a
 # launcher named "Forge" (no spaces — Activity Monitor / force-quit) that
 # starts forge-daemon beside it. CFBundleDisplayName and the .app folder are
 # "Forge Node".
@@ -142,19 +137,19 @@ macos_min="15.0"
 version="${FORGE_VERSION:-$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/[",]/,"",$3); print $3; exit}' Cargo.toml)}"
 [ -n "$version" ] || die "could not determine the version — set FORGE_VERSION"
 
-# Slices are named the way `lipo -archs` and `uname -m` name them; the Rust
-# target is derived from that single spelling.
+# Slices are named the way `lipo -archs` and `uname -m` name them; the target
+# triple is shared by Blood and Rust.
 case "$(uname -m)" in
   arm64|aarch64) host_slice="arm64" ;;
   x86_64)        host_slice="x86_64" ;;
   *)             die "unsupported host architecture: $(uname -m)" ;;
 esac
 
-rust_target_for() {
+target_for() {
   case "$1" in
     arm64)  printf 'aarch64-apple-darwin' ;;
     x86_64) printf 'x86_64-apple-darwin' ;;
-    *)      die "no rust target mapping for slice '$1'" ;;
+    *)      die "no target mapping for slice '$1'" ;;
   esac
 }
 
@@ -217,11 +212,12 @@ PLIST
 
 # ---------------------------------------------------------------- dry run ---
 
-if [ "$dry_run" -eq 1 ]; then
-  for slice in "${slices[@]}"; do
-    require_target "$(rust_target_for "$slice")"
-  done
+for slice in "${slices[@]}"; do
+  target_triple="$(target_for "$slice")"
+  rustup target list --installed | grep -qx "$target_triple" || die "run rustup target add $target_triple"
+done
 
+if [ "$dry_run" -eq 1 ]; then
   probe="$(mktemp -d)"
   trap 'rm -rf "$probe"' EXIT
   write_info_plist "$probe"
@@ -234,11 +230,11 @@ if [ "$dry_run" -eq 1 ]; then
   printf '    slices         %s\n' "${slices[*]}"
   for slice in "${slices[@]}"; do
     printf '    %-14s cargo build --release --locked --target %s -p daemon -p forge-ctl\n' \
-      "$slice" "$(rust_target_for "$slice")"
+      "$slice" "$(target_for "$slice")"
     printf '    %-14s scripts/dev blood build --release --target %s\n' \
-      "$slice" "$(rust_target_for "$slice")"
+      "$slice" "$(target_for "$slice")"
     printf '    %-14s scripts/dev editor build --target %s\n' \
-      "$slice" "$(rust_target_for "$slice")"
+      "$slice" "$(target_for "$slice")"
   done
   printf '    gui            %s -> Contents/MacOS/%s (+ launcher %s)\n' \
     "$gui_bin" "$gui_bin" "$gui_name"
@@ -259,27 +255,19 @@ fi
 # ------------------------------------------------------------------ build ---
 
 for slice in "${slices[@]}"; do
-  rust_target="$(rust_target_for "$slice")"
-  require_target "$rust_target"
+  target_triple="$(target_for "$slice")"
 
-  note "building $daemon_name and $ctl_name (release) for $rust_target"
-  cargo build --release --locked --target "$rust_target" \
-    -p daemon -p forge-ctl \
-    --bin "$daemon_name" --bin "$ctl_name" \
-    || {
-      extra=""
-      [ "$universal" -eq 1 ] \
-        && extra="; build without --universal for a $host_slice-only bundle"
-      die "cargo build failed for $rust_target (SDKROOT=${SDKROOT:-<unset>})$extra"
-    }
+  note "building $daemon_name and $ctl_name (release) for $target_triple"
+  cargo build --release --locked --target "$target_triple" -p daemon -p forge-ctl \
+    --bin "$daemon_name" --bin "$ctl_name" || die "cargo build failed for $target_triple"
 
-  note "building $gui_bin (release) for $rust_target"
-  BLOOD_OUT="target/$slice/$gui_bin" "$repo_root/scripts/dev" blood build --release --target "$rust_target" \
-    || die "blood build failed for $rust_target"
+  note "building $gui_bin (release) for $target_triple"
+  BLOOD_OUT="target/$slice/$gui_bin" "$repo_root/scripts/dev" blood build --release --target "$target_triple" \
+    || die "blood build failed for $target_triple"
 
-  note "building $editor_name (release) for $rust_target"
-  EDITOR_OUT="$editor_app/target/$slice/$editor_name" "$repo_root/scripts/dev" editor build --target "$rust_target" \
-    || die "blood build of $editor_name failed for $rust_target"
+  note "building $editor_name (release) for $target_triple"
+  EDITOR_OUT="$editor_app/target/$slice/$editor_name" "$repo_root/scripts/dev" editor build --target "$target_triple" \
+    || die "blood build of $editor_name failed for $target_triple"
 done
 
 note "assembling $app (version $version, bundle id $bundle_id)"
@@ -320,12 +308,12 @@ daemon_sources=()
 editor_sources=()
 ctl_sources=()
 for slice in "${slices[@]}"; do
-  rust_target="$(rust_target_for "$slice")"
+  runtime="$root_target/$(target_for "$slice")/release"
   gui_src="$blood_app/target/$slice/$gui_bin"
   [ -f "$gui_src" ] || die "missing $gui_src — the release build produced no $gui_bin for $slice"
   gui_sources+=("$gui_src")
 
-  daemon_src="$root_target/$rust_target/release/$daemon_name"
+  daemon_src="$runtime/$daemon_name"
   [ -f "$daemon_src" ] || die "missing $daemon_src — the release build produced no $daemon_name for $slice"
   daemon_sources+=("$daemon_src")
 
@@ -333,7 +321,7 @@ for slice in "${slices[@]}"; do
   [ -f "$editor_src" ] || die "missing $editor_src — the release build produced no $editor_name for $slice"
   editor_sources+=("$editor_src")
 
-  ctl_src="$root_target/$rust_target/release/$ctl_name"
+  ctl_src="$runtime/$ctl_name"
   [ -f "$ctl_src" ] || die "missing $ctl_src — the release build produced no $ctl_name for $slice"
   ctl_sources+=("$ctl_src")
 done

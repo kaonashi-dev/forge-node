@@ -3,7 +3,7 @@
 /// ring; it never sleeps between reads, and its timeout is the earliest timer or frame deadline.
 namespace daemon
 
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = proto.FORGE_VERSION
 /// PTY batches applied per turn before sockets are looked at again, so one flooding terminal
 /// cannot starve the clients.
 pub const PTY_BATCHES_PER_TURN: u64 = 256

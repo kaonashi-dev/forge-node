@@ -6,8 +6,8 @@
   (they use Unix sockets, PTYs and signals); the GUI is macOS only, and
   `forge-editor` is built and gated on macOS. Windows is not supported.
 - Rust: the root workspace is pinned to 1.89.0 in `rust-toolchain.toml`.
-- Blood for the GUI and `forge-editor`: the version is `toolchain` in
-  `apps/blood/package.blood`, and `apps/editor/package.blood` pins the same one.
+- Blood for the GUI, editor and runtime preview: match `toolchain` in
+  `apps/{blood,editor}/package.blood` and `apps/forge/workspace.blood`.
   Install it with the installer in [anomalyco/blood](https://github.com/anomalyco/blood)
   (`tools/install/install.sh --version <toolchain>`, which checks the archive's
   SHA-256) into `~/.blood/bin`; `scripts/dev` puts that directory on `PATH`.
@@ -25,22 +25,21 @@
 ## Gate
 
 ```sh
-scripts/dev check          # root fmt + clippy + test, the Bun plugin, the Blood client, then forge-editor
+scripts/dev check          # Rust, Bun plugin, all Blood roots and conformance suites
 ./init.sh                  # toolchain check, then the same gate
 ./init.sh --fast           # toolchain check only
 ```
 
-`scripts/dev check --root-only` skips the Blood client and the editor.
+`scripts/dev check --root-only` skips all Blood roots.
 `scripts/dev blood check` is that client's gate alone: `bun scripts/generate.ts
 --check` (the generated tables match `apps/blood/assets/*.json` and the
 workspace version), then `blood check` and `blood test`. `scripts/dev editor
 check` is the same for `apps/editor`, whose generated file carries the workspace
 version and the `editor-control` constants, and `scripts/dev editor
-conformance` builds the editor and runs `crates/editor-conformance` against it. CI runs the same checks as one job per
-phase — `fmt` and the OpenCode plugin on Ubuntu; workspace clippy, workspace
-tests and `blood client and editor` on macOS, the last installing Blood from a
-pinned installer commit and running the editor's gate and conformance suite —
-so they do not queue behind each other. `cargo deny check`
+conformance` builds the editor and runs `crates/editor-conformance` against it.
+`scripts/dev forge check` and `scripts/dev forge conformance` cover the
+[runtime preview](../apps/forge/README.md). CI runs the Blood gates on macOS.
+`cargo deny check`
 is a separate policy check, not part of the gate; `cargo-deny` is not installed
 by the pinned toolchain.
 

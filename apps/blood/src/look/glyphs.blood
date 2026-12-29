@@ -70,7 +70,8 @@ pub fn provider_glyph(id: str) -> Glyph {
 pub fn session_glyph(x: Session, active: bool) -> Glyph {
     if !active {
         if x.live() && x.activity == .Waiting { return .NeedsYou }
-        if x.live() && (x.activity == .Working || x.activity == .Starting) { return .Loader }
+        // Starting is "no hook yet": an agent parked at its first prompt never leaves it.
+        if x.live() && x.activity == .Working { return .Loader }
         if x.kind == .Agent && !x.live() { return .Done }
     }
     if x.provider.len() > 0 { return provider_glyph(x.provider) }

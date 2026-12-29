@@ -8,8 +8,9 @@ every PTY and the only VT engine, and this client paints the rows it is sent.
 The daemon and `forgectl` are Rust; `forge-editor`, the terminal editor whose
 sessions it paints, is Blood too ([`apps/editor`](../editor/README.md)).
 
-Its gate is the last step of `scripts/dev check` and its own CI job, and
-`scripts/package-macos` ships it as `Forge Node.app`.
+`scripts/dev check` and CI test all three Blood roots. `scripts/package-macos`
+ships the client as `Forge Node.app`. For an isolated build with the
+[Blood runtime](../forge/README.md), use `scripts/blood-app --blood-daemon`.
 
 ## Run it
 

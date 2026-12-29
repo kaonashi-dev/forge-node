@@ -227,8 +227,8 @@ pub fn App.editor_frame(mut s: App, session: Id, move f: EdFrame) {
     s.editor_sync()
 }
 
-/// A connection starts with no window asked for and nothing told.
 pub fn App.editor_connected(mut s: App) {
+    s.files.ed.frame = .None
     s.files.ed.ask_again()
     s.files.ed.told.clear()
     s.files.ed.conflicts.for_each_mut { _, mut c =>
@@ -240,9 +240,6 @@ pub fn App.editor_connected(mut s: App) {
     s.editor_sync()
 }
 
-// ---- Input
-
-/// Sends input to the shown editor. A key waits for no frame.
 pub fn App.ed_send(mut s: App, move events: Vec<EdInput>) {
     let session = s.files.ed.session
     if session.is_none() || s.shown_editor() is .None || events.is_empty() { return }
@@ -290,13 +287,16 @@ pub fn App.open_line_diff(mut s: App, line: u64) {
     s.show_change_at(st.path, line + 1)
 }
 
-// ---- What the window's chords ask of the editor
-
 pub fn App.editor_chord(mut s: App, chord: EdChord) { if s.shown_editor() is .Some(_) { s.ed_input(chord.input()) } }
 
-/// The pane menu's Paste and ⌘V: the clipboard goes in as one piece of text.
+pub const MAX_EDITOR_TEXT_BYTES: u64 = 1048576
+
 pub fn App.editor_paste(mut s: App, text: str) {
     if text.is_empty() { return }
+    if text.len() > MAX_EDITOR_TEXT_BYTES {
+        s.notify("Paste exceeds the 1 MiB editor limit. Paste smaller sections.", true)
+        return
+    }
     s.ed_input(.Text(text.clone()))
 }
 

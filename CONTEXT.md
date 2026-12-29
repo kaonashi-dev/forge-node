@@ -33,6 +33,8 @@ Orchestration: [`docs/orchestration.md`](docs/orchestration.md).
 | Building and running the Blood client, its layout and known gaps | [`apps/blood/README.md`](apps/blood/README.md) |
 | The editor: document model, surfaces, keys, control wire | [`docs/editor.md`](docs/editor.md) |
 | Building and testing `forge-editor`, its layout and the conformance suite | [`apps/editor/README.md`](apps/editor/README.md) |
+| Blood runtime, CLI and parity limits | [`apps/forge/README.md`](apps/forge/README.md) |
+| Blood conventions and review checks | [`/forge-blood`](.agents/skills/forge-blood/SKILL.md) |
 | Repeatable architecture/quality review | `/forge-clean-code` (`.agents/skills/forge-clean-code`) |
 | Wire protocol | [`docs/protocol.md`](docs/protocol.md) |
 | Providers | [`docs/agents.md`](docs/agents.md) |

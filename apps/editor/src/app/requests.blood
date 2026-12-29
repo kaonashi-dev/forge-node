@@ -1,11 +1,6 @@
 namespace editor
 
-// Saves, lookups and the daemon's answers to them. A request is left in an outbox for the host to
-// send; an answer arrives as a method call. Standalone, the host writes a save through `disk`.
-
-/// Ask for a save. The snapshot stays here until the answer, so keystrokes that land while the write
-/// is in flight leave the buffer dirty. One at a time: a second save in flight would confirm the
-/// wrong state.
+/// Keep the snapshot until confirmation so later keystrokes stay dirty.
 pub fn App.save(mut a: App) {
     if a.document.is_read_only() {
         a.status = .Some(describe_refusal(.ReadOnly))
@@ -31,12 +26,20 @@ pub fn App.save_to_disk(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     let .Some(request) = std.mem.replace(mut a.outbox, .None) else { return }
     let .Some((_, snapshot)) = std.mem.replace(mut a.in_flight_save, .None) else { return }
     let close = std.mem.replace(mut a.close_after_save, false)
-    if a.revision is .Some(expected) && disk_revision(a.path) is .Some(current) && expected != current {
-        a.status = .Some("the file changed on disk \u{2014} press Ctrl-S again to overwrite")
-        a.revision = .Some(current.clone())
-        a.autosave_suspended = true
-        a.autosave_at = .None
-        return
+    if a.revision is .Some(expected) {
+        let current = disk_revision(a.path) catch { e => {
+            a.status = .Some("save failed: ${e.message()}")
+            a.autosave_suspended = true
+            a.autosave_at = .None
+            return
+        } }
+        if current is .Some(revision) && expected != revision {
+            a.status = .Some("the file changed on disk \u{2014} press Ctrl-S again to overwrite")
+            a.revision = .Some(revision.clone())
+            a.autosave_suspended = true
+            a.autosave_at = .None
+            return
+        }
     }
     let saved: Result<str, DiskError> = try disk_save(a.path, request.text)
     match saved {
