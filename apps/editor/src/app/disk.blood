@@ -7,12 +7,14 @@ pub struct DiskLoaded {
 
 @derive(Eq, Show)
 pub enum DiskError {
+    Missing { path: str }
     TooLarge { limit: u64 }
     Io { message: str }
 }
 
 pub fn DiskError.message(e: DiskError) -> str {
     match e {
+        .Missing { path } => "NotFound: $path"
         .TooLarge { limit } => "file is larger than $limit bytes"
         .Io { message } => message.clone()
     }
@@ -22,12 +24,23 @@ priv fn disk_io(e: std.sys.IoError) -> DiskError { DiskError.Io { message: "${e.
 
 /// Enforce the cap again during the read: the file can grow after the size check.
 pub fn disk_load(path: str) -> DiskLoaded needs { std.sys.Fs } fails { DiskError } {
-    let fd = std.sys.Fs.open(path, .Read) catch { e => fail disk_io(e) }
+    let fd = std.sys.Fs.open(path, .Read) catch { e => {
+        if e.kind is .NotFound { fail DiskError.Missing { path: path.clone() } }
+        fail disk_io(e)
+    } }
     let read: Result<std.bytes.Bytes, DiskError> = try disk_read_capped(fd)
     std.sys.Fs.close(move fd) catch { _ => {} }
     let bytes = read?
     let revision = disk_revision_of(bytes)
     DiskLoaded { bytes: std.bytes.Bytes.into_vec(move bytes), revision }
+}
+
+pub fn disk_revision(path: str) -> Option<str> needs { std.sys.Fs } fails { DiskError } {
+    let loaded = disk_load(path) catch {
+        DiskError.Missing { .. } => return .None
+        e => fail e
+    }
+    .Some(loaded.revision.clone())
 }
 
 priv fn disk_read_capped(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { DiskError } {

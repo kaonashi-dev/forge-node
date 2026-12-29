@@ -27,15 +27,15 @@ pub fn App.save_to_disk(mut a: App) needs { std.sys.Fs, std.sys.Process } {
     let .Some((_, snapshot)) = std.mem.replace(mut a.in_flight_save, .None) else { return }
     let close = std.mem.replace(mut a.close_after_save, false)
     if a.revision is .Some(expected) {
-        let current = disk_load(a.path) catch { e => {
+        let current = disk_revision(a.path) catch { e => {
             a.status = .Some("save failed: ${e.message()}")
             a.autosave_suspended = true
             a.autosave_at = .None
             return
         } }
-        if expected != current.revision {
+        if current is .Some(revision) && expected != revision {
             a.status = .Some("the file changed on disk \u{2014} press Ctrl-S again to overwrite")
-            a.revision = .Some(current.revision.clone())
+            a.revision = .Some(revision.clone())
             a.autosave_suspended = true
             a.autosave_at = .None
             return
