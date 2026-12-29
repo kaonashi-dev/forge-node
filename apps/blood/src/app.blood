@@ -566,9 +566,10 @@ pub fn App.fail(mut s: App, move req: Req, message: str, loud: bool) {
     if req is .MergeContext { .. } | .MergePull(_) { s.merge_failed(req, message) }
     if req is .MergeContext { .. } || s.ask_failed(req, message) || s.projects_failed(req, message) || s.review_failed(req, message) || s.spec_failed(req, message) { return }
     if req is .ReadImage { .. } { s.files_failed(move req, message); return }
-    // A full command queue refuses these; the next scroll or key asks again.
     if req is .EditorView { .. } { s.files.ed.ask_again(); return }
-    if req is .EditorInput { .. } | .EditorFind { .. } | .EditorAutosave { .. } { return }
+    if req is .EditorAutosave { session, on } && s.files.ed.told.lookup(session) == .Some(on) {
+        let _ = s.files.ed.told.remove(session)
+    }
     if req is .EditorConflict { session } { s.editor_conflict_failed(session, message); return }
     match req {
         .NewShell { .. } => s.split.asked = Id.none()
