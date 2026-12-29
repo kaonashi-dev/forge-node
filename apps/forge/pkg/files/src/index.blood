@@ -25,7 +25,7 @@ priv fn committed_changes(root: str, before: str, head: str) -> Option<Set<str>>
     .Some(move paths)
 }
 
-pub fn index_checkout(root: str, move previous: CheckoutIndex) -> IndexedCheckout needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { FsError } {
+pub fn index_checkout(root: str, move previous: CheckoutIndex) -> IndexedCheckout needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
     let head = git.head_commit(root) ?? ""
     let changed = committed_changes(root, previous.oid, head)
     let index = CheckoutIndex { oid: head.clone() }
@@ -69,9 +69,6 @@ pub fn index_checkout(root: str, move previous: CheckoutIndex) -> IndexedCheckou
     stats.parsed = parsed
     stats.skipped = move skipped
     if omitted { stats.notes.push("The checkout exceeds the graph budget; results are partial") }
-    if !head.is_empty() && (try write_graph_cache(root, graph, head)) is .Err(e) {
-        stats.notes.push("Could not write cache.bin")
-    }
     IndexedCheckout { graph, stats, index }
 }
 
@@ -91,11 +88,6 @@ pub fn reviewed_graph(root: str, head: str, diff: proto.WorkspaceDiff) -> CodeGr
         if paths.len() >= INDEX_FILE_LIMIT { fail FsError.Unavailable("too many changed files for the diagram") }
         paths.push(file.path.clone())
     }
-    let blobs = git.read_blobs(root, head, paths, INDEX_SOURCE_LIMIT, INDEX_BYTE_LIMIT)
-    let sources: Vec<SourceSymbols> = []
-    for i in 0..paths.len() {
-        let .Some(text) = blobs[i] else { fail FsError.Unavailable("cannot read reviewed source: ${paths[i]}") }
-        sources.push(source_symbols(paths[i], text))
-    }
-    build_graph(sources)
+    let (graph, _) = graph_from_blobs(root, head, paths)
+    graph
 }

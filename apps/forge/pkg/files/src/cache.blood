@@ -45,7 +45,19 @@ pub fn write_graph_cache(root: str, graph: CodeGraph, oid: str) needs { std.sys.
     std.sys.AtomicFile.commit(move staged) catch { e => fail FsError.Io(e) }
 }
 
-pub fn read_graph_cache(root: str, oid: str) -> CodeGraph needs { std.sys.Fs } fails { FsError } {
+@derive(Show)
+pub enum GraphCacheError {
+    Stale(str)
+    Read(FsError)
+}
+
+pub fn read_graph_cache(root: str, head: str) -> CodeGraph needs { std.sys.Fs } fails { GraphCacheError } {
+    let (oid, graph) = read_graph_snapshot(root) catch { e => fail GraphCacheError.Read(e) }
+    if oid != head { fail GraphCacheError.Stale(oid) }
+    graph
+}
+
+priv fn read_graph_snapshot(root: str) -> (str, CodeGraph) needs { std.sys.Fs } fails { FsError } {
     let path = path_join(graph_dir(root, false)?, "cache.bin")
     let st = std.sys.Fs.lstat(path) catch { e => fail FsError.Io(e) }
     if !(st.kind is .File) { fail FsError.NotAFile(path) }
@@ -60,5 +72,5 @@ pub fn read_graph_cache(root: str, oid: str) -> CodeGraph needs { std.sys.Fs } f
         if n == 0 { break }
     }
     if buf.len() > CACHE_BYTES { fail FsError.TooLarge { size: buf.len(), limit: CACHE_BYTES } }
-    decode_graph_cache(std.bytes.Bytes.into_vec(move buf), oid)?
+    decode_graph_cache(std.bytes.Bytes.into_vec(move buf))?
 }

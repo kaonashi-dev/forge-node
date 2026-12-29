@@ -12,7 +12,7 @@ test "graph cache preserves queries at HEAD and keeps its files private" {
         assert fx_read(root, ".forge/review/graph/.gitignore")? == "*\n"
         assert (std.sys.Fs.lstat(path_join(root, CACHE_TEST_PATH))?.mode & 0o777) == 0o600
         assert (std.sys.Fs.lstat(path_join(root, ".forge/review/graph"))?.mode & 0o777) == 0o700
-        assert (try read_graph_cache(root, "def")).is_err()
+        assert (try read_graph_cache(root, "def")) is .Err(.Stale(oid)) && oid == "abc"
         let restored = read_graph_cache(root, "abc")?
         assert restored.nodes == graph.nodes
         assert restored.edges == graph.edges
@@ -25,20 +25,21 @@ test "graph cache preserves queries at HEAD and keeps its files private" {
 test "graph cache reads Rust node IDs, spans and signatures and rejects dangling references" {
     // codebase_graph::Graph::encode for run -> next with non-positional IDs.
     let raw = std.enc.hex_decode_vec("93a36162639299dc0010ccffccffccffccffccffccffccffccffccffccffccffccffccffccffccffccffa846756e6374696f6ea4612e7273a372756e920c220204a472757374a8666e2072756e282999dc001005050505050505050505050505050505a846756e6374696f6ea4612e7273a46e657874920c22cd012ccd012da472757374a09194dc0010ccffccffccffccffccffccffccffccffccffccffccffccffccffccffccffccffdc001005050505050505050505050505050505a543616c6c7301")?
-    let graph = decode_graph_cache(raw, "abc")?
+    let (oid, graph) = decode_graph_cache(raw)?
+    assert oid == "abc"
     assert graph_names(graph, .Callers("next")) == ["run"]
     assert graph.nodes[0].signature == "fn run()"
     assert graph.nodes[1].line == 300
     raw[raw.len() - 8] = 6
-    assert (try decode_graph_cache(raw, "abc")).is_err()
+    assert (try decode_graph_cache(raw)).is_err()
 }
 
 test "graph cache rejects malformed or incomplete snapshots" {
     let raw = encode_graph_cache(graph_fixture(), "abc")?
-    assert (try decode_graph_cache(raw[..raw.len() - 1], "abc")).is_err()
+    assert (try decode_graph_cache(raw[..raw.len() - 1])).is_err()
     raw.push(0)
-    assert (try decode_graph_cache(raw, "abc")).is_err()
-    assert (try decode_graph_cache([0x93, 0xa3, 'a', 'b', 'c', 0xdd, 255, 255, 255, 255], "abc")).is_err()
+    assert (try decode_graph_cache(raw)).is_err()
+    assert (try decode_graph_cache([0x93, 0xa3, 'a', 'b', 'c', 0xdd, 255, 255, 255, 255])).is_err()
 }
 
 test "graph cache refuses linked directories and replaces a leaf link without touching its target" {
@@ -54,7 +55,7 @@ test "graph cache refuses linked directories and replaces a leaf link without to
         fx_mkdir(root, ".forge/review/graph")?
         fx_write(dir.path(), "outside", "untouched")?
         fx_link(path_join(dir.path(), "outside"), root, CACHE_TEST_PATH)?
-        assert (try read_graph_cache(root, "abc")) is .Err(.NotAFile(_))
+        assert (try read_graph_cache(root, "abc")) is .Err(.Read(.NotAFile(_)))
         write_graph_cache(root, graph_fixture(), "abc")?
         assert fx_read(dir.path(), "outside")? == "untouched"
         assert read_graph_cache(root, "abc")?.nodes.len() == 8
@@ -74,6 +75,6 @@ test "graph cache refuses oversized regular files and cleans up a failed rename"
         let fd = std.sys.Fs.open(path, .CreateNew)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.truncate(fd, CACHE_BYTES + 1)?
-        assert (try read_graph_cache(root, "abc")) is .Err(.TooLarge { .. })
+        assert (try read_graph_cache(root, "abc")) is .Err(.Read(.TooLarge { .. }))
     }
 }

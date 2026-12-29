@@ -322,8 +322,29 @@ pub fn offline_graph_query(mut app: App, m: Matches) needs { CommandHost } fails
         .Err(why) => fail app.fail(3, "unreachable", why, jobj([]), next)
     }
     let .Some(head) = git.head_commit(root) else { fail app.fail(1, "no_graph", "The checkout has no HEAD", jobj([]), next) }
-    let graph = files.read_graph_cache(root, head) catch { e => fail app.fail(1, "no_graph", "No readable cache.bin for this HEAD", jobj([]), next) }
+    query_cached_graph(mut app, root, head, query, next)?
+}
+
+priv fn query_cached_graph(mut app: App, root: str, head: str, query: proto.GraphQuery, next: Vec<Vec<str>>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let graph = files.read_graph_cache(root, head) catch {
+        files.GraphCacheError.Stale(oid) => {
+            let details = jobj([jf("cache", jstr(oid)), jf("head", jstr(head))])
+            fail app.fail(1, "stale_graph", "cache.bin was built for another HEAD; rebuild it with the daemon running", details, next)
+        }
+        files.GraphCacheError.Read(e) => fail app.fail(1, "no_graph", graph_cache_message(e), jobj([]), next)
+    }
     app.print_ok(jobj([jf("nodes", to_json(graph.query(query))), jf("source", jstr("cache"))]))
+}
+
+priv fn graph_cache_message(e: files.FsError) -> str {
+    match e {
+        .TooLarge { .. } => "cache.bin is over its budget"
+        .Unavailable(reason) => reason.clone()
+        .Io(err) => "the daemon is unreachable and cache.bin cannot be read: ${err.kind.message()}"
+        .NotAFile(_) => "cache.bin is not a regular file"
+        .EscapesWorkspace(path) => "cache.bin cannot be read: $path is not a checkout directory"
+        .NotFound(_) | .AlreadyExists(_) | .NotAnImage(_) | .RevisionMismatch(_) | .Git(_) => "cache.bin cannot be read: $e"
+    }
 }
 
 // ---- The fix loop, sandbox checks and the knowledge base

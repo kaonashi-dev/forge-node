@@ -1,0 +1,29 @@
+namespace files
+
+test "review diagrams keep cross-file calls when other blobs are oversized or missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reviewed-graph")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        let padding = "//${"x".repeat(INDEX_SOURCE_LIMIT)}\n"
+        fx_write(root, "big.rs", padding)?
+        fx_git(root, ["add", "big.rs"])?
+        fx_git(root, ["commit", "-qm", "base"])?
+        let base = git.head_commit(root) ?? fail NotFound {}
+        fx_write(root, "big.rs", "${padding}fn extra() {}\n")?
+        fx_write(root, "main.rs", "fn main() { total(); }\n")?
+        fx_write(root, "lib.rs", "pub fn total() {}\n")?
+        fx_git(root, ["add", "."])?
+        fx_git(root, ["commit", "-qm", "review"])?
+        let head = git.head_commit(root) ?? fail NotFound {}
+        let diff = git.commit_range_diff(root, base, head, 0)?
+        assert !diff.truncated
+        assert diff.files.len() == 3
+        diff.files.push(diagram_patch("missing.rs", "@@ -0,0 +1 @@\n+fn missing() {}\n"))
+        let graph = reviewed_graph(root, head, diff)?
+        assert graph.stats().parsed == 2
+        let draw = diff_diagram(graph, diff.files, .Sequence) ?? fail NotFound {}
+        assert draw.edges == [proto.DiagramEdge { from: "main.rs", to: "lib.rs", label: "total" }]
+    }
+}

@@ -1,5 +1,25 @@
 namespace daemon
 
+test "a completed rebuild supersedes a pending review even after the writer has gone away" {
+    provide { std.sys.Host } {
+        let builds: Map<proto.Id, GraphBuild> = Map.new()
+        let ws = new_id()
+        let first = new_id()
+        let second = new_id()
+        reserve_review_graph(mut builds, ws, first)
+        builds.insert(ws, .Rebuilding([]))
+        reserve_review_graph(mut builds, ws, second)
+        assert builds.get_view(ws) is .Some(.Rebuilding(_))
+        let _ = builds.remove(ws)
+        assert !claim_review_graph(mut builds, ws, first)
+        assert !claim_review_graph(mut builds, ws, second)
+        reserve_review_graph(mut builds, ws, first)
+        reserve_review_graph(mut builds, ws, second)
+        assert !claim_review_graph(mut builds, ws, first)
+        assert claim_review_graph(mut builds, ws, second)
+    }
+}
+
 test "review graph follows pull request calls at the reviewed head and leaves checkout queries local" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("review-graph")?
@@ -23,6 +43,7 @@ test "review graph follows pull request calls at the reviewed head and leaves ch
             meta: review.PackMeta { head_oid: head, base_oid: .Some(base), base_ref: "main", pull_request: .Some(1), intent: .None }
         }
         let pack = prepare_review_pack(review.Redactor.new(), input)?
+        assert (try std.sys.Fs.lstat("$root/.forge/review/graph/cache.bin")).is_err()
         assert pack.text.contains("## lib.rs:1 discount\n")
         assert pack.text.contains("## lib.rs:5 total\ncallers:\n- main.rs:3 function main\ncallees:\n- lib.rs:1 function discount\n")
         assert !pack.text.contains("different")

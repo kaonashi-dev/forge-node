@@ -6,6 +6,24 @@ pub enum GraphAction {
     Export(proto.GraphFormat)
 }
 
+pub enum GraphBuild {
+    Candidate(proto.Id)
+    Publishing
+    Rebuilding(Vec<Reply>)
+}
+
+pub fn reserve_review_graph(mut builds: Map<proto.Id, GraphBuild>, workspace: proto.Id, review_id: proto.Id) {
+    if builds.get_view(workspace) is .Some(state) && !(state is .Candidate(_)) { return }
+    builds.insert(workspace, .Candidate(review_id))
+}
+
+pub fn claim_review_graph(mut builds: Map<proto.Id, GraphBuild>, workspace: proto.Id, review_id: proto.Id) -> bool {
+    let .Some(.Candidate(owner)) = builds.get_view(workspace) else { return false }
+    if owner != review_id { return false }
+    let _ = builds.remove(workspace)
+    true
+}
+
 pub struct GraphWork {
     pub workspace: proto.Id
     pub root: str
@@ -28,11 +46,14 @@ pub fn Core.graph_request(mut core: Core, reply: Reply, workspace: proto.Id, mov
             }
         }
     }
-    if core.indexing.get_view(workspace) is .Some(waiters) {
+    if core.indexing.get_view(workspace) is .Some(state) && !(state is .Candidate(_)) {
         if !(action is .Rebuild(_)) { return .Now(.Ok(.GraphIndexing)) }
+        let .Rebuilding(waiters) = state else { return .Now(.Err(proto.ProtocolError.conflict("a review graph is being published"))) }
         if action is .Rebuild(true) { return .Now(.Err(proto.ProtocolError.conflict("a graph build is in progress"))) }
         if waiters.len() >= 32 { return .Now(.Err(proto.ProtocolError.conflict("graph build is busy"))) }
-        let _ = core.indexing.modify(workspace) { pending => pending.push(reply) }
+        let pending = waiters.clone()
+        pending.push(reply)
+        core.indexing.insert(workspace, .Rebuilding(move pending))
         return .Later
     }
     let previous = if action is .Rebuild(true) { files.CheckoutIndex {} } else { core.graph_indexes.remove(workspace) ?? files.CheckoutIndex {} }
@@ -40,8 +61,14 @@ pub fn Core.graph_request(mut core: Core, reply: Reply, workspace: proto.Id, mov
     if !core.jobs.submit(.Graph(move work)) { return .Now(.Err(proto.ProtocolError.internal("cannot queue graph build"))) }
     let waiters: Vec<Reply> = []
     if action is .Rebuild(_) { waiters.push(reply) }
-    core.indexing.insert(workspace, move waiters)
+    core.indexing.insert(workspace, .Rebuilding(move waiters))
     if action is .Rebuild(_) { .Later } else { .Now(.Ok(.GraphIndexing)) }
+}
+
+pub fn persist_graph(root: str, graph: files.CodeGraph, head: str, mut notes: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    if !head.is_empty() && (try files.write_graph_cache(root, graph, head)) is .Err(e) {
+        notes.push("Could not write cache.bin")
+    }
 }
 
 pub fn run_graph(move work: GraphWork) -> GraphResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
@@ -49,7 +76,10 @@ pub fn run_graph(move work: GraphWork) -> GraphResult needs { std.sys.Fs, std.sy
     let (config, _) = source.config()
     let result: Result<files.IndexedCheckout, proto.ProtocolError> = if config.graph.enabled {
         match try files.index_checkout(work.root, move work.previous) {
-            .Ok(pair) => .Ok(move pair)
+            .Ok(indexed) => {
+                persist_graph(work.root, indexed.graph, indexed.stats.git_oid, mut indexed.stats.notes)
+                .Ok(move indexed)
+            }
             .Err(e) => .Err(fs_err(e))
         }
     } else { .Err(proto.ProtocolError.precondition_failed("the repository disabled the code graph")) }
@@ -58,7 +88,10 @@ pub fn run_graph(move work: GraphWork) -> GraphResult needs { std.sys.Fs, std.sy
 
 pub fn Core.finish_graph(mut core: Core, move done: GraphResult) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
     let workspace = done.workspace
-    let waiters = core.indexing.remove(workspace) ?? []
+    let waiters: Vec<Reply> = match move core.indexing.remove(workspace) {
+        .Some(.Rebuilding(replies)) => move replies
+        _ => []
+    }
     let .Some(ws) = core.workspaces.get_view(workspace) else {
         for reply in waiters { core.respond(reply, .Err(proto.ProtocolError.not_found("workspace")), true) }
         return

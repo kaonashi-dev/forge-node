@@ -1,6 +1,7 @@
 namespace daemon
 
 pub enum ReviewJob {
+    Publish { plan: ReviewPlan, batch: ReviewBatch, indexed: files.IndexedCheckout }
     Prepare { owner: ReviewOwner, plan: ReviewPlan }
     Range { plan: ReviewPlan, settings: PackSettings, redactor: review.Redactor }
     Read { id: proto.Id, index: u64, read: ReviewRead, state: str }
@@ -9,6 +10,7 @@ pub enum ReviewJob {
 }
 
 pub enum ReviewDone {
+    Published { plan: ReviewPlan, batch: ReviewBatch, indexed: files.IndexedCheckout }
     Prepared { owner: ReviewOwner, plan: ReviewPlan, settings: Result<PackSettings, proto.ProtocolError> }
     Ranged { plan: ReviewPlan, settings: PackSettings, redactor: review.Redactor }
     Built { plan: ReviewPlan, batch: Result<ReviewBatch, review.Problem>, sandbox: Option<proto.SandboxRun> }
@@ -25,6 +27,10 @@ pub fn build_review(move plan: ReviewPlan, move settings: PackSettings, redactor
 
 pub fn run_review_job(move job: ReviewJob, log: Log) -> ReviewDone needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, Posix, std.os.Libc } {
     match move job {
+        .Publish { plan, batch, indexed } => {
+            persist_graph(plan.input.root, indexed.graph, indexed.stats.git_oid, mut plan.run.coverage.notes)
+            .Published { plan, batch, indexed }
+        }
         .Prepare { owner, plan } => {
             let settings = try prepare_start(mut plan)
             .Prepared { owner, plan, settings }
@@ -76,26 +82,30 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
             core.publish_review(plan.run)
             for a in core.running_reviews {
                 if a.id != plan.run.id { continue }
-                let _ = core.jobs.submit(Job.BuildReview { plan, settings, redactor, stop: a.stop.share() })
+                let workspace = plan.run.workspace_id
+                let id = plan.run.id
+                let enabled = settings.resolved.graph.enabled
+                if core.jobs.submit(Job.BuildReview { plan, settings, redactor, stop: a.stop.share() }) && enabled {
+                    reserve_review_graph(mut core.indexing, workspace, id)
+                }
                 return
             }
         }
         .Built { plan, batch, sandbox } => {
+            let workspace = plan.run.workspace_id
+            let current = claim_review_graph(mut core.indexing, workspace, plan.run.id)
             if move sandbox is .Some(s) {
                 if (try core.reviews.save_sandbox_run(s)) is .Err(e) { plan.run.coverage.notes.push("could not store sandbox run: ${e.text()}") }
             }
             if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
             match move batch {
                 .Ok(b) => {
-                    let workspace = plan.run.workspace_id
-                    if core.workspaces.contains(workspace) && !core.indexing.contains(workspace) {
-                        if move std.mem.replace(mut b.checkout, .None) is .Some(indexed) {
-                            let _ = core.install_graph(workspace, move indexed)
-                        }
-                    }
-                    if b.architecture is .Some(text) && core.projects.contains(plan.project) {
-                        if (try core.reviews.set_kb_entry(plan.project.text(), review.ARCHITECTURE, text, store.KB_DAEMON, review_time())) is .Err(e) {
-                            plan.run.coverage.notes.push("Could not store architecture.md: ${e.text()}")
+                    if move std.mem.replace(mut b.checkout, .None) is .Some(indexed) {
+                        if current && core.workspaces.contains(workspace) {
+                            if core.jobs.submit(.Review(.Publish { plan, batch: b, indexed })) {
+                                core.indexing.insert(workspace, .Publishing)
+                            }
+                            return
                         }
                     }
                     let deadline = std.sys.Clock.now() + plan.budget
@@ -106,6 +116,18 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
                     core.discard_review(move plan)
                 }
             }
+        }
+        .Published { plan, batch, indexed } => {
+            let workspace = plan.run.workspace_id
+            core.finish_graph(GraphResult { workspace, result: .Ok(move indexed) })
+            if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
+            if batch.architecture is .Some(text) && core.projects.contains(plan.project) {
+                if (try core.reviews.set_kb_entry(plan.project.text(), review.ARCHITECTURE, text, store.KB_DAEMON, review_time())) is .Err(e) {
+                    plan.run.coverage.notes.push("Could not store architecture.md: ${e.text()}")
+                }
+            }
+            let deadline = std.sys.Clock.now() + plan.budget
+            core.launch_reviewers(ReviewWait { plan, batch, deadline })
         }
         .Verified(waiting) => {
             if core.review_cancelled(waiting.plan.run.id) { return core.discard_review(move waiting.plan) }

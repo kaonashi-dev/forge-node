@@ -84,18 +84,19 @@ priv fn read_cache_id(mut r: msgpack.Reader) -> (u64, u64) fails { FsError, msgp
     (hi, lo)
 }
 
-priv fn decode_graph_cache(bytes: [u8], oid: str) -> CodeGraph fails { FsError } {
-    unpack_graph(bytes, oid) catch {
-        msgpack.Error { .. } => fail invalid_cache()
+priv fn decode_graph_cache(bytes: [u8]) -> (str, CodeGraph) fails { FsError } {
+    unpack_graph(bytes) catch {
+        msgpack.Error { at, fault } => fail FsError.Unavailable("cache.bin is not a graph: at byte $at: $fault")
         _ => ?
     }
 }
 
-priv fn unpack_graph(bytes: [u8], oid: str) -> CodeGraph fails { FsError, msgpack.Error } {
+priv fn unpack_graph(bytes: [u8]) -> (str, CodeGraph) fails { FsError, msgpack.Error } {
     let options = msgpack.Options { max_bytes: CACHE_BYTES, max_elements: CACHE_BYTES.to_u32(), max_string_bytes: CACHE_BYTES.to_u32() }
     let r = msgpack.Reader.with_options(bytes, options)?
     if r.read_array_len()? != 3 { fail invalid_cache() }
-    if oid.is_empty() || r.read_str()? != oid { fail FsError.Unavailable("cache.bin was built for another HEAD") }
+    let oid = r.read_str()?
+    if oid.is_empty() || oid.len() > 64 { fail invalid_cache() }
     let nodes = r.read_array_len()?.to_u64()
     cache_limits(nodes, 0)?
     let graph = CodeGraph {}
@@ -129,5 +130,5 @@ priv fn unpack_graph(bytes: [u8], oid: str) -> CodeGraph fails { FsError, msgpac
         graph.edges.push(CodeEdge { from, to, kind: ascii_lower(label) })
     }
     if r.pos() != bytes.len() { fail invalid_cache() }
-    graph
+    (oid, graph)
 }
