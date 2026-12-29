@@ -52,7 +52,7 @@ pub fn App.handle_event(mut a: App, event: InputEvent, now_ns: u64) {
 }
 
 pub fn App.handle_key(mut a: App, key: KeyPress) {
-    a.cancel_definition_lookup()
+    a.cancel_lookup()
     a.status = .None
     if a.help {
         a.help = false
@@ -188,6 +188,10 @@ pub fn App.run_editor_action(mut a: App, action: EditorAction) {
         .FindNext => a.find(true)
         .FindPrevious => a.find(false)
         .ToggleHelp => {
+            if a.headless {
+                a.status = .Some("Ctrl-F find, Ctrl-G go to line, Shift-arrows select, Ctrl-Z undo, Ctrl-S save")
+                return
+            }
             a.help = true
             a.damage_all = true
         }
@@ -434,7 +438,7 @@ pub fn App.handle_prompt_key(mut a: App, key: KeyPress) {
 /// Text the person committed: a bracketed paste, or a GUI paste or IME result. Inserted without
 /// running the key table over it.
 pub fn App.paste(mut a: App, text: str) {
-    a.cancel_definition_lookup()
+    a.cancel_lookup()
     let flat = text.replace("\n", " ")
     let prompt = std.mem.replace(mut a.prompt, .None)
     match move prompt {

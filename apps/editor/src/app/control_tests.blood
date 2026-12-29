@@ -102,3 +102,85 @@ test "the autosave deadline fires a save request" {
     let out = a.take_requests()
     assert out.len() == 1 && out[0] is .SaveRequest { .. }
 }
+
+priv fn ct_control(c: u32) -> EditorInput { .Key { key: .Char(std.text.Char(c)), modifiers: MODIFIER_CONTROL } }
+
+test "a headless reader can navigate select edit and save highlighted code without a lookup" {
+    let opened = ct_open(true)
+    let a = opened.app
+    let p = Publisher.new(opened.buffer_id)
+    assert p.take_control(mut a, .SetView { request_id: 1, view: ViewRequest { first_line: 0, line_count: 3 } }, 0) == .Ok([])
+    let .Some(.ViewFrame { frame: first }) = p.frame(mut a) else { assert false; return }
+    assert first.caret == WireCaret { line: 1 }
+    assert first.rows[0].spans[0] == WireSpan { text: "fn", scope: .Keyword }
+    assert a.take_requests().is_empty()
+    assert p.take_control(mut a, .Input { request_id: .None, events: [
+        .Key { key: .Up, modifiers: 0 },
+        .Key { key: .Right, modifiers: MODIFIER_CONTROL },
+        .Key { key: .Right, modifiers: MODIFIER_SHIFT }
+    ] }, 1) == .Ok([])
+    let .Some(.ViewFrame { frame: selected }) = p.frame(mut a) else { assert false; return }
+    assert selected.selection == [WireRange { from: WireCaret { column: 3 }, to: WireCaret { column: 4 } }]
+    assert a.take_requests().is_empty()
+    assert p.take_control(mut a, .Input { request_id: .None, events: [.Text("answer")] }, 2) == .Ok([])
+    let .Some(.ViewFrame { frame: edited }) = p.frame(mut a) else { assert false; return }
+    assert edited.selection.is_empty()
+    assert edited.rows[0].spans[2] == WireSpan { text: "answer", scope: .Function }
+    assert p.state(mut a) is .Some(.State { state, .. }) && state.dirty
+    assert a.take_requests().is_empty()
+    assert p.take_control(mut a, .Input { request_id: .None, events: [ct_control('s')] }, 3) == .Ok([])
+    let out = a.take_requests()
+    assert out.len() == 1
+    let .SaveRequest { request_id, text, document_version } = out[0] else { assert false; return }
+    assert text == "fn answer() {}\nfn b() {}\n"
+    assert document_version == edited.doc_version
+    assert p.take_control(mut a, .Saved { request_id, revision: "rev-2" }, 4) == .Ok([])
+    assert p.state(mut a) is .Some(.State { state, .. }) && !state.dirty
+    assert a.take_requests().is_empty()
+}
+
+test "headless change details report the hunk without capturing edits or save" {
+    let opened = ct_open(true)
+    let a = opened.app
+    let p = Publisher.new(opened.buffer_id)
+    assert p.take_control(mut a, .GitMarks { request_id: 1, marks: [WireMark { line: 2, kind: .Modified }] }, 0) == .Ok([])
+    assert p.take_control(mut a, .Input { request_id: .None, events: [.Key { key: .Enter, modifiers: MODIFIER_ALT }] }, 1) == .Ok([])
+    let out = a.take_requests()
+    assert out.len() == 1
+    let .ChangeDetails { request_id, line: 2 } = out[0] else { assert false; return }
+    assert p.take_control(mut a, .ChangeDetails { request_id, line: 1, before: ["old"], after: ["fn a() {}", "fn b() {}"], truncated: true }, 2) == .Ok([])
+    assert a.wire_state().status == "line 1: 1 removed, 2 added (truncated)"
+    assert p.take_control(mut a, .Input { request_id: .None, events: [.Text("pub "), ct_control('s')] }, 3) == .Ok([])
+    assert a.take_requests().get_view(0) is .Some(.SaveRequest { text, .. }) && text == "fn a() {}\npub fn b() {}\n"
+}
+
+test "headless help leaves the next key for editing" {
+    let opened = ct_open(true)
+    let a = opened.app
+    let p = Publisher.new(opened.buffer_id)
+    assert p.take_control(mut a, .Input { request_id: .None, events: [.Key { key: .Function(1), modifiers: 0 }] }, 1) == .Ok([])
+    assert a.wire_state().status.contains("Ctrl-S")
+    assert p.take_control(mut a, .Input { request_id: .None, events: [.Key { key: .Delete, modifiers: 0 }] }, 2) == .Ok([])
+    assert a.wire_state().caret_line == "n b() {}"
+}
+
+test "a late change reply cannot replace a newer prompt in cells" {
+    let opened = ct_open(false)
+    let a = opened.app
+    let p = Publisher.new(opened.buffer_id)
+    assert p.take_control(mut a, .GitMarks { request_id: 1, marks: [WireMark { line: 2, kind: .Modified }] }, 0) == .Ok([])
+    let ask = DaemonMessage.Input { request_id: .None, events: [.Key { key: .Enter, modifiers: MODIFIER_ALT }] }
+    assert p.take_control(mut a, ask, 1) == .Ok([])
+    let old = a.take_requests()
+    assert old.len() == 1
+    let .ChangeDetails { request_id, .. } = old[0] else { assert false; return }
+    assert p.take_control(mut a, ask, 2) == .Ok([])
+    let new = a.take_requests()
+    assert new.len() == 1
+    let .ChangeDetails { request_id: current, .. } = new[0] else { assert false; return }
+    assert p.take_control(mut a, .ChangeDetails { request_id, line: 2, before: [], after: ["old"], truncated: false }, 3) == .Ok([])
+    assert a.prompt.is_none()
+    assert p.take_control(mut a, .Input { request_id: .None, events: [ct_control('g')] }, 4) == .Ok([])
+    assert p.take_control(mut a, .ChangeDetails { request_id: current, line: 2, before: [], after: ["new"], truncated: false }, 5) == .Ok([])
+    assert a.prompt is .Some(.GotoLine)
+}

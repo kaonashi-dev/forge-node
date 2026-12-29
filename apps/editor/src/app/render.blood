@@ -349,8 +349,7 @@ pub fn render_status_text(a: App) -> str {
         if !(prompt is .Definitions { .. }) && a.prompt_line() is .Some(line) { return cell_window(line, 0, width) }
         match prompt {
             .ChangeDetails { line, before, after, truncated, .. } => {
-                let cut = if truncated { " (truncated)" } else { "" }
-                return "line $line: ${before.len()} removed, ${after.len()} added$cut   (Up/Down scroll, Esc closes)"
+                return "${change_summary(line, before.len(), after.len(), truncated)}   (Up/Down scroll, Esc closes)"
             }
             .Definitions { symbol, places, selected, truncated } => return definition_header(symbol, selected, places.len(), truncated)
             _ => return ""
