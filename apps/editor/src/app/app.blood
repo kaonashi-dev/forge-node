@@ -239,8 +239,7 @@ pub struct App {
     pub in_flight_save: Option<(u64, Snapshot)> = .None
     pub outbox: Option<SaveRequest> = .None
     pub lookup: Option<Lookup> = .None
-    /// The lookup in flight: request id, document version and caret it was asked at.
-    pub pending_lookup: Option<(u64, u64, u64)> = .None
+    pub pending_lookup: Option<PendingLookup> = .None
     pub open_request: Option<OpenRequest> = .None
     /// Where definition jumps started, newest last.
     pub jumps: Vec<WireLocation> = []

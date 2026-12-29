@@ -1,0 +1,244 @@
+namespace files
+
+pub fn mark_partial_diagram(mut diagram: proto.Diagram, skipped: u64) {
+    let reason = if skipped == 0 { "graph budget reached" } else if skipped == 1 { "skipped 1 source file" } else { "skipped $skipped source files" }
+    diagram.title = "Partial ($reason): ${diagram.title}"
+}
+
+priv const MAX_PARTICIPANTS: u64 = 8
+priv const MAX_MESSAGES: u64 = 20
+
+priv struct DiagramFile {
+    path: str
+    lines: Vec<DiagramLine> = []
+    functions: Vec<DiagramDeclaration> = []
+    classes: Vec<DiagramDeclaration> = []
+}
+
+priv struct DiagramLine {
+    number: u64
+    text: str
+}
+
+@derive(Copy)
+priv struct DiagramDeclaration {
+    node: u64
+    line: u64
+    start: u64 = 0
+    end: u64 = 0
+}
+
+/// Without a patch, all declarations on these paths count as touched; flow requires a patch.
+pub fn change_diagram(g: CodeGraph, paths: Vec<str>, kind: proto.DiagramKind) -> Option<proto.Diagram> {
+    let changed: Vec<DiagramFile> = []
+    for path in paths {
+        if !diagram_docs(path) { changed.push(DiagramFile { path: path.clone() }) }
+    }
+    index_declarations(g, mut changed)
+    draw_change(g, changed, kind)
+}
+
+pub fn diff_diagram(g: CodeGraph, files: Vec<proto.DiffFile>, kind: proto.DiagramKind) -> Option<proto.Diagram> {
+    draw_change(g, diagram_files(g, files), kind)
+}
+
+/// At most two, in priority order. A tests-only review gets at most a flow.
+pub fn review_diagrams(g: CodeGraph, files: Vec<proto.DiffFile>) -> Vec<proto.Diagram> {
+    let changed = diagram_files(g, files)
+    if changed.is_empty() { return [] }
+    let tests_only = changed.all { file => proto.is_test_path(file.path) }
+    let diagrams: Vec<proto.Diagram> = []
+    for kind in [proto.DiagramKind.Sequence, .Er, .Class, .Flow] {
+        if tests_only && kind != .Flow { continue }
+        let diagram = draw_change(g, changed, kind) ?? continue
+        diagrams.push(diagram)
+        if diagrams.len() == 2 { break }
+    }
+    diagrams
+}
+
+priv fn draw_change(g: CodeGraph, changed: Vec<DiagramFile>, kind: proto.DiagramKind) -> Option<proto.Diagram> {
+    if changed.is_empty() { return .None }
+    match kind {
+        .Sequence => graph_diagram(g, changed, .Sequence)
+        .Class => graph_diagram(g, changed, .Class)
+        .Er => schema_diagram(g, changed)
+        .Flow => flow_diagram(g, changed)
+    }
+}
+
+priv fn diagram_docs(path: str) -> bool {
+    let lower = ascii_lower(path)
+    lower.starts_with("docs/") || lower.ends_with(".md") || lower.ends_with(".txt") || lower.ends_with(".rst") || lower.ends_with(".adoc")
+}
+
+priv fn diagram_files(g: CodeGraph, files: Vec<proto.DiffFile>) -> Vec<DiagramFile> {
+    let changed: Vec<DiagramFile> = []
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for file in files {
+        if file.binary || file.truncated || diagram_docs(file.path) { continue }
+        let lines: Vec<DiagramLine> = []
+        let at: u64 = 0
+        let left: u64 = 0
+        for line in file.patch.lines() {
+            if line.starts_with("@@ ") {
+                let range = new_hunk(line) ?? (0u64, 0u64)
+                at = range.0
+                left = range.1
+                continue
+            }
+            if line.is_empty() || line.starts_with("+++") || line.starts_with("---") { continue }
+            let marker = line.byte(0)
+            if marker != '+' && marker != '-' && marker != ' ' { continue }
+            let text = line[1..]
+            if marker != ' ' {
+                let squeezed = ""
+                for c in text.chars() {
+                    if !std.text.is_whitespace(c) { squeezed.push_scalar(c) }
+                }
+                if !squeezed.is_empty() {
+                    if marker == '+' { added.push(squeezed) } else { removed.push(squeezed) }
+                }
+            }
+            if left > 0 && marker != '-' {
+                lines.push(DiagramLine { number: at, text: text.clone() })
+                at += 1
+                left -= 1
+            }
+        }
+        if !lines.is_empty() { changed.push(DiagramFile { path: file.path.clone(), lines }) }
+    }
+    if added.len() == removed.len() {
+        added.sort()
+        removed.sort()
+        if added == removed { return [] }
+    }
+    index_declarations(g, mut changed)
+    changed
+}
+
+priv fn new_hunk(header: str) -> Option<(u64, u64)> {
+    if !header.starts_with("@@ -") { return .None }
+    let .Ok(at) = try header.find(" +") else { return .None }
+    let .Ok(end) = try header.find_from(" ", at + 2) else { return .None }
+    let spec = header[at + 2..end]
+    let comma = spec.find(",") ?? spec.len()
+    let first = std.num.parse_u64(spec[..comma]) ?? return .None
+    let count = if comma < spec.len() { std.num.parse_u64(spec[comma + 1..]) ?? 0 } else { 1u64 }
+    if first == 0 || first > std.u32.MAX.to_u64() || count > std.u32.MAX.to_u64() { return .None }
+    .Some((first, count))
+}
+
+priv fn index_declarations(g: CodeGraph, mut changed: Vec<DiagramFile>) {
+    if changed.is_empty() { return }
+    let files = Map.new<str, u64>()
+    for i in 0..changed.len() { files.insert(changed[i].path.clone(), i) }
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        let .Some(at) = files.lookup(node.path) else { continue }
+        let decl = DiagramDeclaration { node: i, line: node.line.to_u64() }
+        if node.kind == .Function { changed[at].functions.push(decl) }
+        if node.kind == .Class { changed[at].classes.push(decl) }
+    }
+    for file in mut changed {
+        file.functions = touched(file.functions, file.lines)
+        file.classes = touched(file.classes, file.lines)
+    }
+}
+
+// GraphNode only carries the start line. Use the next declaration of this kind as the boundary.
+priv fn touched(declarations: Vec<DiagramDeclaration>, lines: Vec<DiagramLine>) -> Vec<DiagramDeclaration> {
+    let sorted = declarations.clone()
+    sorted.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.node.cmp(b.node) } }
+    if lines.is_empty() { return sorted }
+    let found: Vec<DiagramDeclaration> = []
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < sorted.len() {
+        let line = sorted[i].line
+        let first = i
+        while i < sorted.len() && sorted[i].line == line { i += 1 }
+        let limit = if i < sorted.len() { sorted[i].line } else { std.u64.MAX }
+        while cursor < lines.len() && lines[cursor].number < line { cursor += 1 }
+        let start = cursor
+        while cursor < lines.len() && lines[cursor].number < limit { cursor += 1 }
+        if start == cursor { continue }
+        for j in first..i {
+            found.push(DiagramDeclaration { node: sorted[j].node, line, start, end: cursor })
+        }
+    }
+    found
+}
+
+priv struct Neighbors {
+    outgoing: Vec<u64> = []
+    incoming: Vec<u64> = []
+}
+
+priv fn graph_diagram(g: CodeGraph, changed: Vec<DiagramFile>, kind: proto.DiagramKind) -> Option<proto.Diagram> {
+    let sequence = kind == .Sequence
+    let relation = if sequence { "calls" } else { "inherits" }
+    let rank = Map.new<u64, u64>()
+    let neighbors: Vec<Neighbors> = []
+    for file in changed {
+        let declarations = if sequence { file.functions.view_of() } else { file.classes.view_of() }
+        for decl in declarations {
+            rank.insert(decl.node, neighbors.len())
+            neighbors.push(Neighbors {})
+        }
+    }
+    if neighbors.is_empty() { return .None }
+    for i in 0..g.edges.len() {
+        let edge = g.edges[i]
+        if edge.kind != relation { continue }
+        if rank.lookup(edge.from) is .Some(at) { neighbors[at].outgoing.push(i) }
+        if rank.lookup(edge.to) is .Some(at) { neighbors[at].incoming.push(i) }
+    }
+    let title = if sequence { "Calls across modules" } else { "Changed type hierarchy" }
+    let diagram = proto.Diagram { kind, title, nodes: [], edges: [] }
+    let seen = Set.new<str>()
+    let pairs = Set.new<(u64, u64)>()
+    for group in neighbors {
+        for incoming in [false, true] {
+            let indices = if incoming { group.incoming.view_of() } else { group.outgoing.view_of() }
+            for i in indices {
+                let edge = g.edges[i]
+                let .Some(from) = g.nodes.get_view(edge.from) else { continue }
+                let .Some(to) = g.nodes.get_view(edge.to) else { continue }
+                if sequence {
+                    if from.kind != .Function || to.kind != .Function || from.path == to.path { continue }
+                    add_call(mut diagram, from, to)
+                } else if from.kind == .Class && to.kind == .Class && pairs.insert((edge.from, edge.to)) {
+                    if incoming {
+                        add_class(mut diagram, mut seen, to)
+                        add_class(mut diagram, mut seen, from)
+                    } else {
+                        add_class(mut diagram, mut seen, from)
+                        add_class(mut diagram, mut seen, to)
+                    }
+                    diagram.edges.push(proto.DiagramEdge { from: from.name.clone(), to: to.name.clone(), label: "inherits" })
+                }
+            }
+        }
+    }
+    if diagram.edges.is_empty() { .None } else { .Some(diagram) }
+}
+
+priv fn add_call(mut diagram: proto.Diagram, from: proto.GraphNode, to: proto.GraphNode) {
+    if diagram.edges.len() >= MAX_MESSAGES { return }
+    let caller = diagram.nodes.any { node => node.id == from.path }
+    let callee = diagram.nodes.any { node => node.id == to.path }
+    let extra: u64 = if caller && callee { 0 } else if caller || callee { 1 } else { 2 }
+    if diagram.nodes.len() + extra > MAX_PARTICIPANTS { return }
+    if !caller { diagram.nodes.push(proto.DiagramNode { id: from.path.clone(), label: from.path.clone() }) }
+    if !callee { diagram.nodes.push(proto.DiagramNode { id: to.path.clone(), label: to.path.clone() }) }
+    let message = proto.DiagramEdge { from: from.path.clone(), to: to.path.clone(), label: to.name.clone() }
+    if !diagram.edges.contains(message) { diagram.edges.push(message) }
+}
+
+priv fn add_class(mut diagram: proto.Diagram, mut seen: Set<str>, node: proto.GraphNode) {
+    if seen.insert(node.name.clone()) {
+        diagram.nodes.push(proto.DiagramNode { id: node.name.clone(), label: "${node.name} (${node.path})" })
+    }
+}

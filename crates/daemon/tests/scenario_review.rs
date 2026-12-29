@@ -4418,6 +4418,78 @@ fn every_reviewer_restarts_read_only_after_the_daemon_restarts() {
 }
 
 #[test]
+fn a_rebuild_during_review_routing_keeps_the_newer_graph_and_the_review_kb() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if common::skip_without_syntax("compares the live graph with the offline cache") {
+        return;
+    }
+    let harness = common::Harness::new();
+    let chosen = ["IntentGap", "Correctness", "Idempotency"];
+    let answers: Vec<_> = chosen
+        .iter()
+        .map(|h| (*h, Some(v2_answer(h, &[]))))
+        .collect();
+    install_reviewers(&harness, &answers);
+    let gate = harness.root().join("router-answer");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let repo = seeded_repo();
+    git(repo.path(), &["checkout", "-qb", "delivery"]);
+    git(
+        repo.path(),
+        &["commit", "-qam", "Retry orders after a timeout"],
+    );
+    let daemon = harness.boot();
+    let client = daemon.connect("scenario-review");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "claude" && p.detection.status.is_installed())
+    });
+    let workspace = workspace_at(&client, repo.path());
+    let events = client.events();
+    let id = start(&client, workspace, None).unwrap();
+    let mut router = None;
+    assert!(common::poll_until(common::DEADLINE, || {
+        router = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&gate)
+            .ok();
+        router.is_some()
+    }));
+    std::fs::write(
+        repo.path().join("main.rs"),
+        "fn fresh() {}\nfn total() { fresh(); }\n",
+    )
+    .unwrap();
+    rebuild_graph(&client, workspace, true);
+    let text = serde_json::json!({"hypotheses":[{"name":"Idempotency", "files":[0], "reason":"Check replay after timeout"}]});
+    let response = serde_json::json!({"type":"result", "result":text.to_string()});
+    router
+        .unwrap()
+        .write_all(response.to_string().as_bytes())
+        .unwrap();
+    assert!(common::poll_until(common::DEADLINE, || chosen
+        .iter()
+        .all(|h| harness.root().join(format!("started-{h}")).exists())));
+    for agent in reviewer_sessions(&client) {
+        report_idle(&client, agent.id);
+    }
+    let done = wait_run(&events, id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    assert_eq!(callees(&client, workspace, "total"), ["fresh"]);
+    let cache = std::fs::read(repo.path().join(".forge/review/graph/cache.bin")).unwrap();
+    let graph = codebase_graph::Graph::decode(&cache).unwrap();
+    assert_eq!(graph.index().callees("total")[0].name, "fresh");
+    assert_eq!(
+        kb_file(&kb(&client, workspace), "architecture.md").source,
+        "daemon"
+    );
+}
+
+#[test]
 fn router_selects_a_specialist_from_intent_without_a_diff_signal() {
     let harness = common::Harness::new();
     let chosen = ["IntentGap", "Correctness", "Idempotency"];

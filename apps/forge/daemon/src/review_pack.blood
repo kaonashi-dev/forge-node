@@ -1,6 +1,7 @@
 namespace daemon
 
 pub struct PackInput {
+    pub projects: Vec<(str, str)> = []
     pub root: str
     pub meta: review.PackMeta
     pub request: proto.ReviewRequest
@@ -30,6 +31,11 @@ pub struct PreparedPack {
     pub resolved: review.Resolved
     pub rules: Vec<review.Rule>
     pub specialists: Vec<review.Specialist>
+    pub included: Vec<proto.DiffFile>
+    pub graph: Vec<review.GraphFunction>
+    pub diagrams: Vec<proto.Diagram>
+    pub checkout: Option<files.IndexedCheckout>
+    pub architecture: Option<str> = .None
 }
 
 priv fn pack_source(input: PackInput, mut notes: Vec<str>) -> ReviewSource needs { std.sys.Process, std.sys.Env } fails { review.Problem } {
@@ -186,7 +192,7 @@ pub fn resolve_pack(input: PackInput, mut notes: Vec<str>) -> PackSettings needs
     PackSettings { resolved, specialists: repo.specialists, context }
 }
 
-pub fn prepare_review_pack(redactor: review.Redactor, input: PackInput) -> PreparedPack needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { review.Problem } {
+priv fn prepare_review_pack(redactor: review.Redactor, input: PackInput) -> PreparedPack needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } fails { review.Problem } {
     let notes = input.notes.clone()
     let settings = resolve_pack(input, mut notes)?
     render_pack(redactor, input, move settings, move notes)?
@@ -213,9 +219,27 @@ pub fn render_pack(redactor: review.Redactor, input: PackInput, move settings: P
     let uuid = id.text()
     let nonce = uuid[uuid.len() - 12..].clone()
     let (text, coverage) = review.build_pack(redactor, meta, input.commits, input.files, resolved, rules, context, nonce)
-    let extras = review.Extras { runtime: input.runtime.clone(), linked: input.linked.clone(), referenced: input.referenced.clone() }
+    let paths_in_pack: Set<str> = Set.new()
+    for path in coverage.included { let _ = paths_in_pack.insert(path.clone()) }
+    let included: Vec<proto.DiffFile> = []
+    for file in input.files { if paths_in_pack.contains(file.path) { included.push(file.clone()) } }
+    let graph = review_graph(input, resolved, redactor, included, mut notes)
+    let extras = review.Extras { graph: move graph.functions, runtime: input.runtime.clone(), linked: input.linked.clone(), referenced: input.referenced.clone() }
     let budget = review.TierCaps.of(resolved.tier).kb_bytes
-    if budget > 0 && resolved.kb_enabled && input.kb_enabled { extras.kb = pack_kb(input.root, input.kb, coverage.included, budget, mut notes) }
+    if resolved.graph.enabled && resolved.graph.cross_repo && !input.projects.is_empty() && review.TierCaps.of(resolved.tier).cross_repo_bytes > 0 {
+        extras.cross_repo = cross_signatures(input.root, resolved.graph.repos, input.projects, extras.graph, mut notes)
+    }
+    let architecture: Option<str> = .None
+    if resolved.kb_enabled && input.kb_enabled {
+        let kb = input.kb.clone()
+        if graph.checkout is .Some(indexed) && !kb.any({ file => file.file == review.ARCHITECTURE && file.source == store.KB_USER }) {
+            let text = redactor.redact(architecture_text_at(indexed.graph, indexed.stats.git_oid)).0
+            kb.retain { file => file.file != review.ARCHITECTURE }
+            kb.push(proto.KbFile { file: review.ARCHITECTURE, content: text.clone(), source: store.KB_DAEMON })
+            architecture = .Some(move text)
+        }
+        if budget > 0 { extras.kb = pack_kb(input.root, kb, coverage.included, budget, mut notes) }
+    }
     extras.scope = pack_scope(redactor, input.description, resolved.instructions, input.approved_spec, mut notes)
     let (blocks, prompt_blocks) = review.blocks(redactor, extras, resolved.tier, nonce, mut coverage)
     text.push(blocks)
@@ -223,12 +247,11 @@ pub fn render_pack(redactor: review.Redactor, input: PackInput, move settings: P
     for note in move std.mem.take(mut coverage.notes) { notes.push(note) }
     coverage.notes = notes
     if input.parallel is .Some(size) {
-        let paths_in_pack: Set<str> = Set.new()
-        for path in coverage.included { let _ = paths_in_pack.insert(path.clone()) }
-        let included: Vec<proto.DiffFile> = []
-        for file in input.files { if paths_in_pack.contains(file.path) { included.push(file.clone()) } }
         let audit = review.audits_intent(resolved, coverage.intent.is_some())
         coverage.hypotheses = review.select(size, req.reviewers.hypotheses, included, audit, input.spec_risks, specialists)
     }
-    PreparedPack { text, prompt_blocks, nonce, coverage, resolved, rules, specialists }
+    PreparedPack {
+        text, prompt_blocks, nonce, coverage, resolved, rules, specialists, included
+        graph: move extras.graph, diagrams: move graph.diagrams, checkout: move graph.checkout, architecture
+    }
 }

@@ -1,0 +1,164 @@
+namespace files
+
+priv fn definition_lines(found: SearchResults) -> Vec<(str, u32)> {
+    [(hit.path.clone(), hit.line) for hit in found.matches]
+}
+
+test "definitions reject keywords and patterns before grep" {
+    for word in ["", "2fast", "open file", "fn", "if", "self", "return", ".*", "a\nb", "a".repeat(129)] {
+        assert !searchable_symbol(word)
+    }
+    for word in ["_private", "$$el", "new", "match", "type", "élève2"] { assert searchable_symbol(word) }
+}
+
+test "definitions rank declarations ahead of closer locals before capping" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "src/a.rs", "fn caller() {\n    let config = load();\n    config.go();\n}\n")?
+        fx_write(root, "src/config.rs", "pub struct config;\n")?
+        fx_write(root, "src/consts.rs", "pub const config: u8 = 1;\n")?
+        let all = search_definitions(root, "src/a.rs", "config", 64)?
+        assert definition_lines(all) == [("src/config.rs", 1), ("src/consts.rs", 1), ("src/a.rs", 2)]
+        assert !all.truncated
+        let one = search_definitions(root, "src/a.rs", "config", 0)?
+        assert fx_match_paths(one) == ["src/config.rs"]
+        assert one.truncated
+        assert (try search_definitions(root, "../bad", "config", 1)) is .Err(.EscapesWorkspace(_))
+    }
+}
+
+test "definitions prefer the source then its directory and language family" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "src/a.js", "export function schedule() {}\n")?
+        fx_write(root, "lib/b.ts", "export function schedule() {}\n")?
+        fx_write(root, "src/a.py", "def schedule(): pass\n")?
+        fx_write(root, "src/service.ts", "@Injectable()\nexport class Service {\n  @Cron('daily')\n  async schedule(\n    job: string,\n    options: { repeat: boolean },\n  ): Promise<void> {\n    await this.queue.schedule(job, options);\n  }\n}\nschedule(\n  job,\n  options,\n);\n")?
+        let found = search_definitions(root, "src/service.ts", "schedule", 20)?
+        assert definition_lines(found) == [("src/service.ts", 4), ("src/a.js", 1), ("lib/b.ts", 1), ("src/a.py", 1)]
+        let best = search_definitions(root, "src/service.ts", "schedule", 1)?
+        assert definition_lines(best) == [("src/service.ts", 4)]
+        assert best.truncated
+    }
+}
+
+test "definitions ignore comments, imports, minified bundles and thousands of calls" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "a.ts", "lookup(value);\n".repeat(6000))?
+        fx_write(root, "docs.md", "function lookup() {}\n")?
+        fx_write(root, "vendor.min.js", "function lookup() {}\n")?
+        fx_write(root, "bundle.js", "${"x=1;".repeat(2000)}function lookup(){}\n")?
+        fx_write(root, "old.rs", "/* /* nested */\nfn lookup() {}\n*/\nlet s = r#\"fn lookup()\"#;\n")?
+        fx_write(root, "use.ts", "import {\n type lookup,\n} from './lib';\nconst s = `\nfunction lookup() {}\n`;\n")?
+        fx_write(root, "z\nservice.ts", "export interface Service {\n  lookup<T>(value: T): T;\n}\nexport class Client {\n  lookup<T>(value: T): T { return value; }\n}\nlookup(value);\nobject.lookup(value);\n")?
+        let found = search_files(root, "lookup", .Definition, 50)?
+        assert definition_lines(found) == [("z\nservice.ts", 2), ("z\nservice.ts", 5)]
+        assert !found.truncated
+    }
+}
+
+test "definitions walk plain directories and preserve character columns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "lib.rs", "/* é */ fn open_file() {}\r\nfn main() { open_file() }\n")?
+        fx_write(root, "README.md", "fn open_file() {}\n")?
+        let found = search_files(root, "open_file", .Definition, 50)?
+        assert definition_lines(found) == [("lib.rs", 1)]
+        assert found.matches[0].column == 12
+        assert found.matches[0].text == "/* é */ fn open_file() {}"
+        fx_write(root, "big.rs", "fn open_file() {}\n${"x".repeat(MAX_FILE_BYTES)}")?
+        assert search_definitions(root, "", "open_file", 20)?.truncated
+    }
+}
+
+test "definitions recognize Python bindings and Kotlin extension methods" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, "service.py", "# def release(): pass\nasync def release(\n  payin: Payin,\n):\n  await other.release(payin)\nrelease = handler\n\"\"\"\ndef release():\n\"\"\"\nsend(\n release=True,\n)\n")?
+        fx_write(root, "service.kt", "// fun release() {}\nprivate suspend fun Payin.release(\n  tx: Transaction,\n): Unit {}\nval result = payin.release(tx)\n")?
+        let py = search_definitions(root, "service.py", "release", 64)?
+        assert definition_lines(py) == [("service.py", 2), ("service.py", 6), ("service.kt", 2)]
+        let kt = search_definitions(root, "service.kt", "release", 64)?
+        assert kt.matches[0].path == "service.kt"
+    }
+}
+
+test "installed definitions resolve aliases and multiline methods from the nearest import" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "node_modules/\n")?
+        let source = "src/payments/service.ts"
+        let types = "src/node_modules/@jobs/core/dist/queue.d.ts"
+        fx_write(root, source, "import type {\n Queue as Jobs\n} from '@jobs/core/api';\n// import 'fake'\nfunction f() {\n const Jobs = make();\n this.queue.schedule();\n}\n")?
+        fx_write(root, types, "export declare class Queue<T> {\n    schedule(id: T, options?: {\n        name?: string;\n    }): Promise<void>;\n}\n")?
+        fx_write(root, "node_modules/@jobs/core/index.d.ts", "export declare class Queue {}\n")?
+        fx_write(root, "node_modules/fake/index.d.ts", "export function schedule(): void;\n")?
+        assert search_files(root, "schedule", .Definition, 10)?.matches.is_empty()
+        let installed = search_definitions(root, source, "schedule", 10)?
+        assert definition_lines(installed) == [(types.clone(), 2)]
+        assert installed.matches[0].column == 5
+        assert !installed.truncated
+        let alias = search_definitions(root, source, "Jobs", 10)?
+        assert definition_lines(alias) == [(types.clone(), 1), (source.clone(), 6)]
+        let first = search_definitions(root, source, "Jobs", 1)?
+        assert fx_match_paths(first) == [types.clone()]
+        assert first.truncated
+    }
+}
+
+test "installed definitions refuse escaping symlinks and report oversized declarations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("definitions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let other = std.r#test.TempDir.with_prefix("outside")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let root = dir.path()
+        fx_git_repo(root)?
+        fx_write(root, ".gitignore", "node_modules/\n")?
+        fx_write(root, "app.ts", "import { Queue } from 'jobs';\nimport { Other } from 'other';\n")?
+        fx_write(root, "node_modules/jobs/index.d.ts", "export class Queue {}\n")?
+        fx_write(root, "node_modules/other/index.d.ts", "export class Other {}\n${"x".repeat(MAX_FILE_BYTES)}")?
+        assert !search_definitions(root, "app.ts", "Queue", 10)?.truncated
+        assert search_definitions(root, "app.ts", "Other", 10)?.truncated
+        fx_write(other.path(), "external.d.ts", "export class Queue {}\n")?
+        fx_link(path_join(other.path(), "external.d.ts"), root, "node_modules/jobs/escape.d.ts")?
+        let found = search_definitions(root, "app.ts", "Queue", 10)?
+        assert fx_match_paths(found) == ["node_modules/jobs/index.d.ts"]
+        assert found.truncated
+    }
+}
+
+test "definitions distinguish typed declarations, variants and methods from calls" {
+    let registry = Registry.builtin()
+    for (path, text, name, line) in [
+        ("calc.java", "class Calc {\n public static int compute(int x) {\n  return compute(x - 1);\n }\n}", "compute", 2u32)
+        ("main.go", "func (r *Repo) openFile(p string) {\n r.openFile(p)\n}", "openFile", 1u32)
+        ("app.swift", "withAnimation(.easeIn) { x = 1 }\nfunc withAnimation(_ a: Animation) {}", "withAnimation", 2u32)
+        ("lib.rs", "enum Tiny { Up, Down }\nlet x = Tiny::Down;", "Down", 1u32)
+        ("lib.rs", "struct Holder<'a> { parser: Parser<'a> }\nfn f(v: Holder) { v.parser }", "parser", 1u32)
+        ("api.ts", "  find<T extends () => void>(key: T): T {\n  return find<T>(key);\n}", "find", 1u32)
+        ("init.el", "(defun my-helper ()\n  (helper))\n(defun helper () nil)", "helper", 3u32)
+    ] {
+        let found = Definitions { limit: 10 }
+        scan_definitions(definition_language(registry, path), path, text, name, .Workspace { proximity: 0, order: 0 }, mut found)
+        assert definition_lines(definition_results(found)) == [(path.clone(), line)]
+    }
+}

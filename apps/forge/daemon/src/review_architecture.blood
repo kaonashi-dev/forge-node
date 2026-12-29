@@ -1,0 +1,27 @@
+namespace daemon
+
+/// Cached graphs lack the checkout's Git OID. Redact the text before storage.
+pub fn architecture_text(graph: files.CodeGraph) -> str {
+    architecture_text_at(graph, "checkout")
+}
+
+pub fn architecture_text_at(graph: files.CodeGraph, git_oid: str) -> str {
+    let registry = files.Registry.builtin()
+    let sources: Vec<(str, str)> = []
+    for node in graph.nodes {
+        if node.kind != .File { continue }
+        let language = match registry.language_for_path(node.path) {
+            .Some(lang) => lang.id
+            .None => ""
+        }
+        sources.push((node.path.clone(), language))
+    }
+    let imports: Vec<(str, str)> = []
+    for edge in graph.edges {
+        if edge.kind != "imports" { continue }
+        let .Some(from) = graph.nodes.get_view(edge.from) else { continue }
+        let .Some(to) = graph.nodes.get_view(edge.to) else { continue }
+        imports.push((from.path.clone(), to.path.clone()))
+    }
+    review.architecture(sources, imports, git_oid)
+}

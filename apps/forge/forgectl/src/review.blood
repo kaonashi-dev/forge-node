@@ -8,7 +8,6 @@ const STATUS_LIMIT: u32 = 20
 const CHECKS_CONFIG: str = ".forge/review/checks.toml"
 const MAX_CHECKS_CONFIG: u64 = 16 * 1024
 const MAX_EDITED_BYTES: u64 = 256 * 1024
-const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024
 const MAX_CORPUS_BYTES: u64 = 1024 * 1024
 
 priv fn review_id_of(mut app: App, raw: str) -> proto.Id needs { std.sys.Stdio } fails { Exit } {
@@ -314,33 +313,38 @@ priv fn graph(mut app: App, mut client: Client, m: Matches) needs { CommandHost 
     app.print_ok(response)
 }
 
-/// `review graph query` with no daemon. The checkout's `cache.bin` is the codebase graph's own
-/// encoding, which this build does not carry, so a readable cache still ends in a refusal.
 pub fn offline_graph_query(mut app: App, m: Matches) needs { CommandHost } fails { Exit } {
-    let _ = graph_question(mut app, m)?
+    let query = graph_question(mut app, m)?
     let next = next1(["forgectl", "review", "graph", "rebuild"])
-    let here: str = match std.sys.Env.var("FORGE_WORKSPACE") {
-        .Some(p) => p.clone()
-        .None => match current_dir() {
-            .Some(d) => d.clone()
-            .None => fail app.fail(3, "unreachable", "the daemon is unreachable and there is no checkout", jobj([]), next)
+    let here = std.sys.Env.var("FORGE_WORKSPACE") ?? current_dir() ?? fail app.fail(3, "unreachable", "No checkout for the offline graph", jobj([]), next)
+    let root = match git_text(here, ["rev-parse", "--show-toplevel"]) {
+        .Ok(top) => top.trim()
+        .Err(why) => fail app.fail(3, "unreachable", why, jobj([]), next)
+    }
+    let .Some(head) = git.head_commit(root) else { fail app.fail(1, "no_graph", "The checkout has no HEAD", jobj([]), next) }
+    query_cached_graph(mut app, root, head, query, next)?
+}
+
+priv fn query_cached_graph(mut app: App, root: str, head: str, query: proto.GraphQuery, next: Vec<Vec<str>>) needs { std.sys.Fs, std.sys.Stdio } fails { Exit } {
+    let graph = files.read_graph_cache(root, head) catch {
+        files.GraphCacheError.Stale(oid) => {
+            let details = jobj([jf("cache", jstr(oid)), jf("head", jstr(head))])
+            fail app.fail(1, "stale_graph", "cache.bin was built for another HEAD; rebuild it with the daemon running", details, next)
         }
+        files.GraphCacheError.Read(e) => fail app.fail(1, "no_graph", graph_cache_message(e), jobj([]), next)
     }
-    let top: str = match git_text(here, ["rev-parse", "--show-toplevel"]) {
-        .Ok(out) => out.trim()
-        .Err(e) => fail app.fail(3, "unreachable", "the daemon is unreachable and $e", jobj([]), next)
+    app.print_ok(jobj([jf("nodes", to_json(graph.query(query))), jf("source", jstr("cache"))]))
+}
+
+priv fn graph_cache_message(e: files.FsError) -> str {
+    match e {
+        .TooLarge { .. } => "cache.bin is over its budget"
+        .Unavailable(reason) => reason.clone()
+        .Io(err) => "the daemon is unreachable and cache.bin cannot be read: ${err.kind.message()}"
+        .NotAFile(_) => "cache.bin is not a regular file"
+        .EscapesWorkspace(path) => "cache.bin cannot be read: $path is not a checkout directory"
+        .NotFound(_) | .AlreadyExists(_) | .NotAnImage(_) | .RevisionMismatch(_) | .Git(_) => "cache.bin cannot be read: $e"
     }
-    let _ = match git_text(top, ["rev-parse", "HEAD"]) {
-        .Ok(out) => out.trim()
-        .Err(e) => fail app.fail(1, "no_graph", e, jobj([]), next)
-    }
-    let cache = std.path.join(top, ".forge/review/graph/cache.bin")
-    let read: Result<Capped, std.sys.IoError> = try read_capped(cache, MAX_CACHE_BYTES)
-    match read {
-        .Err(e) => fail app.fail(1, "no_graph", "the daemon is unreachable and cache.bin cannot be read: ${io_text(e)}", jobj([]), next)
-        .Ok(c) => if c.truncated { fail app.fail(1, "no_graph", "cache.bin is over its budget", jobj([]), next) }
-    }
-    fail app.fail(1, "not_available", "the codebase graph is not available in this build; run the query with the daemon running", jobj([]), next)
 }
 
 // ---- The fix loop, sandbox checks and the knowledge base

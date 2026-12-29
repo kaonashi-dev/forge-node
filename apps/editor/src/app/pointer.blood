@@ -5,7 +5,7 @@ namespace editor
 // identifier is declared, Alt adds carets, and the wheel moves the viewport.
 
 pub fn App.handle_mouse(mut a: App, event: Pointer) {
-    if event.kind is .Down(_) { a.cancel_definition_lookup() }
+    if event.kind is .Down(_) { a.cancel_lookup() }
     let alt = (event.mods & KEY_ALT) != 0
     match event.kind {
         .Down(.Left) => {

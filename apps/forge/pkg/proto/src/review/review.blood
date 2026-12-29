@@ -155,6 +155,10 @@ priv fn rv_mermaid_id(id: str) -> str {
 
 pub fn Diagram.to_mermaid(g: Diagram) -> str {
     let out = ""
+    if g.title.starts_with("Partial (") {
+        let title = rv_mermaid_text(g.title).replace("'", "''")
+        out.push("---\ntitle: '$title'\n---\n")
+    }
     match g.kind {
         .Sequence => {
             out.push("sequenceDiagram\n")

@@ -1710,10 +1710,11 @@ test "change details ask the daemon and open a panel" {
     a.resize(60, 10)
     at_marked(mut a, [(1, .Modified)])
     a.handle_key(KeyPress { code: .Enter, mods: KEY_ALT })
-    assert a.take_details_request() is .Some(request) && request.1 == 1
+    let .Some(request) = a.take_details_request() else { assert false; return }
+    assert request.1 == 1
     let before: Vec<str> = ["let x = 1;"]
     let after: Vec<str> = ["let x = 2;"]
-    a.details_arrived(1, before, after, false)
+    a.details_arrived(request.0, 1, before, after, false)
     assert a.prompt is .Some(.ChangeDetails { .. })
     a.handle_key(at_key(.Esc))
     assert a.prompt.is_none()
@@ -1737,7 +1738,10 @@ test "a change that is gone says so" {
     a.set_integrated()
     a.resize(60, 10)
     let none: Vec<str> = []
-    a.details_arrived(0, none, none, false)
+    at_marked(mut a, [(1, .Modified)])
+    a.ask_change_details()
+    let .Some(request) = a.take_details_request() else { assert false; return }
+    a.details_arrived(request.0, 0, none, none, false)
     assert a.prompt.is_none()
     assert at_status_is(a, "no change here any more")
 }

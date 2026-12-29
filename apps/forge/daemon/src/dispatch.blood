@@ -12,12 +12,6 @@ pub fn not_available(what: str) -> proto.ProtocolError {
     proto.ProtocolError.internal("$what is not available in this build yet")
 }
 
-/// Go to definition, the code graph and review diagrams need the syntax crates, which this daemon
-/// does not link; they are refused for good, not pending a port.
-pub fn syntax_refused(what: str) -> proto.ProtocolError {
-    proto.ProtocolError.internal("$what is not available in this build: it has no syntax support")
-}
-
 /// Runs one request. A deferred answer counts against the connection's in-flight budget, and a
 /// connection at its budget stops being read until an answer frees a slot.
 pub fn Core.handle(mut core: Core, reply: Reply, move request: proto.Request) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads } {
@@ -86,11 +80,10 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .ResizeTerminal { terminal_id, size } => .Now(core.resize(terminal_id, size))
         .FetchScrollback { terminal_id, from_line, count } => .Now(core.fetch_scrollback(terminal_id, from_line, count))
         .SendSignal { session_id, signal, foreground } => .Now(core.send_signal(session_id, signal, foreground))
-        .RebuildGraph { .. } => .Now(.Err(syntax_refused("RebuildGraph")))
-        .QueryGraph { .. } => .Now(.Err(syntax_refused("QueryGraph")))
-        .ExportGraph { .. } => .Now(.Err(syntax_refused("ExportGraph")))
-        .GetReviewDiagram { .. } => .Now(.Err(syntax_refused("GetReviewDiagram")))
-        .SearchFiles { kind: .Definition, .. } => .Now(.Err(syntax_refused("SearchFiles for definitions")))
+        .RebuildGraph { workspace_id, full } => core.graph_request(reply, workspace_id, .Rebuild(full))
+        .QueryGraph { workspace_id, query } => core.graph_request(reply, workspace_id, .Query(query))
+        .ExportGraph { workspace_id, format } => core.graph_request(reply, workspace_id, .Export(format))
+        .GetReviewDiagram { review_id, kind } => core.review_range(reply, review_id, .Some(kind))
         .ListFiles { workspace_id } => core.file_request(reply, workspace_id, .ListFiles)
         .ListDirectory { workspace_id, path } => core.file_request(reply, workspace_id, .ListDirectory { path })
         .ReadFile { workspace_id, path } => core.file_request(reply, workspace_id, .ReadFile { path })

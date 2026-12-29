@@ -1,0 +1,146 @@
+namespace daemon
+
+pub struct DefinitionLookup {
+    pub session: proto.Id
+    pub slot: u64
+    pub request: u64
+    pub root: str
+    pub path: str
+    pub symbol: str
+    pub ctags: Option<str>
+    pub scip: Option<files.ScipQuery> = .None
+}
+
+pub fn Core.find_definition_at(mut core: Core, session: proto.Id, request: u64, move symbol: str, position: Option<editor_wire.WirePosition>, unsaved: bool) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let .Some(editor) = core.editors.get_view(session) else { return }
+    let .Ok((workspace, path)) = core.editor_target(session) else {
+        let _ = core.editor_send(session, .Definitions { request_id: request, symbol, places: [], note: .Some("The buffer is not open") })
+        return
+    }
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return }
+    let ctags: Option<str> = if core.config.bool_at("definitions.ctags") { .Some(core.config.str_at("definitions.ctags_executable")) } else { .None }
+    let scip: Option<files.ScipQuery> = .None
+    if core.config.bool_at("definitions.scip") {
+        let query = files.ScipQuery { indexes: core.config.strs_at("definitions.scip_indexes"), dirty: unsaved || editor.conflict.is_some() }
+        if position is .Some(p) { query.position = .Some((p.line, p.column)) }
+        if editor.pending_state is .Some(state) { query.dirty = query.dirty || state.dirty }
+        else if core.sessions.get_view(session) is .Some(s) && s.editor is .Some(state) { query.dirty = query.dirty || state.dirty }
+        scip = .Some(query)
+    }
+    let lookup = DefinitionLookup { session, slot: editor.slot, request, root: ws.path.clone(), path, symbol, ctags, scip }
+    if editor.looking_up {
+        let _ = core.editors.modify(session) { e => e.next_lookup = .Some(lookup.clone()) }
+        return
+    }
+    core.submit_lookup(move lookup)
+}
+
+priv fn Core.submit_lookup(mut core: Core, move lookup: DefinitionLookup) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let session = lookup.session
+    let request_id = lookup.request
+    let symbol = lookup.symbol.clone()
+    if core.jobs.submit(.Definition(move lookup)) {
+        let _ = core.editors.modify(session) { e => e.looking_up = true }
+    } else {
+        let _ = core.editor_send(session, .Definitions { request_id, symbol, places: [], note: .Some("Definition search is busy") })
+    }
+}
+
+pub fn Core.finish_definition(mut core: Core, lookup: DefinitionLookup, move answer: editor_wire.DaemonMessage) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+    let session = lookup.session
+    let .Some(editor) = core.editors.get_view(session) else { return }
+    if editor.slot != lookup.slot { return }
+    let next = editor.next_lookup.clone()
+    let _ = core.editors.modify(session) { e => e.looking_up = false; e.next_lookup = .None }
+    if move next is .Some(newer) { core.submit_lookup(move newer); return }
+    if core.editor_target(session) is .Ok(target) && target.1 == lookup.path {
+        let _ = core.editor_send(session, answer)
+    }
+}
+
+pub fn DefinitionLookup.resolve(q: DefinitionLookup) -> editor_wire.DaemonMessage needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let limit: u64 = 40
+    let answer = DefinitionAnswer {}
+    if q.scip is .Some(query) {
+        let indexed = files.scip_definitions(q.root, q.path, q.symbol, limit, query)
+        answer.note = indexed.note.clone()
+        answer.merge(indexed.found, "scip", limit)
+        if indexed.authoritative { return q.reply(move answer, true) }
+    }
+    if q.ctags is .Some(executable) {
+        let external = try files.ctags_definitions(q.root, q.path, q.symbol, limit, executable)
+        if external is .Ok(found) { answer.merge(found, "ctags", limit) }
+    }
+    match try files.search_definitions(q.root, q.path, q.symbol, limit) {
+        .Ok(found) => answer.merge(found, "grep", limit)
+        .Err(e) => if answer.places.is_empty() && answer.note.is_none() { answer.note = .Some(fs_err(e).message) }
+    }
+    q.reply(move answer, false)
+}
+
+priv struct DefinitionAnswer {
+    priv places: Vec<editor_wire.WirePlace> = []
+    priv source: str = ""
+    priv truncated: bool = false
+    priv note: Option<str> = .None
+}
+
+priv fn DefinitionAnswer.merge(mut answer: DefinitionAnswer, found: files.SearchResults, source: str, limit: u64) {
+    answer.truncated = answer.truncated || found.truncated
+    if answer.places.is_empty() { answer.source = source.clone() }
+    for hit in found.matches {
+        let column = if source == "grep" { wire_column(hit.text, hit.column) } else { hit.column }
+        let duplicate = for i in 0..answer.places.len() {
+            if answer.places[i].path == hit.path && answer.places[i].line == hit.line {
+                if answer.places[i].column == 0 { answer.places[i].column = column }
+                break true
+            }
+        } else { false }
+        if duplicate { continue }
+        if answer.places.len() == limit { answer.truncated = true; continue }
+        answer.places.push(editor_wire.WirePlace { path: hit.path.clone(), line: hit.line, column, text: hit.text.clone() })
+    }
+}
+
+priv fn DefinitionLookup.reply(q: DefinitionLookup, move answer: DefinitionAnswer, authoritative: bool) -> editor_wire.DaemonMessage {
+    let exact = authoritative && answer.places.len() == 1 && !answer.truncated
+    .Definitions { request_id: q.request, symbol: q.symbol.clone(), places: answer.places, source: answer.source, truncated: answer.truncated, exact, note: answer.note }
+}
+
+priv fn wire_column(text: str, column: u32) -> u32 {
+    if column == 0 { return 0 }
+    let scalar: u32 = 1
+    let units: u32 = 1
+    for c in text.chars() {
+        if scalar == column { break }
+        units += if c > 0xffff { 2 } else { 1 }
+        scalar += 1
+    }
+    units
+}
+
+test "definition columns on the editor wire count supplementary characters twice" {
+    assert wire_column("a😀b", 3) == 4
+    assert wire_column("abc", 0) == 0
+}
+
+test "SCIP is opt-in and only a fresh reference bypasses the fallback list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scip-wire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text("$root/a.rs", "fn x() {}\nx()")?
+        let bytes: Vec<u8> = [18, 40, 10, 4, 'a', '.', 'r', 's',
+            18, 16, 10, 3, 0, 3, 4, 18, 7, 'l', 'o', 'c', 'a', 'l', ' ', '0', 24, 1,
+            18, 14, 10, 3, 1, 0, 1, 18, 7, 'l', 'o', 'c', 'a', 'l', ' ', '0']
+        std.sys.Fs.write("$root/index.scip", bytes)?
+        let q = DefinitionLookup { session: proto.Id.none(), slot: 1, request: 2, root: root.clone(), path: "a.rs", symbol: "x", ctags: .None }
+        assert q.resolve() is .Definitions { source, exact: false, .. } && source == "grep"
+        q.scip = .Some(files.ScipQuery { position: .Some((2, 1)) })
+        let .Definitions { source, places, exact, .. } = q.resolve() else { assert false; return }
+        assert source == "scip"
+        assert exact
+        assert places.len() == 1
+        assert places[0].column == 4
+    }
+}

@@ -110,7 +110,7 @@ pub fn App.find_definition(mut a: App) {
     let dirty_text: Option<str> = if a.document.is_dirty() { .Some(a.document.as_str().to_owned()) } else { .None }
     let request_id = a.next_id()
     a.lookup = .Some(Lookup { request_id, symbol: move symbol, position, document_version: version, text: move dirty_text })
-    a.pending_lookup = .Some((request_id, version, caret))
+    a.pending_lookup = .Some(PendingLookup { request: .Definition(request_id), version, caret })
     a.status = .Some("looking\u{2026}")
 }
 
@@ -159,13 +159,37 @@ pub fn App.go_back(mut a: App) {
     a.open_request = .Some(OpenRequest { request_id, path: back.path.clone(), line: back.line, column: back.column, external: back.external })
 }
 
-pub fn App.cancel_definition_lookup(mut a: App) {
-    let was_pending = std.mem.replace(mut a.pending_lookup, .None).is_some()
-    if was_pending && a.status is .Some(s) && s == "looking\u{2026}" {
+@derive(Copy, Eq)
+pub enum CaretRequest { Definition(u64), ChangeDetails(u64) }
+
+@derive(Copy)
+pub struct PendingLookup {
+    pub request: CaretRequest
+    pub version: u64
+    pub caret: u64
+}
+
+pub fn App.cancel_lookup(mut a: App) {
+    if a.pending_lookup.is_none() { return }
+    a.pending_lookup = .None
+    a.lookup = .None
+    a.details_request = .None
+    if a.status is .Some(s) && (s == "looking\u{2026}" || s == "reading\u{2026}") {
         a.status = .None
         a.damage_all = true
     }
-    a.lookup = .None
+}
+
+priv fn App.finish_lookup(mut a: App, request: CaretRequest) -> bool {
+    let .Some(pending) = a.pending_lookup else { return false }
+    if pending.request != request { return false }
+    a.cancel_lookup()
+    pending.version == a.document.version().number && pending.caret == a.document.caret()
+}
+
+priv fn App.dismiss_lookup(mut a: App) {
+    a.cancel_lookup()
+    if a.prompt is .Some(.Definitions) || a.prompt is .Some(.ChangeDetails) { a.prompt = .None }
 }
 
 pub fn App.ask_change_details(mut a: App) {
@@ -180,16 +204,27 @@ pub fn App.ask_change_details(mut a: App) {
     }
     let request_id = a.next_id()
     a.details_request = .Some((request_id, app_u32(line)))
+    a.pending_lookup = .Some(PendingLookup { request: .ChangeDetails(request_id), version: a.document.version().number, caret: a.document.caret() })
     a.status = .Some("reading\u{2026}")
 }
 
 pub fn App.take_details_request(mut a: App) -> Option<(u64, u32)> { std.mem.replace(mut a.details_request, .None) }
 
-/// The daemon answered a change-details request; `line` 0 means no changed block starts there now.
-pub fn App.details_arrived(mut a: App, line: u32, before: [str], after: [str], truncated: bool) {
+pub fn change_summary(line: u32, removed: u64, added: u64, truncated: bool) -> str {
+    let cut = if truncated { " (truncated)" } else { "" }
+    "line $line: $removed removed, $added added$cut"
+}
+
+/// `line` is the start of the block, or zero if the block is gone.
+pub fn App.details_arrived(mut a: App, request_id: u64, line: u32, before: [str], after: [str], truncated: bool) {
+    if !a.finish_lookup(.ChangeDetails(request_id)) { return }
     a.damage_all = true
     if line == 0 {
         a.status = .Some("no change here any more")
+        return
+    }
+    if a.headless {
+        a.status = .Some(change_summary(line, before.len(), after.len(), truncated))
         return
     }
     a.status = .None
@@ -203,10 +238,7 @@ pub fn App.take_open_request(mut a: App) -> Option<OpenRequest> { std.mem.replac
 /// The daemon answered a definition lookup. `exact` with a single place jumps; anything else is a
 /// list to choose from. An answer to a lookup asked at another version or caret is dropped.
 pub fn App.definitions_arrived(mut a: App, request_id: u64, symbol: str, places: [WirePlace], truncated: bool, exact: bool, note: Option<str>) {
-    let .Some((pending, version, caret)) = a.pending_lookup else { return }
-    if pending != request_id { return }
-    a.cancel_definition_lookup()
-    if version != a.document.version().number || caret != a.document.caret() { return }
+    if !a.finish_lookup(.Definition(request_id)) { return }
     a.damage_all = true
     if places.is_empty() {
         a.status = .Some(match note {
@@ -226,6 +258,7 @@ pub fn App.definitions_arrived(mut a: App, request_id: u64, symbol: str, places:
 /// The daemon's `Reveal`: a definition jump (UTF-16 column, and where it came from) or an ordinary
 /// reveal (display column).
 pub fn App.reveal_from(mut a: App, line: u64, column: Option<u32>, utf16: bool, from: Option<WireLocation>) {
+    a.dismiss_lookup()
     if from is .Some(f) { a.remember_jump(f.clone()) }
     if utf16 {
         a.reveal_utf16(line, column ?? 0)
@@ -344,8 +377,7 @@ pub fn App.prompt_line(a: App) -> Option<str> {
 
 /// Retain the document, selection, undo and in-flight save across a move.
 pub fn App.retarget(mut a: App, path: str) {
-    a.cancel_definition_lookup()
-    if a.prompt is .Some(.Definitions { .. }) { a.prompt = .None }
+    a.dismiss_lookup()
     a.path = path.clone()
     a.grammar = Grammar.for_path(path)
     a.rescan()
@@ -364,6 +396,7 @@ pub fn App.reload(mut a: App, text: str, revision: Option<str>) -> Result<u64, s
         .Err(e) => return .Err(e.message())
     }
     document.continue_from(a.document.version())
+    a.dismiss_lookup()
     a.document = move document
     if revision is .Some(r) { a.document.set_disk_revision(r) }
     // A save that was in flight described text that is no longer here.
@@ -401,7 +434,7 @@ pub fn App.disk_changed(mut a: App, path: str, text: Option<str>, revision: Opti
         .Err(e) => return .Err(e.message())
     }
     if applied is .Some(edit) {
-        a.cancel_definition_lookup()
+        a.dismiss_lookup()
         a.adopt_input_style()
         a.rescan_edited(edit)
         a.marks = []
@@ -439,6 +472,7 @@ pub fn App.apply_preview_edit(mut a: App, edits: [WireEdit], expected_document_v
         .Ok(x) => x
         .Err(e) => return .Err(e.message())
     }
+    a.dismiss_lookup()
     a.rescan_edited(applied)
     a.damage_all = true
     a.ensure_visible()

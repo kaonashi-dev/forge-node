@@ -1,0 +1,127 @@
+namespace files
+
+priv const DEFINITION_SIGNATURE_BYTES: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum DefinitionBody { Module, Class, Struct, Enum, Block, Imports, Typedef }
+
+priv struct DefinitionScope {
+    priv bodies: Vec<DefinitionBody> = []
+    priv brackets: u64 = 0
+    priv start: u64 = 0
+    priv closed_typedef: bool = false
+}
+
+priv fn definition_body(prefix: str, family: str) -> DefinitionBody {
+    let words = std.text.words_views(prefix)
+    for word in words {
+        match word {
+            "import" | "use" => return .Imports
+            "fn" | "function" | "func" | "fun" => return .Block
+            "typedef" => return .Typedef
+            "enum" => return .Enum
+            "struct" | "model" | "union" => return .Struct
+            "class" | "interface" | "trait" | "record" | "impl" => return .Class
+            "namespace" | "module" | "mod" => return .Module
+            "type" => {
+                if family == "typescript" && prefix.contains("=") { return .Class }
+            }
+            _ => {}
+        }
+    }
+    if prefix.trim() == "export" || prefix.trim() == "export type" { return .Imports }
+    .Block
+}
+
+priv fn DefinitionScope.advance(mut scope: DefinitionScope, family: str, masked: str, from: u64, to: u64) {
+    for i in from..to {
+        match masked.byte(i) {
+            '(' | '[' => scope.brackets += 1
+            ')' | ']' => { if scope.brackets > 0 { scope.brackets -= 1 } }
+            '{' => {
+                let body = if i - scope.start > DEFINITION_SIGNATURE_BYTES { DefinitionBody.Block }
+                    else { definition_body(masked[scope.start..i], family) }
+                scope.bodies.push(body)
+                scope.start = i + 1
+            }
+            '}' => {
+                scope.closed_typedef = scope.bodies.try_pop() is .Some(.Typedef)
+                scope.start = i + 1
+            }
+            ';' => {
+                scope.start = i + 1
+                scope.closed_typedef = false
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn definition_word(b: u8, family: str) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128 || (family == "lisp" && b == '-')
+}
+
+priv fn definition_tier(kind: DefinitionKind, family: str, body: DefinitionBody, code: str) -> DefinitionTier {
+    match kind {
+        .Keyword | .Head => .Declaration
+        .Member => .Local
+        .Binding => {
+            if !(body is .Module) { return .Local }
+            match family {
+                "python" | "ruby" | "lisp" | "shell" | "lua" | "elixir" | "haskell" => {
+                    if code.starts_with(" ") || code.starts_with("\t") { return .Local }
+                }
+                _ => {}
+            }
+            .Declaration
+        }
+    }
+}
+
+@derive(Copy)
+priv enum DefinitionOrigin {
+    Workspace { proximity: u64, order: u64 }
+    Installed(u64)
+}
+
+priv fn scan_definitions(language: Language, path: str, text: str, symbol: str, origin: DefinitionOrigin, mut found: Definitions) {
+    let family = language.family()
+    let masked = mask_definitions(language, text)
+    let scope = DefinitionScope {}
+    let line: u32 = 1
+    let start: u64 = 0
+    let next = masked.find(symbol) ?? masked.len()
+    while next < masked.len() {
+        let eol = grep_find_byte(masked, '\n', start) ?? masked.len()
+        let end = if eol > start && masked.byte(eol - 1) == '\r' { eol - 1 } else { eol }
+        let code: view str = masked[start..end]
+        let cursor = start
+        let best: Option<(DefinitionRank, u64)> = .None
+        if next < end && code.len() > DEFINITION_SIGNATURE_BYTES {
+            next = masked.find_from(symbol, eol) ?? masked.len()
+        }
+        while next < end {
+            let pos = next
+            let tail = pos + symbol.len()
+            next = masked.find_from(symbol, tail) ?? masked.len()
+            if pos > start && definition_word(masked.byte(pos - 1), family) { continue }
+            if tail < end && definition_word(masked.byte(tail), family) { continue }
+            scope.advance(family, masked, cursor, pos)
+            cursor = pos
+            let body = if scope.bodies.is_empty() { DefinitionBody.Module } else { scope.bodies[scope.bodies.len() - 1] }
+            if body is .Imports { continue }
+            let .Some(kind) = definition_kind(family, language.typed_declarations, body, scope, code, pos - start, symbol.len(), masked[tail..]) else { continue }
+            let rank = match origin {
+                .Workspace { proximity, order } => DefinitionRank { tier: definition_tier(kind, family, body, code), proximity, kind, order, line }
+                .Installed(order) => DefinitionRank { tier: .Installed, proximity: 0, kind: .Keyword, order, line }
+            }
+            if best is .Some(previous) && !(rank.cmp(previous.0) is .Less) { continue }
+            best = .Some((rank, pos - start))
+        }
+        if best is .Some(hit) { keep_definition(mut found, hit.0, path, text, start, end, hit.1) }
+        scope.advance(family, masked, cursor, end)
+        start = eol + 1
+        line += 1
+        if family == "go" || family == "kotlin" || family == "swift" || family == "python" { scope.start = start }
+    }
+}

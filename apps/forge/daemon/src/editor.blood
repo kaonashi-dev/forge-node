@@ -18,7 +18,6 @@ pub const MAX_GIT_MARKS: u64 = 65_536
 /// The handshake uses 1 and the editor's own requests start at 1000, so an id names its side.
 pub const FIRST_EDITOR_REQUEST: u64 = 1_000_000
 priv const EDITOR_READ_CHUNK: u64 = 65_536
-priv const DEFINITIONS_UNAVAILABLE: str = "go to definition is not available in this build: it has no syntax support"
 
 @derive(Copy, Eq, Show)
 pub enum EditorPhase {
@@ -68,6 +67,8 @@ pub struct Editor {
     pub session_id: proto.Id
     pub workspace_id: proto.Id
     pub slot: u64
+    pub looking_up: bool = false
+    pub next_lookup: Option<DefinitionLookup> = .None
     pub socket_path: str
     pub listener: i32
     /// The control connection's fd and outbox; `fd` is -1 until the editor connects.
@@ -618,9 +619,7 @@ priv fn Core.on_open_editor_message(mut core: Core, session_id: proto.Id, move m
             if core.finish_disk(session_id, request_id).is_some() { core.refresh_editor_disk(session_id) }
             let _ = core.finish_reload(session_id, request_id)
         }
-        .FindDefinition { request_id, symbol, .. } => {
-            let _ = core.editor_send(session_id, .Definitions { request_id, symbol, places: [], note: .Some(DEFINITIONS_UNAVAILABLE) })
-        }
+        .FindDefinition { request_id, symbol, position, text, .. } => core.find_definition_at(session_id, request_id, move symbol, position, text.is_some())
         .RunDiagnostics { request_id } => core.request_diagnostics(session_id, request_id)
         .ChangeDetails { request_id, line } => core.request_change_details(session_id, request_id, line)
         .OpenPath { request_id, path, line, column, external, from } => {

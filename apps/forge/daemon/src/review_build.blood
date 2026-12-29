@@ -12,6 +12,8 @@ pub struct ReviewSeat {
 }
 
 pub struct ReviewBatch {
+    pub checkout: Option<files.IndexedCheckout> = .None
+    pub architecture: Option<str> = .None
     pub resolved: review.Resolved
     pub rules: Vec<review.Rule>
     pub seats: Vec<ReviewSeat>
@@ -40,12 +42,12 @@ pub fn review_seat(plan: ReviewPlan, move hypothesis: Option<proto.Hypothesis>, 
     ReviewSeat { hypothesis, transcript, launch: .Some(launch) }
 }
 
-priv fn route_review(plan: ReviewPlan, request: review.RouterRequest, router: ReviewRouter, r: review.Redactor, cancelled: () -> bool) -> review.Routing needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { review.Problem } {
+priv fn route_review(plan: ReviewPlan, request: review.RouterRequest, router: ReviewRouter, r: review.Redactor, graph: [review.GraphFunction], cancelled: () -> bool) -> review.Routing needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { review.Problem } {
     if router.unavailable is .Some(why) { fail review.problem(why) }
     let now = std.sys.Clock.now()
     let timeout = if now < plan.deadline { std.num.min(router.timeout_ms, (plan.deadline - now) / 2_000_000) } else { 0 }
     if timeout == 0 || cancelled() { fail review.problem("no time remaining") }
-    let prompt = request.prompt(r, plan.input.meta.intent, [])
+    let prompt = request.prompt(r, plan.input.meta.intent, graph)
     let result = match agents.rank_review(plan.run.provider, router.program, router.model, router.effort, router.env.clone(), prompt, timeout, cancelled) { .Ok(s) => s, .Err(e) => fail review.problem(e) }
     request.parse(r, result) ?? fail review.problem("invalid recommendation")
 }
@@ -77,14 +79,13 @@ pub fn make_review_batch(mut plan: ReviewPlan, move settings: PackSettings, r: r
     if cancelled() { fail review.problem("cancelled") }
     let notes = std.mem.take(mut plan.run.coverage.notes)
     let pack = render_pack(r, plan.input, move settings, move notes)?
+    if cancelled() { fail review.problem("cancelled") }
     plan.run.coverage = pack.coverage
-    let included: Vec<proto.DiffFile> = []
-    let paths: Set<str> = Set.new()
-    for path in plan.run.coverage.included { let _ = paths.insert(path.clone()) }
-    for file in plan.input.files { if paths.contains(file.path) { included.push(file.clone()) } }
+    plan.run.diagrams = move pack.diagrams
+    let included = move pack.included
     let routing = review.Routing.none()
     if plan.router is .Some(router) && review.RouterRequest.new(plan.run.coverage.hypotheses, included, pack.specialists) is .Some(q) {
-        match (try route_review(plan, q, router, r, cancelled)) {
+        match (try route_review(plan, q, router, r, pack.graph, cancelled)) {
             .Ok(chosen) => {
                 routing = chosen
                 plan.run.coverage.hypotheses = std.mem.take(mut routing.choices)
@@ -126,8 +127,9 @@ pub fn make_review_batch(mut plan: ReviewPlan, move settings: PackSettings, r: r
         }
     }
     plan.cached.clear()
+    plan.input.projects.clear()
     plan.input.kb.clear()
     plan.sandbox = .None
     plan.router = .None
-    ReviewBatch { resolved: pack.resolved, rules: pack.rules, seats, verify_prompt: prompt }
+    ReviewBatch { resolved: pack.resolved, rules: pack.rules, seats, verify_prompt: prompt, checkout: move pack.checkout, architecture: move pack.architecture }
 }

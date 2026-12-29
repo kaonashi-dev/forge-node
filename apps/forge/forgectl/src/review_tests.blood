@@ -1,0 +1,36 @@
+namespace forgectl
+
+test "offline graph queries report both commits only for a valid stale snapshot" {
+    provide { CommandHost } {
+        let dir = std.r#test.TempDir.with_prefix("offline-graph")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let app = App { json: true, capturing: true }
+        let next = next1(["forgectl", "review", "graph", "rebuild"])
+        let query = proto.GraphQuery.Callers("total")
+        assert (try query_cached_graph(mut app, root, "def", query, next)).is_err()
+        let missing = app.captured.at("error")
+        assert missing.str_at("code") == .Some("no_graph")
+        assert (missing.str_at("message") ?? "").starts_with("the daemon is unreachable and cache.bin cannot be read: ")
+
+        files.write_graph_cache(root, files.CodeGraph {}, "abc")?
+        assert (try query_cached_graph(mut app, root, "abc", query, next)).is_ok()
+        assert app.captured.at("result").str_at("source") == .Some("cache")
+        let stale = try query_cached_graph(mut app, root, "def", query, next)
+        assert stale is .Err(exit) && exit.code == 1
+        let error = app.captured.at("error")
+        assert error.str_at("code") == .Some("stale_graph")
+        assert error.at("details").str_at("cache") == .Some("abc")
+        assert error.at("details").str_at("head") == .Some("def")
+        assert error.at("next").compact() == next_json(next).compact()
+
+        let path = std.path.join(root, ".forge/review/graph/cache.bin")
+        let raw = std.sys.Fs.read(path)?
+        let _ = raw.pop()?
+        std.sys.Fs.write(path, raw)?
+        assert (try query_cached_graph(mut app, root, "def", query, next)).is_err()
+        let corrupt = app.captured.at("error")
+        assert corrupt.str_at("code") == .Some("no_graph")
+        assert (corrupt.str_at("message") ?? "").starts_with("cache.bin is not a graph: at byte ")
+    }
+}

@@ -130,6 +130,8 @@ executable = "/path/to/forge-node/apps/editor/target/forge-editor"
   into the daemon core prints `conformance-skip[internal]` and returns;
   `--no-syntax` (`FORGE_DAEMON_NO_SYNTAX=1`) makes the syntax tests expect a
   refusal (`conformance-refusal[syntax]`) or skip (`conformance-skip[syntax]`).
+  `scripts/dev forge conformance` exercises definitions, the graph cache,
+  review packs and cross-repository signatures without `--no-syntax`.
   The feature, not the variable, switches the mode, because the GUI exports
   `FORGE_DAEMON_BIN` into the sessions it starts.
 

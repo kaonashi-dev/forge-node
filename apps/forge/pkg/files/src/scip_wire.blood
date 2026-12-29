@@ -1,0 +1,107 @@
+namespace files
+
+@derive(Copy)
+priv enum ScipError { Malformed, Budget }
+
+@derive(Copy)
+priv struct ScipField {
+    priv tag: u64
+    priv value: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+priv fn scip_varint(bytes: [u8], mut at: u64) -> u64 fails { ScipError } {
+    let value: u64 = 0
+    for i in 0u64..10 {
+        if at >= bytes.len() { fail ScipError.Malformed }
+        let b = bytes[at]
+        at += 1
+        if i == 9 && b > 1 { fail ScipError.Malformed }
+        value |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return value }
+    }
+    fail ScipError.Malformed
+}
+
+// Tags include the wire type. Keep offsets into the enclosing message, never copy a submessage.
+priv fn scip_field(bytes: [u8], mut at: u64) -> ScipField fails { ScipError } {
+    let tag = scip_varint(bytes, mut at)?
+    if tag < 8 || tag > 0xffffffff { fail ScipError.Malformed }
+    let size: u64 = match tag & 7 {
+        0 => return ScipField { tag, value: scip_varint(bytes, mut at)? }
+        1 => 8
+        2 => scip_varint(bytes, mut at)?
+        5 => 4
+        _ => fail ScipError.Malformed
+    }
+    if size > bytes.len() - at { fail ScipError.Malformed }
+    let start = at
+    at += size
+    ScipField { tag, start, end: at }
+}
+
+priv fn scip_string(bytes: [u8], f: ScipField) -> str fails { ScipError } {
+    if f.end - f.start > 16 * 1024 { fail ScipError.Budget }
+    std.text.from_utf8_slice(bytes[f.start..f.end]) catch { std.Malformed { .. } => fail ScipError.Malformed }
+}
+
+@derive(Copy)
+priv struct ScipRange {
+    priv coords: [u64; 4] = [0, 0, 0, 0]
+    priv count: u64 = 0
+}
+
+priv fn ScipRange.append(mut r: ScipRange, value: u64) {
+    if r.count < 4 { r.coords[r.count] = value }
+    r.count += 1
+}
+
+priv fn scip_typed(bytes: [u8], count: u64) -> ScipRange fails { ScipError } {
+    let r = ScipRange { count }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let f = scip_field(bytes, mut at)?
+        if (f.tag & 7) == 0 && f.tag / 8 <= count { r.coords[f.tag / 8 - 1] = f.value }
+    }
+    r
+}
+
+@derive(Copy)
+priv struct ScipOccurrence {
+    priv start: u64
+    priv end: u64
+    priv symbol: ScipField
+    priv definition: bool
+}
+
+priv fn scip_occurrence(bytes: [u8]) -> Option<ScipOccurrence> fails { ScipError } {
+    if bytes.len() > 1024 * 1024 { fail ScipError.Budget }
+    let legacy = ScipRange {}
+    let typed: Option<ScipRange> = .None
+    let symbol = ScipField { tag: 0 }
+    let definition = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let f = scip_field(bytes, mut at)?
+        match f.tag {
+            8 => legacy.append(f.value)
+            10 => {
+                let pos = f.start
+                while pos < f.end { legacy.append(scip_varint(bytes[..f.end], mut pos)?) }
+            }
+            18 => symbol = f
+            24 => definition = (f.value & 1) != 0
+            66 | 74 => typed = .Some(scip_typed(bytes[f.start..f.end], if f.tag == 66 { 3 } else { 4 })?)
+            _ => ()
+        }
+    }
+    let r = typed ?? legacy
+    if symbol.start == symbol.end || (r.count != 3 && r.count != 4) { return .None }
+    for n in r.coords { if n > 0x7fffffff { return .None } }
+    let start = (r.coords[0] << 32) | r.coords[1]
+    let last = if r.count == 3 { r.coords[0] } else { r.coords[2] }
+    let end = (last << 32) | r.coords[r.count - 1]
+    if end < start { return .None }
+    .Some(ScipOccurrence { start, end, symbol, definition })
+}

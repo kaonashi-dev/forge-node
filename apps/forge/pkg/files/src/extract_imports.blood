@@ -1,0 +1,79 @@
+namespace files
+
+priv fn quoted_module(text: str, mut imports: Vec<str>) -> bool {
+    if text.len() < 3 { return false }
+    let q = text.byte(0)
+    if (q != '"' && q != '\'' && q != '`') || text.byte(text.len() - 1) != q { return false }
+    imports.push(text[1..text.len() - 1].clone())
+    true
+}
+
+priv fn read_import(t: [SourceToken], i: u64, dialect: Dialect, mut imports: Vec<str>) -> Option<u64> {
+    let j = i + 1
+    if j >= t.len() { return .None }
+    match dialect {
+        .Rust | .Blood => {
+            if token_is(t, i, "mod") && name_at(t, j) && token_is(t, j + 1, ";") {
+                imports.push(t[j].text.clone())
+                return .Some(j + 2)
+            }
+            if !token_is(t, i, "use") && !(dialect == .Blood && token_is(t, i, "import")) { return .None }
+            let path = ""
+            while j < t.len() && t[j].text != ";" && t[j].text != "as" && t[j].text != "{" && t[j].text != "*" {
+                if dialect == .Blood && t[j].line != t[i].line { break }
+                path.push(t[j].text)
+                j += 1
+            }
+            if path.ends_with("::") { path = path[..path.len() - 2].clone() }
+            if !path.is_empty() { imports.push(path) }
+            if token_is(t, j, "{") { j = t[j].after }
+            .Some(j)
+        }
+        .Script => {
+            if token_is(t, i, "require") && token_is(t, j, "(") && j + 1 < t.len() && quoted_module(t[j + 1].text, mut imports) {
+                return .Some(j + 2)
+            }
+            if !token_is(t, i, "import") || token_is(t, j, ".") { return .None }
+            if token_is(t, j, "(") { j += 1 }
+            else if !quoted_module(t[j].text, mut imports) {
+                while j < t.len() && j - i <= HEADER_LOOKAHEAD && t[j].text != "from" && t[j].text != ";" {
+                    j = t[j].after
+                }
+                if !token_is(t, j, "from") { return .None }
+                j = t[j].after
+            } else { return .Some(j + 1) }
+            if j < t.len() && quoted_module(t[j].text, mut imports) { return .Some(j + 1) }
+            .None
+        }
+        .Python => {
+            let from_module = token_is(t, i, "from")
+            if !token_is(t, i, "import") && !from_module { return .None }
+            while j < t.len() && t[j].line == t[i].line {
+                let path = ""
+                while j < t.len() && t[j].line == t[i].line && (name_at(t, j) || t[j].text == ".") && t[j].text != "as" && t[j].text != "import" {
+                    path.push(t[j].text)
+                    j += 1
+                }
+                if !path.is_empty() { imports.push(path) }
+                if from_module {
+                    if token_is(t, j, "import") { j += 1 }
+                    break
+                }
+                if token_is(t, j, "as") && name_at(t, j + 1) { j += 2 }
+                if !token_is(t, j, ",") { break }
+                j += 1
+            }
+            .Some(j)
+        }
+        .Go => {
+            if !token_is(t, i, "import") { return .None }
+            if token_is(t, j, "(") {
+                for k in j + 1..t[j].after { let _ = quoted_module(t[k].text, mut imports) }
+                return .Some(t[j].after)
+            }
+            if name_at(t, j) || token_is(t, j, ".") { j += 1 }
+            if j < t.len() && quoted_module(t[j].text, mut imports) { return .Some(j + 1) }
+            .None
+        }
+    }
+}

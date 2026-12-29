@@ -1,0 +1,265 @@
+namespace files
+
+@derive(Eq, Ord, Show)
+pub struct CodeEdge {
+    pub from: u64
+    pub to: u64
+    pub kind: str
+}
+
+pub struct CodeGraph {
+    pub nodes: Vec<proto.GraphNode> = []
+    pub edges: Vec<CodeEdge> = []
+}
+
+priv fn graph_count(n: u64) -> u32 { std.num.min(n, std.u32.MAX.to_u64()).to_u32() }
+
+pub fn CodeGraph.stats(g: CodeGraph) -> proto.GraphStats {
+    let parsed: u64 = 0
+    for node in g.nodes {
+        if node.kind == .File { parsed += 1 }
+    }
+    proto.GraphStats { nodes: graph_count(g.nodes.len()), edges: graph_count(g.edges.len()), parsed: graph_count(parsed) }
+}
+
+priv fn CodeGraph.link(mut g: CodeGraph, from: u64, to: u64, kind: str) {
+    if from == to && kind != "calls" { return }
+    g.edges.push(CodeEdge { from, to, kind: kind.clone() })
+}
+
+priv fn stem(name: str) -> str { name[..name.find(".") ?? name.len()].clone() }
+
+priv fn file_stem(path: str, dir: str) -> str {
+    let name = stem(last_component(path))
+    if !dir.is_empty() && (name == "mod" || name == "lib" || name == "index" || name == "__init__") {
+        return last_component(dir)
+    }
+    name
+}
+
+priv fn import_stems(text: str) -> Vec<str> {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && (text.byte(start) == '"' || text.byte(start) == '\'') { start += 1 }
+    while end > start && (text.byte(end - 1) == '"' || text.byte(end - 1) == '\'') { end -= 1 }
+    let path = text[start..end].clone().replace("::", "/")
+    if !path.contains("/") { path = path.replace(".", "/") }
+    let parts = path.split("/")
+    let stems: Vec<str> = []
+    let i = parts.len()
+    while i > 0 && stems.len() < 2 {
+        i -= 1
+        let part = parts[i]
+        if part == "" || part == "." || part == ".." || part == "crate" || part == "super" { continue }
+        stems.push(stem(part))
+    }
+    stems
+}
+
+// Only a unique match after excluding the importing file can resolve.
+@derive(Copy)
+priv struct StemMatches {
+    first: u64
+    second: Option<u64> = .None
+    many: bool = false
+}
+
+priv fn add_stem(mut index: Map<str, StemMatches>, key: str, file: u64) {
+    let matches = StemMatches { first: file }
+    if index.lookup(key) is .Some(existing) {
+        matches = existing
+        if matches.second.is_some() { matches.many = true } else { matches.second = .Some(file) }
+    }
+    index.insert(key.clone(), matches)
+}
+
+priv fn StemMatches.unique(matches: StemMatches, except: u64) -> Option<u64> {
+    if matches.many { return .None }
+    if matches.first == except { return matches.second }
+    if matches.second is .Some(other) && other != except { return .None }
+    .Some(matches.first)
+}
+
+priv struct GraphFiles {
+    all: Map<str, StemMatches> = Map.new()
+    near: Map<str, StemMatches> = Map.new()
+}
+
+priv fn GraphFiles.add(mut files: GraphFiles, path: str, file: u64) {
+    let dir = std.path.parent(path) ?? ""
+    let name = file_stem(path, dir)
+    add_stem(mut files.all, name, file)
+    add_stem(mut files.near, "$dir/$name", file)
+    let parent = std.path.parent(dir) ?? ""
+    if parent != dir { add_stem(mut files.near, "$parent/$name", file) }
+}
+
+priv fn GraphFiles.imports(files: GraphFiles, source: SourceSymbols, file: u64) -> Vec<u64> {
+    let dir = std.path.parent(source.path) ?? ""
+    let found: Vec<u64> = []
+    for text in source.imports {
+        for name in import_stems(text) {
+            let .Some(matches) = files.all.lookup(name) else { continue }
+            let target = matches.unique(file)
+            if target.is_none() && files.near.lookup("$dir/$name") is .Some(near) { target = near.unique(file) }
+            if target is .Some(id) {
+                found.push(id)
+                break
+            }
+        }
+    }
+    found.sort()
+    found.dedup()
+    found
+}
+
+priv struct GraphNames {
+    local: Map<str, u64> = Map.new()
+    by_name: Map<str, Vec<(u64, u64)>> = Map.new()
+}
+
+priv fn GraphNames.add(mut names: GraphNames, file: u64, name: str, at: u64) {
+    let key = "$file:$name"
+    if !names.local.contains(key) { names.local.insert(key, at) }
+    if !(names.by_name.modify(name) { defs => defs.push((file, at)) }) {
+        names.by_name.insert(name.clone(), [(file, at)])
+    }
+}
+
+priv fn GraphNames.resolve(names: GraphNames, file: u64, imports: Set<u64>, name: str) -> Option<u64> {
+    let .Some(defs) = names.by_name.get_view(name) else { return .None }
+    if defs.len() == 1 { return .Some(defs[0].1) }
+    if names.local.lookup("$file:$name") is .Some(at) { return .Some(at) }
+    if imports.len() < defs.len() {
+        for imported in imports.items_view() {
+            if names.local.lookup("$imported:$name") is .Some(at) { return .Some(at) }
+        }
+    } else {
+        for def in defs.view_of() {
+            if imports.contains(def.0) { return .Some(def.1) }
+        }
+    }
+    .None
+}
+
+priv struct GraphLookup {
+    files: GraphFiles = GraphFiles {}
+    functions: GraphNames = GraphNames {}
+    classes: GraphNames = GraphNames {}
+    variables: Map<str, u64> = Map.new()
+}
+
+priv struct GraphFile {
+    file: u64
+    symbols: Vec<(u64, u64)> = []
+}
+
+priv fn GraphLookup.declare(mut index: GraphLookup, mut g: CodeGraph, source: SourceSymbols) -> GraphFile {
+    let file = g.nodes.len()
+    g.nodes.push(proto.GraphNode { kind: .File, name: source.path.clone(), path: source.path.clone(), line: 0 })
+    index.files.add(source.path, file)
+    let pending = GraphFile { file }
+    let order = [i for i in 0..source.symbols.len()]
+    order.sort_by { a, b =>
+        let left = source.symbols[a]
+        let right = source.symbols[b]
+        if left.line != right.line { left.line.cmp(right.line) } else { right.end_line.cmp(left.end_line) }
+    }
+    let owners: Vec<(u64, u64)> = []
+    for i in order {
+        let symbol = source.symbols[i]
+        let kind: proto.NodeKind = match symbol.kind {
+            "function" => .Function
+            "class" => .Class
+            "variable" => .Variable
+            _ => continue
+        }
+        let owner = file
+        while !owners.is_empty() {
+            let top = owners[owners.len() - 1]
+            let outer = source.symbols[top.0]
+            if outer.end_line >= symbol.end_line && (outer.line < symbol.line || outer.end_line > symbol.end_line) {
+                owner = top.1
+                break
+            }
+            let _ = owners.pop() ?? top
+        }
+        if kind == .Variable && g.nodes[owner].kind == .Function { continue }
+        let at = g.nodes.len()
+        g.nodes.push(proto.GraphNode { kind, name: symbol.name.clone(), path: source.path.clone(), line: graph_count(symbol.line) })
+        g.link(owner, at, if owner == file { "defines" } else { "declares" })
+        if kind == .Function { index.functions.add(file, symbol.name, at) }
+        if kind == .Class { index.classes.add(file, symbol.name, at) }
+        if kind != .Variable { owners.push((i, at)) } else if owner == file { index.variables.insert("$file:${symbol.name}", at) }
+        pending.symbols.push((i, at))
+    }
+    pending
+}
+
+priv fn GraphLookup.connect(index: GraphLookup, mut g: CodeGraph, mut external: Map<str, u64>, source: SourceSymbols, pending: GraphFile) {
+    let file = pending.file
+    let imports: Set<u64> = Set.new()
+    for target in index.files.imports(source, file) {
+        let _ = imports.insert(target)
+        g.link(file, target, "imports")
+    }
+    for pair in pending.symbols {
+        let symbol = source.symbols[pair.0]
+        let caller = if symbol.kind == "function" { pair.1 } else { file }
+        for name in symbol.calls {
+            if index.functions.resolve(file, imports, name) is .Some(at) {
+                g.link(caller, at, "calls")
+            } else if index.variables.lookup("$file:$name") is .Some(variable) {
+                g.link(caller, variable, "uses")
+            } else {
+                let at = external.lookup(name) ?? g.nodes.len()
+                if at == g.nodes.len() {
+                    g.nodes.push(proto.GraphNode { kind: .ExternalCall, name: name.clone(), path: "", line: 0 })
+                    external.insert(name.clone(), at)
+                }
+                g.link(caller, at, "calls")
+            }
+        }
+        if symbol.kind != "class" { continue }
+        for name in symbol.inherits {
+            if index.classes.resolve(file, imports, name) is .Some(parent) { g.link(pair.1, parent, "inherits") }
+        }
+    }
+}
+
+// Externals have the empty path, so they precede project files in capped exports.
+priv fn CodeGraph.order_externals(mut g: CodeGraph, count: u64) {
+    if count == 0 { return }
+    let first = g.nodes.len() - count
+    let external = [i for i in first..g.nodes.len()]
+    external.sort_by { a, b => g.nodes[a].name.cmp(g.nodes[b].name) }
+    let position: Vec<u64> = Vec.filled(g.nodes.len(), 0)
+    for i in 0..first { position[i] = count + i }
+    for i in 0..count { position[external[i]] = i }
+    for edge in mut g.edges {
+        edge.from = position[edge.from]
+        edge.to = position[edge.to]
+    }
+    for i in 0..position.len() {
+        while position[i] != i {
+            let j = position[i]
+            g.nodes.swap(i, j)
+            position.swap(i, j)
+        }
+    }
+}
+
+pub fn build_graph(sources: Vec<SourceSymbols>) -> CodeGraph {
+    let g = CodeGraph {}
+    let index = GraphLookup {}
+    let pending: Vec<GraphFile> = []
+    let order = [i for i in 0..sources.len()]
+    order.sort_by { a, b => sources[a].path.cmp(sources[b].path) }
+    for i in order { pending.push(index.declare(mut g, sources[i])) }
+    let external: Map<str, u64> = Map.new()
+    for i in 0..order.len() { index.connect(mut g, mut external, sources[order[i]], pending[i]) }
+    g.order_externals(external.len())
+    g.edges.sort()
+    g.edges.dedup()
+    g
+}

@@ -1,0 +1,161 @@
+namespace files
+
+@derive(Copy, Eq)
+priv enum ScipEncoding { Utf8, Utf16, Utf32 }
+
+priv struct ScipDocument {
+    priv path: str
+    priv encoding: ScipEncoding
+    priv body: ScipField
+}
+
+priv fn scip_documents(bytes: [u8]) -> Vec<ScipDocument> fails { ScipError } {
+    let docs: Vec<ScipDocument> = []
+    let at: u64 = 0
+    let room: u64 = 8 * 1024 * 1024
+    while at < bytes.len() {
+        let body = scip_field(bytes, mut at)?
+        if body.tag != 18 { continue }
+        let path = ""
+        let encoding = ScipEncoding.Utf16
+        let pos = body.start
+        while pos < body.end {
+            let f = scip_field(bytes[..body.end], mut pos)?
+            if f.tag == 10 { path = scip_string(bytes, f)? }
+            if f.tag == 48 { encoding = match f.value { 1 => .Utf8, 3 => .Utf32, _ => .Utf16 } }
+        }
+        if !scip_path(path) { continue }
+        if docs.len() >= 100_000 || path.len() > room { fail ScipError.Budget }
+        room -= path.len()
+        docs.push(ScipDocument { path, encoding, body })
+    }
+    docs
+}
+
+priv struct ScipSymbol {
+    priv name: str
+    priv document: u64
+}
+
+priv fn scip_symbol_at(bytes: [u8], docs: [ScipDocument], source: str, line: str, row: u32, column: u32) -> Option<ScipSymbol> fails { ScipError } {
+    let best: Option<ScipSymbol> = .None
+    let best_start: u64 = 0
+    let contains = false
+    for i in 0..docs.len() {
+        if docs[i].path != source { continue }
+        let doc = docs[i].body
+        let caret = (row.to_u64() << 32) | scip_offset(line, column, docs[i].encoding)
+        let at = doc.start
+        while at < doc.end {
+            let f = scip_field(bytes[..doc.end], mut at)?
+            if f.tag != 18 { continue }
+            let body = bytes[f.start..f.end]
+            let .Some(occ) = scip_occurrence(body)? else { continue }
+            if caret < occ.start || caret > occ.end { continue }
+            let inside = caret < occ.end
+            if contains && !inside { continue }
+            if inside == contains && occ.start < best_start { continue }
+            best = .Some(ScipSymbol { name: scip_string(body, occ.symbol)?, document: i })
+            best_start = occ.start
+            contains = inside
+        }
+    }
+    best
+}
+
+// Only the last descriptor names the declaration. A method's disambiguator precedes its dot.
+priv fn scip_descriptor(symbol: str, name: str) -> bool {
+    let start: u64 = 0
+    for _ in 0..4 { start = (symbol.find_from(" ", start) ?? return false) + 1 }
+    if start >= symbol.len() { return false }
+    let end = symbol.len() - 1
+    let suffix = symbol.byte(end)
+    if suffix != '.' && suffix != '#' && suffix != '/' && suffix != ':' && suffix != '!' && suffix != ']' && suffix != ')' { return false }
+    if suffix == '.' && end > start && symbol.byte(end - 1) == ')' {
+        while end > start && symbol.byte(end) != '(' { end -= 1 }
+    }
+    if end > start && symbol.byte(end - 1) == '`' {
+        if end - start < name.len() + 2 { return false }
+        end -= 1
+        if symbol.byte(end - name.len() - 1) != '`' { return false }
+    }
+    if end - start < name.len() { return false }
+    let from = end - name.len()
+    if from > start {
+        match symbol.byte(from - 1) {
+            '/' | '#' | '.' | ':' | '!' | '(' | '[' | '`' | ')' | ']' => ()
+            _ => return false
+        }
+    }
+    symbol.is_char_boundary(from) && symbol[from..end] == name
+}
+
+priv fn scip_display(bytes: [u8], name: str, local: bool, mut names: Map<str, bool>, mut room: u64) fails { ScipError } {
+    let symbol = ""
+    let display = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let f = scip_field(bytes, mut at)?
+        if f.tag == 10 { symbol = scip_string(bytes, f)? }
+        if f.tag == 50 { display = scip_string(bytes, f)? }
+    }
+    if symbol.is_empty() || display.is_empty() || (symbol.starts_with("local ") && !local) { return }
+    if display != name && !names.contains(symbol) && !scip_descriptor(symbol, name) { return }
+    if names.len() >= 65_536 || symbol.len() > room { fail ScipError.Budget }
+    room -= symbol.len()
+    names.insert(symbol, display == name)
+}
+
+priv fn scip_names(bytes: [u8], docs: [ScipDocument], source: str, name: str) -> Map<str, bool> fails { ScipError } {
+    let names = Map.new<str, bool>()
+    let room: u64 = 8 * 1024 * 1024
+    for doc in docs {
+        let at = doc.body.start
+        while at < doc.body.end {
+            let f = scip_field(bytes[..doc.body.end], mut at)?
+            if f.tag == 26 { scip_display(bytes[f.start..f.end], name, doc.path == source, mut names, mut room)? }
+        }
+    }
+    names
+}
+
+priv struct ScipSite {
+    priv path: str
+    priv encoding: ScipEncoding
+    priv row: u32
+    priv offset: u32
+}
+
+priv fn scip_sites(bytes: [u8], docs: [ScipDocument], source: str, name: str, selected: Option<ScipSymbol>, limit: u64) -> (Vec<ScipSite>, bool) fails { ScipError } {
+    let names = if selected.is_some() { Map.new<str, bool>() } else { scip_names(bytes, docs, source, name)? }
+    let sites: Vec<ScipSite> = []
+    let cut = false
+    for i in 0..docs.len() {
+        let doc = docs[i].body
+        let at = doc.start
+        while at < doc.end {
+            let f = scip_field(bytes[..doc.end], mut at)?
+            if f.tag != 18 { continue }
+            let body = bytes[f.start..f.end]
+            let .Some(occ) = scip_occurrence(body)? else { continue }
+            if !occ.definition || cut { continue }
+            let symbol = scip_string(body, occ.symbol)?
+            let local = symbol.starts_with("local ")
+            if selected is .Some(target) {
+                if target.name != symbol || (local && target.document != i) { continue }
+            } else {
+                if local && docs[i].path != source { continue }
+                if !(names.lookup(symbol) ?? scip_descriptor(symbol, name)) { continue }
+            }
+            let row = (occ.start >> 32).to_u32()
+            let offset = (occ.start & 0xffffffff).to_u32()
+            let duplicate = for site in sites {
+                if site.row == row && site.offset == offset && site.path == docs[i].path { break true }
+            } else { false }
+            if duplicate { continue }
+            if sites.len() == limit { cut = true; continue }
+            sites.push(ScipSite { path: docs[i].path.clone(), encoding: docs[i].encoding, row, offset })
+        }
+    }
+    (sites, cut)
+}

@@ -1,0 +1,205 @@
+namespace files
+
+priv const TYPE_PACKAGES: u64 = 32
+priv const TYPE_ENTRIES: u64 = 8192
+priv const TYPE_BYTES: u64 = 16 * 1024 * 1024
+priv const TYPE_SCAN_NS: u64 = 2_000_000_000
+
+priv fn package_part(part: str) -> bool {
+    if part.is_empty() { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' { continue }
+        if i == 0 || (b != '-' && b != '.') { return false }
+    }
+    true
+}
+
+priv fn package_import(specifier: str) -> Option<str> {
+    let slash = specifier.find("/") ?? specifier.len()
+    if !specifier.starts_with("@") {
+        if package_part(specifier[..slash]) { return .Some(specifier[..slash].clone()) }
+        return .None
+    }
+    if slash == specifier.len() || !package_part(specifier[1..slash]) { return .None }
+    let end = specifier.find_from("/", slash + 1) ?? specifier.len()
+    if !package_part(specifier[slash + 1..end]) { return .None }
+    .Some(specifier[..end].clone())
+}
+
+priv struct TypeImports {
+    priv packages: Vec<str> = []
+    priv binding: Option<(str, str)> = .None
+    priv truncated: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ImportState { Code, Import, Named, Require, Specifier }
+
+priv fn type_imports(language: Language, text: str, symbol: str) -> TypeImports {
+    let imports = TypeImports {}
+    let state = ImportState.Code
+    let original: Option<str> = .None
+    let exported: Option<str> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        let b = text.byte(i)
+        i += 1
+        if std.text.is_ascii_space(b) { continue }
+        if b == '/' && definition_comment(language, text, start) is .Some(stop) {
+            i = stop
+            continue
+        }
+        if definition_literal(language, text, start) is .Some(stop) {
+            i = stop
+            let specifier = state is .Specifier | .Import | .Require
+            state = .Code
+            if !specifier || b == '`' || stop < start + 2 || text.byte(stop - 1) != b { continue }
+            let .Some(name) = package_import(text[start + 1..stop - 1]) else { continue }
+            if !imports.packages.contains(name) {
+                if imports.packages.len() == TYPE_PACKAGES {
+                    imports.truncated = true
+                    continue
+                }
+                imports.packages.push(name.clone())
+            }
+            if exported is .Some(alias) && imports.binding.is_none() { imports.binding = .Some((name, alias.clone())) }
+            exported = .None
+            continue
+        }
+        if definition_word(b, "") {
+            while i < text.len() && definition_word(text.byte(i), "") { i += 1 }
+        }
+        let token: view str = text[start..i]
+        if state is .Named {
+            match token {
+                "," | "}" => {
+                    if original is .Some(word) && word == symbol { exported = .Some(word.clone()) }
+                    original = .None
+                    if b == '}' { state = .Import }
+                }
+                "as" => { if original is .Some(word) && word == symbol { exported = .None } }
+                "type" => {}
+                _ => {
+                    if original is .Some(word) {
+                        if token == symbol { exported = .Some(word.clone()) }
+                        original = .None
+                    } else { original = .Some(text[start..i].clone()) }
+                }
+            }
+            continue
+        }
+        match token {
+            "import" | "require" => {
+                state = if token == "import" { .Import } else { .Require }
+                exported = .None
+                original = .None
+            }
+            "from" => state = .Specifier
+            "(" => state = if state is .Import | .Require { .Specifier } else { .Code }
+            "{" => state = if state is .Import { .Named } else { .Code }
+            ";" => state = .Code
+            _ => { if !(state is .Import) { state = .Code } }
+        }
+    }
+    imports.packages.sort_by { a, b => a.cmp(b) }
+    imports
+}
+
+priv fn nearest_types(root: str, source: str, package: str) -> Option<str> needs { std.sys.Fs } fails { FsError } {
+    let dir = std.path.parent(source) ?? ""
+    loop {
+        let rel = path_join(dir, "node_modules/$package")
+        if exists_lstat(path_join(root, rel)) { return .Some(resolve_inside(root, rel)?) }
+        if dir.is_empty() || dir == "." { break }
+        dir = std.path.parent(dir) ?? ""
+    }
+    .None
+}
+
+priv struct TypeScan {
+    priv started: u64
+    priv entries: u64 = 0
+    priv visited: Set<str> = Set.new<str>()
+    priv budget: DefinitionBudget = DefinitionBudget { files: TYPE_ENTRIES, bytes: TYPE_BYTES }
+}
+
+priv fn TypeScan.scan(mut scan: TypeScan, root: str, package: str, language: Language, symbol: str, mut found: Definitions) needs { std.sys.Fs, std.sys.Clock } {
+    let pending: Vec<str> = [package.clone()]
+    while pending.try_pop() is .Some(dir) {
+        if found.strong >= found.limit || scan.entries == TYPE_ENTRIES || scan.budget.bytes == 0 || std.sys.Clock.now() - scan.started >= TYPE_SCAN_NS {
+            found.truncated = true
+            return
+        }
+        if !scan.visited.insert(dir.clone()) { continue }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else {
+            found.truncated = true
+            continue
+        }
+        if entries.len() > TYPE_ENTRIES - scan.entries {
+            entries.truncate(TYPE_ENTRIES - scan.entries)
+            found.truncated = true
+        }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for entry in entries {
+            if found.strong >= found.limit || scan.budget.bytes == 0 || std.sys.Clock.now() - scan.started >= TYPE_SCAN_NS {
+                found.truncated = true
+                return
+            }
+            scan.entries += 1
+            if entry.name == "node_modules" || entry.name == ".git" { continue }
+            let .Some(rel) = strip_root(path_join(dir, entry.name), root) else { continue }
+            if rel.len() > MAX_DIRECTORY_PATH_BYTES {
+                found.truncated = true
+                continue
+            }
+            let .Ok(full) = try resolve_inside(root, rel) else {
+                found.truncated = true
+                continue
+            }
+            let .Ok(st) = try stat_follow(full) else {
+                found.truncated = true
+                continue
+            }
+            if st.kind is .Dir {
+                pending.push(full)
+                continue
+            }
+            if !(rel.ends_with(".d.ts") || rel.ends_with(".d.mts") || rel.ends_with(".d.cts")) { continue }
+            if !scan.visited.insert(full.clone()) { continue }
+            let .Some(text) = read_definition(full, mut scan.budget) else {
+                found.truncated = true
+                continue
+            }
+            if text.contains(symbol) { scan_definitions(language, rel, text, symbol, .Installed(scan.entries), mut found) }
+        }
+    }
+}
+
+priv fn installed_definitions(root: str, source: str, symbol: str, language: Language, mut found: Definitions) needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(contents) = try read_file(root, source) else {
+        found.truncated = true
+        return
+    }
+    if contents.binary || contents.too_large {
+        found.truncated = true
+        return
+    }
+    let imports = type_imports(language, contents.text, symbol)
+    found.truncated = found.truncated || imports.truncated
+    let scan = TypeScan { started: std.sys.Clock.now() }
+    let exported = if imports.binding is .Some(pair) { pair.1.clone() } else { symbol.clone() }
+    for name in imports.packages {
+        if imports.binding is .Some(pair) && pair.0 != name { continue }
+        if found.strong >= found.limit {
+            found.truncated = true
+            break
+        }
+        let .Ok(package) = try nearest_types(root, source, name) else {
+            found.truncated = true
+            continue
+        }
+        if package is .Some(path) { scan.scan(root, path, language, exported, mut found) }
+    }
+}

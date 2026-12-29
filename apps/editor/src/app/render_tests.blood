@@ -133,7 +133,8 @@ test "the overlays paint the same bytes" {
     details.handle_key(rt_key(.Enter, KEY_ALT))
     let before: Vec<str> = ["let x = 1;"]
     let after: Vec<str> = ["let x = 2;"]
-    details.details_arrived(1, before, after, false)
+    let .Some(request) = details.take_details_request() else { assert false; return }
+    details.details_arrived(request.0, 1, before, after, false)
     assert rt_paint(mut details) == RT_GOLDEN_8
 }
 

@@ -1,0 +1,121 @@
+namespace files
+
+priv struct SchemaEntity {
+    name: str
+    fields: Vec<str> = []
+    references: Vec<str> = []
+}
+
+priv fn schema_diagram(g: CodeGraph, changed: Vec<DiagramFile>) -> Option<proto.Diagram> {
+    let entities: Vec<SchemaEntity> = []
+    for file in changed {
+        let path = ascii_lower(file.path)
+        if path.ends_with(".sql") || path.ends_with(".prisma") || path.contains("migration") {
+            schema_entities(mut entities, file.lines)
+        }
+    }
+    let suffixes: [str; 6] = ["Row", "Record", "Model", "Entity", "Table", "Schema"]
+    for file in changed {
+        for decl in file.classes {
+            let name = g.nodes[decl.node].name.clone()
+            if !suffixes.any({ suffix => name.ends_with(suffix) }) { continue }
+            let entity = SchemaEntity { name }
+            for i in decl.start..decl.end {
+                if file.lines[i].number == decl.line { continue }
+                let field = struct_field(file.lines[i].text) ?? continue
+                entity.fields.push(field)
+            }
+            entities.push(entity)
+        }
+    }
+    if entities.is_empty() { return .None }
+    let diagram = proto.Diagram { kind: .Er, title: "Changed schema", nodes: [], edges: [] }
+    let names = Map.new<str, u64>()
+    for i in 0..entities.len() {
+        let label = entities[i].name.clone()
+        for field in entities[i].fields { label.push("\n$field") }
+        names.insert(ascii_lower(entities[i].name), i)
+        diagram.nodes.push(proto.DiagramNode { id: entities[i].name.clone(), label })
+    }
+    for entity in entities {
+        let links = Map.new<u64, str>()
+        for field in entity.fields {
+            let lower = ascii_lower(field)
+            if !lower.ends_with("_id") { continue }
+            let stem = lower[..lower.len() - 3]
+            for key in [stem.clone(), "${stem}s"] {
+                if names.lookup(key) is .Some(index) && !links.contains(index) { links.insert(index, field.clone()) }
+            }
+        }
+        for reference in entity.references {
+            if names.lookup(ascii_lower(reference)) is .Some(index) && !links.contains(index) { links.insert(index, "references") }
+        }
+        let order = [i for i in links.keys_view()]
+        order.sort()
+        for i in order {
+            if entity.name == entities[i].name { continue }
+            let label = links.lookup(i) ?? continue
+            diagram.edges.push(proto.DiagramEdge { from: entity.name.clone(), to: entities[i].name.clone(), label })
+        }
+    }
+    .Some(diagram)
+}
+
+priv fn schema_entities(mut entities: Vec<SchemaEntity>, lines: Vec<DiagramLine>) {
+    let open: Option<u64> = .None
+    for line in lines {
+        let text = line.text.trim()
+        let lower = ascii_lower(text)
+        if open is .Some(i) {
+            if text.starts_with(")") || text.starts_with("}") {
+                open = .None
+                continue
+            }
+            if (try lower.find("references ")) is .Ok(at) {
+                let target = schema_identifier(text[at + "references ".len()..])
+                if !target.is_empty() { entities[i].references.push(target) }
+            }
+            let field = schema_identifier(text)
+            if field.is_empty() { continue }
+            match ascii_lower(field) {
+                "primary" | "foreign" | "constraint" | "unique" | "check" | "index" | "key" => continue
+                _ => entities[i].fields.push(field)
+            }
+            continue
+        }
+        let name = if lower.starts_with("create table ") {
+            let rest = text["create table ".len()..].trim()
+            if ascii_lower(rest).starts_with("if not exists ") {
+                schema_identifier(rest["if not exists ".len()..])
+            } else {
+                schema_identifier(rest)
+            }
+        } else if text.starts_with("model ") {
+            schema_identifier(text["model ".len()..])
+        } else { continue }
+        if name.is_empty() { continue }
+        open = .Some(entities.len())
+        entities.push(SchemaEntity { name })
+    }
+}
+
+priv fn schema_identifier(text: str) -> str {
+    let trimmed = text.trim()
+    let start: u64 = if trimmed.starts_with("\"") || trimmed.starts_with("`") { 1 } else { 0 }
+    let name = ""
+    for c in trimmed[start..].chars() {
+        if !std.text.is_alphanumeric(c) && c != '_' { break }
+        name.push_scalar(c)
+    }
+    name
+}
+
+priv fn struct_field(line: str) -> Option<str> {
+    let .Ok(at) = try line.find(":") else { return .None }
+    let name = line[..at].trim()
+    if name.starts_with("pub ") { name = name[4..].trim() }
+    if name.starts_with("readonly ") { name = name[9..].trim() }
+    if name.ends_with("?") { name = name[..name.len() - 1].clone() }
+    if name.is_empty() || schema_identifier(name) != name { return .None }
+    .Some(name)
+}

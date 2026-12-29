@@ -216,7 +216,7 @@ case "$cmd" in
       esac
     )
     if [ "${2:-check}" = conformance ]; then
-      "$0" daemon conformance --bin "$forge_out/forge-daemon" --no-syntax
+      "$0" daemon conformance --bin "$forge_out/forge-daemon"
     fi
     ;;
   *)

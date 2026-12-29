@@ -1,0 +1,90 @@
+namespace files
+
+pub struct SourceSymbol {
+    pub name: str
+    pub kind: str
+    pub line: u64
+    pub end_line: u64
+    pub calls: Vec<str> = []
+    pub inherits: Vec<str> = []
+}
+
+pub struct SourceSymbols {
+    pub path: str
+    pub symbols: Vec<SourceSymbol> = []
+    pub imports: Vec<str> = []
+}
+
+priv const SIGNATURE_BYTES: u64 = 200
+
+priv fn function_header(text: str, start: u64, name: str, dialect: Dialect) -> str {
+    let limit = std.num.min(text.len(), start + 2 * SIGNATURE_BYTES)
+    while !text.is_char_boundary(limit) { limit -= 1 }
+    let prefix: view str = text[start..limit]
+    let .Ok(offset) = try prefix.find(name) else { return "" }
+    let begin = start + offset
+    while begin > start {
+        let previous = text.byte(begin - 1)
+        if previous == '\n' || previous == '\r' { return "" }
+        if previous == ';' || previous == '{' || previous == '}' { break }
+        begin -= 1
+    }
+    while begin < text.len() && (text.byte(begin) == ' ' || text.byte(begin) == '\t') { begin += 1 }
+    let end = begin
+    let depth: u64 = 0
+    while end < text.len() && end - begin < SIGNATURE_BYTES {
+        let c = text.byte(end)
+        if c == '\n' || c == '\r' { break }
+        end += 1
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 { depth -= 1 }
+        if depth > 0 { continue }
+        if c == '{' || (dialect == .Python && c == ':') { break }
+        if dialect == .Script && c == '>' && end >= 2 && text.byte(end - 2) == '=' { break }
+    }
+    while end > begin && !text.is_char_boundary(end) { end -= 1 }
+    text[begin..end].trim()
+}
+
+/// Read matching declarations without building edges or writing another checkout's graph cache.
+pub fn checkout_signatures(root: str, names: Set<str>, excluded: str -> bool) -> (Vec<proto.GraphNode>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    let canonical = canonicalize_root(root)?
+    if canonical != root { fail FsError.EscapesWorkspace(root.clone()) }
+    let tree = list_files(canonical)?
+    let hits: Vec<proto.GraphNode> = []
+    let partial = tree.truncated
+    let remaining = INDEX_BYTE_LIMIT
+    let attempts: u64 = 0
+    let output: u64 = 32768
+    for entry in tree.entries {
+        if entry.ignored || entry.kind != .File || entry.symlink.is_some() { continue }
+        let .Some(dialect) = source_dialect(entry.path) else { continue }
+        if attempts >= INDEX_FILE_LIMIT || remaining == 0 { return (move hits, true) }
+        attempts += 1
+        if excluded(entry.path) { continue }
+        let .Ok(text) = try index_text(canonical, entry.path, std.num.min(remaining, INDEX_SOURCE_LIMIT)) else {
+            partial = true
+            continue
+        }
+        remaining -= text.len()
+        let source = source_symbols(entry.path, text)
+        let line: u64 = 1
+        let start: u64 = 0
+        for symbol in source.symbols {
+            if symbol.kind != "function" || !names.contains(symbol.name) { continue }
+            while line < symbol.line && start < text.len() {
+                if text.byte(start) == '\n' { line += 1 }
+                start += 1
+            }
+            let signature = function_header(text, start, symbol.name, dialect)
+            if signature.is_empty() { partial = true; continue }
+            let size = entry.path.len() + symbol.name.len() + signature.len()
+            if size > output || hits.len() >= 256 { return (move hits, true) }
+            output -= size
+            hits.push(proto.GraphNode {
+                kind: .Function, path: entry.path.clone(), name: symbol.name.clone(), line: graph_count(symbol.line), signature
+            })
+        }
+    }
+    (move hits, partial)
+}

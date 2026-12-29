@@ -1,0 +1,82 @@
+namespace daemon
+
+test "a completed rebuild supersedes a pending review even after the writer has gone away" {
+    provide { std.sys.Host } {
+        let builds: Map<proto.Id, GraphBuild> = Map.new()
+        let ws = new_id()
+        let first = new_id()
+        let second = new_id()
+        reserve_review_graph(mut builds, ws, first)
+        builds.insert(ws, .Rebuilding([]))
+        reserve_review_graph(mut builds, ws, second)
+        assert builds.get_view(ws) is .Some(.Rebuilding(_))
+        let _ = builds.remove(ws)
+        assert !claim_review_graph(mut builds, ws, first)
+        assert !claim_review_graph(mut builds, ws, second)
+        reserve_review_graph(mut builds, ws, first)
+        reserve_review_graph(mut builds, ws, second)
+        assert !claim_review_graph(mut builds, ws, first)
+        assert claim_review_graph(mut builds, ws, second)
+    }
+}
+
+test "review graph follows pull request calls at the reviewed head and leaves checkout queries local" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review-graph")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert git.run_git(root, ["init", "-q"])?.success()
+        std.sys.write_text("$root/large.rs", "x".repeat(524289))?
+        std.sys.write_text("$root/lib.rs", "pub fn total(price: u32) -> u32 { price }\n")?
+        std.sys.write_text("$root/main.rs", "mod lib;\n\nfn main() { lib::total(2); }\n")?
+        assert git.run_git(root, ["add", "."])?.success()
+        let commit = ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qam", "change"]
+        assert git.run_git(root, commit)?.success()
+        let base = git.head_commit(root) ?? fail NotFound {}
+        std.sys.write_text("$root/lib.rs", "pub fn discount(price: u32) -> u32 {\n    price / 10\n}\n\npub fn total(price: u32) -> u32 {\n    price - discount(price)\n}\n")?
+        assert git.run_git(root, commit)?.success()
+        let head = git.head_commit(root) ?? fail NotFound {}
+        assert git.run_git(root, ["checkout", "-q", base.clone()])?.success()
+        std.sys.write_text("$root/main.rs", "mod lib;\nfn different() { lib::total(2); }\n")?
+        let diff = git.commit_range_diff(root, base, head, git.DIFF_CONTEXT_LINES)?
+        let input = PackInput {
+            root: root.clone(), files: diff.files, request: proto.ReviewRequest { tier: .Some(.Quick) }
+            meta: review.PackMeta { head_oid: head, base_oid: .Some(base), base_ref: "main", pull_request: .Some(1), intent: .None }
+        }
+        let pack = prepare_review_pack(review.Redactor.new(), input)?
+        assert (try std.sys.Fs.lstat("$root/.forge/review/graph/cache.bin")).is_err()
+        assert pack.text.contains("## lib.rs:1 discount\n")
+        assert pack.text.contains("## lib.rs:5 total\ncallers:\n- main.rs:3 function main\ncallees:\n- lib.rs:1 function discount\n")
+        assert !pack.text.contains("different")
+        assert pack.prompt_blocks.contains("forgectl review graph query --callers")
+        assert pack.diagrams.any({ d => d.kind == .Sequence && d.edges.any({ e => e.label == "total" }) })
+        assert pack.diagrams.all({ d => d.title.starts_with("Partial (skipped 1 source file):") })
+        let .Some(checkout) = pack.checkout else { fail NotFound {} }
+        assert checkout.graph.query(.Callees("total")).is_empty()
+        assert checkout.graph.query(.Callers("total"))[0].name == "different"
+    }
+}
+
+test "review graph skips indexing and graph enrichment when the repository disables it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("review-disabled")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert git.run_git(root, ["init", "-q"])?.success()
+        std.sys.Fs.make_dir_all("$root/$REVIEW_DIR")?
+        std.sys.write_text("$root/$REVIEW_DIR/config.toml", "[graph]\nenabled = false\n")?
+        std.sys.write_text("$root/lib.rs", "pub fn answer() -> u32 { 41 }\n")?
+        assert git.run_git(root, ["add", "."])?.success()
+        assert git.run_git(root, ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "initial"])?.success()
+        std.sys.write_text("$root/lib.rs", "pub fn answer() -> u32 { 42 }\n")?
+        let diff = git.working_tree_diff(root, .None, git.DIFF_CONTEXT_LINES)?
+        let input = PackInput {
+            root: root.clone(), files: diff.files, request: proto.ReviewRequest {}
+            meta: review.PackMeta { head_oid: git.head_commit(root) ?? "", base_oid: .None, base_ref: "HEAD", pull_request: .None, intent: .None }
+        }
+        let pack = prepare_review_pack(review.Redactor.new(), input)?
+        assert !pack.text.contains("<graph-")
+        assert pack.checkout.is_none()
+        assert !std.sys.Fs.exists("$root/$REVIEW_DIR/graph")?
+    }
+}

@@ -53,14 +53,18 @@ test "a cut grep drops its partial last record" {
     assert whole_records("no newline", true) == ""
 }
 
-test "a definition search is refused, not answered empty" {
+test "a definition search offers declarations without their callers" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("files")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
         fx_git_repo(root)?
-        fx_write(root, "lib.rs", "pub fn open_file() {}\n")?
-        assert (try search_files(root, "open_file", .Definition, 50)) is .Err(.Unavailable(_))
+        fx_write(root, "lib.rs", "pub fn open_file() {}\nfn main() { open_file() }\n")?
+        let found = search_files(root, " open_file ", .Definition, 50)?
+        assert fx_match_paths(found) == ["lib.rs"]
+        assert found.matches[0].line == 1
+        assert found.matches[0].column == 8
+        assert !found.truncated
     }
 }
 

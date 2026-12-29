@@ -1,0 +1,54 @@
+namespace files
+
+/// Resolve calls against the reviewed tree, including unchanged callers. Never update the checkout cache.
+pub fn revision_graph(root: str, head: str, included: [str]) -> (CodeGraph, proto.GraphStats) needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    if (head.len() != 40 && head.len() != 64) || !std.bytes.of_str(head).all({ b => std.text.is_ascii_hexdigit(b) }) {
+        fail FsError.Unavailable("expected a full review head oid")
+    }
+    let args = ["ls-tree", "-r", "-z", "--full-tree", head.clone(), "--"]
+    let out = git.run_git_bounded(root, args, git.MAX_CAPTURE_BYTES) catch { e => fail FsError.Git(e) }
+    let tree = out.ok(args) catch { e => fail FsError.Git(e) }
+    let priority = Set.new<str>()
+    for path in included { let _ = priority.insert(path.clone()) }
+    let paths: Vec<str> = []
+    let others: Vec<str> = []
+    let at: u64 = 0
+    let omitted = false
+    while at < tree.stdout.len() {
+        let end = tree.stdout.find_from("\u{0}", at) ?? break
+        let entry = tree.stdout[at..end]
+        at = end + 1
+        if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { continue }
+        let tab = entry.find("\t") ?? continue
+        let path = entry[tab + 1..]
+        if path.len() > 1024 { omitted = true; continue }
+        if source_dialect(path).is_none() { continue }
+        if priority.contains(path) && paths.len() < INDEX_FILE_LIMIT { paths.push(path.clone()) }
+        else if others.len() < INDEX_FILE_LIMIT { others.push(path.clone()) }
+        else { omitted = true }
+    }
+    for path in move others {
+        if paths.len() == INDEX_FILE_LIMIT { omitted = true; break }
+        paths.push(move path)
+    }
+    let (graph, skipped) = graph_from_blobs(root, head, paths)
+    let stats = graph.stats()
+    stats.git_oid = head.clone()
+    stats.skipped = move skipped
+    if omitted { stats.notes.push("The pull request exceeds the graph budget; results are partial") }
+    (move graph, move stats)
+}
+
+priv fn graph_from_blobs(root: str, head: str, paths: [str]) -> (CodeGraph, Vec<str>) needs { std.sys.Process, std.sys.Env } {
+    let blobs = git.read_blobs(root, head, paths, INDEX_SOURCE_LIMIT, INDEX_BYTE_LIMIT)
+    let sources: Vec<SourceSymbols> = []
+    let skipped: Vec<str> = []
+    let remaining = INDEX_BYTE_LIMIT
+    for i in 0..paths.len() {
+        if blobs[i] is .Some(text) && text.len() <= INDEX_SOURCE_LIMIT && text.len() <= remaining && !text.contains("\u{0}") {
+            remaining -= text.len()
+            sources.push(source_symbols(paths[i], text))
+        } else { skipped.push(paths[i].clone()) }
+    }
+    (build_graph(sources), move skipped)
+}

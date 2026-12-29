@@ -1,0 +1,107 @@
+namespace files
+
+@derive(std.Json)
+priv struct CtagsRecord {
+    _type: str
+    name: str
+    path: str
+    line: u32
+    roles: Option<str> = .None
+    pattern: Option<str> = .None
+}
+
+priv fn ctags_parse(stdout: [u8], cut: bool, allowed: Set<str>, symbol: str, limit: u64) -> SearchResults {
+    let results = SearchResults { truncated: cut }
+    let seen: Set<str> = []
+    let start: u64 = 0
+    while start < stdout.len() {
+        let end = start
+        while end < stdout.len() && stdout[end] != '\n' { end += 1 }
+        if end == stdout.len() && cut { break }
+        let bytes = stdout[start..end]
+        start = end + 1
+        let row = std.text.from_utf8(bytes.to_vec()) ?? continue
+        if !row.contains(symbol) { continue }
+        let tag: CtagsRecord = std.json.decode(row) ?? continue
+        if tag._type != "tag" || tag.name != symbol || tag.line == 0 || !allowed.contains(tag.path) { continue }
+        if tag.roles is .Some(roles) && !roles.split(",").contains("def") { continue }
+        if !seen.insert("${tag.path}\0${tag.line}") { continue }
+        if results.matches.len() >= limit {
+            results.truncated = true
+            break
+        }
+        let text = if tag.pattern is .Some(pattern) { ctags_pattern_text(pattern) } else { "" }
+        results.matches.push(proto.SearchMatch {
+            path: tag.path, line: tag.line, column: ctags_word_column(text, symbol), text: context_line(text)
+        })
+    }
+    results
+}
+
+priv fn ctags_pattern_text(pattern: str) -> str {
+    let start: u64 = if pattern.starts_with("/^") { 2 } else { 0 }
+    let end = pattern.len()
+    if pattern.ends_with("$/") { end -= 2 } else if pattern.ends_with("/") { end -= 1 }
+    let text = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        if pattern.byte(i) == '\\' { i += 1 }
+        if i < end { text.push_byte(pattern.byte(i)) }
+        i += 1
+    }
+    text.to_str() ?? ""
+}
+
+priv fn ctags_word_char(c: std.text.Char) -> bool { c == '_' || c == '$' || std.text.is_alphanumeric(c) }
+
+priv fn ctags_word_column(line: str, symbol: str) -> u32 {
+    if symbol.is_empty() { return 0 }
+    let at: u64 = 0
+    let units: u32 = 0
+    let in_word = false
+    while at < line.len() {
+        if !in_word && line[at..].starts_with(symbol) {
+            let end = at + symbol.len()
+            if end == line.len() || !ctags_word_char(std.text.decode_char(line, end).c) { return units + 1 }
+        }
+        let ch = std.text.decode_char(line, at)
+        units += if ch.c >= 0x10000 { 2 } else { 1 }
+        in_word = ctags_word_char(ch.c)
+        at += ch.len
+    }
+    0
+}
+
+// Visit lines once per file without changing the order of the tags.
+priv fn ctags_source_lines(root: str, symbol: str, mut results: SearchResults) needs { std.sys.Fs } {
+    let wanted: Vec<(str, u32, u64)> = []
+    for i in 0..results.matches.len() {
+        wanted.push((results.matches[i].path.clone(), results.matches[i].line, i))
+    }
+    wanted.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let current = ""
+    let bytes: Vec<u8> = []
+    let at: u64 = 0
+    let number: u32 = 1
+    for (path, line, index) in wanted {
+        if path != current {
+            current = path.clone()
+            bytes = []
+            let .Some((entry, size)) = ctags_regular(root, path) else { continue }
+            bytes = read_capped(entry, std.num.min(size, 8 * 1024 * 1024)) ?? continue
+            at = 0
+            number = 1
+        }
+        while number < line && at < bytes.len() {
+            if bytes[at] == '\n' { number += 1 }
+            at += 1
+        }
+        if at == bytes.len() { continue }
+        let end = at
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        if end > at && bytes[end - 1] == '\r' { end -= 1 }
+        let text = std.text.from_utf8_lossy(bytes.view_of()[at..end])
+        results.matches[index].column = ctags_word_column(text, symbol)
+        results.matches[index].text = context_line(text)
+    }
+}

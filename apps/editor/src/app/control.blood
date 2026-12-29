@@ -95,7 +95,7 @@ pub fn Publisher.take_control(mut p: Publisher, mut a: App, message: DaemonMessa
         }
         .Definitions { request_id, symbol, places, truncated, exact, note, .. } => a.definitions_arrived(request_id, symbol, places, truncated, exact, note)
         .Diagnostics { command, items, .. } => a.diagnostics_arrived(command, items)
-        .ChangeDetails { line, before, after, truncated, .. } => a.details_arrived(line, before, after, truncated)
+        .ChangeDetails { request_id, line, before, after, truncated } => a.details_arrived(request_id, line, before, after, truncated)
         .SetAutosave { autosave, .. } => a.set_autosave(autosave)
         .Find { command } => a.find_command(command)
         // Clamped before anything is done with it: a sender that stopped draining must not decide

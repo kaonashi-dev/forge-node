@@ -1,0 +1,100 @@
+namespace files
+
+test "Rust trait methods keep qualified calls and skip nested comments, raw strings and lifetimes" {
+    let file = source_symbols("src/lib.rs", """
+        use crate::store::Store;
+        mod net;
+        struct Disk;
+        impl Render for Disk {
+            fn render<'a>(&'a self) {
+                /* /* nested */ fn ghost() {} */
+                helper(r#" \" fn ghost() {} "#);
+                self.flush(); store::open(); // hidden()
+            }
+        }
+        fn helper() {}
+        """)
+    assert file.path == "src/lib.rs"
+    assert file.imports == ["crate::store::Store", "net"]
+    assert file.symbols.len() == 3
+    assert file.symbols[0].inherits == ["Render"]
+    assert file.symbols[1].name == "render"
+    assert file.symbols[1].line == 5
+    assert file.symbols[1].end_line == 9
+    assert file.symbols[1].calls == ["helper", "flush", "open"]
+    assert file.symbols[2].calls.is_empty()
+}
+
+test "Blood companion bodies follow effects and contain bindings" {
+    let file = source_symbols("src/disk.blood", "pub struct Disk {}\npub fn Disk.open() needs { std.sys.Fs } fails { Error } {\n    let data = read()\n    parse(data)\n}\n")
+    assert file.symbols.len() == 3
+    assert file.symbols[0].kind == "class"
+    assert file.symbols[1].name == "open"
+    assert file.symbols[1].kind == "function"
+    assert file.symbols[1].end_line == 5
+    assert file.symbols[1].calls == ["read", "parse"]
+    assert file.symbols[2].kind == "variable"
+    assert file.symbols[2].name == "data"
+}
+
+test "TypeScript class methods collect calls apart from bases and adjacent arrows" {
+    let file = source_symbols("web/app.tsx", "import { open } from './store';\nclass Circle extends Base implements Shape { draw() { open(); this.paint(); new Brush(); } }\ninterface Round extends Shape {}\nconst App = (props: Props) => render(<div/>);")
+    assert file.imports == ["./store"]
+    assert file.symbols.len() == 4
+    assert file.symbols[0].inherits == ["Base", "Shape"]
+    assert file.symbols[1].name == "draw"
+    assert file.symbols[1].calls == ["open", "paint", "Brush"]
+    assert file.symbols[2].inherits == ["Shape"]
+    assert file.symbols[3].kind == "function"
+    assert file.symbols[3].calls == ["render"]
+}
+
+test "JavaScript imports and calls ignore templates and comments" {
+    let file = source_symbols("web/app.mjs", "import './side.js';\nexport function render() { /* class Ghost {} */ show(`function fake() {}`); }\nconst paint = x => { render(x); };")
+    assert file.imports == ["./side.js"]
+    assert file.symbols.len() == 2
+    assert file.symbols[0].calls == ["show"]
+    assert file.symbols[1].calls == ["render"]
+}
+
+test "Python dedents close nested functions without counting blank lines or comments" {
+    let file = source_symbols("app/disk.py", """
+        import os.path
+        from store import open_store
+        class Disk(Base, Mixin):
+            def run(self):
+                '''
+                def ghost(): pass
+                '''
+                open_store()
+                def nested(): return inside()
+                self.flush()
+        # def ghost(): pass
+
+        def outside(): done()
+        """)
+    assert file.imports == ["os.path", "store"]
+    assert file.symbols.len() == 4
+    assert file.symbols[0].inherits == ["Base", "Mixin"]
+    assert file.symbols[0].end_line == 10
+    assert file.symbols[1].end_line == 10
+    assert file.symbols[1].calls == ["open_store", "flush"]
+    assert file.symbols[2].calls == ["inside"]
+    assert file.symbols[3].calls == ["done"]
+}
+
+test "Go import groups and receiver methods preserve source order" {
+    let file = source_symbols("store.go", "package main\nimport (\n\t\"fmt\"\n\tstore \"example.com/store\"\n)\ntype Disk struct {}\nfunc (d *Disk) Open() { fmt.Println(`hidden()`); helper(); store.Open() }\nfunc helper() {}\n")
+    assert file.imports == ["fmt", "example.com/store"]
+    assert file.symbols.len() == 3
+    assert file.symbols[0].name == "Disk"
+    assert file.symbols[1].name == "Open"
+    assert file.symbols[1].calls == ["Println", "helper", "Open"]
+    assert file.symbols[2].line == 8
+}
+
+test "unsupported or oversized files do not offer partial declarations" {
+    assert source_symbols("README.md", "fn fake() {}").symbols.is_empty()
+    assert source_symbols("large.rs", "fn fake() {}".repeat(MAX_FILE_BYTES / 10)).symbols.is_empty()
+    assert source_symbols("dense.js", "const v=0;".repeat(14000)).symbols.is_empty()
+}
