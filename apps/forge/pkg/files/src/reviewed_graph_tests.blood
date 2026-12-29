@@ -23,6 +23,7 @@ test "review diagrams keep cross-file calls when other blobs are oversized or mi
         diff.files.push(diagram_patch("missing.rs", "@@ -0,0 +1 @@\n+fn missing() {}\n"))
         let draw = reviewed_diagram(root, head, diff, .Sequence)? ?? fail NotFound {}
         assert draw.title.starts_with("Partial (skipped 2 source files):")
+        assert draw.to_mermaid().starts_with("---\ntitle: 'Partial (skipped 2 source files):")
         assert draw.edges == [proto.DiagramEdge { from: "main.rs", to: "lib.rs", label: "total" }]
     }
 }

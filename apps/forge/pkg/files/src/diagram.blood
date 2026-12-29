@@ -1,5 +1,10 @@
 namespace files
 
+pub fn mark_partial_diagram(mut diagram: proto.Diagram, skipped: u64) {
+    let reason = if skipped == 0 { "graph budget reached" } else if skipped == 1 { "skipped 1 source file" } else { "skipped $skipped source files" }
+    diagram.title = "Partial ($reason): ${diagram.title}"
+}
+
 priv const MAX_PARTICIPANTS: u64 = 8
 priv const MAX_MESSAGES: u64 = 20
 

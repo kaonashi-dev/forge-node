@@ -91,8 +91,7 @@ pub fn reviewed_diagram(root: str, head: str, diff: proto.WorkspaceDiff, kind: p
     let (graph, skipped) = graph_from_blobs(root, head, paths)
     let drawing = diff_diagram(graph, diff.files, kind)
     if skipped.is_empty() { return drawing }
-    let count = if skipped.len() == 1 { "1 source file" } else { "${skipped.len()} source files" }
-    let .Some(diagram) = move drawing else { fail FsError.Unavailable("Cannot draw diagram: skipped $count") }
-    diagram.title = "Partial (skipped $count): ${diagram.title}"
+    let .Some(diagram) = move drawing else { fail FsError.Unavailable("Cannot draw diagram: skipped ${skipped.len()} source(s)") }
+    mark_partial_diagram(mut diagram, skipped.len())
     .Some(move diagram)
 }

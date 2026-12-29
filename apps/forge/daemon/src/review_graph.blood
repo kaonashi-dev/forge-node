@@ -27,14 +27,14 @@ priv fn review_graph(input: PackInput, resolved: review.Resolved, r: review.Reda
         match try files.revision_graph(input.root, input.meta.head_oid, paths) {
             .Ok(pair) => {
                 graph_notes(pair.1, "Pull request graph", mut notes)
-                let (functions, diagrams) = graph_context(pair.0, included, r, resolved.ignore, mut notes)
+                let (functions, diagrams) = graph_context(pair.0, pair.1, included, r, resolved.ignore, mut notes)
                 result.functions = move functions
                 result.diagrams = move diagrams
             }
             .Err(e) => notes.push("Pull request graph unavailable: ${r.redact(fs_error_text(e)).0}")
         }
     } else if result.checkout is .Some(graph) {
-        let (functions, diagrams) = graph_context(graph.graph, included, r, resolved.ignore, mut notes)
+        let (functions, diagrams) = graph_context(graph.graph, graph.stats, included, r, resolved.ignore, mut notes)
         result.functions = move functions
         result.diagrams = move diagrams
     }
@@ -78,7 +78,7 @@ priv fn changed_nodes(graph: files.CodeGraph, included: [proto.DiffFile], mut no
     changed
 }
 
-priv fn graph_context(graph: files.CodeGraph, included: Vec<proto.DiffFile>, r: review.Redactor, ignore: [str], mut notes: Vec<str>) -> (Vec<review.GraphFunction>, Vec<proto.Diagram>) {
+priv fn graph_context(graph: files.CodeGraph, stats: proto.GraphStats, included: Vec<proto.DiffFile>, r: review.Redactor, ignore: [str], mut notes: Vec<str>) -> (Vec<review.GraphFunction>, Vec<proto.Diagram>) {
     let ignored = Set.new<str>()
     let globs = review.compile_globs(ignore)
     for node in graph.nodes {
@@ -123,6 +123,7 @@ priv fn graph_context(graph: files.CodeGraph, included: Vec<proto.DiffFile>, r: 
             edge.to = r.redact(edge.to).0
             edge.label = r.redact(edge.label).0
         }
+        if !stats.skipped.is_empty() || !stats.notes.is_empty() { files.mark_partial_diagram(mut diagram, stats.skipped.len()) }
         diagrams.push(move diagram)
     }
     (move functions, move diagrams)
