@@ -1,8 +1,5 @@
 namespace editor
 
-// The standalone adapter: bytes in, bytes out. Both halves are bounded before they allocate, and a
-// save writes an exclusively created temp file and renames it, so a crash cannot leave half a file.
-
 pub struct DiskLoaded {
     pub bytes: Vec<u8>
     pub revision: str
@@ -23,9 +20,7 @@ pub fn DiskError.message(e: DiskError) -> str {
 
 priv fn disk_io(e: std.sys.IoError) -> DiskError { DiskError.Io { message: "${e.kind}: ${e.path}" } }
 
-/// Read `path`, refusing anything over the document budget without reading it. The size is not the
-/// whole cap: the file can grow between the check and the read, so the read is capped too and a
-/// result past the limit is refused.
+/// Enforce the cap again during the read: the file can grow after the size check.
 pub fn disk_load(path: str) -> DiskLoaded needs { std.sys.Fs } fails { DiskError } {
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail disk_io(e) }
     let read: Result<std.bytes.Bytes, DiskError> = try disk_read_capped(fd)
@@ -46,12 +41,6 @@ priv fn disk_read_capped(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } 
     }
     if into.len() > MAX_DOCUMENT_BYTES { fail DiskError.TooLarge { limit: MAX_DOCUMENT_BYTES } }
     into
-}
-
-/// The revision of what is on disk now, or `None` when the file is gone.
-pub fn disk_revision(path: str) -> Option<str> needs { std.sys.Fs } {
-    let loaded = disk_load(path) catch { _ => return .None }
-    .Some(loaded.revision.clone())
 }
 
 /// Write `text` atomically, returning the revision now on disk.
