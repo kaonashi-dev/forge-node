@@ -22,6 +22,7 @@ and verify them. Do not stop at a plan or a findings list.
 | Cost rungs | `docs/performance.md` — **required** before delta, render, core lock, or process work |
 | ADR numbers in code | `docs/decisions.md` |
 | Commands / "where to change X" | `docs/development.md`, `scripts/dev` |
+| Blood best practices and port parity | [forge-blood](../forge-blood/SKILL.md), `apps/forge/README.md` |
 | GUI | Blood client (`apps/blood`, macOS only, toolchain pinned in `package.blood`). Theme: `apps/blood/assets/themes.json` → generated `src/look/theme_data.blood`, read through `src/look/theme.blood` |
 | Editor | `forge-editor`, Blood (`apps/editor`, same toolchain). Its control-wire codec `src/control` mirrors `crates/editor-control`; `crates/editor-conformance` tests the built binary |
 
@@ -48,7 +49,8 @@ Read `CONTEXT.md` and `docs/architecture.md`. Split work by **owned paths** (no 
 | Slice | Owns |
 |-------|------|
 | Docs / AGENTS / agent-nav | `AGENTS.md`, `CONTEXT.md`, `README.md`, `docs/**`, `.agents/**`, crate `lib.rs` headers, `scripts/dev`, `Makefile`, `init.sh`, `.github/workflows/**` |
-| Daemon runtime | `crates/daemon/src/**`, `crates/terminal-core/**` |
+| Daemon runtime | `apps/forge/daemon`, `apps/forge/pkg/{term,proc}`, Rust reference `crates/daemon/src/**`, `crates/terminal-core/**` |
+| Blood libraries and CLI | `apps/forge/forgectl`, remaining `apps/forge/pkg/*`, manifests and generators |
 | Crate seams | `domain`, `protocol`, `client`, `git-service`, `fs-service`, `persistence` |
 | Review, spec runs and definitions | `review`, `codebase-graph`, `diagram-gen`, `review-hypotheses`, `knowledge-base`, `runtime-sandbox`, `syntax-index`, `external-index`, `lsp-client`, `languages`, `agents`, `forge-ctl`, `editor-control`, `editor-conformance` |
 | Blood client and editor | `apps/blood/src/**`, `apps/blood/native/**`, `apps/blood/scripts/**`, `apps/editor/**` (no I/O in `update`/`draw`, the wire codec and `PROTOCOL_VERSION`, request identity, rows derived on change) |
@@ -81,7 +83,9 @@ Do not treat this as a closed checklist. It is where previous passes found real 
 - Process spawn without `.process_group(0)` + kill **negative** pgid; unbounded `wait()`; `read_to_end` / `into_reader` without `.take(cap)`.
 - Path jail: lexical `starts_with` on a **missing** nested path under a symlink prefix (`fs-service::resolve_inside`).
 
-**Blood client**
+**Blood apps**
+
+- Compare shipped entry points with the Rust reference. Check real dispatch, CLI exit status, lockfile drift, capability grants, failure cleanup and missing features. Separate `--no-syntax` refusals and internal skips from parity evidence.
 
 - A stale answer applied under a newer request identity, or an error treated as "not loaded".
 - Per-frame style/layout work that is derivable from store/metrics.
@@ -104,7 +108,8 @@ Do not treat this as a closed checklist. It is where previous passes found real 
 
 Targeted tests per batch. Then:
 
-- `scripts/dev check` (fmt, clippy `-D warnings`, `cargo test --workspace`, the Bun plugin, then `scripts/dev blood check`, `scripts/dev editor check` and `scripts/dev editor conformance`)
+- `scripts/dev check` (Rust workspace, Bun plugin, all Blood apps and both conformance suites)
+- For `apps/forge`: `scripts/dev forge check` and `scripts/dev forge conformance`; separately exercise changed `forgectl` commands.
 - If only `apps/blood` changed: `scripts/dev blood check`; if only `apps/editor` (or `crates/editor-control`): `scripts/dev editor check` and `scripts/dev editor conformance`
 
 Do not claim a test ran if you only read the code. Tests passing do **not** prove cost rungs.

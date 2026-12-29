@@ -39,8 +39,7 @@ export SDKROOT="${SDKROOT:-$("$root/scripts/macos-sdk")}"
 
 if [ "$blood_daemon" -eq 1 ]; then
   printf '==> forge-daemon and forgectl (Blood, release)\n'
-  blood="${BLOOD:-$HOME/.blood/bin/blood}"
-  (cd apps/forge && "$blood" build daemon.main -o target/forge-daemon && "$blood" build forgectl.main -o target/forgectl)
+  FORGE_BUILD_OUT="$root/apps/forge/target" "$root/scripts/dev" forge build --release
   daemon_bins=(apps/forge/target/forge-daemon apps/forge/target/forgectl)
 else
   printf '==> forge-daemon and forgectl (release)\n'

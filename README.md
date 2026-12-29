@@ -221,7 +221,7 @@ See [Architecture](docs/architecture.md) for the crate graph and runtime boundar
 ### Prerequisites
 
 - Rust **1.89.0** for the workspace, pinned in [`rust-toolchain.toml`](rust-toolchain.toml).
-- [Blood](https://github.com/anomalyco/blood) for the GUI and `forge-editor`,
+- [Blood](https://github.com/anomalyco/blood) for the GUI, `forge-editor` and the runtime preview,
   at the version pinned in [`apps/blood/package.blood`](apps/blood/package.blood)
   (`toolchain`; `apps/editor/package.blood` pins the same one). Its installer
   (`tools/install/install.sh` in that repository) verifies the archive's
@@ -259,9 +259,10 @@ running `make run-live` there.
 
 | Command | Purpose |
 | --- | --- |
-| `scripts/dev check` | Canonical gate: root fmt, Clippy with warnings denied and tests, the OpenCode plugin's Bun checks, then the Blood client and `forge-editor` |
+| `scripts/dev check` | Rust workspace, Bun plugin, all Blood apps and both conformance suites |
+| `scripts/dev forge check` / `scripts/dev forge conformance` | Check the Blood runtime and CLI, then build both and exercise the daemon |
 | `make check` | Alias for `scripts/dev check` |
-| `make check-fast` | The gate without the Blood client and the editor (`scripts/dev check --root-only`) |
+| `make check-fast` | The gate without Blood (`scripts/dev check --root-only`) |
 | `make check-blood` | Blood client gate only: generated tables, `blood check`, `blood test` |
 | `make check-editor` | `forge-editor` gate only: `scripts/dev editor check`, then `scripts/dev editor conformance` (the black-box suite against the built binary) |
 | `cargo build --workspace` | Build all root workspace members |
@@ -286,8 +287,9 @@ rendering, locking or subprocess paths.
 ### Packaging
 
 Packaging runs on macOS and is separate from the development gates and ordinary
-PR CI. It needs the Blood toolchain and Bun; every binary in the bundle is Blood, so no Rust
-build is part of it.
+PR CI. It needs Blood and Bun for the client and editor, and Rust for the daemon
+and `forgectl`. Use `scripts/blood-app --blood-daemon` for the isolated
+[all-Blood preview and its known limits](apps/forge/README.md).
 
 ```sh
 scripts/package-macos --updater --zip   # dist/macos/Forge Node.app + release assets

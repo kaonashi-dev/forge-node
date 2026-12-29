@@ -6,6 +6,7 @@ matching page under [`docs/`](../docs/).
 | File | Use when… |
 |------|-----------|
 | [commits.md](./commits.md) | drafting a git commit or pull request title/body |
+| [skills/forge-blood/SKILL.md](./skills/forge-blood/SKILL.md) | writing or reviewing Blood, checking Rust parity and binary contracts |
 | [skills/forge-clean-code/SKILL.md](./skills/forge-clean-code/SKILL.md) | architecture / docs / quality review that implements fixes (`/forge-clean-code`) |
 
 Skills live in `skills/<name>/SKILL.md` and this directory is the only copy.
