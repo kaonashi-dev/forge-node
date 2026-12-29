@@ -1,0 +1,27 @@
+namespace daemon
+
+test "cross-repo review includes each external signature once from configured registered projects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forge-cross")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        for name in ["app", "billing", "unlisted", "unregistered"] {
+            std.sys.Fs.create_dir_mode("$root/$name", 0o700)?
+            std.sys.write_text("$root/$name/lib.rs", "fn local() {}\n    pub fn charge(amount: u64) -> u64 {\n    amount\n}\n")?
+        }
+        let graph = files.build_graph([files.source_symbols("main.rs", "fn main() { let x = charge(5); local(); }\nfn local() {}")])
+        let function = review.GraphFunction { callees: graph.query(.Callees("main")) }
+        let projects: Vec<(str, str)> = [("billing", "$root/billing"), ("unlisted", "$root/unlisted")]
+        let notes: Vec<str> = []
+        let lines = cross_signatures("$root/app", ["billing", "../billing", "../unregistered", "nope"], projects, [function.clone(), function], mut notes)
+        assert lines == ["billing lib.rs charge pub fn charge(amount: u64) -> u64 {"]
+        assert notes == ["cross-repo repo '../unregistered' not found", "cross-repo repo 'nope' not found"]
+        let extra = review.Extras { cross_repo: lines }
+        let coverage = proto.Coverage {}
+        let redactor = review.Redactor.new()
+        let (standard, _) = review.blocks(redactor, extra, .Standard, "nonce", mut coverage)
+        assert standard.contains("billing lib.rs charge pub fn charge(amount: u64) -> u64 {")
+        let (quick, _) = review.blocks(redactor, extra, .Quick, "nonce", mut coverage)
+        assert !quick.contains("<cross-repo-")
+    }
+}

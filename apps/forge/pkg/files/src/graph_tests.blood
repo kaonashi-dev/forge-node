@@ -1,0 +1,106 @@
+namespace files
+
+priv fn graph_function(name: str, line: u64, move calls: Vec<str>) -> SourceSymbol {
+    SourceSymbol { name: name.clone(), kind: "function", line, end_line: line, calls }
+}
+
+priv fn graph_fixture() -> CodeGraph {
+    build_graph([
+        SourceSymbols { path: "src/store.rs", symbols: [graph_function("open", 2, ["check"]), graph_function("check", 3, [])] },
+        SourceSymbols { path: "src/app.rs", imports: ["crate::store::open", "crate::store"], symbols: [
+            graph_function("main", 2, ["open", "main", "open", "log", "write"]),
+            graph_function("log", 3, ["write", "print"])
+        ] }
+    ])
+}
+
+test "graph stats count distinct edges including recursion and intern unresolved calls" {
+    let g = graph_fixture()
+    assert g.stats() == proto.GraphStats { nodes: 8, edges: 12, parsed: 2 }
+}
+
+priv fn graph_names(g: CodeGraph, query: proto.GraphQuery) -> Vec<str> {
+    [node.name.clone() for node in g.query(query)]
+}
+
+test "graph neighbors omit self calls and sort external calls by name within a file" {
+    let g = graph_fixture()
+    assert graph_names(g, .Callers("open")) == ["main"]
+    assert g.query(.Callers("main")).is_empty()
+    assert g.query(.Callers("print")).is_empty()
+    assert graph_names(g, .Callees("main")) == ["log", "open", "write"]
+    assert graph_names(g, .Imports("src/app.rs")) == ["src/store.rs"]
+    assert graph_names(g, .ExternalCalls("src/app.rs")) == ["print", "write"]
+    assert g.query(.ExternalCalls("src/store.rs")).is_empty()
+}
+
+test "graph calls prefer local then nearby imported definitions and leave ambiguous names external" {
+    let g = build_graph([
+        SourceSymbols { path: "other/io.ts", symbols: [graph_function("open", 1, [])] },
+        SourceSymbols { path: "src/io/index.ts", symbols: [graph_function("open", 1, []), graph_function("local", 2, [])] },
+        SourceSymbols { path: "src/app.ts", imports: ["'./io'"], symbols: [graph_function("start", 1, ["open", "local"]), graph_function("local", 2, [])] },
+        SourceSymbols { path: "unknown.ts", symbols: [graph_function("ambiguous", 1, ["open"])] }
+    ])
+    let callees = g.query(.Callees("start"))
+    assert [n.path.clone() for n in callees] == ["src/app.ts", "src/io/index.ts"]
+    assert graph_names(g, .ExternalCalls("unknown.ts")) == ["open"]
+    assert graph_names(g, .Callers("open")) == ["start"]
+}
+
+test "graph paths follow the shortest directed chain and include both ends up to six calls" {
+    let symbols: Vec<SourceSymbol> = []
+    for i in 1..=8 { symbols.push(graph_function("step$i", i, ["step${i + 1}"])) }
+    symbols.push(graph_function("start", 9, ["step1", "step4"]))
+    let g = build_graph([SourceSymbols { path: "a.py", symbols }])
+    assert graph_names(g, .Path("start", "step5")) == ["start", "step4", "step5"]
+    assert graph_names(g, .Path("step1", "step7")).len() == 7
+    assert g.query(.Path("step1", "step8")).is_empty()
+    assert g.query(.Path("step8", "step9")).is_empty()
+    assert graph_names(g, .Path("step1", "step1")) == ["step1"]
+}
+
+test "graph similarity ranks the top three project callee overlaps including the half threshold" {
+    let g = build_graph([SourceSymbols { path: "lib.ts", symbols: [
+        graph_function("query", 1, ["x", "y", "external"]),
+        graph_function("a", 2, ["x"]), graph_function("b", 3, ["y"]), graph_function("c", 4, ["y"]),
+        graph_function("exact", 5, ["x", "x", "y"]), graph_function("outside", 6, ["external"]),
+        graph_function("x", 7, []), graph_function("y", 8, [])
+    ] }])
+    assert graph_names(g, .Similar("query")) == ["exact", "a", "b"]
+    assert g.query(.Similar("outside")).is_empty()
+}
+
+test "graph members inherit and use module names while function locals stay out" {
+    let g = build_graph([SourceSymbols { path: "base.py", symbols: [
+        SourceSymbol { name: "LIMIT", kind: "variable", line: 1, end_line: 1 },
+        SourceSymbol { name: "Base", kind: "class", line: 2, end_line: 2 },
+        SourceSymbol { name: "Disk", kind: "class", line: 3, end_line: 9, inherits: ["Base", "Disk"] },
+        SourceSymbol { name: "run", kind: "function", line: 4, end_line: 8, calls: ["LIMIT"] },
+        SourceSymbol { name: "tmp", kind: "variable", line: 5, end_line: 5 }
+    ] }])
+    assert g.nodes.len() == 5
+    let dot = g.export_text(.Dot)
+    assert dot.contains("n3 -> n2 [label=\"Inherits\"]")
+    assert dot.contains("n3 -> n4 [label=\"Declares\"]")
+    assert dot.contains("n4 -> n1 [label=\"Uses\"]")
+    assert !dot.contains("n3 -> n3")
+}
+
+test "graph exports escape labels and only connect retained nodes" {
+    let g = graph_fixture()
+    let dot = g.export_text(.Dot)
+    assert dot.starts_with("digraph codebase {\n")
+    assert dot.contains("src/store.rs:2 open")
+    assert dot.contains("write (external)")
+    assert dot.contains("[label=\"Calls\"]")
+    assert !dot.contains("left out")
+    let capped = CodeGraph { nodes: Vec.filled(2001, proto.GraphNode { kind: .File, path: "a\"b", name: "a\"b", line: 0 }), edges: [
+        CodeEdge { from: 0, to: 1999, kind: "imports" }, CodeEdge { from: 0, to: 2000, kind: "imports" }
+    ] }
+    let mermaid = capped.export_text(.Mermaid)
+    assert mermaid.starts_with("flowchart LR\n  n0[\"a#quot;b\"]")
+    assert mermaid.contains("n0 -->|Imports| n1999")
+    assert !mermaid.contains("n2000")
+    assert mermaid.ends_with("%% 1 node(s) left out past 2000\n")
+    assert capped.export_text(.Dot).contains("a\\\"b")
+}

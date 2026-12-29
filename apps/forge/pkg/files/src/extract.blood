@@ -1,0 +1,186 @@
+namespace files
+
+priv const HEADER_LOOKAHEAD: u64 = 128
+
+priv struct Declaration {
+    priv name: u64
+    priv kind: str
+    priv body: u64
+    priv after: u64
+    priv parents: Vec<str> = []
+}
+
+/// Lexical candidates in source order. Lines are one-based and inclusive. Unsupported
+/// paths and files over MAX_FILE_BYTES or 65,536 tokens yield no candidates.
+pub fn source_symbols(path: str, source: str) -> SourceSymbols {
+    let out = SourceSymbols { path: path.clone() }
+    let .Some(dialect) = source_dialect(path) else { return out }
+    if source.len() > MAX_FILE_BYTES { return out }
+    let t = source_tokens(source, dialect)
+    let scopes: Vec<(u64, u64)> = []
+    let classes: Map<str, u64> = Map.new()
+    let implementations: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < t.len() {
+        while !scopes.is_empty() && scopes[scopes.len() - 1].1 <= i {
+            let _ = scopes.try_pop()
+        }
+        if !name_at(t, i) {
+            i += 1
+            continue
+        }
+        let member = i > 0 && t[i - 1].text == "."
+        if !member {
+            if read_import(t, i, dialect, mut out.imports) is .Some(next) {
+                i = next
+                continue
+            }
+            if (dialect == .Rust || dialect == .Blood) && t[i].text == "impl" && name_at(t, i + 1) && token_is(t, i + 2, "for") && name_at(t, i + 3) {
+                implementations.push((i + 3, i + 1))
+            }
+            let in_class = dialect == .Script && !scopes.is_empty() && out.symbols[scopes[scopes.len() - 1].0].kind == "class"
+            if declaration(t, i, dialect, in_class) is .Some(d) {
+                let id = out.symbols.len()
+                let name = t[d.name].text.clone()
+                if d.kind == "class" && (dialect == .Rust || dialect == .Blood) { classes.insert(name.clone(), id) }
+                if d.body < d.after { scopes.push((id, d.after)) }
+                out.symbols.push(SourceSymbol {
+                    name, kind: d.kind, line: t[d.name].line, end_line: t[d.after - 1].end_line, inherits: d.parents
+                })
+                i = d.body
+                continue
+            }
+        }
+        if !scopes.is_empty() && token_is(t, i + 1, "(") && (member || call_name(t[i].text)) {
+            let id = scopes[scopes.len() - 1].0
+            if out.symbols[id].kind == "function" { out.symbols[id].calls.push(t[i].text.clone()) }
+        }
+        i += 1
+    }
+    for pair in implementations {
+        if classes.lookup(t[pair.0].text) is .Some(id) { out.symbols[id].inherits.push(t[pair.1].text.clone()) }
+    }
+    out
+}
+
+priv fn call_name(word: str) -> bool {
+    match word {
+        "if" | "for" | "while" | "match" | "switch" | "catch" | "return" | "throw" | "yield" | "await" | "typeof" | "function" | "func" | "fn" | "new" | "loop" | "try" | "in" | "not" | "and" | "or" => false
+        _ => true
+    }
+}
+
+priv fn declaration(t: [SourceToken], i: u64, dialect: Dialect, in_class: bool) -> Option<Declaration> {
+    let n = i + 1
+    let word: view str = t[i].text
+    let kind = ""
+    match dialect {
+        .Rust | .Blood => match word {
+            "fn" => {
+                if dialect == .Blood && name_at(t, n) && token_is(t, n + 1, ".") { n += 2 }
+                kind = "function"
+            }
+            "struct" | "enum" | "union" | "trait" | "service" | "type" => kind = "class"
+            "const" | "static" | "let" => {
+                if token_is(t, n, "mut") { n += 1 }
+                if token_is(t, n, "fn") || token_is(t, n + 1, "(") { return .None }
+                kind = "variable"
+            }
+            _ => return .None
+        }
+        .Go => match word {
+            "func" => {
+                if token_is(t, n, "(") { n = t[n].after }
+                kind = "function"
+            }
+            "type" => kind = "class"
+            "const" | "var" => kind = "variable"
+            _ => {
+                if !token_is(t, n, ":") || !token_is(t, n + 1, "=") { return .None }
+                n = i
+                kind = "variable"
+            }
+        }
+        .Python => match word {
+            "class" => kind = "class"
+            "def" => kind = "function"
+            _ => {
+                if !token_is(t, n, "=") || (i > 0 && t[i - 1].end_line == t[i].line) { return .None }
+                n = i
+                kind = "variable"
+            }
+        }
+        .Script => match word {
+            "class" | "interface" | "enum" | "type" => kind = "class"
+            "function" => {
+                if token_is(t, n, "*") { n += 1 }
+                kind = "function"
+            }
+            "let" | "const" | "var" => {
+                if !name_at(t, n) { return .None }
+                if token_is(t, n + 1, "=") {
+                    let rhs = n + 2
+                    if token_is(t, rhs, "async") { rhs += 1 }
+                    if token_is(t, rhs, "function") { return .Some(named_body(t, n, "function", dialect)) }
+                    if rhs < t.len() && token_is(t, t[rhs].after, "=>") { return .Some(arrow(t, n, t[rhs].after + 1)) }
+                }
+                kind = "variable"
+            }
+            _ => {
+                if !in_class || !token_is(t, n, "(") || !call_name(word) || (i > 0 && t[i - 1].text == "=") { return .None }
+                n = i
+                kind = "function"
+            }
+        }
+    }
+    if !name_at(t, n) { return .None }
+    if kind == "variable" || word == "type" && dialect != .Go {
+        return .Some(Declaration { name: n, kind, body: n + 1, after: n + 1 })
+    }
+    .Some(named_body(t, n, kind, dialect))
+}
+
+priv fn named_body(t: [SourceToken], n: u64, kind: str, dialect: Dialect) -> Declaration {
+    let d = Declaration { name: n, kind: kind.clone(), body: n + 1, after: n + 1 }
+    let j = n + 1
+    let remaining = HEADER_LOOKAHEAD
+    while j < t.len() && remaining > 0 {
+        remaining -= 1
+        if token_is(t, j, ";") || token_is(t, j, "}") || token_is(t, j, "fn") { break }
+        if dialect == .Go && t[j].line > t[j - 1].end_line { break }
+        if dialect == .Blood && (token_is(t, j, "needs") || token_is(t, j, "fails") || token_is(t, j, "from") || token_is(t, j, "requires") || token_is(t, j, "ensures")) && token_is(t, j + 1, "{") {
+            j = t[j + 1].after
+            continue
+        }
+        if (dialect == .Python && t[j].text == ":") || (dialect != .Python && t[j].text == "{") {
+            d.body = j + 1
+            d.after = t[j].after
+            return d
+        }
+        if kind == "class" {
+            if dialect == .Python && t[j].text == "(" {
+                let k = j + 1
+                while k < t[j].after {
+                    if name_at(t, k) && !token_is(t, k + 1, "=") && (k == j + 1 || t[k - 1].text == ",") { d.parents.push(t[k].text.clone()) }
+                    k = t[k].after
+                }
+            }
+            if dialect == .Script && name_at(t, j) && (t[j - 1].text == "extends" || t[j - 1].text == "implements" || t[j - 1].text == ",") {
+                d.parents.push(t[j].text.clone())
+            }
+        }
+        j = t[j].after
+    }
+    d
+}
+
+priv fn arrow(t: [SourceToken], name: u64, start: u64) -> Declaration {
+    if token_is(t, start, "{") {
+        return Declaration { name, kind: "function", body: start + 1, after: t[start].after }
+    }
+    let j = start
+    while j < t.len() && j - start < HEADER_LOOKAHEAD && t[j].line == t[start].line && t[j].text != ";" && t[j].text != "," && t[j].text != "}" {
+        j = t[j].after
+    }
+    Declaration { name, kind: "function", body: start, after: j }
+}

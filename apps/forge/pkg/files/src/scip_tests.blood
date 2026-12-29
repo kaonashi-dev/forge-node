@@ -1,0 +1,137 @@
+namespace files
+
+priv fn scip_fixture_field(mut buf: std.bytes.Bytes, tag: u8, data: [u8]) {
+    assert data.len() < 128
+    buf.push_byte(tag)
+    buf.push_byte(data.len().to_u8())
+    buf.push_bytes(data)
+}
+
+priv fn scip_fixture_occ(mut doc: std.bytes.Bytes, symbol: str, coords: [u8], roles: u8) {
+    let occ = std.bytes.Bytes.new()
+    scip_fixture_field(mut occ, 18, std.bytes.of_str(symbol))
+    scip_fixture_field(mut occ, if roles == 0 { 10 } else { 66 }, coords)
+    occ.push_bytes([24, roles])
+    scip_fixture_field(mut doc, 18, occ)
+}
+
+priv fn scip_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = std.bytes.Bytes.new()
+    let widget = "ra cargo demo 1 demo/widget()."
+    fx_write(root, "lib.rs", "header\n😀 fn widget()\n")?
+    fx_write(root, "main.rs", "😀 widget x x\n")?
+    for path in ["lib.rs", "../out.rs", "link.rs"] {
+        let lib = std.bytes.Bytes.new()
+        lib.push_bytes([48, 1])
+        scip_fixture_occ(mut lib, widget, [8, 1, 16, 8, 24, 14], 5)
+        scip_fixture_field(mut lib, 10, std.bytes.of_str(path))
+        scip_fixture_field(mut index, 18, lib)
+    }
+    let main = std.bytes.Bytes.new()
+    scip_fixture_field(mut main, 10, std.bytes.of_str("main.rs"))
+    main.push_bytes([48, 3])
+    scip_fixture_occ(mut main, widget, [0, 2, 8], 0)
+    scip_fixture_occ(mut main, "local 0", [16, 9, 24, 10], 1)
+    scip_fixture_occ(mut main, "local 0", [0, 11, 12], 0)
+    main.push_bytes([26, 12, 10, 7])
+    main.push_str("local 0")
+    main.push_bytes([50, 1, 'x'])
+    scip_fixture_field(mut index, 18, main)
+    fx_write_bytes(root, "index.scip", std.bytes.Bytes.into_vec(move index))?
+}
+
+test "SCIP resolves UTF-32 references and touching carets to UTF-8 sites in wire columns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        scip_fixture(root)?
+        for column in [4u32, 10] {
+            let answer = scip_definitions(root, "main.rs", "widget", 10, ScipQuery { position: .Some((1, column)) })
+            assert answer.authoritative
+            assert answer.found.matches.len() == 1
+            assert answer.found.matches[0].path == "lib.rs"
+            assert answer.found.matches[0].line == 2
+            assert answer.found.matches[0].column == 7
+            assert answer.found.matches[0].text == "😀 fn widget()"
+        }
+        let local = scip_definitions(root, "main.rs", "x", 10, ScipQuery { position: .Some((1, 13)) })
+        assert local.authoritative
+        assert local.found.matches[0].column == 11
+    }
+}
+
+test "SCIP name lookup respects descriptor boundaries, local scope and checkout containment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = path_join(dir.path(), "repo")
+        fx_write(dir.path(), "out.rs", "outside")?
+        scip_fixture(root)?
+        fx_link("../out.rs", root, "link.rs")?
+        let answer = scip_definitions(root, "main.rs", "widget", 10, ScipQuery { indexes: ["../index.scip"] })
+        assert !answer.authoritative
+        assert fx_match_paths(answer.found) == ["lib.rs"]
+        assert scip_definitions(root, "main.rs", "idget", 10, ScipQuery {}).found.matches.is_empty()
+        assert scip_definitions(root, "main.rs", "x", 10, ScipQuery {}).found.matches.len() == 1
+        assert scip_definitions(root, "lib.rs", "x", 10, ScipQuery {}).found.matches.is_empty()
+        assert scip_definitions(root, "main.rs", "widget.*", 10, ScipQuery {}).found.matches.is_empty()
+    }
+}
+
+test "SCIP refuses dirty buffers and stops at the first configured regular index even when corrupt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        scip_fixture(root)?
+        fx_write_bytes(root, "broken.scip", [18, 128])?
+        let dirty = scip_definitions(root, "main.rs", "widget", 10, ScipQuery { dirty: true })
+        assert dirty.note == .Some("SCIP index does not cover unsaved edits")
+        assert dirty.found.matches.is_empty()
+        let broken = scip_definitions(root, "main.rs", "widget", 10, ScipQuery { indexes: ["missing", "broken.scip", "index.scip"] })
+        assert broken.note == .Some("SCIP index could not be read")
+        assert broken.found.matches.is_empty()
+    }
+}
+
+test "SCIP checks the file cap before loading and refuses sources newer than the index" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        scip_fixture(root)?
+        let fd = std.sys.Fs.open(path_join(root, "huge.scip"), .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, SCIP_INDEX_BYTES + 1)?
+        let huge = scip_definitions(root, "main.rs", "widget", 10, ScipQuery { indexes: ["huge.scip"] })
+        assert huge.note is .Some(reason) && reason.contains("too large")
+        assert huge.found.matches.is_empty()
+        fx_write(root, "lib.rs", "header\n😀 fn widget() // changed")?
+        let query = ScipQuery { position: .Some((1, 4)) }
+        let candidate = scip_definitions(root, "main.rs", "widget", 10, query)
+        assert !candidate.authoritative
+        assert candidate.found.matches.len() == 1
+        fx_write(root, "main.rs", "changed")?
+        let stale = scip_definitions(root, "main.rs", "widget", 10, query)
+        assert stale.note == .Some("SCIP index is older than this file")
+        assert stale.found.matches.is_empty()
+    }
+}
+
+test "SCIP rejects overflowing varints and packed ranges that cross a message boundary" {
+    let bad: Vec<u8> = [10, 1, 128, 18, 1, 'a']
+    assert (try scip_occurrence(bad)) is .Err(ScipError.Malformed)
+    let huge: Vec<u8> = [18, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2]
+    assert (try scip_occurrence(huge)) is .Err(ScipError.Malformed)
+    let short: Vec<u8> = [18, 255, 255, 255, 255, 15]
+    assert (try scip_occurrence(short)) is .Err(ScipError.Malformed)
+}
+
+test "SCIP typed ranges supersede legacy coordinates and reversed ranges are ignored" {
+    let bytes: Vec<u8> = [8, 0, 8, 9, 8, 4, 18, 1, 's', 74, 6, 8, 1, 16, 3, 24, 2]
+    assert scip_occurrence(bytes.view_of()[..9])?.is_none()
+    let .Some(occ) = scip_occurrence(bytes)? else { assert false; return }
+    assert occ.start == 4294967299
+    assert occ.end == 8589934592
+}

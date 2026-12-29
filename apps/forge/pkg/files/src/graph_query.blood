@@ -1,0 +1,125 @@
+namespace files
+
+priv const MAX_CALL_DEPTH: u64 = 6
+priv const MAX_SIMILAR: u64 = 3
+
+pub fn CodeGraph.query(g: CodeGraph, query: proto.GraphQuery) -> Vec<proto.GraphNode> {
+    match query {
+        .Path(from, to) => g.call_path(from, to)
+        .Similar(name) => g.similar(name)
+        .Callers(_) | .Callees(_) | .Imports(_) | .ExternalCalls(_) => g.neighbors(query)
+    }
+}
+
+priv fn CodeGraph.neighbors(g: CodeGraph, query: proto.GraphQuery) -> Vec<proto.GraphNode> {
+    let found: Set<u64> = Set.new()
+    let results: Vec<proto.GraphNode> = []
+    for edge in g.edges {
+        if edge.from == edge.to { continue }
+        let .Some(from) = g.nodes.get_view(edge.from) else { continue }
+        let .Some(to) = g.nodes.get_view(edge.to) else { continue }
+        let hit = match query {
+            .Callers(name) => edge.kind == "calls" && to.kind == .Function && to.name == name
+            .Callees(name) => edge.kind == "calls" && from.kind == .Function && from.name == name
+            .Imports(path) => edge.kind == "imports" && from.kind == .File && from.path == path
+            .ExternalCalls(path) => edge.kind == "calls" && to.kind == .ExternalCall && from.path == path
+            .Path(_, _) | .Similar(_) => false
+        }
+        if !hit { continue }
+        let at = if query is .Callers(_) { edge.from } else { edge.to }
+        if found.insert(at) { results.push(g.nodes[at].clone()) }
+    }
+    if query is .ExternalCalls(_) { results.sort_by { a, b => a.name.cmp(b.name) } }
+    if query is .Callees(_) { results.sort_by { a, b => (a.kind == .ExternalCall).cmp(b.kind == .ExternalCall) } }
+    results
+}
+
+priv fn CodeGraph.project_calls(g: CodeGraph) -> Vec<Vec<u64>> {
+    let calls: Vec<Vec<u64>> = Vec.filled(g.nodes.len(), [])
+    for edge in g.edges {
+        if edge.kind != "calls" || edge.from >= g.nodes.len() || edge.to >= g.nodes.len() { continue }
+        if g.nodes[edge.from].kind == .Function && g.nodes[edge.to].kind == .Function { calls[edge.from].push(edge.to) }
+    }
+    calls
+}
+
+priv fn CodeGraph.call_path(g: CodeGraph, from: str, to: str) -> Vec<proto.GraphNode> {
+    let previous: Vec<Option<u64>> = Vec.filled(g.nodes.len(), .None)
+    let queue: Vec<(u64, u64)> = []
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].kind == .Function && g.nodes[i].name == from {
+            previous[i] = .Some(i)
+            queue.push((i, 0))
+        }
+    }
+    if queue.is_empty() { return [] }
+    let calls = g.project_calls()
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let (at, depth) = queue[cursor]
+        cursor += 1
+        if g.nodes[at].name == to {
+            let chain: Vec<proto.GraphNode> = []
+            let i = at
+            loop {
+                chain.push(g.nodes[i].clone())
+                let parent = previous[i] ?? i
+                if parent == i { break }
+                i = parent
+            }
+            chain.reverse()
+            return chain
+        }
+        if depth >= MAX_CALL_DEPTH { continue }
+        for next in calls[at] {
+            if previous[next].is_some() { continue }
+            previous[next] = .Some(at)
+            queue.push((next, depth + 1))
+        }
+    }
+    []
+}
+
+priv fn CodeGraph.similar(g: CodeGraph, name: str) -> Vec<proto.GraphNode> {
+    let calls = g.project_calls()
+    let callers: Vec<Vec<u64>> = Vec.filled(calls.len(), [])
+    let mine: Vec<u64> = []
+    for i in 0..calls.len() {
+        if g.nodes[i].name == name {
+            if !calls[i].is_empty() { mine.push(i) }
+        } else {
+            for target in calls[i] { callers[target].push(i) }
+        }
+    }
+    let scores: Vec<f64> = Vec.filled(calls.len(), 0.0)
+    let shared: Vec<u64> = Vec.filled(calls.len(), 0)
+    let candidates: Vec<u64> = []
+    for i in mine {
+        candidates.clear()
+        for target in calls[i] {
+            for other in callers[target] {
+                if shared[other] == 0 { candidates.push(other) }
+                shared[other] += 1
+            }
+        }
+        for other in candidates {
+            let union = calls[i].len() + calls[other].len() - shared[other]
+            let score = shared[other].to_f64() / union.to_f64()
+            if score > scores[other] { scores[other] = score }
+            shared[other] = 0
+        }
+    }
+    let ranked: Vec<u64> = []
+    for i in 0..scores.len() {
+        if scores[i] >= 0.5 { ranked.push(i) }
+    }
+    ranked.sort_by { a, b =>
+        if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { g.nodes[a].path.cmp(g.nodes[b].path) }
+    }
+    let results: Vec<proto.GraphNode> = []
+    for i in ranked {
+        if results.len() == MAX_SIMILAR { break }
+        results.push(g.nodes[i].clone())
+    }
+    results
+}

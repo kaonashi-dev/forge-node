@@ -84,7 +84,7 @@ priv fn ReviewSource.files(s: ReviewSource, dir: str, suffix: str, cap: u64, mut
     out
 }
 
-priv fn ReviewSource.config(s: ReviewSource) -> (review.Config, Vec<str>) needs { std.sys.Fs } {
+pub fn ReviewSource.config(s: ReviewSource) -> (review.Config, Vec<str>) needs { std.sys.Fs } {
     match (try s.read("$REVIEW_DIR/config.toml", REVIEW_FILE_CAP)) {
         .Ok(.Some(text)) => review.Config.parse(text)
         .Ok(.None) => (review.Config {}, [])

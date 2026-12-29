@@ -1,0 +1,114 @@
+namespace files
+
+priv fn diagram_patch(path: str, patch: str) -> proto.DiffFile {
+    proto.DiffFile { path: path.clone(), patch: patch.clone(), status: .Modified, additions: 1, deletions: 0, binary: false, truncated: false }
+}
+
+priv fn diagram_graph() -> CodeGraph {
+    CodeGraph {
+        nodes: [
+            proto.GraphNode { kind: .Function, path: "main.rs", name: "main", line: 3 }
+            proto.GraphNode { kind: .Function, path: "lib.rs", name: "total", line: 1 }
+            proto.GraphNode { kind: .Function, path: "lib.rs", name: "pick", line: 8 }
+            proto.GraphNode { kind: .Function, path: "math.rs", name: "sum", line: 1 }
+        ]
+        edges: [
+            CodeEdge { kind: "calls", from: 0, to: 1 }
+            CodeEdge { kind: "calls", from: 1, to: 2 }
+            CodeEdge { kind: "calls", from: 1, to: 3 }
+            CodeEdge { kind: "calls", from: 0, to: 1 }
+            CodeEdge { kind: "calls", from: 1, to: 99 }
+            CodeEdge { kind: "imports", from: 2, to: 3 }
+        ]
+    }
+}
+
+test "sequence diagrams visit outgoing then incoming cross-file calls once" {
+    let graph = diagram_graph()
+    let draw = change_diagram(graph, ["lib.rs", "main.rs"], .Sequence) ?? fail NotFound {}
+    assert draw.title == "Calls across modules"
+    assert [node.id.clone() for node in draw.nodes] == ["lib.rs", "math.rs", "main.rs"]
+    assert draw.edges == [
+        proto.DiagramEdge { from: "lib.rs", to: "math.rs", label: "sum" }
+        proto.DiagramEdge { from: "main.rs", to: "lib.rs", label: "total" }
+    ]
+    assert change_diagram(graph, ["other.rs"], .Sequence).is_none()
+    assert diff_diagram(graph, [diagram_patch("lib.rs", "@@ -9 +9 @@\n+pick()\n")], .Sequence).is_none()
+}
+
+test "class diagrams show the changed parent and point back to it from each child" {
+    let graph = CodeGraph {
+        nodes: [
+            proto.GraphNode { kind: .Class, path: "base.ts", name: "Base", line: 1 }
+            proto.GraphNode { kind: .Class, path: "disk.ts", name: "Disk", line: 2 }
+        ]
+        edges: [CodeEdge { kind: "inherits", from: 1, to: 0 }]
+    }
+    let draw = change_diagram(graph, ["base.ts", "disk.ts"], .Class) ?? fail NotFound {}
+    assert draw.nodes[0].label == "Base (base.ts)"
+    assert draw.edges == [proto.DiagramEdge { from: "Disk", to: "Base", label: "inherits" }]
+}
+
+test "ER diagrams parse SQL context and prefer foreign key columns to references" {
+    let patch = "@@ -1,3 +1,10 @@\n CREATE TABLE IF NOT EXISTS `users` (\n   id INTEGER,\n-  old TEXT\n+  email TEXT\n );\n+CREATE TABLE orders (\n+  id INTEGER,\n+  user_id INTEGER REFERENCES users(id),\n+  PRIMARY KEY (id)\n+);\n+CREATE TABLE audit (\n@@ -20 +24,2 @@\n+  who INTEGER REFERENCES USERS(id)\n+);\n"
+    let draw = diff_diagram(CodeGraph {}, [diagram_patch("migrations/001.sql", patch)], .Er) ?? fail NotFound {}
+    assert draw.nodes[0].label == "users\nid\nemail"
+    assert draw.nodes[1].label == "orders\nid\nuser_id"
+    assert draw.edges == [
+        proto.DiagramEdge { from: "orders", to: "users", label: "user_id" }
+        proto.DiagramEdge { from: "audit", to: "users", label: "references" }
+    ]
+}
+
+test "ER diagrams include Prisma models and fields of touched record types" {
+    let graph = CodeGraph { nodes: [proto.GraphNode { kind: .Class, path: "store.ts", name: "UserRecord", line: 4 }] }
+    let files: Vec<proto.DiffFile> = [
+        diagram_patch("store.ts", "@@ -4,0 +4,3 @@\n+interface UserRecord {\n+  readonly email?: string;\n+}\n")
+        diagram_patch("db.prisma", "@@ -0,0 +1,4 @@\n+model Item {\n+  id Int @id\n+  @@index([id])\n+}\n")
+    ]
+    let draw = diff_diagram(graph, files, .Er) ?? fail NotFound {}
+    assert draw.nodes[0].label == "Item\nid"
+    assert draw.nodes[1].label == "UserRecord\nemail"
+}
+
+test "flow diagrams count Rust arms and keep patch line numbers" {
+    let patch = "@@ -9 +9,3 @@\n if x { call()?; }\n+  2 => 4,\n+  _ => n,\n"
+    let draw = diff_diagram(diagram_graph(), [diagram_patch("lib.rs", patch)], .Flow) ?? fail NotFound {}
+    assert draw.title == "Branches in pick"
+    assert [node.id.clone() for node in draw.nodes] == ["start", "l9", "l10", "l11"]
+    assert draw.nodes[1].label == "9: if x { call()?; }"
+    assert draw.edges[2] == proto.DiagramEdge { from: "l10", to: "l11" }
+    assert flow_branches("x?.a ?? b; iffy // if ? =>", true) == 0
+    assert flow_label("é".repeat(61)) == "${"é".repeat(59)}…"
+}
+
+test "review diagrams skip docs, incomplete patches and whitespace-only edits" {
+    let graph = diagram_graph()
+    let spaces = diagram_patch("lib.rs", "@@ -2 +2 @@\n-a + b\n+a+b\n")
+    let docs = diagram_patch("docs/run.md", "@@ -0,0 +1 @@\n+if if if if\n")
+    let incomplete = diagram_patch("lib.rs", "@@ -2 +2 @@\n+return 5\n")
+    incomplete.truncated = true
+    assert review_diagrams(graph, [spaces, docs, incomplete]).is_empty()
+    assert new_hunk("@@ -1 +18446744073709551615,5 @@").is_none()
+}
+
+test "review diagrams are deterministic and select two in priority order" {
+    let graph = diagram_graph()
+    let files: Vec<proto.DiffFile> = [
+        diagram_patch("lib.rs", "@@ -2 +2 @@\n+sum(x,y)\n")
+        diagram_patch("db.sql", "@@ -0,0 +1,3 @@\n+CREATE TABLE users (\n+  id INTEGER\n+);\n")
+        diagram_patch("run.sh", "@@ -0,0 +1,4 @@\n+case x in\n+if a\n+if b\n+if c\n")
+    ]
+    let diagrams = review_diagrams(graph, files)
+    assert diagrams == review_diagrams(graph, files)
+    assert [d.kind for d in diagrams] == [proto.DiagramKind.Sequence, .Er]
+    let flow = diff_diagram(graph, files, .Flow) ?? fail NotFound {}
+    assert flow.title == "Branches in run.sh"
+}
+
+test "tests-only reviews automatically draw only a flow diagram" {
+    let files: Vec<proto.DiffFile> = [diagram_patch("tests/db.sql", "@@ -0,0 +1,3 @@\n+CREATE TABLE test (\n+ id INTEGER\n+);\n@@ -7 +7 @@\n+if if if if\n")]
+    let diagrams = review_diagrams(CodeGraph {}, files)
+    assert [d.kind for d in diagrams] == [proto.DiagramKind.Flow]
+    assert diff_diagram(CodeGraph {}, files, .Er).is_some()
+}

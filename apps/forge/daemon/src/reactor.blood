@@ -333,6 +333,8 @@ pub fn Core.finish(mut core: Core, move done: Done) needs { std.sys.Host, std.os
         .EditorOpened { reply, workspace_id, opened, line, read_only, autosave, reveal } => core.on_editor_opened(reply, workspace_id, move opened, line, read_only, autosave, move reveal)
         .EditorSaved { session_id, request_id, path, text, outcome } => core.on_editor_saved(session_id, request_id, path, text, move outcome)
         .EditorRead { session_id, path, purpose, read } => core.on_editor_read(session_id, path, purpose, move read)
+        .Definition { lookup, answer } => core.finish_definition(lookup, move answer)
+        .Graph(result) => core.finish_graph(move result)
         .EditorMarks { session_id, path, marks } => core.on_editor_marks(session_id, path, move marks)
         .EditorHunk { session_id, request_id, hunk } => core.on_editor_hunk(session_id, request_id, move hunk)
         .EditorRenamed { reply, workspace_id, from, to, result } => core.on_editor_renamed(reply, workspace_id, from, to, move result)

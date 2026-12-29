@@ -1,0 +1,180 @@
+namespace files
+
+priv const DEFINITION_LIST_BYTES: u64 = 1024 * 1024
+priv const DEFINITION_READ_BYTES: u64 = 32 * 1024 * 1024
+priv const DEFINITION_FILES: u64 = 512
+
+/// `source` is checkout-relative, or empty for no preference. These are heuristic
+/// candidates, ordered by declaration strength and proximity to the source.
+pub fn search_definitions(root: str, source: str, symbol: str, limit: u64) -> SearchResults needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { FsError } {
+    let checkout = canonicalize_root(root)?
+    let preferred = strip_root(resolve_inside(checkout, source)?, checkout) ?? source.clone()
+    let name = symbol.trim()
+    if !searchable_symbol(name) { return SearchResults {} }
+    let registry = Registry.builtin()
+    let cap = std.num.clamp(limit, 1, MAX_SEARCH_RESULTS)
+    let found = workspace_definitions(checkout, preferred, name, cap, registry)?
+    let language = definition_language(registry, preferred)
+    if language.family() == "typescript" { installed_definitions(checkout, preferred, name, language, mut found) }
+    definition_results(found)
+}
+
+priv fn searchable_symbol(symbol: str) -> bool {
+    if symbol.is_empty() || symbol.len() > 128 { return false }
+    let first = true
+    for c in symbol.chars() {
+        if c != '_' && c != '$' {
+            if first && !std.text.is_alphabetic(c) { return false }
+            if !std.text.is_alphanumeric(c) { return false }
+        }
+        first = false
+    }
+    match symbol {
+        "if" | "else" | "elif" | "elsif" | "unless" | "until" | "for" | "foreach" | "while" | "do" | "switch" | "case" => false
+        "return" | "break" | "continue" | "goto" | "try" | "throw" | "throws" | "typeof" | "instanceof" | "sizeof" => false
+        "await" | "yield" | "import" | "export" | "in" | "fi" | "esac" | "lambda" | "nonlocal" | "except" => false
+        "this" | "self" | "super" | "null" | "nil" | "true" | "false" | "None" | "True" | "False" | "undefined" | "void" => false
+        "fn" | "func" | "function" | "def" | "class" | "struct" | "enum" | "trait" | "impl" | "interface" => false
+        "let" | "const" | "var" | "pub" | "public" | "private" | "protected" | "static" | "mut" | "namespace" => false
+        _ => true
+    }
+}
+
+priv fn definition_paths(root: str, symbol: str) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    let args: Vec<str> = ["grep", "-l", "-z", "-I", "--no-color", "--untracked", "-w", "-F", "-e", symbol.clone(), "--", "."]
+    let (out, cut) = fs_git_prefix(root, args, DEFINITION_LIST_BYTES)?
+    if !cut && out.status == 128 {
+        let tree = list_via_walk(root)?
+        let paths: Vec<str> = []
+        for entry in tree.entries {
+            if entry.kind is .File { paths.push(entry.path.clone()) }
+        }
+        return (paths, tree.truncated)
+    }
+    if !cut && out.status != 0 && out.status != 1 {
+        fail FsError.Git(git.Error.CommandFailed { args, stderr: out.stderr, status: out.status })
+    }
+    (nul_records(complete_records(out.stdout, cut)), cut)
+}
+
+@derive(Copy)
+priv struct DefinitionBudget {
+    priv files: u64 = DEFINITION_FILES
+    priv bytes: u64 = DEFINITION_READ_BYTES
+    priv truncated: bool = false
+}
+
+priv fn read_definition(path: str, mut budget: DefinitionBudget) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(st) = try stat_follow(path) else {
+        budget.truncated = true
+        return .None
+    }
+    if !(st.kind is .File) { return .None }
+    let cap = std.num.min(MAX_FILE_BYTES, budget.bytes)
+    if st.len > cap || budget.files == 0 {
+        budget.truncated = true
+        return .None
+    }
+    budget.files -= 1
+    let .Ok(bytes) = try read_capped(path, cap + 1) else {
+        budget.truncated = true
+        return .None
+    }
+    budget.bytes -= std.num.min(bytes.len(), budget.bytes)
+    if bytes.len() > cap {
+        budget.truncated = true
+        return .None
+    }
+    if is_binary(bytes) { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+@derive(Copy, Eq, Ord)
+priv enum DefinitionTier { Declaration, Installed, Local }
+
+@derive(Copy, Eq, Ord)
+priv enum DefinitionKind { Keyword, Head, Binding, Member }
+
+@derive(Copy, Eq, Ord)
+priv struct DefinitionRank {
+    priv tier: DefinitionTier
+    priv proximity: u64
+    priv kind: DefinitionKind
+    priv order: u64
+    priv line: u32
+}
+
+priv struct DefinitionHit {
+    priv rank: DefinitionRank
+    priv hit: proto.SearchMatch
+}
+
+priv struct Definitions {
+    priv limit: u64
+    priv hits: Vec<DefinitionHit> = []
+    priv strong: u64 = 0
+    priv truncated: bool = false
+}
+
+priv fn keep_definition(mut found: Definitions, rank: DefinitionRank, path: str, text: str, start: u64, end: u64, at: u64) {
+    if !(rank.tier is .Local) { found.strong += 1 }
+    if found.hits.len() == found.limit {
+        found.truncated = true
+        if !(rank.cmp(found.hits[found.limit - 1].rank) is .Less) { return }
+    }
+    let hit = proto.SearchMatch {
+        path: path.clone()
+        line: rank.line
+        column: (std.text.char_count(text[start..start + at]) + 1).to_u32()
+        text: text[start..end].clone()
+    }
+    found.hits.insert_top_k(DefinitionHit { rank, hit }, found.limit) { a, b => a.rank.cmp(b.rank) is .Less }
+}
+
+priv fn definition_language(registry: Registry, path: str) -> Language {
+    registry.language_for_path(path) ?? Language { id: "", line_comments: ["//", "# "], block_comments: [("/*", "*/")] }
+}
+
+priv fn definition_results(found: Definitions) -> SearchResults {
+    SearchResults { matches: [item.hit.clone() for item in found.hits], truncated: found.truncated }
+}
+
+priv fn workspace_definitions(checkout: str, preferred: str, symbol: str, limit: u64, registry: Registry) -> Definitions needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
+    let (paths, cut) = definition_paths(checkout, symbol)?
+    let family = definition_language(registry, preferred).family()
+    let parent = std.path.parent(preferred) ?? ""
+    let groups: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        if last_component(path).contains(".min.") || path.ends_with(".map") { continue }
+        let language = definition_language(registry, path)
+        if !language.declarations { continue }
+        let proximity: u64 = if preferred.is_empty() || path == preferred { 0 }
+            else if family.is_empty() || family != language.family() { 3 }
+            else if (std.path.parent(path) ?? "") == parent { 1 } else { 2 }
+        groups[proximity].push(i)
+    }
+    let found = Definitions { limit, truncated: cut }
+    let budget = DefinitionBudget {}
+    for proximity in 0..groups.len() {
+        if groups[proximity].is_empty() { continue }
+        if found.strong >= limit {
+            found.truncated = true
+            break
+        }
+        for order in groups[proximity] {
+            if budget.files == 0 || budget.bytes == 0 {
+                found.truncated = true
+                break
+            }
+            let path = paths[order].clone()
+            let .Ok(full) = try resolve_inside(checkout, path) else { continue }
+            let .Some(text) = read_definition(full, mut budget) else { continue }
+            if !text.contains(symbol) { continue }
+            let language = definition_language(registry, path)
+            scan_definitions(language, path, text, symbol, .Workspace { proximity, order }, mut found)
+        }
+    }
+    found.truncated = found.truncated || budget.truncated
+    found
+}

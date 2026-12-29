@@ -109,6 +109,9 @@ pub linear struct Core {
     pub project_groups: Map<proto.Id, proto.ProjectGroup> = Map.new()
     pub projects: Map<proto.Id, proto.Project> = Map.new()
     pub workspaces: Map<proto.Id, proto.Workspace> = Map.new()
+    pub graphs: Map<proto.Id, files.CodeGraph> = Map.new()
+    pub graph_indexes: Map<proto.Id, files.CheckoutIndex> = Map.new()
+    pub indexing: Map<proto.Id, Vec<Reply>> = Map.new()
     pub sessions: Map<proto.Id, proto.Session> = Map.new()
     pub terminals: Map<proto.Id, Terminal> = Map.new()
     pub ptys: Vec<PtyHold>

@@ -1,0 +1,150 @@
+namespace files
+
+priv const SCIP_INDEX_BYTES: u64 = 256 * 1024 * 1024
+priv const SCIP_LINE_BYTES: u64 = 8 * 1024 * 1024
+
+pub struct ScipQuery {
+    pub indexes: Vec<str> = []
+    /// One-based line and UTF-16 column.
+    pub position: Option<(u32, u32)> = .None
+    pub dirty: bool = false
+}
+
+pub struct ScipAnswer {
+    pub found: SearchResults = SearchResults {}
+    pub authoritative: bool = false
+    pub note: Option<str> = .None
+}
+
+priv fn scip_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_DIRECTORY_PATH_BYTES || path.contains("\0") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn scip_file(root: str, path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    let full = resolve_inside(root, path) ?? return .None
+    let st = std.sys.Fs.lstat(full) ?? return .None
+    if st.kind is .File { .Some((full, st)) } else { .None }
+}
+
+priv fn scip_locate(root: str, names: [str]) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    let configured = false
+    for name in names {
+        if !scip_path(name) { continue }
+        configured = true
+        if scip_file(root, name) is .Some(file) { return .Some(file) }
+    }
+    if configured { .None } else { scip_file(root, "index.scip") }
+}
+
+priv fn scip_offset(line: str, column: u32, encoding: ScipEncoding) -> u64 {
+    if encoding is .Utf16 { return column.to_u64() }
+    let units: u32 = 0
+    let at: u64 = 0
+    let scalars: u64 = 0
+    while at < line.len() && units < column {
+        let ch = std.text.decode_char(line, at)
+        units += if ch.c > 0xffff { 2 } else { 1 }
+        if units > column { break }
+        scalars += 1
+        at += ch.len
+    }
+    if encoding is .Utf8 { at } else { scalars }
+}
+
+priv fn scip_column(line: str, offset: u32, encoding: ScipEncoding) -> u32 {
+    if encoding is .Utf16 { return offset + 1 }
+    let units: u32 = 1
+    let at: u64 = 0
+    let scalars: u32 = 0
+    while at < line.len() {
+        if (encoding is .Utf8 && at >= offset.to_u64()) || (encoding is .Utf32 && scalars >= offset) { break }
+        let ch = std.text.decode_char(line, at)
+        units += if ch.c > 0xffff { 2 } else { 1 }
+        scalars += 1
+        at += ch.len
+    }
+    units
+}
+
+priv fn scip_line(bytes: [u8], row: u32) -> Option<str> {
+    let at: u64 = 0
+    let number: u32 = 0
+    while at < bytes.len() && number < row {
+        if bytes[at] == '\n' { number += 1 }
+        at += 1
+    }
+    if at == bytes.len() { return .None }
+    let end = at
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    if end > at && bytes[end - 1] == '\r' { end -= 1 }
+    .Some(std.text.from_utf8_lossy(bytes[at..end]))
+}
+
+priv fn scip_candidates(root: str, sites: [ScipSite], modified: i64, selected: bool, cut: bool) -> ScipAnswer needs { std.sys.Fs } {
+    let fresh = selected
+    let found = SearchResults { truncated: cut }
+    let room: u64 = DEFINITION_READ_BYTES
+    let current = ""
+    let bytes: Vec<u8> = []
+    for site in sites {
+        if site.path != current {
+            let .Some((full, st)) = scip_file(root, site.path) else { continue }
+            if st.modified.ns > modified { fresh = false }
+            bytes = read_capped(full, std.num.min(room, SCIP_LINE_BYTES)) ?? []
+            room -= bytes.len()
+            current = site.path.clone()
+        }
+        let line = scip_line(bytes, site.row)
+        let text = ""
+        let column: u32 = 0
+        if line is .Some(value) {
+            column = scip_column(value, site.offset, site.encoding)
+            text = value[..value.floor_char_boundary(std.num.min(value.len(), 512))].clone()
+        } else {
+            fresh = false
+            if room == 0 { found.truncated = true }
+            if site.encoding is .Utf16 { column = site.offset + 1 }
+        }
+        found.matches.push(proto.SearchMatch { path: site.path.clone(), line: site.row + 1, column, text })
+    }
+    let authoritative = fresh && !found.matches.is_empty()
+    ScipAnswer { found, authoritative }
+}
+
+priv fn scip_lookup(bytes: [u8], source: str, full: str, symbol: str, limit: u64, query: ScipQuery) -> (Vec<ScipSite>, bool, bool) needs { std.sys.Fs } fails { ScipError } {
+    let docs = scip_documents(bytes)?
+    let selected: Option<ScipSymbol> = .None
+    if query.position is .Some((line, column)) && line > 0 && column > 0 {
+        let text = read_capped(full, SCIP_LINE_BYTES) ?? return ([], false, false)
+        if scip_line(text, line - 1) is .Some(value) {
+            selected = scip_symbol_at(bytes, docs, source, value, line - 1, column - 1)?
+        }
+    }
+    let (sites, cut) = scip_sites(bytes, docs, source, symbol, selected, limit)?
+    (sites, cut, selected.is_some())
+}
+
+/// Only call after opt-in. A fresh caret hit may end the chain; a name match never does.
+pub fn scip_definitions(root: str, source: str, symbol: str, limit: u64, query: ScipQuery) -> ScipAnswer needs { std.sys.Fs } {
+    if limit == 0 || !searchable_symbol(symbol) || !scip_path(source) { return ScipAnswer {} }
+    if query.indexes.len() > 128 { return ScipAnswer { note: .Some("Too many SCIP index names") } }
+    let checkout = canonicalize_root(root) ?? return ScipAnswer {}
+    let .Some((path, st)) = scip_locate(checkout, query.indexes) else { return ScipAnswer {} }
+    if st.len > SCIP_INDEX_BYTES { return ScipAnswer { note: .Some("SCIP index is too large (${st.len} bytes, limit $SCIP_INDEX_BYTES)") } }
+    if query.dirty { return ScipAnswer { note: .Some("SCIP index does not cover unsaved edits") } }
+    let stale = ScipAnswer { note: .Some("SCIP index is older than this file") }
+    let .Some((full, src)) = scip_file(checkout, source) else { return stale }
+    if src.modified.ns > st.modified.ns { return stale }
+    let unreadable = ScipAnswer { note: .Some("SCIP index could not be read") }
+    let bytes = read_capped(path, st.len + 1) ?? return unreadable
+    if bytes.len() != st.len { return unreadable }
+    let (sites, cut, selected) = scip_lookup(bytes, source, full, symbol, std.num.min(limit, MAX_SEARCH_RESULTS), query) catch {
+        ScipError.Malformed => return unreadable
+        ScipError.Budget => return ScipAnswer { found: SearchResults { truncated: true }, note: .Some("SCIP index exceeds lookup budget") }
+    }
+    scip_candidates(checkout, sites, st.modified.ns, selected, cut)
+}

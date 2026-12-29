@@ -1,0 +1,58 @@
+namespace files
+
+priv const MAX_EXPORT_NODES: u64 = 2_000
+
+priv fn graph_label(node: proto.GraphNode) -> str {
+    match node.kind {
+        .File => node.path.clone()
+        .ExternalCall => "${node.name} (external)"
+        .Class | .Function | .Variable => "${node.path}:${node.line} ${node.name}"
+    }
+}
+
+priv fn edge_label(kind: str) -> str {
+    match kind {
+        "calls" => "Calls"
+        "imports" => "Imports"
+        "uses" => "Uses"
+        "inherits" => "Inherits"
+        "declares" => "Declares"
+        "defines" => "Defines"
+        _ => ""
+    }
+}
+
+pub fn CodeGraph.export_text(g: CodeGraph, format: proto.GraphFormat) -> str {
+    let kept = std.num.min(g.nodes.len(), MAX_EXPORT_NODES)
+    let out = match format {
+        .Dot => "digraph codebase {\n"
+        .Mermaid => "flowchart LR\n"
+    }
+    for i in 0..kept {
+        let label = graph_label(g.nodes[i]).replace("\r", " ").replace("\n", " ")
+        match format {
+            .Dot => {
+                let escaped = label.replace("\\", "\\\\").replace("\"", "\\\"")
+                out.push("  n$i [label=\"$escaped\"];\n")
+            }
+            .Mermaid => {
+                let escaped = label.replace("\"", "#quot;")
+                out.push("  n$i[\"$escaped\"]\n")
+            }
+        }
+    }
+    for edge in g.edges {
+        if edge.from >= kept || edge.to >= kept { continue }
+        let name = edge_label(edge.kind)
+        match format {
+            .Dot => out.push("  n${edge.from} -> n${edge.to} [label=\"$name\"];\n")
+            .Mermaid => out.push("  n${edge.from} -->|$name| n${edge.to}\n")
+        }
+    }
+    if g.nodes.len() > kept {
+        let comment = if format == .Dot { "//" } else { "%%" }
+        out.push("  $comment ${g.nodes.len() - kept} node(s) left out past $kept\n")
+    }
+    if format == .Dot { out.push("}\n") }
+    out
+}

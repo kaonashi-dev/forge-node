@@ -1,0 +1,109 @@
+namespace daemon
+
+priv const CROSS_PROJECTS: u64 = 4
+priv const CROSS_SELECTORS: u64 = 32
+priv const CROSS_CALLEES: u64 = 256
+
+priv fn cross_names(functions: [review.GraphFunction], mut notes: Vec<str>) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let remaining: u64 = 32768
+    for function in functions {
+        for node in function.callees {
+            if node.kind != .ExternalCall || names.contains(node.name) { continue }
+            if names.len() == CROSS_CALLEES || node.name.len() > remaining {
+                notes.push("cross-repo: external calls past the lookup budget were left out")
+                return names
+            }
+            remaining -= node.name.len()
+            let _ = names.insert(node.name.clone())
+        }
+    }
+    names
+}
+
+priv fn cross_targets(root: str, repos: [str], projects: [(str, str)], mut notes: Vec<str>) -> Vec<u64> needs { std.sys.Fs } {
+    let by_name: Map<str, u64> = Map.new()
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..projects.len() {
+        if projects[i].1 == root { continue }
+        if !by_name.contains(projects[i].0) { by_name.insert(projects[i].0.clone(), i) }
+        by_path.insert(projects[i].1.clone(), i)
+    }
+    let targets: Vec<u64> = []
+    if repos.len() > CROSS_SELECTORS { notes.push("cross-repo: only the first $CROSS_SELECTORS entries were checked") }
+    for i in 0..std.num.min(repos.len(), CROSS_SELECTORS) {
+        let repo = repos[i]
+        let found = by_name.lookup(repo)
+        if found.is_none() && !repo.is_empty() {
+            let path = if repo.starts_with("/") { repo.clone() } else { std.path.join(root, repo) }
+            if (try std.sys.Fs.resolve(path)) is .Ok(full) { found = by_path.lookup(full) }
+        }
+        let .Some(index) = found else {
+            notes.push("cross-repo repo '${review.clip(repo, 256)}' not found")
+            continue
+        }
+        if targets.contains(index) { continue }
+        if targets.len() == CROSS_PROJECTS {
+            notes.push("cross-repo: only the first $CROSS_PROJECTS registered projects were searched")
+            break
+        }
+        targets.push(index)
+    }
+    targets
+}
+
+priv fn cross_excluded(path: str, redactor: review.Redactor, ignores: [review.Glob]) -> bool {
+    if redactor.excluded_path(path, []) { return true }
+    for pattern in ignores { if pattern.matches_any_case(path) { return true } }
+    false
+}
+
+/// `projects` is the daemon's snapshot of registered (name, canonical root) pairs.
+pub fn cross_signatures(root: str, repos: [str], projects: [(str, str)], functions: [review.GraphFunction], mut notes: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if repos.is_empty() { return [] }
+    let names = cross_names(functions, mut notes)
+    let targets = cross_targets(root, repos, projects, mut notes)
+    if names.is_empty() || targets.is_empty() { return [] }
+    let redactor = review.Redactor.new()
+    let matches: Map<str, Vec<str>> = Map.new()
+    let remaining: u64 = 32768
+    for index in targets {
+        let (name, path) = projects[index]
+        let repo = review.clip(name, 256)
+        if (std.sys.Fs.resolve(path) ?? "") != path {
+            notes.push("cross-repo repo '$repo' has no graph")
+            continue
+        }
+        let source = ReviewSource { root: path.clone() }
+        let (config, _) = source.config()
+        if !config.graph.enabled {
+            notes.push("cross-repo repo '$repo' has no graph")
+            continue
+        }
+        let ignores = review.compile_globs(config.ignore)
+        let .Ok((nodes, partial)) = try files.checkout_signatures(path, names) { file => cross_excluded(file, redactor, ignores) } else {
+            notes.push("cross-repo repo '$repo' has no graph")
+            continue
+        }
+        if partial { notes.push("cross-repo repo '$repo' has a partial graph") }
+        for node in nodes {
+            let size = repo.len() + node.path.len() + node.name.len() + node.signature.len() + 4
+            if size > remaining {
+                notes.push("cross-repo: signatures past the lookup budget were left out")
+                remaining = 0
+                break
+            }
+            remaining -= size
+            let line = "$repo ${node.path} ${node.name} ${node.signature}"
+            if !(matches.modify(node.name) { lines => lines.push(line.clone()) }) {
+                matches.insert(node.name.clone(), [line])
+            }
+        }
+        if remaining == 0 { break }
+    }
+    let result: Vec<str> = []
+    for name in names.items_view() {
+        if move matches.remove(name) is .Some(lines) { result.append_move(move lines) }
+    }
+    result
+}

@@ -1,0 +1,93 @@
+namespace files
+
+priv fn definition_marker(text: str, at: u64, marker: str) -> bool {
+    if at + marker.len() > text.len() { return false }
+    for i in 0..marker.len() {
+        if text.byte(at + i) != marker.byte(i) { return false }
+    }
+    true
+}
+
+priv fn definition_comment(language: Language, text: str, at: u64) -> Option<u64> {
+    for pair in language.block_comments {
+        if !definition_marker(text, at, pair.0) { continue }
+        let i = at + pair.0.len()
+        let depth: u64 = 1
+        while i < text.len() {
+            if definition_marker(text, i, pair.1) {
+                depth -= 1
+                i += pair.1.len()
+                if depth == 0 { return .Some(i) }
+            } else if language.id == "rust" && definition_marker(text, i, pair.0) {
+                depth += 1
+                i += pair.0.len()
+            } else { i += 1 }
+        }
+        return .Some(i)
+    }
+    for marker in language.line_comments {
+        if definition_marker(text, at, marker) { return .Some(grep_find_byte(text, '\n', at) ?? text.len()) }
+    }
+    .None
+}
+
+priv fn definition_literal(language: Language, text: str, at: u64) -> Option<u64> {
+    let b = text.byte(at)
+    if language.id == "rust" {
+        if b == 'r' {
+            let open = at + 1
+            while open < text.len() && text.byte(open) == '#' { open += 1 }
+            if open == text.len() || text.byte(open) != '"' { return .None }
+            let end = "\"${text[at + 1..open]}"
+            let .Ok(i) = try text.find_from(end, open + 1) else { return .Some(text.len()) }
+            return .Some(i + end.len())
+        }
+        if b == '\'' && at + 1 < text.len() && text.byte(at + 1) != '\\' {
+            let next = at + 2
+            while next < text.len() && (text.byte(next) & 192) == 128 { next += 1 }
+            if next < text.len() && text.byte(next) == '\'' { return .Some(next + 1) }
+            return .None
+        }
+    }
+    if b != '"' && b != '\'' && b != '`' { return .None }
+    if !language.quotes.contains(text[at..at + 1]) && !(language.id == "rust" && b == '\'') { return .None }
+    let triple = at + 2 < text.len() && text.byte(at + 1) == b && text.byte(at + 2) == b
+    let width: u64 = if triple { 3 } else { 1 }
+    let multiline = triple || b == '`' || language.id == "rust" || language.id == "php"
+    let i = at + width
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\n' && !multiline { break }
+        if c == b && (!triple || (i + 2 < text.len() && text.byte(i + 1) == b && text.byte(i + 2) == b)) {
+            return .Some(i + width)
+        }
+        if c == '\\' && i + 1 < text.len() && !(b == '`' && language.id == "go") { i += 1 }
+        i += 1
+    }
+    .Some(i)
+}
+
+/// Preserve byte offsets and line breaks so matches can be projected onto the original text.
+priv fn mask_definitions(language: Language, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let end: Option<u64> = match b {
+            '/' | '-' | '#' | ';' | '{' => definition_comment(language, text, i)
+            '"' | '\'' | '`' | 'r' => definition_literal(language, text, i)
+            _ => .None
+        }
+        if end is .Some(stop) {
+            while i < stop {
+                let c = text.byte(i)
+                out.push_byte(if c == '\n' || c == '\r' { c } else { ' ' })
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}

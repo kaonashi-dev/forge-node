@@ -1,0 +1,214 @@
+namespace files
+
+priv fn declaration_keyword(word: str) -> bool {
+    match word {
+        "fn" | "func" | "function" | "function*" | "class" | "struct" | "enum" | "trait" | "interface" | "impl" | "type" | "typedef" => true
+        "def" | "defp" | "defmodule" | "defmacro" | "defprotocol" | "fun" | "typealias" | "defn" | "mod" | "module" | "namespace" => true
+        "union" | "macro_rules!" | "record" | "object" | "protocol" | "extension" | "actor" | "mixin" | "sub" | "proc" => true
+        _ => word.starts_with("impl<")
+    }
+}
+
+priv fn declaration_modifier(word: str) -> bool {
+    match word {
+        "pub" | "priv" | "export" | "default" | "async" | "public" | "private" | "protected" | "internal" | "override" | "final" => true
+        "abstract" | "readonly" | "static" | "declare" | "virtual" | "inline" | "extern" | "unsafe" | "get" | "set" | "suspend" => true
+        "operator" | "infix" | "tailrec" | "expect" | "actual" | "open" | "sealed" | "data" | "lateinit" | "external" => true
+        "synchronized" | "native" | "explicit" | "constexpr" | "accessor" | "*" => true
+        _ => false
+    }
+}
+
+priv fn declaration_assignment(rest: str) -> bool {
+    rest.starts_with("=") && !rest.starts_with("==") && !rest.starts_with("=>") && !rest.starts_with("=~")
+}
+
+priv fn definition_signature(tail: str) -> Option<str> {
+    let depth: u64 = 0
+    let angles: u64 = 0
+    let lines: u64 = 0
+    let closed = false
+    let cap = tail.floor_char_boundary(std.num.min(tail.len(), DEFINITION_SIGNATURE_BYTES))
+    for i in 0..cap {
+        let b = tail.byte(i)
+        if b == '\n' {
+            lines += 1
+            if lines > 12 { return .None }
+        }
+        if std.text.is_ascii_space(b) { continue }
+        if closed { return .Some(tail[i..tail.floor_char_boundary(std.num.min(i + 32, cap))].clone()) }
+        if angles > 0 {
+            if b == '<' { angles += 1 }
+            if b == '>' && tail.byte(i - 1) != '=' { angles -= 1 }
+        } else if b == '(' { depth += 1 }
+        else if b == ')' && depth > 0 {
+            depth -= 1
+            closed = depth == 0
+        } else if depth == 0 {
+            if b == '<' { angles += 1 } else if b != '?' { return .None }
+        }
+    }
+    .None
+}
+
+priv fn typed_prefix(head: str) -> bool {
+    let words = std.text.words_views(head)
+    if words.is_empty() { return false }
+    match words[0] {
+        "return" | "new" | "else" | "throw" | "case" | "goto" | "delete" | "await" | "yield" | "typeof" | "sizeof" | "alignof" => return false
+        "if" | "while" | "for" | "foreach" | "switch" | "do" | "using" | "lock" | "print" | "echo" | "assert" | "not" | "and" | "or" => return false
+        "in" | "is" | "as" | "when" | "co_return" | "co_yield" | "co_await" | "import" | "package" | "export" | "static_assert" => return false
+        "defer" | "break" | "continue" | "fixed" | "checked" | "unchecked" | "throws" | "extends" | "implements" | "instanceof" => return false
+        _ => {}
+    }
+    let depth: u64 = 0
+    for i in 0..head.len() {
+        let b = head.byte(i)
+        if definition_word(b, "") || std.text.is_ascii_space(b) { continue }
+        match b {
+            '<' => depth += 1
+            '>' => { if depth == 0 { return false } else { depth -= 1 } }
+            ',' => { if depth == 0 { return false } }
+            ':' => { if !head.contains("::") { return false } }
+            '*' | '&' | '[' | ']' | '?' => {}
+            _ => return false
+        }
+    }
+    depth == 0
+}
+
+priv fn definition_method(family: str, typed: bool, body: DefinitionBody, head: str, rest: str, tail: str) -> Option<DefinitionKind> {
+    let call = rest.starts_with("(") || rest.starts_with("<") || rest.starts_with("?")
+    if !typed && !(family == "typescript" || family == "shell") { return .None }
+    if !call && !typed { return .None }
+    let prefix = head.clone()
+    if family == "typescript" && prefix.ends_with("#") { prefix = prefix[..prefix.len() - 1].trim_end() }
+    if family == "c" {
+        while prefix.ends_with("::") {
+            let end = prefix.len() - 2
+            while end > 0 && definition_word(prefix.byte(end - 1), family) { end -= 1 }
+            prefix = prefix[..end].trim_end()
+        }
+    }
+    let bare = true
+    for word in std.text.words_views(prefix) {
+        if !declaration_modifier(word) { bare = false }
+    }
+    if !bare && (!typed || !typed_prefix(prefix)) { return .None }
+    if !call {
+        if bare || !(declaration_assignment(rest) || rest.starts_with(";") || rest.starts_with(",") || rest.starts_with("[")) { return .None }
+        return if body is .Class | .Struct | .Typedef { .Some(.Member) } else { .Some(.Binding) }
+    }
+    if typed && body is .Block { return .None }
+    let .Some(suffix) = definition_signature(tail) else { return .None }
+    if typed && suffix.starts_with(";") {
+        if !bare || body is .Class | .Struct { return .Some(.Head) }
+        return .None
+    }
+    if suffix.starts_with("{") || suffix.starts_with(":") || (family == "shell" && suffix.starts_with("(")) {
+        return if bare { .Some(.Head) } else { .Some(.Keyword) }
+    }
+    if typed {
+        for mark in ["=>", "throws", "const", "override", "noexcept", "->", "where", "async", "sync", "requires", "final", "=", "&", "__attribute__"] {
+            if suffix.starts_with(mark) { return if bare { .Some(.Head) } else { .Some(.Keyword) } }
+        }
+    }
+    .None
+}
+
+priv fn dialect_declaration(family: str, body: DefinitionBody, scope: DefinitionScope, head: str, rest: str, code: str, at: u64) -> Option<DefinitionKind> {
+    let assigns = declaration_assignment(rest)
+    match family {
+        "python" | "ruby" => {
+            let annotation = family == "python" && rest.starts_with(":") && !rest.starts_with(":=")
+            if (assigns || annotation) && scope.brackets == 0 && !(body is .Block) {
+                if head.is_empty() { return .Some(.Binding) }
+                if head == "self." || head == "cls." { return .Some(.Member) }
+            }
+        }
+        "kotlin" => {
+            if head.contains("=") || head.contains(";") || head.contains("{") || head.contains("(") || head.contains(")") { return .None }
+            if rest.starts_with("(") || rest.starts_with(":") || assigns {
+                for word in std.text.words_views(head) {
+                    if declaration_modifier(word) { continue }
+                    if word == "fun" { return .Some(.Keyword) }
+                    if word == "val" || word == "var" { return .Some(.Binding) }
+                    break
+                }
+            }
+        }
+        "go" => {
+            if head.starts_with("func (") && head.ends_with(")") && rest.starts_with("(") { return .Some(.Keyword) }
+            if (code.find(":=") ?? 0) > at && !head.contains(".") { return .Some(.Binding) }
+            if head.is_empty() && body is .Class && rest.starts_with("(") { return .Some(.Head) }
+        }
+        "shell" => {
+            if assigns && scope.brackets == 0 && (head.is_empty() || head == "export" || head == "local" || head == "readonly" || head == "declare" || head == "typeset") { return .Some(.Binding) }
+        }
+        "haskell" => {
+            if (head.is_empty() && rest.starts_with("::")) || head == "data" || head == "newtype" { return .Some(.Keyword) }
+        }
+        "lisp" => {
+            if head.starts_with("(def") || head.starts_with("(cl-def") || head == "(ns" { return .Some(.Keyword) }
+        }
+        "sql" => {
+            let lower = ascii_lower(head)
+            if lower.starts_with("create ") {
+                for word in std.text.words_views(lower) {
+                    match word {
+                        "table" | "view" | "function" | "procedure" | "trigger" | "type" | "schema" | "sequence" | "index" | "domain" => return .Some(.Keyword)
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "prisma" => { if head == "model" || head == "view" { return .Some(.Keyword) } }
+        "c" => {
+            if head == "#define" || head == "# define" || (head == "}" && scope.closed_typedef) || (head.starts_with("typedef ") && rest.starts_with(";")) { return .Some(.Keyword) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn definition_kind(family: str, typed: bool, body: DefinitionBody, scope: DefinitionScope, code: str, at: u64, length: u64, tail: str) -> Option<DefinitionKind> {
+    let head = code[..at].trim()
+    let rest = code[at + length..].trim_start()
+    if head.ends_with("@") || head.starts_with("import ") || head.starts_with("use ") || head.starts_with("pub use ") { return .None }
+    if family == "python" && head.starts_with("from ") { return .None }
+    if family == "typescript" && (head.starts_with("export {") || head.starts_with("export type {") || head.starts_with("export *")) { return .None }
+    if dialect_declaration(family, body, scope, head, rest, code, at) is .Some(kind) { return .Some(kind) }
+    let words = std.text.words_views(head)
+    let last: view str = if words.is_empty() { "" } else { words[words.len() - 1] }
+    if declaration_keyword(last) { return .Some(.Keyword) }
+    if words.len() > 1 {
+        let prior = words[words.len() - 2].clone()
+        if last == "mut" && (prior == "let" || prior == "static") { return .Some(.Binding) }
+        if (last.ends_with(".") || last.ends_with(":")) && (prior == "def" || prior == "function" || prior == "fun" || prior == "fn") { return .Some(.Keyword) }
+        if last == "*" && prior == "function" { return .Some(.Keyword) }
+    }
+    if !rest.starts_with("(") && !rest.starts_with("<") {
+        match last {
+            "const" | "let" | "var" | "static" | "val" | "local" | "final" => return .Some(.Binding)
+            _ => {}
+        }
+    }
+    let field = head.is_empty() || head.ends_with("{") || head.ends_with(",")
+    if body is .Enum && (field || head == "case" || (head.starts_with("#[") && head.ends_with("]"))) {
+        if rest.is_empty() || rest.starts_with(",") || rest.starts_with("(") || rest.starts_with("{") || rest.starts_with("}") || rest.starts_with(";") || declaration_assignment(rest) { return .Some(.Keyword) }
+    }
+    if body is .Struct {
+        if (family == "rust" || family == "blood") && (field || last == "pub" || last == "priv" || last.starts_with("pub(")) && rest.starts_with(":") && !rest.starts_with("::") { return .Some(.Member) }
+        if (family == "go" || family == "prisma") && head.is_empty() && !rest.is_empty() { return .Some(.Member) }
+    }
+    if body is .Class && (family == "typescript" || family == "php") {
+        let prop = if rest.starts_with("?") || rest.starts_with("!") { rest[1..].trim_start() } else { rest.clone() }
+        if prop.is_empty() || prop.starts_with(":") || prop.starts_with(";") || declaration_assignment(prop) {
+            for word in words {
+                if !declaration_modifier(word) && word != "#" && word != "var" { return .None }
+            }
+            return .Some(.Member)
+        }
+    }
+    definition_method(family, typed, body, head, rest, tail)
+}

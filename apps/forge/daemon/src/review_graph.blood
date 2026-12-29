@@ -1,0 +1,129 @@
+namespace daemon
+
+priv struct ReviewGraph {
+    checkout: Option<files.IndexedCheckout> = .None
+    functions: Vec<review.GraphFunction> = []
+    diagrams: Vec<proto.Diagram> = []
+}
+
+priv fn graph_notes(stats: proto.GraphStats, label: str, mut notes: Vec<str>) {
+    if !stats.skipped.is_empty() { notes.push("$label: skipped ${stats.skipped.len()} source files") }
+    for note in stats.notes { notes.push("$label: $note") }
+}
+
+priv fn review_graph(input: PackInput, resolved: review.Resolved, r: review.Redactor, included: Vec<proto.DiffFile>, mut notes: Vec<str>) -> ReviewGraph needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let result = ReviewGraph {}
+    if !resolved.graph.enabled { return result }
+    match try files.index_checkout(input.root, files.CheckoutIndex {}) {
+        .Ok(indexed) => {
+            graph_notes(indexed.stats, "Checkout graph", mut notes)
+            result.checkout = .Some(move indexed)
+        }
+        .Err(e) => notes.push("Checkout graph unavailable: ${r.redact(fs_error_text(e)).0}")
+    }
+    if included.is_empty() { return result }
+    if input.meta.pull_request.is_some() {
+        let paths = [file.path.clone() for file in included]
+        match try files.revision_graph(input.root, input.meta.head_oid, paths) {
+            .Ok(pair) => {
+                graph_notes(pair.1, "Pull request graph", mut notes)
+                let (functions, diagrams) = graph_context(pair.0, included, r, resolved.ignore, mut notes)
+                result.functions = move functions
+                result.diagrams = move diagrams
+            }
+            .Err(e) => notes.push("Pull request graph unavailable: ${r.redact(fs_error_text(e)).0}")
+        }
+    } else if result.checkout is .Some(graph) {
+        let (functions, diagrams) = graph_context(graph.graph, included, r, resolved.ignore, mut notes)
+        result.functions = move functions
+        result.diagrams = move diagrams
+    }
+    move result
+}
+
+priv const REVIEW_FUNCTION_LIMIT: u64 = 512
+priv const REVIEW_NEIGHBOR_LIMIT: u64 = 8192
+
+// Graph nodes have start lines only. As in diagram generation, the next declaration bounds a function.
+priv fn changed_nodes(graph: files.CodeGraph, included: [proto.DiffFile], mut notes: Vec<str>) -> Vec<u64> {
+    let declarations = Map.new<str, Vec<u64>>()
+    for file in included { declarations.insert(file.path.clone(), []) }
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i]
+        if node.kind == .Function { let _ = declarations.modify(node.path) { ids => ids.push(i) } }
+    }
+    let changed: Vec<u64> = []
+    for file in included {
+        let .Some(ids) = declarations.get_view(file.path) else { continue }
+        if ids.is_empty() { continue }
+        let hunks = review.hunks(file.patch)
+        let h: u64 = 0
+        let i: u64 = 0
+        while i < ids.len() {
+            let first = i
+            let line = graph.nodes[ids[i]].line
+            while i < ids.len() && graph.nodes[ids[i]].line == line { i += 1 }
+            while h < hunks.len() && hunks[h].1 < line { h += 1 }
+            if h == hunks.len() { break }
+            if i < ids.len() && hunks[h].0 >= graph.nodes[ids[i]].line { continue }
+            for j in first..i {
+                if changed.len() == REVIEW_FUNCTION_LIMIT {
+                    notes.push("Graph: only the first $REVIEW_FUNCTION_LIMIT changed functions were examined")
+                    return changed
+                }
+                changed.push(ids[j])
+            }
+        }
+    }
+    changed
+}
+
+priv fn graph_context(graph: files.CodeGraph, included: Vec<proto.DiffFile>, r: review.Redactor, ignore: [str], mut notes: Vec<str>) -> (Vec<review.GraphFunction>, Vec<proto.Diagram>) {
+    let ignored = Set.new<str>()
+    let globs = review.compile_globs(ignore)
+    for node in graph.nodes {
+        if node.kind == .File && (r.excluded_path(node.path, []) || globs.any({ g => g.matches_any_case(node.path) })) {
+            let _ = ignored.insert(node.path.clone())
+        }
+    }
+    let functions: Vec<review.GraphFunction> = []
+    let rank = Map.new<u64, u64>()
+    for id in changed_nodes(graph, included, mut notes) {
+        let node = graph.nodes[id]
+        rank.insert(id, functions.len())
+        functions.push(review.GraphFunction { path: node.path.clone(), line: node.line, name: node.name.clone() })
+    }
+    let left = REVIEW_NEIGHBOR_LIMIT
+    for edge in graph.edges {
+        if edge.kind != "calls" || edge.from == edge.to { continue }
+        if left < 2 { notes.push("Graph: call relationships exceed the review budget; results are partial"); break }
+        if rank.lookup(edge.to) is .Some(at) && graph.nodes.get_view(edge.from) is .Some(caller) && !ignored.contains(caller.path) {
+            functions[at].callers.push(caller.to_owned())
+            left -= 1
+        }
+        if rank.lookup(edge.from) is .Some(at) && graph.nodes.get_view(edge.to) is .Some(callee) && !ignored.contains(callee.path) {
+            functions[at].callees.push(callee.to_owned())
+            left -= 1
+        }
+    }
+    for f in mut functions { f.callees.sort_by { a, b => (a.kind == .ExternalCall).cmp(b.kind == .ExternalCall) } }
+    let diagrams: Vec<proto.Diagram> = []
+    for diagram in move files.review_diagrams(graph, included) {
+        if diagram.nodes.len() > 128 || diagram.edges.len() > 256 {
+            notes.push("Graph: omitted an oversized diagram")
+            continue
+        }
+        if diagram.nodes.any({ n => ignored.contains(n.id) }) { continue }
+        for node in mut diagram.nodes {
+            node.id = r.redact(node.id).0
+            node.label = r.redact(node.label).0
+        }
+        for edge in mut diagram.edges {
+            edge.from = r.redact(edge.from).0
+            edge.to = r.redact(edge.to).0
+            edge.label = r.redact(edge.label).0
+        }
+        diagrams.push(move diagram)
+    }
+    (move functions, move diagrams)
+}

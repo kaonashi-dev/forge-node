@@ -35,6 +35,9 @@ pub linear enum Job {
     EditorOpen { reply: Option<Reply>, workspace_id: proto.Id, root: str, path: str, line: Option<u32>, read_only: bool, autosave: bool, program: EditorProgram, reveal: Option<EditorReveal> }
     EditorSave { session_id: proto.Id, request_id: u64, root: str, path: str, text: str, expected: str }
     EditorRead { session_id: proto.Id, root: str, path: str, purpose: EditorReadFor }
+    Definition(DefinitionLookup)
+    Graph(GraphWork)
+    Diagram { reply: Reply, workspace: proto.Id, root: str, base: str, head: str, kind: proto.DiagramKind }
     EditorMarks { session_id: proto.Id, root: str, path: str, lines: u64 }
     EditorHunk { session_id: proto.Id, request_id: u64, root: str, path: str, line: u32 }
     EditorRename { reply: Reply, workspace_id: proto.Id, root: str, from: str, to: str, editors: Vec<(proto.Id, str)> }
@@ -80,6 +83,8 @@ pub linear enum Done {
     EditorOpened { reply: Option<Reply>, workspace_id: proto.Id, opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, reveal: Option<EditorReveal> }
     EditorSaved { session_id: proto.Id, request_id: u64, path: str, text: str, outcome: SaveOutcome }
     EditorRead { session_id: proto.Id, path: str, purpose: EditorReadFor, read: DiskRead }
+    Definition { lookup: DefinitionLookup, answer: editor_wire.DaemonMessage }
+    Graph(GraphResult)
     EditorMarks { session_id: proto.Id, path: str, marks: Option<Vec<editor_wire.WireMark>> }
     EditorHunk { session_id: proto.Id, request_id: u64, hunk: Option<git.Hunk> }
     EditorRenamed { reply: Reply, workspace_id: proto.Id, from: str, to: str, result: Result<Vec<(proto.Id, str)>, proto.ProtocolError> }
@@ -271,6 +276,12 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
             .EditorSaved { session_id, request_id, path, text, outcome }
         }
         .EditorRead { session_id, root, path, purpose } => .EditorRead { session_id, path: path.clone(), purpose, read: read_editor_disk(root, path) }
+        .Definition(lookup) => {
+            let answer = lookup.resolve()
+            .Definition { lookup, answer }
+        }
+        .Graph(work) => .Graph(run_graph(move work))
+        .Diagram { reply, workspace, root, base, head, kind } => .Answered { reply, workspace_id: workspace, body: try review_diagram(workspace, root, base, head, kind), changed: [] }
         .EditorMarks { session_id, root, path, lines } => .EditorMarks { session_id, path: path.clone(), marks: read_editor_marks(root, path, lines) }
         .EditorHunk { session_id, request_id, root, path, line } => {
             let hunk: Option<git.Hunk> = match (try git.file_hunk(root, path, line)) { .Ok(h) => h, .Err(_) => .None }
@@ -335,6 +346,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
             let _ = child.close()
         }
         .Discard { child } => { let _ = child.kill_and_close() }
+        .Definition(_) | .Graph(_) | .Diagram { .. } => {}
         .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } | .Agents { .. } => {}
         .Git(_) => {}
         .Worktree(_) => {}
@@ -351,6 +363,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
 
 pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
     match move done {
+        .Definition { .. } | .Graph(_) => {}
         .Spawned { child, .. } => match move child {
             .Ok(c) => { let _ = c.kill_and_close() }
             .Err(_) => {}

@@ -1,0 +1,64 @@
+namespace files
+
+priv const CACHE_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn graph_dir(root: str, create: bool) -> str needs { std.sys.Fs } fails { FsError } {
+    let dir = canonicalize_root(root)?
+    for part in [".forge", "review", "graph"] {
+        dir = path_join(dir, part)
+        let st = std.sys.Fs.lstat(dir) catch {
+            e => {
+                if !create || !(e.kind is .NotFound) { fail FsError.Io(e) }
+                std.sys.Fs.create_dir_mode(dir, 0o700) catch { err => fail FsError.Io(err) }
+                continue
+            }
+        }
+        if !(st.kind is .Dir) { fail FsError.EscapesWorkspace(dir) }
+    }
+    dir
+}
+
+priv fn ignore_graph_dir(path: str) needs { std.sys.Fs } fails { FsError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch {
+        e => {
+            if e.kind is .Exists { return }
+            fail FsError.Io(e)
+        }
+    }
+    errdefer { remove_quiet(path) }
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("*\n"))
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) { fail FsError.Io(e) }
+    if closed is .Err(e) { fail FsError.Io(e) }
+}
+
+pub fn write_graph_cache(root: str, graph: CodeGraph, oid: str) needs { std.sys.Fs } fails { FsError } {
+    let bytes = encode_graph_cache(graph, oid)?
+    let dir = graph_dir(root, true)?
+    ignore_graph_dir(path_join(dir, ".gitignore"))?
+    let path = path_join(dir, "cache.bin")
+    let staged = std.sys.AtomicFile.create(path, 0o600) catch { e => fail FsError.Io(e) }
+    if (try staged.write_all(bytes)) is .Err(e) {
+        std.sys.AtomicFile.abort(move staged)
+        fail FsError.Io(e)
+    }
+    std.sys.AtomicFile.commit(move staged) catch { e => fail FsError.Io(e) }
+}
+
+pub fn read_graph_cache(root: str, oid: str) -> CodeGraph needs { std.sys.Fs } fails { FsError } {
+    let path = path_join(graph_dir(root, false)?, "cache.bin")
+    let st = std.sys.Fs.lstat(path) catch { e => fail FsError.Io(e) }
+    if !(st.kind is .File) { fail FsError.NotAFile(path) }
+    if st.len > CACHE_BYTES { fail FsError.TooLarge { size: st.len, limit: CACHE_BYTES } }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail FsError.Io(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd) catch { e => fail FsError.Io(e) }
+    if !(opened.kind is .File) || opened.file_id() != st.file_id() { fail FsError.NotAFile(path) }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= CACHE_BYTES {
+        let n = std.sys.Fs.read_some_max(fd, mut buf, CACHE_BYTES + 1 - buf.len()) catch { e => fail FsError.Io(e) }
+        if n == 0 { break }
+    }
+    if buf.len() > CACHE_BYTES { fail FsError.TooLarge { size: buf.len(), limit: CACHE_BYTES } }
+    decode_graph_cache(std.bytes.Bytes.into_vec(move buf), oid)?
+}

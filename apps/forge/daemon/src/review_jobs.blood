@@ -87,6 +87,17 @@ pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std
             if core.review_cancelled(plan.run.id) { return core.discard_review(move plan) }
             match move batch {
                 .Ok(b) => {
+                    let workspace = plan.run.workspace_id
+                    if core.workspaces.contains(workspace) && !core.indexing.contains(workspace) {
+                        if move std.mem.replace(mut b.checkout, .None) is .Some(indexed) {
+                            let _ = core.install_graph(workspace, move indexed)
+                        }
+                    }
+                    if b.architecture is .Some(text) && core.projects.contains(plan.project) {
+                        if (try core.reviews.set_kb_entry(plan.project.text(), review.ARCHITECTURE, text, store.KB_DAEMON, review_time())) is .Err(e) {
+                            plan.run.coverage.notes.push("Could not store architecture.md: ${e.text()}")
+                        }
+                    }
                     let deadline = std.sys.Clock.now() + plan.budget
                     core.launch_reviewers(ReviewWait { plan, batch: b, deadline })
                 }

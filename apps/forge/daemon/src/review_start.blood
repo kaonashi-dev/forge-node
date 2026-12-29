@@ -108,6 +108,11 @@ pub fn Core.begin_review(mut core: Core, move owner: ReviewOwner, move ask: Revi
         request, files: [], parallel: if parallel { .Some(size) } else { .None }, kb, kb_enabled: core.config.bool_at("review.kb_enabled")
         instructions: core.config.str_at("review.instructions"), skills: core.config.strs_at("review.skills"), skill_tool: style.skill_tool.clone()
     }
+    if core.config.bool_at("review.cross_repo_enabled") {
+        for p in core.projects.values_view() {
+            if p.id != project { input.projects.push((p.name.clone(), p.root_path.clone())) }
+        }
+    }
     if pr.is_none() && core.spec_approved_for(workspace) is .Some(spec) {
         input.approved_spec = spec.prose.clone()
         input.spec_risks = spec.risks.clone()

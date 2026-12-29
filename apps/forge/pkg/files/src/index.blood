@@ -1,0 +1,101 @@
+namespace files
+
+priv const INDEX_FILE_LIMIT: u64 = 2048
+priv const INDEX_BYTE_LIMIT: u64 = 16 * 1024 * 1024
+priv const INDEX_SOURCE_LIMIT: u64 = 512 * 1024
+
+pub struct CheckoutIndex {
+    pub oid: str = ""
+    pub paths: Map<str, (str, SourceSymbols)> = Map.new()
+}
+
+pub struct IndexedCheckout {
+    pub graph: CodeGraph
+    pub stats: proto.GraphStats
+    pub index: CheckoutIndex
+}
+
+priv fn committed_changes(root: str, before: str, head: str) -> Option<Set<str>> needs { std.sys.Process, std.sys.Env } {
+    let paths: Set<str> = Set.new()
+    if before == head { return .Some(move paths) }
+    if before.is_empty() || head.is_empty() { return .None }
+    let .Ok(out) = try git.run_git_bounded(root, ["diff", "--no-renames", "--name-only", "-z", before.clone(), head.clone(), "--"], 1024 * 1024) else { return .None }
+    if !out.success() { return .None }
+    for path in move out.stdout.split("\u{0}") { let _ = paths.insert(move path) }
+    .Some(move paths)
+}
+
+pub fn index_checkout(root: str, move previous: CheckoutIndex) -> IndexedCheckout needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { FsError } {
+    let head = git.head_commit(root) ?? ""
+    let changed = committed_changes(root, previous.oid, head)
+    let index = CheckoutIndex { oid: head.clone() }
+    let revisions: Map<str, str> = Map.new()
+    let parsed: u32 = 0
+    let tree = list_files(root)?
+    let sources: Vec<SourceSymbols> = []
+    let skipped: Vec<str> = []
+    let remaining = INDEX_BYTE_LIMIT
+    let canonical = canonicalize_root(root)?
+    let omitted = tree.truncated
+    for entry in tree.entries {
+        if entry.ignored || entry.kind != .File || entry.symlink.is_some() || source_dialect(entry.path).is_none() { continue }
+        if sources.len() >= INDEX_FILE_LIMIT || remaining == 0 || skipped.len() >= 256 { omitted = true; break }
+        let .Ok(text) = try index_text(canonical, entry.path, std.num.min(remaining, INDEX_SOURCE_LIMIT)) else {
+            skipped.push(entry.path.clone())
+            continue
+        }
+        remaining -= text.len()
+        let revision = revision_of(text)
+        revisions.insert(entry.path.clone(), revision.clone())
+        if changed is .Some(paths) && !paths.contains(entry.path) {
+            if move previous.paths.remove(entry.path) is .Some(old) {
+                if old.0 == revision {
+                    sources.push(move old.1)
+                    continue
+                }
+            }
+        }
+        parsed += 1
+        sources.push(source_symbols(entry.path, text))
+    }
+    let graph = build_graph(sources)
+    let stats = graph.stats()
+    for source in move sources {
+        let path = source.path.clone()
+        let .Some(revision) = revisions.remove(path) else { continue }
+        index.paths.insert(move path, (move revision, move source))
+    }
+    stats.git_oid = head.clone()
+    stats.parsed = parsed
+    stats.skipped = move skipped
+    if omitted { stats.notes.push("The checkout exceeds the graph budget; results are partial") }
+    if !head.is_empty() && (try write_graph_cache(root, graph, head)) is .Err(e) {
+        stats.notes.push("Could not write cache.bin")
+    }
+    IndexedCheckout { graph, stats, index }
+}
+
+priv fn index_text(root: str, relative: str, limit: u64) -> str needs { std.sys.Fs } fails { FsError } {
+    let path = resolve_inside(root, relative)?
+    let st = stat_follow(path) catch { e => fail FsError.Io(e) }
+    if !(st.kind is .File) || st.len > limit { fail FsError.Unavailable(relative.clone()) }
+    let bytes = read_capped(path, limit + 1) catch { e => fail FsError.Io(e) }
+    if bytes.len() > limit || is_binary(bytes) { fail FsError.Unavailable(relative.clone()) }
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail FsError.Unavailable(relative.clone()) }
+}
+
+pub fn reviewed_graph(root: str, head: str, diff: proto.WorkspaceDiff) -> CodeGraph needs { std.sys.Process, std.sys.Env } fails { FsError } {
+    let paths: Vec<str> = []
+    for file in diff.files {
+        if file.binary || file.status == .Deleted || source_dialect(file.path).is_none() { continue }
+        if paths.len() >= INDEX_FILE_LIMIT { fail FsError.Unavailable("too many changed files for the diagram") }
+        paths.push(file.path.clone())
+    }
+    let blobs = git.read_blobs(root, head, paths, INDEX_SOURCE_LIMIT, INDEX_BYTE_LIMIT)
+    let sources: Vec<SourceSymbols> = []
+    for i in 0..paths.len() {
+        let .Some(text) = blobs[i] else { fail FsError.Unavailable("cannot read reviewed source: ${paths[i]}") }
+        sources.push(source_symbols(paths[i], text))
+    }
+    build_graph(sources)
+}

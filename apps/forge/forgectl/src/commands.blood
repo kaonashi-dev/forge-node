@@ -628,7 +628,7 @@ pub fn command_spec() -> CmdSpec {
                             }
                             CmdSpec {
                                 name: "query"
-                                about: "Ask the graph one question. Without a daemon, reads the checkout's `.forge/review/graph/cache.bin`, refusing one older than `HEAD`"
+                                about: "Query the daemon or a local cache matching the checkout's HEAD."
                                 args: [
                                     ArgSpec { kind: .PosMulti, id: "names", value: "NAMES", help: "The function (or file); two functions for `--path`", required: true, max_values: 2 }
                                     ArgSpec { kind: .Opt, long: "workspace", value: "WORKSPACE" }

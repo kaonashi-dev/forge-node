@@ -1,0 +1,133 @@
+namespace files
+
+priv const CACHE_NODES: u64 = 262144
+priv const CACHE_EDGES: u64 = 524288
+
+priv fn cache_limits(nodes: u64, edges: u64) fails { FsError } {
+    if nodes > CACHE_NODES || edges > CACHE_EDGES { fail FsError.Unavailable("cache.bin exceeds the graph budget") }
+}
+
+// Rust serializes NodeId as a tuple of 16 integers. Within a snapshot only identity matters.
+priv fn write_cache_id(mut w: msgpack.Writer, index: u64) {
+    w.write_array_len(16)
+    for _ in 0..8 { w.write_uint8(0) }
+    for i in 0u64..8 { w.write_uint8(((index >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn cache_edge(kind: str) -> proto.EdgeKind fails { FsError } {
+    match kind {
+        "calls" => .Calls
+        "defines" => .Defines
+        "imports" => .Imports
+        "declares" => .Declares
+        "inherits" => .Inherits
+        "uses" => .Uses
+        _ => fail FsError.Unavailable("invalid graph edge kind")
+    }
+}
+
+priv fn encode_graph_cache(graph: CodeGraph, oid: str) -> Vec<u8> fails { FsError } {
+    cache_limits(graph.nodes.len(), graph.edges.len())?
+    if oid.is_empty() || oid.len() > 64 { fail FsError.Unavailable("invalid graph HEAD") }
+    // Worst-case MessagePack headers, integer widths and short enum/language names.
+    let bound = 96 + graph.nodes.len() * 112 + graph.edges.len() * 64
+    for node in graph.nodes {
+        bound += node.path.len() + node.name.len() + node.signature.len()
+        if bound > CACHE_BYTES { fail FsError.Unavailable("cache.bin exceeds the byte budget") }
+    }
+    pack_graph(graph, oid) catch {
+        msgpack.Error { .. } => fail FsError.Unavailable("cannot encode cache.bin")
+        _ => ?
+    }
+}
+
+priv fn pack_graph(graph: CodeGraph, oid: str) -> Vec<u8> fails { FsError, msgpack.Error } {
+    let w = msgpack.Writer.new()
+    w.write_array_len(3)
+    w.write_str(oid)?
+    w.write_array_len(graph.nodes.len().to_u32())
+    for i in 0..graph.nodes.len() {
+        let node = graph.nodes[i]
+        w.write_array_len(9)
+        write_cache_id(mut w, i)
+        w.write_str(node.kind.wire_name())?
+        w.write_str(node.path)?
+        w.write_str(node.name)?
+        w.write_array_len(2)
+        w.write_uint32(0)
+        w.write_uint32(0)
+        w.write_uint32(node.line)
+        w.write_uint32(node.line)
+        w.write_str(language_for(node.path))?
+        w.write_str(node.signature)?
+    }
+    w.write_array_len(graph.edges.len().to_u32())
+    for edge in graph.edges {
+        if edge.from >= graph.nodes.len() || edge.to >= graph.nodes.len() { fail FsError.Unavailable("invalid graph edge") }
+        w.write_array_len(4)
+        write_cache_id(mut w, edge.from)
+        write_cache_id(mut w, edge.to)
+        w.write_str(cache_edge(edge.kind)?.wire_name())?
+        w.write_uint8(1)
+    }
+    w.finish()
+}
+
+priv fn invalid_cache() -> FsError { FsError.Unavailable("cache.bin is not a graph") }
+
+priv fn read_cache_id(mut r: msgpack.Reader) -> (u64, u64) fails { FsError, msgpack.Error } {
+    if r.read_array_len()? != 16 { fail invalid_cache() }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for _ in 0..8 { hi = (hi << 8) | r.read_uint8()?.to_u64() }
+    for _ in 0..8 { lo = (lo << 8) | r.read_uint8()?.to_u64() }
+    (hi, lo)
+}
+
+priv fn decode_graph_cache(bytes: [u8], oid: str) -> CodeGraph fails { FsError } {
+    unpack_graph(bytes, oid) catch {
+        msgpack.Error { .. } => fail invalid_cache()
+        _ => ?
+    }
+}
+
+priv fn unpack_graph(bytes: [u8], oid: str) -> CodeGraph fails { FsError, msgpack.Error } {
+    let options = msgpack.Options { max_bytes: CACHE_BYTES, max_elements: CACHE_BYTES.to_u32(), max_string_bytes: CACHE_BYTES.to_u32() }
+    let r = msgpack.Reader.with_options(bytes, options)?
+    if r.read_array_len()? != 3 { fail invalid_cache() }
+    if oid.is_empty() || r.read_str()? != oid { fail FsError.Unavailable("cache.bin was built for another HEAD") }
+    let nodes = r.read_array_len()?.to_u64()
+    cache_limits(nodes, 0)?
+    let graph = CodeGraph {}
+    let ids: Map<(u64, u64), u64> = Map.new()
+    for i in 0..nodes {
+        if r.read_array_len()? != 9 { fail invalid_cache() }
+        let id = read_cache_id(mut r)?
+        if ids.contains(id) { fail invalid_cache() }
+        ids.insert(id, i)
+        let .Some(kind) = proto.NodeKind.from_wire(r.read_str()?) else { fail invalid_cache() }
+        let path = r.read_str()?
+        let name = r.read_str()?
+        if r.read_array_len()? != 2 { fail invalid_cache() }
+        let _ = r.read_uint32()?
+        let _ = r.read_uint32()?
+        let line = r.read_uint32()?
+        let _ = r.read_uint32()?
+        let _ = r.read_str()?
+        let signature = r.read_str()?
+        graph.nodes.push(proto.GraphNode { kind, path, name, line, signature })
+    }
+    let edges = r.read_array_len()?.to_u64()
+    cache_limits(nodes, edges)?
+    for _ in 0..edges {
+        if r.read_array_len()? != 4 { fail invalid_cache() }
+        let .Some(from) = ids.lookup(read_cache_id(mut r)?) else { fail invalid_cache() }
+        let .Some(to) = ids.lookup(read_cache_id(mut r)?) else { fail invalid_cache() }
+        let label = r.read_str()?
+        if proto.EdgeKind.from_wire(label).is_none() { fail invalid_cache() }
+        let _ = r.read_uint8()?
+        graph.edges.push(CodeEdge { from, to, kind: ascii_lower(label) })
+    }
+    if r.pos() != bytes.len() { fail invalid_cache() }
+    graph
+}

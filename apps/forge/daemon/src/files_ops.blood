@@ -49,7 +49,7 @@ pub fn Core.file_request(mut core: Core, reply: Reply, workspace_id: proto.Id, m
 
 /// Runs on a worker. Returns the answer and the workspace-relative paths a successful mutation
 /// touched, which every client is told about.
-pub fn run_file_op(workspace_id: proto.Id, root: str, move op: FileOp) -> (Result<proto.Response, proto.ProtocolError>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, files.RenameSys } {
+pub fn run_file_op(workspace_id: proto.Id, root: str, move op: FileOp) -> (Result<proto.Response, proto.ProtocolError>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc, files.RenameSys } {
     let changed: Vec<str> = []
     let body: Result<proto.Response, files.FsError> = try {
         match move op {

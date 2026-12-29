@@ -4,6 +4,7 @@ Package {
     ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../pkg/proto" } }
+        Dep { name: "forge_files", source: .Path { path: "../pkg/files" }, caps: [.Fs, .Process, .Env, .Clock], allow_ffi: true }
         Dep { name: "msgpack", source: .Blood }
         Dep { name: "toml", source: .Blood }
         Dep { name: "forge_git", source: .Path { path: "../pkg/git" }, caps: [.Process, .Env, .Clock, .Fs] }

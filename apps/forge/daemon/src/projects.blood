@@ -385,6 +385,8 @@ priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response,
     core.project_groups.clear()
     core.projects.clear()
     core.workspaces.clear()
+    core.graphs.clear()
+    core.graph_indexes.clear()
     core.sessions.clear()
     core.removing.clear()
     core.status_checks.clear()
@@ -419,6 +421,7 @@ pub fn Core.drop_project(mut core: Core, project_id: proto.Id) -> Result<proto.R
     }
     for id in ws_ids {
         let _ = core.workspaces.remove(id)
+        core.drop_graph(id)
         let _ = core.status_checks.remove(id)
     }
     let _ = core.projects.remove(project_id)

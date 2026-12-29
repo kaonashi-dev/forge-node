@@ -1,0 +1,70 @@
+namespace files
+
+priv const MAX_FLOW_BRANCHES: u64 = 12
+priv const MIN_FLOW_BRANCHES: u64 = 4
+priv const MAX_LABEL_CHARS: u64 = 60
+
+priv fn flow_diagram(g: CodeGraph, changed: Vec<DiagramFile>) -> Option<proto.Diagram> {
+    for file in changed {
+        for decl in file.functions {
+            let flow = flow_of(g.nodes[decl.node].name, file.lines[decl.start..decl.end], file.path.ends_with(".rs"))
+            if flow.is_some() { return flow }
+        }
+    }
+    for file in changed {
+        if !file.functions.is_empty() { continue }
+        let flow = flow_of(file.path, file.lines, file.path.ends_with(".rs"))
+        if flow.is_some() { return flow }
+    }
+    .None
+}
+
+priv fn flow_of(title: str, lines: [DiagramLine], rust: bool) -> Option<proto.Diagram> {
+    let nodes: Vec<proto.DiagramNode> = []
+    let edges: Vec<proto.DiagramEdge> = []
+    let total: u64 = 0
+    for line in lines {
+        let count = flow_branches(line.text, rust)
+        if count == 0 { continue }
+        total += count
+        if nodes.is_empty() { nodes.push(proto.DiagramNode { id: "start", label: title.clone() }) }
+        let id = "l${line.number}"
+        let label = "${line.number}: ${flow_label(line.text)}"
+        edges.push(proto.DiagramEdge { from: nodes[nodes.len() - 1].id.clone(), to: id.clone() })
+        nodes.push(proto.DiagramNode { id, label })
+        if edges.len() == MAX_FLOW_BRANCHES { break }
+    }
+    if total < MIN_FLOW_BRANCHES { return .None }
+    .Some(proto.Diagram { kind: .Flow, title: "Branches in $title", nodes, edges })
+}
+
+priv fn flow_branches(line: str, rust: bool) -> u64 {
+    let end = line.find("//") ?? line.len()
+    let start: u64 = 0
+    let count: u64 = 0
+    for i in 0..end {
+        let b = line.byte(i)
+        if b >= 128 || b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if flow_keyword(line[start..i]) { count += 1 }
+        start = i + 1
+        if rust && b == '=' && start < end && line.byte(start) == '>' { count += 1 }
+        if b != '?' || (i > 0 && line.byte(i - 1) == '?') { continue }
+        if start == end || (line.byte(start) != '.' && line.byte(start) != '?') { count += 1 }
+    }
+    if flow_keyword(line[start..end]) { count += 1 }
+    count
+}
+
+priv fn flow_keyword(word: str) -> bool { word == "if" || word == "elif" || word == "case" }
+
+priv fn flow_label(line: str) -> str {
+    let trimmed = line.trim()
+    let out = ""
+    let count: u64 = 0
+    for c in trimmed.chars() {
+        if count == MAX_LABEL_CHARS { return "$out…" }
+        count += 1
+        if count < MAX_LABEL_CHARS { out.push_scalar(c) }
+    }
+    trimmed
+}

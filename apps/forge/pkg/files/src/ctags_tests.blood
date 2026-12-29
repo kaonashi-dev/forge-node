@@ -1,0 +1,147 @@
+namespace files
+
+priv fn ctags_fixture(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = path_join(dir, name)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n"))?
+    path
+}
+
+test "ctags tags must be definitions of the requested name in the input list" {
+    let allowed: Set<str> = ["a.rs"]
+    let valid = "{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"a.rs\",\"line\":3,\"kind\":\"function\",\"roles\":\"ref,def\"}"
+    let rows: Vec<str> = [
+        "widget: malformed"
+        "{\"_type\":\"ptag\",\"name\":\"widget\",\"path\":\"a.rs\",\"line\":1}"
+        "{\"_type\":\"tag\",\"name\":\"widgets\",\"path\":\"a.rs\",\"line\":1}"
+        "{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"b.rs\",\"line\":1}"
+        "{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"a.rs\",\"line\":1,\"roles\":\"ref\"}"
+        "{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"a.rs\",\"line\":0}"
+        "{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"a.rs\",\"line\":4294967296}"
+        valid.clone()
+        valid.clone()
+        "{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"a.rs\",\"line\":4,\"pattern\":\"/^fn widget()$/\"}"
+    ]
+    let bytes = std.bytes.of_str(std.text.join(rows, "\n"))
+    let all = ctags_parse(bytes, false, allowed, "widget", 2)
+    assert all.matches.len() == 2
+    assert all.matches[0].line == 3
+    assert all.matches[1].text == "fn widget()"
+    assert all.matches[1].column == 4
+    assert !all.truncated
+    assert ctags_parse(bytes, false, allowed, "widget", 1).truncated
+    assert ctags_parse(bytes, true, allowed, "widget", 2).matches.len() == 1
+}
+
+test "ctags columns count UTF-16 units and skip partial words" {
+    assert ctags_word_column("😀 fn widget", "widget") == 7
+    assert ctags_word_column("let widgets = widget();", "widget") == 15
+    assert ctags_word_column("_widget widgeté", "widget") == 0
+    assert ctags_pattern_text("/^  a \\/ b \\\\ widget$/") == "  a / b \\ widget"
+}
+
+test "ctags refuses an unconfigured program, a relative executable and incompatible probes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ctags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let bsd = ctags_fixture(root, "bsd", "echo 'usage: ctags [-BF]' >&2")?
+        let plain = ctags_fixture(root, "plain", "case $1 in --version) echo 'Universal Ctags' ;; *) echo 'regex no json' ;; esac")?
+        for program in ["", "./bsd", bsd.clone(), plain.clone()] {
+            assert (try ctags_definitions(root, "a.rs", "widget", 10, program)) is .Err(.Unavailable(_))
+        }
+        assert ctags_definitions(root, "a.rs", "widget.*", 10, "")?.matches.is_empty()
+        assert ctags_definitions(root, "a.rs", "widget", 0, "")?.matches.is_empty()
+    }
+}
+
+test "ctags sends only nearby word matches and reads original lines in tag order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ctags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = path_join(dir.path(), "repo")
+        fx_mkdir(root, "src")?
+        fx_git_repo(root)?
+        fx_write(root, "src/z.rs", "widget();\n")?
+        fx_write(root, "src/a b.rs", "fn widget() {}\r\npub fn widget() {}\n")?
+        fx_write(root, "lib/other.rs", "widget()")?
+        fx_write(root, "abc.py", "widget()")?
+        fx_write(root, "skip.rs", "widgets")?
+        fx_write(root, "--options=bad", "widget")?
+        fx_write(root, "x\n--options=bad", "widget")?
+        let program = ctags_fixture(dir.path(), "tool with spaces", "case $1 in\n--version) echo 'Universal Ctags' >&2 ;;\n--list-features) echo 'json  json output' ;;\n--options=NONE)\n[ \"$*\" = '--options=NONE --output-format=json --fields=+nKZr --sort=no -f - -L -' ] || exit 1\ncat >seen\necho '{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"src/a b.rs\",\"line\":2,\"pattern\":\"stale\"}'\necho '{\"_type\":\"tag\",\"name\":\"widget\",\"path\":\"src/a b.rs\",\"line\":1}' ;;\n*) exit 2 ;;\nesac")?
+        let found = ctags_definitions(root, "src/z.rs", "widget", 10, program)?
+        assert fx_read(root, "seen")? == "src/z.rs\nsrc/a b.rs\nlib/other.rs\nabc.py\n"
+        assert !found.truncated
+        assert found.matches.len() == 2
+        assert found.matches[0].text == "pub fn widget() {}"
+        assert found.matches[0].column == 8
+        assert found.matches[1].text == "fn widget() {}"
+        assert ctags_definitions(root, "src/z.rs", "absent", 10, program)?.matches.is_empty()
+    }
+}
+
+test "ctags excludes links, escaped parents, directories and a cut grep name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ctags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = path_join(dir.path(), "repo")
+        fx_write(dir.path(), "outside/x.rs", "widget")?
+        fx_write(root, "ok.rs", "widget")?
+        fx_write(root, "cut.rs", "widget")?
+        fx_link("../outside", root, "link")?
+        fx_link("ok.rs", root, "alias.rs")?
+        fx_mkdir(root, "folder")?
+        let names = "folder\0link/x.rs\0../outside/x.rs\0alias.rs\0ok.rs\0cut.rs"
+        let (kept, cut) = ctags_files(canonicalize_root(root)?, "ok.rs", names, std.sys.Clock.now() + CTAGS_BUDGET_NS)
+        assert kept == ["ok.rs"]
+        assert !cut
+    }
+}
+
+test "ctags accepts compiled JSON support and does not tag outside Git" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ctags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        fx_write(root, "a.rs", "fn widget() {}")?
+        let program = ctags_fixture(root, "tool", "[ \"$1\" = --version ] || exit 1\necho 'Universal Ctags 6.1.0 +json'")?
+        let found = ctags_definitions(root, "a.rs", "widget", 10, program)?
+        assert found.matches.is_empty()
+        assert !found.truncated
+    }
+}
+
+test "ctags reserves a slot for the source before cutting a long file list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ctags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = canonicalize_root(dir.path())?
+        let names = ""
+        for i in 0..CTAGS_MAX_FILES {
+            fx_touch(root, "$i.rs")?
+            names.push("$i.rs\0")
+        }
+        fx_touch(root, "source.rs")?
+        names.push("source.rs\0")
+        let (kept, cut) = ctags_files(root, "source.rs", names, std.sys.Clock.now() + CTAGS_BUDGET_NS)
+        assert kept.len() == CTAGS_MAX_FILES
+        assert kept[0] == "source.rs"
+        assert cut
+    }
+}
+
+test "ctags kills a hanging probe and reports an interrupted tag stream as truncated" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ctags")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = ctags_fixture(dir.path(), "slow", "/bin/sleep 30")?
+        let start = std.sys.Clock.now()
+        assert (try ctags_probe(program, start + 300_000_000)) is .Err(.Unavailable(_))
+        let found = ctags_run(program, dir.path(), ["a.rs"], "widget", 10, 300)?
+        assert found.truncated
+        assert found.matches.is_empty()
+        assert std.sys.Clock.now() - start < 10_000_000_000
+    }
+}

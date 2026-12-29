@@ -4,6 +4,8 @@ Package {
     deps: [
         Dep { name: "forge_proto", source: .Path { path: "../proto" } }
         Dep { name: "forge_git", source: .Path { path: "../git" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "forge_proc", source: .Path { path: "../proc" }, caps: [.Process, .Env, .Clock, .Fs] }
+        Dep { name: "msgpack", source: .Blood }
         Dep { name: "toml", source: .Blood }
     ]
 }

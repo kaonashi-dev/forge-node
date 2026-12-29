@@ -1,0 +1,103 @@
+namespace daemon
+
+pub enum GraphAction {
+    Rebuild(bool)
+    Query(proto.GraphQuery)
+    Export(proto.GraphFormat)
+}
+
+pub struct GraphWork {
+    pub workspace: proto.Id
+    pub root: str
+    pub previous: files.CheckoutIndex
+}
+
+pub struct GraphResult {
+    pub workspace: proto.Id
+    pub result: Result<files.IndexedCheckout, proto.ProtocolError>
+}
+
+pub fn Core.graph_request(mut core: Core, reply: Reply, workspace: proto.Id, move action: GraphAction) -> Answer needs { std.os.Libc, pty.PtySys } {
+    let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
+    if !(action is .Rebuild(_)) {
+        if core.graphs.get_view(workspace) is .Some(graph) {
+            match action {
+                .Query(query) => return .Now(.Ok(.GraphNodes(graph.query(query))))
+                .Export(format) => return .Now(.Ok(.GraphExport(graph.export_text(format))))
+                .Rebuild(_) => ()
+            }
+        }
+    }
+    if core.indexing.get_view(workspace) is .Some(waiters) {
+        if !(action is .Rebuild(_)) { return .Now(.Ok(.GraphIndexing)) }
+        if action is .Rebuild(true) { return .Now(.Err(proto.ProtocolError.conflict("a graph build is in progress"))) }
+        if waiters.len() >= 32 { return .Now(.Err(proto.ProtocolError.conflict("graph build is busy"))) }
+        let _ = core.indexing.modify(workspace) { pending => pending.push(reply) }
+        return .Later
+    }
+    let previous = if action is .Rebuild(true) { files.CheckoutIndex {} } else { core.graph_indexes.remove(workspace) ?? files.CheckoutIndex {} }
+    let work = GraphWork { workspace, root: ws.path.clone(), previous }
+    if !core.jobs.submit(.Graph(move work)) { return .Now(.Err(proto.ProtocolError.internal("cannot queue graph build"))) }
+    let waiters: Vec<Reply> = []
+    if action is .Rebuild(_) { waiters.push(reply) }
+    core.indexing.insert(workspace, move waiters)
+    if action is .Rebuild(_) { .Later } else { .Now(.Ok(.GraphIndexing)) }
+}
+
+pub fn run_graph(move work: GraphWork) -> GraphResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let source = ReviewSource { root: work.root.clone() }
+    let (config, _) = source.config()
+    let result: Result<files.IndexedCheckout, proto.ProtocolError> = if config.graph.enabled {
+        match try files.index_checkout(work.root, move work.previous) {
+            .Ok(pair) => .Ok(move pair)
+            .Err(e) => .Err(fs_err(e))
+        }
+    } else { .Err(proto.ProtocolError.precondition_failed("the repository disabled the code graph")) }
+    GraphResult { workspace: work.workspace, result }
+}
+
+pub fn Core.finish_graph(mut core: Core, move done: GraphResult) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let workspace = done.workspace
+    let waiters = core.indexing.remove(workspace) ?? []
+    let .Some(ws) = core.workspaces.get_view(workspace) else {
+        for reply in waiters { core.respond(reply, .Err(proto.ProtocolError.not_found("workspace")), true) }
+        return
+    }
+    let project_id = ws.project_id
+    let error: Option<str> = .None
+    match move done.result {
+        .Ok(indexed) => {
+            let stats = core.install_graph(workspace, move indexed)
+            for reply in waiters { core.respond(reply, .Ok(.GraphRebuilt(stats.clone())), true) }
+        }
+        .Err(e) => {
+            core.drop_graph(workspace)
+            error = .Some(e.message.clone())
+            for reply in waiters { core.respond(reply, .Err(e.clone()), true) }
+        }
+    }
+    core.broadcast(.GraphIndexed { project_id, error })
+}
+
+pub fn Core.drop_graph(mut core: Core, workspace: proto.Id) {
+    let _ = core.graphs.remove(workspace)
+    let _ = core.graph_indexes.remove(workspace)
+}
+
+pub fn Core.install_graph(mut core: Core, workspace: proto.Id, move indexed: files.IndexedCheckout) -> proto.GraphStats {
+    if core.graphs.len() >= 3 && !core.graphs.contains(workspace) {
+        let oldest = core.graphs.keys_view()[0]
+        core.drop_graph(oldest)
+    }
+    core.graphs.insert(workspace, move indexed.graph)
+    core.graph_indexes.insert(workspace, move indexed.index)
+    move indexed.stats
+}
+
+pub fn review_diagram(workspace: proto.Id, root: str, base: str, head: str, kind: proto.DiagramKind) -> proto.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { proto.ProtocolError } {
+    let response = read_review_diff(workspace, root, base, head)?
+    let .WorkspaceDiff(diff) = move response else { fail proto.ProtocolError.internal("missing review diff") }
+    if diff.truncated { fail proto.ProtocolError.invalid_request("the review diff exceeds the diagram budget") }
+    let graph = files.reviewed_graph(root, head, diff) catch { e => fail fs_err(e) }
+    .ReviewDiagram(files.diff_diagram(graph, diff.files, kind))
+}

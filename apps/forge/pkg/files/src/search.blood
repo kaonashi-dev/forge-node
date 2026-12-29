@@ -1,4 +1,3 @@
-/// Name and content search over a checkout.
 namespace files
 
 /// A context line is orientation, not content: one minified line must not ride along once per
@@ -12,16 +11,18 @@ priv const MAX_CONTENT_OUTPUT_BYTES: u64 = 1024 * 1024
 /// `-C` for `SEARCH_CONTEXT_LINES`.
 priv const CONTEXT_ARG: str = "3"
 
-/// Searches by file name or by content. A definition search needs the syntax providers this build
-/// leaves out, so it is refused rather than answered empty.
 pub fn search_files(root: str, query: str, kind: proto.SearchKind, limit: u64) -> SearchResults needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { FsError } {
-    let limit = std.num.clamp(limit, 1, MAX_SEARCH_RESULTS)
-    let query = query.trim()
-    if kind is .Definition { fail FsError.Unavailable("go to definition is not available in this build") }
-    if query.is_empty() { return SearchResults {} }
+    let cap = std.num.clamp(limit, 1, MAX_SEARCH_RESULTS)
+    let needle = query.trim()
+    if needle.is_empty() { return SearchResults {} }
     match kind {
-        .Name => search_names(list_files(root)?, query, limit)
-        _ => search_by_content(root, query, limit)?
+        .Name => search_names(list_files(root)?, needle, cap)
+        .Content => search_by_content(root, needle, cap)?
+        .Definition => {
+            if !searchable_symbol(needle) { return SearchResults {} }
+            let found = workspace_definitions(canonicalize_root(root)?, "", needle, cap, Registry.builtin())?
+            definition_results(found)
+        }
     }
 }
 

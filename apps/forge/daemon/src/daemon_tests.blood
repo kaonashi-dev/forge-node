@@ -166,9 +166,9 @@ test "a client whose peer stopped reading keeps its frames queued" {
     }
 }
 
-test "every request has a name and syntax requests are refused for good" {
+test "request names match the protocol" {
     assert request_name(proto.Request.GetSnapshot) == "GetSnapshot"
     assert request_name(proto.Request.StopDaemon { kill_sessions: true }) == "StopDaemon"
     assert not_available("CreateWorktree").message == "CreateWorktree is not available in this build yet"
-    assert syntax_refused("QueryGraph").code == proto.ErrorCode.Internal
+    assert request_name(proto.Request.QueryGraph { workspace_id: proto.Id.none(), query: .Callers("main") }) == "QueryGraph"
 }

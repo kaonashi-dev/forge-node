@@ -81,6 +81,10 @@ pub fn Core.get_review(mut core: Core, id: proto.Id) -> proto.Response needs { s
 }
 
 pub fn Core.get_review_diff(mut core: Core, reply: Reply, id: proto.Id) -> Answer needs { std.sys.Fs, std.os.Libc, pty.PtySys } {
+    core.review_range(reply, id, .None)
+}
+
+pub fn Core.review_range(mut core: Core, reply: Reply, id: proto.Id, diagram: Option<proto.DiagramKind>) -> Answer needs { std.sys.Fs, std.os.Libc, pty.PtySys } {
     let (run, _) = core.read_review(id) catch { e => return .Now(.Err(e)) }
     let workspace = run.workspace_id
     let pr = run.target is .PullRequest { .. }
@@ -88,7 +92,9 @@ pub fn Core.get_review_diff(mut core: Core, reply: Reply, id: proto.Id) -> Answe
     let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
     let base = run.base_oid ?? run.head_oid.clone()
     let head = if pr { run.head_oid.clone() } else { run.tree_oid ?? return .Now(.Err(proto.ProtocolError.invalid_request("the reviewed working tree was not kept"))) }
-    core.queue_review(Job.ReviewDiff { reply, workspace, root: ws.path.clone(), base, head })
+    let root = ws.path.clone()
+    if diagram is .Some(kind) { return core.queue_review(Job.Diagram { reply, workspace, root, base, head, kind }) }
+    core.queue_review(Job.ReviewDiff { reply, workspace, root, base, head })
 }
 
 pub fn read_review_diff(workspace: proto.Id, root: str, base: str, head: str) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
