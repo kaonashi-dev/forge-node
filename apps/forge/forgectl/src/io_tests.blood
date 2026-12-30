@@ -1,0 +1,47 @@
+namespace forgectl
+
+// A cut that lands inside "é" backs off to the boundary before it.
+test "a file over its cap is cut at a character boundary and said to be" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forgectl-io")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "body.md")
+        std.sys.Fs.write(path, std.bytes.of_str("abé"))?
+        let whole = read_capped(path, 4)?
+        assert !whole.truncated && whole.bytes.len() == 4
+        let cut = read_capped(path, 3)?
+        assert cut.truncated && cut.bytes == std.bytes.of_str("ab")
+    }
+}
+
+test "a mutation's text file is refused when it is over its cap, unreadable or not UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("forgectl-io")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "body.md")
+        std.sys.Fs.write(path, std.bytes.of_str("1234"))?
+        assert read_capped_text(path, 4) == .Some("1234")
+        assert read_capped_text(path, 3).is_none()
+        assert read_capped_text(std.path.join(dir.path(), "missing"), 4).is_none()
+        assert read_capped_text(dir.path(), 4).is_none()
+        std.sys.Fs.write(path, [0xff, 0xfe])?
+        assert read_capped_text(path, 4).is_none()
+        assert read_text(.Some("inline"), .Some(path.clone())) == .Ok("inline")
+        assert read_text(.None, .Some(path)) == .Err("exit 2")
+    }
+}
+
+test "a body on stdin is refused past its cap or when it is not UTF-8" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("12345")
+        assert read_capped_stdin(4) == .Err("the body exceeds 4 bytes")
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed([0xff])
+        assert read_capped_stdin(4) == .Err("the body is not UTF-8")
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("1234")
+        assert read_capped_stdin(4) == .Ok("1234")
+    }
+}
