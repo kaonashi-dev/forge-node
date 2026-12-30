@@ -149,6 +149,16 @@ priv fn App.draw_transcript_head(s: App, mut v: ui.View<Msg>) {
     v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
 }
 
+pub fn App.fit_transcript(mut s: App, measured: bool) {
+    if s.center != .Transcript { return }
+    let width = std.f32.max(DOC_PAD * 2.0, std.f32.min(READING_W, s.centre_w() - SPACE_6 * 2.0))
+    if !measured && s.work.transcript.turns.len() > 0 && s.work.transcript.turns[0].doc.width == width { return }
+    for i in 0..s.work.transcript.turns.len() {
+        s.work.transcript.turns[i].doc.fit(width, s.files.preview.widths)
+    }
+    s.work.transcript.rev += 1
+}
+
 /// One scroll per run, so opening another starts at its top.
 priv fn App.draw_turns(s: App, mut v: ui.View<Msg>) {
     let t: view Theme = s.theme
@@ -156,17 +166,22 @@ priv fn App.draw_turns(s: App, mut v: ui.View<Msg>) {
     v.scroll("turns-${x.id}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, right: 0.0, top: SPACE_6, bottom: 40.0 } }) { mut v =>
         s.reading_col(mut v, 0.0) { mut v =>
             v.col_rev("all", x.rev * 2 + if t.dark { 1 } else { 0 }, ui.Box { w: .Fill, gap: SPACE_6 }) { mut v =>
-                for i in 0..x.turns.len() { draw_turn(mut v, i, x.turns[i], t) }
+                for i in 0..x.turns.len() { s.draw_turn(mut v, i, x.turns[i], t) }
             }
         }
     }
 }
 
-priv fn draw_turn(mut v: ui.View<Msg>, i: u64, turn: Turn, t: Theme) {
+priv fn App.draw_turn(s: App, mut v: ui.View<Msg>, i: u64, turn: Turn, t: Theme) {
     let st = v.style(ui.Style { bg: if turn.user { .Some(t.float) } else { .None }, radius: RADIUS_LG })
-    let pad = if turn.user { ui.Insets.xy(SPACE_5, SIDEBAR_GAP) } else { ui.Insets.zero() }
+    let pad = if turn.user { ui.Insets.xy(0.0, SIDEBAR_GAP) } else { ui.Insets.zero() }
     v.col_at("t", i, ui.Box { w: .Fill, gap: SPACE_3, pad, style: st }) { mut v =>
-        v.text("who", if turn.user { "You" } else { "Agent" }, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle)))
-        v.col("blocks", ui.Box { w: .Fill, gap: SPACE_4 }) { mut v => draw_blocks(mut v, turn.blocks, t) }
+        v.row("speaker", ui.Box { pad: ui.Insets.xy(DOC_PAD, 0.0) }) { mut v =>
+            v.text("who", if turn.user { "You" } else { "Agent" }, v.style(type_style(TEXT_SMALL, FACE_MEDIUM, t.subtle)))
+        }
+        let size = ui.Size { w: turn.doc.width, h: height_of(turn.doc.tops) }
+        v.stack("blocks", ui.Box { w: .Fill, h: .Fixed(size.h) }) { mut v =>
+            s.paint_doc(mut v, turn.doc, s.review.unmarked, size, DOC_PAD)
+        }
     }
 }

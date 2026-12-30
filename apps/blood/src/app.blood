@@ -331,6 +331,7 @@ priv fn App.fit_center(mut s: App) {
     s.fit_terminal()
     s.git_fit()
     s.fit_preview()
+    s.fit_transcript(false)
     s.fit_spec()
     s.editor_sync()
 }

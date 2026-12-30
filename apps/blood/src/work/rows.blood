@@ -46,7 +46,7 @@ pub fn tops_of(heights: Vec<f32>) -> Vec<f32> {
     out
 }
 
-pub struct Turn { pub user: bool = false, pub blocks: Vec<Block> }
+pub struct Turn { pub user: bool = false, pub doc: Doc }
 
 const SPEAKERS: [(str, bool); 2] = [("You: ", true), ("Agent: ", false)]
 
@@ -73,14 +73,14 @@ pub fn split_turns(text: str) -> Vec<Turn> {
         seek = gap + 2
         if speaker_at(text, seek) is .Some(s) {
             let body: view str = text[from..gap]
-            out.push(Turn { user, blocks: blocks_of(body.to_owned()) })
+            out.push(Turn { user, doc: Doc.parse(body.to_owned()) })
             from = seek + s.0
             seek = from
             user = s.1
         }
     }
     let last: view str = text[from..text.len()]
-    if last.len() > 0 { out.push(Turn { user, blocks: blocks_of(last.to_owned()) }) }
+    if last.len() > 0 { out.push(Turn { user, doc: Doc.parse(last.to_owned()) }) }
     out
 }
 

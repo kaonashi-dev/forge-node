@@ -57,6 +57,11 @@ pub fn App.fit_review_text(mut s: App) {
 /// Measures the glyphs of the documents on the page, which only the window can, and lays them out.
 pub fn App.measure_docs(mut s: App, mut w: ui.Window) needs { ui.WindowHost } {
     if s.center == .Spec { s.measure_spec(mut w); return }
+    if s.center == .Transcript {
+        for turn in s.work.transcript.turns { s.files.preview.widths.learn(mut w, turn.doc.lines) }
+        s.fit_transcript(true)
+        return
+    }
     s.files.preview.widths.learn(mut w, s.review.text.body.lines)
     s.files.preview.widths.learn(mut w, s.review.text.trigger.lines)
     if s.review.text.fix is .Some(d) { s.files.preview.widths.learn(mut w, d.lines) }

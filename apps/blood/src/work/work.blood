@@ -387,6 +387,8 @@ pub fn App.work_reply(mut s: App, move req: Req, d: msgpack.Doc, name: str, body
             s.work.transcript.truncated = get_bool(d, body, "truncated")
             s.work.transcript.rev += 1
             s.work.transcript.fetch.finish()
+            s.fit_transcript(false)
+            s.ask_for(.MeasureDocs)
         }
         .DeleteExternal { session, provider, profile } => {
             if s.center == .Transcript && s.work.transcript.is(session, provider, profile) { s.center = .Session }
