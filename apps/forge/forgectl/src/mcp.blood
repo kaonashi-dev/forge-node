@@ -233,7 +233,11 @@ pub struct LineReader {
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
     priv at: u64 = 0
     priv eof: bool = false
+    priv failed: Option<str> = .None
 }
+
+/// Why input ended early: a read error, not the client closing stdin.
+pub fn LineReader.failure(r: LineReader) -> Option<str> { r.failed.clone() }
 
 pub fn LineReader.next_line(mut r: LineReader) -> Option<Vec<u8>> needs { std.sys.Stdio } {
     let line = std.bytes.Bytes.new()
@@ -243,7 +247,13 @@ pub fn LineReader.next_line(mut r: LineReader) -> Option<Vec<u8>> needs { std.sy
             if r.eof { break }
             r.buf.clear()
             r.at = 0
-            let n = (try std.sys.Stdio.read_in(mut r.buf)).ok() ?? 0
+            let n = match (try std.sys.Stdio.read_in(mut r.buf)) {
+                .Ok(n) => n
+                .Err(e) => {
+                    r.failed = .Some(io_text(e))
+                    0
+                }
+            }
             if n == 0 {
                 r.eof = true
                 break
@@ -338,7 +348,8 @@ priv fn mcp_worker(app: App, role: u8, move env: std.sys.EnvMap, calls: std.sync
     }
 }
 
-priv fn mcp_input(app: App, role: u8, calls: std.sync.Channel<McpCall>, output: std.sync.Channel<McpOutput>, slots: std.sync.Channel<()>, every: u64) needs { CommandHost } {
+/// Reads requests until stdin ends; the read error that ended it, if one did.
+priv fn mcp_input(app: App, role: u8, calls: std.sync.Channel<McpCall>, output: std.sync.Channel<McpOutput>, slots: std.sync.Channel<()>, every: u64) -> Option<str> needs { CommandHost } {
     let reader = LineReader {}
     let serial: u64 = 0
     while reader.next_line() is .Some(line) {
@@ -360,6 +371,7 @@ priv fn mcp_input(app: App, role: u8, calls: std.sync.Channel<McpCall>, output: 
         slots.recv() catch { std.sync.ChannelClosed { .. } => break }
         let _ = calls.send(McpCall { serial, request })
     }
+    reader.failure()
 }
 
 pub fn mcp_serve(app: App) -> u8 needs { CommandHost, std.sys.Threads } {
@@ -389,11 +401,15 @@ pub fn mcp_serve(app: App) -> u8 needs { CommandHost, std.sys.Threads } {
     }
     let workers = start_workers(app, role, calls, output, slots)
     let ready = workers.len() == MAX_IN_FLIGHT
-    if ready { mcp_input(app, role, calls, output, slots, PROGRESS_NS) }
+    let failed: Option<str> = if ready { mcp_input(app, role, calls, output, slots, PROGRESS_NS) } else { .None }
     calls.close()
     workers.drain_with { move t => std.sys.Thread.join(move t) }
     output.close()
     std.sys.Thread.join(move writer)
+    if failed is .Some(why) {
+        err_line("MCP input: $why")
+        return 3
+    }
     if ready { 0 } else { 3 }
 }
 
