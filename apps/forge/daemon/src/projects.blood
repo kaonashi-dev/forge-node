@@ -346,7 +346,7 @@ pub fn Core.remove_project(mut core: Core, reply: Reply, project_id: proto.Id, p
     .Later
 }
 
-pub fn Core.on_killed(mut core: Core, reply: Reply, then: AfterKill, failed: u64) needs { std.sys.Host, std.os.Libc } {
+pub fn Core.on_killed(mut core: Core, reply: Reply, then: AfterKill, failed: u64) needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     match then {
         .RemoveProject { project_id, .. } => {
             let answer = core.drop_project(project_id)
@@ -379,7 +379,7 @@ pub fn Core.factory_reset(mut core: Core, reply: Reply) -> Answer needs { pty.Pt
     .Later
 }
 
-priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     core.resetting = false
     if (try core.db.reset()) is .Err(e) { return .Err(db_err(e)) }
     core.project_groups.clear()
@@ -394,11 +394,38 @@ priv fn Core.finish_reset(mut core: Core, failed: u64) -> Result<proto.Response,
     core.restarting.clear()
     core.spec_forget_all()
     core.ledger = Ledger {}
+    core.forget_runtime_caches()
     core.broadcast(.FactoryReset)
+    // The reset dropped every executable override with its row, so detection must run again.
+    if core.refresh_agent_detection(.None) is .Err(e) { core.log.warn("could not refresh agent detection after factory reset: ${e.message}") }
     if failed > 0 {
         core.notice(.Warning, "factory reset completed, but $failed managed worktree(s) could not be removed; see the daemon log")
     }
     .Ok(.Ack)
+}
+
+/// What a reset row took with it: per-session agent state, worktree policy, and the caches of
+/// pull requests, transcripts and usage, so nothing from before answers the next read. Work in
+/// flight keeps its own flags and replies; a stale cache write is dropped by its generation or
+/// fingerprint.
+priv fn Core.forget_runtime_caches(mut core: Core) {
+    core.agents.registry = agents.AgentRegistry.new()
+    core.agents.resumed_from.clear()
+    core.agents.read_only.clear()
+    core.agents.launch_options.clear()
+    core.agents.pending_prompts.clear()
+    core.agents.conversations.clear()
+    core.agents.usage.clear()
+    core.agents.external.scanned_at = .None
+    core.agents.external.sessions.clear()
+    core.agents.analytics.scanned_at = .None
+    core.agents.analytics.analytics = .None
+    core.gitops.cache.invalidate()
+    core.gitops.cache.state = proto.PullRequestState {}
+    core.gitops.cache.pinned.clear()
+    core.handoffs.clear()
+    core.idle_warned.clear()
+    core.worktree_ignores.clear()
 }
 
 /// Rows in foreign-key order (sessions, workspaces, project), then the caches, then the
