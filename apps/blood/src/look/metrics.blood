@@ -42,8 +42,7 @@ pub const SIDEBAR_LEFT: f32 = 18.0
 pub const SIDEBAR_RIGHT: f32 = 10.0
 /// What a sidebar row has between the paddings at the first width; `App.rail_w` is the current one.
 pub const RAIL_W: f32 = SIDEBAR_W - SIDEBAR_LEFT - SIDEBAR_RIGHT
-/// The title row the traffic lights centre in, and every centre view's header.
-pub const TITLE_H: f32 = CONTROL
+pub const TITLE_H: f32 = CONTROL + SPACE_3 * 2.0
 /// Past the traffic lights and the sidebar toggle, where a header starts with the sidebar hidden.
 pub const TITLE_CLEAR: f32 = 116.0
 /// The sidebar's column gap, and where its view tabs and its list start.

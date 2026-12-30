@@ -92,7 +92,7 @@ pub fn kit_button(mut v: ui.View<Msg>, key: str, label: str, look: Look, size: B
         bg: .Some(fill), hover_bg: .Some(if on { over } else { fill }), color: .Some(ink)
         border_w: if look == .Outline { 1.0 } else { 0.0 }, border: .Some(t.border), opacity: if on { 1.0 } else { 0.45 }
     })
-    v.button_box(key, label, .Hug, .Fixed(if small { 20.0 } else { 24.0 }), st, if on { move msg } else { .Nop })
+    v.button_box(key, label, .Hug, .Fixed(if small { CONTROL_SMALL } else { 24.0 }), st, if on { move msg } else { .Nop })
 }
 
 /// A checkbox with its label.

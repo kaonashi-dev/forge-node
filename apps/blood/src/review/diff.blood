@@ -3,7 +3,7 @@ namespace forge
 pub const DIFF_MARK_H: f32 = 26.0
 /// Lines shown on each side of a finding.
 const SNIPPET_AROUND: u64 = 2
-const TABS_H: f32 = 33.0
+const TABS_H: f32 = CONTROL + SPACE_2 * 2.0 + 1.0
 
 /// A finding under a line of a diff, whichever view shows it.
 @derive(Eq, Show)

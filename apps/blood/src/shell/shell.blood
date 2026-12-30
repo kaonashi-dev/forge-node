@@ -211,7 +211,7 @@ pub fn App.pane_header(s: App, mut v: ui.View<Msg>, ground: ui.Color, body: |mut
 
 /// `clear` marks a header that is not at the window's left edge.
 pub fn App.pane_header_at(s: App, mut v: ui.View<Msg>, ground: ui.Color, clear: bool, body: |mut ui.View<Msg>| -> ()) {
-    let pad = ui.Insets { left: if clear { SPACE_5 } else { s.title_left(mut v, SPACE_5) }, right: SPACE_2, top: 0.0, bottom: 0.0 }
+    let pad = ui.Insets { left: if clear { SPACE_5 } else { s.title_left(mut v, SPACE_5) }, right: SPACE_5, top: SPACE_3, bottom: SPACE_3 }
     v.row("header", ui.Box { h: .Fixed(TITLE_H), align: .Center, gap: SPACE_3, pad, style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v => body(mut v) }
 }
 

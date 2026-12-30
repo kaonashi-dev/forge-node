@@ -30,7 +30,7 @@ pub fn glyph_button(mut v: ui.View<Msg>, key: str, g: Glyph, t: Theme, move msg:
     sized_button(mut v, key, g, CONTROL, RADIUS_MD, t, move msg)
 }
 
-pub const MINI: f32 = 20.0
+pub const MINI: f32 = CONTROL_SMALL
 
 /// An action inside a row: 20 points with a 16 point glyph.
 pub fn mini_button(mut v: ui.View<Msg>, key: str, g: Glyph, t: Theme, move msg: Msg) {
