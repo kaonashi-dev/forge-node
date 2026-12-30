@@ -67,7 +67,7 @@ pub enum AgentOp {
     ProbeProfile { profile: proto.AgentProfile, descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment }
     CollectUsage { sources: Vec<UsageSource>, env: proto.ResolvedEnvironment }
     Analytics { window_days: u16, env: proto.ResolvedEnvironment, profiles: Vec<proto.AgentProfile> }
-    Discover { dirs: Option<agents.history.Dirs>, projects: Vec<proto.Project>, workspaces: Vec<proto.Workspace>, profiles: Vec<proto.AgentProfile>, fingerprint: u64 }
+    Discover { dirs: Option<agents.history.Dirs>, projects: Vec<proto.Project>, workspaces: Vec<proto.Workspace>, profiles: Vec<proto.AgentProfile>, orphans: OrphanInputs, fingerprint: u64 }
     Liveness { runs: Vec<proto.ExternalAgentSession>, profiles: Vec<proto.AgentProfile> }
     ExternalTranscript { session: proto.ExternalAgentSession, turns: u32, budget: u64 }
     DeleteExternal { session: proto.ExternalAgentSession }

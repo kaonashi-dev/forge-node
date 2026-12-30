@@ -222,9 +222,9 @@ pub fn run_agent_op(move op: AgentOp, reaped: std.sync.Sink<u32>) -> AgentOut ne
         }
         .CollectUsage { sources, env } => .UsageCollected { usage: collect_usage(sources, env) }
         .Analytics { window_days, env, profiles } => .Analytics { window_days, analytics: agents.usage.collect_analytics(window_days, env, profiles) }
-        .Discover { dirs, projects, workspaces, profiles, fingerprint } => {
+        .Discover { dirs, projects, workspaces, profiles, orphans, fingerprint } => {
             let sessions: Vec<proto.ExternalAgentSession> = match dirs {
-                .Some(d) => agents.history.discover_in(d, projects, workspaces, profiles, [])
+                .Some(d) => agents.history.discover_in(d, projects, workspaces, profiles, history_orphans(orphans))
                 .None => []
             }
             .Discovered { sessions, fingerprint }

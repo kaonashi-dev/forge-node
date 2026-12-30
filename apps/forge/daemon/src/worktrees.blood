@@ -252,6 +252,8 @@ pub fn Core.on_ignores_normalized(mut core: Core, reply: Reply, project_id: prot
     }
     core.worktree_ignores.insert(project_id, rules.clone())
     core.broadcast(proto.DaemonEvent.ProjectWorktreeIgnoresChanged { project_id, rules })
+    // History's orphan roots follow the rules, which its cache fingerprint does not cover.
+    core.agents.external.scanned_at = .None
     core.rescan_project(project_id, .Some(reply))
 }
 
@@ -315,19 +317,69 @@ pub fn observe_rescan(git_root: str, root_path: str, known_raw: [(proto.Id, str,
 /// The stored rules plus `[worktrees] ignore`, each resolved against `git_root`. The config is
 /// machine-wide, so an entry that would hide a project's own checkout is skipped, not refused.
 pub fn project_ignore_rules(git_root: str, stored: [proto.WorktreeIgnore], config_ignore: [str], log: Log) -> Vec<IgnoreRule> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let (rules, hid_root) = resolve_ignore_rules(git_root, stored, config_ignore)
+    if hid_root { log.warn("ignoring the project root in [worktrees] ignore") }
+    rules
+}
+
+/// `project_ignore_rules` without the log, and whether a config entry covering the root was skipped.
+pub fn resolve_ignore_rules(git_root: str, stored: [proto.WorktreeIgnore], config_ignore: [str]) -> (Vec<IgnoreRule>, bool) needs { std.sys.Fs } {
     let rules: Vec<IgnoreRule> = []
+    let hid_root = false
     for r in stored { rules.push(IgnoreRule { scope: r.scope, path: r.path.clone(), on_disk: path_kind(r.path).exists() }) }
     for raw in config_ignore {
         let entry = raw.trim()
         if entry.is_empty() { continue }
         let path = canonical_or_self(if entry.starts_with("/") { entry.clone() } else { std.path.join(git_root, entry) })
         if path_within(git_root, path) {
-            log.warn("ignoring the project root in [worktrees] ignore")
+            hid_root = true
             continue
         }
         rules.push(IgnoreRule { scope: .Subtree, on_disk: path_kind(path).exists(), path })
     }
-    rules
+    (rules, hid_root)
+}
+
+/// What History needs to find managed worktree directories that lost their row.
+@derive(Eq, Show)
+pub struct OrphanInputs {
+    pub worktrees_root: str
+    pub config_ignore: Vec<str>
+    /// Each git project with its stored ignore rules.
+    pub projects: Vec<(proto.Project, Vec<proto.WorktreeIgnore>)> = []
+}
+
+pub fn Core.orphan_inputs(core: Core) -> OrphanInputs {
+    let projects: Vec<(proto.Project, Vec<proto.WorktreeIgnore>)> = []
+    for p in core.projects.values_view() {
+        if p.git_root.is_none() { continue }
+        projects.push((p.clone(), core.worktree_ignores.get_cloned(p.id) ?? []))
+    }
+    OrphanInputs { worktrees_root: core.worktrees_root.clone(), config_ignore: core.config.worktrees_ignore.clone(), projects }
+}
+
+/// On a worker: every directory under a project's managed worktree directories (legacy
+/// `<project-uuid>/` and `<repo-slug>-<id6>/`) that no rule covers, so History keeps the runs of
+/// a checkout whose row is gone. Live workspaces are included; History's roots deduplicate them.
+pub fn history_orphans(inputs: OrphanInputs) -> Vec<(proto.Id, str)> needs { std.sys.Fs } {
+    let out: Vec<(proto.Id, str)> = []
+    for entry in inputs.projects {
+        let p = entry.0
+        let .Some(git_root) = p.git_root.clone() else { continue }
+        let (rules, _) = resolve_ignore_rules(canonical_or_self(git_root), entry.1, inputs.config_ignore)
+        let dirs: Vec<str> = [std.path.join(inputs.worktrees_root, p.id.text())]
+        let named = std.path.join(inputs.worktrees_root, project_dir_name(p.root_path, p.id))
+        if !dirs.contains(named) { dirs.push(named) }
+        for dir in dirs {
+            let listed = std.sys.Fs.list(dir) catch { _ => continue }
+            for e in listed {
+                let path = std.path.join(dir, e.name)
+                if !agents.is_dir(path) { continue }
+                if !ignores(rules, canonical_or_self(path)) { out.push((p.id, path)) }
+            }
+        }
+    }
+    out
 }
 
 /// Applies one reconcile pass. A session can appear between the observation and now, so the

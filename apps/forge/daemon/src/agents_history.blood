@@ -157,7 +157,7 @@ pub fn Core.with_external(mut core: Core, move next: ExternalNext) -> Answer nee
     core.agents.external_waiters.push(next)
     if !core.agents.external_scanning {
         core.agents.external_scanning = true
-        if !core.jobs.submit(Job.Agents { reply: .None, op: .Discover { dirs, projects, workspaces, profiles, fingerprint: print } }) {
+        if !core.jobs.submit(Job.Agents { reply: .None, op: .Discover { dirs, projects, workspaces, profiles, orphans: core.orphan_inputs(), fingerprint: print } }) {
             core.agents.external_scanning = false
             let waiting = std.mem.take(mut core.agents.external_waiters)
             let mine = waiting.len() - 1
