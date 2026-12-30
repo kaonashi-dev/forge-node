@@ -1,0 +1,207 @@
+namespace lsp
+
+priv struct Fixture {
+    priv root: str
+    priv script: str
+    priv log: str
+    priv bun: str
+}
+
+priv fn lf_fixture(dir: str) -> Fixture needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir)?
+    std.sys.Fs.write("$root/fake.ts", std.bytes.of_str(FAKE_SERVER))?
+    std.sys.Fs.write("$root/a.rs", std.bytes.of_str("fn main() {}\n"))?
+    let bun = std.sys.which("bun", .AllowScripts) ?? ""
+    assert !bun.is_empty()
+    Fixture { root: root.clone(), script: "$root/fake.ts", log: "$root/log.jsonl", bun }
+}
+
+priv fn lf_ask(f: Fixture, mode: str, timeout_ms: u64) -> Ask needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    Ask {
+        server: "fake", command: f.bun.clone(), args: [f.script.clone()], probe_program: f.bun.clone(), probe_args: [f.script.clone(), "--version"], probe_expect: "fake-lsp"
+        root: f.root.clone(), file: "${f.root}/a.rs", language_id: "rust", text: "fn main() {}\n", line: 0, character: 3
+        env: ["PATH=$path", "FAKE_MODE=$mode", "FAKE_LOG=${f.log}"], settings: "{\"fake\":{\"answer\":42}}"
+        deadline: std.perf.now_ns() + timeout_ms * 1_000_000
+    }
+}
+
+/// The messages the fake received with this method, in order.
+priv fn lf_received(f: Fixture, method: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(f.log) ?? ""
+    let out: Vec<std.json.Value> = []
+    for line in std.text.lines(text) {
+        let .Ok(v) = try std.json.Value.parse(line) else { continue }
+        let m: Option<str> = match (try v.get("method")) { .Ok(x) => x.as_str(), .Err(_) => .None }
+        if m == .Some(method.clone()) { out.push(v) }
+    }
+    out
+}
+
+priv fn lf_responses(f: Fixture) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(f.log) ?? ""
+    let out: Vec<std.json.Value> = []
+    for line in std.text.lines(text) {
+        let .Ok(v) = try std.json.Value.parse(line) else { continue }
+        if (try v.get("method")).is_err() { out.push(v) }
+    }
+    out
+}
+
+test "a definition starts the server once, opens the document once and changes it after" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let first = s.ask(lf_ask(f, "normal", 10_000))
+        assert first.note.is_none()
+        assert first.locations == [Location { path: "${f.root}/a.rs", line: 4, character: 2 }]
+        let again = lf_ask(f, "normal", 10_000)
+        again.text = "fn main() { changed() }\n"
+        let second = s.ask(again)
+        assert second.locations.len() == 1
+        let same = lf_ask(f, "normal", 10_000)
+        same.text = "fn main() { changed() }\n"
+        assert s.ask(same).locations.len() == 1
+        assert lf_received(f, "initialize").len() == 1
+        assert lf_received(f, "textDocument/didOpen").len() == 1
+        assert lf_received(f, "textDocument/didChange").len() == 1
+        assert lf_received(f, "textDocument/definition").len() == 3
+        // The configuration request is answered by section: a dotted path, then null when missing.
+        let answers = lf_responses(f)
+        assert answers.len() == 1
+        let result = answers[0].get("result") ?? std.json.Value.Null
+        assert result.encode() == "[42,null]"
+        s.stop()
+        assert lf_received(f, "shutdown").len() == 1
+        assert lf_received(f, "exit").len() == 1
+    }
+}
+
+test "a server that has not initialized or is indexing is named in a note, not waited on" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let slow = s.ask(lf_ask(f, "slow-init", 10_000))
+        assert slow.locations.is_empty() && slow.note == .Some("fake is starting")
+        let other = lf_ask(f, "indexing", 10_000)
+        other.server = "fake-indexing"
+        let indexing = s.ask(other)
+        assert indexing.note == .Some("fake-indexing is indexing (Scanning 40%)")
+        s.stop()
+    }
+}
+
+test "an unanswered request times out and is withdrawn" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let a = lf_ask(f, "hang", 10_000)
+        a.definition_timeout_ns = 300_000_000
+        let hung = s.ask(a)
+        assert hung.note == .Some("fake did not answer in time")
+        let loading = lf_ask(f, "loading", 10_000)
+        loading.server = "fake-loading"
+        assert s.ask(loading).note == .Some("fake-loading is still loading")
+        s.stop()
+        let cancels = lf_received(f, "$$/cancelRequest")
+        assert cancels.len() == 1
+    }
+}
+
+test "a crashing server backs off and then gives up" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let first = s.ask(lf_ask(f, "crash", 10_000))
+        assert first.locations.len() <= 1
+        // The crash is noticed when the server's output ends, after the first answer.
+        std.time.sleep(std.time.millis(300))
+        let after = s.ask(lf_ask(f, "crash", 10_000))
+        let .Some(text) = after.note else { assert false; s.stop(); return }
+        assert text.starts_with("fake stopped (fake exited (exit status: 3)") && text.ends_with("restarting soon")
+        let again = s.ask(lf_ask(f, "crash", 10_000))
+        assert again.note == .Some("fake crashed; restarting soon")
+        s.stop()
+    }
+}
+
+test "a server that will not speak utf-16 is refused" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let refused = s.ask(lf_ask(f, "utf8", 10_000))
+        assert refused.note == .Some("fake stopped: server requires position encoding \"utf-8\"; only utf-16 is spoken")
+        s.stop()
+    }
+}
+
+test "past max_servers the least recently used server is shut down" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let a = lf_ask(f, "normal", 10_000)
+        a.max_servers = 1
+        assert s.ask(a).locations.len() == 1
+        let b = lf_ask(f, "normal", 10_000)
+        b.server = "fake-b"
+        b.max_servers = 1
+        assert s.ask(b).locations.len() == 1
+        assert lf_until(f, "shutdown", 1)
+        assert lf_received(f, "initialize").len() == 2
+        s.stop()
+    }
+}
+
+test "an idle server is stopped and a later lookup starts it again" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let a = lf_ask(f, "normal", 10_000)
+        a.idle_ns = 200_000_000
+        assert s.ask(a).locations.len() == 1
+        assert lf_until(f, "shutdown", 1)
+        let b = lf_ask(f, "normal", 10_000)
+        b.idle_ns = 200_000_000
+        assert s.ask(b).locations.len() == 1
+        assert lf_received(f, "initialize").len() == 2
+        s.stop()
+    }
+}
+
+test "a binary that fails its probe never launches" {
+    provide { std.sys.Host, std.sys.Threads.Live, LspSys } {
+        let dir = std.r#test.TempDir.with_prefix("lsp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f = lf_fixture(dir.path())?
+        let s = Service.start()?
+        let a = lf_ask(f, "normal", 10_000)
+        a.probe_expect = "something else"
+        assert s.ask(a).note == .Some("${f.bun} did not identify itself as fake")
+        s.stop()
+        assert lf_received(f, "initialize").is_empty()
+    }
+}
+
+/// Whether the fake logs `count` messages of `method` within five seconds: the service sends
+/// them on its own thread.
+priv fn lf_until(f: Fixture, method: str, count: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100 {
+        if lf_received(f, method).len() >= count { return true }
+        std.time.sleep(std.time.millis(50))
+    }
+    false
+}

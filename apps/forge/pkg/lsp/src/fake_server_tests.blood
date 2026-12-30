@@ -1,0 +1,53 @@
+namespace lsp
+
+/// A language server for the tests, run with Bun. `FAKE_MODE` picks its misbehaviour; every
+/// message it receives is appended to `FAKE_LOG` as one JSON line.
+priv const FAKE_SERVER: str = r#"
+import { appendFileSync } from "node:fs";
+const mode = process.env.FAKE_MODE ?? "normal";
+const log = process.env.FAKE_LOG ?? "/dev/null";
+if (process.argv.includes("--version")) { console.log("fake-lsp 1.0"); process.exit(0); }
+let buffer = Buffer.alloc(0);
+function send(message: unknown) {
+  const body = Buffer.from(JSON.stringify(message));
+  process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]));
+}
+function handle(message: any) {
+  appendFileSync(log, JSON.stringify(message) + "\n");
+  if (message.method === "initialize") {
+    if (mode === "slow-init") return;
+    const capabilities: any = { definitionProvider: true };
+    if (mode === "utf8") capabilities.positionEncoding = "utf-8";
+    if (mode === "indexing") send({ jsonrpc: "2.0", method: "$/progress", params: { token: "t", value: { kind: "begin", title: "Scanning", percentage: 40 } } });
+    send({ jsonrpc: "2.0", id: message.id, result: { capabilities } });
+    if (mode === "crash") setTimeout(() => process.exit(3), 50);
+    return;
+  }
+  if (message.method === "initialized") {
+    send({ jsonrpc: "2.0", id: "cfg", method: "workspace/configuration", params: { items: [{ section: "fake.answer" }, { section: "missing" }] } });
+    return;
+  }
+  if (message.method === "textDocument/definition") {
+    if (mode === "hang") return;
+    if (mode === "loading") { send({ jsonrpc: "2.0", id: message.id, error: { code: -32801, message: "content modified" } }); return; }
+    const uri = message.params.textDocument.uri;
+    send({ jsonrpc: "2.0", id: message.id, result: [{ uri, range: { start: { line: 4, character: 2 }, end: { line: 4, character: 5 } } }] });
+    return;
+  }
+  if (message.method === "shutdown") { send({ jsonrpc: "2.0", id: message.id, result: null }); return; }
+  if (message.method === "exit") process.exit(0);
+}
+process.stdin.on("data", (chunk: Buffer) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const end = buffer.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, end).toString())?.[1]);
+    if (buffer.length < end + 4 + length) return;
+    const body = buffer.subarray(end + 4, end + 4 + length).toString();
+    buffer = buffer.subarray(end + 4 + length);
+    handle(JSON.parse(body));
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+"#
