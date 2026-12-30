@@ -53,19 +53,40 @@ pub fn opencode_db_sessions(db: str, directories: [str], limit: u64) -> Vec<DbSe
     if directories.is_empty() { return [] }
     let conn = bsqlite.Database.open(db) catch { _ => return [] }
     defer bsqlite.Database.close(move conn)
-    let columns = table_columns(mut conn, "session")
+    // opencode copies a session into `session_v2` as it migrates it and keeps the old row.
+    let v2 = table_columns(mut conn, "session_v2")
+    let rows = read_sessions(mut conn, directories, limit, "session_v2", v2, false)
+    let legacy = table_columns(mut conn, "session")
+    let older = read_sessions(mut conn, directories, limit, "session", legacy, v2.contains("id"))
+    for row in move older { rows.push(move row) }
+    rows.sort_by { a, b => recency(b).cmp(recency(a)) }
+    rows.truncate(limit)
+    rows
+}
+
+priv fn recency(s: DbSession) -> i64 { if s.updated_ms > 0 { s.updated_ms } else { s.created_ms } }
+
+priv fn read_sessions(mut conn: bsqlite.Database, directories: [str], limit: u64, table: str, columns: Set<str>, exclude_migrated: bool) -> Vec<DbSession> needs { std.sys.Fs } {
     for needed in ["id", "directory", "time_created", "time_updated"] {
         if !columns.contains(needed) { return [] }
     }
-    let rows = list_sessions(mut conn, columns, directories, limit) ?? return []
+    let rows = list_sessions(mut conn, table, columns, directories, limit, exclude_migrated) ?? return []
     if rows.is_empty() { return rows }
     let ids: Vec<str> = []
     for row in rows { ids.push(row.id.clone()) }
-    let subagents: Map<str, u32> = if columns.contains("parent_id") { subagent_counts(mut conn, ids) } else { Map.new() }
-    let messages = message_counts(mut conn, ids)
+    let subagents: Map<str, u32> = if columns.contains("parent_id") { subagent_counts(mut conn, table, ids) } else { Map.new() }
+    let v2 = table == "session_v2"
+    let messages = if v2 {
+        counts(mut conn, "SELECT session_id, COUNT(*) FROM session_message WHERE session_id IN (${placeholders(ids.len())}) AND type IN ('user','assistant') GROUP BY session_id", ids)
+    } else { message_counts(mut conn, ids) }
     for row in mut rows {
         row.subagents = subagents.lookup(row.id) ?? 0
         row.messages = messages.lookup(row.id) ?? 0
+        if v2 {
+            let tail = v2_turns(mut conn, row.id, DB_MESSAGE_TAIL, true)
+            row.last_reply = if tail.is_empty() { .None } else { .Some(tail[0].text.clone()) }
+            continue
+        }
         row.last_reply = last_reply(mut conn, row.id)
         // The `model` column arrived late and is null on most rows; the message is the source.
         if last_model(mut conn, row.id) is .Some(model) { row.model = .Some(model) }
@@ -82,14 +103,15 @@ priv fn table_columns(mut conn: bsqlite.Database, table: str) -> Set<str> needs 
     out
 }
 
-priv fn list_sessions(mut conn: bsqlite.Database, columns: Set<str>, directories: [str], limit: u64) -> Option<Vec<DbSession>> needs { std.sys.Fs } {
+priv fn list_sessions(mut conn: bsqlite.Database, table: str, columns: Set<str>, directories: [str], limit: u64, exclude_migrated: bool) -> Option<Vec<DbSession>> needs { std.sys.Fs } {
     let title = if columns.contains("title") { "title" } else { "NULL" }
     let model = if columns.contains("model") { "model" } else { "NULL" }
     // A session with a parent is a subagent run, counted against its parent; an archived one
     // the user already put away.
     let parent = if columns.contains("parent_id") { "AND parent_id IS NULL" } else { "" }
     let archived = if columns.contains("time_archived") { "AND time_archived IS NULL" } else { "" }
-    let sql = "SELECT id, $title, time_created, time_updated, $model FROM session WHERE directory IN (${placeholders(directories.len())}) $parent $archived ORDER BY CASE WHEN time_updated > 0 THEN time_updated ELSE time_created END DESC LIMIT ?"
+    let migrated = if exclude_migrated { "AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = session.id)" } else { "" }
+    let sql = "SELECT id, $title, time_created, time_updated, $model FROM $table WHERE directory IN (${placeholders(directories.len())}) $parent $archived $migrated ORDER BY CASE WHEN time_updated > 0 THEN time_updated ELSE time_created END DESC LIMIT ?"
     let params: Vec<bsqlite.OwnedVal> = []
     for d in directories { params.push(text_val(d)) }
     params.push(.Int(std.num.min(limit, std.i64.MAX.to_u64()).to_i64()))
@@ -105,8 +127,8 @@ priv fn list_sessions(mut conn: bsqlite.Database, columns: Set<str>, directories
     .Some(out)
 }
 
-priv fn subagent_counts(mut conn: bsqlite.Database, ids: [str]) -> Map<str, u32> needs { std.sys.Fs } {
-    let sql = "SELECT parent_id, COUNT(*) FROM session WHERE parent_id IN (${placeholders(ids.len())}) GROUP BY parent_id"
+priv fn subagent_counts(mut conn: bsqlite.Database, table: str, ids: [str]) -> Map<str, u32> needs { std.sys.Fs } {
+    let sql = "SELECT parent_id, COUNT(*) FROM $table WHERE parent_id IN (${placeholders(ids.len())}) GROUP BY parent_id"
     counts(mut conn, sql, ids)
 }
 
@@ -154,8 +176,9 @@ priv fn last_reply(mut conn: bsqlite.Database, session_id: str) -> Option<str> n
 pub fn opencode_db_conversation(db: str, session_id: str, limit: u64) -> Vec<DbTurn> needs { std.sys.Fs } {
     let conn = bsqlite.Database.open(db) catch { _ => return [] }
     defer bsqlite.Database.close(move conn)
-    let sql = "SELECT json_extract(m.data, '$$.role'), p.data FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = ?1 AND json_extract(p.data, '$$.type') = 'text' AND COALESCE(json_extract(p.data, '$$.synthetic'), 0) <> 1 ORDER BY m.time_created DESC, m.id DESC, p.time_created DESC, p.id DESC LIMIT ?2"
     let cap = std.num.min(limit, std.i64.MAX.to_u64()).to_i64()
+    if is_v2_session(mut conn, session_id) { return v2_turns(mut conn, session_id, cap, false) }
+    let sql = "SELECT json_extract(m.data, '$$.role'), p.data FROM message m JOIN part p ON p.message_id = m.id WHERE m.session_id = ?1 AND json_extract(p.data, '$$.type') = 'text' AND COALESCE(json_extract(p.data, '$$.synthetic'), 0) <> 1 ORDER BY m.time_created DESC, m.id DESC, p.time_created DESC, p.id DESC LIMIT ?2"
     let rows = conn.query_params(sql, [text_val(session_id), .Int(cap)]) catch { _ => return [] }
     let turns: Vec<DbTurn> = []
     for i in 0..rows.len() {
@@ -163,6 +186,28 @@ pub fn opencode_db_conversation(db: str, session_id: str, limit: u64) -> Vec<DbT
         let .Some(blob) = cell_text(rows, i, 1) else { continue }
         let .Some(text) = part_text(blob) else { continue }
         turns.push(DbTurn { role, text })
+    }
+    turns.reverse()
+    turns
+}
+
+priv fn is_v2_session(mut conn: bsqlite.Database, session_id: str) -> bool needs { std.sys.Fs } {
+    let rows = conn.query_params("SELECT 1 FROM session_v2 WHERE id = ?1", [text_val(session_id)]) catch { _ => return false }
+    rows.len() > 0
+}
+
+/// A `session_v2` conversation, oldest first: a user row's `text`, an assistant row's `text`
+/// content joined by newlines. `preview` keeps the newest assistant prose only.
+priv fn v2_turns(mut conn: bsqlite.Database, session_id: str, limit: i64, preview: bool) -> Vec<DbTurn> needs { std.sys.Fs } {
+    let sql = "SELECT type, CASE type WHEN 'user' THEN json_extract(data, '$$.text') ELSE (SELECT group_concat(json_extract(value, '$$.text'), char(10)) FROM json_each(data, '$$.content') WHERE json_extract(value, '$$.type') = 'text') END AS prose FROM session_message WHERE session_id = ?1 AND type IN ('assistant','user') AND (?2 = 0 OR type = 'assistant') AND json_valid(data) AND (?2 = 1 OR length(trim(prose)) > 0) ORDER BY seq DESC LIMIT ?3"
+    let rows = conn.query_params(sql, [text_val(session_id), .Int(if preview { 1 } else { 0 }), .Int(limit)]) catch { _ => return [] }
+    let turns: Vec<DbTurn> = []
+    for i in 0..rows.len() {
+        let .Some(role) = cell_text(rows, i, 0) else { continue }
+        let .Some(text) = cell_text(rows, i, 1) else { continue }
+        if text.trim().is_empty() { continue }
+        turns.push(DbTurn { role, text })
+        if preview { break }
     }
     turns.reverse()
     turns

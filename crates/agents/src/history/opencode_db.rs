@@ -86,7 +86,35 @@ pub(crate) fn sessions(db: &Path, directories: &[String], limit: usize) -> Vec<D
     let Some(conn) = open(db) else {
         return Vec::new();
     };
-    let columns = columns(&conn, "session");
+    let v2 = columns(&conn, "session_v2");
+    let mut rows = read_sessions(&conn, directories, limit, "session_v2", &v2, false);
+    rows.extend(read_sessions(
+        &conn,
+        directories,
+        limit,
+        "session",
+        &columns(&conn, "session"),
+        v2.contains("id"),
+    ));
+    rows.sort_by_key(|r| {
+        std::cmp::Reverse(if r.updated_ms > 0 {
+            r.updated_ms
+        } else {
+            r.created_ms
+        })
+    });
+    rows.truncate(limit);
+    rows
+}
+
+fn read_sessions(
+    conn: &Connection,
+    directories: &[String],
+    limit: usize,
+    table: &str,
+    columns: &HashSet<String>,
+    exclude_migrated: bool,
+) -> Vec<DbSession> {
     // `id`, `directory` and the two instants are the schema this reads; without
     // them the file is not an opencode session database we understand.
     if !["id", "directory", "time_created", "time_updated"]
@@ -96,10 +124,10 @@ pub(crate) fn sessions(db: &Path, directories: &[String], limit: usize) -> Vec<D
         return Vec::new();
     }
 
-    let mut rows = match list(&conn, &columns, directories, limit) {
+    let mut rows = match list(conn, table, columns, directories, limit, exclude_migrated) {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::debug!(db = %db.display(), %error, "opencode session list failed");
+            tracing::debug!(table, %error, "opencode session list failed");
             return Vec::new();
         }
     };
@@ -109,20 +137,30 @@ pub(crate) fn sessions(db: &Path, directories: &[String], limit: usize) -> Vec<D
 
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let subagents = if columns.contains("parent_id") {
-        subagent_counts(&conn, &ids)
+        subagent_counts(conn, table, &ids)
     } else {
         HashMap::new()
     };
-    let messages = message_counts(&conn, &ids);
+    let messages = if table == "session_v2" {
+        counts(conn, &format!("SELECT session_id, COUNT(*) FROM session_message WHERE session_id IN ({}) AND type IN ('user','assistant') GROUP BY session_id", placeholders(ids.len())), &ids)
+    } else {
+        message_counts(conn, &ids)
+    };
 
     for row in &mut rows {
         row.subagents = subagents.get(&row.id).copied().unwrap_or(0);
         row.messages = messages.get(&row.id).copied().unwrap_or(0);
-        row.last_reply = last_reply(&conn, &row.id);
+        if table == "session_v2" {
+            row.last_reply = v2_turns(conn, &row.id, MESSAGE_TAIL, true)
+                .pop()
+                .map(|t| t.text);
+            continue;
+        }
+        row.last_reply = last_reply(conn, &row.id);
         // The `model` column arrived late and is null on most existing rows, so
         // the message the model actually wrote is the reliable source; the
         // column is only the fallback.
-        if let Some(model) = last_model(&conn, &row.id) {
+        if let Some(model) = last_model(conn, &row.id) {
             row.model = Some(model);
         }
     }
@@ -161,9 +199,11 @@ fn columns(conn: &Connection, table: &str) -> HashSet<String> {
 /// The session rows themselves, without the per-session details.
 fn list(
     conn: &Connection,
+    table: &str,
     columns: &HashSet<String>,
     directories: &[String],
     limit: usize,
+    exclude_migrated: bool,
 ) -> rusqlite::Result<Vec<DbSession>> {
     let optional = |name: &str| {
         if columns.contains(name) {
@@ -184,10 +224,15 @@ fn list(
     } else {
         ""
     };
+    let migrated = if exclude_migrated {
+        "AND NOT EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = session.id)"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT id, {}, time_created, time_updated, {}
-         FROM session
-         WHERE directory IN ({}) {parent} {archived}
+         FROM {table}
+         WHERE directory IN ({}) {parent} {archived} {migrated}
          ORDER BY CASE WHEN time_updated > 0 THEN time_updated ELSE time_created END DESC
          LIMIT ?",
         optional("title"),
@@ -222,9 +267,9 @@ fn list(
 }
 
 /// How many subagent runs each of `ids` spawned.
-fn subagent_counts(conn: &Connection, ids: &[String]) -> HashMap<String, u32> {
+fn subagent_counts(conn: &Connection, table: &str, ids: &[String]) -> HashMap<String, u32> {
     let sql = format!(
-        "SELECT parent_id, COUNT(*) FROM session
+        "SELECT parent_id, COUNT(*) FROM {table}
          WHERE parent_id IN ({}) GROUP BY parent_id",
         placeholders(ids.len())
     );
@@ -319,6 +364,16 @@ pub(crate) fn conversation(db: &Path, session_id: &str, limit: usize) -> Vec<DbT
     let Some(conn) = open(db) else {
         return Vec::new();
     };
+    if conn
+        .query_row(
+            "SELECT 1 FROM session_v2 WHERE id = ?1",
+            [session_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+    {
+        return v2_turns(&conn, session_id, limit, false);
+    }
     let sql = "SELECT json_extract(m.data, '$.role'), p.data
                FROM message m
                JOIN part p ON p.message_id = m.id
@@ -344,6 +399,33 @@ pub(crate) fn conversation(db: &Path, session_id: &str, limit: usize) -> Vec<DbT
                 text: part_text(&blob)?,
             })
         })
+        .collect();
+    turns.reverse();
+    turns
+}
+
+fn v2_turns(conn: &Connection, id: &str, limit: usize, preview: bool) -> Vec<DbTurn> {
+    let sql = "SELECT type, CASE type WHEN 'user' THEN json_extract(data,'$.text') ELSE
+        (SELECT group_concat(json_extract(value,'$.text'), char(10))
+         FROM json_each(data,'$.content') WHERE json_extract(value,'$.type')='text') END AS prose
+        FROM session_message WHERE session_id=?1 AND type IN ('assistant','user')
+        AND (?2=0 OR type='assistant') AND json_valid(data)
+        AND (?2=1 OR length(trim(prose))>0) ORDER BY seq DESC LIMIT ?3";
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![id, preview, limit], |row| {
+        Ok(DbTurn {
+            role: row.get(0)?,
+            text: row.get(1)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    let mut turns: Vec<_> = rows
+        .flatten()
+        .filter(|t| !t.text.trim().is_empty())
+        .take(if preview { 1 } else { limit })
         .collect();
     turns.reverse();
     turns
@@ -456,6 +538,33 @@ mod tests {
 
     fn text_part(text: &str) -> String {
         format!(r#"{{"type":"text","text":"{text}"}}"#)
+    }
+
+    #[test]
+    fn v2_supersedes_migrated_rows_and_keeps_only_conversation_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let conn = write_db(&path);
+        add_session(&conn, "a", "/w", "old", 1);
+        add_session(&conn, "b", "/w", "legacy", 2);
+        conn.execute_batch(r#"
+            CREATE TABLE session_v2 AS SELECT * FROM session WHERE id='a';
+            UPDATE session_v2 SET title='current', time_updated=3;
+            CREATE TABLE session_message(session_id TEXT, seq INTEGER, type TEXT, data TEXT);
+            INSERT INTO session_message VALUES
+            ('a',1,'user','{"text":"ask"}'),
+            ('a',2,'assistant','{"content":[{"type":"reasoning","text":"private"},{"type":"text","text":"one"},{"type":"text","text":"two"}]}'),
+            ('a',3,'idle','{}'),
+            ('a',4,'assistant','{"content":[{"type":"tool"}]}');"#).unwrap();
+        let rows = sessions(&path, &["/w".into()], 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title.as_deref(), Some("current"));
+        assert_eq!(rows[0].messages, 3);
+        assert_eq!(rows[0].last_reply.as_deref(), Some("one\ntwo"));
+        let turns = conversation(&path, "a", 2);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].text, "ask");
+        assert_eq!(turns[1].text, "one\ntwo");
     }
 
     #[test]
