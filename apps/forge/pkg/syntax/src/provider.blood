@@ -103,10 +103,10 @@ priv fn is_plain_relative(path: str) -> bool {
     true
 }
 
-pub fn find(mut cache: Cache, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { files.FsError } {
+pub fn find(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { files.FsError } {
     let .Some(parser) = Ts.parser_new() else { return Answer {} }
     let grammars = Grammars {}
-    let result = try lookup(mut cache, q, parser, mut grammars)
+    let result = try lookup(cache, q, parser, mut grammars)
     grammars.close()
     Ts.parser_delete(parser)
     result?
@@ -114,7 +114,7 @@ pub fn find(mut cache: Cache, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.s
 
 priv fn truncated() -> Answer { Answer { truncated: true } }
 
-priv fn lookup(mut cache: Cache, q: Lookup, parser: Parser, mut grammars: Grammars) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { files.FsError } {
+priv fn lookup(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, q: Lookup, parser: Parser, mut grammars: Grammars) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { files.FsError } {
     let registry = files.Registry.builtin()
     if !is_plain_relative(q.source) { fail files.FsError.EscapesWorkspace(q.source.clone()) }
     let .Some((source_language, source_grammar)) = grammar_for(registry, q.source) else { return Answer {} }
@@ -130,9 +130,9 @@ priv fn lookup(mut cache: Cache, q: Lookup, parser: Parser, mut grammars: Gramma
         .None => if q.position.is_some() { read_source(q.root, q.source)? } else { .None }
     }
     if source_text is .Some((text, stamp)) {
-        cache.parses += 1
+        locked_parsed(cache)
         let .Some(tree) = parse(scan.parser, source_compiled, text, q.deadline) else { return truncated() }
-        let answer = try source_answer(mut cache, q, source_compiled, tree, text, stamp)
+        let answer = try source_answer(cache, q, source_compiled, tree, text, stamp)
         Ts.tree_delete(tree)
         match answer? {
             .Local(found) => return found
@@ -172,7 +172,7 @@ priv fn lookup(mut cache: Cache, q: Lookup, parser: Parser, mut grammars: Gramma
         let family = language.family() == source_language.family()
         if same_family && !family { break }
         let .Some(index) = grammars.get(grammar) else { continue }
-        let definitions = match file_definitions(mut cache, mut scan, grammars.at(index), q, path)? {
+        let definitions = match file_definitions(cache, mut scan, grammars.at(index), q, path)? {
             .Found(d) => d
             .Skipped => continue
             .OverBudget => { cut = .Budget; continue }
@@ -198,7 +198,7 @@ priv enum SourceAnswer {
     Cut
 }
 
-priv fn source_answer(mut cache: Cache, q: Lookup, c: Compiled, tree: Tree, text: str, stamp: Option<Stamp>) -> SourceAnswer needs { Ts } fails { files.FsError } {
+priv fn source_answer(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, q: Lookup, c: Compiled, tree: Tree, text: str, stamp: Option<Stamp>) -> SourceAnswer needs { Ts } fails { files.FsError } {
     let receiver_found: Option<Receiver> = .None
     if q.position is .Some((line, column)) {
         let caret = caret_byte(text, line, column)
@@ -213,11 +213,11 @@ priv fn source_answer(mut cache: Cache, q: Lookup, c: Compiled, tree: Tree, text
         }
     }
     let .Some(definitions) = definitions(c, tree, text, q.deadline) else { return .Cut }
-    if stamp is .Some(s) { cache.put(q.root, q.source, s, definitions) }
+    if stamp is .Some(s) { locked_put(cache, q.root, q.source, s, definitions) }
     .Parsed(definitions, receiver_found)
 }
 
-priv fn file_definitions(mut cache: Cache, mut scan: Scan, c: Compiled, q: Lookup, path: str) -> FileDefinitions needs { Ts, std.sys.Fs } fails { files.FsError } {
+priv fn file_definitions(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, mut scan: Scan, c: Compiled, q: Lookup, path: str) -> FileDefinitions needs { Ts, std.sys.Fs } fails { files.FsError } {
     let full = "${q.root}/$path"
     let st = match (try std.sys.Fs.lstat(full)) {
         .Ok(s) => s
@@ -225,17 +225,17 @@ priv fn file_definitions(mut cache: Cache, mut scan: Scan, c: Compiled, q: Looku
     }
     if !(st.kind is .File) || st.len > files.MAX_FILE_BYTES { return .Skipped }
     let stamp = Stamp { len: st.len, modified: st.modified.ns }
-    if cache.get(q.root, path, stamp) is .Some(definitions) { return .Found(definitions) }
+    if locked_get(cache, q.root, path, stamp) is .Some(definitions) { return .Found(definitions) }
     if scan.parsed_files >= MAX_FILES_PARSED || scan.parsed_bytes + st.len > MAX_BYTES_PARSED { return .OverBudget }
     let .Some(text) = read_bounded(full)? else { return .Skipped }
     scan.parsed_files += 1
     scan.parsed_bytes += st.len
-    cache.parses += 1
+    locked_parsed(cache)
     let .Some(tree) = parse(scan.parser, c, text, q.deadline) else { return .Stopped }
     let parsed = definitions(c, tree, text, q.deadline)
     Ts.tree_delete(tree)
     let .Some(definitions) = parsed else { return .Stopped }
-    cache.put(q.root, path, stamp, definitions)
+    locked_put(cache, q.root, path, stamp, definitions)
     .Found(definitions)
 }
 

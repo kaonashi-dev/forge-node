@@ -619,7 +619,7 @@ priv fn Core.on_open_editor_message(mut core: Core, session_id: proto.Id, move m
             if core.finish_disk(session_id, request_id).is_some() { core.refresh_editor_disk(session_id) }
             let _ = core.finish_reload(session_id, request_id)
         }
-        .FindDefinition { request_id, symbol, position, text, .. } => core.find_definition_at(session_id, request_id, move symbol, position, text.is_some())
+        .FindDefinition { request_id, symbol, position, text, .. } => core.find_definition_at(session_id, request_id, move symbol, position, move text)
         .RunDiagnostics { request_id } => core.request_diagnostics(session_id, request_id)
         .ChangeDetails { request_id, line } => core.request_change_details(session_id, request_id, line)
         .OpenPath { request_id, path, line, column, external, from } => {

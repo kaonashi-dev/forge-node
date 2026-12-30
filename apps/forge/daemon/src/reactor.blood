@@ -56,7 +56,7 @@ pub fn exe_dir(env_home: Option<str>) -> Option<str> needs { std.sys.Env, std.sy
 
 /// `forge-daemon run`: the singleton lock, the data lock, the database, the socket, then the
 /// reactor until a signal or `StopDaemon`.
-pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads, files.RenameSys } {
+pub fn run_daemon() -> u8 needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix, std.sys.Threads, files.RenameSys, syntax.Ts } {
     let startup = match resolve_startup() {
         .Ok(s) => s
         .Err(why) => {

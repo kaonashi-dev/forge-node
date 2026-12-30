@@ -47,11 +47,11 @@ priv fn sx_line_of(text: str, needle: str) -> u32 {
 
 priv fn sx_places(a: Answer) -> Vec<(str, u32)> { [(c.path.clone(), c.line) for c in a.candidates] }
 
-priv fn sx_find(mut cache: Cache, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } {
-    find(mut cache, q) catch { _ => { assert false; Answer {} } }
+priv fn sx_find(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, q: Lookup) -> Answer needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    find(cache, q) catch { _ => { assert false; Answer {} } }
 }
 
-priv fn sx_cache() -> Cache { Cache.new(CACHE_ENTRIES, CACHE_BYTES) }
+priv fn sx_cache() -> std.sync.Shared<std.sync.Mutex<Cache>> { shared_cache() }
 
 /// Every symbol is found at the line of its declaring needle, from `source`.
 priv fn sx_declares(fixture: [(str, str)], source: str, expected: [(str, str, str)]) needs { Ts, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, git.Error } {
@@ -59,9 +59,10 @@ priv fn sx_declares(fixture: [(str, str)], source: str, expected: [(str, str, st
     defer std.r#test.TempDir.close_quiet(move dir)
     let root = sx_repo(dir.path(), fixture)?
     let cache = sx_cache()
+    defer std.sync.Shared.release_mutex(move cache)
     for (symbol, path, needle) in expected {
         let text = for (p, t) in fixture { if p == path { break t.clone() } } else { "" }
-        let answer = sx_find(mut cache, sx_ask(root, source, symbol))
+        let answer = sx_find(cache, sx_ask(root, source, symbol))
         let want: Vec<(str, u32)> = [(path.clone(), sx_line_of(text, needle))]
         assert sx_places(answer) == want
         assert answer.authoritative
@@ -106,7 +107,8 @@ test "typescript interfaces aliases enums classes and constants are definitions"
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/shapes.ts", TYPESCRIPT)])?
         let cache = sx_cache()
-        let draw = sx_find(mut cache, sx_ask(root, "src/view.tsx", "draw"))
+        defer std.sync.Shared.release_mutex(move cache)
+        let draw = sx_find(cache, sx_ask(root, "src/view.tsx", "draw"))
         assert draw.candidates.len() == 2
         sx_declares([("src/view.tsx", "export function View() { return <div />; }\n"), ("src/main.ts", "View();\n")], "src/main.ts", [("View", "src/view.tsx", "function View")])?
     }
@@ -153,7 +155,8 @@ test "a declaration in a comment or a string is not one" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/a.rs", "// fn ghost() {}\nconst NOTE: &str = \"fn ghost() {}\";\n/* struct ghost; */\n"), ("src/b.py", "# def ghost(): pass\nx = 'def ghost(): pass'\n")])?
         let cache = sx_cache()
-        let answer = sx_find(mut cache, sx_ask(root, "src/a.rs", "ghost"))
+        defer std.sync.Shared.release_mutex(move cache)
+        let answer = sx_find(cache, sx_ask(root, "src/a.rs", "ghost"))
         assert answer.candidates.is_empty()
         assert !answer.authoritative
     }
@@ -165,16 +168,17 @@ test "the buffer overrides the saved source" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/main.rs", "fn main() {}\n"), ("src/other.rs", "fn other() {}\n")])?
         let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
         let q = sx_ask(root, "src/main.rs", "fresh")
         q.buffer = .Some("fn main() {}\n\nfn fresh() {}\n")
-        assert sx_places(sx_find(mut cache, q)) == [("src/main.rs", 3u32)]
+        assert sx_places(sx_find(cache, q)) == [("src/main.rs", 3u32)]
         let other = sx_ask(root, "src/other.rs", "main")
         other.buffer = .Some("fn other() {}\n")
-        assert sx_places(sx_find(mut cache, other)) == [("src/main.rs", 1u32)]
+        assert sx_places(sx_find(cache, other)) == [("src/main.rs", 1u32)]
         // The stale saved copy is not offered beside the buffer.
         let main = sx_ask(root, "src/main.rs", "main")
         main.buffer = .Some("\n\nfn main() {}\n")
-        assert sx_places(sx_find(mut cache, main)) == [("src/main.rs", 3u32)]
+        assert sx_places(sx_find(cache, main)) == [("src/main.rs", 3u32)]
     }
 }
 
@@ -186,7 +190,8 @@ priv fn sx_local(fixture: [(str, str)], source: str, symbol: str, needle: str, n
     let q = sx_ask(root, source, symbol)
     q.position = .Some(sx_caret(text, needle, nth))
     let cache = sx_cache()
-    sx_find(mut cache, q)
+    defer std.sync.Shared.release_mutex(move cache)
+    sx_find(cache, q)
 }
 
 priv fn sx_assert_local(a: Answer, expected: Vec<(str, u32)>) {
@@ -282,7 +287,8 @@ test "a key in an ordinary object literal is not a declaration" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/a.ts", "export function send() {\n  post({ title: \"x\" });\n  return { title: 1 };\n}\n")])?
         let cache = sx_cache()
-        assert sx_find(mut cache, sx_ask(root, "src/a.ts", "title")).candidates.is_empty()
+        defer std.sync.Shared.release_mutex(move cache)
+        assert sx_find(cache, sx_ask(root, "src/a.ts", "title")).candidates.is_empty()
     }
 }
 
@@ -324,10 +330,11 @@ test "closer files come first and another family is dropped once one answers" {
             ("aaa/far.rs", "pub fn thing() {}\n"), ("src/a/script.py", "def thing():\n    pass\n")
         ])?
         let cache = sx_cache()
-        let paths: Vec<str> = [c.path.clone() for c in sx_find(mut cache, sx_ask(root, "src/a/main.rs", "thing")).candidates]
+        defer std.sync.Shared.release_mutex(move cache)
+        let paths: Vec<str> = [c.path.clone() for c in sx_find(cache, sx_ask(root, "src/a/main.rs", "thing")).candidates]
         assert paths == ["src/a/near.rs", "src/a/b/deep.rs", "aaa/far.rs"]
         // Another family answers when the source's own has nothing.
-        assert sx_places(sx_find(mut cache, sx_ask(root, "src/a/script.py", "main"))) == [("src/a/main.rs", 1u32)]
+        assert sx_places(sx_find(cache, sx_ask(root, "src/a/script.py", "main"))) == [("src/a/main.rs", 1u32)]
     }
 }
 
@@ -338,18 +345,20 @@ test "a parse budget truncates and the caller limit does not cost authority" {
         let root = sx_repo(dir.path(), [("src/main.rs", "fn main() {}\n")])?
         for n in 0..MAX_FILES_PARSED + 10 { sx_write(root, "src/m$n.rs", "pub fn thing() {}\n")? }
         let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
         let q = sx_ask(root, "src/main.rs", "thing")
         q.limit = 10_000
-        let first = sx_find(mut cache, q)
+        let first = sx_find(cache, q)
         assert first.candidates.len() == MAX_FILES_PARSED
         assert first.truncated && !first.authoritative
         // The cache answers past the parse budget.
-        let second = sx_find(mut cache, q)
+        let second = sx_find(cache, q)
         assert second.candidates.len() == MAX_FILES_PARSED + 10
         assert !second.truncated && second.authoritative
         q.limit = 3
         let fresh = sx_cache()
-        let limited = sx_find(mut fresh, q)
+        defer std.sync.Shared.release_mutex(move fresh)
+        let limited = sx_find(fresh, q)
         assert limited.candidates.len() == 3
         assert limited.truncated && limited.authoritative
     }
@@ -361,23 +370,24 @@ test "the cache spares a second parse until the file changes or is invalidated" 
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/main.rs", "fn main() {}\n"), ("src/lib.rs", "pub fn thing() {}\n")])?
         let cache = sx_cache()
+        defer std.sync.Shared.release_mutex(move cache)
         let q = sx_ask(root, "src/main.rs", "thing")
-        assert sx_find(mut cache, q).candidates.len() == 1
-        assert cache.parses == 1
-        assert sx_find(mut cache, q).candidates.len() == 1
-        assert cache.parses == 1
+        assert sx_find(cache, q).candidates.len() == 1
+        assert parses_of(cache) == 1
+        assert sx_find(cache, q).candidates.len() == 1
+        assert parses_of(cache) == 1
         sx_write(root, "src/lib.rs", "\npub fn thing() {}\n")?
-        assert sx_places(sx_find(mut cache, q)) == [("src/lib.rs", 2u32)]
-        assert cache.parses == 2
-        cache.invalidate(root, .Some("src/lib.rs"))
-        let _ = sx_find(mut cache, q)
-        assert cache.parses == 3
-        cache.invalidate("/elsewhere", .None)
-        let _ = sx_find(mut cache, q)
-        assert cache.parses == 3
-        cache.invalidate(root, .None)
-        let _ = sx_find(mut cache, q)
-        assert cache.parses == 4
+        assert sx_places(sx_find(cache, q)) == [("src/lib.rs", 2u32)]
+        assert parses_of(cache) == 2
+        invalidate_shared(cache, root, .Some("src/lib.rs"))
+        let _ = sx_find(cache, q)
+        assert parses_of(cache) == 3
+        invalidate_shared(cache, "/elsewhere", .None)
+        let _ = sx_find(cache, q)
+        assert parses_of(cache) == 3
+        invalidate_shared(cache, root, .None)
+        let _ = sx_find(cache, q)
+        assert parses_of(cache) == 4
     }
 }
 
@@ -389,7 +399,8 @@ test "an expired lookup stops and says so" {
         let q = sx_ask(root, "src/main.rs", "thing")
         q.deadline = 1
         let cache = sx_cache()
-        let answer = sx_find(mut cache, q)
+        defer std.sync.Shared.release_mutex(move cache)
+        let answer = sx_find(cache, q)
         assert answer.candidates.is_empty() && answer.truncated && !answer.authoritative
     }
 }
@@ -401,12 +412,13 @@ test "outside git or outside its grammars the answer is empty" {
         let outside = std.sys.Fs.resolve(plain.path())?
         sx_write(outside, "src/lib.rs", "pub fn thing() {}\n")?
         let cache = sx_cache()
-        let none = sx_find(mut cache, sx_ask(outside, "src/main.rs", "thing"))
+        defer std.sync.Shared.release_mutex(move cache)
+        let none = sx_find(cache, sx_ask(outside, "src/main.rs", "thing"))
         assert none.candidates.is_empty() && !none.truncated && !none.authoritative
         let dir = std.r#test.TempDir.with_prefix("syntax")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/lib.rs", "pub fn thing() {}\n"), ("app/Main.kt", "fun thing() {}\n")])?
-        let kotlin = sx_find(mut cache, sx_ask(root, "app/Main.kt", "thing"))
+        let kotlin = sx_find(cache, sx_ask(root, "app/Main.kt", "thing"))
         assert kotlin.candidates.is_empty() && !kotlin.truncated && !kotlin.authoritative
     }
 }
@@ -417,7 +429,8 @@ test "a source path that climbs out is refused" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/lib.rs", "pub fn thing() {}\n")])?
         let cache = sx_cache()
-        let refused = try find(mut cache, sx_ask(root, "../x.rs", "thing"))
+        defer std.sync.Shared.release_mutex(move cache)
+        let refused = try find(cache, sx_ask(root, "../x.rs", "thing"))
         assert refused is .Err(files.FsError.EscapesWorkspace(_))
     }
 }
@@ -430,8 +443,9 @@ test "columns count utf16 and long lines are clamped on a char boundary" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = sx_repo(dir.path(), [("src/lib.rs", text), ("src/main.rs", "fn main() {}\n")])?
         let cache = sx_cache()
-        assert sx_find(mut cache, sx_ask(root, "src/main.rs", "wide")).candidates[0].column == 17
-        let shown = sx_find(mut cache, sx_ask(root, "src/main.rs", "thing")).candidates[0].text
+        defer std.sync.Shared.release_mutex(move cache)
+        assert sx_find(cache, sx_ask(root, "src/main.rs", "wide")).candidates[0].column == 17
+        let shown = sx_find(cache, sx_ask(root, "src/main.rs", "thing")).candidates[0].text
         assert shown.len() <= MAX_TEXT_BYTES && shown.starts_with("pub fn thing")
     }
 }

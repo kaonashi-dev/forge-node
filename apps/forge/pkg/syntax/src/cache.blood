@@ -103,3 +103,25 @@ pub fn Cache.invalidate(mut c: Cache, root: str, path: Option<str>) {
 }
 
 pub fn Cache.len(c: Cache) -> u64 { c.entries.len() }
+
+/// The cache every lookup of a daemon shares; each operation holds the lock for one map step,
+/// never across a parse.
+pub fn shared_cache() -> std.sync.Shared<std.sync.Mutex<Cache>> { std.sync.Shared.new_mutex(Cache.new(CACHE_ENTRIES, CACHE_BYTES)) }
+
+priv fn locked_get(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, root: str, path: str, stamp: Stamp) -> Option<Vec<Definition>> {
+    std.sync.Shared.with_mutex(cache) { c => c.get(root, path, stamp) }
+}
+
+priv fn locked_put(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, root: str, path: str, stamp: Stamp, definitions: Vec<Definition>) {
+    std.sync.Shared.with_mutex(cache) { c => c.put(root, path, stamp, definitions) }
+}
+
+priv fn locked_parsed(cache: view std.sync.Shared<std.sync.Mutex<Cache>>) {
+    std.sync.Shared.with_mutex(cache) { c => c.parses += 1 }
+}
+
+pub fn parses_of(cache: view std.sync.Shared<std.sync.Mutex<Cache>>) -> u64 { std.sync.Shared.with_mutex(cache) { c => c.parses } }
+
+pub fn invalidate_shared(cache: view std.sync.Shared<std.sync.Mutex<Cache>>, root: str, path: Option<str>) {
+    std.sync.Shared.with_mutex(cache) { c => c.invalidate(root, path) }
+}

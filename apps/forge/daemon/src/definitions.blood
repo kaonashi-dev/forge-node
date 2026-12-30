@@ -9,15 +9,24 @@ pub struct DefinitionLookup {
     pub symbol: str
     pub ctags: Option<str>
     pub scip: Option<files.ScipQuery> = .None
+    /// 1-based line and UTF-16 column of the caret.
+    pub position: Option<(u32, u32)> = .None
+    /// The editor's unsaved text, when it differs from disk.
+    pub buffer: Option<str> = .None
+    /// The bundled tree-sitter index, `[definitions] syntax`.
+    pub syntax: bool = false
+    /// Every provider together, `[definitions] timeout_ms`.
+    pub timeout_ms: u64 = 3000
 }
 
-pub fn Core.find_definition_at(mut core: Core, session: proto.Id, request: u64, move symbol: str, position: Option<editor_wire.WirePosition>, unsaved: bool) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
+pub fn Core.find_definition_at(mut core: Core, session: proto.Id, request: u64, move symbol: str, position: Option<editor_wire.WirePosition>, move text: Option<str>) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     let .Some(editor) = core.editors.get_view(session) else { return }
     let .Ok((workspace, path)) = core.editor_target(session) else {
         let _ = core.editor_send(session, .Definitions { request_id: request, symbol, places: [], note: .Some("The buffer is not open") })
         return
     }
     let .Some(ws) = core.workspaces.get_view(workspace) else { return }
+    let unsaved = text.is_some()
     let ctags: Option<str> = if core.config.bool_at("definitions.ctags") { .Some(core.config.str_at("definitions.ctags_executable")) } else { .None }
     let scip: Option<files.ScipQuery> = .None
     if core.config.bool_at("definitions.scip") {
@@ -27,7 +36,12 @@ pub fn Core.find_definition_at(mut core: Core, session: proto.Id, request: u64, 
         else if core.sessions.get_view(session) is .Some(s) && s.editor is .Some(state) { query.dirty = query.dirty || state.dirty }
         scip = .Some(query)
     }
-    let lookup = DefinitionLookup { session, slot: editor.slot, request, root: ws.path.clone(), path, symbol, ctags, scip }
+    let caret: Option<(u32, u32)> = match position { .Some(p) => .Some((p.line, p.column)), .None => .None }
+    let lookup = DefinitionLookup {
+        session, slot: editor.slot, request, root: ws.path.clone(), path, symbol, ctags, scip, position: caret, buffer: text
+        syntax: core.config.bool_at("definitions.syntax")
+        timeout_ms: std.num.clamp(core.config.int_at("definitions.timeout_ms"), 200, 30_000)
+    }
     if editor.looking_up {
         let _ = core.editors.modify(session) { e => e.next_lookup = .Some(lookup.clone()) }
         return
@@ -58,53 +72,103 @@ pub fn Core.finish_definition(mut core: Core, lookup: DefinitionLookup, move ans
     }
 }
 
-pub fn DefinitionLookup.resolve(q: DefinitionLookup) -> editor_wire.DaemonMessage needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+/// How far a candidate can be trusted, worst first, as `fs_service::definition::Confidence` ranks
+/// it.
+priv const HEURISTIC: u8 = 0
+priv const SYNTACTIC: u8 = 1
+priv const INDEXED: u8 = 2
+priv const LOCAL: u8 = 3
+
+/// Asks SCIP, the tree-sitter index, ctags and the grep heuristic in that order, and stops at the
+/// first authoritative answer that names something.
+pub fn DefinitionLookup.resolve(q: DefinitionLookup, syntax_cache: view std.sync.Shared<std.sync.Mutex<syntax.Cache>>) -> editor_wire.DaemonMessage needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, syntax.Ts } {
     let limit: u64 = 40
+    let deadline = syntax.deadline_after_ms(q.timeout_ms)
+    let root = std.sys.Fs.resolve(q.root) ?? q.root.clone()
     let answer = DefinitionAnswer {}
     if q.scip is .Some(query) {
-        let indexed = files.scip_definitions(q.root, q.path, q.symbol, limit, query)
-        answer.note = indexed.note.clone()
-        answer.merge(indexed.found, "scip", limit)
-        if indexed.authoritative { return q.reply(move answer, true) }
+        let indexed = files.scip_definitions(root, q.path, q.symbol, limit, query)
+        if indexed.note is .Some(n) { answer.notes.push(n.clone()) }
+        answer.merge(indexed.found, INDEXED, false)
+        if indexed.authoritative && !indexed.found.matches.is_empty() { return q.reply(move answer, .Some("scip")) }
     }
-    if q.ctags is .Some(executable) {
-        let external = try files.ctags_definitions(q.root, q.path, q.symbol, limit, executable)
-        if external is .Ok(found) { answer.merge(found, "ctags", limit) }
+    if q.syntax && !syntax.expired(deadline) {
+        let lookup = syntax.Lookup { root: root.clone(), source: q.path.clone(), symbol: q.symbol.clone(), position: q.position, buffer: q.buffer.clone(), limit, deadline }
+        if (try syntax.find(syntax_cache, lookup)) is .Ok(parsed) {
+            answer.truncated = answer.truncated || parsed.truncated
+            for c in parsed.candidates {
+                let rank = match c.confidence { .Local => LOCAL, .Syntactic => SYNTACTIC, .Heuristic => HEURISTIC }
+                answer.add(c.path, c.line, c.column, c.text, rank)
+            }
+            if parsed.authoritative && !parsed.candidates.is_empty() { return q.reply(move answer, .Some("syntax")) }
+        }
     }
-    match try files.search_definitions(q.root, q.path, q.symbol, limit) {
-        .Ok(found) => answer.merge(found, "grep", limit)
-        .Err(e) => if answer.places.is_empty() && answer.note.is_none() { answer.note = .Some(fs_err(e).message) }
+    if q.ctags is .Some(executable) && !syntax.expired(deadline) {
+        let external = try files.ctags_definitions(root, q.path, q.symbol, limit, executable)
+        if external is .Ok(found) { answer.merge(found, INDEXED, false) }
     }
-    q.reply(move answer, false)
+    if syntax.expired(deadline) {
+        answer.truncated = true
+        return q.reply(move answer, .None)
+    }
+    match try files.search_definitions(root, q.path, q.symbol, limit) {
+        .Ok(found) => answer.merge(found, HEURISTIC, true)
+        .Err(e) => if answer.places.is_empty() && answer.notes.is_empty() { answer.notes.push(fs_err(e).message.clone()) }
+    }
+    q.reply(move answer, .None)
+}
+
+priv struct Ranked {
+    priv place: editor_wire.WirePlace
+    priv rank: u8
 }
 
 priv struct DefinitionAnswer {
-    priv places: Vec<editor_wire.WirePlace> = []
-    priv source: str = ""
+    priv places: Vec<Ranked> = []
     priv truncated: bool = false
-    priv note: Option<str> = .None
+    priv notes: Vec<str> = []
 }
 
-priv fn DefinitionAnswer.merge(mut answer: DefinitionAnswer, found: files.SearchResults, source: str, limit: u64) {
+/// The same file and line from two providers keeps the higher confidence and the known column.
+priv fn DefinitionAnswer.add(mut answer: DefinitionAnswer, path: str, line: u32, column: u32, text: str, rank: u8) {
+    for i in 0..answer.places.len() {
+        if answer.places[i].place.path != path || answer.places[i].place.line != line { continue }
+        if rank > answer.places[i].rank {
+            let kept = if column == 0 { answer.places[i].place.column } else { column }
+            answer.places[i] = Ranked { place: editor_wire.WirePlace { path: path.clone(), line, column: kept, text: text.clone() }, rank }
+        } else if answer.places[i].place.column == 0 {
+            answer.places[i].place.column = column
+        }
+        return
+    }
+    answer.places.push(Ranked { place: editor_wire.WirePlace { path: path.clone(), line, column, text: text.clone() }, rank })
+}
+
+priv fn DefinitionAnswer.merge(mut answer: DefinitionAnswer, found: files.SearchResults, rank: u8, scalar_columns: bool) {
     answer.truncated = answer.truncated || found.truncated
-    if answer.places.is_empty() { answer.source = source.clone() }
     for hit in found.matches {
-        let column = if source == "grep" { wire_column(hit.text, hit.column) } else { hit.column }
-        let duplicate = for i in 0..answer.places.len() {
-            if answer.places[i].path == hit.path && answer.places[i].line == hit.line {
-                if answer.places[i].column == 0 { answer.places[i].column = column }
-                break true
-            }
-        } else { false }
-        if duplicate { continue }
-        if answer.places.len() == limit { answer.truncated = true; continue }
-        answer.places.push(editor_wire.WirePlace { path: hit.path.clone(), line: hit.line, column, text: hit.text.clone() })
+        let column = if scalar_columns { wire_column(hit.text, hit.column) } else { hit.column }
+        answer.add(hit.path, hit.line, column, hit.text, rank)
     }
 }
 
-priv fn DefinitionLookup.reply(q: DefinitionLookup, move answer: DefinitionAnswer, authoritative: bool) -> editor_wire.DaemonMessage {
-    let exact = authoritative && answer.places.len() == 1 && !answer.truncated
-    .Definitions { request_id: q.request, symbol: q.symbol.clone(), places: answer.places, source: answer.source, truncated: answer.truncated, exact, note: answer.note }
+/// Best first: by confidence, then in the order the chain produced them, since each provider
+/// already ranks its own answer. Only an authoritative provider's single parsed or resolved place
+/// is exact.
+priv fn DefinitionLookup.reply(q: DefinitionLookup, move answer: DefinitionAnswer, decided_by: Option<str>) -> editor_wire.DaemonMessage {
+    let limit: u64 = 40
+    let ranked = answer.places
+    let order: Vec<u64> = [i for i in 0..ranked.len()]
+    order.sort_by { a, b => if ranked[a].rank != ranked[b].rank { ranked[b].rank.cmp(ranked[a].rank) } else { a.cmp(b) } }
+    let places: Vec<editor_wire.WirePlace> = []
+    let truncated = answer.truncated
+    for i in order {
+        if places.len() == limit { truncated = true; break }
+        places.push(ranked[i].place.clone())
+    }
+    let exact = decided_by.is_some() && places.len() == 1 && ranked[order[0]].rank >= SYNTACTIC
+    let note: Option<str> = if answer.notes.is_empty() { .None } else { .Some(std.text.join(answer.notes, "; ")) }
+    .Definitions { request_id: q.request, symbol: q.symbol.clone(), places, source: (decided_by ?? "search").clone(), truncated, exact, note }
 }
 
 priv fn wire_column(text: str, column: u32) -> u32 {
@@ -125,7 +189,9 @@ test "definition columns on the editor wire count supplementary characters twice
 }
 
 test "SCIP is opt-in and only a fresh reference bypasses the fallback list" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, syntax.Ts } {
+        let cache = syntax.shared_cache()
+        defer std.sync.Shared.release_mutex(move cache)
         let dir = std.r#test.TempDir.with_prefix("scip-wire")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -135,12 +201,31 @@ test "SCIP is opt-in and only a fresh reference bypasses the fallback list" {
             18, 14, 10, 3, 1, 0, 1, 18, 7, 'l', 'o', 'c', 'a', 'l', ' ', '0']
         std.sys.Fs.write("$root/index.scip", bytes)?
         let q = DefinitionLookup { session: proto.Id.none(), slot: 1, request: 2, root: root.clone(), path: "a.rs", symbol: "x", ctags: .None }
-        assert q.resolve() is .Definitions { source, exact: false, .. } && source == "grep"
+        assert q.resolve(cache) is .Definitions { source, exact: false, .. } && source == "search"
         q.scip = .Some(files.ScipQuery { position: .Some((2, 1)) })
-        let .Definitions { source, places, exact, .. } = q.resolve() else { assert false; return }
+        let .Definitions { source, places, exact, .. } = q.resolve(cache) else { assert false; return }
         assert source == "scip"
         assert exact
         assert places.len() == 1
         assert places[0].column == 4
+    }
+}
+
+test "a binding in scope at the caret is decided by the parse and followed without a list" {
+    provide { std.sys.Host, syntax.Ts } {
+        let cache = syntax.shared_cache()
+        defer std.sync.Shared.release_mutex(move cache)
+        let dir = std.r#test.TempDir.with_prefix("syntax-wire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let _ = git.run_git(root, ["init", "-q"])?
+        std.sys.write_text("$root/lib.rs", "fn value() -> u8 { 1 }\nfn first(value: u8) -> u8 {\n    value + 1\n}\n")?
+        let q = DefinitionLookup { session: proto.Id.none(), slot: 1, request: 2, root: root.clone(), path: "lib.rs", symbol: "value", ctags: .None, position: .Some((3, 5)), syntax: true }
+        let .Definitions { source, places, exact, .. } = q.resolve(cache) else { assert false; return }
+        assert source == "syntax"
+        assert exact
+        assert places.len() == 1 && places[0].line == 2 && places[0].column == 10
+        q.syntax = false
+        assert q.resolve(cache) is .Definitions { exact: false, .. }
     }
 }
