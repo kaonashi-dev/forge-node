@@ -63,10 +63,10 @@ priv fn clean_review(move plan: ReviewPlan, move findings: Vec<proto.Finding>, m
 pub fn Core.finish_review_job(mut core: Core, move done: ReviewDone) needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     match move done {
         .Prepared { owner, plan, settings } => {
-            if owner is .Fix(workspace) && !core.fix_loops.contains(workspace) { return }
+            if owner is .Fix { workspace, token } && !core.fix_loop_is(workspace, token) { return core.discard_review(move plan) }
             let result: Result<proto.Id, proto.ProtocolError> = match move settings { .Ok(s) => try core.admit_review(move plan, move s), .Err(e) => .Err(e) }
             match move owner {
-                .Fix(workspace) => core.fix_review_started(workspace, move result)
+                .Fix { workspace, .. } => core.fix_review_started(workspace, move result)
                 .Spec { reply, id } => {
                     core.spec_review_started(id, move result)
                     core.respond(reply, .Ok(.Ack), true)

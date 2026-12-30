@@ -8,6 +8,7 @@ pub enum FixStep {
 
 pub struct FixLoop {
     pub workspace: proto.Id
+    pub token: u64
     pub max: u32
     pub provider: str
     pub profile: Option<proto.Id>
@@ -33,8 +34,10 @@ pub fn Core.start_fix_loop(mut core: Core, reply: Reply, kind: proto.ClientKind,
     let fixer = provider ?? core.config.str_at("review.provider")
     let profile = if profile_id.is_none() && fixer == run.provider { request.profile_id } else { profile_id }
     let ask = ReviewStart { target: run.target, provider: .Some(run.provider), request }
+    let token = core.next_fix_token
+    core.next_fix_token += 1
     let f = FixLoop {
-        workspace, max: std.num.min(10, std.num.max(1, max_iterations ?? 3)), provider: fixer, profile, ask
+        workspace, token, max: std.num.min(10, std.num.max(1, max_iterations ?? 3)), provider: fixer, profile, ask
         step: .Review(review_id), deadline: std.sys.Clock.now() + core.review_budget()
     }
     core.fix_loops.insert(workspace, f)
@@ -49,6 +52,11 @@ pub fn Core.cancel_fix_loop(mut core: Core, workspace: proto.Id) -> Result<proto
 
 priv fn Core.fix_progress(mut core: Core, f: FixLoop, done: bool, move error: Option<str>) needs { std.sys.Net, std.sys.Poll } {
     core.broadcast(.FixLoopUpdated { workspace_id: f.workspace, iteration: f.iteration, findings: f.findings, done, error })
+}
+
+/// Whether `token` is the loop running for `workspace` now, not one cancelled before it.
+pub fn Core.fix_loop_is(core: Core, workspace: proto.Id, token: u64) -> bool {
+    match core.fix_loops.get_view(workspace) { .Some(f) => f.token == token, .None => false }
 }
 
 pub fn Core.fix_review_started(mut core: Core, workspace: proto.Id, move result: Result<proto.Id, proto.ProtocolError>) needs { std.sys.Net, std.sys.Poll } {
@@ -105,7 +113,7 @@ priv fn Core.advance_fix(mut core: Core, mut f: FixLoop, now: u64) -> Result<boo
             let .Some(state) = review_agent_state(s) else { return .Ok(false) }
             if state == "is waiting for input" { return .Err("the fixer is waiting for an answer in its terminal") }
             core.close_review_agent(id)
-            if (try core.begin_review(.Fix(f.workspace), f.ask.clone())) is .Err(e) { return .Err("the review did not start: ${e.message}") }
+            if (try core.begin_review(.Fix { workspace: f.workspace, token: f.token }, f.ask.clone())) is .Err(e) { return .Err("the review did not start: ${e.message}") }
             f.step = .Starting
         }
     }

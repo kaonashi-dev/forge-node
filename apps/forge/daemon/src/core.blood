@@ -179,6 +179,7 @@ pub linear struct Core {
     pub running_reviews: Vec<RunningReview> = Vec.new_linear()
     pub waiting_reviews: Map<proto.Id, ReviewWait> = Map.new()
     pub fix_loops: Map<proto.Id, FixLoop> = Map.new()
+    pub next_fix_token: u64 = 1
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
