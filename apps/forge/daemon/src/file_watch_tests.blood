@@ -62,3 +62,34 @@ test "a batch past its path budget becomes a rescan" {
     assert over
     assert changed.len() == MAX_WATCH_BATCH_PATHS
 }
+
+// Resolution only proves the directory exists: one the watcher cannot open (here, no permission)
+// must refuse the request instead of being acked unwatched.
+test "a directory the watcher cannot attach refuses the whole watch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forge-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let open = std.path.join(tmp.path(), "open")
+        let locked = std.path.join(tmp.path(), "locked")
+        std.sys.Fs.make_dir_all(open)?
+        std.sys.Fs.create_dir_mode(locked, 0)?
+        let plan = resolve_watch(tmp.path(), ["open", "locked"])?
+        let only_open = resolve_watch(tmp.path(), ["open"])?
+        assert plan.dirs.len() == 2
+        let w = watch.Watch.open(watch.Config { ignore: [], coalesce_ms: WATCH_COALESCE_MS, gitignore: false })?
+        let both = attach_all(mut w, plan)
+        let fine = attach_all(mut w, only_open)
+        watch.Watch.close(move w)
+        std.sys.Fs.remove(locked)?
+        assert both is .Err(e) && e.message.contains("locked")
+        assert fine.is_ok()
+    }
+}
+
+test "a full queue holds a batch and pays it as one rescan once there is room" {
+    assert watch_step(false, [], 0) == .Quiet
+    assert watch_step(false, ["a.rs"], WATCH_QUEUE - 1) == .Send(["a.rs"])
+    assert watch_step(false, ["a.rs"], WATCH_QUEUE) == .Hold
+    assert watch_step(true, [], WATCH_QUEUE) == .Hold
+    assert watch_step(true, ["b.rs"], WATCH_QUEUE - 1) == .Send([""])
+}

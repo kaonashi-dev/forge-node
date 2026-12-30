@@ -45,6 +45,8 @@ pub struct Client {
     pub subscriptions: Set<proto.Id> = Set.new()
     /// Terminals whose deltas were dropped for this client; each owes one resync.
     pub behind: Set<proto.Id> = Set.new()
+    /// Workspaces whose `FileChanged` the queue refused: each is owed one empty-path rescan.
+    pub files_owed: Set<proto.Id> = Set.new()
     /// The last grid of a terminal that ended while this client was behind on it.
     pub finished: Map<proto.Id, Vec<u8>> = Map.new()
 }
@@ -139,7 +141,7 @@ pub fn Core.send_frame(mut core: Core, id: u64, frame: [u8]) -> bool needs { std
 pub fn Core.after_write(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(c) = core.clients.get_view(id) else { return }
     if c.dead { return }
-    let drained = c.queued() <= DELTA_LOW_WATER && !c.behind.is_empty()
+    let drained = c.queued() <= DELTA_LOW_WATER && (!c.behind.is_empty() || !c.files_owed.is_empty())
     let closing = c.closing && c.sent == c.out.len()
     let wants = c.watching_writable != (c.sent < c.out.len())
     if drained { core.recover_client(id) }
@@ -150,7 +152,8 @@ pub fn Core.after_write(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Po
     if wants { core.arm_client(id) }
 }
 
-/// One fresh snapshot per terminal this client fell behind on, never the dropped backlog.
+/// One fresh snapshot per terminal this client fell behind on, never the dropped backlog, then
+/// the file rescans it is owed.
 pub fn Core.recover_client(mut core: Core, id: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(c) = core.clients.get_view(id) else { return }
     let owed: Vec<proto.Id> = []
@@ -178,6 +181,7 @@ pub fn Core.recover_client(mut core: Core, id: u64) needs { std.sys.Net, std.sys
             let _ = c.flush()
         }
     }
+    core.pay_files_owed(id, DELTA_LOW_WATER)
     core.arm_client(id)
 }
 
