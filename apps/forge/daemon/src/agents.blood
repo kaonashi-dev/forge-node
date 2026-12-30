@@ -55,8 +55,7 @@ pub struct AgentsState {
     pub external_waiters: Vec<ExternalNext> = []
     pub external_scanning: bool = false
     pub pending_prompts: Map<proto.Id, PendingPrompt> = Map.new()
-    /// Typed input that arrived between a prompt's paste and its Enter, written after the Enter.
-    pub held_input: Map<proto.Id, Vec<Vec<u8>>> = Map.new()
+    pub held_input: Map<proto.Id, HeldLane> = Map.new()
     pub conversations: Map<proto.Id, (u32, str)> = Map.new()
 }
 
@@ -68,7 +67,7 @@ pub enum AgentOp {
     ProbeProfile { profile: proto.AgentProfile, descriptor: proto.AgentDescriptor, env: proto.ResolvedEnvironment }
     CollectUsage { sources: Vec<UsageSource>, env: proto.ResolvedEnvironment }
     Analytics { window_days: u16, env: proto.ResolvedEnvironment, profiles: Vec<proto.AgentProfile> }
-    Discover { dirs: Option<agents.history.Dirs>, projects: Vec<proto.Project>, workspaces: Vec<proto.Workspace>, profiles: Vec<proto.AgentProfile>, fingerprint: u64 }
+    Discover { dirs: Option<agents.history.Dirs>, projects: Vec<proto.Project>, workspaces: Vec<proto.Workspace>, profiles: Vec<proto.AgentProfile>, orphans: OrphanInputs, fingerprint: u64 }
     Liveness { runs: Vec<proto.ExternalAgentSession>, profiles: Vec<proto.AgentProfile> }
     ExternalTranscript { session: proto.ExternalAgentSession, turns: u32, budget: u64 }
     DeleteExternal { session: proto.ExternalAgentSession }

@@ -157,7 +157,7 @@ pub fn Core.with_external(mut core: Core, move next: ExternalNext) -> Answer nee
     core.agents.external_waiters.push(next)
     if !core.agents.external_scanning {
         core.agents.external_scanning = true
-        if !core.jobs.submit(Job.Agents { reply: .None, op: .Discover { dirs, projects, workspaces, profiles, fingerprint: print } }) {
+        if !core.jobs.submit(Job.Agents { reply: .None, op: .Discover { dirs, projects, workspaces, profiles, orphans: core.orphan_inputs(), fingerprint: print } }) {
             core.agents.external_scanning = false
             let waiting = std.mem.take(mut core.agents.external_waiters)
             let mine = waiting.len() - 1
@@ -390,7 +390,7 @@ pub fn Core.send_context(mut core: Core, reply: Reply, kind: proto.ClientKind, m
     if (try core.db.insert_envelope(envelope)) is .Err(e) { return .Now(.Err(db_err(e))) }
     if terminal is .Some(tid) {
         let modes = match core.terminals.get_view(tid) { .Some(t) => t.engine.modes(), .None => proto.TermModes {} }
-        let _ = core.write_pty(tid, encode_context_paste(paste, label, modes))
+        let _ = core.send_input(tid, encode_context_paste(paste, label, modes))
     }
     .Now(.Ok(.Ack))
 }

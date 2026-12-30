@@ -174,3 +174,48 @@ priv fn ot_refused(text: str) -> bool {
     let _ = json_parse(text) catch { JsonError { .. } => { return true } }
     false
 }
+
+// A model that stops mid-object, wraps the answer in prose or emits an earlier broken attempt
+// still has its first complete schema'd object read; with none, the answer is a refusal.
+test "a malformed answer is refused, and a broken prefix does not hide a later answer" {
+    assert fx_output_error("I could not review this change.").contains("no JSON object")
+    assert fx_output_error(r#"{"schema":"forge.review/v1","summary":"cut off"#).contains("no JSON object")
+    assert fx_output_error(r#"{"schema":1,"findings":[]}"#).contains("unexpected schema ``")
+    let later = parse_output(r#"Draft: {"schema":"forge.review/v1","summary": oops} Final: ```json
+{"schema":"forge.review/v1","summary":"ok","findings":[]}
+```"#)?
+    assert later.summary == "ok"
+}
+
+// Each field is read for what it is: a wrong type is absent, not a failed review, and a finding
+// without a path or a known severity is dropped rather than guessed.
+test "wrong types and out of range values in a finding are dropped or bounded" {
+    let out = parse_output(r#"{"schema":"forge.review/v1","summary":["not","text"],"findings":[
+        "a string, not a finding",
+        {"severity":"P1","title":"no path"},
+        {"severity":"P9","path":"a.rs"},
+        {"severity":"P1","path":"   "},
+        {"severity":" p0 ","path":"a.rs","line":0,"end_line":-3,"confidence":7,"title":42},
+        {"severity":"Nit","path":"b.rs","line":4294967296,"confidence":"high"},
+        {"severity":"P2","path":"c.rs","line":12.5,"confidence":-1}
+    ]}"#)?
+    assert out.summary == ""
+    assert out.findings.len() == 3
+    let a = out.findings[0]
+    assert a.path == "a.rs" && a.severity == .P0 && a.line.is_none() && a.end_line.is_none()
+    assert a.confidence == 1.0 && a.title == ""
+    let b = out.findings[1]
+    assert b.line.is_none() && b.confidence == 0.5
+    let c = out.findings[2]
+    assert c.line.is_none() && c.confidence == 0.0
+}
+
+test "findings past the cap and oversized text are cut, not refused" {
+    let items: Vec<str> = []
+    for i in 0..MAX_FINDINGS + 5 { items.push("{\"severity\":\"P2\",\"path\":\"f$i.rs\"}") }
+    let long = std.text.repeat("x", MAX_TEXT_BYTES * 2)
+    let out = parse_output("{\"schema\":\"forge.review/v1\",\"findings\":[${std.text.join(items, ",")}],\"summary\":\"s\"}")?
+    assert out.findings.len() == MAX_FINDINGS
+    let one = parse_output("{\"schema\":\"forge.review/v1\",\"findings\":[{\"severity\":\"P1\",\"path\":\"a.rs\",\"body\":\"$long\"}]}")?
+    assert one.findings[0].body.len() <= MAX_TEXT_BYTES
+}

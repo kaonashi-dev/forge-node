@@ -14,6 +14,8 @@ pub enum FileOp {
     DeletePath { path: str }
     CopyPath { from: str, to: str }
     Search { query: str, kind: proto.SearchKind, limit: Option<u32> }
+    /// A name search over a listing the index already holds.
+    SearchNames { tree: files.FileTree, ask: NameQuery }
 }
 
 pub fn fs_err(e: files.FsError) -> proto.ProtocolError {
@@ -30,6 +32,25 @@ pub fn fs_err(e: files.FsError) -> proto.ProtocolError {
 pub fn Core.file_request(mut core: Core, reply: Reply, workspace_id: proto.Id, move op: FileOp) -> Answer needs { std.sys.Host, std.os.Libc, pty.PtySys, Posix } {
     let .Some(w) = core.workspaces.get_view(workspace_id) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
     let root = w.path.clone()
+    let names: Option<Option<NameQuery>> = match op {
+        .ListFiles => .Some(.None)
+        .Search { query, kind: .Name, limit } => .Some(.Some(NameQuery { query: query.clone(), limit }))
+        _ => .None
+    }
+    if names is .Some(search) {
+        if core.file_index.get(workspace_id, root) is .Some(tree) {
+            match search {
+                .None => return .Now(.Ok(tree_response(workspace_id, tree)))
+                .Some(ask) => op = .SearchNames { tree, ask }
+            }
+        } else {
+            let generation = core.file_index.begin(workspace_id)
+            if !core.jobs.submit(Job.ListNames { reply, workspace_id, root, generation, search }) {
+                return .Now(.Err(proto.ProtocolError.internal("the daemon is shutting down")))
+            }
+            return .Later
+        }
+    }
     match op {
         .RenamePath { from, to } => {
             core.lane_push(LaneOp.Rename { reply, workspace_id, from: from.clone(), to: to.clone() })
@@ -47,16 +68,15 @@ pub fn Core.file_request(mut core: Core, reply: Reply, workspace_id: proto.Id, m
     .Later
 }
 
-/// Runs on a worker. Returns the answer and the workspace-relative paths a successful mutation
-/// touched, which every client is told about.
-pub fn run_file_op(workspace_id: proto.Id, root: str, move op: FileOp) -> (Result<proto.Response, proto.ProtocolError>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc, files.RenameSys } {
+/// Runs on a worker. Returns the answer, the workspace-relative paths a successful mutation
+/// touched, which every client is told about, and whether it may have changed the listing.
+pub fn run_file_op(workspace_id: proto.Id, root: str, move op: FileOp) -> (Result<proto.Response, proto.ProtocolError>, Vec<str>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc, files.RenameSys } {
     let changed: Vec<str> = []
+    let touched = match op { .WriteFile { .. } | .CreatePath { .. } | .RenamePath { .. } | .DeletePath { .. } | .CopyPath { .. } => true, _ => false }
     let body: Result<proto.Response, files.FsError> = try {
         match move op {
-            .ListFiles => {
-                let tree = files.list_files(root)?
-                proto.Response.FileTree(proto.FileTree { workspace_id, entries: tree.entries, truncated: tree.truncated })
-            }
+            .ListFiles => tree_response(workspace_id, files.list_files(root)?)
+            .SearchNames { tree, ask } => names_response(workspace_id, tree, ask)
             .ListDirectory { path } => .DirectoryListing(files.list_directory(root, path)?)
             .ReadFile { path } => .FileContents(files.read_file(root, path)?.to_proto(workspace_id))
             .ReadImage { path } => {
@@ -97,12 +117,14 @@ pub fn run_file_op(workspace_id: proto.Id, root: str, move op: FileOp) -> (Resul
         }
     }
     match move body {
-        .Ok(r) => (.Ok(r), changed)
-        .Err(e) => (.Err(fs_err(e)), [])
+        .Ok(r) => (.Ok(r), changed, touched)
+        // A failed mutation may still have changed something on its way.
+        .Err(e) => (.Err(fs_err(e)), [], touched)
     }
 }
 
-pub fn Core.on_answered(mut core: Core, reply: Reply, move body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, move changed: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+pub fn Core.on_answered(mut core: Core, reply: Reply, move body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, move changed: Vec<str>, touched: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    if touched { core.file_index.invalidate(workspace_id) }
     core.respond(reply, body, true)
     for path in move changed { core.broadcast(proto.DaemonEvent.FileChanged { workspace_id, path }) }
 }

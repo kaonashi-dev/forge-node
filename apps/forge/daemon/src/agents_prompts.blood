@@ -1,8 +1,8 @@
 /// Cross-session text: bounded prompts into an agent, one checked line into a shell. Both are
 /// audited as context envelopes before a byte is written, and a write whose outcome is unknown
-/// is consumed, never replayed. The reactor is the only writer of a terminal's input queue, so a
-/// paste and its Enter cannot interleave with another request's bytes; typed input that arrives
-/// in the turn between them is held and written after the Enter.
+/// is consumed, never replayed. The reactor is the only writer of a terminal's input queue; a
+/// paste's Enter follows a turn later, and whatever arrives for that terminal in between (typed
+/// input, another paste) waits in its `HeldLane` and is written after the Enter.
 namespace daemon
 
 priv const PROMPT_SUBMIT_DELAY_NS: u64 = 100_000_000
@@ -15,6 +15,50 @@ pub struct PendingPrompt {
     pub submit: bool
     pub terminal: proto.Id
     pub context: proto.Id
+}
+
+/// Who a pending Enter answers once it is written.
+@derive(Eq, Show)
+pub enum EnterFor {
+    /// `reply` is `.None` for a prompt that was queued: its caller was answered at acceptance.
+    Prompt { reply: Option<Reply>, context: proto.Id }
+    Pointer { session_id: proto.Id }
+}
+
+@derive(Eq, Show)
+pub enum Held {
+    Bytes(Vec<u8>)
+    Enter(EnterFor)
+}
+
+/// One terminal's pending Enter and the input that arrived behind it, in arrival order.
+@derive(Eq, Show)
+pub struct HeldLane {
+    pub enter: EnterFor
+    pub after: Vec<Held> = []
+}
+
+/// What follows a written Enter: the bytes up to the next paste's Enter, which then waits its own
+/// turn with everything after it.
+pub fn release_held(move after: Vec<Held>) -> (Vec<Vec<u8>>, Option<HeldLane>) {
+    let out: Vec<Vec<u8>> = []
+    let rest: Vec<Held> = []
+    let next: Option<EnterFor> = .None
+    for h in move after {
+        if next.is_some() {
+            rest.push(move h)
+            continue
+        }
+        match move h {
+            .Bytes(b) => out.push(move b)
+            .Enter(e) => next = .Some(move e)
+        }
+    }
+    let lane: Option<HeldLane> = match move next {
+        .Some(e) => .Some(HeldLane { enter: move e, after: move rest })
+        .None => .None
+    }
+    (out, move lane)
 }
 
 /// Controls are removed (LF and TAB kept for a bracketed paste); size is refused, not cut.
@@ -78,8 +122,16 @@ priv fn Core.audit(mut core: Core, context: proto.Id, caller: Option<proto.Id>, 
 }
 
 /// `SendSessionPrompt`: CR only while the agent is hook-confirmed idle, even for `Now`; one
-/// queued prompt per session, bound to the terminal generation it was accepted for.
-pub fn Core.send_prompt(mut core: Core, caller: Option<proto.Id>, session_id: proto.Id, text: str, submit: bool, when: proto.PromptDelivery) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+/// queued prompt per session, bound to the terminal generation it was accepted for. A submitted
+/// prompt is answered once its Enter is written, so `submitted` reports a write, not a plan.
+pub fn Core.send_prompt(mut core: Core, reply: Option<Reply>, caller: Option<proto.Id>, session_id: proto.Id, text: str, submit: bool, when: proto.PromptDelivery) -> Answer needs { std.sys.Host, std.os.Libc } {
+    match core.accept_prompt(caller, session_id, text, submit, when) {
+        .Ok(pending) => core.deliver_prompt(session_id, pending, when, reply)
+        .Err(e) => .Now(.Err(e))
+    }
+}
+
+priv fn Core.accept_prompt(mut core: Core, caller: Option<proto.Id>, session_id: proto.Id, text: str, submit: bool, when: proto.PromptDelivery) -> Result<PendingPrompt, proto.ProtocolError> needs { std.sys.Host } {
     let cleaned = clean_prompt(text)?
     if when is .Unknown { return .Err(proto.ProtocolError.invalid_request("unknown prompt delivery policy")) }
     let .Some(s) = core.sessions.get_view(session_id) else { return .Err(proto.ProtocolError.not_found("session")) }
@@ -91,7 +143,7 @@ pub fn Core.send_prompt(mut core: Core, caller: Option<proto.Id>, session_id: pr
     let _ = core.check_prompt_target(session_id, when, pending, true)?
     if caller is .Some(id) && !core.sessions.contains(id) { return .Err(proto.ProtocolError.not_found("caller session")) }
     core.audit(pending.context, caller, session_id, "Session prompt (accepted, not proof of delivery)", pending.text)?
-    core.deliver_prompt(session_id, pending, when)
+    .Ok(pending)
 }
 
 /// The queued prompt for `session_id`, once a hook says it went idle. A failure is logged and the
@@ -105,20 +157,20 @@ pub fn Core.deliver_pending_prompt(mut core: Core, session_id: proto.Id) needs {
         core.log.warn("queued prompt delivery failed; not replaying an uncertain write: ${e.text()}")
         return
     }
-    if core.deliver_prompt(session_id, pending, .Queue) is .Err(e) {
+    if core.deliver_prompt(session_id, pending, .Queue, .None) is .Now(.Err(e)) {
         core.log.warn("queued prompt delivery failed; not replaying an uncertain write: ${e.text()}")
     }
 }
 
-priv fn Core.deliver_prompt(mut core: Core, session_id: proto.Id, move pending: PendingPrompt, when: proto.PromptDelivery) -> Result<proto.Response, proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
+priv fn Core.deliver_prompt(mut core: Core, session_id: proto.Id, move pending: PendingPrompt, when: proto.PromptDelivery, reply: Option<Reply>) -> Answer needs { std.sys.Host, std.os.Libc } {
     let idle = match core.sessions.get_view(session_id) { .Some(s) => hook_idle(s), .None => false }
     let context = pending.context
     if !idle && when is .Queue {
         core.agents.pending_prompts.insert(session_id, pending)
-        return .Ok(delivery(context, false, false))
+        return .Now(.Ok(delivery(context, false, false)))
     }
     let terminal = pending.terminal
-    let modes = match core.terminals.get_view(terminal) { .Some(t) => t.engine.modes(), .None => return .Err(proto.ProtocolError.not_found("terminal")) }
+    let modes = match core.terminals.get_view(terminal) { .Some(t) => t.engine.modes(), .None => return .Now(.Err(proto.ProtocolError.not_found("terminal"))) }
     let _ = core.agents.pending_prompts.remove(session_id)
     if idle {
         let now = proto.Timestamp.now()
@@ -129,21 +181,60 @@ priv fn Core.deliver_prompt(mut core: Core, session_id: proto.Id, move pending: 
         if core.sessions.get_cloned(session_id) is .Some(s) { core.broadcast(proto.DaemonEvent.SessionUpdated(s)) }
     }
     let text: str = if modes.bracketed_paste { pending.text.clone() } else { pending.text.replace("\n", " ").replace("\t", " ") }
-    let submitted = pending.submit && idle
-    if core.write_pty(terminal, term.paste(text, modes)) is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, e.message.clone())) }
-    if submitted {
-        core.agents.held_input.insert(terminal, [])
-        core.timers.push(Timer { at: std.sys.Clock.now() + PROMPT_SUBMIT_DELAY_NS, kind: .PromptSubmit { terminal_id: terminal } })
+    let paste = term.paste(text, modes)
+    if !(pending.submit && idle) {
+        if core.send_input(terminal, move paste) is .Err(e) { return .Now(.Err(proto.ProtocolError.new(.IoError, e.message.clone()))) }
+        return .Now(.Ok(delivery(context, true, false)))
     }
-    .Ok(delivery(context, true, submitted))
+    if core.paste_and_enter(terminal, move paste, .Prompt { reply, context }) is .Err(e) { return .Now(.Err(proto.ProtocolError.new(.IoError, e.message.clone()))) }
+    if reply.is_some() { .Later } else { .Now(.Ok(delivery(context, true, true))) }
 }
 
-/// A PTY can coalesce even flushed writes, so the TUI gets a turn to apply the paste before
-/// Enter; input typed meanwhile follows the Enter.
-pub fn Core.submit_prompt(mut core: Core, terminal_id: proto.Id) {
-    let held = core.agents.held_input.remove(terminal_id) ?? []
-    let _ = core.write_pty(terminal_id, std.bytes.of_str("\r"))
-    for bytes in move held { let _ = core.write_pty(terminal_id, move bytes) }
+/// Bytes for `terminal_id`, written now or queued behind its pending Enter.
+pub fn Core.send_input(mut core: Core, terminal_id: proto.Id, move bytes: Vec<u8>) -> Result<(), proto.ProtocolError> {
+    if core.hold_input(terminal_id, bytes) { return .Ok(()) }
+    core.write_pty(terminal_id, move bytes)
+}
+
+/// A PTY can coalesce even flushed writes, so the Enter follows a turn after the paste for the
+/// TUI to apply it first.
+pub fn Core.paste_and_enter(mut core: Core, terminal_id: proto.Id, move paste: Vec<u8>, move enter: EnterFor) -> Result<(), proto.ProtocolError> needs { std.sys.Clock } {
+    if core.agents.held_input.contains(terminal_id) {
+        let _ = core.agents.held_input.modify(terminal_id) { l =>
+            l.after.push(.Bytes(paste.clone()))
+            l.after.push(.Enter(enter.clone()))
+        }
+        return .Ok(())
+    }
+    core.write_pty(terminal_id, move paste)?
+    core.hold_enter(terminal_id, HeldLane { enter: move enter })
+    .Ok(())
+}
+
+priv fn Core.hold_enter(mut core: Core, terminal_id: proto.Id, move lane: HeldLane) needs { std.sys.Clock } {
+    core.agents.held_input.insert(terminal_id, move lane)
+    core.timers.push(Timer { at: std.sys.Clock.now() + PROMPT_SUBMIT_DELAY_NS, kind: .PromptSubmit { terminal_id } })
+}
+
+/// The pending Enter, then what waited behind it up to the next paste's Enter.
+pub fn Core.submit_prompt(mut core: Core, terminal_id: proto.Id) needs { std.sys.Host, std.os.Libc } {
+    let .Some(lane) = core.agents.held_input.remove(terminal_id) else { return }
+    match lane.enter {
+        .Prompt { reply, context } => {
+            let written = core.write_pty(terminal_id, std.bytes.of_str("\r"))
+            if reply is .Some(r) {
+                let body: Result<proto.Response, proto.ProtocolError> = match written {
+                    .Ok(_) => .Ok(delivery(context, true, true))
+                    .Err(e) => .Err(proto.ProtocolError.new(.IoError, "the prompt was pasted but its Enter was not written: ${e.message}"))
+                }
+                core.respond(r, move body, true)
+            }
+        }
+        .Pointer { session_id } => core.submit_pointer(session_id, terminal_id)
+    }
+    let (writes, next) = release_held(move lane.after)
+    for bytes in move writes { let _ = core.write_pty(terminal_id, move bytes) }
+    if next is .Some(l) { core.hold_enter(terminal_id, l) }
 }
 
 /// Whether `bytes` were held behind a pending Enter.
@@ -151,7 +242,7 @@ pub fn Core.hold_input(mut core: Core, terminal_id: proto.Id, bytes: [u8]) -> bo
     if !core.agents.held_input.contains(terminal_id) { return false }
     let copy: Vec<u8> = []
     for b in bytes { copy.push(b) }
-    let _ = core.agents.held_input.modify(terminal_id) { q => q.push(copy.clone()) }
+    let _ = core.agents.held_input.modify(terminal_id) { l => l.after.push(.Bytes(copy.clone())) }
     true
 }
 
@@ -167,7 +258,7 @@ pub fn Core.send_shell_command(mut core: Core, caller: Option<proto.Id>, session
     let modes = match core.terminals.get_view(terminal) { .Some(t) => t.engine.modes(), .None => return .Err(proto.ProtocolError.not_found("terminal")) }
     let bytes = term.paste(line, modes)
     bytes.push('\r')
-    if core.write_pty(terminal, bytes) is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, e.message.clone())) }
+    if core.send_input(terminal, move bytes) is .Err(e) { return .Err(proto.ProtocolError.new(.IoError, e.message.clone())) }
     .Ok(delivery(context, true, true))
 }
 

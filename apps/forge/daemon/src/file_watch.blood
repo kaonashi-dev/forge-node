@@ -114,15 +114,41 @@ priv fn push_watch_path(mut pending: Vec<str>, rel: str) -> bool {
     false
 }
 
+@derive(Eq, Show)
+pub enum WatchStep {
+    Quiet
+    /// The reactor has `WATCH_QUEUE` batches unread: what this pass saw becomes a rescan later.
+    Hold
+    Send(Vec<str>)
+}
+
+/// One watcher pass's decision; a rescan is the single empty path.
+pub fn watch_step(rescan: bool, move paths: Vec<str>, queued: u64) -> WatchStep {
+    if !rescan && paths.is_empty() { return .Quiet }
+    if queued >= WATCH_QUEUE { return .Hold }
+    .Send(if rescan { [""] } else { move paths })
+}
+
+/// Every directory of `plan`, or the refusal of the whole request: a partial watch would be
+/// acked as whole, and the directory it missed would never refresh.
+pub fn attach_all(mut w: watch.Watch, plan: WatchPlan) -> Result<(), proto.ProtocolError> needs { std.sys.Fs } {
+    for d in plan.dirs {
+        if w.attach(d.physical).is_none() { return .Err(proto.ProtocolError.invalid_request("file watch unavailable: cannot watch ${d.physical}")) }
+    }
+    .Ok(())
+}
+
 priv fn watcher_main(move plan: WatchPlan, move sink: std.sync.Sink<Done>, move waker: std.sys.Waker, move stop: std.sync.Shared<std.sync.Atomic<u64>>, move queued: std.sync.Shared<std.sync.Atomic<u64>>, client: u64, generation: u64, workspace_id: proto.Id, reply: Reply) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, pty.PtySys } {
     let opened: Result<watch.Watch, std.sys.IoError> = try watch.Watch.open(watch.Config { ignore: [], coalesce_ms: WATCH_COALESCE_MS, gitignore: false })
     match move opened {
         .Ok(w) => {
-            for d in plan.dirs { let _ = w.attach(d.physical) }
-            match sink.send(Done.WatchStarted { reply, started: .Ok(()) }) {
+            let started = attach_all(mut w, plan)
+            let refused = started.is_err()
+            match sink.send(Done.WatchStarted { reply, started }) {
                 .Ok(_) => waker.wake()
                 .Err(e) => drop_done(send_error_item(move e))
             }
+            if refused { stop.with { a => a.store(1, .Release) } }
             let batch: Vec<watch.Event> = []
             let over: Vec<watch.Overflow> = []
             let rescan = false
@@ -137,12 +163,15 @@ priv fn watcher_main(move plan: WatchPlan, move sink: std.sync.Sink<Done>, move 
                 for e in batch {
                     if e.path.len() > MAX_WATCH_PATH_BYTES || collect_watch_paths(plan, e.path, mut paths) { rescan = true }
                 }
-                if !rescan && paths.is_empty() { continue }
-                if queued.with({ a => a.load(.Acquire) }) >= WATCH_QUEUE {
-                    rescan = true
-                    continue
+                let depth = queued.with({ a => a.load(.Acquire) })
+                let sent: Vec<str> = match watch_step(rescan, move paths, depth) {
+                    .Quiet => continue
+                    .Hold => {
+                        rescan = true
+                        continue
+                    }
+                    .Send(p) => p
                 }
-                let sent: Vec<str> = if rescan { [""] } else { paths }
                 queued.with { a => let _ = a.fetch_add(1, .AcqRel) }
                 match sink.send(Done.FilesChanged { client, generation, workspace_id, paths: sent }) {
                     .Ok(_) => waker.wake()
@@ -255,10 +284,36 @@ pub fn Core.on_files_changed(mut core: Core, client: u64, generation: u64, works
         }
     }
     if !live { return }
+    for path in paths { core.invalidate_editor_files(workspace_id, path) }
+    let owed = match core.clients.get_view(client) { .Some(c) => c.files_owed.contains(workspace_id), .None => return }
+    if owed { return }
     for path in move paths {
-        core.invalidate_editor_files(workspace_id, path)
         let .Some(frame) = encode_event(proto.DaemonEvent.FileChanged { workspace_id, path }) else { continue }
-        if !core.send_frame(client, frame) { break }
+        if !core.send_frame(client, frame) {
+            // The queue that refused this also carries terminal deltas; a full one is owed one
+            // rescan, paid once it drains, rather than a dropped connection or a lost change.
+            let _ = core.clients.modify(client) { c => let _ = c.files_owed.insert(workspace_id) }
+            return
+        }
+    }
+}
+
+/// The rescans a client's full queue could not take, while it stays at or under `low`.
+pub fn Core.pay_files_owed(mut core: Core, id: u64, low: u64) needs { std.sys.Net, std.sys.Poll } {
+    let owed: Vec<proto.Id> = match core.clients.get_view(id) { .Some(c) => c.files_owed.items(), .None => return }
+    for workspace_id in owed {
+        let fits = match core.clients.get_view(id) { .Some(c) => c.queued() <= low, .None => return }
+        if !fits { return }
+        let .Some(frame) = encode_event(proto.DaemonEvent.FileChanged { workspace_id, path: "" }) else { continue }
+        let sent = false
+        let _ = core.clients.modify(id) { c =>
+            sent = c.push_frame(frame)
+            if sent {
+                let _ = c.files_owed.remove(workspace_id)
+                let _ = c.flush()
+            }
+        }
+        if !sent { return }
     }
 }
 

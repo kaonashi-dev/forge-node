@@ -106,3 +106,31 @@ test "a path is within itself and its ancestors only" {
     assert !path_within("/a/bc", "/a/b")
     assert path_within("/a", "/")
 }
+
+// A row-less checkout under either managed directory is History's; one a rule covers, a loose
+// file and another project's directory are not.
+test "history finds managed worktree directories that no rule covers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("forge-orphans")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonical_or_self(tmp.path())
+        let id = proto.Id.parse("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e")
+        let now = proto.Timestamp.now()
+        let repo = std.path.join(root, "My Repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let project = proto.Project { id, project_group_id: .None, name: "r", root_path: repo.clone(), git_root: .Some(repo.clone()), created_at: now.clone(), last_opened_at: now.clone() }
+        let named = std.path.join(root, project_dir_name(repo, id))
+        let legacy = std.path.join(root, id.text())
+        for d in [std.path.join(named, "kept"), std.path.join(named, "forgotten"), std.path.join(legacy, "old"), std.path.join(root, "other-123456/x")] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write(std.path.join(named, "loose.txt"), std.bytes.of_str("x"))?
+        let rule = proto.WorktreeIgnore { project_id: id, path: std.path.join(named, "forgotten"), scope: .Exact, created_at: now.clone() }
+        let found = history_orphans(OrphanInputs { worktrees_root: root.clone(), config_ignore: [], projects: [(project, [rule])] })
+        let paths: Vec<str> = []
+        for f in found {
+            assert f.0 == id
+            paths.push(f.1.clone())
+        }
+        paths.sort()
+        assert paths == [std.path.join(legacy, "old"), std.path.join(named, "kept")]
+    }
+}

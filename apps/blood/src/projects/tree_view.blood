@@ -121,6 +121,8 @@ priv fn row_menu(mut v: ui.View<Msg>, of: MenuOf) {
 /// One line with its guides, and the gap under it, so the guides meet.
 priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
     let (kind, depth): (str, u64) = match x.spot { .Group(_) => ("g", 0), .Project(_) => ("p", 0), .Idle(_) => ("idle", 1), .Checkout(_) => ("w", 1), .Review(_) => ("r", 2), .Session(_) => ("s", 2), .Actions(_) => ("a", 2) }
+    // Only rows with hover-only controls read hover: it makes every hover change rebuild the view.
+    let hovered = (x.spot is .Project(_) || x.spot is .Checkout(_)) && v.hover_within(v.id_at(kind, x.spot.id().lo))
     v.row_at(kind, x.spot.id().lo, ui.Box { w: .Fill, h: .Fixed(s.tree_pitch()) }) { mut v =>
         for i in 0..depth {
             v.row_at("lane", i, ui.Box { w: .Fixed(TREE_STEP), h: .Fill, pad: ui.Insets { left: GUIDE_X, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
@@ -130,9 +132,9 @@ priv fn App.tree_line(s: App, mut v: ui.View<Msg>, x: TreeLine) {
         let spec = RowSpec { height: s.prefs.chrome.row_h, width: s.rail_w() - depth.to_f32() * TREE_STEP, ring: s.projects.tree.keyed && s.projects.tree.focused && s.projects.tree.cursor == .Some(x.spot) }
         match x.spot {
             .Group(id) => s.group_row(mut v, x, id, spec)
-            .Project(id) => s.project_row(mut v, x, id, spec)
+            .Project(id) => s.project_row(mut v, x, id, spec, hovered)
             .Idle(_) => s.idle_row(mut v, x, spec)
-            .Checkout(id) => s.checkout_row(mut v, x, id, spec)
+            .Checkout(id) => s.checkout_row(mut v, x, id, spec, hovered)
             .Review(id) => s.review_row(mut v, x, id, spec)
             .Session(id) => s.session_row(mut v, x, id, spec)
             .Actions(id) => s.pinned_row(mut v, id, spec)
@@ -201,20 +203,23 @@ pub fn Thumb.fitted(p: Thumb, side: f32) -> ui.Size {
     ui.Size { w: p.w * k, h: p.h * k }
 }
 
-priv fn App.project_row(s: App, mut v: ui.View<Msg>, x: TreeLine, id: Id, spec: RowSpec) {
+priv fn App.project_row(s: App, mut v: ui.View<Msg>, x: TreeLine, id: Id, spec: RowSpec, hovered: bool) {
     let t: view Theme = s.theme
     let p = s.store.projects[x.ix]
     let open = openness(mut v, "fold", x.fold == .Open)
     let waits = if x.waits { ICON_SMALL + SPACE_4 } else { 0.0 }
-    let full = RowSpec { emphasis: .Strong, before: ICON_SMALL + SPACE_4 + AVATAR, after: MINI * 2.0 + SPACE_4 + waits, ..spec }
+    let acts = if hovered { MINI * 2.0 + SPACE_4 } else { 0.0 }
+    let full = RowSpec { emphasis: .Strong, before: ICON_SMALL + SPACE_4 + AVATAR, after: acts + waits, ..spec }
     list_row(mut v, "row", full, p.name, t, { mut v =>
         chevron(mut v, "c", open, t.subtle)
         s.project_avatar(mut v, p)
     }, { mut v =>
-        reveal(mut v, "act", false, SPACE_4) { mut v =>
-            if p.is_git { mini_button(mut v, "new", .Plus, t, .Ask(.WorktreeIn(id))) } else { v.spacer("new", .Fixed(MINI), .Fixed(1.0)) }
-            mini_button(mut v, "more", .MoreHorizontal, t, .Nop)
-            row_menu(mut v, .Project(id))
+        if hovered {
+            reveal(mut v, "act", false, SPACE_4) { mut v =>
+                if p.is_git { mini_button(mut v, "new", .Plus, t, .Ask(.WorktreeIn(id))) } else { v.spacer("new", .Fixed(MINI), .Fixed(1.0)) }
+                mini_button(mut v, "more", .MoreHorizontal, t, .Nop)
+                row_menu(mut v, .Project(id))
+            }
         }
         if x.waits { glyph(mut v, "waits", .NeedsYou, ICON_SMALL, t.needs_you.solid) }
     })
@@ -233,7 +238,7 @@ pub fn Workspace.chip(w: Workspace) -> Option<(str, ToneKind)> {
     .Some(if sync.len() > 0 { (sync, .Info) } else { ("clean", .Neutral) })
 }
 
-priv fn App.checkout_row(s: App, mut v: ui.View<Msg>, x: TreeLine, id: Id, spec: RowSpec) {
+priv fn App.checkout_row(s: App, mut v: ui.View<Msg>, x: TreeLine, id: Id, spec: RowSpec, hovered: bool) {
     let t: view Theme = s.theme
     let w = s.store.workspaces[x.ix]
     let shut = x.fold == .Shut
@@ -245,18 +250,23 @@ priv fn App.checkout_row(s: App, mut v: ui.View<Msg>, x: TreeLine, id: Id, spec:
     let chip_w = if state is .Some((label, _)) { chip_width(mut v, label) + SPACE_4 } else { 0.0 }
     let pull_w = if x.pull is .Some(n) { chip_width(mut v, "#$n") + SPACE_4 } else { 0.0 }
     let waits = if x.waits { ICON_SMALL + SPACE_4 } else { 0.0 }
-    let tools = pull_w + waits + MINI * 4.0 + ICON_ROW + SPACE_1 + SPACE_4 * 4.0
-    list_row(mut v, "row", RowSpec { selected: on, before: ICON_ROW, after: chip_w + tools, ..spec }, w.label(), t, { mut v => glyph(mut v, "i", if w.main { .Git } else { .Worktree }, ICON_ROW, t.muted) }, { mut v =>
+    let acts = on || hovered
+    let fold = x.fold != .None && (acts || shut)
+    let acts_w = if acts { MINI * 4.0 + SPACE_4 * 4.0 } else { 0.0 }
+    let fold_w = if fold { ICON_ROW + SPACE_1 } else { 0.0 }
+    list_row(mut v, "row", RowSpec { selected: on, before: ICON_ROW, after: chip_w + pull_w + waits + acts_w + fold_w, ..spec }, w.label(), t, { mut v => glyph(mut v, "i", if w.main { .Git } else { .Worktree }, ICON_ROW, t.muted) }, { mut v =>
         if x.waits { glyph(mut v, "waits", .NeedsYou, ICON_SMALL, t.needs_you.solid) }
         if x.pull is .Some(n) { chip(mut v, "pr", "#$n", .Accent, t) }
         if state is .Some((label, kind)) { chip(mut v, "s", label, kind, t) }
-        reveal(mut v, "act", on, SPACE_4) { mut v =>
-            mini_button(mut v, "shell", .Terminal, t, .NewShell(id))
-            mini_button(mut v, "changes", .Git, t, .Inspect(id, .Git))
-            mini_button(mut v, "files", .Files, t, .Inspect(id, .Files))
-            run_menu_button(mut v, "run", id, t)
+        if acts {
+            reveal(mut v, "act", on, SPACE_4) { mut v =>
+                mini_button(mut v, "shell", .Terminal, t, .NewShell(id))
+                mini_button(mut v, "changes", .Git, t, .Inspect(id, .Git))
+                mini_button(mut v, "files", .Files, t, .Inspect(id, .Files))
+                run_menu_button(mut v, "run", id, t)
+            }
         }
-        if x.fold == .None { return }
+        if !fold { return }
         reveal(mut v, "fold", on || shut, 0.0) { mut v =>
             let st = v.style(ui.Style { radius: RADIUS_SM, hover_bg: .Some(t.hover) })
             v.row("b", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.all(SPACE_1), style: st }) { mut v =>

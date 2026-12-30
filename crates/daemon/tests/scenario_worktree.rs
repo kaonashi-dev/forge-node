@@ -670,3 +670,53 @@ fn factory_reset_removes_managed_state_but_keeps_repository_files() {
 
     common::stop_daemon(&client);
 }
+
+/// While a removal waits for a session that ignores SIGHUP and SIGTERM to die, the project's
+/// workspace is already marked, so an ended session in it cannot restart and lose its row to the
+/// removal while its new PTY keeps running.
+#[test]
+fn an_ended_session_cannot_restart_while_its_project_is_being_removed() {
+    let harness = common::Harness::new();
+    let repo = test_support::init_repo().expect("git repo (git must be installed)");
+    let daemon = harness.boot_with(|cfg| cfg.sessions.kill_grace_ms = 5_000);
+    let client = daemon.connect("restart-during-removal");
+    let events = client.events();
+    let workspace_id = common::add_main_workspace(&client, repo.path());
+    let (project_id, _) = project_snapshot(&client);
+
+    let (ended, _) = common::create_shell_session(&client, &events, workspace_id);
+    assert!(common::kill_and_wait(&client, &events, ended));
+    let (_, stubborn) = common::create_shell_session(&client, &events, workspace_id);
+    common::attach(&client, stubborn, 80, 24);
+    common::wait_for_shell_prompt(&client, &events, stubborn);
+    common::write_input(
+        &client,
+        stubborn,
+        "trap '' HUP TERM INT; echo forge_\"\"trapped\n",
+    );
+    common::wait_for_row(&events, common::DEADLINE, |text| {
+        text.contains("forge_trapped")
+    })
+    .expect("the shell should ignore the polite signals");
+
+    let remover = daemon.connect("remover");
+    let removal = std::thread::spawn(move || {
+        remover.request(Request::RemoveProject {
+            project_id,
+            policy: protocol::RemoveProjectPolicy::KillSessionsKeepWorktrees,
+        })
+    });
+    // Far inside the 5 s grace the stubborn shell holds the removal open for.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let restart = client.request(Request::RestartSession { session_id: ended });
+    let removed = removal.join().expect("removal thread");
+    common::stop_daemon(&client);
+
+    match restart {
+        Err(client::ClientError::Protocol(p)) => {
+            assert_eq!(p.code, protocol::ErrorCode::Conflict, "{}", p.message);
+        }
+        other => panic!("a restart during the removal must be refused, got {other:?}"),
+    }
+    assert_eq!(removed.expect("RemoveProject"), Response::Ack);
+}

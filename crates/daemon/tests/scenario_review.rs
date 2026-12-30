@@ -4869,3 +4869,87 @@ fn a_review_runs_as_a_profile_and_reads_its_answer_from_that_account() {
         done.coverage.notes
     );
 }
+
+/// An agent that starts a review without naming a profile reviews from its own account when it
+/// runs the reviewing provider, so `forgectl review start` from a work session does not fall back
+/// to the default login.
+#[test]
+fn an_agents_review_without_a_profile_runs_as_the_callers() {
+    let harness = common::Harness::new();
+    install_reviewer(&harness, &answer(&[]), Reviewer::Answers);
+    let repo = seeded_repo();
+    let daemon = boot_configured(&harness, |_| {});
+    let client = daemon.connect("scenario-review");
+    let events = client.events();
+    let workspace = workspace_at(&client, repo.path());
+    let personal = domain::AgentProfile {
+        id: domain::AgentProfileId::new(),
+        provider_id: domain::AgentProviderId::new("claude"),
+        name: "Personal".into(),
+        executable: None,
+        config_dir: Some(harness.root().join("accounts/personal")),
+        args: Vec::new(),
+        created_at: domain::Timestamp::now(),
+    };
+    client
+        .request(Request::SaveAgentProfile {
+            profile: personal.clone(),
+        })
+        .expect("SaveAgentProfile");
+    let Ok(Response::SessionCreated {
+        session_id: caller, ..
+    }) = client.request(Request::CreateAgentSession {
+        workspace_id: workspace,
+        provider_id: domain::AgentProviderId::new("claude"),
+        profile_id: Some(personal.id),
+        parent: None,
+        role: domain::SessionRole::Generic,
+        resume: None,
+        initial_prompt: None,
+        read_only: false,
+        model: None,
+        effort: None,
+        title: None,
+    })
+    else {
+        panic!("the caller agent should start");
+    };
+    let agent = client::Client::connect_with(
+        &daemon.socket,
+        protocol::Hello {
+            protocol_version: protocol::PROTOCOL_VERSION,
+            client_version: "agent".into(),
+            client_kind: protocol::ClientKind::Cli,
+            caller_session_id: Some(caller),
+        },
+    )
+    .expect("connect as the agent");
+    let review_id = match agent.request(Request::StartReview {
+        target: ReviewTarget::Workspace {
+            workspace_id: workspace,
+            base: None,
+        },
+        tier: None,
+        provider: None,
+        preset: None,
+        instructions: None,
+        model: None,
+        effort: None,
+        profile_id: None,
+        reviewers: domain::ReviewerOptions::default(),
+    }) {
+        Ok(Response::ReviewStarted { review_id }) => review_id,
+        other => panic!("{other:?}"),
+    };
+    let model = wait_run(&events, review_id, |run| run.session_id.is_some());
+    report_idle(&client, model.session_id.expect("reviewer"));
+    let done = wait_run(&events, review_id, |run| run.status.is_finished());
+    assert_eq!(done.status, ReviewStatus::Completed, "{:?}", done.error);
+    assert!(
+        done.coverage
+            .notes
+            .contains(&"reviewer: claude · Personal".to_owned()),
+        "{:?}",
+        done.coverage.notes
+    );
+}

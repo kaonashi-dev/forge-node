@@ -539,8 +539,10 @@ pub fn Core.spec_deliver_to_planner(mut core: Core, id: proto.Id, label: str, pr
 }
 
 priv fn Core.spec_queue(mut core: Core, session: proto.Id, text: str) -> Result<(), proto.ProtocolError> needs { std.sys.Host, std.os.Libc } {
-    let _ = core.send_prompt(.None, session, text, true, .Queue)?
-    .Ok(())
+    match core.send_prompt(.None, .None, session, text, true, .Queue) {
+        .Now(.Err(e)) => .Err(e)
+        _ => .Ok(())
+    }
 }
 
 /// A gate decision's text, verbatim, to the agent that has to act on it.

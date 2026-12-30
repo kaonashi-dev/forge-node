@@ -38,13 +38,12 @@ pub enum TimerKind {
     EditorDue { session_id: proto.Id }
     /// Wakes the reactor so `Core.settle_actions` sees a readiness, dependency or idle deadline.
     ActionWake
-    /// The Enter that follows a delivered prompt's paste.
+    /// The Enter that follows a paste into an agent, and what was held behind it.
     PromptSubmit { terminal_id: proto.Id }
     UsageSweep
     /// A pull-request agent's deadline, seen by `Core.settle_pr_agents`.
     PrAgentDue
     DeliverMail
-    SubmitPointer { session_id: proto.Id, terminal_id: proto.Id }
 }
 
 @derive(Eq, Show)
@@ -120,6 +119,7 @@ pub linear struct Core {
     /// Workspaces whose rows are being removed; session creation refuses them.
     pub removing: Set<proto.Id> = Set.new()
     pub status_checks: Map<proto.Id, u64> = Map.new()
+    pub file_index: FileIndex = FileIndex {}
     pub env: Option<proto.ResolvedEnvironment> = .None
     pub term: Option<TermSelection> = .None
     pub env_waiters: Vec<Deferred> = []
@@ -179,6 +179,7 @@ pub linear struct Core {
     pub running_reviews: Vec<RunningReview> = Vec.new_linear()
     pub waiting_reviews: Map<proto.Id, ReviewWait> = Map.new()
     pub fix_loops: Map<proto.Id, FixLoop> = Map.new()
+    pub next_fix_token: u64 = 1
 }
 
 pub fn Core.now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }

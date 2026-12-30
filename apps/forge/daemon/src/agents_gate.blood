@@ -123,11 +123,27 @@ priv fn Core.refuse_agent_for_person(core: Core, caller: Option<proto.Id>, reque
     .None
 }
 
+/// A review an agent starts without naming a profile runs from the caller's account when the
+/// caller runs the reviewing provider, instead of the default login.
+priv fn Core.inherit_review_profile(core: Core, caller: Option<proto.Id>, move request: proto.Request) -> proto.Request {
+    let .Some(id) = caller else { return request }
+    let .Some(s) = core.sessions.get_view(id) else { return request }
+    match move request {
+        .StartReview { target, tier, provider, profile_id: .None, preset, instructions, model, effort, reviewers } => {
+            let reviewer = provider.clone() ?? core.config.str_at("review.provider")
+            let inherited: Option<proto.Id> = if s.agent_provider_id == .Some(reviewer) { s.agent_profile_id } else { .None }
+            .StartReview { target, tier, provider, profile_id: inherited, preset, instructions, model, effort, reviewers }
+        }
+        other => other
+    }
+}
+
 /// Runs before `dispatch` matches: refusals by caller, the snapshot's agent fields, the agent
 /// arms of requests that `sessions.blood` owns, and input held behind a prompt's Enter.
 pub fn Core.agents_intercept(mut core: Core, reply: Reply, kind: proto.ClientKind, move request: proto.Request) -> Intercept needs { std.sys.Host, std.os.Libc, pty.PtySys } {
     let connection_caller: Option<proto.Id> = match core.clients.get_view(reply.client) { .Some(c) => c.caller_session_id, .None => .None }
     if core.refuse_agent_for_person(connection_caller, request) is .Some(e) { return .Answered(.Now(.Err(e))) }
+    let request = core.inherit_review_profile(connection_caller, move request)
     match request {
         .SubscribeSession { caller_session_id, .. } | .UnsubscribeSession { caller_session_id, .. } | .ListSessionSubscriptions { caller_session_id } => {
             if connection_caller != .Some(caller_session_id) { return .Answered(.Now(.Err(proto.ProtocolError.precondition_failed("subscriptions require the calling session")))) }
@@ -222,9 +238,9 @@ pub fn run_agent_op(move op: AgentOp, reaped: std.sync.Sink<u32>) -> AgentOut ne
         }
         .CollectUsage { sources, env } => .UsageCollected { usage: collect_usage(sources, env) }
         .Analytics { window_days, env, profiles } => .Analytics { window_days, analytics: agents.usage.collect_analytics(window_days, env, profiles) }
-        .Discover { dirs, projects, workspaces, profiles, fingerprint } => {
+        .Discover { dirs, projects, workspaces, profiles, orphans, fingerprint } => {
             let sessions: Vec<proto.ExternalAgentSession> = match dirs {
-                .Some(d) => agents.history.discover_in(d, projects, workspaces, profiles, [])
+                .Some(d) => agents.history.discover_in(d, projects, workspaces, profiles, history_orphans(orphans))
                 .None => []
             }
             .Discovered { sessions, fingerprint }

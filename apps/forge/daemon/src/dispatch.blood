@@ -140,7 +140,7 @@ pub fn Core.dispatch(mut core: Core, reply: Reply, kind: proto.ClientKind, move 
         .ListProviderUsage => core.list_provider_usage(reply)
         .GetUsageAnalytics { window_days } => core.usage_analytics(reply, kind, window_days)
         .CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title } => core.create_agent_session(reply, kind, proto.Request.CreateAgentSession { workspace_id, provider_id, profile_id, parent, role, resume, initial_prompt, read_only, model, effort, title })
-        .SendSessionPrompt { caller_session_id, session_id, text, submit, when } => .Now(core.send_prompt(caller_session_id, session_id, text, submit, when))
+        .SendSessionPrompt { caller_session_id, session_id, text, submit, when } => core.send_prompt(.Some(reply), caller_session_id, session_id, text, submit, when)
         .SendShellCommand { caller_session_id, session_id, command } => .Now(core.send_shell_command(caller_session_id, session_id, command))
         .GetSessionTranscript { session_id, max_lines, max_bytes } => .Now(core.session_transcript(session_id, max_lines, max_bytes))
         .GetSessionConversation { session_id, max_turns, max_bytes } => core.session_conversation(reply, session_id, max_turns, max_bytes)

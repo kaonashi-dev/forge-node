@@ -290,3 +290,49 @@ fn launching_a_provider_whose_only_candidate_was_rejected_is_refused() {
          the foreign binary answered the session: {launched:?}"
     );
 }
+
+/// A factory reset deletes every "Set path…" override with its row, so the provider it
+/// installed goes back to what `PATH` says instead of launching the forgotten binary.
+#[test]
+fn factory_reset_forgets_an_executable_override() {
+    let harness = common::Harness::new();
+    let elsewhere = harness.root().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create the off-PATH directory");
+    let picked = common::write_fake_agent_cli(
+        &elsewhere,
+        "cursor-agent",
+        "forge_cursor",
+        "cursor-agent 2026.1",
+    );
+    let daemon = harness.boot();
+    let client = daemon.connect("reset-override");
+    common::wait_for_detection(&client, |providers| {
+        providers
+            .iter()
+            .any(|p| p.descriptor.id.as_str() == "cursor")
+    });
+    client
+        .request(Request::SetProviderExecutable {
+            provider_id: AgentProviderId::new("cursor"),
+            path: Some(picked),
+        })
+        .expect("SetProviderExecutable");
+    assert!(common::provider(&client, "cursor")
+        .detection
+        .status
+        .is_installed());
+
+    client.request(Request::FactoryReset).expect("FactoryReset");
+    let forgotten = common::poll_until(common::DEADLINE, || {
+        matches!(
+            common::provider(&client, "cursor").detection.status,
+            DetectionStatus::NotFound
+        )
+    });
+    let status = common::provider(&client, "cursor").detection.status;
+    common::stop_daemon(&client);
+    assert!(
+        forgotten,
+        "the reset probes again without the override, got {status:?}"
+    );
+}

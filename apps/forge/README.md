@@ -52,11 +52,9 @@ reviewed revision, not the currently open branch.
 | Area | Missing behavior or verification |
 |---|---|
 | Navigation | LSP, Tree-sitter scope resolution and SQLite-backed graph history remain Rust features. |
-| PTYs | `agents_prompts.blood` reports submission before the delayed Enter. Verify completion and input ordering on write failure; test restart during removal in `sessions.blood`. |
-| Reset and history | `projects.blood` clears persisted state without rebuilding all provider and PR caches. `agents_gate.blood` omits orphan worktree directories from history. |
-| Files | `files_ops.blood` rebuilds name listings; `file_watch.blood` needs coverage for attachment failure and queue saturation. |
-| Review | Check caller profile inheritance in `review_start.blood`, cancellation across replacement fix loops in `review_jobs.blood`, and malformed answers in `pkg/review/src/output.blood`. |
-| CLI | Test bounded draining under sustained events (`client.blood`), oversized or unreadable mutation inputs (`io.blood`) and transport failure exit status (`mcp.blood`). |
+| Files | A `FileChanged` refused by a full client queue becomes an owed rescan in `file_watch.blood`; no scenario fills a client's queue to prove it is paid. |
+| Review | `review_fix.blood` discards a review prepared for a cancelled fix loop; no scenario replaces a loop while its review is being prepared. |
+| CLI | `forgectl mcp` exits 3 on a stdin read error (`mcp.blood`); the Blood tests cannot inject one, so it was checked by hand against both builds. |
 
 The [client gaps](../blood/README.md#known-gaps) and [editor conformance
 suite](../editor/README.md#the-conformance-suite) are independent of these runtime checks.

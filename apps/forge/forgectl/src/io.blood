@@ -45,11 +45,12 @@ pub fn read_capped(path: str, cap: u64) -> Capped needs { std.sys.Fs } fails { s
     Capped { bytes: std.bytes.Bytes.into_vec(move buf), truncated }
 }
 
-/// A file's text, at most `cap` bytes of it; none when it cannot be read as UTF-8.
+/// A file's text; none when it cannot be read, is not UTF-8, or is over `cap`: sending its
+/// first `cap` bytes as the whole body would lose the rest without a word.
 pub fn read_capped_text(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
     let got: Result<Capped, std.sys.IoError> = try read_capped(path, cap)
     match got {
-        .Ok(c) => utf8(c.bytes)
+        .Ok(c) => if c.truncated { .None } else { utf8(c.bytes) }
         .Err(_) => .None
     }
 }

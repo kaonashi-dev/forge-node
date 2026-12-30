@@ -370,10 +370,19 @@ test "a strip at its end keeps the last row in view when the window grows or the
 test "a transcript splits at speakers and not at blank lines inside a turn" {
     let turns = split_turns("You: first\n\nstill me\n\nAgent: answer\n\nYou: bye")
     assert turns.len() == 3
-    assert turns[0].user && turns[0].blocks.len() == 2 && turns[0].blocks[1].text == "still me"
-    assert !turns[1].user && turns[1].blocks[0].text == "answer"
-    assert turns[2].user && turns[2].blocks[0].text == "bye"
+    assert turns[0].user && turns[0].doc.lines.len() == 2 && turns[0].doc.lines[1].text == "still me"
+    assert !turns[1].user && turns[1].doc.lines[0].text == "answer"
+    assert turns[2].user && turns[2].doc.lines[0].text == "bye"
     assert split_turns("").len() == 0
+}
+
+test "agent replies preserve Markdown tables, emphasis and fenced code" {
+    let turns = split_turns("Agent: **Resumen**\n\n| Capa | Dónde |\n|---|---|\n| Repo | `config` |\n\n```rust\nfn demo() {}\n```")
+    let d = turns[0].doc
+    assert d.lines[0].text == "Resumen"
+    assert d.blocks[0].runs[0].ink.strong
+    assert d.tables.len() == 1
+    assert d.blocks[3].kind == .Code { first: true, last: true }
 }
 
 test "blocks keep code as written, blank lines included, and join the lines of a paragraph" {

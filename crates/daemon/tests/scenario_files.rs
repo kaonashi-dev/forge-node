@@ -480,3 +480,79 @@ fn listing_drops_tracked_paths_deleted_from_the_worktree() {
     );
     assert!(paths.contains(&"keep.rs"), "got {paths:?}");
 }
+
+fn listed(client: &client::Client, workspace_id: domain::WorkspaceId) -> Vec<String> {
+    let Response::FileTree(tree) = client
+        .request(Request::ListFiles { workspace_id })
+        .expect("ListFiles")
+    else {
+        panic!("expected FileTree");
+    };
+    tree.entries.into_iter().map(|e| e.path).collect()
+}
+
+fn named(client: &client::Client, workspace_id: domain::WorkspaceId, query: &str) -> Vec<String> {
+    let Response::SearchResults(found) = client
+        .request(Request::SearchFiles {
+            workspace_id,
+            query: query.into(),
+            kind: domain::SearchKind::Name,
+            limit: Some(20),
+        })
+        .expect("SearchFiles name")
+    else {
+        panic!("expected SearchResults");
+    };
+    found.matches.into_iter().map(|m| m.path).collect()
+}
+
+/// The listing behind `ListFiles` and name search is kept between requests, so every path
+/// mutation the daemon makes must reach the next answer without a watch to announce it.
+#[test]
+fn the_listing_follows_the_daemons_own_mutations() {
+    let harness = common::Harness::new();
+    let repo = test_support::init_repo().expect("git repo");
+    let daemon = harness.boot();
+    let client = daemon.connect("listing-follows");
+    let workspace = common::add_main_workspace(&client, repo.path());
+    assert!(named(&client, workspace, "zebra").is_empty());
+
+    client
+        .request(Request::CreatePath {
+            workspace_id: workspace,
+            path: "src/zebra.rs".into(),
+            directory: false,
+        })
+        .expect("CreatePath");
+    assert!(listed(&client, workspace).contains(&"src/zebra.rs".to_owned()));
+    assert_eq!(named(&client, workspace, "zebra"), ["src/zebra.rs"]);
+
+    client
+        .request(Request::CopyPath {
+            workspace_id: workspace,
+            from: "src/zebra.rs".into(),
+            to: "src/zebra copy.rs".into(),
+        })
+        .expect("CopyPath");
+    assert_eq!(named(&client, workspace, "zebra").len(), 2);
+
+    client
+        .request(Request::RenamePath {
+            workspace_id: workspace,
+            from: "src/zebra.rs".into(),
+            to: "src/okapi.rs".into(),
+        })
+        .expect("RenamePath");
+    assert_eq!(named(&client, workspace, "okapi"), ["src/okapi.rs"]);
+    assert_eq!(named(&client, workspace, "zebra"), ["src/zebra copy.rs"]);
+
+    client
+        .request(Request::DeletePath {
+            workspace_id: workspace,
+            path: "src".into(),
+        })
+        .expect("DeletePath");
+    let paths = listed(&client, workspace);
+    assert!(!paths.iter().any(|p| p.starts_with("src/")), "{paths:?}");
+    assert!(named(&client, workspace, "okapi").is_empty());
+}

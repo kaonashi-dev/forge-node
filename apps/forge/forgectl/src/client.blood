@@ -8,6 +8,7 @@ namespace forgectl
 const HANDSHAKE_NS: u64 = 5_000_000_000
 const EVENT_QUEUE: u64 = 64
 const READ_CHUNK: u64 = 65536
+const DRAIN_CHUNKS: u64 = 16
 
 pub enum ClientError {
     Io(std.sys.IoError)
@@ -316,16 +317,17 @@ pub fn Client.next_event(mut c: Client, deadline: u64) -> EventStep needs { std.
     }
 }
 
-/// Drop every event that has arrived so far.
+/// Drop the events that have arrived so far, reading at most `DRAIN_CHUNKS` reads: a daemon
+/// that keeps sending cannot hold the caller here, and what it leaves only wakes a caller that
+/// reads state again anyway.
 pub fn Client.drain(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
-    while c.connected {
+    for _ in 0..DRAIN_CHUNKS {
+        if !c.connected { break }
         let filled: Result<bool, ClientError> = try c.fill(std.perf.now_ns())
+        c.frames.clear()
         if !(filled.ok() ?? false) { break }
     }
-    while !c.frames.is_empty() {
-        let frame = c.frames.remove(0) ?? []
-        let _ = try decode_incoming(frame)
-    }
+    c.frames.clear()
     c.events.clear()
 }
 

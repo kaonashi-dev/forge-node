@@ -2237,8 +2237,13 @@ fn read_capped_stdin(cap: usize) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "the body is not UTF-8".into())
 }
 
+/// A file over `cap` is refused like an unreadable one: sending its first `cap` bytes as the
+/// whole body would lose the rest without a word.
 fn read_capped_text(path: &Path, cap: usize) -> Result<String, u8> {
     let capped = client::read_capped(path, cap).map_err(|_| 2u8)?;
+    if capped.truncated {
+        return Err(2);
+    }
     String::from_utf8(capped.bytes).map_err(|_| 2u8)
 }
 
@@ -2261,4 +2266,21 @@ fn env_attempt() -> Option<AttemptId> {
     std::env::var("FORGE_ATTEMPT_ID")
         .ok()
         .and_then(|s| s.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_capped_text;
+
+    #[test]
+    fn a_text_file_over_its_cap_is_refused_rather_than_cut() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("body.md");
+        std::fs::write(&path, "1234").expect("write");
+        assert_eq!(read_capped_text(&path, 4).as_deref(), Ok("1234"));
+        assert_eq!(read_capped_text(&path, 3), Err(2));
+        assert_eq!(read_capped_text(&dir.path().join("missing"), 4), Err(2));
+        std::fs::write(&path, [0xff, 0xfe]).expect("write");
+        assert_eq!(read_capped_text(&path, 4), Err(2));
+    }
 }

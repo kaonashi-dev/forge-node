@@ -3,7 +3,8 @@ namespace daemon
 pub enum ReviewOwner {
     Client(Reply)
     Spec { reply: Reply, id: proto.Id }
-    Fix(proto.Id)
+    /// `token` names the loop, so a review a cancelled loop started is not taken by its successor.
+    Fix { workspace: proto.Id, token: u64 }
 }
 
 pub struct ReviewStart {

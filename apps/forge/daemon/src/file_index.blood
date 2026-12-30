@@ -1,0 +1,76 @@
+/// The last listing per checkout, shared by `ListFiles` and name search so a palette keystroke
+/// does not run `git ls-files`. Invalidated by `FileChanged` and mutations, not by a TTL: a watch
+/// already says when the disk moved. Stamps are global, so a walk that began before an
+/// invalidation, a forget or a reset never refills a slot.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct FileIndex {
+    pub stamp: u64 = 0
+    pub slots: Map<proto.Id, IndexSlot> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct IndexSlot {
+    pub generation: u64
+    pub root: str = ""
+    pub tree: Option<files.FileTree> = .None
+}
+
+/// What a name search asks of a listing.
+@derive(Eq, Show)
+pub struct NameQuery {
+    pub query: str
+    pub limit: Option<u32>
+}
+
+pub fn FileIndex.get(c: FileIndex, workspace_id: proto.Id, root: str) -> Option<files.FileTree> {
+    let .Some(slot) = c.slots.get_view(workspace_id) else { return .None }
+    if slot.root != root { return .None }
+    slot.tree.clone()
+}
+
+/// Taken before a walk; `put` keeps the walk only if nothing invalidated the slot meanwhile.
+pub fn FileIndex.begin(mut c: FileIndex, workspace_id: proto.Id) -> u64 {
+    if c.slots.get_view(workspace_id) is .Some(slot) { return slot.generation }
+    c.stamp += 1
+    c.slots.insert(workspace_id, IndexSlot { generation: c.stamp })
+    c.stamp
+}
+
+pub fn FileIndex.put(mut c: FileIndex, workspace_id: proto.Id, generation: u64, root: str, move tree: files.FileTree) {
+    let current = match c.slots.get_view(workspace_id) { .Some(s) => s.generation == generation, .None => false }
+    if !current { return }
+    c.slots.insert(workspace_id, IndexSlot { generation, root: root.clone(), tree: .Some(move tree) })
+}
+
+/// Never creates a slot: a watch that outlives its workspace must not bring the entry back.
+pub fn FileIndex.invalidate(mut c: FileIndex, workspace_id: proto.Id) {
+    if !c.slots.contains(workspace_id) { return }
+    c.stamp += 1
+    c.slots.insert(workspace_id, IndexSlot { generation: c.stamp })
+}
+
+pub fn FileIndex.forget(mut c: FileIndex, workspace_id: proto.Id) { let _ = c.slots.remove(workspace_id) }
+
+pub fn FileIndex.clear(mut c: FileIndex) { c.slots.clear() }
+
+pub fn tree_response(workspace_id: proto.Id, tree: files.FileTree) -> proto.Response {
+    .FileTree(proto.FileTree { workspace_id, entries: tree.entries.clone(), truncated: tree.truncated })
+}
+
+pub fn names_response(workspace_id: proto.Id, tree: files.FileTree, ask: NameQuery) -> proto.Response {
+    let cap = match ask.limit { .Some(n) => n.to_u64(), .None => files.MAX_SEARCH_RESULTS }
+    let found = files.search_names(tree, ask.query, cap)
+    .SearchResults(proto.SearchResults { workspace_id, query: ask.query.clone(), matches: found.matches, truncated: found.truncated })
+}
+
+/// On a worker: the walk, its answer, and the listing for the reactor to keep.
+pub fn list_names(workspace_id: proto.Id, root: str, search: Option<NameQuery>) -> (Result<proto.Response, proto.ProtocolError>, Option<files.FileTree>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let tree = files.list_files(root) catch { e => return (.Err(fs_err(e)), .None) }
+    let body = match search {
+        .Some(ask) => names_response(workspace_id, tree, ask)
+        .None => tree_response(workspace_id, tree)
+    }
+    (.Ok(body), .Some(tree))
+}

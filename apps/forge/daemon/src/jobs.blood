@@ -30,6 +30,8 @@ pub linear enum Job {
     /// Signal each group, wait out the grace while any lives, then SIGKILL the survivors.
     KillGroups { reply: Reply, groups: Vec<(i32, i32)>, grace_ns: u64, then: AfterKill }
     Files { reply: Reply, workspace_id: proto.Id, root: str, op: FileOp }
+    /// A listing walk for the index: `ListFiles`, or a name search when `search` is set.
+    ListNames { reply: Reply, workspace_id: proto.Id, root: str, generation: u64, search: Option<NameQuery> }
     Git(GitJob)
     Worktree(WorktreeJob)
     EditorOpen { reply: Option<Reply>, workspace_id: proto.Id, root: str, path: str, line: Option<u32>, read_only: bool, autosave: bool, program: EditorProgram, reveal: Option<EditorReveal> }
@@ -77,7 +79,8 @@ pub linear enum Done {
     StatusRead { reply: Option<Reply>, workspace_id: proto.Id, status: Option<git.RepoStatus> }
     Killed { reply: Reply, then: AfterKill, failed: u64 }
     /// A local read or mutation answered; `changed` are workspace-relative paths to announce.
-    Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str> }
+    Answered { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, changed: Vec<str>, touched: bool }
+    Listed { reply: Reply, body: Result<proto.Response, proto.ProtocolError>, workspace_id: proto.Id, root: str, generation: u64, tree: Option<files.FileTree> }
     Git(GitDone)
     Worktree(WorktreeDone)
     EditorOpened { reply: Option<Reply>, workspace_id: proto.Id, opened: Result<EditorBuffer, proto.ProtocolError>, line: Option<u32>, read_only: bool, autosave: bool, reveal: Option<EditorReveal> }
@@ -265,8 +268,12 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
             .Killed { reply, then, failed }
         }
         .Files { reply, workspace_id, root, op } => {
-            let (body, changed) = run_file_op(workspace_id, root, move op)
-            .Answered { reply, body, workspace_id, changed }
+            let (body, changed, touched) = run_file_op(workspace_id, root, move op)
+            .Answered { reply, body, workspace_id, changed, touched }
+        }
+        .ListNames { reply, workspace_id, root, generation, search } => {
+            let (body, tree) = list_names(workspace_id, root, search)
+            .Listed { reply, body, workspace_id, root, generation, tree }
         }
         .Git(job) => .Git(run_git_job(move job))
         .Worktree(w) => .Worktree(run_worktree_job(move w, log))
@@ -281,7 +288,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
             .Definition { lookup, answer }
         }
         .Graph(work) => .Graph(run_graph(move work))
-        .Diagram { reply, workspace, root, base, head, kind } => .Answered { reply, workspace_id: workspace, body: try review_diagram(workspace, root, base, head, kind), changed: [] }
+        .Diagram { reply, workspace, root, base, head, kind } => .Answered { reply, workspace_id: workspace, body: try review_diagram(workspace, root, base, head, kind), changed: [], touched: false }
         .EditorMarks { session_id, root, path, lines } => .EditorMarks { session_id, path: path.clone(), marks: read_editor_marks(root, path, lines) }
         .EditorHunk { session_id, request_id, root, path, line } => {
             let hunk: Option<git.Hunk> = match (try git.file_hunk(root, path, line)) { .Ok(h) => h, .Err(_) => .None }
@@ -289,19 +296,19 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>) -> Done need
         }
         .EditorRename { reply, workspace_id, root, from, to, editors } => .EditorRenamed { reply, workspace_id, result: rename_with_editors(root, from, to, editors), from, to }
         .LaneFiles { reply, workspace_id, root, op } => {
-            let (body, changed) = run_file_op(workspace_id, root, move op)
+            let (body, changed, _) = run_file_op(workspace_id, root, move op)
             .LaneAnswered { reply, body, workspace_id, changed }
         }
         .ResolveWatch { reply, workspace_id, generation, root, directories } => .WatchResolved { reply, workspace_id, generation, plan: resolve_watch(root, directories), directories }
         .EditorDiagnostics { session_id, request_id, root, path, command } => .EditorDiagnostics { session_id, request_id, items: run_diagnostics(root, command, path) }
-        .SuggestActions { reply, workspace_id, root, saved } => .Answered { reply, body: .Ok(suggest_actions_in(workspace_id, root, saved)), workspace_id, changed: [] }
+        .SuggestActions { reply, workspace_id, root, saved } => .Answered { reply, body: .Ok(suggest_actions_in(workspace_id, root, saved)), workspace_id, changed: [], touched: false }
         .PrepareTask { token, action, root, reserved, prior } => .TaskPrepared { token, launch: prepare_launch(action, root, reserved, prior) }
         .ProbePort { session_id, terminal_id, port } => .PortProbed { session_id, terminal_id, port, answered: port_answers(port) }
         .Agents { reply, op } => .Agents { reply, out: run_agent_op(move op, reaped) }
         .Spec(j) => .Spec(run_spec_job(move j))
         .LedgerWork { reply, key, op } => .LedgerResult { reply, key, result: ledger_work(move op, log) }
         .ReviewConfig { reply, workspace, root, instructions, skills } => .ReviewSettings { reply, workspace, settings: review_settings(root, instructions, skills) }
-        .ReviewDiff { reply, workspace, root, base, head } => .Answered { reply, body: read_review_diff(workspace, root, base, head), workspace_id: workspace, changed: [] }
+        .ReviewDiff { reply, workspace, root, base, head } => .Answered { reply, body: read_review_diff(workspace, root, base, head), workspace_id: workspace, changed: [], touched: false }
         .ReviewChange { reply, workspace, root, change } => .ReviewChange { reply, workspace, change, settings: auto_settings(root) }
         .ApproveSandbox { reply, workspace, root, hash } => .SandboxApproved { reply, workspace, hash: check_approval(root, move hash) }
         .Sandbox(job) => .SandboxFinished(run_sandbox(job))
@@ -347,7 +354,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
         }
         .Discard { child } => { let _ = child.kill_and_close() }
         .Definition(_) | .Graph(_) | .Diagram { .. } => {}
-        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } | .Agents { .. } => {}
+        .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } | .ListNames { .. } | .Agents { .. } => {}
         .Git(_) => {}
         .Worktree(_) => {}
         .EditorOpen { .. } | .EditorSave { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRename { .. } | .LaneFiles { .. } => {}
@@ -368,7 +375,7 @@ pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
             .Ok(c) => { let _ = c.kill_and_close() }
             .Err(_) => {}
         }
-        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } | .Agents { .. } => {}
+        .EnvCaptured { .. } | .Reaped { .. } | .Nothing | .ProjectInspected { .. } | .ProjectRefreshed { .. } | .StatusRead { .. } | .Killed { .. } | .Answered { .. } | .Listed { .. } | .Agents { .. } => {}
         .Git(_) => {}
         .Worktree(_) => {}
         .EditorOpened { .. } | .EditorSaved { .. } | .EditorRead { .. } | .EditorMarks { .. } | .EditorHunk { .. } | .EditorRenamed { .. } | .LaneAnswered { .. } => {}
