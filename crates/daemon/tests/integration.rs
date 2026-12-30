@@ -307,6 +307,85 @@ fn file_watches_preserve_the_alias_used_by_a_lazy_directory_listing() {
     stop_daemon(&client);
 }
 
+#[test]
+fn a_change_a_full_queue_refused_arrives_as_a_rescan_once_the_client_reads() {
+    let td = start_daemon();
+    let client = Client::connect(&td.socket, "file-watch-flood").expect("connect");
+    let events = client.events();
+    let repo = test_support::init_repo().expect("git repo");
+    let workspace = add_main_workspace(&client, repo.path());
+    let Response::Snapshot { workspaces, .. } =
+        client.request(Request::GetSnapshot).expect("GetSnapshot")
+    else {
+        panic!("expected Snapshot");
+    };
+    let project_id = workspaces
+        .iter()
+        .find(|w| w.id == workspace)
+        .expect("the workspace")
+        .project_id;
+    client
+        .watch_files(workspace, vec![String::new()])
+        .expect("watch");
+
+    let mut slow = SlowClient::connect(&td.socket);
+    let watched = slow.request(
+        1,
+        Request::WatchFiles {
+            workspace_id: workspace,
+            directories: vec![String::new()],
+        },
+    );
+    assert_eq!(watched, Response::Ack);
+
+    // Every rename broadcasts the 16 KiB name to the slow client: 16 MiB in all, far past
+    // what its socket buffers and its queue hold, so the queue is full when the file changes.
+    let name = "n".repeat(16 * 1024);
+    for _ in 0..CLIENT_QUEUE_CAPACITY * 4 {
+        client
+            .request(Request::RenameProject {
+                project_id,
+                name: name.clone(),
+            })
+            .expect("RenameProject");
+        while events.try_recv().is_ok() {}
+    }
+
+    std::fs::write(repo.path().join("owed.txt"), "change").expect("write");
+    assert!(
+        wait_for(&events, Duration::from_secs(10), |event| matches!(
+            event,
+            DaemonEvent::FileChanged { workspace_id, .. } if *workspace_id == workspace
+        ))
+        .is_some(),
+        "the reading client hears the change"
+    );
+    // Both watchers saw the same native event; this leaves the slow client's time to try
+    // delivering it before anything drains.
+    std::thread::sleep(Duration::from_secs(2));
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut heard = None;
+    while heard.is_none() && Instant::now() < deadline {
+        match slow.recv(Duration::from_secs(5)) {
+            Some(DaemonMessage::Event(DaemonEvent::FileChanged { workspace_id, path }))
+                if workspace_id == workspace =>
+            {
+                heard = Some(path);
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert_eq!(
+        heard.as_deref(),
+        Some(""),
+        "the refused change comes back as one whole-tree rescan; a named path means the queue \
+         had room, and nothing means the change was lost"
+    );
+    stop_daemon(&client);
+}
+
 /// Create a shell session and wait until it reaches `Running`, returning its ids.
 fn create_shell_session(
     client: &Client,

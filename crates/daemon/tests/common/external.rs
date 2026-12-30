@@ -55,6 +55,20 @@ pub fn daemon_exe() -> PathBuf {
     binary().unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_forge-daemon")))
 }
 
+/// Directory under a harness root that [`ExternalDaemon::spawn`] puts first on the daemon's own
+/// `PATH`, ahead of the test's. An in-process daemon shares the test process's `PATH`.
+pub const DAEMON_PATH_DIR: &str = "daemon-path";
+
+/// Skip a test that needs a daemon process of its own, such as one given its own `PATH`.
+#[must_use]
+pub fn skip_in_process(why: &str) -> bool {
+    let skip = binary().is_none();
+    if skip {
+        eprintln!("conformance-skip[in-process] {}: {why}", test_name());
+    }
+    skip
+}
+
 /// Skip a test that reaches into the daemon core when the daemon is a binary.
 #[must_use]
 pub fn skip_against_binary(why: &str) -> bool {
@@ -135,6 +149,15 @@ impl ExternalDaemon {
             .stderr(err);
         if let Some(home) = launch.home {
             command.env("HOME", home);
+        }
+        let first = launch.scratch.join(DAEMON_PATH_DIR);
+        if first.is_dir() {
+            let mut path = std::ffi::OsString::from(&first);
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(":");
+                path.push(rest);
+            }
+            command.env("PATH", path);
         }
         let child = command
             .spawn()

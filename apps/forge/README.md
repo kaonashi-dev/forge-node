@@ -7,7 +7,7 @@ Keep the Rust binaries in the release until the gaps below are covered.
 ```sh
 scripts/dev forge check        # generators, blood check, blood test --all-reaching
 scripts/dev forge build        # apps/forge/target/{forge-daemon,forgectl}
-scripts/dev forge conformance  # build both; run the daemon suite including navigation
+scripts/dev forge conformance  # build both; run the daemon suite and forgectl mcp_input
 scripts/blood-app --blood-daemon  # isolated macOS bundle, ~/.forge-node-blood
 ```
 
@@ -52,9 +52,6 @@ reviewed revision, not the currently open branch.
 | Area | Missing behavior or verification |
 |---|---|
 | Navigation | LSP, Tree-sitter scope resolution and SQLite-backed graph history remain Rust features. |
-| Files | A `FileChanged` refused by a full client queue becomes an owed rescan in `file_watch.blood`; no scenario fills a client's queue to prove it is paid. |
-| Review | `review_fix.blood` discards a review prepared for a cancelled fix loop; no scenario replaces a loop while its review is being prepared. |
-| CLI | `forgectl mcp` exits 3 on a stdin read error (`mcp.blood`); the Blood tests cannot inject one, so it was checked by hand against both builds. |
 
 The [client gaps](../blood/README.md#known-gaps) and [editor conformance
 suite](../editor/README.md#the-conformance-suite) are independent of these runtime checks.
