@@ -2795,6 +2795,27 @@ fn a_graph_query_on_an_unindexed_project_answers_at_once_and_builds_behind_it() 
 }
 
 #[test]
+fn a_restarted_daemon_answers_from_the_stored_graph_without_indexing() {
+    let harness = common::Harness::new();
+    let repo = cross_file_repo();
+    let daemon = harness.boot_with(v1);
+    let client = daemon.connect("scenario-review");
+    let workspace = workspace_at(&client, repo.path());
+    if common::no_syntax() {
+        assert_graph_refused(&client, workspace);
+        return;
+    }
+    rebuild_graph(&client, workspace, false);
+    drop(client);
+    drop(daemon);
+
+    let daemon = harness.boot_with(v1);
+    let client = daemon.connect("scenario-review");
+    // The question comes before anything rebuilds: only the store can answer it.
+    assert_eq!(callees(&client, workspace, "main"), ["total"]);
+}
+
+#[test]
 fn a_graph_rereads_a_dirty_edit_after_a_failed_cache_write_or_a_restart() {
     let harness = common::Harness::new();
     let repo = cross_file_repo();

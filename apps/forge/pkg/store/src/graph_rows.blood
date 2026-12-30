@@ -1,0 +1,101 @@
+/// A project's codebase graph in `codebase_graph_*`, in the rows `crates/persistence` reads and
+/// writes, so either daemon can load what the other stored.
+namespace store
+
+/// One node, as stored: `id` is the 16-byte key edges refer to.
+pub struct GraphNodeRow {
+    pub id: Vec<u8>
+    /// `File`, `Function`, `Class`, `Variable` or `ExternalCall`.
+    pub kind: str
+    pub path: str
+    pub name: str
+    pub span_start: i64 = 0
+    pub span_end: i64 = 0
+    pub line: i64
+    pub end_line: i64 = 0
+    pub lang: str = ""
+    pub signature: str = ""
+}
+
+pub struct GraphEdgeRow {
+    pub src: Vec<u8>
+    pub dst: Vec<u8>
+    /// `Calls`, `Imports`, `Uses`, `Declares`, `Inherits` or `Defines`.
+    pub kind: str
+    pub weight: i64 = 1
+}
+
+pub struct StoredGraph {
+    pub git_oid: str
+    pub nodes: Vec<GraphNodeRow>
+    pub edges: Vec<GraphEdgeRow>
+}
+
+/// A second connection to the database at `location`, for a worker: same pragmas, never migrates.
+pub fn connect_at(location: str) -> Conn needs { std.sys.Fs } fails { Error } {
+    let conn = match (try bsqlite.Database.open_rw(location)) {
+        .Ok(c) => move c
+        .Err(e) => fail Error.Sqlite(e)
+    }
+    let c = Conn { conn }
+    if (try exec_sql(mut c.conn, SECOND_PRAGMAS)) is .Err(e) {
+        Conn.close(move c)
+        fail e
+    }
+    c
+}
+
+/// Where a worker can open its own connection; `None` for an in-memory database.
+pub fn Db.shared_location(db: Db) -> Option<str> { if db.memory { .None } else { .Some(db.location.clone()) } }
+
+/// Every row of the project's graph replaced, stamped with `git_oid`, and its dirty paths by
+/// `dirty`, in one transaction.
+pub fn Conn.replace_graph(mut c: Conn, project: str, git_oid: str, nodes: [GraphNodeRow], edges: [GraphEdgeRow], dirty: [str]) needs { std.sys.Fs } fails { Error } {
+    exec_sql(mut c.conn, "BEGIN")?
+    let done = try {
+        let _ = exec_params(mut c.conn, "DELETE FROM codebase_graph_edges WHERE project_id = ?1", [text(project)])?
+        let _ = exec_params(mut c.conn, "DELETE FROM codebase_graph_nodes WHERE project_id = ?1", [text(project)])?
+        let _ = exec_params(mut c.conn, "DELETE FROM codebase_graph_dirty WHERE project_id = ?1", [text(project)])?
+        for n in nodes {
+            let _ = exec_params(mut c.conn, "INSERT OR REPLACE INTO codebase_graph_nodes (project_id, git_oid, id, kind, path, name, span_start, span_end, line, end_line, lang, signature) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)", [
+                text(project), text(git_oid), blob(n.id.view_of()), text(n.kind), text(n.path), text(n.name), int(n.span_start), int(n.span_end), int(n.line), int(n.end_line), text(n.lang), text(n.signature)
+            ])?
+        }
+        for e in edges {
+            let _ = exec_params(mut c.conn, "INSERT OR REPLACE INTO codebase_graph_edges (project_id, src, dst, kind, weight) VALUES (?1, ?2, ?3, ?4, ?5)", [text(project), blob(e.src.view_of()), blob(e.dst.view_of()), text(e.kind), int(e.weight)])?
+        }
+        for path in dirty {
+            let _ = exec_params(mut c.conn, "INSERT OR IGNORE INTO codebase_graph_dirty (project_id, path) VALUES (?1, ?2)", [text(project), text(path)])?
+        }
+        exec_sql(mut c.conn, "COMMIT")?
+    }
+    if done is .Err(e) {
+        rollback(mut c.conn)
+        fail e
+    }
+}
+
+/// The project's stored graph, nodes ordered as `crates/persistence` orders them; `None` when it
+/// has none.
+pub fn Conn.load_graph(mut c: Conn, project: str) -> Option<StoredGraph> needs { std.sys.Fs } fails { Error } {
+    let head = query_sql(mut c.conn, "SELECT git_oid FROM codebase_graph_nodes WHERE project_id = ?1 ORDER BY git_oid DESC LIMIT 1", [text(project)])?
+    if head.len() == 0 { return .None }
+    let git_oid = cell_text(head, 0, 0, "codebase_graph_nodes.git_oid")?
+    let rows = query_sql(mut c.conn, "SELECT id, kind, path, name, span_start, span_end, line, end_line, lang, signature FROM codebase_graph_nodes WHERE project_id = ?1 ORDER BY path, span_start, span_end, name", [text(project)])?
+    let nodes: Vec<GraphNodeRow> = []
+    for i in 0..rows.len() {
+        nodes.push(GraphNodeRow {
+            id: cell_blob(rows, i, 0, "codebase_graph_nodes.id")?, kind: cell_text(rows, i, 1, "codebase_graph_nodes.kind")?
+            path: cell_text(rows, i, 2, "codebase_graph_nodes.path")?, name: cell_text(rows, i, 3, "codebase_graph_nodes.name")?
+            span_start: cell_int(rows, i, 4, "codebase_graph_nodes.span_start")?, span_end: cell_int(rows, i, 5, "codebase_graph_nodes.span_end")?
+            line: cell_int(rows, i, 6, "codebase_graph_nodes.line")?, end_line: cell_int(rows, i, 7, "codebase_graph_nodes.end_line")?
+            lang: cell_text(rows, i, 8, "codebase_graph_nodes.lang")?, signature: cell_text(rows, i, 9, "codebase_graph_nodes.signature") ?? ""
+        })
+    }
+    let links = query_sql(mut c.conn, "SELECT src, dst, kind, weight FROM codebase_graph_edges WHERE project_id = ?1 ORDER BY src, dst, kind", [text(project)])?
+    let edges: Vec<GraphEdgeRow> = []
+    for i in 0..links.len() {
+        edges.push(GraphEdgeRow { src: cell_blob(links, i, 0, "codebase_graph_edges.src")?, dst: cell_blob(links, i, 1, "codebase_graph_edges.dst")?, kind: cell_text(links, i, 2, "codebase_graph_edges.kind")?, weight: cell_int(links, i, 3, "codebase_graph_edges.weight")? })
+    }
+    .Some(StoredGraph { git_oid, nodes, edges })
+}

@@ -28,6 +28,10 @@ pub struct GraphWork {
     pub workspace: proto.Id
     pub root: str
     pub previous: files.CheckoutIndex
+    /// The graph is the project's, shared by its checkouts in the store.
+    pub project: proto.Id
+    /// Where a worker can open the database; `None` for an in-memory one, which keeps no graph.
+    pub store: Option<str> = .None
 }
 
 pub struct GraphResult {
@@ -36,6 +40,11 @@ pub struct GraphResult {
 }
 
 pub fn Core.graph_request(mut core: Core, reply: Reply, workspace: proto.Id, move action: GraphAction) -> Answer needs { std.os.Libc, pty.PtySys } {
+    core.graph_answer(reply, workspace, move action, false)
+}
+
+/// `stored_checked` once the store has been asked and holds nothing for the project.
+pub fn Core.graph_answer(mut core: Core, reply: Reply, workspace: proto.Id, move action: GraphAction, stored_checked: bool) -> Answer needs { std.os.Libc, pty.PtySys } {
     let .Some(ws) = core.workspaces.get_view(workspace) else { return .Now(.Err(proto.ProtocolError.not_found("workspace"))) }
     if !(action is .Rebuild(_)) {
         if core.graphs.get_view(workspace) is .Some(graph) {
@@ -56,8 +65,14 @@ pub fn Core.graph_request(mut core: Core, reply: Reply, workspace: proto.Id, mov
         core.indexing.insert(workspace, .Rebuilding(move pending))
         return .Later
     }
+    let location = core.db.shared_location()
+    // After a restart the project's graph is still in the store: a question is answered from it
+    // rather than from a rebuild.
+    if !(action is .Rebuild(_)) && !stored_checked && location is .Some(store_at) {
+        if core.jobs.submit(.GraphLoad { reply, workspace, project: ws.project_id, store: store_at.clone(), action: action.clone() }) { return .Later }
+    }
     let previous = if action is .Rebuild(true) { files.CheckoutIndex {} } else { core.graph_indexes.remove(workspace) ?? files.CheckoutIndex {} }
-    let work = GraphWork { workspace, root: ws.path.clone(), previous }
+    let work = GraphWork { workspace, root: ws.path.clone(), previous, project: ws.project_id, store: location }
     if !core.jobs.submit(.Graph(move work)) { return .Now(.Err(proto.ProtocolError.internal("cannot queue graph build"))) }
     let waiters: Vec<Reply> = []
     if action is .Rebuild(_) { waiters.push(reply) }
@@ -78,7 +93,14 @@ pub fn run_graph(move work: GraphWork) -> GraphResult needs { std.sys.Fs, std.sy
         match try files.index_checkout(work.root, move work.previous) {
             .Ok(indexed) => {
                 persist_graph(work.root, indexed.graph, indexed.stats.git_oid, mut indexed.stats.notes)
-                .Ok(move indexed)
+                let stored: Option<str> = match work.store {
+                    .Some(at) => if indexed.stats.git_oid.is_empty() { .None } else { store_graph(at, work.project, work.root, indexed.graph, indexed.stats.git_oid) }
+                    .None => .None
+                }
+                match stored {
+                    .Some(why) => .Err(proto.ProtocolError.invalid_request(why))
+                    .None => .Ok(move indexed)
+                }
             }
             .Err(e) => .Err(fs_err(e))
         }
@@ -133,4 +155,148 @@ pub fn review_diagram(workspace: proto.Id, root: str, base: str, head: str, kind
     if diff.truncated { fail proto.ProtocolError.invalid_request("the review diff exceeds the diagram budget") }
     let drawing = files.reviewed_diagram(root, head, diff, kind) catch { e => fail fs_err(e) }
     .ReviewDiagram(move drawing)
+}
+
+/// Listing bytes read for the dirty paths.
+priv const MAX_LISTING_BYTES: u64 = 8 * 1024 * 1024
+
+priv fn node_tag(kind: proto.NodeKind) -> str {
+    match kind {
+        .File => "File"
+        .Function => "Function"
+        .Class => "Class"
+        .Variable => "Variable"
+        .ExternalCall => "ExternalCall"
+    }
+}
+
+priv fn node_kind(tag: str) -> Option<proto.NodeKind> {
+    match tag {
+        "File" => .Some(.File)
+        "Function" => .Some(.Function)
+        "Class" => .Some(.Class)
+        "Variable" => .Some(.Variable)
+        "ExternalCall" => .Some(.ExternalCall)
+        _ => .None
+    }
+}
+
+priv const EDGE_KINDS: [str; 6] = ["calls", "imports", "uses", "declares", "inherits", "defines"]
+
+/// `calls` as the Rust daemon stores it, `Calls`.
+priv fn edge_tag(kind: str) -> str {
+    if kind.is_empty() { return "" }
+    let head = std.text.ascii_upper_str(kind[..1].clone())
+    let rest = kind[1..].clone()
+    "$head$rest"
+}
+
+priv fn edge_kind(tag: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(tag)
+    for k in EDGE_KINDS { if k == lower { return .Some(lower) } }
+    .None
+}
+
+/// A node's key: its index, in the 16 bytes the shared schema keys nodes by.
+priv fn row_id(index: u64) -> Vec<u8> {
+    let id: Vec<u8> = Vec.filled(16, 0u8)
+    for i in 0..8u64 { id[15 - i] = ((index >> (8 * i)) & 0xff).to_u8() }
+    id
+}
+
+/// The graph as the shared tables hold it.
+pub fn graph_rows(g: files.CodeGraph) -> (Vec<store.GraphNodeRow>, Vec<store.GraphEdgeRow>) {
+    let registry = files.Registry.builtin()
+    let nodes: Vec<store.GraphNodeRow> = []
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i].clone()
+        let lang = match registry.language_for_path(n.path) { .Some(l) => l.id.clone(), .None => "" }
+        nodes.push(store.GraphNodeRow { id: row_id(i), kind: node_tag(n.kind), path: n.path.clone(), name: n.name.clone(), line: n.line.to_i64(), lang, signature: n.signature.clone() })
+    }
+    let edges: Vec<store.GraphEdgeRow> = []
+    for e in g.edges { edges.push(store.GraphEdgeRow { src: row_id(e.from), dst: row_id(e.to), kind: edge_tag(e.kind) }) }
+    (nodes, edges)
+}
+
+/// A stored graph, whichever daemon wrote it; a row of a kind this one does not know is dropped
+/// with every edge that touches it.
+pub fn graph_from_rows(stored: store.StoredGraph) -> files.CodeGraph {
+    let g = files.CodeGraph {}
+    let index: Map<Vec<u8>, u64> = Map.new()
+    for row in stored.nodes {
+        let .Some(kind) = node_kind(row.kind) else { continue }
+        let line: u32 = if row.line < 0 { 0 } else { std.num.min(row.line.to_u64(), std.u32.MAX.to_u64()).to_u32() }
+        index.insert(row.id.clone(), g.nodes.len())
+        g.nodes.push(proto.GraphNode { kind, path: row.path.clone(), name: row.name.clone(), line, signature: row.signature.clone() })
+    }
+    for e in stored.edges {
+        let .Some(kind) = edge_kind(e.kind) else { continue }
+        let .Some(from) = index.get_cloned(e.src) else { continue }
+        let .Some(to) = index.get_cloned(e.dst) else { continue }
+        g.edges.push(files.CodeEdge { from, to, kind })
+    }
+    g
+}
+
+/// The paths `git status` reports, both sides of a rename or copy: a later build must re-read them
+/// even once a revert has left them clean.
+pub fn dirty_paths(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+    let .Ok(out) = try git.run_git_bounded(root, ["status", "--porcelain", "-z", "--untracked-files=all"], MAX_LISTING_BYTES) else { return [] }
+    let paths: Vec<str> = []
+    let records = std.text.split(out.stdout, "\u{0}")
+    let i: u64 = 0
+    while i < records.len() {
+        let record = records[i].clone()
+        i += 1
+        if record.len() <= 3 { continue }
+        paths.push(record[3..].clone())
+        if (record.starts_with("R") || record.starts_with("C")) && i < records.len() {
+            paths.push(records[i].clone())
+            i += 1
+        }
+    }
+    paths
+}
+
+/// Writes the graph as the project's, replacing what either daemon stored for it.
+pub fn store_graph(location: str, project: proto.Id, root: str, graph: files.CodeGraph, head: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (nodes, edges) = graph_rows(graph)
+    let dirty = dirty_paths(root)
+    let written = try {
+        let c = store.connect_at(location)?
+        let stored = try c.replace_graph(project.text(), head, nodes.view_of(), edges.view_of(), dirty.view_of())
+        store.Conn.close(move c)
+        stored?
+    }
+    match written { .Ok(_) => .None, .Err(e) => .Some("could not store the graph: ${db_err(e).message}") }
+}
+
+/// The project's stored graph; `None` when it has none or it cannot be read.
+pub fn load_stored_graph(location: str, project: proto.Id) -> Option<files.CodeGraph> needs { std.sys.Fs } {
+    let loaded = try {
+        let c = store.connect_at(location)?
+        let stored = try c.load_graph(project.text())
+        store.Conn.close(move c)
+        stored?
+    }
+    match loaded {
+        .Ok(.Some(stored)) => .Some(graph_from_rows(stored))
+        _ => .None
+    }
+}
+
+/// A stored graph for a question the reactor could not answer from memory; with none, the build
+/// starts behind it as it always did.
+pub fn Core.finish_graph_load(mut core: Core, reply: Reply, workspace: proto.Id, move action: GraphAction, move graph: Option<files.CodeGraph>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    if move graph is .Some(g) && !core.graphs.contains(workspace) {
+        if core.graphs.len() >= 3 {
+            let oldest = core.graphs.keys_view()[0]
+            core.drop_graph(oldest)
+        }
+        core.graphs.insert(workspace, move g)
+    }
+    match core.graph_answer(reply, workspace, move action, true) {
+        .Now(body) => core.respond(reply, body, true)
+        .Later => {}
+    }
 }

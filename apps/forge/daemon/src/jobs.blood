@@ -39,6 +39,7 @@ pub linear enum Job {
     EditorRead { session_id: proto.Id, root: str, path: str, purpose: EditorReadFor }
     Definition(DefinitionLookup)
     Graph(GraphWork)
+    GraphLoad { reply: Reply, workspace: proto.Id, project: proto.Id, store: str, action: GraphAction }
     Diagram { reply: Reply, workspace: proto.Id, root: str, base: str, head: str, kind: proto.DiagramKind }
     EditorMarks { session_id: proto.Id, root: str, path: str, lines: u64 }
     EditorHunk { session_id: proto.Id, request_id: u64, root: str, path: str, line: u32 }
@@ -88,6 +89,7 @@ pub linear enum Done {
     EditorRead { session_id: proto.Id, path: str, purpose: EditorReadFor, read: DiskRead }
     Definition { lookup: DefinitionLookup, answer: editor_wire.DaemonMessage }
     Graph(GraphResult)
+    GraphLoaded { reply: Reply, workspace: proto.Id, action: GraphAction, graph: Option<files.CodeGraph> }
     EditorMarks { session_id: proto.Id, path: str, marks: Option<Vec<editor_wire.WireMark>> }
     EditorHunk { session_id: proto.Id, request_id: u64, hunk: Option<git.Hunk> }
     EditorRenamed { reply: Reply, workspace_id: proto.Id, from: str, to: str, result: Result<Vec<(proto.Id, str)>, proto.ProtocolError> }
@@ -318,6 +320,7 @@ pub fn run_job(move job: Job, log: Log, reaped: std.sync.Sink<u32>, shared: view
             .Definition { lookup, answer }
         }
         .Graph(work) => .Graph(run_graph(move work))
+        .GraphLoad { reply, workspace, project, store, action } => .GraphLoaded { reply, workspace, action, graph: load_stored_graph(store, project) }
         .Diagram { reply, workspace, root, base, head, kind } => .Answered { reply, workspace_id: workspace, body: try review_diagram(workspace, root, base, head, kind), changed: [], touched: false }
         .EditorMarks { session_id, root, path, lines } => .EditorMarks { session_id, path: path.clone(), marks: read_editor_marks(root, path, lines) }
         .EditorHunk { session_id, request_id, root, path, line } => {
@@ -383,7 +386,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
             let _ = child.close()
         }
         .Discard { child } => { let _ = child.kill_and_close() }
-        .Definition(_) | .Graph(_) | .Diagram { .. } => {}
+        .Definition(_) | .Graph(_) | .GraphLoad { .. } | .Diagram { .. } => {}
         .CaptureEnv { .. } | .Spawn { .. } | .InspectProject { .. } | .RefreshProject { .. } | .WorkspaceStatus { .. } | .KillGroups { .. } | .Files { .. } | .ListNames { .. } | .Agents { .. } => {}
         .Git(_) => {}
         .Worktree(_) => {}
@@ -400,7 +403,7 @@ pub fn drop_job(move job: Job) needs { pty.PtySys, std.os.Libc } {
 
 pub fn drop_done(move done: Done) needs { pty.PtySys, std.os.Libc } {
     match move done {
-        .Definition { .. } | .Graph(_) => {}
+        .Definition { .. } | .Graph(_) | .GraphLoaded { .. } => {}
         .Spawned { child, .. } => match move child {
             .Ok(c) => { let _ = c.kill_and_close() }
             .Err(_) => {}
