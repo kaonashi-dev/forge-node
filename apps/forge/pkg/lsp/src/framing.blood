@@ -1,0 +1,131 @@
+/// LSP base-protocol frames: `Content-Length` headers, then a JSON body. Decoded incrementally
+/// from whatever the pipe delivered, with every length checked before anything is kept.
+namespace lsp
+
+pub const MAX_HEADER_LINE: u64 = 8 * 1024
+priv const MAX_HEADERS: u64 = 32
+/// Bytes of an oversized body kept, enough to find a response id.
+pub const HINT_PREFIX: u64 = 256
+
+pub enum Frame {
+    Message(Vec<u8>)
+    /// A body over the limit, skipped as it streamed by; `prefix` names its id.
+    Oversized { len: u64, prefix: Vec<u8> }
+}
+
+pub enum FrameError {
+    /// The stream ended inside a frame.
+    UnexpectedEof
+    InvalidData(str)
+}
+
+pub fn FrameError.text(e: FrameError) -> str {
+    match e {
+        .UnexpectedEof => "unexpected end of stream"
+        .InvalidData(why) => why.clone()
+    }
+}
+
+/// Buffers what the pipe delivers and hands back whole frames.
+pub struct FrameDecoder {
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv max_body: u64
+    /// The body of an oversized frame still to discard.
+    priv skipping: u64 = 0
+    priv skipped_len: u64 = 0
+    priv skipped_prefix: Vec<u8> = []
+}
+
+pub fn FrameDecoder.new(max_body: u64) -> FrameDecoder { FrameDecoder { max_body } }
+
+pub fn FrameDecoder.push(mut d: FrameDecoder, bytes: [u8]) { d.buf.push_bytes(bytes) }
+
+priv fn FrameDecoder.consume(mut d: FrameDecoder, n: u64) {
+    let rest = d.buf.view_of()[n..].to_vec()
+    d.buf = std.bytes.Bytes.new()
+    d.buf.push_bytes(rest.view_of())
+}
+
+/// The next whole frame; `None` when more input is needed, or at a clean end when `eof`.
+pub fn FrameDecoder.next(mut d: FrameDecoder, eof: bool) -> Option<Frame> fails { FrameError } {
+    if d.skipping > 0 {
+        let take = std.num.min(d.skipping, d.buf.len())
+        d.consume(take)
+        d.skipping -= take
+        if d.skipping > 0 {
+            if eof { fail FrameError.UnexpectedEof }
+            return .None
+        }
+        return .Some(.Oversized { len: d.skipped_len, prefix: std.mem.take(mut d.skipped_prefix) })
+    }
+    let bytes = d.buf.view_of()
+    let at: u64 = 0
+    let length: Option<u64> = .None
+    let lines: u64 = 0
+    loop {
+        if lines > MAX_HEADERS { fail FrameError.InvalidData("too many headers") }
+        let end = at
+        while end < bytes.len() && bytes[end] != '\n' && end - at <= MAX_HEADER_LINE { end += 1 }
+        if end - at > MAX_HEADER_LINE { fail FrameError.InvalidData("header line too long") }
+        if end == bytes.len() {
+            if eof && bytes.len() > 0 { fail FrameError.UnexpectedEof }
+            return .None
+        }
+        let line = std.text.from_utf8_slice(bytes[at..end]) catch { _ => fail FrameError.InvalidData("header is not UTF-8") }
+        let text = std.text.trim_matches(line, "\r")
+        at = end + 1
+        lines += 1
+        if text.is_empty() {
+            let .Some(len) = length else { fail FrameError.InvalidData("missing Content-Length") }
+            return d.body(at, len, eof)?
+        }
+        let pair = std.text.split_once(text, ":") catch { NotFound => fail FrameError.InvalidData("malformed header") }
+        if std.text.eq_ignore_ascii_case(pair.before.trim(), "content-length") {
+            let len = std.text.parse_u64(pair.after.trim()) catch { _ => fail FrameError.InvalidData("malformed Content-Length") }
+            length = .Some(len)
+        }
+    }
+}
+
+priv fn FrameDecoder.body(mut d: FrameDecoder, start: u64, len: u64, eof: bool) -> Option<Frame> fails { FrameError } {
+    let available = d.buf.len() - start
+    if len > d.max_body {
+        let keep = std.num.min(len, HINT_PREFIX)
+        if available < keep {
+            if eof { fail FrameError.UnexpectedEof }
+            return .None
+        }
+        d.skipped_prefix = d.buf.view_of()[start..start + keep].to_vec()
+        d.skipped_len = len
+        d.consume(start + keep)
+        d.skipping = len - keep
+        if d.skipping == 0 { return .Some(.Oversized { len, prefix: std.mem.take(mut d.skipped_prefix) }) }
+        return d.next(eof)?
+    }
+    if available < len {
+        if eof { fail FrameError.UnexpectedEof }
+        return .None
+    }
+    let body = d.buf.view_of()[start..start + len].to_vec()
+    d.consume(start + len)
+    .Some(.Message(body))
+}
+
+pub fn encode(body: str) -> Vec<u8> {
+    let out = std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n")
+    for b in std.bytes.of_str(body) { out.push(b) }
+    out
+}
+
+/// The id of a response whose body was too large to keep; `None` for a request or notification.
+pub fn response_id_hint(prefix: [u8]) -> Option<i64> {
+    let text = std.text.from_utf8_lossy(prefix)
+    if text.contains("\"method\"") { return .None }
+    let at = std.text.find(text, "\"id\"") catch { NotFound => return .None }
+    let rest = text[at + 4..].trim_start()
+    if !rest.starts_with(":") { return .None }
+    let digits = rest[1..].trim_start()
+    let end: u64 = 0
+    while end < digits.len() && ((digits.byte(end) >= '0' && digits.byte(end) <= '9') || (end == 0 && digits.byte(end) == '-')) { end += 1 }
+    .Some(std.text.parse_i64(digits[..end]) catch { _ => return .None })
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "forge_lsp"
+    caps: [.Fs, .Process, .Env, .Clock]
+}

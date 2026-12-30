@@ -1,0 +1,50 @@
+namespace lsp
+
+/// Most locations one definition answer yields.
+pub const MAX_LOCATIONS: u64 = 64
+
+/// A definition target: 0-based line, 0-based UTF-16 character.
+@derive(Eq, Show)
+pub struct Location {
+    pub path: str
+    pub line: u32
+    pub character: u32
+}
+
+/// `Location | Location[] | LocationLink[] | null`, as the start of each target; a link
+/// contributes its selection range, and a non-`file:` target is skipped.
+pub fn definition_locations(result: std.json.Value) -> Vec<Location> {
+    let out: Vec<Location> = []
+    match result {
+        .Null => {}
+        .List { items } => for i in 0..result.len() {
+            let item = result.at(i) ?? std.json.Value.Null
+            if out.len() >= MAX_LOCATIONS { break }
+            if location(item) is .Some(l) { out.push(l) }
+        }
+        _ => if location(result) is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    match (try v.get(key)) { .Ok(found) => .Some(found), .Err(_) => .None }
+}
+
+priv fn u32_of(v: Option<std.json.Value>) -> Option<u32> {
+    let .Some(n) = v else { return .None }
+    let .Some(x) = n.as_u64() else { return .None }
+    if x > std.u32.MAX.to_u64() { return .None }
+    .Some(x.to_u32())
+}
+
+priv fn location(value: std.json.Value) -> Option<Location> {
+    let (uri, range) = match field(value, "targetUri") {
+        .Some(uri) => (uri, field(value, "targetSelectionRange") ?? field(value, "targetRange")?)
+        .None => (field(value, "uri")?, field(value, "range")?)
+    }
+    let start = field(range, "start")?
+    let .Some(text) = uri.as_str() else { return .None }
+    .Some(Location { path: uri_to_path(text)?, line: u32_of(field(start, "line"))?, character: u32_of(field(start, "character"))? })
+}
